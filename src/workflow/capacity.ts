@@ -6,7 +6,7 @@
  * tasks without invalidating the prompt prefix cache or violating direct-chain isolation.
  */
 
-import { childDepartments } from "../team/department.js";
+import { actingSuperiorOfDepartment, childDepartments } from "../team/department.js";
 import type { Department, Member, Team } from "../team/types.js";
 import { extractTaskGoal } from "./brief.js";
 import { formatDuration } from "./metrics.js";
@@ -600,9 +600,18 @@ function formatDiffStatTag(task: CapacityTaskView, team: Team): string {
 
 function isTaskOwnedByDispatcher(task: CapacityTaskView, owner: string, mgrDept: string, team: Team): boolean {
 	if (task.target === owner || task.target === "boss") return false;
-	if (owner === "boss") return !task.assigner || task.assigner === "boss";
+	if (owner === "boss") {
+		if (!task.assigner || task.assigner === "boss") return true;
+		// Acting coverage for legacy rows left by a fired lead in a vacant (sub-)department, mirroring `actingVacantDeptsOf`.
+		const dept = (task.assignerDepartment ?? "").trim();
+		return Boolean(dept) && actingSuperiorOfDepartment(team, dept) === "boss";
+	}
 	if (task.assigner === owner) return true;
-	if (mgrDept && task.assignerDepartment === mgrDept) {
+	const dept = (task.assignerDepartment ?? "").trim();
+	if (!dept) return false;
+	// Acting coverage: a sitting manager inherits tasks of a vacant (sub-)department along their chain.
+	if (actingSuperiorOfDepartment(team, dept) === owner) return true;
+	if (mgrDept && dept === mgrDept) {
 		const prev = team.members[task.assigner];
 		const stillLead = Boolean(prev && prev.role === "manager" && (prev.department ?? "").trim() === mgrDept);
 		if (!stillLead) return true;

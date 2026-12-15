@@ -546,3 +546,104 @@ it("manager get_task(section='ready'): reads BLOCKED (conflict/failed/blocker/st
 		expect((bad.content[0] as { text: string }).text).toContain(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
 	});
 });
+
+it("[READY] ownership: acting boss/manager inherit vacant-department tasks while non-acting dispatchers do not", () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-ready-acting-")));
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "dev-lead", codename: "Ada", role: "manager", department: "dev" },
+		{ name: "ops-lead", codename: "Max", role: "manager", department: "ops" },
+		{ name: "dev-w", codename: "Chen", role: "worker", department: "dev" },
+		{ name: "sub-w", codename: "Rose", role: "worker", department: "dev-sub" },
+		{ name: "legacy-w", codename: "Liam", role: "worker", department: "legacy" },
+		{ name: "ops-w", codename: "Mia", role: "worker", department: "ops" },
+	]);
+	team.departments = [
+		{ name: "dev", manager: "dev-lead", members: ["dev-lead", "dev-w"] },
+		{ name: "dev-sub", parent: "dev", manager: "", members: ["sub-w"] },
+		{ name: "legacy", manager: "", members: ["legacy-w"] },
+		{ name: "ops", manager: "ops-lead", members: ["ops-lead", "ops-w"] },
+	];
+	saveTeam(paths, team);
+
+	const now = 9_000_000;
+	const tasks: CapacityTaskView[] = [
+		// Vacant top-level department: boss is the acting superior.
+		{
+			taskId: "t-vacant-top",
+			target: "legacy-w",
+			assigner: "old-lead",
+			assignerDepartment: "legacy",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			createdAt: now - 5_000,
+		},
+		// Vacant top-level blocked task: also surfaces in boss BLOCKED.
+		{
+			taskId: "t-vacant-top-blk",
+			target: "legacy-w",
+			assigner: "old-lead",
+			assignerDepartment: "legacy",
+			state: "active",
+			lastBlockerText: "needs approval",
+			createdAt: now - 5_500,
+		},
+		// Vacant sub-department under dev: dev-lead acts down.
+		{
+			taskId: "t-vacant-sub",
+			target: "sub-w",
+			assigner: "old-sub-lead",
+			assignerDepartment: "dev-sub",
+			state: "active",
+			lastBlockerText: "waiting on schema",
+			createdAt: now - 6_000,
+		},
+		// Sitting dev department with a legacy predecessor assigner: dev-lead owns it, boss does not.
+		{
+			taskId: "t-owned-dev",
+			target: "dev-w",
+			assigner: "old-dev-lead",
+			assignerDepartment: "dev",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			createdAt: now - 7_000,
+		},
+		// Sitting ops department: neither boss nor dev-lead may inherit it.
+		{
+			taskId: "t-ops",
+			target: "ops-w",
+			assigner: "ops-lead",
+			assignerDepartment: "ops",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			createdAt: now - 8_000,
+		},
+	];
+
+	const bossReady = formatReadyQueue({ owner: "boss", team, tasks, now });
+	expect(bossReady).toContain("ACCEPT (1)");
+	expect(bossReady).toContain("BLOCKED (1)");
+	expect(bossReady).toContain("t-vacant-top");
+	expect(bossReady).toContain("t-vacant-top-blk");
+	expect(bossReady).not.toContain("t-vacant-sub");
+	expect(bossReady).not.toContain("t-owned-dev");
+	expect(bossReady).not.toContain("t-ops");
+
+	const devReady = formatReadyQueue({ owner: "dev-lead", team, tasks, now });
+	expect(devReady).toContain("t-vacant-sub");
+	expect(devReady).toContain("t-owned-dev");
+	expect(devReady).not.toContain("t-vacant-top");
+	expect(devReady).not.toContain("t-vacant-top-blk");
+	expect(devReady).not.toContain("t-ops");
+
+	const opsReady = formatReadyQueue({ owner: "ops-lead", team, tasks, now });
+	expect(opsReady).toContain("t-ops");
+	expect(opsReady).not.toContain("t-vacant-top");
+	expect(opsReady).not.toContain("t-vacant-top-blk");
+	expect(opsReady).not.toContain("t-vacant-sub");
+	expect(opsReady).not.toContain("t-owned-dev");
+});
