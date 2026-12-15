@@ -5,8 +5,8 @@
  *   (`"zh"`) and hot-reloads immediately;
  * - every numeric item supports direct stepping with the `←`/`→` arrow keys, and `Enter` opens a digits-only input
  *   box (accepts `0-9` only);
- * - manager models and thinking levels are configured per department nesting depth (`1..maxDepartmentDepth`);
- *   unset levels inherit their direct manager.
+ * - manager models, thinking levels and skills are configured per department nesting depth (the interactive panel
+ *   synchronously enumerates `1..min(maxDepartmentDepth, 6)`; deeper levels inherit their direct manager).
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -1354,7 +1354,7 @@ class SearchableSelectSubmenu extends Container {
 	}
 }
 
-/** Role and per-level manager model submenu: shows each department level of `1..maxDepartmentDepth` plus worker/reviewer/explorer. */
+/** Role and per-level manager model submenu: shows each enumerated department level (`1..min(maxDepartmentDepth, 6)`) plus worker/reviewer/explorer. */
 class RoleModelsSubmenu extends Container {
 	private readonly list: InteractiveSettingsList;
 

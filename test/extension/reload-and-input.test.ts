@@ -88,10 +88,16 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 	const { pauseStateFile } = __load0;
 	const { StewardRuntime } = runtimeModule;
 	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	let resolveStarted: ((rt: InstanceType<typeof StewardRuntime>) => void) | undefined;
+	const runtimeStarted = new Promise<InstanceType<typeof StewardRuntime>>((resolve) => {
+		resolveStarted = resolve;
+	});
 	const origStart = StewardRuntime.prototype.start;
 	StewardRuntime.prototype.start = function patchedStart(...args) {
 		captured.push(this);
-		return origStart.apply(this, args);
+		const result = origStart.apply(this, args);
+		resolveStarted?.(this);
+		return result;
 	};
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-input-sources-")));
 	try {
@@ -145,8 +151,15 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 
 		writePaused();
 		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
-		await new Promise((r) => setTimeout(r, 20));
-		const rt = must(captured.at(-1), "the session should have created a runtime");
+		let startTimer: ReturnType<typeof setTimeout> | undefined;
+		const rt = await Promise.race([
+			runtimeStarted,
+			new Promise<never>((_, reject) => {
+				startTimer = setTimeout(() => reject(new Error("timed out waiting for StewardRuntime.start")), 5_000);
+			}),
+		]).finally(() => {
+			if (startTimer) clearTimeout(startTimer);
+		});
 		(rt as unknown as { sayFocused: (text: string) => Promise<{ taskId: string }> }).sayFocused = async (text) => {
 			delivered.push(text);
 			return { taskId: "t-input-source" };
@@ -183,6 +196,17 @@ it("H5: rpc input can resume paused work like interactive input, but is never re
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
 	} finally {
 		StewardRuntime.prototype.start = origStart;
+		for (const rt of captured) {
+			try {
+				await rt.stopAndWait();
+			} catch {
+				try {
+					rt.stop();
+				} catch {
+					// Best-effort cleanup when a prior assertion failed before session_shutdown.
+				}
+			}
+		}
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

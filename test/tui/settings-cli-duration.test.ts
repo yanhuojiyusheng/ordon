@@ -237,12 +237,14 @@ it("settings/maxDepartmentDepth: CLI preserves deep values while the panel enume
 	expect(display.patches.length, "unchanged Enter must not rewrite a deep configured value").toBe(0);
 	expect(display.getConfig().maxDepartmentDepth).toBe(1_000_000);
 
-	const h = createPanelHarness({ maxDepartmentDepth: 1_000_000 });
-	h.selectByLabel("Role & Manager Models");
-	h.panel.handleInput("\r");
-	const screen = h.panel.render(120).join("\n");
-	expect(screen, "the manager submenu must stop at the panel's supported depth").toContain("Manager L6");
-	expect(screen, "levels above the panel ceiling must never be walked synchronously").not.toContain("Manager L7");
+	for (const submenuLabel of ["Role & Manager Models", "Role & Manager Thinking", "Role & Manager Skills"] as const) {
+		const h = createPanelHarness({ maxDepartmentDepth: 1_000_000 });
+		h.selectByLabel(submenuLabel);
+		h.panel.handleInput("\r");
+		const screen = h.panel.render(120).join("\n");
+		expect(screen, `${submenuLabel} must stop at the panel's supported depth`).toContain("Manager L6");
+		expect(screen, `${submenuLabel} must never synchronously walk past the panel ceiling`).not.toContain("Manager L7");
+	}
 });
 
 it("settings/tui-numeric: maxTaskDurationMs, stallTimeoutMs, and non-exact maxTokens never silently corrupt on unchanged Enter or Left", () => {

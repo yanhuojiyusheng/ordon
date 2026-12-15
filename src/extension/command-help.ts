@@ -228,8 +228,8 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			h(
-				"Nested departments are supported (2 department levels by default, i.e. 3 management levels including boss; tune it with maxDepartmentDepth in config.json).",
-				"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 通过 maxDepartmentDepth 调整）。",
+				"Nested departments are supported (2 department levels by default, i.e. 3 management levels including boss; tune via config.json or `/steward settings set maxDepartmentDepth <n>` — the interactive settings panel enumerates up to 6 manager levels and deeper levels inherit their parent).",
+				"支持多级嵌套部门（默认最多 2 级部门，即含 boss 共 3 级管理层，可在 config.json 或通过 `/steward settings set maxDepartmentDepth <n>` 调整；交互式设置面板同步枚举封顶 6 级，更深层级默认继承上级）。",
 			),
 			h(
 				'Department names with spaces must be wrapped in double quotes, e.g. `"AI 平台部"`.',
