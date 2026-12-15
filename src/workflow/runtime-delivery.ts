@@ -564,6 +564,7 @@ export class DeliveryController {
 			team: this.host.team,
 			tasks,
 			pending,
+			runningBgTasks: this.host.runningBgTasksOf(owner),
 			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
 			alertTracker: this.tailAlerts,
 		};
@@ -1387,7 +1388,7 @@ export class DeliveryController {
 			}
 			return { allowed: true };
 		}
-		if (this.host.pending.size > 0 || awaitingReply) return { allowed: true };
+		if (this.host.pending.size > 0 || awaitingReply || this.host.hasRunningBgTasks("boss")) return { allowed: true };
 		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 		if (hasActiveMember) return { allowed: true };
 
@@ -4256,6 +4257,31 @@ export class DeliveryController {
 				case "plan": {
 					const { stale: _s, ...reply } = this.executeMemberPlan(actor, request);
 					return reply;
+				}
+				case "bg_task": {
+					const res = this.host.runBgTask(
+						actor.name,
+						{
+							...(request.action ? { action: request.action } : {}),
+							...(request.command !== undefined ? { command: request.command } : {}),
+							...(request.id !== undefined ? { id: request.id } : {}),
+							...(request.label !== undefined ? { label: request.label } : {}),
+							...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
+							...(request.timeoutSeconds !== undefined ? { timeoutSeconds: request.timeoutSeconds } : {}),
+							...(request.tailLines !== undefined ? { tailLines: request.tailLines } : {}),
+						},
+						actor.generation,
+					);
+					const resolvedAction = request.action ?? (request.command ? "start" : "list");
+					return {
+						ok: res.ok,
+						text: res.text,
+						details: {
+							bgTaskAction: resolvedAction,
+							...(res.task ? { checkId: res.task.id, bgTaskStatus: res.task.status } : {}),
+							...(res.runningIds ? { runningIds: res.runningIds } : {}),
+						},
+					};
 				}
 			}
 		} catch (error) {

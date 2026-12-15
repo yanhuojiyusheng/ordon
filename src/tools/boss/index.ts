@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.js";
+import { createBgTaskTool } from "./bg-task.js";
 import { createBoardTool } from "./board.js";
 import { createCreateTaskTool } from "./create-task.js";
 import { createDeptTool } from "./dept.js";
@@ -50,4 +51,5 @@ export function registerBossTools(
 	pi.registerTool(createPlanTool(getRuntime, writePlanEntry));
 	pi.registerTool(createTalkTool(getRuntime));
 	pi.registerTool(createWorktreeTool(getRuntime));
+	pi.registerTool(createBgTaskTool(getRuntime));
 }

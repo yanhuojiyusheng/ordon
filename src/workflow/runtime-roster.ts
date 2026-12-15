@@ -2041,7 +2041,10 @@ export class RosterController {
 			if (!member) throw new Error(`unknown member: ${name}`);
 			return member;
 		});
-		for (const name of names) this.host.stoppingMembers.add(name);
+		for (const name of names) {
+			this.host.stoppingMembers.add(name);
+			this.host.cancelBgTasksOf(name, "member suspended");
+		}
 		// taskIds to handle in this stop: shared by the early phase (abort) and the late phase (in-lock ledger deletion), so they must survive across awaits.
 		const stopped = new Set<string>();
 		try {

@@ -163,8 +163,10 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	}
 	expect(toolsForRole("manager").includes("update_task"), "manager default tool set should include update_task").toBeTruthy();
 	expect(toolsForRole("manager").includes("rework_task"), "manager default tool set should include rework_task").toBeTruthy();
+	expect(toolsForRole("manager").includes("bg_task"), "manager default tool set should include bg_task").toBeTruthy();
 	expect(!toolsForRole("worker").includes("update_task"), "worker must not hold update_task").toBeTruthy();
 	expect(!toolsForRole("worker").includes("rework_task"), "worker must not hold rework_task").toBeTruthy();
+	expect(!toolsForRole("worker").includes("bg_task"), "worker must not hold bg_task").toBeTruthy();
 
 	// Full two-sided exposure matrix: control flow / approval / org / destructive / state machine stay model-only, while the read-only get_task opens to scripts for batch queries.
 	type ToolShape = {
@@ -184,7 +186,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 		() => {},
 	);
 	const expectedBossModelOnly = new Set([
-		"wait", "pause", "resume", "hire", "fire", "dept", "worktree",
+		"wait", "pause", "resume", "hire", "fire", "dept", "worktree", "bg_task",
 		"create_task", "board", "note",
 		"update_task", "rework_task", "finish_task", "plan", "talk",
 	]);
@@ -204,7 +206,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	const memberToolsList = createMemberTools(toolsForRole("manager"), 1, "manager", "docs", () => true, () => {});
 	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));
 	const expectedMemberModelOnly = new Set([
-		"wait", "hire", "fire", "dept", "worktree",
+		"wait", "hire", "fire", "dept", "worktree", "bg_task",
 		"create_task", "board", "note",
 		"update_task", "rework_task", "finish_task", "plan", "talk", "deliver", "report",
 	]);

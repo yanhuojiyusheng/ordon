@@ -121,6 +121,7 @@ export function resolveStewardRoot(input: { stewardRoot?: unknown; sessionFile?:
 export function checkMemberWait(input: {
 	role: string | undefined;
 	awaitingReply: boolean;
+	hasRunningBgTasks?: boolean;
 	requestedTasks?: readonly string[];
 	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
 }): { allowed: true } | { allowed: false; reason: string } {
@@ -146,7 +147,7 @@ export function checkMemberWait(input: {
 		}
 		return { allowed: true };
 	}
-	if ((isManager && outgoingActive.length > 0) || input.awaitingReply) {
+	if ((isManager && (outgoingActive.length > 0 || input.hasRunningBgTasks)) || input.awaitingReply) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {
@@ -476,6 +477,19 @@ export type RackEvent =
 			context?: string;
 			boundaries?: string[] | string;
 			verify?: string;
+	  }
+	/** A manager running/inspecting/cancelling a managed asynchronous background command (`bg_task`). */
+	| {
+			kind: "bg_task";
+			requestId: string;
+			generation: number;
+			action?: "start" | "list" | "status" | "cancel";
+			command?: string;
+			id?: string;
+			label?: string;
+			taskId?: string;
+			timeoutSeconds?: number;
+			tailLines?: number;
 	  };
 
 const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
@@ -507,6 +521,7 @@ const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	dept: true,
 	plan: true,
 	update_task: true,
+	bg_task: true,
 };
 
 export const ALL_RACK_EVENT_KINDS = Object.keys(RACK_EVENT_KIND_MAP) as ReadonlyArray<RackEvent["kind"]>;
@@ -523,7 +538,7 @@ export function isRackEvent(value: unknown): value is RackEvent {
 /** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
-	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "deliver" | "plan" }
+	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "deliver" | "plan" | "bg_task" }
 >;
 
 /** Failure semantics of a member RPC that never produced a reply.
@@ -594,7 +609,7 @@ export type RackFrame =
  * These tools are registered by rack inside the subprocess (see src/rack/rack.ts); the foreground is not involved.
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "deliver", "report", "wait"],
+	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "bg_task", "talk", "note", "deliver", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "worktree", "talk", "deliver", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
 	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],

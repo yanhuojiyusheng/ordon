@@ -76,12 +76,22 @@ export interface PendingJobView {
 	startedAt?: number;
 }
 
+export interface CapacityBgTaskView {
+	id: string;
+	label?: string;
+	command: string;
+	startedAt: number;
+	tainted?: boolean;
+}
+
 export interface CapacityInput {
 	/** Recipient of the outbound wake-up message (`"boss"` or a `manager` member name). */
 	owner: string;
 	team: Team;
 	tasks: Iterable<CapacityTaskView>;
 	pending?: ReadonlyMap<string, PendingJobView>;
+	/** Currently running `bg_task`s owned by `owner` (surfaced as a compact chip on `[Capacity]`). */
+	runningBgTasks?: ReadonlyArray<CapacityBgTaskView>;
 	/** True when a member is stopping or paused/suspended and therefore unavailable for immediate dispatch. */
 	isUnavailable?: (memberName: string) => boolean;
 	now?: number;
@@ -802,6 +812,19 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 			)})`,
 		);
 	}
+	if (input.runningBgTasks && input.runningBgTasks.length > 0) {
+		const nowMs = input.now ?? Date.now();
+		const bgSummary = input.runningBgTasks
+			.slice(0, 2)
+			.map((entry) => {
+				const tag = cleanReadyLine(entry.label ?? entry.command, 28) ?? entry.id;
+				const dur = formatDuration(Math.max(0, nowMs - entry.startedAt));
+				return `${entry.id}: ${tag} · ${dur}${entry.tainted ? " · tainted" : ""}`;
+			})
+			.join(", ");
+		const extra = input.runningBgTasks.length > 2 ? `, +${input.runningBgTasks.length - 2}` : "";
+		segments.push(`bg: ${input.runningBgTasks.length} running (${bgSummary}${extra})`);
+	}
 	const capacityLine = segments.length > 0 ? `[Capacity] ${segments.join(" | ")}` : "";
 
 	return {
@@ -881,7 +904,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	if (!computed) return { footer: "", commit: noop, release: noop };
 
 	const { isBoss, mgrDept, taskList, directBuckets, childSummaries, directStaffTotal, awaitingAcceptance, capacityLine } = computed;
-	if ((directStaffTotal === 0 && childSummaries.length === 0) || !capacityLine) {
+	const hasRunningBg = Boolean(input.runningBgTasks && input.runningBgTasks.length > 0);
+	if ((directStaffTotal === 0 && childSummaries.length === 0 && !hasRunningBg) || !capacityLine) {
 		return { footer: "", commit: noop, release: noop };
 	}
 

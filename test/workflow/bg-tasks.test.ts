@@ -1,0 +1,349 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { draftToolGate } from "../../src/extension/steward.ts";
+import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
+import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
+import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
+import {
+	BG_TASK_MAX_CONCURRENT_PER_OWNER,
+	extractBgCheckSummary,
+	validateBgTaskCommand,
+} from "../../src/workflow/bg-tasks.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function freshGitRepo(tag: string): string {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	gitIn(dir, "config", "user.name", "Test");
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
+	writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
+	gitIn(dir, "add", ".gitignore", "app.ts");
+	gitIn(dir, "commit", "-m", "init");
+	return dir;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 6_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+it("bg_task helpers: validates guardrails and extracts generic multi-runner check summaries", () => {
+	expect(validateBgTaskCommand("   ").ok).toBe(false);
+	expect(validateBgTaskCommand("git push origin master").ok).toBe(false);
+	expect(validateBgTaskCommand("sleep 30").ok).toBe(false);
+	expect(validateBgTaskCommand("ln -s ../../node_modules node_modules").ok).toBe(false);
+	expect(validateBgTaskCommand("pnpm check").ok).toBe(true);
+
+	const fullCheckLog = [
+		"$ tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+		"$ biome lint src test scripts",
+		"Checked 463 files in 86ms. No fixes applied.",
+		"$ vitest run --configLoader native",
+		" Test Files  259 passed (259)",
+		"      Tests  1937 passed | 4 skipped (1941)",
+		"check:docs: 44 of 44 checks passed",
+		"$ node --experimental-strip-types -e \"import('./src/rack/rack.ts')\"",
+	].join("\n");
+	const summary = extractBgCheckSummary(fullCheckLog, 0);
+	expect(summary).toEqual([
+		{ name: "TypeScript", status: "PASS" },
+		{ name: "Biome", status: "PASS (463 files)" },
+		{ name: "Vitest", status: "1937/1941 (4 skipped)" },
+		{ name: "Docs", status: "44/44" },
+		{ name: "Strip types", status: "PASS" },
+	]);
+
+	const failedLog = [
+		"src/foo.ts(10,3): error TS2322: Type 'string' is not assignable to type 'number'.",
+		"src/bar.ts(22,1): error TS2345: Argument of type 'null' is not assignable.",
+		"test result: FAILED. 12 passed; 2 failed; 0 ignored",
+	].join("\n");
+	const failedSummary = extractBgCheckSummary(failedLog, 1);
+	expect(failedSummary).toContainEqual({ name: "TypeScript", status: "FAIL (2 errors)" });
+	expect(failedSummary).toContainEqual({ name: "Cargo", status: "FAIL (2 failed, 12 passed)" });
+});
+
+it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift after new commits, enforces concurrency cap, and supports cancel", async () => {
+	const dir = freshGitRepo("bg-boss-e2e");
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-boss",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+
+	const startSha = gitIn(dir, "rev-parse", "--short=8", "HEAD");
+	const tool = createBgTaskTool(() => rt);
+
+	// 1) Start a background check that prints Vitest/docs summary + a secret token, then completes
+	const startRes = await tool.execute(
+		"tc-start",
+		{
+			command:
+				'printf "$ tsc --noEmit\\nChecked 12 files in 5ms. No fixes applied.\\nTests  10 passed (10)\\ncheck:docs: 44 of 44 checks passed\\ntoken=ghp_1234567890abcdef1234567890abcdef1234\\n"; sleep 0.25',
+			label: "quick check",
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	const startText = (startRes.content[0] as { text: string }).text;
+	expect(startRes.details).toMatchObject({ ok: true, id: "bg-1", status: "running" });
+	expect(startText).toContain("Background task bg-1 started (quick check)");
+	expect(startText).toContain("Branch: master");
+	expect(startText).toContain(`Commit: ${startSha} (clean)`);
+
+	// 2) While running (and with 0 active members), checkBossWait allows `wait()` and `[Capacity]` shows the running bg chip
+	expect(rt.checkBossWait({ mode: "any" }, false)).toEqual({ allowed: true });
+	const capWhileRunning = rt.formatCapacityFooter("boss");
+	expect(capWhileRunning).toContain("bg: 1 running (bg-1: quick check");
+
+	// 3) Wait for automatic completion receipt
+	await waitFor(() => bossPayloads.some((p) => p.includes("[BG TASK COMPLETE] bg-1")));
+	const receipt = bossPayloads.find((p) => p.includes("[BG TASK COMPLETE] bg-1"))!;
+	expect(receipt).toContain("TypeScript");
+	expect(receipt).toContain("PASS");
+	expect(receipt).toContain("Biome");
+	expect(receipt).toContain("10/10");
+	expect(receipt).toContain("44/44");
+	expect(receipt).toContain(`Verified commit: ${startSha} (matches current HEAD)`);
+	expect(receipt).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+
+	// Persisted log file is also M13-redacted
+	const logPath = join(rt.paths.logs, "bg-tasks", "bg-1.log");
+	expect(existsSync(logPath)).toBe(true);
+	const logText = readFileSync(logPath, "utf8");
+	expect(logText).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+	expect(logText).toContain("[REDACTED]");
+
+	// 4) Land 2 new commits on master -> `list` and `status` warn that bg-1 verified an earlier commit
+	writeFileSync(join(dir, "a.txt"), "one\n", "utf8");
+	gitIn(dir, "add", "a.txt");
+	gitIn(dir, "commit", "-m", "commit one");
+	writeFileSync(join(dir, "b.txt"), "two\n", "utf8");
+	gitIn(dir, "add", "b.txt");
+	gitIn(dir, "commit", "-m", "commit two");
+	const newSha = gitIn(dir, "rev-parse", "--short=8", "HEAD");
+
+	const listRes = await tool.execute("tc-list", { action: "list" }, undefined, undefined, {} as never);
+	const listText = (listRes.content[0] as { text: string }).text;
+	expect(listText).toContain(`verified ${startSha} (stale: HEAD ${newSha}, +2 commits)`);
+
+	const statusRes = await tool.execute("tc-status", { action: "status", id: "bg-1" }, undefined, undefined, {} as never);
+	const statusText = (statusRes.content[0] as { text: string }).text;
+	expect(statusText).toContain(`Verified commit: ${startSha}`);
+	expect(statusText).toContain(`Current commit: ${newSha}`);
+	expect(statusText).toContain("Validation ran on an earlier commit. Current HEAD contains 2 additional commits.");
+
+	// 5) Failure routes `[BG TASK FAILED]` with tail output
+	bossPayloads.length = 0;
+	const failStart = rt.runBgTask("boss", { command: 'echo "boom failure line" >&2; exit 2', label: "fail probe" });
+	expect(failStart.ok).toBe(true);
+	await waitFor(() => bossPayloads.some((p) => p.includes("[BG TASK FAILED]")));
+	const failReceipt = bossPayloads.find((p) => p.includes("[BG TASK FAILED]"))!;
+	expect(failReceipt).toContain("exit 2");
+	expect(failReceipt).toContain("boom failure line");
+
+	// 6) Concurrency cap (max 2) + cancel suppresses unsolicited completion wake
+	bossPayloads.length = 0;
+	const long1 = rt.runBgTask("boss", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "long-1" });
+	const long2 = rt.runBgTask("boss", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "long-2" });
+	const long3 = rt.runBgTask("boss", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "long-3" });
+	expect(long1.ok).toBe(true);
+	expect(long2.ok).toBe(true);
+	expect(long3.ok).toBe(false);
+	expect(long3.text).toContain(`concurrency limit reached (${BG_TASK_MAX_CONCURRENT_PER_OWNER}`);
+
+	const cancel1 = rt.runBgTask("boss", { action: "cancel", id: long1.task!.id });
+	const cancel2 = rt.runBgTask("boss", { action: "cancel", id: long2.task!.id });
+	expect(cancel1.ok).toBe(true);
+	expect(cancel2.ok).toBe(true);
+	await new Promise((r) => setTimeout(r, 120));
+	expect(bossPayloads.some((p) => p.includes(long1.task!.id) || p.includes(long2.task!.id))).toBe(false);
+});
+
+it("concurrent merge tainting: merging a worktree into root succeeds and taints the running root bg_task honestly", async () => {
+	const dir = freshGitRepo("bg-merge-taint");
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-taint",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		writeFileSync(join(wtDir, "feature.ts"), "export const added = 42;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add feature file", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const startSha = gitIn(dir, "rev-parse", "--short=8", "HEAD");
+
+	// Launch a root background task lasting ~350ms, then merge w1's worktree into root mid-run
+	bossPayloads.length = 0;
+	const started = rt.runBgTask("boss", {
+		command: 'node -e "setTimeout(() => console.log(\'done check\'), 350)"',
+		label: "root check",
+	});
+	expect(started.ok).toBe(true);
+
+	const merged = rt.mergeWorktree(task.taskId, { message: "feat: add feature" });
+	expect(merged.ok, merged.message).toBe(true);
+	const mergedSha = gitIn(dir, "rev-parse", "--short=8", "HEAD");
+	expect(mergedSha).not.toBe(startSha);
+
+	// Capacity chip immediately flags `tainted` while still running
+	expect(rt.formatCapacityFooter("boss")).toContain("tainted");
+
+	// Completion receipt explicitly flags tainted + commit drift
+	await waitFor(() => bossPayloads.some((p) => p.includes(`[BG TASK COMPLETE] ${started.task!.id}`)));
+	const receipt = bossPayloads.find((p) => p.includes(`[BG TASK COMPLETE] ${started.task!.id}`))!;
+	expect(receipt).toContain(`Started commit: ${startSha}`);
+	expect(receipt).toContain(`Current commit: ${mergedSha}`);
+	expect(receipt).toContain("working tree changed mid-run");
+	expect(receipt).toContain(`merged ${task.taskId}`);
+	expect(receipt).toContain("1 additional commit");
+});
+
+it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", async () => {
+	const dir = freshGitRepo("bg-manager-rpc");
+	const inserted: Array<{ member: string; text: string }> = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-mgr",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async (member, text) => {
+		inserted.push({ member, text });
+		return "";
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "lead", codename: "Lin", role: "manager", department: "dev" },
+		{ name: "w1", codename: "Ada", role: "worker", department: "dev" },
+		{ name: "qa-lead", codename: "Kai", role: "manager", department: "qa" },
+		{ name: "qa1", codename: "Nora", role: "worker", department: "qa" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	// Worker cannot use bg_task
+	const workerDenied = rt.runBgTask("w1", { command: "echo hi" }, 1);
+	expect(workerDenied.ok).toBe(false);
+	expect(workerDenied.text).toContain("only available to boss and department managers");
+
+	// Manager initializes its department worktree, then runs bg_task via member tool + handleMemberRpc
+	const deptInit = rt.ensureDepartmentWorktree("dev", { owner: "lead", assigner: "boss" });
+	expect(deptInit.ok, deptInit.message).toBe(true);
+
+	const memberTool = createMemberBgTaskTool(
+		1,
+		() => true,
+		(req) => rt.handleMemberRpc("lead", req),
+	);
+	const rpcRes = await memberTool.execute(
+		"m-bg-1",
+		{ command: 'printf "Tests  3 passed (3)\\n"; sleep 0.1', label: "dept test" },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	const rpcText = (rpcRes.content[0] as { text: string }).text;
+	expect(rpcRes.details).toMatchObject({ bgTaskAction: "start", checkId: "bg-1" });
+	expect(rpcText).toContain("Dir: dept:dev");
+
+	// Manager `checkMemberWait` allows waiting while a background task is running
+	expect(
+		checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			hasRunningBgTasks: true,
+			delegatedTasks: [],
+		}),
+	).toEqual({ allowed: true });
+	expect(
+		checkMemberWait({
+			role: "manager",
+			awaitingReply: false,
+			hasRunningBgTasks: false,
+			delegatedTasks: [],
+		}).allowed,
+	).toBe(false);
+
+	// Completion routes directly to the manager session via deliverReceipt
+	await waitFor(() => inserted.some((item) => item.member === "lead" && item.text.includes("[BG TASK COMPLETE] bg-1")));
+	const mgrNotice = inserted.find((item) => item.member === "lead" && item.text.includes("[BG TASK COMPLETE] bg-1"))!;
+	expect(mgrNotice.text).toContain("Dir: dept:dev");
+	expect(mgrNotice.text).toContain("3/3");
+
+	// Another manager cannot inspect or cancel `lead`'s bg-1
+	const crossStatus = rt.runBgTask("qa-lead", { action: "status", id: "bg-1" }, 1);
+	expect(crossStatus.ok).toBe(false);
+
+	// Empty-team draftToolGate: list/status/cancel pass; start delegates to shellGate
+	expect(
+		draftToolGate(
+			{ toolName: "bg_task", input: { action: "list" } },
+			{ blocked: "hire first", shellGate: () => ({ allow: false }) },
+		),
+	).toBeUndefined();
+	expect(
+		draftToolGate(
+			{ toolName: "bg_task", input: { command: "rm -rf src" } },
+			{ blocked: "hire first", shellGate: () => ({ allow: false }) },
+		),
+	).toEqual({ block: true, reason: "hire first" });
+	expect(
+		draftToolGate(
+			{ toolName: "bg_task", input: { command: "pnpm check" } },
+			{ blocked: "hire first", shellGate: () => ({ allow: true }) },
+		),
+	).toBeUndefined();
+});

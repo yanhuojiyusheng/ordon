@@ -14,7 +14,9 @@ import type {
 	ThinkingLevel,
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
+import type { BgTaskActionResult } from "./bg-tasks.js";
 import type { TaskBrief, TaskPatchInput } from "./brief.js";
+import type { CapacityBgTaskView } from "./capacity.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { TaskUsageTracker } from "./task-usage.js";
 import type { FollowUpBatcher, FollowUpPruneResult, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
@@ -42,6 +44,17 @@ export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
 export type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
+export type BgTaskEvent = Extract<RackEvent, { kind: "bg_task" }>;
+
+export interface BgTaskRequestParams {
+	action?: "start" | "list" | "status" | "cancel";
+	command?: string;
+	id?: string;
+	label?: string;
+	taskId?: string;
+	timeoutSeconds?: number;
+	tailLines?: number;
+}
 export type MemberIdentity = Pick<Member, "name" | "generation">;
 
 export type AssignedTaskRecord = UnifiedTaskRecord;
@@ -524,4 +537,12 @@ export interface RuntimeHost {
 	replyToManager(actor: MemberIdentity, text: string): Promise<void>;
 	/** Render the standalone uncapped `[READY]` actionable queue + `[Capacity]` for `get_task({ section: "ready" })` (`undefined` if ledger unreadable). */
 	formatReadyQueue(owner?: string): string | undefined;
+	/** Whether `owner` (`"boss"` or a sitting manager) currently has any running `bg_task`. */
+	hasRunningBgTasks(owner: string): boolean;
+	/** Compact summaries of currently running `bg_task`s owned by `owner` for `[Capacity]` display. */
+	runningBgTasksOf(owner: string): CapacityBgTaskView[];
+	/** Cancel all running `bg_task`s owned by `owner` (e.g. when a manager is suspended/fired). */
+	cancelBgTasksOf(owner: string, reason: string): number;
+	/** Execute a `bg_task` start/list/status/cancel request on behalf of `owner` (`"boss"` or a sitting manager). */
+	runBgTask(owner: string, params: BgTaskRequestParams, actorGeneration?: number): BgTaskActionResult;
 }

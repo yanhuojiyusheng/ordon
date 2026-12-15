@@ -178,8 +178,8 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `dept` / `create_task` / `update_task` / `rework_task` / `get_task` / `finish_task` / `talk` / `worktree` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结单、线性合入并交付 |
-| manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/talk/note/deliver/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓），向直属下属与子部长派活验收并向上级汇报 |
+| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `dept` / `create_task` / `update_task` / `rework_task` / `get_task` / `finish_task` / `talk` / `worktree` / `bg_task` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结单、线性合入并交付 |
+| manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/bg_task/talk/note/deliver/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓）、通过 `bg_task` 后台异步跑部门验证，向直属下属与子部长派活验收并向上级汇报 |
 | worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/deliver/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `deliver` 提交版本化成果 |
 | reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/deliver/report/wait | 只读 + 跑测试，**没有写权限**；用 `deliver` 提交审查结论，可随时 `report({ to: "boss" })` 越级 |
 | explorer | read/grep/find/ls/bash/codemode + get_task/plan/talk/deliver/report/wait | 干净新人视角的只读独立验收员与专项调查员（禁 `write`/`edit`、禁 `bili`）；适合里程碑/合流后无偏见独立验收、未知根因调查与冷启动摸底（补丁审查、返修复核与并行审计分片仍由有连续记忆的 `reviewer` 负责；每个部门/层级最多 1 名，后续任务串行排队）；串行单任务纯净上下文（隐藏排队单），`deliver`（上限 8000 字）自动结单，随后趁热缓存蒸馏**纯项目结构地图（≤5000 字，严禁保留任何结论/裁决）**并切新根分支清空上下文；若该次重置被跳过（成员离线 / rack 重启、团队暂停、本轮被中断），会在下一张新任务开始前自愈补做，续跑与返工则保留原上下文 |
@@ -294,6 +294,7 @@ fire({ names: ["w1", "w2"] })
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
 | `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
 | `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，嵌套部门主分支默认 `no-ff` 且拒绝 `squash`，可传 `message`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |
+| `bg_task({ action?, command?, id?, label?, taskId?, timeoutSeconds?, tailLines? })` | 后台异步运行长耗时构建/类型检查/测试命令（`start` 默认 / `list` / `status` / `cancel`，单人最多并发 2 个、禁 `git push`），记录验证分支与提交 SHA、识别中途合入污染与 HEAD 漂移、提取通用检查摘要、M13 脱敏日志落盘 `.pi/steward/teams/<name>/logs/bg-tasks/` 并在完成后自动唤醒 `wait()`（boss 与部长可用） |
 | `note({ target, text, taskId? })` | 往 `members/<dir>/notes.md` 头插带署名编号的交接笔记（上限 4000 字；传 `taskId` 绑定任务级笔记并在 `finish_task` 自动清理） |
 | `board({ content?, department? })` | 读写根看板 `.pi/steward/teams/<name>/board.md`（分层同步直属与一级部门）；传 `department` 可只读查看直属部门看板（部长侧同步持有 `board` 维护本部门看板） |
 | `wait({ tasks?, mode? })` | 结束本轮；无在途任务/待回复消息时拒绝；默认 `mode: "any"` 流水线（任一完工或阶段进展立即唤醒，内置 1 小时兜底唤醒并附在途进度与步骤快照）；显式传 `mode: "all"` 可汇聚多个并行任务常规回执后一次唤醒。所有成员也可调用 |

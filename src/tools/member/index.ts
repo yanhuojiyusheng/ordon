@@ -1,5 +1,6 @@
 import type { StewardLanguage } from "../../i18n/index.ts";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
+import { createMemberBgTaskTool } from "./bg-task.ts";
 import { createMemberBoardTool } from "./board.ts";
 import { createMemberCreateTaskTool } from "./create-task.ts";
 import { createDeliverTool } from "./deliver.ts";
@@ -57,6 +58,7 @@ export function createMemberTools(
 			: []),
 		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit, callHost)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, role, emit, callHost)] : []),
+		...(tools.includes("bg_task") ? [createMemberBgTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),

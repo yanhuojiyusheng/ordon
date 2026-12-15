@@ -20,7 +20,7 @@ import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } 
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
-import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
@@ -38,6 +38,7 @@ import {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
+import { BgTaskManager, captureBgGitSnapshot, type BgTaskActionResult, type BgTaskCompletionEvent } from "./bg-tasks.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
@@ -63,6 +64,7 @@ import {
 	replyRoute,
 	unregisterRuntimeInstance,
 	type AssignedTaskRecord,
+	type BgTaskRequestParams,
 	type DelegateEvent,
 	type BatchFinishTaskResult,
 	type FinishTaskResult,
@@ -93,7 +95,7 @@ import {
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type NotificationGuard, type WaitMode, type WaitRequest } from "./wait-barrier.js";
-import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
+import { isDepartmentWorktree, pendingGitState, resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
@@ -259,6 +261,7 @@ export class StewardRuntime {
 	readonly configNotice: GlobalConfigNotice | undefined;
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
+	readonly bgTasks: BgTaskManager;
 	team: Team;
 	/** /** Most recent approval record, used by the panel and logs. */
 	lastApproval: ApprovalRecord | undefined;
@@ -390,6 +393,7 @@ export class StewardRuntime {
 			refreshMemberAvailability: (member) => this.revalidateMemberSessionAvailability(member),
 		});
 		this.worktrees = new WorktreeCoordinator(this.cwd, this.paths, this.pool);
+		this.bgTasks = new BgTaskManager(this.paths, (event) => this.handleBgTaskComplete(event));
 		this.planState = new PlanState(this.paths, () => this.options.onChange?.());
 		this.tracker = new StatusTracker(
 			this.paths,
@@ -595,6 +599,10 @@ export class StewardRuntime {
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
 			replyToManager: (actor, text) => rt.delivery.replyToManager(actor, text),
 			formatReadyQueue: (owner) => rt.delivery.formatReadyQueue(owner),
+			hasRunningBgTasks: (owner) => rt.bgTasks.hasRunning(owner),
+			runningBgTasksOf: (owner) => rt.bgTasks.runningSummariesOf(owner),
+			cancelBgTasksOf: (owner, reason) => rt.bgTasks.cancelOwner(owner, reason),
+			runBgTask: (owner, params, actorGeneration) => rt.runBgTask(owner, params, actorGeneration),
 		};
 	}
 
@@ -915,6 +923,7 @@ export class StewardRuntime {
 		// // so `session_shutdown`'s `takeBossBuffer()` must take it away before the reset (reload branch).
 		// // The quit branch still drops it for now; that is left to a later scope.
 		this.cancelTasks();
+		this.bgTasks.cancelAll("runtime stopped");
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
 	}
@@ -1060,6 +1069,7 @@ export class StewardRuntime {
 		const cleanReason = reason?.trim() || undefined;
 		this.paused = true;
 		this.pausedReason = cleanReason;
+		this.bgTasks.cancelAll("team paused");
 		// // The union only affects "which tasks to start on resume"; it does not feed `workingMembers`/`taskTargets` — leftover-snapshot members are not necessarily running,
 		// // so we must not call `pool.abort` for them. Deduplicate by taskId once; for the same id the current round's snapshot wins (it carries this round's latest started/assigner).
 		// // Skipping the merge simply loses tasks: `resumeWorkInner` next time only hands this list to `resumeTasks(ids)` when `savedTasks` is non-empty.
@@ -2693,6 +2703,179 @@ export class StewardRuntime {
 		return this.delivery.formatReadyQueue(owner);
 	}
 
+	private handleBgTaskComplete(event: BgTaskCompletionEvent): void {
+		if (this.closing || this.stopped) return;
+		const { task, receiptText } = event;
+		if (task.owner === "boss") {
+			this.emitViz({
+				kind: "message",
+				from: "system",
+				to: "boss",
+				toLabel: "boss",
+				messageKind: "system",
+				...(task.taskId ? { taskId: task.taskId } : {}),
+				summary: receiptText,
+			});
+			this.announceToBoss(receiptText, false, {
+				guard: { category: "system", emittedAt: Date.now() },
+			});
+		} else {
+			this.emitViz({
+				kind: "message",
+				from: "system",
+				to: task.owner,
+				toLabel: this.codenameOf(task.owner),
+				messageKind: "system",
+				...(task.taskId ? { taskId: task.taskId } : {}),
+				department: task.ownerDepartment || undefined,
+				summary: receiptText,
+			});
+			this.deliverReceipt(task.owner, receiptText, {
+				from: "steward",
+				department: task.ownerDepartment,
+				generation: task.ownerGeneration,
+				guard: { category: "system", emittedAt: Date.now() },
+			});
+		}
+		this.options.onChange?.();
+	}
+
+	/**
+	 * Execute a managed asynchronous background command (`bg_task`) for Boss or a sitting Manager.
+	 * Enforces role authorization, directory isolation, empty-team / root-repo read-only sandboxing,
+	 * concurrency caps, Git commit-drift tracking, and process-group lifecycle cleanup.
+	 */
+	runBgTask(owner: string, params: BgTaskRequestParams, actorGeneration?: number): BgTaskActionResult {
+		if (this.closing || this.stopped) {
+			return { ok: false, text: "steward is shut down" };
+		}
+		this.reload();
+		const isBoss = owner === "boss";
+		let member: Member | undefined;
+		if (!isBoss) {
+			member = this.team.members[owner];
+			if (!member) {
+				return { ok: false, text: `Refused: unknown member "${owner}".` };
+			}
+			if (actorGeneration !== undefined && (member.generation ?? 1) !== actorGeneration) {
+				return { ok: false, text: "Member session has expired or its generation is stale." };
+			}
+			if (member.role !== "manager") {
+				return { ok: false, text: "Refused: bg_task is only available to boss and department managers." };
+			}
+		}
+
+		const action = params.action ?? (params.command?.trim() ? "start" : "list");
+		if (action === "list") {
+			return this.bgTasks.list(owner);
+		}
+		if (action === "status") {
+			if (!params.id?.trim()) {
+				return { ok: false, text: "Refused: bg_task status requires id (call bg_task({ action: \"list\" }) to see ids)." };
+			}
+			return this.bgTasks.status(owner, params.id, params.tailLines);
+		}
+		if (action === "cancel") {
+			if (!params.id?.trim()) {
+				return { ok: false, text: "Refused: bg_task cancel requires id." };
+			}
+			const res = this.bgTasks.cancel(owner, params.id);
+			if (res.ok) this.options.onChange?.();
+			return res;
+		}
+
+		if (this.isPaused) {
+			return { ok: false, text: "The team is paused; call resume (or /steward resume) before starting a background task." };
+		}
+		const command = params.command?.trim() ?? "";
+		if (!command) {
+			return { ok: false, text: "Refused: bg_task start requires a non-empty command." };
+		}
+
+		let targetDir = this.cwd;
+		let dirLabel = "root";
+		let boundTaskId: string | undefined;
+		let sandboxArgv: string[] | undefined;
+
+		const cleanTaskId = params.taskId?.trim();
+		if (isBoss) {
+			if (cleanTaskId) {
+				const wt = this.worktrees.worktreeOf(cleanTaskId);
+				if (!wt || !existsSync(wt.path)) {
+					return { ok: false, text: `Refused: worktree for task "${cleanTaskId}" does not exist.` };
+				}
+				targetDir = wt.path;
+				dirLabel = isDepartmentWorktree(wt) ? `dept:${wt.department ?? cleanTaskId}` : `task:${wt.taskId}`;
+				boundTaskId = wt.taskId;
+			}
+			const blocked = this.blockedFromEditing();
+			if (blocked) {
+				const gate = this.shellGate(command, this.sandboxed);
+				if (!gate.allow) {
+					return { ok: false, text: blocked };
+				}
+				sandboxArgv = gate.argv;
+				if (dirLabel === "root") dirLabel = "root (read-only)";
+			}
+		} else {
+			const mgr = member!;
+			const mgrDept = (mgr.department ?? "").trim();
+			if (cleanTaskId) {
+				const wt = this.worktrees.worktreeOf(cleanTaskId);
+				if (!wt || !existsSync(wt.path)) {
+					return { ok: false, text: `Refused: worktree for task "${cleanTaskId}" does not exist.` };
+				}
+				const wtDept = this.resolveWorktreeDepartment(wt) ?? "";
+				const inDeptScope = Boolean(
+					mgrDept &&
+						wtDept &&
+						(wtDept === mgrDept ||
+							isSameOrDirectChildDepartment(this.team, mgrDept, wtDept) ||
+							actingSuperiorOfDepartment(this.team, wtDept) === mgr.name),
+				);
+				const authorized = wt.assigner === mgr.name || wt.owner === mgr.name || inDeptScope;
+				if (!authorized) {
+					return { ok: false, text: `Refused: worktree "${cleanTaskId}" is outside your department's scope.` };
+				}
+				targetDir = wt.path;
+				dirLabel = isDepartmentWorktree(wt) ? `dept:${wtDept || mgrDept}` : `task:${wt.taskId}`;
+				boundTaskId = wt.taskId;
+			} else {
+				const deptWt = mgrDept ? this.worktrees.departmentWorktreeOf(mgrDept) : undefined;
+				if (deptWt && existsSync(deptWt.path)) {
+					targetDir = deptWt.path;
+					dirLabel = `dept:${mgrDept}`;
+					boundTaskId = deptWt.taskId;
+				} else if (captureBgGitSnapshot(this.cwd).isGit) {
+					const gate = this.shellGate(command, this.sandboxed);
+					if (!gate.allow) {
+						return {
+							ok: false,
+							text: "Refused: your department has no active worktree yet, so running potentially mutating commands in the root repository is blocked. Call worktree({ action: \"init\" }) first, or run a read-only command.",
+						};
+					}
+					sandboxArgv = gate.argv;
+					dirLabel = "root (read-only)";
+				}
+			}
+		}
+
+		const started = this.bgTasks.start({
+			owner,
+			...(member?.department ? { ownerDepartment: member.department } : {}),
+			...(member ? { ownerGeneration: member.generation ?? 1 } : {}),
+			command,
+			...(params.label?.trim() ? { label: params.label.trim() } : {}),
+			dir: targetDir,
+			dirLabel,
+			...(boundTaskId ? { taskId: boundTaskId } : {}),
+			...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
+			...(sandboxArgv ? { sandboxArgv } : {}),
+		});
+		if (started.ok) this.options.onChange?.();
+		return started;
+	}
+
 	deliverReceipt(
 		route: string,
 		text: string,
@@ -3544,7 +3727,12 @@ export class StewardRuntime {
 	}
 
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string } {
-		return this.worktrees.syncWorktree(taskId, options);
+		const record = this.worktrees.worktreeOf(taskId);
+		const result = this.worktrees.syncWorktree(taskId, options);
+		if (record?.path && ((result.ok && !result.alreadyUpToDate) || (!result.ok && Boolean(pendingGitState(record.path))))) {
+			this.bgTasks.markDirectoryMutated(record.path, `synced ${taskId}`);
+		}
+		return result;
 	}
 
 	private async releaseWorktree(member: string, options?: { requireConfirmed?: boolean }): Promise<string | undefined> {
@@ -3735,6 +3923,7 @@ export class StewardRuntime {
 			...(options?.commit?.trim() ? { commit: options.commit.trim() } : {}),
 		});
 		if (result.ok) {
+			this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merged ${taskId}`);
 			try {
 				markFactMerged(this.paths, taskId);
 			} catch {
@@ -3747,6 +3936,9 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
+		} else if (pendingGitState(resolved.plan.targetDir)) {
+			// A merge conflict still mutates the target checkout with conflict markers; mark any running bg_task tainted.
+			this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merge conflict ${taskId}`);
 		}
 		return result;
 	}

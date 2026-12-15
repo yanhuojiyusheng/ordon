@@ -317,6 +317,8 @@ interface SessionEntry {
 	busy: boolean;
 	/** Whether this turn emitted a collaboration action awaiting a reply (talk / report(blocker) / create_task); cleared by report(done) or when a new run starts. */
 	awaitingReply?: boolean;
+	/** Running `bg_task` ids owned by this manager (used locally by `checkMemberWait` so `wait()` is allowed while a background check is running). */
+	runningBgTasks?: Set<string>;
 	wait?: { deadline: number; notifyHost?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
@@ -443,6 +445,16 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 	}).then((reply) => {
 		const entry = sessions.get(name);
 		if (entry && entry.generation === generation) {
+			if (request.kind === "bg_task" && reply.ok && reply.details) {
+				const runningIds = reply.details.runningIds;
+				if (Array.isArray(runningIds)) {
+					entry.runningBgTasks = new Set(runningIds.filter((bgId): bgId is string => typeof bgId === "string" && Boolean(bgId)));
+				} else if (reply.details.bgTaskAction === "start" && typeof reply.details.checkId === "string") {
+					(entry.runningBgTasks ??= new Set()).add(reply.details.checkId);
+				} else if (reply.details.bgTaskAction === "cancel" && typeof reply.details.checkId === "string") {
+					entry.runningBgTasks?.delete(reply.details.checkId);
+				}
+			}
 			if (
 				(reply.ok &&
 					(request.kind === "talk" ||
@@ -1691,6 +1703,7 @@ async function openMemberSession(
 			const verdict = checkMemberWait({
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),
+				hasRunningBgTasks: Boolean(entry.runningBgTasks && entry.runningBgTasks.size > 0),
 				requestedTasks: request.tasks,
 				delegatedTasks,
 			});
@@ -2226,6 +2239,12 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				entry.doneSealedTaskId = undefined;
+				const rawPromptText = String(cmd.text ?? "");
+				if (entry.runningBgTasks && entry.runningBgTasks.size > 0 && rawPromptText.includes("[BG TASK ")) {
+					for (const match of rawPromptText.matchAll(/^\[BG TASK (?:COMPLETE|FAILED|TIMED OUT)\] (bg-\d+)\b/gm)) {
+						if (match[1]) entry.runningBgTasks.delete(match[1]);
+					}
+				}
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && streaming === "steer" && (entry.session.isStreaming || wasBusy)) {

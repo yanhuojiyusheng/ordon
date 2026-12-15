@@ -226,6 +226,17 @@ export function draftToolGate(record: ToolCallRecord, deps: DraftGateDeps): { bl
 	const name = record.toolName ?? "";
 	if (FIRST_BATCH_ALLOWED_TOOLS.has(name)) return undefined;
 	const args = toolCallArgs(record);
+	if (name === "bg_task") {
+		const rawAction = typeof args?.action === "string" ? args.action.trim() : "";
+		const command = typeof args?.command === "string" ? args.command : undefined;
+		const effectiveAction = rawAction || (command?.trim() ? "start" : "list");
+		if (effectiveAction === "list" || effectiveAction === "status" || effectiveAction === "cancel") {
+			return undefined;
+		}
+		const gate = deps.shellGate?.(command) ?? { allow: false };
+		if (gate.allow) return undefined;
+		return { block: true, reason: deps.blocked };
+	}
 	if (SHELL_TOOLS.has(name)) {
 		const command = typeof args?.command === "string" ? args.command : undefined;
 		const gate = deps.shellGate?.(command) ?? { allow: false };
