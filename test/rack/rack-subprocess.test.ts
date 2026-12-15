@@ -82,9 +82,9 @@ it("rack-subprocess: say appends a receipt into a real child's session without s
 
 it("rack-subprocess: wait-settled on an idle member acknowledges at once and emits a settled event for the tracked prompt id", async () => {
 	const { rack, close } = await bootMember("wait-settled");
-	const events: Array<{ kind?: string; id?: string }> = [];
+	const events: Array<{ kind?: string; id?: string; generation?: number }> = [];
 	rack.onEvent((_session, event) => {
-		events.push(event as { kind?: string; id?: string });
+		events.push(event as { kind?: string; id?: string; generation?: number });
 	});
 	try {
 		const ack = await rack.send({ type: "wait-settled", name: "w1", promptId: "ws-sub-1" }, 15_000);
@@ -93,6 +93,8 @@ it("rack-subprocess: wait-settled on an idle member acknowledges at once and emi
 			await until(() => events.some((event) => event.kind === "settled" && event.id === "ws-sub-1"), 5_000),
 			`the immediate-settle path must still emit the settled event: ${JSON.stringify(events)}`,
 		).toBe(true);
+		const settled = events.find((event) => event.kind === "settled" && event.id === "ws-sub-1");
+		expect(settled?.generation, `the immediate settled event must carry the member generation: ${JSON.stringify(settled)}`).toBe(1);
 	} finally {
 		await close();
 	}

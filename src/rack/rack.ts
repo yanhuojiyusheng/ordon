@@ -1371,7 +1371,7 @@ function realPathOfExisting(file: string): string | undefined {
  * through an outside symlink, and `mkdirSync` + `SessionManager.open` would then create and write files outside the team's storage. This check runs
  * before anything touches the filesystem and compares the *real* locations (a `sessions/<name>` symlink pointing outside is rejected exactly like a
  * `..` escape). The spawn frame carries the **actual** sessions root (`sessionsRoot`, a custom `sessionsDir` is legal); only a frame without it falls
- * back to ``join(stewardRoot, "sessions")`` for older callers, and a frame with neither skips the check (the root is unknown).
+ * back to ``join(stewardRoot, "members")`` for older callers, and a frame with neither skips the check (the root is unknown).
  */
 function sessionFileEscapesSessions(sessionsRoot: string, file: string): boolean {
 	const root = resolve(sessionsRoot);
@@ -2400,7 +2400,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const promptId = String(cmd.promptId ?? "");
 				if (!entry.busy && !entry.wait && entry.pendingSteers.size === 0) {
 					// Already empty: acknowledge at once.
-					if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId } });
+					if (promptId) send({ type: "event", name: entry.name, event: { kind: "settled", id: promptId, generation: entry.generation } });
 					reply(id, true, { settled: true });
 					return;
 				}
