@@ -253,10 +253,10 @@ async function dispatchOneBossTask(
 			: "";
 		const textMsg =
 			result.target === "boss"
-				? `Created root task taskId=${result.taskId} (when it takes ≥3 steps you may call plan to track steps; call finish_task to close it once all sub-tasks and deliveries are done).`
+				? `Created root task taskId=${result.taskId}.`
 				: result.reviewOf
-					? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; readOnly, auto-closes on deliver and records verdict onto ${result.reviewOf}).${warnBlock}`
-					: `Created a task for ${codename}, taskId=${result.taskId} (synced to their [TASKS] block; the report will be written to ${result.reportPath}). After they submit for review, verify it and call finish_task to close.${warnBlock}`;
+					? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}`
+					: `Created task for ${codename}, taskId=${result.taskId} (report: ${result.reportPath}).${warnBlock}`;
 		return {
 			outcome: {
 				index,

@@ -13,6 +13,7 @@ import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./b
 import { findOutOfScopePaths } from "./brief.js";
 import {
 	createTailAlertWake,
+	FooterDeltaTracker,
 	formatReadyQueue,
 	joinCapacityFooter,
 	planCapacityFooter,
@@ -183,6 +184,7 @@ export class DeliveryController {
 	private readonly host: RuntimeHost;
 	private readonly idleCoalesceTimers = new Map<string, { timer: ReturnType<typeof setTimeout>; firstAt: number }>();
 	private readonly tailAlerts = new TailAlertTracker();
+	private readonly footerDelta = new FooterDeltaTracker();
 	/** Single armed wake for the next boss-facing `[Tail-alert]` (see `armTailAlertWake`); re-armed by every outbound footer. */
 	private tailWake: { dueAt: number; cancel: () => void } | undefined;
 	/** Consecutive retries of a wake that rendered nothing or was refused; reset only by a real outbound footer or a delivered wake. */
@@ -221,6 +223,11 @@ export class DeliveryController {
 		if (!this.tailWake) return;
 		this.tailWake.cancel();
 		this.tailWake = undefined;
+	}
+
+	/** Reset outbound `[Capacity]` / `[READY Δ]` / `[Hint]` baseline for one owner (compaction/branch switch) or all owners (stop). */
+	resetFooterDelta(owner?: string): void {
+		this.footerDelta.reset(owner);
 	}
 
 	/**
@@ -269,8 +276,8 @@ export class DeliveryController {
 			return;
 		}
 		// `armWake: false`: this render is not a real footer, so it must not arm or reset the retry budget; this turn alone
-		// decides the next arm below.
-		const decorated = this.decorateOutboundPayload("boss", "", { armWake: false });
+		// decides the next arm below. `forceFull: true` gives a silent-stretch wake a fresh compact `[Capacity]` alongside `[Tail-alert]`.
+		const decorated = this.decorateOutboundPayload("boss", "", { armWake: false, forceFull: true });
 		// Defensive: drop any slot still armed from an earlier turn so this fire owns the next due point.
 		this.cancelTailAlertWake();
 		// The due point is deliberately conservative (it ignores the numeric idle-ratio/straggler-count thresholds), so a wake
@@ -358,8 +365,9 @@ export class DeliveryController {
 		}
 		const live: QueuedFollowUp[] = [];
 		const dropped: QueuedFollowUp[] = [];
+		const validationOpts = { acknowledgedBgTasks: this.host.acknowledgedBgTasks };
 		for (const item of items) {
-			const res = pruneQueuedNotification(item, this.host.assignedTasks, stripCapacityFooter);
+			const res = pruneQueuedNotification(item, this.host.assignedTasks, stripCapacityFooter, validationOpts);
 			if (res.keep) live.push(res.keep);
 			if (res.dropped.length > 0) dropped.push(...res.dropped);
 		}
@@ -381,8 +389,9 @@ export class DeliveryController {
 		}
 		const live: BufferedReceipt[] = [];
 		const dropped: BufferedReceipt[] = [];
+		const validationOpts = { acknowledgedBgTasks: this.host.acknowledgedBgTasks };
 		for (const item of collected) {
-			if (isNotificationStillValid(item.guard, this.host.assignedTasks)) {
+			if (isNotificationStillValid(item.guard, this.host.assignedTasks, validationOpts)) {
 				live.push(item);
 			} else {
 				dropped.push(item);
@@ -412,6 +421,7 @@ export class DeliveryController {
 		this.host.reloadAssignedTasks();
 		if (this.host.taskStore.readFault !== undefined) return 0;
 		const liveTasks = this.host.assignedTasks;
+		const validationOpts = { acknowledgedBgTasks: this.host.acknowledgedBgTasks };
 		const referencesTask = (guard: NotificationGuard | undefined): boolean =>
 			Boolean(guard && guard.taskId === taskId);
 		const pruneEntry = (item: QueuedFollowUp) => {
@@ -419,10 +429,10 @@ export class DeliveryController {
 				if (!item.mergedItems.some((part) => referencesTask(part.guard))) {
 					return { keep: item, dropped: [] };
 				}
-				return pruneQueuedNotification(item, liveTasks, stripCapacityFooter);
+				return pruneQueuedNotification(item, liveTasks, stripCapacityFooter, validationOpts);
 			}
 			if (!referencesTask(item.guard)) return { keep: item, dropped: [] };
-			return pruneQueuedNotification(item, liveTasks, stripCapacityFooter);
+			return pruneQueuedNotification(item, liveTasks, stripCapacityFooter, validationOpts);
 		};
 
 		let evicted = 0;
@@ -448,7 +458,7 @@ export class DeliveryController {
 			}
 		}
 		const droppedBarrier = this.host.waitBarriers.evictCollected(
-			(receipt) => referencesTask(receipt.guard) && !isNotificationStillValid(receipt.guard, liveTasks),
+			(receipt) => referencesTask(receipt.guard) && !isNotificationStillValid(receipt.guard, liveTasks, validationOpts),
 		);
 		if (droppedBarrier.length > 0) {
 			evicted += droppedBarrier.length;
@@ -460,6 +470,54 @@ export class DeliveryController {
 				})),
 			);
 		}
+		return evicted;
+	}
+
+	/**
+	 * Eagerly evict queued `[BG TASK COMPLETE/FAILED/TIMED OUT]` notifications for a terminal `bg-*` task that the owner
+	 * has already inspected (`bg_task({ action: "status" })`) or cancelled, preventing duplicate wakes after flush.
+	 */
+	evictBgCompleteNotifications(bgTaskId: string): number {
+		if (!bgTaskId) return 0;
+		const emptyTasks = new Map<string, never>();
+		const validationOpts = { acknowledgedBgTasks: new Set([bgTaskId]) };
+		const matchesBg = (guard: NotificationGuard | undefined): boolean =>
+			Boolean(guard && guard.category === "bg_complete" && guard.taskId === bgTaskId);
+		const pruneEntry = (item: QueuedFollowUp) => {
+			if (item.mergedItems && item.mergedItems.length > 0) {
+				if (!item.mergedItems.some((part) => matchesBg(part.guard))) {
+					return { keep: item, dropped: [] };
+				}
+				return pruneQueuedNotification(item, emptyTasks, stripCapacityFooter, validationOpts);
+			}
+			if (!matchesBg(item.guard)) return { keep: item, dropped: [] };
+			return pruneQueuedNotification(item, emptyTasks, stripCapacityFooter, validationOpts);
+		};
+
+		let evicted = 0;
+		const droppedReplay = this.host.pruneReplayedBoss(pruneEntry);
+		if (droppedReplay.length > 0) {
+			evicted += droppedReplay.length;
+			this.settleDroppedNotifications("boss", droppedReplay);
+		}
+		const owners = new Set([
+			...this.host.steerBatcher.owners(),
+			...this.host.followUpBatcher.owners(),
+		]);
+		for (const owner of owners) {
+			const droppedSteer = this.host.steerBatcher.prune(pruneEntry, owner);
+			const droppedFollow = this.host.followUpBatcher.prune(pruneEntry, owner);
+			const dropped = [...droppedSteer, ...droppedFollow];
+			if (dropped.length > 0) {
+				evicted += dropped.length;
+				this.settleDroppedNotifications(owner, dropped);
+			}
+			if (!this.host.steerBatcher.has(owner) && !this.host.followUpBatcher.has(owner)) {
+				this.cancelIdleCoalesce(owner);
+			}
+		}
+		const droppedBarrier = this.host.waitBarriers.evictCollected((receipt) => matchesBg(receipt.guard));
+		evicted += droppedBarrier.length;
 		return evicted;
 	}
 
@@ -511,7 +569,10 @@ export class DeliveryController {
 		this.markReceiptsDoneFor(persisted);
 	}
 
-	private buildCapacityInput(owner: string): CapacityInput | undefined {
+	private buildCapacityInput(
+		owner: string,
+		options: { includeDeltaTracker?: boolean; forceFull?: boolean } = {},
+	): CapacityInput | undefined {
 		this.host.reloadAssignedTasks();
 		if (this.host.taskStore.readFault !== undefined) {
 			// Fail closed on capacity claims when `tasks.json` is corrupt/unreadable: never claim "0/N busy (idle)" or block receipt delivery.
@@ -578,13 +639,15 @@ export class DeliveryController {
 			runningBgTasks: this.host.runningBgTasksOf(owner),
 			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
 			alertTracker: this.tailAlerts,
+			...(options.includeDeltaTracker !== false ? { deltaTracker: this.footerDelta } : {}),
+			...(options.forceFull ? { forceFull: true } : {}),
 		};
 	}
 
-	formatCapacityFooter(owner: string): string {
+	formatCapacityFooter(owner: string, options: { forceFull?: boolean } = {}): string {
 		if (this.host.closing || this.host.stopped || this.host.isPaused) return "";
 		try {
-			const input = this.buildCapacityInput(owner);
+			const input = this.buildCapacityInput(owner, { forceFull: options.forceFull ?? true });
 			if (!input) return "";
 			const planned = planCapacityFooter(input);
 			planned.commit();
@@ -597,26 +660,27 @@ export class DeliveryController {
 
 	/** Render the standalone uncapped `[READY]` actionable queue + `[Capacity]` for `get_task({ section: "ready" })` (`undefined` if ledger unreadable). */
 	formatReadyQueue(owner = "boss"): string | undefined {
-		const input = this.buildCapacityInput(owner);
+		const input = this.buildCapacityInput(owner, { includeDeltaTracker: false });
 		if (!input) return undefined;
 		return formatReadyQueue(input, { maxRows: Number.POSITIVE_INFINITY, includeCapacity: true });
 	}
 
 	/**
-	 * Decorate an outbound payload with the `[Capacity]` footer. `commit()` settles the alert lease after the send succeeded;
-	 * `release()` must run on every refusal/failure path so the next flush (or a later macrotask retry) still carries `[Tail-alert]`.
+	 * Decorate an outbound payload with the `[Capacity]` / `[READY]` / `[READY Δ]` footer. `commit()` settles the alert and delta
+	 * leases after the send succeeded; `release()` must run on every refusal/failure path so the next flush (or a later macrotask
+	 * retry) still carries the same delta, `[Hint]`, and `[Tail-alert]`.
 	 */
 	private decorateOutboundPayload(
 		owner: string,
 		payload: string,
-		options: { armWake?: boolean } = {},
+		options: { armWake?: boolean; forceFull?: boolean } = {},
 	): { text: string; commit: () => void; release: () => void; footer: string } {
 		const clean = stripCapacityFooter(payload);
 		if (this.host.closing || this.host.stopped || this.host.isPaused) {
 			return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 		}
 		try {
-			const input = this.buildCapacityInput(owner);
+			const input = this.buildCapacityInput(owner, { forceFull: options.forceFull });
 			if (!input) return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 			const planned = planCapacityFooter(input);
 			// The wake fire path renders a payload without any addressee, so it must not count as a real outbound footer:
@@ -4495,8 +4559,8 @@ export class DeliveryController {
 			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 			: "";
 		const createdText = result.reviewOf
-			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, readOnly, auto-closes on deliver and records verdict onto ${result.reviewOf}).${warn}${loopHint}`
-			: `Created a task for ${target.codename} (task ${result.taskId}); call finish_task to settle it once they submit for acceptance.${warn}${loopHint}`;
+			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${loopHint}`
+			: `Created task for ${target.codename} (task ${result.taskId}).${warn}${loopHint}`;
 		return {
 			ok: true,
 			text: createdText,

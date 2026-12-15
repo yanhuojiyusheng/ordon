@@ -296,8 +296,13 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 	expect(yanRow.lastBlockerText).toContain("Blocked on token");
 	expect(yanRow.lastBlockerText).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
 	expect(yanRow.lastBlockerAt).toBeGreaterThan(0);
+	// New blocker immediately surfaces in full via `[READY Δ]` with redacted text
+	const blockerReceipt = bossPayloads.at(-1) ?? "";
+	expect(blockerReceipt).toContain("[READY Δ]");
+	expect(blockerReceipt).toContain(`+ BLOCKED  ${activeTask.taskId}  yan  settings panel  blocker: Blocked on token`);
+	expect(blockerReceipt).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
 
-	// 2) Deliver on isolated worktree caches diff stat + redacted verification summary & emits slim `[next]` hint + `[READY]`
+	// 2) Deliver on isolated worktree caches diff stat + redacted verification summary & emits slim `[next]` hint + incremental `[READY Δ]`
 	bossPayloads.length = 0;
 	const delWt = await rt.handleMemberRpc("bai", {
 		kind: "deliver",
@@ -316,9 +321,10 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 	expect(wtReceipt).toContain(`\n[next] finish_task({ taskId: "${wtTask.taskId}", merge: true }) | rework_task`);
 	expect(wtReceipt).not.toContain("The other side has submitted for acceptance");
 	expect(wtReceipt).toContain("[git diff");
-	expect(wtReceipt).toContain("[READY]");
-	expect(wtReceipt).toContain(`${wtTask.taskId}  bai  parser fix  v1  wt:+2/-1  pnpm test parser -> 12/12 passed`);
-	expect(wtReceipt).toContain(`${activeTask.taskId}  yan  settings panel  blocker: Blocked on token`);
+	expect(wtReceipt).toContain("[READY Δ]");
+	expect(wtReceipt).toContain(`+ ACCEPT  ${wtTask.taskId}  bai  parser fix  v1  wt:+2/-1  pnpm test parser -> 12/12 passed`);
+	// Unchanged blocker already sent on wake #1 is NOT repeated verbatim on wake #2
+	expect(wtReceipt).not.toContain(`${activeTask.taskId}  yan  settings panel  blocker: Blocked on token`);
 	expect(wtReceipt).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
 
 	const ledgerAfterDeliver = readTaskLedger(rt.paths);

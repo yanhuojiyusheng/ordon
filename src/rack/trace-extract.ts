@@ -274,7 +274,11 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	if (trimmed.startsWith("[steward 批量回执") || trimmed.startsWith("[steward batch receipt")) {
 		return { kind: "receipt", from: "system" };
 	}
-	if (trimmed.startsWith("[Capacity]") || trimmed.startsWith("[Tail-alert]")) {
+	if (
+		trimmed.startsWith("[Capacity]") ||
+		trimmed.startsWith("[Tail-alert]") ||
+		((trimmed.startsWith("[READY]") || trimmed.startsWith("[READY Δ]")) && trimmed.includes("\n[Tail-alert]"))
+	) {
 		return { kind: "receipt", from: "tail_alert" };
 	}
 	if (

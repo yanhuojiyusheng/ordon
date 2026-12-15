@@ -243,7 +243,8 @@ it("boss queues: finish_task eagerly evicts stale deliver notifications, skips e
 		expect(delivered).not.toContain(tA.taskId);
 		expect(delivered).not.toContain("Still investigating A");
 		expect(delivered).not.toContain("Temporary blocker on A");
-		expect(delivered).toContain(`awaiting_acceptance: 1 (${tB.taskId})`);
+		expect(delivered).toContain("ACCEPT (1)");
+		expect(delivered).toContain(`  ${tB.taskId}  w2`);
 		expect((delivered.match(/\[Capacity\]/g) ?? []).length).toBe(1);
 
 		// Now queue a second delivery scenario where ALL buffered items become stale before flush -> zero wakes!
@@ -643,7 +644,8 @@ it("capacity & tail-alert coalescing: merges multi-task awaiting_acceptance into
 		alertTracker: tracker,
 	});
 	expect(duringCd).toContain("[Capacity]");
-	expect(duringCd).toContain("awaiting_acceptance: 1 (t-c)");
+	expect(duringCd).toContain("ACCEPT (1)");
+	expect(duringCd).toContain("  t-c  w3");
 	expect(duringCd).not.toContain("[Tail-alert]");
 
 	// Scheduler defers boss's next due wake to the end of the 5-minute owner cooldown

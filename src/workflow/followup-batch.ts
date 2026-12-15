@@ -61,10 +61,16 @@ export interface NotificationTaskStateView {
 	reworkCount?: number;
 }
 
+export interface NotificationValidationOptions {
+	/** Terminal `bg_task` ids already inspected/cancelled by their owner, whose queued completion notices should be dropped. */
+	acknowledgedBgTasks?: ReadonlySet<string>;
+}
+
 /**
  * Pure validity predicate checked right before injecting a buffered notification (and during eager task-transition eviction).
  *
  * - Untagged items (`guard === undefined`), `"talk"`, and `"system"` notices are always kept.
+ * - `"bg_complete"` is dropped once its `bg-*` id has already been inspected (`status`) or cancelled by the owner.
  * - `"deliver"` is valid only while the task still exists in `pending_review` on the same deliverable version & rework round.
  * - `"progress"`, `"blocker"`, and `"stall"` are valid only while the task still exists in `"active"`/`"queued"` (`reportedDone !== true`)
  *   on the same rework round & deliverable version — once delivered into `pending_review`, reworked, or closed, they are dropped as stale.
@@ -73,10 +79,14 @@ export interface NotificationTaskStateView {
 export function isNotificationStillValid(
 	guard: NotificationGuard | undefined,
 	tasks: ReadonlyMap<string, NotificationTaskStateView>,
+	options?: NotificationValidationOptions,
 ): boolean {
 	if (!guard) return true;
 	if (guard.category === "talk" || guard.category === "system") return true;
 	if (!guard.taskId) return true;
+	if (guard.category === "bg_complete") {
+		return !options?.acknowledgedBgTasks?.has(guard.taskId);
+	}
 	const live = tasks.get(guard.taskId);
 	if (guard.category === "deliver") {
 		if (!live || live.state !== "pending_review") return false;
@@ -117,12 +127,13 @@ export function pruneQueuedNotification(
 	item: QueuedFollowUp,
 	tasks: ReadonlyMap<string, NotificationTaskStateView>,
 	stripFooter?: (text: string) => string,
+	options?: NotificationValidationOptions,
 ): FollowUpPruneResult {
 	if (item.mergedItems && item.mergedItems.length > 0) {
 		const liveParts: QueuedFollowUp[] = [];
 		const droppedParts: QueuedFollowUp[] = [];
 		for (const part of item.mergedItems) {
-			const res = pruneQueuedNotification(part, tasks, stripFooter);
+			const res = pruneQueuedNotification(part, tasks, stripFooter, options);
 			if (res.keep) liveParts.push(res.keep);
 			if (res.dropped.length > 0) droppedParts.push(...res.dropped);
 		}
@@ -159,7 +170,7 @@ export function pruneQueuedNotification(
 		else delete rebuilt.receiptsDone;
 		return { keep: rebuilt, dropped: droppedParts };
 	}
-	if (!isNotificationStillValid(item.guard, tasks)) {
+	if (!isNotificationStillValid(item.guard, tasks, options)) {
 		return { dropped: [item] };
 	}
 	return { keep: item, dropped: [] };

@@ -136,8 +136,9 @@ it("capacity & READY queue move active reviewOf subjects into REVIEWING, suppres
 	];
 
 	const footerReviewing = buildCapacityFooter({ owner: "boss", team, tasks: reviewingTasks, now });
-	expect(footerReviewing).toContain("reviewing: 1 (t-104)");
+	expect(footerReviewing).toContain("[Capacity] W 0/2 (idle: w1, w2) · R 1/2 (idle: r2)");
 	expect(footerReviewing).not.toContain("awaiting_acceptance:");
+	expect(footerReviewing).not.toContain("reviewing:");
 	expect(footerReviewing).toContain("REVIEWING (1)");
 	expect(footerReviewing).toContain("t-104  w1  Fix temp release  v2  r1 · 2m14s");
 	expect(footerReviewing).not.toContain("ACCEPT (");
@@ -173,7 +174,7 @@ it("capacity & READY queue move active reviewOf subjects into REVIEWING, suppres
 		},
 	];
 	const footerPassed = buildCapacityFooter({ owner: "boss", team, tasks: passedTasks, now });
-	expect(footerPassed).toContain("awaiting_acceptance: 1 (t-104)");
+	expect(footerPassed).toContain("[Capacity] W 0/2 (idle: w1, w2) · R 0/2 (idle: r1, r2)");
 	expect(footerPassed).not.toContain("t-rev-1");
 	expect(footerPassed).toContain("ACCEPT (1)");
 	expect(footerPassed).toContain("Review passed (r1)");
@@ -391,11 +392,12 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	expect(archivedRev1?.reviewOf).toBe(workerTaskId);
 	expect(archivedRev1?.outcome).toBe("done");
 
-	// Boss receipt points straight to rework_task on workerTaskId, and READY puts workerTaskId in BLOCKED
+	// Boss receipt points straight to rework_task on workerTaskId, and incremental READY Δ moves workerTaskId to BLOCKED
 	const crReceipt = bossPayloads.find((p) => p.includes(rev1TaskId))!;
 	expect(crReceipt).toContain(`review of ${workerTaskId} complete · Changes Required · auto-closed`);
 	expect(crReceipt).toContain(`rework_task({ taskId: "${workerTaskId}"`);
-	expect(crReceipt).toContain("BLOCKED (1)");
+	expect(crReceipt).toContain("[READY Δ] B:1 · A:0 · R:0");
+	expect(crReceipt).toContain(`+ BLOCKED  ${workerTaskId}`);
 	expect(crReceipt).toContain("changes required by chen: export must be const v = 3");
 	expect(crReceipt).not.toContain("ACCEPT (");
 

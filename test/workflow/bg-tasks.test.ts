@@ -123,7 +123,7 @@ it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift a
 	// 2) While running (and with 0 active members), checkBossWait allows `wait()` and `[Capacity]` shows the running bg chip
 	expect(rt.checkBossWait({ mode: "any" }, false)).toEqual({ allowed: true });
 	const capWhileRunning = rt.formatCapacityFooter("boss");
-	expect(capWhileRunning).toContain("bg: 1 running (bg-1: quick check");
+	expect(capWhileRunning).toContain("BG 1 (bg-1: quick check");
 
 	// 3) Wait for automatic completion receipt
 	await waitFor(() => bossPayloads.some((p) => p.includes("[BG TASK COMPLETE] bg-1")));

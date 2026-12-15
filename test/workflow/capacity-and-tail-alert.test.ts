@@ -91,9 +91,10 @@ it("capacity: formats role-grouped idle/busy capacity while preserving direct-ch
 		isUnavailable: (name) => name === "fix-paused",
 		now,
 	});
-	expect(mgrFooter).toContain("[Capacity] workers 1/3 busy (busy: fix-two; idle: fix-one, fix-three)");
-	expect(mgrFooter).toContain("reviewers 0/1 busy (idle: dev-rev)");
-	expect(mgrFooter).toContain("awaiting_acceptance: 1 (t-fix-1)");
+	expect(mgrFooter).toContain("[Capacity] W 1/3 (idle: fix-one, fix-three) · R 0/1 (idle: dev-rev)");
+	expect(mgrFooter).toContain("ACCEPT (1)");
+	expect(mgrFooter).toContain("t-fix-1");
+	expect(mgrFooter).not.toContain("awaiting_acceptance:");
 	expect(mgrFooter).not.toContain("fix-paused");
 	expect(mgrFooter).not.toContain("[Tail-alert]");
 
@@ -105,7 +106,7 @@ it("capacity: formats role-grouped idle/busy capacity while preserving direct-ch
 		isUnavailable: (name) => name === "fix-paused",
 		now,
 	});
-	expect(bossFooter).toContain("direct: workers 0/1 busy (idle: direct-w) · explorers 0/1 busy (idle: direct-e)");
+	expect(bossFooter).toContain("direct: W 0/1 (idle: direct-w) · E 0/1 (idle: direct-e)");
 	expect(bossFooter).toContain("dev[mgr:dev-lead · w 1/3, r 0/1 · review:1]");
 	expect(bossFooter).toContain("audit[mgr:audit-lead · r 0/2 · idle]");
 	expect(bossFooter).not.toContain("fix-one");
@@ -471,9 +472,10 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 		expect(bossPayloads).toHaveLength(1);
 		const merged = bossPayloads[0]!;
 		expect((merged.match(/\[Capacity\]/g) ?? []).length).toBe(1);
-		expect(merged).toContain("workers 0/3 busy (idle: w1, w2, w3)");
-		expect(merged).toContain("reviewers 0/1 busy (idle: r1)");
-		expect(merged).toContain(`awaiting_acceptance: 1 (${t1.taskId})`);
+		expect(merged).toContain("W 0/3 (idle: w1, w2, w3)");
+		expect(merged).toContain("R 0/1 (idle: r1)");
+		expect(merged).toContain("ACCEPT (1)");
+		expect(merged).toContain(t1.taskId);
 		expect(merged).toContain(`[Tail-alert] ${t1.taskId} awaits your acceptance`);
 
 		// 4) Corrupt ledger on disk: receipt delivery still succeeds and omits `[Capacity]` rather than throwing or falsely claiming idle capacity

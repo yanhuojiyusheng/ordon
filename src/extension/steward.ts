@@ -2100,6 +2100,9 @@ export default function (pi: ExtensionAPI) {
 			const raw = event as { args?: unknown; input?: unknown };
 			runtime?.refreshRepoMap(toolArgsPath((raw.args ?? raw.input) as Record<string, unknown> | undefined));
 		}
+		if (ui?.inMode && !event.isError && event.toolName === "compress") {
+			runtime?.resetFooterDelta("boss");
+		}
 		if (ui?.inMode && runtime) {
 			const activeRuntime = runtime;
 			const reminder = bossPlanReminder.maybeBuildReminder(
@@ -2178,7 +2181,7 @@ export default function (pi: ExtensionAPI) {
 					)
 				: "";
 			const progress = runtime?.formatActiveProgress("boss") ?? "";
-			const capacityFooter = runtime?.formatCapacityFooter("boss") ?? "";
+			const capacityFooter = runtime?.formatCapacityFooter("boss", { forceFull: true }) ?? "";
 			// The wake-up body goes into the boss context: class A, English only.
 			const wakeMsg = progress
 				? `[steward] Wait timeout${suffix}. Current in-flight progress:\n${progress}\nSync progress with the user, adjust assignments, or keep waiting as needed.${capacityFooter}`
@@ -2200,6 +2203,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", (event, ctx) => {
 		live.clear(sessionKey(ctx));
 		bossPlanReminder.onCompacted();
+		runtime?.resetFooterDelta("boss");
 		const trace = bossTrace.onCompaction(event?.compactionEntry, {
 			sessionId: ctx?.sessionManager?.getSessionId?.(),
 		});
@@ -2210,6 +2214,7 @@ export default function (pi: ExtensionAPI) {
 		clearBossWakingGuard();
 		live.clear(sessionKey(ctx));
 		bossPlanReminder.reset();
+		runtime?.resetFooterDelta("boss");
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
 		const trace = bossTrace.onBranchSummary(event?.summaryEntry, {

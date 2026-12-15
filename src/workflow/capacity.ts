@@ -41,8 +41,20 @@ export const TAIL_IDLE_RATIO_THRESHOLD = 0.6;
 export const READY_FOOTER_MAX_ROWS = 8;
 
 const MAX_TRACKED_ALERTS = 128;
-const CAPACITY_FOOTER_RE =
-	/(?:^|\n\n)\[Capacity\][^\n]*(?:\n\[READY\](?:\n(?:ACCEPT|BLOCKED|REVIEWING|  )[^\n]*)*)?(?:\n\[Hint\][^\n]*)?(?:\n\[Tail-alert\][^\n]*)?$/;
+const READY_BLOCK_PATTERN = String.raw`\[READY(?: Δ)?\][^\n]*(?:\n(?:ACCEPT|BLOCKED|REVIEWING|  )[^\n]*)*`;
+const HINT_LINE_PATTERN = String.raw`\[Hint\][^\n]*`;
+const TAIL_ALERT_LINE_PATTERN = String.raw`\[Tail-alert\][^\n]*`;
+const CAPACITY_FOOTER_RE = new RegExp(
+	String.raw`(?:^|\n\n)(?:` +
+		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${READY_BLOCK_PATTERN}(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${HINT_LINE_PATTERN}(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${TAIL_ALERT_LINE_PATTERN}` +
+		String.raw`)$`,
+);
 const DELIVERABLE_HEADING_RE = /^#{1,6}\s+(?:summary|problem|rework\s*response|approach|changes|verification|risks)\s*$/i;
 const VERDICT_PREFIX_RE =
 	/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|gaps[\s_-]+found|missing[\s_-]+gaps|accepted|approved|lgtm|pass(?:ed)?|fail(?:ed)?|需修改|需要修改|打回|不通过|存在缺口|发现缺口|审查通过|验收通过|通过)\s*[:：\-—–·]?\s*/i;
@@ -115,6 +127,10 @@ export interface CapacityInput {
 	isUnavailable?: (memberName: string) => boolean;
 	now?: number;
 	alertTracker?: TailAlertTracker;
+	/** Optional per-owner delta tracker enabling compact incremental `[READY Δ]`, unchanged `[Capacity]` omission, and `[Hint]` edge dedupe. */
+	deltaTracker?: FooterDeltaTracker;
+	/** When `true`, bypass delta omission and emit a complete `[Capacity]` + `[READY]` snapshot (still updating the tracker baseline on commit). */
+	forceFull?: boolean;
 }
 
 /**
@@ -321,6 +337,110 @@ export class TailAlertTracker {
 	}
 }
 
+export type ReadyBucket = "blocked" | "accept" | "reviewing";
+
+export interface ReadyItemSnapshot {
+	taskId: string;
+	bucket: ReadyBucket;
+	/** Stable fingerprint for change detection (excludes ticking elapsed durations). */
+	fingerprint: string;
+}
+
+interface OwnerFooterBaseline {
+	/** Normalized `[Capacity]` signature (excludes ticking bg_task elapsed durations). */
+	capacitySig: string;
+	/** Direct-tier & vacant-department idle members shown in the last committed snapshot. */
+	idleMembers: Set<string>;
+	/** Last committed `[READY]` items keyed by `taskId`. */
+	readyItems: Map<string, ReadyItemSnapshot>;
+}
+
+/**
+ * Per-runtime incremental delta & `[Hint]` edge-dedupe tracker for outbound Boss/Manager footers.
+ *
+ * Uses commit-on-send semantics (mirroring `TailAlertTracker`): planning a footer never mutates the committed
+ * baseline, and `[Hint]` edges are protected by a short in-flight lease that is confirmed on `commit()` or released
+ * on `release()` so failed/refused sends never drop deltas or hints. Call `reset(owner)` on compaction or session-tree
+ * switches so the next wake emits a fresh complete snapshot.
+ */
+export class FooterDeltaTracker {
+	private readonly baselines = new Map<string, OwnerFooterBaseline>();
+	private readonly seenHintEdges = new Set<string>();
+	private readonly hintLeases = new Map<string, number>();
+
+	getBaseline(owner: string): OwnerFooterBaseline | undefined {
+		return this.baselines.get(owner);
+	}
+
+	commitBaseline(owner: string, baseline: OwnerFooterBaseline): void {
+		if (this.baselines.size >= MAX_TRACKED_ALERTS && !this.baselines.has(owner)) {
+			const oldest = this.baselines.keys().next();
+			if (!oldest.done) this.baselines.delete(oldest.value);
+		}
+		this.baselines.set(owner, baseline);
+	}
+
+	private hintLeaseHeld(key: string, now: number): boolean {
+		const armedAt = this.hintLeases.get(key);
+		if (armedAt === undefined) return false;
+		if (now - armedAt < TAIL_ALERT_LEASE_MS) return true;
+		this.hintLeases.delete(key);
+		return false;
+	}
+
+	/** Reserve leases for all not-yet-seen `[Hint]` edges in `keys`. Returns the newly reserved keys, or empty if all were already seen/leased. */
+	reserveHintEdges(keys: readonly string[], now: number): Array<{ key: string; token: number }> {
+		const reserved: Array<{ key: string; token: number }> = [];
+		for (const key of keys) {
+			if (this.seenHintEdges.has(key) || this.hintLeaseHeld(key, now)) continue;
+			this.hintLeases.set(key, now);
+			reserved.push({ key, token: now });
+		}
+		return reserved;
+	}
+
+	confirmHintEdges(entries: ReadonlyArray<{ key: string; token: number }>): void {
+		for (const { key, token } of entries) {
+			if (this.hintLeases.get(key) !== token) continue;
+			this.hintLeases.delete(key);
+			if (this.seenHintEdges.has(key)) continue;
+			if (this.seenHintEdges.size >= MAX_TRACKED_ALERTS) {
+				const oldest = this.seenHintEdges.values().next();
+				if (!oldest.done) this.seenHintEdges.delete(oldest.value);
+			}
+			this.seenHintEdges.add(key);
+		}
+	}
+
+	releaseHintEdges(entries: ReadonlyArray<{ key: string; token: number }>): void {
+		for (const { key, token } of entries) {
+			if (this.hintLeases.get(key) === token) this.hintLeases.delete(key);
+		}
+	}
+
+	/** Drop one owner's baseline & hint history (e.g. after compaction/branch switch), or clear all owners when omitted. */
+	reset(owner?: string): void {
+		if (owner === undefined) {
+			this.clear();
+			return;
+		}
+		this.baselines.delete(owner);
+		const prefix = `${owner}\0`;
+		for (const key of [...this.seenHintEdges]) {
+			if (key.startsWith(prefix)) this.seenHintEdges.delete(key);
+		}
+		for (const key of [...this.hintLeases.keys()]) {
+			if (key.startsWith(prefix)) this.hintLeases.delete(key);
+		}
+	}
+
+	clear(): void {
+		this.baselines.clear();
+		this.seenHintEdges.clear();
+		this.hintLeases.clear();
+	}
+}
+
 interface RoleBucket {
 	busy: string[];
 	idle: string[];
@@ -351,25 +471,19 @@ function formatNameSample(names: readonly string[], limit: number): string {
 	return `${names.slice(0, limit).join(", ")}, +${names.length - limit}`;
 }
 
-function formatDirectBuckets(buckets: RoleBuckets): string {
+function formatDirectBuckets(buckets: RoleBuckets, showIdleNames: boolean): string {
 	const parts: string[] = [];
 	const entries: Array<[label: string, bucket: RoleBucket]> = [
-		["workers", buckets.worker],
-		["reviewers", buckets.reviewer],
-		["explorers", buckets.explorer],
+		["W", buckets.worker],
+		["R", buckets.reviewer],
+		["E", buckets.explorer],
 	];
 	for (const [label, bucket] of entries) {
 		const total = bucket.busy.length + bucket.idle.length;
 		if (total === 0) continue;
-		const details: string[] = [];
-		if (bucket.busy.length > 0 && bucket.busy.length <= 2) {
-			details.push(`busy: ${bucket.busy.join(", ")}`);
-		}
-		if (bucket.idle.length > 0) {
-			details.push(`idle: ${formatNameSample(bucket.idle, 4)}`);
-		}
-		const detailPart = details.length > 0 ? ` (${details.join("; ")})` : "";
-		parts.push(`${label} ${bucket.busy.length}/${total} busy${detailPart}`);
+		const idlePart =
+			showIdleNames && bucket.idle.length > 0 ? ` (idle: ${formatNameSample(bucket.idle, 4)})` : "";
+		parts.push(`${label} ${bucket.busy.length}/${total}${idlePart}`);
 	}
 	return parts.join(" · ");
 }
@@ -490,20 +604,21 @@ function formatDeptRoleCount(
 	shortLabel: string,
 	bucket: RoleBucket,
 	vacantDirectBucket?: RoleBucket,
+	showIdleNames = true,
 ): string | undefined {
 	const total = bucket.busy.length + bucket.idle.length;
 	if (total === 0) return undefined;
-	const idleDirect = vacantDirectBucket?.idle ?? [];
+	const idleDirect = showIdleNames ? (vacantDirectBucket?.idle ?? []) : [];
 	const idleHint = idleDirect.length > 0 ? ` (idle: ${formatNameSample(idleDirect, 3)})` : "";
 	return `${shortLabel} ${bucket.busy.length}/${total}${idleHint}`;
 }
 
-function formatDeptSummaryChip(s: DeptSummary): string {
+function formatDeptSummaryChip(s: DeptSummary, showIdleNames = true): string {
 	const isVacant = !s.managerName;
 	const roleCounts = [
-		formatDeptRoleCount("w", s.buckets.worker, isVacant ? s.directVacantBuckets.worker : undefined),
-		formatDeptRoleCount("r", s.buckets.reviewer, isVacant ? s.directVacantBuckets.reviewer : undefined),
-		formatDeptRoleCount("e", s.buckets.explorer, isVacant ? s.directVacantBuckets.explorer : undefined),
+		formatDeptRoleCount("w", s.buckets.worker, isVacant ? s.directVacantBuckets.worker : undefined, showIdleNames),
+		formatDeptRoleCount("r", s.buckets.reviewer, isVacant ? s.directVacantBuckets.reviewer : undefined, showIdleNames),
+		formatDeptRoleCount("e", s.buckets.explorer, isVacant ? s.directVacantBuckets.explorer : undefined, showIdleNames),
 	].filter((part): part is string => Boolean(part));
 
 	const mgrTag = s.managerName
@@ -694,7 +809,11 @@ function formatActiveReviewersTag(reviews: readonly CapacityTaskView[], now: num
 }
 
 interface ReadyQueueRow {
+	taskId: string;
+	bucket: ReadyBucket;
 	line: string;
+	/** Stable content fingerprint excluding ticking elapsed durations (for `[READY Δ]` change detection). */
+	fingerprint: string;
 	priority: number;
 	createdAt: number;
 }
@@ -749,7 +868,15 @@ function collectReadyQueueRows(
 
 		if (blockReason) {
 			const cols = [task.taskId, task.target, ...(label ? [label] : []), blockReason];
-			blocked.push({ line: `  ${cols.join("  ")}`, priority: blockPriority, createdAt: task.createdAt });
+			const line = `  ${cols.join("  ")}`;
+			blocked.push({
+				taskId: task.taskId,
+				bucket: "blocked",
+				line,
+				fingerprint: line,
+				priority: blockPriority,
+				createdAt: task.createdAt,
+			});
 			continue;
 		}
 
@@ -769,7 +896,18 @@ function collectReadyQueueRows(
 					...(versionTag ? [versionTag] : []),
 					formatActiveReviewersTag(activeReviews, now),
 				];
-				reviewing.push({ line: `  ${cols.join("  ")}`, priority: 0, createdAt: task.createdAt });
+				const stableReviewers = activeReviews
+					.map((r) => `${r.taskId}:${r.target}`)
+					.sort()
+					.join(",");
+				reviewing.push({
+					taskId: task.taskId,
+					bucket: "reviewing",
+					line: `  ${cols.join("  ")}`,
+					fingerprint: `${task.taskId}|${task.target}|${label ?? ""}|${versionTag ?? ""}|${stableReviewers}`,
+					priority: 0,
+					createdAt: task.createdAt,
+				});
 				continue;
 			}
 
@@ -789,7 +927,15 @@ function collectReadyQueueRows(
 					...(versionTag ? [versionTag] : []),
 					reason,
 				];
-				blocked.push({ line: `  ${cols.join("  ")}`, priority: 2, createdAt: task.createdAt });
+				const line = `  ${cols.join("  ")}`;
+				blocked.push({
+					taskId: task.taskId,
+					bucket: "blocked",
+					line,
+					fingerprint: line,
+					priority: 2,
+					createdAt: task.createdAt,
+				});
 				continue;
 			}
 
@@ -812,7 +958,15 @@ function collectReadyQueueRows(
 				...(verdictTag ? [verdictTag] : []),
 				...(evidence ? [evidence] : []),
 			];
-			accept.push({ line: `  ${cols.join("  ")}`, priority: 0, createdAt: task.createdAt });
+			const line = `  ${cols.join("  ")}`;
+			accept.push({
+				taskId: task.taskId,
+				bucket: "accept",
+				line,
+				fingerprint: line,
+				priority: 0,
+				createdAt: task.createdAt,
+			});
 		}
 	}
 
@@ -820,6 +974,73 @@ function collectReadyQueueRows(
 	accept.sort((a, b) => a.createdAt - b.createdAt);
 	reviewing.sort((a, b) => a.createdAt - b.createdAt);
 	return { blocked, accept, reviewing };
+}
+
+function readySnapshotMapOf(rows: {
+	blocked: readonly ReadyQueueRow[];
+	accept: readonly ReadyQueueRow[];
+	reviewing: readonly ReadyQueueRow[];
+}): Map<string, ReadyItemSnapshot> {
+	const map = new Map<string, ReadyItemSnapshot>();
+	for (const list of [rows.blocked, rows.accept, rows.reviewing]) {
+		for (const row of list) {
+			map.set(row.taskId, { taskId: row.taskId, bucket: row.bucket, fingerprint: row.fingerprint });
+		}
+	}
+	return map;
+}
+
+const READY_BUCKET_TAG: Record<ReadyBucket, string> = {
+	blocked: "BLOCKED",
+	accept: "ACCEPT",
+	reviewing: "REVIEWING",
+};
+
+const READY_BUCKET_ORDER: Record<ReadyBucket, number> = {
+	blocked: 0,
+	accept: 1,
+	reviewing: 2,
+};
+
+function renderReadyDeltaBlock(
+	rows: { blocked: readonly ReadyQueueRow[]; accept: readonly ReadyQueueRow[]; reviewing: readonly ReadyQueueRow[] },
+	prevReady: ReadonlyMap<string, ReadyItemSnapshot>,
+	maxRows: number,
+): string {
+	const currentIds = new Set<string>();
+	const deltaLines: string[] = [];
+
+	// Added or changed rows in priority order: BLOCKED -> ACCEPT -> REVIEWING
+	for (const list of [rows.blocked, rows.accept, rows.reviewing]) {
+		for (const row of list) {
+			currentIds.add(row.taskId);
+			const prev = prevReady.get(row.taskId);
+			if (!prev || prev.bucket !== row.bucket || prev.fingerprint !== row.fingerprint) {
+				deltaLines.push(`  + ${READY_BUCKET_TAG[row.bucket]}  ${row.line.trimStart()}`);
+			}
+		}
+	}
+
+	// Removed rows (tasks that left all READY buckets, e.g. closed/reworked/unblocked)
+	const removed: ReadyItemSnapshot[] = [];
+	for (const [taskId, prev] of prevReady) {
+		if (!currentIds.has(taskId)) removed.push(prev);
+	}
+	removed.sort((a, b) => READY_BUCKET_ORDER[a.bucket] - READY_BUCKET_ORDER[b.bucket] || a.taskId.localeCompare(b.taskId));
+	for (const item of removed) {
+		deltaLines.push(`  - ${READY_BUCKET_TAG[item.bucket]}  ${item.taskId}`);
+	}
+
+	if (deltaLines.length === 0) return "";
+
+	const limit = Number.isFinite(maxRows) ? Math.max(1, Math.floor(maxRows)) : Number.POSITIVE_INFINITY;
+	const shown = deltaLines.slice(0, limit);
+	const omitted = deltaLines.length - shown.length;
+	const out: string[] = [`[READY Δ] B:${rows.blocked.length} · A:${rows.accept.length} · R:${rows.reviewing.length}`, ...shown];
+	if (omitted > 0) {
+		out.push(`  … +${omitted} more (call get_task({ section: "ready" }))`);
+	}
+	return out.join("\n");
 }
 
 function renderReadyBlock(
@@ -874,7 +1095,45 @@ interface CapacitySummaryComputation {
 	directStaffTotal: number;
 	awaitingAcceptance: CapacityTaskView[];
 	reviewingTasks: CapacityTaskView[];
-	capacityLine: string;
+	/** Direct-tier & vacant-department idle members in this snapshot. */
+	actionableIdleMembers: Set<string>;
+	/** Normalized signature excluding ticking bg_task elapsed durations (for unchanged `[Capacity]` omission). */
+	capacitySig: string;
+	renderCapacityLine: (showIdleNames: boolean) => string;
+}
+
+function buildCapacitySignature(
+	directBuckets: RoleBuckets,
+	childSummaries: readonly DeptSummary[],
+	runningBgTasks: ReadonlyArray<CapacityBgTaskView> | undefined,
+): string {
+	const bucketSig = (b: RoleBucket) =>
+		`${b.busy.length}/${b.busy.length + b.idle.length}:${[...b.idle].sort().join(",")}`;
+	const directPart = `W=${bucketSig(directBuckets.worker)};R=${bucketSig(directBuckets.reviewer)};E=${bucketSig(directBuckets.explorer)}`;
+	const deptPart = [...childSummaries]
+		.sort((a, b) => a.dept.name.localeCompare(b.dept.name))
+		.map((s) => {
+			const mgr = s.managerName ? `${s.managerName}${s.managerUnavailable ? "!" : ""}` : "";
+			const idleFlag = s.totalStaff > 0 && s.totalBusyStaff === 0 && s.leafActiveTasks.length === 0 ? "1" : "0";
+			const vacantIdle = s.managerName
+				? ""
+				: [
+						...s.directVacantBuckets.worker.idle,
+						...s.directVacantBuckets.reviewer.idle,
+						...s.directVacantBuckets.explorer.idle,
+					]
+						.sort()
+						.join(",");
+			return `${s.dept.name}:${mgr}:w=${s.buckets.worker.busy.length}/${s.buckets.worker.busy.length + s.buckets.worker.idle.length}:r=${s.buckets.reviewer.busy.length}/${s.buckets.reviewer.busy.length + s.buckets.reviewer.idle.length}:e=${s.buckets.explorer.busy.length}/${s.buckets.explorer.busy.length + s.buckets.explorer.idle.length}:i=${idleFlag}:p=${s.pendingReviewCount}:v=${vacantIdle}`;
+		})
+		.join("|");
+	const bgPart = runningBgTasks?.length
+		? [...runningBgTasks]
+				.sort((a, b) => a.id.localeCompare(b.id))
+				.map((bg) => `${bg.id}:${bg.tainted ? "1" : "0"}`)
+				.join(",")
+		: "";
+	return `${directPart}||${deptPart}||${bgPart}`;
 }
 
 function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputation | undefined {
@@ -944,32 +1203,22 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		}
 	}
 
-	const segments: string[] = [];
-	const directText = formatDirectBuckets(directBuckets);
-	if (directText) {
-		segments.push(childSummaries.length > 0 ? `direct: ${directText}` : directText);
-	}
-	if (childSummaries.length > 0) {
-		segments.push(`depts: ${childSummaries.map(formatDeptSummaryChip).join(" · ")}`);
-	}
-	if (awaitingAcceptance.length > 0) {
-		segments.push(
-			`awaiting_acceptance: ${awaitingAcceptance.length} (${formatNameSample(
-				awaitingAcceptance.map((t) => t.taskId),
-				3,
-			)})`,
-		);
-	}
-	if (reviewingTasks.length > 0) {
-		segments.push(
-			`reviewing: ${reviewingTasks.length} (${formatNameSample(
-				reviewingTasks.map((t) => t.taskId),
-				3,
-			)})`,
-		);
-	}
+	const actionableIdleMembers = new Set<string>([
+		...directBuckets.worker.idle,
+		...directBuckets.reviewer.idle,
+		...directBuckets.explorer.idle,
+		...childSummaries
+			.filter((s) => !s.managerName)
+			.flatMap((s) => [
+				...s.directVacantBuckets.worker.idle,
+				...s.directVacantBuckets.reviewer.idle,
+				...s.directVacantBuckets.explorer.idle,
+			]),
+	]);
+
+	const nowMs = input.now ?? Date.now();
+	let bgChip = "";
 	if (input.runningBgTasks && input.runningBgTasks.length > 0) {
-		const nowMs = input.now ?? Date.now();
 		const bgSummary = input.runningBgTasks
 			.slice(0, 2)
 			.map((entry) => {
@@ -979,9 +1228,23 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 			})
 			.join(", ");
 		const extra = input.runningBgTasks.length > 2 ? `, +${input.runningBgTasks.length - 2}` : "";
-		segments.push(`bg: ${input.runningBgTasks.length} running (${bgSummary}${extra})`);
+		bgChip = `BG ${input.runningBgTasks.length} (${bgSummary}${extra})`;
 	}
-	const capacityLine = segments.length > 0 ? `[Capacity] ${segments.join(" | ")}` : "";
+
+	const renderCapacityLine = (showIdleNames: boolean): string => {
+		const directText = formatDirectBuckets(directBuckets, showIdleNames);
+		if (childSummaries.length > 0) {
+			const segments: string[] = [];
+			if (directText) segments.push(`direct: ${directText}`);
+			segments.push(`depts: ${childSummaries.map((s) => formatDeptSummaryChip(s, showIdleNames)).join(" · ")}`);
+			if (bgChip) segments.push(bgChip);
+			return `[Capacity] ${segments.join(" | ")}`;
+		}
+		const flatParts = [directText, bgChip].filter(Boolean);
+		return flatParts.length > 0 ? `[Capacity] ${flatParts.join(" · ")}` : "";
+	};
+
+	const capacitySig = buildCapacitySignature(directBuckets, childSummaries, input.runningBgTasks);
 
 	return {
 		isBoss,
@@ -993,13 +1256,15 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		directStaffTotal,
 		awaitingAcceptance,
 		reviewingTasks,
-		capacityLine,
+		actionableIdleMembers,
+		capacitySig,
+		renderCapacityLine,
 	};
 }
 
 /**
  * Render the standalone on-demand `[READY]` actionable queue (plus optional live `[Capacity]` summary)
- * for `get_task({ section: "ready" })` without mutating any tail-alert tracker state.
+ * for `get_task({ section: "ready" })` without mutating any tail-alert or delta tracker state.
  */
 export function formatReadyQueue(
 	input: CapacityInput,
@@ -1018,8 +1283,9 @@ export function formatReadyQueue(
 		{ includeReportSnippet: true },
 	);
 	const readyBlock = renderReadyBlock(rows, options.maxRows ?? Number.POSITIVE_INFINITY, true);
-	if (options.includeCapacity !== false && computed.capacityLine) {
-		return `${readyBlock}\n\n${computed.capacityLine}`;
+	const capacityLine = computed.renderCapacityLine(true);
+	if (options.includeCapacity !== false && capacityLine) {
+		return `${readyBlock}\n\n${capacityLine}`;
 	}
 	return readyBlock;
 }
@@ -1063,7 +1329,7 @@ function normalizeCapacityTasks(input: CapacityInput): CapacityTaskView[] {
  */
 export function planCapacityFooter(input: CapacityInput): { footer: string; commit: () => void; release: () => void } {
 	const noop = () => {};
-	const { owner, team, alertTracker } = input;
+	const { owner, team, alertTracker, deltaTracker, forceFull = false } = input;
 	const now = input.now ?? Date.now();
 	const computed = computeCapacitySummary(input);
 	if (!computed) return { footer: "", commit: noop, release: noop };
@@ -1077,17 +1343,23 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		childSummaries,
 		directStaffTotal,
 		awaitingAcceptance,
-		capacityLine,
+		actionableIdleMembers,
+		capacitySig,
+		renderCapacityLine,
 	} = computed;
 	const hasRunningBg = Boolean(input.runningBgTasks && input.runningBgTasks.length > 0);
-	if ((directStaffTotal === 0 && childSummaries.length === 0 && !hasRunningBg) || !capacityLine) {
+	if (directStaffTotal === 0 && childSummaries.length === 0 && !hasRunningBg) {
 		return { footer: "", commit: noop, release: noop };
 	}
 
+	const prevBaseline = deltaTracker && !forceFull ? deltaTracker.getBaseline(owner) : undefined;
 	const readyRows = collectReadyQueueRows(owner, mgrDept, team, taskList, activeReviewsBySubject, now, {
 		includeReportSnippet: false,
 	});
-	const readyBlock = renderReadyBlock(readyRows, READY_FOOTER_MAX_ROWS, false);
+	const nextReadyMap = readySnapshotMapOf(readyRows);
+	const readyBlock = prevBaseline
+		? renderReadyDeltaBlock(readyRows, prevBaseline.readyItems, READY_FOOTER_MAX_ROWS)
+		: renderReadyBlock(readyRows, READY_FOOTER_MAX_ROWS, false);
 
 	// 4) Evaluate role-aware, edge/cooldown-gated `[Tail-alert]`
 	const directIdleWorkers = directBuckets.worker.idle;
@@ -1096,8 +1368,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	const totalIdleWorkersInScope = directIdleWorkers.length + deptIdleWorkers;
 
 	let alertLine = "";
-	let commit = noop;
-	let release = noop;
+	let alertCommit = noop;
+	let alertRelease = noop;
 	const ownerCanAlert = !alertTracker || alertTracker.canFireForOwner(owner, now);
 
 	// Trigger A: Reworked or long-running `pending_review` task(s) waiting on `owner` while idle workers are available.
@@ -1139,11 +1411,11 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 					alertLine = `[Tail-alert] ${targets.length} tasks await your acceptance (${sample}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now (batch finish_task / worktree merge) and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
 				}
 				if (alertLine && alertTracker && ownerLease !== undefined) {
-					commit = () => {
+					alertCommit = () => {
 						for (const entry of reserved) alertTracker.confirmAcceptEdge(entry.key, entry.token);
 						alertTracker.confirmOwnerAlert(owner, ownerLease, now);
 					};
-					release = () => {
+					alertRelease = () => {
 						for (const entry of reserved) alertTracker.releaseEdgeLease(entry.key, entry.token);
 						alertTracker.releaseOwnerAlert(owner, ownerLease);
 					};
@@ -1180,11 +1452,11 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
 					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}) — keep ${bottleneck.taskId} strictly on blocking P0/P1; peel untouched files via update_task + create_task to idle workers, or merge accepted core first and fan out follow-ups.`;
 					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
-						commit = () => {
+						alertCommit = () => {
 							alertTracker.confirmCooldown(cdKey, cdLease, now);
 							alertTracker.confirmOwnerAlert(owner, ownerLease, now);
 						};
-						release = () => {
+						alertRelease = () => {
 							alertTracker.releaseEdgeLease(cdKey, cdLease);
 							alertTracker.releaseOwnerAlert(owner, ownerLease);
 						};
@@ -1236,11 +1508,11 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 					const leadRef = bottleneckSummary.managerName ?? bottleneckSummary.dept.name;
 					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now)}) while ${idleNames} sit idle — dispatch idle review/explorer capacity on already-merged commits (<base>..<dept-branch>), or instruct ${leadRef} to Land-and-Split non-blocking P2s instead of waiting on a full-department barrier.`;
 					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
-						commit = () => {
+						alertCommit = () => {
 							alertTracker.confirmCooldown(cdKey, cdLease, now);
 							alertTracker.confirmOwnerAlert(owner, ownerLease, now);
 						};
-						release = () => {
+						alertRelease = () => {
 							alertTracker.releaseEdgeLease(cdKey, cdLease);
 							alertTracker.releaseOwnerAlert(owner, ownerLease);
 						};
@@ -1250,49 +1522,102 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		}
 	}
 
-	// 5) Contextual on-demand `[Hint]` (suppressed whenever a higher-priority `[Tail-alert]` already fires):
+	// 5) Contextual on-demand `[Hint]` (suppressed whenever a higher-priority `[Tail-alert]` already fires,
+	// and edge-deduplicated per unreviewed worktree deliverable version when `deltaTracker` is supplied):
 	// surface idle reviewer capacity directly when delivered worktrees are waiting for acceptance.
 	let hintLine = "";
-	if (!alertLine) {
-		const deliveredWorktrees = awaitingAcceptance.filter(
-			(t) =>
-				!isFailedPendingReview(t) &&
-				!t.worktreeConflict?.trim() &&
-				!liveReviewVerdictOf(t) &&
-				Boolean(t.hasWorktree || t.deliverableDiffStat),
+	let hintReserved: Array<{ key: string; token: number }> = [];
+	const deliveredWorktrees = awaitingAcceptance.filter(
+		(t) =>
+			!isFailedPendingReview(t) &&
+			!t.worktreeConflict?.trim() &&
+			!liveReviewVerdictOf(t) &&
+			Boolean(t.hasWorktree || t.deliverableDiffStat),
+	);
+	if (!alertLine && deliveredWorktrees.length > 0) {
+		const directIdleReviewers = [
+			...directBuckets.reviewer.idle,
+			...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.reviewer.idle),
+		];
+		const idleReviewDepts = childSummaries.filter(
+			(s) =>
+				Boolean(s.managerName) &&
+				!s.managerUnavailable &&
+				s.buckets.reviewer.idle.length > 0 &&
+				s.totalBusyStaff === 0 &&
+				s.leafActiveTasks.length === 0,
 		);
-		if (deliveredWorktrees.length > 0) {
-			const directIdleReviewers = [
-				...directBuckets.reviewer.idle,
-				...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.reviewer.idle),
-			];
-			const idleReviewDepts = childSummaries.filter(
-				(s) =>
-					Boolean(s.managerName) &&
-					!s.managerUnavailable &&
-					s.buckets.reviewer.idle.length > 0 &&
-					s.totalBusyStaff === 0 &&
-					s.leafActiveTasks.length === 0,
+		const reviewerRef =
+			directIdleReviewers.length > 0
+				? formatNameSample(directIdleReviewers, 3)
+				: idleReviewDepts.length > 0
+					? formatNameSample(
+							idleReviewDepts.map((s) => s.dept.name),
+							2,
+						)
+					: "";
+		if (reviewerRef) {
+			const hintKeys = deliveredWorktrees.map(
+				(t) => `${owner}\0hint\0${t.taskId}:v${t.deliverableVersion ?? 0}:r${t.reworkCount ?? 0}`,
 			);
-			const reviewerRef =
-				directIdleReviewers.length > 0
-					? formatNameSample(directIdleReviewers, 3)
-					: idleReviewDepts.length > 0
-						? formatNameSample(
-								idleReviewDepts.map((s) => s.dept.name),
-								2,
-							)
-						: "";
-			if (reviewerRef) {
+			const shouldEmitHint =
+				!deltaTracker || forceFull
+					? true
+					: (hintReserved = deltaTracker.reserveHintEdges(hintKeys, now)).length > 0;
+			if (shouldEmitHint) {
+				if (deltaTracker && forceFull) {
+					hintReserved = deltaTracker.reserveHintEdges(hintKeys, now);
+				}
 				hintLine = `[Hint] Idle reviewer capacity (${reviewerRef}) while ${deliveredWorktrees.length} delivered worktree(s) await acceptance — dispatch independent review or finish_task({ ..., merge: true }) if already verified.`;
 			}
 		}
 	}
 
-	const footerLines = [capacityLine];
+	const capacityChanged = !prevBaseline || capacitySig !== prevBaseline.capacitySig;
+	const hasNewlyIdle =
+		prevBaseline !== undefined &&
+		[...actionableIdleMembers].some((name) => !prevBaseline.idleMembers.has(name));
+	const unreviewedAcceptCount = awaitingAcceptance.filter(
+		(t) => !isFailedPendingReview(t) && !t.worktreeConflict?.trim() && !liveReviewVerdictOf(t),
+	).length;
+	const showIdleNames =
+		!prevBaseline ||
+		forceFull ||
+		hasNewlyIdle ||
+		readyRows.blocked.length > 0 ||
+		unreviewedAcceptCount > 0 ||
+		Boolean(alertLine) ||
+		Boolean(hintLine);
+	const capacityLine = capacityChanged ? renderCapacityLine(showIdleNames) : "";
+
+	const footerLines: string[] = [];
+	if (capacityLine) footerLines.push(capacityLine);
 	if (readyBlock) footerLines.push(readyBlock);
 	if (hintLine) footerLines.push(hintLine);
 	if (alertLine) footerLines.push(alertLine);
+
+	const nextBaseline: OwnerFooterBaseline = {
+		capacitySig,
+		idleMembers: actionableIdleMembers,
+		readyItems: nextReadyMap,
+	};
+	const commit = () => {
+		alertCommit();
+		if (deltaTracker) {
+			if (hintReserved.length > 0) deltaTracker.confirmHintEdges(hintReserved);
+			deltaTracker.commitBaseline(owner, nextBaseline);
+		}
+	};
+	const release = () => {
+		alertRelease();
+		if (deltaTracker && hintReserved.length > 0) {
+			deltaTracker.releaseHintEdges(hintReserved);
+		}
+	};
+
+	if (footerLines.length === 0) {
+		return { footer: "", commit, release };
+	}
 
 	return {
 		footer: `\n\n${footerLines.join("\n")}`,

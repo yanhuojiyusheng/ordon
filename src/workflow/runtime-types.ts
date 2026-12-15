@@ -576,6 +576,8 @@ export interface RuntimeHost {
 	runningBgTaskIdsOf(owner: string): string[];
 	/** Compact summaries of currently running `bg_task`s owned by `owner` for `[Capacity]` display. */
 	runningBgTasksOf(owner: string): CapacityBgTaskView[];
+	/** Terminal `bg_task` ids already inspected/cancelled by their owner, whose queued completion notices should be dropped. */
+	readonly acknowledgedBgTasks: ReadonlySet<string>;
 	/** Cancel all running `bg_task`s owned by `owner` (e.g. when a manager is suspended/fired). */
 	cancelBgTasksOf(owner: string, reason: string): number;
 	/** Execute a `bg_task` start/list/status/cancel request on behalf of `owner` (`"boss"` or a sitting manager). */

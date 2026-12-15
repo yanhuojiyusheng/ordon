@@ -87,6 +87,7 @@ export type NotificationCategory =
 	| "blocker"
 	| "stall"
 	| "tail_alert"
+	| "bg_complete"
 	| "talk"
 	| "system";
 

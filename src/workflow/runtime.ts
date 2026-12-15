@@ -350,6 +350,10 @@ export class StewardRuntime {
 	private readonly roster: RosterController;
 	private readonly delivery: DeliveryController;
 	private readonly tasks: TaskController;
+	/** Completed `bg-*` ids whose completion wake has already been routed (prevents duplicate completion delivery). */
+	private readonly completedBgReceiptIds = new Set<string>();
+	/** Terminal `bg-*` ids already inspected (`bg_task status`) or cancelled by their owner (evicts stale queued completion wakes). */
+	private readonly acknowledgedBgTasks = new Set<string>();
 
 	constructor(options: StewardRuntimeOptions) {
 		this.options = options;
@@ -602,6 +606,9 @@ export class StewardRuntime {
 			hasRunningBgTasks: (owner) => rt.bgTasks.hasRunning(owner),
 			runningBgTaskIdsOf: (owner) => rt.bgTasks.runningIdsOf(owner),
 			runningBgTasksOf: (owner) => rt.bgTasks.runningSummariesOf(owner),
+			get acknowledgedBgTasks() {
+				return rt.acknowledgedBgTasks;
+			},
 			cancelBgTasksOf: (owner, reason) => rt.bgTasks.cancelOwner(owner, reason),
 			runBgTask: (owner, params, actorGeneration) => rt.runBgTask(owner, params, actorGeneration),
 			releaseTemporaryAfterTask: (target, options) => rt.roster.releaseTemporaryAfterTask(target, options),
@@ -699,7 +706,7 @@ export class StewardRuntime {
 					if (!released.delivered && !released.parked) {
 						const suffix = released.remaining.length ? ` (still in flight: ${released.remaining.join(", ")})` : "";
 						const progress = this.formatActiveProgress(sender.name);
-						const capacityFooter = this.formatCapacityFooter(sender.name);
+						const capacityFooter = this.formatCapacityFooter(sender.name, { forceFull: true });
 						const wakeText = progress
 							? `Wait timed out${suffix}; current in-flight progress:\n${progress}\nFollow up as needed or keep going.${capacityFooter}`
 							: `Wait timed out${suffix}; check the current progress and keep going.${capacityFooter}`;
@@ -764,6 +771,9 @@ export class StewardRuntime {
 						model: actual,
 						...(thinking ? { thinkingLevel: thinking } : {}),
 					});
+				}
+				if (event.trace.compression?.kind && event.trace.compression.kind !== "none") {
+					this.delivery.resetFooterDelta(member);
 				}
 				appendTokenTrace(this.paths, {
 					version: 1,
@@ -928,6 +938,9 @@ export class StewardRuntime {
 		this.wakingWaiters.clear();
 		this.delivery.cancelIdleCoalesce();
 		this.delivery.cancelTailAlertWake();
+		this.delivery.resetFooterDelta();
+		this.completedBgReceiptIds.clear();
+		this.acknowledgedBgTasks.clear();
 		this.followUpBatcher.clear();
 		this.steerBatcher.clear();
 		// // The replay queue is **not** cleared: the regular queue has `preserveFollowUps()` to move entries into the handover ledger, this one has no equivalent,
@@ -2727,20 +2740,42 @@ export class StewardRuntime {
 		return this.delivery.formatActiveProgress(owner);
 	}
 
-	formatCapacityFooter(owner = "boss"): string {
-		return this.delivery.formatCapacityFooter(owner);
+	formatCapacityFooter(owner = "boss", options?: { forceFull?: boolean }): string {
+		return this.delivery.formatCapacityFooter(owner, options);
+	}
+
+	/** Reset incremental outbound `[Capacity]` / `[READY Δ]` / `[Hint]` delta state after compaction or session-tree switch. */
+	resetFooterDelta(owner?: string): void {
+		this.delivery.resetFooterDelta(owner);
 	}
 
 	formatReadyQueue(owner = "boss"): string | undefined {
 		return this.delivery.formatReadyQueue(owner);
 	}
 
+	private noteAcknowledgedBgTask(bgTaskId: string): void {
+		if (!bgTaskId) return;
+		if (this.acknowledgedBgTasks.size >= 256 && !this.acknowledgedBgTasks.has(bgTaskId)) {
+			const oldest = this.acknowledgedBgTasks.values().next();
+			if (!oldest.done) this.acknowledgedBgTasks.delete(oldest.value);
+		}
+		this.acknowledgedBgTasks.add(bgTaskId);
+		this.delivery.evictBgCompleteNotifications(bgTaskId);
+	}
+
 	private handleBgTaskComplete(event: BgTaskCompletionEvent): void {
 		if (this.closing || this.stopped) return;
 		const { task, receiptText } = event;
+		if (this.completedBgReceiptIds.has(task.id) || this.acknowledgedBgTasks.has(task.id)) return;
+		if (this.completedBgReceiptIds.size >= 256) {
+			const oldest = this.completedBgReceiptIds.values().next();
+			if (!oldest.done) this.completedBgReceiptIds.delete(oldest.value);
+		}
+		this.completedBgReceiptIds.add(task.id);
 		const bgFailed = task.status !== "passed";
 		const eventType: WaitEventType = bgFailed ? "bg_failed" : "bg_complete";
 		const hadBarrier = this.waitBarriers.has(task.owner);
+		const bgGuard: NotificationGuard = { category: "bg_complete", taskId: task.id, emittedAt: Date.now() };
 		if (task.owner === "boss") {
 			this.emitViz({
 				kind: "message",
@@ -2756,7 +2791,7 @@ export class StewardRuntime {
 				settlesTask: true,
 				deferrable: !bgFailed,
 				eventType,
-				guard: { category: "system", emittedAt: Date.now() },
+				guard: bgGuard,
 			});
 		} else {
 			this.emitViz({
@@ -2778,7 +2813,7 @@ export class StewardRuntime {
 				settlesTask: true,
 				deferrable: !bgFailed,
 				eventType,
-				guard: { category: "system", emittedAt: Date.now() },
+				guard: bgGuard,
 			});
 		}
 		const stillBufferedInBarrier = hadBarrier && this.waitBarriers.has(task.owner);
@@ -2841,7 +2876,11 @@ export class StewardRuntime {
 			if (!params.id?.trim()) {
 				return { ok: false, text: "Refused: bg_task status requires id (call bg_task({ action: \"list\" }) to see ids)." };
 			}
-			return this.bgTasks.status(owner, params.id, params.tailLines);
+			const res = this.bgTasks.status(owner, params.id, params.tailLines);
+			if (res.ok && res.task && res.task.status !== "running") {
+				this.noteAcknowledgedBgTask(res.task.id);
+			}
+			return res;
 		}
 		if (action === "cancel") {
 			if (!params.id?.trim()) {
@@ -2850,6 +2889,7 @@ export class StewardRuntime {
 			const targetId = params.id.trim();
 			const res = this.bgTasks.cancel(owner, targetId);
 			if (res.ok) {
+				this.noteAcknowledgedBgTask(targetId);
 				const wokenOwners = new Set<string>();
 				for (const entry of this.waitBarriers.settle(new Set([targetId]), "cancelled")) {
 					wokenOwners.add(entry.owner);
