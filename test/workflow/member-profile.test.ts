@@ -13,9 +13,12 @@ import { createMemberGetTaskTool } from "../../src/tools/member/get-task.ts";
 import {
 	extractModuleFromPath,
 	extractModulesFromPaths,
+	MemberProfilesStoreError,
 	profileKey,
 	profileStorageOf,
 	readMemberProfiles,
+	recordMemberTaskCompletion,
+	resetMemberProfiles,
 } from "../../src/workflow/member-profile.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistoryAll } from "../../src/workflow/task-history.ts";
@@ -400,5 +403,52 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		const afterAllReset = readMemberProfiles(profileStorageOf(rt.paths).profilesPath, profileStorageOf(rt.paths).historyPaths);
 		expect(Object.keys(afterAllReset.profiles)).toEqual([]);
 		expect(readTaskHistoryAll(rt.paths).length).toBe(2);
+	});
+});
+
+describe("member profile store integrity", () => {
+	const completion = {
+		taskId: "t-new",
+		target: "bai",
+		generation: 1,
+		title: "new completion",
+		text: "new completion",
+		finishedAt: 2_000,
+		reworkCount: 0,
+	};
+
+	it("fails closed on corrupt profile JSON and preserves the original file for both record and reset", () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-profile-corrupt-")));
+		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
+		const broken = '{ "version": 1, "profiles": ';
+		writeFileSync(storage.profilesPath, broken, "utf8");
+
+		expect(() => recordMemberTaskCompletion(storage, completion)).toThrow(MemberProfilesStoreError);
+		expect(() => recordMemberTaskCompletion(storage, completion)).toThrow(/Cannot parse member profiles/);
+		expect(readFileSync(storage.profilesPath, "utf8")).toBe(broken);
+		expect(readMemberProfiles(storage.profilesPath).profiles).toEqual({});
+
+		expect(() => resetMemberProfiles(storage, "all")).toThrow(MemberProfilesStoreError);
+		expect(readFileSync(storage.profilesPath, "utf8")).toBe(broken);
+	});
+
+	it("fails closed on a future-version profile store instead of overwriting it with v1", () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-profile-future-")));
+		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
+		const future = `${JSON.stringify({ version: 2, profiles: { "bai#1": { name: "bai", generation: 1, doneCount: 7 } } }, null, 2)}\n`;
+		writeFileSync(storage.profilesPath, future, "utf8");
+
+		expect(() => recordMemberTaskCompletion(storage, completion)).toThrow(/Unsupported member profiles version 2/);
+		try {
+			recordMemberTaskCompletion(storage, completion);
+		} catch (error) {
+			expect(error).toBeInstanceOf(MemberProfilesStoreError);
+			expect((error as MemberProfilesStoreError).reason).toBe("unsupported-version");
+		}
+		expect(readFileSync(storage.profilesPath, "utf8")).toBe(future);
+		expect(readMemberProfiles(storage.profilesPath).profiles).toEqual({});
+
+		expect(() => resetMemberProfiles(storage, "bai")).toThrow(/Unsupported member profiles version 2/);
+		expect(readFileSync(storage.profilesPath, "utf8")).toBe(future);
 	});
 });

@@ -232,21 +232,57 @@ function sanitizeProfileRecord(raw: unknown): MemberProfileRecord | undefined {
 	};
 }
 
-function parseStoreJson(rawText: string): MemberProfilesStore | undefined {
-	try {
-		const parsed = JSON.parse(rawText) as { version?: unknown; profiles?: unknown };
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.version !== 1) return undefined;
-		if (!parsed.profiles || typeof parsed.profiles !== "object" || Array.isArray(parsed.profiles)) return emptyStore();
-		const profiles: Record<string, MemberProfileRecord> = {};
-		for (const value of Object.values(parsed.profiles as Record<string, unknown>)) {
-			const clean = sanitizeProfileRecord(value);
-			if (!clean) continue;
-			profiles[profileKey(clean.name, clean.generation)] = clean;
-		}
-		return { version: 1, profiles };
-	} catch {
-		return undefined;
+export type MemberProfilesStoreErrorReason = "corrupt" | "unsupported-version";
+
+export class MemberProfilesStoreError extends Error {
+	readonly reason: MemberProfilesStoreErrorReason;
+
+	constructor(reason: MemberProfilesStoreErrorReason, message: string) {
+		super(message);
+		this.name = "MemberProfilesStoreError";
+		this.reason = reason;
 	}
+}
+
+type ParsedStore =
+	| { ok: true; store: MemberProfilesStore }
+	| { ok: false; reason: MemberProfilesStoreErrorReason; message: string };
+
+function parseStoreJson(rawText: string, profilesPath: string): ParsedStore {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch (error) {
+		return {
+			ok: false,
+			reason: "corrupt",
+			message: `Cannot parse member profiles ${profilesPath}: ${(error as Error).message}`,
+		};
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return { ok: false, reason: "corrupt", message: `Invalid member profiles format: ${profilesPath}` };
+	}
+	const raw = parsed as { version?: unknown; profiles?: unknown };
+	if (raw.version !== 1) {
+		if (typeof raw.version === "number" && Number.isInteger(raw.version) && raw.version > 1) {
+			return {
+				ok: false,
+				reason: "unsupported-version",
+				message: `Unsupported member profiles version ${raw.version} in ${profilesPath}; refusing to overwrite`,
+			};
+		}
+		return { ok: false, reason: "corrupt", message: `Invalid member profiles format: ${profilesPath}` };
+	}
+	if (!raw.profiles || typeof raw.profiles !== "object" || Array.isArray(raw.profiles)) {
+		return { ok: false, reason: "corrupt", message: `Invalid member profiles format: ${profilesPath}` };
+	}
+	const profiles: Record<string, MemberProfileRecord> = {};
+	for (const value of Object.values(raw.profiles as Record<string, unknown>)) {
+		const clean = sanitizeProfileRecord(value);
+		if (!clean) continue;
+		profiles[profileKey(clean.name, clean.generation)] = clean;
+	}
+	return { ok: true, store: { version: 1, profiles } };
 }
 
 function applyCompletionToStore(store: MemberProfilesStore, input: ProfileCompletionInput): void {
@@ -267,7 +303,8 @@ function applyCompletionToStore(store: MemberProfilesStore, input: ProfileComple
 		recentTasks: [],
 		updatedAt: 0,
 	};
-	// Guard against duplicate recording of the same taskId (e.g., if cold-start backfill already ingested it or on retry).
+	// Duplicate suppression is intentionally bounded to recentTasks (10): production callers record once after ledger commit;
+	// replaying an older completion beyond this window is not supported rather than keeping an unbounded task-id set.
 	if (existing.recentTasks.some((item) => item.taskId === taskId)) {
 		store.profiles[key] = existing;
 		return;
@@ -391,16 +428,40 @@ export function readMemberProfiles(
 	historyPaths?: readonly string[],
 	options?: { excludeBackfillTaskId?: string },
 ): MemberProfilesStore {
-	if (existsSync(profilesPath)) {
-		try {
-			const parsed = parseStoreJson(readFileSync(profilesPath, "utf8"));
-			if (parsed) return parsed;
-		} catch {
-			return emptyStore();
+	let rawText: string;
+	try {
+		rawText = readFileSync(profilesPath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return backfillFromHistoryPaths(historyPaths, options?.excludeBackfillTaskId);
 		}
 		return emptyStore();
 	}
-	return backfillFromHistoryPaths(historyPaths, options?.excludeBackfillTaskId);
+	const parsed = parseStoreJson(rawText, profilesPath);
+	return parsed.ok ? parsed.store : emptyStore();
+}
+
+/** Strict read used by write paths: a corrupt or future-version store must fail closed instead of being overwritten. */
+function readStoreForMutation(
+	profilesPath: string,
+	historyPaths?: readonly string[],
+	options?: { excludeBackfillTaskId?: string },
+): MemberProfilesStore {
+	let rawText: string;
+	try {
+		rawText = readFileSync(profilesPath, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return backfillFromHistoryPaths(historyPaths, options?.excludeBackfillTaskId);
+		}
+		throw new MemberProfilesStoreError(
+			"corrupt",
+			`Cannot read member profiles ${profilesPath}: ${(error as Error).message}`,
+		);
+	}
+	const parsed = parseStoreJson(rawText, profilesPath);
+	if (!parsed.ok) throw new MemberProfilesStoreError(parsed.reason, parsed.message);
+	return parsed.store;
 }
 
 /** Convenience helper to read member profiles straight from a team state root (used by both foreground and rack subprocess). */
@@ -420,7 +481,7 @@ export function recordMemberTaskCompletion(
 	withPathLock({ locks: storage.lockDir }, MEMBER_PROFILES_LOCK_FILE, () => {
 		// Exclude `input.taskId` from any one-time cold-start history backfill: `appendTaskHistory` runs right before this call,
 		// so reading the just-appended row and then applying `input` would otherwise double-count the first completion.
-		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths, {
+		const store = readStoreForMutation(storage.profilesPath, storage.historyPaths, {
 			excludeBackfillTaskId: input.taskId,
 		});
 		applyCompletionToStore(store, input);
@@ -441,7 +502,7 @@ export function resetMemberProfiles(
 	target: "all" | string,
 ): { clearedCount: number } {
 	return withPathLock({ locks: storage.lockDir }, MEMBER_PROFILES_LOCK_FILE, () => {
-		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths);
+		const store = readStoreForMutation(storage.profilesPath, storage.historyPaths);
 		let clearedCount = 0;
 		if (target === "all") {
 			clearedCount = Object.keys(store.profiles).length;
