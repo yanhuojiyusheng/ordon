@@ -317,6 +317,7 @@ function mergeTasks(
 
 	for (const h of taskHistory ?? []) {
 		const prev = map.get(h.taskId);
+		const historyRework = (h.reworkCount ?? 0) > 0;
 		if (prev) {
 			prev.assigner = h.assigner || prev.assigner;
 			prev.assignerLabel = h.assignerLabel || prev.assignerLabel;
@@ -326,7 +327,9 @@ function mergeTasks(
 			prev.createdAt = Math.min(prev.createdAt || h.createdAt, h.createdAt);
 			prev.finishedAt = Math.max(prev.finishedAt, h.finishedAt);
 			if (prev.durationMs === 0) prev.durationMs = Math.max(0, h.durationMs);
+			prev.hasRework = prev.hasRework || historyRework;
 			prev.status = h.outcome;
+			prev.reportedDone = h.outcome === "done";
 			if (prev.intervals.length === 0 && h.finishedAt > h.createdAt) {
 				prev.intervals.push([h.createdAt, h.finishedAt]);
 			}
@@ -345,7 +348,7 @@ function mergeTasks(
 				isLive: false,
 				reportedDone: h.outcome === "done",
 				status: h.outcome,
-				hasRework: false,
+				hasRework: historyRework,
 				intervals: h.finishedAt > h.createdAt ? [[h.createdAt, h.finishedAt]] : [],
 			});
 		}

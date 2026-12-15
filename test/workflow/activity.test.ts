@@ -362,6 +362,81 @@ it("activity: retired members stop counting after tombstones, rework rate counts
 	expect(act.firstPassRate).toBeCloseTo(0.5, 4);
 });
 
+it("activity: history reworkCount and closed outcomes cover history-only and partial-metrics tasks", () => {
+	const t0 = 1_760_000_000_000;
+	const makeHistory = (
+		overrides: Partial<TaskHistoryRecord> & { taskId: string; outcome: TaskHistoryRecord["outcome"] },
+	): TaskHistoryRecord => ({
+		version: 1,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "Alex",
+		department: "",
+		text: "task",
+		createdAt: t0,
+		finishedAt: t0 + 10_000,
+		durationMs: 10_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+		...overrides,
+	});
+	const makeMetric = (
+		overrides: Partial<TaskMetricRecord> & { taskId: string; status: TaskMetricRecord["status"] },
+	): TaskMetricRecord => ({
+		version: 1,
+		member: "w1",
+		codename: "Alex",
+		role: "worker",
+		department: "",
+		startedAt: t0,
+		finishedAt: t0 + 8_000,
+		durationMs: 8_000,
+		usage: { input: 10, output: 10, cacheRead: 80, cacheWrite: 0, total: 100 },
+		cost: 0.01,
+		worktree: false,
+		retries: 0,
+		...overrides,
+	});
+
+	// History-only records: the reworked done task is not a first pass, and a stopped outcome counts as cancelled.
+	const historyOnly = buildTeamActivity({
+		traces: [],
+		metrics: [],
+		taskHistory: [
+			makeHistory({ taskId: "h1", outcome: "done", reworkCount: 1 }),
+			makeHistory({ taskId: "h2", outcome: "stopped", reworkCount: 0 }),
+		],
+	});
+	expect(historyOnly.source).toBe("metrics");
+	expect(historyOnly.staffTasksTotal).toBe(2);
+	expect(historyOnly.staffTasksDone).toBe(1);
+	expect(historyOnly.staffTasksCancelled).toBe(1);
+	expect(historyOnly.reworkTasks).toBe(1);
+	expect(historyOnly.reworkRate).toBeCloseTo(0.5, 4);
+	expect(historyOnly.firstPassRate).toBe(0);
+
+	// Partial metrics (only round 1, no rework marker) mixed with history: history reworkCount and outcome win.
+	const mixed = buildTeamActivity({
+		traces: [],
+		metrics: [
+			makeMetric({ taskId: "m1", status: "failed" }),
+			makeMetric({ taskId: "m2", status: "done" }),
+		],
+		taskHistory: [
+			makeHistory({ taskId: "m1", outcome: "done", reworkCount: 2, finishedAt: t0 + 20_000, durationMs: 20_000 }),
+			makeHistory({ taskId: "m2", outcome: "cancelled", reworkCount: 0 }),
+		],
+	});
+	expect(mixed.staffTasksTotal).toBe(2);
+	expect(mixed.staffTasksDone).toBe(1);
+	expect(mixed.staffTasksFailed).toBe(0);
+	expect(mixed.staffTasksCancelled).toBe(1);
+	expect(mixed.reworkTasks).toBe(1);
+	expect(mixed.reworkRate).toBeCloseTo(0.5, 4);
+	expect(mixed.firstPassRate).toBe(0);
+});
+
 it("activity: handles empty inputs cleanly with zero NaN", () => {
 	const act = buildTeamActivity({ traces: [], metrics: [] });
 	expect(act.hasTimeline).toBe(false);
