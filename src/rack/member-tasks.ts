@@ -785,6 +785,19 @@ function formatDiskMemberProfiles(
 		});
 	}
 
+	if (!members[memberName]) {
+		// team.json is missing or unreadable (or no longer lists this manager): fall back to self-only view.
+		const selfRec: DiskTeamMember = { name: memberName, codename: memberName, role };
+		if (memberQuery && memberQuery.toLowerCase() !== memberName.toLowerCase()) {
+			return `${PROFILE_NOT_FOUND_PREFIX}${memberQuery}`;
+		}
+		return formatMemberProfilesView([toSubject(memberName, selfRec)], store, {
+			moduleFilter: filter?.module,
+			detailed: Boolean(memberQuery),
+			lang: "en",
+		});
+	}
+
 	const myDept = (members[memberName]?.department ?? "").trim();
 	const actingVacant = actingVacantDeptsOf(stewardRoot, memberName, role);
 	const directSubManagers = new Set<string>();

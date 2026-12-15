@@ -54,7 +54,7 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 			// A corrupt ledger must also be a failure state: an unreadable ledger must never masquerade as a "no tasks" or "task not found" success.
 			const unreadable = text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
-				!taskId && !params.section && (params.member?.trim() || params.module?.trim())
+				!taskId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
 					? "profiles"
 					: (params.section ?? "assigned");
 			return {

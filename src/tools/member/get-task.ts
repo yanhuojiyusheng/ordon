@@ -59,14 +59,18 @@ export function createMemberGetTaskTool(
 				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX);
 			// A corrupt ledger must likewise be a failure state: an unreadable ledger must not masquerade as a "no tasks / task not found" success.
 			const unreadable = text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
+			const effectiveSection =
+				!taskId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
+					? "profiles"
+					: (params.section ?? "all");
 			return {
 				content: [{ type: "text", text }],
 				details: {
 					ok: !missing && !unreadable,
 					...(taskId ? { taskId } : {}),
-					...(params.section ? { section: params.section } : {}),
 					...(filter?.member ? { member: filter.member } : {}),
 					...(filter?.module ? { module: filter.module } : {}),
+					section: effectiveSection,
 				},
 				...(missing || unreadable ? { isError: true } : {}),
 			};
