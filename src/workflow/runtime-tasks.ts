@@ -47,11 +47,14 @@ import { safeStatusNote } from "./status.js";
 import { isUserDirectDispatch } from "./user-origin.js";
 import { readReportDigest } from "./suspend.js";
 import {
+	advancePlanSteps,
+	autoCompleteFinalPlanStep,
 	formatPlanReceipt,
 	planCounts,
 	renderPlanMarkdownSection,
 	renderPlanTreeLines,
-	validatePlanInput,
+	stampPlanEpoch,
+	validatePlanAction,
 	type TaskPlanSnapshot,
 } from "./task-plan.js";
 import type { BufferedReceipt } from "./wait-barrier.js";
@@ -363,10 +366,7 @@ function planEpochOf(rec: AssignedTaskRecord | undefined): number | undefined {
 }
 
 /** Moves the write identity inside the same `plan` transaction that writes the checklist (an unpersisted transaction leaves both untouched). */
-export function stampPlanEpoch(rec: AssignedTaskRecord): void {
-	const carrier = rec as AssignedTaskRecord & PlanEpochCarrier;
-	carrier.planEpoch = (carrier.planEpoch ?? 0) + 1;
-}
+export { stampPlanEpoch };
 
 function planFingerprintOf(plan: TaskPlanSnapshot): string {
 	return `${plan.note ?? ""}\u0000${plan.steps.map((step) => `${step.status}:${step.title}`).join("\u0000")}`;
@@ -2763,7 +2763,11 @@ export class TaskController {
 					rejectedReason = liveWorktreeBlock;
 					return undefined;
 				}
-				const snap: AssignedTaskRecord = { ...live };
+				const closedPlan = outcome === "done" ? autoCompleteFinalPlanStep(live.plan, finishedAt) : live.plan;
+				const snap: AssignedTaskRecord = {
+					...live,
+					...(closedPlan ? { plan: closedPlan } : {}),
+				};
 				tasks.delete(cleanId);
 				markDirty();
 				return snap;
@@ -3548,7 +3552,7 @@ export class TaskController {
 	}
 
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
-		const checked = validatePlanInput(rawInput);
+		const checked = validatePlanAction(rawInput);
 		if (!checked.ok) return { ok: false, message: checked.message };
 
 		this.reloadAssignedTasks();
@@ -3593,39 +3597,51 @@ export class TaskController {
 		}
 
 		const resolvedId = targetTaskId;
-		const mutation = this.mutateAssignedTasks((tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot } => {
-			const rec = tasks.get(resolvedId);
-			if (!rec || rec.target !== actor) {
-				return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };
-			}
-			if (checked.steps.length === 0) {
-				if (rec.plan) {
-					delete rec.plan;
-					markDirty();
+		const mutation = this.mutateAssignedTasks(
+			(tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot; receipt?: string } => {
+				const rec = tasks.get(resolvedId);
+				if (!rec || rec.target !== actor) {
+					return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };
 				}
-				return { ok: true, plan: undefined };
-			}
-			const unchanged =
-				rec.plan !== undefined &&
-				(rec.plan.note ?? undefined) === checked.note &&
-				rec.plan.steps.length === checked.steps.length &&
-				rec.plan.steps.every(
-					(step, idx) => step.title === checked.steps[idx]?.title && step.status === checked.steps[idx]?.status,
-				);
-			if (unchanged) {
-				return { ok: true, plan: rec.plan };
-			}
-			const nextPlan: TaskPlanSnapshot = {
-				...(checked.note ? { note: checked.note } : {}),
-				steps: checked.steps,
-				updatedAt: Date.now(),
-				revision: (rec.plan?.revision ?? 0) + 1,
-			};
-			rec.plan = nextPlan;
-			stampPlanEpoch(rec);
-			markDirty();
-			return { ok: true, plan: nextPlan };
-		});
+				if (checked.mode === "advance") {
+					const advanced = advancePlanSteps(rec.plan, checked.count, checked.note, Date.now());
+					if (!advanced.ok) return { ok: false, reason: advanced.message };
+					if (advanced.changed) {
+						rec.plan = advanced.plan;
+						stampPlanEpoch(rec);
+						markDirty();
+					}
+					return { ok: true, plan: advanced.plan, receipt: advanced.receipt };
+				}
+				if (checked.steps.length === 0) {
+					if (rec.plan) {
+						delete rec.plan;
+						markDirty();
+					}
+					return { ok: true, plan: undefined, receipt: formatPlanReceipt(undefined, resolvedId) };
+				}
+				const unchanged =
+					rec.plan !== undefined &&
+					(rec.plan.note ?? undefined) === checked.note &&
+					rec.plan.steps.length === checked.steps.length &&
+					rec.plan.steps.every(
+						(step, idx) => step.title === checked.steps[idx]?.title && step.status === checked.steps[idx]?.status,
+					);
+				if (unchanged) {
+					return { ok: true, plan: rec.plan, receipt: formatPlanReceipt(rec.plan, resolvedId) };
+				}
+				const nextPlan: TaskPlanSnapshot = {
+					...(checked.note ? { note: checked.note } : {}),
+					steps: checked.steps,
+					updatedAt: Date.now(),
+					revision: (rec.plan?.revision ?? 0) + 1,
+				};
+				rec.plan = nextPlan;
+				stampPlanEpoch(rec);
+				markDirty();
+				return { ok: true, plan: nextPlan, receipt: formatPlanReceipt(nextPlan, resolvedId) };
+			},
+		);
 
 		if (!mutation.applied) {
 			return { ok: false, message: `plan could not be written to the task ledger (reason=${mutation.reason}); retry later.` };
@@ -3648,7 +3664,7 @@ export class TaskController {
 			ok: true,
 			taskId: resolvedId,
 			plan: savedPlan,
-			message: formatPlanReceipt(savedPlan, resolvedId),
+			message: mutation.value.receipt ?? formatPlanReceipt(savedPlan, resolvedId),
 		};
 	}
 
@@ -5260,6 +5276,11 @@ export class TaskController {
 				if (!reported) {
 					if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
 					rec.reportPath = fallbackRoundReportPath;
+				}
+				const closedExplorerPlan = autoCompleteFinalPlanStep(rec.plan);
+				if (closedExplorerPlan && closedExplorerPlan !== rec.plan) {
+					rec.plan = closedExplorerPlan;
+					stampPlanEpoch(rec);
 				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);

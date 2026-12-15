@@ -2,16 +2,18 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+	advancePlanSteps,
 	formatPlanReceipt,
 	PLAN_MAX_STEPS,
 	PLAN_MIN_STEPS,
 	PLAN_NOTE_MAX_CHARS,
 	PLAN_STEP_TITLE_MAX_CHARS,
 	planCounts,
-	validatePlanInput,
+	validatePlanAction,
 	type PlanStep,
+	type TaskPlanSnapshot,
 } from "../../workflow/task-plan.ts";
-import { refused, type EmitMemberEvent } from "./request.ts";
+import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
 import { pickLang, type StewardLanguage } from "../../i18n/index.ts";
 import { cardLang, setCardLang } from "../card-lang.ts";
 
@@ -41,14 +43,29 @@ const noteSchema = Type.Optional(
 	}),
 );
 
-const stepsArraySchema = Type.Array(stepSchema, {
-	maxItems: PLAN_MAX_STEPS,
-	description: `Required: full list of ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps ([] clears it). Keep done steps, mark each finished step done and the next in_progress at every phase switch; skip for 1-2 step work`,
-});
+const stepsArraySchema = Type.Optional(
+	Type.Array(stepSchema, {
+		maxItems: PLAN_MAX_STEPS,
+		description: `Full list of ${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps ([] clears it). Pass steps when creating/restructuring the plan; for routine progress ticks, omit steps and pass advance: true instead`,
+	}),
+);
+
+const advanceSchema = Type.Optional(
+	Type.Union(
+		[
+			Type.Boolean(),
+			Type.Integer({ minimum: 1, maximum: PLAN_MAX_STEPS }),
+		],
+		{
+			description: `Lightweight progress tick: pass true (or an integer 1-${PLAN_MAX_STEPS}) without steps to mark the current in_progress step(s) done and advance to the next pending step in ~10 tokens`,
+		},
+	),
+);
 
 const singleTaskParameters = Type.Object({
 	note: noteSchema,
 	steps: stepsArraySchema,
+	advance: advanceSchema,
 });
 
 const multiTaskParameters = Type.Object({
@@ -59,6 +76,7 @@ const multiTaskParameters = Type.Object({
 		}),
 	),
 	steps: stepsArraySchema,
+	advance: advanceSchema,
 });
 
 const MULTI_TASK_ROLES = new Set(["manager", "worker", "reviewer", "explorer"]);
@@ -74,6 +92,23 @@ export interface MemberActiveTaskRef {
 	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
+	plan?: TaskPlanSnapshot;
+}
+
+function extractPlanSteps(raw: unknown): PlanStep[] {
+	if (!Array.isArray(raw)) return [];
+	const out: PlanStep[] = [];
+	for (const item of raw) {
+		if (!item || typeof item !== "object") continue;
+		const rec = item as { title?: unknown; status?: unknown };
+		if (
+			typeof rec.title === "string" &&
+			(rec.status === "pending" || rec.status === "in_progress" || rec.status === "done")
+		) {
+			out.push({ title: rec.title, status: rec.status });
+		}
+	}
+	return out;
 }
 
 export function createMemberPlanTool(
@@ -83,6 +118,7 @@ export function createMemberPlanTool(
 	role?: string,
 	wasRecentlyReportedDone?: (taskId?: string) => boolean,
 	getLanguage?: () => StewardLanguage,
+	callHost?: CallHostRpc,
 ) {
 	const allowMultiTask = role !== undefined && MULTI_TASK_ROLES.has(role);
 	const parameters = allowMultiTask ? multiTaskParameters : singleTaskParameters;
@@ -91,36 +127,46 @@ export function createMemberPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"Track a 2-8 step checklist for your active task (pass taskId when multiple tasks are active). For ≥3-step work, create it upfront and update promptly at each phase transition—call in parallel with your next tool instead of batch-ticking at the end; mark remaining steps done before deliver (no call needed after submitting); skip for 1-2 step trivial work.",
-		promptSnippet: "Track a 2-8 step checklist for ≥3-step tasks; update promptly at each phase transition in parallel with your next tool (finish before deliver).",
+			"Track a 2-8 step checklist for your active task (pass taskId when multiple tasks are active). For ≥3-step work, create it upfront with steps, then call plan({ advance: true }) (or 1-8) at each phase transition in parallel with your next tool instead of batch-ticking at the end; pass full steps only to create, restructure, or clear ([]). Skip for 1-2 step trivial work.",
+		promptSnippet: "Track a 2-8 step checklist for ≥3-step tasks: create with steps, then advance at each phase transition with plan({ advance: true }) in parallel with your next tool.",
 		parameters: parameters as typeof multiTaskParameters,
 		async execute(_id, params) {
 			if (getLanguage) setCardLang(getLanguage());
-			const checked = validatePlanInput(params);
+			const checked = validatePlanAction(params);
 			if (!checked.ok) return refused(checked.message);
 
 			const allOwn = listOwnOpenTasks();
 			const ownOpen = allOwn.filter(
 				(t) => t.state === undefined || t.state === "active" || t.state === "queued",
 			);
-			const isClosingPlan = checked.steps.length === 0 || checked.steps.every((s) => s.status === "done");
+			const isClosingOrAdvancing =
+				checked.mode === "advance" ||
+				checked.steps.length === 0 ||
+				checked.steps.every((s) => s.status === "done");
 			let targetTaskId = checked.taskId;
+			let targetTaskRef: MemberActiveTaskRef | undefined;
 			if (targetTaskId) {
 				const found = ownOpen.find((t) => t.taskId === targetTaskId);
 				if (!found) {
-					// Members habitually re-tick every step done or clear the plan after report(done):
-					// only when that taskId truly belongs to the member's own pending-review ticket, or this session just submitted it, return a gentle idempotent no-error receipt so isError does not provoke extra recovery turns.
+					// Members habitually re-tick or advance right after deliver: when that taskId truly belongs to the
+					// member's own pending-review ticket (or was just submitted in this session), return a gentle
+					// idempotent no-error receipt so isError does not provoke extra recovery turns.
 					const isOwnReportedDone =
 						allOwn.some((t) => t.taskId === targetTaskId && t.state === "pending_review") ||
 						wasRecentlyReportedDone?.(targetTaskId) === true;
-					if (isClosingPlan && isOwnReportedDone) {
+					if (isClosingOrAdvancing && isOwnReportedDone) {
 						return {
 							content: [{ type: "text", text: "Plan already archived on deliver" }],
-							details: { status: "archived", taskId: targetTaskId, steps: checked.steps },
+							details: {
+								status: "archived",
+								taskId: targetTaskId,
+								steps: checked.mode === "replace" ? checked.steps : [],
+							},
 						};
 					}
 					return refused(`No unfinished task of yours matches ${targetTaskId}`);
 				}
+				targetTaskRef = found;
 			} else {
 				const active = ownOpen.filter((t) => (t.state ?? "active") === "active");
 				const candidates = active.length > 0 ? active : ownOpen;
@@ -128,10 +174,13 @@ export function createMemberPlanTool(
 					const hasOwnReportedDone =
 						allOwn.some((t) => t.state === "pending_review") ||
 						wasRecentlyReportedDone?.() === true;
-					if (isClosingPlan && hasOwnReportedDone) {
+					if (isClosingOrAdvancing && hasOwnReportedDone) {
 						return {
 							content: [{ type: "text", text: "Plan already archived on deliver" }],
-							details: { status: "archived", steps: checked.steps },
+							details: {
+								status: "archived",
+								steps: checked.mode === "replace" ? checked.steps : [],
+							},
 						};
 					}
 					return refused("You have no active task, so there is no need to call plan.");
@@ -141,10 +190,76 @@ export function createMemberPlanTool(
 						`You have ${candidates.length} parallel tasks (${candidates.map((t) => t.taskId).join(", ")}); pass taskId explicitly in plan.`,
 					);
 				}
-				targetTaskId = candidates[0]!.taskId;
+				targetTaskRef = candidates[0]!;
+				targetTaskId = targetTaskRef.taskId;
 			}
 
 			const updatedAt = Date.now();
+			// Real rack run: synchronize over member_rpc so `advance` reads & commits atomically against the host ledger
+			// (avoiding async emit/disk-read races) and returns the authoritative next-step receipt inline.
+			if (callHost) {
+				const requestId = nextRequestId("plan");
+				const reply = await callHost({
+					kind: "plan",
+					requestId,
+					generation,
+					taskId: targetTaskId,
+					...(checked.note ? { note: checked.note } : {}),
+					...(checked.mode === "advance" ? { advance: checked.count } : { steps: checked.steps }),
+					updatedAt,
+				});
+				if (!reply.ok) return refused(reply.text);
+				const replySteps = extractPlanSteps(reply.details?.steps);
+				const replyNote = typeof reply.details?.note === "string" ? reply.details.note : checked.note;
+				const replyTaskId = typeof reply.details?.taskId === "string" ? reply.details.taskId : targetTaskId;
+				if (reply.details?.planStatus === "archived") {
+					return {
+						content: [{ type: "text", text: reply.text }],
+						details: { status: "archived", taskId: replyTaskId, steps: replySteps },
+					};
+				}
+				return {
+					content: [{ type: "text", text: reply.text }],
+					details: {
+						status: "updated",
+						taskId: replyTaskId,
+						...(replyNote ? { note: replyNote } : {}),
+						steps: checked.mode === "replace" && replySteps.length === 0 ? checked.steps : replySteps,
+					},
+				};
+			}
+
+			// Legacy unit stubs without a host RPC channel: fall back to one-way event emission.
+			if (checked.mode === "advance") {
+				const localAdvanced = targetTaskRef?.plan
+					? advancePlanSteps(targetTaskRef.plan, checked.count, checked.note, updatedAt)
+					: undefined;
+				if (localAdvanced && !localAdvanced.ok) return refused(localAdvanced.message);
+				if (
+					!emit({
+						kind: "plan",
+						generation,
+						taskId: targetTaskId,
+						...(checked.note ? { note: checked.note } : {}),
+						advance: checked.count,
+						updatedAt,
+					})
+				) {
+					return refused("The front-end did not pick up this plan update (connection closed); retry later.");
+				}
+				const steps = localAdvanced?.ok ? localAdvanced.plan.steps : [];
+				const note = localAdvanced?.ok ? localAdvanced.plan.note : checked.note;
+				return {
+					content: [{ type: "text", text: localAdvanced?.ok ? localAdvanced.receipt : formatPlanReceipt({ steps }, targetTaskId) }],
+					details: {
+						status: "updated",
+						taskId: targetTaskId,
+						...(note ? { note } : {}),
+						steps,
+					},
+				};
+			}
+
 			if (!emit({
 				kind: "plan",
 				generation,

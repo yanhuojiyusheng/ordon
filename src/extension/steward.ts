@@ -34,6 +34,7 @@ import { clipText, redactCommandSecrets } from "../workflow/report.js";
 import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type ResumeResult } from "../workflow/runtime.js";
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
+import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
 	handleClearCommand,
@@ -900,6 +901,7 @@ export default function (pi: ExtensionAPI) {
 	let costController: CostOverlayController | undefined;
 	let unregisterCostDialogGuard: (() => void) | undefined;
 	const bossTrace = new SessionTraceTracker();
+	const bossPlanReminder = new PlanReminderTracker();
 	let bossTraceSessionKey: string | undefined;
 	/** Throttle for "trace lock over budget, record dropped" warnings: prompt only when the cumulative count changes, at most once per 30s, to avoid flooding. */
 	let seenTraceAppendTimeouts = 0;
@@ -1394,6 +1396,7 @@ export default function (pi: ExtensionAPI) {
 		const traceSessKey = ctx.sessionManager?.getSessionId?.() ?? ctx.cwd;
 		if (event?.reason !== "reload" && bossTraceSessionKey !== traceSessKey) {
 			bossTrace.reset();
+			bossPlanReminder.reset();
 		}
 		bossTraceSessionKey = traceSessKey;
 		bossTrace.seedSeenUsageEntries(ctx.sessionManager?.getEntries?.());
@@ -1876,6 +1879,7 @@ export default function (pi: ExtensionAPI) {
 	});
 	pi.on("turn_start", () => {
 		bossTrace.onTurnStart(false);
+		bossPlanReminder.onTurnStart();
 		cancelBossWait();
 		clearBossWakingGuard();
 		runtime?.releaseWaitBarrier("boss", "interrupted", true);
@@ -1886,6 +1890,7 @@ export default function (pi: ExtensionAPI) {
 		if (event?.outcome === "aborted") return;
 		const msg = event?.message as { stopReason?: unknown } | undefined;
 		if (msg?.stopReason === "aborted") return;
+		if (ui?.inMode) bossPlanReminder.onTurnEnd();
 		// Steers arriving concurrently while a boss turn is running are merged into one injection at the turn_end boundary;
 		// pi.sendUserMessage runs async input-hook preflight before pushing into agent.steeringQueue, so wait (bounded)
 		// until Pi reports a pending message so the immediately following getSteeringMessages() picks up this merged steer.
@@ -1914,6 +1919,30 @@ export default function (pi: ExtensionAPI) {
 			const raw = event as { args?: unknown; input?: unknown };
 			runtime?.refreshRepoMap(toolArgsPath((raw.args ?? raw.input) as Record<string, unknown> | undefined));
 		}
+		if (ui?.inMode && runtime) {
+			const activeRuntime = runtime;
+			const reminder = bossPlanReminder.maybeBuildReminder(
+				{
+					toolName: event.toolName,
+					parentToolCallId: event.parentToolCallId,
+					isError: event.isError,
+					content: event.content,
+				},
+				() => {
+					const bossTasks = activeRuntime
+						.assignedTasksOf("boss")
+						.filter((t) => t.state === "active" || t.state === "queued");
+					return selectUnfinishedPlanTask(bossTasks);
+				},
+			);
+			if (reminder) {
+				return {
+					content: appendTextToToolResultContent(event.content, reminder),
+					...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+				};
+			}
+		}
+		return undefined;
 	});
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;
@@ -1986,6 +2015,7 @@ export default function (pi: ExtensionAPI) {
 	// After the history is rewritten (compaction / session-tree switch) the old anchor is invalid and is dropped outright.
 	pi.on("session_compact", (event, ctx) => {
 		live.clear(sessionKey(ctx));
+		bossPlanReminder.onCompacted();
 		const trace = bossTrace.onCompaction(event?.compactionEntry, {
 			sessionId: ctx?.sessionManager?.getSessionId?.(),
 		});
@@ -1995,6 +2025,7 @@ export default function (pi: ExtensionAPI) {
 		cancelBossWait();
 		clearBossWakingGuard();
 		live.clear(sessionKey(ctx));
+		bossPlanReminder.reset();
 		lastCtx = ctx;
 		restoreSessionPlan(ctx);
 		const trace = bossTrace.onBranchSummary(event?.summaryEntry, {

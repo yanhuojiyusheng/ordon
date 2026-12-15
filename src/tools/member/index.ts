@@ -52,7 +52,7 @@ export function createMemberTools(
 		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
 		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("plan")
-			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone, getLanguage)]
+			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone, getLanguage, callHost)]
 			: []),
 		...(tools.includes("board") ? [createMemberBoardTool(generation, department, emit, callHost)] : []),
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, emit, callHost)] : []),

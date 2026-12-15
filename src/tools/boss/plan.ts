@@ -45,10 +45,23 @@ const parameters = Type.Object({
 			description: "[optional] Explicit target taskId when several active root tasks are in flight; omit for a single root task",
 		}),
 	),
-	steps: Type.Array(stepSchema, {
-		maxItems: PLAN_MAX_STEPS,
-		description: `[required] Full list of ${PLAN_MIN_STEPS}–${PLAN_MAX_STEPS} steps ([] clears it). Keep done steps, mark each finished step done and the next in_progress at every phase switch; skip for 1–2 step work`,
-	}),
+	steps: Type.Optional(
+		Type.Array(stepSchema, {
+			maxItems: PLAN_MAX_STEPS,
+			description: `Full list of ${PLAN_MIN_STEPS}–${PLAN_MAX_STEPS} steps ([] clears it). Pass steps when creating/restructuring the plan; for routine progress ticks, omit steps and pass advance: true instead`,
+		}),
+	),
+	advance: Type.Optional(
+		Type.Union(
+			[
+				Type.Boolean(),
+				Type.Integer({ minimum: 1, maximum: PLAN_MAX_STEPS }),
+			],
+			{
+				description: `[optional] Lightweight progress tick: pass true (or an integer 1–${PLAN_MAX_STEPS}) without steps to mark the current in_progress step(s) done and advance to the next pending step`,
+			},
+		),
+	),
 });
 
 type PlanDetails =
@@ -64,8 +77,8 @@ export function createPlanTool(
 		label: "Plan",
 		exposure: "model-only",
 		description:
-			"Track a 2–8 step checklist for your root task (pass taskId when multiple root tasks are active). For ≥3-step work, create it upfront and update promptly at each phase transition—call in parallel with your next tool instead of batch-ticking at the end; skip for 1–2 step trivial work.",
-		promptSnippet: "Track a 2–8 step checklist for ≥3-step root tasks; update promptly at each phase transition in parallel with your next tool.",
+			"Track a 2–8 step checklist for your root task (pass taskId when multiple root tasks are active). For ≥3-step work, create it upfront with steps, then call plan({ advance: true }) (or 1–8) at each phase transition in parallel with your next tool instead of batch-ticking at the end; pass full steps only to create, restructure, or clear ([]). Skip for 1–2 step trivial work.",
+		promptSnippet: "Track a 2–8 step checklist for ≥3-step root tasks: create with steps, then advance at each phase transition with plan({ advance: true }) in parallel with your next tool.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

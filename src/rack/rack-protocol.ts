@@ -377,8 +377,17 @@ export type RackEvent =
 			manager?: string;
 			members?: string[];
 	  }
-	/** A member syncing the personal plan snapshot of the current task (without re-anchoring the status block). */
-	| { kind: "plan"; generation: number; taskId?: string; note?: string; steps: PlanStep[]; updatedAt: number }
+	/** A member syncing or advancing the personal plan snapshot of the current task (without re-anchoring the status block). */
+	| {
+			kind: "plan";
+			requestId?: string;
+			generation: number;
+			taskId?: string;
+			note?: string;
+			steps?: PlanStep[];
+			advance?: boolean | number;
+			updatedAt: number;
+	  }
 	/** A manager revising the contract of an open task it assigned. */
 	| {
 			kind: "update_task";
@@ -438,7 +447,7 @@ export function isRackEvent(value: unknown): value is RackEvent {
 /** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
-	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "deliver" }
+	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "deliver" | "plan" }
 >;
 
 /** Failure semantics of a member RPC that never produced a reply.

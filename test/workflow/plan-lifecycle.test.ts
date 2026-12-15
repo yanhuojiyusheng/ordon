@@ -93,9 +93,10 @@ it("M4: validate before writing — an invalid plan input never pollutes the led
 		expect(existsSync(reportPath), "closing the root task must write a report").toBeTruthy();
 		const reportText = readFileSync(reportPath, "utf8");
 		expect(reportText.includes("## Plan") &&
+				reportText.includes("Progress: 2/2") &&
 				reportText.includes("- [x] map the dependencies") &&
-				reportText.includes("- [-] migrate the unit tests") &&
-				reportText.indexOf("## Plan") < reportText.indexOf("## Result"), `the report must archive the final plan snapshot before ## Result: \n${reportText}`).toBeTruthy();
+				reportText.includes("- [x] migrate the unit tests") &&
+				reportText.indexOf("## Plan") < reportText.indexOf("## Result"), `the report must archive the final plan snapshot (with final step auto-closed on done) before ## Result: \n${reportText}`).toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

@@ -17,11 +17,17 @@ export interface TaskPlanSnapshot {
 export interface PlanInput {
 	note?: string;
 	taskId?: string;
-	steps: Array<{
+	steps?: Array<{
 		title: string;
 		status: PlanStepInputStatus;
 	}>;
+	advance?: boolean | number;
 }
+
+export type ValidatedPlanAction =
+	| { ok: true; mode: "replace"; note?: string; taskId?: string; steps: PlanStep[] }
+	| { ok: true; mode: "advance"; count: number; note?: string; taskId?: string }
+	| { ok: false; message: string };
 
 export const PLAN_MIN_STEPS = 2;
 export const PLAN_MAX_STEPS = 8;
@@ -29,6 +35,17 @@ export const PLAN_NOTE_MAX_CHARS = 100;
 export const PLAN_STEP_TITLE_MAX_CHARS = 80;
 export const PLAN_UPDATED_MESSAGE = "Plan updated";
 export const PLAN_CLEARED_MESSAGE = "Plan cleared";
+/** Number of consecutive LLM turns without a `plan` update before appending a single-line reminder to an eligible top-level tool_result. */
+export const PLAN_REMINDER_TURN_INTERVAL = 8;
+/** Top-level tool results that must never carry a stale-plan reminder suffix (lifecycle / control / compaction tools). */
+export const PLAN_REMINDER_SKIP_TOOLS: ReadonlySet<string> = new Set([
+	"plan",
+	"deliver",
+	"report",
+	"wait",
+	"finish_task",
+	"compress",
+]);
 
 const INVISIBLE_CHARS = /[\u200b\u200c\u200d\u2060]/gu;
 const LINE_BREAK_RE = /[\r\n]/;
@@ -47,8 +64,112 @@ function normalizeStepTitle(rawTitle: string): string {
 	return rawTitle.replace(STEP_PREFIX_RE, "").replace(/\s+/g, " ").trim();
 }
 
+function parsePlanMeta(
+	raw: Record<string, unknown>,
+): { ok: true; note?: string; taskId?: string } | { ok: false; message: string } {
+	const rawNote = raw.note !== undefined && raw.note !== null ? raw.note : raw.explanation;
+	let note: string | undefined;
+	if (rawNote !== undefined && rawNote !== null) {
+		if (typeof rawNote !== "string") {
+			return { ok: false, message: "plan note must be a string" };
+		}
+		if (LINE_BREAK_RE.test(rawNote)) {
+			return { ok: false, message: "plan note must not contain line breaks (one short line at the top only)" };
+		}
+		const trimmedNote = rawNote.replace(/\s+/g, " ").trim();
+		if (trimmedNote.length > PLAN_NOTE_MAX_CHARS) {
+			return {
+				ok: false,
+				message: `plan note exceeds the ${PLAN_NOTE_MAX_CHARS}-character limit (currently ${trimmedNote.length})`,
+			};
+		}
+		if (trimmedNote && hasVisible(trimmedNote)) {
+			note = trimmedNote;
+		}
+	}
+
+	let taskId: string | undefined;
+	if (raw.taskId !== undefined && raw.taskId !== null) {
+		if (typeof raw.taskId !== "string") {
+			return { ok: false, message: "plan taskId must be a string" };
+		}
+		const trimmedId = raw.taskId.trim();
+		if (trimmedId) taskId = trimmedId;
+	}
+	return {
+		ok: true,
+		...(note ? { note } : {}),
+		...(taskId ? { taskId } : {}),
+	};
+}
+
 /**
- * Validates and normalizes the `plan` tool input (absorbing Codex `update_plan`'s minimal anti-abuse design):
+ * Validates either mode of the `plan` tool:
+ * - full replacement/clear: `{ note?, taskId?, steps: [...] }` (2-8 steps, or `[]` to clear);
+ * - lightweight incremental advance: `{ advance: true | 1..8, note?, taskId? }` (marks the current `in_progress` step(s)
+ *   `done` and promotes the next `pending` step to `in_progress` without re-emitting every step title).
+ */
+export function validatePlanAction(
+	raw: unknown,
+	options: { allowSingleStep?: boolean } = {},
+): ValidatedPlanAction {
+	if (!isRecord(raw)) {
+		return { ok: false, message: "plan argument must be an object (pass steps or advance: true)" };
+	}
+	const hasStepsField = raw.steps !== undefined || raw.plan !== undefined;
+	const rawAdvance = raw.advance;
+	if (rawAdvance !== undefined && rawAdvance !== null && rawAdvance !== false) {
+		if (hasStepsField) {
+			return {
+				ok: false,
+				message: "plan cannot combine advance and steps in the same call; pass steps to create/rewrite or advance to tick the next step",
+			};
+		}
+		const meta = parsePlanMeta(raw);
+		if (!meta.ok) return meta;
+		let count: number;
+		if (rawAdvance === true) {
+			count = 1;
+		} else if (
+			typeof rawAdvance === "number" &&
+			Number.isInteger(rawAdvance) &&
+			rawAdvance >= 1 &&
+			rawAdvance <= PLAN_MAX_STEPS
+		) {
+			count = rawAdvance;
+		} else {
+			return {
+				ok: false,
+				message: `plan advance must be true or an integer between 1 and ${PLAN_MAX_STEPS}`,
+			};
+		}
+		return {
+			ok: true,
+			mode: "advance",
+			count,
+			...(meta.note ? { note: meta.note } : {}),
+			...(meta.taskId ? { taskId: meta.taskId } : {}),
+		};
+	}
+	if (!hasStepsField && rawAdvance === false) {
+		return {
+			ok: false,
+			message: `plan requires either steps (${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} items, or [] to clear) or advance: true`,
+		};
+	}
+	const replaced = validatePlanInput(raw, options);
+	if (!replaced.ok) return replaced;
+	return {
+		ok: true,
+		mode: "replace",
+		...(replaced.note ? { note: replaced.note } : {}),
+		...(replaced.taskId ? { taskId: replaced.taskId } : {}),
+		steps: replaced.steps,
+	};
+}
+
+/**
+ * Validates and normalizes the `plan` tool full-list input (absorbing Codex `update_plan`'s minimal anti-abuse design):
  * `steps: []` clears the plan; a non-empty list requires `2-8` steps (trivial or single-step tasks must not open a checklist);
  * tolerates cross-model muscle memory: `completed -> done`, `explanation -> note`, `plan -> steps`, `step -> title`;
  * strips step-title prefixes (numbers and checkboxes such as `1. ` or `- [ ] `) and rejects duplicate step titles;
@@ -80,35 +201,9 @@ export function validatePlanInput(
 		};
 	}
 
-	const rawNote = raw.note !== undefined && raw.note !== null ? raw.note : raw.explanation;
-	let note: string | undefined;
-	if (rawNote !== undefined && rawNote !== null) {
-		if (typeof rawNote !== "string") {
-			return { ok: false, message: "plan note must be a string" };
-		}
-		if (LINE_BREAK_RE.test(rawNote)) {
-			return { ok: false, message: "plan note must not contain line breaks (one short line at the top only)" };
-		}
-		const trimmedNote = rawNote.replace(/\s+/g, " ").trim();
-		if (trimmedNote.length > PLAN_NOTE_MAX_CHARS) {
-			return {
-				ok: false,
-				message: `plan note exceeds the ${PLAN_NOTE_MAX_CHARS}-character limit (currently ${trimmedNote.length})`,
-			};
-		}
-		if (trimmedNote && hasVisible(trimmedNote)) {
-			note = trimmedNote;
-		}
-	}
-
-	let taskId: string | undefined;
-	if (raw.taskId !== undefined && raw.taskId !== null) {
-		if (typeof raw.taskId !== "string") {
-			return { ok: false, message: "plan taskId must be a string" };
-		}
-		const trimmedId = raw.taskId.trim();
-		if (trimmedId) taskId = trimmedId;
-	}
+	const meta = parsePlanMeta(raw);
+	if (!meta.ok) return meta;
+	const { note, taskId } = meta;
 
 	const steps: PlanStep[] = [];
 	const seenTitles = new Set<string>();
@@ -204,13 +299,289 @@ export function planCounts(
 	};
 }
 
-/* Zero-token constant receipt the `plan` tool returns to the model (mirrors Codex `update_plan`: never echo the step table or long ids back into the context). */
+/* Zero-token constant receipt the `plan` tool returns to the model on full `steps` writes (mirrors Codex `update_plan`). */
 export function formatPlanReceipt(
 	plan: Pick<TaskPlanSnapshot, "steps"> | undefined,
 	_taskId?: string,
 ): string {
 	const counts = planCounts(plan);
 	return counts.total === 0 ? PLAN_CLEARED_MESSAGE : PLAN_UPDATED_MESSAGE;
+}
+
+/**
+ * Compact one-line progress receipt returned on `plan({ advance: ... })`: because the model did not emit step titles
+ * on an advance call, echoing the active and upcoming step titles keeps it oriented at ~15 tokens with zero cache break.
+ */
+export function formatAdvancePlanReceipt(plan: Pick<TaskPlanSnapshot, "steps"> | undefined): string {
+	const counts = planCounts(plan);
+	if (counts.total === 0) return PLAN_CLEARED_MESSAGE;
+	if (counts.done >= counts.total) return `Plan ${counts.done}/${counts.total} · all done`;
+	const steps = plan?.steps ?? [];
+	const curIdx = steps.findIndex((step) => step.status === "in_progress");
+	if (curIdx !== -1) {
+		const curTitle = steps[curIdx]!.title;
+		const nextStep =
+			steps.find((step, idx) => idx > curIdx && step.status === "pending") ??
+			steps.find((step, idx) => idx !== curIdx && step.status === "pending");
+		return nextStep
+			? `Plan ${counts.done}/${counts.total} · now: ● ${curTitle} (next: ${nextStep.title})`
+			: `Plan ${counts.done}/${counts.total} · now: ● ${curTitle} (final step)`;
+	}
+	return counts.current
+		? `Plan ${counts.done}/${counts.total} · now: ● ${counts.current}`
+		: `Plan ${counts.done}/${counts.total}`;
+}
+
+/**
+ * Pure step-advancement transition: ticks `count` unfinished steps (`in_progress` first, then `pending`) to `done`
+ * and promotes the next remaining `pending` step to `in_progress`. Calling `advance` on an already-completed plan is
+ * an idempotent no-error receipt so an extra tick never triggers error-recovery turns.
+ */
+export function advancePlanSteps(
+	plan: TaskPlanSnapshot | undefined,
+	count = 1,
+	note?: string,
+	now = Date.now(),
+):
+	| { ok: true; changed: boolean; plan: TaskPlanSnapshot; receipt: string }
+	| { ok: false; message: string } {
+	if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) {
+		return {
+			ok: false,
+			message: `No active plan exists yet for this task; create one first with plan({ steps: [...] }) (${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps).`,
+		};
+	}
+	const ticks = Math.max(1, Math.min(PLAN_MAX_STEPS, Math.floor(count)));
+	const nextSteps: PlanStep[] = plan.steps.map((step) => ({ title: step.title, status: step.status }));
+	let ticked = 0;
+	for (let i = 0; i < ticks; i += 1) {
+		const inProgIdx = nextSteps.findIndex((step) => step.status === "in_progress");
+		const targetIdx = inProgIdx !== -1 ? inProgIdx : nextSteps.findIndex((step) => step.status === "pending");
+		if (targetIdx === -1) break;
+		nextSteps[targetIdx]!.status = "done";
+		ticked += 1;
+	}
+	if (ticked > 0 && !nextSteps.some((step) => step.status === "in_progress")) {
+		const nextPending = nextSteps.find((step) => step.status === "pending");
+		if (nextPending) nextPending.status = "in_progress";
+	}
+	const nextNote = note !== undefined ? note : plan.note;
+	const noteChanged = nextNote !== plan.note;
+	if (ticked === 0 && !noteChanged) {
+		return {
+			ok: true,
+			changed: false,
+			plan,
+			receipt: formatAdvancePlanReceipt(plan),
+		};
+	}
+	const nextPlan: TaskPlanSnapshot = {
+		...(nextNote ? { note: nextNote } : {}),
+		steps: nextSteps,
+		updatedAt: now,
+		revision: plan.revision + 1,
+	};
+	return {
+		ok: true,
+		changed: true,
+		plan: nextPlan,
+		receipt: formatAdvancePlanReceipt(nextPlan),
+	};
+}
+
+/** Monotonic per-work-order plan-write counter so rework round capture cannot collide with a new round's plan even when revision restarts at 1. */
+export function stampPlanEpoch(rec: object): void {
+	const carrier = rec as { planEpoch?: number };
+	carrier.planEpoch = (carrier.planEpoch ?? 0) + 1;
+}
+
+/**
+ * Conservatively auto-completes the final unfinished step when a task is delivered or settled as `done` while sitting
+ * on its very last step (`done === total - 1`, typically "deliver / submit"). When >= 2 steps remain unfinished, the
+ * real progress is preserved untouched so deliverables and history never contradict each other or mask skipped work.
+ */
+export function autoCompleteFinalPlanStep(
+	plan: TaskPlanSnapshot | undefined,
+	now = Date.now(),
+): TaskPlanSnapshot | undefined {
+	if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) return plan;
+	const counts = planCounts(plan);
+	if (counts.total === 0 || counts.done !== counts.total - 1) return plan;
+	return {
+		...(plan.note ? { note: plan.note } : {}),
+		steps: plan.steps.map((step) => ({ title: step.title, status: "done" as const })),
+		updatedAt: now,
+		revision: plan.revision + 1,
+	};
+}
+
+/** Format a single-line stale-plan nudge suitable for appending to the tail of a top-level `tool_result`. */
+export function formatStalePlanReminder(
+	plan: Pick<TaskPlanSnapshot, "steps"> | undefined,
+	taskId?: string,
+): string | undefined {
+	const counts = planCounts(plan);
+	if (counts.total === 0 || counts.done >= counts.total || !counts.current) return undefined;
+	const taskArg = taskId ? `, taskId: "${taskId}"` : "";
+	return `[plan: ${counts.done}/${counts.total} still on "${counts.current}" — if you've moved on, call plan({ advance: true${taskArg} }) in parallel with your next tool]`;
+}
+
+/** Append a reminder line to the last text block of a tool_result content array without mutating the input array. */
+export function appendTextToToolResultContent<T extends { type: string; text?: string }>(
+	content: ReadonlyArray<T>,
+	suffixLine: string,
+): T[] {
+	let lastTextIdx = -1;
+	for (let i = content.length - 1; i >= 0; i -= 1) {
+		if (content[i]?.type === "text" && typeof content[i]?.text === "string") {
+			lastTextIdx = i;
+			break;
+		}
+	}
+	if (lastTextIdx === -1) return [...content];
+	const target = content[lastTextIdx]!;
+	const existing = target.text ?? "";
+	const sep = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
+	const next = [...content];
+	next[lastTextIdx] = { ...target, text: `${existing}${sep}${suffixLine}` };
+	return next;
+}
+
+/**
+ * Per-agent lightweight reminder state machine shared by rack members and foreground Boss.
+ *
+ * Counts completed top-level LLM turns (`turn_end`) without a `plan` call, and also arms once after context compaction
+ * (`compress` / `session_compact`). Never touches nested `codemode` sub-calls (`parentToolCallId`), error results,
+ * non-text results, or lifecycle tools, and emits at most one single-line reminder per turn (zero prefix cache break).
+ */
+export class PlanReminderTracker {
+	private turnsSincePlanTouch = 0;
+	private planTouchedThisTurn = false;
+	private remindedThisTurn = false;
+	private compactedPending = false;
+	private trackedTaskId: string | undefined;
+	private readonly interval: number;
+
+	constructor(interval = PLAN_REMINDER_TURN_INTERVAL) {
+		this.interval = Math.max(1, Math.floor(interval));
+	}
+
+	onTurnStart(): void {
+		this.planTouchedThisTurn = false;
+		this.remindedThisTurn = false;
+	}
+
+	onTurnEnd(): void {
+		if (this.planTouchedThisTurn) {
+			this.turnsSincePlanTouch = 0;
+			this.compactedPending = false;
+		} else {
+			this.turnsSincePlanTouch += 1;
+		}
+		this.planTouchedThisTurn = false;
+		this.remindedThisTurn = false;
+	}
+
+	onPlanTouched(): void {
+		this.planTouchedThisTurn = true;
+		this.turnsSincePlanTouch = 0;
+		this.compactedPending = false;
+		this.remindedThisTurn = false;
+		// Clear the previously tracked task so switching tasks without `deliver` (e.g. Boss `finish_task` + new root task)
+		// binds cleanly on the next due check instead of swallowing the first reminder and delaying it to 2x interval.
+		this.trackedTaskId = undefined;
+	}
+
+	onCompacted(): void {
+		this.compactedPending = true;
+	}
+
+	reset(): void {
+		this.turnsSincePlanTouch = 0;
+		this.planTouchedThisTurn = false;
+		this.remindedThisTurn = false;
+		this.compactedPending = false;
+		this.trackedTaskId = undefined;
+	}
+
+	isDue(): boolean {
+		return (
+			!this.remindedThisTurn &&
+			!this.planTouchedThisTurn &&
+			(this.compactedPending || this.turnsSincePlanTouch >= this.interval)
+		);
+	}
+
+	maybeBuildReminder(
+		event: {
+			toolName?: string;
+			parentToolCallId?: string;
+			isError?: boolean;
+			content?: ReadonlyArray<{ type: string; text?: string }>;
+		},
+		readPlan: () => { taskId?: string; multiTask?: boolean; plan?: TaskPlanSnapshot } | undefined,
+	): string | undefined {
+		const toolName = event.toolName ?? "";
+		if (!event.isError && toolName === "plan") {
+			this.onPlanTouched();
+			return undefined;
+		}
+		if (!event.isError && toolName === "deliver") {
+			this.reset();
+			return undefined;
+		}
+		if (!event.isError && toolName === "compress") {
+			this.onCompacted();
+			return undefined;
+		}
+		if (event.parentToolCallId) return undefined;
+		if (event.isError) return undefined;
+		if (PLAN_REMINDER_SKIP_TOOLS.has(toolName)) return undefined;
+		if (!Array.isArray(event.content) || !event.content.some((c) => c.type === "text" && typeof c.text === "string")) {
+			return undefined;
+		}
+		if (!this.isDue()) return undefined;
+
+		const active = readPlan();
+		if (!active || !active.plan) {
+			// Reset cooldown unconditionally so long planless sessions probe at most once per interval instead of on every tool_result.
+			this.trackedTaskId = active?.taskId;
+			this.turnsSincePlanTouch = 0;
+			this.compactedPending = false;
+			return undefined;
+		}
+		if (active.taskId && this.trackedTaskId && active.taskId !== this.trackedTaskId) {
+			this.trackedTaskId = active.taskId;
+			this.turnsSincePlanTouch = 0;
+			this.compactedPending = false;
+			return undefined;
+		}
+		this.trackedTaskId = active.taskId;
+		const line = formatStalePlanReminder(active.plan, active.multiTask ? active.taskId : undefined);
+		if (!line) {
+			this.turnsSincePlanTouch = 0;
+			this.compactedPending = false;
+			return undefined;
+		}
+		this.turnsSincePlanTouch = 0;
+		this.compactedPending = false;
+		this.remindedThisTurn = true;
+		return line;
+	}
+}
+
+/**
+ * Pick the active/open task whose plan still has unfinished steps so a completed sibling plan (`N/N`) never masks
+ * another parallel task's stale plan (`0/4`).
+ */
+export function selectUnfinishedPlanTask<T extends { taskId: string; state?: string; plan?: TaskPlanSnapshot }>(
+	openTasks: ReadonlyArray<T>,
+): { taskId: string; multiTask: boolean; plan: TaskPlanSnapshot } | undefined {
+	const active = openTasks.filter((t) => (t.state ?? "active") === "active");
+	const candidates = active.length > 0 ? active : openTasks;
+	const target = candidates.find((t) => t.plan && t.plan.steps.some((step) => step.status !== "done"));
+	if (!target?.plan) return undefined;
+	return { taskId: target.taskId, multiTask: candidates.length > 1, plan: target.plan };
 }
 
 /* Renders the compact tree (tool card, focused view, detail page and re-anchor injection). */

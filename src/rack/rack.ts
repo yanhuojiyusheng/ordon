@@ -152,6 +152,13 @@ import {
 	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
+import {
+	appendTextToToolResultContent,
+	normalizeStoredPlan,
+	PlanReminderTracker,
+	selectUnfinishedPlanTask,
+	type TaskPlanSnapshot,
+} from "../workflow/task-plan.ts";
 import { isThinkingLevel } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
@@ -480,12 +487,17 @@ function createMemberContextExtension(
 	sessionCwd: string,
 	projectRoot?: string,
 	role?: string,
+	listOwnOpenTasks?: () => Array<{ taskId: string; state?: string; plan?: TaskPlanSnapshot }>,
 ) {
 	return (pi: ExtensionAPI): void => {
 		const trace = traceFor(name, generation);
+		const planReminder = new PlanReminderTracker();
 		const rolePreamble = role && Object.hasOwn(ROLE_PREAMBLES, role)
 			? ROLE_PREAMBLES[role as keyof typeof ROLE_PREAMBLES]
 			: undefined;
+		pi.on("turn_start", () => {
+			planReminder.onTurnStart();
+		});
 		pi.on("before_agent_start", (event, ctx) => {
 			if (!memberContexts.get(name)) return;
 			stabilizeMemberSystemPromptOptions(event.systemPromptOptions, ctx?.cwd || sessionCwd, projectRoot);
@@ -543,6 +555,33 @@ function createMemberContextExtension(
 				payload.sessionId = ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId;
 				send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
 			}
+			const entry = sessions.get(name);
+			if (!listOwnOpenTasks || !entry || entry.generation !== generation || entry.distilling) return undefined;
+			const reminder = planReminder.maybeBuildReminder(
+				{
+					toolName: event.toolName,
+					parentToolCallId: event.parentToolCallId,
+					isError: event.isError,
+					content: event.content,
+				},
+				() => {
+					try {
+						const open = listOwnOpenTasks().filter(
+							(t) => t.state === undefined || t.state === "active" || t.state === "queued",
+						);
+						return selectUnfinishedPlanTask(open);
+					} catch {
+						return undefined;
+					}
+				},
+			);
+			if (reminder) {
+				return {
+					content: appendTextToToolResultContent(event.content, reminder),
+					...(event.structuredContent !== undefined ? { structuredContent: event.structuredContent } : {}),
+				};
+			}
+			return undefined;
 		});
 		pi.on("turn_end", (event) => {
 			if (event?.outcome === "aborted") return;
@@ -552,6 +591,7 @@ function createMemberContextExtension(
 			if (!entry || entry.generation !== generation) return;
 			// Steers parked during an explorer distillation are relayed only after the reset (never into the distillation turn).
 			if (entry.distilling) return;
+			planReminder.onTurnEnd();
 			flushPendingSteers(entry, "turn_end");
 		});
 		pi.on("agent_settled", (event) => {
@@ -570,6 +610,7 @@ function createMemberContextExtension(
 		// new assignments/settlements/notes/board edits re-anchor via reanchor or a scope change, while compaction or branch switches still clear it.
 		pi.on("session_compact", (event, ctx) => {
 			memberLive.clear(name);
+			planReminder.onCompacted();
 			const payload = trace.onCompaction(event?.compactionEntry, {
 				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,
 			});
@@ -577,6 +618,7 @@ function createMemberContextExtension(
 		});
 		pi.on("session_tree", (event, ctx) => {
 			memberLive.clear(name);
+			planReminder.reset();
 			const payload = trace.onBranchSummary(event?.summaryEntry, {
 				sessionId: ctx?.sessionManager?.getSessionId?.() ?? sessions.get(name)?.session.sessionId,
 			});
@@ -1472,26 +1514,29 @@ async function openMemberSession(
 				`${MEMBER_TASK_LEDGER_UNREADABLE_PREFIX} (${disk.reason}): ${disk.path}; updatable tasks cannot be reconciled - fix the ledger and retry.`,
 			);
 		}
-		return disk.tasks.flatMap((r) =>
+		return disk.tasks.flatMap((r) => {
 			// Generation isolation: a rehired name is a different person, so the predecessor's still-open rows (e.g. a `pending_review`
 			// deliverable) must not resurface in the newcomer's binding list. Rows without a generation stay visible to everyone.
-			r.target === name && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation)
-				? [
-						{
-							taskId: r.taskId,
-							...(r.state ? { state: r.state } : {}),
-							...(r.reportedDone === true ? { reportedDone: true } : {}),
-							...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
-							...(typeof r.deliverableVersion === "number" && Number.isFinite(r.deliverableVersion)
-								? { deliverableVersion: r.deliverableVersion }
-								: {}),
-						},
-					]
-				: [],
-		);
+			if (!(r.target === name && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation))) {
+				return [];
+			}
+			const plan = normalizeStoredPlan(r.plan);
+			return [
+				{
+					taskId: r.taskId,
+					...(r.state ? { state: r.state } : {}),
+					...(r.reportedDone === true ? { reportedDone: true } : {}),
+					...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
+					...(typeof r.deliverableVersion === "number" && Number.isFinite(r.deliverableVersion)
+						? { deliverableVersion: r.deliverableVersion }
+						: {}),
+					...(plan ? { plan } : {}),
+				},
+			];
+		});
 	};
 	const extensionFactories = [
-		createMemberContextExtension(name, generation, cwd, projectRoot, role),
+		createMemberContextExtension(name, generation, cwd, projectRoot, role, listOwnOpenTasks),
 		createRoleToolGateExtension(role),
 		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),

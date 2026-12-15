@@ -60,7 +60,13 @@ import {
 	type UpdateTaskEvent,
 	type WorktreeEvent,
 } from "./runtime-types.js";
-import { planCounts, renderPlanMarkdownSection, type TaskPlanSnapshot } from "./task-plan.js";
+import {
+	autoCompleteFinalPlanStep,
+	planCounts,
+	renderPlanMarkdownSection,
+	stampPlanEpoch,
+	type TaskPlanSnapshot,
+} from "./task-plan.js";
 import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
@@ -1771,7 +1777,9 @@ export class DeliveryController {
 						const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastFileOnDisk?.version;
 						const previousPath = hasLedgerPrev ? rec.deliverablePath : lastFileOnDisk?.file;
 						const wt = this.host.worktreeOf(doneTaskId);
-						const planMd = renderPlanMarkdownSection(rec.plan);
+						// Pure computation before write: if deliverable persistence fails or is refused below, `rec.plan` stays untouched.
+						const deliveredPlan = autoCompleteFinalPlanStep(rec.plan);
+						const planMd = renderPlanMarkdownSection(deliveredPlan);
 						const doc = renderDeliverableDocument(deliverable.fields, {
 							taskId: doneTaskId,
 							title: rec.title,
@@ -1841,6 +1849,12 @@ export class DeliveryController {
 					}
 				} else if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
 					rec.reportPath = fallbackReportPath;
+				}
+				// Commit the conservative final-step auto-close (`done === total - 1`) only once delivery registration itself is committing.
+				const committedPlan = autoCompleteFinalPlanStep(rec.plan);
+				if (committedPlan && committedPlan !== rec.plan) {
+					rec.plan = committedPlan;
+					stampPlanEpoch(rec);
 				}
 				if (standaloneExplorerAutoClose) {
 					closedExplorerSnapshot = {
@@ -2538,16 +2552,76 @@ export class DeliveryController {
 		if (!out.stale) await this.replyToManager(actor, out.text);
 	}
 
-	handleMemberPlan(actor: MemberIdentity, event: PlanEvent): void {
+	private executeMemberPlan(actor: MemberIdentity, event: PlanEvent): MemberRpcReply & { stale?: boolean } {
 		const sender = this.host.reload().members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) return;
-		const result = this.host.updatePlan(actor.name, {
-			...(event.taskId ? { taskId: event.taskId } : {}),
-			...(event.note ? { note: event.note } : {}),
-			steps: event.steps,
-		});
+		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
+		}
+		this.host.reloadAssignedTasks();
+		const ownTasks = this.host.assignedTasksOf(actor.name);
+		const ownOpen = ownTasks.filter((rec) => rec.state === "active" || rec.state === "queued");
+		const isAdvanceOrClose =
+			(event.advance !== undefined && event.advance !== false) ||
+			(Array.isArray(event.steps) &&
+				(event.steps.length === 0 || event.steps.every((s) => s.status === "done")));
+		const explicitId = event.taskId?.trim() || undefined;
+		if (explicitId) {
+			const openHit = ownOpen.find((rec) => rec.taskId === explicitId);
+			if (!openHit) {
+				const pendingHit = ownTasks.find((rec) => rec.taskId === explicitId && rec.state === "pending_review");
+				if (isAdvanceOrClose && pendingHit) {
+					return {
+						ok: true,
+						text: "Plan already archived on deliver",
+						details: {
+							planStatus: "archived",
+							taskId: explicitId,
+							...(pendingHit.plan ? { note: pendingHit.plan.note, steps: pendingHit.plan.steps } : { steps: [] }),
+						},
+					};
+				}
+			}
+		} else if (ownOpen.length === 0) {
+			const pendingHit = ownTasks.find((rec) => rec.state === "pending_review");
+			if (isAdvanceOrClose && pendingHit) {
+				return {
+					ok: true,
+					text: "Plan already archived on deliver",
+					details: {
+						planStatus: "archived",
+						taskId: pendingHit.taskId,
+						...(pendingHit.plan ? { note: pendingHit.plan.note, steps: pendingHit.plan.steps } : { steps: [] }),
+					},
+				};
+			}
+		}
+		const payload: Record<string, unknown> = {
+			...(explicitId ? { taskId: explicitId } : {}),
+			...(event.note !== undefined ? { note: event.note } : {}),
+			...(event.advance !== undefined && event.advance !== false
+				? { advance: event.advance }
+				: { steps: event.steps }),
+		};
+		const result = this.host.updatePlan(actor.name, payload);
 		if (!result.ok) {
-			void this.replyToManager(actor, `plan sync did not take effect: ${result.message}`);
+			return { ok: false, text: result.message };
+		}
+		return {
+			ok: true,
+			text: result.message,
+			details: {
+				planStatus: "updated",
+				taskId: result.taskId,
+				...(result.plan?.note ? { note: result.plan.note } : {}),
+				steps: result.plan?.steps ?? [],
+			},
+		};
+	}
+
+	handleMemberPlan(actor: MemberIdentity, event: PlanEvent): void {
+		const out = this.executeMemberPlan(actor, event);
+		if (!out.ok && !out.stale) {
+			void this.replyToManager(actor, `plan sync did not take effect: ${out.text}`);
 		}
 	}
 
@@ -3055,6 +3129,10 @@ export class DeliveryController {
 				}
 				case "delegate": {
 					const { stale: _s, ...reply } = await this.executeDelegate(actor, request, { fromRpc: true });
+					return reply;
+				}
+				case "plan": {
+					const { stale: _s, ...reply } = this.executeMemberPlan(actor, request);
 					return reply;
 				}
 			}
