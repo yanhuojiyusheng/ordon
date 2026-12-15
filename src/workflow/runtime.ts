@@ -2846,11 +2846,14 @@ export class StewardRuntime {
 					return { ok: false, text: `Refused: worktree for task "${cleanTaskId}" does not exist.` };
 				}
 				const wtDept = this.resolveWorktreeDepartment(wt) ?? "";
+				// Scope follows the existing worktree list/prune semantics (runtime-delivery.ts:3595): a manager covers its own
+				// department and direct sub-departments (`wtDept` is same-or-direct-child of `mgrDept`), never a parent or sibling
+				// department (upward access is only possible through an acting-superior vacancy below).
 				const inDeptScope = Boolean(
 					mgrDept &&
 						wtDept &&
 						(wtDept === mgrDept ||
-							isSameOrDirectChildDepartment(this.team, mgrDept, wtDept) ||
+							isSameOrDirectChildDepartment(this.team, wtDept, mgrDept) ||
 							actingSuperiorOfDepartment(this.team, wtDept) === mgr.name),
 				);
 				const authorized = wt.assigner === mgr.name || wt.owner === mgr.name || inDeptScope;

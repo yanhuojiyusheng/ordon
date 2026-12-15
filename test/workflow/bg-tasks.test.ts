@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { draftToolGate } from "../../src/extension/steward.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
+import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
 import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
@@ -346,4 +347,58 @@ it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", a
 			{ blocked: "hire first", shellGate: () => ({ allow: true }) },
 		),
 	).toBeUndefined();
+});
+
+it("manager bg_task taskId scope follows the normal department hierarchy in both directions", async () => {
+	const dir = freshGitRepo("bg-mgr-scope");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-mgr-scope",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "lead", codename: "Lin", role: "manager", department: "" },
+		{ name: "sub-lead", codename: "Milo", role: "manager", department: "" },
+		{ name: "qa-lead", codename: "Kai", role: "manager", department: "qa" },
+	]);
+	createDepartment(rt.team, rt.paths, { name: "dev", manager: "lead" });
+	createDepartment(rt.team, rt.paths, { name: "dev-ai", manager: "sub-lead", parent: "dev" });
+	saveTeam(rt.paths, rt.team);
+
+	for (const [dept, owner, assigner] of [
+		["dev", "lead", "boss"],
+		["dev-ai", "sub-lead", "lead"],
+		["qa", "qa-lead", "boss"],
+	] as const) {
+		const init = rt.ensureDepartmentWorktree(dept, { owner, assigner });
+		expect(init.ok, init.message).toBe(true);
+	}
+	const devWt = rt.departmentWorktreeOf("dev")!;
+	const childWt = rt.departmentWorktreeOf("dev-ai")!;
+	const qaWt = rt.departmentWorktreeOf("qa")!;
+
+	// Downward: a manager may target its own department worktree and its direct child departments' worktrees.
+	const ownRes = rt.runBgTask("lead", { command: "echo own", taskId: devWt.taskId }, 1);
+	expect(ownRes.ok, ownRes.text).toBe(true);
+	const childRes = rt.runBgTask("lead", { command: "echo child", taskId: childWt.taskId }, 1);
+	expect(childRes.ok, childRes.text).toBe(true);
+	// Upward: a child-department manager must not target its parent department's worktree.
+	const upRes = rt.runBgTask("sub-lead", { command: "echo parent", taskId: devWt.taskId }, 1);
+	expect(upRes.ok).toBe(false);
+	expect(upRes.text).toContain("outside your department's scope");
+	// Sideways: sibling departments remain out of scope.
+	const siblingRes = rt.runBgTask("lead", { command: "echo sibling", taskId: qaWt.taskId }, 1);
+	expect(siblingRes.ok).toBe(false);
+	expect(siblingRes.text).toContain("outside your department's scope");
+
+	for (const res of [ownRes, childRes]) {
+		if (res.task?.id) rt.runBgTask("lead", { action: "cancel", id: res.task.id }, 1);
+	}
 });
