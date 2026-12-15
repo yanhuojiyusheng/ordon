@@ -35,6 +35,36 @@ import {
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const read = (file) => readFileSync(join(root, file), "utf8");
+// The foreground process may carry GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE (e.g. a member session inside a rack);
+// if they are not cleared, `git ls-files` looks at some other repository. The gate only trusts the repo at cwd,
+// so every git call uses the sanitized environment.
+const GIT_ENV_KEYS = [
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"GIT_COMMON_DIR",
+	"GIT_PREFIX",
+];
+const sanitizedGitEnv = () => {
+	const env = { ...process.env };
+	for (const key of GIT_ENV_KEYS) delete env[key];
+	return env;
+};
+const trackedFiles = (repoRoot = root) => {
+	let listed;
+	try {
+		listed = execFileSync("git", ["ls-files", "-z"], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			env: sanitizedGitEnv(),
+		});
+	} catch (error) {
+		throw new Error(`cannot list tracked files (must run inside a git repository): ${error.message}`);
+	}
+	return listed.split("\0").filter(Boolean);
+};
 const readRuntimeBundle = () => [
 	"src/workflow/runtime.ts",
 	"src/workflow/runtime-types.ts",
@@ -872,10 +902,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	);
 	// Doc side of the same rule: neither README / docs/*.md / src/**/AGENTS.md may keep the retired 300-character budget,
 	// and README / docs/TASK-MODEL.md / src/tools/member/AGENTS.md must all document the 8,000-char deliver cap and 1,000-char inline threshold.
-	const docScope = execFileSync("git", ["ls-files", "*.md"], { cwd: root, encoding: "utf8" })
-		.trim()
-		.split("\n")
-		.filter((file) => file === "README.md" || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md")));
+	const docScope = trackedFiles().filter((file) => file.endsWith(".md") && (file === "README.md" || file.startsWith("docs/") || (file.startsWith("src/") && file.endsWith("AGENTS.md"))));
 	const docScopeText = docScope.map(read).join("\n");
 	assert(
 		!/300 字内|300 字|within 300 characters/.test(docScopeText),
@@ -1272,37 +1299,7 @@ const conflictMarkerHits = (file, text) => {
 	return hits;
 };
 
-// The foreground process may carry GIT_DIR / GIT_INDEX_FILE / GIT_WORK_TREE (e.g. a member session inside a rack);
-// if they are not cleared, `git ls-files` looks at some other repository. The gate only trusts the repo at cwd,
-// so every git call uses the sanitized environment.
-const GIT_ENV_KEYS = [
-	"GIT_DIR",
-	"GIT_WORK_TREE",
-	"GIT_INDEX_FILE",
-	"GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
-	"GIT_COMMON_DIR",
-	"GIT_PREFIX",
-];
-const sanitizedGitEnv = () => {
-	const env = { ...process.env };
-	for (const key of GIT_ENV_KEYS) delete env[key];
-	return env;
-};
-
-const conflictScanTargets = (repoRoot = root) => {
-	let listed;
-	try {
-		listed = execFileSync("git", ["ls-files", "-z"], {
-			cwd: repoRoot,
-			encoding: "utf8",
-			env: sanitizedGitEnv(),
-		});
-	} catch (error) {
-		throw new Error(`cannot list tracked files (must run inside a git repository): ${error.message}`);
-	}
-	return listed.split("\0").filter(Boolean);
-};
+const conflictScanTargets = (repoRoot = root) => trackedFiles(repoRoot);
 
 // Read the text of a tracked file; non-regular files (symlinks, directory / submodule gitlinks) are not followed,
 // and binaries (containing NUL) are not split into lines.
@@ -1673,19 +1670,26 @@ check("Prompts: src/prompts/*.md text and prompt-assembly *.ts literals stay Eng
 	}
 	const sources = readdirSync(dir, { recursive: true }).filter((file) => file.endsWith(".ts"));
 	assert(sources.length >= 3, `src/prompts/ should hold the prompt-assembly sources (found ${sources.length})`);
+	// A temporary extra-source seam lets the regression test inject a probe outside the checkout instead of writing
+	// into the real `src/prompts/` directory (which would pollute the working tree on crash or signal).
+	const sourceFiles = sources.map((file) => ({ path: join(dir, file), label: `src/prompts/${file}` }));
+	const extraSource = process.env.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+	if (extraSource) {
+		sourceFiles.push({ path: extraSource, label: isAbsolute(extraSource) ? extraSource : `src/prompts/${extraSource}` });
+	}
 	const hits = [];
 	// Fail-closed report: a half-parsed file must never make the gate green, so the scanner's own location is named.
 	const scannerLine = read("scripts/check-docs.mjs")
 		.split("\n")
 		.findIndex((line) => line.includes("const stringLiteralsOf")) + 1;
-	for (const file of sources) {
-		const text = readFileSync(join(dir, file), "utf8");
+	for (const { path: sourcePath, label } of sourceFiles) {
+		const text = readFileSync(sourcePath, "utf8");
 		const { literals, broken } = stringLiteralsOf(text);
 		for (const problem of broken) {
 			const line = text.slice(0, problem.start).split("\n").length;
 			assert(
 				false,
-				`${problem.kind} in src/prompts/${file}:${line} (offset ${problem.start}) never closes before EOF; scripts/check-docs.mjs:${scannerLine} refuses to skip it (fail-closed)`,
+				`${problem.kind} in ${label}:${line} (offset ${problem.start}) never closes before EOF; scripts/check-docs.mjs:${scannerLine} refuses to skip it (fail-closed)`,
 			);
 		}
 		for (const literal of literals) {
@@ -1695,7 +1699,7 @@ check("Prompts: src/prompts/*.md text and prompt-assembly *.ts literals stay Eng
 			const hit = cjk.exec(literal.value);
 			if (!hit) continue;
 			const line = text.slice(0, literal.start).split("\n").length;
-			hits.push(`src/prompts/${file}:${line} “${hit[0]}”`);
+			hits.push(`${label}:${line} “${hit[0]}”`);
 		}
 	}
 	assert(

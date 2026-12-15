@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -456,6 +456,7 @@ describe("check:docs guards are fail-closed", () => {
 	it("the real check:docs team-state gate scans the root AGENTS.md and reports an injected stale copy", () => {
 		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
 		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
 			try {
 				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
@@ -507,13 +508,16 @@ describe("check:docs guards are fail-closed", () => {
 		}
 	});
 
-	it("the real check:docs prompt scan catches Chinese nested inside a template literal", () => {
-		const run = () => {
+	it("the real check:docs prompt scan catches Chinese nested inside an outside-checkout template probe", () => {
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
 			try {
 				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
 					cwd: root,
 					encoding: "utf8",
 					stdio: "pipe",
+					env,
 				});
 				return { ok: true, output: "" };
 			} catch (error) {
@@ -529,15 +533,18 @@ describe("check:docs guards are fail-closed", () => {
 			run().ok,
 			"check:docs must be green before the nested-template probe",
 		).toBe(true);
-		// Known baseline: this probe writes into `src/prompts` on purpose; a read-only filesystem turns it into EROFS here.
-		// That failure is environmental and unrelated to the registration counters this file guards.
-		const probe = join(root, "src/prompts", "__nested-scan-probe.ts");
-		// Build the Chinese at runtime so this test source carries no CJK of its own; the old scanner stopped at the first
-		// backtick and treated the inner template as code, so it never looked at this literal at all.
-		const chinese = String.fromCharCode(0x4e2d, 0x6587);
-		writeFileSync(probe, `const nested = \`outer \${\`${chinese}\`} tail\`;\n`);
+		// Keep the probe entirely outside the checkout: a real `src/prompts` write would pollute the repo on crash or signal.
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-prompt-scan-"));
 		try {
-			const failed = run();
+			const probe = join(sandbox, "__nested-scan-probe.ts");
+			// Build the Chinese at runtime so this test source carries no CJK of its own; the old scanner stopped at the first
+			// backtick and treated the inner template as code, so it never looked at this literal at all.
+			const chinese = String.fromCharCode(0x4e2d, 0x6587);
+			writeFileSync(probe, `const nested = \`outer \${\`${chinese}\`} tail\`;\n`);
+			const failed = run({
+				...cleanEnv,
+				PI_CHECK_DOCS_EXTRA_PROMPT_FILE: probe,
+			});
 			expect(
 				failed.ok,
 				"the prompt gate must reject Chinese inside a nested template",
@@ -549,9 +556,57 @@ describe("check:docs guards are fail-closed", () => {
 			expect(
 				failed.output,
 				"the failure must point at the probe file",
-			).toContain("__nested-scan-probe.ts");
+			).toContain(probe);
 		} finally {
-			rmSync(probe, { force: true });
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	});
+
+	it("the real check:docs git scans ignore inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE", () => {
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+		for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX"]) {
+			delete cleanEnv[key];
+		}
+		const run = (env: NodeJS.ProcessEnv) => {
+			try {
+				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
+					cwd: root,
+					encoding: "utf8",
+					stdio: "pipe",
+					env,
+				});
+				return { ok: true, output: "" };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return {
+					ok: false,
+					output: `${failed.stdout ?? ""}${failed.stderr ?? ""}`,
+				};
+			}
+		};
+		expect(run(cleanEnv).ok, "check:docs must be green with a clean git environment").toBe(true);
+		// A foreign repo whose tracked docs/ path does not exist in this checkout: unsanitized `git ls-files` would
+		// feed `docs/ghost.md` into the doc scope and crash the check.
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-docs-git-env-"));
+		try {
+			execFileSync("git", ["init", "-q"], { cwd: sandbox, env: cleanEnv, stdio: "pipe" });
+			mkdirSync(join(sandbox, "docs"), { recursive: true });
+			writeFileSync(join(sandbox, "docs", "ghost.md"), "ghost only\n");
+			execFileSync("git", ["add", "docs/ghost.md"], { cwd: sandbox, env: cleanEnv, stdio: "pipe" });
+			const inherited = run({
+				...cleanEnv,
+				GIT_DIR: join(sandbox, ".git"),
+				GIT_WORK_TREE: sandbox,
+				GIT_INDEX_FILE: join(sandbox, ".git", "index"),
+			});
+			expect(
+				inherited.ok,
+				`check:docs must ignore inherited git location variables; output: ${inherited.output}`,
+			).toBe(true);
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
 		}
 	});
 });
