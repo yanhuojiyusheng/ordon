@@ -3121,6 +3121,9 @@ export class StewardRuntime {
 		if (brief?.readOnly && brief?.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
+		if (brief?.readOnly && brief?.writeScope?.some((entry) => entry.trim().length > 0)) {
+			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
+		}
 		const resolved = locate(this.team, target)?.name ?? target;
 		if (resolved === "boss") this.tasks.flushPendingBossMetrics();
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
@@ -3135,6 +3138,7 @@ export class StewardRuntime {
 			...(brief?.isolate ? { isolate: true } : {}),
 			...(brief?.readOnly ? { readOnly: true } : {}),
 			...(brief?.files?.length ? { files: brief.files } : {}),
+			...(brief?.writeScope?.length ? { writeScope: brief.writeScope } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
 		// If a deferred temporary member or temporary department just received new work, cancel the pending auto-release marker.
@@ -3257,6 +3261,7 @@ export class StewardRuntime {
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];
+			writeScope?: string[];
 			brief?: TaskBrief;
 			actorGeneration?: number;
 		} = {},

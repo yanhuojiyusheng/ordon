@@ -6,17 +6,19 @@ import { assertSafeName, MemberPathEscapeError, reportFile, sessionFile, taskBod
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
-import { authorize, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
+import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
 import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
 import {
 	extractTaskGoal,
-	findFileOverlaps,
+	findWriteScopeOverlaps,
 	mergeTaskBrief,
 	normalizeTaskTitle,
+	normalizeWriteScopeList,
 	REWORK_SECTION_MARKER,
 	toStoredBrief,
+	type ActiveWriteScope,
 	type TaskBrief,
 	type TaskPatchInput,
 } from "./brief.js";
@@ -1305,6 +1307,7 @@ export class TaskController {
 				Boolean(wt),
 				undefined,
 				rec.readOnly === true,
+				rec.brief?.writeScope,
 			);
 			// Keep the dispatching department recorded on the original ticket, so that after a former manager is demoted or transferred across departments newPendingTask does not drop assignerDepartment based on the current roster.
 			if (rec.assignerDepartment) reworkPending.assignerDepartment = rec.assignerDepartment;
@@ -1418,6 +1421,7 @@ export class TaskController {
 						const nextReworkCount = (rec.reworkCount ?? 0) + 1;
 						delete rec.deliverableReceiptPending;
 						delete rec.deliverableDiffStat;
+						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
@@ -1490,6 +1494,7 @@ export class TaskController {
 					if (activeOrphan) {
 						delete rec.deliverableReceiptPending;
 						delete rec.deliverableDiffStat;
+						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
@@ -3569,11 +3574,12 @@ export class TaskController {
 			patch.title !== undefined ||
 			patch.goal !== undefined ||
 			patch.files !== undefined ||
+			patch.writeScope !== undefined ||
 			patch.context !== undefined ||
 			patch.boundaries !== undefined ||
 			patch.verify !== undefined;
 		if (!hasAnyField) {
-			return { ok: false, status: "blocked", message: "update_task needs at least one field to change (title / goal / files / context / boundaries / verify)" };
+			return { ok: false, status: "blocked", message: "update_task needs at least one field to change (title / goal / files / writeScope / context / boundaries / verify)" };
 		}
 		if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
 			return { ok: false, status: "blocked", message: "update_task goal cannot be empty" };
@@ -3607,6 +3613,7 @@ export class TaskController {
 		let prevState: TaskLifecycleState = record.state;
 		let nextText = record.text;
 		let nextFiles: string[] = [];
+		let nextWriteScope: string[] = [];
 		let warnings: string[] = [];
 		let bodyRollback: { path: string; previous: string | undefined } | undefined;
 		let oldBodyPath: string | undefined;
@@ -3645,12 +3652,21 @@ export class TaskController {
 					throw new Error(refusedMessage);
 				}
 				prevState = rec.state;
+				if (rec.readOnly && patch.writeScope?.some((entry) => entry.trim().length > 0)) {
+					refusedMessage = "update_task cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
+					throw new Error(refusedMessage);
+				}
 				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
 				nextText = merged.text;
 				nextFiles = merged.files;
+				nextWriteScope = merged.writeScope;
 				warnings =
-					rec.target !== "boss" && patch.files !== undefined
-						? this.collectFileOverlapWarnings(rec.target, nextFiles)
+					rec.target !== "boss" && patch.writeScope !== undefined
+						? this.collectWriteScopeOverlapWarnings(actor, rec.target, nextWriteScope, {
+								excludeTaskId: cleanId,
+								readOnly: rec.readOnly,
+								tasks,
+							})
 						: [];
 				if (patch.title !== undefined) {
 					const nextTitle = normalizeTaskTitle(patch.title);
@@ -3664,6 +3680,10 @@ export class TaskController {
 				if (rec.run && patch.files !== undefined) {
 					if (nextFiles.length > 0) rec.run.files = nextFiles;
 					else delete rec.run.files;
+				}
+				if (rec.run && patch.writeScope !== undefined) {
+					if (nextWriteScope.length > 0) rec.run.writeScope = nextWriteScope;
+					else delete rec.run.writeScope;
 				}
 				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
 				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
@@ -3703,8 +3723,14 @@ export class TaskController {
 		const pendingJob = this.host.pending.get(cleanId);
 		if (pendingJob) {
 			pendingJob.text = nextText;
-			if (nextFiles.length > 0) pendingJob.files = nextFiles;
-			else delete pendingJob.files;
+			if (patch.files !== undefined) {
+				if (nextFiles.length > 0) pendingJob.files = nextFiles;
+				else delete pendingJob.files;
+			}
+			if (patch.writeScope !== undefined) {
+				if (nextWriteScope.length > 0) pendingJob.writeScope = nextWriteScope;
+				else delete pendingJob.writeScope;
+			}
 		}
 
 		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
@@ -3742,6 +3768,9 @@ export class TaskController {
 		let reloadError: string | undefined;
 		let settledState: TaskLifecycleState | undefined;
 		if (prevState === "pending_review") {
+			if (patch.writeScope !== undefined && pendingJob) {
+				await this.host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
+			}
 			// The rework body/state may already be persisted while reworkTask is still stuck on an unacknowledged sync/wake-up; the boundary only observes briefly,
 			// a timeout or exception must not be taken as "the whole update failed", and must not trigger another rework either.
 			const observation = await observeRework(
@@ -3779,6 +3808,9 @@ export class TaskController {
 				reworkUnconfirmed = true;
 			}
 		} else {
+			if (patch.writeScope !== undefined && prevState === "active") {
+				await this.host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
+			}
 			void this.host.syncMemberContext(record.target, true).catch(() => {});
 			if (prevState === "active") {
 				const targetMember = this.host.team.members[record.target];
@@ -4045,6 +4077,7 @@ export class TaskController {
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];
+			writeScope?: string[];
 			brief?: TaskBrief;
 			/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
 			actorGeneration?: number;
@@ -4054,6 +4087,10 @@ export class TaskController {
 		if (!text.trim()) throw new Error("task body cannot be empty");
 		if (opts.readOnly && opts.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
+		}
+		const incomingWriteScope = normalizeWriteScopeList(opts.writeScope ?? opts.brief?.writeScope);
+		if (opts.readOnly && incomingWriteScope.length > 0) {
+			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 		}
 		// Persisted from the same source as the displayed body: a local update only changes this one field and no longer reverse-parses the body.
 		const storedBrief = toStoredBrief(opts.brief);
@@ -4144,7 +4181,11 @@ export class TaskController {
 		if (targetMember?.role === "reviewer") {
 			this.assertNoUnfrozenWorktreeReview(text, opts.parentTaskId);
 		}
-		const warnings = this.collectFileOverlapWarnings(target, opts.files);
+		this.reloadAssignedTasks();
+		const overlapActor = opts.assigner ?? "boss";
+		const warnings = this.collectWriteScopeOverlapWarnings(overlapActor, target, incomingWriteScope, {
+			readOnly: opts.readOnly,
+		});
 		const isUserDirect = opts.sender === "user" && !opts.assigner;
 		const fromId = isUserDirect ? "user" : (opts.assigner ?? "boss");
 		const fromLabel = isUserDirect ? "you" : fromId === "boss" ? "boss" : this.host.codenameOf(fromId);
@@ -4154,7 +4195,16 @@ export class TaskController {
 		if (this.host.hasPausedTask(target)) throw new Error(`${target} still has a paused task; go back to the original Pi session and say "continue".`);
 		const concurrentNonWrite = !this.host.isSerialTask(target) && this.host.taskQueues.has(target);
 		const initialState: TaskLifecycleState = this.host.isSerialTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
-		const pendingTask = this.newPendingTask(target, text, opts.assigner, opts.sender, opts.isolate, opts.files, opts.readOnly);
+		const pendingTask = this.newPendingTask(
+			target,
+			text,
+			opts.assigner,
+			opts.sender,
+			opts.isolate,
+			opts.files,
+			opts.readOnly,
+			incomingWriteScope.length > 0 ? incomingWriteScope : undefined,
+		);
 
 		let running: Promise<void> | undefined;
 		let taskFile: string | undefined;
@@ -4178,6 +4228,7 @@ export class TaskController {
 						isolate: rec.run.isolate,
 						...(rec.run.readOnly || rec.readOnly ? { readOnly: true } : {}),
 						files: rec.run.files,
+						...(rec.run.writeScope?.length ? { writeScope: rec.run.writeScope } : {}),
 						sessionId: rec.run.sessionId,
 						sender: rec.run.sender,
 						generation: rec.run.generation ?? rec.generation ?? 1,
@@ -4400,19 +4451,96 @@ export class TaskController {
 		}
 	}
 
-	private collectFileOverlapWarnings(target: string, incomingFiles: readonly string[] | undefined): string[] {
-		if (!incomingFiles?.length || !this.host.isWriteTask(target)) return [];
-		const activeScopes = [...this.host.pending.entries()]
-			.filter(([, task]) => task.files?.length && this.host.isWriteTask(task.target))
-			.map(([taskId, task]) => ({
+	private isOverlapMemberVisible(actor: string, target: string): boolean {
+		if (target === actor) return true;
+		if (actor === "boss") {
+			return !checkBossDirectCommandGate(this.host.team, target, "create_task");
+		}
+		return authorize(this.host.team, { from: actor, action: "talk", target }).ok;
+	}
+
+	private collectWriteScopeOverlapWarnings(
+		actor: string,
+		target: string,
+		incomingWriteScope: readonly string[] | undefined,
+		options: {
+			excludeTaskId?: string;
+			readOnly?: boolean;
+			tasks?: ReadonlyMap<string, AssignedTaskRecord>;
+		} = {},
+	): string[] {
+		if (options.readOnly === true || target === "boss" || !this.host.isWriteTask(target)) return [];
+		const incoming = normalizeWriteScopeList(incomingWriteScope);
+		if (incoming.length === 0) return [];
+		const tasks = options.tasks ?? this.host.assignedTasks;
+		const activeScopes: ActiveWriteScope[] = [];
+		const seenTaskIds = new Set<string>();
+		for (const rec of tasks.values()) {
+			seenTaskIds.add(rec.taskId);
+			if (rec.taskId === options.excludeTaskId) continue;
+			if (rec.target === "boss" || rec.readOnly === true || !this.host.isWriteTask(rec.target)) continue;
+			const member = this.host.team.members[rec.target];
+			const department = member?.department || rec.assignerDepartment || undefined;
+			if (rec.state === "active" || rec.state === "queued") {
+				const declared = normalizeWriteScopeList(
+					rec.brief?.writeScope ?? rec.run?.writeScope ?? this.host.pending.get(rec.taskId)?.writeScope,
+				);
+				if (declared.length === 0) continue;
+				activeScopes.push({
+					taskId: rec.taskId,
+					target: rec.target,
+					codename: this.host.codenameOf(rec.target),
+					...(department ? { department } : {}),
+					state: rec.state,
+					writeScope: declared,
+				});
+			} else if (rec.state === "pending_review") {
+				const wt = this.host.worktreeOf(rec.taskId);
+				if (!wt || isDepartmentWorktree(wt)) continue;
+				const declared = normalizeWriteScopeList(rec.brief?.writeScope);
+				const touched = rec.deliverableTouchedFiles ?? [];
+				if (declared.length === 0 && touched.length === 0) continue;
+				activeScopes.push({
+					taskId: rec.taskId,
+					target: rec.target,
+					codename: this.host.codenameOf(rec.target),
+					...(department ? { department } : {}),
+					state: "pending_review",
+					unmergedWorktree: true,
+					writeScope: declared,
+					...(touched.length > 0 ? { touchedFiles: touched } : {}),
+				});
+			}
+		}
+		for (const [taskId, task] of this.host.pending.entries()) {
+			if (seenTaskIds.has(taskId) || taskId === options.excludeTaskId) continue;
+			if (task.target === "boss" || task.readOnly === true || !this.host.isWriteTask(task.target)) continue;
+			const declared = normalizeWriteScopeList(task.writeScope);
+			if (declared.length === 0) continue;
+			const department = this.host.team.members[task.target]?.department || task.assignerDepartment || undefined;
+			activeScopes.push({
 				taskId,
 				target: task.target,
 				codename: this.host.codenameOf(task.target),
-				files: task.files!,
-			}));
-		return findFileOverlaps(incomingFiles, activeScopes, target).map(
-			(overlap) => `Overlaps with the in-flight task ${overlap.taskId} of ${overlap.codename}(${overlap.target}) on path(s) "${overlap.paths.join(", ")}"; parallel edits may cause merge conflicts.`,
-		);
+				...(department ? { department } : {}),
+				state: "active",
+				writeScope: declared,
+			});
+		}
+		return findWriteScopeOverlaps(incoming, activeScopes, target, { excludeTaskId: options.excludeTaskId }).map((overlap) => {
+			const ownerLabel = this.isOverlapMemberVisible(actor, overlap.target)
+				? `${overlap.codename}(${overlap.target})`
+				: overlap.department
+					? `dept "${overlap.department}"`
+					: "another branch";
+			const stateLabel = overlap.unmergedWorktree ? "pending_review, unmerged worktree" : overlap.state;
+			const hitSummary = overlap.hits
+				.slice(0, 6)
+				.map((h) => (h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`))
+				.join(", ");
+			const extraHits = overlap.hits.length > 6 ? ` (+${overlap.hits.length - 6} more)` : "";
+			return `${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`;
+		});
 	}
 
 	newPendingTask(
@@ -4423,9 +4551,11 @@ export class TaskController {
 		isolate?: boolean,
 		files?: string[],
 		readOnly?: boolean,
+		writeScope?: string[],
 	): QueuedTask {
 		const member = assigner ? this.host.team.members[assigner] : undefined;
 		const cleanFiles = files?.map((f) => f.trim()).filter(Boolean);
+		const cleanWriteScope = normalizeWriteScopeList(writeScope);
 		return {
 			target,
 			text,
@@ -4435,6 +4565,7 @@ export class TaskController {
 			...(isolate ? { isolate: true } : {}),
 			...(readOnly ? { readOnly: true } : {}),
 			...(cleanFiles?.length ? { files: cleanFiles } : {}),
+			...(cleanWriteScope.length > 0 ? { writeScope: cleanWriteScope } : {}),
 			sender: sender ?? (member?.codename || assigner || "boss"),
 			generation: this.host.team.members[target]?.generation ?? 1,
 			acceptedAt: Date.now(),
@@ -6031,6 +6162,7 @@ export class TaskController {
 		let memberDepartment = "";
 		let memberModel: string | undefined;
 		let beforeMainTree: WorkingTreeSnapshot | undefined;
+		let appliedWriteScope = false;
 		try {
 			const prepared = await this.prepareTaskWorkspace(taskId, pending, active).catch((error: unknown) => {
 				if (!(error instanceof OwnershipRefused)) throw error;
@@ -6118,6 +6250,13 @@ export class TaskController {
 			else if (this.host.isWriteTask(target) && pending.readOnly !== true) beforeMainTree = snapshotWorkingTree(this.host.cwd);
 			if (pending.readOnly) {
 				await this.host.pool.setMemberTaskReadOnly?.(target, true);
+			}
+			const activeWriteScope = normalizeWriteScopeList(
+				this.host.assignedTasks.get(taskId)?.brief?.writeScope ?? pending.writeScope,
+			);
+			if (activeWriteScope.length > 0 && !pending.readOnly) {
+				appliedWriteScope = true;
+				await this.host.pool.setMemberWriteScope?.(target, activeWriteScope);
 			}
 			if (!active()) {
 				if (cancellation.signal.aborted) this.requeueSurvivingConcurrentTasks(target);
@@ -6240,6 +6379,9 @@ export class TaskController {
 			}
 			if (pending.readOnly) {
 				await this.host.pool.setMemberTaskReadOnly?.(target, false).catch(() => {});
+			}
+			if (appliedWriteScope || pending.writeScope?.length || this.host.assignedTasks.get(taskId)?.brief?.writeScope?.length) {
+				await this.host.pool.setMemberWriteScope?.(target, undefined).catch(() => {});
 			}
 			this.host.worktrees.writers.delete(taskId);
 			if (!isolation.isolation && !this.host.stopped && this.host.worktrees.isBound(target)) {

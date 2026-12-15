@@ -17,7 +17,12 @@ const parameters = Type.Object({
 	),
 	files: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "Optional: updated entry files, file:line or worktree paths ([] clears, omitting keeps them)",
+			description: "Optional: updated read-only reference pointers (entry files, file:line or worktree paths; [] clears, omitting keeps them)",
+		}),
+	),
+	writeScope: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Optional: updated expected repository write scope (exact paths, dir prefixes or globs; [] clears restriction, omitting keeps it; synced live to the running member session)",
 		}),
 	),
 	context: Type.Optional(
@@ -54,6 +59,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 				params.title !== undefined ||
 				params.goal !== undefined ||
 				params.files !== undefined ||
+				params.writeScope !== undefined ||
 				params.context !== undefined ||
 				params.boundaries !== undefined ||
 				params.verify !== undefined;
@@ -70,6 +76,7 @@ export function createMemberUpdateTaskTool(generation: number, emit: EmitMemberE
 					...(params.title !== undefined ? { title: params.title } : {}),
 					...(params.goal !== undefined ? { goal: params.goal } : {}),
 					...(params.files !== undefined ? { files: params.files } : {}),
+					...(params.writeScope !== undefined ? { writeScope: params.writeScope } : {}),
 					...(params.context !== undefined ? { context: params.context } : {}),
 					...(params.boundaries !== undefined ? { boundaries: params.boundaries } : {}),
 					...(params.verify !== undefined ? { verify: params.verify } : {}),

@@ -395,6 +395,8 @@ function clearTracesOf(name: string): void {
 const memberContexts = new Map<string, FreshBlock | null>();
 /** Whether the member's current task is a read-only analysis task (`create_task({ readOnly: true })`, toggled live without rebuilding the session). */
 const memberReadOnlyTasks = new Map<string, boolean>();
+/** Member → declared `writeScope` patterns of the current task (synced via `spawn`/`rebind`/`task-mode`). */
+const memberWriteScopes = new Map<string, string[]>();
 /** Task id whose isolated task worktree has just been delivered and must stay frozen while awaiting review (auto-cleared once `tasks.json` flips back to `active`/`queued` on rework). */
 const memberDeliveredFrozenTasks = new Map<string, string>();
 // The member pool may configure a large rackSize (>8): raise the LRU ceiling so active members are not evicted from each other and re-anchored every turn; `memberLive.clear(name)` releases them when stopped.
@@ -698,13 +700,14 @@ function createWorktreeGuardExtension(
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
 			const readOnlyTask = memberReadOnlyTasks.get(name) === true;
+			const writeScope = memberWriteScopes.get(name);
 			const deliveredFrozen = isTaskWorktreeDeliveredFrozen(name, taskWorktreeId, listOwnOpenTasks);
 			const blocked = checkWorktreeToolCall(
 				record,
 				cwd,
 				isolated
-					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen }
-					: { role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen },
+					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope }
+					: { role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope },
 			);
 			if (blocked) return blocked;
 			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
@@ -1509,6 +1512,13 @@ async function openMemberSession(
 		if (cmd.readOnlyTask === true) memberReadOnlyTasks.set(name, true);
 		else memberReadOnlyTasks.delete(name);
 	}
+	if ("writeScope" in cmd) {
+		const rawScope = Array.isArray(cmd.writeScope)
+			? cmd.writeScope.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+			: [];
+		if (rawScope.length > 0) memberWriteScopes.set(name, rawScope);
+		else memberWriteScopes.delete(name);
+	}
 	const stewardRoot = resolveStewardRoot({ stewardRoot: cmd.stewardRoot, sessionFile, cwd });
 	const projectRoot = projectRootFromStewardRoot(stewardRoot);
 	const hasWorktreeLock = typeof cmd.worktreeLock === "string" && cmd.worktreeLock.trim().length > 0;
@@ -2207,8 +2217,17 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			}
 			case "task-mode": {
 				const name = String(cmd.name);
-				if (cmd.readOnly === true) memberReadOnlyTasks.set(name, true);
-				else memberReadOnlyTasks.delete(name);
+				if (cmd.readOnly !== undefined) {
+					if (cmd.readOnly === true) memberReadOnlyTasks.set(name, true);
+					else memberReadOnlyTasks.delete(name);
+				}
+				if (cmd.writeScope !== undefined) {
+					const rawScope = Array.isArray(cmd.writeScope)
+						? cmd.writeScope.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
+						: [];
+					if (rawScope.length > 0) memberWriteScopes.set(name, rawScope);
+					else memberWriteScopes.delete(name);
+				}
 				reply(id, true);
 				return;
 			}
@@ -2383,6 +2402,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessions.delete(name);
 					memberContexts.delete(name);
 					memberReadOnlyTasks.delete(name);
+					memberWriteScopes.delete(name);
 					memberDeliveredFrozenTasks.delete(name);
 					memberLive.markDetached(name);
 				});
@@ -2516,6 +2536,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					sessions.delete(name);
 					memberContexts.delete(name);
 					memberReadOnlyTasks.delete(name);
+					memberWriteScopes.delete(name);
 					memberDeliveredFrozenTasks.delete(name);
 					memberLive.clear(name);
 					clearTracesOf(name);

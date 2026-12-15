@@ -1,0 +1,455 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it } from "vitest";
+import { checkWorktreeToolCall } from "../../src/rack/worktree-guard.ts";
+import { createDepartment } from "../../src/team/department.ts";
+import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import { createCreateTaskTool } from "../../src/tools/boss/create-task.ts";
+import { createUpdateTaskTool } from "../../src/tools/boss/update-task.ts";
+import {
+	findOutOfScopePaths,
+	formatTaskBrief,
+	matchesScopePattern,
+	matchesWriteScope,
+	mergeTaskBrief,
+	parseTaskBrief,
+	scopePatternsOverlap,
+} from "../../src/workflow/brief.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+
+function fakeToolCtx(cwd: string): ExtensionToolContext {
+	return { cwd } as unknown as ExtensionToolContext;
+}
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function freshGitRepo(tag: string): string {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	gitIn(dir, "config", "user.name", "Test");
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
+	writeFileSync(join(dir, "app.ts"), "export const version = 1;\n", "utf8");
+	writeFileSync(join(dir, "other.ts"), "export const other = 1;\n", "utf8");
+	gitIn(dir, "add", ".gitignore", "app.ts", "other.ts");
+	gitIn(dir, "commit", "-m", "initial commit");
+	return dir;
+}
+
+function setupRuntime(tag: string) {
+	const dir = freshGitRepo(tag);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: `sess-${tag}`,
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	return { dir, rt };
+}
+
+function contentText(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content.map((c) => c.text ?? "").join("\n");
+}
+
+describe("writeScope glob engine and brief contract", () => {
+	it("matches exact files, directory prefixes, and glob wildcards accurately", () => {
+		expect(matchesScopePattern("src/team/approval.ts", "src/team/approval.ts")).toBe(true);
+		expect(matchesScopePattern("./src/team/approval.ts", "src/team/approval.ts:42-80")).toBe(true);
+		expect(matchesScopePattern("src/team/approval.ts", "src/team/")).toBe(true);
+		expect(matchesScopePattern("src/team/nested/sub.ts", "src/team")).toBe(true);
+		expect(matchesScopePattern("src/team2/approval.ts", "src/team/")).toBe(false);
+
+		expect(matchesScopePattern("test/team/approval-edge.test.ts", "test/team/approval*.test.ts")).toBe(true);
+		expect(matchesScopePattern("test/team/approval.test.ts", "test/team/approval*.test.ts")).toBe(true);
+		expect(matchesScopePattern("test/team/nested/approval.test.ts", "test/team/approval*.test.ts")).toBe(false);
+		expect(matchesScopePattern("test/team/nested/approval.test.ts", "test/team/**/approval*.test.ts")).toBe(true);
+		expect(matchesScopePattern("test/team/a1.test.ts", "test/team/a[0-9].test.ts")).toBe(true);
+		expect(matchesScopePattern("test/team/ax.test.ts", "test/team/a[0-9].test.ts")).toBe(false);
+		expect(matchesScopePattern("test/team/ax.test.ts", "test/team/a[!0-9].test.ts")).toBe(true);
+		expect(matchesScopePattern("src/a/b.ts", "src/?/?.ts")).toBe(true);
+		expect(matchesScopePattern("src/ab/b.ts", "src/?/?.ts")).toBe(false);
+
+		expect(matchesWriteScope("src/team/approval.ts", ["src/team/approval.ts", "test/team/approval*.test.ts"])).toBe(true);
+		expect(matchesWriteScope("src/team/other.ts", ["src/team/approval.ts", "test/team/approval*.test.ts"])).toBe(false);
+		expect(findOutOfScopePaths(["src/team/approval.ts", "src/team/other.ts", ".pi/steward/tmp/note.md"], ["src/team/approval.ts"])).toEqual([
+			"src/team/other.ts",
+		]);
+	});
+
+	it("computes glob-vs-glob and path-vs-glob overlaps without false positives", () => {
+		expect(scopePatternsOverlap("src/team/approval.ts", "src/team/approval.ts")).toBe(true);
+		expect(scopePatternsOverlap("src/team/approval.ts", "src/team/*.ts")).toBe(true);
+		expect(scopePatternsOverlap("src/team/approval.ts", "**/*.md")).toBe(false);
+		expect(scopePatternsOverlap("src/team/a.ts", "src/team/b.ts")).toBe(false);
+		expect(scopePatternsOverlap("test/team/approval*.test.ts", "test/team/*-edge.test.ts")).toBe(true);
+		expect(scopePatternsOverlap("test/team/approval*.test.ts", "test/team/*.md")).toBe(false);
+		expect(scopePatternsOverlap("src/team/", "src/team/approval.ts")).toBe(true);
+		expect(scopePatternsOverlap("src/team/", "src/team/**/sub/*.ts")).toBe(true);
+		expect(scopePatternsOverlap("src/team/", "src/team2/approval.ts")).toBe(false);
+		expect(scopePatternsOverlap("src/workflow/*.ts", "test/workflow/*.ts")).toBe(false);
+		expect(scopePatternsOverlap("**/*.test.ts", "test/team/approval*.test.ts")).toBe(true);
+	});
+
+	it("round-trips writeScope through formatTaskBrief, parseTaskBrief, and mergeTaskBrief", () => {
+		const formatted = formatTaskBrief("Fix approval race", {
+			files: ["src/team/approval.ts:10-40"],
+			writeScope: ["src/team/approval.ts", "test/team/approval*.test.ts"],
+			verify: "pnpm unit test/team/approval.test.ts",
+		});
+		expect(formatted).toContain("- files: src/team/approval.ts:10-40");
+		expect(formatted).toContain("- writeScope: src/team/approval.ts, test/team/approval*.test.ts");
+
+		const parsed = parseTaskBrief(formatted);
+		expect(parsed.goal).toBe("Fix approval race");
+		expect(parsed.brief.files).toEqual(["src/team/approval.ts:10-40"]);
+		expect(parsed.brief.writeScope).toEqual(["src/team/approval.ts", "test/team/approval*.test.ts"]);
+
+		const expanded = mergeTaskBrief(formatted, { writeScope: ["src/team/approval.ts", "src/team/team.ts"] });
+		expect(expanded.writeScope).toEqual(["src/team/approval.ts", "src/team/team.ts"]);
+		expect(expanded.files).toEqual(["src/team/approval.ts:10-40"]);
+
+		const cleared = mergeTaskBrief(expanded.text, { writeScope: [] }, expanded.brief);
+		expect(cleared.writeScope).toEqual([]);
+		expect(cleared.text).not.toContain("- writeScope:");
+	});
+});
+
+describe("writeScope rack tool guard (A2)", () => {
+	it("blocks write/edit outside declared writeScope while allowing matching files, globs, and .pi/steward/tmp/", () => {
+		const repoDir = freshGitRepo("ws-guard");
+		const scope = ["src/team/approval.ts", "test/team/approval*.test.ts"];
+
+		const okExact = checkWorktreeToolCall(
+			{ toolName: "edit", input: { path: "src/team/approval.ts" } },
+			repoDir,
+			{ repoRoot: repoDir, writeScope: scope },
+		);
+		expect(okExact).toBeUndefined();
+
+		const okGlob = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: "test/team/approval-recovery.test.ts" } },
+			repoDir,
+			{ repoRoot: repoDir, writeScope: scope },
+		);
+		expect(okGlob).toBeUndefined();
+
+		const okTmp = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: ".pi/steward/tmp/scratch-note.md" } },
+			repoDir,
+			{ repoRoot: repoDir, writeScope: scope },
+		);
+		expect(okTmp).toBeUndefined();
+
+		const blocked = checkWorktreeToolCall(
+			{ toolName: "edit", input: { path: "src/workflow/runtime.ts" } },
+			repoDir,
+			{ repoRoot: repoDir, writeScope: scope },
+		);
+		expect(blocked?.block).toBe(true);
+		expect(blocked?.reason).toContain("src/workflow/runtime.ts");
+		expect(blocked?.reason).toContain('report({ kind: "blocker"');
+		expect(blocked?.reason).toContain("update_task");
+	});
+});
+
+describe("writeScope runtime enforcement, overlap detection, and deliver gate", () => {
+	it("rejects readOnly: true combined with writeScope on create_task and update_task", async () => {
+		const { rt } = setupRuntime("ws-readonly-reject");
+		hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(rt.paths, rt.team);
+		rt.pool.runTask = async () => ({ status: "done", text: "ok" });
+
+		await expect(
+			rt.createTask("w1", "Analyze only", "boss", undefined, { readOnly: true, writeScope: ["app.ts"] }),
+		).rejects.toThrow(/readOnly.*writeScope/i);
+
+		const roTask = await rt.createTask("w1", "Analyze only", "boss", undefined, { readOnly: true });
+		await rt.settlePending(5_000);
+
+		const upd = await rt.updateTask("boss", roTask.taskId, { writeScope: ["app.ts"] });
+		expect(upd.ok).toBe(false);
+		expect(upd.message).toMatch(/readOnly/i);
+	});
+
+	it("warns on unmerged pending_review worktrees via deliverableTouchedFiles, clears once merged, and masks cross-department subordinates", async () => {
+		const { dir, rt } = setupRuntime("ws-overlap-repo");
+		hireMembers(rt.team, rt.paths, [
+			{ name: "w1", codename: "Aria", role: "worker", department: "" },
+			{ name: "w2", codename: "Bram", role: "worker", department: "" },
+			{ name: "lead", codename: "Lead", role: "manager", department: "" },
+			{ name: "subw", codename: "SecretSub", role: "worker", department: "" },
+		]);
+		createDepartment(rt.team, rt.paths, { name: "eng", manager: "lead" });
+		rt.team.members.subw!.department = "eng";
+		saveTeam(rt.paths, rt.team);
+
+		const boundDirs = new Map<string, string>();
+		rt.pool.setMemberDir = async (member, cwd) => {
+			if (cwd) boundDirs.set(member, cwd);
+		};
+		let releaseSubw!: () => void;
+		const subwHold = new Promise<void>((resolve) => {
+			releaseSubw = resolve;
+		});
+		rt.pool.runTask = async (member) => {
+			if (member === "w1") {
+				const wtDir = boundDirs.get(member) ?? dir;
+				// Even without an explicit writeScope on w1, delivering captures `other.ts` into deliverableTouchedFiles.
+				writeFileSync(join(wtDir, "other.ts"), "export const other = 2;\n", "utf8");
+				return { status: "done", text: "done" };
+			}
+			if (member === "subw") {
+				await subwHold;
+				return { status: "done", text: "done" };
+			}
+			return { status: "done", text: "done" };
+		};
+
+		try {
+			// 1) w1 finishes isolated worktree and delivers -> pending_review with unmerged worktree touching `other.ts`.
+			const t1 = await rt.createTask("w1", "Edit other.ts", "boss", undefined, { isolate: true });
+			await rt.settlePending(5_000);
+			const del1 = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "req-del-1",
+				generation: 1,
+				taskId: t1.taskId,
+				fields: { summary: "Updated other.ts", changes: "other.ts" },
+				body: "## Summary\n\nUpdated other.ts",
+				expectedVersion: 1,
+			});
+			expect(del1.ok).toBe(true);
+			expect(rt.assignedTasks.get(t1.taskId)?.deliverableTouchedFiles).toContain("other.ts");
+
+			// 2) Boss dispatches w2 with writeScope ["other.ts"] -> warns about unmerged pending_review worktree t1!
+			const createTool = createCreateTaskTool(() => rt);
+			const resOverlap = await createTool.execute(
+				"c-1",
+				{ target: "w2", goal: "Touch other.ts too", writeScope: ["other.ts"], isolate: true },
+				undefined,
+				undefined,
+				fakeToolCtx(dir),
+			);
+			expect(resOverlap.isError).toBeFalsy();
+			expect(contentText(resOverlap)).toContain("[Potential write overlap]");
+			expect(contentText(resOverlap)).toContain(t1.taskId);
+			expect(contentText(resOverlap)).toContain("pending_review, unmerged worktree");
+			expect(contentText(resOverlap)).toContain("other.ts");
+			await rt.settlePending(5_000);
+
+			// Clean up w2 task and merge t1 -> unmerged worktree disappears.
+			const w2TaskId = (resOverlap.details as { taskId?: string }).taskId!;
+			await rt.finishTask("boss", w2TaskId, { outcome: "cancelled" });
+			const merged = await rt.finishTask("boss", t1.taskId, { outcome: "done", merge: true });
+			expect(merged.ok).toBe(true);
+
+			// 3) After merge, dispatching w2 on `other.ts` has zero overlap warnings.
+			const afterMerge = await rt.createTask("w2", "Clean follow-up on other.ts", "boss", undefined, {
+				writeScope: ["other.ts"],
+				isolate: true,
+			});
+			expect(afterMerge.warnings ?? []).toEqual([]);
+			await rt.settlePending(5_000);
+			await rt.finishTask("boss", afterMerge.taskId, { outcome: "cancelled" });
+
+			// 4) Cross-department masking: lead dispatches subw (inside sitting-manager dept "eng") on `app.ts`.
+			const engTask = await rt.createTask("subw", "Modify app.ts inside eng", "lead", undefined, {
+				writeScope: ["app.ts"],
+				isolate: true,
+			});
+			expect(engTask.warnings ?? []).toEqual([]);
+
+			// Boss dispatches direct worker w2 on `app.ts` -> warns with `dept "eng"`, NEVER leaking `SecretSub`/`subw`!
+			const crossDept = await rt.createTask("w2", "Also edit app.ts", "boss", undefined, {
+				writeScope: ["app.ts"],
+				isolate: true,
+			});
+			expect(crossDept.warnings?.length).toBe(1);
+			expect(crossDept.warnings?.[0]).toContain('dept "eng"');
+			expect(crossDept.warnings?.[0]).not.toContain("SecretSub");
+			expect(crossDept.warnings?.[0]).not.toContain("subw");
+			await rt.settlePending(5_000);
+		} finally {
+			releaseSubw();
+			await rt.settlePending(5_000);
+		}
+	});
+
+	it("refuses deliver fail-closed on out-of-scope worktree edits, then allows live update_task expansion and successful deliver", async () => {
+		const { dir, rt } = setupRuntime("ws-deliver-gate");
+		hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+		saveTeam(rt.paths, rt.team);
+
+		const boundDirs = new Map<string, string>();
+		const pushedScopes: Array<{ member: string; scope: readonly string[] | undefined }> = [];
+		rt.pool.setMemberDir = async (member, cwd) => {
+			if (cwd) boundDirs.set(member, cwd);
+		};
+		rt.pool.setMemberWriteScope = async (member, writeScope) => {
+			pushedScopes.push({ member, scope: writeScope ? [...writeScope] : undefined });
+		};
+
+		let releaseRun!: () => void;
+		const runHold = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
+		let wtPathReady!: () => void;
+		const wtReady = new Promise<void>((resolve) => {
+			wtPathReady = resolve;
+		});
+
+		rt.pool.runTask = async (member) => {
+			const wtDir = boundDirs.get(member) ?? dir;
+			// Simulate shell-based out-of-scope edit to `other.ts` alongside in-scope `app.ts`, plus an allowed `.pi/steward/tmp/` note.
+			writeFileSync(join(wtDir, "app.ts"), "export const version = 2;\n", "utf8");
+			writeFileSync(join(wtDir, "other.ts"), "export const other = 99;\n", "utf8");
+			mkdirSync(join(wtDir, ".pi", "steward", "tmp"), { recursive: true });
+			writeFileSync(join(wtDir, ".pi", "steward", "tmp", "notes.md"), "scratch\n", "utf8");
+			wtPathReady();
+			await runHold;
+			return { status: "done", text: "done" };
+		};
+
+		try {
+			const t = await rt.createTask("w1", "Update only app.ts", "boss", undefined, {
+				isolate: true,
+				writeScope: ["app.ts"],
+			});
+			await wtReady;
+
+			// Pool received initial writeScope on task launch.
+			expect(pushedScopes.some((p) => p.member === "w1" && p.scope?.join(",") === "app.ts")).toBe(true);
+
+			// Attempt deliver while `other.ts` is modified outside `writeScope: ["app.ts"]` -> refused fail-closed!
+			const refused = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "req-out-of-scope",
+				generation: 1,
+				taskId: t.taskId,
+				fields: { summary: "Updated app and other", changes: "app.ts, other.ts" },
+				body: "## Summary\n\nUpdated app and other",
+				expectedVersion: 1,
+			});
+			expect(refused.ok).toBe(false);
+			expect(refused.text).toContain("other.ts");
+			expect(refused.text).toContain("writeScope");
+			expect(refused.text).toContain("update_task");
+			// Ledger must remain active and unversioned (fail-closed).
+			expect(rt.assignedTasks.get(t.taskId)?.state).toBe("active");
+			expect(rt.assignedTasks.get(t.taskId)?.deliverableVersion).toBeUndefined();
+
+			// Boss expands writeScope live via update_task tool -> pushes updated scope to rack immediately!
+			const updateTool = createUpdateTaskTool(() => rt);
+			const updRes = await updateTool.execute(
+				"u-1",
+				{ taskId: t.taskId, writeScope: ["app.ts", "other.ts"] },
+				undefined,
+				undefined,
+				fakeToolCtx(dir),
+			);
+			expect(updRes.isError).toBeFalsy();
+			expect(pushedScopes.at(-1)).toEqual({ member: "w1", scope: ["app.ts", "other.ts"] });
+
+			// Now deliver succeeds cleanly!
+			const accepted = await rt.handleMemberRpc("w1", {
+				kind: "deliver",
+				requestId: "req-in-scope",
+				generation: 1,
+				taskId: t.taskId,
+				fields: { summary: "Updated app and other after scope expansion", changes: "app.ts, other.ts" },
+				body: "## Summary\n\nUpdated app and other after scope expansion",
+				expectedVersion: 1,
+			});
+			expect(accepted.ok).toBe(true);
+			expect(rt.assignedTasks.get(t.taskId)?.state).toBe("pending_review");
+			expect(rt.assignedTasks.get(t.taskId)?.deliverableVersion).toBe(1);
+			expect(rt.assignedTasks.get(t.taskId)?.deliverableTouchedFiles?.sort()).toEqual(["app.ts", "other.ts"]);
+		} finally {
+			releaseRun();
+			await rt.settlePending(5_000);
+		}
+	});
+
+	it("forwards writeScope through manager RPC create_task (single/batch) and update_task with overlap warnings", async () => {
+		const { rt } = setupRuntime("ws-manager-rpc");
+		hireMembers(rt.team, rt.paths, [
+			{ name: "lead", codename: "Lead", role: "manager", department: "" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "" },
+			{ name: "w2", codename: "Ben", role: "worker", department: "" },
+		]);
+		createDepartment(rt.team, rt.paths, { name: "eng", manager: "lead" });
+		rt.team.members.w1!.department = "eng";
+		rt.team.members.w2!.department = "eng";
+		saveTeam(rt.paths, rt.team);
+
+		let releaseWorkers!: () => void;
+		const hold = new Promise<void>((resolve) => {
+			releaseWorkers = resolve;
+		});
+		rt.pool.runTask = async (member) => {
+			if (member === "w1" || member === "w2") {
+				await hold;
+			}
+			return { status: "done", text: "ok" };
+		};
+
+		try {
+			const batchReply = await rt.handleMemberRpc("lead", {
+				kind: "delegate",
+				requestId: "req-batch-ws",
+				generation: 1,
+				target: "",
+				task: "",
+				tasks: [
+					{
+						target: "w1",
+						task: "Edit approval logic",
+						goal: "Edit approval logic",
+						writeScope: ["src/team/approval.ts", "test/team/approval*.test.ts"],
+						isolate: true,
+					},
+					{
+						target: "w2",
+						task: "Edit approval edge tests",
+						goal: "Edit approval edge tests",
+						writeScope: ["test/team/approval-edge.test.ts"],
+						isolate: true,
+					},
+				],
+			});
+			expect(batchReply.ok, batchReply.text).toBe(true);
+			expect(batchReply.text).toContain("Potential write overlap");
+			expect(batchReply.text).toContain("test/team/approval-edge.test.ts <-> test/team/approval*.test.ts");
+
+			const taskIds = (batchReply.details as { taskIds?: string[] }).taskIds ?? [];
+			expect(taskIds.length).toBe(2);
+			const w2TaskId = taskIds[1]!;
+
+			// Manager expands w2's writeScope via update_task RPC to overlap w1's `src/team/approval.ts` -> returns overlap warning!
+			const updReply = await rt.handleMemberRpc("lead", {
+				kind: "update_task",
+				requestId: "req-upd-ws",
+				generation: 1,
+				taskId: w2TaskId,
+				writeScope: ["src/team/approval.ts"],
+			});
+			expect(updReply.ok, updReply.text).toBe(true);
+			expect(updReply.text).toContain("[Potential write overlap]");
+			expect(updReply.text).toContain("src/team/approval.ts");
+		} finally {
+			releaseWorkers();
+			await rt.settlePending(5_000);
+		}
+	});
+});

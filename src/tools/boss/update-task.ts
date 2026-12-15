@@ -21,7 +21,12 @@ const parameters = Type.Object({
 	),
 	files: Type.Optional(
 		Type.Array(Type.String(), {
-			description: "[optional] Updated entry files, file:line, or worktree paths ([] clears, omit to keep)",
+			description: "[optional] Updated read-only reference pointers (entry files, file:line, or worktree paths; [] clears, omit to keep)",
+		}),
+	),
+	writeScope: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "[optional] Updated expected repository write scope (exact paths, dir prefixes, or globs; [] clears restriction, omit to keep; synced live to the running member session)",
 		}),
 	),
 	context: Type.Optional(
@@ -86,6 +91,7 @@ export function createUpdateTaskTool(
 				...(params.title !== undefined ? { title: params.title } : {}),
 				...(params.goal !== undefined ? { goal: params.goal } : {}),
 				...(params.files !== undefined ? { files: params.files } : {}),
+				...(params.writeScope !== undefined ? { writeScope: params.writeScope } : {}),
 				...(params.context !== undefined ? { context: params.context } : {}),
 				...(params.boundaries !== undefined ? { boundaries: params.boundaries } : {}),
 				...(params.verify !== undefined ? { verify: params.verify } : {}),
@@ -98,7 +104,7 @@ export function createUpdateTaskTool(
 				};
 			}
 			const warnBlock = result.warnings?.length
-				? `\n[WARNING · file boundaries overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+				? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 				: "";
 			return {
 				content: [{ type: "text", text: `${result.message}${warnBlock}` }],

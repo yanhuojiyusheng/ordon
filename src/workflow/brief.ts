@@ -17,8 +17,10 @@ export interface TaskBrief {
 	title?: string;
 	/** Superior task's taskId (defaults to hanging under the dispatcher's currently active task; pass explicitly for parallel tickets). */
 	parentTaskId?: string;
-	/** Entry files, file:line or worktree paths. */
+	/** Entry files, file:line or worktree paths (read-only reference pointers; never triggers write-overlap warnings). */
 	files?: string[];
+	/** Declared expected write scope (exact paths, directory prefixes, or glob patterns like `test/team/approval*.test.ts`). Used for write-overlap warnings and member edit enforcement. */
+	writeScope?: string[];
 	/** Only prerequisite facts the recipient does not already know. */
 	context?: string;
 	/** Off-limits ranges and boundary conditions that must hold (short item list; also accepts the legacy single string). */
@@ -64,6 +66,55 @@ export interface FileOverlap {
 	paths: string[];
 }
 
+export interface ActiveWriteScope {
+	taskId: string;
+	target: string;
+	codename: string;
+	department?: string;
+	state: string;
+	/** Explicit declared writeScope patterns (never read-only `files`). */
+	writeScope: string[];
+	/** Actual files modified in an unmerged worktree (cached at `deliver` time). */
+	touchedFiles?: string[];
+	/** True when this task is in `pending_review` with an unmerged isolated worktree. */
+	unmergedWorktree?: boolean;
+}
+
+export interface WriteScopeOverlapHit {
+	incomingPattern: string;
+	otherPath: string;
+	source: "writeScope" | "touched";
+}
+
+export interface WriteScopeOverlap {
+	taskId: string;
+	target: string;
+	codename: string;
+	department?: string;
+	state: string;
+	unmergedWorktree?: boolean;
+	hits: WriteScopeOverlapHit[];
+}
+
+const GLOB_CHAR_RE = /[*?[]/;
+const FILE_EXT_RE = /\.[^./]+$/;
+const STEWARD_TMP_PATH_RE = /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/;
+
+/** Normalize a list of `writeScope` entries (trim, drop empty, deduplicate preserving order). */
+export function normalizeWriteScopeList(raw: readonly string[] | undefined): string[] {
+	if (!raw?.length) return [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const entry of raw) {
+		if (typeof entry !== "string") continue;
+		const trimmed = entry.trim();
+		if (!trimmed || seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		out.push(trimmed);
+	}
+	return out;
+}
+
 /**
  * Normalize paths for conflict-intersection checks:
  * - unify forward slashes;
@@ -80,10 +131,296 @@ export function normalizeScopePath(raw: string): string {
 		.replace(/\/+$/, "");
 }
 
-function pathsOverlap(a: string, b: string): boolean {
+function hasGlobChars(pattern: string): boolean {
+	return GLOB_CHAR_RE.test(pattern);
+}
+
+/** True when a concrete (non-glob) pattern likely names a directory (explicit trailing `/`, or last segment has no file extension). */
+function isDirectoryLikePattern(raw: string, normalized: string): boolean {
+	if (!normalized || hasGlobChars(normalized)) return false;
+	if (/[\\/]+$/.test(raw.trim())) return true;
+	const lastSeg = normalized.slice(normalized.lastIndexOf("/") + 1);
+	if (!lastSeg) return false;
+	// Hidden files like `.gitignore` or files with extensions like `approval.ts` are treated as files unless trailing `/` was written.
+	if (lastSeg.startsWith(".") || FILE_EXT_RE.test(lastSeg)) return false;
+	return true;
+}
+
+type SegToken =
+	| { kind: "star" }
+	| { kind: "any" }
+	| { kind: "lit"; ch: string }
+	| { kind: "class"; negated: boolean; chars: Set<string>; ranges: Array<[number, number]> };
+
+function tokenizeSegment(seg: string): SegToken[] {
+	const tokens: SegToken[] = [];
+	for (let i = 0; i < seg.length; i += 1) {
+		const ch = seg[i]!;
+		if (ch === "*") {
+			if (tokens[tokens.length - 1]?.kind !== "star") tokens.push({ kind: "star" });
+			continue;
+		}
+		if (ch === "?") {
+			tokens.push({ kind: "any" });
+			continue;
+		}
+		if (ch === "[") {
+			const close = seg.indexOf("]", i + 1);
+			if (close > i + 1) {
+				let body = seg.slice(i + 1, close);
+				let negated = false;
+				if (body.startsWith("!") || body.startsWith("^")) {
+					negated = true;
+					body = body.slice(1);
+				}
+				const chars = new Set<string>();
+				const ranges: Array<[number, number]> = [];
+				for (let j = 0; j < body.length; j += 1) {
+					if (j + 2 < body.length && body[j + 1] === "-") {
+						const start = body.charCodeAt(j);
+						const end = body.charCodeAt(j + 2);
+						ranges.push(start <= end ? [start, end] : [end, start]);
+						j += 2;
+					} else {
+						chars.add(body[j]!);
+					}
+				}
+				tokens.push({ kind: "class", negated, chars, ranges });
+				i = close;
+				continue;
+			}
+		}
+		tokens.push({ kind: "lit", ch });
+	}
+	return tokens;
+}
+
+function classMatchesChar(tok: Extract<SegToken, { kind: "class" }>, ch: string): boolean {
+	if (ch === "/") return false;
+	const code = ch.charCodeAt(0);
+	let hit = tok.chars.has(ch);
+	if (!hit) {
+		for (const [lo, hi] of tok.ranges) {
+			if (code >= lo && code <= hi) {
+				hit = true;
+				break;
+			}
+		}
+	}
+	return tok.negated ? !hit : hit;
+}
+
+function singleCharTokensOverlap(a: Exclude<SegToken, { kind: "star" }>, b: Exclude<SegToken, { kind: "star" }>): boolean {
+	if (a.kind === "any" || b.kind === "any") return true;
+	if (a.kind === "lit" && b.kind === "lit") return a.ch === b.ch;
+	if (a.kind === "lit" && b.kind === "class") return classMatchesChar(b, a.ch);
+	if (a.kind === "class" && b.kind === "lit") return classMatchesChar(a, b.ch);
+	// Two character classes: test printable ASCII chars (excluding `/`) plus any explicit characters mentioned in either class.
+	const clsA = a as Extract<SegToken, { kind: "class" }>;
+	const clsB = b as Extract<SegToken, { kind: "class" }>;
+	for (let code = 32; code <= 126; code += 1) {
+		const ch = String.fromCharCode(code);
+		if (ch !== "/" && classMatchesChar(clsA, ch) && classMatchesChar(clsB, ch)) return true;
+	}
+	for (const ch of clsA.chars) if (classMatchesChar(clsB, ch)) return true;
+	for (const ch of clsB.chars) if (classMatchesChar(clsA, ch)) return true;
+	return clsA.negated && clsB.negated;
+}
+
+function segmentPatternsIntersect(segA: string, segB: string): boolean {
+	if (segA === segB) return true;
+	const tokA = tokenizeSegment(segA);
+	const tokB = tokenizeSegment(segB);
+	const m = tokA.length;
+	const n = tokB.length;
+	const dp: boolean[][] = Array.from({ length: m + 1 }, () => Array<boolean>(n + 1).fill(false));
+	dp[m]![n] = true;
+	for (let i = m; i >= 0; i -= 1) {
+		for (let j = n; j >= 0; j -= 1) {
+			if (i === m && j === n) continue;
+			const a = i < m ? tokA[i] : undefined;
+			const b = j < n ? tokB[j] : undefined;
+			if (a?.kind === "star") {
+				dp[i]![j] = dp[i + 1]![j]! || (j < n && dp[i]![j + 1]!);
+			} else if (b?.kind === "star") {
+				dp[i]![j] = dp[i]![j + 1]! || (i < m && dp[i + 1]![j]!);
+			} else if (a && b) {
+				dp[i]![j] = singleCharTokensOverlap(a, b) && dp[i + 1]![j + 1]!;
+			}
+		}
+	}
+	return dp[0]![0]!;
+}
+
+function segmentMatchesPattern(seg: string, patSeg: string): boolean {
+	const tokP = tokenizeSegment(patSeg);
+	const m = seg.length;
+	const n = tokP.length;
+	const dp: boolean[][] = Array.from({ length: m + 1 }, () => Array<boolean>(n + 1).fill(false));
+	dp[m]![n] = true;
+	for (let i = m; i >= 0; i -= 1) {
+		for (let j = n - 1; j >= 0; j -= 1) {
+			const tok = tokP[j]!;
+			if (tok.kind === "star") {
+				dp[i]![j] = dp[i]![j + 1]! || (i < m && dp[i + 1]![j]!);
+			} else if (i < m) {
+				const ch = seg[i]!;
+				const ok = tok.kind === "any" || (tok.kind === "lit" ? tok.ch === ch : classMatchesChar(tok, ch));
+				dp[i]![j] = ok && dp[i + 1]![j + 1]!;
+			}
+		}
+	}
+	return dp[0]![0]!;
+}
+
+function segListsIntersect(segsA: readonly string[], segsB: readonly string[]): boolean {
+	const m = segsA.length;
+	const n = segsB.length;
+	const dp: boolean[][] = Array.from({ length: m + 1 }, () => Array<boolean>(n + 1).fill(false));
+	dp[m]![n] = true;
+	for (let i = m; i >= 0; i -= 1) {
+		for (let j = n; j >= 0; j -= 1) {
+			if (i === m && j === n) continue;
+			const a = i < m ? segsA[i] : undefined;
+			const b = j < n ? segsB[j] : undefined;
+			if (a === "**") {
+				dp[i]![j] = dp[i + 1]![j]! || (j < n && dp[i]![j + 1]!);
+			} else if (b === "**") {
+				dp[i]![j] = dp[i]![j + 1]! || (i < m && dp[i + 1]![j]!);
+			} else if (a !== undefined && b !== undefined) {
+				dp[i]![j] = segmentPatternsIntersect(a, b) && dp[i + 1]![j + 1]!;
+			}
+		}
+	}
+	return dp[0]![0]!;
+}
+
+/** Whether a concrete repo-relative file path matches one `writeScope` pattern (exact path, directory prefix, or glob with `*`/`**`/`?`/`[...]`). */
+export function matchesScopePattern(filePathRaw: string, patternRaw: string): boolean {
+	const file = normalizeScopePath(filePathRaw);
+	const pat = normalizeScopePath(patternRaw);
+	if (!file || !pat) return false;
+	if (!hasGlobChars(pat)) {
+		return file === pat || file.startsWith(`${pat}/`);
+	}
+	const fileSegs = file.split("/");
+	const patSegs = pat.split("/");
+	const m = fileSegs.length;
+	const n = patSegs.length;
+	const dp: boolean[][] = Array.from({ length: m + 1 }, () => Array<boolean>(n + 1).fill(false));
+	dp[m]![n] = true;
+	for (let i = m; i >= 0; i -= 1) {
+		for (let j = n - 1; j >= 0; j -= 1) {
+			const p = patSegs[j]!;
+			if (p === "**") {
+				dp[i]![j] = dp[i]![j + 1]! || (i < m && dp[i + 1]![j]!);
+			} else if (i < m) {
+				dp[i]![j] = segmentMatchesPattern(fileSegs[i]!, p) && dp[i + 1]![j + 1]!;
+			}
+		}
+	}
+	return dp[0]![0]!;
+}
+
+/** Whether a concrete repo-relative file path is covered by at least one pattern in `writeScope` (or sits under `.pi/steward/tmp/`). */
+export function matchesWriteScope(filePathRaw: string, writeScope: readonly string[]): boolean {
+	const file = normalizeScopePath(filePathRaw);
+	if (!file) return false;
+	if (STEWARD_TMP_PATH_RE.test(file)) return true;
+	return writeScope.some((pattern) => matchesScopePattern(file, pattern));
+}
+
+/** Return the subset of repo-relative touched files that fall outside `writeScope` (always exempting `.pi/steward/tmp/**`). */
+export function findOutOfScopePaths(touchedFiles: readonly string[], writeScope: readonly string[]): string[] {
+	if (writeScope.length === 0 || touchedFiles.length === 0) return [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of touchedFiles) {
+		const norm = normalizeScopePath(raw);
+		if (!norm || seen.has(norm)) continue;
+		if (!matchesWriteScope(norm, writeScope)) {
+			seen.add(norm);
+			out.push(norm);
+		}
+	}
+	return out;
+}
+
+/** Whether two `writeScope` entries (concrete paths, directory prefixes, or glob patterns) can match a common file. */
+export function scopePatternsOverlap(aRaw: string, bRaw: string): boolean {
+	const a = normalizeScopePath(aRaw);
+	const b = normalizeScopePath(bRaw);
 	if (!a || !b) return false;
-	if (a === b) return true;
-	return a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+	const aGlob = hasGlobChars(a);
+	const bGlob = hasGlobChars(b);
+	if (!aGlob && !bGlob) {
+		return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+	}
+	const aSegs = a.split("/");
+	const bSegs = b.split("/");
+	const aVariants: string[][] = isDirectoryLikePattern(aRaw, a) ? [aSegs, [...aSegs, "**"]] : [aSegs];
+	const bVariants: string[][] = isDirectoryLikePattern(bRaw, b) ? [bSegs, [...bSegs, "**"]] : [bSegs];
+	for (const va of aVariants) {
+		for (const vb of bVariants) {
+			if (segListsIntersect(va, vb)) return true;
+		}
+	}
+	return false;
+}
+
+/** Detect overlaps between an incoming write task's explicit `writeScope` and all active/unmerged write scopes + real touched files across the repository. */
+export function findWriteScopeOverlaps(
+	incomingWriteScope: readonly string[] | undefined,
+	activeScopes: Iterable<ActiveWriteScope>,
+	incomingTarget: string,
+	options?: { excludeTaskId?: string },
+): WriteScopeOverlap[] {
+	const incoming = normalizeWriteScopeList(incomingWriteScope);
+	if (incoming.length === 0) return [];
+	const overlaps: WriteScopeOverlap[] = [];
+	for (const scope of activeScopes) {
+		if (options?.excludeTaskId && scope.taskId === options.excludeTaskId) continue;
+		// Same member's active/queued tasks execute serially; still warn when they have an unmerged `pending_review` worktree that hasn't landed yet.
+		if (scope.target === incomingTarget && !scope.unmergedWorktree) continue;
+		const hits: WriteScopeOverlapHit[] = [];
+		const seenHit = new Set<string>();
+		const declared = normalizeWriteScopeList(scope.writeScope);
+		const touched = normalizeWriteScopeList(scope.touchedFiles).filter((p) => !STEWARD_TMP_PATH_RE.test(normalizeScopePath(p)));
+		for (const candidate of incoming) {
+			for (const other of declared) {
+				if (scopePatternsOverlap(candidate, other)) {
+					const key = `${normalizeScopePath(candidate)}\0${normalizeScopePath(other)}`;
+					if (!seenHit.has(key)) {
+						seenHit.add(key);
+						hits.push({ incomingPattern: normalizeScopePath(candidate), otherPath: normalizeScopePath(other), source: "writeScope" });
+					}
+				}
+			}
+			for (const file of touched) {
+				if (scopePatternsOverlap(candidate, file)) {
+					const normCand = normalizeScopePath(candidate);
+					const normFile = normalizeScopePath(file);
+					const key = `${normCand}\0${normFile}`;
+					if (!seenHit.has(key)) {
+						seenHit.add(key);
+						hits.push({ incomingPattern: normCand, otherPath: normFile, source: "touched" });
+					}
+				}
+			}
+		}
+		if (hits.length > 0) {
+			overlaps.push({
+				taskId: scope.taskId,
+				target: scope.target,
+				codename: scope.codename,
+				...(scope.department ? { department: scope.department } : {}),
+				state: scope.state,
+				...(scope.unmergedWorktree ? { unmergedWorktree: true } : {}),
+				hits,
+			});
+		}
+	}
+	return overlaps;
 }
 
 /** Detect whether the entry paths of a newly dispatched write task overlap files or directories of another member's in-flight write task. */
@@ -101,7 +438,7 @@ export function findFileOverlaps(
 		if (active.length === 0) continue;
 		const hits: string[] = [];
 		for (const candidate of incoming) {
-			if (active.some((other) => pathsOverlap(candidate, other))) hits.push(candidate);
+			if (active.some((other) => scopePatternsOverlap(candidate, other))) hits.push(candidate);
 		}
 		if (hits.length > 0) {
 			overlaps.push({
@@ -137,12 +474,14 @@ function normalizeBoundaries(raw: unknown): string[] {
 export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _root?: string): string {
 	if (!brief) return goal;
 	const files = (brief.files ?? []).map((f) => f.trim()).filter(Boolean);
+	const writeScope = normalizeWriteScopeList(brief.writeScope);
 	const context = brief.context?.trim();
 	const boundaries = normalizeBoundaries(brief.boundaries);
 	const verify = brief.verify?.trim();
 
 	const meta: string[] = [];
 	if (files.length > 0) meta.push(`- files: ${files.join(", ")}`);
+	if (writeScope.length > 0) meta.push(`- writeScope: ${writeScope.join(", ")}`);
 	if (context) meta.push(`- context: ${context}`);
 	if (boundaries.length > 0) meta.push(`- boundaries: ${boundaries.join(" | ")}`);
 	if (verify) meta.push(`- verify: ${verify}`);
@@ -158,7 +497,7 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
  * Exported because the fact summary (`facts.ts` normalizeGoal) must cut the goal at exactly the same marker; a copied
  * literal would drift as soon as this format changes.
  */
-export const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
+export const BRIEF_TAIL_START_RE = /\n(?:- (?:files|writeScope|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
 
 /**
  * Rework-section marker: the injection block (`inject.ts`), `getTaskText` details (`runtime-tasks.ts`) and member-on-disk
@@ -166,8 +505,8 @@ export const BRIEF_TAIL_START_RE = /\n(?:- (?:files|context|boundaries|verify):|
  */
 export const REWORK_SECTION_MARKER = "LATEST REWORK";
 
-/** Field-line start (such as `- files:`). */
-const BRIEF_FIELD_HEAD_RE = /^- (files|context|boundaries|verify):/;
+/** Field-line start (such as `- files:` or `- writeScope:`). */
+const BRIEF_FIELD_HEAD_RE = /^- (files|writeScope|context|boundaries|verify):/;
 
 /**
  * Split the ticket body once: `goal` plus the contract section from the marker line to the end.
@@ -220,6 +559,7 @@ export interface TaskPatchInput {
 	title?: string;
 	goal?: string;
 	files?: string[];
+	writeScope?: string[];
 	context?: string;
 	boundaries?: readonly string[] | string;
 	verify?: string;
@@ -234,7 +574,7 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 	// after a field line and before the next field line all continue that field. Continuation lines may contain anything —
 	// blank lines, indentation, bodies starting with `[`/`<` — kept verbatim, only stripping trailing `\r`; otherwise an
 	// update_task that only changes the goal would silently drop these lines.
-	let field: "files" | "context" | "boundaries" | "verify" | undefined;
+	let field: "files" | "writeScope" | "context" | "boundaries" | "verify" | undefined;
 	let lines: string[] = [];
 	const flush = (): void => {
 		if (field && lines.length > 0) {
@@ -242,7 +582,7 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 				const value = lines.join("\n").trimEnd();
 				if (value) brief[field] = value;
 			} else {
-				const items = lines.flatMap((line) => splitListLine(field as "files" | "boundaries", line));
+				const items = lines.flatMap((line) => splitListLine(field as "files" | "writeScope" | "boundaries", line));
 				if (items.length > 0) brief[field] = items;
 			}
 		}
@@ -278,9 +618,9 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
  * - `boundaries` splits on the pipe, so a `|` inside an item (e.g. `grep a | b`) is split — a known ambiguity with no
  *   lossless round trip.
  */
-function splitListLine(field: "files" | "boundaries", line: string): string[] {
+function splitListLine(field: "files" | "writeScope" | "boundaries", line: string): string[] {
 	return line
-		.split(field === "files" ? /,\s+/ : "|")
+		.split(field === "boundaries" ? "|" : /,\s+/)
 		.map((item) => item.trim())
 		.filter(Boolean);
 }
@@ -299,12 +639,16 @@ export function toStoredBrief(brief: unknown): StoredBrief | undefined {
 	const files = Array.isArray(raw.files)
 		? raw.files.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean)
 		: [];
+	const writeScope = Array.isArray(raw.writeScope)
+		? normalizeWriteScopeList(raw.writeScope.filter((f): f is string => typeof f === "string"))
+		: [];
 	const context = typeof raw.context === "string" ? raw.context.trim() : "";
 	const boundaries = normalizeBoundaries(raw.boundaries);
 	const verify = typeof raw.verify === "string" ? raw.verify.trim() : "";
 	const stored: StoredBrief = {
 		...(goal ? { goal } : {}),
 		...(files.length > 0 ? { files } : {}),
+		...(writeScope.length > 0 ? { writeScope } : {}),
 		...(context ? { context } : {}),
 		...(boundaries.length > 0 ? { boundaries } : {}),
 		...(verify ? { verify } : {}),
@@ -323,13 +667,13 @@ export function makeStoredBrief(goal: string, brief: unknown): StoredBrief {
 	return { ...optional, ...(trimmed ? { goal: trimmed } : {}) };
 }
 
-/** Merge `update_task`'s partial fields into an existing ticket body, returning the newly assembled body and the latest `files` list. */
+/** Merge `update_task`'s partial fields into an existing ticket body, returning the newly assembled body, `files`, and `writeScope`. */
 export function mergeTaskBrief(
 	currentText: string,
 	patch: TaskPatchInput,
 	/** Structured contract from the ledger; only when absent (legacy ledger) is it parsed from the body. */
 	stored?: unknown,
-): { text: string; files: string[]; brief: StoredBrief } {
+): { text: string; files: string[]; writeScope: string[]; brief: StoredBrief } {
 	const parsed = parseTaskBrief(currentText);
 	// Structured fields win: `files: ['src/part, draft.ts']` would become two items when parsed from the body, and is lossless only when stored.
 	const base: StoredBrief = toStoredBrief(stored) ?? toStoredBrief(parsed.brief) ?? {};
@@ -338,6 +682,10 @@ export function mergeTaskBrief(
 		patch.files !== undefined
 			? patch.files.map((f) => f.trim()).filter(Boolean)
 			: (base.files ?? []);
+	const nextWriteScope =
+		patch.writeScope !== undefined
+			? normalizeWriteScopeList(patch.writeScope)
+			: normalizeWriteScopeList(base.writeScope);
 	const nextContext =
 		patch.context !== undefined
 			? patch.context.trim() || undefined
@@ -353,10 +701,11 @@ export function mergeTaskBrief(
 
 	const brief = makeStoredBrief(nextGoal, {
 		files: nextFiles,
+		writeScope: nextWriteScope,
 		context: nextContext,
 		boundaries: nextBoundaries,
 		verify: nextVerify,
 	});
 	const text = formatTaskBrief(nextGoal, brief);
-	return { text, files: nextFiles, brief };
+	return { text, files: nextFiles, writeScope: nextWriteScope, brief };
 }

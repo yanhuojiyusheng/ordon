@@ -3689,13 +3689,15 @@ export interface DeliverWorktreeDiffStat {
 export interface DeliverWorktreeDiffResult {
 	text: string;
 	stat?: DeliverWorktreeDiffStat;
+	/** Repo-relative modified/untracked file paths relative to worktree baseline (normalized with `/`). */
+	touchedFiles?: string[];
 }
 
 function summarizeWorktreeDiffStat(
 	dir: string,
 	ref: string,
 	untracked: readonly string[],
-): DeliverWorktreeDiffStat | undefined {
+): { stat: DeliverWorktreeDiffStat; touchedFiles: string[] } | undefined {
 	const numstat = gitBounded(
 		dir,
 		["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", ref, "--", ...PROJECT_PATHS],
@@ -3713,7 +3715,7 @@ function summarizeWorktreeDiffStat(
 			if (parts.length < 3) continue;
 			const addedRaw = parts[0] ?? "";
 			const deletedRaw = parts[1] ?? "";
-			const filePath = parts.slice(2).join("\t");
+			const filePath = parts.slice(2).join("\t").replace(/\\/g, "/").replace(/^\.\//, "");
 			if (!filePath || seen.has(filePath)) continue;
 			seen.add(filePath);
 			if (addedRaw === "-" || deletedRaw === "-") {
@@ -3724,18 +3726,22 @@ function summarizeWorktreeDiffStat(
 			}
 		}
 	}
-	for (const filePath of untracked) {
+	for (const rawFilePath of untracked) {
+		const filePath = rawFilePath.replace(/\\/g, "/").replace(/^\.\//, "");
 		if (!filePath || seen.has(filePath)) continue;
 		seen.add(filePath);
-		const info = inspectUntrackedFileStats(dir, filePath);
+		const info = inspectUntrackedFileStats(dir, rawFilePath);
 		if (info.binary) binary += 1;
 		else added += info.added;
 	}
 	return {
-		files: seen.size,
-		added,
-		deleted,
-		...(binary > 0 ? { binary } : {}),
+		stat: {
+			files: seen.size,
+			added,
+			deleted,
+			...(binary > 0 ? { binary } : {}),
+		},
+		touchedFiles: [...seen],
 	};
 }
 
@@ -3770,6 +3776,7 @@ export function formatDeliverWorktreeDiffDetailed(
 		return {
 			text: `${header}\n(no working-tree changes relative to ${ref})`,
 			stat: { files: 0, added: 0, deleted: 0 },
+			touchedFiles: [],
 		};
 	}
 
@@ -3827,10 +3834,10 @@ export function formatDeliverWorktreeDiffDetailed(
 	if (!overCap && patchParts.length > 0) {
 		const fullPatch = patchParts.join("\n");
 		const fence = fullPatch.includes("```") ? "````" : "```";
-		const diffStat = summarizeWorktreeDiffStat(record.path, ref, untracked);
+		const summary = summarizeWorktreeDiffStat(record.path, ref, untracked);
 		return {
 			text: `${header}\n${statParts.join("\n")}\n\n${fence}diff\n${fullPatch}\n${fence}`,
-			...(diffStat ? { stat: diffStat } : {}),
+			...(summary ? { stat: summary.stat, touchedFiles: summary.touchedFiles } : {}),
 		};
 	}
 	if (overCap) {
@@ -3848,23 +3855,31 @@ export function formatDeliverWorktreeDiffDetailed(
 				]
 			: statParts;
 		const binary = inventory.files.filter((f) => f.binary).length;
+		const fallbackSummary = inventory.error ? summarizeWorktreeDiffStat(record.path, ref, untracked) : undefined;
 		const invStat: DeliverWorktreeDiffStat | undefined = inventory.error
-			? undefined
+			? fallbackSummary?.stat
 			: {
 					files: inventory.files.length,
 					added: inventory.totalAdded,
 					deleted: inventory.totalDeleted,
 					...(binary > 0 ? { binary } : {}),
 				};
+		const touchedFiles = inventory.error
+			? fallbackSummary?.touchedFiles
+			: [...new Set([
+					...inventory.files.map((f) => f.path.replace(/\\/g, "/").replace(/^\.\//, "")),
+					...untracked.map((f) => f.replace(/\\/g, "/").replace(/^\.\//, "")),
+				].filter(Boolean))];
 		return {
 			text: `${header}\n${bodyParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with ${drillHint} or assign a reviewer)`,
 			...(invStat ? { stat: invStat } : {}),
+			...(touchedFiles ? { touchedFiles } : {}),
 		};
 	}
-	const diffStat = summarizeWorktreeDiffStat(record.path, ref, untracked);
+	const summary = summarizeWorktreeDiffStat(record.path, ref, untracked);
 	return {
 		text: `${header}\n${statParts.join("\n")}`,
-		...(diffStat ? { stat: diffStat } : {}),
+		...(summary ? { stat: summary.stat, touchedFiles: summary.touchedFiles } : {}),
 	};
 }
 

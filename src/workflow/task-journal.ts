@@ -22,6 +22,7 @@ export interface PendingTask {
 	isolate?: boolean;
 	readOnly?: boolean;
 	files?: string[];
+	writeScope?: string[];
 }
 
 export interface TaskStart {
@@ -177,6 +178,7 @@ function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 		...(run.isolate ? { isolate: true } : {}),
 		...(run.readOnly || rec.readOnly ? { readOnly: true } : {}),
 		...(run.files?.length ? { files: run.files } : {}),
+		...(run.writeScope?.length ? { writeScope: run.writeScope } : rec.brief?.writeScope?.length ? { writeScope: rec.brief.writeScope } : {}),
 		sessionId: run.sessionId,
 		sender: run.sender,
 		generation: run.generation ?? rec.generation ?? 1,

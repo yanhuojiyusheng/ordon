@@ -19,6 +19,7 @@ export interface TaskRunSnapshot {
 	isolate?: boolean;
 	readOnly?: boolean;
 	files?: string[];
+	writeScope?: string[];
 	reworkPrompt?: string;
 	reworkWorktree?: WorktreeRecord;
 	priorReportKey?: string;
@@ -79,6 +80,8 @@ export interface UnifiedTaskRecord {
 	deliverableReceiptPending?: boolean;
 	/** Lightweight cached worktree diff stat captured at `deliver` time for zero-subprocess `[READY]` rendering. */
 	deliverableDiffStat?: DeliverableDiffStat;
+	/** Repo-relative modified/untracked file paths captured from the task's isolated worktree at `deliver` time (used for zero-subprocess write-overlap warnings while unmerged). */
+	deliverableTouchedFiles?: string[];
 	/** Compact M13-redacted one-line verification summary extracted from `deliver.fields.verification` for `[READY]`. */
 	deliverableVerifySummary?: string;
 	/** Latest unresolved M13-redacted `report(kind="blocker")` one-line summary for `[READY]` `BLOCKED` bucket (cleared on deliver/rework/superior talk/finish). */
@@ -215,6 +218,7 @@ function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPat
 			...(task.isolate ? { isolate: true } : {}),
 			...(task.readOnly ? { readOnly: true } : {}),
 			...(task.files?.length ? { files: task.files } : {}),
+			...(task.writeScope?.length ? { writeScope: task.writeScope } : {}),
 			...(task.reworkPrompt ? { reworkPrompt: task.reworkPrompt } : {}),
 			...(task.reworkWorktree ? { reworkWorktree: task.reworkWorktree } : {}),
 			...(task.priorReportKey ? { priorReportKey: task.priorReportKey } : {}),
@@ -626,6 +630,18 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					}
 				} else {
 					delete rec.deliverableDiffStat;
+				}
+				if (Array.isArray(entry.deliverableTouchedFiles)) {
+					const touched = [...new Set(
+						entry.deliverableTouchedFiles
+							.filter((f): f is string => typeof f === "string")
+							.map((f) => f.trim())
+							.filter(Boolean),
+					)].slice(0, 200);
+					if (touched.length > 0) rec.deliverableTouchedFiles = touched;
+					else delete rec.deliverableTouchedFiles;
+				} else {
+					delete rec.deliverableTouchedFiles;
 				}
 				if (typeof entry.deliverableVerifySummary === "string" && entry.deliverableVerifySummary.trim()) {
 					rec.deliverableVerifySummary = entry.deliverableVerifySummary.trim();
@@ -1062,6 +1078,7 @@ export function toRunSnapshot(
 		...(pending.isolate ? { isolate: true } : {}),
 		...(pending.readOnly ? { readOnly: true } : {}),
 		...(pending.files?.length ? { files: pending.files } : {}),
+		...(pending.writeScope?.length ? { writeScope: pending.writeScope } : {}),
 		...(pending.reworkPrompt ? { reworkPrompt: pending.reworkPrompt } : {}),
 		...(pending.reworkWorktree ? { reworkWorktree: pending.reworkWorktree } : {}),
 		...(pending.priorReportKey ? { priorReportKey: pending.priorReportKey } : {}),

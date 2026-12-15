@@ -10,6 +10,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { matchesWriteScope } from "../workflow/brief.ts";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 
 export const WORKTREE_STASH_BLOCK_REASON =
@@ -2574,6 +2575,62 @@ export function containsRawGitWorktreeMutateCommand(
 	);
 }
 
+/** Format an actionable block message when a member tries to `write`/`edit` a repository file outside the task's declared `writeScope`. */
+export function formatWriteScopeBlockReason(relPath: string, writeScope: readonly string[]): string {
+	const preview = writeScope.length <= 6 ? writeScope.join(", ") : `${writeScope.slice(0, 6).join(", ")} (+${writeScope.length - 6} more)`;
+	return (
+		`Write blocked: \`${relPath}\` is outside this task's declared \`writeScope\` (${preview}). ` +
+		`Only files matching \`writeScope\` (plus temporary notes under \`.pi/steward/tmp/\`) may be edited for this task. ` +
+		`If editing \`${relPath}\` is genuinely required, call \`report({ kind: "blocker", ... })\` explaining why so your superior can expand \`writeScope\` via \`update_task\`.`
+	);
+}
+
+/**
+ * Check whether a `write`/`edit` target violates an active task's `writeScope`.
+ *
+ * Returns the repository-relative path that was rejected, or `undefined` when the write is permitted
+ * (matches `writeScope`, targets `.pi/steward/tmp/`, targets the member's own experimental `scratch-*` worktree,
+ * or targets a path outside the repository/worktree).
+ */
+export function findWriteScopeViolationPath(
+	rawPath: string,
+	cwd: string,
+	writeScope: readonly string[],
+	repoRoot?: string,
+): string | undefined {
+	if (writeScope.length === 0) return undefined;
+	const trimmed = rawPath.trim();
+	if (!trimmed) return undefined;
+	if (isReadOnlyTaskAllowedWritePath(trimmed, cwd, repoRoot)) return undefined;
+	const normalizedRaw = trimmed.replace(/\\/g, "/");
+	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) {
+		return undefined;
+	}
+	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "");
+	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	if (isOwnScratchWorktreePath(abs, normCwd)) return undefined;
+	if (abs === normCwd) return ".";
+	if (abs.startsWith(`${normCwd}/`)) {
+		const rel = abs.slice(normCwd.length + 1);
+		if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/tmp(?:\/|$)/.test(rel)) return undefined;
+		return matchesWriteScope(rel, writeScope) ? undefined : rel;
+	}
+	const roots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined]
+		.filter((root): root is string => Boolean(root && root.trim()))
+		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""));
+	for (const root of roots) {
+		if (abs === root) return ".";
+		if (abs.startsWith(`${root}/`)) {
+			const rel = abs.slice(root.length + 1);
+			if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/tmp(?:\/|$)/.test(rel)) return undefined;
+			return matchesWriteScope(rel, writeScope) ? undefined : rel;
+		}
+	}
+	return undefined;
+}
+
 /**
  * `tool_call` guard for isolation worktrees and dependency safety:
  * - `write` / `edit`: hard-block out-of-bounds writes to paths outside `.pi/steward/tmp/**` in read-only analysis tasks (`readOnlyTask: true`),
@@ -2588,7 +2645,7 @@ export function containsRawGitWorktreeMutateCommand(
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly string[] } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
@@ -2642,6 +2699,12 @@ export function checkWorktreeToolCall(
 		}
 		if (options.role === "manager" && !isolated && rawPath && isManagerRootRepoWritePath(rawPath, cwd, options.repoRoot)) {
 			return { block: true, reason: MANAGER_ROOT_WRITE_BLOCK_REASON };
+		}
+		if (rawPath && options.writeScope && options.writeScope.length > 0) {
+			const violated = findWriteScopeViolationPath(rawPath, cwd, options.writeScope, options.repoRoot);
+			if (violated) {
+				return { block: true, reason: formatWriteScopeBlockReason(violated, options.writeScope) };
+			}
 		}
 		return undefined;
 	}

@@ -26,7 +26,12 @@ const taskItemSchema = Type.Object({
 			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
 		}),
 	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Entry files, file:line, or worktree paths" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
+	writeScope: Type.Optional(
+		Type.Array(Type.String(), {
+			description: '[optional] Expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Enables soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		}),
+	),
 	context: Type.Optional(
 		Type.String({
 			description: "[optional] Only add prerequisite facts the recipient does not know yet (leave empty for facts already in [BOARD]/[FACTS] or in the member's conversation history)",
@@ -75,7 +80,12 @@ const parameters = Type.Object({
 			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
 		}),
 	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Entry files, file:line, or worktree paths" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
+	writeScope: Type.Optional(
+		Type.Array(Type.String(), {
+			description: '[optional] Expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Enables soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		}),
+	),
 	context: Type.Optional(
 		Type.String({
 			description: "[optional] Only add prerequisite facts the recipient does not know yet (leave empty for facts already in [BOARD]/[FACTS] or in the member's conversation history)",
@@ -114,6 +124,7 @@ interface BossTaskItemInput {
 	goal: string;
 	parentTaskId?: string;
 	files?: string[];
+	writeScope?: string[];
 	context?: string;
 	boundaries?: string[];
 	verify?: string;
@@ -214,6 +225,7 @@ async function dispatchOneBossTask(
 			title: item.title,
 			parentTaskId: item.parentTaskId,
 			files: item.files,
+			writeScope: item.writeScope,
 			context: item.context,
 			boundaries: item.boundaries,
 			verify: item.verify,
@@ -222,7 +234,7 @@ async function dispatchOneBossTask(
 		});
 		const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
 		const warnBlock = result.warnings?.length
-			? `\n[WARNING · file boundaries overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+			? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
 		const textMsg =
 			result.target === "boss"
@@ -275,6 +287,7 @@ export function createCreateTaskTool(
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
 				params.files !== undefined ||
+				params.writeScope !== undefined ||
 				params.context !== undefined ||
 				params.boundaries !== undefined ||
 				params.verify !== undefined ||
@@ -315,7 +328,7 @@ export function createCreateTaskTool(
 					`Batch create_task: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
 					...results.map((r) => {
 						if (r.ok) {
-							const warnPart = r.warnings?.length ? ` [WARNING: ${r.warnings.join("; ")}]` : "";
+							const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
 							return `- [${r.index + 1}] OK ${r.codename ?? r.target} · taskId=${r.taskId}${warnPart}`;
 						}
 						return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.message}`;
@@ -351,6 +364,7 @@ export function createCreateTaskTool(
 					goal: params.goal,
 					parentTaskId: params.parentTaskId,
 					files: params.files,
+					writeScope: params.writeScope,
 					context: params.context,
 					boundaries: params.boundaries,
 					verify: params.verify,

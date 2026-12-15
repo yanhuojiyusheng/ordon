@@ -10,6 +10,7 @@ import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectC
 import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
+import { findOutOfScopePaths } from "./brief.js";
 import {
 	createTailAlertWake,
 	formatReadyQueue,
@@ -2161,6 +2162,25 @@ export class DeliveryController {
 							};
 							return { registered: false };
 						}
+						// Enforce declared `writeScope` against the isolated worktree's real modified/untracked files before allocating/writing the deliverable:
+						// catches out-of-scope edits made through bash (`sed -i`, `cp`, redirects) fail-closed so the member can revert them or ask the superior to expand `writeScope`.
+						if (rec.brief?.writeScope?.length && preDeliverDiff?.touchedFiles?.length) {
+							const outOfScope = findOutOfScopePaths(preDeliverDiff.touchedFiles, rec.brief.writeScope);
+							if (outOfScope.length > 0) {
+								const previewFiles =
+									outOfScope.length <= 8
+										? outOfScope.join(", ")
+										: `${outOfScope.slice(0, 8).join(", ")} (+${outOfScope.length - 8} more)`;
+								const previewScope =
+									rec.brief.writeScope.length <= 6
+										? rec.brief.writeScope.join(", ")
+										: `${rec.brief.writeScope.slice(0, 6).join(", ")} (+${rec.brief.writeScope.length - 6} more)`;
+								deliverableRefusal = {
+									text: `Refused: task ${doneTaskId} restricts repository edits to writeScope (${previewScope}), but your isolated worktree modified file(s) outside writeScope: ${previewFiles}. Revert those out-of-scope edits before calling deliver, or call report({ kind: "blocker", ... }) to ask your superior to expand writeScope via update_task.`,
+								};
+								return { registered: false };
+							}
+						}
 						// The member's `expectedVersion` can be stale (a sibling front end bumped the version, a crash orphaned a file on disk, or `[TASKS]`
 						// was built from an older ledger): the rework/renumber rules are decided by the **authoritative** version, not by the member's copy.
 						// A rework submission is decided by the **commit history** (or an already-reported `pending_review` row), never by the allocated number:
@@ -2247,6 +2267,8 @@ export class DeliveryController {
 				rec.reportedDone = true;
 				if (preDeliverDiff?.stat) rec.deliverableDiffStat = preDeliverDiff.stat;
 				else delete rec.deliverableDiffStat;
+				if (preDeliverDiff?.touchedFiles?.length) rec.deliverableTouchedFiles = preDeliverDiff.touchedFiles.slice(0, 200);
+				else delete rec.deliverableTouchedFiles;
 				const verifySummary = deliverable ? compactOneLineSummary(deliverable.fields.verification, 60) : undefined;
 				if (verifySummary) rec.deliverableVerifySummary = verifySummary;
 				else delete rec.deliverableVerifySummary;
@@ -3093,12 +3115,13 @@ export class DeliveryController {
 			...(event.title !== undefined ? { title: event.title } : {}),
 			...(event.goal !== undefined ? { goal: event.goal } : {}),
 			...(event.files !== undefined ? { files: event.files } : {}),
+			...(event.writeScope !== undefined ? { writeScope: event.writeScope } : {}),
 			...(event.context !== undefined ? { context: event.context } : {}),
 			...(event.boundaries !== undefined ? { boundaries: event.boundaries } : {}),
 			...(event.verify !== undefined ? { verify: event.verify } : {}),
 		}, actor.generation);
 		const warnBlock = result.ok && result.warnings?.length
-			? `\n[NOTE · file boundary overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+			? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
 		return {
 			ok: result.ok,
@@ -3112,6 +3135,7 @@ export class DeliveryController {
 							...(result.state ? { state: result.state } : {}),
 							...(result.stateReloadFailed ? { stateReloadFailed: true } : {}),
 							...(result.reactivated ? { reactivated: true } : {}),
+							...(result.warnings?.length ? { warnings: result.warnings } : {}),
 						},
 					}
 				: {}),
@@ -4118,7 +4142,7 @@ export class DeliveryController {
 				`Batch create_task: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
 				...results.map((r) => {
 					if (r.ok) {
-						const warnPart = r.warnings?.length ? ` [WARNING: ${r.warnings.join("; ")}]` : "";
+						const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
 						return `- [${r.index + 1}] OK ${r.codename ?? r.target} · taskId=${r.taskId}${warnPart}`;
 					}
 					return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.text}`;
@@ -4152,6 +4176,7 @@ export class DeliveryController {
 			parentTaskId?: string;
 			goal?: string;
 			files?: string[];
+			writeScope?: string[];
 			context?: string;
 			boundaries?: string[] | string;
 			verify?: string;
@@ -4167,11 +4192,15 @@ export class DeliveryController {
 		if (item.readOnly && item.isolate) {
 			return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
 		}
-		const brief = item.title || item.parentTaskId || item.files || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
+		if (item.readOnly && item.writeScope?.some((entry) => entry.trim().length > 0)) {
+			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
+		}
+		const brief = item.title || item.parentTaskId || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
 			? {
 				...(item.title !== undefined ? { title: item.title } : {}),
 				...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 				files: item.files,
+				...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
 				context: item.context,
 				boundaries: item.boundaries,
 				verify: item.verify,
@@ -4181,7 +4210,7 @@ export class DeliveryController {
 			: undefined;
 		const goal = item.goal ?? item.task;
 		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
-		const warn = result.warnings?.length ? `\nWARNING: ${result.warnings.join("; ")}` : "";
+		const warn = result.warnings?.length ? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask
 			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`

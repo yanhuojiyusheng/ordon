@@ -524,6 +524,8 @@ export class RackProcess {
 	private contexts = new Map<string, MemberContextBlock | null>();
 	/** Member → read-only analysis guard for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
 	private readOnlyTasks = new Map<string, boolean>();
+	/** Member → declared `writeScope` patterns for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
+	private writeScopes = new Map<string, string[]>();
 	/** Members already spawned in this child process (void once the process dies). */
 	private spawned = new Set<string>();
 	/** Members currently being spawned, so concurrent calls do not spawn twice. */
@@ -800,6 +802,7 @@ export class RackProcess {
 		this.sessions.delete(member);
 		this.spawned.delete(member);
 		this.contexts.delete(member);
+		this.writeScopes.delete(member);
 		// The person is no longer in this rack; do not reconnect their session after a respawn.
 		this.pendingRecover.delete(member);
 	}
@@ -1033,6 +1036,19 @@ export class RackProcess {
 		await this.send({ type: "task-mode", name, readOnly }, 15_000);
 	}
 
+	/** Sync the declared `writeScope` guard of the member's current task; push immediately when the process is alive and the member spawned. */
+	async pushWriteScope(name: string, writeScope: readonly string[] | undefined): Promise<void> {
+		const cleaned = writeScope?.length ? [...writeScope] : undefined;
+		const prev = this.writeScopes.get(name);
+		const same =
+			(cleaned === undefined && prev === undefined) ||
+			(cleaned !== undefined && prev !== undefined && cleaned.length === prev.length && cleaned.every((v, i) => v === prev[i]));
+		if (cleaned) this.writeScopes.set(name, cleaned);
+		else this.writeScopes.delete(name);
+		if (same || !this.isUp || !this.spawned.has(name)) return;
+		await this.send({ type: "task-mode", name, writeScope: cleaned ?? null }, 15_000);
+	}
+
 	/** Spawn a member in this process (idempotent: concurrent calls share one promise). */
 	spawnMember(name: string): Promise<void> {
 		const inflight = this.spawning.get(name);
@@ -1113,6 +1129,7 @@ export class RackProcess {
 			// Always carry the flag explicitly (true or false): the rack side keeps its own copy across sessions, and an omitted
 			// field on a relaunch would leave a stale read-only guard that blocks the next write task.
 			readOnlyTask: this.readOnlyTasks.get(name) === true,
+			writeScope: this.writeScopes.get(name) ?? [],
 			...(roleDistill ? { roleDistill } : {}),
 		};
 	}
@@ -1858,6 +1875,8 @@ export class RackPool implements Host {
 	private memberContexts = new Map<string, MemberContextBlock | null>();
 	/** Member → read-only analysis flag of the current task (`create_task({ readOnly: true })`). */
 	private memberReadOnlyTasks = new Map<string, boolean>();
+	/** Member → declared `writeScope` patterns of the current task (`create_task` / `update_task`). */
+	private memberWriteScopes = new Map<string, string[]>();
 	/** Member → summary of the current/last tool execution (in memory only, used to snapshot the scene before a timeout abort clears the state). */
 	private memberToolState = new Map<string, { toolName: string; toolSummary: string; startedAt: number; active: boolean }>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
@@ -2226,8 +2245,9 @@ export class RackPool implements Host {
 		// the pool is the authority, so every ensure re-syncs it (awaited, so the following prompt cannot overtake the frame).
 		try {
 			await rack.pushTaskReadOnly(member, this.memberReadOnlyTasks.get(member) === true);
+			await rack.pushWriteScope(member, this.memberWriteScopes.get(member));
 		} catch {
-			// Child is respawning/exiting: the next spawn frame carries the latest flag again.
+			// Child is respawning/exiting: the next spawn frame carries the latest flags again.
 		}
 		if (this.rolesToRefresh.has(member)) {
 			const distill = this.pendingRoleDistill.get(member);
@@ -2536,6 +2556,26 @@ export class RackPool implements Host {
 			await rack.pushTaskReadOnly(member, readOnly);
 		} catch {
 			// Discard this push while the child is respawning or exiting; the next ensureMember/spawn resends it according to memberReadOnlyTasks.
+		}
+	}
+
+	/** Dynamically update the declared `writeScope` of the member's current task (no cold start; pushed live once online). */
+	async setMemberWriteScope(member: string, writeScope: readonly string[] | undefined): Promise<void> {
+		const cleaned = writeScope?.length ? [...writeScope] : undefined;
+		const prev = this.memberWriteScopes.get(member);
+		const same =
+			(cleaned === undefined && prev === undefined) ||
+			(cleaned !== undefined && prev !== undefined && cleaned.length === prev.length && cleaned.every((v, i) => v === prev[i]));
+		if (cleaned) this.memberWriteScopes.set(member, cleaned);
+		else this.memberWriteScopes.delete(member);
+		if (same) return;
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		if (!rack) return;
+		try {
+			await rack.pushWriteScope(member, cleaned);
+		} catch {
+			// Discard this push while the child is respawning or exiting; the next ensureMember/spawn resends it according to memberWriteScopes.
 		}
 	}
 
@@ -2863,6 +2903,7 @@ export class RackPool implements Host {
 		this.memberDirs.delete(member);
 		this.memberContexts.delete(member);
 		this.memberReadOnlyTasks.delete(member);
+		this.memberWriteScopes.delete(member);
 		this.memberToolState.delete(member);
 		this.memberRack.delete(member);
 		// **The generation must not be deleted here**: only when `bindGeneration()` decides "the generation changed" does it send the rack

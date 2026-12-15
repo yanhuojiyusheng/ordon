@@ -147,7 +147,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		});
 		const events: RackEvent[] = [];
 		const createTaskTool = firstTool(toolViews(createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {})), "create_task");
-		const sharedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate,readOnly";
+		const sharedKeys = "target,title,goal,parentTaskId,files,writeScope,context,boundaries,verify,isolate,readOnly";
 		const memberExpectedKeys = `${sharedKeys},tasks`;
 		const bossExpectedKeys = `${sharedKeys},overrideManager,tasks`;
 		expect(Object.keys(bossCreate.parameters.properties).join(","), `boss create_task fields should match the template: ${Object.keys(bossCreate.parameters.properties)}`).toBe(bossExpectedKeys);
@@ -159,6 +159,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 			title: "fix API validation",
 			goal: "fix the API",
 			files: ["src/api.ts:1"],
+			writeScope: ["src/api.ts"],
 			context: "confirmed the parameter is a string",
 			boundaries: ["do not change return values", "no commit"],
 			verify: "pnpm unit",
@@ -167,8 +168,9 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		expect(created.title === "fix API validation" &&
 				created.goal === "fix the API" &&
 				created.files?.[0] === "src/api.ts:1" &&
+				created.writeScope?.[0] === "src/api.ts" &&
 				created.boundaries?.length === 2 &&
-				created.verify === "pnpm unit", "manager create_task should pass through structured fields (including title)").toBeTruthy();
+				created.verify === "pnpm unit", "manager create_task should pass through structured fields (including title and writeScope)").toBeTruthy();
 		await createTaskTool.execute("c2", {
 			target: "w1",
 			goal: "explicit parent task pass-through",

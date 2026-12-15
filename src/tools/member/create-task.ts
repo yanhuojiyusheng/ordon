@@ -19,7 +19,12 @@ const taskItemSchema = Type.Object({
 			description: "Optional: parent task taskId. When omitted it is attached automatically only if you have exactly 1 active parent task (or exactly 1 queued when none is active); multiple candidates are refused, so specify it explicitly.",
 		}),
 	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[Optional: entry files, file:line or worktree paths]" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
+	writeScope: Type.Optional(
+		Type.Array(Type.String(), {
+			description: 'Optional: expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Triggers soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		}),
+	),
 	context: Type.Optional(
 		Type.String({
 			description: "Optional: only facts the recipient does not know yet (leave empty for anything already in [BOARD]/[FACTS] or in that member's conversation history)",
@@ -61,7 +66,12 @@ const parameters = Type.Object({
 			description: "Optional: parent task taskId. When omitted it is attached automatically only if you have exactly 1 active parent task (or exactly 1 queued when none is active); multiple candidates are refused, so specify it explicitly.",
 		}),
 	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[Optional: entry files, file:line or worktree paths]" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
+	writeScope: Type.Optional(
+		Type.Array(Type.String(), {
+			description: 'Optional: expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Triggers soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		}),
+	),
 	context: Type.Optional(
 		Type.String({
 			description: "Optional: only facts the recipient does not know yet (leave empty for anything already in [BOARD]/[FACTS] or in that member's conversation history)",
@@ -105,6 +115,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
 				params.files !== undefined ||
+				params.writeScope !== undefined ||
 				params.context !== undefined ||
 				params.boundaries !== undefined ||
 				params.verify !== undefined ||
@@ -125,6 +136,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(item.title !== undefined ? { title: item.title } : {}),
 					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 					...(item.files ? { files: item.files } : {}),
+					...(item.writeScope ? { writeScope: item.writeScope } : {}),
 					...(item.context ? { context: item.context } : {}),
 					...(item.boundaries ? { boundaries: item.boundaries } : {}),
 					...(item.verify ? { verify: item.verify } : {}),
@@ -167,6 +179,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.title !== undefined ? { title: params.title } : {}),
 					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
 					...(params.files ? { files: params.files } : {}),
+					...(params.writeScope ? { writeScope: params.writeScope } : {}),
 					...(params.context ? { context: params.context } : {}),
 					...(params.boundaries ? { boundaries: params.boundaries } : {}),
 					...(params.verify ? { verify: params.verify } : {}),
