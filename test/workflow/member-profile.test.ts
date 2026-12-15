@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { runStewardCommand } from "../../src/extension/steward.ts";
@@ -450,5 +450,41 @@ describe("member profile store integrity", () => {
 
 		expect(() => resetMemberProfiles(storage, "bai")).toThrow(/Unsupported member profiles version 2/);
 		expect(readFileSync(storage.profilesPath, "utf8")).toBe(future);
+	});
+
+	it("runtime resetMemberProfiles returns ok:false with a friendly message on corrupt/future stores instead of throwing (and CLI reset notifies instead of crashing)", async () => {
+		const { rt } = setupRuntime("profile-reset-store-error");
+		mkdirSync(dirname(rt.paths.memberProfiles), { recursive: true });
+		const corrupt = '{ "version": 1, "profiles": ';
+		writeFileSync(rt.paths.memberProfiles, corrupt, "utf8");
+		for (const target of ["all", "bai"]) {
+			const res = rt.resetMemberProfiles(target);
+			expect(res.ok).toBe(false);
+			expect(res.target).toBe(target);
+			expect(res.clearedCount).toBe(0);
+			expect(res.message).toContain("Cannot reset member profiles (corrupt store)");
+			expect(res.message).toContain("left untouched");
+			expect(readFileSync(rt.paths.memberProfiles, "utf8")).toBe(corrupt);
+		}
+
+		const notifications: Array<{ text: string; level: string }> = [];
+		const cliDeps = {
+			runtime: rt,
+			ctx: { hasUI: true, ui: { notify: (text: string, level: string) => notifications.push({ text, level }) } },
+			enterSteward: () => {},
+			leaveSteward: () => {},
+			sendToBoss: () => {},
+		};
+		await expect(runStewardCommand("profile reset all", cliDeps as never)).resolves.toBeUndefined();
+		expect(notifications.at(-1)?.level).toBe("warning");
+		expect(notifications.at(-1)?.text).toContain("Cannot reset member profiles (corrupt store)");
+		expect(readFileSync(rt.paths.memberProfiles, "utf8")).toBe(corrupt);
+
+		const future = `${JSON.stringify({ version: 2, profiles: {} })}\n`;
+		writeFileSync(rt.paths.memberProfiles, future, "utf8");
+		const res = rt.resetMemberProfiles("all");
+		expect(res.ok).toBe(false);
+		expect(res.message).toContain("Cannot reset member profiles (unsupported store version)");
+		expect(readFileSync(rt.paths.memberProfiles, "utf8")).toBe(future);
 	});
 });

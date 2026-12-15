@@ -28,6 +28,7 @@ import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } fr
 import {
 	aggregateDepartmentModules,
 	formatMemberProfilesView,
+	MemberProfilesStoreError,
 	PROFILE_DIRECT_CHAIN_PREFIX,
 	PROFILE_NOT_FOUND_PREFIX,
 	profileStorageOf,
@@ -2217,27 +2218,37 @@ export class TaskController {
 			return { ok: false, target: "", clearedCount: 0, message: "Specify a member name/codename or \"all\"." };
 		}
 		const storage = profileStorageOf(this.host.paths);
-		if (clean.toLowerCase() === "all") {
-			const { clearedCount } = resetMemberProfiles(storage, "all");
+		const isAll = clean.toLowerCase() === "all";
+		const matched = isAll ? undefined : locate(this.host.team, clean);
+		const resolvedName = isAll ? "all" : matched && matched.role !== "boss" ? matched.name : clean;
+		try {
+			const { clearedCount } = resetMemberProfiles(storage, resolvedName);
+			if (isAll) {
+				return {
+					ok: true,
+					target: "all",
+					clearedCount,
+					message: `Cleared ${clearedCount} member profile(s) (task-history.jsonl and cost metrics preserved).`,
+				};
+			}
 			return {
 				ok: true,
-				target: "all",
+				target: resolvedName,
 				clearedCount,
-				message: `Cleared ${clearedCount} member profile(s) (task-history.jsonl and cost metrics preserved).`,
+				message:
+					clearedCount > 0
+						? `Cleared profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} (task-history.jsonl preserved).`
+						: `Profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} is now empty (0 prior entries cleared).`,
+			};
+		} catch (error) {
+			if (!(error instanceof MemberProfilesStoreError)) throw error;
+			return {
+				ok: false,
+				target: resolvedName,
+				clearedCount: 0,
+				message: `Cannot reset member profiles (${error.reason === "unsupported-version" ? "unsupported store version" : "corrupt store"}): ${error.message}. The existing member-profiles.json was left untouched; repair or remove it manually, then retry.`,
 			};
 		}
-		const matched = locate(this.host.team, clean);
-		const resolvedName = matched && matched.role !== "boss" ? matched.name : clean;
-		const { clearedCount } = resetMemberProfiles(storage, resolvedName);
-		return {
-			ok: true,
-			target: resolvedName,
-			clearedCount,
-			message:
-				clearedCount > 0
-					? `Cleared profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} (task-history.jsonl preserved).`
-					: `Profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} is now empty (0 prior entries cleared).`,
-		};
 	}
 
 	getTaskText(
