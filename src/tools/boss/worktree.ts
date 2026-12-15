@@ -1,5 +1,6 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../../rack/rack-protocol.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pendingGitState } from "../../workflow/worktree.js";
 
@@ -46,7 +47,32 @@ const parameters = Type.Object({
 	),
 	detail: Type.Optional(
 		Type.Enum(["summary", "full"], {
-			description: "Optional, show only: \"summary\" returns branch + --stat summary without full patch bodies (default for batch taskIds); \"full\" includes the diff preview (default for single taskId)",
+			description: "Optional, show only: \"summary\" returns category-grouped file counts (SOURCE/TESTS/CONFIG/DOCS/OTHER) without patch lines (default for batch taskIds); \"full\" adds priority-ordered paginated diff lines (default for single taskId)",
+		}),
+	),
+	files: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			minItems: 1,
+			description: "Optional, show only (single taskId): repo-relative file paths (or directory prefixes) to drill down into directly",
+		}),
+	),
+	include: Type.Optional(
+		Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
+			minItems: 1,
+			description: "Optional, show only: filter by file categories (\"source\" | \"tests\" | \"config\" | \"docs\" | \"other\"); default shows all in priority order source -> tests -> config -> docs -> other",
+		}),
+	),
+	offset: Type.Optional(
+		Type.Integer({
+			minimum: 0,
+			description: "Optional, show only (single taskId, detail=\"full\"): 0-indexed diff line offset for pagination (default 0)",
+		}),
+	),
+	limit: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 500,
+			description: "Optional, show only (single taskId, detail=\"full\"): max diff lines per page (default 200, max 500)",
 		}),
 	),
 	items: Type.Optional(
@@ -186,8 +212,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Controlled management of isolated git worktrees for parallel-write tasks and top-level department main branches: list shows the list, show shows diffs (supports batch taskIds + detail=\"summary\"|\"full\"), merge merges back into the local base branch and cleans up (supports batch items/taskIds with per-item message and finish=true to merge + close atomically; root defaults to squash, nested departments to no-ff, never git push), drop discards changes (supports batch taskIds), prune safely cleans invalid worktrees and merged orphan branches.",
-		promptSnippet: "View (batch taskIds + summary/full), merge (batch items/taskIds + finish=true, root squash / dept no-ff), drop, or prune isolated git worktrees.",
+			"Controlled management of isolated git worktrees for parallel-write tasks and top-level department main branches: list shows the list, show provides layered review views grouped by SOURCE/TESTS/CONFIG/DOCS/OTHER (supports batch taskIds, detail=\"summary\"|\"full\", files, include, offset, limit), merge merges back into the local base branch and cleans up (supports batch items/taskIds with per-item message and finish=true to merge + close atomically; root defaults to squash, nested departments to no-ff, never git push), drop discards changes (supports batch taskIds), prune safely cleans invalid worktrees and merged orphan branches.",
+		promptSnippet: "View layered diffs (detail/files/include/offset/limit + batch taskIds), merge (batch items/taskIds + finish=true, root squash / dept no-ff), drop, or prune isolated git worktrees.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -201,6 +227,16 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			if (params.items !== undefined && params.action !== "merge") {
 				return {
 					content: [{ type: "text", text: 'Refused: items is only supported with action: "merge".' }],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+			if (
+				params.action !== "show" &&
+				(params.files !== undefined || params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
+			) {
+				return {
+					content: [{ type: "text", text: 'Refused: files, include, offset, and limit are only supported with action: "show".' }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
@@ -267,7 +303,15 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			}
 
 			if (params.action === "show") {
+				const include = params.include as WorktreeFileCategory[] | undefined;
 				if (params.taskIds !== undefined) {
+					if (params.files !== undefined || params.offset !== undefined || params.limit !== undefined) {
+						return {
+							content: [{ type: "text", text: "Refused: files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include." }],
+							details: { ok: false, action: "show" },
+							isError: true,
+						};
+					}
 					const ids = dedupeTaskIds(params.taskIds);
 					if (ids.length === 0) {
 						return {
@@ -279,7 +323,10 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					const detail = params.detail ?? "summary";
 					const results: Array<{ taskId: string; ok: boolean; text: string }> = [];
 					for (const id of ids) {
-						const res = runtime.inspectWorktree(id, { detail });
+						const res = runtime.inspectWorktree(id, {
+							detail,
+							...(include !== undefined ? { include } : {}),
+						});
 						const body = detail === "full" && res.diff ? `${res.message}\n\n${res.diff}` : res.message;
 						results.push({ taskId: id, ok: res.ok, text: body });
 					}
@@ -305,7 +352,13 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					};
 				}
 				const detail = params.detail ?? "full";
-				const result = runtime.inspectWorktree(taskId, { detail });
+				const result = runtime.inspectWorktree(taskId, {
+					detail,
+					...(params.files !== undefined ? { files: params.files } : {}),
+					...(include !== undefined ? { include } : {}),
+					...(params.offset !== undefined ? { offset: params.offset } : {}),
+					...(params.limit !== undefined ? { limit: params.limit } : {}),
+				});
 				const text = detail === "full" && result.diff ? `${result.message}\n\n${result.diff}` : result.message;
 				return {
 					content: [{ type: "text", text }],

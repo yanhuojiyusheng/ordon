@@ -16,9 +16,12 @@ import {
 	teamStateDirs,
 } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
+import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { shellJoin } from "./readonly.js";
+
+export { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory };
 
 const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
 /**
@@ -3727,9 +3730,702 @@ export function formatDeliverWorktreeDiff(
 		return `${header}\n${statParts.join("\n")}\n\n${fence}diff\n${fullPatch}\n${fence}`;
 	}
 	if (overCap) {
-		return `${header}\n${statParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with worktree({ action: "show", taskId: "${record.taskId}" }) or assign a reviewer)`;
+		const inventory = collectWorktreeChangeInventory(record.path, base);
+		const grouped = formatGroupedInventoryLines(inventory.files, "en");
+		const hasSource = inventory.files.some((f) => f.category === "source");
+		const drillHint = hasSource
+			? `worktree({ action: "show", taskId: "${record.taskId}", include: ["source"] })`
+			: `worktree({ action: "show", taskId: "${record.taskId}", detail: "summary" })`;
+		const bodyParts = grouped.length > 0
+			? [
+					`${inventory.files.length} file(s) · +${inventory.totalAdded} -${inventory.totalDeleted}`,
+					...grouped,
+					...(untracked.length > 0 ? [statParts[statParts.length - 1]!] : []),
+				]
+			: statParts;
+		return `${header}\n${bodyParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with ${drillHint} or assign a reviewer)`;
 	}
 	return `${header}\n${statParts.join("\n")}`;
+}
+
+/** Default number of diff lines returned per page by `worktree({ action: "show" })`. */
+export const WORKTREE_SHOW_DEFAULT_LIMIT = 200;
+/** Hard upper bound on `limit` per `worktree({ action: "show" })` call. */
+export const WORKTREE_SHOW_MAX_LIMIT = 500;
+/** Character safety cap per `worktree({ action: "show" })` page so huge single lines cannot flood model context. */
+export const WORKTREE_SHOW_MAX_CHARS = 16_000;
+/** Max characters rendered for a single diff line in default/multi-file views before per-line clipping kicks in. */
+export const WORKTREE_SHOW_MAX_LINE_CHARS = 500;
+/** Max characters rendered for a single diff line when the caller explicitly drills down with `files`. */
+export const WORKTREE_SHOW_EXPLICIT_FILE_LINE_CHARS = 4_000;
+
+export interface WorktreeShowOptions {
+	detail?: "summary" | "full";
+	/** Repo-relative file paths (or directory prefixes) to filter `show` output to. */
+	files?: readonly string[];
+	/** Categories to include (`source`, `tests`, `config`, `docs`, `other`). Defaults to all in priority order. */
+	include?: readonly WorktreeFileCategory[];
+	/** 0-indexed diff line offset for pagination (default 0). */
+	offset?: number;
+	/** Max diff lines to return per page (default 200, max 500). */
+	limit?: number;
+	/** Optional taskId used in continuation hints. */
+	taskId?: string;
+}
+
+export interface WorktreeChangedFileEntry {
+	path: string;
+	category: WorktreeFileCategory;
+	added: number;
+	deleted: number;
+	binary: boolean;
+	untracked: boolean;
+}
+
+export interface WorktreeChangeInventory {
+	files: WorktreeChangedFileEntry[];
+	totalAdded: number;
+	totalDeleted: number;
+	commits: number;
+	staged: number;
+	unstaged: number;
+	untracked: number;
+	hasBase: boolean;
+	error?: string;
+}
+
+const CATEGORY_LABELS: Record<WorktreeFileCategory, { en: string; zh: string }> = {
+	source: { en: "SOURCE", zh: "源码" },
+	tests: { en: "TESTS", zh: "测试" },
+	config: { en: "CONFIG", zh: "配置" },
+	docs: { en: "DOCS", zh: "文档" },
+	other: { en: "OTHER", zh: "其他" },
+};
+
+const DOC_BASENAMES = new Set(["readme", "changelog", "license", "licence", "authors", "contributing", "history", "agents.md", "claude.md"]);
+const CONFIG_BASENAMES = new Set([
+	"package.json",
+	"package-lock.json",
+	"pnpm-lock.yaml",
+	"pnpm-workspace.yaml",
+	"yarn.lock",
+	"bun.lock",
+	"bun.lockb",
+	"cargo.toml",
+	"cargo.lock",
+	"go.mod",
+	"go.sum",
+	"pyproject.toml",
+	"poetry.lock",
+	"requirements.txt",
+	"makefile",
+	"dockerfile",
+	"docker-compose.yml",
+	"docker-compose.yaml",
+	"biome.json",
+	"biome.jsonc",
+	"tsconfig.json",
+]);
+const SOURCE_EXTENSIONS = new Set([
+	".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+	".py", ".go", ".rs", ".java", ".kt", ".kts", ".scala",
+	".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".cs",
+	".rb", ".php", ".swift", ".m", ".mm", ".dart", ".zig", ".nim",
+	".lua", ".ex", ".exs", ".erl", ".hs", ".ml", ".clj", ".r",
+	".sh", ".bash", ".zsh", ".fish", ".ps1",
+	".sql", ".graphql", ".gql", ".proto",
+	".css", ".scss", ".sass", ".less", ".html", ".htm", ".vue", ".svelte", ".astro",
+]);
+const DOC_EXTENSIONS = new Set([".md", ".mdx", ".rst", ".adoc"]);
+const CONFIG_EXTENSIONS = new Set([".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf"]);
+
+function extOfLower(lowerBase: string): string {
+	const dot = lowerBase.lastIndexOf(".");
+	return dot > 0 ? lowerBase.slice(dot) : "";
+}
+
+/** Classify a repo-relative file path into `source | tests | config | docs | other` for layered review views. */
+export function classifyWorktreeFile(filePath: string): WorktreeFileCategory {
+	const clean = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+	const lower = clean.toLowerCase();
+	const base = basename(lower);
+	const ext = extOfLower(base);
+
+	// 1) Explicit documentation paths and standard root/guide filenames (e.g. README.md, AGENTS.md, docs/**).
+	if (
+		lower.startsWith("docs/") ||
+		lower.includes("/docs/") ||
+		DOC_BASENAMES.has(base) ||
+		base.startsWith("readme.") ||
+		base.startsWith("changelog.") ||
+		base.startsWith("license.") ||
+		base.startsWith("licence.")
+	) {
+		return "docs";
+	}
+
+	// 2) Explicit build/tooling/CI configs and dotfiles (before generic `*.test.*` so `tsconfig.test.json` stays `config`).
+	if (
+		CONFIG_BASENAMES.has(base) ||
+		/^tsconfig\.[^/]+\.json$/.test(base) ||
+		/\.config\.[^/]+$/.test(base) ||
+		base.startsWith("dockerfile.") ||
+		lower.startsWith(".github/") ||
+		lower.startsWith(".gitlab/") ||
+		lower.startsWith(".vscode/") ||
+		lower.startsWith(".husky/") ||
+		base.startsWith(".")
+	) {
+		return "config";
+	}
+
+	// 3) Test directories and test file naming patterns.
+	if (
+		/(^|\/)(test|tests|__tests__|spec|specs|e2e)\//.test(lower) ||
+		/\.(test|spec)\.[^/]+$/.test(base) ||
+		/_(test|spec)\.[^/]+$/.test(base) ||
+		/^test_[^/]+$/.test(base)
+	) {
+		return "tests";
+	}
+
+	// 4) Markdown / reStructuredText outside `src/` (files like `src/prompts/boss.md` stay under `source`).
+	if (DOC_EXTENSIONS.has(ext) && !lower.startsWith("src/") && !lower.includes("/src/")) {
+		return "docs";
+	}
+
+	// 5) Generic config formats outside primary source directories.
+	const inSourceDir =
+		/^(src|lib|app|pkg|cmd|internal|scripts|bin)\//.test(lower) ||
+		/\/(src|lib|app)\//.test(lower);
+	if (CONFIG_EXTENSIONS.has(ext) && !inSourceDir) {
+		return "config";
+	}
+
+	// 6) Source directories or code file extensions.
+	if (inSourceDir || SOURCE_EXTENSIONS.has(ext)) {
+		return "source";
+	}
+
+	return "other";
+}
+
+/** Validate and normalize caller-provided `files` entries for `worktree({ action: "show" })`. */
+export function normalizeWorktreeShowFiles(
+	files: readonly string[],
+): { ok: true; files: string[] } | { ok: false; message: string; messageZh: string } {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of files) {
+		const trimmed = String(raw ?? "").trim();
+		if (!trimmed) {
+			return {
+				ok: false,
+				message: "Refused: worktree show files must not contain empty paths.",
+				messageZh: "已拒绝：worktree show 的 files 不能包含空路径。",
+			};
+		}
+		if (trimmed.includes("\0") || isAbsolute(trimmed) || trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+			return {
+				ok: false,
+				message: `Refused: invalid file path "${trimmed}" in worktree show files (must be a clean repo-relative path).`,
+				messageZh: `已拒绝：worktree show 的文件路径 "${trimmed}" 无效（必须是干净的仓库相对路径）。`,
+			};
+		}
+		const normalized = trimmed.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+		const segments = normalized.split("/");
+		if (!normalized || segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+			return {
+				ok: false,
+				message: `Refused: invalid file path "${trimmed}" in worktree show files (path traversal is not allowed).`,
+				messageZh: `已拒绝：worktree show 的文件路径 "${trimmed}" 无效（不允许路径越界）。`,
+			};
+		}
+		if (
+			segments.some((seg) => seg === ".steward") ||
+			normalized === ".pi/steward" ||
+			normalized.startsWith(".pi/steward/") ||
+			normalized.includes("/.pi/steward/") ||
+			normalized === ".pi/steward-locks" ||
+			normalized.startsWith(".pi/steward-locks/") ||
+			normalized.includes("/.pi/steward-locks/")
+		) {
+			return {
+				ok: false,
+				message: `Refused: "${trimmed}" points inside Steward's internal state directory.`,
+				messageZh: `已拒绝："${trimmed}" 指向 Steward 内部状态目录。`,
+			};
+		}
+		if (!seen.has(normalized)) {
+			seen.add(normalized);
+			out.push(normalized);
+		}
+	}
+	return { ok: true, files: out };
+}
+
+/** Validate and normalize caller-provided `include` categories while preserving requested order. */
+export function normalizeWorktreeShowInclude(
+	include: readonly string[],
+): { ok: true; categories: WorktreeFileCategory[] } | { ok: false; message: string; messageZh: string } {
+	const valid = new Set<string>(WORKTREE_FILE_CATEGORIES);
+	const out: WorktreeFileCategory[] = [];
+	const seen = new Set<WorktreeFileCategory>();
+	for (const raw of include) {
+		const clean = String(raw ?? "").trim().toLowerCase();
+		if (!valid.has(clean)) {
+			return {
+				ok: false,
+				message: `Refused: invalid worktree show include category "${raw}" (allowed: ${WORKTREE_FILE_CATEGORIES.join(", ")}).`,
+				messageZh: `已拒绝：worktree show 的 include 分类 "${raw}" 无效（仅支持：${WORKTREE_FILE_CATEGORIES.join("、")}）。`,
+			};
+		}
+		const cat = clean as WorktreeFileCategory;
+		if (!seen.has(cat)) {
+			seen.add(cat);
+			out.push(cat);
+		}
+	}
+	if (out.length === 0) {
+		return {
+			ok: false,
+			message: `Refused: worktree show include must contain at least one category (${WORKTREE_FILE_CATEGORIES.join(", ")}).`,
+			messageZh: `已拒绝：worktree show 的 include 至少需要一个分类（${WORKTREE_FILE_CATEGORIES.join("、")}）。`,
+		};
+	}
+	return { ok: true, categories: out };
+}
+
+function inspectUntrackedFileStats(dir: string, relPath: string): { added: number; binary: boolean } {
+	try {
+		const abs = join(dir, relPath);
+		const st = lstatSync(abs);
+		if (st.isSymbolicLink()) return { added: 1, binary: false };
+		if (!st.isFile()) return { added: 0, binary: false };
+		if (st.size === 0) return { added: 0, binary: false };
+		// Bound disk read for untracked line-counting to 256 KB so multi-MB binaries never stall `worktree show`.
+		if (st.size > 256 * 1024) return { added: 0, binary: true };
+		const buf = readFileSync(abs);
+		if (buf.includes(0)) return { added: 0, binary: true };
+		const text = buf.toString("utf8");
+		const lines = text.endsWith("\n") ? text.slice(0, -1).split("\n").length : text.split("\n").length;
+		return { added: lines, binary: false };
+	} catch {
+		return { added: 0, binary: false };
+	}
+}
+
+/** Collect the unified net change inventory (`base -> working tree`, plus untracked files and dirty/commit counts). */
+export function collectWorktreeChangeInventory(dir: string, base?: string): WorktreeChangeInventory {
+	const ref = base || "HEAD";
+	const files: WorktreeChangedFileEntry[] = [];
+	const seen = new Set<string>();
+	let error: string | undefined;
+
+	const numstat = gitBounded(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", ref, "--", ...PROJECT_PATHS], {
+		timeoutMs: 3_000,
+		maxBuffer: 2 * 1024 * 1024,
+	});
+	if (!numstat.ok) {
+		error = numstat.stderr || "cannot read git diff";
+	} else if (numstat.stdout) {
+		for (const token of numstat.stdout.split("\0")) {
+			if (!token) continue;
+			const parts = token.split("\t");
+			if (parts.length < 3) continue;
+			const addedRaw = parts[0] ?? "";
+			const deletedRaw = parts[1] ?? "";
+			const filePath = parts.slice(2).join("\t");
+			if (!filePath || seen.has(filePath)) continue;
+			seen.add(filePath);
+			const binary = addedRaw === "-" || deletedRaw === "-";
+			const added = binary ? 0 : Math.max(0, Number.parseInt(addedRaw, 10) || 0);
+			const deleted = binary ? 0 : Math.max(0, Number.parseInt(deletedRaw, 10) || 0);
+			files.push({
+				path: filePath,
+				category: classifyWorktreeFile(filePath),
+				added,
+				deleted,
+				binary,
+				untracked: false,
+			});
+		}
+	}
+
+	const status = gitBounded(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...PROJECT_PATHS], {
+		timeoutMs: 3_000,
+		maxBuffer: 2 * 1024 * 1024,
+	});
+	let staged = 0;
+	let unstaged = 0;
+	let untracked = 0;
+	if (!status.ok && !error) {
+		error = status.stderr || "cannot read git status";
+	} else if (status.ok && status.stdout) {
+		for (const entry of status.stdout.split("\0")) {
+			if (entry.length < 4) continue;
+			const x = entry[0] ?? " ";
+			const y = entry[1] ?? " ";
+			const filePath = entry.slice(3);
+			if (!filePath) continue;
+			if (x === "?" && y === "?") {
+				untracked += 1;
+				if (!seen.has(filePath)) {
+					seen.add(filePath);
+					const stats = inspectUntrackedFileStats(dir, filePath);
+					files.push({
+						path: filePath,
+						category: classifyWorktreeFile(filePath),
+						added: stats.added,
+						deleted: 0,
+						binary: stats.binary,
+						untracked: true,
+					});
+				}
+			} else {
+				if (x !== " ") staged += 1;
+				if (y !== " ") unstaged += 1;
+			}
+		}
+	}
+
+	let commits = 0;
+	if (base) {
+		const revCount = gitBounded(dir, ["rev-list", "--count", `${base}..HEAD`], { timeoutMs: 2_000 });
+		if (revCount.ok) commits = Math.max(0, Number.parseInt(revCount.stdout.trim(), 10) || 0);
+	}
+
+	const categoryRank = new Map<WorktreeFileCategory, number>(WORKTREE_FILE_CATEGORIES.map((c, idx) => [c, idx]));
+	files.sort((a, b) => {
+		const diff = (categoryRank.get(a.category) ?? 99) - (categoryRank.get(b.category) ?? 99);
+		return diff !== 0 ? diff : a.path.localeCompare(b.path);
+	});
+
+	let totalAdded = 0;
+	let totalDeleted = 0;
+	for (const file of files) {
+		totalAdded += file.added;
+		totalDeleted += file.deleted;
+	}
+
+	return {
+		files,
+		totalAdded,
+		totalDeleted,
+		commits,
+		staged,
+		unstaged,
+		untracked,
+		hasBase: Boolean(base),
+		...(error ? { error } : {}),
+	};
+}
+
+function formatGroupedInventoryLines(
+	files: readonly WorktreeChangedFileEntry[],
+	lang: "en" | "zh",
+	categoryOrder: readonly WorktreeFileCategory[] = WORKTREE_FILE_CATEGORIES,
+): string[] {
+	if (files.length === 0) return [];
+	const byCat = new Map<WorktreeFileCategory, WorktreeChangedFileEntry[]>();
+	for (const entry of files) {
+		const list = byCat.get(entry.category) ?? [];
+		list.push(entry);
+		byCat.set(entry.category, list);
+	}
+	const maxPathLen = Math.min(56, Math.max(16, ...files.map((f) => f.path.length)));
+	const lines: string[] = [];
+	for (const cat of categoryOrder) {
+		const list = byCat.get(cat);
+		if (!list || list.length === 0) continue;
+		if (lines.length > 0) lines.push("");
+		lines.push(`${CATEGORY_LABELS[cat][lang]} (${list.length})`);
+		for (const entry of list) {
+			const cleanPath = redactCommandSecrets(entry.path);
+			const pad = " ".repeat(Math.max(2, maxPathLen - cleanPath.length + 2));
+			const statStr = entry.binary
+				? lang === "zh"
+					? "二进制"
+					: "binary"
+				: `+${entry.added} -${entry.deleted}`;
+			const tag = entry.untracked ? (lang === "zh" ? " [未跟踪]" : " [new]") : "";
+			lines.push(`  ${cleanPath}${pad}${statStr}${tag}`);
+		}
+	}
+	return lines;
+}
+
+function matchExplicitFiles(
+	inventory: readonly WorktreeChangedFileEntry[],
+	explicitFiles: readonly string[],
+): { matched: WorktreeChangedFileEntry[]; missing: string[] } {
+	const matched: WorktreeChangedFileEntry[] = [];
+	const matchedSet = new Set<string>();
+	const missing: string[] = [];
+	for (const target of explicitFiles) {
+		const prefix = `${target}/`;
+		const hits = inventory.filter((entry) => entry.path === target || entry.path.startsWith(prefix));
+		if (hits.length === 0) {
+			missing.push(target);
+			continue;
+		}
+		for (const hit of hits) {
+			if (matchedSet.has(hit.path)) continue;
+			matchedSet.add(hit.path);
+			matched.push(hit);
+		}
+	}
+	return { matched, missing };
+}
+
+function readSingleFilePatch(dir: string, ref: string, entry: WorktreeChangedFileEntry): string {
+	if (entry.binary) {
+		return `diff --git a/${entry.path} b/${entry.path}\n${entry.untracked ? "new " : ""}Binary file ${entry.path} (not shown)`;
+	}
+	if (entry.untracked) {
+		const abs = join(dir, entry.path);
+		try {
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink()) {
+				const target = readlinkSync(abs);
+				return `diff --git a/${entry.path} b/${entry.path}\nnew symlink ${entry.path} -> ${redactCommandSecrets(target)}`;
+			}
+			if (st.isFile() && st.size === 0) {
+				return `diff --git a/${entry.path} b/${entry.path}\nnew empty file ${entry.path}`;
+			}
+		} catch {
+			// Fall through to git diff --no-index
+		}
+		const patch = gitBounded(dir, ["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", entry.path], {
+			timeoutMs: 2_000,
+			maxBuffer: 512 * 1024,
+		});
+		if (patch.stdout) return redactCommandSecrets(patch.stdout);
+		return `diff --git a/${entry.path} b/${entry.path}\n${entry.path} (no text patch to show)`;
+	}
+	const patch = gitBounded(dir, ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", ref, "--", entry.path], {
+		timeoutMs: 2_000,
+		maxBuffer: 512 * 1024,
+	});
+	if (patch.ok && patch.stdout) return redactCommandSecrets(patch.stdout);
+	if (patch.errorCode === "ENOBUFS") {
+		return `diff --git a/${entry.path} b/${entry.path}\n(${entry.path} patch exceeds buffer limit; inspect directly in worktree)`;
+	}
+	return "";
+}
+
+function clipDiffLine(line: string, maxChars: number, filePath: string, explicitFiles: boolean): string {
+	if (line.length <= maxChars) return line;
+	const omitted = line.length - maxChars;
+	const hint = explicitFiles
+		? `… preview truncated (+${omitted} chars on this line)`
+		: `… preview truncated (+${omitted} chars; pass files: [${JSON.stringify(filePath)}] to inspect longer line)`;
+	return `${line.slice(0, maxChars)} ${hint}`;
+}
+
+/**
+ * Layered, priority-ordered, paginated worktree review builder powering `worktree({ action: "show" })`.
+ *
+ * - Groups all net changes (`base -> working tree` + untracked) into `SOURCE -> TESTS -> CONFIG -> DOCS -> OTHER`.
+ * - Supports `detail: "summary" | "full"`, `files`, `include`, `offset`, and `limit`.
+ * - Clips abnormally long single lines in default multi-file views so a single README paragraph never starves source diffs.
+ */
+export function renderWorktreeReview(
+	dir: string,
+	base: string | undefined,
+	options: WorktreeShowOptions = {},
+): {
+	summary: string;
+	summaryZh: string;
+	diff: string;
+	totalLines: number;
+	shownRange?: { start: number; end: number };
+	truncated: boolean;
+} {
+	const inventory = collectWorktreeChangeInventory(dir, base);
+	const categoryOrder: readonly WorktreeFileCategory[] = options.include?.length
+		? options.include
+		: WORKTREE_FILE_CATEGORIES;
+	const explicitFiles = options.files && options.files.length > 0 ? options.files : undefined;
+	const includeSet = options.include?.length ? new Set<WorktreeFileCategory>(options.include) : undefined;
+
+	let selected = inventory.files;
+	let missingFiles: string[] = [];
+	if (explicitFiles) {
+		const res = matchExplicitFiles(selected, explicitFiles);
+		selected = res.matched;
+		missingFiles = res.missing;
+	}
+	if (includeSet) {
+		selected = selected.filter((entry) => includeSet.has(entry.category));
+	}
+	// Respect explicit `include` category order when provided; otherwise keep canonical `WORKTREE_FILE_CATEGORIES` order.
+	if (options.include?.length) {
+		const rank = new Map<WorktreeFileCategory, number>(categoryOrder.map((c, idx) => [c, idx]));
+		selected = [...selected].sort((a, b) => {
+			const diff = (rank.get(a.category) ?? 99) - (rank.get(b.category) ?? 99);
+			return diff !== 0 ? diff : a.path.localeCompare(b.path);
+		});
+	}
+
+	const filtered = Boolean(explicitFiles || includeSet);
+	const filterParts: string[] = [];
+	if (includeSet) filterParts.push(`include=${categoryOrder.join(",")}`);
+	if (explicitFiles) filterParts.push(`files=${explicitFiles.length}`);
+	const filterTag = filterParts.length > 0 ? ` (${filterParts.join("; ")})` : "";
+	const stateMetaEn = `commits: ${inventory.commits} · staged: ${inventory.staged} · unstaged: ${inventory.unstaged} · untracked: ${inventory.untracked}`;
+	const stateMetaZh = `提交: ${inventory.commits} · 暂存: ${inventory.staged} · 未暂存: ${inventory.unstaged} · 未跟踪: ${inventory.untracked}`;
+
+	let selectedAdded = 0;
+	let selectedDeleted = 0;
+	for (const entry of selected) {
+		selectedAdded += entry.added;
+		selectedDeleted += entry.deleted;
+	}
+
+	const buildSummary = (lang: "en" | "zh"): string => {
+		const prefix = lang === "zh" ? "改动：" : "changes: ";
+		if (inventory.error && inventory.files.length === 0) {
+			return lang === "zh"
+				? `${prefix}无法读取（${inventory.error}）`
+				: `${prefix}cannot read (${inventory.error})`;
+		}
+		if (inventory.files.length === 0) {
+			const baseNote = !inventory.hasBase
+				? lang === "zh"
+					? "（缺少创建基线，仅对比 HEAD）"
+					: " (no creation baseline; compared against HEAD)"
+				: "";
+			return lang === "zh" ? `${prefix}(没有改动)${baseNote}` : `${prefix}(no changes)${baseNote}`;
+		}
+		const countHeader = filtered
+			? lang === "zh"
+				? `${selected.length}/${inventory.files.length} 个文件匹配${filterTag} · +${selectedAdded} -${selectedDeleted}（${stateMetaZh}）`
+				: `${selected.length}/${inventory.files.length} file(s) matched${filterTag} · +${selectedAdded} -${selectedDeleted} (${stateMetaEn})`
+			: lang === "zh"
+				? `${inventory.files.length} 个文件 · +${inventory.totalAdded} -${inventory.totalDeleted}（${stateMetaZh}）`
+				: `${inventory.files.length} file(s) · +${inventory.totalAdded} -${inventory.totalDeleted} (${stateMetaEn})`;
+		const lines: string[] = [`${prefix}${countHeader}`];
+		if (!inventory.hasBase) {
+			lines.push(
+				lang === "zh"
+					? "（提示：缺少创建基线，以下为相对 HEAD 的改动）"
+					: "(note: no creation baseline; showing working tree relative to HEAD)",
+			);
+		}
+		const grouped = formatGroupedInventoryLines(selected, lang, categoryOrder);
+		if (grouped.length > 0) {
+			lines.push("", ...grouped);
+		} else if (filtered) {
+			lines.push(
+				lang === "zh"
+					? "（当前过滤条件下没有匹配的改动文件）"
+					: "(no changed files matched the requested filter)",
+			);
+		}
+		if (missingFiles.length > 0) {
+			lines.push(
+				lang === "zh"
+					? `（本工作树未修改：${missingFiles.join("、")}）`
+					: `(not modified in this worktree: ${missingFiles.join(", ")})`,
+			);
+		}
+		return lines.join("\n");
+	};
+
+	const summary = buildSummary("en");
+	const summaryZh = buildSummary("zh");
+	const includeDiff = options.detail !== "summary";
+	if (!includeDiff || selected.length === 0) {
+		return { summary, summaryZh, diff: "", totalLines: 0, truncated: false };
+	}
+
+	const ref = base || "HEAD";
+	const maxLineChars = explicitFiles ? WORKTREE_SHOW_EXPLICIT_FILE_LINE_CHARS : WORKTREE_SHOW_MAX_LINE_CHARS;
+	const numberedLines: Array<{ file: string; text: string }> = [];
+	for (const entry of selected) {
+		const rawPatch = readSingleFilePatch(dir, ref, entry);
+		if (!rawPatch) continue;
+		const patchLines = rawPatch.split("\n");
+		for (const line of patchLines) {
+			numberedLines.push({
+				file: entry.path,
+				text: clipDiffLine(line, maxLineChars, entry.path, Boolean(explicitFiles)),
+			});
+		}
+	}
+
+	const totalLines = numberedLines.length;
+	if (totalLines === 0) {
+		return { summary, summaryZh, diff: "", totalLines: 0, truncated: false };
+	}
+
+	const offset = Math.max(0, Math.floor(options.offset ?? 0));
+	const limit = Math.min(
+		WORKTREE_SHOW_MAX_LIMIT,
+		Math.max(1, Math.floor(options.limit ?? WORKTREE_SHOW_DEFAULT_LIMIT)),
+	);
+	if (offset >= totalLines) {
+		return {
+			summary,
+			summaryZh,
+			diff: `(offset ${offset} is past the end of the diff; total ${totalLines} line(s))`,
+			totalLines,
+			truncated: false,
+		};
+	}
+
+	const pageLines: string[] = [];
+	const shownFiles = new Set<string>();
+	let chars = 0;
+	let end = offset;
+	while (end < totalLines && end - offset < limit) {
+		const item = numberedLines[end]!;
+		const nextChars = chars + item.text.length + (pageLines.length > 0 ? 1 : 0);
+		if (pageLines.length > 0 && nextChars > WORKTREE_SHOW_MAX_CHARS) break;
+		pageLines.push(item.text);
+		shownFiles.add(item.file);
+		chars = nextChars;
+		end += 1;
+	}
+
+	const truncated = end < totalLines;
+	const remainingLines = totalLines - end;
+	const trailingFiles = new Set<string>();
+	for (let i = end; i < totalLines; i += 1) {
+		trailingFiles.add(numberedLines[i]!.file);
+	}
+	const omittedOnly = [...trailingFiles].filter((f) => !shownFiles.has(f));
+	const partialFiles = [...trailingFiles].filter((f) => shownFiles.has(f));
+
+	let diff = pageLines.join("\n");
+	if (truncated) {
+		const omittedParts: string[] = [];
+		if (partialFiles.length > 0) omittedParts.push(`partial: ${partialFiles.slice(0, 4).join(", ")}`);
+		if (omittedOnly.length > 0) {
+			const sample = omittedOnly.slice(0, 6).join(", ");
+			const more = omittedOnly.length > 6 ? `, +${omittedOnly.length - 6} more` : "";
+			omittedParts.push(`not yet shown: ${sample}${more}`);
+		}
+		const omittedNote = omittedParts.length > 0 ? `; ${omittedParts.join("; ")}` : "";
+		const hintArgs: string[] = ['action: "show"'];
+		if (options.taskId) hintArgs.push(`taskId: ${JSON.stringify(options.taskId)}`);
+		if (explicitFiles) hintArgs.push(`files: ${JSON.stringify(explicitFiles)}`);
+		if (includeSet) hintArgs.push(`include: ${JSON.stringify(categoryOrder)}`);
+		hintArgs.push(`offset: ${end}`, `limit: ${limit}`);
+		diff = `${diff}\n… preview truncated (showing lines ${offset + 1}-${end} of ${totalLines}; ${remainingLines} more line(s)${omittedNote}). Next: worktree({ ${hintArgs.join(", ")} })`;
+	} else if (offset > 0) {
+		diff = `${diff}\n[showing lines ${offset + 1}-${end} of ${totalLines} · end of diff]`;
+	}
+
+	return {
+		summary,
+		summaryZh,
+		diff,
+		totalLines,
+		shownRange: { start: offset + 1, end },
+		truncated,
+	};
 }
 
 /** Preview committed, staged, unstaged and untracked content separately (English summary for the model, `summaryZh` keeps the pre-migration Chinese original). */

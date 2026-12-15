@@ -3198,6 +3198,9 @@ export class DeliveryController {
 				return { ok: false, text: "Refused: worktree show cannot combine taskId and taskIds in the same call." };
 			}
 			if (event.taskIds !== undefined) {
+				if (event.files !== undefined || event.offset !== undefined || event.limit !== undefined) {
+					return { ok: false, text: "Refused: files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include." };
+				}
 				const ids = [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
 				if (ids.length === 0) return { ok: false, text: "worktree show taskIds must contain at least one non-empty taskId." };
 				const detail = event.detail ?? "summary";
@@ -3212,7 +3215,10 @@ export class DeliveryController {
 						results.push({ taskId: id, ok: false, text: `Refused: worktree ${id} does not belong to you.` });
 						continue;
 					}
-					const inspected = this.host.inspectWorktree(id, { detail });
+					const inspected = this.host.inspectWorktree(id, {
+						detail,
+						...(event.include !== undefined ? { include: event.include } : {}),
+					});
 					const body = detail === "full" && inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
 					results.push({ taskId: id, ok: inspected.ok, text: body });
 				}
@@ -3235,7 +3241,13 @@ export class DeliveryController {
 				return { ok: false, text: `Refused: worktree ${taskId} does not belong to you.` };
 			}
 			const detail = event.detail ?? "full";
-			const inspected = this.host.inspectWorktree(taskId, { detail });
+			const inspected = this.host.inspectWorktree(taskId, {
+				detail,
+				...(event.files !== undefined ? { files: event.files } : {}),
+				...(event.include !== undefined ? { include: event.include } : {}),
+				...(event.offset !== undefined ? { offset: event.offset } : {}),
+				...(event.limit !== undefined ? { limit: event.limit } : {}),
+			});
 			const text = detail === "full" && inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
 			return { ok: inspected.ok, text };
 		}
@@ -3508,6 +3520,7 @@ export class DeliveryController {
 		const inspectSingleManagerWorktree = (
 			taskId: string,
 			detail: "summary" | "full",
+			showOpts?: Pick<WorktreeEvent, "files" | "include" | "offset" | "limit">,
 		): { ok: boolean; text: string } => {
 			const record = this.host.worktreeList().find((r) => r.taskId === taskId);
 			if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout` };
@@ -3523,19 +3536,33 @@ export class DeliveryController {
 			if (!targetVerdict.ok && !transferredAssignedTask) {
 				return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 			}
-			const inspected = this.host.inspectWorktree(taskId, { detail });
+			const inspected = this.host.inspectWorktree(taskId, {
+				detail,
+				...(showOpts?.files !== undefined ? { files: showOpts.files } : {}),
+				...(showOpts?.include !== undefined ? { include: showOpts.include } : {}),
+				...(showOpts?.offset !== undefined ? { offset: showOpts.offset } : {}),
+				...(showOpts?.limit !== undefined ? { limit: showOpts.limit } : {}),
+			});
 			const text = detail === "full" && inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
 			return { ok: inspected.ok, text };
 		};
 
 		if (event.action === "show") {
 			if (event.taskIds !== undefined) {
+				if (event.files !== undefined || event.offset !== undefined || event.limit !== undefined) {
+					return { ok: false, text: "Refused: files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include." };
+				}
 				const ids = [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
 				if (ids.length === 0) {
 					return { ok: false, text: "worktree show taskIds must contain at least one non-empty taskId." };
 				}
 				const detail = event.detail ?? "summary";
-				const results = ids.map((id) => ({ taskId: id, ...inspectSingleManagerWorktree(id, detail) }));
+				const results = ids.map((id) => ({
+					taskId: id,
+					...inspectSingleManagerWorktree(id, detail, {
+						...(event.include !== undefined ? { include: event.include } : {}),
+					}),
+				}));
 				const succeeded = results.filter((r) => r.ok).length;
 				const failed = results.length - succeeded;
 				const sections = results.map(
@@ -3549,7 +3576,12 @@ export class DeliveryController {
 			}
 			const taskId = event.taskId?.trim();
 			if (!taskId) return { ok: false, text: "worktree show requires a taskId or taskIds" };
-			return inspectSingleManagerWorktree(taskId, event.detail ?? "full");
+			return inspectSingleManagerWorktree(taskId, event.detail ?? "full", {
+				...(event.files !== undefined ? { files: event.files } : {}),
+				...(event.include !== undefined ? { include: event.include } : {}),
+				...(event.offset !== undefined ? { offset: event.offset } : {}),
+				...(event.limit !== undefined ? { limit: event.limit } : {}),
+			});
 		}
 
 		const mergeSingleManagerWorktree = async (

@@ -26,7 +26,7 @@ import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
 import type { BufferedReceipt, NotificationGuard, WaitBarrierManager } from "./wait-barrier.js";
-import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
+import type { WorktreeMergeStrategy, WorktreeRecord, WorktreeShowOptions } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type ReportEvent = Extract<RackEvent, { kind: "report" }>;
@@ -458,7 +458,7 @@ export interface RuntimeHost {
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
-	inspectWorktree(taskId: string, options?: { detail?: "summary" | "full" }): { ok: boolean; message: string; messageZh?: string; diff?: string };
+	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string };
 	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string };
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;

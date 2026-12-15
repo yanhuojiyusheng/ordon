@@ -1,7 +1,33 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { WorktreeMergeItem } from "../../rack/rack-protocol.ts";
+import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory, type WorktreeMergeItem } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+
+const showFilesSchema = Type.Optional(
+	Type.Array(Type.String({ minLength: 1 }), {
+		minItems: 1,
+		description: "Optional, show only (single taskId): repo-relative file paths (or directory prefixes) to drill down into directly",
+	}),
+);
+const showIncludeSchema = Type.Optional(
+	Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
+		minItems: 1,
+		description: "Optional, show only: filter by file categories (\"source\" | \"tests\" | \"config\" | \"docs\" | \"other\"); default shows all in priority order source -> tests -> config -> docs -> other",
+	}),
+);
+const showOffsetSchema = Type.Optional(
+	Type.Integer({
+		minimum: 0,
+		description: "Optional, show only (single taskId, detail=\"full\"): 0-indexed diff line offset for pagination (default 0)",
+	}),
+);
+const showLimitSchema = Type.Optional(
+	Type.Integer({
+		minimum: 1,
+		maximum: 500,
+		description: "Optional, show only (single taskId, detail=\"full\"): max diff lines per page (default 200, max 500)",
+	}),
+);
 
 const managerMergeItemSchema = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "Target subordinate task or sub-department main branch taskId" }),
@@ -42,9 +68,13 @@ const managerParameters = Type.Object({
 	),
 	detail: Type.Optional(
 		Type.Enum(["summary", "full"], {
-			description: "Optional, show only: \"summary\" returns branch + --stat summary without full patch bodies (default for batch taskIds); \"full\" includes the diff preview (default for single taskId)",
+			description: "Optional, show only: \"summary\" returns category-grouped file counts (SOURCE/TESTS/CONFIG/DOCS/OTHER) without patch lines (default for batch taskIds); \"full\" adds priority-ordered paginated diff lines (default for single taskId)",
 		}),
 	),
+	files: showFilesSchema,
+	include: showIncludeSchema,
+	offset: showOffsetSchema,
+	limit: showLimitSchema,
 	items: Type.Optional(
 		Type.Array(managerMergeItemSchema, {
 			minItems: 1,
@@ -95,9 +125,13 @@ const workerParameters = Type.Object({
 	),
 	detail: Type.Optional(
 		Type.Enum(["summary", "full"], {
-			description: "Optional, show only: \"summary\" returns branch + --stat summary without full patch bodies (default for batch taskIds); \"full\" includes the diff preview (default for single taskId)",
+			description: "Optional, show only: \"summary\" returns category-grouped file counts (SOURCE/TESTS/CONFIG/DOCS/OTHER) without patch lines (default for batch taskIds); \"full\" adds priority-ordered paginated diff lines (default for single taskId)",
 		}),
 	),
+	files: showFilesSchema,
+	include: showIncludeSchema,
+	offset: showOffsetSchema,
+	limit: showLimitSchema,
 	tag: Type.Optional(
 		Type.String({
 			description:
@@ -137,8 +171,8 @@ export function createMemberWorktreeTool(
 			exposure: "model-only",
 			executionMode: "sequential",
 			description:
-				"Tool for managing this department's main branch and isolated git worktrees: create the department main branch on demand (init), inspect diffs (show, supports batch taskIds + detail=\"summary\"|\"full\"), merge subordinate or sub-department branches into the department main branch (merge, supports batch items/taskIds + finish=true), line up the superior baseline and resolve conflicts yourself (sync), and clean up invalid or experimental scratch isolation dirs (drop / prune). Never merge this department's main branch into the superior main branch yourself — the final merge happens when the superior accepts.",
-			promptSnippet: "Manage this department's main branch and subordinate isolated worktrees (init/list/show/merge/sync/drop/prune; supports batch taskIds/items + finish=true).",
+				"Tool for managing this department's main branch and isolated git worktrees: create the department main branch on demand (init), inspect layered diffs grouped by SOURCE/TESTS/CONFIG/DOCS/OTHER (show, supports batch taskIds, detail=\"summary\"|\"full\", files, include, offset, limit), merge subordinate or sub-department branches into the department main branch (merge, supports batch items/taskIds + finish=true), line up the superior baseline and resolve conflicts yourself (sync), and clean up invalid or experimental scratch isolation dirs (drop / prune). Never merge this department's main branch into the superior main branch yourself — the final merge happens when the superior accepts.",
+			promptSnippet: "Manage this department's main branch and subordinate isolated worktrees (init/list/show with detail/files/include/offset/limit/merge/sync/drop/prune; supports batch taskIds/items + finish=true).",
 			promptGuidelines: [
 				"Once acceptance criteria are met, merge into the department main branch with merge (or batch items + finish: true), and use sync to line up the superior branch on a baseline conflict; never drop valid unmerged changes.",
 			],
@@ -150,6 +184,12 @@ export function createMemberWorktreeTool(
 				}
 				if (params.items !== undefined && action !== "merge") {
 					return refused('worktree items is only supported with action: "merge".');
+				}
+				if (
+					action !== "show" &&
+					(params.files !== undefined || params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
+				) {
+					return refused('worktree files, include, offset, and limit are only supported with action: "show".');
 				}
 				const selectorCount =
 					(params.taskId !== undefined ? 1 : 0) +
@@ -178,6 +218,10 @@ export function createMemberWorktreeTool(
 				if ((action === "show" || action === "merge" || action === "drop") && !taskId && !taskIds && !items) {
 					return refused(`worktree ${action} requires taskId${action === "merge" ? ", taskIds, or items" : " or taskIds"} (use action: "list" to see the list of this department first)`);
 				}
+				if (action === "show" && taskIds && (params.files !== undefined || params.offset !== undefined || params.limit !== undefined)) {
+					return refused("worktree show files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include.");
+				}
+				const showInclude = params.include as WorktreeFileCategory[] | undefined;
 				const requestId = nextRequestId("worktree");
 				const targetLabel = taskId ?? taskIds?.join(", ") ?? items?.map((i) => i.taskId).join(", ") ?? action;
 				const initNote = action === "init"
@@ -192,6 +236,10 @@ export function createMemberWorktreeTool(
 						...(taskId ? { taskId } : {}),
 						...(taskIds ? { taskIds } : {}),
 						...(action === "show" && params.detail ? { detail: params.detail } : {}),
+						...(action === "show" && params.files !== undefined ? { files: params.files } : {}),
+						...(action === "show" && showInclude !== undefined ? { include: showInclude } : {}),
+						...(action === "show" && params.offset !== undefined ? { offset: params.offset } : {}),
+						...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),
 						...(action === "merge" && items ? { items } : {}),
 						...(action === "merge" && params.finish ? { finish: true } : {}),
 						...(action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
@@ -215,8 +263,8 @@ export function createMemberWorktreeTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Self-service git worktree tool for your own workspace: list your task worktree and personal experimental scratch worktrees (list), inspect their diff/status (show, supports batch taskIds + detail=\"summary\"|\"full\"), create a disposable experimental scratch worktree strictly inside your own member folder (create, max 2 per active write task), and delete your own experimental scratch worktrees when finished (drop, supports batch taskIds). Never run raw `git worktree` in bash; task worktrees created by your superior cannot be dropped by you, and any leftover experimental scratch worktrees are auto-reclaimed when the task settles or closes.",
-		promptSnippet: "Inspect your worktrees (batch taskIds + summary/full) or create/drop personal experimental scratch worktrees in your own member folder (list/show/create/drop).",
+			"Self-service git worktree tool for your own workspace: list your task worktree and personal experimental scratch worktrees (list), inspect their layered diff/status grouped by SOURCE/TESTS/CONFIG/DOCS/OTHER (show, supports batch taskIds, detail=\"summary\"|\"full\", files, include, offset, limit), create a disposable experimental scratch worktree strictly inside your own member folder (create, max 2 per active write task), and delete your own experimental scratch worktrees when finished (drop, supports batch taskIds). Never run raw `git worktree` in bash; task worktrees created by your superior cannot be dropped by you, and any leftover experimental scratch worktrees are auto-reclaimed when the task settles or closes.",
+		promptSnippet: "Inspect layered worktree diffs (detail/files/include/offset/limit + batch taskIds) or create/drop personal experimental scratch worktrees in your own member folder (list/show/create/drop).",
 		promptGuidelines: [
 			"Use worktree({ action: \"create\" }) only when you genuinely need a separate experimental checkout (e.g. comparing approaches or clean replay); drop it with worktree({ action: \"drop\", taskId }) when done, and keep final deliverables in your main task worktree.",
 		],
@@ -225,6 +273,12 @@ export function createMemberWorktreeTool(
 			const action = params.action;
 			if (params.taskId !== undefined && params.taskIds !== undefined) {
 				return refused("worktree cannot combine taskId and taskIds in the same call; pick one.");
+			}
+			if (
+				action !== "show" &&
+				(params.files !== undefined || params.include !== undefined || params.offset !== undefined || params.limit !== undefined)
+			) {
+				return refused('worktree files, include, offset, and limit are only supported with action: "show".');
 			}
 			const taskId = params.taskId?.trim();
 			const taskIds = params.taskIds !== undefined ? cleanTaskIds(params.taskIds) : undefined;
@@ -236,6 +290,10 @@ export function createMemberWorktreeTool(
 			if ((action === "show" || action === "drop") && !taskId && !taskIds) {
 				return refused(`worktree ${action} requires taskId or taskIds (use action: "list" to see your worktrees first)`);
 			}
+			if (action === "show" && taskIds && (params.files !== undefined || params.offset !== undefined || params.limit !== undefined)) {
+				return refused("worktree show files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include.");
+			}
+			const showInclude = params.include as WorktreeFileCategory[] | undefined;
 			const requestId = nextRequestId("worktree");
 			const targetLabel = taskId ?? taskIds?.join(", ") ?? tag ?? action;
 			return dispatchMemberRequest(
@@ -247,6 +305,10 @@ export function createMemberWorktreeTool(
 					...(taskId ? { taskId } : {}),
 					...(taskIds ? { taskIds } : {}),
 					...(action === "show" && params.detail ? { detail: params.detail } : {}),
+					...(action === "show" && params.files !== undefined ? { files: params.files } : {}),
+					...(action === "show" && showInclude !== undefined ? { include: showInclude } : {}),
+					...(action === "show" && params.offset !== undefined ? { offset: params.offset } : {}),
+					...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),
 					...(action === "create" && tag ? { tag } : {}),
 					...(action === "create" && from ? { from } : {}),
 				},

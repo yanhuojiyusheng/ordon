@@ -307,6 +307,10 @@ export interface DelegateTaskItem {
 	readOnly?: boolean;
 }
 
+/** File classification buckets for layered `worktree({ action: "show" })` review, ordered by default review priority. */
+export const WORKTREE_FILE_CATEGORIES = ["source", "tests", "config", "docs", "other"] as const;
+export type WorktreeFileCategory = (typeof WORKTREE_FILE_CATEGORIES)[number];
+
 /** One target entry inside a batched manager `worktree({ action: "merge", items })` RPC payload. */
 export interface WorktreeMergeItem {
 	taskId: string;
@@ -416,6 +420,10 @@ export type RackEvent =
 			taskId?: string;
 			taskIds?: string[];
 			detail?: "summary" | "full";
+			files?: string[];
+			include?: WorktreeFileCategory[];
+			offset?: number;
+			limit?: number;
 			items?: WorktreeMergeItem[];
 			finish?: boolean;
 			tag?: string;

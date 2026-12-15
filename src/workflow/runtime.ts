@@ -93,7 +93,7 @@ import {
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type NotificationGuard, type WaitMode, type WaitRequest } from "./wait-barrier.js";
-import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
+import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
 export type {
@@ -3670,7 +3670,7 @@ export class StewardRuntime {
 		);
 	}
 
-	inspectWorktree(taskId: string, options?: { detail?: "summary" | "full" }): { ok: boolean; message: string; messageZh?: string; diff?: string } {
+	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string } {
 		return this.worktrees.inspectWorktree(taskId, options);
 	}
 

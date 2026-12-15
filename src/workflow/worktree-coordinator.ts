@@ -19,9 +19,10 @@ import {
 	isDepartmentWorktree,
 	isScratchWorktree,
 	loadWorktreesDetailed,
-	mergeStat,
 	mergeWorktree,
 	needsIsolation,
+	normalizeWorktreeShowFiles,
+	normalizeWorktreeShowInclude,
 	projectWorktreeNodeModules,
 	pruneOrphanStewardBranches,
 	probeRepo,
@@ -29,6 +30,7 @@ import {
 	pruneStaleWorktreeArtifactsDetailed,
 	pruneStaleWorktreeLocks,
 	removeHeldLockFile,
+	renderWorktreeReview,
 	type WorktreeProbeFailure,
 	removeWorktree,
 	resolveMergeTarget,
@@ -45,6 +47,7 @@ import {
 	type WorktreeListResult,
 	type WorktreeMergeStrategy,
 	type WorktreeRecord,
+	type WorktreeShowOptions,
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
 
@@ -1232,7 +1235,7 @@ export class WorktreeCoordinator {
 
 	inspectWorktree(
 		taskId: string,
-		options?: { detail?: "summary" | "full" },
+		options?: WorktreeShowOptions,
 	): { ok: boolean; message: string; messageZh?: string; diff?: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) {
@@ -1250,8 +1253,60 @@ export class WorktreeCoordinator {
 				),
 			};
 		}
-		const includeDiff = options?.detail !== "summary";
-		const stat = mergeStat(record.path, reviewBaseOf(record), { includeDiff });
+		const detail = options?.detail ?? "full";
+		if (detail === "summary" && (options?.offset !== undefined || options?.limit !== undefined)) {
+			return {
+				ok: false,
+				...msg(
+					'Refused: worktree show cannot combine detail="summary" with offset or limit (omit detail or pass detail="full" to paginate diff lines).',
+					'已拒绝：worktree show 不能把 detail="summary" 与 offset 或 limit 混用（请省略 detail 或传 detail="full" 进行 diff 分页）。',
+				),
+			};
+		}
+		let files: string[] | undefined;
+		if (options?.files !== undefined) {
+			if (options.files.length === 0) {
+				return {
+					ok: false,
+					...msg("Refused: worktree show files must contain at least one path.", "已拒绝：worktree show 的 files 至少需要一个文件路径。"),
+				};
+			}
+			const checkedFiles = normalizeWorktreeShowFiles(options.files);
+			if (!checkedFiles.ok) {
+				return { ok: false, ...msg(checkedFiles.message, checkedFiles.messageZh) };
+			}
+			files = checkedFiles.files;
+		}
+		let include: WorktreeShowOptions["include"];
+		if (options?.include !== undefined) {
+			const checkedInclude = normalizeWorktreeShowInclude(options.include);
+			if (!checkedInclude.ok) {
+				return { ok: false, ...msg(checkedInclude.message, checkedInclude.messageZh) };
+			}
+			include = checkedInclude.categories;
+		}
+		if (options?.offset !== undefined && (!Number.isFinite(options.offset) || options.offset < 0 || !Number.isInteger(options.offset))) {
+			return {
+				ok: false,
+				...msg("Refused: worktree show offset must be a non-negative integer.", "已拒绝：worktree show 的 offset 必须是非负整数。"),
+			};
+		}
+		if (options?.limit !== undefined && (!Number.isFinite(options.limit) || options.limit < 1 || !Number.isInteger(options.limit))) {
+			return {
+				ok: false,
+				...msg("Refused: worktree show limit must be a positive integer.", "已拒绝：worktree show 的 limit 必须是正整数。"),
+			};
+		}
+
+		const includeDiff = detail !== "summary";
+		const review = renderWorktreeReview(record.path, reviewBaseOf(record), {
+			detail,
+			...(files ? { files } : {}),
+			...(include ? { include } : {}),
+			...(options?.offset !== undefined ? { offset: options.offset } : {}),
+			...(options?.limit !== undefined ? { limit: options.limit } : {}),
+			taskId,
+		});
 		const liveBranch = currentBranch(record.path);
 		const branchLabel =
 			liveBranch && record.branch && liveBranch !== record.branch
@@ -1266,10 +1321,10 @@ export class WorktreeCoordinator {
 		return {
 			ok: true,
 			...msg(
-				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${stat.summary}`,
-				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${stat.summaryZh}`,
+				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${review.summary}`,
+				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${review.summaryZh}`,
 			),
-			...(includeDiff ? { diff: stat.diff } : {}),
+			...(includeDiff ? { diff: review.diff } : {}),
 		};
 	}
 
