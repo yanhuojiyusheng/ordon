@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import { expect, it } from "vitest";
+import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { createBoardTool } from "../../src/tools/boss/board.ts";
 import { createMemberBoardTool } from "../../src/tools/member/board.ts";
@@ -205,6 +206,46 @@ it("member board tool + RPC: manager prepends, edits, deletes, and hits 2000-cha
 
 		const crossDept = await call({ department: "qa", prepend: "nope" });
 		expect(crossDept.isError).toBe(true);
+	} finally {
+		rt.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("host-board-validation: executeMemberBoard rejects whitespace-only department on raw BoardEvent without touching own board", async () => {
+	const { dir, paths } = freshProject("host-board-blank");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "Ada", role: "manager", department: "core" }]);
+	team.departments = [{ name: "core", manager: "m1", members: ["m1"] }];
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-host-board", deliverToBoss: () => {} });
+	try {
+		rt.writeDepartmentBoard("core", "original core board");
+
+		const rpc = (rt as unknown as {
+			handleMemberRpc(member: string, payload: MemberRpcPayload): Promise<MemberRpcReply>;
+		}).handleMemberRpc.bind(rt);
+
+		const blankRead = await rpc("m1", { kind: "board", requestId: "req-1", generation: 1, department: "   " });
+		expect(blankRead.ok).toBe(false);
+		expect(blankRead.text).toContain("blank after trimming");
+
+		const blankWrite = await rpc("m1", {
+			kind: "board",
+			requestId: "req-2",
+			generation: 1,
+			department: "\t \n",
+			content: "overwritten by mistake",
+		});
+		expect(blankWrite.ok).toBe(false);
+		expect(blankWrite.text).toContain("blank after trimming");
+		expect(rt.readDepartmentBoard("core")).toBe("original core board");
+
+		// Explicit empty string still targets the manager's own department board.
+		const ownRead = await rpc("m1", { kind: "board", requestId: "req-3", generation: 1, department: "" });
+		expect(ownRead.ok).toBe(true);
+		expect(ownRead.text).toContain("original core board");
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });

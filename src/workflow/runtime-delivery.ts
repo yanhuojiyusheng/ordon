@@ -2652,7 +2652,15 @@ export class DeliveryController {
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
-		const targetDept = event.department?.trim() || departmentOf(sender);
+		const rawDepartment = event.department;
+		const trimmedDept = rawDepartment?.trim();
+		if (rawDepartment !== undefined && rawDepartment !== "" && !trimmedDept) {
+			return {
+				ok: false,
+				text: `Refused: department ${JSON.stringify(rawDepartment)} is blank after trimming; pass a department name, or omit department to read/write your own department board`,
+			};
+		}
+		const targetDept = trimmedDept || departmentOf(sender);
 		const isWrite = hasBoardWriteArgs(event);
 		const verdict = authorize(team, {
 			from: actor.name,
