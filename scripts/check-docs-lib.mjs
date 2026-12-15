@@ -43,13 +43,15 @@ function scan(text, maskStrings) {
 				i += 2;
 				continue;
 			}
-			if (maskStrings && (ch === '"' || ch === "'")) {
+			// Always enter string/template frames, even when keeping their bodies verbatim: `stripComments` must not
+			// mistake `//` or `/*` inside a literal for a comment. `maskStrings` controls body blanking.
+			if (ch === '"' || ch === "'") {
 				stack.push({ kind: "str", quote: ch });
 				out += ch;
 				i += 1;
 				continue;
 			}
-			if (maskStrings && ch === "`") {
+			if (ch === "`") {
 				stack.push({ kind: "tpl" });
 				out += ch;
 				i += 1;
@@ -69,7 +71,7 @@ function scan(text, maskStrings) {
 					top.braces -= 1;
 					if (top.braces === 0) {
 						stack.pop();
-						out += " ";
+						out += maskStrings ? " " : "}";
 						i += 1;
 						continue;
 					}
@@ -103,7 +105,7 @@ function scan(text, maskStrings) {
 		}
 		if (top.kind === "str") {
 			if (ch === "\\") {
-				out += blank(ch) + blank(next ?? "");
+				out += maskStrings ? blank(ch) + blank(next ?? "") : ch + (next ?? "");
 				i += 2;
 				continue;
 			}
@@ -113,7 +115,7 @@ function scan(text, maskStrings) {
 				i += 1;
 				continue;
 			}
-			out += blank(ch);
+			out += maskStrings ? blank(ch) : ch;
 			i += 1;
 			continue;
 		}
@@ -139,7 +141,7 @@ function scan(text, maskStrings) {
 		}
 		// Template literal body.
 		if (ch === "\\") {
-			out += blank(ch) + blank(next ?? "");
+			out += maskStrings ? blank(ch) + blank(next ?? "") : ch + (next ?? "");
 			i += 2;
 			continue;
 		}
@@ -150,12 +152,12 @@ function scan(text, maskStrings) {
 			continue;
 		}
 		if (ch === "$" && next === "{") {
-			out += "  ";
+			out += maskStrings ? "  " : "${";
 			stack.push({ kind: "code", braces: 1 });
 			i += 2;
 			continue;
 		}
-		out += blank(ch);
+		out += maskStrings ? blank(ch) : ch;
 		i += 1;
 		continue;
 	}
