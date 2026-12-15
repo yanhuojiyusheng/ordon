@@ -68,13 +68,123 @@ function stripComments(source: string): string {
 
 // ---------------------------------------------------------------- H5: a receipt is not user input
 it("H5: while /steward is focused, receipts delivered by the extension are not treated as user input", async () => {
-	const indexSource = readFileSync(join(root, "src/extension/steward.ts"), "utf8");
-	// The assertion targets the "release by source" line itself: drop it and receipts walk back into sayFocused.
-	expect(/pi\.on\("input"[\s\S]{0,900}?event\.source !== "interactive"/.test(stripComments(indexSource)), "src/extension/steward.ts input hook does not filter by event.source (H5 recurs)").toBeTruthy();
-	// And it must release before the focus check, otherwise a receipt still dispatches work while a member is focused.
-	const filterAt = indexSource.indexOf('event.source !== "interactive"');
-	const focusAt = indexSource.indexOf("const focus = runtime?.focus");
-	expect(filterAt > 0 && focusAt > filterAt, "the source filter must run before reading focus").toBeTruthy();
+	const code = stripComments(readFileSync(join(root, "src/extension/steward.ts"), "utf8"));
+	// The input hook admits only interactive and RPC sources; drop this guard and extension/followUp receipts can enter the resume trigger.
+	const sourceGuardAt = code.indexOf('pi.on("input"');
+	expect(sourceGuardAt >= 0, "src/extension/steward.ts should register the input hook").toBeTruthy();
+	expect(
+		/if \(event\.source !== "interactive" && event\.source !== "rpc"\) return;/.test(code.slice(sourceGuardAt)),
+		"src/extension/steward.ts input hook must admit exactly interactive and rpc sources (H5 recurs)",
+	).toBeTruthy();
+	const guardAt = code.indexOf('event.source !== "interactive" && event.source !== "rpc"', sourceGuardAt);
+	const focusGuardAt = code.indexOf('event.source !== "interactive" || !ui?.inMode', guardAt);
+	const focusAt = code.indexOf("const focus = runtime?.focus", guardAt);
+	// RPC input resumes through the shared branch but is never redirected to a focused member or forwarded to boss.
+	expect(guardAt > 0 && focusGuardAt > guardAt && focusAt > focusGuardAt, "the source guards must run before reading focus").toBeTruthy();
+});
+
+it("H5: rpc input can resume paused work like interactive input, but is never redirected to a focused member and internal sources are ignored", async () => {
+	const { default: install } = __load4;
+	const { pauseStateFile } = __load0;
+	const { StewardRuntime } = runtimeModule;
+	const captured: Array<InstanceType<typeof StewardRuntime>> = [];
+	const origStart = StewardRuntime.prototype.start;
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-input-sources-")));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "core" }]);
+		saveTeam(paths, team);
+		const writePaused = (): void => {
+			writeFileSync(
+				pauseStateFile(paths),
+				JSON.stringify({ version: 1, paused: true, reason: "paused", tasks: [], talkMembers: [], updatedAt: Date.now() }),
+			);
+		};
+		const delivered: string[] = [];
+		const sentToBoss: string[] = [];
+		const handlers = new Map<string, Handler>();
+		const commands = new Map<string, { handler: Handler }>();
+		const pi: ExtensionApiStub = {
+			on: (name: string, fn: Handler) => {
+				handlers.set(name, fn);
+			},
+			registerCommand: (name: string, def: { handler: Handler }) => {
+				commands.set(name, def);
+			},
+			registerTool: () => {},
+			appendEntry: () => {},
+			sendUserMessage: (text: string) => {
+				sentToBoss.push(text);
+			},
+			setActiveTools: () => {},
+			getActiveTools: () => [],
+		};
+		install(asExtension(pi));
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: {
+				notify: () => {},
+				setStatus: () => {},
+				setWidget: () => {},
+				setFooter: () => {},
+				setEditorComponent: () => {},
+				setTitle: () => {},
+			},
+			sessionManager: {
+				getSessionId: () => "sess-input-sources",
+				getEntries: () => [],
+				getBranch: () => [],
+			},
+		};
+
+		writePaused();
+		await hookOf(handlers, "session_start")({ reason: "startup" }, ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		const rt = must(captured.at(-1), "the session should have created a runtime");
+		(rt as unknown as { sayFocused: (text: string) => Promise<{ taskId: string }> }).sayFocused = async (text) => {
+			delivered.push(text);
+			return { taskId: "t-input-source" };
+		};
+		await commands.get("steward")?.handler("attach", ctx);
+		rt.focusOn("w1");
+		expect(rt.isPaused, "setup: the seeded pause state must load as paused").toBe(true);
+
+		// Internal sources are dropped before the resume trigger, even when their text matches it.
+		for (const source of ["extension", "followUp"]) {
+			const ignored = (await hookOf(handlers, "input")({ source, text: "继续" }, ctx)) as { action?: string } | undefined;
+			expect(ignored?.action, `${source} input must be ignored: ${JSON.stringify(ignored)}`).toBeUndefined();
+			expect(rt.isPaused, `${source} input must not resume work`).toBe(true);
+			expect(existsSync(pauseStateFile(paths)), `${source} input must not clear the pause state`).toBe(true);
+		}
+
+		// RPC input shares the resume trigger with interactive input.
+		const rpcResume = (await hookOf(handlers, "input")({ source: "rpc", text: "继续" }, ctx)) as { action?: string; text?: string } | undefined;
+		expect(rpcResume?.action, `rpc input should resume paused work: ${JSON.stringify(rpcResume)}`).toBe("transform");
+		expect(rt.isPaused, "rpc resume must clear the runtime pause flag").toBe(false);
+		expect(rt.focus, "rpc resume must clear focus").toBe(undefined);
+		expect(existsSync(pauseStateFile(paths)), "rpc resume must delete the pause-state file").toBe(false);
+		expect(delivered.length, "rpc input must never be delivered to a focused member").toBe(0);
+
+		// Once resumed, ordinary RPC input is left to the host: neither redirected to focus nor forwarded to boss.
+		rt.focusOn("w1");
+		expect(rt.canTakeUserInput(), "setup: a live focused member takes interactive input").toBe(true);
+		const rpcChat = (await hookOf(handlers, "input")({ source: "rpc", text: "please review the README" }, ctx)) as { action?: string } | undefined;
+		await new Promise((r) => setTimeout(r, 0));
+		expect(rpcChat?.action, `ordinary rpc input must not enter the focused member branch: ${JSON.stringify(rpcChat)}`).toBeUndefined();
+		expect(delivered.length, "rpc input must not be delivered to the focused member").toBe(0);
+		expect(sentToBoss.length, "rpc input must not fall back to boss as if it were interactive").toBe(0);
+		expect(rt.focus, "rpc input must not clear focus").toBe("w1");
+		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctx);
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 it("H5: with no member able to take work, the user's words fall back to the boss (never into a dead pocket)", async () => {
