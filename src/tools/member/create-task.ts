@@ -10,13 +10,20 @@ const taskItemSchema = Type.Object({
 			description: "Optional: short task title of ≤20 characters (for the task tree, wait tree, stats and superior views of subordinate tasks; when omitted it is distilled from goal automatically)",
 		}),
 	),
-	goal: Type.String({
-		minLength: 1,
-		description: "Required: only the goal, incremental change points or checks for this round (no background, boundaries, test commands or large chunks of concrete code)",
-	}),
+	goal: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "Required unless reviewOf is set: only the goal, incremental change points or checks for this round (optional when reviewOf is set: defaults to reviewing that task's latest submission)",
+		}),
+	),
 	parentTaskId: Type.Optional(
 		Type.String({
 			description: "Optional: parent task taskId. When omitted it is attached automatically only if you have exactly 1 active parent task (or exactly 1 queued when none is active); multiple candidates are refused, so specify it explicitly.",
+		}),
+	),
+	reviewOf: Type.Optional(
+		Type.String({
+			description: "Optional: formal review link to an open pending_review taskId under your scope; forces readOnly: true, auto-attaches worktree/deliverable pointers, moves the subject to [READY] REVIEWING, and auto-closes on deliver with verdict write-back.",
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
@@ -58,12 +65,17 @@ const parameters = Type.Object({
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "[single mode] Only the goal, incremental change points or checks for this round (no background, boundaries, test commands or large chunks of concrete code; omit when passing tasks)",
+			description: "[single mode] Only the goal, incremental change points or checks for this round (optional when reviewOf is set; omit when passing tasks)",
 		}),
 	),
 	parentTaskId: Type.Optional(
 		Type.String({
 			description: "Optional: parent task taskId. When omitted it is attached automatically only if you have exactly 1 active parent task (or exactly 1 queued when none is active); multiple candidates are refused, so specify it explicitly.",
+		}),
+	),
+	reviewOf: Type.Optional(
+		Type.String({
+			description: "Optional: formal review link to an open pending_review taskId under your scope; forces readOnly: true, auto-attaches worktree/deliverable pointers, moves the subject to [READY] REVIEWING, and auto-closes on deliver with verdict write-back.",
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
@@ -114,6 +126,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.goal !== undefined ||
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
+				params.reviewOf !== undefined ||
 				params.files !== undefined ||
 				params.writeScope !== undefined ||
 				params.context !== undefined ||
@@ -131,10 +144,11 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				}
 				const items: DelegateTaskItem[] = params.tasks.map((item) => ({
 					target: item.target,
-					task: item.goal,
-					goal: item.goal,
+					task: item.goal ?? "",
+					...(item.goal !== undefined ? { goal: item.goal } : {}),
 					...(item.title !== undefined ? { title: item.title } : {}),
 					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
+					...(item.reviewOf?.trim() ? { reviewOf: item.reviewOf.trim() } : {}),
 					...(item.files ? { files: item.files } : {}),
 					...(item.writeScope ? { writeScope: item.writeScope } : {}),
 					...(item.context ? { context: item.context } : {}),
@@ -164,20 +178,22 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				);
 			}
 
-			if (!params.target?.trim() || !params.goal?.trim()) {
-				return refused("create_task requires target and goal (or pass a non-empty tasks array for batch dispatch).");
+			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim())) {
+				return refused("create_task requires target and goal (or reviewOf, or a non-empty tasks array for batch dispatch).");
 			}
 			const requestId = nextRequestId("create_task");
+			const goalText = params.goal ?? "";
 			return dispatchMemberRequest(
 				{
 					kind: "delegate",
 					requestId,
 					generation,
 					target: params.target,
-					task: params.goal,
-					goal: params.goal,
+					task: goalText,
+					...(params.goal !== undefined ? { goal: params.goal } : {}),
 					...(params.title !== undefined ? { title: params.title } : {}),
 					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
+					...(params.reviewOf?.trim() ? { reviewOf: params.reviewOf.trim() } : {}),
 					...(params.files ? { files: params.files } : {}),
 					...(params.writeScope ? { writeScope: params.writeScope } : {}),
 					...(params.context ? { context: params.context } : {}),

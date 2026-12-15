@@ -158,6 +158,8 @@ export interface TalkResult {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
+	reviewOf?: string;
+	reviewOfVersion?: number;
 	/** /** Kept for old-call compatibility. The result is later returned to the assigner as `[reply from …]`. */
 	reply: string;
 	reportPath: string;

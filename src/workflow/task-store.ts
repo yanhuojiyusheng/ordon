@@ -4,6 +4,7 @@ import { ProjectBusyError, withStateLock, type NotPromise } from "../project/loc
 import { legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
+import type { ReviewVerdictStatus } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
@@ -33,6 +34,21 @@ export interface DeliverableDiffStat {
 	binary?: number;
 }
 
+/** Compact verdict written back onto a subject task when a linked `reviewOf` review task completes. */
+export interface TaskReviewVerdict {
+	status: ReviewVerdictStatus;
+	reviewer: string;
+	reviewerLabel: string;
+	reviewTaskId: string;
+	/** Deliverable version of the subject task that this verdict evaluated (omitted when subject had no versioned deliverable). */
+	forVersion?: number;
+	/** Compact M13-redacted one-line summary from the review deliverable. */
+	summary?: string;
+	/** Relative path to the reviewer's deliverable or report file. */
+	reportPath?: string;
+	at: number;
+}
+
 /* Unified single source of truth task record (version=2, persisted to the active team's `.pi/steward/teams/<name>/tasks.json`). */
 export interface UnifiedTaskRecord {
 	taskId: string;
@@ -47,6 +63,12 @@ export interface UnifiedTaskRecord {
 	parentTaskId?: string;
  /* Task id of the owning top-level root task (used to aggregate history and cost per big goal). */
 	rootTaskId?: string;
+	/** Formal review linkage: subject taskId this review task is reviewing (`create_task({ reviewOf })`). */
+	reviewOf?: string;
+	/** Deliverable version of `reviewOf` captured when this review task was dispatched. */
+	reviewOfVersion?: number;
+	/** Latest verdict written back onto this subject task by a completed linked `reviewOf` task. */
+	reviewVerdict?: TaskReviewVerdict;
 	text: string;
 	/**
   * Structured contract snapshot taken at assignment time (written only for new work orders; old ledgers have no such field).
@@ -657,6 +679,51 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.lastBlockerAt = Math.floor(entry.lastBlockerAt);
 				} else {
 					delete rec.lastBlockerAt;
+				}
+				if (typeof entry.reviewOf === "string" && entry.reviewOf.trim()) {
+					rec.reviewOf = entry.reviewOf.trim();
+				} else {
+					delete rec.reviewOf;
+				}
+				if (typeof entry.reviewOfVersion === "number" && Number.isFinite(entry.reviewOfVersion) && entry.reviewOfVersion >= 0) {
+					rec.reviewOfVersion = Math.floor(entry.reviewOfVersion);
+				} else {
+					delete rec.reviewOfVersion;
+				}
+				if (isRecord(entry.reviewVerdict)) {
+					const rv = entry.reviewVerdict;
+					const validStatus =
+						rv.status === "accepted" ||
+						rv.status === "changes_required" ||
+						rv.status === "gaps_found" ||
+						rv.status === "reviewed";
+					if (
+						validStatus &&
+						typeof rv.reviewer === "string" &&
+						rv.reviewer.trim() &&
+						typeof rv.reviewTaskId === "string" &&
+						rv.reviewTaskId.trim() &&
+						typeof rv.at === "number" &&
+						Number.isFinite(rv.at) &&
+						rv.at > 0
+					) {
+						rec.reviewVerdict = {
+							status: rv.status as ReviewVerdictStatus,
+							reviewer: rv.reviewer.trim(),
+							reviewerLabel: typeof rv.reviewerLabel === "string" && rv.reviewerLabel.trim() ? rv.reviewerLabel.trim() : rv.reviewer.trim(),
+							reviewTaskId: rv.reviewTaskId.trim(),
+							...(typeof rv.forVersion === "number" && Number.isFinite(rv.forVersion) && rv.forVersion >= 1
+								? { forVersion: Math.floor(rv.forVersion) }
+								: {}),
+							...(typeof rv.summary === "string" && rv.summary.trim() ? { summary: rv.summary.trim() } : {}),
+							...(typeof rv.reportPath === "string" && rv.reportPath.trim() ? { reportPath: rv.reportPath.trim() } : {}),
+							at: Math.floor(rv.at),
+						};
+					} else {
+						delete rec.reviewVerdict;
+					}
+				} else {
+					delete rec.reviewVerdict;
 				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);

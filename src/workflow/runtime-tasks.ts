@@ -22,6 +22,7 @@ import {
 	type TaskBrief,
 	type TaskPatchInput,
 } from "./brief.js";
+import { parseReviewVerdict } from "./deliverable.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { removeHandoverByTaskId } from "./handover.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
@@ -1491,6 +1492,7 @@ export class TaskController {
 						delete rec.deliverableDiffStat;
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
+						delete rec.reviewVerdict;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
 						if (pending && started && dirReady) {
@@ -1564,6 +1566,7 @@ export class TaskController {
 						delete rec.deliverableDiffStat;
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
+						delete rec.reviewVerdict;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
 						rec.state = queuedBehind ? "queued" : "active";
@@ -2349,6 +2352,17 @@ export class TaskController {
 					: "";
 				const titleLine = rec.title ? `\nTitle: ${rec.title}` : "";
 				const parentLine = rec.parentTaskId ? `\nParent task: ${rec.parentTaskId}` : "";
+				const reviewOfLine = rec.reviewOf
+					? `\nReview of: ${rec.reviewOf}${rec.reviewOfVersion ? ` (v${rec.reviewOfVersion})` : ""}`
+					: "";
+				const activeReviewers = [...this.host.assignedTasks.values()].filter(
+					(r) => r.reviewOf === rec.taskId && (r.state === "active" || r.state === "queued") && r.reportedDone !== true,
+				);
+				const reviewStatusLine = activeReviewers.length > 0
+					? `\nReview status: reviewing (${activeReviewers.map((r) => `${r.target} · ${r.taskId}`).join(", ")})`
+					: rec.reviewVerdict && (!rec.reviewVerdict.forVersion || !rec.deliverableVersion || rec.reviewVerdict.forVersion === rec.deliverableVersion)
+						? `\nReview verdict: ${rec.reviewVerdict.status} by ${rec.reviewVerdict.reviewerLabel}(${rec.reviewVerdict.reviewer})${rec.reviewVerdict.forVersion ? ` on v${rec.reviewVerdict.forVersion}` : ""}${rec.reviewVerdict.summary ? ` — ${rec.reviewVerdict.summary}` : ""}${rec.reviewVerdict.reportPath ? ` (${rec.reviewVerdict.reportPath})` : ""}`
+						: "";
 				const planBlock = rec.plan && rec.plan.steps.length > 0
 					? (() => {
 							const counts = planCounts(rec.plan);
@@ -2362,7 +2376,7 @@ export class TaskController {
 					: "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${rec.state}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${rec.state}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${reviewStatusLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
@@ -4403,6 +4417,8 @@ export class TaskController {
 			sender?: string;
 			title?: string;
 			parentTaskId?: string;
+			reviewOf?: string;
+			reviewOfVersion?: number;
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];
@@ -4576,6 +4592,15 @@ export class TaskController {
 				if (this.host.hasPausedTask(pendingTask.target, activeRuns)) {
 					throw new Error(`${pendingTask.target} still has a paused task; go back to the original Pi session and say "continue".`);
 				}
+				if (opts.reviewOf) {
+					const liveSubject = tasks.get(opts.reviewOf);
+					if (!liveSubject) {
+						throw new Error(`Refused: reviewOf task "${opts.reviewOf}" is no longer open.`);
+					}
+					if (liveSubject.state !== "pending_review") {
+						throw new Error(`Refused: reviewOf task "${opts.reviewOf}" is now ${liveSubject.state} (no longer pending_review).`);
+					}
+				}
 				resolvedLineage = this.resolveTaskLineage(
 					taskId,
 					opts.assigner ?? "boss",
@@ -4603,6 +4628,8 @@ export class TaskController {
 					...(normTitle ? { title: normTitle } : {}),
 					...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
 					rootTaskId: resolvedLineage.rootTaskId,
+					...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
+					...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
 					text,
 					...(storedBrief ? { brief: storedBrief } : {}),
 					...(opts.readOnly ? { readOnly: true } : {}),
@@ -4664,6 +4691,8 @@ export class TaskController {
 			...(normTitle ? { title: normTitle } : {}),
 			...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
 			rootTaskId: resolvedLineage.rootTaskId,
+			...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
+			...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
 			reply: "",
 			reportPath,
 			...(warnings.length ? { warnings } : {}),
@@ -5793,7 +5822,7 @@ export class TaskController {
 						return undefined;
 					}
 				}
-				if (explorerAutoClose) {
+				if (explorerAutoClose || Boolean(rec.reviewOf)) {
 					if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
 						rec.metricStatus = "done";
 						wroteMetricDone = true;
@@ -5905,6 +5934,7 @@ export class TaskController {
 								...(closed.title ? { title: closed.title } : {}),
 								...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
 								...(closed.rootTaskId ? { rootTaskId: closed.rootTaskId } : {}),
+								...(closed.reviewOf ? { reviewOf: closed.reviewOf } : {}),
 								text: closed.text,
 								outcome: "done",
 								createdAt: closed.createdAt,
@@ -6072,16 +6102,45 @@ export class TaskController {
 			const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : foreignDeliveries.length > 0 ? "" : reply;
 			const metricStatus = reported ? "done" as const : outcome.status;
 			let keptActiveOnApiError = false;
-			// Explorer tickets close themselves on delivery: a clean round, or a round whose `report(done)` was already registered
+			// Explorer and linked `reviewOf` tickets close themselves on delivery: a clean round, or a round whose `report(done)` / `deliver` was already registered
 			// (the upstream receipt already said "auto-closed", so a late closing-turn failure must not strand it in `pending_review`).
-			if (rec && input.memberRole === "explorer" && (!error || reported)) {
+			if (rec && (input.memberRole === "explorer" || Boolean(rec.reviewOf)) && (!error || reported)) {
 				if (!reported) {
 					if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
 					rec.reportPath = fallbackRoundReportPath;
+					if (rec.reviewOf) {
+						const subjectRec = tasks.get(rec.reviewOf);
+						if (subjectRec) {
+							const reviewedVer = rec.reviewOfVersion ?? 0;
+							const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
+							if (reviewedVer === 0 || currentSubjectVer <= reviewedVer) {
+								const cleanSummary = clipText(
+									redactCommandSecrets(finalText).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim(),
+									90,
+									"…",
+								);
+								subjectRec.reviewVerdict = {
+									status: parseReviewVerdict(finalText),
+									reviewer: target,
+									reviewerLabel: this.host.codenameOf(target),
+									reviewTaskId: taskId,
+									...(currentSubjectVer >= 1
+										? { forVersion: currentSubjectVer }
+										: reviewedVer >= 1
+											? { forVersion: reviewedVer }
+											: {}),
+									...(cleanSummary ? { summary: cleanSummary } : {}),
+									reportPath: relative(this.host.paths.projectRoot, fallbackRoundReportPath),
+									at: Date.now(),
+								};
+								bumpTaskStateRevision(subjectRec);
+							}
+						}
+					}
 				}
-				const closedExplorerPlan = autoCompleteFinalPlanStep(rec.plan);
-				if (closedExplorerPlan && closedExplorerPlan !== rec.plan) {
-					rec.plan = closedExplorerPlan;
+				const closedAutoPlan = autoCompleteFinalPlanStep(rec.plan);
+				if (closedAutoPlan && closedAutoPlan !== rec.plan) {
+					rec.plan = closedAutoPlan;
 					stampPlanEpoch(rec);
 				}
 				if (!this.host.closing) rec.metricStatus = metricStatus;
@@ -6242,6 +6301,7 @@ export class TaskController {
 							...(res.record.title ? { title: res.record.title } : {}),
 							...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
 							...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
+							...(res.record.reviewOf ? { reviewOf: res.record.reviewOf } : {}),
 							text: res.record.text,
 							outcome: "done",
 							createdAt: res.record.createdAt,
@@ -6388,7 +6448,11 @@ export class TaskController {
 		}
 		const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(effectiveReportPath)}` : "";
 		const routeNote = route === "boss" ? "" : `, receipt goes to you ${this.host.codenameOf(route)}: summarize and report to boss`;
-		const autoClosedTag = autoClosed ? " · investigation complete · auto-closed" : "";
+		const autoClosedTag = autoClosed
+			? assigned?.reviewOf
+				? ` · review of ${assigned.reviewOf} complete · auto-closed`
+				: " · investigation complete · auto-closed"
+			: "";
 		const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote}${autoClosedTag})`;
 		const isolationNote = record
 			? record.parentPath
@@ -6786,6 +6850,7 @@ export class TaskController {
 			}
 		}
 		if (active() && !pending.settledByFinish) {
+			const wasLinkedReviewTask = Boolean(this.host.assignedTasks.get(taskId)?.reviewOf);
 			this.settleTaskOutcome({
 				taskId,
 				pending,
@@ -6805,9 +6870,11 @@ export class TaskController {
 			// distill reusable project understanding (<= 5000 chars) and reset to a fresh root branch before the next queued task starts.
 			// Only once the ticket really left the ledger (auto-closed): a failed round awaiting rework keeps its context, and a
 			// paused team must not spend tokens on a turn that `pause` cannot interrupt.
+			const wasAutoClosedMemberTask =
+				(memberRole === "explorer" || wasLinkedReviewTask) &&
+				!this.host.assignedTasks.has(taskId);
 			if (
-				memberRole === "explorer" &&
-				!this.host.assignedTasks.has(taskId) &&
+				wasAutoClosedMemberTask &&
 				!this.host.stopped &&
 				!this.host.closing &&
 				!this.host.isPaused &&
@@ -6816,7 +6883,7 @@ export class TaskController {
 				const tempRelease = await this.host
 					.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
 					.catch(() => ({ released: false as const }));
-				if (!tempRelease.released) {
+				if (!tempRelease.released && memberRole === "explorer") {
 					await this.host.pool.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS }).catch(() => undefined);
 				}
 			}

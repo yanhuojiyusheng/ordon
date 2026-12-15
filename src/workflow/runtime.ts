@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
 	loadConfigForHost,
 	patchConfigFile,
@@ -39,7 +39,7 @@ import {
 import type { VizEvent } from "../tui/view/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import { BgTaskManager, captureBgGitSnapshot, type BgTaskActionResult, type BgTaskCompletionEvent } from "./bg-tasks.js";
-import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
+import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, normalizeTaskTitle, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
@@ -3178,11 +3178,10 @@ export class StewardRuntime {
 		brief?: TaskBrief,
 		actorGeneration?: number,
 	): Promise<TalkResult> {
-		// // Check emptiness on the original body first, then compose the contract: `formatTaskBrief()` already produces non-empty text as soon as one contract field exists,
-		// // so a blank body would only be judged at `insert()` and effectively be "revived" by the contract into a ticket. Emptiness is judged by **visible characters**:
-		// // zero-width characters are not in `trim()`'s whitespace set, so trimming alone would let a "visually blank" body through.
-		// // (`insert()`'s fallback is still `trim()`, only to catch internal calls that are still empty after composing the contract; it is never exposed to users.)
-		if (!hasVisibleText(text)) throw new Error("task text cannot be empty");
+		const reviewOfId = brief?.reviewOf?.trim() || undefined;
+		// // Check emptiness on the original body first (unless `reviewOf` auto-derives a default review goal), then compose the contract:
+		// // `formatTaskBrief()` already produces non-empty text as soon as one contract field exists, so zero-width characters are checked via `hasVisibleText`.
+		if (!reviewOfId && !hasVisibleText(text)) throw new Error("task text cannot be empty");
 		if (brief?.readOnly && brief?.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
@@ -3191,19 +3190,108 @@ export class StewardRuntime {
 		}
 		const resolved = locate(this.team, target)?.name ?? target;
 		if (resolved === "boss") this.tasks.flushPendingBossMetrics();
+
+		let effectiveText = text;
+		let effectiveBrief: TaskBrief | undefined = brief;
+		let reviewOfVersion: number | undefined;
+		if (reviewOfId) {
+			if (resolved === "boss") {
+				throw new Error("create_task cannot set reviewOf when creating a boss root task.");
+			}
+			if (brief?.isolate) {
+				throw new Error("create_task with reviewOf is always read-only and cannot set isolate: true.");
+			}
+			if (brief?.writeScope?.some((entry) => entry.trim().length > 0)) {
+				throw new Error("create_task with reviewOf is always read-only and cannot set writeScope.");
+			}
+			this.reload();
+			this.tasks.reloadAssignedTasks();
+			const subject = this.assignedTasks.get(reviewOfId);
+			if (!subject) {
+				throw new Error(`Refused: reviewOf task "${reviewOfId}" was not found among open tasks (it may already be closed or the taskId is invalid).`);
+			}
+			if (subject.target === "boss") {
+				throw new Error(`Refused: cannot attach reviewOf to boss root task "${reviewOfId}".`);
+			}
+			if (subject.target === resolved) {
+				throw new Error(`Refused: ${this.codenameOf(resolved)} cannot review their own task ${reviewOfId}.`);
+			}
+			if (subject.state !== "pending_review") {
+				throw new Error(`Refused: task ${reviewOfId} (${subject.target}) is still ${subject.state} and has not submitted for acceptance yet — wait for deliver before dispatching a reviewOf task.`);
+			}
+			if (assigner && assigner !== "boss") {
+				const mgr = this.team.members[assigner];
+				const mgrDept = (mgr?.department ?? "").trim();
+				const subjectDept = (subject.assignerDepartment ?? "").trim();
+				const inScope =
+					subject.assigner === assigner ||
+					(Boolean(mgrDept) && subjectDept === mgrDept) ||
+					(Boolean(subjectDept) && actingSuperiorOfDepartment(this.team, subjectDept) === assigner);
+				if (!inScope) {
+					throw new Error(`Refused: reviewOf task "${reviewOfId}" is outside your management scope.`);
+				}
+			}
+			reviewOfVersion = subject.deliverableVersion ?? 0;
+			const subjectLabel = subject.title || subject.taskId;
+			const authorCodename = this.codenameOf(subject.target);
+			if (!hasVisibleText(effectiveText)) {
+				effectiveText = `Independent review of ${subject.taskId} (${subjectLabel}) by ${authorCodename}${reviewOfVersion >= 1 ? ` (v${reviewOfVersion})` : ""}`;
+			}
+			const autoFiles: string[] = [];
+			const addAutoFile = (p: string | undefined) => {
+				if (!p) return;
+				const trimmed = p.trim();
+				if (!trimmed || autoFiles.includes(trimmed)) return;
+				autoFiles.push(trimmed);
+			};
+			if (subject.deliverablePath && existsSync(subject.deliverablePath)) {
+				addAutoFile(relative(this.cwd, subject.deliverablePath) || subject.deliverablePath);
+			} else if (subject.reportPath && existsSync(subject.reportPath)) {
+				addAutoFile(relative(this.cwd, subject.reportPath) || subject.reportPath);
+			}
+			for (const touched of (subject.deliverableTouchedFiles ?? []).slice(0, 12)) {
+				addAutoFile(touched);
+			}
+			for (const extra of brief?.files ?? []) {
+				addAutoFile(extra);
+			}
+			const wt = this.worktreeOf(subject.taskId);
+			const contextParts: string[] = [
+				`task=${subject.taskId}`,
+				`author=${authorCodename}(${subject.target})`,
+				...(reviewOfVersion >= 1 ? [`deliverable=v${reviewOfVersion}`] : []),
+				...(wt ? [`worktree=${relative(this.cwd, wt.path) || wt.path} (branch ${wt.branch}, base ${wt.base})`] : []),
+				...(subject.deliverableDiffStat
+					? [`diff=+${subject.deliverableDiffStat.added}/-${subject.deliverableDiffStat.deleted} (${subject.deliverableDiffStat.files} file(s))`]
+					: []),
+			];
+			const reviewHeader = `[Review target] ${contextParts.join(" · ")}. Lead deliver summary with Accepted / Changes Required / Gaps Found.`;
+			const mergedContext = brief?.context?.trim() ? `${reviewHeader}\n${brief.context.trim()}` : reviewHeader;
+			effectiveBrief = {
+				...brief,
+				title: brief?.title ?? normalizeTaskTitle(`Review ${subjectLabel}`),
+				reviewOf: reviewOfId,
+				readOnly: true,
+				...(autoFiles.length > 0 ? { files: autoFiles } : {}),
+				context: mergedContext,
+			};
+		}
+
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
-		const payload = formatTaskBrief(text, brief, this.cwd);
+		const payload = formatTaskBrief(effectiveText, effectiveBrief, this.cwd);
 		const created = await this.insert(resolved, payload, {
 			assigner,
 			sender,
 			// // The persisted contract contains the goal's original text: store it even without optional fields, otherwise a goal with its own line breaks/field-style lines could only be reverse-parsed from the body.
-			brief: makeStoredBrief(text, brief),
-			...(brief?.title !== undefined ? { title: brief.title } : {}),
-			...(brief?.parentTaskId?.trim() ? { parentTaskId: brief.parentTaskId.trim() } : {}),
-			...(brief?.isolate ? { isolate: true } : {}),
-			...(brief?.readOnly ? { readOnly: true } : {}),
-			...(brief?.files?.length ? { files: brief.files } : {}),
-			...(brief?.writeScope?.length ? { writeScope: brief.writeScope } : {}),
+			brief: makeStoredBrief(effectiveText, effectiveBrief),
+			...(effectiveBrief?.title !== undefined ? { title: effectiveBrief.title } : {}),
+			...(effectiveBrief?.parentTaskId?.trim() ? { parentTaskId: effectiveBrief.parentTaskId.trim() } : {}),
+			...(reviewOfId ? { reviewOf: reviewOfId } : {}),
+			...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
+			...(effectiveBrief?.isolate ? { isolate: true } : {}),
+			...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
+			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
+			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
 		// If a deferred temporary member or temporary department just received new work, cancel the pending auto-release marker.
@@ -3323,6 +3411,8 @@ export class StewardRuntime {
 			sender?: string;
 			title?: string;
 			parentTaskId?: string;
+			reviewOf?: string;
+			reviewOfVersion?: number;
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];

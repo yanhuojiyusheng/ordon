@@ -28,6 +28,46 @@ function cleanOptionalField(value: unknown): string | undefined {
 	return hasVisibleContent(trimmed) ? trimmed : undefined;
 }
 
+/** Canonical parsed verdict from a linked `reviewOf` deliverable summary. */
+export type ReviewVerdictStatus = "accepted" | "changes_required" | "gaps_found" | "reviewed";
+
+/**
+ * Parse the leading verdict keyword from a reviewer/explorer deliverable `summary` or delivery text.
+ * Checks rejection/changes-required before acceptance so phrases like `"Not Accepted"` never misclassify as accepted.
+ */
+export function parseReviewVerdict(raw: string | undefined): ReviewVerdictStatus {
+	if (!raw) return "reviewed";
+	const firstLine =
+		raw
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.find((line) => line.length > 0 && !/^#{1,6}\s+summary\s*$/i.test(line)) ?? "";
+	const head = firstLine
+		.replace(/^(?:[-*•]+|\d+[.)])\s+/, "")
+		.replace(/^#{1,6}\s+/, "")
+		.replace(/^(?:\*{1,2}|\[|`)+/, "")
+		.trim();
+	if (
+		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed)?)\b/i.test(head) ||
+		/^(?:需修改|需要修改|打回|不通过|拒绝)/.test(head)
+	) {
+		return "changes_required";
+	}
+	if (
+		/^(?:gaps[\s_-]+found|missing[\s_-]+gaps|incomplete)\b/i.test(head) ||
+		/^(?:存在缺口|发现缺口|有缺口)/.test(head)
+	) {
+		return "gaps_found";
+	}
+	if (
+		/^(?:accepted|approved|lgtm|pass(?:ed)?)\b/i.test(head) ||
+		/^(?:审查通过|验收通过|通过)/.test(head)
+	) {
+		return "accepted";
+	}
+	return "reviewed";
+}
+
 /** Structured fields accepted by the `deliver` tool across all roles (optional fields may be omitted when not applicable). */
 export interface DeliverableFields {
 	summary: string;

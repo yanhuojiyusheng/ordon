@@ -32,6 +32,18 @@ export interface DiskTaskRecord {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
+	reviewOf?: string;
+	reviewOfVersion?: number;
+	reviewVerdict?: {
+		status?: string;
+		reviewer?: string;
+		reviewerLabel?: string;
+		reviewTaskId?: string;
+		forVersion?: number;
+		summary?: string;
+		reportPath?: string;
+		at?: number;
+	};
 	text?: string;
 	lastReworkText?: string;
 	lastReportText?: string;
@@ -551,6 +563,32 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 
 	const blocked: Array<{ line: string; priority: number; createdAt: number }> = [];
 	const accept: Array<{ line: string; createdAt: number }> = [];
+	const reviewing: Array<{ line: string; createdAt: number }> = [];
+
+	const activeReviewsBySubject = new Map<string, DiskTaskRecord[]>();
+	for (const rec of delegated) {
+		const subjectId = typeof rec.reviewOf === "string" ? rec.reviewOf.trim() : "";
+		if (!subjectId) continue;
+		const rState = rec.state ?? "active";
+		if ((rState !== "active" && rState !== "queued") || rec.reportedDone === true) continue;
+		let list = activeReviewsBySubject.get(subjectId);
+		if (!list) {
+			list = [];
+			activeReviewsBySubject.set(subjectId, list);
+		}
+		list.push(rec);
+	}
+	const nowMs = Date.now();
+	const formatDiskAge = (ms: number): string => {
+		const sec = Math.max(0, Math.floor(ms / 1_000));
+		if (sec < 60) return `${sec}s`;
+		const min = Math.floor(sec / 60);
+		if (min < 60) return `${min}m${sec % 60 ? `${sec % 60}s` : ""}`;
+		const hr = Math.floor(min / 60);
+		return `${hr}h${min % 60 ? `${min % 60}m` : ""}`;
+	};
+	const VERDICT_PREFIX_RE =
+		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|gaps[\s_-]+found|missing[\s_-]+gaps|accepted|approved|lgtm|pass(?:ed)?|fail(?:ed)?|需修改|需要修改|打回|不通过|存在缺口|发现缺口|审查通过|验收通过|通过)\s*[:：\-—–·]?\s*/i;
 
 	for (const rec of delegated) {
 		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
@@ -558,17 +596,20 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		if (!taskId || !target) continue;
 		const state = rec.state ?? "active";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
-		const label =
-			cleanDiskReadyLine(rec.title, 28) ??
-			cleanDiskReadyLine(extractTaskGoal(String(rec.text ?? "")) || rec.text, 28);
-		const memberInfo = members[target];
-		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberInfo?.sessionFile);
 		const isFailedPending =
 			state === "pending_review" &&
 			(rec.metricStatus === "failed" ||
 				(rec.reportedDone !== true &&
 					typeof rec.lastReportText === "string" &&
 					/^Failed:/i.test(rec.lastReportText.trim())));
+		if (rec.reviewOf && state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+			continue;
+		}
+		const label =
+			cleanDiskReadyLine(rec.title, 28) ??
+			cleanDiskReadyLine(extractTaskGoal(String(rec.text ?? "")) || rec.text, 28);
+		const memberInfo = members[target];
+		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberInfo?.sessionFile);
 		const liveStatus = statusOf(target);
 		const stalledNote =
 			(liveStatus?.state === "stuck" || liveStatus?.state === "dead") &&
@@ -611,6 +652,55 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 					: typeof rec.reworkCount === "number" && rec.reworkCount >= 1
 						? `r${Math.floor(rec.reworkCount)}`
 						: undefined;
+			const activeReviews = activeReviewsBySubject.get(taskId);
+			if (activeReviews && activeReviews.length > 0) {
+				const reviewerTag = activeReviews
+					.slice(0, 2)
+					.map((r) => {
+						const started = typeof r.createdAt === "number" && Number.isFinite(r.createdAt) ? r.createdAt : nowMs;
+						return `${r.target ?? "?"} · ${formatDiskAge(nowMs - started)}`;
+					})
+					.join(", ") + (activeReviews.length > 2 ? `, +${activeReviews.length - 2}` : "");
+				const cols = [
+					taskId,
+					target,
+					...(label ? [label] : []),
+					...(versionTag ? [versionTag] : []),
+					reviewerTag,
+				];
+				reviewing.push({ line: `  ${cols.join("  ")}`, createdAt });
+				continue;
+			}
+
+			const rv = rec.reviewVerdict;
+			const liveVerdict =
+				rv &&
+				typeof rv.status === "string" &&
+				typeof rv.reviewer === "string" &&
+				rv.reviewer.trim() &&
+				(rv.forVersion === undefined || rec.deliverableVersion === undefined || rv.forVersion === rec.deliverableVersion)
+					? rv
+					: undefined;
+			if (liveVerdict && (liveVerdict.status === "changes_required" || liveVerdict.status === "gaps_found")) {
+				const prefix =
+					liveVerdict.status === "changes_required"
+						? `changes required by ${liveVerdict.reviewer!.trim()}`
+						: `gaps found by ${liveVerdict.reviewer!.trim()}`;
+				const stripped = typeof liveVerdict.summary === "string"
+					? liveVerdict.summary.replace(VERDICT_PREFIX_RE, "").trim()
+					: "";
+				const detail = cleanDiskReadyLine(stripped, 48);
+				const cols = [
+					taskId,
+					target,
+					...(label ? [label] : []),
+					...(versionTag ? [versionTag] : []),
+					detail ? `${prefix}: ${detail}` : prefix,
+				];
+				blocked.push({ line: `  ${cols.join("  ")}`, priority: 2, createdAt });
+				continue;
+			}
+
 			let modeTag: string;
 			if (
 				rec.deliverableDiffStat &&
@@ -630,6 +720,12 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 			} else {
 				modeTag = "[no-wt]";
 			}
+			const verdictTag =
+				liveVerdict?.status === "accepted"
+					? `Review passed (${liveVerdict.reviewer!.trim()})`
+					: liveVerdict?.status === "reviewed"
+						? `Reviewed (${liveVerdict.reviewer!.trim()})`
+						: undefined;
 			const evidence =
 				cleanDiskReadyLine(rec.deliverableVerifySummary, 52) ?? compactDiskReadySnippet(rec.lastReportText, 52);
 			const cols = [
@@ -638,17 +734,19 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 				...(label ? [label] : []),
 				...(versionTag ? [versionTag] : []),
 				modeTag,
+				...(verdictTag ? [verdictTag] : []),
 				...(evidence ? [evidence] : []),
 			];
 			accept.push({ line: `  ${cols.join("  ")}`, createdAt });
 		}
 	}
 
-	if (blocked.length === 0 && accept.length === 0) {
+	if (blocked.length === 0 && accept.length === 0 && reviewing.length === 0) {
 		return "[READY]\n(no tasks awaiting acceptance or blocked)";
 	}
 	blocked.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
 	accept.sort((a, b) => a.createdAt - b.createdAt);
+	reviewing.sort((a, b) => a.createdAt - b.createdAt);
 	const lines: string[] = ["[READY]"];
 	if (blocked.length > 0) {
 		lines.push(`BLOCKED (${blocked.length})`);
@@ -657,6 +755,10 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	if (accept.length > 0) {
 		lines.push(`ACCEPT (${accept.length})`);
 		for (const row of accept) lines.push(row.line);
+	}
+	if (reviewing.length > 0) {
+		lines.push(`REVIEWING (${reviewing.length})`);
+		for (const row of reviewing) lines.push(row.line);
 	}
 	return lines.join("\n");
 }
@@ -909,6 +1011,24 @@ export function readMemberTasksFromDisk(
 					: "";
 			const targetLine = found.target !== memberName ? `\nOwner: ${found.target}` : "";
 			const titleLine = found.title ? `\nTitle: ${found.title}` : "";
+			const reviewOfLine =
+				typeof found.reviewOf === "string" && found.reviewOf.trim()
+					? `\nReview of: ${found.reviewOf.trim()}${typeof found.reviewOfVersion === "number" && found.reviewOfVersion >= 1 ? ` (v${Math.floor(found.reviewOfVersion)})` : ""}`
+					: "";
+			const activeReviewers = delegated.filter(
+				(r) => r.reviewOf === found.taskId && (r.state === "active" || r.state === "queued" || !r.state) && r.reportedDone !== true,
+			);
+			const reviewStatusLine =
+				activeReviewers.length > 0
+					? `\nReview status: reviewing (${activeReviewers.map((r) => `${r.target ?? "?"} · ${r.taskId}`).join(", ")})`
+					: found.reviewVerdict &&
+						  typeof found.reviewVerdict.status === "string" &&
+						  typeof found.reviewVerdict.reviewer === "string" &&
+						  (found.reviewVerdict.forVersion === undefined ||
+								found.deliverableVersion === undefined ||
+								found.reviewVerdict.forVersion === found.deliverableVersion)
+						? `\nReview verdict: ${found.reviewVerdict.status} by ${found.reviewVerdict.reviewerLabel ?? found.reviewVerdict.reviewer}(${found.reviewVerdict.reviewer})${found.reviewVerdict.forVersion ? ` on v${found.reviewVerdict.forVersion}` : ""}${found.reviewVerdict.summary ? ` — ${found.reviewVerdict.summary}` : ""}${found.reviewVerdict.reportPath ? ` (${found.reviewVerdict.reportPath})` : ""}`
+						: "";
 			let parentLine = "";
 			if (found.target === memberName && typeof found.parentTaskId === "string" && found.parentTaskId.trim()) {
 				const pid = found.parentTaskId.trim();
@@ -939,7 +1059,7 @@ export function readMemberTasksFromDisk(
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${reviewStatusLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
 			);
 		}
 

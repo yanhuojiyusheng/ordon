@@ -17,6 +17,8 @@ export interface TaskBrief {
 	title?: string;
 	/** Superior task's taskId (defaults to hanging under the dispatcher's currently active task; pass explicitly for parallel tickets). */
 	parentTaskId?: string;
+	/** Formal review linkage: taskId of the submitted `pending_review` task being reviewed (`create_task({ reviewOf })`). Always read-only and auto-closes on deliver. */
+	reviewOf?: string;
 	/** Entry files, file:line or worktree paths (read-only reference pointers; never triggers write-overlap warnings). */
 	files?: string[];
 	/** Declared expected write scope (exact paths, directory prefixes, or glob patterns like `test/team/approval*.test.ts`). Used for write-overlap warnings and member edit enforcement. */
@@ -43,7 +45,7 @@ export interface TaskBrief {
  * structured fields and `formatTaskBrief` joins them once for display, so nothing is ever lost; only legacy ledgers
  * (without these fields) fall back to parsing the body.
  */
-export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId"> {
+export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId" | "reviewOf"> {
 	/**
 	 * The verbatim goal at project creation. It must be stored separately: a goal may carry its own newlines, even lines
 	 * shaped like `- verify:` fields, and `parseTaskBrief` splitting by body alone cannot tell them apart from the contract

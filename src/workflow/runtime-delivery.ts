@@ -44,6 +44,7 @@ import {
 	readDeliverableDocumentBody,
 	listDeliverableVersions,
 	normalizeDeliverableFields,
+	parseReviewVerdict,
 	renderDeliverableBody,
 	renderDeliverableDocument,
 	validateDeliverable,
@@ -51,6 +52,7 @@ import {
 	writeDeliverableAtomic,
 	type DeliverableFields,
 	type DeliverableFileCheck,
+	type ReviewVerdictStatus,
 } from "./deliverable.js";
 import { clipText, redactCommandSecrets, renderReport, summarizeReceipt } from "./report.js";
 import { appendTaskHistory } from "./task-history.js";
@@ -155,6 +157,8 @@ type DoneRegistration =
 			deliverablePath?: string;
 			stateRevision?: number;
 			reworkCount?: number;
+			reviewOf?: string;
+			reviewVerdictStatus?: ReviewVerdictStatus;
 		};
 	};
 
@@ -548,6 +552,9 @@ export class DeliveryController {
 				state: rec.state,
 				...(rec.title ? { title: rec.title } : {}),
 				...(rec.text ? { goal: rec.text } : {}),
+				...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+				...(rec.reviewOfVersion !== undefined ? { reviewOfVersion: rec.reviewOfVersion } : {}),
+				...(rec.reviewVerdict ? { reviewVerdict: rec.reviewVerdict } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
@@ -2148,6 +2155,8 @@ export class DeliveryController {
 			deliverablePath?: string;
 			stateRevision?: number;
 			reworkCount?: number;
+			reviewOf?: string;
+			reviewVerdictStatus?: ReviewVerdictStatus;
 		} | undefined;
 		// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 		let unregisteredReason: string | undefined;
@@ -2164,6 +2173,8 @@ export class DeliveryController {
 		// Fail-closed refusal: set when the deliverable must NOT be recorded at all (stale generation, orphan/stale version, persistence failure).
 		let deliverableRefusal: { text: string; version?: number } | undefined;
 		let cachedDeliverDiff: DeliverWorktreeDiffResult | undefined;
+		let standaloneAutoClosedTask = false;
+		let standaloneAutoCloseAssigner = "boss";
 		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
 		// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 		if (isDone && event.taskId) {
@@ -2173,14 +2184,14 @@ export class DeliveryController {
 			// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
 			const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
 			cachedDeliverDiff = preDeliverDiff;
-			const standaloneExplorerAutoClose = isExplorerDone && !this.host.pending.has(doneTaskId);
-			let closedExplorerSnapshot: {
+			let closedAutoSnapshot: {
 				assigner: string;
 				assignerLabel: string;
 				assignerDepartment?: string;
 				title?: string;
 				parentTaskId?: string;
 				rootTaskId?: string;
+				reviewOf?: string;
 				text: string;
 				reportPath?: string;
 				deliverableVersion?: number;
@@ -2426,6 +2437,9 @@ export class DeliveryController {
 				else delete rec.deliverableVerifySummary;
 				delete rec.lastBlockerText;
 				delete rec.lastBlockerAt;
+				if (!rec.reviewOf) {
+					delete rec.reviewVerdict;
+				}
 				if (deliverable) {
 					if (committed) {
 						rec.deliverableVersion = committed.version;
@@ -2452,14 +2466,49 @@ export class DeliveryController {
 					rec.plan = committedPlan;
 					stampPlanEpoch(rec);
 				}
-				if (standaloneExplorerAutoClose) {
-					closedExplorerSnapshot = {
+				let linkedReviewVerdict: ReviewVerdictStatus | undefined;
+				if (rec.reviewOf) {
+					const verdictSource = deliverable?.fields.summary ?? event.text;
+					linkedReviewVerdict = parseReviewVerdict(verdictSource);
+					const verdictSummary = compactOneLineSummary(verdictSource, 90);
+					const subjectRec = tasks.get(rec.reviewOf);
+					if (subjectRec) {
+						const reviewedVer = rec.reviewOfVersion ?? 0;
+						const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
+						if (reviewedVer === 0 || currentSubjectVer <= reviewedVer) {
+							const verdictReportPath = committed?.path
+								? relative(this.host.paths.projectRoot, committed.path)
+								: rec.reportPath
+									? relative(this.host.paths.projectRoot, rec.reportPath)
+									: undefined;
+							subjectRec.reviewVerdict = {
+								status: linkedReviewVerdict,
+								reviewer: sender.name,
+								reviewerLabel: from,
+								reviewTaskId: doneTaskId,
+								...(currentSubjectVer >= 1
+									? { forVersion: currentSubjectVer }
+									: reviewedVer >= 1
+										? { forVersion: reviewedVer }
+										: {}),
+								...(verdictSummary ? { summary: verdictSummary } : {}),
+								...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
+								at: Date.now(),
+							};
+							bumpTaskStateRevision(subjectRec);
+						}
+					}
+				}
+				const standaloneAutoClose = (isExplorerDone || Boolean(rec.reviewOf)) && !this.host.pending.has(doneTaskId);
+				if (standaloneAutoClose) {
+					closedAutoSnapshot = {
 						assigner: rec.assigner,
 						assignerLabel: rec.assignerLabel,
 						assignerDepartment: rec.assignerDepartment,
 						title: rec.title,
 						parentTaskId: rec.parentTaskId,
 						rootTaskId: rec.rootTaskId,
+						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 						text: rec.text,
 						reportPath: rec.reportPath,
 						deliverableVersion: rec.deliverableVersion,
@@ -2470,6 +2519,8 @@ export class DeliveryController {
 						...(rec.plan ? { plan: rec.plan } : {}),
 						createdAt: rec.createdAt,
 					};
+					standaloneAutoClosedTask = true;
+					standaloneAutoCloseAssigner = rec.assigner;
 					tasks.delete(doneTaskId);
 				} else {
 					rec.state = "pending_review";
@@ -2486,36 +2537,38 @@ export class DeliveryController {
 						...(committed !== undefined ? { deliverablePath: committed.path } : {}),
 						...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
 						reworkCount: rec.reworkCount ?? 0,
+						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
 					},
 				};
 			}, {
 				afterWrite: (res) => {
 					if (!res.registered || this.host.closing) return;
-					if (!standaloneExplorerAutoClose || !closedExplorerSnapshot) return;
+					if (!closedAutoSnapshot) return;
 					const now = Date.now();
-					const hasExplorerDeliverable = Boolean(
-						closedExplorerSnapshot.deliverablePath &&
-						closedExplorerSnapshot.reportPath === closedExplorerSnapshot.deliverablePath &&
-						existsSync(closedExplorerSnapshot.deliverablePath),
+					const hasAutoDeliverable = Boolean(
+						closedAutoSnapshot.deliverablePath &&
+						closedAutoSnapshot.reportPath === closedAutoSnapshot.deliverablePath &&
+						existsSync(closedAutoSnapshot.deliverablePath),
 					);
-					const reportPath = hasExplorerDeliverable
-						? closedExplorerSnapshot.deliverablePath!
-						: (closedExplorerSnapshot.reportPath ??
+					const reportPath = hasAutoDeliverable
+						? closedAutoSnapshot.deliverablePath!
+						: (closedAutoSnapshot.reportPath ??
 							this.safeReportPath(doneTaskId, sender.name, senderGen, sender.sessionFile));
-					if (!hasExplorerDeliverable) {
+					if (!hasAutoDeliverable) {
 						const reportBody = renderReport({
 							taskId: doneTaskId,
 							member: sender.name,
-							task: closedExplorerSnapshot.text,
+							task: closedAutoSnapshot.text,
 							reply: event.text,
 							delivery: event.text,
-							startedAt: closedExplorerSnapshot.createdAt,
+							startedAt: closedAutoSnapshot.createdAt,
 							finishedAt: now,
 							sessionFile:
 								this.host.pool.sessionOf(sender.name) ??
 								sessionFile(this.host.paths, sender.name, senderGen, sender.sessionFile),
 							selfEdits: this.host.planState.selfEditCount,
-							planMarkdown: renderPlanMarkdownSection(closedExplorerSnapshot.plan),
+							planMarkdown: renderPlanMarkdownSection(closedAutoSnapshot.plan),
 							outcome: { status: "done", text: event.text },
 						});
 						try {
@@ -2531,32 +2584,33 @@ export class DeliveryController {
 						appendTaskHistory(this.host.paths, {
 							version: 1,
 							taskId: doneTaskId,
-							assigner: closedExplorerSnapshot.assigner,
-							assignerLabel: closedExplorerSnapshot.assignerLabel,
+							assigner: closedAutoSnapshot.assigner,
+							assignerLabel: closedAutoSnapshot.assignerLabel,
 							target: sender.name,
 							targetLabel: from,
 							targetGeneration: senderGen,
-							department: sender.department ?? closedExplorerSnapshot.assignerDepartment ?? "",
-							...(closedExplorerSnapshot.title ? { title: closedExplorerSnapshot.title } : {}),
-							...(closedExplorerSnapshot.parentTaskId ? { parentTaskId: closedExplorerSnapshot.parentTaskId } : {}),
-							...(closedExplorerSnapshot.rootTaskId ? { rootTaskId: closedExplorerSnapshot.rootTaskId } : {}),
-							text: closedExplorerSnapshot.text,
+							department: sender.department ?? closedAutoSnapshot.assignerDepartment ?? "",
+							...(closedAutoSnapshot.title ? { title: closedAutoSnapshot.title } : {}),
+							...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
+							...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),
+							...(closedAutoSnapshot.reviewOf ? { reviewOf: closedAutoSnapshot.reviewOf } : {}),
+							text: closedAutoSnapshot.text,
 							outcome: "done",
-							createdAt: closedExplorerSnapshot.createdAt,
+							createdAt: closedAutoSnapshot.createdAt,
 							finishedAt: now,
-							durationMs: Math.max(0, now - closedExplorerSnapshot.createdAt),
+							durationMs: Math.max(0, now - closedAutoSnapshot.createdAt),
 							closedBy: sender.name,
 							closedByLabel: from,
 							reportPath,
-							...(closedExplorerSnapshot.deliverableVersion !== undefined
-								? { deliverableVersion: closedExplorerSnapshot.deliverableVersion }
+							...(closedAutoSnapshot.deliverableVersion !== undefined
+								? { deliverableVersion: closedAutoSnapshot.deliverableVersion }
 								: {}),
-							...(closedExplorerSnapshot.deliverablePath
-								? { deliverablePath: closedExplorerSnapshot.deliverablePath }
+							...(closedAutoSnapshot.deliverablePath
+								? { deliverablePath: closedAutoSnapshot.deliverablePath }
 								: {}),
-							reworkCount: closedExplorerSnapshot.reworkCount,
-							...(closedExplorerSnapshot.touchedFiles?.length ? { touchedFiles: closedExplorerSnapshot.touchedFiles } : {}),
-							...(closedExplorerSnapshot.plan ? { plan: closedExplorerSnapshot.plan } : {}),
+							reworkCount: closedAutoSnapshot.reworkCount,
+							...(closedAutoSnapshot.touchedFiles?.length ? { touchedFiles: closedAutoSnapshot.touchedFiles } : {}),
+							...(closedAutoSnapshot.plan ? { plan: closedAutoSnapshot.plan } : {}),
 							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
 						});
 					} catch {
@@ -2567,18 +2621,23 @@ export class DeliveryController {
 							taskId: doneTaskId,
 							target: sender.name,
 							generation: senderGen,
-							title: closedExplorerSnapshot.title,
-							text: closedExplorerSnapshot.text,
+							title: closedAutoSnapshot.title,
+							text: closedAutoSnapshot.text,
 							finishedAt: now,
-							reworkCount: closedExplorerSnapshot.reworkCount,
-							touchedFiles: closedExplorerSnapshot.touchedFiles,
-							fallbackPaths: closedExplorerSnapshot.briefFiles,
+							reworkCount: closedAutoSnapshot.reworkCount,
+							touchedFiles: closedAutoSnapshot.touchedFiles,
+							fallbackPaths: closedAutoSnapshot.briefFiles,
 						});
 					} catch {
 						// Best-effort profile update.
 					}
 				},
 			});
+			if (mutation.applied && standaloneAutoClosedTask && !this.host.closing) {
+				void this.host
+					.releaseTemporaryAfterTask(sender.name, { actor: standaloneAutoCloseAssigner, triggeredByTaskId: doneTaskId })
+					.catch(() => {});
+			}
 			if (!mutation.applied && writtenDeliverablePath) {
 				try {
 					rmSync(writtenDeliverablePath, { force: true });
@@ -2857,7 +2916,19 @@ export class DeliveryController {
 		const donePrefix = deliverable
 			? `[deliver v${deliverableVersion ?? attemptedDeliverableVersion ?? 1} from ${from}]`
 			: `[report/done from ${from}]`;
-		const isolatedWt = isDone && settled && !isExplorerDone && event.taskId ? this.host.worktreeOf(event.taskId) : undefined;
+		const linkedReviewOf = registeredRecord?.reviewOf ?? routeTask?.reviewOf;
+		const isLinkedReviewDone = isDone && settled && Boolean(linkedReviewOf);
+		const isAutoCloseDone = isExplorerDone || isLinkedReviewDone;
+		const linkedVerdict = registeredRecord?.reviewVerdictStatus;
+		const linkedVerdictLabel =
+			linkedVerdict === "accepted"
+				? "Accepted"
+				: linkedVerdict === "changes_required"
+					? "Changes Required"
+					: linkedVerdict === "gaps_found"
+						? "Gaps Found"
+						: "Reviewed";
+		const isolatedWt = isDone && settled && !isAutoCloseDone && event.taskId ? this.host.worktreeOf(event.taskId) : undefined;
 		const hasIsolatedTaskWorktree = Boolean(isolatedWt && !isDepartmentWorktree(isolatedWt));
 		// Best-effort git diff summary (full patch when <= 4 KB, always `--stat`) run strictly outside `withStateLock`,
 		// letting the superior verify small patches directly from the receipt without an extra `worktree show` round.
@@ -2865,11 +2936,28 @@ export class DeliveryController {
 			? (cachedDeliverDiff?.text ?? formatDeliverWorktreeDiffDetailed(isolatedWt!)?.text)
 			: undefined;
 		const worktreeDiffBlock = worktreeDiffSection ? `\n\n${worktreeDiffSection}` : "";
-		const doneHint = settled && !isExplorerDone
-			? hasIsolatedTaskWorktree
+		const doneHint = (() => {
+			if (!settled) return "";
+			if (isLinkedReviewDone && linkedReviewOf) {
+				const subjectWt = this.host.worktreeOf(linkedReviewOf);
+				const subjectHasIsolatedWt = Boolean(subjectWt && !isDepartmentWorktree(subjectWt));
+				if (linkedVerdict === "accepted") {
+					return subjectHasIsolatedWt
+						? `\n[next] finish_task({ taskId: "${linkedReviewOf}", merge: true })`
+						: `\n[next] finish_task({ taskId: "${linkedReviewOf}" })`;
+				}
+				if (linkedVerdict === "changes_required" || linkedVerdict === "gaps_found") {
+					return `\n[next] rework_task({ taskId: "${linkedReviewOf}", text: "..." })`;
+				}
+				return subjectHasIsolatedWt
+					? `\n[next] finish_task({ taskId: "${linkedReviewOf}", merge: true }) | rework_task`
+					: `\n[next] finish_task({ taskId: "${linkedReviewOf}" }) | rework_task`;
+			}
+			if (isExplorerDone) return "";
+			return hasIsolatedTaskWorktree
 				? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
-				: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`
-			: "";
+				: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`;
+		})();
 		// The durable "receipt not routed" marker is cleared only once the receipt really left this process (a durable buffer counts as routed);
 		// an interrupted run keeps it and the next identical replay recovers the notification.
 		const markReceiptDone = (): void => {
@@ -2878,7 +2966,7 @@ export class DeliveryController {
 		};
 		const liveTaskForGuard = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		const reportGuard: NotificationGuard = isDone
-			? settled && !isExplorerDone && event.taskId
+			? settled && !isAutoCloseDone && event.taskId
 				? {
 						category: "deliver",
 						taskId: event.taskId,
@@ -2921,9 +3009,11 @@ export class DeliveryController {
 			const header = isDone
 				? unregistered
 					? `${donePrefix}${taskTag} (delivery unregistered · not settled${criticalNote})`
-					: isExplorerDone
-						? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""}${criticalNote})`
-						: `${donePrefix}${taskTag} (submitted for acceptance to boss${criticalNote})`
+					: isLinkedReviewDone && linkedReviewOf
+						? `${donePrefix}${taskTag} (review of ${linkedReviewOf} complete · ${linkedVerdictLabel} · auto-closed${criticalNote})`
+						: isExplorerDone
+							? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""}${criticalNote})`
+							: `${donePrefix}${taskTag} (submitted for acceptance to boss${criticalNote})`
 				: isProgress
 					? `[progress from ${from}]${taskTag} (${escalate ? "escalated stage progress" : "stage progress"} · still running${criticalNote})`
 					: `[reply from ${from}]${taskTag} (${escalate ? "critical escalation" : "reported to boss"}${criticalNote})`;
@@ -2979,9 +3069,11 @@ export class DeliveryController {
 		const header = isDone
 			? unregistered
 				? `${donePrefix}${taskTag} (delivery unregistered · not settled)`
-				: isExplorerDone
-					? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""})`
-					: `${donePrefix}${taskTag} (submitted for acceptance to ${recipientLabel})`
+				: isLinkedReviewDone && linkedReviewOf
+					? `${donePrefix}${taskTag} (review of ${linkedReviewOf} complete · ${linkedVerdictLabel} · auto-closed)`
+					: isExplorerDone
+						? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""})`
+						: `${donePrefix}${taskTag} (submitted for acceptance to ${recipientLabel})`
 			: isProgress
 				? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
 				: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
@@ -4284,12 +4376,13 @@ export class DeliveryController {
 				const item = event.tasks[i]!;
 				const itemTarget = String(item.target ?? "").trim();
 				const itemGoal = String(item.goal ?? item.task ?? "");
+				const itemReviewOf = item.reviewOf?.trim() || undefined;
 				if (!itemTarget) {
 					results.push({ index: i, target: "", ok: false, text: "create_task requires a non-empty target." });
 					continue;
 				}
-				if (!itemGoal.trim()) {
-					results.push({ index: i, target: itemTarget, ok: false, text: "create_task requires a non-empty goal." });
+				if (!itemGoal.trim() && !itemReviewOf) {
+					results.push({ index: i, target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf)." });
 					continue;
 				}
 				const liveTeam = this.host.reload();
@@ -4357,6 +4450,7 @@ export class DeliveryController {
 			task: string;
 			title?: string;
 			parentTaskId?: string;
+			reviewOf?: string;
 			goal?: string;
 			files?: string[];
 			writeScope?: string[];
@@ -4378,10 +4472,12 @@ export class DeliveryController {
 		if (item.readOnly && item.writeScope?.some((entry) => entry.trim().length > 0)) {
 			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
 		}
-		const brief = item.title || item.parentTaskId || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
+		const reviewOf = item.reviewOf?.trim() || undefined;
+		const brief = item.title || item.parentTaskId || reviewOf || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
 			? {
 				...(item.title !== undefined ? { title: item.title } : {}),
 				...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
+				...(reviewOf ? { reviewOf } : {}),
 				files: item.files,
 				...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
 				context: item.context,
@@ -4391,21 +4487,26 @@ export class DeliveryController {
 				...(item.readOnly ? { readOnly: true } : {}),
 			}
 			: undefined;
-		const goal = item.goal ?? item.task;
+		const goal = item.goal ?? item.task ?? "";
 		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
 		const warn = result.warnings?.length ? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask
 			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 			: "";
+		const createdText = result.reviewOf
+			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, readOnly, auto-closes on deliver and records verdict onto ${result.reviewOf}).${warn}${loopHint}`
+			: `Created a task for ${target.codename} (task ${result.taskId}); call finish_task to settle it once they submit for acceptance.${warn}${loopHint}`;
 		return {
 			ok: true,
-			text: `Created a task for ${target.codename} (task ${result.taskId}); call finish_task to settle it once they submit for acceptance.${warn}${loopHint}`,
+			text: createdText,
 			details: {
 				taskId: result.taskId,
 				target: result.target,
 				codename: target.codename,
 				reportPath: result.reportPath,
+				...(result.reviewOf ? { reviewOf: result.reviewOf } : {}),
+				...(result.reviewOfVersion !== undefined ? { reviewOfVersion: result.reviewOfVersion } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
 			},
 		};

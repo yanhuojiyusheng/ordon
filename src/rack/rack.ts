@@ -462,7 +462,7 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 				(reply.ok &&
 					(request.kind === "talk" ||
 						request.kind === "rework_task" ||
-						(request.kind === "delegate" && Boolean(request.task)))) ||
+						(request.kind === "delegate" && Boolean(request.task || request.reviewOf || request.tasks?.length)))) ||
 				reply.details?.status === "pending"
 			) {
 				entry.awaitingReply = true;

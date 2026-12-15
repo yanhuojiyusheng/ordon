@@ -361,6 +361,7 @@ export interface DelegateTaskItem {
 	task: string;
 	title?: string;
 	parentTaskId?: string;
+	reviewOf?: string;
 	goal?: string;
 	files?: string[];
 	writeScope?: string[];
@@ -459,6 +460,7 @@ export type RackEvent =
 			task: string;
 			title?: string;
 			parentTaskId?: string;
+			reviewOf?: string;
 			goal?: string;
 			files?: string[];
 			writeScope?: string[];

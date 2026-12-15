@@ -36,6 +36,7 @@ export interface TaskHistoryRecord {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
+	reviewOf?: string;
 	text: string;
 	outcome: TaskHistoryOutcome;
 	createdAt: number;
@@ -65,6 +66,7 @@ export interface InFlightTaskRecord {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
+	reviewOf?: string;
 	text: string;
 	createdAt: number;
 	startedAt?: number;
@@ -198,6 +200,7 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(normalizeTaskTitle(raw.title) ? { title: normalizeTaskTitle(raw.title) } : {}),
 			...(typeof raw.parentTaskId === "string" && raw.parentTaskId.trim() ? { parentTaskId: raw.parentTaskId.trim() } : {}),
 			...(typeof raw.rootTaskId === "string" && raw.rootTaskId.trim() ? { rootTaskId: raw.rootTaskId.trim() } : {}),
+			...(typeof raw.reviewOf === "string" && raw.reviewOf.trim() ? { reviewOf: raw.reviewOf.trim() } : {}),
 			text: typeof raw.text === "string" ? raw.text : "",
 			outcome: raw.outcome,
 			createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : raw.finishedAt,
@@ -295,6 +298,7 @@ export function appendTaskHistory(
 	const normTitle = normalizeTaskTitle(record.title ? redactCommandSecrets(record.title) : undefined);
 	const parentTaskId = record.parentTaskId?.trim() || undefined;
 	const rootTaskId = record.rootTaskId?.trim() || undefined;
+	const reviewOf = record.reviewOf?.trim() || undefined;
 	const rawNormPlan = normalizeStoredPlan(record.plan);
 	const normPlan: TaskPlanSnapshot | undefined = rawNormPlan
 		? {
@@ -329,6 +333,7 @@ export function appendTaskHistory(
 		...(normTitle ? { title: normTitle } : {}),
 		...(parentTaskId ? { parentTaskId } : {}),
 		...(rootTaskId ? { rootTaskId } : {}),
+		...(reviewOf ? { reviewOf } : {}),
 		text: clipHistory(redactCommandSecrets(record.text), MAX_TASK_TEXT),
 		outcome: record.outcome,
 		createdAt: record.createdAt,

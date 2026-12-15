@@ -17,13 +17,20 @@ const taskItemSchema = Type.Object({
 			description: "[optional] Short task title ≤20 chars (for the task tree, wait tree, stats, and letting subordinates see the parent task; derived from goal when omitted)",
 		}),
 	),
-	goal: Type.String({
-		minLength: 1,
-		description: "[required] Write only the goal, incremental change points, or check points for this task (no background, boundaries, test commands, or long code implementations)",
-	}),
+	goal: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "[required unless reviewOf is set] Write only the goal, incremental change points, or check points for this task (optional when reviewOf is set: defaults to reviewing that task's latest submission)",
+		}),
+	),
 	parentTaskId: Type.Optional(
 		Type.String({
 			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
+		}),
+	),
+	reviewOf: Type.Optional(
+		Type.String({
+			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
@@ -72,12 +79,17 @@ const parameters = Type.Object({
 	goal: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "[single mode] Write only the goal, incremental change points, or check points for this task (no background, boundaries, test commands, or long code implementations; omit when passing tasks)",
+			description: "[single mode] Write only the goal, incremental change points, or check points for this task (optional when reviewOf is set; omit when passing tasks)",
 		}),
 	),
 	parentTaskId: Type.Optional(
 		Type.String({
 			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
+		}),
+	),
+	reviewOf: Type.Optional(
+		Type.String({
+			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
@@ -121,8 +133,9 @@ const parameters = Type.Object({
 interface BossTaskItemInput {
 	target: string;
 	title?: string;
-	goal: string;
+	goal?: string;
 	parentTaskId?: string;
+	reviewOf?: string;
 	files?: string[];
 	writeScope?: string[];
 	context?: string;
@@ -168,6 +181,7 @@ async function dispatchOneBossTask(
 }> {
 	const rawTarget = String(item.target ?? "").trim();
 	const rawGoal = String(item.goal ?? "");
+	const rawReviewOf = item.reviewOf?.trim() || undefined;
 	if (!rawTarget) {
 		return {
 			outcome: {
@@ -179,14 +193,14 @@ async function dispatchOneBossTask(
 			},
 		};
 	}
-	if (!rawGoal.trim()) {
+	if (!rawGoal.trim() && !rawReviewOf) {
 		return {
 			outcome: {
 				index,
 				target: rawTarget,
 				ok: false,
 				status: "error",
-				message: "create_task requires a non-empty goal.",
+				message: "create_task requires a non-empty goal (or set reviewOf to review a pending_review task).",
 			},
 		};
 	}
@@ -224,6 +238,7 @@ async function dispatchOneBossTask(
 		const result = await runtime.createTask(rawTarget, rawGoal, undefined, undefined, {
 			title: item.title,
 			parentTaskId: item.parentTaskId,
+			...(rawReviewOf ? { reviewOf: rawReviewOf } : {}),
 			files: item.files,
 			writeScope: item.writeScope,
 			context: item.context,
@@ -239,7 +254,9 @@ async function dispatchOneBossTask(
 		const textMsg =
 			result.target === "boss"
 				? `Created root task taskId=${result.taskId} (when it takes ≥3 steps you may call plan to track steps; call finish_task to close it once all sub-tasks and deliveries are done).`
-				: `Created a task for ${codename}, taskId=${result.taskId} (synced to their [TASKS] block; the report will be written to ${result.reportPath}). After they submit for review, verify it and call finish_task to close.${warnBlock}`;
+				: result.reviewOf
+					? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; readOnly, auto-closes on deliver and records verdict onto ${result.reviewOf}).${warnBlock}`
+					: `Created a task for ${codename}, taskId=${result.taskId} (synced to their [TASKS] block; the report will be written to ${result.reportPath}). After they submit for review, verify it and call finish_task to close.${warnBlock}`;
 		return {
 			outcome: {
 				index,
@@ -286,6 +303,7 @@ export function createCreateTaskTool(
 				params.goal !== undefined ||
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
+				params.reviewOf !== undefined ||
 				params.files !== undefined ||
 				params.writeScope !== undefined ||
 				params.context !== undefined ||
@@ -349,9 +367,9 @@ export function createCreateTaskTool(
 				};
 			}
 
-			if (!params.target?.trim() || !params.goal?.trim()) {
+			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim())) {
 				return {
-					content: [{ type: "text", text: "create_task requires target and goal (or pass a non-empty tasks array for batch dispatch)." }],
+					content: [{ type: "text", text: "create_task requires target and goal (or reviewOf, or a non-empty tasks array for batch dispatch)." }],
 					details: { ok: false, status: "error" },
 					isError: true,
 				};
@@ -363,6 +381,7 @@ export function createCreateTaskTool(
 					title: params.title,
 					goal: params.goal,
 					parentTaskId: params.parentTaskId,
+					reviewOf: params.reviewOf,
 					files: params.files,
 					writeScope: params.writeScope,
 					context: params.context,
