@@ -2940,6 +2940,73 @@ export class TaskController {
 
 		let mergeReceiptNote = "";
 		let mergedWorktreeBranch: string | undefined;
+		let mergeApplied = false;
+		if (options.merge && outcome === "done" && target !== "boss") {
+			// Pre-merge gates: everything cheap and non-worktree-dependent must refuse BEFORE the worktree merge lands,
+			// because a merge cannot be rolled back afterwards (a post-merge refusal would leave the worktree merged yet the task open).
+			if (this.host.closing) {
+				return {
+					ok: false,
+					message: `Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
+				};
+			}
+			const preMergeUnreportedConcurrent = Boolean(
+				record?.reportedDone !== true &&
+					pendingJob &&
+					!pendingJob.cancellation.signal.aborted &&
+					!pendingJob.settledByFinish &&
+					this.host.concurrentTasks.has(cleanId),
+			);
+			if (preMergeUnreportedConcurrent) {
+				return {
+					ok: false,
+					message: `Cannot mark task ${cleanId} done: ${codename} is still running it in the shared turn and has not reported done yet. Wait for the report (then settle it), or stop it with outcome: "cancelled".`,
+				};
+			}
+			// Ledger preflight: the authoritative stage-1 probe still runs inside the abort path, but a stale actor generation,
+			// a vanished row or an unwritable ledger must block before merging rather than after.
+			let preflightRefusal: { message: string; messageZh?: string } | undefined;
+			try {
+				const probe = this.mutateAssignedTasks(
+					(tasks) => {
+						const probeGeneration = verifyActorGeneration(this.host.reload(), actor, options.actorGeneration);
+						if (!probeGeneration.ok) {
+							preflightRefusal = {
+								message: `Settlement refused: ${probeGeneration.reason ?? "finish_task refused"}`,
+								...(probeGeneration.reasonZh ? { messageZh: `结单被拒：${probeGeneration.reasonZh}` } : {}),
+							};
+							throw new Error(preflightRefusal.message);
+						}
+						return tasks.has(cleanId);
+					},
+					{ strict: true },
+				);
+				if (preflightRefusal) return { ok: false, ...preflightRefusal };
+				if (!probe.applied || probe.value !== true) {
+					this.host.reload();
+					return {
+						ok: false,
+						message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
+					};
+				}
+			} catch (error) {
+				if (preflightRefusal) return { ok: false, ...preflightRefusal };
+				return {
+					ok: false,
+					message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,
+				};
+			}
+		}
+		// Any failure after a successful merge (closing, stage-1 ledger probe, stage-2 recheck/conflict, ledger write error) must
+		// tell the caller the merge already landed and was NOT rolled back, plus how to retry. Git state is never reverted.
+		const withMergeAppliedNote = (message: string): string =>
+			mergeApplied
+				? `${message}\n[merge already applied] The worktree merge succeeded before this settlement failed and was NOT rolled back; the changes are already in the target branch. Fix the cause above, then retry finish_task({ taskId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
+				: message;
+		const withMergeAppliedNoteZh = (messageZh: string | undefined): string | undefined =>
+			mergeApplied && messageZh
+				? `${messageZh}\n[合入已生效] 工作树合并已成功且未回滚，改动已在目标分支上；排除上述原因后用 finish_task({ taskId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。`
+				: messageZh;
 		if (options.merge && outcome === "done" && target !== "boss") {
 			const liveWt = this.host.worktreeOf(cleanId);
 			if (liveWt) {
@@ -2972,6 +3039,7 @@ export class TaskController {
 					}
 					mergedWorktreeBranch = liveWt.branch;
 					mergeReceiptNote = merged.message;
+					mergeApplied = true;
 				} else {
 					const liveTeam = this.host.reload();
 					const sender = liveTeam.members[actor];
@@ -3019,14 +3087,18 @@ export class TaskController {
 					}
 					mergedWorktreeBranch = liveWt.branch;
 					mergeReceiptNote = merged.message;
+					mergeApplied = true;
 				}
 			}
 		}
 
 		// Hard gate for `outcome === "done"`: never close a task whose isolated worktree still holds unmerged changes
 		// (e.g. when a same-turn `worktree(merge)` failed due to a conflict or lock contention).
+		// This is the necessary worktree-coupled exception that stays after the merge: a successful merge is precisely what
+		// settles the worktree, so its validity can only be judged post-merge; every pre-merge worktree refusal (scratch,
+		// department main branch, manager authority, base branch) already returned before the merge call above.
 		const preWorktreeBlock = checkUnsettledWorktree(target);
-		if (preWorktreeBlock) return { ok: false, message: preWorktreeBlock };
+		if (preWorktreeBlock) return { ok: false, message: withMergeAppliedNote(preWorktreeBlock) };
 
 		// Stage 1 snapshot: the in-lock recheck in phase 2 must confirm "this row is still the row that existed when finish started".
 		// During the 5s abort window another foreground may have `rework_task`-reactivated it (state/run/rework body changed) or received a new report;
@@ -3071,7 +3143,7 @@ export class TaskController {
 		if (outcome === "done" && unreportedConcurrent) {
 			return {
 				ok: false,
-				message: `Cannot mark task ${cleanId} done: ${codename} is still running it in the shared turn and has not reported done yet. Wait for the report (then settle it), or stop it with outcome: "cancelled".`,
+				message: withMergeAppliedNote(`Cannot mark task ${cleanId} done: ${codename} is still running it in the shared turn and has not reported done yet. Wait for the report (then settle it), or stop it with outcome: "cancelled".`),
 			};
 		}
 		const needsAbort = Boolean(
@@ -3107,17 +3179,23 @@ export class TaskController {
 				);
 				stillPresent = probe.applied && probe.value === true;
 			} catch (error) {
-				if (generationRefusal) return { ok: false, ...generationRefusal };
+				if (generationRefusal) {
+					return {
+						ok: false,
+						message: withMergeAppliedNote(generationRefusal.message),
+						...(generationRefusal.messageZh ? { messageZh: withMergeAppliedNoteZh(generationRefusal.messageZh)! } : {}),
+					};
+				}
 				return {
 					ok: false,
-					message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,
+					message: withMergeAppliedNote(`Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`),
 				};
 			}
 			if (!stillPresent) {
 				this.host.reload();
 				return {
 					ok: false,
-					message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
+					message: withMergeAppliedNote(`Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`),
 				};
 			}
 			// The abort is waited on (up to 5 seconds) even for an early `done` close: the aborted turn settles its own usage bucket after the abort lands,
@@ -3166,7 +3244,7 @@ export class TaskController {
 			rollbackPhase1Abort();
 			return {
 				ok: false,
-				message: `Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`,
+				message: withMergeAppliedNote(`Settlement skipped: steward is shutting down, so the task ledger was not written (disk untouched; report/history not persisted either); the task still exists after restart — settle it again then.`),
 			};
 		}
 		try {
@@ -3359,12 +3437,12 @@ export class TaskController {
 			rollbackPhase1Abort();
 			return {
 				ok: false,
-				message: `Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`,
+				message: withMergeAppliedNote(`Settlement failed: could not write the task ledger (${(error as Error).message}); retry later.`),
 			};
 		}
 		if (rejectedReason !== undefined) {
 			rollbackPhase1Abort();
-			return { ok: false, message: rejectedReason };
+			return { ok: false, message: withMergeAppliedNote(rejectedReason) };
 		}
 		if (!removedRecord) {
 			// The row was not deleted inside the lock: this ticket was already finished/cancelled by another foreground (or is no longer in the on-disk ledger). No side effect
@@ -3373,7 +3451,7 @@ export class TaskController {
 			this.host.reload();
 			return {
 				ok: false,
-				message: `Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`,
+				message: withMergeAppliedNote(`Settlement failed: task ${cleanId} was already settled or cancelled by another front-end (the row is gone from the ledger); no report, history or metrics were written — refresh and verify.`),
 			};
 		}
 

@@ -315,3 +315,101 @@ it("finish_task({ merge: true }): manager merges subordinate worktree into depar
 	const badMgrOpts = await rt.finishTask("m1", "t-nonexistent", { outcome: "done", merge: true, strategy: "squash" });
 	expect(badMgrOpts.ok).toBe(false);
 });
+
+it("finish_task({ merge: true }): refuses an unreported shared-turn ticket before merging (no merge side effect on refusal)", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-pre-gate", bossPayloads);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		writeFileSync(join(wtDir, "pre-gate.ts"), "export const preGate = true;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const t = await rt.createTask("w1", "Pre-gate change", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	expect(rt.worktreeOf(t.taskId), "isolated worktree exists").toBeTruthy();
+
+	// Simulate an unreported concurrent ticket riding in a shared turn: the finish must be refused BEFORE any merge,
+	// leaving root untouched and the worktree in place (previously it merged first and rejected afterwards).
+	const pendingEntry = { taskId: t.taskId, target: "w1", assigner: "boss", text: "Pre-gate change", cancellation: new AbortController() };
+	const internals = rt as unknown as { pending: Map<string, unknown>; concurrentTasks: Set<string> };
+	internals.pending.set(t.taskId, pendingEntry);
+	internals.concurrentTasks.add(t.taskId);
+	const res = await rt.finishTask("boss", t.taskId, { outcome: "done", merge: true });
+	expect(res.ok).toBe(false);
+	expect(res.message).toContain("still running it in the shared turn");
+	expect(res.message).not.toContain("[merge already applied]");
+	expect(existsSync(join(dir, "pre-gate.ts")), "the refused finish must not have merged into master").toBe(false);
+	expect(rt.worktreeOf(t.taskId), "the refused finish must keep the worktree intact").toBeTruthy();
+	expect(rt.assignedTasks.has(t.taskId), "the refused finish must keep the task open").toBe(true);
+
+	internals.pending.delete(t.taskId);
+	internals.concurrentTasks.delete(t.taskId);
+	const cancelled = await rt.finishTask("boss", t.taskId, { outcome: "cancelled" });
+	expect(cancelled.ok, cancelled.message).toBe(true);
+});
+
+it("finish_task({ merge: true }): post-merge settlement failure reports the merge as already applied, never rolls Git back, and retry closes", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-post-fail", bossPayloads);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		writeFileSync(join(wtDir, "post-fail.ts"), "export const postFail = true;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const t = await rt.createTask("w1", "Post-fail change", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-w1-post-fail",
+		generation: 1,
+		taskId: t.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(del.ok, del.text).toBe(true);
+
+	// Fail the stage-2 ledger transaction (the 1st call is the pre-merge ledger preflight, the 2nd is the close write).
+	const taskController = (rt as unknown as { tasks: { mutateAssignedTasks: (...args: unknown[]) => unknown } }).tasks;
+	const originalMethod = taskController.mutateAssignedTasks;
+	let mutateCalls = 0;
+	taskController.mutateAssignedTasks = (...args: unknown[]) => {
+		mutateCalls += 1;
+		if (mutateCalls === 2) throw new Error("simulated ledger write failure");
+		return originalMethod.apply(taskController, args);
+	};
+
+	const failed = await rt.finishTask("boss", t.taskId, { outcome: "done", merge: true });
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("simulated ledger write failure");
+	expect(failed.message, "must disclose that the merge already landed and was not rolled back").toContain("[merge already applied]");
+	expect(failed.message).toContain(`finish_task({ taskId: "${t.taskId}", outcome: "done" })`);
+	// Git was not rolled back: the merged file is on master and the task row is still open.
+	expect(readFileSync(join(dir, "post-fail.ts"), "utf8")).toBe("export const postFail = true;\n");
+	expect(rt.assignedTasks.has(t.taskId), "settlement failure keeps the task open for retry").toBe(true);
+	expect(rt.worktreeOf(t.taskId), "the merged worktree is already settled").toBeUndefined();
+
+	taskController.mutateAssignedTasks = originalMethod;
+	const retried = await rt.finishTask("boss", t.taskId, { outcome: "done" });
+	expect(retried.ok, retried.message).toBe(true);
+	expect(rt.assignedTasks.has(t.taskId)).toBe(false);
+	// No second merge commit: retry only closed the already-settled ticket.
+	const mergeCommits = gitIn(dir, "log", "--format=%s")
+		.split("\n")
+		.filter((subject) => subject.includes(t.taskId));
+	expect(mergeCommits.length, `expected exactly one merge commit, got ${JSON.stringify(mergeCommits)}`).toBe(1);
+});
