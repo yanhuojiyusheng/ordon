@@ -76,6 +76,18 @@ it("bilingual cards: create_task / plan(boss) / member plan", () => {
 		"已建任务",
 	);
 	bothLangs(
+		stubbed(createCreateTaskTool(getRuntime)),
+		textResult({ status: "batch", total: 2, succeeded: 2, failed: 0, taskIds: ["t-1", "t-2"], targets: ["Bai", "Yan"], results: [] }),
+		"Created 2 task(s)",
+		"已批量建任务 2 项",
+	);
+	bothLangs(
+		stubbed(createCreateTaskTool(getRuntime)),
+		textResult({ status: "batch", total: 2, succeeded: 1, failed: 1, taskIds: ["t-1"], targets: ["Bai"], results: [] }),
+		"Batch create_task: 1 succeeded / 1 failed",
+		"批量建任务：成功 1 / 失败 1",
+	);
+	bothLangs(
 		stubbed(createPlanTool(getRuntime)),
 		textResult({ status: "updated", taskId: "t-1", steps: [] }),
 		"Plan cleared (t-1)",

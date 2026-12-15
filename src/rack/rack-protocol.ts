@@ -292,6 +292,35 @@ export interface RackReply {
 	error?: string;
 }
 
+/** One task contract inside a batched manager `create_task` (`delegate`) RPC payload. */
+export interface DelegateTaskItem {
+	target: string;
+	task: string;
+	title?: string;
+	parentTaskId?: string;
+	goal?: string;
+	files?: string[];
+	context?: string;
+	boundaries?: string[] | string;
+	verify?: string;
+	isolate?: boolean;
+	readOnly?: boolean;
+}
+
+/** One target entry inside a batched manager `worktree({ action: "merge", items })` RPC payload. */
+export interface WorktreeMergeItem {
+	taskId: string;
+	keepWorktree?: boolean;
+	commit?: string;
+}
+
+/** One target entry inside a batched manager `finish_task({ items })` RPC payload. */
+export interface MemberFinishTaskItem {
+	taskId: string;
+	summary?: string;
+	merge?: boolean;
+}
+
 /** Events the rack pushes proactively, already trimmed to the shape the foreground needs. */
 export type RackEvent =
 	| { kind: "text_delta"; text: string; generation?: number }
@@ -344,7 +373,7 @@ export type RackEvent =
 	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
 	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
 	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report); `merge: true` merges and cleans the task's isolated worktree first. */
-	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean }
+	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; items?: MemberFinishTaskItem[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean }
 	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
 	| {
 			kind: "delegate";
@@ -362,6 +391,8 @@ export type RackEvent =
 			verify?: string;
 			isolate?: boolean;
 			readOnly?: boolean;
+			/** Batch task dispatch entries (mutually exclusive with single target/task, hire, and fire). */
+			tasks?: DelegateTaskItem[];
 			hire?: Array<{
 				name: string;
 				codename?: string;
@@ -383,6 +414,10 @@ export type RackEvent =
 			generation: number;
 			action: "list" | "show" | "init" | "create" | "merge" | "sync" | "drop" | "prune";
 			taskId?: string;
+			taskIds?: string[];
+			detail?: "summary" | "full";
+			items?: WorktreeMergeItem[];
+			finish?: boolean;
 			tag?: string;
 			from?: string;
 			keepWorktree?: boolean;

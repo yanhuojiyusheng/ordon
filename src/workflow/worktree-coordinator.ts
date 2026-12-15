@@ -1230,7 +1230,10 @@ export class WorktreeCoordinator {
 		return undefined;
 	}
 
-	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string } {
+	inspectWorktree(
+		taskId: string,
+		options?: { detail?: "summary" | "full" },
+	): { ok: boolean; message: string; messageZh?: string; diff?: string } {
 		const record = this.worktreeOf(taskId);
 		if (!record) {
 			return {
@@ -1247,7 +1250,8 @@ export class WorktreeCoordinator {
 				),
 			};
 		}
-		const stat = mergeStat(record.path, reviewBaseOf(record));
+		const includeDiff = options?.detail !== "summary";
+		const stat = mergeStat(record.path, reviewBaseOf(record), { includeDiff });
 		const liveBranch = currentBranch(record.path);
 		const branchLabel =
 			liveBranch && record.branch && liveBranch !== record.branch
@@ -1265,7 +1269,7 @@ export class WorktreeCoordinator {
 				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${stat.summary}`,
 				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${stat.summaryZh}`,
 			),
-			diff: stat.diff,
+			...(includeDiff ? { diff: stat.diff } : {}),
 		};
 	}
 

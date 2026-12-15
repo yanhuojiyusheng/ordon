@@ -40,7 +40,7 @@ export type LoggedEvent = {
 	members?: string[];
 	manager?: string;
 	status?: string;
-	tasks?: string[];
+	tasks?: ReadonlyArray<string | { target: string; task: string }>;
 	escalate?: boolean;
 	severity?: string;
 	text?: string;

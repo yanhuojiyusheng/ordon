@@ -1,6 +1,21 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { MemberFinishTaskItem } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+
+const finishItemSchema = Type.Object({
+	taskId: Type.String({ minLength: 1, description: "Task id to finish" }),
+	summary: Type.Optional(
+		Type.String({
+			description: "Optional per-item summary override (mainly for cancellation reason)",
+		}),
+	),
+	merge: Type.Optional(
+		Type.Boolean({
+			description: "Optional per-item merge override (inherits top-level merge when omitted; only with outcome=\"done\")",
+		}),
+	),
+});
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -9,6 +24,12 @@ const parameters = Type.Object({
 	taskIds: Type.Optional(
 		Type.Array(Type.String(), {
 			description: "List of task numbers to finish as a batch (clears several pending-review tasks you assigned or took over in one call; internally child tasks run before their parents)",
+		}),
+	),
+	items: Type.Optional(
+		Type.Array(finishItemSchema, {
+			minItems: 1,
+			description: "Batch finish items with per-item summary / merge overrides (mutually exclusive with taskId and taskIds; child tasks run before parents automatically)",
 		}),
 	),
 	outcome: Type.Optional(
@@ -40,10 +61,51 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Accept and formally finish one or more tasks you assigned or took over (pass taskId for one, or taskIds to finish several at once; pass merge: true with outcome=\"done\" to atomically merge each subordinate task's isolated worktree into your department main branch, clean it up, and close in one call). Finishing writes the report to disk, deletes the task from the recipient's [TASKS] status block and re-anchors the latest status block.",
-		promptSnippet: "Accept and finish, or cancel, one or several tasks you assigned or took over (pass merge=true to merge isolated worktrees and close in one call).",
+			"Accept and formally finish one or more tasks you assigned or took over (pass taskId for one, taskIds for a flat batch, or items for per-item summary/merge overrides; pass merge: true with outcome=\"done\" to atomically merge each subordinate task's isolated worktree into your department main branch, clean it up, and close in one call). Finishing writes the report to disk, deletes the task from the recipient's [TASKS] status block and re-anchors the latest status block.",
+		promptSnippet: "Accept and finish, or cancel, one or several tasks (taskIds or items; pass merge=true to merge isolated worktrees and close in one call).",
 		parameters,
 		async execute(_id, params) {
+			if (params.items !== undefined && (params.taskId !== undefined || params.taskIds !== undefined)) {
+				return refused("finish_task cannot combine items with taskId or taskIds; pick one.");
+			}
+			const requestId = nextRequestId("finish_task");
+			const outcome = params.outcome === "cancelled" ? "cancelled" : "done";
+			if (params.items !== undefined) {
+				if (params.items.length === 0) return refused("finish_task items must be a non-empty array.");
+				const seen = new Set<string>();
+				const items: MemberFinishTaskItem[] = [];
+				for (const item of params.items) {
+					const clean = String(item.taskId ?? "").trim();
+					if (!clean) return refused("Every finish_task item requires a non-empty taskId.");
+					if (seen.has(clean)) return refused(`Refused: duplicate taskId "${clean}" in finish_task items.`);
+					seen.add(clean);
+					items.push({
+						taskId: clean,
+						...(item.summary?.trim() ? { summary: item.summary.trim() } : {}),
+						...(item.merge !== undefined ? { merge: item.merge } : {}),
+					});
+				}
+				const label = items.map((i) => i.taskId).join(", ");
+				return dispatchMemberRequest(
+					{
+						kind: "finish_task",
+						requestId,
+						generation,
+						items,
+						outcome,
+						...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
+						...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
+						...(params.merge ? { merge: true } : {}),
+					},
+					emit,
+					callHost,
+					{
+						disconnectedText: "The front-end did not pick up this finish_task (connection closed); try again when it is back.",
+						submittedText: `Submitted to the front-end (request ${requestId}): close task(s) ${label} (${outcome}). The result will be sent back to your session.`,
+						submittedDetails: { target: label },
+					},
+				);
+			}
 			const ids: string[] = [];
 			const seen = new Set<string>();
 			for (const raw of [...(params.taskId ? [params.taskId] : []), ...(params.taskIds ?? [])]) {
@@ -52,9 +114,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 				seen.add(clean);
 				ids.push(clean);
 			}
-			if (ids.length === 0) return refused("finish_task requires taskId or a non-empty taskIds list");
-			const requestId = nextRequestId("finish_task");
-			const outcome = params.outcome === "cancelled" ? "cancelled" : "done";
+			if (ids.length === 0) return refused("finish_task requires taskId, taskIds, or a non-empty items list");
 			const label = ids.join(", ");
 			return dispatchMemberRequest(
 				{

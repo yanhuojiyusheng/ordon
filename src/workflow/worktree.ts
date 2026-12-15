@@ -3733,7 +3733,12 @@ export function formatDeliverWorktreeDiff(
 }
 
 /** Preview committed, staged, unstaged and untracked content separately (English summary for the model, `summaryZh` keeps the pre-migration Chinese original). */
-export function mergeStat(dir: string, base?: string): { summary: string; summaryZh: string; diff: string } {
+export function mergeStat(
+	dir: string,
+	base?: string,
+	options?: { includeDiff?: boolean },
+): { summary: string; summaryZh: string; diff: string } {
+	const includeDiff = options?.includeDiff !== false;
 	const summaries: string[] = [];
 	const summariesZh: string[] = [];
 	const patches: string[] = [];
@@ -3747,8 +3752,10 @@ export function mergeStat(dir: string, base?: string): { summary: string; summar
 			summaries.push(`${title.en}:\n${stat.stdout}`);
 			summariesZh.push(`${title.zh}：\n${stat.stdout}`);
 		}
-		const patch = git(dir, ["diff", "--no-ext-diff", "--no-textconv", ...args, "--", ...PROJECT_PATHS]);
-		if (patch.stdout) patches.push(`${title.en}:\n${clipPreview(patch.stdout)}`);
+		if (includeDiff) {
+			const patch = git(dir, ["diff", "--no-ext-diff", "--no-textconv", ...args, "--", ...PROJECT_PATHS]);
+			if (patch.stdout) patches.push(`${title.en}:\n${clipPreview(patch.stdout)}`);
+		}
 	};
 	if (base) compare({ en: "committed", zh: "已提交" }, [base, "HEAD"]);
 	else {
@@ -3766,20 +3773,22 @@ export function mergeStat(dir: string, base?: string): { summary: string; summar
 	if (untracked.length) {
 		summaries.push(`untracked:\n${untracked.join("\n")}`);
 		summariesZh.push(`未跟踪：\n${untracked.join("\n")}`);
-		patches.push("untracked:");
-		let remaining = PREVIEW_LIMIT;
-		for (const name of untracked) {
-			const patch = git(dir, ["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", name]);
-			const text = patch.stdout || `${name} (no text patch to show)`;
-			patches.push(clipPreview(text));
-			remaining -= text.length;
-			if (remaining <= 0) break;
+		if (includeDiff) {
+			patches.push("untracked:");
+			let remaining = PREVIEW_LIMIT;
+			for (const name of untracked) {
+				const patch = git(dir, ["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", name]);
+				const text = patch.stdout || `${name} (no text patch to show)`;
+				patches.push(clipPreview(text));
+				remaining -= text.length;
+				if (remaining <= 0) break;
+			}
 		}
 	}
 	return {
 		summary: `changes:\n${clipPreview(summaries.join("\n") || "(no changes)")}`,
 		summaryZh: `改动：\n${clipPreview(summariesZh.join("\n") || "(没有改动)", "zh")}`,
-		diff: clipPreview(patches.join("\n")),
+		diff: includeDiff ? clipPreview(patches.join("\n")) : "",
 	};
 }
 

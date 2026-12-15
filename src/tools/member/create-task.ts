@@ -1,8 +1,9 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
+import type { DelegateTaskItem } from "../../rack/rack-protocol.ts";
+import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
-const parameters = Type.Object({
+const taskItemSchema = Type.Object({
 	target: Type.String({ description: "Required: recipient (name or codename) — only your direct subordinates in this department (including managers of direct sub-departments) or peer members (direct reports of the same parent and sibling managers)" }),
 	title: Type.Optional(
 		Type.String({
@@ -40,16 +41,120 @@ const parameters = Type.Object({
 	),
 });
 
+const parameters = Type.Object({
+	target: Type.Optional(
+		Type.String({ description: "[single mode] Recipient (name or codename) — only your direct subordinates in this department (including managers of direct sub-departments) or peer members (direct reports of the same parent and sibling managers); omit when passing tasks" }),
+	),
+	title: Type.Optional(
+		Type.String({
+			description: "Optional: short task title of ≤20 characters (for the task tree, wait tree, stats and superior views of subordinate tasks; when omitted it is distilled from goal automatically)",
+		}),
+	),
+	goal: Type.Optional(
+		Type.String({
+			minLength: 1,
+			description: "[single mode] Only the goal, incremental change points or checks for this round (no background, boundaries, test commands or large chunks of concrete code; omit when passing tasks)",
+		}),
+	),
+	parentTaskId: Type.Optional(
+		Type.String({
+			description: "Optional: parent task taskId. When omitted it is attached automatically only if you have exactly 1 active parent task (or exactly 1 queued when none is active); multiple candidates are refused, so specify it explicitly.",
+		}),
+	),
+	files: Type.Optional(Type.Array(Type.String(), { description: "[Optional: entry files, file:line or worktree paths]" })),
+	context: Type.Optional(
+		Type.String({
+			description: "Optional: only facts the recipient does not know yet (leave empty for anything already in [BOARD]/[FACTS] or in that member's conversation history)",
+		}),
+	),
+	boundaries: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Optional: forbidden areas and boundary conditions to hold (short item list); leave empty for simple tasks",
+		}),
+	),
+	verify: Type.Optional(Type.String({ description: "Optional: acceptance command or criterion; leave empty for pure lookups/summaries" })),
+	isolate: Type.Optional(
+		Type.Boolean({ description: "Optional: isolate parallel writes (true forces a dedicated git worktree for write tasks; mutually exclusive with readOnly: true)" }),
+	),
+	readOnly: Type.Optional(
+		Type.Boolean({
+			description: "Optional: read-only analysis task (true skips sub-department/parallel worktree isolation and the main write lock; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
+		}),
+	),
+	tasks: Type.Optional(
+		Type.Array(taskItemSchema, {
+			minItems: 1,
+			description: "[batch mode] Dispatch several tasks in one call (mutually exclusive with top-level target/goal). Items run sequentially so same-batch file-boundary overlaps are caught; a failing item does not block valid siblings.",
+		}),
+	),
+});
+
 export function createMemberCreateTaskTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
 	return defineTool<typeof parameters, MemberRequestDetails>({
 		name: "create_task",
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			"Create a task for your direct subordinates in this department (including managers of direct sub-departments) or peer members (direct reports of the same parent and sibling managers); a new taskId is written into the recipient's [TASKS]. Never assign to boss, nor across levels or branches to ordinary members of other departments.",
-		promptSnippet: "Assign a task contract to a direct subordinate or a peer member (same-parent direct reports and sibling managers) of this department.",
+			"Create one or several tasks (pass target+goal for one, or tasks: [...] for a batch) for your direct subordinates in this department (including managers of direct sub-departments, plus vacant sub-department staff while acting down) or peer members (direct reports of the same parent and sibling managers); new taskId(s) are written into recipients' [TASKS]. Never assign to boss, nor across branches to ordinary members of other departments.",
+		promptSnippet: "Assign one or several (tasks: [...]) task contracts to direct subordinates or peer members of this department.",
 		parameters,
 		async execute(_id, params) {
+			const hasSingleFields =
+				params.target !== undefined ||
+				params.goal !== undefined ||
+				params.title !== undefined ||
+				params.parentTaskId !== undefined ||
+				params.files !== undefined ||
+				params.context !== undefined ||
+				params.boundaries !== undefined ||
+				params.verify !== undefined ||
+				params.isolate !== undefined ||
+				params.readOnly !== undefined;
+
+			if (params.tasks !== undefined) {
+				if (hasSingleFields) {
+					return refused("create_task cannot combine tasks with top-level target/goal/task fields; put every field inside tasks[] or omit tasks for a single task.");
+				}
+				if (params.tasks.length === 0) {
+					return refused("create_task tasks must be a non-empty array.");
+				}
+				const items: DelegateTaskItem[] = params.tasks.map((item) => ({
+					target: item.target,
+					task: item.goal,
+					goal: item.goal,
+					...(item.title !== undefined ? { title: item.title } : {}),
+					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
+					...(item.files ? { files: item.files } : {}),
+					...(item.context ? { context: item.context } : {}),
+					...(item.boundaries ? { boundaries: item.boundaries } : {}),
+					...(item.verify ? { verify: item.verify } : {}),
+					...(item.isolate ? { isolate: true } : {}),
+					...(item.readOnly ? { readOnly: true } : {}),
+				}));
+				const requestId = nextRequestId("create_task");
+				const targetSummary = items.map((i) => i.target).join(", ");
+				return dispatchMemberRequest(
+					{
+						kind: "delegate",
+						requestId,
+						generation,
+						target: "",
+						task: "",
+						tasks: items,
+					},
+					emit,
+					callHost,
+					{
+						disconnectedText: "The front-end did not pick up this create_task batch (connection closed); try again when it is back.",
+						submittedText: `Submitted to the front-end (request ${requestId}): create ${items.length} task(s) (${targetSummary}). Results and taskIds will be sent back to your session.`,
+						submittedDetails: { target: targetSummary },
+					},
+				);
+			}
+
+			if (!params.target?.trim() || !params.goal?.trim()) {
+				return refused("create_task requires target and goal (or pass a non-empty tasks array for batch dispatch).");
+			}
 			const requestId = nextRequestId("create_task");
 			return dispatchMemberRequest(
 				{

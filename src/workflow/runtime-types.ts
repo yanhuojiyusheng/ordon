@@ -52,6 +52,14 @@ export type FinishTaskResult =
 	/** `messageZh` is the Chinese original of a refusal the human-facing card may show; the model side only ever reads `message`. */
 	| { ok: false; message: string; messageZh?: string };
 
+/** Per-item override inside a batched `finishTasks` call (inherits top-level defaults for omitted fields). */
+export interface FinishTaskItemOverride {
+	summary?: string;
+	merge?: boolean;
+	strategy?: WorktreeMergeStrategy;
+	message?: string;
+}
+
 export interface BatchFinishTaskItem {
 	taskId: string;
 	ok: boolean;
@@ -397,6 +405,7 @@ export interface RuntimeHost {
 			merge?: boolean;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
+			itemOverrides?: ReadonlyMap<string, FinishTaskItemOverride>;
 		},
 	): Promise<BatchFinishTaskResult>;
 	blockedFromEditing(): string | undefined;
@@ -449,7 +458,7 @@ export interface RuntimeHost {
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;
-	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string };
+	inspectWorktree(taskId: string, options?: { detail?: "summary" | "full" }): { ok: boolean; message: string; messageZh?: string; diff?: string };
 	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string };
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;

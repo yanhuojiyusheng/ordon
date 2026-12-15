@@ -67,6 +67,7 @@ import {
 	type BatchFinishTaskResult,
 	type FinishTaskResult,
 	type HireInput,
+	type FinishTaskItemOverride,
 	type HireResult,
 	type MemberIdentity,
 	type NoteEvent,
@@ -98,6 +99,7 @@ import { WorktreeCoordinator } from "./worktree-coordinator.js";
 export type {
 	AssignedTaskRecord,
 	BatchFinishTaskResult,
+	FinishTaskItemOverride,
 	FinishTaskResult,
 	HireInput,
 	HireResult,
@@ -561,7 +563,7 @@ export class StewardRuntime {
 			syncWorktree: (taskId, options) => rt.syncWorktree(taskId, options),
 			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
-			inspectWorktree: (taskId) => rt.inspectWorktree(taskId),
+			inspectWorktree: (taskId, options) => rt.inspectWorktree(taskId, options),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
 			pruneWorktrees: (options) => rt.pruneWorktrees(options),
 			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
@@ -2961,6 +2963,7 @@ export class StewardRuntime {
 			merge?: boolean;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
+			itemOverrides?: ReadonlyMap<string, FinishTaskItemOverride>;
 		} = {},
 	): Promise<BatchFinishTaskResult> {
 		return this.tasks.finishTasks(actor, taskIds, options);
@@ -3641,8 +3644,8 @@ export class StewardRuntime {
 		);
 	}
 
-	inspectWorktree(taskId: string): { ok: boolean; message: string; messageZh?: string; diff?: string } {
-		return this.worktrees.inspectWorktree(taskId);
+	inspectWorktree(taskId: string, options?: { detail?: "summary" | "full" }): { ok: boolean; message: string; messageZh?: string; diff?: string } {
+		return this.worktrees.inspectWorktree(taskId, options);
 	}
 
 	private defaultMergeCommitMessage(taskId: string, record: WorktreeRecord | undefined): string | undefined {

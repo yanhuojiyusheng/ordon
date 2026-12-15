@@ -33,6 +33,7 @@ import {
 	type AssignedTaskRecord,
 	type BatchFinishTaskItem,
 	type BatchFinishTaskResult,
+	type FinishTaskItemOverride,
 	type FinishTaskResult,
 	type QueuedTask,
 	type ReloadTask,
@@ -2263,6 +2264,7 @@ export class TaskController {
 			merge?: boolean;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
+			itemOverrides?: ReadonlyMap<string, FinishTaskItemOverride>;
 		} = {},
 	): Promise<BatchFinishTaskResult> {
 		const outcome: "done" | "cancelled" = options.outcome === "cancelled" ? "cancelled" : "done";
@@ -2289,6 +2291,7 @@ export class TaskController {
 		const ordered = this.orderBatchFinishIds(unique);
 		const results: BatchFinishTaskItem[] = [];
 		const alreadyCascadedBy = new Map<string, string>();
+		const conflictedMergeDirs = new Map<string, string>();
 		let succeeded = 0;
 		let failed = 0;
 		for (const id of ordered) {
@@ -2302,7 +2305,34 @@ export class TaskController {
 				});
 				continue;
 			}
-			const res = await this.finishTask(actor, id, options);
+			const override = options.itemOverrides?.get(id);
+			const itemMerge = override?.merge !== undefined ? override.merge : options.merge;
+			const itemStrategy = override?.strategy !== undefined ? override.strategy : options.strategy;
+			const itemMessage = override?.message !== undefined ? override.message : options.message;
+			const itemSummary = override?.summary !== undefined ? override.summary : options.summary;
+			const itemOptions = {
+				outcome,
+				...(itemSummary !== undefined ? { summary: itemSummary } : {}),
+				...(options.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+				...(options.cascade !== undefined ? { cascade: options.cascade } : {}),
+				...(itemMerge ? { merge: true } : {}),
+				...(itemStrategy !== undefined ? { strategy: itemStrategy } : {}),
+				...(itemMessage !== undefined ? { message: itemMessage } : {}),
+			};
+			const wtBefore = itemMerge === true ? this.host.worktreeOf(id) : undefined;
+			const targetDir = wtBefore ? (wtBefore.parentPath?.trim() || this.host.cwd) : undefined;
+			const conflictBlocker = targetDir ? conflictedMergeDirs.get(targetDir) : undefined;
+			if (conflictBlocker) {
+				failed += 1;
+				const label = targetDir === this.host.cwd ? "the root repository" : targetDir;
+				results.push({
+					taskId: id,
+					ok: false,
+					message: `Skipped merge + close: ${conflictBlocker} left a merge conflict in ${label}; resolve or abort that conflict first, then settle ${id}.`,
+				});
+				continue;
+			}
+			const res = await this.finishTask(actor, id, itemOptions);
 			if (res.ok) {
 				succeeded += 1;
 				for (const cid of res.cascadedTaskIds ?? []) alreadyCascadedBy.set(cid, res.taskId);
@@ -2315,6 +2345,9 @@ export class TaskController {
 					message: res.message,
 				});
 			} else {
+				if (targetDir && pendingGitState(targetDir)) {
+					conflictedMergeDirs.set(targetDir, id);
+				}
 				failed += 1;
 				results.push({
 					taskId: id,

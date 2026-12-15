@@ -3,8 +3,33 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import type { FinishTaskItemOverride } from "../../workflow/runtime-types.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+
+const finishItemSchema = Type.Object({
+	taskId: Type.String({ minLength: 1, description: "Real task id to close" }),
+	summary: Type.Optional(
+		Type.String({
+			description: "[optional] Per-item summary override (mainly for cancellation reason)",
+		}),
+	),
+	merge: Type.Optional(
+		Type.Boolean({
+			description: "[optional] Per-item merge override (inherits top-level merge when omitted; only with outcome=\"done\")",
+		}),
+	),
+	strategy: Type.Optional(
+		Type.Enum(["squash", "no-ff"], {
+			description: "[optional] Per-item merge strategy override (only with merge=true)",
+		}),
+	),
+	message: Type.Optional(
+		Type.String({
+			description: "[optional] Per-item custom commit message for the root main branch merge (only with merge=true)",
+		}),
+	),
+});
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -13,6 +38,12 @@ const parameters = Type.Object({
 	taskIds: Type.Optional(
 		Type.Array(Type.String(), {
 			description: "Task ids to close in a batch (close several sub-tasks pending acceptance at once, or together with the root task; internally sub-tasks always close before parent/root tasks)",
+		}),
+	),
+	items: Type.Optional(
+		Type.Array(finishItemSchema, {
+			minItems: 1,
+			description: "Batch close items with per-item commit message / strategy / summary / merge overrides (mutually exclusive with taskId and taskIds; supports mixing isolated write tasks with non-worktree review tasks or the root task, ordered child-before-parent automatically)",
 		}),
 	),
 	outcome: Type.Optional(
@@ -42,7 +73,7 @@ const parameters = Type.Object({
 	),
 	message: Type.Optional(
 		Type.String({
-			description: "[optional] Only with merge=true: custom commit message for the root main branch merge (defaults to the task title)",
+			description: "[optional] Only with merge=true: custom commit message for the root main branch merge (defaults to the task title; for per-item messages in a batch, use items[].message)",
 		}),
 	),
 });
@@ -75,21 +106,67 @@ export function createFinishTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Accept and formally close one or several real tasks (taskId for one, taskIds to close several at once; internally sub-tasks always close before parent/boss root tasks; pass merge: true with outcome=\"done\" to atomically merge each task's isolated worktree, clean it up, and close in one call; closing archives the related plan into the report and removes it from [TASKS]).",
-		promptSnippet: "Accept and close one or several direct sub-tasks (pass merge=true to merge isolated worktrees and close in one call; taskIds batches multiple).",
+			"Accept and formally close one or several real tasks (taskId for one, taskIds for a flat batch, or items for per-item commit message / strategy / summary / merge overrides; internally sub-tasks always close before parent/boss root tasks; pass merge: true with outcome=\"done\" to atomically merge each task's isolated worktree, clean it up, and close in one call; closing archives the related plan into the report and removes it from [TASKS]).",
+		promptSnippet: "Accept and close one or several direct sub-tasks (taskIds or per-item items; pass merge=true to merge isolated worktrees and close in one call).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
 			try {
-				const ids = collectFinishTaskIds(params.taskId, params.taskIds);
-				if (ids.length === 0) {
+				if (params.items !== undefined && (params.taskId !== undefined || params.taskIds !== undefined)) {
 					return {
-						content: [{ type: "text", text: "finish_task requires taskId or a non-empty taskIds list." }],
+						content: [{ type: "text", text: "finish_task cannot combine items with taskId or taskIds; pick one." }],
 						details: { ok: false, status: "error" },
 						isError: true,
 					};
 				}
+				let ids: string[];
+				let itemOverrides: Map<string, FinishTaskItemOverride> | undefined;
+				if (params.items !== undefined) {
+					if (params.items.length === 0) {
+						return {
+							content: [{ type: "text", text: "finish_task items must be a non-empty array." }],
+							details: { ok: false, status: "error" },
+							isError: true,
+						};
+					}
+					ids = [];
+					itemOverrides = new Map<string, FinishTaskItemOverride>();
+					for (const item of params.items) {
+						const clean = String(item.taskId ?? "").trim();
+						if (!clean) {
+							return {
+								content: [{ type: "text", text: "Every finish_task item requires a non-empty taskId." }],
+								details: { ok: false, status: "error" },
+								isError: true,
+							};
+						}
+						if (itemOverrides.has(clean)) {
+							return {
+								content: [{ type: "text", text: `Refused: duplicate taskId "${clean}" in finish_task items.` }],
+								details: { ok: false, status: "error" },
+								isError: true,
+							};
+						}
+						ids.push(clean);
+						itemOverrides.set(clean, {
+							...(item.summary !== undefined ? { summary: item.summary } : {}),
+							...(item.merge !== undefined ? { merge: item.merge } : {}),
+							...(item.strategy ? { strategy: item.strategy } : {}),
+							...(item.message?.trim() ? { message: item.message.trim() } : {}),
+						});
+					}
+				} else {
+					ids = collectFinishTaskIds(params.taskId, params.taskIds);
+					if (ids.length === 0) {
+						return {
+							content: [{ type: "text", text: "finish_task requires taskId, taskIds, or a non-empty items list." }],
+							details: { ok: false, status: "error" },
+							isError: true,
+						};
+					}
+				}
+
 				const outcome = params.outcome === "cancelled" ? "cancelled" : "done";
 				const mergeOpts = {
 					...(params.merge ? { merge: true } : {}),
@@ -97,11 +174,19 @@ export function createFinishTaskTool(
 					...(params.message?.trim() ? { message: params.message.trim() } : {}),
 				};
 				if (ids.length === 1) {
-					const result = await runtime.finishTask("boss", ids[0]!, {
+					const onlyId = ids[0]!;
+					const override = itemOverrides?.get(onlyId);
+					const singleMerge = override?.merge !== undefined ? override.merge : mergeOpts.merge;
+					const singleStrategy = override?.strategy ?? mergeOpts.strategy;
+					const singleMessage = override?.message ?? mergeOpts.message;
+					const singleSummary = override?.summary !== undefined ? override.summary : params.summary;
+					const result = await runtime.finishTask("boss", onlyId, {
 						outcome,
-						summary: params.summary,
+						summary: singleSummary,
 						...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
-						...mergeOpts,
+						...(singleMerge ? { merge: true } : {}),
+						...(singleStrategy ? { strategy: singleStrategy } : {}),
+						...(singleMessage ? { message: singleMessage } : {}),
 					});
 					if (!result.ok) {
 						return {
@@ -135,6 +220,7 @@ export function createFinishTaskTool(
 					summary: params.summary,
 					...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
 					...mergeOpts,
+					...(itemOverrides ? { itemOverrides } : {}),
 				});
 				for (const item of batch.results) {
 					if (item.ok && item.target === "boss") {

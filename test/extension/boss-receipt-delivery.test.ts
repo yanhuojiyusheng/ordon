@@ -147,8 +147,9 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		});
 		const events: RackEvent[] = [];
 		const createTaskTool = firstTool(toolViews(createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {})), "create_task");
-		const memberExpectedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate,readOnly";
-		const bossExpectedKeys = `${memberExpectedKeys},overrideManager`;
+		const sharedKeys = "target,title,goal,parentTaskId,files,context,boundaries,verify,isolate,readOnly";
+		const memberExpectedKeys = `${sharedKeys},tasks`;
+		const bossExpectedKeys = `${sharedKeys},overrideManager,tasks`;
 		expect(Object.keys(bossCreate.parameters.properties).join(","), `boss create_task fields should match the template: ${Object.keys(bossCreate.parameters.properties)}`).toBe(bossExpectedKeys);
 		expect(Object.keys(createTaskTool.parameters.properties).join(","), `manager create_task fields should match the template: ${Object.keys(createTaskTool.parameters.properties)}`).toBe(memberExpectedKeys);
 		expect(bossCreate.parameters.properties.boundaries.type === "array" && mustOwn(createTaskTool.parameters.properties, "boundaries", "boundaries").type === "array", "boundaries should be a string array").toBeTruthy();

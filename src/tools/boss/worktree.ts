@@ -1,6 +1,31 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
+import { pendingGitState } from "../../workflow/worktree.js";
+
+const mergeItemSchema = Type.Object({
+	taskId: Type.String({ minLength: 1, description: "Target task id to merge" }),
+	message: Type.Optional(
+		Type.String({
+			description: 'Optional custom merge commit message for this item on the root main branch (e.g. "fix(lock): ..."; defaults to the task title)',
+		}),
+	),
+	strategy: Type.Optional(
+		Type.Enum(["squash", "no-ff"], {
+			description: "Optional merge strategy override for this item (root defaults to squash; nested department targets are fixed to no-ff)",
+		}),
+	),
+	keepWorktree: Type.Optional(
+		Type.Boolean({
+			description: "Optional (department main-branch worktrees only): incremental merge keeping the department worktree open (mutually exclusive with finish: true)",
+		}),
+	),
+	commit: Type.Optional(
+		Type.String({
+			description: "Optional (department main-branch worktrees only, implies keepWorktree: true): promote a specific ancestor commit SHA (mutually exclusive with finish: true)",
+		}),
+	),
+});
 
 const parameters = Type.Object({
 	action: Type.Union([
@@ -10,17 +35,39 @@ const parameters = Type.Object({
 		Type.Literal("drop"),
 		Type.Literal("prune"),
 	], {
-		description: "list shows the list; show shows the diff; merge merges back into the local base branch (never pushes); drop discards changes and cleans up; prune safely cleans up invalid/empty/merged worktrees and merged orphan branches",
+		description: "list shows the list; show shows diffs (supports batch taskIds + detail=\"summary\"|\"full\"); merge merges back into the local base branch (supports batch items/taskIds + finish=true, never pushes); drop discards changes and cleans up (supports batch taskIds); prune safely cleans up invalid/empty/merged worktrees and merged orphan branches",
 	}),
-	taskId: Type.Optional(Type.String({ description: "Target task id (required for show / merge / drop)" })),
+	taskId: Type.Optional(Type.String({ description: "Target task id for single show / merge / drop (mutually exclusive with taskIds and items)" })),
+	taskIds: Type.Optional(
+		Type.Array(Type.String(), {
+			minItems: 1,
+			description: "Optional batch target task ids for show / merge / drop (mutually exclusive with taskId and items; show defaults to detail=\"summary\" in batch mode)",
+		}),
+	),
+	detail: Type.Optional(
+		Type.Enum(["summary", "full"], {
+			description: "Optional, show only: \"summary\" returns branch + --stat summary without full patch bodies (default for batch taskIds); \"full\" includes the diff preview (default for single taskId)",
+		}),
+	),
+	items: Type.Optional(
+		Type.Array(mergeItemSchema, {
+			minItems: 1,
+			description: "Optional, merge only: batch merge entries with per-item commit message / strategy / keepWorktree / commit (mutually exclusive with taskId and taskIds). Merged serially; on a real Git conflict the failed task and conflict scene stay intact and remaining items targeting the conflicted directory are skipped cleanly.",
+		}),
+	),
+	finish: Type.Optional(
+		Type.Boolean({
+			description: "Optional, merge only: when true, atomically close each merged task (outcome=\"done\") right after its worktree merges cleanly; if a merge fails, that task stays open (cannot be combined with keepWorktree or commit)",
+		}),
+	),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
-			description: "Optional, merge only: merging into the root main branch defaults to squash (compressed into 1 clean single-parent linear commit); merging into a nested department main branch is fixed to no-ff to preserve the baseline. Pass no-ff explicitly to keep topology on the root branch; passing squash for a nested target is rejected before any Git change",
+			description: "Optional, merge only: merging into the root main branch defaults to squash (compressed into 1 clean single-parent linear commit); merging into a nested department main branch is fixed to no-ff to preserve the baseline. Pass no-ff explicitly to keep topology on the root branch; passing squash for a nested target is rejected before any Git change. In batch mode serves as default for items that omit strategy.",
 		}),
 	),
 	message: Type.Optional(
 		Type.String({
-			description: "Optional, merge only: custom merge commit message for the root main branch (e.g. \"fix(lock): ...\"; defaults to the task title when omitted)",
+			description: "Optional, merge only: custom merge commit message for the root main branch (e.g. \"fix(lock): ...\"; defaults to the task title when omitted; for per-item messages in a batch, use items[].message)",
 		}),
 	),
 	keepWorktree: Type.Optional(
@@ -55,6 +102,83 @@ const parameters = Type.Object({
 	),
 });
 
+interface BossMergeEntry {
+	taskId: string;
+	message?: string;
+	strategy?: "squash" | "no-ff";
+	keepWorktree?: boolean;
+	commit?: string;
+}
+
+function dedupeTaskIds(raw: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const id of raw) {
+		const clean = String(id ?? "").trim();
+		if (!clean || seen.has(clean)) continue;
+		seen.add(clean);
+		out.push(clean);
+	}
+	return out;
+}
+
+function resolveMergeTargetDir(runtime: StewardRuntime, taskId: string): string {
+	const rec = typeof runtime.worktreeOf === "function" ? runtime.worktreeOf(taskId) : undefined;
+	return rec?.parentPath?.trim() || runtime.cwd || "";
+}
+
+async function runSingleBossMerge(
+	runtime: StewardRuntime,
+	entry: BossMergeEntry,
+	finish: boolean,
+): Promise<{ ok: boolean; message: string; finished: boolean; targetDir: string; leftConflict: boolean }> {
+	const taskId = entry.taskId.trim();
+	const targetDir = resolveMergeTargetDir(runtime, taskId);
+	if (!taskId) {
+		return { ok: false, message: "worktree merge item requires a non-empty taskId", finished: false, targetDir, leftConflict: false };
+	}
+	const keepWorktree = entry.keepWorktree === true;
+	const commit = entry.commit?.trim() || undefined;
+	if (finish && (keepWorktree || commit)) {
+		return {
+			ok: false,
+			message: "Refused: worktree merge cannot combine finish=true with keepWorktree or commit (incremental merge keeps the department worktree open).",
+			finished: false,
+			targetDir,
+			leftConflict: false,
+		};
+	}
+	if (finish) {
+		const rec = typeof runtime.worktreeOf === "function" ? runtime.worktreeOf(taskId) : undefined;
+		if (!rec) {
+			return {
+				ok: false,
+				message: `task ${taskId} has no isolated checkout`,
+				finished: false,
+				targetDir,
+				leftConflict: false,
+			};
+		}
+		const fin = await runtime.finishTask("boss", taskId, {
+			outcome: "done",
+			merge: true,
+			...(entry.strategy ? { strategy: entry.strategy } : {}),
+			...(entry.message?.trim() ? { message: entry.message.trim() } : {}),
+		});
+		const leftConflict = !fin.ok && Boolean(targetDir && pendingGitState(targetDir));
+		return { ok: fin.ok, message: fin.message, finished: fin.ok, targetDir, leftConflict };
+	}
+	const result = await runtime.settleWorktree(taskId, "merge", {
+		force: false,
+		...(entry.strategy ? { strategy: entry.strategy } : {}),
+		...(entry.message?.trim() ? { message: entry.message.trim() } : {}),
+		...(keepWorktree ? { keepWorktree: true } : {}),
+		...(commit ? { commit } : {}),
+	});
+	const leftConflict = !result.ok && Boolean(targetDir && pendingGitState(targetDir));
+	return { ok: result.ok, message: result.message, finished: false, targetDir, leftConflict };
+}
+
 export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
 	return {
 		name: "worktree",
@@ -62,11 +186,26 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Controlled management of isolated git worktrees for parallel-write tasks and top-level department main branches: list shows the list, show shows the diff, merge merges back into the local base branch and cleans up (the root main branch defaults to squash into a single clean linear commit, nested department main branches default to no-ff to preserve the baseline, never git push), drop discards changes, prune safely cleans invalid worktrees and merged orphan branches.",
-		promptSnippet: "View, merge (root defaults to squash, nested departments to no-ff), drop, or prune isolated git worktrees.",
+			"Controlled management of isolated git worktrees for parallel-write tasks and top-level department main branches: list shows the list, show shows diffs (supports batch taskIds + detail=\"summary\"|\"full\"), merge merges back into the local base branch and cleans up (supports batch items/taskIds with per-item message and finish=true to merge + close atomically; root defaults to squash, nested departments to no-ff, never git push), drop discards changes (supports batch taskIds), prune safely cleans invalid worktrees and merged orphan branches.",
+		promptSnippet: "View (batch taskIds + summary/full), merge (batch items/taskIds + finish=true, root squash / dept no-ff), drop, or prune isolated git worktrees.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
+			if (params.finish === true && params.action !== "merge") {
+				return {
+					content: [{ type: "text", text: 'Refused: finish=true is only supported with action: "merge".' }],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+			if (params.items !== undefined && params.action !== "merge") {
+				return {
+					content: [{ type: "text", text: 'Refused: items is only supported with action: "merge".' }],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+
 			if (params.action === "list") {
 				const records = runtime.worktreeList();
 				const text =
@@ -115,21 +254,62 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			const taskId = params.taskId?.trim();
-			if (!taskId) {
+			const selectorCount =
+				(params.taskId !== undefined ? 1 : 0) +
+				(params.taskIds !== undefined ? 1 : 0) +
+				(params.items !== undefined ? 1 : 0);
+			if (selectorCount > 1) {
 				return {
-					content: [{ type: "text", text: `worktree ${params.action} requires taskId (use action: "list" to see them first)` }],
+					content: [{ type: "text", text: "Refused: worktree cannot combine taskId, taskIds, and items in the same call; pick one." }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
 			}
 
 			if (params.action === "show") {
-				const result = runtime.inspectWorktree(taskId);
-				const text = result.diff ? `${result.message}\n\n${result.diff}` : result.message;
+				if (params.taskIds !== undefined) {
+					const ids = dedupeTaskIds(params.taskIds);
+					if (ids.length === 0) {
+						return {
+							content: [{ type: "text", text: "worktree show taskIds must contain at least one non-empty taskId." }],
+							details: { ok: false, action: "show" },
+							isError: true,
+						};
+					}
+					const detail = params.detail ?? "summary";
+					const results: Array<{ taskId: string; ok: boolean; text: string }> = [];
+					for (const id of ids) {
+						const res = runtime.inspectWorktree(id, { detail });
+						const body = detail === "full" && res.diff ? `${res.message}\n\n${res.diff}` : res.message;
+						results.push({ taskId: id, ok: res.ok, text: body });
+					}
+					const succeeded = results.filter((r) => r.ok).length;
+					const failed = results.length - succeeded;
+					const sections = results.map(
+						(r, idx) => `=== [${idx + 1}/${results.length}] ${r.taskId} (${r.ok ? "OK" : "FAILED"}) ===\n${r.text}`,
+					);
+					const header = `Batch worktree show: ${succeeded}/${results.length} ok${failed > 0 ? `, ${failed} failed` : ""} (detail=${detail})`;
+					return {
+						content: [{ type: "text", text: `${header}\n\n${sections.join("\n\n")}` }],
+						details: { ok: failed === 0, action: "show", detail, taskIds: ids, succeeded, failed, results },
+						isError: failed > 0,
+					};
+				}
+
+				const taskId = params.taskId?.trim();
+				if (!taskId) {
+					return {
+						content: [{ type: "text", text: 'worktree show requires taskId or taskIds (use action: "list" to see them first)' }],
+						details: { ok: false, action: "show" },
+						isError: true,
+					};
+				}
+				const detail = params.detail ?? "full";
+				const result = runtime.inspectWorktree(taskId, { detail });
+				const text = detail === "full" && result.diff ? `${result.message}\n\n${result.diff}` : result.message;
 				return {
 					content: [{ type: "text", text }],
-					details: { ok: result.ok, action: "show", taskId },
+					details: { ok: result.ok, action: "show", taskId, detail },
 					isError: !result.ok,
 				};
 			}
@@ -138,22 +318,186 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			if (blocked) {
 				return {
 					content: [{ type: "text", text: blocked }],
-					details: { ok: false, blocked: true, action: params.action, taskId },
+					details: { ok: false, blocked: true, action: params.action, ...(params.taskId ? { taskId: params.taskId.trim() } : {}) },
 					isError: true,
 				};
 			}
 
-			// Go through the safe entry point: pre-check (in-flight / subordinate dependencies / effective content), release the seated manager only for a department main branch, and rebind automatically on failure.
-			const result = await runtime.settleWorktree(taskId, params.action, {
-				force: params.force === true,
-				...(params.action === "merge" && params.strategy ? { strategy: params.strategy } : {}),
-				...(params.action === "merge" && params.message?.trim() ? { message: params.message.trim() } : {}),
-				...(params.action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
-				...(params.action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
-			});
+			if (params.action === "merge") {
+				const finish = params.finish === true;
+				if (params.items !== undefined || params.taskIds !== undefined) {
+					let entries: BossMergeEntry[];
+					if (params.items !== undefined) {
+						if (params.items.length === 0) {
+							return {
+								content: [{ type: "text", text: "worktree merge items must be a non-empty array." }],
+								details: { ok: false, action: "merge" },
+								isError: true,
+							};
+						}
+						const seen = new Set<string>();
+						entries = [];
+						for (const item of params.items) {
+							const cleanId = String(item.taskId ?? "").trim();
+							if (!cleanId) {
+								return {
+									content: [{ type: "text", text: "Every worktree merge item requires a non-empty taskId." }],
+									details: { ok: false, action: "merge" },
+									isError: true,
+								};
+							}
+							if (seen.has(cleanId)) {
+								return {
+									content: [{ type: "text", text: `Refused: duplicate taskId "${cleanId}" in worktree merge items.` }],
+									details: { ok: false, action: "merge" },
+									isError: true,
+								};
+							}
+							seen.add(cleanId);
+							entries.push({
+								taskId: cleanId,
+								...(item.message !== undefined ? { message: item.message } : {}),
+								...(item.strategy ?? params.strategy ? { strategy: item.strategy ?? params.strategy } : {}),
+								...(item.keepWorktree ?? params.keepWorktree ? { keepWorktree: true } : {}),
+								...(item.commit ?? params.commit ? { commit: item.commit ?? params.commit } : {}),
+							});
+						}
+					} else {
+						const ids = dedupeTaskIds(params.taskIds ?? []);
+						if (ids.length === 0) {
+							return {
+								content: [{ type: "text", text: "worktree merge taskIds must contain at least one non-empty taskId." }],
+								details: { ok: false, action: "merge" },
+								isError: true,
+							};
+						}
+						entries = ids.map((id) => ({
+							taskId: id,
+							...(params.message !== undefined ? { message: params.message } : {}),
+							...(params.strategy ? { strategy: params.strategy } : {}),
+							...(params.keepWorktree ? { keepWorktree: true } : {}),
+							...(params.commit ? { commit: params.commit } : {}),
+						}));
+					}
+
+					const conflictedDirs = new Map<string, string>();
+					const results: Array<{ taskId: string; ok: boolean; skipped?: boolean; finished?: boolean; message: string }> = [];
+					for (const entry of entries) {
+						const targetDir = resolveMergeTargetDir(runtime, entry.taskId);
+						const blockerTaskId = targetDir ? conflictedDirs.get(targetDir) : undefined;
+						if (blockerTaskId) {
+							const label = targetDir === runtime.cwd ? "the root repository" : targetDir;
+							results.push({
+								taskId: entry.taskId,
+								ok: false,
+								skipped: true,
+								message: `skipped: stopped after ${blockerTaskId} left a merge conflict in ${label}; resolve or abort that conflict first, then merge remaining item(s).`,
+							});
+							continue;
+						}
+						const res = await runSingleBossMerge(runtime, entry, finish);
+						if (!res.ok && res.leftConflict && res.targetDir) {
+							conflictedDirs.set(res.targetDir, entry.taskId);
+						}
+						results.push({
+							taskId: entry.taskId,
+							ok: res.ok,
+							...(res.finished ? { finished: true } : {}),
+							message: res.message,
+						});
+					}
+					const succeeded = results.filter((r) => r.ok).length;
+					const skipped = results.filter((r) => r.skipped).length;
+					const failed = results.length - succeeded - skipped;
+					const lines = [
+						`Batch worktree merge${finish ? " + finish" : ""}: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}${skipped > 0 ? `, ${skipped} skipped` : ""}`,
+						...results.map((r, idx) => {
+							const tag = r.ok ? "OK" : r.skipped ? "SKIPPED" : "FAILED";
+							return `- [${idx + 1}] ${tag} ${r.taskId} · ${r.message}`;
+						}),
+					];
+					return {
+						content: [{ type: "text", text: lines.join("\n") }],
+						details: {
+							ok: failed === 0 && skipped === 0,
+							action: "merge",
+							finish,
+							total: results.length,
+							succeeded,
+							failed,
+							skipped,
+							results,
+						},
+						isError: failed > 0 || skipped > 0,
+					};
+				}
+
+				const taskId = params.taskId?.trim();
+				if (!taskId) {
+					return {
+						content: [{ type: "text", text: 'worktree merge requires taskId, taskIds, or items (use action: "list" to see them first)' }],
+						details: { ok: false, action: "merge" },
+						isError: true,
+					};
+				}
+				const res = await runSingleBossMerge(
+					runtime,
+					{
+						taskId,
+						...(params.strategy ? { strategy: params.strategy } : {}),
+						...(params.message !== undefined ? { message: params.message } : {}),
+						...(params.keepWorktree ? { keepWorktree: true } : {}),
+						...(params.commit ? { commit: params.commit } : {}),
+					},
+					finish,
+				);
+				return {
+					content: [{ type: "text", text: res.message }],
+					details: { ok: res.ok, action: "merge", taskId, ...(finish ? { finish: true, finished: res.finished } : {}) },
+					isError: !res.ok,
+				};
+			}
+
+			// action === "drop"
+			if (params.taskIds !== undefined) {
+				const ids = dedupeTaskIds(params.taskIds);
+				if (ids.length === 0) {
+					return {
+						content: [{ type: "text", text: "worktree drop taskIds must contain at least one non-empty taskId." }],
+						details: { ok: false, action: "drop" },
+						isError: true,
+					};
+				}
+				const results: Array<{ taskId: string; ok: boolean; message: string }> = [];
+				for (const id of ids) {
+					const res = await runtime.settleWorktree(id, "drop", { force: params.force === true });
+					results.push({ taskId: id, ok: res.ok, message: res.message });
+				}
+				const succeeded = results.filter((r) => r.ok).length;
+				const failed = results.length - succeeded;
+				const lines = [
+					`Batch worktree drop: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
+					...results.map((r, idx) => `- [${idx + 1}] ${r.ok ? "OK" : "FAILED"} ${r.taskId} · ${r.message}`),
+				];
+				return {
+					content: [{ type: "text", text: lines.join("\n") }],
+					details: { ok: failed === 0, action: "drop", taskIds: ids, succeeded, failed, results },
+					isError: failed > 0,
+				};
+			}
+
+			const taskId = params.taskId?.trim();
+			if (!taskId) {
+				return {
+					content: [{ type: "text", text: 'worktree drop requires taskId or taskIds (use action: "list" to see them first)' }],
+					details: { ok: false, action: "drop" },
+					isError: true,
+				};
+			}
+			const result = await runtime.settleWorktree(taskId, "drop", { force: params.force === true });
 			return {
 				content: [{ type: "text", text: result.message }],
-				details: { ok: result.ok, action: params.action, taskId },
+				details: { ok: result.ok, action: "drop", taskId },
 				isError: !result.ok,
 			};
 		},

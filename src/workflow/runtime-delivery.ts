@@ -70,7 +70,14 @@ import {
 } from "./task-plan.js";
 import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
-import { formatDeliverWorktreeDiff, inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "./worktree.js";
+import {
+	formatDeliverWorktreeDiff,
+	inspectWorktreeValidity,
+	isDepartmentWorktree,
+	isScratchWorktree,
+	pendingGitState,
+	type WorktreeRecord,
+} from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
 /**
@@ -2469,24 +2476,53 @@ export class DeliveryController {
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
-		const ids: string[] = [];
-		const seen = new Set<string>();
-		for (const raw of [...(event.taskId ? [event.taskId] : []), ...(event.taskIds ?? [])]) {
-			const clean = String(raw ?? "").trim();
-			if (!clean || seen.has(clean)) continue;
-			seen.add(clean);
-			ids.push(clean);
+		if (event.items !== undefined && (event.taskId !== undefined || event.taskIds !== undefined)) {
+			return { ok: false, text: "finish_task cannot combine items with taskId or taskIds; pick one." };
 		}
-		if (ids.length === 0) {
-			return { ok: false, text: "finish_task requires a taskId or a non-empty taskIds list" };
+		let ids: string[];
+		let itemOverrides: Map<string, { summary?: string; merge?: boolean }> | undefined;
+		if (event.items !== undefined) {
+			if (event.items.length === 0) {
+				return { ok: false, text: "finish_task items must be a non-empty array." };
+			}
+			ids = [];
+			itemOverrides = new Map<string, { summary?: string; merge?: boolean }>();
+			for (const item of event.items) {
+				const clean = String(item.taskId ?? "").trim();
+				if (!clean) return { ok: false, text: "Every finish_task item requires a non-empty taskId." };
+				if (itemOverrides.has(clean)) {
+					return { ok: false, text: `Refused: duplicate taskId "${clean}" in finish_task items.` };
+				}
+				ids.push(clean);
+				itemOverrides.set(clean, {
+					...(item.summary !== undefined ? { summary: item.summary } : {}),
+					...(item.merge !== undefined ? { merge: item.merge } : {}),
+				});
+			}
+		} else {
+			ids = [];
+			const seen = new Set<string>();
+			for (const raw of [...(event.taskId ? [event.taskId] : []), ...(event.taskIds ?? [])]) {
+				const clean = String(raw ?? "").trim();
+				if (!clean || seen.has(clean)) continue;
+				seen.add(clean);
+				ids.push(clean);
+			}
+			if (ids.length === 0) {
+				return { ok: false, text: "finish_task requires a taskId, taskIds, or a non-empty items list" };
+			}
 		}
 		if (ids.length === 1) {
-			const result = await this.host.finishTask(actor.name, ids[0]!, {
+			const onlyId = ids[0]!;
+			const override = itemOverrides?.get(onlyId);
+			const singleMerge = override?.merge !== undefined ? override.merge : event.merge;
+			const singleSummary = override?.summary !== undefined ? override.summary : event.summary;
+			const result = await this.host.finishTask(actor.name, onlyId, {
 				outcome: event.outcome,
-				summary: event.summary,
+				summary: singleSummary,
 				actorGeneration: actor.generation,
 				...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
-				...(event.merge ? { merge: true } : {}),
+				...(singleMerge ? { merge: true } : {}),
 			});
 			return {
 				ok: result.ok,
@@ -2510,6 +2546,7 @@ export class DeliveryController {
 			actorGeneration: actor.generation,
 			...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
 			...(event.merge ? { merge: true } : {}),
+			...(itemOverrides ? { itemOverrides } : {}),
 		});
 		return {
 			ok: batch.ok,
@@ -2724,15 +2761,49 @@ export class DeliveryController {
 			};
 		}
 		if (event.action === "show") {
+			if (event.taskId !== undefined && event.taskIds !== undefined) {
+				return { ok: false, text: "Refused: worktree show cannot combine taskId and taskIds in the same call." };
+			}
+			if (event.taskIds !== undefined) {
+				const ids = [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+				if (ids.length === 0) return { ok: false, text: "worktree show taskIds must contain at least one non-empty taskId." };
+				const detail = event.detail ?? "summary";
+				const results: Array<{ taskId: string; ok: boolean; text: string }> = [];
+				for (const id of ids) {
+					const record = this.host.worktreeOf(id);
+					if (!record) {
+						results.push({ taskId: id, ok: false, text: `Worktree not found: ${id}` });
+						continue;
+					}
+					if (record.owner !== actor.name) {
+						results.push({ taskId: id, ok: false, text: `Refused: worktree ${id} does not belong to you.` });
+						continue;
+					}
+					const inspected = this.host.inspectWorktree(id, { detail });
+					const body = detail === "full" && inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
+					results.push({ taskId: id, ok: inspected.ok, text: body });
+				}
+				const succeeded = results.filter((r) => r.ok).length;
+				const failed = results.length - succeeded;
+				const sections = results.map(
+					(r, idx) => `=== [${idx + 1}/${results.length}] ${r.taskId} (${r.ok ? "OK" : "FAILED"}) ===\n${r.text}`,
+				);
+				return {
+					ok: failed === 0,
+					text: `Batch worktree show: ${succeeded}/${results.length} ok${failed > 0 ? `, ${failed} failed` : ""} (detail=${detail})\n\n${sections.join("\n\n")}`,
+					details: { action: "show", detail, taskIds: ids, succeeded, failed, results },
+				};
+			}
 			const taskId = event.taskId?.trim();
-			if (!taskId) return { ok: false, text: "worktree show requires a taskId" };
+			if (!taskId) return { ok: false, text: "worktree show requires a taskId or taskIds" };
 			const record = this.host.worktreeOf(taskId);
 			if (!record) return { ok: false, text: `Worktree not found: ${taskId}` };
 			if (record.owner !== actor.name) {
 				return { ok: false, text: `Refused: worktree ${taskId} does not belong to you.` };
 			}
-			const inspected = this.host.inspectWorktree(taskId);
-			const text = inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
+			const detail = event.detail ?? "full";
+			const inspected = this.host.inspectWorktree(taskId, { detail });
+			const text = detail === "full" && inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
 			return { ok: inspected.ok, text };
 		}
 		if (event.action === "create") {
@@ -2814,8 +2885,31 @@ export class DeliveryController {
 			};
 		}
 		if (event.action === "drop") {
+			if (event.taskId !== undefined && event.taskIds !== undefined) {
+				return { ok: false, text: "Refused: worktree drop cannot combine taskId and taskIds in the same call." };
+			}
+			if (event.taskIds !== undefined) {
+				const ids = [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+				if (ids.length === 0) return { ok: false, text: "worktree drop taskIds must contain at least one non-empty taskId." };
+				const results: Array<{ taskId: string; ok: boolean; message: string }> = [];
+				for (const id of ids) {
+					const dropped = this.host.worktrees.dropScratchWorktree(id, { owner: actor.name });
+					results.push({ taskId: id, ok: dropped.ok, message: dropped.message });
+				}
+				const succeeded = results.filter((r) => r.ok).length;
+				const failed = results.length - succeeded;
+				const lines = [
+					`Batch worktree drop: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
+					...results.map((r, idx) => `- [${idx + 1}] ${r.ok ? "OK" : "FAILED"} ${r.taskId} · ${r.message}`),
+				];
+				return {
+					ok: failed === 0,
+					text: lines.join("\n"),
+					details: { action: "drop", taskIds: ids, succeeded, failed, results },
+				};
+			}
 			const taskId = event.taskId?.trim();
-			if (!taskId) return { ok: false, text: "worktree drop requires a taskId" };
+			if (!taskId) return { ok: false, text: "worktree drop requires a taskId or taskIds" };
 			const dropped = this.host.worktrees.dropScratchWorktree(taskId, { owner: actor.name });
 			return { ok: dropped.ok, text: dropped.message };
 		}
@@ -2964,43 +3058,111 @@ export class DeliveryController {
 			});
 			return { ok: result.ok, text: modelText(result) };
 		}
-		const taskId = event.taskId?.trim();
-		if (!taskId) {
-			return { ok: false, text: `worktree ${event.action} requires a taskId` };
+		if (event.finish === true && event.action !== "merge") {
+			return { ok: false, text: 'Refused: finish=true is only supported with action: "merge".' };
 		}
-		const record = this.host.worktreeList().find((r) => r.taskId === taskId);
-		if (!record) {
-			return { ok: false, text: `Task ${taskId} has no isolated checkout` };
+		if (event.items !== undefined && event.action !== "merge") {
+			return { ok: false, text: 'Refused: items is only supported with action: "merge".' };
 		}
-		const wtDept = this.host.resolveWorktreeDepartment(record);
-		const targetVerdict = authorize(team, {
-			from: actor.name,
-			action: "worktree",
-			department: wtDept,
-		});
-		const transferredAssignedTask = Boolean(
-			!isDepartmentWorktree(record) && this.host.assignedTasks.get(record.taskId)?.assigner === actor.name,
-		);
-		// For worktrees of historical tasks handed over to this manager for acceptance: allow read-only show (to inspect the diff) and let merge run the baseline check below for a clear message; drop still honours department boundaries.
-		if (!targetVerdict.ok && !(transferredAssignedTask && (event.action === "show" || event.action === "merge"))) {
-			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
+		const selectorCount =
+			(event.taskId !== undefined ? 1 : 0) +
+			(event.taskIds !== undefined ? 1 : 0) +
+			(event.items !== undefined ? 1 : 0);
+		if (selectorCount > 1) {
+			return { ok: false, text: "Refused: worktree cannot combine taskId, taskIds, and items in the same call; pick one." };
 		}
-		if (event.action === "show") {
-			const inspected = this.host.inspectWorktree(taskId);
-			const text = inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
+
+		const inspectSingleManagerWorktree = (
+			taskId: string,
+			detail: "summary" | "full",
+		): { ok: boolean; text: string } => {
+			const record = this.host.worktreeList().find((r) => r.taskId === taskId);
+			if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout` };
+			const wtDept = this.host.resolveWorktreeDepartment(record);
+			const targetVerdict = authorize(team, {
+				from: actor.name,
+				action: "worktree",
+				department: wtDept,
+			});
+			const transferredAssignedTask = Boolean(
+				!isDepartmentWorktree(record) && this.host.assignedTasks.get(record.taskId)?.assigner === actor.name,
+			);
+			if (!targetVerdict.ok && !transferredAssignedTask) {
+				return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
+			}
+			const inspected = this.host.inspectWorktree(taskId, { detail });
+			const text = detail === "full" && inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
 			return { ok: inspected.ok, text };
+		};
+
+		if (event.action === "show") {
+			if (event.taskIds !== undefined) {
+				const ids = [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+				if (ids.length === 0) {
+					return { ok: false, text: "worktree show taskIds must contain at least one non-empty taskId." };
+				}
+				const detail = event.detail ?? "summary";
+				const results = ids.map((id) => ({ taskId: id, ...inspectSingleManagerWorktree(id, detail) }));
+				const succeeded = results.filter((r) => r.ok).length;
+				const failed = results.length - succeeded;
+				const sections = results.map(
+					(r, idx) => `=== [${idx + 1}/${results.length}] ${r.taskId} (${r.ok ? "OK" : "FAILED"}) ===\n${r.text}`,
+				);
+				return {
+					ok: failed === 0,
+					text: `Batch worktree show: ${succeeded}/${results.length} ok${failed > 0 ? `, ${failed} failed` : ""} (detail=${detail})\n\n${sections.join("\n\n")}`,
+					details: { action: "show", detail, taskIds: ids, succeeded, failed, results },
+				};
+			}
+			const taskId = event.taskId?.trim();
+			if (!taskId) return { ok: false, text: "worktree show requires a taskId or taskIds" };
+			return inspectSingleManagerWorktree(taskId, event.detail ?? "full");
 		}
-		if (event.action === "merge") {
+
+		const mergeSingleManagerWorktree = async (
+			entry: { taskId: string; keepWorktree?: boolean; commit?: string },
+			finish: boolean,
+		): Promise<{ ok: boolean; text: string; finished: boolean; leftConflict: boolean }> => {
+			const taskId = entry.taskId.trim();
+			if (!taskId) return { ok: false, text: "worktree merge item requires a non-empty taskId", finished: false, leftConflict: false };
+			const keepWorktree = entry.keepWorktree === true;
+			const commit = entry.commit?.trim() || undefined;
+			if (finish && (keepWorktree || commit)) {
+				return {
+					ok: false,
+					text: "Refused: worktree merge cannot combine finish=true with keepWorktree or commit (incremental merge keeps the sub-department worktree open).",
+					finished: false,
+					leftConflict: false,
+				};
+			}
+			const record = this.host.worktreeList().find((r) => r.taskId === taskId);
+			if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout`, finished: false, leftConflict: false };
+			const wtDept = this.host.resolveWorktreeDepartment(record);
+			const targetVerdict = authorize(team, {
+				from: actor.name,
+				action: "worktree",
+				department: wtDept,
+			});
+			const transferredAssignedTask = Boolean(
+				!isDepartmentWorktree(record) && this.host.assignedTasks.get(record.taskId)?.assigner === actor.name,
+			);
+			if (!targetVerdict.ok && !transferredAssignedTask) {
+				return { ok: false, text: targetVerdict.reason ?? "worktree refused", finished: false, leftConflict: false };
+			}
 			if (isScratchWorktree(record)) {
 				return {
 					ok: false,
 					text: `Refused: ${record.taskId} is an experimental scratch worktree and cannot be merged directly; ask the worker to move desired changes into their task worktree, or drop the scratch worktree.`,
+					finished: false,
+					leftConflict: false,
 				};
 			}
 			if (isDepartmentWorktree(record) && record.department === dept) {
 				return {
 					ok: false,
 					text: `Refused: you cannot merge your own department main branch ${record.branch} into a parent main branch yourself; keep the work and call deliver for the superior to accept and merge.`,
+					finished: false,
+					leftConflict: false,
 				};
 			}
 			const deptWt = this.host.departmentWorktreeOf(dept);
@@ -3008,32 +3170,166 @@ export class DeliveryController {
 				return {
 					ok: false,
 					text: `Refused: department "${dept}" has no main branch yet, so ${taskId} cannot be merged inside the department (if its base is the root main branch, hand the merge to a superior).`,
+					finished: false,
+					leftConflict: false,
 				};
 			}
 			if (record.base !== deptWt.branch) {
 				return {
 					ok: false,
 					text: `Refused: the base of ${taskId} is ${record.base || "unknown"}, not the "${dept}" department main branch ${deptWt.branch}; merging a parent main branch would overstep your authority, so it was refused — hand it to the owner of that base.`,
+					finished: false,
+					leftConflict: false,
 				};
+			}
+			if (finish) {
+				const finished = await this.host.finishTask(actor.name, taskId, {
+					outcome: "done",
+					merge: true,
+					actorGeneration: actor.generation,
+				});
+				const leftConflict = !finished.ok && Boolean(pendingGitState(deptWt.path));
+				return { ok: finished.ok, text: modelText(finished), finished: finished.ok, leftConflict };
 			}
 			// Go through the safe entry: release the sub-department manager's residency only after prechecks (subordinate dependencies etc.) pass; rebind automatically on failure.
 			// Passing keepWorktree/commit on a sub-department branch promotes verified commits incrementally without evicting the sub-department manager or blocking open child worktrees.
 			const merged = await this.host.settleWorktree(taskId, "merge", {
 				targetDir: deptWt.path,
 				requester: actor.name,
-				...(event.keepWorktree ? { keepWorktree: true } : {}),
-				...(event.commit?.trim() ? { commit: event.commit.trim() } : {}),
+				...(keepWorktree ? { keepWorktree: true } : {}),
+				...(commit ? { commit } : {}),
 			});
-			return { ok: merged.ok, text: modelText(merged) };
+			const leftConflict = !merged.ok && Boolean(pendingGitState(deptWt.path));
+			return { ok: merged.ok, text: modelText(merged), finished: false, leftConflict };
+		};
+
+		if (event.action === "merge") {
+			const finish = event.finish === true;
+			if (event.items !== undefined || event.taskIds !== undefined) {
+				let entries: Array<{ taskId: string; keepWorktree?: boolean; commit?: string }>;
+				if (event.items !== undefined) {
+					if (event.items.length === 0) {
+						return { ok: false, text: "worktree merge items must be a non-empty array." };
+					}
+					const seen = new Set<string>();
+					entries = [];
+					for (const item of event.items) {
+						const cleanId = String(item.taskId ?? "").trim();
+						if (!cleanId) return { ok: false, text: "Every worktree merge item requires a non-empty taskId." };
+						if (seen.has(cleanId)) return { ok: false, text: `Refused: duplicate taskId "${cleanId}" in worktree merge items.` };
+						seen.add(cleanId);
+						entries.push({
+							taskId: cleanId,
+							...(item.keepWorktree ?? event.keepWorktree ? { keepWorktree: true } : {}),
+							...(item.commit ?? event.commit ? { commit: item.commit ?? event.commit } : {}),
+						});
+					}
+				} else {
+					const ids = [...new Set((event.taskIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean))];
+					if (ids.length === 0) {
+						return { ok: false, text: "worktree merge taskIds must contain at least one non-empty taskId." };
+					}
+					entries = ids.map((id) => ({
+						taskId: id,
+						...(event.keepWorktree ? { keepWorktree: true } : {}),
+						...(event.commit ? { commit: event.commit } : {}),
+					}));
+				}
+				let conflictBlocker: string | undefined;
+				const results: Array<{ taskId: string; ok: boolean; skipped?: boolean; finished?: boolean; message: string }> = [];
+				for (const entry of entries) {
+					if (conflictBlocker) {
+						results.push({
+							taskId: entry.taskId,
+							ok: false,
+							skipped: true,
+							message: `skipped: stopped after ${conflictBlocker} left a merge conflict in department "${dept}"'s worktree; resolve or abort it first, then merge remaining item(s).`,
+						});
+						continue;
+					}
+					const res = await mergeSingleManagerWorktree(entry, finish);
+					if (!res.ok && res.leftConflict) conflictBlocker = entry.taskId;
+					results.push({
+						taskId: entry.taskId,
+						ok: res.ok,
+						...(res.finished ? { finished: true } : {}),
+						message: res.text,
+					});
+				}
+				const succeeded = results.filter((r) => r.ok).length;
+				const skipped = results.filter((r) => r.skipped).length;
+				const failed = results.length - succeeded - skipped;
+				const lines = [
+					`Batch worktree merge${finish ? " + finish" : ""}: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}${skipped > 0 ? `, ${skipped} skipped` : ""}`,
+					...results.map((r, idx) => {
+						const tag = r.ok ? "OK" : r.skipped ? "SKIPPED" : "FAILED";
+						return `- [${idx + 1}] ${tag} ${r.taskId} · ${r.message}`;
+					}),
+				];
+				return {
+					ok: failed === 0 && skipped === 0,
+					text: lines.join("\n"),
+					details: { action: "merge", finish, total: results.length, succeeded, failed, skipped, results },
+				};
+			}
+			const taskId = event.taskId?.trim();
+			if (!taskId) return { ok: false, text: "worktree merge requires taskId, taskIds, or items" };
+			const res = await mergeSingleManagerWorktree(
+				{
+					taskId,
+					...(event.keepWorktree ? { keepWorktree: true } : {}),
+					...(event.commit ? { commit: event.commit } : {}),
+				},
+				finish,
+			);
+			return { ok: res.ok, text: res.text };
 		}
-		if (isDepartmentWorktree(record) && record.department === dept) {
+
+		// action === "drop"
+		const dropSingleManagerWorktree = async (taskId: string): Promise<{ ok: boolean; text: string }> => {
+			const record = this.host.worktreeList().find((r) => r.taskId === taskId);
+			if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout` };
+			const wtDept = this.host.resolveWorktreeDepartment(record);
+			const targetVerdict = authorize(team, {
+				from: actor.name,
+				action: "worktree",
+				department: wtDept,
+			});
+			if (!targetVerdict.ok) {
+				return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
+			}
+			if (isDepartmentWorktree(record) && record.department === dept) {
+				return {
+					ok: false,
+					text: `Refused: you cannot drop your own department main-branch worktree ${record.taskId} while your session is running; to clean up, finish this department's tasks and hand acceptance/merge or drop to a superior.`,
+				};
+			}
+			const dropped = await this.host.settleWorktree(taskId, "drop", isScratchWorktree(record) ? { force: true } : undefined);
+			return { ok: dropped.ok, text: modelText(dropped) };
+		};
+		if (event.taskIds !== undefined) {
+			const ids = [...new Set(event.taskIds.map((id) => String(id ?? "").trim()).filter(Boolean))];
+			if (ids.length === 0) return { ok: false, text: "worktree drop taskIds must contain at least one non-empty taskId." };
+			const results: Array<{ taskId: string; ok: boolean; message: string }> = [];
+			for (const id of ids) {
+				const res = await dropSingleManagerWorktree(id);
+				results.push({ taskId: id, ok: res.ok, message: res.text });
+			}
+			const succeeded = results.filter((r) => r.ok).length;
+			const failed = results.length - succeeded;
+			const lines = [
+				`Batch worktree drop: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
+				...results.map((r, idx) => `- [${idx + 1}] ${r.ok ? "OK" : "FAILED"} ${r.taskId} · ${r.message}`),
+			];
 			return {
-				ok: false,
-				text: `Refused: you cannot drop your own department main-branch worktree ${record.taskId} while your session is running; to clean up, finish this department's tasks and hand acceptance/merge or drop to a superior.`,
+				ok: failed === 0,
+				text: lines.join("\n"),
+				details: { action: "drop", taskIds: ids, succeeded, failed, results },
 			};
 		}
-		const dropped = await this.host.settleWorktree(taskId, "drop", isScratchWorktree(record) ? { force: true } : undefined);
-		return { ok: dropped.ok, text: modelText(dropped) };
+		const taskId = event.taskId?.trim();
+		if (!taskId) return { ok: false, text: "worktree drop requires a taskId or taskIds" };
+		return dropSingleManagerWorktree(taskId);
 	}
 
 	/**
@@ -3212,27 +3508,127 @@ export class DeliveryController {
 			return { ok: result.ok, text: result.message };
 		}
 
-		const verdict = authorize(team, { from: actor.name, action: "create_task", target: event.target });
-		const target = verdict.ok ? locate(team, event.target) : undefined;
+		if (event.tasks !== undefined) {
+			if (event.tasks.length === 0) {
+				return { ok: false, text: "Refused: create_task tasks must be a non-empty array." };
+			}
+			const results: Array<{
+				index: number;
+				target: string;
+				ok: boolean;
+				codename?: string;
+				taskId?: string;
+				reportPath?: string;
+				warnings?: string[];
+				text: string;
+			}> = [];
+			for (let i = 0; i < event.tasks.length; i += 1) {
+				const item = event.tasks[i]!;
+				const itemTarget = String(item.target ?? "").trim();
+				const itemGoal = String(item.goal ?? item.task ?? "");
+				if (!itemTarget) {
+					results.push({ index: i, target: "", ok: false, text: "create_task requires a non-empty target." });
+					continue;
+				}
+				if (!itemGoal.trim()) {
+					results.push({ index: i, target: itemTarget, ok: false, text: "create_task requires a non-empty goal." });
+					continue;
+				}
+				const liveTeam = this.host.reload();
+				const liveManager = liveTeam.members[actor.name];
+				if (!liveManager || liveManager.name === "boss" || (liveManager.generation ?? 1) !== actor.generation) {
+					return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
+				}
+				try {
+					const single = await this.delegateSingleTask(actor, liveManager, liveTeam, item);
+					results.push({
+						index: i,
+						target: typeof single.details?.target === "string" ? single.details.target : itemTarget,
+						ok: single.ok,
+						...(typeof single.details?.codename === "string" ? { codename: single.details.codename } : {}),
+						...(typeof single.details?.taskId === "string" ? { taskId: single.details.taskId } : {}),
+						...(typeof single.details?.reportPath === "string" ? { reportPath: single.details.reportPath } : {}),
+						...(Array.isArray(single.details?.warnings) ? { warnings: single.details.warnings as string[] } : {}),
+						text: single.text,
+					});
+				} catch (error) {
+					results.push({
+						index: i,
+						target: itemTarget,
+						ok: false,
+						text: `create_task failed: ${(error as Error).message}`,
+					});
+				}
+			}
+			const succeeded = results.filter((r) => r.ok).length;
+			const failed = results.length - succeeded;
+			const taskIds = results.filter((r) => r.ok && r.taskId).map((r) => r.taskId!);
+			const lines = [
+				`Batch create_task: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
+				...results.map((r) => {
+					if (r.ok) {
+						const warnPart = r.warnings?.length ? ` [WARNING: ${r.warnings.join("; ")}]` : "";
+						return `- [${r.index + 1}] OK ${r.codename ?? r.target} · taskId=${r.taskId}${warnPart}`;
+					}
+					return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.text}`;
+				}),
+			];
+			return {
+				ok: failed === 0,
+				text: lines.join("\n"),
+				details: {
+					batch: true,
+					total: results.length,
+					succeeded,
+					failed,
+					taskIds,
+					results,
+				},
+			};
+		}
+
+		return this.delegateSingleTask(actor, manager, team, event);
+	}
+
+	private async delegateSingleTask(
+		actor: MemberIdentity,
+		manager: Member,
+		team: ReturnType<RuntimeHost["reload"]>,
+		item: {
+			target: string;
+			task: string;
+			title?: string;
+			parentTaskId?: string;
+			goal?: string;
+			files?: string[];
+			context?: string;
+			boundaries?: string[] | string;
+			verify?: string;
+			isolate?: boolean;
+			readOnly?: boolean;
+		},
+	): Promise<MemberRpcReply> {
+		const verdict = authorize(team, { from: actor.name, action: "create_task", target: item.target });
+		const target = verdict.ok ? locate(team, item.target) : undefined;
 		if (!target) {
 			return { ok: false, text: verdict.reason ?? "create_task refused" };
 		}
-		if (event.readOnly && event.isolate) {
+		if (item.readOnly && item.isolate) {
 			return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
 		}
-		const brief = event.title || event.parentTaskId || event.files || event.context || event.boundaries || event.verify || event.isolate || event.readOnly
+		const brief = item.title || item.parentTaskId || item.files || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
 			? {
-				...(event.title !== undefined ? { title: event.title } : {}),
-				...(event.parentTaskId?.trim() ? { parentTaskId: event.parentTaskId.trim() } : {}),
-				files: event.files,
-				context: event.context,
-				boundaries: event.boundaries,
-				verify: event.verify,
-				...(event.isolate ? { isolate: true } : {}),
-				...(event.readOnly ? { readOnly: true } : {}),
+				...(item.title !== undefined ? { title: item.title } : {}),
+				...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
+				files: item.files,
+				context: item.context,
+				boundaries: item.boundaries,
+				verify: item.verify,
+				...(item.isolate ? { isolate: true } : {}),
+				...(item.readOnly ? { readOnly: true } : {}),
 			}
 			: undefined;
-		const goal = event.goal ?? event.task;
+		const goal = item.goal ?? item.task;
 		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
 		const warn = result.warnings?.length ? `\nWARNING: ${result.warnings.join("; ")}` : "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
