@@ -16,6 +16,9 @@ export const TAIL_LONG_TASK_MS = 15 * 60_000;
 /** Minimum interval (10 minutes) between repeated `[Tail-alert]` reminders for the same active straggler task. */
 export const TAIL_ALERT_COOLDOWN_MS = 10 * 60_000;
 
+/** Minimum interval (5 minutes) between any two `[Tail-alert]` nudges delivered to the same owner (boss or sitting manager). */
+export const TAIL_ALERT_OWNER_COOLDOWN_MS = 5 * 60_000;
+
 /**
  * Lease (60 seconds) protecting a `[Tail-alert]` edge that was rendered into an outbound footer but whose insert has not
  * settled yet: concurrent flushes of the same edge enqueue it once, while a refused/failed send releases the lease so the
@@ -76,6 +79,10 @@ export class TailAlertTracker {
 	private readonly cooldownUntil = new Map<string, number>();
 	/** `key -> armedAt` leases held by planned-but-unsettled footers (see `TAIL_ALERT_LEASE_MS`). */
 	private readonly leases = new Map<string, number>();
+	/** Owner-wide cooldown (`owner -> until`) coalescing consecutive `[Tail-alert]` nudges within `TAIL_ALERT_OWNER_COOLDOWN_MS`. */
+	private readonly ownerCooldownUntil = new Map<string, number>();
+	/** Owner-wide in-flight leases (`owner -> armedAt`) preventing concurrent flushes from emitting duplicate `[Tail-alert]` lines. */
+	private readonly ownerLeases = new Map<string, number>();
 
 	canFireAcceptEdge(key: string): boolean {
 		return !this.seenAcceptEdges.has(key);
@@ -160,6 +167,61 @@ export class TailAlertTracker {
 		if (this.leases.get(key) === token) this.leases.delete(key);
 	}
 
+	private ownerLeaseHeld(owner: string, now: number): boolean {
+		const armedAt = this.ownerLeases.get(owner);
+		if (armedAt === undefined) return false;
+		if (now - armedAt < TAIL_ALERT_LEASE_MS) return true;
+		this.ownerLeases.delete(owner);
+		return false;
+	}
+
+	/** Whether this owner is allowed to receive a `[Tail-alert]` right now (outside the 5-minute owner cooldown and with no alert lease in flight). */
+	canFireForOwner(owner: string, now: number): boolean {
+		const until = this.ownerCooldownUntil.get(owner);
+		if (until !== undefined && now < until) return false;
+		return !this.ownerLeaseHeld(owner, now);
+	}
+
+	/** Earliest moment an owner-wide `[Tail-alert]` cooldown or in-flight lease ends (`undefined` = owner is unsuppressed). */
+	ownerSuppressionEndAt(owner: string, now: number): number | undefined {
+		const until = this.ownerCooldownUntil.get(owner);
+		let end = until !== undefined && until > now ? until : undefined;
+		if (this.ownerLeaseHeld(owner, now)) {
+			const armedAt = this.ownerLeases.get(owner);
+			const expiry = (armedAt ?? now) + TAIL_ALERT_LEASE_MS;
+			if (end === undefined || expiry > end) end = expiry;
+		}
+		return end;
+	}
+
+	/** Reserve the owner-level alert lease before emitting any `[Tail-alert]` line for `owner`. */
+	reserveOwnerAlert(owner: string, now: number): number | undefined {
+		if (!this.canFireForOwner(owner, now)) return undefined;
+		this.ownerLeases.set(owner, now);
+		return now;
+	}
+
+	/** Confirm a delivered `[Tail-alert]` for `owner`: drops the in-flight lease and arms the 5-minute owner cooldown. */
+	confirmOwnerAlert(owner: string, token: number, now: number, cooldownMs = TAIL_ALERT_OWNER_COOLDOWN_MS): void {
+		if (this.ownerLeases.get(owner) !== token) return;
+		this.commitOwnerCooldown(owner, now, cooldownMs);
+	}
+
+	/** Release an owner-level alert lease after a refused/failed send so retries keep the alert. */
+	releaseOwnerAlert(owner: string, token: number): void {
+		if (this.ownerLeases.get(owner) === token) this.ownerLeases.delete(owner);
+	}
+
+	/** Directly arm the owner-level `[Tail-alert]` cooldown (used by commit paths and tests). */
+	commitOwnerCooldown(owner: string, now: number, cooldownMs = TAIL_ALERT_OWNER_COOLDOWN_MS): void {
+		this.ownerLeases.delete(owner);
+		if (this.ownerCooldownUntil.size >= MAX_TRACKED_ALERTS && !this.ownerCooldownUntil.has(owner)) {
+			const oldest = this.ownerCooldownUntil.keys().next();
+			if (!oldest.done) this.ownerCooldownUntil.delete(oldest.value);
+		}
+		this.ownerCooldownUntil.set(owner, now + cooldownMs);
+	}
+
 	/**
 	 * Earliest moment a suppressed alert may fire again: a cooldown ends or an in-flight lease expires.
 	 *
@@ -176,6 +238,13 @@ export class TailAlertTracker {
 		const inOwnerScope = (key: string) => owner === undefined || key.startsWith(`${owner}\0`);
 		for (const [key, until] of this.cooldownUntil) if (inOwnerScope(key)) consider(until);
 		for (const [key, armedAt] of this.leases) if (inOwnerScope(key)) consider(armedAt + TAIL_ALERT_LEASE_MS);
+		if (owner !== undefined) {
+			const ownerEnd = this.ownerSuppressionEndAt(owner, now);
+			if (ownerEnd !== undefined) consider(ownerEnd);
+		} else {
+			for (const [, until] of this.ownerCooldownUntil) consider(until);
+			for (const [, armedAt] of this.ownerLeases) consider(armedAt + TAIL_ALERT_LEASE_MS);
+		}
 		return earliest;
 	}
 
@@ -199,6 +268,8 @@ export class TailAlertTracker {
 		this.seenAcceptEdges.clear();
 		this.cooldownUntil.clear();
 		this.leases.clear();
+		this.ownerCooldownUntil.clear();
+		this.ownerLeases.clear();
 	}
 }
 
@@ -582,27 +653,60 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	let alertLine = "";
 	let commit = noop;
 	let release = noop;
+	const ownerCanAlert = !alertTracker || alertTracker.canFireForOwner(owner, now);
 
-	// Trigger A: Reworked or long-running `pending_review` task waiting on `owner` while idle workers are available
-	const reworkedPending = awaitingAcceptance.find(
-		(t) => (t.reworkCount ?? 0) >= 1 || taskAgeMs(t, now) >= TAIL_LONG_TASK_MS,
-	);
-	if (reworkedPending && totalIdleWorkersInScope >= 1) {
-		const edgeKey = `${owner}\0accept\0${reworkedPending.taskId}:r${reworkedPending.reworkCount ?? 0}:v${reworkedPending.deliverableVersion ?? 0}`;
-		// A lease taken here (not a permanent commit) keeps back-to-back flushes of the same edge to one enqueue while the
-		// footer insert is still in flight; the send paths then commit (delivered) or release (refused/failed) it.
-		const acceptLease = alertTracker ? alertTracker.reserveAcceptEdge(edgeKey, now) : undefined;
-		if (!alertTracker || acceptLease !== undefined) {
-			alertLine = `[Tail-alert] ${reworkedPending.taskId} awaits your acceptance (${formatBottleneckReason(reworkedPending, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
-			if (alertTracker && acceptLease !== undefined) {
-				commit = () => alertTracker.confirmAcceptEdge(edgeKey, acceptLease);
-				release = () => alertTracker.releaseEdgeLease(edgeKey, acceptLease);
+	// Trigger A: Reworked or long-running `pending_review` task(s) waiting on `owner` while idle workers are available.
+	// Multiple eligible tasks are coalesced into ONE alert line instead of firing separately per task.
+	if (ownerCanAlert && totalIdleWorkersInScope >= 1) {
+		const acceptEdgeKeyOf = (task: CapacityTaskView): string =>
+			`${owner}\0accept\0${task.taskId}:r${task.reworkCount ?? 0}:v${task.deliverableVersion ?? 0}`;
+		const eligibleAccept = awaitingAcceptance.filter((t) => {
+			if (!((t.reworkCount ?? 0) >= 1 || taskAgeMs(t, now) >= TAIL_LONG_TASK_MS)) return false;
+			if (!alertTracker) return true;
+			const edgeKey = acceptEdgeKeyOf(t);
+			return alertTracker.canFireAcceptEdge(edgeKey) && alertTracker.suppressionEndAt(edgeKey, now) === undefined;
+		});
+		if (eligibleAccept.length > 0) {
+			const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
+			if (!alertTracker || ownerLease !== undefined) {
+				const reserved: Array<{ task: CapacityTaskView; key: string; token: number }> = [];
+				if (alertTracker) {
+					for (const task of eligibleAccept) {
+						const edgeKey = acceptEdgeKeyOf(task);
+						const token = alertTracker.reserveAcceptEdge(edgeKey, now);
+						if (token !== undefined) reserved.push({ task, key: edgeKey, token });
+					}
+					if (reserved.length === 0) {
+						alertTracker.releaseOwnerAlert(owner, ownerLease!);
+					}
+				}
+				const targets = alertTracker ? reserved.map((r) => r.task) : eligibleAccept;
+				if (targets.length === 1) {
+					const only = targets[0]!;
+					alertLine = `[Tail-alert] ${only.taskId} awaits your acceptance (${formatBottleneckReason(only, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
+				} else if (targets.length > 1) {
+					const sample = formatNameSample(
+						targets.map((t) => t.taskId),
+						3,
+					);
+					alertLine = `[Tail-alert] ${targets.length} tasks await your acceptance (${sample}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now (batch finish_task / worktree merge) and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
+				}
+				if (alertLine && alertTracker && ownerLease !== undefined) {
+					commit = () => {
+						for (const entry of reserved) alertTracker.confirmAcceptEdge(entry.key, entry.token);
+						alertTracker.confirmOwnerAlert(owner, ownerLease, now);
+					};
+					release = () => {
+						for (const entry of reserved) alertTracker.releaseEdgeLease(entry.key, entry.token);
+						alertTracker.releaseOwnerAlert(owner, ownerLease);
+					};
+				}
 			}
 		}
 	}
 
 	// Trigger B: Direct-tier active straggler bottleneck while >=60% & >=2 direct workers sit idle
-	if (!alertLine && directTotalWorkers >= 3 && directIdleWorkers.length >= 2) {
+	if (ownerCanAlert && !alertLine && directTotalWorkers >= 3 && directIdleWorkers.length >= 2) {
 		const idleRatio = directIdleWorkers.length / directTotalWorkers;
 		const directActiveWorkerTasks = taskList.filter((t) => {
 			if (t.target === owner || t.target === "boss") return false;
@@ -621,12 +725,22 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			const bottleneck = renderableBottleneck(directActiveWorkerTasks, now, directKeyOf, alertTracker);
 			if (bottleneck) {
 				const cdKey = directKeyOf(bottleneck);
-				const cdLease = alertTracker ? alertTracker.reserveCooldown(cdKey, now) : undefined;
-				if (!alertTracker || cdLease !== undefined) {
+				const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
+				const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+				if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
+					alertTracker.releaseOwnerAlert(owner, ownerLease);
+				}
+				if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
 					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}) — keep ${bottleneck.taskId} strictly on blocking P0/P1; peel untouched files via update_task + create_task to idle workers, or merge accepted core first and fan out follow-ups.`;
-					if (alertTracker && cdLease !== undefined) {
-						commit = () => alertTracker.confirmCooldown(cdKey, cdLease, now);
-						release = () => alertTracker.releaseEdgeLease(cdKey, cdLease);
+					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
+						commit = () => {
+							alertTracker.confirmCooldown(cdKey, cdLease, now);
+							alertTracker.confirmOwnerAlert(owner, ownerLease, now);
+						};
+						release = () => {
+							alertTracker.releaseEdgeLease(cdKey, cdLease);
+							alertTracker.releaseOwnerAlert(owner, ownerLease);
+						};
 					}
 				}
 			}
@@ -634,7 +748,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	}
 
 	// Trigger C: Cross-department bottleneck (1-2 leaf stragglers in child departments while sibling departments & >=60% staff sit idle)
-	if (!alertLine && childSummaries.length >= 2) {
+	if (ownerCanAlert && !alertLine && childSummaries.length >= 2) {
 		const totalStaff =
 			directStaffTotal + childSummaries.reduce((sum, s) => sum + s.totalStaff, 0);
 		const totalBusy =
@@ -662,17 +776,27 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				: undefined;
 			if (bottleneckSummary && bottleneckTask) {
 				const cdKey = `${owner}\0dept-straggler\0${bottleneckSummary.dept.name}:${bottleneckTask.taskId}`;
-				const cdLease = alertTracker ? alertTracker.reserveCooldown(cdKey, now) : undefined;
-				if (!alertTracker || cdLease !== undefined) {
+				const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
+				const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+				if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
+					alertTracker.releaseOwnerAlert(owner, ownerLease);
+				}
+				if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
 					const idleNames = formatNameSample(
 						idleDepts.map((s) => s.dept.name),
 						3,
 					);
 					const leadRef = bottleneckSummary.managerName ?? bottleneckSummary.dept.name;
 					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now)}) while ${idleNames} sit idle — dispatch idle review/explorer capacity on already-merged commits (<base>..<dept-branch>), or instruct ${leadRef} to Land-and-Split non-blocking P2s instead of waiting on a full-department barrier.`;
-					if (alertTracker && cdLease !== undefined) {
-						commit = () => alertTracker.confirmCooldown(cdKey, cdLease, now);
-						release = () => alertTracker.releaseEdgeLease(cdKey, cdLease);
+					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
+						commit = () => {
+							alertTracker.confirmCooldown(cdKey, cdLease, now);
+							alertTracker.confirmOwnerAlert(owner, ownerLease, now);
+						};
+						release = () => {
+							alertTracker.releaseEdgeLease(cdKey, cdLease);
+							alertTracker.releaseOwnerAlert(owner, ownerLease);
+						};
 					}
 				}
 			}
@@ -793,8 +917,13 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		}
 		consider(due);
 	}
-	// Nothing pending in scope: no wake at all. Otherwise the earliest achievable alert (each key already clamped to `now`
-	// and deferred by its own cooldown/lease) is the wake moment.
+	// Nothing pending in scope: no wake at all. Otherwise defer by any active owner-level `[Tail-alert]` cooldown/lease too.
+	if (earliestDue !== undefined && alertTracker) {
+		const ownerUntil = alertTracker.ownerSuppressionEndAt(owner, now);
+		if (ownerUntil !== undefined && ownerUntil > earliestDue) {
+			earliestDue = ownerUntil;
+		}
+	}
 	return earliestDue;
 }
 

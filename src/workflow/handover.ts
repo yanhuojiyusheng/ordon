@@ -5,6 +5,7 @@ import type { StewardPaths } from "../project/paths.js";
 import { assertSafeName } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
+import type { NotificationGuard } from "./wait-barrier.js";
 
 /**
  * Handover: after a manager departs, reports and receipts still in flight need a landing place.
@@ -37,6 +38,8 @@ export interface HandoverItem {
 	receiptVersion?: number;
 	/** Versioned markers merged into one aggregated receipt (barrier batches); settled together with `receiptVersion` above. */
 	receiptsDone?: readonly { taskId: string; version: number }[];
+	/** Optional live-state guard validated before replaying this handover item to a newly appointed manager. */
+	guard?: NotificationGuard;
 	/** Body (the whole text with its header line already laid out). */
 	text: string;
 	/** Write time (milliseconds). */

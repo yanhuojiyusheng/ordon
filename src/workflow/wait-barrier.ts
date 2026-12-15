@@ -45,6 +45,28 @@ export interface WaitRequest {
 	mode?: WaitMode;
 }
 
+export type NotificationCategory =
+	| "deliver"
+	| "progress"
+	| "blocker"
+	| "stall"
+	| "tail_alert"
+	| "talk"
+	| "system";
+
+/**
+ * Lightweight state-validation metadata attached to queued/buffered notifications so stale reminders
+ * (e.g. "task A awaits acceptance" after task A was already closed or reworked) are evicted before injection.
+ */
+export interface NotificationGuard {
+	category: NotificationCategory;
+	taskId?: string;
+	taskRevision?: number;
+	deliverableVersion?: number;
+	reworkCount?: number;
+	emittedAt: number;
+}
+
 export interface BufferedReceipt {
 	taskId?: string;
 	from?: string;
@@ -55,6 +77,8 @@ export interface BufferedReceipt {
 	 * until the batch really leaves (flush/release/handover); a restart in between must still recover the acceptance notice.
 	 */
 	receiptVersion?: number;
+	/** Optional state-validation guard used to drop stale buffered receipts before flush/release. */
+	guard?: NotificationGuard;
 	/**
   * Whether this receipt means "that task has ended" - only closeout-style receipts shrink `remaining`.
   * The caller passes `true` after verifying attribution (`taskMatchesSender`).
@@ -199,6 +223,7 @@ export class WaitBarrierManager {
 				text: receipt.text,
 				...(receipt.settlesTask === undefined ? {} : { settlesTask: receipt.settlesTask }),
 				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
+				...(receipt.guard ? { guard: receipt.guard } : {}),
 				urgent: true,
 			});
 			this.barriers.delete(owner);
@@ -232,6 +257,7 @@ export class WaitBarrierManager {
 				text: receipt.text,
 				urgent: false,
 				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
+				...(receipt.guard ? { guard: receipt.guard } : {}),
 			});
 		}
 
@@ -326,6 +352,29 @@ export class WaitBarrierManager {
 			? formatBarrierBatch(entry.collected, { reason, total: entry.targets.length, remaining })
 			: undefined;
 		return { text, collected: entry.collected, remaining, total: entry.targets.length };
+	}
+
+	/**
+	 * Remove stale already-collected receipts matching `shouldDrop` (without modifying `remaining`, which `settle()` owns)
+	 * and return the dropped entries so callers can settle their durable receipt markers.
+	 */
+	evictCollected(
+		shouldDrop: (receipt: BufferedReceipt, owner: string) => boolean,
+		owner?: string,
+	): BufferedReceipt[] {
+		const dropped: BufferedReceipt[] = [];
+		const targetOwners = owner !== undefined ? [owner] : [...this.barriers.keys()];
+		for (const key of targetOwners) {
+			const entry = this.barriers.get(key);
+			if (!entry || entry.collected.length === 0) continue;
+			const kept: BufferedReceipt[] = [];
+			for (const receipt of entry.collected) {
+				if (shouldDrop(receipt, key)) dropped.push(receipt);
+				else kept.push(receipt);
+			}
+			entry.collected = kept;
+		}
+		return dropped;
 	}
 
  /* Clears every barrier on shutdown without delivering. */

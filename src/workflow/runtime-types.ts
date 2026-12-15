@@ -17,7 +17,7 @@ import type { VizEvent } from "../tui/view/types.js";
 import type { TaskBrief, TaskPatchInput } from "./brief.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { TaskUsageTracker } from "./task-usage.js";
-import type { FollowUpBatcher, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
+import type { FollowUpBatcher, FollowUpPruneResult, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
 import type { TaskLifecycleState } from "./inject.js";
 import type { PlanState } from "./plan-state.js";
@@ -25,7 +25,7 @@ import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
-import type { BufferedReceipt, WaitBarrierManager } from "./wait-barrier.js";
+import type { BufferedReceipt, NotificationGuard, WaitBarrierManager } from "./wait-barrier.js";
 import type { WorktreeMergeStrategy, WorktreeRecord } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -470,27 +470,35 @@ export interface RuntimeHost {
 		existing?: WorktreeRecord,
 		assigner?: string,
 	): ReturnType<WorktreeCoordinator["isolateFor"]>;
-	deliverBossDirect(text: string, urgent: boolean): boolean;
+	deliverBossDirect(text: string, urgent: boolean, meta?: { guard?: NotificationGuard; taskId?: string }): boolean;
 	/** /** Take the replay queue (so `flushFollowUps` can merge deliveries); on failure, put the entries back in original order with `restoreReplayedBoss`. */
 	takeReplayedBoss(): QueuedFollowUp[];
 	/** Read-only view of the replay queue: replay dedupe must also see a copy that already sits there. */
 	peekReplayedBoss(): readonly QueuedFollowUp[];
+	/** Transform or evict items from the Boss replay queue and return dropped items. */
+	pruneReplayedBoss(transform: (item: QueuedFollowUp) => FollowUpPruneResult): QueuedFollowUp[];
 	restoreReplayedBoss(items: readonly QueuedFollowUp[]): void;
 	/** /** Acknowledge buffer entries already delivered to Boss, and atomically remove the matching records from the persisted `boss-buffer.json`. */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void;
+	/** Eagerly evict stale queued/buffered notifications referencing `taskId` across all queues and settle their markers/buffers. */
+	evictStaleNotificationsForTask(taskId: string): number;
 	/** `false` = only parked in an in-memory batcher or refused by the front end, so a durable receipt marker must stay set. */
-	announceToBoss(text: string, urgent?: boolean): boolean;
+	announceToBoss(
+		text: string,
+		urgent?: boolean,
+		opts?: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number; guard?: NotificationGuard },
+	): boolean;
 	/** Deliver a released barrier aggregate and settle the markers of the receipts it carried, but only when it really left or landed durably. */
 	deliverBarrierRelease(entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] }, taskId: string): void;
 	deliverReceipt(
 		route: string,
 		text: string,
-		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean },
+		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean; guard?: NotificationGuard },
 	): void;
 	deliverMemberDirect(
 		route: string,
 		text: string,
-		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean },
+		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean; guard?: NotificationGuard },
 	): void;
 	deliverSuperiorFollowUp(
 		owner: string,

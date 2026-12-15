@@ -41,7 +41,7 @@ import { sanitizeCellText } from "../tui/view/canvas.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
-import { FollowUpBatcher, SteerBatcher, type QueuedFollowUp } from "./followup-batch.js";
+import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
@@ -92,7 +92,7 @@ import {
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
-import { detectWaitStalls, WaitBarrierManager, type WaitMode, type WaitRequest } from "./wait-barrier.js";
+import { detectWaitStalls, WaitBarrierManager, type NotificationGuard, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -569,12 +569,14 @@ export class StewardRuntime {
 			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
 			isolationVerdict: (target, forceIsolate) => rt.isolationVerdict(target, forceIsolate),
 			isolateFor: (taskId, target, verdict, existing, assigner) => rt.isolateFor(taskId, target, verdict, existing, assigner),
-			deliverBossDirect: (text, urgent) => rt.delivery.deliverBossDirect(text, urgent),
+			deliverBossDirect: (text, urgent, meta) => rt.delivery.deliverBossDirect(text, urgent, meta),
 			takeReplayedBoss: () => rt.takeReplayedBoss(),
 			restoreReplayedBoss: (items) => rt.restoreReplayedBoss(items),
 			peekReplayedBoss: () => rt.peekReplayedBoss(),
+			pruneReplayedBoss: (transform) => rt.pruneReplayedBoss(transform),
 			acknowledgePersistedBossBuffer: (items) => rt.acknowledgePersistedBossBuffer(items),
-			announceToBoss: (text, urgent) => rt.announceToBoss(text, urgent),
+			evictStaleNotificationsForTask: (taskId) => rt.delivery.evictStaleNotificationsForTask(taskId),
+			announceToBoss: (text, urgent, opts) => rt.announceToBoss(text, urgent, opts),
 			/** Deliver a released barrier aggregate and settle the markers of the receipts it carried (only once it really left or landed durably). */
 			deliverBarrierRelease: (entry, taskId) => rt.delivery.deliverBarrierRelease(entry, taskId),
 			deliverReceipt: (route, text, meta) => rt.deliverReceipt(route, text, meta),
@@ -2121,8 +2123,12 @@ export class StewardRuntime {
 		this.options.deliverToBoss(messageFrom("user", text), "steer");
 	}
 
-	announceToBoss(text: string, urgent = false): boolean {
-		return this.delivery.announceToBoss(text, urgent);
+	announceToBoss(
+		text: string,
+		urgent = false,
+		opts?: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number; guard?: NotificationGuard },
+	): boolean {
+		return this.delivery.announceToBoss(text, urgent, opts);
 	}
 
 	flushFollowUps(owner: string): boolean {
@@ -2540,9 +2546,13 @@ export class StewardRuntime {
 	/** /** After successful delivery to Boss, remove exactly the delivered entries by `persistedId` from the shared file and this session's owned file inside the state lock (concurrently appended undelivered entries are kept). */
 	acknowledgePersistedBossBuffer(items: readonly QueuedFollowUp[]): void {
 		const ackIds = new Set<string>();
-		for (const item of items) {
-			if (item.persistedId) ackIds.add(item.persistedId);
-		}
+		const collectIds = (list: readonly QueuedFollowUp[]): void => {
+			for (const item of list) {
+				if (item.persistedId) ackIds.add(item.persistedId);
+				if (item.mergedItems?.length) collectIds(item.mergedItems);
+			}
+		};
+		collectIds(items);
 		if (ackIds.size === 0) return;
 		const files = [bossBufferFile(this.paths)];
 		const sessionId = this.options.sessionId;
@@ -2585,6 +2595,7 @@ export class StewardRuntime {
 			// The versioned marker must survive a queue switch / orderly stop: a version-less projection made the flush clear nothing and a restart double it.
 			...(item.receiptVersion === undefined ? {} : { receiptVersion: item.receiptVersion }),
 			...(item.department === undefined ? {} : { department: item.department }),
+			...(item.guard ? { guard: item.guard } : {}),
 			persistedId: randomUUID(),
 		}));
 	}
@@ -2631,6 +2642,20 @@ export class StewardRuntime {
 		return this.replayedBoss;
 	}
 
+	/** Transform or evict items from the Boss replay queue and return dropped items. */
+	pruneReplayedBoss(transform: (item: QueuedFollowUp) => FollowUpPruneResult): QueuedFollowUp[] {
+		if (this.replayedBoss.length === 0) return [];
+		const kept: QueuedFollowUp[] = [];
+		const dropped: QueuedFollowUp[] = [];
+		for (const item of this.replayedBoss) {
+			const res = transform(item);
+			if (res.keep) kept.push(res.keep);
+			if (res.dropped.length > 0) dropped.push(...res.dropped);
+		}
+		this.replayedBoss = kept;
+		return dropped;
+	}
+
 	/** /** One replay delivery after the session is rebuilt: the same semantics as a regular flush (merge, backfill on failure, clear on success). */
 	flushReplayedBoss(): boolean {
 		return this.flushFollowUps("boss");
@@ -2673,6 +2698,7 @@ export class StewardRuntime {
 			generation?: number;
 			urgent?: boolean;
 			receiptVersion?: number;
+			guard?: NotificationGuard;
 		} = {},
 	): void {
 		this.delivery.deliverReceipt(route, text, meta);

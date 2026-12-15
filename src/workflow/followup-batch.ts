@@ -16,6 +16,10 @@
  *     latency introduced.
  */
 
+import type { NotificationCategory, NotificationGuard } from "./wait-barrier.js";
+
+export type { NotificationCategory, NotificationGuard };
+
 /** Follow-up count threshold (inclusive) that triggers immediate merged injection (steer). */
 export const FOLLOWUP_STEER_THRESHOLD = 5;
 
@@ -40,6 +44,125 @@ export interface QueuedFollowUp {
 	 * so buffering the aggregate never counts as a routing.
 	 */
 	receiptsDone?: readonly { taskId: string; version: number }[];
+	/** Optional live-state guard validated before injecting this notification into the superior session. */
+	guard?: NotificationGuard;
+	/**
+	 * Original individual items when multiple queued notifications were collapsed into one synthetic refill/batch item,
+	 * allowing surgical per-part eviction if only some referenced tasks become stale before the next flush.
+	 */
+	mergedItems?: QueuedFollowUp[];
+}
+
+export interface NotificationTaskStateView {
+	state: "active" | "queued" | "pending_review";
+	reportedDone?: boolean;
+	stateRevision?: number;
+	deliverableVersion?: number;
+	reworkCount?: number;
+}
+
+/**
+ * Pure validity predicate checked right before injecting a buffered notification (and during eager task-transition eviction).
+ *
+ * - Untagged items (`guard === undefined`), `"talk"`, and `"system"` notices are always kept.
+ * - `"deliver"` is valid only while the task still exists in `pending_review` on the same deliverable version & rework round.
+ * - `"progress"`, `"blocker"`, and `"stall"` are valid only while the task still exists in `"active"`/`"queued"` (`reportedDone !== true`)
+ *   on the same rework round & deliverable version — once delivered into `pending_review`, reworked, or closed, they are dropped as stale.
+ * - `"tail_alert"` with a `taskId` is valid only while the task still exists at the same revision.
+ */
+export function isNotificationStillValid(
+	guard: NotificationGuard | undefined,
+	tasks: ReadonlyMap<string, NotificationTaskStateView>,
+): boolean {
+	if (!guard) return true;
+	if (guard.category === "talk" || guard.category === "system") return true;
+	if (!guard.taskId) return true;
+	const live = tasks.get(guard.taskId);
+	if (guard.category === "deliver") {
+		if (!live || live.state !== "pending_review") return false;
+		if (guard.deliverableVersion !== undefined) {
+			if (live.deliverableVersion !== guard.deliverableVersion) return false;
+		} else if (
+			live.deliverableVersion !== undefined &&
+			guard.taskRevision !== undefined &&
+			live.stateRevision !== undefined &&
+			live.stateRevision > guard.taskRevision
+		) {
+			return false;
+		}
+		if (guard.reworkCount !== undefined && (live.reworkCount ?? 0) !== guard.reworkCount) return false;
+		return true;
+	}
+	if (guard.category === "progress" || guard.category === "blocker" || guard.category === "stall") {
+		if (!live) return false;
+		if ((live.state !== "active" && live.state !== "queued") || live.reportedDone === true) return false;
+		if (guard.reworkCount !== undefined && (live.reworkCount ?? 0) !== guard.reworkCount) return false;
+		if (guard.deliverableVersion !== undefined && (live.deliverableVersion ?? 0) !== guard.deliverableVersion) return false;
+		return true;
+	}
+	if (guard.category === "tail_alert") {
+		if (!live) return false;
+		if (guard.taskRevision !== undefined && live.stateRevision !== undefined && live.stateRevision !== guard.taskRevision) {
+			return false;
+		}
+		return true;
+	}
+	return true;
+}
+
+export type FollowUpPruneResult = { keep?: QueuedFollowUp; dropped: QueuedFollowUp[] };
+
+/** Recursively validate one queued item (or each part of a synthetic `mergedItems` block) against live task state. */
+export function pruneQueuedNotification(
+	item: QueuedFollowUp,
+	tasks: ReadonlyMap<string, NotificationTaskStateView>,
+	stripFooter?: (text: string) => string,
+): FollowUpPruneResult {
+	if (item.mergedItems && item.mergedItems.length > 0) {
+		const liveParts: QueuedFollowUp[] = [];
+		const droppedParts: QueuedFollowUp[] = [];
+		for (const part of item.mergedItems) {
+			const res = pruneQueuedNotification(part, tasks, stripFooter);
+			if (res.keep) liveParts.push(res.keep);
+			if (res.dropped.length > 0) droppedParts.push(...res.dropped);
+		}
+		if (liveParts.length === 0) {
+			return { dropped: [item, ...droppedParts] };
+		}
+		if (droppedParts.length === 0) {
+			return { keep: item, dropped: [] };
+		}
+		const remainingReceipts: { taskId: string; version: number }[] = [];
+		const seen = new Set<string>();
+		for (const part of liveParts) {
+			const pairs: { taskId: string; version: number }[] = [];
+			if (part.taskId && part.receiptVersion !== undefined) {
+				pairs.push({ taskId: part.taskId, version: part.receiptVersion });
+			}
+			if (part.receiptsDone?.length) pairs.push(...part.receiptsDone);
+			for (const pair of pairs) {
+				const key = `${pair.taskId}@${pair.version}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				remainingReceipts.push(pair);
+			}
+		}
+		const cleanText = mergeFollowUpTexts(
+			liveParts.map((part) => ({ text: stripFooter ? stripFooter(part.text) : part.text })),
+		);
+		const rebuilt: QueuedFollowUp = {
+			...item,
+			text: cleanText,
+			mergedItems: liveParts,
+		};
+		if (remainingReceipts.length > 0) rebuilt.receiptsDone = remainingReceipts;
+		else delete rebuilt.receiptsDone;
+		return { keep: rebuilt, dropped: droppedParts };
+	}
+	if (!isNotificationStillValid(item.guard, tasks)) {
+		return { dropped: [item] };
+	}
+	return { keep: item, dropped: [] };
 }
 
 export function mergeFollowUpTexts(items: readonly Pick<QueuedFollowUp, "text">[]): string {
@@ -103,6 +226,28 @@ export class FollowUpBatcher {
 		return list;
 	}
 
+	/** Transform or evict buffered items (for one owner or all owners) and return every dropped item. */
+	prune(
+		transform: (item: QueuedFollowUp, owner: string) => FollowUpPruneResult,
+		owner?: string,
+	): QueuedFollowUp[] {
+		const dropped: QueuedFollowUp[] = [];
+		const targetOwners = owner !== undefined ? [owner] : [...this.queues.keys()];
+		for (const key of targetOwners) {
+			const list = this.queues.get(key);
+			if (!list || list.length === 0) continue;
+			const kept: QueuedFollowUp[] = [];
+			for (const item of list) {
+				const res = transform(item, key);
+				if (res.keep) kept.push(res.keep);
+				if (res.dropped.length > 0) dropped.push(...res.dropped);
+			}
+			if (kept.length > 0) this.queues.set(key, kept);
+			else this.queues.delete(key);
+		}
+		return dropped;
+	}
+
 	/** Clear all buffers at shutdown. */
 	clear(): void {
 		this.queues.clear();
@@ -159,6 +304,28 @@ export class SteerBatcher {
 		if (!list || list.length === 0) return [];
 		this.queues.delete(owner);
 		return list;
+	}
+
+	/** Transform or evict buffered steer items (for one owner or all owners) and return every dropped item. */
+	prune(
+		transform: (item: QueuedFollowUp, owner: string) => FollowUpPruneResult,
+		owner?: string,
+	): QueuedFollowUp[] {
+		const dropped: QueuedFollowUp[] = [];
+		const targetOwners = owner !== undefined ? [owner] : [...this.queues.keys()];
+		for (const key of targetOwners) {
+			const list = this.queues.get(key);
+			if (!list || list.length === 0) continue;
+			const kept: QueuedFollowUp[] = [];
+			for (const item of list) {
+				const res = transform(item, key);
+				if (res.keep) kept.push(res.keep);
+				if (res.dropped.length > 0) dropped.push(...res.dropped);
+			}
+			if (kept.length > 0) this.queues.set(key, kept);
+			else this.queues.delete(key);
+		}
+		return dropped;
 	}
 
 	clear(): void {

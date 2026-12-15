@@ -18,6 +18,7 @@ import {
 	stripCapacityFooter,
 	TAIL_ALERT_COOLDOWN_MS,
 	TAIL_ALERT_LEASE_MS,
+	TAIL_ALERT_OWNER_COOLDOWN_MS,
 	TAIL_ALERT_WAKE_MAX_RETRIES,
 	TAIL_ALERT_WAKE_RETRY_MS,
 	TAIL_LONG_TASK_MS,
@@ -218,13 +219,18 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 	expect(
 		buildCapacityFooter({ owner: "dev-lead", team, tasks: acceptEdgeTasks, now: t0 + 5_000, alertTracker: tracker }),
 	).not.toContain("[Tail-alert]");
-	// New version (v3 after rework 2) fires again
+	// New version (v3 after rework 2) is suppressed inside the 5-minute owner cooldown, then fires once the owner cooldown elapses
 	const v3Tasks: CapacityTaskView[] = [{ ...acceptEdgeTasks[0]!, reworkCount: 2, deliverableVersion: 3 }];
 	expect(
 		buildCapacityFooter({ owner: "dev-lead", team, tasks: v3Tasks, now: t0 + 10_000, alertTracker: tracker }),
+	).not.toContain("[Tail-alert]");
+	const tAfterOwnerCd = t0 + TAIL_ALERT_OWNER_COOLDOWN_MS;
+	expect(
+		buildCapacityFooter({ owner: "dev-lead", team, tasks: v3Tasks, now: tAfterOwnerCd, alertTracker: tracker }),
 	).toContain("[Tail-alert] t-reworked awaits your acceptance");
 
-	// Trigger A time-baseline consistency (`startedAt ?? createdAt`):
+	// Trigger A time-baseline consistency (`startedAt ?? createdAt`) on a fresh tracker:
+	const timeBaselineTracker = new TailAlertTracker();
 	// Queued 20m ago (`createdAt = t0 - 20m`) but started 5m ago (`startedAt = t0 - 5m`) with 0 reworks -> NOT long-running yet
 	expect(
 		buildCapacityFooter({
@@ -244,7 +250,7 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 				},
 			],
 			now: t0,
-			alertTracker: tracker,
+			alertTracker: timeBaselineTracker,
 		}),
 	).not.toContain("[Tail-alert]");
 	// Once `startedAt` age reaches >=15m, Trigger A fires AND prints concrete `elapsed 16m` (never vague `long-running`)
@@ -265,11 +271,12 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 			},
 		],
 		now: t0,
-		alertTracker: tracker,
+		alertTracker: timeBaselineTracker,
 	});
 	expect(longPendingAlert).toContain("[Tail-alert] t-long-run awaits your acceptance (elapsed 16m");
 
 	// 3) Trigger B (Direct-tier straggler): 1 worker grinding >15m while 3/4 (75%) workers sit idle; respects 10m cooldown
+	const stragglerTracker = new TailAlertTracker();
 	const stragglerTasks: CapacityTaskView[] = [
 		{
 			taskId: "t-straggler",
@@ -286,7 +293,7 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 		team,
 		tasks: stragglerTasks,
 		now: t0,
-		alertTracker: tracker,
+		alertTracker: stragglerTracker,
 	});
 	expect(straggler1).toContain("[Tail-alert] Long-tail bottleneck on t-straggler");
 	expect(straggler1).toContain("3/4 workers idle");
@@ -297,7 +304,7 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 			team,
 			tasks: stragglerTasks,
 			now: t0 + TAIL_ALERT_COOLDOWN_MS - 1_000,
-			alertTracker: tracker,
+			alertTracker: stragglerTracker,
 		}),
 	).not.toContain("[Tail-alert]");
 	// Fires again after cooldown expires
@@ -307,7 +314,7 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 			team,
 			tasks: stragglerTasks,
 			now: t0 + TAIL_ALERT_COOLDOWN_MS + 1_000,
-			alertTracker: tracker,
+			alertTracker: stragglerTracker,
 		}),
 	).toContain("[Tail-alert] Long-tail bottleneck on t-straggler");
 

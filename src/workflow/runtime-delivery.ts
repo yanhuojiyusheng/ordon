@@ -23,7 +23,14 @@ import {
 	type PendingJobView,
 } from "./capacity.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
-import { IDLE_COALESCE_MAX_MS, mergeFollowUpTexts, type QueuedFollowUp } from "./followup-batch.js";
+import {
+	IDLE_COALESCE_MAX_MS,
+	isNotificationStillValid,
+	mergeFollowUpTexts,
+	pruneQueuedNotification,
+	type NotificationGuard,
+	type QueuedFollowUp,
+} from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { formatDuration } from "./metrics.js";
 import {
@@ -69,7 +76,8 @@ import {
 	type TaskPlanSnapshot,
 } from "./task-plan.js";
 import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
-import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
+import { bumpTaskStateRevision } from "./task-store.js";
+import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import {
 	formatDeliverWorktreeDiff,
 	inspectWorktreeValidity,
@@ -105,6 +113,10 @@ interface ReceiptMeta {
 	receiptVersion?: number;
 	/** Versioned markers of receipts merged into this delivery (an aggregated barrier batch): settled only when this text really leaves. */
 	receiptsDone?: readonly { taskId: string; version: number }[];
+	/** Optional live-state validation guard checked before injecting this notification into the superior session. */
+	guard?: NotificationGuard;
+	/** Individual receipts carried by an aggregated barrier batch so stale parts can be evicted individually before send. */
+	mergedItems?: QueuedFollowUp[];
 }
 
 /** In-lock result of the delivery registration: only `registered` means "in-lock, the sender really owned it and it is on disk". */
@@ -115,7 +127,14 @@ type DoneRegistration =
 		registered: true;
 		/** An identical body was already committed: nothing was written and the committed version is replayed. */
 		replayed?: boolean;
-		record: { assigner: string; assignerDepartment?: string; deliverableVersion?: number; deliverablePath?: string };
+		record: {
+			assigner: string;
+			assignerDepartment?: string;
+			deliverableVersion?: number;
+			deliverablePath?: string;
+			stateRevision?: number;
+			reworkCount?: number;
+		};
 	};
 
 /** The observable outcome of `deliver`: `ok` only once the deliverable file **and** the ledger pointer are committed. */
@@ -273,14 +292,150 @@ export class DeliveryController {
 		const steers = this.host.steerBatcher.flush(owner);
 		const followUps = this.host.followUpBatcher.flush(owner);
 		if (!steers && !followUps) return;
-		const items = [...(steers?.items ?? []), ...(followUps?.items ?? [])];
+		const { live } = this.filterLiveNotifications(owner, [...(steers?.items ?? []), ...(followUps?.items ?? [])]);
+		if (live.length === 0) return;
 		const recipient = this.host.reload().members[owner];
-		const department = recipient?.department ?? items[0]?.department;
+		const department = recipient?.department ?? live[0]?.department;
 		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
-			this.handoverFollowUps(owner, items, department);
+			this.handoverFollowUps(owner, live, department);
 			return;
 		}
-		this.insertFollowUps(owner, items, "steer", department);
+		this.insertFollowUps(owner, live, "steer", department);
+	}
+
+	/** Merge surviving follow-up texts while stripping any stale pre-rendered `[Capacity]` / `[Tail-alert]` footers. */
+	private mergeCleanFollowUpTexts(items: readonly QueuedFollowUp[]): string {
+		return mergeFollowUpTexts(items.map((entry) => ({ text: stripCapacityFooter(entry.text) })));
+	}
+
+	/** Acknowledge persisted boss buffers and durable deliverable receipt markers for notifications dropped as stale. */
+	private settleDroppedNotifications(owner: string, dropped: readonly QueuedFollowUp[]): void {
+		if (dropped.length === 0) return;
+		if (owner === "boss") {
+			this.host.acknowledgePersistedBossBuffer(dropped);
+		}
+		this.markReceiptsDoneFor(dropped);
+	}
+
+	/**
+	 * Unified pre-send staleness filter: reloads the live task ledger (failing open if `tasks.json` is corrupt/unreadable),
+	 * evicts notifications whose task state has moved on (closed, reworked, or superseded), and settles their persisted buffer
+	 * & durable receipt markers so they never resurrect on restart.
+	 */
+	private filterLiveNotifications(
+		owner: string,
+		items: readonly QueuedFollowUp[],
+	): { live: QueuedFollowUp[]; dropped: QueuedFollowUp[] } {
+		if (items.length === 0) return { live: [], dropped: [] };
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) {
+			return { live: [...items], dropped: [] };
+		}
+		const live: QueuedFollowUp[] = [];
+		const dropped: QueuedFollowUp[] = [];
+		for (const item of items) {
+			const res = pruneQueuedNotification(item, this.host.assignedTasks, stripCapacityFooter);
+			if (res.keep) live.push(res.keep);
+			if (res.dropped.length > 0) dropped.push(...res.dropped);
+		}
+		if (dropped.length > 0) {
+			this.settleDroppedNotifications(owner, dropped);
+		}
+		return { live, dropped };
+	}
+
+	/** Filter collected wait-barrier receipts against the live ledger and settle durable markers for dropped stale entries. */
+	private filterLiveBarrierReceipts(
+		owner: string,
+		collected: readonly BufferedReceipt[],
+	): { live: BufferedReceipt[]; dropped: BufferedReceipt[] } {
+		if (collected.length === 0) return { live: [], dropped: [] };
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) {
+			return { live: [...collected], dropped: [] };
+		}
+		const live: BufferedReceipt[] = [];
+		const dropped: BufferedReceipt[] = [];
+		for (const item of collected) {
+			if (isNotificationStillValid(item.guard, this.host.assignedTasks)) {
+				live.push(item);
+			} else {
+				dropped.push(item);
+			}
+		}
+		if (dropped.length > 0) {
+			this.settleDroppedNotifications(
+				owner,
+				dropped.map((entry) => ({
+					text: entry.text,
+					...(entry.taskId ? { taskId: entry.taskId } : {}),
+					...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+					...(entry.guard ? { guard: entry.guard } : {}),
+				})),
+			);
+		}
+		return { live, dropped };
+	}
+
+	/**
+	 * Eagerly evict stale queued/buffered notifications referencing `taskId` across all in-memory queues (`replayedBoss`,
+	 * `steerBatcher`, `followUpBatcher`, and `waitBarriers`) right after a lifecycle transition (`finish_task`, `rework_task`,
+	 * `deliver`, or turn-end settlement), settling their persisted buffers and receipt markers.
+	 */
+	evictStaleNotificationsForTask(taskId: string): number {
+		if (!taskId) return 0;
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) return 0;
+		const liveTasks = this.host.assignedTasks;
+		const referencesTask = (guard: NotificationGuard | undefined): boolean =>
+			Boolean(guard && guard.taskId === taskId);
+		const pruneEntry = (item: QueuedFollowUp) => {
+			if (item.mergedItems && item.mergedItems.length > 0) {
+				if (!item.mergedItems.some((part) => referencesTask(part.guard))) {
+					return { keep: item, dropped: [] };
+				}
+				return pruneQueuedNotification(item, liveTasks, stripCapacityFooter);
+			}
+			if (!referencesTask(item.guard)) return { keep: item, dropped: [] };
+			return pruneQueuedNotification(item, liveTasks, stripCapacityFooter);
+		};
+
+		let evicted = 0;
+		const droppedReplay = this.host.pruneReplayedBoss(pruneEntry);
+		if (droppedReplay.length > 0) {
+			evicted += droppedReplay.length;
+			this.settleDroppedNotifications("boss", droppedReplay);
+		}
+		const owners = new Set([
+			...this.host.steerBatcher.owners(),
+			...this.host.followUpBatcher.owners(),
+		]);
+		for (const owner of owners) {
+			const droppedSteer = this.host.steerBatcher.prune(pruneEntry, owner);
+			const droppedFollow = this.host.followUpBatcher.prune(pruneEntry, owner);
+			const dropped = [...droppedSteer, ...droppedFollow];
+			if (dropped.length > 0) {
+				evicted += dropped.length;
+				this.settleDroppedNotifications(owner, dropped);
+			}
+			if (!this.host.steerBatcher.has(owner) && !this.host.followUpBatcher.has(owner)) {
+				this.cancelIdleCoalesce(owner);
+			}
+		}
+		const droppedBarrier = this.host.waitBarriers.evictCollected(
+			(receipt) => referencesTask(receipt.guard) && !isNotificationStillValid(receipt.guard, liveTasks),
+		);
+		if (droppedBarrier.length > 0) {
+			evicted += droppedBarrier.length;
+			this.markReceiptsDoneFor(
+				droppedBarrier.map((entry) => ({
+					text: entry.text,
+					...(entry.taskId ? { taskId: entry.taskId } : {}),
+					...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+				})),
+			);
+		}
+		return evicted;
 	}
 
 	/**
@@ -311,6 +466,7 @@ export class DeliveryController {
 				text,
 				...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
 				...(entry.receiptsDone?.length ? { receiptsDone: [...entry.receiptsDone] } : {}),
+				...(entry.guard ? { guard: entry.guard } : {}),
 			};
 			if (this.host.closing || this.host.stopped) {
 				// A pending startup can fail after shutdown has already drained the buffers. Persist without waking anyone.
@@ -331,6 +487,11 @@ export class DeliveryController {
 	}
 
 	private buildCapacityInput(owner: string): CapacityInput | undefined {
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) {
+			// Fail closed on capacity claims when `tasks.json` is corrupt/unreadable: never claim "0/N busy (idle)" or block receipt delivery.
+			return undefined;
+		}
 		let storedTasks: readonly StoredTask[];
 		try {
 			storedTasks = readTasks(this.host.paths);
@@ -429,25 +590,27 @@ export class DeliveryController {
 	}
 
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
-		const decorated = this.decorateOutboundPayload(owner, mergeFollowUpTexts(items));
+		const { live } = this.filterLiveNotifications(owner, items);
+		if (live.length === 0) return;
+		const decorated = this.decorateOutboundPayload(owner, this.mergeCleanFollowUpTexts(live));
 		// From `take` to `insert` resolving the batch is invisible to the buffers: a same-version replay in this window would queue a second copy into the
 		// very same insert, so the pair stays registered as in flight until the sink settles.
-		const settleInFlight = this.trackInFlight(owner, items);
+		const settleInFlight = this.trackInFlight(owner, live);
 		void this.host.pool.insert(owner, decorated.text, undefined, mode).then(
 			() => {
 				decorated.commit();
 				settleInFlight();
-				this.markReceiptsDoneFor(items);
+				this.markReceiptsDoneFor(live);
 			},
 			(error: unknown) => {
 				decorated.release();
 				settleInFlight();
 				if (error instanceof RackNotSentError) {
-					this.handoverFollowUps(owner, items, department, { text: decorated.text, footer: decorated.footer });
+					this.handoverFollowUps(owner, live, department, { text: decorated.text, footer: decorated.footer });
 					return;
 				}
-				const ids = items.flatMap((entry) => (entry.taskId ? [entry.taskId] : []));
-				this.noteUndelivered(items.length > 1 ? "aggregated receipt" : "receipt", owner, ids.join(", "));
+				const ids = live.flatMap((entry) => (entry.taskId ? [entry.taskId] : []));
+				this.noteUndelivered(live.length > 1 ? "aggregated receipt" : "receipt", owner, ids.join(", "));
 			},
 		);
 	}
@@ -607,6 +770,8 @@ export class DeliveryController {
 	 */
 	recoverPendingReceipts(): void {
 		if (this.host.closing || this.host.stopped) return;
+		this.host.reloadAssignedTasks();
+		if (this.host.taskStore.readFault !== undefined) return;
 		let pending: AssignedTaskRecord[];
 		try {
 			pending = [...this.host.assignedTasks.values()].filter(
@@ -633,6 +798,17 @@ export class DeliveryController {
 			}
 			const route = rec.assigner === "boss" || !rec.assignerDepartment ? "boss" : rec.assigner;
 			const acceptance = `[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${rec.taskId}" }) to settle it, or rework_task({ taskId: "${rec.taskId}", text }) to send it back for rework.`;
+			const recoveryGuard: NotificationGuard | undefined =
+				rec.state === "pending_review"
+					? {
+							category: "deliver",
+							taskId: rec.taskId,
+							...(rec.stateRevision !== undefined ? { taskRevision: rec.stateRevision } : {}),
+							deliverableVersion: version,
+							reworkCount: rec.reworkCount ?? 0,
+							emittedAt: Date.now(),
+						}
+					: undefined;
 			const announceRecovery = (text: string, settleVersion?: number): void => {
 				if (route === "boss") {
 					const delivered = this.announceToBoss(text, false, {
@@ -640,6 +816,7 @@ export class DeliveryController {
 						settlesTask: true,
 						deferrable: true,
 						...(settleVersion === undefined ? {} : { receiptVersion: settleVersion }),
+						...(recoveryGuard ? { guard: recoveryGuard } : {}),
 					});
 					if (delivered && settleVersion !== undefined) this.markDeliverableReceiptDone(rec.taskId, settleVersion);
 				} else {
@@ -649,6 +826,7 @@ export class DeliveryController {
 						taskId: rec.taskId,
 						...(settleVersion === undefined ? {} : { receiptVersion: settleVersion }),
 						department: rec.assignerDepartment,
+						...(recoveryGuard ? { guard: recoveryGuard } : {}),
 					});
 				}
 			};
@@ -732,9 +910,21 @@ export class DeliveryController {
 		triggerMeta: ReceiptMeta,
 		settleNow: boolean,
 	): boolean {
-		const pairOf = (item: Pick<BufferedReceipt, "taskId" | "receiptVersion">): ReceiptMeta => ({
+		const filtered = this.filterLiveBarrierReceipts("boss", collected);
+		if (collected.length > 0 && filtered.live.length === 0) return true;
+		const activeCollected = filtered.live;
+		const bodiesOfAll = collected.map((item) => item.text).join("\n\n---\n\n");
+		const originalHeader = text === bodiesOfAll ? "" : text.slice(0, Math.max(0, text.length - bodiesOfAll.length));
+		const activeText =
+			filtered.dropped.length === 0
+				? text
+				: activeCollected.length === 1 && !originalHeader.includes("early wake") && !originalHeader.includes("timeout")
+					? activeCollected[0]!.text
+					: `${originalHeader}${activeCollected.map((item) => item.text).join("\n\n---\n\n")}`;
+		const pairOf = (item: Pick<BufferedReceipt, "taskId" | "receiptVersion" | "guard">): ReceiptMeta => ({
 			...(item.taskId ? { taskId: item.taskId } : {}),
 			...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+			...(item.guard ? { guard: item.guard } : {}),
 		});
 		const parked = (item: Pick<BufferedReceipt, "taskId" | "receiptVersion">): boolean =>
 			item.taskId !== undefined &&
@@ -742,23 +932,22 @@ export class DeliveryController {
 			this.hasBufferedReceipt("boss", item.taskId, item.receiptVersion);
 		// One snapshot before any delivery: `deliverBossDirect` flushes the parked copies it merges into its own payload, so re-checking inside the loop
 		// let an item that had already left inside a sibling payload look "fresh" again and be sent a second time.
-		const parkedAtRelease = collected.map((item) => parked(item));
+		const parkedAtRelease = activeCollected.map((item) => parked(item));
 		// Per receipt when any pair is parked, and also when an urgent receipt released a batch that still holds routine copies: merging them into one
 		// aggregate would upgrade those routine receipts to a steer and interrupt the boss's current turn for an unrelated closeout.
-		const split = parkedAtRelease.some(Boolean) || (urgent && collected.some((item) => item.urgent !== true));
+		const split = parkedAtRelease.some(Boolean) || (urgent && activeCollected.some((item) => item.urgent !== true));
 		if (split) {
 			// The batch header (early wake / timeout / interrupted note plus the still-in-flight list) belongs to no single receipt, so it rides on the first
 			// copy handed to the sink. It is burned on the first attempt, not on the first success: a parked/refused copy keeps that text and a second copy
 			// carrying the header again made the boss read the same early-wake preamble twice.
-			const bodies = collected.map((item) => item.text).join("\n\n---\n\n");
-			const header = text === bodies ? "" : text.slice(0, Math.max(0, text.length - bodies.length));
+			const header = originalHeader;
 			const triggerPairKnown = triggerMeta.taskId !== undefined && triggerMeta.receiptVersion !== undefined;
 			const isTrigger = (item: BufferedReceipt): boolean =>
 				item.taskId === triggerMeta.taskId && item.receiptVersion === triggerMeta.receiptVersion;
 			let sent = 0;
 			let triggerSent = false;
 			let headerUsed = false;
-			for (const [index, item] of collected.entries()) {
+			for (const [index, item] of activeCollected.entries()) {
 				// Its own parked copy delivers this body and settles its marker; a second copy here would duplicate the text.
 				if (parkedAtRelease[index]) continue;
 				const pair = pairOf(item);
@@ -777,9 +966,23 @@ export class DeliveryController {
 			if (triggerPairKnown) return triggerSent;
 			return sent > 0;
 		}
-		const done = this.barrierReceiptsDone(collected);
-		const delivered = this.deliverBossDirect(text, urgent, { ...triggerMeta, ...(done.length ? { receiptsDone: done } : {}) });
-		if (delivered && settleNow) this.markReceiptsDoneFor([{ text, receiptsDone: done }]);
+		const done = this.barrierReceiptsDone(activeCollected);
+		const mergedParts: QueuedFollowUp[] | undefined =
+			activeCollected.length > 1
+				? activeCollected.map((entry) => ({
+						text: entry.text,
+						...(entry.taskId ? { taskId: entry.taskId } : {}),
+						...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+						...(entry.guard ? { guard: entry.guard } : {}),
+					}))
+				: undefined;
+		const singleGuard = activeCollected.length === 1 ? activeCollected[0]!.guard : undefined;
+		const delivered = this.deliverBossDirect(activeText, urgent, {
+			...triggerMeta,
+			...(done.length ? { receiptsDone: done } : {}),
+			...(mergedParts ? { mergedItems: mergedParts, guard: undefined } : singleGuard ? { guard: singleGuard } : {}),
+		});
+		if (delivered && settleNow) this.markReceiptsDoneFor([{ text: activeText, receiptsDone: done }]);
 		return delivered;
 	}
 
@@ -809,27 +1012,47 @@ export class DeliveryController {
 		return done;
 	}
 
-	/** Refill a merged boss block as ONE synthetic item that still carries every versioned marker pair it was made from. */
-	private refillBossBuffer(payload: string, carried: readonly QueuedFollowUp[]): void {
+	/** Build a synthetic refill item preserving individual `guard` / `mergedItems` so stale parts can still be evicted before the next flush. */
+	private buildSyntheticRefillItem(payload: string, carried: readonly QueuedFollowUp[]): QueuedFollowUp {
 		const receipts = this.receiptsDoneOf(carried);
-		const item: QueuedFollowUp = { text: payload, ...(receipts.length > 0 ? { receiptsDone: receipts } : {}) };
+		const flatParts: QueuedFollowUp[] = [];
+		for (const entry of carried) {
+			if (entry.mergedItems && entry.mergedItems.length > 0) flatParts.push(...entry.mergedItems);
+			else flatParts.push(entry);
+		}
+		const single = flatParts.length === 1 ? flatParts[0] : undefined;
+		return {
+			text: payload,
+			...(single?.taskId ? { taskId: single.taskId } : {}),
+			...(single?.receiptVersion !== undefined ? { receiptVersion: single.receiptVersion } : {}),
+			...(single?.persistedId ? { persistedId: single.persistedId } : {}),
+			...(single?.guard ? { guard: single.guard } : {}),
+			...(receipts.length > 0 ? { receiptsDone: receipts } : {}),
+			...(flatParts.length > 1 ? { mergedItems: flatParts } : {}),
+		};
+	}
+
+	/** Refill a merged boss block as ONE synthetic item that still carries every versioned marker pair and guard it was made from. */
+	private refillBossBuffer(payload: string, carried: readonly QueuedFollowUp[]): void {
+		const item = this.buildSyntheticRefillItem(payload, carried);
 		const outcome = this.host.followUpBatcher.enqueue("boss", item, { allowSteer: false });
 		// Extreme edge: this refill pushes the existing buffer to the steer threshold; the handed-out merged text is merely buffered again (threshold >= 2),
 		// so content, order and marker attribution still hold.
 		if (outcome.action === "steer") {
-			const again = this.host.followUpBatcher.enqueue("boss", { ...item, text: outcome.text }, { allowSteer: false });
+			const combined = this.buildSyntheticRefillItem(outcome.text, outcome.items);
+			const again = this.host.followUpBatcher.enqueue("boss", combined, { allowSteer: false });
 			if (again.action === "steer") this.host.options.onWarning?.(`failed to backfill the boss receipt buffer; the receipt is lost: ${clipText(outcome.text, 80, "")}`);
 		}
 	}
 
 	private requeueBossPayload(payload: string, carried: readonly QueuedFollowUp[] = []): void {
-		const receipts = this.receiptsDoneOf(carried);
-		const item: QueuedFollowUp = { text: payload, ...(receipts.length > 0 ? { receiptsDone: receipts } : {}) };
+		const item = this.buildSyntheticRefillItem(payload, carried);
 		const outcome = this.host.followUpBatcher.enqueue("boss", item);
 		// Extreme edge: this refill pushes the existing buffer exactly to the threshold, so `enqueue` hands the whole queue out. The queue is empty then,
 		// and pushing the handed-out merged text back as one item is merely buffered (threshold >= 2): content, order and attribution still hold.
 		if (outcome.action === "steer") {
-			const again = this.host.followUpBatcher.enqueue("boss", { ...item, text: outcome.text });
+			const combined = this.buildSyntheticRefillItem(outcome.text, outcome.items);
+			const again = this.host.followUpBatcher.enqueue("boss", combined);
 			if (again.action === "steer") this.host.options.onWarning?.(`failed to backfill the boss receipt buffer; the receipt is lost: ${clipText(outcome.text, 80, "")}`);
 		}
 	}
@@ -852,12 +1075,17 @@ export class DeliveryController {
 			return false;
 		}
 		// The versioned markers travel with the item: parking it in an in-memory batcher settles nothing, the `flushFollowUps` that really delivers it does.
-		const item: QueuedFollowUp = {
+		const rawItem: QueuedFollowUp = {
 			text,
 			...(meta.taskId ? { taskId: meta.taskId } : {}),
 			...(meta.receiptVersion !== undefined ? { receiptVersion: meta.receiptVersion } : {}),
 			...(meta.receiptsDone?.length ? { receiptsDone: meta.receiptsDone } : {}),
+			...(meta.guard ? { guard: meta.guard } : {}),
+			...(meta.mergedItems?.length ? { mergedItems: meta.mergedItems } : {}),
 		};
+		const incoming = this.filterLiveNotifications("boss", [rawItem]);
+		if (incoming.live.length === 0) return true;
+		const item = incoming.live[0]!;
 		const mode: BossDelivery = this.host.config.bossDelivery === "auto"
 			? (urgent ? "steer" : "queue")
 			: this.host.config.bossDelivery;
@@ -878,17 +1106,19 @@ export class DeliveryController {
 				return false;
 			}
 			const existing = this.host.steerBatcher.flush("boss");
-			const parts = existing ? [existing.text, text] : [text];
-			const payload = parts.join("\n\n---\n\n");
+			const { live } = this.filterLiveNotifications("boss", [...(existing?.items ?? []), item]);
+			if (live.length === 0) return true;
+			const payload = this.mergeCleanFollowUpTexts(live);
 			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
 			if (!this.deliverToBossWithCapacity(payload, "steer")) {
 				// The injected block keeps the swapped-out items' attribution: refilling with the text alone left their markers unreachable forever.
-				this.requeueBossPayload(stripCapacityFooter(payload), [...(existing?.items ?? []), item]);
+				this.requeueBossPayload(stripCapacityFooter(payload), live);
 				return false;
 			}
+			this.host.acknowledgePersistedBossBuffer(live);
 			// The merged payload carried the swapped-out items' bodies too (their markers pointed at the copy inside this payload), so settling only `item`
 			// left them pending and the next restart replayed an already delivered v1 body as a generic notice.
-			this.markReceiptsDoneFor([...(existing?.items ?? []), item]);
+			this.markReceiptsDoneFor(live);
 			return true;
 		}
 		if (this.host.bossState === "running") {
@@ -916,22 +1146,24 @@ export class DeliveryController {
 		}
 		const existingSteer = this.host.steerBatcher.flush("boss");
 		const existingFollowUp = this.host.followUpBatcher.flush("boss");
-		const parts: string[] = [];
-		if (existingSteer) parts.push(existingSteer.text);
-		if (existingFollowUp) parts.push(existingFollowUp.text);
-		parts.push(text);
-		// Manual concatenation uses the same separator as `mergeFollowUpTexts`; `existing*.text` may itself already be a merged result.
-		const payload = parts.join("\n\n---\n\n");
+		const { live } = this.filterLiveNotifications("boss", [
+			...(existingSteer?.items ?? []),
+			...(existingFollowUp?.items ?? []),
+			item,
+		]);
+		if (live.length === 0) return true;
+		const payload = this.mergeCleanFollowUpTexts(live);
 		// What is refilled is the merged block, not `existing.items`: the boss side only consumes the body; splitting it would shuffle order and
 		// lose this `text`'s own attribution. After refilling, the buffer holds only this one item, so the next `flush`
 		// runs `mergeFollowUpTexts([{ text: payload }])`, which is the original text for a single element — no second `---` appears.
 		if (!this.deliverToBossWithCapacity(payload, "queue")) {
-			this.requeueBossPayload(stripCapacityFooter(payload), [...(existingSteer?.items ?? []), ...(existingFollowUp?.items ?? []), item]);
+			this.requeueBossPayload(stripCapacityFooter(payload), live);
 			return false;
 		}
+		this.host.acknowledgePersistedBossBuffer(live);
 		// The boss queue/file is durable: this text really left this process, so the markers it carried are settled here exactly once — including the
 		// already parked copies merged into this payload, whose markers still pointed at that copy.
-		this.markReceiptsDoneFor([...(existingSteer?.items ?? []), ...(existingFollowUp?.items ?? []), item]);
+		this.markReceiptsDoneFor(live);
 		return true;
 	}
 
@@ -946,18 +1178,23 @@ export class DeliveryController {
 				...(item.taskId ? { taskId: item.taskId } : {}),
 				...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
 				...(item.receiptsDone?.length ? { receiptsDone: item.receiptsDone } : {}),
+				...(item.guard ? { guard: item.guard } : {}),
+				...(item.mergedItems?.length ? { mergedItems: item.mergedItems } : {}),
 			});
 			return;
 		}
+		const filtered = this.filterLiveNotifications(owner, [item]);
+		if (filtered.live.length === 0) return;
+		const liveItem = filtered.live[0]!;
 		const recipient = this.host.reload().members[owner];
-		const department = item.department || recipient?.department;
+		const department = liveItem.department || recipient?.department;
 		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
-			this.handoverFollowUps(owner, [item], department);
+			this.handoverFollowUps(owner, [liveItem], department);
 			return;
 		}
 		const isRunning = this.host.tracker.get(owner)?.state === "running";
 		if (isRunning) {
-			const outcome = this.host.followUpBatcher.enqueue(owner, item);
+			const outcome = this.host.followUpBatcher.enqueue(owner, liveItem);
 			if (outcome.action === "steer") {
 				this.insertFollowUps(owner, outcome.items, "steer", department);
 			}
@@ -965,11 +1202,11 @@ export class DeliveryController {
 		}
 		if (this.idleCoalesceTimers.has(owner)) {
 			// An idle steer wake-up burst is already coalescing for this manager; fold this follow-up into the same batch.
-			this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
+			this.host.followUpBatcher.enqueue(owner, liveItem, { allowSteer: false });
 			return;
 		}
 		const existing = this.host.followUpBatcher.flush(owner);
-		this.insertFollowUps(owner, [...(existing?.items ?? []), item], "followUp", department);
+		this.insertFollowUps(owner, [...(existing?.items ?? []), liveItem], "followUp", department);
 	}
 
 	flushSteers(owner: string): boolean {
@@ -977,16 +1214,19 @@ export class DeliveryController {
 		this.cancelIdleCoalesce("boss");
 		const flushed = this.host.steerBatcher.flush("boss");
 		if (!flushed) return false;
-		if (!this.deliverToBossWithCapacity(flushed.text, "steer")) {
+		const { live } = this.filterLiveNotifications("boss", flushed.items);
+		if (live.length === 0) return false;
+		const payload = this.mergeCleanFollowUpTexts(live);
+		if (!this.deliverToBossWithCapacity(payload, "steer")) {
 			// The whole batch refills as ONE synthetic item — the historical contract the extension suite pins (five buffered messages come back as a single
 			// merged follow-up, never five items that immediately re-trigger a steer). Attribution is kept by folding every item's task/version pair into
-			// `receiptsDone`, so the next real flush settles exactly those markers and the aggregate never clears a bare task id.
-			this.refillBossBuffer(stripCapacityFooter(flushed.text), flushed.items);
+			// `receiptsDone` and per-item guards into `mergedItems`, so the next real flush can still evict stale items and settles only the live markers.
+			this.refillBossBuffer(stripCapacityFooter(payload), live);
 			return false;
 		}
-		this.host.acknowledgePersistedBossBuffer(flushed.items);
+		this.host.acknowledgePersistedBossBuffer(live);
 		// The steer batch really landed in the durable boss queue: the versioned markers of every item settle exactly at this point.
-		this.markReceiptsDoneFor(flushed.items);
+		this.markReceiptsDoneFor(live);
 		return true;
 	}
 
@@ -1000,16 +1240,20 @@ export class DeliveryController {
 			const steers = this.host.steerBatcher.flush("boss");
 			const flushed = this.host.followUpBatcher.flush("boss");
 			if (replayed.length === 0 && !steers && !flushed) return false;
-			const deliveredItems = [...replayed, ...(steers?.items ?? []), ...(flushed?.items ?? [])];
-			const payload = mergeFollowUpTexts(deliveredItems);
-			const delivery: BossDelivery = steers ? "steer" : "queue";
-			// Only an explicit `false` from `deliverToBoss` means the front end is unreachable: all sources must then be refilled in order,
+			const liveReplayed = this.filterLiveNotifications("boss", replayed).live;
+			const liveSteers = this.filterLiveNotifications("boss", steers?.items ?? []).live;
+			const liveFlushed = this.filterLiveNotifications("boss", flushed?.items ?? []).live;
+			const deliveredItems = [...liveReplayed, ...liveSteers, ...liveFlushed];
+			if (deliveredItems.length === 0) return false;
+			const payload = this.mergeCleanFollowUpTexts(deliveredItems);
+			const delivery: BossDelivery = liveSteers.length > 0 ? "steer" : "queue";
+			// Only an explicit `false` from `deliverToBoss` means the front end is unreachable: all surviving sources must then be refilled in order,
 			// otherwise dequeued items are lost for good (the old implementation always returning true was exactly this pitfall).
 			if (!this.deliverToBossWithCapacity(payload, delivery)) {
-				this.host.restoreReplayedBoss(replayed);
-				if (steers) for (const entry of steers.items) this.host.steerBatcher.enqueue("boss", entry);
+				this.host.restoreReplayedBoss(liveReplayed);
+				for (const entry of liveSteers) this.host.steerBatcher.enqueue("boss", entry);
 				// On refill the auto-steer threshold must be disabled, otherwise with bossDelivery="queue" the 5th refill after >=5 items would drop the first 5 for good.
-				if (flushed) for (const entry of flushed.items) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
+				for (const entry of liveFlushed) this.host.followUpBatcher.enqueue("boss", entry, { allowSteer: false });
 				return false;
 			}
 			this.host.acknowledgePersistedBossBuffer(deliveredItems);
@@ -1019,13 +1263,15 @@ export class DeliveryController {
 		}
 		const flushed = this.host.followUpBatcher.flush(owner);
 		if (!flushed) return false;
+		const { live } = this.filterLiveNotifications(owner, flushed.items);
+		if (live.length === 0) return false;
 		const recipient = this.host.reload().members[owner];
-		const department = recipient?.department ?? flushed.items[0]?.department;
+		const department = recipient?.department ?? live[0]?.department;
 		if (!recipient || this.host.stoppingMembers.has(owner) || this.host.pausedTarget(owner)) {
-			this.handoverFollowUps(owner, flushed.items, department);
+			this.handoverFollowUps(owner, live, department);
 			return false;
 		}
-		this.insertFollowUps(owner, flushed.items, "followUp", department);
+		this.insertFollowUps(owner, live, "followUp", department);
 		return true;
 	}
 
@@ -1036,7 +1282,7 @@ export class DeliveryController {
 	announceToBoss(
 		text: string,
 		urgent = false,
-		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number } = {},
+		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number; guard?: NotificationGuard } = {},
 	): boolean {
 		const barriers = this.host.waitBarriers;
 		// The marker must travel on every route: handing the text to a bare `deliverBossDirect` dropped taskId/receiptVersion, so a same-version replay after this
@@ -1044,6 +1290,7 @@ export class DeliveryController {
 		const meta: ReceiptMeta = {
 			...(opts.taskId ? { taskId: opts.taskId } : {}),
 			...(opts.receiptVersion !== undefined ? { receiptVersion: opts.receiptVersion } : {}),
+			...(opts.guard ? { guard: opts.guard } : {}),
 		};
 		// No barrier, or neither urgent nor settling (e.g. rejected items that cannot be classed into this batch keep the old path) → keep existing delivery semantics.
 		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
@@ -1054,6 +1301,7 @@ export class DeliveryController {
 		if (opts.settlesTask !== undefined) receipt.settlesTask = opts.settlesTask;
 		if (opts.deferrable !== undefined) receipt.deferrable = opts.deferrable;
 		if (opts.receiptVersion !== undefined) receipt.receiptVersion = opts.receiptVersion;
+		if (opts.guard) receipt.guard = opts.guard;
 		const outcome = barriers.intercept("boss", receipt);
 		if (outcome.action === "flush") {
 			return this.deliverBarrierBatch(outcome.collected, outcome.text, outcome.urgent, meta, true);
@@ -1145,17 +1393,30 @@ export class DeliveryController {
 	): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] } {
 		const released = this.host.waitBarriers.release(owner, reason);
 		if (!released) return { hadBarrier: false, delivered: false, parked: false, remaining: [] };
-		if (deliver && released.text) {
-			let payload = released.text;
-			if (reason === "timeout" && released.remaining.length > 0) {
-				const progress = this.formatActiveProgress(owner, new Set(released.remaining));
+		this.host.reloadAssignedTasks();
+		const ledgerReadable = this.host.taskStore.readFault === undefined;
+		const liveRemaining = ledgerReadable
+			? released.remaining.filter((id) => {
+					const rec = this.host.assignedTasks.get(id);
+					if (rec) return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
+					return this.host.pending.has(id);
+				})
+			: released.remaining;
+		const filtered = this.filterLiveBarrierReceipts(owner, released.collected);
+		if (deliver && filtered.live.length > 0) {
+			let payload =
+				filtered.dropped.length === 0 && liveRemaining.length === released.remaining.length && released.text
+					? released.text
+					: formatBarrierBatch(filtered.live, { reason, total: released.total, remaining: liveRemaining });
+			if (reason === "timeout" && liveRemaining.length > 0) {
+				const progress = this.formatActiveProgress(owner, new Set(liveRemaining));
 				if (progress) payload = `${payload}\n\n[IN-FLIGHT PROGRESS]\n${progress}`;
 			}
 			// Route the released aggregate exactly like a barrier release does: the collected receipts keep their versioned markers until each real sink
 			// settles them, so a manager parking the batch in memory still owes the notice after a crash.
 			const routed = this.deliverBarrierRelease(
-				{ owner, text: payload, collected: released.collected },
-				released.collected[0]?.taskId ?? "",
+				{ owner, text: payload, collected: filtered.live },
+				filtered.live[0]?.taskId ?? "",
 			);
 			// `delivered` must mirror the real route: a refused or unroutable release still owes its markers, so reporting `true` here let the caller
 			// stop treating the batch as outstanding while the notice had never left. `parked` is the other half of that truth: the copy is owned by an
@@ -1165,21 +1426,24 @@ export class DeliveryController {
 				hadBarrier: true,
 				delivered: routed === "delivered",
 				parked: routed === "parked",
-				remaining: released.remaining,
+				remaining: liveRemaining,
 			};
 		}
-		return { hadBarrier: true, delivered: false, parked: false, remaining: released.remaining };
+		return { hadBarrier: true, delivered: false, parked: false, remaining: liveRemaining };
 	}
 
 	formatActiveProgress(owner = "boss", onlyTaskIds?: ReadonlySet<string>): string {
+		this.host.reloadAssignedTasks();
+		const ledgerReadable = this.host.taskStore.readFault === undefined;
 		const now = Date.now();
 		const lines: string[] = [];
 		for (const [taskId, task] of this.host.pending) {
 			if (onlyTaskIds && !onlyTaskIds.has(taskId)) continue;
 			const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 			if (!belongs) continue;
-			const status = this.host.tracker.get(task.target);
 			const rec = this.host.assignedTasks.get(taskId);
+			if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
+			const status = this.host.tracker.get(task.target);
 			const who = `${this.host.codenameOf(task.target)}(${task.target})`;
 			const state = status?.state ?? "queued";
 			const elapsed = formatDuration(Math.max(0, now - (task.started?.at ?? task.acceptedAt)));
@@ -1221,6 +1485,7 @@ export class DeliveryController {
 							text: item.text,
 							...(item.taskId ? { taskId: item.taskId } : {}),
 							...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+							...(item.guard ? { guard: item.guard } : {}),
 						},
 						{ allowSteer: false },
 					);
@@ -1255,6 +1520,7 @@ export class DeliveryController {
 			text: string;
 			receiptVersion?: number;
 			receiptsDone?: readonly { taskId: string; version: number }[];
+			guard?: NotificationGuard;
 		},
 		options?: { silent?: boolean },
 	): boolean {
@@ -1266,6 +1532,7 @@ export class DeliveryController {
 			text: item.text,
 			...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
 			...(item.receiptsDone?.length ? { receiptsDone: [...item.receiptsDone] } : {}),
+			...(item.guard ? { guard: item.guard } : {}),
 		};
 		// During shutdown `queueHandover` is a no-op by design; the buffer is already drained, so write straight to the book without waking anyone.
 		if (this.host.closing || this.host.stopped) {
@@ -1291,14 +1558,34 @@ export class DeliveryController {
 		taskId: string,
 	): ReceiptDelivery {
 		if (!entry.text) return "unroutable";
-		const receipts = this.barrierReceiptsDone(entry.collected);
-		// The merged text stands for every receipt in the batch: route it through the normal receipt path carrying their versioned markers, so each
+		const filtered = this.filterLiveBarrierReceipts(entry.owner, entry.collected);
+		if (entry.collected.length > 0 && filtered.live.length === 0) return "delivered";
+		const activeCollected = filtered.live;
+		const effectiveText =
+			filtered.dropped.length === 0
+				? entry.text
+				: activeCollected.length === 1
+					? activeCollected[0]!.text
+					: activeCollected.map((item) => item.text).join("\n\n---\n\n");
+		const receipts = this.barrierReceiptsDone(activeCollected);
+		const mergedParts: QueuedFollowUp[] | undefined =
+			activeCollected.length > 1
+				? activeCollected.map((item) => ({
+						text: item.text,
+						...(item.taskId ? { taskId: item.taskId } : {}),
+						...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+						...(item.guard ? { guard: item.guard } : {}),
+					}))
+				: undefined;
+		const singleGuard = activeCollected.length === 1 ? activeCollected[0]!.guard : undefined;
+		// The merged text stands for every surviving receipt in the batch: route it through the normal receipt path carrying their versioned markers, so each
 		// real sink (boss queue/file, manager insert, durable handover book) settles them and an in-memory park keeps them for the next recovery.
-		return this.routeReceipt(entry.owner, entry.text, {
+		return this.routeReceipt(entry.owner, effectiveText, {
 			from: "steward",
-			taskId,
+			taskId: activeCollected[0]?.taskId ?? taskId,
 			department: this.host.team.members[entry.owner]?.department,
 			...(receipts.length > 0 ? { receiptsDone: receipts } : {}),
+			...(mergedParts ? { mergedItems: mergedParts } : singleGuard ? { guard: singleGuard } : {}),
 		});
 	}
 
@@ -1326,6 +1613,21 @@ export class DeliveryController {
 		const taskLabel = status.taskId ? ` (task ${status.taskId})` : "";
 		const text = `Member ${member.codename} may be stuck${taskLabel}: ${status.note ?? "no progress for a long time"}. Check whether the task is still running.`;
 		if (route === "boss") this.host.planState.pushStall(text);
+		this.host.reloadAssignedTasks();
+		const liveRec = status.taskId ? this.host.assignedTasks.get(status.taskId) : undefined;
+		// Only attach a ledger-backed staleness guard when the task is tracked by the ledger or pending queue
+		// (synthetic tracker-only stalls with no ledger row must not self-evict on entry).
+		const stallGuard: NotificationGuard | undefined =
+			status.taskId && (liveRec || task)
+				? {
+						category: "stall",
+						taskId: status.taskId,
+						...(liveRec?.stateRevision !== undefined ? { taskRevision: liveRec.stateRevision } : {}),
+						...(liveRec?.deliverableVersion !== undefined ? { deliverableVersion: liveRec.deliverableVersion } : {}),
+						...(liveRec ? { reworkCount: liveRec.reworkCount ?? 0 } : {}),
+						emittedAt: Date.now(),
+					}
+				: undefined;
 		// Deliver (or write to the handover book) before emitting: the manager's presence/deliverability is a dependency of this delivery, so the check must happen
 		// before announcing "receipt out". An ambiguous delivery failure only warns to prevent duplicate handover.
 		const delivered = this.routeReceipt(route, messageFrom("steward", text), {
@@ -1335,6 +1637,7 @@ export class DeliveryController {
 			generation: task?.assignerGeneration,
 			urgent: true,
 			settlesTask: false,
+			...(stallGuard ? { guard: stallGuard } : {}),
 		});
 		const routeNote =
 			delivered === "handover"
@@ -1376,10 +1679,10 @@ export class DeliveryController {
 			settlesTask: meta.settlesTask,
 			// The buffered copy carries its own version: only that lets a released batch settle the right marker and makes a duplicate collection idempotent.
 			...(meta.receiptVersion === undefined ? {} : { receiptVersion: meta.receiptVersion }),
+			...(meta.guard ? { guard: meta.guard } : {}),
 		});
 		// A barrier-buffered text only lives in memory here: it is not a routing yet, so a versioned marker stays set until a real routing point settles it.
 		if (intercepted.action === "buffered") return "delivered";
-		const payload = intercepted.action === "flush" ? intercepted.text : text;
 		const isUrgent = intercepted.action === "flush" ? intercepted.urgent : urgent;
 		if (route === "boss") {
 			// A flushed batch carries every collected receipt's marker and could contain a copy that is already parked elsewhere: the shared helper keeps both
@@ -1387,15 +1690,40 @@ export class DeliveryController {
 			if (intercepted.action === "flush") {
 				// A released batch whose trigger copy stayed parked did not really route that marker: reporting a plain `delivered` there would let the caller
 				// treat the notice as out before the parked copy ever flushed, so the trigger's own sink acknowledgement decides.
-				return this.deliverBarrierBatch(intercepted.collected, payload, isUrgent, meta, false) ? "delivered" : "parked";
+				return this.deliverBarrierBatch(intercepted.collected, intercepted.text, isUrgent, meta, false) ? "delivered" : "parked";
 			}
 			// `deliverBossDirect` reports whether the payload really left this process; a copy parked in a batcher or refilled after a capacity refusal is
 			// still owed (its marker stays set), so it must not be reported as delivered either — `parked` says "in memory, not routed yet".
-			return this.deliverBossDirect(payload, isUrgent, meta) ? "delivered" : "parked";
+			return this.deliverBossDirect(text, isUrgent, meta) ? "delivered" : "parked";
 		}
-		const flushedDone = intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
-		const routedMeta: ReceiptMeta = { ...meta, ...(flushedDone.length ? { receiptsDone: flushedDone } : {}) };
-		return this.deliverMemberDirect(route, payload, { ...routedMeta, urgent: isUrgent });
+		if (intercepted.action === "flush") {
+			const filtered = this.filterLiveBarrierReceipts(route, intercepted.collected);
+			if (intercepted.collected.length > 0 && filtered.live.length === 0) return "delivered";
+			const payload =
+				filtered.dropped.length === 0
+					? intercepted.text
+					: filtered.live.length === 1
+						? filtered.live[0]!.text
+						: filtered.live.map((entry) => entry.text).join("\n\n---\n\n");
+			const flushedDone = this.barrierReceiptsDone(filtered.live);
+			const mergedParts: QueuedFollowUp[] | undefined =
+				filtered.live.length > 1
+					? filtered.live.map((entry) => ({
+							text: entry.text,
+							...(entry.taskId ? { taskId: entry.taskId } : {}),
+							...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+							...(entry.guard ? { guard: entry.guard } : {}),
+						}))
+					: undefined;
+			const singleGuard = filtered.live.length === 1 ? filtered.live[0]!.guard : undefined;
+			const routedMeta: ReceiptMeta = {
+				...meta,
+				...(flushedDone.length ? { receiptsDone: flushedDone } : {}),
+				...(mergedParts ? { mergedItems: mergedParts, guard: undefined } : singleGuard ? { guard: singleGuard } : {}),
+			};
+			return this.deliverMemberDirect(route, payload, { ...routedMeta, urgent: isUrgent });
+		}
+		return this.deliverMemberDirect(route, text, { ...meta, urgent: isUrgent });
 	}
 
 	deliverMemberDirect(
@@ -1433,7 +1761,7 @@ export class DeliveryController {
 				}
 			}
 		}
-		const item = {
+		const rawItem = {
 			kind: "receipt" as const,
 			from: meta.from ?? "?",
 			to: effectiveRoute || route,
@@ -1441,6 +1769,17 @@ export class DeliveryController {
 			text,
 			...(meta.receiptVersion !== undefined ? { receiptVersion: meta.receiptVersion } : {}),
 			...(meta.receiptsDone?.length ? { receiptsDone: meta.receiptsDone } : {}),
+			...(meta.guard ? { guard: meta.guard } : {}),
+			...(meta.mergedItems?.length ? { mergedItems: meta.mergedItems } : {}),
+		};
+		const filtered = this.filterLiveNotifications(effectiveRoute || route, [rawItem]);
+		if (filtered.live.length === 0) return "delivered";
+		const liveItem = filtered.live[0]!;
+		const item = {
+			...rawItem,
+			text: liveItem.text,
+			...(liveItem.receiptsDone ? { receiptsDone: liveItem.receiptsDone } : {}),
+			...(liveItem.mergedItems ? { mergedItems: liveItem.mergedItems } : {}),
 		};
 		// A replayed receipt must not be parked twice: an identical copy already sitting in the manager's in-memory batch goes out once at the real flush,
 		// and queueing the replay too would put the very same text into that insert. The marker stays set until that flush settles it by version.
@@ -1462,13 +1801,15 @@ export class DeliveryController {
 					const isRunning = this.host.tracker.get(effectiveRoute)?.state === "running";
 					if (!isRunning && this.coalesceConfig().delayMs > 0) {
 						this.host.steerBatcher.enqueue(effectiveRoute, {
-							text,
+							text: item.text,
 							kind: "receipt",
 							from: meta.from,
 							taskId: meta.taskId,
 							department,
 							receiptVersion: meta.receiptVersion,
-							...(meta.receiptsDone?.length ? { receiptsDone: meta.receiptsDone } : {}),
+							...(item.receiptsDone?.length ? { receiptsDone: item.receiptsDone } : {}),
+							...(item.guard ? { guard: item.guard } : {}),
+							...(item.mergedItems?.length ? { mergedItems: item.mergedItems } : {}),
 						});
 						this.scheduleIdleCoalesce(effectiveRoute, () => this.flushManagerIdleSteers(effectiveRoute));
 						return "delivered";
@@ -1482,7 +1823,7 @@ export class DeliveryController {
 			}
 			const settleInFlight = this.trackInFlight(effectiveRoute, [item]);
 			void this.host.pool
-				.insert(effectiveRoute, text, undefined, meta.urgent === true ? "steer" : "followUp")
+				.insert(effectiveRoute, item.text, undefined, meta.urgent === true ? "steer" : "followUp")
 				.then(
 					() => {
 						settleInFlight();
@@ -1496,7 +1837,8 @@ export class DeliveryController {
 			return "delivered";
 		}
 		// Only a handover item that really landed in the durable book counts as routed (its versioned markers are settled here, not before).
-		if (this.host.queueHandover(department, item)) this.markReceiptsDoneFor([item]);
+		const { mergedItems: _ignoredMerged, ...handoverItem } = item;
+		if (this.host.queueHandover(department, handoverItem)) this.markReceiptsDoneFor([item]);
 		return department ? "handover" : "unroutable";
 	}
 
@@ -1606,6 +1948,8 @@ export class DeliveryController {
 			assignerDepartment?: string;
 			deliverableVersion?: number;
 			deliverablePath?: string;
+			stateRevision?: number;
+			reworkCount?: number;
 		} | undefined;
 		// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 		let unregisteredReason: string | undefined;
@@ -1744,6 +2088,8 @@ export class DeliveryController {
 									assignerDepartment: rec.assignerDepartment,
 									deliverableVersion: committedVersion,
 									...(rec.deliverablePath ? { deliverablePath: rec.deliverablePath } : {}),
+									...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
+									reworkCount: rec.reworkCount ?? 0,
 								},
 							};
 						}
@@ -1889,6 +2235,7 @@ export class DeliveryController {
 					tasks.delete(doneTaskId);
 				} else {
 					rec.state = "pending_review";
+					bumpTaskStateRevision(rec);
 				}
 				markDirty();
 				// Pass the in-lock snapshot: another front end may have changed assigner/reassigned the task inside the lock, so the pre-reload `routeTask` cannot be reused.
@@ -1899,6 +2246,8 @@ export class DeliveryController {
 						assignerDepartment: rec.assignerDepartment,
 						...(committed !== undefined ? { deliverableVersion: committed.version } : {}),
 						...(committed !== undefined ? { deliverablePath: committed.path } : {}),
+						...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
+						reworkCount: rec.reworkCount ?? 0,
 					},
 				};
 			}, {
@@ -2031,24 +2380,40 @@ export class DeliveryController {
 						// unsettled, so retire it here and release the batch when it was the last one, otherwise the collected copy would never be delivered.
 						const released = event.taskId ? this.host.waitBarriers.retireTarget(recoveredRoute, event.taskId) : undefined;
 						if (released) this.deliverBarrierRelease(released, released.collected[0]?.taskId ?? "");
-					} else if (recoveredRoute === "boss") {
-						const routed = this.announceToBoss(recoveredText, false, {
-							...(event.taskId ? { taskId: event.taskId } : {}),
-							settlesTask: true,
-							deferrable: true,
-							...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
-						});
-						// The boss queue is durable, so queueing already means routed; a barrier-buffered copy is not (it would be lost on a stop), so the marker stays.
-						if (routed && event.taskId && replayedReceiptPendingVersion !== undefined) {
-							this.markDeliverableReceiptDone(event.taskId, replayedReceiptPendingVersion);
-						}
 					} else {
-						// A manager receipt can only sit in an in-memory batcher here: the marker stays set until the real routing point (insert success,
-						// durable handover, or the batcher flush) settles it by version, so a crash before that still recovers the notice.
-						this.deliverReceipt(recoveredRoute, recoveredText, {
-							...(event.taskId ? { taskId: event.taskId } : {}),
-							...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
-						});
+						const replayedLive = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
+						const replayedGuard: NotificationGuard | undefined =
+							event.taskId && replayedLive?.state === "pending_review"
+								? {
+										category: "deliver",
+										taskId: event.taskId,
+										...(replayedLive.stateRevision !== undefined ? { taskRevision: replayedLive.stateRevision } : {}),
+										deliverableVersion: version,
+										reworkCount: replayedLive.reworkCount ?? 0,
+										emittedAt: Date.now(),
+									}
+								: undefined;
+						if (recoveredRoute === "boss") {
+							const routed = this.announceToBoss(recoveredText, false, {
+								...(event.taskId ? { taskId: event.taskId } : {}),
+								settlesTask: true,
+								deferrable: true,
+								...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
+								...(replayedGuard ? { guard: replayedGuard } : {}),
+							});
+							// The boss queue is durable, so queueing already means routed; a barrier-buffered copy is not (it would be lost on a stop), so the marker stays.
+							if (routed && event.taskId && replayedReceiptPendingVersion !== undefined) {
+								this.markDeliverableReceiptDone(event.taskId, replayedReceiptPendingVersion);
+							}
+						} else {
+							// A manager receipt can only sit in an in-memory batcher here: the marker stays set until the real routing point (insert success,
+							// durable handover, or the batcher flush) settles it by version, so a crash before that still recovers the notice.
+							this.deliverReceipt(recoveredRoute, recoveredText, {
+								...(event.taskId ? { taskId: event.taskId } : {}),
+								...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
+								...(replayedGuard ? { guard: replayedGuard } : {}),
+							});
+						}
 					}
 				}
 				return;
@@ -2086,6 +2451,8 @@ export class DeliveryController {
 				}
 			} else {
 				registeredRecord = mutation.value.record;
+				// A new delivery supersedes any still-buffered progress/blocker/stall (or older v1 deliver) for this task.
+				this.evictStaleNotificationsForTask(doneTaskId);
 				if (deliverable && outcome && !outcome.value && deliverableWriteError) {
 					// Honest fallback: the receipt carries the body, but no version was recorded, so the member must retry instead of believing "Delivered vN".
 					outcome.value = {
@@ -2227,6 +2594,34 @@ export class DeliveryController {
 			if (!settled || !event.taskId || deliverableVersion === undefined) return;
 			this.markDeliverableReceiptDone(event.taskId, deliverableVersion);
 		};
+		const liveTaskForGuard = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
+		const reportGuard: NotificationGuard = isDone
+			? settled && !isExplorerDone && event.taskId
+				? {
+						category: "deliver",
+						taskId: event.taskId,
+						...(registeredRecord?.stateRevision !== undefined
+							? { taskRevision: registeredRecord.stateRevision }
+							: liveTaskForGuard?.stateRevision !== undefined
+								? { taskRevision: liveTaskForGuard.stateRevision }
+								: {}),
+						...(deliverableVersion !== undefined ? { deliverableVersion } : {}),
+						reworkCount: registeredRecord?.reworkCount ?? liveTaskForGuard?.reworkCount ?? 0,
+						emittedAt: Date.now(),
+					}
+				: {
+						category: "system",
+						...(event.taskId ? { taskId: event.taskId } : {}),
+						emittedAt: Date.now(),
+					}
+			: {
+					category: isProgress ? "progress" : "blocker",
+					...(event.taskId ? { taskId: event.taskId } : {}),
+					...(liveTaskForGuard?.stateRevision !== undefined ? { taskRevision: liveTaskForGuard.stateRevision } : {}),
+					...(liveTaskForGuard?.deliverableVersion !== undefined ? { deliverableVersion: liveTaskForGuard.deliverableVersion } : {}),
+					...(liveTaskForGuard ? { reworkCount: liveTaskForGuard.reworkCount ?? 0 } : {}),
+					emittedAt: Date.now(),
+				};
 
 		if (shouldGoBoss) {
 			this.host.emitViz({
@@ -2262,6 +2657,7 @@ export class DeliveryController {
 				deferrable: isDone && !escalate,
 				// The buffered copy carries its own marker version, so only a real routing settles it.
 				...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+				guard: reportGuard,
 			});
 			// A barrier-buffered receipt only lives in memory: it counts as routed only once `announceToBoss` really handed it over (or flushed the batch).
 			if (routed) markReceiptDone();
@@ -2314,6 +2710,7 @@ export class DeliveryController {
 			text: fullText,
 			// Version-scoped settlement: a batched receipt must not clear a marker that a newer submission set in the meantime.
 			...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+			guard: reportGuard,
 		};
 		if (!isProgress && !isDone) {
 			this.host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
@@ -2330,6 +2727,7 @@ export class DeliveryController {
 					taskId: event.taskId,
 					department: targetDept,
 					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+					guard: reportGuard,
 				});
 				markReceiptDone();
 				return;
@@ -2346,6 +2744,7 @@ export class DeliveryController {
 					// A completion receipt of an escalated alert must likewise arrive immediately.
 					deferrable: isDone && !escalate,
 					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+					guard: reportGuard,
 				})
 				: undefined;
 			if (intercepted?.action === "buffered") {
@@ -2353,9 +2752,42 @@ export class DeliveryController {
 				// a restart still recovers the acceptance notice. The batch's real release (flush/release/handover) settles it by version.
 				return;
 			}
-			const payload = intercepted && intercepted.action === "flush" ? intercepted.text : fullText;
+			let payload = fullText;
+			let flushedReceipts: { taskId: string; version: number }[] = [];
+			let flushedMergedItems: QueuedFollowUp[] | undefined;
+			let flushedGuard: NotificationGuard | undefined = reportGuard;
+			if (intercepted && intercepted.action === "flush") {
+				const filtered = this.filterLiveBarrierReceipts(recipient.name, intercepted.collected);
+				if (intercepted.collected.length > 0 && filtered.live.length === 0) {
+					markReceiptDone();
+					return;
+				}
+				payload =
+					filtered.dropped.length === 0
+						? intercepted.text
+						: filtered.live.length === 1
+							? filtered.live[0]!.text
+							: filtered.live.map((entry) => entry.text).join("\n\n---\n\n");
+				flushedReceipts = this.barrierReceiptsDone(filtered.live);
+				if (filtered.live.length > 1) {
+					flushedMergedItems = filtered.live.map((entry) => ({
+						text: entry.text,
+						...(entry.taskId ? { taskId: entry.taskId } : {}),
+						...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+						...(entry.guard ? { guard: entry.guard } : {}),
+					}));
+					flushedGuard = undefined;
+				} else if (filtered.live.length === 1) {
+					flushedGuard = filtered.live[0]!.guard;
+				}
+			} else {
+				const singleCheck = this.filterLiveNotifications(recipient.name, [item]);
+				if (singleCheck.live.length === 0) {
+					markReceiptDone();
+					return;
+				}
+			}
 			// Every receipt merged into a flushed batch counts as routed exactly when that batch really leaves (or lands in a durable queue).
-			const flushedReceipts = intercepted && intercepted.action === "flush" ? this.barrierReceiptsDone(intercepted.collected) : [];
 			const settleFlushed = (): void => {
 				if (flushedReceipts.length > 0) this.markReceiptsDoneFor([{ text: payload, receiptsDone: flushedReceipts }]);
 			};
@@ -2370,6 +2802,7 @@ export class DeliveryController {
 						department: targetDept,
 						...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 						...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
+						...(flushedMergedItems ? { mergedItems: flushedMergedItems } : flushedGuard ? { guard: flushedGuard } : {}),
 					});
 					this.scheduleIdleCoalesce(recipient.name, () => this.flushManagerIdleSteers(recipient.name));
 					// The marker stays set here on purpose: the item only lives in the in-memory batcher, and clearing it before the batch really reaches the

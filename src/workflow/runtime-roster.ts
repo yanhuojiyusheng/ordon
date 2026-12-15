@@ -73,7 +73,7 @@ import {
 	type HandoverItem,
 } from "./handover.js";
 import { messageFrom, type HireInput, type HireResult, type QueuedTask, type RuntimeHost } from "./runtime-types.js";
-import type { QueuedFollowUp } from "./followup-batch.js";
+import { isNotificationStillValid, type QueuedFollowUp } from "./followup-batch.js";
 import {
 	type ArchiveFile,
 	type ArchiveTask,
@@ -1153,6 +1153,15 @@ export class RosterController {
 				if (!manager) break;
 				try {
 					if (this.host.pausedTarget(manager.name)) break;
+					if (item.guard) {
+						this.host.reloadAssignedTasks();
+						if (this.host.taskStore.readFault === undefined && !isNotificationStillValid(item.guard, this.host.assignedTasks)) {
+							if (!acknowledgeHandover(this.host.paths, department, item.id)) break;
+							const markers = this.handoverReceiptMarkers(item);
+							if (markers.length > 0) this.host.settleReceiptMarkers?.(markers);
+							continue;
+						}
+					}
 					await this.host.pool.insert(manager.name, renderHandover(item), `${department}:${item.id}`);
 					const stillCurrent = this.handoverManager(department);
 					if (this.host.stopped || this.host.closing) break;

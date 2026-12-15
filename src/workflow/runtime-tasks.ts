@@ -58,7 +58,7 @@ import {
 	validatePlanAction,
 	type TaskPlanSnapshot,
 } from "./task-plan.js";
-import type { BufferedReceipt } from "./wait-barrier.js";
+import type { BufferedReceipt, NotificationGuard } from "./wait-barrier.js";
 import {
 	clearTaskRun,
 	isTaskReportSettled,
@@ -70,6 +70,7 @@ import {
 	type TaskStart,
 } from "./task-journal.js";
 import {
+	bumpTaskStateRevision,
 	readTaskLedger,
 	toRunSnapshot,
 	type TaskLedgerUnpersistedReason,
@@ -934,7 +935,14 @@ export class TaskController {
 			});
 			const taskTag = explicitTaskId && !mentionsIdentifier(cleanText, explicitTaskId) ? ` (task ${explicitTaskId})` : "";
 			this.host.noteAwaitingReply(from, "boss");
-			this.host.announceToBoss(`[talk from ${fromLabel}]${taskTag}\n${cleanText}`, false);
+			this.host.announceToBoss(`[talk from ${fromLabel}]${taskTag}\n${cleanText}`, false, {
+				...(explicitTaskId ? { taskId: explicitTaskId } : {}),
+				guard: {
+					category: "talk",
+					...(explicitTaskId ? { taskId: explicitTaskId } : {}),
+					emittedAt: Date.now(),
+				},
+			});
 			return { ok: true, target: "boss", codename: "boss", message: "Message sent to boss." };
 		}
 
@@ -990,7 +998,13 @@ export class TaskController {
 				text: talkMessage,
 				kind: "receipt",
 				from: fromLabel,
+				...(explicitTaskId ? { taskId: explicitTaskId } : {}),
 				department: target.department,
+				guard: {
+					category: "talk",
+					...(explicitTaskId ? { taskId: explicitTaskId } : {}),
+					emittedAt: Date.now(),
+				},
 			});
 		} else {
 			this.host.markTalkDeliveryInFlight(target.name, true);
@@ -1369,6 +1383,7 @@ export class TaskController {
 						plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
 						rec.lastReworkText = storedReworkText;
+						bumpTaskStateRevision(rec);
 						persistedReworkText = true;
 						this.backfillPriorReportKey(rec);
 						markDirty();
@@ -1376,6 +1391,7 @@ export class TaskController {
 					}
 					if (rec.state === "pending_review") {
 						const nextReworkCount = (rec.reworkCount ?? 0) + 1;
+						delete rec.deliverableReceiptPending;
 						if (pending && started && dirReady) {
 							rec.state = "active";
 							rec.reportedDone = false;
@@ -1384,6 +1400,7 @@ export class TaskController {
 							rec.metricStatus = undefined;
 							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
+							bumpTaskStateRevision(rec);
 							markDirty();
 							return { id: taskId, kind: "R3", plan, delivery };
 						}
@@ -1397,6 +1414,7 @@ export class TaskController {
 							rec.metricStatus = undefined;
 							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
+							bumpTaskStateRevision(rec);
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
 							this.backfillPriorReportKey(rec);
 							markDirty();
@@ -1410,6 +1428,7 @@ export class TaskController {
 							rec.metricStatus = undefined;
 							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
+							bumpTaskStateRevision(rec);
 							rec.run.reworkPrompt = plan.prompt;
 							if (!rec.run.reworkWorktree && pending.reworkWorktree) rec.run.reworkWorktree = pending.reworkWorktree;
 							this.backfillPriorReportKey(rec);
@@ -1424,6 +1443,7 @@ export class TaskController {
 							rec.metricStatus = undefined;
 							rec.lastReworkText = storedReworkText;
 							rec.reworkCount = nextReworkCount;
+							bumpTaskStateRevision(rec);
 							markDirty();
 							return { id: taskId, kind: "R2b", plan, delivery };
 						}
@@ -1432,17 +1452,20 @@ export class TaskController {
 						rec.metricStatus = undefined;
 						rec.lastReworkText = storedReworkText;
 						rec.reworkCount = nextReworkCount;
+						bumpTaskStateRevision(rec);
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 						markDirty();
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (activeOrphan) {
+						delete rec.deliverableReceiptPending;
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
 						rec.lastReworkText = storedReworkText;
 						rec.reworkCount = (rec.reworkCount ?? 0) + 1;
+						bumpTaskStateRevision(rec);
 						rec.generation = plan.pending.generation;
 						if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 						markDirty();
@@ -1749,6 +1772,9 @@ export class TaskController {
 		// The two clearing points above (success-only dedicated transaction, accepted-text backfill) both ran before this refresh, so
 		// the persisted {planDone,planTotal} fallback can no longer be read back from the dropped plan.
 		this.host.refreshMemberPlanStatus(target.name);
+		// Rework supersedes any buffered prior-round deliver/progress/blocker/stall notifications for this task.
+		this.host.evictStaleNotificationsForTask(taskId);
+		this.host.armTailAlertWake();
 		this.host.emitViz({
 			kind: "message",
 			from,
@@ -3145,6 +3171,8 @@ export class TaskController {
 		}
 
 		const finalRec = removedRecord;
+		// Eagerly evict any stale buffered/replayed/barrier notifications referencing this just-settled task before waking waiters.
+		this.host.evictStaleNotificationsForTask(cleanId);
 		if (finalRec.assignerDepartment) {
 			try {
 				removeHandoverByTaskId(this.host.paths, finalRec.assignerDepartment, cleanId);
@@ -3596,6 +3624,7 @@ export class TaskController {
 					// Delete the old body only after the ledger is really persisted; if the ledger write fails, the old ledger must still point at the old body.
 					oldBodyPath = taskFilePath;
 				}
+				bumpTaskStateRevision(rec);
 				markDirty();
 			}, {
 				strict: true,
@@ -4011,6 +4040,7 @@ export class TaskController {
 					...(opts.readOnly ? { readOnly: true } : {}),
 					...(taskFile ? { taskFile } : {}),
 					state: "active",
+					stateRevision: 1,
 					reportPath,
 					createdAt: Date.now(),
 				});
@@ -4140,6 +4170,7 @@ export class TaskController {
 					...(opts.readOnly ? { readOnly: true } : {}),
 					...(taskFile ? { taskFile } : {}),
 					state: initialState,
+					stateRevision: 1,
 					reportPath,
 					createdAt: Date.now(),
 					generation: pendingTask.generation,
@@ -4850,6 +4881,7 @@ export class TaskController {
 						assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
 						text: pending.text,
 						state: previous && this.host.isSerialTask(target) ? "queued" : "active",
+						stateRevision: 1,
 						reportPath,
 						createdAt: Date.now(),
 						generation: pending.generation,
@@ -5493,6 +5525,7 @@ export class TaskController {
 				if (!this.host.closing) rec.metricStatus = metricStatus;
 				clearTaskRun(rec);
 				rec.state = "pending_review";
+				bumpTaskStateRevision(rec);
 				markDirty();
 			} else if (rec && error) {
 				if (preserveManagerActiveOnApiError && !reported) {
@@ -5504,6 +5537,7 @@ export class TaskController {
 					rec.reportPath = fallbackRoundReportPath;
 					rec.metricStatus = undefined;
 					clearTaskRun(rec);
+					bumpTaskStateRevision(rec);
 					keptActiveOnApiError = true;
 					markDirty();
 				} else {
@@ -5521,6 +5555,7 @@ export class TaskController {
 					}
 					if (!this.host.closing) rec.metricStatus = metricStatus;
 					clearTaskRun(rec);
+					bumpTaskStateRevision(rec);
 					markDirty();
 				}
 			}
@@ -5700,6 +5735,10 @@ export class TaskController {
 			return;
 		}
 		this.host.onChange();
+		// Evict obsolete in-flight progress/blocker/stall notifications for this task before delivering its round-end receipt.
+		if (!alreadyReportedDone) {
+			this.host.evictStaleNotificationsForTask(taskId);
+		}
 
 		const hasSettledDeliverable = Boolean(
 			alreadyReportedDone &&
@@ -5785,12 +5824,32 @@ export class TaskController {
 				taskId,
 				summary: error ? `Failed: ${error}` : summary,
 			});
+			const settleGuard: NotificationGuard = autoClosed
+				? { category: "system", taskId, emittedAt: Date.now() }
+				: assigned.state === "pending_review"
+					? {
+							category: "deliver",
+							taskId,
+							...(assigned.stateRevision !== undefined ? { taskRevision: assigned.stateRevision } : {}),
+							...(assigned.deliverableVersion !== undefined ? { deliverableVersion: assigned.deliverableVersion } : {}),
+							reworkCount: assigned.reworkCount ?? 0,
+							emittedAt: Date.now(),
+						}
+					: {
+							category: "blocker",
+							taskId,
+							...(assigned.stateRevision !== undefined ? { taskRevision: assigned.stateRevision } : {}),
+							...(assigned.deliverableVersion !== undefined ? { deliverableVersion: assigned.deliverableVersion } : {}),
+							reworkCount: assigned.reworkCount ?? 0,
+							emittedAt: Date.now(),
+						};
 			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
 				from: this.host.codenameOf(target),
 				taskId,
 				department: pending.assignerDepartment,
 				generation: pending.assignerGeneration,
 				urgent: Boolean(error || cleanupWarning),
+				guard: settleGuard,
 			});
 		}
 	}

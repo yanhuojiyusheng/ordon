@@ -77,6 +77,8 @@ export interface UnifiedTaskRecord {
  /* Task-scoped handover notes (newest-first, bounded to MAX_NOTES_CHARS; preserved across rework and auto-cleaned when finish_task removes the task). */
 	notes?: string[];
 	reportedDone?: boolean;
+	/** Monotonic state revision bumped on create, deliver/turn-end, rework, and contract update; used to discard stale queued notifications before injection. */
+	stateRevision?: number;
 	createdAt: number;
  /* Roster generation of the executor (avoids cross-file joins). */
 	generation?: number;
@@ -108,6 +110,15 @@ export interface WorktreeClaim {
   * `stop()`), so a claim left behind by a stopped in-process instance is not kept forever by `ownerPid === process.pid`.
 	 */
 	ownerInstanceId?: string;
+}
+
+export function bumpTaskStateRevision(rec: Pick<UnifiedTaskRecord, "stateRevision">): number {
+	const next =
+		typeof rec.stateRevision === "number" && Number.isFinite(rec.stateRevision) && rec.stateRevision >= 1
+			? Math.floor(rec.stateRevision) + 1
+			: 1;
+	rec.stateRevision = next;
+	return next;
 }
 
 type LegacyAssignedRecord = Omit<UnifiedTaskRecord, "generation" | "run">;
@@ -546,6 +557,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.reworkCount = Math.floor(entry.reworkCount);
 				} else {
 					delete rec.reworkCount;
+				}
+				if (typeof entry.stateRevision === "number" && Number.isFinite(entry.stateRevision) && entry.stateRevision >= 1) {
+					rec.stateRevision = Math.floor(entry.stateRevision);
+				} else {
+					delete rec.stateRevision;
 				}
 				if (typeof entry.deliverableVersion === "number" && Number.isFinite(entry.deliverableVersion) && entry.deliverableVersion >= 1) {
 					rec.deliverableVersion = Math.floor(entry.deliverableVersion);
