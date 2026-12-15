@@ -3,7 +3,24 @@ import { Type } from "typebox";
 import type { DelegateTaskItem } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
+const dependencyItemSchema = Type.Object({
+	taskId: Type.String({
+		description: "Upstream taskId (or a sibling item's batch key inside create_task({ tasks }))",
+	}),
+	condition: Type.Union(
+		[Type.Literal("delivered"), Type.Literal("accepted"), Type.Literal("merged")],
+		{
+			description: 'Gate condition: "delivered" (upstream submitted deliverable), "accepted" (upstream settled done), or "merged" (upstream worktree merged into target branch; non-worktree tasks satisfy on done)',
+		},
+	),
+});
+
 const taskItemSchema = Type.Object({
+	key: Type.Optional(
+		Type.String({
+			description: "Optional (batch mode): local alias within this tasks[] call so downstream siblings can reference it in dependsOn[].taskId",
+		}),
+	),
 	target: Type.String({ description: "Required: recipient (name or codename) — only your direct subordinates in this department (including managers of direct sub-departments) or peer members (direct reports of the same parent and sibling managers)" }),
 	title: Type.Optional(
 		Type.String({
@@ -24,6 +41,11 @@ const taskItemSchema = Type.Object({
 	reviewOf: Type.Optional(
 		Type.String({
 			description: "Optional: formal review link to an open pending_review taskId under your scope; forces readOnly: true, auto-attaches worktree/deliverable pointers, moves the subject to [READY] REVIEWING, and auto-closes on deliver with verdict write-back.",
+		}),
+	),
+	dependsOn: Type.Optional(
+		Type.Array(dependencyItemSchema, {
+			description: 'Optional: upstream execution dependencies — task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh branch HEAD. Cannot be combined with reviewOf.',
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
@@ -78,6 +100,11 @@ const parameters = Type.Object({
 			description: "Optional: formal review link to an open pending_review taskId under your scope; forces readOnly: true, auto-attaches worktree/deliverable pointers, moves the subject to [READY] REVIEWING, and auto-closes on deliver with verdict write-back.",
 		}),
 	),
+	dependsOn: Type.Optional(
+		Type.Array(dependencyItemSchema, {
+			description: 'Optional: upstream execution dependencies — task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh branch HEAD. Cannot be combined with reviewOf.',
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
 		Type.Array(Type.String(), {
@@ -127,6 +154,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
 				params.reviewOf !== undefined ||
+				params.dependsOn !== undefined ||
 				params.files !== undefined ||
 				params.writeScope !== undefined ||
 				params.context !== undefined ||
@@ -143,12 +171,14 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					return refused("create_task tasks must be a non-empty array.");
 				}
 				const items: DelegateTaskItem[] = params.tasks.map((item) => ({
+					...(item.key?.trim() ? { key: item.key.trim() } : {}),
 					target: item.target,
 					task: item.goal ?? "",
 					...(item.goal !== undefined ? { goal: item.goal } : {}),
 					...(item.title !== undefined ? { title: item.title } : {}),
 					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 					...(item.reviewOf?.trim() ? { reviewOf: item.reviewOf.trim() } : {}),
+					...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
 					...(item.files ? { files: item.files } : {}),
 					...(item.writeScope ? { writeScope: item.writeScope } : {}),
 					...(item.context ? { context: item.context } : {}),
@@ -194,6 +224,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.title !== undefined ? { title: params.title } : {}),
 					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
 					...(params.reviewOf?.trim() ? { reviewOf: params.reviewOf.trim() } : {}),
+					...(params.dependsOn?.length ? { dependsOn: params.dependsOn } : {}),
 					...(params.files ? { files: params.files } : {}),
 					...(params.writeScope ? { writeScope: params.writeScope } : {}),
 					...(params.context ? { context: params.context } : {}),

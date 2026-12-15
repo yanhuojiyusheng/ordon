@@ -4,11 +4,33 @@ import { Type } from "typebox";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import {
+	formatDependencySummary,
+	planBatchDependencyOrder,
+	type TaskDependency,
+} from "../../workflow/task-deps.js";
 import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 
 const SELF_TARGETS = new Set(["boss", "self", "me"]);
 
+const dependencyItemSchema = Type.Object({
+	taskId: Type.String({
+		description: "Upstream taskId (or a sibling item's batch key inside create_task({ tasks }))",
+	}),
+	condition: Type.Union(
+		[Type.Literal("delivered"), Type.Literal("accepted"), Type.Literal("merged")],
+		{
+			description: 'Gate condition: "delivered" (upstream submitted deliverable), "accepted" (upstream settled done), or "merged" (upstream worktree merged into target branch; non-worktree tasks satisfy on done)',
+		},
+	),
+});
+
 const taskItemSchema = Type.Object({
+	key: Type.Optional(
+		Type.String({
+			description: '[optional, batch mode] Local alias within this tasks[] call so downstream siblings in the same batch can reference it in dependsOn[].taskId',
+		}),
+	),
 	target: Type.String({
 		description: '[required] Recipient: "boss" creates a root task for the current user requirement; a member name or codename assigns a sub-task',
 	}),
@@ -31,6 +53,11 @@ const taskItemSchema = Type.Object({
 	reviewOf: Type.Optional(
 		Type.String({
 			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
+		}),
+	),
+	dependsOn: Type.Optional(
+		Type.Array(dependencyItemSchema, {
+			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
@@ -92,6 +119,11 @@ const parameters = Type.Object({
 			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
 		}),
 	),
+	dependsOn: Type.Optional(
+		Type.Array(dependencyItemSchema, {
+			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
 		Type.Array(Type.String(), {
@@ -125,17 +157,19 @@ const parameters = Type.Object({
 	tasks: Type.Optional(
 		Type.Array(taskItemSchema, {
 			minItems: 1,
-			description: "[batch mode] Dispatch several tasks in one call (mutually exclusive with top-level target/goal). Items run sequentially so same-batch file-boundary overlaps are caught; a failing item does not block valid siblings and each item's result is returned.",
+			description: "[batch mode] Dispatch several tasks in one call (mutually exclusive with top-level target/goal). Supports intra-batch key aliases in dependsOn for single-call DAG scheduling (topologically ordered, cycles rejected upfront); a failing item does not block independent siblings.",
 		}),
 	),
 });
 
 interface BossTaskItemInput {
+	key?: string;
 	target: string;
 	title?: string;
 	goal?: string;
 	parentTaskId?: string;
 	reviewOf?: string;
+	dependsOn?: TaskDependency[];
 	files?: string[];
 	writeScope?: string[];
 	context?: string;
@@ -148,12 +182,15 @@ interface BossTaskItemInput {
 
 interface BossBatchItemOutcome {
 	index: number;
+	key?: string;
 	target: string;
 	ok: boolean;
 	status: "accepted" | "blocked" | "error";
 	codename?: string;
 	taskId?: string;
 	reportPath?: string;
+	waitingDependency?: boolean;
+	unmetDependencies?: TaskDependency[];
 	warnings?: string[];
 	message: string;
 }
@@ -239,6 +276,7 @@ async function dispatchOneBossTask(
 			title: item.title,
 			parentTaskId: item.parentTaskId,
 			...(rawReviewOf ? { reviewOf: rawReviewOf } : {}),
+			...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
 			files: item.files,
 			writeScope: item.writeScope,
 			context: item.context,
@@ -254,16 +292,21 @@ async function dispatchOneBossTask(
 		const textMsg =
 			result.target === "boss"
 				? `Created root task taskId=${result.taskId}.`
-				: result.reviewOf
-					? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}`
-					: `Created task for ${codename}, taskId=${result.taskId} (report: ${result.reportPath}).${warnBlock}`;
+				: result.waitingDependency
+					? `Queued task for ${codename}, taskId=${result.taskId} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}`
+					: result.reviewOf
+						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}`
+						: `Created task for ${codename}, taskId=${result.taskId} (report: ${result.reportPath}).${warnBlock}`;
 		return {
 			outcome: {
 				index,
+				...(item.key?.trim() ? { key: item.key.trim() } : {}),
 				target: result.target,
 				codename,
 				taskId: result.taskId,
 				reportPath: result.reportPath,
+				...(result.waitingDependency ? { waitingDependency: true } : {}),
+				...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
 				ok: true,
 				status: "accepted",
@@ -304,6 +347,7 @@ export function createCreateTaskTool(
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
 				params.reviewOf !== undefined ||
+				params.dependsOn !== undefined ||
 				params.files !== undefined ||
 				params.writeScope !== undefined ||
 				params.context !== undefined ||
@@ -333,11 +377,57 @@ export function createCreateTaskTool(
 						isError: true,
 					};
 				}
-				const results: BossBatchItemOutcome[] = [];
-				for (let i = 0; i < params.tasks.length; i += 1) {
-					const { outcome } = await dispatchOneBossTask(runtime, params.tasks[i]!, i);
-					results.push(outcome);
+				let plan: { order: number[]; keyToIndex: Map<string, number> };
+				try {
+					plan = planBatchDependencyOrder(params.tasks);
+				} catch (error) {
+					return {
+						content: [{ type: "text", text: (error as Error).message }],
+						details: { ok: false, status: "error" },
+						isError: true,
+					};
 				}
+				const resultsByIndex = new Array<BossBatchItemOutcome>(params.tasks.length);
+				const resolvedKeys = new Map<string, string>();
+				const failedKeys = new Map<string, string>();
+				for (const i of plan.order) {
+					const rawItem = params.tasks[i]!;
+					const itemKey = rawItem.key?.trim() || undefined;
+					let failedUpstream: string | undefined;
+					const resolvedDeps: TaskDependency[] | undefined = rawItem.dependsOn?.map((dep) => {
+						const ref = dep.taskId.trim();
+						if (failedKeys.has(ref)) {
+							failedUpstream = `upstream batch key "${ref}" failed (${failedKeys.get(ref)})`;
+							return dep;
+						}
+						const mapped = resolvedKeys.get(ref);
+						return mapped ? { taskId: mapped, condition: dep.condition } : dep;
+					});
+					if (failedUpstream) {
+						const failOutcome: BossBatchItemOutcome = {
+							index: i,
+							...(itemKey ? { key: itemKey } : {}),
+							target: rawItem.target,
+							ok: false,
+							status: "error",
+							message: `create_task skipped: ${failedUpstream}.`,
+						};
+						resultsByIndex[i] = failOutcome;
+						if (itemKey) failedKeys.set(itemKey, failOutcome.message);
+						continue;
+					}
+					const { outcome } = await dispatchOneBossTask(
+						runtime,
+						resolvedDeps ? { ...rawItem, dependsOn: resolvedDeps } : rawItem,
+						i,
+					);
+					resultsByIndex[i] = outcome;
+					if (itemKey) {
+						if (outcome.ok && outcome.taskId) resolvedKeys.set(itemKey, outcome.taskId);
+						else failedKeys.set(itemKey, outcome.message);
+					}
+				}
+				const results = resultsByIndex;
 				const succeeded = results.filter((r) => r.ok).length;
 				const failed = results.length - succeeded;
 				const taskIds = results.filter((r) => r.ok && r.taskId).map((r) => r.taskId!);
@@ -346,8 +436,12 @@ export function createCreateTaskTool(
 					`Batch create_task: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
 					...results.map((r) => {
 						if (r.ok) {
+							const keyPart = r.key ? ` [${r.key}]` : "";
+							const waitPart = r.waitingDependency
+								? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
+								: "";
 							const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
-							return `- [${r.index + 1}] OK ${r.codename ?? r.target} · taskId=${r.taskId}${warnPart}`;
+							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}`;
 						}
 						return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.message}`;
 					}),
@@ -382,6 +476,7 @@ export function createCreateTaskTool(
 					goal: params.goal,
 					parentTaskId: params.parentTaskId,
 					reviewOf: params.reviewOf,
+					dependsOn: params.dependsOn,
 					files: params.files,
 					writeScope: params.writeScope,
 					context: params.context,

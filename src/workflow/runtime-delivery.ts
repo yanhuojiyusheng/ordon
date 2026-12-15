@@ -11,6 +11,7 @@ import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import { findOutOfScopePaths } from "./brief.js";
+import { formatDependencySummary, planBatchDependencyOrder, type TaskDependency } from "./task-deps.js";
 import {
 	createTailAlertWake,
 	FooterDeltaTracker,
@@ -616,6 +617,9 @@ export class DeliveryController {
 				...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 				...(rec.reviewOfVersion !== undefined ? { reviewOfVersion: rec.reviewOfVersion } : {}),
 				...(rec.reviewVerdict ? { reviewVerdict: rec.reviewVerdict } : {}),
+				...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
+				...(rec.waitingDependency ? { waitingDependency: true } : {}),
+				...(rec.dependencyBlock ? { dependencyBlock: rec.dependencyBlock } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
@@ -1503,6 +1507,35 @@ export class DeliveryController {
 	}
 
 	/**
+	 * True when `taskId` is waiting on dependencies owned by `owner` and can still auto-activate without human/superior
+	 * intervention (every unmet edge is `delivered` on a live in-flight upstream or transitively auto-runnable upstream).
+	 */
+	private isAutoRunnableDependentTask(owner: string, taskId: string, visited = new Set<string>()): boolean {
+		if (visited.has(taskId)) return false;
+		visited.add(taskId);
+		const rec = this.host.assignedTasks.get(taskId);
+		if (!rec || !rec.waitingDependency || rec.dependencyBlock) return false;
+		const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
+		if (!owned || !rec.dependsOn?.length) return false;
+		let hasActiveUpstream = false;
+		for (const dep of rec.dependsOn) {
+			const up = this.host.assignedTasks.get(dep.taskId);
+			if (!up) continue;
+			if (up.state === "pending_review" && up.reportedDone === true && dep.condition === "delivered") {
+				continue;
+			}
+			// `accepted` / `merged` gates require superior action, so waiting solely on them cannot self-progress.
+			if (dep.condition !== "delivered") return false;
+			if (this.host.pending.has(dep.taskId) || this.isAutoRunnableDependentTask(owner, dep.taskId, visited)) {
+				hasActiveUpstream = true;
+				continue;
+			}
+			return false;
+		}
+		return hasActiveUpstream;
+	}
+
+	/**
 	 * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running `bg_task`s, running/waiting members, pending hire approvals, or a talk sent in this turn).
 	 * Forbids wait when nothing matching is pending, avoiding an empty timer and useless wake-up loops.
 	 */
@@ -1516,17 +1549,33 @@ export class DeliveryController {
 				reason: "The team is paused; no need to wait. Call resume (or /steward resume) to continue work.",
 			};
 		}
+		this.host.reloadAssignedTasks();
 		const requestedTasks = request.tasks?.map((id) => id.trim()).filter(Boolean);
 		const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
 		const requestedEvents = request.events?.filter(Boolean);
 		const ownRunningBgIds = new Set(this.host.runningBgTaskIdsOf("boss"));
 
-		const hasOwnActiveTask = Boolean(requestedTasks?.some((id) => waitBarrierOwnedBy("boss", this.host.pending.get(id))));
+		const hasOwnActiveTask = Boolean(
+			requestedTasks?.some(
+				(id) => waitBarrierOwnedBy("boss", this.host.pending.get(id)) || this.isAutoRunnableDependentTask("boss", id),
+			),
+		);
 		const hasOwnRunningBg = Boolean(requestedBgTasks?.some((id) => ownRunningBgIds.has(id)));
 		if (requestedTasks?.length || requestedBgTasks?.length) {
 			// Same rule as armWaitBarrier: only in-flight targets owned by the caller count, otherwise someone else's in-flight tasks would be released first
 			// and then pruned by arm into skipped, while the receipt claims "all finished" — contrary to fact and inviting duplicate assignment.
 			if (!hasOwnActiveTask && !hasOwnRunningBg) {
+				const waitingOnManualDep = requestedTasks?.find((id) => this.host.assignedTasks.get(id)?.waitingDependency === true);
+				if (waitingOnManualDep) {
+					const rec = this.host.assignedTasks.get(waitingOnManualDep)!;
+					const depText = rec.dependencyBlock
+						? `blocked (${rec.dependencyBlock.reason})`
+						: `waiting on ${formatDependencySummary(rec.dependsOn ?? [])}`;
+					return {
+						allowed: false,
+						reason: `Task ${waitingOnManualDep} is ${depText} and cannot activate until its upstream task(s) are accepted/merged. Handle the upstream task first instead of waiting.`,
+					};
+				}
 				const stillInFlight = Boolean(requestedTasks?.some((id) => this.host.pending.has(id)));
 				if (stillInFlight) {
 					return {
@@ -1615,7 +1664,8 @@ export class DeliveryController {
 			return { armed: Boolean(entry), tracking: [] };
 		}
 		// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight member tasks and running bg_tasks owned by the caller.
-		const ownedByOwner = (id: string) => waitBarrierOwnedBy(owner, this.host.pending.get(id));
+		const ownedByOwner = (id: string) =>
+			waitBarrierOwnedBy(owner, this.host.pending.get(id)) || this.isAutoRunnableDependentTask(owner, id);
 		const ownBgIds = new Set(this.host.runningBgTaskIdsOf(owner));
 		const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
 		const activeTaskIds = hasExplicitTargets
@@ -2697,6 +2747,9 @@ export class DeliveryController {
 					}
 				},
 			});
+			if (mutation.applied && !this.host.closing) {
+				this.host.reconcileDependentTasks(doneTaskId);
+			}
 			if (mutation.applied && standaloneAutoClosedTask && !this.host.closing) {
 				void this.host
 					.releaseTemporaryAfterTask(sender.name, { actor: standaloneAutoCloseAssigner, triggeredByTaskId: doneTaskId })
@@ -4426,29 +4479,62 @@ export class DeliveryController {
 			if (event.tasks.length === 0) {
 				return { ok: false, text: "Refused: create_task tasks must be a non-empty array." };
 			}
-			const results: Array<{
+			let plan: { order: number[]; keyToIndex: Map<string, number> };
+			try {
+				plan = planBatchDependencyOrder(event.tasks);
+			} catch (error) {
+				return { ok: false, text: (error as Error).message };
+			}
+			const resultsByIndex = new Array<{
 				index: number;
+				key?: string;
 				target: string;
 				ok: boolean;
 				codename?: string;
 				taskId?: string;
 				reportPath?: string;
+				waitingDependency?: boolean;
+				unmetDependencies?: TaskDependency[];
 				warnings?: string[];
 				text: string;
-			}> = [];
-			for (let i = 0; i < event.tasks.length; i += 1) {
-				const item = event.tasks[i]!;
-				const itemTarget = String(item.target ?? "").trim();
-				const itemGoal = String(item.goal ?? item.task ?? "");
-				const itemReviewOf = item.reviewOf?.trim() || undefined;
+			}>(event.tasks.length);
+			const resolvedKeys = new Map<string, string>();
+			const failedKeys = new Map<string, string>();
+			for (const i of plan.order) {
+				const rawItem = event.tasks[i]!;
+				const itemKey = rawItem.key?.trim() || undefined;
+				const itemTarget = String(rawItem.target ?? "").trim();
+				const itemGoal = String(rawItem.goal ?? rawItem.task ?? "");
+				const itemReviewOf = rawItem.reviewOf?.trim() || undefined;
 				if (!itemTarget) {
-					results.push({ index: i, target: "", ok: false, text: "create_task requires a non-empty target." });
+					const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: "", ok: false, text: "create_task requires a non-empty target." };
+					resultsByIndex[i] = fail;
+					if (itemKey) failedKeys.set(itemKey, fail.text);
 					continue;
 				}
 				if (!itemGoal.trim() && !itemReviewOf) {
-					results.push({ index: i, target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf)." });
+					const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf)." };
+					resultsByIndex[i] = fail;
+					if (itemKey) failedKeys.set(itemKey, fail.text);
 					continue;
 				}
+				let failedUpstream: string | undefined;
+				const resolvedDeps: TaskDependency[] | undefined = rawItem.dependsOn?.map((dep) => {
+					const ref = dep.taskId.trim();
+					if (failedKeys.has(ref)) {
+						failedUpstream = `upstream batch key "${ref}" failed (${failedKeys.get(ref)})`;
+						return dep;
+					}
+					const mapped = resolvedKeys.get(ref);
+					return mapped ? { taskId: mapped, condition: dep.condition } : dep;
+				});
+				if (failedUpstream) {
+					const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: `create_task skipped: ${failedUpstream}.` };
+					resultsByIndex[i] = fail;
+					if (itemKey) failedKeys.set(itemKey, fail.text);
+					continue;
+				}
+				const item = resolvedDeps ? { ...rawItem, dependsOn: resolvedDeps } : rawItem;
 				const liveTeam = this.host.reload();
 				const liveManager = liveTeam.members[actor.name];
 				if (!liveManager || liveManager.name === "boss" || (liveManager.generation ?? 1) !== actor.generation) {
@@ -4456,25 +4542,39 @@ export class DeliveryController {
 				}
 				try {
 					const single = await this.delegateSingleTask(actor, liveManager, liveTeam, item);
-					results.push({
+					const rec = {
 						index: i,
+						...(itemKey ? { key: itemKey } : {}),
 						target: typeof single.details?.target === "string" ? single.details.target : itemTarget,
 						ok: single.ok,
 						...(typeof single.details?.codename === "string" ? { codename: single.details.codename } : {}),
 						...(typeof single.details?.taskId === "string" ? { taskId: single.details.taskId } : {}),
 						...(typeof single.details?.reportPath === "string" ? { reportPath: single.details.reportPath } : {}),
+						...(single.details?.waitingDependency === true ? { waitingDependency: true } : {}),
+						...(Array.isArray(single.details?.unmetDependencies)
+							? { unmetDependencies: single.details.unmetDependencies as TaskDependency[] }
+							: {}),
 						...(Array.isArray(single.details?.warnings) ? { warnings: single.details.warnings as string[] } : {}),
 						text: single.text,
-					});
+					};
+					resultsByIndex[i] = rec;
+					if (itemKey) {
+						if (rec.ok && rec.taskId) resolvedKeys.set(itemKey, rec.taskId);
+						else failedKeys.set(itemKey, rec.text);
+					}
 				} catch (error) {
-					results.push({
+					const fail = {
 						index: i,
+						...(itemKey ? { key: itemKey } : {}),
 						target: itemTarget,
 						ok: false,
 						text: `create_task failed: ${(error as Error).message}`,
-					});
+					};
+					resultsByIndex[i] = fail;
+					if (itemKey) failedKeys.set(itemKey, fail.text);
 				}
 			}
+			const results = resultsByIndex;
 			const succeeded = results.filter((r) => r.ok).length;
 			const failed = results.length - succeeded;
 			const taskIds = results.filter((r) => r.ok && r.taskId).map((r) => r.taskId!);
@@ -4482,8 +4582,12 @@ export class DeliveryController {
 				`Batch create_task: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
 				...results.map((r) => {
 					if (r.ok) {
+						const keyPart = r.key ? ` [${r.key}]` : "";
+						const waitPart = r.waitingDependency
+							? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
+							: "";
 						const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
-						return `- [${r.index + 1}] OK ${r.codename ?? r.target} · taskId=${r.taskId}${warnPart}`;
+						return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}`;
 					}
 					return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.text}`;
 				}),
@@ -4515,6 +4619,7 @@ export class DeliveryController {
 			title?: string;
 			parentTaskId?: string;
 			reviewOf?: string;
+			dependsOn?: TaskDependency[];
 			goal?: string;
 			files?: string[];
 			writeScope?: string[];
@@ -4537,11 +4642,13 @@ export class DeliveryController {
 			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
 		}
 		const reviewOf = item.reviewOf?.trim() || undefined;
-		const brief = item.title || item.parentTaskId || reviewOf || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
+		const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
+		const brief = item.title || item.parentTaskId || reviewOf || dependsOn || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
 			? {
 				...(item.title !== undefined ? { title: item.title } : {}),
 				...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 				...(reviewOf ? { reviewOf } : {}),
+				...(dependsOn ? { dependsOn } : {}),
 				files: item.files,
 				...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
 				context: item.context,
@@ -4558,9 +4665,11 @@ export class DeliveryController {
 		const loopHint = reverseTask
 			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 			: "";
-		const createdText = result.reviewOf
-			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${loopHint}`
-			: `Created task for ${target.codename} (task ${result.taskId}).${warn}${loopHint}`;
+		const createdText = result.waitingDependency
+			? `Queued task for ${target.codename} (task ${result.taskId}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${loopHint}`
+			: result.reviewOf
+				? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${loopHint}`
+				: `Created task for ${target.codename} (task ${result.taskId}).${warn}${loopHint}`;
 		return {
 			ok: true,
 			text: createdText,
@@ -4571,6 +4680,8 @@ export class DeliveryController {
 				reportPath: result.reportPath,
 				...(result.reviewOf ? { reviewOf: result.reviewOf } : {}),
 				...(result.reviewOfVersion !== undefined ? { reviewOfVersion: result.reviewOfVersion } : {}),
+				...(result.waitingDependency ? { waitingDependency: true } : {}),
+				...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
 			},
 		};

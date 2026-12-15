@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
+import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 import type { StewardLanguage } from "../i18n/index.js";
@@ -127,11 +128,11 @@ export function checkMemberWait(input: {
 	requestedTasks?: readonly string[];
 	requestedBgTasks?: readonly string[];
 	requestedEvents?: readonly WaitEventType[];
-	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
+	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string; waitingDependency?: boolean }>;
 }): { allowed: true } | { allowed: false; reason: string } {
 	const isManager = input.role === "manager";
 	const outgoingActive = isManager
-		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && (t.state === "active" || t.state === "queued"))
+		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && !t.waitingDependency && (t.state === "active" || t.state === "queued"))
 		: [];
 	const outgoingReview = isManager
 		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
@@ -357,11 +358,13 @@ export interface RackReply {
 
 /** One task contract inside a batched manager `create_task` (`delegate`) RPC payload. */
 export interface DelegateTaskItem {
+	key?: string;
 	target: string;
 	task: string;
 	title?: string;
 	parentTaskId?: string;
 	reviewOf?: string;
+	dependsOn?: TaskDependency[];
 	goal?: string;
 	files?: string[];
 	writeScope?: string[];
@@ -461,6 +464,7 @@ export type RackEvent =
 			title?: string;
 			parentTaskId?: string;
 			reviewOf?: string;
+			dependsOn?: TaskDependency[];
 			goal?: string;
 			files?: string[];
 			writeScope?: string[];

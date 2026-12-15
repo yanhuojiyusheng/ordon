@@ -20,6 +20,13 @@ import {
 	type ProfileSubject,
 } from "../workflow/member-profile.ts";
 import { clipText, formatNumberedNotes, redactCommandSecrets } from "../workflow/report.ts";
+import {
+	formatDependencySummary,
+	normalizeDependencyBlockLenient,
+	normalizeTaskDependenciesLenient,
+	type TaskDependency,
+	type TaskDependencyBlock,
+} from "../workflow/task-deps.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 
 export interface DiskTaskRecord {
@@ -34,6 +41,9 @@ export interface DiskTaskRecord {
 	rootTaskId?: string;
 	reviewOf?: string;
 	reviewOfVersion?: number;
+	dependsOn?: TaskDependency[];
+	waitingDependency?: boolean;
+	dependencyBlock?: TaskDependencyBlock;
 	reviewVerdict?: {
 		status?: string;
 		reviewer?: string;
@@ -564,6 +574,7 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	const blocked: Array<{ line: string; priority: number; createdAt: number }> = [];
 	const accept: Array<{ line: string; createdAt: number }> = [];
 	const reviewing: Array<{ line: string; createdAt: number }> = [];
+	const waitingDeps: Array<{ line: string; createdAt: number }> = [];
 
 	const activeReviewsBySubject = new Map<string, DiskTaskRecord[]>();
 	for (const rec of delegated) {
@@ -616,6 +627,21 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 			(!liveStatus.taskId || liveStatus.taskId === taskId)
 				? liveStatus.note?.trim() || (liveStatus.state === "dead" ? "process exited" : "no progress")
 				: undefined;
+
+		if (rec.waitingDependency === true) {
+			const depBlock = normalizeDependencyBlockLenient(rec.dependencyBlock);
+			if (depBlock) {
+				const reason = cleanDiskReadyLine(depBlock.reason, 60) ?? "upstream dependency blocked";
+				const cols = [taskId, target, ...(label ? [label] : []), `dependency blocked: ${reason}`];
+				blocked.push({ line: `  ${cols.join("  ")}`, priority: 1, createdAt });
+			} else {
+				const deps = normalizeTaskDependenciesLenient(rec.dependsOn);
+				if (deps) {
+					waitingDeps.push({ line: `  ${taskId} -> ${formatDependencySummary(deps)}`, createdAt });
+				}
+			}
+			continue;
+		}
 
 		let blockReason: string | undefined;
 		let priority = 99;
@@ -741,24 +767,33 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		}
 	}
 
-	if (blocked.length === 0 && accept.length === 0 && reviewing.length === 0) {
+	if (blocked.length === 0 && accept.length === 0 && reviewing.length === 0 && waitingDeps.length === 0) {
 		return "[READY]\n(no tasks awaiting acceptance or blocked)";
 	}
 	blocked.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
 	accept.sort((a, b) => a.createdAt - b.createdAt);
 	reviewing.sort((a, b) => a.createdAt - b.createdAt);
-	const lines: string[] = ["[READY]"];
-	if (blocked.length > 0) {
-		lines.push(`BLOCKED (${blocked.length})`);
-		for (const row of blocked) lines.push(row.line);
+	waitingDeps.sort((a, b) => a.createdAt - b.createdAt);
+	const lines: string[] = [];
+	if (blocked.length > 0 || accept.length > 0 || reviewing.length > 0) {
+		lines.push("[READY]");
+		if (blocked.length > 0) {
+			lines.push(`BLOCKED (${blocked.length})`);
+			for (const row of blocked) lines.push(row.line);
+		}
+		if (accept.length > 0) {
+			lines.push(`ACCEPT (${accept.length})`);
+			for (const row of accept) lines.push(row.line);
+		}
+		if (reviewing.length > 0) {
+			lines.push(`REVIEWING (${reviewing.length})`);
+			for (const row of reviewing) lines.push(row.line);
+		}
 	}
-	if (accept.length > 0) {
-		lines.push(`ACCEPT (${accept.length})`);
-		for (const row of accept) lines.push(row.line);
-	}
-	if (reviewing.length > 0) {
-		lines.push(`REVIEWING (${reviewing.length})`);
-		for (const row of reviewing) lines.push(row.line);
+	if (waitingDeps.length > 0) {
+		if (lines.length > 0) lines.push("");
+		lines.push("[WAITING DEPENDENCY]");
+		for (const row of waitingDeps) lines.push(row.line);
 	}
 	return lines.join("\n");
 }
@@ -985,7 +1020,13 @@ export function readMemberTasksFromDisk(
 	const actingVacantDepts = actingVacantDeptsOf(stewardRoot, memberName, role);
 	// Generation isolation: the predecessor's unclosed rows must not be presented as "your tasks" to a rehired generation (they stay visible
 	// in the shared ledger and to the superior, who can still accept the earlier deliverable by task id).
-	const own = all.filter((r) => r.target === memberName && (generation === undefined || r.generation === undefined || r.generation === generation));
+	// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are also hidden from the target until activated.
+	const own = all.filter(
+		(r) =>
+			r.target === memberName &&
+			r.waitingDependency !== true &&
+			(generation === undefined || r.generation === undefined || r.generation === generation),
+	);
 	const delegated =
 		role === "manager"
 			? all.filter(
@@ -1015,6 +1056,11 @@ export function readMemberTasksFromDisk(
 				typeof found.reviewOf === "string" && found.reviewOf.trim()
 					? `\nReview of: ${found.reviewOf.trim()}${typeof found.reviewOfVersion === "number" && found.reviewOfVersion >= 1 ? ` (v${Math.floor(found.reviewOfVersion)})` : ""}`
 					: "";
+			const foundDeps = normalizeTaskDependenciesLenient(found.dependsOn);
+			const foundDepBlock = normalizeDependencyBlockLenient(found.dependencyBlock);
+			const depsLine = foundDeps
+				? `\nDepends on: ${formatDependencySummary(foundDeps)}${found.waitingDependency ? (foundDepBlock ? ` (BLOCKED: ${foundDepBlock.reason})` : " (waiting)") : " (satisfied)"}`
+				: "";
 			const activeReviewers = delegated.filter(
 				(r) => r.reviewOf === found.taskId && (r.state === "active" || r.state === "queued" || !r.state) && r.reportedDone !== true,
 			);
@@ -1059,7 +1105,7 @@ export function readMemberTasksFromDisk(
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.state ?? "active"}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${reviewStatusLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
 			);
 		}
 
@@ -1123,12 +1169,22 @@ export function readMemberTasksFromDisk(
 	}
 	if (delegated.length > 0) {
 		const lines = [`[DELEGATED TASKS ${delegated.length}]`];
+		const waitingLines: string[] = [];
 		for (const r of delegated) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const label = r.title ? r.title : clipText(extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim(), 140);
-			lines.push(`- ${r.taskId} [${r.state ?? "active"}] to=${r.target}${wt}${formatDiskInlinePlan(r.plan)} · ${label}`);
+			const deps = normalizeTaskDependenciesLenient(r.dependsOn);
+			const depBlock = normalizeDependencyBlockLenient(r.dependencyBlock);
+			const stateLabel = r.waitingDependency ? (depBlock ? "blocked:dep" : "waiting:dep") : (r.state ?? "active");
+			lines.push(`- ${r.taskId} [${stateLabel}] to=${r.target}${wt}${formatDiskInlinePlan(r.plan)} · ${label}`);
+			if (r.waitingDependency && !depBlock && deps) {
+				waitingLines.push(`  ${r.taskId} -> ${formatDependencySummary(deps)}`);
+			}
 		}
 		sections.push(lines.join("\n"));
+		if (waitingLines.length > 0) {
+			sections.push(`[WAITING DEPENDENCY]\n${waitingLines.join("\n")}`);
+		}
 	}
 	return withDiagnostics(sections.join("\n\n"));
 }

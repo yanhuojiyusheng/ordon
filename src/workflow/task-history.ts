@@ -5,6 +5,7 @@ import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { normalizeTaskTitle } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import { normalizeTaskDependenciesLenient, type TaskDependency } from "./task-deps.js";
 import { readTaskLedger } from "./task-store.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
@@ -37,6 +38,9 @@ export interface TaskHistoryRecord {
 	parentTaskId?: string;
 	rootTaskId?: string;
 	reviewOf?: string;
+	dependsOn?: TaskDependency[];
+	mergedAt?: number;
+	droppedUnmergedAt?: number;
 	text: string;
 	outcome: TaskHistoryOutcome;
 	createdAt: number;
@@ -67,6 +71,9 @@ export interface InFlightTaskRecord {
 	parentTaskId?: string;
 	rootTaskId?: string;
 	reviewOf?: string;
+	dependsOn?: TaskDependency[];
+	mergedAt?: number;
+	droppedUnmergedAt?: number;
 	text: string;
 	createdAt: number;
 	startedAt?: number;
@@ -201,6 +208,13 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(typeof raw.parentTaskId === "string" && raw.parentTaskId.trim() ? { parentTaskId: raw.parentTaskId.trim() } : {}),
 			...(typeof raw.rootTaskId === "string" && raw.rootTaskId.trim() ? { rootTaskId: raw.rootTaskId.trim() } : {}),
 			...(typeof raw.reviewOf === "string" && raw.reviewOf.trim() ? { reviewOf: raw.reviewOf.trim() } : {}),
+			...(normalizeTaskDependenciesLenient(raw.dependsOn) ? { dependsOn: normalizeTaskDependenciesLenient(raw.dependsOn) } : {}),
+			...(typeof raw.mergedAt === "number" && Number.isFinite(raw.mergedAt) && raw.mergedAt > 0
+				? { mergedAt: Math.floor(raw.mergedAt) }
+				: {}),
+			...(typeof raw.droppedUnmergedAt === "number" && Number.isFinite(raw.droppedUnmergedAt) && raw.droppedUnmergedAt > 0
+				? { droppedUnmergedAt: Math.floor(raw.droppedUnmergedAt) }
+				: {}),
 			text: typeof raw.text === "string" ? raw.text : "",
 			outcome: raw.outcome,
 			createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : raw.finishedAt,
@@ -334,6 +348,13 @@ export function appendTaskHistory(
 		...(parentTaskId ? { parentTaskId } : {}),
 		...(rootTaskId ? { rootTaskId } : {}),
 		...(reviewOf ? { reviewOf } : {}),
+		...(normalizeTaskDependenciesLenient(record.dependsOn) ? { dependsOn: normalizeTaskDependenciesLenient(record.dependsOn) } : {}),
+		...(typeof record.mergedAt === "number" && Number.isFinite(record.mergedAt) && record.mergedAt > 0
+			? { mergedAt: Math.floor(record.mergedAt) }
+			: {}),
+		...(typeof record.droppedUnmergedAt === "number" && Number.isFinite(record.droppedUnmergedAt) && record.droppedUnmergedAt > 0
+			? { droppedUnmergedAt: Math.floor(record.droppedUnmergedAt) }
+			: {}),
 		text: clipHistory(redactCommandSecrets(record.text), MAX_TASK_TEXT),
 		outcome: record.outcome,
 		createdAt: record.createdAt,
@@ -363,11 +384,11 @@ export function appendTaskHistory(
 	let busy: ProjectBusyError | undefined;
 	for (;;) {
 		try {
-   // An outer independent spin loop already exists (budgetMs), so a single lock attempt uses timeoutMs: 0 to avoid doubling the stall by stacking it on the default 500ms lock wait.
+			// An outer independent spin loop already exists (budgetMs), so a single lock attempt uses timeoutMs: 0 to avoid doubling the stall by stacking it on the default 500ms lock wait.
 			withPathLock(paths, HISTORY_LOCK_FILE, () => {
-    // Creating the directory counts as part of the write: it stays inside the lock and the try so that an uncreatable parent path (ENOTDIR/EACCES) reaches
-    // the "warn then throw" branch below instead of throwing outside the lock and being swallowed by the caller's silent catch.
-    // `recursive: true` is idempotent, so repeating the call on retry is harmless.
+				// Creating the directory counts as part of the write: it stays inside the lock and the try so that an uncreatable parent path (ENOTDIR/EACCES) reaches
+				// the "warn then throw" branch below instead of throwing outside the lock and being swallowed by the caller's silent catch.
+				// `recursive: true` is idempotent, so repeating the call on retry is harmless.
 				mkdirSync(dirname(paths.taskHistory), { recursive: true });
 				appendFileSync(paths.taskHistory, fileEndsWithNewline(paths.taskHistory) ? line : `\n${line}`, "utf8");
 				compactTaskHistory(paths);
@@ -375,7 +396,7 @@ export function appendTaskHistory(
 			return;
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) {
-    // Disk/permission and other non-lock errors: callers silently catch them, so the warning must be handed out before keeping the original throw.
+				// Disk/permission and other non-lock errors: callers silently catch them, so the warning must be handed out before keeping the original throw.
 				warnUnpersisted(
 					options,
 					`closeout history of task ${record.taskId} failed to write to ${paths.taskHistory} (non-lock cause: ${describeError(error)})`,
@@ -392,6 +413,75 @@ export function appendTaskHistory(
 		options,
 		`closeout history of task ${record.taskId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
 	);
+}
+
+/**
+ * Patch `mergedAt` or `droppedUnmergedAt` on an already-archived history record when `worktree merge` / `worktree drop`
+ * runs after `finish_task` has already moved the task out of `tasks.json`.
+ */
+export function patchTaskHistoryWorktreeStatus(
+	paths: StewardPaths,
+	taskId: string,
+	patch: { mergedAt?: number; droppedUnmergedAt?: number },
+	options: AppendTaskHistoryOptions = {},
+): boolean {
+	const cleanId = taskId.trim();
+	if (!cleanId) return false;
+	const budgetMs = Math.max(0, options.retryBudgetMs ?? LOCK_RETRY_BUDGET_MS);
+	const intervalMs = Math.max(MIN_RETRY_INTERVAL_MS, options.retryIntervalMs ?? LOCK_RETRY_INTERVAL_MS);
+	const deadline = Date.now() + budgetMs;
+
+	let updated = false;
+	let busy: ProjectBusyError | undefined;
+	for (;;) {
+		try {
+			withPathLock(paths, HISTORY_LOCK_FILE, () => {
+				let raw: string;
+				try {
+					raw = readFileSync(paths.taskHistory, "utf8");
+				} catch {
+					return;
+				}
+				const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+				let changed = false;
+				const nextLines = lines.map((line) => {
+					const parsed = parseHistoryLine(line);
+					if (!parsed || parsed.taskId !== cleanId) return line;
+					const nextRec: TaskHistoryRecord = { ...parsed };
+					if (patch.mergedAt !== undefined) {
+						nextRec.mergedAt = Math.floor(patch.mergedAt);
+						delete nextRec.droppedUnmergedAt;
+						changed = true;
+					} else if (patch.droppedUnmergedAt !== undefined && nextRec.mergedAt === undefined) {
+						nextRec.droppedUnmergedAt = Math.floor(patch.droppedUnmergedAt);
+						changed = true;
+					}
+					return changed ? JSON.stringify(nextRec) : line;
+				});
+				if (!changed) return;
+				replaceTaskHistoryAtomic(paths.taskHistory, `${nextLines.join("\n")}\n`);
+				updated = true;
+			}, { timeoutMs: 0 });
+			return updated;
+		} catch (error) {
+			if (!(error instanceof ProjectBusyError)) {
+				warnUnpersisted(
+					options,
+					`worktree status update of task ${cleanId} failed to write to ${paths.taskHistory} (non-lock cause: ${describeError(error)})`,
+				);
+				throw error;
+			}
+			busy = error;
+		}
+		if (Date.now() >= deadline) break;
+		sleepSync(intervalMs);
+	}
+
+	warnUnpersisted(
+		options,
+		`worktree status update of task ${cleanId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
+	);
+	return false;
 }
 
 /* Checks whether a non-empty JSONL file ends with `

@@ -1540,7 +1540,8 @@ async function openMemberSession(
 		return disk.tasks.flatMap((r) => {
 			// Generation isolation: a rehired name is a different person, so the predecessor's still-open rows (e.g. a `pending_review`
 			// deliverable) must not resurface in the newcomer's binding list. Rows without a generation stay visible to everyone.
-			if (!(r.target === name && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation))) {
+			// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are not dispatched yet and must not be bound.
+			if (!(r.target === name && r.waitingDependency !== true && typeof r.taskId === "string" && r.taskId && (r.generation === undefined || r.generation === generation))) {
 				return [];
 			}
 			const plan = normalizeStoredPlan(r.plan);

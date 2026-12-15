@@ -7,6 +7,14 @@ import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js"
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
+import {
+	normalizeDependencyBlockLenient,
+	normalizeDispatchSpecLenient,
+	normalizeTaskDependenciesLenient,
+	type TaskDependency,
+	type TaskDependencyBlock,
+	type TaskDispatchSpec,
+} from "./task-deps.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
 import type { WorktreeRecord } from "./worktree.js";
 
@@ -69,6 +77,18 @@ export interface UnifiedTaskRecord {
 	reviewOfVersion?: number;
 	/** Latest verdict written back onto this subject task by a completed linked `reviewOf` task. */
 	reviewVerdict?: TaskReviewVerdict;
+	/** Explicit upstream execution dependencies (`delivered` / `accepted` / `merged`) declared via `create_task({ dependsOn })`. */
+	dependsOn?: TaskDependency[];
+	/** `true` while this task has not been dispatched to its target yet because one or more `dependsOn` gates are still unmet. */
+	waitingDependency?: boolean;
+	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or had its worktree dropped unmerged. */
+	dependencyBlock?: TaskDependencyBlock;
+	/** Original dispatch options persisted while `waitingDependency === true` so activation (or restart recovery) cuts a fresh worktree with the exact contract. */
+	dispatchSpec?: TaskDispatchSpec;
+	/** Timestamp (ms) when this task's isolated worktree was merged into its target branch (`worktree merge` or `finish_task({ merge: true })`). */
+	mergedAt?: number;
+	/** Timestamp (ms) when this task's isolated worktree was discarded without being merged (`worktree drop`). */
+	droppedUnmergedAt?: number;
 	text: string;
 	/**
   * Structured contract snapshot taken at assignment time (written only for new work orders; old ledgers have no such field).
@@ -589,6 +609,30 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.rootTaskId = entry.rootTaskId.trim();
 				} else {
 					delete rec.rootTaskId;
+				}
+				const normDeps = normalizeTaskDependenciesLenient(entry.dependsOn);
+				if (normDeps) rec.dependsOn = normDeps;
+				else delete rec.dependsOn;
+				if (entry.waitingDependency === true) {
+					rec.waitingDependency = true;
+				} else {
+					delete rec.waitingDependency;
+				}
+				const normDepBlock = normalizeDependencyBlockLenient(entry.dependencyBlock);
+				if (normDepBlock) rec.dependencyBlock = normDepBlock;
+				else delete rec.dependencyBlock;
+				const normDispatchSpec = normalizeDispatchSpecLenient(entry.dispatchSpec);
+				if (normDispatchSpec) rec.dispatchSpec = normDispatchSpec;
+				else delete rec.dispatchSpec;
+				if (typeof entry.mergedAt === "number" && Number.isFinite(entry.mergedAt) && entry.mergedAt > 0) {
+					rec.mergedAt = Math.floor(entry.mergedAt);
+				} else {
+					delete rec.mergedAt;
+				}
+				if (typeof entry.droppedUnmergedAt === "number" && Number.isFinite(entry.droppedUnmergedAt) && entry.droppedUnmergedAt > 0) {
+					rec.droppedUnmergedAt = Math.floor(entry.droppedUnmergedAt);
+				} else {
+					delete rec.droppedUnmergedAt;
 				}
 				if (typeof entry.lastReworkText === "string" && entry.lastReworkText.trim()) {
 					rec.lastReworkText = entry.lastReworkText.trim();

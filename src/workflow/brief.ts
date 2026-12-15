@@ -1,3 +1,5 @@
+import type { TaskDependency } from "./task-deps.js";
+
 /** Maximum characters of a short task title (used by task trees, waiting trees, stats and member/superior hints). */
 export const TASK_TITLE_MAX_CHARS = 20;
 
@@ -19,6 +21,8 @@ export interface TaskBrief {
 	parentTaskId?: string;
 	/** Formal review linkage: taskId of the submitted `pending_review` task being reviewed (`create_task({ reviewOf })`). Always read-only and auto-closes on deliver. */
 	reviewOf?: string;
+	/** Explicit upstream execution dependencies (`delivered` / `accepted` / `merged`) that must be satisfied before dispatching this task. */
+	dependsOn?: TaskDependency[];
 	/** Entry files, file:line or worktree paths (read-only reference pointers; never triggers write-overlap warnings). */
 	files?: string[];
 	/** Declared expected write scope (exact paths, directory prefixes, or glob patterns like `test/team/approval*.test.ts`). Used for write-overlap warnings and member edit enforcement. */

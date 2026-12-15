@@ -18,6 +18,7 @@ import type { BgTaskActionResult } from "./bg-tasks.js";
 import type { TaskBrief, TaskPatchInput } from "./brief.js";
 import type { CapacityBgTaskView } from "./capacity.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
+import type { TaskDependency } from "./task-deps.js";
 import type { TaskUsageTracker } from "./task-usage.js";
 import type { FollowUpBatcher, FollowUpPruneResult, QueuedFollowUp, SteerBatcher } from "./followup-batch.js";
 import type { HandoverItem } from "./handover.js";
@@ -160,6 +161,11 @@ export interface TalkResult {
 	rootTaskId?: string;
 	reviewOf?: string;
 	reviewOfVersion?: number;
+	dependsOn?: TaskDependency[];
+	/** `true` when the task was persisted in `queued` state waiting for upstream dependencies instead of launching immediately. */
+	waitingDependency?: boolean;
+	/** Unmet upstream dependencies when `waitingDependency === true`. */
+	unmetDependencies?: TaskDependency[];
 	/** /** Kept for old-call compatibility. The result is later returned to the assigner as `[reply from …]`. */
 	reply: string;
 	reportPath: string;
@@ -470,6 +476,7 @@ export interface RuntimeHost {
 			requester?: string;
 			wrapUpWaitMs?: number;
 			skipTempSweep?: boolean;
+			deferMergedRecord?: boolean;
 		},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
@@ -591,4 +598,9 @@ export interface RuntimeHost {
 	clearAutoReleasePending(target: string): void;
 	/** Re-check deferred temporary releases after a worktree settles or a background task finishes. */
 	sweepDeferredTemporaryReleases(options?: { actor?: string; members?: readonly string[]; departments?: readonly string[] }): Promise<string[]>;
+	/** Re-evaluate tasks waiting on `dependsOn` after an upstream deliver/merge/finish/rework/fail/drop transition. */
+	reconcileDependentTasks(triggerTaskId?: string): {
+		activated: Array<{ taskId: string; target: string; codename: string }>;
+		blocked: Array<{ taskId: string; assigner: string; reason: string }>;
+	};
 }

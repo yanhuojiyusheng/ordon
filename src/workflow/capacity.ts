@@ -12,6 +12,11 @@ import { extractTaskGoal } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import { formatDuration } from "./metrics.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import {
+	formatDependencySummary,
+	type TaskDependency,
+	type TaskDependencyBlock,
+} from "./task-deps.js";
 
 /** Minimum runtime of an in-flight task (15 minutes) before it qualifies as a long-tail straggler. */
 export const TAIL_LONG_TASK_MS = 15 * 60_000;
@@ -42,13 +47,16 @@ export const READY_FOOTER_MAX_ROWS = 8;
 
 const MAX_TRACKED_ALERTS = 128;
 const READY_BLOCK_PATTERN = String.raw`\[READY(?: Δ)?\][^\n]*(?:\n(?:ACCEPT|BLOCKED|REVIEWING|  )[^\n]*)*`;
+const WAITING_DEP_BLOCK_PATTERN = String.raw`\[WAITING DEPENDENCY\](?:\n  [^\n]*)*`;
 const HINT_LINE_PATTERN = String.raw`\[Hint\][^\n]*`;
 const TAIL_ALERT_LINE_PATTERN = String.raw`\[Tail-alert\][^\n]*`;
 const CAPACITY_FOOTER_RE = new RegExp(
 	String.raw`(?:^|\n\n)(?:` +
-		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
-		String.raw`${READY_BLOCK_PATTERN}(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`${READY_BLOCK_PATTERN}(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${WAITING_DEP_BLOCK_PATTERN}(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
 		String.raw`${HINT_LINE_PATTERN}(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
@@ -83,6 +91,12 @@ export interface CapacityTaskView {
 	reviewOfVersion?: number;
 	/** Latest review verdict written back onto this subject task. */
 	reviewVerdict?: CapacityReviewVerdict;
+	/** Explicit upstream execution dependencies declared via `create_task({ dependsOn })`. */
+	dependsOn?: readonly TaskDependency[];
+	/** `true` while this task has not been dispatched yet because upstream dependencies are unmet. */
+	waitingDependency?: boolean;
+	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or dropped unmerged. */
+	dependencyBlock?: TaskDependencyBlock;
 	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
@@ -353,6 +367,8 @@ interface OwnerFooterBaseline {
 	idleMembers: Set<string>;
 	/** Last committed `[READY]` items keyed by `taskId`. */
 	readyItems: Map<string, ReadyItemSnapshot>;
+	/** Normalized `[WAITING DEPENDENCY]` signature (so unchanged waiting deps are omitted on delta wakes). */
+	waitingDepsSig: string;
 }
 
 /**
@@ -574,7 +590,7 @@ function summarizeChildDepartment(
 		if (!inSubtree) continue;
 		if (t.state === "pending_review" || t.reportedDone === true) {
 			if (!isAutoClosingReviewDelivered(t)) pendingReviewCount += 1;
-		} else if (!isManagerTarget) {
+		} else if (!isManagerTarget && !t.waitingDependency) {
 			leafActiveTasks.push(t);
 		}
 	}
@@ -826,15 +842,39 @@ function collectReadyQueueRows(
 	activeReviewsBySubject: ReadonlyMap<string, readonly CapacityTaskView[]>,
 	now: number,
 	options: { includeReportSnippet: boolean },
-): { blocked: ReadyQueueRow[]; accept: ReadyQueueRow[]; reviewing: ReadyQueueRow[] } {
+): { blocked: ReadyQueueRow[]; accept: ReadyQueueRow[]; reviewing: ReadyQueueRow[]; waitingDeps: Array<{ taskId: string; line: string; createdAt: number }> } {
 	const blocked: ReadyQueueRow[] = [];
 	const accept: ReadyQueueRow[] = [];
 	const reviewing: ReadyQueueRow[] = [];
+	const waitingDeps: Array<{ taskId: string; line: string; createdAt: number }> = [];
 
 	for (const task of taskList) {
 		if (!isTaskOwnedByDispatcher(task, owner, mgrDept, team)) continue;
 		if (isAutoClosingReviewDelivered(task)) continue;
 		const label = shortReadyTaskLabel(task);
+
+		if (task.waitingDependency === true) {
+			if (task.dependencyBlock) {
+				const reason = cleanReadyLine(task.dependencyBlock.reason, 60) ?? "upstream dependency blocked";
+				const cols = [task.taskId, task.target, ...(label ? [label] : []), `dependency blocked: ${reason}`];
+				const line = `  ${cols.join("  ")}`;
+				blocked.push({
+					taskId: task.taskId,
+					bucket: "blocked",
+					line,
+					fingerprint: line,
+					priority: 1,
+					createdAt: task.createdAt,
+				});
+			} else if (task.dependsOn && task.dependsOn.length > 0) {
+				waitingDeps.push({
+					taskId: task.taskId,
+					line: `  ${task.taskId} → ${formatDependencySummary(task.dependsOn)}`,
+					createdAt: task.createdAt,
+				});
+			}
+			continue;
+		}
 
 		// Deterministic BLOCKED checks (highest priority; a task appears in at most one bucket).
 		let blockReason: string | undefined;
@@ -973,7 +1013,23 @@ function collectReadyQueueRows(
 	blocked.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
 	accept.sort((a, b) => a.createdAt - b.createdAt);
 	reviewing.sort((a, b) => a.createdAt - b.createdAt);
-	return { blocked, accept, reviewing };
+	waitingDeps.sort((a, b) => a.createdAt - b.createdAt);
+	return { blocked, accept, reviewing, waitingDeps };
+}
+
+function renderWaitingDependencyBlock(
+	waitingDeps: ReadonlyArray<{ taskId: string; line: string; createdAt: number }>,
+	maxRows: number,
+): string {
+	if (waitingDeps.length === 0) return "";
+	const limit = Number.isFinite(maxRows) ? Math.max(1, Math.floor(maxRows)) : Number.POSITIVE_INFINITY;
+	const shown = waitingDeps.slice(0, limit);
+	const omitted = waitingDeps.length - shown.length;
+	const lines = ["[WAITING DEPENDENCY]", ...shown.map((row) => row.line)];
+	if (omitted > 0) {
+		lines.push(`  … +${omitted} more (call get_task({ section: "ready" }))`);
+	}
+	return lines.join("\n");
 }
 
 function readySnapshotMapOf(rows: {
@@ -1149,7 +1205,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 
 	const busyMembers = new Set<string>();
 	for (const t of taskList) {
-		if (t.target === "boss") continue;
+		if (t.target === "boss" || t.waitingDependency === true) continue;
 		if ((t.state === "active" || t.state === "queued") && t.reportedDone !== true) {
 			busyMembers.add(t.target);
 		}
@@ -1283,11 +1339,14 @@ export function formatReadyQueue(
 		{ includeReportSnippet: true },
 	);
 	const readyBlock = renderReadyBlock(rows, options.maxRows ?? Number.POSITIVE_INFINITY, true);
+	const waitingBlock = renderWaitingDependencyBlock(rows.waitingDeps, options.maxRows ?? Number.POSITIVE_INFINITY);
 	const capacityLine = computed.renderCapacityLine(true);
+	const sections = [readyBlock];
+	if (waitingBlock) sections.push(waitingBlock);
 	if (options.includeCapacity !== false && capacityLine) {
-		return `${readyBlock}\n\n${capacityLine}`;
+		sections.push(capacityLine);
 	}
-	return readyBlock;
+	return sections.join("\n\n");
 }
 
 /**
@@ -1428,7 +1487,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	if (ownerCanAlert && !alertLine && directTotalWorkers >= 3 && directIdleWorkers.length >= 2) {
 		const idleRatio = directIdleWorkers.length / directTotalWorkers;
 		const directActiveWorkerTasks = taskList.filter((t) => {
-			if (t.target === owner || t.target === "boss") return false;
+			if (t.target === owner || t.target === "boss" || t.waitingDependency === true) return false;
 			if ((t.state !== "active" && t.state !== "queued") || t.reportedDone === true) return false;
 			const targetMember = team.members[t.target];
 			if (targetMember?.role === "manager") return false;
@@ -1589,10 +1648,17 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		Boolean(alertLine) ||
 		Boolean(hintLine);
 	const capacityLine = capacityChanged ? renderCapacityLine(showIdleNames) : "";
+	const waitingDepsSig = readyRows.waitingDeps.map((w) => w.line).join("\n");
+	const waitingDepsChanged = !prevBaseline || waitingDepsSig !== prevBaseline.waitingDepsSig;
+	const waitingDepsBlock =
+		readyRows.waitingDeps.length > 0 && (waitingDepsChanged || forceFull)
+			? renderWaitingDependencyBlock(readyRows.waitingDeps, READY_FOOTER_MAX_ROWS)
+			: "";
 
 	const footerLines: string[] = [];
 	if (capacityLine) footerLines.push(capacityLine);
 	if (readyBlock) footerLines.push(readyBlock);
+	if (waitingDepsBlock) footerLines.push(waitingDepsBlock);
 	if (hintLine) footerLines.push(hintLine);
 	if (alertLine) footerLines.push(alertLine);
 
@@ -1600,6 +1666,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		capacitySig,
 		idleMembers: actionableIdleMembers,
 		readyItems: nextReadyMap,
+		waitingDepsSig,
 	};
 	const commit = () => {
 		alertCommit();
@@ -1713,7 +1780,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 	const normalizedTasks = normalizeCapacityTasks(input);
 	const activeReviewsBySubject = buildActiveReviewsBySubject(normalizedTasks);
 	for (const task of normalizedTasks) {
-		if (task.target === owner || task.target === "boss") continue;
+		if (task.target === owner || task.target === "boss" || task.waitingDependency === true) continue;
 		const targetMember = team.members[task.target];
 		if (targetMember?.role === "manager") continue;
 		if (!inScope(task.target)) continue;

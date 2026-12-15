@@ -614,6 +614,7 @@ export class StewardRuntime {
 			releaseTemporaryAfterTask: (target, options) => rt.roster.releaseTemporaryAfterTask(target, options),
 			clearAutoReleasePending: (target) => rt.roster.clearAutoReleasePending(target),
 			sweepDeferredTemporaryReleases: (options) => rt.roster.sweepDeferredTemporaryReleases(options),
+			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
 		};
 	}
 
@@ -648,6 +649,7 @@ export class StewardRuntime {
 		}
 		// A runtime that stays silent (no boss-bound message at all) still has to wake at the next tail-alert crossing.
 		this.delivery.armTailAlertWake("boss");
+		this.tasks.reconcileDependentTasks();
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;
 			const generation = "generation" in event ? event.generation : undefined;
@@ -3219,9 +3221,13 @@ export class StewardRuntime {
 		actorGeneration?: number,
 	): Promise<TalkResult> {
 		const reviewOfId = brief?.reviewOf?.trim() || undefined;
+		const dependsOn = brief?.dependsOn;
 		// // Check emptiness on the original body first (unless `reviewOf` auto-derives a default review goal), then compose the contract:
 		// // `formatTaskBrief()` already produces non-empty text as soon as one contract field exists, so zero-width characters are checked via `hasVisibleText`.
 		if (!reviewOfId && !hasVisibleText(text)) throw new Error("task text cannot be empty");
+		if (reviewOfId && dependsOn && dependsOn.length > 0) {
+			throw new Error("create_task cannot combine reviewOf with dependsOn — pass reviewOf once the subject is in pending_review, or use dependsOn with condition \"delivered\" on a readOnly review task.");
+		}
 		if (brief?.readOnly && brief?.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
@@ -3328,6 +3334,7 @@ export class StewardRuntime {
 			...(effectiveBrief?.parentTaskId?.trim() ? { parentTaskId: effectiveBrief.parentTaskId.trim() } : {}),
 			...(reviewOfId ? { reviewOf: reviewOfId } : {}),
 			...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
+			...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
 			...(effectiveBrief?.isolate ? { isolate: true } : {}),
 			...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
 			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
@@ -3476,7 +3483,7 @@ export class StewardRuntime {
 			if (this.retryMembers.has(name)) continue;
 			if (this.tracker.get(name)?.state !== "interrupted") continue;
 			if ([...this.pending.values()].some((task) => task.target === name)) continue;
-			if (this.assignedTasksOf(name).some((rec) => rec.state === "active" || rec.state === "queued")) continue;
+			if (this.assignedTasksOf(name).some((rec) => !rec.waitingDependency && (rec.state === "active" || rec.state === "queued"))) continue;
 			this.tracker.finish(name, undefined, true);
 			cleared += 1;
 		}
@@ -3485,6 +3492,7 @@ export class StewardRuntime {
 
 	private resumeTasksCore(interrupted?: readonly ReloadTask[]): number {
 		const resumed = this.tasks.resumeTasks(interrupted);
+		this.tasks.reconcileDependentTasks();
 		if (resumed > 0) {
 			this.roster.replayHandovers();
 			this.delivery.recoverPendingReceipts();
@@ -3746,7 +3754,8 @@ export class StewardRuntime {
 		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name)
 			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
-			.filter((rec) => rec.generation === undefined || rec.generation === member.generation)
+			// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are hidden from the target until activated.
+			.filter((rec) => rec.waitingDependency !== true && (rec.generation === undefined || rec.generation === member.generation))
 			.map((rec) => {
 			const parentMeta = resolveParentSummary(rec.parentTaskId);
 			return {
@@ -3816,7 +3825,7 @@ export class StewardRuntime {
 				cur?.state === "stuck" ||
 				Boolean(cur?.taskId) ||
 				[...this.pending.values()].some((task) => task.target === member) ||
-				this.assignedTasksOf(member).some((rec) => rec.state === "active" || rec.state === "queued");
+				this.assignedTasksOf(member).some((rec) => !rec.waitingDependency && (rec.state === "active" || rec.state === "queued"));
 			// // The background child process of a member that was already idle (no in-flight/queued ticket) exiting is not marked dead, so a restart cannot fold it into interrupted and create ambiguity.
 			if (!wasBusy) continue;
 			this.tracker.markDead(member);
@@ -4044,6 +4053,7 @@ export class StewardRuntime {
 			requester?: string;
 			wrapUpWaitMs?: number;
 			skipTempSweep?: boolean;
+			deferMergedRecord?: boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const inFlight = this.taskPromises.get(taskId);
@@ -4095,6 +4105,7 @@ export class StewardRuntime {
 							...(message ? { message } : {}),
 							...(keepWorktree ? { keepWorktree: true } : {}),
 							...(commit ? { commit } : {}),
+							...(options.deferMergedRecord ? { deferMergedRecord: true } : {}),
 						})
 					: this.discardWorktree(taskId, { force }),
 			{
@@ -4166,7 +4177,7 @@ export class StewardRuntime {
 
 	mergeWorktree(
 		taskId: string,
-		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string },
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; deferMergedRecord?: boolean },
 	): { ok: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout`, messageZh: `任务 ${taskId} 没有隔离 checkout` };
@@ -4203,6 +4214,9 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
+			if (!options?.deferMergedRecord) {
+				this.tasks.recordTaskWorktreeMerged(taskId);
+			}
 		} else if (pendingGitState(resolved.plan.targetDir)) {
 			// A merge conflict still mutates the target checkout with conflict markers; mark any running bg_task tainted.
 			this.bgTasks.markDirectoryMutated(resolved.plan.targetDir, `merge conflict ${taskId}`);
@@ -4218,6 +4232,7 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
+			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
 		}
 		return result;
 	}
@@ -4238,6 +4253,7 @@ export class StewardRuntime {
 			} catch {
 				// ignore
 			}
+			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
 		}
 		return {
 			ok: result.ok,
