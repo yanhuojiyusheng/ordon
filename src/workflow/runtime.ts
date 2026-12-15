@@ -286,8 +286,6 @@ export class StewardRuntime {
 	/** /** In-flight member RPCs (shape key → first-round promise); a retry with a new id joins this round instead of persisting and delivering again. */
 	private readonly memberRpcInFlight = new Map<string, Promise<MemberRpcReply>>();
 	private readonly wakingWaiters = new Set<string>();
-	/** Owners currently in an explicit `wait({ seconds })` timed wait (exempt from isolated-idle-wait early wake-up). */
-	private readonly timedWaiters = new Set<string>();
 	private readonly followUpBatcher = new FollowUpBatcher();
 	private readonly steerBatcher = new SteerBatcher();
 	private readonly usageTracker = new TaskUsageTracker();
@@ -670,7 +668,6 @@ export class StewardRuntime {
 						void this.delivery.replyToManager(actor, "The tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
 					}
 				} else if (event.kind === "wait_timeout") {
-					this.timedWaiters.delete(sender.name);
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
 					// A parked copy is already owned by the caller's own sink and will flush; a fallback wake on top of it double-wakes the reader.
 					if (!released.delivered && !released.parked) {
@@ -703,11 +700,9 @@ export class StewardRuntime {
 			if (event.kind === "agent_start") {
 				this.awaitingReplyTargets.delete(member);
 				this.wakingWaiters.delete(member);
-				this.timedWaiters.delete(member);
 			}
 			if (event.kind === "request_start") {
 				this.wakingWaiters.delete(member);
-				this.timedWaiters.delete(member);
 				if (this.waitBarriers.has(member)) {
 					this.releaseWaitBarrier(member, "interrupted", true);
 				}
@@ -782,11 +777,8 @@ export class StewardRuntime {
 			if (event.kind === "settled" && typeof event.id !== "string") {
 				this.awaitingReplyTargets.delete(member);
 				this.wakingWaiters.delete(member);
-				this.timedWaiters.delete(member);
 			} else if (event.kind === "waiting") {
 				this.wakingWaiters.delete(member);
-				if (event.timed) this.timedWaiters.add(member);
-				else this.timedWaiters.delete(member);
 			}
 			let flushedOnEvent = false;
 			if (
@@ -904,7 +896,6 @@ export class StewardRuntime {
 		this.awaitingReplyTargets.clear();
 		this.talkDeliveriesInFlight.clear();
 		this.wakingWaiters.clear();
-		this.timedWaiters.clear();
 		this.delivery.cancelIdleCoalesce();
 		this.delivery.cancelTailAlertWake();
 		this.followUpBatcher.clear();
@@ -2638,7 +2629,7 @@ export class StewardRuntime {
 	}
 
 	checkBossWait(
-		request: Pick<WaitRequest, "tasks" | "mode" | "explicitSeconds">,
+		request: Pick<WaitRequest, "tasks" | "mode">,
 		awaitingReply = false,
 	): { allowed: true } | { allowed: false; reason: string } {
 		return this.delivery.checkBossWait(request, awaitingReply);
@@ -3056,10 +3047,8 @@ export class StewardRuntime {
 
 	// // ---- Member dynamic `[STEWARD ACTIVE]` status blocks and rack lifecycle ----
 
-	setBossState(state: string, options?: { timed?: boolean }): void {
+	setBossState(state: string): void {
 		if (state === "running") this.delivery.cancelIdleCoalesce("boss");
-		if (state === "waiting" && options?.timed) this.timedWaiters.add("boss");
-		else this.timedWaiters.delete("boss");
 		if (this.bossLiveState === state) return;
 		const prev = this.bossLiveState;
 		this.bossLiveState = state;
@@ -3115,7 +3104,6 @@ export class StewardRuntime {
 		// // When boss itself still has buffered/replay receipts waiting to be flushed, this is not an isolated idle wait (it will be woken by settlement shortly).
 		if (
 			this.bossLiveState === "waiting" &&
-			!this.timedWaiters.has("boss") &&
 			!this.steerBatcher.has("boss") &&
 			!this.followUpBatcher.has("boss") &&
 			this.replayedBoss.length === 0
@@ -3125,7 +3113,6 @@ export class StewardRuntime {
 		for (const st of this.tracker.all()) {
 			if (
 				st.state === "waiting" &&
-				!this.timedWaiters.has(st.name) &&
 				this.team.members[st.name] &&
 				!this.stoppingMembers.has(st.name) &&
 				!this.pausedTarget(st.name) &&

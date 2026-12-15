@@ -332,16 +332,15 @@ function drawTopNodes(
 		stateStyle = palette.style("muted");
 	} else if (boss.state === "running") {
 		const spinIdx = Math.floor(state.now / 100) % palette.icons.spinner.length;
-		const elapsed = (boss.priorRunMs ?? 0) + (boss.runStartedAt ? Math.max(0, state.now - boss.runStartedAt) : 0);
-		const dur = boss.runStartedAt || (boss.priorRunMs ?? 0) > 0 ? ` ${formatDuration(elapsed)}` : "";
+		const elapsed = boss.runStartedAt !== undefined ? Math.max(0, state.now - boss.runStartedAt) : 0;
+		const dur = boss.runStartedAt !== undefined ? ` ${formatDuration(elapsed)}` : "";
 		stateText = fill(lang, TXT.boss.thinking, { icon: palette.icons.spinner[spinIdx]!, dur });
 		stateStyle = palette.style("success", { bold: true });
 	} else if (boss.state === "waiting") {
-		const remain = boss.waitUntil ? Math.max(0, boss.waitUntil - state.now) : 0;
+		const waitStart = boss.waitStartedAt ?? boss.lastEventAt;
+		const waited = Math.max(0, state.now - waitStart);
 		const waitIcon = palette.ascii ? "~" : "◌";
-		stateText = remain > 0
-			? fill(lang, TXT.boss.waiting, { icon: waitIcon, dur: formatDuration(remain) })
-			: fill(lang, TXT.boss.waitingReceipt, { icon: waitIcon });
+		stateText = fill(lang, TXT.boss.waiting, { icon: waitIcon, dur: formatDuration(waited) });
 		stateStyle = palette.style("accent");
 	} else {
 		const idleIcon = palette.ascii ? "o" : "○";
@@ -1108,12 +1107,19 @@ function drawDetailPane(
 	const metaLines: string[] = [];
 	if (isBoss) {
 		const b = snapshot.boss;
-		const bossActiveMs = (b.totalActiveMs ?? 0) + (b.runStartedAt ? Math.max(0, state.now - b.runStartedAt) : 0);
+		const bossLiveStart = b.state === "running" ? b.runStartedAt : b.state === "waiting" ? b.waitStartedAt : undefined;
+		const bossActiveMs = (b.totalActiveMs ?? 0) + (bossLiveStart !== undefined ? Math.max(0, state.now - bossLiveStart) : 0);
 		const bossDurPart = bossActiveMs > 0 ? fill(lang, TXT.detail.activeTotal, { dur: formatDuration(bossActiveMs) }) : "";
+		const bossStateText =
+			b.state === "running" && b.runStartedAt !== undefined
+				? `${b.state} ${formatDuration(Math.max(0, state.now - b.runStartedAt))}`
+				: b.state === "waiting"
+					? `${b.state} ${formatDuration(Math.max(0, state.now - (b.waitStartedAt ?? b.lastEventAt)))}`
+					: b.state;
 		const placeholder = pickLang(lang, TXT.detail.defaultValue);
 		metaLines.push(
 			fill(lang, TXT.detail.bossState, {
-				state: b.state,
+				state: bossStateText,
 				mode: b.inMode ? "steward" : pickLang(lang, TXT.detail.normalMode),
 				model: b.model ?? placeholder,
 				thinking: b.thinkingLevel ?? placeholder,
@@ -1135,7 +1141,13 @@ function drawDetailPane(
 			? `${baseModel} (${pickLang(lang, { en: "fallback", zh: "已回退" })})`
 			: baseModel;
 		const effThinking = member.thinkingLevel ?? snapshot.boss.thinkingLevel ?? placeholder;
-		const memberActiveMs = (member.totalActiveMs ?? 0) + (member.runStartedAt ? Math.max(0, state.now - member.runStartedAt) : 0);
+		const memberLiveStart =
+			member.state === "waiting"
+				? member.waitStartedAt
+				: member.state === "running" || member.state === "stuck"
+					? member.runStartedAt
+					: undefined;
+		const memberActiveMs = (member.totalActiveMs ?? 0) + (memberLiveStart !== undefined ? Math.max(0, state.now - memberLiveStart) : 0);
 		const activePart = memberActiveMs > 0 ? fill(lang, TXT.detail.activeTotal, { dur: formatDuration(memberActiveMs) }) : "";
 		metaLines.push(
 			fill(lang, TXT.detail.memberState, {
@@ -2655,10 +2667,13 @@ function pickStateIcon(state: string, icon: string, altIcon: string | undefined,
 }
 
 function memberDuration(member: MemberView, now: number): string {
-	if (member.state === "running" || member.state === "waiting" || member.state === "stuck") {
+	if (member.state === "waiting") {
+		const start = member.waitStartedAt ?? member.lastEventAt;
+		return formatDuration(Math.max(0, now - start));
+	}
+	if (member.state === "running" || member.state === "stuck") {
 		const start = member.runStartedAt ?? member.lastEventAt;
-		const elapsed = (member.priorRunMs ?? 0) + Math.max(0, now - start);
-		return formatDuration(elapsed);
+		return formatDuration(Math.max(0, now - start));
 	}
 	if (member.state === "interrupted" && member.priorRunMs && member.priorRunMs > 0) {
 		return formatDuration(member.priorRunMs);

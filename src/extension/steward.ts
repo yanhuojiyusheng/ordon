@@ -900,7 +900,7 @@ export default function (pi: ExtensionAPI) {
 		activeTeamName = resolveTeamName(cwd);
 		return activeTeamName;
 	};
-	let bossWait: { deadline: number; barrier?: boolean; timed?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
+	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
 	/** Whether the boss opened a talk this round that has not been retracted (allowing wait right after in the same turn, avoiding the race where the member has not reported agent_start yet). */
 	let bossAwaitingReply = false;
 	/** The user just dispatched a task via `/steward <task>` or `/steward start <task>`; inject the formation guidance once at the next `before_agent_start`. */
@@ -1656,7 +1656,10 @@ export default function (pi: ExtensionAPI) {
 					ctx,
 					resetAll,
 					reviewPendingHire: () => reviewPendingHire(runtime, ctx),
-					onPause: cancelBossWait,
+					onPause: () => {
+						cancelBossWait();
+						runtime?.persistBossTiming(viewFeed.onBossSettled(Date.now(), { forceIdle: true }));
+					},
 					openView: (initialTab) => {
 						costController?.close();
 						const bossModel = bossModelOf(ctx);
@@ -1704,21 +1707,14 @@ export default function (pi: ExtensionAPI) {
 			if (request.mode === "all") {
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
-				bossWait = {
-					deadline: performance.now() + request.seconds * 1000,
-					barrier: Boolean(outcome?.armed),
-					...(request.explicitSeconds ? { timed: true } : {}),
-				};
+				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
 				// it is switched to "waiting" uniformly by agent_settled below once the turn has really settled.
 				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
-			bossWait = {
-				deadline: performance.now() + request.seconds * 1000,
-				...(request.explicitSeconds ? { timed: true } : {}),
-			};
+			bossWait = { deadline: performance.now() + request.seconds * 1000 };
 			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 			return undefined;
 		},
@@ -1966,7 +1962,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_settled", (event, ctx) => {
 		bossAwaitingReply = false;
 		ui?.refresh();
-		const bossTiming = viewFeed.onBossSettled();
+		const bossTiming = viewFeed.onBossSettled(undefined, event.aborted ? { forceIdle: true } : undefined);
 		runtime?.persistBossTiming(bossTiming);
 		// Do not live.clear() unconditionally in agent_settled: the state block holds only slow-changing structure, and freezing in place across turns preserves the prefix cache;
 		// re-anchor only when scope changes, on a warning reanchor, on compaction or on a session-tree switch.
@@ -1995,7 +1991,7 @@ export default function (pi: ExtensionAPI) {
 			// flushFollowUps already triggered deliverToBoss → markBossWaking() which keeps bossState="running" until the new turn starts.
 			return;
 		}
-		runtime?.setBossState(bossWait ? "waiting" : "idle", bossWait?.timed ? { timed: true } : undefined);
+		runtime?.setBossState(bossWait ? "waiting" : "idle");
 		const wait = bossWait;
 		if (!wait || wait.timer) return;
 		wait.timer = setTimeout(() => {

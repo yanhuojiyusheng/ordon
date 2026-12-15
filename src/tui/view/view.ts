@@ -338,6 +338,9 @@ export class StewardViewComponent implements Component {
 			return emptyScreen(width, height, pickLang(lang, TXT.screen.notReady));
 		}
 
+		const inDetailView = Boolean(this.detailId) || (this.tasksOpen && this.tasksDetailOpen);
+		const effectiveTimelineMode: TimelineMode = inDetailView ? "hidden" : this.feed.prefs.timelineMode;
+
 		// A failure reading team/handoff/usage data must not escape into pi-tui's timed render (the host's uncaughtException would exit),
 		// so it degrades into one readable error line; the next render (once data is fixed) re-reads and automatically restores the normal screen.
 		let snapshot: ViewSnapshot;
@@ -355,7 +358,7 @@ export class StewardViewComponent implements Component {
 			layout = computeLayout(snapshot, width, height, {
 				page: this.feed.prefs.page,
 				scrollY: this.feed.prefs.scrollY,
-				timelineMode: this.feed.prefs.timelineMode,
+				timelineMode: effectiveTimelineMode,
 				lang,
 			});
 		} catch (error) {
@@ -428,7 +431,7 @@ export class StewardViewComponent implements Component {
 			tasksDetailOpen: this.tasksDetailOpen,
 			tasksDetailScroll: this.tasksDetailScroll,
 			filter: this.feed.prefs.filter,
-			timelineMode: this.feed.prefs.timelineMode,
+			timelineMode: effectiveTimelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
 			arrows,
 			lang,
@@ -440,13 +443,16 @@ export class StewardViewComponent implements Component {
 		this.tasksDetailScroll = Math.min(this.tasksDetailScroll, this.scrollLimits.tasksDetail);
 		this.detailTaskScroll = Math.min(this.detailTaskScroll, this.scrollLimits.detailTask);
 
-		// Keep a 20fps driver while there are active animations, running members or blinking alerts; mount no timer when idle.
-		const hasRunningMember = snapshot.departments.some((d) => d.runningCount > 0 || d.alertCount > 0);
+		// Keep a 20fps driver while there are active animations, running/waiting actors or blinking alerts; mount no timer when idle.
+		const hasActiveMember = snapshot.departments.some(
+			(d) => d.runningCount > 0 || d.alertCount > 0 || d.members.some((m) => m.state === "waiting"),
+		);
 		const needsLoop =
 			this.animator.hasActive ||
 			arrows.length > 0 ||
 			this.feed.hasActiveEffects(now) ||
-			hasRunningMember ||
+			hasActiveMember ||
+			snapshot.boss.state === "running" ||
 			snapshot.boss.state === "waiting" ||
 			snapshot.recalls.length > 0 ||
 			(this.tasksOpen && (this.tasksTab === "inflight" || this.tasksTab === "waiting" || this.tasksTab === "plans") && snapshot.tasks.length > 0) ||

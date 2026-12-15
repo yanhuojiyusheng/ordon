@@ -808,7 +808,10 @@ it("view/persistence: pipeline persists to project timeline.jsonl, restart resto
 	timingFeed2.hydrateBossTiming(flushedBoss);
 	timingFeed2.onBossTurnStart(200_000);
 	const bossSnap2 = timingFeed2.bossSnapshot({ inMode: true, cost: 0, tokens: 0 });
-	expect(bossSnap2.priorRunMs === 75_000 && bossSnap2.totalActiveMs === 75_000, "after reload boss keeps priorRunMs and cumulative totalActiveMs").toBeTruthy();
+	expect(
+		bossSnap2.runStartedAt === 200_000 && bossSnap2.priorRunMs === undefined && bossSnap2.totalActiveMs === 75_000,
+		`after reload entering run resets current run timer to 0 while keeping cumulative totalActiveMs: ${JSON.stringify(bossSnap2)}`,
+	).toBeTruthy();
 
 	// Member state tracker: running -> pause/restart -> resume keeps counting, and accumulated active time persists.
 	// Fixed clock throughout; durations are compared against exact values (no lower-bound fallback for clock jitter).

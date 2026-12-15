@@ -222,6 +222,7 @@ export class ViewFeed {
 	private bossModel: string | undefined;
 	private bossThinking: string | undefined;
 	private bossRunStartedAt: number | undefined;
+	private bossWaitStartedAt: number | undefined;
 	private bossPriorRunMs = 0;
 	private bossTotalActiveMs = 0;
 	private bossLastEventAt = Date.now();
@@ -433,8 +434,11 @@ export class ViewFeed {
 		this.bossRecent = [];
 		this.bossLiveTail = "";
 		this.bossRunStartedAt = undefined;
+		this.bossWaitStartedAt = undefined;
 		this.bossPriorRunMs = 0;
 		this.bossTotalActiveMs = 0;
+		this.bossWaitUntil = undefined;
+		this.bossState = "idle";
 		this.timelineFile = undefined;
 		this.notify();
 	}
@@ -497,25 +501,42 @@ export class ViewFeed {
 	}
 
 	/**
-	 * Close the current boss run segment into the accumulated totals. Waiting pauses the active timer, so onBossWait
-	 * settles here and the next event (`bossRunStartedAt ??= now`) opens a fresh segment; repeated wait/resume cycles
-	 * therefore accumulate only the real working spans.
+	 * Close the current active boss segment (`running` or `waiting`) into `bossTotalActiveMs`.
+	 * Active time accumulates both running and waiting spans while excluding `idle`; every entry into `running` or `waiting`
+	 * starts its own count-up timer from 0.
 	 */
-	private settleBossRunSegment(now: number): void {
-		if (this.bossRunStartedAt === undefined) return;
-		const seg = Math.max(0, now - this.bossRunStartedAt);
-		if (seg > 0) {
-			this.bossTotalActiveMs += seg;
-			this.bossPriorRunMs += seg;
+	private settleBossActiveSegment(now: number, keepPrior = false): void {
+		const start = this.bossRunStartedAt ?? this.bossWaitStartedAt;
+		if (start !== undefined) {
+			const seg = Math.max(0, now - start);
+			if (seg > 0) {
+				this.bossTotalActiveMs += seg;
+				if (keepPrior) this.bossPriorRunMs += seg;
+			}
+			this.bossRunStartedAt = undefined;
+			this.bossWaitStartedAt = undefined;
 		}
-		this.bossRunStartedAt = undefined;
+		if (!keepPrior) this.bossPriorRunMs = 0;
 	}
 
-	/** Settle boss's current run segment before reload or close and return the timing snapshot to persist/hand over. */
+	private enterBossRunning(now: number): void {
+		if (this.bossState !== "running") {
+			this.settleBossActiveSegment(now, false);
+			this.bossState = "running";
+			this.bossRunStartedAt = now;
+		} else {
+			this.bossRunStartedAt ??= now;
+		}
+		this.bossWaitStartedAt = undefined;
+		this.bossWaitUntil = undefined;
+		this.bossLastEventAt = now;
+	}
+
+	/** Settle boss's current active segment (`running` or `waiting`) before reload or close and return the timing snapshot to persist/hand over. */
 	flushBossTiming(now = Date.now()): { totalActiveMs: number; lastEventAt: number; priorRunMs: number } {
-		const hadRun = this.bossRunStartedAt !== undefined;
-		this.settleBossRunSegment(now);
-		if (hadRun) this.bossLastEventAt = now;
+		const hadActive = this.bossRunStartedAt !== undefined || this.bossWaitStartedAt !== undefined;
+		this.settleBossActiveSegment(now, true);
+		if (hadActive) this.bossLastEventAt = now;
 		return {
 			totalActiveMs: this.bossTotalActiveMs,
 			lastEventAt: this.bossLastEventAt,
@@ -530,19 +551,13 @@ export class ViewFeed {
 	}
 
 	onBossTurnStart(now = Date.now()): void {
-		this.bossState = "running";
-		this.bossRunStartedAt ??= now;
-		this.bossLastEventAt = now;
-		this.bossWaitUntil = undefined;
+		this.enterBossRunning(now);
 		this.notify();
 	}
 
 	onBossTextDelta(delta: string, now = Date.now()): void {
 		if (!delta) return;
-		this.bossState = "running";
-		this.bossRunStartedAt ??= now;
-		this.bossLastEventAt = now;
-		this.bossWaitUntil = undefined;
+		this.enterBossRunning(now);
 		const parts = (this.bossLiveTail + delta).split(/\r?\n/);
 		const tail = parts.pop() ?? "";
 		const bound = (line: string) => line.slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
@@ -555,10 +570,7 @@ export class ViewFeed {
 	}
 
 	onBossToolStart(toolName: string, args: unknown, now = Date.now()): void {
-		this.bossState = "running";
-		this.bossRunStartedAt ??= now;
-		this.bossLastEventAt = now;
-		this.bossWaitUntil = undefined;
+		this.enterBossRunning(now);
 		const summary = describeTool(toolName, args);
 		this.bossTool = summary;
 		if (this.bossLiveTail) {
@@ -576,30 +588,34 @@ export class ViewFeed {
 	}
 
 	onBossWait(deadlineEpochMs: number, now = Date.now()): void {
-		// Waiting time is not boss activity: settle the segment now so a long wait (even the 1h `wait` fallback) is never credited;
-		// the resumed turn re-opens the timer via `bossRunStartedAt ??= now` in the event handlers.
-		this.settleBossRunSegment(now);
+		// Settle the finished run segment into `bossTotalActiveMs` and open a fresh wait segment starting at 0 (credited into active time too).
+		this.settleBossActiveSegment(now, false);
 		this.bossState = "waiting";
+		this.bossWaitStartedAt = now;
 		this.bossWaitUntil = deadlineEpochMs;
 		this.bossTool = undefined;
 		this.bossLastEventAt = now;
 		this.notify();
 	}
 
-	onBossSettled(now = Date.now()): { totalActiveMs: number; lastEventAt: number } {
+	onBossSettled(now = Date.now(), options?: { forceIdle?: boolean }): { totalActiveMs: number; lastEventAt: number } {
 		if (this.bossLiveTail) {
 			this.bossRecent = [...this.bossRecent, this.bossLiveTail].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
 		}
 		this.bossTool = undefined;
 		this.bossLastEventAt = now;
-		if (this.bossWaitUntil && this.bossWaitUntil > now) {
-			this.bossState = "waiting";
+		if (!options?.forceIdle && this.bossWaitUntil && this.bossWaitUntil > now) {
+			if (this.bossState !== "waiting") {
+				this.settleBossActiveSegment(now, false);
+				this.bossState = "waiting";
+				this.bossWaitStartedAt = now;
+			} else {
+				this.bossWaitStartedAt ??= now;
+			}
 		} else {
-			this.settleBossRunSegment(now);
+			this.settleBossActiveSegment(now, false);
 			this.bossState = "idle";
-			this.bossRunStartedAt = undefined;
-			this.bossPriorRunMs = 0;
 			this.bossWaitUntil = undefined;
 		}
 		this.notify();
@@ -620,6 +636,7 @@ export class ViewFeed {
 			...(this.bossModel ? { model: this.bossModel } : {}),
 			...(this.bossThinking ? { thinkingLevel: this.bossThinking } : {}),
 			...(this.bossRunStartedAt !== undefined ? { runStartedAt: this.bossRunStartedAt } : {}),
+			...(this.bossWaitStartedAt !== undefined ? { waitStartedAt: this.bossWaitStartedAt } : {}),
 			...(this.bossPriorRunMs > 0 ? { priorRunMs: this.bossPriorRunMs } : {}),
 			...(this.bossTotalActiveMs > 0 ? { totalActiveMs: this.bossTotalActiveMs } : {}),
 			lastEventAt: this.bossLastEventAt,

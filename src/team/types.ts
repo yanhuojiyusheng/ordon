@@ -184,6 +184,8 @@ export interface MemberStatus {
 	lastEventAt: number;
 	/** Epoch ms when the current run started. */
 	runStartedAt?: number;
+	/** Epoch ms when the current wait started (counts up from 0 on each entry into `waiting`; credited into `totalActiveMs`). */
+	waitStartedAt?: number;
 	/**
 	 * Identity of the process/tracker that owns the open run (persisted with the status file).
 	 * Legacy statuses written before this field existed have no owner and are recovered as abandoned.

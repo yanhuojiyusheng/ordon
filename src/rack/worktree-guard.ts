@@ -69,8 +69,8 @@ export const WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON =
 	"Read-only `git worktree list` remains allowed.";
 
 export const WORKTREE_PURE_SLEEP_BLOCK_REASON =
-	"Do not run standalone `sleep` commands in shell: they block your turn and cannot wake early on incoming messages or task receipts. " +
-	"Use the async `wait` tool instead — call `wait()` when waiting for teammates/tasks, or `wait({ seconds })` (e.g. `wait({ seconds: 30 })`) for a short timed wait.";
+	"Do not run standalone `sleep` commands in shell while coordinating a team: they block your turn and cannot wake early on incoming messages or task receipts. " +
+	"Use the async `wait()` tool instead — any task return, progress report, or incoming message wakes you immediately.";
 
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
@@ -2651,7 +2651,7 @@ export function checkWorktreeToolCall(
 	if (options.deliveredFrozen && !isReadOnlyCommand(command)) {
 		return { block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON };
 	}
-	if (isPureSleepCommand(command)) {
+	if (options.role === "manager" && isPureSleepCommand(command)) {
 		return { block: true, reason: WORKTREE_PURE_SLEEP_BLOCK_REASON };
 	}
 	if (options.isolated !== false && containsWorktreeNodeModulesSymlinkCommand(command)) {

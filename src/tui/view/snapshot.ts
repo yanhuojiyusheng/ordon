@@ -197,6 +197,7 @@ export function buildViewSnapshot(
 			...(waitLabels?.length ? { waitingOn: waitLabels } : {}),
 			...(st?.note ? { note: st.note } : {}),
 			...(st?.runStartedAt !== undefined ? { runStartedAt: st.runStartedAt } : {}),
+			...(st?.waitStartedAt !== undefined ? { waitStartedAt: st.waitStartedAt } : {}),
 			...(st?.priorRunMs && st.priorRunMs > 0 ? { priorRunMs: st.priorRunMs } : {}),
 			...(totalActiveMs > 0 ? { totalActiveMs } : {}),
 			lastEventAt: st?.lastEventAt ?? now,

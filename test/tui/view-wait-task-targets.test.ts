@@ -6,52 +6,234 @@ import {
 	computeLayout,
 	createPalette,
 	renderViewLines,
+	StewardViewComponent,
 	ViewFeed,
 	type RenderState,
 	type SnapshotSource,
 } from "../../src/tui/view/index.js";
-import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture } from "./_view-helpers.js";
+import { DEFAULT_CONFIG } from "../../src/team/types.js";
+import { hireMembers, saveTeam } from "../../src/team/team.js";
+import { StatusTracker } from "../../src/workflow/status.js";
+import { freshProject } from "../helpers/fixture.js";
+import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, type TUI } from "./_view-helpers.js";
 
 function memberOf(snapshot: ReturnType<typeof buildViewSnapshot>) {
 	return snapshot.departments.flatMap((d) => d.members).find((m) => m.name === "m1");
 }
 
-it("view/boss-wait-timing: waiting pauses active time and repeated wait/resume cycles only accumulate real work spans", () => {
+it("view/boss-wait-timing: boss wait and run both count up from 0 on each entry, and active time accumulates wait+run excluding idle", () => {
 	const feed = new ViewFeed();
-	feed.onBossTurnStart(0);
-	feed.onBossTextDelta("before wait", 2_000);
-	// A 1h `wait` must not be credited as boss activity: settle at the wait start, resume opens a fresh segment.
-	feed.onBossWait(3_602_000, 2_000);
-	const waiting = feed.flushBossTiming(3_602_500);
-	expect(waiting.totalActiveMs, `1h wait after 2s of work must keep active time at 2s: ${JSON.stringify(waiting)}`).toBe(2_000);
-
 	const team = makeTeamFixture(1, 2);
 	const source = makeSnapshotSource(team);
-	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 3_602_500 });
-	const layout = computeLayout(snap, 140, 90, { page: 0, scrollY: 0, timelineMode: "compact" });
 	const palette = createPalette(fakeTheme("dark"), false, "en");
-	const bossDetail = renderViewLines(snap, layout, palette, dev<RenderState>({
-		now: 3_602_500,
-		selectedId: "boss",
-		detailId: "boss",
-		detailScroll: 0,
-		showHelp: false,
-		filter: "all",
-		timelineMode: "compact",
-		timelineCursor: 0,
-		arrows: [],
-		lang: "en",
-	})).map((l) => stripTerminalSequences(l)).join("\n");
-	expect(bossDetail.includes("active 00:02"), `boss detail must show 2s of active time, not the 1h wait: \n${bossDetail}`).toBeTruthy();
-	expect(bossDetail.includes("active 1h00m"), `boss detail must never credit the wait span: \n${bossDetail}`).toBeFalsy();
+	const renderAt = (now: number, detailId?: string): string => {
+		const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now });
+		const layout = computeLayout(snap, 140, 36, { page: 0, scrollY: 0, timelineMode: detailId ? "hidden" : "compact" });
+		return renderViewLines(snap, layout, palette, dev<RenderState>({
+			now,
+			selectedId: "boss",
+			detailId,
+			detailScroll: 0,
+			showHelp: false,
+			filter: "all",
+			timelineMode: detailId ? "hidden" : "compact",
+			timelineCursor: 0,
+			arrows: [],
+			lang: "en",
+		})).map((l) => stripTerminalSequences(l)).join("\n");
+	};
 
-	// Resume after the wait, wait again, resume again: 1000ms + 2000ms more of real work only.
-	feed.onBossTextDelta("after wait", 3_604_000);
-	feed.onBossWait(7_205_000, 3_605_000);
-	feed.onBossTextDelta("again", 7_206_000);
-	const settled = feed.onBossSettled(7_208_000);
-	expect(settled.totalActiveMs, `repeated wait/resume must accumulate only work spans (2000+1000+2000): ${JSON.stringify(settled)}`).toBe(5_000);
-	expect(feed.bossSnapshot({ inMode: true, cost: 0, tokens: 0 }).runStartedAt, "an idle boss keeps no open run segment").toBe(undefined);
+	// 1. Run for 2s (0 -> 2s): count-up run timer = 00:02, active = 00:02
+	feed.onBossTurnStart(0);
+	feed.onBossTextDelta("before wait", 2_000);
+	expect(renderAt(2_000)).toContain("thinking 00:02");
+	expect(renderAt(2_000, "boss")).toContain("active 00:02");
+
+	// 2. Enter wait at 2s (deadline +1h) and observe at 12s (10s into wait):
+	//    wait counts UP from 0 -> 00:10 (never countdown 59:50), active accumulates 2s + 10s = 00:12
+	feed.onBossWait(3_602_000, 2_000);
+	const mainWaiting = renderAt(12_000);
+	expect(mainWaiting, `boss card must count UP from 0 while waiting:\n${mainWaiting}`).toContain("waiting 00:10");
+	expect(mainWaiting).not.toContain("59:50");
+	const detailWaiting = renderAt(12_000, "boss");
+	expect(detailWaiting, `boss detail must show waiting 00:10 and active 00:12:\n${detailWaiting}`).toContain("waiting 00:10");
+	expect(detailWaiting).toContain("active 00:12");
+
+	// 3. Re-enter running at 12s and observe at 15s (3s into new run):
+	//    run resets to 0 -> 00:03, active accumulates 2s + 10s + 3s = 00:15
+	feed.onBossTurnStart(12_000);
+	feed.onBossTextDelta("after wait", 15_000);
+	expect(renderAt(15_000)).toContain("thinking 00:03");
+	const detailRunning = renderAt(15_000, "boss");
+	expect(detailRunning).toContain("running 00:03");
+	expect(detailRunning).toContain("active 00:15");
+
+	// 4. Settle to idle at 15s; 60s of idle (15s -> 75s) must NOT increase active time (stays 00:15)
+	const settled = feed.onBossSettled(15_000);
+	expect(settled.totalActiveMs).toBe(15_000);
+	expect(feed.bossSnapshot({ inMode: true, cost: 0, tokens: 0 }).runStartedAt).toBe(undefined);
+	expect(feed.bossSnapshot({ inMode: true, cost: 0, tokens: 0 }).waitStartedAt).toBe(undefined);
+	const detailIdle = renderAt(75_000, "boss");
+	expect(detailIdle).toContain("active 00:15");
+
+	// 5. Re-enter running at 75s -> run resets to 0 (00:03 at 78s), active = 15s + 3s = 00:18
+	feed.onBossTurnStart(75_000);
+	expect(renderAt(78_000)).toContain("thinking 00:03");
+	expect(renderAt(78_000, "boss")).toContain("active 00:18");
+});
+
+it("view/member-wait-run-timing: member wait and run each count up from 0 and active time sums wait+run excluding idle", () => {
+	const realNow = Date.now;
+	let now = 100_000;
+	Date.now = () => now;
+	try {
+		const proj = freshProject("view-member-wait-run");
+		hireMembers(proj.team, proj.paths, [{ name: "m1", codename: "Lead", role: "manager", department: "eng" }]);
+		saveTeam(proj.paths, proj.team);
+		const tracker = new StatusTracker(proj.paths, DEFAULT_CONFIG, () => {}, () => {});
+		const feed = new ViewFeed();
+		const source: SnapshotSource = {
+			...makeSnapshotSource(proj.team),
+			statuses: () => new Map(tracker.all().map((st) => [st.name, st])),
+		};
+		const palette = createPalette(fakeTheme("dark"), false, "en");
+		const renderMember = (ts: number, detailId?: string): string => {
+			const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: ts });
+			const layout = computeLayout(snap, 140, 36, { page: 0, scrollY: 0, timelineMode: detailId ? "hidden" : "compact" });
+			return renderViewLines(snap, layout, palette, dev<RenderState>({
+				now: ts,
+				selectedId: "m1",
+				detailId,
+				detailScroll: 0,
+				showHelp: false,
+				filter: "all",
+				timelineMode: detailId ? "hidden" : "compact",
+				timelineCursor: 0,
+				arrows: [],
+				lang: "en",
+			})).map((l) => stripTerminalSequences(l)).join("\n");
+		};
+
+		// 1. Run 5s (100s -> 105s)
+		tracker.begin("m1", "T-1");
+		now = 105_000;
+		expect(renderMember(now)).toContain("running 00:05");
+		expect(renderMember(now, "m1")).toContain("active 00:05");
+
+		// 2. Enter waiting at 105s -> wait starts from 0 (00:20 at 125s), active = 5s + 20s = 00:25
+		tracker.observe("m1", { kind: "waiting" });
+		expect(tracker.get("m1")?.totalActiveMs).toBe(5_000);
+		expect(tracker.get("m1")?.waitStartedAt).toBe(105_000);
+		expect(tracker.get("m1")?.runStartedAt).toBe(undefined);
+		now = 125_000;
+		expect(renderMember(now)).toContain("waiting 00:20");
+		const detailWait = renderMember(now, "m1");
+		expect(detailWait).toContain("waiting 00:20");
+		expect(detailWait).toContain("active 00:25");
+
+		// 3. Re-enter running at 125s -> wait 20s settled into totalActiveMs (25s), run starts from 0 (00:07 at 132s)
+		tracker.observe("m1", { kind: "agent_start" });
+		expect(tracker.get("m1")?.totalActiveMs).toBe(25_000);
+		expect(tracker.get("m1")?.runStartedAt).toBe(125_000);
+		expect(tracker.get("m1")?.waitStartedAt).toBe(undefined);
+		now = 132_000;
+		expect(renderMember(now)).toContain("running 00:07");
+		expect(renderMember(now, "m1")).toContain("active 00:32");
+
+		// 4. Settle to idle at 132s -> 68s idle (132s -> 200s) is NOT added to active time
+		tracker.observe("m1", { kind: "settled" });
+		expect(tracker.get("m1")?.totalActiveMs).toBe(32_000);
+		now = 200_000;
+		expect(renderMember(now, "m1")).toContain("active 00:32");
+
+		// 5. Flushing active durations while waiting settles the open wait span too
+		tracker.begin("m1", "T-2");
+		now = 203_000;
+		tracker.observe("m1", { kind: "waiting" });
+		now = 213_000;
+		tracker.flushActiveDurations(now);
+		expect(tracker.get("m1")?.totalActiveMs).toBe(45_000);
+		expect(tracker.get("m1")?.waitStartedAt).toBe(undefined);
+	} finally {
+		Date.now = realNow;
+	}
+});
+
+it("view/detail-auto-hides-timeline: entering boss/member or task detail automatically hides the timeline and restores it on exit", () => {
+	const team = makeTeamFixture(1, 2);
+	const source = dev<SnapshotSource>({
+		...(makeSnapshotSource(team, {
+			statuses: new Map([["m1", { name: "m1", state: "running", lastEventAt: 10_000, runStartedAt: 10_000 }]]),
+		}) as object),
+		inFlightTasks: () => [
+			dev({
+				taskId: "t-1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "m1",
+				targetLabel: "Manager 1",
+				department: "Frontend",
+				state: "active",
+				title: "Sample task",
+				text: "Task detail body",
+				createdAt: 1_000,
+			}),
+		],
+	});
+	const feed = new ViewFeed();
+	feed.pushMessage(dev<Parameters<typeof feed.pushMessage>[0]>({
+		from: "boss",
+		to: "m1",
+		kind: "assign",
+		summary: "hello timeline",
+		ts: 10_000,
+	}));
+	const fakeTui = dev<TUI>({ terminal: { rows: 32, columns: 110 }, requestRender() {} });
+	const comp = new StewardViewComponent(
+		fakeTui,
+		fakeTheme("dark"),
+		feed,
+		dev<ConstructorParameters<typeof StewardViewComponent>[3]>({
+			getSource: () => source,
+			isInMode: () => true,
+			getBossUsage: () => ({ cost: 0, tokens: 0 }),
+			getViewConfig: () => ({ motion: "off", ascii: false, language: "en" }),
+		}),
+		[],
+		() => {},
+	);
+	try {
+		// Main view with default compact timeline shows the Timeline header
+		const mainFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(mainFrame).toContain("Timeline [");
+
+		// Press Enter -> Boss detail page auto-hides the timeline
+		comp.handleInput("\r");
+		const bossDetailFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(bossDetailFrame).toContain("BOSS details");
+		expect(bossDetailFrame).not.toContain("Timeline [");
+
+		// Press Esc -> returns to main view and restores the user's timeline preference
+		comp.handleInput("\x1b");
+		const restoredFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(restoredFrame).toContain("Timeline [");
+		expect(feed.prefs.timelineMode).toBe("compact");
+
+		// Open Tasks pane (`k`) -> open task detail (`Enter`) -> timeline auto-hides in task detail too
+		comp.handleInput("k");
+		comp.render(110);
+		comp.handleInput("\r");
+		const taskDetailFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(taskDetailFrame).toContain("Task details");
+		expect(taskDetailFrame).not.toContain("Timeline [");
+
+		// Press Esc back to task list -> timeline returns
+		comp.handleInput("\x1b");
+		const tasksListFrame = stripTerminalSequences(comp.render(110).join("\n"));
+		expect(tasksListFrame).toContain("Timeline [");
+	} finally {
+		comp.dispose();
+	}
 });
 
 it("view/member-task-target: a running T1 is not overwritten by a queued T2 for the same target", () => {

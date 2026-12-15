@@ -925,7 +925,10 @@ export class StatusTracker {
     // dead counts too: the × left by the previous process generation has nothing to reconnect to, so it must not linger after the restart
     // (otherwise canTakeUserInput would keep refusing assignments and the panel would stay red).
 				if (existing.state === "running" || existing.state === "stuck" || existing.state === "waiting" || existing.state === "dead") {
-					const foreignLive = existing.state !== "dead" && existing.runStartedAt !== undefined && ownerIsActive(existing.runOwner);
+					const foreignLive =
+						existing.state !== "dead" &&
+						this.openSegmentStart(existing) !== undefined &&
+						ownerIsActive(existing.runOwner);
 					if (foreignLive) {
 						// Another tracker/process still owns this run: mirror it for display and never rewrite its file.
 						this.foreignRuns.add(name);
@@ -966,18 +969,25 @@ export class StatusTracker {
 		}
 	}
 
- /* Settles a still-running execution segment into priorRunMs and totalActiveMs before a graceful exit / reload, so timing continues seamlessly after the restart. */
+	/** Start timestamp of the currently open active span (`running`/`stuck` or `waiting`), if any. */
+	private openSegmentStart(status: MemberStatus): number | undefined {
+		return status.runStartedAt ?? status.waitStartedAt;
+	}
+
+	/* Settles a still-active (running or waiting) segment into priorRunMs and totalActiveMs before a graceful exit / reload, so active totals survive restarts. */
 	flushActiveDurations(now = Date.now()): void {
 		for (const status of this.states.values()) {
 			// A mirrored run belongs to another foreground: its segment must not enter this instance's active time or team.json.
 			if (this.foreignRuns.has(status.name)) continue;
-			if (status.runStartedAt === undefined) continue;
-			const seg = Math.max(0, now - status.runStartedAt);
+			const start = this.openSegmentStart(status);
+			if (start === undefined) continue;
+			const seg = Math.max(0, now - start);
 			if (seg > 0) {
 				status.priorRunMs = (status.priorRunMs ?? 0) + seg;
 				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
 			}
 			delete status.runStartedAt;
+			delete status.waitStartedAt;
 			delete status.runOwner;
 			status.lastEventAt = now;
 			this.persist(redactStatus(status));
@@ -1000,8 +1010,9 @@ export class StatusTracker {
 				// owner, so drop it here: settling it would bill another foreground's time to this instance,
 				// and persisting would write a status file this instance does not own.
 				const status = this.states.get(name);
-				if (status && status.runStartedAt !== undefined) {
+				if (status && this.openSegmentStart(status) !== undefined) {
 					delete status.runStartedAt;
+					delete status.waitStartedAt;
 					delete status.runOwner;
 					delete status.currentTool;
 					delete status.currentToolName;
@@ -1016,7 +1027,7 @@ export class StatusTracker {
 		const owner = saved.runOwner ?? this.foreignOwners.get(name);
 		const ownerLive = ownerIsActive(owner);
 		const active = saved.state === "running" || saved.state === "stuck" || saved.state === "waiting" || saved.state === "dead";
-		if (active && (saved.state === "dead" || saved.runStartedAt === undefined || !ownerLive)) {
+		if (active && (saved.state === "dead" || this.openSegmentStart(saved) === undefined || !ownerLive)) {
 			const recovered = { ...saved };
 			this.recoverAbandonedRun(recovered, now);
 			this.releaseForeign(name);
@@ -1065,9 +1076,9 @@ export class StatusTracker {
 
 	/** Whether this instance owns the status row (active session or a persisted run stamped with this tracker identity). */
 	private tracksLocalRun(status: MemberStatus): boolean {
-		// persist stamps a redacted copy, so the in-memory row often has runStartedAt without runOwner yet: a non-foreign
+		// persist stamps a redacted copy, so the in-memory row often has runStartedAt/waitStartedAt without runOwner yet: a non-foreign
 		// row with an open segment is therefore this tracker's own run, not a stale mirror.
-		return this.activeSessions.has(status.name) || (status.runStartedAt !== undefined &&
+		return this.activeSessions.has(status.name) || (this.openSegmentStart(status) !== undefined &&
 			(!status.runOwner || status.runOwner.instanceId === this.ownerInstanceId));
 	}
 
@@ -1081,7 +1092,7 @@ export class StatusTracker {
 		if (local && this.tracksLocalRun(local)) return false;
 		const saved = this.remoteStatus(name);
 		const active = saved?.state === "running" || saved?.state === "stuck" || saved?.state === "waiting";
-		if (!saved || !active || saved.runStartedAt === undefined || !ownerIsActive(saved.runOwner)) return false;
+		if (!saved || !active || this.openSegmentStart(saved) === undefined || !ownerIsActive(saved.runOwner)) return false;
 		const next: MemberStatus = { ...saved };
 		if (!next.recent && local?.recent) next.recent = local.recent;
 		if (!next.preview && local?.preview) next.preview = local.preview;
@@ -1096,11 +1107,12 @@ export class StatusTracker {
 	}
 
 	private recoverAbandonedRun(status: MemberStatus, now: number): void {
-		const endAt = status.lastEventAt && status.lastEventAt >= (status.runStartedAt ?? 0)
+		const start = this.openSegmentStart(status);
+		const endAt = status.lastEventAt && status.lastEventAt >= (start ?? 0)
 			? status.lastEventAt
 			: now;
-		if (status.runStartedAt !== undefined) {
-			const seg = Math.max(0, endAt - status.runStartedAt);
+		if (start !== undefined) {
+			const seg = Math.max(0, endAt - start);
 			if (seg > 0) {
 				status.priorRunMs = (status.priorRunMs ?? 0) + seg;
 				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
@@ -1110,18 +1122,21 @@ export class StatusTracker {
 		status.note = NOTE_INTERRUPTED;
 		status.lastEventAt = now;
 		delete status.runStartedAt;
+		delete status.waitStartedAt;
 		delete status.runOwner;
 		delete status.currentTool;
 	}
 
 	private settleRunSegment(status: MemberStatus, now: number, keepPrior: boolean): void {
-		if (status.runStartedAt !== undefined) {
-			const seg = Math.max(0, now - status.runStartedAt);
+		const start = this.openSegmentStart(status);
+		if (start !== undefined) {
+			const seg = Math.max(0, now - start);
 			if (seg > 0) {
 				status.totalActiveMs = (status.totalActiveMs ?? 0) + seg;
 				if (keepPrior) status.priorRunMs = (status.priorRunMs ?? 0) + seg;
 			}
 			delete status.runStartedAt;
+			delete status.waitStartedAt;
 			delete status.runOwner;
 		}
 		if (!keepPrior) delete status.priorRunMs;
@@ -1197,7 +1212,7 @@ export class StatusTracker {
   * of the same state across multiple call layers.
 	 */
 	private stampRunOwner(status: MemberStatus): void {
-		if (status.runStartedAt === undefined) {
+		if (this.openSegmentStart(status) === undefined) {
 			delete status.runOwner;
 			return;
 		}
@@ -1241,10 +1256,13 @@ export class StatusTracker {
 		);
 		if (current && this.activeSessions.has(name)) {
 			delete current.runOwner;
-			if (current.runStartedAt !== undefined) {
-				const seg = Math.max(0, now - current.runStartedAt);
+			const openStart = this.openSegmentStart(current);
+			if (openStart !== undefined) {
+				const seg = Math.max(0, now - openStart);
 				if (seg > 0) current.totalActiveMs = (current.totalActiveMs ?? 0) + seg;
 			}
+			delete current.waitStartedAt;
+			current.state = "running";
 			current.taskId = taskId;
    // The previous round's failure note belongs to the previous round: the session is alive and a new round has started,
    // yet the panel would print "running · last task failed: ..." on the same line,
@@ -1252,10 +1270,21 @@ export class StatusTracker {
 			delete current.note;
 			if (!carryPrior) delete current.priorRunMs;
 			current.runStartedAt = now;
+			current.lastEventAt = now;
+			if (current.totalActiveMs && current.totalActiveMs > 0) {
+				this.onActiveMs?.(name, current.totalActiveMs);
+			}
 			this.flush(current);
 			return current;
 		}
-		const prevTotal = current?.totalActiveMs ?? 0;
+		let prevTotal = current?.totalActiveMs ?? 0;
+		if (current) {
+			const openStart = this.openSegmentStart(current);
+			if (openStart !== undefined) {
+				const seg = Math.max(0, now - openStart);
+				if (seg > 0) prevTotal += seg;
+			}
+		}
 		let priorRunMs = carryPrior ? (current?.priorRunMs ?? 0) : 0;
 		if (options?.resuming && priorRunMs === 0 && options.startedAt && options.startedAt < now) {
 			priorRunMs = Math.max(0, now - options.startedAt);
@@ -1330,11 +1359,18 @@ export class StatusTracker {
 
 	private recordActivity(status: MemberStatus, now: number): void {
 		if (status.state !== "running") {
+			// Entering `running` from `waiting` / `idle` / `interrupted` / `dead`: settle any previous active span (including `waiting`)
+			// into `totalActiveMs` and reset the current run timer to 0 (`runStartedAt = now`). Recovering from `stuck` keeps the open run span.
+			if (status.state !== "stuck") {
+				this.settleRunSegment(status, now, false);
+				status.runStartedAt = now;
+			}
 			status.state = "running";
 			delete status.note;
 			this.revision += 1;
 		}
 		status.runStartedAt ??= now;
+		delete status.waitStartedAt;
 		status.lastEventAt = now;
 		delete status.runOwner;
 		this.releaseForeign(status.name);
@@ -1404,7 +1440,10 @@ export class StatusTracker {
 			}
 			case "waiting":
 				finishFocusLine(status);
+				// Entering `waiting`: settle the finished `running` segment into `totalActiveMs` and start a fresh count-up wait timer from 0.
+				this.settleRunSegment(status, now, false);
 				status.state = "waiting";
+				status.waitStartedAt = now;
 				status.lastEventAt = now;
 				delete status.currentTool;
 				delete status.currentToolName;

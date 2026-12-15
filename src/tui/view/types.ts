@@ -140,6 +140,8 @@ export interface BossView {
 	model?: string;
 	thinkingLevel?: string;
 	runStartedAt?: number;
+	/** Epoch ms when the current wait started (counts up from 0 on each entry into `waiting`; credited into `totalActiveMs`). */
+	waitStartedAt?: number;
 	/** Active time already accumulated by the current unfinished turn before reload/pause (ms). */
 	priorRunMs?: number;
 	/** Historical accumulated active runtime (ms, persisted across restart/reload/pause). */
@@ -181,6 +183,8 @@ export interface MemberView {
 	waitingOn?: string[];
 	note?: string;
 	runStartedAt?: number;
+	/** Epoch ms when the current wait started (counts up from 0 on each entry into `waiting`; credited into `totalActiveMs`). */
+	waitStartedAt?: number;
 	/** Active time already accumulated by the current unfinished turn before reload/pause (ms). */
 	priorRunMs?: number;
 	/** Historical accumulated active runtime (ms, persisted across restart/reload/pause). */

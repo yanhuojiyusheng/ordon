@@ -123,8 +123,6 @@ export function checkMemberWait(input: {
 	awaitingReply: boolean;
 	requestedTasks?: readonly string[];
 	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
-	explicitSeconds?: boolean;
-	hasOwnActiveTask?: boolean;
 }): { allowed: true } | { allowed: false; reason: string } {
 	const isManager = input.role === "manager";
 	const outgoingActive = isManager
@@ -149,11 +147,6 @@ export function checkMemberWait(input: {
 		return { allowed: true };
 	}
 	if ((isManager && outgoingActive.length > 0) || input.awaitingReply) {
-		return { allowed: true };
-	}
-	// An explicit `wait({ seconds })` timed wait (replacing shell `sleep`) is permitted while the member holds an active,
-	// undelivered task, but remains hard-blocked after `deliver` or while idle so worktree locks are never held unnecessarily.
-	if (input.explicitSeconds && input.hasOwnActiveTask) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {
@@ -310,7 +303,7 @@ export type RackEvent =
 	| { kind: "tool_end"; tool: string; isError: boolean; generation?: number }
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
-	| { kind: "waiting"; timed?: boolean; generation?: number }
+	| { kind: "waiting"; generation?: number }
 	/** The member (manager) opened a mode="all" gather-wait barrier; the foreground buffers ordinary completion receipts accordingly. */
 	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
 	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */
