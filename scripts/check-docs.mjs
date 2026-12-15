@@ -1871,6 +1871,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/tui/redaction-width.test.ts",
 		"test/tui/settings-cli-duration.test.ts",
 		"test/tui/settings-i18n.test.ts",
+		"test/tui/view-boss-detail-i18n.test.ts",
 		"test/tui/view-i18n.test.ts",
 		"test/tui/view-panels.test.ts",
 		"test/tui/view-persistence.test.ts",

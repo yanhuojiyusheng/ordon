@@ -1110,12 +1110,14 @@ function drawDetailPane(
 		const bossLiveStart = b.state === "running" ? b.runStartedAt : b.state === "waiting" ? b.waitStartedAt : undefined;
 		const bossActiveMs = (b.totalActiveMs ?? 0) + (bossLiveStart !== undefined ? Math.max(0, state.now - bossLiveStart) : 0);
 		const bossDurPart = bossActiveMs > 0 ? fill(lang, TXT.detail.activeTotal, { dur: formatDuration(bossActiveMs) }) : "";
+		// Localize the detail status word in zh while keeping the English wording and count-up timing unchanged.
+		const bossStateLabel = pickLang(lang, TXT.state[b.state]);
 		const bossStateText =
 			b.state === "running" && b.runStartedAt !== undefined
-				? `${b.state} ${formatDuration(Math.max(0, state.now - b.runStartedAt))}`
+				? `${bossStateLabel} ${formatDuration(Math.max(0, state.now - b.runStartedAt))}`
 				: b.state === "waiting"
-					? `${b.state} ${formatDuration(Math.max(0, state.now - (b.waitStartedAt ?? b.lastEventAt)))}`
-					: b.state;
+					? `${bossStateLabel} ${formatDuration(Math.max(0, state.now - (b.waitStartedAt ?? b.lastEventAt)))}`
+					: bossStateLabel;
 		const placeholder = pickLang(lang, TXT.detail.defaultValue);
 		metaLines.push(
 			fill(lang, TXT.detail.bossState, {
