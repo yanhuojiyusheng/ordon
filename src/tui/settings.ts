@@ -33,7 +33,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type { ConfigPatch, ConfigScope } from "../project/config.js";
-import { THINKING_LEVELS } from "../rack/model-spec.js";
+import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames, THINKING_LEVELS } from "../rack/model-spec.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import {
 	isThinkingLevel,
@@ -61,6 +61,12 @@ export interface AvailableModelOption {
 	id: string;
 }
 
+export interface AvailableSkillOption {
+	name: string;
+	description?: string;
+	source?: string;
+}
+
 export interface SettingsApplyResult {
 	ok: boolean;
 	message: string;
@@ -73,6 +79,7 @@ export interface StewardSettingsBridge {
 	getInitialScope(): ConfigScope;
 	describeScope(scope: ConfigScope, lang?: StewardLanguage): string;
 	getAvailableModels(): readonly AvailableModelOption[];
+	getAvailableSkills?(): readonly AvailableSkillOption[];
 	applyPatch(patch: ConfigPatch, scope: ConfigScope): SettingsApplyResult;
 }
 
@@ -245,6 +252,93 @@ function configuredManagerThinkingForLevel(cfg: StewardConfig, level: number): T
 	if (explicit) return explicit;
 	if (level === 1) return cfg.roleThinking?.manager;
 	return undefined;
+}
+
+/** Read the explicit manager skills allowlist for a given department level (L1 falls back to the legacy `roleSkills.manager`). */
+function configuredManagerSkillsForLevel(cfg: StewardConfig, level: number): string[] | undefined {
+	const explicit = cfg.managerSkills?.[String(level)];
+	if (Array.isArray(explicit)) return explicit;
+	if (level === 1 && Array.isArray(cfg.roleSkills?.manager)) return cfg.roleSkills.manager;
+	return undefined;
+}
+
+/** Resolve the effective inherited manager skills allowlist for a department level (`[]` = all disabled by default). */
+function effectiveManagerSkillsForLevel(cfg: StewardConfig, level: number): string[] {
+	for (let cursor = Math.max(1, level); cursor >= 1; cursor -= 1) {
+		const explicit = configuredManagerSkillsForLevel(cfg, cursor);
+		if (explicit !== undefined) return normalizeSkillNames(explicit);
+	}
+	return [];
+}
+
+function allDisabledSkillsLabel(lang: StewardLanguage): string {
+	return pickLang(lang, { en: "All disabled", zh: "全部不启用" });
+}
+
+function allLoadedSkillsLabel(lang: StewardLanguage): string {
+	return pickLang(lang, { en: "All loaded", zh: "全部启用" });
+}
+
+function formatSkillListCompact(skills: readonly string[], lang: StewardLanguage): string {
+	const list = normalizeSkillNames(skills);
+	if (list.length === 0) return allDisabledSkillsLabel(lang);
+	if (list.includes(ALL_LOADED_SKILLS_WILDCARD)) return allLoadedSkillsLabel(lang);
+	if (list.length <= 2) return list.join(", ");
+	return pickLang(lang, {
+		en: `${list.length} enabled (${list.slice(0, 2).join(", ")}, …)`,
+		zh: `已启用 ${list.length} 项 (${list.slice(0, 2).join(", ")}…)`,
+	});
+}
+
+function formatSkillTierValue(
+	explicit: readonly string[] | undefined,
+	inheritLabel: string | undefined,
+	lang: StewardLanguage,
+): string {
+	if (explicit === undefined) return inheritLabel ?? allDisabledSkillsLabel(lang);
+	const list = normalizeSkillNames(explicit);
+	if (list.length === 0) {
+		return inheritLabel
+			? pickLang(lang, { en: "All disabled (override)", zh: "全部不启用（覆盖）" })
+			: allDisabledSkillsLabel(lang);
+	}
+	return formatSkillListCompact(list, lang);
+}
+
+function formatSkillBadge(skills: readonly string[]): string {
+	const list = normalizeSkillNames(skills);
+	if (list.length === 0) return "off";
+	if (list.includes(ALL_LOADED_SKILLS_WILDCARD)) return "*";
+	if (list.length === 1) return list[0]!;
+	return `${list.length}`;
+}
+
+function summarizeSkillOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
+	const pairs: string[] = [];
+	const depth = Math.max(1, cfg.maxDepartmentDepth);
+	const seenLevels = new Set<number>();
+	for (let level = 1; level <= depth; level += 1) {
+		const list = configuredManagerSkillsForLevel(cfg, level);
+		if (list !== undefined && (level > 1 || list.length > 0)) {
+			pairs.push(`L${level}=${formatSkillBadge(list)}`);
+			seenLevels.add(level);
+		}
+	}
+	for (const [k, v] of Object.entries(cfg.managerSkills ?? {})) {
+		const level = Number(k);
+		if (LEVEL_KEY_RE.test(k) && Array.isArray(v) && !seenLevels.has(level) && (level > 1 || v.length > 0)) {
+			pairs.push(`L${level}=${formatSkillBadge(v)}`);
+		}
+	}
+	for (const role of NON_MANAGER_ROLES) {
+		const list = cfg.roleSkills?.[role];
+		if (Array.isArray(list) && list.length > 0) {
+			pairs.push(`${role}=${formatSkillBadge(list)}`);
+		}
+	}
+	if (pairs.length === 0) return pickLang(lang, { en: "All disabled (default)", zh: "全部不启用（默认）" });
+	if (pairs.length <= 2) return pairs.join(", ");
+	return pickLang(lang, { en: `${pairs.length} configured`, zh: `已配 ${pairs.length} 项` });
 }
 
 function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
@@ -1512,9 +1606,367 @@ class RoleThinkingSubmenu extends Container {
 	}
 }
 
+const SKILL_ACTION_INHERIT = "__inherit__";
+const SKILL_ACTION_DISABLE_ALL = "__disable_all__";
+const SKILL_ACTION_ENABLE_ALL = "__enable_all__";
+const SKILL_ITEM_PREFIX = "skill:";
+
+/** Multi-select skill checklist submenu for one role or manager tier (backed by Pi's currently loaded skills). */
+class SkillMultiSelectSubmenu extends Container {
+	private readonly list: InteractiveSettingsList;
+	private readonly summaryText: Text;
+	private readonly availableSkills: readonly AvailableSkillOption[];
+	private readonly getExplicit: () => string[] | undefined;
+	private readonly getEffective: () => string[];
+	private readonly inheritLabel: string | undefined;
+	private readonly lang: StewardLanguage;
+	private readonly theme: SettingsThemeLike | undefined;
+	private readonly onUpdate: (next: string[] | null) => void;
+
+	constructor(
+		title: string,
+		availableSkills: readonly AvailableSkillOption[],
+		getExplicit: () => string[] | undefined,
+		getEffective: () => string[],
+		inheritLabel: string | undefined,
+		lang: StewardLanguage,
+		theme: SettingsThemeLike | undefined,
+		onUpdate: (next: string[] | null) => void,
+		onDone: () => void,
+	) {
+		super();
+		this.availableSkills = availableSkills;
+		this.getExplicit = getExplicit;
+		this.getEffective = getEffective;
+		this.inheritLabel = inheritLabel;
+		this.lang = lang;
+		this.theme = theme;
+		this.onUpdate = onUpdate;
+
+		this.addChild(new Text(paint(theme, "accent", title, true), 0, 0));
+		this.summaryText = new Text(this.renderSummaryLine(), 0, 0);
+		this.addChild(this.summaryText);
+		this.addChild(new Spacer(1));
+
+		this.list = new InteractiveSettingsList(
+			this.buildItems(),
+			10,
+			buildSettingsListTheme(theme),
+			(id) => this.handleToggle(id),
+			onDone,
+			{
+				enableSearch: true,
+				onAdjust: (id) => id.startsWith("__"),
+				hintText: () =>
+					pickLang(lang, {
+						en: "  Type to search · ↑↓ navigate · Enter/Space toggle · Esc back",
+						zh: "  输入搜索 · ↑↓ 移动 · Enter/Space 勾选或切换 · Esc 返回",
+					}),
+				emptyLabel: () =>
+					pickLang(lang, {
+						en: "  No skills currently loaded in Pi",
+						zh: "  当前 Pi 未加载任何 skill",
+					}),
+				noMatchLabel: () =>
+					pickLang(lang, {
+						en: "  No matching skills",
+						zh: "  未找到匹配的 skill",
+					}),
+			},
+		);
+		this.addChild(this.list);
+	}
+
+	private renderSummaryLine(): string {
+		const explicit = this.getExplicit();
+		const effective = normalizeSkillNames(this.getEffective());
+		const loadedCount = this.availableSkills.length;
+		let text: string;
+		if (this.inheritLabel && explicit === undefined) {
+			const effectiveSummary =
+				effective.length === 0
+					? allDisabledSkillsLabel(this.lang)
+					: effective.includes(ALL_LOADED_SKILLS_WILDCARD)
+						? allLoadedSkillsLabel(this.lang)
+						: pickLang(this.lang, { en: `${effective.length} enabled`, zh: `已启用 ${effective.length} 项` });
+			text = pickLang(this.lang, {
+				en: `Inheriting (${this.inheritLabel}: ${effectiveSummary}) · ${loadedCount} loaded in Pi`,
+				zh: `当前继承（${this.inheritLabel}：${effectiveSummary}）· Pi 已加载 ${loadedCount} 项`,
+			});
+		} else if (effective.includes(ALL_LOADED_SKILLS_WILDCARD)) {
+			text = pickLang(this.lang, {
+				en: `All loaded skills enabled (${loadedCount} loaded in Pi)`,
+				zh: `已启用全部已加载 skills（Pi 当前共 ${loadedCount} 项）`,
+			});
+		} else if (effective.length === 0) {
+			text = pickLang(this.lang, {
+				en: `All disabled (0 / ${loadedCount} loaded in Pi)`,
+				zh: `全部不启用（0 / Pi 当前已加载 ${loadedCount} 项）`,
+			});
+		} else {
+			text = pickLang(this.lang, {
+				en: `Enabled: ${effective.length} / ${loadedCount} loaded in Pi`,
+				zh: `已启用：${effective.length} / Pi 当前已加载 ${loadedCount} 项`,
+			});
+		}
+		return paint(this.theme, "muted", text);
+	}
+
+	private buildItems(): SettingItem[] {
+		const explicit = this.getExplicit();
+		const effective = normalizeSkillNames(this.getEffective());
+		const isWildcard = effective.includes(ALL_LOADED_SKILLS_WILDCARD);
+		const selectedSet = new Set(effective);
+		const isDisabled = effective.length === 0 && (!this.inheritLabel || explicit !== undefined);
+		const loadedNames = this.availableSkills.map((s) => s.name);
+		const allLoadedSelected =
+			loadedNames.length > 0 && (isWildcard || loadedNames.every((name) => selectedSet.has(name)));
+
+		const items: SettingItem[] = [];
+		if (this.inheritLabel) {
+			const active = explicit === undefined;
+			items.push({
+				id: SKILL_ACTION_INHERIT,
+				label: `↺ ${this.inheritLabel}`,
+				description: pickLang(this.lang, {
+					en: "Clear this tier's override and inherit enabled skills from the superior manager tier",
+					zh: "清除本层级单独配置，改为继承直属上级部长的 skills 配置",
+				}),
+				currentValue: active
+					? pickLang(this.lang, { en: "Active", zh: "当前生效" })
+					: pickLang(this.lang, { en: "Clear override", zh: "清除覆盖" }),
+				values: ["__toggle__"],
+			});
+		}
+		items.push({
+			id: SKILL_ACTION_DISABLE_ALL,
+			label: pickLang(this.lang, { en: "✕ Disable all skills", zh: "✕ 全部不启用" }),
+			description: this.inheritLabel
+				? pickLang(this.lang, {
+					en: "Explicitly disable all skills for this tier (overrides superior manager's skills)",
+					zh: "显式关闭本层级全部 skills（即使上级部长启用了 skills 也会被覆盖为全部关闭）",
+				})
+				: pickLang(this.lang, {
+					en: "Disable every Pi skill for this tier (recommended default; Boss stays unchanged)",
+					zh: "关闭该角色全部 Pi skills（推荐默认；前台 Boss 不受影响）",
+				}),
+			currentValue: isDisabled
+				? pickLang(this.lang, { en: "Active (0)", zh: "当前生效 (0)" })
+				: pickLang(this.lang, { en: "Set 0", zh: "一键清空" }),
+			values: ["__toggle__"],
+		});
+		if (loadedNames.length > 0) {
+			items.push({
+				id: SKILL_ACTION_ENABLE_ALL,
+				label: pickLang(this.lang, {
+					en: `✓ Enable all loaded (${loadedNames.length})`,
+					zh: `✓ 启用当前全部 (${loadedNames.length})`,
+				}),
+				description: pickLang(this.lang, {
+					en: "Select all skills currently loaded by Pi (you can still uncheck individual items below)",
+					zh: "一键勾选当前 Pi 已加载的全部 skills（勾选后仍可在下方逐项取消）",
+				}),
+				currentValue: allLoadedSelected
+					? pickLang(this.lang, { en: `Active (${loadedNames.length})`, zh: `已全选 (${loadedNames.length})` })
+					: pickLang(this.lang, { en: "Select all", zh: "一键全选" }),
+				values: ["__toggle__"],
+			});
+		}
+
+		const loadedSet = new Set(loadedNames);
+		for (const skill of this.availableSkills) {
+			const checked = isWildcard || selectedSet.has(skill.name);
+			const stateLabel = checked
+				? pickLang(this.lang, { en: "On", zh: "已启用" })
+				: pickLang(this.lang, { en: "Off", zh: "未启用" });
+			items.push({
+				id: `${SKILL_ITEM_PREFIX}${skill.name}`,
+				label: `${checked ? "[✓]" : "[ ]"} ${skill.name}`,
+				description: skill.description
+					? `${skill.source ? `[${skill.source}] ` : ""}${skill.description}`
+					: skill.source
+						? `[${skill.source}]`
+						: undefined,
+				currentValue: skill.source ? `${stateLabel} · ${skill.source}` : stateLabel,
+				values: ["__toggle__"],
+			});
+		}
+		for (const name of effective) {
+			if (name === ALL_LOADED_SKILLS_WILDCARD || loadedSet.has(name)) continue;
+			items.push({
+				id: `${SKILL_ITEM_PREFIX}${name}`,
+				label: `[✓] ${name}`,
+				description: pickLang(this.lang, {
+					en: "Configured skill not currently loaded in Pi (toggle to remove)",
+					zh: "已配置但当前 Pi 未加载的 skill（再次勾选可移除）",
+				}),
+				currentValue: pickLang(this.lang, { en: "On · unloaded", zh: "已启用 · 未加载" }),
+				values: ["__toggle__"],
+			});
+		}
+		return items;
+	}
+
+	private handleToggle(id: string): void {
+		if (id === SKILL_ACTION_INHERIT) {
+			this.onUpdate(null);
+			this.refresh(id);
+			return;
+		}
+		if (id === SKILL_ACTION_DISABLE_ALL) {
+			this.onUpdate(this.inheritLabel ? [] : null);
+			this.refresh(id);
+			return;
+		}
+		if (id === SKILL_ACTION_ENABLE_ALL) {
+			const loaded = this.availableSkills.map((s) => s.name);
+			this.onUpdate(loaded.length > 0 ? loaded : this.inheritLabel ? [] : null);
+			this.refresh(id);
+			return;
+		}
+		if (!id.startsWith(SKILL_ITEM_PREFIX)) return;
+		const skillName = id.slice(SKILL_ITEM_PREFIX.length);
+		const effective = normalizeSkillNames(this.getEffective());
+		const base = effective.includes(ALL_LOADED_SKILLS_WILDCARD)
+			? this.availableSkills.map((s) => s.name)
+			: [...effective];
+		const idx = base.indexOf(skillName);
+		if (idx >= 0) base.splice(idx, 1);
+		else base.push(skillName);
+		const next = base.length === 0 && !this.inheritLabel ? null : base;
+		this.onUpdate(next);
+		this.refresh(id);
+	}
+
+	private refresh(preserveId: string): void {
+		this.summaryText.setText(this.renderSummaryLine());
+		this.list.replaceItems(this.buildItems(), preserveId);
+	}
+
+	handleInput(data: string): void {
+		this.list.handleInput(data);
+	}
+}
+
+/** Role and per-level manager skills submenu: mirrors RoleModelsSubmenu across manager L1..Ln plus worker/reviewer/explorer. */
+class RoleSkillsSubmenu extends Container {
+	private readonly list: InteractiveSettingsList;
+
+	constructor(
+		getConfig: () => StewardConfig,
+		availableSkills: readonly AvailableSkillOption[],
+		lang: StewardLanguage,
+		theme: SettingsThemeLike | undefined,
+		onSelectRoleSkills: (role: Exclude<MemberRole, "manager">, skills: string[] | null) => void,
+		onSelectManagerLevelSkills: (level: number, skills: string[] | null) => void,
+		onDone: () => void,
+	) {
+		super();
+		const cfg = getConfig();
+		const depth = Math.max(1, cfg.maxDepartmentDepth);
+		const items: SettingItem[] = [];
+
+		for (let level = 1; level <= depth; level += 1) {
+			const inherit = level > 1 ? followLeaderLabel(level, lang) : undefined;
+			const label = managerLevelLabel(level, depth, lang);
+			items.push({
+				id: `manager:${level}`,
+				label,
+				description:
+					level === 1
+						? pickLang(lang, {
+							en: "Enabled Pi skills for L1 department managers (all disabled by default)",
+							zh: "一级部门部长启用的 Pi skills（默认全部不启用）",
+						})
+						: pickLang(lang, {
+							en: `Enabled Pi skills for L${level} sub-department managers (inherits L${level - 1} when unset)`,
+							zh: `${level} 级子部门部长启用的 Pi skills（未配置时继承 L${level - 1} 部长）`,
+						}),
+				currentValue: formatSkillTierValue(configuredManagerSkillsForLevel(cfg, level), inherit, lang),
+				submenu: (_cur, done) =>
+					new SkillMultiSelectSubmenu(
+						pickLang(lang, { en: `${label} Skills`, zh: `${label} Skills 配置` }),
+						availableSkills,
+						() => configuredManagerSkillsForLevel(getConfig(), level),
+						() => effectiveManagerSkillsForLevel(getConfig(), level),
+						inherit,
+						lang,
+						theme,
+						(nextSkills) => onSelectManagerLevelSkills(level, nextSkills),
+						() => {
+							const updated = formatSkillTierValue(configuredManagerSkillsForLevel(getConfig(), level), inherit, lang);
+							done(updated);
+						},
+					),
+			});
+		}
+
+		for (const role of NON_MANAGER_ROLES) {
+			const label = pickLang(lang, ROLE_LABELS[role]);
+			items.push({
+				id: role,
+				label,
+				description: pickLang(lang, {
+					en: `Enabled Pi skills for ${role} role (all disabled by default; Boss unchanged)`,
+					zh: `设置 ${role} 启用的 Pi skills（默认全部不启用；前台 Boss 保持不变）`,
+				}),
+				currentValue: formatSkillTierValue(cfg.roleSkills?.[role], undefined, lang),
+				submenu: (_cur, done) =>
+					new SkillMultiSelectSubmenu(
+						pickLang(lang, { en: `${label} Skills`, zh: `${label} Skills 配置` }),
+						availableSkills,
+						() => getConfig().roleSkills?.[role],
+						() => normalizeSkillNames(getConfig().roleSkills?.[role] ?? []),
+						undefined,
+						lang,
+						theme,
+						(nextSkills) => onSelectRoleSkills(role, nextSkills),
+						() => {
+							const updated = formatSkillTierValue(getConfig().roleSkills?.[role], undefined, lang);
+							done(updated);
+						},
+					),
+			});
+		}
+
+		this.addChild(
+			new Text(
+				paint(
+					theme,
+					"accent",
+					pickLang(lang, { en: "Role & Manager-Tier Skills", zh: "角色与分级部长 Skills（managerSkills / roleSkills）" }),
+					true,
+				),
+				0,
+				0,
+			),
+		);
+		this.addChild(new Spacer(1));
+		this.list = new InteractiveSettingsList(
+			items,
+			Math.min(items.length, 10),
+			buildSettingsListTheme(theme),
+			() => {},
+			onDone,
+			{
+				hintText: () =>
+					pickLang(lang, {
+						en: "  ↑↓ navigate · Enter configure skills · Esc back",
+						zh: "  ↑↓ 移动 · Enter 配置该层级 skills · Esc 返回",
+					}),
+			},
+		);
+		this.addChild(this.list);
+	}
+
+	handleInput(data: string): void {
+		this.list.handleInput(data);
+	}
+}
+
 /**
  * The `/steward settings` main panel component (Pi native style, with bilingual switching, search, ←/→ value stepping,
- * digits-only Enter input and the multi-level manager model submenus).
+ * digits-only Enter input and the multi-level manager model/thinking/skills submenus).
  */
 export class StewardSettingsComponent extends Container {
 	private readonly bridge: StewardSettingsBridge;
@@ -1769,6 +2221,30 @@ export class StewardSettingsComponent extends Container {
 						() => done(summarizeThinkingOverrides(this.bridge.getConfig(), this.lang)),
 					),
 			},
+			{
+				id: "roleSkills",
+				label: pickLang(lang, { en: "Role & Manager Skills", zh: "角色与分级部长 Skills" }),
+				description:
+					pickLang(lang, {
+						en: "Configure enabled Pi skills per manager tier (L1..Ln inherit superior) and Worker / Reviewer / Explorer (all disabled by default; Boss unchanged)",
+						zh: "按部门层级单独配置各级部长与 worker / reviewer / explorer 启用的 Pi skills（默认全部不启用；前台 Boss 保持不变）",
+					}),
+				currentValue: summarizeSkillOverrides(cfg, lang),
+				submenu: (_cur, done) =>
+					new RoleSkillsSubmenu(
+						() => this.bridge.getConfig(),
+						this.bridge.getAvailableSkills?.() ?? [],
+						this.lang,
+						this.theme,
+						(role, skills) => this.applyAndSync({ roleSkills: { [role]: skills } }),
+						(level, skills) =>
+							this.applyAndSync({
+								managerSkills: { [String(level)]: skills },
+								...(level === 1 && skills === null ? { roleSkills: { manager: null } } : {}),
+							}),
+						() => done(summarizeSkillOverrides(this.bridge.getConfig(), this.lang)),
+					),
+			},
 			numeric("maxTeamSize"),
 			numeric("maxDepartmentDepth"),
 			numeric("hireApprovalMinSize"),
@@ -1815,6 +2291,7 @@ export class StewardSettingsComponent extends Container {
 		this.settingsList.updateValue("readonlySandbox", cfg.readonlySandbox ? "true" : "false");
 		this.settingsList.updateValue("roleModels", summarizeModelOverrides(cfg, lang));
 		this.settingsList.updateValue("roleThinking", summarizeThinkingOverrides(cfg, lang));
+		this.settingsList.updateValue("roleSkills", summarizeSkillOverrides(cfg, lang));
 		for (const spec of NUMERIC_SPECS) {
 			this.settingsList.updateValue(spec.id, spec.formatDisplay(cfg, lang));
 		}
@@ -2278,8 +2755,118 @@ export function parseSettingCliAssignment(
 				}
 				return { ok: true, patch: { roleThinking: { [role]: lower } }, display: `roleThinking.${role} = ${lower}` };
 			}
+			if (key.startsWith("managerSkills.")) {
+				const levelStr = key.slice("managerSkills.".length);
+				if (!LEVEL_KEY_RE.test(levelStr)) {
+					return {
+						ok: false,
+						message: pickLang(lang, {
+							en: `Invalid manager level "${levelStr}" (must be a positive integer like managerSkills.1 / managerSkills.2)`,
+							zh: `非法部长层级「${levelStr}」，须为正整数（如 managerSkills.1 / managerSkills.2）`,
+						}),
+					};
+				}
+				const level = Number(levelStr);
+				const lower = val.toLowerCase();
+				if (lower === "clear" || lower === "inherit" || lower === "null") {
+					return {
+						ok: true,
+						patch: {
+							managerSkills: { [levelStr]: null },
+							...(level === 1 ? { roleSkills: { manager: null } } : {}),
+						},
+						display: `managerSkills.${levelStr} = ${level > 1 ? followLeaderLabel(level, lang) : allDisabledSkillsLabel(lang)}`,
+					};
+				}
+				if (lower === "none" || lower === "off" || lower === "disable" || lower === "disabled" || lower === "[]") {
+					return {
+						ok: true,
+						patch:
+							level === 1
+								? { managerSkills: { "1": null }, roleSkills: { manager: null } }
+								: { managerSkills: { [levelStr]: [] } },
+						display: `managerSkills.${levelStr} = ${allDisabledSkillsLabel(lang)}`,
+					};
+				}
+				if (lower === "all" || val === ALL_LOADED_SKILLS_WILDCARD) {
+					return {
+						ok: true,
+						patch: { managerSkills: { [levelStr]: [ALL_LOADED_SKILLS_WILDCARD] } },
+						display: `managerSkills.${levelStr} = ${allLoadedSkillsLabel(lang)}`,
+					};
+				}
+				const skills = normalizeSkillNames(val.split(","));
+				if (skills.length === 0) {
+					return {
+						ok: false,
+						message: pickLang(lang, {
+							en: "managerSkills requires comma-separated skill names, none/off, all/*, or clear/inherit",
+							zh: "managerSkills 请传入逗号分隔的 skill 名称、none/off（全部不启用）、all/*（全部启用）或 clear/inherit（继承）",
+						}),
+					};
+				}
+				return {
+					ok: true,
+					patch: { managerSkills: { [levelStr]: skills } },
+					display: `managerSkills.${levelStr} = ${formatSkillListCompact(skills, lang)}`,
+				};
+			}
+			if (key.startsWith("roleSkills.")) {
+				const role = key.slice("roleSkills.".length) as MemberRole;
+				if (!ROLES.includes(role)) {
+					return {
+						ok: false,
+						message: pickLang(lang, {
+							en: `Unknown role "${role}". Supported: ${ROLES.join(" / ")}`,
+							zh: `未知角色「${role}」，仅支持 ${ROLES.join(" / ")}`,
+						}),
+					};
+				}
+				const lower = val.toLowerCase();
+				if (
+					lower === "clear" ||
+					lower === "inherit" ||
+					lower === "null" ||
+					lower === "none" ||
+					lower === "off" ||
+					lower === "disable" ||
+					lower === "disabled" ||
+					lower === "[]"
+				) {
+					return {
+						ok: true,
+						patch: {
+							roleSkills: { [role]: null },
+							...(role === "manager" ? { managerSkills: { "1": null } } : {}),
+						},
+						display: `roleSkills.${role} = ${allDisabledSkillsLabel(lang)}`,
+					};
+				}
+				if (lower === "all" || val === ALL_LOADED_SKILLS_WILDCARD) {
+					return {
+						ok: true,
+						patch: { roleSkills: { [role]: [ALL_LOADED_SKILLS_WILDCARD] } },
+						display: `roleSkills.${role} = ${allLoadedSkillsLabel(lang)}`,
+					};
+				}
+				const skills = normalizeSkillNames(val.split(","));
+				if (skills.length === 0) {
+					return {
+						ok: false,
+						message: pickLang(lang, {
+							en: "roleSkills requires comma-separated skill names, none/off, all/*, or clear",
+							zh: "roleSkills 请传入逗号分隔的 skill 名称、none/off（全部不启用）、all/*（全部启用）或 clear",
+						}),
+					};
+				}
+				return {
+					ok: true,
+					patch: { roleSkills: { [role]: skills } },
+					display: `roleSkills.${role} = ${formatSkillListCompact(skills, lang)}`,
+				};
+			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -2317,6 +2904,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  readonlySandbox                 ${cfg.readonlySandbox}`,
 		`  roleModels / managerModels      ${summarizeModelOverrides(cfg, lang)}`,
 		`  roleThinking / managerThinking  ${summarizeThinkingOverrides(cfg, lang)}`,
+		`  roleSkills / managerSkills      ${summarizeSkillOverrides(cfg, lang)}`,
 		`  maxTeamSize                     ${cfg.maxTeamSize}`,
 		`  maxDepartmentDepth              ${cfg.maxDepartmentDepth}`,
 		`  hireApprovalMinSize             ${cfg.hireApprovalMinSize}`,

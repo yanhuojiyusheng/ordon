@@ -32,6 +32,7 @@ import {
 	parseSettingCliAssignment,
 	scopeShortLabel,
 	type AvailableModelOption,
+	type AvailableSkillOption,
 	type StewardSettingsBridge,
 } from "../tui/settings.js";
 import type { MessageZh } from "../workflow/message-zh.js";
@@ -753,6 +754,45 @@ function collectAvailableModels(ctx: StewardCommandDeps["ctx"]): AvailableModelO
 	return out;
 }
 
+/** Extract all Pi-loaded skills from `pi.getCommands()` (`source === "skill"`), keeping name, description and origin tag. */
+export function collectAvailableSkills(
+	commands: readonly {
+		name?: unknown;
+		description?: unknown;
+		source?: unknown;
+		sourceInfo?: { scope?: unknown; origin?: unknown; source?: unknown };
+	}[] = [],
+): AvailableSkillOption[] {
+	const out: AvailableSkillOption[] = [];
+	const seen = new Set<string>();
+	for (const cmd of commands) {
+		if (cmd?.source !== "skill" || typeof cmd.name !== "string") continue;
+		const name = cmd.name.startsWith("skill:") ? cmd.name.slice("skill:".length).trim() : cmd.name.trim();
+		if (!name || seen.has(name)) continue;
+		seen.add(name);
+		const info = cmd.sourceInfo;
+		const origin = typeof info?.origin === "string" ? info.origin : undefined;
+		const scope = typeof info?.scope === "string" ? info.scope : undefined;
+		const src = typeof info?.source === "string" ? info.source : undefined;
+		let sourceLabel: string | undefined;
+		if (origin === "package" && src) {
+			sourceLabel = src;
+		} else if (scope === "project") {
+			sourceLabel = "project";
+		} else if (scope === "user") {
+			sourceLabel = "user";
+		} else if (src) {
+			sourceLabel = src;
+		}
+		out.push({
+			name,
+			...(typeof cmd.description === "string" && cmd.description.trim() ? { description: cmd.description.trim() } : {}),
+			...(sourceLabel ? { source: sourceLabel } : {}),
+		});
+	}
+	return out;
+}
+
 function fullConfigOf(partial: StewardCommandDeps["runtime"]["config"]): StewardConfig {
 	return {
 		...DEFAULT_CONFIG,
@@ -876,6 +916,7 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 			}
 		},
 		getAvailableModels: () => collectAvailableModels(ctx),
+		getAvailableSkills: () => deps.getAvailableSkills?.() ?? [],
 		applyPatch: (patch, scope) => {
 			const res = applyHotPatch(patch, scope);
 			return { ...res, config: fullConfigOf(runtime.config) };

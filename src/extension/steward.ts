@@ -42,6 +42,7 @@ import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
+	collectAvailableSkills,
 	handleClearCommand,
 	handleDeliveryCommand,
 	handleDeptCommand,
@@ -450,6 +451,8 @@ export interface StewardCommandDeps {
 	currentTeam?(): string;
 	/** Hot team switching triggered only by a user command (fully transparent to the Boss; auto-pauses running tasks of the old team and re-anchors the dynamic state block). */
 	switchTeam?(teamName: string, options?: { skipPause?: boolean }): Promise<{ ok: boolean; message: string }>;
+	/** Return all skills currently loaded by Pi (for `/steward settings` per-role/level skill selection). */
+	getAvailableSkills?(): readonly import("../tui/settings.js").AvailableSkillOption[];
 }
 
 /**
@@ -1675,6 +1678,7 @@ export default function (pi: ExtensionAPI) {
 					},
 					currentTeam: () => resolveSessionTeam(ctx.cwd),
 					switchTeam: (teamName, options) => switchTeam(teamName, ctx, options),
+					getAvailableSkills: () => collectAvailableSkills(pi.getCommands()),
 				});
 			} finally {
 				// The recovery runtime is local (never registered as the session runtime): close its pool so a degraded command leaves nothing latched behind.

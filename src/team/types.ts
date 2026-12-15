@@ -314,6 +314,10 @@ export interface StewardConfig {
 	managerModels?: Record<string, string>;
 	/** Default thinking level configured per department level (`"1"` = first-level manager, `"2"` = second-level manager…); a level without its own config inherits its direct superior's. */
 	managerThinking?: Record<string, ThinkingLevel>;
+	/** Default enabled Pi skills per role (`[]` = all disabled, `["*"]` = all loaded skills; unset defaults to all disabled; never affects the foreground Boss). */
+	roleSkills?: Partial<Record<MemberRole, string[]>>;
+	/** Default enabled Pi skills per department level (`"1"` = first-level manager, `"2"` = second-level manager…; unset levels inherit their direct superior, L1 defaults to all disabled). */
+	managerSkills?: Record<string, string[]>;
 	/** Whether to enable Pi's codemode batch-script tool for boss and all members (default true; set false to turn it off). */
 	codemode: boolean;
 	/** Whether to run the read-only role's (reviewer) bash inside a Linux bubblewrap read-only sandbox (default true; falls back to the role convention when unavailable). */

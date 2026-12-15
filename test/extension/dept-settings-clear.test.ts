@@ -255,8 +255,8 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "the bottom status line must show the hot-apply feedback").toBeTruthy();
 
 			// Back to English, then locate Hire Approval Min Team Size (currently 15) through search, clear the search first and exercise left/right stepping and Enter numeric input
-			// Navigate straight down to hireApprovalMinSize (index 2 -> index 13, eleven down presses)
-			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
+			// Navigate straight down to hireApprovalMinSize (index 2 -> index 14, twelve down presses)
+			for (let i = 0; i < 12; i += 1) comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("扩编审批起始人数"), "the cursor must land on the hire-approval minimum-size item").toBeTruthy();
 			// Right steps +1 (15 -> 16), left steps -1 (16 -> 15)
 			comp.handleInput("\x1b[C");
@@ -287,8 +287,8 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			comp.handleInput("\x1b[D");
 			expect(rt.config.directSpanRemindThreshold, "the left arrow must step -1 (8 -> 7)").toBe(7);
 
-			// Up to the role and tiered-manager model (index 15 -> index 9, six up presses), Enter opens the multi-tier manager submenu
-			for (let i = 0; i < 6; i += 1) comp.handleInput("\x1b[A");
+			// Up to the role and tiered-manager model (index 16 -> index 9, seven up presses), Enter opens the multi-tier manager submenu
+			for (let i = 0; i < 7; i += 1) comp.handleInput("\x1b[A");
 			comp.handleInput("\r");
 			const roleSubScreen = comp.render(100).join("\n");
 			expect(

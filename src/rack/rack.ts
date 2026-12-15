@@ -159,7 +159,7 @@ import {
 	selectUnfinishedPlanTask,
 	type TaskPlanSnapshot,
 } from "../workflow/task-plan.ts";
-import { isThinkingLevel } from "./model-spec.ts";
+import { filterMemberSkills, isThinkingLevel, isValidSkillList, normalizeSkillNames } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
 	attachMemberCwdBlock,
@@ -1542,6 +1542,7 @@ async function openMemberSession(
 		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
+	const allowedSkills = isValidSkillList(cmd.skills) ? normalizeSkillNames(cmd.skills) : [];
 	const loader = new DefaultResourceLoader({
 		cwd,
 		agentDir,
@@ -1562,6 +1563,13 @@ async function openMemberSession(
 				],
 			};
 		},
+		// Member skill isolation: default `[]` disables all skills (both initial scan via `noSkills` and post-bind `resources_discover` via `skillsOverride`),
+		// while explicit allowlists (`roleSkills` / `managerSkills`) expose only the selected skills (or `["*"]` for all loaded skills). Foreground Boss is unaffected.
+		...(allowedSkills.length === 0 ? { noSkills: true } : {}),
+		skillsOverride: (result) => ({
+			skills: filterMemberSkills(result.skills, allowedSkills),
+			diagnostics: allowedSkills.length === 0 ? [] : result.diagnostics,
+		}),
 		// Role rules go through an appended system prompt (not an override): the host's tool manual stays,
 		// and our role constraints are appended after it.
 		...(typeof cmd.systemPrompt === "string" && cmd.systemPrompt

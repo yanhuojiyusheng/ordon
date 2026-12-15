@@ -15,7 +15,7 @@ import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, depa
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
-import { isThinkingLevel, resolveMemberModelConfig } from "../rack/model-spec.js";
+import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
@@ -1652,6 +1652,8 @@ export class StewardRuntime {
 		const prevRoleThinkingKey = JSON.stringify(this.config.roleThinking ?? {});
 		const prevManagerModelsKey = JSON.stringify(this.config.managerModels ?? {});
 		const prevManagerThinkingKey = JSON.stringify(this.config.managerThinking ?? {});
+		const prevRoleSkillsKey = JSON.stringify(this.config.roleSkills ?? {});
+		const prevManagerSkillsKey = JSON.stringify(this.config.managerSkills ?? {});
 
 		patchConfigFile(targetPath, patch, { clearWithNull: scope !== "global" });
 		const loaded = loadConfigForHost(this.paths, options?.globalConfigPath);
@@ -1667,6 +1669,10 @@ export class StewardRuntime {
 		else delete this.config.managerModels;
 		if (next.managerThinking) this.config.managerThinking = { ...next.managerThinking };
 		else delete this.config.managerThinking;
+		if (next.roleSkills) this.config.roleSkills = { ...next.roleSkills };
+		else delete this.config.roleSkills;
+		if (next.managerSkills) this.config.managerSkills = { ...next.managerSkills };
+		else delete this.config.managerSkills;
 		if (next.view) this.config.view = { ...next.view };
 		else delete this.config.view;
 
@@ -1682,18 +1688,22 @@ export class StewardRuntime {
 			codemodeChanged ||
 			this.config.readonlySandbox !== prevSandbox ||
 			JSON.stringify(this.config.memberCompaction) !== prevCompactionKey;
-		const roleBindingChanged =
+		const modelBindingChanged =
 			JSON.stringify(this.config.roleModels ?? {}) !== prevRoleModelsKey ||
 			JSON.stringify(this.config.roleThinking ?? {}) !== prevRoleThinkingKey ||
 			JSON.stringify(this.config.managerModels ?? {}) !== prevManagerModelsKey ||
 			JSON.stringify(this.config.managerThinking ?? {}) !== prevManagerThinkingKey;
+		const skillsBindingChanged =
+			JSON.stringify(this.config.roleSkills ?? {}) !== prevRoleSkillsKey ||
+			JSON.stringify(this.config.managerSkills ?? {}) !== prevManagerSkillsKey;
+		const roleBindingChanged = modelBindingChanged || skillsBindingChanged;
 
 		let dirtyMembers = 0;
 		const members = Object.values(this.team.members);
 		if (roleBindingChanged) {
 			for (const member of members) {
 				this.wire(member);
-				if ((this.tracker.get(member.name)?.state ?? "idle") === "idle") {
+				if (modelBindingChanged && (this.tracker.get(member.name)?.state ?? "idle") === "idle") {
 					this.tracker.clearActualModel(member.name);
 				}
 			}
@@ -1719,6 +1729,7 @@ export class StewardRuntime {
 	/** /** Bind a member's role, prompt, generation and session file to the pool together. */
 	private wire(member: Member): void {
 		const resolved = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
+		const allowedSkills = resolveMemberSkillsConfig(member, this.config, this.team);
 		this.pool.bindGeneration(member.name, member.generation ?? 1);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
@@ -1727,6 +1738,7 @@ export class StewardRuntime {
 			parentDepartment: member.department ? (parentOf(this.team, member.department) ?? "") : "",
 			...(resolved.model ? { model: resolved.model } : {}),
 			...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
+			skills: allowedSkills,
 		});
 		this.pool.bindSession(member.name, member.sessionFile, member.sessionFileUnavailable);
 		const ctx = this.memberContextOf(member.name, false);

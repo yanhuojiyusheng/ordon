@@ -229,3 +229,70 @@ export function resolveMemberModelConfig(
 		...(thinkingLevel ? { thinkingLevel } : {}),
 	};
 }
+
+/** Wildcard entry in a skill allowlist meaning "enable every skill currently loaded by Pi". */
+export const ALL_LOADED_SKILLS_WILDCARD = "*";
+
+/** Whether a raw JSON value is a valid skill list (an array of strings; empty `[]` explicitly means "all disabled"). */
+export function isValidSkillList(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+/** Normalize a skill allowlist: trim, drop empty strings, deduplicate preserving order, and collapse wildcards to `["*"]`. */
+export function normalizeSkillNames(list: readonly string[]): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of list) {
+		const name = raw.trim();
+		if (!name) continue;
+		if (name === ALL_LOADED_SKILLS_WILDCARD) return [ALL_LOADED_SKILLS_WILDCARD];
+		if (seen.has(name)) continue;
+		seen.add(name);
+		out.push(name);
+	}
+	return out;
+}
+
+/**
+ * Resolve the effective enabled Pi skill allowlist for a member session (does not apply to the foreground Boss).
+ *
+ * Precedence:
+ * - Managers (`role === "manager"`): walks `managerSkills[depth]` → `managerSkills[depth - 1]` → … → `managerSkills["1"]`
+ *   (with L1 falling back to legacy `roleSkills.manager`). An explicit `[]` at any level stops inheritance and disables all skills
+ *   for that tier; when nothing is configured along the chain, defaults to `[]` (all disabled).
+ * - Other roles (`worker` / `reviewer` / `explorer`): `roleSkills[role]`, defaulting to `[]` (all disabled).
+ */
+export function resolveMemberSkillsConfig(
+	member: { role: string; department?: string },
+	config: {
+		roleSkills?: Partial<Record<string, readonly string[]>>;
+		managerSkills?: Readonly<Record<string, readonly string[]>>;
+	},
+	team?: ModelResolutionTeamLike,
+): string[] {
+	if (member.role === "manager") {
+		const chain = departmentChainOf(member.department, team);
+		const depth = chain.length > 0 ? chain.length : 1;
+		const levelSkills = (level: number): readonly string[] | undefined => {
+			const explicit = config.managerSkills?.[String(level)];
+			if (Array.isArray(explicit)) return explicit;
+			if (level === 1 && Array.isArray(config.roleSkills?.manager)) return config.roleSkills.manager;
+			return undefined;
+		};
+		for (let level = depth; level >= 1; level -= 1) {
+			const configured = levelSkills(level);
+			if (configured !== undefined) return normalizeSkillNames(configured);
+		}
+		return [];
+	}
+	const configured = config.roleSkills?.[member.role];
+	return Array.isArray(configured) ? normalizeSkillNames(configured) : [];
+}
+
+/** Filter loaded Pi skills for a member session according to its resolved allowlist (`[]` = none, `["*"]` = all). */
+export function filterMemberSkills<T extends { name: string }>(skills: readonly T[], allowed: readonly string[]): T[] {
+	if (allowed.length === 0) return [];
+	if (allowed.includes(ALL_LOADED_SKILLS_WILDCARD)) return [...skills];
+	const allow = new Set(allowed);
+	return skills.filter((skill) => allow.has(skill.name));
+}

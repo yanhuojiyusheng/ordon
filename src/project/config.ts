@@ -9,6 +9,7 @@ import {
 	type StewardLanguage,
 	type ThinkingLevel,
 } from "../team/types.js";
+import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
 import { globalConfigPath, type StewardPaths } from "./paths.js";
@@ -82,6 +83,25 @@ export function mergeRawConfigs(
 					combined[entryKey] = value;
 				}
 				// Other illegal types/enums do not override: keep the previous layer's effective value (stay missing if none).
+			}
+		}
+		merged[key] = combined;
+	}
+	for (const key of ["roleSkills", "managerSkills"] as const) {
+		const baseMap = isRecord(globalRaw[key]) ? globalRaw[key] : undefined;
+		const overMap = isRecord(projectRaw[key]) ? projectRaw[key] : undefined;
+		if (!baseMap && !overMap) continue;
+		const isLevelMap = key === "managerSkills";
+		const combined: Record<string, unknown> = { ...(baseMap ?? {}) };
+		if (overMap) {
+			for (const [entryKey, value] of Object.entries(overMap)) {
+				if (isLevelMap && !MANAGER_LEVEL_RE.test(entryKey)) continue;
+				if (value === null) {
+					delete combined[entryKey];
+				} else if (isValidSkillList(value)) {
+					combined[entryKey] = normalizeSkillNames(value);
+				}
+				// Other illegal types do not override: keep the previous layer's effective value.
 			}
 		}
 		merged[key] = combined;
@@ -186,6 +206,40 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		return Object.keys(out).length > 0 ? out : undefined;
 	};
 
+	const pickRoleSkills = (): Partial<Record<MemberRole, string[]>> | undefined => {
+		if (!isRecord(raw.roleSkills)) {
+			if (!base.roleSkills) return undefined;
+			const cloned: Partial<Record<MemberRole, string[]>> = {};
+			for (const [role, list] of Object.entries(base.roleSkills)) {
+				if (Array.isArray(list)) cloned[role as MemberRole] = [...list];
+			}
+			return Object.keys(cloned).length > 0 ? cloned : undefined;
+		}
+		const out: Partial<Record<MemberRole, string[]>> = {};
+		for (const role of MEMBER_ROLES) {
+			const value = raw.roleSkills[role];
+			if (isValidSkillList(value)) out[role] = normalizeSkillNames(value);
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
+	const pickManagerSkills = (): Record<string, string[]> | undefined => {
+		if (!isRecord(raw.managerSkills)) {
+			if (!base.managerSkills) return undefined;
+			const cloned: Record<string, string[]> = {};
+			for (const [level, list] of Object.entries(base.managerSkills)) {
+				if (Array.isArray(list)) cloned[level] = [...list];
+			}
+			return Object.keys(cloned).length > 0 ? cloned : undefined;
+		}
+		const out: Record<string, string[]> = {};
+		for (const [level, value] of Object.entries(raw.managerSkills)) {
+			if (!MANAGER_LEVEL_RE.test(level)) continue;
+			if (isValidSkillList(value)) out[level] = normalizeSkillNames(value);
+		}
+		return Object.keys(out).length > 0 ? out : undefined;
+	};
+
 	const pickView = (): StewardConfig["view"] => {
 		const rawView = isRecord(raw.view) ? raw.view : undefined;
 		if (!rawView) return base.view ? { ...base.view } : undefined;
@@ -223,6 +277,8 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	const roleThinking = pickRoleThinking();
 	const managerModels = pickManagerModels();
 	const managerThinking = pickManagerThinking();
+	const roleSkills = pickRoleSkills();
+	const managerSkills = pickManagerSkills();
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
 
@@ -251,6 +307,8 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		...(roleThinking ? { roleThinking } : {}),
 		...(managerModels ? { managerModels } : {}),
 		...(managerThinking ? { managerThinking } : {}),
+		...(roleSkills ? { roleSkills } : {}),
+		...(managerSkills ? { managerSkills } : {}),
 		...(view ? { view } : {}),
 	};
 }
@@ -376,6 +434,8 @@ export interface ConfigPatch {
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel | null>>;
 	managerModels?: Record<string, string | null>;
 	managerThinking?: Record<string, ThinkingLevel | null>;
+	roleSkills?: Partial<Record<MemberRole, string[] | null>>;
+	managerSkills?: Record<string, string[] | null>;
 }
 
 /** Whether the current team is independent of the default project config (the `team` write layer is shown/enabled only for named teams). */
@@ -512,6 +572,37 @@ function applyConfigPatch(
 		}
 		if (Object.keys(prevMap).length === 0) delete next[mapKey];
 		else next[mapKey] = prevMap;
+	}
+
+	if (patch.roleSkills) {
+		const prevMap = isRecord(existing.roleSkills) ? { ...existing.roleSkills } : {};
+		for (const role of MEMBER_ROLES) {
+			if (!(role in patch.roleSkills)) continue;
+			const value = patch.roleSkills[role];
+			if (value === null) {
+				if (clearWithNull) prevMap[role] = null;
+				else delete prevMap[role];
+			} else if (isValidSkillList(value)) {
+				prevMap[role] = normalizeSkillNames(value);
+			}
+		}
+		if (Object.keys(prevMap).length === 0) delete next.roleSkills;
+		else next.roleSkills = prevMap;
+	}
+
+	if (patch.managerSkills) {
+		const prevMap = isRecord(existing.managerSkills) ? { ...existing.managerSkills } : {};
+		for (const [level, value] of Object.entries(patch.managerSkills)) {
+			if (!MANAGER_LEVEL_RE.test(level)) continue;
+			if (value === null) {
+				if (clearWithNull) prevMap[level] = null;
+				else delete prevMap[level];
+			} else if (isValidSkillList(value)) {
+				prevMap[level] = normalizeSkillNames(value);
+			}
+		}
+		if (Object.keys(prevMap).length === 0) delete next.managerSkills;
+		else next.managerSkills = prevMap;
 	}
 
 	replaceFileAtomic(`${targetPath}.${process.pid}.tmp`, targetPath, (tmp) => {

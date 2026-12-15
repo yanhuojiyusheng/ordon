@@ -514,6 +514,8 @@ export class RackProcess {
 	/** Member → model and thinking level config (overrides the Pi default). */
 	private models = new Map<string, string>();
 	private thinkingLevels = new Map<string, ThinkingLevel>();
+	/** Member → enabled Pi skill allowlist (`[]` = all disabled; `["*"]` = all loaded skills). */
+	private skills = new Map<string, string[]>();
 	/** Member → generation (report H3): re-hiring the same name makes a new person, and the rack drops the old session accordingly. */
 	private generations = new Map<string, number>();
 	/** Member → working directory (defaults to the pool's cwd). Points at a temporary worktree during parallel write tasks. */
@@ -1106,6 +1108,7 @@ export class RackProcess {
 			sessionsRoot: this.sessionsDir,
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
+			skills: this.skills.get(name) ?? [],
 			...(this.contexts.has(name) ? { initialContext: this.contexts.get(name) ?? null } : {}),
 			// Always carry the flag explicitly (true or false): the rack side keeps its own copy across sessions, and an omitted
 			// field on a relaunch would leave a stale read-only guard that blocks the next write task.
@@ -1578,6 +1581,7 @@ export class RackProcess {
 			parentDepartment?: string;
 			model?: string;
 			thinkingLevel?: ThinkingLevel;
+			skills?: string[];
 		},
 	): void {
 		this.roles.set(name, role);
@@ -1591,6 +1595,8 @@ export class RackProcess {
 		else this.models.delete(name);
 		if (identity?.thinkingLevel) this.thinkingLevels.set(name, identity.thinkingLevel);
 		else this.thinkingLevels.delete(name);
+		if (Array.isArray(identity?.skills)) this.skills.set(name, [...identity.skills]);
+		else this.skills.delete(name);
 	}
 
 	/** Before relaunching the process, forget all sessions it hosted so spawn runs through again. */
@@ -1840,7 +1846,7 @@ export class RackPool implements Host {
 	private memberSession = new Map<string, string>();
 	/** Member → reason its session file is unusable; carried into every spawn frame so a marked member is refused instead of run on an empty session. */
 	private memberSessionUnavailable = new Map<string, string>();
-	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string; thinkingLevel?: ThinkingLevel }>();
+	private memberRole = new Map<string, { role: string; systemPrompt?: string; codename?: string; up?: string; department?: string; parentDepartment?: string; model?: string; thinkingLevel?: ThinkingLevel; skills?: string[] }>();
 	/** Member → generation (H3). Bumping a generation first makes the rack dispose the old session, so a new person does not inherit the old account. */
 	private generations = new Map<string, number>();
 	/** Member → rack that failed to dispose its old session (the old process may still write that session file: never start a second writer). */
@@ -2207,6 +2213,7 @@ export class RackPool implements Host {
 				parentDepartment: role.parentDepartment ?? "",
 				model: role.model,
 				thinkingLevel: role.thinkingLevel,
+				skills: role.skills,
 			});
 		}
 		rack.rememberGeneration(member, this.generations.get(member) ?? 1);
@@ -2376,6 +2383,7 @@ export class RackPool implements Host {
 			parentDepartment?: string;
 			model?: string;
 			thinkingLevel?: ThinkingLevel;
+			skills?: string[];
 		},
 	): void {
 		const previous = this.memberRole.get(member);
@@ -2389,6 +2397,7 @@ export class RackPool implements Host {
 			...(identity?.parentDepartment !== undefined ? { parentDepartment: identity.parentDepartment } : {}),
 			...(identity?.model ? { model: identity.model } : {}),
 			...(identity?.thinkingLevel ? { thinkingLevel: identity.thinkingLevel } : {}),
+			...(Array.isArray(identity?.skills) ? { skills: [...identity.skills] } : {}),
 		};
 		this.memberRole.set(member, next);
 		// If the member was assigned to a mismatched allowBili rack before its role was known (or after a role switch to/from explorer)
@@ -2405,8 +2414,9 @@ export class RackPool implements Host {
 				this.rolesToRefresh.add(member);
 			}
 		}
-		// Mark a rebind as pending when the model or thinking effort changes: switch smoothly while idle before the next assignment, without interrupting running work.
-		if (previous && (previous.model !== next.model || previous.thinkingLevel !== next.thinkingLevel)) {
+		// Mark a rebind as pending when the model, thinking effort, or enabled skill allowlist changes: switch smoothly while idle before the next assignment, without interrupting running work.
+		const skillsChanged = JSON.stringify(previous?.skills ?? []) !== JSON.stringify(next.skills ?? []);
+		if (previous && (previous.model !== next.model || previous.thinkingLevel !== next.thinkingLevel || skillsChanged)) {
 			this.rolesToRefresh.add(member);
 		}
 	}
