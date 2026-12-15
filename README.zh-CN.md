@@ -290,7 +290,7 @@ fire({ names: ["w1", "w2"] })
 | `create_task({ target, goal, title?, parentTaskId?, overrideManager?, ... })` | 正式立项或向直属梯队派活（`target: "boss"` 自建根任务，或派给直属人员挂入目标 `[TASKS]`；部门有在任部长时默认硬拦越级直派，仅紧急止损显式传 `overrideManager: true`）；支持 ≤20 字简短 `title` 与任务树血缘；`goal` 只写核心目标，其余字段按需选填 |
 | `update_task({ taskId, title?, goal?, ... })` | 就地修订未结单任务契约与标题；若下属工单处于 `pending_review`，自动重激活并切回原隔离 worktree；boss 侧同样受 `checkBossDirectCommandGate` 越级门禁约束（`overrideManager` 仅在主管不可达时放行） |
 | `rework_task({ taskId, text, overrideManager? })` | 显式打回未达标工单返工（限 2400 字内）：重激活回 `active`、持久化 `[最新返工要求]` 至对方 `[TASKS]`、返工真正落地后才清空上一轮 `plan`（连同落盘的状态计数；投递被拒则保留，投递期间新写的 plan 不删（同内容、同 revision 的新轮次也不会被误认：每次真实写入都会推进一个不可复用的写入标识，清空不重置），CAS 冲突/已相同的写回不清空，写失败（含事务回调后才失败的落盘）如实报告，不谎报已清空）并重挂原隔离 `worktree`；boss 侧同样受该越级门禁约束（`overrideManager` 仅用于主管不可达或紧急止损） |
-| `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
+| `get_task({ taskId?, section? })` | 拉取全员实时忙闲、成员未结单工单及 `k/N` 步骤进度（默认 `section: "assigned"`），或传 `section: "ready"` 拉取完整可行动 `[READY]` 队列（`BLOCKED` 冲突/失败/阻塞/卡顿 + `ACCEPT` 待验收含改动行数与验证摘要 + `[Capacity]`，部长侧同样支持），传 `section: "plan"` / `"all"` 查全队活跃步骤树、传 `taskId` 查单条详情 |
 | `finish_task({ taskId, outcome?, summary? })` | 正式验收结单成员工单或 Boss 自身根单（常规验收 `summary` 直接留空；归档 `Plan` 到报告）；结单或取消后提示清理失效 worktree |
 | `talk({ target, text, taskId?, overrideManager? })` | 向直属人员发送纯沟通纠偏或验收前事实核实（限 400 字内，不动工单状态、不触发返工；禁催进度、禁贴代码/日志、禁礼貌回执） |
 | `worktree({ action, taskId?, strategy?, message?, force? })` | 查看（`list`/`show`）、本地合并（`merge`，根主分支默认 `squash` 为单条线性提交，嵌套部门主分支默认 `no-ff` 且拒绝 `squash`，可传 `message`，不主动 push）、丢弃（`drop`）或安全清理失效目录与已合入孤儿分支（`prune`） |

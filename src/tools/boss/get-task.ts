@@ -10,9 +10,9 @@ const parameters = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "plan", "assigned"], {
+		Type.Enum(["all", "plan", "assigned", "ready"], {
 			description:
-				"Optional: without taskId, limits the returned scope: assigned (default, own root task + live busy/idle and plan progress for everyone + members' unclosed tasks), plan (the whole team's in-flight plan step trees), all (plan trees + all tasks)",
+				"Optional: without taskId, limits the returned scope: assigned (default, own root task + live busy/idle and plan progress for everyone + members' unclosed tasks), ready (actionable [READY] triage queue: BLOCKED + ACCEPT tasks with diff stats & verification + live [Capacity]), plan (the whole team's in-flight plan step trees), all (plan trees + all tasks)",
 		}),
 	),
 });
@@ -22,8 +22,8 @@ export function createGetTaskTool(getRuntime: (ctx: ExtensionContext) => Steward
 		name: "get_task",
 		label: "Get Task",
 		description:
-			"View everyone's live busy/idle state, each member's k/N plan progress, and the unclosed task list, or pass taskId to view a single task's full details and step tree (no need to wake subordinates via talk just to ask for progress; inside codemode scripts call the camelCase tools.getTask(...)). Returns assigned by default; pass section=\"plan\" to focus on the whole team's plan tree.",
-		promptSnippet: "View live busy/idle state, plan progress, and unclosed tasks for the whole team (assigned by default), or pass section=\"plan\" / taskId for details.",
+			"View everyone's live busy/idle state, each member's k/N plan progress, and the unclosed task list, or pass taskId to view a single task's full details and step tree (no need to wake subordinates via talk just to ask for progress; inside codemode scripts call the camelCase tools.getTask(...)). Returns assigned by default; pass section=\"ready\" for the uncapped actionable [READY] triage queue (BLOCKED + ACCEPT + [Capacity]), or section=\"plan\" for the whole team's plan tree.",
+		promptSnippet: "View live busy/idle state, plan progress, and unclosed tasks (assigned by default), section=\"ready\" for the actionable BLOCKED/ACCEPT queue, or section=\"plan\" / taskId for details.",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

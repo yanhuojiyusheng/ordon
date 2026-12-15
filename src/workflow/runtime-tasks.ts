@@ -1025,6 +1025,27 @@ export class TaskController {
 		}
 
 		this.host.noteAwaitingReply(from, target.name);
+		if (superior && !this.host.closing) {
+			const clearTargets = explicitTaskId
+				? [explicitTaskId]
+				: this.assignedTasksOf(target.name)
+						.filter((r) => (r.state === "active" || r.state === "queued") && r.lastBlockerText)
+						.map((r) => r.taskId);
+			if (clearTargets.length > 0) {
+				this.mutateAssignedTasks(
+					(tasks, markDirty) => {
+						for (const id of clearTargets) {
+							const rec = tasks.get(id);
+							if (!rec || rec.target !== target.name || !rec.lastBlockerText) continue;
+							delete rec.lastBlockerText;
+							delete rec.lastBlockerAt;
+							markDirty();
+						}
+					},
+					{ retry: { attempts: 0, intervalMs: 0 }, onUnpersisted: () => {} },
+				);
+			}
+		}
 		this.host.onChange();
 		this.host.emitViz({
 			kind: "message",
@@ -1147,6 +1168,8 @@ export class TaskController {
 					}
 				}
 				rec.lastReworkText = text;
+				delete rec.lastBlockerText;
+				delete rec.lastBlockerAt;
 				markDirty();
 				return { status: "registered" };
 			},
@@ -1383,6 +1406,8 @@ export class TaskController {
 						plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
 						rec.lastReworkText = storedReworkText;
+						delete rec.lastBlockerText;
+						delete rec.lastBlockerAt;
 						bumpTaskStateRevision(rec);
 						persistedReworkText = true;
 						this.backfillPriorReportKey(rec);
@@ -1392,6 +1417,10 @@ export class TaskController {
 					if (rec.state === "pending_review") {
 						const nextReworkCount = (rec.reworkCount ?? 0) + 1;
 						delete rec.deliverableReceiptPending;
+						delete rec.deliverableDiffStat;
+						delete rec.deliverableVerifySummary;
+						delete rec.lastBlockerText;
+						delete rec.lastBlockerAt;
 						if (pending && started && dirReady) {
 							rec.state = "active";
 							rec.reportedDone = false;
@@ -1460,6 +1489,10 @@ export class TaskController {
 					}
 					if (activeOrphan) {
 						delete rec.deliverableReceiptPending;
+						delete rec.deliverableDiffStat;
+						delete rec.deliverableVerifySummary;
+						delete rec.lastBlockerText;
+						delete rec.lastBlockerAt;
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
@@ -1485,6 +1518,8 @@ export class TaskController {
 						// Whether or not that round has already started, the latest rework requirement must be written in the same ledger transaction as this activation;
 						// once it has started, only the body is appended and generation/run are untouched (a live turn's credential belongs to itself).
 						rec.lastReworkText = storedReworkText;
+						delete rec.lastBlockerText;
+						delete rec.lastBlockerAt;
 						markDirty();
 						if (!live?.started && sessionId) {
 							rec.generation = plan.pending.generation;
@@ -1503,6 +1538,8 @@ export class TaskController {
 								this.backfillPriorReportKey(rec);
 							}
 							rec.lastReworkText = storedReworkText;
+							delete rec.lastBlockerText;
+							delete rec.lastBlockerAt;
 							persistedReworkText = true;
 							markDirty();
 						}
@@ -2051,7 +2088,7 @@ export class TaskController {
 		}
 	}
 
-	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
+	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" } = {}): string {
 		this.host.reload();
 		// Unreadable ≠ empty ledger: answer with a recognizable read error first, instead of "task not found" over an empty/stale in-memory snapshot.
 		const ledgerFault = this.host.taskStore.readFault;
@@ -2103,6 +2140,14 @@ export class TaskController {
 				return `[TASK ${cleanId}]\nStatus: active\nOwner: ${this.host.codenameOf(pending.target)}\nAssigner: ${pending.sender}\n\n${pending.text}`;
 			}
 			return `${TASK_NOT_FOUND_PREFIX}${cleanId}`;
+		}
+
+		if (options.section === "ready") {
+			const ready = this.host.formatReadyQueue("boss");
+			if (ready === undefined) {
+				return `${TASK_LEDGER_UNREADABLE_PREFIX}: unable to read tasks.json`;
+			}
+			return ready;
 		}
 
 		const allRecords = [...this.host.assignedTasks.values()];

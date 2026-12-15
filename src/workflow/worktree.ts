@@ -2097,6 +2097,42 @@ export function dirtyProjectFiles(root: string, limit = 10): { ok: boolean; file
 	return { ok: true, files: found.slice(0, limit), more: Math.max(0, found.length - limit) };
 }
 
+/**
+ * Zero-subprocess filesystem check for an unfinished Git conflict/operation marker inside a repo or linked worktree
+ * (`MERGE_HEAD`, `rebase-merge`, `rebase-apply`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer/todo`).
+ * Used on hot paths like outbound `[READY]` rendering where spawning `git` per worktree is unacceptable.
+ */
+export function fastWorktreeConflictMarker(root: string): string | undefined {
+	if (!root) return undefined;
+	const dotGit = join(root, ".git");
+	let gitDir: string | undefined;
+	try {
+		const st = statSync(dotGit);
+		if (st.isDirectory()) {
+			gitDir = dotGit;
+		} else if (st.isFile()) {
+			const content = readFileSync(dotGit, "utf8");
+			const match = /^gitdir:\s*(.+)$/im.exec(content);
+			const raw = match?.[1]?.trim();
+			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(root, raw);
+		}
+	} catch {
+		return undefined;
+	}
+	if (!gitDir) return undefined;
+	if (existsSync(join(gitDir, "MERGE_HEAD"))) return "MERGE_HEAD";
+	if (existsSync(join(gitDir, "rebase-merge"))) return "rebase-merge";
+	if (existsSync(join(gitDir, "rebase-apply"))) {
+		return existsSync(join(gitDir, "rebase-apply", "applying")) && !existsSync(join(gitDir, "rebase-apply", "rebasing"))
+			? "git-am"
+			: "rebase-apply";
+	}
+	if (existsSync(join(gitDir, "CHERRY_PICK_HEAD"))) return "CHERRY_PICK_HEAD";
+	if (existsSync(join(gitDir, "REVERT_HEAD"))) return "REVERT_HEAD";
+	if (existsSync(join(gitDir, "sequencer", "todo"))) return "sequencer";
+	return undefined;
+}
+
 /** Detect whether the directory sits in an unfinished git operation (MERGE_HEAD / rebase-merge / rebase-apply / CHERRY_PICK_HEAD / unmerged). */
 export function pendingGitState(root: string): { kind: PendingState["kind"]; reason: string; conflicting: string[] } | undefined {
 	const state = pendingState(root);
@@ -3642,15 +3678,76 @@ function gitBounded(
  */
 export const DELIVER_INLINE_DIFF_MAX_BYTES = 4096;
 
+/** Lightweight net diff summary returned alongside a `deliver` receipt preview and cached on the task ledger for `[READY]`. */
+export interface DeliverWorktreeDiffStat {
+	files: number;
+	added: number;
+	deleted: number;
+	binary?: number;
+}
+
+export interface DeliverWorktreeDiffResult {
+	text: string;
+	stat?: DeliverWorktreeDiffStat;
+}
+
+function summarizeWorktreeDiffStat(
+	dir: string,
+	ref: string,
+	untracked: readonly string[],
+): DeliverWorktreeDiffStat | undefined {
+	const numstat = gitBounded(
+		dir,
+		["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", ref, "--", ...PROJECT_PATHS],
+		{ timeoutMs: 2_000, maxBuffer: 2 * 1024 * 1024 },
+	);
+	if (!numstat.ok && untracked.length === 0) return undefined;
+	const seen = new Set<string>();
+	let added = 0;
+	let deleted = 0;
+	let binary = 0;
+	if (numstat.ok && numstat.stdout) {
+		for (const token of numstat.stdout.split("\0")) {
+			if (!token) continue;
+			const parts = token.split("\t");
+			if (parts.length < 3) continue;
+			const addedRaw = parts[0] ?? "";
+			const deletedRaw = parts[1] ?? "";
+			const filePath = parts.slice(2).join("\t");
+			if (!filePath || seen.has(filePath)) continue;
+			seen.add(filePath);
+			if (addedRaw === "-" || deletedRaw === "-") {
+				binary += 1;
+			} else {
+				added += Math.max(0, Number.parseInt(addedRaw, 10) || 0);
+				deleted += Math.max(0, Number.parseInt(deletedRaw, 10) || 0);
+			}
+		}
+	}
+	for (const filePath of untracked) {
+		if (!filePath || seen.has(filePath)) continue;
+		seen.add(filePath);
+		const info = inspectUntrackedFileStats(dir, filePath);
+		if (info.binary) binary += 1;
+		else added += info.added;
+	}
+	return {
+		files: seen.size,
+		added,
+		deleted,
+		...(binary > 0 ? { binary } : {}),
+	};
+}
+
 /**
- * Build a concise, M13-redacted git diff block for an isolated task worktree to auto-inline into the superior's `deliver`
- * receipt (run strictly outside `withStateLock`). Always includes `--stat` (covering committed, staged, unstaged, and
+ * Build a concise, M13-redacted git diff block plus a structured net diff stat for an isolated task worktree
+ * (run strictly outside `withStateLock`). Always includes `--stat` (covering committed, staged, unstaged, and
  * untracked changes relative to creation baseline), and inlines the full unified diff when `<= maxInlineBytes` (4 KB).
  */
-export function formatDeliverWorktreeDiff(
+export function formatDeliverWorktreeDiffDetailed(
 	record: WorktreeRecord,
 	maxInlineBytes = DELIVER_INLINE_DIFF_MAX_BYTES,
-): string | undefined {
+): DeliverWorktreeDiffResult | undefined {
 	if (!record.path || !existsSync(record.path)) return undefined;
 	const base = reviewBaseOf(record);
 	const ref = base || "HEAD";
@@ -3670,7 +3767,10 @@ export function formatDeliverWorktreeDiff(
 	const statText = stat.ok ? stat.stdout.trim() : "";
 	const header = `[git diff · ${record.taskId} · ${branchLabel}]`;
 	if (!statText && untracked.length === 0) {
-		return `${header}\n(no working-tree changes relative to ${ref})`;
+		return {
+			text: `${header}\n(no working-tree changes relative to ${ref})`,
+			stat: { files: 0, added: 0, deleted: 0 },
+		};
 	}
 
 	const statParts: string[] = [];
@@ -3727,7 +3827,11 @@ export function formatDeliverWorktreeDiff(
 	if (!overCap && patchParts.length > 0) {
 		const fullPatch = patchParts.join("\n");
 		const fence = fullPatch.includes("```") ? "````" : "```";
-		return `${header}\n${statParts.join("\n")}\n\n${fence}diff\n${fullPatch}\n${fence}`;
+		const diffStat = summarizeWorktreeDiffStat(record.path, ref, untracked);
+		return {
+			text: `${header}\n${statParts.join("\n")}\n\n${fence}diff\n${fullPatch}\n${fence}`,
+			...(diffStat ? { stat: diffStat } : {}),
+		};
 	}
 	if (overCap) {
 		const inventory = collectWorktreeChangeInventory(record.path, base);
@@ -3743,9 +3847,37 @@ export function formatDeliverWorktreeDiff(
 					...(untracked.length > 0 ? [statParts[statParts.length - 1]!] : []),
 				]
 			: statParts;
-		return `${header}\n${bodyParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with ${drillHint} or assign a reviewer)`;
+		const binary = inventory.files.filter((f) => f.binary).length;
+		const invStat: DeliverWorktreeDiffStat | undefined = inventory.error
+			? undefined
+			: {
+					files: inventory.files.length,
+					added: inventory.totalAdded,
+					deleted: inventory.totalDeleted,
+					...(binary > 0 ? { binary } : {}),
+				};
+		return {
+			text: `${header}\n${bodyParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with ${drillHint} or assign a reviewer)`,
+			...(invStat ? { stat: invStat } : {}),
+		};
 	}
-	return `${header}\n${statParts.join("\n")}`;
+	const diffStat = summarizeWorktreeDiffStat(record.path, ref, untracked);
+	return {
+		text: `${header}\n${statParts.join("\n")}`,
+		...(diffStat ? { stat: diffStat } : {}),
+	};
+}
+
+/**
+ * Build a concise, M13-redacted git diff block for an isolated task worktree to auto-inline into the superior's `deliver`
+ * receipt (run strictly outside `withStateLock`). Always includes `--stat` (covering committed, staged, unstaged, and
+ * untracked changes relative to creation baseline), and inlines the full unified diff when `<= maxInlineBytes` (4 KB).
+ */
+export function formatDeliverWorktreeDiff(
+	record: WorktreeRecord,
+	maxInlineBytes = DELIVER_INLINE_DIFF_MAX_BYTES,
+): string | undefined {
+	return formatDeliverWorktreeDiffDetailed(record, maxInlineBytes)?.text;
 }
 
 /** Default number of diff lines returned per page by `worktree({ action: "show" })`. */

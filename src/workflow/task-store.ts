@@ -24,6 +24,14 @@ export interface TaskRunSnapshot {
 	priorReportKey?: string;
 }
 
+/** Lightweight net diff summary cached on a task record at `deliver` time so `[READY]` renders without spawning git. */
+export interface DeliverableDiffStat {
+	files: number;
+	added: number;
+	deleted: number;
+	binary?: number;
+}
+
 /* Unified single source of truth task record (version=2, persisted to the active team's `.pi/steward/teams/<name>/tasks.json`). */
 export interface UnifiedTaskRecord {
 	taskId: string;
@@ -69,6 +77,14 @@ export interface UnifiedTaskRecord {
 	 * the identical submission re-sends the receipt once and clears it, so an interrupted process never leaves the superior unnotified.
 	 */
 	deliverableReceiptPending?: boolean;
+	/** Lightweight cached worktree diff stat captured at `deliver` time for zero-subprocess `[READY]` rendering. */
+	deliverableDiffStat?: DeliverableDiffStat;
+	/** Compact M13-redacted one-line verification summary extracted from `deliver.fields.verification` for `[READY]`. */
+	deliverableVerifySummary?: string;
+	/** Latest unresolved M13-redacted `report(kind="blocker")` one-line summary for `[READY]` `BLOCKED` bucket (cleared on deliver/rework/superior talk/finish). */
+	lastBlockerText?: string;
+	/** Timestamp (ms) of the latest unresolved blocker report. */
+	lastBlockerAt?: number;
 	lastReportText?: string;
  /* Body of the latest rework_task demand (persisted in the ledger and injected with [TASKS] Current to survive compression). */
 	lastReworkText?: string;
@@ -588,6 +604,43 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.deliverableReceiptPending = true;
 				} else {
 					delete rec.deliverableReceiptPending;
+				}
+				if (isRecord(entry.deliverableDiffStat)) {
+					const files = entry.deliverableDiffStat.files;
+					const added = entry.deliverableDiffStat.added;
+					const deleted = entry.deliverableDiffStat.deleted;
+					const binary = entry.deliverableDiffStat.binary;
+					if (
+						typeof files === "number" && Number.isFinite(files) && files >= 0 &&
+						typeof added === "number" && Number.isFinite(added) && added >= 0 &&
+						typeof deleted === "number" && Number.isFinite(deleted) && deleted >= 0
+					) {
+						rec.deliverableDiffStat = {
+							files: Math.floor(files),
+							added: Math.floor(added),
+							deleted: Math.floor(deleted),
+							...(typeof binary === "number" && Number.isFinite(binary) && binary > 0 ? { binary: Math.floor(binary) } : {}),
+						};
+					} else {
+						delete rec.deliverableDiffStat;
+					}
+				} else {
+					delete rec.deliverableDiffStat;
+				}
+				if (typeof entry.deliverableVerifySummary === "string" && entry.deliverableVerifySummary.trim()) {
+					rec.deliverableVerifySummary = entry.deliverableVerifySummary.trim();
+				} else {
+					delete rec.deliverableVerifySummary;
+				}
+				if (typeof entry.lastBlockerText === "string" && entry.lastBlockerText.trim()) {
+					rec.lastBlockerText = entry.lastBlockerText.trim();
+				} else {
+					delete rec.lastBlockerText;
+				}
+				if (typeof entry.lastBlockerAt === "number" && Number.isFinite(entry.lastBlockerAt) && entry.lastBlockerAt > 0) {
+					rec.lastBlockerAt = Math.floor(entry.lastBlockerAt);
+				} else {
+					delete rec.lastBlockerAt;
 				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);

@@ -12,6 +12,7 @@ import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js"
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import {
 	createTailAlertWake,
+	formatReadyQueue,
 	joinCapacityFooter,
 	planCapacityFooter,
 	TAIL_ALERT_WAKE_MAX_RETRIES,
@@ -79,11 +80,13 @@ import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { bumpTaskStateRevision } from "./task-store.js";
 import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
 import {
-	formatDeliverWorktreeDiff,
+	fastWorktreeConflictMarker,
+	formatDeliverWorktreeDiffDetailed,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
 	pendingGitState,
+	type DeliverWorktreeDiffResult,
 	type WorktreeRecord,
 } from "./worktree.js";
 
@@ -100,6 +103,20 @@ export type ReceiptDelivery = "delivered" | "parked" | "handover" | "unroutable"
  */
 function modelText(result: { message: string } & MessageZh): string {
 	return stripMessageZh(result).message;
+}
+
+/** Collapse a multi-line verification/blocker text into a single M13-redacted line for compact `[READY]` display. */
+function compactOneLineSummary(raw: string | undefined, maxChars: number): string | undefined {
+	if (!raw) return undefined;
+	const cleaned = redactCommandSecrets(raw)
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^\s*[-*•]+\s+/, "").trim())
+		.filter(Boolean)
+		.join("; ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!cleaned) return undefined;
+	return clipText(cleaned, maxChars, "…");
 }
 
 interface ReceiptMeta {
@@ -510,15 +527,34 @@ export class DeliveryController {
 		}
 		const tasks: CapacityTaskView[] = [];
 		for (const rec of this.host.assignedTasks.values()) {
+			const wt = this.host.worktreeOf(rec.taskId);
+			const isolatedWt = wt && !isDepartmentWorktree(wt) ? wt : undefined;
+			const wtConflict = isolatedWt && existsSync(isolatedWt.path) ? fastWorktreeConflictMarker(isolatedWt.path) : undefined;
+			const liveStatus = this.host.tracker.get(rec.target);
+			const stalledNote =
+				(liveStatus?.state === "stuck" || liveStatus?.state === "dead") &&
+				(!liveStatus.taskId || liveStatus.taskId === rec.taskId)
+					? liveStatus.note?.trim() || (liveStatus.state === "dead" ? "process exited" : "no progress")
+					: undefined;
 			tasks.push({
 				taskId: rec.taskId,
 				target: rec.target,
 				assigner: rec.assigner,
 				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
 				state: rec.state,
+				...(rec.title ? { title: rec.title } : {}),
+				...(rec.text ? { goal: rec.text } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
+				...(isolatedWt || rec.worktreeBranch ? { hasWorktree: true } : {}),
+				...(wtConflict ? { worktreeConflict: wtConflict } : {}),
+				...(rec.deliverableDiffStat ? { deliverableDiffStat: rec.deliverableDiffStat } : {}),
+				...(rec.deliverableVerifySummary ? { deliverableVerifySummary: rec.deliverableVerifySummary } : {}),
+				...(rec.lastReportText ? { lastReportText: rec.lastReportText } : {}),
+				...(rec.lastBlockerText ? { lastBlockerText: rec.lastBlockerText } : {}),
+				...(rec.metricStatus ? { metricStatus: rec.metricStatus } : {}),
+				...(stalledNote ? { stalledNote } : {}),
 				createdAt: rec.createdAt,
 				...(rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
 			});
@@ -545,6 +581,13 @@ export class DeliveryController {
 		} catch {
 			return "";
 		}
+	}
+
+	/** Render the standalone uncapped `[READY]` actionable queue + `[Capacity]` for `get_task({ section: "ready" })` (`undefined` if ledger unreadable). */
+	formatReadyQueue(owner = "boss"): string | undefined {
+		const input = this.buildCapacityInput(owner);
+		if (!input) return undefined;
+		return formatReadyQueue(input, { maxRows: Number.POSITIVE_INFINITY, includeCapacity: true });
 	}
 
 	/**
@@ -797,7 +840,11 @@ export class DeliveryController {
 				continue;
 			}
 			const route = rec.assigner === "boss" || !rec.assignerDepartment ? "boss" : rec.assigner;
-			const acceptance = `[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${rec.taskId}" }) to settle it, or rework_task({ taskId: "${rec.taskId}", text }) to send it back for rework.`;
+			const recWt = this.host.worktreeOf(rec.taskId);
+			const recHasIsolatedWt = Boolean(recWt && !isDepartmentWorktree(recWt));
+			const acceptance = recHasIsolatedWt
+				? `[next] finish_task({ taskId: "${rec.taskId}", merge: true }) | rework_task`
+				: `[next] finish_task({ taskId: "${rec.taskId}" }) | rework_task`;
 			const recoveryGuard: NotificationGuard | undefined =
 				rec.state === "pending_review"
 					? {
@@ -1965,10 +2012,16 @@ export class DeliveryController {
 		let replayedReceiptPendingVersion: number | undefined;
 		// Fail-closed refusal: set when the deliverable must NOT be recorded at all (stale generation, orphan/stale version, persistence failure).
 		let deliverableRefusal: { text: string; version?: number } | undefined;
+		let cachedDeliverDiff: DeliverWorktreeDiffResult | undefined;
 		// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
 		// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 		if (isDone && event.taskId) {
 			const doneTaskId = event.taskId;
+			const preIsolatedWt = !isExplorerDone ? this.host.worktreeOf(doneTaskId) : undefined;
+			const hasPreIsolatedWt = Boolean(preIsolatedWt && !isDepartmentWorktree(preIsolatedWt));
+			// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
+			const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
+			cachedDeliverDiff = preDeliverDiff;
 			const standaloneExplorerAutoClose = isExplorerDone && !this.host.pending.has(doneTaskId);
 			let closedExplorerSnapshot: {
 				assigner: string;
@@ -2191,6 +2244,13 @@ export class DeliveryController {
 				}
 				rec.lastReportText = redactCommandSecrets(event.text);
 				rec.reportedDone = true;
+				if (preDeliverDiff?.stat) rec.deliverableDiffStat = preDeliverDiff.stat;
+				else delete rec.deliverableDiffStat;
+				const verifySummary = deliverable ? compactOneLineSummary(deliverable.fields.verification, 60) : undefined;
+				if (verifySummary) rec.deliverableVerifySummary = verifySummary;
+				else delete rec.deliverableVerifySummary;
+				delete rec.lastBlockerText;
+				delete rec.lastBlockerAt;
 				if (deliverable) {
 					if (committed) {
 						rec.deliverableVersion = committed.version;
@@ -2359,8 +2419,12 @@ export class DeliveryController {
 						deliverable && displayPath
 							? formatDeliverableReceiptBody({ fields: deliverable.fields, body: deliverable.body, version, displayPath }).text
 							: event.text;
+					const replayedWt = event.taskId ? this.host.worktreeOf(event.taskId) : undefined;
+					const replayedHasIsolatedWt = Boolean(replayedWt && !isDepartmentWorktree(replayedWt));
 					const recoveredHint = event.taskId
-						? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
+						? replayedHasIsolatedWt
+							? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
+							: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`
 						: "";
 					const recoveredText = `[deliver v${version} from ${from}]${event.taskId ? ` (task ${event.taskId})` : ""} (submitted for acceptance · receipt recovered after an interrupted session; the deliverable was already committed and nothing was rewritten)\n${recoveredBody}${recoveredHint}`;
 					const recoveredRoute = replayedAssigner === "boss" || !dept ? "boss" : replayedAssigner || "boss";
@@ -2510,6 +2574,22 @@ export class DeliveryController {
 				// the member context tail already carries this turn's report(done) tool result; a forced re-anchor would shatter the 50k~96k prefix cache on the closing turn or the immediately following wait/board.
 				void this.host.syncMemberContext(sender.name, false).catch(() => {});
 			}
+		} else if (!isProgress && !isDone && event.taskId && taskMatchesSender && !this.host.closing) {
+			const blockerTaskId = event.taskId;
+			const blockerSummary = compactOneLineSummary(event.text, 80);
+			if (blockerSummary) {
+				const blockedAt = Date.now();
+				this.host.mutateAssignedTasks(
+					(tasks, markDirty) => {
+						const rec = tasks.get(blockerTaskId);
+						if (!rec || rec.target !== sender.name) return;
+						rec.lastBlockerText = blockerSummary;
+						rec.lastBlockerAt = blockedAt;
+						markDirty();
+					},
+					{ retry: { attempts: 0, intervalMs: 0 }, onUnpersisted: () => {} },
+				);
+			}
 		}
 		// done: a successful registration only trusts the in-lock snapshot (it may come from a row rebuilt after reload whose assigner changed).
 		// When not registered, only the routing of a snapshot that really belonged to the sender is reused: stale fallback (row deleted) or the current row is still the sender's;
@@ -2581,12 +2661,14 @@ export class DeliveryController {
 		const hasIsolatedTaskWorktree = Boolean(isolatedWt && !isDepartmentWorktree(isolatedWt));
 		// Best-effort git diff summary (full patch when <= 4 KB, always `--stat`) run strictly outside `withStateLock`,
 		// letting the superior verify small patches directly from the receipt without an extra `worktree show` round.
-		const worktreeDiffSection = hasIsolatedTaskWorktree ? formatDeliverWorktreeDiff(isolatedWt!) : undefined;
+		const worktreeDiffSection = hasIsolatedTaskWorktree
+			? (cachedDeliverDiff?.text ?? formatDeliverWorktreeDiffDetailed(isolatedWt!)?.text)
+			: undefined;
 		const worktreeDiffBlock = worktreeDiffSection ? `\n\n${worktreeDiffSection}` : "";
 		const doneHint = settled && !isExplorerDone
 			? hasIsolatedTaskWorktree
-				? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}", merge: true }) to merge and settle in one call, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
-				: `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
+				? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
+				: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`
 			: "";
 		// The durable "receipt not routed" marker is cleared only once the receipt really left this process (a durable buffer counts as routed);
 		// an interrupted run keeps it and the next identical replay recovers the notification.

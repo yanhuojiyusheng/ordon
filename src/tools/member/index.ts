@@ -24,7 +24,7 @@ export function createMemberTools(
 	department: string | undefined,
 	emit: EmitMemberEvent,
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
-	readTasks: (taskId?: string) => string = () => "No unfinished tasks.",
+	readTasks: (taskId?: string, section?: "all" | "ready") => string = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,
 	callHost?: CallHostRpc,

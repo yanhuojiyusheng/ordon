@@ -1,14 +1,16 @@
 /**
- * Cache-preserving runtime capacity snapshot (`[Capacity]`) and long-tail bottleneck detector (`[Tail-alert]`).
+ * Cache-preserving runtime capacity snapshot (`[Capacity]`), actionable `[READY]` queue, and long-tail bottleneck detector (`[Tail-alert]`).
  *
  * Appended once at the outbound wake-up flush boundary for `boss` and sitting `manager`s (never inside `[STEWARD ACTIVE]`),
- * giving dispatchers live role-grouped visibility into idle workers, reviewers, explorers, and child departments without
- * invalidating the prompt prefix cache or violating direct-chain isolation.
+ * giving dispatchers live role-grouped visibility into idle workers, reviewers, explorers, child departments, and ready/blocked
+ * tasks without invalidating the prompt prefix cache or violating direct-chain isolation.
  */
 
 import { childDepartments } from "../team/department.js";
 import type { Department, Member, Team } from "../team/types.js";
+import { extractTaskGoal } from "./brief.js";
 import { formatDuration } from "./metrics.js";
+import { clipText, redactCommandSecrets } from "./report.js";
 
 /** Minimum runtime of an in-flight task (15 minutes) before it qualifies as a long-tail straggler. */
 export const TAIL_LONG_TASK_MS = 15 * 60_000;
@@ -34,8 +36,13 @@ export const TAIL_ALERT_WAKE_MAX_RETRIES = 3;
 /** Minimum idle-worker ratio (60%) required to flag an active straggler bottleneck. */
 export const TAIL_IDLE_RATIO_THRESHOLD = 0.6;
 
+/** Maximum rows shown inside the inline outbound `[READY]` footer before pointing the caller to `get_task({ section: "ready" })`. */
+export const READY_FOOTER_MAX_ROWS = 8;
+
 const MAX_TRACKED_ALERTS = 128;
-const CAPACITY_FOOTER_RE = /(?:^|\n\n)\[Capacity\][^\n]*(?:\n\[Tail-alert\][^\n]*)?$/;
+const CAPACITY_FOOTER_RE =
+	/(?:^|\n\n)\[Capacity\][^\n]*(?:\n\[READY\](?:\n(?:ACCEPT|BLOCKED|  )[^\n]*)*)?(?:\n\[Tail-alert\][^\n]*)?$/;
+const DELIVERABLE_HEADING_RE = /^#{1,6}\s+(?:summary|problem|rework\s*response|approach|changes|verification|risks)\s*$/i;
 
 export interface CapacityTaskView {
 	taskId: string;
@@ -43,9 +50,21 @@ export interface CapacityTaskView {
 	assigner: string;
 	assignerDepartment?: string;
 	state: "active" | "queued" | "pending_review";
+	title?: string;
+	goal?: string;
 	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
+	hasWorktree?: boolean;
+	/** Non-empty Git conflict marker (`MERGE_HEAD`, `REBASE_HEAD`, etc.) when the task's live worktree has unresolved conflicts. */
+	worktreeConflict?: string;
+	deliverableDiffStat?: { files: number; added: number; deleted: number; binary?: number };
+	deliverableVerifySummary?: string;
+	lastReportText?: string;
+	lastBlockerText?: string;
+	metricStatus?: "done" | "unknown" | "failed";
+	/** Non-empty stall detail when the target member's live StatusTracker state is `"stalled"`. */
+	stalledNote?: string;
 	createdAt: number;
 	startedAt?: number;
 }
@@ -522,9 +541,299 @@ function formatBottleneckReason(task: CapacityTaskView, now: number): string {
 	return parts.join(", ") || "long-running";
 }
 
-/** Strip an existing trailing `[Capacity]` / `[Tail-alert]` block before re-appending a fresh snapshot on retry/replay. */
+/** Strip an existing trailing `[Capacity]` / `[READY]` / `[Tail-alert]` block before re-appending a fresh snapshot on retry/replay. */
 export function stripCapacityFooter(text: string): string {
 	return text.replace(CAPACITY_FOOTER_RE, "");
+}
+
+function cleanReadyLine(raw: string | undefined, maxChars: number): string | undefined {
+	if (!raw) return undefined;
+	const collapsed = redactCommandSecrets(raw)
+		.replace(/\r?\n+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!collapsed) return undefined;
+	return clipText(collapsed, maxChars, "…");
+}
+
+function compactReadySnippet(raw: string | undefined, maxChars: number): string | undefined {
+	if (!raw) return undefined;
+	const lines = redactCommandSecrets(raw)
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0 && !DELIVERABLE_HEADING_RE.test(line))
+		.map((line) => line.replace(/^[-*•]+\s+/, "").replace(/^#{1,6}\s+/, "").trim())
+		.filter(Boolean);
+	if (lines.length === 0) return undefined;
+	return clipText(lines[0]!.replace(/\s+/g, " "), maxChars, "…");
+}
+
+function shortReadyTaskLabel(task: CapacityTaskView): string | undefined {
+	const explicit = cleanReadyLine(task.title, 28);
+	if (explicit) return explicit;
+	if (!task.goal) return undefined;
+	const goal = extractTaskGoal(task.goal);
+	return cleanReadyLine(goal || task.goal, 28);
+}
+
+function formatDiffStatTag(task: CapacityTaskView, team: Team): string {
+	if (task.deliverableDiffStat) {
+		const { files, added, deleted, binary } = task.deliverableDiffStat;
+		if (files === 0 && added === 0 && deleted === 0 && !binary) return "wt:clean";
+		if (added === 0 && deleted === 0 && binary) return `wt:${binary}bin`;
+		return `wt:+${added}/-${deleted}${binary ? `(${binary}bin)` : ""}`;
+	}
+	if (task.hasWorktree) return "[wt]";
+	if (team.members[task.target]?.role === "reviewer") return "[review]";
+	return "[no-wt]";
+}
+
+function isTaskOwnedByDispatcher(task: CapacityTaskView, owner: string, mgrDept: string, team: Team): boolean {
+	if (task.target === owner || task.target === "boss") return false;
+	if (owner === "boss") return !task.assigner || task.assigner === "boss";
+	if (task.assigner === owner) return true;
+	if (mgrDept && task.assignerDepartment === mgrDept) {
+		const prev = team.members[task.assigner];
+		const stillLead = Boolean(prev && prev.role === "manager" && (prev.department ?? "").trim() === mgrDept);
+		if (!stillLead) return true;
+	}
+	return false;
+}
+
+function isFailedPendingReview(task: CapacityTaskView): boolean {
+	return (
+		task.state === "pending_review" &&
+		(task.metricStatus === "failed" ||
+			(task.reportedDone !== true && Boolean(task.lastReportText && /^Failed:/i.test(task.lastReportText.trim()))))
+	);
+}
+
+interface ReadyQueueRow {
+	line: string;
+	priority: number;
+	createdAt: number;
+}
+
+function collectReadyQueueRows(
+	owner: string,
+	mgrDept: string,
+	team: Team,
+	taskList: readonly CapacityTaskView[],
+	options: { includeReportSnippet: boolean },
+): { blocked: ReadyQueueRow[]; accept: ReadyQueueRow[] } {
+	const blocked: ReadyQueueRow[] = [];
+	const accept: ReadyQueueRow[] = [];
+
+	for (const task of taskList) {
+		if (!isTaskOwnedByDispatcher(task, owner, mgrDept, team)) continue;
+		const label = shortReadyTaskLabel(task);
+
+		// Deterministic BLOCKED checks (highest priority; a task appears in at most one bucket).
+		let blockReason: string | undefined;
+		let blockPriority = 99;
+		const conflict = cleanReadyLine(task.worktreeConflict, 36);
+		const isFailedPending = isFailedPendingReview(task);
+
+		if (conflict) {
+			blockReason = `git conflict (${conflict})`;
+			blockPriority = 0;
+		} else if (isFailedPending) {
+			blockReason = compactReadySnippet(task.lastReportText, 60) ?? "turn failed";
+			blockPriority = 1;
+		} else if ((task.state === "active" || task.state === "queued") && task.lastBlockerText?.trim()) {
+			const note = cleanReadyLine(task.lastBlockerText, 60);
+			if (note) {
+				blockReason = `blocker: ${note}`;
+				blockPriority = 2;
+			}
+		} else if (
+			(task.state === "active" || task.state === "queued") &&
+			task.reportedDone !== true &&
+			task.stalledNote?.trim()
+		) {
+			const note = cleanReadyLine(task.stalledNote, 60);
+			if (note) {
+				blockReason = `stalled: ${note}`;
+				blockPriority = 3;
+			}
+		}
+
+		if (blockReason) {
+			const cols = [task.taskId, task.target, ...(label ? [label] : []), blockReason];
+			blocked.push({ line: `  ${cols.join("  ")}`, priority: blockPriority, createdAt: task.createdAt });
+			continue;
+		}
+
+		if (task.state === "pending_review") {
+			const versionTag =
+				task.deliverableVersion !== undefined && task.deliverableVersion >= 1
+					? `v${task.deliverableVersion}`
+					: (task.reworkCount ?? 0) >= 1
+						? `r${task.reworkCount}`
+						: undefined;
+			const modeTag = formatDiffStatTag(task, team);
+			const evidence =
+				cleanReadyLine(task.deliverableVerifySummary, 52) ??
+				(options.includeReportSnippet ? compactReadySnippet(task.lastReportText, 52) : undefined);
+			const cols = [
+				task.taskId,
+				task.target,
+				...(label ? [label] : []),
+				...(versionTag ? [versionTag] : []),
+				modeTag,
+				...(evidence ? [evidence] : []),
+			];
+			accept.push({ line: `  ${cols.join("  ")}`, priority: 0, createdAt: task.createdAt });
+		}
+	}
+
+	blocked.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+	accept.sort((a, b) => a.createdAt - b.createdAt);
+	return { blocked, accept };
+}
+
+function renderReadyBlock(
+	rows: { blocked: readonly ReadyQueueRow[]; accept: readonly ReadyQueueRow[] },
+	maxRows: number,
+	showWhenEmpty: boolean,
+): string {
+	const total = rows.blocked.length + rows.accept.length;
+	if (total === 0) {
+		return showWhenEmpty ? "[READY]\n(no tasks awaiting acceptance or blocked)" : "";
+	}
+	const limit = Number.isFinite(maxRows) ? Math.max(1, Math.floor(maxRows)) : Number.POSITIVE_INFINITY;
+	const shownBlocked = rows.blocked.slice(0, limit);
+	const remaining = Number.isFinite(limit) ? Math.max(0, limit - shownBlocked.length) : Number.POSITIVE_INFINITY;
+	const shownAccept = rows.accept.slice(0, remaining);
+	const omitted = total - shownBlocked.length - shownAccept.length;
+
+	const lines: string[] = ["[READY]"];
+	if (shownBlocked.length > 0) {
+		lines.push(`BLOCKED (${rows.blocked.length})`);
+		for (const row of shownBlocked) lines.push(row.line);
+	}
+	if (shownAccept.length > 0) {
+		lines.push(`ACCEPT (${rows.accept.length})`);
+		for (const row of shownAccept) lines.push(row.line);
+	}
+	if (omitted > 0) {
+		const acceptHidden = shownAccept.length === 0 && rows.accept.length > 0 ? ` (${rows.accept.length} awaiting acceptance)` : "";
+		lines.push(`  … +${omitted} more${acceptHidden} (call get_task({ section: "ready" }))`);
+	}
+	return lines.join("\n");
+}
+
+interface CapacitySummaryComputation {
+	isBoss: boolean;
+	mgrDept: string;
+	taskList: CapacityTaskView[];
+	directBuckets: RoleBuckets;
+	childSummaries: DeptSummary[];
+	directStaffTotal: number;
+	awaitingAcceptance: CapacityTaskView[];
+	capacityLine: string;
+}
+
+function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputation | undefined {
+	const { owner, team, isUnavailable } = input;
+	const isBoss = owner === "boss";
+	const ownerMember: Member | undefined = isBoss ? undefined : team.members[owner];
+	if (!isBoss && ownerMember?.role !== "manager") return undefined;
+
+	const mgrDept = isBoss ? "" : (ownerMember?.department ?? "").trim();
+	if (!isBoss && !mgrDept) return undefined;
+
+	const taskList = normalizeCapacityTasks(input);
+
+	const busyMembers = new Set<string>();
+	for (const t of taskList) {
+		if (t.target === "boss") continue;
+		if ((t.state === "active" || t.state === "queued") && t.reportedDone !== true) {
+			busyMembers.add(t.target);
+		}
+	}
+
+	const directBuckets = emptyBuckets();
+	for (const m of Object.values(team.members)) {
+		if (m.name === owner || m.role === "manager") continue;
+		const mDept = (m.department ?? "").trim();
+		if (isBoss ? mDept !== "" : mDept !== mgrDept) continue;
+		if (isUnavailable?.(m.name)) continue;
+		const key = classifyBucketRole(m.role);
+		if (busyMembers.has(m.name)) {
+			directBuckets[key].busy.push(m.name);
+		} else {
+			directBuckets[key].idle.push(m.name);
+		}
+	}
+
+	const directChildDepts = isBoss
+		? team.departments.filter((d) => !(d.parent ?? "").trim())
+		: childDepartments(team, mgrDept);
+	const childSummaries = directChildDepts.map((d) =>
+		summarizeChildDepartment(team, d, busyMembers, taskList, isUnavailable),
+	);
+
+	const directStaffTotal =
+		directBuckets.worker.busy.length +
+		directBuckets.worker.idle.length +
+		directBuckets.reviewer.busy.length +
+		directBuckets.reviewer.idle.length +
+		directBuckets.explorer.busy.length +
+		directBuckets.explorer.idle.length;
+
+	const awaitingAcceptance = taskList.filter(
+		(t) => t.state === "pending_review" && isTaskOwnedByDispatcher(t, owner, mgrDept, team),
+	);
+
+	const segments: string[] = [];
+	const directText = formatDirectBuckets(directBuckets);
+	if (directText) {
+		segments.push(childSummaries.length > 0 ? `direct: ${directText}` : directText);
+	}
+	if (childSummaries.length > 0) {
+		segments.push(`depts: ${childSummaries.map(formatDeptSummaryChip).join(" · ")}`);
+	}
+	if (awaitingAcceptance.length > 0) {
+		segments.push(
+			`awaiting_acceptance: ${awaitingAcceptance.length} (${formatNameSample(
+				awaitingAcceptance.map((t) => t.taskId),
+				3,
+			)})`,
+		);
+	}
+	const capacityLine = segments.length > 0 ? `[Capacity] ${segments.join(" | ")}` : "";
+
+	return {
+		isBoss,
+		mgrDept,
+		taskList,
+		directBuckets,
+		childSummaries,
+		directStaffTotal,
+		awaitingAcceptance,
+		capacityLine,
+	};
+}
+
+/**
+ * Render the standalone on-demand `[READY]` actionable queue (plus optional live `[Capacity]` summary)
+ * for `get_task({ section: "ready" })` without mutating any tail-alert tracker state.
+ */
+export function formatReadyQueue(
+	input: CapacityInput,
+	options: { maxRows?: number; includeCapacity?: boolean } = {},
+): string {
+	const computed = computeCapacitySummary(input);
+	if (!computed) return "[READY]\n(no tasks awaiting acceptance or blocked)";
+	const rows = collectReadyQueueRows(input.owner, computed.mgrDept, input.team, computed.taskList, {
+		includeReportSnippet: true,
+	});
+	const readyBlock = renderReadyBlock(rows, options.maxRows ?? Number.POSITIVE_INFINITY, true);
+	if (options.includeCapacity !== false && computed.capacityLine) {
+		return `${readyBlock}\n\n${computed.capacityLine}`;
+	}
+	return readyBlock;
 }
 
 /**
@@ -566,83 +875,18 @@ function normalizeCapacityTasks(input: CapacityInput): CapacityTaskView[] {
  */
 export function planCapacityFooter(input: CapacityInput): { footer: string; commit: () => void; release: () => void } {
 	const noop = () => {};
-	const { owner, team, isUnavailable, alertTracker } = input;
+	const { owner, team, alertTracker } = input;
 	const now = input.now ?? Date.now();
-	const isBoss = owner === "boss";
-	const ownerMember: Member | undefined = isBoss ? undefined : team.members[owner];
-	if (!isBoss && ownerMember?.role !== "manager") return { footer: "", commit: noop, release: noop };
+	const computed = computeCapacitySummary(input);
+	if (!computed) return { footer: "", commit: noop, release: noop };
 
-	const mgrDept = isBoss ? "" : (ownerMember?.department ?? "").trim();
-	if (!isBoss && !mgrDept) return { footer: "", commit: noop, release: noop };
-
-	const taskList = normalizeCapacityTasks(input);
-
-	const busyMembers = new Set<string>();
-	for (const t of taskList) {
-		if (t.target === "boss") continue;
-		if ((t.state === "active" || t.state === "queued") && t.reportedDone !== true) {
-			busyMembers.add(t.target);
-		}
+	const { isBoss, mgrDept, taskList, directBuckets, childSummaries, directStaffTotal, awaitingAcceptance, capacityLine } = computed;
+	if ((directStaffTotal === 0 && childSummaries.length === 0) || !capacityLine) {
+		return { footer: "", commit: noop, release: noop };
 	}
 
-	// 1) Direct non-manager staff belonging directly to `owner`
-	const directBuckets = emptyBuckets();
-	for (const m of Object.values(team.members)) {
-		if (m.name === owner || m.role === "manager") continue;
-		const mDept = (m.department ?? "").trim();
-		if (isBoss ? mDept !== "" : mDept !== mgrDept) continue;
-		if (isUnavailable?.(m.name)) continue;
-		const key = classifyBucketRole(m.role);
-		if (busyMembers.has(m.name)) {
-			directBuckets[key].busy.push(m.name);
-		} else {
-			directBuckets[key].idle.push(m.name);
-		}
-	}
-
-	// 2) Direct child departments of `owner` (strict direct-chain isolation: aggregate counts only, no leaf member names)
-	const directChildDepts = isBoss
-		? team.departments.filter((d) => !(d.parent ?? "").trim())
-		: childDepartments(team, mgrDept);
-	const childSummaries = directChildDepts.map((d) =>
-		summarizeChildDepartment(team, d, busyMembers, taskList, isUnavailable),
-	);
-
-	const directStaffTotal =
-		directBuckets.worker.busy.length +
-		directBuckets.worker.idle.length +
-		directBuckets.reviewer.busy.length +
-		directBuckets.reviewer.idle.length +
-		directBuckets.explorer.busy.length +
-		directBuckets.explorer.idle.length;
-	if (directStaffTotal === 0 && childSummaries.length === 0) return { footer: "", commit: noop, release: noop };
-
-	// 3) Tasks currently awaiting `owner`'s acceptance (`pending_review`)
-	const awaitingAcceptance = taskList.filter((t) => {
-		if (t.target === owner || t.target === "boss") return false;
-		if (t.state !== "pending_review") return false;
-		return isBoss ? !t.assigner || t.assigner === "boss" : t.assigner === owner;
-	});
-
-	const segments: string[] = [];
-	const directText = formatDirectBuckets(directBuckets);
-	if (directText) {
-		segments.push(childSummaries.length > 0 ? `direct: ${directText}` : directText);
-	}
-	if (childSummaries.length > 0) {
-		segments.push(`depts: ${childSummaries.map(formatDeptSummaryChip).join(" · ")}`);
-	}
-	if (awaitingAcceptance.length > 0) {
-		segments.push(
-			`awaiting_acceptance: ${awaitingAcceptance.length} (${formatNameSample(
-				awaitingAcceptance.map((t) => t.taskId),
-				3,
-			)})`,
-		);
-	}
-	if (segments.length === 0) return { footer: "", commit: noop, release: noop };
-
-	const capacityLine = `[Capacity] ${segments.join(" | ")}`;
+	const readyRows = collectReadyQueueRows(owner, mgrDept, team, taskList, { includeReportSnippet: false });
+	const readyBlock = renderReadyBlock(readyRows, READY_FOOTER_MAX_ROWS, false);
 
 	// 4) Evaluate role-aware, edge/cooldown-gated `[Tail-alert]`
 	const directIdleWorkers = directBuckets.worker.idle;
@@ -661,6 +905,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		const acceptEdgeKeyOf = (task: CapacityTaskView): string =>
 			`${owner}\0accept\0${task.taskId}:r${task.reworkCount ?? 0}:v${task.deliverableVersion ?? 0}`;
 		const eligibleAccept = awaitingAcceptance.filter((t) => {
+			if (isFailedPendingReview(t)) return false;
 			if (!((t.reworkCount ?? 0) >= 1 || taskAgeMs(t, now) >= TAIL_LONG_TASK_MS)) return false;
 			if (!alertTracker) return true;
 			const edgeKey = acceptEdgeKeyOf(t);
@@ -803,8 +1048,12 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		}
 	}
 
+	const footerLines = [capacityLine];
+	if (readyBlock) footerLines.push(readyBlock);
+	if (alertLine) footerLines.push(alertLine);
+
 	return {
-		footer: alertLine ? `\n\n${capacityLine}\n${alertLine}` : `\n\n${capacityLine}`,
+		footer: `\n\n${footerLines.join("\n")}`,
 		commit,
 		release,
 	};

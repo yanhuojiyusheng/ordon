@@ -8,10 +8,10 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
-import { clipText, formatNumberedNotes } from "../workflow/report.ts";
+import { clipText, formatNumberedNotes, redactCommandSecrets } from "../workflow/report.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 
 export interface DiskTaskRecord {
@@ -26,6 +26,7 @@ export interface DiskTaskRecord {
 	rootTaskId?: string;
 	text?: string;
 	lastReworkText?: string;
+	lastReportText?: string;
 	notes?: unknown;
 	taskFile?: string;
 	worktreeBranch?: string;
@@ -34,6 +35,12 @@ export interface DiskTaskRecord {
 	reworkCount?: number;
 	deliverableVersion?: number;
 	deliverablePath?: string;
+	deliverableDiffStat?: { files?: number; added?: number; deleted?: number; binary?: number };
+	deliverableVerifySummary?: string;
+	lastBlockerText?: string;
+	lastBlockerAt?: number;
+	metricStatus?: string;
+	createdAt?: number;
 	/** Generation that owned this row (absent on legacy rows): a rehired name must not see its predecessor's rows. */
 	generation?: number;
 	plan?: unknown;
@@ -415,7 +422,245 @@ export const MEMBER_TASK_NOT_FOUND_PREFIX = "No unclosed tasks you can view: ";
  */
 export const MEMBER_TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
 
-export function readMemberTasksFromDisk(stewardRoot: string, memberName: string, role: string, taskId?: string, generation?: number): string {
+const DISK_DELIVERABLE_HEADING_RE = /^#{1,6}\s+(?:summary|problem|rework\s*response|approach|changes|verification|risks)\s*$/i;
+
+function cleanDiskReadyLine(raw: unknown, maxChars: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const collapsed = redactCommandSecrets(raw)
+		.replace(/\r?\n+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!collapsed) return undefined;
+	return clipText(collapsed, maxChars, "…");
+}
+
+function compactDiskReadySnippet(raw: unknown, maxChars: number): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const lines = redactCommandSecrets(raw)
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0 && !DISK_DELIVERABLE_HEADING_RE.test(line))
+		.map((line) => line.replace(/^[-*•]+\s+/, "").replace(/^#{1,6}\s+/, "").trim())
+		.filter(Boolean);
+	if (lines.length === 0) return undefined;
+	return clipText(lines[0]!.replace(/\s+/g, " "), maxChars, "…");
+}
+
+function fastDiskGitConflictMarker(wtPath: string): string | undefined {
+	if (!wtPath) return undefined;
+	const dotGit = join(wtPath, ".git");
+	let gitDir: string | undefined;
+	try {
+		const st = statSync(dotGit);
+		if (st.isDirectory()) {
+			gitDir = dotGit;
+		} else if (st.isFile()) {
+			const content = readFileSync(dotGit, "utf8");
+			const match = /^gitdir:\s*(.+)$/im.exec(content);
+			const raw = match?.[1]?.trim();
+			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(wtPath, raw);
+		}
+	} catch {
+		return undefined;
+	}
+	if (!gitDir) return undefined;
+	if (existsSync(join(gitDir, "MERGE_HEAD"))) return "MERGE_HEAD";
+	if (existsSync(join(gitDir, "rebase-merge"))) return "rebase-merge";
+	if (existsSync(join(gitDir, "rebase-apply"))) {
+		return existsSync(join(gitDir, "rebase-apply", "applying")) && !existsSync(join(gitDir, "rebase-apply", "rebasing"))
+			? "git-am"
+			: "rebase-apply";
+	}
+	if (existsSync(join(gitDir, "CHERRY_PICK_HEAD"))) return "CHERRY_PICK_HEAD";
+	if (existsSync(join(gitDir, "REVERT_HEAD"))) return "REVERT_HEAD";
+	if (existsSync(join(gitDir, "sequencer", "todo"))) return "sequencer";
+	return undefined;
+}
+
+function resolveDiskTaskWorktreeConflict(
+	stewardRoot: string,
+	taskId: string,
+	memberSessionFile?: string,
+): string | undefined {
+	const safeSlug = taskId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+	const indexFile = safeSlug ? join(stewardRoot, "worktree-index", `${safeSlug}.json`) : "";
+	if (indexFile && existsSync(indexFile)) {
+		try {
+			const rec = JSON.parse(readFileSync(indexFile, "utf8")) as { path?: unknown; kind?: unknown };
+			if (rec.kind === "department") return undefined;
+			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
+				return fastDiskGitConflictMarker(rec.path);
+			}
+		} catch {
+			// Best-effort conflict inspection must never block get_task.
+		}
+	}
+	if (memberSessionFile) {
+		const candidate = join(dirname(resolve(stewardRoot, memberSessionFile)), "worktrees", taskId);
+		if (existsSync(candidate)) return fastDiskGitConflictMarker(candidate);
+	}
+	return undefined;
+}
+
+function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
+	if (delegated.length === 0) return "[READY]\n(no tasks awaiting acceptance or blocked)";
+	let members: Record<string, { role?: string; sessionFile?: string }> = {};
+	try {
+		const teamPath = join(stewardRoot, "team.json");
+		if (existsSync(teamPath)) {
+			const parsed = JSON.parse(readFileSync(teamPath, "utf8")) as {
+				members?: Record<string, { role?: string; sessionFile?: string }>;
+			};
+			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
+		}
+	} catch {
+		// Best-effort metadata lookup.
+	}
+
+	const statusCache = new Map<string, { state?: string; taskId?: string; note?: string } | undefined>();
+	const statusOf = (name: string): { state?: string; taskId?: string; note?: string } | undefined => {
+		if (statusCache.has(name)) return statusCache.get(name);
+		let status: { state?: string; taskId?: string; note?: string } | undefined;
+		const sessionRel = members[name]?.sessionFile;
+		if (typeof sessionRel === "string" && sessionRel.trim()) {
+			const file = join(dirname(resolve(stewardRoot, sessionRel)), "status.json");
+			if (existsSync(file)) {
+				try {
+					const parsed = JSON.parse(readFileSync(file, "utf8")) as { state?: unknown; taskId?: unknown; note?: unknown };
+					status = {
+						...(typeof parsed.state === "string" ? { state: parsed.state } : {}),
+						...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
+						...(typeof parsed.note === "string" ? { note: parsed.note } : {}),
+					};
+				} catch {
+					// Best-effort status read.
+				}
+			}
+		}
+		statusCache.set(name, status);
+		return status;
+	};
+
+	const blocked: Array<{ line: string; priority: number; createdAt: number }> = [];
+	const accept: Array<{ line: string; createdAt: number }> = [];
+
+	for (const rec of delegated) {
+		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		const target = typeof rec.target === "string" ? rec.target.trim() : "";
+		if (!taskId || !target) continue;
+		const state = rec.state ?? "active";
+		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
+		const label =
+			cleanDiskReadyLine(rec.title, 28) ??
+			cleanDiskReadyLine(extractTaskGoal(String(rec.text ?? "")) || rec.text, 28);
+		const memberInfo = members[target];
+		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberInfo?.sessionFile);
+		const isFailedPending =
+			state === "pending_review" &&
+			(rec.metricStatus === "failed" ||
+				(rec.reportedDone !== true &&
+					typeof rec.lastReportText === "string" &&
+					/^Failed:/i.test(rec.lastReportText.trim())));
+		const liveStatus = statusOf(target);
+		const stalledNote =
+			(liveStatus?.state === "stuck" || liveStatus?.state === "dead") &&
+			(!liveStatus.taskId || liveStatus.taskId === taskId)
+				? liveStatus.note?.trim() || (liveStatus.state === "dead" ? "process exited" : "no progress")
+				: undefined;
+
+		let blockReason: string | undefined;
+		let priority = 99;
+		if (conflict) {
+			blockReason = `git conflict (${conflict})`;
+			priority = 0;
+		} else if (isFailedPending) {
+			blockReason = compactDiskReadySnippet(rec.lastReportText, 60) ?? "turn failed";
+			priority = 1;
+		} else if ((state === "active" || state === "queued") && typeof rec.lastBlockerText === "string" && rec.lastBlockerText.trim()) {
+			const note = cleanDiskReadyLine(rec.lastBlockerText, 60);
+			if (note) {
+				blockReason = `blocker: ${note}`;
+				priority = 2;
+			}
+		} else if ((state === "active" || state === "queued") && rec.reportedDone !== true && stalledNote) {
+			const note = cleanDiskReadyLine(stalledNote, 60);
+			if (note) {
+				blockReason = `stalled: ${note}`;
+				priority = 3;
+			}
+		}
+
+		if (blockReason) {
+			const cols = [taskId, target, ...(label ? [label] : []), blockReason];
+			blocked.push({ line: `  ${cols.join("  ")}`, priority, createdAt });
+			continue;
+		}
+
+		if (state === "pending_review") {
+			const versionTag =
+				typeof rec.deliverableVersion === "number" && rec.deliverableVersion >= 1
+					? `v${Math.floor(rec.deliverableVersion)}`
+					: typeof rec.reworkCount === "number" && rec.reworkCount >= 1
+						? `r${Math.floor(rec.reworkCount)}`
+						: undefined;
+			let modeTag: string;
+			if (
+				rec.deliverableDiffStat &&
+				typeof rec.deliverableDiffStat.files === "number" &&
+				typeof rec.deliverableDiffStat.added === "number" &&
+				typeof rec.deliverableDiffStat.deleted === "number"
+			) {
+				const { files, added, deleted, binary } = rec.deliverableDiffStat;
+				const binCount = typeof binary === "number" && binary > 0 ? Math.floor(binary) : 0;
+				if (files === 0 && added === 0 && deleted === 0 && !binCount) modeTag = "wt:clean";
+				else if (added === 0 && deleted === 0 && binCount) modeTag = `wt:${binCount}bin`;
+				else modeTag = `wt:+${added}/-${deleted}${binCount ? `(${binCount}bin)` : ""}`;
+			} else if (rec.worktreeBranch) {
+				modeTag = "[wt]";
+			} else if (memberInfo?.role === "reviewer") {
+				modeTag = "[review]";
+			} else {
+				modeTag = "[no-wt]";
+			}
+			const evidence =
+				cleanDiskReadyLine(rec.deliverableVerifySummary, 52) ?? compactDiskReadySnippet(rec.lastReportText, 52);
+			const cols = [
+				taskId,
+				target,
+				...(label ? [label] : []),
+				...(versionTag ? [versionTag] : []),
+				modeTag,
+				...(evidence ? [evidence] : []),
+			];
+			accept.push({ line: `  ${cols.join("  ")}`, createdAt });
+		}
+	}
+
+	if (blocked.length === 0 && accept.length === 0) {
+		return "[READY]\n(no tasks awaiting acceptance or blocked)";
+	}
+	blocked.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+	accept.sort((a, b) => a.createdAt - b.createdAt);
+	const lines: string[] = ["[READY]"];
+	if (blocked.length > 0) {
+		lines.push(`BLOCKED (${blocked.length})`);
+		for (const row of blocked) lines.push(row.line);
+	}
+	if (accept.length > 0) {
+		lines.push(`ACCEPT (${accept.length})`);
+		for (const row of accept) lines.push(row.line);
+	}
+	return lines.join("\n");
+}
+
+export function readMemberTasksFromDisk(
+	stewardRoot: string,
+	memberName: string,
+	role: string,
+	taskId?: string,
+	generation?: number,
+	section?: "all" | "ready",
+): string {
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {
 		// Same judgment and same reason text as the foreground `TaskLedgerCorruptError`: bad JSON / unknown version / non-array tasks /
@@ -526,6 +771,10 @@ export function readMemberTasksFromDisk(stewardRoot: string, memberName: string,
 		}
 
 		return withDiagnostics(`${MEMBER_TASK_NOT_FOUND_PREFIX}${taskId}`);
+	}
+
+	if (section === "ready") {
+		return withDiagnostics(formatDiskReadyQueue(stewardRoot, delegated));
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {

@@ -1716,7 +1716,7 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId) => readMemberTasksFromDisk(stewardRoot, name, role, taskId, generation),
+		(taskId, section) => readMemberTasksFromDisk(stewardRoot, name, role, taskId, generation, section),
 		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),

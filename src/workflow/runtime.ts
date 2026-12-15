@@ -594,6 +594,7 @@ export class StewardRuntime {
 			markTalkDeliveryInFlight: (target, active) => rt.markTalkDeliveryInFlight(target, active),
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
 			replyToManager: (actor, text) => rt.delivery.replyToManager(actor, text),
+			formatReadyQueue: (owner) => rt.delivery.formatReadyQueue(owner),
 		};
 	}
 
@@ -2688,6 +2689,10 @@ export class StewardRuntime {
 		return this.delivery.formatCapacityFooter(owner);
 	}
 
+	formatReadyQueue(owner = "boss"): string | undefined {
+		return this.delivery.formatReadyQueue(owner);
+	}
+
 	deliverReceipt(
 		route: string,
 		text: string,
@@ -3094,7 +3099,7 @@ export class StewardRuntime {
 		return this.tasks.assignedTasksOf(name);
 	}
 
-	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" } = {}): string {
+	getTaskText(options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" } = {}): string {
 		return this.tasks.getTaskText(options);
 	}
 

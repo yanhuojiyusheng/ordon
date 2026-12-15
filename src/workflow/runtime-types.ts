@@ -522,4 +522,6 @@ export interface RuntimeHost {
 	checkWaitStalls(justWoken?: ReadonlySet<string>): void;
 	/** /** Deliver a single system receipt into a department manager's session (for asynchronous approval decisions, or the legacy one-way event path). */
 	replyToManager(actor: MemberIdentity, text: string): Promise<void>;
+	/** Render the standalone uncapped `[READY]` actionable queue + `[Capacity]` for `get_task({ section: "ready" })` (`undefined` if ledger unreadable). */
+	formatReadyQueue(owner?: string): string | undefined;
 }
