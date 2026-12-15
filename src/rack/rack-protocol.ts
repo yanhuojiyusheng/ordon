@@ -45,6 +45,29 @@ export function memberLanguageOf(stewardRoot: string): StewardLanguage {
 }
 
 /**
+ * Member-side wait fallback timeout (ms): reads the same three-layer config hierarchy as `memberLanguageOf`
+ * (team → project → user-global) so changes made in `/steward settings` take effect immediately on the next `wait()` call
+ * without restarting running rack sessions. Unreadable or invalid values fall back to 60 minutes (`3_600_000` ms).
+ */
+export function memberWaitTimeoutMsOf(stewardRoot: string): number {
+	const projectConfig =
+		basename(dirname(stewardRoot)) === "teams" ? join(stewardRoot, "..", "..", "config.json") : undefined;
+	const candidates = [join(stewardRoot, "config.json"), projectConfig, globalConfigCandidate()];
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		try {
+			const raw = JSON.parse(readFileSync(candidate, "utf8")) as { waitTimeoutMs?: unknown };
+			if (typeof raw.waitTimeoutMs === "number" && Number.isFinite(raw.waitTimeoutMs) && raw.waitTimeoutMs >= 1_000) {
+				return Math.min(Math.floor(raw.waitTimeoutMs), 2_147_483_647);
+			}
+		} catch {
+			// File missing or not valid JSON: continue to the next layer and finally fall back to the default.
+		}
+	}
+	return 60 * 60_000;
+}
+
+/**
  * Global config path (same as `globalConfigPath`, but without value-importing `paths.ts`: the rack subprocess's strip-types chain must not pull in SQLite locks or other heavy dependencies).
  */
 function globalConfigCandidate(): string | undefined {
@@ -100,6 +123,8 @@ export function checkMemberWait(input: {
 	awaitingReply: boolean;
 	requestedTasks?: readonly string[];
 	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
+	explicitSeconds?: boolean;
+	hasOwnActiveTask?: boolean;
 }): { allowed: true } | { allowed: false; reason: string } {
 	const isManager = input.role === "manager";
 	const outgoingActive = isManager
@@ -124,6 +149,11 @@ export function checkMemberWait(input: {
 		return { allowed: true };
 	}
 	if ((isManager && outgoingActive.length > 0) || input.awaitingReply) {
+		return { allowed: true };
+	}
+	// An explicit `wait({ seconds })` timed wait (replacing shell `sleep`) is permitted while the member holds an active,
+	// undelivered task, but remains hard-blocked after `deliver` or while idle so worktree locks are never held unnecessarily.
+	if (input.explicitSeconds && input.hasOwnActiveTask) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {
@@ -280,7 +310,7 @@ export type RackEvent =
 	| { kind: "tool_end"; tool: string; isError: boolean; generation?: number }
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
-	| { kind: "waiting"; generation?: number }
+	| { kind: "waiting"; timed?: boolean; generation?: number }
 	/** The member (manager) opened a mode="all" gather-wait barrier; the foreground buffers ordinary completion receipts accordingly. */
 	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
 	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */

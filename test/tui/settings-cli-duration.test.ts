@@ -1,11 +1,20 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
-import type { ConfigPatch, ConfigScope } from "../../src/project/config.ts";
+import { loadConfig, patchConfigFile, type ConfigPatch, type ConfigScope } from "../../src/project/config.ts";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { memberWaitTimeoutMsOf } from "../../src/rack/rack-protocol.ts";
 import { DEFAULT_CONFIG, type StewardConfig } from "../../src/team/types.ts";
+import { createWaitTool, type WaitRequest } from "../../src/tools/wait.ts";
 import {
+	formatSettingsSummary,
 	parseSettingCliAssignment,
 	StewardSettingsComponent,
 	type StewardSettingsBridge,
 } from "../../src/tui/settings.ts";
+import { resolveWaitSeconds } from "../../src/workflow/wait-barrier.ts";
 
 /** Read only the duration field from the patch value (there is no patch when `ok:false`). */
 function durationPatch(key: string, value: string): number | undefined {
@@ -127,6 +136,7 @@ function createPanelHarness(initial: Partial<StewardConfig>) {
 				...cfg,
 				...(patch.taskTimeoutMs !== undefined ? { taskTimeoutMs: patch.taskTimeoutMs } : {}),
 				...(patch.maxTaskDurationMs !== undefined ? { maxTaskDurationMs: patch.maxTaskDurationMs } : {}),
+				...(patch.waitTimeoutMs !== undefined ? { waitTimeoutMs: patch.waitTimeoutMs } : {}),
 				...(patch.stallTimeoutMs !== undefined ? { stallTimeoutMs: patch.stallTimeoutMs } : {}),
 				...(patch.cloneInlineTokenLimit !== undefined ? { cloneInlineTokenLimit: patch.cloneInlineTokenLimit } : {}),
 				...(patch.growthApprovalThreshold !== undefined ? { growthApprovalThreshold: patch.growthApprovalThreshold } : {}),
@@ -248,4 +258,96 @@ it("settings/tui-numeric: maxTaskDurationMs, stallTimeoutMs, and non-exact maxTo
 	h.panel.handleInput("\r");
 	expect(h.getConfig().memberCompaction.maxTokens, "unchanged Enter must not silently round 12_500 to 13_000").toBe(12_500);
 	expect(h.patches.length).toBe(patchesBeforeTokens);
+});
+
+it("settings/waitTimeoutMs: supports CLI/TUI editing, config layering, member rack hot-read, and wait tool execution", async () => {
+	// 1) CLI duration parser accepts m/h/s/ms and rejects < 1s or invalid input.
+	for (const bad of ["0", "off", "none", "500ms", "999", "-5", "15min", "abc"]) {
+		expect(parseSettingCliAssignment("waitTimeoutMs", bad).ok, `waitTimeoutMs=${bad} must be rejected`).toBe(false);
+	}
+	expect(durationPatch("waitTimeoutMs", "15m")).toBe(900_000);
+	expect(durationPatch("waitTimeoutMs", "1h")).toBe(3_600_000);
+	expect(durationPatch("waitTimeoutMs", "1.5h")).toBe(5_400_000);
+	expect(durationPatch("waitTimeoutMs", "45s")).toBe(45_000);
+	expect(durationPatch("waitTimeoutMs", "2000")).toBe(2_000);
+
+	// 2) Summary output includes waitTimeoutMs.
+	const summary = formatSettingsSummary({ ...DEFAULT_CONFIG, waitTimeoutMs: 20 * 60_000 }, "config.json");
+	expect(summary).toContain("waitTimeoutMs");
+	expect(summary).toContain("20m");
+
+	// 3) TUI panel preserves sub-minute values, steps cleanly without hitting 0, and accepts `h`/`m`/`s` edits.
+	const h = createPanelHarness({ waitTimeoutMs: 30_000 });
+	h.selectByLabel("Wait Fallback Timeout (m)");
+	h.panel.handleInput("\r");
+	h.panel.handleInput("\r");
+	expect(h.getConfig().waitTimeoutMs, "unchanged Enter must keep 30s").toBe(30_000);
+	expect(h.patches.length).toBe(0);
+	h.panel.handleInput("\x1b[D");
+	expect(h.getConfig().waitTimeoutMs, "Left from 30s steps to 15s, never 0").toBe(15_000);
+	// Reject 0 / 500ms in editor, accept 2h and bare integer minutes.
+	h.panel.handleInput("\r");
+	h.panel.handleInput("\x15");
+	h.panel.handleInput("0");
+	h.panel.handleInput("\r");
+	expect(h.getConfig().waitTimeoutMs, "0 must be rejected for waitTimeoutMs").toBe(15_000);
+	h.panel.handleInput("\x15");
+	for (const ch of "2h") h.panel.handleInput(ch);
+	h.panel.handleInput("\r");
+	expect(h.getConfig().waitTimeoutMs).toBe(7_200_000);
+
+	// 4) Three-layer config load + patchConfigFile + memberWaitTimeoutMsOf hot-read.
+	const dir = mkdtempSync(join(tmpdir(), "steward-wait-timeout-cfg-"));
+	const prevGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	const prevEnvWait = process.env.PI_STEWARD_WAIT_SECONDS;
+	try {
+		const globalCfg = join(dir, "global-config.json");
+		writeFileSync(globalCfg, JSON.stringify({ waitTimeoutMs: 45 * 60_000 }), "utf8");
+		process.env.PI_STEWARD_GLOBAL_CONFIG = globalCfg;
+		delete process.env.PI_STEWARD_WAIT_SECONDS;
+
+		const teamPaths = stewardPaths(dir, "alpha");
+		mkdirSync(teamPaths.root, { recursive: true });
+		expect(loadConfig(teamPaths).waitTimeoutMs).toBe(45 * 60_000);
+		expect(memberWaitTimeoutMsOf(teamPaths.root)).toBe(45 * 60_000);
+
+		patchConfigFile(teamPaths.projectConfig, { waitTimeoutMs: 25 * 60_000 });
+		expect(loadConfig(teamPaths).waitTimeoutMs).toBe(25 * 60_000);
+		expect(memberWaitTimeoutMsOf(teamPaths.root)).toBe(25 * 60_000);
+
+		patchConfigFile(teamPaths.config, { waitTimeoutMs: 10 * 60_000 });
+		expect(loadConfig(teamPaths).waitTimeoutMs).toBe(10 * 60_000);
+		expect(memberWaitTimeoutMsOf(teamPaths.root)).toBe(10 * 60_000);
+
+		// 5) createWaitTool passes configured waitTimeoutMs to startWait and reflects it in the receipt; env override still wins for tests.
+		let seen: WaitRequest | undefined;
+		let dynamicWaitMs = 10 * 60_000;
+		const tool = createWaitTool(
+			"boss",
+			(req) => {
+				seen = req;
+				return undefined;
+			},
+			() => dynamicWaitMs,
+		);
+		const res1 = await tool.execute("w1", {}, undefined, undefined, {} as ExtensionToolContext);
+		expect(seen?.seconds).toBe(600);
+		const text1 = res1.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+		expect(text1).toContain("10m fallback wake");
+
+		dynamicWaitMs = 90_000;
+		const res2 = await tool.execute("w2", { mode: "all" }, undefined, undefined, {} as ExtensionToolContext);
+		expect(seen?.seconds).toBe(90);
+		const text2 = res2.content.map((c) => (c.type === "text" ? c.text : "")).join("\n");
+		expect(text2).toContain("90s fallback");
+
+		process.env.PI_STEWARD_WAIT_SECONDS = "7";
+		expect(resolveWaitSeconds(dynamicWaitMs)).toBe(7);
+	} finally {
+		if (prevGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobal;
+		if (prevEnvWait === undefined) delete process.env.PI_STEWARD_WAIT_SECONDS;
+		else process.env.PI_STEWARD_WAIT_SECONDS = prevEnvWait;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -1052,7 +1052,7 @@ export class DeliveryController {
 	 * Forbids wait when nothing is pending, avoiding an empty timer and useless wake-up loops.
 	 */
 	checkBossWait(
-		request: Pick<WaitRequest, "tasks" | "mode">,
+		request: Pick<WaitRequest, "tasks" | "mode" | "explicitSeconds">,
 		awaitingReply = false,
 	): { allowed: true } | { allowed: false; reason: string } {
 		if (this.host.isPaused) {
@@ -1080,6 +1080,9 @@ export class DeliveryController {
 		if (this.host.pending.size > 0 || awaitingReply) return { allowed: true };
 		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 		if (hasActiveMember) return { allowed: true };
+		if (request.explicitSeconds && request.mode !== "all") {
+			return { allowed: true };
+		}
 
 		this.host.reloadAssignedTasks();
 		const pendingReview = [...this.host.assignedTasks.values()]

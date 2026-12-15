@@ -19,7 +19,12 @@ import { liveSessionId } from "./session-id.js";
 import { appendCrashLog, clearCrashLog, formatErrorDetail, readCrashLogTail } from "../project/crash-log.js";
 import { loadConfig } from "../project/config.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
-import { containsWorktreeNodeModulesSymlinkCommand, WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON } from "../rack/worktree-guard.js";
+import {
+	containsWorktreeNodeModulesSymlinkCommand,
+	isPureSleepCommand,
+	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
+	WORKTREE_PURE_SLEEP_BLOCK_REASON,
+} from "../rack/worktree-guard.js";
 import { BOSS_CUSTOM_TEMPLATE, buildBossPrompt, buildTaskStaffingPrompt } from "../prompts/boss.js";
 import { describeRequest, loadApproval, type HireRequest } from "../team/approval.js";
 import { writeTextAtomicIfAbsent } from "../team/team.js";
@@ -255,6 +260,9 @@ export function bossBashGuard(record: ToolCallRecord): { block: true; reason: st
 	if (!command.trim()) return undefined;
 	if (containsWorktreeNodeModulesSymlinkCommand(command)) {
 		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
+	}
+	if (isPureSleepCommand(command)) {
+		return { block: true, reason: WORKTREE_PURE_SLEEP_BLOCK_REASON };
 	}
 	return undefined;
 }
@@ -889,7 +897,7 @@ export default function (pi: ExtensionAPI) {
 		activeTeamName = resolveTeamName(cwd);
 		return activeTeamName;
 	};
-	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
+	let bossWait: { deadline: number; barrier?: boolean; timed?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
 	/** Whether the boss opened a talk this round that has not been retracted (allowing wait right after in the same turn, avoiding the race where the member has not reported agent_start yet). */
 	let bossAwaitingReply = false;
 	/** The user just dispatched a task via `/steward <task>` or `/steward start <task>`; inject the formation guidance once at the next `before_agent_start`. */
@@ -1692,14 +1700,21 @@ export default function (pi: ExtensionAPI) {
 			if (request.mode === "all") {
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
-				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
+				bossWait = {
+					deadline: performance.now() + request.seconds * 1000,
+					barrier: Boolean(outcome?.armed),
+					...(request.explicitSeconds ? { timed: true } : {}),
+				};
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
 				// it is switched to "waiting" uniformly by agent_settled below once the turn has really settled.
 				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
-			bossWait = { deadline: performance.now() + request.seconds * 1000 };
+			bossWait = {
+				deadline: performance.now() + request.seconds * 1000,
+				...(request.explicitSeconds ? { timed: true } : {}),
+			};
 			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 			return undefined;
 		},
@@ -1976,7 +1991,7 @@ export default function (pi: ExtensionAPI) {
 			// flushFollowUps already triggered deliverToBoss → markBossWaking() which keeps bossState="running" until the new turn starts.
 			return;
 		}
-		runtime?.setBossState(bossWait ? "waiting" : "idle");
+		runtime?.setBossState(bossWait ? "waiting" : "idle", bossWait?.timed ? { timed: true } : undefined);
 		const wait = bossWait;
 		if (!wait || wait.timer) return;
 		wait.timer = setTimeout(() => {

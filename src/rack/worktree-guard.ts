@@ -68,6 +68,10 @@ export const WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON =
 	"all worktrees must be created inside your own member folder and managed through the `worktree` tool (`worktree({ action: \"create\" | \"drop\" | \"list\" | \"show\" })`). " +
 	"Read-only `git worktree list` remains allowed.";
 
+export const WORKTREE_PURE_SLEEP_BLOCK_REASON =
+	"Do not run standalone `sleep` commands in shell: they block your turn and cannot wake early on incoming messages or task receipts. " +
+	"Use the async `wait` tool instead — call `wait()` when waiting for teammates/tasks, or `wait({ seconds })` (e.g. `wait({ seconds: 30 })`) for a short timed wait.";
+
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
@@ -2431,6 +2435,64 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 	return /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/.test(rel);
 }
 
+const PURE_SLEEP_HEADS = new Set(["sleep", "sleep.exe", "start-sleep"]);
+const PURE_SLEEP_NOOP_HEADS = new Set(["true", ":"]);
+
+/**
+ * Whether a shell command consists exclusively of standalone `sleep` / `Start-Sleep` / Windows `timeout /t` calls
+ * (plus optional comments or trivial no-ops `true` / `:`), with no real work before or after.
+ *
+ * Compound commands that actually do work (e.g. `node server.js & sleep 2 && curl ...`, `for ...; do curl ...; sleep 1; done`,
+ * `sleep 1 && git status`, or `rg "sleep 30"`) return `false` and remain allowed.
+ */
+export function isPureSleepCommand(command: string, depth = 0): boolean {
+	if (!command || !command.trim() || depth > 4) return false;
+	const { segments, substitutions } = splitShellSegments(command);
+	if (substitutions.length > 0) return false;
+	let sawSleep = false;
+	for (const segment of segments) {
+		for (const rawWords of tokenizeSegment(segment)) {
+			const words = splitRedirectGlue(rawWords);
+			const tokens = words.map((word) => word.text);
+			if (tokens.length === 0) continue;
+			// Windows `timeout /t 30` (checked before `unwrapCommandTokens`, which treats POSIX `timeout <dur> <cmd>` as a launcher).
+			const firstNonAssign = tokens.findIndex((tok) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+			if (
+				firstNonAssign >= 0 &&
+				commandBasename(tokens[firstNonAssign]!) === "timeout" &&
+				tokens.slice(firstNonAssign + 1).some((arg) => /^\/t$/i.test(arg))
+			) {
+				sawSleep = true;
+				continue;
+			}
+			const unwrapped = unwrapCommandTokens(tokens);
+			if (!unwrapped) return false;
+			const cmd = unwrapped.cmd.toLowerCase();
+			if (PURE_SLEEP_HEADS.has(cmd)) {
+				sawSleep = true;
+				continue;
+			}
+			if (PURE_SLEEP_NOOP_HEADS.has(cmd)) continue;
+			if (SHELL_BINARIES.has(cmd) && depth < 4) {
+				let inner: string | undefined;
+				for (let i = 0; i < unwrapped.rest.length - 1; i += 1) {
+					const flag = unwrapped.rest[i]!;
+					if (flag === "-c" || flag === "-lc" || flag === "-Command" || flag === "-command" || /^-[a-z]*c$/i.test(flag)) {
+						inner = unwrapped.rest[i + 1];
+						break;
+					}
+				}
+				if (inner && isPureSleepCommand(inner, depth + 1)) {
+					sawSleep = true;
+					continue;
+				}
+			}
+			return false;
+		}
+	}
+	return sawSleep;
+}
+
 /**
  * Check whether a shell command invokes a mutating `git worktree` subcommand (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`)
  * against the current project repository (even in non-isolated single-writer sessions), so members always create and drop
@@ -2588,6 +2650,9 @@ export function checkWorktreeToolCall(
 	if (!command?.trim()) return undefined;
 	if (options.deliveredFrozen && !isReadOnlyCommand(command)) {
 		return { block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON };
+	}
+	if (isPureSleepCommand(command)) {
+		return { block: true, reason: WORKTREE_PURE_SLEEP_BLOCK_REASON };
 	}
 	if (options.isolated !== false && containsWorktreeNodeModulesSymlinkCommand(command)) {
 		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };

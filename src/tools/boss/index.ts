@@ -25,7 +25,16 @@ export function registerBossTools(
 	startWait: (request: WaitRequest, ctx?: ExtensionContext) => WaitStartOutcome | undefined | void,
 	onPause?: () => void,
 ): void {
-	pi.registerTool(createWaitTool("boss", startWait));
+	pi.registerTool(
+		createWaitTool("boss", startWait, (ctx) => {
+			if (!ctx) return undefined;
+			try {
+				return getRuntime(ctx).config.waitTimeoutMs;
+			} catch {
+				return undefined;
+			}
+		}),
+	);
 	pi.registerTool(createPauseTool(getRuntime, onPause));
 	pi.registerTool(createResumeTool(getRuntime));
 	pi.registerTool(createHireTool(getRuntime));

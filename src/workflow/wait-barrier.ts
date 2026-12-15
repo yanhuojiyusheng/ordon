@@ -6,19 +6,65 @@
  * then merges them into one batch receipt and wakes the caller, instead of waking the whole model turn once per completion.
  */
 
-/* Built-in fallback wake-up window: 1 hour (3600 seconds). */
+/* Built-in default fallback wake-up window: 60 minutes (3600 seconds), configurable via `waitTimeoutMs`. */
 export const DEFAULT_WAIT_SECONDS = 60 * 60;
+/** Default wait fallback timeout in milliseconds (`60 * 60_000` = 60m). */
+export const DEFAULT_WAIT_TIMEOUT_MS = DEFAULT_WAIT_SECONDS * 1_000;
+/** Minimum configurable wait fallback timeout in milliseconds (1 second). */
+export const MIN_WAIT_TIMEOUT_MS = 1_000;
+/** Maximum 32-bit `setTimeout`-safe duration in milliseconds. */
+const MAX_WAIT_TIMEOUT_MS = 2_147_483_647;
 
-/* Returns the effective fallback wait in seconds (1 hour in production; tests may shorten it via `PI_STEWARD_WAIT_SECONDS`). */
-export function resolveWaitSeconds(): number {
+/** Minimum explicit `wait({ seconds })` duration (5 seconds) to prevent tight polling loops while replacing shell `sleep`. */
+export const MIN_EXPLICIT_WAIT_SECONDS = 5;
+
+/**
+ * Returns the effective fallback wait in seconds:
+ * 1. `PI_STEWARD_WAIT_SECONDS` environment override when set (used by tests);
+ * 2. `configuredMs` from `StewardConfig.waitTimeoutMs` (when finite and >= 1000 ms);
+ * 3. `DEFAULT_WAIT_SECONDS` (3600s = 60m).
+ */
+export function resolveWaitSeconds(configuredMs?: number): number {
 	const override = Number(process.env.PI_STEWARD_WAIT_SECONDS);
-	return Number.isFinite(override) && override > 0 ? override : DEFAULT_WAIT_SECONDS;
+	if (Number.isFinite(override) && override > 0) return override;
+	if (typeof configuredMs === "number" && Number.isFinite(configuredMs) && configuredMs >= MIN_WAIT_TIMEOUT_MS) {
+		return Math.min(configuredMs, MAX_WAIT_TIMEOUT_MS) / 1_000;
+	}
+	return DEFAULT_WAIT_SECONDS;
+}
+
+/** Validate an explicit model-supplied `wait({ seconds })` value against `[minSeconds, configuredMaxSeconds]`. */
+export function validateExplicitWaitSeconds(
+	rawSeconds: number,
+	configuredMs?: number,
+): { ok: true; seconds: number } | { ok: false; reason: string } {
+	const maxSeconds =
+		typeof configuredMs === "number" && Number.isFinite(configuredMs) && configuredMs >= MIN_WAIT_TIMEOUT_MS
+			? Math.min(configuredMs, MAX_WAIT_TIMEOUT_MS) / 1_000
+			: DEFAULT_WAIT_SECONDS;
+	const minSeconds = Math.min(MIN_EXPLICIT_WAIT_SECONDS, maxSeconds);
+	if (typeof rawSeconds !== "number" || !Number.isFinite(rawSeconds) || rawSeconds < minSeconds || rawSeconds > maxSeconds) {
+		return {
+			ok: false,
+			reason: `Invalid wait seconds (${String(rawSeconds)}): must be between ${minSeconds}s and ${formatWaitFallbackWindow(maxSeconds)} (${Math.round(maxSeconds)}s). Omit seconds for routine teammate waits.`,
+		};
+	}
+	return { ok: true, seconds: rawSeconds };
+}
+
+/** Human-readable label for a wait fallback duration in seconds (e.g. `60m`, `15m`, `90s`, `30s`). */
+export function formatWaitFallbackWindow(seconds: number): string {
+	const rounded = Math.max(1, Math.round(seconds));
+	if (rounded % 60 === 0) return `${rounded / 60}m`;
+	return `${rounded}s`;
 }
 
 export type WaitMode = "any" | "all";
 
 export interface WaitRequest {
 	seconds: number;
+	/** True when the caller explicitly supplied `seconds` for a timed wait (rather than using the default fallback). */
+	explicitSeconds?: boolean;
 	tasks?: string[];
 	mode?: WaitMode;
 }

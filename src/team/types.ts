@@ -294,6 +294,10 @@ export interface StewardConfig {
 	 */
 	maxTaskDurationMs: number;
 	/**
+	 * Fallback wake-up timeout for `wait()` calls by boss and members when no receipt or message arrives (ms, 60 minutes by default; minimum 1000ms).
+	 */
+	waitTimeoutMs: number;
+	/**
 	 * How member receipts get back to the boss session.
 	 *
 	 * - `auto` (default) — graded delivery: normal completion uses `queue` (delivered after this turn ends, not interrupting thinking),
@@ -363,6 +367,7 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	stallTimeoutMs: 120_000,
 	taskTimeoutMs: 15 * 60_000,
 	maxTaskDurationMs: 0,
+	waitTimeoutMs: 60 * 60_000,
 	bossDelivery: "auto",
 	codemode: true,
 	readonlySandbox: true,

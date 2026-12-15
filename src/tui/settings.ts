@@ -216,6 +216,8 @@ function parseDurationLabel(label: string): number {
 	if (trimmed === "关闭" || trimmed === "不限" || trimmed === "unlimited" || trimmed === "off" || trimmed === "none" || trimmed === "0") {
 		return 0;
 	}
+	const hMatch = /^(\d+(?:\.\d+)?)h$/.exec(trimmed);
+	if (hMatch) return Math.round(Number(hMatch[1]) * 3_600_000);
 	const mMatch = /^(\d+(?:\.\d+)?)m$/.exec(trimmed);
 	if (mMatch) return Math.round(Number(mMatch[1]) * 60_000);
 	const sMatch = /^(\d+(?:\.\d+)?)s$/.exec(trimmed);
@@ -545,6 +547,30 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 			toPatchMs: (ms) => ({ maxTaskDurationMs: ms }),
 		},
 	},
+	{
+		id: "waitTimeoutMs",
+		title: { en: "Wait Fallback Timeout (m)", zh: "Wait 兜底唤醒超时 (m)" },
+		description: {
+			en: "Fallback wake-up timeout (minutes) for wait() when no receipt or message arrives (default 60m)",
+			zh: "调用 wait() 且期间无新消息或回执时的兜底唤醒时间（分钟，默认 60m）",
+		},
+		min: 1,
+		max: 1_440,
+		step: 5,
+		unitName: { en: "minutes", zh: "分钟" },
+		getDisplayInt: (cfg) => Math.max(1, Math.round(cfg.waitTimeoutMs / 60_000)),
+		formatDisplay: (cfg) => formatDurationMs(cfg.waitTimeoutMs, "60m"),
+		toPatch: (n) => ({ waitTimeoutMs: n * 60_000 }),
+		duration: {
+			unitMs: 60_000,
+			minMs: 1_000,
+			maxMs: 1_440 * 60_000,
+			stepMs: 5 * 60_000,
+			allowZeroOff: false,
+			getMs: (cfg) => cfg.waitTimeoutMs,
+			toPatchMs: (ms) => ({ waitTimeoutMs: ms }),
+		},
+	},
 ];
 
 const NUMERIC_SPEC_BY_ID = new Map<string, NumericSettingSpec>(NUMERIC_SPECS.map((s) => [s.id, s] as const));
@@ -607,7 +633,7 @@ function parseDurationEditorMs(raw: string, meta: DurationSettingMeta): number {
 		const num = Number.parseInt(raw, 10);
 		return num * meta.unitMs;
 	}
-	if (/^\d+(?:\.\d+)?(?:ms|s|m)$/i.test(raw)) {
+	if (/^\d+(?:\.\d+)?(?:ms|s|m|h)$/i.test(raw)) {
 		return parseDurationLabel(raw);
 	}
 	return Number.NaN;
@@ -748,15 +774,16 @@ class NumericInputSubmenu extends Container {
 			}
 			const valid = (meta.allowZeroOff && ms === 0) || (ms >= meta.minMs && ms <= meta.maxMs);
 			if (!valid) {
+				const minLabel = formatDurationMs(meta.minMs, "1ms");
 				const maxLabel = formatDurationMs(meta.maxMs, `${this.spec.max}`);
 				const msg = meta.allowZeroOff
 					? pickLang(this.lang, {
-						en: `  Out of range: must be 0 or 1ms–${maxLabel}`,
-						zh: `  数值超出范围：须为 0 或 1ms～${maxLabel}`,
+						en: `  Out of range: must be 0 or ${minLabel}–${maxLabel}`,
+						zh: `  数值超出范围：须为 0 或 ${minLabel}～${maxLabel}`,
 					})
 					: pickLang(this.lang, {
-						en: `  Out of range: must be between 1ms and ${maxLabel}`,
-						zh: `  数值超出范围：须在 1ms～${maxLabel} 之间`,
+						en: `  Out of range: must be between ${minLabel} and ${maxLabel}`,
+						zh: `  数值超出范围：须在 ${minLabel}～${maxLabel} 之间`,
 					});
 				this.errorText.setText(paint(this.theme, "error", msg));
 				return;
@@ -813,7 +840,7 @@ class NumericInputSubmenu extends Container {
 		let payload = data;
 		if (payload.startsWith(BRACKETED_PASTE_START)) payload = payload.slice(BRACKETED_PASTE_START.length);
 		if (payload.endsWith(BRACKETED_PASTE_END)) payload = payload.slice(0, -BRACKETED_PASTE_END.length);
-		const allowed = this.spec.duration ? payload.replace(/[^0-9.msMS]+/g, "") : payload.replace(/\D+/g, "");
+		const allowed = this.spec.duration ? payload.replace(/[^0-9.msMShH]+/g, "") : payload.replace(/\D+/g, "");
 		if (!allowed) return;
 		this.errorText.setText("");
 		const before = this.input.getValue();
@@ -1751,6 +1778,7 @@ export class StewardSettingsComponent extends Container {
 			numeric("stallTimeoutMs"),
 			numeric("taskTimeoutMs"),
 			numeric("maxTaskDurationMs"),
+			numeric("waitTimeoutMs"),
 			{
 				id: "view.motion",
 				label: pickLang(lang, { en: "View Message Animation", zh: "视图消息飞行动画" }),
@@ -2092,6 +2120,20 @@ export function parseSettingCliAssignment(
 			}
 			return { ok: true, patch: { [key]: ms }, display: `${key} = ${formatDurationMs(ms, "0")}` };
 		}
+		case "waitTimeoutMs": {
+			const ms = parseDurationLabel(val);
+			if (!Number.isFinite(ms) || ms < 1_000 || ms > 2_147_483_647) {
+				return {
+					ok: false,
+					message:
+						pickLang(lang, {
+							en: "waitTimeoutMs must be >= 1s (supports e.g. 30m / 1h / 90s)",
+							zh: "waitTimeoutMs 必须 ≥ 1s（支持 30m / 1h / 90s 写法）",
+						}),
+				};
+			}
+			return { ok: true, patch: { waitTimeoutMs: ms }, display: `waitTimeoutMs = ${formatDurationMs(ms, "60m")}` };
+		}
 		case "view.motion": {
 			if (val !== "on" && val !== "off") {
 				return { ok: false, message: pickLang(lang, { en: "view.motion must be on | off", zh: "view.motion 仅支持 on | off" }) };
@@ -2237,7 +2279,7 @@ export function parseSettingCliAssignment(
 				return { ok: true, patch: { roleThinking: { [role]: lower } }, display: `roleThinking.${role} = ${lower}` };
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -2284,6 +2326,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  stallTimeoutMs                  ${formatDurationMs(cfg.stallTimeoutMs, "120s")}`,
 		`  taskTimeoutMs                   ${formatDurationMs(cfg.taskTimeoutMs, offLabel(lang))}`,
 		`  maxTaskDurationMs               ${formatDurationMs(cfg.maxTaskDurationMs, unlimitedLabel(lang))}`,
+		`  waitTimeoutMs                   ${formatDurationMs(cfg.waitTimeoutMs, "60m")}`,
 		`  view.motion                     ${cfg.view?.motion ?? "on"}`,
 		`  view.ascii                      ${cfg.view?.ascii ? "true" : "false"}`,
 		footer,

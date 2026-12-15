@@ -6,7 +6,7 @@ Defines parameter schemas, prompt-level descriptions, execution dispatch and the
 
 - [boss/](boss/AGENTS.md): assembles the foreground Boss tools; after parameter validation they call the in-process `StewardRuntime` directly.
 - [member/](member/AGENTS.md): assembles the employee tools inside the `rack` subprocess; state-writing and management tools go through the `member_rpc` synchronous request-response channel in `request.ts` so the front office validates and persists them, then return the result in the same turn's `tool_result` (the read-only local reads of `get_task` / `plan` are provided by callbacks injected by `rack.ts`).
-- [wait.ts](wait.ts): the `wait` primitive shared by both sides (default `mode: "any"` pipeline mode with a built-in 1-hour fallback wake; Boss and managers may pass `mode: "all"` to enable the aggregation barrier); timing and cancellation are owned by each side's host.
+- [wait.ts](wait.ts): the `wait` primitive shared by both sides (default `mode: "any"` pipeline mode with a configurable fallback wake via `waitTimeoutMs`, 60m default; Boss and managers may pass `mode: "all"` to enable the aggregation barrier); timing and cancellation are owned by each side's host.
 
 ## Development rules and hard constraints
 

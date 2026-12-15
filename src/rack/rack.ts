@@ -184,6 +184,7 @@ import {
 	createSteerQueue,
 	EXPLORER_SEED_MAX_CHARS,
 	memberLanguageOf,
+	memberWaitTimeoutMsOf,
 	memberRpcTimeoutReply,
 	memberRpcCancelReply,
 	memberRpcNotSentReply,
@@ -316,7 +317,7 @@ interface SessionEntry {
 	busy: boolean;
 	/** Whether this turn emitted a collaboration action awaiting a reply (talk / report(blocker) / create_task); cleared by report(done) or when a new run starts. */
 	awaitingReply?: boolean;
-	wait?: { deadline: number; notifyHost?: boolean; timer?: ReturnType<typeof setTimeout> };
+	wait?: { deadline: number; notifyHost?: boolean; timed?: boolean; timer?: ReturnType<typeof setTimeout> };
 	stopping?: boolean;
 	stopVersion?: number;
 	promptGate: ReturnType<typeof createPromptGate>;
@@ -975,7 +976,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 				entry.busy = false;
 				if (record.aborted) cancelWait(entry);
 				if (entry.wait) {
-					send({ type: "event", name, event: stamp({ kind: "waiting" }) });
+					send({ type: "event", name, event: stamp({ kind: "waiting", ...(entry.wait.timed ? { timed: true } : {}) }) });
 					armWait(entry);
 				} else {
 					settleTasks(entry, record.aborted ? "task aborted" : undefined);
@@ -1682,11 +1683,18 @@ async function openMemberSession(
 									(typeof r.assignerDepartment === "string" && actingDepts.has(r.assignerDepartment))),
 						)
 					: [];
+			const hasOwnActiveTask =
+				!entry.doneSealedTaskId &&
+				diskTasks.some(
+					(r) => r.target === name && (r.state === "active" || r.state === "queued") && !r.reportedDone,
+				);
 			const verdict = checkMemberWait({
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),
 				requestedTasks: request.tasks,
 				delegatedTasks,
+				explicitSeconds: request.explicitSeconds === true && request.mode !== "all",
+				hasOwnActiveTask,
 			});
 			if (!verdict.allowed) {
 				return { skipped: true, reason: verdict.reason };
@@ -1694,7 +1702,11 @@ async function openMemberSession(
 			cancelWait(entry);
 			const barrier = request.mode === "all";
 			const notifyHost = barrier || role === "manager";
-			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(notifyHost ? { notifyHost: true } : {}) };
+			entry.wait = {
+				deadline: performance.now() + request.seconds * 1000,
+				...(notifyHost ? { notifyHost: true } : {}),
+				...(request.explicitSeconds ? { timed: true } : {}),
+			};
 			if (barrier) {
 				const barrierTasks = waitBarrierTasks(role, request.tasks);
 				send({
@@ -1731,6 +1743,7 @@ async function openMemberSession(
 			}
 			sealDeliveredTurn(entry, generation, taskId, { busy: entry.busy, openTasks });
 		},
+		() => memberWaitTimeoutMsOf(stewardRoot),
 	);
 
 	const { session } = await createAgentSession({
@@ -2397,7 +2410,13 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				if (promptId) {
 					entry.inflight.set(promptId, { text: "", from: entry.session.messages.length });
 				}
-				if (entry.wait) send({ type: "event", name: entry.name, event: { kind: "waiting", generation: entry.generation } });
+				if (entry.wait) {
+					send({
+						type: "event",
+						name: entry.name,
+						event: { kind: "waiting", ...(entry.wait.timed ? { timed: true } : {}), generation: entry.generation },
+					});
+				}
 				reply(id, true, { settled: false });
 				return;
 			}

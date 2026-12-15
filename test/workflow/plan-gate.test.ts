@@ -51,7 +51,7 @@ type ToolResult = {
 };
 type ToolLike = {
 	name: string;
-	parameters: { properties: Record<string, unknown> };
+	parameters: { properties: Record<string, unknown>; required?: string[] };
 	execute: (...args: unknown[]) => Promise<ToolResult>;
 	renderResult: (...args: unknown[]) => { render(width: number): string[] };
 };
@@ -528,7 +528,8 @@ it("wait: the boss ends the current turn, and real input or exit cancels the tim
 	install(asExtension(stubApi));
 	const wait = toolOf(handlers, "tool:wait");
 	expect(wait, "the boss must be able to call wait").toBeTruthy();
-	expect(!("seconds" in (wait.parameters?.properties ?? {})), "the wait tool parameters must no longer expose seconds").toBeTruthy();
+	expect("seconds" in (wait.parameters?.properties ?? {}), "the wait tool should expose optional seconds for short timed waits").toBeTruthy();
+	expect(!(wait.parameters?.required ?? []).includes("seconds"), "seconds must remain optional so routine waits use the configured fallback").toBeTruthy();
 	const savedWaitSec = process.env.PI_STEWARD_WAIT_SECONDS;
 	process.env.PI_STEWARD_WAIT_SECONDS = "0.02";
 	const start = async () => {

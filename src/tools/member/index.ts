@@ -31,6 +31,7 @@ export function createMemberTools(
 	getLanguage?: () => StewardLanguage,
 	/** Called with the committed task id after a deliver really went through: the rack seals the closing turn on it (RPC and event paths alike). */
 	onDelivered?: (taskId: string) => void,
+	getWaitTimeoutMs?: () => number | undefined,
 ) {
 	const recentReportedDone = new Set<string>();
 	const recordReportedDone = (taskId: string): void => {
@@ -61,7 +62,7 @@ export function createMemberTools(
 		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),
 		...(tools.includes("talk") ? [createTalkTool(generation, role, department, emit, callHost)] : []),
-		...(tools.includes("wait") ? [createWaitTool("member", startWait)] : []),
+		...(tools.includes("wait") ? [createWaitTool("member", startWait, getWaitTimeoutMs)] : []),
 		...(tools.includes("deliver")
 			? [
 					createDeliverTool(
