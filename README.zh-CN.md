@@ -239,7 +239,7 @@ fire({ names: ["w1", "w2"] })
 
 ### 部门
 
-部门跨任务常驻，支持**多级树形嵌套**（默认 `maxDepartmentDepth = 2`，即 `boss → 一级部门 → 二级子部门 → 员工` 共 3 级管理层，可在 `config.json` 配置），且**建部必须带部长**（部长必须是已在岗成员）。boss 与未达层级上限的部长均可通过 `dept` 工具调整组织架构，用户也可用 `/steward dept` 命令直接管理：
+部门跨任务常驻，支持**多级树形嵌套**（默认 `maxDepartmentDepth = 2`，即 `boss → 一级部门 → 二级子部门 → 员工` 共 3 级管理层，可在 `config.json` 或 CLI 配置，超过 6 的值保持有效并原样显示，设置面板仅同步枚举前 6 层部长，更深层覆盖可通过 `config.json` 或 CLI 设置），且**建部必须带部长**（部长必须是已在岗成员）。boss 与未达层级上限的部长均可通过 `dept` 工具调整组织架构，用户也可用 `/steward dept` 命令直接管理：
 
 ```
 /steward dept                                    # 按完整多级树形列部门 + 直属 boss 成员
@@ -394,7 +394,7 @@ pnpm e2e            # tmux 里真跑一遍闭环
 pnpm dev            # pi -e .
 ```
 
-单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit` 即 `vitest run`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.test.ts`）或用 `-t <关键字>` 按标题筛选。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。
+单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit` 即 `vitest run`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.test.ts`）或用 `-t <关键字>` 按标题筛选。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。其 fork 数量自适应：独立运行时按 CPU/内存预算伸缩，位于项目隔离目录 `.pi/steward` 下 worktree 中的检出只使用该预算的四分之一（至少 1 个 worker，且不超过独立运行上限），避免并行运行 `pnpm check` 压垮预算有限的主机；`PI_UNIT_WORKERS` 可覆盖两种路径的默认值。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。
 
 [CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 

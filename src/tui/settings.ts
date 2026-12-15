@@ -51,6 +51,15 @@ const LEVEL_KEY_RE = /^[1-9]\d*$/;
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
 
+/** The panel enumerates at most 6 manager levels synchronously; larger configured depths stay valid via config/CLI. */
+const PANEL_MAX_ENUMERATED_DEPTH = 6;
+
+/** Bound only the synchronous per-level settings walks, leaving the configured value itself untouched. */
+function enumeratedDepartmentDepth(cfg: StewardConfig): number {
+	const raw = Number.isFinite(cfg.maxDepartmentDepth) ? Math.floor(cfg.maxDepartmentDepth) : 1;
+	return Math.max(1, Math.min(PANEL_MAX_ENUMERATED_DEPTH, raw));
+}
+
 export interface SettingsThemeLike {
 	fg?(color: string, text: string): string;
 	bold?(text: string): string;
@@ -315,7 +324,7 @@ function formatSkillBadge(skills: readonly string[]): string {
 
 function summarizeSkillOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
 	const pairs: string[] = [];
-	const depth = Math.max(1, cfg.maxDepartmentDepth);
+	const depth = enumeratedDepartmentDepth(cfg);
 	const seenLevels = new Set<number>();
 	for (let level = 1; level <= depth; level += 1) {
 		const list = configuredManagerSkillsForLevel(cfg, level);
@@ -343,7 +352,7 @@ function summarizeSkillOverrides(cfg: StewardConfig, lang: StewardLanguage): str
 
 function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
 	const pairs: string[] = [];
-	const depth = Math.max(1, cfg.maxDepartmentDepth);
+	const depth = enumeratedDepartmentDepth(cfg);
 	const seenLevels = new Set<number>();
 	for (let level = 1; level <= depth; level += 1) {
 		const spec = configuredManagerModelForLevel(cfg, level);
@@ -369,7 +378,7 @@ function summarizeModelOverrides(cfg: StewardConfig, lang: StewardLanguage): str
 
 function summarizeThinkingOverrides(cfg: StewardConfig, lang: StewardLanguage): string {
 	const pairs: string[] = [];
-	const depth = Math.max(1, cfg.maxDepartmentDepth);
+	const depth = enumeratedDepartmentDepth(cfg);
 	const seenLevels = new Set<number>();
 	for (let level = 1; level <= depth; level += 1) {
 		const lv = configuredManagerThinkingForLevel(cfg, level);
@@ -500,7 +509,7 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 			zh: "允许的部门嵌套深度（默认 2：boss → 一级部门 → 二级子部门 → 员工，共 3 层架构、2 级部长）",
 		},
 		min: 1,
-		max: 6,
+		max: PANEL_MAX_ENUMERATED_DEPTH,
 		step: 1,
 		unitName: { en: "levels", zh: "级" },
 		getDisplayInt: (cfg) => cfg.maxDepartmentDepth,
@@ -1360,7 +1369,7 @@ class RoleModelsSubmenu extends Container {
 	) {
 		super();
 		const cfg = getConfig();
-		const depth = Math.max(1, cfg.maxDepartmentDepth);
+		const depth = enumeratedDepartmentDepth(cfg);
 
 		const buildModelOptions = (cur: string, inheritLabel: string): SelectItem[] => {
 			const options: SelectItem[] = [
@@ -1517,7 +1526,7 @@ class RoleThinkingSubmenu extends Container {
 	) {
 		super();
 		const cfg = getConfig();
-		const depth = Math.max(1, cfg.maxDepartmentDepth);
+		const depth = enumeratedDepartmentDepth(cfg);
 		const items: SettingItem[] = [];
 
 		for (let level = 1; level <= depth; level += 1) {
@@ -1863,7 +1872,7 @@ class RoleSkillsSubmenu extends Container {
 	) {
 		super();
 		const cfg = getConfig();
-		const depth = Math.max(1, cfg.maxDepartmentDepth);
+		const depth = enumeratedDepartmentDepth(cfg);
 		const items: SettingItem[] = [];
 
 		for (let level = 1; level <= depth; level += 1) {

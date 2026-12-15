@@ -237,7 +237,7 @@ fire({ names: ["w1", "w2"] })
 
 ### Departments
 
-Departments persist across tasks and support **multi-level nesting** (default `maxDepartmentDepth = 2`, i.e. three management layers `boss → first-level department → second-level sub-department → staff`, configurable in `config.json`), and **a department must be created with a manager** (who must already be on the roster). The boss and any manager below the depth cap can reshape the organization with the `dept` tool, and the user can manage it directly with `/steward dept`:
+Departments persist across tasks and support **multi-level nesting** (default `maxDepartmentDepth = 2`, i.e. three management layers `boss → first-level department → second-level sub-department → staff`, configurable in `config.json` or via `/steward settings set`; values above `6` remain valid and are shown as-is, while the interactive settings panel enumerates only the first `6` manager levels, with deeper overrides set through `config.json` or CLI), and **a department must be created with a manager** (who must already be on the roster). The boss and any manager below the depth cap can reshape the organization with the `dept` tool, and the user can manage it directly with `/steward dept`:
 
 ```
 /steward dept                                    # list departments as the full multi-level tree plus direct-to-boss members

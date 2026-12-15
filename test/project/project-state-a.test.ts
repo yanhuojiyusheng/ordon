@@ -251,6 +251,15 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	expect(planPreview, `the panel should preview progress for completed steps: ${planPreview}`).toBe("plan 1/2 · add regression tests");
 });
 
+it("config: maxDepartmentDepth above 6 remains valid instead of being silently clamped", () => {
+	const { pickConfig } = __load0;
+	expect(pickConfig({ maxDepartmentDepth: 3 }, "config.json").maxDepartmentDepth).toBe(3);
+	expect(
+		pickConfig({ maxDepartmentDepth: 1_000_000 }, "config.json").maxDepartmentDepth,
+		"existing configs with deeper department trees must load their real depth unchanged",
+	).toBe(1_000_000);
+});
+
 // ---- Board ----
 it("board: ensureDirs creates an empty board.md that reads back after writing", () => {
 	const { paths } = freshProject("board");

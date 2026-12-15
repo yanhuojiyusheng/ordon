@@ -217,6 +217,34 @@ it("settings/tui-numeric: sub-minute taskTimeoutMs (30s) is never overwritten on
 	expect(h.getConfig().taskTimeoutMs, "explicit 0 still disables timeout").toBe(0);
 });
 
+it("settings/maxDepartmentDepth: CLI preserves deep values while the panel enumerates only its supported levels", () => {
+	for (const bad of ["0", "1.5"]) {
+		expect(parseSettingCliAssignment("maxDepartmentDepth", bad).ok, `maxDepartmentDepth=${bad} must be rejected`).toBe(false);
+	}
+	for (const [value, expected] of [["6", 6], ["100000", 100_000]] as const) {
+		const res = parseSettingCliAssignment("maxDepartmentDepth", value);
+		expect(res.ok && res.patch.maxDepartmentDepth === expected, `maxDepartmentDepth=${value} must be accepted`).toBe(true);
+	}
+
+	const cfg = { ...DEFAULT_CONFIG, maxDepartmentDepth: 1_000_000 };
+	expect(formatSettingsSummary(cfg, "config.json")).toMatch(/maxDepartmentDepth\s+1000000$/m);
+	const display = createPanelHarness({ maxDepartmentDepth: 1_000_000 });
+	display.selectByLabel("Max Department Depth");
+	expect(display.panel.render(120).join("\n")).toContain("1000000");
+	display.panel.handleInput("\r");
+	expect(display.panel.render(120).join("\n"), "the editor must show the configured value unchanged").toContain("1000000");
+	display.panel.handleInput("\r");
+	expect(display.patches.length, "unchanged Enter must not rewrite a deep configured value").toBe(0);
+	expect(display.getConfig().maxDepartmentDepth).toBe(1_000_000);
+
+	const h = createPanelHarness({ maxDepartmentDepth: 1_000_000 });
+	h.selectByLabel("Role & Manager Models");
+	h.panel.handleInput("\r");
+	const screen = h.panel.render(120).join("\n");
+	expect(screen, "the manager submenu must stop at the panel's supported depth").toContain("Manager L6");
+	expect(screen, "levels above the panel ceiling must never be walked synchronously").not.toContain("Manager L7");
+});
+
 it("settings/tui-numeric: maxTaskDurationMs, stallTimeoutMs, and non-exact maxTokens never silently corrupt on unchanged Enter or Left", () => {
 	const h = createPanelHarness({
 		maxTaskDurationMs: 30_000,
