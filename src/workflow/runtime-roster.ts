@@ -2780,6 +2780,12 @@ export class RosterController {
 				for (const entry of ordered) {
 					restored.push(restoreMember(disk, entry));
 				}
+				// A manual recall revives the member/department explicitly: a stale hold marker from before the leave must not purge it on the next sweep.
+				for (const member of restored) {
+					delete member.autoReleasePending;
+					const dept = member.department ? departmentBy(disk, member.department) : undefined;
+					if (dept?.autoReleasePending) delete dept.autoReleasePending;
+				}
 				// The restore turn and the post-restart load must use the same session file: `restoreMember()` inherits the sessionFile from the recall entry at fire time
 				// as-is (old flat layout), while a restart goes through `loadTeam()` → `normalizeSessionFiles()` and recomputes affiliation from the current roster.
 				// Without recomputing here by the same rule, the history written in the restore turn lands in the old flat file while a restart points to the split directory.
@@ -2910,7 +2916,10 @@ export class RosterController {
 		}
 	}
 
-	/** Clear any deferred auto-release marker when new work is dispatched to a temporary member or temporary department. */
+	/**
+	 * Clear any deferred auto-release marker when new work is dispatched to a temporary member or to a temporary department's manager.
+	 * Dispatching to subordinate staff must keep the department marker: the manager already finished, so that staff task is the work the hold is waiting on.
+	 */
 	clearAutoReleasePending(target: string): void {
 		if (!target || target === "boss" || this.host.stopped || this.host.closing) return;
 		this.host.reload();
@@ -2918,14 +2927,14 @@ export class RosterController {
 		if (!member) return;
 		const dept = departmentBy(this.host.team, departmentOf(member));
 		const memberNeedsClear = member.autoReleasePending === true;
-		const deptNeedsClear = Boolean(dept?.temporary && dept.autoReleasePending === true);
+		const deptNeedsClear = Boolean(dept?.temporary && dept.autoReleasePending === true && dept.manager === target);
 		if (!memberNeedsClear && !deptNeedsClear) return;
 		try {
 			this.commitRosterChange((disk) => {
 				const liveMember = disk.members[target];
 				if (liveMember?.autoReleasePending) delete liveMember.autoReleasePending;
 				const liveDept = liveMember ? departmentBy(disk, departmentOf(liveMember)) : undefined;
-				if (liveDept?.temporary && liveDept.autoReleasePending) {
+				if (liveDept?.temporary && liveDept.autoReleasePending && liveDept.manager === target) {
 					delete liveDept.autoReleasePending;
 				}
 			});
@@ -3017,7 +3026,10 @@ export class RosterController {
 					note: `[temp hold] Temporary member ${member.codename}(${name}) still has unmerged worktree(s): ${list}; merge or drop them first and the member will be released automatically.`,
 				};
 			}
+			// Persist the hold before the first await so a stop landing mid-settlement still leaves a durable marker for restart.
+			this.setMemberAutoReleasePending(name, true);
 			for (const wt of emptyWorktrees) {
+				if (this.host.stopped || this.host.closing) return { released: false };
 				const dropped = await this.host.settleWorktree(wt.taskId, "drop", { skipTempSweep: true });
 				if (!dropped.ok) {
 					this.setMemberAutoReleasePending(name, true);
@@ -3029,6 +3041,7 @@ export class RosterController {
 				}
 			}
 
+			if (this.host.stopped || this.host.closing) return { released: false };
 			const now = Date.now();
 			const archive = this.collectArchive(
 				member,
@@ -3043,6 +3056,9 @@ export class RosterController {
 				let fired: Member[] = [];
 				let removedStopped: UnifiedTaskRecord[] = [];
 				this.commitRosterChange((disk) => {
+					if (this.host.stopped || this.host.closing) {
+						throw new Error("runtime stopped; temporary auto-release skipped");
+					}
 					const live = disk.members[name];
 					if (!live || (live.generation ?? 1) !== gen || !live.temporary) {
 						throw new Error(`temporary member ${name} changed concurrently; auto-release skipped`);
@@ -3195,8 +3211,11 @@ export class RosterController {
 					note: `[temp hold] Temporary department "${deptName}" still has unmerged worktree(s): ${list}; merge or drop them first and the temporary department will dissolve automatically.`,
 				};
 			}
+			// Persist the hold before the first await so a stop landing mid-settlement still leaves a durable marker for restart.
+			this.setDepartmentAutoReleasePending(deptName, true);
 			// Drop empty child worktrees before empty department worktrees (children first, deepest dept first).
 			for (const wt of [...emptyChildWts, ...emptyDeptWts]) {
+				if (this.host.stopped || this.host.closing) return { released: false };
 				const dropped = await this.host.settleWorktree(wt.taskId, "drop", { skipTempSweep: true });
 				if (!dropped.ok) {
 					this.setDepartmentAutoReleasePending(deptName, true);
@@ -3208,6 +3227,7 @@ export class RosterController {
 				}
 			}
 
+			if (this.host.stopped || this.host.closing) return { released: false };
 			const now = Date.now();
 			const actor = options.actor ?? "boss";
 			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
@@ -3244,6 +3264,9 @@ export class RosterController {
 			if (memberNames.length === 0) {
 				try {
 					this.commitRosterChange((disk) => {
+						if (this.host.stopped || this.host.closing) {
+							throw new Error("runtime stopped; temporary department auto-dissolve skipped");
+						}
 						const liveRoot = departmentBy(disk, deptName);
 						if (!liveRoot || !liveRoot.temporary) {
 							throw new Error(`temporary department "${deptName}" no longer exists`);
@@ -3284,6 +3307,9 @@ export class RosterController {
 				let fired: Member[] = [];
 				let removedStopped: UnifiedTaskRecord[] = [];
 				this.commitRosterChange((disk) => {
+					if (this.host.stopped || this.host.closing) {
+						throw new Error("runtime stopped; temporary department auto-dissolve skipped");
+					}
 					const liveRoot = departmentBy(disk, deptName);
 					if (!liveRoot || !liveRoot.temporary) {
 						throw new Error(`temporary department "${deptName}" changed concurrently; auto-dissolve skipped`);

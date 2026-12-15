@@ -73,6 +73,14 @@ function makeRuntime(
 	return rt;
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() > deadline) throw new Error("waitFor timed out");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
 describe("Temporary members and temporary task-force departments", () => {
 	it("approval relaxation: 0->N still requires approval, temporary expansion on existing team joins directly within maxTeamSize, and mixed batches judge permanent growth only", () => {
 		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-temp-eval-")));
@@ -613,6 +621,396 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(finalTeam.archived?.rel_lead).toBeGreaterThan(0);
 		expect(finalTeam.archived?.sub_r1).toBeGreaterThan(0);
 		expect(readdirSync(rt.paths.archive).some((f) => f.startsWith("dept-release-squad-"))).toBe(true);
+	});
+
+	it("temporary department hold survives new work dispatched to staff and releases when the last staff task finishes", async () => {
+		const dir = freshGitRepo("temp-staff-dispatch-hold");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "hold_lead", codename: "HoldLead", role: "manager", department: "hold-squad", temporary: true, departmentTemporary: true },
+			{ name: "hold_staff", codename: "HoldStaff", role: "reviewer", department: "hold-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+
+		const mgrTask = await rt.createTask("hold_lead", "Coordinate hold-squad", "boss");
+		const staffTask1 = await rt.createTask("hold_staff", "Audit part one", "boss");
+		await rt.settlePending(5_000);
+		const mgrFin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(mgrFin.ok, mgrFin.message).toBe(true);
+		expect(mgrFin.message).toContain("[temp hold]");
+		expect(departmentBy(loadTeam(rt.paths), "hold-squad")?.autoReleasePending).toBe(true);
+
+		// New work for subordinate staff must keep the department hold: the manager already finished, so the staff task is what the hold watches.
+		const staffTask2 = await rt.createTask("hold_staff", "Audit part two", "boss");
+		await rt.settlePending(5_000);
+		expect(departmentBy(loadTeam(rt.paths), "hold-squad")?.autoReleasePending).toBe(true);
+
+		const fin1 = await rt.finishTask("boss", staffTask1.taskId, { outcome: "done" });
+		expect(fin1.ok, fin1.message).toBe(true);
+		expect(departmentBy(loadTeam(rt.paths), "hold-squad")?.autoReleasePending).toBe(true);
+
+		const fin2 = await rt.finishTask("boss", staffTask2.taskId, { outcome: "done" });
+		expect(fin2.ok, fin2.message).toBe(true);
+		expect(fin2.message).toContain("[temp released]");
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "hold-squad")).toBeUndefined();
+		expect(after.members.hold_lead).toBeUndefined();
+		expect(after.members.hold_staff).toBeUndefined();
+	});
+
+	it("retries deferred temporary department release after its bg_task is cancelled", async () => {
+		const dir = freshGitRepo("temp-bg-cancel-retry");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "bg_lead", codename: "BgLead", role: "manager", department: "bg-squad", temporary: true, departmentTemporary: true },
+			{ name: "bg_staff", codename: "BgStaff", role: "reviewer", department: "bg-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const initWt = rt.ensureDepartmentWorktree("bg-squad", { owner: "bg_lead", assigner: "boss" });
+		expect(initWt.ok).toBe(true);
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+
+		const mgrTask = await rt.createTask("bg_lead", "Hold on background work", "boss");
+		await rt.settlePending(5_000);
+		const bg = rt.runBgTask("bg_lead", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "hold" }, 1);
+		expect(bg.ok, bg.text).toBe(true);
+		const bgId = bg.task?.id;
+		if (!bgId) throw new Error("bg_task start did not return a task id");
+
+		const fin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(fin.message).toContain("[temp hold]");
+		expect(departmentBy(loadTeam(rt.paths), "bg-squad")?.autoReleasePending).toBe(true);
+
+		const cancel = rt.runBgTask("bg_lead", { action: "cancel", id: bgId }, 1);
+		expect(cancel.ok, cancel.text).toBe(true);
+		await waitFor(() => departmentBy(loadTeam(rt.paths), "bg-squad") === undefined);
+		const after = loadTeam(rt.paths);
+		expect(after.members.bg_lead).toBeUndefined();
+		expect(after.members.bg_staff).toBeUndefined();
+	});
+
+	it("does not release a deferred temporary department during shutdown, and releases it on restart", async () => {
+		const dir = freshGitRepo("temp-restart-retry");
+		const first = makeRuntime(dir);
+		const seed = await first.hire([
+			{ name: "rs_lead", codename: "RsLead", role: "manager", department: "rs-squad", temporary: true, departmentTemporary: true },
+			{ name: "rs_staff", codename: "RsStaff", role: "reviewer", department: "rs-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const initWt = first.ensureDepartmentWorktree("rs-squad", { owner: "rs_lead", assigner: "boss" });
+		expect(initWt.ok).toBe(true);
+		first.pool.runTask = async () => ({ status: "done", text: "done" });
+
+		const mgrTask = await first.createTask("rs_lead", "Hold across restart", "boss");
+		await first.settlePending(5_000);
+		const bg = first.runBgTask("rs_lead", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "restart-hold" }, 1);
+		expect(bg.ok, bg.text).toBe(true);
+		const fin = await first.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(departmentBy(loadTeam(first.paths), "rs-squad")?.autoReleasePending).toBe(true);
+
+		// Stopping cancels bg_task, but must not dissolve the held department on its way out.
+		first.stop();
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		const afterStop = loadTeam(first.paths);
+		expect(departmentBy(afterStop, "rs-squad")).toBeDefined();
+		expect(departmentBy(afterStop, "rs-squad")?.autoReleasePending).toBe(true);
+		expect(afterStop.members.rs_lead).toBeDefined();
+
+		// A fresh runtime has no in-memory bg_task left; startup must retry the durable hold and release.
+		const second = makeRuntime(dir);
+		second.pool.runTask = async () => ({ status: "done", text: "done" });
+		second.start();
+		await waitFor(() => departmentBy(loadTeam(second.paths), "rs-squad") === undefined);
+		expect(loadTeam(second.paths).members.rs_lead).toBeUndefined();
+		expect(loadTeam(second.paths).members.rs_staff).toBeUndefined();
+	});
+
+	it("pause does not release deferred temp departments; resume restores paused tasks first and retries cleared holds", async () => {
+		const dir = freshGitRepo("temp-pause-resume-retry");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "pa_lead", codename: "PaLead", role: "manager", department: "pause-squad", temporary: true, departmentTemporary: true },
+			{ name: "pa_staff", codename: "PaStaff", role: "reviewer", department: "pause-squad", temporary: true, departmentTemporary: true },
+			{ name: "pb_lead", codename: "PbLead", role: "manager", department: "resume-squad", temporary: true, departmentTemporary: true },
+			{ name: "pb_staff", codename: "PbStaff", role: "reviewer", department: "resume-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const initWt = rt.ensureDepartmentWorktree("resume-squad", { owner: "pb_lead", assigner: "boss" });
+		expect(initWt.ok).toBe(true);
+
+		let paStarted = false;
+		let paRuns = 0;
+		rt.pool.runTask = async (target, _prompt, _timeout, signal) => {
+			if (target === "pa_staff") {
+				paRuns += 1;
+				if (paRuns === 1) {
+					paStarted = true;
+					await new Promise<void>((resolve) => {
+						if (!signal || signal.aborted) resolve();
+						else signal.addEventListener("abort", () => resolve(), { once: true });
+					});
+				}
+			}
+			return { status: "done" as const, text: "done" };
+		};
+
+		const paMgrTask = await rt.createTask("pa_lead", "Lead pause-squad", "boss");
+		await rt.settlePending(5_000);
+		const paStaffTask = await rt.createTask("pa_staff", "Open staff work", "boss");
+		await waitFor(() => paStarted);
+		const paFin = await rt.finishTask("boss", paMgrTask.taskId, { outcome: "done" });
+		expect(paFin.ok, paFin.message).toBe(true);
+		expect(departmentBy(loadTeam(rt.paths), "pause-squad")?.autoReleasePending).toBe(true);
+
+		const pbMgrTask = await rt.createTask("pb_lead", "Lead resume-squad", "boss");
+		await rt.settlePending(5_000);
+		const bg = rt.runBgTask("pb_lead", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "resume-hold" }, 1);
+		expect(bg.ok, bg.text).toBe(true);
+		const pbFin = await rt.finishTask("boss", pbMgrTask.taskId, { outcome: "done" });
+		expect(pbFin.ok, pbFin.message).toBe(true);
+		expect(departmentBy(loadTeam(rt.paths), "resume-squad")?.autoReleasePending).toBe(true);
+
+		const paused = await rt.pauseWork("pause retry test");
+		expect(paused.ok, paused.message).toBe(true);
+		expect(paused.pausedTasks).toBeGreaterThan(0);
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		expect(departmentBy(loadTeam(rt.paths), "pause-squad")?.autoReleasePending).toBe(true);
+		expect(departmentBy(loadTeam(rt.paths), "resume-squad")?.autoReleasePending).toBe(true);
+
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		expect(resumed.resumedTasks).toBe(1);
+		// pause-squad's restored staff task is still open, so resume must keep the hold instead of releasing it.
+		expect(departmentBy(loadTeam(rt.paths), "pause-squad")?.autoReleasePending).toBe(true);
+		expect(loadTeam(rt.paths).members.pa_staff).toBeDefined();
+		// resume-squad's only blocker was the bg_task cancelled by pause: resume retries and releases it.
+		expect(departmentBy(loadTeam(rt.paths), "resume-squad")).toBeUndefined();
+		expect(loadTeam(rt.paths).members.pb_lead).toBeUndefined();
+		expect(loadTeam(rt.paths).members.pb_staff).toBeUndefined();
+
+		const paStaffFin = await rt.finishTask("boss", paStaffTask.taskId, { outcome: "done" });
+		expect(paStaffFin.ok, paStaffFin.message).toBe(true);
+		expect(paStaffFin.message).toContain("[temp released]");
+		expect(departmentBy(loadTeam(rt.paths), "pause-squad")).toBeUndefined();
+	});
+
+	it("worktree settle during pause does not release a held temporary department, and resume retries it", async () => {
+		const dir = freshGitRepo("temp-paused-settle");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "anchor_lead", codename: "AnchorLead", role: "manager", department: "anchor-dept" },
+			{ name: "anchor_staff", codename: "AnchorStaff", role: "worker", department: "anchor-dept" },
+			{ name: "ps_lead", codename: "PsLead", role: "manager", department: "settle-squad", temporary: true, departmentTemporary: true },
+			{ name: "ps_staff", codename: "PsStaff", role: "reviewer", department: "settle-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		let keeperStarted = false;
+		let keeperRuns = 0;
+		rt.pool.runTask = async (target, _prompt, _timeout, signal) => {
+			if (target === "anchor_lead") {
+				keeperRuns += 1;
+				if (keeperRuns === 1) {
+					keeperStarted = true;
+					await new Promise<void>((resolve) => {
+						if (!signal || signal.aborted) resolve();
+						else signal.addEventListener("abort", () => resolve(), { once: true });
+					});
+				}
+			}
+			return { status: "done" as const, text: "done" };
+		};
+
+		const anchorWt = rt.ensureDepartmentWorktree("anchor-dept", { owner: "anchor_lead", assigner: "boss" });
+		expect(anchorWt.ok, anchorWt.ok ? "" : anchorWt.message).toBe(true);
+		if (!anchorWt.ok) throw new Error(anchorWt.message);
+		writeFileSync(join(anchorWt.record.path, "app.ts"), "export const v = 42;\n", "utf8");
+		gitIn(anchorWt.record.path, "add", "app.ts");
+		gitIn(anchorWt.record.path, "commit", "-m", "anchor patch");
+
+		const initWt = rt.ensureDepartmentWorktree("settle-squad", { owner: "ps_lead", assigner: "boss" });
+		expect(initWt.ok).toBe(true);
+		const mgrTask = await rt.createTask("ps_lead", "Hold settle-squad on background work", "boss");
+		await rt.settlePending(5_000);
+		const bg = rt.runBgTask("ps_lead", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "pause-settle-hold" }, 1);
+		expect(bg.ok, bg.text).toBe(true);
+		const fin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(departmentBy(loadTeam(rt.paths), "settle-squad")?.autoReleasePending).toBe(true);
+
+		// A real running task is required for pauseWork to enter paused state and cancel the background task.
+		await rt.createTask("anchor_lead", "Keep pause active", "boss");
+		await waitFor(() => keeperStarted);
+		const paused = await rt.pauseWork("paused settle test");
+		expect(paused.ok, paused.message).toBe(true);
+		expect(paused.pausedTasks).toBeGreaterThan(0);
+
+		const merged = await rt.settleWorktree(anchorWt.record.taskId, "merge");
+		expect(merged.ok, merged.message).toBe(true);
+		expect(merged.message).not.toContain("[temp released]");
+		expect(departmentBy(loadTeam(rt.paths), "settle-squad")?.autoReleasePending).toBe(true);
+		expect(loadTeam(rt.paths).members.ps_lead).toBeDefined();
+		expect(readFileSync(join(dir, "app.ts"), "utf8")).toContain("v = 42");
+
+		const resumed = await rt.resumeWork();
+		expect(resumed.ok, resumed.message).toBe(true);
+		expect(resumed.resumedTasks).toBe(1);
+		expect(departmentBy(loadTeam(rt.paths), "settle-squad")).toBeUndefined();
+		expect(loadTeam(rt.paths).members.ps_lead).toBeUndefined();
+		expect(loadTeam(rt.paths).members.ps_staff).toBeUndefined();
+	});
+
+	it("persists a temporary department hold before worktree settlement so closing mid-release retries on restart", async () => {
+		const dir = freshGitRepo("temp-close-race-dept");
+		const first = makeRuntime(dir);
+		const seed = await first.hire([
+			{ name: "cr_lead", codename: "CrLead", role: "manager", department: "race-squad", temporary: true, departmentTemporary: true },
+			{ name: "cr_staff", codename: "CrStaff", role: "reviewer", department: "race-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		first.pool.runTask = async () => ({ status: "done", text: "done" });
+		const initWt = first.ensureDepartmentWorktree("race-squad", { owner: "cr_lead", assigner: "boss" });
+		expect(initWt.ok).toBe(true);
+		if (!initWt.ok) throw new Error(initWt.message);
+
+		let intercepted = false;
+		const originalSettle = first.settleWorktree.bind(first);
+		first.settleWorktree = async (taskId, action, options) => {
+			if (!intercepted && taskId === initWt.record.taskId && action === "drop") {
+				intercepted = true;
+				first.stop();
+				return { ok: true, message: "simulated close during worktree drop" };
+			}
+			return originalSettle(taskId, action, options);
+		};
+
+		const mgrTask = await first.createTask("cr_lead", "Finish and release immediately", "boss");
+		await first.settlePending(5_000);
+		await first.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(intercepted).toBe(true);
+		const afterStop = loadTeam(first.paths);
+		expect(departmentBy(afterStop, "race-squad")).toBeDefined();
+		expect(departmentBy(afterStop, "race-squad")?.autoReleasePending).toBe(true);
+
+		const second = makeRuntime(dir);
+		second.pool.runTask = async () => ({ status: "done", text: "done" });
+		second.start();
+		await waitFor(() => departmentBy(loadTeam(second.paths), "race-squad") === undefined);
+		expect(loadTeam(second.paths).members.cr_lead).toBeUndefined();
+		expect(loadTeam(second.paths).members.cr_staff).toBeUndefined();
+	});
+
+	it("persists a standalone temporary member hold before stop-member work so closing mid-release retries on restart", async () => {
+		const dir = freshGitRepo("temp-close-race-member");
+		const first = makeRuntime(dir);
+		const seed = await first.hire([{ name: "cr_fix", codename: "CrFix", role: "worker", department: "", temporary: true }]);
+		expect(seed.ok, seed.message).toBe(true);
+		first.pool.runTask = async () => ({ status: "done", text: "done" });
+		const task = await first.createTask("cr_fix", "Finish and release immediately", "boss");
+		await first.settlePending(5_000);
+
+		let intercepted = false;
+		const originalAbort = first.pool.abort.bind(first.pool);
+		first.pool.abort = async (name) => {
+			if (!intercepted) {
+				intercepted = true;
+				first.stop();
+			}
+			return originalAbort(name);
+		};
+
+		await first.finishTask("boss", task.taskId, { outcome: "done" });
+		expect(intercepted).toBe(true);
+		const afterStop = loadTeam(first.paths);
+		expect(afterStop.members.cr_fix).toBeDefined();
+		expect(afterStop.members.cr_fix?.autoReleasePending).toBe(true);
+
+		const second = makeRuntime(dir);
+		second.pool.runTask = async () => ({ status: "done", text: "done" });
+		second.start();
+		await waitFor(() => loadTeam(second.paths).members.cr_fix === undefined);
+	});
+
+	it("manual fire/recall clears stale department hold markers so a recalled temporary manager is not purged on the next sweep", async () => {
+		const dir = freshGitRepo("temp-recall-dept-marker");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "rc_lead", codename: "RcLead", role: "manager", department: "recall-squad", temporary: true, departmentTemporary: true },
+			{ name: "rc_staff", codename: "RcStaff", role: "reviewer", department: "recall-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+
+		const mgrTask = await rt.createTask("rc_lead", "Coordinate recall-squad", "boss");
+		await rt.settlePending(5_000);
+		const staffTask = await rt.createTask("rc_staff", "Staff work", "boss");
+		await rt.settlePending(5_000);
+		const mgrFin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(mgrFin.ok, mgrFin.message).toBe(true);
+		expect(departmentBy(loadTeam(rt.paths), "recall-squad")?.autoReleasePending).toBe(true);
+
+		const fired = await rt.fire(["rc_lead"]);
+		expect(fired.ok, fired.message).toBe(true);
+		const recalled = await rt.recall("rc_lead");
+		expect(recalled.ok, recalled.message).toBe(true);
+		expect(loadTeam(rt.paths).members.rc_lead).toBeDefined();
+		expect(departmentBy(loadTeam(rt.paths), "recall-squad")?.autoReleasePending).toBeUndefined();
+
+		// The staff finish would trigger a sweep if the stale pending flag survived recall, purging the just-recalled manager.
+		const staffFin = await rt.finishTask("boss", staffTask.taskId, { outcome: "done" });
+		expect(staffFin.ok, staffFin.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "recall-squad")).toBeDefined();
+		expect(after.members.rc_lead).toBeDefined();
+		expect(after.members.rc_staff).toBeDefined();
+	});
+
+	it("manual fire/recall clears a standalone temporary member hold marker so a later worktree settle does not purge the recalled member", async () => {
+		const dir = freshGitRepo("temp-recall-member-marker");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "perm_anchor", codename: "Anchor", role: "worker", department: "" },
+			{ name: "temp_fix", codename: "TempFix", role: "manager", department: "", temporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const boundDirs = new Map<string, string>();
+		rt.pool.setMemberDir = async (member, cwd) => {
+			if (cwd) boundDirs.set(member, cwd);
+		};
+		rt.pool.runTask = async (member) => {
+			if (member === "perm_anchor") {
+				const wtDir = boundDirs.get(member) ?? dir;
+				writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
+				gitIn(wtDir, "add", "app.ts");
+				gitIn(wtDir, "commit", "-m", "anchor fix");
+			}
+			return { status: "done", text: "done" };
+		};
+
+		const anchorTask = await rt.createTask("perm_anchor", "Patch app.ts", "temp_fix", undefined, { isolate: true });
+		const mgrTask = await rt.createTask("temp_fix", "Coordinate background work", "boss");
+		await rt.settlePending(5_000);
+		const bg = rt.runBgTask("temp_fix", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "hold", taskId: anchorTask.taskId }, 1);
+		expect(bg.ok, bg.text).toBe(true);
+		const fin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(fin.message).toContain("[temp hold]");
+		expect(loadTeam(rt.paths).members.temp_fix?.autoReleasePending).toBe(true);
+
+		const fired = await rt.fire(["temp_fix"]);
+		expect(fired.ok, fired.message).toBe(true);
+		const recalled = await rt.recall("temp_fix");
+		expect(recalled.ok, recalled.message).toBe(true);
+		expect(loadTeam(rt.paths).members.temp_fix?.autoReleasePending).toBeUndefined();
+
+		// Settling an unrelated worktree triggers the deferred-release sweep; a stale hold marker would purge the recalled temp manager here.
+		const merged = await rt.settleWorktree(anchorTask.taskId, "merge");
+		expect(merged.ok, merged.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(after.members.temp_fix).toBeDefined();
+		expect(after.recalls?.some((entry) => entry.name === "temp_fix")).not.toBe(true);
 	});
 
 	it("surfaces [temp] badges across View snapshot, CLI roster lines, departmentLines, and approval dialog", async () => {

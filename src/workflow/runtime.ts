@@ -832,6 +832,8 @@ export class StewardRuntime {
 		// once per pending task, routed through the normal path so the real sink settles the marker by task+version.
 		this.delivery.recoverPendingReceipts();
 		this.scheduleTempCleanup();
+		// A restart may find durable temporary-release holds whose bg_task/worktree blocker is already gone; retry once after wiring is complete.
+		void this.retryDeferredTemporaryReleases();
 	}
 
 	private clearTempCleanupTimers(): void {
@@ -1254,6 +1256,7 @@ export class StewardRuntime {
 		) {
 			const resetIdle = this.clearIdleInterruptedMembers();
 			if (resetIdle > 0) this.options.onChange?.();
+			await this.retryDeferredTemporaryReleases();
 			return {
 				ok: true,
 				resumedTasks: 0,
@@ -1407,6 +1410,9 @@ export class StewardRuntime {
 			this.roster.replayHandovers();
 			this.delivery.recoverPendingReceipts();
 		}
+
+		// Retry deferred temporary releases only after paused tasks/members above have been restored, so the retry cannot release a member that still owns resumed work.
+		await this.retryDeferredTemporaryReleases();
 
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
@@ -2748,16 +2754,27 @@ export class StewardRuntime {
 			});
 		}
 		this.options.onChange?.();
-		void this.roster
-			.sweepDeferredTemporaryReleases({ actor: "boss" })
-			.then((notes) => {
-				if (notes.length > 0 && !this.closing && !this.stopped) {
-					this.announceToBoss(notes.join("\n"), false, {
-						guard: { category: "system", emittedAt: Date.now() },
-					});
-				}
-			})
-			.catch(() => {});
+		void this.retryDeferredTemporaryReleases();
+	}
+
+	/**
+	 * Re-check durable temporary-release holds (`autoReleasePending`) after a blocker disappears or a new runtime resumes.
+	 * No-op while shutting down or paused, so a stop's `cancelAll` and a pause's `cancelAll` never trigger a release themselves.
+	 */
+	private async retryDeferredTemporaryReleases(actor = "boss", announce = true): Promise<string[]> {
+		if (this.closing || this.stopped || this.paused || existsSync(pauseStateFile(this.paths))) return [];
+		let notes: string[] = [];
+		try {
+			notes = await this.roster.sweepDeferredTemporaryReleases({ actor });
+		} catch {
+			return [];
+		}
+		if (announce && notes.length > 0 && !this.closing && !this.stopped && !this.paused) {
+			this.announceToBoss(notes.join("\n"), false, {
+				guard: { category: "system", emittedAt: Date.now() },
+			});
+		}
+		return notes;
 	}
 
 	/**
@@ -2800,7 +2817,11 @@ export class StewardRuntime {
 				return { ok: false, text: "Refused: bg_task cancel requires id." };
 			}
 			const res = this.bgTasks.cancel(owner, params.id);
-			if (res.ok) this.options.onChange?.();
+			if (res.ok) {
+				this.options.onChange?.();
+				// Cancelled tasks never emit onComplete, so retry any temporary release they were holding.
+				void this.retryDeferredTemporaryReleases(owner);
+			}
 			return res;
 		}
 
@@ -3905,9 +3926,7 @@ export class StewardRuntime {
 			},
 		);
 		if (out.ok && !options.skipTempSweep && !keepWorktree) {
-			const releasedNotes = await this.roster.sweepDeferredTemporaryReleases({
-				actor: options.requester ?? "boss",
-			});
+			const releasedNotes = await this.retryDeferredTemporaryReleases(options.requester ?? "boss", false);
 			if (releasedNotes.length > 0) {
 				const suffix = `\n${releasedNotes.join("\n")}`;
 				return {
