@@ -86,7 +86,8 @@ export function buildTaskStaffingPrompt(
 			const count = membersOf(team, d.name).length;
 			const mgr = d.manager ? team.members[d.manager] : undefined;
 			const mgrLabel = mgr ? `manager ${mgr.codename}` : "manager vacant";
-			return `${d.name} ${count} members / ${mgrLabel}`;
+			const tag = d.temporary ? "[temp] " : "";
+			return `${d.name} ${tag}${count} members / ${mgrLabel}`;
 		});
 		summary = `The team currently has ${members.length} members (${roleBreakdown}; ${directMembers.length} direct reports including top-level managers, ${team.departments.length} standing departments: ${deptBriefs.join(", ")})`;
 	}

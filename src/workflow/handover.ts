@@ -230,6 +230,18 @@ export function removeHandoverByTaskId(paths: StewardPaths, department: string, 
 	});
 }
 
+/** Remove a dissolved temporary department's handover inbox completely so no stale backlog lingers after permanent auto-dissolve. */
+export function clearDepartmentHandover(paths: StewardPaths, department: string): void {
+	const cleanDept = department.trim();
+	if (!cleanDept) return;
+	withStateLock(paths, () => {
+		const book = loadHandover(paths);
+		if (!Object.hasOwn(book.departments, cleanDept)) return;
+		delete book.departments[cleanDept];
+		save(paths, book);
+	});
+}
+
 /** Render one message as text delivered to the new manager (the header explains where it came from and why it is late). */
 export function renderHandover(item: HandoverItem): string {
 	const tag = item.kind === "receipt" ? "receipt" : "report";

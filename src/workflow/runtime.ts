@@ -603,6 +603,9 @@ export class StewardRuntime {
 			runningBgTasksOf: (owner) => rt.bgTasks.runningSummariesOf(owner),
 			cancelBgTasksOf: (owner, reason) => rt.bgTasks.cancelOwner(owner, reason),
 			runBgTask: (owner, params, actorGeneration) => rt.runBgTask(owner, params, actorGeneration),
+			releaseTemporaryAfterTask: (target, options) => rt.roster.releaseTemporaryAfterTask(target, options),
+			clearAutoReleasePending: (target) => rt.roster.clearAutoReleasePending(target),
+			sweepDeferredTemporaryReleases: (options) => rt.roster.sweepDeferredTemporaryReleases(options),
 		};
 	}
 
@@ -1912,7 +1915,7 @@ export class StewardRuntime {
 	createDepartment(
 		name: string,
 		manager: string,
-		options?: { parent?: string; members?: string[]; actor?: string },
+		options?: { parent?: string; members?: string[]; actor?: string; temporary?: boolean },
 	): Promise<{ ok: boolean; message: string; department?: string }> {
 		return this.roster.createDepartment(name, manager, options);
 	}
@@ -1944,21 +1947,28 @@ export class StewardRuntime {
 		return this.roster.handoverBacklog();
 	}
 
-	departmentLines(): Array<{ name: string; parent?: string; depth: number; manager: string; members: string[]; vacancy: boolean }> {
+	departmentLines(): Array<{ name: string; parent?: string; depth: number; manager: string; members: string[]; vacancy: boolean; temporary?: boolean }> {
 		this.reload();
 		return departmentTreeOrder(this.team).map(({ dept, depth }) => ({
 			name: dept.name,
 			...(dept.parent ? { parent: dept.parent } : {}),
 			depth,
 			manager: dept.manager ? this.codenameOf(dept.manager) : "",
-			members: membersOf(this.team, dept.name).map((m) => `${m.codename}(${m.name})`),
+			members: membersOf(this.team, dept.name).map((m) => `${m.codename}(${m.name})${m.temporary ? " [temp]" : ""}`),
 			vacancy: !dept.manager || !this.team.members[dept.manager],
+			...(dept.temporary ? { temporary: true } : {}),
 		}));
 	}
 
 	directMembers(): string[] {
 		this.reload();
 		return membersOf(this.team, "").map((m) => m.name);
+	}
+
+	/** Permanent boss-direct members only (excludes temporary staff from permanent span-of-control reminders). */
+	permanentDirectMembers(): string[] {
+		this.reload();
+		return membersOf(this.team, "").filter((m) => !m.temporary).map((m) => m.name);
 	}
 
 	vacancies(): string[] {
@@ -2738,6 +2748,16 @@ export class StewardRuntime {
 			});
 		}
 		this.options.onChange?.();
+		void this.roster
+			.sweepDeferredTemporaryReleases({ actor: "boss" })
+			.then((notes) => {
+				if (notes.length > 0 && !this.closing && !this.stopped) {
+					this.announceToBoss(notes.join("\n"), false, {
+						guard: { category: "system", emittedAt: Date.now() },
+					});
+				}
+			})
+			.catch(() => {});
 	}
 
 	/**
@@ -3117,6 +3137,8 @@ export class StewardRuntime {
 			...(brief?.files?.length ? { files: brief.files } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
+		// If a deferred temporary member or temporary department just received new work, cancel the pending auto-release marker.
+		if (resolved !== "boss") this.roster.clearAutoReleasePending(resolved);
 		// Re-arm from the fresh task list: a manager-dispatched task produces no boss-bound receipt, so without this a silent
 		// boss would only learn about its straggler on their next unrelated turn.
 		this.delivery.armTailAlertWake("boss");
@@ -3789,6 +3811,7 @@ export class StewardRuntime {
 			commit?: string;
 			requester?: string;
 			wrapUpWaitMs?: number;
+			skipTempSweep?: boolean;
 		} = {},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const inFlight = this.taskPromises.get(taskId);
@@ -3829,7 +3852,7 @@ export class StewardRuntime {
 			}
 			return readTasks(this.paths).some((t) => t.target === member);
 		};
-		return this.worktrees.settleWorktree(
+		const out = await this.worktrees.settleWorktree(
 			taskId,
 			action,
 			() =>
@@ -3861,6 +3884,20 @@ export class StewardRuntime {
 				},
 			},
 		);
+		if (out.ok && !options.skipTempSweep && !keepWorktree) {
+			const releasedNotes = await this.roster.sweepDeferredTemporaryReleases({
+				actor: options.requester ?? "boss",
+			});
+			if (releasedNotes.length > 0) {
+				const suffix = `\n${releasedNotes.join("\n")}`;
+				return {
+					...out,
+					message: `${out.message}${suffix}`,
+					...(out.messageZh ? { messageZh: `${out.messageZh}${suffix}` } : {}),
+				};
+			}
+		}
+		return out;
 	}
 
 	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string } {
@@ -4940,6 +4977,7 @@ export class StewardRuntime {
 		planTotal?: number;
 		planCurrent?: string;
 		plan?: TaskPlanSnapshot;
+		temporary?: boolean;
 	}> {
 		this.reload();
 		this.tasks.reloadAssignedTasks();
@@ -4965,6 +5003,7 @@ export class StewardRuntime {
 				...(planTotal && planTotal > 0 ? { planDone: planDone ?? 0, planTotal } : {}),
 				...(planCurrent ? { planCurrent } : {}),
 				...(activePlan ? { plan: activePlan } : {}),
+				...(member.temporary ? { temporary: true } : {}),
 			};
 		});
 	}

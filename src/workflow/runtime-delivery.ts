@@ -3945,6 +3945,7 @@ export class DeliveryController {
 				parent: sender.department,
 				members: event.members,
 				actor: actor.name,
+				...(event.temporary !== undefined ? { temporary: event.temporary } : {}),
 			});
 			return { ok: result.ok, text: result.message, ...(result.department ? { details: { department: result.department } } : {}) };
 		}
@@ -4023,6 +4024,8 @@ export class DeliveryController {
 						...(member.persona !== undefined ? { persona: member.persona } : {}),
 						...(member.cloneFrom !== undefined ? { cloneFrom: member.cloneFrom } : {}),
 						...(member.cloneFocus !== undefined ? { cloneFocus: member.cloneFocus } : {}),
+						...(member.temporary !== undefined ? { temporary: member.temporary } : {}),
+						...(member.departmentTemporary !== undefined ? { departmentTemporary: member.departmentTemporary } : {}),
 						role: (member.role as Role | undefined) ?? "worker",
 						department: targetDept,
 						...(parentDepartment ? { parentDepartment } : {}),

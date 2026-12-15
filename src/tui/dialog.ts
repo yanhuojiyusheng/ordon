@@ -71,6 +71,9 @@ export async function hireApprovalDialog(
 			const deptNote = member.parentDepartment
 				? `${member.parentDepartment}/${departmentLabel(member, lang)}`
 				: departmentLabel(member, lang);
+			const tempNote = member.temporary
+				? pickLang(lang, { en: " [temp]", zh: " [临时]" })
+				: "";
 			const cloneNote = member.cloneFrom
 				? pickLang(lang, { en: ` · cloned from ${member.cloneFrom}`, zh: ` · 克隆自 ${member.cloneFrom}` })
 				: "";
@@ -81,8 +84,8 @@ export async function hireApprovalDialog(
 			const dept = sanitizeCellText(deptNote);
 			const clone = sanitizeCellText(cloneNote);
 			return pickLang(lang, {
-				en: `${code} (${name}) · ${role} · ${dept}${clone}`,
-				zh: `${code}（${name}） · ${role} · ${dept}${clone}`,
+				en: `${code} (${name}) · ${role}${tempNote} · ${dept}${clone}`,
+				zh: `${code}（${name}） · ${role}${tempNote} · ${dept}${clone}`,
 			});
 		}),
 		pickLang(lang, { en: "Esc to defer · reopen with /steward status", zh: "Esc 暂缓 · /steward status 可重新打开" }),

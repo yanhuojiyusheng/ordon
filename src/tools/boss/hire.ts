@@ -26,6 +26,12 @@ const basePersonFields = {
 			description: "Optional: used with cloneFrom; focus hint for the Pi compaction triggered when over 50k tokens (≤300 chars)",
 		}),
 	),
+	temporary: Type.Optional(
+		Type.Boolean({
+			description:
+				"Optional: mark this member as temporary (exempt from permanent span reminders and expansion growth approval; standalone temporary members auto-release when their assigned tasks finish while keeping deliverables and history)",
+		}),
+	),
 };
 
 const staffRoleField = Type.Optional(
@@ -37,11 +43,17 @@ const staffRoleField = Type.Optional(
 
 const departmentSchema = Type.Object({
 	name: Type.String({
-		description: "A standing department name kept across tasks (e.g. R&D / QA / Frontend); never a code directory or technical jargon such as core / runtime",
+		description: "A standing department name kept across tasks (e.g. R&D / QA / Frontend), or a focused task-force name when temporary: true; never a code directory or technical jargon such as core / runtime",
 	}),
 	parent: Type.Optional(
 		Type.String({
-			description: "Optional: parent standing department name (builds multi-level sub-departments directly; may be an existing department or one declared earlier in this batch; subject to maxDepartmentDepth)",
+			description: "Optional: parent department name (builds multi-level sub-departments directly; may be an existing department or one declared earlier in this batch; subject to maxDepartmentDepth; sub-departments under a temporary department must also set temporary: true)",
+		}),
+	),
+	temporary: Type.Optional(
+		Type.Boolean({
+			description:
+				"Optional: create a temporary task-force department (e.g. short-term audit or verification squad). All its members and sub-departments must be temporary (non-temporary hires are refused), it is exempt from permanent span reminders and expansion growth approval, and the whole temporary department auto-dissolves once its manager's task finishes while preserving deliverables, archives, and history",
 		}),
 	),
 	manager: Type.Optional(
@@ -109,7 +121,12 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 		if (!dept.manager && staff.length === 0) {
 			return { ok: false, message: `department "${deptName}" needs at least one of manager or members` };
 		}
+		const deptTemp = dept.temporary;
 		if (dept.manager) {
+			if (deptTemp === true && dept.manager.temporary === false) {
+				return { ok: false, message: `temporary department "${deptName}" cannot hire non-temporary manager "${dept.manager.name}"` };
+			}
+			const effectiveTemp = deptTemp === true ? true : dept.manager.temporary;
 			inputs.push({
 				name: dept.manager.name,
 				codename: dept.manager.codename,
@@ -119,12 +136,18 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 				persona: dept.manager.persona,
 				cloneFrom: dept.manager.cloneFrom,
 				cloneFocus: dept.manager.cloneFocus,
+				...(effectiveTemp !== undefined ? { temporary: effectiveTemp } : {}),
+				...(deptTemp !== undefined ? { departmentTemporary: deptTemp } : {}),
 			});
 		}
 		for (const m of staff) {
 			if ((m as { role?: string }).role === "manager") {
 				return { ok: false, message: `department "${deptName}": put the manager in the manager field, not inside members` };
 			}
+			if (deptTemp === true && m.temporary === false) {
+				return { ok: false, message: `temporary department "${deptName}" cannot hire non-temporary member "${m.name}"` };
+			}
+			const effectiveTemp = deptTemp === true ? true : m.temporary;
 			inputs.push({
 				name: m.name,
 				codename: m.codename,
@@ -134,6 +157,8 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 				persona: m.persona,
 				cloneFrom: m.cloneFrom,
 				cloneFocus: m.cloneFocus,
+				...(effectiveTemp !== undefined ? { temporary: effectiveTemp } : {}),
+				...(deptTemp !== undefined ? { departmentTemporary: deptTemp } : {}),
 			});
 		}
 	}
@@ -148,6 +173,7 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 			persona: m.persona,
 			cloneFrom: m.cloneFrom,
 			cloneFocus: m.cloneFocus,
+			...(m.temporary !== undefined ? { temporary: m.temporary } : {}),
 		});
 	}
 	if (inputs.length === 0) {
@@ -175,8 +201,8 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Batch-recruit team members. Builds standing function departments with manager and members in one departments call, or recruits direct boss members via members; the two can be mixed in one batch with a single approval prompt. Staff to task difficulty and gaps, preferring the reuse of idle members that match. The first batch on an empty team needs approval; with an existing team, hires that keep it under the approval-start size (default 10 members, configurable via hireApprovalMinSize) are admitted without approval; once the team reaches that size, a single batch reaching the growth threshold of current size (default 30%, rounded up, configurable via growthApprovalThreshold; both settings live in .pi/steward/config.json or /steward settings) needs approval; exceeding the hard cap is rejected.",
-		promptSnippet: "Batch-recruit direct members by task difficulty, or staff standing departments in one departments call (supports cloneFrom cloning).",
+			"Batch-recruit team members. Builds standing function departments or temporary task-force departments (temporary: true) with manager and members in one departments call, or recruits direct boss members (standing or temporary: true) via members; the two can be mixed in one batch with a single approval prompt. Standalone temporary members auto-release when their assigned tasks finish; temporary departments cannot hire non-temporary staff and auto-dissolve when their manager's task finishes (deliverables and history are preserved). Staff to task difficulty and gaps, preferring the reuse of idle members that match. The first batch on an empty team needs approval; with an existing team, temporary expansions join directly within maxTeamSize, and permanent hires that keep it under the approval-start size (default 10 members, configurable via hireApprovalMinSize) are admitted without approval; once the team reaches that size, a permanent batch reaching the growth threshold of current size (default 30%, rounded up, configurable via growthApprovalThreshold; both settings live in .pi/steward/config.json or /steward settings) needs approval; exceeding the hard cap is rejected.",
+		promptSnippet: "Batch-recruit direct members or departments (standing or temporary: true; supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task
@@ -200,9 +226,9 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			const canCreateDept = (runtime.config?.maxDepartmentDepth ?? 1) >= 1;
 			const remindThreshold =
 				runtime.config?.directSpanRemindThreshold ?? DEFAULT_CONFIG.directSpanRemindThreshold;
-			const hiredDirect = flattened.inputs.some((m) => !m.department?.trim());
-			if (result.ok && result.status === "admitted" && canCreateDept && hiredDirect && remindThreshold > 0) {
-				const directMembers = runtime.directMembers?.() ?? [];
+			const hiredPermanentDirect = flattened.inputs.some((m) => !m.department?.trim() && m.temporary !== true);
+			if (result.ok && result.status === "admitted" && canCreateDept && hiredPermanentDirect && remindThreshold > 0) {
+				const directMembers = runtime.permanentDirectMembers?.() ?? runtime.directMembers?.() ?? [];
 				if (directMembers.length >= remindThreshold) {
 					const list = directMembers.map((name) => `${runtime.codenameOf(name)}(${name})`).join(", ");
 					// The roster layer already appended `[org suggestion] …` to result.message, so this tool rewrites that same line instead of

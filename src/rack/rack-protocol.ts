@@ -407,6 +407,8 @@ export type RackEvent =
 				persona?: string;
 				cloneFrom?: string;
 				cloneFocus?: string;
+				temporary?: boolean;
+				departmentTemporary?: boolean;
 			}>;
 			fire?: string[];
 	  }
@@ -453,6 +455,7 @@ export type RackEvent =
 			department?: string;
 			manager?: string;
 			members?: string[];
+			temporary?: boolean;
 	  }
 	/** A member syncing or advancing the personal plan snapshot of the current task (without re-anchoring the status block). */
 	| {

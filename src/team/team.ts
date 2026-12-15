@@ -311,6 +311,8 @@ function checkMember(
 		...(typeof value.totalActiveMs === "number" && Number.isFinite(value.totalActiveMs) && value.totalActiveMs >= 0
 			? { totalActiveMs: value.totalActiveMs }
 			: {}),
+		...(value.temporary === true ? { temporary: true } : {}),
+		...(value.autoReleasePending === true ? { autoReleasePending: true } : {}),
 	};
 	return warn ? { ok: true, member, warn } : { ok: true, member };
 }
@@ -329,6 +331,8 @@ function checkRecall(value: unknown): RecallEntry | undefined {
 		firedAt: value.firedAt,
 		deadline: value.deadline,
 		reason,
+		...(typeof value.department === "string" && value.department ? { department: value.department } : {}),
+		...(value.departmentTemporary === true ? { departmentTemporary: true } : {}),
 	};
 }
 
@@ -387,6 +391,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 			manager: typeof value.manager === "string" ? value.manager : "",
 			members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
 			...(parent ? { parent } : {}),
+			...(value.temporary === true ? { temporary: true } : {}),
+			...(value.autoReleasePending === true ? { autoReleasePending: true } : {}),
 		});
 	});
 
@@ -820,6 +826,8 @@ export function hireMember(
 		manager?: string;
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
+		temporary?: boolean;
+		departmentTemporary?: boolean;
 	},
 ): Member {
 	const name = assertSafeName(input.name, "member name");
@@ -830,6 +838,7 @@ export function hireMember(
 	const model = input.model?.trim();
 	const codename = assertCodename(input.codename, name);
 	const department = (input.department ?? "").trim();
+	const temporary = input.temporary === true;
 	const member: Member = {
 		name,
 		codename,
@@ -845,6 +854,7 @@ export function hireMember(
 		}),
 		...(model ? { model } : {}),
 		...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
+		...(temporary ? { temporary: true } : {}),
 	};
 	team.members[name] = member;
 	if (team.tombstones) delete team.tombstones[name];
@@ -855,6 +865,7 @@ export function hireMember(
 	if (member.department) {
 		let dept = team.departments.find((d) => d.name === member.department);
 		const parentDept = input.parentDepartment?.trim();
+		const isDeptTemp = input.departmentTemporary === true || (input.role === "manager" && temporary);
 		if (!dept) {
 			// New department: manager left vacant (boss fills it in later) unless this batch explicitly includes a manager.
 			dept = {
@@ -862,11 +873,17 @@ export function hireMember(
 				manager: input.manager ?? "",
 				members: [],
 				...(parentDept ? { parent: parentDept } : {}),
+				...(isDeptTemp ? { temporary: true } : {}),
 			} satisfies Department;
 			reviveDepartment(team, member.department);
 			team.departments.push(dept);
-		} else if (!dept.parent && parentDept && parentDept !== dept.name) {
-			dept.parent = parentDept;
+		} else {
+			if (!dept.parent && parentDept && parentDept !== dept.name) {
+				dept.parent = parentDept;
+			}
+			if (isDeptTemp && !dept.temporary) {
+				dept.temporary = true;
+			}
 		}
 		if (!dept.members.includes(name)) dept.members.push(name);
 		if (input.manager) dept.manager = input.manager;
@@ -1010,10 +1027,26 @@ export function hireMembers(
 		manager?: string;
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
+		temporary?: boolean;
+		departmentTemporary?: boolean;
 	}>,
 ): Member[] {
 	validateHireMembers(team, paths, inputs);
-	return inputs.map((input) => hireMember(team, paths, input));
+	const tempNewDepts = new Set<string>();
+	for (const input of inputs) {
+		const dept = (input.department ?? "").trim();
+		if (!dept) continue;
+		if (input.departmentTemporary === true || (input.role === "manager" && input.temporary === true)) {
+			tempNewDepts.add(dept);
+		}
+	}
+	return inputs.map((input) => {
+		const dept = (input.department ?? "").trim();
+		const normalized = dept && tempNewDepts.has(dept) && input.departmentTemporary === undefined
+			? { ...input, departmentTemporary: true }
+			: input;
+		return hireMember(team, paths, normalized);
+	});
 }
 
 /** Look a member name up by codename. */
@@ -1046,7 +1079,7 @@ export function addRecall(
 	team: Team,
 	member: Member,
 	reason: "fire" | "suspend",
-	options: { windowMs?: number; now?: number } = {},
+	options: { windowMs?: number; now?: number; departmentTemporary?: boolean } = {},
 ): RecallEntry {
 	const now = options.now ?? Date.now();
 	const deadline = now + (options.windowMs ?? RECALL_WINDOW_MS);
@@ -1057,6 +1090,7 @@ export function addRecall(
 		deadline,
 		reason,
 		...(member.department ? { department: member.department } : {}),
+		...(options.departmentTemporary ? { departmentTemporary: true } : {}),
 	};
 	const rest = (team.recalls ?? []).filter((item) => item.name !== member.name && item.deadline > now);
 	team.recalls = [...rest, entry];

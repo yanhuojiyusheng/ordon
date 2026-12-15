@@ -138,6 +138,10 @@ export interface HireInput {
 	cloneFrom?: string;
 	/** /** Optional: focus hint used when Pi compaction triggers above 50k tokens. */
 	cloneFocus?: string;
+	/** Optional: mark this member as temporary (standalone temporary members auto-release when their own tasks finish). */
+	temporary?: boolean;
+	/** Optional: mark the target department as a temporary task-force department (dissolves automatically when its manager's task finishes). */
+	departmentTemporary?: boolean;
 }
 
 export interface HireResult {
@@ -370,7 +374,7 @@ export interface RuntimeHost {
 	createDepartment(
 		name: string,
 		manager: string,
-		options?: { parent?: string; members?: string[]; actor?: string },
+		options?: { parent?: string; members?: string[]; actor?: string; temporary?: boolean },
 	): Promise<{ ok: boolean; message: string; messageZh?: string; department?: string }>;
 	moveMembers(
 		department: string,
@@ -454,7 +458,17 @@ export interface RuntimeHost {
 	settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; requester?: string; wrapUpWaitMs?: number },
+		options?: {
+			force?: boolean;
+			targetDir?: string;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+			keepWorktree?: boolean;
+			commit?: string;
+			requester?: string;
+			wrapUpWaitMs?: number;
+			skipTempSweep?: boolean;
+		},
 	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
@@ -545,4 +559,13 @@ export interface RuntimeHost {
 	cancelBgTasksOf(owner: string, reason: string): number;
 	/** Execute a `bg_task` start/list/status/cancel request on behalf of `owner` (`"boss"` or a sitting manager). */
 	runBgTask(owner: string, params: BgTaskRequestParams, actorGeneration?: number): BgTaskActionResult;
+	/** Attempt automatic release of a standalone temporary member or automatic dissolve of a temporary department after a task finishes (`outcome === "done"`). */
+	releaseTemporaryAfterTask(
+		target: string,
+		options?: { actor?: string; triggeredByTaskId?: string },
+	): Promise<{ released: boolean; deferred?: boolean; note?: string }>;
+	/** Clear any deferred auto-release marker on a temporary member or temporary department when new work is dispatched to them. */
+	clearAutoReleasePending(target: string): void;
+	/** Re-check deferred temporary releases after a worktree settles or a background task finishes. */
+	sweepDeferredTemporaryReleases(options?: { actor?: string; members?: readonly string[]; departments?: readonly string[] }): Promise<string[]>;
 }

@@ -385,6 +385,18 @@ export function locateMember(team: Team, who: string): Member | undefined {
  */
 export function moveInto(team: Team, department: Department, member: Member, role?: Role): void {
 	const effectiveRole = role ?? member.role;
+	if (department.temporary && !member.temporary) {
+		throw new TeamError(
+			`temporary department "${department.name}" cannot accept non-temporary member "${member.codename}" (${member.name})`,
+			"",
+		);
+	}
+	if (!department.temporary && effectiveRole === "manager" && member.temporary) {
+		throw new TeamError(
+			`standing department "${department.name}" cannot have temporary member "${member.codename}" (${member.name}) as manager`,
+			"",
+		);
+	}
 	if (effectiveRole === "explorer") {
 		const existing = Object.values(team.members).find(
 			(other) => other.name !== member.name && other.role === "explorer" && departmentOf(other) === department.name,
@@ -422,16 +434,26 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 export function createDepartment(
 	team: Team,
 	paths: StewardPaths,
-	input: { name: string; manager: string; parent?: string; maxDepth?: number },
+	input: { name: string; manager: string; parent?: string; maxDepth?: number; temporary?: boolean },
 ): Department {
 	const name = assertDepartmentName(input.name);
 	if (departmentBy(team, name)) throw new TeamError(`department already exists: ${name}`, paths.team);
 	const rawParent = (input.parent ?? "").trim();
 	let parent: string | undefined;
 	const maxDepth = Math.max(1, Math.floor(input.maxDepth ?? DEFAULT_CONFIG.maxDepartmentDepth));
+	const isTemporary = input.temporary === true;
 	if (rawParent) {
 		const parentDept = departmentBy(team, rawParent);
 		if (!parentDept) throw new TeamError(`parent department does not exist: ${rawParent}`, paths.team);
+		const tempAncestor = parentDept.temporary
+			? parentDept
+			: departmentAncestors(team, parentDept.name).find((anc) => anc.temporary === true);
+		if (tempAncestor && !isTemporary) {
+			throw new TeamError(
+				`sub-department "${name}" under temporary department "${tempAncestor.name}" must also be temporary (pass temporary: true)`,
+				paths.team,
+			);
+		}
 		const nextDepth = departmentDepth(team, parentDept.name) + 1;
 		if (nextDepth > maxDepth) {
 			throw new TeamError(
@@ -446,11 +468,24 @@ export function createDepartment(
 		throw new TeamError(`no member "${input.manager}": create the department after hiring a manager, and the manager must already be on duty`, paths.team);
 	}
 	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss cannot serve as a department manager", paths.team);
+	if (isTemporary && !member.temporary) {
+		throw new TeamError(
+			`temporary department "${name}" cannot appoint non-temporary member "${member.codename}" (${member.name}) as manager`,
+			paths.team,
+		);
+	}
+	if (!isTemporary && member.temporary) {
+		throw new TeamError(
+			`standing department "${name}" cannot appoint temporary member "${member.codename}" (${member.name}) as manager`,
+			paths.team,
+		);
+	}
 	const dept: Department = {
 		name,
 		manager: member.name,
 		members: [],
 		...(parent ? { parent } : {}),
+		...(isTemporary ? { temporary: true } : {}),
 	};
 	reviveDepartment(team, name);
 	moveInto(team, dept, member, "manager");
@@ -474,6 +509,18 @@ export function appointManager(
 	const member = locateMember(team, manager);
 	if (!member) throw new TeamError(`no member "${manager}"`, paths.team);
 	if (member.name === "boss" || member.role === "boss") throw new TeamError("boss cannot serve as a department manager", paths.team);
+	if (dept.temporary && !member.temporary) {
+		throw new TeamError(
+			`temporary department "${dept.name}" cannot appoint non-temporary member "${member.codename}" (${member.name}) as manager`,
+			paths.team,
+		);
+	}
+	if (!dept.temporary && member.temporary) {
+		throw new TeamError(
+			`standing department "${dept.name}" cannot appoint temporary member "${member.codename}" (${member.name}) as manager`,
+			paths.team,
+		);
+	}
 	const incumbent = team.members[dept.manager];
 	const previous = incumbent && departmentOf(incumbent) === dept.name ? incumbent : undefined;
 	if (previous && previous.name !== member.name && previous.role === "manager") previous.role = "worker";
@@ -494,12 +541,20 @@ export function appointManager(
  */
 export function checkDepartments(
 	team: Team,
-	pending: ReadonlyArray<{ name: string; role: Role; department?: string; parentDepartment?: string }>,
+	pending: ReadonlyArray<{
+		name: string;
+		role: Role;
+		department?: string;
+		parentDepartment?: string;
+		temporary?: boolean;
+		departmentTemporary?: boolean;
+	}>,
 	options?: { maxDepth?: number },
 ): { ok: true } | { ok: false; reason: string } {
 	const maxDepth = Math.max(1, Math.floor(options?.maxDepth ?? DEFAULT_CONFIG.maxDepartmentDepth));
-	const fresh = new Map<string, boolean>();
+	const freshEntriesByDept = new Map<string, Array<(typeof pending)[number]>>();
 	const freshParents = new Map<string, string | undefined>();
+	const freshExplicitTemp = new Map<string, boolean>();
 	const batchManagersByDept = new Map<string, number>();
 
 	for (const entry of pending) {
@@ -542,6 +597,30 @@ export function checkDepartments(
 					reason: `department "${dept}" already has a serving manager (${existing.manager}); no new manager may be hired into it; use dept({ action: "lead" }) to change the manager`,
 				};
 			}
+			if (existing.temporary) {
+				if (entry.departmentTemporary === false) {
+					return { ok: false, reason: `department "${dept}" is already a temporary department` };
+				}
+				if (entry.temporary !== true) {
+					return {
+						ok: false,
+						reason: `temporary department "${dept}" cannot hire non-temporary member "${entry.name}" (set temporary: true)`,
+					};
+				}
+			} else {
+				if (entry.departmentTemporary === true) {
+					return {
+						ok: false,
+						reason: `department "${dept}" is already a standing department; to add temporary staff, set temporary: true on individual members instead of marking the department temporary`,
+					};
+				}
+				if (entry.role === "manager" && entry.temporary === true) {
+					return {
+						ok: false,
+						reason: `standing department "${dept}" cannot hire temporary member "${entry.name}" as manager`,
+					};
+				}
+			}
 			continue;
 		}
 
@@ -564,28 +643,39 @@ export function checkDepartments(
 			freshParents.set(dept, undefined);
 		}
 
-		const hasManager = pending.some((p) => (p.department ?? "").trim() === dept && p.role === "manager");
-		// A single worker in the whole batch: allowed (they become the department's first member and boss fills the manager post later).
-		// Why not blanket-require "the manager must be in the same batch": boss's common path is hiring a worker first and
-		// then hiring/appointing a manager; a blanket rule would block "hire the worker first" without buying any safety —
-		// creating a department already forces a manager (`createDepartment()`), and this only allows the person to exist first.
-		const solo = pending.length === 1;
-		fresh.set(dept, (fresh.get(dept) ?? false) || hasManager || solo);
+		if (entry.departmentTemporary !== undefined) {
+			if (freshExplicitTemp.has(dept) && freshExplicitTemp.get(dept) !== entry.departmentTemporary) {
+				return { ok: false, reason: `the temporary setting of department "${dept}" differs within the same batch` };
+			}
+			freshExplicitTemp.set(dept, entry.departmentTemporary);
+		}
+
+		const list = freshEntriesByDept.get(dept);
+		if (list) list.push(entry);
+		else freshEntriesByDept.set(dept, [entry]);
 	}
-	for (const [dept] of fresh) {
-		if (!fresh.get(dept)) {
+
+	const freshIsTemp = new Map<string, boolean>();
+	for (const [dept, entries] of freshEntriesByDept) {
+		const explicit = freshExplicitTemp.get(dept);
+		const managerEntry = entries.find((e) => e.role === "manager");
+		if (explicit === false && managerEntry?.temporary === true) {
 			return {
 				ok: false,
-				reason: `new department "${dept}" must include a manager (role: "manager") in the same batch: a department without a manager cannot receive reports and nobody runs it; alternatively leave department blank so the member reports directly to boss`,
+				reason: `standing department "${dept}" cannot hire temporary member "${managerEntry.name}" as manager`,
 			};
 		}
+		const isTemp = explicit === true || (explicit === undefined && managerEntry?.temporary === true);
+		freshIsTemp.set(dept, isTemp);
 	}
-	// Validate the parent's existence, acyclicity and maximum depth for a newly created sub-department.
+
+	// Validate the parent's existence, acyclicity, temporary inheritance, and maximum depth for a newly created sub-department.
 	for (const [dept, parentName] of freshParents) {
 		if (!parentName) continue;
 		const seen = new Set<string>([dept]);
 		let depth = 1;
 		let cur: string | undefined = parentName;
+		let tempAncestorName: string | undefined;
 		while (cur) {
 			if (seen.has(cur)) {
 				return { ok: false, reason: `department hierarchy has a cycle: ${dept} → ${cur}` };
@@ -593,10 +683,17 @@ export function checkDepartments(
 			seen.add(cur);
 			const existingParent = departmentBy(team, cur);
 			if (existingParent) {
+				if (!tempAncestorName) {
+					const foundTemp = existingParent.temporary
+						? existingParent
+						: departmentAncestors(team, existingParent.name).find((anc) => anc.temporary === true);
+					if (foundTemp) tempAncestorName = foundTemp.name;
+				}
 				depth += departmentDepth(team, existingParent.name);
 				break;
 			}
 			if (freshParents.has(cur)) {
+				if (!tempAncestorName && freshIsTemp.get(cur) === true) tempAncestorName = cur;
 				depth += 1;
 				cur = freshParents.get(cur);
 				continue;
@@ -607,6 +704,41 @@ export function checkDepartments(
 			return {
 				ok: false,
 				reason: `department nesting exceeds the limit: at most ${maxDepth} department levels (${maxDepth + 1} management levels including boss); cannot nest sub-department "${dept}" under "${parentName}"`,
+			};
+		}
+		if (tempAncestorName && freshIsTemp.get(dept) !== true) {
+			return {
+				ok: false,
+				reason: `sub-department "${dept}" under temporary department "${tempAncestorName}" must also be temporary (set temporary: true)`,
+			};
+		}
+	}
+
+	for (const [dept, entries] of freshEntriesByDept) {
+		const isTemp = freshIsTemp.get(dept) === true;
+		const hasManager = entries.some((p) => p.role === "manager");
+		if (isTemp) {
+			const nonTemp = entries.find((e) => e.temporary !== true);
+			if (nonTemp) {
+				return {
+					ok: false,
+					reason: `temporary department "${dept}" cannot hire non-temporary member "${nonTemp.name}" (set temporary: true)`,
+				};
+			}
+			if (!hasManager) {
+				return {
+					ok: false,
+					reason: `new temporary department "${dept}" must include a manager (role: "manager") in the same batch: temporary departments dissolve automatically when their manager's task finishes`,
+				};
+			}
+			continue;
+		}
+		// A single worker in the whole batch: allowed for standing departments (they become the department's first member and boss fills the manager post later).
+		const solo = pending.length === 1;
+		if (!hasManager && !solo) {
+			return {
+				ok: false,
+				reason: `new department "${dept}" must include a manager (role: "manager") in the same batch: a department without a manager cannot receive reports and nobody runs it; alternatively leave department blank so the member reports directly to boss`,
 			};
 		}
 	}
@@ -637,10 +769,16 @@ export function alignDepartments(team: Team, warnings?: string[]): void {
 		if (previous) {
 			previous.manager ||= manager;
 			if (!previous.parent && parent) previous.parent = parent;
+			if (dept.temporary === true) previous.temporary = true;
+			if (dept.autoReleasePending === true) previous.autoReleasePending = true;
 		} else {
 			dept.manager = manager;
 			if (parent) dept.parent = parent;
 			else delete dept.parent;
+			if (dept.temporary === true) dept.temporary = true;
+			else delete dept.temporary;
+			if (dept.autoReleasePending === true) dept.autoReleasePending = true;
+			else delete dept.autoReleasePending;
 			distinct.set(dept.name, dept);
 		}
 	}

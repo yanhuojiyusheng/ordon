@@ -18,6 +18,12 @@ const parameters = Type.Object({
 			description: "Names or codenames of existing non-manager members to move (required for move; optional for create)",
 		}),
 	),
+	temporary: Type.Optional(
+		Type.Boolean({
+			description:
+				"Optional (create only): create a temporary task-force sub-department (required under a temporary department; manager and all moved-in members must already be temporary; auto-dissolves when its manager's task finishes)",
+		}),
+	),
 });
 
 export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -60,6 +66,7 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 					...(department ? { department } : {}),
 					...(manager ? { manager } : {}),
 					...(members?.length ? { members } : {}),
+					...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
 				},
 				emit,
 				callHost,

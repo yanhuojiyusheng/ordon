@@ -32,6 +32,12 @@ const parameters = Type.Object({
 			description: "Existing member names or codenames to move into this department (required for move; strongly recommended for create together with same-function direct members)",
 		}),
 	),
+	temporary: Type.Optional(
+		Type.Boolean({
+			description:
+				"Optional (create only): create a temporary task-force department (manager and all moved-in members must already be temporary; required under a temporary parent department; auto-dissolves when its manager's task finishes)",
+		}),
+	),
 });
 
 export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -66,6 +72,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				const result = await runtime.createDepartment(deptName, manager, {
 					...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
 					...(members ? { members } : {}),
+					...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
 				});
 				if (!result.ok) {
 					return {

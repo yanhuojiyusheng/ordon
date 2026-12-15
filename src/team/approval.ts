@@ -25,6 +25,10 @@ export interface HireRequestMember {
 	cloneFrom?: string;
 	/** Optional: focus hint for Pi's auto-compaction above 50k tokens. */
 	cloneFocus?: string;
+	/** True when this member is temporary. */
+	temporary?: boolean;
+	/** Explicit temporary flag for the target department when creating/joining via `departments[]`. */
+	departmentTemporary?: boolean;
 }
 
 export interface HireApplicant {
@@ -85,6 +89,8 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 		...(isThinkingLevel(raw.thinkingLevel) ? { thinkingLevel: raw.thinkingLevel } : {}),
 		...(typeof raw.cloneFrom === "string" && raw.cloneFrom.trim() ? { cloneFrom: raw.cloneFrom.trim() } : {}),
 		...(typeof raw.cloneFocus === "string" && raw.cloneFocus.trim() ? { cloneFocus: raw.cloneFocus.trim() } : {}),
+		...(raw.temporary === true ? { temporary: true } : {}),
+		...(typeof raw.departmentTemporary === "boolean" ? { departmentTemporary: raw.departmentTemporary } : {}),
 	};
 }
 
@@ -354,7 +360,8 @@ export function reconcileApproval(paths: StewardPaths, config: StewardConfig, wa
 				for (const entry of request.members) delete team.members[entry.name];
 			}
 			const first = isEmptyTeam(Object.keys(team.members).length);
-			const verdict = evaluateHire(team, config, request.members.length);
+			const temporaryCount = request.members.filter((m) => m.temporary === true).length;
+			const verdict = evaluateHire(team, config, request.members.length, { temporaryCount });
 			//  Whether or not the first-batch flag changes, backfill the zh counterpart so the approval panel reads the Chinese original in a zh UI.
 			const refreshed = first === request.first && request.reasonZh === verdict.reasonZh
 				? request

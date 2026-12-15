@@ -91,6 +91,10 @@ export interface Member {
 	usageWatermark?: { usage: MemberUsage; cost: MemberCost };
 	/** Historical accumulated active runtime (ms, kept across restarts/reloads/pauses). */
 	totalActiveMs?: number;
+	/** True when this member is temporary (exempt from permanent span reminders; standalone temporary members auto-release when their tasks finish). */
+	temporary?: boolean;
+	/** True when a standalone temporary member's task finished but auto-release was deferred (e.g. waiting on an unmerged worktree or running bg_task). */
+	autoReleasePending?: boolean;
 }
 
 export interface Department {
@@ -100,6 +104,10 @@ export interface Department {
 	members: string[];
 	/** Optional parent department name (empty/undefined = L1 department directly under boss). */
 	parent?: string;
+	/** True when this is a temporary task-force department (all members and sub-departments must be temporary; dissolves automatically when its manager's task finishes). */
+	temporary?: boolean;
+	/** True when this temporary department's manager finished their task but auto-dissolve was deferred (e.g. waiting on unmerged worktrees or open subordinate tasks). */
+	autoReleasePending?: boolean;
 }
 
 export interface Team {
@@ -175,6 +183,8 @@ export interface RecallEntry {
 	reason: "fire" | "suspend";
 	/** The original department recorded when the department was dissolved; a whole-department recall needs it. */
 	department?: string;
+	/** Whether the suspended department was a temporary department (preserved across whole-department recall). */
+	departmentTemporary?: boolean;
 }
 
 export interface MemberStatus {

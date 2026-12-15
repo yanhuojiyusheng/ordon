@@ -352,7 +352,7 @@ export function parseHireArgs(
 export function renderRoster(
 	rows: ReturnType<StewardRuntime["lines"]>,
 	focus?: string,
-	departments?: ReadonlyArray<{ name: string; parent?: string; depth?: number }>,
+	departments?: ReadonlyArray<{ name: string; parent?: string; depth?: number; temporary?: boolean }>,
 	lang: StewardLanguage = "en",
 ): string[] {
 	const metaByDept = new Map((departments ?? []).map((d) => [d.name, d]));
@@ -362,17 +362,19 @@ export function renderRoster(
 		const meta = department ? metaByDept.get(department) : undefined;
 		const depth = department ? Math.max(1, meta?.depth ?? 1) : 0;
 		const indent = depth > 1 ? "  ".repeat(depth - 1) : "";
+		const deptTempTag = meta?.temporary ? tr(lang, " [temp]", " [临时]") : "";
 		const heading = depth > 1 && meta?.parent
-			? tr(lang, `${indent}└─ "${department}" department (under ${meta.parent})`, `${indent}└─ 「${department}」部门（隶属 ${meta.parent}）`)
-			: `${indent}${departmentLabel({ department }, lang)}`;
+			? tr(lang, `${indent}└─ "${department}"${deptTempTag} department (under ${meta.parent})`, `${indent}└─ 「${department}」${deptTempTag}部门（隶属 ${meta.parent}）`)
+			: `${indent}${departmentLabel({ department }, lang)}${deptTempTag}`;
 		// The roster text also reaches `ctx.ui.notify` (status/switch), which renders straight into the terminal: strip C0/C1 the way
 		// `sanitizeCellText` does for the panel, so a forged team.json cannot clear the screen from a codename or department name.
 		return [
 			sanitizeCellText(heading),
 			...group.map(({ member, number }) => {
 				const marker = member.name === focus ? "▸ " : "  ";
+				const tempTag = member.temporary ? tr(lang, " [temp]", " [临时]") : "";
 				const tool = member.currentTool ? ` · ${member.currentTool}` : "";
-				return `${indent}${marker}${number}. ${sanitizeCellText(member.codename)}(${sanitizeCellText(member.name)}) · ${sanitizeCellText(member.role)} · ${sanitizeCellText(member.state)}${sanitizeCellText(tool)}`;
+				return `${indent}${marker}${number}. ${sanitizeCellText(member.codename)}(${sanitizeCellText(member.name)}) · ${sanitizeCellText(member.role)}${tempTag} · ${sanitizeCellText(member.state)}${sanitizeCellText(tool)}`;
 			}),
 		];
 	});
@@ -398,6 +400,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			const manager = sanitizeCellText(d.manager);
 			const members = d.members.map((m) => sanitizeCellText(m));
 			const parentTag = parent ? tr(lang, ` (under ${parent})`, `（隶属 ${parent}）`) : "";
+			const tempTag = d.temporary ? tr(lang, " [temp]", " [临时]") : "";
 			const leadText = d.vacancy
 				? tr(
 					lang,
@@ -409,8 +412,8 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 			const list = members.join(sep) || tr(lang, "(no members)", "（无成员）");
 			return tr(
 				lang,
-				`${prefix}"${name}"${parentTag}· ${leadText} · ${list}`,
-				`${prefix}「${name}」${parentTag}· ${leadText} · ${list}`,
+				`${prefix}"${name}"${tempTag}${parentTag}· ${leadText} · ${list}`,
+				`${prefix}「${name}」${tempTag}${parentTag}· ${leadText} · ${list}`,
 			);
 		});
 		const directList = direct.length

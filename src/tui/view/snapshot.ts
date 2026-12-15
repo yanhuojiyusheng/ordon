@@ -209,6 +209,7 @@ export function buildViewSnapshot(
 			...(wt ? { worktreeBranch: wt } : {}),
 			...(memberPlan ? { plan: memberPlan } : {}),
 			...(planTotal && planTotal > 0 ? { planDone: planDone ?? 0, planTotal } : {}),
+			...(member.temporary ? { temporary: true } : {}),
 			activity: feed.activityOf(member.name, now),
 		};
 	};
@@ -249,6 +250,7 @@ export function buildViewSnapshot(
 					...(dept.parent ? { parent: dept.parent } : {}),
 					depth,
 					pathLabel,
+					...(dept.temporary ? { temporary: true } : {}),
 				},
 			),
 		);
@@ -367,7 +369,7 @@ function makeDepartmentView(
 	vacancy: boolean,
 	handoverCount: number,
 	members: MemberView[],
-	tree?: { parent?: string; depth?: number; pathLabel?: string },
+	tree?: { parent?: string; depth?: number; pathLabel?: string; temporary?: boolean },
 ): DepartmentView {
 	let runningCount = 0;
 	let alertCount = 0;
@@ -381,6 +383,7 @@ function makeDepartmentView(
 		...(tree?.parent ? { parent: tree.parent } : {}),
 		...(tree?.depth !== undefined ? { depth: tree.depth } : {}),
 		...(tree?.pathLabel ? { pathLabel: tree.pathLabel } : {}),
+		...(tree?.temporary ? { temporary: true } : {}),
 		manager,
 		vacancy,
 		handoverCount,

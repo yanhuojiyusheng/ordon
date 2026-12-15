@@ -377,7 +377,7 @@ export function toolArgsPath(args: Record<string, unknown> | undefined): string 
 export interface StewardCommandDeps {
 	runtime: {
 		members(): string[];
-		lines(): Array<{ name: string; codename: string; role: string; department: string; state: string; currentTool?: string }>;
+		lines(): Array<{ name: string; codename: string; role: string; department: string; state: string; currentTool?: string; temporary?: boolean }>;
 		costReport(): CostReportRow[];
 		costRoster?(): import("../workflow/activity.js").ActivityRosterEntry[];
 		syncBossUsage?(
@@ -419,11 +419,11 @@ export interface StewardCommandDeps {
 		createDepartment(
 			name: string,
 			manager: string,
-			options?: { parent?: string; members?: string[] },
+			options?: { parent?: string; members?: string[]; temporary?: boolean },
 		): Promise<{ ok: boolean; message: string }>;
 		moveMembers?(department: string, members: string[]): Promise<{ ok: boolean; message: string; moved?: string[] }>;
 		appointManager(department: string, manager: string): Promise<{ ok: boolean; message: string }>;
-		departmentLines(): Array<{ name: string; parent?: string; depth?: number; manager: string; members: string[]; vacancy: boolean }>;
+		departmentLines(): Array<{ name: string; parent?: string; depth?: number; manager: string; members: string[]; vacancy: boolean; temporary?: boolean }>;
 		// Leave and recall: dissolving a department returns an archive path; recall only checks the seated hard cap.
 		suspendDepartment(department: string, note?: string): Promise<{ ok: boolean; message: string; archive?: string }>;
 		recall(target: string, options?: { department?: boolean }): Promise<{ ok: boolean; message: string }>;

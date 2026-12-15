@@ -590,8 +590,9 @@ function drawDepartments(
 		const parentSuffix = col.dept.parent
 			? (palette.ascii ? ` <-${col.dept.parent}` : ` ↖${col.dept.parent}`)
 			: "";
+		const tempBadge = col.dept.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : "";
 		const parts = [
-			`${treePrefix}${col.dept.label}${parentSuffix} ${fill(lang, TXT.unit.people, { n: col.dept.members.length })}`,
+			`${treePrefix}${col.dept.label}${tempBadge}${parentSuffix} ${fill(lang, TXT.unit.people, { n: col.dept.members.length })}`,
 		];
 		if (col.dept.runningCount > 0) parts.push(`${palette.ascii ? "*" : "●"}${col.dept.runningCount}`);
 		if (col.dept.alertCount > 0) parts.push(`${palette.ascii ? "!" : "⚠"}${col.dept.alertCount}`);
@@ -739,7 +740,8 @@ function drawMemberCard(
 
 		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
 		const mgrTag = card.isManager ? `${palette.icons.manager} ` : "";
-		const head = `${icon} ${mgrTag}${member.codename}·${roleLabel(member.role, lang)}`;
+		const tempTag = member.temporary ? pickLang(lang, { en: "[temp] ", zh: "[临时] " }) : "";
+		const head = `${icon} ${mgrTag}${tempTag}${member.codename}·${roleLabel(member.role, lang)}`;
 		const headStyle: CellStyle = flash
 			? { ...deptBorder, bold: true, inverse: true }
 			: selected
@@ -784,8 +786,9 @@ function drawMemberCard(
 	}
 
 	const mgrPrefix = card.isManager ? `${palette.icons.manager} ` : "";
+	const tempBadge = member.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : "";
 	const planBadge = member.planTotal && member.planTotal > 0 ? ` [${member.planDone ?? 0}/${member.planTotal}]` : "";
-	const title = ` ${mgrPrefix}${member.codename} · ${roleLabel(member.role, lang)}${planBadge} `;
+	const title = ` ${mgrPrefix}${member.codename} · ${roleLabel(member.role, lang)}${tempBadge}${planBadge} `;
 
 	canvas.drawBox(x, y, w, h, borderStyle, {
 		kind: borderKind,
@@ -905,7 +908,8 @@ function drawListMode(
 		const rightW = rightStr ? Math.min(visibleWidth(rightStr), Math.floor(w / 2)) : 0;
 		const leftW = Math.max(1, w - rightW);
 
-		const prefix = `${selected ? ">" : " "}${icon} ${member.codename}·${roleLabel(member.role, lang)} ${deptTag} ${member.currentTool ?? latestMemberLine(member) ?? stVis.label}`;
+		const tempTag = member.temporary ? pickLang(lang, { en: "[temp] ", zh: "[临时] " }) : "";
+		const prefix = `${selected ? ">" : " "}${icon} ${tempTag}${member.codename}·${roleLabel(member.role, lang)} ${deptTag} ${member.currentTool ?? latestMemberLine(member) ?? stVis.label}`;
 		const leftStyle = selected
 			? palette.deptStyle(member.department, allDeptNames, { bold: true, inverse: true })
 			: stVis.style;
@@ -1029,7 +1033,7 @@ function drawDetailPane(
 				: isBoss
 					? fill(lang, TXT.detail.bossTitle, { icon: palette.icons.boss })
 					: member
-						? ` ${member.codename} (${member.name}) · ${roleLabel(member.role, lang)} · ${memberDeptLabel} `
+						? ` ${member.codename} (${member.name}) · ${roleLabel(member.role, lang)}${member.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : ""} · ${memberDeptLabel} `
 						: fill(lang, TXT.detail.fallbackTitle, { id: state.detailId ?? "" });
 	const rightTitle =
 		detailMode === "task_detail" && roleTasks.length > 0

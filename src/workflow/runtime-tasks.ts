@@ -3468,10 +3468,6 @@ export class TaskController {
 
 		const remainingForTarget = this.assignedTasksOf(target);
 		this.host.refreshMemberPlanStatus(target);
-		// Only a cancelled-and-voided ticket needs an immediate forced re-anchor to interrupt the old target; a regular acceptance finish (done) is pure convergence,
-		// so it uses the non-forced sync and does not break the 50k~96k prefix cache in the final round right after a member submits.
-		await this.host.syncMemberContext(target, outcome === "cancelled");
-		this.host.broadcastMemberContexts(false);
 
 		this.host.emitViz({
 			kind: "message",
@@ -3485,48 +3481,62 @@ export class TaskController {
 			summary: `${actionLabel} (moved out of the task directory)${summaryNote}`,
 		});
 
-		const memberTracker = this.host.tracker.get(target);
-		const memberStatus = memberTracker?.state ?? "idle";
-		const runningFinishedTask = memberTracker?.taskId === cleanId;
-		const hasActiveRemaining = remainingForTarget.some((r) => r.state === "active");
-		const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
-		const notice = `[steward] Task ${cleanId} was ${actionLabel} by ${actorLabel}${summaryNote}. ${remainingForTarget.length === 0 ? "No tasks remain; you may stay idle." : `${remainingForTarget.length} task(s) of yours are still in flight (see the latest [TASKS] status block).`}`;
-		if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
-			// A regular acceptance finish (done) always uses a silent `pool.say` that records history without waking: the member has already submitted, no empty round needs to be pulled up to answer "got it",
-			// and the next concurrently running task is not interrupted; only a cancelled-and-voided ticket whose member is still running/waiting on other active tasks gets `pool.insert` to stop and redirect.
-			const shouldWake =
-				outcome === "cancelled" &&
-				!abortedFinishedTurn &&
-				!hasQueuedOnlyOnFinishedTurn &&
-				(memberStatus === "running" || (memberStatus === "waiting" && !runningFinishedTask && hasActiveRemaining));
-			if (shouldWake) {
-				void this.host.pool.insert(target, notice).catch(() => {});
-			} else {
-				void this.host.pool.say(target, notice).catch(() => {});
+		const tempRelease =
+			outcome === "done"
+				? await this.host.releaseTemporaryAfterTask(target, { actor, triggeredByTaskId: cleanId })
+				: { released: false };
+
+		if (!tempRelease.released) {
+			// Only a cancelled-and-voided ticket needs an immediate forced re-anchor to interrupt the old target; a regular acceptance finish (done) is pure convergence,
+			// so it uses the non-forced sync and does not break the 50k~96k prefix cache in the final round right after a member submits.
+			await this.host.syncMemberContext(target, outcome === "cancelled");
+			this.host.broadcastMemberContexts(false);
+
+			const memberTracker = this.host.tracker.get(target);
+			const memberStatus = memberTracker?.state ?? "idle";
+			const runningFinishedTask = memberTracker?.taskId === cleanId;
+			const hasActiveRemaining = remainingForTarget.some((r) => r.state === "active");
+			const hasQueuedOnlyOnFinishedTurn = runningFinishedTask && !hasActiveRemaining && remainingForTarget.length > 0;
+			const notice = `[steward] Task ${cleanId} was ${actionLabel} by ${actorLabel}${summaryNote}. ${remainingForTarget.length === 0 ? "No tasks remain; you may stay idle." : `${remainingForTarget.length} task(s) of yours are still in flight (see the latest [TASKS] status block).`}`;
+			if (this.host.team.members[target] && !this.host.stoppingMembers.has(target)) {
+				// A regular acceptance finish (done) always uses a silent `pool.say` that records history without waking: the member has already submitted, no empty round needs to be pulled up to answer "got it",
+				// and the next concurrently running task is not interrupted; only a cancelled-and-voided ticket whose member is still running/waiting on other active tasks gets `pool.insert` to stop and redirect.
+				const shouldWake =
+					outcome === "cancelled" &&
+					!abortedFinishedTurn &&
+					!hasQueuedOnlyOnFinishedTurn &&
+					(memberStatus === "running" || (memberStatus === "waiting" && !runningFinishedTask && hasActiveRemaining));
+				if (shouldWake) {
+					void this.host.pool.insert(target, notice).catch(() => {});
+				} else {
+					void this.host.pool.say(target, notice).catch(() => {});
+				}
 			}
 		}
 
 		let worktreeHint = "";
-		if (wt) {
-			const validity = inspectWorktreeValidity(wt);
+		const remainingWt = wt ? this.host.worktreeOf(cleanId) : undefined;
+		if (remainingWt) {
+			const validity = inspectWorktreeValidity(remainingWt);
 			if (outcome === "cancelled") {
 				worktreeHint = validity.valid
 					? actor === "boss"
-						? `\n[worktree] The task was cancelled but its isolated directory ${wt.path} (branch ${wt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, call worktree({ action: "drop", taskId: "${cleanId}", force: true }) to force a cleanup.`
-						: `\n[worktree] The task was cancelled but its isolated directory ${wt.path} (branch ${wt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, report to boss for a forced drop.`
-					: `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) is invalid (${validity.reason}); call worktree({ action: "drop", taskId: "${cleanId}" }) or worktree({ action: "prune" }) to clean it up.`;
+						? `\n[worktree] The task was cancelled but its isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, call worktree({ action: "drop", taskId: "${cleanId}", force: true }) to force a cleanup.`
+						: `\n[worktree] The task was cancelled but its isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, report to boss for a forced drop.`
+					: `\n[worktree] The isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) is invalid (${validity.reason}); call worktree({ action: "drop", taskId: "${cleanId}" }) or worktree({ action: "prune" }) to clean it up.`;
 			} else if (!validity.valid) {
-				worktreeHint = `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) is invalid (${validity.reason}); call worktree({ action: "drop", taskId: "${cleanId}" }) or worktree({ action: "prune" }) to clean it up.`;
+				worktreeHint = `\n[worktree] The isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) is invalid (${validity.reason}); call worktree({ action: "drop", taskId: "${cleanId}" }) or worktree({ action: "prune" }) to clean it up.`;
 			} else if (actor === "boss") {
-				worktreeHint = `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) has unmerged content (${validity.reason}); handle it with worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) (pass force: true for a forced drop).`;
+				worktreeHint = `\n[worktree] The isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) has unmerged content (${validity.reason}); handle it with worktree({ action: "show" | "merge" | "drop", taskId: "${cleanId}" }) (pass force: true for a forced drop).`;
 			} else {
-				worktreeHint = `\n[worktree] The isolated directory ${wt.path} (branch ${wt.branch || "none"}) has unmerged content (${validity.reason}); report to boss for acceptance/merge, or let boss force a drop.`;
+				worktreeHint = `\n[worktree] The isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) has unmerged content (${validity.reason}); report to boss for acceptance/merge, or let boss force a drop.`;
 			}
 		}
 
 		this.host.onChange();
 		if (closeReportWarning) this.host.onWarning(closeReportWarning);
 		const mergeNote = mergeReceiptNote ? `\n[merge] ${mergeReceiptNote}` : "";
+		const tempNote = tempRelease.note ? `\n${tempRelease.note}` : "";
 		return {
 			ok: true,
 			taskId: cleanId,
@@ -3537,7 +3547,7 @@ export class TaskController {
 			...(cascadedTaskIds.length > 0 ? { cascadedTaskIds } : {}),
 			message: `Task ${cleanId} of ${codename} ${actionLabel}${
 				closeReportWarning ? "" : ` (removed from their [TASKS] status block; report: ${reportPath})`
-			}.${mergeNote}${cascadeNote}${worktreeHint}`,
+			}.${mergeNote}${cascadeNote}${worktreeHint}${tempNote}`,
 		};
 	}
 
@@ -5459,6 +5469,9 @@ export class TaskController {
 		if (mutation.applied && autoClosedSnapshot) {
 			// The closed ticket disappears from the explorer's [TASKS] without a forced re-anchor (pure convergence, like a done finish).
 			void this.host.syncMemberContext(target, false).catch(() => {});
+			void this.host
+				.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
+				.catch(() => {});
 		}
 		// The paused record is **not** dropped here: it is the only credential for "this ticket is waiting during the pause", and dropping it would make the summary falsely report
 		// "restored 0" and let the member out of the pause gate. Wrap-up is left uniformly to the next `resume`'s existing on-disk filter
@@ -6274,7 +6287,12 @@ export class TaskController {
 				!this.host.isPaused &&
 				!cancellation.signal.aborted
 			) {
-				await this.host.pool.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS }).catch(() => undefined);
+				const tempRelease = await this.host
+					.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
+					.catch(() => ({ released: false as const }));
+				if (!tempRelease.released) {
+					await this.host.pool.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS }).catch(() => undefined);
+				}
 			}
 		} else if (
 			!pending.settledByFinish &&

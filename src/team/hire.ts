@@ -90,7 +90,12 @@ export function approvalBatchThreshold(current: number, growthApprovalThreshold:
  *   e.g. 3 or more at once with 10 members) needs approval; below that it joins directly.
  * - A total above maxTeamSize → hard refusal, approval cannot override it.
  */
-export function evaluateHire(team: Team, config: StewardConfig, batch = 1): HireVerdict {
+export function evaluateHire(
+	team: Team,
+	config: StewardConfig,
+	batch = 1,
+	options?: { temporaryCount?: number },
+): HireVerdict {
 	const current = Object.keys(team.members).length;
 	const next = current + batch;
 	if (next > config.maxTeamSize) {
@@ -113,6 +118,23 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		};
 	}
 
+	const temporaryCount = Math.min(
+		batch,
+		Math.max(0, Math.trunc(Number.isFinite(options?.temporaryCount) ? (options?.temporaryCount ?? 0) : 0)),
+	);
+	const permanentCount = batch - temporaryCount;
+
+	// Temporary expansion on an existing team skips growth-rate approval (still bounded by maxTeamSize above).
+	if (temporaryCount > 0 && permanentCount === 0) {
+		return {
+			allowed: true,
+			needsApproval: false,
+			smallQuota: true,
+			reason: `temporary expansion: ${current}→${next} (+${temporaryCount} temporary, ≤ maxTeamSize ${config.maxTeamSize})`,
+			reasonZh: `临时增援：${current}→${next}（+${temporaryCount} 名临时成员，≤ 硬上限 ${config.maxTeamSize}）`,
+		};
+	}
+
 	const approvalMinSize =
 		typeof config.hireApprovalMinSize === "number" && Number.isFinite(config.hireApprovalMinSize) && config.hireApprovalMinSize >= 1
 			? Math.floor(config.hireApprovalMinSize)
@@ -128,21 +150,24 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		};
 	}
 
-	const growth = batch / current;
+	const effectiveBatch = temporaryCount > 0 ? permanentCount : batch;
+	const growth = effectiveBatch / current;
 	const thresholdBatch = approvalBatchThreshold(current, config.growthApprovalThreshold);
-	const overGrowth = batch >= thresholdBatch;
+	const overGrowth = effectiveBatch >= thresholdBatch;
 	const smallQuota = !overGrowth;
 
 	const growthText = pct(growth);
 	const threshold = thresholdPhrase(current, config.growthApprovalThreshold);
+	const tempSuffixEn = temporaryCount > 0 ? ` (+${temporaryCount} temporary exempt)` : "";
+	const tempSuffixZh = temporaryCount > 0 ? `（另含 ${temporaryCount} 名临时成员豁免）` : "";
 
 	if (!overGrowth) {
 		return {
 			allowed: true,
 			needsApproval: false,
 			smallQuota: true,
-			reason: `small growth: ${current}→${next} (batch ${batch} < ${thresholdBatch}, ${threshold.en}, +${growthText})`,
-			reasonZh: `小幅增长：${current}→${next}（本批 ${batch} 人 < ${thresholdBatch}，${threshold.zh}，+${growthText}）`,
+			reason: `small growth: ${current}→${next} (batch ${effectiveBatch} < ${thresholdBatch}, ${threshold.en}, +${growthText})${tempSuffixEn}`,
+			reasonZh: `小幅增长：${current}→${next}（本批 ${effectiveBatch} 人 < ${thresholdBatch}，${threshold.zh}，+${growthText}）${tempSuffixZh}`,
 		};
 	}
 
@@ -150,8 +175,8 @@ export function evaluateHire(team: Team, config: StewardConfig, batch = 1): Hire
 		allowed: true,
 		needsApproval: true,
 		smallQuota,
-		reason: `batch ${batch}: ${threshold.en}, +${growthText}`,
-		reasonZh: `本批 ${batch} 人：${threshold.zh}，+${growthText}`,
+		reason: `batch ${effectiveBatch}: ${threshold.en}, +${growthText}${tempSuffixEn}`,
+		reasonZh: `本批 ${effectiveBatch} 人：${threshold.zh}，+${growthText}${tempSuffixZh}`,
 	};
 }
 

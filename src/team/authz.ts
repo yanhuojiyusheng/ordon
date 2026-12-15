@@ -482,6 +482,8 @@ export function applyHire(
 		manager?: string;
 		model?: string;
 		thinkingLevel?: ThinkingLevel;
+		temporary?: boolean;
+		departmentTemporary?: boolean;
 	}>,
 	hired: (t: Team, p: StewardPaths, i: typeof inputs) => Member[],
 	options?: { maxDepth?: number; warnings?: string[] },

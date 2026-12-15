@@ -203,6 +203,8 @@ export interface MemberView {
 	planTotal?: number;
 	/** Activity counts over the last 60s in 5s buckets (always 12 slots). */
 	activity: number[];
+	/** True when this member is temporary. */
+	temporary?: boolean;
 }
 
 export interface DepartmentView {
@@ -215,6 +217,8 @@ export interface DepartmentView {
 	depth?: number;
 	/** Full hierarchy path label (e.g. `eng/cache`, used by list and detail views). */
 	pathLabel?: string;
+	/** True when this is a temporary task-force department. */
+	temporary?: boolean;
 	manager?: string;
 	vacancy: boolean;
 	handoverCount: number;
