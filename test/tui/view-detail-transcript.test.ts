@@ -899,49 +899,66 @@ it("view/detail: dedupes multi-line live streaming text once and reports the exa
 
 	// 4) Performance boundary: 20 max-size folded blocks (~480k chars) and a single 160-block selection must render within a
 	// frame budget now that counting rows is single-pass (previously each loop rescanned the remainder with visibleWidth).
-	const measure = (blocks: number, line: string): { elapsedMs: number; out: string } => {
+	// A single timing sample is noisy under full-suite host contention (scheduler preemption or a GC pause). Take the median
+	// of 3 identical renders instead of the best sample: a transient spike cannot fail a healthy run, while a real
+	// regression that slows most samples still fails the unchanged frame budget. If the first two samples agree (both pass
+	// or both fail), the median is already decided, so skip the third render.
+	const PERF_SAMPLES = 3;
+	const median = (values: number[]): number => {
+		const sorted = [...values].sort((a, b) => a - b);
+		const mid = Math.floor(sorted.length / 2);
+		return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
+	};
+	const measure = (blocks: number, line: string, limitMs: number): { elapsedMs: number; out: string; samples: number } => {
 		const transcript: TranscriptEntry[] = Array.from({ length: blocks }, (_, i) => ({
 			kind: "tool_result",
 			label: `bash-${i}`,
 			isError: false,
 			lines: [line],
 		}));
-		const startedAt = performance.now();
-		const out = renderViewLines(snap, layout, palette, {
-			now: 10_000,
-			selectedId: "m1",
-			detailId: "m1",
-			detailScroll: 0,
-			detailTranscript: transcript,
-			showHelp: false,
-			filter: "all",
-			timelineMode: "compact",
-			timelineCursor: 0,
-			arrows: [],
-			lang: "en",
-		} satisfies RenderState)
-			.map((l) => stripTerminalSequences(l))
-			.join("\n");
-		return { elapsedMs: performance.now() - startedAt, out };
+		const elapsed: number[] = [];
+		let out = "";
+		for (let sample = 0; sample < PERF_SAMPLES; sample++) {
+			const startedAt = performance.now();
+			const rendered = renderViewLines(snap, layout, palette, {
+				now: 10_000,
+				selectedId: "m1",
+				detailId: "m1",
+				detailScroll: 0,
+				detailTranscript: transcript,
+				showHelp: false,
+				filter: "all",
+				timelineMode: "compact",
+				timelineCursor: 0,
+				arrows: [],
+				lang: "en",
+			} satisfies RenderState)
+				.map((l) => stripTerminalSequences(l))
+				.join("\n");
+			elapsed.push(performance.now() - startedAt);
+			if (sample === 0) out = rendered;
+			if (elapsed.length === 2 && (elapsed[0]! < limitMs) === (elapsed[1]! < limitMs)) break;
+		}
+		return { elapsedMs: median(elapsed), out, samples: elapsed.length };
 	};
-	const perf20 = measure(20, "y".repeat(tokenChars));
+	const perf20 = measure(20, "y".repeat(tokenChars), 50);
 	expect(perf20.out).toContain("press e to expand");
 	// Measured 3ms on the dev host after the single-pass ASCII walk; 50ms is one frame budget headroom and still catches an O(n²) relapse.
-	expect(perf20.elapsedMs, `20×24k ASCII folded render took ${Math.round(perf20.elapsedMs)}ms`).toBeLessThan(50);
+	expect(perf20.elapsedMs, `20×24k ASCII folded render median of ${perf20.samples} took ${Math.round(perf20.elapsedMs)}ms`).toBeLessThan(50);
 
-	const perf160 = measure(160, "y".repeat(tokenChars));
+	const perf160 = measure(160, "y".repeat(tokenChars), 50);
 	// 160 blocks is the reviewer's frame-budget scenario: measured 14ms locally after the fix, so 50ms is the hard ceiling.
-	expect(perf160.elapsedMs, `160×24k ASCII folded render took ${Math.round(perf160.elapsedMs)}ms`).toBeLessThan(50);
+	expect(perf160.elapsedMs, `160×24k ASCII folded render median of ${perf160.samples} took ${Math.round(perf160.elapsedMs)}ms`).toBeLessThan(50);
 
 	// Non-ASCII (CJK) rows: the bounded slice candidate keeps the exact-count walk O(n) instead of rescanning the
 	// remainder; measured 44ms (20 blocks) and 127ms (80 blocks) locally after the ANSI-boundary alignment, so the
 	// budgets leave headroom on slower CI while still failing the old O(n²) walk (606ms / 2.4s).
 	const cjkLine = "\u5b57".repeat(tokenChars);
-	const cjk20 = measure(20, cjkLine);
+	const cjk20 = measure(20, cjkLine, 180);
 	expect(cjk20.out).toContain("press e to expand");
-	expect(cjk20.elapsedMs, `20×24k CJK folded render took ${Math.round(cjk20.elapsedMs)}ms`).toBeLessThan(180);
-	const cjk80 = measure(80, cjkLine);
-	expect(cjk80.elapsedMs, `80×24k CJK folded render took ${Math.round(cjk80.elapsedMs)}ms`).toBeLessThan(350);
+	expect(cjk20.elapsedMs, `20×24k CJK folded render median of ${cjk20.samples} took ${Math.round(cjk20.elapsedMs)}ms`).toBeLessThan(180);
+	const cjk80 = measure(80, cjkLine, 350);
+	expect(cjk80.elapsedMs, `80×24k CJK folded render median of ${cjk80.samples} took ${Math.round(cjk80.elapsedMs)}ms`).toBeLessThan(350);
 
 	// A trailing ANSI reset + U+200B at an exact row boundary must stay on the same row (no phantom extra row).
 	const nearBoundary = "\u5b57".repeat(Math.floor(contentW / 2));
