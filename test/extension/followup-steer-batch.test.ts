@@ -586,3 +586,77 @@ it("steward boss hooks: agent_settled keeps boss running while Pi has pending me
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+it("steward deliverToBoss strips leading blank lines before pi.sendUserMessage so Pi Follow-up previews never render blank", async () => {
+	const { default: registerSteward } = __load1;
+	const dir = mkdtempSync(join(tmpdir(), "steward-deliver-first-line-"));
+	const origStart = StewardRuntime.prototype.start;
+	const captured: StewardRuntime[] = [];
+	StewardRuntime.prototype.start = function patchedStart(...args) {
+		captured.push(this);
+		return origStart.apply(this, args);
+	};
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "" }]);
+		saveTeam(paths, team);
+
+		const handlers = new Map<string, Array<(payload: unknown, ctx: unknown) => unknown>>();
+		const tools = new Map<string, { name: string; execute(...args: unknown[]): Promise<unknown> }>();
+		const userMsgs: Array<{ text: string; opts: unknown }> = [];
+		const pi = {
+			registerCommand: () => {},
+			registerTool: (def: { name: string; execute(...args: unknown[]): Promise<unknown> }) => {
+				tools.set(def.name, def);
+			},
+			on: (ev: string, fn: (payload: unknown, ctx: unknown) => unknown) => {
+				const list = handlers.get(ev) ?? [];
+				list.push(fn);
+				handlers.set(ev, list);
+			},
+			sendMessage: () => {},
+			sendUserMessage: (text: string, opts?: unknown) => {
+				userMsgs.push({ text, opts });
+			},
+			getActiveTools: () => [],
+			setActiveTools: () => {},
+			appendEntry: () => {},
+		};
+		registerSteward(pi as unknown as ExtensionAPI);
+		const ctx = {
+			cwd: dir,
+			isIdle: () => true,
+			hasPendingMessages: () => false,
+			sessionManager: { getSessionId: () => "sess-deliver-first-line", getBranch: () => [] },
+			ui: { notify: () => {}, setWidget: () => {}, setStatus: () => {} },
+		};
+		const emitHook = async (ev: string, payload: unknown) => {
+			for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+		};
+		try {
+			await emitHook("before_agent_start", { systemPrompt: "" });
+			await mustGet(tools, "get_task", "the get_task tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
+			const rt = captured.at(-1);
+			expect(rt, "tool execution should boot the runtime").toBeTruthy();
+			const deliverToBoss = (
+				rt as unknown as { options: { deliverToBoss: (text: string, delivery?: string) => boolean } }
+			).options.deliverToBoss;
+
+			expect(deliverToBoss("   \n\r\n  ", "queue"), "whitespace-only payload must be refused").toBe(false);
+			expect(userMsgs).toHaveLength(0);
+
+			expect(deliverToBoss("\n\n[Capacity] direct: w 1/4\n[Tail-alert] Direct straggler w1", "queue")).toBe(true);
+			expect(userMsgs).toHaveLength(1);
+			const sent = userMsgs[0]!;
+			expect(sent.text.split("\n")[0], "first line handed to Pi Follow-up queue must be non-empty").toBe("[Capacity] direct: w 1/4");
+			expect(sent.text).toBe("[Capacity] direct: w 1/4\n[Tail-alert] Direct straggler w1");
+			expect(sent.opts).toEqual({ deliverAs: "followUp" });
+		} finally {
+			await emitHook("session_shutdown", { reason: "exit" });
+		}
+	} finally {
+		StewardRuntime.prototype.start = origStart;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

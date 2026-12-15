@@ -12,6 +12,7 @@ import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js"
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import {
 	createTailAlertWake,
+	joinCapacityFooter,
 	planCapacityFooter,
 	TAIL_ALERT_WAKE_MAX_RETRIES,
 	TAIL_ALERT_WAKE_RETRY_MS,
@@ -186,6 +187,9 @@ export class DeliveryController {
 		if (!retry) this.tailWakeRetries = 0;
 		this.cancelTailAlertWake();
 		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		// While boss is already running a turn, defer standalone wakes until boss leaves `running` (`setBossState`);
+		// otherwise crossing timers bypass `followUpBatcher` and stack stale standalone follow-ups in Pi's TUI queue.
+		if (this.host.bossState === "running") return;
 		const input = this.buildCapacityInput(owner);
 		if (!input) return;
 		const wake = createTailAlertWake(
@@ -209,6 +213,10 @@ export class DeliveryController {
 
 	private fireTailAlertWake(): void {
 		if (this.host.closing || this.host.stopped || this.host.isPaused) return;
+		if (this.host.bossState === "running") {
+			this.cancelTailAlertWake();
+			return;
+		}
 		// `armWake: false`: this render is not a real footer, so it must not arm or reset the retry budget; this turn alone
 		// decides the next arm below.
 		const decorated = this.decorateOutboundPayload("boss", "", { armWake: false });
@@ -286,7 +294,7 @@ export class DeliveryController {
 			const text = capacity?.text && items.length === 1
 				? capacity.text
 				: capacity?.footer && index === items.length - 1
-					? `${stripCapacityFooter(entry.text)}${capacity.footer}`
+					? joinCapacityFooter(stripCapacityFooter(entry.text), capacity.footer)
 					: entry.text;
 			const item = {
 				kind: entry.kind ?? "receipt",
@@ -392,7 +400,7 @@ export class DeliveryController {
 			// that would reset the retry budget on every single attempt and turn `MAX_RETRIES` into a no-op.
 			if (options.armWake !== false) this.armTailAlertWake(owner);
 			return {
-				text: planned.footer ? `${clean}${planned.footer}` : clean,
+				text: joinCapacityFooter(clean, planned.footer),
 				commit: planned.commit,
 				release: planned.release,
 				footer: planned.footer,

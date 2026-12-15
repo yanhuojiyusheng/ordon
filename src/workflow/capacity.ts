@@ -32,7 +32,7 @@ export const TAIL_ALERT_WAKE_MAX_RETRIES = 3;
 export const TAIL_IDLE_RATIO_THRESHOLD = 0.6;
 
 const MAX_TRACKED_ALERTS = 128;
-const CAPACITY_FOOTER_RE = /\n\n\[Capacity\][^\n]*(?:\n\[Tail-alert\][^\n]*)?$/;
+const CAPACITY_FOOTER_RE = /(?:^|\n\n)\[Capacity\][^\n]*(?:\n\[Tail-alert\][^\n]*)?$/;
 
 export interface CapacityTaskView {
 	taskId: string;
@@ -696,11 +696,20 @@ export function buildCapacityFooter(input: CapacityInput): string {
 	return planned.footer;
 }
 
+/**
+ * Join an outbound body with a `[Capacity]` footer without leaving leading blank lines when the body is empty
+ * (Pi's `Follow-up:` / `Steering:` queue banner renders only the first line up to `\n`).
+ */
+export function joinCapacityFooter(body: string, footer: string): string {
+	if (!footer) return body;
+	return body.trim() ? `${body}${footer}` : footer.replace(/^\n+/, "");
+}
+
 /** Append a fresh `[Capacity]` / `[Tail-alert]` footer to an outbound Boss/Manager wake-up payload (idempotent across retries). */
 export function appendCapacityFooter(payload: string, input: CapacityInput): string {
 	const base = stripCapacityFooter(payload);
 	const footer = buildCapacityFooter(input);
-	return footer ? `${base}${footer}` : base;
+	return joinCapacityFooter(base, footer);
 }
 
 /**

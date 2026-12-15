@@ -12,8 +12,10 @@ import {
 	appendCapacityFooter,
 	buildCapacityFooter,
 	createTailAlertWake,
+	joinCapacityFooter,
 	nextTailAlertDueAt,
 	planCapacityFooter,
+	stripCapacityFooter,
 	TAIL_ALERT_COOLDOWN_MS,
 	TAIL_ALERT_LEASE_MS,
 	TAIL_ALERT_WAKE_MAX_RETRIES,
@@ -949,6 +951,7 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 		expect(tailAlertWakes(), "nothing is due before the 15-minute crossing").toHaveLength(0);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(tailAlertWakes(), "the crossing itself wakes the boss").toHaveLength(1);
+		expect(tailAlertWakes()[0]!.split("\n")[0], "standalone wake must start with a non-empty first line so Pi Follow-up preview is never blank").toMatch(/^\[Capacity\] /);
 		expect(tailAlertWakes()[0]).toContain('[Tail-alert] Cross-department bottleneck in "dev"');
 		expect((tailAlertWakes()[0]!.match(/\[Capacity\]/g) ?? []).length).toBe(1);
 
@@ -1478,6 +1481,105 @@ it("runtime delivery: a failed manager insert and follow-up flush replay the han
 		expect((joined.match(/\[Capacity\]/g) ?? []).length).toBe(1);
 		expect(joined).toContain(`[Tail-alert] ${t1.taskId} awaits your acceptance`);
 	} finally {
+		await rt.stopAndWait();
+	}
+});
+
+it("capacity footer: standalone empty-body payloads omit leading blank lines and round-trip through stripCapacityFooter", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-cap-standalone-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	tailWakeTestTeam(paths, true);
+	const team = loadTeam(paths);
+	const now = 2_000_000;
+	const input = {
+		owner: "boss",
+		team,
+		tasks: [
+			{
+				taskId: "t-standalone-1",
+				target: "w1",
+				assigner: "dev-lead",
+				state: "active" as const,
+				createdAt: now - TAIL_LONG_TASK_MS - 1_000,
+			},
+		],
+		now,
+	};
+
+	const standalone = appendCapacityFooter("", input);
+	expect(standalone.startsWith("[Capacity] "), `standalone footer must not start with leading newlines: ${JSON.stringify(standalone)}`).toBe(true);
+	expect(standalone).toContain('[Tail-alert] Cross-department bottleneck in "dev"');
+	expect(stripCapacityFooter(standalone), "stripCapacityFooter must remove a standalone footer cleanly").toBe("");
+	expect(appendCapacityFooter("  \n\n", input), "whitespace-only body must also omit leading blank lines").toBe(standalone);
+	expect(appendCapacityFooter(standalone, input), "re-applying appendCapacityFooter to a standalone wake must stay idempotent").toBe(standalone);
+	expect(joinCapacityFooter("hello", "\n\n[Capacity] x")).toBe("hello\n\n[Capacity] x");
+	expect(joinCapacityFooter("", "\n\n[Capacity] x")).toBe("[Capacity] x");
+});
+
+it("runtime tail-alert wake: defers while boss is running, skips auto-wake on abort, and delivers one non-blank wake on normal settle", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-running-defer-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+		{ name: "w3", codename: "Cora", role: "worker", department: "" },
+		{ name: "w4", codename: "Dax", role: "worker", department: "" },
+		{ name: "w5", codename: "Eli", role: "worker", department: "" },
+		{ name: "w6", codename: "Fay", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossPayloads: string[] = [];
+	let rt!: StewardRuntime;
+	rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-tail-running-defer",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			// Mirror steward.ts markBossWaking(): synchronously flip boss back to running when a wake is delivered.
+			rt.setBossState("running");
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	vi.useFakeTimers();
+	try {
+		rt.start();
+		// Two sibling direct stragglers cross 15m together while 4/6 (66.7%) staff sit idle — the exact topology that
+		// previously pushed two blank standalone Follow-up rows into Pi while boss was still Working.
+		await rt.createTask("w1", "Long sibling task A");
+		await rt.createTask("w2", "Long sibling task B");
+		await vi.advanceTimersByTimeAsync(0);
+		bossPayloads.length = 0;
+
+		rt.setBossState("running");
+		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS + 60_000);
+		expect(bossPayloads, "no standalone tail-alert wake may pile up in Pi's Follow-up queue while boss is running").toHaveLength(0);
+
+		// User aborts the running turn (Esc): stay idle without immediately re-waking boss.
+		rt.setBossState("idle", { skipTailWake: true });
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(bossPayloads, "aborting boss must not auto-wake immediately").toHaveLength(0);
+
+		// On a subsequent normal turn settle into waiting, exactly one wake fires with a non-empty first line, and the
+		// second overdue sibling stays deferred because markBossWaking flipped boss back to running.
+		rt.setBossState("running");
+		rt.setBossState("waiting");
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(bossPayloads, "normal settle delivers exactly one wake instead of stacking both overdue siblings").toHaveLength(1);
+		const wake = bossPayloads[0]!;
+		expect(wake.split("\n")[0], `first line must be non-empty for Pi Follow-up preview: ${JSON.stringify(wake)}`).toMatch(/^\[Capacity\] /);
+		expect(wake).toContain("[Tail-alert] Long-tail bottleneck on");
+	} finally {
+		vi.useRealTimers();
 		await rt.stopAndWait();
 	}
 });

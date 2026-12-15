@@ -275,6 +275,7 @@ export class StewardRuntime {
 	private releaseTaskSession: (() => void) | undefined;
 	private stoppingMembers = new Set<string>();
 	private sendingHandovers = new Map<string, Promise<number>>();
+	private started = false;
 	private stopped = false;
 	private readonly worktrees: WorktreeCoordinator;
 	private readonly planState: PlanState;
@@ -596,6 +597,7 @@ export class StewardRuntime {
 	}
 
 	start(): void {
+		this.started = true;
 		this.tracker.hydrate();
 		this.tracker.start();
 		if (expireRecalls(this.team).length > 0) this.save();
@@ -883,6 +885,7 @@ export class StewardRuntime {
 		if (this.replayedBoss.length > 0) this.delivery.persistBossCopies(this.replayedBoss);
 		this.delivery.persistLeftoverMemberBuffers();
 		this.tracker.flushActiveDurations();
+		this.started = false;
 		this.stopped = true;
 		this.closing = true;
 		this.paused = false;
@@ -3047,8 +3050,11 @@ export class StewardRuntime {
 
 	// // ---- Member dynamic `[STEWARD ACTIVE]` status blocks and rack lifecycle ----
 
-	setBossState(state: string): void {
-		if (state === "running") this.delivery.cancelIdleCoalesce("boss");
+	setBossState(state: string, options?: { skipTailWake?: boolean }): void {
+		if (state === "running") {
+			this.delivery.cancelIdleCoalesce("boss");
+			this.delivery.cancelTailAlertWake();
+		}
 		if (this.bossLiveState === state) return;
 		const prev = this.bossLiveState;
 		this.bossLiveState = state;
@@ -3058,6 +3064,9 @@ export class StewardRuntime {
 		}
 		if (state === "waiting" || state === "idle") {
 			this.checkWaitStalls();
+			if (this.started && prev === "running" && !options?.skipTailWake) {
+				this.delivery.armTailAlertWake("boss");
+			}
 		}
 		// // Boss's live state is no longer written into the member `[TEAM]` or the scope, so boss starting and stopping every turn does not broadcast to everyone and break the member cache.
 	}

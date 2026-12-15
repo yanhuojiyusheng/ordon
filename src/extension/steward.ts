@@ -1225,11 +1225,15 @@ export default function (pi: ExtensionAPI) {
 				idleCoalesceMs: IDLE_COALESCE_MS,
 				idleCoalesceMaxMs: IDLE_COALESCE_MAX_MS,
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
+					// Pi's queued-message banner (`Follow-up:` / `Steering:`) uses `TruncatedText`, which shows only the first line
+					// before `\n`. Strip any leading blank lines so a queued message never renders as a blank `Follow-up:` row.
+					const normalized = text.replace(/^(?:[ \t]*\r?\n)+/, "");
+					if (!normalized.trim()) return false;
 					// Land in the boss session as role:"user" instead of inventing a custom message — the boss can keep working next turn.
 					// sendUserMessage delivers synchronously and throws by itself when the session has been swapped; catching the exception here is enough.
 					try {
 						// steer = insert into the current turn immediately; queue/auto wait for this turn to end by default (the runtime switches to steer for urgent cases).
-						pi.sendUserMessage(text, { deliverAs: delivery === "steer" ? "steer" : "followUp" });
+						pi.sendUserMessage(normalized, { deliverAs: delivery === "steer" ? "steer" : "followUp" });
 					} catch {
 						// No recipient (session closed/switched): do not pretend it was delivered — the runtime puts it back into the buffer accordingly and retries when delivery is possible.
 						return false;
@@ -1972,7 +1976,8 @@ export default function (pi: ExtensionAPI) {
 		if (event.aborted) {
 			cancelBossWait();
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
-			runtime?.setBossState("idle");
+			// User aborted the foreground turn: stay idle rather than letting a due `[Tail-alert]` immediately auto-wake boss.
+			runtime?.setBossState("idle", { skipTailWake: true });
 			return;
 		}
 		if (ctx.hasPendingMessages?.()) {
