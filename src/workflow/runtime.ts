@@ -885,6 +885,7 @@ export class StewardRuntime {
 		// A failed buffer write restores the entries into the replay queue, which the quit branch drops: park identical copies for the next startup.
 		if (this.replayedBoss.length > 0) this.delivery.persistBossCopies(this.replayedBoss);
 		this.delivery.persistLeftoverMemberBuffers();
+		this.tasks.flushPendingBossMetrics();
 		this.tracker.flushActiveDurations();
 		this.started = false;
 		this.stopped = true;
@@ -2884,6 +2885,7 @@ export class StewardRuntime {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
 		const resolved = locate(this.team, target)?.name ?? target;
+		if (resolved === "boss") this.tasks.flushPendingBossMetrics();
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(text, brief, this.cwd);
 		const created = await this.insert(resolved, payload, {
@@ -4176,6 +4178,10 @@ export class StewardRuntime {
 
 	taskMetrics(): TaskMetricRecord[] {
 		return readTaskMetrics(this.paths);
+	}
+
+	flushPendingBossMetrics(finishedAt?: number): boolean {
+		return this.tasks.flushPendingBossMetrics(finishedAt);
 	}
 
 	usageOf(member: string): { usage: MemberUsage; cost: MemberCost } {

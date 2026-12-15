@@ -274,6 +274,9 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	if (trimmed.startsWith("[steward 批量回执") || trimmed.startsWith("[steward batch receipt")) {
 		return { kind: "receipt", from: "system" };
 	}
+	if (trimmed.startsWith("[Capacity]") || trimmed.startsWith("[Tail-alert]")) {
+		return { kind: "receipt", from: "tail_alert" };
+	}
 	if (
 		trimmed.startsWith("[steward 等待到期") ||
 		trimmed.startsWith("[steward] 等待到期") ||

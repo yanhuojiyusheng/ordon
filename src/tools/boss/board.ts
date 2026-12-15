@@ -108,8 +108,8 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 					details: { length: text.length },
 				};
 			}
-			const blocked = runtime.blockedFromEditing();
-			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
+			// Root board writes land under `.pi/steward/` (not repository source) and `boss.md` instructs Boss to seed
+			// goals/boundaries on the root board right after `create_task({ target: "boss" })`, even before first `hire`.
 			const applied = applyBoardMutation(runtime.readBoard(), params);
 			if (!applied.ok) {
 				return {

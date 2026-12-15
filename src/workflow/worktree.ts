@@ -328,6 +328,21 @@ export function isDirty(dir: string): boolean {
 	return result.stdout.trim().length > 0;
 }
 
+/**
+ * Whether `dir`'s git working tree is currently mid-merge/rebase/cherry-pick/revert or holds unmerged index entries.
+ * Used to exempt Boss's root merge-conflict resolution from the active-worktree edit guard.
+ */
+export function hasActiveGitMergeConflict(dir: string): boolean {
+	const gitDirRes = git(dir, ["rev-parse", "--git-dir"]);
+	if (!gitDirRes.ok || !gitDirRes.stdout.trim()) return false;
+	const gitDir = resolve(dir, gitDirRes.stdout.trim());
+	for (const marker of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]) {
+		if (existsSync(join(gitDir, marker))) return true;
+	}
+	const unmerged = git(dir, ["diff", "--name-only", "--diff-filter=U"]);
+	return unmerged.ok && unmerged.stdout.trim().length > 0;
+}
+
 /** How many writers make isolation worthwhile: two or more changing at once, otherwise a single worker never steps on itself. */
 export const MIN_PARALLEL_WRITERS = 2;
 

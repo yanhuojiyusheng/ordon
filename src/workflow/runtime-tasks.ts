@@ -552,9 +552,64 @@ export class TaskController {
 	private readonly unresumedTaskIds = new Set<string>();
 	/** Cumulative foreground Boss usage watermark already written to `metrics.jsonl` by previous root task settlements. */
 	private bossMetricWatermark: { usage: MemberUsage; cost: number } | undefined;
+	/**
+	 * Deferred Boss root-task metric awaiting the end of the foreground turn (`agent_settled`): when Boss calls
+	 * `finish_task` mid-turn, the trailing user-summary LLM turn runs immediately afterwards, so flushing on settle
+	 * bills the summary turn to the settled root task instead of omitting it or leaking it into the next root task.
+	 */
+	private pendingBossRootMetric:
+		| { taskId: string; status: "done" | "cancelled"; startedAt: number; title?: string; rootTaskId?: string }
+		| undefined;
 
 	constructor(host: RuntimeHost) {
 		this.host = host;
+	}
+
+	private writeBossRootMetric(
+		pending: { taskId: string; status: "done" | "cancelled"; startedAt: number; title?: string; rootTaskId?: string },
+		finishedAt: number,
+	): boolean {
+		try {
+			const bossAfter = this.host.options.getBossUsage?.();
+			if (!bossAfter) return false;
+			const before = this.bossMetricWatermark ?? { usage: { ...ZERO_USAGE }, cost: 0 };
+			const deltaUsage = usageDelta(before.usage, bossAfter.usage);
+			const deltaCost = Math.max(0, bossAfter.cost - before.cost);
+			this.bossMetricWatermark = { usage: { ...bossAfter.usage }, cost: bossAfter.cost };
+			if (deltaUsage.total <= 0 && deltaCost <= 0) return false;
+			const startedAt = Math.min(pending.startedAt, finishedAt);
+			appendTaskMetric(this.host.paths, {
+				version: 1,
+				taskId: pending.taskId,
+				member: "boss",
+				codename: "boss",
+				role: "boss",
+				department: "",
+				status: pending.status,
+				startedAt,
+				finishedAt,
+				durationMs: Math.max(0, finishedAt - startedAt),
+				usage: deltaUsage,
+				cost: deltaCost,
+				worktree: false,
+				retries: 0,
+				round: 1,
+				...(bossAfter.model ? { model: bossAfter.model } : {}),
+				...(pending.title ? { title: pending.title } : {}),
+				...(pending.rootTaskId ? { rootTaskId: pending.rootTaskId } : {}),
+			});
+			return true;
+		} catch {
+			// A failed Boss metrics persist does not block finish or settle.
+			return false;
+		}
+	}
+
+	flushPendingBossMetrics(finishedAt = Date.now()): boolean {
+		const pending = this.pendingBossRootMetric;
+		if (!pending) return false;
+		this.pendingBossRootMetric = undefined;
+		return this.writeBossRootMetric(pending, finishedAt);
 	}
 
 	loadAssignedTasks(): void {
@@ -1184,6 +1239,9 @@ export class TaskController {
 			: "";
 		const storedReworkText = `${cleanText}${prevDeliverableNote}`;
 		const reworkMessage = `[rework from ${fromLabel}]${taskHeader}\n${storedReworkText}`;
+		const reworkInsertMessage = initialRec.plan
+			? `${reworkMessage}\n(Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).)`
+			: reworkMessage;
 		const sessionId = this.host.options.sessionId;
 		const memberDirNow = this.host.pool.memberDir(target.name);
 
@@ -1555,7 +1613,7 @@ export class TaskController {
 					this.host.pending.set(outcome.id, outcome.plan.pending);
 					let inserted = false;
 					try {
-						await this.host.pool.insert(target.name, reworkMessage, undefined, talkStreaming);
+						await this.host.pool.insert(target.name, reworkInsertMessage, undefined, talkStreaming);
 						inserted = true;
 					} catch {
 						inserted = false;
@@ -1608,7 +1666,7 @@ export class TaskController {
 			} else if (this.mayDeliver(outcome, { sent: false }, misses)) {
 				let sent = false;
 				try {
-					const insertCall = this.host.pool.insert(target.name, reworkMessage, undefined, talkStreaming);
+					const insertCall = this.host.pool.insert(target.name, reworkInsertMessage, undefined, talkStreaming);
 					await (!mutation ? raceAbort(insertCall, signal) : insertCall);
 					sent = true;
 				} catch {
@@ -3014,39 +3072,18 @@ export class TaskController {
 							// A failed metrics persist does not block finish.
 						}
 					} else if (target === "boss") {
-						try {
-							const bossAfter = this.host.options.getBossUsage?.();
-							if (bossAfter) {
-								const before = this.bossMetricWatermark ?? { usage: { ...ZERO_USAGE }, cost: 0 };
-								const deltaUsage = usageDelta(before.usage, bossAfter.usage);
-								const deltaCost = Math.max(0, bossAfter.cost - before.cost);
-								this.bossMetricWatermark = { usage: { ...bossAfter.usage }, cost: bossAfter.cost };
-								if (deltaUsage.total > 0 || deltaCost > 0) {
-									const startedAt = snap.createdAt ?? finishedAt;
-									appendTaskMetric(this.host.paths, {
-										version: 1,
-										taskId: cleanId,
-										member: "boss",
-										codename: "boss",
-										role: "boss",
-										department: "",
-										status: outcome === "cancelled" ? "cancelled" : "done",
-										startedAt,
-										finishedAt,
-										durationMs: Math.max(0, finishedAt - startedAt),
-										usage: deltaUsage,
-										cost: deltaCost,
-										worktree: false,
-										retries: 0,
-										round: 1,
-										...(bossAfter.model ? { model: bossAfter.model } : {}),
-										...(snap.title ? { title: snap.title } : {}),
-										...(snap.rootTaskId ? { rootTaskId: snap.rootTaskId } : {}),
-									});
-								}
-							}
-						} catch {
-							// A failed Boss metrics persist does not block finish.
+						const bossMetricSpec = {
+							taskId: cleanId,
+							status: outcome === "cancelled" ? ("cancelled" as const) : ("done" as const),
+							startedAt: snap.createdAt ?? finishedAt,
+							...(snap.title ? { title: snap.title } : {}),
+							...(snap.rootTaskId ? { rootTaskId: snap.rootTaskId } : {}),
+						};
+						this.flushPendingBossMetrics(finishedAt);
+						if (this.host.bossState === "running") {
+							this.pendingBossRootMetric = bossMetricSpec;
+						} else {
+							this.writeBossRootMetric(bossMetricSpec, finishedAt);
 						}
 					}
 				},
@@ -5017,7 +5054,7 @@ export class TaskController {
 			// Skip that last segment only when it is confirmed to be the latest rework body in the ledger; on a mismatch (the contract was edited again) rather carry the whole segment than silently drop the body.
 			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
 			const supplemental = keep.join("\n\n").trim();
-			const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text).`;
+			const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text). Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).`;
 			const readOnlyReworkNote = pending.readOnly
 				? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 				: undefined;

@@ -348,7 +348,7 @@ export function advancePlanSteps(
 	if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) {
 		return {
 			ok: false,
-			message: `No active plan exists yet for this task; create one first with plan({ steps: [...] }) (${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps).`,
+			message: `No active plan exists for this task (previous plan is cleared on rework); create one with plan({ steps: [...] }) (${PLAN_MIN_STEPS}-${PLAN_MAX_STEPS} steps) before calling advance.`,
 		};
 	}
 	const ticks = Math.max(1, Math.min(PLAN_MAX_STEPS, Math.floor(count)));

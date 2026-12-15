@@ -21,6 +21,7 @@ import { loadConfig } from "../project/config.js";
 import { overrideSystemPreambleSections, ROLE_PREAMBLES } from "../rack/member-cwd.js";
 import {
 	containsWorktreeNodeModulesSymlinkCommand,
+	isManagerRootRepoWritePath,
 	isPureSleepCommand,
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
@@ -40,6 +41,7 @@ import { messageFrom, StewardRuntime, type PauseResult, type ReloadTask, type Re
 import { IDLE_COALESCE_MAX_MS, IDLE_COALESCE_MS, type QueuedFollowUp } from "../workflow/followup-batch.js";
 import { readTasks } from "../workflow/task-journal.js";
 import { appendTextToToolResultContent, PlanReminderTracker, selectUnfinishedPlanTask } from "../workflow/task-plan.js";
+import { hasActiveGitMergeConflict, isScratchWorktree } from "../workflow/worktree.js";
 import { registerBossTools } from "../tools/boss/index.js";
 import {
 	collectAvailableSkills,
@@ -266,6 +268,50 @@ export function bossBashGuard(record: ToolCallRecord): { block: true; reason: st
 		return { block: true, reason: WORKTREE_PURE_SLEEP_BLOCK_REASON };
 	}
 	return undefined;
+}
+
+export interface BossActiveWorktreeGuardDeps {
+	/** Repository / project working directory for the foreground Boss session. */
+	cwd: string;
+	/** Live non-scratch task/department worktrees currently open under this team. */
+	activeWorktrees: ReadonlyArray<{ taskId: string; branch: string }>;
+	/** Whether the root repo is currently resolving an active git merge/squash/rebase conflict. */
+	hasRootConflict?: () => boolean;
+}
+
+/**
+ * Guard against Boss directly editing repository files via `write` / `edit` while active isolated child worktrees
+ * exist: editing and committing on the root main branch behind in-flight worktrees pollutes the baseline and causes
+ * avoidable merge conflicts.
+ *
+ * Exemptions:
+ * - No active non-scratch worktrees (`activeWorktrees.length === 0`): allowed (tiny direct edits / solo wrap-up);
+ * - Paths outside the repository root or inside `.pi/steward/tmp/` / `.pi/steward/patches/`: allowed;
+ * - Active root merge/squash/rebase conflict (`hasRootConflict()`): allowed so Boss can resolve merge conflicts.
+ */
+export function bossActiveWorktreeEditGuard(
+	record: ToolCallRecord,
+	deps: BossActiveWorktreeGuardDeps,
+): { block: true; reason: string } | undefined {
+	const name = record.toolName ?? "";
+	if (name !== "write" && name !== "edit") return undefined;
+	if (deps.activeWorktrees.length === 0) return undefined;
+	const targetPath = toolArgsPath(toolCallArgs(record));
+	if (!targetPath) return undefined;
+	if (!isManagerRootRepoWritePath(targetPath, deps.cwd)) return undefined;
+	if (deps.hasRootConflict?.()) return undefined;
+	const preview = deps.activeWorktrees
+		.slice(0, 4)
+		.map((wt) => `${wt.taskId} (${wt.branch})`)
+		.join(", ");
+	const more = deps.activeWorktrees.length > 4 ? ` +${deps.activeWorktrees.length - 4} more` : "";
+	return {
+		block: true,
+		reason:
+			`Refused: cannot directly ${name} repository files while ${deps.activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}). ` +
+			"Editing root source behind in-flight worktrees pollutes the baseline and triggers avoidable merge conflicts. " +
+			"Delegate the change via create_task(..., { isolate: true }) / rework_task, or merge/settle the active worktrees first (writes under .pi/steward/tmp/ and active root merge-conflict resolution remain allowed).",
+	};
 }
 
 /**
@@ -1566,6 +1612,16 @@ export default function (pi: ExtensionAPI) {
 			if (gate) return gate;
 			return undefined;
 		}
+		if (runtime && (name === "write" || name === "edit")) {
+			const activeRuntime = runtime;
+			const activeWorktrees = activeRuntime.worktreeList().filter((wt) => !isScratchWorktree(wt));
+			const wtBlocked = bossActiveWorktreeEditGuard(record, {
+				cwd: activeRuntime.cwd,
+				activeWorktrees,
+				hasRootConflict: () => hasActiveGitMergeConflict(activeRuntime.cwd),
+			});
+			if (wtBlocked) return wtBlocked;
+		}
 		if (!SELF_EDIT_TOOLS.has(name)) return undefined;
 		const path = toolArgsPath(toolCallArgs(record));
 		// Record stray edits that happened without a confirmed plan, for the boss's run state.
@@ -1574,6 +1630,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (event, ctx) => {
+		if (ctx) lastCtx = ctx;
+		runtime?.flushPendingBossMetrics();
 		const sessionId = event?.reason === "reload" ? ctx?.sessionManager?.getSessionId?.() : undefined;
 		const bossTiming = viewFeed.flushBossTiming();
 		runtime?.persistBossTiming(bossTiming);
@@ -1964,6 +2022,8 @@ export default function (pi: ExtensionAPI) {
 		return undefined;
 	});
 	pi.on("agent_settled", (event, ctx) => {
+		lastCtx = ctx;
+		runtime?.flushPendingBossMetrics();
 		bossAwaitingReply = false;
 		ui?.refresh();
 		const bossTiming = viewFeed.onBossSettled(undefined, event.aborted ? { forceIdle: true } : undefined);
