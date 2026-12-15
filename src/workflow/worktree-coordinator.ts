@@ -764,6 +764,19 @@ export class WorktreeCoordinator {
 					return { en: `refusing to ${verb.en} ${taskId}: ${note.en}`, zh: `拒绝${verb.zh} ${taskId}：${note.zh}` };
 				}
 			}
+			if (!incremental && action === "merge" && !isDepartmentWorktree(record)) {
+				const ledgerRow = readTaskLedger(this.paths).get(taskId);
+				const delivered = Boolean(ledgerRow && (ledgerRow.state === "pending_review" || ledgerRow.reportedDone === true));
+				if (!delivered) {
+					const activeHolders = activeHoldersOf(record.path);
+					if (activeHolders.length > 0) {
+						return {
+							en: `refusing to merge ${taskId}: task ${taskId} is not finished yet (${activeHolders.join(", ")} is still actively working in ${record.path}); wait for deliver before merging.`,
+							zh: `拒绝合并 ${taskId}：任务 ${taskId} 还未完成（${activeHolders.join("、")} 仍在 ${record.path} 中执行该任务），请等成员 deliver 交付后再合并。`,
+						};
+					}
+				}
+			}
 			if (
 				action === "merge" &&
 				targetRecord &&

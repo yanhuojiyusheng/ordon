@@ -316,6 +316,17 @@ export function siblingManagersOf(team: Team, member: Member): Member[] {
 
 /** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
+	if (member.role === "explorer") {
+		const existing = Object.values(team.members).find(
+			(other) => other.name !== member.name && other.role === "explorer" && departmentOf(other) === DIRECT,
+		);
+		if (existing) {
+			throw new TeamError(
+				`boss direct tier already has explorer "${existing.name}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+				"",
+			);
+		}
+	}
 	const from = departmentOf(member);
 	if (from) {
 		const old = departmentBy(team, from);
@@ -373,6 +384,18 @@ export function locateMember(team: Team, who: string): Member | undefined {
  * When `role` is passed it changes too (creating a department / filling a vacancy is an appointment, and an appointment is a promotion).
  */
 export function moveInto(team: Team, department: Department, member: Member, role?: Role): void {
+	const effectiveRole = role ?? member.role;
+	if (effectiveRole === "explorer") {
+		const existing = Object.values(team.members).find(
+			(other) => other.name !== member.name && other.role === "explorer" && departmentOf(other) === department.name,
+		);
+		if (existing) {
+			throw new TeamError(
+				`department "${department.name}" already has explorer "${existing.name}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+				"",
+			);
+		}
+	}
 	// The department object must already be in team.departments: pushing to it before moving is a common pattern (used once in this file),
 	// but forgetting the push produces a ghost state where "the person hangs on a department that does not exist".
 	if (!team.departments.includes(department)) team.departments.push(department);

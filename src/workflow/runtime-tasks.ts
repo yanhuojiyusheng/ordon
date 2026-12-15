@@ -4131,6 +4131,9 @@ export class TaskController {
 		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
 			throw new Error(`Task ${taskId} already exists`);
 		}
+		if (targetMember?.role === "reviewer") {
+			this.assertNoUnfrozenWorktreeReview(text, opts.parentTaskId);
+		}
 		const warnings = this.collectFileOverlapWarnings(target, opts.files);
 		const isUserDirect = opts.sender === "user" && !opts.assigner;
 		const fromId = isUserDirect ? "user" : (opts.assigner ?? "boss");
@@ -4363,6 +4366,28 @@ export class TaskController {
 		}
 		this.host.onChange();
 		return talkResult;
+	}
+
+	/** Refuse dispatching an independent reviewer to a live unfrozen isolated task worktree before the author calls `deliver`. */
+	private assertNoUnfrozenWorktreeReview(taskText: string, parentTaskId?: string): void {
+		if (!taskText) return;
+		this.reloadAssignedTasks();
+		const cleanParent = parentTaskId?.trim();
+		for (const wt of this.host.worktreeList()) {
+			if (isDepartmentWorktree(wt) || isScratchWorktree(wt)) continue;
+			if (cleanParent && wt.taskId === cleanParent) continue;
+			const rec = this.host.assignedTasks.get(wt.taskId);
+			if (!rec || rec.state === "pending_review" || rec.reportedDone === true) continue;
+			const referencesLiveWorktree =
+				(wt.path && taskText.includes(wt.path)) ||
+				(wt.branch && taskText.includes(wt.branch)) ||
+				taskText.includes(`worktrees/${wt.taskId}`);
+			if (referencesLiveWorktree) {
+				throw new Error(
+					`Refused: task ${wt.taskId} (${rec.target}) is still ${rec.state} and has not called deliver yet — wait for deliver to freeze its worktree before dispatching an independent reviewer.`,
+				);
+			}
+		}
 	}
 
 	private collectFileOverlapWarnings(target: string, incomingFiles: readonly string[] | undefined): string[] {

@@ -41,7 +41,7 @@ export const READY_FOOTER_MAX_ROWS = 8;
 
 const MAX_TRACKED_ALERTS = 128;
 const CAPACITY_FOOTER_RE =
-	/(?:^|\n\n)\[Capacity\][^\n]*(?:\n\[READY\](?:\n(?:ACCEPT|BLOCKED|  )[^\n]*)*)?(?:\n\[Tail-alert\][^\n]*)?$/;
+	/(?:^|\n\n)\[Capacity\][^\n]*(?:\n\[READY\](?:\n(?:ACCEPT|BLOCKED|  )[^\n]*)*)?(?:\n\[Hint\][^\n]*)?(?:\n\[Tail-alert\][^\n]*)?$/;
 const DELIVERABLE_HEADING_RE = /^#{1,6}\s+(?:summary|problem|rework\s*response|approach|changes|verification|risks)\s*$/i;
 
 export interface CapacityTaskView {
@@ -1072,8 +1072,47 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		}
 	}
 
+	// 5) Contextual on-demand `[Hint]` (suppressed whenever a higher-priority `[Tail-alert]` already fires):
+	// surface idle reviewer capacity directly when delivered worktrees are waiting for acceptance.
+	let hintLine = "";
+	if (!alertLine) {
+		const deliveredWorktrees = awaitingAcceptance.filter(
+			(t) =>
+				!isFailedPendingReview(t) &&
+				!t.worktreeConflict?.trim() &&
+				Boolean(t.hasWorktree || t.deliverableDiffStat),
+		);
+		if (deliveredWorktrees.length > 0) {
+			const directIdleReviewers = [
+				...directBuckets.reviewer.idle,
+				...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.reviewer.idle),
+			];
+			const idleReviewDepts = childSummaries.filter(
+				(s) =>
+					Boolean(s.managerName) &&
+					!s.managerUnavailable &&
+					s.buckets.reviewer.idle.length > 0 &&
+					s.totalBusyStaff === 0 &&
+					s.leafActiveTasks.length === 0,
+			);
+			const reviewerRef =
+				directIdleReviewers.length > 0
+					? formatNameSample(directIdleReviewers, 3)
+					: idleReviewDepts.length > 0
+						? formatNameSample(
+								idleReviewDepts.map((s) => s.dept.name),
+								2,
+							)
+						: "";
+			if (reviewerRef) {
+				hintLine = `[Hint] Idle reviewer capacity (${reviewerRef}) while ${deliveredWorktrees.length} delivered worktree(s) await acceptance — dispatch independent review or finish_task({ ..., merge: true }) if already verified.`;
+			}
+		}
+	}
+
 	const footerLines = [capacityLine];
 	if (readyBlock) footerLines.push(readyBlock);
+	if (hintLine) footerLines.push(hintLine);
 	if (alertLine) footerLines.push(alertLine);
 
 	return {

@@ -936,10 +936,16 @@ export function isUserOriginReserved(label: string): boolean {
 export function validateHireMembers(
 	team: Team,
 	paths: StewardPaths,
-	inputs: ReadonlyArray<{ name: string; codename?: string; role?: string; model?: string; thinkingLevel?: string }>,
+	inputs: ReadonlyArray<{ name: string; codename?: string; role?: string; department?: string; model?: string; thinkingLevel?: string }>,
 ): void {
 	const names = new Set<string>();
 	const codes = new Map<string, string>();
+	const explorersByDept = new Map<string, string>();
+	for (const existing of Object.values(team.members)) {
+		if (existing.role === "explorer") {
+			explorersByDept.set((existing.department ?? "").trim(), existing.name);
+		}
+	}
 	for (const input of inputs) {
 		const name = assertSafeName(input.name, "member name");
 		const lowered = name.toLowerCase();
@@ -961,6 +967,18 @@ export function validateHireMembers(
 		}
 		if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
+		if (input.role === "explorer") {
+			const deptKey = (input.department ?? "").trim();
+			const existingExplorer = explorersByDept.get(deptKey);
+			if (existingExplorer) {
+				const scopeLabel = deptKey ? `department "${deptKey}"` : "boss direct tier";
+				throw new TeamError(
+					`${scopeLabel} already has explorer "${existingExplorer}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+					paths.team,
+				);
+			}
+			explorersByDept.set(deptKey, name);
+		}
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename "${code}" is taken by ${clash}, pick another`, paths.team);
