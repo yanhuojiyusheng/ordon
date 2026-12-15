@@ -989,6 +989,7 @@ export class TaskController {
 			this.host.noteAwaitingReply(from, "boss");
 			this.host.announceToBoss(`[talk from ${fromLabel}]${taskTag}\n${cleanText}`, false, {
 				...(explicitTaskId ? { taskId: explicitTaskId } : {}),
+				eventType: "talk",
 				guard: {
 					category: "talk",
 					...(explicitTaskId ? { taskId: explicitTaskId } : {}),
@@ -6437,12 +6438,15 @@ export class TaskController {
 							reworkCount: assigned.reworkCount ?? 0,
 							emittedAt: Date.now(),
 						};
+			const isUrgentSettle = Boolean(error || cleanupWarning);
 			this.host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
 				from: this.host.codenameOf(target),
 				taskId,
 				department: pending.assignerDepartment,
 				generation: pending.assignerGeneration,
-				urgent: Boolean(error || cleanupWarning),
+				urgent: isUrgentSettle,
+				deferrable: !isUrgentSettle,
+				eventType: isUrgentSettle ? "blocker" : "delivery",
 				guard: settleGuard,
 			});
 		}

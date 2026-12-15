@@ -39,10 +39,46 @@ export function formatWaitFallbackWindow(seconds: number): string {
 
 export type WaitMode = "any" | "all";
 
+export const WAIT_EVENT_TYPES = [
+	"delivery",
+	"progress",
+	"blocker",
+	"bg_complete",
+	"bg_failed",
+	"talk",
+	"approval",
+] as const;
+
+export type WaitEventType = (typeof WAIT_EVENT_TYPES)[number];
+
 export interface WaitRequest {
 	seconds: number;
 	tasks?: string[];
+	bgTasks?: string[];
+	events?: WaitEventType[];
 	mode?: WaitMode;
+}
+
+export interface ArmBarrierOptions {
+	mode?: WaitMode;
+	events?: readonly WaitEventType[];
+}
+
+/**
+ * Whether a receipt with `eventType` satisfies an active `wait({ events })` subscription.
+ * - Unfiltered waits (`events` empty/undefined) match everything.
+ * - Unlabeled system alerts (`eventType` undefined) always wake so critical notices are never swallowed.
+ * - `"bg_complete"` matches both passed (`"bg_complete"`) and failed/timed-out (`"bg_failed"`) background tasks.
+ */
+export function matchesWaitEvent(
+	events: ReadonlySet<WaitEventType> | undefined,
+	eventType: WaitEventType | undefined,
+): boolean {
+	if (!events || events.size === 0) return true;
+	if (!eventType) return true;
+	if (events.has(eventType)) return true;
+	if (eventType === "bg_failed" && events.has("bg_complete")) return true;
+	return false;
 }
 
 export type NotificationCategory =
@@ -95,14 +131,20 @@ export interface BufferedReceipt {
   * Recorded per item at collection time: a routine receipt released together with an unrelated urgent one must not be upgraded to a steer.
 	 */
 	urgent?: boolean;
+	/** Optional event category for `wait({ events })` filtering. */
+	eventType?: WaitEventType;
 }
 
 export interface BarrierEntry {
 	owner: string;
- /* The registered target task set (order preserved for the summary header). */
+	/** `"all"` converges every target in `remaining`; `"any"` wakes on the first receipt matching `events`. */
+	mode: WaitMode;
+ /* The registered target task/bg_task id set (order preserved for the summary header). */
 	targets: string[];
- /* Task ids that have not settled yet. */
+ /* Target ids that have not settled yet (populated for `mode: "all"`). */
 	remaining: Set<string>;
+	/** Optional event-type subscription set for `wait({ events })`. */
+	events?: ReadonlySet<WaitEventType>;
  /* Non-urgent receipts buffered for merged delivery. */
 	collected: BufferedReceipt[];
 }
@@ -114,7 +156,7 @@ export type BarrierOutcome =
 	| { action: "flush"; text: string; urgent: boolean; collected: BufferedReceipt[] };
 
 /* Derives the effective wait mode from the arguments: the join barrier is enabled only when `mode="all"` is passed explicitly, the default being `"any"` (wake as soon as anyone finishes or reports progress). */
-export function resolveWaitMode(request: Pick<WaitRequest, "tasks" | "mode">): WaitMode {
+export function resolveWaitMode(request: Pick<WaitRequest, "tasks" | "bgTasks" | "mode">): WaitMode {
 	return request.mode === "all" ? "all" : "any";
 }
 
@@ -122,13 +164,13 @@ export function resolveWaitMode(request: Pick<WaitRequest, "tasks" | "mode">): W
 export function formatBarrierBatch(
 	collected: readonly BufferedReceipt[],
 	options: {
-		reason: "completed" | "urgent" | "timeout" | "interrupted";
+		reason: "completed" | "matched" | "urgent" | "timeout" | "interrupted";
 		total: number;
 		remaining?: readonly string[];
 	},
 ): string {
 	const body = collected.map((item) => item.text).join("\n\n---\n\n");
-	if (options.reason === "completed" && collected.length === 1) {
+	if ((options.reason === "completed" || options.reason === "matched") && collected.length === 1) {
 		return body;
 	}
 	const pendingNote = options.remaining?.length ? ` (still in flight: ${options.remaining.join(", ")})` : "";
@@ -137,13 +179,18 @@ export function formatBarrierBatch(
 		case "completed":
 			header = `[steward batch receipt] all ${options.total} awaited tasks completed (merged ${collected.length} receipts):`;
 			break;
+		case "matched":
+			header = `[steward wait wake] awaited event arrived (delivering ${collected.length} receipts including buffered updates):`;
+			break;
 		case "urgent":
 			header = `[steward batch receipt · early wake] urgent alert received; delivering the ${collected.length} buffered receipts${pendingNote}:`;
 			break;
 		case "timeout":
 			header = options.remaining?.length
 				? `[steward wait timeout] collected ${collected.length}/${options.total} receipts${pendingNote}. Handle/verify what has arrived first; keep waiting or follow up on the rest as needed:`
-				: `[steward wait timeout] collected ${collected.length}/${options.total} receipts; check current progress and continue:`;
+				: options.total > 0
+					? `[steward wait timeout] collected ${collected.length}/${options.total} receipts; check current progress and continue:`
+					: `[steward wait timeout] delivering ${collected.length} buffered update(s); check current progress and continue:`;
 			break;
 		case "interrupted":
 			header = `[steward batch receipt] wait ended early; delivering the ${collected.length} buffered receipts${pendingNote}:`;
@@ -173,20 +220,27 @@ export class WaitBarrierManager {
 	}
 
 	/**
-  * Registers a `mode: "all"` barrier for the caller.
-  * When no target task is in flight (`activeTaskIds` empty) no barrier is registered and `undefined` is returned.
+  * Registers a wait barrier for the caller:
+  * - `mode: "all"` (default when omitted): requires non-empty `activeTaskIds` (member tasks and/or `bg_task` ids); returns `undefined` when empty.
+  * - `mode: "any"`: used for `wait({ events })` filtering; requires non-empty `options.events` and returns `undefined` otherwise.
 	 */
-	arm(owner: string, activeTaskIds: readonly string[]): BarrierEntry | undefined {
+	arm(owner: string, activeTaskIds: readonly string[], options?: ArmBarrierOptions): BarrierEntry | undefined {
+		const mode: WaitMode = options?.mode ?? "all";
 		const unique = [...new Set(activeTaskIds.filter(Boolean))];
-		if (unique.length === 0) return undefined;
+		const eventList = options?.events?.filter(Boolean);
+		const events = eventList && eventList.length > 0 ? new Set<WaitEventType>(eventList) : undefined;
+		if (mode === "all" && unique.length === 0) return undefined;
+		if (mode === "any" && !events) return undefined;
 		const existing = this.barriers.get(owner);
 		// A re-arm starts a new wait call, but a receipt already collected for a target will never be collected again: listing that target as unsettled
 		// would leave the batch waiting for a copy the barrier itself holds, so it would never flush (silently, until the timeout/urgent break).
 		const held = new Set((existing?.collected ?? []).flatMap((item) => (item.taskId ? [item.taskId] : [])));
 		const entry: BarrierEntry = {
 			owner,
-			targets: unique,
-			remaining: new Set(unique.filter((id) => !held.has(id))),
+			mode,
+			targets: mode === "all" ? unique : [],
+			remaining: mode === "all" ? new Set(unique.filter((id) => !held.has(id))) : new Set(),
+			...(events ? { events } : {}),
 			// Keeps the previous unflushed buffer (extremely rare in theory) and never drops a receipt.
 			collected: existing ? [...existing.collected] : [],
 		};
@@ -198,8 +252,9 @@ export class WaitBarrierManager {
   * Intercepts one receipt or urgent message about to be delivered to `owner`.
 	 *
   * - no active barrier -> `pass` (the caller delivers as usual);
-  * - urgent message (failure / stall / blocker report) -> breaks the barrier immediately and returns the buffered receipts as `flush` (attribution ignored);
-  * - routine closeout receipt -> buffers and decrements `remaining`, returning `flush` once everything settled, otherwise `buffered`;
+  * - urgent non-deferrable message (failure / stall / blocker report / failed bg_task) -> breaks the barrier immediately and returns the buffered receipts as `flush`;
+  * - `mode: "any"` with `events` -> buffers non-matching routine receipts without waking early, and flushes everything on the first matching event;
+  * - `mode: "all"` -> buffers routine closeout receipts for awaited targets until `remaining` reaches zero (and if `events` is also set, buffers non-matching non-target routine updates instead of waking early);
   * - other receipts (foreign task, progress that does not settle, system message without id) -> `pass`, delivered as-is with the latch kept.
 	 */
 	intercept(owner: string, receipt: BufferedReceipt): BarrierOutcome {
@@ -209,6 +264,26 @@ export class WaitBarrierManager {
 		const taskId = receipt.taskId;
 		const inBatch = typeof taskId === "string" && entry.remaining.has(taskId);
 		const settles = receipt.settlesTask ?? true;
+		const pushCollected = (itemUrgent: boolean): void => {
+			const alreadyHeld =
+				receipt.receiptVersion !== undefined &&
+				entry.collected.some(
+					(item) =>
+						item.taskId === taskId && item.receiptVersion === receipt.receiptVersion && item.text === receipt.text,
+				);
+			if (alreadyHeld) return;
+			entry.collected.push({
+				taskId,
+				from: receipt.from,
+				department: receipt.department,
+				text: receipt.text,
+				urgent: itemUrgent,
+				...(receipt.settlesTask === undefined ? {} : { settlesTask: receipt.settlesTask }),
+				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
+				...(receipt.guard ? { guard: receipt.guard } : {}),
+				...(receipt.eventType ? { eventType: receipt.eventType } : {}),
+			});
+		};
 
   // Genuinely urgent receipts always break the barrier first, attribution ignored: a failure/blocker of a foreign task must wake the caller too.
   // The exception is a completion receipt (`deferrable`): it is closeout-style, so it can wait for the batch and need not interrupt the turn.
@@ -216,50 +291,55 @@ export class WaitBarrierManager {
    // Only urgent receipts whose id is known and that really settle their task are removed from `remaining` (e.g. the automatic failure settlement of a dead task);
    // anything else (e.g. a still-active blocker report) stays in `remaining` and must still show as in flight in the summary header.
 			if (inBatch && settles) entry.remaining.delete(taskId!);
-			entry.collected.push({
-				taskId,
-				from: receipt.from,
-				department: receipt.department,
-				text: receipt.text,
-				...(receipt.settlesTask === undefined ? {} : { settlesTask: receipt.settlesTask }),
-				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
-				...(receipt.guard ? { guard: receipt.guard } : {}),
-				urgent: true,
-			});
+			pushCollected(true);
 			this.barriers.delete(owner);
 			const remaining = [...entry.remaining];
+			const reason =
+				entry.mode === "any" && matchesWaitEvent(entry.events, receipt.eventType) ? "matched" : "urgent";
 			const text = entry.collected.length === 1
 				? receipt.text
-				: formatBarrierBatch(entry.collected, { reason: "urgent", total: entry.targets.length, remaining });
+				: formatBarrierBatch(entry.collected, {
+						reason,
+						total: entry.mode === "all" ? entry.targets.length : entry.collected.length,
+						remaining,
+					});
 			return { action: "flush", text, urgent: true, collected: entry.collected };
+		}
+
+		if (entry.mode === "any") {
+			if (matchesWaitEvent(entry.events, receipt.eventType)) {
+				const hadBuffered = entry.collected.length > 0;
+				pushCollected(!hadBuffered && Boolean(receipt.urgent));
+				this.barriers.delete(owner);
+				if (entry.collected.length === 1) {
+					return { action: "flush", text: receipt.text, urgent: Boolean(receipt.urgent), collected: entry.collected };
+				}
+				const text = formatBarrierBatch(entry.collected, {
+					reason: "matched",
+					total: entry.collected.length,
+				});
+				return { action: "flush", text, urgent: false, collected: entry.collected };
+			}
+			pushCollected(false);
+			return { action: "buffered", remaining: 0 };
 		}
 
   // A routine receipt is buffered only if it is both still in the unsettled list and really settles that task:
   // `targets` is a snapshot taken at registration time, so `includes` stays true after the task settled earlier and cannot decide this batch;
   // attribution is verified by the caller (`taskMatchesSender` / `routeTarget`) and expressed as `settlesTask`.
-  // Not part of this barrier -> `pass`: the caller delivers by the original route/urgency and the barrier stays as it was.
-		if (!inBatch || !settles) return { action: "pass" };
+		if (!inBatch || !settles) {
+			// When `mode: "all"` is combined with an `events` filter, non-matching routine chatter (e.g. progress/talk) buffers instead of waking early.
+			if (entry.events && entry.events.size > 0 && !matchesWaitEvent(entry.events, receipt.eventType)) {
+				pushCollected(false);
+				return { action: "buffered", remaining: entry.remaining.size };
+			}
+			return { action: "pass" };
+		}
 
 		entry.remaining.delete(taskId!);
 		// A retried/replayed delivery of the very same receipt must not be collected twice: one marker version is one notice, and a duplicate copy would
 		// reach the superior a second time when the batch flushes. A newer submission carries a newer version and is collected on its own.
-		const alreadyHeld =
-			receipt.receiptVersion !== undefined &&
-			entry.collected.some(
-				(item) =>
-					item.taskId === taskId && item.receiptVersion === receipt.receiptVersion && item.text === receipt.text,
-			);
-		if (!alreadyHeld) {
-			entry.collected.push({
-				taskId,
-				from: receipt.from,
-				department: receipt.department,
-				text: receipt.text,
-				urgent: false,
-				...(receipt.receiptVersion === undefined ? {} : { receiptVersion: receipt.receiptVersion }),
-				...(receipt.guard ? { guard: receipt.guard } : {}),
-			});
-		}
+		pushCollected(false);
 
 		if (entry.remaining.size === 0) {
 			this.barriers.delete(owner);
@@ -314,6 +394,7 @@ export class WaitBarrierManager {
 				if (!entry.remaining.has(id)) continue;
 				entry.remaining.delete(id);
 				touched = true;
+				const isBg = id.startsWith("bg-");
 				entry.collected.push({
 					taskId: id,
 					from: "steward",
@@ -322,10 +403,14 @@ export class WaitBarrierManager {
 					urgent: false,
 					text:
 						kind === "done"
-							? `[steward] task ${id} settled and accepted.`
+							? isBg
+								? `[steward] background task ${id} completed.`
+								: `[steward] task ${id} settled and accepted.`
 							: kind === "transferred"
 								? `[steward] task ${id} handed over to the new manager after an org change.`
-								: `[steward] task ${id} stopped/cancelled.`,
+								: isBg
+									? `[steward] background task ${id} cancelled.`
+									: `[steward] task ${id} stopped/cancelled.`,
 				});
 			}
 			if (!touched || entry.remaining.size > 0) continue;

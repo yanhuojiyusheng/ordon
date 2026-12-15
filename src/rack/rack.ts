@@ -206,6 +206,7 @@ import {
 	resolveStewardRoot,
 	sliceInflightAnswers,
 	type SlicedPromptAnswer,
+	waitBarrierBgTasks,
 	waitBarrierTasks,
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
@@ -1714,26 +1715,32 @@ async function openMemberSession(
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),
 				hasRunningBgTasks: Boolean(entry.runningBgTasks && entry.runningBgTasks.size > 0),
+				runningBgTaskIds: entry.runningBgTasks,
 				requestedTasks: request.tasks,
+				requestedBgTasks: request.bgTasks,
+				requestedEvents: request.events,
 				delegatedTasks,
 			});
 			if (!verdict.allowed) {
 				return { skipped: true, reason: verdict.reason };
 			}
 			cancelWait(entry);
-			const barrier = request.mode === "all";
-			const notifyHost = barrier || role === "manager";
+			const needsBarrier = request.mode === "all" || Boolean(request.events && request.events.length > 0);
+			const notifyHost = needsBarrier || role === "manager";
 			entry.wait = { deadline: performance.now() + request.seconds * 1000, ...(notifyHost ? { notifyHost: true } : {}) };
-			if (barrier) {
+			if (needsBarrier) {
 				const barrierTasks = waitBarrierTasks(role, request.tasks);
+				const barrierBgTasks = waitBarrierBgTasks(role, request.bgTasks);
 				send({
 					type: "event",
 					name,
 					event: {
 						kind: "wait_barrier",
 						generation,
-						mode: "all",
+						mode: request.mode ?? "any",
 						...(barrierTasks ? { tasks: barrierTasks } : {}),
+						...(barrierBgTasks ? { bgTasks: barrierBgTasks } : {}),
+						...(request.events?.length ? { events: request.events } : {}),
 					},
 				});
 			}

@@ -10,6 +10,7 @@ import type { DeliverableFields } from "../workflow/deliverable.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 import type { StewardLanguage } from "../i18n/index.js";
+import type { WaitEventType, WaitMode } from "../workflow/wait-barrier.js";
 import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
 
 /**
@@ -122,7 +123,10 @@ export function checkMemberWait(input: {
 	role: string | undefined;
 	awaitingReply: boolean;
 	hasRunningBgTasks?: boolean;
+	runningBgTaskIds?: ReadonlySet<string>;
 	requestedTasks?: readonly string[];
+	requestedBgTasks?: readonly string[];
+	requestedEvents?: readonly WaitEventType[];
 	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string }>;
 }): { allowed: true } | { allowed: false; reason: string } {
 	const isManager = input.role === "manager";
@@ -132,22 +136,68 @@ export function checkMemberWait(input: {
 	const outgoingReview = isManager
 		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
 		: [];
-	// `tasks` means "check whether the subordinate tasks I issued are still in flight", a view only managers have;
-	// non-managers carrying tasks have the parameter ignored and fall through to the awaitingReply judgment below.
-	const wanted = isManager
+	const runningBgSet = input.runningBgTaskIds;
+	const hasRunningBg = Boolean(input.hasRunningBgTasks || (runningBgSet && runningBgSet.size > 0));
+	// `tasks` and `bgTasks` apply to managers; non-managers carrying them have those parameters ignored and fall through below.
+	const wantedTasks = isManager
 		? input.requestedTasks?.map((id) => id.trim()).filter(Boolean)
 		: undefined;
-	if (wanted?.length) {
-		const activeIds = new Set(outgoingActive.map((t) => t.taskId));
-		if (!wanted.some((id) => activeIds.has(id))) {
+	const wantedBgTasks = isManager
+		? input.requestedBgTasks?.map((id) => id.trim()).filter(Boolean)
+		: undefined;
+	const wantedEvents = input.requestedEvents?.filter(Boolean);
+
+	const activeIds = new Set(outgoingActive.map((t) => t.taskId));
+	const hasWantedTask = Boolean(wantedTasks?.some((id) => activeIds.has(id)));
+	const hasWantedBg = Boolean(
+		wantedBgTasks?.some((id) => (runningBgSet ? runningBgSet.has(id) : hasRunningBg)),
+	);
+	if (wantedTasks?.length || wantedBgTasks?.length) {
+		if (!hasWantedTask && !hasWantedBg) {
+			if (wantedBgTasks?.length && !wantedTasks?.length) {
+				return {
+					allowed: false,
+					reason:
+						'The specified background task(s) are no longer running; no need to wait. Check bg_task({ action: "status" }), keep going, or report upward.',
+				};
+			}
 			return {
 				allowed: false,
-				reason: "The assigned subtasks have all ended or are no longer in flight; no need to wait. Just finish and close them, assign new work, or report upward.",
+				reason:
+					"The assigned subtasks have all ended or are no longer in flight; no need to wait. Just finish and close them, assign new work, or report upward.",
+			};
+		}
+	}
+
+	if (wantedEvents?.length) {
+		const hasLiveEventSource = wantedEvents.some((ev) => {
+			switch (ev) {
+				case "delivery":
+				case "progress":
+				case "blocker":
+					return isManager && (wantedTasks?.length ? hasWantedTask : outgoingActive.length > 0);
+				case "bg_complete":
+				case "bg_failed":
+					return isManager && (wantedBgTasks?.length ? hasWantedBg : hasRunningBg);
+				case "talk":
+					return input.awaitingReply || (isManager && outgoingActive.length > 0);
+				case "approval":
+					return isManager && input.awaitingReply;
+			}
+		});
+		if (!hasLiveEventSource) {
+			return {
+				allowed: false,
+				reason: `None of the requested wait events (${wantedEvents.join(", ")}) have an active source in flight; no need to wait. Carry on with the current task, or deliver and end this turn.`,
 			};
 		}
 		return { allowed: true };
 	}
-	if ((isManager && (outgoingActive.length > 0 || input.hasRunningBgTasks)) || input.awaitingReply) {
+
+	if (wantedTasks?.length || wantedBgTasks?.length) {
+		return { allowed: true };
+	}
+	if ((isManager && (outgoingActive.length > 0 || hasRunningBg)) || input.awaitingReply) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {
@@ -181,6 +231,16 @@ export function waitBarrierTasks(
 ): string[] | undefined {
 	return role === "manager" && tasks && tasks.length > 0
 		? [...tasks]
+		: undefined;
+}
+
+/** Trim `bgTasks` targets on `wait_barrier` by role: only managers own `bg_task` instances. */
+export function waitBarrierBgTasks(
+	role: string | undefined,
+	bgTasks: readonly string[] | undefined,
+): string[] | undefined {
+	return role === "manager" && bgTasks && bgTasks.length > 0
+		? [...bgTasks]
 		: undefined;
 }
 
@@ -341,8 +401,15 @@ export type RackEvent =
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
 	| { kind: "waiting"; generation?: number }
-	/** The member (manager) opened a mode="all" gather-wait barrier; the foreground buffers ordinary completion receipts accordingly. */
-	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
+	/** The member opened a mode="all" gather-wait or event-filtered wait barrier; the foreground buffers non-matching/routine receipts accordingly. */
+	| {
+			kind: "wait_barrier";
+			generation: number;
+			mode: WaitMode;
+			tasks?: string[];
+			bgTasks?: string[];
+			events?: WaitEventType[];
+	  }
 	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */
 	| { kind: "wait_timeout"; generation: number }
 	| { kind: "settled"; id?: string; text?: string; error?: string; delivered?: boolean; generation?: number }

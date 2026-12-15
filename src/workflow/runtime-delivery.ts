@@ -80,7 +80,7 @@ import {
 } from "./task-plan.js";
 import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { bumpTaskStateRevision } from "./task-store.js";
-import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
+import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitEventType, type WaitRequest } from "./wait-barrier.js";
 import {
 	fastWorktreeConflictMarker,
 	formatDeliverWorktreeDiffDetailed,
@@ -128,6 +128,8 @@ interface ReceiptMeta {
 	generation?: number;
 	urgent?: boolean;
 	settlesTask?: boolean;
+	deferrable?: boolean;
+	eventType?: WaitEventType;
 	/** The deliverable version whose durable "receipt not routed" marker is settled once this receipt really goes out (recovery path). */
 	receiptVersion?: number;
 	/** Versioned markers of receipts merged into this delivery (an aggregated barrier batch): settled only when this text really leaves. */
@@ -865,6 +867,7 @@ export class DeliveryController {
 						taskId: rec.taskId,
 						settlesTask: true,
 						deferrable: true,
+						eventType: "delivery",
 						...(settleVersion === undefined ? {} : { receiptVersion: settleVersion }),
 						...(recoveryGuard ? { guard: recoveryGuard } : {}),
 					});
@@ -874,6 +877,9 @@ export class DeliveryController {
 					this.deliverReceipt(route, text, {
 						from: "steward",
 						taskId: rec.taskId,
+						settlesTask: true,
+						deferrable: true,
+						eventType: "delivery",
 						...(settleVersion === undefined ? {} : { receiptVersion: settleVersion }),
 						department: rec.assignerDepartment,
 						...(recoveryGuard ? { guard: recoveryGuard } : {}),
@@ -1242,6 +1248,61 @@ export class DeliveryController {
 			this.handoverFollowUps(owner, [liveItem], department);
 			return;
 		}
+		const ownerBarrier = this.host.waitBarriers.get(owner);
+		if (ownerBarrier?.events && ownerBarrier.events.size > 0) {
+			const eventType: WaitEventType | undefined =
+				liveItem.guard?.category === "talk"
+					? "talk"
+					: liveItem.guard?.category === "progress"
+						? "progress"
+						: liveItem.guard?.category === "deliver"
+							? "delivery"
+							: liveItem.guard?.category === "blocker"
+								? "blocker"
+								: undefined;
+			const intercepted = this.host.waitBarriers.intercept(owner, {
+				taskId: liveItem.taskId,
+				from: liveItem.from,
+				department,
+				text: liveItem.text,
+				urgent: false,
+				settlesTask: false,
+				eventType,
+				...(liveItem.receiptVersion !== undefined ? { receiptVersion: liveItem.receiptVersion } : {}),
+				...(liveItem.guard ? { guard: liveItem.guard } : {}),
+			});
+			if (intercepted.action === "buffered") return;
+			if (intercepted.action === "flush") {
+				const filteredFlush = this.filterLiveBarrierReceipts(owner, intercepted.collected);
+				if (intercepted.collected.length > 0 && filteredFlush.live.length === 0) return;
+				const payload =
+					filteredFlush.dropped.length === 0
+						? intercepted.text
+						: filteredFlush.live.length === 1
+							? filteredFlush.live[0]!.text
+							: filteredFlush.live.map((entry) => entry.text).join("\n\n---\n\n");
+				const flushedDone = this.barrierReceiptsDone(filteredFlush.live);
+				const flushedMerged =
+					filteredFlush.live.length > 1
+						? filteredFlush.live.map((entry) => ({
+								text: entry.text,
+								...(entry.taskId ? { taskId: entry.taskId } : {}),
+								...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+								...(entry.guard ? { guard: entry.guard } : {}),
+							}))
+						: undefined;
+				const singleGuard = filteredFlush.live.length === 1 ? filteredFlush.live[0]!.guard : undefined;
+				this.deliverMemberDirect(owner, payload, {
+					from: liveItem.from,
+					taskId: liveItem.taskId,
+					department,
+					urgent: intercepted.urgent,
+					...(flushedDone.length ? { receiptsDone: flushedDone } : {}),
+					...(flushedMerged ? { mergedItems: flushedMerged } : singleGuard ? { guard: singleGuard } : {}),
+				});
+				return;
+			}
+		}
 		const isRunning = this.host.tracker.get(owner)?.state === "running";
 		if (isRunning) {
 			const outcome = this.host.followUpBatcher.enqueue(owner, liveItem);
@@ -1332,7 +1393,14 @@ export class DeliveryController {
 	announceToBoss(
 		text: string,
 		urgent = false,
-		opts: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number; guard?: NotificationGuard } = {},
+		opts: {
+			taskId?: string;
+			settlesTask?: boolean;
+			deferrable?: boolean;
+			receiptVersion?: number;
+			guard?: NotificationGuard;
+			eventType?: WaitEventType;
+		} = {},
 	): boolean {
 		const barriers = this.host.waitBarriers;
 		// The marker must travel on every route: handing the text to a bare `deliverBossDirect` dropped taskId/receiptVersion, so a same-version replay after this
@@ -1342,8 +1410,10 @@ export class DeliveryController {
 			...(opts.receiptVersion !== undefined ? { receiptVersion: opts.receiptVersion } : {}),
 			...(opts.guard ? { guard: opts.guard } : {}),
 		};
-		// No barrier, or neither urgent nor settling (e.g. rejected items that cannot be classed into this batch keep the old path) → keep existing delivery semantics.
-		if (!barriers.has("boss") || (!urgent && !opts.settlesTask && !opts.deferrable)) {
+		const bossBarrier = barriers.get("boss");
+		const hasEventFilter = Boolean(bossBarrier?.events && bossBarrier.events.size > 0);
+		// No barrier, or classic mode="all" without an event filter and neither urgent nor settling → keep existing delivery semantics.
+		if (!bossBarrier || (!hasEventFilter && !urgent && !opts.settlesTask && !opts.deferrable)) {
 			return this.deliverBossDirect(text, urgent, meta);
 		}
 		const receipt: BufferedReceipt = { from: "steward", text, urgent };
@@ -1352,6 +1422,7 @@ export class DeliveryController {
 		if (opts.deferrable !== undefined) receipt.deferrable = opts.deferrable;
 		if (opts.receiptVersion !== undefined) receipt.receiptVersion = opts.receiptVersion;
 		if (opts.guard) receipt.guard = opts.guard;
+		if (opts.eventType) receipt.eventType = opts.eventType;
 		const outcome = barriers.intercept("boss", receipt);
 		if (outcome.action === "flush") {
 			return this.deliverBarrierBatch(outcome.collected, outcome.text, outcome.urgent, meta, true);
@@ -1361,11 +1432,11 @@ export class DeliveryController {
 	}
 
 	/**
-	 * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running/waiting members, or a talk sent in this turn).
-	 * Forbids wait when nothing is pending, avoiding an empty timer and useless wake-up loops.
+	 * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running `bg_task`s, running/waiting members, pending hire approvals, or a talk sent in this turn).
+	 * Forbids wait when nothing matching is pending, avoiding an empty timer and useless wake-up loops.
 	 */
 	checkBossWait(
-		request: Pick<WaitRequest, "tasks" | "mode">,
+		request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
 		awaitingReply = false,
 	): { allowed: true } | { allowed: false; reason: string } {
 		if (this.host.isPaused) {
@@ -1374,25 +1445,73 @@ export class DeliveryController {
 				reason: "The team is paused; no need to wait. Call resume (or /steward resume) to continue work.",
 			};
 		}
-		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
-		if (requested?.length) {
-			// Same rule as armWaitBarrier: only in-flight tasks owned by the caller count, otherwise someone else's in-flight tasks would be released first
+		const requestedTasks = request.tasks?.map((id) => id.trim()).filter(Boolean);
+		const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
+		const requestedEvents = request.events?.filter(Boolean);
+		const ownRunningBgIds = new Set(this.host.runningBgTaskIdsOf("boss"));
+
+		const hasOwnActiveTask = Boolean(requestedTasks?.some((id) => waitBarrierOwnedBy("boss", this.host.pending.get(id))));
+		const hasOwnRunningBg = Boolean(requestedBgTasks?.some((id) => ownRunningBgIds.has(id)));
+		if (requestedTasks?.length || requestedBgTasks?.length) {
+			// Same rule as armWaitBarrier: only in-flight targets owned by the caller count, otherwise someone else's in-flight tasks would be released first
 			// and then pruned by arm into skipped, while the receipt claims "all finished" — contrary to fact and inviting duplicate assignment.
-			const hasOwnActive = requested.some((id) => waitBarrierOwnedBy("boss", this.host.pending.get(id)));
-			if (!hasOwnActive) {
-				const stillInFlight = requested.some((id) => this.host.pending.has(id));
+			if (!hasOwnActiveTask && !hasOwnRunningBg) {
+				const stillInFlight = Boolean(requestedTasks?.some((id) => this.host.pending.has(id)));
+				if (stillInFlight) {
+					return {
+						allowed: false,
+						reason:
+							"The given task is still in flight but was not dispatched by you, so it is outside your wait scope; no need to wait. Wait for tasks you dispatched, or end this turn.",
+					};
+				}
+				if (requestedBgTasks?.length && !requestedTasks?.length) {
+					return {
+						allowed: false,
+						reason:
+							'The given background task(s) are no longer running; no need to wait. Check bg_task({ action: "status" }), keep going, or end this turn.',
+					};
+				}
 				return {
 					allowed: false,
-					reason: stillInFlight
-						? "The given task is still in flight but was not dispatched by you, so it is outside your wait scope; no need to wait. Wait for tasks you dispatched, or end this turn."
-						: "The given tasks have all ended or are not in flight; no need to wait. Accept/settle them, keep going, or end this turn.",
+					reason: "The given tasks have all ended or are not in flight; no need to wait. Accept/settle them, keep going, or end this turn.",
+				};
+			}
+		}
+
+		const hasRunningBg = ownRunningBgIds.size > 0;
+		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
+		const hasPendingApproval = Boolean(this.host.pendingApproval());
+		const hasMemberActivity = this.host.pending.size > 0 || awaitingReply || hasActiveMember;
+
+		if (requestedEvents?.length) {
+			const hasLiveSource = requestedEvents.some((ev) => {
+				switch (ev) {
+					case "delivery":
+					case "progress":
+					case "blocker":
+						return requestedTasks?.length ? hasOwnActiveTask : hasMemberActivity;
+					case "bg_complete":
+					case "bg_failed":
+						return requestedBgTasks?.length ? hasOwnRunningBg : hasRunningBg;
+					case "talk":
+						return awaitingReply || hasMemberActivity;
+					case "approval":
+						return hasPendingApproval;
+				}
+			});
+			if (!hasLiveSource) {
+				return {
+					allowed: false,
+					reason: `None of the requested wait events (${requestedEvents.join(", ")}) have an active source in flight; no need to wait. Check current state, start work, or end this turn.`,
 				};
 			}
 			return { allowed: true };
 		}
-		if (this.host.pending.size > 0 || awaitingReply || this.host.hasRunningBgTasks("boss")) return { allowed: true };
-		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
-		if (hasActiveMember) return { allowed: true };
+
+		if (requestedTasks?.length || requestedBgTasks?.length) return { allowed: true };
+		if (this.host.pending.size > 0 || awaitingReply || hasRunningBg || hasActiveMember || hasPendingApproval) {
+			return { allowed: true };
+		}
 
 		this.host.reloadAssignedTasks();
 		const pendingReview = [...this.host.assignedTasks.values()]
@@ -1406,24 +1525,40 @@ export class DeliveryController {
 		}
 		return {
 			allowed: false,
-			reason: "No dispatched in-flight task or running member exists, so there is nothing to wait for. To wait for user input, just reply and end this turn.",
+			reason: "No dispatched in-flight task, running background task, or pending approval exists, so there is nothing to wait for. To wait for user input, just reply and end this turn.",
 		};
 	}
 
 	armWaitBarrier(
 		owner: string,
-		request: Pick<WaitRequest, "tasks" | "mode">,
+		request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
 	): { armed: boolean; skipped?: boolean; tracking: string[] } {
-		if (resolveWaitMode(request) !== "all") return { armed: false, tracking: [] };
-		const requested = request.tasks?.map((id) => id.trim()).filter(Boolean);
-		// Explicit tasks and the no-tasks fallback use the same rule: only aggregate in-flight tasks owned by the caller,
-		// otherwise someone else's in-flight tasks keep `remaining` from ever reaching zero and the caller idles for the full hour after settling.
+		const mode = resolveWaitMode(request);
+		const requestedTasks = request.tasks?.map((id) => id.trim()).filter(Boolean);
+		const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
+		const requestedEvents = request.events?.filter(Boolean);
+		const hasEventFilter = Boolean(requestedEvents && requestedEvents.length > 0);
+		if (mode !== "all") {
+			if (!hasEventFilter) return { armed: false, tracking: [] };
+			const entry = this.host.waitBarriers.arm(owner, [], { mode: "any", events: requestedEvents });
+			return { armed: Boolean(entry), tracking: [] };
+		}
+		// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight member tasks and running bg_tasks owned by the caller.
 		const ownedByOwner = (id: string) => waitBarrierOwnedBy(owner, this.host.pending.get(id));
-		const activeTaskIds = requested?.length
-			? requested.filter(ownedByOwner)
+		const ownBgIds = new Set(this.host.runningBgTaskIdsOf(owner));
+		const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
+		const activeTaskIds = hasExplicitTargets
+			? (requestedTasks ?? []).filter(ownedByOwner)
 			: [...this.host.pending.keys()].filter(ownedByOwner);
-		if (activeTaskIds.length === 0) return { armed: false, skipped: true, tracking: [] };
-		const entry = this.host.waitBarriers.arm(owner, activeTaskIds);
+		const activeBgIds = hasExplicitTargets
+			? (requestedBgTasks ?? []).filter((id) => ownBgIds.has(id))
+			: [...ownBgIds];
+		const combinedIds = [...activeTaskIds, ...activeBgIds];
+		if (combinedIds.length === 0) return { armed: false, skipped: true, tracking: [] };
+		const entry = this.host.waitBarriers.arm(owner, combinedIds, {
+			mode: "all",
+			...(hasEventFilter ? { events: requestedEvents } : {}),
+		});
 		// A re-arm over targets whose receipts are all already collected owes nothing more: release it here through the shared path instead of parking the
 		// batch until the one-hour timeout (the replay path cannot retire a target that is no longer listed).
 		if (entry && entry.remaining.size === 0 && entry.collected.length > 0) {
@@ -1445,8 +1580,10 @@ export class DeliveryController {
 		if (!released) return { hadBarrier: false, delivered: false, parked: false, remaining: [] };
 		this.host.reloadAssignedTasks();
 		const ledgerReadable = this.host.taskStore.readFault === undefined;
+		const ownRunningBg = new Set(this.host.runningBgTaskIdsOf(owner));
 		const liveRemaining = ledgerReadable
 			? released.remaining.filter((id) => {
+					if (ownRunningBg.has(id)) return true;
 					const rec = this.host.assignedTasks.get(id);
 					if (rec) return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
 					return this.host.pending.has(id);
@@ -1507,6 +1644,14 @@ export class DeliveryController {
 			const preview = clipText((status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim(), 60, "");
 			const tail = preview ? ` · latest: ${preview}` : "";
 			lines.push(`- ${who} · ${taskId} · ${state} · elapsed ${elapsed}${planPart}${tool}${tail}`);
+		}
+		for (const bg of this.host.runningBgTasksOf(owner)) {
+			if (onlyTaskIds && !onlyTaskIds.has(bg.id)) continue;
+			const elapsed = formatDuration(Math.max(0, now - bg.startedAt));
+			const label = bg.label ? ` (${bg.label})` : "";
+			const cmd = clipText(bg.command.replace(/\s+/g, " ").trim(), 60, "…");
+			const tainted = bg.tainted ? " · tainted by merge" : "";
+			lines.push(`- bg_task ${bg.id}${label} · running · elapsed ${elapsed}${tainted} · cmd: ${cmd}`);
 		}
 		return lines.join("\n");
 	}
@@ -1687,6 +1832,7 @@ export class DeliveryController {
 			generation: task?.assignerGeneration,
 			urgent: true,
 			settlesTask: false,
+			eventType: "blocker",
 			...(stallGuard ? { guard: stallGuard } : {}),
 		});
 		const routeNote =
@@ -1727,6 +1873,8 @@ export class DeliveryController {
 			text,
 			urgent,
 			settlesTask: meta.settlesTask,
+			...(meta.deferrable === undefined ? {} : { deferrable: meta.deferrable }),
+			...(meta.eventType ? { eventType: meta.eventType } : {}),
 			// The buffered copy carries its own version: only that lets a released batch settle the right marker and makes a duplicate collection idempotent.
 			...(meta.receiptVersion === undefined ? {} : { receiptVersion: meta.receiptVersion }),
 			...(meta.guard ? { guard: meta.guard } : {}),
@@ -2510,6 +2658,7 @@ export class DeliveryController {
 								...(event.taskId ? { taskId: event.taskId } : {}),
 								settlesTask: true,
 								deferrable: true,
+								eventType: "delivery",
 								...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
 								...(replayedGuard ? { guard: replayedGuard } : {}),
 							});
@@ -2522,6 +2671,9 @@ export class DeliveryController {
 							// durable handover, or the batcher flush) settles it by version, so a crash before that still recovers the notice.
 							this.deliverReceipt(recoveredRoute, recoveredText, {
 								...(event.taskId ? { taskId: event.taskId } : {}),
+								settlesTask: true,
+								deferrable: true,
+								eventType: "delivery",
 								...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
 								...(replayedGuard ? { guard: replayedGuard } : {}),
 							});
@@ -2778,6 +2930,7 @@ export class DeliveryController {
 			if (!isProgress && !isDone) {
 				this.host.noteAwaitingReply(sender.name, "boss");
 			}
+			const reportEventType: WaitEventType = isDone ? "delivery" : isProgress ? "progress" : "blocker";
 			const routed = this.announceToBoss(`${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
 				// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
@@ -2785,6 +2938,7 @@ export class DeliveryController {
 				// A completion receipt is a settling kind and may wait for collection and merge without breaking the caller's current turn;
 				// but an escalated alert (escalate) must arrive immediately and never be demoted to queued by isDone.
 				deferrable: isDone && !escalate,
+				eventType: reportEventType,
 				// The buffered copy carries its own marker version, so only a real routing settles it.
 				...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 				guard: reportGuard,
@@ -2846,9 +3000,12 @@ export class DeliveryController {
 			this.host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
 		}
 		if (recipient && !this.host.pausedTarget(recipient.name)) {
-			// Only regular progress that is neither urgent nor settling takes the manager's follow-up batcher (existing semantics).
-			// Completion receipts (done) must enter intercept first: buffered/aggregated when the barrier is present; without one, intercept returns pass and the old direct path is used.
-			const batchableFollowUp = !urgent && !isDone && recipient.role === "manager";
+			const recipientBarrier = this.host.waitBarriers.get(recipient.name);
+			const recipientHasEventFilter = Boolean(recipientBarrier?.events && recipientBarrier.events.size > 0);
+			const reportEventType: WaitEventType = isDone ? "delivery" : isProgress ? "progress" : "blocker";
+			// Only regular progress that is neither urgent nor settling (and not under an active event filter) takes the manager's follow-up batcher (existing semantics).
+			// Completion receipts (done) and event-filtered waits must enter intercept first: buffered/aggregated when the barrier is present; without one, intercept returns pass and the old direct path is used.
+			const batchableFollowUp = !urgent && !isDone && recipient.role === "manager" && !recipientHasEventFilter;
 			if (batchableFollowUp) {
 				this.deliverSuperiorFollowUp(recipient.name, {
 					text: fullText,
@@ -2862,7 +3019,7 @@ export class DeliveryController {
 				markReceiptDone();
 				return;
 			}
-			const intercepted = urgent || isDone
+			const intercepted = urgent || isDone || recipientHasEventFilter
 				? this.host.waitBarriers.intercept(recipient.name, {
 					taskId: event.taskId,
 					from,
@@ -2873,6 +3030,7 @@ export class DeliveryController {
 					settlesTask: settled,
 					// A completion receipt of an escalated alert must likewise arrive immediately.
 					deferrable: isDone && !escalate,
+					eventType: reportEventType,
 					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
 					guard: reportGuard,
 				})

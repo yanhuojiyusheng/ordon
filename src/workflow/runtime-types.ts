@@ -27,7 +27,7 @@ import type { SnapshotMemory } from "./report.js";
 import type { StatusTracker } from "./status.js";
 import type { PendingTask, StoredTask } from "./task-journal.js";
 import type { TaskRunSnapshot, TaskStore, TaskStoreMutateOptions, TaskStoreMutation, UnifiedTaskRecord } from "./task-store.js";
-import type { BufferedReceipt, NotificationGuard, WaitBarrierManager } from "./wait-barrier.js";
+import type { BufferedReceipt, NotificationGuard, WaitBarrierManager, WaitEventType } from "./wait-barrier.js";
 import type { WorktreeMergeStrategy, WorktreeRecord, WorktreeShowOptions } from "./worktree.js";
 import type { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -513,14 +513,31 @@ export interface RuntimeHost {
 	announceToBoss(
 		text: string,
 		urgent?: boolean,
-		opts?: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number; guard?: NotificationGuard },
+		opts?: {
+			taskId?: string;
+			settlesTask?: boolean;
+			deferrable?: boolean;
+			receiptVersion?: number;
+			guard?: NotificationGuard;
+			eventType?: WaitEventType;
+		},
 	): boolean;
 	/** Deliver a released barrier aggregate and settle the markers of the receipts it carried, but only when it really left or landed durably. */
 	deliverBarrierRelease(entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] }, taskId: string): void;
 	deliverReceipt(
 		route: string,
 		text: string,
-		meta?: { from?: string; taskId?: string; department?: string; generation?: number; urgent?: boolean; guard?: NotificationGuard },
+		meta?: {
+			from?: string;
+			taskId?: string;
+			department?: string;
+			generation?: number;
+			urgent?: boolean;
+			settlesTask?: boolean;
+			deferrable?: boolean;
+			eventType?: WaitEventType;
+			guard?: NotificationGuard;
+		},
 	): void;
 	deliverMemberDirect(
 		route: string,
@@ -553,6 +570,8 @@ export interface RuntimeHost {
 	formatReadyQueue(owner?: string): string | undefined;
 	/** Whether `owner` (`"boss"` or a sitting manager) currently has any running `bg_task`. */
 	hasRunningBgTasks(owner: string): boolean;
+	/** Currently running `bg_task` ids owned by `owner`. */
+	runningBgTaskIdsOf(owner: string): string[];
 	/** Compact summaries of currently running `bg_task`s owned by `owner` for `[Capacity]` display. */
 	runningBgTasksOf(owner: string): CapacityBgTaskView[];
 	/** Cancel all running `bg_task`s owned by `owner` (e.g. when a manager is suspended/fired). */

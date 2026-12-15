@@ -94,7 +94,7 @@ import {
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
-import { detectWaitStalls, WaitBarrierManager, type NotificationGuard, type WaitMode, type WaitRequest } from "./wait-barrier.js";
+import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { isDepartmentWorktree, pendingGitState, resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
 
@@ -600,6 +600,7 @@ export class StewardRuntime {
 			replyToManager: (actor, text) => rt.delivery.replyToManager(actor, text),
 			formatReadyQueue: (owner) => rt.delivery.formatReadyQueue(owner),
 			hasRunningBgTasks: (owner) => rt.bgTasks.hasRunning(owner),
+			runningBgTaskIdsOf: (owner) => rt.bgTasks.runningIdsOf(owner),
 			runningBgTasksOf: (owner) => rt.bgTasks.runningSummariesOf(owner),
 			cancelBgTasksOf: (owner, reason) => rt.bgTasks.cancelOwner(owner, reason),
 			runBgTask: (owner, params, actorGeneration) => rt.runBgTask(owner, params, actorGeneration),
@@ -683,7 +684,12 @@ export class StewardRuntime {
 				} else if (event.kind === "dept") {
 					void this.delivery.handleMemberDept(actor, event);
 				} else if (event.kind === "wait_barrier") {
-					const armed = this.armWaitBarrier(sender.name, { tasks: event.tasks, mode: "all" });
+					const armed = this.armWaitBarrier(sender.name, {
+						tasks: event.tasks,
+						bgTasks: event.bgTasks,
+						events: event.events,
+						mode: event.mode,
+					});
 					if (armed.skipped && waitSkippedNotice(sender.role)) {
 						void this.delivery.replyToManager(actor, "The tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
 					}
@@ -2153,7 +2159,14 @@ export class StewardRuntime {
 	announceToBoss(
 		text: string,
 		urgent = false,
-		opts?: { taskId?: string; settlesTask?: boolean; deferrable?: boolean; receiptVersion?: number; guard?: NotificationGuard },
+		opts?: {
+			taskId?: string;
+			settlesTask?: boolean;
+			deferrable?: boolean;
+			receiptVersion?: number;
+			guard?: NotificationGuard;
+			eventType?: WaitEventType;
+		},
 	): boolean {
 		return this.delivery.announceToBoss(text, urgent, opts);
 	}
@@ -2689,13 +2702,16 @@ export class StewardRuntime {
 	}
 
 	checkBossWait(
-		request: Pick<WaitRequest, "tasks" | "mode">,
+		request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
 		awaitingReply = false,
 	): { allowed: true } | { allowed: false; reason: string } {
 		return this.delivery.checkBossWait(request, awaitingReply);
 	}
 
-	armWaitBarrier(owner: string, request: Pick<WaitRequest, "tasks" | "mode">): { armed: boolean; skipped?: boolean; tracking: string[] } {
+	armWaitBarrier(
+		owner: string,
+		request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
+	): { armed: boolean; skipped?: boolean; tracking: string[] } {
 		return this.delivery.armWaitBarrier(owner, request);
 	}
 
@@ -2722,6 +2738,9 @@ export class StewardRuntime {
 	private handleBgTaskComplete(event: BgTaskCompletionEvent): void {
 		if (this.closing || this.stopped) return;
 		const { task, receiptText } = event;
+		const bgFailed = task.status !== "passed";
+		const eventType: WaitEventType = bgFailed ? "bg_failed" : "bg_complete";
+		const hadBarrier = this.waitBarriers.has(task.owner);
 		if (task.owner === "boss") {
 			this.emitViz({
 				kind: "message",
@@ -2732,7 +2751,11 @@ export class StewardRuntime {
 				...(task.taskId ? { taskId: task.taskId } : {}),
 				summary: receiptText,
 			});
-			this.announceToBoss(receiptText, false, {
+			this.announceToBoss(receiptText, bgFailed, {
+				taskId: task.id,
+				settlesTask: true,
+				deferrable: !bgFailed,
+				eventType,
 				guard: { category: "system", emittedAt: Date.now() },
 			});
 		} else {
@@ -2747,13 +2770,21 @@ export class StewardRuntime {
 				summary: receiptText,
 			});
 			this.deliverReceipt(task.owner, receiptText, {
+				taskId: task.id,
 				from: "steward",
 				department: task.ownerDepartment,
 				generation: task.ownerGeneration,
+				urgent: bgFailed,
+				settlesTask: true,
+				deferrable: !bgFailed,
+				eventType,
 				guard: { category: "system", emittedAt: Date.now() },
 			});
 		}
+		const stillBufferedInBarrier = hadBarrier && this.waitBarriers.has(task.owner);
+		const justWoken = stillBufferedInBarrier ? undefined : new Set([task.owner]);
 		this.options.onChange?.();
+		this.checkWaitStalls(justWoken);
 		void this.retryDeferredTemporaryReleases();
 	}
 
@@ -2816,9 +2847,16 @@ export class StewardRuntime {
 			if (!params.id?.trim()) {
 				return { ok: false, text: "Refused: bg_task cancel requires id." };
 			}
-			const res = this.bgTasks.cancel(owner, params.id);
+			const targetId = params.id.trim();
+			const res = this.bgTasks.cancel(owner, targetId);
 			if (res.ok) {
+				const wokenOwners = new Set<string>();
+				for (const entry of this.waitBarriers.settle(new Set([targetId]), "cancelled")) {
+					wokenOwners.add(entry.owner);
+					this.delivery.deliverBarrierRelease(entry, targetId);
+				}
 				this.options.onChange?.();
+				this.checkWaitStalls(wokenOwners);
 				// Cancelled tasks never emit onComplete, so retry any temporary release they were holding.
 				void this.retryDeferredTemporaryReleases(owner);
 			}
@@ -2929,6 +2967,9 @@ export class StewardRuntime {
 			department?: string;
 			generation?: number;
 			urgent?: boolean;
+			settlesTask?: boolean;
+			deferrable?: boolean;
+			eventType?: WaitEventType;
 			receiptVersion?: number;
 			guard?: NotificationGuard;
 		} = {},
@@ -3451,16 +3492,29 @@ export class StewardRuntime {
 			if (this.followUpBatcher.has(name) || this.steerBatcher.has(name)) activeNodes.add(name);
 		}
 
+		const pendingApp = this.pendingApproval();
+		if (pendingApp) {
+			activeNodes.add("__approval__");
+		}
+		const ownerBgIds = new Map<string, string[]>();
+		for (const owner of waiters) {
+			const bgIds = this.bgTasks.runningIdsOf(owner);
+			ownerBgIds.set(owner, bgIds);
+			for (const bgId of bgIds) {
+				activeNodes.add(`__bg__:${owner}:${bgId}`);
+			}
+		}
+
 		const edges = new Map<string, string[]>();
 		const priority = new Map<string, number>();
 		const modes = new Map<string, WaitMode>();
 		for (const owner of waiters) {
 			priority.set(owner, owner === "boss" ? 3 : this.team.members[owner]?.role === "manager" ? 2 : 1);
 			const barrier = this.waitBarriers.get(owner);
-			// // An active barrier means wait(all) (it must wait for every target); a waiting without a barrier always follows the default wait(any) semantics,
-			// // where one target's receipt wakes it, so as long as another advancing path exists on the cycle it is not a deadlock.
-			modes.set(owner, barrier && barrier.remaining.size > 0 ? "all" : "any");
-			edges.set(owner, this.waitTargetsOf(owner));
+			// // An active mode="all" barrier must wait for every target; a default wait or mode="any" event filter follows wait(any) semantics,
+			// // where one advancing target wakes it, so as long as another advancing path exists on the cycle it is not a deadlock.
+			modes.set(owner, barrier && barrier.mode === "all" && barrier.remaining.size > 0 ? "all" : "any");
+			edges.set(owner, this.waitStallTargetsOf(owner, barrier, ownerBgIds.get(owner) ?? [], pendingApp));
 		}
 
 		const stalls = detectWaitStalls({ waiters, activeNodes, edges, priority, modes });
@@ -3470,7 +3524,13 @@ export class StewardRuntime {
 			if (target !== "boss" && (this.stoppingMembers.has(target) || this.pausedTarget(target))) continue;
 			this.wakingWaiters.add(target);
 
-			const buffered = this.waitBarriers.release(target, "interrupted")?.text;
+			const released = this.waitBarriers.release(target, "interrupted");
+			const buffered = released?.text;
+			const releasedDone = (released?.collected ?? [])
+				.filter((item): item is typeof item & { taskId: string; receiptVersion: number } =>
+					Boolean(item.taskId) && item.receiptVersion !== undefined,
+				)
+				.map((item) => ({ taskId: item.taskId, version: item.receiptVersion }));
 			let notice: string;
 			if (stall.kind === "deadlock") {
 				const chain = stall.cycle.map((n) => (n === "boss" ? "boss" : this.codenameOf(n))).join(" → ");
@@ -3480,11 +3540,12 @@ export class StewardRuntime {
 			}
 			const payload = buffered ? `${notice}\n\n${buffered}` : notice;
 			if (target === "boss") {
-				this.delivery.deliverBossDirect(payload, true);
+				this.delivery.deliverBossDirect(payload, true, releasedDone.length ? { receiptsDone: releasedDone } : undefined);
 			} else {
 				this.delivery.deliverMemberDirect(target, payload, {
 					from: "steward",
 					department: this.team.members[target]?.department,
+					...(releasedDone.length ? { receiptsDone: releasedDone } : {}),
 				});
 			}
 		}
@@ -4966,11 +5027,54 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** /** Wait targets shared by stall detection and the views. When an explicit wait(all) still has pending items, tickets and chat targets outside the scope do not participate. */
+	/** /** Wait targets for stall detection: extends real member targets with synthetic active nodes for running `bg_task`s and pending human approvals, honoring `mode="all"` and `events` filters. */
+	private waitStallTargetsOf(
+		owner: string,
+		barrier: BarrierEntry | undefined,
+		bgIds: readonly string[],
+		pendingApp: HireRequest | undefined,
+	): string[] {
+		const targets = new Set<string>();
+		const bgSet = new Set(bgIds);
+		const canWaitApproval = Boolean(pendingApp && (owner === "boss" || pendingApp.applicant?.name === owner));
+		if (barrier && barrier.mode === "all" && barrier.remaining.size > 0) {
+			for (const id of barrier.remaining) {
+				if (bgSet.has(id)) {
+					targets.add(`__bg__:${owner}:${id}`);
+					continue;
+				}
+				const target = this.pending.get(id)?.target ?? this.assignedTasks.get(id)?.target;
+				if (target && (target === "boss" || this.team.members[target])) targets.add(target);
+			}
+			return [...targets];
+		}
+		const events = barrier?.events;
+		const hasEventFilter = Boolean(events && events.size > 0);
+		const includeMembers =
+			!hasEventFilter ||
+			events!.has("delivery") ||
+			events!.has("progress") ||
+			events!.has("blocker") ||
+			events!.has("talk");
+		const includeBg = !hasEventFilter || events!.has("bg_complete") || events!.has("bg_failed");
+		const includeApproval = !hasEventFilter || events!.has("approval");
+		if (includeMembers) {
+			for (const target of this.waitTargetsOf(owner)) targets.add(target);
+		}
+		if (includeBg) {
+			for (const bgId of bgIds) targets.add(`__bg__:${owner}:${bgId}`);
+		}
+		if (includeApproval && canWaitApproval) {
+			targets.add("__approval__");
+		}
+		return [...targets];
+	}
+
+	/** /** Real member/boss wait targets used by visualization views (never emits synthetic `__bg__:` or `__approval__` nodes). */
 	private waitTargetsOf(owner: string): string[] {
 		const targets = new Set<string>();
 		const barrier = this.waitBarriers.get(owner);
-		if (barrier && barrier.remaining.size > 0) {
+		if (barrier && barrier.mode === "all" && barrier.remaining.size > 0) {
 			for (const taskId of barrier.remaining) {
 				const target = this.pending.get(taskId)?.target ?? this.assignedTasks.get(taskId)?.target;
 				if (target && (target === "boss" || this.team.members[target])) targets.add(target);

@@ -4,11 +4,13 @@ import {
 	formatWaitFallbackWindow,
 	resolveWaitMode,
 	resolveWaitSeconds,
+	WAIT_EVENT_TYPES,
+	type WaitEventType,
 	type WaitMode,
 	type WaitRequest,
 } from "../workflow/wait-barrier.ts";
 
-export type { WaitMode, WaitRequest };
+export type { WaitEventType, WaitMode, WaitRequest };
 
 export interface WaitStartOutcome {
 	/** When true, there are no in-flight tasks or pending items to wait for, so return directly without ending the turn. */
@@ -25,14 +27,28 @@ function makeWaitParameters(role: "boss" | "member") {
 			Type.Array(Type.String(), {
 				description:
 					role === "boss"
-						? 'Optional: taskId list of in-flight tasks to watch — only waits for all of them with an explicit mode="all"; with the default mode="any" it only verifies the listed tasks are still in flight'
-						: 'Optional (only applies to managers): taskId list of subordinate tasks to watch — only waits for all of them with an explicit mode="all"; with the default mode="any" it only verifies they are still in flight; non-manager roles that pass it are ignored',
+						? 'Optional: taskId list of in-flight member tasks to watch — converges all listed targets when mode="all"; with default mode="any" verifies at least one listed task (or bgTasks entry) is still in flight'
+						: 'Optional (only applies to managers): taskId list of subordinate tasks to watch — converges all listed targets when mode="all"; with default mode="any" verifies they are still in flight; non-manager roles that pass it are ignored',
+			}),
+		),
+		bgTasks: Type.Optional(
+			Type.Array(Type.String(), {
+				description:
+					role === "boss"
+						? 'Optional: running bg_task id list (e.g. ["bg-2"]) to watch alongside or instead of member tasks; combines with tasks when mode="all"'
+						: 'Optional (only applies to managers): running bg_task id list (e.g. ["bg-2"]) to watch alongside or instead of subordinate tasks; combines with tasks when mode="all"; ignored for non-managers',
+			}),
+		),
+		events: Type.Optional(
+			Type.Array(Type.Enum([...WAIT_EVENT_TYPES]), {
+				description:
+					'Optional event filter (e.g. ["delivery", "blocker", "bg_complete"]): non-matching routine updates buffer without waking early until a matching event, urgent alert, user message, or timeout arrives. Valid values: delivery, progress, blocker, bg_complete (matches pass & fail), bg_failed, talk, approval.',
 			}),
 		),
 		mode: Type.Optional(
 			Type.Enum(["any", "all"], {
 				description:
-					"Wait strategy: any (default and recommended: wake immediately when any member finishes, reports a milestone or raises an alert); all (only for very short batches that must be fully complete, buffering regular completion receipts until everything ends or the fallback timeout expires)",
+					"Wait strategy: any (default and recommended: wake immediately on any meaningful event — member delivery, blocker, bg_task completion/failure, approval, or user message); all (converge every listed task/bgTask, or all own in-flight tasks + running bgTasks when omitted, buffering routine completions until everything ends or an urgent failure/blocker wakes you)",
 			}),
 		),
 	});
@@ -52,37 +68,45 @@ export function createWaitTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description: role === "boss"
-			? "Call it alone. Suspends the current turn, default mode=\"any\" (wakes immediately on any task return, alert or user message); pass mode=\"all\" explicitly only for very short batches that must be fully complete. A configurable fallback wake-up (waitTimeoutMs, 60m default) is built in."
-			: "Call it alone. Suspends the current turn and keeps the current task, default mode=\"any\" (wakes as soon as any in-flight task returns or a reply arrives); pass mode=\"all\" explicitly only for very short batches that must be fully complete. A configurable fallback wake-up (waitTimeoutMs, 60m default) is built in.",
-		promptSnippet: "Suspend the current turn until in-flight tasks return or a message wakes you (default mode=\"any\", configurable fallback timeout built in).",
+			? "Call it alone. Suspends the current turn for any meaningful event (member delivery, blocker, bg_task completion/failure, pending approval, or user message). Supports tasks/bgTasks + mode=\"all\" convergence and events filtering. Built-in configurable fallback wake-up (waitTimeoutMs, 60m default)."
+			: "Call it alone. Suspends the current turn and keeps the current task until any in-flight task, bg_task, reply, or matching event wakes you. Supports tasks/bgTasks + mode=\"all\" convergence and events filtering. Built-in configurable fallback wake-up (waitTimeoutMs, 60m default).",
+		promptSnippet: "Suspend the current turn until member tasks, bg_task runs, approvals, or matching events wake you (default mode=\"any\", configurable fallback timeout built in).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted();
 			const tasks = params.tasks?.map((id) => id.trim()).filter(Boolean);
-			const mode = resolveWaitMode({ tasks, mode: params.mode });
+			const bgTasks = params.bgTasks?.map((id) => id.trim()).filter(Boolean);
+			const validEvents = params.events?.filter((ev): ev is WaitEventType =>
+				(WAIT_EVENT_TYPES as readonly string[]).includes(ev),
+			);
+			const events = validEvents?.length ? [...new Set(validEvents)] : undefined;
+			const mode = resolveWaitMode({ tasks, bgTasks, mode: params.mode });
 			const seconds = resolveWaitSeconds(getDefaultTimeoutMs?.(ctx));
 			const fallbackLabel = formatWaitFallbackWindow(seconds);
 			const request: WaitRequest = {
 				seconds,
 				...(tasks?.length ? { tasks } : {}),
+				...(bgTasks?.length ? { bgTasks } : {}),
+				...(events?.length ? { events } : {}),
 				mode,
 			};
 			const outcome = startWait(request, ctx);
 			if (outcome?.skipped) {
 				return {
-					content: [{ type: "text", text: outcome.reason || "The specified tasks have all ended or none are in flight; no need to wait." }],
+					content: [{ type: "text", text: outcome.reason || "The specified tasks or background tasks have all ended or none are in flight; no need to wait." }],
 					details: { mode, skipped: true },
 				};
 			}
 			if (outcome?.tracking?.length) {
+				const eventNote = events?.length ? ` · events: ${events.join(", ")}` : "";
 				return {
 					content: [
 						{
 							type: "text",
-							text: `Barrier wait started (${outcome.tracking.length} task(s): ${outcome.tracking.join(", ")}); routine completions are batched, failures or blockers wake you immediately (built-in ${fallbackLabel} fallback wake).`,
+							text: `Barrier wait started (${outcome.tracking.length} target(s): ${outcome.tracking.join(", ")}${eventNote}); routine completions are batched, failures or blockers wake you immediately (built-in ${fallbackLabel} fallback wake).`,
 						},
 					],
-					details: { mode: "all", tracking: outcome.tracking, seconds },
+					details: { mode: "all", tracking: outcome.tracking, ...(events?.length ? { events } : {}), seconds },
 					terminate: true,
 				};
 			}
@@ -91,11 +115,19 @@ export function createWaitTool(
 					{
 						type: "text",
 						text: mode === "all"
-							? `Barrier wait started; you continue after all target tasks finish, a critical alert arrives, or the ${fallbackLabel} fallback expires.`
-							: `Waiting for messages; any task return, progress report or incoming message wakes you immediately (built-in ${fallbackLabel} fallback wake).`,
+							? `Barrier wait started; you continue after all target tasks/background tasks finish, a critical alert arrives, or the ${fallbackLabel} fallback expires.`
+							: events?.length
+								? `Waiting for events [${events.join(", ")}]; non-matching routine updates buffer without waking early, while matching events, urgent alerts, or user messages wake you immediately (built-in ${fallbackLabel} fallback wake).`
+								: `Waiting for messages; any task delivery, blocker, background task completion/failure, approval, or incoming message wakes you immediately (built-in ${fallbackLabel} fallback wake).`,
 					},
 				],
-				details: { mode, seconds, ...(tasks?.length ? { tasks } : {}) },
+				details: {
+					mode,
+					seconds,
+					...(tasks?.length ? { tasks } : {}),
+					...(bgTasks?.length ? { bgTasks } : {}),
+					...(events?.length ? { events } : {}),
+				},
 				terminate: true,
 			};
 		},

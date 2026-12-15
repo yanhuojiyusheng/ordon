@@ -1536,8 +1536,15 @@ export default function (pi: ExtensionAPI) {
 		const result = await activeRuntime.reviewHireApproval();
 		if (!result) return;
 		notify(ctx, result.message, result.ok ? "info" : "warning");
-		if (activeRuntime === runtime && ui?.inMode && Object.keys(activeRuntime.team.members).length > 0) {
-			activeRuntime.announceToBoss(messageFrom("steward", `[Hire approval] ${result.message}`));
+		if (
+			activeRuntime === runtime &&
+			ui?.inMode &&
+			(Object.keys(activeRuntime.team.members).length > 0 || Boolean(bossWait))
+		) {
+			activeRuntime.announceToBoss(messageFrom("steward", `[Hire approval] ${result.message}`), false, {
+				eventType: "approval",
+				guard: { category: "system", emittedAt: Date.now() },
+			});
 		}
 	};
 
@@ -1863,14 +1870,14 @@ export default function (pi: ExtensionAPI) {
 			if (verdict && !verdict.allowed) {
 				return { skipped: true, reason: verdict.reason };
 			}
-			if (request.mode === "all") {
+			if (request.mode === "all" || (request.events && request.events.length > 0)) {
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
 				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
 				// it is switched to "waiting" uniformly by agent_settled below once the turn has really settled.
-				return outcome?.armed ? { tracking: outcome.tracking } : undefined;
+				return outcome?.armed && outcome.tracking.length > 0 ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
 			bossWait = { deadline: performance.now() + request.seconds * 1000 };
