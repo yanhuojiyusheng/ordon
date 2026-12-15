@@ -175,7 +175,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Batch-recruit team members. Builds standing function departments with manager and members in one departments call, or recruits direct boss members via members; the two can be mixed in one batch with a single approval prompt. Staff to task difficulty and gaps, preferring the reuse of idle members that match. The first batch on an empty team needs approval; with an existing team, hires that keep it under 10 members are admitted without approval; at 10+ members, a single batch reaching 30% (rounded up) of current size needs approval; exceeding the hard cap is rejected.",
+			"Batch-recruit team members. Builds standing function departments with manager and members in one departments call, or recruits direct boss members via members; the two can be mixed in one batch with a single approval prompt. Staff to task difficulty and gaps, preferring the reuse of idle members that match. The first batch on an empty team needs approval; with an existing team, hires that keep it under the approval-start size (default 10 members, configurable via hireApprovalMinSize) are admitted without approval; once the team reaches that size, a single batch reaching the growth threshold of current size (default 30%, rounded up, configurable via growthApprovalThreshold; both settings live in .pi/steward/config.json or /steward settings) needs approval; exceeding the hard cap is rejected.",
 		promptSnippet: "Batch-recruit direct members by task difficulty, or staff standing departments in one departments call (supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
