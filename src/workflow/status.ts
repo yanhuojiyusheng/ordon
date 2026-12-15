@@ -1362,7 +1362,7 @@ export class StatusTracker {
 			// Entering `running` from `waiting` / `idle` / `interrupted` / `dead`: settle any previous active span (including `waiting`)
 			// into `totalActiveMs` and reset the current run timer to 0 (`runStartedAt = now`). Recovering from `stuck` keeps the open run span.
 			if (status.state !== "stuck") {
-				this.settleRunSegment(status, now, false);
+				this.settleRunSegment(status, now, true);
 				status.runStartedAt = now;
 			}
 			status.state = "running";
@@ -1441,7 +1441,8 @@ export class StatusTracker {
 			case "waiting":
 				finishFocusLine(status);
 				// Entering `waiting`: settle the finished `running` segment into `totalActiveMs` and start a fresh count-up wait timer from 0.
-				this.settleRunSegment(status, now, false);
+				// Waiting pauses the round rather than closing the task, so the resumed round's priorRunMs must survive it.
+				this.settleRunSegment(status, now, true);
 				status.state = "waiting";
 				status.waitStartedAt = now;
 				status.lastEventAt = now;
