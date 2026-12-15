@@ -403,6 +403,44 @@ function isSnapshotPlanRound(plan: TaskPlanSnapshot, epoch: number | undefined, 
 	return epoch === snapshot.epoch && plan.revision === snapshot.revision && planFingerprintOf(plan) === snapshot.fingerprint;
 }
 
+/**
+ * Plan epoch left by the last rework requirement registration, used to tell a checklist that predates the registered
+ * requirement (a stale check that must be dropped on an identical retry) from one written during the current round
+ * (which must survive same-round duplicate delivery). `-1` marks that the plan present at registration was accepted as the new round's plan.
+ */
+type ReworkPlanEpochCarrier = { reworkPlanEpoch?: number };
+
+function reworkPlanEpochOf(rec: AssignedTaskRecord | undefined): number | undefined {
+	return rec ? (rec as AssignedTaskRecord & ReworkPlanEpochCarrier).reworkPlanEpoch : undefined;
+}
+
+function markReworkPlanRegistration(rec: AssignedTaskRecord, keptExistingPlan = false): void {
+	const carrier = rec as AssignedTaskRecord & ReworkPlanEpochCarrier;
+	carrier.reworkPlanEpoch = keptExistingPlan ? -1 : (planEpochOf(rec) ?? 0);
+}
+
+function isPlanStaleFromReworkRegistration(rec: AssignedTaskRecord): boolean {
+	if (!rec.plan) return false;
+	const registeredEpoch = reworkPlanEpochOf(rec);
+	if (registeredEpoch === undefined || registeredEpoch === -1) return false;
+	return registeredEpoch === (planEpochOf(rec) ?? 0);
+}
+
+/** A pre-registered identical requirement keeps a newer checklist written after that registration (same-round duplicate). */
+function sameTextDuplicateKeepsPlan(rec: AssignedTaskRecord, text: string): boolean {
+	return Boolean(rec.plan) && rec.lastReworkText === text && !isPlanStaleFromReworkRegistration(rec);
+}
+
+/**
+ * Writes a rework requirement onto the row and records the epoch of the plan that it is meant to replace.
+ * On an active same-round duplicate (`preserveSameRoundPlan`) a plan that has already advanced past the previous registration is kept as the live round's own.
+ */
+function registerReworkText(rec: AssignedTaskRecord, text: string, preserveSameRoundPlan = false): void {
+	const keepExistingPlan = preserveSameRoundPlan && rec.lastReworkText === text && !isPlanStaleFromReworkRegistration(rec);
+	rec.lastReworkText = text;
+	markReworkPlanRegistration(rec, keepExistingPlan);
+}
+
 /** What happened to the previous round's checklist; the receipt must never claim a clear that did not persist. */
 type PreviousPlanClear =
 	| { status: "cleared" }
@@ -1120,6 +1158,8 @@ export class TaskController {
 			(tasks, markDirty): PreviousPlanClear => {
 				const rec = tasks.get(taskId);
 				if (!rec || rec.target !== target || !rec.plan) return { status: "absent" };
+				// Same-round duplicate (or a plan written after activation): it is the live round's own checklist, never drop it.
+				if (!isPlanStaleFromReworkRegistration(rec)) return { status: "kept-newer-round" };
 				if (!previous || !isSnapshotPlanRound(rec.plan, planEpochOf(rec), previous)) return { status: "kept-newer-round" };
 				delete rec.plan;
 				markDirty();
@@ -1168,18 +1208,33 @@ export class TaskController {
 				// Identical text must not short-circuit outside the transaction either: during the wait someone may have written different text, so the transaction must re-check with the CAS on the old value.
 				// The CAS must be decided *before* the checklist is touched: a dirty task map is committed as-is, so returning `unchanged`/`conflict`
 				// after a deletion would still persist the deletion in this failing write.
-				if (rec.lastReworkText === text) return { status: "unchanged" };
+				if (rec.lastReworkText === text) {
+					// Same text registered before this delivery: a stale checklist that predates the registration is cleared, while a plan
+					// written after that registration belongs to the current round and survives this same-round duplicate delivery.
+					if (previous === text && rec.plan && previousPlan && isPlanStaleFromReworkRegistration(rec) && isSnapshotPlanRound(rec.plan, planEpochOf(rec), previousPlan)) {
+						delete rec.plan;
+						markDirty();
+						planClear = { status: "cleared" };
+					} else if (previous === text && rec.plan) {
+						planClear = { status: "kept-newer-round" };
+					}
+					return { status: "unchanged" };
+				}
 				if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
 				// Only the winning (registered) write drops the previous round's checklist, and only when it is still the exact round captured
 				// before the delivery: a plan the member wrote while the body was in flight belongs to the live round and survives.
 				if (rec.plan) {
 					if (previousPlan && isSnapshotPlanRound(rec.plan, planEpochOf(rec), previousPlan)) {
 						delete rec.plan;
+						markReworkPlanRegistration(rec, false);
 						markDirty();
 						planClear = { status: "cleared" };
 					} else {
+						markReworkPlanRegistration(rec, true);
 						planClear = { status: "kept-newer-round" };
 					}
+				} else {
+					markReworkPlanRegistration(rec, false);
 				}
 				rec.lastReworkText = text;
 				delete rec.lastBlockerText;
@@ -1291,7 +1346,7 @@ export class TaskController {
 			: "";
 		const storedReworkText = `${cleanText}${prevDeliverableNote}`;
 		const reworkMessage = `[rework from ${fromLabel}]${taskHeader}\n${storedReworkText}`;
-		const reworkInsertMessage = initialRec.plan
+		const reworkInsertMessage = initialRec.plan && !sameTextDuplicateKeepsPlan(initialRec, storedReworkText)
 			? `${reworkMessage}\n(Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).)`
 			: reworkMessage;
 		const sessionId = this.host.options.sessionId;
@@ -1420,7 +1475,7 @@ export class TaskController {
 						plan.appendOnly = true;
 						plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
 						if (rec.run) rec.run.reworkPrompt = plan.prompt;
-						rec.lastReworkText = storedReworkText;
+						registerReworkText(rec, storedReworkText, true);
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
 						bumpTaskStateRevision(rec);
@@ -1443,7 +1498,7 @@ export class TaskController {
 							// A rework reopens accounting: the previous round's "done" marker must not suppress this round's metric,
 							// or an aborted/cancelled rework round would lose its whole increment (the metric gate reads this marker).
 							rec.metricStatus = undefined;
-							rec.lastReworkText = storedReworkText;
+							registerReworkText(rec, storedReworkText, false);
 							rec.reworkCount = nextReworkCount;
 							bumpTaskStateRevision(rec);
 							markDirty();
@@ -1457,7 +1512,7 @@ export class TaskController {
 							rec.state = "active";
 							rec.reportedDone = false;
 							rec.metricStatus = undefined;
-							rec.lastReworkText = storedReworkText;
+							registerReworkText(rec, storedReworkText, false);
 							rec.reworkCount = nextReworkCount;
 							bumpTaskStateRevision(rec);
 							if (rec.run) rec.run.reworkPrompt = plan.prompt;
@@ -1471,7 +1526,7 @@ export class TaskController {
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.metricStatus = undefined;
-							rec.lastReworkText = storedReworkText;
+							registerReworkText(rec, storedReworkText, false);
 							rec.reworkCount = nextReworkCount;
 							bumpTaskStateRevision(rec);
 							rec.run.reworkPrompt = plan.prompt;
@@ -1486,7 +1541,7 @@ export class TaskController {
 							rec.state = queuedBehind ? "queued" : "active";
 							rec.reportedDone = false;
 							rec.metricStatus = undefined;
-							rec.lastReworkText = storedReworkText;
+							registerReworkText(rec, storedReworkText, false);
 							rec.reworkCount = nextReworkCount;
 							bumpTaskStateRevision(rec);
 							markDirty();
@@ -1495,7 +1550,7 @@ export class TaskController {
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
-						rec.lastReworkText = storedReworkText;
+						registerReworkText(rec, storedReworkText, false);
 						rec.reworkCount = nextReworkCount;
 						bumpTaskStateRevision(rec);
 						rec.generation = plan.pending.generation;
@@ -1513,7 +1568,7 @@ export class TaskController {
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
-						rec.lastReworkText = storedReworkText;
+						registerReworkText(rec, storedReworkText, false);
 						rec.reworkCount = (rec.reworkCount ?? 0) + 1;
 						bumpTaskStateRevision(rec);
 						rec.generation = plan.pending.generation;
@@ -1534,7 +1589,7 @@ export class TaskController {
 						}
 						// Whether or not that round has already started, the latest rework requirement must be written in the same ledger transaction as this activation;
 						// once it has started, only the body is appended and generation/run are untouched (a live turn's credential belongs to itself).
-						rec.lastReworkText = storedReworkText;
+						registerReworkText(rec, storedReworkText, true);
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
 						markDirty();
@@ -1554,7 +1609,7 @@ export class TaskController {
 								rec.run.reworkPrompt = plan.prompt;
 								this.backfillPriorReportKey(rec);
 							}
-							rec.lastReworkText = storedReworkText;
+							registerReworkText(rec, storedReworkText, true);
 							delete rec.lastBlockerText;
 							delete rec.lastBlockerAt;
 							persistedReworkText = true;
@@ -1802,7 +1857,7 @@ export class TaskController {
 				taskId,
 				target.name,
 				persistBase?.lastReworkText,
-				cleanText,
+				storedReworkText,
 				persistRound,
 				persistBase ? reworkOwnerOf(persistBase) : undefined,
 				from,
@@ -5603,7 +5658,17 @@ export class TaskController {
 			// Skip that last segment only when it is confirmed to be the latest rework body in the ledger; on a mismatch (the contract was edited again) rather carry the whole segment than silently drop the body.
 			const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
 			const supplemental = keep.join("\n\n").trim();
-			const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text). Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).`;
+			const recForPlan = this.host.assignedTasks.get(taskId);
+			const ledgerReworkText = recForPlan?.lastReworkText?.trim() ?? "";
+			const planKept =
+				Boolean(recForPlan?.plan) &&
+				ledgerReworkText.length > 0 &&
+				pending.reworkPrompt.includes(ledgerReworkText) &&
+				!isPlanStaleFromReworkRegistration(recForPlan as AssignedTaskRecord);
+			const planGuidance = planKept
+				? " The current checklist was kept; continue with plan({ advance: true }) or update it."
+				: " Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).";
+			const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text).${planGuidance}`;
 			const readOnlyReworkNote = pending.readOnly
 				? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 				: undefined;
