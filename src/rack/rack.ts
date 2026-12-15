@@ -325,10 +325,8 @@ interface SessionEntry {
 	pendingSteers: ReturnType<typeof createSteerQueue>;
 	/** The `agent_settled` hook already queued the fallback steer continuation, so this `forwardEvent` must not close the task early or emit settled. */
 	drainingSteer?: boolean;
-	/** Set when the member submits `deliver` / `report(kind="done")` on its sole active task: blocks further tool calls during the closing turn until `agent_settled` or a new steer/prompt. */
+	/** Set when the member submits `deliver` / `report(kind="done")` on its sole active task: blocks further tool calls and terminates the turn immediately without an extra stop-tail LLM round until `agent_settled` or a new steer/prompt. */
 	doneSealedTaskId?: string;
-	/** True once the single permitted post-`deliver` Bili `compress` call has already run during the current `doneSealedTaskId` seal. */
-	doneSealCompressed?: boolean;
 	/** True during an internal explorer post-task context distillation turn (suppresses tool calls, re-anchor, and normal task events while preserving usage). */
 	distilling?: boolean;
 	/** Resolves once an in-flight explorer distillation has reset the session and replayed every parked delivery. */
@@ -542,13 +540,7 @@ function createMemberContextExtension(
 					reason: "Context distillation turn: reply in plain text only, do not call any tools.",
 				};
 			}
-			const verdict = checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string }, {
-				allowOneCompress: !entry.doneSealCompressed,
-			});
-			if (!verdict && entry.doneSealedTaskId && (event as { toolName?: string }).toolName?.trim() === "compress") {
-				entry.doneSealCompressed = true;
-			}
-			return verdict;
+			return checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string });
 		});
 		pi.on("tool_result", (event, ctx) => {
 			const payload = trace.onToolResult(event);
@@ -795,13 +787,20 @@ function cancelWait(entry: SessionEntry): void {
 	delete entry.wait;
 }
 
-function settleTasks(entry: SessionEntry, error?: string): void {
+function settleTasks(entry: SessionEntry, error?: string, delivered = false): void {
 	for (const answer of drainAnswers(entry)) {
 		const finalError = error ?? answer.error;
 		send({
 			type: "event",
 			name: entry.name,
-			event: { kind: "settled", id: answer.id, text: answer.text, ...(finalError ? { error: finalError } : {}), generation: entry.generation },
+			event: {
+				kind: "settled",
+				id: answer.id,
+				text: answer.text,
+				...(finalError ? { error: finalError } : {}),
+				...(delivered && !finalError ? { delivered: true } : {}),
+				generation: entry.generation,
+			},
 		});
 	}
 }
@@ -964,8 +963,8 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 			}
 			// agent_end may still have queued messages; only the final settled decides whether to park or deliver.
 			if (kind === "agent_settled") {
+				const delivered = Boolean(entry.doneSealedTaskId);
 				entry.doneSealedTaskId = undefined;
-				entry.doneSealCompressed = false;
 				flushDeferredDoneReports(entry);
 				if (entry.drainingSteer) {
 					// The `agent_settled` extension hook already queued the fallback steer into Pi's `_deferredSettledActions`,
@@ -979,7 +978,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 					send({ type: "event", name, event: stamp({ kind: "waiting" }) });
 					armWait(entry);
 				} else {
-					settleTasks(entry, record.aborted ? "task aborted" : undefined);
+					settleTasks(entry, record.aborted ? "task aborted" : undefined, delivered && !record.aborted);
 				}
 			}
 		}
@@ -1634,7 +1633,6 @@ async function openMemberSession(
 						})
 					) {
 						entry.doneSealedTaskId = event.taskId;
-						entry.doneSealCompressed = false;
 						entry.deferredDoneReports.push(event);
 						return true;
 					}
@@ -1660,7 +1658,6 @@ async function openMemberSession(
 							})
 						) {
 							entry.doneSealedTaskId = event.taskId;
-							entry.doneSealCompressed = false;
 							entry.deferredDoneReports.push(event);
 							return true;
 						}
@@ -1728,7 +1725,7 @@ async function openMemberSession(
 			// A real deliver goes over `member_rpc`, so the `event.kind === "deliver"` seal below never sees it. Seal the closing turn here exactly like
 			// that event does — with the same sole-task condition: sealing unconditionally would hard-block every tool call of a second queued task.
 			const entry = sessions.get(name);
-			if (!entry) return;
+			if (!entry) return false;
 			if (taskId && worktreeTaskIdFromCwd(entry.cwd) === taskId) {
 				memberDeliveredFrozenTasks.set(name, taskId);
 			}
@@ -1738,7 +1735,7 @@ async function openMemberSession(
 			} catch {
 				openTasks = [];
 			}
-			sealDeliveredTurn(entry, generation, taskId, { busy: entry.busy, openTasks });
+			return sealDeliveredTurn(entry, generation, taskId, { busy: entry.busy, openTasks });
 		},
 		() => memberWaitTimeoutMsOf(stewardRoot),
 	);
@@ -1821,6 +1818,28 @@ async function openMemberSession(
 		}
 		// The name goes into session_info so external observers can distinguish generations of same-named members.
 		session.setSessionName(`${codename}#${generation}`);
+		// Terminal-deliver safety net: Pi's `shouldTerminateToolBatch` only terminates when EVERY tool call in the
+		// assistant message returns `terminate: true`. If a model pairs `plan({ advance: true })` + `deliver(...)` in
+		// the same turn, `deliver` still seals `doneSealedTaskId`, and returning `{ action: "end" }` here after Pi's
+		// own `turn_end` boundary hook (`flushPendingSteers` already ran and cleared `doneSealedTaskId` if a steer
+		// arrived) avoids a wasted full-context stop-tail LLM round while never dropping queued steers or follow-ups.
+		const previousFinishTurn = session.agent.finishTurn;
+		session.agent.finishTurn = async (turn, signal) => {
+			const previousDecision = (await previousFinishTurn?.(turn, signal)) || undefined;
+			if (previousDecision?.action === "end") return previousDecision;
+			const liveEntry = sessions.get(name);
+			if (
+				liveEntry &&
+				liveEntry.generation === generation &&
+				liveEntry.doneSealedTaskId &&
+				!liveEntry.distilling &&
+				liveEntry.pendingSteers.size === 0 &&
+				!session.agent.hasQueuedMessages()
+			) {
+				return { action: "end" };
+			}
+			return previousDecision;
+		};
 	} catch (error) {
 		session.dispose();
 		throw error;
@@ -1942,7 +1961,6 @@ function flushPendingSteers(entry: SessionEntry, phase: "turn_end" | "settled" |
 	const merged = entry.pendingSteers.drain();
 	if (merged === undefined) return false;
 	entry.doneSealedTaskId = undefined;
-	entry.doneSealCompressed = false;
 	flushDeferredDoneReports(entry);
 	const message = { customType: "steward-receipt", content: merged, display: true };
 	const options = { triggerTurn: true, deliverAs: "steer" as const };
@@ -2027,7 +2045,6 @@ async function abortMember(entry: SessionEntry): Promise<void> {
 		entry.busy = false;
 		entry.stopping = false;
 		entry.doneSealedTaskId = undefined;
-		entry.doneSealCompressed = false;
 		try {
 			const stats = reconciledUsageOf(entry);
 			send({ type: "event", name: entry.name, event: { kind: "usage", generation: entry.generation, usage: stats.tokens, cost: stats.cost } });
@@ -2209,7 +2226,6 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const wasBusy = entry.busy;
 				entry.busy = true;
 				entry.doneSealedTaskId = undefined;
-				entry.doneSealCompressed = false;
 				const streaming = cmd.streaming === "steer" || cmd.streaming === "followUp" ? cmd.streaming : undefined;
 				const promptId = typeof cmd.promptId === "string" ? cmd.promptId : undefined;
 				if (!promptId && streaming === "steer" && (entry.session.isStreaming || wasBusy)) {
@@ -2303,7 +2319,6 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						// The tracked assignment has already been acked, so only the failure can be reported here.
 						// The error must be carried: without it, it reads as "finished but said nothing" and the foreground records unknown/success (H4).
 						entry.doneSealedTaskId = undefined;
-						entry.doneSealCompressed = false;
 						flushDeferredDoneReports(entry);
 						if (promptId) {
 							if (!entry.inflight.delete(promptId)) return;

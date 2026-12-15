@@ -26,6 +26,11 @@ const parameters = Type.Object({
 			description: "Optional: explain the cancellation reason only when outcome=\"cancelled\"; a regular done acceptance archives subordinate reports automatically, so leave it empty",
 		}),
 	),
+	merge: Type.Optional(
+		Type.Boolean({
+			description: "Optional (only with outcome=\"done\"): atomically merge each subordinate task's isolated worktree into your department main branch (--no-ff) and clean it up before closing the task (if merge fails, the task stays open; no-op when a task has no isolated worktree)",
+		}),
+	),
 });
 
 export function createMemberFinishTaskTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -35,8 +40,8 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Accept and formally finish one or more tasks you assigned or took over (pass taskId for one, or taskIds to finish several at once). Finishing writes the report to disk, deletes the task from the recipient's [TASKS] status block and re-anchors the latest status block.",
-		promptSnippet: "Accept and finish, or cancel, a single task (taskId) or several tasks (taskIds) you assigned or took over.",
+			"Accept and formally finish one or more tasks you assigned or took over (pass taskId for one, or taskIds to finish several at once; pass merge: true with outcome=\"done\" to atomically merge each subordinate task's isolated worktree into your department main branch, clean it up, and close in one call). Finishing writes the report to disk, deletes the task from the recipient's [TASKS] status block and re-anchors the latest status block.",
+		promptSnippet: "Accept and finish, or cancel, one or several tasks you assigned or took over (pass merge=true to merge isolated worktrees and close in one call).",
 		parameters,
 		async execute(_id, params) {
 			const ids: string[] = [];
@@ -60,6 +65,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 					outcome,
 					...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
 					...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
+					...(params.merge ? { merge: true } : {}),
 				},
 				emit,
 				callHost,

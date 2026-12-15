@@ -518,6 +518,7 @@ export class StewardRuntime {
 			reworkTask: (from, taskId, text, signal, actorGeneration) => rt.reworkTask(from, taskId, text, signal, actorGeneration),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
+			blockedFromEditing: () => rt.blockedFromEditing(),
 			pendingApproval: () => rt.pendingApproval(),
 			cancelTasks: (targets) => rt.cancelTasks(targets),
 			quiesceTasks: (taskIds) => rt.tasks.quiesceTasks(taskIds),
@@ -2932,7 +2933,16 @@ export class StewardRuntime {
 	finishTask(
 		actor: string,
 		taskId: string,
-		options: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number; cascade?: boolean } = {},
+		options: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			wrapUpWaitMs?: number;
+			actorGeneration?: number;
+			cascade?: boolean;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+		} = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
 	}
@@ -2940,7 +2950,15 @@ export class StewardRuntime {
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number; cascade?: boolean } = {},
+		options: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			actorGeneration?: number;
+			cascade?: boolean;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+		} = {},
 	): Promise<BatchFinishTaskResult> {
 		return this.tasks.finishTasks(actor, taskIds, options);
 	}

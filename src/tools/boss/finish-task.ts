@@ -30,6 +30,21 @@ const parameters = Type.Object({
 			description: "[optional] Only explain the cancellation reason when outcome=\"cancelled\"; for regular done acceptance the member report is archived automatically, so leave it empty",
 		}),
 	),
+	merge: Type.Optional(
+		Type.Boolean({
+			description: "[optional] Only with outcome=\"done\": atomically merge each task's isolated worktree into the base branch and clean it up before closing the task (if merge fails, the task stays open; no-op when a task has no isolated worktree)",
+		}),
+	),
+	strategy: Type.Optional(
+		Type.Enum(["squash", "no-ff"], {
+			description: "[optional] Only with merge=true: root main branch defaults to squash (single clean linear commit); pass no-ff explicitly to keep merge topology",
+		}),
+	),
+	message: Type.Optional(
+		Type.String({
+			description: "[optional] Only with merge=true: custom commit message for the root main branch merge (defaults to the task title)",
+		}),
+	),
 });
 
 /** `messageZh` rides along only for the card (a zh UI shows the Chinese refusal); the model-facing content text stays English. */
@@ -60,8 +75,8 @@ export function createFinishTaskTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Accept and formally close one or several real tasks (taskId for one, taskIds to close several at once; internally sub-tasks always close before parent/boss root tasks; closing archives the related plan into the report and removes it from [TASKS]).",
-		promptSnippet: "Accept and close one or several direct sub-tasks; pass taskIds to batch-close in one call (root task included).",
+			"Accept and formally close one or several real tasks (taskId for one, taskIds to close several at once; internally sub-tasks always close before parent/boss root tasks; pass merge: true with outcome=\"done\" to atomically merge each task's isolated worktree, clean it up, and close in one call; closing archives the related plan into the report and removes it from [TASKS]).",
+		promptSnippet: "Accept and close one or several direct sub-tasks (pass merge=true to merge isolated worktrees and close in one call; taskIds batches multiple).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -76,11 +91,17 @@ export function createFinishTaskTool(
 					};
 				}
 				const outcome = params.outcome === "cancelled" ? "cancelled" : "done";
+				const mergeOpts = {
+					...(params.merge ? { merge: true } : {}),
+					...(params.strategy ? { strategy: params.strategy } : {}),
+					...(params.message?.trim() ? { message: params.message.trim() } : {}),
+				};
 				if (ids.length === 1) {
 					const result = await runtime.finishTask("boss", ids[0]!, {
 						outcome,
 						summary: params.summary,
 						...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
+						...mergeOpts,
 					});
 					if (!result.ok) {
 						return {
@@ -113,6 +134,7 @@ export function createFinishTaskTool(
 					outcome,
 					summary: params.summary,
 					...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
+					...mergeOpts,
 				});
 				for (const item of batch.results) {
 					if (item.ok && item.target === "boss") {

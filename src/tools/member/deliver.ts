@@ -65,18 +65,18 @@ const parameters = Type.Object({
 
 function deliverDocsFor(role: string | undefined): { description: string; promptSnippet: string } {
 	const base =
-		`Formally submit a completed task as an immutable versioned deliverable (v1, v2, ...; rendered body hard cap ${DELIVERABLE_MAX_CHARS} chars; concise bullet points only — never paste raw logs, full git diffs, or restate the task). ` +
-		`Deliverables <= ${DELIVERABLE_INLINE_MAX_CHARS} chars are shown inline to your superior; longer ones are persisted to your deliverables folder and sent as a compact summary + file path. ` +
-		`Only \`summary\` is always required (\`reworkResponse\` is required on v2+ rework); leave non-applicable optional fields empty.`;
+		`Call it alone once verified. Formally submit a completed task as an immutable versioned deliverable (v1, v2, ...; rendered body hard cap ${DELIVERABLE_MAX_CHARS} chars; concise bullet points only — never paste raw logs, full git diffs, or restate the task). ` +
+		`Deliverables <= ${DELIVERABLE_INLINE_MAX_CHARS} chars are shown inline to your superior; longer ones are persisted to your deliverables folder and sent as a compact summary + file path (the host auto-attaches a git diff summary for isolated worktrees). ` +
+		`Only \`summary\` is always required (\`reworkResponse\` is required on v2+ rework); leave non-applicable optional fields empty. When this is your last open task, deliver terminates this turn immediately and freezes your worktree read-only until rework_task or talk (final plan step auto-completes; no need to pair with plan).`;
 	if (role === "reviewer" || role === "explorer") {
 		return {
 			description: `${base} Lead \`summary\` with Accepted / Changes Required / Gaps Found; use \`changes\` for key code evidence and \`risks\` for P0/P1/P2 findings.`,
-			promptSnippet: `Submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars) for task acceptance/closure.`,
+			promptSnippet: `Call alone to submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars); terminates turn on sole task.`,
 		};
 	}
 	return {
 		description: base,
-		promptSnippet: `Submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars) for superior acceptance.`,
+		promptSnippet: `Call alone to submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars); terminates turn on sole task.`,
 	};
 }
 
@@ -85,7 +85,7 @@ export function createDeliverTool(
 	role: string | undefined,
 	emit: EmitMemberEvent,
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
-	onDelivered?: (taskId: string) => void,
+	onDelivered?: (taskId: string) => boolean | void,
 	callHost?: CallHostRpc,
 ) {
 	const docs = deliverDocsFor(role);
@@ -201,7 +201,7 @@ export function createDeliverTool(
 					}
 					return refused(reply.text, requestId);
 				}
-				onDelivered?.(taskId);
+				const sealed = onDelivered?.(taskId) === true;
 				const version = typeof reply.details?.version === "number" ? reply.details.version : expectedVersion;
 				const bodyChars = typeof reply.details?.bodyChars === "number" ? reply.details.bodyChars : checked.bodyChars;
 				const inline = typeof reply.details?.inline === "boolean" ? reply.details.inline : checked.inline;
@@ -231,6 +231,7 @@ export function createDeliverTool(
 						requestId,
 						...(reply.details?.replayed ? { replayed: true } : {}),
 					},
+					...(sealed ? { terminate: true } : {}),
 				};
 			}
 
@@ -248,7 +249,7 @@ export function createDeliverTool(
 				return refused("The front-end did not pick up this deliverable (connection closed); try again when it is back.");
 			}
 
-			onDelivered?.(taskId);
+			const sealed = onDelivered?.(taskId) === true;
 
 			const deliveryMode = checked.inline
 				? "shown inline in the superior's receipt"
@@ -267,6 +268,7 @@ export function createDeliverTool(
 					bodyChars: checked.bodyChars,
 					inline: checked.inline,
 				},
+				...(sealed ? { terminate: true } : {}),
 			};
 		},
 	});

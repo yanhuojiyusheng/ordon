@@ -17,7 +17,7 @@ import {
 } from "../project/paths.js";
 import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
-import { clipText } from "./report.js";
+import { clipText, redactCommandSecrets } from "./report.js";
 import { shellJoin } from "./readonly.js";
 
 const STATE_PATHS = [STEWARD_DIR, STEWARD_LOCK_DIR, LEGACY_STEWARD_DIR];
@@ -3585,6 +3585,136 @@ function clipPreview(value: string, lang = "en"): string {
 		: `${clipText(value, PREVIEW_LIMIT, "")}${
 			lang === "zh" ? "\n… 预览已截断，完整 diff 见工作树。" : "\n… preview truncated; see the worktree for the full diff."
 		}`;
+}
+
+/**
+ * Run one bounded read-only git command (for best-effort receipt previews like `formatDeliverWorktreeDiff`):
+ * never hangs or buffers megabytes on huge/binary diffs.
+ */
+function gitBounded(
+	cwd: string,
+	args: string[],
+	options: { timeoutMs?: number; maxBuffer?: number } = {},
+): GitOutcome {
+	try {
+		const stdout = execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+			env: { ...process.env, GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
+			timeout: options.timeoutMs ?? 2_000,
+			maxBuffer: options.maxBuffer ?? 256 * 1024,
+		});
+		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
+	} catch (error) {
+		const e = error as { stdout?: string; stderr?: string; message?: string; status?: number | null; code?: string };
+		return {
+			ok: false,
+			stdout: stripFinalNewline(e.stdout ?? ""),
+			stderr: (e.stderr ?? e.message ?? "").trim(),
+			status: typeof e.status === "number" ? e.status : undefined,
+			errorCode: typeof e.code === "string" ? e.code : undefined,
+		};
+	}
+}
+
+/**
+ * Maximum UTF-8 byte size for auto-inlining a full unified `git diff` directly inside a superior's `deliver` receipt.
+ * Larger patches still include `--stat` + untracked file names without bloating the superior's context.
+ */
+export const DELIVER_INLINE_DIFF_MAX_BYTES = 4096;
+
+/**
+ * Build a concise, M13-redacted git diff block for an isolated task worktree to auto-inline into the superior's `deliver`
+ * receipt (run strictly outside `withStateLock`). Always includes `--stat` (covering committed, staged, unstaged, and
+ * untracked changes relative to creation baseline), and inlines the full unified diff when `<= maxInlineBytes` (4 KB).
+ */
+export function formatDeliverWorktreeDiff(
+	record: WorktreeRecord,
+	maxInlineBytes = DELIVER_INLINE_DIFF_MAX_BYTES,
+): string | undefined {
+	if (!record.path || !existsSync(record.path)) return undefined;
+	const base = reviewBaseOf(record);
+	const ref = base || "HEAD";
+	const liveBranch = currentBranch(record.path);
+	const branchLabel =
+		liveBranch && record.branch && liveBranch !== record.branch
+			? `${liveBranch} (recorded ${record.branch}, base ${record.base || "unknown"})`
+			: `${liveBranch || record.branch} (base ${record.base || "unknown"})`;
+
+	const stat = gitBounded(record.path, ["diff", "--no-ext-diff", "--no-textconv", "--stat", ref, "--", ...PROJECT_PATHS]);
+	const status = gitBounded(record.path, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...PROJECT_PATHS]);
+	if (!stat.ok && !status.ok) return undefined;
+
+	const untracked = status.ok
+		? status.stdout.split("\0").filter((item) => item.startsWith("?? ")).map((item) => item.slice(3))
+		: [];
+	const statText = stat.ok ? stat.stdout.trim() : "";
+	const header = `[git diff · ${record.taskId} · ${branchLabel}]`;
+	if (!statText && untracked.length === 0) {
+		return `${header}\n(no working-tree changes relative to ${ref})`;
+	}
+
+	const statParts: string[] = [];
+	if (statText) statParts.push(clipText(redactCommandSecrets(statText), 1_500));
+	if (untracked.length > 0) {
+		const preview = untracked.slice(0, 20).join(", ");
+		const more = untracked.length > 20 ? ` (+${untracked.length - 20} more)` : "";
+		statParts.push(`untracked (${untracked.length}): ${redactCommandSecrets(preview)}${more}`);
+	}
+
+	const patchRes = gitBounded(
+		record.path,
+		["diff", "--no-ext-diff", "--no-textconv", ref, "--", ...PROJECT_PATHS],
+		{ timeoutMs: 2_000, maxBuffer: Math.max(64 * 1024, maxInlineBytes * 16) },
+	);
+	let overCap = patchRes.errorCode === "ENOBUFS";
+	const patchParts: string[] = [];
+	let totalBytes = 0;
+
+	if (!overCap && patchRes.ok && patchRes.stdout) {
+		const cleanTracked = redactCommandSecrets(patchRes.stdout);
+		totalBytes = Buffer.byteLength(cleanTracked, "utf8");
+		if (totalBytes > maxInlineBytes) {
+			overCap = true;
+		} else {
+			patchParts.push(cleanTracked);
+		}
+	}
+
+	if (!overCap && untracked.length > 0) {
+		for (const file of untracked) {
+			const u = gitBounded(
+				record.path,
+				["diff", "--no-index", "--no-ext-diff", "--", "/dev/null", file],
+				{ timeoutMs: 1_000, maxBuffer: Math.max(64 * 1024, maxInlineBytes * 4) },
+			);
+			if (u.errorCode === "ENOBUFS") {
+				overCap = true;
+				break;
+			}
+			if (u.stdout) {
+				const cleanU = redactCommandSecrets(u.stdout);
+				const added = Buffer.byteLength(cleanU, "utf8") + (patchParts.length > 0 ? 1 : 0);
+				if (totalBytes + added > maxInlineBytes) {
+					overCap = true;
+					break;
+				}
+				totalBytes += added;
+				patchParts.push(cleanU);
+			}
+		}
+	}
+
+	if (!overCap && patchParts.length > 0) {
+		const fullPatch = patchParts.join("\n");
+		const fence = fullPatch.includes("```") ? "````" : "```";
+		return `${header}\n${statParts.join("\n")}\n\n${fence}diff\n${fullPatch}\n${fence}`;
+	}
+	if (overCap) {
+		return `${header}\n${statParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with worktree({ action: "show", taskId: "${record.taskId}" }) or assign a reviewer)`;
+	}
+	return `${header}\n${statParts.join("\n")}`;
 }
 
 /** Preview committed, staged, unstaged and untracked content separately (English summary for the model, `summaryZh` keeps the pre-migration Chinese original). */

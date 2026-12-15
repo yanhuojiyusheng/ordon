@@ -591,7 +591,9 @@ it("deliver tool: an aborted in-flight RPC reads as outcome-unknown (check state
 		"worker",
 		() => true,
 		() => [{ taskId: "t-cancel", state: "active" }],
-		(id) => delivered.push(id),
+		(id) => {
+			delivered.push(id);
+		},
 		async () => {
 			const next = replies.shift();
 			if (!next) throw new Error("Precondition: one canned reply per call");
@@ -635,7 +637,9 @@ it("deliver: the real member_rpc deliver seals the closing turn through the seal
 		"",
 		async () => reply,
 		undefined,
-		(taskId) => seals.push(taskId),
+		(taskId) => {
+			seals.push(taskId);
+		},
 	);
 	// `tools` is a heterogeneous union of tool definitions; narrow to the one shape this case drives.
 	const deliver = tools.find((tool) => tool.name === "deliver") as unknown as
@@ -656,9 +660,58 @@ it("deliver: the real member_rpc deliver seals the closing turn through the seal
 	// The rack installs this exact state transition as `doneSealedTaskId`; a foreign generation never seals another session's turn.
 	const seal: ClosingTurnSeal = { generation: 1 };
 	expect(sealClosingTurn(seal, 1, "t-seal")).toBe(true);
-	expect(seal, "the sealed turn keeps taskId and must still allow one compress").toMatchObject({ doneSealedTaskId: "t-seal", doneSealCompressed: false });
+	expect(seal, "the sealed turn records taskId").toMatchObject({ doneSealedTaskId: "t-seal" });
 	expect(sealClosingTurn(seal, 2, "t-other"), "another generation must not seal this session").toBe(false);
 	expect(seal.doneSealedTaskId, "a refused seal must not overwrite the recorded task").toBe("t-seal");
+});
+
+it("deliver: returns terminate=true only when onDelivered seals the sole remaining open task", async () => {
+	const okReply: MemberRpcReply = { ok: true, text: "Delivered v1", details: { version: 1, bodyChars: 24, inline: true } };
+	const soleDeliver = createDeliverTool(
+		1,
+		"worker",
+		() => true,
+		() => [{ taskId: "t-sole", state: "active", title: "Sole" }],
+		() => true,
+		async () => okReply,
+	);
+	const soleRes = await soleDeliver.execute("d-term-1", { taskId: "t-sole", summary: "all done" }, undefined, undefined, TOOL_CTX);
+	expect((soleRes as { terminate?: boolean }).terminate, "sole-task deliver must terminate the turn immediately").toBe(true);
+
+	const multiDeliver = createDeliverTool(
+		1,
+		"worker",
+		() => true,
+		() => [
+			{ taskId: "t-a", state: "active", title: "A" },
+			{ taskId: "t-b", state: "active", title: "B" },
+		],
+		() => false,
+		async () => okReply,
+	);
+	const multiRes = await multiDeliver.execute("d-term-2", { taskId: "t-a", summary: "first done" }, undefined, undefined, TOOL_CTX);
+	expect((multiRes as { terminate?: boolean }).terminate, "multi-task deliver must keep the turn open for remaining tasks").toBeUndefined();
+
+	const legacyDeliver = createDeliverTool(
+		1,
+		"worker",
+		() => true,
+		() => [{ taskId: "t-leg", state: "active", title: "Legacy" }],
+		() => true,
+	);
+	const legacyRes = await legacyDeliver.execute("d-term-3", { taskId: "t-leg", summary: "submitted" }, undefined, undefined, TOOL_CTX);
+	expect((legacyRes as { terminate?: boolean }).terminate, "legacy emit path also terminates when sealed").toBe(true);
+
+	const failDeliver = createDeliverTool(
+		1,
+		"worker",
+		() => true,
+		() => [{ taskId: "t-fail", state: "active", title: "Fail" }],
+		() => true,
+		async () => ({ ok: false, text: "Refused by host", details: { status: "not-sent", ok: false } }),
+	);
+	const failRes = await failDeliver.execute("d-term-4", { taskId: "t-fail", summary: "retry me" }, undefined, undefined, TOOL_CTX);
+	expect((failRes as { terminate?: boolean }).terminate, "refused deliver must never terminate the turn").toBeUndefined();
 });
 
 it("deliver: the rack's member_rpc seal obeys the sole-task condition, so a second active task keeps the turn open", async () => {

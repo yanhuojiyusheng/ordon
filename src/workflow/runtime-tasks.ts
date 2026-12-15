@@ -81,11 +81,13 @@ import {
 	diffWorkingTreeSnapshot,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
+	isScratchWorktree,
 	listChangedFiles,
 	reviewBaseOf,
 	pendingGitState,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
+	type WorktreeMergeStrategy,
 	type WorktreeRecord,
 } from "./worktree.js";
 
@@ -2163,6 +2165,9 @@ export class TaskController {
 			actorGeneration?: number;
 			cascade?: boolean;
 			cascadeFromParent?: string;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
 		} = {},
 	): Promise<FinishTaskResult> {
 		this.host.reload();
@@ -2192,7 +2197,15 @@ export class TaskController {
 	async finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		options: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number; cascade?: boolean } = {},
+		options: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			actorGeneration?: number;
+			cascade?: boolean;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+		} = {},
 	): Promise<BatchFinishTaskResult> {
 		const outcome: "done" | "cancelled" = options.outcome === "cancelled" ? "cancelled" : "done";
 		const unique: string[] = [];
@@ -2347,6 +2360,9 @@ export class TaskController {
 			actorGeneration?: number;
 			cascade?: boolean;
 			cascadeFromParent?: string;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
 		} = {},
 	): Promise<FinishTaskResult> {
 		let record = this.host.assignedTasks.get(cleanId);
@@ -2377,6 +2393,24 @@ export class TaskController {
 		}
 
 		const outcome = options.outcome === "cancelled" ? "cancelled" : "done";
+		if (options.merge && outcome === "cancelled") {
+			return {
+				ok: false,
+				message: 'Refused: merge: true cannot be combined with outcome: "cancelled"; drop the worktree separately or omit merge to cancel.',
+			};
+		}
+		if ((options.strategy || options.message?.trim()) && !options.merge) {
+			return {
+				ok: false,
+				message: "Refused: strategy and message on finish_task require merge: true.",
+			};
+		}
+		if (actor !== "boss" && (options.strategy || options.message?.trim())) {
+			return {
+				ok: false,
+				message: "Refused: strategy and message on finish_task are reserved for boss root-branch merges; managers merge into their department main branch with no-ff.",
+			};
+		}
 		const shouldCascadeCancel = outcome === "cancelled" && options.cascade !== false && !options.cascadeFromParent;
 		const collectOpenDescendants = (
 			allOpen: ReadonlyMap<string, AssignedTaskRecord>,
@@ -2481,7 +2515,7 @@ export class TaskController {
 			if (actor !== "boss" && !liveWt.parentTaskId) return undefined;
 			const validity = inspectWorktreeValidity(liveWt);
 			if (!validity.valid) return undefined;
-			return `Cannot mark task ${cleanId} done: its isolated worktree (${liveWt.branch} at ${liveWt.path}) still has unsettled changes (${validity.reason}). Merge it first with worktree({ action: "merge", taskId: "${cleanId}" }) — or discard it with worktree({ action: "drop", taskId: "${cleanId}" }) — before calling finish_task.`;
+			return `Cannot mark task ${cleanId} done: its isolated worktree (${liveWt.branch} at ${liveWt.path}) still has unsettled changes (${validity.reason}). Merge and close in one call with finish_task({ taskId: "${cleanId}", merge: true }) — or handle it separately with worktree({ action: "merge" | "drop", taskId: "${cleanId}" }).`;
 		};
 
 		const codename = target === "boss" ? "boss" : this.host.codenameOf(target);
@@ -2577,6 +2611,91 @@ export class TaskController {
 				}
 				record = refreshed;
 				pendingJob = this.host.pending.get(cleanId);
+			}
+		}
+
+		let mergeReceiptNote = "";
+		let mergedWorktreeBranch: string | undefined;
+		if (options.merge && outcome === "done" && target !== "boss") {
+			const liveWt = this.host.worktreeOf(cleanId);
+			if (liveWt) {
+				if (isScratchWorktree(liveWt)) {
+					return {
+						ok: false,
+						message: `Cannot finish task ${cleanId}: ${liveWt.taskId} is an experimental scratch worktree and cannot be merged directly.`,
+					};
+				}
+				if (isDepartmentWorktree(liveWt)) {
+					return {
+						ok: false,
+						message: `Cannot finish task ${cleanId}: ${liveWt.taskId} is a department main-branch worktree; merge it via worktree({ action: "merge", taskId: "${liveWt.taskId}" }).`,
+					};
+				}
+				if (actor === "boss") {
+					const editBlocked = this.host.blockedFromEditing();
+					if (editBlocked) return { ok: false, message: editBlocked };
+					const merged = await this.host.settleWorktree(cleanId, "merge", {
+						...(options.strategy ? { strategy: options.strategy } : {}),
+						...(options.message?.trim() ? { message: options.message.trim() } : {}),
+						...(options.wrapUpWaitMs !== undefined ? { wrapUpWaitMs: options.wrapUpWaitMs } : {}),
+					});
+					if (!merged.ok) {
+						return {
+							ok: false,
+							message: `Cannot finish task ${cleanId}: merge failed (task kept open) — ${merged.message}`,
+							...(merged.messageZh ? { messageZh: `无法结单 ${cleanId}：合并失败（任务仍保留） — ${merged.messageZh}` } : {}),
+						};
+					}
+					mergedWorktreeBranch = liveWt.branch;
+					mergeReceiptNote = merged.message;
+				} else {
+					const liveTeam = this.host.reload();
+					const sender = liveTeam.members[actor];
+					const dept = sender?.department?.trim() ?? "";
+					if (!sender || sender.role !== "manager" || !dept) {
+						return {
+							ok: false,
+							message: `Refused: ${actor} is not a serving department manager and cannot merge worktrees.`,
+						};
+					}
+					const wtDept = this.host.resolveWorktreeDepartment(liveWt);
+					const targetVerdict = authorize(liveTeam, {
+						from: actor,
+						action: "worktree",
+						department: wtDept,
+					});
+					const transferredAssignedTask = record?.assigner === actor;
+					if (!targetVerdict.ok && !transferredAssignedTask) {
+						return { ok: false, message: targetVerdict.reason ?? "worktree merge refused" };
+					}
+					const deptWt = this.host.departmentWorktreeOf(dept);
+					if (!deptWt) {
+						return {
+							ok: false,
+							message: `Refused: department "${dept}" has no main branch yet, so ${cleanId} cannot be merged inside the department (if its base is the root main branch, hand the merge to a superior).`,
+						};
+					}
+					if (liveWt.base !== deptWt.branch) {
+						return {
+							ok: false,
+							message: `Refused: the base of ${cleanId} is ${liveWt.base || "unknown"}, not the "${dept}" department main branch ${deptWt.branch}; merging a parent main branch would overstep your authority, so hand it to the owner of that base.`,
+						};
+					}
+					const merged = await this.host.settleWorktree(cleanId, "merge", {
+						targetDir: deptWt.path,
+						requester: actor,
+						...(options.wrapUpWaitMs !== undefined ? { wrapUpWaitMs: options.wrapUpWaitMs } : {}),
+					});
+					if (!merged.ok) {
+						return {
+							ok: false,
+							message: `Cannot finish task ${cleanId}: merge failed (task kept open) — ${merged.message}`,
+							...(merged.messageZh ? { messageZh: `无法结单 ${cleanId}：合并失败（任务仍保留） — ${merged.messageZh}` } : {}),
+						};
+					}
+					mergedWorktreeBranch = liveWt.branch;
+					mergeReceiptNote = merged.message;
+				}
 			}
 		}
 
@@ -2997,7 +3116,7 @@ export class TaskController {
 							: this.host.team.members[assigner]
 								? this.host.codenameOf(assigner)
 								: finalRec.assignerLabel || assigner;
-				const worktreeBranch = finalRec.worktreeBranch ?? wt?.branch;
+				const worktreeBranch = finalRec.worktreeBranch ?? mergedWorktreeBranch ?? wt?.branch;
 				const summaryText = options.summary?.trim() || finalRec.lastReportText?.trim() || undefined;
 				const settledReportPath =
 					outcome === "done" &&
@@ -3264,6 +3383,7 @@ export class TaskController {
 
 		this.host.onChange();
 		if (closeReportWarning) this.host.onWarning(closeReportWarning);
+		const mergeNote = mergeReceiptNote ? `\n[merge] ${mergeReceiptNote}` : "";
 		return {
 			ok: true,
 			taskId: cleanId,
@@ -3274,7 +3394,7 @@ export class TaskController {
 			...(cascadedTaskIds.length > 0 ? { cascadedTaskIds } : {}),
 			message: `Task ${cleanId} of ${codename} ${actionLabel}${
 				closeReportWarning ? "" : ` (removed from their [TASKS] status block; report: ${reportPath})`
-			}.${cascadeNote}${worktreeHint}`,
+			}.${mergeNote}${cascadeNote}${worktreeHint}`,
 		};
 	}
 

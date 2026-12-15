@@ -1,0 +1,317 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { createDepartment } from "../../src/team/department.ts";
+import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { DELIVER_INLINE_DIFF_MAX_BYTES, formatDeliverWorktreeDiff } from "../../src/workflow/worktree.ts";
+import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function freshGitRepo(tag: string): string {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), `steward-${tag}-`)));
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	gitIn(dir, "config", "user.name", "Test");
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n", "utf8");
+	gitIn(dir, "add", ".gitignore");
+	gitIn(dir, "commit", "-m", "ignore temp marker");
+	return dir;
+}
+
+function setupRuntime(tag: string, bossPayloads: string[]) {
+	const dir = freshGitRepo(tag);
+	writeFileSync(join(dir, "app.ts"), "export const version = 1;\n", "utf8");
+	gitIn(dir, "add", "app.ts");
+	gitIn(dir, "commit", "-m", "init app");
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: `sess-${tag}`,
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	return { dir, rt };
+}
+
+it("deliver receipt: auto-inlines git --stat and full redacted diff when <= 4 KB, omits body when > 4 KB, and skips non-isolated tasks", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("deliver-inline-diff", bossPayloads);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+		{ name: "r1", codename: "Cora", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			// Small patch (<= 4 KB) with both modified tracked file (including a secret token) and a small untracked file.
+			writeFileSync(
+				join(wtDir, "app.ts"),
+				'export const version = 2;\nexport const token = "ghp_1234567890abcdef1234567890abcdef1234";\n',
+				"utf8",
+			);
+			writeFileSync(join(wtDir, "helper.ts"), "export const ok = true;\n", "utf8");
+		} else if (member === "w2") {
+			// Large patch (> 4 KB): must inline only `--stat` + cap hint, never the full patch body.
+			const bigLines = Array.from({ length: 160 }, (_, i) => `export const line_${i} = "${"x".repeat(40)}";`).join("\n");
+			writeFileSync(join(wtDir, "big.ts"), `${bigLines}\n`, "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const smallTask = await rt.createTask("w1", "Small isolated fix", "boss", undefined, { isolate: true });
+	const largeTask = await rt.createTask("w2", "Large isolated change", "boss", undefined, { isolate: true });
+	const readOnlyTask = await rt.createTask("r1", "Read-only review", "boss", undefined, { readOnly: true });
+	await rt.settlePending(5_000);
+	bossPayloads.length = 0;
+
+	// 1) Small isolated patch -> receipt includes `--stat` + full diff (redacted!) + `finish_task(..., merge: true)` hint.
+	const smallReply = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-small",
+		generation: 1,
+		taskId: smallTask.taskId,
+		fields: { summary: "Updated app version and added helper." },
+		body: "## Summary\n\nUpdated app version and added helper.",
+		expectedVersion: 1,
+	});
+	expect(smallReply.ok, smallReply.text).toBe(true);
+	const smallReceipt = bossPayloads.at(-1) ?? "";
+	expect(smallReceipt).toContain(`[git diff · ${smallTask.taskId}`);
+	expect(smallReceipt).toContain("app.ts");
+	expect(smallReceipt).toContain("untracked (1): helper.ts");
+	expect(smallReceipt).toContain("```diff");
+	expect(smallReceipt).toContain("+export const version = 2;");
+	expect(smallReceipt).toContain("+export const ok = true;");
+	expect(smallReceipt, "M13 redaction must mask secrets inside auto-inlined git diffs").not.toContain(
+		"ghp_1234567890abcdef1234567890abcdef1234",
+	);
+	expect(smallReceipt).toContain(`finish_task({ taskId: "${smallTask.taskId}", merge: true })`);
+
+	// 2) Large isolated patch (> 4 KB) -> receipt includes `--stat` + cap hint, NOT the raw diff fence.
+	const largeReply = await rt.handleMemberRpc("w2", {
+		kind: "deliver",
+		requestId: "del-large",
+		generation: 1,
+		taskId: largeTask.taskId,
+		fields: { summary: "Generated big module." },
+		body: "## Summary\n\nGenerated big module.",
+		expectedVersion: 1,
+	});
+	expect(largeReply.ok, largeReply.text).toBe(true);
+	const largeReceipt = bossPayloads.at(-1) ?? "";
+	expect(largeReceipt).toContain(`[git diff · ${largeTask.taskId}`);
+	expect(largeReceipt).toContain("untracked (1): big.ts");
+	expect(largeReceipt).toContain(`exceeds ${DELIVER_INLINE_DIFF_MAX_BYTES} B inline cap`);
+	expect(largeReceipt).not.toContain("```diff");
+
+	// 3) Read-only / non-isolated task -> no `[git diff` block, plain finish_task hint.
+	const roReply = await rt.handleMemberRpc("r1", {
+		kind: "deliver",
+		requestId: "del-ro",
+		generation: 1,
+		taskId: readOnlyTask.taskId,
+		fields: { summary: "Accepted: looks clean." },
+		body: "## Summary\n\nAccepted: looks clean.",
+		expectedVersion: 1,
+	});
+	expect(roReply.ok, roReply.text).toBe(true);
+	const roReceipt = bossPayloads.at(-1) ?? "";
+	expect(roReceipt).not.toContain("[git diff");
+	expect(roReceipt).toContain(`finish_task({ taskId: "${readOnlyTask.taskId}" })`);
+
+	// 4) Zero-change worktree reports no working-tree changes cleanly.
+	const smallWt = rt.worktreeOf(smallTask.taskId)!;
+	expect(formatDeliverWorktreeDiff({ ...smallWt, path: join(dir, "nonexistent") })).toBeUndefined();
+});
+
+it("finish_task({ merge: true }): atomically merges, cleans worktree, and closes for Boss; keeps task open on conflict; supports batch + no-op", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-boss", bossPayloads);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+		{ name: "r1", codename: "Cora", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			writeFileSync(join(wtDir, "feature-a.ts"), "export const a = 42;\n", "utf8");
+		} else if (member === "w2") {
+			writeFileSync(join(wtDir, "app.ts"), "export const version = 999;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const rootTask = await rt.createTask("boss", "Ship fixes", "boss", "user");
+	const tClean = await rt.createTask("w1", "Add feature A", "boss", undefined, {
+		isolate: true,
+		parentTaskId: rootTask.taskId,
+	});
+	const tConflict = await rt.createTask("w2", "Bump app version", "boss", undefined, {
+		isolate: true,
+		parentTaskId: rootTask.taskId,
+	});
+	const tReadOnly = await rt.createTask("r1", "Review feature A", "boss", undefined, {
+		readOnly: true,
+		parentTaskId: rootTask.taskId,
+	});
+	await rt.settlePending(5_000);
+
+	// Deliver all three tasks.
+	for (const [member, taskId] of [
+		["w1", tClean.taskId],
+		["w2", tConflict.taskId],
+		["r1", tReadOnly.taskId],
+	] as const) {
+		const del = await rt.handleMemberRpc(member, {
+			kind: "deliver",
+			requestId: `del-${member}`,
+			generation: 1,
+			taskId,
+			fields: { summary: `Done ${member}` },
+			body: `## Summary\n\nDone ${member}`,
+			expectedVersion: 1,
+		});
+		expect(del.ok, del.text).toBe(true);
+	}
+
+	// Guard checks: merge+cancelled refused; strategy/message without merge refused.
+	const badCancel = await rt.finishTask("boss", tClean.taskId, { outcome: "cancelled", merge: true });
+	expect(badCancel.ok).toBe(false);
+	expect(badCancel.message).toContain("merge: true cannot be combined");
+	const badStrategy = await rt.finishTask("boss", tClean.taskId, { outcome: "done", strategy: "no-ff" });
+	expect(badStrategy.ok).toBe(false);
+	expect(badStrategy.message).toContain("require merge: true");
+
+	// Create a conflicting commit on root master against tConflict's edit to app.ts.
+	writeFileSync(join(dir, "app.ts"), "export const version = 777;\n", "utf8");
+	gitIn(dir, "add", "app.ts");
+	gitIn(dir, "commit", "-m", "conflicting root bump");
+
+	// 1) Conflicting finish_task({ merge: true }) MUST fail AND keep the task open in pending_review + keep worktree.
+	const conflictRes = await rt.finishTask("boss", tConflict.taskId, { outcome: "done", merge: true });
+	expect(conflictRes.ok, conflictRes.message).toBe(false);
+	expect(conflictRes.message).toContain("merge failed (task kept open)");
+	expect(rt.assignedTasks.get(tConflict.taskId)?.state, "failed merge must leave the task pending_review").toBe("pending_review");
+	expect(rt.worktreeOf(tConflict.taskId), "failed merge must keep the isolated worktree intact").toBeTruthy();
+
+	// Clear the conflict scene left on root before testing the next clean merge.
+	gitIn(dir, "reset", "--merge");
+	rmSync(join(dir, ".git", "SQUASH_MSG"), { force: true });
+
+	// 2) Clean single-call finish_task({ merge: true, message }) merges into master, removes worktree, and closes the task.
+	const cleanWtPath = rt.worktreeOf(tClean.taskId)!.path;
+	const cleanRes = await rt.finishTask("boss", tClean.taskId, {
+		outcome: "done",
+		merge: true,
+		message: "feat(a): ship feature a in one call",
+	});
+	expect(cleanRes.ok, cleanRes.message).toBe(true);
+	expect(cleanRes.message).toContain("[merge]");
+	expect(rt.assignedTasks.has(tClean.taskId)).toBe(false);
+	expect(rt.worktreeOf(tClean.taskId)).toBeUndefined();
+	expect(existsSync(cleanWtPath)).toBe(false);
+	expect(readFileSync(join(dir, "feature-a.ts"), "utf8")).toBe("export const a = 42;\n");
+	expect(gitIn(dir, "log", "-1", "--format=%s")).toBe("feat(a): ship feature a in one call");
+
+	// 3) Cancel the conflicting task + drop its worktree, then batch-finish readOnly + bossRoot with merge: true (idempotent no-op).
+	const dropped = await rt.settleWorktree(tConflict.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	const cancelled = await rt.finishTask("boss", tConflict.taskId, { outcome: "cancelled", summary: "superseded" });
+	expect(cancelled.ok, cancelled.message).toBe(true);
+
+	const batch = await rt.finishTasks("boss", [rootTask.taskId, tReadOnly.taskId], { outcome: "done", merge: true });
+	expect(batch.ok, batch.message).toBe(true);
+	expect(rt.assignedTasks.size).toBe(0);
+});
+
+it("finish_task({ merge: true }): manager merges subordinate worktree into department main branch and closes via member RPC", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-manager", bossPayloads);
+	hireMembers(rt.team, rt.paths, [{ name: "m1", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(rt.team, rt.paths, { name: "dev", manager: "m1" });
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev", manager: "m1" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			writeFileSync(join(wtDir, "dept-fix.ts"), "export const deptFix = true;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const ensured = rt.ensureDepartmentWorktree("dev", { owner: "m1" });
+	expect(ensured.ok).toBe(true);
+	if (!ensured.ok) return;
+	const deptWtPath = ensured.record.path;
+
+	const subTask = await rt.createTask("w1", "Implement dept fix", "m1", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-w1-dept",
+		generation: 1,
+		taskId: subTask.taskId,
+		fields: { summary: "Added dept-fix.ts" },
+		body: "## Summary\n\nAdded dept-fix.ts",
+		expectedVersion: 1,
+	});
+	expect(del.ok, del.text).toBe(true);
+
+	const subWt = rt.worktreeOf(subTask.taskId);
+	expect(subWt, "subordinate write task should have its own isolated worktree").toBeTruthy();
+
+	const rpcFinish = await rt.handleMemberRpc("m1", {
+		kind: "finish_task",
+		requestId: "fin-m1-merge",
+		generation: 1,
+		taskId: subTask.taskId,
+		outcome: "done",
+		merge: true,
+	});
+	expect(rpcFinish.ok, rpcFinish.text).toBe(true);
+	expect(rpcFinish.text).toContain("[merge]");
+	expect(rt.assignedTasks.has(subTask.taskId)).toBe(false);
+	expect(rt.worktreeOf(subTask.taskId)).toBeUndefined();
+	expect(readFileSync(join(deptWtPath, "dept-fix.ts"), "utf8")).toBe("export const deptFix = true;\n");
+	// Root main branch stays untouched until boss merges the department branch.
+	expect(existsSync(join(dir, "dept-fix.ts"))).toBe(false);
+
+	// Manager cannot pass boss-only strategy/message to finishTask directly.
+	const badMgrOpts = await rt.finishTask("m1", "t-nonexistent", { outcome: "done", merge: true, strategy: "squash" });
+	expect(badMgrOpts.ok).toBe(false);
+});

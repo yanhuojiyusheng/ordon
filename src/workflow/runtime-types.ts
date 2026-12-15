@@ -375,13 +375,31 @@ export interface RuntimeHost {
 	finishTask(
 		actor: string,
 		taskId: string,
-		opts?: { outcome?: "done" | "cancelled"; summary?: string; wrapUpWaitMs?: number; actorGeneration?: number; cascade?: boolean },
+		opts?: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			wrapUpWaitMs?: number;
+			actorGeneration?: number;
+			cascade?: boolean;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+		},
 	): Promise<FinishTaskResult>;
 	finishTasks(
 		actor: string,
 		taskIds: readonly string[],
-		opts?: { outcome?: "done" | "cancelled"; summary?: string; actorGeneration?: number; cascade?: boolean },
+		opts?: {
+			outcome?: "done" | "cancelled";
+			summary?: string;
+			actorGeneration?: number;
+			cascade?: boolean;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+		},
 	): Promise<BatchFinishTaskResult>;
+	blockedFromEditing(): string | undefined;
 	pendingApproval(): HireRequest | undefined;
 	cancelTasks(targets?: ReadonlySet<string>): number;
 	/** /** Cut only the result channel (abort signal + cancellation notice), keyed precisely by taskId; pending entries are left alone. */
@@ -414,7 +432,7 @@ export interface RuntimeHost {
 	settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; requester?: string },
+		options?: { force?: boolean; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; requester?: string; wrapUpWaitMs?: number },
 	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;

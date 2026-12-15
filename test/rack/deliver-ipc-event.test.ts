@@ -121,10 +121,19 @@ it(
 			expect(rec?.deliverableVersion, `the ledger must record the persisted version: ${JSON.stringify(rec)}`).toBe(1);
 			expect(rec?.deliverablePath).toBe(deliverablePath);
 
-			// The superior gets the receipt (inline for a short body), and the member is told the delivery was accepted.
+			// The superior gets the receipt (inline for a short body), and the member's session records the accepted deliver
+			// result while ending the turn terminally without an extra follow-up LLM request.
 			expect(await until(() => bossReceipts.length > 0, 5_000), `a receipt must reach the superior: ${warnings.join(" | ")}`).toBe(true);
 			expect(bossReceipts.at(-1)).toContain(`[deliver v1 from Lin] (task ${created.taskId})`);
-			expect(toolResults.some((text) => text.includes("Delivered v1")), `the member must be told its deliverable was accepted: ${JSON.stringify(toolResults)}`).toBe(true);
+			const memberSession = sessionFile(paths, "w1", generation, team.members.w1?.sessionFile);
+			expect(
+				await until(
+					() => readSessionToolResults(memberSession).some((entry) => entry.toolName === "deliver" && entry.text.includes("Delivered v1")),
+					5_000,
+				),
+				`the member's session must record that its deliverable was accepted: ${JSON.stringify(readSessionToolResults(memberSession))}`,
+			).toBe(true);
+			expect(toolResults, "a terminal deliver must end the turn without sending an extra follow-up LLM request").toEqual([]);
 		} finally {
 			try {
 				chmodSync(memberDeliverablesDir(paths, "w1", 1, undefined), 0o755);

@@ -1724,7 +1724,7 @@ export class RackProcess {
 	}
 }
 
-type PromptSettlement = { text?: string; error?: string; crash?: boolean; timedOut?: boolean; timeoutKind?: "idle" | "max" };
+type PromptSettlement = { text?: string; error?: string; delivered?: boolean; crash?: boolean; timedOut?: boolean; timeoutKind?: "idle" | "max" };
 /** Short timeout (ms) for the `release-dir` RPC: so a stuck tool that ignores `abort` cannot lock the queue and the worktree lock with the 900s default RPC timeout. */
 const RELEASE_DIR_TIMEOUT_MS = 15_000;
 /**
@@ -1995,12 +1995,13 @@ export class RackPool implements Host {
 	 * A terminal frame carrying `error` means this turn failed (model error, session crash) — it must not be treated as
 	 * "finished but said nothing", or the report would record a fresh success (report H4).
 	 */
-	private releasePrompt(id: unknown, text: unknown, error?: unknown, crash = false): void {
+	private releasePrompt(id: unknown, text: unknown, error?: unknown, crash = false, delivered = false): void {
 		if (typeof id !== "string") return;
 		this.promptWaiters.get(id)?.finish({
 			text: typeof text === "string" ? text : undefined,
 			...(typeof error === "string" ? { error } : {}),
 			...(crash ? { crash: true } : {}),
+			...(delivered ? { delivered: true } : {}),
 		});
 	}
 
@@ -2088,7 +2089,7 @@ export class RackPool implements Host {
 			}
 			if (event.kind === "settled") {
 				this.memberToolState.delete(session);
-				this.releasePrompt(event.id, event.text, event.error);
+				this.releasePrompt(event.id, event.text, event.error, false, event.delivered === true);
 			} else if (event.kind === "waiting") {
 				const current = this.memberToolState.get(session);
 				if (current) current.active = false;
@@ -2760,6 +2761,9 @@ export class RackPool implements Host {
 		// The rack slices the reply from the message range "after this assignment was delivered" rather than sharing getLastAssistantText().
 		const answer = typeof settled.text === "string" ? settled.text : "";
 		if (answer.trim().length > 0) return { status: "done", text: answer };
+		// A turn terminated directly by a committed `deliver` intentionally skips the stop-tail prose round:
+		// treat it as a clean `done` settlement rather than H4's silent-turn `unknown`.
+		if (settled.delivered) return { status: "done", text: "" };
 		// Success without a body: record `unknown` truthfully rather than fetching the session's last message as success (H4).
 		return { status: "unknown", text: "" };
 	}

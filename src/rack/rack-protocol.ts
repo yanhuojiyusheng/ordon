@@ -308,7 +308,7 @@ export type RackEvent =
 	| { kind: "wait_barrier"; generation: number; mode: "all"; tasks?: string[] }
 	/** The gather wait expired; the foreground flushes buffered receipts or wakes the member accordingly. */
 	| { kind: "wait_timeout"; generation: number }
-	| { kind: "settled"; id?: string; text?: string; error?: string; generation?: number }
+	| { kind: "settled"; id?: string; text?: string; error?: string; delivered?: boolean; generation?: number }
 	| { kind: "usage"; usage: MemberUsage; cost?: MemberCost; generation?: number }
 	| { kind: "turn_trace"; trace: TurnTracePayload; generation?: number }
 	/** Effective model and thinking level actually active in the member's session after opening and fallback resolution. */
@@ -343,8 +343,8 @@ export type RackEvent =
 	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
 	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
 	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
-	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report). */
-	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean }
+	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report); `merge: true` merges and cleans the task's isolated worktree first. */
+	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean }
 	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
 	| {
 			kind: "delegate";
@@ -666,28 +666,21 @@ export function shouldDeferAndSealDoneReport(input: {
 
 /**
  * `tool_call` guard active after a member has submitted `deliver` / `report(kind="done")` on its sole active task:
- * blocks any further tool calls in the closing turn so the worktree stays frozen and the turn finishes
- * immediately for superior review and merge.
- *
- * When `options.allowOneCompress` is true, permits at most one `compress` call so a Bili HTTP-proxy compression
- * nudge injected right after `deliver` resolves in 1 step instead of bouncing 4 times against a blocked tool error.
+ * blocks any further tool calls in the same closing batch and marks them `terminate: true` so the worktree stays
+ * frozen and the turn ends immediately without an extra stop-tail LLM round.
  */
-/** Post-deliver seal of a member session: after a committed deliver only the single permitted `compress` may run in the closing turn. */
 export interface ClosingTurnSeal {
 	generation?: number;
 	doneSealedTaskId?: string;
-	doneSealCompressed?: boolean;
 }
 
 /**
  * Seal the closing turn after a committed deliver. A real member delivers over `member_rpc`, which never produces an `event.kind === "deliver"` frame
- * for the event path below to seal on, so both paths must converge on this one state; otherwise the member may keep calling tools after submitting
- * and the single permitted post-deliver `compress` goes untracked. Returns false when the seal belongs to another generation.
+ * for the event path below to seal on, so both paths must converge on this one state. Returns false when the seal belongs to another generation.
  */
 export function sealClosingTurn(seal: ClosingTurnSeal, generation: number, taskId: string): boolean {
 	if (seal.generation !== undefined && seal.generation !== generation) return false;
 	seal.doneSealedTaskId = taskId;
-	seal.doneSealCompressed = false;
 	return true;
 }
 
@@ -709,17 +702,13 @@ export function sealDeliveredTurn(
 export function checkPostDoneToolCall(
 	sealedTaskId: string | undefined,
 	record: { toolName?: string },
-	options?: { allowOneCompress?: boolean },
-): { block: true; reason: string } | undefined {
+): { block: true; reason: string; terminate: true } | undefined {
 	if (!sealedTaskId) return undefined;
-	const rawName = record.toolName?.trim();
-	if (rawName === "compress" && options?.allowOneCompress) {
-		return undefined;
-	}
-	const toolName = rawName || "more tools";
+	const toolName = record.toolName?.trim() || "more tools";
 	return {
 		block: true,
-		reason: `Task ${sealedTaskId} was already submitted via deliver; do not call ${toolName} — end this turn now with a brief closing line so your superior can review and merge.`,
+		reason: `Task ${sealedTaskId} was already submitted via deliver; do not call ${toolName} — this turn is terminating now so your superior can review and merge.`,
+		terminate: true,
 	};
 }
 

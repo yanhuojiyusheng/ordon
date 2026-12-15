@@ -70,7 +70,7 @@ import {
 } from "./task-plan.js";
 import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
-import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "./worktree.js";
+import { formatDeliverWorktreeDiff, inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
 /**
@@ -2203,8 +2203,16 @@ export class DeliveryController {
 		const donePrefix = deliverable
 			? `[deliver v${deliverableVersion ?? attemptedDeliverableVersion ?? 1} from ${from}]`
 			: `[report/done from ${from}]`;
+		const isolatedWt = isDone && settled && !isExplorerDone && event.taskId ? this.host.worktreeOf(event.taskId) : undefined;
+		const hasIsolatedTaskWorktree = Boolean(isolatedWt && !isDepartmentWorktree(isolatedWt));
+		// Best-effort git diff summary (full patch when <= 4 KB, always `--stat`) run strictly outside `withStateLock`,
+		// letting the superior verify small patches directly from the receipt without an extra `worktree show` round.
+		const worktreeDiffSection = hasIsolatedTaskWorktree ? formatDeliverWorktreeDiff(isolatedWt!) : undefined;
+		const worktreeDiffBlock = worktreeDiffSection ? `\n\n${worktreeDiffSection}` : "";
 		const doneHint = settled && !isExplorerDone
-			? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
+			? hasIsolatedTaskWorktree
+				? `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}", merge: true }) to merge and settle in one call, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
+				: `\n\n[steward] The other side has submitted for acceptance; if everything looks right, call finish_task({ taskId: "${event.taskId}" }) to settle it, or rework_task({ taskId: "${event.taskId}", text }) to send it back for rework.`
 			: "";
 		// The durable "receipt not routed" marker is cleared only once the receipt really left this process (a durable buffer counts as routed);
 		// an interrupted run keeps it and the next identical replay recovers the notification.
@@ -2238,7 +2246,7 @@ export class DeliveryController {
 			if (!isProgress && !isDone) {
 				this.host.noteAwaitingReply(sender.name, "boss");
 			}
-			const routed = this.announceToBoss(`${header}\n${deliveredBody}${doneHint}${unregisteredNote}`, urgent, {
+			const routed = this.announceToBoss(`${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`, urgent, {
 				...(event.taskId ? { taskId: event.taskId } : {}),
 				// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
 				settlesTask: settled,
@@ -2290,7 +2298,7 @@ export class DeliveryController {
 			: isProgress
 				? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
 				: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
-		const fullText = `${header}\n${deliveredBody}${doneHint}${unregisteredNote}`;
+		const fullText = `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
 		const item = {
 			kind: "report" as const,
 			from,
@@ -2478,6 +2486,7 @@ export class DeliveryController {
 				summary: event.summary,
 				actorGeneration: actor.generation,
 				...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
+				...(event.merge ? { merge: true } : {}),
 			});
 			return {
 				ok: result.ok,
@@ -2500,6 +2509,7 @@ export class DeliveryController {
 			summary: event.summary,
 			actorGeneration: actor.generation,
 			...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
+			...(event.merge ? { merge: true } : {}),
 		});
 		return {
 			ok: batch.ok,

@@ -29,8 +29,8 @@ export function createMemberTools(
 	parentDepartment?: string,
 	callHost?: CallHostRpc,
 	getLanguage?: () => StewardLanguage,
-	/** Called with the committed task id after a deliver really went through: the rack seals the closing turn on it (RPC and event paths alike). */
-	onDelivered?: (taskId: string) => void,
+	/** Called with the committed task id after a deliver really went through: the rack seals the closing turn on it (RPC and event paths alike) and returns whether this turn should terminate immediately. */
+	onDelivered?: (taskId: string) => boolean | void,
 	getWaitTimeoutMs?: () => number | undefined,
 ) {
 	const recentReportedDone = new Set<string>();
@@ -72,7 +72,7 @@ export function createMemberTools(
 						listOwnOpenTasks,
 						(taskId) => {
 							recordReportedDone(taskId);
-							onDelivered?.(taskId);
+							return onDelivered?.(taskId);
 						},
 						callHost,
 					),
