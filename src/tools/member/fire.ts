@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	names: Type.Array(Type.String(), { description: "Names of ordinary members of your department to suspend (fire)" }),
+	names: Type.Array(Type.String(), { minItems: 1, description: "Names of ordinary members of your department to suspend (fire)" }),
 });
 
 export function createFireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {

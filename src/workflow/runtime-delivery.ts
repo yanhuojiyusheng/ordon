@@ -3135,6 +3135,11 @@ export class DeliveryController {
 		if (event.hire !== undefined && event.hire.length === 0) {
 			return { ok: false, text: "Refused: hire cannot be an empty array; name at least one member, or drop hire and use target + task instead." };
 		}
+		// `fire: []` is likewise an explicit empty fire request, not "no fire passed": without this check it falls into the create-task branch
+		// and is judged against the empty sentinel target instead of telling the caller to name at least one member.
+		if (event.fire !== undefined && event.fire.length === 0) {
+			return { ok: false, text: "Refused: fire cannot be an empty array; name at least one member to fire." };
+		}
 		if (event.hire?.length) {
 			const department = manager.department;
 			const result = await this.host.hire(
