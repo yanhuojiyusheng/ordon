@@ -4,7 +4,7 @@ import type { StewardPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
-import { isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
+import { isRole, isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 
 /** Status of an approval request. `pending` may stay open forever (no time limit); the other two are terminal. */
@@ -67,7 +67,9 @@ function parseMember(raw: unknown): HireRequestMember | undefined {
 	if (!isRecord(raw)) return undefined;
 	const name = typeof raw.name === "string" ? raw.name : "";
 	if (!name) return undefined;
-	const role = typeof raw.role === "string" ? (raw.role as Role) : "worker";
+	// Missing role is the legacy format (still treated as worker); a present role must belong to the shared Role whitelist.
+	const role = raw.role === undefined ? "worker" : isRole(raw.role) ? raw.role : undefined;
+	if (!role) return undefined;
 	return {
 		name,
 		...(typeof raw.codename === "string" && raw.codename ? { codename: raw.codename } : {}),
@@ -95,7 +97,12 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 	const decidedAt = typeof raw.decidedAt === "number" && Number.isFinite(raw.decidedAt) ? raw.decidedAt : undefined;
 	if (status === "approved" && decidedAt === undefined) return undefined;
 	if (!Array.isArray(raw.members)) return undefined;
-	const members = raw.members.map(parseMember).filter((m): m is HireRequestMember => Boolean(m));
+	const members: HireRequestMember[] = [];
+	for (const entry of raw.members) {
+		const member = parseMember(entry);
+		if (!member) return undefined;
+		members.push(member);
+	}
 	if (members.length === 0) return undefined;
 	const applicant = raw.applicant;
 	if (applicant !== undefined && (!isRecord(applicant) || typeof applicant.name !== "string"
@@ -121,9 +128,9 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 /**
  * Read the approval request (missing or corrupt → undefined).
  *
- * Every unreadable file is backed up beside the original and reported, and "unreadable" covers both `JSON.parse` failures and a top-level value that
- * cannot be an approval request at all (an array, a string, a `requests` wrapper whose value is not an object): a structurally invalid file is silently
- * ignored exactly like a corrupt one, so it is treated the same way instead of sitting there forever as an invisible pending approval.
+ * Every unreadable file is backed up beside the original and reported, and "unreadable" covers both `JSON.parse` failures and a value that cannot be an
+ * approval request at all (an array, a string, a `requests` wrapper whose value is not an object, or any malformed member entry/role): a structurally
+ * invalid file is ignored exactly like a corrupt one, so it is treated the same way instead of sitting there forever as an invisible pending approval.
  * The original path is never renamed, moved or deleted: a rename would be a non-atomic check-then-act (another process can install a fresh request in
  * the gap) and could move *that* request into a quarantine file, so only the bytes we actually read are copied out and the original stays in place.
  */
@@ -194,6 +201,10 @@ function describeApprovalShape(raw: unknown): string {
 	if (!APPROVAL_KINDS.has(raw.kind)) return `unknown \`kind\` ${JSON.stringify(raw.kind)}`;
 	if (raw.status !== "pending" && raw.status !== "approved" && raw.status !== "rejected") return "missing or unknown `status`";
 	if (!Array.isArray(raw.members) || raw.members.length === 0) return "`members` is not a non-empty array";
+	for (const [index, entry] of raw.members.entries()) {
+		if (!isRecord(entry) || typeof entry.name !== "string" || !entry.name) return `\`members[${index}]\` is not a valid member entry`;
+		if (entry.role !== undefined && !isRole(entry.role)) return `unknown \`members[${index}].role\` ${JSON.stringify(entry.role)}`;
+	}
 	return "unrecognised request fields";
 }
 

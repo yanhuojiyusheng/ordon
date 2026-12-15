@@ -43,6 +43,16 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 				{ label: "requests wrapper", text: '{"requests": []}', reason: /`requests` is not an object/ },
 				{ label: "unknown kind", text: '{"kind":"fire","status":"pending","members":[{"name":"a"}]}', reason: /unknown `kind` "fire"/ },
 				{ label: "empty members", text: '{"kind":"hire","status":"pending","members":[]}', reason: /`members` is not a non-empty array/ },
+				{
+					label: "unknown member role",
+					text: '{"kind":"hire","status":"pending","members":[{"name":"a","role":"review","department":""}]}',
+					reason: /unknown `members\[0\]\.role` "review"/,
+				},
+				{
+					label: "partially damaged members",
+					text: '{"kind":"hire","status":"pending","members":[{"name":"ok","role":"worker","department":""},{"role":"worker"}]}',
+					reason: /`members\[1\]` is not a valid member entry/,
+				},
 			];
 			for (const shape of shapes) {
 				for (const stale of backups(paths)) rmSync(join(dirname(paths.approval), stale), { force: true });
@@ -59,6 +69,22 @@ describe("approval recovery: structurally invalid files and the read-then-act ra
 				// The live path is deliberately NOT cleared: recovery must never move a file it cannot prove is still the one it read.
 				expect(readFileSync(paths.approval, "utf8"), `${shape.label} original must stay in place`).toBe(shape.text);
 			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps legacy member entries without a role as worker without treating them as corrupt", () => {
+		const dir = mkdtempSync(join(tmpdir(), "steward-approval-legacy-role-"));
+		try {
+			const paths = stewardPaths(dir);
+			ensureDirs(paths);
+			writeFileSync(paths.approval, '{"kind":"hire","status":"pending","members":[{"name":"legacy","department":"docs"}]}', "utf8");
+			const warnings: string[] = [];
+			const request = loadApproval(paths, warnings);
+			expect(request?.members[0]?.role, "a missing role keeps the legacy worker default").toBe("worker");
+			expect(warnings, "the legacy shape must not be reported as corrupt").toEqual([]);
+			expect(backups(paths), "the legacy shape must not be backed up as corrupt").toEqual([]);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
