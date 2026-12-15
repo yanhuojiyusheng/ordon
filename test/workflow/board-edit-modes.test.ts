@@ -182,6 +182,22 @@ it("member board tool + RPC: manager prepends, edits, deletes, and hits 2000-cha
 		expect(del.isError).not.toBe(true);
 		expect(rt.readDepartmentBoard("eng")).toBe("# Eng baseline\nKeep RPC stable");
 
+		// Blank department must be refused before dispatch instead of silently falling back to the caller's own board.
+		const beforeBlank = rt.readDepartmentBoard("eng");
+		const blankRead = await call({ department: "   " });
+		expect(blankRead.isError).toBe(true);
+		expect(blankRead.details.ok).toBe(false);
+		expect(textOf(blankRead)).toContain("blank after trimming");
+		const blankWrite = await call({ department: "  ", prepend: "accidental own-board write" });
+		expect(blankWrite.isError).toBe(true);
+		expect(textOf(blankWrite)).toContain("blank after trimming");
+		expect(rt.readDepartmentBoard("eng")).toBe(beforeBlank);
+
+		// department "" keeps the documented own-board behavior.
+		const emptyDeptRead = await call({ department: "" });
+		expect(emptyDeptRead.isError).not.toBe(true);
+		expect(textOf(emptyDeptRead)).toContain("# Eng baseline");
+
 		const over = await call({ content: "z".repeat(2005) });
 		expect(over.isError).toBe(true);
 		expect(textOf(over)).toContain("condense the board");

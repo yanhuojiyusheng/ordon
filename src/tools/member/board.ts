@@ -31,7 +31,7 @@ const parameters = Type.Object({
 	),
 	department: Type.Optional(
 		Type.String({
-			description: "Optional: read-only view of a direct sub-department board (leave empty for your own board); cannot be combined with any write argument",
+			description: "Optional: read-only view of a direct sub-department board (omit or leave empty for your own board; whitespace-only is refused); cannot be combined with any write argument",
 		}),
 	),
 });
@@ -49,12 +49,20 @@ export function createMemberBoardTool(
 		label: "Board",
 		exposure: "model-only",
 		description:
-			`${deptLabelEn} board tool (hard cap ${BOARD_WRITE_MAX_CHARS} chars; department members and direct sub-department managers see the first ${BOARD_PREVIEW_CHARS} chars inline in [BOARD]). Keep only concise active goals, interface contracts, and hard boundaries—no commit lists, file dumps, or final delivery summaries (use deliver). With no write args, reads your department board (or pass department for a read-only direct sub-department board). Write using one mode: content (full overwrite, "" clears), prepend (inserts newest entry at the top), or oldText + newText (targeted edit/delete).`,
+			`${deptLabelEn} board tool (hard cap ${BOARD_WRITE_MAX_CHARS} chars; department members and direct sub-department managers see the first ${BOARD_PREVIEW_CHARS} chars inline in [BOARD]). Keep only concise active goals, interface contracts, and hard boundaries—no commit lists, file dumps, or final delivery summaries (use deliver). With no write args, reads your department board (or pass department for a read-only direct sub-department board; whitespace-only department is refused). Write using one mode: content (full overwrite, "" clears), prepend (inserts newest entry at the top), or oldText + newText (targeted edit/delete).`,
 		promptSnippet:
 			`Read/write your concise department board (≤${BOARD_WRITE_MAX_CHARS} chars; content overwrite, prepend at top, or oldText/newText edit), or pass department to read a direct sub-department board.`,
 		parameters,
 		async execute(_id, params) {
-			const targetDept = params.department?.trim();
+			const rawDepartment = params.department;
+			const targetDept = rawDepartment?.trim();
+			if (rawDepartment !== undefined && rawDepartment !== "" && !targetDept) {
+				// A whitespace-only department is a typo, not "no department": silently reading (or writing) our own board while
+				// the caller asked for a department board hides the mistake. Refuse before any read or write happens.
+				return refused(
+					`department ${JSON.stringify(rawDepartment)} is blank after trimming; pass a department name, or omit department to read/write your own department board`,
+				);
+			}
 			const isWrite = hasBoardWriteArgs(params);
 			if (targetDept && isWrite && targetDept !== (department ?? "").trim()) {
 				return refused(
