@@ -97,7 +97,6 @@ export interface WriteScopeOverlap {
 }
 
 const GLOB_CHAR_RE = /[*?[]/;
-const FILE_EXT_RE = /\.[^./]+$/;
 const STEWARD_TMP_PATH_RE = /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/;
 
 /** Normalize a list of `writeScope` entries (trim, drop empty, deduplicate preserving order). */
@@ -135,15 +134,22 @@ function hasGlobChars(pattern: string): boolean {
 	return GLOB_CHAR_RE.test(pattern);
 }
 
-/** True when a concrete (non-glob) pattern likely names a directory (explicit trailing `/`, or last segment has no file extension). */
+/** Whether the final segment carries a file-like extension (letter-bearing suffix after a non-leading dot; hidden extensionless names and version-like suffixes such as `v1.2` stay directory-like). */
+function hasLikelyFileExtension(lastSeg: string): boolean {
+	const stem = lastSeg.startsWith(".") ? lastSeg.slice(1) : lastSeg;
+	const dot = stem.lastIndexOf(".");
+	if (dot <= 0 || dot === stem.length - 1) return false;
+	return /[A-Za-z]/.test(stem.slice(dot + 1));
+}
+
+/** True when a concrete (non-glob) pattern likely names a directory (explicit trailing `/`, or a final segment without a file-like extension). */
 function isDirectoryLikePattern(raw: string, normalized: string): boolean {
 	if (!normalized || hasGlobChars(normalized)) return false;
 	if (/[\\/]+$/.test(raw.trim())) return true;
 	const lastSeg = normalized.slice(normalized.lastIndexOf("/") + 1);
 	if (!lastSeg) return false;
-	// Hidden files like `.gitignore` or files with extensions like `approval.ts` are treated as files unless trailing `/` was written.
-	if (lastSeg.startsWith(".") || FILE_EXT_RE.test(lastSeg)) return false;
-	return true;
+	// Hidden names like `.github` and dotted version dirs like `docs/v1.2` are directory-like; extension-bearing files (`approval.ts`, `.env.local`) are not.
+	return !hasLikelyFileExtension(lastSeg);
 }
 
 type SegToken =

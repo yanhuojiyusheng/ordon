@@ -101,6 +101,31 @@ describe("writeScope glob engine and brief contract", () => {
 		expect(scopePatternsOverlap("**/*.test.ts", "test/team/approval*.test.ts")).toBe(true);
 	});
 
+	it("warns on hidden and dotted directories without turning explicit files into directory prefixes", () => {
+		const expectBothWays = (a: string, b: string, expected: boolean): void => {
+			expect(scopePatternsOverlap(a, b), `${a} <-> ${b}`).toBe(expected);
+			expect(scopePatternsOverlap(b, a), `${b} <-> ${a}`).toBe(expected);
+		};
+
+		// Hidden and dotted directory scopes overlap both scoped and broad globs, including explicit trailing slashes.
+		expectBothWays(".github", ".github/*.yml", true);
+		expectBothWays(".github", ".github/**/*.yml", true);
+		expectBothWays(".github", "**/*.yml", true);
+		expectBothWays(".github/", ".github/workflows/ci.yml", true);
+		expectBothWays(".github/", ".github/**/*.yml", true);
+		expectBothWays("docs/v1.2", "docs/v1.2/*.ts", true);
+		expectBothWays("docs/v1.2", "docs/v1.2/**/foo.ts", true);
+		expectBothWays("docs/v1.2", "**/*.ts", true);
+		expectBothWays("docs/v1.2/", "docs/v1.2/guide.md", true);
+		expectBothWays("docs/v1.2/", "docs/v1.2/**/*.md", true);
+
+		// Explicit files (including hidden extension-bearing files) must stay file-only against unrelated broad globs.
+		expectBothWays("src/team/approval.ts", "**/*.md", false);
+		expectBothWays("src/team/approval.ts", "test/**", false);
+		expectBothWays("src/team/approval.ts", "**/*.test.ts", false);
+		expectBothWays(".env.local", "**/*.md", false);
+	});
+
 	it("round-trips writeScope through formatTaskBrief, parseTaskBrief, and mergeTaskBrief", () => {
 		const formatted = formatTaskBrief("Fix approval race", {
 			files: ["src/team/approval.ts:10-40"],
