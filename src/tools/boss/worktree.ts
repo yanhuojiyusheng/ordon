@@ -74,7 +74,12 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						? "No task has an isolated worktree."
 						: records
 								.map((r) => {
-									const tag = r.kind === "department" && r.department ? ` [department branch:${r.department}]` : "";
+									const tag =
+										r.kind === "department" && r.department
+											? ` [department branch:${r.department}]`
+											: r.kind === "scratch"
+												? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
+												: "";
 									return `${r.taskId}${tag}  ${r.branch}  base ${r.base || "unknown"}  ${r.path}`;
 								})
 								.join("\n");

@@ -186,7 +186,8 @@ export function describeTool(tool: string, args: unknown): string {
 		case "worktree": {
 			const action = pick("action");
 			const taskId = pick("taskId");
-			detail = [action, taskId].filter(Boolean).join(" ") || undefined;
+			const tag = pick("tag");
+			detail = [action, taskId, tag ? `#${tag}` : undefined].filter(Boolean).join(" ") || undefined;
 			break;
 		}
 		case "board": {

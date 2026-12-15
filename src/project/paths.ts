@@ -491,54 +491,172 @@ export function trackedDirs(paths: StewardPaths): string[] {
 	return [paths.agents, paths.members];
 }
 
-/** Maximum length of the sanitized codename prefix in a member directory name. */
-const MAX_CODENAME_DIR_CHARS = 48;
-/** Maximum length of a generated member directory segment, shared with `isSafeMemberDirName` so generated names are always accepted. */
+/** Maximum length of the sanitized department prefix in a member directory name. */
+const MAX_DEPT_DIR_CHARS = 24;
+/** Maximum length of the sanitized role segment in a member directory name. */
+const MAX_ROLE_DIR_CHARS = 16;
+/** Maximum length of the sanitized codename segment in a member directory name. */
+const MAX_CODENAME_DIR_CHARS = 24;
+/** Maximum UTF-16 code-unit length of a generated member directory segment, shared with `isSafeMemberDirName` so generated names are always accepted. */
 const MAX_MEMBER_DIR_CHARS = 128;
+/** Maximum UTF-8 byte length of a single directory segment (Linux ext4/xfs/tmpfs filename component limit). */
+const MAX_MEMBER_DIR_BYTES = 255;
 /** Characters illegal or hostile in cross-platform directory segments (path separators, Windows reserved, ASCII control, whitespace). */
 const UNSAFE_DIR_CHARS_REPLACE_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]+/g;
 const UNSAFE_DIR_CHARS_TEST_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]/;
 
-/** Sanitize a human-facing codename into a safe directory-name prefix (preserving UTF-8 / CJK characters). */
-function sanitizeMemberCodenameSegment(codename: string | undefined): string {
-	if (typeof codename !== "string") return "";
-	const cleaned = codename
+/** Optional role/department metadata included in newly allocated member folder names (`<department>-<role>-<codename>-<name>`). */
+export interface MemberDirMeta {
+	department?: string;
+	role?: string;
+}
+
+/** Trim a string without splitting UTF-16 surrogate pairs or UTF-8 multi-byte sequences, enforcing both char and byte caps. */
+function truncateMemberDirSegment(value: string, maxChars: number, maxBytes: number): string {
+	if (maxChars <= 0 || maxBytes <= 0) return "";
+	let out = "";
+	let chars = 0;
+	let bytes = 0;
+	for (const ch of value) {
+		const chBytes = Buffer.byteLength(ch, "utf8");
+		if (chars + ch.length > maxChars || bytes + chBytes > maxBytes) break;
+		out += ch;
+		chars += ch.length;
+		bytes += chBytes;
+	}
+	return out.replace(/[.-]+$/g, "");
+}
+
+/** Sanitize a human-facing directory segment (department, role, or codename), preserving UTF-8 / CJK characters. */
+function sanitizeMemberDirSegment(value: string | undefined, maxChars: number): string {
+	if (typeof value !== "string") return "";
+	const cleaned = value
 		.trim()
 		.replace(UNSAFE_DIR_CHARS_REPLACE_RE, "-")
 		.replace(/-{2,}/g, "-")
 		.replace(/^[.-]+|[.-]+$/g, "");
 	if (!cleaned || cleaned === "." || cleaned === "..") return "";
-	return cleaned.length > MAX_CODENAME_DIR_CHARS ? cleaned.slice(0, MAX_CODENAME_DIR_CHARS).replace(/[.-]+$/g, "") : cleaned;
+	return truncateMemberDirSegment(cleaned, maxChars, MAX_MEMBER_DIR_BYTES);
 }
 
-/** Validate a single directory segment under `members/` (allows safe UTF-8 `<codename>-<name>` while rejecting traversal, hidden dotfiles, whitespace and illegal chars). */
+/** Validate a single directory segment under `members/` (allows safe UTF-8 `<department>-<role>-<codename>-<name>` within filesystem char/byte caps while rejecting traversal, hidden dotfiles, whitespace and illegal chars). */
 export function isSafeMemberDirName(dirName: string): boolean {
 	if (!dirName || dirName.length > MAX_MEMBER_DIR_CHARS) return false;
+	if (Buffer.byteLength(dirName, "utf8") > MAX_MEMBER_DIR_BYTES) return false;
 	if (dirName === "." || dirName === ".." || dirName.startsWith(".")) return false;
 	return !UNSAFE_DIR_CHARS_TEST_RE.test(dirName);
 }
 
 /**
  * Append `suffix` to a generated member-directory base, shortening the base so the segment stays within
- * `MAX_MEMBER_DIR_CHARS`. A long `<codename>-<name>` combination must never produce a name that `isSafeMemberDirName`
- * refuses, or `memberSessionFile` and `memberDir` (status/notes/deliverables) would resolve to different directories.
+ * `MAX_MEMBER_DIR_CHARS` and `MAX_MEMBER_DIR_BYTES`. A long combination must never produce a name that
+ * `isSafeMemberDirName` refuses, or `memberSessionFile` and `memberDir` (status/notes/deliverables) would split apart.
  */
 function capMemberDirSegment(base: string, suffix: string): string {
-	const room = MAX_MEMBER_DIR_CHARS - suffix.length;
-	if (base.length <= room) return `${base}${suffix}`;
-	return `${base.slice(0, Math.max(0, room)).replace(/[.-]+$/g, "")}${suffix}`;
+	const suffixBytes = Buffer.byteLength(suffix, "utf8");
+	const maxBaseChars = MAX_MEMBER_DIR_CHARS - suffix.length;
+	const maxBaseBytes = MAX_MEMBER_DIR_BYTES - suffixBytes;
+	if (base.length <= maxBaseChars && Buffer.byteLength(base, "utf8") <= maxBaseBytes) return `${base}${suffix}`;
+	return `${truncateMemberDirSegment(base, maxBaseChars, maxBaseBytes)}${suffix}`;
 }
 
 /**
- * Per-member folder name inside `members/`: uses `<codename>-<name>` (matching the View display name + member ID,
- * e.g. `Ada-fresh-review` or CJK `<codename>-<name>`, deduplicating to `<name>` when codename is omitted or matches `<name>` case-insensitively);
+ * Assemble `<department>-<role>-<codename>-<name><suffix>` within both UTF-16 char and UTF-8 byte limits,
+ * preferentially trimming `department` and `codename` so the unique tail `<name><suffix>` stays intact.
+ */
+function buildMemberDirName(
+	safeName: string,
+	safeDept: string,
+	safeRole: string,
+	safeCodename: string,
+	suffix: string,
+): string {
+	const joinWith = (dept: string, role: string, codename: string): string => {
+		const parts: string[] = [];
+		if (dept) parts.push(dept);
+		if (role) parts.push(role);
+		if (codename) parts.push(codename);
+		parts.push(safeName);
+		return `${parts.join("-")}${suffix}`;
+	};
+	const fits = (candidate: string): boolean =>
+		candidate.length <= MAX_MEMBER_DIR_CHARS && Buffer.byteLength(candidate, "utf8") <= MAX_MEMBER_DIR_BYTES;
+
+	const full = joinWith(safeDept, safeRole, safeCodename);
+	if (fits(full)) return full;
+
+	const tail = `${safeName}${suffix}`;
+	if (!fits(tail)) return capMemberDirSegment(safeName, suffix);
+
+	const roleUsed = safeRole && fits(joinWith("", safeRole, "")) ? safeRole : "";
+	const core = joinWith("", roleUsed, "");
+	const remChars = MAX_MEMBER_DIR_CHARS - core.length;
+	const remBytes = MAX_MEMBER_DIR_BYTES - Buffer.byteLength(core, "utf8");
+
+	let dept = safeDept;
+	let codename = safeCodename;
+	if (dept && codename) {
+		// Reserve 2 hyphens (`dept-` and `codename-`); split remaining budget evenly, giving any surplus to the longer segment.
+		const availChars = remChars - 2;
+		const availBytes = remBytes - 2;
+		if (availChars <= 0 || availBytes <= 0) {
+			dept = "";
+			codename = "";
+		} else {
+			const deptBytes = Buffer.byteLength(dept, "utf8");
+			const codeBytes = Buffer.byteLength(codename, "utf8");
+			const halfChars = Math.floor(availChars / 2);
+			const halfBytes = Math.floor(availBytes / 2);
+			let deptMaxChars = halfChars;
+			let codeMaxChars = availChars - halfChars;
+			if (dept.length < deptMaxChars) {
+				codeMaxChars += deptMaxChars - dept.length;
+				deptMaxChars = dept.length;
+			} else if (codename.length < codeMaxChars) {
+				deptMaxChars += codeMaxChars - codename.length;
+				codeMaxChars = codename.length;
+			}
+			let deptMaxBytes = halfBytes;
+			let codeMaxBytes = availBytes - halfBytes;
+			if (deptBytes < deptMaxBytes) {
+				codeMaxBytes += deptMaxBytes - deptBytes;
+				deptMaxBytes = deptBytes;
+			} else if (codeBytes < codeMaxBytes) {
+				deptMaxBytes += codeMaxBytes - codeBytes;
+				codeMaxBytes = codeBytes;
+			}
+			dept = truncateMemberDirSegment(dept, deptMaxChars, deptMaxBytes);
+			codename = truncateMemberDirSegment(codename, codeMaxChars, codeMaxBytes);
+		}
+	} else if (dept) {
+		dept = truncateMemberDirSegment(dept, remChars - 1, remBytes - 1);
+	} else if (codename) {
+		codename = truncateMemberDirSegment(codename, remChars - 1, remBytes - 1);
+	}
+
+	const candidate = joinWith(dept, roleUsed, codename);
+	if (fits(candidate)) return candidate;
+	return core;
+}
+
+function memberDirParts(name: string, codename?: string, meta?: MemberDirMeta) {
+	const safeName = assertSafeName(name, "member name");
+	const safeDept = sanitizeMemberDirSegment(meta?.department, MAX_DEPT_DIR_CHARS);
+	const safeRole = sanitizeMemberDirSegment(meta?.role, MAX_ROLE_DIR_CHARS);
+	const rawCodename = sanitizeMemberDirSegment(codename, MAX_CODENAME_DIR_CHARS);
+	const safeCodename = rawCodename && rawCodename.toLowerCase() !== safeName.toLowerCase() ? rawCodename : "";
+	return { safeName, safeDept, safeRole, safeCodename };
+}
+
+/**
+ * Per-member folder name inside `members/`: uses `<department>-<role>-<codename>-<name>` (omitting empty department/role
+ * and deduplicating codename when it matches `<name>` case-insensitively, e.g. `eng-worker-Ada-fix-two` or `worker-Ada-fix-two`
+ * for Boss direct reports; low-level callers without roster metadata fall back to `<codename>-<name>` or `<name>`);
  * generation 2+ appends `-g<generation>` so same-name rehires get a fresh isolated directory without clobbering the previous person's session or deliverables.
  */
-export function memberDirName(name: string, generation = 1, codename?: string): string {
-	const safe = assertSafeName(name, "member name");
-	const safeCodename = sanitizeMemberCodenameSegment(codename);
-	const base = safeCodename && safeCodename.toLowerCase() !== safe.toLowerCase() ? `${safeCodename}-${safe}` : safe;
-	return capMemberDirSegment(base, generation > 1 ? `-g${generation}` : "");
+export function memberDirName(name: string, generation = 1, codename?: string, meta?: MemberDirMeta): string {
+	const { safeName, safeDept, safeRole, safeCodename } = memberDirParts(name, codename, meta);
+	return buildMemberDirName(safeName, safeDept, safeRole, safeCodename, generation > 1 ? `-g${generation}` : "");
 }
 
 /** Look up a member's recorded `sessionFile` from `team.json` when a caller omits `recordedSessionFile`. */
@@ -827,9 +945,15 @@ export function departmentWorktreePath(paths: Pick<StewardPaths, "departments">,
 
 /** Minimal roster view needed to decide per-member directory collisions (structural type, avoiding a project ↔ team circular dependency). */
 export interface SessionOwners {
-	members: Record<string, { name: string; codename?: string; generation?: number; sessionFile?: string; hiredAt?: string }>;
+	members: Record<
+		string,
+		{ name: string; codename?: string; role?: string; department?: string; generation?: number; sessionFile?: string; hiredAt?: string }
+	>;
 	retired?: Record<string, number>;
-	recalls?: ReadonlyArray<{ name: string; member: { name: string; codename?: string; generation?: number; sessionFile?: string } }>;
+	recalls?: ReadonlyArray<{
+		name: string;
+		member: { name: string; codename?: string; role?: string; department?: string; generation?: number; sessionFile?: string };
+	}>;
 	/** Fired name → firing time; with `hiredAt` it proves whether a replaying directory predates this member. */
 	tombstones?: Record<string, number>;
 }
@@ -866,44 +990,91 @@ function retiredDirOwnedBeforeHire(owners: SessionOwners, ownName: string, dirNa
 	return typeof firedAt === "number" && firedAt < hiredAt;
 }
 
-/** Whether `dirName` is already claimed by another active, recalled, or retired member identity. */
-function memberDirTakenByOther(owners: SessionOwners, ownName: string, dirName: string): boolean {
+/** Extract the recorded per-member folder name when `sessionFile` already points at `members/<dir>/session.jsonl`. */
+export function recordedMemberDirName(sessionFilePath: string | undefined): string | undefined {
+	if (!sessionFilePath) return undefined;
+	if (basename(sessionFilePath) !== "session.jsonl") return undefined;
+	const dir = basename(dirname(sessionFilePath));
+	if (!dir || dir === "members" || dir === "sessions") return undefined;
+	return dir;
+}
+
+/**
+ * Whether `dirName` is already claimed by another active, recalled, or retired member identity.
+ *
+ * - `"recorded"` checks whether `ownName` may keep its already-pinned `recordedDir`: another member that already
+ *   resides in its own distinct `recordedDir` (e.g. a newly hired 4-segment `eng-worker-Bob-a`) never claims
+ *   synthetic legacy 2-segment or bare names (`Bob-a`, `a-g2`) and therefore never evicts an existing member's folder.
+ * - `"allocate"` checks whether a newly allocated folder name is free against active/recalled/retired identities.
+ */
+function memberDirTakenByOther(
+	owners: SessionOwners,
+	ownName: string,
+	dirName: string,
+	mode: "allocate" | "recorded" = "allocate",
+): boolean {
+	const claims = (
+		key: string,
+		gen: number,
+		codename: string | undefined,
+		meta: MemberDirMeta | undefined,
+		sessionFilePath: string | undefined,
+	): boolean => {
+		const recordedDir = recordedMemberDirName(sessionFilePath);
+		if (recordedDir) {
+			return recordedDir === dirName;
+		}
+		if (memberDirName(key, gen, codename, meta) === dirName) return true;
+		if (mode === "allocate" && memberDirName(key, gen) === dirName) return true;
+		return false;
+	};
 	for (const [key, member] of Object.entries(owners.members)) {
 		if (key === ownName) continue;
 		const gen = member.generation ?? 1;
-		if (memberDirName(key, gen, member.codename) === dirName || memberDirName(key, gen) === dirName) return true;
-		if (member.sessionFile && basename(dirname(member.sessionFile)) === dirName) return true;
+		const meta = member.department || member.role ? { department: member.department, role: member.role } : undefined;
+		if (claims(key, gen, member.codename, meta, member.sessionFile)) return true;
 	}
 	for (const entry of owners.recalls ?? []) {
 		if (entry.name === ownName) continue;
 		const gen = entry.member.generation ?? 1;
-		if (memberDirName(entry.name, gen, entry.member.codename) === dirName || memberDirName(entry.name, gen) === dirName) return true;
-		if (entry.member.sessionFile && basename(dirname(entry.member.sessionFile)) === dirName) return true;
+		const meta =
+			entry.member.department || entry.member.role
+				? { department: entry.member.department, role: entry.member.role }
+				: undefined;
+		if (claims(entry.name, gen, entry.member.codename, meta, entry.member.sessionFile)) return true;
 	}
-	for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
-		if (who === ownName) continue;
-		const limit = Math.max(1, Math.floor(maxGen));
-		for (let g = 1; g <= limit; g += 1) {
-			if (memberDirName(who, g) === dirName) return true;
+	if (mode === "allocate") {
+		for (const [who, maxGen] of Object.entries(owners.retired ?? {})) {
+			if (who === ownName) continue;
+			const limit = Math.max(1, Math.floor(maxGen));
+			for (let g = 1; g <= limit; g += 1) {
+				if (memberDirName(who, g) === dirName) return true;
+			}
 		}
 	}
 	return false;
 }
 
-/** Whether any other identity (active, recalled, retired) already claims `dirName`. */
+/** Whether any other identity (active, recalled, retired) already claims `dirName` during fresh allocation. */
 function memberDirTaken(owners: SessionOwners, ownName: string, dirName: string): boolean {
-	return memberDirTakenByOther(owners, ownName, dirName) || retiredDirSuffixCollision(owners, ownName, dirName);
+	return memberDirTakenByOther(owners, ownName, dirName, "allocate") || retiredDirSuffixCollision(owners, ownName, dirName);
 }
 
 /** Pick a collision-free per-member directory name inside `members/`. */
-function resolveUniqueMemberDirName(owners: SessionOwners, name: string, generation: number, codename?: string): string {
-	const primary = memberDirName(name, generation, codename);
+function resolveUniqueMemberDirName(
+	owners: SessionOwners,
+	name: string,
+	generation: number,
+	codename?: string,
+	meta?: MemberDirMeta,
+): string {
+	const { safeName, safeDept, safeRole, safeCodename } = memberDirParts(name, codename, meta);
+	const primary = buildMemberDirName(safeName, safeDept, safeRole, safeCodename, generation > 1 ? `-g${generation}` : "");
 	if (!memberDirTaken(owners, name, primary)) return primary;
-	const base = memberDirName(name, 1, codename);
-	const fallback = capMemberDirSegment(base, `--g${generation}`);
+	const fallback = buildMemberDirName(safeName, safeDept, safeRole, safeCodename, `--g${generation}`);
 	if (!memberDirTaken(owners, name, fallback)) return fallback;
 	for (let suffix = 2; ; suffix += 1) {
-		const candidate = capMemberDirSegment(base, `--g${generation}-${suffix}`);
+		const candidate = buildMemberDirName(safeName, safeDept, safeRole, safeCodename, `--g${generation}-${suffix}`);
 		if (!memberDirTaken(owners, name, candidate)) return candidate;
 	}
 }
@@ -1078,9 +1249,17 @@ export function memberSessionFile(
 	recorded?: string,
 	warnings?: string[],
 	codename?: string,
+	meta?: MemberDirMeta,
 ): string {
-	const effectiveCodename = codename ?? owners.members[name]?.codename;
-	const dirName = resolveUniqueMemberDirName(owners, name, generation, effectiveCodename);
+	const ownerRec = owners.members[name];
+	const effectiveCodename = codename ?? ownerRec?.codename;
+	const effectiveMeta: MemberDirMeta | undefined =
+		meta !== undefined
+			? meta
+			: ownerRec?.department || ownerRec?.role
+				? { department: ownerRec.department, role: ownerRec.role }
+				: undefined;
+	const dirName = resolveUniqueMemberDirName(owners, name, generation, effectiveCodename, effectiveMeta);
 	const canonical = join(paths.members, dirName, "session.jsonl");
 	let chosen = canonical;
 	if (recorded && !pathWithinMembers(paths, recorded)) {
@@ -1097,7 +1276,7 @@ export function memberSessionFile(
 			warnings?.push(
 				`roster member "${name}": sessionFile ${JSON.stringify(recorded)} matches a retired identity's directory and is not provably owned; using the canonical path ${canonical}`,
 			);
-		} else if (!memberDirTakenByOther(owners, name, recordedDir)) {
+		} else if (!memberDirTakenByOther(owners, name, recordedDir, "recorded")) {
 			chosen = resolvedRecorded;
 		}
 	}

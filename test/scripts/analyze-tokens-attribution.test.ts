@@ -64,4 +64,19 @@ describe("analyze-tokens session attribution", () => {
 			]),
 		);
 	});
+
+	it("sanitizes spaces and path separators in department and codename during fallback directory attribution", () => {
+		const byAgent = scan(
+			{
+				"fix-one": {
+					codename: "Ada / Core",
+					role: "worker",
+					department: "platform / core",
+					sessionFile: "members/fix-one/session.jsonl",
+				},
+			},
+			["platform-core-worker-Ada-Core-fix-one"],
+		);
+		expect(byAgent).toEqual([expect.objectContaining({ name: "fix-one", codename: "Ada / Core" })]);
+	});
 });

@@ -1,6 +1,6 @@
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { stewardPaths, memberSessionFile, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
+import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments } from "./department.js";
@@ -533,10 +533,29 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
  * keeping the old path when ownership can be proven and yielding to the split-directory layout when it cannot. Old files stay in place, never moved, changed or deleted.
  */
 export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?: string[]): void {
+	// Snapshot pre-normalization folder claims across active members and recall entries so a contested path
+	// shared by two identities (e.g. an active member and a recall entry both pointing at `members/a-g2/session.jsonl`)
+	// is refused symmetrically for both sides instead of handing it to whichever side is normalized second.
+	const recordedClaimants = new Map<string, Set<string>>();
+	const noteClaimant = (who: string, sessionFilePath: string | undefined): void => {
+		const dir = recordedMemberDirName(sessionFilePath);
+		if (!dir) return;
+		let set = recordedClaimants.get(dir);
+		if (!set) {
+			set = new Set();
+			recordedClaimants.set(dir, set);
+		}
+		set.add(who);
+	};
+	for (const member of Object.values(team.members)) noteClaimant(member.name, member.sessionFile);
+	for (const entry of team.recalls ?? []) noteClaimant(entry.name, entry.member.sessionFile);
+
 	for (const member of Object.values(team.members)) {
 		try {
 			const generation = member.generation ?? 1;
 			const recorded = member.sessionFile || undefined;
+			const recordedDir = recordedMemberDirName(recorded);
+			const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
 			// Legacy `sessions/...` records: adopt the file into the per-member directory before the roster path is rewritten,
 			// otherwise the upgrade silently points the member at a fresh empty `members/<dir>/session.jsonl` and the old
 			// history becomes an orphan. Adoption only copies a provably owned file, never overwrites and never deletes.
@@ -551,9 +570,10 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
 				team,
 				member.name,
 				generation,
-				legacy.kind === "legacy" ? undefined : recorded,
+				legacy.kind === "legacy" || contested ? undefined : recorded,
 				warnings,
 				member.codename,
+				{ department: member.department, role: member.role },
 			);
 			if (legacy.kind === "legacy") migrateLegacySession(member.name, legacy.path, canonical, warnings);
 			member.sessionFile = canonical;
@@ -566,6 +586,12 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
 			member.sessionFile = "";
 			member.sessionFileUnavailable = (error as Error).message;
 			notifyWarning(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
+		}
+	}
+	for (const entry of team.recalls ?? []) {
+		const recordedDir = recordedMemberDirName(entry.member.sessionFile);
+		if (recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1) {
+			entry.member.sessionFile = "";
 		}
 	}
 }
@@ -803,16 +829,20 @@ export function hireMember(
 	const generation = (team.retired?.[name] ?? 0) + 1;
 	const model = input.model?.trim();
 	const codename = assertCodename(input.codename, name);
+	const department = (input.department ?? "").trim();
 	const member: Member = {
 		name,
 		codename,
 		role: input.role,
-		department: (input.department ?? "").trim(),
+		department,
 		hiredAt: new Date().toISOString(),
 		// Generation: how many times the same name has been used (report H3). A newcomer gets a new generation → a new session file.
 		generation,
-		// Paths must be unique and readable: `<codename>-<name>` (generation 2+ appends `-g<N>`, collisions disambiguate to `--g<N>`).
-		sessionFile: memberSessionFile(paths, team, name, generation, undefined, undefined, codename),
+		// Paths must be unique and readable: `<department>-<role>-<codename>-<name>` (generation 2+ appends `-g<N>`, collisions disambiguate to `--g<N>`).
+		sessionFile: memberSessionFile(paths, team, name, generation, undefined, undefined, codename, {
+			department,
+			role: input.role,
+		}),
 		...(model ? { model } : {}),
 		...(input.thinkingLevel ? { thinkingLevel: input.thinkingLevel } : {}),
 	};

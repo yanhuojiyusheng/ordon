@@ -440,6 +440,95 @@ function readTraceRecords(filePath) {
 	return rawItems.filter((item) => item && typeof item === "object" && item.version === 1 && typeof item.kind === "string" && item.agent?.name);
 }
 
+const MAX_DEPT_DIR_CHARS = 24;
+const MAX_ROLE_DIR_CHARS = 16;
+const MAX_CODENAME_DIR_CHARS = 24;
+const MAX_MEMBER_DIR_CHARS = 128;
+const MAX_MEMBER_DIR_BYTES = 255;
+const UNSAFE_DIR_CHARS_REPLACE_RE = /[\s/\\:*?"<>|\u0000-\u001f\u007f]+/g;
+
+function truncateMemberDirSegment(value, maxChars, maxBytes) {
+	if (maxChars <= 0 || maxBytes <= 0) return "";
+	let out = "";
+	let chars = 0;
+	let bytes = 0;
+	for (const ch of value) {
+		const chBytes = Buffer.byteLength(ch, "utf8");
+		if (chars + ch.length > maxChars || bytes + chBytes > maxBytes) break;
+		out += ch;
+		chars += ch.length;
+		bytes += chBytes;
+	}
+	return out.replace(/[.-]+$/g, "");
+}
+
+function sanitizeMemberDirSegment(value, maxChars) {
+	if (typeof value !== "string") return "";
+	const cleaned = value
+		.trim()
+		.replace(UNSAFE_DIR_CHARS_REPLACE_RE, "-")
+		.replace(/-{2,}/g, "-")
+		.replace(/^[.-]+|[.-]+$/g, "");
+	if (!cleaned || cleaned === "." || cleaned === "..") return "";
+	return truncateMemberDirSegment(cleaned, maxChars, MAX_MEMBER_DIR_BYTES);
+}
+
+function buildFallbackMemberDir(name, generation, codename, meta) {
+	const suffix = generation > 1 ? `-g${generation}` : "";
+	const safeDept = sanitizeMemberDirSegment(meta?.department, MAX_DEPT_DIR_CHARS);
+	const safeRole = sanitizeMemberDirSegment(meta?.role, MAX_ROLE_DIR_CHARS);
+	const rawCode = sanitizeMemberDirSegment(codename, MAX_CODENAME_DIR_CHARS);
+	const safeCode = rawCode && rawCode.toLowerCase() !== name.toLowerCase() ? rawCode : "";
+	const joinWith = (d, r, c) => `${[d, r, c, name].filter(Boolean).join("-")}${suffix}`;
+	const fits = (s) => s.length <= MAX_MEMBER_DIR_CHARS && Buffer.byteLength(s, "utf8") <= MAX_MEMBER_DIR_BYTES;
+	const full = joinWith(safeDept, safeRole, safeCode);
+	if (fits(full)) return full;
+	const roleUsed = safeRole && fits(joinWith("", safeRole, "")) ? safeRole : "";
+	const core = joinWith("", roleUsed, "");
+	const remChars = MAX_MEMBER_DIR_CHARS - core.length;
+	const remBytes = MAX_MEMBER_DIR_BYTES - Buffer.byteLength(core, "utf8");
+	let dept = safeDept;
+	let code = safeCode;
+	if (dept && code) {
+		const availChars = remChars - 2;
+		const availBytes = remBytes - 2;
+		if (availChars <= 0 || availBytes <= 0) {
+			dept = "";
+			code = "";
+		} else {
+			const deptBytes = Buffer.byteLength(dept, "utf8");
+			const codeBytes = Buffer.byteLength(code, "utf8");
+			let dChars = Math.floor(availChars / 2);
+			let cChars = availChars - dChars;
+			if (dept.length < dChars) {
+				cChars += dChars - dept.length;
+				dChars = dept.length;
+			} else if (code.length < cChars) {
+				dChars += cChars - code.length;
+				cChars = code.length;
+			}
+			let dBytes = Math.floor(availBytes / 2);
+			let cBytes = availBytes - dBytes;
+			if (deptBytes < dBytes) {
+				cBytes += dBytes - deptBytes;
+				dBytes = deptBytes;
+			} else if (codeBytes < cBytes) {
+				dBytes += cBytes - codeBytes;
+				cBytes = codeBytes;
+			}
+			dept = truncateMemberDirSegment(dept, dChars, dBytes);
+			code = truncateMemberDirSegment(code, cChars, cBytes);
+		}
+	} else if (dept) {
+		dept = truncateMemberDirSegment(dept, remChars - 1, remBytes - 1);
+	} else if (code) {
+		code = truncateMemberDirSegment(code, remChars - 1, remBytes - 1);
+	}
+	const fitted = joinWith(dept, roleUsed, code);
+	if (fits(fitted)) return fitted;
+	return fits(core) ? core : `${truncateMemberDirSegment(name, MAX_MEMBER_DIR_CHARS - suffix.length, MAX_MEMBER_DIR_BYTES - Buffer.byteLength(suffix, "utf8"))}${suffix}`;
+}
+
 function loadTeamLookup(cwd, teamOpt) {
 	const byName = new Map();
 	const bySessionPath = new Map();
@@ -451,6 +540,9 @@ function loadTeamLookup(cwd, teamOpt) {
 			const parsed = JSON.parse(readFileSync(candidate, "utf8"));
 			const members = parsed?.members ?? {};
 			const baseDir = dirname(candidate);
+			const fallbackRegistrations = [];
+			// Pass 1: register every member's concrete recorded per-member directory first so disambiguated
+			// directories (e.g. `worker-w1--g2`) never collide with another member's real folder (`worker-w1-g2`).
 			for (const [name, m] of Object.entries(members)) {
 				if (m && typeof m === "object") {
 					const generation = typeof m.generation === "number" && Number.isFinite(m.generation) ? m.generation : 1;
@@ -462,14 +554,13 @@ function loadTeamLookup(cwd, teamOpt) {
 						generation,
 					};
 					byName.set(name, info);
-					// Register the current per-member layout (`members/<codename>-<name>[-g<gen>]`) even when `sessionFile`
-					// still points at the legacy `members/<name>/session.jsonl`; otherwise a roster whose recorded path
-					// predates the layout change leaves the new directory unattributed.
-					const layoutBase =
-						info.codename && info.codename.toLowerCase() !== name.toLowerCase() ? `${info.codename}-${name}` : name;
-					const layoutDir = generation > 1 ? `${layoutBase}-g${generation}` : layoutBase;
-					if (!byDirName.has(layoutDir)) byDirName.set(layoutDir, info);
 					const defaultDir = generation > 1 ? `${name}-g${generation}` : name;
+					const fullLayoutDir = buildFallbackMemberDir(name, generation, info.codename, {
+						department: info.department,
+						role: info.role,
+					});
+					const layoutDir = buildFallbackMemberDir(name, generation, info.codename);
+					let hasRecordedDir = false;
 					if (typeof m.sessionFile === "string" && m.sessionFile.trim()) {
 						const absSession = resolve(baseDir, m.sessionFile.trim());
 						bySessionPath.set(absSession, info);
@@ -481,13 +572,18 @@ function loadTeamLookup(cwd, teamOpt) {
 							recordedDir !== "members"
 						) {
 							byDirName.set(recordedDir, info);
-						} else if (!byDirName.has(defaultDir)) {
-							byDirName.set(defaultDir, info);
+							hasRecordedDir = true;
 						}
-					} else if (!byDirName.has(defaultDir)) {
-						byDirName.set(defaultDir, info);
 					}
+					fallbackRegistrations.push({ info, fullLayoutDir, layoutDir, defaultDir, hasRecordedDir });
 				}
+			}
+			// Pass 2: register synthetic layout names only for unclaimed keys (supports rosters whose recorded
+			// `sessionFile` predates a layout change without overwriting any member's concrete recorded folder).
+			for (const { info, fullLayoutDir, layoutDir, defaultDir, hasRecordedDir } of fallbackRegistrations) {
+				if (!byDirName.has(fullLayoutDir)) byDirName.set(fullLayoutDir, info);
+				if (!byDirName.has(layoutDir)) byDirName.set(layoutDir, info);
+				if (!hasRecordedDir && !byDirName.has(defaultDir)) byDirName.set(defaultDir, info);
 			}
 			break;
 		} catch {

@@ -58,6 +58,7 @@ it("member-dir layout: uses <codename>-<name> (deduplicated when matching name) 
 	const dir = mkdtempSync(join(tmpdir(), "steward-layout-paths-"));
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
+	const cjkDept = "\u7814\u53d1\u4fee\u590d";
 	const cjkCodename = "\u5c0f\u9ea6";
 
 	expect(memberDirName("lin", 1)).toBe("lin");
@@ -67,6 +68,18 @@ it("member-dir layout: uses <codename>-<name> (deduplicated when matching name) 
 	expect(memberDirName("fresh-review", 1, cjkCodename)).toBe(`${cjkCodename}-fresh-review`);
 	expect(memberDirName("fresh-review", 2, cjkCodename)).toBe(`${cjkCodename}-fresh-review-g2`);
 	expect(memberDirName("w1", 1, "A/B:C *?")).toBe("A-B-C-w1");
+	// 4-part layout: <department>-<role>-<codename>-<name> (empty department omitted, matching codename deduplicated)
+	expect(memberDirName("fix-two", 1, cjkCodename, { department: cjkDept, role: "worker" })).toBe(
+		`${cjkDept}-worker-${cjkCodename}-fix-two`,
+	);
+	expect(memberDirName("fix-two", 2, cjkCodename, { department: cjkDept, role: "worker" })).toBe(
+		`${cjkDept}-worker-${cjkCodename}-fix-two-g2`,
+	);
+	expect(memberDirName("fresh-review", 1, cjkCodename, { department: "", role: "explorer" })).toBe(
+		`explorer-${cjkCodename}-fresh-review`,
+	);
+	expect(memberDirName("lin", 1, "Lin", { department: "eng", role: "manager" })).toBe("eng-manager-lin");
+	expect(memberDirName("lin", 1, "Lin", { department: "", role: "worker" })).toBe("worker-lin");
 
 	expect(memberDir(paths, "lin", 1)).toBe(join(paths.members, "lin"));
 	expect(memberDir(paths, "lin", 2)).toBe(join(paths.members, "lin-g2"));
@@ -92,25 +105,26 @@ it("member-dir layout: fire keeps historical session/deliverables untouched, and
 	ensureDirs(paths);
 	const team = loadTeam(paths);
 	const gen1 = hireMembers(team, paths, [{ name: "lin", codename: "Lin", role: "worker", department: "" }])[0]!;
-	expect(gen1.sessionFile).toBe(join(paths.members, "lin", "session.jsonl"));
+	saveTeam(paths, team);
+	expect(gen1.sessionFile).toBe(join(paths.members, "worker-lin", "session.jsonl"));
 
-	const gen1Deliverable = memberDeliverableFile(paths, "lin", "t-old", 1, 1);
-	mkdirSync(join(paths.members, "lin", "deliverables"), { recursive: true });
+	const gen1Deliverable = memberDeliverableFile(paths, "lin", "t-old", 1, 1, gen1.sessionFile);
+	mkdirSync(join(paths.members, "worker-lin", "deliverables"), { recursive: true });
 	writeFileSync(gen1.sessionFile, '{"type":"session","gen":1}\n', "utf8");
 	writeFileSync(gen1Deliverable, "# Deliverable v1\n", "utf8");
-	writeFileSync(statusFile(paths, "lin", 1), '{"name":"lin","state":"idle"}\n', "utf8");
+	writeFileSync(statusFile(paths, "lin", 1, gen1.sessionFile), '{"name":"lin","state":"idle"}\n', "utf8");
 
 	fireMembers(team, paths, ["lin"]);
 	expect(readFileSync(gen1.sessionFile, "utf8")).toContain('"gen":1');
 	expect(readFileSync(gen1Deliverable, "utf8")).toContain("# Deliverable v1");
-	expect(readFileSync(statusFile(paths, "lin", 1), "utf8")).toBe("");
+	expect(readFileSync(statusFile(paths, "lin", 1, gen1.sessionFile), "utf8")).toBe("");
 
 	const gen2 = hireMembers(team, paths, [{ name: "lin", codename: "Lin2", role: "worker", department: "" }])[0]!;
 	saveTeam(paths, team);
 	expect(gen2.generation).toBe(2);
-	expect(gen2.sessionFile).toBe(join(paths.members, "Lin2-lin-g2", "session.jsonl"));
-	expect(memberDirOf(paths, gen2)).toBe(join(paths.members, "Lin2-lin-g2"));
-	expect(statusFile(paths, "lin", 2)).toBe(join(paths.members, "Lin2-lin-g2", "status.json"));
+	expect(gen2.sessionFile).toBe(join(paths.members, "worker-Lin2-lin-g2", "session.jsonl"));
+	expect(memberDirOf(paths, gen2)).toBe(join(paths.members, "worker-Lin2-lin-g2"));
+	expect(statusFile(paths, "lin", 2)).toBe(join(paths.members, "worker-Lin2-lin-g2", "status.json"));
 });
 
 it("member-dir layout: a retired codename dir never hands its session/deliverables to a new member whose name spells the same string", () => {
@@ -121,8 +135,8 @@ it("member-dir layout: a retired codename dir never hands its session/deliverabl
 	const team = loadTeam(paths);
 	const old = hireMembers(team, paths, [{ name: "a", codename: "B-C", role: "worker", department: "" }])[0]!;
 	saveTeam(paths, team);
-	const oldDir = join(paths.members, "B-C-a");
-	const oldDeliverable = memberDeliverableFile(paths, "a", "t-old", 1, 1);
+	const oldDir = join(paths.members, "worker-B-C-a");
+	const oldDeliverable = memberDeliverableFile(paths, "a", "t-old", 1, 1, old.sessionFile);
 	mkdirSync(join(oldDir, "deliverables"), { recursive: true });
 	writeFileSync(old.sessionFile, '{"type":"session","gen":1}\n', "utf8");
 	writeFileSync(oldDeliverable, "# Old deliverable\n", "utf8");
@@ -135,15 +149,15 @@ it("member-dir layout: a retired codename dir never hands its session/deliverabl
 	const fresh = hireMembers(team, paths, [{ name: "B-C-a", codename: "B-C-a", role: "worker", department: "" }])[0]!;
 	saveTeam(paths, team);
 	expect(fresh.generation).toBe(1);
-	expect(fresh.sessionFile).toBe(join(paths.members, "B-C-a--g1", "session.jsonl"));
+	expect(fresh.sessionFile).toBe(join(paths.members, "worker-B-C-a--g1", "session.jsonl"));
 	expect(fresh.sessionFile).not.toBe(join(oldDir, "session.jsonl"));
 	expect(readFileSync(old.sessionFile, "utf8"))
 		.toContain('"gen":1');
 	expect(readFileSync(oldDeliverable, "utf8"))
 		.toContain("# Old deliverable");
-	expect(statusFile(paths, "B-C-a", 1, fresh.sessionFile)).toBe(join(paths.members, "B-C-a--g1", "status.json"));
+	expect(statusFile(paths, "B-C-a", 1, fresh.sessionFile)).toBe(join(paths.members, "worker-B-C-a--g1", "status.json"));
 	expect(memberDeliverableFile(paths, "B-C-a", "t-new", 1, 1, fresh.sessionFile)).toBe(
-		join(paths.members, "B-C-a--g1", "deliverables", "t-new.v1.md"),
+		join(paths.members, "worker-B-C-a--g1", "deliverables", "t-new.v1.md"),
 	);
 });
 
@@ -172,14 +186,14 @@ it("member-dir layout: a pre-fix roster that recorded a retired collision direct
 	const team = loadTeam(paths, warnings);
 	const fresh = team.members["B-C-a"]!;
 	expect(fresh.sessionFile, "an unowned retired-collision record must yield to the canonical fallback").toBe(
-		join(paths.members, "B-C-a--g1", "session.jsonl"),
+		join(paths.members, "worker-B-C-a--g1", "session.jsonl"),
 	);
 	expect(warnings.join("\n"), "the refusal must be observable").toContain("retired identity");
 	expect(readFileSync(join(oldDir, "session.jsonl"), "utf8"), "the old session stays untouched").toContain('"gen":1');
 	expect(readFileSync(join(oldDir, "deliverables", "t-old.v1.md"), "utf8"), "the old deliverable stays untouched").toContain("# Old deliverable");
-	expect(statusFile(paths, "B-C-a", 1, fresh.sessionFile)).toBe(join(paths.members, "B-C-a--g1", "status.json"));
+	expect(statusFile(paths, "B-C-a", 1, fresh.sessionFile)).toBe(join(paths.members, "worker-B-C-a--g1", "status.json"));
 	expect(memberDeliverableFile(paths, "B-C-a", "t-new", 1, 1, fresh.sessionFile)).toBe(
-		join(paths.members, "B-C-a--g1", "deliverables", "t-new.v1.md"),
+		join(paths.members, "worker-B-C-a--g1", "deliverables", "t-new.v1.md"),
 	);
 });
 
@@ -275,15 +289,16 @@ it("member-dir layout: a member name ending in digits keeps its over-long gen-1 
 	expect(memberDeliverableFile(paths, longName, "t-old", 1, 1, recorded)).toBe(join(legacyDir, "deliverables", "t-old.v1.md"));
 });
 
-it("member-dir layout: CJK codename-id folder works end-to-end across session, notes, deliverable, and git worktree", () => {
+it("member-dir layout: CJK dept-role-codename-id folder works end-to-end across session, notes, deliverable, and git worktree", () => {
 	const dir = freshGitDir("cjk-dir");
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
+	const cjkDept = "\u8d28\u91cf\u5ba1\u67e5";
 	const cjkCodename = "\u5c0f\u9ea6";
-	const expectedFolder = `${cjkCodename}-fresh-review`;
+	const expectedFolder = `${cjkDept}-explorer-${cjkCodename}-fresh-review`;
 	const hired = hireMembers(team, paths, [
-		{ name: "fresh-review", codename: cjkCodename, role: "explorer", department: "" },
+		{ name: "fresh-review", codename: cjkCodename, role: "explorer", department: cjkDept },
 	])[0]!;
 	saveTeam(paths, team);
 
@@ -373,27 +388,27 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		expect(opts.contextFiles[0]?.path).toBe("AGENTS.md");
 	}
 
-	// 2) Collision disambiguation: `w1-g2` (gen 1, matching codename) occupies `members/w1-g2/`, then `w1` rehired at gen 2 (matching codename) gets `members/w1--g2/`
+	// 2) Collision disambiguation: `w1-g2` (gen 1, matching codename) occupies `members/worker-w1-g2/`, then `w1` rehired at gen 2 (matching codename) gets `members/worker-w1--g2/`
 	const team = loadTeam(paths);
 	const first = hireMembers(team, paths, [
 		{ name: "w1-g2", codename: "w1-g2", role: "worker", department: "" },
 		{ name: "w1", codename: "w1", role: "worker", department: "" },
 	]);
-	expect(first[0]?.sessionFile).toBe(join(paths.members, "w1-g2", "session.jsonl"));
+	expect(first[0]?.sessionFile).toBe(join(paths.members, "worker-w1-g2", "session.jsonl"));
 	fireMembers(team, paths, ["w1"]);
 	const rehired = hireMembers(team, paths, [{ name: "w1", codename: "w1", role: "worker", department: "" }])[0]!;
 	saveTeam(paths, team);
 
 	expect(rehired.generation).toBe(2);
-	expect(rehired.sessionFile).toBe(join(paths.members, "w1--g2", "session.jsonl"));
-	expect(memberDirOf(paths, rehired)).toBe(join(paths.members, "w1--g2"));
-	expect(statusFile(paths, "w1", 2, rehired.sessionFile)).toBe(join(paths.members, "w1--g2", "status.json"));
-	expect(notesFile(paths, "w1", 2, rehired.sessionFile)).toBe(join(paths.members, "w1--g2", "notes.md"));
+	expect(rehired.sessionFile).toBe(join(paths.members, "worker-w1--g2", "session.jsonl"));
+	expect(memberDirOf(paths, rehired)).toBe(join(paths.members, "worker-w1--g2"));
+	expect(statusFile(paths, "w1", 2, rehired.sessionFile)).toBe(join(paths.members, "worker-w1--g2", "status.json"));
+	expect(notesFile(paths, "w1", 2, rehired.sessionFile)).toBe(join(paths.members, "worker-w1--g2", "notes.md"));
 	expect(memberDeliverableFile(paths, "w1", "t-9", 1, 2, rehired.sessionFile)).toBe(
-		join(paths.members, "w1--g2", "deliverables", "t-9.v1.md"),
+		join(paths.members, "worker-w1--g2", "deliverables", "t-9.v1.md"),
 	);
 	expect(reportFile(paths, "t-9", "w1", 2, rehired.sessionFile)).toBe(
-		join(paths.members, "w1--g2", "deliverables", "t-9.md"),
+		join(paths.members, "worker-w1--g2", "deliverables", "t-9.md"),
 	);
 	expect(
 		worktreePath(dir, "t-9", "default", {
@@ -401,7 +416,7 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 			ownerGeneration: 2,
 			ownerSessionFile: rehired.sessionFile,
 		}),
-	).toBe(join(paths.members, "w1--g2", "worktrees", "t-9"));
+	).toBe(join(paths.members, "worker-w1--g2", "worktrees", "t-9"));
 
 	// StatusTracker & StewardRuntime notes do not clobber `w1-g2`'s files
 	setStatus(paths, { name: "w1-g2", state: "idle", lastEventAt: 100 }, 1, first[0]!.sessionFile);
@@ -426,21 +441,21 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		expect(rt.readNotes("w1")).toContain("only for disambiguated w1");
 		expect(rt.readNotes("w1-g2")).toBeUndefined();
 
-		// createTask + finishTask for disambiguated `w1` (gen 2) must land in `members/w1--g2/deliverables/`, never `members/w1-g2/deliverables/`
+		// createTask + finishTask for disambiguated `w1` (gen 2) must land in `members/worker-w1--g2/deliverables/`, never `members/worker-w1-g2/deliverables/`
 		const created = await rt.createTask("w1", "Run task in disambiguated directory");
-		expect(created.reportPath).toBe(join(paths.members, "w1--g2", "deliverables", `${created.taskId}.md`));
+		expect(created.reportPath).toBe(join(paths.members, "worker-w1--g2", "deliverables", `${created.taskId}.md`));
 		await rt.settlePending(3000);
 		const fin = await rt.finishTask("boss", created.taskId, { outcome: "done" });
 		expect(fin.ok).toBe(true);
 		expect(existsSync(created.reportPath)).toBe(true);
-		expect(readFileSync(created.reportPath, "utf8")).toContain(join("members", "w1--g2", "session.jsonl"));
-		expect(existsSync(join(paths.members, "w1-g2", "deliverables"))).toBe(false);
+		expect(readFileSync(created.reportPath, "utf8")).toContain(join("members", "worker-w1--g2", "session.jsonl"));
+		expect(existsSync(join(paths.members, "worker-w1-g2", "deliverables"))).toBe(false);
 	} finally {
 		await rt.stopAndWait();
 	}
 
-	// 3) Offline token analyzer resolves `members/<dir>/session.jsonl` to the real member (never misattributing `session.jsonl` to `boss`), skips `worktrees/`, and keeps `w1-g2` vs `w1--g2` distinct even when copied elsewhere (`byDirName` fallback)
-	mkdirSync(join(paths.members, "w1-g2"), { recursive: true });
+	// 3) Offline token analyzer resolves `members/<dir>/session.jsonl` to the real member (never misattributing `session.jsonl` to `boss`), skips `worktrees/`, and keeps `worker-w1-g2` vs `worker-w1--g2` distinct even when copied elsewhere (`byDirName` fallback)
+	mkdirSync(join(paths.members, "worker-w1-g2"), { recursive: true });
 	writeFileSync(
 		first[0]!.sessionFile,
 		[
@@ -460,7 +475,7 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		].join("\n") + "\n",
 		"utf8",
 	);
-	mkdirSync(join(paths.members, "w1--g2", "worktrees", "t-noise"), { recursive: true });
+	mkdirSync(join(paths.members, "worker-w1--g2", "worktrees", "t-noise"), { recursive: true });
 	writeFileSync(
 		rehired.sessionFile,
 		[
@@ -482,7 +497,7 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 	);
 	// Noise jsonl inside a member worktree must be ignored
 	writeFileSync(
-		join(paths.members, "w1--g2", "worktrees", "t-noise", "fixture.jsonl"),
+		join(paths.members, "worker-w1--g2", "worktrees", "t-noise", "fixture.jsonl"),
 		`${JSON.stringify({
 			type: "message",
 			timestamp: 3000,
@@ -522,4 +537,95 @@ it("member-cwd & collision disambiguation: inferWorktreeProjectRoot handles per-
 		turns: 1,
 		usage: { total: 150 },
 	});
+});
+
+it("member-dir layout: newly hired 4-segment members never evict legacy pinned folders on reload (Bob-a and a-g2)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-layout-legacy-pinned-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const legacyBobDir = join(paths.members, "Bob-a");
+	const legacyAg2Dir = join(paths.members, "a-g2");
+	mkdirSync(legacyBobDir, { recursive: true });
+	mkdirSync(legacyAg2Dir, { recursive: true });
+	writeFileSync(join(legacyBobDir, "session.jsonl"), '{"type":"session","id":"legacy-bob"}\n', "utf8");
+	writeFileSync(join(legacyAg2Dir, "session.jsonl"), '{"type":"session","id":"legacy-ag2"}\n', "utf8");
+
+	// Pre-upgrade pinned members live in `members/Bob-a/` and `members/a-g2/`; post-upgrade members
+	// live in distinct 4-segment folders (`eng-worker-Bob-a` and `eng-worker-a-g2`).
+	const team = loadTeam(paths);
+	team.members["Bob-a"] = {
+		name: "Bob-a",
+		codename: "Bob-a",
+		role: "worker",
+		department: "",
+		generation: 1,
+		hiredAt: "2026-01-01T00:00:00.000Z",
+		sessionFile: join(legacyBobDir, "session.jsonl"),
+	};
+	team.members["a-g2"] = {
+		name: "a-g2",
+		codename: "a-g2",
+		role: "worker",
+		department: "",
+		generation: 1,
+		hiredAt: "2026-01-01T00:00:00.000Z",
+		sessionFile: join(legacyAg2Dir, "session.jsonl"),
+	};
+	team.members["a"] = {
+		name: "a",
+		codename: "Bob",
+		role: "worker",
+		department: "eng",
+		generation: 1,
+		hiredAt: "2026-02-01T00:00:00.000Z",
+		sessionFile: join(paths.members, "eng-worker-Bob-a", "session.jsonl"),
+	};
+	team.members["a2"] = {
+		name: "a2",
+		codename: "a2",
+		role: "worker",
+		department: "eng",
+		generation: 2,
+		hiredAt: "2026-02-01T00:00:00.000Z",
+		sessionFile: join(paths.members, "eng-worker-a2-g2", "session.jsonl"),
+	};
+	team.members["a2-g2"] = {
+		name: "a2-g2",
+		codename: "a2-g2",
+		role: "worker",
+		department: "",
+		generation: 1,
+		hiredAt: "2026-01-01T00:00:00.000Z",
+		sessionFile: join(paths.members, "a2-g2", "session.jsonl"),
+	};
+	saveTeam(paths, team);
+
+	const reloaded = loadTeam(paths);
+	expect(reloaded.members["Bob-a"]?.sessionFile, "legacy Bob-a must stay pinned on reload").toBe(
+		join(paths.members, "Bob-a", "session.jsonl"),
+	);
+	expect(reloaded.members["a"]?.sessionFile, "new eng-worker-Bob-a must stay in its 4-segment dir").toBe(
+		join(paths.members, "eng-worker-Bob-a", "session.jsonl"),
+	);
+	expect(reloaded.members["a2-g2"]?.sessionFile, "legacy a2-g2 must stay pinned when a2 gen 2 lives in eng-worker-a2-g2").toBe(
+		join(paths.members, "a2-g2", "session.jsonl"),
+	);
+	expect(reloaded.members["a2"]?.sessionFile, "new eng-worker-a2-g2 must stay in its 4-segment dir").toBe(
+		join(paths.members, "eng-worker-a2-g2", "session.jsonl"),
+	);
+});
+
+it("member-dir layout: long CJK department + CJK codename + long name stays within Linux 255 UTF-8 bytes and preserves the unique name tail", () => {
+	// Use Unicode escapes so the test file stays ASCII-only while exercising real 3-byte UTF-8 CJK characters.
+	const longDept = "\u7814\u53d1\u5e73\u53f0".repeat(8); // 32 CJK chars = 96 UTF-8 bytes
+	const longCodename = "\u5c0f\u6797\u67b6\u6784".repeat(8); // 32 CJK chars = 96 UTF-8 bytes
+	const longName = `worker-${"x".repeat(55)}`; // 62 ASCII chars
+	const generated = memberDirName(longName, 2, longCodename, { department: longDept, role: "reviewer" });
+	expect(isSafeMemberDirName(generated), `generated name must pass isSafeMemberDirName: ${generated}`).toBe(true);
+	expect(generated.length, "UTF-16 length must stay <= 128").toBeLessThanOrEqual(128);
+	expect(Buffer.byteLength(generated, "utf8"), "UTF-8 byte length must stay <= 255 for Linux ext4/xfs/tmpfs").toBeLessThanOrEqual(255);
+	expect(generated.endsWith(`-${longName}-g2`), `unique name tail must stay intact: ${generated}`).toBe(true);
+	// Even extreme 3-byte CJK strings > 255 bytes must be rejected by isSafeMemberDirName directly.
+	expect(isSafeMemberDirName("\u4e2d".repeat(90)), "90 CJK chars = 270 UTF-8 bytes must be rejected").toBe(false);
 });

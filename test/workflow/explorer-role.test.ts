@@ -498,7 +498,7 @@ it("explorer/delivery: a member directory escaping members/ degrades to a warnin
 	]);
 	saveTeam(paths, team);
 	// Replace the member directory with a symlink leaving members/: every member-scoped path must degrade, not throw.
-	const memberDirPath = join(paths.members, "Echo-e1");
+	const memberDirPath = join(paths.members, "core-explorer-Echo-e1");
 	const outside = join(dir, "outside-members");
 	mkdirSync(outside, { recursive: true });
 	rmSync(memberDirPath, { recursive: true, force: true });

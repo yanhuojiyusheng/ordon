@@ -69,7 +69,7 @@ import {
 } from "./task-plan.js";
 import { readTasks, updateTasks, type StoredTask } from "./task-journal.js";
 import { resolveWaitMode, type BufferedReceipt, type WaitRequest } from "./wait-barrier.js";
-import { inspectWorktreeValidity, isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
+import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
 /**
@@ -2670,6 +2670,135 @@ export class DeliveryController {
 		if (!out.stale) await this.replyToManager(actor, out.text);
 	}
 
+	private async handleWorkerWorktreeRequest(
+		actor: MemberIdentity,
+		sender: Member,
+		event: WorktreeEvent,
+	): Promise<MemberRpcReply> {
+		if (sender.role === "reviewer" || sender.role === "explorer") {
+			return { ok: false, text: `Refused: ${sender.role} is a read-only role and cannot use the worktree tool.` };
+		}
+		if (event.action === "list") {
+			const own = this.host.worktreeList().filter((record) => record.owner === actor.name);
+			if (own.length === 0) {
+				return { ok: true, text: "You currently have no isolated or experimental scratch worktrees.", details: { count: 0 } };
+			}
+			const lines = own.map((r) => {
+				const validity = inspectWorktreeValidity(r);
+				const tag = validity.valid ? `[valid: ${validity.reason}]` : `[invalid: ${validity.reason}]`;
+				const kindTag = isScratchWorktree(r)
+					? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
+					: " [task]";
+				return `${r.taskId}${kindTag}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  ${tag}  ${r.path}`;
+			});
+			return {
+				ok: true,
+				text: `Your worktrees (${own.length} total):\n${lines.join("\n")}`,
+				details: { count: own.length },
+			};
+		}
+		if (event.action === "show") {
+			const taskId = event.taskId?.trim();
+			if (!taskId) return { ok: false, text: "worktree show requires a taskId" };
+			const record = this.host.worktreeOf(taskId);
+			if (!record) return { ok: false, text: `Worktree not found: ${taskId}` };
+			if (record.owner !== actor.name) {
+				return { ok: false, text: `Refused: worktree ${taskId} does not belong to you.` };
+			}
+			const inspected = this.host.inspectWorktree(taskId);
+			const text = inspected.diff ? `${inspected.message}\n\n${inspected.diff}` : inspected.message;
+			return { ok: inspected.ok, text };
+		}
+		if (event.action === "create") {
+			this.host.reloadAssignedTasks();
+			const ownOpen = [...this.host.assignedTasks.values()].filter((t) => t.target === actor.name);
+			const requestedTaskId = event.taskId?.trim();
+			let bound: AssignedTaskRecord | undefined;
+			if (requestedTaskId) {
+				bound = ownOpen.find((t) => t.taskId === requestedTaskId);
+				if (!bound) {
+					return { ok: false, text: `Refused: you do not have an open task "${requestedTaskId}".` };
+				}
+			} else {
+				const writable = ownOpen.filter((t) => t.state === "active" && !t.reportedDone && !t.readOnly);
+				if (writable.length === 1) {
+					bound = writable[0];
+				} else if (writable.length === 0) {
+					const frozen = ownOpen.find((t) => t.state === "pending_review" || t.reportedDone);
+					if (frozen) {
+						return {
+							ok: false,
+							text: `Refused: task ${frozen.taskId} has already been delivered and is awaiting review; you cannot create new experimental worktrees until rework is requested or a new write task is assigned.`,
+						};
+					}
+					const readOnly = ownOpen.find((t) => t.readOnly);
+					if (readOnly) {
+						return {
+							ok: false,
+							text: `Refused: task ${readOnly.taskId} is a read-only task and cannot create writable experimental worktrees.`,
+						};
+					}
+					return { ok: false, text: "Refused: creating an experimental scratch worktree requires an active write task." };
+				} else {
+					const ids = writable.map((t) => t.taskId).join(", ");
+					return {
+						ok: false,
+						text: `Multiple active write tasks are open (${ids}); pass taskId explicitly to worktree({ action: "create", taskId: "..." }).`,
+					};
+				}
+			}
+			if (!bound) {
+				return { ok: false, text: "Refused: creating an experimental scratch worktree requires an active write task." };
+			}
+			if (bound.readOnly) {
+				return {
+					ok: false,
+					text: `Refused: task ${bound.taskId} is a read-only task and cannot create writable experimental worktrees.`,
+				};
+			}
+			if (bound.state !== "active" || bound.reportedDone) {
+				return {
+					ok: false,
+					text: `Refused: task ${bound.taskId} is ${bound.reportedDone ? "already delivered and awaiting review" : bound.state}; experimental worktrees can only be created while the task is active.`,
+				};
+			}
+			const taskWt = this.host.worktreeOf(bound.taskId);
+			const baseDir = taskWt && existsSync(taskWt.path) ? taskWt.path : undefined;
+			const created = this.host.worktrees.createScratchWorktree({
+				owner: actor.name,
+				ownerGeneration: sender.generation ?? 1,
+				ownerSessionFile: sender.sessionFile || undefined,
+				department: sender.department,
+				assigner: bound.assigner,
+				ownerTaskId: bound.taskId,
+				tag: event.tag,
+				from: event.from,
+				...(baseDir ? { baseDir } : {}),
+			});
+			if (!created.ok) return { ok: false, text: created.message };
+			return {
+				ok: true,
+				text: created.message,
+				details: {
+					taskId: created.record.taskId,
+					ownerTaskId: bound.taskId,
+					branch: created.record.branch,
+					path: created.record.path,
+				},
+			};
+		}
+		if (event.action === "drop") {
+			const taskId = event.taskId?.trim();
+			if (!taskId) return { ok: false, text: "worktree drop requires a taskId" };
+			const dropped = this.host.worktrees.dropScratchWorktree(taskId, { owner: actor.name });
+			return { ok: dropped.ok, text: dropped.message };
+		}
+		return {
+			ok: false,
+			text: `Refused: workers may only use worktree actions list, show, create, or drop (got "${event.action}").`,
+		};
+	}
+
 	private async executeMemberWorktree(
 		actor: MemberIdentity,
 		event: WorktreeEvent,
@@ -2680,6 +2809,9 @@ export class DeliveryController {
 		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 			return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 		}
+		if (sender.role !== "manager") {
+			return this.handleWorkerWorktreeRequest(actor, sender, event);
+		}
 		const baseVerdict = authorize(team, {
 			from: actor.name,
 			action: "worktree",
@@ -2687,6 +2819,12 @@ export class DeliveryController {
 		});
 		if (!baseVerdict.ok) {
 			return { ok: false, text: baseVerdict.reason ?? "worktree refused" };
+		}
+		if (event.action === "create") {
+			return {
+				ok: false,
+				text: 'Refused: managers use worktree({ action: "init" }) for the department main branch and create_task for isolated worker checkouts.',
+			};
 		}
 		const dept = sender.department;
 		if (event.action === "init") {
@@ -2774,7 +2912,11 @@ export class DeliveryController {
 				const validity = inspectWorktreeValidity(r);
 				const tag = validity.valid ? `[valid: ${validity.reason}]` : `[invalid: ${validity.reason}]`;
 				const wtDept = this.host.resolveWorktreeDepartment(r);
-				const kindTag = isDepartmentWorktree(r) ? " [department main branch]" : "";
+				const kindTag = isDepartmentWorktree(r)
+					? " [department main branch]"
+					: isScratchWorktree(r)
+						? ` [experimental scratch${r.ownerTaskId ? ` for ${r.ownerTaskId}` : ""}]`
+						: "";
 				const deptTag = wtDept && wtDept !== dept ? ` [${wtDept}]` : "";
 				return `${r.taskId}${kindTag}${deptTag}  ${r.branch || "(no branch)"}  base ${r.base || "unknown"}  ${tag}  ${r.path}`;
 			});
@@ -2823,6 +2965,12 @@ export class DeliveryController {
 			return { ok: inspected.ok, text };
 		}
 		if (event.action === "merge") {
+			if (isScratchWorktree(record)) {
+				return {
+					ok: false,
+					text: `Refused: ${record.taskId} is an experimental scratch worktree and cannot be merged directly; ask the worker to move desired changes into their task worktree, or drop the scratch worktree.`,
+				};
+			}
 			if (isDepartmentWorktree(record) && record.department === dept) {
 				return {
 					ok: false,
@@ -2858,7 +3006,7 @@ export class DeliveryController {
 				text: `Refused: you cannot drop your own department main-branch worktree ${record.taskId} while your session is running; to clean up, finish this department's tasks and hand acceptance/merge or drop to a superior.`,
 			};
 		}
-		const dropped = await this.host.settleWorktree(taskId, "drop");
+		const dropped = await this.host.settleWorktree(taskId, "drop", isScratchWorktree(record) ? { force: true } : undefined);
 		return { ok: dropped.ok, text: modelText(dropped) };
 	}
 

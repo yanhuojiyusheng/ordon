@@ -28,7 +28,7 @@ function project(tag: string) {
 	const legacy = join(paths.root, "sessions", "w1.jsonl");
 	mkdirSync(join(paths.root, "sessions"), { recursive: true });
 	writeFileSync(legacy, history, "utf8");
-	return { paths, legacy, destination: join(paths.members, "Woo-w1", "session.jsonl") };
+	return { paths, legacy, destination: join(paths.members, "worker-Woo-w1", "session.jsonl") };
 }
 
 it("legacy session reload: an already-migrated destination must not repeat the false not-migrated warning", () => {
@@ -62,7 +62,7 @@ it("legacy session load: a non-regular destination is reported and never replace
 
 it("legacy session load: an identical pre-existing destination proves the migration already landed", () => {
 	const { paths, destination, legacy } = project("identical");
-	mkdirSync(join(paths.members, "Woo-w1"), { recursive: true });
+	mkdirSync(join(paths.members, "worker-Woo-w1"), { recursive: true });
 	writeFileSync(destination, history, "utf8");
 	const warnings: string[] = [];
 
@@ -76,7 +76,7 @@ it("legacy session load: an identical pre-existing destination proves the migrat
 
 it("legacy session load: a different pre-existing destination keeps the conflict visible and is never overwritten", () => {
 	const { paths, destination, legacy } = project("different");
-	mkdirSync(join(paths.members, "Woo-w1"), { recursive: true });
+	mkdirSync(join(paths.members, "worker-Woo-w1"), { recursive: true });
 	const newer = history.replace("s-legacy", "s-other!");
 	writeFileSync(destination, newer, "utf8");
 	const warnings: string[] = [];

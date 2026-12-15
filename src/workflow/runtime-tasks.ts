@@ -3198,6 +3198,9 @@ export class TaskController {
 			};
 		}
 
+		// Unconditionally reclaim any disposable experimental scratch worktrees created for this task (even for non-isolated single-writer tasks).
+		this.host.worktrees.cleanupScratchWorktrees((entry) => entry.ownerTaskId === cleanId);
+
 		const remainingForTarget = this.assignedTasksOf(target);
 		this.host.refreshMemberPlanStatus(target);
 		// Only a cancelled-and-voided ticket needs an immediate forced re-anchor to interrupt the old target; a regular acceptance finish (done) is pure convergence,

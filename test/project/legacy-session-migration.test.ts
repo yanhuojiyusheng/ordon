@@ -54,7 +54,7 @@ it("legacy session migration: a recorded sessions/<member>.jsonl is copied into 
 	const team = loadTeam(paths, warnings);
 
 	expect(team.members.w1?.sessionFile, "the roster must point at the per-member directory").toBe(
-		join(paths.members, "Woo-w1", "session.jsonl"),
+		join(paths.members, "worker-Woo-w1", "session.jsonl"),
 	);
 	expect(readFileSync(team.members.w1!.sessionFile, "utf8"), "the old history must follow the member").toBe(history);
 	expect(readFileSync(join(paths.root, "sessions", "w1.jsonl"), "utf8"), "the legacy file must never be moved or deleted").toBe(
@@ -73,7 +73,7 @@ it("legacy session migration: a pre-refactor sessions/<member>/<generation>.json
 
 	const team = loadTeam(paths, []);
 
-	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "Woo-w1", "session.jsonl"));
+	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "worker-Woo-w1", "session.jsonl"));
 	expect(readFileSync(team.members.w1!.sessionFile, "utf8")).toBe(history);
 	expect(readFileSync(legacy, "utf8")).toBe(history);
 });
@@ -83,8 +83,8 @@ it("legacy session migration: existing per-member data is never overwritten, and
 		w1: { name: "w1", codename: "Woo", sessionFile: "sessions/w1.jsonl" },
 	});
 	writeFileSync(join(paths.root, "sessions", "w1.jsonl"), history, "utf8");
-	const current = join(paths.members, "Woo-w1", "session.jsonl");
-	mkdirSync(join(paths.members, "Woo-w1"), { recursive: true });
+	const current = join(paths.members, "worker-Woo-w1", "session.jsonl");
+	mkdirSync(join(paths.members, "worker-Woo-w1"), { recursive: true });
 	writeFileSync(current, '{"type":"session","id":"s-new"}\n', "utf8");
 
 	const team = loadTeam(paths, []);
@@ -110,9 +110,9 @@ it("legacy session migration: an ambiguous flat stem (w1 generation 2 vs member 
 	const warnings: string[] = [];
 	const team = loadTeam(paths, warnings);
 
-	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "Woo-w1-g2", "session.jsonl"));
+	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "worker-Woo-w1-g2", "session.jsonl"));
 	expect(existsSync(team.members.w1!.sessionFile), "an ambiguous file must not be copied").toBe(false);
-	expect(team.members["w1.2"]?.sessionFile).toBe(join(paths.members, "Dot-w1.2", "session.jsonl"));
+	expect(team.members["w1.2"]?.sessionFile).toBe(join(paths.members, "worker-Dot-w1.2", "session.jsonl"));
 	expect(existsSync(team.members["w1.2"]!.sessionFile), "the contested file must not be handed to either side").toBe(false);
 	expect(readFileSync(join(paths.root, "sessions", "w1.2.jsonl"), "utf8")).toBe(history);
 	expect(warnings.join("\n"), "the refused migration must name the ownership problem").toContain("ownership");
@@ -131,7 +131,7 @@ it("legacy session migration: a symlinked sessions directory pointing outside is
 	const warnings: string[] = [];
 	const team = loadTeam(paths, warnings);
 
-	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "Woo-w1", "session.jsonl"));
+	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "worker-Woo-w1", "session.jsonl"));
 	expect(existsSync(team.members.w1!.sessionFile), "an outside session must never be copied in").toBe(false);
 	expect(readFileSync(join(outside, "w1.jsonl"), "utf8"), "the outside file must stay untouched").toBe(history);
 	expect(warnings.join("\n"), "the escape must be observable").toContain("escapes the members root");
@@ -146,7 +146,7 @@ it("legacy session migration: a recorded path escaping the team root through .. 
 	const warnings: string[] = [];
 	const team = loadTeam(paths, warnings);
 
-	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "Woo-w1", "session.jsonl"));
+	expect(team.members.w1?.sessionFile).toBe(join(paths.members, "worker-Woo-w1", "session.jsonl"));
 	expect(existsSync(team.members.w1!.sessionFile)).toBe(false);
 	expect(readFileSync(join(dir, "outside.jsonl"), "utf8")).toBe(history);
 	expect(warnings.join("\n"), "the escape must be observable").toContain("escapes the members root");

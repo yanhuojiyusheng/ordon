@@ -17,6 +17,7 @@ import {
 	findBrokenNodeModulesSymlinks,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
+	isScratchWorktree,
 	loadWorktreesDetailed,
 	mergeStat,
 	mergeWorktree,
@@ -33,6 +34,8 @@ import {
 	resolveMergeTarget,
 	reviewBaseOf,
 	rootWorktreeGitLockFile,
+	sanitizeScratchTag,
+	scratchWorktreeId,
 	shouldIsolateTask,
 	shouldKeepWorktree,
 	syncWorktree,
@@ -48,6 +51,10 @@ import { departmentBy, parentOf } from "../team/department.js";
 /** Concurrency window for lazy department main-branch creation: `git worktree add` usually takes a few hundred milliseconds; leave enough time for another front-end to land the directory and registration. */
 const DEPARTMENT_CREATE_WAIT_MS = 4_000;
 const DEPARTMENT_CREATE_POLL_MS = 150;
+/** Per-task cap on employee-created experimental scratch worktrees. */
+export const MAX_SCRATCH_WORKTREES_PER_TASK = 2;
+/** Per-member total cap on experimental scratch worktrees across all open tasks. */
+export const MAX_SCRATCH_WORKTREES_PER_MEMBER = 4;
 
 /** Sync nap: lazy creation is a synchronous entry point, so a cross-process wait can only be a blocking poll (short window, failure path only, never on the hot path). */
 function sleepMs(ms: number): void {
@@ -548,7 +555,7 @@ export class WorktreeCoordinator {
 		if (!record || !isDepartmentWorktree(record)) return undefined;
 		const stateOf = (entry: WorktreeRecord) => entry.stateRoot ?? this.cwd;
 		const unknowns = records.filter(
-			(entry) => entry.taskId !== record.taskId && entry.base === "" && stateOf(entry) === stateOf(record),
+			(entry) => entry.taskId !== record.taskId && !isScratchWorktree(entry) && entry.base === "" && stateOf(entry) === stateOf(record),
 		);
 		if (unknowns.length === 0) return undefined;
 		const ids = unknowns.map((entry) => entry.taskId).join(", ");
@@ -701,6 +708,12 @@ export class WorktreeCoordinator {
 	): BilingualMessage | undefined {
 		const record = this.worktreeOf(taskId);
 		if (!record) return undefined;
+		if (action === "merge" && isScratchWorktree(record)) {
+			return {
+				en: `refusing to merge experimental scratch worktree ${taskId}: scratch worktrees are disposable experiments and cannot be merged directly. Cherry-pick or apply desired changes into the task worktree, or drop the scratch worktree.`,
+				zh: `拒绝直接合并实验性 scratch 工作树 ${taskId}：实验工作树仅用于临时尝试，不能直接合入主干或部门分支；请将有效改动 cherry-pick / 迁移到任务工作树，或直接 drop 清理该实验工作树。`,
+			};
+		}
 		const requestedCommit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const incremental = action === "merge" && (options.keepWorktree === true || requestedCommit !== undefined);
 		if (incremental && !isDepartmentWorktree(record)) {
@@ -769,7 +782,7 @@ export class WorktreeCoordinator {
 			const dependents = this.dependentsRefusal(taskId, action === "merge" ? MERGE_VERB : DROP_VERB);
 			if (dependents) return dependents;
 		}
-		if (action === "drop" && !options.force) return this.discardValidityRefusal(record);
+		if (action === "drop" && !options.force && !isScratchWorktree(record)) return this.discardValidityRefusal(record);
 		return undefined;
 	}
 
@@ -850,6 +863,10 @@ export class WorktreeCoordinator {
 			released.push(member);
 		}
 		const result = run();
+		if (result.ok && record && !isDepartmentWorktree(record) && !isScratchWorktree(record)) {
+			// Task settled (merged or dropped): unconditionally reclaim any experimental scratch worktrees created for it.
+			this.cleanupScratchWorktrees((entry) => entry.ownerTaskId === taskId);
+		}
 		if (released.length === 0) return result;
 		const restore = await this.rebindHolders(released, taskId, options.shouldRebind);
 		// Success does not mean the scene is cleaned: zero-commit squash, ignored deliverables and `strategy: "no-ff"` keeping history all leave directory and branch behind.
@@ -1503,17 +1520,18 @@ export class WorktreeCoordinator {
 			taskId,
 			DROP_VERB,
 			(record) => {
-				if (!options.force) {
+				const effectiveForce = options.force === true || isScratchWorktree(record);
+				if (!effectiveForce) {
 					const refusal = this.discardValidityRefusal(record);
 					if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 				}
-				const cleaned = removeWorktree(record, { ...options, teamName: this.paths.teamName });
+				const cleaned = removeWorktree(record, { ...options, force: effectiveForce, teamName: this.paths.teamName });
 				return cleaned.ok
 					? {
 							ok: true,
 							...msg(
-								`dropped the isolated checkout of ${taskId} (branch ${record.branch || "none"})`,
-								`已丢弃 ${taskId} 的隔离 checkout（分支 ${record.branch || "无"}）`,
+								`dropped the ${isScratchWorktree(record) ? "experimental scratch worktree" : "isolated checkout"} of ${taskId} (branch ${record.branch || "none"})`,
+								`已丢弃 ${taskId} 的${isScratchWorktree(record) ? "实验性 scratch 工作树" : "隔离 checkout"}（分支 ${record.branch || "无"}）`,
 							),
 						}
 					: {
@@ -1526,6 +1544,169 @@ export class WorktreeCoordinator {
 			},
 			options,
 		);
+	}
+
+	/**
+	 * Create a disposable experimental scratch worktree strictly inside the owning member's `members/<dir>/worktrees/` folder.
+	 * Enforces per-task and per-member caps and never blocks or alters the primary task worktree's residency.
+	 */
+	createScratchWorktree(input: {
+		owner: string;
+		ownerGeneration?: number;
+		ownerSessionFile?: string;
+		department?: string;
+		assigner?: string;
+		ownerTaskId: string;
+		tag?: string;
+		from?: string;
+		baseDir?: string;
+	}): { ok: true; record: WorktreeRecord; message: string } | { ok: false; message: string } {
+		const existing = this.worktreeList();
+		const memberScratches = existing.filter((entry) => isScratchWorktree(entry) && entry.owner === input.owner);
+		const taskScratches = memberScratches.filter((entry) => entry.ownerTaskId === input.ownerTaskId);
+		if (taskScratches.length >= MAX_SCRATCH_WORKTREES_PER_TASK) {
+			const ids = taskScratches.map((entry) => entry.taskId).join(", ");
+			return {
+				ok: false,
+				message: `Refused: task ${input.ownerTaskId} already has ${taskScratches.length} experimental scratch worktree(s) (${ids}), reaching the per-task limit of ${MAX_SCRATCH_WORKTREES_PER_TASK}. Drop an old one first with worktree({ action: "drop", taskId: "..." }).`,
+			};
+		}
+		if (memberScratches.length >= MAX_SCRATCH_WORKTREES_PER_MEMBER) {
+			const ids = memberScratches.map((entry) => entry.taskId).join(", ");
+			return {
+				ok: false,
+				message: `Refused: you already have ${memberScratches.length} experimental scratch worktree(s) (${ids}), reaching the per-member limit of ${MAX_SCRATCH_WORKTREES_PER_MEMBER}. Drop an old one first with worktree({ action: "drop", taskId: "..." }).`,
+			};
+		}
+		let tag = sanitizeScratchTag(input.tag);
+		if (input.tag !== undefined && input.tag.trim() && !tag) {
+			return {
+				ok: false,
+				message: `Refused: invalid tag ${JSON.stringify(input.tag)} (use letters, digits, ".", "_" or "-").`,
+			};
+		}
+		if (!tag) {
+			const usedIds = new Set(existing.map((entry) => entry.taskId));
+			for (let n = 1; n <= MAX_SCRATCH_WORKTREES_PER_MEMBER + 10; n += 1) {
+				const candidateTag = `exp${n}`;
+				if (!usedIds.has(scratchWorktreeId(input.ownerTaskId, candidateTag))) {
+					tag = candidateTag;
+					break;
+				}
+			}
+		}
+		const scratchId = scratchWorktreeId(input.ownerTaskId, tag || "exp1");
+		if (existing.some((entry) => entry.taskId === scratchId)) {
+			return {
+				ok: false,
+				message: `Refused: experimental scratch worktree ${scratchId} already exists. Drop it first or choose a different tag.`,
+			};
+		}
+		try {
+			const record = createWorktree({
+				root: this.cwd,
+				taskId: scratchId,
+				teamName: this.paths.teamName,
+				allowDirty: true,
+				owner: input.owner,
+				ownerGeneration: input.ownerGeneration,
+				ownerSessionFile: input.ownerSessionFile,
+				department: input.department,
+				assigner: input.assigner,
+				kind: "scratch",
+				ownerTaskId: input.ownerTaskId,
+				...(input.baseDir ? { baseDir: input.baseDir } : {}),
+				...(input.from?.trim() ? { startRef: input.from.trim() } : {}),
+			});
+			return {
+				ok: true,
+				record,
+				message: `Created experimental scratch worktree ${record.taskId} for task ${input.ownerTaskId}\npath: ${record.path}\nbranch: ${record.branch}\nbase: ${record.base} (${record.baseCommit?.slice(0, 12) ?? "HEAD"})\nUse this path directly for experiments and delete it with worktree({ action: "drop", taskId: "${record.taskId}" }) when done (it is also auto-reclaimed when the task settles or closes).`,
+			};
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
+	}
+
+	/** Drop a single experimental scratch worktree (never allows dropping task or department worktrees). */
+	dropScratchWorktree(
+		scratchId: string,
+		options: { owner?: string } = {},
+	): { ok: boolean; message: string } {
+		const record = this.worktreeOf(scratchId);
+		if (!record) {
+			return { ok: false, message: `Experimental scratch worktree not found: ${scratchId}` };
+		}
+		if (!isScratchWorktree(record)) {
+			return {
+				ok: false,
+				message: `Refused: ${scratchId} is a ${isDepartmentWorktree(record) ? "department" : "task"} worktree, not an experimental scratch worktree. Employees may only delete their own experimental scratch worktrees; task worktrees are owned by your superior.`,
+			};
+		}
+		if (options.owner && record.owner !== options.owner) {
+			return {
+				ok: false,
+				message: `Refused: experimental scratch worktree ${scratchId} belongs to another member, not you.`,
+			};
+		}
+		const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
+		let release: (() => void) | undefined;
+		try {
+			release = acquireWorktreeLock(lockPath, "exclusive");
+			const current = this.worktreeOf(scratchId);
+			if (!current) {
+				return { ok: true, message: `Experimental scratch worktree ${scratchId} was already removed.` };
+			}
+			const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
+			if (!cleaned.ok) {
+				return { ok: false, message: `Failed to drop experimental scratch worktree ${scratchId}: ${cleaned.reason ?? "unknown"}` };
+			}
+			if (removeHeldLockFile(lockPath, release)) release = undefined;
+			return {
+				ok: true,
+				message: `Dropped experimental scratch worktree ${scratchId} (branch ${current.branch || "none"}).`,
+			};
+		} catch (error) {
+			if (error instanceof ProjectBusyError) {
+				return { ok: false, message: `Experimental scratch worktree ${scratchId} is busy in another process; retry shortly.` };
+			}
+			return { ok: false, message: `Failed to drop experimental scratch worktree ${scratchId}: ${(error as Error).message}` };
+		} finally {
+			release?.();
+		}
+	}
+
+	/** Unconditionally reclaim matching experimental scratch worktrees (called on task settle/close, member fire, and prune). */
+	cleanupScratchWorktrees(predicate: (record: WorktreeRecord) => boolean): { removed: string[]; failed: string[] } {
+		const removed: string[] = [];
+		const failed: string[] = [];
+		let candidates: WorktreeRecord[] = [];
+		try {
+			candidates = this.worktreeList().filter((entry) => isScratchWorktree(entry) && predicate(entry));
+		} catch {
+			return { removed, failed };
+		}
+		for (const record of candidates) {
+			const lockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
+			let release: (() => void) | undefined;
+			try {
+				release = acquireWorktreeLock(lockPath, "exclusive");
+				const current = this.worktreeOf(record.taskId);
+				if (!current || !isScratchWorktree(current)) continue;
+				const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
+				if (cleaned.ok) {
+					removed.push(current.taskId);
+					if (removeHeldLockFile(lockPath, release)) release = undefined;
+				} else {
+					failed.push(`${current.taskId}: ${cleaned.reason ?? "cleanup failed"}`);
+				}
+			} catch (error) {
+				failed.push(`${record.taskId}: ${(error as Error).message}`);
+			} finally {
+				release?.();
+			}
+		}
+		return { removed, failed };
 	}
 
 	/** Drop every isolated directory in a batch (orphan directories and corrupt indexes included); directories occupied by another process are skipped and reported. */
@@ -1706,6 +1887,13 @@ export class WorktreeCoordinator {
 	} {
 		const dryRun = options.dryRun === true;
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
+		const openTaskLedger = readTaskLedger(this.paths);
+		const isActiveScratchParent = (ownerTaskId: string | undefined): boolean => {
+			if (!ownerTaskId) return false;
+			if (inFlightIds.has(ownerTaskId)) return true;
+			const row = openTaskLedger.get(ownerTaskId);
+			return Boolean(row && row.state !== "pending_review" && !row.reportedDone);
+		};
 		const listed = this.worktreeListDetailed();
 		// Deepest first: once subordinates are cleaned, an empty parent worktree can be safely reclaimed in the same round.
 		const records = deepestFirst(listed.records);
@@ -1718,7 +1906,16 @@ export class WorktreeCoordinator {
 
 		for (const record of records) {
 			if (options.filter && !options.filter(record)) continue;
-			if (inFlightIds.has(record.taskId)) {
+			if (isScratchWorktree(record)) {
+				if (isActiveScratchParent(record.ownerTaskId)) {
+					kept.push({
+						taskId: record.taskId,
+						reason: `experimental scratch worktree for active task ${record.ownerTaskId}`,
+						reasonZh: `在途任务 ${record.ownerTaskId} 的实验性 scratch 工作树`,
+					});
+					continue;
+				}
+			} else if (inFlightIds.has(record.taskId)) {
 				kept.push({ taskId: record.taskId, reason: "the task is still running", reasonZh: "任务仍在执行中" });
 				continue;
 			}
@@ -1728,6 +1925,40 @@ export class WorktreeCoordinator {
 				release = acquireWorktreeLock(lockPath, "exclusive");
 				const current = this.worktreeOf(record.taskId);
 				if (!current) continue;
+				if (isScratchWorktree(current)) {
+					const freshParentRow = current.ownerTaskId ? readTaskLedger(this.paths).get(current.ownerTaskId) : undefined;
+					if (
+						current.ownerTaskId &&
+						(this.executionClaimRefusal(current.ownerTaskId) ||
+							(freshParentRow && freshParentRow.state !== "pending_review" && !freshParentRow.reportedDone))
+					) {
+						inFlightIds.add(current.ownerTaskId);
+						kept.push({
+							taskId: current.taskId,
+							reason: `experimental scratch worktree for active task ${current.ownerTaskId}`,
+							reasonZh: `在途任务 ${current.ownerTaskId} 的实验性 scratch 工作树`,
+						});
+						continue;
+					}
+					if (dryRun) {
+						prunedIds.push(current.taskId);
+						prunedIdSet.add(current.taskId);
+						continue;
+					}
+					const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
+					if (cleaned.ok) {
+						prunedIds.push(current.taskId);
+						prunedIdSet.add(current.taskId);
+						if (removeHeldLockFile(lockPath, release)) {
+							prunedLocks.push(basename(lockPath));
+						}
+						release = undefined;
+					} else {
+						failed.push(`${current.taskId}: ${cleaned.reason ?? "cleanup failed"}`);
+						failedZh.push(`${current.taskId}：${cleaned.reasonZh ?? cleaned.reason ?? "清理失败"}`);
+					}
+					continue;
+				}
 				// The snapshot was read before taking the lock: another process may have re-registered this worktree between "snapshot" and "exclusive lock" as the
 				// required directory for rework/recovery (e.g. pending_review pushed back to active with its original reworkWorktree).
 				// The ledger must be re-read inside the exclusive lock, or the stale snapshot deletes a just-reused directory and `isolateFor` reports "the original task's worktree no longer exists".

@@ -63,12 +63,38 @@ export const WORKTREE_DELIVERED_FROZEN_BLOCK_REASON =
 	"This isolated task worktree is frozen while your delivery is in `pending_review` awaiting acceptance: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked so reviewers see an immutable tree. " +
 	"Read-only inspection remains allowed; wait for `finish_task` or `rework_task` (which automatically unfreezes the worktree).";
 
+export const WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON =
+	"Do not run mutating `git worktree` commands (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`) directly in bash: " +
+	"all worktrees must be created inside your own member folder and managed through the `worktree` tool (`worktree({ action: \"create\" | \"drop\" | \"list\" | \"show\" })`). " +
+	"Read-only `git worktree list` remains allowed.";
+
 const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=false\n";
 const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
 const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/](?:worktrees(?:[\\/]|$)|members[\\/][^\\/]+[\\/]worktrees(?:[\\/]|$)|departments[\\/][^\\/]+[\\/]worktree(?:[\\/]|$))/;
 const STEWARD_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/.*)?$/;
 const STEWARD_TASK_WORKTREE_ID_RE = /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:members\/[^/]+\/)?worktrees\/([^/]+)$/;
+const OWN_MEMBER_WORKTREE_RE = /^(.*\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/members\/[^/]+\/worktrees)\/[^/]+$/;
+
+/**
+ * Whether `abs` (canonicalized) falls inside a personal experimental scratch worktree (`members/<ownDir>/worktrees/scratch-*`)
+ * belonging to the same member whose active isolated worktree is `normCwd`.
+ */
+function isOwnScratchWorktreePath(abs: string, normCwd: string): boolean {
+	const match = OWN_MEMBER_WORKTREE_RE.exec(normCwd);
+	if (!match) return false;
+	const ownWorktreesDir = match[1]!;
+	if (!abs.startsWith(`${ownWorktreesDir}/`)) return false;
+	const rel = abs.slice(ownWorktreesDir.length + 1);
+	const firstSeg = rel.split("/")[0] ?? "";
+	if (!/^scratch-[^/]+$/i.test(firstSeg)) return false;
+	try {
+		// Only permit writes into a real tool-created linked git worktree (`scratch-*/.git` file), never an arbitrary directory.
+		return statSync(join(ownWorktreesDir, firstSeg, ".git")).isFile();
+	} catch {
+		return false;
+	}
+}
 const GIT_WORKTREE_GITDIR_RE = /^(.*?)\/\.git\/worktrees\/[^/]+(?:\/.*)?$/;
 const TOUCHES_SCRATCH_DIR = /(?:^|[\s"'=:])(?:\/tmp(?:\/|$|\s|["'])|\/var\/tmp(?:\/|$|\s|["'])|\$TMPDIR(?:\/|$|\s|["'])|\$\{TMPDIR\}(?:\/|$|\s|["']))/;
 
@@ -2293,9 +2319,8 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 	const trimmed = rawPath.trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	if (isSafeScratchDest(normalizedRaw)) return false;
+	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
 	const abs = (isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw)).replace(/\\/g, "/");
-	if (isSafeScratchDest(abs)) return false;
 	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
 	const cwdModules = `${normCwd}/node_modules`;
 	if (isolated && (abs === cwdModules || abs.startsWith(`${cwdModules}/`))) return true;
@@ -2328,6 +2353,7 @@ export function isWorktreeOutOfBoundsWritePath(
 		.replace(/\/+$/, "");
 	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
 	if (abs === normCwd || abs.startsWith(`${normCwd}/`)) return false;
+	if (isOwnScratchWorktreePath(abs, normCwd)) return false;
 	// `repoRoot` can be narrower than the git repository (a monorepo sub-package root), so the containment root is the union of
 	// the root inferred from the `.git` pointer and the project root: a path inside either of them leaves the worktree.
 	const rawRoots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined];
@@ -2403,6 +2429,87 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 	if (!abs.startsWith(`${baseRoot}/`)) return false;
 	const rel = abs.slice(baseRoot.length + 1);
 	return /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/.test(rel);
+}
+
+/**
+ * Check whether a shell command invokes a mutating `git worktree` subcommand (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`)
+ * against the current project repository (even in non-isolated single-writer sessions), so members always create and drop
+ * experimental scratch worktrees strictly inside their own member folder via the `worktree` tool.
+ */
+export function containsRawGitWorktreeMutateCommand(
+	command: string,
+	baseCwd: string,
+	repoRoot?: string,
+	depth = 0,
+): boolean {
+	if (!command || depth > 4) return false;
+	const projectRoots = [repoRoot ? canonicalExistingPath(repoRoot) : undefined, findNearestGitRoot(baseCwd)]
+		.filter((root): root is string => Boolean(root && root.trim()))
+		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""))
+		.filter((root, idx, all) => all.indexOf(root) === idx);
+	if (projectRoots.length === 0) return false;
+	const isInProjectRepo = (dir: string): boolean => {
+		if (dir === CWD_UNKNOWN) return true;
+		const abs = canonicalExistingPath(isAbsolute(dir) ? dir : resolve(baseCwd, dir))
+			.replace(/\\/g, "/")
+			.replace(/\/+$/, "");
+		return projectRoots.some((root) => abs === root || abs.startsWith(`${root}/`));
+	};
+	return inspectShellCommand(
+		command,
+		depth,
+		(cmd, rest, env, cwd) => {
+			if (cmd !== "git" && cmd !== "git.exe") return false;
+			let gitCwd = cwd ?? baseCwd;
+			const targetDirs: string[] = [];
+			const envWorkTree = env?.get("GIT_WORK_TREE");
+			if (envWorkTree) targetDirs.push(isAbsolute(envWorkTree) ? envWorkTree : resolve(gitCwd, envWorkTree));
+			const envGitDir = env?.get("GIT_DIR");
+			if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(gitCwd, envGitDir));
+			let subIdx = rest.length;
+			for (let i = 0; i < rest.length; i++) {
+				const arg = rest[i]!;
+				if (!arg) continue;
+				if (arg === "--") {
+					subIdx = i + 1;
+					break;
+				}
+				if (!arg.startsWith("-")) {
+					subIdx = i;
+					break;
+				}
+				if (arg === "-C" && i + 1 < rest.length) {
+					const nextDir = rest[i + 1]!;
+					gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+					i += 1;
+					continue;
+				}
+				if (arg.startsWith("-C") && arg.length > 2) {
+					const nextDir = arg.slice(2);
+					gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+					continue;
+				}
+				if ((arg === "--work-tree" || arg === "--git-dir") && i + 1 < rest.length) {
+					const nextDir = rest[i + 1]!;
+					targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+					i += 1;
+					continue;
+				}
+				if (arg.startsWith("--work-tree=") || arg.startsWith("--git-dir=")) {
+					const nextDir = arg.slice(arg.indexOf("=") + 1);
+					targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+					continue;
+				}
+				if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) i += 1;
+			}
+			targetDirs.push(gitCwd);
+			const sub = rest[subIdx];
+			const subArgs = rest.slice(subIdx + 1);
+			if (sub?.toLowerCase() !== "worktree" || isReadOnlyGitAction(sub, subArgs)) return false;
+			return targetDirs.some((dir) => isInProjectRepo(dir));
+		},
+		baseCwd,
+	);
 }
 
 /**
@@ -2484,6 +2591,9 @@ export function checkWorktreeToolCall(
 	}
 	if (options.isolated !== false && containsWorktreeNodeModulesSymlinkCommand(command)) {
 		return { block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON };
+	}
+	if (!isolated && containsRawGitWorktreeMutateCommand(command, cwd, options.repoRoot)) {
+		return { block: true, reason: WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON };
 	}
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;

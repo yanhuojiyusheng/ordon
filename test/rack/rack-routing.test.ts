@@ -2068,7 +2068,7 @@ it("rack-routing: real RackProcess IPC forwards `deliver` frames end-to-end into
 		await rack.send({ type: "hello" }, RACK_HANDSHAKE_MS);
 		await rack.send({ type: "deliver-probe", taskId }, RACK_HANDSHAKE_MS);
 
-		const delivDir = join(paths.members, "Aria-w1", "deliverables");
+		const delivDir = join(paths.members, "worker-Aria-w1", "deliverables");
 		const v1Path = join(delivDir, `${taskId}.v1.md`);
 		const fallbackPath = join(delivDir, `${taskId}.md`);
 		expect(await until(() => existsSync(v1Path), 5_000), "real IPC deliver frame must write <taskId>.v1.md").toBe(true);

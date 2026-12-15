@@ -425,15 +425,15 @@ it("session files: with a member `a-g2` present, generation 2 of `a` disambiguat
 	const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
 	const { dirname, join } = await import("node:path");
 	const { paths, team } = freshProject("session-ns");
-	const gen2Path = join(paths.members, "a-g2", "session.jsonl");
+	const gen2Path = join(paths.members, "worker-a-g2", "session.jsonl");
 	hireMembers(team, paths, [{ name: "a", codename: "a", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "a", role: "worker", department: "" }])[0];
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
-	expect(second!.sessionFile, `generation 2 of a uses members/a-g2/session.jsonl, got ${second!.sessionFile}`).toBe(gen2Path);
+	expect(second!.sessionFile, `generation 2 of a uses members/worker-a-g2/session.jsonl, got ${second!.sessionFile}`).toBe(gen2Path);
 	mkdirSync(dirname(gen2Path), { recursive: true });
 	writeFileSync(gen2Path, '{"type":"session","note":"a-gen2"}\n');
-	// Now hire a literal member `a-g2` whose default folder would collide with `members/a-g2/`: it must disambiguate instead of sharing `members/a-g2/session.jsonl`.
+	// Now hire a literal member `a-g2` whose default folder would collide with `members/worker-a-g2/`: it must disambiguate instead of sharing `members/worker-a-g2/session.jsonl`.
 	const literal = hireMembers(team, paths, [{ name: "a-g2", codename: "a-g2", role: "worker", department: "" }])[0];
 	expect(literal!.sessionFile, `a-g2 must not take over a's generation-2 file, got ${literal!.sessionFile}`).not.toBe(gen2Path);
 	saveTeam(paths, team);
@@ -448,27 +448,27 @@ it("session files: hiring `a-g2` first, generation 2 of `a` disambiguates instea
 	const { join } = await import("node:path");
 	const { paths, team } = freshProject("session-ns2");
 	const literalHired = hireMembers(team, paths, [{ name: "a-g2", codename: "a-g2", role: "worker", department: "" }])[0];
-	expect(literalHired!.sessionFile, `a-g2 gets members/a-g2/session.jsonl, got ${literalHired!.sessionFile}`).toBe(join(paths.members, "a-g2", "session.jsonl"));
+	expect(literalHired!.sessionFile, `a-g2 gets members/worker-a-g2/session.jsonl, got ${literalHired!.sessionFile}`).toBe(join(paths.members, "worker-a-g2", "session.jsonl"));
 	hireMembers(team, paths, [{ name: "a", codename: "a", role: "worker", department: "" }]);
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "a", role: "worker", department: "" }])[0];
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
 	expect(second!.sessionFile, `generation 2 of a must not take a-g2's file, got ${second!.sessionFile}`).not.toBe(literalHired!.sessionFile);
-	expect(second!.sessionFile.endsWith(join("a--g2", "session.jsonl")), `generation 2 of a should disambiguate to a--g2, got ${second!.sessionFile}`).toBeTruthy();
+	expect(second!.sessionFile.endsWith(join("worker-a--g2", "session.jsonl")), `generation 2 of a should disambiguate to worker-a--g2, got ${second!.sessionFile}`).toBeTruthy();
 	expect(!existsSync(second!.sessionFile), "the new path must not be mistaken for an existing file").toBeTruthy();
 });
 
-it("session files: generation 2 of a standalone member gets its own suffixed folder members/<codename>-<name>-g2/session.jsonl", async () => {
+it("session files: generation 2 of a standalone member gets its own suffixed folder members/<role>-<codename>-<name>-g2/session.jsonl", async () => {
 	const { join } = await import("node:path");
 	const { paths, team } = freshProject("session-ns3");
 	const first = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
-	expect(first!.sessionFile).toBe(join(paths.members, "甲-a", "session.jsonl"));
+	expect(first!.sessionFile).toBe(join(paths.members, "worker-甲-a", "session.jsonl"));
 	fireMembers(team, paths, ["a"]);
 	const second = hireMembers(team, paths, [{ name: "a", codename: "甲", role: "worker", department: "" }])[0];
 	saveTeam(paths, team);
 	const disk = loadTeam(paths);
 	expect(disk.members.a!.sessionFile, "the path must not drift after persisting and reading back").toBe(second!.sessionFile);
-	expect(disk.members.a!.sessionFile, `generation 2 should use members/甲-a-g2/session.jsonl, got ${disk.members.a!.sessionFile}`).toBe(join(paths.members, "甲-a-g2", "session.jsonl"));
+	expect(disk.members.a!.sessionFile, `generation 2 should use members/worker-甲-a-g2/session.jsonl, got ${disk.members.a!.sessionFile}`).toBe(join(paths.members, "worker-甲-a-g2", "session.jsonl"));
 });
 
 // ---- ledger lookup under the per-member directory layout ----
@@ -484,7 +484,7 @@ it("session files: under the per-member directory layout members can still locat
 	saveTeam(paths, team);
 	const memberFile = loadTeam(paths).members.a!.sessionFile;
 	expect(second!.generation, `the rehire generation should be 2, got ${second!.generation}`).toBe(2);
-	expect(memberFile, `generation 2 of a should live at members/甲-a-g2/session.jsonl, got ${memberFile}`).toBe(join(paths.members, "甲-a-g2", "session.jsonl"));
+	expect(memberFile, `generation 2 of a should live at members/worker-甲-a-g2/session.jsonl, got ${memberFile}`).toBe(join(paths.members, "worker-甲-a-g2", "session.jsonl"));
 	// 1) Without stewardRoot from the foreground, the fallback must derive the real .pi/steward/teams/<team> from the layout shape.
 	const derived = resolveStewardRoot({ sessionFile: memberFile, cwd: dir });
 	expect(derived, `the per-member fallback should derive ${paths.root}, got ${derived}`).toBe(paths.root);
@@ -720,7 +720,7 @@ it("session files: an out-of-root recorded path falls back to canonical with a v
 	hireMembers(team, paths, [{ name: "w1", codename: "阿岩", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 	const persisted = JSON.parse(readFileSync(paths.team, "utf8")) as Team;
-	const canonical = join(paths.members, "阿岩-w1", "session.jsonl");
+	const canonical = join(paths.members, "worker-阿岩-w1", "session.jsonl");
 	for (const escaped of ["/tmp/evil-session.jsonl", "members/../../evil-session.jsonl"]) {
 		persisted.members.w1!.sessionFile = escaped;
 		writeFileSync(paths.team, JSON.stringify(persisted));

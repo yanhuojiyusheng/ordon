@@ -19,13 +19,14 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 	const { authorize } = __load1;
 	const { createMemberWorktreeTool } = __load2;
 
-	// 1) Tool list and parameter-schema guard: only a manager has worktree, supporting init/merge/sync/list/show/drop/prune.
+	// 1) Tool list and parameter-schema guard: managers get full department worktree controls, workers get constrained self-service scratch controls, and read-only roles never get worktree.
 	expect(toolsForRole("manager").includes("worktree"), "a manager should own the worktree tool").toBeTruthy();
-	for (const role of ["worker", "reviewer"] as const) {
+	expect(toolsForRole("worker").includes("worktree"), "a worker should own the constrained self-service worktree tool").toBeTruthy();
+	for (const role of ["reviewer", "explorer"] as const) {
 		expect(!ROLE_TOOLS[role].includes("worktree"), `${role} should not own the worktree tool`).toBeTruthy();
 	}
 	const emitted: RackEvent[] = [];
-	const tool = createMemberWorktreeTool(1, (ev) => {
+	const tool = createMemberWorktreeTool(1, "manager", (ev) => {
 		emitted.push(ev);
 		return true;
 	});

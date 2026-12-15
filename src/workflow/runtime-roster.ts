@@ -2293,6 +2293,8 @@ export class RosterController {
 				this.host.tracker.drop(member.name);
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
+			// Reclaim any experimental scratch worktrees left behind by members leaving the active roster.
+			this.host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
 			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
 			this.host.emitViz({
 				kind: "roster_event",
@@ -2618,6 +2620,8 @@ export class RosterController {
 				this.host.tracker.drop(member.name);
 			}
 			const firedNames = new Set(fired.map((m) => m.name));
+			// Reclaim any experimental scratch worktrees left behind by members leaving the active roster.
+			this.host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
 			this.host.emitViz({
 				kind: "roster_event",
 				action: "fired",

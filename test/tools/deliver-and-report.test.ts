@@ -278,7 +278,7 @@ it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches
 		expect(v2Receipt).toContain("Summary: Handled trailing backslash escape");
 		expect(v2Receipt).toContain("Verification: pnpm check (all passed)");
 		expect(v2Receipt).toContain("Rework response: Added backslash escape guard");
-		expect(v2Receipt).toContain(`Deliverable v2: .pi/steward/teams/default/members/Lin-w1/deliverables/${created.taskId}.v2.md (read for full details)`);
+		expect(v2Receipt).toContain(`Deliverable v2: .pi/steward/teams/default/members/worker-Lin-w1/deliverables/${created.taskId}.v2.md (read for full details)`);
 
 		// finish_task preserves .v2.md untouched and archives deliverable metadata to task-history.jsonl
 		const finished = await rt.finishTask("boss", created.taskId, { outcome: "done", summary: "Accepted" });
@@ -486,7 +486,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		]);
 		expect(hist?.plan?.steps.map((step) => step.title), "a cleared round-one step must never be archived").not.toContain("Inspect module");
 		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
-		expect(fact?.report).toBe(`.pi/steward/teams/default/members/Lin-w1/deliverables/${t1.taskId}.v2.md`);
+		expect(fact?.report).toBe(`.pi/steward/teams/default/members/worker-Lin-w1/deliverables/${t1.taskId}.v2.md`);
 
 		// Write-failure resilience: when the deliverable write itself fails, the ledger records no dangling deliverablePath
 		const t2 = await rt.createTask("w2", "Test write failure fallback");

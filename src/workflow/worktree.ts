@@ -95,8 +95,10 @@ export interface WorktreeRecord {
 	department?: string;
 	/** Assigner (`boss` or a member name). */
 	assigner?: string;
-	/** Worktree type: `"department"` for a department main-branch worktree, `"task"` (or missing) for a task isolation worktree. */
-	kind?: "task" | "department";
+	/** Worktree type: `"department"` for a department main-branch worktree, `"scratch"` for a member's disposable experimental worktree, `"task"` (or missing) for a task isolation worktree. */
+	kind?: "task" | "department" | "scratch";
+	/** Parent task id that a `"scratch"` experimental worktree was created for (used for cap enforcement and automatic cleanup without blocking parent merges). */
+	ownerTaskId?: string;
 	/** Nested integration target directory (e.g. a parent department worktree path); missing means merge into the root repository `root` directly. */
 	parentPath?: string;
 	/** Nested parent worktree identifier (e.g. `dept-*` id of a parent department main branch). */
@@ -456,22 +458,64 @@ export function isDepartmentWorktree(record: Pick<WorktreeRecord, "kind">): bool
 	return record.kind === "department";
 }
 
+/** Whether a worktree record is a member's disposable experimental scratch worktree. */
+export function isScratchWorktree(record: Pick<WorktreeRecord, "kind">): boolean {
+	return record.kind === "scratch";
+}
+
+/** Whether a worktree identifier uses the experimental scratch prefix (`scratch-*`). */
+export function looksLikeScratchId(taskId: string): boolean {
+	return /^scratch-/i.test(taskId.trim());
+}
+
+/** Sanitize an experimental scratch tag into a short lowercase git-safe label (`[a-z0-9._-]`, max 24 chars). */
+export function sanitizeScratchTag(tag: string | undefined): string {
+	if (typeof tag !== "string") return "";
+	const cleaned = tag
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9._-]+/g, "-")
+		.replace(/-{2,}/g, "-")
+		.replace(/^[.-]+|[.-]+$/g, "");
+	if (!cleaned || cleaned === "." || cleaned === "..") return "";
+	return cleaned.length > 24 ? cleaned.slice(0, 24).replace(/[.-]+$/g, "") : cleaned;
+}
+
+/** Deterministic experimental scratch worktree identifier under a member's own `worktrees/` folder (`scratch-<taskId>-<tag>`). */
+export function scratchWorktreeId(ownerTaskId: string, tag: string): string {
+	const safeTag = sanitizeScratchTag(tag);
+	if (!safeTag) {
+		throw new WorktreeError(
+			`invalid experimental worktree tag ${JSON.stringify(tag)} (use letters, digits, ".", "_" or "-")`,
+			`无效的实验工作树标签 ${JSON.stringify(tag)}（仅支持字母、数字、.、_、-）`,
+		);
+	}
+	const taskPart = slug(ownerTaskId).slice(0, 48).replace(/[.-]+$/g, "") || "task";
+	return `scratch-${taskPart}-${safeTag}`;
+}
+
 /**
  * Isolated worktree directory path:
  * - Department main branch (`kind: "department"` or `dept-*` id): `<state>/departments/<deptId>/worktree`
- * - Member task (`owner` specified): `<state>/members/<memberDir>/worktrees/<taskId>`
- * - Unassigned fallback (standalone/low-level callers): `<state>/worktrees/<taskId>`
+ * - Member task or experimental scratch (`owner` specified): `<state>/members/<memberDir>/worktrees/<taskId>`
+ * - Unassigned fallback (standalone/low-level callers, never allowed for `scratch`): `<state>/worktrees/<taskId>`
  */
 export function worktreePath(
 	root: string,
 	taskId: string,
 	teamName: string = DEFAULT_TEAM,
-	options: { kind?: "task" | "department"; owner?: string; ownerGeneration?: number; ownerSessionFile?: string } = {},
+	options: { kind?: "task" | "department" | "scratch"; owner?: string; ownerGeneration?: number; ownerSessionFile?: string } = {},
 ): string {
 	const state = stewardRoot(root, teamName);
 	const taskSlug = slug(taskId);
 	if (options.kind === "department" || looksLikeDepartmentId(taskId)) {
 		return join(state, "departments", taskSlug, "worktree");
+	}
+	if (options.kind === "scratch" && !options.owner) {
+		throw new WorktreeError(
+			"experimental scratch worktrees require an owning member so they stay inside that member's folder",
+			"实验性 scratch 工作树必须指定所属成员，以确保建在成员自己的目录下",
+		);
 	}
 	if (options.owner) {
 		const dir = memberDir(
@@ -940,7 +984,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 		for (const file of readdirSync(index)) {
 			try {
 				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
-				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, parentPath, parentTaskId } = stored;
+				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
 				const storedPath = typeof stored.path === "string" && stored.path.trim() ? canonicalDir(stored.path) : undefined;
@@ -981,7 +1025,8 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 					...(typeof ownerGeneration === "number" ? { ownerGeneration } : {}),
 					...(typeof department === "string" ? { department } : {}),
 					...(typeof assigner === "string" ? { assigner } : {}),
-					...(kind === "task" || kind === "department" ? { kind } : {}),
+					...(kind === "task" || kind === "department" || kind === "scratch" ? { kind } : {}),
+					...(typeof ownerTaskId === "string" && ownerTaskId ? { ownerTaskId } : {}),
 					...(typeof parentPath === "string" && parentPath ? { parentPath: canonicalDir(parentPath) } : {}),
 					...(typeof parentTaskId === "string" && parentTaskId ? { parentTaskId } : {}),
 				});
@@ -1017,7 +1062,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 			branch: actualBranch,
 			base: "",
 			createdAt: 0,
-			...(isDepartment ? { kind: "department" as const } : {}),
+			...(isDepartment ? { kind: "department" as const } : looksLikeScratchId(taskId) ? { kind: "scratch" as const } : {}),
 		});
 	}
 	// Fallback scan: catch orphan directories not registered in git worktree or left behind by a corrupt index, so /steward clear never hangs forever unhandleable.
@@ -1033,7 +1078,7 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 			branch,
 			base: "",
 			createdAt: 0,
-			...(isDepartment ? { kind: "department" as const } : {}),
+			...(isDepartment ? { kind: "department" as const } : looksLikeScratchId(taskId) ? { kind: "scratch" as const } : {}),
 		});
 	};
 	for (const state of states) {
@@ -1768,8 +1813,12 @@ export function createWorktree(input: {
 	ownerSessionFile?: string;
 	department?: string;
 	assigner?: string;
-	/** Worktree type (`"department"` for a department main-branch worktree, `"task"` by default). */
-	kind?: "task" | "department";
+	/** Worktree type (`"department"` for a department main-branch worktree, `"scratch"` for a member's experimental worktree, `"task"` by default). */
+	kind?: "task" | "department" | "scratch";
+	/** Parent task id for `"scratch"` experimental worktrees (for cap enforcement and auto-cleanup). */
+	ownerTaskId?: string;
+	/** Optional starting git ref/commit (for `"scratch"` worktrees; defaults to the baseline directory's HEAD). */
+	startRef?: string;
 	/** Optional baseline worktree directory (e.g. a parent department worktree): cut from that directory's current branch and HEAD and recorded as `parentPath`. */
 	baseDir?: string;
 	/** Optional parent worktree identifier (e.g. a parent department main branch `dept-*`). */
@@ -1830,7 +1879,21 @@ export function createWorktree(input: {
 	if (existsSync(path) || existsSync(recordFile(path))) {
 		throw new WorktreeError(`worktree already awaiting review: ${path}`, `已有待验收 worktree：${path}`);
 	}
-	const start = baseProbe.commit;
+	let start = baseProbe.commit;
+	const explicitRef = input.startRef?.trim();
+	if (explicitRef) {
+		if (explicitRef.startsWith("-")) {
+			throw new WorktreeError(`invalid starting git ref: ${explicitRef}`, `无效的起始 git 引用：${explicitRef}`);
+		}
+		const resolvedStart = git(repo, ["rev-parse", "--verify", "--end-of-options", `${explicitRef}^{commit}`]);
+		if (!resolvedStart.ok || !resolvedStart.stdout.trim()) {
+			throw new WorktreeError(
+				`starting git ref not found: ${explicitRef}${resolvedStart.stderr ? ` (${resolvedStart.stderr})` : ""}`,
+				`找不到起始 git 引用：${explicitRef}${resolvedStart.stderr ? `（${resolvedStart.stderr}）` : ""}`,
+			);
+		}
+		start = resolvedStart.stdout.trim();
+	}
 	try {
 		mkdirSync(dirname(path), { recursive: true });
 	} catch (error) {
@@ -1883,8 +1946,9 @@ export function createWorktree(input: {
 		...(input.department !== undefined ? { department: input.department } : {}),
 		...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
 		...(input.kind !== undefined ? { kind: input.kind } : {}),
-		...(isNestedBase ? { parentPath: baseTarget } : {}),
-		...(input.parentTaskId !== undefined ? { parentTaskId: input.parentTaskId } : {}),
+		...(input.ownerTaskId !== undefined ? { ownerTaskId: input.ownerTaskId } : {}),
+		...(isNestedBase && input.kind !== "scratch" ? { parentPath: baseTarget } : {}),
+		...(input.parentTaskId !== undefined && input.kind !== "scratch" ? { parentTaskId: input.parentTaskId } : {}),
 	};
 	let saved: WorktreeRecord;
 	try {
@@ -2117,6 +2181,13 @@ export function mergeWorktree(
 	/** Whether deliverable detection itself succeeded; false means "deliverables unknown", never "no deliverables". */
 	ignoredOk?: boolean;
 } {
+	if (isScratchWorktree(record)) {
+		return {
+			ok: false,
+			reason: `refusing to merge experimental scratch worktree ${record.taskId}: scratch worktrees are disposable experiments and cannot be merged directly. Cherry-pick or apply desired changes into the task worktree, or drop the scratch worktree.`,
+			reasonZh: `拒绝直接合并实验性 scratch 工作树 ${record.taskId}：实验工作树仅用于临时尝试，不能直接合入主干或部门分支；请将有效改动 cherry-pick / 迁移到任务工作树，或直接 drop 清理该实验工作树。`,
+		};
+	}
 	if (!record.base) {
 		return {
 			ok: false,
