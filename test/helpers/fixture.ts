@@ -99,7 +99,13 @@ export function freshProject(tag: string): { dir: string; paths: StewardPaths; t
 	return { dir, paths, team: loadTeam(paths) };
 }
 
-afterEach(async () => {
+/**
+ * Finish the registered resources: stop every runtime, reap children, then delete temp dirs unless `keepTempDirs`.
+ * Extracted from `afterEach` so the reclamation path itself can be unit-tested. `keepTempDirs` (driven by
+ * `PI_UNIT_KEEP_TMP=1`) only preserves the directories on disk: registries are still cleared and teardown failures
+ * (including runtime stop errors) are still reported, so a failing run cannot silently pass or leak stale entries.
+ */
+export async function cleanupTracked(options: { keepTempDirs?: boolean } = {}): Promise<void> {
 	const failures: string[] = [];
 	for (const runtime of runtimes) {
 		try {
@@ -111,14 +117,19 @@ afterEach(async () => {
 	}
 	runtimes.clear();
 	reapTrackedChildren();
-	if (process.env.PI_UNIT_KEEP_TMP === "1") return;
-	for (const dir of tempDirs) {
-		try {
-			rmSync(dir, { recursive: true, force: true });
-		} catch (error) {
-			failures.push(`temp dir cleanup failed ${dir}: ${error instanceof Error ? error.message : String(error)}`);
+	if (!options.keepTempDirs) {
+		for (const dir of tempDirs) {
+			try {
+				rmSync(dir, { recursive: true, force: true });
+			} catch (error) {
+				failures.push(`temp dir cleanup failed ${dir}: ${error instanceof Error ? error.message : String(error)}`);
+			}
 		}
 	}
 	tempDirs.clear();
 	if (failures.length > 0) throw new Error(failures.join("；"));
+}
+
+afterEach(async () => {
+	await cleanupTracked({ keepTempDirs: process.env.PI_UNIT_KEEP_TMP === "1" });
 });

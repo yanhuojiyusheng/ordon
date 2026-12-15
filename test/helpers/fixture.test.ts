@@ -5,12 +5,12 @@
  * the test process cwd and the ownership marker would be stamped there instead of in the caller's temp dir.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { childEnumMode, descendantPids, isProcessAlive, killDescendantTree } from "./process-tree.ts";
-import { reapTrackedChildren, trackChild, trackTempDir } from "./fixture.ts";
+import { cleanupTracked, reapTrackedChildren, trackChild, trackRuntime, trackTempDir } from "./fixture.ts";
 
 it("trackTempDir: rejects a non-absolute path instead of registering it", () => {
 	expect(() => trackTempDir("steward-relative-prefix-"), "a relative path must fail loudly").toThrow(/requires an absolute path/);
@@ -19,6 +19,30 @@ it("trackTempDir: rejects a non-absolute path instead of registering it", () => 
 it("trackTempDir: accepts an absolute temp dir and reclaims it after the test", () => {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-fixture-check-")));
 	expect(dir.length > 0 && dir.startsWith(tmpdir())).toBe(true);
+});
+
+it("cleanupTracked: keepTempDirs still reports runtime teardown failures and clears the registries", async () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-fixture-keep-tmp-")));
+	let stops = 0;
+	trackRuntime({
+		stop: () => {
+			stops++;
+		},
+		stopAndWait: async () => {
+			throw new Error("boom");
+		},
+	});
+	try {
+		await expect(cleanupTracked({ keepTempDirs: true })).rejects.toThrow("runtime teardown failed: boom");
+		expect(stops, "the runtime must still be stopped even when temp dirs are kept").toBe(1);
+		expect(existsSync(dir), "the temp dir must remain on disk when keepTempDirs is set").toBe(true);
+
+		// Registries must be cleared: a later teardown neither re-reports the old runtime failure nor deletes the preserved dir.
+		await expect(cleanupTracked({ keepTempDirs: false })).resolves.toBeUndefined();
+		expect(existsSync(dir), "a cleared registry must not reclaim the previously preserved dir").toBe(true);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 /** Bounded polling for a spawned tree to settle (fixture handshake, not a performance assertion). */
