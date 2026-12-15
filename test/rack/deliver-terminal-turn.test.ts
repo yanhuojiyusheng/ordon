@@ -85,7 +85,7 @@ async function runDeliverScenario(
 			response.end(makeToolCallSse(firstTurnToolCalls));
 			return;
 		}
-		// Any subsequent turn (e.g. a real follow-up talk/rework wake) answers in plain text.
+		// Any subsequent turn (e.g. a real follow-up message wake) answers in plain text.
 		response.end(makeTextSse(`follow-up reply #${requests.length}`));
 	});
 
@@ -147,7 +147,7 @@ async function runDeliverScenario(
 			`deliver must terminate the turn immediately without a wasted stop-tail LLM request (saw ${requests.length})`,
 		).toBe(1);
 
-		// Waking the member later with a rework/talk message must find a valid paired tool_result in the session transcript.
+		// Waking the member later with a follow-up message must find a valid paired tool_result in the session transcript.
 		await pool.insert("w1", "[from boss]\nFollow-up question after deliver", undefined, "followUp");
 		const deadline = Date.now() + 15_000;
 		while (requests.length < 2 && Date.now() < deadline) {

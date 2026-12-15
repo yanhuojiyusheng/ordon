@@ -723,6 +723,19 @@ it("prompts & tools: audits go to reviewers and explorers stay capped at one per
 	}
 });
 
+it("prompts & docs: deliver freeze wording names rework_task/finish_task (never talk), and DESIGN lists profile/settings subcommands", () => {
+	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
+	expect(memberTemplate).not.toMatch(/until `rework_task` or `talk`/);
+	expect(memberTemplate).toMatch(/freezes your worktree read-only[^.]*`rework_task`\/`finish_task`/);
+	expect(memberTemplate).toMatch(/\(not `talk`\)/);
+
+	const design = readFileSync(join(process.cwd(), "docs/DESIGN.md"), "utf8");
+	const subcommands = design.split("\n").find((line) => line.includes("Subcommands:")) ?? "";
+	expect(subcommands, "DESIGN.md must document the /steward subcommands line").toContain("Subcommands:");
+	expect(subcommands, "DESIGN.md subcommands must list profile").toContain("`profile`");
+	expect(subcommands, "DESIGN.md subcommands must list settings").toContain("`settings`");
+});
+
 it("prompts & tools: plan guides the model to update alongside the next tool at phase switches, and tool descriptions contain no host-internal jargon", () => {
 	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
 	const managerTemplate = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
