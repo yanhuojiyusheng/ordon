@@ -65,6 +65,29 @@ describe("vitest.config adaptive fork budget", () => {
 		expect(isIsolatedWorktreeCheckout(windows), "backslash paths must be recognized too").toBe(true);
 		expect(budget(windows, "5"), "an explicit PI_UNIT_WORKERS always wins").toBe(5);
 	});
+
+	it("never rounds the isolated low-budget quarter up above the standalone budget", () => {
+		const path = "/repo/.pi/steward/teams/default/members/worker-a/worktrees/t-low-budget";
+		// Low-RAM/low-core hosts: standaloneBudget 1, 2, 3, 4. The old `|| 2` fallback turned floor(1/4)=0
+		// into 2 workers (exceeding standalone=1) and gave standalone 2–3 no reduction at all.
+		for (const [lowCpus, lowMemBytes] of [
+			[1, 512 * 1024 * 1024],
+			[2, 2 * 768 * 1024 * 1024],
+			[4, 4 * 768 * 1024 * 1024],
+			[6, 6 * 768 * 1024 * 1024],
+		] as const) {
+			const low = (checkoutRoot: string) =>
+				resolveAdaptiveMaxWorkers({ checkoutRoot, envWorkers: "", cpus: lowCpus, memBytes: lowMemBytes });
+			const standaloneLow = low("/repo");
+			const isolatedLow = low(path);
+			expect(isolatedLow, `isolated (${isolatedLow}) must stay within standalone (${standaloneLow})`).toBeLessThanOrEqual(
+				standaloneLow,
+			);
+			expect(isolatedLow, "isolated worktrees keep a quarter budget floored at 1").toBe(
+				Math.max(1, Math.min(4, Math.floor(standaloneLow / 4))),
+			);
+		}
+	});
 });
 
 // The doc contract used to promise the wrong rule: "past 30% of its current size ... once the team has 10+ members"

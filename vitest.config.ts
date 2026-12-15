@@ -31,7 +31,10 @@ export function resolveAdaptiveMaxWorkers(
 	const standaloneBudget = Math.max(1, Math.min(12, Math.max(2, Math.floor(cpus * 0.75)), memWorkers));
 	const inIsolatedWorktree = isIsolatedWorktreeCheckout(options.checkoutRoot ?? root);
 	if (inIsolatedWorktree) {
-		return Math.max(1, Math.min(4, Math.floor(standaloneBudget / 4) || 2));
+		// Quarter the standalone budget and floor at 1. Never fall back to 2 when the quarter floors to 0:
+		// on a low-budget host (standaloneBudget 1–3) that made an isolated run take 2 workers and even
+		// exceed standalone (2 > 1), so parallel worktrees oversubscribed instead of scaling down.
+		return Math.max(1, Math.min(4, Math.floor(standaloneBudget / 4)));
 	}
 	return standaloneBudget;
 }
