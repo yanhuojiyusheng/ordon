@@ -104,7 +104,7 @@ export function acquireProjectLock(path: string, mode: "shared" | "exclusive", t
 
 const STATE_LOCK_FILE = "state.sqlite";
 /** Fixed always-present worktree lock registry file (never deleted), serializing the opening and reclamation of every `worktree-*.sqlite` and eliminating the POSIX unlink double-inode race. */
-const WORKTREE_LOCK_REGISTRY_FILE = "worktree-locks.sqlite";
+export const WORKTREE_LOCK_REGISTRY_FILE = "worktree-locks.sqlite";
 /** Default short wait (ms) for `withStateLock` / `withPathLock`: absorbs transient cross-process collisions while keeping long-held-lock negative tests failing fast. */
 const STATE_LOCK_TIMEOUT_MS = 500;
 const WORKTREE_REGISTRY_TIMEOUT_MS = 1_000;

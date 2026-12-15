@@ -15,7 +15,7 @@ import {
 	teamExists,
 	teamStateDirs,
 } from "../project/paths.js";
-import { acquireProjectLock, ProjectBusyError, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
+import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withStateLock, withWorktreeLockRegistry } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { clipText } from "./report.js";
 import { shellJoin } from "./readonly.js";
@@ -803,7 +803,7 @@ function candidateStateDirs(dir: string, teamName: string): string[] {
 
 /**
  * Safely clean historical `worktree-*.sqlite` files with no matching worktree/index/in-flight task and no lock;
- * `state.sqlite`, `task-history.sqlite` and `session-*.sqlite` are never touched.
+ * `state.sqlite`, `task-history.sqlite`, `session-*.sqlite` and the resident `worktree-locks.sqlite` registry are never touched.
  */
 export function pruneStaleWorktreeLocks(
 	dir: string,
@@ -854,6 +854,9 @@ export function pruneStaleWorktreeLocks(
 		if (seenLockDirs.has(locksDir) || !existsSync(locksDir)) continue;
 		seenLockDirs.add(locksDir);
 		for (const entry of readdirSync(locksDir).sort((a, b) => a.localeCompare(b))) {
+			// The resident registry is not a per-task lock: feeding it into acquireWorktreeLock would contend with itself
+			// through the same registry file and waste the registry timeout on every prune.
+			if (entry === WORKTREE_LOCK_REGISTRY_FILE) continue;
 			const match = /^worktree-(?:git-)?(.+)\.sqlite$/.exec(entry);
 			if (!match?.[1]) continue;
 			const lockSlug = match[1];
