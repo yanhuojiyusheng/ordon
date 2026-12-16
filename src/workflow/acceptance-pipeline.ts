@@ -1,0 +1,718 @@
+import { existsSync } from "node:fs";
+import { relative, resolve } from "node:path";
+import { appendCrashLog } from "../project/crash-log.js";
+import { authorize, locate } from "../team/authz.js";
+import { actingSuperiorOfDepartment, departmentBy } from "../team/department.js";
+import type { Member } from "../team/types.js";
+import {
+	evaluateReviewExemption,
+	formatAcceptanceCard,
+	resolveEffectiveReviewMode,
+	type TaskAcceptanceSpec,
+	type TaskAcceptanceState,
+} from "./acceptance.js";
+import {
+	AcceptanceRunner,
+	captureWorktreeFingerprint,
+	computeWorktreeContentFingerprint,
+	computeWorktreeDrift,
+} from "./acceptance-runner.js";
+import { extractBgCheckSummary } from "./bg-tasks.js";
+import type { NotificationGuard } from "./followup-batch.js";
+import { extractModulesFromPaths, profileKey, readMemberProfiles } from "./member-profile.js";
+import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
+import type { AssignedTaskRecord, RuntimeHost } from "./runtime-types.js";
+import { bumpTaskStateRevision } from "./task-store.js";
+import { isTrustworthyVerificationCommand, type VerificationSource } from "./verification.js";
+import { readTaskVerification, recordTaskVerification } from "./verification-store.js";
+import { isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
+
+export interface AcceptancePipelineHooks {
+	readonly acceptanceRunner: AcceptanceRunner;
+	readonly dispatchingAcceptanceReviews: Set<string>;
+	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;
+	hasQueuedTasksForMember(name: string): boolean;
+	createReviewTask(
+		reviewerName: string,
+		owner: string,
+		subjectTaskId: string,
+		context?: string,
+	): Promise<{ taskId: string }>;
+	announceToBoss(text: string, urgent: boolean, meta?: ReceiptMeta): boolean;
+	deliverReceipt(route: string, text: string, meta?: ReceiptMeta): ReceiptDelivery;
+	onChange(): void;
+}
+
+export interface StartAcceptancePipelineOptions {
+	taskId: string;
+	version: number;
+	routeTarget: string;
+	target: string;
+	targetLabel: string;
+	department?: string;
+	hasWorktree: boolean;
+	worktreePath?: string;
+	worktreeBranch?: string;
+	diffStat?: { files: number; added: number; deleted: number; binary?: number };
+	touchedFiles?: string[];
+	deliverableRelPath?: string;
+	spec?: TaskAcceptanceSpec;
+}
+
+function resolveAcceptanceTargetDir(
+	host: RuntimeHost,
+	hooks: Pick<AcceptancePipelineHooks, "resolveWorktreeDepartment">,
+	taskId: string,
+): { targetDir: string; baseBranch?: string } {
+	const wt = host.worktreeOf(taskId);
+	if (wt && !isDepartmentWorktree(wt)) {
+		const deptName = hooks.resolveWorktreeDepartment(wt);
+		const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
+		if (deptWt && existsSync(deptWt.path)) {
+			return { targetDir: deptWt.path, ...(wt.base ? { baseBranch: wt.base } : {}) };
+		}
+		return { targetDir: host.cwd, ...(wt.base ? { baseBranch: wt.base } : {}) };
+	}
+	return { targetDir: host.cwd };
+}
+
+function resolveAcceptanceRouteOwner(host: RuntimeHost, rec: AssignedTaskRecord): string {
+	if (!rec.assigner || rec.assigner === "boss" || rec.assigner === "user") return "boss";
+	if (rec.assignerDepartment) {
+		const deptRec = departmentBy(host.team, rec.assignerDepartment);
+		if (deptRec) {
+			if (deptRec.manager && host.team.members[deptRec.manager] && !host.stoppingMembers.has(deptRec.manager)) {
+				return deptRec.manager;
+			}
+			return actingSuperiorOfDepartment(host.team, rec.assignerDepartment) || "boss";
+		}
+	}
+	const mgr = host.team.members[rec.assigner];
+	if (mgr && !host.stoppingMembers.has(mgr.name)) return mgr.name;
+	return "boss";
+}
+
+export function hasActiveAcceptanceForOwnerForHost(
+	host: RuntimeHost,
+	hooks: Pick<AcceptancePipelineHooks, "acceptanceRunner">,
+	owner: string,
+): boolean {
+	if (hooks.acceptanceRunner.hasRunningForOwner(owner)) return true;
+	for (const rec of host.assignedTasks.values()) {
+		const st = rec.acceptanceState;
+		if (!st || rec.state !== "pending_review") continue;
+		if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
+		if (st.stage !== "verifying" && st.stage !== "waiting_reviewer" && st.stage !== "reviewing") continue;
+		const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
+		if (owned) return true;
+	}
+	return false;
+}
+
+export function startAcceptancePipelineForHost(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+	options: StartAcceptancePipelineOptions,
+): void {
+	const { targetDir, baseBranch } = resolveAcceptanceTargetDir(host, hooks, options.taskId);
+	const fp = captureWorktreeFingerprint(options.worktreePath, targetDir, baseBranch);
+	const mode = resolveEffectiveReviewMode(options.spec, host.config.acceptance);
+	let reviewDecision: TaskAcceptanceState["reviewDecision"];
+	let exemptReason: string | undefined;
+	if (mode === "none") {
+		reviewDecision = "skipped";
+	} else if (mode === "optional") {
+		reviewDecision = "optional";
+	} else if (mode === "required") {
+		reviewDecision = "required";
+	} else {
+		const ex = evaluateReviewExemption(options.touchedFiles, options.diffStat, host.config.acceptance);
+		if (ex.exempt) {
+			reviewDecision = "exempt";
+			exemptReason = ex.reason;
+		} else {
+			reviewDecision = "required";
+		}
+	}
+
+	const checks = options.spec?.checks ?? [];
+	const now = Date.now();
+	const initialState: TaskAcceptanceState = {
+		forVersion: options.version,
+		stage: checks.length > 0 ? "verifying" : reviewDecision === "required" ? "waiting_reviewer" : "ready",
+		...(fp.contentFingerprint ? { contentFingerprint: fp.contentFingerprint } : {}),
+		...(fp.baseHeadSha ? { baseHeadSha: fp.baseHeadSha } : {}),
+		...(fp.baseBranch ? { baseBranch: fp.baseBranch } : {}),
+		checks: [],
+		reviewDecision,
+		...(exemptReason ? { exemptReason } : {}),
+		startedAt: now,
+		updatedAt: now,
+	};
+
+	const persisted = host.mutateAssignedTasks((tasks, markDirty) => {
+		const rec = tasks.get(options.taskId);
+		if (!rec || rec.state !== "pending_review" || (rec.deliverableVersion ?? 1) !== options.version) return false;
+		rec.acceptanceState = initialState;
+		markDirty();
+		return true;
+	});
+	if (!persisted.applied || !persisted.value) return;
+	hooks.onChange();
+
+	if (checks.length > 0) {
+		const checkCwd = options.worktreePath && existsSync(options.worktreePath) ? options.worktreePath : targetDir;
+		void runAcceptanceChecksAndAdvance(host, hooks, options, checkCwd, targetDir, checks).catch((error) => {
+			appendCrashLog({
+				source: "acceptance-pipeline",
+				cwd: host.cwd,
+				summary: `acceptance check pipeline error for ${options.taskId}: ${(error as Error).message}`,
+				error,
+			});
+		});
+		return;
+	}
+
+	// Yield one microtask so the synchronous `deliver` IPC finishes returning before auto-dispatching a reviewer or emitting `[ACCEPT]`.
+	void Promise.resolve()
+		.then(() => advanceAcceptanceAfterChecks(host, hooks, options.taskId, options.version, targetDir))
+		.catch((error) => {
+			appendCrashLog({
+				source: "acceptance-pipeline",
+				cwd: host.cwd,
+				summary: `acceptance post-deliver advance error for ${options.taskId}: ${(error as Error).message}`,
+				error,
+			});
+		});
+}
+
+export function observeMemberVerificationForHost(
+	host: RuntimeHost,
+	member: string,
+	active: Member,
+	event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+): void {
+	if (host.closing || host.stopped) return;
+	if (!isTrustworthyVerificationCommand(event.command)) return;
+	const trackedTaskId = host.tracker.get(member)?.taskId;
+	let rec = trackedTaskId ? host.assignedTasks.get(trackedTaskId) : undefined;
+	if (!rec || rec.target !== member) {
+		const activeOwn = host.assignedTasksOf(member).filter(
+			(r) => !r.waitingDependency && (r.state === "active" || r.state === "queued"),
+		);
+		if (activeOwn.length === 1) rec = activeOwn[0];
+	}
+	if (!rec) return;
+	const targetTaskId = rec.reviewOf || rec.taskId;
+	const source: VerificationSource =
+		rec.reviewOf || active.role === "reviewer" ? "reviewer" : "worker";
+	const wt = host.worktreeOf(targetTaskId);
+	const baseRoot = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : host.cwd;
+	const canonicalBase = resolve(baseRoot);
+	const canonicalCwd = resolve(event.cwd || baseRoot);
+	if (canonicalCwd !== canonicalBase && !canonicalCwd.startsWith(`${canonicalBase}/`)) {
+		// Command ran outside the target worktree (e.g. another directory); never bind its result to this worktree.
+		return;
+	}
+	const relCwd = canonicalCwd === canonicalBase ? "." : relative(canonicalBase, canonicalCwd).replace(/\\/g, "/");
+	const fingerprint = computeWorktreeContentFingerprint(canonicalBase);
+	if (!fingerprint) return;
+	const exitCode = event.ok ? 0 : 1;
+	const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
+	recordTaskVerification(host.paths, targetTaskId, {
+		command: event.command,
+		relCwd,
+		fingerprint,
+		ok: event.ok,
+		exitCode,
+		durationMs: event.durationMs,
+		source,
+		actor: member,
+		...(summary.length > 0 ? { summary } : {}),
+		at: Date.now(),
+	});
+}
+
+async function runAcceptanceChecksAndAdvance(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+	options: {
+		taskId: string;
+		version: number;
+		routeTarget: string;
+	},
+	checkCwd: string,
+	targetDir: string,
+	checks: readonly string[],
+): Promise<void> {
+	const liveFingerprint = computeWorktreeContentFingerprint(checkCwd);
+	const reusableEntries = readTaskVerification(host.paths, options.taskId).entries;
+	const run = await hooks.acceptanceRunner.runChecks({
+		paths: host.paths,
+		taskId: options.taskId,
+		version: options.version,
+		owner: options.routeTarget,
+		cwd: checkCwd,
+		checks,
+		...(liveFingerprint ? { liveFingerprint } : {}),
+		reusableEntries,
+		onCheckCompleted: (res) => {
+			if (!liveFingerprint || !isTrustworthyVerificationCommand(res.command)) return;
+			recordTaskVerification(host.paths, options.taskId, {
+				command: res.command,
+				relCwd: ".",
+				fingerprint: liveFingerprint,
+				ok: res.ok,
+				exitCode: res.exitCode ?? null,
+				durationMs: res.durationMs,
+				source: "host",
+				...(res.summary?.length ? { summary: res.summary } : {}),
+				...(res.errorSnippet ? { errorSnippet: res.errorSnippet } : {}),
+				...(res.logPath ? { logPath: res.logPath } : {}),
+				at: Date.now(),
+			});
+		},
+	});
+	if (run.aborted || host.closing || host.stopped) return;
+
+	if (!run.ok) {
+		const failCmd = run.firstFailure?.command ?? "acceptance check";
+		const blockReason = `check failed: ${failCmd}`;
+		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(options.taskId);
+			if (
+				!rec ||
+				rec.state !== "pending_review" ||
+				(rec.deliverableVersion ?? 1) !== options.version ||
+				!rec.acceptanceState ||
+				rec.acceptanceState.forVersion !== options.version
+			) {
+				return undefined;
+			}
+			rec.acceptanceState = {
+				...rec.acceptanceState,
+				stage: "blocked",
+				checks: run.results,
+				blockReason,
+				updatedAt: Date.now(),
+			};
+			if (rec.firstCheckPassed === undefined && options.version === 1 && run.results.length > 0) {
+				rec.firstCheckPassed = false;
+			}
+			bumpTaskStateRevision(rec);
+			markDirty();
+			return { rec: { ...rec }, state: rec.acceptanceState };
+		});
+		if (mutated.applied && mutated.value) {
+			const owner = resolveAcceptanceRouteOwner(host, mutated.value.rec);
+			emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, targetDir);
+			hooks.onChange();
+		}
+		return;
+	}
+
+	const updated = host.mutateAssignedTasks((tasks, markDirty) => {
+		const rec = tasks.get(options.taskId);
+		if (
+			!rec ||
+			rec.state !== "pending_review" ||
+			(rec.deliverableVersion ?? 1) !== options.version ||
+			!rec.acceptanceState ||
+			rec.acceptanceState.forVersion !== options.version
+		) {
+			return false;
+		}
+		rec.acceptanceState = {
+			...rec.acceptanceState,
+			checks: run.results,
+			updatedAt: Date.now(),
+		};
+		if (rec.firstCheckPassed === undefined && options.version === 1 && run.results.length > 0) {
+			rec.firstCheckPassed = true;
+		}
+		markDirty();
+		return true;
+	});
+	if (!updated.applied || !updated.value) return;
+	await advanceAcceptanceAfterChecks(host, hooks, options.taskId, options.version, targetDir);
+}
+
+async function advanceAcceptanceAfterChecks(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+	taskId: string,
+	version: number,
+	targetDir?: string,
+): Promise<void> {
+	if (host.closing || host.stopped || host.isPaused) return;
+	host.reload();
+	host.reloadAssignedTasks();
+	const rec = host.assignedTasks.get(taskId);
+	if (
+		!rec ||
+		rec.state !== "pending_review" ||
+		(rec.deliverableVersion ?? 1) !== version ||
+		!rec.acceptanceState ||
+		rec.acceptanceState.forVersion !== version
+	) {
+		return;
+	}
+	const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, hooks, taskId).targetDir;
+	if (rec.acceptanceState.reviewDecision !== "required") {
+		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+			const live = tasks.get(taskId);
+			if (
+				!live ||
+				live.state !== "pending_review" ||
+				(live.deliverableVersion ?? 1) !== version ||
+				!live.acceptanceState ||
+				live.acceptanceState.forVersion !== version
+			) {
+				return undefined;
+			}
+			live.acceptanceState = {
+				...live.acceptanceState,
+				stage: "ready",
+				updatedAt: Date.now(),
+			};
+			bumpTaskStateRevision(live);
+			markDirty();
+			return { rec: { ...live }, state: live.acceptanceState };
+		});
+		if (mutated.applied && mutated.value) {
+			const owner = resolveAcceptanceRouteOwner(host, mutated.value.rec);
+			emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
+			hooks.onChange();
+		}
+		return;
+	}
+
+	await dispatchOrQueueAcceptanceReview(host, hooks, taskId, version, resolvedTargetDir);
+}
+
+function findEligibleAcceptanceReviewers(
+	host: RuntimeHost,
+	hooks: Pick<AcceptancePipelineHooks, "hasQueuedTasksForMember">,
+	owner: string,
+	subjectTarget: string,
+	pinnedReviewer: string | undefined,
+	touchedFiles: readonly string[] | undefined,
+): { eligible: Member[]; idle: Member[] } {
+	host.reload();
+	const eligible: Member[] = [];
+	if (pinnedReviewer) {
+		const located = locate(host.team, pinnedReviewer);
+		if (located) {
+			const member = host.team.members[located.name];
+			if (
+				member &&
+				member.name !== subjectTarget &&
+				!host.stoppingMembers.has(member.name) &&
+				authorize(host.team, { from: owner, action: "create_task", target: member.name }).ok
+			) {
+				eligible.push(member);
+			}
+		}
+	} else {
+		for (const member of Object.values(host.team.members)) {
+			if (member.role !== "reviewer") continue;
+			if (member.name === subjectTarget) continue;
+			if (host.stoppingMembers.has(member.name)) continue;
+			if (!authorize(host.team, { from: owner, action: "create_task", target: member.name }).ok) continue;
+			eligible.push(member);
+		}
+	}
+
+	const busyTargets = new Set<string>();
+	for (const open of host.assignedTasks.values()) {
+		if (open.waitingDependency) continue;
+		if (open.state === "active" || open.state === "queued") busyTargets.add(open.target);
+	}
+	const idle = eligible.filter((member) => {
+		if (host.pausedTarget(member.name)) return false;
+		if (hooks.hasQueuedTasksForMember(member.name)) return false;
+		if (busyTargets.has(member.name)) return false;
+		const st = host.tracker.get(member.name)?.state;
+		if (st === "running" || st === "waiting") return false;
+		return true;
+	});
+
+	if (idle.length > 1) {
+		const targetModules = new Set(extractModulesFromPaths(touchedFiles));
+		let profiles: ReturnType<typeof readMemberProfiles> | undefined;
+		if (targetModules.size > 0) {
+			try {
+				profiles = readMemberProfiles(host.paths.memberProfiles);
+			} catch {
+				profiles = undefined;
+			}
+		}
+		const scoreOf = (m: Member): number => {
+			if (!profiles || targetModules.size === 0) return 0;
+			const rec = profiles.profiles[profileKey(m.name, m.generation ?? 1)];
+			if (!rec) return 0;
+			let score = 0;
+			for (const mod of targetModules) {
+				score += rec.modules[mod]?.count ?? 0;
+			}
+			return score;
+		};
+		idle.sort((a, b) => scoreOf(b) - scoreOf(a) || a.name.localeCompare(b.name));
+	}
+
+	return { eligible, idle };
+}
+
+async function dispatchOrQueueAcceptanceReview(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+	taskId: string,
+	version: number,
+	targetDir?: string,
+): Promise<void> {
+	if (host.closing || host.stopped || host.isPaused) return;
+	if (hooks.dispatchingAcceptanceReviews.has(taskId)) return;
+	hooks.dispatchingAcceptanceReviews.add(taskId);
+	try {
+		host.reload();
+		host.reloadAssignedTasks();
+		const rec = host.assignedTasks.get(taskId);
+		if (
+			!rec ||
+			rec.state !== "pending_review" ||
+			(rec.deliverableVersion ?? 1) !== version ||
+			!rec.acceptanceState ||
+			rec.acceptanceState.forVersion !== version ||
+			(rec.acceptanceState.stage !== "verifying" && rec.acceptanceState.stage !== "waiting_reviewer")
+		) {
+			return;
+		}
+		const owner = resolveAcceptanceRouteOwner(host, rec);
+		const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, hooks, taskId).targetDir;
+		const { eligible, idle } = findEligibleAcceptanceReviewers(
+			host,
+			hooks,
+			owner,
+			rec.target,
+			rec.acceptance?.reviewer,
+			rec.deliverableTouchedFiles,
+		);
+
+		if (eligible.length === 0) {
+			const blockReason = rec.acceptance?.reviewer
+				? `pinned reviewer "${rec.acceptance.reviewer}" unavailable in scope`
+				: "no reviewer available in scope";
+			const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(taskId);
+				if (
+					!live ||
+					live.state !== "pending_review" ||
+					(live.deliverableVersion ?? 1) !== version ||
+					!live.acceptanceState ||
+					live.acceptanceState.forVersion !== version
+				) {
+					return undefined;
+				}
+				live.acceptanceState = {
+					...live.acceptanceState,
+					stage: "blocked",
+					blockReason,
+					updatedAt: Date.now(),
+				};
+				bumpTaskStateRevision(live);
+				markDirty();
+				return { rec: { ...live }, state: live.acceptanceState };
+			});
+			if (mutated.applied && mutated.value) {
+				emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
+				hooks.onChange();
+			}
+			return;
+		}
+
+		if (idle.length === 0) {
+			if (rec.acceptanceState.stage !== "waiting_reviewer") {
+				host.mutateAssignedTasks((tasks, markDirty) => {
+					const live = tasks.get(taskId);
+					if (!live?.acceptanceState || live.acceptanceState.forVersion !== version) return;
+					live.acceptanceState = {
+						...live.acceptanceState,
+						stage: "waiting_reviewer",
+						updatedAt: Date.now(),
+					};
+					markDirty();
+				});
+				hooks.onChange();
+			}
+			return;
+		}
+
+		const chosen = idle[0]!;
+		const checksNote =
+			rec.acceptanceState.checks.length > 0
+				? `Automated acceptance checks already passed on this frozen worktree (skip re-running identical commands unless diagnosing a defect):\n${rec.acceptanceState.checks
+						.map((c) => {
+							const sum = c.summary?.length ? c.summary.map((s) => `${s.name}: ${s.status}`).join(", ") : "PASS";
+							return `- \`${c.command}\` -> ${sum}`;
+						})
+						.join("\n")}`
+				: undefined;
+		const created = await hooks.createReviewTask(chosen.name, owner, taskId, checksNote);
+		host.mutateAssignedTasks((tasks, markDirty) => {
+			const live = tasks.get(taskId);
+			if (!live?.acceptanceState || live.acceptanceState.forVersion !== version) return;
+			live.acceptanceState = {
+				...live.acceptanceState,
+				stage: "reviewing",
+				reviewTaskId: created.taskId,
+				reviewer: chosen.name,
+				updatedAt: Date.now(),
+			};
+			markDirty();
+		});
+		hooks.onChange();
+	} finally {
+		hooks.dispatchingAcceptanceReviews.delete(taskId);
+	}
+}
+
+export function onLinkedReviewSettledForAcceptanceForHost(
+	host: RuntimeHost,
+	hooks: Pick<AcceptancePipelineHooks, "resolveWorktreeDepartment" | "onChange">,
+	options: {
+		subjectTaskId: string;
+		reviewTaskId: string;
+		reviewer: string;
+		reviewerLabel: string;
+		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found";
+		reviewSummary?: string;
+		reportPath?: string;
+	},
+): { cardText?: string; state?: TaskAcceptanceState } | undefined {
+	const approved = options.verdictStatus === "accepted" || options.verdictStatus === "reviewed";
+	const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+		const subject = tasks.get(options.subjectTaskId);
+		if (!subject || subject.state !== "pending_review" || !subject.acceptanceState) return undefined;
+		if (subject.deliverableVersion && subject.acceptanceState.forVersion !== subject.deliverableVersion) return undefined;
+		if (approved) {
+			subject.acceptanceState = {
+				...subject.acceptanceState,
+				stage: "ready",
+				reviewTaskId: options.reviewTaskId,
+				reviewer: options.reviewer,
+				updatedAt: Date.now(),
+			};
+		} else {
+			const reasonSummary = options.reviewSummary ? `: ${options.reviewSummary}` : "";
+			subject.acceptanceState = {
+				...subject.acceptanceState,
+				stage: "blocked",
+				reviewTaskId: options.reviewTaskId,
+				reviewer: options.reviewer,
+				blockReason: `${options.verdictStatus} by ${options.reviewerLabel}${reasonSummary}`,
+				updatedAt: Date.now(),
+			};
+		}
+		bumpTaskStateRevision(subject);
+		markDirty();
+		return { rec: { ...subject }, state: subject.acceptanceState };
+	});
+	if (!mutated.applied || !mutated.value) return undefined;
+	hooks.onChange();
+	if (!approved) {
+		return { state: mutated.value.state };
+	}
+	const rec = mutated.value.rec;
+	const wt = host.worktreeOf(rec.taskId);
+	const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
+	const { targetDir } = resolveAcceptanceTargetDir(host, hooks, rec.taskId);
+	const driftText = computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, mutated.value.state);
+	const cardText = formatAcceptanceCard({
+		taskId: rec.taskId,
+		...(rec.title ? { title: rec.title } : {}),
+		target: rec.target,
+		targetLabel: host.codenameOf(rec.target),
+		version: mutated.value.state.forVersion,
+		hasWorktree,
+		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
+		state: mutated.value.state,
+		driftText,
+		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
+		reviewerLabel: options.reviewerLabel,
+		...(options.reviewSummary ? { reviewSummary: options.reviewSummary } : {}),
+	});
+	return { cardText, state: mutated.value.state };
+}
+
+export function drainWaitingAcceptanceReviewersForHost(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+): void {
+	if (host.closing || host.stopped || host.isPaused) return;
+	const waiting: Array<{ taskId: string; version: number; startedAt: number }> = [];
+	for (const rec of host.assignedTasks.values()) {
+		const st = rec.acceptanceState;
+		if (!st || rec.state !== "pending_review" || st.stage !== "waiting_reviewer") continue;
+		if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
+		waiting.push({ taskId: rec.taskId, version: st.forVersion, startedAt: st.startedAt });
+	}
+	waiting.sort((a, b) => a.startedAt - b.startedAt);
+	for (const item of waiting) {
+		void dispatchOrQueueAcceptanceReview(host, hooks, item.taskId, item.version).catch(() => {});
+	}
+}
+
+function emitAcceptanceCardToOwner(
+	host: RuntimeHost,
+	hooks: Pick<AcceptancePipelineHooks, "announceToBoss" | "deliverReceipt">,
+	owner: string,
+	rec: AssignedTaskRecord,
+	state: TaskAcceptanceState,
+	targetDir: string,
+): void {
+	const wt = host.worktreeOf(rec.taskId);
+	const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
+	const driftText = computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, state);
+	const cardText = formatAcceptanceCard({
+		taskId: rec.taskId,
+		...(rec.title ? { title: rec.title } : {}),
+		target: rec.target,
+		targetLabel: host.codenameOf(rec.target),
+		version: state.forVersion,
+		hasWorktree,
+		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
+		state,
+		driftText,
+		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
+		...(state.reviewer ? { reviewerLabel: host.codenameOf(state.reviewer) } : {}),
+	});
+	const isBlocked = state.stage === "blocked";
+	const guard: NotificationGuard = {
+		category: "deliver",
+		taskId: rec.taskId,
+		...(rec.stateRevision !== undefined ? { taskRevision: rec.stateRevision } : {}),
+		...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
+		reworkCount: rec.reworkCount ?? 0,
+		emittedAt: Date.now(),
+	};
+	if (owner === "boss") {
+		hooks.announceToBoss(cardText, true, {
+			taskId: rec.taskId,
+			settlesTask: true,
+			deferrable: !isBlocked,
+			eventType: isBlocked ? "blocker" : "delivery",
+			guard,
+		});
+	} else {
+		hooks.deliverReceipt(owner, cardText, {
+			from: host.codenameOf(rec.target),
+			taskId: rec.taskId,
+			...(rec.assignerDepartment ? { department: rec.assignerDepartment } : {}),
+			urgent: true,
+			settlesTask: true,
+			deferrable: !isBlocked,
+			eventType: isBlocked ? "blocker" : "delivery",
+			guard,
+		});
+	}
+}
