@@ -12,9 +12,7 @@ import {
 	appointManager,
 	childDepartments,
 	createDepartment as createDepartmentEntry,
-	departmentAncestors,
 	departmentBy,
-	departmentDepth,
 	departmentLabel,
 	departmentOf,
 	isSameOrDirectChildDepartment,
@@ -38,12 +36,11 @@ import {
 	saveTeamNow,
 	writeDepartmentBoard,
 } from "../team/team.js";
-import type { Department, Member, Team } from "../team/types.js";
+import type { Member, Team } from "../team/types.js";
 import { isUserDirectDispatch } from "./user-origin.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
-	clearDepartmentHandover,
 	departmentOfVacated,
 	loadHandover,
 	push as pushHandover,
@@ -60,6 +57,14 @@ import {
 	reviewHireApprovalForHost,
 	type HiringHooks,
 } from "./roster/hiring.js";
+import {
+	autoDissolveTemporaryDepartmentForHost,
+	autoReleaseTemporaryMemberForHost,
+	clearAutoReleasePendingForHost,
+	releaseTemporaryAfterTaskForHost,
+	sweepDeferredTemporaryReleasesForHost,
+	type TemporaryReleaseHooks,
+} from "./roster/temporary-release.js";
 import type { HireInput, HireResult, QueuedTask, RuntimeHost } from "./runtime-types.js";
 import { isNotificationStillValid, type QueuedFollowUp } from "./followup-batch.js";
 import {
@@ -75,8 +80,8 @@ import {
 import { appendTaskMetric } from "./metrics.js";
 import { appendTaskHistory } from "./task-history.js";
 import { readTasks } from "./task-journal.js";
-import { readTaskLedger, type UnifiedTaskRecord } from "./task-store.js";
-import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type WorktreeRecord } from "./worktree.js";
+import type { UnifiedTaskRecord } from "./task-store.js";
+import { inspectWorktreeValidity, type WorktreeRecord } from "./worktree.js";
 
 /** Historical alias department names: they are not real departments; writing to their handover book only creates a black hole nobody replays. */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
@@ -93,7 +98,7 @@ export interface StoppedTargetIdentity {
  * Old ledgers may hold only `assigned` records and no journal (the batch that could still finish after a restart); `readTasks` does not see them,
  * so the identity is captured separately before stopping; deletion compares field by field and never removes records rewritten inside the stop window.
  */
-interface StoppedAssigned {
+export interface StoppedAssigned {
 	id: string;
 	target: string;
 	text: string;
@@ -2387,613 +2392,47 @@ export class RosterController {
 		return { ok: true, message: [head, ...hints].join("\n"), messageZh: [headZh, ...hintsZh].join("\n") };
 	}
 
-	/** Collect a department and all its descendant departments in post-order (deepest children first, `rootDeptName` last). */
-	private collectTemporarySubtreePostOrder(team: Team, rootDeptName: string): Department[] {
-		const out: Department[] = [];
-		const visited = new Set<string>();
-		const visit = (name: string): void => {
-			if (visited.has(name)) return;
-			visited.add(name);
-			const dept = departmentBy(team, name);
-			if (!dept) return;
-			for (const child of childDepartments(team, name)) {
-				visit(child.name);
-			}
-			out.push(dept);
+	private temporaryReleaseHooks(): TemporaryReleaseHooks {
+		return {
+			releasingTempTargets: this.releasingTempTargets,
+			commitRosterChange: (apply, afterSave) => this.commitRosterChange(apply, afterSave),
+			collectArchive: (member, reason, firedAt, deadline, note) =>
+				this.collectArchive(member, reason, firedAt, deadline, note),
+			flushArchives: (files) => this.flushArchives(files),
+			stopMemberWork: (names, finish) => this.stopMemberWork(names, finish),
+			clearStoppedLedger: (stopped, assigned) => this.clearStoppedLedger(stopped, assigned),
+			flushStoppedTaskHistory: (removed, reason) => this.flushStoppedTaskHistory(removed, reason),
 		};
-		visit(rootDeptName);
-		return out;
 	}
 
-	private setMemberAutoReleasePending(name: string, pending: boolean): void {
-		const current = this.host.team.members[name];
-		if (!current || Boolean(current.autoReleasePending) === pending) return;
-		try {
-			this.commitRosterChange((disk) => {
-				const live = disk.members[name];
-				if (!live || !live.temporary) return;
-				if (pending) live.autoReleasePending = true;
-				else delete live.autoReleasePending;
-			});
-		} catch {
-			// Best-effort marker update; must not break the surrounding settlement.
-		}
-	}
-
-	private setDepartmentAutoReleasePending(deptName: string, pending: boolean): void {
-		const current = departmentBy(this.host.team, deptName);
-		if (!current || Boolean(current.autoReleasePending) === pending) return;
-		try {
-			this.commitRosterChange((disk) => {
-				const live = departmentBy(disk, deptName);
-				if (!live || !live.temporary) return;
-				if (pending) live.autoReleasePending = true;
-				else delete live.autoReleasePending;
-			});
-		} catch {
-			// Best-effort marker update; must not break the surrounding settlement.
-		}
-	}
-
-	/**
-	 * Clear any deferred auto-release marker when new work is dispatched to a temporary member or to a temporary department's manager.
-	 * Dispatching to subordinate staff must keep the department marker: the manager already finished, so that staff task is the work the hold is waiting on.
-	 */
 	clearAutoReleasePending(target: string): void {
-		if (!target || target === "boss" || this.host.stopped || this.host.closing) return;
-		this.host.reload();
-		const member = this.host.team.members[target];
-		if (!member) return;
-		const dept = departmentBy(this.host.team, departmentOf(member));
-		const memberNeedsClear = member.autoReleasePending === true;
-		const deptNeedsClear = Boolean(dept?.temporary && dept.autoReleasePending === true && dept.manager === target);
-		if (!memberNeedsClear && !deptNeedsClear) return;
-		try {
-			this.commitRosterChange((disk) => {
-				const liveMember = disk.members[target];
-				if (liveMember?.autoReleasePending) delete liveMember.autoReleasePending;
-				const liveDept = liveMember ? departmentBy(disk, departmentOf(liveMember)) : undefined;
-				if (liveDept?.temporary && liveDept.autoReleasePending && liveDept.manager === target) {
-					delete liveDept.autoReleasePending;
-				}
-			});
-		} catch {
-			// Best-effort marker clear; never block task creation.
-		}
+		clearAutoReleasePendingForHost(this.host, this.temporaryReleaseHooks(), target);
 	}
 
-	private openTasksForTargets(
-		memberNames: ReadonlySet<string>,
-		memberGenerations: ReadonlyMap<string, number>,
-		ignoreTaskId?: string,
-	): Array<{ taskId: string; target: string }> {
-		const found = new Map<string, { taskId: string; target: string }>();
-		for (const [taskId, rec] of this.host.assignedTasks) {
-			if (ignoreTaskId && taskId === ignoreTaskId) continue;
-			if (!memberNames.has(rec.target)) continue;
-			const expectedGen = memberGenerations.get(rec.target) ?? 1;
-			if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
-			found.set(taskId, { taskId, target: rec.target });
-		}
-		for (const [taskId, job] of this.host.pending) {
-			if (ignoreTaskId && taskId === ignoreTaskId) continue;
-			if (!memberNames.has(job.target) || found.has(taskId)) continue;
-			const expectedGen = memberGenerations.get(job.target) ?? 1;
-			if (job.generation !== undefined && job.generation !== expectedGen) continue;
-			found.set(taskId, { taskId, target: job.target });
-		}
-		return [...found.values()];
-	}
-
-	/**
-	 * Automatically release a standalone temporary member (`member.temporary === true` and not inside a temporary department)
-	 * once all of their assigned tasks are settled and no unmerged worktrees or running `bg_task`s remain.
-	 * Preserves deliverables, archives, task history, metrics, and session logs without adding 30-min recall clutter.
-	 */
-	async autoReleaseTemporaryMember(
+	autoReleaseTemporaryMember(
 		name: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
-		if (this.host.stopped || this.host.closing) return { released: false };
-		const lockKey = `m:${name}`;
-		if (this.releasingTempTargets.has(lockKey)) return { released: false };
-		this.releasingTempTargets.add(lockKey);
-		try {
-			this.host.reload();
-			this.host.reloadAssignedTasks();
-			const member = this.host.team.members[name];
-			if (!member || member.name === "boss" || !member.temporary) return { released: false };
-			const dept = departmentBy(this.host.team, departmentOf(member));
-			if (dept?.temporary) {
-				// Staff inside a temporary department follow the department lifecycle, not individual release.
-				return { released: false };
-			}
-			const gen = member.generation ?? 1;
-			const openTasks = this.openTasksForTargets(new Set([name]), new Map([[name, gen]]), options.triggeredByTaskId);
-			if (openTasks.length > 0) return { released: false };
-
-			if (this.host.hasRunningBgTasks(name)) {
-				this.setMemberAutoReleasePending(name, true);
-				return {
-					released: false,
-					deferred: true,
-					note: `[temp hold] Temporary member ${member.codename}(${name}) still has running bg_task(s); auto-release deferred until they finish.`,
-				};
-			}
-
-			const memberWorktrees = this.host
-				.worktreeList()
-				.filter(
-					(wt) =>
-						!isScratchWorktree(wt) &&
-						!isDepartmentWorktree(wt) &&
-						((wt.owner === name && (wt.ownerGeneration === undefined || wt.ownerGeneration === gen)) ||
-							(options.triggeredByTaskId !== undefined && wt.taskId === options.triggeredByTaskId)),
-				);
-			const unmerged: WorktreeRecord[] = [];
-			const emptyWorktrees: WorktreeRecord[] = [];
-			for (const wt of memberWorktrees) {
-				if (inspectWorktreeValidity(wt).valid) unmerged.push(wt);
-				else emptyWorktrees.push(wt);
-			}
-			if (unmerged.length > 0) {
-				this.setMemberAutoReleasePending(name, true);
-				const list = unmerged.map((wt) => `${wt.taskId} (${wt.branch || wt.path})`).join(", ");
-				return {
-					released: false,
-					deferred: true,
-					note: `[temp hold] Temporary member ${member.codename}(${name}) still has unmerged worktree(s): ${list}; merge or drop them first and the member will be released automatically.`,
-				};
-			}
-			// Persist the hold before the first await so a stop landing mid-settlement still leaves a durable marker for restart.
-			this.setMemberAutoReleasePending(name, true);
-			for (const wt of emptyWorktrees) {
-				if (this.host.stopped || this.host.closing) return { released: false };
-				const dropped = await this.host.settleWorktree(wt.taskId, "drop", { skipTempSweep: true });
-				if (!dropped.ok) {
-					this.setMemberAutoReleasePending(name, true);
-					return {
-						released: false,
-						deferred: true,
-						note: `[temp hold] Temporary member ${member.codename}(${name}) auto-release deferred: could not clean empty worktree ${wt.taskId} (${dropped.message}).`,
-					};
-				}
-			}
-
-			if (this.host.stopped || this.host.closing) return { released: false };
-			const now = Date.now();
-			const archive = this.collectArchive(
-				member,
-				"fire",
-				now,
-				now,
-				`Temporary member ${member.codename} completed assigned work and was released automatically.`,
-			);
-			const actor = options.actor ?? "boss";
-			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
-			const out = await this.stopMemberWork([name], (stopped, assigned) => {
-				let fired: Member[] = [];
-				let removedStopped: UnifiedTaskRecord[] = [];
-				this.commitRosterChange((disk) => {
-					if (this.host.stopped || this.host.closing) {
-						throw new Error("runtime stopped; temporary auto-release skipped");
-					}
-					const live = disk.members[name];
-					if (!live || (live.generation ?? 1) !== gen || !live.temporary) {
-						throw new Error(`temporary member ${name} changed concurrently; auto-release skipped`);
-					}
-					if (departmentBy(disk, departmentOf(live))?.temporary) {
-						throw new Error(`temporary member ${name} moved into a temporary department; auto-release skipped`);
-					}
-					const liveLedger = readTaskLedger(this.host.paths);
-					for (const rec of liveLedger.values()) {
-						if (rec.target !== name) continue;
-						if (rec.generation !== undefined && rec.generation !== gen) continue;
-						throw new Error(`temporary member ${name} received a new task (${rec.taskId}); auto-release skipped`);
-					}
-					fired = fireMembers(disk, this.host.paths, [name]);
-					const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
-					for (const m of fired) archivedMap[m.name] = now;
-					disk.archived = archivedMap;
-				}, () => {
-					removedStopped = this.clearStoppedLedger(stopped, assigned);
-				});
-				this.flushStoppedTaskHistory(removedStopped, "temporary member auto-released");
-				this.flushArchives([archive]);
-				for (const m of fired) {
-					this.host.handoverWaitBarrier(m.name, m.department);
-					this.host.memberSnapshots.delete(m.name);
-					this.host.pool.forget(m.name);
-					this.host.tracker.drop(m.name);
-				}
-				const firedNames = new Set(fired.map((m) => m.name));
-				this.host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
-				this.host.emitViz({
-					kind: "roster_event",
-					action: "fired",
-					names: [...firedNames],
-					actor,
-					actorLabel,
-					details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-					note: "temporary auto-release",
-				});
-				if (actor !== "boss") this.host.markBossExternalStateChange();
-				this.host.broadcastMemberContexts(false);
-				this.host.checkWaitStalls();
-				this.host.onChange();
-				return {
-					released: true,
-					note: `[temp released] Auto-released temporary member ${member.codename}(${member.name}) (deliverables and history preserved).`,
-				};
-			}).catch(() => ({ released: false as const }));
-			return out;
-		} finally {
-			this.releasingTempTargets.delete(lockKey);
-		}
+		return autoReleaseTemporaryMemberForHost(this.host, this.temporaryReleaseHooks(), name, options);
 	}
 
-	/**
-	 * Automatically dissolve a temporary department (and any nested temporary sub-departments) once its manager's tasks are settled
-	 * and no open subordinate tasks, running `bg_task`s, or unmerged worktrees remain.
-	 * Preserves deliverables, archives, task history, metrics, and session logs without adding 30-min recall clutter.
-	 */
-	async autoDissolveTemporaryDepartment(
+	autoDissolveTemporaryDepartment(
 		deptName: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
-		if (this.host.stopped || this.host.closing) return { released: false };
-		const lockKey = `d:${deptName}`;
-		if (this.releasingTempTargets.has(lockKey)) return { released: false };
-		this.releasingTempTargets.add(lockKey);
-		try {
-			this.host.reload();
-			this.host.reloadAssignedTasks();
-			const rootDept = departmentBy(this.host.team, deptName);
-			if (!rootDept || !rootDept.temporary) return { released: false };
-
-			const subtreeDepts = this.collectTemporarySubtreePostOrder(this.host.team, deptName);
-			if (subtreeDepts.some((d) => !d.temporary)) return { released: false };
-			const subtreeDeptNames = new Set(subtreeDepts.map((d) => d.name));
-			const subtreeMembers: Member[] = [];
-			for (const d of subtreeDepts) {
-				for (const m of membersOf(this.host.team, d.name)) {
-					subtreeMembers.push(m);
-				}
-			}
-			const memberNames = subtreeMembers.map((m) => m.name);
-			const memberNameSet = new Set(memberNames);
-			const memberGenerations = new Map(subtreeMembers.map((m) => [m.name, m.generation ?? 1]));
-
-			const openTasks = this.openTasksForTargets(memberNameSet, memberGenerations, options.triggeredByTaskId);
-			if (openTasks.length > 0) {
-				const managerStillBusy = Boolean(rootDept.manager && openTasks.some((t) => t.target === rootDept.manager));
-				if (managerStillBusy) {
-					// The temporary manager still holds another open mission; do not dissolve or mark deferred yet.
-					return { released: false };
-				}
-				this.setDepartmentAutoReleasePending(deptName, true);
-				const taskList = openTasks.slice(0, 5).map((t) => `${t.taskId}(${this.host.codenameOf(t.target)})`).join(", ");
-				return {
-					released: false,
-					deferred: true,
-					note: `[temp hold] Temporary department "${deptName}" still has ${openTasks.length} open subordinate task(s) (${taskList}${openTasks.length > 5 ? "…" : ""}); auto-dissolve deferred until settled.`,
-				};
-			}
-
-			const runningBgOwners = memberNames.filter((n) => this.host.hasRunningBgTasks(n));
-			if (runningBgOwners.length > 0) {
-				this.setDepartmentAutoReleasePending(deptName, true);
-				const owners = runningBgOwners.map((n) => `${this.host.codenameOf(n)}(${n})`).join(", ");
-				return {
-					released: false,
-					deferred: true,
-					note: `[temp hold] Temporary department "${deptName}" still has running bg_task(s) (${owners}); auto-dissolve deferred until they finish.`,
-				};
-			}
-
-			const allWorktrees = this.host.worktreeList();
-			const deptWorktrees: WorktreeRecord[] = [];
-			for (const d of subtreeDepts) {
-				const wt = this.host.departmentWorktreeOf(d.name);
-				if (wt) deptWorktrees.push(wt);
-			}
-			const deptWtIds = new Set(deptWorktrees.map((wt) => wt.taskId));
-			const deptWtPaths = new Set(deptWorktrees.map((wt) => wt.path));
-			const childWorktrees = allWorktrees.filter(
-				(wt) =>
-					!isScratchWorktree(wt) &&
-					!isDepartmentWorktree(wt) &&
-					((wt.owner !== undefined &&
-						memberNameSet.has(wt.owner) &&
-						(wt.ownerGeneration === undefined || wt.ownerGeneration === (memberGenerations.get(wt.owner) ?? 1))) ||
-						(wt.parentTaskId !== undefined && deptWtIds.has(wt.parentTaskId)) ||
-						(wt.parentPath !== undefined && deptWtPaths.has(wt.parentPath))),
-			);
-
-			const unmerged: WorktreeRecord[] = [];
-			const emptyChildWts: WorktreeRecord[] = [];
-			const emptyDeptWts: WorktreeRecord[] = [];
-			for (const wt of childWorktrees) {
-				if (inspectWorktreeValidity(wt).valid) unmerged.push(wt);
-				else emptyChildWts.push(wt);
-			}
-			for (const wt of deptWorktrees) {
-				if (inspectWorktreeValidity(wt).valid) unmerged.push(wt);
-				else emptyDeptWts.push(wt);
-			}
-			if (unmerged.length > 0) {
-				this.setDepartmentAutoReleasePending(deptName, true);
-				const list = unmerged.map((wt) => `${wt.taskId} (${wt.branch || wt.path})`).join(", ");
-				return {
-					released: false,
-					deferred: true,
-					note: `[temp hold] Temporary department "${deptName}" still has unmerged worktree(s): ${list}; merge or drop them first and the temporary department will dissolve automatically.`,
-				};
-			}
-			// Persist the hold before the first await so a stop landing mid-settlement still leaves a durable marker for restart.
-			this.setDepartmentAutoReleasePending(deptName, true);
-			// Drop empty child worktrees before empty department worktrees (children first, deepest dept first).
-			for (const wt of [...emptyChildWts, ...emptyDeptWts]) {
-				if (this.host.stopped || this.host.closing) return { released: false };
-				const dropped = await this.host.settleWorktree(wt.taskId, "drop", { skipTempSweep: true });
-				if (!dropped.ok) {
-					this.setDepartmentAutoReleasePending(deptName, true);
-					return {
-						released: false,
-						deferred: true,
-						note: `[temp hold] Temporary department "${deptName}" auto-dissolve deferred: could not clean empty worktree ${wt.taskId} (${dropped.message}).`,
-					};
-				}
-			}
-
-			if (this.host.stopped || this.host.closing) return { released: false };
-			const now = Date.now();
-			const actor = options.actor ?? "boss";
-			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
-			const finalizeBoardsAndHandover = (
-				flushedByDept: ReadonlyMap<string, Array<{ file: ArchiveFile; path: string }>>,
-			): void => {
-				for (const d of subtreeDepts) {
-					const boardRead = readDepartmentBoardResult(this.host.paths, d.name);
-					const boardContent = boardRead.warning ? "" : boardRead.text;
-					const deptArchives = flushedByDept.get(d.name) ?? [];
-					if (deptArchives.length > 0 || boardContent.trim()) {
-						try {
-							writeDepartmentArchive(
-								this.host.paths,
-								d.name,
-								deptArchives,
-								`Temporary department "${d.name}" completed its mission and dissolved automatically.`,
-								{ board: boardRead.warning ?? boardContent },
-							);
-						} catch {
-							// Best-effort department archive; individual deliverables and task-history remain intact.
-						}
-					}
-					if (!boardRead.warning) removeDepartmentBoard(this.host.paths, d.name);
-					removeDepartmentBoardSnapshot(this.host.paths, d.name);
-					try {
-						clearDepartmentHandover(this.host.paths, d.name);
-					} catch {
-						// Best-effort handover cleanup.
-					}
-				}
-			};
-
-			if (memberNames.length === 0) {
-				try {
-					this.commitRosterChange((disk) => {
-						if (this.host.stopped || this.host.closing) {
-							throw new Error("runtime stopped; temporary department auto-dissolve skipped");
-						}
-						const liveRoot = departmentBy(disk, deptName);
-						if (!liveRoot || !liveRoot.temporary) {
-							throw new Error(`temporary department "${deptName}" no longer exists`);
-						}
-						for (const d of subtreeDepts) {
-							if (membersOf(disk, d.name).length > 0) {
-								throw new Error(`temporary department "${d.name}" received members concurrently`);
-							}
-						}
-						for (const d of subtreeDepts) {
-							if (departmentBy(disk, d.name)) dissolveDepartment(disk, d.name, now);
-						}
-					});
-				} catch {
-					return { released: false };
-				}
-				finalizeBoardsAndHandover(new Map());
-				if (actor !== "boss") this.host.markBossExternalStateChange();
-				this.host.broadcastMemberContexts(false);
-				this.host.onChange();
-				return {
-					released: true,
-					note: `[temp released] Temporary department "${deptName}" auto-dissolved (deliverables, archives, and history preserved).`,
-				};
-			}
-
-			const archives = subtreeMembers.map((m) =>
-				this.collectArchive(
-					m,
-					"suspend",
-					now,
-					now,
-					`Temporary department "${deptName}" completed its mission and dissolved automatically.`,
-				),
-			);
-
-			const out = await this.stopMemberWork(memberNames, (stopped, assigned) => {
-				let fired: Member[] = [];
-				let removedStopped: UnifiedTaskRecord[] = [];
-				this.commitRosterChange((disk) => {
-					if (this.host.stopped || this.host.closing) {
-						throw new Error("runtime stopped; temporary department auto-dissolve skipped");
-					}
-					const liveRoot = departmentBy(disk, deptName);
-					if (!liveRoot || !liveRoot.temporary) {
-						throw new Error(`temporary department "${deptName}" changed concurrently; auto-dissolve skipped`);
-					}
-					const liveSubtree = this.collectTemporarySubtreePostOrder(disk, deptName);
-					const liveSubtreeNames = new Set(liveSubtree.map((d) => d.name));
-					if (
-						liveSubtree.some((d) => !d.temporary || !subtreeDeptNames.has(d.name)) ||
-						liveSubtreeNames.size !== subtreeDeptNames.size
-					) {
-						throw new Error(`temporary department "${deptName}" subtree changed concurrently; auto-dissolve skipped`);
-					}
-					const liveMembers = liveSubtree.flatMap((d) => membersOf(disk, d.name));
-					if (liveMembers.length !== memberNames.length || liveMembers.some((m) => !memberNameSet.has(m.name))) {
-						throw new Error(`temporary department "${deptName}" roster changed concurrently; auto-dissolve skipped`);
-					}
-					for (const [mName, expectedGen] of memberGenerations) {
-						const live = disk.members[mName];
-						if (!live || (live.generation ?? 1) !== expectedGen || !live.temporary) {
-							throw new Error(`temporary member ${mName} changed concurrently; auto-dissolve skipped`);
-						}
-					}
-					const liveLedger = readTaskLedger(this.host.paths);
-					for (const rec of liveLedger.values()) {
-						if (!memberNameSet.has(rec.target)) continue;
-						const expectedGen = memberGenerations.get(rec.target) ?? 1;
-						if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
-						throw new Error(`temporary department "${deptName}" has new open task ${rec.taskId}; auto-dissolve skipped`);
-					}
-					fired = fireMembers(disk, this.host.paths, memberNames);
-					const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
-					for (const m of fired) archivedMap[m.name] = now;
-					disk.archived = archivedMap;
-					for (const d of subtreeDepts) {
-						if (departmentBy(disk, d.name)) dissolveDepartment(disk, d.name, now);
-					}
-				}, () => {
-					removedStopped = this.clearStoppedLedger(stopped, assigned);
-				});
-				this.flushStoppedTaskHistory(removedStopped, `temporary department "${deptName}" auto-dissolved`);
-				const flushedArchives = this.flushArchives(archives);
-				const flushedByDept = new Map<string, Array<{ file: ArchiveFile; path: string }>>();
-				for (const item of flushedArchives) {
-					const dName = item.file.department || deptName;
-					const list = flushedByDept.get(dName);
-					if (list) list.push(item);
-					else flushedByDept.set(dName, [item]);
-				}
-				finalizeBoardsAndHandover(flushedByDept);
-				for (const m of fired) {
-					this.host.handoverWaitBarrier(m.name, m.department);
-					this.host.memberSnapshots.delete(m.name);
-					this.host.pool.forget(m.name);
-					this.host.tracker.drop(m.name);
-				}
-				const firedNames = new Set(fired.map((m) => m.name));
-				this.host.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
-				this.host.emitViz({
-					kind: "roster_event",
-					action: "fired",
-					names: [...firedNames],
-					actor,
-					actorLabel,
-					details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-					note: `temporary department "${deptName}" auto-dissolved`,
-				});
-				if (actor !== "boss") this.host.markBossExternalStateChange();
-				this.host.broadcastMemberContexts(false);
-				this.host.checkWaitStalls();
-				this.host.onChange();
-				const who = fired.map((m) => `${m.codename}(${m.name})`).join(", ");
-				const subDepts = subtreeDepts.filter((d) => d.name !== deptName).map((d) => d.name);
-				const subNote = subDepts.length > 0 ? ` (including sub-department(s): ${subDepts.join(", ")})` : "";
-				return {
-					released: true,
-					note: `[temp released] Temporary department "${deptName}"${subNote} auto-dissolved (${who}; deliverables, archives, and history preserved).`,
-				};
-			}).catch(() => ({ released: false as const }));
-			return out;
-		} finally {
-			this.releasingTempTargets.delete(lockKey);
-		}
+		return autoDissolveTemporaryDepartmentForHost(this.host, this.temporaryReleaseHooks(), deptName, options);
 	}
 
-	/** Unified post-settlement hook (`finish_task(done)` & explorer auto-close) for temporary members and temporary departments. */
-	async releaseTemporaryAfterTask(
+	releaseTemporaryAfterTask(
 		target: string,
 		options: { actor?: string; triggeredByTaskId?: string } = {},
 	): Promise<{ released: boolean; deferred?: boolean; note?: string }> {
-		if (!target || target === "boss" || this.host.stopped || this.host.closing) return { released: false };
-		this.host.reload();
-		const member = this.host.team.members[target];
-		if (!member) return { released: false };
-		const deptName = departmentOf(member);
-		const dept = deptName ? departmentBy(this.host.team, deptName) : undefined;
-		if (dept?.temporary) {
-			if (member.role === "manager" && dept.manager === member.name) {
-				const parentTempPending = departmentAncestors(this.host.team, dept.name)
-					.filter((d) => d.temporary === true && d.autoReleasePending === true)
-					.map((d) => d.name);
-				const res = await this.autoDissolveTemporaryDepartment(dept.name, options);
-				if (res.released && parentTempPending.length > 0) {
-					const extraNotes = await this.sweepDeferredTemporaryReleases({
-						actor: options.actor,
-						departments: parentTempPending,
-					});
-					if (extraNotes.length > 0) {
-						return {
-							...res,
-							note: [res.note, ...extraNotes].filter(Boolean).join("\n"),
-						};
-					}
-				}
-				return res;
-			}
-			// Non-manager staff inside a temporary department stay warm until the temporary department's manager finishes.
-			// If this temporary department (or a temporary ancestor) was already waiting for subordinate tasks to settle, re-check it now.
-			const pendingDepts = [dept, ...departmentAncestors(this.host.team, dept.name)].filter(
-				(d) => d.temporary === true && d.autoReleasePending === true,
-			);
-			if (pendingDepts.length > 0) {
-				const notes = await this.sweepDeferredTemporaryReleases({
-					actor: options.actor,
-					departments: pendingDepts.map((d) => d.name),
-				});
-				if (notes.length > 0) {
-					return { released: true, note: notes.join("\n") };
-				}
-			}
-			return { released: false };
-		}
-		if (member.temporary) {
-			return this.autoReleaseTemporaryMember(member.name, options);
-		}
-		return { released: false };
+		return releaseTemporaryAfterTaskForHost(this.host, this.temporaryReleaseHooks(), target, options);
 	}
 
-	/** Re-check all deferred (`autoReleasePending`) temporary departments and members after a worktree settles or a `bg_task` finishes. */
-	async sweepDeferredTemporaryReleases(
+	sweepDeferredTemporaryReleases(
 		options: { actor?: string; members?: readonly string[]; departments?: readonly string[] } = {},
 	): Promise<string[]> {
-		if (this.host.stopped || this.host.closing) return [];
-		this.host.reload();
-		const notes: string[] = [];
-		const deptFilter = options.departments ? new Set(options.departments) : undefined;
-		const memberFilter = options.members ? new Set(options.members) : undefined;
-		const pendingDepts = this.host.team.departments
-			.filter((d) => d.temporary === true && d.autoReleasePending === true && (!deptFilter || deptFilter.has(d.name)))
-			.sort((a, b) => departmentDepth(this.host.team, b.name) - departmentDepth(this.host.team, a.name));
-		for (const dept of pendingDepts) {
-			const res = await this.autoDissolveTemporaryDepartment(dept.name, { actor: options.actor });
-			if (res.released && res.note) notes.push(res.note);
-		}
-		this.host.reload();
-		const pendingMembers = Object.values(this.host.team.members).filter(
-			(m) =>
-				m.temporary === true &&
-				m.autoReleasePending === true &&
-				!departmentBy(this.host.team, departmentOf(m))?.temporary &&
-				(!memberFilter || memberFilter.has(m.name)),
-		);
-		for (const member of pendingMembers) {
-			const res = await this.autoReleaseTemporaryMember(member.name, { actor: options.actor });
-			if (res.released && res.note) notes.push(res.note);
-		}
-		return notes;
+		return sweepDeferredTemporaryReleasesForHost(this.host, this.temporaryReleaseHooks(), options);
 	}
 }
