@@ -15,7 +15,12 @@ import {
 	isRecognizedVerificationCommand,
 	isTrustworthyVerificationCommand,
 } from "../../src/workflow/verification.js";
-import { readTaskVerification, verificationFileOf } from "../../src/workflow/verification-store.js";
+import {
+	readAllTaskVerifications,
+	readTaskVerification,
+	recordTaskVerification,
+	verificationFileOf,
+} from "../../src/workflow/verification-store.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -88,6 +93,20 @@ it("verification classifiers: accepts clean verification commands and rejects ex
 	expect(isTrustworthyVerificationCommand("git push origin master")).toBe(false);
 	expect(isTrustworthyVerificationCommand("pnpm test > /dev/null")).toBe(false);
 
+	// Pipes and background operators make the shell return the last pipeline/builtin status, not the verification exit code.
+	for (const cmd of [
+		"pnpm test | tail -20",
+		"pnpm test | cat",
+		"pnpm exec tsc --noEmit 2>&1 | tee log.txt",
+		"pnpm vitest run test/a.test.ts | head -5",
+		"pnpm test &",
+		"pnpm test & echo done",
+	]) {
+		expect(isTrustworthyVerificationCommand(cmd), `pipe/background must be rejected: ${cmd}`).toBe(false);
+	}
+	// Plain fd duplication is not a pipe/background operator and stays trusted.
+	expect(isTrustworthyVerificationCommand("pnpm test 2>&1")).toBe(true);
+
 	// Recognized commands (even without explicit acceptance.checks) vs arbitrary commands
 	expect(isRecognizedVerificationCommand("pnpm exec tsc --noEmit")).toBe(true);
 	expect(isRecognizedVerificationCommand("biome lint src")).toBe(true);
@@ -115,6 +134,13 @@ it("verification classifiers: accepts clean verification commands and rejects ex
 	];
 	expect(findReusableVerificationPass(entries, "  pnpm  exec   tsc --noEmit ", "fp-aaa")?.actor).toBe("hai");
 	expect(findReusableVerificationPass(entries, "pnpm exec tsc --noEmit", "fp-bbb")).toBeUndefined();
+	const untrustedEntries = [
+		{ ...entries[0]!, command: "pnpm test | tail -20", normalizedCommand: "pnpm test | tail -20" },
+		{ ...entries[0]!, command: "pnpm test &", normalizedCommand: "pnpm test &" },
+	];
+	expect(findReusableVerificationPass(untrustedEntries, "pnpm test | tail -20", "fp-aaa")).toBeUndefined();
+	expect(findReusableVerificationPass(untrustedEntries, "pnpm test &", "fp-aaa")).toBeUndefined();
+	expect(findReusableVerificationPass(entries, "pnpm test | tail -20", "fp-aaa")).toBeUndefined();
 
 	const freshBlock = formatVerificationBlock({ entries, liveFingerprint: "fp-aaa", now });
 	expect(freshBlock).toContain("[Verification]");
@@ -124,6 +150,87 @@ it("verification classifiers: accepts clean verification commands and rejects ex
 
 	const staleBlock = formatVerificationBlock({ entries, liveFingerprint: "fp-bbb", now });
 	expect(staleBlock).toContain("STALE (worktree changed");
+});
+
+it("verification cache: drops legacy pipe/background entries and refuses to record untrusted commands", () => {
+	const root = mkdtempSync(join(tmpdir(), "verify-untrusted-"));
+	tmpDirs.push(root);
+	const taskId = "t-legacy-untrusted";
+	mkdirSync(join(root, "verification"), { recursive: true });
+	const legacy = {
+		version: 1,
+		taskId,
+		entries: [
+			{
+				command: "pnpm exec tsc --noEmit",
+				normalizedCommand: "pnpm exec tsc --noEmit",
+				relCwd: ".",
+				fingerprint: "fp-aaa",
+				ok: true,
+				exitCode: 0,
+				durationMs: 100,
+				source: "worker",
+				at: 1000,
+			},
+			{
+				command: "pnpm test | tail -20",
+				normalizedCommand: "pnpm test | tail -20",
+				relCwd: ".",
+				fingerprint: "fp-aaa",
+				ok: true,
+				exitCode: 0,
+				durationMs: 100,
+				source: "worker",
+				at: 2000,
+			},
+			{
+				command: "pnpm test &",
+				normalizedCommand: "pnpm test &",
+				relCwd: ".",
+				fingerprint: "fp-aaa",
+				ok: true,
+				exitCode: 0,
+				durationMs: 100,
+				source: "worker",
+				at: 3000,
+			},
+		],
+	};
+	writeFileSync(verificationFileOf(root, taskId), JSON.stringify(legacy), "utf8");
+
+	const ledger = readTaskVerification({ root }, taskId);
+	expect(ledger.entries.map((e) => e.command)).toEqual(["pnpm exec tsc --noEmit"]);
+	expect(findReusableVerificationPass(ledger.entries, "pnpm test | tail -20", "fp-aaa")).toBeUndefined();
+	expect(findReusableVerificationPass(ledger.entries, "pnpm test &", "fp-aaa")).toBeUndefined();
+	expect(readAllTaskVerifications({ root })[0]?.entries.map((e) => e.command)).toEqual(["pnpm exec tsc --noEmit"]);
+
+	// Recording an untrusted command is a no-op for the reusable cache.
+	const afterUntrusted = recordTaskVerification({ root }, taskId, {
+		command: "pnpm test | tail -20",
+		relCwd: ".",
+		fingerprint: "fp-aaa",
+		ok: true,
+		exitCode: 0,
+		durationMs: 100,
+		source: "worker",
+		at: 4000,
+	});
+	expect(afterUntrusted.entries.map((e) => e.command)).toEqual(["pnpm exec tsc --noEmit"]);
+
+	// A later trusted record rewrites the ledger without the legacy untrusted entries; normal commands still cache.
+	const afterTrusted = recordTaskVerification({ root }, taskId, {
+		command: "pnpm vitest run test/a.test.ts",
+		relCwd: ".",
+		fingerprint: "fp-bbb",
+		ok: true,
+		exitCode: 0,
+		durationMs: 250,
+		source: "worker",
+		at: 5000,
+	});
+	expect(afterTrusted.entries.map((e) => e.command).sort()).toEqual(["pnpm exec tsc --noEmit", "pnpm vitest run test/a.test.ts"]);
+	const raw = JSON.parse(readFileSync(verificationFileOf(root, taskId), "utf8")) as { entries: Array<{ command: string }> };
+	expect(raw.entries.map((e) => e.command).sort()).toEqual(["pnpm exec tsc --noEmit", "pnpm vitest run test/a.test.ts"]);
 });
 
 it("worktree content fingerprint changes on unstaged, staged, untracked, lockfile, and HEAD mutations", () => {

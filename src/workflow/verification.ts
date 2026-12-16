@@ -50,7 +50,7 @@ const GIT_PUSH_RE = /(?:^|[\s;|&`(])git(?:\s+-[^\s]+)*\s+push\b/i;
  * Commands matching any of these are NEVER eligible for trusted verification caching.
  */
 const UNTRUSTWORTHY_SHELL_RE =
-	/(?:\|\|\s*(?:true|:|exit\s+0)\b|;\s*(?:true|:|exit\s+0)\b|\bset\s+\+e\b|\bexit\s+0\b|[`]|[$]\(|[><]\s*[^&]|&&|\|\||;|\n)/i;
+	/(?:\|\|\s*(?:true|:|exit\s+0)\b|;\s*(?:true|:|exit\s+0)\b|\bset\s+\+e\b|\bexit\s+0\b|[`]|[$]\(|[><]\s*[^&]|&&|\|\||;|\n|\||(?:^|[^&>])&(?![&>]))/i;
 
 /**
  * Env-var prefix overrides that could weaken or bypass test/lint checks (e.g. `SKIP_TESTS=1 pnpm test`).
@@ -83,7 +83,7 @@ export function normalizeVerificationCommand(raw: string): string {
 
 /**
  * True when `command` is a clean single verification command whose exit code cannot be trivially spoofed
- * (no `|| true`, `;`, `&&`, subshells, file redirects, env overrides, or `git push`).
+ * (no `|| true`, `;`, `&&`, pipes/background operators, subshells, file redirects, env overrides, or `git push`).
  */
 export function isTrustworthyVerificationCommand(raw: string): boolean {
 	const trimmed = raw.trim();
@@ -116,6 +116,8 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 		if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
 		const e = item as Record<string, unknown>;
 		if (typeof e.command !== "string" || !e.command.trim()) continue;
+		// Legacy ledgers may predate pipe/background rejection; never surface or reuse untrusted entries.
+		if (!isTrustworthyVerificationCommand(e.command)) continue;
 		if (typeof e.fingerprint !== "string" || !e.fingerprint.trim()) continue;
 		if (typeof e.ok !== "boolean") continue;
 		const source = typeof e.source === "string" && VERIFICATION_SOURCE_SET.has(e.source)
@@ -171,10 +173,11 @@ export function findReusableVerificationPass(
 ): WorktreeVerificationEntry | undefined {
 	if (!entries?.length || !liveFingerprint) return undefined;
 	const norm = normalizeVerificationCommand(command);
-	if (!norm) return undefined;
+	if (!norm || !isTrustworthyVerificationCommand(command)) return undefined;
 	let best: WorktreeVerificationEntry | undefined;
 	for (const entry of entries) {
 		if (!entry.ok) continue;
+		if (!isTrustworthyVerificationCommand(entry.command)) continue;
 		if (entry.fingerprint !== liveFingerprint) continue;
 		if (entry.normalizedCommand !== norm) continue;
 		if (entry.relCwd !== relCwd) continue;
@@ -224,6 +227,7 @@ export function formatVerificationBlock(options: FormatVerificationBlockOptions)
 	const required = (options.requiredChecks ?? []).map(normalizeVerificationCommand).filter(Boolean);
 	const byKey = new Map<string, WorktreeVerificationEntry>();
 	for (const entry of options.entries) {
+		if (!isTrustworthyVerificationCommand(entry.command)) continue;
 		const key = `${entry.relCwd}\0${entry.normalizedCommand}`;
 		const prev = byKey.get(key);
 		if (!prev || entry.at >= prev.at) byKey.set(key, entry);

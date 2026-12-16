@@ -11,6 +11,7 @@ import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { redactCommandSecrets } from "./report.js";
 import {
+	isTrustworthyVerificationCommand,
 	MAX_VERIFICATION_ENTRIES,
 	normalizeVerificationCommand,
 	normalizeVerificationLedgerLenient,
@@ -43,6 +44,10 @@ export function recordTaskVerification(
 	entry: Omit<WorktreeVerificationEntry, "normalizedCommand"> & { normalizedCommand?: string },
 ): WorktreeVerificationLedger {
 	const cleanCommand = redactCommandSecrets(entry.command).trim();
+	if (!isTrustworthyVerificationCommand(cleanCommand)) {
+		// Pipes/background/compound commands cannot prove verification success; never record them as cacheable passes.
+		return readTaskVerification(paths, taskId);
+	}
 	const normalizedCommand = normalizeVerificationCommand(entry.normalizedCommand ?? cleanCommand);
 	const relCwd = entry.relCwd.trim() || ".";
 	const sanitized: WorktreeVerificationEntry = {
