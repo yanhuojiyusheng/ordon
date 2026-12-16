@@ -19,6 +19,8 @@ import {
 import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/deliverable.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { activeLinkedReviewsForSubject } from "../../src/workflow/tasks/shared.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
 
 const cleanupDirs: string[] = [];
 const activeRuntimes: StewardRuntime[] = [];
@@ -482,6 +484,285 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	expect(rt.formatReadyQueue("boss")).toContain("ACCEPT (1)");
 	expect(rt.formatReadyQueue("boss")).toContain("Review passed (chen)");
 	expect(rt.formatCapacityFooter("boss")).not.toContain("[Hint] Idle reviewer capacity");
+});
+
+it("Active linked review protects the reviewed version: finish/rework refused, while explicit cancel, batch cancel, and recovery paths stay open", async () => {
+	// Helper predicate: queued reviews protect too; wrap-up (reportedDone) reviews do not.
+	const now = Date.now();
+	const synthetic = new Map([
+		["subject", { taskId: "subject", target: "w1", assigner: "boss", state: "pending_review", text: "t", reportPath: "/tmp/r", createdAt: now }],
+		["rev-active", { taskId: "rev-active", target: "chen", assigner: "boss", reviewOf: "subject", reviewOfVersion: 1, state: "active", text: "r", reportPath: "/tmp/r1", createdAt: now + 1 }],
+		["rev-queued", { taskId: "rev-queued", target: "ning", assigner: "boss", reviewOf: "subject", reviewOfVersion: 1, state: "queued", text: "r", reportPath: "/tmp/r2", createdAt: now + 2 }],
+		["rev-wrapup", { taskId: "rev-wrapup", target: "le", assigner: "boss", reviewOf: "subject", reviewOfVersion: 1, state: "active", reportedDone: true, text: "r", reportPath: "/tmp/r3", createdAt: now + 3 }],
+	]) as unknown as ReadonlyMap<string, import("../../src/workflow/runtime-types.ts").AssignedTaskRecord>;
+	expect(activeLinkedReviewsForSubject(synthetic, "subject").map((r) => r.taskId)).toEqual(["rev-active", "rev-queued"]);
+
+	const dir = freshGitRepo("review-version-protect");
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-review-protect",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => true,
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Bai", role: "worker", department: "" },
+		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const reviewGates: Array<ReturnType<typeof deferred<{ status: "done"; text: string }>>> = [];
+	const capturedReviewPrompts: string[] = [];
+	let w1Hold: ReturnType<typeof deferred<{ status: "done"; text: string }>> | undefined;
+	rt.pool.runTask = async (member, text) => {
+		if (member === "w1") {
+			if (w1Hold) return await w1Hold.promise;
+			const active = rt.assignedTasksOf("w1").find((t) => t.state === "active");
+			if (active) {
+				const wtDir = boundDirs.get("w1") ?? dir;
+				writeFileSync(join(wtDir, `app-${active.taskId}.ts`), "export const v = 2;\n", "utf8");
+				const fields = { summary: `Updated app for ${active.taskId}` };
+				await rt.handleMemberRpc("w1", {
+					kind: "deliver",
+					requestId: `del-${active.taskId}-${Date.now()}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields,
+					body: renderDeliverableBody(fields),
+				});
+			}
+			return { status: "done", text: "worker delivered" };
+		}
+		capturedReviewPrompts.push(text);
+		const gate = deferred<{ status: "done"; text: string }>();
+		reviewGates.push(gate);
+		return await gate.promise;
+	};
+
+	const createTool = createCreateTaskTool(() => rt);
+	const makeSubject = async (suffix: string): Promise<string> => {
+		const res = await createTool.execute(
+			`tc-sub-${suffix}`,
+			{ target: "w1", title: `Bump ${suffix}`, goal: `Update app for ${suffix}`, isolate: true },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		const id = (res.details as { taskId: string }).taskId;
+		await waitFor(() => rt.assignedTasksOf("w1").some((t) => t.taskId === id && t.state === "pending_review"));
+		await rt.settlePending(5_000);
+		return id;
+	};
+	const makeReview = async (subjectId: string, requestId: string): Promise<string> => {
+		const before = reviewGates.length;
+		const res = await createTool.execute(requestId, { target: "chen", reviewOf: subjectId }, undefined, undefined, {} as never);
+		expect(res.isError).toBeFalsy();
+		const id = (res.details as { taskId: string }).taskId;
+		await waitFor(() => reviewGates.length === before + 1);
+		return id;
+	};
+
+	// Phase A: active review refuses both finish_task(done) and rework_task on the reviewed version.
+	const subject1 = await makeSubject("a");
+	const rev1 = await makeReview(subject1, "tc-rev-a");
+	const finishRefused = await rt.finishTask("boss", subject1, { outcome: "done" });
+	expect(finishRefused.ok).toBe(false);
+	expect(finishRefused.message).toContain("Cannot mark task");
+	expect(finishRefused.message).toContain(rev1);
+	expect(finishRefused.message).toContain(`finish_task({ taskId: "${rev1}", outcome: "cancelled" })`);
+	const reworkRefused = await rt.reworkTask("boss", subject1, "Try reworking mid-review");
+	expect(reworkRefused.ok).toBe(false);
+	expect(reworkRefused.message).toContain("Cannot send task");
+	expect(reworkRefused.message).toContain(rev1);
+	expect(rt.assignedTasksOf("w1").find((t) => t.taskId === subject1)?.state).toBe("pending_review");
+	expect(rt.formatReadyQueue("boss")).toContain("REVIEWING (1)");
+	// Cancelling the review restores ACCEPT and makes the subject reworkable again (recovery path).
+	const cancelRevP = rt.finishTask("boss", rev1, { outcome: "cancelled" });
+	reviewGates[0]!.resolve({ status: "done", text: "reviewer stopped" });
+	const cancelRev = await cancelRevP;
+	expect(cancelRev.ok).toBe(true);
+	expect(rt.formatReadyQueue("boss")).toContain("ACCEPT (1)");
+	w1Hold = deferred();
+	const reworked = await rt.reworkTask("boss", subject1, "Resume after review cancelled");
+	expect(reworked.ok).toBe(true);
+	w1Hold.resolve({ status: "done", text: "rework turn ended" });
+	w1Hold = undefined;
+	await rt.settlePending(5_000);
+	const cancelSubject1 = await rt.finishTask("boss", subject1, { outcome: "cancelled" });
+	expect(cancelSubject1.ok).toBe(true);
+
+	// Phase B: explicitly cancelling the subject succeeds and cascade-cancels its open linked review.
+	const subject2 = await makeSubject("b");
+	const rev2 = await makeReview(subject2, "tc-rev-b");
+	expect(rt.assignedTasksOf("chen").some((t) => t.taskId === rev2 && t.state === "active")).toBe(true);
+	const cancelSubjectP = rt.finishTask("boss", subject2, { outcome: "cancelled" });
+	reviewGates[1]!.resolve({ status: "done", text: "reviewer stopped" });
+	const cancelledSubject = await cancelSubjectP;
+	expect(cancelledSubject.ok).toBe(true);
+	expect(cancelledSubject.message).toContain(`Cancelled 1 linked review task(s): ${rev2}`);
+	expect(rt.assignedTasksOf("w1").some((t) => t.taskId === subject2)).toBe(false);
+	expect(rt.assignedTasksOf("chen").some((t) => t.taskId === rev2)).toBe(false);
+
+	// Phase C: batch cancel including the subject and the active review succeeds as well.
+	const subject3 = await makeSubject("c");
+	const rev3 = await makeReview(subject3, "tc-rev-c");
+	const batchP = rt.finishTasks("boss", [subject3, rev3], { outcome: "cancelled" });
+	reviewGates[2]!.resolve({ status: "done", text: "reviewer stopped" });
+	const batch = await batchP;
+	expect(batch.ok).toBe(true);
+	expect(batch.results).toHaveLength(2);
+	expect(batch.results.every((item) => item.ok)).toBe(true);
+	expect(rt.assignedTasksOf("w1").some((t) => t.taskId === subject3)).toBe(false);
+	expect(rt.assignedTasksOf("chen").some((t) => t.taskId === rev3)).toBe(false);
+	expect(capturedReviewPrompts.length).toBeGreaterThanOrEqual(3);
+});
+
+it("Explicit cancellation of an auto acceptance review clears the subject's acceptanceState and releases boss wait", async () => {
+	const dir = freshGitRepo("acceptance-review-cancel");
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-acc-review-cancel",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => true,
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Bai", role: "worker", department: "" },
+		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done"; text: string }>>>();
+	rt.pool.runTask = async (member) => {
+		const gate = deferred<{ status: "done"; text: string }>();
+		gates.set(member, gate);
+		return await gate.promise;
+	};
+	rt.start();
+	const task = await rt.createTask("w1", "Implement feature", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required" },
+	});
+	await waitFor(() => gates.has("w1"));
+	writeFileSync(join(boundDirs.get("w1")!, "app.ts"), "export const v = 3;\n", "utf8");
+	const fields = { summary: "Implemented version 3" };
+	await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-acc-cancel",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	gates.get("w1")!.resolve({ status: "done", text: "worker delivered" });
+	await waitFor(() => {
+		const acc = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+		return acc?.stage === "reviewing" && Boolean(acc.reviewTaskId) && gates.has("chen");
+	});
+	const reviewTaskId = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.reviewTaskId!;
+	expect(rt.getTaskText({ taskId: task.taskId })).toContain("Acceptance: reviewing");
+	expect(rt.checkBossWait({ tasks: [task.taskId], mode: "all" }).allowed).toBe(true);
+	const cancelP = rt.finishTask("boss", reviewTaskId, { outcome: "cancelled" });
+	gates.get("chen")!.resolve({ status: "done", text: "review stopped" });
+	const cancelRes = await cancelP;
+	expect(cancelRes.ok, cancelRes.message).toBe(true);
+	const after = readTaskLedger(rt.paths);
+	expect(after.get(task.taskId)?.state).toBe("pending_review");
+	expect(after.get(task.taskId)?.acceptanceState).toBeUndefined();
+	expect(rt.getTaskText({ taskId: task.taskId })).not.toContain("Acceptance:");
+	expect(rt.checkBossWait({ tasks: [task.taskId], mode: "all" }).allowed).toBe(false);
+});
+
+it("finish_task(merge: true) rechecks active linked reviews before merging after the wrap-up wait", async () => {
+	const dir = freshGitRepo("merge-preflight-review-race");
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-merge-preflight-race",
+			idleCoalesceMs: 0,
+			deliverToBoss: () => true,
+		}),
+	);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Bai", role: "worker", department: "" },
+		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done"; text: string }>>>();
+	rt.pool.runTask = async (member) => {
+		const gate = deferred<{ status: "done"; text: string }>();
+		gates.set(member, gate);
+		return await gate.promise;
+	};
+	rt.start();
+	const task = await rt.createTask("w1", "Implement merge race", undefined, undefined, { isolate: true });
+	await waitFor(() => gates.has("w1"));
+	writeFileSync(join(boundDirs.get("w1")!, "app.ts"), "export const v = 3;\n", "utf8");
+	const fields = { summary: "Implemented version 3" };
+	await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-merge-race",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	await waitFor(() => {
+		const rec = readTaskLedger(rt.paths).get(task.taskId);
+		return rec?.state === "pending_review" && rec.reportedDone === true;
+	});
+	const finishP = rt.finishTask("boss", task.taskId, { merge: true, wrapUpWaitMs: 5_000 });
+	await new Promise((r) => setTimeout(r, 50));
+	const createTool = createCreateTaskTool(() => rt);
+	const reviewRes = await createTool.execute(
+		"tc-rev-merge-race",
+		{ target: "chen", reviewOf: task.taskId },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(reviewRes.isError).toBeFalsy();
+	const reviewId = (reviewRes.details as { taskId: string }).taskId;
+	gates.get("w1")!.resolve({ status: "done", text: "closing turn ended" });
+	const finishRes = await finishP;
+	expect(finishRes.ok).toBe(false);
+	expect(finishRes.message).toContain("Cannot mark task");
+	expect(finishRes.message).toContain(reviewId);
+	expect(finishRes.message).not.toContain("[merge already applied]");
+	expect(gitIn(dir, "show", "master:app.ts")).toContain("v = 1");
+	const ledger = readTaskLedger(rt.paths);
+	expect(ledger.get(task.taskId)?.state).toBe("pending_review");
+	expect(ledger.get(reviewId)?.reviewOf).toBe(task.taskId);
+	// Cleanup the open linked review and subject before afterEach teardown.
+	if (gates.has("chen")) gates.get("chen")!.resolve({ status: "done", text: "review stopped" });
+	const cancelReview = await rt.finishTask("boss", reviewId, { outcome: "cancelled" });
+	expect(cancelReview.ok, cancelReview.message).toBe(true);
+	const cancelSubject = await rt.finishTask("boss", task.taskId, { outcome: "cancelled" });
+	expect(cancelSubject.ok, cancelSubject.message).toBe(true);
 });
 
 it("Manager create_task({ reviewOf }) over member_rpc: enforces scope, updates disk READY queue, and auto-releases temporary reviewer", async () => {

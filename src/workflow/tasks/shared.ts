@@ -56,6 +56,54 @@ export type PendingWithDir = QueuedTask & { dirReady?: boolean };
  */
 export type StartGate = { kind: "stale"; reason: string } | { kind: "delivered" } | undefined;
 
+/** Whether `rec` is a live linked review (`create_task({ reviewOf })`) that currently protects its subject version: active or queued, not in wrap-up. Mirrors the REVIEWING predicate in capacity/query. */
+export function isActiveLinkedReviewTask(rec: AssignedTaskRecord, subjectId: string): boolean {
+	return rec.reviewOf?.trim() === subjectId && (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
+}
+
+/** Active/queued linked review tasks targeting `subjectId`, in a stable order. */
+export function activeLinkedReviewsForSubject(
+	tasks: ReadonlyMap<string, AssignedTaskRecord>,
+	subjectId: string,
+): AssignedTaskRecord[] {
+	return [...tasks.values()]
+		.filter((rec) => isActiveLinkedReviewTask(rec, subjectId))
+		.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.taskId.localeCompare(b.taskId));
+}
+
+/** Every live linked review task targeting `subjectId` (any open state), used when a cancelled subject also cancels its reviews. */
+export function openLinkedReviewsForSubject(
+	tasks: ReadonlyMap<string, AssignedTaskRecord>,
+	subjectId: string,
+): AssignedTaskRecord[] {
+	return [...tasks.values()]
+		.filter((rec) => rec.taskId !== subjectId && rec.reviewOf?.trim() === subjectId)
+		.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0) || a.taskId.localeCompare(b.taskId));
+}
+
+/** Actionable refusal shared by finish_task(done) and rework_task while a formal linked review is active or queued. */
+export function activeReviewRefusalMessage(
+	action: "finish" | "rework",
+	subjectId: string,
+	reviews: readonly AssignedTaskRecord[],
+	labelOf: (target: string) => string,
+): string {
+	const listed = reviews
+		.map((r) => {
+			const ver = r.reviewOfVersion && r.reviewOfVersion >= 1 ? ` of v${r.reviewOfVersion}` : "";
+			return `${r.taskId} (${r.state}${ver}, assigned to ${labelOf(r.target)})`;
+		})
+		.join(", ");
+	const lead =
+		action === "finish"
+			? `Cannot mark task ${subjectId} done while a formal review of this version is still active or queued (${listed});`
+			: `Cannot send task ${subjectId} back for rework while a formal review of this version is still active or queued (${listed});`;
+	const cancelReview = reviews[0]
+		? `cancel the review task first with finish_task({ taskId: "${reviews[0].taskId}", outcome: "cancelled" })`
+		: "cancel the linked review task first with finish_task({ outcome: \"cancelled\" })";
+	return `${lead} wait for the review to finish, ${cancelReview}, or cancel this task with finish_task({ taskId: "${subjectId}", outcome: "cancelled" }).`;
+}
+
 /** Clean up the half-written tmp of a persisted report (called when rename fails or another in-process publish fails); a deletion failure does not affect finish/delivery semantics. */
 export function cleanupReportTmp(reportPath: string): void {
 	try {

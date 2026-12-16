@@ -37,6 +37,7 @@ import {
 	type TaskHistoryRecord,
 } from "../task-history.js";
 import { lockTaskSession, readTasks } from "../task-journal.js";
+import { bumpTaskStateRevision } from "../task-store.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection } from "../task-plan.js";
 import { isUserDirectDispatch } from "../user-origin.js";
 import { summarizeDuplicateVerifications } from "../scheduling-cost.js";
@@ -48,7 +49,13 @@ import {
 	pendingGitState,
 	type WorktreeMergeStrategy,
 } from "../worktree.js";
-import { cleanupReportTmp, type MutateAssignedTasksFn } from "./shared.js";
+import {
+	activeLinkedReviewsForSubject,
+	activeReviewRefusalMessage,
+	cleanupReportTmp,
+	openLinkedReviewsForSubject,
+	type MutateAssignedTasksFn,
+} from "./shared.js";
 
 /**
  * Row fingerprint from the finish stage 1 snapshot → in-lock recheck in stage 2 (only fields another foreground action can change):
@@ -419,6 +426,16 @@ async function finishTaskLocked(
 			message: "Refused: strategy and message on finish_task require merge: true.",
 		};
 	}
+	const reviewLabelOf = (t: string): string => (t === "boss" ? "boss" : host.codenameOf(t));
+	if (outcome === "done") {
+		const activeReviews = activeLinkedReviewsForSubject(host.assignedTasks, cleanId);
+		if (activeReviews.length > 0) {
+			return {
+				ok: false,
+				message: activeReviewRefusalMessage("finish", cleanId, activeReviews, reviewLabelOf),
+			};
+		}
+	}
 	host.cancelAcceptanceForTask(cleanId);
 	if (actor !== "boss" && (options.strategy || options.message?.trim())) {
 		return {
@@ -519,6 +536,10 @@ async function finishTaskLocked(
 		const preCollected = collectOpenDescendants(host.assignedTasks, target);
 		if (!preCollected.ok) return { ok: false, message: preCollected.error };
 		preCancelDescendantIds = preCollected.descendants.map((d) => d.taskId);
+	}
+	let preCancelReviewIds: string[] = [];
+	if (outcome === "cancelled") {
+		preCancelReviewIds = openLinkedReviewsForSubject(host.assignedTasks, cleanId).map((r) => r.taskId);
 	}
 
 	const checkUnsettledWorktree = (liveTarget: string): string | undefined => {
@@ -672,6 +693,13 @@ async function finishTaskLocked(
 						preflightRefusal = {
 							message: `Settlement refused: ${probeGeneration.reason ?? "finish_task refused"}`,
 							...(probeGeneration.reasonZh ? { messageZh: `结单被拒：${probeGeneration.reasonZh}` } : {}),
+						};
+						throw new Error(preflightRefusal.message);
+					}
+					const preflightReviews = activeLinkedReviewsForSubject(tasks, cleanId);
+					if (preflightReviews.length > 0) {
+						preflightRefusal = {
+							message: activeReviewRefusalMessage("finish", cleanId, preflightReviews, reviewLabelOf),
 						};
 						throw new Error(preflightRefusal.message);
 					}
@@ -943,6 +971,13 @@ async function finishTaskLocked(
 					return undefined;
 				}
 			}
+			if (outcome === "done") {
+				const liveReviews = activeLinkedReviewsForSubject(tasks, cleanId);
+				if (liveReviews.length > 0) {
+					rejectedReason = activeReviewRefusalMessage("finish", cleanId, liveReviews, reviewLabelOf);
+					return undefined;
+				}
+			}
 			const liveDescendantBlock = checkOpenDescendants(tasks, live.target);
 			if (liveDescendantBlock) {
 				rejectedReason = liveDescendantBlock;
@@ -954,6 +989,17 @@ async function finishTaskLocked(
 				return undefined;
 			}
 			const closedPlan = outcome === "done" ? autoCompleteFinalPlanStep(live.plan, finishedAt) : live.plan;
+			if (outcome === "cancelled" && live.reviewOf) {
+				const subject = tasks.get(live.reviewOf.trim());
+				if (
+					subject?.acceptanceState &&
+					(subject.acceptanceState.reviewTaskId === cleanId ||
+						(subject.acceptanceState.stage === "reviewing" && !subject.acceptanceState.reviewTaskId))
+				) {
+					delete subject.acceptanceState;
+					bumpTaskStateRevision(subject);
+				}
+			}
 			const snap: AssignedTaskRecord = {
 				...live,
 				...(closedPlan ? { plan: closedPlan } : {}),
@@ -1355,9 +1401,39 @@ async function finishTaskLocked(
 			}
 		}
 	}
+	const cancelledReviewTaskIds: string[] = [];
+	const reviewCancelFailures: string[] = [];
+	if (outcome === "cancelled") {
+		host.reload();
+		const reviewIds = new Set<string>(preCancelReviewIds);
+		for (const r of openLinkedReviewsForSubject(host.assignedTasks, cleanId)) reviewIds.add(r.taskId);
+		reviewIds.delete(cleanId);
+		for (const id of cascadedTaskIds) reviewIds.delete(id);
+		if (reviewIds.size > 0) {
+			const orderedReviews = orderBatchFinishIds(host, [...reviewIds]);
+			const reviewSummary = `Reviewed task ${cleanId} was cancelled by ${actorLabel}`;
+			for (const reviewId of orderedReviews) {
+				if (!host.assignedTasks.has(reviewId) && !host.pending.has(reviewId)) continue;
+				const reviewRes = await finishTaskForHost(host, hooks, actor, reviewId, {
+					outcome: "cancelled",
+					summary: reviewSummary,
+					wrapUpWaitMs: options.wrapUpWaitMs,
+					actorGeneration: options.actorGeneration,
+					cascade: false,
+					cascadeFromParent: cleanId,
+				});
+				if (reviewRes.ok) cancelledReviewTaskIds.push(reviewId);
+				else reviewCancelFailures.push(`${reviewId}: ${reviewRes.message}`);
+			}
+		}
+	}
+	const cascadedTaskIdsAll = [...cascadedTaskIds, ...cancelledReviewTaskIds];
 	const cascadeNoteParts: string[] = [];
 	if (cascadedTaskIds.length > 0) {
 		cascadeNoteParts.push(`Cascade-cancelled ${cascadedTaskIds.length} descendant task(s): ${cascadedTaskIds.join(", ")}.`);
+	}
+	if (cancelledReviewTaskIds.length > 0) {
+		cascadeNoteParts.push(`Cancelled ${cancelledReviewTaskIds.length} linked review task(s): ${cancelledReviewTaskIds.join(", ")}.`);
 	}
 	if (cascadeFailures.length > 0) {
 		const preview = cascadeFailures.slice(0, 3).join("; ");
@@ -1365,6 +1441,13 @@ async function finishTaskLocked(
 			`WARNING: ${cascadeFailures.length} descendant task(s) could not be cascade-cancelled (${preview}${cascadeFailures.length > 3 ? "…" : ""}).`,
 		);
 		host.onWarning(`Cascade cancellation for ${cleanId} left ${cascadeFailures.length} descendant(s) open: ${preview}`);
+	}
+	if (reviewCancelFailures.length > 0) {
+		const preview = reviewCancelFailures.slice(0, 3).join("; ");
+		cascadeNoteParts.push(
+			`WARNING: ${reviewCancelFailures.length} linked review task(s) could not be cancelled (${preview}${reviewCancelFailures.length > 3 ? "…" : ""}).`,
+		);
+		host.onWarning(`Cancelling ${cleanId} left ${reviewCancelFailures.length} linked review task(s) open: ${preview}`);
 	}
 	const cascadeNote = cascadeNoteParts.length > 0 ? `\n${cascadeNoteParts.join(" ")}` : "";
 
@@ -1438,7 +1521,7 @@ async function finishTaskLocked(
 			codename: "boss",
 			outcome,
 			...(closeReportWarning ? {} : { reportPath }),
-			...(cascadedTaskIds.length > 0 ? { cascadedTaskIds } : {}),
+			...(cascadedTaskIdsAll.length > 0 ? { cascadedTaskIds: cascadedTaskIdsAll } : {}),
 			message: `Root task ${cleanId} ${actionLabel}${closeReportWarning ? "" : ` (report: ${reportPath})`}.${cascadeNote}${cleanupNote}`,
 		};
 	}
@@ -1537,7 +1620,7 @@ async function finishTaskLocked(
 		codename,
 		outcome,
 		...(closeReportWarning ? {} : { reportPath }),
-		...(cascadedTaskIds.length > 0 ? { cascadedTaskIds } : {}),
+		...(cascadedTaskIdsAll.length > 0 ? { cascadedTaskIds: cascadedTaskIdsAll } : {}),
 		message: `Task ${cleanId} of ${codename} ${actionLabel}${
 			closeReportWarning ? "" : ` (removed from their [TASKS] status block; report: ${reportPath})`
 		}.${mergeNote}${cascadeNote}${depNote}${worktreeHint}${tempNote}`,

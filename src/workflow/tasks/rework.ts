@@ -27,7 +27,12 @@ import {
 } from "../task-store.js";
 import type { UsageSnapshot } from "../task-usage.js";
 import type { WorktreeRecord } from "../worktree.js";
-import type { MutateAssignedTasksFn, PendingWithDir } from "./shared.js";
+import {
+	activeLinkedReviewsForSubject,
+	activeReviewRefusalMessage,
+	type MutateAssignedTasksFn,
+	type PendingWithDir,
+} from "./shared.js";
 
 /** Whether the body explicitly mentions a given id/branch name (so t1 does not wrongly match t10). */
 function mentionsIdentifier(text: string, id: string): boolean {
@@ -750,6 +755,17 @@ export async function reworkTaskForHost(
 			message: `Task ${taskId} is in state ${initialRec.state} and has not started; use update_task to change the requirements.`,
 		};
 	}
+	const reviewLabelOf = (t: string): string => (t === "boss" ? "boss" : host.codenameOf(t));
+	if (initialRec.state === "pending_review") {
+		const activeReviews = activeLinkedReviewsForSubject(host.assignedTasks, taskId);
+		if (activeReviews.length > 0) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: activeReviewRefusalMessage("rework", taskId, activeReviews, reviewLabelOf),
+			};
+		}
+	}
 
 	const wtRecord = host.worktreeOf(taskId);
 	const wt = wtRecord && existsSync(wtRecord.path) ? wtRecord : undefined;
@@ -872,6 +888,19 @@ export async function reworkTaskForHost(
 			}
 			if (!canReworkRow(liveTeam, from, rec, true)) {
 				return { id: taskId, kind: "R6", plan, delivery: "defer", why: "mismatch" };
+			}
+			if (rec.state === "pending_review") {
+				const activeReviews = activeLinkedReviewsForSubject(tasks, taskId);
+				if (activeReviews.length > 0) {
+					return {
+						id: taskId,
+						kind: "R6",
+						plan,
+						delivery: "defer",
+						why: "review-active",
+						detail: activeReviewRefusalMessage("rework", taskId, activeReviews, reviewLabelOf),
+					};
+				}
 			}
 			if (sessionId) delete rec.worktreeClaim;
 			else if (plan.wt && !rec.run) {
@@ -1143,6 +1172,20 @@ export async function reworkTaskForHost(
 	}
 
 	if (outcome.kind === "R6") {
+		if (outcome.why === "review-active") {
+			return {
+				ok: false,
+				status: "blocked",
+				message:
+					outcome.detail ??
+					activeReviewRefusalMessage(
+						"rework",
+						taskId,
+						activeLinkedReviewsForSubject(host.assignedTasks, taskId),
+						reviewLabelOf,
+					),
+			};
+		}
 		const why =
 			outcome.why === "mismatch"
 				? "ownership changed / reassigned"
