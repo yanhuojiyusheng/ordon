@@ -217,6 +217,171 @@ it("deliver: a deliverable receipt parked in the idle steer batch clears its pen
 	}
 });
 
+// ---------------------------------------------------------------- Foreground: useConfigNotifyCoalesce must not disable the manager idle coalesce window
+it("useConfigNotifyCoalesce: an idle manager still merges an urgent blocker and a progress note within idleCoalesceMs while boss blockers stay immediate", async () => {
+	// Red/green: with `useConfigNotifyCoalesce: true` the foreground extension also sets `idleCoalesceMs: 120`, but the config branch returned
+	// 0ms for every non-ordinary delivery, so the manager idle steer batch never armed and each report became its own immediate insert.
+	const dir = mkdtempSync(join(tmpdir(), "steward-steer-config-coalesce-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+
+		const inserts: InsertRecord[] = [];
+		const bossDelivered: string[] = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				bossDelivered.push(text);
+				return true;
+			},
+			idleCoalesceMs: 120,
+			useConfigNotifyCoalesce: true,
+		});
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text, _deliveryId, streaming) => {
+			inserts.push({ name, text, streaming } as InsertRecord);
+			return "";
+		};
+		runtime.start();
+		const handler = eventHandlerOf(runtime);
+
+		sendReport(handler, "blocker", "urgent blocker");
+		sendReport(handler, "progress", "progress note");
+		expect(internals(runtime).steerBatcher.count("m1"), "the blocker should sit in the steer batch").toBe(1);
+		expect(internals(runtime).followUpBatcher.count("m1"), "the progress should fold into the follow-up batch").toBe(1);
+		expect(inserts.filter((item) => item.name === "m1"), `nothing should be inserted before the idle window elapses: ${JSON.stringify(inserts)}`).toHaveLength(0);
+
+		await tick(250);
+		const toManager = inserts.filter((item) => item.name === "m1");
+		expect(toManager.length, `the idle window must merge both messages into one insert: ${JSON.stringify(inserts)}`).toBe(1);
+		expect(toManager[0]?.text).toContain("urgent blocker");
+		expect(toManager[0]?.text).toContain("progress note");
+
+		// The 120ms idle window must never leak into the boss queue: a blocker is still 0ms immediate.
+		bossDelivered.length = 0;
+		runtime.announceToBoss("[ACCEPT BLOCKED] t-boss-blocked conflict", true, {
+			taskId: "t-boss-blocked",
+			deferrable: false,
+			eventType: "blocker",
+		});
+		expect(bossDelivered.length, "a boss blocker must stay 0ms immediate even when idleCoalesceMs is set").toBe(1);
+		expect(bossDelivered[0]).toContain("t-boss-blocked");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 0 semantics: notifyCoalesceMs=0 is boss-config off, never an idleCoalesceMs fallback
+it("notifyCoalesceMs 0: boss ordinary deliveries go out at 0ms while manager idle coalescing still honors idleCoalesceMs", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-steer-zero-notify-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+
+		const inserts: InsertRecord[] = [];
+		const delivered: string[] = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: (text) => {
+				delivered.push(text);
+				return true;
+			},
+			idleCoalesceMs: 120,
+			useConfigNotifyCoalesce: true,
+		});
+		runtime.updateConfig({ notifyCoalesceMs: 0 });
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text) => {
+			inserts.push({ name, text } as InsertRecord);
+			return "";
+		};
+		runtime.start();
+		const handler = eventHandlerOf(runtime);
+
+		// 0 = off for the boss-facing config window: immediate delivery, not a silent fallback to the 120ms idleCoalesceMs.
+		delivered.length = 0;
+		runtime.announceToBoss("[ACCEPT] t-zero ready", false, {
+			taskId: "t-zero",
+			deferrable: true,
+			eventType: "delivery",
+		});
+		expect(delivered.length, "notifyCoalesceMs = 0 must deliver ordinary boss deliveries immediately").toBe(1);
+		expect(delivered[0]).toContain("t-zero");
+
+		// The manager idle micro-batch is governed by idleCoalesceMs only, so it keeps working with the boss window off.
+		sendReport(handler, "blocker", "urgent blocker");
+		sendReport(handler, "progress", "progress note");
+		expect(inserts.filter((item) => item.name === "m1"), "the manager batch must wait for the idle window").toHaveLength(0);
+		await tick(250);
+		const toManager = inserts.filter((item) => item.name === "m1");
+		expect(toManager.length, `manager idle coalescing is independent of notifyCoalesceMs: ${JSON.stringify(inserts)}`).toBe(1);
+		expect(toManager[0]?.text).toContain("urgent blocker");
+		expect(toManager[0]?.text).toContain("progress note");
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// ---------------------------------------------------------------- 0 semantics: idleCoalesceMs=0 disables the manager idle window
+it("idleCoalesceMs 0: an idle manager's urgent blocker delivers immediately as a steer even with useConfigNotifyCoalesce", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-steer-zero-idle-"));
+	try {
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Ada", role: "manager", department: "docs" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "docs" },
+		]);
+		alignDepartments(team);
+		saveTeam(paths, team);
+
+		const inserts: InsertRecord[] = [];
+		const runtime = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => {},
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: true,
+		});
+		runtime.tracker.hydrate();
+		runtime.pool.setContext = async () => {};
+		runtime.pool.insert = async (name, text, _deliveryId, streaming) => {
+			inserts.push({ name, text, streaming } as InsertRecord);
+			return "";
+		};
+		runtime.start();
+		const handler = eventHandlerOf(runtime);
+
+		sendReport(handler, "blocker", "urgent blocker");
+		const toManager = inserts.filter((item) => item.name === "m1");
+		expect(toManager.length, `idleCoalesceMs = 0 must deliver immediately without batching: ${JSON.stringify(inserts)}`).toBe(1);
+		expect(toManager[0]?.text).toContain("urgent blocker");
+		expect(toManager[0]?.streaming, "an unbatched urgent manager report steers immediately").toBe("steer");
+		expect(internals(runtime).steerBatcher.count("m1"), "nothing should remain parked in the steer batch").toBe(0);
+		runtime.stop();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 // ---------------------------------------------------------------- Deliver: the marker comes from the real commit path and is recovered once
 it("deliver: a receipt that never reached the superior keeps the durable marker, and the replay recovers it exactly once", async () => {
 	// Red/green: the marker written inside the in-lock registration is the only thing that lets an interrupted submission's notice be recovered.

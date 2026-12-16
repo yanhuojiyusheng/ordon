@@ -161,6 +161,7 @@ export interface SubmissionHooks {
 		items: readonly QueuedFollowUp[],
 	): { live: QueuedFollowUp[]; dropped: QueuedFollowUp[] };
 	markReceiptsDoneFor(items: readonly QueuedFollowUp[]): void;
+	/** Manager idle coalesce window (`idleCoalesceMs`; 0 = disabled), never the boss-facing `config.notifyCoalesceMs`. */
 	coalesceConfig(): { delayMs: number; maxWaitMs: number };
 	scheduleIdleSteerFlush(owner: string): void;
 	decorateOutboundPayload(
@@ -1597,6 +1598,7 @@ export function deliverReportForHost(
 		if (urgent && recipient.role === "manager") {
 			const isRunning = host.tracker.get(recipient.name)?.state === "running";
 			if (!isRunning && hooks.coalesceConfig().delayMs > 0) {
+				// Idle manager: park the urgent report in the steer batch and merge a burst within the internal idle window.
 				host.steerBatcher.enqueue(recipient.name, {
 					text: payload,
 					kind: "report",

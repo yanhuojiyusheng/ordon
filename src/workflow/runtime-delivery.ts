@@ -142,16 +142,24 @@ export class DeliveryController {
 		this.host = host;
 	}
 
-	private coalesceConfig(options?: { ordinaryDeferrable?: boolean }): { delayMs: number; maxWaitMs: number } {
-		if (this.host.options.useConfigNotifyCoalesce) {
-			if (options?.ordinaryDeferrable === true) {
-				const cfgDelay = this.host.config.notifyCoalesceMs;
-				const delayMs = Number.isFinite(cfgDelay) && cfgDelay > 0 ? Math.floor(cfgDelay) : 0;
-				const maxWaitMs = delayMs > 0 ? Math.min(Math.max(delayMs * 2, delayMs + 1_000), 10_000) : 0;
-				return { delayMs, maxWaitMs };
-			}
-			return { delayMs: 0, maxWaitMs: 0 };
+	/**
+	 * Resolve the idle-coalescing window for a delivery target. `boss` uses the user-facing `config.notifyCoalesceMs`
+	 * (ordinary deferrable deliveries only; blockers/escalations/barriers stay 0ms immediate), while `manager` idle
+	 * steer micro-batches always use the internal `idleCoalesceMs` window. A resolved `0` always means "off / deliver
+	 * immediately" — `notifyCoalesceMs = 0` is an explicit off and never falls back to `idleCoalesceMs`.
+	 */
+	private coalesceConfig(
+		scope: "boss" | "manager",
+		options?: { ordinaryDeferrable?: boolean },
+	): { delayMs: number; maxWaitMs: number } {
+		if (this.host.options.useConfigNotifyCoalesce && scope === "boss") {
+			if (options?.ordinaryDeferrable !== true) return { delayMs: 0, maxWaitMs: 0 };
+			const cfgDelay = this.host.config.notifyCoalesceMs;
+			const delayMs = Number.isFinite(cfgDelay) && cfgDelay > 0 ? Math.floor(cfgDelay) : 0;
+			const maxWaitMs = delayMs > 0 ? Math.min(Math.max(delayMs * 2, delayMs + 1_000), 10_000) : 0;
+			return { delayMs, maxWaitMs };
 		}
+		// `idleCoalesceMs` absent/0 disables idle micro-coalescing (immediate flush).
 		const rawDelay = this.host.options.idleCoalesceMs ?? 0;
 		const delayMs = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.floor(rawDelay) : 0;
 		const rawMax = this.host.options.idleCoalesceMaxMs ?? IDLE_COALESCE_MAX_MS;
@@ -261,9 +269,10 @@ export class DeliveryController {
 	private scheduleIdleCoalesce(
 		owner: string,
 		onFlush: () => void,
+		scope: "boss" | "manager",
 		options?: { ordinaryDeferrable?: boolean },
 	): void {
-		const { delayMs, maxWaitMs } = this.coalesceConfig(options);
+		const { delayMs, maxWaitMs } = this.coalesceConfig(scope, options);
 		if (delayMs <= 0) {
 			onFlush();
 			return;
@@ -1509,7 +1518,7 @@ export class DeliveryController {
 				this.host.steerBatcher.enqueue("boss", item);
 				return false;
 			}
-			if (this.coalesceConfig({ ordinaryDeferrable: isOrdinaryDeferrable }).delayMs > 0) {
+			if (this.coalesceConfig("boss", { ordinaryDeferrable: isOrdinaryDeferrable }).delayMs > 0) {
 				// While boss is idle/waiting, coalesce back-to-back ordinary deliveries inside the configured window so they wake boss in one merged message.
 				this.host.steerBatcher.enqueue("boss", item);
 				this.scheduleIdleCoalesce(
@@ -1518,6 +1527,7 @@ export class DeliveryController {
 						if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
 						this.flushFollowUps("boss");
 					},
+					"boss",
 					{ ordinaryDeferrable: isOrdinaryDeferrable },
 				);
 				return false;
@@ -1559,7 +1569,7 @@ export class DeliveryController {
 			}
 			return false;
 		}
-		if (this.coalesceConfig({ ordinaryDeferrable: isOrdinaryDeferrable }).delayMs > 0) {
+		if (this.coalesceConfig("boss", { ordinaryDeferrable: isOrdinaryDeferrable }).delayMs > 0) {
 			this.host.followUpBatcher.enqueue("boss", item, { allowSteer: false });
 			this.scheduleIdleCoalesce(
 				"boss",
@@ -1567,6 +1577,7 @@ export class DeliveryController {
 					if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
 					this.flushFollowUps("boss");
 				},
+				"boss",
 				{ ordinaryDeferrable: isOrdinaryDeferrable },
 			);
 			return false;
@@ -2013,7 +2024,7 @@ export class DeliveryController {
 			if (recipient.role === "manager") {
 				if (meta.urgent === true) {
 					const isRunning = this.host.tracker.get(effectiveRoute)?.state === "running";
-					if (!isRunning && this.coalesceConfig().delayMs > 0) {
+					if (!isRunning && this.coalesceConfig("manager").delayMs > 0) {
 						this.host.steerBatcher.enqueue(effectiveRoute, {
 							text: item.text,
 							kind: "receipt",
@@ -2025,7 +2036,7 @@ export class DeliveryController {
 							...(item.guard ? { guard: item.guard } : {}),
 							...(item.mergedItems?.length ? { mergedItems: item.mergedItems } : {}),
 						});
-						this.scheduleIdleCoalesce(effectiveRoute, () => this.flushManagerIdleSteers(effectiveRoute));
+						this.scheduleIdleCoalesce(effectiveRoute, () => this.flushManagerIdleSteers(effectiveRoute), "manager");
 						return "delivered";
 					}
 					const existing = this.host.followUpBatcher.flush(effectiveRoute);
@@ -2067,8 +2078,8 @@ export class DeliveryController {
 			barrierReceiptsDone: (collected) => this.barrierReceiptsDone(collected),
 			filterLiveNotifications: (owner, items) => this.filterLiveNotifications(owner, items),
 			markReceiptsDoneFor: (items) => this.markReceiptsDoneFor(items),
-			coalesceConfig: () => this.coalesceConfig(),
-			scheduleIdleSteerFlush: (owner) => this.scheduleIdleCoalesce(owner, () => this.flushManagerIdleSteers(owner)),
+			coalesceConfig: () => this.coalesceConfig("manager"),
+			scheduleIdleSteerFlush: (owner) => this.scheduleIdleCoalesce(owner, () => this.flushManagerIdleSteers(owner), "manager"),
 			decorateOutboundPayload: (owner, payload) => this.decorateOutboundPayload(owner, payload),
 		};
 	}
