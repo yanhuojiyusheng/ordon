@@ -39,7 +39,8 @@ import {
 import { lockTaskSession, readTasks } from "../task-journal.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection } from "../task-plan.js";
 import { isUserDirectDispatch } from "../user-origin.js";
-import { clearTaskVerification } from "../verification-store.js";
+import { summarizeDuplicateVerifications } from "../scheduling-cost.js";
+import { clearTaskVerification, readAllTaskVerifications } from "../verification-store.js";
 import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
@@ -1172,6 +1173,23 @@ async function finishTaskLocked(
 					.filter((p): p is string => Boolean(p)),
 				...(finalRec.brief?.files ?? []),
 			];
+			// Capture aggregate verification numbers (including cross-task duplicates with other live ledgers)
+			// before the ledger is cleared below.
+			const allVerifications = readAllTaskVerifications(host.paths);
+			const beforeClose = summarizeDuplicateVerifications(allVerifications, []);
+			const afterClose = summarizeDuplicateVerifications(
+				allVerifications.filter((ledger) => ledger.taskId !== cleanId),
+				[],
+			);
+			const verificationStats = {
+				totalVerifyRuns: Math.max(0, beforeClose.totalVerifyRuns - afterClose.totalVerifyRuns),
+				totalVerifyDurationMs: Math.max(0, beforeClose.totalVerifyDurationMs - afterClose.totalVerifyDurationMs),
+				duplicateVerifyRuns: Math.max(0, beforeClose.duplicateVerifyRuns - afterClose.duplicateVerifyRuns),
+				duplicateVerifyDurationMs: Math.max(
+					0,
+					beforeClose.duplicateVerifyDurationMs - afterClose.duplicateVerifyDurationMs,
+				),
+			};
 			appendTaskHistory(host.paths, {
 				version: 1,
 				taskId: cleanId,
@@ -1216,6 +1234,7 @@ async function finishTaskLocked(
 				...(finalRec.deliverableVersion !== undefined ? { deliverableVersion: finalRec.deliverableVersion } : {}),
 				...(finalRec.deliverablePath ? { deliverablePath: finalRec.deliverablePath } : {}),
 				reworkCount,
+				...(verificationStats.totalVerifyRuns > 0 ? verificationStats : {}),
 				...(completedTouchedFiles ? { touchedFiles: completedTouchedFiles } : {}),
 				...(finalRec.plan ? { plan: finalRec.plan } : {}),
 				...(summaryText ? { summary: summaryText } : {}),

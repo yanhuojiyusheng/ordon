@@ -10,6 +10,7 @@ import { cacheHitRate, type TaskMetricRecord } from "./metrics.js";
 import type { TaskHistoryRecord } from "./task-history.js";
 import type { TokenTraceRecord } from "./token-trace.js";
 import type { WorktreeVerificationLedger } from "./verification.js";
+import { summarizeVerificationStats } from "./verification-store.js";
 
 export type BossSchedulingCategoryKey =
 	| "planning"
@@ -308,22 +309,15 @@ function countCompletedTasks(
 	return bossDone;
 }
 
-function summarizeDuplicateVerifications(
+export function summarizeDuplicateVerifications(
 	verifications: readonly WorktreeVerificationLedger[] | undefined,
+	taskHistory: readonly TaskHistoryRecord[] | undefined,
 ): {
 	duplicateVerifyRuns: number;
 	duplicateVerifyDurationMs: number;
 	totalVerifyRuns: number;
 	totalVerifyDurationMs: number;
 } {
-	if (!verifications || verifications.length === 0) {
-		return {
-			duplicateVerifyRuns: 0,
-			duplicateVerifyDurationMs: 0,
-			totalVerifyRuns: 0,
-			totalVerifyDurationMs: 0,
-		};
-	}
 	let duplicateVerifyRuns = 0;
 	let duplicateVerifyDurationMs = 0;
 	let totalVerifyRuns = 0;
@@ -331,28 +325,39 @@ function summarizeDuplicateVerifications(
 
 	// Group across ledgers by identical `(fingerprint, relCwd, normalizedCommand)` to also catch cross-task repeats (e.g. worker + reviewer).
 	const byContentAndCmd = new Map<string, Array<{ at: number; durationMs: number }>>();
+	const liveTaskIds = new Set<string>();
+	const nonNegative = (value: number | undefined): number =>
+		typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 
-	for (const ledger of verifications) {
+	for (const ledger of verifications ?? []) {
+		liveTaskIds.add(ledger.taskId);
+		const stats = summarizeVerificationStats(ledger);
+		totalVerifyRuns += stats.totalVerifyRuns;
+		totalVerifyDurationMs += stats.totalVerifyDurationMs;
+		duplicateVerifyRuns += stats.duplicateVerifyRuns;
+		duplicateVerifyDurationMs += stats.duplicateVerifyDurationMs;
+
 		for (const entry of ledger.entries) {
-			const repeats = Math.max(0, entry.repeatCount ?? 0);
-			const repeatMs = Math.max(0, entry.repeatDurationMs ?? 0);
-			const dur = Math.max(0, entry.durationMs);
-
-			totalVerifyRuns += 1 + repeats;
-			totalVerifyDurationMs += dur + repeatMs;
-			duplicateVerifyRuns += repeats;
-			duplicateVerifyDurationMs += repeatMs;
-
-			if (entry.fingerprint) {
-				const key = `${entry.fingerprint}\0${entry.relCwd}\0${entry.normalizedCommand}`;
-				let list = byContentAndCmd.get(key);
-				if (!list) {
-					list = [];
-					byContentAndCmd.set(key, list);
-				}
-				list.push({ at: entry.at, durationMs: dur });
+			if (!entry.fingerprint) continue;
+			const key = `${entry.fingerprint}\0${entry.relCwd}\0${entry.normalizedCommand}`;
+			let list = byContentAndCmd.get(key);
+			if (!list) {
+				list = [];
+				byContentAndCmd.set(key, list);
 			}
+			list.push({ at: entry.at, durationMs: Math.max(0, entry.durationMs) });
 		}
+	}
+
+	// Closed tasks no longer have a ledger: their aggregate numbers were folded into task history before cleanup.
+	for (const record of taskHistory ?? []) {
+		if (!record.taskId || liveTaskIds.has(record.taskId)) continue;
+		const runs = Math.floor(nonNegative(record.totalVerifyRuns));
+		if (runs <= 0) continue;
+		totalVerifyRuns += runs;
+		totalVerifyDurationMs += nonNegative(record.totalVerifyDurationMs);
+		duplicateVerifyRuns += Math.min(runs, Math.floor(nonNegative(record.duplicateVerifyRuns)));
+		duplicateVerifyDurationMs += nonNegative(record.duplicateVerifyDurationMs);
 	}
 
 	for (const list of byContentAndCmd.values()) {
@@ -528,7 +533,7 @@ export function analyzeSchedulingCost(input: SchedulingCostInput): SchedulingCos
 	const reviewToDevRatio =
 		devCost > 0 ? reviewCost / devCost : devTokens > 0 ? reviewTokens / devTokens : undefined;
 
-	const verifyStats = summarizeDuplicateVerifications(input.verifications);
+	const verifyStats = summarizeDuplicateVerifications(input.verifications, input.taskHistory);
 
 	return {
 		hasBossTurns: bossTurns > 0,

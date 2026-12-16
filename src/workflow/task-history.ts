@@ -69,6 +69,11 @@ export interface TaskHistoryRecord {
 	deliverableVersion?: number;
 	deliverablePath?: string;
 	reworkCount?: number;
+	/** Aggregated verification stats captured before the task closed and its ledger was cleared. */
+	totalVerifyRuns?: number;
+	totalVerifyDurationMs?: number;
+	duplicateVerifyRuns?: number;
+	duplicateVerifyDurationMs?: number;
 	touchedFiles?: string[];
 	plan?: TaskPlanSnapshot;
 	summary?: string;
@@ -120,6 +125,24 @@ function clipHistory(value: string, maxChars: number): string {
 
 function isValidOutcome(value: unknown): value is TaskHistoryOutcome {
 	return value === "done" || value === "cancelled" || value === "stopped";
+}
+
+function verificationStatsFields(
+	totalVerifyRuns: unknown,
+	totalVerifyDurationMs: unknown,
+	duplicateVerifyRuns: unknown,
+	duplicateVerifyDurationMs: unknown,
+): Pick<TaskHistoryRecord, "totalVerifyRuns" | "totalVerifyDurationMs" | "duplicateVerifyRuns" | "duplicateVerifyDurationMs"> {
+	const isNonNegative = (value: unknown): value is number =>
+		typeof value === "number" && Number.isFinite(value) && value >= 0;
+	return {
+		...(isNonNegative(totalVerifyRuns) ? { totalVerifyRuns: Math.floor(totalVerifyRuns) } : {}),
+		...(isNonNegative(totalVerifyDurationMs) ? { totalVerifyDurationMs: Math.floor(totalVerifyDurationMs) } : {}),
+		...(isNonNegative(duplicateVerifyRuns) ? { duplicateVerifyRuns: Math.floor(duplicateVerifyRuns) } : {}),
+		...(isNonNegative(duplicateVerifyDurationMs)
+			? { duplicateVerifyDurationMs: Math.floor(duplicateVerifyDurationMs) }
+			: {}),
+	};
 }
 
 /**
@@ -283,6 +306,12 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(typeof raw.reworkCount === "number" && Number.isFinite(raw.reworkCount) && raw.reworkCount >= 0
 				? { reworkCount: Math.floor(raw.reworkCount) }
 				: {}),
+			...verificationStatsFields(
+				raw.totalVerifyRuns,
+				raw.totalVerifyDurationMs,
+				raw.duplicateVerifyRuns,
+				raw.duplicateVerifyDurationMs,
+			),
 			...(Array.isArray(raw.touchedFiles)
 				? (() => {
 						const cleaned = raw.touchedFiles
@@ -445,6 +474,12 @@ export function appendTaskHistory(
 		...(typeof record.reworkCount === "number" && Number.isFinite(record.reworkCount) && record.reworkCount >= 0
 			? { reworkCount: Math.floor(record.reworkCount) }
 			: {}),
+		...verificationStatsFields(
+			record.totalVerifyRuns,
+			record.totalVerifyDurationMs,
+			record.duplicateVerifyRuns,
+			record.duplicateVerifyDurationMs,
+		),
 		...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
 		...(normPlan ? { plan: normPlan } : {}),
 		...(summary ? { summary } : {}),

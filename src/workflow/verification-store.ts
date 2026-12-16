@@ -27,6 +27,31 @@ export function verificationFileOf(stewardRoot: string, taskId: string): string 
 	return join(stewardRoot, "verification", `${safeTaskSegment(taskId)}.json`);
 }
 
+export interface VerificationStats {
+	totalVerifyRuns: number;
+	totalVerifyDurationMs: number;
+	duplicateVerifyRuns: number;
+	duplicateVerifyDurationMs: number;
+}
+
+/** Aggregate one task's recorded verification runs and redundant repeats (within that ledger only). */
+export function summarizeVerificationStats(ledger: WorktreeVerificationLedger | undefined): VerificationStats {
+	let totalVerifyRuns = 0;
+	let totalVerifyDurationMs = 0;
+	let duplicateVerifyRuns = 0;
+	let duplicateVerifyDurationMs = 0;
+	for (const entry of ledger?.entries ?? []) {
+		const repeats = Math.max(0, entry.repeatCount ?? 0);
+		const repeatMs = Math.max(0, entry.repeatDurationMs ?? 0);
+		const dur = Math.max(0, entry.durationMs);
+		totalVerifyRuns += 1 + repeats;
+		totalVerifyDurationMs += dur + repeatMs;
+		duplicateVerifyRuns += repeats;
+		duplicateVerifyDurationMs += repeatMs;
+	}
+	return { totalVerifyRuns, totalVerifyDurationMs, duplicateVerifyRuns, duplicateVerifyDurationMs };
+}
+
 export function readTaskVerification(paths: Pick<StewardPaths, "root">, taskId: string): WorktreeVerificationLedger {
 	const file = verificationFileOf(paths.root, taskId);
 	if (!existsSync(file)) return { version: 1, taskId, entries: [] };
@@ -71,8 +96,10 @@ export function recordTaskVerification(
 		(existing) => existing.relCwd === sanitized.relCwd && existing.normalizedCommand === sanitized.normalizedCommand,
 	);
 	if (priorSameCmd && priorSameCmd.fingerprint === sanitized.fingerprint) {
+		// Keep the first run's durationMs and accumulate every repeat separately so total = first + repeats.
 		sanitized.repeatCount = (priorSameCmd.repeatCount ?? 0) + 1;
 		sanitized.repeatDurationMs = (priorSameCmd.repeatDurationMs ?? 0) + sanitized.durationMs;
+		sanitized.durationMs = priorSameCmd.durationMs;
 	}
 	const deduped = current.entries.filter(
 		(existing) => !(existing.relCwd === sanitized.relCwd && existing.normalizedCommand === sanitized.normalizedCommand),

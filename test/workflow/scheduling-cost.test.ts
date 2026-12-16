@@ -14,12 +14,14 @@ import {
 } from "../../src/tui/cost/index.ts";
 import { createPalette, type ViewThemeLike } from "../../src/tui/view/palette.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import {
 	analyzeSchedulingCost,
 	BOSS_SCHEDULING_CATEGORY_ORDER,
 	classifyBossTurnCategory,
 	isNoopBossWake,
 } from "../../src/workflow/scheduling-cost.ts";
+import { readTaskHistoryAll, type TaskHistoryRecord } from "../../src/workflow/task-history.ts";
 import {
 	appendTokenTrace,
 	readTokenTrace,
@@ -31,7 +33,8 @@ import {
 	readTaskVerification,
 	recordTaskVerification,
 } from "../../src/workflow/verification-store.ts";
-import { freshProject } from "../helpers/fixture.ts";
+import { freshProject, trackRuntime } from "../helpers/fixture.ts";
+import { buildTeam, freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 
 const fakeTheme: ViewThemeLike = {
 	appearance: "dark",
@@ -264,6 +267,7 @@ describe("verification-store repeat execution tracking", () => {
 
 		const afterRepeats = readTaskVerification(proj.paths, "t-100");
 		expect(afterRepeats.entries).toHaveLength(1);
+		expect(afterRepeats.entries[0]!.durationMs).toBe(4200);
 		expect(afterRepeats.entries[0]!.repeatCount).toBe(2);
 		expect(afterRepeats.entries[0]!.repeatDurationMs).toBe(8000);
 
@@ -297,6 +301,142 @@ describe("verification-store repeat execution tracking", () => {
 		const afterChange = readTaskVerification(proj.paths, "t-100");
 		expect(afterChange.entries[0]!.repeatCount).toBeUndefined();
 		expect(afterChange.entries[0]!.repeatDurationMs).toBeUndefined();
+	});
+
+	it("finish_task folds verification aggregates into task history before clearing the ledger", async () => {
+		const fixture = freshGitProject("sched-closed-verify");
+		buildTeam(fixture);
+		const rt = runtimeInternals(
+			new StewardRuntime({
+				cwd: fixture.dir,
+				sessionId: "sess-sched-closed-verify",
+				deliverToBoss: () => {},
+			}),
+		);
+		trackRuntime(rt);
+		stubPool(rt);
+		const taskId = "t-closed-verify";
+		seedLedger(fixture.paths, [
+			{
+				taskId,
+				target: "w1",
+				assigner: "boss",
+				assignerLabel: "boss",
+				state: "pending_review",
+				reportedDone: true,
+				lastReportText: "delivered the fix",
+				text: "fix the parser",
+			},
+		]);
+		rt.tasks.reloadAssignedTasks();
+		for (const [durationMs, at] of [
+			[4200, 1000],
+			[3900, 2000],
+			[4100, 3000],
+		] as const) {
+			recordTaskVerification(fixture.paths, taskId, {
+				command: "pnpm exec tsc --noEmit",
+				relCwd: ".",
+				fingerprint: "fp-closed",
+				ok: true,
+				exitCode: 0,
+				durationMs,
+				source: "worker",
+				at,
+			});
+		}
+		expect(readTaskVerification(fixture.paths, taskId).entries[0]!.durationMs).toBe(4200);
+
+		const finished = await rt.finishTask("boss", taskId, { outcome: "done", summary: "accepted" });
+		expect(finished.ok, finished.message).toBe(true);
+		expect(readAllTaskVerifications(fixture.paths)).toEqual([]);
+		const history = readTaskHistoryAll(fixture.paths).find((record) => record.taskId === taskId);
+		expect(history?.totalVerifyRuns).toBe(3);
+		expect(history?.totalVerifyDurationMs).toBe(12_200);
+		expect(history?.duplicateVerifyRuns).toBe(2);
+		expect(history?.duplicateVerifyDurationMs).toBe(8000);
+
+		const analysis = analyzeSchedulingCost({
+			traces: [],
+			metrics: [],
+			taskHistory: readTaskHistoryAll(fixture.paths),
+			verifications: readAllTaskVerifications(fixture.paths),
+		});
+		expect(analysis.kpis.totalVerifyRuns).toBe(3);
+		expect(analysis.kpis.totalVerifyDurationMs).toBe(12_200);
+		expect(analysis.kpis.duplicateVerifyRuns).toBe(2);
+		expect(analysis.kpis.duplicateVerifyDurationMs).toBe(8000);
+	});
+
+	it("includes closed-task verification aggregates from task history without double counting live ledgers", () => {
+		const historyRecord = (
+			taskId: string,
+			stats?: Pick<
+				TaskHistoryRecord,
+				"totalVerifyRuns" | "totalVerifyDurationMs" | "duplicateVerifyRuns" | "duplicateVerifyDurationMs"
+			>,
+		): TaskHistoryRecord => ({
+			version: 1,
+			taskId,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "w1",
+			targetLabel: "w1",
+			department: "eng",
+			text: "task",
+			outcome: "done",
+			createdAt: 1000,
+			finishedAt: 2000,
+			durationMs: 1000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+			...stats,
+		});
+		const verifications: WorktreeVerificationLedger[] = [
+			{
+				version: 1,
+				taskId: "t-live",
+				entries: [
+					{
+						command: "pnpm check",
+						normalizedCommand: "pnpm check",
+						relCwd: ".",
+						fingerprint: "fp-live",
+						ok: true,
+						exitCode: 0,
+						durationMs: 5000,
+						source: "worker",
+						repeatCount: 1,
+						repeatDurationMs: 4500,
+						at: 3000,
+					},
+				],
+			},
+		];
+		const result = analyzeSchedulingCost({
+			traces: [],
+			metrics: [],
+			taskHistory: [
+				historyRecord("t-closed", {
+					totalVerifyRuns: 3,
+					totalVerifyDurationMs: 12_200,
+					duplicateVerifyRuns: 2,
+					duplicateVerifyDurationMs: 8000,
+				}),
+				historyRecord("t-live", {
+					totalVerifyRuns: 99,
+					totalVerifyDurationMs: 99_000,
+					duplicateVerifyRuns: 99,
+					duplicateVerifyDurationMs: 99_000,
+				}),
+				historyRecord("t-legacy"),
+			],
+			verifications,
+		});
+		expect(result.kpis.totalVerifyRuns).toBe(3 + 2);
+		expect(result.kpis.totalVerifyDurationMs).toBe(12_200 + 5000 + 4500);
+		expect(result.kpis.duplicateVerifyRuns).toBe(2 + 1);
+		expect(result.kpis.duplicateVerifyDurationMs).toBe(8000 + 4500);
 	});
 });
 
