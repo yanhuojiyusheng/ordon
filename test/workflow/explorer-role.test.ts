@@ -8,7 +8,13 @@ import { RackPool, type RackProcess, rackSpawnEnv } from "../../src/rack/host.ts
 import { ROLE_PREAMBLES } from "../../src/rack/member-cwd.ts";
 import { summarizeSessionUsage } from "../../src/rack/model-cost.ts";
 import {
+	buildExplorerDistillPrompt,
+	computeExplorerDistillTimeoutMs,
+	computeExplorerSeedMaxChars,
+	EXPLORER_DISTILL_DEFAULT_TIMEOUT_MS,
+	EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS,
 	EXPLORER_DISTILL_PROMPT,
+	EXPLORER_SEED_CEILING_CHARS,
 	EXPLORER_SEED_MAX_CHARS,
 	EXPLORER_SEED_TYPE,
 	ROLE_TOOLS,
@@ -17,6 +23,7 @@ import {
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { Team } from "../../src/team/types.ts";
 import {
+	clipExplorerSeed,
 	EXPLORER_SEED_HEADER,
 	runExplorerDistillReset,
 } from "../../src/workflow/clone-seed.ts";
@@ -195,7 +202,7 @@ it("explorer/runtime: serial queue, never creates worktrees, auto-closes on done
 			"pre-reset:e1",
 			`run-start:${taskId2}`,
 		]);
-		expect(resetCalls).toEqual([{ name: "e1", maxChars: EXPLORER_SEED_MAX_CHARS }]);
+		expect(resetCalls).toEqual([{ name: "e1", maxChars: undefined }]);
 		expect(preResetCalls.every((call) => call.name === "e1" && (call.waitIdleMs ?? 0) > 0), "every fresh explorer task self-heals its context first").toBe(true);
 
 		// Task 1 must be gone from live tasks.json (auto-closed, no pending_review) and archived in task-history.jsonl + reports/<id>.md.
@@ -807,6 +814,53 @@ it("explorer/cache-and-gates: LiveContext.replayFrozen preserves exact anchor du
 	const rackSrc = readFileSync(join(process.cwd(), "src/rack/rack.ts"), "utf8");
 	expect(rackSrc).toContain('memberCompaction.bili && role !== "explorer"');
 	expect(rackSrc).toContain('role === "explorer"');
+});
+
+it("explorer/distill-budget: scales to 10% of contextWindow with floor/ceiling/maxTokens guards and line-clean clipping", () => {
+	// Missing or invalid contextWindow -> baseline 5,000 floor.
+	expect(computeExplorerSeedMaxChars(undefined)).toBe(EXPLORER_SEED_MAX_CHARS);
+	expect(computeExplorerSeedMaxChars({})).toBe(EXPLORER_SEED_MAX_CHARS);
+	expect(computeExplorerSeedMaxChars({ contextWindow: 0 })).toBe(EXPLORER_SEED_MAX_CHARS);
+
+	// Small context window -> clamped at 5,000 floor.
+	expect(computeExplorerSeedMaxChars({ contextWindow: 8_000 })).toBe(EXPLORER_SEED_MAX_CHARS);
+
+	// 32k context window (10% = 3.2k tokens = 12,800 chars) within maxTokens & 32k ceiling.
+	expect(computeExplorerSeedMaxChars({ contextWindow: 32_000, maxTokens: 8_192 })).toBe(12_800);
+
+	// 64k window wants 25,600 chars, but maxTokens=4,096 caps at 60% * 4,096 * 4 = 9,830 chars so single-turn output never clips mid-sentence.
+	expect(computeExplorerSeedMaxChars({ contextWindow: 64_000, maxTokens: 4_096 })).toBe(9_830);
+
+	// 128k / 200k / 1M windows with >=16k output limit -> clamped cleanly at 32,000 chars (~8k tokens).
+	expect(computeExplorerSeedMaxChars({ contextWindow: 128_000, maxTokens: 16_384 })).toBe(EXPLORER_SEED_CEILING_CHARS);
+	expect(computeExplorerSeedMaxChars({ contextWindow: 200_000, maxTokens: 16_384 })).toBe(EXPLORER_SEED_CEILING_CHARS);
+	expect(computeExplorerSeedMaxChars({ contextWindow: 1_000_000, maxTokens: 65_536 })).toBe(EXPLORER_SEED_CEILING_CHARS);
+
+	// Timeout scales up from 60s to 120s when budget exceeds 10k chars.
+	expect(computeExplorerDistillTimeoutMs(5_000)).toBe(EXPLORER_DISTILL_DEFAULT_TIMEOUT_MS);
+	expect(computeExplorerDistillTimeoutMs(10_000)).toBe(EXPLORER_DISTILL_DEFAULT_TIMEOUT_MS);
+	expect(computeExplorerDistillTimeoutMs(12_800)).toBe(EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS);
+	expect(computeExplorerDistillTimeoutMs(32_000)).toBe(EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS);
+
+	// Prompt advertises soft 80% target + hard limit when above the 5,000 floor, and stays identical at 5,000.
+	expect(buildExplorerDistillPrompt(EXPLORER_SEED_MAX_CHARS)).toBe(EXPLORER_DISTILL_PROMPT);
+	const scaledPrompt = buildExplorerDistillPrompt(32_000);
+	expect(scaledPrompt).toContain("aim for ~25600 characters");
+	expect(scaledPrompt).toContain("hard limit: 32000 characters");
+
+	// Line-aware clipping preserves complete `path:line` entries instead of cutting mid-line.
+	const lines = [
+		"## Modules",
+		"- src/workflow/runtime.ts:100 — StewardRuntime root",
+		"- src/workflow/clone-seed.ts:1073 — runExplorerDistillReset",
+		"- src/rack/rack.ts:1351 — resetExplorerContextInSession",
+	];
+	const full = lines.join("\n");
+	const clipped = clipExplorerSeed(full, 145);
+	expect(clipped.length).toBeLessThanOrEqual(145);
+	expect(clipped).toContain("- src/workflow/clone-seed.ts:1073 — runExplorerDistillReset");
+	expect(clipped).not.toContain("resetExplorerContext");
+	expect(clipped.endsWith("\n… [truncated]")).toBe(true);
 });
 
 it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBili=false OS process with bili kill-switch env and migrates across role switches", async () => {

@@ -2614,17 +2614,18 @@ export class RackPool implements Host {
 			rack = rackName ? this.racks.get(rackName) : undefined;
 		}
 		if (!rack?.hasMember(name)) return { ok: false, skipped: true, reason: "session not online" };
-		const timeoutMs = options?.timeoutMs ?? 60_000;
+		const explicitTimeoutMs = options?.timeoutMs;
+		const rpcTimeoutBudgetMs = explicitTimeoutMs ?? 120_000;
 		const waitIdleMs = Math.max(0, options?.waitIdleMs ?? 0);
 		const res = await rack.sendIfUp(
 			{
 				type: "reset-explorer-context",
 				name,
 				...(options?.maxChars !== undefined ? { maxChars: options.maxChars } : {}),
-				timeoutMs,
+				...(explicitTimeoutMs !== undefined ? { timeoutMs: explicitTimeoutMs } : {}),
 				...(waitIdleMs > 0 ? { waitIdleMs } : {}),
 			},
-			timeoutMs + waitIdleMs + 15_000,
+			rpcTimeoutBudgetMs + waitIdleMs + 15_000,
 		);
 		// `dispatch` resolves with the reply payload itself (like `compact`), not a `{ data }` envelope.
 		const data = res as { ok?: boolean; chars?: number; fellBack?: boolean; skipped?: boolean; reason?: string } | undefined;

@@ -22,7 +22,11 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { posix } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
-import { EXPLORER_DISTILL_PROMPT, EXPLORER_RESET_TYPE, EXPLORER_SEED_TYPE } from "../rack/rack-protocol.ts";
+import {
+	buildExplorerDistillPrompt,
+	EXPLORER_RESET_TYPE,
+	EXPLORER_SEED_TYPE,
+} from "../rack/rack-protocol.ts";
 import { clipText } from "./report.ts";
 
 /** Message type of the inherited-knowledge seed written into a new member's JSONL. */
@@ -1036,6 +1040,27 @@ export function stripExplorerSeedHeader(text: string): string {
 	return trimmed.slice(EXPLORER_SEED_HEADER.length).trim();
 }
 
+const EXPLORER_TRUNCATE_SUFFIX = "\n… [truncated]";
+
+/**
+ * Clip an explorer structure-map seed to `maxChars`, preferring a clean newline boundary in the latter half of the
+ * budget so `path:line` entries and markdown sections are not severed mid-line; falls back to character clipping for
+ * single oversized lines.
+ */
+export function clipExplorerSeed(text: string, maxChars: number): string {
+	const trimmed = text.trim();
+	if (!trimmed || trimmed.length <= maxChars) return trimmed;
+	const budget = maxChars - EXPLORER_TRUNCATE_SUFFIX.length;
+	if (budget <= 0) return clipText(trimmed, maxChars, EXPLORER_TRUNCATE_SUFFIX);
+	const slice = trimmed.slice(0, budget);
+	const lastNewline = slice.lastIndexOf("\n");
+	if (lastNewline >= Math.floor(budget * 0.5)) {
+		const clean = slice.slice(0, lastNewline).trimEnd();
+		if (clean.length > 0) return `${clean}${EXPLORER_TRUNCATE_SUFFIX}`;
+	}
+	return clipText(trimmed, maxChars, EXPLORER_TRUNCATE_SUFFIX);
+}
+
 export interface ExplorerSessionManagerLike {
 	buildSessionContext(): { messages: unknown[] };
 	resetLeaf(): void;
@@ -1094,7 +1119,7 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 	input.onDistillStart?.();
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
-		const promptRun = input.prompt(EXPLORER_DISTILL_PROMPT);
+		const promptRun = input.prompt(buildExplorerDistillPrompt(input.maxChars));
 		const timedOut = await Promise.race([
 			promptRun.then(() => false),
 			new Promise<boolean>((resolve) => {
@@ -1138,7 +1163,7 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 
 	const fellBack = !distilled;
 	const rawSeed = distilled || priorSeed;
-	const finalSeed = rawSeed ? clipText(rawSeed, input.maxChars, "\n… [truncated]") : "";
+	const finalSeed = rawSeed ? clipExplorerSeed(rawSeed, input.maxChars) : "";
 
 	input.manager.resetLeaf();
 	if (finalSeed) {

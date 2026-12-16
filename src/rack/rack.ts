@@ -188,7 +188,8 @@ import {
 	checkReadOnlyRoleToolCall,
 	createPromptGate,
 	createSteerQueue,
-	EXPLORER_SEED_MAX_CHARS,
+	computeExplorerDistillTimeoutMs,
+	computeExplorerSeedMaxChars,
 	memberLanguageOf,
 	memberWaitTimeoutMsOf,
 	memberRpcTimeoutReply,
@@ -2599,11 +2600,11 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				const maxChars =
 					typeof cmd.maxChars === "number" && Number.isFinite(cmd.maxChars) && cmd.maxChars >= 200
 						? Math.floor(cmd.maxChars)
-						: EXPLORER_SEED_MAX_CHARS;
+						: computeExplorerSeedMaxChars(entry.session.model);
 				const timeoutMs =
 					typeof cmd.timeoutMs === "number" && Number.isFinite(cmd.timeoutMs) && cmd.timeoutMs >= 1_000
 						? Math.floor(cmd.timeoutMs)
-						: 60_000;
+						: computeExplorerDistillTimeoutMs(maxChars);
 				const result = await resetExplorerContextInSession(entry, maxChars, timeoutMs);
 				reply(id, true, result);
 				return;

@@ -9,7 +9,6 @@ import {
 	type TimeoutDiagnostic,
 } from "../../rack/host.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
-import { EXPLORER_SEED_MAX_CHARS } from "../../rack/rack-protocol.js";
 import { isSuperiorOf } from "../../team/authz.js";
 import type { Member, MemberCost, MemberUsage, Role } from "../../team/types.js";
 import { normalizeWriteScopeList } from "../brief.js";
@@ -1319,7 +1318,7 @@ export async function executeTaskBodyForHost(
 		memberModel = resolveMemberModelConfig(member, host.config, host.defaultModel, host.team).model;
 		if (memberRole === "explorer" && !prior && pending.reworkPrompt === undefined) {
 			await host.pool
-				.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS, ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })
+				.resetExplorerContext?.(target, { ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })
 				.catch(() => undefined);
 			if (!active()) {
 				if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
@@ -1532,7 +1531,7 @@ export async function executeTaskBodyForHost(
 				.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
 				.catch(() => ({ released: false as const }));
 			if (!tempRelease.released && memberRole === "explorer") {
-				await host.pool.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS }).catch(() => undefined);
+				await host.pool.resetExplorerContext?.(target).catch(() => undefined);
 			}
 		}
 	} else if (

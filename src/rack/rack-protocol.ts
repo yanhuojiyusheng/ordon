@@ -765,20 +765,74 @@ export const EXPLORER_SEED_TYPE = "steward-explorer-seed";
 /** Custom session marker appended when an explorer resets to a clean root branch with no prior/distilled seed. */
 export const EXPLORER_RESET_TYPE = "steward-explorer-reset";
 
-/** Maximum character budget for an explorer's distilled project-understanding seed carried across task resets. */
+/** Baseline / floor character budget for an explorer's distilled project-understanding seed carried across task resets. */
 export const EXPLORER_SEED_MAX_CHARS = 5000;
+/** Minimum character budget floor when dynamically deriving explorer seed limits from a model's context window. */
+export const EXPLORER_SEED_MIN_CHARS = EXPLORER_SEED_MAX_CHARS;
+/** Hard upper ceiling (chars, ~8k tokens) so 1M-window models never bloat the lightweight structure map. */
+export const EXPLORER_SEED_CEILING_CHARS = 32_000;
+/** Fraction of the active model's context window allocated to the explorer structure map (10%). */
+export const EXPLORER_SEED_WINDOW_RATIO = 0.1;
+/** Fraction of the active model's single-turn output limit (`maxTokens`) respected so distillation does not hit `length`. */
+export const EXPLORER_SEED_OUTPUT_RATIO = 0.6;
+/** Conservative token-to-character multiplier consistent with `estimateTextTokens` (`chars / 4`). */
+export const EXPLORER_SEED_CHARS_PER_TOKEN = 4;
+/** Soft target ratio advertised in the prompt so the model stays comfortably below the hard truncation ceiling. */
+export const EXPLORER_SEED_SOFT_RATIO = 0.8;
+/** Default distillation timeout (ms) for compact seeds (<= 10k chars). */
+export const EXPLORER_DISTILL_DEFAULT_TIMEOUT_MS = 60_000;
+/** Extended distillation timeout (ms) when the dynamic seed budget exceeds 10k chars. */
+export const EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS = 120_000;
 
 /**
- * In-cache distillation prompt sent to an `explorer` right after a task completes (while the prompt cache is still hot)
- * so reusable project structure survives the root-branch context reset while every task-specific conclusion/verdict is dropped.
+ * Derive an explorer's distilled structure-map character ceiling from its active model's `contextWindow` (10%),
+ * bounded below by `EXPLORER_SEED_MIN_CHARS` (5,000), bounded above by `EXPLORER_SEED_CEILING_CHARS` (32,000),
+ * and also capped at 60% of `model.maxTokens` when available so single-turn distillation does not clip mid-sentence.
  */
-export const EXPLORER_DISTILL_PROMPT = [
-	"[steward explorer context distillation]",
-	`Before clearing this session for the next task, output ONLY a concise reusable **project-structure map** (hard limit: ${EXPLORER_SEED_MAX_CHARS} characters; plain markdown, do NOT call any tools).`,
-	"Merge any prior project-structure map with newly verified structural facts: directory/module layout, key file paths and symbol entry points (`path:line`), architecture/module boundaries, build/test commands, and static contracts.",
-	"HARD EXCLUSION — preserve ZERO conclusions or verdicts: do NOT keep any task verdict, acceptance outcome, root-cause finding, bug list, claim that anything is fixed/working/clean, hypothesis, dead end, or command output. The next task must start with zero-bias newcomer eyes.",
-	"Output only the updated structural map.",
-].join("\n");
+export function computeExplorerSeedMaxChars(model?: { contextWindow?: number; maxTokens?: number }): number {
+	const ctx = model?.contextWindow;
+	if (typeof ctx !== "number" || !Number.isFinite(ctx) || ctx <= 0) {
+		return EXPLORER_SEED_MAX_CHARS;
+	}
+	const windowChars = Math.floor(ctx * EXPLORER_SEED_WINDOW_RATIO * EXPLORER_SEED_CHARS_PER_TOKEN);
+	const outTokens = model?.maxTokens;
+	const outputChars =
+		typeof outTokens === "number" && Number.isFinite(outTokens) && outTokens > 0
+			? Math.floor(outTokens * EXPLORER_SEED_OUTPUT_RATIO * EXPLORER_SEED_CHARS_PER_TOKEN)
+			: Number.POSITIVE_INFINITY;
+	const raw = Math.min(windowChars, outputChars);
+	return Math.max(EXPLORER_SEED_MIN_CHARS, Math.min(EXPLORER_SEED_CEILING_CHARS, raw));
+}
+
+/** Choose a distillation turn timeout matched to the seed budget so larger structure maps do not abort prematurely. */
+export function computeExplorerDistillTimeoutMs(maxChars: number): number {
+	return maxChars > 10_000 ? EXPLORER_DISTILL_EXTENDED_TIMEOUT_MS : EXPLORER_DISTILL_DEFAULT_TIMEOUT_MS;
+}
+
+/**
+ * Build the in-cache distillation prompt for an `explorer` session with the effective character budget.
+ * For budgets above the baseline floor, advertises an 80% soft target alongside the hard cap so the model
+ * stays concise without hitting hard tail clipping.
+ */
+export function buildExplorerDistillPrompt(maxChars: number = EXPLORER_SEED_MAX_CHARS): string {
+	const limit = Math.max(200, Math.floor(maxChars));
+	const budgetClause =
+		limit > EXPLORER_SEED_MAX_CHARS
+			? `aim for ~${Math.floor(limit * EXPLORER_SEED_SOFT_RATIO)} characters, hard limit: ${limit} characters; plain markdown, do NOT call any tools`
+			: `hard limit: ${limit} characters; plain markdown, do NOT call any tools`;
+	return [
+		"[steward explorer context distillation]",
+		`Before clearing this session for the next task, output ONLY a concise reusable **project-structure map** (${budgetClause}).`,
+		"Merge any prior project-structure map with newly verified structural facts: directory/module layout, key file paths and symbol entry points (`path:line`), architecture/module boundaries, build/test commands, and static contracts.",
+		"HARD EXCLUSION — preserve ZERO conclusions or verdicts: do NOT keep any task verdict, acceptance outcome, root-cause finding, bug list, claim that anything is fixed/working/clean, hypothesis, dead end, or command output. The next task must start with zero-bias newcomer eyes.",
+		"Output only the updated structural map.",
+	].join("\n");
+}
+
+/**
+ * Baseline in-cache distillation prompt (5,000-char floor) retained for backwards compatibility.
+ */
+export const EXPLORER_DISTILL_PROMPT = buildExplorerDistillPrompt(EXPLORER_SEED_MAX_CHARS);
 
 /**
  * `tool_call` boundary guard for read-only roles (reviewer / explorer):
