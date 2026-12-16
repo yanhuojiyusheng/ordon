@@ -437,6 +437,57 @@ it("/steward clear (tmp cleanup only) and /steward team clear (wipes a team) sta
 	}
 });
 
+it("/steward team clear treats a team literally named force as the target name, not the --force flag", async () => {
+	const { createTeamDir, stewardPaths } = __load11;
+	const { ensureDirs } = __load10;
+	const { runStewardCommand } = __load6;
+	const dir = mkdtempSync(join(tmpdir(), "steward-team-clear-force-"));
+	try {
+		const defPaths = stewardPaths(dir, "default");
+		ensureDirs(defPaths);
+		writeFileSync(defPaths.team, JSON.stringify({ members: { w1: { name: "w1", role: "worker" } } }));
+		const forcePaths = createTeamDir(dir, "force");
+		ensureDirs(forcePaths);
+		writeFileSync(forcePaths.team, JSON.stringify({ members: { f1: { name: "f1", role: "worker" } } }));
+		const notes: Array<{ text: string; level?: string }> = [];
+		let resetCalls = 0;
+		const deps = {
+			runtime: {
+				config: { bossDelivery: "auto", language: "en" },
+				paths: defPaths,
+				stopAndWait: async () => {},
+				worktreeList: () => [],
+				discardAllWorktrees: () => ({ ok: true, dropped: 0, droppedIds: [], failed: [], message: "" }),
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: {
+				cwd: dir,
+				ui: {
+					notify: (text: string, level?: string) => notes.push({ text, level }),
+					confirm: async () => true,
+				},
+			},
+			resetAll: () => { resetCalls += 1; },
+			reviewPendingHire: async () => {},
+			currentTeam: () => "default",
+		};
+
+		// The bare word `force` is a legal team name: it must wipe that team and leave the current team alone.
+		await runStewardCommand("team clear force", deps as unknown as CommandDeps);
+		expect(!existsSync(forcePaths.team), `team clear force must wipe the force team: ${notes.at(-1)?.text}`).toBeTruthy();
+		expect(existsSync(defPaths.team) && resetCalls === 0, `team clear force must not touch the current default team: ${notes.at(-1)?.text}`).toBeTruthy();
+		expect(notes.at(-1)?.text.includes("force"), `the receipt must name the force team: ${notes.at(-1)?.text}`).toBeTruthy();
+
+		// `--force` / `-f` still act as the flag (here combined with the same team name).
+		ensureDirs(forcePaths);
+		writeFileSync(forcePaths.team, JSON.stringify({ members: { f1: { name: "f1", role: "worker" } } }));
+		await runStewardCommand("team clear force --force", deps as unknown as CommandDeps);
+		expect(!existsSync(forcePaths.team) && existsSync(defPaths.team) && resetCalls === 0, `team clear force --force must still target the force team: ${notes.at(-1)?.text}`).toBeTruthy();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 
 it("/steward dept / recall echo wiring: zh echoes the backend messageZh verbatim, en echo has zero CJK", async () => {
 	const { handleDeptCommand, handleRecallCommand } = __load8;

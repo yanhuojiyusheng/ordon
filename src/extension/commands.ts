@@ -983,8 +983,9 @@ export function handleClearCommand(rest: string[], deps: StewardCommandDeps): vo
 export async function handleTeamClearCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
-	const force = rest.some((arg) => arg === "--force" || arg === "-f" || arg === "force");
-	const explicitRaw = rest.find((arg) => !arg.startsWith("-") && arg !== "force");
+	// Only `--force` / `-f` are flags: a team literally named `force` is a valid target name.
+	const force = rest.some((arg) => arg === "--force" || arg === "-f");
+	const explicitRaw = rest.find((arg) => !arg.startsWith("-"));
 	const currentTeam = deps.currentTeam?.() ?? runtime.paths.teamName ?? DEFAULT_TEAM;
 	let teamName = currentTeam;
 	if (explicitRaw) {
