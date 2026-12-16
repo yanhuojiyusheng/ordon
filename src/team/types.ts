@@ -311,6 +311,12 @@ export interface StewardConfig {
 	 */
 	waitTimeoutMs: number;
 	/**
+	 * Short coalescing window (ms) for batching back-to-back ordinary deliveries / acceptance successes before waking an idle boss
+	 * (`0` = disabled; `500`–`10000`ms; default `3000`ms). User messages, blockers, escalations, `[ACCEPT BLOCKED]`, failed `bg_task`s,
+	 * and completed `wait` barriers always deliver immediately (`0ms`).
+	 */
+	notifyCoalesceMs: number;
+	/**
 	 * How member receipts get back to the boss session.
 	 *
 	 * - `auto` (default) — graded delivery: normal completion uses `queue` (delivered after this turn ends, not interrupting thinking),
@@ -387,6 +393,7 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	taskTimeoutMs: 15 * 60_000,
 	maxTaskDurationMs: 0,
 	waitTimeoutMs: 60 * 60_000,
+	notifyCoalesceMs: 3_000,
 	bossDelivery: "auto",
 	codemode: true,
 	readonlySandbox: true,

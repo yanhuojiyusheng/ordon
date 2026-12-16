@@ -224,6 +224,12 @@ export interface StewardRuntimeOptions {
 	idleCoalesceMs?: number;
 	/** Hard cap (ms) from the first buffered item in an idle coalescing burst before forcing delivery (defaults to IDLE_COALESCE_MAX_MS). */
 	idleCoalesceMaxMs?: number;
+	/**
+	 * When true (enabled by the foreground Boss extension), use `config.notifyCoalesceMs` (default 3s) for ordinary deferrable
+	 * deliveries / `[ACCEPT]` / passed `bg_complete` while keeping blockers, escalations, `[ACCEPT BLOCKED]`, failed `bg_task`s,
+	 * and completed `wait` barriers strictly 0ms immediate.
+	 */
+	useConfigNotifyCoalesce?: boolean;
 	/** /** Hook fired when state or team changes, used to refresh the panel. */
 	onChange?: () => void;
 	/** /** Optional visualization event callback (message routing, member activity, join/leave animations); the runtime never touches the UI. */
@@ -623,6 +629,8 @@ export interface RuntimeHost {
 	replyToManager(actor: MemberIdentity, text: string): Promise<void>;
 	/** Render the standalone uncapped `[READY]` actionable queue + `[Capacity]` for `get_task({ section: "ready" })` (`undefined` if ledger unreadable). */
 	formatReadyQueue(owner?: string): string | undefined;
+	/** Render the standalone uncapped `[DECISIONS]` batch decision queue (`undefined` when the ledger is unreadable). */
+	formatDecisionsQueue(owner?: string): string | undefined;
 	/** Whether `owner` (`"boss"` or a sitting manager) currently has any running `bg_task`. */
 	hasRunningBgTasks(owner: string): boolean;
 	/** Currently running `bg_task` ids owned by `owner`. */

@@ -264,7 +264,7 @@ export function formatFollowUpTrackingBlock(
 export function getTaskTextForHost(
 	host: RuntimeHost,
 	assignedTasksOf: (target: string) => AssignedTaskRecord[],
-	options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string } = {},
+	options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string } = {},
 ): string {
 	host.reload();
 	const cleanId = options.taskId?.trim();
@@ -429,6 +429,13 @@ export function getTaskTextForHost(
 			return `${TASK_LEDGER_UNREADABLE_PREFIX}: unable to read tasks.json`;
 		}
 		return ready;
+	}
+	if (options.section === "decisions") {
+		const decisions = host.formatDecisionsQueue("boss");
+		if (decisions === undefined) {
+			return `${TASK_LEDGER_UNREADABLE_PREFIX}: unable to read tasks.json`;
+		}
+		return decisions;
 	}
 
 	const allRecords = [...host.assignedTasks.values()];

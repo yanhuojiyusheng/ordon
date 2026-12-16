@@ -846,6 +846,187 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	return lines.join("\n");
 }
 
+function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
+	const mergeReady: Array<{ taskId: string; hasWorktree: boolean; line: string; createdAt: number }> = [];
+	const rework: Array<{ line: string; createdAt: number }> = [];
+	const needsDecision: Array<{ line: string; priority: number; createdAt: number }> = [];
+	let activeCount = 0;
+	let verifyingCount = 0;
+	let reviewingCount = 0;
+	let waitingDepCount = 0;
+
+	const activeReviewSubjects = new Set<string>();
+	for (const rec of delegated) {
+		if ((rec.state === "active" || rec.state === "queued") && typeof rec.reviewOf === "string" && rec.reviewOf.trim()) {
+			activeReviewSubjects.add(rec.reviewOf.trim());
+		}
+	}
+
+	for (const rec of delegated) {
+		const taskId = typeof rec.taskId === "string" ? rec.taskId : "";
+		if (!taskId) continue;
+		const target = typeof rec.target === "string" ? rec.target : "?";
+		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
+		const label = cleanDiskReadyLine(deriveTaskTitle(rec.title, String(rec.text ?? "")), 28);
+
+		if (rec.waitingDependency === true) {
+			const depBlock = normalizeDependencyBlockLenient(rec.dependencyBlock);
+			if (depBlock) {
+				const reason = cleanDiskReadyLine(depBlock.reason, 56) ?? "dependency blocked";
+				needsDecision.push({
+					line: `  ${[taskId, target, ...(label ? [label] : []), `dependency: ${reason}`].join("  ")}`,
+					priority: 2,
+					createdAt,
+				});
+			} else {
+				waitingDepCount += 1;
+			}
+			continue;
+		}
+		if (typeof rec.reviewOf === "string" && rec.reviewOf.trim()) {
+			if (rec.state === "active" || rec.state === "queued") reviewingCount += 1;
+			continue;
+		}
+
+		const liveAcc = normalizeAcceptanceStateLenient(rec.acceptanceState);
+		const matchingAcc =
+			liveAcc && (rec.deliverableVersion === undefined || liveAcc.forVersion === rec.deliverableVersion)
+				? liveAcc
+				: undefined;
+		const liveVerdict =
+			rec.reviewVerdict &&
+			typeof rec.reviewVerdict.status === "string" &&
+			(rec.reviewVerdict.forVersion === undefined ||
+				rec.deliverableVersion === undefined ||
+				rec.reviewVerdict.forVersion === rec.deliverableVersion)
+				? rec.reviewVerdict
+				: undefined;
+
+		if ((rec.state === "active" || rec.state === "queued") && typeof rec.lastBlockerText === "string" && rec.lastBlockerText.trim()) {
+			const note = cleanDiskReadyLine(rec.lastBlockerText, 56) ?? "blocked";
+			needsDecision.push({
+				line: `  ${[taskId, target, ...(label ? [label] : []), `blocker: ${note}`].join("  ")}`,
+				priority: 1,
+				createdAt,
+			});
+			continue;
+		}
+
+		if (rec.state === "pending_review") {
+			if (rec.metricStatus === "failed") {
+				const reason = compactDiskReadySnippet(rec.lastReportText, 56) ?? "turn failed";
+				needsDecision.push({
+					line: `  ${[taskId, target, ...(label ? [label] : []), reason].join("  ")}`,
+					priority: 1,
+					createdAt,
+				});
+				continue;
+			}
+			if (matchingAcc?.stage === "blocked") {
+				const reason = cleanDiskReadyLine(matchingAcc.blockReason, 56) ?? "acceptance blocked";
+				const isEscalation =
+					Boolean(matchingAcc.autoReworkEscalationReason) ||
+					matchingAcc.integrationStatus === "conflict" ||
+					/no reviewer available|pinned reviewer|reviewer failed|no verdict/i.test(reason);
+				const detail = matchingAcc.autoReworkEscalationReason
+					? `${reason} (${cleanDiskReadyLine(matchingAcc.autoReworkEscalationReason, 44) ?? "escalated"})`
+					: reason;
+				const line = `  ${[taskId, target, ...(label ? [label] : []), detail].join("  ")}`;
+				if (isEscalation) needsDecision.push({ line, priority: 1, createdAt });
+				else rework.push({ line, createdAt });
+				continue;
+			}
+			if (matchingAcc?.stage === "verifying") {
+				verifyingCount += 1;
+				continue;
+			}
+			if (
+				matchingAcc?.stage === "waiting_reviewer" ||
+				matchingAcc?.stage === "reviewing" ||
+				activeReviewSubjects.has(taskId)
+			) {
+				if (!activeReviewSubjects.has(taskId)) reviewingCount += 1;
+				continue;
+			}
+			if (liveVerdict?.status === "changes_required" || liveVerdict?.status === "gaps_found") {
+				const summary = cleanDiskReadyLine(liveVerdict.summary, 52);
+				const reason = `${liveVerdict.status}${summary ? `: ${summary}` : ""}`;
+				rework.push({
+					line: `  ${[taskId, target, ...(label ? [label] : []), reason].join("  ")}`,
+					createdAt,
+				});
+				continue;
+			}
+
+			const badges: string[] = [];
+			if (matchingAcc?.checks.length && matchingAcc.checks.every((c) => c.ok)) badges.push("✓ checks");
+			if (matchingAcc?.integrationStatus === "passed") badges.push("✓ integration");
+			if (
+				(matchingAcc?.reviewDecision === "required" && matchingAcc.stage === "ready") ||
+				liveVerdict?.status === "accepted" ||
+				liveVerdict?.status === "reviewed"
+			) {
+				badges.push("✓ review");
+			} else if (matchingAcc?.reviewDecision === "exempt") {
+				badges.push(`exempt (${matchingAcc.exemptReason ?? "policy"})`);
+			}
+			const hasWorktree = Boolean(rec.worktreeBranch);
+			if (badges.length === 0) badges.push(hasWorktree ? "[wt]" : "[no-wt]");
+			else if (hasWorktree) badges.push("[wt]");
+			mergeReady.push({
+				taskId,
+				hasWorktree,
+				line: `  ${[taskId, target, ...(label ? [label] : []), badges.join(" ")].join("  ")}`,
+				createdAt,
+			});
+			continue;
+		}
+		if (rec.state === "active" || rec.state === "queued") activeCount += 1;
+	}
+
+	const inProgTotal = activeCount + verifyingCount + reviewingCount + waitingDepCount;
+	const ipParts: string[] = [];
+	if (activeCount > 0) ipParts.push(`${activeCount} active`);
+	if (verifyingCount > 0) ipParts.push(`${verifyingCount} verifying`);
+	if (reviewingCount > 0) ipParts.push(`${reviewingCount} reviewing`);
+	if (waitingDepCount > 0) ipParts.push(`${waitingDepCount} waiting-dep`);
+
+	if (mergeReady.length === 0 && rework.length === 0 && needsDecision.length === 0) {
+		return inProgTotal > 0
+			? `[DECISIONS]\n(no pending decisions)\nIN PROGRESS  ${inProgTotal} (${ipParts.join(" · ")})`
+			: "[DECISIONS]\n(no pending decisions or in-progress tasks)";
+	}
+	mergeReady.sort((a, b) => a.createdAt - b.createdAt);
+	rework.sort((a, b) => a.createdAt - b.createdAt);
+	needsDecision.sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt);
+
+	const lines: string[] = ["[DECISIONS]"];
+	if (mergeReady.length > 0) {
+		lines.push(`MERGE READY (${mergeReady.length})`);
+		for (const row of mergeReady) lines.push(row.line);
+		if (mergeReady.length >= 2) {
+			const sample = mergeReady
+				.slice(0, 5)
+				.map((r) => (r.hasWorktree ? `{ taskId: "${r.taskId}", merge: true }` : `{ taskId: "${r.taskId}" }`))
+				.join(", ");
+			lines.push(`  -> finish_task({ items: [${sample}${mergeReady.length > 5 ? ", ..." : ""}] })`);
+		}
+	}
+	if (rework.length > 0) {
+		lines.push(`REWORK (${rework.length})`);
+		for (const row of rework) lines.push(row.line);
+	}
+	if (needsDecision.length > 0) {
+		lines.push(`NEEDS DECISION (${needsDecision.length})`);
+		for (const row of needsDecision) lines.push(row.line);
+	}
+	if (inProgTotal > 0) {
+		lines.push(`IN PROGRESS  ${inProgTotal} (${ipParts.join(" · ")})`);
+	}
+	void stewardRoot;
+	return lines.join("\n");
+}
+
 function formatDiskMemberProfiles(
 	stewardRoot: string,
 	memberName: string,
@@ -1044,7 +1225,7 @@ export function readMemberTasksFromDisk(
 	role: string,
 	taskId?: string,
 	generation?: number,
-	section?: "all" | "ready" | "profiles",
+	section?: "all" | "ready" | "decisions" | "profiles",
 	filter?: { member?: string; module?: string },
 ): string {
 	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
@@ -1269,6 +1450,9 @@ export function readMemberTasksFromDisk(
 
 	if (section === "ready") {
 		return withDiagnostics(formatDiskReadyQueue(stewardRoot, delegated));
+	}
+	if (section === "decisions") {
+		return withDiagnostics(formatDiskDecisionsQueue(stewardRoot, delegated));
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {

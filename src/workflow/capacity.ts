@@ -66,14 +66,17 @@ export const READY_FOOTER_MAX_ROWS = 8;
 
 const MAX_TRACKED_ALERTS = 128;
 const READY_BLOCK_PATTERN = String.raw`\[READY(?: Δ)?\][^\n]*(?:\n(?:ACCEPT|BLOCKED|REVIEWING|  )[^\n]*)*`;
+const DECISIONS_BLOCK_PATTERN = String.raw`\[DECISIONS\][^\n]*(?:\n(?:MERGE READY|REWORK|NEEDS DECISION|IN PROGRESS|  )[^\n]*)*`;
 const WAITING_DEP_BLOCK_PATTERN = String.raw`\[WAITING DEPENDENCY\](?:\n  [^\n]*)*`;
 const HINT_LINE_PATTERN = String.raw`\[(?:Hint|Org Hint)\][^\n]*(?:\n  [^\n]*)*`;
 const TAIL_ALERT_LINE_PATTERN = String.raw`\[Tail-alert\][^\n]*`;
 const CAPACITY_FOOTER_RE = new RegExp(
 	String.raw`(?:^|\n\n)(?:` +
-		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
-		String.raw`${READY_BLOCK_PATTERN}(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`${READY_BLOCK_PATTERN}(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${DECISIONS_BLOCK_PATTERN}(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
 		String.raw`${WAITING_DEP_BLOCK_PATTERN}(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
@@ -235,6 +238,8 @@ export interface CapacityInput {
 	deltaTracker?: FooterDeltaTracker;
 	/** When `true`, bypass delta omission and emit a complete `[Capacity]` + `[READY]` snapshot (still updating the tracker baseline on commit). */
 	forceFull?: boolean;
+	/** Number of notifications merged into this outbound wake (`>= 2` triggers compact `[DECISIONS]` summary attachment). */
+	mergedCount?: number;
 }
 
 /**
@@ -459,6 +464,8 @@ interface OwnerFooterBaseline {
 	readyItems: Map<string, ReadyItemSnapshot>;
 	/** Normalized `[WAITING DEPENDENCY]` signature (so unchanged waiting deps are omitted on delta wakes). */
 	waitingDepsSig: string;
+	/** Normalized `[DECISIONS]` signature (so unchanged batch decision queues are omitted on unrelated turns). */
+	decisionsSig?: string;
 }
 
 /**
@@ -1613,6 +1620,354 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 	};
 }
 
+interface DecisionRow {
+	taskId: string;
+	target: string;
+	hasWorktree: boolean;
+	line: string;
+	fingerprint: string;
+	priority: number;
+	createdAt: number;
+}
+
+interface DecisionsView {
+	mergeReady: DecisionRow[];
+	rework: DecisionRow[];
+	needsDecision: DecisionRow[];
+	inProgress: {
+		active: number;
+		verifying: number;
+		reviewing: number;
+		waitingDep: number;
+		bg: number;
+	};
+	signature: string;
+}
+
+function collectDecisionsView(
+	owner: string,
+	mgrDept: string,
+	team: Team,
+	taskList: readonly CapacityTaskView[],
+	activeReviewsBySubject: ReadonlyMap<string, readonly CapacityTaskView[]>,
+	runningBgCount: number,
+): DecisionsView {
+	const mergeReady: DecisionRow[] = [];
+	const rework: DecisionRow[] = [];
+	const needsDecision: DecisionRow[] = [];
+	const inProgress = {
+		active: 0,
+		verifying: 0,
+		reviewing: 0,
+		waitingDep: 0,
+		bg: runningBgCount,
+	};
+
+	for (const task of taskList) {
+		if (!isTaskOwnedByDispatcher(task, owner, mgrDept, team)) continue;
+		if (isAutoClosingReviewDelivered(task)) continue;
+		const label = shortReadyTaskLabel(task);
+
+		if (task.waitingDependency === true) {
+			if (task.dependencyBlock) {
+				const reason = cleanReadyLine(task.dependencyBlock.reason, 56) ?? "dependency blocked";
+				const cols = [task.taskId, task.target, ...(label ? [label] : []), `dependency: ${reason}`];
+				const line = `  ${cols.join("  ")}`;
+				needsDecision.push({
+					taskId: task.taskId,
+					target: task.target,
+					hasWorktree: Boolean(task.hasWorktree),
+					line,
+					fingerprint: line,
+					priority: 2,
+					createdAt: task.createdAt,
+				});
+			} else {
+				inProgress.waitingDep += 1;
+			}
+			continue;
+		}
+
+		// Linked review tasks in progress count under `reviewing` rather than actionable merge items.
+		if (task.reviewOf && (task.state === "active" || task.state === "queued")) {
+			inProgress.reviewing += 1;
+			continue;
+		}
+
+		const conflict = cleanReadyLine(task.worktreeConflict, 36);
+		const isFailedPending = isFailedPendingReview(task);
+		const acc = liveAcceptanceStateOf(task);
+		const verdict = liveReviewVerdictOf(task);
+		const activeReviews = activeReviewsBySubject.get(task.taskId) ?? [];
+
+		// 1) NEEDS DECISION: git conflicts, blockers, escalations, integration conflicts, failed turns, stalls.
+		if (conflict) {
+			const cols = [task.taskId, task.target, ...(label ? [label] : []), `git conflict (${conflict})`];
+			const line = `  ${cols.join("  ")}`;
+			needsDecision.push({
+				taskId: task.taskId,
+				target: task.target,
+				hasWorktree: Boolean(task.hasWorktree),
+				line,
+				fingerprint: line,
+				priority: 0,
+				createdAt: task.createdAt,
+			});
+			continue;
+		}
+		if (isFailedPending) {
+			const reason = compactReadySnippet(task.lastReportText, 56) ?? "turn failed";
+			const cols = [task.taskId, task.target, ...(label ? [label] : []), reason];
+			const line = `  ${cols.join("  ")}`;
+			needsDecision.push({
+				taskId: task.taskId,
+				target: task.target,
+				hasWorktree: Boolean(task.hasWorktree),
+				line,
+				fingerprint: line,
+				priority: 1,
+				createdAt: task.createdAt,
+			});
+			continue;
+		}
+		if ((task.state === "active" || task.state === "queued") && task.lastBlockerText?.trim()) {
+			const note = cleanReadyLine(task.lastBlockerText, 56) ?? "blocked";
+			const cols = [task.taskId, task.target, ...(label ? [label] : []), `blocker: ${note}`];
+			const line = `  ${cols.join("  ")}`;
+			needsDecision.push({
+				taskId: task.taskId,
+				target: task.target,
+				hasWorktree: Boolean(task.hasWorktree),
+				line,
+				fingerprint: line,
+				priority: 1,
+				createdAt: task.createdAt,
+			});
+			continue;
+		}
+		if ((task.state === "active" || task.state === "queued") && task.reportedDone !== true && task.stalledNote?.trim()) {
+			const note = cleanReadyLine(task.stalledNote, 56) ?? "stalled";
+			const cols = [task.taskId, task.target, ...(label ? [label] : []), note];
+			const line = `  ${cols.join("  ")}`;
+			needsDecision.push({
+				taskId: task.taskId,
+				target: task.target,
+				hasWorktree: Boolean(task.hasWorktree),
+				line,
+				fingerprint: line,
+				priority: 3,
+				createdAt: task.createdAt,
+			});
+			continue;
+		}
+
+		if (task.state === "pending_review") {
+			if (acc?.stage === "blocked") {
+				const reason = cleanReadyLine(acc.blockReason, 56) ?? "acceptance blocked";
+				const isEscalation =
+					Boolean(acc.autoReworkEscalationReason) ||
+					acc.integrationStatus === "conflict" ||
+					/no reviewer available|pinned reviewer|reviewer failed|no verdict/i.test(reason);
+				const detail = acc.autoReworkEscalationReason
+					? `${reason} (${cleanReadyLine(acc.autoReworkEscalationReason, 44) ?? "escalated"})`
+					: reason;
+				const cols = [task.taskId, task.target, ...(label ? [label] : []), detail];
+				const line = `  ${cols.join("  ")}`;
+				const row: DecisionRow = {
+					taskId: task.taskId,
+					target: task.target,
+					hasWorktree: Boolean(task.hasWorktree),
+					line,
+					fingerprint: line,
+					priority: isEscalation ? 1 : 2,
+					createdAt: task.createdAt,
+				};
+				if (isEscalation) needsDecision.push(row);
+				else rework.push(row);
+				continue;
+			}
+			if (acc?.stage === "verifying") {
+				inProgress.verifying += 1;
+				continue;
+			}
+			if (acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing" || activeReviews.length > 0) {
+				if (activeReviews.length === 0) inProgress.reviewing += 1;
+				continue;
+			}
+			if (isBlockingReviewVerdict(verdict)) {
+				const summary = cleanReadyLine(verdict?.summary, 52);
+				const reason = `${verdict!.status}${summary ? `: ${summary}` : ""}`;
+				const cols = [task.taskId, task.target, ...(label ? [label] : []), reason];
+				const line = `  ${cols.join("  ")}`;
+				rework.push({
+					taskId: task.taskId,
+					target: task.target,
+					hasWorktree: Boolean(task.hasWorktree),
+					line,
+					fingerprint: line,
+					priority: 2,
+					createdAt: task.createdAt,
+				});
+				continue;
+			}
+
+			// Otherwise ready for merge / settlement!
+			const badges: string[] = [];
+			if (acc?.checks.length && acc.checks.every((c) => c.ok)) badges.push("✓ checks");
+			if (acc?.integrationStatus === "passed") badges.push("✓ integration");
+			if (
+				(acc?.reviewDecision === "required" && acc.stage === "ready") ||
+				verdict?.status === "accepted" ||
+				verdict?.status === "reviewed"
+			) {
+				badges.push("✓ review");
+			} else if (acc?.reviewDecision === "exempt") {
+				badges.push(`exempt (${acc.exemptReason ?? "policy"})`);
+			}
+			if (badges.length === 0) {
+				badges.push(formatDiffStatTag(task, team));
+			} else if (task.hasWorktree) {
+				badges.push("[wt]");
+			}
+			const cols = [task.taskId, task.target, ...(label ? [label] : []), badges.join(" ")];
+			const line = `  ${cols.join("  ")}`;
+			mergeReady.push({
+				taskId: task.taskId,
+				target: task.target,
+				hasWorktree: Boolean(task.hasWorktree),
+				line,
+				fingerprint: line,
+				priority: 0,
+				createdAt: task.createdAt,
+			});
+			continue;
+		}
+
+		if (task.state === "active" || task.state === "queued") {
+			inProgress.active += 1;
+		}
+	}
+
+	const byOrder = (a: DecisionRow, b: DecisionRow) =>
+		a.priority - b.priority || a.createdAt - b.createdAt || a.taskId.localeCompare(b.taskId);
+	mergeReady.sort(byOrder);
+	rework.sort(byOrder);
+	needsDecision.sort(byOrder);
+
+	const signature = [
+		`M:${mergeReady.map((r) => r.fingerprint).join("|")}`,
+		`R:${rework.map((r) => r.fingerprint).join("|")}`,
+		`D:${needsDecision.map((r) => r.fingerprint).join("|")}`,
+	].join("\n");
+
+	return { mergeReady, rework, needsDecision, inProgress, signature };
+}
+
+function renderDecisionsBlock(
+	view: DecisionsView,
+	options: { maxRows?: number; showWhenEmpty?: boolean } = {},
+): string {
+	const actionable = view.mergeReady.length + view.rework.length + view.needsDecision.length;
+	const inProgTotal =
+		view.inProgress.active +
+		view.inProgress.verifying +
+		view.inProgress.reviewing +
+		view.inProgress.waitingDep +
+		view.inProgress.bg;
+	if (actionable === 0) {
+		if (!options.showWhenEmpty) return "";
+		if (inProgTotal === 0) return "[DECISIONS]\n(no pending decisions or in-progress tasks)";
+		const ipParts: string[] = [];
+		if (view.inProgress.active > 0) ipParts.push(`${view.inProgress.active} active`);
+		if (view.inProgress.verifying > 0) ipParts.push(`${view.inProgress.verifying} verifying`);
+		if (view.inProgress.reviewing > 0) ipParts.push(`${view.inProgress.reviewing} reviewing`);
+		if (view.inProgress.waitingDep > 0) ipParts.push(`${view.inProgress.waitingDep} waiting-dep`);
+		if (view.inProgress.bg > 0) ipParts.push(`${view.inProgress.bg} bg`);
+		return `[DECISIONS]\n(no pending decisions)\nIN PROGRESS  ${inProgTotal} (${ipParts.join(" · ")})`;
+	}
+
+	const limit = Number.isFinite(options.maxRows ?? Number.POSITIVE_INFINITY)
+		? Math.max(2, Math.floor(options.maxRows!))
+		: Number.POSITIVE_INFINITY;
+	let remaining = limit;
+	const take = (list: readonly DecisionRow[]): DecisionRow[] => {
+		if (!Number.isFinite(remaining)) return [...list];
+		if (remaining <= 0) return [];
+		const slice = list.slice(0, remaining);
+		remaining -= slice.length;
+		return slice;
+	};
+
+	const shownDecision = take(view.needsDecision);
+	const shownMerge = take(view.mergeReady);
+	const shownRework = take(view.rework);
+	const omitted = actionable - shownDecision.length - shownMerge.length - shownRework.length;
+
+	const lines: string[] = ["[DECISIONS]"];
+	if (shownMerge.length > 0) {
+		lines.push(`MERGE READY (${view.mergeReady.length})`);
+		for (const row of shownMerge) lines.push(row.line);
+		if (view.mergeReady.length >= 2) {
+			const sampleItems = view.mergeReady
+				.slice(0, 5)
+				.map((r) => (r.hasWorktree ? `{ taskId: "${r.taskId}", merge: true }` : `{ taskId: "${r.taskId}" }`))
+				.join(", ");
+			const suffix = view.mergeReady.length > 5 ? ", ..." : "";
+			lines.push(`  -> finish_task({ items: [${sampleItems}${suffix}] })`);
+		}
+	}
+	if (shownRework.length > 0) {
+		lines.push(`REWORK (${view.rework.length})`);
+		for (const row of shownRework) lines.push(row.line);
+	}
+	if (shownDecision.length > 0) {
+		lines.push(`NEEDS DECISION (${view.needsDecision.length})`);
+		for (const row of shownDecision) lines.push(row.line);
+	}
+	if (omitted > 0) {
+		lines.push(`  … +${omitted} more (call get_task({ section: "decisions" }))`);
+	}
+	if (inProgTotal > 0) {
+		const ipParts: string[] = [];
+		if (view.inProgress.active > 0) ipParts.push(`${view.inProgress.active} active`);
+		if (view.inProgress.verifying > 0) ipParts.push(`${view.inProgress.verifying} verifying`);
+		if (view.inProgress.reviewing > 0) ipParts.push(`${view.inProgress.reviewing} reviewing`);
+		if (view.inProgress.waitingDep > 0) ipParts.push(`${view.inProgress.waitingDep} waiting-dep`);
+		if (view.inProgress.bg > 0) ipParts.push(`${view.inProgress.bg} bg`);
+		lines.push(`IN PROGRESS  ${inProgTotal} (${ipParts.join(" · ")})`);
+	}
+	return lines.join("\n");
+}
+
+/**
+ * Render the standalone on-demand `[DECISIONS]` batch decision queue (`MERGE READY` / `REWORK` / `NEEDS DECISION` / `IN PROGRESS`)
+ * for `get_task({ section: "decisions" })` without mutating any tail-alert or delta tracker state.
+ */
+export function formatDecisionsQueue(
+	input: CapacityInput,
+	options: { maxRows?: number; includeCapacity?: boolean } = {},
+): string {
+	const computed = computeCapacitySummary(input);
+	if (!computed) return "[DECISIONS]\n(no pending decisions or in-progress tasks)";
+	const view = collectDecisionsView(
+		input.owner,
+		computed.mgrDept,
+		input.team,
+		computed.taskList,
+		computed.activeReviewsBySubject,
+		input.runningBgTasks?.length ?? 0,
+	);
+	const block = renderDecisionsBlock(view, {
+		maxRows: options.maxRows ?? Number.POSITIVE_INFINITY,
+		showWhenEmpty: true,
+	});
+	const capacityLine = computed.renderCapacityLine(true);
+	if (options.includeCapacity !== false && capacityLine) {
+		return `${block}\n\n${capacityLine}`;
+	}
+	return block;
+}
+
 /**
  * Render the standalone on-demand `[READY]` actionable queue (plus optional live `[Capacity]` summary)
  * for `get_task({ section: "ready" })` without mutating any tail-alert or delta tracker state.
@@ -2169,9 +2524,29 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			? renderWaitingDependencyBlock(readyRows.waitingDeps, READY_FOOTER_MAX_ROWS)
 			: "";
 
+	const decisionsView = collectDecisionsView(
+		owner,
+		mgrDept,
+		team,
+		taskList,
+		activeReviewsBySubject,
+		input.runningBgTasks?.length ?? 0,
+	);
+	const actionableDecisionCount =
+		decisionsView.mergeReady.length + decisionsView.rework.length + decisionsView.needsDecision.length;
+	const mergedCount = input.mergedCount ?? 1;
+	const shouldShowDecisions =
+		mergedCount >= 2 &&
+		actionableDecisionCount >= 1 &&
+		(!prevBaseline || decisionsView.signature !== prevBaseline.decisionsSig || mergedCount >= 2 || forceFull);
+	const decisionsBlock = shouldShowDecisions
+		? renderDecisionsBlock(decisionsView, { maxRows: READY_FOOTER_MAX_ROWS, showWhenEmpty: false })
+		: "";
+
 	const footerLines: string[] = [];
 	if (capacityLine) footerLines.push(capacityLine);
 	if (readyBlock) footerLines.push(readyBlock);
+	if (decisionsBlock) footerLines.push(decisionsBlock);
 	if (waitingDepsBlock) footerLines.push(waitingDepsBlock);
 	if (hintLine) footerLines.push(hintLine);
 	if (alertLine) footerLines.push(alertLine);
@@ -2181,6 +2556,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		idleMembers: actionableIdleMembers,
 		readyItems: nextReadyMap,
 		waitingDepsSig,
+		decisionsSig: decisionsView.signature,
 	};
 	const commit = () => {
 		alertCommit();

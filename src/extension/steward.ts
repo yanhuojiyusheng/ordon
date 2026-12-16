@@ -404,7 +404,7 @@ export interface StewardCommandDeps {
 		};
 		blockedByDraft(): string | undefined;
 		hireBlock(): string | undefined;
-		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string }): string;
+		getTaskText?(options?: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string }): string;
 		getMemberProfilesText?(options?: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean }): string;
 		resetMemberProfiles?(target: "all" | string): { ok: boolean; target: string; clearedCount: number; message: string };
 		setTask(task: string | undefined): void;
@@ -1373,6 +1373,7 @@ export default function (pi: ExtensionAPI) {
 					hireApprovalDialog(lastCtx ?? ctx, request, signal, runtime?.config.language ?? "en"),
 				idleCoalesceMs: IDLE_COALESCE_MS,
 				idleCoalesceMaxMs: IDLE_COALESCE_MAX_MS,
+				useConfigNotifyCoalesce: true,
 				deliverToBoss: (text, delivery: BossDelivery = "auto") => {
 					// Pi's queued-message banner (`Follow-up:` / `Steering:`) uses `TruncatedText`, which shows only the first line
 					// before `\n`. Strip any leading blank lines so a queued message never renders as a blank `Follow-up:` row.

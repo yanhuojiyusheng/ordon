@@ -365,6 +365,11 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		taskTimeoutMs: Math.min(pickNumber("taskTimeoutMs", 0, true), 2_147_483_647),
 		maxTaskDurationMs: Math.min(pickNumber("maxTaskDurationMs", 0, true), 2_147_483_647),
 		waitTimeoutMs: Math.min(pickNumber("waitTimeoutMs", 1_000, true), 2_147_483_647),
+		notifyCoalesceMs: (() => {
+			const v = pickNumber("notifyCoalesceMs", 0, true);
+			if (v <= 0) return 0;
+			return Math.min(10_000, Math.max(500, v));
+		})(),
 		bossDelivery:
 			raw.bossDelivery === "queue" || raw.bossDelivery === "steer" || raw.bossDelivery === "auto"
 				? raw.bossDelivery
@@ -492,6 +497,7 @@ export interface ConfigPatch {
 	taskTimeoutMs?: number;
 	maxTaskDurationMs?: number;
 	waitTimeoutMs?: number;
+	notifyCoalesceMs?: number;
 	memberCompaction?: {
 		bili?: boolean;
 		triggerRatio?: number;
@@ -593,6 +599,7 @@ function applyConfigPatch(
 		"taskTimeoutMs",
 		"maxTaskDurationMs",
 		"waitTimeoutMs",
+		"notifyCoalesceMs",
 	] as const;
 	for (const key of scalarKeys) {
 		if (patch[key] !== undefined) next[key] = patch[key];

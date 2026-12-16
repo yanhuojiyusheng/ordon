@@ -8,6 +8,7 @@ import type { BossDelivery, Member, MemberStatus } from "../team/types.js";
 import {
 	createTailAlertWake,
 	FooterDeltaTracker,
+	formatDecisionsQueue,
 	formatReadyQueue,
 	joinCapacityFooter,
 	planCapacityFooter,
@@ -109,6 +110,8 @@ export interface ReceiptMeta {
 	urgent?: boolean;
 	settlesTask?: boolean;
 	deferrable?: boolean;
+	/** Force 0ms immediate delivery even when `notifyCoalesceMs` is enabled (e.g. completed `wait(all)` barriers). */
+	bypassCoalesce?: boolean;
 	eventType?: WaitEventType;
 	/** The deliverable version whose durable "receipt not routed" marker is settled once this receipt really goes out (recovery path). */
 	receiptVersion?: number;
@@ -139,12 +142,25 @@ export class DeliveryController {
 		this.host = host;
 	}
 
-	private coalesceConfig(): { delayMs: number; maxWaitMs: number } {
+	private coalesceConfig(options?: { ordinaryDeferrable?: boolean }): { delayMs: number; maxWaitMs: number } {
+		if (this.host.options.useConfigNotifyCoalesce) {
+			if (options?.ordinaryDeferrable === true) {
+				const cfgDelay = this.host.config.notifyCoalesceMs;
+				const delayMs = Number.isFinite(cfgDelay) && cfgDelay > 0 ? Math.floor(cfgDelay) : 0;
+				const maxWaitMs = delayMs > 0 ? Math.min(Math.max(delayMs * 2, delayMs + 1_000), 10_000) : 0;
+				return { delayMs, maxWaitMs };
+			}
+			return { delayMs: 0, maxWaitMs: 0 };
+		}
 		const rawDelay = this.host.options.idleCoalesceMs ?? 0;
 		const delayMs = Number.isFinite(rawDelay) && rawDelay > 0 ? Math.floor(rawDelay) : 0;
 		const rawMax = this.host.options.idleCoalesceMaxMs ?? IDLE_COALESCE_MAX_MS;
 		const maxWaitMs = Number.isFinite(rawMax) && rawMax > 0 ? Math.max(delayMs, Math.floor(rawMax)) : delayMs;
 		return { delayMs, maxWaitMs };
+	}
+
+	hasIdleCoalesce(owner: string): boolean {
+		return this.idleCoalesceTimers.has(owner);
 	}
 
 	cancelIdleCoalesce(owner?: string): void {
@@ -242,8 +258,12 @@ export class DeliveryController {
 		this.armTailAlertWake("boss");
 	}
 
-	private scheduleIdleCoalesce(owner: string, onFlush: () => void): void {
-		const { delayMs, maxWaitMs } = this.coalesceConfig();
+	private scheduleIdleCoalesce(
+		owner: string,
+		onFlush: () => void,
+		options?: { ordinaryDeferrable?: boolean },
+	): void {
+		const { delayMs, maxWaitMs } = this.coalesceConfig(options);
 		if (delayMs <= 0) {
 			onFlush();
 			return;
@@ -519,7 +539,7 @@ export class DeliveryController {
 
 	private buildCapacityInput(
 		owner: string,
-		options: { includeDeltaTracker?: boolean; forceFull?: boolean } = {},
+		options: { includeDeltaTracker?: boolean; forceFull?: boolean; mergedCount?: number } = {},
 	): CapacityInput | undefined {
 		this.host.reloadAssignedTasks();
 		if (this.host.taskStore.readFault !== undefined) {
@@ -619,6 +639,7 @@ export class DeliveryController {
 			alertTracker: this.tailAlerts,
 			...(options.includeDeltaTracker !== false ? { deltaTracker: this.footerDelta } : {}),
 			...(options.forceFull ? { forceFull: true } : {}),
+			...(options.mergedCount !== undefined ? { mergedCount: options.mergedCount } : {}),
 		};
 	}
 
@@ -908,22 +929,32 @@ export class DeliveryController {
 		return formatReadyQueue(input, { maxRows: Number.POSITIVE_INFINITY, includeCapacity: true });
 	}
 
+	/** Render the standalone uncapped `[DECISIONS]` batch decision queue (`MERGE READY` / `REWORK` / `NEEDS DECISION` / `IN PROGRESS`) for `get_task({ section: "decisions" })`. */
+	formatDecisionsQueue(owner = "boss"): string | undefined {
+		const input = this.buildCapacityInput(owner, { includeDeltaTracker: false });
+		if (!input) return undefined;
+		return formatDecisionsQueue(input, { maxRows: Number.POSITIVE_INFINITY, includeCapacity: true });
+	}
+
 	/**
-	 * Decorate an outbound payload with the `[Capacity]` / `[READY]` / `[READY Δ]` footer. `commit()` settles the alert and delta
+	 * Decorate an outbound payload with the `[Capacity]` / `[READY]` / `[READY Δ]` footer (and compact `[DECISIONS]` when batchable). `commit()` settles the alert and delta
 	 * leases after the send succeeded; `release()` must run on every refusal/failure path so the next flush (or a later macrotask
 	 * retry) still carries the same delta, `[Hint]`, and `[Tail-alert]`.
 	 */
 	private decorateOutboundPayload(
 		owner: string,
 		payload: string,
-		options: { armWake?: boolean; forceFull?: boolean } = {},
+		options: { armWake?: boolean; forceFull?: boolean; mergedCount?: number } = {},
 	): { text: string; commit: () => void; release: () => void; footer: string } {
 		const clean = stripCapacityFooter(payload);
 		if (this.host.closing || this.host.stopped || this.host.isPaused) {
 			return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 		}
 		try {
-			const input = this.buildCapacityInput(owner, { forceFull: options.forceFull });
+			const input = this.buildCapacityInput(owner, {
+				forceFull: options.forceFull,
+				...(options.mergedCount !== undefined ? { mergedCount: options.mergedCount } : {}),
+			});
 			if (!input) return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 			const planned = planCapacityFooter(input);
 			// The wake fire path renders a payload without any addressee, so it must not count as a real outbound footer:
@@ -940,8 +971,12 @@ export class DeliveryController {
 		}
 	}
 
-	private deliverToBossWithCapacity(payload: string, mode: BossDelivery): boolean {
-		const decorated = this.decorateOutboundPayload("boss", payload);
+	private deliverToBossWithCapacity(
+		payload: string,
+		mode: BossDelivery,
+		options: { mergedCount?: number } = {},
+	): boolean {
+		const decorated = this.decorateOutboundPayload("boss", payload, options);
 		if (this.host.options.deliverToBoss(decorated.text, mode) === false) {
 			// Front end refused the delivery: drop the alert lease so the retried payload keeps its `[Tail-alert]`.
 			decorated.release();
@@ -954,7 +989,9 @@ export class DeliveryController {
 	private insertFollowUps(owner: string, items: readonly QueuedFollowUp[], mode: "steer" | "followUp", department?: string): void {
 		const { live } = this.filterLiveNotifications(owner, items);
 		if (live.length === 0) return;
-		const decorated = this.decorateOutboundPayload(owner, this.mergeCleanFollowUpTexts(live));
+		const decorated = this.decorateOutboundPayload(owner, this.mergeCleanFollowUpTexts(live), {
+			mergedCount: live.length,
+		});
 		// From `take` to `insert` resolving the batch is invisible to the buffers: a same-version replay in this window would queue a second copy into the
 		// very same insert, so the pair stays registered as in flight until the sink settles.
 		const settleInFlight = this.trackInFlight(owner, live);
@@ -1349,6 +1386,7 @@ export class DeliveryController {
 		const singleGuard = activeCollected.length === 1 ? activeCollected[0]!.guard : undefined;
 		const delivered = this.deliverBossDirect(activeText, urgent, {
 			...triggerMeta,
+			bypassCoalesce: true,
 			...(done.length ? { receiptsDone: done } : {}),
 			...(mergedParts ? { mergedItems: mergedParts, guard: undefined } : singleGuard ? { guard: singleGuard } : {}),
 		});
@@ -1456,6 +1494,11 @@ export class DeliveryController {
 		const incoming = this.filterLiveNotifications("boss", [rawItem]);
 		if (incoming.live.length === 0) return true;
 		const item = incoming.live[0]!;
+		const isOrdinaryDeferrable =
+			meta.deferrable === true &&
+			meta.eventType !== "blocker" &&
+			meta.eventType !== "bg_failed" &&
+			meta.bypassCoalesce !== true;
 		const mode: BossDelivery = this.host.config.bossDelivery === "auto"
 			? (urgent ? "steer" : "queue")
 			: this.host.config.bossDelivery;
@@ -1466,21 +1509,31 @@ export class DeliveryController {
 				this.host.steerBatcher.enqueue("boss", item);
 				return false;
 			}
-			if (this.coalesceConfig().delayMs > 0) {
-				// While boss is idle/waiting, coalesce back-to-back report/steer bursts inside a short micro-window so they wake boss in one merged message.
+			if (this.coalesceConfig({ ordinaryDeferrable: isOrdinaryDeferrable }).delayMs > 0) {
+				// While boss is idle/waiting, coalesce back-to-back ordinary deliveries inside the configured window so they wake boss in one merged message.
 				this.host.steerBatcher.enqueue("boss", item);
-				this.scheduleIdleCoalesce("boss", () => {
-					if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
-					this.flushFollowUps("boss");
-				});
+				this.scheduleIdleCoalesce(
+					"boss",
+					() => {
+						if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
+						this.flushFollowUps("boss");
+					},
+					{ ordinaryDeferrable: isOrdinaryDeferrable },
+				);
 				return false;
 			}
-			const existing = this.host.steerBatcher.flush("boss");
-			const { live } = this.filterLiveNotifications("boss", [...(existing?.items ?? []), item]);
+			this.cancelIdleCoalesce("boss");
+			const existingSteer = this.host.steerBatcher.flush("boss");
+			const existingFollowUp = this.host.followUpBatcher.flush("boss");
+			const { live } = this.filterLiveNotifications("boss", [
+				...(existingSteer?.items ?? []),
+				...(existingFollowUp?.items ?? []),
+				item,
+			]);
 			if (live.length === 0) return true;
 			const payload = this.mergeCleanFollowUpTexts(live);
 			// This message configured as steer cannot be swallowed if it cannot be delivered: keep it buffered as a fallback and let the next flush go through queue.
-			if (!this.deliverToBossWithCapacity(payload, "steer")) {
+			if (!this.deliverToBossWithCapacity(payload, "steer", { mergedCount: live.length })) {
 				// The injected block keeps the swapped-out items' attribution: refilling with the text alone left their markers unreachable forever.
 				this.requeueBossPayload(stripCapacityFooter(payload), live);
 				return false;
@@ -1506,14 +1559,19 @@ export class DeliveryController {
 			}
 			return false;
 		}
-		if (this.coalesceConfig().delayMs > 0) {
+		if (this.coalesceConfig({ ordinaryDeferrable: isOrdinaryDeferrable }).delayMs > 0) {
 			this.host.followUpBatcher.enqueue("boss", item, { allowSteer: false });
-			this.scheduleIdleCoalesce("boss", () => {
-				if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
-				this.flushFollowUps("boss");
-			});
+			this.scheduleIdleCoalesce(
+				"boss",
+				() => {
+					if (this.host.bossState === "running" || this.host.closing || this.host.stopped) return;
+					this.flushFollowUps("boss");
+				},
+				{ ordinaryDeferrable: isOrdinaryDeferrable },
+			);
 			return false;
 		}
+		this.cancelIdleCoalesce("boss");
 		const existingSteer = this.host.steerBatcher.flush("boss");
 		const existingFollowUp = this.host.followUpBatcher.flush("boss");
 		const { live } = this.filterLiveNotifications("boss", [
@@ -1526,7 +1584,7 @@ export class DeliveryController {
 		// What is refilled is the merged block, not `existing.items`: the boss side only consumes the body; splitting it would shuffle order and
 		// lose this `text`'s own attribution. After refilling, the buffer holds only this one item, so the next `flush`
 		// runs `mergeFollowUpTexts([{ text: payload }])`, which is the original text for a single element — no second `---` appears.
-		if (!this.deliverToBossWithCapacity(payload, "queue")) {
+		if (!this.deliverToBossWithCapacity(payload, "queue", { mergedCount: live.length })) {
 			this.requeueBossPayload(stripCapacityFooter(payload), live);
 			return false;
 		}
@@ -1642,7 +1700,7 @@ export class DeliveryController {
 		const { live } = this.filterLiveNotifications("boss", flushed.items);
 		if (live.length === 0) return false;
 		const payload = this.mergeCleanFollowUpTexts(live);
-		if (!this.deliverToBossWithCapacity(payload, "steer")) {
+		if (!this.deliverToBossWithCapacity(payload, "steer", { mergedCount: live.length })) {
 			// The whole batch refills as ONE synthetic item — the historical contract the extension suite pins (five buffered messages come back as a single
 			// merged follow-up, never five items that immediately re-trigger a steer). Attribution is kept by folding every item's task/version pair into
 			// `receiptsDone` and per-item guards into `mergedItems`, so the next real flush can still evict stale items and settles only the live markers.
@@ -1674,7 +1732,7 @@ export class DeliveryController {
 			const delivery: BossDelivery = liveSteers.length > 0 ? "steer" : "queue";
 			// Only an explicit `false` from `deliverToBoss` means the front end is unreachable: all surviving sources must then be refilled in order,
 			// otherwise dequeued items are lost for good (the old implementation always returning true was exactly this pitfall).
-			if (!this.deliverToBossWithCapacity(payload, delivery)) {
+			if (!this.deliverToBossWithCapacity(payload, delivery, { mergedCount: deliveredItems.length })) {
 				this.host.restoreReplayedBoss(liveReplayed);
 				for (const entry of liveSteers) this.host.steerBatcher.enqueue("boss", entry);
 				// On refill the auto-steer threshold must be disabled, otherwise with bossDelivery="queue" the 5th refill after >=5 items would drop the first 5 for good.
@@ -1721,6 +1779,8 @@ export class DeliveryController {
 		// notice had been parked looked unknown and enqueued a second identical copy (exactly the real-RPC path the barrier-batched tests missed).
 		const meta: ReceiptMeta = {
 			...(opts.taskId ? { taskId: opts.taskId } : {}),
+			...(opts.deferrable !== undefined ? { deferrable: opts.deferrable } : {}),
+			...(opts.eventType ? { eventType: opts.eventType } : {}),
 			...(opts.receiptVersion !== undefined ? { receiptVersion: opts.receiptVersion } : {}),
 			...(opts.guard ? { guard: opts.guard } : {}),
 		};

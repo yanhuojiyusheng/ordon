@@ -729,6 +729,32 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 			toPatchMs: (ms) => ({ waitTimeoutMs: ms }),
 		},
 	},
+	{
+		id: "notifyCoalesceMs",
+		title: { en: "Delivery Coalesce Window (s)", zh: "普通交付合并窗口 (s)" },
+		description: {
+			en: "Short batching window (seconds) for ordinary deliveries & [ACCEPT] successes while boss is idle (0 = Off, 0.5-10s, default 3s; blockers & escalations stay 0ms immediate)",
+			zh: "Boss 空闲时合并普通交付与验收通过事件的短窗口（秒，0 = 关闭，0.5-10s，默认 3s；阻塞、升级与用户消息始终 0ms 即时送达）",
+		},
+		min: 1,
+		max: 10,
+		step: 1,
+		allowZeroOff: true,
+		zeroHint: { en: "0 = Off", zh: "0 = 关闭" },
+		unitName: { en: "seconds", zh: "秒" },
+		getDisplayInt: (cfg) => (cfg.notifyCoalesceMs <= 0 ? 0 : Math.max(1, Math.round(cfg.notifyCoalesceMs / 1_000))),
+		formatDisplay: (cfg, lang) => (cfg.notifyCoalesceMs <= 0 ? offLabel(lang) : formatDurationMs(cfg.notifyCoalesceMs, "3s")),
+		toPatch: (n) => ({ notifyCoalesceMs: n <= 0 ? 0 : n * 1_000 }),
+		duration: {
+			unitMs: 1_000,
+			minMs: 500,
+			maxMs: 10_000,
+			stepMs: 1_000,
+			allowZeroOff: true,
+			getMs: (cfg) => cfg.notifyCoalesceMs,
+			toPatchMs: (ms) => ({ notifyCoalesceMs: ms <= 0 ? 0 : Math.min(10_000, Math.max(500, ms)) }),
+		},
+	},
 ];
 
 const NUMERIC_SPEC_BY_ID = new Map<string, NumericSettingSpec>(NUMERIC_SPECS.map((s) => [s.id, s] as const));
@@ -2319,6 +2345,7 @@ export class StewardSettingsComponent extends Container {
 			numeric("taskTimeoutMs"),
 			numeric("maxTaskDurationMs"),
 			numeric("waitTimeoutMs"),
+			numeric("notifyCoalesceMs"),
 			{
 				id: "view.motion",
 				label: pickLang(lang, { en: "View Message Animation", zh: "视图消息飞行动画" }),
@@ -2803,6 +2830,31 @@ export function parseSettingCliAssignment(
 			}
 			return { ok: true, patch: { waitTimeoutMs: ms }, display: `waitTimeoutMs = ${formatDurationMs(ms, "60m")}` };
 		}
+		case "notifyCoalesceMs": {
+			const low = val.toLowerCase();
+			if (low === "off" || low === "false" || low === "0") {
+				return {
+					ok: true,
+					patch: { notifyCoalesceMs: 0 },
+					display: `notifyCoalesceMs = ${offLabel(lang)}`,
+				};
+			}
+			const ms = parseDurationLabel(val);
+			if (!Number.isFinite(ms) || ms < 500 || ms > 10_000) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: "notifyCoalesceMs must be 0 (off) or 500ms..10s (supports e.g. 2s / 3000ms / 5s / off)",
+						zh: "notifyCoalesceMs 必须为 0（关闭）或 500ms..10s（支持 2s / 3000ms / 5s / off）",
+					}),
+				};
+			}
+			return {
+				ok: true,
+				patch: { notifyCoalesceMs: ms },
+				display: `notifyCoalesceMs = ${formatDurationMs(ms, "3s")}`,
+			};
+		}
 		case "view.motion": {
 			if (val !== "on" && val !== "off") {
 				return { ok: false, message: pickLang(lang, { en: "view.motion must be on | off", zh: "view.motion 仅支持 on | off" }) };
@@ -3058,7 +3110,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -3113,6 +3165,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  taskTimeoutMs                   ${formatDurationMs(cfg.taskTimeoutMs, offLabel(lang))}`,
 		`  maxTaskDurationMs               ${formatDurationMs(cfg.maxTaskDurationMs, unlimitedLabel(lang))}`,
 		`  waitTimeoutMs                   ${formatDurationMs(cfg.waitTimeoutMs, "60m")}`,
+		`  notifyCoalesceMs                ${cfg.notifyCoalesceMs <= 0 ? offLabel(lang) : formatDurationMs(cfg.notifyCoalesceMs, "3s")}`,
 		`  view.motion                     ${cfg.view?.motion ?? "on"}`,
 		`  view.ascii                      ${cfg.view?.ascii ? "true" : "false"}`,
 		footer,

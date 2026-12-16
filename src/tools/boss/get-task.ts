@@ -11,9 +11,9 @@ const parameters = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "plan", "assigned", "ready", "profiles"], {
+		Type.Enum(["all", "plan", "assigned", "ready", "decisions", "profiles"], {
 			description:
-				'Optional: without taskId, limits the returned scope: assigned (default, own root task + live busy/idle and plan progress for everyone + members\' unclosed tasks), ready (actionable [READY] triage queue: BLOCKED + ACCEPT tasks with diff stats & verification + live [Capacity]), plan (the whole team\'s in-flight plan step trees), profiles (read-only objective member profiles: familiar modules, quality/efficiency stats including first-pass rate, avg reworks, first-check pass rate, median duration & tokens, reviewer flagged/adopted counts, and recent work), all (plan trees + all tasks)',
+				'Optional: without taskId, limits the returned scope: assigned (default, own root task + live busy/idle and plan progress for everyone + members\' unclosed tasks), ready (actionable [READY] triage queue: BLOCKED + ACCEPT tasks with diff stats & verification + live [Capacity]), decisions (batchable [DECISIONS] queue grouped into MERGE READY with ready-to-run finish_task({ items }) batch hint, REWORK, NEEDS DECISION, and compact IN PROGRESS counts), plan (the whole team\'s in-flight plan step trees), profiles (read-only objective member profiles: familiar modules, quality/efficiency stats including first-pass rate, avg reworks, first-check pass rate, median duration & tokens, reviewer flagged/adopted counts, and recent work), all (plan trees + all tasks)',
 		}),
 	),
 	member: Type.Optional(

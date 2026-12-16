@@ -10,9 +10,9 @@ const parameters = Type.Object({
 		}),
 	),
 	section: Type.Optional(
-		Type.Enum(["all", "ready", "profiles"], {
+		Type.Enum(["all", "ready", "decisions", "profiles"], {
 			description:
-				'Optional: without taskId, limits the returned scope: all (default, your open tasks + delegated tasks), ready (for managers: actionable [READY] triage queue of BLOCKED + ACCEPT delegated tasks), profiles (read-only objective member profiles: familiar modules, quality/efficiency stats including first-pass rate, avg reworks, first-check pass rate, median duration & tokens, reviewer flagged/adopted counts, and recent work; managers see direct reports & sub-department managers, others see self)',
+				'Optional: without taskId, limits the returned scope: all (default, your open tasks + delegated tasks), ready (for managers: actionable [READY] triage queue of BLOCKED + ACCEPT delegated tasks), decisions (for managers: batchable [DECISIONS] queue grouped into MERGE READY with batch finish_task hint, REWORK, NEEDS DECISION, and IN PROGRESS counts), profiles (read-only objective member profiles: familiar modules, quality/efficiency stats including first-pass rate, avg reworks, first-check pass rate, median duration & tokens, reviewer flagged/adopted counts, and recent work; managers see direct reports & sub-department managers, others see self)',
 		}),
 	),
 	member: Type.Optional(
@@ -30,7 +30,7 @@ const parameters = Type.Object({
 export function createMemberGetTaskTool(
 	readTasks: (
 		taskId?: string,
-		section?: "all" | "ready" | "profiles",
+		section?: "all" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
 	) => string,
 ): ToolDefinition<typeof parameters> {

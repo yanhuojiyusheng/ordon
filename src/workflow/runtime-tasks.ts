@@ -665,7 +665,7 @@ export class TaskController {
 	}
 
 	getTaskText(
-		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string } = {},
+		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string } = {},
 	): string {
 		return getTaskTextForHost(this.host, (t) => this.assignedTasksOf(t), options);
 	}

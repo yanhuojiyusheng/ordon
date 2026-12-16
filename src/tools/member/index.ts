@@ -27,7 +27,7 @@ export function createMemberTools(
 	startWait: (request: WaitRequest) => WaitStartOutcome | undefined | void,
 	readTasks: (
 		taskId?: string,
-		section?: "all" | "ready" | "profiles",
+		section?: "all" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
 	) => string = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],

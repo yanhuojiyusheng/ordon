@@ -647,6 +647,7 @@ export class StewardRuntime {
 			checkWaitStalls: (justWoken) => rt.checkWaitStalls(justWoken),
 			replyToManager: (actor, text) => rt.delivery.replyToManager(actor, text),
 			formatReadyQueue: (owner) => rt.delivery.formatReadyQueue(owner),
+			formatDecisionsQueue: (owner) => rt.delivery.formatDecisionsQueue(owner),
 			hasRunningBgTasks: (owner) => rt.bgTasks.hasRunning(owner),
 			runningBgTaskIdsOf: (owner) => rt.bgTasks.runningIdsOf(owner),
 			runningBgTasksOf: (owner) => rt.bgTasks.runningSummariesOf(owner),
@@ -2848,6 +2849,11 @@ export class StewardRuntime {
 		return this.delivery.formatReadyQueue(owner);
 	}
 
+	/** Render the standalone uncapped `[DECISIONS]` batch decision queue (`get_task({ section: "decisions" })`). */
+	formatDecisionsQueue(owner = "boss"): string | undefined {
+		return this.delivery.formatDecisionsQueue(owner);
+	}
+
 	private noteAcknowledgedBgTask(bgTaskId: string): void {
 		if (!bgTaskId) return;
 		if (this.acknowledgedBgTasks.size >= 256 && !this.acknowledgedBgTasks.has(bgTaskId)) {
@@ -3938,7 +3944,7 @@ export class StewardRuntime {
 	}
 
 	getTaskText(
-		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string } = {},
+		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string } = {},
 	): string {
 		return this.tasks.getTaskText(options);
 	}
@@ -4091,6 +4097,7 @@ export class StewardRuntime {
 		for (const stall of stalls) {
 			const target = stall.kind === "deadlock" ? stall.breaker : stall.waiter;
 			if (this.wakingWaiters.has(target)) continue;
+			if (this.delivery.hasIdleCoalesce(target)) continue;
 			if (target !== "boss" && (this.stoppingMembers.has(target) || this.pausedTarget(target))) continue;
 			this.wakingWaiters.add(target);
 
