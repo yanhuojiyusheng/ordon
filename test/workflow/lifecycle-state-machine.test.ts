@@ -14,7 +14,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { pauseStateFile, stewardPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { checkWorktreeToolCall } from "../../src/rack/worktree-guard.ts";
@@ -83,6 +83,7 @@ function attachStubPool(
 	rt.pool.setMemberDir = async () => {};
 	rt.pool.releaseMemberDir = async () => {};
 	rt.pool.abort = async (member: string) => {
+		state.startedMembers.delete(member);
 		const gate = state.gates.get(member);
 		if (gate) {
 			state.gates.delete(member);
@@ -90,21 +91,23 @@ function attachStubPool(
 		}
 	};
 	rt.pool.runTask = async (member: string, _prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
+		if (signal?.aborted) return { status: "unknown", reason: "cancelled", text: "aborted" };
 		state.startedMembers.add(member);
 		if (state.holdTurns) {
-			if (signal?.aborted) return { status: "unknown", reason: "cancelled", text: "aborted" };
 			let aborted = false;
 			let resolveGate!: () => void;
 			const promise = new Promise<void>((resolve) => {
 				resolveGate = resolve;
 			});
+			const entry = { resolve: resolveGate, promise };
 			const onAbort = () => {
 				aborted = true;
-				state.gates.delete(member);
+				state.startedMembers.delete(member);
+				if (state.gates.get(member) === entry) state.gates.delete(member);
 				resolveGate();
 			};
 			signal?.addEventListener("abort", onAbort, { once: true });
-			state.gates.set(member, { resolve: resolveGate, promise });
+			state.gates.set(member, entry);
 			await promise;
 			signal?.removeEventListener("abort", onAbort);
 			if (aborted) return { status: "unknown", reason: "cancelled", text: "aborted" };
@@ -179,7 +182,7 @@ function createControlledRuntime(
 		},
 		async waitForIdle(member: string, timeoutMs = 3_000) {
 			const deadline = Date.now() + timeoutMs;
-			while (ctrl.rt.tracker.get(member)?.state === "running") {
+			while (ctrl.rt.tracker.get(member)?.state === "running" || poolState.gates.has(member)) {
 				if (Date.now() > deadline) throw new Error(`waitForIdle(${member}) timed out`);
 				await new Promise((r) => setTimeout(r, 10));
 			}
@@ -715,8 +718,13 @@ interface StateMachineModel {
 
 describe("Model-driven randomized cross-module state machine", () => {
 	const seeds = resolveStateMachineSeeds([101, 202, 303, 404, 505, 606, 707, 808]);
+	const coverage = {
+		seedsRun: 0,
+		totalSteps: 0,
+		actionCounts: {} as Record<string, number>,
+	};
 
-	it("preserves all 8 cross-module invariants across randomized operation sequences, pauses, and cold restarts", async () => {
+	async function runSeed(seed: number): Promise<void> {
 		const actions: StateMachineAction<StateMachineModel, ControlledRuntime>[] = [
 			{
 				name: "create_temp_dept",
@@ -991,8 +999,6 @@ describe("Model-driven randomized cross-module state machine", () => {
 					if (shouldMerge) task.merged = true;
 					m.settledIds.add(task.taskId);
 					m.completedByMember.set(task.target, (m.completedByMember.get(task.target) ?? 0) + 1);
-					// Allow async post-settlement temporary auto-release hook a tick to settle.
-					await new Promise((r) => setTimeout(r, 25));
 					return `${task.taskId}(merge=${shouldMerge})`;
 				},
 			},
@@ -1210,7 +1216,7 @@ describe("Model-driven randomized cross-module state machine", () => {
 		];
 
 		const report = await runStateMachine<StateMachineModel, ControlledRuntime>({
-			seeds,
+			seeds: [seed],
 			stepsPerSeed: 28,
 			async setup(seed) {
 				const dir = freshGitRepo(`fuzz-${seed}`);
@@ -1241,13 +1247,32 @@ describe("Model-driven randomized cross-module state machine", () => {
 			invariants,
 		});
 
-		expect(report.seedsRun).toBe(seeds.length);
+		expect(report.seedsRun).toBe(1);
 		expect(report.totalSteps).toBeGreaterThan(0);
+		coverage.seedsRun += report.seedsRun;
+		coverage.totalSteps += report.totalSteps;
+		for (const [name, count] of Object.entries(report.actionCounts)) {
+			coverage.actionCounts[name] = (coverage.actionCounts[name] ?? 0) + count;
+		}
+	}
+
+	for (const seed of seeds) {
+		it(`preserves all 8 cross-module invariants across randomized operation sequences, pauses, and cold restarts (seed ${seed})`, async () => {
+			await runSeed(seed);
+		}, 60_000);
+	}
+
+	afterAll(() => {
+		// Only assert aggregate coverage when the full default seed set ran; filtering (-t) or
+		// single-seed replay (STEWARD_SM_SEED=...) intentionally runs a subset of traces.
+		if (process.env.STEWARD_SM_SEED?.trim() || coverage.seedsRun !== seeds.length) return;
+		expect(coverage.seedsRun).toBe(seeds.length);
+		expect(coverage.totalSteps).toBeGreaterThan(0);
 		// Ensure the randomized traces actually covered the critical cross-module transitions.
-		expect((report.actionCounts.create_task ?? 0)).toBeGreaterThan(0);
-		expect((report.actionCounts.deliver ?? 0)).toBeGreaterThan(0);
-		expect((report.actionCounts.send_talk ?? 0)).toBeGreaterThan(0);
-		expect((report.actionCounts.finish_task ?? 0)).toBeGreaterThan(0);
-		expect((report.actionCounts.cold_restart ?? 0)).toBeGreaterThan(0);
-	}, 60_000);
+		expect((coverage.actionCounts.create_task ?? 0)).toBeGreaterThan(0);
+		expect((coverage.actionCounts.deliver ?? 0)).toBeGreaterThan(0);
+		expect((coverage.actionCounts.send_talk ?? 0)).toBeGreaterThan(0);
+		expect((coverage.actionCounts.finish_task ?? 0)).toBeGreaterThan(0);
+		expect((coverage.actionCounts.cold_restart ?? 0)).toBeGreaterThan(0);
+	});
 });
