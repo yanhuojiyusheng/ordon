@@ -859,6 +859,9 @@ async function dispatchOrQueueAcceptanceReview(
 				(live.deliverableVersion ?? 1) !== version ||
 				!live.acceptanceState ||
 				live.acceptanceState.forVersion !== version ||
+				// The review task is pre-linked at insertion time; a present reviewTaskId means the subject is already
+				// `reviewing` or the review settled early (including auto-rework, which re-enters `verifying`). Never overwrite it.
+				live.acceptanceState.reviewTaskId ||
 				(live.acceptanceState.stage !== "verifying" && live.acceptanceState.stage !== "waiting_reviewer")
 			) {
 				return;

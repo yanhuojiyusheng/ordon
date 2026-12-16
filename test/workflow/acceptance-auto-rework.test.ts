@@ -19,7 +19,8 @@ import {
 import { onLinkedReviewSettledForAcceptanceForHost } from "../../src/workflow/acceptance-pipeline.js";
 import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/deliverable.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.js";
+import type { AssignedTaskRecord, QueuedTask, RuntimeHost } from "../../src/workflow/runtime-types.js";
+import { rollbackInsertForHost, type ReviewPreLinkRollback } from "../../src/workflow/tasks/dispatch.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
@@ -106,7 +107,7 @@ function createHarness(
 
 	const turnQueues = new Map<
 		string,
-		Array<{ prompt: string; gate: ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>> }>
+		Array<{ prompt: string; gate: ReturnType<typeof deferred<{ status: "done" | "failed"; text: string; error?: string }>> }>
 	>();
 	const boundDirs = new Map<string, string>();
 	const promptsByMember = new Map<string, string[]>();
@@ -121,7 +122,7 @@ function createHarness(
 		const list = promptsByMember.get(name) ?? [];
 		list.push(prompt);
 		promptsByMember.set(name, list);
-		const gate = deferred<{ status: "done" | "failed"; text: string }>();
+		const gate = deferred<{ status: "done" | "failed"; text: string; error?: string }>();
 		const q = turnQueues.get(name) ?? [];
 		q.push({ prompt, gate });
 		turnQueues.set(name, q);
@@ -694,8 +695,355 @@ it("E2E check_failed auto-rework escalates when the worker flags disagreement or
 	expect(hasTurn("hai")).toBe(false);
 });
 
+it("E2E early linked-review approval settled before createReviewTask returns is not clobbered back to reviewing", async () => {
+	const dir = freshGitRepo("steward-ar-early-ok");
+	const { rt, bossMessages, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-early-ok", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "yu", codename: "Yu", role: "reviewer" },
+	]);
+	const originalCreateTask = rt.createTask.bind(rt);
+	const createdReviewIds: string[] = [];
+	let settleEarly: ((reviewTaskId: string) => Promise<void>) | undefined;
+	rt.createTask = async (target, text, assigner, source, brief, actorGeneration) => {
+		const created = await originalCreateTask(target, text, assigner, source, brief, actorGeneration);
+		if (brief?.reviewOf) {
+			createdReviewIds.push(created.taskId);
+			if (settleEarly) await settleEarly(created.taskId);
+		}
+		return created;
+	};
+	const task = await rt.createTask("hai", "Implement early review approval", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required", reviewer: "yu", autoRework: { maxRounds: 2 } },
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai start");
+	const haiTurn = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 5;\n", "utf8");
+	const fields = { summary: "Version 5" };
+	settleEarly = async (reviewTaskId) => {
+		await waitUntil(() => hasTurn("yu"), 3_000, "yu review turn started");
+		await rt.handleMemberRpc("yu", {
+			kind: "deliver",
+			requestId: "early-ok-review",
+			generation: 1,
+			taskId: reviewTaskId,
+			fields: { summary: "Accepted: verified early" },
+			body: renderDeliverableBody({ summary: "Accepted: verified early" }),
+		});
+	};
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "early-ok-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	haiTurn.gate.resolve({ status: "done", text: "done v1" });
+
+	await waitUntil(
+		() =>
+			readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "ready" &&
+			bossMessages.some((m) => m.includes("[ACCEPT]") && m.includes(task.taskId)),
+		8_000,
+		"early approval preserved",
+	);
+	const subject = readTaskLedger(rt.paths).get(task.taskId)!;
+	// Without the pre-link, the early settlement was dropped and the subject hung at `reviewing` pointing at the settled review.
+	expect(subject.acceptanceState?.stage).toBe("ready");
+	expect(createdReviewIds).toHaveLength(1);
+	expect(subject.acceptanceState?.reviewTaskId).toBe(createdReviewIds[0]);
+	if (hasTurn("yu")) takeTurn("yu")!.gate.resolve({ status: "done", text: "accepted" });
+});
+
+it("E2E early linked-review failure settled before createReviewTask returns blocks instead of hanging in reviewing", async () => {
+	const dir = freshGitRepo("steward-ar-early-fail");
+	const { rt, bossMessages, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-early-fail", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "yu", codename: "Yu", role: "reviewer" },
+	]);
+	const originalCreateTask = rt.createTask.bind(rt);
+	const createdReviewIds: string[] = [];
+	let settleEarly: ((reviewTaskId: string) => Promise<void>) | undefined;
+	rt.createTask = async (target, text, assigner, source, brief, actorGeneration) => {
+		const created = await originalCreateTask(target, text, assigner, source, brief, actorGeneration);
+		if (brief?.reviewOf) {
+			createdReviewIds.push(created.taskId);
+			if (settleEarly) await settleEarly(created.taskId);
+		}
+		return created;
+	};
+	const task = await rt.createTask("hai", "Implement early review failure", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required", reviewer: "yu", autoRework: { maxRounds: 2 } },
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai start");
+	const haiTurn = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 6;\n", "utf8");
+	const fields = { summary: "Version 6" };
+	settleEarly = async () => {
+		await waitUntil(() => hasTurn("yu"), 3_000, "yu review turn started");
+		takeTurn("yu")!.gate.resolve({ status: "failed", text: "", error: "reviewer provider crashed" });
+		await waitUntil(
+			() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "blocked",
+			5_000,
+			"early failure settlement applied before createReviewTask returns",
+		);
+	};
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "early-fail-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	haiTurn.gate.resolve({ status: "done", text: "done v1" });
+
+	await waitUntil(
+		() =>
+			readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "blocked" &&
+			bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(task.taskId)),
+		8_000,
+		"early failure blocked card",
+	);
+	const subject = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(subject.acceptanceState?.stage).toBe("blocked");
+	expect(subject.acceptanceState?.blockReason).toContain("reviewer failed: reviewer provider crashed");
+	expect(subject.acceptanceState?.reviewTaskId).toBe(createdReviewIds[0]);
+});
+
+it("rollbackInsertForHost restores the exact pre-link stage and never clobbers a settled subject", () => {
+	const makeReviewTask = (taskId: string, subjectTaskId: string) =>
+		({
+			taskId,
+			target: "yu",
+			assigner: "boss",
+			state: "active",
+			reviewOf: subjectTaskId,
+			reviewOfVersion: 2,
+			text: "review",
+			reportPath: `/tmp/${taskId}.md`,
+			createdAt: 1,
+		}) as unknown as AssignedTaskRecord;
+	const makeSubject = (acceptanceState: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+		({
+			taskId: "t-rb-subj",
+			target: "hai",
+			assigner: "boss",
+			state: "pending_review",
+			deliverableVersion: 2,
+			acceptanceState: { forVersion: 2, checks: [], reviewDecision: "required", startedAt: 1, updatedAt: 5, ...acceptanceState },
+			...extra,
+		}) as unknown as AssignedTaskRecord;
+	const runRollback = (
+		subject: AssignedTaskRecord,
+		review: AssignedTaskRecord,
+		snapshot: ReviewPreLinkRollback | undefined,
+	) => {
+		const tasks = new Map<string, AssignedTaskRecord>([
+			[subject.taskId, subject],
+			[review.taskId, review],
+		]);
+		const host = { pending: new Map(), concurrentTasks: new Set<string>() } as unknown as RuntimeHost;
+		const pending = { cancellation: new AbortController() } as unknown as QueuedTask;
+		const mutateAssignedTasks = ((fn: (map: typeof tasks, markDirty: () => void) => unknown) => ({
+			applied: true,
+			value: fn(tasks, () => {}),
+		})) as unknown as Parameters<typeof rollbackInsertForHost>[1];
+		rollbackInsertForHost(host, mutateAssignedTasks, review.taskId, pending, undefined, true, snapshot);
+		return tasks;
+	};
+
+	// (a) waiting_reviewer with completed checks restores waiting_reviewer exactly (drainable), not verifying.
+	const waitingSubject = makeSubject(
+		{
+			stage: "reviewing",
+			reviewTaskId: "rev-rb-1",
+			reviewer: "yu",
+			checks: [{ command: "node -e 'process.exit(0)'", ok: true }],
+			updatedAt: 9,
+		},
+		{ reviewStartedAt: 111, reviewFinishedAt: 222 },
+	);
+	const waitingTasks = runRollback(waitingSubject, makeReviewTask("rev-rb-1", "t-rb-subj"), {
+		subjectTaskId: "t-rb-subj",
+		stage: "waiting_reviewer",
+		updatedAt: 5,
+		reviewStartedAt: 111,
+		reviewFinishedAt: 222,
+	});
+	expect(waitingTasks.has("rev-rb-1")).toBe(false);
+	const waitingRestored = waitingTasks.get("t-rb-subj")!;
+	expect(waitingRestored.acceptanceState?.stage).toBe("waiting_reviewer");
+	expect(waitingRestored.acceptanceState?.reviewTaskId).toBeUndefined();
+	expect(waitingRestored.acceptanceState?.reviewer).toBeUndefined();
+	expect(waitingRestored.acceptanceState?.checks).toHaveLength(1);
+	expect(waitingRestored.acceptanceState?.updatedAt).toBe(5);
+	expect(waitingRestored.reviewStartedAt).toBe(111);
+	expect(waitingRestored.reviewFinishedAt).toBe(222);
+
+	// (b) verifying with empty checks restores verifying exactly and keeps a pre-existing reviewer.
+	const verifyingSubject = makeSubject({ stage: "reviewing", reviewTaskId: "rev-rb-2", reviewer: "yu", updatedAt: 9 });
+	const verifyingTasks = runRollback(verifyingSubject, makeReviewTask("rev-rb-2", "t-rb-subj"), {
+		subjectTaskId: "t-rb-subj",
+		stage: "verifying",
+		reviewer: "lin",
+		updatedAt: 3,
+	});
+	const verifyingRestored = verifyingTasks.get("t-rb-subj")!;
+	expect(verifyingRestored.acceptanceState?.stage).toBe("verifying");
+	expect(verifyingRestored.acceptanceState?.reviewTaskId).toBeUndefined();
+	expect(verifyingRestored.acceptanceState?.reviewer).toBe("lin");
+	expect(verifyingRestored.acceptanceState?.updatedAt).toBe(3);
+	expect(verifyingRestored.reviewStartedAt).toBeUndefined();
+	expect(verifyingRestored.reviewFinishedAt).toBeUndefined();
+
+	// (c) a subject settled early (auto-rework re-entered verifying with reviewTaskId retained) is not clobbered by rollback.
+	const autoReworkedSubject = makeSubject(
+		{ stage: "verifying", reviewTaskId: "rev-rb-3", reviewer: "yu", autoReworkCount: 1, updatedAt: 42 },
+		{ autoRework: { count: 1, lastSignature: "changes_required:yu:fix" }, reviewStartedAt: 300 },
+	);
+	const autoReworkedTasks = runRollback(autoReworkedSubject, makeReviewTask("rev-rb-3", "t-rb-subj"), {
+		subjectTaskId: "t-rb-subj",
+		stage: "waiting_reviewer",
+		updatedAt: 5,
+	});
+	const autoReworkedAfter = autoReworkedTasks.get("t-rb-subj")!;
+	expect(autoReworkedTasks.has("rev-rb-3")).toBe(false);
+	expect(autoReworkedAfter.acceptanceState?.stage).toBe("verifying");
+	expect(autoReworkedAfter.acceptanceState?.reviewTaskId).toBe("rev-rb-3");
+	expect(autoReworkedAfter.acceptanceState?.autoReworkCount).toBe(1);
+	expect(autoReworkedAfter.acceptanceState?.updatedAt).toBe(42);
+	expect(autoReworkedAfter.autoRework?.count).toBe(1);
+	expect(autoReworkedAfter.reviewStartedAt).toBe(300);
+
+	// (d) a blocked (settled failed/no-verdict) subject is likewise untouched.
+	const blockedSubject = makeSubject({
+		stage: "blocked",
+		reviewTaskId: "rev-rb-4",
+		reviewer: "yu",
+		blockReason: "reviewer failed: boom",
+		updatedAt: 77,
+	});
+	const blockedTasks = runRollback(blockedSubject, makeReviewTask("rev-rb-4", "t-rb-subj"), {
+		subjectTaskId: "t-rb-subj",
+		stage: "verifying",
+		updatedAt: 5,
+	});
+	expect(blockedTasks.has("rev-rb-4")).toBe(false);
+	expect(blockedTasks.get("t-rb-subj")!.acceptanceState).toMatchObject({
+		stage: "blocked",
+		reviewTaskId: "rev-rb-4",
+		blockReason: "reviewer failed: boom",
+		updatedAt: 77,
+	});
+});
+
+it("E2E failed review-task insertion rolls back to the exact waiting_reviewer stage and stays drainable", async () => {
+	const dir = freshGitRepo("steward-ar-rollback-stage");
+	const { rt, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-rollback-stage", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "yu", codename: "Yu", role: "reviewer" },
+	]);
+	const originalCreateTask = rt.createTask.bind(rt);
+	let reviewAttempts = 0;
+	rt.createTask = async (target, text, assigner, source, brief, actorGeneration) => {
+		if (brief?.reviewOf) reviewAttempts += 1;
+		return await originalCreateTask(target, text, assigner, source, brief, actorGeneration);
+	};
+	// Keep yu busy so the acceptance review parks in waiting_reviewer after the checks pass.
+	const busyTask = await rt.createTask("yu", "Audit unrelated module", undefined, undefined, { readOnly: true });
+	await waitUntil(() => hasTurn("yu"), 5_000, "yu busy task");
+	const busyTurn = takeTurn("yu")!;
+	const task = await rt.createTask("hai", "Implement rollback stage task", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			checks: ["node -e 'process.exit(0)'"],
+			review: "required",
+			reviewer: "yu",
+			autoRework: false,
+		},
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai start");
+	const haiTurn = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 7;\n", "utf8");
+	const fields = { summary: "Version 7" };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "rb-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	haiTurn.gate.resolve({ status: "done", text: "done" });
+	await waitUntil(
+		() => {
+			const st = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+			return st?.stage === "waiting_reviewer" && st.checks.length === 1;
+		},
+		8_000,
+		"waiting_reviewer with completed checks",
+	);
+
+	// Force the next review dispatch to throw after the ledger insert, exercising the real rollback wiring.
+	const taskController = (rt as unknown as { tasks: { queueTask: (...args: unknown[]) => unknown } }).tasks;
+	const originalQueueTask = taskController.queueTask.bind(taskController);
+	let queueTaskThrows = 0;
+	taskController.queueTask = () => {
+		queueTaskThrows += 1;
+		throw new Error("simulated queue failure");
+	};
+	busyTurn.gate.resolve({ status: "done", text: "audit done" });
+	const finishedBusy = await rt.finishTask("boss", busyTask.taskId, { outcome: "done" });
+	expect(finishedBusy.ok, finishedBusy.message).toBe(true);
+	await waitUntil(() => queueTaskThrows === 1, 8_000, "review insertion attempted through queueTask");
+	await waitUntil(
+		() => {
+			const st = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+			const reviewRows = [...rt.assignedTasks.values()].filter((r) => r.reviewOf === task.taskId);
+			return st?.stage === "waiting_reviewer" && st.reviewTaskId === undefined && reviewRows.length === 0;
+		},
+		5_000,
+		"rollback restored waiting_reviewer without a phantom review row",
+	);
+	const rolledBack = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(rolledBack.acceptanceState?.stage).toBe("waiting_reviewer");
+	expect(rolledBack.acceptanceState?.reviewTaskId).toBeUndefined();
+	expect(rolledBack.acceptanceState?.checks).toHaveLength(1);
+	expect(reviewAttempts).toBe(1);
+	expect(hasTurn("yu")).toBe(false);
+
+	// Restoring dispatch lets the next drain pick the restored waiting_reviewer up and dispatch the review normally.
+	taskController.queueTask = originalQueueTask;
+	(rt as unknown as { drainWaitingAcceptanceReviewers(): void }).drainWaitingAcceptanceReviewers();
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "reviewing" && hasTurn("yu"),
+		8_000,
+		"re-dispatch after rollback",
+	);
+	expect(reviewAttempts).toBe(2);
+	const yuTurn = takeTurn("yu")!;
+	const review2Id = readTaskLedger(rt.paths).get(task.taskId)!.acceptanceState!.reviewTaskId!;
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "rb-review-accepted",
+		generation: 1,
+		taskId: review2Id,
+		fields: { summary: "Accepted: verified after rollback" },
+		body: renderDeliverableBody({ summary: "Accepted: verified after rollback" }),
+	});
+	yuTurn.gate.resolve({ status: "done", text: "accepted" });
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "ready",
+		8_000,
+		"redispatch review accepted",
+	);
+});
+
 it("rejects stale linked review settlements and fails closed when automated rework dispatch is blocked by shutdown", async () => {
-	const fakeAcceptanceHost = (options: { closing?: boolean; reviewTaskId?: string } = {}) => {
+	const fakeAcceptanceHost = (options: { closing?: boolean; reviewTaskId?: string | null; stage?: "reviewing" | "verifying" | "waiting_reviewer" } = {}) => {
 		const record = {
 			taskId: "t-ar-fake",
 			target: "hai",
@@ -705,8 +1053,8 @@ it("rejects stale linked review settlements and fails closed when automated rewo
 			acceptance: { review: "required", reviewer: "yu", autoRework: { maxRounds: 2, on: ["changes_required"] } },
 			acceptanceState: {
 				forVersion: 2,
-				stage: "reviewing",
-				reviewTaskId: options.reviewTaskId ?? "rev-current",
+				stage: options.stage ?? "reviewing",
+				...(options.reviewTaskId === null ? {} : { reviewTaskId: options.reviewTaskId ?? "rev-current" }),
 				reviewer: "yu",
 				checks: [],
 				reviewDecision: "required",
@@ -773,6 +1121,38 @@ it("rejects stale linked review settlements and fails closed when automated rewo
 	expect(stale.record.autoRework).toBeUndefined();
 	expect(stale.reworkCalls).toEqual([]);
 
+	// A stale review arriving while the next version is still verifying (no review pre-linked yet) is ignored too.
+	const verifyingStale = fakeAcceptanceHost({ stage: "verifying", reviewTaskId: null });
+	const verifyingStaleResult = onLinkedReviewSettledForAcceptanceForHost(verifyingStale.host, verifyingStale.hooks, {
+		subjectTaskId: verifyingStale.record.taskId,
+		reviewTaskId: "rev-older",
+		reviewer: "yu",
+		reviewerLabel: "Yu",
+		verdictStatus: "changes_required",
+		reviewSummary: "Changes Required: stale finding",
+	});
+	expect(verifyingStaleResult).toBeUndefined();
+	expect(verifyingStale.record.acceptanceState?.stage).toBe("verifying");
+	expect(verifyingStale.record.autoRework).toBeUndefined();
+	expect(verifyingStale.reworkCalls).toEqual([]);
+
+	// Restart recovery keeps skipAutoRework conservative: a matching changes_required goes to blocked, never auto-rework.
+	const restart = fakeAcceptanceHost();
+	const restartResult = onLinkedReviewSettledForAcceptanceForHost(restart.host, restart.hooks, {
+		subjectTaskId: restart.record.taskId,
+		reviewTaskId: "rev-current",
+		reviewer: "yu",
+		reviewerLabel: "Yu",
+		verdictStatus: "changes_required",
+		reviewSummary: "Changes Required: recovered review finding",
+		skipAutoRework: true,
+	});
+	expect(restartResult?.autoReworked).toBeFalsy();
+	expect(restartResult?.cardText).toContain("[ACCEPT BLOCKED]");
+	expect(restart.record.acceptanceState?.stage).toBe("blocked");
+	expect(restart.record.autoRework).toBeUndefined();
+	expect(restart.reworkCalls).toEqual([]);
+
 	// Matching fresh review auto-reworks normally.
 	const fresh = fakeAcceptanceHost();
 	const freshResult = onLinkedReviewSettledForAcceptanceForHost(fresh.host, fresh.hooks, {
@@ -784,6 +1164,9 @@ it("rejects stale linked review settlements and fails closed when automated rewo
 		reviewSummary: "Changes Required: missing null check",
 	});
 	expect(freshResult?.autoReworked).toBe(true);
+	expect(fresh.record.acceptanceState?.stage).toBe("verifying");
+	expect(fresh.record.acceptanceState?.reviewTaskId).toBe("rev-current");
+	expect(fresh.record.autoRework?.count).toBe(1);
 	await waitUntil(() => fresh.reworkCalls.length === 1, 2_000, "fresh auto-rework dispatch");
 
 	// If shutdown blocks dispatch, the task must fail closed to blocked with an escalation reason and card.
