@@ -28,9 +28,6 @@ export const TAIL_NO_PROGRESS_MS = 10 * 60_000;
 /** Minimum wait-for-acceptance duration (10 minutes) since delivery/review completion before an untouched `pending_review` task triggers Trigger A. */
 export const TAIL_ACCEPT_WAIT_MS = 10 * 60_000;
 
-/** Minimum wait-for-acceptance duration (5 minutes) since delivery/review completion for a reworked `pending_review` task before triggering Trigger A. */
-export const TAIL_REWORK_ACCEPT_WAIT_MS = 5 * 60_000;
-
 /** Minimum duration of the current rework round (5 minutes) before a `reworkCount >= 2` active task fires as a bottleneck (prevents 0-second alerts right after `rework_task`). */
 export const TAIL_REWORK_ROUND_MS = 5 * 60_000;
 
@@ -899,6 +896,65 @@ function isTaskOwnedByDispatcher(task: CapacityTaskView, owner: string, mgrDept:
 	return false;
 }
 
+function acceptEdgeKeyOf(owner: string, task: CapacityTaskView): string {
+	return `${owner}\0accept\0${task.taskId}:r${task.reworkCount ?? 0}:v${task.deliverableVersion ?? 0}`;
+}
+
+function reviewStragglerKeyOf(owner: string, taskId: string): string {
+	return `${owner}\0review-straggler\0${taskId}`;
+}
+
+function deptStragglerKeyOf(owner: string, deptName: string, taskId: string): string {
+	return `${owner}\0dept-straggler\0${deptName.trim()}:${taskId}`;
+}
+
+function bgSilentKeyOf(owner: string, bgId: string): string {
+	return `${owner}\0bg-silent\0${bgId}`;
+}
+
+/** Resolve the direct child department of `mgrDept` (top-level for boss) that owns `dept`; undefined for the direct tier. */
+function directChildDeptRoot(team: Team, isBoss: boolean, mgrDept: string, dept: string): string | undefined {
+	const target = dept.trim();
+	if (!target) return undefined;
+	if (!isBoss && target === mgrDept) return undefined;
+	const children = isBoss
+		? team.departments.filter((d) => !(d.parent ?? "").trim())
+		: childDepartments(team, mgrDept);
+	for (const child of children) {
+		if (child.name === target || collectSubtreeDeptNames(team, child.name).has(target)) return child.name;
+	}
+	return undefined;
+}
+
+/** Target member's department, or `assignerDepartment` for orphan tasks whose target member no longer exists. */
+function taskScopeDeptOf(team: Team, task: CapacityTaskView): string {
+	const member = team.members[task.target];
+	return (member ? (member.department ?? "") : (task.assignerDepartment ?? "")).trim();
+}
+
+/** The single cooldown/dedupe key shared by straggler rendering (Trigger B/C) and scheduling (`nextTailAlertDueAt`). */
+function stragglerAlertKeyOf(owner: string, mgrDept: string, isBoss: boolean, team: Team, task: CapacityTaskView): string {
+	if (task.reviewOf) return reviewStragglerKeyOf(owner, task.taskId);
+	const directKey = `${owner}\0direct-straggler\0${task.taskId}`;
+	const dept = taskScopeDeptOf(team, task);
+	if (!dept) return directKey;
+	if (!isBoss && dept === mgrDept) return directKey;
+	const deptName = directChildDeptRoot(team, isBoss, mgrDept, dept) ?? dept;
+	return deptStragglerKeyOf(owner, deptName, task.taskId);
+}
+
+function isAwaitingAcceptanceTask(
+	task: CapacityTaskView,
+	activeReviewsBySubject: ReadonlyMap<string, CapacityTaskView[]>,
+): boolean {
+	const hasActiveReview = (activeReviewsBySubject.get(task.taskId)?.length ?? 0) > 0;
+	const acc = liveAcceptanceStateOf(task);
+	const inAcceptancePipeline =
+		acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing";
+	const isHardBlocked = Boolean(task.worktreeConflict?.trim()) || isFailedPendingReview(task) || acc?.stage === "blocked";
+	return !((hasActiveReview || inAcceptancePipeline) && !isHardBlocked);
+}
+
 function isFailedPendingReview(task: CapacityTaskView): boolean {
 	return (
 		task.state === "pending_review" &&
@@ -1434,12 +1490,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 	const reviewingTasks: CapacityTaskView[] = [];
 	const awaitingAcceptance: CapacityTaskView[] = [];
 	for (const t of ownedPendingReview) {
-		const hasActiveReview = (activeReviewsBySubject.get(t.taskId)?.length ?? 0) > 0;
-		const acc = liveAcceptanceStateOf(t);
-		const inAcceptancePipeline =
-			acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing";
-		const isHardBlocked = Boolean(t.worktreeConflict?.trim()) || isFailedPendingReview(t) || acc?.stage === "blocked";
-		if ((hasActiveReview || inAcceptancePipeline) && !isHardBlocked) {
+		if (!isAwaitingAcceptanceTask(t, activeReviewsBySubject)) {
 			reviewingTasks.push(t);
 		} else {
 			awaitingAcceptance.push(t);
@@ -1621,15 +1672,13 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// Trigger A: Reworked or long-running `pending_review` task(s) waiting on `owner` while idle workers are available.
 	// Multiple eligible tasks are coalesced into ONE alert line instead of firing separately per task.
 	if (ownerCanAlert && totalIdleWorkersInScope >= 1) {
-		const acceptEdgeKeyOf = (task: CapacityTaskView): string =>
-			`${owner}\0accept\0${task.taskId}:r${task.reworkCount ?? 0}:v${task.deliverableVersion ?? 0}`;
 		const eligibleAccept = awaitingAcceptance.filter((t) => {
 			if (isFailedPendingReview(t)) return false;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(t))) return false;
 			if (liveAcceptanceStateOf(t)?.stage === "blocked") return false;
 			if (!isAcceptWaitEligible(t, now)) return false;
 			if (!alertTracker) return true;
-			const edgeKey = acceptEdgeKeyOf(t);
+			const edgeKey = acceptEdgeKeyOf(owner, t);
 			return alertTracker.canFireAcceptEdge(edgeKey) && alertTracker.suppressionEndAt(edgeKey, now) === undefined;
 		});
 		if (eligibleAccept.length > 0) {
@@ -1638,7 +1687,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				const reserved: Array<{ task: CapacityTaskView; key: string; token: number }> = [];
 				if (alertTracker) {
 					for (const task of eligibleAccept) {
-						const edgeKey = acceptEdgeKeyOf(task);
+						const edgeKey = acceptEdgeKeyOf(owner, task);
 						const token = alertTracker.reserveAcceptEdge(edgeKey, now);
 						if (token !== undefined) reserved.push({ task, key: edgeKey, token });
 					}
@@ -1677,17 +1726,19 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		const directActiveWorkerTasks = taskList.filter((t) => {
 			if (t.target === owner || t.target === "boss" || t.waitingDependency === true) return false;
 			if ((t.state !== "active" && t.state !== "queued") || t.reportedDone === true) return false;
+			// Review tasks belong to Trigger C/R so their alert key always stays `review-straggler`.
+			if (t.reviewOf) return false;
 			const targetMember = team.members[t.target];
 			if (targetMember?.role === "manager") return false;
 			if (targetMember && classifyBucketRole(targetMember.role) !== "worker") return false;
-			return isBoss ? !t.assigner || t.assigner === "boss" : t.assigner === owner;
+			return isTaskOwnedByDispatcher(t, owner, mgrDept, team);
 		});
 		if (
 			idleRatio >= TAIL_IDLE_RATIO_THRESHOLD &&
 			directActiveWorkerTasks.length >= 1 &&
 			directActiveWorkerTasks.length <= 2
 		) {
-			const directKeyOf = (task: CapacityTaskView) => `${owner}\0direct-straggler\0${task.taskId}`;
+			const directKeyOf = (task: CapacityTaskView) => stragglerAlertKeyOf(owner, mgrDept, isBoss, team, task);
 			const bottleneck = renderableBottleneck(directActiveWorkerTasks, now, directKeyOf, alertTracker);
 			if (bottleneck) {
 				const cdKey = directKeyOf(bottleneck);
@@ -1735,14 +1786,13 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			allDeptLeafActiveTasks.length >= 1 &&
 			allDeptLeafActiveTasks.length <= 2
 		) {
-			const deptKeyOf = (task: CapacityTaskView) =>
-				`${owner}\0dept-straggler\0${(childSummaries.find((s) => s.leafActiveTasks.includes(task))?.dept.name ?? "").trim()}:${task.taskId}`;
+			const deptKeyOf = (task: CapacityTaskView) => stragglerAlertKeyOf(owner, mgrDept, isBoss, team, task);
 			const bottleneckTask = renderableBottleneck(allDeptLeafActiveTasks, now, deptKeyOf, alertTracker);
 			const bottleneckSummary = bottleneckTask
 				? childSummaries.find((s) => s.leafActiveTasks.includes(bottleneckTask))
 				: undefined;
 			if (bottleneckSummary && bottleneckTask) {
-				const cdKey = `${owner}\0dept-straggler\0${bottleneckSummary.dept.name}:${bottleneckTask.taskId}`;
+				const cdKey = deptKeyOf(bottleneckTask);
 				const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
 				const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
 				if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
@@ -1779,7 +1829,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			const subjectTask = taskById.get(subjectId);
 			for (const reviewTask of reviews) {
 				if (!isTaskOwnedByDispatcher(reviewTask, owner, mgrDept, team)) continue;
-				const cdKey = `${owner}\0review-straggler\0${reviewTask.taskId}`;
+				const cdKey = reviewStragglerKeyOf(owner, reviewTask.taskId);
 				if (alertTracker && alertTracker.suppressionEndAt(cdKey, now) !== undefined) continue;
 				const evalRes = evaluateReviewBottleneck(reviewTask, subjectTask, now);
 				if (!evalRes.bottleneck) continue;
@@ -1794,7 +1844,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			}
 		}
 		if (worstReview) {
-			const cdKey = `${owner}\0review-straggler\0${worstReview.review.taskId}`;
+			const cdKey = reviewStragglerKeyOf(owner, worstReview.review.taskId);
 			const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
 			const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
 			if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
@@ -1829,7 +1879,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			if (bg.lastOutputAt === undefined || !Number.isFinite(bg.lastOutputAt) || bg.lastOutputAt <= 0) continue;
 			const silentMs = Math.max(0, now - bg.lastOutputAt);
 			if (silentMs < TAIL_BG_SILENT_MS) continue;
-			const cdKey = `${owner}\0bg-silent\0${bg.id}`;
+			const cdKey = bgSilentKeyOf(owner, bg.id);
 			if (alertTracker && alertTracker.suppressionEndAt(cdKey, now) !== undefined) continue;
 			const runMs = Math.max(0, now - bg.startedAt);
 			if (!worstBg || silentMs > worstBg.silentMs) {
@@ -1837,7 +1887,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			}
 		}
 		if (worstBg) {
-			const cdKey = `${owner}\0bg-silent\0${worstBg.bg.id}`;
+			const cdKey = bgSilentKeyOf(owner, worstBg.bg.id);
 			const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
 			const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
 			if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
@@ -1905,14 +1955,10 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			const hintKeys = deliveredWorktrees.map(
 				(t) => `${owner}\0hint\0${t.taskId}:v${t.deliverableVersion ?? 0}:r${t.reworkCount ?? 0}`,
 			);
-			const shouldEmitHint =
-				!deltaTracker || forceFull
-					? true
-					: (hintReserved = deltaTracker.reserveHintEdges(hintKeys, now)).length > 0;
+			const shouldEmitHint = !deltaTracker
+				? true
+				: (hintReserved = deltaTracker.reserveHintEdges(hintKeys, now)).length > 0;
 			if (shouldEmitHint) {
-				if (deltaTracker && forceFull) {
-					hintReserved = deltaTracker.reserveHintEdges(hintKeys, now);
-				}
 				hintLine = `[Hint] Idle reviewer capacity (${reviewerRef}) while ${deliveredWorktrees.length} delivered worktree(s) await acceptance — dispatch independent review or finish_task({ ..., merge: true }) if already verified.`;
 			}
 		}
@@ -2029,37 +2075,19 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 	const mgrDept = isBoss ? "" : (ownerMember?.department ?? "").trim();
 	if (!isBoss && !mgrDept) return undefined;
 
-	// Scope mirrors the three triggers, not just the direct tier: Trigger A/B look at the owner's direct staff, and
-	// Trigger C (cross-department bottleneck) looks at leaf tasks inside the owner's child departments — for `boss` that is
-	// every department, so a busy department next to an idle sibling must schedule a wake even when no direct report is
-	// busy. A task outside the owner's departments can never become a bottleneck, so it must not schedule a wake; a task
-	// inside them keeps the crossing/`now` semantics even before the numeric thresholds (>=60% idle, 1-2 stragglers) are
-	// met, because the wake only re-renders an idempotent footer.
-	const subtree = isBoss ? undefined : collectSubtreeDeptNames(team, mgrDept);
-	const inScope = (memberName: string): boolean => {
-		const member = team.members[memberName];
-		if (!member) return false;
-		return isBoss ? true : subtree!.has((member.department ?? "").trim());
-	};
-
-	// The alert a task would render is named by exactly one trigger, so scheduling asks the tracker for that key only: an
-	// accept edge (Trigger A) is deduplicated permanently, while a straggler task carries either the direct (Trigger B) or
-	// the department (Trigger C) cooldown key. A manager's own-department task can be rendered by both straggler triggers,
-	// so both keys are considered and the earlier one wins; `boss` renders only the department form.
+	// Scope mirrors the three triggers: ownership (`isTaskOwnedByDispatcher`) gates Trigger A/B and review tasks, while
+	// Trigger C (cross-department bottleneck) covers leaf tasks inside the owner's child departments — for `boss` every
+	// department. A task no trigger can render must not schedule a wake; tasks that can render keep the crossing/`now`
+	// semantics even before the numeric thresholds (>=60% idle, 1-2 stragglers) are met, because the wake only re-renders
+	// an idempotent footer.
 	const alertKeys = (task: CapacityTaskView): string[] => {
 		if (task.state === "pending_review") {
-			const acceptKey = `${owner}\0accept\0${task.taskId}:r${task.reworkCount ?? 0}:v${task.deliverableVersion ?? 0}`;
+			const acceptKey = acceptEdgeKeyOf(owner, task);
 			// A delivered accept edge is permanently deduplicated: it can never render again, so it must never schedule a wake.
 			if (alertTracker && !alertTracker.canFireAcceptEdge(acceptKey)) return [];
 			return [acceptKey];
 		}
-		if (task.reviewOf) {
-			return [`${owner}\0review-straggler\0${task.taskId}`];
-		}
-		const dept = (team.members[task.target]?.department ?? "").trim();
-		const directKey = `${owner}\0direct-straggler\0${task.taskId}`;
-		if (!dept || isBoss) return dept ? [`${owner}\0dept-straggler\0${dept}:${task.taskId}`] : [directKey];
-		return dept === mgrDept ? [directKey] : [`${owner}\0dept-straggler\0${dept}:${task.taskId}`];
+		return [stragglerAlertKeyOf(owner, mgrDept, isBoss, team, task)];
 	};
 
 	let earliestDue: number | undefined;
@@ -2073,18 +2101,30 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		if (task.target === owner || task.target === "boss" || task.waitingDependency === true) continue;
 		const targetMember = team.members[task.target];
 		if (targetMember?.role === "manager") continue;
-		if (!inScope(task.target)) continue;
 		if (isUnavailable?.(task.target)) continue;
 		if (isAutoClosingReviewDelivered(task)) continue;
+		const owned = isTaskOwnedByDispatcher(task, owner, mgrDept, team);
+		const dept = taskScopeDeptOf(team, task);
+		const inChildDept = Boolean(directChildDeptRoot(team, isBoss, mgrDept, dept));
 		if (task.state === "pending_review") {
-			if ((activeReviewsBySubject.get(task.taskId)?.length ?? 0) > 0) continue;
+			if (!owned) continue;
+			if (!isAwaitingAcceptanceTask(task, activeReviewsBySubject)) continue;
+			if (isFailedPendingReview(task)) continue;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(task))) continue;
-			const acc = liveAcceptanceStateOf(task);
-			if (acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "blocked") continue;
+			if (liveAcceptanceStateOf(task)?.stage === "blocked") continue;
 		}
 		const tracked =
 			task.state === "pending_review" ? true : (task.state === "active" || task.state === "queued") && task.reportedDone !== true;
 		if (!tracked) continue;
+		if (task.state !== "pending_review") {
+			if (task.reviewOf) {
+				// Trigger R requires ownership; a non-owned review task can only render through Trigger C inside a child department.
+				if (!owned && !inChildDept) continue;
+			} else {
+				const workerTarget = !targetMember || classifyBucketRole(targetMember.role) === "worker";
+				if (!(owned && workerTarget) && !inChildDept) continue;
+			}
+		}
 		let rawDue: number;
 		if (task.state === "pending_review") {
 			if ((task.reworkCount ?? 0) >= 1) {
@@ -2093,7 +2133,9 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 				const { anchor, explicit } = acceptWaitAnchorOf(task);
 				rawDue = anchor + (explicit ? TAIL_ACCEPT_WAIT_MS : TAIL_LONG_TASK_MS);
 			}
-		} else if (task.reviewOf) {
+		} else if (task.reviewOf && owned) {
+			// Owned review tasks render via Trigger R first (or C earlier with the same review key); non-owned ones only via C
+			// and therefore use the generic active-straggler thresholds below.
 			const subject = taskById.get(task.reviewOf);
 			const revStart = task.startedAt ?? subject?.reviewStartedAt ?? task.createdAt;
 			const revDurationDue = revStart + TAIL_REVIEW_LONG_MS;
@@ -2129,7 +2171,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 	if (input.runningBgTasks && input.runningBgTasks.length > 0) {
 		for (const bg of input.runningBgTasks) {
 			if (bg.lastOutputAt === undefined || !Number.isFinite(bg.lastOutputAt) || bg.lastOutputAt <= 0) continue;
-			const bgKey = `${owner}\0bg-silent\0${bg.id}`;
+			const bgKey = bgSilentKeyOf(owner, bg.id);
 			let due = Math.max(bg.lastOutputAt + TAIL_BG_SILENT_MS, now);
 			if (alertTracker) {
 				const suppressedUntil = alertTracker.suppressionEndAt(bgKey, now);

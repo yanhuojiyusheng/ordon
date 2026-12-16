@@ -12,6 +12,7 @@ import {
 	appendCapacityFooter,
 	buildCapacityFooter,
 	createTailAlertWake,
+	FooterDeltaTracker,
 	joinCapacityFooter,
 	nextTailAlertDueAt,
 	planCapacityFooter,
@@ -904,6 +905,231 @@ it("tail-alert scheduling: a delivered accept edge is excluded instead of resche
 	expect(
 		nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [pending, sibling], now: t0, alertTracker: tracker }),
 	).toBe(t0);
+});
+
+it("tail-alert ownership: Trigger B and scheduler cover owned vacant-department legacy tasks for manager and boss", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-owned-vacant-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "dev-lead", codename: "Ada", role: "manager", department: "dev" },
+		{ name: "dev-w1", codename: "W1", role: "worker", department: "dev" },
+		{ name: "dev-w2", codename: "W2", role: "worker", department: "dev" },
+		{ name: "dev-w3", codename: "W3", role: "worker", department: "dev" },
+		{ name: "sub-w", codename: "Rose", role: "worker", department: "dev-sub" },
+		{ name: "boss-w1", codename: "B1", role: "worker", department: "" },
+		{ name: "boss-w2", codename: "B2", role: "worker", department: "" },
+		{ name: "boss-w3", codename: "B3", role: "worker", department: "" },
+		{ name: "legacy-w", codename: "Liam", role: "worker", department: "legacy" },
+	]);
+	team.departments = [
+		{ name: "dev", manager: "dev-lead", members: ["dev-lead", "dev-w1", "dev-w2", "dev-w3"] },
+		{ name: "dev-sub", parent: "dev", manager: "", members: ["sub-w"] },
+		{ name: "legacy", manager: "", members: ["legacy-w"] },
+	];
+	const now = 9_000_000;
+	const longActive = (taskId: string, target: string, assigner: string, assignerDepartment: string): CapacityTaskView => ({
+		taskId,
+		target,
+		assigner,
+		assignerDepartment,
+		state: "active",
+		createdAt: now - 20 * 60_000,
+		startedAt: now - 20 * 60_000,
+		lastProgressAt: now - 20 * 60_000,
+	});
+
+	// Manager inherits a vacant sub-department's legacy task through acting coverage; Trigger B renders it and the
+	// scheduler uses the same cooldown key as Trigger C's department attribution.
+	const subTask = longActive("t-sub", "sub-w", "old-sub-lead", "dev-sub");
+	const mgrTracker = new TailAlertTracker();
+	const mgrOut = planCapacityFooter({ owner: "dev-lead", team, tasks: [subTask], now, alertTracker: mgrTracker });
+	expect(mgrOut.footer).toContain("[Tail-alert] Long-tail bottleneck on t-sub");
+	mgrOut.commit();
+	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [subTask], now: now + 1, alertTracker: mgrTracker })).toBe(
+		now + TAIL_ALERT_COOLDOWN_MS,
+	);
+
+	// Boss inherits a vacant top-level department's legacy task the same way.
+	const legacyTask = longActive("t-legacy", "legacy-w", "old-lead", "legacy");
+	const bossTracker = new TailAlertTracker();
+	const bossOut = planCapacityFooter({ owner: "boss", team, tasks: [legacyTask], now, alertTracker: bossTracker });
+	expect(bossOut.footer).toContain("[Tail-alert] Long-tail bottleneck on t-legacy");
+	bossOut.commit();
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [legacyTask], now: now + 1, alertTracker: bossTracker })).toBe(
+		now + TAIL_ALERT_COOLDOWN_MS,
+	);
+});
+
+it("tail-alert scheduling: render-eligibility (ownership and Trigger C scope) matches rendered alerts", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-eligibility-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Ada", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "dev-w1", codename: "W1", role: "worker", department: "dev" },
+		{ name: "dev-w2", codename: "W2", role: "worker", department: "dev" },
+	]);
+	const now = 9_500_000;
+	const foreignPending: CapacityTaskView = {
+		taskId: "t-foreign",
+		target: "dev-w1",
+		assigner: "boss",
+		assignerDepartment: "",
+		state: "pending_review",
+		reportedDone: true,
+		deliverableVersion: 1,
+		hasWorktree: true,
+		createdAt: now - 30 * 60_000,
+	};
+	// The sitting manager does not own a boss-assigned pending_review ticket, so neither Trigger A nor the scheduler may
+	// claim it (previously `nextTailAlertDueAt` returned `now` while the footer rendered nothing).
+	expect(planCapacityFooter({ owner: "dev-lead", team, tasks: [foreignPending], now }).footer).not.toContain("[Tail-alert]");
+	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [foreignPending], now })).toBeUndefined();
+
+	const failedOwned: CapacityTaskView = {
+		...foreignPending,
+		taskId: "t-failed",
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		metricStatus: "failed",
+	};
+	expect(planCapacityFooter({ owner: "dev-lead", team, tasks: [failedOwned], now }).footer).not.toContain("[Tail-alert]");
+	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [failedOwned], now })).toBeUndefined();
+});
+
+it("tail-alert scheduling: Trigger C review tasks match boss rendering, thresholds, and review key", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-c-review-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "dev-lead", codename: "Leo", role: "manager", department: "dev" },
+		{ name: "dev-rev", codename: "Rae", role: "reviewer", department: "dev" },
+		{ name: "qa-w1", codename: "Q1", role: "worker", department: "qa" },
+		{ name: "qa-w2", codename: "Q2", role: "worker", department: "qa" },
+		{ name: "qa-w3", codename: "Q3", role: "worker", department: "qa" },
+		{ name: "qa-w4", codename: "Q4", role: "worker", department: "qa" },
+	]);
+	team.departments = [
+		{ name: "dev", manager: "dev-lead", members: ["dev-lead", "dev-rev"] },
+		{ name: "qa", manager: "", members: ["qa-w1", "qa-w2", "qa-w3", "qa-w4"] },
+	];
+	const now = 10_000_000;
+	const reviewTask: CapacityTaskView = {
+		taskId: "t-review",
+		target: "dev-rev",
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "active",
+		reviewOf: "t-subj",
+		createdAt: now - 20 * 60_000,
+		startedAt: now - 20 * 60_000,
+		lastProgressAt: now - 20 * 60_000,
+	};
+	const tracker = new TailAlertTracker();
+	const out = planCapacityFooter({ owner: "boss", team, tasks: [reviewTask], now, alertTracker: tracker });
+	expect(out.footer).toContain('[Tail-alert] Cross-department bottleneck in "dev" (t-review:');
+	out.commit();
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [reviewTask], now: now + 1, alertTracker: tracker })).toBe(
+		now + TAIL_ALERT_COOLDOWN_MS,
+	);
+	const afterOwnerCooldown = now + TAIL_ALERT_OWNER_COOLDOWN_MS + 1;
+	expect(
+		planCapacityFooter({ owner: "boss", team, tasks: [reviewTask], now: afterOwnerCooldown, alertTracker: tracker }).footer,
+	).not.toContain("[Tail-alert]");
+
+	// A non-owned review task can only render through Trigger C, so scheduling uses Trigger C's generic thresholds.
+	const freshReview: CapacityTaskView = {
+		...reviewTask,
+		startedAt: now - 10 * 60_000,
+		lastProgressAt: now - 5 * 60_000,
+		createdAt: now - 10 * 60_000,
+	};
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [freshReview], now })).toBe(now + 5 * 60_000);
+});
+
+it("tail-alert scheduling: Trigger C orphan task (missing target member) shares its department key with rendering", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-c-orphan-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "qa-w1", codename: "Q1", role: "worker", department: "qa" },
+		{ name: "qa-w2", codename: "Q2", role: "worker", department: "qa" },
+		{ name: "qa-w3", codename: "Q3", role: "worker", department: "qa" },
+		{ name: "qa-w4", codename: "Q4", role: "worker", department: "qa" },
+	]);
+	team.departments = [
+		{ name: "qa", manager: "", members: ["qa-w1", "qa-w2", "qa-w3", "qa-w4"] },
+		{ name: "dev2", manager: "", members: [] },
+	];
+	const now = 11_000_000;
+	const orphan: CapacityTaskView = {
+		taskId: "t-orphan",
+		target: "ghost",
+		assigner: "old-lead",
+		assignerDepartment: "dev2",
+		state: "active",
+		createdAt: now - 20 * 60_000,
+		startedAt: now - 20 * 60_000,
+		lastProgressAt: now - 20 * 60_000,
+	};
+	const tracker = new TailAlertTracker();
+	const out = planCapacityFooter({ owner: "boss", team, tasks: [orphan], now, alertTracker: tracker });
+	expect(out.footer).toContain('[Tail-alert] Cross-department bottleneck in "dev2" (t-orphan:');
+	out.commit();
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [orphan], now: now + 1, alertTracker: tracker })).toBe(
+		now + TAIL_ALERT_COOLDOWN_MS,
+	);
+});
+
+it("delta [Hint]: forceFull re-renders never re-emit an already-seen deliverable version", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-hint-forcefull-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "bai", codename: "Bai", role: "worker", department: "" },
+		{ name: "ning", codename: "Ning", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+	const delta = new FooterDeltaTracker();
+	const t0 = 3_000_000;
+	const tasks: CapacityTaskView[] = [
+		{
+			taskId: "t-hint-once",
+			target: "bai",
+			assigner: "boss",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			hasWorktree: true,
+			deliverableDiffStat: { files: 1, added: 2, deleted: 0 },
+			createdAt: t0 - 120_000,
+		},
+	];
+	const first = planCapacityFooter({ owner: "boss", team, tasks, now: t0, deltaTracker: delta });
+	expect(first.footer).toContain("[Hint] Idle reviewer capacity");
+	first.commit();
+
+	const forced1 = planCapacityFooter({ owner: "boss", team, tasks, now: t0 + 60_000, deltaTracker: delta, forceFull: true });
+	forced1.commit();
+	expect(forced1.footer).toContain("[Capacity]");
+	expect(forced1.footer).toContain("[READY]");
+	expect(forced1.footer).not.toContain("[Hint]");
+
+	const forced2 = planCapacityFooter({ owner: "boss", team, tasks, now: t0 + 120_000, deltaTracker: delta, forceFull: true });
+	forced2.commit();
+	expect(forced2.footer).not.toContain("[Hint]");
 });
 
 it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss once, and cancelling stops the timer for good", async () => {
