@@ -64,7 +64,17 @@ import {
 	type VerificationSource,
 } from "./verification.js";
 import { readTaskVerification, recordTaskVerification } from "./verification-store.js";
-import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, normalizeTaskTitle, type TaskBrief, type TaskPatchInput } from "./brief.js";
+import {
+	deriveTaskTitle,
+	extractTaskGoal,
+	formatTaskBrief,
+	hasWriteScopeEntries,
+	makeStoredBrief,
+	normalizeTaskTitle,
+	type TaskBrief,
+	type TaskPatchInput,
+	type WriteScopeEntry,
+} from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
@@ -3930,7 +3940,7 @@ export class StewardRuntime {
 		if (brief?.readOnly && brief?.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
-		if (brief?.readOnly && brief?.writeScope?.some((entry) => entry.trim().length > 0)) {
+		if (brief?.readOnly && hasWriteScopeEntries(brief.writeScope)) {
 			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 		}
 		const resolved = locate(this.team, target)?.name ?? target;
@@ -3946,7 +3956,7 @@ export class StewardRuntime {
 			if (brief?.isolate) {
 				throw new Error("create_task with reviewOf is always read-only and cannot set isolate: true.");
 			}
-			if (brief?.writeScope?.some((entry) => entry.trim().length > 0)) {
+			if (hasWriteScopeEntries(brief?.writeScope)) {
 				throw new Error("create_task with reviewOf is always read-only and cannot set writeScope.");
 			}
 			this.reload();
@@ -4179,7 +4189,7 @@ export class StewardRuntime {
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];
-			writeScope?: string[];
+			writeScope?: WriteScopeEntry[];
 			brief?: TaskBrief;
 			actorGeneration?: number;
 		} = {},

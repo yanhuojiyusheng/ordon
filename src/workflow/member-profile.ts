@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { withPathLock } from "../project/lock.ts";
-import { deriveTaskTitle, parseTaskBrief } from "./brief.ts";
+import { deriveTaskTitle, parseTaskBrief, writeScopeEntryPath } from "./brief.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 
 export const MEMBER_PROFILES_FILENAME = "member-profiles.json";
@@ -398,7 +398,10 @@ function backfillFromHistoryPaths(
 				let fallbackPaths: string[] | undefined;
 				if (!touchedFiles?.length && text) {
 					const parsed = parseTaskBrief(text);
-					const combined = [...(parsed.brief.writeScope ?? []), ...(parsed.brief.files ?? [])];
+					const scopePaths = (parsed.brief.writeScope ?? [])
+						.map(writeScopeEntryPath)
+						.filter((p): p is string => Boolean(p));
+					const combined = [...scopePaths, ...(parsed.brief.files ?? [])];
 					if (combined.length > 0) fallbackPaths = combined;
 				}
 				parsedRows.push({

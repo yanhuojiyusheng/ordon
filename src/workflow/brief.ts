@@ -14,6 +14,20 @@ export function normalizeTaskTitle(raw: unknown): string | undefined {
 	return `${chars.slice(0, TASK_TITLE_MAX_CHARS - 1).join("")}…`;
 }
 
+/** Structured `writeScope` item supporting explicit `file` / `dir` disambiguation and advisory `symbols` intent. */
+export interface WriteScopeSpec {
+	/** Explicit exact repository file path (never expanded as a directory prefix; e.g. `{ file: ".gitignore" }`). */
+	file?: string;
+	/** Explicit repository directory prefix (always matches `dir` and `dir/**`; e.g. `{ dir: ".github" }`). */
+	dir?: string;
+	/** Shorthand file/directory/glob path (equivalent to `file` when `symbols` is supplied). */
+	path?: string;
+	/** Advisory symbol/method/section intents within this file (used to downgrade disjoint same-file edits from overlap warnings). */
+	symbols?: string[];
+}
+
+export type WriteScopeEntry = string | WriteScopeSpec;
+
 /** Structured contract at dispatch time: all fields optional and blank by default, cutting cross-field repetition and context bloat. */
 export interface TaskBrief {
 	/** Short title of ≤20 characters (used by task trees, waiting trees, stats and member/superior summaries). */
@@ -28,8 +42,8 @@ export interface TaskBrief {
 	acceptance?: TaskAcceptanceSpec;
 	/** Entry files, file:line or worktree paths (read-only reference pointers; never triggers write-overlap warnings). */
 	files?: string[];
-	/** Declared expected write scope (exact paths, directory prefixes, or glob patterns like `test/team/approval*.test.ts`). Used for write-overlap warnings and member edit enforcement. */
-	writeScope?: string[];
+	/** Declared expected write scope (strings, `{ file, symbols? }`, `{ dir }`, or `{ path, symbols? }`). Used for write-overlap warnings and member edit enforcement. */
+	writeScope?: WriteScopeEntry[];
 	/** Only prerequisite facts the recipient does not already know. */
 	context?: string;
 	/** Off-limits ranges and boundary conditions that must hold (short item list; also accepts the legacy single string). */
@@ -81,8 +95,8 @@ export interface ActiveWriteScope {
 	codename: string;
 	department?: string;
 	state: string;
-	/** Explicit declared writeScope patterns (never read-only `files`). */
-	writeScope: string[];
+	/** Explicit declared writeScope entries (never read-only `files`). */
+	writeScope: WriteScopeEntry[];
 	/** Actual files modified in an unmerged worktree (cached at `deliver` time). */
 	touchedFiles?: string[];
 	/** True when this task is in `pending_review` with an unmerged isolated worktree. */
@@ -93,6 +107,10 @@ export interface WriteScopeOverlapHit {
 	incomingPattern: string;
 	otherPath: string;
 	source: "writeScope" | "touched";
+	relation: "conflict" | "disjoint_symbols";
+	incomingSymbols?: string[];
+	otherSymbols?: string[];
+	sharedSymbols?: string[];
 }
 
 export interface WriteScopeOverlap {
@@ -102,23 +120,242 @@ export interface WriteScopeOverlap {
 	department?: string;
 	state: string;
 	unmergedWorktree?: boolean;
+	severity: "conflict" | "disjoint_symbols";
 	hits: WriteScopeOverlapHit[];
 }
 
 const GLOB_CHAR_RE = /[*?[]/;
 const STEWARD_TMP_PATH_RE = /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/;
+const FORMATTED_SYMBOLS_RE = /^(.*?)\s+\[symbols:\s*([^\]]+)\]\s*$/;
 
-/** Normalize a list of `writeScope` entries (trim, drop empty, deduplicate preserving order). */
-export function normalizeWriteScopeList(raw: readonly string[] | undefined): string[] {
-	if (!raw?.length) return [];
+interface ParsedWriteScope {
+	kind: "file" | "dir" | "glob" | "auto";
+	path: string;
+	raw: string;
+	symbols: string[];
+}
+
+function normalizeSymbolList(raw: unknown, strict = false): string[] {
+	if (raw === undefined || raw === null) return [];
+	if (!Array.isArray(raw)) {
+		if (strict) throw new Error("writeScope[].symbols must be an array of non-empty symbol names.");
+		return [];
+	}
 	const out: string[] = [];
 	const seen = new Set<string>();
+	for (const item of raw) {
+		if (typeof item !== "string" || !item.trim()) {
+			if (strict) throw new Error("writeScope[].symbols entries must be non-empty strings.");
+			continue;
+		}
+		const clean = item.trim();
+		if (!seen.has(clean)) {
+			seen.add(clean);
+			out.push(clean);
+		}
+	}
+	return out;
+}
+
+function parseWriteScopeEntry(entry: WriteScopeEntry, strict = false): ParsedWriteScope | undefined {
+	if (typeof entry === "string") {
+		let trimmed = entry.trim();
+		if (!trimmed) return undefined;
+		let symbols: string[] = [];
+		const symMatch = FORMATTED_SYMBOLS_RE.exec(trimmed);
+		if (symMatch) {
+			trimmed = symMatch[1]!.trim();
+			symbols = symMatch[2]!
+				.split(",")
+				.map((s) => s.trim())
+				.filter(Boolean);
+		}
+		if (trimmed.startsWith("dir:")) {
+			const rawPath = trimmed.slice(4).trim();
+			const norm = normalizeScopePath(rawPath);
+			if (!norm) return undefined;
+			return { kind: "dir", path: norm, raw: rawPath, symbols: [] };
+		}
+		if (trimmed.startsWith("file:")) {
+			const rawPath = trimmed.slice(5).trim();
+			const norm = normalizeScopePath(rawPath);
+			if (!norm) return undefined;
+			return { kind: "file", path: norm, raw: rawPath, symbols };
+		}
+		const norm = normalizeScopePath(trimmed);
+		if (!norm) return undefined;
+		if (hasGlobChars(norm)) return { kind: "glob", path: norm, raw: trimmed, symbols: [] };
+		if (symbols.length > 0) return { kind: "file", path: norm, raw: trimmed, symbols };
+		return { kind: "auto", path: norm, raw: trimmed, symbols: [] };
+	}
+	if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+		if (strict) throw new Error("Each writeScope entry must be a string or an object ({ file, dir, path, symbols }).");
+		return undefined;
+	}
+	const obj = entry as WriteScopeSpec;
+	const hasFile = obj.file !== undefined;
+	const hasDir = obj.dir !== undefined;
+	const hasPath = obj.path !== undefined;
+	const count = Number(hasFile) + Number(hasDir) + Number(hasPath);
+	if (count === 0) {
+		if (strict) throw new Error("Structured writeScope entry must specify exactly one of file, dir, or path.");
+		return undefined;
+	}
+	if (count > 1) {
+		if (strict) throw new Error("Structured writeScope entry cannot combine file, dir, and path in the same item.");
+		return undefined;
+	}
+	const symbols = normalizeSymbolList(obj.symbols, strict);
+	if (hasDir) {
+		if (typeof obj.dir !== "string" || !obj.dir.trim()) {
+			if (strict) throw new Error("writeScope[].dir must be a non-empty directory path.");
+			return undefined;
+		}
+		if (symbols.length > 0) {
+			if (strict) throw new Error("writeScope[].symbols cannot be combined with dir (declare symbols on a file/path entry).");
+		}
+		const norm = normalizeScopePath(obj.dir);
+		if (!norm) {
+			if (strict) throw new Error("writeScope[].dir must be a non-empty directory path.");
+			return undefined;
+		}
+		if (hasGlobChars(norm)) {
+			if (strict) throw new Error("writeScope[].dir cannot contain glob characters; use a plain glob string instead.");
+			return { kind: "glob", path: norm, raw: obj.dir.trim(), symbols: [] };
+		}
+		return { kind: "dir", path: norm, raw: obj.dir.trim(), symbols: [] };
+	}
+	const rawStr = hasFile ? obj.file : obj.path;
+	if (typeof rawStr !== "string" || !rawStr.trim()) {
+		if (strict) throw new Error(`writeScope[].${hasFile ? "file" : "path"} must be a non-empty string.`);
+		return undefined;
+	}
+	const norm = normalizeScopePath(rawStr);
+	if (!norm) {
+		if (strict) throw new Error(`writeScope[].${hasFile ? "file" : "path"} must be a non-empty string.`);
+		return undefined;
+	}
+	if (hasGlobChars(norm)) {
+		if (hasFile && strict) {
+			throw new Error("writeScope[].file cannot contain glob characters; use a plain glob string instead.");
+		}
+		if (symbols.length > 0 && strict) {
+			throw new Error("writeScope[].symbols cannot be combined with a glob pattern.");
+		}
+		return { kind: "glob", path: norm, raw: rawStr.trim(), symbols: [] };
+	}
+	const kind = hasFile || symbols.length > 0 ? "file" : isDirectoryLikePattern(rawStr, norm) ? "dir" : "auto";
+	if (kind === "dir" && symbols.length > 0 && strict) {
+		throw new Error("writeScope[].symbols cannot be set on a directory.");
+	}
+	return { kind, path: norm, raw: rawStr.trim(), symbols: kind === "dir" ? [] : symbols };
+}
+
+function canonicalEntryFromParsed(p: ParsedWriteScope, original: WriteScopeEntry): WriteScopeEntry {
+	if (typeof original === "string") {
+		if (p.symbols.length > 0) {
+			return { path: p.path, symbols: p.symbols };
+		}
+		if (original.trim().startsWith("dir:")) return { dir: p.path };
+		if (original.trim().startsWith("file:")) return { file: p.path };
+		return original.trim();
+	}
+	if (p.kind === "dir") return { dir: p.path };
+	if (p.kind === "file") {
+		if (original.file !== undefined) {
+			return p.symbols.length > 0 ? { file: p.path, symbols: p.symbols } : { file: p.path };
+		}
+		return p.symbols.length > 0 ? { path: p.path, symbols: p.symbols } : p.path;
+	}
+	return p.raw;
+}
+
+/** Extract the underlying normalized path string of one `WriteScopeEntry` (for module attribution, previews, etc.). */
+export function writeScopeEntryPath(entry: WriteScopeEntry): string | undefined {
+	return parseWriteScopeEntry(entry)?.path;
+}
+
+/** Whether a raw `writeScope` array contains at least one non-empty entry (string or structured spec). */
+export function hasWriteScopeEntries(raw: readonly unknown[] | undefined): boolean {
+	if (!Array.isArray(raw) || raw.length === 0) return false;
 	for (const entry of raw) {
-		if (typeof entry !== "string") continue;
-		const trimmed = entry.trim();
-		if (!trimmed || seen.has(trimmed)) continue;
-		seen.add(trimmed);
-		out.push(trimmed);
+		if (typeof entry === "string") {
+			if (entry.trim().length > 0) return true;
+		} else if (typeof entry === "object" && entry !== null) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Format one `WriteScopeEntry` into compact, human-readable text (used in `- writeScope:`, overlap messages, and edit guards). */
+export function formatWriteScopeEntry(entry: WriteScopeEntry): string {
+	const parsed = parseWriteScopeEntry(entry);
+	if (!parsed) return typeof entry === "string" ? entry.trim() : "";
+	if (parsed.kind === "dir" && typeof entry !== "string") {
+		return `dir:${parsed.path}`;
+	}
+	if (parsed.kind === "file" && typeof entry !== "string") {
+		const base = entry.file !== undefined ? `file:${parsed.path}` : parsed.path;
+		return parsed.symbols.length > 0 ? `${base} [symbols: ${parsed.symbols.join(", ")}]` : base;
+	}
+	return parsed.symbols.length > 0 ? `${parsed.path} [symbols: ${parsed.symbols.join(", ")}]` : parsed.raw;
+}
+
+function writeScopeDedupeKey(p: ParsedWriteScope): string {
+	const effectiveKind = p.kind === "auto" ? (isDirectoryLikePattern(p.raw, p.path) ? "dir" : "file") : p.kind;
+	return `${effectiveKind}\0${p.path}`;
+}
+
+/** Strict `writeScope` normalization used at `create_task` / `update_task` entry points (throws descriptive errors on invalid structured items). */
+export function normalizeWriteScopeStrict(raw: readonly WriteScopeEntry[] | undefined): WriteScopeEntry[] {
+	if (!raw?.length) return [];
+	const out: WriteScopeEntry[] = [];
+	const indexByKey = new Map<string, number>();
+	for (const entry of raw) {
+		const parsed = parseWriteScopeEntry(entry, true);
+		if (!parsed) continue;
+		const key = writeScopeDedupeKey(parsed);
+		const existingIdx = indexByKey.get(key);
+		if (existingIdx !== undefined) {
+			const prev = parseWriteScopeEntry(out[existingIdx]!);
+			if (prev) {
+				// Whole-file entry (no symbols) subsumes symbol-scoped entries on the same file.
+				const merged = prev.symbols.length === 0 || parsed.symbols.length === 0
+					? []
+					: [...new Set([...prev.symbols, ...parsed.symbols])];
+				out[existingIdx] = canonicalEntryFromParsed({ ...prev, symbols: merged }, out[existingIdx]!);
+			}
+			continue;
+		}
+		indexByKey.set(key, out.length);
+		out.push(canonicalEntryFromParsed(parsed, entry));
+	}
+	return out;
+}
+
+/** Lenient normalization of `writeScope` entries (strings or structured specs; trims, drops invalid/empty items, deduplicates preserving order). */
+export function normalizeWriteScopeList(raw: readonly unknown[] | undefined): WriteScopeEntry[] {
+	if (!raw?.length) return [];
+	const out: WriteScopeEntry[] = [];
+	const indexByKey = new Map<string, number>();
+	for (const entry of raw) {
+		const parsed = parseWriteScopeEntry(entry as WriteScopeEntry, false);
+		if (!parsed) continue;
+		const key = writeScopeDedupeKey(parsed);
+		const existingIdx = indexByKey.get(key);
+		if (existingIdx !== undefined) {
+			const prev = parseWriteScopeEntry(out[existingIdx]!);
+			if (prev) {
+				const merged = prev.symbols.length === 0 || parsed.symbols.length === 0
+					? []
+					: [...new Set([...prev.symbols, ...parsed.symbols])];
+				out[existingIdx] = canonicalEntryFromParsed({ ...prev, symbols: merged }, out[existingIdx]!);
+			}
+			continue;
+		}
+		indexByKey.set(key, out.length);
+		out.push(canonicalEntryFromParsed(parsed, entry as WriteScopeEntry));
 	}
 	return out;
 }
@@ -310,12 +547,19 @@ function segListsIntersect(segsA: readonly string[], segsB: readonly string[]): 
 	return dp[0]![0]!;
 }
 
-/** Whether a concrete repo-relative file path matches one `writeScope` pattern (exact path, directory prefix, or glob with `*`/`**`/`?`/`[...]`). */
-export function matchesScopePattern(filePathRaw: string, patternRaw: string): boolean {
+/** Whether a concrete repo-relative file path matches one `writeScope` entry (string, `{ file }`, `{ dir }`, `{ path, symbols? }`, or glob). */
+export function matchesScopePattern(filePathRaw: string, patternRaw: WriteScopeEntry): boolean {
 	const file = normalizeScopePath(filePathRaw);
-	const pat = normalizeScopePath(patternRaw);
-	if (!file || !pat) return false;
-	if (!hasGlobChars(pat)) {
+	const parsed = parseWriteScopeEntry(patternRaw);
+	if (!file || !parsed) return false;
+	const pat = parsed.path;
+	if (parsed.kind === "file") {
+		return file === pat;
+	}
+	if (parsed.kind === "dir") {
+		return file === pat || file.startsWith(`${pat}/`);
+	}
+	if (parsed.kind === "auto") {
 		return file === pat || file.startsWith(`${pat}/`);
 	}
 	const fileSegs = file.split("/");
@@ -337,8 +581,8 @@ export function matchesScopePattern(filePathRaw: string, patternRaw: string): bo
 	return dp[0]![0]!;
 }
 
-/** Whether a concrete repo-relative file path is covered by at least one pattern in `writeScope` (or sits under `.pi/steward/tmp/`). */
-export function matchesWriteScope(filePathRaw: string, writeScope: readonly string[]): boolean {
+/** Whether a concrete repo-relative file path is covered by at least one entry in `writeScope` (or sits under `.pi/steward/tmp/`). */
+export function matchesWriteScope(filePathRaw: string, writeScope: readonly WriteScopeEntry[]): boolean {
 	const file = normalizeScopePath(filePathRaw);
 	if (!file) return false;
 	if (STEWARD_TMP_PATH_RE.test(file)) return true;
@@ -346,7 +590,7 @@ export function matchesWriteScope(filePathRaw: string, writeScope: readonly stri
 }
 
 /** Return the subset of repo-relative touched files that fall outside `writeScope` (always exempting `.pi/steward/tmp/**`). */
-export function findOutOfScopePaths(touchedFiles: readonly string[], writeScope: readonly string[]): string[] {
+export function findOutOfScopePaths(touchedFiles: readonly string[], writeScope: readonly WriteScopeEntry[]): string[] {
 	if (writeScope.length === 0 || touchedFiles.length === 0) return [];
 	const out: string[] = [];
 	const seen = new Set<string>();
@@ -361,20 +605,27 @@ export function findOutOfScopePaths(touchedFiles: readonly string[], writeScope:
 	return out;
 }
 
-/** Whether two `writeScope` entries (concrete paths, directory prefixes, or glob patterns) can match a common file. */
-export function scopePatternsOverlap(aRaw: string, bRaw: string): boolean {
-	const a = normalizeScopePath(aRaw);
-	const b = normalizeScopePath(bRaw);
-	if (!a || !b) return false;
-	const aGlob = hasGlobChars(a);
-	const bGlob = hasGlobChars(b);
+/** Whether two `writeScope` entries (explicit `file`/`dir`, concrete paths, or glob patterns) can match a common file. */
+export function scopePatternsOverlap(aRaw: WriteScopeEntry, bRaw: WriteScopeEntry): boolean {
+	const aParsed = parseWriteScopeEntry(aRaw);
+	const bParsed = parseWriteScopeEntry(bRaw);
+	if (!aParsed || !bParsed) return false;
+	const a = aParsed.path;
+	const b = bParsed.path;
+	const aGlob = aParsed.kind === "glob";
+	const bGlob = bParsed.kind === "glob";
 	if (!aGlob && !bGlob) {
-		return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+		if (a === b) return true;
+		if (a.startsWith(`${b}/`) && bParsed.kind !== "file") return true;
+		if (b.startsWith(`${a}/`) && aParsed.kind !== "file") return true;
+		return false;
 	}
 	const aSegs = a.split("/");
 	const bSegs = b.split("/");
-	const aVariants: string[][] = isDirectoryLikePattern(aRaw, a) ? [aSegs, [...aSegs, "**"]] : [aSegs];
-	const bVariants: string[][] = isDirectoryLikePattern(bRaw, b) ? [bSegs, [...bSegs, "**"]] : [bSegs];
+	const aExpandsDir = aParsed.kind === "dir" || (aParsed.kind === "auto" && isDirectoryLikePattern(aParsed.raw, a));
+	const bExpandsDir = bParsed.kind === "dir" || (bParsed.kind === "auto" && isDirectoryLikePattern(bParsed.raw, b));
+	const aVariants: string[][] = aExpandsDir ? [aSegs, [...aSegs, "**"]] : [aSegs];
+	const bVariants: string[][] = bExpandsDir ? [bSegs, [...bSegs, "**"]] : [bSegs];
 	for (const va of aVariants) {
 		for (const vb of bVariants) {
 			if (segListsIntersect(va, vb)) return true;
@@ -383,9 +634,40 @@ export function scopePatternsOverlap(aRaw: string, bRaw: string): boolean {
 	return false;
 }
 
+function symbolTailMatches(a: string, b: string): boolean {
+	if (a === b) return true;
+	const aParts = a.split(/\.|::|#/).filter(Boolean);
+	const bParts = b.split(/\.|::|#/).filter(Boolean);
+	if (aParts.length === 0 || bParts.length === 0) return false;
+	const minLen = Math.min(aParts.length, bParts.length);
+	for (let i = 1; i <= minLen; i += 1) {
+		if (aParts[aParts.length - i] !== bParts[bParts.length - i]) return false;
+	}
+	return true;
+}
+
+/** Return overlapping symbols between two symbol lists (matching exact names and qualified class/module method suffixes). */
+export function findSymbolIntersections(aSymbols: readonly string[], bSymbols: readonly string[]): string[] {
+	if (aSymbols.length === 0 || bSymbols.length === 0) return [];
+	const shared: string[] = [];
+	const seen = new Set<string>();
+	for (const a of aSymbols) {
+		for (const b of bSymbols) {
+			if (symbolTailMatches(a, b)) {
+				const label = a.length <= b.length ? a : b;
+				if (!seen.has(label)) {
+					seen.add(label);
+					shared.push(label);
+				}
+			}
+		}
+	}
+	return shared;
+}
+
 /** Detect overlaps between an incoming write task's explicit `writeScope` and all active/unmerged write scopes + real touched files across the repository. */
 export function findWriteScopeOverlaps(
-	incomingWriteScope: readonly string[] | undefined,
+	incomingWriteScope: readonly WriteScopeEntry[] | undefined,
 	activeScopes: Iterable<ActiveWriteScope>,
 	incomingTarget: string,
 	options?: { excludeTaskId?: string },
@@ -400,30 +682,58 @@ export function findWriteScopeOverlaps(
 		const hits: WriteScopeOverlapHit[] = [];
 		const seenHit = new Set<string>();
 		const declared = normalizeWriteScopeList(scope.writeScope);
-		const touched = normalizeWriteScopeList(scope.touchedFiles).filter((p) => !STEWARD_TMP_PATH_RE.test(normalizeScopePath(p)));
+		const touched = (scope.touchedFiles ?? [])
+			.filter((p): p is string => typeof p === "string")
+			.map(normalizeScopePath)
+			.filter((p) => Boolean(p) && !STEWARD_TMP_PATH_RE.test(p));
 		for (const candidate of incoming) {
+			const candParsed = parseWriteScopeEntry(candidate);
+			if (!candParsed) continue;
 			for (const other of declared) {
+				const otherParsed = parseWriteScopeEntry(other);
+				if (!otherParsed) continue;
 				if (scopePatternsOverlap(candidate, other)) {
-					const key = `${normalizeScopePath(candidate)}\0${normalizeScopePath(other)}`;
+					const key = `w\0${candParsed.path}\0${otherParsed.path}`;
 					if (!seenHit.has(key)) {
 						seenHit.add(key);
-						hits.push({ incomingPattern: normalizeScopePath(candidate), otherPath: normalizeScopePath(other), source: "writeScope" });
+						const bothHaveSymbols = candParsed.symbols.length > 0 && otherParsed.symbols.length > 0;
+						const sharedSymbols = bothHaveSymbols
+							? findSymbolIntersections(candParsed.symbols, otherParsed.symbols)
+							: [];
+						const relation: "conflict" | "disjoint_symbols" =
+							bothHaveSymbols && sharedSymbols.length === 0 ? "disjoint_symbols" : "conflict";
+						hits.push({
+							incomingPattern: candParsed.path,
+							otherPath: otherParsed.path,
+							source: "writeScope",
+							relation,
+							...(candParsed.symbols.length > 0 ? { incomingSymbols: candParsed.symbols } : {}),
+							...(otherParsed.symbols.length > 0 ? { otherSymbols: otherParsed.symbols } : {}),
+							...(sharedSymbols.length > 0 ? { sharedSymbols } : {}),
+						});
 					}
 				}
 			}
 			for (const file of touched) {
-				if (scopePatternsOverlap(candidate, file)) {
-					const normCand = normalizeScopePath(candidate);
-					const normFile = normalizeScopePath(file);
-					const key = `${normCand}\0${normFile}`;
+				if (scopePatternsOverlap(candidate, { file })) {
+					const key = `t\0${candParsed.path}\0${file}`;
 					if (!seenHit.has(key)) {
 						seenHit.add(key);
-						hits.push({ incomingPattern: normCand, otherPath: normFile, source: "touched" });
+						hits.push({
+							incomingPattern: candParsed.path,
+							otherPath: file,
+							source: "touched",
+							relation: "conflict",
+							...(candParsed.symbols.length > 0 ? { incomingSymbols: candParsed.symbols } : {}),
+						});
 					}
 				}
 			}
 		}
 		if (hits.length > 0) {
+			const severity: "conflict" | "disjoint_symbols" = hits.every((h) => h.relation === "disjoint_symbols")
+				? "disjoint_symbols"
+				: "conflict";
 			overlaps.push({
 				taskId: scope.taskId,
 				target: scope.target,
@@ -431,6 +741,7 @@ export function findWriteScopeOverlaps(
 				...(scope.department ? { department: scope.department } : {}),
 				state: scope.state,
 				...(scope.unmergedWorktree ? { unmergedWorktree: true } : {}),
+				severity,
 				hits,
 			});
 		}
@@ -496,7 +807,7 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 
 	const meta: string[] = [];
 	if (files.length > 0) meta.push(`- files: ${files.join(", ")}`);
-	if (writeScope.length > 0) meta.push(`- writeScope: ${writeScope.join(", ")}`);
+	if (writeScope.length > 0) meta.push(`- writeScope: ${writeScope.map(formatWriteScopeEntry).join(", ")}`);
 	if (context) meta.push(`- context: ${context}`);
 	if (boundaries.length > 0) meta.push(`- boundaries: ${boundaries.join(" | ")}`);
 	if (verify) meta.push(`- verify: ${verify}`);
@@ -574,7 +885,7 @@ export interface TaskPatchInput {
 	title?: string;
 	goal?: string;
 	files?: string[];
-	writeScope?: string[];
+	writeScope?: WriteScopeEntry[];
 	context?: string;
 	boundaries?: readonly string[] | string;
 	verify?: string;
@@ -596,8 +907,12 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 			if (field === "context" || field === "verify") {
 				const value = lines.join("\n").trimEnd();
 				if (value) brief[field] = value;
+			} else if (field === "writeScope") {
+				const rawItems = lines.flatMap((line) => splitListLine("writeScope", line));
+				const normalized = normalizeWriteScopeList(rawItems);
+				if (normalized.length > 0) brief.writeScope = normalized;
 			} else {
-				const items = lines.flatMap((line) => splitListLine(field as "files" | "writeScope" | "boundaries", line));
+				const items = lines.flatMap((line) => splitListLine(field as "files" | "boundaries", line));
 				if (items.length > 0) brief[field] = items;
 			}
 		}
@@ -634,6 +949,24 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
  *   lossless round trip.
  */
 function splitListLine(field: "files" | "writeScope" | "boundaries", line: string): string[] {
+	if (field === "writeScope") {
+		const out: string[] = [];
+		let bracketDepth = 0;
+		let start = 0;
+		for (let i = 0; i < line.length; i += 1) {
+			const ch = line[i]!;
+			if (ch === "[") bracketDepth += 1;
+			else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+			else if (ch === "," && bracketDepth === 0 && i + 1 < line.length && /\s/.test(line[i + 1]!)) {
+				const part = line.slice(start, i).trim();
+				if (part) out.push(part);
+				start = i + 1;
+			}
+		}
+		const tail = line.slice(start).trim();
+		if (tail) out.push(tail);
+		return out;
+	}
 	return line
 		.split(field === "boundaries" ? "|" : /,\s+/)
 		.map((item) => item.trim())
@@ -654,9 +987,7 @@ export function toStoredBrief(brief: unknown): StoredBrief | undefined {
 	const files = Array.isArray(raw.files)
 		? raw.files.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean)
 		: [];
-	const writeScope = Array.isArray(raw.writeScope)
-		? normalizeWriteScopeList(raw.writeScope.filter((f): f is string => typeof f === "string"))
-		: [];
+	const writeScope = Array.isArray(raw.writeScope) ? normalizeWriteScopeList(raw.writeScope) : [];
 	const context = typeof raw.context === "string" ? raw.context.trim() : "";
 	const boundaries = normalizeBoundaries(raw.boundaries);
 	const verify = typeof raw.verify === "string" ? raw.verify.trim() : "";
@@ -688,7 +1019,7 @@ export function mergeTaskBrief(
 	patch: TaskPatchInput,
 	/** Structured contract from the ledger; only when absent (legacy ledger) is it parsed from the body. */
 	stored?: unknown,
-): { text: string; files: string[]; writeScope: string[]; brief: StoredBrief } {
+): { text: string; files: string[]; writeScope: WriteScopeEntry[]; brief: StoredBrief } {
 	const parsed = parseTaskBrief(currentText);
 	// Structured fields win: `files: ['src/part, draft.ts']` would become two items when parsed from the body, and is lossless only when stored.
 	const base: StoredBrief = toStoredBrief(stored) ?? toStoredBrief(parsed.brief) ?? {};

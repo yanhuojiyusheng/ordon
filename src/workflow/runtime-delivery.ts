@@ -11,7 +11,12 @@ import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
 import { shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "./acceptance.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
-import { findOutOfScopePaths } from "./brief.js";
+import {
+	findOutOfScopePaths,
+	formatWriteScopeEntry,
+	hasWriteScopeEntries,
+	type WriteScopeEntry,
+} from "./brief.js";
 import { formatDependencySummary, planBatchDependencyOrder, type TaskDependency } from "./task-deps.js";
 import {
 	createTailAlertWake,
@@ -2509,10 +2514,11 @@ export class DeliveryController {
 									outOfScope.length <= 8
 										? outOfScope.join(", ")
 										: `${outOfScope.slice(0, 8).join(", ")} (+${outOfScope.length - 8} more)`;
+								const formattedScope = rec.brief.writeScope.map(formatWriteScopeEntry).filter(Boolean);
 								const previewScope =
-									rec.brief.writeScope.length <= 6
-										? rec.brief.writeScope.join(", ")
-										: `${rec.brief.writeScope.slice(0, 6).join(", ")} (+${rec.brief.writeScope.length - 6} more)`;
+									formattedScope.length <= 6
+										? formattedScope.join(", ")
+										: `${formattedScope.slice(0, 6).join(", ")} (+${formattedScope.length - 6} more)`;
 								deliverableRefusal = {
 									text: `Refused: task ${doneTaskId} restricts repository edits to writeScope (${previewScope}), but your isolated worktree modified file(s) outside writeScope: ${previewFiles}. Revert those out-of-scope edits before calling deliver, or call report({ kind: "blocker", ... }) to ask your superior to expand writeScope via update_task.`,
 								};
@@ -3689,9 +3695,12 @@ export class DeliveryController {
 		const warnBlock = result.ok && result.warnings?.length
 			? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
+		const parallelBlock = result.ok && result.parallelNotes?.length
+			? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+			: "";
 		return {
 			ok: result.ok,
-			text: `${result.message}${warnBlock}`,
+			text: `${result.message}${warnBlock}${parallelBlock}`,
 			...(result.ok
 				? {
 						details: {
@@ -3702,6 +3711,7 @@ export class DeliveryController {
 							...(result.stateReloadFailed ? { stateReloadFailed: true } : {}),
 							...(result.reactivated ? { reactivated: true } : {}),
 							...(result.warnings?.length ? { warnings: result.warnings } : {}),
+							...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
 						},
 					}
 				: {}),
@@ -4670,6 +4680,7 @@ export class DeliveryController {
 				waitingDependency?: boolean;
 				unmetDependencies?: TaskDependency[];
 				warnings?: string[];
+				parallelNotes?: string[];
 				text: string;
 			}>(event.tasks.length);
 			const resolvedKeys = new Map<string, string>();
@@ -4729,6 +4740,7 @@ export class DeliveryController {
 							? { unmetDependencies: single.details.unmetDependencies as TaskDependency[] }
 							: {}),
 						...(Array.isArray(single.details?.warnings) ? { warnings: single.details.warnings as string[] } : {}),
+						...(Array.isArray(single.details?.parallelNotes) ? { parallelNotes: single.details.parallelNotes as string[] } : {}),
 						text: single.text,
 					};
 					resultsByIndex[i] = rec;
@@ -4761,7 +4773,8 @@ export class DeliveryController {
 							? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
 							: "";
 						const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
-						return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}`;
+						const parallelPart = r.parallelNotes?.length ? ` [Same-file parallel (disjoint symbols): ${r.parallelNotes.join("; ")}]` : "";
+						return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}${parallelPart}`;
 					}
 					return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.text}`;
 				}),
@@ -4797,7 +4810,7 @@ export class DeliveryController {
 			acceptance?: TaskAcceptanceSpec;
 			goal?: string;
 			files?: string[];
-			writeScope?: string[];
+			writeScope?: WriteScopeEntry[];
 			context?: string;
 			boundaries?: string[] | string;
 			verify?: string;
@@ -4813,7 +4826,7 @@ export class DeliveryController {
 		if (item.readOnly && item.isolate) {
 			return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
 		}
-		if (item.readOnly && item.writeScope?.some((entry) => entry.trim().length > 0)) {
+		if (item.readOnly && hasWriteScopeEntries(item.writeScope)) {
 			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
 		}
 		const reviewOf = item.reviewOf?.trim() || undefined;
@@ -4838,15 +4851,18 @@ export class DeliveryController {
 		const goal = item.goal ?? item.task ?? "";
 		const result = await this.host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
 		const warn = result.warnings?.length ? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}` : "";
+		const parallel = result.parallelNotes?.length
+			? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+			: "";
 		const reverseTask = this.host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 		const loopHint = reverseTask
 			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 			: "";
 		const createdText = result.waitingDependency
-			? `Queued task for ${target.codename} (task ${result.taskId}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${loopHint}`
+			? `Queued task for ${target.codename} (task ${result.taskId}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${loopHint}`
 			: result.reviewOf
-				? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${loopHint}`
-				: `Created task for ${target.codename} (task ${result.taskId}).${warn}${loopHint}`;
+				? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${loopHint}`
+				: `Created task for ${target.codename} (task ${result.taskId}).${warn}${parallel}${loopHint}`;
 		return {
 			ok: true,
 			text: createdText,
@@ -4860,6 +4876,7 @@ export class DeliveryController {
 				...(result.waitingDependency ? { waitingDependency: true } : {}),
 				...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
+				...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
 			},
 		};
 	}

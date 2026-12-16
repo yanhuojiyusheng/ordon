@@ -10,7 +10,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { matchesWriteScope } from "../workflow/brief.ts";
+import { formatWriteScopeEntry, matchesWriteScope, type WriteScopeEntry } from "../workflow/brief.ts";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 
 export const WORKTREE_STASH_BLOCK_REASON =
@@ -2576,8 +2576,9 @@ export function containsRawGitWorktreeMutateCommand(
 }
 
 /** Format an actionable block message when a member tries to `write`/`edit` a repository file outside the task's declared `writeScope`. */
-export function formatWriteScopeBlockReason(relPath: string, writeScope: readonly string[]): string {
-	const preview = writeScope.length <= 6 ? writeScope.join(", ") : `${writeScope.slice(0, 6).join(", ")} (+${writeScope.length - 6} more)`;
+export function formatWriteScopeBlockReason(relPath: string, writeScope: readonly WriteScopeEntry[]): string {
+	const formatted = writeScope.map(formatWriteScopeEntry).filter(Boolean);
+	const preview = formatted.length <= 6 ? formatted.join(", ") : `${formatted.slice(0, 6).join(", ")} (+${formatted.length - 6} more)`;
 	return (
 		`Write blocked: \`${relPath}\` is outside this task's declared \`writeScope\` (${preview}). ` +
 		`Only files matching \`writeScope\` (plus temporary notes under \`.pi/steward/tmp/\`) may be edited for this task. ` +
@@ -2595,7 +2596,7 @@ export function formatWriteScopeBlockReason(relPath: string, writeScope: readonl
 export function findWriteScopeViolationPath(
 	rawPath: string,
 	cwd: string,
-	writeScope: readonly string[],
+	writeScope: readonly WriteScopeEntry[],
 	repoRoot?: string,
 ): string | undefined {
 	if (writeScope.length === 0) return undefined;
@@ -2645,7 +2646,7 @@ export function findWriteScopeViolationPath(
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly string[] } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly WriteScopeEntry[] } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);

@@ -6,6 +6,32 @@ import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 
+const writeScopeEntrySchema = Type.Union([
+	Type.String(),
+	Type.Object({
+		file: Type.Optional(
+			Type.String({
+				description: 'Explicit exact file path (never expanded as a directory prefix; e.g. ".gitignore")',
+			}),
+		),
+		dir: Type.Optional(
+			Type.String({
+				description: 'Explicit directory prefix (matches dir and dir/**; e.g. ".github", "conf.d")',
+			}),
+		),
+		path: Type.Optional(
+			Type.String({
+				description: "File, directory, or glob path (treated as an exact file when symbols is provided)",
+			}),
+		),
+		symbols: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				description: "Advisory symbol/method intents inside this file (disjoint symbols on the same file downgrade overlap warnings to parallel info notes)",
+			}),
+		),
+	}),
+]);
+
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[required] Unclosed taskId to modify (boss's own root task, or a sub-task assigned to a member)" }),
 	title: Type.Optional(
@@ -25,8 +51,8 @@ const parameters = Type.Object({
 		}),
 	),
 	writeScope: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "[optional] Updated expected repository write scope (exact paths, dir prefixes, or globs; [] clears restriction, omit to keep; synced live to the running member session)",
+		Type.Array(writeScopeEntrySchema, {
+			description: '[optional] Updated expected repository write scope: strings (paths, dir prefixes, globs) or structured items ({ file }, { dir }, { path, symbols }); [] clears restriction, omit to keep; synced live to the running member session',
 		}),
 	),
 	context: Type.Optional(
@@ -53,7 +79,7 @@ const parameters = Type.Object({
 });
 
 type UpdateTaskDetails =
-	| { status: "updated"; taskId: string; target: string; codename: string; warnings?: string[] }
+	| { status: "updated"; taskId: string; target: string; codename: string; warnings?: string[]; parallelNotes?: string[] }
 	| { status: "blocked" | "error"; ok: false };
 
 export function createUpdateTaskTool(
@@ -106,8 +132,11 @@ export function createUpdateTaskTool(
 			const warnBlock = result.warnings?.length
 				? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 				: "";
+			const parallelBlock = result.parallelNotes?.length
+				? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+				: "";
 			return {
-				content: [{ type: "text", text: `${result.message}${warnBlock}` }],
+				content: [{ type: "text", text: `${result.message}${warnBlock}${parallelBlock}` }],
 				details: {
 					status: "updated",
 					taskId: result.taskId,
@@ -116,6 +145,7 @@ export function createUpdateTaskTool(
 					...(result.state ? { state: result.state } : {}),
 					...(result.stateReloadFailed ? { stateReloadFailed: true } : {}),
 					...(result.warnings ? { warnings: result.warnings } : {}),
+					...(result.parallelNotes ? { parallelNotes: result.parallelNotes } : {}),
 				},
 			};
 		},

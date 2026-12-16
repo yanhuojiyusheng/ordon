@@ -2,6 +2,32 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
+const writeScopeEntrySchema = Type.Union([
+	Type.String(),
+	Type.Object({
+		file: Type.Optional(
+			Type.String({
+				description: 'Explicit exact file path (never expanded as a directory prefix; e.g. ".gitignore")',
+			}),
+		),
+		dir: Type.Optional(
+			Type.String({
+				description: 'Explicit directory prefix (matches dir and dir/**; e.g. ".github", "conf.d")',
+			}),
+		),
+		path: Type.Optional(
+			Type.String({
+				description: "File, directory, or glob path (treated as an exact file when symbols is provided)",
+			}),
+		),
+		symbols: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				description: "Advisory symbol/method intents inside this file (disjoint symbols on the same file downgrade overlap warnings to parallel info notes)",
+			}),
+		),
+	}),
+]);
+
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "Required: an unfinished taskId you assigned" }),
 	title: Type.Optional(
@@ -21,8 +47,8 @@ const parameters = Type.Object({
 		}),
 	),
 	writeScope: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "Optional: updated expected repository write scope (exact paths, dir prefixes or globs; [] clears restriction, omitting keeps it; synced live to the running member session)",
+		Type.Array(writeScopeEntrySchema, {
+			description: "Optional: updated expected repository write scope: strings (paths, dir prefixes, globs) or structured items ({ file }, { dir }, { path, symbols }); [] clears restriction, omitting keeps it; synced live to the running member session",
 		}),
 	),
 	context: Type.Optional(

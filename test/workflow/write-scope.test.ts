@@ -17,6 +17,7 @@ import {
 	mergeTaskBrief,
 	parseTaskBrief,
 	scopePatternsOverlap,
+	type WriteScopeEntry,
 } from "../../src/workflow/brief.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
@@ -317,7 +318,7 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 		saveTeam(rt.paths, rt.team);
 
 		const boundDirs = new Map<string, string>();
-		const pushedScopes: Array<{ member: string; scope: readonly string[] | undefined }> = [];
+		const pushedScopes: Array<{ member: string; scope: readonly WriteScopeEntry[] | undefined }> = [];
 		rt.pool.setMemberDir = async (member, cwd) => {
 			if (cwd) boundDirs.set(member, cwd);
 		};

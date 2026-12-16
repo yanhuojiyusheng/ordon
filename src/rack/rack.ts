@@ -31,6 +31,7 @@ import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:f
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { normalizeWriteScopeList, type WriteScopeEntry } from "../workflow/brief.ts";
 import { LiveContext, type FreshBlock } from "../extension/retention.ts";
 import { appendCrashLog } from "../project/crash-log.ts";
 import { createBoundedClose } from "./bounded-close.ts";
@@ -402,7 +403,7 @@ const memberContexts = new Map<string, FreshBlock | null>();
 /** Whether the member's current task is a read-only analysis task (`create_task({ readOnly: true })`, toggled live without rebuilding the session). */
 const memberReadOnlyTasks = new Map<string, boolean>();
 /** Member → declared `writeScope` patterns of the current task (synced via `spawn`/`rebind`/`task-mode`). */
-const memberWriteScopes = new Map<string, string[]>();
+const memberWriteScopes = new Map<string, WriteScopeEntry[]>();
 /** Task id whose isolated task worktree has just been delivered and must stay frozen while awaiting review (auto-cleared once `tasks.json` flips back to `active`/`queued` on rework). */
 const memberDeliveredFrozenTasks = new Map<string, string>();
 // The member pool may configure a large rackSize (>8): raise the LRU ceiling so active members are not evicted from each other and re-anchored every turn; `memberLive.clear(name)` releases them when stopped.
@@ -1589,9 +1590,7 @@ async function openMemberSession(
 		else memberReadOnlyTasks.delete(name);
 	}
 	if ("writeScope" in cmd) {
-		const rawScope = Array.isArray(cmd.writeScope)
-			? cmd.writeScope.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
-			: [];
+		const rawScope = Array.isArray(cmd.writeScope) ? normalizeWriteScopeList(cmd.writeScope) : [];
 		if (rawScope.length > 0) memberWriteScopes.set(name, rawScope);
 		else memberWriteScopes.delete(name);
 	}
@@ -2308,9 +2307,7 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					else memberReadOnlyTasks.delete(name);
 				}
 				if (cmd.writeScope !== undefined) {
-					const rawScope = Array.isArray(cmd.writeScope)
-						? cmd.writeScope.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim())
-						: [];
+					const rawScope = Array.isArray(cmd.writeScope) ? normalizeWriteScopeList(cmd.writeScope) : [];
 					if (rawScope.length > 0) memberWriteScopes.set(name, rawScope);
 					else memberWriteScopes.delete(name);
 				}

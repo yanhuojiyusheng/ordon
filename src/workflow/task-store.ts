@@ -9,7 +9,7 @@ import {
 	type TaskAcceptanceSpec,
 	type TaskAcceptanceState,
 } from "./acceptance.js";
-import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
+import { normalizeTaskTitle, toStoredBrief, type StoredBrief, type WriteScopeEntry } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
@@ -34,7 +34,7 @@ export interface TaskRunSnapshot {
 	isolate?: boolean;
 	readOnly?: boolean;
 	files?: string[];
-	writeScope?: string[];
+	writeScope?: WriteScopeEntry[];
 	reworkPrompt?: string;
 	reworkWorktree?: WorktreeRecord;
 	priorReportKey?: string;

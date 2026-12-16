@@ -21,14 +21,18 @@ import { clearTaskVerification, readTaskVerification } from "./verification-stor
 import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
+	hasWriteScopeEntries,
 	mergeTaskBrief,
 	normalizeTaskTitle,
 	normalizeWriteScopeList,
+	normalizeWriteScopeStrict,
 	REWORK_SECTION_MARKER,
 	toStoredBrief,
+	writeScopeEntryPath,
 	type ActiveWriteScope,
 	type TaskBrief,
 	type TaskPatchInput,
+	type WriteScopeEntry,
 } from "./brief.js";
 import { parseReviewVerdict } from "./deliverable.js";
 import { buildSharedFact, recordFact } from "./facts.js";
@@ -3728,7 +3732,9 @@ export class TaskController {
 				const reworkCount = finalRec.reworkCount ?? 0;
 				const completedTouchedFiles = finalRec.deliverableTouchedFiles?.length ? finalRec.deliverableTouchedFiles : undefined;
 				const profileFallbackPaths = [
-					...(finalRec.brief?.writeScope ?? []),
+					...(finalRec.brief?.writeScope ?? [])
+						.map(writeScopeEntryPath)
+						.filter((p): p is string => Boolean(p)),
 					...(finalRec.brief?.files ?? []),
 				];
 				appendTaskHistory(this.host.paths, {
@@ -4121,8 +4127,9 @@ export class TaskController {
 		let prevState: TaskLifecycleState = record.state;
 		let nextText = record.text;
 		let nextFiles: string[] = [];
-		let nextWriteScope: string[] = [];
+		let nextWriteScope: WriteScopeEntry[] = [];
 		let warnings: string[] = [];
+		let parallelNotes: string[] = [];
 		let bodyRollback: { path: string; previous: string | undefined } | undefined;
 		let oldBodyPath: string | undefined;
 		// The verdict above is computed from a lock-free snapshot: a concurrent hand-over (manager demoted, task moved to the new manager) can
@@ -4160,7 +4167,15 @@ export class TaskController {
 					throw new Error(refusedMessage);
 				}
 				prevState = rec.state;
-				if (rec.readOnly && patch.writeScope?.some((entry) => entry.trim().length > 0)) {
+				if (patch.writeScope !== undefined) {
+					try {
+						normalizeWriteScopeStrict(patch.writeScope);
+					} catch (err) {
+						refusedMessage = (err as Error).message;
+						throw new Error(refusedMessage);
+					}
+				}
+				if (rec.readOnly && hasWriteScopeEntries(patch.writeScope)) {
 					refusedMessage = "update_task cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
 					throw new Error(refusedMessage);
 				}
@@ -4168,7 +4183,7 @@ export class TaskController {
 				nextText = merged.text;
 				nextFiles = merged.files;
 				nextWriteScope = merged.writeScope;
-				warnings =
+				const overlapCheck =
 					rec.target !== "boss" && patch.writeScope !== undefined
 						? this.collectWriteScopeOverlapWarnings(actor, rec.target, nextWriteScope, {
 								excludeTaskId: cleanId,
@@ -4176,7 +4191,9 @@ export class TaskController {
 								dependsOn: rec.dependsOn,
 								tasks,
 							})
-						: [];
+						: { warnings: [], parallelNotes: [] };
+				warnings = overlapCheck.warnings;
+				parallelNotes = overlapCheck.parallelNotes;
 				if (patch.title !== undefined) {
 					const nextTitle = normalizeTaskTitle(patch.title);
 					if (nextTitle) rec.title = nextTitle;
@@ -4385,6 +4402,7 @@ export class TaskController {
 			...(reloadError ? { stateReloadFailed: true as const } : {}),
 			...(reworkConfirmed ? { reactivated: true } : {}),
 			...(warnings.length > 0 ? { warnings } : {}),
+			...(parallelNotes.length > 0 ? { parallelNotes } : {}),
 			message:
 				prevState !== "pending_review"
 					? `Task ${cleanId} of ${codename} updated (state: ${prevState}); the contract was saved to the task ledger, ${syncNote}, no need to call update_task again.`
@@ -4618,7 +4636,7 @@ export class TaskController {
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];
-			writeScope?: string[];
+			writeScope?: WriteScopeEntry[];
 			brief?: TaskBrief;
 			/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
 			actorGeneration?: number;
@@ -4629,7 +4647,7 @@ export class TaskController {
 		if (opts.readOnly && opts.isolate) {
 			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 		}
-		const incomingWriteScope = normalizeWriteScopeList(opts.writeScope ?? opts.brief?.writeScope);
+		const incomingWriteScope = normalizeWriteScopeStrict(opts.writeScope ?? opts.brief?.writeScope);
 		if (opts.readOnly && incomingWriteScope.length > 0) {
 			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 		}
@@ -4754,7 +4772,7 @@ export class TaskController {
 		}
 		this.reloadAssignedTasks();
 		const overlapActor = opts.assigner ?? "boss";
-		const warnings = this.collectWriteScopeOverlapWarnings(overlapActor, target, incomingWriteScope, {
+		const { warnings, parallelNotes } = this.collectWriteScopeOverlapWarnings(overlapActor, target, incomingWriteScope, {
 			readOnly: opts.readOnly,
 			dependsOn: normalizedDeps,
 		});
@@ -4990,6 +5008,7 @@ export class TaskController {
 			reply: "",
 			reportPath,
 			...(warnings.length ? { warnings } : {}),
+			...(parallelNotes.length ? { parallelNotes } : {}),
 		};
 
 		if (waitingDependency) {
@@ -5129,17 +5148,19 @@ export class TaskController {
 	private collectWriteScopeOverlapWarnings(
 		actor: string,
 		target: string,
-		incomingWriteScope: readonly string[] | undefined,
+		incomingWriteScope: readonly WriteScopeEntry[] | undefined,
 		options: {
 			excludeTaskId?: string;
 			readOnly?: boolean;
 			dependsOn?: readonly TaskDependency[];
 			tasks?: ReadonlyMap<string, AssignedTaskRecord>;
 		} = {},
-	): string[] {
-		if (options.readOnly === true || target === "boss" || !this.host.isWriteTask(target)) return [];
+	): { warnings: string[]; parallelNotes: string[] } {
+		if (options.readOnly === true || target === "boss" || !this.host.isWriteTask(target)) {
+			return { warnings: [], parallelNotes: [] };
+		}
 		const incoming = normalizeWriteScopeList(incomingWriteScope);
-		if (incoming.length === 0) return [];
+		if (incoming.length === 0) return { warnings: [], parallelNotes: [] };
 		const tasks = options.tasks ?? this.host.assignedTasks;
 		const activeScopes: ActiveWriteScope[] = [];
 		const seenTaskIds = new Set<string>();
@@ -5198,20 +5219,55 @@ export class TaskController {
 				writeScope: declared,
 			});
 		}
-		return findWriteScopeOverlaps(incoming, activeScopes, target, { excludeTaskId: options.excludeTaskId }).map((overlap) => {
+		const warnings: string[] = [];
+		const parallelNotes: string[] = [];
+		for (const overlap of findWriteScopeOverlaps(incoming, activeScopes, target, { excludeTaskId: options.excludeTaskId })) {
 			const ownerLabel = this.isOverlapMemberVisible(actor, overlap.target)
 				? `${overlap.codename}(${overlap.target})`
 				: overlap.department
 					? `dept "${overlap.department}"`
 					: "another branch";
 			const stateLabel = overlap.unmergedWorktree ? "pending_review, unmerged worktree" : overlap.state;
-			const hitSummary = overlap.hits
-				.slice(0, 6)
-				.map((h) => (h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`))
-				.join(", ");
 			const extraHits = overlap.hits.length > 6 ? ` (+${overlap.hits.length - 6} more)` : "";
-			return `${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`;
-		});
+			if (overlap.severity === "disjoint_symbols") {
+				const hitSummary = overlap.hits
+					.slice(0, 6)
+					.map((h) => {
+						const pathPart = h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`;
+						const otherSyms = h.otherSymbols?.length ? `other [${h.otherSymbols.join(", ")}]` : "";
+						const inSyms = h.incomingSymbols?.length ? `incoming [${h.incomingSymbols.join(", ")}]` : "";
+						const symDetail = [otherSyms, inSyms].filter(Boolean).join(" vs ");
+						return symDetail ? `${pathPart} (${symDetail})` : pathPart;
+					})
+					.join(", ");
+				parallelNotes.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`);
+				continue;
+			}
+			const orderedHits = [...overlap.hits].sort((a, b) =>
+				a.relation === b.relation ? 0 : a.relation === "conflict" ? -1 : 1,
+			);
+			const hitSummary = orderedHits
+				.slice(0, 6)
+				.map((h) => {
+					const pathPart = h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`;
+					if (h.relation === "disjoint_symbols") {
+						return `${pathPart} (disjoint symbols: [${h.otherSymbols?.join(", ") ?? ""}] vs [${h.incomingSymbols?.join(", ") ?? ""}])`;
+					}
+					if (h.sharedSymbols?.length) {
+						return `${pathPart} [symbol: ${h.sharedSymbols.join(", ")}]`;
+					}
+					if (h.otherSymbols?.length || h.incomingSymbols?.length) {
+						const side = h.otherSymbols?.length
+							? `other [${h.otherSymbols.join(", ")}]`
+							: `incoming [${h.incomingSymbols!.join(", ")}]`;
+						return `${pathPart} (${side} vs whole file)`;
+					}
+					return pathPart;
+				})
+				.join(", ");
+			warnings.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`);
+		}
+		return { warnings, parallelNotes };
 	}
 
 	newPendingTask(
@@ -5222,7 +5278,7 @@ export class TaskController {
 		isolate?: boolean,
 		files?: string[],
 		readOnly?: boolean,
-		writeScope?: string[],
+		writeScope?: WriteScopeEntry[],
 	): QueuedTask {
 		const member = assigner ? this.host.team.members[assigner] : undefined;
 		const cleanFiles = files?.map((f) => f.trim()).filter(Boolean);

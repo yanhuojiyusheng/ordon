@@ -37,6 +37,32 @@ const acceptanceSpecSchema = Type.Object({
 	),
 });
 
+const writeScopeEntrySchema = Type.Union([
+	Type.String(),
+	Type.Object({
+		file: Type.Optional(
+			Type.String({
+				description: 'Explicit exact file path (never expanded as a directory prefix; e.g. ".gitignore", "Makefile")',
+			}),
+		),
+		dir: Type.Optional(
+			Type.String({
+				description: 'Explicit directory prefix (matches dir and dir/**; e.g. ".github", "conf.d")',
+			}),
+		),
+		path: Type.Optional(
+			Type.String({
+				description: "File, directory, or glob path (treated as an exact file when symbols is provided)",
+			}),
+		),
+		symbols: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				description: "Advisory symbol/method intents inside this file (disjoint symbols on the same file downgrade overlap warnings to parallel info notes)",
+			}),
+		),
+	}),
+]);
+
 const taskItemSchema = Type.Object({
 	key: Type.Optional(
 		Type.String({
@@ -77,8 +103,8 @@ const taskItemSchema = Type.Object({
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
-		Type.Array(Type.String(), {
-			description: 'Optional: expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Triggers soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		Type.Array(writeScopeEntrySchema, {
+			description: 'Optional: expected repository write scope: plain strings (paths, dir prefixes like "src/team/", or globs) OR structured items ({ file: ".gitignore" }, { dir: ".github" }, or { path: "src/foo.ts", symbols: ["Class.method"] }). Disjoint symbols on the same file emit an info note instead of an overlap warning; blocks member edits outside declared paths (mutually exclusive with readOnly: true)',
 		}),
 	),
 	context: Type.Optional(
@@ -139,8 +165,8 @@ const parameters = Type.Object({
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
-		Type.Array(Type.String(), {
-			description: 'Optional: expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Triggers soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		Type.Array(writeScopeEntrySchema, {
+			description: 'Optional: expected repository write scope: plain strings (paths, dir prefixes like "src/team/", or globs) OR structured items ({ file: ".gitignore" }, { dir: ".github" }, or { path: "src/foo.ts", symbols: ["Class.method"] }). Disjoint symbols on the same file emit an info note instead of an overlap warning; blocks member edits outside declared paths (mutually exclusive with readOnly: true)',
 		}),
 	),
 	context: Type.Optional(

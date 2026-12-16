@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
 import type { TaskAcceptanceSpec } from "../workflow/acceptance.js";
+import type { WriteScopeEntry } from "../workflow/brief.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
@@ -352,12 +353,12 @@ export type RackCommand =
 			/** Whether the current task is a read-only analysis task (used to restore the task-level read-only guard when the rack relaunches). */
 			readOnlyTask?: boolean;
 			/** Declared `writeScope` patterns of the current task (empty/absent = unrestricted; passed through spawn/rebind so relaunches keep the guard). */
-			writeScope?: string[];
+			writeScope?: WriteScopeEntry[];
 	  }
 	/** Update the member's dynamic `[STEWARD ACTIVE]` status block (not persisted; injected by the rack-side LiveContext). */
 	| { id: string; type: "context"; name: string; context: MemberContextBlock | null }
 	/** Toggle the read-only analysis guard and/or declared `writeScope` of the member's current task live (no session rebuild, so the prefix cache is kept). */
-	| { id: string; type: "task-mode"; name: string; readOnly?: boolean; writeScope?: string[] | null }
+	| { id: string; type: "task-mode"; name: string; readOnly?: boolean; writeScope?: WriteScopeEntry[] | null }
 	| { id: string; type: "prompt"; name: string; text: string; promptId?: string; streaming?: "steer" | "followUp" }
 	/** Reply only after the handover message has been written into the member's session. */
 	| { id: string; type: "handover"; name: string; text: string; deliveryId: string }
@@ -393,7 +394,7 @@ export interface DelegateTaskItem {
 	acceptance?: TaskAcceptanceSpec;
 	goal?: string;
 	files?: string[];
-	writeScope?: string[];
+	writeScope?: WriteScopeEntry[];
 	context?: string;
 	boundaries?: string[] | string;
 	verify?: string;
@@ -503,7 +504,7 @@ export type RackEvent =
 			dependsOn?: TaskDependency[];
 			goal?: string;
 			files?: string[];
-			writeScope?: string[];
+			writeScope?: WriteScopeEntry[];
 			context?: string;
 			boundaries?: string[] | string;
 			verify?: string;
@@ -590,7 +591,7 @@ export type RackEvent =
 			title?: string;
 			goal?: string;
 			files?: string[];
-			writeScope?: string[];
+			writeScope?: WriteScopeEntry[];
 			context?: string;
 			boundaries?: string[] | string;
 			verify?: string;

@@ -5,6 +5,7 @@ import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 import type { TaskAcceptanceSpec } from "../../workflow/acceptance.js";
+import type { WriteScopeEntry } from "../../workflow/brief.js";
 import {
 	formatDependencySummary,
 	planBatchDependencyOrder,
@@ -48,6 +49,32 @@ const acceptanceSpecSchema = Type.Object({
 	),
 });
 
+const writeScopeEntrySchema = Type.Union([
+	Type.String(),
+	Type.Object({
+		file: Type.Optional(
+			Type.String({
+				description: 'Explicit exact file path (never expanded as a directory prefix; e.g. ".gitignore", "Makefile")',
+			}),
+		),
+		dir: Type.Optional(
+			Type.String({
+				description: 'Explicit directory prefix (matches dir and dir/**; e.g. ".github", "conf.d")',
+			}),
+		),
+		path: Type.Optional(
+			Type.String({
+				description: "File, directory, or glob path (treated as an exact file when symbols is provided)",
+			}),
+		),
+		symbols: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				description: "Advisory symbol/method intents inside this file (disjoint symbols on the same file downgrade overlap warnings to parallel info notes)",
+			}),
+		),
+	}),
+]);
+
 const taskItemSchema = Type.Object({
 	key: Type.Optional(
 		Type.String({
@@ -90,8 +117,8 @@ const taskItemSchema = Type.Object({
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
-		Type.Array(Type.String(), {
-			description: '[optional] Expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Enables soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		Type.Array(writeScopeEntrySchema, {
+			description: '[optional] Expected repository write scope: plain strings (paths, dir prefixes like "src/team/", or globs) OR structured items ({ file: ".gitignore" }, { dir: ".github" }, or { path: "src/foo.ts", symbols: ["Class.method"] }). Disjoint symbols on the same file emit an info note instead of an overlap warning; blocks member edits outside declared paths (mutually exclusive with readOnly: true)',
 		}),
 	),
 	context: Type.Optional(
@@ -159,8 +186,8 @@ const parameters = Type.Object({
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
-		Type.Array(Type.String(), {
-			description: '[optional] Expected repository write scope (exact paths, directory prefixes like "src/team/", or glob patterns like "test/team/approval*.test.ts"). Enables soft overlap warnings against other open/unmerged write tasks and blocks member edits outside this scope (mutually exclusive with readOnly: true)',
+		Type.Array(writeScopeEntrySchema, {
+			description: '[optional] Expected repository write scope: plain strings (paths, dir prefixes like "src/team/", or globs) OR structured items ({ file: ".gitignore" }, { dir: ".github" }, or { path: "src/foo.ts", symbols: ["Class.method"] }). Disjoint symbols on the same file emit an info note instead of an overlap warning; blocks member edits outside declared paths (mutually exclusive with readOnly: true)',
 		}),
 	),
 	context: Type.Optional(
@@ -205,7 +232,7 @@ interface BossTaskItemInput {
 	dependsOn?: TaskDependency[];
 	acceptance?: TaskAcceptanceSpec;
 	files?: string[];
-	writeScope?: string[];
+	writeScope?: WriteScopeEntry[];
 	context?: string;
 	boundaries?: string[];
 	verify?: string;
@@ -226,6 +253,7 @@ interface BossBatchItemOutcome {
 	waitingDependency?: boolean;
 	unmetDependencies?: TaskDependency[];
 	warnings?: string[];
+	parallelNotes?: string[];
 	message: string;
 }
 
@@ -324,14 +352,17 @@ async function dispatchOneBossTask(
 		const warnBlock = result.warnings?.length
 			? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
 			: "";
+		const parallelBlock = result.parallelNotes?.length
+			? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+			: "";
 		const textMsg =
 			result.target === "boss"
 				? `Created root task taskId=${result.taskId}.`
 				: result.waitingDependency
-					? `Queued task for ${codename}, taskId=${result.taskId} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}`
+					? `Queued task for ${codename}, taskId=${result.taskId} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}`
 					: result.reviewOf
-						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}`
-						: `Created task for ${codename}, taskId=${result.taskId} (report: ${result.reportPath}).${warnBlock}`;
+						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}`
+						: `Created task for ${codename}, taskId=${result.taskId} (report: ${result.reportPath}).${warnBlock}${parallelBlock}`;
 		return {
 			outcome: {
 				index,
@@ -343,6 +374,7 @@ async function dispatchOneBossTask(
 				...(result.waitingDependency ? { waitingDependency: true } : {}),
 				...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
+				...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
 				ok: true,
 				status: "accepted",
 				message: textMsg,
@@ -477,7 +509,8 @@ export function createCreateTaskTool(
 								? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
 								: "";
 							const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
-							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}`;
+							const parallelPart = r.parallelNotes?.length ? ` [Same-file parallel (disjoint symbols): ${r.parallelNotes.join("; ")}]` : "";
+							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}${parallelPart}`;
 						}
 						return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.message}`;
 					}),

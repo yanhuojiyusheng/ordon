@@ -10,6 +10,7 @@ import {
 	type LegacyAssignedRead,
 	type UnifiedTaskRecord,
 } from "./task-store.js";
+import type { WriteScopeEntry } from "./brief.js";
 import type { WorktreeRecord } from "./worktree.js";
 
 /* Task body and the reporting relationship captured at dispatch time. */
@@ -22,7 +23,7 @@ export interface PendingTask {
 	isolate?: boolean;
 	readOnly?: boolean;
 	files?: string[];
-	writeScope?: string[];
+	writeScope?: WriteScopeEntry[];
 }
 
 export interface TaskStart {

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
+import type { WriteScopeEntry } from "../workflow/brief.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { ThinkingLevel } from "./model-spec.js";
 import {
@@ -525,7 +526,7 @@ export class RackProcess {
 	/** Member → read-only analysis guard for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
 	private readOnlyTasks = new Map<string, boolean>();
 	/** Member → declared `writeScope` patterns for the current task (passed through spawn/rebind so a child-process relaunch does not lose it). */
-	private writeScopes = new Map<string, string[]>();
+	private writeScopes = new Map<string, WriteScopeEntry[]>();
 	/** Members already spawned in this child process (void once the process dies). */
 	private spawned = new Set<string>();
 	/** Members currently being spawned, so concurrent calls do not spawn twice. */
@@ -1037,12 +1038,12 @@ export class RackProcess {
 	}
 
 	/** Sync the declared `writeScope` guard of the member's current task; push immediately when the process is alive and the member spawned. */
-	async pushWriteScope(name: string, writeScope: readonly string[] | undefined): Promise<void> {
+	async pushWriteScope(name: string, writeScope: readonly WriteScopeEntry[] | undefined): Promise<void> {
 		const cleaned = writeScope?.length ? [...writeScope] : undefined;
 		const prev = this.writeScopes.get(name);
 		const same =
 			(cleaned === undefined && prev === undefined) ||
-			(cleaned !== undefined && prev !== undefined && cleaned.length === prev.length && cleaned.every((v, i) => v === prev[i]));
+			(cleaned !== undefined && prev !== undefined && JSON.stringify(cleaned) === JSON.stringify(prev));
 		if (cleaned) this.writeScopes.set(name, cleaned);
 		else this.writeScopes.delete(name);
 		if (same || !this.isUp || !this.spawned.has(name)) return;
@@ -1876,7 +1877,7 @@ export class RackPool implements Host {
 	/** Member → read-only analysis flag of the current task (`create_task({ readOnly: true })`). */
 	private memberReadOnlyTasks = new Map<string, boolean>();
 	/** Member → declared `writeScope` patterns of the current task (`create_task` / `update_task`). */
-	private memberWriteScopes = new Map<string, string[]>();
+	private memberWriteScopes = new Map<string, WriteScopeEntry[]>();
 	/** Member → summary of the current/last tool execution (in memory only, used to snapshot the scene before a timeout abort clears the state). */
 	private memberToolState = new Map<string, { toolName: string; toolSummary: string; startedAt: number; active: boolean }>();
 	private bindingChanges = new Map<string, Promise<unknown>>();
@@ -2560,12 +2561,12 @@ export class RackPool implements Host {
 	}
 
 	/** Dynamically update the declared `writeScope` of the member's current task (no cold start; pushed live once online). */
-	async setMemberWriteScope(member: string, writeScope: readonly string[] | undefined): Promise<void> {
+	async setMemberWriteScope(member: string, writeScope: readonly WriteScopeEntry[] | undefined): Promise<void> {
 		const cleaned = writeScope?.length ? [...writeScope] : undefined;
 		const prev = this.memberWriteScopes.get(member);
 		const same =
 			(cleaned === undefined && prev === undefined) ||
-			(cleaned !== undefined && prev !== undefined && cleaned.length === prev.length && cleaned.every((v, i) => v === prev[i]));
+			(cleaned !== undefined && prev !== undefined && JSON.stringify(cleaned) === JSON.stringify(prev));
 		if (cleaned) this.memberWriteScopes.set(member, cleaned);
 		else this.memberWriteScopes.delete(member);
 		if (same) return;

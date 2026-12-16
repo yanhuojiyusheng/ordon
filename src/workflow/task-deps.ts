@@ -7,6 +7,8 @@
  * can safely import types and helpers from here.
  */
 
+import { normalizeWriteScopeList, type WriteScopeEntry } from "./brief.ts";
+
 export const TASK_DEPENDENCY_CONDITIONS = ["delivered", "accepted", "merged"] as const;
 
 export type TaskDependencyCondition = (typeof TASK_DEPENDENCY_CONDITIONS)[number];
@@ -31,7 +33,7 @@ export interface TaskDispatchSpec {
 	isolate?: boolean;
 	readOnly?: boolean;
 	files?: string[];
-	writeScope?: string[];
+	writeScope?: WriteScopeEntry[];
 	sender?: string;
 }
 
@@ -114,9 +116,7 @@ export function normalizeDispatchSpecLenient(raw: unknown): TaskDispatchSpec | u
 	const files = Array.isArray(obj.files)
 		? obj.files.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
 		: undefined;
-	const writeScope = Array.isArray(obj.writeScope)
-		? obj.writeScope.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-		: undefined;
+	const writeScope = Array.isArray(obj.writeScope) ? normalizeWriteScopeList(obj.writeScope) : undefined;
 	const sender = typeof obj.sender === "string" && obj.sender.trim() ? obj.sender.trim() : undefined;
 	if (!isolate && !readOnly && !files?.length && !writeScope?.length && !sender) return undefined;
 	return {

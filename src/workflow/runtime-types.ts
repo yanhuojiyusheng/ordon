@@ -96,7 +96,7 @@ export interface BatchFinishTaskResult {
 }
 
 export type UpdateTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; stateReloadFailed?: true; warnings?: string[]; message: string }
+	| { ok: true; taskId: string; target: string; codename: string; reactivated?: boolean; state?: TaskLifecycleState; stateReloadFailed?: true; warnings?: string[]; parallelNotes?: string[]; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type UpdatePlanResult =
@@ -172,6 +172,8 @@ export interface TalkResult {
 	reportPath: string;
 	/** /** Non-blocking reminders detected at dispatch time (e.g. file boundaries overlapping another in-flight write task). */
 	warnings?: string[];
+	/** Informational notes when parallel tasks touch the same file with disjoint declared `symbols` (no overlap warning). */
+	parallelNotes?: string[];
 }
 
 export type QueuedTask = PendingTask &
