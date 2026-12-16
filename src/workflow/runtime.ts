@@ -3455,6 +3455,11 @@ export class StewardRuntime {
 			if (brief?.acceptance) {
 				throw new Error("create_task cannot combine independent: true with acceptance (explorer tasks auto-close on deliver).");
 			}
+			if (brief?.contextMode === "continue") {
+				throw new Error(
+					'create_task cannot combine independent: true with contextMode: "continue" — independent acceptance runs clean-room and must reset the explorer session context.',
+				);
+			}
 			this.reload();
 			this.tasks.reloadAssignedTasks();
 			const targetMember = this.team.members[resolved];
@@ -3469,52 +3474,105 @@ export class StewardRuntime {
 			}
 			// Walk up to the root requirement task (using explicit parentTaskId or the dispatcher's single active/queued parent)
 			// so only the original unbiased requirement, acceptance criteria, and constraints are inherited — never worker deliverables or review verdicts.
+			// Each hop resolves live assigned tasks first and the full task history second, so a historical parent or a live child whose
+			// recorded root already closed is traced to the real root instead of being mislabeled as the root itself.
 			const assignerId = assigner ?? "boss";
 			const explicitParent = brief?.parentTaskId?.trim() || undefined;
-			let startParent = explicitParent ? this.assignedTasks.get(explicitParent) : undefined;
-			if (!startParent && !explicitParent) {
+			let historyById: Map<string, ReturnType<typeof readTaskHistoryAll>[number]> | undefined;
+			const lookupLineageNode = (id: string) => {
+				const live = this.assignedTasks.get(id);
+				if (live) {
+					const liveGoal = (live.brief?.goal?.trim() || extractTaskGoal(live.text).trim()).replace(/\s+/g, " ");
+					const rawBounds = live.brief?.boundaries;
+					const liveBounds = Array.isArray(rawBounds)
+						? rawBounds.map((b) => String(b).trim()).filter(Boolean).join(" | ")
+						: typeof rawBounds === "string"
+							? rawBounds.trim()
+							: "";
+					return {
+						taskId: live.taskId,
+						title: live.title,
+						goal: liveGoal,
+						verify: live.brief?.verify?.trim() ?? "",
+						boundaries: liveBounds,
+						parentTaskId: live.parentTaskId,
+						rootTaskId: live.rootTaskId,
+					};
+				}
+				historyById ??= new Map(readTaskHistoryAll(this.paths).map((h) => [h.taskId, h]));
+				const hist = historyById.get(id);
+				if (!hist) return undefined;
+				return {
+					taskId: hist.taskId,
+					title: hist.title,
+					goal: (extractTaskGoal(hist.text).trim() || (hist.title ?? "").trim()).replace(/\s+/g, " "),
+					// Closed history records do not persist brief.verify / brief.boundaries; leave them empty so the header states the gap explicitly.
+					verify: "",
+					boundaries: "",
+					parentTaskId: hist.parentTaskId,
+					rootTaskId: hist.rootTaskId,
+				};
+			};
+			let startParentId = explicitParent;
+			if (!startParentId && !explicitParent) {
 				const ownCandidates = [...this.assignedTasks.values()].filter(
 					(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
 				);
 				const activeCandidates = ownCandidates.filter((rec) => rec.state === "active");
 				const pool = activeCandidates.length > 0 ? activeCandidates : ownCandidates;
-				if (pool.length === 1) startParent = pool[0];
+				const only = pool[0];
+				if (pool.length === 1 && only) startParentId = only.taskId;
 			}
-			let rootRec = startParent;
+			let rootNode = startParentId ? lookupLineageNode(startParentId) : undefined;
+			let unresolvedRootId: string | undefined = startParentId && !rootNode ? startParentId : undefined;
 			const seenIds = new Set<string>();
-			while (rootRec && !seenIds.has(rootRec.taskId)) {
-				seenIds.add(rootRec.taskId);
-				const nextId =
-					rootRec.rootTaskId && rootRec.rootTaskId !== rootRec.taskId
-						? rootRec.rootTaskId
-						: rootRec.parentTaskId;
+			while (rootNode && !seenIds.has(rootNode.taskId)) {
+				seenIds.add(rootNode.taskId);
+				const nextRootId =
+					rootNode.rootTaskId && rootNode.rootTaskId !== rootNode.taskId ? rootNode.rootTaskId : undefined;
+				const nextId = nextRootId ?? rootNode.parentTaskId;
 				if (!nextId) break;
-				const nextRec = this.assignedTasks.get(nextId);
-				if (!nextRec) break;
-				rootRec = nextRec;
+				const nextNode = lookupLineageNode(nextId);
+				if (!nextNode || seenIds.has(nextId)) {
+					// Never impersonate an intermediate/live child as the root; record the unresolved id so the header states the gap.
+					unresolvedRootId = nextId;
+					rootNode = undefined;
+					break;
+				}
+				rootNode = nextNode;
 			}
-			const rootLabel = rootRec ? rootRec.title || rootRec.taskId : undefined;
+			const rootLabel = rootNode ? rootNode.title || rootNode.taskId : unresolvedRootId;
 			if (!hasVisibleText(effectiveText)) {
 				effectiveText = rootLabel
 					? `Independent fresh-eyes acceptance of ${rootLabel}`
 					: "Independent fresh-eyes acceptance";
 			}
 			const headerLines: string[] = ["[Independent acceptance mode — clean-room verification]"];
-			if (rootRec) {
-				const rootGoal = (rootRec.brief?.goal?.trim() || extractTaskGoal(rootRec.text).trim()).replace(/\s+/g, " ");
-				if (rootGoal) headerLines.push(`Original requirement (root ${rootRec.taskId}): ${clipText(rootGoal, 1_200)}`);
-				const rootVerify = rootRec.brief?.verify?.trim();
-				if (rootVerify) headerLines.push(`Acceptance criteria: ${clipText(rootVerify, 400)}`);
-				const rawBounds = rootRec.brief?.boundaries;
-				const rootBounds = Array.isArray(rawBounds)
-					? rawBounds.map((b) => String(b).trim()).filter(Boolean).join(" | ")
-					: typeof rawBounds === "string"
-						? rawBounds.trim()
-						: "";
-				if (rootBounds) headerLines.push(`Constraints: ${clipText(rootBounds, 400)}`);
+			if (rootNode) {
+				headerLines.push(
+					rootNode.goal
+						? `Original requirement (root ${rootNode.taskId}): ${clipText(rootNode.goal, 1_200)}`
+						: `Original requirement (root ${rootNode.taskId}): (not recorded)`,
+				);
+				headerLines.push(
+					`Acceptance criteria: ${rootNode.verify ? clipText(rootNode.verify, 400) : "(not recorded on the root task)"}`,
+				);
+				headerLines.push(`Constraints: ${rootNode.boundaries ? clipText(rootNode.boundaries, 400) : "(not recorded on the root task)"}`);
+			} else if (unresolvedRootId) {
+				headerLines.push(
+					`Original requirement (root ${unresolvedRootId}): (unavailable — root task not found in the open ledger or task history)`,
+				);
+				headerLines.push("Acceptance criteria: (not recorded on the root task)");
+				headerLines.push("Constraints: (not recorded on the root task)");
+			} else {
+				headerLines.push("Original requirement: (not recorded — no root requirement task could be resolved)");
+				headerLines.push("Acceptance criteria: (not recorded on the root task)");
+				headerLines.push("Constraints: (not recorded on the root task)");
 			}
 			headerLines.push(
-				"Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
+				rootNode
+					? "Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited."
+					: "Verify live code and behavior fresh from scratch and report any missing root requirement, acceptance criteria, or constraints above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
 			);
 			const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
 			effectiveBrief = {
@@ -3801,6 +3859,18 @@ export class StewardRuntime {
 		actorGeneration?: number,
 		options?: { automated?: boolean; contextMode?: import("../rack/rack-protocol.js").ContextMode },
 	): Promise<ReworkTaskResult> {
+		if (options?.contextMode === "continue") {
+			const cleanTaskId = taskId.trim();
+			this.reload();
+			this.tasks.reloadAssignedTasks();
+			if (this.assignedTasks.get(cleanTaskId)?.independent === true) {
+				return Promise.resolve({
+					ok: false,
+					status: "blocked",
+					message: `Cannot apply contextMode="continue" to independent task ${cleanTaskId}: independent acceptance runs clean-room and must reset the explorer session context.`,
+				});
+			}
+		}
 		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration, options);
 	}
 

@@ -1459,8 +1459,14 @@ export async function executeTaskBodyForHost(
 		memberDepartment = member.department;
 		memberModel = resolveMemberModelConfig(member, host.config, host.defaultModel, host.team).model;
 		const requestedContextMode = pending.contextMode;
+		const independentTask = host.assignedTasks.get(taskId)?.independent === true;
 		if (!prior) {
 			if (memberRole === "explorer") {
+				// Clean-room independent acceptance must never inherit the explorer's previous conclusions: a legacy/bypassed
+				// contextMode:"continue" or a rework without an explicit reset mode still forces a clean reset.
+				const cleanRoomReset =
+					independentTask &&
+					(requestedContextMode === "continue" || (pending.reworkPrompt !== undefined && requestedContextMode === undefined));
 				if (requestedContextMode === "fresh") {
 					await host.pool
 						.resetMemberContext?.(target, "fresh", {
@@ -1470,8 +1476,9 @@ export async function executeTaskBodyForHost(
 						})
 						.catch(() => undefined);
 				} else if (
-					requestedContextMode !== "continue" &&
-					(pending.reworkPrompt === undefined || requestedContextMode === "distilled")
+					(requestedContextMode !== "continue" &&
+						(pending.reworkPrompt === undefined || requestedContextMode === "distilled")) ||
+					cleanRoomReset
 				) {
 					await host.pool
 						.resetExplorerContext?.(target, { ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })

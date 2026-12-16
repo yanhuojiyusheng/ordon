@@ -11,7 +11,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { appendTaskHistory, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
-import { initGitRepo, rtOf } from "./_task-model-fixture.ts";
+import { initGitRepo, deferred, rtOf } from "./_task-model-fixture.ts";
 
 describe("explorer clean-room context: omits both [BOARD] and [FACTS]", () => {
 	it("strips [BOARD] and [FACTS] for explorer while keeping them for worker and reviewer", () => {
@@ -138,6 +138,9 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			await expect(
 				rt.createTask("qing", "Validate", undefined, undefined, { independent: true, acceptance: { review: "required" } }),
 			).rejects.toThrow(/cannot combine independent: true with acceptance/i);
+			await expect(
+				rt.createTask("qing", "Validate", undefined, undefined, { independent: true, contextMode: "continue" }),
+			).rejects.toThrow(/independent: true with contextMode: "continue"/i);
 
 			// Valid independent dispatch with empty goal -> auto-derives goal & inherits clean root requirement/verify/boundaries
 			const created = await rt.createTask("qing", "", undefined, undefined, {
@@ -167,6 +170,132 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			expect(closedHist?.targetRole).toBe("explorer");
 			expect(closedHist?.independent).toBe(true);
 		} finally {
+			await rt.stopAndWait();
+		}
+	});
+
+	it("traces historical parents and archived roots through task history without impersonating children", async () => {
+		const dir = initGitRepo("steward-independent-lineage-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "qing", codename: "Qing", role: "explorer", department: "" },
+			{ name: "bai", codename: "Bai", role: "worker", department: "" },
+		]);
+		saveTeam(paths, team);
+
+		const now = Date.now();
+		appendTaskHistory(paths, {
+			version: 1,
+			taskId: "t-hist-root",
+			assigner: "boss",
+			assignerLabel: "boss",
+			target: "boss",
+			targetLabel: "boss",
+			department: "",
+			title: "Session recovery",
+			rootTaskId: "t-hist-root",
+			text: "Build reliable session recovery across restarts",
+			outcome: "done",
+			createdAt: now - 5000,
+			finishedAt: now - 1000,
+			durationMs: 4000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+
+		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const baiGate = deferred<{
+			status: "done";
+			text: string;
+			usage: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+			cost: number;
+		}>();
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async (name) => {
+			if (name === "bai") return await baiGate.promise;
+			return {
+				status: "done",
+				text: "Accepted: verified live behavior.",
+				usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, total: 20 },
+				cost: 0.001,
+			};
+		};
+		const textOfTask = async (taskId: string): Promise<string> => {
+			const rec = readTaskLedger(paths).get(taskId);
+			if (rec?.text) return rec.text;
+			for (let i = 0; i < 30; i += 1) {
+				const hist = readTaskHistory(paths).find((h) => h.taskId === taskId);
+				if (hist?.text) return hist.text;
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			return "";
+		};
+		try {
+			// Live child attached under an archived root: its rootTaskId points at t-hist-root in task history.
+			const child = await rt.createTask("bai", "Child: fix bug X in src/a.ts", undefined, undefined, {
+				parentTaskId: "t-hist-root",
+				readOnly: true,
+			});
+
+			const viaChild = await rt.createTask("qing", "", undefined, undefined, {
+				independent: true,
+				parentTaskId: child.taskId,
+			});
+			const viaChildText = await textOfTask(viaChild.taskId);
+			expect(viaChildText).toContain("[Independent acceptance mode — clean-room verification]");
+			expect(viaChildText).toContain("Original requirement (root t-hist-root): Build reliable session recovery across restarts");
+			expect(viaChildText).toContain("Acceptance criteria: (not recorded on the root task)");
+			expect(viaChildText).toContain("Constraints: (not recorded on the root task)");
+			expect(viaChildText).not.toContain(`Original requirement (root ${child.taskId})`);
+			expect(viaChildText).not.toContain("Child: fix bug X in src/a.ts");
+
+			// Historical parent given explicitly resolves the same root requirement from history.
+			const viaHistoryParent = await rt.createTask("qing", "", undefined, undefined, {
+				independent: true,
+				parentTaskId: "t-hist-root",
+			});
+			const viaHistoryParentText = await textOfTask(viaHistoryParent.taskId);
+			expect(viaHistoryParentText).toContain("Original requirement (root t-hist-root): Build reliable session recovery across restarts");
+			expect(viaHistoryParentText).toContain("Acceptance criteria: (not recorded on the root task)");
+			expect(viaHistoryParentText).toContain("Constraints: (not recorded on the root task)");
+		} finally {
+			baiGate.resolve({ status: "done", text: "done", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 });
+			await rt.stopAndWait();
+		}
+	});
+
+	it("rejects independent: true combined with contextMode: continue on both create_task and rework_task", async () => {
+		const dir = initGitRepo("steward-independent-continue-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "qing", codename: "Qing", role: "explorer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		const gate = deferred<{
+			status: "done";
+			text: string;
+			usage: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+			cost: number;
+		}>();
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+		rt.pool.runTask = async () => await gate.promise;
+		try {
+			const created = await rt.createTask("qing", "", undefined, undefined, { independent: true });
+			const rework = await rt.reworkTask("boss", created.taskId, "Re-run clean-room acceptance", undefined, undefined, {
+				contextMode: "continue",
+			});
+			expect(rework.ok).toBe(false);
+			expect(rework.message).toMatch(/independent/i);
+		} finally {
+			gate.resolve({ status: "done", text: "done", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 });
 			await rt.stopAndWait();
 		}
 	});

@@ -194,7 +194,7 @@ const taskItemSchema = Type.Object({
 	),
 	independent: Type.Optional(
 		Type.Boolean({
-			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
+			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance/contextMode:\"continue\", and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
 		}),
 	),
 	contextMode: Type.Optional(
@@ -289,7 +289,7 @@ const parameters = Type.Object({
 	),
 	independent: Type.Optional(
 		Type.Boolean({
-			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
+			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance/contextMode:\"continue\", and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
 		}),
 	),
 	contextMode: Type.Optional(
