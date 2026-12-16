@@ -13,7 +13,7 @@ import {
 	type DismissedFinding,
 } from "../brief.js";
 import { parseReviewVerdict } from "../deliverable.js";
-import { buildSharedFact, recordFact } from "../facts.js";
+import { buildSharedFact, recordFact, removeFact } from "../facts.js";
 import { removeHandoverByTaskId } from "../handover.js";
 import {
 	profileStorageOf,
@@ -1387,29 +1387,38 @@ async function finishTaskLocked(
 		}
 	}
 
+	// Worktree-settled tasks must not advertise a pending-merge marker in FACTS: a merge already landed
+	// (`merge: true` in this call or an earlier `mergedAt`) writes the fact without its branch marker, while a
+	// worktree dropped unmerged keeps its fact removed instead of resurrecting it at closeout.
+	const factWorktreeMerged = finalRec.mergedAt !== undefined || mergeApplied;
+	const factWorktreeDropped = !factWorktreeMerged && finalRec.droppedUnmergedAt !== undefined;
 	if (!host.closing && outcome === "done" && finalReply.trim()) {
 		try {
-			const factReportTarget =
-				finalRec.reportedDone === true &&
-				finalRec.deliverablePath &&
-				finalRec.reportPath === finalRec.deliverablePath &&
-				existsSync(finalRec.deliverablePath)
-					? finalRec.deliverablePath
-					: fallbackCloseReportPath;
-			const relFactReport =
-				relative(host.paths.projectRoot, factReportTarget) || basename(factReportTarget);
-			recordFact(
-				host.paths,
-				buildSharedFact({
-					taskId: cleanId,
-					member: target,
-					codename,
-					taskText: finalRec.text ?? pendingJob?.text ?? "",
-					reply: finalReply,
-					reportFileName: relFactReport,
-					worktreeBranch: finalRec.worktreeBranch,
-				}),
-			);
+			if (factWorktreeDropped) {
+				removeFact(host.paths, cleanId);
+			} else {
+				const factReportTarget =
+					finalRec.reportedDone === true &&
+					finalRec.deliverablePath &&
+					finalRec.reportPath === finalRec.deliverablePath &&
+					existsSync(finalRec.deliverablePath)
+						? finalRec.deliverablePath
+						: fallbackCloseReportPath;
+				const relFactReport =
+					relative(host.paths.projectRoot, factReportTarget) || basename(factReportTarget);
+				recordFact(
+					host.paths,
+					buildSharedFact({
+						taskId: cleanId,
+						member: target,
+						codename,
+						taskText: finalRec.text ?? pendingJob?.text ?? "",
+						reply: finalReply,
+						reportFileName: relFactReport,
+						worktreeBranch: factWorktreeMerged ? undefined : finalRec.worktreeBranch,
+					}),
+				);
+			}
 		} catch {
 			// A failed shared-fact write does not block finish.
 		}

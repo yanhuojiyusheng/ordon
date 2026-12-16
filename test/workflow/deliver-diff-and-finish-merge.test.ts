@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
+import { formatFacts, readFacts, recordFact } from "../../src/workflow/facts.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { DELIVER_INLINE_DIFF_MAX_BYTES, formatDeliverWorktreeDiff } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
@@ -353,6 +354,77 @@ it("finish_task({ merge: true }): refuses an unreported shared-turn ticket befor
 	internals.concurrentTasks.delete(t.taskId);
 	const cancelled = await rt.finishTask("boss", t.taskId, { outcome: "cancelled" });
 	expect(cancelled.ok, cancelled.message).toBe(true);
+});
+
+it("finish_task: a merged worktree's fact has no pending-merge marker and a dropped worktree's fact stays removed", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-facts", bossPayloads);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	let fileSeq = 0;
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		fileSeq += 1;
+		writeFileSync(join(wtDir, `facts-${fileSeq}.ts`), `export const facts_${fileSeq} = true;\n`, "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const deliverTask = async (taskId: string, requestId: string) => {
+		const del = await rt.handleMemberRpc("w1", {
+			kind: "deliver",
+			requestId,
+			generation: 1,
+			taskId,
+			fields: { summary: `Done ${taskId}` },
+			body: `## Summary\n\nDone ${taskId}`,
+			expectedVersion: 1,
+		});
+		expect(del.ok, del.text).toBe(true);
+	};
+
+	// 1) finish_task(merge: true) writes the shared fact without the pending-merge branch marker.
+	const tMerge = await rt.createTask("w1", "Merge facts task", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const mergeBranch = rt.worktreeOf(tMerge.taskId)?.branch;
+	expect(mergeBranch, "the isolated task must start with a worktree").toBeTruthy();
+	await deliverTask(tMerge.taskId, "del-facts-merge");
+	const merged = await rt.finishTask("boss", tMerge.taskId, { outcome: "done", merge: true });
+	expect(merged.ok, merged.message).toBe(true);
+	const factsAfterMerge = readFacts(rt.paths);
+	const mergedFact = factsAfterMerge.find((fact) => fact.taskId === tMerge.taskId);
+	expect(mergedFact, "the merged task still writes its shared fact").toBeTruthy();
+	expect(mergedFact?.worktreeBranch, "a merged worktree must not keep the pending-merge branch marker").toBeUndefined();
+	expect(formatFacts(factsAfterMerge), "[FACTS] must not show a merged task as pending merge").not.toContain("(pending merge)");
+
+	// 2) A worktree dropped before closeout keeps its fact removed; closing the task must not restore it.
+	const tDrop = await rt.createTask("w1", "Drop facts task", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const dropBranch = rt.worktreeOf(tDrop.taskId)?.branch;
+	expect(dropBranch, "the isolated drop task must start with a worktree").toBeTruthy();
+	await deliverTask(tDrop.taskId, "del-facts-drop");
+	recordFact(rt.paths, {
+		taskId: tDrop.taskId,
+		member: "w1",
+		codename: "Aria",
+		goal: "drop facts goal",
+		summary: "drop facts summary",
+		report: `${tDrop.taskId}.md`,
+		worktreeBranch: dropBranch,
+		at: 1,
+	});
+	expect(readFacts(rt.paths).some((fact) => fact.taskId === tDrop.taskId), "the pre-drop fact must exist").toBe(true);
+	const dropped = await rt.settleWorktree(tDrop.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	expect(!readFacts(rt.paths).some((fact) => fact.taskId === tDrop.taskId), "drop removes the shared fact").toBe(true);
+	const closed = await rt.finishTask("boss", tDrop.taskId, { outcome: "done", summary: "closed after drop" });
+	expect(closed.ok, closed.message).toBe(true);
+	const factsAfterDropClose = readFacts(rt.paths);
+	expect(!factsAfterDropClose.some((fact) => fact.taskId === tDrop.taskId), "closing a dropped-worktree task must not restore its fact").toBe(true);
+	expect(formatFacts(factsAfterDropClose), "[FACTS] must not show a dropped worktree").not.toContain(tDrop.taskId);
 });
 
 it("finish_task({ merge: true }): post-merge settlement failure reports the merge as already applied, never rolls Git back, and retry closes", async () => {
