@@ -12,6 +12,7 @@ import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { departmentBy, parentOf } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
 import { shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "../acceptance.js";
+import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { findOutOfScopePaths, formatWriteScopeEntry } from "../brief.js";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
@@ -303,7 +304,22 @@ export function deliverReportForHost(
 			try {
 				const store = readTaskVerification(host.paths, doneTaskId);
 				if (store.entries.length === 0) return undefined;
-				return store.entries.every((e) => e.ok);
+				// Only verification of the exact delivered worktree content counts: entries recorded before later edits are stale,
+				// and failures on an older fingerprint must not poison the verdict once the current content passed.
+				const deliveryRoot =
+					hasPreIsolatedWt && preIsolatedWt && existsSync(preIsolatedWt.path) ? preIsolatedWt.path : host.cwd;
+				const liveFingerprint = computeWorktreeContentFingerprint(deliveryRoot);
+				if (!liveFingerprint) return undefined;
+				// Latest run per (relCwd, normalizedCommand) among entries matching the delivered content fingerprint.
+				const latestByCommand = new Map<string, { ok: boolean; at: number }>();
+				for (const entry of store.entries) {
+					if (entry.fingerprint !== liveFingerprint) continue;
+					const key = `${entry.relCwd}\u0000${entry.normalizedCommand}`;
+					const prior = latestByCommand.get(key);
+					if (!prior || entry.at >= prior.at) latestByCommand.set(key, { ok: entry.ok, at: entry.at });
+				}
+				if (latestByCommand.size === 0) return undefined;
+				return [...latestByCommand.values()].every((e) => e.ok);
 			} catch {
 				return undefined;
 			}

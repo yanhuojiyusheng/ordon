@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
+import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { ZERO_USAGE } from "../../src/team/types.ts";
 import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
@@ -394,6 +395,13 @@ describe("member profile quality & efficiency runtime E2E", () => {
 			};
 		};
 
+		const liveFp = (taskId: string): string => {
+			const wt = rt.worktreeOf(taskId);
+			const fp = computeWorktreeContentFingerprint(wt && existsSync(wt.path) ? wt.path : dir);
+			if (!fp) throw new Error("expected live worktree fingerprint");
+			return fp;
+		};
+
 		// Task A: v1 cached check FAILED -> reworked -> v2 -> finished done -> firstCheckPassed MUST stay false.
 		runHeldTurn();
 		const tA = await rt.createTask("hai", "Task A", "boss", undefined, { isolate: true });
@@ -401,7 +409,7 @@ describe("member profile quality & efficiency runtime E2E", () => {
 			command: "pnpm typecheck",
 			normalizedCommand: "pnpm typecheck",
 			relCwd: ".",
-			fingerprint: "fp-a1",
+			fingerprint: liveFp(tA.taskId),
 			ok: false,
 			exitCode: 1,
 			durationMs: 1_000,
@@ -428,7 +436,7 @@ describe("member profile quality & efficiency runtime E2E", () => {
 			command: "pnpm typecheck",
 			normalizedCommand: "pnpm typecheck",
 			relCwd: ".",
-			fingerprint: "fp-a2",
+			fingerprint: liveFp(tA.taskId),
 			ok: true,
 			exitCode: 0,
 			durationMs: 1_000,
@@ -456,7 +464,7 @@ describe("member profile quality & efficiency runtime E2E", () => {
 			command: "pnpm typecheck",
 			normalizedCommand: "pnpm typecheck",
 			relCwd: ".",
-			fingerprint: "fp-b1",
+			fingerprint: liveFp(tB.taskId),
 			ok: true,
 			exitCode: 0,
 			durationMs: 1_000,
@@ -507,5 +515,81 @@ describe("member profile quality & efficiency runtime E2E", () => {
 		const haiText = contentText(haiDetail);
 		expect(haiText).toContain("first-pass: 67% (2/3)");
 		expect(haiText).toContain("first-check pass: 1/2");
+	});
+
+	it("ignores stale and superseded verification entries when deriving first-check pass", async () => {
+		const { dir, rt } = setupRuntime("profile-check-fingerprint");
+		hireMembers(rt.team, rt.paths, [{ name: "hai", codename: "Hai", role: "worker", department: "" }]);
+		saveTeam(rt.paths, rt.team);
+		let releaseTurn!: () => void;
+		const runHeldTurn = () => {
+			const hold = new Promise<void>((resolve) => {
+				releaseTurn = resolve;
+			});
+			rt.pool.runTask = async () => {
+				await hold;
+				return { status: "done", text: "done" };
+			};
+		};
+		const liveFp = (taskId: string): string => {
+			const wt = rt.worktreeOf(taskId);
+			const fp = computeWorktreeContentFingerprint(wt && existsSync(wt.path) ? wt.path : dir);
+			if (!fp) throw new Error("expected live worktree fingerprint");
+			return fp;
+		};
+		const recordVerify = (taskId: string, fingerprint: string, ok: boolean, at: number) => {
+			recordTaskVerification(rt.paths, taskId, {
+				command: "pnpm test",
+				normalizedCommand: "pnpm test",
+				relCwd: ".",
+				fingerprint,
+				ok,
+				exitCode: ok ? 0 : 1,
+				durationMs: 1_000,
+				source: "worker",
+				at,
+			});
+		};
+		const deliverAndFinish = async (taskId: string, reqId: string) => {
+			const del = await rt.handleMemberRpc("hai", {
+				kind: "deliver",
+				requestId: reqId,
+				generation: 1,
+				taskId,
+				fields: { summary: "v1" },
+				body: "## Summary\n\nv1",
+				expectedVersion: 1,
+			});
+			expect(del.ok, del.text).toBe(true);
+			releaseTurn();
+			await rt.settlePending(5_000);
+			await rt.finishTask("boss", taskId, { outcome: "done" });
+		};
+
+		// Task 1: passing entry recorded before content changed -> stale pass is not counted.
+		runHeldTurn();
+		const t1 = await rt.createTask("hai", "Stale pass", "boss", undefined, { isolate: true });
+		recordVerify(t1.taskId, "stale-fingerprint", true, Date.now() - 2_000);
+		await deliverAndFinish(t1.taskId, "del-fp-1");
+
+		// Task 2: old failure plus passing run on delivered content -> counts as pass.
+		runHeldTurn();
+		const t2 = await rt.createTask("hai", "Superseded failure", "boss", undefined, { isolate: true });
+		const fp2 = liveFp(t2.taskId);
+		recordVerify(t2.taskId, "old-failure-fingerprint", false, Date.now() - 2_000);
+		recordVerify(t2.taskId, fp2, true, Date.now() - 1_000);
+		await deliverAndFinish(t2.taskId, "del-fp-2");
+
+		// Task 3: failure on delivered content -> counts as fail.
+		runHeldTurn();
+		const t3 = await rt.createTask("hai", "Live failure", "boss", undefined, { isolate: true });
+		recordVerify(t3.taskId, liveFp(t3.taskId), false, Date.now());
+		await deliverAndFinish(t3.taskId, "del-fp-3");
+
+		const store = readMemberProfiles(rt.paths.memberProfiles);
+		const hai = store.profiles[profileKey("hai", 1)]!;
+		expect(hai.doneCount).toBe(3);
+		expect(hai.checkSampleCount).toBe(2);
+		expect(hai.firstCheckPassCount).toBe(1);
 	});
 });
