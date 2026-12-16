@@ -208,14 +208,15 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	if (hasPlanning) return "planning";
 
 	// 5. Dynamic/repeated status injection wakes
-	const repeatedChars = trigger.repeatedStatusChars ?? 0;
-	const inboundChars = trigger.inboundChars ?? 0;
-	const repeatedDominates = repeatedChars > 0 && inboundChars > 0 && repeatedChars / inboundChars >= 0.45;
+	// A frozen live status block is counted in repeatedStatusChars on every turn, so a raw
+	// repeated/inbound ratio is not a status-injection signal for ordinary wakes; using it would
+	// swallow user_comm, read_reports and wait_wake turns. Only an explicit alert receipt (or a
+	// passive re-anchored turn) counts as a status-injection wake.
+	const isStatusAlertWake = trigger.kind === "receipt" && trigger.from === "tail_alert";
 	const onlyPassiveTools =
 		calls.length === 0 || calls.every((tc) => CONTEXT_ONLY_TOOLS.has(tc.name) || tc.name === "get_task");
 	if (
-		(trigger.kind === "receipt" && trigger.from === "tail_alert") ||
-		repeatedDominates ||
+		isStatusAlertWake ||
 		(rec.cache?.stewardReanchored === true && onlyPassiveTools && trigger.kind !== "user")
 	) {
 		return "status_injection";

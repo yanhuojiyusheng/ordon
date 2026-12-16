@@ -554,7 +554,7 @@ function createMemberContextExtension(
 			);
 			const frozen = isDistilling ? memberLive.replayFrozen(name, baseMessages) : null;
 			const messages = frozen ?? memberLive.apply(name, baseMessages, fresh);
-			trace.onContext(baseMessages, frozen ? false : memberLive.didReanchor(name));
+			trace.onContext(messages, frozen ? false : memberLive.didReanchor(name));
 			// reanchor is a one-shot signal: reset right after the first consumption, while lazyScope and the pure task-convergence metadata are kept so the next turn is not misjudged as dirty.
 			if (!isDistilling && rawFresh?.reanchor) {
 				memberContexts.set(name, {

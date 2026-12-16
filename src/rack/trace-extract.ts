@@ -405,6 +405,19 @@ function fnv1aHex(text: string): string {
 	return (hash >>> 0).toString(16);
 }
 
+/** Record one normalized status block in the in-memory session hash set; returns true when it was already seen (M13-safe: never persisted). */
+function seenStatusBlock(block: string, seenHashes?: Set<string>): boolean {
+	if (!seenHashes) return false;
+	const h = fnv1aHex(block);
+	if (seenHashes.has(h)) return true;
+	if (seenHashes.size >= 64) {
+		const oldest = seenHashes.values().next();
+		if (!oldest.done) seenHashes.delete(oldest.value);
+	}
+	seenHashes.add(h);
+	return false;
+}
+
 /**
  * Measure character counts of dynamic Steward status blocks in one text payload and detect repeats
  * against an in-memory session hash set (M13-safe: neither text nor hashes are ever persisted).
@@ -426,18 +439,7 @@ function measureStatusBlocksInText(
 		if (!joined) return;
 		const len = joined.length;
 		statusInjectChars += len;
-		if (seenHashes) {
-			const h = fnv1aHex(joined);
-			if (seenHashes.has(h)) {
-				repeatedStatusChars += len;
-			} else {
-				if (seenHashes.size >= 64) {
-					const oldest = seenHashes.values().next();
-					if (!oldest.done) seenHashes.delete(oldest.value);
-				}
-				seenHashes.add(h);
-			}
-		}
+		if (seenStatusBlock(joined, seenHashes)) repeatedStatusChars += len;
 	};
 
 	for (const line of lines) {
@@ -462,12 +464,14 @@ function measureStatusBlocksInText(
 }
 
 /**
- * Inspect fresh inbound messages delivered since the previous assistant turn (plus any re-anchored `steward-context`)
- * and compute M13-safe numeric sizes for total inbound text, dynamic status injections, and repeated status blocks.
+ * Inspect the applied request messages: fresh inbound messages delivered since the previous assistant turn,
+ * plus every live-injected `steward-context` block (counted at its frozen anchor too, because the block is
+ * still part of this request), and compute M13-safe numeric sizes for total inbound text, dynamic status
+ * injections, and repeated status blocks.
  */
 export function extractStatusInjectionStats(
 	messages: readonly unknown[],
-	reanchored: boolean,
+	_reanchored: boolean,
 	seenHashes?: Set<string>,
 ): { inboundChars: number; statusInjectChars: number; repeatedStatusChars: number } {
 	if (!Array.isArray(messages) || messages.length === 0) {
@@ -483,29 +487,18 @@ export function extractStatusInjectionStats(
 	let inboundChars = 0;
 	let statusInjectChars = 0;
 	let repeatedStatusChars = 0;
-	for (let i = start; i < messages.length; i += 1) {
+	for (let i = 0; i < messages.length; i += 1) {
 		const rec = asRecord(messages[i]);
 		if (!rec) continue;
-		if (rec.role === "system" || rec.role === "toolResult" || rec.role === "tool") continue;
 		if (rec.customType === "steward-context") {
-			if (!reanchored) continue;
 			const trimmed = textStringOfContent(rec.content).trim();
 			if (!trimmed) continue;
 			statusInjectChars += trimmed.length;
-			if (seenHashes) {
-				const h = fnv1aHex(trimmed);
-				if (seenHashes.has(h)) {
-					repeatedStatusChars += trimmed.length;
-				} else {
-					if (seenHashes.size >= 64) {
-						const oldest = seenHashes.values().next();
-						if (!oldest.done) seenHashes.delete(oldest.value);
-					}
-					seenHashes.add(h);
-				}
-			}
+			if (seenStatusBlock(trimmed, seenHashes)) repeatedStatusChars += trimmed.length;
 			continue;
 		}
+		if (i < start) continue;
+		if (rec.role === "system" || rec.role === "toolResult" || rec.role === "tool") continue;
 		if (rec.role === "user" || rec.role === "custom" || typeof rec.customType === "string") {
 			const text = textStringOfContent(rec.content);
 			if (!text) continue;

@@ -1956,7 +1956,7 @@ export default function (pi: ExtensionAPI) {
 		) as typeof event.messages;
 		const fresh = runtime.stewardState() ?? null;
 		const messages = live.apply(key, baseMessages, fresh);
-		bossTrace.onContext(baseMessages, live.didReanchor(key));
+		bossTrace.onContext(messages, live.didReanchor(key));
 		return { messages };
 	});
 
