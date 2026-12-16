@@ -852,7 +852,7 @@ check("Recall: a solo recall leaves the member direct to the boss when the origi
 		"workflow AGENTS.md must state that recalling a manager also hands over",
 	);
 	assert(/dept\.manager/.test(read("src/team/AGENTS.md")), "team AGENTS.md must state that the manager index is derived back from the member table");
-	assert(runtime.includes("const delivered = await this.deliverHandover(dept.name)"), "recall / reappointment must retry the handover");
+	assert(/const delivered = await (?:this|hooks)\.deliverHandover\(dept\.name\)/.test(runtime), "recall / reappointment must retry the handover");
 });
 
 // "Departments are standing headcount" is spread across README / tui AGENTS / boss prompts / hire parameter docs;
