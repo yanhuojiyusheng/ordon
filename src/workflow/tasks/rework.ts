@@ -7,7 +7,11 @@ import { authorize, isSuperiorOf, locate, verifyActorGeneration } from "../../te
 import { actingSuperiorOfDepartment } from "../../team/department.js";
 import type { Team } from "../../team/types.js";
 import type { WriteScopeEntry } from "../brief.js";
-import { profileStorageOf, recordReviewerFindingAdopted } from "../member-profile.js";
+import {
+	profileStorageOf,
+	recordManagerDepartmentOutcome,
+	recordReviewerFindingAdopted,
+} from "../member-profile.js";
 import type {
 	AssignedTaskRecord,
 	QueuedTask,
@@ -1126,6 +1130,21 @@ export async function reworkTaskForHost(
 			recordReviewerFindingAdopted(profileStorageOf(host.paths), adoptedReviewVerdict);
 		} catch {
 			// Best-effort profile update must not block rework.
+		}
+	}
+	if (from !== "boss" && !host.closing) {
+		const reworkMgr = host.team.members[from];
+		if (reworkMgr && reworkMgr.role === "manager" && reworkMgr.name !== target.name) {
+			try {
+				recordManagerDepartmentOutcome(profileStorageOf(host.paths), {
+					manager: reworkMgr.name,
+					generation: reworkMgr.generation ?? 1,
+					kind: "rework",
+					taskId,
+				});
+			} catch {
+				// Best-effort profile update must not block rework.
+			}
 		}
 	}
 

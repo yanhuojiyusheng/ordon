@@ -19,6 +19,7 @@ import {
 	type WriteScopeEntry,
 } from "../brief.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "../inject.js";
+import { profileStorageOf, recordManagerDepartmentOutcome } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import {
 	messageFrom,
@@ -933,6 +934,39 @@ export async function insertTaskForHost(
 		...(warnings.length ? { warnings } : {}),
 		...(parallelNotes.length ? { parallelNotes } : {}),
 	};
+
+	// Record objective department manager ops (subordinate dispatch + post-merge regression on merged dept tasks).
+	if (!host.closing) {
+		try {
+			if (fromId !== "boss" && fromId !== target) {
+				const dispatchMgr = host.team.members[fromId];
+				if (dispatchMgr && dispatchMgr.role === "manager") {
+					recordManagerDepartmentOutcome(profileStorageOf(host.paths), {
+						manager: dispatchMgr.name,
+						generation: dispatchMgr.generation ?? 1,
+						kind: "dispatch",
+						taskId,
+					});
+				}
+			}
+			if (opts.followUpOf) {
+				const srcHist = readTaskHistoryAll(host.paths).find((h) => h.taskId === opts.followUpOf);
+				if (srcHist?.mergedAt && srcHist.assigner && srcHist.assigner !== "boss") {
+					const srcMgr = host.team.members[srcHist.assigner];
+					if (srcMgr && srcMgr.role === "manager") {
+						recordManagerDepartmentOutcome(profileStorageOf(host.paths), {
+							manager: srcMgr.name,
+							generation: srcMgr.generation ?? 1,
+							kind: "post_merge_regression",
+							taskId,
+						});
+					}
+				}
+			}
+		} catch {
+			// Best-effort profile update must not block dispatch.
+		}
+	}
 
 	if (waitingDependency) {
 		host.emitViz({

@@ -47,6 +47,59 @@ export interface MemberReviewStats {
 	adoptedReviewIds?: string[];
 }
 
+export interface MemberExplorerStats {
+	/** Completed explorer tasks (independent acceptance passes / investigations). */
+	independentCount: number;
+	/** Concrete P0/P1 findings reported across explorer deliverables. */
+	confirmedFindingsCount: number;
+	/** First-discovered high-priority (P0/P1) findings on modules not previously flagged by sibling reviewers on the same root task. */
+	highPriorityFirstCount: number;
+	/** Findings on modules not flagged by sibling reviewers on the same root/parent task. */
+	uniqueFindingsCount: number;
+	/** Findings corroborated by sibling reviewers on the same root/parent task. */
+	crossConfirmedCount: number;
+	/** Findings reports carrying objective reproduction / verification evidence. */
+	reproVerifiedCount: number;
+	/** Total findings reports (denominator for reproduction verification rate). */
+	reproTotalCount: number;
+	/** Explorer findings converted into a `followUpOf` fix task that settled `done` (deduped by followUpTaskId). */
+	adoptedCount: number;
+	adoptedFollowUpIds?: string[];
+	/** Completed post-task context reset / distillation runs. */
+	resetCount: number;
+	/** Rolling window of per-reset distillation token costs (up to 30). */
+	resetTokenSamples?: number[];
+	/** Cumulative tokens consumed by context resets / distillation. */
+	resetTokensTotal?: number;
+}
+
+export interface MemberManagerStats {
+	/** Department subordinate tasks settled `done` internally by this manager without escalating to Boss. */
+	deptResolvedCount: number;
+	/** Escalations/blockers from this manager's department routed past the manager to Boss. */
+	escalatedToBossCount: number;
+	/** Internal rework rounds handled by this manager for department reports. */
+	deptInternalReworkCount: number;
+	/** Rolling window (up to 30) of subordinate task completion durations (ms) in this department. */
+	deptDurationSamples?: number[];
+	/** Post-merge regressions: follow-up fix tasks opened against already-merged tasks from this department. */
+	postMergeRegressionCount: number;
+	/** Subordinate dispatches + internal acceptances + internal reworks absorbed instead of Boss. */
+	savedBossOpsCount: number;
+	/** Bounded list of dedup keys already credited to resolved/regression counts. */
+	trackedKeys?: string[];
+}
+
+export interface ExplorerFindingsInput {
+	independent?: boolean;
+	confirmed: number;
+	highPriorityFirst: number;
+	unique: number;
+	crossConfirmed: number;
+	reproVerified: boolean;
+	hasFindings: boolean;
+}
+
 export interface MemberRecentWork {
 	taskId: string;
 	title: string;
@@ -76,6 +129,10 @@ export interface MemberProfileRecord {
 	tokenSamples?: number[];
 	/** Objective review-specific metrics (populated for `reviewOf` tasks and `reviewer`-role completions). */
 	reviewStats?: MemberReviewStats;
+	/** Objective explorer-specific metrics (independent acceptance, unique/cross-confirmed findings, adoption, reset cost). */
+	explorerStats?: MemberExplorerStats;
+	/** Objective manager-specific department leadership metrics (internal resolution, escalations, dept duration, regressions, Boss ops saved). */
+	managerStats?: MemberManagerStats;
 	modules: Record<string, MemberModuleStat>;
 	recentTasks: MemberRecentWork[];
 	updatedAt: number;
@@ -109,6 +166,8 @@ export interface ProfileCompletionInput {
 	isReview?: boolean;
 	/** Parsed review verdict when `isReview` is true. */
 	reviewVerdict?: ReviewVerdictStatus;
+	/** Objective explorer findings summary extracted from the explorer deliverable. */
+	explorerFindings?: ExplorerFindingsInput;
 }
 
 export interface MemberProfileStoragePaths {
@@ -263,6 +322,93 @@ function sanitizeReviewStats(raw: unknown): MemberReviewStats | undefined {
 	};
 }
 
+function sanitizeExplorerStats(raw: unknown): MemberExplorerStats | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const pickInt = (key: string): number =>
+		typeof obj[key] === "number" && Number.isFinite(obj[key] as number) && (obj[key] as number) >= 0
+			? Math.floor(obj[key] as number)
+			: 0;
+	const independentCount = pickInt("independentCount");
+	const confirmedFindingsCount = pickInt("confirmedFindingsCount");
+	const highPriorityFirstCount = Math.min(confirmedFindingsCount || Number.MAX_SAFE_INTEGER, pickInt("highPriorityFirstCount"));
+	const uniqueFindingsCount = pickInt("uniqueFindingsCount");
+	const crossConfirmedCount = pickInt("crossConfirmedCount");
+	const reproTotalCount = pickInt("reproTotalCount");
+	const reproVerifiedCount = Math.min(reproTotalCount || Number.MAX_SAFE_INTEGER, pickInt("reproVerifiedCount"));
+	const adoptedCount = pickInt("adoptedCount");
+	const adoptedFollowUpIds = Array.isArray(obj.adoptedFollowUpIds)
+		? obj.adoptedFollowUpIds
+				.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+				.map((id) => id.trim())
+				.slice(-MAX_ADOPTED_REVIEW_IDS)
+		: undefined;
+	const resetCount = pickInt("resetCount");
+	const resetTokenSamples = sanitizeNumberSamples(obj.resetTokenSamples, MAX_METRIC_SAMPLES, false);
+	const resetTokensTotal = pickInt("resetTokensTotal");
+	if (
+		independentCount === 0 &&
+		confirmedFindingsCount === 0 &&
+		adoptedCount === 0 &&
+		resetCount === 0
+	) {
+		return undefined;
+	}
+	return {
+		independentCount,
+		confirmedFindingsCount,
+		highPriorityFirstCount,
+		uniqueFindingsCount,
+		crossConfirmedCount,
+		reproVerifiedCount,
+		reproTotalCount,
+		adoptedCount,
+		...(adoptedFollowUpIds?.length ? { adoptedFollowUpIds } : {}),
+		resetCount,
+		...(resetTokenSamples ? { resetTokenSamples } : {}),
+		...(resetTokensTotal > 0 ? { resetTokensTotal } : {}),
+	};
+}
+
+function sanitizeManagerStats(raw: unknown): MemberManagerStats | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const pickInt = (key: string): number =>
+		typeof obj[key] === "number" && Number.isFinite(obj[key] as number) && (obj[key] as number) >= 0
+			? Math.floor(obj[key] as number)
+			: 0;
+	const deptResolvedCount = pickInt("deptResolvedCount");
+	const escalatedToBossCount = pickInt("escalatedToBossCount");
+	const deptInternalReworkCount = pickInt("deptInternalReworkCount");
+	const deptDurationSamples = sanitizeNumberSamples(obj.deptDurationSamples, MAX_METRIC_SAMPLES, false);
+	const postMergeRegressionCount = pickInt("postMergeRegressionCount");
+	const savedBossOpsCount = pickInt("savedBossOpsCount");
+	const trackedKeys = Array.isArray(obj.trackedKeys)
+		? obj.trackedKeys
+				.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+				.map((id) => id.trim())
+				.slice(-MAX_ADOPTED_REVIEW_IDS)
+		: undefined;
+	if (
+		deptResolvedCount === 0 &&
+		escalatedToBossCount === 0 &&
+		deptInternalReworkCount === 0 &&
+		postMergeRegressionCount === 0 &&
+		savedBossOpsCount === 0
+	) {
+		return undefined;
+	}
+	return {
+		deptResolvedCount,
+		escalatedToBossCount,
+		deptInternalReworkCount,
+		...(deptDurationSamples ? { deptDurationSamples } : {}),
+		postMergeRegressionCount,
+		savedBossOpsCount,
+		...(trackedKeys?.length ? { trackedKeys } : {}),
+	};
+}
+
 function sanitizeRecentTasks(raw: unknown): MemberRecentWork[] {
 	if (!Array.isArray(raw)) return [];
 	const out: MemberRecentWork[] = [];
@@ -341,6 +487,8 @@ function sanitizeProfileRecord(raw: unknown): MemberProfileRecord | undefined {
 	const durationSamples = sanitizeNumberSamples(obj.durationSamples, MAX_METRIC_SAMPLES, false);
 	const tokenSamples = sanitizeNumberSamples(obj.tokenSamples, MAX_METRIC_SAMPLES, false);
 	const reviewStats = sanitizeReviewStats(obj.reviewStats);
+	const explorerStats = sanitizeExplorerStats(obj.explorerStats);
+	const managerStats = sanitizeManagerStats(obj.managerStats);
 	const updatedAt = typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
 		? Math.floor(obj.updatedAt)
 		: 0;
@@ -354,6 +502,8 @@ function sanitizeProfileRecord(raw: unknown): MemberProfileRecord | undefined {
 		...(durationSamples ? { durationSamples } : {}),
 		...(tokenSamples ? { tokenSamples } : {}),
 		...(reviewStats ? { reviewStats } : {}),
+		...(explorerStats ? { explorerStats } : {}),
+		...(managerStats ? { managerStats } : {}),
 		modules: sanitizeModuleMap(obj.modules),
 		recentTasks: sanitizeRecentTasks(obj.recentTasks),
 		updatedAt,
@@ -509,6 +659,33 @@ function applyCompletionToStore(store: MemberProfilesStore, input: ProfileComple
 		prevStats.reviewedCount += 1;
 		if (isFlaggedVerdict(cleanVerdict)) prevStats.flaggedCount += 1;
 		existing.reviewStats = prevStats;
+	}
+
+	if (input.role === "explorer" || input.explorerFindings) {
+		const prevExp = existing.explorerStats ?? {
+			independentCount: 0,
+			confirmedFindingsCount: 0,
+			highPriorityFirstCount: 0,
+			uniqueFindingsCount: 0,
+			crossConfirmedCount: 0,
+			reproVerifiedCount: 0,
+			reproTotalCount: 0,
+			adoptedCount: 0,
+			resetCount: 0,
+		};
+		const ef = input.explorerFindings;
+		prevExp.independentCount += ef?.independent === false ? 0 : 1;
+		if (ef) {
+			prevExp.confirmedFindingsCount += Math.max(0, Math.floor(ef.confirmed));
+			prevExp.highPriorityFirstCount += Math.max(0, Math.floor(ef.highPriorityFirst));
+			prevExp.uniqueFindingsCount += Math.max(0, Math.floor(ef.unique));
+			prevExp.crossConfirmedCount += Math.max(0, Math.floor(ef.crossConfirmed));
+			if (ef.hasFindings) {
+				prevExp.reproTotalCount += 1;
+				if (ef.reproVerified) prevExp.reproVerifiedCount += 1;
+			}
+		}
+		existing.explorerStats = prevExp;
 	}
 
 	const sourcePaths =
@@ -800,6 +977,261 @@ export function recordReviewerFindingAdopted(
 	});
 }
 
+const HIGH_PRIORITY_FINDING_LINE_RE =
+	/^\s*(?:[-*•]+|\d+[.)]|#{1,4})\s*(?:\*{0,2}\[?\s*)?(?:P0|P1|blocking|critical|high)\b/i;
+const REPRO_EVIDENCE_RE =
+	/\b(?:repro(?:duced|duction)?|vitest|pytest|jest|passed|failed|exit\s+code|assert(?:ion)?|command|ran\s+`|[A-Za-z0-9_./-]+\.[A-Za-z0-9]+:\d+)\b/i;
+
+/**
+ * Pure, deterministic extractor of objective explorer finding metrics from a deliverable body/fields
+ * plus optional sibling reviewer flagged modules on the same root/parent task.
+ */
+export function extractExplorerFindingsEvidence(input: {
+	independent?: boolean;
+	summary?: string;
+	risks?: string;
+	verification?: string;
+	body?: string;
+	modules?: readonly string[];
+	siblingFlaggedModules?: ReadonlySet<string>;
+}): ExplorerFindingsInput {
+	const scanText = (input.risks?.trim() ? [input.risks, input.summary] : [input.body, input.summary])
+		.filter(Boolean)
+		.join("\n");
+	const verdict = parseReviewVerdict(input.summary ?? input.body);
+	let highPriorityCount = 0;
+	for (const line of scanText.split(/\r?\n/)) {
+		if (HIGH_PRIORITY_FINDING_LINE_RE.test(line)) {
+			highPriorityCount += 1;
+			if (highPriorityCount >= 20) break;
+		}
+	}
+	const confirmed =
+		highPriorityCount > 0 ? highPriorityCount : isFlaggedVerdict(verdict) ? 1 : 0;
+	const hasFindings = confirmed > 0;
+	let unique = 0;
+	let crossConfirmed = 0;
+	if (confirmed > 0) {
+		const mods = [...new Set((input.modules ?? []).filter(Boolean))];
+		const sibling = input.siblingFlaggedModules;
+		if (sibling && sibling.size > 0 && mods.length > 0) {
+			const overlappingMods = mods.filter((m) => sibling.has(m)).length;
+			const uniqueMods = mods.length - overlappingMods;
+			if (overlappingMods === 0) {
+				unique = confirmed;
+			} else if (uniqueMods === 0) {
+				crossConfirmed = confirmed;
+			} else {
+				crossConfirmed = Math.max(1, Math.min(confirmed - 1, Math.round((confirmed * overlappingMods) / mods.length)));
+				unique = confirmed - crossConfirmed;
+			}
+		} else {
+			unique = confirmed;
+		}
+	}
+	const highPriorityFirst = highPriorityCount > 0 ? Math.min(unique, highPriorityCount) : 0;
+	const verifyText = [input.verification, input.risks, input.body].filter(Boolean).join("\n");
+	const reproVerified = hasFindings && REPRO_EVIDENCE_RE.test(verifyText);
+	return {
+		independent: input.independent !== false,
+		confirmed,
+		highPriorityFirst,
+		unique,
+		crossConfirmed,
+		reproVerified,
+		hasFindings,
+	};
+}
+
+/** Atomically record an explorer post-task context reset / distillation cost. */
+export function recordExplorerResetCost(
+	storage: MemberProfileStoragePaths,
+	input: { member: string; generation: number; tokens?: number; chars?: number; at?: number },
+): void {
+	const member = input.member.trim();
+	if (!member || member === "boss") return;
+	const generation = Number.isFinite(input.generation) && input.generation >= 1 ? Math.floor(input.generation) : 1;
+	const estimatedFromChars =
+		typeof input.chars === "number" && Number.isFinite(input.chars) && input.chars > 0
+			? Math.max(1, Math.round(input.chars / 4))
+			: 0;
+	const tokens =
+		typeof input.tokens === "number" && Number.isFinite(input.tokens) && input.tokens > 0
+			? Math.round(input.tokens)
+			: estimatedFromChars;
+	withPathLock({ locks: storage.lockDir }, MEMBER_PROFILES_LOCK_FILE, () => {
+		const store = readStoreForMutation(storage.profilesPath, storage.historyPaths, {
+			metricsPaths: storage.metricsPaths,
+		});
+		const key = profileKey(member, generation);
+		const existing = store.profiles[key] ?? {
+			name: member,
+			generation,
+			doneCount: 0,
+			firstPassCount: 0,
+			reworkCount: 0,
+			modules: {},
+			recentTasks: [],
+			updatedAt: 0,
+		};
+		const stats = existing.explorerStats ?? {
+			independentCount: 0,
+			confirmedFindingsCount: 0,
+			highPriorityFirstCount: 0,
+			uniqueFindingsCount: 0,
+			crossConfirmedCount: 0,
+			reproVerifiedCount: 0,
+			reproTotalCount: 0,
+			adoptedCount: 0,
+			resetCount: 0,
+		};
+		stats.resetCount += 1;
+		if (tokens > 0) {
+			stats.resetTokensTotal = (stats.resetTokensTotal ?? 0) + tokens;
+			const nextSamples = appendBoundedSample(stats.resetTokenSamples, tokens);
+			if (nextSamples) stats.resetTokenSamples = nextSamples;
+		}
+		existing.explorerStats = stats;
+		existing.updatedAt = Math.max(existing.updatedAt, input.at ?? Date.now());
+		store.profiles[key] = existing;
+		mkdirSync(dirname(storage.profilesPath), { recursive: true });
+		const body = `${JSON.stringify(store, null, 2)}\n`;
+		replaceFileAtomic(`${storage.profilesPath}.${process.pid}.tmp`, storage.profilesPath, (tmpPath) => {
+			writeFileSync(tmpPath, body, "utf8");
+		});
+	});
+}
+
+/** Atomically credit an explorer with an adopted finding when a `followUpOf` fix task settles `done` (idempotent per followUpTaskId). */
+export function recordExplorerFindingAdopted(
+	storage: MemberProfileStoragePaths,
+	input: { explorer: string; generation: number; followUpTaskId: string; at?: number },
+): void {
+	const explorer = input.explorer.trim();
+	const followUpTaskId = input.followUpTaskId.trim();
+	if (!explorer || explorer === "boss" || !followUpTaskId) return;
+	const generation = Number.isFinite(input.generation) && input.generation >= 1 ? Math.floor(input.generation) : 1;
+	withPathLock({ locks: storage.lockDir }, MEMBER_PROFILES_LOCK_FILE, () => {
+		const store = readStoreForMutation(storage.profilesPath, storage.historyPaths, {
+			metricsPaths: storage.metricsPaths,
+		});
+		const key = profileKey(explorer, generation);
+		const existing = store.profiles[key];
+		if (!existing) return;
+		const stats = existing.explorerStats ?? {
+			independentCount: Math.max(1, existing.doneCount),
+			confirmedFindingsCount: 1,
+			highPriorityFirstCount: 0,
+			uniqueFindingsCount: 1,
+			crossConfirmedCount: 0,
+			reproVerifiedCount: 0,
+			reproTotalCount: 0,
+			adoptedCount: 0,
+			resetCount: 0,
+		};
+		const seen = stats.adoptedFollowUpIds ?? [];
+		if (seen.includes(followUpTaskId)) return;
+		stats.adoptedCount += 1;
+		stats.confirmedFindingsCount = Math.max(stats.confirmedFindingsCount, stats.adoptedCount);
+		stats.adoptedFollowUpIds = [...seen, followUpTaskId].slice(-MAX_ADOPTED_REVIEW_IDS);
+		existing.explorerStats = stats;
+		existing.updatedAt = Math.max(existing.updatedAt, input.at ?? Date.now());
+		store.profiles[key] = existing;
+		mkdirSync(dirname(storage.profilesPath), { recursive: true });
+		const body = `${JSON.stringify(store, null, 2)}\n`;
+		replaceFileAtomic(`${storage.profilesPath}.${process.pid}.tmp`, storage.profilesPath, (tmpPath) => {
+			writeFileSync(tmpPath, body, "utf8");
+		});
+	});
+}
+
+export type ManagerDepartmentOutcomeKind =
+	| "dispatch"
+	| "resolved"
+	| "rework"
+	| "escalated_to_boss"
+	| "post_merge_regression";
+
+/** Atomically record an objective department leadership event onto a sitting manager's profile. */
+export function recordManagerDepartmentOutcome(
+	storage: MemberProfileStoragePaths,
+	input: {
+		manager: string;
+		generation: number;
+		kind: ManagerDepartmentOutcomeKind;
+		taskId?: string;
+		durationMs?: number;
+		at?: number;
+	},
+): void {
+	const manager = input.manager.trim();
+	if (!manager || manager === "boss") return;
+	const generation = Number.isFinite(input.generation) && input.generation >= 1 ? Math.floor(input.generation) : 1;
+	withPathLock({ locks: storage.lockDir }, MEMBER_PROFILES_LOCK_FILE, () => {
+		const store = readStoreForMutation(storage.profilesPath, storage.historyPaths, {
+			metricsPaths: storage.metricsPaths,
+		});
+		const key = profileKey(manager, generation);
+		const existing = store.profiles[key] ?? {
+			name: manager,
+			generation,
+			doneCount: 0,
+			firstPassCount: 0,
+			reworkCount: 0,
+			modules: {},
+			recentTasks: [],
+			updatedAt: 0,
+		};
+		const stats = existing.managerStats ?? {
+			deptResolvedCount: 0,
+			escalatedToBossCount: 0,
+			deptInternalReworkCount: 0,
+			postMergeRegressionCount: 0,
+			savedBossOpsCount: 0,
+		};
+		const dedupKey =
+			input.taskId && (input.kind === "resolved" || input.kind === "post_merge_regression")
+				? `${input.kind}:${input.taskId.trim()}`
+				: undefined;
+		const tracked = stats.trackedKeys ?? [];
+		if (dedupKey && tracked.includes(dedupKey)) return;
+
+		switch (input.kind) {
+			case "dispatch":
+				stats.savedBossOpsCount += 1;
+				break;
+			case "resolved": {
+				stats.deptResolvedCount += 1;
+				stats.savedBossOpsCount += 1;
+				const nextDur = appendBoundedSample(stats.deptDurationSamples, input.durationMs);
+				if (nextDur) stats.deptDurationSamples = nextDur;
+				break;
+			}
+			case "rework":
+				stats.deptInternalReworkCount += 1;
+				stats.savedBossOpsCount += 1;
+				break;
+			case "escalated_to_boss":
+				stats.escalatedToBossCount += 1;
+				break;
+			case "post_merge_regression":
+				stats.postMergeRegressionCount += 1;
+				break;
+		}
+		if (dedupKey) {
+			stats.trackedKeys = [...tracked, dedupKey].slice(-MAX_ADOPTED_REVIEW_IDS);
+		}
+		existing.managerStats = stats;
+		existing.updatedAt = Math.max(existing.updatedAt, input.at ?? Date.now());
+		store.profiles[key] = existing;
+		mkdirSync(dirname(storage.profilesPath), { recursive: true });
+		const body = `${JSON.stringify(store, null, 2)}\n`;
+		replaceFileAtomic(`${storage.profilesPath}.${process.pid}.tmp`, storage.profilesPath, (tmpPath) => {
+			writeFileSync(tmpPath, body, "utf8");
+		});
+	});
+}
+
 /**
  * Backfill duration/tokens onto a recently recorded completion when metrics settle right after `deliver` auto-close
  * (e.g. a `reviewOf` or explorer task that auto-closed on `deliver` before turn-end usage arrived).
@@ -1061,7 +1493,10 @@ export function formatMemberProfilesView(
 			}
 		}
 
-		if (!profile || profile.doneCount === 0) {
+		const hasRoleStats = Boolean(
+			profile && (profile.doneCount > 0 || profile.explorerStats || profile.managerStats),
+		);
+		if (!hasRoleStats || !profile) {
 			lines.push(lang === "zh" ? "  暂无已完成任务记录" : "  no completed tasks recorded yet");
 		} else {
 			const medianDuration = computeMedian(profile.durationSamples);
@@ -1069,6 +1504,8 @@ export function formatMemberProfilesView(
 			const medianTokens = computeMedian(profile.tokenSamples);
 			const tokenN = profile.tokenSamples?.length ?? 0;
 			const isReviewer = subject.role === "reviewer";
+			const isExplorer = subject.role === "explorer";
+			const isManager = subject.role === "manager";
 
 			if (isReviewer) {
 				const rs = profile.reviewStats;
@@ -1125,7 +1562,166 @@ export function formatMemberProfilesView(
 					}
 					lines.push(`  ${parts.join(" · ")}`);
 				}
+			} else if (isExplorer) {
+				const es = profile.explorerStats;
+				const runs = es?.independentCount ?? profile.doneCount;
+				const confirmed = es?.confirmedFindingsCount ?? 0;
+				const unique = es?.uniqueFindingsCount ?? 0;
+				const cross = es?.crossConfirmedCount ?? 0;
+				const firstHp = es?.highPriorityFirstCount ?? 0;
+				const adopted = es?.adoptedCount ?? 0;
+				const reproTotal = es?.reproTotalCount ?? 0;
+				const reproOk = es?.reproVerifiedCount ?? 0;
+				const resetCount = es?.resetCount ?? 0;
+				const resetMed = computeMedian(es?.resetTokenSamples);
+				const resetTotal = es?.resetTokensTotal ?? 0;
+				const overlapDenom = unique + cross;
+				const overlapStr =
+					overlapDenom >= MIN_PERCENT_SAMPLE
+						? ` (${Math.round((cross / overlapDenom) * 100)}% overlap)`
+						: "";
+				const adoptStr =
+					confirmed >= MIN_PERCENT_SAMPLE
+						? `${adopted}/${confirmed} (${Math.round((adopted / confirmed) * 100)}%)`
+						: confirmed > 0
+							? `${adopted}/${confirmed}`
+							: `${adopted}`;
+				const reproStr =
+					reproTotal >= MIN_PERCENT_SAMPLE
+						? `${reproOk}/${reproTotal} (${Math.round((reproOk / reproTotal) * 100)}%)`
+						: reproTotal > 0
+							? `${reproOk}/${reproTotal}`
+							: undefined;
+
+				if (detailed) {
+					lines.push(lang === "zh" ? "  独立探索与发现:" : "  independent exploration & findings:");
+					if (lang === "zh") {
+						lines.push(
+							`    独立验收: ${runs} · 确认发现: ${confirmed} · 首次高优: ${firstHp} · 独立发现: ${unique} · 交叉确认: ${cross}${overlapStr}`,
+						);
+						const subParts = [`修复采纳: ${adoptStr}`];
+						if (reproStr) subParts.push(`复现验证: ${reproStr}`);
+						lines.push(`    ${subParts.join(" · ")}`);
+					} else {
+						lines.push(
+							`    independent runs: ${runs} · confirmed findings: ${confirmed} · first P0/P1: ${firstHp} · unique: ${unique} · cross-confirmed: ${cross}${overlapStr}`,
+						);
+						const subParts = [`adopted: ${adoptStr}`];
+						if (reproStr) subParts.push(`repro verified: ${reproStr}`);
+						lines.push(`    ${subParts.join(" · ")}`);
+					}
+					const costParts: string[] = [];
+					if (medianDuration !== undefined) {
+						costParts.push(
+							lang === "zh"
+								? `中位耗时: ${formatProfileDuration(medianDuration)} (n=${durationN})`
+								: `median duration: ${formatProfileDuration(medianDuration)} (n=${durationN})`,
+						);
+					}
+					if (medianTokens !== undefined) {
+						costParts.push(
+							lang === "zh"
+								? `中位 Token: ${formatProfileTokens(medianTokens)} (n=${tokenN})`
+								: `median tokens: ${formatProfileTokens(medianTokens)} (n=${tokenN})`,
+						);
+					}
+					if (resetCount > 0) {
+						const resetDetail =
+							resetMed !== undefined
+								? `${formatProfileTokens(resetMed)} tok/reset (${formatProfileTokens(resetTotal)} total, ${resetCount}x)`
+								: `${resetCount}x`;
+						costParts.push(lang === "zh" ? `上下文重置成本: ${resetDetail}` : `reset cost: ${resetDetail}`);
+					}
+					if (costParts.length > 0) lines.push(`    ${costParts.join(" · ")}`);
+				} else {
+					const parts =
+						lang === "zh"
+							? [
+									`独立验收: ${runs}`,
+									`发现: ${confirmed} (独立 ${unique} / 交叉 ${cross})`,
+									`采纳: ${adoptStr}`,
+								]
+							: [
+									`independent: ${runs}`,
+									`findings: ${confirmed} (unique ${unique} / cross ${cross})`,
+									`adopted: ${adoptStr}`,
+								];
+					if (firstHp > 0) {
+						parts.push(lang === "zh" ? `首现高优: ${firstHp}` : `first P0/P1: ${firstHp}`);
+					}
+					if (reproStr) {
+						parts.push(lang === "zh" ? `复现: ${reproStr}` : `repro: ${reproStr}`);
+					}
+					if (resetCount > 0) {
+						parts.push(
+							lang === "zh"
+								? `重置: ${resetCount}次${resetMed ? ` (~${formatProfileTokens(resetMed)} tok)` : ""}`
+								: `resets: ${resetCount}${resetMed ? ` (~${formatProfileTokens(resetMed)} tok)` : ""}`,
+						);
+					}
+					lines.push(`  ${parts.join(" · ")}`);
+				}
 			} else {
+				if (isManager && profile.managerStats) {
+					const ms = profile.managerStats;
+					const totalHandled = ms.deptResolvedCount + ms.escalatedToBossCount;
+					const resolveStr =
+						totalHandled >= MIN_PERCENT_SAMPLE
+							? `${ms.deptResolvedCount}/${totalHandled} (${Math.round((ms.deptResolvedCount / totalHandled) * 100)}%)`
+							: totalHandled > 0
+								? `${ms.deptResolvedCount}/${totalHandled}`
+								: "0";
+					const deptMedDur = computeMedian(ms.deptDurationSamples);
+					const deptDurN = ms.deptDurationSamples?.length ?? 0;
+					if (detailed) {
+						lines.push(lang === "zh" ? "  部门管理成效:" : "  department leadership:");
+						if (lang === "zh") {
+							lines.push(
+								`    内部解决: ${resolveStr} · 上报 Boss: ${ms.escalatedToBossCount} · 内部返工: ${ms.deptInternalReworkCount} · 合入后回归: ${ms.postMergeRegressionCount}`,
+							);
+							const mgmtEff = [`节省上级调度: ${ms.savedBossOpsCount} 次`];
+							if (deptMedDur !== undefined) {
+								mgmtEff.push(`部门任务中位耗时: ${formatProfileDuration(deptMedDur)} (n=${deptDurN})`);
+							}
+							lines.push(`    ${mgmtEff.join(" · ")}`);
+						} else {
+							lines.push(
+								`    internal resolution: ${resolveStr} · escalated to boss: ${ms.escalatedToBossCount} · internal reworks: ${ms.deptInternalReworkCount} · post-merge regressions: ${ms.postMergeRegressionCount}`,
+							);
+							const mgmtEff = [`boss ops saved: ${ms.savedBossOpsCount}`];
+							if (deptMedDur !== undefined) {
+								mgmtEff.push(`dept median duration: ${formatProfileDuration(deptMedDur)} (n=${deptDurN})`);
+							}
+							lines.push(`    ${mgmtEff.join(" · ")}`);
+						}
+					} else {
+						const parts =
+							lang === "zh"
+								? [
+										`部门内解决: ${resolveStr}`,
+										`上报 Boss: ${ms.escalatedToBossCount}`,
+										`内返工: ${ms.deptInternalReworkCount}`,
+										`回归: ${ms.postMergeRegressionCount}`,
+										`省上级调度: ${ms.savedBossOpsCount}`,
+									]
+								: [
+										`dept resolved: ${resolveStr}`,
+										`escalated: ${ms.escalatedToBossCount}`,
+										`dept reworks: ${ms.deptInternalReworkCount}`,
+										`regressions: ${ms.postMergeRegressionCount}`,
+										`boss ops saved: ${ms.savedBossOpsCount}`,
+									];
+						if (deptMedDur !== undefined) {
+							parts.push(
+								lang === "zh"
+									? `部门中位耗时 ${formatProfileDuration(deptMedDur)}`
+									: `dept median ${formatProfileDuration(deptMedDur)}`,
+							);
+						}
+						lines.push(`  ${parts.join(" · ")}`);
+					}
+				}
+				if (profile.doneCount > 0) {
 				const checkTotal = profile.checkSampleCount ?? 0;
 				const checkPass = profile.firstCheckPassCount ?? 0;
 				const checkStr =
@@ -1232,6 +1828,7 @@ export function formatMemberProfilesView(
 								: `  efficiency: ${effParts.join(" · ")} (n=${sampleN})`,
 						);
 					}
+				}
 				}
 			}
 

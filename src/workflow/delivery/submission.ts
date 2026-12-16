@@ -33,12 +33,18 @@ import {
 	type ReviewVerdictStatus,
 } from "../deliverable.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
-import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.js";
+import {
+	extractExplorerFindingsEvidence,
+	extractModulesFromPaths,
+	profileStorageOf,
+	recordManagerDepartmentOutcome,
+	recordMemberTaskCompletion,
+} from "../member-profile.js";
 import { readTaskMetrics } from "../metrics.js";
 import { clipText, redactCommandSecrets, renderReport, summarizeReceipt } from "../report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "../runtime-delivery.js";
 import type { AssignedTaskRecord, DeliverEvent, ReportEvent, RuntimeHost } from "../runtime-types.js";
-import { appendTaskHistory } from "../task-history.js";
+import { appendTaskHistory, readTaskHistory } from "../task-history.js";
 import { updateTasks } from "../task-journal.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, type TaskPlanSnapshot } from "../task-plan.js";
 import { bumpTaskStateRevision } from "../task-store.js";
@@ -836,6 +842,49 @@ export function deliverReportForHost(
 						}
 						const fallbackDur = Math.max(0, now - (closedAutoSnapshot.startedAt ?? closedAutoSnapshot.createdAt));
 						const durationMs = metricDuration > 0 ? metricDuration : fallbackDur > 0 ? fallbackDur : undefined;
+						let explorerFindings: ReturnType<typeof extractExplorerFindingsEvidence> | undefined;
+						if (sender.role === "explorer") {
+							const siblingFlaggedModules = new Set<string>();
+							const scopeRoot = closedAutoSnapshot.rootTaskId ?? closedAutoSnapshot.parentTaskId;
+							try {
+								for (const live of host.assignedTasks.values()) {
+									if (live.taskId === doneTaskId || live.target === sender.name) continue;
+									if (scopeRoot && (live.rootTaskId ?? live.parentTaskId) !== scopeRoot) continue;
+									const v = live.reviewVerdict?.status;
+									if (v === "changes_required" || v === "gaps_found") {
+										for (const mod of extractModulesFromPaths(live.deliverableTouchedFiles ?? live.brief?.files)) {
+											siblingFlaggedModules.add(mod);
+										}
+									}
+								}
+								for (const hist of readTaskHistory(host.paths, 120)) {
+									if (hist.taskId === doneTaskId || hist.target === sender.name) continue;
+									if (scopeRoot && (hist.rootTaskId ?? hist.parentTaskId) !== scopeRoot) continue;
+									if (hist.targetRole !== "reviewer" && !hist.reviewOf) continue;
+									const v = parseReviewVerdict(hist.summary);
+									if (v === "changes_required" || v === "gaps_found") {
+										for (const mod of extractModulesFromPaths(hist.touchedFiles)) {
+											siblingFlaggedModules.add(mod);
+										}
+									}
+								}
+							} catch {
+								// Best-effort sibling reviewer lookup.
+							}
+							const expMods = extractModulesFromPaths([
+								...(closedAutoSnapshot.touchedFiles ?? []),
+								...(closedAutoSnapshot.briefFiles ?? []),
+							]);
+							explorerFindings = extractExplorerFindingsEvidence({
+								independent: closedAutoSnapshot.independent !== false,
+								summary: deliverable?.fields.summary,
+								risks: deliverable?.fields.risks,
+								verification: deliverable?.fields.verification,
+								body: deliverable?.body ?? event.text,
+								modules: expMods,
+								siblingFlaggedModules,
+							});
+						}
 						recordMemberTaskCompletion(profileStorageOf(host.paths), {
 							taskId: doneTaskId,
 							target: sender.name,
@@ -852,6 +901,7 @@ export function deliverReportForHost(
 							...(closedAutoSnapshot.firstCheckPassed !== undefined ? { firstCheckPassed: closedAutoSnapshot.firstCheckPassed } : {}),
 							...(closedAutoSnapshot.reviewOf || sender.role === "reviewer" ? { isReview: true } : {}),
 							...(closedAutoSnapshot.reviewVerdict ? { reviewVerdict: closedAutoSnapshot.reviewVerdict } : {}),
+							...(explorerFindings ? { explorerFindings } : {}),
 						});
 					} catch {
 						// Best-effort profile update.
@@ -1382,10 +1432,22 @@ export function deliverReportForHost(
 		// A barrier-buffered receipt only lives in memory: it counts as routed only once `announceToBoss` really handed it over (or flushed the batch).
 		if (routed) markReceiptDone();
 
-		if (criticalEscalate && dept) {
+		if (escalate && dept) {
 			const mgrName = upOf(host.team, sender);
 			const mgr = mgrName !== "boss" && !host.stoppingMembers.has(mgrName) ? host.team.members[mgrName] : undefined;
-			if (mgr && !host.pausedTarget(mgr.name)) {
+			if (mgr && mgr.role === "manager") {
+				try {
+					recordManagerDepartmentOutcome(profileStorageOf(host.paths), {
+						manager: mgr.name,
+						generation: mgr.generation ?? 1,
+						kind: "escalated_to_boss",
+						...(event.taskId ? { taskId: event.taskId } : {}),
+					});
+				} catch {
+					// Best-effort profile update.
+				}
+			}
+			if (criticalEscalate && mgr && !host.pausedTarget(mgr.name)) {
 				const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${redactCommandSecrets(event.reason!.trim())})\n${deliveredBody}`;
 				void host.pool.insert(mgr.name, ccText).catch(() => {});
 			}

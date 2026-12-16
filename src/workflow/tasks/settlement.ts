@@ -17,6 +17,8 @@ import { buildSharedFact, recordFact } from "../facts.js";
 import { removeHandoverByTaskId } from "../handover.js";
 import {
 	profileStorageOf,
+	recordExplorerFindingAdopted,
+	recordManagerDepartmentOutcome,
 	recordMemberTaskCompletion,
 	recordReviewerFindingAdopted,
 } from "../member-profile.js";
@@ -1314,6 +1316,42 @@ async function finishTaskLocked(
 						...(finalRec.firstCheckPassed !== undefined ? { firstCheckPassed: finalRec.firstCheckPassed } : {}),
 						...(isReview ? { isReview: true, reviewVerdict: parseReviewVerdict(summaryText ?? finalReply) } : {}),
 					});
+					// Manager department leadership attribution: subordinate task resolved internally by a sitting manager.
+					if (actor !== "boss" && actor !== target) {
+						const settlingMgr = host.team.members[actor];
+						if (settlingMgr && settlingMgr.role === "manager") {
+							recordManagerDepartmentOutcome(profileStorageOf(host.paths), {
+								manager: settlingMgr.name,
+								generation: settlingMgr.generation ?? 1,
+								kind: "resolved",
+								taskId: cleanId,
+								...(profMetrics.durationMs !== undefined ? { durationMs: profMetrics.durationMs } : {}),
+								at: finishedAt,
+							});
+						}
+					}
+					// Explorer finding adoption attribution: follow-up fix task linked to an explorer task settled `done`.
+					if (finalRec.followUpOf) {
+						const srcLive = host.assignedTasks.get(finalRec.followUpOf);
+						const srcHist = srcLive
+							? undefined
+							: readTaskHistoryAll(host.paths).find((h) => h.taskId === finalRec.followUpOf);
+						const srcTarget = srcLive?.target ?? srcHist?.target;
+						const srcRole =
+							(srcTarget ? host.team.members[srcTarget]?.role : undefined) ?? srcHist?.targetRole;
+						if (srcTarget && srcRole === "explorer") {
+							recordExplorerFindingAdopted(profileStorageOf(host.paths), {
+								explorer: srcTarget,
+								generation:
+									srcLive?.generation ??
+									srcHist?.targetGeneration ??
+									host.team.members[srcTarget]?.generation ??
+									1,
+								followUpTaskId: cleanId,
+								at: finishedAt,
+							});
+						}
+					}
 				} catch {
 					// Best-effort profile update must not block closeout.
 				}

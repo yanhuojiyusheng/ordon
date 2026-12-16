@@ -17,7 +17,10 @@ import { buildSharedFact, recordFact } from "../facts.js";
 import type { TaskLifecycleState } from "../inject.js";
 import {
 	enrichMemberTaskMetrics,
+	extractExplorerFindingsEvidence,
+	extractModulesFromPaths,
 	profileStorageOf,
+	recordExplorerResetCost,
 	recordMemberTaskCompletion,
 } from "../member-profile.js";
 import { appendTaskMetric, usageDelta } from "../metrics.js";
@@ -28,7 +31,7 @@ import {
 	type QueuedTask,
 	type RuntimeHost,
 } from "../runtime-types.js";
-import { appendTaskHistory } from "../task-history.js";
+import { appendTaskHistory, readTaskHistory } from "../task-history.js";
 import { clearTaskRun, type TaskStart } from "../task-journal.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch } from "../task-plan.js";
 import { bumpTaskStateRevision, toRunSnapshot } from "../task-store.js";
@@ -1023,6 +1026,48 @@ export function settleTaskOutcomeForHost(
 					const autoFallbackDur = Math.max(0, finishedAt - (res.record.startedAt ?? res.record.createdAt));
 					const autoMetrics = hooks.summarizeTaskProfileMetrics(taskId, target, autoFallbackDur);
 					const autoIsReview = Boolean(res.record.reviewOf) || autoRole === "reviewer";
+					let explorerFindings: ReturnType<typeof extractExplorerFindingsEvidence> | undefined;
+					if (autoRole === "explorer") {
+						const siblingFlaggedModules = new Set<string>();
+						const scopeRoot = res.record.rootTaskId ?? res.record.parentTaskId;
+						try {
+							for (const live of host.assignedTasks.values()) {
+								if (live.taskId === taskId || live.target === target) continue;
+								if (scopeRoot && (live.rootTaskId ?? live.parentTaskId) !== scopeRoot) continue;
+								const v = live.reviewVerdict?.status;
+								if (v === "changes_required" || v === "gaps_found") {
+									for (const mod of extractModulesFromPaths(live.deliverableTouchedFiles ?? live.brief?.files)) {
+										siblingFlaggedModules.add(mod);
+									}
+								}
+							}
+							for (const hist of readTaskHistory(host.paths, 120)) {
+								if (hist.taskId === taskId || hist.target === target) continue;
+								if (scopeRoot && (hist.rootTaskId ?? hist.parentTaskId) !== scopeRoot) continue;
+								if (hist.targetRole !== "reviewer" && !hist.reviewOf) continue;
+								const v = parseReviewVerdict(hist.summary);
+								if (v === "changes_required" || v === "gaps_found") {
+									for (const mod of extractModulesFromPaths(hist.touchedFiles)) {
+										siblingFlaggedModules.add(mod);
+									}
+								}
+							}
+						} catch {
+							// Best-effort sibling reviewer lookup.
+						}
+						const expMods = extractModulesFromPaths([
+							...(autoClosedTouched ?? []),
+							...(res.record.brief?.files ?? []),
+						]);
+						const expBody = res.record.lastReportText || res.text;
+						explorerFindings = extractExplorerFindingsEvidence({
+							independent: res.record.independent !== false,
+							body: expBody,
+							verification: res.record.deliverableVerifySummary,
+							modules: expMods,
+							siblingFlaggedModules,
+						});
+					}
 					recordMemberTaskCompletion(profileStorageOf(host.paths), {
 						taskId,
 						target,
@@ -1038,6 +1083,7 @@ export function settleTaskOutcomeForHost(
 						...(autoMetrics.tokens !== undefined ? { tokens: autoMetrics.tokens } : {}),
 						...(res.record.firstCheckPassed !== undefined ? { firstCheckPassed: res.record.firstCheckPassed } : {}),
 						...(autoIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(res.text || res.record.lastReportText || "") } : {}),
+						...(explorerFindings ? { explorerFindings } : {}),
 					});
 				} catch {
 					// Best-effort profile update.
@@ -1608,7 +1654,22 @@ export async function executeTaskBodyForHost(
 				.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
 				.catch(() => ({ released: false as const }));
 			if (!tempRelease.released && memberRole === "explorer") {
-				await host.pool.resetExplorerContext?.(target).catch(() => undefined);
+				const usageBeforeReset = host.usageOf(target);
+				const resetRes = await host.pool.resetExplorerContext?.(target).catch(() => undefined);
+				if (resetRes && resetRes.ok && !resetRes.skipped) {
+					const usageAfterReset = host.usageOf(target);
+					const resetTokens = Math.max(0, usageAfterReset.usage.total - usageBeforeReset.usage.total);
+					try {
+						recordExplorerResetCost(profileStorageOf(host.paths), {
+							member: target,
+							generation: pending.generation,
+							...(resetTokens > 0 ? { tokens: resetTokens } : {}),
+							...(typeof resetRes.chars === "number" && resetRes.chars > 0 ? { chars: resetRes.chars } : {}),
+						});
+					} catch {
+						// Best-effort profile update.
+					}
+				}
 			}
 		}
 	} else if (
