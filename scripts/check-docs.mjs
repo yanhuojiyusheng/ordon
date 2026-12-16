@@ -65,12 +65,23 @@ const trackedFiles = (repoRoot = root) => {
 	}
 	return listed.split("\0").filter(Boolean);
 };
+const listTsFiles = (relDir) => {
+	const abs = join(root, relDir);
+	if (!existsSync(abs)) return [];
+	return readdirSync(abs, { withFileTypes: true })
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
+		.map((entry) => `${relDir}/${entry.name}`)
+		.sort();
+};
 const readRuntimeBundle = () => [
 	"src/workflow/runtime.ts",
 	"src/workflow/runtime-types.ts",
 	"src/workflow/runtime-roster.ts",
 	"src/workflow/runtime-delivery.ts",
 	"src/workflow/runtime-tasks.ts",
+	...listTsFiles("src/workflow/tasks"),
+	...listTsFiles("src/workflow/delivery"),
+	...listTsFiles("src/workflow/roster"),
 ].map(read).join("\n");
 // Single track: the legacy runner (`scripts/unit.mjs` + `scripts/unit/`) retired in Phase 4, and every case lives in `test/**/*.test.ts`.
 const listTestFiles = (dir, prefix = "test") =>
@@ -229,7 +240,7 @@ check("H1: DESIGN describes worktree node_modules as a shared symlink plus a wri
 // The samples in README are quotes of live runtime strings: once the runtime text is English, stale Chinese
 // samples teach the reader a sentence the code no longer emits (the audit found four of them).
 check("Sample text: README quotes the live runtime strings instead of stale Chinese ones", () => {
-	const runtimeTasks = read("src/workflow/runtime-tasks.ts");
+	const runtimeTasks = [read("src/workflow/runtime-tasks.ts"), ...listTsFiles("src/workflow/tasks").map(read)].join("\n");
 	assert(
 		/New task \$\{taskId\}/.test(runtimeTasks) &&
 			readme.includes("New task <taskId> (details in the latest [TASKS] state block below)"),
@@ -478,7 +489,7 @@ check("Product rules: README and DESIGN state the team build, plan confirmation,
 	const hostSrc = read("src/rack/host.ts");
 	assert(/await this\.send\(this\.spawnFrame\(member, "cwd", want\), [^)]*\)/.test(hostSrc), "host must wait for the rack to acknowledge the cwd frame");
 	assert(/setMemberDir\(member: string, dir: string \| undefined, worktreeLock\?: string\): Promise<void>/.test(hostSrc), "setMemberDir must return a promise and hand the checkout lock to the rack");
-	assert(/await this\.(?:host\.)?pool\.setMemberDir\(target, isolation\.record\.path, isolation\.lockFile\)/.test(runtimeSrc), "isolated dispatch must wait for the directory switch and carry the checkout lock");
+	assert(/await (?:this\.)?(?:host\.)?pool\.setMemberDir\(target, isolation\.record\.path, isolation\.lockFile\)/.test(runtimeSrc), "isolated dispatch must wait for the directory switch and carry the checkout lock");
 	assert(hostSrc.includes("worktreeLock") && read("src/rack/rack.ts").includes("cmd.worktreeLock"), "the rack must hold the checkout lock itself so a foreground exit cannot release it");
 	assert(design.includes("allowDirty"), "DESIGN must explain that parallel dispatch allows existing changes in the main directory");
 });

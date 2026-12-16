@@ -37,7 +37,7 @@ function mentionsIdentifier(text: string, id: string): boolean {
 }
 
 /** Plan activated by one rework: either merge the body into an already existing unstarted pending, or create a new resumable rework pending. */
-type ReworkPlan = {
+export type ReworkPlan = {
 	pending: QueuedTask;
 	/** The body to hand to the member (`merge` uses the merged body of the old pending; a merged live turn uses the accumulated body). */
 	prompt: string;
@@ -575,7 +575,7 @@ function persistAcceptedReworkText(
 	};
 }
 
-function startRework(
+export function startReworkForHost(
 	hooks: Pick<ReworkHooks, "queueTask">,
 	taskId: string,
 	plan: ReworkPlan | undefined,
@@ -591,7 +591,7 @@ function startRework(
 	return undefined;
 }
 
-function releaseAbandonedPending(
+export function releaseAbandonedPendingForHost(
 	host: RuntimeHost,
 	hooks: Pick<ReworkHooks, "mutateAssignedTasks">,
 	taskId: string,
@@ -648,7 +648,7 @@ function dropDelivery(
 ): void {
 	misses.reasons.push(reason);
 	misses.ids.add(item.id);
-	releaseAbandonedPending(host, hooks, item.id, item.plan);
+	releaseAbandonedPendingForHost(host, hooks, item.id, item.plan);
 }
 
 function mayDeliver(
@@ -1164,7 +1164,7 @@ export async function reworkTaskForHost(
 		if (!isIsolatedRework(host, outcome)) {
 			host.pending.set(outcome.id, outcome.plan.pending);
 		} else if (mayDeliver(host, hooks, outcome, { sent: false, owner: true }, misses)) {
-			const failed = startRework(hooks, outcome.id, outcome.plan, outcome.plan.reportPath);
+			const failed = startReworkForHost(hooks, outcome.id, outcome.plan, outcome.plan.reportPath);
 			if (failed) dropDelivery(host, hooks, outcome, failed, misses);
 		}
 	}
@@ -1223,13 +1223,13 @@ export async function reworkTaskForHost(
 							hooks.ensureActiveUsageBuckets(target.name, outcome.plan.pending.generation, usageNow);
 						}
 					} else {
-						const failed = startRework(hooks, outcome.id, outcome.plan, outcome.plan.reportPath);
+						const failed = startReworkForHost(hooks, outcome.id, outcome.plan, outcome.plan.reportPath);
 						if (failed) return { ok: false, status: "error", message: failed };
 					}
 				}
 			}
 		} else if (mayDeliver(host, hooks, outcome, { sent: false, owner: true }, misses)) {
-			const failed = startRework(hooks, outcome.id, outcome.plan, outcome.plan.reportPath);
+			const failed = startReworkForHost(hooks, outcome.id, outcome.plan, outcome.plan.reportPath);
 			if (failed) dropDelivery(host, hooks, outcome, failed, misses);
 		}
 	}

@@ -14,7 +14,7 @@ function codeLines(source: string): string[] {
 
 it("the rework section marker is English-only: the constant is LATEST REWORK and both consumers build it from the constant", () => {
 	expect(REWORK_SECTION_MARKER, `the rework section marker must stay the English constant: ${REWORK_SECTION_MARKER}`).toBe("LATEST REWORK");
-	for (const rel of ["../../src/workflow/runtime-tasks.ts", "../../src/workflow/inject.ts"]) {
+	for (const rel of ["../../src/workflow/tasks/query.ts", "../../src/workflow/inject.ts"]) {
 		const source = readFileSync(new URL(rel, import.meta.url), "utf8");
 		expect(source.includes("[${REWORK_SECTION_MARKER}]"), `${rel} must build the marker from the constant, not a hardcoded literal`).toBe(true);
 		const offenders = codeLines(source).filter((line) => line.includes("[最新返工要求]"));

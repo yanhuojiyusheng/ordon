@@ -76,7 +76,7 @@ export interface DispatchHooks {
 	): Promise<void>;
 }
 
-function resolveTaskLineage(
+export function resolveTaskLineageForHost(
 	host: RuntimeHost,
 	taskId: string,
 	assignerId: string,
@@ -810,7 +810,7 @@ export async function insertTaskForHost(
 					unmetDependencies = depEval.unmet;
 				}
 			}
-			resolvedLineage = resolveTaskLineage(
+			resolvedLineage = resolveTaskLineageForHost(
 				host,
 				taskId,
 				opts.assigner ?? "boss",

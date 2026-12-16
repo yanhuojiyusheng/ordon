@@ -1,0 +1,1547 @@
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, relative } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { reportFile, sessionFile } from "../../project/paths.js";
+import {
+	formatTimeoutDiagnostic,
+	redactCommandSecrets,
+	type TaskOutcome,
+	type TimeoutDiagnostic,
+} from "../../rack/host.js";
+import { resolveMemberModelConfig } from "../../rack/model-spec.js";
+import { EXPLORER_SEED_MAX_CHARS } from "../../rack/rack-protocol.js";
+import { isSuperiorOf } from "../../team/authz.js";
+import type { Member, MemberCost, MemberUsage, Role } from "../../team/types.js";
+import { normalizeWriteScopeList } from "../brief.js";
+import { parseReviewVerdict } from "../deliverable.js";
+import { buildSharedFact, recordFact } from "../facts.js";
+import type { TaskLifecycleState } from "../inject.js";
+import {
+	enrichMemberTaskMetrics,
+	profileStorageOf,
+	recordMemberTaskCompletion,
+} from "../member-profile.js";
+import { appendTaskMetric, usageDelta } from "../metrics.js";
+import { clipText, renderReport, summarizeReceipt, type SnapshotMemory } from "../report.js";
+import {
+	messageFrom,
+	type AssignedTaskRecord,
+	type QueuedTask,
+	type RuntimeHost,
+} from "../runtime-types.js";
+import { appendTaskHistory } from "../task-history.js";
+import { clearTaskRun, type TaskStart } from "../task-journal.js";
+import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch } from "../task-plan.js";
+import { bumpTaskStateRevision, toRunSnapshot } from "../task-store.js";
+import type { UsageSnapshot } from "../task-usage.js";
+import type { NotificationGuard } from "../wait-barrier.js";
+import {
+	diffWorkingTreeSnapshot,
+	listChangedFiles,
+	pendingGitState,
+	reviewBaseOf,
+	snapshotWorkingTree,
+	type WorkingTreeSnapshot,
+} from "../worktree.js";
+import { isPlanStaleFromReworkRegistration } from "./rework.js";
+import {
+	cleanupReportTmp,
+	OwnershipRefused,
+	RowVanished,
+	SETTLE_STATES,
+	START_STATES,
+	type MutateAssignedTasksFn,
+	type PendingWithDir,
+	type StartGate,
+} from "./shared.js";
+
+/** Render the cross-task deliveries recorded for one run, for the turn-end receipt note (pure, so the wording is testable without driving a whole turn). */
+export function describeForeignDeliveries(items: readonly { taskId: string; version?: number }[]): string {
+	return items
+		.map((item) => (typeof item.version === "number" ? `task ${item.taskId} (v${item.version})` : `task ${item.taskId}`))
+		.join(", ");
+}
+
+const UPSTREAM_API_OR_POLICY_ERROR_RE =
+	/\b(?:cyber_policy|content_filter|policy_violation|safety\s+filter|flagged\s+for\s+possible|refused\s+this\s+request|content\s+management\s+policy|server_error|rate_limit(?:_exceeded)?|overloaded_error|service_unavailable|bad_gateway|gateway_timeout|internal_server_error)\b|\bapi\s+error\s*\((?:400|408|429|5\d\d)\)|\bhttp\s+(?:400|408|429|500|502|503|504|529)\b/i;
+
+/**
+ * Whether a round failure came from an upstream provider API / safety-filter refusal (e.g. HTTP 400 `cyber_policy`, `server_error`, `429`/`529`)
+ * rather than a local timeout, cancellation, or tool failure.
+ */
+export function isUpstreamApiOrPolicyError(error: string | undefined): boolean {
+	if (!error) return false;
+	const text = error.trim();
+	if (!text) return false;
+	if (/^(?:cancelled|aborted|no settle\b)/i.test(text)) return false;
+	return UPSTREAM_API_OR_POLICY_ERROR_RE.test(text);
+}
+
+export type TimeoutRecord = { taskId: string; generation: number; error: string; detail: string };
+
+export interface ExecutionHooks {
+	lastTimeoutByMember: Map<string, TimeoutRecord>;
+	unresumedTaskIds: Set<string>;
+	reloadAssignedTasks(force?: boolean): void;
+	mutateAssignedTasks: MutateAssignedTasksFn;
+	releaseQueueSlot(taskId: string, pending: QueuedTask): void;
+	ensureActiveUsageBuckets(
+		memberName: string,
+		generation: number,
+		current: UsageSnapshot,
+		options?: { now?: number; onlyIfEmpty?: boolean },
+	): void;
+	startRefusal(
+		taskId: string,
+		pending: QueuedTask,
+		states: readonly TaskLifecycleState[],
+		options?: { allowReportedDone?: boolean },
+	): StartGate;
+	ledgerOwnership(
+		taskId: string,
+		pending: QueuedTask,
+		states?: readonly TaskLifecycleState[],
+		startedAt?: number,
+	): string | undefined;
+	ownershipOfRow(
+		row: AssignedTaskRecord | undefined,
+		pending: QueuedTask,
+		states?: readonly TaskLifecycleState[],
+		startedAt?: number,
+	): string | undefined;
+	summarizeTaskProfileMetrics(taskId: string, target: string, fallbackDurationMs: number): { durationMs?: number; tokens?: number };
+	notifyWaitersTaskEnded(
+		items: ReadonlyArray<{ taskId: string; target: string; assigner?: string }>,
+		options: {
+			kind: "done" | "cancelled";
+			reason: string;
+			skipOwners?: ReadonlySet<string>;
+		},
+	): void;
+	reconcileDependentTasks(triggerTaskId?: string): void;
+	executeTaskBody(taskId: string, pending: QueuedTask, reportPath: string): Promise<void>;
+}
+
+export function queueTaskForHost(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	taskId: string,
+	pending: QueuedTask,
+	reportPath: string,
+	options?: { requireExistingRow?: boolean },
+): Promise<void> {
+	const { target } = pending;
+	host.pending.set(taskId, pending);
+	const previous = host.taskQueues.get(target);
+	hooks.reloadAssignedTasks();
+	if (options?.requireExistingRow && !host.assignedTasks.has(taskId)) {
+		hooks.releaseQueueSlot(taskId, pending);
+		throw new RowVanished(taskId);
+	}
+	if (!host.assignedTasks.has(taskId) || pending.resuming) {
+		const assigner = pending.assigner ?? "boss";
+		const assignerMember = pending.assigner ? host.team.members[pending.assigner] : undefined;
+		const assignerLabel = pending.sender === "user" && !pending.assigner
+			? "you"
+			: assigner === "boss"
+				? "boss"
+				: host.codenameOf(assigner);
+		try {
+			const isolatedRework = pending.reworkPrompt !== undefined && pending.reworkWorktree !== undefined;
+			let rowVanished = false;
+			hooks.mutateAssignedTasks((tasks, markDirty) => {
+				const existing = tasks.get(taskId);
+				if (!existing && options?.requireExistingRow) {
+					rowVanished = true;
+					return;
+				}
+				if (existing) {
+					if (isolatedRework && pending.resuming && existing.state === "active") {
+						existing.state = "queued";
+					} else if (existing.state === "queued" && !previous && !isolatedRework) {
+						existing.state = "active";
+					}
+					markDirty();
+					return;
+				}
+				tasks.set(taskId, {
+					taskId,
+					target,
+					assigner,
+					assignerLabel,
+					assignerDepartment: pending.assignerDepartment ?? assignerMember?.department,
+					assignerGeneration: pending.assignerGeneration ?? assignerMember?.generation,
+					text: pending.text,
+					state: previous && host.isSerialTask(target) ? "queued" : "active",
+					stateRevision: 1,
+					reportPath,
+					createdAt: Date.now(),
+					generation: pending.generation,
+					...(host.options.sessionId ? { run: toRunSnapshot(pending, host.options.sessionId) } : {}),
+				});
+				markDirty();
+			}, { strict: true });
+			if (rowVanished) throw new RowVanished(taskId);
+		} catch (error) {
+			hooks.releaseQueueSlot(taskId, pending);
+			throw error;
+		}
+	}
+	const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
+		.then(() => hooks.executeTaskBody(taskId, pending, reportPath))
+		.finally(() => {
+			host.armTailAlertWake();
+			hooks.releaseQueueSlot(taskId, pending);
+			if (host.taskPromises.get(taskId) === tracked) host.taskPromises.delete(taskId);
+			if (host.taskQueues.get(target) === tracked) host.taskQueues.delete(target);
+			host.draining.delete(tracked);
+			if (!host.closing && host.team.members[target]?.role === "reviewer" && !host.taskQueues.has(target)) {
+				host.drainWaitingAcceptanceReviewers();
+			}
+		});
+	host.draining.add(tracked);
+	host.taskPromises.set(taskId, tracked);
+	host.taskQueues.set(target, tracked);
+	hooks.unresumedTaskIds.delete(taskId);
+	return tracked;
+}
+
+async function prepareTaskWorkspace(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	taskId: string,
+	pending: QueuedTask,
+	active: () => boolean,
+): Promise<{
+	member: Member;
+	startedAt: number;
+	prior: TaskStart | undefined;
+	isolation: ReturnType<RuntimeHost["isolateFor"]>;
+	releaseMainWriter: (() => void) | undefined;
+} | undefined> {
+	const { target } = pending;
+	host.reload();
+	if (host.isWriteTask(target)) {
+		await (host.dispatchBatch ??= nextTurn().then(() => { host.dispatchBatch = undefined; }));
+	}
+	while (active() && !host.closing && host.worktrees.isSettling?.()) {
+		await host.worktrees.waitForSettling();
+	}
+	if (!active() || host.closing) {
+		return undefined;
+	}
+	const hasExplicitTaskWorktree = Boolean(pending.reworkWorktree || pending.started?.worktree);
+	const home = hasExplicitTaskWorktree
+		? undefined
+		: host.homeWorktreeOf(target) ??
+			(pending.readOnly === true
+				? (() => {
+						const dept = host.team.members[target]?.department?.trim();
+						const deptWt = dept ? host.worktrees.departmentWorktreeOf(dept) : undefined;
+						return deptWt && existsSync(deptWt.path) ? deptWt : undefined;
+					})()
+				: undefined);
+	const homeWarning = home ? await host.bindMemberWorktree(target, home) : undefined;
+	if (homeWarning) host.onWarning(`${target} could not settle into the department worktree: ${homeWarning}`);
+	if ((!home || homeWarning) && host.worktrees.hasRegisteredDir(target, home?.path)) {
+		await host.releaseWorktree(target, { requireConfirmed: true });
+	}
+	const effectiveWriteTask = host.isWriteTask(target) && pending.readOnly !== true;
+	const departmentIsolate = effectiveWriteTask && host.requiresDepartmentIsolation(target, pending.assigner ?? "boss");
+	while (
+		active() &&
+		!host.closing &&
+		(host.worktrees.isSettling?.() ||
+			(effectiveWriteTask && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && host.mainWriter))
+	) {
+		if (host.worktrees.isSettling?.()) {
+			await host.worktrees.waitForSettling();
+		} else if (host.mainWriter) {
+			await host.mainWriter;
+		}
+	}
+	host.reload();
+	const member = host.team.members[target];
+	if (!active() || host.closing || !member || (member.generation ?? 1) !== pending.generation) return undefined;
+
+	const prior = pending.started;
+	const savedCheckout = prior?.worktree;
+	const liveReworkWorktree = pending.reworkWorktree ? host.worktreeOf(taskId) : undefined;
+	if (
+		pending.reworkWorktree &&
+		(!liveReworkWorktree ||
+			liveReworkWorktree.path !== pending.reworkWorktree.path ||
+			liveReworkWorktree.createdAt !== pending.reworkWorktree.createdAt ||
+			!existsSync(liveReworkWorktree.path))
+	) {
+		throw new Error(`Cannot restore the rework task's worktree: ${pending.reworkWorktree.path}`);
+	}
+	const existing = liveReworkWorktree ?? (pending.resuming && (!prior || savedCheckout) ? host.worktreeOf(taskId) : undefined);
+	if (!pending.reworkWorktree && savedCheckout && (existing?.path !== savedCheckout.path || existing.createdAt !== savedCheckout.createdAt)) {
+		throw new Error(`Cannot restore the original task's worktree: ${savedCheckout.path}`);
+	}
+	const startedAt = prior?.at ?? Date.now();
+	const earlyRefusal = pending.reworkPrompt !== undefined ? hooks.ledgerOwnership(taskId, pending, SETTLE_STATES) : undefined;
+	if (earlyRefusal !== undefined) {
+		if (!active()) return undefined;
+		host.onWarning(`Task ${taskId} did not run in this round: ${earlyRefusal}`);
+		return undefined;
+	}
+	host.tracker.begin(target, taskId, { resuming: Boolean(prior), startedAt });
+	host.onChange();
+
+	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
+	let releaseMainWriter: (() => void) | undefined;
+	try {
+		if (effectiveWriteTask || existing) {
+			const verdict = host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree || departmentIsolate));
+			host.worktrees.writers.set(taskId, target);
+			if (existing || (!prior && verdict.isolation)) {
+				isolation = host.isolateFor(taskId, target, verdict, existing, pending.assigner ?? "boss");
+				if (isolation.isolation && isolation.warning) {
+					host.onWarning(isolation.warning);
+				}
+			} else if (verdict.repo) {
+				while (active() && host.mainWriter) {
+					await host.mainWriter;
+				}
+				if (!active() || host.closing) {
+					host.worktrees.writers.delete(taskId);
+					return undefined;
+				}
+				const mainPending = pendingGitState(verdict.repo);
+				if (mainPending) {
+					throw new Error(
+						`The main directory has an unfinished Git operation in progress (${mainPending.kind}); a write task must not land there. Fix or abort it in the main directory first, or run with isolate: true inside an isolated worktree.\n${mainPending.reason}`,
+					);
+				}
+				host.mainWriterMember = target;
+				host.mainWriter = new Promise<void>((resolve) => {
+					releaseMainWriter = () => {
+						if (host.mainWriterMember === target) host.mainWriterMember = undefined;
+						host.mainWriter = undefined;
+						resolve();
+					};
+				});
+			}
+		}
+		if (!prior) {
+			const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
+			const started: TaskStart = { at: startedAt, worktree };
+			if (host.options.sessionId) {
+				let refused: string | undefined;
+				hooks.mutateAssignedTasks((tasks, markDirty) => {
+					const row = tasks.get(taskId);
+					refused = hooks.ownershipOfRow(row, pending);
+					if (refused !== undefined || !row) return;
+					if (row.run) {
+						row.run.started = started;
+					} else {
+						row.run = { ...toRunSnapshot(pending, host.options.sessionId), started };
+					}
+					if (row.startedAt === undefined) row.startedAt = startedAt;
+					row.roundStartedAt = startedAt;
+					row.lastProgressAt = Math.max(row.lastProgressAt ?? 0, startedAt);
+					markDirty();
+				});
+				if (refused !== undefined) throw new OwnershipRefused(refused);
+			}
+			pending.started = started;
+		}
+		(pending as PendingWithDir).dirReady = false;
+		return { member, startedAt, prior, isolation, releaseMainWriter };
+	} catch (error) {
+		if (isolation.isolation) {
+			await host.releaseWorktree(target).catch(() => {});
+		}
+		host.worktrees.writers.delete(taskId);
+		if (!isolation.isolation && !host.stopped && host.worktrees.isBound(target)) {
+			const realHome = host.homeWorktreeOf(target);
+			if (!realHome || host.worktrees.boundDirOf(target) !== realHome.path) {
+				await host.reconcileHomeBinding(target).catch(() => {});
+			}
+		}
+		releaseMainWriter?.();
+		throw error;
+	}
+}
+
+export function composeTaskPromptForHost(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	taskId: string,
+	pending: QueuedTask,
+	member: Member,
+	prior: TaskStart | undefined,
+): { prompt: string; nextSnapshot: SnapshotMemory; consumedTimeout?: TimeoutRecord } {
+	const generation = member.generation ?? 1;
+	const prevTimeout = hooks.lastTimeoutByMember.get(pending.target);
+	const consumedTimeout = prevTimeout && prevTimeout.generation === generation ? prevTimeout : undefined;
+	const timeoutNote = consumedTimeout
+		? `[Previous-round timeout] The previous round's task ${consumedTimeout.taskId} was aborted due to "${consumedTimeout.error}".\n${consumedTimeout.detail}`
+		: undefined;
+
+	if (pending.reworkPrompt) {
+		const resumeNote = pending.reworkWorktree
+			? `(Note: the last rework did not finish because the session was interrupted; verify the existing changes in the current worktree before continuing task ${taskId}.)`
+			: `(Note: the last rework did not finish because the session was interrupted; verify the existing changes before continuing task ${taskId}.)`;
+		const latest = host.assignedTasks.get(taskId)?.lastReworkText?.trim();
+		const segments = pending.reworkPrompt.split("\n\n");
+		const keep = !latest || segments.at(-1)?.includes(latest) === false ? segments : segments.slice(0, -1);
+		const supplemental = keep.join("\n\n").trim();
+		const recForPlan = host.assignedTasks.get(taskId);
+		const ledgerReworkText = recForPlan?.lastReworkText?.trim() ?? "";
+		const planKept =
+			Boolean(recForPlan?.plan) &&
+			ledgerReworkText.length > 0 &&
+			pending.reworkPrompt.includes(ledgerReworkText) &&
+			!isPlanStaleFromReworkRegistration(recForPlan as AssignedTaskRecord);
+		const planGuidance = planKept
+			? " The current checklist was kept; continue with plan({ advance: true }) or update it."
+			: " Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).";
+		const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text).${planGuidance}`;
+		const readOnlyReworkNote = pending.readOnly
+			? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
+			: undefined;
+		const parts = [messageFrom(pending.sender, trigger), readOnlyReworkNote, supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
+		return {
+			prompt: parts.join("\n\n"),
+			nextSnapshot: { generation },
+			consumedTimeout,
+		};
+	}
+	const readOnlyNote = pending.readOnly
+		? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
+		: undefined;
+	const trigger = prior
+		? `Resume task ${taskId} (verify the outcome of the interrupted operation first; the full task and background are in the latest [TASKS] state block below)`
+		: `New task ${taskId} (details in the latest [TASKS] state block below)`;
+	const body = [trigger, readOnlyNote, timeoutNote].filter(Boolean).join("\n\n");
+	return {
+		prompt: messageFrom(pending.sender, body),
+		nextSnapshot: { generation },
+		consumedTimeout,
+	};
+}
+
+export function settleDeliveredReportForHost(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	input: {
+		taskId: string;
+		pending: QueuedTask;
+		reportPath: string;
+		startedAt: number;
+		cleanupWarning: string | undefined;
+	},
+): void {
+	const { taskId, pending, reportPath, startedAt, cleanupWarning } = input;
+	const target = pending.target;
+	const assigned = host.assignedTasks.get(taskId);
+	if (!assigned || assigned.reportedDone !== true) return;
+	if (host.closing) return;
+	const ownStarted = pending.started?.at;
+	const memberSessionFile = host.team.members[target]?.sessionFile;
+	const fallbackReportPath = reportFile(host.paths, taskId, target, pending.generation, memberSessionFile);
+	let activeTmp = `${fallbackReportPath}.${process.pid}.tmp`;
+	const metricGen = pending.generation ?? host.team.members[target]?.generation ?? 1;
+	const hasTrackedBucket = host.usageTracker.hasUnsettledBucket(target, metricGen, taskId);
+	const peekedMetric = hasTrackedBucket
+		? host.usageTracker.peekTask(target, metricGen, taskId, host.usageOf(target))
+		: undefined;
+	const shouldWriteNonZeroMetric = Boolean(peekedMetric && (peekedMetric.usage.total > 0 || peekedMetric.cost > 0));
+	let refused: string | undefined;
+	let published = false;
+	let wroteMetricDone = false;
+	const explorerAutoClose = host.team.members[target]?.role === "explorer";
+	let autoClosedSnapshot: AssignedTaskRecord | undefined;
+	const mutation = hooks.mutateAssignedTasks(
+		(tasks, markDirty) => {
+			const rec = tasks.get(taskId);
+			if (pending.reworkPrompt !== undefined) {
+				refused = hooks.ownershipOfRow(rec, pending, SETTLE_STATES, ownStarted);
+				if (refused !== undefined) return undefined;
+			}
+			if (!rec || rec.reportedDone !== true) return undefined;
+			const deliveryText = rec.lastReportText?.trim() || "";
+			const body = renderReport({
+				taskId,
+				member: target,
+				task: pending.text,
+				reply: deliveryText,
+				delivery: deliveryText || undefined,
+				startedAt,
+				finishedAt: Date.now(),
+				sessionFile:
+					host.pool.sessionOf(target) ??
+					sessionFile(host.paths, target, pending.generation, memberSessionFile),
+				selfEdits: host.planState.selfEditCount,
+				outcome: { status: "done", text: "" },
+				cleanupWarning,
+			});
+			const hasCurrentDeliverable = Boolean(
+				rec.deliverablePath &&
+					rec.reportPath === rec.deliverablePath &&
+					existsSync(rec.deliverablePath),
+			);
+			const targetReportPath = hasCurrentDeliverable
+				? rec.deliverablePath!
+				: rec.reportPath && rec.reportPath !== rec.deliverablePath
+					? rec.reportPath
+					: reportPath !== rec.deliverablePath
+						? reportPath
+						: fallbackReportPath;
+			activeTmp = `${targetReportPath}.${process.pid}.tmp`;
+			if (hasCurrentDeliverable) {
+				published = true;
+			} else {
+				try {
+					if (existsSync(targetReportPath) && statSync(targetReportPath).isDirectory()) return undefined;
+					mkdirSync(dirname(targetReportPath), { recursive: true });
+					writeFileSync(activeTmp, body, "utf8");
+					renameSync(activeTmp, targetReportPath);
+					published = true;
+				} catch {
+					try {
+						unlinkSync(activeTmp);
+					} catch {}
+					return undefined;
+				}
+			}
+			if (explorerAutoClose || Boolean(rec.reviewOf)) {
+				if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
+					rec.metricStatus = "done";
+					wroteMetricDone = true;
+				}
+				const closed = { ...rec };
+				tasks.delete(taskId);
+				markDirty();
+				autoClosedSnapshot = closed;
+				return { recSnap: closed };
+			}
+			if (rec.state !== "pending_review") {
+				rec.state = "pending_review";
+				if (rec.deliveredAt === undefined) rec.deliveredAt = Date.now();
+				markDirty();
+			}
+			if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
+				rec.metricStatus = "done";
+				wroteMetricDone = true;
+				markDirty();
+			}
+			if (
+				host.options.sessionId &&
+				rec.run?.sessionId === host.options.sessionId &&
+				(ownStarted === undefined ? rec.run.started === undefined : rec.run.started?.at === ownStarted)
+			) {
+				const live = host.pending.get(taskId);
+				if (live === pending || live === undefined || (ownStarted !== undefined && live.started?.at === ownStarted)) {
+					clearTaskRun(rec);
+					markDirty();
+				}
+			}
+			return { recSnap: { ...rec } };
+		},
+		{
+			onUnpersisted: () => {},
+			afterWrite: (res) => {
+				if (!res) return;
+				if (host.closing) return;
+				if (wroteMetricDone) {
+					try {
+						const finishedAt = Date.now();
+						const settled = host.usageTracker.consumeIfNonZero(target, metricGen, taskId, host.usageOf(target), finishedAt);
+						if (settled) {
+							const metricStart = Math.min(settled.meta.startedAt, finishedAt);
+							const round = Math.max(1, (res.recSnap.reworkCount ?? 0) + 1, pending.reworkPrompt !== undefined ? 2 : 1);
+							appendTaskMetric(host.paths, {
+								version: 1,
+								taskId,
+								member: target,
+								codename: host.codenameOf(target),
+								role: settled.meta.role,
+								department: settled.meta.department,
+								status: "done",
+								startedAt: metricStart,
+								finishedAt,
+								durationMs: settled.durationMs ?? Math.max(0, finishedAt - metricStart),
+								usage: settled.usage,
+								cost: settled.cost,
+								worktree: settled.meta.worktree,
+								retries: 0,
+								round,
+								...(round >= 2 ? { rework: true } : {}),
+								...(settled.meta.model ? { model: settled.meta.model } : {}),
+								...(res.recSnap.title ? { title: res.recSnap.title } : {}),
+								...(res.recSnap.parentTaskId ? { parentTaskId: res.recSnap.parentTaskId } : {}),
+								...(res.recSnap.rootTaskId ? { rootTaskId: res.recSnap.rootTaskId } : {}),
+							});
+							if (!autoClosedSnapshot) {
+								try {
+									const settledDur = settled.durationMs ?? Math.max(0, finishedAt - metricStart);
+									enrichMemberTaskMetrics(profileStorageOf(host.paths), {
+										target,
+										generation: metricGen,
+										taskId,
+										...(settledDur > 0 ? { durationMs: settledDur } : {}),
+										...(settled.usage.total > 0 ? { tokens: settled.usage.total } : {}),
+									});
+								} catch {
+									// Best-effort profile metric enrichment.
+								}
+							}
+						}
+					} catch {
+						// A failed metrics write does not block delivery settlement.
+					}
+				}
+				const closed = autoClosedSnapshot;
+				if (closed) {
+					const finishedAt = Date.now();
+					const closedHasDeliverable = Boolean(
+						closed.deliverablePath &&
+							closed.reportPath === closed.deliverablePath &&
+							existsSync(closed.deliverablePath),
+					);
+					const closedReportPath = closedHasDeliverable
+						? closed.deliverablePath!
+						: closed.reportPath && closed.reportPath !== closed.deliverablePath
+							? closed.reportPath
+							: reportPath !== closed.deliverablePath
+								? reportPath
+								: fallbackReportPath;
+					const closedGen = closed.generation ?? host.team.members[target]?.generation ?? 1;
+					const closedReworkCount = closed.reworkCount ?? 0;
+					const closedTouched = closed.deliverableTouchedFiles?.length ? closed.deliverableTouchedFiles : undefined;
+					try {
+						appendTaskHistory(host.paths, {
+							version: 1,
+							taskId,
+							assigner: closed.assigner,
+							assignerLabel: closed.assignerLabel,
+							target,
+							targetLabel: host.codenameOf(target),
+							targetGeneration: closedGen,
+							department: host.team.members[target]?.department ?? closed.assignerDepartment ?? "",
+							...(closed.title ? { title: closed.title } : {}),
+							...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
+							...(closed.rootTaskId ? { rootTaskId: closed.rootTaskId } : {}),
+							...(closed.reviewOf ? { reviewOf: closed.reviewOf } : {}),
+							...(closed.followUpOf ? { followUpOf: closed.followUpOf } : {}),
+							...(closed.findingRef ? { findingRef: closed.findingRef } : {}),
+							text: closed.text,
+							outcome: "done",
+							createdAt: closed.createdAt,
+							...(closed.startedAt !== undefined ? { startedAt: closed.startedAt } : {}),
+							...(closed.deliveredAt !== undefined ? { deliveredAt: closed.deliveredAt } : {}),
+							...(closed.reviewStartedAt !== undefined ? { reviewStartedAt: closed.reviewStartedAt } : {}),
+							...(closed.reviewFinishedAt !== undefined ? { reviewFinishedAt: closed.reviewFinishedAt } : {}),
+							acceptedAt: finishedAt,
+							finishedAt,
+							durationMs: Math.max(0, finishedAt - closed.createdAt),
+							closedBy: target,
+							closedByLabel: host.codenameOf(target),
+							reportPath: closedReportPath,
+							...(closed.deliverableVersion !== undefined ? { deliverableVersion: closed.deliverableVersion } : {}),
+							...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
+							reworkCount: closedReworkCount,
+							...(closedTouched ? { touchedFiles: closedTouched } : {}),
+							...(closed.plan ? { plan: closed.plan } : {}),
+							summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closedReportPath)),
+						});
+					} catch {
+						// Best-effort history append.
+					}
+					try {
+						const closedRole = host.team.members[target]?.role;
+						const closedFallbackDur = Math.max(0, finishedAt - (closed.startedAt ?? closed.createdAt));
+						const closedMetrics = hooks.summarizeTaskProfileMetrics(taskId, target, closedFallbackDur);
+						const closedIsReview = Boolean(closed.reviewOf) || closedRole === "reviewer";
+						recordMemberTaskCompletion(profileStorageOf(host.paths), {
+							taskId,
+							target,
+							generation: closedGen,
+							...(closedRole ? { role: closedRole } : {}),
+							title: closed.title,
+							text: closed.text,
+							finishedAt,
+							reworkCount: closedReworkCount,
+							touchedFiles: closedTouched,
+							fallbackPaths: closed.brief?.files,
+							...(closedMetrics.durationMs !== undefined ? { durationMs: closedMetrics.durationMs } : {}),
+							...(closedMetrics.tokens !== undefined ? { tokens: closedMetrics.tokens } : {}),
+							...(closed.firstCheckPassed !== undefined ? { firstCheckPassed: closed.firstCheckPassed } : {}),
+							...(closedIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(closed.lastReportText ?? "") } : {}),
+						});
+					} catch {
+						// Best-effort profile update.
+					}
+				}
+			},
+		},
+	);
+	if (!mutation.applied) {
+		try {
+			unlinkSync(activeTmp);
+		} catch {
+			// A failed cleanup of unpublished staged files does not affect recovery semantics.
+		}
+		host.onWarning(
+			`Task ${taskId} delivery not settled (ledger not persisted, reason=${mutation.reason})${published ? "; report published, to be re-settled on the next recovery" : "; report not published"}`,
+		);
+	} else if (refused !== undefined) {
+		host.onWarning(`Task ${taskId} delivery not settled: ${refused}`);
+	} else if (mutation.value && !published) {
+		host.onWarning(`Task ${taskId} ledger advanced to pending review, but publishing the report file failed: ${reportPath}`);
+	}
+	if (host.pending.get(taskId) === pending) host.pending.delete(taskId);
+	if (mutation.applied && autoClosedSnapshot) {
+		void host.syncMemberContext(target, false).catch(() => {});
+		void host
+			.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
+			.catch(() => {});
+	}
+	host.onChange();
+}
+
+export function settleTaskOutcomeForHost(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	input: {
+		taskId: string;
+		pending: QueuedTask;
+		reportPath: string;
+		startedAt: number;
+		memberRole: Role;
+		memberDepartment: string;
+		memberModel: string | undefined;
+		beforeUsage: { usage: MemberUsage; cost: MemberCost };
+		isolation: ReturnType<RuntimeHost["isolateFor"]>;
+		beforeMainTree: WorkingTreeSnapshot | undefined;
+		outcome: TaskOutcome;
+		cleanupWarning: string | undefined;
+		retries: number;
+	},
+): void {
+	const { taskId, pending, reportPath, startedAt, isolation, outcome } = input;
+	const cleanupWarning = input.cleanupWarning ? redactCommandSecrets(input.cleanupWarning) : undefined;
+	const { target, text, assigner } = pending;
+	const route = assigner ?? "boss";
+	const record = isolation.isolation ? isolation.record : undefined;
+	const reply = outcome.text;
+	const error = outcome.status === "failed" ? redactCommandSecrets(outcome.error ?? "failed") : undefined;
+
+	let resolvedTimeoutContext: TimeoutDiagnostic | undefined = outcome.timeoutContext;
+	if (!resolvedTimeoutContext && outcome.status === "failed" && error && /^no settle\b/.test(error)) {
+		const liveStatus = host.tracker.get(target);
+		const secMatch = /(\d+)s\b/.exec(error);
+		const elapsedSeconds = secMatch ? Number(secMatch[1]) : Math.round(host.config.taskTimeoutMs / 1000);
+		const kind: TimeoutDiagnostic["kind"] = error.includes("(max duration ")
+			? "max"
+			: error.includes("(idle ")
+				? "idle"
+				: "overall";
+		if (liveStatus?.currentTool || liveStatus?.currentToolName) {
+			resolvedTimeoutContext = {
+				kind,
+				elapsedSeconds,
+				...(liveStatus.currentToolName ? { toolName: liveStatus.currentToolName } : {}),
+				...(liveStatus.currentTool ? { toolSummary: redactCommandSecrets(liveStatus.currentTool), toolActive: true } : {}),
+			};
+		}
+	}
+	const effectiveOutcome: TaskOutcome = resolvedTimeoutContext && !outcome.timeoutContext
+		? { ...outcome, timeoutContext: resolvedTimeoutContext }
+		: outcome;
+	const timeoutDetail = effectiveOutcome.status === "failed" && effectiveOutcome.timeoutContext
+		? formatTimeoutDiagnostic(effectiveOutcome.timeoutContext)
+		: undefined;
+
+	if (timeoutDetail && error) {
+		const gen = pending.generation ?? host.team.members[target]?.generation ?? 1;
+		hooks.lastTimeoutByMember.set(target, { taskId, generation: gen, error, detail: timeoutDetail });
+	} else if (!error) {
+		hooks.lastTimeoutByMember.delete(target);
+	}
+
+	host.tracker.finish(target, error ? `last task failed: ${error}` : undefined);
+	if (host.pending.get(taskId) === pending) host.pending.delete(taskId);
+	const finishedAt = Date.now();
+	const memberSessionFile = host.team.members[target]?.sessionFile;
+	const fallbackRoundReportPath = reportFile(
+		host.paths,
+		taskId,
+		target,
+		pending.generation,
+		memberSessionFile,
+	);
+	const foreignDeliveries = (pending.foreignDeliveries ?? []).filter((item) => item.taskId !== taskId);
+	const preserveManagerActiveOnApiError = Boolean(
+		error && input.memberRole === "manager" && isUpstreamApiOrPolicyError(error),
+	);
+	const applyOutcome = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
+		const rec = tasks.get(taskId);
+		const refused = hooks.ownershipOfRow(rec, pending, SETTLE_STATES, startedAt);
+		if (refused !== undefined) {
+			return {
+				record: undefined,
+				reported: false,
+				text: reply,
+				metricStatus: outcome.status,
+				autoClosed: false,
+				keptActiveOnApiError: false,
+				refused,
+			};
+		}
+		const reported = rec?.reportedDone === true;
+		const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : foreignDeliveries.length > 0 ? "" : reply;
+		const metricStatus = reported ? "done" as const : outcome.status;
+		let keptActiveOnApiError = false;
+		if (rec && (input.memberRole === "explorer" || Boolean(rec.reviewOf)) && (!error || reported)) {
+			if (!reported) {
+				if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
+				rec.reportPath = fallbackRoundReportPath;
+				if (rec.reviewOf) {
+					const subjectRec = tasks.get(rec.reviewOf);
+					if (subjectRec) {
+						const reviewedVer = rec.reviewOfVersion ?? 0;
+						const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
+						if (reviewedVer === 0 || currentSubjectVer <= reviewedVer) {
+							const cleanSummary = clipText(
+								redactCommandSecrets(finalText).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim(),
+								90,
+								"…",
+							);
+							subjectRec.reviewVerdict = {
+								status: parseReviewVerdict(finalText),
+								reviewer: target,
+								reviewerLabel: host.codenameOf(target),
+								reviewerGeneration: host.team.members[target]?.generation ?? 1,
+								reviewTaskId: taskId,
+								...(currentSubjectVer >= 1
+									? { forVersion: currentSubjectVer }
+									: reviewedVer >= 1
+										? { forVersion: reviewedVer }
+										: {}),
+								...(cleanSummary ? { summary: cleanSummary } : {}),
+								reportPath: relative(host.paths.projectRoot, fallbackRoundReportPath),
+								at: Date.now(),
+							};
+							bumpTaskStateRevision(subjectRec);
+						}
+					}
+				}
+			}
+			const closedAutoPlan = autoCompleteFinalPlanStep(rec.plan);
+			if (closedAutoPlan && closedAutoPlan !== rec.plan) {
+				rec.plan = closedAutoPlan;
+				stampPlanEpoch(rec);
+			}
+			if (!host.closing) rec.metricStatus = metricStatus;
+			clearTaskRun(rec);
+			const closedSnapshot = { ...rec };
+			tasks.delete(taskId);
+			markDirty();
+			return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, keptActiveOnApiError: false, refused: undefined };
+		}
+		if (rec && !error) {
+			if (!reported) {
+				if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
+				rec.reportPath = fallbackRoundReportPath;
+			}
+			if (!host.closing) rec.metricStatus = metricStatus;
+			clearTaskRun(rec);
+			rec.state = "pending_review";
+			bumpTaskStateRevision(rec);
+			markDirty();
+		} else if (rec && error) {
+			if (preserveManagerActiveOnApiError && !reported) {
+				rec.state = "active";
+				rec.reportPath = fallbackRoundReportPath;
+				rec.metricStatus = undefined;
+				clearTaskRun(rec);
+				bumpTaskStateRevision(rec);
+				keptActiveOnApiError = true;
+				markDirty();
+			} else {
+				if (!host.pending.has(taskId)) rec.state = "pending_review";
+				if (!reported) {
+					rec.lastReportText = timeoutDetail
+						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
+						: `Failed: ${redactCommandSecrets(error)}`;
+					rec.reportPath = fallbackRoundReportPath;
+				}
+				if (!host.closing) rec.metricStatus = metricStatus;
+				clearTaskRun(rec);
+				bumpTaskStateRevision(rec);
+				markDirty();
+			}
+		}
+		return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, keptActiveOnApiError, refused: undefined };
+	};
+	let reportError: string | undefined;
+	const mutation = hooks.mutateAssignedTasks(applyOutcome, {
+		onUnpersisted: () => {},
+		afterWrite: (res) => {
+			if (host.closing || res.refused !== undefined || !res.record) return;
+			const archivedAsDelivered = res.autoClosed && res.reported;
+			const hasCurrentDeliverable = Boolean(
+				res.reported &&
+					res.record.deliverablePath &&
+					res.record.reportPath === res.record.deliverablePath &&
+					existsSync(res.record.deliverablePath),
+			);
+			const nonDeliverableRoundPath =
+				res.record.reportPath && res.record.reportPath !== res.record.deliverablePath
+					? res.record.reportPath
+					: reportPath !== res.record.deliverablePath
+						? reportPath
+						: fallbackRoundReportPath;
+			const writeReportPath = hasCurrentDeliverable
+				? res.record.deliverablePath!
+				: res.reported
+					? nonDeliverableRoundPath
+					: fallbackRoundReportPath;
+			const body = renderReport({
+				taskId,
+				member: target,
+				task: text,
+				reply: res.text,
+				delivery: res.reported ? res.record.lastReportText?.trim() || undefined : undefined,
+				error: archivedAsDelivered ? undefined : error,
+				startedAt,
+				finishedAt,
+				sessionFile:
+					host.pool.sessionOf(target) ??
+					sessionFile(host.paths, target, pending.generation, memberSessionFile),
+				selfEdits: host.planState.selfEditCount,
+				planMarkdown: res.autoClosed ? renderPlanMarkdownSection(res.record.plan) : undefined,
+				outcome: archivedAsDelivered
+					? { status: "done", text: res.text }
+					: res.reported && res.text !== reply ? { ...effectiveOutcome, text: res.text } : effectiveOutcome,
+				cleanupWarning,
+			});
+			if (!hasCurrentDeliverable) {
+				try {
+					mkdirSync(dirname(writeReportPath), { recursive: true });
+					const tmp = `${writeReportPath}.${process.pid}.tmp`;
+					writeFileSync(tmp, body, "utf8");
+					renameSync(tmp, writeReportPath);
+				} catch (err) {
+					reportError = (err as Error).message;
+					cleanupReportTmp(writeReportPath);
+				}
+			}
+			try {
+				const afterUsage = host.usageOf(target);
+				const tracked = host.usageTracker.consumeTask(target, input.pending.generation, taskId, afterUsage, finishedAt);
+				const metricStart = tracked ? Math.min(tracked.meta.startedAt, finishedAt) : startedAt;
+				const round = Math.max(1, (res.record.reworkCount ?? 0) + 1, input.pending.reworkPrompt !== undefined ? 2 : 1);
+				appendTaskMetric(host.paths, {
+					version: 1,
+					taskId,
+					member: target,
+					codename: host.codenameOf(target),
+					role: input.memberRole,
+					department: host.team.members[target]?.department ?? input.memberDepartment,
+					status: res.metricStatus,
+					startedAt: metricStart,
+					finishedAt,
+					durationMs: tracked?.durationMs ?? Math.max(0, finishedAt - metricStart),
+					usage: tracked ? tracked.usage : usageDelta(input.beforeUsage.usage, afterUsage.usage),
+					cost: tracked ? tracked.cost : Math.max(0, afterUsage.cost - input.beforeUsage.cost),
+					worktree: Boolean(record),
+					retries: input.retries,
+					round,
+					...(round >= 2 ? { rework: true } : {}),
+					...(input.memberModel ? { model: input.memberModel } : {}),
+					...(res.record.title ? { title: res.record.title } : {}),
+					...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
+					...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
+				});
+			} catch {
+				// A failed metrics write does not block receipt delivery.
+			}
+			if (res.autoClosed) {
+				const autoClosedGen = res.record.generation ?? host.team.members[target]?.generation ?? 1;
+				const autoClosedReworks = res.record.reworkCount ?? 0;
+				const autoClosedTouched = res.record.deliverableTouchedFiles?.length ? res.record.deliverableTouchedFiles : undefined;
+				try {
+					appendTaskHistory(host.paths, {
+						version: 1,
+						taskId,
+						assigner: res.record.assigner,
+						assignerLabel: res.record.assignerLabel,
+						target,
+						targetLabel: host.codenameOf(target),
+						targetGeneration: autoClosedGen,
+						department: host.team.members[target]?.department ?? res.record.assignerDepartment ?? "",
+						...(res.record.title ? { title: res.record.title } : {}),
+						...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
+						...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
+						...(res.record.reviewOf ? { reviewOf: res.record.reviewOf } : {}),
+						...(res.record.followUpOf ? { followUpOf: res.record.followUpOf } : {}),
+						...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
+						text: res.record.text,
+						outcome: "done",
+						createdAt: res.record.createdAt,
+						finishedAt,
+						durationMs: Math.max(0, finishedAt - res.record.createdAt),
+						closedBy: target,
+						closedByLabel: host.codenameOf(target),
+						reportPath:
+							hasCurrentDeliverable
+								? res.record.deliverablePath!
+								: fallbackRoundReportPath,
+						...(res.record.deliverableVersion !== undefined ? { deliverableVersion: res.record.deliverableVersion } : {}),
+						...(res.record.deliverablePath ? { deliverablePath: res.record.deliverablePath } : {}),
+						reworkCount: autoClosedReworks,
+						...(autoClosedTouched ? { touchedFiles: autoClosedTouched } : {}),
+						...(res.record.plan ? { plan: res.record.plan } : {}),
+						summary: summarizeReceipt(
+							res.text,
+							undefined,
+							taskId,
+							basename(
+								hasCurrentDeliverable
+									? res.record.deliverablePath!
+									: fallbackRoundReportPath,
+							),
+						),
+					});
+				} catch {
+					// Best-effort history append.
+				}
+				try {
+					const autoRole = host.team.members[target]?.role ?? input.memberRole;
+					const autoFallbackDur = Math.max(0, finishedAt - (res.record.startedAt ?? res.record.createdAt));
+					const autoMetrics = hooks.summarizeTaskProfileMetrics(taskId, target, autoFallbackDur);
+					const autoIsReview = Boolean(res.record.reviewOf) || autoRole === "reviewer";
+					recordMemberTaskCompletion(profileStorageOf(host.paths), {
+						taskId,
+						target,
+						generation: autoClosedGen,
+						...(autoRole ? { role: autoRole } : {}),
+						title: res.record.title,
+						text: res.record.text,
+						finishedAt,
+						reworkCount: autoClosedReworks,
+						touchedFiles: autoClosedTouched,
+						fallbackPaths: res.record.brief?.files,
+						...(autoMetrics.durationMs !== undefined ? { durationMs: autoMetrics.durationMs } : {}),
+						...(autoMetrics.tokens !== undefined ? { tokens: autoMetrics.tokens } : {}),
+						...(res.record.firstCheckPassed !== undefined ? { firstCheckPassed: res.record.firstCheckPassed } : {}),
+						...(autoIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(res.text || res.record.lastReportText || "") } : {}),
+					});
+				} catch {
+					// Best-effort profile update.
+				}
+			}
+		},
+	});
+	if (!mutation.applied) {
+		host.onWarning(
+			`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${host.pool.sessionOf(target) ?? sessionFile(host.paths, target, pending.generation, memberSessionFile)}).`,
+		);
+		hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
+			kind: "cancelled",
+			reason: `ledger not persisted (reason=${mutation.reason}); delivery unsettled`,
+		});
+		host.onChange();
+		return;
+	}
+	const { record: assigned, reported: alreadyReportedDone, autoClosed, keptActiveOnApiError, refused } = mutation.value;
+	void host.syncMemberContext(target, true).catch(() => {});
+	if (refused !== undefined) {
+		if (host.pending.get(taskId) === pending) host.pending.delete(taskId);
+		host.onWarning(`Task ${taskId} output for this round was not settled: ${refused}`);
+		hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
+			kind: "cancelled",
+			reason: refused,
+		});
+		host.onChange();
+		return;
+	}
+	if (!assigned) {
+		hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: route }], {
+			kind: "cancelled",
+			reason: "the task was settled or removed",
+		});
+		host.onChange();
+		return;
+	}
+	host.onChange();
+	if (!alreadyReportedDone) {
+		host.evictStaleNotificationsForTask(taskId);
+	}
+
+	const hasSettledDeliverable = Boolean(
+		alreadyReportedDone &&
+			assigned?.deliverablePath &&
+			assigned.reportPath === assigned.deliverablePath &&
+			existsSync(assigned.deliverablePath),
+	);
+	const effectiveReportPath = hasSettledDeliverable
+		? assigned!.deliverablePath!
+		: alreadyReportedDone
+			? assigned?.reportPath && assigned.reportPath !== assigned.deliverablePath
+				? assigned.reportPath
+				: reportPath !== assigned?.deliverablePath
+					? reportPath
+					: fallbackRoundReportPath
+			: fallbackRoundReportPath;
+	const summary = summarizeReceipt(
+		foreignDeliveries.length > 0 && !alreadyReportedDone ? "" : reply,
+		error,
+		taskId,
+		basename(effectiveReportPath),
+		undefined,
+		timeoutDetail,
+	);
+	const who = host.codenameOf(target);
+	if (!host.closing && !error && reply.trim()) {
+		try {
+			const touchedFiles = record
+				? listChangedFiles(record.path, reviewBaseOf(record))
+				: input.beforeMainTree
+					? diffWorkingTreeSnapshot(host.cwd, input.beforeMainTree)
+					: undefined;
+			const relFactReport =
+				relative(host.paths.projectRoot, effectiveReportPath) || basename(effectiveReportPath);
+			recordFact(
+				host.paths,
+				buildSharedFact({
+					taskId,
+					member: target,
+					codename: who,
+					taskText: text,
+					reply,
+					reportFileName: relFactReport,
+					worktreeBranch: record?.branch,
+					touchedFiles,
+				}),
+			);
+			host.broadcastMemberContexts(false);
+		} catch {
+			// A failed shared-fact write does not block receipt delivery.
+		}
+	}
+	const reportNote = reportError ? `, report not persisted: ${reportError}` : route === "boss" ? `, report ${basename(effectiveReportPath)}` : "";
+	const routeNote = route === "boss" ? "" : `, receipt goes to you ${host.codenameOf(route)}: summarize and report to boss`;
+	const autoClosedTag = autoClosed
+		? assigned?.reviewOf
+			? ` · review of ${assigned.reviewOf} complete · auto-closed`
+			: " · investigation complete · auto-closed"
+		: "";
+	const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote}${autoClosedTag})`;
+	const isolationNote = record
+		? record.parentPath
+			? `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, department base ${record.base}); after acceptance, merge them into the department main branch with worktree({ action: "merge", taskId: "${taskId}" })`
+			: `\n\n[worktree] Changes are in ${record.path} (branch ${record.branch}, base ${record.base}); after boss accepts them, merge with the worktree tool (taskId: "${taskId}") or /steward worktree merge ${taskId}`
+		: isolation.reason
+			? `\n\n[worktree] ${isolation.reason}`
+			: "";
+	const finishReminder = !error && !alreadyReportedDone && assigned && !autoClosed
+		? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
+		: "";
+	const foreignNote = foreignDeliveries.length > 0 && !alreadyReportedDone
+		? `\n\n[steward] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
+		: "";
+	const apiActiveNote = keptActiveOnApiError
+		? `\n\n[steward] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly without rework_task; use finish_task({ taskId: "${taskId}", outcome: "cancelled" }) only to cancel it.`
+		: "";
+	if (!host.closing && !alreadyReportedDone) {
+		const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
+		host.emitViz({
+			kind: "message",
+			from: target,
+			fromLabel: host.codenameOf(target),
+			to: route,
+			toLabel: route === "boss" ? "boss" : host.codenameOf(route),
+			messageKind: "receipt",
+			ok: !error,
+			taskId,
+			summary: error ? `Failed: ${error}` : summary,
+		});
+		const settleGuard: NotificationGuard = autoClosed
+			? { category: "system", taskId, emittedAt: Date.now() }
+			: assigned.state === "pending_review"
+				? {
+						category: "deliver",
+						taskId,
+						...(assigned.stateRevision !== undefined ? { taskRevision: assigned.stateRevision } : {}),
+						...(assigned.deliverableVersion !== undefined ? { deliverableVersion: assigned.deliverableVersion } : {}),
+						reworkCount: assigned.reworkCount ?? 0,
+						emittedAt: Date.now(),
+					}
+				: {
+						category: "blocker",
+						taskId,
+						...(assigned.stateRevision !== undefined ? { taskRevision: assigned.stateRevision } : {}),
+						...(assigned.deliverableVersion !== undefined ? { deliverableVersion: assigned.deliverableVersion } : {}),
+						reworkCount: assigned.reworkCount ?? 0,
+						emittedAt: Date.now(),
+					};
+		const isUrgentSettle = Boolean(error || cleanupWarning);
+		host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
+			from: host.codenameOf(target),
+			taskId,
+			department: pending.assignerDepartment,
+			generation: pending.assignerGeneration,
+			urgent: isUrgentSettle,
+			deferrable: !isUrgentSettle,
+			eventType: isUrgentSettle ? "blocker" : "delivery",
+			guard: settleGuard,
+		});
+	}
+	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
+		hooks.reconcileDependentTasks(taskId);
+	}
+}
+
+export function requeueSurvivingConcurrentTasksForHost(host: RuntimeHost, hooks: ExecutionHooks, target: string): void {
+	if (host.stopped || host.closing || host.isPaused || host.stoppingMembers.has(target)) return;
+	for (const otherId of [...host.concurrentTasks]) {
+		const otherPending = host.pending.get(otherId);
+		if (!otherPending || otherPending.target !== target) continue;
+		host.concurrentTasks.delete(otherId);
+		if (otherPending.cancellation.signal.aborted || otherPending.settledByFinish) {
+			if (host.pending.get(otherId) === otherPending) host.pending.delete(otherId);
+			continue;
+		}
+		const otherAssigned = host.assignedTasks.get(otherId);
+		if (otherAssigned?.reportedDone) {
+			if (host.pending.get(otherId) === otherPending) host.pending.delete(otherId);
+			continue;
+		}
+		const otherReportPath =
+			otherAssigned?.reportPath ??
+			reportFile(
+				host.paths,
+				otherId,
+				otherPending.target,
+				otherPending.generation,
+				host.team.members[otherPending.target]?.sessionFile,
+			);
+		try {
+			void queueTaskForHost(host, hooks, otherId, otherPending, otherReportPath, { requireExistingRow: true }).catch(() => {});
+		} catch (error) {
+			host.onWarning(`Re-queue concurrent task ${otherId} failed: ${(error as Error).message}`);
+		}
+	}
+}
+
+function dropActivatedUsage(host: RuntimeHost, taskId: string, pending: QueuedTask): void {
+	host.usageTracker.cancelTask(pending.target, pending.generation, taskId, host.usageOf(pending.target));
+	pending.metricBaseline = undefined;
+}
+
+function abandonScheduledRun(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	taskId: string,
+	pending: QueuedTask,
+	reason: string,
+): void {
+	const target = pending.target;
+	host.onWarning(`Task ${taskId} did not run in this round: ${reason}`);
+	dropActivatedUsage(host, taskId, pending);
+	hooks.releaseQueueSlot(taskId, pending);
+	hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+		kind: "cancelled",
+		reason,
+	});
+	host.onChange();
+}
+
+export async function executeTaskBodyForHost(
+	host: RuntimeHost,
+	hooks: ExecutionHooks,
+	taskId: string,
+	pending: QueuedTask,
+	reportPath: string,
+): Promise<void> {
+	const { target, cancellation } = pending;
+	const active = () => !host.stopped && !cancellation.signal.aborted && host.pending.get(taskId) === pending;
+	if (!active() || host.closing) {
+		if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+		return;
+	}
+	const assignedBeforeStart = host.assignedTasks.get(taskId);
+	const deliveredBeforeStart =
+		assignedBeforeStart?.reportedDone === true &&
+		(pending.reworkPrompt === undefined || assignedBeforeStart.state === "pending_review");
+	if ((!pending.resuming || pending.resumedBeforeDelivery) && deliveredBeforeStart) {
+		settleDeliveredReportForHost(host, hooks, { taskId, pending, reportPath, startedAt: pending.acceptedAt, cleanupWarning: undefined });
+		hooks.releaseQueueSlot(taskId, pending);
+		host.onChange();
+		return;
+	}
+
+	let startedAt = Date.now();
+	let releaseMainWriter: (() => void) | undefined;
+	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
+	let outcome: TaskOutcome = { status: "failed", text: "", error: "not started" };
+	let cleanupWarning: string | undefined;
+	let retries = 0;
+	let beforeUsage = host.usageOf(target);
+	let memberRole: Role = "worker";
+	let memberDepartment = "";
+	let memberModel: string | undefined;
+	let beforeMainTree: WorkingTreeSnapshot | undefined;
+	let appliedWriteScope = false;
+	try {
+		const prepared = await prepareTaskWorkspace(host, hooks, taskId, pending, active).catch((error: unknown) => {
+			if (!(error instanceof OwnershipRefused)) throw error;
+			return error;
+		});
+		if (prepared instanceof OwnershipRefused) {
+			if (!active()) return;
+			host.onWarning(`Task ${taskId} did not run in this round: ${prepared.reason}`);
+			hooks.releaseQueueSlot(taskId, pending);
+			hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+				kind: "cancelled",
+				reason: prepared.reason,
+			});
+			host.onChange();
+			return;
+		}
+		if (!prepared) {
+			if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+			return;
+		}
+		const { member, prior } = prepared;
+		startedAt = prepared.startedAt;
+		isolation = prepared.isolation;
+		releaseMainWriter = prepared.releaseMainWriter;
+		memberRole = member.role;
+		memberDepartment = member.department;
+		memberModel = resolveMemberModelConfig(member, host.config, host.defaultModel, host.team).model;
+		if (memberRole === "explorer" && !prior && pending.reworkPrompt === undefined) {
+			await host.pool
+				.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS, ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })
+				.catch(() => undefined);
+			if (!active()) {
+				if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+				return;
+			}
+		}
+		beforeUsage = host.usageOf(target);
+		pending.metricBaseline = {
+			startedAt,
+			beforeUsage,
+			memberRole,
+			memberDepartment,
+			memberModel,
+			worktree: isolation.isolation,
+		};
+		const activatedAt = Date.now();
+		host.usageTracker.activatePrimary(
+			taskId,
+			{
+				member: target,
+				generation: pending.generation,
+				role: memberRole,
+				department: memberDepartment,
+				...(memberModel ? { model: memberModel } : {}),
+				worktree: isolation.isolation,
+				startedAt,
+			},
+			beforeUsage,
+			activatedAt,
+		);
+		if (!host.isSerialTask(target)) {
+			hooks.ensureActiveUsageBuckets(target, pending.generation, beforeUsage, { now: activatedAt });
+		}
+
+		const earlyGate = hooks.startRefusal(taskId, pending, SETTLE_STATES);
+		if (earlyGate?.kind === "stale") {
+			if (!active()) return;
+			abandonScheduledRun(host, hooks, taskId, pending, earlyGate.reason);
+			return;
+		}
+		if (isolation.isolation) await host.pool.setMemberDir(target, isolation.record.path, isolation.lockFile);
+		else if (host.isWriteTask(target) && pending.readOnly !== true) beforeMainTree = snapshotWorkingTree(host.cwd);
+		if (pending.readOnly) {
+			await host.pool.setMemberTaskReadOnly?.(target, true);
+		}
+		const activeWriteScope = normalizeWriteScopeList(
+			host.assignedTasks.get(taskId)?.brief?.writeScope ?? pending.writeScope,
+		);
+		if (activeWriteScope.length > 0 && !pending.readOnly) {
+			appliedWriteScope = true;
+			await host.pool.setMemberWriteScope?.(target, activeWriteScope);
+		}
+		if (!active()) {
+			if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+			return;
+		}
+		const currentAssigned = host.assignedTasks.get(taskId);
+		const needsWorktreeBranch =
+			isolation.isolation && currentAssigned?.worktreeBranch !== isolation.record.branch;
+		const needsActivation =
+			pending.reworkPrompt !== undefined || currentAssigned?.state === "queued" || needsWorktreeBranch;
+		if (needsActivation) {
+			let activateRefusal: string | undefined;
+			hooks.mutateAssignedTasks((tasks, markDirty) => {
+				const assigned = tasks.get(taskId);
+				activateRefusal = hooks.ownershipOfRow(assigned, pending, START_STATES);
+				if (activateRefusal !== undefined || !assigned) return;
+				assigned.state = "active";
+				if (isolation.isolation) assigned.worktreeBranch = isolation.record.branch;
+				markDirty();
+			});
+			if (activateRefusal !== undefined) {
+				if (!active()) return;
+				abandonScheduledRun(host, hooks, taskId, pending, activateRefusal);
+				return;
+			}
+		}
+		await host.syncMemberContext(target, true);
+		(pending as PendingWithDir).dirReady = true;
+		const { prompt, nextSnapshot, consumedTimeout } = composeTaskPromptForHost(host, hooks, taskId, pending, member, prior);
+		if (!active()) {
+			if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+			return;
+		}
+		const taskAssigner = pending.assigner ?? (pending.sender === "user" ? "user" : "boss");
+		const taskStreaming: "steer" | "followUp" = isSuperiorOf(host.team, taskAssigner, member)
+			? "steer"
+			: "followUp";
+		const beforeRun = hooks.startRefusal(taskId, pending, START_STATES);
+		if (beforeRun?.kind === "stale") {
+			if (!active()) return;
+			abandonScheduledRun(host, hooks, taskId, pending, beforeRun.reason);
+			return;
+		}
+		if (consumedTimeout && hooks.lastTimeoutByMember.get(target) === consumedTimeout) {
+			hooks.lastTimeoutByMember.delete(target);
+		}
+		let crashedOnFirstTry = false;
+		try {
+			outcome = await host.pool.runTask(
+				target,
+				prompt,
+				host.config.taskTimeoutMs,
+				cancellation.signal,
+				host.config.maxTaskDurationMs,
+				taskStreaming,
+			);
+			if (outcome.status === "failed" && outcome.crash === true) {
+				crashedOnFirstTry = true;
+			}
+		} catch {
+			crashedOnFirstTry = true;
+		}
+		if (crashedOnFirstTry) {
+			if (!active()) {
+				if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+				return;
+			}
+			retries += 1;
+			host.tracker.markDead(target);
+			const beforeRetry = hooks.startRefusal(taskId, pending, START_STATES, { allowReportedDone: false });
+			if (beforeRetry !== undefined) {
+				const retryRefusal =
+					beforeRetry.kind === "delivered"
+						? "the task was reported done while the first round was crashing; the report is on the ledger"
+						: beforeRetry.reason;
+				host.onWarning(`Task ${taskId} was not re-run in this round: ${retryRefusal}`);
+				dropActivatedUsage(host, taskId, pending);
+				hooks.releaseQueueSlot(taskId, pending);
+				hooks.notifyWaitersTaskEnded([{ taskId, target, assigner: pending.assigner }], {
+					kind: "cancelled",
+					reason: retryRefusal,
+				});
+				host.onChange();
+				return;
+			}
+			outcome = await host.pool.runTask(
+				target,
+				prompt,
+				host.config.taskTimeoutMs,
+				cancellation.signal,
+				host.config.maxTaskDurationMs,
+				taskStreaming,
+			);
+		}
+		if (outcome.status !== "failed") {
+			host.memberSnapshots.set(target, nextSnapshot);
+		}
+	} catch (error) {
+		outcome = { status: "failed", text: "", error: (error as Error).message };
+	} finally {
+		if (isolation.isolation && !host.stopped) {
+			try {
+				cleanupWarning = await host.releaseWorktree(target);
+			} catch (error) {
+				cleanupWarning = `The member directory could not be restored: ${(error as Error).message}. The isolated directory stays protected; accept it after the member leaves.`;
+			}
+		}
+		if (pending.readOnly) {
+			await host.pool.setMemberTaskReadOnly?.(target, false).catch(() => {});
+		}
+		if (appliedWriteScope || pending.writeScope?.length || host.assignedTasks.get(taskId)?.brief?.writeScope?.length) {
+			await host.pool.setMemberWriteScope?.(target, undefined).catch(() => {});
+		}
+		host.worktrees.writers.delete(taskId);
+		if (!isolation.isolation && !host.stopped && host.worktrees.isBound(target)) {
+			const home = host.homeWorktreeOf(target);
+			if (!home || host.worktrees.boundDirOf(target) !== home.path) {
+				await host.reconcileHomeBinding(target).catch(() => {});
+			}
+		}
+		releaseMainWriter?.();
+		if (
+			(cancellation.signal.aborted || pending.settledByFinish) &&
+			!host.stopped &&
+			!host.isPaused &&
+			host.tracker.get(target)?.taskId === taskId
+		) {
+			host.tracker.finish(target, cancellation.signal.aborted && !pending.settledByFinish ? "cancelled" : undefined);
+		}
+	}
+	if (active() && !pending.settledByFinish) {
+		const wasLinkedReviewTask = Boolean(host.assignedTasks.get(taskId)?.reviewOf);
+		settleTaskOutcomeForHost(host, hooks, {
+			taskId,
+			pending,
+			reportPath,
+			startedAt,
+			memberRole,
+			memberDepartment,
+			memberModel,
+			beforeUsage,
+			isolation,
+			beforeMainTree,
+			outcome,
+			cleanupWarning,
+			retries,
+		});
+		const wasAutoClosedMemberTask =
+			(memberRole === "explorer" || wasLinkedReviewTask) &&
+			!host.assignedTasks.has(taskId);
+		if (
+			wasAutoClosedMemberTask &&
+			!host.stopped &&
+			!host.closing &&
+			!host.isPaused &&
+			!cancellation.signal.aborted
+		) {
+			const tempRelease = await host
+				.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
+				.catch(() => ({ released: false as const }));
+			if (!tempRelease.released && memberRole === "explorer") {
+				await host.pool.resetExplorerContext?.(target, { maxChars: EXPLORER_SEED_MAX_CHARS }).catch(() => undefined);
+			}
+		}
+	} else if (
+		!pending.settledByFinish &&
+		cancellation.signal.aborted &&
+		!(host.pending.get(taskId) !== undefined && host.pending.get(taskId) !== pending)
+	) {
+		settleDeliveredReportForHost(host, hooks, { taskId, pending, reportPath, startedAt, cleanupWarning });
+	}
+	if (host.stopped || host.closing) return;
+	requeueSurvivingConcurrentTasksForHost(host, hooks, target);
+}
