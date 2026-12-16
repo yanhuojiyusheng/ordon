@@ -23,6 +23,14 @@ export const DIRECT = "";
 const LEGACY_DIRECT = new Set(["general", "全局", "默认"]);
 
 /**
+ * Names reserved to mean "boss direct" by move targets (`runtime-roster` treats the English `direct` keyword and its Chinese alias as boss-direct).
+ *
+ * New departments must not take them, but old data may already hold a department with such a name: keeping them out of
+ * `LEGACY_DIRECT` means `migrateDirect()` neither deletes nor rewrites those existing departments on load.
+ */
+const RESERVED_DIRECT = new Set(["direct", "直属"]);
+
+/**
  * Keys on the JavaScript prototype (a fixed table, not the prototype-chain-dependent check like `name in {}`).
  *
  * Why it must be blocked: department names are used as dictionary keys (`departments`, `vacated` in `handover.json`),
@@ -365,6 +373,9 @@ export function assertDepartmentName(raw: string | undefined): string {
 		throw new TeamError(`department name cannot be a JavaScript prototype key: ${name}`, "");
 	}
 	if (name.length > 24) throw new TeamError(`department name too long (≤24 characters): ${name}`, "");
+	if (RESERVED_DIRECT.has(name)) {
+		throw new TeamError(`"${name}" is reserved for boss direct reports: leave the department name blank for a boss direct report`, "");
+	}
 	if (LEGACY_DIRECT.has(name)) {
 		throw new TeamError(`"${name}" is not a department name: leave it blank for a boss direct report`, "");
 	}

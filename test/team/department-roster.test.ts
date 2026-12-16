@@ -226,6 +226,47 @@ it("departments: persisted across tasks, the legacy general department migrates 
 	rmSync(dir, { recursive: true, force: true });
 });
 
+it("departments: reserved-direct keywords are rejected for new departments, while existing data with such a department still loads unchanged", () => {
+	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-reserved-")));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "m1", codename: "Nel", role: "manager", department: "" }]);
+	for (const reserved of ["direct", "直属"]) {
+		let threw = "";
+		try {
+			createDepartment(team, paths, { name: reserved, manager: "m1" });
+		} catch (error) {
+			threw = (error as Error).message;
+		}
+		expect(/reserved/i.test(threw), `creating a department named ${reserved} must be rejected as reserved: ${threw}`).toBeTruthy();
+		expect(!checkDepartments(team, [{ name: "w1", role: "worker", department: reserved }]).ok, `hiring into a new department named ${reserved} must be rejected`).toBeTruthy();
+		expect(!team.departments.some((dept) => dept.name === reserved), `no ${reserved} department may be created`).toBeTruthy();
+	}
+// Old data may already hold a department with a reserved direct name: loading and migrateDirect must preserve it untouched.
+	const legacy = {
+		version: 1,
+		createdAt: new Date().toISOString(),
+		root: dir,
+		departments: [
+			{ name: "direct", manager: "d1", members: ["d1", "d2"] },
+			{ name: "直属", manager: "z1", members: ["z1"] },
+		],
+		members: {
+			d1: { name: "d1", codename: "Dora", role: "manager", department: "direct", hiredAt: "", sessionFile: "" },
+			d2: { name: "d2", codename: "Duke", role: "worker", department: "direct", hiredAt: "", sessionFile: "" },
+			z1: { name: "z1", codename: "Zed", role: "worker", department: "直属", hiredAt: "", sessionFile: "" },
+		},
+	};
+	writeFileSync(paths.team, JSON.stringify(legacy));
+	const loaded = loadTeam(paths);
+	expect(!migrateDirect(loaded), "existing direct-named departments are not legacy migration targets").toBeTruthy();
+	expect(loaded.departments.map((dept) => dept.name).sort().join(","), "existing direct/直属 departments must survive loading").toBe("direct,直属");
+	expect(departmentOf(memberOf(loaded, "d2")), "members of an existing direct-named department must not be detached to boss-direct").toBe("direct");
+	expect(departmentOf(memberOf(loaded, "z1")), "members of an existing 直属 department must not be detached to boss-direct").toBe("直属");
+	rmSync(dir, { recursive: true, force: true });
+});
+
 it("departments: legacy Chinese global/default aliases also migrate to boss-direct (Chinese compatibility is not lost to the English migration)", () => {
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-dept-alias-")));
 	const paths = stewardPaths(dir);
