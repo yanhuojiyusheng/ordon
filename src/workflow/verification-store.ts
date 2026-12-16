@@ -5,7 +5,7 @@
  * `MAX_VERIFICATION_ENTRIES` newest entries, deduplicated per `(relCwd, normalizedCommand)`).
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
@@ -62,6 +62,13 @@ export function recordTaskVerification(
 	};
 
 	const current = readTaskVerification(paths, taskId);
+	const priorSameCmd = current.entries.find(
+		(existing) => existing.relCwd === sanitized.relCwd && existing.normalizedCommand === sanitized.normalizedCommand,
+	);
+	if (priorSameCmd && priorSameCmd.fingerprint === sanitized.fingerprint) {
+		sanitized.repeatCount = (priorSameCmd.repeatCount ?? 0) + 1;
+		sanitized.repeatDurationMs = (priorSameCmd.repeatDurationMs ?? 0) + sanitized.durationMs;
+	}
 	const deduped = current.entries.filter(
 		(existing) => !(existing.relCwd === sanitized.relCwd && existing.normalizedCommand === sanitized.normalizedCommand),
 	);
@@ -89,4 +96,28 @@ export function clearTaskVerification(paths: Pick<StewardPaths, "root">, taskId:
 	} catch {
 		// Best-effort cleanup.
 	}
+}
+
+/** Read all persisted per-task verification ledgers under `<stewardRoot>/verification/` (read-only, best-effort). */
+export function readAllTaskVerifications(paths: Pick<StewardPaths, "root">): WorktreeVerificationLedger[] {
+	const dir = join(paths.root, "verification");
+	if (!existsSync(dir)) return [];
+	let files: string[];
+	try {
+		files = readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+	} catch {
+		return [];
+	}
+	const out: WorktreeVerificationLedger[] = [];
+	for (const file of files) {
+		try {
+			const raw = JSON.parse(readFileSync(join(dir, file), "utf8")) as unknown;
+			const fallbackId = file.slice(0, -5);
+			const ledger = normalizeVerificationLedgerLenient(raw, fallbackId);
+			if (ledger && ledger.entries.length > 0) out.push(ledger);
+		} catch {
+			// Skip unreadable or corrupt verification ledgers.
+		}
+	}
+	return out;
 }

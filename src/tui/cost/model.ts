@@ -9,6 +9,11 @@ import {
 import { taskDisplayTitle } from "../../workflow/brief.js";
 import { cacheHitRate, formatDuration, normalizeUsage, summarizeTaskMetrics } from "../../workflow/metrics.js";
 import {
+	analyzeSchedulingCost,
+	type BossSchedulingCategoryKey,
+	type SchedulingCostAnalysis,
+} from "../../workflow/scheduling-cost.js";
+import {
 	summarizeTokenTrace,
 	type AgentTraceSummary,
 	type TokenTraceRecord,
@@ -106,6 +111,10 @@ export function parseCostArgs(restText: string): CostArgResult {
 		} else if (
 			tok === "diag" ||
 			tok === "diagnostics" ||
+			tok === "boss" ||
+			tok === "schedule" ||
+			tok === "sched" ||
+			tok === "scheduling" ||
 			tok === "tools" ||
 			tok === "tool" ||
 			tok === "edges" ||
@@ -360,6 +369,12 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 
 	const recentTurns = [...input.traces].sort((a, b) => b.ts - a.ts).slice(0, 200);
 	const { rows: goalRows, rootCount: goalRootCount } = buildCostGoalRows(input);
+	const scheduling = analyzeSchedulingCost({
+		traces: input.traces,
+		metrics: input.metrics,
+		taskHistory: input.taskHistory,
+		verifications: input.verifications,
+	});
 
 	return {
 		generatedAt: now,
@@ -373,6 +388,7 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 		metricsSummary,
 		traceSummary,
 		activity,
+		scheduling,
 		recentTurns,
 		allTraces: input.traces.slice(),
 		goalRows,
@@ -783,6 +799,119 @@ export function renderActivityPlain(activity: TeamActivitySnapshot, lang: Stewar
 	if (signals.length > 0) {
 		lines.push(`  ${signals.join(" · ")}`);
 	}
+	return lines;
+}
+
+export function bossSchedulingCategoryLabel(key: BossSchedulingCategoryKey, lang: StewardLanguage = "en"): string {
+	switch (key) {
+		case "planning":
+			return pickLang(lang, { en: "Task planning", zh: "任务规划" });
+		case "dispatch":
+			return pickLang(lang, { en: "Task dispatch", zh: "任务派发" });
+		case "read_reports":
+			return pickLang(lang, { en: "Read reports", zh: "读取交付报告" });
+		case "status_injection":
+			return pickLang(lang, { en: "Status injection", zh: "重复状态注入" });
+		case "diff_review":
+			return pickLang(lang, { en: "Diff review", zh: "Diff 审查" });
+		case "wait_wake":
+			return pickLang(lang, { en: "Wait & wake", zh: "等待唤醒" });
+		case "accept_merge":
+			return pickLang(lang, { en: "Accept & merge", zh: "验收与合并" });
+		case "user_comm":
+			return pickLang(lang, { en: "User comms", zh: "用户沟通" });
+	}
+}
+
+function fmtCompactTok(tokens: number): string {
+	const n = Math.max(0, Math.round(tokens));
+	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+	if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
+	if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+	return String(n);
+}
+
+function fmtCompactUsd(cost: number): string {
+	if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
+	if (cost >= 1) return `$${cost.toFixed(2)}`;
+	if (cost >= 0.01) return `$${cost.toFixed(3)}`;
+	return `$${cost.toFixed(4)}`;
+}
+
+/** Render a concise plain-text Boss scheduling cost breakdown & KPIs appended to `/steward cost --plain`. */
+export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang: StewardLanguage = "en"): string[] {
+	const { kpis } = analysis;
+	if (!analysis.hasBossTurns && kpis.totalVerifyRuns === 0) return [];
+	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
+	const pct = (v: number | undefined): string => (v === undefined ? "-" : `${Math.round(v * 100)}%`);
+	const lines: string[] = [t("Boss scheduling cost breakdown:", "Boss 调度成本分析：")];
+
+	if (analysis.hasBossTurns) {
+		const nonZero = analysis.categories.filter((c) => c.turns > 0).sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
+		for (const cat of nonZero) {
+			const label = bossSchedulingCategoryLabel(cat.key, lang);
+			lines.push(
+				t(
+					`  ${label}: ${fmtCompactTok(cat.tokens)} tok (${pct(cat.tokenShare)}) · ${fmtCompactUsd(cat.cost)} · ${cat.turns} turns`,
+					`  ${label}：${fmtCompactTok(cat.tokens)} tok（${pct(cat.tokenShare)}）· ${fmtCompactUsd(cat.cost)} · ${cat.turns} 轮`,
+				),
+			);
+		}
+
+		const avgIn = kpis.avgInputPerWake !== undefined ? fmtCompactTok(kpis.avgInputPerWake) : "-";
+		const avgUncached = kpis.avgUncachedInputPerWake !== undefined ? fmtCompactTok(kpis.avgUncachedInputPerWake) : "-";
+		lines.push(
+			t(
+				`  Avg input / wake: ${avgIn} tok (uncached ${avgUncached} tok) · wakes: ${kpis.bossTurns}`,
+				`  每次唤醒平均输入：${avgIn} tok（未缓存 ${avgUncached} tok）· 共 ${kpis.bossTurns} 次唤醒`,
+			),
+		);
+
+		if (kpis.completedTasks > 0 && kpis.costPerCompletedTask !== undefined && kpis.tokensPerCompletedTask !== undefined) {
+			lines.push(
+				t(
+					`  Scheduling / completed task (${kpis.completedTasks}): ${fmtCompactUsd(kpis.costPerCompletedTask)} · ${fmtCompactTok(kpis.tokensPerCompletedTask)} tok`,
+					`  单任务调度成本（${kpis.completedTasks} 项完工）：${fmtCompactUsd(kpis.costPerCompletedTask)} · ${fmtCompactTok(kpis.tokensPerCompletedTask)} tok`,
+				),
+			);
+		}
+
+		const statusMode = kpis.statusMeasurementMode === "estimated" ? t(" (est.)", "（估算）") : "";
+		lines.push(
+			t(
+				`  Repeated status share: ${pct(kpis.repeatedStatusTokenShare)} (${fmtCompactTok(kpis.repeatedStatusTokens)} tok${statusMode}) · No-op wakes: ${kpis.noopWakes} (${pct(kpis.noopWakeRate)}, ${fmtCompactUsd(kpis.noopWakeCost)})`,
+				`  重复状态消息占比：${pct(kpis.repeatedStatusTokenShare)}（${fmtCompactTok(kpis.repeatedStatusTokens)} tok${statusMode}）· 无效唤醒：${kpis.noopWakes} 次（${pct(kpis.noopWakeRate)}，${fmtCompactUsd(kpis.noopWakeCost)}）`,
+			),
+		);
+
+		if (kpis.reviewTokens > 0 || kpis.devTokens > 0) {
+			const ratioText = kpis.reviewToDevRatio !== undefined ? pct(kpis.reviewToDevRatio) : "-";
+			lines.push(
+				t(
+					`  Review / dev cost: ${pct(kpis.reviewCostShare)} of total (${fmtCompactUsd(kpis.reviewCost)} vs dev ${fmtCompactUsd(kpis.devCost)}, ratio ${ratioText})`,
+					`  审查成本占比：占总费用 ${pct(kpis.reviewCostShare)}（审查 ${fmtCompactUsd(kpis.reviewCost)} / 开发 ${fmtCompactUsd(kpis.devCost)}，相对开发 ${ratioText}）`,
+				),
+			);
+		}
+
+		const uncachedEst = kpis.uncachedCostExact ? "" : t(" (est.)", "（估算）");
+		lines.push(
+			t(
+				`  Cache hit: boss ${pct(kpis.bossCacheHitRate)} / team ${pct(kpis.overallCacheHitRate)} · Uncached input cost: boss ${fmtCompactUsd(kpis.bossUncachedInputCost)} / team ${fmtCompactUsd(kpis.overallUncachedInputCost)}${uncachedEst}`,
+				`  缓存命中率：Boss ${pct(kpis.bossCacheHitRate)} / 全局 ${pct(kpis.overallCacheHitRate)} · 实际未缓存输入成本：Boss ${fmtCompactUsd(kpis.bossUncachedInputCost)} / 全局 ${fmtCompactUsd(kpis.overallUncachedInputCost)}${uncachedEst}`,
+			),
+		);
+	}
+
+	if (kpis.totalVerifyRuns > 0) {
+		lines.push(
+			t(
+				`  Duplicate verifications: ${kpis.duplicateVerifyRuns}/${kpis.totalVerifyRuns} runs · wasted ${formatDuration(kpis.duplicateVerifyDurationMs)} (of ${formatDuration(kpis.totalVerifyDurationMs)})`,
+				`  重复验证耗时：${formatDuration(kpis.duplicateVerifyDurationMs)}（重复 ${kpis.duplicateVerifyRuns}/${kpis.totalVerifyRuns} 次，总验证 ${formatDuration(kpis.totalVerifyDurationMs)}）`,
+			),
+		);
+	}
+
 	return lines;
 }
 

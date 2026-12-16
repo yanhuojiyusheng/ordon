@@ -405,8 +405,8 @@ const HELP_ENTRIES = {
 		],
 		details: [
 			h(
-				"Optional initial tab: `overview`(1) summary, `team`(2) efficiency swimlane & bottlenecks, `agents`(3) members, `goals`(4) goal tree, `diag`(5) diagnostics (cache/tools/comms), `turns`(6) turn stream.",
-				"可选初始页签：`overview`(1) 总览、`team`(2) 团队效能与泳道、`agents`(3) 成员、`goals`(4) 目标树、`diag`(5) 诊断（缓存/工具/沟通）、`turns`(6) 回合流水。",
+				"Optional initial tab: `overview`(1) summary, `team`(2) efficiency swimlane & bottlenecks, `agents`(3) members, `goals`(4) goal tree, `diag`(5) diagnostics (boss scheduling breakdown, cache/tools/comms; aliases `boss`/`sched`), `turns`(6) turn stream.",
+				"可选初始页签：`overview`(1) 总览、`team`(2) 团队效能与泳道、`agents`(3) 成员、`goals`(4) 目标树、`diag`(5) 诊断（Boss 调度成本细分与效率指标、缓存/工具/沟通；别名 `boss`/`sched`）、`turns`(6) 回合流水。",
 			),
 			h(
 				"Offline logs can also be analyzed with the terminal script: `pnpm analyze:tokens -- --team <team>`.",

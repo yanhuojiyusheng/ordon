@@ -1,0 +1,735 @@
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { describe, expect, it } from "vitest";
+import {
+	extractAssistantAction,
+	extractStatusInjectionStats,
+	SessionTraceTracker,
+} from "../../src/rack/trace-extract.ts";
+import {
+	buildCostSnapshot,
+	parseCostArgs,
+	renderBossSchedulingPlain,
+	renderCostView,
+	type CostViewState,
+} from "../../src/tui/cost/index.ts";
+import { createPalette, type ViewThemeLike } from "../../src/tui/view/palette.ts";
+import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
+import {
+	analyzeSchedulingCost,
+	BOSS_SCHEDULING_CATEGORY_ORDER,
+	classifyBossTurnCategory,
+	isNoopBossWake,
+} from "../../src/workflow/scheduling-cost.ts";
+import {
+	appendTokenTrace,
+	readTokenTrace,
+	type TokenTraceRecord,
+} from "../../src/workflow/token-trace.ts";
+import type { WorktreeVerificationLedger } from "../../src/workflow/verification.ts";
+import {
+	readAllTaskVerifications,
+	readTaskVerification,
+	recordTaskVerification,
+} from "../../src/workflow/verification-store.ts";
+import { freshProject } from "../helpers/fixture.ts";
+
+const fakeTheme: ViewThemeLike = {
+	appearance: "dark",
+	getColorMode: () => "truecolor",
+	getFgAnsi: () => "",
+};
+
+function makeTurn(overrides: {
+	agent?: Partial<TokenTraceRecord["agent"]>;
+	trigger?: Partial<TokenTraceRecord["trigger"]>;
+	action?: Partial<TokenTraceRecord["action"]>;
+	usage?: Partial<TokenTraceRecord["usage"]>;
+	cache?: TokenTraceRecord["cache"];
+	ts?: number;
+	turnIndex?: number;
+	kind?: TokenTraceRecord["kind"];
+}): TokenTraceRecord {
+	const input = overrides.usage?.input ?? 1000;
+	const cacheRead = overrides.usage?.cacheRead ?? 8000;
+	const cacheWrite = overrides.usage?.cacheWrite ?? 0;
+	const output = overrides.usage?.output ?? 200;
+	const total = overrides.usage?.total ?? input + cacheRead + cacheWrite + output;
+	const cost = overrides.usage?.cost ?? 0.05;
+	return {
+		version: 1,
+		kind: overrides.kind ?? "turn",
+		ts: overrides.ts ?? 1_760_000_000_000,
+		turnIndex: overrides.turnIndex ?? 0,
+		agent: {
+			name: overrides.agent?.name ?? "boss",
+			codename: overrides.agent?.codename ?? "前台",
+			role: overrides.agent?.role ?? "boss",
+			department: overrides.agent?.department ?? "",
+		},
+		trigger: {
+			kind: "user",
+			from: "user",
+			...overrides.trigger,
+		},
+		action: {
+			stopReason: "toolUse",
+			textChars: 60,
+			thinkingChars: 0,
+			toolCalls: [],
+			...overrides.action,
+		},
+		usage: {
+			input,
+			cacheRead,
+			cacheWrite,
+			output,
+			total,
+			cost,
+			...(overrides.usage?.costBreakdown ? { costBreakdown: overrides.usage.costBreakdown } : {}),
+		},
+		...(overrides.cache ? { cache: overrides.cache } : {}),
+		compression: { kind: "none" },
+		durationMs: 1200,
+	};
+}
+
+describe("trace-extract subAction and status-injection metrics (M13-safe)", () => {
+	it("extracts whitelisted subActions without leaking arbitrary arguments or secrets", () => {
+		const action = extractAssistantAction({
+			content: [
+				{
+					type: "toolCall",
+					name: "worktree",
+					arguments: { action: "show", taskId: "t-1", files: ["/secret/token=abc123"] },
+				},
+				{
+					type: "toolCall",
+					name: "worktree",
+					arguments: { action: "rm -rf /secret/evil" },
+				},
+				{
+					type: "toolCall",
+					name: "get_task",
+					arguments: { section: "ready" },
+				},
+				{
+					type: "toolCall",
+					name: "create_task",
+					arguments: { target: "chen", reviewOf: "t-1", goal: "secret goal" },
+				},
+				{
+					type: "toolCall",
+					name: "create_task",
+					arguments: { target: "boss", goal: "root goal" },
+				},
+				{
+					type: "toolCall",
+					name: "finish_task",
+					arguments: { taskId: "t-1", merge: true },
+				},
+			],
+		});
+
+		expect(action.toolCalls.map((tc) => [tc.name, tc.subAction])).toEqual([
+			["worktree", "show"],
+			["worktree", undefined],
+			["get_task", "ready"],
+			["create_task", "review"],
+			["create_task", "boss"],
+			["finish_task", "merge"],
+		]);
+		expect(JSON.stringify(action)).not.toContain("secret");
+		expect(JSON.stringify(action)).not.toContain("abc123");
+	});
+
+	it("tracks statusInjectChars and repeatedStatusChars across turns and round-trips through token-trace.jsonl", () => {
+		const proj = freshProject("sched-trace-roundtrip");
+		const tracker = new SessionTraceTracker();
+		const statusMsg = [
+			"[deliver v1 from bai]",
+			"Summary: fixed auth",
+			"",
+			"[Capacity] W 1/4 · R 0/2",
+			"",
+			"[READY]",
+			"ACCEPT (1)",
+			"  t-1  bai  fixed auth",
+		].join("\n");
+
+		// Turn 0: first time seeing [Capacity] and [READY] -> statusInjectChars > 0, repeatedStatusChars === 0
+		tracker.onContext([{ role: "user", content: statusMsg }], false);
+		tracker.onTurnStart(false, 1000);
+		const t0 = tracker.onAssistantMessageEnd(
+			{
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", name: "worktree", arguments: { action: "show", taskId: "t-1" } }],
+				usage: { input: 500, output: 100, cacheRead: 4000, cacheWrite: 0, totalTokens: 4600, cost: { total: 0.02 } },
+			},
+			{ now: 1500 },
+		);
+		expect(t0).toBeDefined();
+		expect(t0!.trigger.inboundChars).toBe(statusMsg.length);
+		expect(t0!.trigger.statusInjectChars).toBeGreaterThan(30);
+		expect(t0!.trigger.repeatedStatusChars).toBeUndefined();
+		expect(t0!.action.toolCalls[0]?.subAction).toBe("show");
+
+		// Turn 1: identical [Capacity] and [READY] re-injected -> repeatedStatusChars > 0
+		const secondMsg = [
+			"[Tail-alert] idle capacity",
+			"",
+			"[Capacity] W 1/4 · R 0/2",
+			"",
+			"[READY]",
+			"ACCEPT (1)",
+			"  t-1  bai  fixed auth",
+		].join("\n");
+		tracker.onContext([{ role: "assistant", content: "ok" }, { role: "user", content: secondMsg }], false);
+		tracker.onTurnStart(false, 2000);
+		const t1 = tracker.onAssistantMessageEnd(
+			{
+				role: "assistant",
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", name: "wait", arguments: {} }],
+				usage: { input: 400, output: 40, cacheRead: 4600, cacheWrite: 0, totalTokens: 5040, cost: { total: 0.015 } },
+			},
+			{ now: 2300 },
+		);
+		expect(t1).toBeDefined();
+		expect(t1!.trigger.statusInjectChars).toBeGreaterThan(50);
+		expect(t1!.trigger.repeatedStatusChars).toBeGreaterThan(30);
+		expect(t1!.trigger.repeatedStatusChars!).toBeLessThanOrEqual(t1!.trigger.statusInjectChars!);
+
+		// Re-anchored steward-context is also measured
+		const reanchorStats = extractStatusInjectionStats(
+			[
+				{ role: "assistant", content: "done" },
+				{ customType: "steward-context", content: "[STEWARD ACTIVE]\n[TEAM] bai: idle" },
+			],
+			true,
+			new Set<string>(),
+		);
+		expect(reanchorStats.statusInjectChars).toBeGreaterThan(20);
+
+		// Persist & read back through token-trace.jsonl
+		const rec: TokenTraceRecord = {
+			version: 1,
+			agent: { name: "boss", codename: "前台", role: "boss", department: "" },
+			...t1!,
+		};
+		expect(appendTokenTrace(proj.paths, rec)).toBe(true);
+		const loaded = readTokenTrace(proj.paths);
+		expect(loaded).toHaveLength(1);
+		expect(loaded[0]!.trigger.inboundChars).toBe(t1!.trigger.inboundChars);
+		expect(loaded[0]!.trigger.statusInjectChars).toBe(t1!.trigger.statusInjectChars);
+		expect(loaded[0]!.trigger.repeatedStatusChars).toBe(t1!.trigger.repeatedStatusChars);
+	});
+});
+
+describe("verification-store repeat execution tracking", () => {
+	it("accumulates repeatCount and repeatDurationMs on identical fingerprint and resets when worktree changes", () => {
+		const proj = freshProject("sched-verify-repeat");
+		recordTaskVerification(proj.paths, "t-100", {
+			command: "pnpm exec tsc --noEmit",
+			relCwd: ".",
+			fingerprint: "fp-aaa",
+			ok: true,
+			exitCode: 0,
+			durationMs: 4200,
+			source: "worker",
+			actor: "bai",
+			at: 1000,
+		});
+		recordTaskVerification(proj.paths, "t-100", {
+			command: "pnpm exec tsc --noEmit",
+			relCwd: ".",
+			fingerprint: "fp-aaa",
+			ok: true,
+			exitCode: 0,
+			durationMs: 3900,
+			source: "reviewer",
+			actor: "chen",
+			at: 2000,
+		});
+		recordTaskVerification(proj.paths, "t-100", {
+			command: "pnpm exec tsc --noEmit",
+			relCwd: ".",
+			fingerprint: "fp-aaa",
+			ok: true,
+			exitCode: 0,
+			durationMs: 4100,
+			source: "host",
+			at: 3000,
+		});
+
+		const afterRepeats = readTaskVerification(proj.paths, "t-100");
+		expect(afterRepeats.entries).toHaveLength(1);
+		expect(afterRepeats.entries[0]!.repeatCount).toBe(2);
+		expect(afterRepeats.entries[0]!.repeatDurationMs).toBe(8000);
+
+		// Another task with the exact same fingerprint (e.g. separate review task)
+		recordTaskVerification(proj.paths, "t-101", {
+			command: "pnpm exec tsc --noEmit",
+			relCwd: ".",
+			fingerprint: "fp-aaa",
+			ok: true,
+			exitCode: 0,
+			durationMs: 3500,
+			source: "reviewer",
+			actor: "yu",
+			at: 4000,
+		});
+
+		const all = readAllTaskVerifications(proj.paths);
+		expect(all).toHaveLength(2);
+
+		// Fingerprint changes -> repeat counters reset for the new content
+		recordTaskVerification(proj.paths, "t-100", {
+			command: "pnpm exec tsc --noEmit",
+			relCwd: ".",
+			fingerprint: "fp-bbb",
+			ok: true,
+			exitCode: 0,
+			durationMs: 4000,
+			source: "worker",
+			at: 5000,
+		});
+		const afterChange = readTaskVerification(proj.paths, "t-100");
+		expect(afterChange.entries[0]!.repeatCount).toBeUndefined();
+		expect(afterChange.entries[0]!.repeatDurationMs).toBeUndefined();
+	});
+});
+
+describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
+	it("classifies all 8 Boss categories mutually exclusively and computes all 7 efficiency KPIs accurately", () => {
+		const traces: TokenTraceRecord[] = [
+			// 1. planning: Boss creates root task + plan
+			makeTurn({
+				turnIndex: 0,
+				trigger: { kind: "user", from: "user", inboundChars: 200 },
+				action: { toolCalls: [{ name: "plan", argsChars: 120 }, { name: "create_task", argsChars: 200, subAction: "boss" }] },
+				usage: {
+					input: 2000,
+					cacheRead: 6000,
+					cacheWrite: 0,
+					output: 300,
+					total: 8300,
+					cost: 0.04,
+					costBreakdown: { input: 0.02, cacheRead: 0.01, cacheWrite: 0, output: 0.01 },
+				},
+			}),
+			// 2. dispatch: Boss dispatches staff task
+			makeTurn({
+				turnIndex: 1,
+				trigger: { kind: "tool_result", from: "create_task" },
+				action: { toolCalls: [{ name: "create_task", argsChars: 400, subAction: "staff", target: "bai" }] },
+				usage: {
+					input: 1000,
+					cacheRead: 9000,
+					cacheWrite: 500,
+					output: 250,
+					total: 10_750,
+					cost: 0.05,
+					costBreakdown: { input: 0.015, cacheRead: 0.015, cacheWrite: 0.01, output: 0.01 },
+				},
+			}),
+			// 3. wait_wake: Boss waits after dispatch
+			makeTurn({
+				turnIndex: 2,
+				trigger: { kind: "tool_result", from: "create_task" },
+				action: { toolCalls: [{ name: "wait", argsChars: 2 }] },
+				usage: {
+					input: 400,
+					cacheRead: 10_600,
+					cacheWrite: 0,
+					output: 40,
+					total: 11_040,
+					cost: 0.02,
+					costBreakdown: { input: 0.006, cacheRead: 0.012, cacheWrite: 0, output: 0.002 },
+				},
+			}),
+			// 4. status_injection + no-op wake: tail_alert wakes Boss and Boss just re-waits
+			makeTurn({
+				turnIndex: 3,
+				trigger: {
+					kind: "receipt",
+					from: "tail_alert",
+					inboundChars: 800,
+					statusInjectChars: 800,
+					repeatedStatusChars: 800,
+				},
+				action: { textChars: 10, toolCalls: [{ name: "wait", argsChars: 2 }] },
+				usage: {
+					input: 800,
+					cacheRead: 11_000,
+					cacheWrite: 0,
+					output: 30,
+					total: 11_830,
+					cost: 0.03,
+					costBreakdown: { input: 0.012, cacheRead: 0.016, cacheWrite: 0, output: 0.002 },
+				},
+			}),
+			// 5. read_reports: member delivery report arrives, Boss reads deliverable
+			makeTurn({
+				turnIndex: 4,
+				trigger: {
+					kind: "report",
+					from: "bai",
+					inboundChars: 2000,
+					statusInjectChars: 600,
+					repeatedStatusChars: 400,
+				},
+				action: { toolCalls: [{ name: "read", argsChars: 80 }] },
+				usage: {
+					input: 1500,
+					cacheRead: 11_800,
+					cacheWrite: 0,
+					output: 120,
+					total: 13_420,
+					cost: 0.04,
+					costBreakdown: { input: 0.02, cacheRead: 0.015, cacheWrite: 0, output: 0.005 },
+				},
+			}),
+			// 6. diff_review: Boss runs worktree show
+			makeTurn({
+				turnIndex: 5,
+				trigger: { kind: "tool_result", from: "read" },
+				action: { toolCalls: [{ name: "worktree", argsChars: 50, subAction: "show" }] },
+				usage: {
+					input: 1200,
+					cacheRead: 13_400,
+					cacheWrite: 0,
+					output: 90,
+					total: 14_690,
+					cost: 0.06,
+					costBreakdown: { input: 0.025, cacheRead: 0.025, cacheWrite: 0, output: 0.01 },
+				},
+			}),
+			// 7. accept_merge: Boss accepts & merges
+			makeTurn({
+				turnIndex: 6,
+				trigger: { kind: "tool_result", from: "worktree" },
+				action: { toolCalls: [{ name: "finish_task", argsChars: 70, subAction: "merge", taskId: "t-1" }] },
+				usage: {
+					input: 1000,
+					cacheRead: 14_600,
+					cacheWrite: 0,
+					output: 110,
+					total: 15_710,
+					cost: 0.05,
+					costBreakdown: { input: 0.018, cacheRead: 0.022, cacheWrite: 0, output: 0.01 },
+				},
+			}),
+			// 8. user_comm: Boss summarizes to user
+			makeTurn({
+				turnIndex: 7,
+				trigger: { kind: "user", from: "user", inboundChars: 60 },
+				action: { stopReason: "stop", textChars: 450, toolCalls: [] },
+				usage: {
+					input: 500,
+					cacheRead: 15_600,
+					cacheWrite: 0,
+					output: 300,
+					total: 16_400,
+					cost: 0.03,
+					costBreakdown: { input: 0.008, cacheRead: 0.012, cacheWrite: 0, output: 0.01 },
+				},
+			}),
+			// Worker turn (dev spend)
+			makeTurn({
+				agent: { name: "bai", codename: "白", role: "worker", department: "eng" },
+				trigger: { kind: "task_assign", from: "boss" },
+				action: { toolCalls: [{ name: "edit", argsChars: 300 }] },
+				usage: {
+					input: 3000,
+					cacheRead: 10_000,
+					cacheWrite: 1000,
+					output: 1000,
+					total: 15_000,
+					cost: 0.4,
+					costBreakdown: { input: 0.1, cacheRead: 0.05, cacheWrite: 0.05, output: 0.2 },
+				},
+			}),
+			// Reviewer turn (review spend)
+			makeTurn({
+				agent: { name: "chen", codename: "陈", role: "reviewer", department: "qa" },
+				trigger: { kind: "task_assign", from: "boss" },
+				action: { toolCalls: [{ name: "deliver", argsChars: 200 }] },
+				usage: {
+					input: 2000,
+					cacheRead: 8000,
+					cacheWrite: 0,
+					output: 600,
+					total: 10_600,
+					cost: 0.14,
+					costBreakdown: { input: 0.06, cacheRead: 0.02, cacheWrite: 0, output: 0.06 },
+				},
+			}),
+		];
+
+		const metrics: TaskMetricRecord[] = [
+			{
+				version: 1,
+				taskId: "t-1",
+				member: "bai",
+				codename: "白",
+				role: "worker",
+				department: "eng",
+				status: "done",
+				worktree: true,
+				retries: 0,
+				startedAt: 1000,
+				finishedAt: 5000,
+				durationMs: 4000,
+				usage: { input: 3000, output: 1000, cacheRead: 10_000, cacheWrite: 1000, total: 15_000 },
+				cost: 0.4,
+			},
+			{
+				version: 1,
+				taskId: "t-2",
+				member: "chen",
+				codename: "陈",
+				role: "reviewer",
+				department: "qa",
+				status: "done",
+				worktree: false,
+				retries: 0,
+				startedAt: 5000,
+				finishedAt: 8000,
+				durationMs: 3000,
+				usage: { input: 2000, output: 600, cacheRead: 8000, cacheWrite: 0, total: 10_600 },
+				cost: 0.14,
+			},
+		];
+
+		const verifications: WorktreeVerificationLedger[] = [
+			{
+				version: 1,
+				taskId: "t-1",
+				entries: [
+					{
+						command: "pnpm exec tsc --noEmit",
+						normalizedCommand: "pnpm exec tsc --noEmit",
+						relCwd: ".",
+						fingerprint: "fp-same",
+						ok: true,
+						exitCode: 0,
+						durationMs: 5000,
+						source: "worker",
+						repeatCount: 1,
+						repeatDurationMs: 4500,
+						at: 2000,
+					},
+				],
+			},
+			{
+				version: 1,
+				taskId: "t-2",
+				entries: [
+					{
+						command: "pnpm exec tsc --noEmit",
+						normalizedCommand: "pnpm exec tsc --noEmit",
+						relCwd: ".",
+						fingerprint: "fp-same",
+						ok: true,
+						exitCode: 0,
+						durationMs: 4800,
+						source: "reviewer",
+						at: 6000,
+					},
+				],
+			},
+		];
+
+		const result = analyzeSchedulingCost({ traces, metrics, verifications });
+		expect(result.hasBossTurns).toBe(true);
+		expect(result.categories.map((c) => c.key)).toEqual([...BOSS_SCHEDULING_CATEGORY_ORDER]);
+		for (const cat of result.categories) {
+			expect(cat.turns, `category ${cat.key} should have 1 turn`).toBe(1);
+		}
+
+		// Mutually exclusive: sums match Boss totals exactly
+		const sumTokens = result.categories.reduce((acc, c) => acc + c.tokens, 0);
+		const sumCost = result.categories.reduce((acc, c) => acc + c.cost, 0);
+		expect(sumTokens).toBe(result.kpis.bossTotalTokens);
+		expect(sumCost).toBeCloseTo(result.kpis.bossTotalCost, 8);
+		expect(result.kpis.bossTurns).toBe(8);
+		expect(result.kpis.bossTotalCost).toBeCloseTo(0.32, 6);
+
+		// KPI 1: Avg input per wake
+		const expectedPromptSum =
+			8000 + 10_500 + 11_000 + 11_800 + 13_300 + 14_600 + 15_600 + 16_100;
+		expect(result.kpis.avgInputPerWake).toBeCloseTo(expectedPromptSum / 8, 4);
+		expect(result.kpis.avgUncachedInputPerWake).toBeCloseTo((8400 + 500) / 8, 4);
+
+		// KPI 2: Scheduling cost per completed task (2 completed staff tasks)
+		expect(result.kpis.completedTasks).toBe(2);
+		expect(result.kpis.costPerCompletedTask).toBeCloseTo(0.16, 6);
+		expect(result.kpis.tokensPerCompletedTask).toBeCloseTo(result.kpis.bossTotalTokens / 2, 4);
+
+		// KPI 3: Repeated status message token share (exact mode)
+		expect(result.kpis.statusMeasurementMode).toBe("exact");
+		expect(result.kpis.statusInjectTokens).toBe(Math.round((800 + 600) / 4));
+		expect(result.kpis.repeatedStatusTokens).toBe(Math.round((800 + 400) / 4));
+		expect(result.kpis.repeatedStatusTokenShare).toBeCloseTo(300 / 8900, 6);
+
+		// KPI 4: No-op wakes (only turn 3: tail_alert -> wait)
+		expect(result.kpis.noopWakes).toBe(1);
+		expect(result.kpis.noopWakeRate).toBeCloseTo(1 / 8, 6);
+		expect(result.kpis.noopWakeCost).toBeCloseTo(0.03, 6);
+
+		// KPI 5: Review cost vs total & dev cost (reviewer 0.14 + boss diff_review 0.06 = 0.20; dev = 0.40; total = 0.86)
+		expect(result.kpis.reviewCost).toBeCloseTo(0.2, 6);
+		expect(result.kpis.devCost).toBeCloseTo(0.4, 6);
+		expect(result.kpis.reviewCostShare).toBeCloseTo(0.2 / 0.86, 6);
+		expect(result.kpis.reviewToDevRatio).toBeCloseTo(0.2 / 0.4, 6);
+
+		// KPI 6: Cache hit rate & actual uncached input cost (exact costBreakdown)
+		expect(result.kpis.uncachedCostExact).toBe(true);
+		expect(result.kpis.bossCacheHitRate).toBeCloseTo(92_000 / (92_000 + 8900), 6);
+		expect(result.kpis.bossUncachedInputCost).toBeCloseTo(
+			0.02 + 0.015 + 0.01 + 0.006 + 0.012 + 0.02 + 0.025 + 0.018 + 0.008,
+			6,
+		);
+		expect(result.kpis.overallUncachedInputCost).toBeCloseTo(
+			result.kpis.bossUncachedInputCost + 0.15 + 0.06,
+			6,
+		);
+
+		// KPI 7: Duplicate verifications (1 in-task repeat 4500ms + 1 cross-task same fingerprint 4800ms = 2 runs, 9300ms)
+		expect(result.kpis.duplicateVerifyRuns).toBe(2);
+		expect(result.kpis.duplicateVerifyDurationMs).toBe(9300);
+		expect(result.kpis.totalVerifyRuns).toBe(3);
+		expect(result.kpis.totalVerifyDurationMs).toBe(5000 + 4500 + 4800);
+	});
+
+	it("handles legacy traces without statusInjectChars/costBreakdown and detects no-op wakes cleanly", () => {
+		const legacyTailWake = makeTurn({
+			trigger: { kind: "receipt", from: "tail_alert" },
+			action: { textChars: 0, toolCalls: [] },
+			usage: { input: 500, cacheRead: 4500, cacheWrite: 0, output: 10, total: 5010, cost: 0.02 },
+		});
+		const emptyUserPseudoWake = makeTurn({
+			trigger: { kind: "user", from: "user" },
+			action: { textChars: 0, toolCalls: [{ name: "wait", argsChars: 2 }] },
+			usage: { input: 200, cacheRead: 4800, cacheWrite: 0, output: 15, total: 5015, cost: 0.01 },
+		});
+		const errorWake = makeTurn({
+			trigger: { kind: "report", from: "bai" },
+			action: { stopReason: "error", textChars: 0, toolCalls: [] },
+			usage: { input: 300, cacheRead: 4700, cacheWrite: 0, output: 0, total: 5000, cost: 0.01 },
+		});
+
+		expect(classifyBossTurnCategory(legacyTailWake)).toBe("status_injection");
+		expect(isNoopBossWake(legacyTailWake)).toBe(true);
+		expect(isNoopBossWake(emptyUserPseudoWake)).toBe(true);
+		expect(isNoopBossWake(errorWake)).toBe(true);
+
+		const result = analyzeSchedulingCost({
+			traces: [legacyTailWake, emptyUserPseudoWake, errorWake],
+			metrics: [],
+		});
+		expect(result.kpis.statusMeasurementMode).toBe("estimated");
+		expect(result.kpis.repeatedStatusTokens).toBe(5010);
+		expect(result.kpis.noopWakes).toBe(3);
+		expect(result.kpis.uncachedCostExact).toBe(false);
+		expect(result.kpis.bossUncachedInputCost).toBeGreaterThan(0);
+		expect(result.kpis.costPerCompletedTask).toBeUndefined();
+	});
+});
+
+describe("cost view & plain-text scheduling integration", () => {
+	it("maps boss/sched/schedule aliases to diag tab and renders scheduling breakdown in plain text and TUI", () => {
+		expect(parseCostArgs("boss").tab).toBe("diag");
+		expect(parseCostArgs("sched --plain")).toEqual({ mode: "plain", detail: false, tab: "diag" });
+		expect(parseCostArgs("schedule").tab).toBe("diag");
+
+		const snap = buildCostSnapshot({
+			members: [],
+			metrics: [
+				{
+					version: 1,
+					taskId: "t-1",
+					member: "bai",
+					codename: "白",
+					role: "worker",
+					department: "eng",
+					status: "done",
+					worktree: true,
+					retries: 0,
+					startedAt: 1000,
+					finishedAt: 5000,
+					durationMs: 4000,
+					usage: { input: 1000, output: 400, cacheRead: 5000, cacheWrite: 0, total: 6400 },
+					cost: 0.2,
+				},
+			],
+			traces: [
+				makeTurn({
+					trigger: { kind: "report", from: "bai", inboundChars: 1200, statusInjectChars: 400, repeatedStatusChars: 200 },
+					action: { toolCalls: [{ name: "finish_task", argsChars: 40, subAction: "merge", taskId: "t-1" }] },
+					usage: {
+						input: 1000,
+						cacheRead: 8000,
+						cacheWrite: 0,
+						output: 150,
+						total: 9150,
+						cost: 0.05,
+						costBreakdown: { input: 0.02, cacheRead: 0.02, cacheWrite: 0, output: 0.01 },
+					},
+				}),
+			],
+			verifications: [
+				{
+					version: 1,
+					taskId: "t-1",
+					entries: [
+						{
+							command: "pnpm check",
+							normalizedCommand: "pnpm check",
+							relCwd: ".",
+							fingerprint: "fp-1",
+							ok: true,
+							exitCode: 0,
+							durationMs: 12_000,
+							source: "worker",
+							repeatCount: 1,
+							repeatDurationMs: 11_000,
+							at: 2000,
+						},
+					],
+				},
+			],
+		});
+
+		const enPlain = renderBossSchedulingPlain(snap.scheduling, "en").join("\n");
+		expect(enPlain).toContain("Boss scheduling cost breakdown:");
+		expect(enPlain).toContain("Accept & merge");
+		expect(enPlain).toContain("Avg input / wake:");
+		expect(enPlain).toContain("Scheduling / completed task (1):");
+		expect(enPlain).toContain("Repeated status share:");
+		expect(enPlain).toContain("Cache hit:");
+		expect(enPlain).toContain("Duplicate verifications: 1/2 runs");
+
+		const zhPlain = renderBossSchedulingPlain(snap.scheduling, "zh").join("\n");
+		expect(zhPlain).toContain("Boss 调度成本分析：");
+		expect(zhPlain).toContain("验收与合并");
+		expect(zhPlain).toContain("每次唤醒平均输入：");
+		expect(zhPlain).toContain("单任务调度成本");
+		expect(zhPlain).toContain("重复状态消息占比：");
+		expect(zhPlain).toContain("重复验证耗时：");
+
+		// TUI Diagnostics tab renders the new section cleanly without changing tab count
+		const state: CostViewState = { tab: "diag", sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false };
+		const palette = createPalette(fakeTheme, false);
+		const zhFrame = stripTerminalSequences(renderCostView(snap, state, 120, 32, palette, snap.agents, "zh").join("\n"));
+		expect(zhFrame).toContain("Boss 调度成本与效率指标");
+		expect(zhFrame).toContain("验收与合并");
+		expect(zhFrame).toContain("重复验证耗时");
+
+		const enFrame = stripTerminalSequences(renderCostView(snap, state, 120, 32, palette, snap.agents, "en").join("\n"));
+		expect(enFrame).toContain("Boss scheduling cost & efficiency");
+		expect(enFrame).toContain("Accept & merge");
+		expect(enFrame).toContain("Duplicate verifications");
+	});
+});

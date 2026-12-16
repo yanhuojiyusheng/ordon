@@ -27,6 +27,7 @@ export {
 	classifyTurnCompression,
 	extractAssistantAction,
 	extractRawUsage,
+	extractStatusInjectionStats,
 	type TokenTraceAction,
 	type TokenTraceCache,
 	type TokenTraceCompression,
@@ -442,6 +443,15 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 		...(typeof rawTrigger.prevToolResultChars === "number" && Number.isFinite(rawTrigger.prevToolResultChars)
 			? { prevToolResultChars: Math.max(0, rawTrigger.prevToolResultChars) }
 			: {}),
+		...(typeof rawTrigger.inboundChars === "number" && Number.isFinite(rawTrigger.inboundChars) && rawTrigger.inboundChars > 0
+			? { inboundChars: Math.floor(rawTrigger.inboundChars) }
+			: {}),
+		...(typeof rawTrigger.statusInjectChars === "number" && Number.isFinite(rawTrigger.statusInjectChars) && rawTrigger.statusInjectChars > 0
+			? { statusInjectChars: Math.floor(rawTrigger.statusInjectChars) }
+			: {}),
+		...(typeof rawTrigger.repeatedStatusChars === "number" && Number.isFinite(rawTrigger.repeatedStatusChars) && rawTrigger.repeatedStatusChars > 0
+			? { repeatedStatusChars: Math.floor(rawTrigger.repeatedStatusChars) }
+			: {}),
 	};
 
 	const rawAction = (obj.action as Record<string, unknown> | undefined) ?? {};
@@ -457,6 +467,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 			...(typeof tc.target === "string" && tc.target ? { target: tc.target } : {}),
 			...(typeof tc.reportKind === "string" && tc.reportKind ? { reportKind: tc.reportKind } : {}),
 			...(typeof tc.taskId === "string" && tc.taskId ? { taskId: tc.taskId } : {}),
+			...(typeof tc.subAction === "string" && tc.subAction && tc.subAction.length <= 32 ? { subAction: tc.subAction } : {}),
 		});
 	}
 	const action: TokenTraceAction = {

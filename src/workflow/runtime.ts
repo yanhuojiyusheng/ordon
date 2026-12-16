@@ -57,7 +57,7 @@ import {
 	type BgTaskCompletionEvent,
 } from "./bg-tasks.js";
 import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./verification.js";
-import { readTaskVerification, recordTaskVerification } from "./verification-store.js";
+import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
 import {
 	deriveTaskTitle,
 	extractFollowUpReportExcerpt,
@@ -5452,9 +5452,14 @@ export class StewardRuntime {
 		return out;
 	}
 
-	/** /** Return the turn-level Token trace records persisted locally (rotation backups merged by default, oldest → newest). */
+	/** Return the turn-level Token trace records persisted locally (rotation backups merged by default, oldest → newest). */
 	tokenTraces(limit?: number): TokenTraceRecord[] {
 		return readTokenTrace(this.paths, limit !== undefined ? { limit } : {});
+	}
+
+	/** Return all persisted per-task worktree verification ledgers (read-only, used for duplicate verification stats). */
+	taskVerifications(): import("./verification.js").WorktreeVerificationLedger[] {
+		return readAllTaskVerifications(this.paths);
 	}
 
 	/** /** Return the locally persisted history of closed/stopped tasks (newest first). */

@@ -27,6 +27,10 @@ export interface WorktreeVerificationEntry {
 	summary?: AcceptanceCheckSummaryEntry[];
 	errorSnippet?: string;
 	logPath?: string;
+	/** Count of redundant re-executions of this exact command on an unchanged `fingerprint` (0 or omitted on first run). */
+	repeatCount?: number;
+	/** Cumulative wall-clock duration (ms) spent on those redundant re-executions on the unchanged `fingerprint`. */
+	repeatDurationMs?: number;
 	at: number;
 }
 
@@ -142,6 +146,12 @@ export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId:
 			...(summary?.length ? { summary } : {}),
 			...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),
 			...(typeof e.logPath === "string" && e.logPath.trim() ? { logPath: e.logPath.trim() } : {}),
+			...(typeof e.repeatCount === "number" && Number.isFinite(e.repeatCount) && e.repeatCount > 0
+				? { repeatCount: Math.floor(e.repeatCount) }
+				: {}),
+			...(typeof e.repeatDurationMs === "number" && Number.isFinite(e.repeatDurationMs) && e.repeatDurationMs > 0
+				? { repeatDurationMs: Math.floor(e.repeatDurationMs) }
+				: {}),
 			at: typeof e.at === "number" && Number.isFinite(e.at) && e.at > 0 ? Math.floor(e.at) : 0,
 		});
 	}

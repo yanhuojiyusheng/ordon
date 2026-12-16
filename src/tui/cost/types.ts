@@ -1,8 +1,10 @@
 import type { Role } from "../../team/types.js";
 import type { ActivityRosterEntry, TeamActivitySnapshot } from "../../workflow/activity.js";
 import type { CostReportRow, MetricsSummary, TaskMetricRecord } from "../../workflow/metrics.js";
+import type { SchedulingCostAnalysis } from "../../workflow/scheduling-cost.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TokenTraceRecord, TokenTraceSummary, TraceUsageTotals } from "../../workflow/token-trace.js";
+import type { WorktreeVerificationLedger } from "../../workflow/verification.js";
 
 export type CostTab = "overview" | "team" | "agents" | "goals" | "diag" | "turns";
 
@@ -84,6 +86,7 @@ export interface CostSnapshotInput {
 	tasks?: readonly InFlightTaskRecord[];
 	taskHistory?: readonly TaskHistoryRecord[];
 	roster?: readonly ActivityRosterEntry[];
+	verifications?: readonly WorktreeVerificationLedger[];
 	silentGapMs?: number;
 	now?: number;
 }
@@ -100,6 +103,7 @@ export interface CostSnapshot {
 	metricsSummary: MetricsSummary;
 	traceSummary: TokenTraceSummary;
 	activity: TeamActivitySnapshot;
+	scheduling: SchedulingCostAnalysis;
 	recentTurns: TokenTraceRecord[];
 	allTraces: TokenTraceRecord[];
 	goalRows: CostGoalRow[];

@@ -31,7 +31,7 @@ import { describeRequest, loadApproval, type HireRequest } from "../team/approva
 import { writeTextAtomicIfAbsent } from "../team/team.js";
 import { isThinkingLevel, type BossDelivery, type Role, type StewardLanguage, type ThinkingLevel } from "../team/types.js";
 import { hireApprovalDialog, registerDialogGuard } from "../tui/dialog.js";
-import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
+import { buildCostGoalRows, buildCostSnapshot, CostOverlayController, parseCostArgs, renderActivityPlain, renderBossSchedulingPlain, renderGoalTreePlain, type CostHostBridge, type CostTab } from "../tui/cost/index.js";
 import { StewardViewController, ViewFeed, type SnapshotSource, type TasksTab, type ViewConfig } from "../tui/view/index.js";
 import { extractSessionUsage, renderCostReport, type CostReportRow, type TaskMetricRecord } from "../workflow/metrics.js";
 import { appendTokenTrace, SessionTraceTracker, type TokenTraceRecord, type TurnTracePayload, tokenTraceLockStats } from "../workflow/token-trace.js";
@@ -387,6 +387,7 @@ export interface StewardCommandDeps {
 		): { usage: import("../team/types.js").MemberUsage; cost: number } | undefined;
 		taskMetrics?(): TaskMetricRecord[];
 		tokenTraces?(): TokenTraceRecord[];
+		taskVerifications?(): import("../workflow/verification.js").WorktreeVerificationLedger[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string; messageZh?: string };
 		config: { bossDelivery: string } & Partial<import("../team/types.js").StewardConfig>;
@@ -834,7 +835,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const lines = renderCostReport({ boss, members: rows, metrics, detail: parsed.detail, lang });
 			const traces = runtime.tokenTraces?.() ?? [];
 			const roster = runtime.costRoster?.() ?? [];
-			if (traces.length > 0 || metrics.length > 0) {
+			const verifications = runtime.taskVerifications?.() ?? [];
+			if (traces.length > 0 || metrics.length > 0 || verifications.length > 0) {
 				const snap = buildCostSnapshot({
 					...(boss ? { boss } : {}),
 					members: rows,
@@ -843,9 +845,12 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					tasks,
 					taskHistory,
 					roster,
+					verifications,
 				});
 				const actLines = renderActivityPlain(snap.activity, lang);
 				if (actLines.length > 0) lines.push("", ...actLines);
+				const schedLines = renderBossSchedulingPlain(snap.scheduling, lang);
+				if (schedLines.length > 0) lines.push("", ...schedLines);
 			}
 			if (parsed.detail) {
 				const { rows: goalRows } = buildCostGoalRows({ metrics, tasks, taskHistory });
@@ -1206,6 +1211,7 @@ export default function (pi: ExtensionAPI) {
 						tasks: runtime?.inFlightTasks() ?? [],
 						taskHistory: runtime?.taskHistory() ?? [],
 						roster: runtime?.costRoster?.() ?? [],
+						verifications: runtime?.taskVerifications?.() ?? [],
 					};
 				},
 				getViewConfig: () =>

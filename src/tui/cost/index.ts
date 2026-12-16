@@ -1,5 +1,6 @@
 export { CostOverlayComponent, CostOverlayController, type CostHostBridge } from "./controller.js";
 export {
+	bossSchedulingCategoryLabel,
 	buildCostGoalRows,
 	buildCostSnapshot,
 	COST_SORT_ORDER,
@@ -7,6 +8,7 @@ export {
 	nextSortKey,
 	parseCostArgs,
 	renderActivityPlain,
+	renderBossSchedulingPlain,
 	renderGoalTreePlain,
 	sortCostAgents,
 	sortKeyLabel,

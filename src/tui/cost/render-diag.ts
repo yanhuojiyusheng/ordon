@@ -1,9 +1,11 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { pickLang, type StewardLanguage } from "../../i18n/index.js";
+import { formatDuration } from "../../workflow/metrics.js";
 import type { CacheMissCause } from "../../workflow/token-trace.js";
 import type { Canvas, CellStyle } from "../view/canvas.js";
 import { formatClock } from "../view/messages.js";
 import type { ViewPalette } from "../view/palette.js";
+import { bossSchedulingCategoryLabel } from "./model.js";
 import {
 	bi,
 	causeLabel,
@@ -46,8 +48,9 @@ export function renderDiagTab(
 ): void {
 	const w = canvas.width;
 	const { bili, cacheHealth, byTool, byEdge, byTrigger, costSplit } = snapshot.traceSummary;
+	const { scheduling } = snapshot;
 
-	if (!snapshot.hasTraces) {
+	if (!snapshot.hasTraces && scheduling.kpis.totalVerifyRuns === 0) {
 		state.scrollLimit = 0;
 		const inner = drawBoxSection(
 			canvas,
@@ -55,7 +58,7 @@ export function renderDiagTab(
 			top,
 			w,
 			bodyH,
-			pickLang(lang, bi("Diagnostics (cache, compaction, tools & comms)", "诊断（缓存、压缩、工具与沟通）")),
+			pickLang(lang, bi("Diagnostics (scheduling, cache, tools & comms)", "诊断（调度成本、缓存、工具与沟通）")),
 			palette,
 		);
 		canvas.drawText(
@@ -64,8 +67,8 @@ export function renderDiagTab(
 			pickLang(
 				lang,
 				bi(
-					"No turn-level traces yet (needs .pi/steward/logs/token-trace.jsonl); cache, tool and comm diagnostics are computed from traces.",
-					"暂无回合级追踪记录（需 .pi/steward/logs/token-trace.jsonl），缓存、工具与沟通诊断依赖 trace 数据。",
+					"No turn-level traces yet (needs .pi/steward/logs/token-trace.jsonl); scheduling, cache, tool and comm diagnostics are computed from traces.",
+					"暂无回合级追踪记录（需 .pi/steward/logs/token-trace.jsonl），调度成本、缓存、工具与沟通诊断依赖 trace 数据。",
 				),
 			),
 			palette.style("muted"),
@@ -78,6 +81,119 @@ export function renderDiagTab(
 
 	const lines: DiagLine[] = [];
 
+	// Section 0: Boss scheduling cost breakdown & efficiency KPIs
+	if (scheduling.hasBossTurns || scheduling.kpis.totalVerifyRuns > 0) {
+		const { kpis } = scheduling;
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi("Boss scheduling cost & efficiency", "Boss 调度成本与效率指标")),
+				palette,
+			),
+		);
+		if (scheduling.hasBossTurns) {
+			const activeCats = scheduling.categories
+				.filter((c) => c.turns > 0)
+				.sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
+			const labelW = Math.max(14, ...activeCats.map((c) => visibleWidth(bossSchedulingCategoryLabel(c.key, lang))));
+			const barW = Math.max(8, Math.min(18, Math.floor((w - 58) / 2)));
+			const fillChar = palette.ascii ? "#" : "█";
+			const emptyChar = palette.ascii ? "." : "░";
+			for (const cat of activeCats) {
+				const label = padCols(bossSchedulingCategoryLabel(cat.key, lang), labelW);
+				const filled = Math.round(Math.min(1, Math.max(0, cat.tokenShare)) * barW);
+				const bar = fillChar.repeat(filled) + emptyChar.repeat(Math.max(0, barW - filled));
+				const isWaste = cat.key === "status_injection" || cat.key === "wait_wake";
+				lines.push({
+					text: pickLang(
+						lang,
+						bi(
+							`  ${label}  ${fmtTok(cat.tokens).padStart(7)}  ${fmtRate(cat.tokenShare).padStart(4)}  ${bar}  ${fmtUsd(cat.cost).padStart(7)}  ${String(cat.turns).padStart(3)} turns`,
+							`  ${label}  ${fmtTok(cat.tokens).padStart(7)}  ${fmtRate(cat.tokenShare).padStart(4)}  ${bar}  ${fmtUsd(cat.cost).padStart(7)}  ${String(cat.turns).padStart(3)}轮`,
+						),
+					),
+					style: isWaste && cat.tokenShare >= 0.15 ? palette.style("warning") : palette.style("text"),
+				});
+			}
+
+			// Compact KPI summary lines covering all 7 efficiency indicators
+			const avgIn = kpis.avgInputPerWake !== undefined ? fmtTok(kpis.avgInputPerWake) : "-";
+			const avgUncached = kpis.avgUncachedInputPerWake !== undefined ? fmtTok(kpis.avgUncachedInputPerWake) : "-";
+			const perTaskText =
+				kpis.completedTasks > 0 && kpis.costPerCompletedTask !== undefined && kpis.tokensPerCompletedTask !== undefined
+					? pickLang(
+							lang,
+							bi(
+								`${fmtUsd(kpis.costPerCompletedTask)} / ${fmtTok(kpis.tokensPerCompletedTask)} tok (${kpis.completedTasks} done)`,
+								`${fmtUsd(kpis.costPerCompletedTask)} / ${fmtTok(kpis.tokensPerCompletedTask)} tok（${kpis.completedTasks}项完工）`,
+							),
+						)
+					: "-";
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Avg input/wake: ${avgIn} (new ${avgUncached}) · Per completed task: ${perTaskText}`,
+						`  每次唤醒均输入：${avgIn}（新输入 ${avgUncached}）· 单完工任务调度：${perTaskText}`,
+					),
+				),
+				style: palette.style("muted"),
+			});
+
+			const statusTag = kpis.statusMeasurementMode === "estimated" ? pickLang(lang, bi(" est.", " 估")) : "";
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Repeated status: ${fmtRate(kpis.repeatedStatusTokenShare)} (${fmtTok(kpis.repeatedStatusTokens)} tok${statusTag}) · No-op wakes: ${kpis.noopWakes}/${kpis.bossTurns} (${fmtRate(kpis.noopWakeRate)}, ${fmtUsd(kpis.noopWakeCost)})`,
+						`  重复状态占比：${fmtRate(kpis.repeatedStatusTokenShare)}（${fmtTok(kpis.repeatedStatusTokens)} tok${statusTag}）· 无效唤醒：${kpis.noopWakes}/${kpis.bossTurns}（${fmtRate(kpis.noopWakeRate)}，${fmtUsd(kpis.noopWakeCost)}）`,
+					),
+				),
+				style: kpis.noopWakes > 0 || (kpis.repeatedStatusTokenShare ?? 0) >= 0.15 ? palette.style("warning") : palette.style("muted"),
+			});
+
+			const reviewPart =
+				kpis.reviewTokens > 0 || kpis.devTokens > 0
+					? pickLang(
+							lang,
+							bi(
+								`Review share: ${fmtRate(kpis.reviewCostShare)} of total (${fmtUsd(kpis.reviewCost)} vs dev ${fmtUsd(kpis.devCost)}, ratio ${fmtRate(kpis.reviewToDevRatio)})`,
+								`审查占比：占总费 ${fmtRate(kpis.reviewCostShare)}（审查 ${fmtUsd(kpis.reviewCost)} / 开发 ${fmtUsd(kpis.devCost)}，比值 ${fmtRate(kpis.reviewToDevRatio)}）`,
+							),
+						)
+					: "";
+			const uncachedTag = kpis.uncachedCostExact ? "" : pickLang(lang, bi(" est.", " 估"));
+			const cachePart = pickLang(
+				lang,
+				bi(
+					`Cache hit: boss ${fmtRate(kpis.bossCacheHitRate)} / team ${fmtRate(kpis.overallCacheHitRate)} · Uncached input: boss ${fmtUsd(kpis.bossUncachedInputCost)} / team ${fmtUsd(kpis.overallUncachedInputCost)}${uncachedTag}`,
+					`缓存命中：Boss ${fmtRate(kpis.bossCacheHitRate)} / 全局 ${fmtRate(kpis.overallCacheHitRate)} · 未缓存输入成本：Boss ${fmtUsd(kpis.bossUncachedInputCost)} / 全局 ${fmtUsd(kpis.overallUncachedInputCost)}${uncachedTag}`,
+				),
+			);
+			lines.push({ text: `  ${cachePart}`, style: palette.style("muted") });
+			if (reviewPart) {
+				lines.push({ text: `  ${reviewPart}`, style: palette.style("muted") });
+			}
+		}
+
+		if (kpis.totalVerifyRuns > 0) {
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Duplicate verifications: ${kpis.duplicateVerifyRuns}/${kpis.totalVerifyRuns} runs · wasted ${formatDuration(kpis.duplicateVerifyDurationMs)} (of ${formatDuration(kpis.totalVerifyDurationMs)})`,
+						`  重复验证耗时：${formatDuration(kpis.duplicateVerifyDurationMs)}（重复 ${kpis.duplicateVerifyRuns}/${kpis.totalVerifyRuns} 次，总计 ${formatDuration(kpis.totalVerifyDurationMs)}）`,
+					),
+				),
+				style: kpis.duplicateVerifyRuns > 0 ? palette.style("warning") : palette.style("muted"),
+			});
+		}
+
+		if (snapshot.hasTraces) {
+			lines.push({ text: "", style: palette.style("dim") });
+		}
+	}
+
+	if (snapshot.hasTraces) {
 	// Section 1: Cache health & compaction overhead (non-zero items only)
 	lines.push(sectionHeader(pickLang(lang, bi("Cache health & compaction", "缓存健康与压缩开销")), palette));
 	lines.push({
@@ -270,6 +386,7 @@ export function renderDiagTab(
 			});
 		}
 	}
+	}
 
 	const totalLines = lines.length;
 	const inner = drawBoxSection(
@@ -278,7 +395,7 @@ export function renderDiagTab(
 		top,
 		w,
 		bodyH,
-		pickLang(lang, bi("Diagnostics (cache, compaction, tools & comms)", "诊断（缓存、压缩、工具与沟通）")),
+		pickLang(lang, bi("Diagnostics (scheduling, cache, tools & comms)", "诊断（调度成本、缓存、工具与沟通）")),
 		palette,
 		totalLines > 0
 			? pickLang(

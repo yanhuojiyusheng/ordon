@@ -40,6 +40,8 @@ export interface TokenTraceToolCall {
 	target?: string;
 	reportKind?: string;
 	taskId?: string;
+	/** Whitelisted short enum sub-action (e.g. `show`/`merge` for `worktree`, `ready`/`profiles` for `get_task`, `review`/`batch` for `create_task`). M13-safe: never raw args. */
+	subAction?: string;
 }
 
 export interface TokenTraceUsage {
@@ -64,6 +66,12 @@ export interface TokenTraceTrigger {
 	from?: string;
 	isError?: boolean;
 	prevToolResultChars?: number;
+	/** Total character count of fresh inbound message(s) delivered in this wake (M13-safe: numeric length only). */
+	inboundChars?: number;
+	/** Character count of Steward dynamic status blocks (`[Capacity]`, `[READY]`, `[Hint]`, `[Tail-alert]`, `[NOW]`, `[STEWARD ACTIVE]`, etc.) in this wake. */
+	statusInjectChars?: number;
+	/** Subset of `statusInjectChars` whose normalized block content was already injected earlier in the same session. */
+	repeatedStatusChars?: number;
 }
 
 export interface TokenTraceAction {
@@ -131,6 +139,57 @@ export const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\]
 
 /** Whitelist of tools from which only safe collaboration metadata may be extracted (M13 redaction). */
 const SAFE_META_TOOLS = new Set(["talk", "create_task", "rework_task", "note", "deliver", "report", "finish_task"]);
+
+/** Whitelisted static enum values per tool for `TokenTraceToolCall.subAction` (M13 redaction: arbitrary arg strings are never persisted). */
+const SAFE_SUB_ACTION_ENUMS: Readonly<Record<string, ReadonlySet<string>>> = {
+	worktree: new Set(["show", "merge", "drop", "list", "sync", "init", "create"]),
+	bg_task: new Set(["start", "status", "list", "cancel", "logs"]),
+	dept: new Set(["create", "move", "lead", "dissolve"]),
+	board: new Set(["read", "write"]),
+	get_task: new Set(["all", "plan", "assigned", "ready", "profiles"]),
+};
+
+function extractSafeSubAction(toolName: string, rawArgs: unknown): string | undefined {
+	const argsObj = asRecord(rawArgs);
+	if (!argsObj) return undefined;
+	const allowed = SAFE_SUB_ACTION_ENUMS[toolName];
+	if (allowed) {
+		const raw =
+			toolName === "get_task"
+				? typeof argsObj.section === "string"
+					? argsObj.section.trim().toLowerCase()
+					: typeof argsObj.taskId === "string" && argsObj.taskId.trim()
+						? "task"
+						: ""
+				: typeof argsObj.action === "string"
+					? argsObj.action.trim().toLowerCase()
+					: "";
+		if (raw === "task" && toolName === "get_task") return "task";
+		return allowed.has(raw) ? raw : undefined;
+	}
+	if (toolName === "create_task") {
+		if (Array.isArray(argsObj.tasks)) {
+			const hasReview = argsObj.tasks.some((item) => {
+				const rec = asRecord(item);
+				return Boolean(rec && typeof rec.reviewOf === "string" && rec.reviewOf.trim());
+			});
+			return hasReview ? "batch_review" : "batch";
+		}
+		if (typeof argsObj.target === "string" && argsObj.target.trim().toLowerCase() === "boss") return "boss";
+		if (typeof argsObj.reviewOf === "string" && argsObj.reviewOf.trim()) return "review";
+		return "staff";
+	}
+	if (toolName === "finish_task") {
+		if (argsObj.merge === true) return "merge";
+		if (Array.isArray(argsObj.items)) {
+			const anyMerge = argsObj.items.some((item) => asRecord(item)?.merge === true);
+			return anyMerge ? "batch_merge" : "batch";
+		}
+		if (Array.isArray(argsObj.taskIds)) return "batch";
+		return undefined;
+	}
+	return undefined;
+}
 
 const PROMPT_DROP_MIN_PEAK = 8_000;
 const PROMPT_DROP_MIN_DELTA = 4_000;
@@ -227,6 +286,8 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 				const rawArgs = block.arguments ?? block.args ?? block.input;
 				const argsChars = safeJsonLength(rawArgs);
 				const entry: TokenTraceToolCall = { name, argsChars };
+				const subAction = extractSafeSubAction(name, rawArgs);
+				if (subAction) entry.subAction = subAction;
 				if (SAFE_META_TOOLS.has(name)) {
 					const argsObj = asRecord(rawArgs);
 					if (argsObj) {
@@ -330,6 +391,131 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	}
 
 	return { kind: "user", from: "user" };
+}
+
+const STATUS_BLOCK_HEADER_RE = /^\[(?:Capacity|READY(?:\s*Δ)?|WAITING DEPENDENCY|Hint|Tail-alert|NOW|STEWARD ACTIVE)\b/;
+const OTHER_BRACKET_HEADER_RE = /^\[[^\]]+\]/;
+
+function fnv1aHex(text: string): string {
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < text.length; i += 1) {
+		hash ^= text.charCodeAt(i);
+		hash = Math.imul(hash, 0x01000193);
+	}
+	return (hash >>> 0).toString(16);
+}
+
+/**
+ * Measure character counts of dynamic Steward status blocks in one text payload and detect repeats
+ * against an in-memory session hash set (M13-safe: neither text nor hashes are ever persisted).
+ */
+function measureStatusBlocksInText(
+	text: string,
+	seenHashes?: Set<string>,
+): { statusInjectChars: number; repeatedStatusChars: number } {
+	if (!text) return { statusInjectChars: 0, repeatedStatusChars: 0 };
+	const lines = text.split(/\r?\n/);
+	let statusInjectChars = 0;
+	let repeatedStatusChars = 0;
+	let currentBlock: string[] | undefined;
+
+	const flushBlock = (): void => {
+		if (!currentBlock || currentBlock.length === 0) return;
+		const joined = currentBlock.join("\n").trim();
+		currentBlock = undefined;
+		if (!joined) return;
+		const len = joined.length;
+		statusInjectChars += len;
+		if (seenHashes) {
+			const h = fnv1aHex(joined);
+			if (seenHashes.has(h)) {
+				repeatedStatusChars += len;
+			} else {
+				if (seenHashes.size >= 64) {
+					const oldest = seenHashes.values().next();
+					if (!oldest.done) seenHashes.delete(oldest.value);
+				}
+				seenHashes.add(h);
+			}
+		}
+	};
+
+	for (const line of lines) {
+		const trimmed = line.trim();
+		if (STATUS_BLOCK_HEADER_RE.test(trimmed)) {
+			flushBlock();
+			currentBlock = [line];
+			continue;
+		}
+		if (currentBlock) {
+			if (!trimmed) {
+				flushBlock();
+			} else if (OTHER_BRACKET_HEADER_RE.test(trimmed)) {
+				flushBlock();
+			} else {
+				currentBlock.push(line);
+			}
+		}
+	}
+	flushBlock();
+	return { statusInjectChars, repeatedStatusChars };
+}
+
+/**
+ * Inspect fresh inbound messages delivered since the previous assistant turn (plus any re-anchored `steward-context`)
+ * and compute M13-safe numeric sizes for total inbound text, dynamic status injections, and repeated status blocks.
+ */
+export function extractStatusInjectionStats(
+	messages: readonly unknown[],
+	reanchored: boolean,
+	seenHashes?: Set<string>,
+): { inboundChars: number; statusInjectChars: number; repeatedStatusChars: number } {
+	if (!Array.isArray(messages) || messages.length === 0) {
+		return { inboundChars: 0, statusInjectChars: 0, repeatedStatusChars: 0 };
+	}
+	let start = messages.length;
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const rec = asRecord(messages[i]);
+		if (!rec) continue;
+		if (rec.role === "assistant") break;
+		start = i;
+	}
+	let inboundChars = 0;
+	let statusInjectChars = 0;
+	let repeatedStatusChars = 0;
+	for (let i = start; i < messages.length; i += 1) {
+		const rec = asRecord(messages[i]);
+		if (!rec) continue;
+		if (rec.role === "system" || rec.role === "toolResult" || rec.role === "tool") continue;
+		if (rec.customType === "steward-context") {
+			if (!reanchored) continue;
+			const trimmed = textStringOfContent(rec.content).trim();
+			if (!trimmed) continue;
+			statusInjectChars += trimmed.length;
+			if (seenHashes) {
+				const h = fnv1aHex(trimmed);
+				if (seenHashes.has(h)) {
+					repeatedStatusChars += trimmed.length;
+				} else {
+					if (seenHashes.size >= 64) {
+						const oldest = seenHashes.values().next();
+						if (!oldest.done) seenHashes.delete(oldest.value);
+					}
+					seenHashes.add(h);
+				}
+			}
+			continue;
+		}
+		if (rec.role === "user" || rec.role === "custom" || typeof rec.customType === "string") {
+			const text = textStringOfContent(rec.content);
+			if (!text) continue;
+			inboundChars += text.length;
+			const measured = measureStatusBlocksInText(text, seenHashes);
+			statusInjectChars += measured.statusInjectChars;
+			repeatedStatusChars += measured.repeatedStatusChars;
+		}
+	}
+	return { inboundChars, statusInjectChars, repeatedStatusChars };
 }
 
 /** Infer this turn's wake-up source and the previous turn's tool-return size from the tail of the messages sent to the model. */
@@ -497,6 +683,7 @@ export class SessionTraceTracker {
 	private lastTrigger: TokenTraceTrigger | undefined;
 	private lastBiliOutcome: { blocksCreated?: number; outcome?: string } | undefined;
 	private readonly seenEntryIds = new Set<string>();
+	private readonly seenStatusBlockHashes = new Set<string>();
 
 	reset(): void {
 		this.turnIndex = 0;
@@ -510,11 +697,19 @@ export class SessionTraceTracker {
 		this.lastTrigger = undefined;
 		this.lastBiliOutcome = undefined;
 		this.seenEntryIds.clear();
+		this.seenStatusBlockHashes.clear();
 	}
 
 	onContext(messages: readonly unknown[], reanchored: boolean): void {
 		this.lastReanchored = reanchored;
-		this.lastTrigger = classifyTriggerFromMessages(messages);
+		const base = classifyTriggerFromMessages(messages);
+		const stats = extractStatusInjectionStats(messages, reanchored, this.seenStatusBlockHashes);
+		this.lastTrigger = {
+			...base,
+			...(stats.inboundChars > 0 ? { inboundChars: stats.inboundChars } : {}),
+			...(stats.statusInjectChars > 0 ? { statusInjectChars: stats.statusInjectChars } : {}),
+			...(stats.repeatedStatusChars > 0 ? { repeatedStatusChars: stats.repeatedStatusChars } : {}),
+		};
 	}
 
 	onTurnStart(isRetry = false, now = Date.now()): void {

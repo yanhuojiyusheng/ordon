@@ -1897,6 +1897,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/workflow/receipt-keys-bilingual.test.ts",
 		"test/workflow/rework-generation-guard.test.ts",
 		"test/workflow/rework-marker.test.ts",
+		"test/workflow/scheduling-cost.test.ts",
 		"test/workflow/task-model-tree.test.ts",
 		"test/workflow/task-store-legacy-migration.test.ts",
 		"test/workflow/task-store-ownership-cancel-barrier.test.ts",
