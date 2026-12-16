@@ -393,7 +393,7 @@ function classifyInboundText(text: string): TokenTraceTrigger {
 	return { kind: "user", from: "user" };
 }
 
-const STATUS_BLOCK_HEADER_RE = /^\[(?:Capacity|READY(?:\s*Δ)?|WAITING DEPENDENCY|Hint|Tail-alert|NOW|STEWARD ACTIVE)\b/;
+const STATUS_BLOCK_HEADER_RE = /^\[(?:Capacity|READY(?:\s*Δ)?|WAITING DEPENDENCY|Hint|Org Hint|Tail-alert|NOW|STEWARD ACTIVE)\b/;
 const OTHER_BRACKET_HEADER_RE = /^\[[^\]]+\]/;
 
 function fnv1aHex(text: string): string {

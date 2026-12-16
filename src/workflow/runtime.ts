@@ -555,8 +555,12 @@ export class StewardRuntime {
 			onWarning: (msg) => { rt.options.onWarning?.(msg); },
 
 			hire: (inputs, applicant, options) => rt.hire(inputs, applicant, options),
+			hireWithExistingMoves: (inputs, existingMoves, applicant, options) =>
+				rt.hireWithExistingMoves(inputs, existingMoves, applicant, options),
 			fire: (names, actor) => rt.fire(names, actor),
 			createDepartment: (name, manager, options) => rt.createDepartment(name, manager, options),
+			createDepartmentWithHiredManager: (name, hireManager, options) =>
+				rt.createDepartmentWithHiredManager(name, hireManager, options),
 			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
 			appointManager: (department, manager, options) => rt.appointManager(department, manager, options),
 			dissolveEmptyDepartment: (department, options) => rt.dissolveEmptyDepartment(department, options),
@@ -2001,6 +2005,38 @@ export class StewardRuntime {
 		options?: { parent?: string; members?: string[]; actor?: string; temporary?: boolean },
 	): Promise<{ ok: boolean; message: string; department?: string }> {
 		return this.roster.createDepartment(name, manager, options);
+	}
+
+	createDepartmentWithHiredManager(
+		name: string,
+		hireManager: import("../rack/rack-protocol.js").HireManagerInput,
+		options?: {
+			parent?: string;
+			members?: string[];
+			actor?: string;
+			actorGeneration?: number;
+			temporary?: boolean;
+			nonBlockingApproval?: boolean;
+		},
+	): Promise<{
+		ok: boolean;
+		status?: HireResult["status"];
+		requestId?: string;
+		department?: string;
+		manager?: string;
+		moved?: string[];
+		message: string;
+	}> {
+		return this.roster.createDepartmentWithHiredManager(name, hireManager, options);
+	}
+
+	hireWithExistingMoves(
+		inputs: HireInput[],
+		existingMoves: readonly import("../rack/rack-protocol.js").HireDepartmentExistingMove[],
+		applicant?: { name: string; generation: number; department: string },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+	): Promise<HireResult> {
+		return this.roster.hireWithExistingMoves(inputs, existingMoves, applicant, options);
 	}
 
 	moveMembers(

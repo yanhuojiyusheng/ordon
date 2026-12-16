@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import type { RackEvent } from "../../rack/rack-protocol.ts";
+import type { HireDepartmentExistingMove, RackEvent } from "../../rack/rack-protocol.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -60,7 +60,13 @@ const subDepartmentSchema = Type.Object({
 	),
 	members: Type.Optional(
 		Type.Array(staffSchema, {
-			description: "Optional: ordinary members of this sub-department (worker/reviewer/explorer; put the manager in the manager field)",
+			description: "Optional: new ordinary members to hire into this sub-department (worker/reviewer/explorer; put the manager in the manager field)",
+		}),
+	),
+	existingMembers: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			description:
+				"Optional: existing non-manager direct members of your department to move into this sub-department right after the hire succeeds (validated upfront before hiring).",
 		}),
 	),
 });
@@ -84,16 +90,25 @@ type DelegateHireItem = NonNullable<Extract<RackEvent, { kind: "delegate" }>["hi
 
 function flattenMemberHireParams(
 	params: MemberHireParams,
-): { ok: true; hire: DelegateHireItem[] } | { ok: false; message: string } {
+): { ok: true; hire: DelegateHireItem[]; existingMoves: HireDepartmentExistingMove[] } | { ok: false; message: string } {
 	const hire: DelegateHireItem[] = [];
+	const existingMoves: HireDepartmentExistingMove[] = [];
 	for (const dept of params.departments ?? []) {
 		const deptName = dept.name.trim();
 		if (!deptName) {
 			return { ok: false, message: "each departments entry must carry a non-empty sub-department name" };
 		}
 		const staff = dept.members ?? [];
-		if (!dept.manager && staff.length === 0) {
-			return { ok: false, message: `sub-department "${deptName}" needs at least one of manager or members` };
+		const existing = (dept.existingMembers ?? []).map((m) => m.trim()).filter(Boolean);
+		if (!dept.manager && staff.length === 0 && existing.length === 0) {
+			return { ok: false, message: `sub-department "${deptName}" needs at least one of manager or members (or existingMembers)` };
+		}
+		if (existing.length > 0) {
+			existingMoves.push({
+				department: deptName,
+				...(dept.temporary !== undefined ? { temporary: dept.temporary } : {}),
+				members: existing,
+			});
 		}
 		const deptTemp = dept.temporary;
 		if (dept.manager) {
@@ -146,9 +161,12 @@ function flattenMemberHireParams(
 		});
 	}
 	if (hire.length === 0) {
+		if (existingMoves.length > 0) {
+			return { ok: false, message: 'hire requires at least one new member to hire (to only move existing members, use dept({ action: "move" }))' };
+		}
 		return { ok: false, message: "hire requires at least one member in departments or members" };
 	}
-	return { ok: true, hire };
+	return { ok: true, hire, existingMoves };
 }
 
 export function createHireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -166,7 +184,15 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 			if (!flattened.ok) return refused(flattened.message);
 			const requestId = nextRequestId("hire");
 			return dispatchMemberRequest(
-				{ kind: "delegate", requestId, generation, target: "", task: "", hire: flattened.hire },
+				{
+					kind: "delegate",
+					requestId,
+					generation,
+					target: "",
+					task: "",
+					hire: flattened.hire,
+					...(flattened.existingMoves.length > 0 ? { existingMoves: flattened.existingMoves } : {}),
+				},
 				emit,
 				callHost,
 				{

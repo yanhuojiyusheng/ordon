@@ -1,5 +1,10 @@
 import { upOf } from "../prompts/roles.js";
-import { roleLabel, type RoleDistillSpec } from "../rack/rack-protocol.js";
+import {
+	roleLabel,
+	type HireDepartmentExistingMove,
+	type HireManagerInput,
+	type RoleDistillSpec,
+} from "../rack/rack-protocol.js";
 import type { HireApplicant, HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import {
@@ -9,6 +14,7 @@ import {
 	childDepartments,
 	createDepartment as createDepartmentEntry,
 	departmentBy,
+	departmentDepth,
 	departmentLabel,
 	departmentOf,
 	isSameOrDirectChildDepartment,
@@ -443,6 +449,333 @@ export class RosterController {
 		} catch (error) {
 			return { ok: false, message: (error as Error).message };
 		}
+	}
+
+	/**
+	 * Pre-flight validate department creation / existing-member moves BEFORE any `hire` runs so a typo,
+	 * scope violation, duplicate target, or temporary/standing mismatch fails atomically without leaving
+	 * behind an orphaned newly hired manager or staff member.
+	 */
+	validateExistingDepartmentMoves(
+		specs: ReadonlyArray<{
+			department: string;
+			parent?: string;
+			temporary?: boolean;
+			members: readonly string[];
+			creatingDept?: boolean;
+		}>,
+		actor = "boss",
+		plannedNewDepartments?: ReadonlyMap<string, { parent?: string; temporary?: boolean }>,
+	): { ok: true } | { ok: false; message: string } {
+		const disk = this.host.reload();
+		const maxDepth = this.host.config.maxDepartmentDepth;
+		let actorDept = "";
+		if (actor !== "boss") {
+			const verdict = authorize(disk, { from: actor, action: "dept" });
+			if (!verdict.ok) return { ok: false, message: verdict.reason ?? "no permission to reorganize departments" };
+			const actorMember = disk.members[actor];
+			actorDept = actorMember ? departmentOf(actorMember) : "";
+			if (!actorDept) return { ok: false, message: "Cannot find your department; cannot reorganize sub-departments" };
+		}
+
+		const assignedAcrossBatch = new Map<string, string>();
+		for (const spec of specs) {
+			const deptName = spec.department.trim();
+			if (!deptName) return { ok: false, message: "department name cannot be empty" };
+			if (deptName.length > 24) {
+				return { ok: false, message: `Department name "${deptName}" exceeds 24 characters` };
+			}
+			const existingDept = departmentBy(disk, deptName);
+			if (spec.creatingDept && existingDept) {
+				return { ok: false, message: `Department "${deptName}" already exists` };
+			}
+			let effectiveParent = (spec.parent ?? existingDept?.parent ?? plannedNewDepartments?.get(deptName)?.parent ?? "").trim() || undefined;
+			if (actor !== "boss") {
+				if (effectiveParent && effectiveParent !== actorDept) {
+					return {
+						ok: false,
+						message: `A manager can only organize direct sub-departments under "${actorDept}" (cannot set parent "${effectiveParent}")`,
+					};
+				}
+				if (existingDept && existingDept.name !== actorDept && existingDept.parent !== actorDept) {
+					return {
+						ok: false,
+						message: `Department "${deptName}" is not a direct sub-department of "${actorDept}"`,
+					};
+				}
+				if (!existingDept) effectiveParent = actorDept;
+			}
+			let parentTemporary = false;
+			if (effectiveParent) {
+				const liveParent = departmentBy(disk, effectiveParent);
+				const plannedParent = plannedNewDepartments?.get(effectiveParent);
+				if (!liveParent && !plannedParent) {
+					return { ok: false, message: `Parent department "${effectiveParent}" does not exist` };
+				}
+				parentTemporary = Boolean(liveParent?.temporary || plannedParent?.temporary);
+				const parentDepth = liveParent ? departmentDepth(disk, liveParent.name) : 1;
+				if (!existingDept && parentDepth + 1 > maxDepth) {
+					return {
+						ok: false,
+						message: `Department "${deptName}" under "${effectiveParent}" exceeds maxDepartmentDepth (${maxDepth})`,
+					};
+				}
+			} else if (!existingDept && maxDepth < 1) {
+				return { ok: false, message: `Departments are disabled (maxDepartmentDepth=${maxDepth})` };
+			}
+			if (parentTemporary && spec.temporary === false) {
+				return {
+					ok: false,
+					message: `Sub-department "${deptName}" under temporary parent "${effectiveParent}" must also be temporary`,
+				};
+			}
+			const effectiveTemporary =
+				spec.temporary === true ||
+				existingDept?.temporary === true ||
+				plannedNewDepartments?.get(deptName)?.temporary === true ||
+				parentTemporary;
+
+			const seenInDept = new Set<string>();
+			for (const raw of spec.members) {
+				const token = raw.trim();
+				if (!token) continue;
+				const m = locate(disk, token);
+				if (!m) return { ok: false, message: `No member "${token}"` };
+				if (m.name === "boss" || m.role === "boss") {
+					return { ok: false, message: "boss cannot be moved into a department" };
+				}
+				if (seenInDept.has(m.name)) continue;
+				seenInDept.add(m.name);
+				const prevTarget = assignedAcrossBatch.get(m.name);
+				if (prevTarget && prevTarget !== deptName) {
+					return {
+						ok: false,
+						message: `Member "${m.codename}(${m.name})" cannot be moved into both "${prevTarget}" and "${deptName}" in the same batch`,
+					};
+				}
+				assignedAcrossBatch.set(m.name, deptName);
+				if (effectiveTemporary && !m.temporary) {
+					return {
+						ok: false,
+						message: `Temporary department "${deptName}" cannot accept non-temporary member "${m.codename}(${m.name})"`,
+					};
+				}
+				if (actor !== "boss") {
+					if (m.name === actor) {
+						return { ok: false, message: "You cannot move yourself into a sub-department" };
+					}
+					if (departmentOf(m) !== actorDept || m.role === "manager") {
+						return {
+							ok: false,
+							message: `A manager can only move direct non-manager members of "${actorDept}" into a sub-department (${m.codename} is out of range)`,
+						};
+					}
+				}
+			}
+		}
+		return { ok: true };
+	}
+
+	/**
+	 * Atomically validate, hire a new manager into a new department, and batch-move existing members into it
+	 * in one `dept({ action: "create", hireManager, members })` call (works identically for Boss and sitting Managers).
+	 */
+	async createDepartmentWithHiredManager(
+		name: string,
+		hireManager: HireManagerInput,
+		options: {
+			parent?: string;
+			members?: string[];
+			actor?: string;
+			actorGeneration?: number;
+			temporary?: boolean;
+			nonBlockingApproval?: boolean;
+		} = {},
+	): Promise<{
+		ok: boolean;
+		status?: HireResult["status"];
+		requestId?: string;
+		department?: string;
+		manager?: string;
+		moved?: string[];
+		message: string;
+	}> {
+		const deptName = name.trim();
+		const actor = options.actor ?? "boss";
+		const members = (options.members ?? []).map((m) => m.trim()).filter(Boolean);
+		if (!deptName) return { ok: false, message: "dept create requires a non-empty department name" };
+		if (!hireManager.name?.trim()) return { ok: false, message: "dept create hireManager requires a non-empty name" };
+
+		const disk = this.host.reload();
+		let effectiveParent = options.parent?.trim() || undefined;
+		let applicant: { name: string; generation: number; department: string } | undefined;
+		if (actor !== "boss") {
+			const actorMember = disk.members[actor];
+			const actorDept = actorMember ? departmentOf(actorMember) : "";
+			if (!actorMember || !actorDept) {
+				return { ok: false, message: "Cannot find your department; cannot create a sub-department" };
+			}
+			effectiveParent = effectiveParent || actorDept;
+			applicant = { name: actor, generation: options.actorGeneration ?? actorMember.generation ?? 1, department: actorDept };
+		}
+
+		const preflight = this.validateExistingDepartmentMoves(
+			[
+				{
+					department: deptName,
+					...(effectiveParent ? { parent: effectiveParent } : {}),
+					...(options.temporary !== undefined ? { temporary: options.temporary } : {}),
+					members,
+					creatingDept: true,
+				},
+			],
+			actor,
+		);
+		if (!preflight.ok) return { ok: false, message: preflight.message };
+
+		const parentObj = effectiveParent ? departmentBy(disk, effectiveParent) : undefined;
+		const effectiveTemporary = options.temporary === true || parentObj?.temporary === true;
+		if (effectiveTemporary && hireManager.temporary === false) {
+			return {
+				ok: false,
+				message: `Temporary department "${deptName}" cannot hire non-temporary manager "${hireManager.name}"`,
+			};
+		}
+
+		const hireRes = await this.host.hire(
+			[
+				{
+					name: hireManager.name.trim(),
+					...(hireManager.codename !== undefined ? { codename: hireManager.codename } : {}),
+					...(hireManager.persona !== undefined ? { persona: hireManager.persona } : {}),
+					...(hireManager.cloneFrom !== undefined ? { cloneFrom: hireManager.cloneFrom } : {}),
+					...(hireManager.cloneFocus !== undefined ? { cloneFocus: hireManager.cloneFocus } : {}),
+					role: "manager",
+					department: deptName,
+					...(effectiveParent ? { parentDepartment: effectiveParent } : {}),
+					...(effectiveTemporary
+						? { temporary: true, departmentTemporary: true }
+						: hireManager.temporary !== undefined
+							? { temporary: hireManager.temporary }
+							: {}),
+				},
+			],
+			applicant,
+			options.nonBlockingApproval ? { nonBlockingApproval: true } : undefined,
+		);
+
+		if (hireRes.status === "pending") {
+			const deferredNote =
+				members.length > 0
+					? ` Existing members (${members.join(", ")}) were validated and not moved yet; move them with dept({ action: "move" }) after approval.`
+					: "";
+			return {
+				ok: false,
+				status: "pending",
+				requestId: hireRes.requestId,
+				department: deptName,
+				message: `${hireRes.message}${deferredNote}`,
+			};
+		}
+		if (!hireRes.ok) {
+			return { ok: false, status: hireRes.status, department: deptName, message: hireRes.message };
+		}
+
+		const hiredMgr = hireRes.members[0];
+		const mgrName = hiredMgr?.name ?? hireManager.name.trim();
+		if (members.length === 0) {
+			return {
+				ok: true,
+				status: hireRes.status,
+				department: deptName,
+				manager: mgrName,
+				moved: [],
+				message: hireRes.message,
+			};
+		}
+
+		const moveRes = await this.moveMembers(deptName, members, { actor });
+		if (!moveRes.ok) {
+			return {
+				ok: false,
+				status: hireRes.status,
+				department: deptName,
+				manager: mgrName,
+				moved: moveRes.moved ?? [],
+				message: `${hireRes.message}\nWARNING: Failed to move existing members into "${deptName}": ${moveRes.message}`,
+			};
+		}
+		return {
+			ok: true,
+			status: hireRes.status,
+			department: deptName,
+			manager: mgrName,
+			moved: moveRes.moved ?? [],
+			message: `${hireRes.message}\n${moveRes.message}`,
+		};
+	}
+
+	/**
+	 * Run a `hire(...)` batch followed immediately by moving pre-validated `existingMembers` into their
+	 * target departments (used by `hire({ departments: [{ ..., existingMembers }] })` for Boss and Managers).
+	 */
+	async hireWithExistingMoves(
+		inputs: HireInput[],
+		existingMoves: readonly HireDepartmentExistingMove[],
+		applicant?: { name: string; generation: number; department: string },
+		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+	): Promise<HireResult> {
+		const cleanedMoves = existingMoves
+			.map((m) => ({
+				department: m.department.trim(),
+				...(m.parent?.trim() ? { parent: m.parent.trim() } : {}),
+				...(m.temporary !== undefined ? { temporary: m.temporary } : {}),
+				members: m.members.map((x) => x.trim()).filter(Boolean),
+			}))
+			.filter((m) => m.department && m.members.length > 0);
+
+		const actor = applicant?.name ?? "boss";
+		if (cleanedMoves.length > 0) {
+			const planned = new Map<string, { parent?: string; temporary?: boolean }>();
+			for (const inp of inputs) {
+				const d = inp.department?.trim();
+				if (!d) continue;
+				const prev = planned.get(d);
+				planned.set(d, {
+					parent: prev?.parent ?? inp.parentDepartment?.trim() ?? (applicant?.department || undefined),
+					temporary: prev?.temporary || inp.departmentTemporary === true,
+				});
+			}
+			const preflight = this.validateExistingDepartmentMoves(cleanedMoves, actor, planned);
+			if (!preflight.ok) {
+				return { ok: false, status: "error", members: [], message: preflight.message };
+			}
+		}
+
+		const hireRes = await this.host.hire(inputs, applicant, options);
+		if (!hireRes.ok || hireRes.status !== "admitted" || cleanedMoves.length === 0) {
+			if (hireRes.status === "pending" && cleanedMoves.length > 0) {
+				const pendingList = cleanedMoves.map((m) => `${m.department}: ${m.members.join(", ")}`).join("; ");
+				return {
+					...hireRes,
+					message: `${hireRes.message} Existing members (${pendingList}) were validated and will need dept({ action: "move" }) after approval.`,
+				};
+			}
+			return hireRes;
+		}
+
+		const moveMessages: string[] = [];
+		const moveWarnings: string[] = [];
+		for (const mv of cleanedMoves) {
+			const moveRes = await this.moveMembers(mv.department, mv.members, { actor });
+			if (moveRes.ok) moveMessages.push(moveRes.message);
+			else moveWarnings.push(`WARNING (${mv.department}): ${moveRes.message}`);
+		}
+		const extra = [...moveMessages, ...moveWarnings].join("\n");
+		return {
+			...hireRes,
+			message: extra ? `${hireRes.message}\n${extra}` : hireRes.message,
+		};
 	}
 
 	async moveMembers(

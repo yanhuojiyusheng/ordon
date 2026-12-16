@@ -74,6 +74,6 @@ it("the cancellation guard only fires on abort, not on a live signal", async () 
 	);
 	const dept = await call(createDeptTool(getRuntime), { action: "create" }, liveSignal());
 	expect(dept.content.map((part) => part.text).join("\n"), "a live signal must reach the normal validation path").toBe(
-		"dept create requires a department name and an existing manager.",
+		"dept create requires a department name and either an existing manager or hireManager.",
 	);
 });

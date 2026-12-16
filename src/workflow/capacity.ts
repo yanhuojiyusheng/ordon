@@ -67,7 +67,7 @@ export const READY_FOOTER_MAX_ROWS = 8;
 const MAX_TRACKED_ALERTS = 128;
 const READY_BLOCK_PATTERN = String.raw`\[READY(?: Δ)?\][^\n]*(?:\n(?:ACCEPT|BLOCKED|REVIEWING|  )[^\n]*)*`;
 const WAITING_DEP_BLOCK_PATTERN = String.raw`\[WAITING DEPENDENCY\](?:\n  [^\n]*)*`;
-const HINT_LINE_PATTERN = String.raw`\[Hint\][^\n]*`;
+const HINT_LINE_PATTERN = String.raw`\[(?:Hint|Org Hint)\][^\n]*(?:\n  [^\n]*)*`;
 const TAIL_ALERT_LINE_PATTERN = String.raw`\[Tail-alert\][^\n]*`;
 const CAPACITY_FOOTER_RE = new RegExp(
 	String.raw`(?:^|\n\n)(?:` +
@@ -181,6 +181,40 @@ export interface RootExplorerOpportunityView {
 	openStaffTasks: number;
 }
 
+export interface OrgLoadGroupSuggestion {
+	/** Suggested functional/module group label (e.g. `"Quality"`, `"workflow"`). */
+	label: string;
+	/** Direct member names in this suggested group (always >= 2). */
+	members: string[];
+	/** Concise factual basis (e.g. `"2 review/explorer"`, `"4 workflow tasks"`). */
+	reason: string;
+}
+
+export interface OrgLoadView {
+	/** Active root/parent task ID anchoring per-phase edge deduplication (or `"global"` when no root task is active). */
+	anchorId: string;
+	/** Current department depth of `owner` (0 for boss). */
+	depth: number;
+	/** Configured `maxDepartmentDepth` ceiling. */
+	maxDepartmentDepth: number;
+	/** Count of direct non-manager reports under `owner`. */
+	directStaffCount: number;
+	/** Count of direct non-manager reports currently busy. */
+	busyDirectStaffCount: number;
+	/** Open unmerged isolated task worktrees belonging to direct reports. */
+	activeWorktrees: number;
+	/** Direct tasks currently awaiting owner decision (`pending_review` + blocked). */
+	pendingDecisions: number;
+	/** Count of write-scope / touched-file conflict pairs across direct active/unmerged write tasks. */
+	overlappingScopes: number;
+	/** Open direct tasks with explicit `dependsOn` or `waitingDependency`. */
+	activeDependencies: number;
+	/** Cumulative rework count under the active root/parent task. */
+	recentReworks: number;
+	/** Optional deterministic grouping suggestions (only clusters with >= 2 direct members). */
+	suggestedGroups?: OrgLoadGroupSuggestion[];
+}
+
 export interface CapacityInput {
 	/** Recipient of the outbound wake-up message (`"boss"` or a `manager` member name). */
 	owner: string;
@@ -191,6 +225,8 @@ export interface CapacityInput {
 	runningBgTasks?: ReadonlyArray<CapacityBgTaskView>;
 	/** Optional active-root summary used to emit a soft, edge-deduplicated Explorer fresh-eyes acceptance `[Hint]`. */
 	explorerOpportunity?: RootExplorerOpportunityView;
+	/** Optional coordination-load summary used to emit a soft, edge-deduplicated `[Org Hint]` before static span caps hit. */
+	orgLoad?: OrgLoadView;
 	/** True when a member is stopping or paused/suspended and therefore unavailable for immediate dispatch. */
 	isUnavailable?: (memberName: string) => boolean;
 	now?: number;
@@ -2025,6 +2061,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		const milestoneQualifies =
 			!converged &&
 			hasIdleExplorer &&
+			opp.completedStaffTasks >= 3 &&
 			((opp.completedStaffTasks >= 4 && opp.touchedModulesCount >= 3) ||
 				opp.maxSingleTaskReworks >= 2 ||
 				opp.completedReviews >= 3);
@@ -2063,6 +2100,47 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer in ${deptRef}; consider an independent acceptance pass before final delivery.`;
 				} else {
 					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}; no explorer on roster) — consider hiring a temporary explorer for independent acceptance before final delivery.`;
+				}
+			}
+		}
+	}
+
+	// 5c) Coordination-load `[Org Hint]` (soft, purely structural, edge-deduplicated once per `(owner, anchorId)`):
+	// yields to `[Tail-alert]`, Reviewer `[Hint]`, and Explorer `[Hint]`, and fires before static 10-person span caps
+	// when parallel worktrees, pending decisions, scope overlaps, dependencies, or reworks push direct coordination load high.
+	if (!alertLine && !hintLine && input.orgLoad) {
+		const load = input.orgLoad;
+		const canSubdivide = load.depth < load.maxDepartmentDepth && load.directStaffCount >= 4;
+		const highParallelLoad =
+			load.directStaffCount >= 5 &&
+			(load.activeWorktrees >= 3 || load.pendingDecisions >= 3 || load.overlappingScopes >= 2);
+		const highCoordinationLoad =
+			load.directStaffCount >= 4 && (load.recentReworks >= 3 || load.activeDependencies >= 3);
+		const wideSpanEarly = load.directStaffCount >= 7;
+		if (canSubdivide && (highParallelLoad || highCoordinationLoad || wideSpanEarly)) {
+			const edgeKey = `${owner}\0org-hint\0${load.anchorId}`;
+			const shouldEmitOrgHint = !deltaTracker
+				? true
+				: (hintReserved = deltaTracker.reserveHintEdges([edgeKey], now)).length > 0;
+			if (shouldEmitOrgHint) {
+				const metricParts: string[] = [`direct ${load.directStaffCount}`];
+				if (load.activeWorktrees > 0) metricParts.push(`worktrees ${load.activeWorktrees}`);
+				if (load.pendingDecisions > 0) metricParts.push(`pending ${load.pendingDecisions}`);
+				if (load.overlappingScopes > 0) metricParts.push(`overlaps ${load.overlappingScopes}`);
+				if (load.activeDependencies > 0) metricParts.push(`deps ${load.activeDependencies}`);
+				if (load.recentReworks > 0) metricParts.push(`reworks ${load.recentReworks}`);
+				const deptNoun = isBoss ? "department" : "sub-department";
+				const header = `[Org Hint] High coordination load (${metricParts.join(" · ")}) — consider grouping related work into a ${deptNoun} via dept({ action: "create", name, hireManager, members }).`;
+				const groups = (load.suggestedGroups ?? [])
+					.filter((g) => g.members.length >= 2)
+					.slice(0, 3);
+				if (groups.length > 0) {
+					const groupText = groups
+						.map((g) => `${g.label} (${g.members.slice(0, 4).join(", ")}${g.members.length > 4 ? `, +${g.members.length - 4}` : ""} · ${g.reason})`)
+						.join(" | ");
+					hintLine = `${header}\n  Suggested: ${groupText}`;
+				} else {
+					hintLine = header;
 				}
 			}
 		}

@@ -3,10 +3,25 @@ import { Type } from "typebox";
 import { parentOf } from "../../team/department.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
+const hireManagerSchema = Type.Object(
+	{
+		name: Type.String({ description: "Stable ASCII id for the newly hired department manager" }),
+		codename: Type.Optional(Type.String({ description: "Natural human name for the manager (never a role title)" })),
+		persona: Type.Optional(Type.String({ description: "Optional short style/expertise note written to agents/<name>.md" })),
+		cloneFrom: Type.Optional(Type.String({ description: 'Optional: clone read-only research knowledge from "boss" or a seated member' })),
+		cloneFocus: Type.Optional(Type.String({ description: "Optional focus hint (≤300 chars) if cloneFrom triggers compaction" })),
+		temporary: Type.Optional(Type.Boolean({ description: "Optional: mark manager as temporary (auto-true when department temporary: true)" })),
+	},
+	{
+		description:
+			"Optional (create only; mutually exclusive with manager): hire a brand-new manager while creating the department and moving existing members in one atomic call.",
+	},
+);
+
 const parameters = Type.Object({
 	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
 		description:
-			"create builds a department or sub-department (appoints an existing member as its manager; recommended to batch members in via members); move moves members into a target department (or back to direct boss); lead replaces or fills a department manager; dissolve retires only an empty-shell department with no seated members, no sub-departments, and no unmerged changes (it never puts a live department on leave; that is the CLI-only /steward dept suspend, and on a department with no members the CLI dissolves it permanently without recall)",
+			"create builds a department or sub-department (appoints an existing member via manager OR hires a new one via hireManager, optionally moving existing staff via members in one call); move moves members into a target department (or back to direct boss); lead replaces or fills a department manager; dissolve retires only an empty-shell department with no seated members, no sub-departments, and no unmerged changes (it never puts a live department on leave; that is the CLI-only /steward dept suspend, and on a department with no members the CLI dissolves it permanently without recall)",
 	}),
 	name: Type.Optional(
 		Type.String({
@@ -25,8 +40,9 @@ const parameters = Type.Object({
 		}),
 	),
 	manager: Type.Optional(
-		Type.String({ description: "Manager member name or codename (required for create / lead; must be a seated member)" }),
+		Type.String({ description: "Existing seated member name or codename to appoint as manager (required for lead; for create, pass either manager or hireManager)" }),
 	),
+	hireManager: Type.Optional(hireManagerSchema),
 	members: Type.Optional(
 		Type.Array(Type.String(), {
 			description: "Existing member names or codenames to move into this department (required for move; strongly recommended for create together with same-function direct members)",
@@ -61,32 +77,64 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			if (params.action === "create") {
 				const deptName = (params.name ?? params.department ?? "").trim();
 				const manager = (params.manager ?? "").trim();
-				if (!deptName || !manager) {
+				const hireManager = params.hireManager;
+				if (manager && hireManager) {
 					return {
-						content: [{ type: "text", text: "dept create requires a department name and an existing manager." }],
+						content: [{ type: "text", text: "dept create accepts either manager (existing member) or hireManager (new hire), not both." }],
+						details: { ok: false, action: "create" },
+						isError: true,
+					};
+				}
+				if (!deptName || (!manager && !hireManager?.name?.trim())) {
+					return {
+						content: [{ type: "text", text: "dept create requires a department name and either an existing manager or hireManager." }],
 						details: { ok: false, action: "create" },
 						isError: true,
 					};
 				}
 				const members = params.members?.length ? params.members : undefined;
-				const result = await runtime.createDepartment(deptName, manager, {
-					...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
-					...(members ? { members } : {}),
-					...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
-				});
+				let result: { ok: boolean; status?: string; requestId?: string; department?: string; manager?: string; message: string };
+				if (hireManager) {
+					const blocked = runtime.hireBlock?.();
+					if (blocked) {
+						return {
+							content: [{ type: "text", text: blocked }],
+							details: { ok: false, action: "create", status: "blocked" },
+							isError: true,
+						};
+					}
+					result = await runtime.createDepartmentWithHiredManager(deptName, hireManager, {
+						...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
+						...(members ? { members } : {}),
+						...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
+					});
+				} else {
+					result = await runtime.createDepartment(deptName, manager, {
+						...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
+						...(members ? { members } : {}),
+						...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
+					});
+				}
 				if (!result.ok) {
 					return {
 						content: [{ type: "text", text: result.message }],
-						details: { ok: false, action: "create", department: result.department },
+						details: {
+							ok: false,
+							action: "create",
+							department: result.department,
+							...(result.status ? { status: result.status } : {}),
+							...(result.requestId ? { requestId: result.requestId } : {}),
+						},
 						isError: true,
 					};
 				}
 
+				const effectiveManager = result.manager ?? manager;
 				const createdDept = result.department ?? deptName;
 				const parentDept = params.parent?.trim() || (runtime.team ? parentOf(runtime.team, createdDept) : undefined);
 				const followUps = parentDept
 					? [`"${createdDept}" sits under "${parentDept}"; keep routing later requests to the superior manager and do not dispatch directly to a sub-department manager or its members.`]
-					: [`From now on route requests about "${createdDept}" to manager ${manager}; do not dispatch tasks across levels to department members or send reworks directly.`];
+					: [`From now on route requests about "${createdDept}" to manager ${effectiveManager}; do not dispatch tasks across levels to department members or send reworks directly.`];
 				if (!parentDept && !members) {
 					followUps.push("If you still have direct members in the same function without a department, move them in with dept move, so you do not manage a manager and the same kind of executors at once.");
 				}

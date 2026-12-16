@@ -1099,6 +1099,7 @@ async function executeMemberDept(
 	host: RuntimeHost,
 	actor: MemberIdentity,
 	event: DeptEvent,
+	options?: { fromRpc?: boolean },
 ): Promise<MemberRpcReply & { stale?: boolean }> {
 	const team = host.reload();
 	const sender = team.members[actor.name];
@@ -1112,8 +1113,37 @@ async function executeMemberDept(
 	if (event.action === "create") {
 		const deptName = (event.name ?? event.department ?? "").trim();
 		const manager = (event.manager ?? "").trim();
-		if (!deptName || !manager) {
-			return { ok: false, text: "dept create requires a child department name (name) and a manager" };
+		if (manager && event.hireManager) {
+			return { ok: false, text: "dept create accepts either manager (existing member) or hireManager (new hire), not both" };
+		}
+		if (!deptName || (!manager && !event.hireManager?.name?.trim())) {
+			return { ok: false, text: "dept create requires a child department name (name) and either manager or hireManager" };
+		}
+		if (event.hireManager) {
+			const result = await host.createDepartmentWithHiredManager(deptName, event.hireManager, {
+				parent: sender.department,
+				members: event.members,
+				actor: actor.name,
+				actorGeneration: actor.generation,
+				...(event.temporary !== undefined ? { temporary: event.temporary } : {}),
+				...(options?.fromRpc ? { nonBlockingApproval: true } : {}),
+			});
+			if (result.status === "pending") {
+				return {
+					ok: false,
+					text: result.message,
+					details: {
+						status: "pending",
+						...(result.department ? { department: result.department } : {}),
+						...(result.requestId ? { approvalId: result.requestId } : {}),
+					},
+				};
+			}
+			return {
+				ok: result.ok,
+				text: result.message,
+				...(result.department ? { details: { department: result.department, ...(result.moved ? { moved: result.moved } : {}) } } : {}),
+			};
 		}
 		const result = await host.createDepartment(deptName, manager, {
 			parent: sender.department,
@@ -1281,27 +1311,36 @@ export async function executeDelegateForHost(
 	}
 	if (event.hire?.length) {
 		const department = manager.department;
-		const result = await host.hire(
-			event.hire.map((member) => {
-				const targetDept = member.department?.trim() || department;
-				const explicitParent = member.parentDepartment?.trim();
-				const parentDepartment = explicitParent || (targetDept !== department ? department : undefined);
-				return {
-					name: member.name,
-					...(member.codename !== undefined ? { codename: member.codename } : {}),
-					...(member.persona !== undefined ? { persona: member.persona } : {}),
-					...(member.cloneFrom !== undefined ? { cloneFrom: member.cloneFrom } : {}),
-					...(member.cloneFocus !== undefined ? { cloneFocus: member.cloneFocus } : {}),
-					...(member.temporary !== undefined ? { temporary: member.temporary } : {}),
-					...(member.departmentTemporary !== undefined ? { departmentTemporary: member.departmentTemporary } : {}),
-					role: (member.role as Role | undefined) ?? "worker",
-					department: targetDept,
-					...(parentDepartment ? { parentDepartment } : {}),
-				};
-			}),
-			{ ...actor, department },
-			options?.fromRpc ? { nonBlockingApproval: true } : undefined,
-		);
+		const hireInputs = event.hire.map((member) => {
+			const targetDept = member.department?.trim() || department;
+			const explicitParent = member.parentDepartment?.trim();
+			const parentDepartment = explicitParent || (targetDept !== department ? department : undefined);
+			return {
+				name: member.name,
+				...(member.codename !== undefined ? { codename: member.codename } : {}),
+				...(member.persona !== undefined ? { persona: member.persona } : {}),
+				...(member.cloneFrom !== undefined ? { cloneFrom: member.cloneFrom } : {}),
+				...(member.cloneFocus !== undefined ? { cloneFocus: member.cloneFocus } : {}),
+				...(member.temporary !== undefined ? { temporary: member.temporary } : {}),
+				...(member.departmentTemporary !== undefined ? { departmentTemporary: member.departmentTemporary } : {}),
+				role: (member.role as Role | undefined) ?? "worker",
+				department: targetDept,
+				...(parentDepartment ? { parentDepartment } : {}),
+			};
+		});
+		const result =
+			event.existingMoves?.length
+				? await host.hireWithExistingMoves(
+						hireInputs,
+						event.existingMoves,
+						{ ...actor, department },
+						options?.fromRpc ? { nonBlockingApproval: true } : undefined,
+					)
+				: await host.hire(
+						hireInputs,
+						{ ...actor, department },
+						options?.fromRpc ? { nonBlockingApproval: true } : undefined,
+					);
 		if (result.status === "pending") {
 			return {
 				ok: false,
@@ -1540,7 +1579,7 @@ export async function handleMemberRpcForHost(
 				return reply;
 			}
 			case "dept": {
-				const { stale: _s, ...reply } = await executeMemberDept(host, actor, request);
+				const { stale: _s, ...reply } = await executeMemberDept(host, actor, request, { fromRpc: true });
 				return reply;
 			}
 			case "delegate": {

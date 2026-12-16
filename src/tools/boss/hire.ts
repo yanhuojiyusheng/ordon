@@ -5,6 +5,7 @@ import { DEFAULT_CONFIG } from "../../team/types.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import type { HireDepartmentExistingMove } from "../../rack/rack-protocol.js";
 import type { HireInput } from "../../workflow/runtime-types.js";
 
 const basePersonFields = {
@@ -67,8 +68,14 @@ const departmentSchema = Type.Object({
 				...basePersonFields,
 				role: staffRoleField,
 			}),
-			{ description: "Optional: ordinary members under this department (worker/reviewer/explorer; put the manager in the manager field)" },
+			{ description: "Optional: new ordinary members to hire under this department (worker/reviewer/explorer; put the manager in the manager field)" },
 		),
+	),
+	existingMembers: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			description:
+				"Optional: existing seated member names or codenames to move into this department right after the hire succeeds (validated upfront before hiring).",
+		}),
 	),
 });
 
@@ -109,8 +116,11 @@ const parameters = Type.Object({
 
 type HireParams = Static<typeof parameters>;
 
-function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInput[] } | { ok: false; message: string } {
+function flattenBossHireParams(
+	params: HireParams,
+): { ok: true; inputs: HireInput[]; existingMoves: HireDepartmentExistingMove[] } | { ok: false; message: string } {
 	const inputs: HireInput[] = [];
+	const existingMoves: HireDepartmentExistingMove[] = [];
 	for (const dept of params.departments ?? []) {
 		const deptName = dept.name.trim();
 		if (!deptName) {
@@ -118,8 +128,17 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 		}
 		const parentDept = dept.parent?.trim() || undefined;
 		const staff = dept.members ?? [];
-		if (!dept.manager && staff.length === 0) {
-			return { ok: false, message: `department "${deptName}" needs at least one of manager or members` };
+		const existing = (dept.existingMembers ?? []).map((m) => m.trim()).filter(Boolean);
+		if (!dept.manager && staff.length === 0 && existing.length === 0) {
+			return { ok: false, message: `department "${deptName}" needs at least one of manager or members (or existingMembers)` };
+		}
+		if (existing.length > 0) {
+			existingMoves.push({
+				department: deptName,
+				...(parentDept ? { parent: parentDept } : {}),
+				...(dept.temporary !== undefined ? { temporary: dept.temporary } : {}),
+				members: existing,
+			});
 		}
 		const deptTemp = dept.temporary;
 		if (dept.manager) {
@@ -177,9 +196,12 @@ function flattenBossHireParams(params: HireParams): { ok: true; inputs: HireInpu
 		});
 	}
 	if (inputs.length === 0) {
+		if (existingMoves.length > 0) {
+			return { ok: false, message: 'hire requires at least one new member to hire (to only move existing members, use dept({ action: "move" }))' };
+		}
 		return { ok: false, message: "hire requires at least one member in departments or members" };
 	}
-	return { ok: true, inputs };
+	return { ok: true, inputs, existingMoves };
 }
 
 type HireDetails = {
@@ -220,7 +242,10 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			if (!flattened.ok) {
 				return { content: [{ type: "text", text: flattened.message }], details: { ok: false, status: "error", members: [] }, isError: true };
 			}
-			const result = await runtime.hire(flattened.inputs);
+			const result =
+				flattened.existingMoves.length > 0 && typeof runtime.hireWithExistingMoves === "function"
+					? await runtime.hireWithExistingMoves(flattened.inputs, flattened.existingMoves)
+					: await runtime.hire(flattened.inputs);
 
 			let text = result.message;
 			const canCreateDept = (runtime.config?.maxDepartmentDepth ?? 1) >= 1;

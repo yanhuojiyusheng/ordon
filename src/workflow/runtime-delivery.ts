@@ -2,7 +2,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { RackNotSentError } from "../rack/host.js";
 import type { MemberRpcPayload, MemberRpcReply } from "../rack/rack-protocol.js";
-import { departmentBy, departmentOf } from "../team/department.js";
+import { departmentBy, departmentDepth, departmentOf } from "../team/department.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus } from "../team/types.js";
 import {
@@ -17,9 +17,12 @@ import {
 	TailAlertTracker,
 	type CapacityInput,
 	type CapacityTaskView,
+	type OrgLoadGroupSuggestion,
+	type OrgLoadView,
 	type PendingJobView,
 	type RootExplorerOpportunityView,
 } from "./capacity.js";
+import { findWriteScopeOverlaps, normalizeWriteScopeList, type ActiveWriteScope } from "./brief.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { extractModulesFromPaths } from "./member-profile.js";
 import { readTaskHistory } from "./task-history.js";
@@ -603,6 +606,7 @@ export class DeliveryController {
 			});
 		}
 		const explorerOpportunity = this.buildExplorerOpportunity(owner);
+		const orgLoad = this.buildOrgLoad(owner, explorerOpportunity);
 		return {
 			owner,
 			team: this.host.team,
@@ -610,6 +614,7 @@ export class DeliveryController {
 			pending,
 			runningBgTasks: this.host.runningBgTasksOf(owner),
 			...(explorerOpportunity ? { explorerOpportunity } : {}),
+			...(orgLoad ? { orgLoad } : {}),
 			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
 			alertTracker: this.tailAlerts,
 			...(options.includeDeltaTracker !== false ? { deltaTracker: this.footerDelta } : {}),
@@ -695,6 +700,190 @@ export class DeliveryController {
 			maxSingleTaskReworks,
 			explorerTasksCount,
 			openStaffTasks,
+		};
+	}
+
+	private buildOrgLoad(
+		owner: string,
+		explorerOpp: RootExplorerOpportunityView | undefined,
+	): OrgLoadView | undefined {
+		const isBoss = owner === "boss";
+		const mgrMember = isBoss ? undefined : this.host.team.members[owner];
+		const mgrDept = mgrMember ? departmentOf(mgrMember) : "";
+		if (!isBoss && (!mgrDept || departmentBy(this.host.team, mgrDept)?.manager !== owner)) {
+			return undefined;
+		}
+		const maxDepartmentDepth = this.host.config.maxDepartmentDepth;
+		const depth = isBoss ? 0 : departmentDepth(this.host.team, mgrDept);
+		if (depth >= maxDepartmentDepth) return undefined;
+
+		const directStaff = Object.values(this.host.team.members).filter((m) => {
+			if (m.name === "boss" || m.name === owner || m.role === "manager") return false;
+			if (this.host.stoppingMembers.has(m.name)) return false;
+			const mDept = departmentOf(m);
+			return isBoss ? !mDept : mDept === mgrDept;
+		});
+		if (directStaff.length < 4) return undefined;
+
+		const directNames = new Set(directStaff.map((m) => m.name));
+		const busyDirectNames = new Set<string>();
+		let activeWorktrees = 0;
+		let pendingDecisions = 0;
+		let activeDependencies = 0;
+		let openReworks = 0;
+
+		const writeScopes: ActiveWriteScope[] = [];
+		const workerModuleCounts = new Map<string, Map<string, number>>();
+		const addWorkerModules = (memberName: string, paths: readonly string[] | undefined): void => {
+			if (!paths?.length) return;
+			const mods = extractModulesFromPaths(paths);
+			if (mods.length === 0) return;
+			let counts = workerModuleCounts.get(memberName);
+			if (!counts) {
+				counts = new Map<string, number>();
+				workerModuleCounts.set(memberName, counts);
+			}
+			for (const mod of mods) {
+				counts.set(mod, (counts.get(mod) ?? 0) + 1);
+			}
+		};
+
+		const extractScopePaths = (entries: readonly import("./brief.js").WriteScopeEntry[] | undefined): string[] => {
+			if (!entries?.length) return [];
+			const out: string[] = [];
+			for (const entry of entries) {
+				if (typeof entry === "string") out.push(entry);
+				else if (entry.file) out.push(entry.file);
+				else if (entry.dir) out.push(entry.dir);
+				else if (entry.path) out.push(entry.path);
+			}
+			return out;
+		};
+
+		for (const rec of this.host.assignedTasks.values()) {
+			if (!directNames.has(rec.target)) continue;
+			if (rec.state === "active" || rec.state === "queued") {
+				busyDirectNames.add(rec.target);
+			}
+			if (rec.dependsOn?.length || rec.waitingDependency) {
+				activeDependencies += 1;
+			}
+			openReworks += Math.max(0, rec.reworkCount ?? 0);
+
+			const wt = this.host.worktreeOf(rec.taskId);
+			const hasIsolatedWt = Boolean(wt && !isDepartmentWorktree(wt));
+			if (hasIsolatedWt) activeWorktrees += 1;
+
+			const wtConflict = hasIsolatedWt && wt && existsSync(wt.path) ? fastWorktreeConflictMarker(wt.path) : undefined;
+			if (rec.state === "pending_review" || wtConflict?.trim() || rec.acceptanceState?.stage === "blocked") {
+				pendingDecisions += 1;
+			}
+
+			const declared = normalizeWriteScopeList(
+				rec.brief?.writeScope ?? rec.run?.writeScope ?? this.host.pending.get(rec.taskId)?.writeScope,
+			);
+			const touched = rec.deliverableTouchedFiles ?? [];
+			if (this.host.team.members[rec.target]?.role === "worker") {
+				addWorkerModules(rec.target, [...extractScopePaths(declared), ...touched, ...(rec.brief?.files ?? [])]);
+			}
+			if (!rec.readOnly && (declared.length > 0 || (hasIsolatedWt && touched.length > 0))) {
+				writeScopes.push({
+					taskId: rec.taskId,
+					target: rec.target,
+					codename: this.host.codenameOf(rec.target),
+					state: rec.state,
+					writeScope: declared,
+					...(hasIsolatedWt && rec.state === "pending_review" ? { unmergedWorktree: true } : {}),
+					...(touched.length > 0 ? { touchedFiles: touched } : {}),
+				});
+			}
+		}
+
+		// Pairwise conflict count across direct write tasks (each conflicting pair counted once).
+		let overlappingScopes = 0;
+		for (let i = 0; i < writeScopes.length; i += 1) {
+			const cur = writeScopes[i]!;
+			const others = writeScopes.slice(i + 1).filter((o) => o.target !== cur.target);
+			if (others.length === 0) continue;
+			const probe = cur.writeScope.length > 0 ? cur.writeScope : (cur.touchedFiles ?? []);
+			if (probe.length === 0) continue;
+			const overlaps = findWriteScopeOverlaps(probe, others, cur.target);
+			overlappingScopes += overlaps.filter((o) => o.severity === "conflict").length;
+		}
+
+		// Enrich worker module clusters from recent history under the active root task (if any).
+		const anchorId = explorerOpp?.rootTaskId ?? "global";
+		try {
+			for (const h of readTaskHistory(this.host.paths, 120)) {
+				if (!directNames.has(h.target)) continue;
+				if (explorerOpp && (h.rootTaskId ?? h.parentTaskId) !== explorerOpp.rootTaskId) continue;
+				if (this.host.team.members[h.target]?.role === "worker" && h.touchedFiles?.length) {
+					addWorkerModules(h.target, h.touchedFiles);
+				}
+			}
+		} catch {
+			// Best-effort history scan.
+		}
+
+		const suggestedGroups: OrgLoadGroupSuggestion[] = [];
+		// 1) Engineering module clusters: group direct workers by primary touched/scoped module (require >= 2 workers).
+		const moduleClusters = new Map<string, { members: string[]; tasks: number }>();
+		for (const m of directStaff) {
+			if (m.role !== "worker") continue;
+			const counts = workerModuleCounts.get(m.name);
+			if (!counts || counts.size === 0) continue;
+			let topMod = "";
+			let topCount = 0;
+			for (const [mod, cnt] of counts.entries()) {
+				if (cnt > topCount || (cnt === topCount && mod < topMod)) {
+					topMod = mod;
+					topCount = cnt;
+				}
+			}
+			if (!topMod) continue;
+			const cluster = moduleClusters.get(topMod) ?? { members: [], tasks: 0 };
+			cluster.members.push(m.name);
+			cluster.tasks += topCount;
+			moduleClusters.set(topMod, cluster);
+		}
+		const sortedClusters = [...moduleClusters.entries()]
+			.filter(([, c]) => c.members.length >= 2)
+			.sort((a, b) => b[1].members.length - a[1].members.length || b[1].tasks - a[1].tasks || a[0].localeCompare(b[0]));
+		for (const [mod, c] of sortedClusters.slice(0, 2)) {
+			suggestedGroups.push({
+				label: mod,
+				members: c.members,
+				reason: `${c.tasks} ${mod} task${c.tasks === 1 ? "" : "s"}`,
+			});
+		}
+
+		// 2) Quality / verification cluster: direct reviewers + explorers (>= 2 members).
+		const qaReviewers = directStaff.filter((m) => m.role === "reviewer").map((m) => m.name);
+		const qaExplorers = directStaff.filter((m) => m.role === "explorer").map((m) => m.name);
+		const qaAll = [...qaReviewers, ...qaExplorers];
+		if (qaAll.length >= 2) {
+			const parts: string[] = [];
+			if (qaReviewers.length > 0) parts.push(`${qaReviewers.length} reviewer${qaReviewers.length === 1 ? "" : "s"}`);
+			if (qaExplorers.length > 0) parts.push(`${qaExplorers.length} explorer${qaExplorers.length === 1 ? "" : "s"}`);
+			suggestedGroups.push({
+				label: "Quality",
+				members: qaAll,
+				reason: parts.join(" + "),
+			});
+		}
+
+		return {
+			anchorId,
+			depth,
+			maxDepartmentDepth,
+			directStaffCount: directStaff.length,
+			busyDirectStaffCount: busyDirectNames.size,
+			activeWorktrees,
+			pendingDecisions,
+			overlappingScopes,
+			activeDependencies,
+			recentReworks: Math.max(openReworks, explorerOpp?.totalReworks ?? 0),
+			...(suggestedGroups.length > 0 ? { suggestedGroups } : {}),
 		};
 	}
 

@@ -382,6 +382,24 @@ export interface RackReply {
 	error?: string;
 }
 
+/** New-hire manager spec accepted by `dept({ action: "create", hireManager, members })` to hire a manager and group existing staff in one call. */
+export interface HireManagerInput {
+	name: string;
+	codename?: string;
+	persona?: string;
+	cloneFrom?: string;
+	cloneFocus?: string;
+	temporary?: boolean;
+}
+
+/** Existing seated members to move into a department right after a `hire({ departments })` batch completes. */
+export interface HireDepartmentExistingMove {
+	department: string;
+	parent?: string;
+	temporary?: boolean;
+	members: string[];
+}
+
 /** One task contract inside a batched manager `create_task` (`delegate`) RPC payload. */
 export interface DelegateTaskItem {
 	key?: string;
@@ -533,6 +551,8 @@ export type RackEvent =
 				temporary?: boolean;
 				departmentTemporary?: boolean;
 			}>;
+			/** Existing seated members to move into newly created or reinforced departments right after `hire` succeeds. */
+			existingMoves?: HireDepartmentExistingMove[];
 			fire?: string[];
 	  }
 	/** Handover note a manager leaves for a member (omit taskId for a persistent project note; pass taskId for a task-scoped note auto-cleaned on finish_task). */
@@ -577,6 +597,7 @@ export type RackEvent =
 			name?: string;
 			department?: string;
 			manager?: string;
+			hireManager?: HireManagerInput;
 			members?: string[];
 			temporary?: boolean;
 	  }
