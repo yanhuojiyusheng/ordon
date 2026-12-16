@@ -60,7 +60,7 @@ function isAutoRunnableDependentTask(
  * True when `taskId` is currently making automated progress inside the post-delivery acceptance pipeline
  * (`verifying` checks, `waiting_reviewer`, or `reviewing` via an auto-dispatched reviewer).
  */
-function isTaskInAcceptancePipeline(host: RuntimeHost, owner: string, taskId: string): boolean {
+export function isTaskInAcceptancePipeline(host: RuntimeHost, owner: string, taskId: string): boolean {
 	const rec = host.assignedTasks.get(taskId);
 	if (!rec || rec.state !== "pending_review" || !rec.acceptanceState) return false;
 	if (rec.deliverableVersion && rec.acceptanceState.forVersion !== rec.deliverableVersion) return false;
@@ -214,13 +214,7 @@ export function armWaitBarrierForHost(
 	const acceptanceOnlyTaskIds: string[] = [];
 	if (!hasExplicitTargets) {
 		for (const rec of host.assignedTasks.values()) {
-			const st = rec.acceptanceState;
-			if (!st || rec.state !== "pending_review") continue;
-			if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
-			if (st.stage !== "verifying" && st.stage !== "waiting_reviewer") continue;
-			if (owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner) {
-				acceptanceOnlyTaskIds.push(rec.taskId);
-			}
+			if (isTaskInAcceptancePipeline(host, owner, rec.taskId)) acceptanceOnlyTaskIds.push(rec.taskId);
 		}
 	}
 	const activeTaskIds = hasExplicitTargets

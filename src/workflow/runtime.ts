@@ -128,6 +128,7 @@ import {
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
+import { isTaskInAcceptancePipeline } from "./delivery/wait-barriers.js";
 import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { isDepartmentWorktree, pendingGitState, resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -3917,6 +3918,13 @@ export class StewardRuntime {
 		if (pendingApp) {
 			activeNodes.add("__approval__");
 		}
+		for (const owner of waiters) {
+			for (const rec of this.assignedTasks.values()) {
+				if (isTaskInAcceptancePipeline(this.host, owner, rec.taskId)) {
+					activeNodes.add(`__accept__:${rec.taskId}`);
+				}
+			}
+		}
 		const ownerBgIds = new Map<string, string[]>();
 		for (const owner of waiters) {
 			const bgIds = this.bgTasks.runningIdsOf(owner);
@@ -5500,6 +5508,10 @@ export class StewardRuntime {
 					targets.add(`__bg__:${owner}:${id}`);
 					continue;
 				}
+				if (isTaskInAcceptancePipeline(this.host, owner, id)) {
+					targets.add(`__accept__:${id}`);
+					continue;
+				}
 				const target = this.pending.get(id)?.target ?? this.assignedTasks.get(id)?.target;
 				if (target && (target === "boss" || this.team.members[target])) targets.add(target);
 			}
@@ -5517,6 +5529,9 @@ export class StewardRuntime {
 		const includeApproval = !hasEventFilter || events!.has("approval");
 		if (includeMembers) {
 			for (const target of this.waitTargetsOf(owner)) targets.add(target);
+			for (const rec of this.assignedTasks.values()) {
+				if (isTaskInAcceptancePipeline(this.host, owner, rec.taskId)) targets.add(`__accept__:${rec.taskId}`);
+			}
 		}
 		if (includeBg) {
 			for (const bgId of bgIds) targets.add(`__bg__:${owner}:${bgId}`);
