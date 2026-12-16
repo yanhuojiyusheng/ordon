@@ -1252,8 +1252,67 @@ function completedAcceptanceCheckPrefix(specChecks: readonly string[], completed
 }
 
 /**
+ * Crash window of automated rework after review rejection: `onLinkedReviewSettledForAcceptance` persists the reserved
+ * round (`stage: "verifying"`, `autoReworkCount`, retained `reviewTaskId`) and only then dispatches `rework_task`
+ * asynchronously. Because `rework_task` deletes `acceptanceState`/`reviewVerdict`, a still-present `verifying` state
+ * bound to the rejected review verdict provably has no persisted rework yet. Reuse that existing persisted state instead
+ * of advancing `verifying` into a fresh review of the same rejected version.
+ */
+function pendingReviewAutoReworkOf(
+	rec: AssignedTaskRecord,
+	version: number,
+): { trigger: "changes_required" | "gaps_found"; round: number; reviewer: string } | undefined {
+	const st = rec.acceptanceState;
+	if (!st || st.stage !== "verifying" || st.forVersion !== version || !st.reviewTaskId) return undefined;
+	const verdict = rec.reviewVerdict;
+	if (!verdict || verdict.reviewTaskId !== st.reviewTaskId) return undefined;
+	if (verdict.status !== "changes_required" && verdict.status !== "gaps_found") return undefined;
+	if (verdict.forVersion !== undefined && verdict.forVersion !== version) return undefined;
+	const round = st.autoReworkCount ?? rec.autoRework?.count ?? 0;
+	if (round <= 0) return undefined;
+	return { trigger: verdict.status, round, reviewer: st.reviewer ?? verdict.reviewer };
+}
+
+async function redispatchPendingReviewAutoRework(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+	rec: AssignedTaskRecord,
+	version: number,
+	pending: { trigger: "changes_required" | "gaps_found"; round: number; reviewer: string },
+	targetDir: string,
+): Promise<void> {
+	const verdict = rec.reviewVerdict;
+	const autoPolicy = resolveEffectiveAutoRework(rec.acceptance, host.config.acceptance);
+	const maxRounds = Math.max(autoPolicy.maxRounds, pending.round);
+	const reviewerLabel = host.codenameOf(pending.reviewer);
+	const reasonSummary = verdict?.summary ? `: ${verdict.summary}` : "";
+	const prompt = buildAutoReworkPromptForReviewRejection({
+		taskId: rec.taskId,
+		version,
+		round: pending.round,
+		maxRounds,
+		reviewerLabel,
+		verdictStatus: pending.trigger,
+		...(verdict?.summary ? { reviewSummary: verdict.summary } : {}),
+		...(verdict?.reportPath ? { reportPath: verdict.reportPath } : {}),
+	});
+	await dispatchAutomatedAcceptanceRework(host, hooks, {
+		owner: resolveAcceptanceRouteOwner(host, rec),
+		taskId: rec.taskId,
+		version,
+		round: pending.round,
+		maxRounds,
+		trigger: pending.trigger,
+		prompt,
+		fallbackBlockReason: `${pending.trigger} by ${reviewerLabel}${reasonSummary}`,
+		targetDir,
+	});
+}
+
+/**
  * Recover interrupted acceptance runs after a pause, shutdown, or crash: resume verifying tasks from the first
- * uncompleted check (never re-running checks already persisted in `acceptanceState.checks`) and drain waiting reviewers.
+ * uncompleted check (never re-running checks already persisted in `acceptanceState.checks`), re-dispatch a reserved
+ * automated rework that never landed, and drain waiting reviewers.
  */
 export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: AcceptancePipelineHooks): void {
 	if (host.closing || host.stopped || host.isPaused) return;
@@ -1268,6 +1327,18 @@ export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: Ac
 		if (hooks.acceptanceRunner.isRunning(rec.taskId)) continue;
 		const routeTarget = resolveAcceptanceRouteOwner(host, rec);
 		const { targetDir } = resolveAcceptanceTargetDir(host, rec.taskId, rec.target);
+		const pendingAutoRework = pendingReviewAutoReworkOf(rec, version);
+		if (pendingAutoRework) {
+			void redispatchPendingReviewAutoRework(host, hooks, rec, version, pendingAutoRework, targetDir).catch((error) => {
+				appendCrashLog({
+					source: "acceptance-recovery",
+					cwd: host.cwd,
+					summary: `acceptance recovery auto-rework error for ${rec.taskId}: ${(error as Error).message}`,
+					error,
+				});
+			});
+			continue;
+		}
 		const specChecks = rec.acceptance?.checks ?? [];
 		if (specChecks.length === 0) {
 			void advanceAcceptanceAfterChecks(host, hooks, rec.taskId, version, targetDir).catch((error) => {

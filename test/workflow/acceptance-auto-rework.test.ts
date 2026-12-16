@@ -21,7 +21,7 @@ import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/de
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import type { AssignedTaskRecord, QueuedTask, RuntimeHost } from "../../src/workflow/runtime-types.js";
 import { rollbackInsertForHost, type ReviewPreLinkRollback } from "../../src/workflow/tasks/dispatch.js";
-import { readTaskLedger } from "../../src/workflow/task-store.js";
+import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -85,6 +85,7 @@ function createHarness(
 	dir: string,
 	sessionId: string,
 	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
+	options: { existingTeam?: boolean } = {},
 ) {
 	const bossMessages: string[] = [];
 	const rt = new StewardRuntime({
@@ -97,12 +98,14 @@ function createHarness(
 		},
 	});
 	runtimes.push(rt);
-	hireMembers(
-		rt.team,
-		rt.paths,
-		members.map((m) => ({ ...m, department: "" })),
-	);
-	saveTeam(rt.paths, rt.team);
+	if (!options.existingTeam) {
+		hireMembers(
+			rt.team,
+			rt.paths,
+			members.map((m) => ({ ...m, department: "" })),
+		);
+		saveTeam(rt.paths, rt.team);
+	}
 	rt.reload();
 
 	const turnQueues = new Map<
@@ -424,6 +427,127 @@ it("E2E review auto-rework loop: changes_required reworks worker without waking 
 	expect(bossMessages[0]).toContain("1 round resolved");
 	expect(bossMessages[0]).toContain("approved by Yu");
 	expect(bossMessages[0]).toContain("Ready to merge");
+});
+
+it("E2E acceptance restart: a review rejection reserved for auto-rework redispatches the worker instead of re-reviewing the rejected version", async () => {
+	const dir = freshGitRepo("steward-ar-restart");
+	const sessionId = "boss-ar-restart";
+	const { rt, boundDirs, takeTurn, hasTurn } = createHarness(dir, sessionId, [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "yu", codename: "Yu", role: "reviewer" },
+		{ name: "lin", codename: "Lin", role: "reviewer" },
+	]);
+
+	// v1 is delivered review-exempt so no review is in flight; we then seed the exact crash window of an auto-rework reserved
+	// by a rejected linked review (review row already auto-closed, subject stage still `verifying` with the reserved round).
+	const task = await rt.createTask("hai", "Implement store version 2", undefined, undefined, {
+		isolate: true,
+		acceptance: { checks: ["node -e \"process.exit(0)\""], review: "none" },
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai v1 turn");
+	const haiTurn1 = takeTurn("hai")!;
+	const wtDir = boundDirs.get("hai")!;
+	writeFileSync(join(wtDir, "src", "store.ts"), "export const version = 2;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "rst-del-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Updated version to 2" },
+		body: renderDeliverableBody({ summary: "Updated version to 2" }),
+	});
+	haiTurn1.gate.resolve({ status: "done", text: "done v1" });
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "ready",
+		8_000,
+		"v1 acceptance ready",
+	);
+	await rt.stopAndWait();
+
+	const crashedAt = Date.now();
+	const ledger = readTaskLedger(rt.paths);
+	const subject = ledger.get(task.taskId)!;
+	const reviewSummary = "Changes Required: export versionLabel constant in src/store.ts";
+	const rejectedReviewTaskId = "t-review-crashed-before-rework";
+	subject.acceptance = { review: "required", reviewer: "yu" };
+	subject.reviewVerdict = {
+		status: "changes_required",
+		reviewer: "yu",
+		reviewerLabel: "Yu",
+		reviewTaskId: rejectedReviewTaskId,
+		forVersion: 1,
+		summary: reviewSummary,
+		reportPath: `members/reviewer-yu/deliverables/${rejectedReviewTaskId}.v1.md`,
+		at: crashedAt,
+	};
+	subject.autoRework = {
+		count: 1,
+		lastSignature: `changes_required:yu:${reviewSummary.replace(/\s+/g, " ").trim().toLowerCase()}`,
+		preferredReviewer: "yu",
+	};
+	subject.acceptanceState = {
+		...subject.acceptanceState!,
+		stage: "verifying",
+		reviewDecision: "required",
+		reviewTaskId: rejectedReviewTaskId,
+		reviewer: "yu",
+		autoReworkCount: 1,
+		updatedAt: crashedAt,
+	};
+	writeTaskLedger(rt.paths, ledger);
+
+	// A restarted runtime must resume the reserved auto-rework for the same round, never dispatch a fresh review of v1.
+	const restarted = createHarness(dir, sessionId, [], { existingTeam: true });
+	await waitUntil(() => restarted.hasTurn("hai"), 8_000, "restarted hai auto-rework turn");
+	const afterRecovery = readTaskLedger(restarted.rt.paths);
+	expect([...afterRecovery.values()].filter((r) => r.reviewOf === task.taskId)).toEqual([]);
+	expect(restarted.hasTurn("yu")).toBe(false);
+	expect(restarted.hasTurn("lin")).toBe(false);
+	expect(restarted.bossMessages).toEqual([]);
+	const recovered = afterRecovery.get(task.taskId)!;
+	expect(recovered.state).toBe("active");
+	expect(recovered.autoRework?.count).toBe(1);
+	expect(recovered.lastReworkText ?? "").toContain("[Auto-rework 1/2");
+	expect(recovered.lastReworkText ?? "").toContain("versionLabel");
+
+	// The resumed round continues like the live path: v2 goes back to the reviewer and can be accepted.
+	const haiTurn2 = restarted.takeTurn("hai")!;
+	writeFileSync(
+		join(restarted.boundDirs.get("hai")!, "src", "store.ts"),
+		'export const version = 2;\nexport const versionLabel = "v2";\n',
+		"utf8",
+	);
+	const v2Fields = { summary: "Added versionLabel export", reworkResponse: "Exported versionLabel in src/store.ts." };
+	const delV2 = await restarted.rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "rst-del-v2",
+		generation: 1,
+		taskId: task.taskId,
+		expectedVersion: 2,
+		fields: v2Fields,
+		body: renderDeliverableBody(v2Fields),
+	});
+	expect(delV2.ok, delV2.text).toBe(true);
+	haiTurn2.gate.resolve({ status: "done", text: "done v2" });
+	await waitUntil(() => restarted.hasTurn("yu"), 8_000, "yu re-review v2 after recovery");
+	const yuTurn = restarted.takeTurn("yu")!;
+	const reviewId = readTaskLedger(restarted.rt.paths).get(task.taskId)!.acceptanceState!.reviewTaskId!;
+	expect(reviewId).not.toBe(rejectedReviewTaskId);
+	expect(readTaskLedger(restarted.rt.paths).get(reviewId)?.text ?? "").toContain("automated rework round 1");
+	await restarted.rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "rst-rev-v2",
+		generation: 1,
+		taskId: reviewId,
+		fields: { summary: "Accepted: versionLabel added and verified." },
+		body: renderDeliverableBody({ summary: "Accepted: versionLabel added and verified." }),
+	});
+	yuTurn.gate.resolve({ status: "done", text: "accepted" });
+	await waitUntil(
+		() => restarted.bossMessages.some((m) => m.includes("[ACCEPT]")),
+		8_000,
+		"final [ACCEPT] after recovery",
+	);
 });
 
 it("E2E check_failed auto-rework resolves on fix and early-stops on repeated identical failure", async () => {
