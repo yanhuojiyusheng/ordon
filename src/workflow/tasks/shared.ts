@@ -1,3 +1,4 @@
+import { unlinkSync } from "node:fs";
 import type { NotPromise } from "../../project/lock.js";
 import type { TaskLifecycleState } from "../inject.js";
 import type { AssignedTaskRecord, QueuedTask } from "../runtime-types.js";
@@ -54,3 +55,12 @@ export type PendingWithDir = QueuedTask & { dirReady?: boolean };
  * means another front-end settled or reassigned the ticket and this round must not start at all.
  */
 export type StartGate = { kind: "stale"; reason: string } | { kind: "delivered" } | undefined;
+
+/** Clean up the half-written tmp of a persisted report (called when rename fails or another in-process publish fails); a deletion failure does not affect finish/delivery semantics. */
+export function cleanupReportTmp(reportPath: string): void {
+	try {
+		unlinkSync(`${reportPath}.${process.pid}.tmp`);
+	} catch {
+		// The tmp does not exist or was already cleaned up: nothing to do.
+	}
+}
