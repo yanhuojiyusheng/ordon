@@ -64,6 +64,11 @@ export interface NotificationTaskStateView {
 export interface NotificationValidationOptions {
 	/** Terminal `bg_task` ids already inspected/cancelled by their owner, whose queued completion notices should be dropped. */
 	acknowledgedBgTasks?: ReadonlySet<string>;
+	/**
+	 * Narrow eviction to one guard category: notifications of every other category stay valid regardless of the task map, so
+	 * evicting one notification kind never drops live sibling messages in the same batch.
+	 */
+	onlyDropCategory?: NotificationCategory;
 }
 
 /**
@@ -83,6 +88,7 @@ export function isNotificationStillValid(
 ): boolean {
 	if (!guard) return true;
 	if (guard.category === "talk" || guard.category === "system") return true;
+	if (options?.onlyDropCategory && guard.category !== options.onlyDropCategory) return true;
 	if (!guard.taskId) return true;
 	if (guard.category === "bg_complete") {
 		return !options?.acknowledgedBgTasks?.has(guard.taskId);

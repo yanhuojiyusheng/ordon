@@ -417,7 +417,12 @@ export class DeliveryController {
 	evictBgCompleteNotifications(bgTaskId: string): number {
 		if (!bgTaskId) return 0;
 		const emptyTasks = new Map<string, never>();
-		const validationOpts = { acknowledgedBgTasks: new Set([bgTaskId]) };
+		// Only `bg_complete` notices for this id may be dropped: sibling `deliver` parts in the same merged block must survive
+		// (otherwise the empty task map invalidates them and wrongly settles their pending receipt markers).
+		const validationOpts = {
+			acknowledgedBgTasks: new Set([bgTaskId]),
+			onlyDropCategory: "bg_complete" as const,
+		};
 		const matchesBg = (guard: NotificationGuard | undefined): boolean =>
 			Boolean(guard && guard.category === "bg_complete" && guard.taskId === bgTaskId);
 		const pruneEntry = (item: QueuedFollowUp) => {

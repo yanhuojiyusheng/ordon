@@ -568,6 +568,161 @@ it("wait barrier & manager queues & handover replay: stale receipts are pruned e
 	}
 });
 
+it("narrow bg_complete eviction strips only the acknowledged bg part from a merged block and keeps live siblings", () => {
+	const live = new Map<string, NotificationTaskStateView>([
+		[
+			"t-live",
+			{ state: "pending_review", reportedDone: true, stateRevision: 2, deliverableVersion: 1, reworkCount: 0 },
+		],
+	]);
+	const deliverPart: QueuedFollowUp = {
+		text: "[deliver v1 from Aria] (task t-live) live deliverable",
+		taskId: "t-live",
+		receiptVersion: 1,
+		guard: { category: "deliver", taskId: "t-live", deliverableVersion: 1, reworkCount: 0, emittedAt: 1 },
+	};
+	const bgPart: QueuedFollowUp = {
+		text: "[BG TASK COMPLETE] bg-1 · check · 1s (exit 0)",
+		taskId: "bg-1",
+		guard: { category: "bg_complete", taskId: "bg-1", emittedAt: 2 },
+	};
+	const merged: QueuedFollowUp = {
+		text: `${deliverPart.text}\n\n---\n\n${bgPart.text}`,
+		taskId: "t-live",
+		receiptVersion: 1,
+		receiptsDone: [{ taskId: "t-live", version: 1 }],
+		mergedItems: [deliverPart, bgPart],
+	};
+
+	// Full validation against an empty task map drops BOTH the acknowledged bg part and the live deliver part (the bug baseline).
+	expect(
+		pruneQueuedNotification(merged, new Map(), stripCapacityFooter, { acknowledgedBgTasks: new Set(["bg-1"]) }).keep,
+	).toBeUndefined();
+
+	// Narrow bg-only eviction keeps the live deliver sibling and rebuilds text/receiptsDone.
+	const pruned = pruneQueuedNotification(merged, new Map(), stripCapacityFooter, {
+		acknowledgedBgTasks: new Set(["bg-1"]),
+		onlyDropCategory: "bg_complete",
+	});
+	expect(pruned.dropped).toHaveLength(1);
+	expect(pruned.dropped[0]?.taskId).toBe("bg-1");
+	expect(pruned.keep?.text).toBe(deliverPart.text);
+	expect(pruned.keep?.mergedItems).toHaveLength(1);
+	expect(pruned.keep?.mergedItems?.[0]?.taskId).toBe("t-live");
+	expect(pruned.keep?.receiptsDone).toEqual([{ taskId: "t-live", version: 1 }]);
+	// Guard sanity: a same-category unrelated bg id stays live under the narrow eviction.
+	expect(
+		isNotificationStillValid(
+			{ category: "bg_complete", taskId: "bg-2", emittedAt: 3 },
+			live,
+			{ acknowledgedBgTasks: new Set(["bg-1"]), onlyDropCategory: "bg_complete" },
+		),
+	).toBe(true);
+});
+
+it("evicting an acknowledged bg_complete in a merged batch does not settle the sibling deliver receipt marker", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-stale-bg-merged-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-stale-bg-merged",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.runTask = () => new Promise(() => {});
+
+	try {
+		rt.start();
+		const tA = await rt.createTask("w1", "Deliverable task A");
+		rt.setBossState("running");
+		const loaded = loadTeam(paths);
+		const internals = rt as unknown as {
+			followUpBatcher: {
+				flush(owner: string): { text: string; items: QueuedFollowUp[] } | undefined;
+				enqueue(owner: string, item: QueuedFollowUp, options?: { allowSteer?: boolean }): unknown;
+				items(owner: string): readonly QueuedFollowUp[];
+			};
+			steerBatcher: {
+				flush(owner: string): { text: string; items: QueuedFollowUp[] } | undefined;
+			};
+			delivery: {
+				deliverDeliverable: (m: (typeof loaded.members)["w1"], e: RackEvent) => void;
+				evictBgCompleteNotifications(bgTaskId: string): number;
+			};
+		};
+
+		internals.delivery.deliverDeliverable(loaded.members.w1!, {
+			kind: "deliver",
+			generation: 1,
+			taskId: tA.taskId,
+			fields: { summary: "Task A complete." },
+			body: "## Summary\n\nTask A complete.",
+			expectedVersion: 1,
+		});
+		expect(readTaskLedger(paths).get(tA.taskId)?.deliverableReceiptPending).toBe(true);
+		expect(bossPayloads).toHaveLength(0);
+
+		// Drain the plain buffered receipt (the marker stays pending) and stage the merged batch shape a barrier refill produces.
+		const drained = internals.steerBatcher.flush("boss") ?? internals.followUpBatcher.flush("boss");
+		expect(drained?.items).toHaveLength(1);
+		const deliverPart = drained!.items[0]!;
+		const bgPart: QueuedFollowUp = {
+			text: "[BG TASK COMPLETE] bg-1 · check · 1s (exit 0)",
+			taskId: "bg-1",
+			guard: { category: "bg_complete", taskId: "bg-1", emittedAt: Date.now() },
+		};
+		internals.followUpBatcher.enqueue(
+			"boss",
+			{
+				text: `${deliverPart.text}\n\n---\n\n${bgPart.text}`,
+				...(deliverPart.taskId ? { taskId: deliverPart.taskId } : {}),
+				...(deliverPart.receiptVersion !== undefined ? { receiptVersion: deliverPart.receiptVersion } : {}),
+				receiptsDone: [{ taskId: tA.taskId, version: 1 }],
+				mergedItems: [deliverPart, bgPart],
+			},
+			{ allowSteer: false },
+		);
+
+		expect(internals.delivery.evictBgCompleteNotifications("bg-1")).toBe(1);
+		const kept = internals.followUpBatcher.items("boss");
+		expect(kept).toHaveLength(1);
+		expect(kept[0]?.text).toContain("Task A complete.");
+		expect(kept[0]?.text).not.toContain("[BG TASK COMPLETE]");
+		expect(kept[0]?.mergedItems).toHaveLength(1);
+		expect(kept[0]?.mergedItems?.[0]?.taskId).toBe(tA.taskId);
+		expect(kept[0]?.receiptsDone).toEqual([{ taskId: tA.taskId, version: 1 }]);
+		expect(
+			readTaskLedger(paths).get(tA.taskId)?.deliverableReceiptPending,
+			"evicting the bg notice must not settle the sibling deliver receipt marker",
+		).toBe(true);
+
+		// The surviving deliver goes out at the real flush and settles its marker then.
+		rt.setBossState("idle", { skipTailWake: true });
+		expect(rt.flushFollowUps("boss")).toBe(true);
+		expect(bossPayloads).toHaveLength(1);
+		expect(bossPayloads[0]).toContain("Task A complete.");
+		expect(bossPayloads[0]).not.toContain("[BG TASK COMPLETE]");
+		expect(
+			readTaskLedger(paths).get(tA.taskId)?.deliverableReceiptPending,
+			"the real delivery clears the marker",
+		).toBeUndefined();
+	} finally {
+		await rt.stopAndWait();
+	}
+});
+
 it("capacity & tail-alert coalescing: merges multi-task awaiting_acceptance into one alert and enforces 5-minute owner cooldown", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-tail-coalesce-"));
 	tmpDirs.push(dir);
