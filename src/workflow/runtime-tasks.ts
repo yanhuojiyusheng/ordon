@@ -40,6 +40,7 @@ import { removeHandoverByTaskId } from "./handover.js";
 import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import {
 	aggregateDepartmentModules,
+	enrichMemberTaskMetrics,
 	formatMemberProfilesView,
 	MemberProfilesStoreError,
 	PROFILE_DIRECT_CHAIN_PREFIX,
@@ -47,10 +48,11 @@ import {
 	profileStorageOf,
 	readMemberProfiles,
 	recordMemberTaskCompletion,
+	recordReviewerFindingAdopted,
 	resetMemberProfiles,
 	type ProfileSubject,
 } from "./member-profile.js";
-import { appendTaskMetric, formatDuration, usageDelta } from "./metrics.js";
+import { appendTaskMetric, formatDuration, readTaskMetrics, usageDelta } from "./metrics.js";
 import { appendTaskHistory, patchTaskHistoryWorktreeStatus, readTaskHistoryAll } from "./task-history.js";
 import {
 	detectDependencyCycle,
@@ -1442,9 +1444,24 @@ export class TaskController {
 		// Registering reuse of an existing isolated directory must happen inside the directory share lock (see `withReusedWorktree`): otherwise prune's exclusive lock
 		// cleanup can land between "ledger snapshot" and "this registration persisted" and delete the freshly reused directory based on an old snapshot.
 		let persistedReworkText = false;
+		let adoptedReviewVerdict:
+			| { reviewer: string; generation: number; reviewTaskId: string }
+			| undefined;
+		const captureAdoptedVerdict = (rec: AssignedTaskRecord): void => {
+			const rv = rec.reviewVerdict;
+			if (!rv) return;
+			if (rv.status !== "changes_required" && rv.status !== "gaps_found") return;
+			if (rv.forVersion && rec.deliverableVersion && rv.forVersion !== rec.deliverableVersion) return;
+			adoptedReviewVerdict = {
+				reviewer: rv.reviewer,
+				generation: rv.reviewerGeneration ?? this.host.team.members[rv.reviewer]?.generation ?? 1,
+				reviewTaskId: rv.reviewTaskId,
+			};
+		};
 		const writeMutation = () =>
 			this.mutateAssignedTasks((tasks, markDirty): ReworkOutcome => {
 					persistedReworkText = false;
+					adoptedReviewVerdict = undefined;
 					const rec = tasks.get(taskId);
 					if (!rec) {
 						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "missing" };
@@ -1516,6 +1533,7 @@ export class TaskController {
 						delete rec.deliverableDiffStat;
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
+						captureAdoptedVerdict(rec);
 						delete rec.reviewVerdict;
 						delete rec.acceptanceState;
 						delete rec.deliveredAt;
@@ -1597,6 +1615,7 @@ export class TaskController {
 						delete rec.deliverableDiffStat;
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
+						captureAdoptedVerdict(rec);
 						delete rec.reviewVerdict;
 						delete rec.acceptanceState;
 						delete rec.deliveredAt;
@@ -1685,6 +1704,13 @@ export class TaskController {
 			};
 		}
 		this.host.cancelAcceptanceForTask(taskId);
+		if (adoptedReviewVerdict && !this.host.closing) {
+			try {
+				recordReviewerFindingAdopted(profileStorageOf(this.host.paths), adoptedReviewVerdict);
+			} catch {
+				// Best-effort profile update must not block rework.
+			}
+		}
 
 		let authoritative: Map<string, AssignedTaskRecord>;
 		try {
@@ -2235,13 +2261,41 @@ export class TaskController {
 	 *   vacant-dept staff) and attaches aggregated `dept modules` onto sitting managers without exposing subordinate names.
 	 * - `includeAll: true` (human CLI `/steward profile`): shows every on-duty member across all departments.
 	 */
+	private summarizeTaskProfileMetrics(
+		taskId: string,
+		target: string,
+		fallbackDurationMs?: number,
+	): { durationMs?: number; tokens?: number } {
+		let durationMs = 0;
+		let tokens = 0;
+		try {
+			for (const row of readTaskMetrics(this.host.paths)) {
+				if (row.taskId !== taskId || row.member !== target) continue;
+				if (row.durationMs > 0) durationMs += row.durationMs;
+				if (row.usage.total > 0) tokens += row.usage.total;
+			}
+		} catch {
+			// Best-effort metrics lookup.
+		}
+		const resolvedDuration =
+			durationMs > 0
+				? durationMs
+				: typeof fallbackDurationMs === "number" && Number.isFinite(fallbackDurationMs) && fallbackDurationMs > 0
+					? fallbackDurationMs
+					: undefined;
+		return {
+			...(resolvedDuration !== undefined ? { durationMs: resolvedDuration } : {}),
+			...(tokens > 0 ? { tokens } : {}),
+		};
+	}
+
 	getMemberProfilesText(
 		options: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean } = {},
 	): string {
 		this.host.reload();
 		const team = this.host.team;
 		const storage = profileStorageOf(this.host.paths);
-		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths);
+		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths, { metricsPaths: storage.metricsPaths });
 		const includeAll = options.includeAll === true;
 		const lang = options.lang ?? "en";
 
@@ -3783,19 +3837,48 @@ export class TaskController {
 				});
 				if (outcome === "done" && target !== "boss") {
 					try {
+						const targetRole = this.host.team.members[target]?.role;
+						const phaseFallbackDur =
+							finalRec.deliveredAt !== undefined && finalRec.startedAt !== undefined && finalRec.deliveredAt > finalRec.startedAt
+								? finalRec.deliveredAt - finalRec.startedAt
+								: Math.max(0, finishedAt - (finalRec.startedAt ?? createdAt));
+						const profMetrics = this.summarizeTaskProfileMetrics(cleanId, target, phaseFallbackDur);
+						const isReview = Boolean(finalRec.reviewOf) || targetRole === "reviewer";
 						recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
 							taskId: cleanId,
 							target,
 							generation: targetGeneration,
+							...(targetRole ? { role: targetRole } : {}),
 							title: finalRec.title,
 							text: finalRec.text ?? pendingJob?.text ?? "",
 							finishedAt,
 							reworkCount,
 							touchedFiles: completedTouchedFiles,
 							fallbackPaths: profileFallbackPaths.length > 0 ? profileFallbackPaths : undefined,
+							...(profMetrics.durationMs !== undefined ? { durationMs: profMetrics.durationMs } : {}),
+							...(profMetrics.tokens !== undefined ? { tokens: profMetrics.tokens } : {}),
+							...(finalRec.firstCheckPassed !== undefined ? { firstCheckPassed: finalRec.firstCheckPassed } : {}),
+							...(isReview ? { isReview: true, reviewVerdict: parseReviewVerdict(summaryText ?? finalReply) } : {}),
 						});
 					} catch {
 						// Best-effort profile update must not block closeout.
+					}
+				} else if (outcome === "cancelled" && target !== "boss" && finalRec.state === "pending_review") {
+					const rv = finalRec.reviewVerdict;
+					if (
+						rv &&
+						(rv.status === "changes_required" || rv.status === "gaps_found") &&
+						(!rv.forVersion || !finalRec.deliverableVersion || rv.forVersion === finalRec.deliverableVersion)
+					) {
+						try {
+							recordReviewerFindingAdopted(profileStorageOf(this.host.paths), {
+								reviewer: rv.reviewer,
+								generation: rv.reviewerGeneration ?? this.host.team.members[rv.reviewer]?.generation ?? 1,
+								reviewTaskId: rv.reviewTaskId,
+							});
+						} catch {
+							// Best-effort profile update.
+						}
 					}
 				}
 			} catch {
@@ -6274,6 +6357,20 @@ export class TaskController {
 									...(res.recSnap.parentTaskId ? { parentTaskId: res.recSnap.parentTaskId } : {}),
 									...(res.recSnap.rootTaskId ? { rootTaskId: res.recSnap.rootTaskId } : {}),
 								});
+								if (!autoClosedSnapshot) {
+									try {
+										const settledDur = settled.durationMs ?? Math.max(0, finishedAt - metricStart);
+										enrichMemberTaskMetrics(profileStorageOf(this.host.paths), {
+											target,
+											generation: metricGen,
+											taskId,
+											...(settledDur > 0 ? { durationMs: settledDur } : {}),
+											...(settled.usage.total > 0 ? { tokens: settled.usage.total } : {}),
+										});
+									} catch {
+										// Best-effort profile metric enrichment.
+									}
+								}
 							}
 						} catch {
 							// A failed metrics write does not block delivery settlement.
@@ -6335,16 +6432,25 @@ export class TaskController {
 							// Best-effort history append.
 						}
 						try {
+							const closedRole = this.host.team.members[target]?.role;
+							const closedFallbackDur = Math.max(0, finishedAt - (closed.startedAt ?? closed.createdAt));
+							const closedMetrics = this.summarizeTaskProfileMetrics(taskId, target, closedFallbackDur);
+							const closedIsReview = Boolean(closed.reviewOf) || closedRole === "reviewer";
 							recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
 								taskId,
 								target,
 								generation: closedGen,
+								...(closedRole ? { role: closedRole } : {}),
 								title: closed.title,
 								text: closed.text,
 								finishedAt,
 								reworkCount: closedReworkCount,
 								touchedFiles: closedTouched,
 								fallbackPaths: closed.brief?.files,
+								...(closedMetrics.durationMs !== undefined ? { durationMs: closedMetrics.durationMs } : {}),
+								...(closedMetrics.tokens !== undefined ? { tokens: closedMetrics.tokens } : {}),
+								...(closed.firstCheckPassed !== undefined ? { firstCheckPassed: closed.firstCheckPassed } : {}),
+								...(closedIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(closed.lastReportText ?? "") } : {}),
 							});
 						} catch {
 							// Best-effort profile update.
@@ -6504,6 +6610,7 @@ export class TaskController {
 									status: parseReviewVerdict(finalText),
 									reviewer: target,
 									reviewerLabel: this.host.codenameOf(target),
+									reviewerGeneration: this.host.team.members[target]?.generation ?? 1,
 									reviewTaskId: taskId,
 									...(currentSubjectVer >= 1
 										? { forVersion: currentSubjectVer }
@@ -6714,16 +6821,25 @@ export class TaskController {
 						// Best-effort history append.
 					}
 					try {
+						const autoRole = this.host.team.members[target]?.role ?? input.memberRole;
+						const autoFallbackDur = Math.max(0, finishedAt - (res.record.startedAt ?? res.record.createdAt));
+						const autoMetrics = this.summarizeTaskProfileMetrics(taskId, target, autoFallbackDur);
+						const autoIsReview = Boolean(res.record.reviewOf) || autoRole === "reviewer";
 						recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
 							taskId,
 							target,
 							generation: autoClosedGen,
+							...(autoRole ? { role: autoRole } : {}),
 							title: res.record.title,
 							text: res.record.text,
 							finishedAt,
 							reworkCount: autoClosedReworks,
 							touchedFiles: autoClosedTouched,
 							fallbackPaths: res.record.brief?.files,
+							...(autoMetrics.durationMs !== undefined ? { durationMs: autoMetrics.durationMs } : {}),
+							...(autoMetrics.tokens !== undefined ? { tokens: autoMetrics.tokens } : {}),
+							...(res.record.firstCheckPassed !== undefined ? { firstCheckPassed: res.record.firstCheckPassed } : {}),
+							...(autoIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(res.text || res.record.lastReportText || "") } : {}),
 						});
 					} catch {
 						// Best-effort profile update.

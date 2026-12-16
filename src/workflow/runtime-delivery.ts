@@ -43,7 +43,8 @@ import {
 } from "./followup-batch.js";
 import { stripMessageZh, type MessageZh } from "./message-zh.js";
 import { profileStorageOf, recordMemberTaskCompletion } from "./member-profile.js";
-import { formatDuration } from "./metrics.js";
+import { formatDuration, readTaskMetrics } from "./metrics.js";
+import { readTaskVerification } from "./verification-store.js";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	deliverableDigest,
@@ -2363,6 +2364,15 @@ export class DeliveryController {
 			// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
 			const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
 			cachedDeliverDiff = preDeliverDiff;
+			const preDeliverCachedVerify = (() => {
+				try {
+					const store = readTaskVerification(this.host.paths, doneTaskId);
+					if (store.entries.length === 0) return undefined;
+					return store.entries.every((e) => e.ok);
+				} catch {
+					return undefined;
+				}
+			})();
 			let closedAutoSnapshot: {
 				assigner: string;
 				assignerLabel: string;
@@ -2371,6 +2381,8 @@ export class DeliveryController {
 				parentTaskId?: string;
 				rootTaskId?: string;
 				reviewOf?: string;
+				reviewVerdict?: ReviewVerdictStatus;
+				firstCheckPassed?: boolean;
 				text: string;
 				reportPath?: string;
 				deliverableVersion?: number;
@@ -2621,6 +2633,14 @@ export class DeliveryController {
 				if (!rec.reviewOf) {
 					delete rec.reviewVerdict;
 				}
+				if (
+					rec.firstCheckPassed === undefined &&
+					!rec.acceptance?.checks?.length &&
+					(committed?.version ?? rec.deliverableVersion ?? 1) === 1 &&
+					preDeliverCachedVerify !== undefined
+				) {
+					rec.firstCheckPassed = preDeliverCachedVerify;
+				}
 				if (deliverable) {
 					if (committed) {
 						rec.deliverableVersion = committed.version;
@@ -2666,6 +2686,7 @@ export class DeliveryController {
 								status: linkedReviewVerdict,
 								reviewer: sender.name,
 								reviewerLabel: from,
+								reviewerGeneration: senderGen,
 								reviewTaskId: doneTaskId,
 								...(currentSubjectVer >= 1
 									? { forVersion: currentSubjectVer }
@@ -2691,6 +2712,12 @@ export class DeliveryController {
 						parentTaskId: rec.parentTaskId,
 						rootTaskId: rec.rootTaskId,
 						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+						...(linkedReviewVerdict
+							? { reviewVerdict: linkedReviewVerdict }
+							: sender.role === "reviewer"
+								? { reviewVerdict: parseReviewVerdict(deliverable?.fields.summary ?? event.text) }
+								: {}),
+						...(rec.firstCheckPassed !== undefined ? { firstCheckPassed: rec.firstCheckPassed } : {}),
 						text: rec.text,
 						reportPath: rec.reportPath,
 						deliverableVersion: rec.deliverableVersion,
@@ -2805,16 +2832,35 @@ export class DeliveryController {
 						// Best-effort history append.
 					}
 					try {
+						let metricDuration = 0;
+						let metricTokens = 0;
+						try {
+							for (const row of readTaskMetrics(this.host.paths)) {
+								if (row.taskId !== doneTaskId || row.member !== sender.name) continue;
+								if (row.durationMs > 0) metricDuration += row.durationMs;
+								if (row.usage.total > 0) metricTokens += row.usage.total;
+							}
+						} catch {
+							// Best-effort metrics lookup.
+						}
+						const fallbackDur = Math.max(0, now - (closedAutoSnapshot.startedAt ?? closedAutoSnapshot.createdAt));
+						const durationMs = metricDuration > 0 ? metricDuration : fallbackDur > 0 ? fallbackDur : undefined;
 						recordMemberTaskCompletion(profileStorageOf(this.host.paths), {
 							taskId: doneTaskId,
 							target: sender.name,
 							generation: senderGen,
+							role: sender.role,
 							title: closedAutoSnapshot.title,
 							text: closedAutoSnapshot.text,
 							finishedAt: now,
 							reworkCount: closedAutoSnapshot.reworkCount,
 							touchedFiles: closedAutoSnapshot.touchedFiles,
 							fallbackPaths: closedAutoSnapshot.briefFiles,
+							...(durationMs !== undefined ? { durationMs } : {}),
+							...(metricTokens > 0 ? { tokens: metricTokens } : {}),
+							...(closedAutoSnapshot.firstCheckPassed !== undefined ? { firstCheckPassed: closedAutoSnapshot.firstCheckPassed } : {}),
+							...(closedAutoSnapshot.reviewOf || sender.role === "reviewer" ? { isReview: true } : {}),
+							...(closedAutoSnapshot.reviewVerdict ? { reviewVerdict: closedAutoSnapshot.reviewVerdict } : {}),
 						});
 					} catch {
 						// Best-effort profile update.

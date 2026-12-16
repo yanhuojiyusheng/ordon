@@ -3522,6 +3522,9 @@ export class StewardRuntime {
 					blockReason,
 					updatedAt: Date.now(),
 				};
+				if (rec.firstCheckPassed === undefined && options.version === 1 && run.results.length > 0) {
+					rec.firstCheckPassed = false;
+				}
 				bumpTaskStateRevision(rec);
 				markDirty();
 				return { rec: { ...rec }, state: rec.acceptanceState };
@@ -3550,6 +3553,9 @@ export class StewardRuntime {
 				checks: run.results,
 				updatedAt: Date.now(),
 			};
+			if (rec.firstCheckPassed === undefined && options.version === 1 && run.results.length > 0) {
+				rec.firstCheckPassed = true;
+			}
 			markDirty();
 			return true;
 		});

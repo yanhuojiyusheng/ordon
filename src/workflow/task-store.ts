@@ -53,6 +53,7 @@ export interface TaskReviewVerdict {
 	status: ReviewVerdictStatus;
 	reviewer: string;
 	reviewerLabel: string;
+	reviewerGeneration?: number;
 	reviewTaskId: string;
 	/** Deliverable version of the subject task that this verdict evaluated (omitted when subject had no versioned deliverable). */
 	forVersion?: number;
@@ -95,6 +96,8 @@ export interface UnifiedTaskRecord {
 	acceptance?: TaskAcceptanceSpec;
 	/** Live post-delivery acceptance pipeline status for the latest delivered version (`forVersion === deliverableVersion`). */
 	acceptanceState?: TaskAcceptanceState;
+	/** Objective first-round programmatic check result (`true` = all checks passed on v1, `false` = failed on v1). Preserved across rework rounds. */
+	firstCheckPassed?: boolean;
 	/** Timestamp (ms) when this task's isolated worktree was merged into its target branch (`worktree merge` or `finish_task({ merge: true })`). */
 	mergedAt?: number;
 	/** Timestamp (ms) when this task's isolated worktree was discarded without being merged (`worktree drop`). */
@@ -777,6 +780,9 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 							status: rv.status as ReviewVerdictStatus,
 							reviewer: rv.reviewer.trim(),
 							reviewerLabel: typeof rv.reviewerLabel === "string" && rv.reviewerLabel.trim() ? rv.reviewerLabel.trim() : rv.reviewer.trim(),
+							...(typeof rv.reviewerGeneration === "number" && Number.isFinite(rv.reviewerGeneration) && rv.reviewerGeneration >= 1
+								? { reviewerGeneration: Math.floor(rv.reviewerGeneration) }
+								: {}),
 							reviewTaskId: rv.reviewTaskId.trim(),
 							...(typeof rv.forVersion === "number" && Number.isFinite(rv.forVersion) && rv.forVersion >= 1
 								? { forVersion: Math.floor(rv.forVersion) }
@@ -797,6 +803,8 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				const normAcceptanceState = normalizeAcceptanceStateLenient(entry.acceptanceState);
 				if (normAcceptanceState) rec.acceptanceState = normAcceptanceState;
 				else delete rec.acceptanceState;
+				if (typeof entry.firstCheckPassed === "boolean") rec.firstCheckPassed = entry.firstCheckPassed;
+				else delete rec.firstCheckPassed;
 				const normPhaseTs = (val: unknown): number | undefined =>
 					typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
 				for (const field of [

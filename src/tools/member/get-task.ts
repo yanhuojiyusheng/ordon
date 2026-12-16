@@ -12,7 +12,7 @@ const parameters = Type.Object({
 	section: Type.Optional(
 		Type.Enum(["all", "ready", "profiles"], {
 			description:
-				'Optional: without taskId, limits the returned scope: all (default, your open tasks + delegated tasks), ready (for managers: actionable [READY] triage queue of BLOCKED + ACCEPT delegated tasks), profiles (read-only objective member profiles: for managers, direct reports and direct sub-department managers with familiar modules, completions, first-pass acceptance, rework counts, and recent work; for other roles, your own profile)',
+				'Optional: without taskId, limits the returned scope: all (default, your open tasks + delegated tasks), ready (for managers: actionable [READY] triage queue of BLOCKED + ACCEPT delegated tasks), profiles (read-only objective member profiles: familiar modules, quality/efficiency stats including first-pass rate, avg reworks, first-check pass rate, median duration & tokens, reviewer flagged/adopted counts, and recent work; managers see direct reports & sub-department managers, others see self)',
 		}),
 	),
 	member: Type.Optional(
