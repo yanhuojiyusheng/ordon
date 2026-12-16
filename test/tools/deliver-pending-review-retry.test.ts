@@ -187,6 +187,52 @@ it("tool → host: resending the identical v1 body from pending_review replays i
 	});
 });
 
+it("tool → host: revising a pending_review v1 deliverable without reworkResponse gets an actionable reworkResponse hint and then lands as v2", async () => {
+	const taskId = "t-host-self-edit";
+	await withDeliverHost("deliver-host-self-edit", taskId, async ({ tool, paths, payloads }) => {
+		const first = await tool.execute("d1", { taskId, summary: "Accepted: first submission." }, undefined, undefined, TOOL_CTX);
+		expect(first.isError, textOf(first)).not.toBe(true);
+		expect(first.details).toMatchObject({ status: "delivered", version: 1 });
+
+		// Self-edit after the task is already pending_review, without reworkResponse: the host refuses the changed
+		// digest at v1, but the refusal must point at the usable reworkResponse field (not a nonexistent tool parameter).
+		const revisedParams = { taskId, summary: "Accepted: revised wording after recheck." };
+		const refused = await tool.execute("d2", revisedParams, undefined, undefined, TOOL_CTX);
+		expect(refused.isError).toBe(true);
+		const refusedText = textOf(refused);
+		expect(refusedText).toContain("reworkResponse");
+		expect(refusedText).toContain("v2");
+		expect(refusedText, "must not guide the model to a parameter the deliver tool does not expose").not.toContain("expectedVersion");
+		expect(payloads[1]).toMatchObject({ kind: "deliver", taskId, expectedVersion: 1 });
+		expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1)), "a refused self-edit must not allocate v2").toBe(false);
+		expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(1);
+
+		// Repeating the refused self-edit is still refused (not replayed as a success), with the same actionable hint.
+		const refusedAgain = await tool.execute("d3", revisedParams, undefined, undefined, TOOL_CTX);
+		expect(refusedAgain.isError).toBe(true);
+		expect(textOf(refusedAgain)).toContain("reworkResponse");
+		expect(textOf(refusedAgain)).not.toContain("expectedVersion");
+
+		// Supplying reworkResponse is the executable next step: it submits the revision as v2 without a loop.
+		const accepted = await tool.execute(
+			"d4",
+			{ taskId, summary: "Accepted: revised wording after recheck.", reworkResponse: "Clarified the wording after the first submission." },
+			undefined,
+			undefined,
+			TOOL_CTX,
+		);
+		expect(accepted.isError, textOf(accepted)).not.toBe(true);
+		expect(payloads.at(-1), "reworkResponse keeps the next-version semantics").toMatchObject({
+			kind: "deliver",
+			taskId,
+			expectedVersion: 2,
+		});
+		expect(accepted.details).toMatchObject({ status: "delivered", version: 2 });
+		expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 2, 1)), "v2 is written once the revision is explicit").toBe(true);
+		expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
+	});
+});
+
 it("tool → host: an explicit reworkResponse from pending_review requests v2 and commits it without deadlock", async () => {
 	const taskId = "t-host-rework";
 	await withDeliverHost("deliver-host-rework", taskId, async ({ tool, paths, payloads }) => {

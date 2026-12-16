@@ -30,7 +30,7 @@ const parameters = Type.Object({
 	reworkResponse: Type.Optional(
 		Type.String({
 			description:
-				"Required on rework submissions (v2+): point-by-point response to each item from the previous rework feedback. Omit on v1.",
+				"Required on rework submissions (v2+) and when revising an already-delivered pending_review deliverable (including it requests the next version instead of an idempotent retry): point-by-point response to the previous rework feedback or the revisions made. Omit on v1.",
 		}),
 	),
 	problem: Type.Optional(
@@ -147,8 +147,8 @@ export function createDeliverTool(
 			// with `deliverableVersion=1`/`reworkCount=0`. Resending the identical body with no `reworkResponse` is a retry,
 			// not a v2 rework: keep `expectedVersion` at the committed version so the host can recognize the replay, and
 			// demand no `reworkResponse`. An explicit non-empty `reworkResponse` is a deliberate next version instead — it
-			// keeps the normal next-version semantics (`expectedVersion = committedVersion + 1`), otherwise the host would
-			// refuse the changed digest at the committed version and the member would deadlock.
+			// keeps the normal next-version semantics (`expectedVersion = committedVersion + 1`); without it, a changed body
+			// is refused by the host with an actionable `reworkResponse` hint instead of a deadlock.
 			const committedVersion = matchedTask?.deliverableVersion ?? 0;
 			const pendingReviewRetry =
 				matchedTask?.state === "pending_review" &&

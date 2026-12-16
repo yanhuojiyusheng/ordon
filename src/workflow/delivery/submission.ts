@@ -515,10 +515,10 @@ export function deliverReportForHost(
 							const why = pointerCheck.ok
 								? rec.deliverableDigest === undefined
 									? "that ledger row carries no content digest, so this retry cannot be verified as the same submission"
-									: "this body differs from the committed version and your expectedVersion is not past it, so the submission looks like a stale retry of another version"
+									: "this body differs from the committed version and the submission does not request a newer version, so it looks like a stale retry of another version"
 								: `its file ${pointerCheck.reason}, so this retry cannot be verified as an already-committed submission`;
 							deliverableRefusal = {
-								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_task to see the committed version, then deliver again deliberately (expectedVersion v${committedVersion + 1} requests the next version).`,
+								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_task to confirm the committed version, then deliver again: resending the identical committed body is an idempotent retry, while a revised deliverable with \`reworkResponse\` (required for a revised v2+ submission) is submitted as the next version v${committedVersion + 1}.`,
 							};
 							return { registered: false };
 						}

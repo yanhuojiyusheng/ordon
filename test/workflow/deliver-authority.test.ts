@@ -732,7 +732,8 @@ it("stale-view retry of an older body: a differing digest with expectedVersion b
 				expectedVersion: 1,
 			} satisfies DeliverRequest);
 			expect(staleRetry.ok, `a stale retry of an older body must not be persisted again: ${staleRetry.text}`).toBe(false);
-			expect(staleRetry.text).toMatch(/expectedVersion is not past/i);
+			expect(staleRetry.text).toMatch(/differs from the committed version/i);
+			expect(staleRetry.text, "host refusals must not name the internal expectedVersion wire field").not.toContain("expectedVersion");
 			expect(existsSync(memberDeliverableFile(paths, "w1", taskId, 3, 1)), "no duplicate copy of an older body may land").toBe(false);
 			expect(readTaskLedger(paths).get(taskId)?.deliverableVersion).toBe(2);
 			// The deliberate next submission from a refreshed view is untouched by this guard.
