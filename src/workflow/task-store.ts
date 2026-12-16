@@ -3,6 +3,12 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
 import { legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
+import {
+	normalizeAcceptanceStateLenient,
+	normalizeTaskAcceptanceLenient,
+	type TaskAcceptanceSpec,
+	type TaskAcceptanceState,
+} from "./acceptance.js";
 import { normalizeTaskTitle, toStoredBrief, type StoredBrief } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
@@ -85,6 +91,10 @@ export interface UnifiedTaskRecord {
 	dependencyBlock?: TaskDependencyBlock;
 	/** Original dispatch options persisted while `waitingDependency === true` so activation (or restart recovery) cuts a fresh worktree with the exact contract. */
 	dispatchSpec?: TaskDispatchSpec;
+	/** Optional post-delivery acceptance policy declared via `create_task({ acceptance })`. */
+	acceptance?: TaskAcceptanceSpec;
+	/** Live post-delivery acceptance pipeline status for the latest delivered version (`forVersion === deliverableVersion`). */
+	acceptanceState?: TaskAcceptanceState;
 	/** Timestamp (ms) when this task's isolated worktree was merged into its target branch (`worktree merge` or `finish_task({ merge: true })`). */
 	mergedAt?: number;
 	/** Timestamp (ms) when this task's isolated worktree was discarded without being merged (`worktree drop`). */
@@ -769,6 +779,12 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				} else {
 					delete rec.reviewVerdict;
 				}
+				const normAcceptance = normalizeTaskAcceptanceLenient(entry.acceptance);
+				if (normAcceptance) rec.acceptance = normAcceptance;
+				else delete rec.acceptance;
+				const normAcceptanceState = normalizeAcceptanceStateLenient(entry.acceptanceState);
+				if (normAcceptanceState) rec.acceptanceState = normAcceptanceState;
+				else delete rec.acceptanceState;
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 					if (cleanNotes.length > 0) rec.notes = cleanNotes;

@@ -38,12 +38,21 @@ import {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
+import {
+	evaluateReviewExemption,
+	formatAcceptanceCard,
+	resolveEffectiveReviewMode,
+	type TaskAcceptanceSpec,
+	type TaskAcceptanceState,
+} from "./acceptance.js";
+import { AcceptanceRunner, captureWorktreeFingerprint, computeWorktreeDrift } from "./acceptance-runner.js";
 import { BgTaskManager, captureBgGitSnapshot, type BgTaskActionResult, type BgTaskCompletionEvent } from "./bg-tasks.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, normalizeTaskTitle, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
 import { buildMemberState, type MemberTaskEntry, type StewardState } from "./inject.js";
+import { extractModulesFromPaths, profileKey, readMemberProfiles } from "./member-profile.js";
 import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type TaskMetricRecord } from "./metrics.js";
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
@@ -93,7 +102,7 @@ import {
 	type TaskHistoryRecord,
 } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
-import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
+import { bumpTaskStateRevision, readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { isDepartmentWorktree, pendingGitState, resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -262,6 +271,8 @@ export class StewardRuntime {
 	readonly pool: RackPool;
 	readonly tracker: StatusTracker;
 	readonly bgTasks: BgTaskManager;
+	private readonly acceptanceRunner = new AcceptanceRunner();
+	private readonly dispatchingAcceptanceReviews = new Set<string>();
 	team: Team;
 	/** /** Most recent approval record, used by the panel and logs. */
 	lastApproval: ApprovalRecord | undefined;
@@ -615,6 +626,11 @@ export class StewardRuntime {
 			clearAutoReleasePending: (target) => rt.roster.clearAutoReleasePending(target),
 			sweepDeferredTemporaryReleases: (options) => rt.roster.sweepDeferredTemporaryReleases(options),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
+			startAcceptancePipeline: (options) => rt.startAcceptancePipeline(options),
+			onLinkedReviewSettledForAcceptance: (options) => rt.onLinkedReviewSettledForAcceptance(options),
+			drainWaitingAcceptanceReviewers: () => rt.drainWaitingAcceptanceReviewers(),
+			cancelAcceptanceForTask: (taskId) => rt.acceptanceRunner.cancel(taskId),
+			hasActiveAcceptanceForOwner: (owner) => rt.hasActiveAcceptanceForOwner(owner),
 		};
 	}
 
@@ -949,6 +965,8 @@ export class StewardRuntime {
 		// // so `session_shutdown`'s `takeBossBuffer()` must take it away before the reset (reload branch).
 		// // The quit branch still drops it for now; that is left to a later scope.
 		this.cancelTasks();
+		this.acceptanceRunner.cancelAll();
+		this.dispatchingAcceptanceReviews.clear();
 		this.bgTasks.cancelAll("runtime stopped");
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
@@ -1095,6 +1113,7 @@ export class StewardRuntime {
 		const cleanReason = reason?.trim() || undefined;
 		this.paused = true;
 		this.pausedReason = cleanReason;
+		this.acceptanceRunner.cancelAll();
 		this.bgTasks.cancelAll("team paused");
 		// // The union only affects "which tasks to start on resume"; it does not feed `workingMembers`/`taskTargets` — leftover-snapshot members are not necessarily running,
 		// // so we must not call `pool.abort` for them. Deduplicate by taskId once; for the same id the current round's snapshot wins (it carries this round's latest started/assigner).
@@ -3212,6 +3231,575 @@ export class StewardRuntime {
 
 	// // ---- Task lifecycle and the execution engine (delegated to TaskController) ----
 
+	private resolveAcceptanceTargetDir(taskId: string): { targetDir: string; baseBranch?: string } {
+		const wt = this.worktreeOf(taskId);
+		if (wt && !isDepartmentWorktree(wt)) {
+			const deptName = this.resolveWorktreeDepartment(wt);
+			const deptWt = deptName ? this.departmentWorktreeOf(deptName) : undefined;
+			if (deptWt && existsSync(deptWt.path)) {
+				return { targetDir: deptWt.path, ...(wt.base ? { baseBranch: wt.base } : {}) };
+			}
+			return { targetDir: this.cwd, ...(wt.base ? { baseBranch: wt.base } : {}) };
+		}
+		return { targetDir: this.cwd };
+	}
+
+	private resolveAcceptanceRouteOwner(rec: AssignedTaskRecord): string {
+		if (!rec.assigner || rec.assigner === "boss" || rec.assigner === "user") return "boss";
+		if (rec.assignerDepartment) {
+			const deptRec = departmentBy(this.team, rec.assignerDepartment);
+			if (deptRec) {
+				if (deptRec.manager && this.team.members[deptRec.manager] && !this.stoppingMembers.has(deptRec.manager)) {
+					return deptRec.manager;
+				}
+				return actingSuperiorOfDepartment(this.team, rec.assignerDepartment) || "boss";
+			}
+		}
+		const mgr = this.team.members[rec.assigner];
+		if (mgr && !this.stoppingMembers.has(mgr.name)) return mgr.name;
+		return "boss";
+	}
+
+	private hasActiveAcceptanceForOwner(owner: string): boolean {
+		if (this.acceptanceRunner.hasRunningForOwner(owner)) return true;
+		for (const rec of this.assignedTasks.values()) {
+			const st = rec.acceptanceState;
+			if (!st || rec.state !== "pending_review") continue;
+			if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
+			if (st.stage !== "verifying" && st.stage !== "waiting_reviewer" && st.stage !== "reviewing") continue;
+			const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
+			if (owned) return true;
+		}
+		return false;
+	}
+
+	private startAcceptancePipeline(options: {
+		taskId: string;
+		version: number;
+		routeTarget: string;
+		target: string;
+		targetLabel: string;
+		department?: string;
+		hasWorktree: boolean;
+		worktreePath?: string;
+		worktreeBranch?: string;
+		diffStat?: { files: number; added: number; deleted: number; binary?: number };
+		touchedFiles?: string[];
+		deliverableRelPath?: string;
+		spec?: TaskAcceptanceSpec;
+	}): void {
+		const { targetDir, baseBranch } = this.resolveAcceptanceTargetDir(options.taskId);
+		const fp = captureWorktreeFingerprint(options.worktreePath, targetDir, baseBranch);
+		const mode = resolveEffectiveReviewMode(options.spec, this.config.acceptance);
+		let reviewDecision: TaskAcceptanceState["reviewDecision"];
+		let exemptReason: string | undefined;
+		if (mode === "none") {
+			reviewDecision = "skipped";
+		} else if (mode === "optional") {
+			reviewDecision = "optional";
+		} else if (mode === "required") {
+			reviewDecision = "required";
+		} else {
+			const ex = evaluateReviewExemption(options.touchedFiles, options.diffStat, this.config.acceptance);
+			if (ex.exempt) {
+				reviewDecision = "exempt";
+				exemptReason = ex.reason;
+			} else {
+				reviewDecision = "required";
+			}
+		}
+
+		const checks = options.spec?.checks ?? [];
+		const now = Date.now();
+		const initialState: TaskAcceptanceState = {
+			forVersion: options.version,
+			stage: checks.length > 0 ? "verifying" : reviewDecision === "required" ? "waiting_reviewer" : "ready",
+			...(fp.contentFingerprint ? { contentFingerprint: fp.contentFingerprint } : {}),
+			...(fp.baseHeadSha ? { baseHeadSha: fp.baseHeadSha } : {}),
+			...(fp.baseBranch ? { baseBranch: fp.baseBranch } : {}),
+			checks: [],
+			reviewDecision,
+			...(exemptReason ? { exemptReason } : {}),
+			startedAt: now,
+			updatedAt: now,
+		};
+
+		const persisted = this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(options.taskId);
+			if (!rec || rec.state !== "pending_review" || (rec.deliverableVersion ?? 1) !== options.version) return false;
+			rec.acceptanceState = initialState;
+			markDirty();
+			return true;
+		});
+		if (!persisted.applied || !persisted.value) return;
+		this.options.onChange?.();
+
+		if (checks.length > 0) {
+			const checkCwd = options.worktreePath && existsSync(options.worktreePath) ? options.worktreePath : targetDir;
+			void this.runAcceptanceChecksAndAdvance(options, checkCwd, targetDir, checks).catch((error) => {
+				appendCrashLog({
+					source: "acceptance-pipeline",
+					cwd: this.cwd,
+					summary: `acceptance check pipeline error for ${options.taskId}: ${(error as Error).message}`,
+					error,
+				});
+			});
+			return;
+		}
+
+		// Yield one microtask so the synchronous `deliver` IPC finishes returning before auto-dispatching a reviewer or emitting `[ACCEPT]`.
+		void Promise.resolve()
+			.then(() => this.advanceAcceptanceAfterChecks(options.taskId, options.version, targetDir))
+			.catch((error) => {
+				appendCrashLog({
+					source: "acceptance-pipeline",
+					cwd: this.cwd,
+					summary: `acceptance post-deliver advance error for ${options.taskId}: ${(error as Error).message}`,
+					error,
+				});
+			});
+	}
+
+	private async runAcceptanceChecksAndAdvance(
+		options: {
+			taskId: string;
+			version: number;
+			routeTarget: string;
+		},
+		checkCwd: string,
+		targetDir: string,
+		checks: readonly string[],
+	): Promise<void> {
+		const run = await this.acceptanceRunner.runChecks({
+			paths: this.paths,
+			taskId: options.taskId,
+			version: options.version,
+			owner: options.routeTarget,
+			cwd: checkCwd,
+			checks,
+		});
+		if (run.aborted || this.closing || this.stopped) return;
+
+		if (!run.ok) {
+			const failCmd = run.firstFailure?.command ?? "acceptance check";
+			const blockReason = `check failed: ${failCmd}`;
+			const mutated = this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(options.taskId);
+				if (
+					!rec ||
+					rec.state !== "pending_review" ||
+					(rec.deliverableVersion ?? 1) !== options.version ||
+					!rec.acceptanceState ||
+					rec.acceptanceState.forVersion !== options.version
+				) {
+					return undefined;
+				}
+				rec.acceptanceState = {
+					...rec.acceptanceState,
+					stage: "blocked",
+					checks: run.results,
+					blockReason,
+					updatedAt: Date.now(),
+				};
+				bumpTaskStateRevision(rec);
+				markDirty();
+				return { rec: { ...rec }, state: rec.acceptanceState };
+			});
+			if (mutated.applied && mutated.value) {
+				const owner = this.resolveAcceptanceRouteOwner(mutated.value.rec);
+				this.emitAcceptanceCardToOwner(owner, mutated.value.rec, mutated.value.state, targetDir);
+				this.options.onChange?.();
+			}
+			return;
+		}
+
+		const updated = this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(options.taskId);
+			if (
+				!rec ||
+				rec.state !== "pending_review" ||
+				(rec.deliverableVersion ?? 1) !== options.version ||
+				!rec.acceptanceState ||
+				rec.acceptanceState.forVersion !== options.version
+			) {
+				return false;
+			}
+			rec.acceptanceState = {
+				...rec.acceptanceState,
+				checks: run.results,
+				updatedAt: Date.now(),
+			};
+			markDirty();
+			return true;
+		});
+		if (!updated.applied || !updated.value) return;
+		await this.advanceAcceptanceAfterChecks(options.taskId, options.version, targetDir);
+	}
+
+	private async advanceAcceptanceAfterChecks(taskId: string, version: number, targetDir?: string): Promise<void> {
+		if (this.closing || this.stopped || this.isPaused) return;
+		this.reload();
+		this.tasks.reloadAssignedTasks();
+		const rec = this.assignedTasks.get(taskId);
+		if (
+			!rec ||
+			rec.state !== "pending_review" ||
+			(rec.deliverableVersion ?? 1) !== version ||
+			!rec.acceptanceState ||
+			rec.acceptanceState.forVersion !== version
+		) {
+			return;
+		}
+		const resolvedTargetDir = targetDir ?? this.resolveAcceptanceTargetDir(taskId).targetDir;
+		if (rec.acceptanceState.reviewDecision !== "required") {
+			const mutated = this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(taskId);
+				if (
+					!live ||
+					live.state !== "pending_review" ||
+					(live.deliverableVersion ?? 1) !== version ||
+					!live.acceptanceState ||
+					live.acceptanceState.forVersion !== version
+				) {
+					return undefined;
+				}
+				live.acceptanceState = {
+					...live.acceptanceState,
+					stage: "ready",
+					updatedAt: Date.now(),
+				};
+				bumpTaskStateRevision(live);
+				markDirty();
+				return { rec: { ...live }, state: live.acceptanceState };
+			});
+			if (mutated.applied && mutated.value) {
+				const owner = this.resolveAcceptanceRouteOwner(mutated.value.rec);
+				this.emitAcceptanceCardToOwner(owner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
+				this.options.onChange?.();
+			}
+			return;
+		}
+
+		await this.dispatchOrQueueAcceptanceReview(taskId, version, resolvedTargetDir);
+	}
+
+	private findEligibleAcceptanceReviewers(
+		owner: string,
+		subjectTarget: string,
+		pinnedReviewer: string | undefined,
+		touchedFiles: readonly string[] | undefined,
+	): { eligible: Member[]; idle: Member[] } {
+		this.reload();
+		const eligible: Member[] = [];
+		if (pinnedReviewer) {
+			const located = locate(this.team, pinnedReviewer);
+			if (located) {
+				const member = this.team.members[located.name];
+				if (
+					member &&
+					member.name !== subjectTarget &&
+					!this.stoppingMembers.has(member.name) &&
+					authorize(this.team, { from: owner, action: "create_task", target: member.name }).ok
+				) {
+					eligible.push(member);
+				}
+			}
+		} else {
+			for (const member of Object.values(this.team.members)) {
+				if (member.role !== "reviewer") continue;
+				if (member.name === subjectTarget) continue;
+				if (this.stoppingMembers.has(member.name)) continue;
+				if (!authorize(this.team, { from: owner, action: "create_task", target: member.name }).ok) continue;
+				eligible.push(member);
+			}
+		}
+
+		const busyTargets = new Set<string>();
+		for (const open of this.assignedTasks.values()) {
+			if (open.waitingDependency) continue;
+			if (open.state === "active" || open.state === "queued") busyTargets.add(open.target);
+		}
+		const idle = eligible.filter((member) => {
+			if (this.pausedTarget(member.name)) return false;
+			if (this.taskQueues.has(member.name)) return false;
+			if (busyTargets.has(member.name)) return false;
+			const st = this.tracker.get(member.name)?.state;
+			if (st === "running" || st === "waiting") return false;
+			return true;
+		});
+
+		if (idle.length > 1) {
+			const targetModules = new Set(extractModulesFromPaths(touchedFiles));
+			let profiles: ReturnType<typeof readMemberProfiles> | undefined;
+			if (targetModules.size > 0) {
+				try {
+					profiles = readMemberProfiles(this.paths.memberProfiles);
+				} catch {
+					profiles = undefined;
+				}
+			}
+			const scoreOf = (m: Member): number => {
+				if (!profiles || targetModules.size === 0) return 0;
+				const rec = profiles.profiles[profileKey(m.name, m.generation ?? 1)];
+				if (!rec) return 0;
+				let score = 0;
+				for (const mod of targetModules) {
+					score += rec.modules[mod]?.count ?? 0;
+				}
+				return score;
+			};
+			idle.sort((a, b) => scoreOf(b) - scoreOf(a) || a.name.localeCompare(b.name));
+		}
+
+		return { eligible, idle };
+	}
+
+	private async dispatchOrQueueAcceptanceReview(taskId: string, version: number, targetDir?: string): Promise<void> {
+		if (this.closing || this.stopped || this.isPaused) return;
+		if (this.dispatchingAcceptanceReviews.has(taskId)) return;
+		this.dispatchingAcceptanceReviews.add(taskId);
+		try {
+			this.reload();
+			this.tasks.reloadAssignedTasks();
+			const rec = this.assignedTasks.get(taskId);
+			if (
+				!rec ||
+				rec.state !== "pending_review" ||
+				(rec.deliverableVersion ?? 1) !== version ||
+				!rec.acceptanceState ||
+				rec.acceptanceState.forVersion !== version ||
+				(rec.acceptanceState.stage !== "verifying" && rec.acceptanceState.stage !== "waiting_reviewer")
+			) {
+				return;
+			}
+			const owner = this.resolveAcceptanceRouteOwner(rec);
+			const resolvedTargetDir = targetDir ?? this.resolveAcceptanceTargetDir(taskId).targetDir;
+			const { eligible, idle } = this.findEligibleAcceptanceReviewers(
+				owner,
+				rec.target,
+				rec.acceptance?.reviewer,
+				rec.deliverableTouchedFiles,
+			);
+
+			if (eligible.length === 0) {
+				const blockReason = rec.acceptance?.reviewer
+					? `pinned reviewer "${rec.acceptance.reviewer}" unavailable in scope`
+					: "no reviewer available in scope";
+				const mutated = this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					const live = tasks.get(taskId);
+					if (
+						!live ||
+						live.state !== "pending_review" ||
+						(live.deliverableVersion ?? 1) !== version ||
+						!live.acceptanceState ||
+						live.acceptanceState.forVersion !== version
+					) {
+						return undefined;
+					}
+					live.acceptanceState = {
+						...live.acceptanceState,
+						stage: "blocked",
+						blockReason,
+						updatedAt: Date.now(),
+					};
+					bumpTaskStateRevision(live);
+					markDirty();
+					return { rec: { ...live }, state: live.acceptanceState };
+				});
+				if (mutated.applied && mutated.value) {
+					this.emitAcceptanceCardToOwner(owner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
+					this.options.onChange?.();
+				}
+				return;
+			}
+
+			if (idle.length === 0) {
+				if (rec.acceptanceState.stage !== "waiting_reviewer") {
+					this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+						const live = tasks.get(taskId);
+						if (!live?.acceptanceState || live.acceptanceState.forVersion !== version) return;
+						live.acceptanceState = {
+							...live.acceptanceState,
+							stage: "waiting_reviewer",
+							updatedAt: Date.now(),
+						};
+						markDirty();
+					});
+					this.options.onChange?.();
+				}
+				return;
+			}
+
+			const chosen = idle[0]!;
+			const checksNote =
+				rec.acceptanceState.checks.length > 0
+					? `Automated acceptance checks already passed on this frozen worktree (skip re-running identical commands unless diagnosing a defect):\n${rec.acceptanceState.checks
+							.map((c) => {
+								const sum = c.summary?.length ? c.summary.map((s) => `${s.name}: ${s.status}`).join(", ") : "PASS";
+								return `- \`${c.command}\` -> ${sum}`;
+							})
+							.join("\n")}`
+					: undefined;
+			const created = await this.createTask(
+				chosen.name,
+				"",
+				owner === "boss" ? undefined : owner,
+				undefined,
+				{
+					reviewOf: taskId,
+					...(checksNote ? { context: checksNote } : {}),
+				},
+			);
+			this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(taskId);
+				if (!live?.acceptanceState || live.acceptanceState.forVersion !== version) return;
+				live.acceptanceState = {
+					...live.acceptanceState,
+					stage: "reviewing",
+					reviewTaskId: created.taskId,
+					reviewer: chosen.name,
+					updatedAt: Date.now(),
+				};
+				markDirty();
+			});
+			this.options.onChange?.();
+		} finally {
+			this.dispatchingAcceptanceReviews.delete(taskId);
+		}
+	}
+
+	private onLinkedReviewSettledForAcceptance(options: {
+		subjectTaskId: string;
+		reviewTaskId: string;
+		reviewer: string;
+		reviewerLabel: string;
+		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found";
+		reviewSummary?: string;
+		reportPath?: string;
+	}): { cardText?: string; state?: TaskAcceptanceState } | undefined {
+		const approved = options.verdictStatus === "accepted" || options.verdictStatus === "reviewed";
+		const mutated = this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+			const subject = tasks.get(options.subjectTaskId);
+			if (!subject || subject.state !== "pending_review" || !subject.acceptanceState) return undefined;
+			if (subject.deliverableVersion && subject.acceptanceState.forVersion !== subject.deliverableVersion) return undefined;
+			if (approved) {
+				subject.acceptanceState = {
+					...subject.acceptanceState,
+					stage: "ready",
+					reviewTaskId: options.reviewTaskId,
+					reviewer: options.reviewer,
+					updatedAt: Date.now(),
+				};
+			} else {
+				const reasonSummary = options.reviewSummary ? `: ${options.reviewSummary}` : "";
+				subject.acceptanceState = {
+					...subject.acceptanceState,
+					stage: "blocked",
+					reviewTaskId: options.reviewTaskId,
+					reviewer: options.reviewer,
+					blockReason: `${options.verdictStatus} by ${options.reviewerLabel}${reasonSummary}`,
+					updatedAt: Date.now(),
+				};
+			}
+			bumpTaskStateRevision(subject);
+			markDirty();
+			return { rec: { ...subject }, state: subject.acceptanceState };
+		});
+		if (!mutated.applied || !mutated.value) return undefined;
+		this.options.onChange?.();
+		if (!approved) {
+			return { state: mutated.value.state };
+		}
+		const rec = mutated.value.rec;
+		const wt = this.worktreeOf(rec.taskId);
+		const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
+		const { targetDir } = this.resolveAcceptanceTargetDir(rec.taskId);
+		const driftText = computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, mutated.value.state);
+		const cardText = formatAcceptanceCard({
+			taskId: rec.taskId,
+			...(rec.title ? { title: rec.title } : {}),
+			target: rec.target,
+			targetLabel: this.codenameOf(rec.target),
+			version: mutated.value.state.forVersion,
+			hasWorktree,
+			...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
+			state: mutated.value.state,
+			driftText,
+			...(rec.deliverablePath ? { deliverableRelPath: relative(this.cwd, rec.deliverablePath) } : {}),
+			reviewerLabel: options.reviewerLabel,
+			...(options.reviewSummary ? { reviewSummary: options.reviewSummary } : {}),
+		});
+		return { cardText, state: mutated.value.state };
+	}
+
+	private drainWaitingAcceptanceReviewers(): void {
+		if (this.closing || this.stopped || this.isPaused) return;
+		const waiting: Array<{ taskId: string; version: number; startedAt: number }> = [];
+		for (const rec of this.assignedTasks.values()) {
+			const st = rec.acceptanceState;
+			if (!st || rec.state !== "pending_review" || st.stage !== "waiting_reviewer") continue;
+			if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
+			waiting.push({ taskId: rec.taskId, version: st.forVersion, startedAt: st.startedAt });
+		}
+		waiting.sort((a, b) => a.startedAt - b.startedAt);
+		for (const item of waiting) {
+			void this.dispatchOrQueueAcceptanceReview(item.taskId, item.version).catch(() => {});
+		}
+	}
+
+	private emitAcceptanceCardToOwner(
+		owner: string,
+		rec: AssignedTaskRecord,
+		state: TaskAcceptanceState,
+		targetDir: string,
+	): void {
+		const wt = this.worktreeOf(rec.taskId);
+		const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
+		const driftText = computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, state);
+		const cardText = formatAcceptanceCard({
+			taskId: rec.taskId,
+			...(rec.title ? { title: rec.title } : {}),
+			target: rec.target,
+			targetLabel: this.codenameOf(rec.target),
+			version: state.forVersion,
+			hasWorktree,
+			...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
+			state,
+			driftText,
+			...(rec.deliverablePath ? { deliverableRelPath: relative(this.cwd, rec.deliverablePath) } : {}),
+			...(state.reviewer ? { reviewerLabel: this.codenameOf(state.reviewer) } : {}),
+		});
+		const isBlocked = state.stage === "blocked";
+		const guard: NotificationGuard = {
+			category: "deliver",
+			taskId: rec.taskId,
+			...(rec.stateRevision !== undefined ? { taskRevision: rec.stateRevision } : {}),
+			...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
+			reworkCount: rec.reworkCount ?? 0,
+			emittedAt: Date.now(),
+		};
+		if (owner === "boss") {
+			this.delivery.announceToBoss(cardText, true, {
+				taskId: rec.taskId,
+				settlesTask: true,
+				deferrable: !isBlocked,
+				eventType: isBlocked ? "blocker" : "delivery",
+				guard,
+			});
+		} else {
+			this.delivery.deliverReceipt(owner, cardText, {
+				from: this.codenameOf(rec.target),
+				taskId: rec.taskId,
+				...(rec.assignerDepartment ? { department: rec.assignerDepartment } : {}),
+				urgent: true,
+				settlesTask: true,
+				deferrable: !isBlocked,
+				eventType: isBlocked ? "blocker" : "delivery",
+				guard,
+			});
+		}
+	}
+
 	async createTask(
 		target: string,
 		text: string,
@@ -3335,6 +3923,7 @@ export class StewardRuntime {
 			...(reviewOfId ? { reviewOf: reviewOfId } : {}),
 			...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
 			...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
+			...(effectiveBrief?.acceptance ? { acceptance: effectiveBrief.acceptance } : {}),
 			...(effectiveBrief?.isolate ? { isolate: true } : {}),
 			...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
 			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),

@@ -1,3 +1,4 @@
+import type { TaskAcceptanceSpec } from "./acceptance.js";
 import type { TaskDependency } from "./task-deps.js";
 
 /** Maximum characters of a short task title (used by task trees, waiting trees, stats and member/superior hints). */
@@ -23,6 +24,8 @@ export interface TaskBrief {
 	reviewOf?: string;
 	/** Explicit upstream execution dependencies (`delivered` / `accepted` / `merged`) that must be satisfied before dispatching this task. */
 	dependsOn?: TaskDependency[];
+	/** Optional post-delivery acceptance pipeline (automated checks + review policy / pinned reviewer). */
+	acceptance?: TaskAcceptanceSpec;
 	/** Entry files, file:line or worktree paths (read-only reference pointers; never triggers write-overlap warnings). */
 	files?: string[];
 	/** Declared expected write scope (exact paths, directory prefixes, or glob patterns like `test/team/approval*.test.ts`). Used for write-overlap warnings and member edit enforcement. */
@@ -49,7 +52,7 @@ export interface TaskBrief {
  * structured fields and `formatTaskBrief` joins them once for display, so nothing is ever lost; only legacy ledgers
  * (without these fields) fall back to parsing the body.
  */
-export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId" | "reviewOf"> {
+export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId" | "reviewOf" | "acceptance"> {
 	/**
 	 * The verbatim goal at project creation. It must be stored separately: a goal may carry its own newlines, even lines
 	 * shaped like `- verify:` fields, and `parseTaskBrief` splitting by body alone cannot tell them apart from the contract

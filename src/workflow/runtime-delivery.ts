@@ -9,6 +9,7 @@ import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy, departmentOf, isSameOrDirectChildDepartment, parentOf } from "../team/department.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus, Role } from "../team/types.js";
+import { shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "./acceptance.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "./board-edit.js";
 import { findOutOfScopePaths } from "./brief.js";
 import { formatDependencySummary, planBatchDependencyOrder, type TaskDependency } from "./task-deps.js";
@@ -161,6 +162,7 @@ type DoneRegistration =
 			reworkCount?: number;
 			reviewOf?: string;
 			reviewVerdictStatus?: ReviewVerdictStatus;
+			acceptance?: TaskAcceptanceSpec;
 		};
 	};
 
@@ -620,6 +622,7 @@ export class DeliveryController {
 				...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
 				...(rec.waitingDependency ? { waitingDependency: true } : {}),
 				...(rec.dependencyBlock ? { dependencyBlock: rec.dependencyBlock } : {}),
+				...(rec.acceptanceState ? { acceptanceState: rec.acceptanceState } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
@@ -1536,6 +1539,19 @@ export class DeliveryController {
 	}
 
 	/**
+	 * True when `taskId` is currently making automated progress inside the post-delivery acceptance pipeline
+	 * (`verifying` checks, `waiting_reviewer`, or `reviewing` via an auto-dispatched reviewer).
+	 */
+	private isTaskInAcceptancePipeline(owner: string, taskId: string): boolean {
+		const rec = this.host.assignedTasks.get(taskId);
+		if (!rec || rec.state !== "pending_review" || !rec.acceptanceState) return false;
+		if (rec.deliverableVersion && rec.acceptanceState.forVersion !== rec.deliverableVersion) return false;
+		const stage = rec.acceptanceState.stage;
+		if (stage !== "verifying" && stage !== "waiting_reviewer" && stage !== "reviewing") return false;
+		return owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
+	}
+
+	/**
 	 * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running `bg_task`s, running/waiting members, pending hire approvals, or a talk sent in this turn).
 	 * Forbids wait when nothing matching is pending, avoiding an empty timer and useless wake-up loops.
 	 */
@@ -1557,7 +1573,10 @@ export class DeliveryController {
 
 		const hasOwnActiveTask = Boolean(
 			requestedTasks?.some(
-				(id) => waitBarrierOwnedBy("boss", this.host.pending.get(id)) || this.isAutoRunnableDependentTask("boss", id),
+				(id) =>
+					waitBarrierOwnedBy("boss", this.host.pending.get(id)) ||
+					this.isAutoRunnableDependentTask("boss", id) ||
+					this.isTaskInAcceptancePipeline("boss", id),
 			),
 		);
 		const hasOwnRunningBg = Boolean(requestedBgTasks?.some((id) => ownRunningBgIds.has(id)));
@@ -1601,7 +1620,8 @@ export class DeliveryController {
 		const hasRunningBg = ownRunningBgIds.size > 0;
 		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 		const hasPendingApproval = Boolean(this.host.pendingApproval());
-		const hasMemberActivity = this.host.pending.size > 0 || awaitingReply || hasActiveMember;
+		const hasActiveAcceptance = this.host.hasActiveAcceptanceForOwner("boss");
+		const hasMemberActivity = this.host.pending.size > 0 || awaitingReply || hasActiveMember || hasActiveAcceptance;
 
 		if (requestedEvents?.length) {
 			const hasLiveSource = requestedEvents.some((ev) => {
@@ -1629,7 +1649,7 @@ export class DeliveryController {
 		}
 
 		if (requestedTasks?.length || requestedBgTasks?.length) return { allowed: true };
-		if (this.host.pending.size > 0 || awaitingReply || hasRunningBg || hasActiveMember || hasPendingApproval) {
+		if (this.host.pending.size > 0 || awaitingReply || hasRunningBg || hasActiveMember || hasPendingApproval || hasActiveAcceptance) {
 			return { allowed: true };
 		}
 
@@ -1665,12 +1685,26 @@ export class DeliveryController {
 		}
 		// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight member tasks and running bg_tasks owned by the caller.
 		const ownedByOwner = (id: string) =>
-			waitBarrierOwnedBy(owner, this.host.pending.get(id)) || this.isAutoRunnableDependentTask(owner, id);
+			waitBarrierOwnedBy(owner, this.host.pending.get(id)) ||
+			this.isAutoRunnableDependentTask(owner, id) ||
+			this.isTaskInAcceptancePipeline(owner, id);
 		const ownBgIds = new Set(this.host.runningBgTaskIdsOf(owner));
 		const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
+		const acceptanceOnlyTaskIds: string[] = [];
+		if (!hasExplicitTargets) {
+			for (const rec of this.host.assignedTasks.values()) {
+				const st = rec.acceptanceState;
+				if (!st || rec.state !== "pending_review") continue;
+				if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
+				if (st.stage !== "verifying" && st.stage !== "waiting_reviewer") continue;
+				if (owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner) {
+					acceptanceOnlyTaskIds.push(rec.taskId);
+				}
+			}
+		}
 		const activeTaskIds = hasExplicitTargets
 			? (requestedTasks ?? []).filter(ownedByOwner)
-			: [...this.host.pending.keys()].filter(ownedByOwner);
+			: [...new Set([...[...this.host.pending.keys()].filter(ownedByOwner), ...acceptanceOnlyTaskIds])];
 		const activeBgIds = hasExplicitTargets
 			? (requestedBgTasks ?? []).filter((id) => ownBgIds.has(id))
 			: [...ownBgIds];
@@ -1706,7 +1740,10 @@ export class DeliveryController {
 			? released.remaining.filter((id) => {
 					if (ownRunningBg.has(id)) return true;
 					const rec = this.host.assignedTasks.get(id);
-					if (rec) return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
+					if (rec) {
+						if (this.isTaskInAcceptancePipeline(owner, id)) return true;
+						return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
+					}
 					return this.host.pending.has(id);
 				})
 			: released.remaining;
@@ -2271,6 +2308,7 @@ export class DeliveryController {
 			reworkCount?: number;
 			reviewOf?: string;
 			reviewVerdictStatus?: ReviewVerdictStatus;
+			acceptance?: TaskAcceptanceSpec;
 		} | undefined;
 		// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 		let unregisteredReason: string | undefined;
@@ -2653,6 +2691,7 @@ export class DeliveryController {
 						reworkCount: rec.reworkCount ?? 0,
 						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
+						...(rec.acceptance ? { acceptance: rec.acceptance } : {}),
 					},
 				};
 			}, {
@@ -3081,6 +3120,67 @@ export class DeliveryController {
 			if (!settled || !event.taskId || deliverableVersion === undefined) return;
 			this.markDeliverableReceiptDone(event.taskId, deliverableVersion);
 		};
+
+		// Configurable post-delivery acceptance pipeline: when enabled for this delivered task,
+		// suppress the premature intermediate `[deliver vN]` wake and run checks + optional/auto review
+		// asynchronously so the superior wakes once with a single `[ACCEPT]` (or `[ACCEPT BLOCKED]`) card.
+		if (
+			settled &&
+			!isAutoCloseDone &&
+			!escalate &&
+			event.taskId &&
+			shouldRunAcceptancePipeline(registeredRecord?.acceptance, this.host.config.acceptance, {
+				hasWorktree: hasIsolatedTaskWorktree,
+				isAutoCloseTask: isAutoCloseDone,
+				isManagerTask: sender.role === "manager",
+			})
+		) {
+			markReceiptDone();
+			const pipelineOwner = shouldGoBoss ? "boss" : (routeTarget || "boss");
+			this.host.emitViz({
+				kind: "message",
+				from: sender.name,
+				fromLabel: from,
+				to: pipelineOwner,
+				toLabel: pipelineOwner === "boss" ? "boss" : this.host.codenameOf(pipelineOwner),
+				messageKind: "report",
+				taskId: event.taskId,
+				department: dept || undefined,
+				summary: `v${deliverableVersion ?? 1} entered acceptance pipeline`,
+			});
+			this.host.startAcceptancePipeline({
+				taskId: event.taskId,
+				version: deliverableVersion ?? 1,
+				routeTarget: pipelineOwner,
+				target: sender.name,
+				targetLabel: from,
+				...(dept ? { department: dept } : {}),
+				hasWorktree: hasIsolatedTaskWorktree,
+				...(isolatedWt?.path ? { worktreePath: isolatedWt.path } : {}),
+				...(isolatedWt?.branch ? { worktreeBranch: isolatedWt.branch } : {}),
+				...(cachedDeliverDiff?.stat ? { diffStat: cachedDeliverDiff.stat } : {}),
+				...(cachedDeliverDiff?.touchedFiles ? { touchedFiles: cachedDeliverDiff.touchedFiles } : {}),
+				...(deliverablePath ? { deliverableRelPath: relative(this.host.paths.projectRoot, deliverablePath) } : {}),
+				...(registeredRecord?.acceptance ? { spec: registeredRecord.acceptance } : {}),
+			});
+			return;
+		}
+
+		// When a linked `reviewOf` task completes for a subject task managed by the acceptance pipeline,
+		// update the subject's `acceptanceState` and replace the verbose review receipt with the crisp `[ACCEPT]` card on approval.
+		const acceptanceReviewSettlement =
+			isLinkedReviewDone && linkedReviewOf && event.taskId
+				? this.host.onLinkedReviewSettledForAcceptance({
+						subjectTaskId: linkedReviewOf,
+						reviewTaskId: event.taskId,
+						reviewer: sender.name,
+						reviewerLabel: from,
+						verdictStatus: linkedVerdict ?? "reviewed",
+						...(deliverable?.fields?.summary ? { reviewSummary: deliverable.fields.summary } : {}),
+						...(deliverablePath ? { reportPath: relative(this.host.paths.projectRoot, deliverablePath) } : {}),
+					})
+				: undefined;
+		const acceptanceCardText = acceptanceReviewSettlement?.cardText;
 		const liveTaskForGuard = event.taskId ? this.host.assignedTasks.get(event.taskId) : undefined;
 		const reportGuard: NotificationGuard = isDone
 			? settled && !isAutoCloseDone && event.taskId
@@ -3138,8 +3238,26 @@ export class DeliveryController {
 				this.host.noteAwaitingReply(sender.name, "boss");
 			}
 			const reportEventType: WaitEventType = isDone ? "delivery" : isProgress ? "progress" : "blocker";
-			const routed = this.announceToBoss(`${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`, urgent, {
-				...(event.taskId ? { taskId: event.taskId } : {}),
+			const bossPayload = acceptanceCardText ?? `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
+			const bossBarrier = this.host.waitBarriers.get("boss");
+			const bossTaskIdForBarrier =
+				acceptanceCardText && linkedReviewOf && bossBarrier?.remaining.has(linkedReviewOf)
+					? linkedReviewOf
+					: event.taskId;
+			const bossSubjectRec = acceptanceCardText && linkedReviewOf ? this.host.assignedTasks.get(linkedReviewOf) : undefined;
+			const bossGuard: NotificationGuard =
+				acceptanceCardText && linkedReviewOf
+					? {
+							category: "deliver",
+							taskId: linkedReviewOf,
+							...(bossSubjectRec?.stateRevision !== undefined ? { taskRevision: bossSubjectRec.stateRevision } : {}),
+							...(bossSubjectRec?.deliverableVersion !== undefined ? { deliverableVersion: bossSubjectRec.deliverableVersion } : {}),
+							reworkCount: bossSubjectRec?.reworkCount ?? 0,
+							emittedAt: Date.now(),
+						}
+					: reportGuard;
+			const routed = this.announceToBoss(bossPayload, urgent, {
+				...(bossTaskIdForBarrier ? { taskId: bossTaskIdForBarrier } : {}),
 				// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
 				settlesTask: settled,
 				// A completion receipt is a settling kind and may wait for collection and merge without breaking the caller's current turn;
@@ -3148,7 +3266,7 @@ export class DeliveryController {
 				eventType: reportEventType,
 				// The buffered copy carries its own marker version, so only a real routing settles it.
 				...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
-				guard: reportGuard,
+				guard: bossGuard,
 			});
 			// A barrier-buffered receipt only lives in memory: it counts as routed only once `announceToBoss` really handed it over (or flushed the batch).
 			if (routed) markReceiptDone();
@@ -3194,7 +3312,19 @@ export class DeliveryController {
 			: isProgress
 				? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
 				: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
-		const fullText = `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
+		const fullText = acceptanceCardText ?? `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
+		const mgrSubjectRec = acceptanceCardText && linkedReviewOf ? this.host.assignedTasks.get(linkedReviewOf) : undefined;
+		const effectiveMgrGuard: NotificationGuard =
+			acceptanceCardText && linkedReviewOf
+				? {
+						category: "deliver",
+						taskId: linkedReviewOf,
+						...(mgrSubjectRec?.stateRevision !== undefined ? { taskRevision: mgrSubjectRec.stateRevision } : {}),
+						...(mgrSubjectRec?.deliverableVersion !== undefined ? { deliverableVersion: mgrSubjectRec.deliverableVersion } : {}),
+						reworkCount: mgrSubjectRec?.reworkCount ?? 0,
+						emittedAt: Date.now(),
+					}
+				: reportGuard;
 		const item = {
 			kind: "report" as const,
 			from,
@@ -3203,7 +3333,7 @@ export class DeliveryController {
 			text: fullText,
 			// Version-scoped settlement: a batched receipt must not clear a marker that a newer submission set in the meantime.
 			...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
-			guard: reportGuard,
+			guard: effectiveMgrGuard,
 		};
 		if (!isProgress && !isDone) {
 			this.host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
@@ -3230,7 +3360,10 @@ export class DeliveryController {
 			}
 			const intercepted = urgent || isDone || recipientHasEventFilter
 				? this.host.waitBarriers.intercept(recipient.name, {
-					taskId: event.taskId,
+					taskId:
+						acceptanceCardText && linkedReviewOf && recipientBarrier?.remaining.has(linkedReviewOf)
+							? linkedReviewOf
+							: event.taskId,
 					from,
 					department: targetDept,
 					text: fullText,
@@ -3241,7 +3374,7 @@ export class DeliveryController {
 					deferrable: isDone && !escalate,
 					eventType: reportEventType,
 					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
-					guard: reportGuard,
+					guard: effectiveMgrGuard,
 				})
 				: undefined;
 			if (intercepted?.action === "buffered") {
@@ -4620,6 +4753,7 @@ export class DeliveryController {
 			parentTaskId?: string;
 			reviewOf?: string;
 			dependsOn?: TaskDependency[];
+			acceptance?: TaskAcceptanceSpec;
 			goal?: string;
 			files?: string[];
 			writeScope?: string[];
@@ -4643,12 +4777,14 @@ export class DeliveryController {
 		}
 		const reviewOf = item.reviewOf?.trim() || undefined;
 		const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
-		const brief = item.title || item.parentTaskId || reviewOf || dependsOn || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
+		const acceptance = item.acceptance;
+		const brief = item.title || item.parentTaskId || reviewOf || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
 			? {
 				...(item.title !== undefined ? { title: item.title } : {}),
 				...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 				...(reviewOf ? { reviewOf } : {}),
 				...(dependsOn ? { dependsOn } : {}),
+				...(acceptance ? { acceptance } : {}),
 				files: item.files,
 				...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
 				context: item.context,

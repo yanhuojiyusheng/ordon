@@ -15,6 +15,7 @@ import type {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import type { BgTaskActionResult } from "./bg-tasks.js";
+import type { TaskAcceptanceSpec, TaskAcceptanceState } from "./acceptance.js";
 import type { TaskBrief, TaskPatchInput } from "./brief.js";
 import type { CapacityBgTaskView } from "./capacity.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
@@ -603,4 +604,36 @@ export interface RuntimeHost {
 		activated: Array<{ taskId: string; target: string; codename: string }>;
 		blocked: Array<{ taskId: string; assigner: string; reason: string }>;
 	};
+	/** Start the asynchronous post-delivery acceptance pipeline (fingerprint + checks + auto-review + `[ACCEPT]` card). */
+	startAcceptancePipeline(options: {
+		taskId: string;
+		version: number;
+		routeTarget: string;
+		target: string;
+		targetLabel: string;
+		department?: string;
+		hasWorktree: boolean;
+		worktreePath?: string;
+		worktreeBranch?: string;
+		diffStat?: { files: number; added: number; deleted: number; binary?: number };
+		touchedFiles?: string[];
+		deliverableRelPath?: string;
+		spec?: TaskAcceptanceSpec;
+	}): void;
+	/** Called when a linked `reviewOf` review task settles; updates acceptance state and returns a formatted `[ACCEPT]` card when approved. */
+	onLinkedReviewSettledForAcceptance(options: {
+		subjectTaskId: string;
+		reviewTaskId: string;
+		reviewer: string;
+		reviewerLabel: string;
+		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found";
+		reviewSummary?: string;
+		reportPath?: string;
+	}): { cardText?: string; state?: TaskAcceptanceState } | undefined;
+	/** Auto-dispatch any tasks parked in `acceptanceState.stage === "waiting_reviewer"` once an eligible reviewer becomes idle. */
+	drainWaitingAcceptanceReviewers(): void;
+	/** Abort any in-flight acceptance checks for `taskId`. */
+	cancelAcceptanceForTask(taskId: string): boolean;
+	/** Whether `owner` (`"boss"` or sitting manager) currently has any task undergoing automated acceptance verification or waiting for a reviewer. */
+	hasActiveAcceptanceForOwner(owner: string): boolean;
 }

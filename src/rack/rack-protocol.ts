@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
+import type { TaskAcceptanceSpec } from "../workflow/acceptance.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
@@ -128,14 +129,38 @@ export function checkMemberWait(input: {
 	requestedTasks?: readonly string[];
 	requestedBgTasks?: readonly string[];
 	requestedEvents?: readonly WaitEventType[];
-	delegatedTasks: ReadonlyArray<{ taskId?: string; state?: string; waitingDependency?: boolean }>;
+	delegatedTasks: ReadonlyArray<{
+		taskId?: string;
+		state?: string;
+		waitingDependency?: boolean;
+		deliverableVersion?: number;
+		acceptanceState?: { forVersion?: number; stage?: string };
+	}>;
 }): { allowed: true } | { allowed: false; reason: string } {
 	const isManager = input.role === "manager";
+	const inAcceptancePipeline = (t: {
+		state?: string;
+		deliverableVersion?: number;
+		acceptanceState?: { forVersion?: number; stage?: string };
+	}): boolean => {
+		if (t.state !== "pending_review" || !t.acceptanceState) return false;
+		if (t.deliverableVersion !== undefined && t.acceptanceState.forVersion !== t.deliverableVersion) return false;
+		return (
+			t.acceptanceState.stage === "verifying" ||
+			t.acceptanceState.stage === "waiting_reviewer" ||
+			t.acceptanceState.stage === "reviewing"
+		);
+	};
 	const outgoingActive = isManager
-		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && !t.waitingDependency && (t.state === "active" || t.state === "queued"))
+		? input.delegatedTasks.filter(
+				(t) =>
+					Boolean(t.taskId) &&
+					!t.waitingDependency &&
+					(t.state === "active" || t.state === "queued" || inAcceptancePipeline(t)),
+			)
 		: [];
 	const outgoingReview = isManager
-		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
+		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review" && !inAcceptancePipeline(t))
 		: [];
 	const runningBgSet = input.runningBgTaskIds;
 	const hasRunningBg = Boolean(input.hasRunningBgTasks || (runningBgSet && runningBgSet.size > 0));
@@ -365,6 +390,7 @@ export interface DelegateTaskItem {
 	parentTaskId?: string;
 	reviewOf?: string;
 	dependsOn?: TaskDependency[];
+	acceptance?: TaskAcceptanceSpec;
 	goal?: string;
 	files?: string[];
 	writeScope?: string[];

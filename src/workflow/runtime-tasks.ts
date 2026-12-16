@@ -11,6 +11,11 @@ import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, isDescendantDepartment } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
 import {
+	compactAcceptanceEvidence,
+	normalizeTaskAcceptanceStrict,
+	type TaskAcceptanceSpec,
+} from "./acceptance.js";
+import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
 	mergeTaskBrief,
@@ -1504,6 +1509,7 @@ export class TaskController {
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
 						delete rec.reviewVerdict;
+						delete rec.acceptanceState;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
 						if (pending && started && dirReady) {
@@ -1578,6 +1584,7 @@ export class TaskController {
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
 						delete rec.reviewVerdict;
+						delete rec.acceptanceState;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
 						rec.state = queuedBehind ? "queued" : "active";
@@ -1658,6 +1665,7 @@ export class TaskController {
 				message: `Rework for task ${taskId} did not take effect: ${describeUnpersistedReason(mutation.reason)}; the ledger was not persisted and the message was not sent. Retry later.`,
 			};
 		}
+		this.host.cancelAcceptanceForTask(taskId);
 
 		let authoritative: Map<string, AssignedTaskRecord>;
 		try {
@@ -2399,6 +2407,26 @@ export class TaskController {
 					: rec.reviewVerdict && (!rec.reviewVerdict.forVersion || !rec.deliverableVersion || rec.reviewVerdict.forVersion === rec.deliverableVersion)
 						? `\nReview verdict: ${rec.reviewVerdict.status} by ${rec.reviewVerdict.reviewerLabel}(${rec.reviewVerdict.reviewer})${rec.reviewVerdict.forVersion ? ` on v${rec.reviewVerdict.forVersion}` : ""}${rec.reviewVerdict.summary ? ` — ${rec.reviewVerdict.summary}` : ""}${rec.reviewVerdict.reportPath ? ` (${rec.reviewVerdict.reportPath})` : ""}`
 						: "";
+				const acceptanceLine = rec.acceptanceState && (!rec.deliverableVersion || rec.acceptanceState.forVersion === rec.deliverableVersion)
+					? (() => {
+							const ev = compactAcceptanceEvidence(rec.acceptanceState);
+							const detailParts = [
+								rec.acceptanceState.stage,
+								...(ev ? [ev] : []),
+								...(rec.acceptanceState.reviewer ? [`reviewer=${rec.acceptanceState.reviewer}`] : []),
+								...(rec.acceptanceState.blockReason ? [`blocked: ${rec.acceptanceState.blockReason}`] : []),
+							];
+							return `\nAcceptance: ${detailParts.join(" · ")}`;
+						})()
+					: rec.acceptance
+						? `\nAcceptance policy: ${[
+								rec.acceptance.checks?.length ? `${rec.acceptance.checks.length} check(s)` : undefined,
+								rec.acceptance.review ? `review=${rec.acceptance.review}` : undefined,
+								rec.acceptance.reviewer ? `reviewer=${rec.acceptance.reviewer}` : undefined,
+							]
+								.filter(Boolean)
+								.join(", ")}`
+						: "";
 				const planBlock = rec.plan && rec.plan.steps.length > 0
 					? (() => {
 							const counts = planCounts(rec.plan);
@@ -2412,7 +2440,7 @@ export class TaskController {
 					: "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
@@ -2858,6 +2886,7 @@ export class TaskController {
 				message: "Refused: strategy and message on finish_task require merge: true.",
 			};
 		}
+		this.host.cancelAcceptanceForTask(cleanId);
 		if (actor !== "boss" && (options.strategy || options.message?.trim())) {
 			return {
 				ok: false,
@@ -3959,6 +3988,9 @@ export class TaskController {
 			);
 		}
 		const depNote = depParts.length > 0 ? `\n[dependencies] ${depParts.join("; ")}.` : "";
+		if (!this.host.closing) {
+			this.host.drainWaitingAcceptanceReviewers();
+		}
 
 		this.host.onChange();
 		if (closeReportWarning) this.host.onWarning(closeReportWarning);
@@ -4526,6 +4558,7 @@ export class TaskController {
 			reviewOf?: string;
 			reviewOfVersion?: number;
 			dependsOn?: TaskDependency[];
+			acceptance?: TaskAcceptanceSpec;
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];
@@ -4545,6 +4578,10 @@ export class TaskController {
 			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 		}
 		const normalizedDeps = normalizeTaskDependenciesStrict(opts.dependsOn ?? opts.brief?.dependsOn);
+		const normalizedAcceptance = normalizeTaskAcceptanceStrict(opts.acceptance ?? opts.brief?.acceptance);
+		if (opts.reviewOf && normalizedAcceptance) {
+			throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
+		}
 		// Persisted from the same source as the displayed body: a local update only changes this one field and no longer reverse-parses the body.
 		const storedBrief = toStoredBrief(opts.brief);
 		const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
@@ -4554,6 +4591,9 @@ export class TaskController {
 		if (isSelfBoss) {
 			if (normalizedDeps?.length) {
 				throw new Error("create_task cannot set dependsOn when creating a boss root task.");
+			}
+			if (normalizedAcceptance) {
+				throw new Error("create_task cannot set acceptance when creating a boss root task.");
 			}
 			if (opts.assigner && opts.assigner !== "boss") {
 				throw new Error("Refused: tasks cannot be created for boss; use report to brief a superior");
@@ -4623,6 +4663,25 @@ export class TaskController {
 		if (!this.host.team.members[target]) {
 			const known = Object.keys(this.host.team.members).join(", ") || "(none)";
 			throw new Error(`unknown member "${target}"; team: ${known}`);
+		}
+		if (normalizedAcceptance?.reviewer) {
+			const locatedReviewer = locate(this.host.team, normalizedAcceptance.reviewer);
+			if (!locatedReviewer) {
+				const known = Object.keys(this.host.team.members).join(", ") || "(none)";
+				throw new Error(`unknown acceptance.reviewer "${normalizedAcceptance.reviewer}"; team: ${known}`);
+			}
+			if (locatedReviewer.name === target) {
+				throw new Error(`Refused: acceptance.reviewer "${locatedReviewer.name}" cannot be the same member as task target "${target}" (no self-review).`);
+			}
+			const reviewerScope = authorize(this.host.team, {
+				from: opts.assigner ?? "boss",
+				action: "create_task",
+				target: locatedReviewer.name,
+			});
+			if (!reviewerScope.ok) {
+				throw new Error(reviewerScope.reason ?? `Refused: acceptance.reviewer "${locatedReviewer.name}" is outside your dispatch scope.`);
+			}
+			normalizedAcceptance.reviewer = locatedReviewer.name;
 		}
 		this.host.assertOpen(target);
 		if (this.host.isPaused) {
@@ -4802,6 +4861,7 @@ export class TaskController {
 					...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
 					...(waitingDependency ? { waitingDependency: true } : {}),
 					...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
+					...(normalizedAcceptance ? { acceptance: normalizedAcceptance } : {}),
 					text,
 					...(storedBrief ? { brief: storedBrief } : {}),
 					...(opts.readOnly ? { readOnly: true } : {}),
@@ -5672,6 +5732,9 @@ export class TaskController {
 				if (this.host.taskPromises.get(taskId) === tracked) this.host.taskPromises.delete(taskId);
 				if (this.host.taskQueues.get(target) === tracked) this.host.taskQueues.delete(target);
 				this.host.draining.delete(tracked);
+				if (!this.host.closing && this.host.team.members[target]?.role === "reviewer" && !this.host.taskQueues.has(target)) {
+					this.host.drainWaitingAcceptanceReviewers();
+				}
 			});
 		this.host.draining.add(tracked);
 		this.host.taskPromises.set(taskId, tracked);

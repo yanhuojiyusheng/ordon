@@ -42,6 +42,7 @@ import {
 	type StewardConfig,
 	type ThinkingLevel,
 } from "../team/types.js";
+import { isAcceptanceReviewMode, type AcceptanceReviewMode } from "../workflow/acceptance.js";
 import { withDialogGuard } from "./dialog.js";
 
 const ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "explorer"];
@@ -485,6 +486,40 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		getDisplayInt: (cfg) => Math.max(1, Math.round(cfg.cloneInlineTokenLimit / 1_000)),
 		formatDisplay: (cfg) => formatTokenCount(cfg.cloneInlineTokenLimit, "50k"),
 		toPatch: (n) => ({ cloneInlineTokenLimit: n * 1_000 }),
+	},
+	{
+		id: "acceptance.exemptMaxLines",
+		title: { en: "Review-Exempt Max Lines", zh: "免审小改最大行数" },
+		description: {
+			en: 'Max net changed lines (added + deleted) auto-exempt from review under review="auto" (0 = Off)',
+			zh: '当验收策略为 auto 时，自动免审小范围改动的增删总行数上限（0 = 关闭小改免审）',
+		},
+		min: 1,
+		max: 500,
+		step: 5,
+		allowZeroOff: true,
+		zeroHint: { en: "0 = Off", zh: "0 = 关闭" },
+		unitName: { en: "lines", zh: "行" },
+		getDisplayInt: (cfg) => Math.max(0, Math.floor(cfg.acceptance.exemptMaxLines)),
+		formatDisplay: (cfg, lang) => (cfg.acceptance.exemptMaxLines <= 0 ? offLabel(lang) : `${cfg.acceptance.exemptMaxLines}`),
+		toPatch: (n) => ({ acceptance: { exemptMaxLines: n } }),
+	},
+	{
+		id: "acceptance.exemptMaxFiles",
+		title: { en: "Review-Exempt Max Files", zh: "免审小改最大文件数" },
+		description: {
+			en: 'Max touched files eligible for small-edit review exemption under review="auto" (0 = Off)',
+			zh: '当验收策略为 auto 时，自动免审小范围改动允许涉及的最大文件数（0 = 关闭小改免审）',
+		},
+		min: 1,
+		max: 20,
+		step: 1,
+		allowZeroOff: true,
+		zeroHint: { en: "0 = Off", zh: "0 = 关闭" },
+		unitName: { en: "files", zh: "个文件" },
+		getDisplayInt: (cfg) => Math.max(0, Math.floor(cfg.acceptance.exemptMaxFiles)),
+		formatDisplay: (cfg, lang) => (cfg.acceptance.exemptMaxFiles <= 0 ? offLabel(lang) : `${cfg.acceptance.exemptMaxFiles}`),
+		toPatch: (n) => ({ acceptance: { exemptMaxFiles: n } }),
 	},
 	{
 		id: "maxTeamSize",
@@ -2286,6 +2321,28 @@ export class StewardSettingsComponent extends Container {
 				currentValue: cfg.view?.ascii ? "true" : "false",
 				values: ["false", "true"],
 			},
+			{
+				id: "acceptance.defaultReview",
+				label: pickLang(lang, { en: "Acceptance Default Review", zh: "默认验收审查策略" }),
+				description: pickLang(lang, {
+					en: "optional: only run task checks; auto: auto-review except docs/small-edit exempt rules; required: always auto-review worktree deliveries; none: skip review",
+					zh: "optional：仅按任务声明执行；auto：自动审查（纯文档/小改按免审规则放行）；required：所有工作树交付均自动审查；none：跳过审查",
+				}),
+				currentValue: cfg.acceptance.defaultReview,
+				values: ["optional", "auto", "required", "none"],
+			},
+			{
+				id: "acceptance.exemptDocsOnly",
+				label: pickLang(lang, { en: "Review-Exempt Docs Only", zh: "纯文档改动自动免审" }),
+				description: pickLang(lang, {
+					en: 'When acceptance review is "auto", skip independent review for pure docs (*.md, docs/**, README*) diffs',
+					zh: '验收策略为 auto 时，仅改动文档（*.md / docs/** / README*）自动免审直入可验收队列',
+				}),
+				currentValue: cfg.acceptance.exemptDocsOnly ? "true" : "false",
+				values: ["true", "false"],
+			},
+			numeric("acceptance.exemptMaxLines"),
+			numeric("acceptance.exemptMaxFiles"),
 		];
 	}
 
@@ -2295,6 +2352,8 @@ export class StewardSettingsComponent extends Container {
 		this.settingsList.updateValue("scope", scopeDisplayLabel(this.scope, lang));
 		this.settingsList.updateValue("language", languageDisplayLabel(cfg.language));
 		this.settingsList.updateValue("memberCompaction.bili", cfg.memberCompaction.bili ? "true" : "false");
+		this.settingsList.updateValue("acceptance.defaultReview", cfg.acceptance.defaultReview);
+		this.settingsList.updateValue("acceptance.exemptDocsOnly", cfg.acceptance.exemptDocsOnly ? "true" : "false");
 		this.settingsList.updateValue("bossDelivery", cfg.bossDelivery);
 		this.settingsList.updateValue("codemode", cfg.codemode ? "true" : "false");
 		this.settingsList.updateValue("readonlySandbox", cfg.readonlySandbox ? "true" : "false");
@@ -2330,6 +2389,14 @@ export class StewardSettingsComponent extends Container {
 				return;
 			case "memberCompaction.bili":
 				this.applyAndSync({ memberCompaction: { bili: newValue === "true" } });
+				return;
+			case "acceptance.defaultReview":
+				if (isAcceptanceReviewMode(newValue)) {
+					this.applyAndSync({ acceptance: { defaultReview: newValue as AcceptanceReviewMode } });
+				}
+				return;
+			case "acceptance.exemptDocsOnly":
+				this.applyAndSync({ acceptance: { exemptDocsOnly: newValue === "true" } });
 				return;
 			case "bossDelivery":
 				this.applyAndSync({ bossDelivery: newValue as BossDelivery });
@@ -2502,6 +2569,76 @@ export function parseSettingCliAssignment(
 				ok: true,
 				patch: { memberCompaction: { maxTokens: parsed } },
 				display: `memberCompaction.maxTokens = ${formatTokenCount(parsed, unlimitedLabel(lang))}`,
+			};
+		}
+		case "acceptance.defaultReview": {
+			const mode = val.toLowerCase();
+			if (!isAcceptanceReviewMode(mode)) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: "acceptance.defaultReview must be optional | auto | required | none",
+						zh: "acceptance.defaultReview 仅支持 optional | auto | required | none",
+					}),
+				};
+			}
+			return { ok: true, patch: { acceptance: { defaultReview: mode } }, display: `acceptance.defaultReview = ${mode}` };
+		}
+		case "acceptance.exemptDocsOnly": {
+			const b = parseBoolArg(val);
+			if (b === undefined) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: "acceptance.exemptDocsOnly must be true | false",
+						zh: "acceptance.exemptDocsOnly 仅支持 true | false",
+					}),
+				};
+			}
+			return { ok: true, patch: { acceptance: { exemptDocsOnly: b } }, display: `acceptance.exemptDocsOnly = ${b}` };
+		}
+		case "acceptance.exemptMaxLines":
+		case "acceptance.exemptMaxFiles": {
+			const num = Number(val);
+			if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: `${key} must be an integer >= 0 (0 = Off)`,
+						zh: `${key} 必须为 ≥ 0 的整数（0 表示关闭）`,
+					}),
+				};
+			}
+			const field = key === "acceptance.exemptMaxLines" ? "exemptMaxLines" : "exemptMaxFiles";
+			return {
+				ok: true,
+				patch: { acceptance: { [field]: num } },
+				display: `${key} = ${num === 0 ? offLabel(lang) : num}`,
+			};
+		}
+		case "acceptance.exemptGlobs": {
+			const low = val.toLowerCase();
+			if (low === "clear" || low === "none" || low === "off") {
+				return {
+					ok: true,
+					patch: { acceptance: { exemptGlobs: null } },
+					display: `acceptance.exemptGlobs = ${offLabel(lang)}`,
+				};
+			}
+			const globs = val.split(",").map((s) => s.trim()).filter(Boolean);
+			if (globs.length === 0) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: "acceptance.exemptGlobs requires comma-separated globs (e.g. docs/**,*.md) or clear",
+						zh: "acceptance.exemptGlobs 需传逗号分隔的 glob（如 docs/**,*.md）或 clear",
+					}),
+				};
+			}
+			return {
+				ok: true,
+				patch: { acceptance: { exemptGlobs: globs } },
+				display: `acceptance.exemptGlobs = ${globs.join(", ")}`,
 			};
 		}
 		case "cloneInlineTokenLimit": {
@@ -2875,7 +3012,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -2907,6 +3044,11 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  memberCompaction.bili           ${cfg.memberCompaction.bili}`,
 		`  memberCompaction.triggerRatio   ${formatRatio(cfg.memberCompaction.triggerRatio, lang)}`,
 		`  memberCompaction.maxTokens      ${formatTokenCount(cfg.memberCompaction.maxTokens, unlimitedLabel(lang))}`,
+		`  acceptance.defaultReview        ${cfg.acceptance.defaultReview}`,
+		`  acceptance.exemptDocsOnly       ${cfg.acceptance.exemptDocsOnly}`,
+		`  acceptance.exemptMaxLines       ${cfg.acceptance.exemptMaxLines <= 0 ? offLabel(lang) : cfg.acceptance.exemptMaxLines}`,
+		`  acceptance.exemptMaxFiles       ${cfg.acceptance.exemptMaxFiles <= 0 ? offLabel(lang) : cfg.acceptance.exemptMaxFiles}`,
+		...(cfg.acceptance.exemptGlobs?.length ? [`  acceptance.exemptGlobs          ${cfg.acceptance.exemptGlobs.join(", ")}`] : []),
 		`  cloneInlineTokenLimit           ${formatTokenCount(cfg.cloneInlineTokenLimit, "50k")}`,
 		`  bossDelivery                    ${cfg.bossDelivery}`,
 		`  codemode                        ${cfg.codemode}`,

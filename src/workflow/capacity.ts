@@ -8,6 +8,7 @@
 
 import { actingSuperiorOfDepartment, childDepartments } from "../team/department.js";
 import type { Department, Member, Team } from "../team/types.js";
+import { compactAcceptanceEvidence, type TaskAcceptanceState } from "./acceptance.js";
 import { extractTaskGoal } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import { formatDuration } from "./metrics.js";
@@ -97,6 +98,8 @@ export interface CapacityTaskView {
 	waitingDependency?: boolean;
 	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or dropped unmerged. */
 	dependencyBlock?: TaskDependencyBlock;
+	/** Live post-delivery acceptance pipeline status for the latest delivered version. */
+	acceptanceState?: TaskAcceptanceState;
 	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
@@ -818,6 +821,14 @@ function isBlockingReviewVerdict(verdict: CapacityReviewVerdict | undefined): bo
 	return verdict?.status === "changes_required" || verdict?.status === "gaps_found";
 }
 
+/** Return the subject task's acceptance pipeline state only when it still matches the current deliverable version. */
+function liveAcceptanceStateOf(task: CapacityTaskView): TaskAcceptanceState | undefined {
+	const st = task.acceptanceState;
+	if (!st) return undefined;
+	if (task.deliverableVersion !== undefined && st.forVersion !== task.deliverableVersion) return undefined;
+	return st;
+}
+
 function formatActiveReviewersTag(reviews: readonly CapacityTaskView[], now: number): string {
 	const parts = reviews.slice(0, 2).map((r) => `${r.target} · ${formatDuration(taskAgeMs(r, now))}`);
 	const extra = reviews.length > 2 ? `, +${reviews.length - 2}` : "";
@@ -927,6 +938,27 @@ function collectReadyQueueRows(
 					: (task.reworkCount ?? 0) >= 1
 						? `r${task.reworkCount}`
 						: undefined;
+			const acc = liveAcceptanceStateOf(task);
+			if (acc?.stage === "verifying" || acc?.stage === "waiting_reviewer") {
+				const stageNote = acc.stage === "verifying" ? "verifying checks" : "waiting reviewer";
+				const cols = [
+					task.taskId,
+					task.target,
+					...(label ? [label] : []),
+					...(versionTag ? [versionTag] : []),
+					stageNote,
+				];
+				const line = `  ${cols.join("  ")}`;
+				reviewing.push({
+					taskId: task.taskId,
+					bucket: "reviewing",
+					line,
+					fingerprint: `${task.taskId}|${task.target}|${label ?? ""}|${versionTag ?? ""}|${acc.stage}`,
+					priority: 0,
+					createdAt: task.createdAt,
+				});
+				continue;
+			}
 			const activeReviews = activeReviewsBySubject.get(task.taskId);
 			if (activeReviews && activeReviews.length > 0) {
 				const cols = [
@@ -978,6 +1010,26 @@ function collectReadyQueueRows(
 				});
 				continue;
 			}
+			if (acc?.stage === "blocked") {
+				const reason = cleanReadyLine(acc.blockReason, 60) ?? "acceptance blocked";
+				const cols = [
+					task.taskId,
+					task.target,
+					...(label ? [label] : []),
+					...(versionTag ? [versionTag] : []),
+					`acceptance blocked: ${reason}`,
+				];
+				const line = `  ${cols.join("  ")}`;
+				blocked.push({
+					taskId: task.taskId,
+					bucket: "blocked",
+					line,
+					fingerprint: line,
+					priority: 1,
+					createdAt: task.createdAt,
+				});
+				continue;
+			}
 
 			const modeTag = formatDiffStatTag(task, team);
 			const verdictTag =
@@ -985,8 +1037,13 @@ function collectReadyQueueRows(
 					? `Review passed (${verdict.reviewer})`
 					: verdict?.status === "reviewed"
 						? `Reviewed (${verdict.reviewer})`
-						: undefined;
+						: acc?.stage === "ready" && acc.reviewDecision === "exempt"
+							? `Review exempt (${acc.exemptReason ?? "policy"})`
+							: acc?.stage === "ready" && acc.reviewDecision === "skipped"
+								? "No review required"
+								: undefined;
 			const evidence =
+				cleanReadyLine(compactAcceptanceEvidence(acc), 52) ??
 				cleanReadyLine(task.deliverableVerifySummary, 52) ??
 				(options.includeReportSnippet ? compactReadySnippet(task.lastReportText, 52) : undefined);
 			const cols = [
@@ -1251,8 +1308,11 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 	const awaitingAcceptance: CapacityTaskView[] = [];
 	for (const t of ownedPendingReview) {
 		const hasActiveReview = (activeReviewsBySubject.get(t.taskId)?.length ?? 0) > 0;
-		const isHardBlocked = Boolean(t.worktreeConflict?.trim()) || isFailedPendingReview(t);
-		if (hasActiveReview && !isHardBlocked) {
+		const acc = liveAcceptanceStateOf(t);
+		const inAcceptancePipeline =
+			acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing";
+		const isHardBlocked = Boolean(t.worktreeConflict?.trim()) || isFailedPendingReview(t) || acc?.stage === "blocked";
+		if ((hasActiveReview || inAcceptancePipeline) && !isHardBlocked) {
 			reviewingTasks.push(t);
 		} else {
 			awaitingAcceptance.push(t);
@@ -1439,6 +1499,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		const eligibleAccept = awaitingAcceptance.filter((t) => {
 			if (isFailedPendingReview(t)) return false;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(t))) return false;
+			if (liveAcceptanceStateOf(t)?.stage === "blocked") return false;
 			if (!((t.reworkCount ?? 0) >= 1 || taskAgeMs(t, now) >= TAIL_LONG_TASK_MS)) return false;
 			if (!alertTracker) return true;
 			const edgeKey = acceptEdgeKeyOf(t);
@@ -1587,11 +1648,18 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	let hintLine = "";
 	let hintReserved: Array<{ key: string; token: number }> = [];
 	const deliveredWorktrees = awaitingAcceptance.filter(
-		(t) =>
-			!isFailedPendingReview(t) &&
-			!t.worktreeConflict?.trim() &&
-			!liveReviewVerdictOf(t) &&
-			Boolean(t.hasWorktree || t.deliverableDiffStat),
+		(t) => {
+			const acc = liveAcceptanceStateOf(t);
+			return (
+				!isFailedPendingReview(t) &&
+				!t.worktreeConflict?.trim() &&
+				!liveReviewVerdictOf(t) &&
+				acc?.stage !== "blocked" &&
+				acc?.reviewDecision !== "exempt" &&
+				acc?.reviewDecision !== "skipped" &&
+				Boolean(t.hasWorktree || t.deliverableDiffStat)
+			);
+		},
 	);
 	if (!alertLine && deliveredWorktrees.length > 0) {
 		const directIdleReviewers = [
@@ -1789,6 +1857,8 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		if (task.state === "pending_review") {
 			if ((activeReviewsBySubject.get(task.taskId)?.length ?? 0) > 0) continue;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(task))) continue;
+			const acc = liveAcceptanceStateOf(task);
+			if (acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "blocked") continue;
 		}
 		const startedAt = task.startedAt ?? task.createdAt;
 		const tracked =

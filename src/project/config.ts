@@ -3,12 +3,18 @@ import { resolve } from "node:path";
 import {
 	DEFAULT_CONFIG,
 	isThinkingLevel,
+	type AcceptancePolicyConfig,
 	type BossDelivery,
 	type MemberRole,
 	type StewardConfig,
 	type StewardLanguage,
 	type ThinkingLevel,
 } from "../team/types.js";
+import {
+	isAcceptanceReviewMode,
+	MAX_ACCEPTANCE_EXEMPT_GLOBS,
+	type AcceptanceReviewMode,
+} from "../workflow/acceptance.js";
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
@@ -139,6 +145,19 @@ export function mergeRawConfigs(
 			// Other illegal types/out-of-range values do not override: keep the previous layer's effective value.
 		}
 		merged.memberCompaction = combinedMc;
+	}
+	if (isRecord(globalRaw.acceptance) || isRecord(projectRaw.acceptance)) {
+		const baseAcc = isRecord(globalRaw.acceptance) ? globalRaw.acceptance : {};
+		const overAcc = isRecord(projectRaw.acceptance) ? projectRaw.acceptance : {};
+		const combinedAcc: Record<string, unknown> = { ...baseAcc };
+		for (const [field, value] of Object.entries(overAcc)) {
+			if (field === "exemptGlobs" && value === null) {
+				delete combinedAcc.exemptGlobs;
+			} else if (value !== undefined) {
+				combinedAcc[field] = value;
+			}
+		}
+		merged.acceptance = combinedAcc;
 	}
 	return merged;
 }
@@ -273,6 +292,47 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		};
 	};
 
+	const pickAcceptance = (): AcceptancePolicyConfig => {
+		const rawAcc = isRecord(raw.acceptance) ? raw.acceptance : undefined;
+		const fallback = base.acceptance ?? DEFAULT_CONFIG.acceptance;
+		if (!rawAcc) {
+			return {
+				...fallback,
+				...(fallback.exemptGlobs?.length ? { exemptGlobs: [...fallback.exemptGlobs] } : {}),
+			};
+		}
+		const defaultReview = isAcceptanceReviewMode(rawAcc.defaultReview) ? rawAcc.defaultReview : fallback.defaultReview;
+		const exemptDocsOnly = typeof rawAcc.exemptDocsOnly === "boolean" ? rawAcc.exemptDocsOnly : fallback.exemptDocsOnly;
+		const exemptMaxLines =
+			typeof rawAcc.exemptMaxLines === "number" && Number.isFinite(rawAcc.exemptMaxLines) && rawAcc.exemptMaxLines >= 0
+				? Math.floor(rawAcc.exemptMaxLines)
+				: fallback.exemptMaxLines;
+		const exemptMaxFiles =
+			typeof rawAcc.exemptMaxFiles === "number" && Number.isFinite(rawAcc.exemptMaxFiles) && rawAcc.exemptMaxFiles >= 0
+				? Math.floor(rawAcc.exemptMaxFiles)
+				: fallback.exemptMaxFiles;
+		let exemptGlobs = fallback.exemptGlobs ? [...fallback.exemptGlobs] : undefined;
+		if (rawAcc.exemptGlobs === null) {
+			exemptGlobs = undefined;
+		} else if (Array.isArray(rawAcc.exemptGlobs)) {
+			const cleaned = [
+				...new Set(
+					rawAcc.exemptGlobs
+						.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+						.map((item) => item.trim()),
+				),
+			].slice(0, MAX_ACCEPTANCE_EXEMPT_GLOBS);
+			exemptGlobs = cleaned.length > 0 ? cleaned : undefined;
+		}
+		return {
+			defaultReview,
+			exemptDocsOnly,
+			exemptMaxLines,
+			exemptMaxFiles,
+			...(exemptGlobs?.length ? { exemptGlobs } : {}),
+		};
+	};
+
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
 	const managerModels = pickManagerModels();
@@ -281,6 +341,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	const managerSkills = pickManagerSkills();
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
+	const acceptance = pickAcceptance();
 
 	return {
 		language: raw.language === "zh" || raw.language === "en" ? raw.language : base.language,
@@ -303,6 +364,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
 		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
 		memberCompaction,
+		acceptance,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 		...(managerModels ? { managerModels } : {}),
@@ -426,6 +488,13 @@ export interface ConfigPatch {
 		triggerRatio?: number;
 		maxTokens?: number | null;
 	};
+	acceptance?: {
+		defaultReview?: AcceptanceReviewMode;
+		exemptDocsOnly?: boolean;
+		exemptMaxLines?: number;
+		exemptMaxFiles?: number;
+		exemptGlobs?: string[] | null;
+	};
 	view?: {
 		motion?: "on" | "off";
 		ascii?: boolean;
@@ -530,6 +599,34 @@ function applyConfigPatch(
 			prevMc.maxTokens = Math.floor(patch.memberCompaction.maxTokens);
 		}
 		next.memberCompaction = prevMc;
+	}
+
+	if (patch.acceptance) {
+		const prevAcc = isRecord(existing.acceptance) ? { ...existing.acceptance } : {};
+		if (isAcceptanceReviewMode(patch.acceptance.defaultReview)) prevAcc.defaultReview = patch.acceptance.defaultReview;
+		if (typeof patch.acceptance.exemptDocsOnly === "boolean") prevAcc.exemptDocsOnly = patch.acceptance.exemptDocsOnly;
+		if (typeof patch.acceptance.exemptMaxLines === "number" && Number.isFinite(patch.acceptance.exemptMaxLines) && patch.acceptance.exemptMaxLines >= 0) {
+			prevAcc.exemptMaxLines = Math.floor(patch.acceptance.exemptMaxLines);
+		}
+		if (typeof patch.acceptance.exemptMaxFiles === "number" && Number.isFinite(patch.acceptance.exemptMaxFiles) && patch.acceptance.exemptMaxFiles >= 0) {
+			prevAcc.exemptMaxFiles = Math.floor(patch.acceptance.exemptMaxFiles);
+		}
+		if (patch.acceptance.exemptGlobs === null) {
+			if (clearWithNull) prevAcc.exemptGlobs = null;
+			else delete prevAcc.exemptGlobs;
+		} else if (Array.isArray(patch.acceptance.exemptGlobs)) {
+			const cleaned = [
+				...new Set(
+					patch.acceptance.exemptGlobs
+						.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+						.map((item) => item.trim()),
+				),
+			].slice(0, MAX_ACCEPTANCE_EXEMPT_GLOBS);
+			if (cleaned.length > 0) prevAcc.exemptGlobs = cleaned;
+			else if (clearWithNull) prevAcc.exemptGlobs = null;
+			else delete prevAcc.exemptGlobs;
+		}
+		next.acceptance = prevAcc;
 	}
 
 	if (patch.view) {

@@ -15,6 +15,28 @@ const dependencyItemSchema = Type.Object({
 	),
 });
 
+const acceptanceSpecSchema = Type.Object({
+	checks: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			maxItems: 8,
+			description: "Verification shell commands run automatically in the frozen worktree after deliver (max 8; git push forbidden). Stops on first failure and surfaces [ACCEPT BLOCKED].",
+		}),
+	),
+	review: Type.Optional(
+		Type.Union(
+			[Type.Literal("required"), Type.Literal("auto"), Type.Literal("optional"), Type.Literal("none")],
+			{
+				description: 'Post-deliver review gate: "required" (always auto-dispatch reviewer), "auto" (exempt docs-only/small/exemptGlobs per project config, otherwise review), "optional" (checks only, no auto-review), or "none" (explicitly skip review).',
+			},
+		),
+	),
+	reviewer: Type.Optional(
+		Type.String({
+			description: "Optional pinned reviewer name or codename in scope (implies review required; defaults to auto-picking best idle reviewer).",
+		}),
+	),
+});
+
 const taskItemSchema = Type.Object({
 	key: Type.Optional(
 		Type.String({
@@ -46,6 +68,11 @@ const taskItemSchema = Type.Object({
 	dependsOn: Type.Optional(
 		Type.Array(dependencyItemSchema, {
 			description: 'Optional: upstream execution dependencies — task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh branch HEAD. Cannot be combined with reviewOf.',
+		}),
+	),
+	acceptance: Type.Optional(
+		Type.Object(acceptanceSpecSchema.properties, {
+			description: "Optional: post-delivery automated acceptance pipeline — after deliver, runs checks in the frozen worktree, evaluates review exemption or auto-dispatches a reviewer, and delivers one decision-ready [ACCEPT] card with Diff, checks, Review, and Drift. Cannot be combined with reviewOf.",
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
@@ -105,6 +132,11 @@ const parameters = Type.Object({
 			description: 'Optional: upstream execution dependencies — task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh branch HEAD. Cannot be combined with reviewOf.',
 		}),
 	),
+	acceptance: Type.Optional(
+		Type.Object(acceptanceSpecSchema.properties, {
+			description: "Optional: post-delivery automated acceptance pipeline — after deliver, runs checks in the frozen worktree, evaluates review exemption or auto-dispatches a reviewer, and delivers one decision-ready [ACCEPT] card with Diff, checks, Review, and Drift. Cannot be combined with reviewOf.",
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "Optional: read-only reference pointers (entry files, file:line or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
 		Type.Array(Type.String(), {
@@ -155,6 +187,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.parentTaskId !== undefined ||
 				params.reviewOf !== undefined ||
 				params.dependsOn !== undefined ||
+				params.acceptance !== undefined ||
 				params.files !== undefined ||
 				params.writeScope !== undefined ||
 				params.context !== undefined ||
@@ -179,6 +212,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 					...(item.reviewOf?.trim() ? { reviewOf: item.reviewOf.trim() } : {}),
 					...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
+					...(item.acceptance ? { acceptance: item.acceptance } : {}),
 					...(item.files ? { files: item.files } : {}),
 					...(item.writeScope ? { writeScope: item.writeScope } : {}),
 					...(item.context ? { context: item.context } : {}),
@@ -225,6 +259,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
 					...(params.reviewOf?.trim() ? { reviewOf: params.reviewOf.trim() } : {}),
 					...(params.dependsOn?.length ? { dependsOn: params.dependsOn } : {}),
+					...(params.acceptance ? { acceptance: params.acceptance } : {}),
 					...(params.files ? { files: params.files } : {}),
 					...(params.writeScope ? { writeScope: params.writeScope } : {}),
 					...(params.context ? { context: params.context } : {}),

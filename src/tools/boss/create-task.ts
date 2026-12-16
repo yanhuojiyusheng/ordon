@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import type { TaskAcceptanceSpec } from "../../workflow/acceptance.js";
 import {
 	formatDependencySummary,
 	planBatchDependencyOrder,
@@ -22,6 +23,28 @@ const dependencyItemSchema = Type.Object({
 		{
 			description: 'Gate condition: "delivered" (upstream submitted deliverable), "accepted" (upstream settled done), or "merged" (upstream worktree merged into target branch; non-worktree tasks satisfy on done)',
 		},
+	),
+});
+
+const acceptanceSpecSchema = Type.Object({
+	checks: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			maxItems: 8,
+			description: "Verification shell commands run automatically in the frozen worktree after deliver (max 8; git push forbidden). Stops on first failure and surfaces [ACCEPT BLOCKED].",
+		}),
+	),
+	review: Type.Optional(
+		Type.Union(
+			[Type.Literal("required"), Type.Literal("auto"), Type.Literal("optional"), Type.Literal("none")],
+			{
+				description: 'Post-deliver review gate: "required" (always auto-dispatch reviewer), "auto" (exempt docs-only/small/exemptGlobs per project config, otherwise review), "optional" (checks only, no auto-review), or "none" (explicitly skip review).',
+			},
+		),
+	),
+	reviewer: Type.Optional(
+		Type.String({
+			description: "Optional pinned reviewer name or codename in scope (implies review required; defaults to auto-picking best idle reviewer).",
+		}),
 	),
 });
 
@@ -58,6 +81,11 @@ const taskItemSchema = Type.Object({
 	dependsOn: Type.Optional(
 		Type.Array(dependencyItemSchema, {
 			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
+		}),
+	),
+	acceptance: Type.Optional(
+		Type.Object(acceptanceSpecSchema.properties, {
+			description: '[optional] Post-delivery automated acceptance pipeline: after deliver, runs checks in the frozen worktree, evaluates review exemption or auto-dispatches a reviewer, and delivers one decision-ready [ACCEPT] card with Diff, checks, Review, and Drift. Cannot be combined with reviewOf or target="boss".',
 		}),
 	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
@@ -124,6 +152,11 @@ const parameters = Type.Object({
 			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
 		}),
 	),
+	acceptance: Type.Optional(
+		Type.Object(acceptanceSpecSchema.properties, {
+			description: '[optional] Post-delivery automated acceptance pipeline: after deliver, runs checks in the frozen worktree, evaluates review exemption or auto-dispatches a reviewer, and delivers one decision-ready [ACCEPT] card with Diff, checks, Review, and Drift. Cannot be combined with reviewOf or target="boss".',
+		}),
+	),
 	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
 	writeScope: Type.Optional(
 		Type.Array(Type.String(), {
@@ -170,6 +203,7 @@ interface BossTaskItemInput {
 	parentTaskId?: string;
 	reviewOf?: string;
 	dependsOn?: TaskDependency[];
+	acceptance?: TaskAcceptanceSpec;
 	files?: string[];
 	writeScope?: string[];
 	context?: string;
@@ -277,6 +311,7 @@ async function dispatchOneBossTask(
 			parentTaskId: item.parentTaskId,
 			...(rawReviewOf ? { reviewOf: rawReviewOf } : {}),
 			...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
+			...(item.acceptance ? { acceptance: item.acceptance } : {}),
 			files: item.files,
 			writeScope: item.writeScope,
 			context: item.context,
@@ -348,6 +383,7 @@ export function createCreateTaskTool(
 				params.parentTaskId !== undefined ||
 				params.reviewOf !== undefined ||
 				params.dependsOn !== undefined ||
+				params.acceptance !== undefined ||
 				params.files !== undefined ||
 				params.writeScope !== undefined ||
 				params.context !== undefined ||
@@ -477,6 +513,7 @@ export function createCreateTaskTool(
 					parentTaskId: params.parentTaskId,
 					reviewOf: params.reviewOf,
 					dependsOn: params.dependsOn,
+					acceptance: params.acceptance,
 					files: params.files,
 					writeScope: params.writeScope,
 					context: params.context,

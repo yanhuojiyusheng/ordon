@@ -10,6 +10,13 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import {
+	compactAcceptanceEvidence,
+	normalizeAcceptanceStateLenient,
+	normalizeTaskAcceptanceLenient,
+	type TaskAcceptanceSpec,
+	type TaskAcceptanceState,
+} from "../workflow/acceptance.ts";
 import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
 import {
 	aggregateDepartmentModules,
@@ -44,6 +51,8 @@ export interface DiskTaskRecord {
 	dependsOn?: TaskDependency[];
 	waitingDependency?: boolean;
 	dependencyBlock?: TaskDependencyBlock;
+	acceptance?: TaskAcceptanceSpec;
+	acceptanceState?: TaskAcceptanceState;
 	reviewVerdict?: {
 		status?: string;
 		reviewer?: string;
@@ -678,6 +687,17 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 					: typeof rec.reworkCount === "number" && rec.reworkCount >= 1
 						? `r${Math.floor(rec.reworkCount)}`
 						: undefined;
+			const parsedAcc = normalizeAcceptanceStateLenient(rec.acceptanceState);
+			const liveAcc =
+				parsedAcc && (rec.deliverableVersion === undefined || parsedAcc.forVersion === rec.deliverableVersion)
+					? parsedAcc
+					: undefined;
+			if (liveAcc?.stage === "verifying" || liveAcc?.stage === "waiting_reviewer") {
+				const stageNote = liveAcc.stage === "verifying" ? "verifying checks" : "waiting reviewer";
+				const cols = [taskId, target, ...(label ? [label] : []), ...(versionTag ? [versionTag] : []), stageNote];
+				reviewing.push({ line: `  ${cols.join("  ")}`, createdAt });
+				continue;
+			}
 			const activeReviews = activeReviewsBySubject.get(taskId);
 			if (activeReviews && activeReviews.length > 0) {
 				const reviewerTag = activeReviews
@@ -726,6 +746,18 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 				blocked.push({ line: `  ${cols.join("  ")}`, priority: 2, createdAt });
 				continue;
 			}
+			if (liveAcc?.stage === "blocked") {
+				const reason = cleanDiskReadyLine(liveAcc.blockReason, 60) ?? "acceptance blocked";
+				const cols = [
+					taskId,
+					target,
+					...(label ? [label] : []),
+					...(versionTag ? [versionTag] : []),
+					`acceptance blocked: ${reason}`,
+				];
+				blocked.push({ line: `  ${cols.join("  ")}`, priority: 1, createdAt });
+				continue;
+			}
 
 			let modeTag: string;
 			if (
@@ -751,9 +783,15 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 					? `Review passed (${liveVerdict.reviewer!.trim()})`
 					: liveVerdict?.status === "reviewed"
 						? `Reviewed (${liveVerdict.reviewer!.trim()})`
-						: undefined;
+						: liveAcc?.stage === "ready" && liveAcc.reviewDecision === "exempt"
+							? `Review exempt (${liveAcc.exemptReason ?? "policy"})`
+							: liveAcc?.stage === "ready" && liveAcc.reviewDecision === "skipped"
+								? "No review required"
+								: undefined;
 			const evidence =
-				cleanDiskReadyLine(rec.deliverableVerifySummary, 52) ?? compactDiskReadySnippet(rec.lastReportText, 52);
+				cleanDiskReadyLine(compactAcceptanceEvidence(liveAcc), 52) ??
+				cleanDiskReadyLine(rec.deliverableVerifySummary, 52) ??
+				compactDiskReadySnippet(rec.lastReportText, 52);
 			const cols = [
 				taskId,
 				target,
@@ -1075,6 +1113,30 @@ export function readMemberTasksFromDisk(
 								found.reviewVerdict.forVersion === found.deliverableVersion)
 						? `\nReview verdict: ${found.reviewVerdict.status} by ${found.reviewVerdict.reviewerLabel ?? found.reviewVerdict.reviewer}(${found.reviewVerdict.reviewer})${found.reviewVerdict.forVersion ? ` on v${found.reviewVerdict.forVersion}` : ""}${found.reviewVerdict.summary ? ` — ${found.reviewVerdict.summary}` : ""}${found.reviewVerdict.reportPath ? ` (${found.reviewVerdict.reportPath})` : ""}`
 						: "";
+			const parsedFoundAccState = normalizeAcceptanceStateLenient(found.acceptanceState);
+			const parsedFoundAccSpec = normalizeTaskAcceptanceLenient(found.acceptance);
+			const acceptanceLine =
+				parsedFoundAccState &&
+				(found.deliverableVersion === undefined || parsedFoundAccState.forVersion === found.deliverableVersion)
+					? (() => {
+							const ev = compactAcceptanceEvidence(parsedFoundAccState);
+							const detailParts = [
+								parsedFoundAccState.stage,
+								...(ev ? [ev] : []),
+								...(parsedFoundAccState.reviewer ? [`reviewer=${parsedFoundAccState.reviewer}`] : []),
+								...(parsedFoundAccState.blockReason ? [`blocked: ${parsedFoundAccState.blockReason}`] : []),
+							];
+							return `\nAcceptance: ${detailParts.join(" · ")}`;
+						})()
+					: parsedFoundAccSpec
+						? `\nAcceptance policy: ${[
+								parsedFoundAccSpec.checks?.length ? `${parsedFoundAccSpec.checks.length} check(s)` : undefined,
+								parsedFoundAccSpec.review ? `review=${parsedFoundAccSpec.review}` : undefined,
+								parsedFoundAccSpec.reviewer ? `reviewer=${parsedFoundAccSpec.reviewer}` : undefined,
+							]
+								.filter(Boolean)
+								.join(", ")}`
+						: "";
 			let parentLine = "";
 			if (found.target === memberName && typeof found.parentTaskId === "string" && found.parentTaskId.trim()) {
 				const pid = found.parentTaskId.trim();
@@ -1105,7 +1167,7 @@ export function readMemberTasksFromDisk(
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
 			);
 		}
 
