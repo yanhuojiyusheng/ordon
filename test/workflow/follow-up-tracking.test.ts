@@ -16,6 +16,11 @@ import {
 	normalizeFindingRef,
 } from "../../src/workflow/brief.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import {
+	appendTaskHistory,
+	readTaskHistoryAll,
+	type TaskHistoryRecord,
+} from "../../src/workflow/task-history.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -460,5 +465,152 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		});
 		expect(mgrDenied.ok).toBe(false);
 		expect(mgrDenied.text).toMatch(/outside your management scope/i);
+	});
+
+	it("keeps history assignerDepartment separate from target department for followUpOf and dismissed findings", async () => {
+		const { rt } = setupRuntime("history-ownership");
+		hireMembers(rt.team, rt.paths, [
+			{ name: "lead", codename: "Lead", role: "manager", department: "" },
+			{ name: "sublead", codename: "SubLead", role: "worker", department: "" },
+			{ name: "subw", codename: "SubW", role: "worker", department: "" },
+			{ name: "subw2", codename: "SubW2", role: "worker", department: "" },
+		]);
+		createDepartment(rt.team, rt.paths, { name: "eng", manager: "lead" });
+		createDepartment(rt.team, rt.paths, { name: "sub", manager: "sublead", parent: "eng" });
+		rt.team.members.subw!.department = "sub";
+		rt.team.members.subw2!.department = "sub";
+		// Vacant sub-department: lead is its acting superior, so target department "sub" would authorize lead.
+		rt.team.departments.find((d) => d.name === "sub")!.manager = "";
+		saveTeam(rt.paths, rt.team);
+
+		const base: TaskHistoryRecord = {
+			version: 1,
+			taskId: "t-hist-base",
+			assigner: "boss",
+			assignerLabel: "Boss",
+			target: "subw",
+			targetLabel: "SubW",
+			department: "sub",
+			text: "History task",
+			outcome: "done",
+			createdAt: 1000,
+			finishedAt: 2000,
+			durationMs: 1000,
+			closedBy: "boss",
+			closedByLabel: "Boss",
+		};
+		appendTaskHistory(rt.paths, {
+			...base,
+			taskId: "t-hist-legacy-boss",
+			assigner: "boss",
+			assignerLabel: "Boss",
+			department: "sub",
+		});
+		appendTaskHistory(rt.paths, {
+			...base,
+			taskId: "t-hist-saved-eng",
+			assigner: "departed",
+			assignerLabel: "Departed",
+			assignerDepartment: "eng",
+			department: "sub",
+		});
+		appendTaskHistory(rt.paths, {
+			...base,
+			taskId: "t-hist-other-assigner-dept",
+			assigner: "boss",
+			assignerLabel: "Boss",
+			assignerDepartment: "quality",
+			department: "sub",
+		});
+		appendTaskHistory(rt.paths, {
+			...base,
+			taskId: "t-hist-legacy-lead",
+			assigner: "lead",
+			assignerLabel: "Lead",
+			department: "sub",
+		});
+		appendTaskHistory(rt.paths, {
+			...base,
+			taskId: "t-hist-saved-vacant",
+			assigner: "boss",
+			assignerLabel: "Boss",
+			assignerDepartment: "sub",
+			department: "eng",
+		});
+
+		const rows = new Map(readTaskHistoryAll(rt.paths).map((h) => [h.taskId, h]));
+		expect(rows.get("t-hist-saved-eng")?.department).toBe("sub");
+		expect(rows.get("t-hist-saved-eng")?.assignerDepartment).toBe("eng");
+		expect(rows.get("t-hist-legacy-boss")?.department).toBe("sub");
+		expect(rows.get("t-hist-legacy-boss")?.assignerDepartment).toBeUndefined();
+
+		rt.pool.runTask = async () => ({ status: "done", text: "done" });
+		const delegateFollowUp = (requestId: string, followUpOf: string) =>
+			rt.handleMemberRpc("lead", {
+				kind: "delegate",
+				requestId,
+				generation: 1,
+				target: "subw",
+				task: "Historical follow-up",
+				goal: "Historical follow-up",
+				followUpOf,
+			});
+
+		// Legacy history without assignerDepartment must not authorize via the target department.
+		const legacyDenied = await delegateFollowUp("hist-fu-legacy", "t-hist-legacy-boss");
+		expect(legacyDenied.ok).toBe(false);
+		expect(legacyDenied.text).toMatch(/outside your management scope/i);
+		// Explicit assignerDepartment outside lead scope is still denied even though target department is "sub".
+		const otherDenied = await delegateFollowUp("hist-fu-other", "t-hist-other-assigner-dept");
+		expect(otherDenied.ok).toBe(false);
+		expect(otherDenied.text).toMatch(/outside your management scope/i);
+
+		// Saved assignerDepartment drives same-department scope, while legacy assigner match keeps compatibility.
+		const savedAllowed = await delegateFollowUp("hist-fu-saved", "t-hist-saved-eng");
+		expect(savedAllowed.ok, savedAllowed.text).toBe(true);
+		await rt.settlePending(5_000);
+		const legacyLeadAllowed = await delegateFollowUp("hist-fu-legacy-lead", "t-hist-legacy-lead");
+		expect(legacyLeadAllowed.ok, legacyLeadAllowed.text).toBe(true);
+		await rt.settlePending(5_000);
+
+		const delegateDependency = (requestId: string, taskId: string) =>
+			rt.handleMemberRpc("lead", {
+				kind: "delegate",
+				requestId,
+				generation: 1,
+				target: "subw2",
+				task: "Historical dependency",
+				goal: "Historical dependency",
+				dependsOn: [{ taskId, condition: "accepted" }],
+			});
+		const depLegacyDenied = await delegateDependency("hist-dep-legacy", "t-hist-legacy-boss");
+		expect(depLegacyDenied.ok).toBe(false);
+		expect(depLegacyDenied.text).toMatch(/outside your management scope/i);
+		const depOtherDenied = await delegateDependency("hist-dep-other", "t-hist-other-assigner-dept");
+		expect(depOtherDenied.ok).toBe(false);
+		expect(depOtherDenied.text).toMatch(/outside your management scope/i);
+		const depSavedAllowed = await delegateDependency("hist-dep-saved", "t-hist-saved-eng");
+		expect(depSavedAllowed.ok, depSavedAllowed.text).toBe(true);
+		await rt.settlePending(5_000);
+
+		const dismiss = (taskId: string) =>
+			rt.finishTask("lead", taskId, {
+				dismissedFindings: [{ ref: "#1", reason: "Noted in history" }],
+			});
+
+		// Legacy target department "sub" must not grant lead acting-superior authority for boss's task.
+		const legacyDismiss = await dismiss("t-hist-legacy-boss");
+		expect(legacyDismiss.ok).toBe(false);
+		// Legacy assigner match still works for the original manager.
+		const leadDismiss = await dismiss("t-hist-legacy-lead");
+		expect(leadDismiss.ok, leadDismiss.message).toBe(true);
+		// Saved assignerDepartment "sub" (vacant, led by acting superior lead) grants authorization;
+		// target department "eng" is not conflated with it.
+		const savedDismiss = await dismiss("t-hist-saved-vacant");
+		expect(savedDismiss.ok, savedDismiss.message).toBe(true);
+		const updated = new Map(readTaskHistoryAll(rt.paths).map((h) => [h.taskId, h]));
+		expect(updated.get("t-hist-saved-vacant")?.department).toBe("eng");
+		expect(updated.get("t-hist-saved-vacant")?.assignerDepartment).toBe("sub");
+		expect(updated.get("t-hist-saved-vacant")?.dismissedFindings?.length).toBe(1);
 	});
 });

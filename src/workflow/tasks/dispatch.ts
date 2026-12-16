@@ -67,7 +67,7 @@ export interface DispatchInsertOptions {
 export interface DispatchHooks {
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks: MutateAssignedTasksFn;
-	buildDependencyHistoryMap(): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }>;
+	buildDependencyHistoryMap(): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>;
 	queueTask(
 		taskId: string,
 		pending: QueuedTask,
@@ -768,7 +768,7 @@ export async function insertTaskForHost(
 			if (normalizedDeps && normalizedDeps.length > 0) {
 				const histMap =
 					historyLookup ??
-					new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }>();
+					new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>();
 				for (const dep of normalizedDeps) {
 					if (dep.taskId === taskId) {
 						throw new Error(`Refused: task ${taskId} cannot depend on itself.`);
@@ -780,7 +780,7 @@ export async function insertTaskForHost(
 					}
 					if (opts.assigner && opts.assigner !== "boss") {
 						const upAssigner = openUp ? openUp.assigner : histUp!.assigner;
-						const upDept = openUp ? (openUp.assignerDepartment ?? "") : (histUp!.department ?? "");
+						const upDept = openUp ? (openUp.assignerDepartment ?? "") : (histUp!.assignerDepartment ?? "");
 						const mgrDept = (assignerMember?.department ?? "").trim();
 						const inScope =
 							upAssigner === opts.assigner ||

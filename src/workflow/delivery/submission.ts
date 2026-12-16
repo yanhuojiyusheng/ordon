@@ -758,6 +758,7 @@ export function deliverReportForHost(
 							targetLabel: from,
 							targetGeneration: senderGen,
 							department: sender.department ?? closedAutoSnapshot.assignerDepartment ?? "",
+							...(closedAutoSnapshot.assignerDepartment ? { assignerDepartment: closedAutoSnapshot.assignerDepartment } : {}),
 							...(closedAutoSnapshot.title ? { title: closedAutoSnapshot.title } : {}),
 							...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
 							...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),

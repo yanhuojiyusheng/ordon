@@ -336,6 +336,7 @@ export function flushStoppedTaskHistoryForHost(
 				target: rec.target,
 				targetLabel: host.codenameOf(rec.target),
 				department: host.team.members[rec.target]?.department ?? rec.assignerDepartment ?? "",
+				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
 				...(rec.title ? { title: rec.title } : {}),
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
 				...(rec.rootTaskId ? { rootTaskId: rec.rootTaskId } : {}),

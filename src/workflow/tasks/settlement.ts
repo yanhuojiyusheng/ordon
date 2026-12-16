@@ -359,7 +359,7 @@ async function finishTaskLocked(
 					from: actor,
 					action: "finish_task",
 					assigner: histRow.assigner,
-					assignerDepartment: histRow.department,
+					assignerDepartment: histRow.assignerDepartment?.trim() ?? "",
 				});
 				if (!histVerdict.ok) return { ok: false, message: histVerdict.reason ?? "finish_task refused" };
 				const actorGenVerdict = verifyActorGeneration(host.team, actor, options.actorGeneration);
@@ -1181,6 +1181,7 @@ async function finishTaskLocked(
 				targetLabel: codename,
 				...(target !== "boss" ? { targetGeneration } : {}),
 				department: host.team.members[target]?.department ?? finalRec.assignerDepartment ?? "",
+				...(finalRec.assignerDepartment ? { assignerDepartment: finalRec.assignerDepartment } : {}),
 				...(finalRec.title ? { title: finalRec.title } : {}),
 				...(finalRec.parentTaskId ? { parentTaskId: finalRec.parentTaskId } : {}),
 				...(finalRec.rootTaskId ? { rootTaskId: finalRec.rootTaskId } : {}),

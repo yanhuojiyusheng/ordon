@@ -41,8 +41,8 @@ export interface DependencyReconcileHooks {
 /** Build an in-memory map of archived task outcomes/worktree timestamps for dependency evaluation. */
 export function buildDependencyHistoryMap(
 	host: RuntimeHost,
-): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }> {
-	const map = new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }>();
+): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }> {
+	const map = new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>();
 	try {
 		for (const h of readTaskHistoryAll(host.paths)) {
 			map.set(h.taskId, {
@@ -50,6 +50,7 @@ export function buildDependencyHistoryMap(
 				outcome: h.outcome,
 				assigner: h.assigner,
 				department: h.department,
+				...(h.assignerDepartment ? { assignerDepartment: h.assignerDepartment } : {}),
 				...(h.worktreeBranch ? { worktreeBranch: h.worktreeBranch } : {}),
 				...(h.mergedAt !== undefined ? { mergedAt: h.mergedAt } : {}),
 				...(h.droppedUnmergedAt !== undefined ? { droppedUnmergedAt: h.droppedUnmergedAt } : {}),

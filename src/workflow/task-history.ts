@@ -40,6 +40,8 @@ export interface TaskHistoryRecord {
 	targetLabel: string;
 	targetGeneration?: number;
 	department: string;
+	/** Department of the assigner at dispatch time; absent on legacy records (never infer from `department`, which is the target's department). */
+	assignerDepartment?: string;
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
@@ -80,6 +82,8 @@ export interface InFlightTaskRecord {
 	target: string;
 	targetLabel: string;
 	department: string;
+	/** Department of the assigner at dispatch time; separate from the target's `department` used for ownership display. */
+	assignerDepartment?: string;
 	state: TaskLifecycleState;
 	title?: string;
 	parentTaskId?: string;
@@ -221,6 +225,9 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 				? { targetGeneration: Math.floor(raw.targetGeneration) }
 				: {}),
 			department: typeof raw.department === "string" ? raw.department : "",
+			...(typeof raw.assignerDepartment === "string" && raw.assignerDepartment.trim()
+				? { assignerDepartment: raw.assignerDepartment.trim() }
+				: {}),
 			...(normalizeTaskTitle(raw.title) ? { title: normalizeTaskTitle(raw.title) } : {}),
 			...(typeof raw.parentTaskId === "string" && raw.parentTaskId.trim() ? { parentTaskId: raw.parentTaskId.trim() } : {}),
 			...(typeof raw.rootTaskId === "string" && raw.rootTaskId.trim() ? { rootTaskId: raw.rootTaskId.trim() } : {}),
@@ -390,6 +397,9 @@ export function appendTaskHistory(
 			? { targetGeneration: Math.floor(record.targetGeneration) }
 			: {}),
 		department: record.department,
+		...(typeof record.assignerDepartment === "string" && record.assignerDepartment.trim()
+			? { assignerDepartment: record.assignerDepartment.trim() }
+			: {}),
 		...(normTitle ? { title: normTitle } : {}),
 		...(parentTaskId ? { parentTaskId } : {}),
 		...(rootTaskId ? { rootTaskId } : {}),

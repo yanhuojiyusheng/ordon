@@ -3501,7 +3501,7 @@ export class StewardRuntime {
 			}
 			const srcTarget = openSource ? openSource.target : histSource!.target;
 			const srcAssigner = openSource ? openSource.assigner : histSource!.assigner;
-			const srcDept = (openSource ? openSource.assignerDepartment : histSource!.department)?.trim() ?? "";
+			const srcDept = (openSource ? openSource.assignerDepartment : histSource!.assignerDepartment)?.trim() ?? "";
 			if (srcTarget === "boss") {
 				throw new Error(`Refused: cannot attach followUpOf to boss root task "${followUpOfId}".`);
 			}
@@ -5406,6 +5406,7 @@ export class StewardRuntime {
 				target: rec.target,
 				targetLabel,
 				department: this.team.members[rec.target]?.department ?? rec.assignerDepartment ?? "",
+				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
 				state: rec.state,
 				...(rec.title ? { title: rec.title } : {}),
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
@@ -5435,6 +5436,7 @@ export class StewardRuntime {
 				target: job.target,
 				targetLabel,
 				department: this.team.members[job.target]?.department ?? job.assignerDepartment ?? "",
+				...(job.assignerDepartment ? { assignerDepartment: job.assignerDepartment } : {}),
 				state: startedAt !== undefined ? "active" : "queued",
 				text: job.text,
 				createdAt: job.acceptedAt,
