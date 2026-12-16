@@ -72,22 +72,48 @@ function renderChrome(
 		canvas.drawText(bx, 0, badge, badgeStyle, Math.max(0, w - bx - 1), true, palette.ascii);
 	}
 
-	// Row 1: tab switch bar — one entry per COST_TABS, and the `1-N` hint range below is derived from its length
+	// Row 1: tab switch bar — one entry per COST_TABS, and the `1-N` hint range below is derived from its length.
+	// Choose the widest label tier that fits every tab (full → short → digit-only) instead of a fixed width cut,
+	// and when even digit-only overflows, window the bar so the active tab stays visible.
+	const tabFormats: Array<(tab: (typeof COST_TABS)[number]) => string> = [
+		(tab) => ` ${tab.num} ${pickLang(lang, tab.label)} `,
+		(tab) => ` ${tab.num}${pickLang(lang, tab.shortLabel)} `,
+		(tab) => ` ${tab.num} `,
+	];
+	const textsFor = (format: (tab: (typeof COST_TABS)[number]) => string): string[] =>
+		COST_TABS.map((tab) => format(tab));
+	const rowWidthFor = (texts: readonly string[]): number =>
+		1 + texts.reduce((sum, text) => sum + visibleWidth(text), 0) + texts.length;
+	let tabTexts = textsFor(tabFormats[tabFormats.length - 1]!);
+	for (const format of tabFormats) {
+		const candidate = textsFor(format);
+		if (rowWidthFor(candidate) <= w) {
+			tabTexts = candidate;
+			break;
+		}
+	}
+	const tabsFit = rowWidthFor(tabTexts) <= w;
+	const activeIdx = Math.max(0, COST_TABS.findIndex((tab) => tab.key === state.tab));
+	let startIdx = 0;
+	if (!tabsFit) {
+		startIdx = activeIdx;
+		let used = 1 + visibleWidth(tabTexts[activeIdx]!) + 1;
+		while (startIdx > 0 && used + visibleWidth(tabTexts[startIdx - 1]!) + 1 <= w) {
+			startIdx -= 1;
+			used += visibleWidth(tabTexts[startIdx]!) + 1;
+		}
+	}
 	let tx = 1;
-	const compact = w < 66;
-	for (const tab of COST_TABS) {
+	for (let i = startIdx; i < COST_TABS.length; i++) {
+		const tab = COST_TABS[i]!;
+		const text = tabTexts[i]!;
 		const active = tab.key === state.tab;
-		const text = compact
-			? ` ${tab.num}${pickLang(lang, tab.shortLabel)} `
-			: ` ${tab.num} ${pickLang(lang, tab.label)} `;
-		const style = active
-			? palette.style("accent", { bold: true, inverse: true })
-			: palette.style("muted");
+		const style = active ? palette.style("accent", { bold: true, inverse: true }) : palette.style("muted");
 		const written = canvas.drawText(tx, 1, text, style, Math.max(0, w - tx - 1), true, palette.ascii);
 		tx += written + 1;
 		if (tx >= w - 2) break;
 	}
-	if (!compact && w - tx >= 16) {
+	if (tabsFit && w - tx >= 16) {
 		const dash = palette.ascii ? "-" : "–";
 		const rightMark = act.hasTimeline
 			? `${formatClock(act.windowStart, false)}${dash}${formatClock(act.windowEnd, false)}`
