@@ -149,6 +149,52 @@ function appendReworkPrompt(existing: string | undefined, message: string): stri
 	return existing.includes(message) ? existing : `${existing}\n\n${message}`;
 }
 
+/**
+ * Apply a rework round's `contextMode` to the in-memory pending round and the ledger row (including its `run` snapshot).
+ * An omitted mode clears any mode left from an earlier round, so a new round never resurrects an old reset.
+ * Returns whether anything actually changed, so callers can persist only when needed.
+ */
+function applyReworkContextMode(
+	pending: { contextMode?: ContextMode } | undefined,
+	rec: AssignedTaskRecord | undefined,
+	mode: ContextMode | undefined,
+): boolean {
+	let changed = false;
+	if (pending) {
+		if (mode) {
+			if (pending.contextMode !== mode) {
+				pending.contextMode = mode;
+				changed = true;
+			}
+		} else if (pending.contextMode !== undefined) {
+			delete pending.contextMode;
+			changed = true;
+		}
+	}
+	if (rec) {
+		if (mode) {
+			if (rec.contextMode !== mode) {
+				rec.contextMode = mode;
+				changed = true;
+			}
+			if (rec.run && rec.run.contextMode !== mode) {
+				rec.run.contextMode = mode;
+				changed = true;
+			}
+		} else {
+			if (rec.contextMode !== undefined) {
+				delete rec.contextMode;
+				changed = true;
+			}
+			if (rec.run?.contextMode !== undefined) {
+				delete rec.run.contextMode;
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
 type ReworkOutcome = {
 	id: string;
 	kind: ReworkKind;
@@ -536,6 +582,7 @@ function persistAcceptedReworkText(
 	from: string,
 	actorGeneration?: number,
 	previousPlan?: PlanRoundSnapshot,
+	contextMode?: ContextMode,
 ): { persist: AcceptedReworkPersist; planClear: PreviousPlanClear } {
 	let planClear: PreviousPlanClear = { status: "absent" };
 	const mutation = hooks.mutateAssignedTasks<AcceptedReworkPersist>(
@@ -558,6 +605,7 @@ function persistAcceptedReworkText(
 				} else if (previous === text && rec.plan) {
 					planClear = { status: "kept-newer-round" };
 				}
+				if (applyReworkContextMode(undefined, rec, contextMode)) markDirty();
 				return { status: "unchanged" };
 			}
 			if (rec.lastReworkText !== previous) return { status: "conflict", registered: rec.lastReworkText ?? "" };
@@ -575,6 +623,7 @@ function persistAcceptedReworkText(
 				markReworkPlanRegistration(rec, false);
 			}
 			rec.lastReworkText = text;
+			applyReworkContextMode(undefined, rec, contextMode);
 			delete rec.lastBlockerText;
 			delete rec.lastBlockerAt;
 			markDirty();
@@ -951,10 +1000,14 @@ export async function reworkTaskForHost(
 				dirReady,
 			});
 			if (inStartupWindow(pending) && rec.state === "active") {
+				if (wantsContextReset) {
+					return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
+				}
 				plan.pending = pending as PendingWithDir;
 				plan.merge = true;
 				plan.appendOnly = true;
 				plan.prompt = appendReworkPrompt(pending?.reworkPrompt, reworkMessage);
+				applyReworkContextMode(pending, rec, requestedContextMode);
 				if (rec.run) rec.run.reworkPrompt = plan.prompt;
 				registerReworkText(rec, storedReworkText, true);
 				delete rec.lastBlockerText;
@@ -992,6 +1045,7 @@ export async function reworkTaskForHost(
 					rec.state = "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
+					applyReworkContextMode(undefined, rec, requestedContextMode);
 					registerReworkText(rec, storedReworkText, false);
 					rec.reworkCount = nextReworkCount;
 					bumpTaskStateRevision(rec);
@@ -1012,6 +1066,7 @@ export async function reworkTaskForHost(
 					registerReworkText(rec, storedReworkText, false);
 					rec.reworkCount = nextReworkCount;
 					bumpTaskStateRevision(rec);
+					applyReworkContextMode(undefined, rec, requestedContextMode);
 					if (rec.run) rec.run.reworkPrompt = plan.prompt;
 					backfillPriorReportKey(host, rec);
 					markDirty();
@@ -1020,10 +1075,7 @@ export async function reworkTaskForHost(
 				if (pending && rec.run) {
 					plan.pending = pending;
 					plan.merge = true;
-					if (requestedContextMode) {
-						pending.contextMode = requestedContextMode;
-						rec.run.contextMode = requestedContextMode;
-					}
+					applyReworkContextMode(pending, rec, requestedContextMode);
 					rec.state = queuedBehind ? "queued" : "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
@@ -1039,7 +1091,7 @@ export async function reworkTaskForHost(
 				if (pending) {
 					plan.pending = pending;
 					plan.merge = true;
-					if (requestedContextMode) pending.contextMode = requestedContextMode;
+					applyReworkContextMode(pending, rec, requestedContextMode);
 					rec.state = queuedBehind ? "queued" : "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
@@ -1056,6 +1108,7 @@ export async function reworkTaskForHost(
 				rec.reworkCount = nextReworkCount;
 				bumpTaskStateRevision(rec);
 				rec.generation = plan.pending.generation;
+				applyReworkContextMode(undefined, rec, requestedContextMode);
 				if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 				markDirty();
 				return { id: taskId, kind: "R1", plan, delivery: "schedule" };
@@ -1086,6 +1139,7 @@ export async function reworkTaskForHost(
 				rec.reworkCount = (rec.reworkCount ?? 0) + 1;
 				bumpTaskStateRevision(rec);
 				rec.generation = plan.pending.generation;
+				applyReworkContextMode(undefined, rec, requestedContextMode);
 				if (sessionId) rec.run = toRunSnapshot(plan.pending, sessionId);
 				markDirty();
 				return { id: taskId, kind: "R1", plan, delivery: "schedule" };
@@ -1100,6 +1154,7 @@ export async function reworkTaskForHost(
 					plan.pending = live;
 					if (live.started === undefined) plan.merge = true;
 				}
+				if (!live?.started) applyReworkContextMode(plan.pending, undefined, requestedContextMode);
 				registerReworkText(rec, storedReworkText, true);
 				delete rec.lastBlockerText;
 				delete rec.lastBlockerAt;
@@ -1109,6 +1164,7 @@ export async function reworkTaskForHost(
 					rec.run = toRunSnapshot({ ...plan.pending, reworkPrompt: plan.prompt }, sessionId);
 					backfillPriorReportKey(host, rec);
 				}
+				if (!live?.started) applyReworkContextMode(undefined, rec, requestedContextMode);
 				return { id: taskId, kind: "R4", plan, delivery };
 			}
 			if (rec.state === "active" && plan.wt && memberDirInLock === plan.wt.path) {
@@ -1116,6 +1172,7 @@ export async function reworkTaskForHost(
 				if (live && live.started === undefined) {
 					plan.pending = live;
 					plan.merge = true;
+					applyReworkContextMode(live, rec, requestedContextMode);
 					if (rec.run) {
 						rec.run.reworkPrompt = plan.prompt;
 						backfillPriorReportKey(host, rec);
@@ -1127,6 +1184,13 @@ export async function reworkTaskForHost(
 					markDirty();
 				}
 				return { id: taskId, kind: "R5", plan, delivery };
+			}
+			{
+				const live = host.pending.get(taskId) as PendingWithDir | undefined;
+				if (!live || live.started === undefined) {
+					plan.pending = live ?? plan.pending;
+					if (applyReworkContextMode(plan.pending, rec, requestedContextMode)) markDirty();
+				}
 			}
 			return { id: taskId, kind: "R5", plan, delivery };
 		});
@@ -1266,6 +1330,9 @@ export async function reworkTaskForHost(
 		if (persistedKey) outcome.plan.pending.priorReportKey = persistedKey;
 	}
 	if (outcome.plan.merge) outcome.plan.pending.reworkPrompt = outcome.plan.prompt;
+	if (outcome.plan.pending) {
+		applyReworkContextMode(outcome.plan.pending, undefined, requestedContextMode);
+	}
 	if (outcome.delivery === "schedule") {
 		if (!isIsolatedRework(host, outcome)) {
 			host.pending.set(outcome.id, outcome.plan.pending);
@@ -1410,6 +1477,7 @@ export async function reworkTaskForHost(
 			from,
 			actorGeneration,
 			previousPlanRound,
+			requestedContextMode,
 		);
 		persistRan = true;
 		persistNote = describeAcceptedReworkPersist(backfill.persist, outcome.delivery === "defer");
