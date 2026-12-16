@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
-import { alignDepartments } from "./department.js";
+import { alignDepartments, departmentOf } from "./department.js";
 import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** Thrown when the team.json structure is invalid. */
@@ -1144,6 +1144,26 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			`codename "${entry.member.codename}" is held by an on-duty member ${codenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
 			"",
 		);
+	}
+	// Explorer uniqueness must hold on the recall path too: hiring (validateHireMembers) and both move paths (moveInto / moveMemberToDirect)
+	// keep at most 1 explorer per department or boss-direct tier, but a fire → hire a new explorer → recall the old one round slips a
+	// second explorer into the same scope because the recall snapshot predates the new hire. Resolve the final scope first: a department
+	// that no longer exists falls back to boss-direct, exactly as the restore below does.
+	const finalDepartment =
+		entry.member.department && team.departments.some((d) => d.name === entry.member.department)
+			? departmentOf(entry.member)
+			: "";
+	if (entry.member.role === "explorer") {
+		const existingExplorer = Object.values(team.members).find(
+			(other) => other.name !== entry.name && other.role === "explorer" && departmentOf(other) === finalDepartment,
+		);
+		if (existingExplorer) {
+			const scopeLabel = finalDepartment ? `department "${finalDepartment}"` : "boss direct tier";
+			throw new TeamError(
+				`${scopeLabel} already has explorer "${existingExplorer.name}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits), so ${entry.name} cannot be recalled: suspend the current explorer first or wait until it leaves`,
+				"",
+			);
+		}
 	}
 	const member: Member = { ...entry.member };
 	team.members[member.name] = member;

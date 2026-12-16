@@ -124,6 +124,60 @@ it("suspend: recall is refused while an active member holds the same codename, a
 	rmSync(dir, { recursive: true, force: true });
 });
 
+it("suspend: recall is refused while the same scope already holds another explorer, and succeeds once that explorer leaves", async () => {
+	const { StewardRuntime } = runtimeModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-sus-explorer-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	// Two scopes, each with an explorer that is fired and then replaced by a freshly hired explorer of the same scope.
+	hireMembers(team, paths, [
+		{ name: "lead", codename: "Lin", role: "manager", department: "dev" },
+		{ name: "e1", codename: "Echo", role: "explorer", department: "dev" },
+		{ name: "d1", codename: "Mina", role: "explorer", department: "" },
+	]);
+	const e1 = team.members.e1!;
+	const d1 = team.members.d1!;
+	fireMembers(team, paths, ["e1", "d1"]);
+	teamModule.addRecall(team, e1, "fire");
+	teamModule.addRecall(team, d1, "fire");
+	hireMembers(team, paths, [
+		{ name: "e2", codename: "Nova", role: "explorer", department: "dev" },
+		{ name: "d2", codename: "Iris", role: "explorer", department: "" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.abort = async () => {};
+	// The old explorer's snapshot predates the new hire, so recall must re-check explorer uniqueness per scope.
+	const deniedDept = await runtime.recall("e1");
+	expect(!deniedDept.ok, "a department already holding another explorer must refuse the recall").toBeTruthy();
+	expect(
+		/department "dev" already has explorer "e2"/.test(deniedDept.message) && /e1/.test(deniedDept.message),
+		`the receipt should name the scope, the blocking explorer and the recalled member: ${deniedDept.message}`,
+	).toBeTruthy();
+	const deniedDirect = await runtime.recall("d1");
+	expect(!deniedDirect.ok, "the boss direct tier already holding another explorer must refuse the recall").toBeTruthy();
+	expect(
+		/boss direct tier already has explorer "d2"/.test(deniedDirect.message),
+		`the direct-tier refusal should name the blocking explorer: ${deniedDirect.message}`,
+	).toBeTruthy();
+	const afterDenied = loadTeam(paths);
+	expect(!afterDenied.members.e1 && !afterDenied.members.d1, "refused recalls must not write the old explorers back").toBeTruthy();
+	expect(afterDenied.recalls!.some((r) => r.name === "e1") && afterDenied.recalls!.some((r) => r.name === "d1"), "after a refusal both recall records stay").toBeTruthy();
+	// Once the current explorer leaves its scope, the old explorer can be recalled again.
+	fireMembers(afterDenied, paths, ["e2", "d2"]);
+	saveTeam(paths, afterDenied);
+	const okDept = await runtime.recall("e1");
+	expect(okDept.ok, okDept.message).toBeTruthy();
+	const okDirect = await runtime.recall("d1");
+	expect(okDirect.ok, okDirect.message).toBeTruthy();
+	const finalTeam = loadTeam(paths);
+	expect(finalTeam.members.e1?.role === "explorer" && finalTeam.members.e1?.department === "dev", "the recalled explorer returns to its department").toBeTruthy();
+	expect(finalTeam.members.d1?.role === "explorer" && finalTeam.members.d1?.department === "", "the recalled direct explorer returns to the boss direct tier").toBeTruthy();
+	runtime.stop();
+	rmSync(dir, { recursive: true, force: true });
+});
+
 it("suspend: dissolving a Chinese-named department suspends the whole batch and returns the archive path; a department-wide recall restores the manager", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-sus3-"));
