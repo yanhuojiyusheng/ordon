@@ -403,6 +403,7 @@ export interface DelegateTaskItem {
 	verify?: string;
 	isolate?: boolean;
 	readOnly?: boolean;
+	independent?: boolean;
 }
 
 /** File classification buckets for layered `worktree({ action: "show" })` review, ordered by default review priority. */
@@ -517,6 +518,7 @@ export type RackEvent =
 			verify?: string;
 			isolate?: boolean;
 			readOnly?: boolean;
+			independent?: boolean;
 			/** Batch task dispatch entries (mutually exclusive with single target/task, hire, and fire). */
 			tasks?: DelegateTaskItem[];
 			hire?: Array<{

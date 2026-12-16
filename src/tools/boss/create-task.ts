@@ -155,6 +155,11 @@ const taskItemSchema = Type.Object({
 			description: "[optional] Read-only analysis task (set true to skip the git worktree and the main write lock so multiple workers can investigate in parallel; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
 		}),
 	),
+	independent: Type.Optional(
+		Type.Boolean({
+			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
+		}),
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
 			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
@@ -239,6 +244,11 @@ const parameters = Type.Object({
 			description: "[optional] Read-only analysis task (set true to skip the git worktree and the main write lock so multiple workers can investigate in parallel; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
 		}),
 	),
+	independent: Type.Optional(
+		Type.Boolean({
+			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
+		}),
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
 			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
@@ -271,6 +281,7 @@ interface BossTaskItemInput {
 	verify?: string;
 	isolate?: boolean;
 	readOnly?: boolean;
+	independent?: boolean;
 	overrideManager?: boolean;
 }
 
@@ -328,14 +339,14 @@ async function dispatchOneBossTask(
 			},
 		};
 	}
-	if (!rawGoal.trim() && !rawReviewOf) {
+	if (!rawGoal.trim() && !rawReviewOf && !item.independent) {
 		return {
 			outcome: {
 				index,
 				target: rawTarget,
 				ok: false,
 				status: "error",
-				message: "create_task requires a non-empty goal (or set reviewOf to review a pending_review task).",
+				message: "create_task requires a non-empty goal (or set reviewOf / independent: true).",
 			},
 		};
 	}
@@ -386,6 +397,7 @@ async function dispatchOneBossTask(
 			verify: item.verify,
 			isolate: item.isolate,
 			readOnly: item.readOnly,
+			...(item.independent ? { independent: true } : {}),
 		});
 		const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
 		const warnBlock = result.warnings?.length
@@ -471,6 +483,7 @@ export function createCreateTaskTool(
 				params.verify !== undefined ||
 				params.isolate !== undefined ||
 				params.readOnly !== undefined ||
+				params.independent !== undefined ||
 				params.overrideManager !== undefined;
 
 			if (params.tasks !== undefined) {
@@ -581,9 +594,9 @@ export function createCreateTaskTool(
 				};
 			}
 
-			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim())) {
+			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim() && !params.independent)) {
 				return {
-					content: [{ type: "text", text: "create_task requires target and goal (or reviewOf, or a non-empty tasks array for batch dispatch)." }],
+					content: [{ type: "text", text: "create_task requires target and goal (or reviewOf, or independent: true, or a non-empty tasks array for batch dispatch)." }],
 					details: { ok: false, status: "error" },
 					isError: true,
 				};
@@ -608,6 +621,7 @@ export function createCreateTaskTool(
 					verify: params.verify,
 					isolate: params.isolate,
 					readOnly: params.readOnly,
+					independent: params.independent,
 					overrideManager: params.overrideManager,
 				},
 				0,

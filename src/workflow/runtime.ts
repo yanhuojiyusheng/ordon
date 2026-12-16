@@ -85,7 +85,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
-import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, redactCommandSecrets, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { clipText, MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, redactCommandSecrets, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
@@ -3364,12 +3364,16 @@ export class StewardRuntime {
 		const followUpOfId = brief?.followUpOf?.trim() || undefined;
 		const findingRef = normalizeFindingRef(brief?.findingRef);
 		const closeSource = brief?.closeSource === true;
+		const independent = brief?.independent === true;
 		const dependsOn = brief?.dependsOn;
-		// // Check emptiness on the original body first (unless `reviewOf` auto-derives a default review goal), then compose the contract:
+		// // Check emptiness on the original body first (unless `reviewOf` or `independent` auto-derives a default goal), then compose the contract:
 		// // `formatTaskBrief()` already produces non-empty text as soon as one contract field exists, so zero-width characters are checked via `hasVisibleText`.
-		if (!reviewOfId && !hasVisibleText(text)) throw new Error("task text cannot be empty");
+		if (!reviewOfId && !independent && !hasVisibleText(text)) throw new Error("task text cannot be empty");
 		if (reviewOfId && followUpOfId) {
 			throw new Error("create_task cannot combine reviewOf with followUpOf; pick one linkage.");
+		}
+		if (independent && (reviewOfId || followUpOfId)) {
+			throw new Error("create_task cannot combine independent: true with reviewOf or followUpOf — independent acceptance runs clean-room without inheriting prior review verdicts or fix suggestions.");
 		}
 		if (findingRef && !followUpOfId) {
 			throw new Error("create_task findingRef requires followUpOf.");
@@ -3392,6 +3396,89 @@ export class StewardRuntime {
 		let effectiveText = text;
 		let effectiveBrief: TaskBrief | undefined = brief;
 		let reviewOfVersion: number | undefined;
+		if (independent) {
+			if (resolved === "boss") {
+				throw new Error("create_task cannot set independent: true when creating a boss root task.");
+			}
+			if (brief?.isolate) {
+				throw new Error("create_task with independent: true is always read-only and cannot set isolate: true.");
+			}
+			if (hasWriteScopeEntries(brief?.writeScope)) {
+				throw new Error("create_task with independent: true is always read-only and cannot set writeScope.");
+			}
+			if (brief?.acceptance) {
+				throw new Error("create_task cannot combine independent: true with acceptance (explorer tasks auto-close on deliver).");
+			}
+			this.reload();
+			this.tasks.reloadAssignedTasks();
+			const targetMember = this.team.members[resolved];
+			if (!targetMember) {
+				const known = Object.keys(this.team.members).join(", ") || "(none)";
+				throw new Error(`unknown member "${resolved}"; team: ${known}`);
+			}
+			if (targetMember.role !== "explorer") {
+				throw new Error(
+					`Refused: independent: true is restricted to explorer members (got ${targetMember.codename}(${targetMember.name}), role=${targetMember.role}); hire or target an explorer.`,
+				);
+			}
+			// Walk up to the root requirement task (using explicit parentTaskId or the dispatcher's single active/queued parent)
+			// so only the original unbiased requirement, acceptance criteria, and constraints are inherited — never worker deliverables or review verdicts.
+			const assignerId = assigner ?? "boss";
+			const explicitParent = brief?.parentTaskId?.trim() || undefined;
+			let startParent = explicitParent ? this.assignedTasks.get(explicitParent) : undefined;
+			if (!startParent && !explicitParent) {
+				const ownCandidates = [...this.assignedTasks.values()].filter(
+					(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
+				);
+				const activeCandidates = ownCandidates.filter((rec) => rec.state === "active");
+				const pool = activeCandidates.length > 0 ? activeCandidates : ownCandidates;
+				if (pool.length === 1) startParent = pool[0];
+			}
+			let rootRec = startParent;
+			const seenIds = new Set<string>();
+			while (rootRec && !seenIds.has(rootRec.taskId)) {
+				seenIds.add(rootRec.taskId);
+				const nextId =
+					rootRec.rootTaskId && rootRec.rootTaskId !== rootRec.taskId
+						? rootRec.rootTaskId
+						: rootRec.parentTaskId;
+				if (!nextId) break;
+				const nextRec = this.assignedTasks.get(nextId);
+				if (!nextRec) break;
+				rootRec = nextRec;
+			}
+			const rootLabel = rootRec ? rootRec.title || rootRec.taskId : undefined;
+			if (!hasVisibleText(effectiveText)) {
+				effectiveText = rootLabel
+					? `Independent fresh-eyes acceptance of ${rootLabel}`
+					: "Independent fresh-eyes acceptance";
+			}
+			const headerLines: string[] = ["[Independent acceptance mode — clean-room verification]"];
+			if (rootRec) {
+				const rootGoal = (rootRec.brief?.goal?.trim() || extractTaskGoal(rootRec.text).trim()).replace(/\s+/g, " ");
+				if (rootGoal) headerLines.push(`Original requirement (root ${rootRec.taskId}): ${clipText(rootGoal, 1_200)}`);
+				const rootVerify = rootRec.brief?.verify?.trim();
+				if (rootVerify) headerLines.push(`Acceptance criteria: ${clipText(rootVerify, 400)}`);
+				const rawBounds = rootRec.brief?.boundaries;
+				const rootBounds = Array.isArray(rawBounds)
+					? rawBounds.map((b) => String(b).trim()).filter(Boolean).join(" | ")
+					: typeof rawBounds === "string"
+						? rawBounds.trim()
+						: "";
+				if (rootBounds) headerLines.push(`Constraints: ${clipText(rootBounds, 400)}`);
+			}
+			headerLines.push(
+				"Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
+			);
+			const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
+			effectiveBrief = {
+				...brief,
+				title: brief?.title ?? (rootLabel ? normalizeTaskTitle(`Accept ${rootLabel}`) : undefined),
+				readOnly: true,
+				independent: true,
+				context: mergedContext,
+			};
+		}
 		if (reviewOfId) {
 			if (resolved === "boss") {
 				throw new Error("create_task cannot set reviewOf when creating a boss root task.");
@@ -3619,6 +3706,7 @@ export class StewardRuntime {
 			...(effectiveBrief?.acceptance ? { acceptance: effectiveBrief.acceptance } : {}),
 			...(effectiveBrief?.isolate ? { isolate: true } : {}),
 			...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
+			...(effectiveBrief?.independent ? { independent: true } : {}),
 			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
 			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),

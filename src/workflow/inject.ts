@@ -831,9 +831,10 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	const dept = (member.department ?? "").trim();
 	const tasksFault = input.tasksReadFault === true;
 	const ledgerLoadedOnce = input.ledgerLoadedOnce === true;
+	const isExplorer = member.role === "explorer";
 	// Explorer keeps a single-task clean context: hide queued backlog and review rows so only the current active investigation
 	// enters [TASKS], [NOTES], and scope (queuing future investigations never disturbs explorer's active prompt cache).
-	const tasks = member.role === "explorer"
+	const tasks = isExplorer
 		? (() => {
 			const activeOnly = input.tasks.filter((t) => t.state === "active");
 			if (activeOnly.length > 0) return [activeOnly[0]!];
@@ -918,8 +919,10 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	if (spanHint) teamLines.push(spanHint);
 	lines.push(`[TEAM]\n${teamLines.join("\n")}`);
 
-	const board = (input.board ?? "").trim();
-	const superiorBoard = isHead ? (input.parentBoard ?? "").trim() : "";
+	// Explorer stays strictly clean-room: withhold both [BOARD] (working notes/rework logs) and [FACTS] (other members' conclusions)
+	// so every investigation and independent acceptance pass starts with zero inherited verdicts.
+	const board = isExplorer ? "" : (input.board ?? "").trim();
+	const superiorBoard = isExplorer ? "" : isHead ? (input.parentBoard ?? "").trim() : "";
 	const ownBoardHint = input.boardPath ?? boardHintPath(input.paths);
 	if (isHead) {
 		const boardParts: string[] = [];
@@ -998,7 +1001,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		lines.push(`[NOTES]\n${sanitizeSectionPayload(cut.text)}${hint}`);
 	}
 
-	const facts = (input.facts ?? "").trim();
+	const facts = isExplorer ? "" : (input.facts ?? "").trim();
 	if (facts) {
 		lines.push(`[FACTS]\n${sanitizeSectionPayload(facts)}`);
 	}

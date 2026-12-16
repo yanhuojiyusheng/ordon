@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
+import { isRole, type Role } from "../team/types.js";
 import {
 	mergeDismissedFindings,
 	normalizeDismissedFindingsLenient,
@@ -38,6 +39,7 @@ export interface TaskHistoryRecord {
 	assignerLabel: string;
 	target: string;
 	targetLabel: string;
+	targetRole?: Role;
 	targetGeneration?: number;
 	department: string;
 	/** Department of the assigner at dispatch time; absent on legacy records (never infer from `department`, which is the target's department). */
@@ -48,6 +50,7 @@ export interface TaskHistoryRecord {
 	reviewOf?: string;
 	followUpOf?: string;
 	findingRef?: string;
+	independent?: boolean;
 	dismissedFindings?: DismissedFinding[];
 	dependsOn?: TaskDependency[];
 	mergedAt?: number;
@@ -96,6 +99,7 @@ export interface InFlightTaskRecord {
 	reviewOf?: string;
 	followUpOf?: string;
 	findingRef?: string;
+	independent?: boolean;
 	dismissedFindings?: DismissedFinding[];
 	dependsOn?: TaskDependency[];
 	mergedAt?: number;
@@ -244,6 +248,7 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			assignerLabel: typeof raw.assignerLabel === "string" && raw.assignerLabel ? raw.assignerLabel : raw.assigner,
 			target: raw.target,
 			targetLabel: typeof raw.targetLabel === "string" && raw.targetLabel ? raw.targetLabel : raw.target,
+			...(isRole(raw.targetRole) ? { targetRole: raw.targetRole } : {}),
 			...(typeof raw.targetGeneration === "number" && Number.isFinite(raw.targetGeneration) && raw.targetGeneration >= 1
 				? { targetGeneration: Math.floor(raw.targetGeneration) }
 				: {}),
@@ -257,6 +262,7 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(typeof raw.reviewOf === "string" && raw.reviewOf.trim() ? { reviewOf: raw.reviewOf.trim() } : {}),
 			...(typeof raw.followUpOf === "string" && raw.followUpOf.trim() ? { followUpOf: raw.followUpOf.trim() } : {}),
 			...(normalizeFindingRef(raw.findingRef) ? { findingRef: normalizeFindingRef(raw.findingRef) } : {}),
+			...(raw.independent === true ? { independent: true } : {}),
 			...(normalizeDismissedFindingsLenient(raw.dismissedFindings)
 				? { dismissedFindings: normalizeDismissedFindingsLenient(raw.dismissedFindings) }
 				: {}),
@@ -422,6 +428,7 @@ export function appendTaskHistory(
 		assignerLabel: record.assignerLabel || record.assigner,
 		target: record.target,
 		targetLabel: record.targetLabel || record.target,
+		...(isRole(record.targetRole) ? { targetRole: record.targetRole } : {}),
 		...(typeof record.targetGeneration === "number" && Number.isFinite(record.targetGeneration) && record.targetGeneration >= 1
 			? { targetGeneration: Math.floor(record.targetGeneration) }
 			: {}),
@@ -435,6 +442,7 @@ export function appendTaskHistory(
 		...(reviewOf ? { reviewOf } : {}),
 		...(followUpOf ? { followUpOf } : {}),
 		...(findingRef ? { findingRef } : {}),
+		...(record.independent === true ? { independent: true } : {}),
 		...(dismissedFindings ? { dismissedFindings } : {}),
 		...(normalizeTaskDependenciesLenient(record.dependsOn) ? { dependsOn: normalizeTaskDependenciesLenient(record.dependsOn) } : {}),
 		...(typeof record.mergedAt === "number" && Number.isFinite(record.mergedAt) && record.mergedAt > 0

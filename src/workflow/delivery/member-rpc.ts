@@ -1183,6 +1183,7 @@ async function delegateSingleTask(
 		verify?: string;
 		isolate?: boolean;
 		readOnly?: boolean;
+		independent?: boolean;
 	},
 ): Promise<MemberRpcReply> {
 	const verdict = authorize(team, { from: actor.name, action: "create_task", target: item.target });
@@ -1202,7 +1203,7 @@ async function delegateSingleTask(
 	const closeSource = item.closeSource === true;
 	const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
 	const acceptance = item.acceptance;
-	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
+	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly || item.independent
 		? {
 			...(item.title !== undefined ? { title: item.title } : {}),
 			...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
@@ -1219,6 +1220,7 @@ async function delegateSingleTask(
 			verify: item.verify,
 			...(item.isolate ? { isolate: true } : {}),
 			...(item.readOnly ? { readOnly: true } : {}),
+			...(item.independent ? { independent: true } : {}),
 		}
 		: undefined;
 	const goal = item.goal ?? item.task ?? "";

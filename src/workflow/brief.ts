@@ -211,6 +211,8 @@ export interface TaskBrief {
 	isolate?: boolean;
 	/** When true, declare a read-only analysis task: skip worktree isolation and the main write lock, and apply the read-only guard at runtime (only `.pi/steward/tmp/` may be written). Mutually exclusive with `isolate: true`. */
 	readOnly?: boolean;
+	/** When true (explorer only), run a clean-room independent acceptance pass: forces `readOnly: true`, forbids `reviewOf`/`followUpOf`/`isolate`/`writeScope`, and auto-injects the root task's original requirement and acceptance criteria without prior review verdicts or fix suggestions. */
+	independent?: boolean;
 }
 
 /**
@@ -223,7 +225,7 @@ export interface TaskBrief {
  * structured fields and `formatTaskBrief` joins them once for display, so nothing is ever lost; only legacy ledgers
  * (without these fields) fall back to parsing the body.
  */
-export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId" | "reviewOf" | "followUpOf" | "findingRef" | "closeSource" | "acceptance"> {
+export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "independent" | "title" | "parentTaskId" | "reviewOf" | "followUpOf" | "findingRef" | "closeSource" | "acceptance"> {
 	/**
 	 * The verbatim goal at project creation. It must be stored separately: a goal may carry its own newlines, even lines
 	 * shaped like `- verify:` fields, and `parseTaskBrief` splitting by body alone cannot tell them apart from the contract

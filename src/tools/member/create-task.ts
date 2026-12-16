@@ -141,6 +141,11 @@ const taskItemSchema = Type.Object({
 			description: "Optional: read-only analysis task (true skips sub-department/parallel worktree isolation and the main write lock; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
 		}),
 	),
+	independent: Type.Optional(
+		Type.Boolean({
+			description: "Optional (explorer only): clean-room independent acceptance mode — forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, [BOARD], or [FACTS].",
+		}),
+	),
 });
 
 const parameters = Type.Object({
@@ -218,6 +223,11 @@ const parameters = Type.Object({
 			description: "Optional: read-only analysis task (true skips sub-department/parallel worktree isolation and the main write lock; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
 		}),
 	),
+	independent: Type.Optional(
+		Type.Boolean({
+			description: "Optional (explorer only): clean-room independent acceptance mode — forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, [BOARD], or [FACTS].",
+		}),
+	),
 	tasks: Type.Optional(
 		Type.Array(taskItemSchema, {
 			minItems: 1,
@@ -253,7 +263,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.boundaries !== undefined ||
 				params.verify !== undefined ||
 				params.isolate !== undefined ||
-				params.readOnly !== undefined;
+				params.readOnly !== undefined ||
+				params.independent !== undefined;
 
 			if (params.tasks !== undefined) {
 				if (hasSingleFields) {
@@ -282,6 +293,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(item.verify ? { verify: item.verify } : {}),
 					...(item.isolate ? { isolate: true } : {}),
 					...(item.readOnly ? { readOnly: true } : {}),
+					...(item.independent ? { independent: true } : {}),
 				}));
 				const requestId = nextRequestId("create_task");
 				const targetSummary = items.map((i) => i.target).join(", ");
@@ -304,8 +316,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				);
 			}
 
-			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim())) {
-				return refused("create_task requires target and goal (or reviewOf, or a non-empty tasks array for batch dispatch).");
+			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim() && !params.independent)) {
+				return refused("create_task requires target and goal (or reviewOf, or independent: true, or a non-empty tasks array for batch dispatch).");
 			}
 			const requestId = nextRequestId("create_task");
 			const goalText = params.goal ?? "";
@@ -332,6 +344,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.verify ? { verify: params.verify } : {}),
 					...(params.isolate ? { isolate: true } : {}),
 					...(params.readOnly ? { readOnly: true } : {}),
+					...(params.independent ? { independent: true } : {}),
 				},
 				emit,
 				callHost,

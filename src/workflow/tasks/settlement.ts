@@ -1243,6 +1243,7 @@ async function finishTaskLocked(
 				assignerLabel,
 				target,
 				targetLabel: codename,
+				...(target === "boss" ? { targetRole: "boss" as const } : host.team.members[target]?.role ? { targetRole: host.team.members[target]!.role } : {}),
 				...(target !== "boss" ? { targetGeneration } : {}),
 				department: host.team.members[target]?.department ?? finalRec.assignerDepartment ?? "",
 				...(finalRec.assignerDepartment ? { assignerDepartment: finalRec.assignerDepartment } : {}),
@@ -1252,6 +1253,7 @@ async function finishTaskLocked(
 				...(finalRec.reviewOf ? { reviewOf: finalRec.reviewOf } : {}),
 				...(finalRec.followUpOf ? { followUpOf: finalRec.followUpOf } : {}),
 				...(finalRec.findingRef ? { findingRef: finalRec.findingRef } : {}),
+				...(finalRec.independent ? { independent: true } : {}),
 				...(() => {
 					const mergedDismissed = mergeDismissedFindings(finalRec.dismissedFindings, normalizedDismissed);
 					return mergedDismissed?.length ? { dismissedFindings: mergedDismissed } : {};

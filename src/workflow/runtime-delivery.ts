@@ -18,8 +18,11 @@ import {
 	type CapacityInput,
 	type CapacityTaskView,
 	type PendingJobView,
+	type RootExplorerOpportunityView,
 } from "./capacity.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
+import { extractModulesFromPaths } from "./member-profile.js";
+import { readTaskHistory } from "./task-history.js";
 import {
 	IDLE_COALESCE_MAX_MS,
 	isNotificationStillValid,
@@ -599,16 +602,99 @@ export class DeliveryController {
 				...(rec.reviewFinishedAt !== undefined ? { reviewFinishedAt: rec.reviewFinishedAt } : {}),
 			});
 		}
+		const explorerOpportunity = this.buildExplorerOpportunity(owner);
 		return {
 			owner,
 			team: this.host.team,
 			tasks,
 			pending,
 			runningBgTasks: this.host.runningBgTasksOf(owner),
+			...(explorerOpportunity ? { explorerOpportunity } : {}),
 			isUnavailable: (name) => this.host.stoppingMembers.has(name) || this.host.pausedTarget(name, storedTasks),
 			alertTracker: this.tailAlerts,
 			...(options.includeDeltaTracker !== false ? { deltaTracker: this.footerDelta } : {}),
 			...(options.forceFull ? { forceFull: true } : {}),
+		};
+	}
+
+	private buildExplorerOpportunity(owner: string): RootExplorerOpportunityView | undefined {
+		const isBoss = owner === "boss";
+		const ownerActiveRoots = [...this.host.assignedTasks.values()]
+			.filter((rec) => rec.target === owner && rec.state === "active")
+			.sort((a, b) => b.createdAt - a.createdAt);
+		const anchorTask = ownerActiveRoots[0];
+		if (!anchorTask) return undefined;
+		const rootTaskId = anchorTask.rootTaskId ?? anchorTask.taskId;
+		const belongsToScope = (rec: { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string }): boolean => {
+			if (rec.taskId === anchorTask.taskId || rec.target === "boss" || rec.target === owner) return false;
+			if (isBoss) return (rec.rootTaskId ?? rec.parentTaskId) === rootTaskId;
+			return rec.parentTaskId === anchorTask.taskId;
+		};
+
+		let openStaffTasks = 0;
+		let completedStaffTasks = 0;
+		let completedReviews = 0;
+		let totalReworks = 0;
+		let maxSingleTaskReworks = 0;
+		let explorerTasksCount = 0;
+		const touchedModules = new Set<string>();
+		const liveIds = new Set<string>();
+
+		for (const rec of this.host.assignedTasks.values()) {
+			liveIds.add(rec.taskId);
+			if (!belongsToScope(rec)) continue;
+			const isExplorerTask =
+				rec.independent === true || this.host.team.members[rec.target]?.role === "explorer";
+			if (isExplorerTask) {
+				explorerTasksCount += 1;
+				continue;
+			}
+			openStaffTasks += 1;
+			const rw = Math.max(0, rec.reworkCount ?? 0);
+			totalReworks += rw;
+			if (rw > maxSingleTaskReworks) maxSingleTaskReworks = rw;
+			if (rec.deliverableTouchedFiles?.length) {
+				for (const mod of extractModulesFromPaths(rec.deliverableTouchedFiles)) touchedModules.add(mod);
+			}
+		}
+
+		try {
+			for (const h of readTaskHistory(this.host.paths, 200)) {
+				if (liveIds.has(h.taskId)) continue;
+				if (!belongsToScope(h)) continue;
+				const isExplorerHist =
+					h.targetRole === "explorer" ||
+					h.independent === true ||
+					this.host.team.members[h.target]?.role === "explorer";
+				if (isExplorerHist) {
+					if (h.outcome === "done") explorerTasksCount += 1;
+					continue;
+				}
+				const rw = Math.max(0, h.reworkCount ?? 0);
+				totalReworks += rw;
+				if (rw > maxSingleTaskReworks) maxSingleTaskReworks = rw;
+				if (h.outcome === "done") {
+					completedStaffTasks += 1;
+					if (h.reviewOf) completedReviews += 1;
+					if (h.touchedFiles?.length) {
+						for (const mod of extractModulesFromPaths(h.touchedFiles)) touchedModules.add(mod);
+					}
+				}
+			}
+		} catch {
+			// Best-effort history scan must never break footer rendering.
+		}
+
+		return {
+			rootTaskId: isBoss ? rootTaskId : anchorTask.taskId,
+			...(anchorTask.title ? { rootTitle: anchorTask.title } : {}),
+			completedStaffTasks,
+			completedReviews,
+			touchedModulesCount: touchedModules.size,
+			totalReworks,
+			maxSingleTaskReworks,
+			explorerTasksCount,
+			openStaffTasks,
 		};
 	}
 

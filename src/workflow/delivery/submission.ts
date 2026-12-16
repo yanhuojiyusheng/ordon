@@ -381,6 +381,7 @@ export function deliverReportForHost(
 					reviewOf?: string;
 					followUpOf?: string;
 					findingRef?: string;
+					independent?: boolean;
 					reviewVerdict?: ReviewVerdictStatus;
 					firstCheckPassed?: boolean;
 					text: string;
@@ -692,6 +693,7 @@ export function deliverReportForHost(
 						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
 						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
+						...(rec.independent ? { independent: true } : {}),
 						...(linkedReviewVerdict
 							? { reviewVerdict: linkedReviewVerdict }
 							: sender.role === "reviewer"
@@ -731,6 +733,7 @@ export function deliverReportForHost(
 						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
 						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
+						...(rec.independent ? { independent: true } : {}),
 						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
 						...(rec.acceptance ? { acceptance: rec.acceptance } : {}),
 					},
@@ -783,6 +786,7 @@ export function deliverReportForHost(
 							assignerLabel: closedAutoSnapshot.assignerLabel,
 							target: sender.name,
 							targetLabel: from,
+							targetRole: sender.role,
 							targetGeneration: senderGen,
 							department: sender.department ?? closedAutoSnapshot.assignerDepartment ?? "",
 							...(closedAutoSnapshot.assignerDepartment ? { assignerDepartment: closedAutoSnapshot.assignerDepartment } : {}),
@@ -792,6 +796,7 @@ export function deliverReportForHost(
 							...(closedAutoSnapshot.reviewOf ? { reviewOf: closedAutoSnapshot.reviewOf } : {}),
 							...(closedAutoSnapshot.followUpOf ? { followUpOf: closedAutoSnapshot.followUpOf } : {}),
 							...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
+							...(closedAutoSnapshot.independent ? { independent: true } : {}),
 							text: closedAutoSnapshot.text,
 							outcome: "done",
 							createdAt: closedAutoSnapshot.createdAt,

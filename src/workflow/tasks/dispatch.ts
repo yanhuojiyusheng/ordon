@@ -57,6 +57,7 @@ export interface DispatchInsertOptions {
 	acceptance?: TaskAcceptanceSpec;
 	isolate?: boolean;
 	readOnly?: boolean;
+	independent?: boolean;
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
 	brief?: TaskBrief;
@@ -613,6 +614,7 @@ export async function insertTaskForHost(
 				text,
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
+				...(opts.independent ? { independent: true } : {}),
 				...(taskFile ? { taskFile } : {}),
 				state: "active",
 				stateRevision: 1,
@@ -832,6 +834,7 @@ export async function insertTaskForHost(
 				? {
 						...(opts.isolate ? { isolate: true } : {}),
 						...(opts.readOnly ? { readOnly: true } : {}),
+				...(opts.independent ? { independent: true } : {}),
 						...(opts.files?.length ? { files: [...opts.files] } : {}),
 						...(incomingWriteScope.length > 0 ? { writeScope: [...incomingWriteScope] } : {}),
 						...(opts.sender ? { sender: opts.sender } : {}),
@@ -858,6 +861,7 @@ export async function insertTaskForHost(
 				text,
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
+				...(opts.independent ? { independent: true } : {}),
 				...(taskFile ? { taskFile } : {}),
 				state: waitingDependency ? "queued" : initialState,
 				stateRevision: 1,

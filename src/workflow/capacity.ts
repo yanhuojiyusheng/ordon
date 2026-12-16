@@ -162,6 +162,25 @@ export interface CapacityBgTaskView {
 	tainted?: boolean;
 }
 
+export interface RootExplorerOpportunityView {
+	rootTaskId: string;
+	rootTitle?: string;
+	/** Completed (`done`) non-boss, non-explorer staff tasks under this root. */
+	completedStaffTasks: number;
+	/** Completed formal `reviewOf` tasks under this root. */
+	completedReviews: number;
+	/** Distinct top-level repository modules touched across completed/delivered tasks under this root. */
+	touchedModulesCount: number;
+	/** Cumulative rework count across tasks under this root. */
+	totalReworks: number;
+	/** Maximum rework count observed on any single task under this root. */
+	maxSingleTaskReworks: number;
+	/** Count of open or completed explorer tasks under this root (> 0 permanently suppresses the hint). */
+	explorerTasksCount: number;
+	/** Count of still-open (`active`/`queued`/`pending_review`) staff tasks under this root. */
+	openStaffTasks: number;
+}
+
 export interface CapacityInput {
 	/** Recipient of the outbound wake-up message (`"boss"` or a `manager` member name). */
 	owner: string;
@@ -170,6 +189,8 @@ export interface CapacityInput {
 	pending?: ReadonlyMap<string, PendingJobView>;
 	/** Currently running `bg_task`s owned by `owner` (surfaced as a compact chip on `[Capacity]`). */
 	runningBgTasks?: ReadonlyArray<CapacityBgTaskView>;
+	/** Optional active-root summary used to emit a soft, edge-deduplicated Explorer fresh-eyes acceptance `[Hint]`. */
+	explorerOpportunity?: RootExplorerOpportunityView;
 	/** True when a member is stopping or paused/suspended and therefore unavailable for immediate dispatch. */
 	isUnavailable?: (memberName: string) => boolean;
 	now?: number;
@@ -1960,6 +1981,89 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				: (hintReserved = deltaTracker.reserveHintEdges(hintKeys, now)).length > 0;
 			if (shouldEmitHint) {
 				hintLine = `[Hint] Idle reviewer capacity (${reviewerRef}) while ${deliveredWorktrees.length} delivered worktree(s) await acceptance — dispatch independent review or finish_task({ ..., merge: true }) if already verified.`;
+			}
+		}
+	}
+
+	// 5b) Explorer Opportunity `[Hint]` (soft, objective, edge-deduplicated once per `(owner, rootTaskId, phase)`):
+	// never fires alongside a higher-priority `[Tail-alert]` or Reviewer `[Hint]`, and permanently suppresses once
+	// any explorer task is open or completed under the current root task.
+	if (!alertLine && !hintLine && input.explorerOpportunity && input.explorerOpportunity.explorerTasksCount === 0) {
+		const opp = input.explorerOpportunity;
+		const directIdleExplorers = [
+			...directBuckets.explorer.idle,
+			...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.explorer.idle),
+		];
+		const idleExplorerDepts = childSummaries.filter(
+			(s) =>
+				Boolean(s.managerName) &&
+				!s.managerUnavailable &&
+				s.buckets.explorer.idle.length > 0 &&
+				s.totalBusyStaff === 0 &&
+				s.leafActiveTasks.length === 0,
+		);
+		const totalExplorersInScope =
+			directBuckets.explorer.idle.length +
+			directBuckets.explorer.busy.length +
+			childSummaries.reduce(
+				(sum, s) => sum + s.buckets.explorer.idle.length + s.buckets.explorer.busy.length,
+				0,
+			);
+		const hasIdleExplorer = directIdleExplorers.length > 0 || idleExplorerDepts.length > 0;
+		const converged = opp.openStaffTasks === 0;
+		const convergedQualifies =
+			converged &&
+			((opp.completedStaffTasks >= 3 && opp.touchedModulesCount >= 3) ||
+				opp.completedStaffTasks >= 5 ||
+				opp.totalReworks >= 2 ||
+				opp.completedReviews >= 2);
+		const noExplorerConvergedQualifies =
+			converged &&
+			((opp.completedStaffTasks >= 3 && opp.touchedModulesCount >= 3) ||
+				opp.completedStaffTasks >= 5 ||
+				opp.totalReworks >= 2);
+		const milestoneQualifies =
+			!converged &&
+			hasIdleExplorer &&
+			((opp.completedStaffTasks >= 4 && opp.touchedModulesCount >= 3) ||
+				opp.maxSingleTaskReworks >= 2 ||
+				opp.completedReviews >= 3);
+
+		const phase =
+			hasIdleExplorer && convergedQualifies
+				? "converged"
+				: hasIdleExplorer && milestoneQualifies
+					? "milestone"
+					: totalExplorersInScope === 0 && noExplorerConvergedQualifies
+						? "converged-hire"
+						: undefined;
+
+		if (phase) {
+			const edgeKey = `${owner}\0explorer-hint\0${opp.rootTaskId}:${phase}`;
+			const shouldEmitExplorerHint = !deltaTracker
+				? true
+				: (hintReserved = deltaTracker.reserveHintEdges([edgeKey], now)).length > 0;
+			if (shouldEmitExplorerHint) {
+				const statParts: string[] = [
+					`${opp.completedStaffTasks} done${opp.touchedModulesCount >= 2 ? ` across ${opp.touchedModulesCount} modules` : ""}`,
+				];
+				if (opp.completedReviews > 0) statParts.push(`${opp.completedReviews} review(s)`);
+				if (opp.totalReworks >= 2) statParts.push(`${opp.totalReworks} reworks`);
+				statParts.push("0 explorer");
+				const statsText = statParts.join(", ");
+				if (directIdleExplorers.length > 0) {
+					const explorerRef = formatNameSample(directIdleExplorers, 2);
+					const primaryTarget = directIdleExplorers[0]!;
+					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer: ${explorerRef}; consider create_task({ target: "${primaryTarget}", independent: true, goal: "..." }) before final delivery.`;
+				} else if (idleExplorerDepts.length > 0) {
+					const deptRef = formatNameSample(
+						idleExplorerDepts.map((s) => s.dept.name),
+						2,
+					);
+					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer in ${deptRef}; consider an independent acceptance pass before final delivery.`;
+				} else {
+					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}; no explorer on roster) — consider hiring a temporary explorer for independent acceptance before final delivery.`;
+				}
 			}
 		}
 	}

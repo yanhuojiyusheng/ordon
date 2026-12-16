@@ -127,6 +127,8 @@ export interface UnifiedTaskRecord {
 	worktreeBranch?: string;
  /* Read-only analysis work-order marker: no worktree, no main write lock, and a read-only guard during execution (only `.pi/steward/tmp/` is writable). */
 	readOnly?: boolean;
+	/** Clean-room independent acceptance marker (explorer only; forces `readOnly: true` and inherits only the root task's unbiased requirement & acceptance criteria). */
+	independent?: boolean;
 	reportPath: string;
 	/** Latest immutable deliverable version persisted via `deliver` (`1`, `2`, ...). */
 	deliverableVersion?: number;
@@ -656,6 +658,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.waitingDependency = true;
 				} else {
 					delete rec.waitingDependency;
+				}
+				if (entry.independent === true) {
+					rec.independent = true;
+				} else {
+					delete rec.independent;
 				}
 				const normDepBlock = normalizeDependencyBlockLenient(entry.dependencyBlock);
 				if (normDepBlock) rec.dependencyBlock = normDepBlock;
