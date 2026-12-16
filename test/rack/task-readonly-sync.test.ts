@@ -21,6 +21,7 @@ it("task-readonly-sync: ensureMember replays the latest false state after a lost
 	const fakeRack = {
 		name: "rack-1",
 		dirOf: () => dir,
+		hasMember: () => true,
 		rememberSession: () => {},
 		rememberRole: () => {},
 		rememberGeneration: () => {},

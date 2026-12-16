@@ -2723,10 +2723,31 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 			case "status": {
 				const entry = requireSession(String(cmd.name));
 				const stats = reconciledUsageOf(entry);
+				const preparing = entry.promptGate.pending.size > 0;
+				const sessionActive =
+					entry.busy ||
+					entry.distilling === true ||
+					entry.distillDone !== undefined ||
+					entry.stopping === true ||
+					entry.session.isStreaming ||
+					entry.session.isCompacting ||
+					preparing;
+				// Both readiness flags are computed from the real session state rather than only busy/waiting: a waiting member can finish its
+				// wait timeout while an inflight task still lives (entry.inflight > 0), and migrating then would dispose/abort that task.
+				const canMigrate = !sessionActive && !entry.wait && entry.inflight.size === 0 && entry.pendingSteers.size === 0;
+				// A plain in-place rebind keeps wait/inflight/pending steers (spawnSession carries them over), so it only needs no active session.
+				const canRebind = !sessionActive;
 				reply(id, true, {
 					name: entry.name,
 					busy: entry.busy,
 					waiting: Boolean(entry.wait && !entry.busy),
+					inflight: entry.inflight.size,
+					pendingSteers: entry.pendingSteers.size,
+					compacting: entry.session.isCompacting,
+					streaming: entry.session.isStreaming,
+					preparing,
+					canRebind,
+					canMigrate,
 					sessionFile: entry.session.sessionFile,
 					messages: entry.session.messages.length,
 					tools: entry.session.getActiveToolNames(),

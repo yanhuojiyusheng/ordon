@@ -579,6 +579,42 @@ export class RackProcess {
 		return true;
 	}
 
+	/**
+	 * Probe whether the member's live session can take a binding change right now.
+	 *
+	 * - `rebind` rebuilds the session in place (Pi waits for `isIdle`, and `spawnSession` carries over `wait`, `inflight` and pending steers), so
+	 *   it is safe whenever no turn/compaction/stream/preflight is active — including the wait_timeout/inflight window.
+	 * - `migrate` disposes the old session (`dropSession` → `dispose` → `abortMember`), so it additionally requires no wait, no inflight task and
+	 *   no pending steer (the same busy set as `release-dir`); otherwise a waiting timeout + inflight window would abort the task.
+	 */
+	async memberBindingReadiness(member: string): Promise<{ rebind: boolean; migrate: boolean }> {
+		if (!this.isUp || !this.spawned.has(member)) return { rebind: true, migrate: true };
+		if (!this.child) return { rebind: true, migrate: true };
+		try {
+			const data = await this.sendIfUp({ type: "status", name: member }, 10_000);
+			if (typeof data.canRebind === "boolean" && typeof data.canMigrate === "boolean") {
+				return { rebind: data.canRebind, migrate: data.canMigrate };
+			}
+			// Fallback for a legacy status payload: derive from the raw busy/inflight fields conservatively.
+			const sessionBusy =
+				data.busy === true ||
+				data.waiting === true ||
+				data.streaming === true ||
+				data.compacting === true ||
+				data.preparing === true;
+			const inflight = typeof data.inflight === "number" ? data.inflight : 0;
+			const pendingSteers = typeof data.pendingSteers === "number" ? data.pendingSteers : 0;
+			return {
+				rebind: !sessionBusy,
+				migrate: !sessionBusy && data.waiting !== true && inflight === 0 && pendingSteers === 0,
+			};
+		} catch (error) {
+			// An unknown session has no live turn to protect; any other probe failure stays conservative and defers the change.
+			const idle = /unknown session/i.test((error as Error).message);
+			return { rebind: idle, migrate: idle };
+		}
+	}
+
 	/** Whether the member already has a live session in the currently running rack (used for silent delivery without a cold start). */
 	hasMember(member: string): boolean {
 		return this.isUp && this.spawned.has(member);
@@ -1884,6 +1920,8 @@ export class RackPool implements Host {
 	private bindingChanges = new Map<string, Promise<unknown>>();
 	private promptPermits = new Map<string, AbortController>();
 	private rolesToRefresh = new Set<string>();
+	/** Members with a deferred reconcile already queued, so settle events do not stack duplicate idle checks. */
+	private deferredReconciles = new Set<string>();
 	private pendingRoleDistill = new Map<string, RoleDistillSpec>();
 	private closed = false;
 	private shutdownPromise: Promise<void> | undefined;
@@ -2122,6 +2160,9 @@ export class RackPool implements Host {
 					if (waiter.rack === name && waiter.member === session) waiter.touch();
 				}
 			}
+			// `settled` is only emitted after the rack already marked the session idle (or aborted it); an in-flight reconcile triggered by
+			// the per-prompt settled events therefore still sees `busy: false` once the child has finished settling its queues.
+			if (event.kind === "settled") this.scheduleDeferredReconcile(session);
 			for (const handler of this.eventHandlers) handler(session, event);
 		});
 		rack.onCrash((reason, members) => {
@@ -2137,6 +2178,37 @@ export class RackPool implements Host {
 		this.racks.set(name, rack);
 		this.memberRack.set(member, name);
 		return rack;
+	}
+
+	/** Whether the member still has a deferred binding change (pending rebind or cross-`allowBili` lane migration) waiting for idle. */
+	private hasPendingBindingWork(member: string): boolean {
+		if (this.rolesToRefresh.has(member)) return true;
+		const rackName = this.memberRack.get(member);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		return rack !== undefined && (rack.allowBili ?? true) !== this.memberAllowsBili(member);
+	}
+
+	/**
+	 * Apply a deferred rebind or lane migration once the member has settled (idle).
+	 *
+	 * Delivery paths never interrupt or block on a busy member; they keep the pending mark and deliver into the existing session. This idle flush
+	 * makes the change take effect automatically after the current turn/wait ends; a later idle `ensureMember` remains the lazy fallback.
+	 */
+	private scheduleDeferredReconcile(member: string): void {
+		if (this.closed || this.deferredReconciles.has(member) || !this.hasPendingBindingWork(member)) return;
+		this.deferredReconciles.add(member);
+		void this.changeBinding(member, async () => {
+			if (this.closed || !this.hasPendingBindingWork(member)) return;
+			try {
+				await this.ensureBoundMember(member);
+			} catch {
+				// Transient failure (child respawning, or a new turn started meanwhile): keep the pending mark for the next settle/ensure.
+			}
+		})
+			.catch(() => {})
+			.finally(() => {
+				this.deferredReconciles.delete(member);
+			});
 	}
 
 	private async changeBinding<T>(member: string, change: () => Promise<T>): Promise<T> {
@@ -2181,24 +2253,39 @@ export class RackPool implements Host {
 		}
 		let rack = this.rackFor(member);
 		const wantBili = this.memberAllowsBili(member);
+		let readiness: { rebind: boolean; migrate: boolean } | undefined;
+		const memberReadiness = async (): Promise<{ rebind: boolean; migrate: boolean }> => {
+			if (readiness === undefined) {
+				readiness = rack.hasMember(member) ? await rack.memberBindingReadiness(member) : { rebind: true, migrate: true };
+			}
+			return readiness;
+		};
+		let laneMigrationDeferred = false;
 		if ((rack.allowBili ?? true) !== wantBili) {
 			// Bili patches process-global fetch/WebSocket on module load, so crossing the allowBili boundary (role change to/from explorer
 			// or toggling memberCompaction.bili) must migrate the member to a matching OS process rather than rebinding inside the old rack.
-			if (rack.isUp && rack.hasMember(member)) {
-				// `dropSession` reports whether the dispose really landed; on timeout the old process may still hold this session file, and
-				// migrating now would spawn a second writer on the same file (verified double-write P1), so refuse instead of rebuilding.
-				if (!(await rack.dropSession(member))) {
-					this.unverifiedDrops.set(member, rack.name);
-					throw new Error(
-						`rack ${rack.name}: the session for ${member} could not be disposed before rebinding, so the old process may still write the same session file; refusing to migrate`,
-					);
+			// While the member still has an in-flight turn, wait, inflight task or pending steer, disposing the session would abort it; keep the
+			// old lane for this delivery and let the deferred reconcile migrate once no task/wait/steer remains.
+			if (!(rack.isUp && rack.hasMember(member)) || (await memberReadiness()).migrate) {
+				if (rack.isUp && rack.hasMember(member)) {
+					// `dropSession` reports whether the dispose really landed; on timeout the old process may still hold this session file, and
+					// migrating now would spawn a second writer on the same file (verified double-write P1), so refuse instead of rebuilding.
+					if (!(await rack.dropSession(member))) {
+						this.unverifiedDrops.set(member, rack.name);
+						throw new Error(
+							`rack ${rack.name}: the session for ${member} could not be disposed before rebinding, so the old process may still write the same session file; refusing to migrate`,
+						);
+					}
 				}
+				rack.forgetDir?.(member);
+				rack.unassign(member);
+				this.memberRack.delete(member);
+				this.rolesToRefresh.delete(member);
+				rack = this.place(member);
+				readiness = undefined;
+			} else {
+				laneMigrationDeferred = true;
 			}
-			rack.forgetDir?.(member);
-			rack.unassign(member);
-			this.memberRack.delete(member);
-			this.rolesToRefresh.delete(member);
-			rack = this.place(member);
 		}
 		// Every ensure replays the "latest" registration: `forget()`/`unassign()` wipe the rack side's
 		// old registration, yet the pool is the truth (both session file and generation change after a rehire).
@@ -2253,13 +2340,23 @@ export class RackPool implements Host {
 		}
 		if (this.rolesToRefresh.has(member)) {
 			const distill = this.pendingRoleDistill.get(member);
-			const rebound = await rack.updateBinding(member, distill);
-			this.rolesToRefresh.delete(member);
-			if (rebound) {
-				this.pendingRoleDistill.delete(member);
-				rack.setPendingRoleDistill(member, undefined);
-			} else if (distill) {
-				rack.setPendingRoleDistill(member, distill);
+			if (laneMigrationDeferred) {
+				// The pending lane migration rebuilds the session in the target process with the latest role/model/distillation; applying a rebind
+				// here in the old lane would consume the distillation and clear the refresh mark before the migration ever runs.
+				if (distill) rack.setPendingRoleDistill(member, distill);
+			} else if ((await memberReadiness()).rebind) {
+				const rebound = await rack.updateBinding(member, distill);
+				this.rolesToRefresh.delete(member);
+				if (rebound) {
+					this.pendingRoleDistill.delete(member);
+					rack.setPendingRoleDistill(member, undefined);
+				} else if (distill) {
+					rack.setPendingRoleDistill(member, distill);
+				}
+			} else {
+				// Active session: skip `rebind` (its `waitForIdle()` would block the delivery past the 15s RPC budget and drop the message) and keep
+				// the pending mark (plus any one-time history distillation) for the idle reconcile.
+				if (distill) rack.setPendingRoleDistill(member, distill);
 			}
 		} else if (this.pendingRoleDistill.has(member)) {
 			rack.setPendingRoleDistill(member, this.pendingRoleDistill.get(member));
@@ -2284,8 +2381,10 @@ export class RackPool implements Host {
 		}
 		const liveDir = this.memberDirs.get(member);
 		if (this.memberDirOf(member) !== rack.dirOf(member)) await rack.setDir(member, liveDir?.cwd, liveDir?.worktreeLock);
+		// Only a real fresh spawn consumes the pending distillation; a deferred rebind on an already-spawned session must keep it pending.
+		const spawnedBefore = rack.hasMember(member);
 		await rack.spawnMember(member);
-		if (this.pendingRoleDistill.has(member)) {
+		if (!spawnedBefore && this.pendingRoleDistill.has(member)) {
 			this.pendingRoleDistill.delete(member);
 			rack.setPendingRoleDistill(member, undefined);
 		}
@@ -3033,6 +3132,7 @@ export class RackPool implements Host {
 				this.memberContexts.clear();
 				this.memberToolState.clear();
 				this.rolesToRefresh.clear();
+				this.deferredReconciles.clear();
 				this.pendingRoleDistill.clear();
 				this.generations.clear();
 			})
