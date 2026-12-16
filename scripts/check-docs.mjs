@@ -580,9 +580,9 @@ check("M14: the README approval notes match the real behaviour of approval.ts / 
 	// The request must really hit disk (the write function exists and the runtime calls it), otherwise "still approvable after restart" is unfounded.
 	assert(approval.includes("export function saveApproval"), "approval.ts must persist the request to disk");
 	assert(approval.includes('"pending" | "approved" | "rejected"'), "the request must distinguish pending from the two terminal states");
-	assert(/saveApproval\(this\.(?:host\.)?paths, request\)/.test(runtime), "hire must persist the request when filing it");
+	assert(/saveApproval\((?:this\.)?(?:host\.)?paths, request\)/.test(runtime), "hire must persist the request when filing it");
 	assert(runtime.includes("reconcileApproval(this.paths, this.config)"), "construction must restore pending requests and reconcile them with the roster");
-	assert(/withStateLock\(this\.(?:host\.)?paths, \(\) => this\.stageHire/.test(runtime), "filing, review, enlistment and terminal state must happen under one state lock");
+	assert(/withStateLock\((?:this\.)?(?:host\.)?paths, \(\) => (?:this\.)?stageHire/.test(runtime), "filing, review, enlistment and terminal state must happen under one state lock");
 	assert(hire.includes("allowed: false"), "hire.ts must be able to hard-reject (beyond the hard cap)");
 	assert(runtime.includes("if (!verdict.allowed)"), "runtime must run the hard-reject check before filing");
 	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime must exempt small quotas (enlist directly, no request)");

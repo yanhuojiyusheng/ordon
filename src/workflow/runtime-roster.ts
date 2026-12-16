@@ -1,24 +1,15 @@
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, relative } from "node:path";
 import { withStateLock } from "../project/lock.js";
 import { assertSafeName, memberSessionFile, reportFile, reportFileIfInside } from "../project/paths.js";
-import { upOf, writeMemberPersona } from "../prompts/roles.js";
+import { upOf } from "../prompts/roles.js";
 import { roleLabel, type RoleDistillSpec } from "../rack/rack-protocol.js";
-import {
-	isEmptyTeam,
-	reconcileApproval,
-	saveApproval,
-	type HireApplicant,
-	type HireRequest,
-	type HireRequestMember,
-} from "../team/approval.js";
-import { applyHire, authorize, locate } from "../team/authz.js";
+import type { HireApplicant, HireRequest } from "../team/approval.js";
+import { authorize, locate } from "../team/authz.js";
 import {
 	actingSuperiorOfDepartment,
 	ancestorManagersOf,
 	appointManager,
-	checkDepartments,
 	childDepartments,
 	createDepartment as createDepartmentEntry,
 	departmentAncestors,
@@ -26,21 +17,17 @@ import {
 	departmentDepth,
 	departmentLabel,
 	departmentOf,
-	directReportsOf,
 	isSameOrDirectChildDepartment,
 	membersOf,
 	moveInto,
 	moveMemberToDirect,
 	parentOf,
 } from "../team/department.js";
-import { evaluateHire } from "../team/hire.js";
 import {
 	addRecall,
-	cloneTeam,
 	dissolveDepartment,
 	expireRecalls,
 	fireMembers,
-	hireMembers,
 	RECALL_WINDOW_MS,
 	recallsOf,
 	loadTeam,
@@ -48,19 +35,11 @@ import {
 	removeDepartmentBoard,
 	restoreMember,
 	reviveDepartment,
-	saveTeam,
 	saveTeamNow,
-	validateHireMembers,
 	writeDepartmentBoard,
 } from "../team/team.js";
-import { isStaffRole, type Department, type Member, type Team } from "../team/types.js";
+import type { Department, Member, Team } from "../team/types.js";
 import { isUserDirectDispatch } from "./user-origin.js";
-import {
-	extractCloneKnowledge,
-	parseSessionJsonlEntries,
-	writeCloneSeedSessionFile,
-	type CloneSeedMeta,
-} from "./clone-seed.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
@@ -73,7 +52,15 @@ import {
 	vacate as vacateDepartment,
 	type HandoverItem,
 } from "./handover.js";
-import { messageFrom, type HireInput, type HireResult, type QueuedTask, type RuntimeHost } from "./runtime-types.js";
+import {
+	approveHireForHost,
+	hireForHost,
+	pendingApprovalForHost,
+	rejectHireForHost,
+	reviewHireApprovalForHost,
+	type HiringHooks,
+} from "./roster/hiring.js";
+import type { HireInput, HireResult, QueuedTask, RuntimeHost } from "./runtime-types.js";
 import { isNotificationStillValid, type QueuedFollowUp } from "./followup-batch.js";
 import {
 	type ArchiveFile,
@@ -93,9 +80,6 @@ import { inspectWorktreeValidity, isDepartmentWorktree, isScratchWorktree, type 
 
 /** Historical alias department names: they are not real departments; writing to their handover book only creates a black hole nobody replays. */
 const LEGACY_DIRECT_NAMES = new Set(["general", "全局", "默认"]);
-
-/** Retained members whose binding is changed by the new manager during hire intake; async rebind happens after publishHireResult returns synchronously. */
-const pendingHireRebinds = new WeakMap<HireResult, string[]>();
 
 /** Member identities actually resolved by this stop: `name` + the generation at the moment before the stop. */
 export interface StoppedTargetIdentity {
@@ -1273,505 +1257,40 @@ export class RosterController {
 		return Boolean(saved);
 	}
 
-	async hire(
+	private hiringHooks(): HiringHooks {
+		return {
+			teamBindingMap: (team) => this.teamBindingMap(team),
+			changedBindingNames: (departments, beforeBindings, exclude) =>
+				this.changedBindingNames(departments, beforeBindings, exclude),
+			refreshSubordinateBindings: (names) => this.refreshSubordinateBindings(names),
+		};
+	}
+
+	hire(
 		inputs: HireInput[],
 		applicant?: HireApplicant,
 		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
 	): Promise<HireResult> {
-		let staged: HireResult | HireRequest;
-		try {
-			staged = withStateLock(this.host.paths, () => this.stageHire(inputs, applicant));
-		} catch (error) {
-			return { ok: false, status: "error", message: (error as Error).message, members: [] };
-		}
-		if ("ok" in staged) return this.publishHireResult(staged, applicant, options);
-		this.host.onChange();
-		const pendingResult: HireResult = {
-			ok: false,
-			status: "pending",
-			requestId: staged.id,
-			message: `Hire request submitted, waiting for user approval (request ID ${staged.id}). Saved at ${this.host.paths.approval}; reopen the approval box with /steward status; the result comes back to your session once the user decides.`,
-			members: [],
-		};
-		if (options?.nonBlockingApproval) {
-			void this.reviewHireApproval(staged.id, options)
-				.then((decided) => {
-					if (decided && applicant) {
-						void this.host.replyToManager(applicant, decided.message);
-					}
-				})
-				.catch(() => {});
-			return pendingResult;
-		}
-		return (await this.reviewHireApproval(staged.id, options)) ?? pendingResult;
+		return hireForHost(this.host, this.hiringHooks(), inputs, applicant, options);
 	}
 
-	private resolveCloneSource(rawCloneFrom: string | undefined, applicant?: HireApplicant): string | undefined {
-		const raw = rawCloneFrom?.trim();
-		if (!raw) return undefined;
-		const lower = raw.toLowerCase();
-		if (!applicant) {
-			if (lower === "boss" || lower === "self" || lower === "me") return "boss";
-			const source = locate(this.host.team, raw);
-			if (!source) {
-				throw new Error(`Clone source "${raw}" does not exist or is not on the roster (cloneFrom must be "boss" or an active member)`);
-			}
-			return source.name;
-		}
-		if (lower === "self" || lower === "me" || raw === applicant.name) {
-			const selfMember = this.host.team.members[applicant.name];
-			if (!selfMember) throw new Error(`Clone source "${applicant.name}" does not exist or has left`);
-			return selfMember.name;
-		}
-		if (lower === "boss") {
-			throw new Error("Rejected: a manager can only clone itself or active members of its own/direct sub-departments, not boss");
-		}
-		const source = locate(this.host.team, raw);
-		if (!source) {
-			throw new Error(`Clone source "${raw}" does not exist or is not on the roster`);
-		}
-		const sourceDept = departmentOf(source);
-		const inScope = Boolean(
-			sourceDept &&
-			(sourceDept === applicant.department ||
-				departmentAncestors(this.host.team, sourceDept).some((anc) => anc.name === applicant.department)),
-		);
-		if (!inScope) {
-			throw new Error(`Rejected: a manager can only clone itself or active members of its own/direct sub-departments (${source.codename} is not under "${applicant.department}")`);
-		}
-		return source.name;
-	}
-
-	private stageHire(inputs: HireInput[], applicant?: HireApplicant): HireResult | HireRequest {
-		if (this.host.stopped) return { ok: false, status: "error", message: "steward is closed", members: [] };
-		this.host.reload();
-		if (inputs.length === 0) return { ok: false, status: "error", message: "hire needs at least one member", members: [] };
-		const existing = this.host.pendingHireBlock();
-		if (existing) return { ok: false, status: "error", message: existing, members: [] };
-
-		let pending: HireRequestMember[];
-		try {
-			pending = inputs.map((input) => {
-				const cloneFrom = this.resolveCloneSource(input.cloneFrom, applicant);
-				const cloneFocus = input.cloneFocus?.trim() ? input.cloneFocus.trim().slice(0, 300) : undefined;
-				const parentDepartment = input.parentDepartment?.trim() || undefined;
-				return {
-					...input,
-					role: input.role ?? ("worker" as const),
-					department: (input.department ?? "").trim(),
-					...(parentDepartment ? { parentDepartment } : { parentDepartment: undefined }),
-					...(cloneFrom ? { cloneFrom } : { cloneFrom: undefined }),
-					...(cloneFocus ? { cloneFocus } : { cloneFocus: undefined }),
-					...(input.temporary === true ? { temporary: true } : { temporary: undefined }),
-					...(typeof input.departmentTemporary === "boolean" ? { departmentTemporary: input.departmentTemporary } : { departmentTemporary: undefined }),
-				};
-			});
-			validateHireMembers(this.host.team, this.host.paths, pending);
-		} catch (error) {
-			return { ok: false, status: "error", message: (error as Error).message, members: [] };
-		}
-
-		const permission = applicant && this.managedHireBlock(applicant, pending);
-		if (permission) return { ok: false, status: "error", message: permission, members: [] };
-
-		const guard = checkDepartments(this.host.team, pending, { maxDepth: this.host.config.maxDepartmentDepth });
-		if (!guard.ok) return { ok: false, status: "error", message: guard.reason, members: [] };
-
-		const temporaryCount = pending.filter((p) => p.temporary === true).length;
-		const verdict = evaluateHire(this.host.team, this.host.config, pending.length, { temporaryCount });
-		if (!verdict.allowed) return { ok: false, status: "error", message: `hire refused: ${verdict.reason}`, members: [] };
-
-		if (!verdict.needsApproval) {
-			this.host.lastApproval = {
-				kind: "hire",
-				member: pending.map((p) => p.name).join(", "),
-				batch: pending.map((p) => p.name),
-				requestedAt: Date.now(),
-				outcome: "auto-approved",
-				detail: verdict.reason,
-			};
-			return this.admit(pending, verdict.reason);
-		}
-
-		return this.raiseRequest(pending, verdict.reason, applicant);
-	}
-
-	async reviewHireApproval(
+	reviewHireApproval(
 		requestId?: string,
 		options?: { notifyDirectSpan?: boolean },
 	): Promise<HireResult | undefined> {
-		const request = this.pendingApproval();
-		const prompt = this.host.options.requestHireApproval;
-		if (!request || (requestId && request.id !== requestId) || !prompt || this.host.approvalDialog || this.host.closing || this.host.stopped) {
-			return undefined;
-		}
-		const dialog = new AbortController();
-		this.host.approvalDialog = dialog;
-		try {
-			const decision = await prompt(request, dialog.signal);
-			if (decision === undefined || dialog.signal.aborted || this.host.closing) return undefined;
-			if (decision) return await this.approveHire(request.id, options);
-			const rejected = this.rejectHire("user rejected", request.id);
-			return { ...rejected, ok: false, status: rejected.ok ? "rejected" : "error", requestId: request.id, members: [] };
-		} finally {
-			this.host.approvalDialog = undefined;
-		}
-	}
-
-	private managedHireBlock(applicant: HireApplicant, members: HireRequestMember[]): string | undefined {
-		const member = this.host.team.members[applicant.name];
-		if (!member || member.name === "boss" || (member.generation ?? 1) !== applicant.generation) {
-			return "Rejected: the original applicant has left or changed identity";
-		}
-		const verdict = authorize(this.host.team, { from: member.name, action: "hire", department: applicant.department });
-		if (!verdict.ok) return verdict.reason ?? "Rejected: the original applicant has no hiring permission";
-		for (const entry of members) {
-			const targetDept = (entry.department ?? "").trim();
-			const parentDept = (entry.parentDepartment ?? "").trim();
-			if (targetDept === applicant.department) {
-				if (parentDept) {
-					return `Rejected: direct hiring in department "${applicant.department}" cannot specify parentDepartment`;
-				}
-				if (!isStaffRole(entry.role)) {
-					return "Rejected: an incumbent manager can only hire worker, reviewer or explorer for its own department";
-				}
-				continue;
-			}
-			if (!targetDept) {
-				return `Rejected: an incumbent manager can only hire for its own department "${applicant.department}" or direct sub-departments`;
-			}
-			const existingSub = departmentBy(this.host.team, targetDept);
-			if (existingSub) {
-				if ((existingSub.parent ?? "") !== applicant.department) {
-					return `Rejected: an incumbent manager can only hire for its own department "${applicant.department}" or direct sub-departments ("${targetDept}" is not your direct sub-department)`;
-				}
-				if (parentDept && parentDept !== applicant.department) {
-					return `Rejected: direct sub-department "${targetDept}" must have "${applicant.department}" as its parent`;
-				}
-				if (!isStaffRole(entry.role) && entry.role !== "manager") {
-					return "Rejected: sub-departments can only hire manager, worker, reviewer or explorer";
-				}
-				continue;
-			}
-			if (parentDept !== applicant.department) {
-				return `Rejected: a sub-department "${targetDept}" created by an incumbent manager must hang under its own department "${applicant.department}"`;
-			}
-			if (!isStaffRole(entry.role) && entry.role !== "manager") {
-				return "Rejected: sub-departments can only hire manager, worker, reviewer or explorer";
-			}
-		}
-		return undefined;
-	}
-
-	private raiseRequest(members: HireRequestMember[], reason: string, applicant?: HireApplicant): HireRequest {
-		const request: HireRequest = {
-			version: 1,
-			id: `hire-${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
-			kind: "hire",
-			status: "pending",
-			requestedAt: Date.now(),
-			reason,
-			first: isEmptyTeam(Object.keys(this.host.team.members).length),
-			members,
-			...(applicant ? { applicant } : {}),
-		};
-		saveApproval(this.host.paths, request);
-		this.host.approval = request;
-		return request;
+		return reviewHireApprovalForHost(this.host, this.hiringHooks(), requestId, options);
 	}
 
 	pendingApproval(): HireRequest | undefined {
-		this.host.approval = reconcileApproval(this.host.paths, this.host.config);
-		return this.host.approval?.status === "pending" ? this.host.approval : undefined;
+		return pendingApprovalForHost(this.host);
 	}
 
-	async approveHire(requestId?: string, options?: { notifyDirectSpan?: boolean }): Promise<HireResult> {
-		let result: HireResult;
-		let applicant: HireApplicant | undefined;
-		try {
-			result = withStateLock(this.host.paths, () => {
-				this.host.reload();
-				const request = this.pendingApproval();
-				if (!request || (requestId && request.id !== requestId)) {
-					return { ok: false, status: "error", message: "This hire request is no longer pending; use /steward status to check the latest state.", members: [] };
-				}
-				applicant = request.applicant;
-				const permission = request.applicant && this.managedHireBlock(request.applicant, request.members);
-				if (permission) return this.rejectRequest(request, permission);
-				const temporaryCount = request.members.filter((m) => m.temporary === true).length;
-				const recheck = evaluateHire(this.host.team, this.host.config, request.members.length, { temporaryCount });
-				if (!recheck.allowed) return this.rejectRequest(request, recheck.reason);
-				return this.admit(request.members, recheck.reason, { ...request, reason: recheck.reason });
-			});
-		} catch (error) {
-			return { ok: false, status: "error", message: (error as Error).message, members: [] };
-		}
-		return this.publishHireResult(result, applicant, options);
+	approveHire(requestId?: string, options?: { notifyDirectSpan?: boolean }): Promise<HireResult> {
+		return approveHireForHost(this.host, this.hiringHooks(), requestId, options);
 	}
 
 	rejectHire(note = "user rejected", requestId?: string): { ok: boolean; message: string } {
-		let result: { ok: boolean; message: string };
-		try {
-			result = withStateLock(this.host.paths, () => {
-				const request = this.pendingApproval();
-				if (!request || (requestId && request.id !== requestId)) {
-					return { ok: false, message: "This hire request is no longer pending; use /steward status to check the latest state." };
-				}
-				this.rejectRequest(request, note, "user");
-				return { ok: true, message: `Rejected ${request.id}: ${note}. No members from this batch were added.` };
-			});
-		} catch (error) {
-			return { ok: false, message: (error as Error).message };
-		}
-		this.host.onChange();
-		return result;
-	}
-
-	private rejectRequest(
-		request: HireRequest,
-		note: string,
-		decidedBy: "user" | "recheck" = "recheck",
-	): HireResult {
-		const rejected: HireRequest = { ...request, status: "rejected", decidedAt: Date.now(), decidedBy, note };
-		saveApproval(this.host.paths, rejected);
-		this.host.approval = rejected;
-		return { ok: false, status: "rejected", requestId: request.id, message: `Request ${request.id} was not approved: ${note}`, members: [] };
-	}
-
-	private admit(pending: HireRequestMember[], detail: string, request?: HireRequest): HireResult {
-		// Not a bare `structuredClone`: staging the batch on a deep copy must keep every name-keyed table null-prototype, or a prototype-key
-		// member name reads as an inherited function and the validator rejects a whole batch as "member already exists".
-		const team = cloneTeam(this.host.team);
-		const beforeBindings = this.teamBindingMap(team);
-		const warnings: string[] = [];
-		let added: Member[];
-		try {
-			added = applyHire(team, this.host.paths, pending, hireMembers, { maxDepth: this.host.config.maxDepartmentDepth, warnings });
-		} catch (error) {
-			const reason = (error as Error).message;
-			return request ? this.rejectRequest(request, reason) : { ok: false, status: "error", message: reason, members: [] };
-		}
-		// A vacant seat left unseated (manager-role member without an explicit appointment) is reported, not filled silently.
-		for (const warning of warnings) this.host.onWarning(warning);
-		if (request) for (const member of added) member.hireRequestId = request.id;
-		try {
-			saveTeam(this.host.paths, team, { requireCurrent: true });
-		} catch (error) {
-			return { ok: false, status: "error", message: (error as Error).message, members: [] };
-		}
-		this.host.team = team;
-		const rebindNames = this.changedBindingNames(
-			team.departments.map((dept) => dept.name),
-			beforeBindings,
-			added.map((member) => member.name),
-		);
-		const hired = added.map(({ name }) => team.members[name]!);
-		if (request) {
-			const approved: HireRequest = { ...request, status: "approved", decidedAt: Date.now(), decidedBy: "user" };
-			saveApproval(this.host.paths, approved);
-			this.host.approval = approved;
-			const batch = hired.map((member) => member.name);
-			this.host.lastApproval = { kind: "hire", member: batch.join(", "), batch, requestedAt: request.requestedAt, outcome: "approved", detail };
-		}
-		const personas = new Map(pending.map((p) => [p.name, p.persona?.trim()]));
-		const pendingByName = new Map(pending.map((p) => [p.name, p]));
-		const cloneNotes: string[] = [];
-		for (const member of hired) {
-			const persona = personas.get(member.name);
-			if (persona) writeMemberPersona(this.host.paths, member.name, persona);
-			const reqItem = pendingByName.get(member.name);
-			if (reqItem?.cloneFrom) {
-				const note = this.seedClonedMemberSession(team, member, reqItem.cloneFrom, reqItem.cloneFocus);
-				if (note) cloneNotes.push(note);
-			}
-		}
-		const who = hired.map((m) => `${m.codename}(${m.name})`).join(", ");
-		// The model-facing receipt (hire's message) must be English: `departmentLabel` defaults to zh, so "en" is passed explicitly.
-		const deptLabels = [...new Set(pending.map((p) => departmentLabel({ department: p.department ?? "" }, "en")))];
-		const targetSummary = deptLabels.join(" / ");
-		const cloneSuffix = cloneNotes.length > 0 ? `\n${cloneNotes.join("\n")}` : "";
-		const result: HireResult = {
-			ok: true,
-			status: "admitted",
-			requestId: request?.id,
-			message: `hired ${hired.length}: ${who} → ${targetSummary} (${detail})${cloneSuffix}`,
-			members: hired,
-		};
-		if (rebindNames.length > 0) pendingHireRebinds.set(result, rebindNames);
-		return result;
-	}
-
-	private seedClonedMemberSession(
-		team: Team,
-		member: Member,
-		cloneFrom: string,
-		cloneFocus?: string,
-	): string | undefined {
-		let sourceEntries: readonly unknown[];
-		let parentSession: string | undefined;
-		let meta: CloneSeedMeta;
-		let sourceLabel: string;
-
-		if (cloneFrom === "boss") {
-			sourceEntries = this.host.options.getBossSessionEntries?.() ?? [];
-			parentSession = this.host.options.getBossSessionFile?.();
-			sourceLabel = "boss";
-			meta = {
-				sourceName: "boss",
-				sourceCodename: "boss",
-				sourceRole: "boss",
-				targetName: member.name,
-				targetCodename: member.codename,
-				targetRole: member.role,
-				...(cloneFocus ? { cloneFocus } : {}),
-			};
-		} else {
-			const sourceMember = team.members[cloneFrom];
-			if (!sourceMember) {
-				return `[clone hint] Clone source ${cloneFrom} of ${member.codename}(${member.name}) has left; created as a fresh blank session.`;
-			}
-			sourceEntries = parseSessionJsonlEntries(sourceMember.sessionFile);
-			parentSession = sourceMember.sessionFile;
-			sourceLabel = `${sourceMember.codename}(${sourceMember.name})`;
-			meta = {
-				sourceName: sourceMember.name,
-				sourceCodename: sourceMember.codename,
-				sourceRole: sourceMember.role,
-				targetName: member.name,
-				targetCodename: member.codename,
-				targetRole: member.role,
-				...(cloneFocus ? { cloneFocus } : {}),
-			};
-		}
-
-		try {
-			const knowledge = extractCloneKnowledge(sourceEntries, meta, {
-				inlineTokenLimit: this.host.config.cloneInlineTokenLimit,
-			});
-			if (knowledge.empty) {
-				return `[clone hint] ${member.codename}(${member.name}): source ${sourceLabel} has no inherit-able read-only research yet; created as a fresh session.`;
-			}
-			writeCloneSeedSessionFile(member.sessionFile, this.host.cwd, parentSession, knowledge, meta);
-			const summaryParts: string[] = [];
-			if (knowledge.readCount > 0) summaryParts.push(`${knowledge.readCount} read-only record(s)`);
-			if (knowledge.conclusionCount > 0) summaryParts.push(`${knowledge.conclusionCount} recent conclusion(s)`);
-			if (summaryParts.length === 0) summaryParts.push("inherited knowledge");
-			if (knowledge.needsCompaction) {
-				return `[clone inherit] ${member.codename}(${member.name}) distilled knowledge from ${sourceLabel} (${summaryParts.join(" + ")}, ~${knowledge.estimatedTokens} tokens > 50k; compressed by its own model via Pi on first start).`;
-			}
-			return `[clone inherit] ${member.codename}(${member.name}) inherited knowledge from ${sourceLabel} (${summaryParts.join(" + ")}, ~${knowledge.estimatedTokens} tokens).`;
-		} catch (error) {
-			return `[clone warning] Failed to write cloned knowledge for ${member.codename}(${member.name}); degraded to a blank session: ${(error as Error).message}`;
-		}
-	}
-
-	private publishHireResult(
-		result: HireResult,
-		applicant?: HireApplicant,
-		options?: { notifyDirectSpan?: boolean },
-	): HireResult {
-		for (const member of result.members) {
-			this.host.wire(member);
-			this.host.tracker.markAlive(member.name);
-		}
-		const rebindNames = pendingHireRebinds.get(result) ?? [];
-		pendingHireRebinds.delete(result);
-		// Intake must return synchronously: write the retained members' static bindings into the pool first, then reconnect sessions in the background.
-		for (const name of rebindNames) {
-			const member = this.host.team.members[name];
-			if (member) this.host.wire(member);
-		}
-		if (rebindNames.length > 0) void this.refreshSubordinateBindings(rebindNames);
-		if (result.members.length > 0) {
-			const actor = applicant?.name ?? "boss";
-			const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
-			this.host.emitViz({
-				kind: "roster_event",
-				action: "hired",
-				names: result.members.map((m) => m.name),
-				actor,
-				actorLabel,
-				details: result.members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
-			});
-			if (actor !== "boss") this.host.markBossExternalStateChange();
-			this.host.broadcastMemberContexts(false);
-			if (result.ok && result.status === "admitted") {
-				const hiredPermanent = result.members.some((m) => !m.temporary);
-				const directCount = directReportsOf(this.host.team, actor).filter((m) => !m.temporary).length;
-				const maxDepth = this.host.config.maxDepartmentDepth;
-				const remindThreshold = this.host.config.directSpanRemindThreshold;
-				if (hiredPermanent && remindThreshold > 0 && directCount >= remindThreshold) {
-					if (actor === "boss" && maxDepth >= 1) {
-						result = {
-							...result,
-							message: `${result.message}\n[org suggestion] You now have ${directCount} direct members (≥${remindThreshold}); Before dispatch, group idle staff by function via dept({ action: "create", name, manager, members }) (or hiring by department directly via hire({ departments: [...] })), letting each manager coordinate its own department.`,
-						};
-					} else if (actor !== "boss") {
-						const actorMember = this.host.team.members[actor];
-						const actorDept = actorMember ? departmentOf(actorMember) : "";
-						if (actorDept && departmentDepth(this.host.team, actorDept) < maxDepth) {
-							result = {
-								...result,
-								message: `${result.message}\n[org suggestion] You now have ${directCount} direct reports (≥${remindThreshold}); Before dispatch, group idle staff within "${actorDept}" into sub-departments by function via dept({ action: "create", name, manager, members }) (or create sub-departments directly with hire({ departments: [...] })) to reduce your span of control.`,
-							};
-						}
-					}
-					if (options?.notifyDirectSpan !== false) {
-						this.notifyDirectSpanOverflow(actor, directCount, maxDepth, remindThreshold);
-					}
-				}
-			}
-		}
-		this.host.onChange();
-		return result;
-	}
-
-	/**
-	 * When some lead (boss or a manager not yet at the hierarchy limit) reaches the configured threshold of direct subordinates after hire and still has direct members not placed in any department,
-	 * deliver a department-splitting reminder to that model as the steward system (prefer placing all in departments and keeping some direct subordinates only when really necessary).
-	 */
-	private notifyDirectSpanOverflow(actor: string, directCount: number, maxDepth: number, remindThreshold: number): void {
-		if (this.host.stopped || this.host.closing) return;
-		const thresholdLabel = remindThreshold >= 2 ? `more than ${remindThreshold - 1} member(s)` : "reached 1 member";
-		if (actor === "boss") {
-			if (maxDepth < 1) return;
-			const unassignedDirect = membersOf(this.host.team, "").filter((m) => !m.temporary);
-			if (unassignedDirect.length === 0) return;
-			const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
-			const prompt =
-				`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you (${directCount} in total; ${unassignedDirect.length} not assigned to any department: ${directList}). ` +
-				`Before dispatch, group idle staff into departments by function (use dept({ action: "create", name, manager, members }) to create a department and appoint a manager, or dept({ action: "move", ... }) to consolidate into existing departments; do not use code module names as department names). ` +
-				`Route new work through managers. Let in-flight tasks finish before moving their owners.`;
-			this.host.emitViz({
-				kind: "message",
-				from: "system",
-				to: "boss",
-				messageKind: "system",
-				summary: `Direct reports ${thresholdLabel} (${directCount}); suggest department split`,
-			});
-			this.host.deliverBossDirect(messageFrom("steward", prompt), true);
-			return;
-		}
-		const actorMember = this.host.team.members[actor];
-		const actorDept = actorMember ? departmentOf(actorMember) : "";
-		if (!actorDept || departmentDepth(this.host.team, actorDept) >= maxDepth) return;
-		if (this.host.stoppingMembers.has(actor) || this.host.pausedTarget(actor)) return;
-		const unassignedDirect = membersOf(this.host.team, actorDept).filter((m) => m.name !== actor && !m.temporary);
-		if (unassignedDirect.length === 0) return;
-		const directList = unassignedDirect.map((m) => `${m.codename}(${m.name}, ${m.role})`).join(", ");
-		const prompt =
-			`[span reminder] After this hire you have ${thresholdLabel} reporting directly to you in "${actorDept}" (${directCount} in total; ${unassignedDirect.length} not assigned to sub-departments: ${directList}). ` +
-			`Before dispatch, group idle staff into sub-departments by function (use dept({ action: "create", name, manager, members }) to create a sub-department and appoint a sub-manager, or dept({ action: "move", ... }) to consolidate into existing sub-departments). ` +
-			`Route new work through managers. Let in-flight tasks finish before moving their owners.`;
-		this.host.emitViz({
-			kind: "message",
-			from: "system",
-			to: actor,
-			messageKind: "system",
-			department: actorDept,
-			summary: `Direct reports of "${actorDept}" ${thresholdLabel} (${directCount}); suggest sub-department split`,
-		});
-		void this.host.pool.insert(actor, messageFrom("steward", prompt), undefined, "steer").catch(() => {});
+		return rejectHireForHost(this.host, note, requestId);
 	}
 
 	/**
