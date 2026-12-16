@@ -154,7 +154,8 @@ export function mergeRawConfigs(
 		const combinedAcc: Record<string, unknown> = { ...baseAcc };
 		for (const [field, value] of Object.entries(overAcc)) {
 			if (field === "exemptGlobs" && value === null) {
-				delete combinedAcc.exemptGlobs;
+				// Keep the null sentinel: pickAcceptance treats an explicit null as clearing the upper layer's exemption.
+				combinedAcc.exemptGlobs = null;
 			} else if (value !== undefined) {
 				combinedAcc[field] = value;
 			}
