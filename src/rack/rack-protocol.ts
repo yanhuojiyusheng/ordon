@@ -428,6 +428,16 @@ export type RackEvent =
 	| { kind: "tool_start"; tool: string; args?: unknown; generation?: number }
 	| { kind: "tool_update"; tool: string; generation?: number }
 	| { kind: "tool_end"; tool: string; isError: boolean; generation?: number }
+	/** Host-verified bash check observation emitted after a trustworthy verification command finishes so results can be bound to the live worktree fingerprint. */
+	| {
+			kind: "verification_observed";
+			generation?: number;
+			command: string;
+			cwd: string;
+			ok: boolean;
+			durationMs: number;
+			outputTail?: string;
+	  }
 	| { kind: "agent_start"; generation?: number }
 	| { kind: "agent_end"; generation?: number }
 	| { kind: "waiting"; generation?: number }
@@ -606,6 +616,7 @@ const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	tool_start: true,
 	tool_update: true,
 	tool_end: true,
+	verification_observed: true,
 	agent_start: true,
 	agent_end: true,
 	waiting: true,

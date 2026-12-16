@@ -15,6 +15,9 @@ import {
 	normalizeTaskAcceptanceStrict,
 	type TaskAcceptanceSpec,
 } from "./acceptance.js";
+import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { formatVerificationBlock } from "./verification.js";
+import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
 import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
@@ -2468,9 +2471,24 @@ export class TaskController {
 				const taskNotesBlock = rec.notes && rec.notes.length > 0
 					? `\n\n[TASK NOTES]\n${formatNumberedNotes(rec.notes)}`
 					: "";
+				const verLedger = readTaskVerification(this.host.paths, rec.taskId);
+				const verWt = this.host.worktreeOf(rec.taskId);
+				const verBlockText =
+					verLedger.entries.length > 0 || (rec.acceptance?.checks?.length ?? 0) > 0
+						? formatVerificationBlock({
+								entries: verLedger.entries,
+								liveFingerprint:
+									verWt && existsSync(verWt.path)
+										? computeWorktreeContentFingerprint(verWt.path)
+										: rec.acceptanceState?.contentFingerprint,
+								requiredChecks: rec.acceptance?.checks,
+								now,
+							})
+						: "";
+				const verificationBlock = verBlockText ? `\n\n${verBlockText}` : "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
@@ -3940,8 +3958,9 @@ export class TaskController {
 			};
 		}
 
-		// Unconditionally reclaim any disposable experimental scratch worktrees created for this task (even for non-isolated single-writer tasks).
+		// Unconditionally reclaim any disposable experimental scratch worktrees and verification cache for this task.
 		this.host.worktrees.cleanupScratchWorktrees((entry) => entry.ownerTaskId === cleanId);
+		clearTaskVerification(this.host.paths, cleanId);
 
 		const remainingForTarget = this.assignedTasksOf(target);
 		this.host.refreshMemberPlanStatus(target);

@@ -1,0 +1,421 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
+import { hireMembers, saveTeam } from "../../src/team/team.js";
+import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
+import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { readTaskLedger } from "../../src/workflow/task-store.js";
+import {
+	findReusableVerificationPass,
+	formatVerificationBlock,
+	isRecognizedVerificationCommand,
+	isTrustworthyVerificationCommand,
+} from "../../src/workflow/verification.js";
+import { readTaskVerification, verificationFileOf } from "../../src/workflow/verification-store.js";
+
+const tmpDirs: string[] = [];
+const runtimes: StewardRuntime[] = [];
+
+afterEach(async () => {
+	while (runtimes.length > 0) {
+		const rt = runtimes.pop()!;
+		try {
+			await rt.stopAndWait();
+		} catch {
+			// Ignore teardown errors.
+		}
+	}
+	for (const dir of tmpDirs.splice(0)) {
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Ignore cleanup errors.
+		}
+	}
+});
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+}
+
+function freshGitRepo(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+	tmpDirs.push(dir);
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.name", "Test User");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(join(dir, "package.json"), '{"name":"demo","version":"1.0.0"}\n', "utf8");
+	writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n", "utf8");
+	writeFileSync(join(dir, "src/store.ts"), "export const version = 1;\n", "utf8");
+	gitIn(dir, "add", ".");
+	gitIn(dir, "commit", "-m", "init");
+	return dir;
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 8_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (pred()) return;
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	throw new Error(`Timed out waiting for ${label}`);
+}
+
+it("verification classifiers: accepts clean verification commands and rejects exit-code spoofing or env bypasses", () => {
+	expect(isTrustworthyVerificationCommand("pnpm exec tsc --noEmit")).toBe(true);
+	expect(isTrustworthyVerificationCommand("pnpm vitest run test/workflow/acceptance-pipeline.test.ts")).toBe(true);
+	expect(isTrustworthyVerificationCommand("cargo clippy --all-targets")).toBe(true);
+
+	// Tampering / compound shell tricks must be rejected
+	expect(isTrustworthyVerificationCommand("pnpm exec tsc --noEmit || true")).toBe(false);
+	expect(isTrustworthyVerificationCommand("pnpm test; true")).toBe(false);
+	expect(isTrustworthyVerificationCommand("pnpm test && echo ok")).toBe(false);
+	expect(isTrustworthyVerificationCommand("SKIP_TESTS=1 pnpm test")).toBe(false);
+	expect(isTrustworthyVerificationCommand("NODE_OPTIONS=--inspect pnpm test")).toBe(false);
+	expect(isTrustworthyVerificationCommand("git push origin master")).toBe(false);
+	expect(isTrustworthyVerificationCommand("pnpm test > /dev/null")).toBe(false);
+
+	// Recognized commands (even without explicit acceptance.checks) vs arbitrary commands
+	expect(isRecognizedVerificationCommand("pnpm exec tsc --noEmit")).toBe(true);
+	expect(isRecognizedVerificationCommand("biome lint src")).toBe(true);
+	expect(isRecognizedVerificationCommand("pytest -q")).toBe(true);
+	expect(isRecognizedVerificationCommand("go test ./...")).toBe(true);
+	expect(isRecognizedVerificationCommand("node scripts/check-docs.mjs")).toBe(true);
+	expect(isRecognizedVerificationCommand("cat README.md")).toBe(false);
+	expect(isRecognizedVerificationCommand("node scripts/custom-verify.mjs", ["node scripts/custom-verify.mjs"])).toBe(true);
+
+	const now = 2_000_000;
+	const entries = [
+		{
+			command: "pnpm exec tsc --noEmit",
+			normalizedCommand: "pnpm exec tsc --noEmit",
+			relCwd: ".",
+			fingerprint: "fp-aaa",
+			ok: true,
+			exitCode: 0,
+			durationMs: 900,
+			source: "worker" as const,
+			actor: "hai",
+			summary: [{ name: "TypeScript", status: "PASS" }],
+			at: now - 42_000,
+		},
+	];
+	expect(findReusableVerificationPass(entries, "  pnpm  exec   tsc --noEmit ", "fp-aaa")?.actor).toBe("hai");
+	expect(findReusableVerificationPass(entries, "pnpm exec tsc --noEmit", "fp-bbb")).toBeUndefined();
+
+	const freshBlock = formatVerificationBlock({ entries, liveFingerprint: "fp-aaa", now });
+	expect(freshBlock).toContain("[Verification]");
+	expect(freshBlock).toContain("Content fingerprint: fp-aaa");
+	expect(freshBlock).toContain("TypeScript");
+	expect(freshBlock).toContain("PASS · 42s ago, worker:hai");
+
+	const staleBlock = formatVerificationBlock({ entries, liveFingerprint: "fp-bbb", now });
+	expect(staleBlock).toContain("STALE (worktree changed");
+});
+
+it("worktree content fingerprint changes on unstaged, staged, untracked, lockfile, and HEAD mutations", () => {
+	const dir = freshGitRepo("verify-fp");
+	const fp0 = computeWorktreeContentFingerprint(dir);
+	expect(fp0).toBeTruthy();
+	expect(computeWorktreeContentFingerprint(dir)).toBe(fp0);
+
+	// 1) Unstaged modification
+	writeFileSync(join(dir, "src/store.ts"), "export const version = 2;\n", "utf8");
+	const fpUnstaged = computeWorktreeContentFingerprint(dir);
+	expect(fpUnstaged).not.toBe(fp0);
+
+	// 2) Staging the modification changes staged vs unstaged split
+	gitIn(dir, "add", "src/store.ts");
+	const fpStaged = computeWorktreeContentFingerprint(dir);
+	expect(fpStaged).not.toBe(fpUnstaged);
+
+	// 3) Untracked new file + content change
+	writeFileSync(join(dir, "src/new-helper.ts"), "export const a = 1;\n", "utf8");
+	const fpUntracked1 = computeWorktreeContentFingerprint(dir);
+	expect(fpUntracked1).not.toBe(fpStaged);
+	writeFileSync(join(dir, "src/new-helper.ts"), "export const a = 2;\n", "utf8");
+	const fpUntracked2 = computeWorktreeContentFingerprint(dir);
+	expect(fpUntracked2).not.toBe(fpUntracked1);
+
+	// 4) Lockfile change
+	writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.1'\n", "utf8");
+	const fpLock = computeWorktreeContentFingerprint(dir);
+	expect(fpLock).not.toBe(fpUntracked2);
+
+	// 5) Committing advances HEAD
+	gitIn(dir, "add", ".");
+	gitIn(dir, "commit", "-m", "feat: update");
+	const fpHead = computeWorktreeContentFingerprint(dir);
+	expect(fpHead).not.toBe(fpLock);
+});
+
+it("E2E Option A reuse & invalidation: Worker bash pass skips redundant host acceptance run, surfaces in worktree show/reviewOf/get_task, and invalidates on edit", async () => {
+	const dir = freshGitRepo("verify-e2e-reuse");
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-verify-e2e",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>>>();
+	const boundDirs = new Map<string, string>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string }>();
+		gates.set(name, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	// Write a tiny check script outside the repo that counts how many times host actually executes it
+	const counterFile = join(dir, ".pi/steward/host-run-count.txt");
+	const checkScript = join(dir, ".pi/steward/run-check.mjs");
+	writeFileSync(counterFile, "", "utf8");
+	writeFileSync(
+		checkScript,
+		`import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(counterFile)}, "x");\nconsole.log("Tests  12 passed (12)");\n`,
+		"utf8",
+	);
+	const checkCmd = `node ${checkScript}`;
+
+	const task = await rt.createTask("hai", "Update store version", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			checks: [checkCmd],
+			review: "required",
+		},
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	const wtDir = boundDirs.get("hai")!;
+	writeFileSync(join(wtDir, "src/store.ts"), "export const version = 2;\n", "utf8");
+
+	// Simulate Worker running the exact check command via bash (observed by rack -> host)
+	const observe = (
+		rt as unknown as {
+			observeMemberVerification: (
+				member: string,
+				active: (typeof rt.team.members)[string],
+				event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+			) => void;
+		}
+	).observeMemberVerification.bind(rt);
+	observe("hai", rt.team.members.hai!, {
+		command: checkCmd,
+		cwd: wtDir,
+		ok: true,
+		durationMs: 420,
+		outputTail: "Tests  12 passed (12)\n",
+	});
+
+	// Worker delivers WITHOUT touching any file afterwards -> host acceptance MUST reuse cached pass (0 host runs!)
+	const delFields = { summary: "Updated version to 2" };
+	const delRes = await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-reuse-1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: delFields,
+		body: renderDeliverableBody(delFields),
+	});
+	expect(delRes.ok).toBe(true);
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+
+	// Wait for auto-dispatched reviewer `yu` (acceptance check skipped host execution completely!)
+	await waitUntil(() => gates.has("yu"), 8_000, "yu review start");
+	expect(readFileSync(counterFile, "utf8")).toBe("");
+
+	// `worktree show`, `get_task` (Boss + Member), and reviewer's `reviewOf` contract all surface `[Verification]`
+	const wtShow = rt.inspectWorktree(task.taskId, { detail: "summary" });
+	expect(wtShow.ok).toBe(true);
+	expect(wtShow.message).toContain("[Verification]");
+	expect(wtShow.message).toContain("Content fingerprint:");
+	expect(wtShow.message).toContain("Vitest");
+	expect(wtShow.message).toContain("worker:hai");
+
+	const bossTaskView = rt.getTaskText({ taskId: task.taskId });
+	expect(bossTaskView).toContain("[Verification]");
+	expect(bossTaskView).toContain("worker:hai");
+
+	const memberTaskView = readMemberTasksFromDisk(rt.paths.root, "hai", "worker", task.taskId);
+	expect(memberTaskView).toContain("[Verification]");
+
+	const reviewTaskId = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.reviewTaskId;
+	expect(reviewTaskId).toBeTruthy();
+	const reviewBody = readTaskLedger(rt.paths).get(reviewTaskId!)?.text ?? "";
+	expect(reviewBody).toContain("[Verification]");
+	expect(reviewBody).toContain("Vitest");
+
+	// Reviewer approves -> `[ACCEPT]` card clearly notes `(cached · worker)`!
+	const revFields = { summary: "Accepted: clean change." };
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "del-yu-reuse",
+		generation: 1,
+		taskId: reviewTaskId!,
+		fields: revFields,
+		body: renderDeliverableBody(revFields),
+	});
+	gates.get("yu")!.resolve({ status: "done", text: "ok" });
+
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT]")), 5_000, "[ACCEPT] cached card");
+	const acceptMsg = bossMessages.find((m) => m.includes("[ACCEPT]"))!;
+	expect(acceptMsg).toContain("12/12 (cached · worker)");
+
+	// Now rework and modify a file WITHOUT re-running bash -> fingerprint changes -> cache INVALIDATES and host MUST run check freshly!
+	gates.delete("hai");
+	gates.delete("yu");
+	const rw = await rt.reworkTask("boss", task.taskId, "Bump to version 3");
+	expect(rw.ok, rw.message).toBe(true);
+	await waitUntil(() => gates.has("hai"), 5_000, "hai v2");
+	writeFileSync(join(wtDir, "src/store.ts"), "export const version = 3;\n", "utf8");
+
+	// Before delivering, `worktree show` already flags the old pass as STALE!
+	const staleShow = rt.inspectWorktree(task.taskId, { detail: "summary" });
+	expect(staleShow.message).toContain("STALE (worktree changed");
+
+	const del2Fields = { summary: "Updated to 3", reworkResponse: "Bumped version to 3" };
+	const del2 = await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-reuse-2",
+		generation: 1,
+		taskId: task.taskId,
+		expectedVersion: 2,
+		fields: del2Fields,
+		body: renderDeliverableBody(del2Fields),
+	});
+	expect(del2.ok, del2.text).toBe(true);
+	gates.get("hai")!.resolve({ status: "done", text: "v2" });
+
+	await waitUntil(() => gates.has("yu"), 8_000, "yu review v2");
+	// Host ran the check freshly ONCE because the worktree fingerprint changed!
+	expect(readFileSync(counterFile, "utf8")).toBe("x");
+	expect(readTaskVerification(rt.paths, task.taskId).entries.some((e) => e.source === "host" && e.ok)).toBe(true);
+
+	// Settle and verify per-task verification cache file is cleaned up on finish_task
+	const rev2Id = readTaskLedger(rt.paths).get(task.taskId)!.acceptanceState!.reviewTaskId!;
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "del-yu-reuse-2",
+		generation: 1,
+		taskId: rev2Id,
+		fields: { summary: "Accepted v2" },
+		body: renderDeliverableBody({ summary: "Accepted v2" }),
+	});
+	gates.get("yu")!.resolve({ status: "done", text: "ok2" });
+	await new Promise((r) => setTimeout(r, 50));
+
+	const fin = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
+	expect(fin.ok, fin.message).toBe(true);
+	expect(existsSync(verificationFileOf(rt.paths.root, task.taskId))).toBe(false);
+});
+
+it("E2E Option 2: tasks without acceptance.checks automatically capture recognized checks for worktree show and manual reviewOf", async () => {
+	const dir = freshGitRepo("verify-e2e-auto");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-verify-auto",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>>>();
+	const boundDirs = new Map<string, string>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string }>();
+		gates.set(name, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	const task = await rt.createTask("hai", "Small fix without acceptance.checks", undefined, undefined, {
+		isolate: true,
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	const wtDir = boundDirs.get("hai")!;
+	writeFileSync(join(wtDir, "src/store.ts"), "export const version = 9;\n", "utf8");
+
+	const observe = (
+		rt as unknown as {
+			observeMemberVerification: (
+				member: string,
+				active: (typeof rt.team.members)[string],
+				event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+			) => void;
+		}
+	).observeMemberVerification.bind(rt);
+	observe("hai", rt.team.members.hai!, {
+		command: "pnpm exec tsc --noEmit",
+		cwd: wtDir,
+		ok: true,
+		durationMs: 1_200,
+		outputTail: "",
+	});
+
+	const delRes = await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-auto-1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Updated to 9" },
+		body: renderDeliverableBody({ summary: "Updated to 9" }),
+	});
+	expect(delRes.ok).toBe(true);
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+
+	const show = rt.inspectWorktree(task.taskId, { detail: "summary" });
+	expect(show.message).toContain("[Verification]");
+	expect(show.message).toContain("TypeScript");
+	expect(show.message).toContain("PASS");
+
+	// Manual `create_task({ reviewOf })` automatically injects the valid `[Verification]` block!
+	const rev = await rt.createTask("yu", "", undefined, undefined, { reviewOf: task.taskId });
+	const revBody = readTaskLedger(rt.paths).get(rev.taskId)?.text ?? "";
+	expect(revBody).toContain("[Verification]");
+	expect(revBody).toContain("TypeScript");
+	expect(revBody).toContain("worker:hai");
+});

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import {
 	loadConfigForHost,
 	patchConfigFile,
@@ -45,8 +45,25 @@ import {
 	type TaskAcceptanceSpec,
 	type TaskAcceptanceState,
 } from "./acceptance.js";
-import { AcceptanceRunner, captureWorktreeFingerprint, computeWorktreeDrift } from "./acceptance-runner.js";
-import { BgTaskManager, captureBgGitSnapshot, type BgTaskActionResult, type BgTaskCompletionEvent } from "./bg-tasks.js";
+import {
+	AcceptanceRunner,
+	captureWorktreeFingerprint,
+	computeWorktreeContentFingerprint,
+	computeWorktreeDrift,
+} from "./acceptance-runner.js";
+import {
+	BgTaskManager,
+	captureBgGitSnapshot,
+	extractBgCheckSummary,
+	type BgTaskActionResult,
+	type BgTaskCompletionEvent,
+} from "./bg-tasks.js";
+import {
+	formatVerificationBlock,
+	isTrustworthyVerificationCommand,
+	type VerificationSource,
+} from "./verification.js";
+import { readTaskVerification, recordTaskVerification } from "./verification-store.js";
 import { deriveTaskTitle, extractTaskGoal, formatTaskBrief, makeStoredBrief, normalizeTaskTitle, type TaskBrief, type TaskPatchInput } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
@@ -776,6 +793,10 @@ export class StewardRuntime {
 					...(event.thinkingLevel ? { thinkingLevel: event.thinkingLevel } : {}),
 					...(event.fallback ? { fallback: true } : {}),
 				});
+				return;
+			}
+			if (event.kind === "verification_observed") {
+				this.observeMemberVerification(member, active, event);
 				return;
 			}
 			if (event.kind === "turn_trace") {
@@ -2787,6 +2808,30 @@ export class StewardRuntime {
 	private handleBgTaskComplete(event: BgTaskCompletionEvent): void {
 		if (this.closing || this.stopped) return;
 		const { task, receiptText } = event;
+		if (
+			task.taskId &&
+			!task.taintedByMerge &&
+			(task.status === "passed" || task.status === "failed") &&
+			isTrustworthyVerificationCommand(task.command)
+		) {
+			const fp = computeWorktreeContentFingerprint(task.dir);
+			if (fp) {
+				const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
+				recordTaskVerification(this.paths, task.taskId, {
+					command: task.command,
+					relCwd: ".",
+					fingerprint: fp,
+					ok: task.status === "passed",
+					exitCode: task.exitCode ?? null,
+					durationMs: Math.max(0, (task.finishedAt ?? Date.now()) - task.startedAt),
+					source: "bg",
+					actor: task.owner,
+					...(bgSummary.length > 0 ? { summary: bgSummary } : {}),
+					...(task.logFile ? { logPath: relative(this.cwd, task.logFile) } : {}),
+					at: task.finishedAt ?? Date.now(),
+				});
+			}
+		}
 		if (this.completedBgReceiptIds.has(task.id) || this.acknowledgedBgTasks.has(task.id)) return;
 		if (this.completedBgReceiptIds.size >= 256) {
 			const oldest = this.completedBgReceiptIds.values().next();
@@ -3360,6 +3405,52 @@ export class StewardRuntime {
 			});
 	}
 
+	private observeMemberVerification(
+		member: string,
+		active: Member,
+		event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+	): void {
+		if (this.closing || this.stopped) return;
+		if (!isTrustworthyVerificationCommand(event.command)) return;
+		const trackedTaskId = this.tracker.get(member)?.taskId;
+		let rec = trackedTaskId ? this.assignedTasks.get(trackedTaskId) : undefined;
+		if (!rec || rec.target !== member) {
+			const activeOwn = this.assignedTasksOf(member).filter(
+				(r) => !r.waitingDependency && (r.state === "active" || r.state === "queued"),
+			);
+			if (activeOwn.length === 1) rec = activeOwn[0];
+		}
+		if (!rec) return;
+		const targetTaskId = rec.reviewOf || rec.taskId;
+		const source: VerificationSource =
+			rec.reviewOf || active.role === "reviewer" ? "reviewer" : "worker";
+		const wt = this.worktreeOf(targetTaskId);
+		const baseRoot = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : this.cwd;
+		const canonicalBase = resolve(baseRoot);
+		const canonicalCwd = resolve(event.cwd || baseRoot);
+		if (canonicalCwd !== canonicalBase && !canonicalCwd.startsWith(`${canonicalBase}/`)) {
+			// Command ran outside the target worktree (e.g. another directory); never bind its result to this worktree.
+			return;
+		}
+		const relCwd = canonicalCwd === canonicalBase ? "." : relative(canonicalBase, canonicalCwd).replace(/\\/g, "/");
+		const fingerprint = computeWorktreeContentFingerprint(canonicalBase);
+		if (!fingerprint) return;
+		const exitCode = event.ok ? 0 : 1;
+		const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
+		recordTaskVerification(this.paths, targetTaskId, {
+			command: event.command,
+			relCwd,
+			fingerprint,
+			ok: event.ok,
+			exitCode,
+			durationMs: event.durationMs,
+			source,
+			actor: member,
+			...(summary.length > 0 ? { summary } : {}),
+			at: Date.now(),
+		});
+	}
+
 	private async runAcceptanceChecksAndAdvance(
 		options: {
 			taskId: string;
@@ -3370,6 +3461,8 @@ export class StewardRuntime {
 		targetDir: string,
 		checks: readonly string[],
 	): Promise<void> {
+		const liveFingerprint = computeWorktreeContentFingerprint(checkCwd);
+		const reusableEntries = readTaskVerification(this.paths, options.taskId).entries;
 		const run = await this.acceptanceRunner.runChecks({
 			paths: this.paths,
 			taskId: options.taskId,
@@ -3377,6 +3470,24 @@ export class StewardRuntime {
 			owner: options.routeTarget,
 			cwd: checkCwd,
 			checks,
+			...(liveFingerprint ? { liveFingerprint } : {}),
+			reusableEntries,
+			onCheckCompleted: (res) => {
+				if (!liveFingerprint || !isTrustworthyVerificationCommand(res.command)) return;
+				recordTaskVerification(this.paths, options.taskId, {
+					command: res.command,
+					relCwd: ".",
+					fingerprint: liveFingerprint,
+					ok: res.ok,
+					exitCode: res.exitCode ?? null,
+					durationMs: res.durationMs,
+					source: "host",
+					...(res.summary?.length ? { summary: res.summary } : {}),
+					...(res.errorSnippet ? { errorSnippet: res.errorSnippet } : {}),
+					...(res.logPath ? { logPath: res.logPath } : {}),
+					at: Date.now(),
+				});
+			},
 		});
 		if (run.aborted || this.closing || this.stopped) return;
 
@@ -3900,7 +4011,23 @@ export class StewardRuntime {
 					: []),
 			];
 			const reviewHeader = `[Review target] ${contextParts.join(" · ")}. Lead deliver summary with Accepted / Changes Required / Gaps Found.`;
-			const mergedContext = brief?.context?.trim() ? `${reviewHeader}\n${brief.context.trim()}` : reviewHeader;
+			const wtVerifyDir = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : this.cwd;
+			const liveReviewFp = computeWorktreeContentFingerprint(wtVerifyDir);
+			const cachedVerification = readTaskVerification(this.paths, subject.taskId);
+			const validVerificationBlock =
+				liveReviewFp && cachedVerification.entries.length > 0
+					? formatVerificationBlock({
+							entries: cachedVerification.entries,
+							liveFingerprint: liveReviewFp,
+							requiredChecks: subject.acceptance?.checks,
+							validOnly: true,
+						})
+					: "";
+			const verificationContext = validVerificationBlock
+				? `${validVerificationBlock}\n(Verified against the exact live worktree content fingerprint above; skip mechanically re-running identical checks unless checking edge cases — you may always re-run independently if suspicious.)`
+				: "";
+			const contextPieces = [reviewHeader, verificationContext, brief?.context?.trim() ?? ""].filter(Boolean);
+			const mergedContext = contextPieces.join("\n\n");
 			effectiveBrief = {
 				...brief,
 				title: brief?.title ?? normalizeTaskTitle(`Review ${subjectLabel}`),
@@ -4731,7 +4858,28 @@ export class StewardRuntime {
 	}
 
 	inspectWorktree(taskId: string, options?: WorktreeShowOptions): { ok: boolean; message: string; messageZh?: string; diff?: string } {
-		return this.worktrees.inspectWorktree(taskId, options);
+		const result = this.worktrees.inspectWorktree(taskId, options);
+		if (!result.ok) return result;
+		const wt = this.worktreeOf(taskId);
+		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return result;
+		const ledger = readTaskVerification(this.paths, taskId);
+		const rec = this.assignedTasks.get(taskId);
+		const requiredChecks = rec?.acceptance?.checks;
+		if (ledger.entries.length === 0 && (!requiredChecks || requiredChecks.length === 0)) {
+			return result;
+		}
+		const liveFp = computeWorktreeContentFingerprint(wt.path);
+		const block = formatVerificationBlock({
+			entries: ledger.entries,
+			...(liveFp ? { liveFingerprint: liveFp } : {}),
+			...(requiredChecks?.length ? { requiredChecks } : {}),
+		});
+		if (!block) return result;
+		return {
+			...result,
+			message: `${result.message}\n\n${block}`,
+			...(result.messageZh ? { messageZh: `${result.messageZh}\n\n${block}` } : {}),
+		};
 	}
 
 	private defaultMergeCommitMessage(taskId: string, record: WorktreeRecord | undefined): string | undefined {

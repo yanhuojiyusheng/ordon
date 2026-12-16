@@ -152,6 +152,7 @@ import {
 	type CloneSeedMeta,
 	type PendingCloneCompaction,
 } from "../workflow/clone-seed.ts";
+import { redactCommandSecrets } from "../workflow/report.ts";
 import {
 	appendTextToToolResultContent,
 	normalizeStoredPlan,
@@ -159,6 +160,10 @@ import {
 	selectUnfinishedPlanTask,
 	type TaskPlanSnapshot,
 } from "../workflow/task-plan.ts";
+import {
+	isRecognizedVerificationCommand,
+	isTrustworthyVerificationCommand,
+} from "../workflow/verification.ts";
 import { filterMemberSkills, isThinkingLevel, isValidSkillList, normalizeSkillNames } from "./model-spec.ts";
 import { summarizeSessionUsage } from "./model-cost.ts";
 import {
@@ -494,6 +499,20 @@ function normalizeContextBlock(raw: unknown): FreshBlock | null {
 	};
 }
 
+function extractToolResultText(content: unknown, maxChars = 16_384): string {
+	if (!Array.isArray(content)) return "";
+	let text = "";
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const b = block as { type?: unknown; text?: unknown };
+		if (b.type === "text" && typeof b.text === "string") {
+			text += (text ? "\n" : "") + b.text;
+		}
+	}
+	const redacted = redactCommandSecrets(text);
+	return redacted.length > maxChars ? redacted.slice(-maxChars) : redacted;
+}
+
 /** Attach the same `LiveContext` to a member session as boss uses: align the role's first-paragraph persona, keep `<cwd>` out of the stable system prompt, and put the real directory in the trailing dynamic block (re-anchored the moment it changes). */
 function createMemberContextExtension(
 	name: string,
@@ -501,11 +520,12 @@ function createMemberContextExtension(
 	sessionCwd: string,
 	projectRoot?: string,
 	role?: string,
-	listOwnOpenTasks?: () => Array<{ taskId: string; state?: string; plan?: TaskPlanSnapshot }>,
+	listOwnOpenTasks?: () => Array<{ taskId: string; state?: string; plan?: TaskPlanSnapshot; acceptanceChecks?: string[] }>,
 ) {
 	return (pi: ExtensionAPI): void => {
 		const trace = traceFor(name, generation);
 		const planReminder = new PlanReminderTracker();
+		const pendingBashVerifications = new Map<string, { command: string; startedAt: number }>();
 		const rolePreamble = role && Object.hasOwn(ROLE_PREAMBLES, role)
 			? ROLE_PREAMBLES[role as keyof typeof ROLE_PREAMBLES]
 			: undefined;
@@ -555,7 +575,34 @@ function createMemberContextExtension(
 					reason: "Context distillation turn: reply in plain text only, do not call any tools.",
 				};
 			}
-			return checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string });
+			const postDone = checkPostDoneToolCall(entry.doneSealedTaskId, event as { toolName?: string });
+			if (postDone) return postDone;
+			if (event.toolName === "bash" && typeof event.toolCallId === "string" && event.toolCallId) {
+				const inputObj = event.input as { command?: unknown; cmd?: unknown } | undefined;
+				const rawCmd =
+					typeof inputObj?.command === "string"
+						? inputObj.command
+						: typeof inputObj?.cmd === "string"
+							? inputObj.cmd
+							: "";
+				if (rawCmd && isTrustworthyVerificationCommand(rawCmd)) {
+					let declaredChecks: string[] | undefined;
+					if (listOwnOpenTasks) {
+						try {
+							const checks = listOwnOpenTasks()
+								.filter((t) => t.state === undefined || t.state === "active" || t.state === "queued")
+								.flatMap((t) => t.acceptanceChecks ?? []);
+							if (checks.length > 0) declaredChecks = checks;
+						} catch {
+							// Best-effort check lookup.
+						}
+					}
+					if (isRecognizedVerificationCommand(rawCmd, declaredChecks)) {
+						pendingBashVerifications.set(event.toolCallId, { command: rawCmd, startedAt: Date.now() });
+					}
+				}
+			}
+			return undefined;
 		});
 		pi.on("tool_result", (event, ctx) => {
 			const payload = trace.onToolResult(event);
@@ -564,6 +611,33 @@ function createMemberContextExtension(
 				send({ type: "event", name, event: { kind: "turn_trace", generation, trace: payload } });
 			}
 			const entry = sessions.get(name);
+			if (
+				entry &&
+				entry.generation === generation &&
+				!entry.distilling &&
+				event.toolName === "bash" &&
+				typeof event.toolCallId === "string"
+			) {
+				const tracked = pendingBashVerifications.get(event.toolCallId);
+				if (tracked) {
+					pendingBashVerifications.delete(event.toolCallId);
+					const durationMs = Math.max(0, Date.now() - tracked.startedAt);
+					const outputTail = extractToolResultText(event.content);
+					send({
+						type: "event",
+						name,
+						event: {
+							kind: "verification_observed",
+							generation,
+							command: redactCommandSecrets(tracked.command),
+							cwd: ctx?.cwd || entry.cwd || sessionCwd,
+							ok: !event.isError,
+							durationMs,
+							...(outputTail ? { outputTail } : {}),
+						},
+					});
+				}
+			}
 			if (!listOwnOpenTasks || !entry || entry.generation !== generation || entry.distilling) return undefined;
 			const reminder = planReminder.maybeBuildReminder(
 				{
@@ -603,6 +677,7 @@ function createMemberContextExtension(
 			flushPendingSteers(entry, "turn_end");
 		});
 		pi.on("agent_settled", (event) => {
+			pendingBashVerifications.clear();
 			const entry = sessions.get(name);
 			if (!entry || entry.generation !== generation) return;
 			// A distillation turn (including its timeout abort) must neither relay nor drop parked steers.
@@ -1555,6 +1630,9 @@ async function openMemberSession(
 						? { deliverableVersion: r.deliverableVersion }
 						: {}),
 					...(plan ? { plan } : {}),
+					...(Array.isArray(r.acceptance?.checks) && r.acceptance.checks.length > 0
+						? { acceptanceChecks: r.acceptance.checks }
+						: {}),
 				},
 			];
 		});

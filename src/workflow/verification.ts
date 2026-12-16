@@ -1,0 +1,291 @@
+/**
+ * Pure content-addressed worktree verification model, command trustworthiness classifiers,
+ * cache-reuse matching, and `[Verification]` block rendering.
+ *
+ * Zero non-`node:*` runtime dependencies so both host modules and strip-types rack modules
+ * can safely import types and helpers from here.
+ */
+
+import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
+
+export type VerificationSource = "worker" | "reviewer" | "host" | "bg";
+
+export interface WorktreeVerificationEntry {
+	/** Original M13-redacted command string as executed. */
+	command: string;
+	/** Normalized command key used for deterministic cache lookup. */
+	normalizedCommand: string;
+	/** Worktree-relative working directory (`"."` for worktree root). */
+	relCwd: string;
+	/** SHA-256 fingerprint of HEAD + staged/unstaged diffs + untracked files + lockfiles + runtime env captured after exit. */
+	fingerprint: string;
+	ok: boolean;
+	exitCode: number | null;
+	durationMs: number;
+	source: VerificationSource;
+	actor?: string;
+	summary?: AcceptanceCheckSummaryEntry[];
+	errorSnippet?: string;
+	logPath?: string;
+	at: number;
+}
+
+export interface WorktreeVerificationLedger {
+	version: 1;
+	taskId: string;
+	entries: WorktreeVerificationEntry[];
+}
+
+export const MAX_VERIFICATION_ENTRIES = 24;
+
+const VERIFICATION_SOURCE_SET = new Set<string>(["worker", "reviewer", "host", "bg"]);
+const GIT_PUSH_RE = /(?:^|[\s;|&`(])git(?:\s+-[^\s]+)*\s+push\b/i;
+
+/**
+ * Patterns that can spoof or swallow a failing exit code or run compound/mutating shell expressions.
+ * Commands matching any of these are NEVER eligible for trusted verification caching.
+ */
+const UNTRUSTWORTHY_SHELL_RE =
+	/(?:\|\|\s*(?:true|:|exit\s+0)\b|;\s*(?:true|:|exit\s+0)\b|\bset\s+\+e\b|\bexit\s+0\b|[`]|[$]\(|[><]\s*[^&]|&&|\|\||;|\n)/i;
+
+/**
+ * Env-var prefix overrides that could weaken or bypass test/lint checks (e.g. `SKIP_TESTS=1 pnpm test`).
+ */
+const ENV_OVERRIDE_PREFIX_RE = /^(?:env\s+)?[A-Z_][A-Z0-9_]*=[^\s]+\s+/;
+
+/**
+ * Common read-only build/typecheck/lint/test commands captured automatically even when a task
+ * did not declare explicit `acceptance.checks`.
+ */
+const RECOGNIZED_VERIFICATION_RES: readonly RegExp[] = [
+	/^(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:check(?::[a-z0-9._-]+)?|typecheck|lint|unit|test(?::[a-z0-9._-]+)?|build)\b/i,
+	/^(?:pnpm|yarn|bun)\s+(?:exec\s+)?(?:tsc|vitest|jest|biome|eslint|oxlint|playwright|cypress)\b/i,
+	/^(?:npx|bunx)\s+(?:tsc|vitest|jest|biome|eslint|oxlint)\b/i,
+	/^(?:tsc|vitest|jest|biome|eslint|pytest|mypy|ruff|flake8|phpunit)\b/i,
+	/^python3?\s+-m\s+(?:pytest|unittest|mypy)\b/i,
+	/^cargo\s+(?:test|check|clippy|fmt\s+--check)\b/i,
+	/^go\s+(?:test|vet|build)\b/i,
+	/^(?:make|just)\s+(?:test|check|lint|typecheck)\b/i,
+	/^node\s+(?:--[a-z0-9-]+\s+)*scripts\/check-[a-z0-9._-]+\.(?:mjs|cjs|js|ts)\b/i,
+	/^(?:\.\/)?gradlew?\s+(?:test|check|build)\b/i,
+	/^mvn\s+(?:test|verify|compile)\b/i,
+	/^dotnet\s+(?:test|build)\b/i,
+];
+
+/** Collapse redundant surrounding/internal whitespace for deterministic verification command matching. */
+export function normalizeVerificationCommand(raw: string): string {
+	return raw.trim().replace(/\s+/g, " ");
+}
+
+/**
+ * True when `command` is a clean single verification command whose exit code cannot be trivially spoofed
+ * (no `|| true`, `;`, `&&`, subshells, file redirects, env overrides, or `git push`).
+ */
+export function isTrustworthyVerificationCommand(raw: string): boolean {
+	const trimmed = raw.trim();
+	if (!trimmed || trimmed.length > 500) return false;
+	if (GIT_PUSH_RE.test(trimmed)) return false;
+	if (UNTRUSTWORTHY_SHELL_RE.test(trimmed)) return false;
+	if (ENV_OVERRIDE_PREFIX_RE.test(trimmed)) return false;
+	return true;
+}
+
+/**
+ * True when `command` is a recognized verification command (or matches an explicitly declared acceptance check).
+ */
+export function isRecognizedVerificationCommand(raw: string, declaredChecks?: readonly string[]): boolean {
+	const norm = normalizeVerificationCommand(raw);
+	if (!norm) return false;
+	if (declaredChecks && declaredChecks.some((c) => normalizeVerificationCommand(c) === norm)) {
+		return true;
+	}
+	return RECOGNIZED_VERIFICATION_RES.some((re) => re.test(norm));
+}
+
+export function normalizeVerificationLedgerLenient(raw: unknown, fallbackTaskId: string): WorktreeVerificationLedger | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const taskId = typeof obj.taskId === "string" && obj.taskId.trim() ? obj.taskId.trim() : fallbackTaskId;
+	if (!Array.isArray(obj.entries)) return { version: 1, taskId, entries: [] };
+	const entries: WorktreeVerificationEntry[] = [];
+	for (const item of obj.entries) {
+		if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+		const e = item as Record<string, unknown>;
+		if (typeof e.command !== "string" || !e.command.trim()) continue;
+		if (typeof e.fingerprint !== "string" || !e.fingerprint.trim()) continue;
+		if (typeof e.ok !== "boolean") continue;
+		const source = typeof e.source === "string" && VERIFICATION_SOURCE_SET.has(e.source)
+			? (e.source as VerificationSource)
+			: "worker";
+		const summary = Array.isArray(e.summary)
+			? e.summary.filter(
+					(s): s is AcceptanceCheckSummaryEntry =>
+						typeof s === "object" &&
+						s !== null &&
+						typeof (s as Record<string, unknown>).name === "string" &&
+						typeof (s as Record<string, unknown>).status === "string",
+				)
+			: undefined;
+		entries.push({
+			command: e.command.trim(),
+			normalizedCommand:
+				typeof e.normalizedCommand === "string" && e.normalizedCommand.trim()
+					? e.normalizedCommand.trim()
+					: normalizeVerificationCommand(e.command),
+			relCwd: typeof e.relCwd === "string" && e.relCwd.trim() ? e.relCwd.trim() : ".",
+			fingerprint: e.fingerprint.trim(),
+			ok: e.ok,
+			exitCode: typeof e.exitCode === "number" || e.exitCode === null ? e.exitCode : null,
+			durationMs: typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? e.durationMs : 0,
+			source,
+			...(typeof e.actor === "string" && e.actor.trim() ? { actor: e.actor.trim() } : {}),
+			...(summary?.length ? { summary } : {}),
+			...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),
+			...(typeof e.logPath === "string" && e.logPath.trim() ? { logPath: e.logPath.trim() } : {}),
+			at: typeof e.at === "number" && Number.isFinite(e.at) && e.at > 0 ? Math.floor(e.at) : 0,
+		});
+	}
+	return { version: 1, taskId, entries: entries.slice(-MAX_VERIFICATION_ENTRIES) };
+}
+
+/**
+ * Look up a reusable passing verification entry matching the exact normalized command, relative cwd,
+ * and live SHA-256 worktree content fingerprint. Any file/diff/lockfile edit changes `liveFingerprint`,
+ * automatically invalidating prior passes.
+ */
+export function findReusableVerificationPass(
+	entries: readonly WorktreeVerificationEntry[] | undefined,
+	command: string,
+	liveFingerprint: string | undefined,
+	relCwd = ".",
+): WorktreeVerificationEntry | undefined {
+	if (!entries?.length || !liveFingerprint) return undefined;
+	const norm = normalizeVerificationCommand(command);
+	if (!norm) return undefined;
+	let best: WorktreeVerificationEntry | undefined;
+	for (const entry of entries) {
+		if (!entry.ok) continue;
+		if (entry.fingerprint !== liveFingerprint) continue;
+		if (entry.normalizedCommand !== norm) continue;
+		if (entry.relCwd !== relCwd) continue;
+		if (!best || entry.at >= best.at) best = entry;
+	}
+	return best;
+}
+
+function formatAgeCompact(ms: number): string {
+	const sec = Math.max(0, Math.floor(ms / 1_000));
+	if (sec < 60) return `${sec}s`;
+	const min = Math.floor(sec / 60);
+	if (min < 60) return `${min}m${sec % 60 ? `${sec % 60}s` : ""}`;
+	const hr = Math.floor(min / 60);
+	return `${hr}h${min % 60 ? `${min % 60}m` : ""}`;
+}
+
+function shortFingerprint(fp: string): string {
+	return fp.length > 12 ? `${fp.slice(0, 12)}…` : fp;
+}
+
+function shortCommandLabel(command: string): string {
+	const norm = normalizeVerificationCommand(command);
+	return norm.length > 38 ? `${norm.slice(0, 37)}…` : norm;
+}
+
+export interface FormatVerificationBlockOptions {
+	entries: readonly WorktreeVerificationEntry[];
+	/** Live SHA-256 content fingerprint of the worktree; entries with a different fingerprint are treated as `STALE`. */
+	liveFingerprint?: string;
+	/** Optional declared `acceptance.checks` list so unrun / stale required checks are explicitly surfaced. */
+	requiredChecks?: readonly string[];
+	now?: number;
+	/** When `true` (e.g. reviewer context injection), omit stale entries and only list checks currently valid for `liveFingerprint`. */
+	validOnly?: boolean;
+	/** Optional header override (defaults to `"[Verification]"`). */
+	header?: string;
+}
+
+/**
+ * Render a concise `[Verification]` summary block bound to the worktree's content fingerprint.
+ * Returns `""` when there are neither valid/stale entries nor required checks to display.
+ */
+export function formatVerificationBlock(options: FormatVerificationBlockOptions): string {
+	const now = options.now ?? Date.now();
+	const liveFp = options.liveFingerprint?.trim() || undefined;
+	const required = (options.requiredChecks ?? []).map(normalizeVerificationCommand).filter(Boolean);
+	const byKey = new Map<string, WorktreeVerificationEntry>();
+	for (const entry of options.entries) {
+		const key = `${entry.relCwd}\0${entry.normalizedCommand}`;
+		const prev = byKey.get(key);
+		if (!prev || entry.at >= prev.at) byKey.set(key, entry);
+	}
+
+	const rows: Array<[label: string, value: string]> = [];
+	const renderedKeys = new Set<string>();
+
+	const pushEntryRows = (entry: WorktreeVerificationEntry, requiredMark: boolean): void => {
+		const isFresh = !liveFp || entry.fingerprint === liveFp;
+		if (!isFresh && options.validOnly) return;
+		const age = entry.at > 0 ? `${formatAgeCompact(Math.max(0, now - entry.at))} ago` : "";
+		const srcTag = entry.actor ? `${entry.source}:${entry.actor}` : entry.source;
+		const meta = [age, srcTag].filter(Boolean).join(", ");
+		const metaPart = meta ? ` · ${meta}` : "";
+
+		if (!isFresh) {
+			const label = shortCommandLabel(entry.command);
+			rows.push([label, `STALE (worktree changed${meta ? `; was ${entry.ok ? "PASS" : "FAIL"} ${meta}` : ""})`]);
+			return;
+		}
+
+		if (entry.summary && entry.summary.length > 0) {
+			for (const s of entry.summary) {
+				const statusText = entry.ok
+					? s.status.toUpperCase().startsWith("PASS")
+						? `${s.status}${metaPart}`
+						: `PASS · ${s.status}${metaPart}`
+					: `${s.status}${metaPart}`;
+				rows.push([s.name, statusText]);
+			}
+			return;
+		}
+
+		const label = shortCommandLabel(entry.command);
+		const prefix = requiredMark ? "" : "";
+		rows.push([
+			`${prefix}${label}`,
+			entry.ok ? `PASS${metaPart}` : `FAIL (exit ${entry.exitCode ?? "?"})${metaPart}`,
+		]);
+	};
+
+	// 1) Declared acceptance checks first (preserving declaration order)
+	for (const reqCmd of required) {
+		const key = `.\0${reqCmd}`;
+		renderedKeys.add(key);
+		const entry = byKey.get(key);
+		if (entry) {
+			pushEntryRows(entry, true);
+		} else if (!options.validOnly) {
+			rows.push([shortCommandLabel(reqCmd), "NOT RUN"]);
+		}
+	}
+
+	// 2) Additional observed verification checks (sorted newest-first)
+	const extras = [...byKey.entries()]
+		.filter(([k]) => !renderedKeys.has(k))
+		.map(([, entry]) => entry)
+		.sort((a, b) => b.at - a.at);
+	for (const entry of extras) {
+		pushEntryRows(entry, false);
+	}
+
+	if (rows.length === 0) return "";
+
+	const lines: string[] = [options.header ?? "[Verification]"];
+	if (liveFp) {
+		lines.push(`  Content fingerprint: ${shortFingerprint(liveFp)}`);
+	}
+	const width = Math.max(12, ...rows.map(([l]) => l.length + 2));
+	for (const [label, value] of rows) {
+		lines.push(`  ${label.padEnd(width)}${value}`);
+	}
+	return lines.join("\n");
+}

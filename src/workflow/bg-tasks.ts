@@ -243,7 +243,7 @@ export function extractBgCheckSummary(rawOutput: string, exitCode: number | null
 	const tsErrors = clean.match(/\berror TS\d+:/g);
 	if (tsErrors && tsErrors.length > 0) {
 		entries.push({ name: "TypeScript", status: `FAIL (${tsErrors.length} error${tsErrors.length === 1 ? "" : "s"})` });
-	} else if (/(?:^|\n)\$?\s*tsc\b|pnpm\s+typecheck/m.test(clean)) {
+	} else if (/(?:^|\n)\$?\s*(?:(?:pnpm|yarn|bun)\s+(?:exec\s+)?|npx\s+|bunx\s+)?tsc\b|pnpm\s+typecheck/m.test(clean)) {
 		entries.push({ name: "TypeScript", status: "PASS" });
 	}
 

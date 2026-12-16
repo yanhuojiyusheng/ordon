@@ -35,6 +35,7 @@ import {
 	type TaskDependencyBlock,
 } from "../workflow/task-deps.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
+import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -1193,8 +1194,36 @@ export function readMemberTasksFromDisk(
 						return `\n\n[PLAN ${c.done}/${c.total}]\n${renderPlanTreeLines(parsedPlan).join("\n")}`;
 					})()
 				: "";
+			const verificationPart = (() => {
+				const safeId = String(found.taskId ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
+				const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
+				let entries: ReturnType<typeof normalizeVerificationLedgerLenient> extends infer L
+					? L extends { entries: infer E }
+						? E
+						: never
+					: never = [];
+				if (vFile && existsSync(vFile)) {
+					try {
+						const parsed = normalizeVerificationLedgerLenient(
+							JSON.parse(readFileSync(vFile, "utf8")) as unknown,
+							String(found.taskId ?? ""),
+						);
+						if (parsed) entries = parsed.entries;
+					} catch {
+						// Best-effort read.
+					}
+				}
+				const reqChecks = parsedFoundAccSpec?.checks;
+				if (entries.length === 0 && (!reqChecks || reqChecks.length === 0)) return "";
+				const rendered = formatVerificationBlock({
+					entries,
+					...(parsedFoundAccState?.contentFingerprint ? { liveFingerprint: parsedFoundAccState.contentFingerprint } : {}),
+					...(reqChecks?.length ? { requiredChecks: reqChecks } : {}),
+				});
+				return rendered ? `\n\n${rendered}` : "";
+			})();
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}${verificationPart}`,
 			);
 		}
 

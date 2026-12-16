@@ -11,13 +11,31 @@ import type { StewardPaths } from "../project/paths.js";
 import type { AcceptanceCheckResult, TaskAcceptanceState } from "./acceptance.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import {
+	findReusableVerificationPass,
+	type WorktreeVerificationEntry,
+} from "./verification.js";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60_000;
 const GIT_EXEC_TIMEOUT_MS = 10_000;
 const MAX_FINGERPRINT_UNTRACKED_BYTES = 1024 * 1024;
+const MAX_LOCKFILE_HASH_BYTES = 2 * 1024 * 1024;
 const MAX_CHECK_LOG_BYTES = 1024 * 1024;
 const MAX_SUMMARY_BUFFER_CHARS = 64 * 1024;
 const ERROR_SNIPPET_MAX_CHARS = 280;
+
+const LOCKFILE_CANDIDATES = [
+	"package.json",
+	"pnpm-lock.yaml",
+	"package-lock.json",
+	"yarn.lock",
+	"bun.lock",
+	"bun.lockb",
+	"Cargo.lock",
+	"go.sum",
+	"poetry.lock",
+	"uv.lock",
+] as const;
 
 const STATE_PATHSPECS = [
 	":(exclude).pi/steward",
@@ -44,18 +62,47 @@ function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): s
 	}
 }
 
-function hashWorktreeContent(worktreePath: string): string | undefined {
+/**
+ * Compute a deterministic SHA-256 fingerprint for a worktree binding:
+ * 1) HEAD SHA
+ * 2) Staged diff (`git diff --cached`), unstaged diff (`git diff`), and `git status --porcelain=v1`
+ * 3) Untracked file contents (sorted, bounded, symlink-safe)
+ * 4) Dependency lockfiles / package manifest present in the worktree
+ * 5) Runtime environment signature (`node`, `platform`, `arch`)
+ */
+export function computeWorktreeContentFingerprint(worktreePath: string): string | undefined {
 	if (!existsSync(worktreePath)) return undefined;
 	const head = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
 	if (!head) return undefined;
 	const status = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
-	const diff = runGitText(worktreePath, ["diff", "HEAD", "--", ...STATE_PATHSPECS]);
+	const stagedDiff = runGitText(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS]);
+	const unstagedDiff = runGitText(worktreePath, ["diff", "--", ...STATE_PATHSPECS]);
 	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
 
 	const hash = createHash("sha256");
+	hash.update(`ENV:${process.version}:${process.platform}:${process.arch}\n`);
 	hash.update(`HEAD:${head}\n`);
 	hash.update(`STATUS:${status ?? ""}\n`);
-	hash.update(`DIFF:${diff ?? ""}\n`);
+	hash.update(`STAGED:${stagedDiff ?? ""}\n`);
+	hash.update(`UNSTAGED:${unstagedDiff ?? ""}\n`);
+
+	const canonicalRoot = resolve(worktreePath);
+	for (const lockName of LOCKFILE_CANDIDATES) {
+		const abs = resolve(canonicalRoot, lockName);
+		if (!abs.startsWith(`${canonicalRoot}/`)) continue;
+		try {
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink() || !st.isFile()) continue;
+			hash.update(`LOCK:${lockName}:${st.size}\n`);
+			if (st.size > 0 && st.size <= MAX_LOCKFILE_HASH_BYTES) {
+				hash.update(readFileSync(abs));
+			} else if (st.size > MAX_LOCKFILE_HASH_BYTES) {
+				hash.update(`MTIME:${Math.floor(st.mtimeMs)}\n`);
+			}
+		} catch {
+			// Lockfile absent or unreadable.
+		}
+	}
 
 	if (untrackedRaw) {
 		const untrackedFiles = untrackedRaw
@@ -66,8 +113,8 @@ function hashWorktreeContent(worktreePath: string): string | undefined {
 		let remaining = MAX_FINGERPRINT_UNTRACKED_BYTES;
 		for (const rel of untrackedFiles) {
 			hash.update(`UNTRACKED:${rel}\n`);
-			const abs = resolve(worktreePath, rel);
-			if (!abs.startsWith(`${resolve(worktreePath)}/`)) continue;
+			const abs = resolve(canonicalRoot, rel);
+			if (!abs.startsWith(`${canonicalRoot}/`)) continue;
 			try {
 				const st = lstatSync(abs);
 				if (st.isSymbolicLink()) {
@@ -89,6 +136,10 @@ function hashWorktreeContent(worktreePath: string): string | undefined {
 	}
 
 	return hash.digest("hex");
+}
+
+function hashWorktreeContent(worktreePath: string): string | undefined {
+	return computeWorktreeContentFingerprint(worktreePath);
 }
 
 export interface WorktreeFingerprintSnapshot {
@@ -221,6 +272,12 @@ export interface RunAcceptanceChecksOptions {
 	cwd: string;
 	checks: readonly string[];
 	timeoutMs?: number;
+	/** Live SHA-256 worktree content fingerprint used to reuse already-verified passes without re-running identical checks. */
+	liveFingerprint?: string;
+	/** Previously observed trustworthy verification entries for this task's worktree. */
+	reusableEntries?: readonly WorktreeVerificationEntry[];
+	/** Optional callback invoked after each freshly executed check finishes (used to populate the shared verification ledger). */
+	onCheckCompleted?: (result: AcceptanceCheckResult) => void;
 }
 
 export interface RunAcceptanceChecksResult {
@@ -298,6 +355,20 @@ export class AcceptanceRunner {
 				if (controller.signal.aborted) {
 					return { aborted: true, ok: false, results };
 				}
+				const reusable = findReusableVerificationPass(options.reusableEntries, command, options.liveFingerprint, ".");
+				if (reusable) {
+					results.push({
+						command: redactCommandSecrets(command),
+						ok: true,
+						exitCode: 0,
+						durationMs: 0,
+						...(reusable.summary?.length ? { summary: reusable.summary } : {}),
+						cached: true,
+						cachedFrom: reusable.source,
+						cachedAt: reusable.at,
+					});
+					continue;
+				}
 				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}-check${idx + 1}.log`;
 				const logAbsPath = join(logDir, logFileName);
 				const logRelPath = relative(options.paths.projectRoot, logAbsPath).replace(/\\/g, "/");
@@ -306,6 +377,7 @@ export class AcceptanceRunner {
 					return { aborted: true, ok: false, results };
 				}
 				results.push(result);
+				options.onCheckCompleted?.(result);
 				if (!result.ok) {
 					return { aborted: false, ok: false, results, firstFailure: result };
 				}

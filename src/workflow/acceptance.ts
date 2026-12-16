@@ -50,6 +50,12 @@ export interface AcceptanceCheckResult {
 	summary?: AcceptanceCheckSummaryEntry[];
 	errorSnippet?: string;
 	logPath?: string;
+	/** `true` when this check was satisfied by reusing a verified pass with the exact same live worktree content fingerprint. */
+	cached?: boolean;
+	/** Origin of the reused verification pass (`worker`, `reviewer`, `host`, or `bg`). */
+	cachedFrom?: "worker" | "reviewer" | "host" | "bg";
+	/** Epoch ms when the reused verification pass originally succeeded. */
+	cachedAt?: number;
 }
 
 export type AcceptanceRunStage = "verifying" | "waiting_reviewer" | "reviewing" | "ready" | "blocked";
@@ -209,6 +215,13 @@ export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceSta
 				...(summary?.length ? { summary } : {}),
 				...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),
 				...(typeof e.logPath === "string" && e.logPath.trim() ? { logPath: e.logPath.trim() } : {}),
+				...(e.cached === true ? { cached: true } : {}),
+				...(e.cachedFrom === "worker" || e.cachedFrom === "reviewer" || e.cachedFrom === "host" || e.cachedFrom === "bg"
+					? { cachedFrom: e.cachedFrom }
+					: {}),
+				...(typeof e.cachedAt === "number" && Number.isFinite(e.cachedAt) && e.cachedAt > 0
+					? { cachedAt: Math.floor(e.cachedAt) }
+					: {}),
 			});
 		}
 	}
@@ -366,13 +379,14 @@ export interface AcceptanceCardInput {
 function formatCheckLineRows(checks: readonly AcceptanceCheckResult[]): Array<[label: string, value: string]> {
 	const rows: Array<[label: string, value: string]> = [];
 	for (const check of checks) {
+		const cacheTag = check.cached ? ` (cached · ${check.cachedFrom ?? "verified"})` : "";
 		if (check.summary && check.summary.length > 0) {
 			for (const entry of check.summary) {
-				rows.push([entry.name, entry.status]);
+				rows.push([entry.name, `${entry.status}${cacheTag}`]);
 			}
 		} else {
 			const shortCmd = check.command.length > 36 ? `${check.command.slice(0, 35)}…` : check.command;
-			rows.push([shortCmd, check.ok ? "PASS" : `FAIL (exit ${check.exitCode ?? "?"})`]);
+			rows.push([shortCmd, check.ok ? `PASS${cacheTag}` : `FAIL (exit ${check.exitCode ?? "?"})`]);
 		}
 	}
 	return rows;
