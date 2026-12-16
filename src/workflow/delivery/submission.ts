@@ -1,0 +1,1506 @@
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, relative } from "node:path";
+import {
+	MemberPathEscapeError,
+	memberDeliverableFile,
+	memberDeliverablesDir,
+	reportFile,
+	sessionFile,
+} from "../../project/paths.js";
+import { upOf } from "../../prompts/roles.js";
+import { resolveMemberModelConfig } from "../../rack/model-spec.js";
+import { departmentBy, parentOf } from "../../team/department.js";
+import type { Member } from "../../team/types.js";
+import { shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "../acceptance.js";
+import { findOutOfScopePaths, formatWriteScopeEntry } from "../brief.js";
+import {
+	DELIVERABLE_INLINE_MAX_CHARS,
+	deliverableDigest,
+	deliverableFileHash,
+	formatDeliverableReceiptBody,
+	listDeliverableVersions,
+	normalizeDeliverableFields,
+	parseReviewVerdict,
+	renderDeliverableBody,
+	renderDeliverableDocument,
+	validateDeliverable,
+	verifyDeliverableFile,
+	writeDeliverableAtomic,
+	type DeliverableFields,
+	type DeliverableFileCheck,
+	type ReviewVerdictStatus,
+} from "../deliverable.js";
+import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
+import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.js";
+import { readTaskMetrics } from "../metrics.js";
+import { clipText, redactCommandSecrets, renderReport, summarizeReceipt } from "../report.js";
+import type { ReceiptDelivery, ReceiptMeta } from "../runtime-delivery.js";
+import type { DeliverEvent, ReportEvent, RuntimeHost } from "../runtime-types.js";
+import { appendTaskHistory } from "../task-history.js";
+import { updateTasks } from "../task-journal.js";
+import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, type TaskPlanSnapshot } from "../task-plan.js";
+import { bumpTaskStateRevision } from "../task-store.js";
+import { readTaskVerification } from "../verification-store.js";
+import type { BufferedReceipt, WaitEventType } from "../wait-barrier.js";
+import { formatDeliverWorktreeDiffDetailed, isDepartmentWorktree, type DeliverWorktreeDiffResult } from "../worktree.js";
+
+/** Collapse a multi-line verification/blocker text into a single M13-redacted line for compact `[READY]` display. */
+export function compactOneLineSummary(raw: string | undefined, maxChars: number): string | undefined {
+	if (!raw) return undefined;
+	const cleaned = redactCommandSecrets(raw)
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^\s*[-*•]+\s+/, "").trim())
+		.filter(Boolean)
+		.join("; ")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!cleaned) return undefined;
+	return clipText(cleaned, maxChars, "…");
+}
+
+/** In-lock result of the delivery registration: only `registered` means "in-lock, the sender really owned it and it is on disk". */
+// The success value only carries routing fields: the in-lock record's routing info (assigner/department) is not copied wholesale.
+type DoneRegistration =
+	| { registered: false }
+	| {
+			registered: true;
+			/** An identical body was already committed: nothing was written and the committed version is replayed. */
+			replayed?: boolean;
+			record: {
+				assigner: string;
+				assignerDepartment?: string;
+				deliverableVersion?: number;
+				deliverablePath?: string;
+				stateRevision?: number;
+				reworkCount?: number;
+				reviewOf?: string;
+				reviewVerdictStatus?: ReviewVerdictStatus;
+				acceptance?: TaskAcceptanceSpec;
+			};
+	  };
+
+/** The observable outcome of `deliver`: `ok` only once the deliverable file **and** the ledger pointer are committed. */
+export type DeliverOutcome =
+	| {
+			ok: true;
+			version: number;
+			bodyChars: number;
+			inline: boolean;
+			renumbered: boolean;
+			/** The identical deliverable was already committed: the committed version is replayed and nothing was written. */
+			replayed?: boolean;
+			expectedVersion?: number;
+	  }
+	| { ok: false; text: string; version?: number };
+
+export interface SubmissionHooks {
+	deliverBarrierRelease(
+		entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] },
+		taskId: string,
+	): ReceiptDelivery;
+	announceToBoss(text: string, urgent: boolean, meta?: ReceiptMeta): boolean;
+	deliverReceipt(route: string, text: string, meta?: ReceiptMeta): ReceiptDelivery;
+	evictStaleNotificationsForTask(taskId: string): number;
+	deliverSuperiorFollowUp(owner: string, item: QueuedFollowUp): void;
+	filterLiveBarrierReceipts(
+		owner: string,
+		collected: readonly BufferedReceipt[],
+	): { live: BufferedReceipt[]; dropped: BufferedReceipt[] };
+	barrierReceiptsDone(collected: readonly BufferedReceipt[]): { taskId: string; version: number }[];
+	filterLiveNotifications(
+		owner: string,
+		items: readonly QueuedFollowUp[],
+	): { live: QueuedFollowUp[]; dropped: QueuedFollowUp[] };
+	markReceiptsDoneFor(items: readonly QueuedFollowUp[]): void;
+	coalesceConfig(): { delayMs: number; maxWaitMs: number };
+	scheduleIdleSteerFlush(owner: string): void;
+	decorateOutboundPayload(
+		owner: string,
+		payload: string,
+	): { text: string; commit: () => void; release: () => void; footer: string };
+}
+
+/**
+ * A member directory that resolves outside `members/` must degrade, never abort a delivery: fall back to the
+ * team-level file and record the reason as a warning.
+ */
+function safeReportPath(
+	host: RuntimeHost,
+	taskId: string,
+	owner: string,
+	generation: number,
+	recordedSessionFile?: string,
+): string {
+	try {
+		return reportFile(host.paths, taskId, owner, generation, recordedSessionFile);
+	} catch (error) {
+		if (!(error instanceof MemberPathEscapeError)) throw error;
+		host.onWarning(
+			`member "${owner}" directory resolves outside the members root; task ${taskId} report fell back to the team-level path`,
+		);
+		return reportFile(host.paths, taskId);
+	}
+}
+
+/** The deliverable directory, or `undefined` when the member directory escapes `members/` (caller warns). */
+function safeMemberDeliverablesDir(
+	host: RuntimeHost,
+	owner: string,
+	taskId: string,
+	generation: number,
+	recordedSessionFile?: string,
+): string | undefined {
+	try {
+		return memberDeliverablesDir(host.paths, owner, generation, recordedSessionFile);
+	} catch (error) {
+		if (!(error instanceof MemberPathEscapeError)) throw error;
+		host.onWarning(
+			`member "${owner}" directory resolves outside the members root; task ${taskId} deliverable fell back to the team-level report`,
+		);
+		return undefined;
+	}
+}
+
+/** Clear the durable "receipt not routed" marker once the superior's receipt really left this process (best effort: a lost clear costs at most one extra notice on replay). */
+export function markDeliverableReceiptDoneForHost(host: RuntimeHost, taskId: string, version?: number): void {
+	// A receipt that already left this process must never stay pending, even while the host is closing: the next start would otherwise
+	// announce the same submission a second time. The mutation is skipped only when the ledger is already unwritable (the catch below).
+	try {
+		host.mutateAssignedTasks((tasks, markDirty): { cleared: boolean } => {
+			const rec = tasks.get(taskId);
+			if (!rec || rec.deliverableReceiptPending !== true) return { cleared: false };
+			if (version !== undefined && rec.deliverableVersion !== version) return { cleared: false };
+			delete rec.deliverableReceiptPending;
+			markDirty();
+			return { cleared: true };
+		});
+	} catch {
+		// A marker that cannot be cleared only weakens the recovery path; it must never block the delivery itself.
+	}
+}
+
+export function deliverDeliverableForHost(
+	host: RuntimeHost,
+	hooks: SubmissionHooks,
+	sender: Member,
+	event: DeliverEvent,
+): DeliverOutcome {
+	const safeFields = normalizeDeliverableFields(event.fields);
+	const safeBody = renderDeliverableBody(safeFields);
+	const sink: { value?: DeliverOutcome } = {};
+	deliverReportForHost(
+		host,
+		hooks,
+		sender,
+		{
+			kind: "report",
+			generation: event.generation,
+			text: safeBody,
+			escalate: false,
+			reportKind: "done",
+			taskId: event.taskId,
+		},
+		{
+			fields: safeFields,
+			body: safeBody,
+			...(event.expectedVersion !== undefined ? { expectedVersion: event.expectedVersion } : {}),
+		},
+		sink,
+	);
+	return (
+		sink.value ?? {
+			ok: false,
+			text: `Deliverable for task ${event.taskId} was not recorded (the ledger row is unreadable or gone); nothing was persisted — re-check the task and call deliver again.`,
+		}
+	);
+}
+
+export function deliverReportForHost(
+	host: RuntimeHost,
+	hooks: SubmissionHooks,
+	sender: Member,
+	event: ReportEvent,
+	deliverable?: { fields: DeliverableFields; body: string; expectedVersion?: number },
+	outcome?: { value?: DeliverOutcome },
+): void {
+	const isProgress = event.reportKind === "progress";
+	const isDone = event.reportKind === "done";
+	const from = sender.codename;
+	const dept = sender.department;
+	const parentDept = dept ? parentOf(host.team, dept) : undefined;
+
+	const roleCanAlwaysEscalate = sender.role === "reviewer";
+	const workerCriticalEscalate =
+		event.escalate &&
+		(sender.role === "worker" || sender.role === "explorer") &&
+		event.severity === "critical" &&
+		Boolean(event.reason?.trim());
+	const subManagerCriticalEscalate =
+		event.escalate &&
+		sender.role === "manager" &&
+		Boolean(parentDept) &&
+		event.severity === "critical" &&
+		Boolean(event.reason?.trim());
+	const criticalEscalate = workerCriticalEscalate || subManagerCriticalEscalate;
+	const escalate = event.escalate && (roleCanAlwaysEscalate || criticalEscalate);
+
+	// `urgent` only decides "steer-interrupt the boss turn when no barrier is present", reusing the existing rule (failure/blocked/completion all steer);
+	// stage progress is never urgent — even an escalated progress does not interrupt a wait-all barrier.
+	// Whether a completion receipt enters the barrier buffer is decided separately by `settlesTask` / `deferrable`, independently:
+	// an escalated done gets `deferrable: isDone && !escalate` = false and lands in the urgent branch, steering immediately even if unclaimed.
+	const urgent = !isProgress;
+
+	// Pre-reload snapshot: only if this task was originally assigned to the sender may this routing be reused as a fallback once the row is gone from disk.
+	const priorLinkedTask = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
+	host.reloadAssignedTasks();
+	const linkedTask = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
+	const taskMatchesSender = Boolean(linkedTask && linkedTask.target === sender.name);
+	// Stale fallback: the row is gone from disk && the snapshot really belonged to the sender (same target).
+	const staleOwnedTask = isDone && event.taskId && !linkedTask && priorLinkedTask?.target === sender.name ? priorLinkedTask : undefined;
+	const routeTask = linkedTask ?? staleOwnedTask;
+	// The routing snapshot obtained when the in-lock registration succeeded: routing/settlement after registration only trusts it,
+	// never the pre-reload snapshot nor a re-read of shared memory. Non-empty means "registered / settled".
+	let registeredRecord:
+		| {
+				assigner: string;
+				assignerDepartment?: string;
+				deliverableVersion?: number;
+				deliverablePath?: string;
+				stateRevision?: number;
+				reworkCount?: number;
+				reviewOf?: string;
+				reviewVerdictStatus?: ReviewVerdictStatus;
+				acceptance?: TaskAcceptanceSpec;
+		  }
+		| undefined;
+	// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
+	let unregisteredReason: string | undefined;
+	const isExplorerDone = isDone && sender.role === "explorer";
+	const senderGen = sender.generation ?? 1;
+	let deliverableWriteError: string | undefined;
+	let writtenDeliverablePath: string | undefined;
+	let attemptedDeliverableVersion: number | undefined;
+	let replayedDeliverableVersion: number | undefined;
+	let replayedDeliverablePath: string | undefined;
+	let replayedAssigner: string | undefined;
+	let replayedReceiptPending = false;
+	let replayedReceiptPendingVersion: number | undefined;
+	// Fail-closed refusal: set when the deliverable must NOT be recorded at all (stale generation, orphan/stale version, persistence failure).
+	let deliverableRefusal: { text: string; version?: number } | undefined;
+	let cachedDeliverDiff: DeliverWorktreeDiffResult | undefined;
+	let standaloneAutoClosedTask = false;
+	let standaloneAutoCloseAssigner = "boss";
+	// done + taskId always goes through registration: if that row was closed/reassigned on disk it must still reach the callback to be caught (no-op);
+	// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
+	if (isDone && event.taskId) {
+		const doneTaskId = event.taskId;
+		const preIsolatedWt = !isExplorerDone ? host.worktreeOf(doneTaskId) : undefined;
+		const hasPreIsolatedWt = Boolean(preIsolatedWt && !isDepartmentWorktree(preIsolatedWt));
+		// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
+		const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
+		cachedDeliverDiff = preDeliverDiff;
+		const preDeliverCachedVerify = (() => {
+			try {
+				const store = readTaskVerification(host.paths, doneTaskId);
+				if (store.entries.length === 0) return undefined;
+				return store.entries.every((e) => e.ok);
+			} catch {
+				return undefined;
+			}
+		})();
+		let closedAutoSnapshot:
+			| {
+					assigner: string;
+					assignerLabel: string;
+					assignerDepartment?: string;
+					title?: string;
+					parentTaskId?: string;
+					rootTaskId?: string;
+					reviewOf?: string;
+					followUpOf?: string;
+					findingRef?: string;
+					reviewVerdict?: ReviewVerdictStatus;
+					firstCheckPassed?: boolean;
+					text: string;
+					reportPath?: string;
+					deliverableVersion?: number;
+					deliverablePath?: string;
+					reworkCount: number;
+					briefFiles?: string[];
+					touchedFiles?: string[];
+					plan?: TaskPlanSnapshot;
+					createdAt: number;
+					startedAt?: number;
+			  }
+			| undefined;
+		const mutation = host.mutateAssignedTasks(
+			(tasks, markDirty): DoneRegistration => {
+				const rec = tasks.get(doneTaskId);
+				// no-op (row gone from disk / target mismatch): nothing was written, so it must never count as "registered".
+				if (!rec || rec.target !== sender.name) return { registered: false };
+				// A rehired name is a different person: the new generation must not bind or overwrite the predecessor's pending_review row
+				// (the earlier deliverable stays where it is, and the superior keeps the ability to accept it by task id).
+				if (rec.generation !== undefined && rec.generation !== senderGen) {
+					deliverableRefusal = {
+						text: `Refused: task ${doneTaskId} belongs to generation ${rec.generation} of ${sender.name}, not your generation ${senderGen}; a rehired generation may not deliver or bind its predecessor's task. Your superior can still accept that earlier deliverable by task id.`,
+					};
+					return { registered: false };
+				}
+				deliverableWriteError = undefined;
+				writtenDeliverablePath = undefined;
+				attemptedDeliverableVersion = undefined;
+				const fallbackReportPath = safeReportPath(host, doneTaskId, sender.name, senderGen, sender.sessionFile);
+				// Order is authoritative version -> persist the file -> move the ledger pointer. A refusal in the first two steps records nothing at all
+				// (no ledger change, no receipt to the superior), and only then is the member told "Delivered vN".
+				let committed: { version: number; path: string; digest: string; fileHash: string } | undefined;
+				if (deliverable) {
+					if (host.closing) {
+						deliverableRefusal = {
+							text: `Refused: the host is shutting down, so the deliverable for task ${doneTaskId} was not persisted; nothing was recorded.`,
+						};
+						return { registered: false };
+					}
+					// The whole version allocation -> persist -> pointer move runs under one guard: a blocked/rootless deliverables directory is a
+					// persistence failure exactly like EACCES on the file itself (fallback receipt, no version claimed), not a lost delivery.
+					try {
+						const delDir = safeMemberDeliverablesDir(host, sender.name, doneTaskId, senderGen, sender.sessionFile);
+						if (!delDir) {
+							// A member directory that resolves outside the members root is never a write target: fail exactly like a persistence failure
+							// (fallback receipt, no version claimed) so the body still reaches the superior.
+							throw new Error(`member "${sender.name}" directory resolves outside the members root`);
+						}
+						const existingVersions = listDeliverableVersions(delDir, doneTaskId);
+						// Every entry occupies its version (allocation), but only a real file can be the previous deliverable (baseline): a directory or
+						// a dangling symlink squatting on `v2` must not be cited as "supersedes v2" in the document.
+						const lastEntryOnDisk = existingVersions.at(-1);
+						const lastFileOnDisk = existingVersions.filter((entry) => entry.isFile).at(-1);
+						const prevVersion = Math.max(rec.deliverableVersion ?? 0, lastEntryOnDisk?.version ?? 0);
+						const delVersion = prevVersion + 1;
+						attemptedDeliverableVersion = delVersion;
+						// Durable idempotency: the ledger already committed a deliverable with the same content digest and the member's `expectedVersion` sits
+						// at or behind that version — the signature of a retry made from a stale `[TASKS]` view after an "outcome unknown" cancellation. Replay the
+						// committed version: no file, no ledger write, no second receipt. A rework or a deliberate next submission changes the body or fields
+						// (or carries the next `expectedVersion`), so it never matches here.
+						const digest = deliverableDigest(deliverable.fields, deliverable.body);
+						const committedVersion = rec.deliverableVersion ?? 0;
+						const expected = deliverable.expectedVersion;
+						// A committed version is only replayable while its file still *is* the committed deliverable: `statSync` follow a link, so a symlink
+						// pointing at any regular file (inside or outside the member's directory) and a same-named file whose content was replaced both
+						// looked "intact" and answered "Delivered vN" for a deliverable nobody could read back. Verification therefore uses `lstat`
+						// (regular file, no link), resolves the directory (an escaping link is rejected) and reads the embedded content digest.
+						const pointerCheck: DeliverableFileCheck = rec.deliverablePath
+							? verifyDeliverableFile(rec.deliverablePath, { membersRoot: host.paths.members, taskId: doneTaskId, version: committedVersion })
+							: { ok: false, reason: "has no recorded path" };
+						// A legacy row with no recorded content digest is never replayed from the file's own Digest line: that line is self-asserted and survives a body
+						// rewrite, so only a ledger-recorded digest can prove the retry is the committed submission.
+						const committedDigest = rec.deliverableDigest;
+						// The retry of an already-committed submission is recognized by content, not by `expectedVersion`: at-or-behind the committed
+						// version *and* the same digest, or (for a client that sends no `expectedVersion` at all) simply the same digest.
+						const retryShaped = expected === undefined || expected <= committedVersion;
+						// The pointer must also still *carry* the committed content: a file replaced in place (same name, different bytes) has to be
+						// refused, because "Delivered vN" would point the superior at content nobody submitted.
+						const pointerTampered =
+							rec.deliverableDigest !== undefined &&
+							pointerCheck.ok &&
+							(pointerCheck.fileHash !== rec.deliverableFileHash ||
+								(pointerCheck.digest !== undefined && pointerCheck.digest !== rec.deliverableDigest));
+						if (committedVersion >= 1 && committedDigest !== undefined && committedDigest === digest) {
+							if (pointerTampered) {
+								deliverableRefusal = {
+									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId}, but its file ${relative(host.paths.projectRoot, rec.deliverablePath ?? "")} no longer carries the committed content (the file's digest differs from the recorded one), so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_task to refresh the task, then deliver again so the version is persisted.`,
+								};
+								return { registered: false };
+							}
+							if (!pointerCheck.ok) {
+								deliverableRefusal = {
+									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId} but its file ${rec.deliverablePath ? relative(host.paths.projectRoot, rec.deliverablePath) : "(no recorded path)"} ${pointerCheck.ok ? "" : pointerCheck.reason}, so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_task to refresh the task, then deliver again so the version is persisted.`,
+								};
+								return { registered: false };
+							}
+							replayedDeliverableVersion = committedVersion;
+							replayedDeliverablePath = rec.deliverablePath;
+							replayedAssigner = rec.assigner;
+							// The superior may never have been notified: the process can exit between the ledger commit and the receipt. The replay is the
+							// only remaining delivery chance; the marker is only cleared *after* the recovered receipt really went out.
+							replayedReceiptPending = rec.deliverableReceiptPending === true;
+							replayedReceiptPendingVersion = committedVersion;
+							attemptedDeliverableVersion = undefined;
+							return {
+								registered: true,
+								replayed: true,
+								record: {
+									assigner: rec.assigner,
+									assignerDepartment: rec.assignerDepartment,
+									deliverableVersion: committedVersion,
+									...(rec.deliverablePath ? { deliverablePath: rec.deliverablePath } : {}),
+									...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
+									reworkCount: rec.reworkCount ?? 0,
+								},
+							};
+						}
+						// A retry from a stale view is unverifiable whenever its body cannot be shown to be the committed one: the pointer file is gone
+						// or replaced, or the ledger row predates content digests and its file carries none. Such a retry is refused instead of silently
+						// allocating a duplicate version; a submission with `expectedVersion` at the *next* version stays a legitimate new round.
+						if (committedVersion >= 1 && retryShaped) {
+							const why = pointerCheck.ok
+								? rec.deliverableDigest === undefined
+									? "that ledger row carries no content digest, so this retry cannot be verified as the same submission"
+									: "this body differs from the committed version and your expectedVersion is not past it, so the submission looks like a stale retry of another version"
+								: `its file ${pointerCheck.reason}, so this retry cannot be verified as an already-committed submission`;
+							deliverableRefusal = {
+								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_task to see the committed version, then deliver again deliberately (expectedVersion v${committedVersion + 1} requests the next version).`,
+							};
+							return { registered: false };
+						}
+						// Enforce declared `writeScope` against the isolated worktree's real modified/untracked files before allocating/writing the deliverable:
+						// catches out-of-scope edits made through bash (`sed -i`, `cp`, redirects) fail-closed so the member can revert them or ask the superior to expand `writeScope`.
+						if (rec.brief?.writeScope?.length && preDeliverDiff?.touchedFiles?.length) {
+							const outOfScope = findOutOfScopePaths(preDeliverDiff.touchedFiles, rec.brief.writeScope);
+							if (outOfScope.length > 0) {
+								const previewFiles =
+									outOfScope.length <= 8
+										? outOfScope.join(", ")
+										: `${outOfScope.slice(0, 8).join(", ")} (+${outOfScope.length - 8} more)`;
+								const formattedScope = rec.brief.writeScope.map(formatWriteScopeEntry).filter(Boolean);
+								const previewScope =
+									formattedScope.length <= 6
+										? formattedScope.join(", ")
+										: `${formattedScope.slice(0, 6).join(", ")} (+${formattedScope.length - 6} more)`;
+								deliverableRefusal = {
+									text: `Refused: task ${doneTaskId} restricts repository edits to writeScope (${previewScope}), but your isolated worktree modified file(s) outside writeScope: ${previewFiles}. Revert those out-of-scope edits before calling deliver, or call report({ kind: "blocker", ... }) to ask your superior to expand writeScope via update_task.`,
+								};
+								return { registered: false };
+							}
+						}
+						// The member's `expectedVersion` can be stale (a sibling front end bumped the version, a crash orphaned a file on disk, or `[TASKS]`
+						// was built from an older ledger): the rework/renumber rules are decided by the **authoritative** version, not by the member's copy.
+						// A rework submission is decided by the **commit history** (or an already-reported `pending_review` row), never by the allocated number:
+						// a leftover file from an interrupted attempt can push a first-ever submission to v2, which must not be mistaken for a second round that owes a `reworkResponse`,
+						// while a task already reported done into `pending_review` must not be overwritten without an explicit `reworkResponse`.
+						const recheck = validateDeliverable(deliverable.fields, {
+							version: delVersion,
+							requireReworkResponse:
+								committedVersion >= 1 ||
+								(rec.reworkCount ?? 0) > 0 ||
+								(rec.state === "pending_review" && rec.reportedDone === true),
+						});
+						if (!recheck.ok) {
+							const staleExpected = deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== delVersion;
+							const versionNote = staleExpected
+								? committedVersion >= 1
+									? `; your expectedVersion v${deliverable.expectedVersion} was stale, the authoritative version is v${delVersion}`
+									: `; v${delVersion - 1} on disk is already occupied (a leftover file from an earlier attempt or another writer) while the ledger records no committed deliverable, so the next free version is v${delVersion} and this is still a first submission`
+								: "";
+							deliverableRefusal = {
+								text: `Refused: ${recheck.error} Nothing was recorded (the ledger still points at v${committedVersion}${lastEntryOnDisk ? `, the newest entry on disk is v${lastEntryOnDisk.version}` : ""}${versionNote}), so call deliver again with the corrected fields.`,
+								version: delVersion,
+							};
+							return { registered: false };
+						}
+						const delPath = memberDeliverableFile(host.paths, sender.name, doneTaskId, delVersion, senderGen, sender.sessionFile);
+						const hasLedgerPrev =
+							rec.deliverableVersion !== undefined && rec.deliverableVersion >= 1 && Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
+						const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastFileOnDisk?.version;
+						const previousPath = hasLedgerPrev ? rec.deliverablePath : lastFileOnDisk?.file;
+						const wt = host.worktreeOf(doneTaskId);
+						// Pure computation before write: if deliverable persistence fails or is refused below, `rec.plan` stays untouched.
+						const deliveredPlan = autoCompleteFinalPlanStep(rec.plan);
+						const planMd = renderPlanMarkdownSection(deliveredPlan);
+						const doc = renderDeliverableDocument(deliverable.fields, {
+							taskId: doneTaskId,
+							title: rec.title,
+							version: delVersion,
+							...(previousVersion !== undefined ? { previousVersion } : {}),
+							...(previousPath ? { previousPath: relative(host.paths.projectRoot, previousPath) } : {}),
+							authorName: sender.name,
+							authorCodename: sender.codename,
+							authorRole: sender.role,
+							...(wt?.branch || rec.worktreeBranch ? { worktreeBranch: wt?.branch ?? rec.worktreeBranch } : {}),
+							...(wt?.path ? { worktreePath: wt.path } : {}),
+							...(planMd ? { planMarkdown: planMd } : {}),
+							digest,
+						});
+						// Exclusive create: an existing orphan at this version or a concurrent writer's file is never overwritten, and only a file this run
+						// really created is recorded as rollback-ownable (`writtenDeliverablePath`).
+						writeDeliverableAtomic(delPath, doc, { exclusive: true });
+						writtenDeliverablePath = delPath;
+						const writtenHash = deliverableFileHash(delPath);
+						// The ledger's whole-file hash is the trust anchor for crash recovery; a write that cannot produce it must not claim a committed version.
+						if (!writtenHash) throw new Error(`deliverable v${delVersion} was written but could not be hashed for the ledger`);
+						committed = { version: delVersion, path: delPath, digest, fileHash: writtenHash };
+					} catch (err) {
+						// EEXIST only means "another writer owns this version" when an actual regular file sits at the version path; a blocked parent
+						// directory (a plain file where the deliverables folder should be) or a directory occupying the version path is a plain persistence
+						// failure, not a foreign deliverable.
+						let foreignVersionFile = false;
+						try {
+							const blockedVersionPath = memberDeliverableFile(host.paths, sender.name, doneTaskId, attemptedDeliverableVersion ?? 0, senderGen, sender.sessionFile);
+							foreignVersionFile = existsSync(blockedVersionPath) && statSync(blockedVersionPath).isFile();
+						} catch {
+							// An escaping member directory cannot own a foreign file either: fall through to the plain persistence failure.
+						}
+						if ((err as NodeJS.ErrnoException)?.code === "EEXIST" && foreignVersionFile) {
+							// Not our file: another writer (or a pre-existing orphan) owns this version. Never overwrite, never delete it —
+							// fail closed and let the member refresh the authoritative version.
+							deliverableWriteError = undefined;
+							deliverableRefusal = {
+								text: `Refused: v${attemptedDeliverableVersion ?? 0} for task ${doneTaskId} already exists on disk (a pre-existing orphan or another writer won this version) and an existing deliverable is never overwritten; nothing was recorded — call get_task again to refresh the authoritative version, then deliver.`,
+								...(attemptedDeliverableVersion !== undefined ? { version: attemptedDeliverableVersion } : {}),
+							};
+							return { registered: false };
+						}
+						// A persistence failure keeps the pre-existing fallback contract: the body still goes out as a plain receipt (nothing is lost), but the
+						// ledger keeps its clean pointers and the member is told **no version was recorded** (never a fake "Delivered vN").
+						deliverableWriteError = (err as Error).message;
+					}
+				}
+				rec.lastReportText = redactCommandSecrets(event.text);
+				rec.reportedDone = true;
+				if (preDeliverDiff?.stat) rec.deliverableDiffStat = preDeliverDiff.stat;
+				else delete rec.deliverableDiffStat;
+				if (preDeliverDiff?.touchedFiles?.length) rec.deliverableTouchedFiles = preDeliverDiff.touchedFiles.slice(0, 200);
+				else delete rec.deliverableTouchedFiles;
+				const verifySummary = deliverable ? compactOneLineSummary(deliverable.fields.verification, 60) : undefined;
+				if (verifySummary) rec.deliverableVerifySummary = verifySummary;
+				else delete rec.deliverableVerifySummary;
+				delete rec.lastBlockerText;
+				delete rec.lastBlockerAt;
+				if (!rec.reviewOf) {
+					delete rec.reviewVerdict;
+				}
+				if (
+					rec.firstCheckPassed === undefined &&
+					!rec.acceptance?.checks?.length &&
+					(committed?.version ?? rec.deliverableVersion ?? 1) === 1 &&
+					preDeliverCachedVerify !== undefined
+				) {
+					rec.firstCheckPassed = preDeliverCachedVerify;
+				}
+				if (deliverable) {
+					if (committed) {
+						rec.deliverableVersion = committed.version;
+						rec.deliverablePath = committed.path;
+						rec.reportPath = committed.path;
+						rec.deliverableDigest = committed.digest;
+						rec.deliverableFileHash = committed.fileHash || undefined;
+						// Durable "not routed yet" marker: only cleared once the superior's receipt really went out, so an interrupted process can still
+						// recover the notification when the identical submission is replayed.
+						rec.deliverableReceiptPending = true;
+					} else if (!deliverableWriteError) {
+						deliverableRefusal = { text: `Refused: the deliverable for task ${doneTaskId} was not committed; nothing was recorded.` };
+						return { registered: false };
+					} else if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
+						// Write failure: keep the earlier version pointer intact and never invent a new one.
+						rec.reportPath = fallbackReportPath;
+					}
+				} else if (!rec.reportPath || rec.reportPath === rec.deliverablePath) {
+					rec.reportPath = fallbackReportPath;
+				}
+				// Commit the conservative final-step auto-close (`done === total - 1`) only once delivery registration itself is committing.
+				const committedPlan = autoCompleteFinalPlanStep(rec.plan);
+				if (committedPlan && committedPlan !== rec.plan) {
+					rec.plan = committedPlan;
+					stampPlanEpoch(rec);
+				}
+				let linkedReviewVerdict: ReviewVerdictStatus | undefined;
+				if (rec.reviewOf) {
+					const verdictSource = deliverable?.fields.summary ?? event.text;
+					linkedReviewVerdict = parseReviewVerdict(verdictSource);
+					const verdictSummary = compactOneLineSummary(verdictSource, 90);
+					const subjectRec = tasks.get(rec.reviewOf);
+					if (subjectRec) {
+						const reviewedVer = rec.reviewOfVersion ?? 0;
+						const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
+						if (reviewedVer === 0 || currentSubjectVer <= reviewedVer) {
+							const verdictReportPath = committed?.path
+								? relative(host.paths.projectRoot, committed.path)
+								: rec.reportPath
+									? relative(host.paths.projectRoot, rec.reportPath)
+									: undefined;
+							subjectRec.reviewVerdict = {
+								status: linkedReviewVerdict,
+								reviewer: sender.name,
+								reviewerLabel: from,
+								reviewerGeneration: senderGen,
+								reviewTaskId: doneTaskId,
+								...(currentSubjectVer >= 1
+									? { forVersion: currentSubjectVer }
+									: reviewedVer >= 1
+										? { forVersion: reviewedVer }
+										: {}),
+								...(verdictSummary ? { summary: verdictSummary } : {}),
+								...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
+								at: Date.now(),
+							};
+							subjectRec.reviewFinishedAt = subjectRec.reviewVerdict.at;
+							bumpTaskStateRevision(subjectRec);
+						}
+					}
+				}
+				const standaloneAutoClose = (isExplorerDone || Boolean(rec.reviewOf)) && !host.pending.has(doneTaskId);
+				if (standaloneAutoClose) {
+					closedAutoSnapshot = {
+						assigner: rec.assigner,
+						assignerLabel: rec.assignerLabel,
+						assignerDepartment: rec.assignerDepartment,
+						title: rec.title,
+						parentTaskId: rec.parentTaskId,
+						rootTaskId: rec.rootTaskId,
+						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
+						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
+						...(linkedReviewVerdict
+							? { reviewVerdict: linkedReviewVerdict }
+							: sender.role === "reviewer"
+								? { reviewVerdict: parseReviewVerdict(deliverable?.fields.summary ?? event.text) }
+								: {}),
+						...(rec.firstCheckPassed !== undefined ? { firstCheckPassed: rec.firstCheckPassed } : {}),
+						text: rec.text,
+						reportPath: rec.reportPath,
+						deliverableVersion: rec.deliverableVersion,
+						deliverablePath: rec.deliverablePath,
+						reworkCount: rec.reworkCount ?? 0,
+						...(rec.brief?.files?.length ? { briefFiles: rec.brief.files } : {}),
+						...(rec.deliverableTouchedFiles?.length ? { touchedFiles: rec.deliverableTouchedFiles } : {}),
+						...(rec.plan ? { plan: rec.plan } : {}),
+						createdAt: rec.createdAt,
+						...(rec.startedAt !== undefined ? { startedAt: rec.startedAt } : rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
+					};
+					standaloneAutoClosedTask = true;
+					standaloneAutoCloseAssigner = rec.assigner;
+					tasks.delete(doneTaskId);
+				} else {
+					rec.state = "pending_review";
+					rec.deliveredAt = Date.now();
+					bumpTaskStateRevision(rec);
+				}
+				markDirty();
+				// Pass the in-lock snapshot: another front end may have changed assigner/reassigned the task inside the lock, so the pre-reload `routeTask` cannot be reused.
+				return {
+					registered: true,
+					record: {
+						assigner: rec.assigner,
+						assignerDepartment: rec.assignerDepartment,
+						...(committed !== undefined ? { deliverableVersion: committed.version } : {}),
+						...(committed !== undefined ? { deliverablePath: committed.path } : {}),
+						...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
+						reworkCount: rec.reworkCount ?? 0,
+						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
+						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
+						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
+						...(rec.acceptance ? { acceptance: rec.acceptance } : {}),
+					},
+				};
+			},
+			{
+				afterWrite: (res) => {
+					if (!res.registered || host.closing) return;
+					if (!closedAutoSnapshot) return;
+					const now = Date.now();
+					const hasAutoDeliverable = Boolean(
+						closedAutoSnapshot.deliverablePath &&
+						closedAutoSnapshot.reportPath === closedAutoSnapshot.deliverablePath &&
+						existsSync(closedAutoSnapshot.deliverablePath),
+					);
+					const reportPath = hasAutoDeliverable
+						? closedAutoSnapshot.deliverablePath!
+						: (closedAutoSnapshot.reportPath ??
+							safeReportPath(host, doneTaskId, sender.name, senderGen, sender.sessionFile));
+					if (!hasAutoDeliverable) {
+						const reportBody = renderReport({
+							taskId: doneTaskId,
+							member: sender.name,
+							task: closedAutoSnapshot.text,
+							reply: event.text,
+							delivery: event.text,
+							startedAt: closedAutoSnapshot.createdAt,
+							finishedAt: now,
+							sessionFile:
+								host.pool.sessionOf(sender.name) ??
+								sessionFile(host.paths, sender.name, senderGen, sender.sessionFile),
+							selfEdits: host.planState.selfEditCount,
+							planMarkdown: renderPlanMarkdownSection(closedAutoSnapshot.plan),
+							outcome: { status: "done", text: event.text },
+						});
+						try {
+							mkdirSync(dirname(reportPath), { recursive: true });
+							const tmp = `${reportPath}.${process.pid}.tmp`;
+							writeFileSync(tmp, reportBody, "utf8");
+							renameSync(tmp, reportPath);
+						} catch {
+							// Report file write failure must not block archiving or delivery.
+						}
+					}
+					try {
+						appendTaskHistory(host.paths, {
+							version: 1,
+							taskId: doneTaskId,
+							assigner: closedAutoSnapshot.assigner,
+							assignerLabel: closedAutoSnapshot.assignerLabel,
+							target: sender.name,
+							targetLabel: from,
+							targetGeneration: senderGen,
+							department: sender.department ?? closedAutoSnapshot.assignerDepartment ?? "",
+							...(closedAutoSnapshot.title ? { title: closedAutoSnapshot.title } : {}),
+							...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
+							...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),
+							...(closedAutoSnapshot.reviewOf ? { reviewOf: closedAutoSnapshot.reviewOf } : {}),
+							...(closedAutoSnapshot.followUpOf ? { followUpOf: closedAutoSnapshot.followUpOf } : {}),
+							...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
+							text: closedAutoSnapshot.text,
+							outcome: "done",
+							createdAt: closedAutoSnapshot.createdAt,
+							...(closedAutoSnapshot.startedAt !== undefined ? { startedAt: closedAutoSnapshot.startedAt } : {}),
+							deliveredAt: now,
+							acceptedAt: now,
+							finishedAt: now,
+							durationMs: Math.max(0, now - closedAutoSnapshot.createdAt),
+							closedBy: sender.name,
+							closedByLabel: from,
+							reportPath,
+							...(closedAutoSnapshot.deliverableVersion !== undefined
+								? { deliverableVersion: closedAutoSnapshot.deliverableVersion }
+								: {}),
+							...(closedAutoSnapshot.deliverablePath
+								? { deliverablePath: closedAutoSnapshot.deliverablePath }
+								: {}),
+							reworkCount: closedAutoSnapshot.reworkCount,
+							...(closedAutoSnapshot.touchedFiles?.length ? { touchedFiles: closedAutoSnapshot.touchedFiles } : {}),
+							...(closedAutoSnapshot.plan ? { plan: closedAutoSnapshot.plan } : {}),
+							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
+						});
+					} catch {
+						// Best-effort history append.
+					}
+					try {
+						let metricDuration = 0;
+						let metricTokens = 0;
+						try {
+							for (const row of readTaskMetrics(host.paths)) {
+								if (row.taskId !== doneTaskId || row.member !== sender.name) continue;
+								if (row.durationMs > 0) metricDuration += row.durationMs;
+								if (row.usage.total > 0) metricTokens += row.usage.total;
+							}
+						} catch {
+							// Best-effort metrics lookup.
+						}
+						const fallbackDur = Math.max(0, now - (closedAutoSnapshot.startedAt ?? closedAutoSnapshot.createdAt));
+						const durationMs = metricDuration > 0 ? metricDuration : fallbackDur > 0 ? fallbackDur : undefined;
+						recordMemberTaskCompletion(profileStorageOf(host.paths), {
+							taskId: doneTaskId,
+							target: sender.name,
+							generation: senderGen,
+							role: sender.role,
+							title: closedAutoSnapshot.title,
+							text: closedAutoSnapshot.text,
+							finishedAt: now,
+							reworkCount: closedAutoSnapshot.reworkCount,
+							touchedFiles: closedAutoSnapshot.touchedFiles,
+							fallbackPaths: closedAutoSnapshot.briefFiles,
+							...(durationMs !== undefined ? { durationMs } : {}),
+							...(metricTokens > 0 ? { tokens: metricTokens } : {}),
+							...(closedAutoSnapshot.firstCheckPassed !== undefined ? { firstCheckPassed: closedAutoSnapshot.firstCheckPassed } : {}),
+							...(closedAutoSnapshot.reviewOf || sender.role === "reviewer" ? { isReview: true } : {}),
+							...(closedAutoSnapshot.reviewVerdict ? { reviewVerdict: closedAutoSnapshot.reviewVerdict } : {}),
+						});
+					} catch {
+						// Best-effort profile update.
+					}
+				},
+			},
+		);
+		if (mutation.applied && !host.closing) {
+			host.reconcileDependentTasks(doneTaskId);
+		}
+		if (mutation.applied && standaloneAutoClosedTask && !host.closing) {
+			void host
+				.releaseTemporaryAfterTask(sender.name, { actor: standaloneAutoCloseAssigner, triggeredByTaskId: doneTaskId })
+				.catch(() => {});
+		}
+		if (!mutation.applied && writtenDeliverablePath) {
+			try {
+				rmSync(writtenDeliverablePath, { force: true });
+			} catch {
+				// Best-effort rollback of unreferenced deliverable file when ledger commit failed.
+			}
+		}
+		if (deliverableWriteError) {
+			host.onWarning(
+				`deliverable file for task ${doneTaskId} could not be persisted (${deliverableWriteError}); kept ledger pointers clean and delivered content inline in receipt.`,
+			);
+		}
+		if (replayedDeliverableVersion !== undefined) {
+			// The committed deliverable already reached the superior: nothing was rewritten, so no second receipt may be sent.
+			if (outcome && !outcome.value) {
+				const replayBodyChars = deliverable?.body.length ?? 0;
+				outcome.value = {
+					ok: true,
+					version: replayedDeliverableVersion,
+					bodyChars: replayBodyChars,
+					inline: replayBodyChars <= DELIVERABLE_INLINE_MAX_CHARS,
+					renumbered: deliverable?.expectedVersion !== undefined && deliverable.expectedVersion !== replayedDeliverableVersion,
+					replayed: true,
+					...(deliverable?.expectedVersion !== undefined ? { expectedVersion: deliverable.expectedVersion } : {}),
+				};
+			}
+			if (replayedReceiptPending) {
+				// The ledger says the version is committed, but the superior's receipt was never routed (the process exited between the commit and
+				// the notification). This replay is the only remaining delivery chance: send the receipt once and only then clear the marker, so a
+				// crash during this send still leaves one recovery notice behind.
+				const version = replayedDeliverableVersion;
+				const displayPath = replayedDeliverablePath ? relative(host.paths.projectRoot, replayedDeliverablePath) : undefined;
+				const recoveredBody =
+					deliverable && displayPath
+						? formatDeliverableReceiptBody({ fields: deliverable.fields, body: deliverable.body, version, displayPath }).text
+						: event.text;
+				const replayedWt = event.taskId ? host.worktreeOf(event.taskId) : undefined;
+				const replayedHasIsolatedWt = Boolean(replayedWt && !isDepartmentWorktree(replayedWt));
+				const recoveredHint = event.taskId
+					? replayedHasIsolatedWt
+						? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
+						: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`
+					: "";
+				const recoveredText = `[deliver v${version} from ${from}]${event.taskId ? ` (task ${event.taskId})` : ""} (submitted for acceptance · receipt recovered after an interrupted session; the deliverable was already committed and nothing was rewritten)\n${recoveredBody}${recoveredHint}`;
+				const recoveredRoute = replayedAssigner === "boss" || !dept ? "boss" : replayedAssigner || "boss";
+				// A barrier may still hold this very receipt (collected once, its `remaining` entry already deleted): a replay must not hand a second copy to
+				// anyone, and the marker stays set until that flush really routes it. Same guard for the boss and manager routes.
+				const heldByBarrier = Boolean(
+					host.waitBarriers
+						.get(recoveredRoute)
+						?.collected.some(
+							(item) =>
+								item.taskId === event.taskId &&
+								(replayedReceiptPendingVersion === undefined || item.receiptVersion === replayedReceiptPendingVersion),
+						),
+				);
+				if (heldByBarrier) {
+					// It reaches the recipient when that batch flushes; the marker is settled by version at that routing point. A re-arm may still list the target as
+					// unsettled, so retire it here and release the batch when it was the last one, otherwise the collected copy would never be delivered.
+					const released = event.taskId ? host.waitBarriers.retireTarget(recoveredRoute, event.taskId) : undefined;
+					if (released) hooks.deliverBarrierRelease(released, released.collected[0]?.taskId ?? "");
+				} else {
+					const replayedLive = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
+					const replayedGuard: NotificationGuard | undefined =
+						event.taskId && replayedLive?.state === "pending_review"
+							? {
+									category: "deliver",
+									taskId: event.taskId,
+									...(replayedLive.stateRevision !== undefined ? { taskRevision: replayedLive.stateRevision } : {}),
+									deliverableVersion: version,
+									reworkCount: replayedLive.reworkCount ?? 0,
+									emittedAt: Date.now(),
+								}
+							: undefined;
+					if (recoveredRoute === "boss") {
+						const routed = hooks.announceToBoss(recoveredText, false, {
+							...(event.taskId ? { taskId: event.taskId } : {}),
+							settlesTask: true,
+							deferrable: true,
+							eventType: "delivery",
+							...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
+							...(replayedGuard ? { guard: replayedGuard } : {}),
+						});
+						// The boss queue is durable, so queueing already means routed; a barrier-buffered copy is not (it would be lost on a stop), so the marker stays.
+						if (routed && event.taskId && replayedReceiptPendingVersion !== undefined) {
+							markDeliverableReceiptDoneForHost(host, event.taskId, replayedReceiptPendingVersion);
+						}
+					} else {
+						// A manager receipt can only sit in an in-memory batcher here: the marker stays set until the real routing point (insert success,
+						// durable handover, or the batcher flush) settles it by version, so a crash before that still recovers the notice.
+						hooks.deliverReceipt(recoveredRoute, recoveredText, {
+							...(event.taskId ? { taskId: event.taskId } : {}),
+							settlesTask: true,
+							deferrable: true,
+							eventType: "delivery",
+							...(replayedReceiptPendingVersion !== undefined ? { receiptVersion: replayedReceiptPendingVersion } : {}),
+							...(replayedGuard ? { guard: replayedGuard } : {}),
+						});
+					}
+				}
+			}
+			return;
+		}
+		if (deliverableRefusal) {
+			// Fail-closed: nothing was recorded (no ledger change, no file pointer) and the member gets an explicit refusal instead of a fake success.
+			if (outcome && !outcome.value) {
+				outcome.value = { ok: false, text: deliverableRefusal.text, ...(deliverableRefusal.version !== undefined ? { version: deliverableRefusal.version } : {}) };
+			}
+			return;
+		}
+		if (!mutation.applied) {
+			// Ledger not persisted: the body is still delivered (delivery must not be swallowed), but "pending review" must not be claimed —
+			// do not clear concurrent/pending, do not clean tasks.json, do not release the wait barrier, do not prompt finish_task.
+			unregisteredReason = mutation.reason;
+			host.onWarning(`delivery registration for task ${doneTaskId} was not persisted (reason=${mutation.reason}); this delivery was neither registered nor settled, though the body was delivered as usual.`);
+			if (deliverable && outcome && !outcome.value) {
+				outcome.value = {
+					ok: false,
+					text: `Refused: the deliverable for task ${doneTaskId} could NOT be recorded (the task ledger was not persisted: ${mutation.reason}); the versioned file was withdrawn and your superior has no deliverable yet — retry once the ledger is writable.`,
+				};
+			}
+		} else if (!mutation.value.registered) {
+			// The ledger is readable but this row is gone / target reassigned / already closed by another front end: the callback wrote nothing,
+			// and `applied: true` does not mean registration succeeded.
+			unregisteredReason = "no-op";
+			host.onWarning(
+				`delivery not registered for task ${doneTaskId}: the ledger row is gone (closed/cancelled by another front end) or its ownership changed (the target was reassigned to another member); this delivery was not settled and the body is delivery content only.`,
+			);
+			if (deliverable && outcome && !outcome.value) {
+				outcome.value = {
+					ok: false,
+					text: `Refused: task ${doneTaskId} is no longer yours to deliver (the ledger row was closed/cancelled or reassigned by another front end); nothing was recorded.`,
+				};
+			}
+		} else {
+			registeredRecord = mutation.value.record;
+			// A new delivery supersedes any still-buffered progress/blocker/stall (or older v1 deliver) for this task.
+			hooks.evictStaleNotificationsForTask(doneTaskId);
+			if (deliverable && outcome && !outcome.value && deliverableWriteError) {
+				// Honest fallback: the receipt carries the body, but no version was recorded, so the member must retry instead of believing "Delivered vN".
+				outcome.value = {
+					ok: false,
+					text: `Refused: the deliverable file for task ${doneTaskId} could not be persisted (${deliverableWriteError}), so no version was recorded; the body itself reached your superior as a plain unversioned receipt — fix the cause and call deliver again to get a versioned deliverable.`,
+				};
+			} else if (deliverable && outcome && !outcome.value && registeredRecord?.deliverableVersion !== undefined) {
+				// The member's copy of the version is not the authority: report the stored version and flag a silent renumber explicitly.
+				outcome.value = {
+					ok: true,
+					version: registeredRecord.deliverableVersion,
+					bodyChars: deliverable.body.length,
+					inline: deliverable.body.length <= DELIVERABLE_INLINE_MAX_CHARS,
+					renumbered:
+						deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== registeredRecord.deliverableVersion,
+					...(deliverable.expectedVersion !== undefined ? { expectedVersion: deliverable.expectedVersion } : {}),
+				};
+			}
+			host.refreshMemberPlanStatus(sender.name);
+			const pendingJob = host.pending.get(doneTaskId);
+			const taskRec = host.assignedTasks.get(doneTaskId) ?? linkedTask;
+			const senderGen = pendingJob?.generation ?? taskRec?.generation ?? sender.generation ?? 1;
+			const fallbackModel = resolveMemberModelConfig(sender, host.config, host.defaultModel, host.team).model;
+			host.usageTracker.markReportedDone(
+				sender.name,
+				senderGen,
+				doneTaskId,
+				{
+					member: sender.name,
+					generation: senderGen,
+					role: sender.role,
+					department: sender.department ?? "",
+					...(fallbackModel ? { model: fallbackModel } : {}),
+					worktree: Boolean(taskRec?.worktreeBranch || host.worktreeOf(doneTaskId)),
+					startedAt:
+						pendingJob?.metricBaseline?.startedAt ??
+						pendingJob?.started?.at ??
+						taskRec?.run?.started?.at ??
+						taskRec?.createdAt ??
+						pendingJob?.acceptedAt ??
+						Date.now(),
+				},
+				host.usageOf(sender.name),
+			);
+			if (host.completeConcurrentTask(doneTaskId)) {
+				if (host.options.sessionId) {
+					try {
+						updateTasks(host.paths, (tasks) => tasks.filter((t) => t.taskId !== doneTaskId));
+					} catch {
+						// A failing ledger cleanup does not block delivering the submission.
+					}
+				}
+			}
+			// A submission entering pending_review is the member's own pure task convergence and forces no re-anchor:
+			// the member context tail already carries this turn's report(done) tool result; a forced re-anchor would shatter the 50k~96k prefix cache on the closing turn or the immediately following wait/board.
+			void host.syncMemberContext(sender.name, false).catch(() => {});
+		}
+	} else if (isProgress && !isDone && event.taskId && taskMatchesSender && !host.closing) {
+		const progressTaskId = event.taskId;
+		const progressAt = Date.now();
+		host.mutateAssignedTasks(
+			(tasks, markDirty) => {
+				const rec = tasks.get(progressTaskId);
+				if (!rec || rec.target !== sender.name) return;
+				rec.lastProgressAt = Math.max(rec.lastProgressAt ?? 0, progressAt);
+				markDirty();
+			},
+			{ retry: { attempts: 0, intervalMs: 0 }, onUnpersisted: () => {} },
+		);
+	} else if (!isProgress && !isDone && event.taskId && taskMatchesSender && !host.closing) {
+		const blockerTaskId = event.taskId;
+		const blockerSummary = compactOneLineSummary(event.text, 80);
+		if (blockerSummary) {
+			const blockedAt = Date.now();
+			host.mutateAssignedTasks(
+				(tasks, markDirty) => {
+					const rec = tasks.get(blockerTaskId);
+					if (!rec || rec.target !== sender.name) return;
+					rec.lastBlockerText = blockerSummary;
+					rec.lastBlockerAt = blockedAt;
+					markDirty();
+				},
+				{ retry: { attempts: 0, intervalMs: 0 }, onUnpersisted: () => {} },
+			);
+		}
+	}
+	// done: a successful registration only trusts the in-lock snapshot (it may come from a row rebuilt after reload whose assigner changed).
+	// When not registered, only the routing of a snapshot that really belonged to the sender is reused: stale fallback (row deleted) or the current row is still the sender's;
+	// a reassigned row never borrows the snapshot. Non-done keeps existing semantics (only when the current row belongs to the sender is the post-reload row used for routing).
+	const ownedRouteSnapshot = routeTask && routeTask.target === sender.name ? routeTask : undefined;
+	const ledgerTask = isDone && event.taskId ? (registeredRecord ?? ownedRouteSnapshot) : taskMatchesSender ? routeTask : undefined;
+	// Settlement state only trusts the authoritative result "in-lock rec.target===sender && persisted":
+	// never gated on the pre-reload taskMatchesSender snapshot (the row may have been rebuilt after reload).
+	const settled = isDone && registeredRecord !== undefined;
+	// The old form of "no task attached" has no exceptions any more: done + taskId must really register, otherwise it is unregistered.
+	const unregistered = isDone && Boolean(event.taskId) && registeredRecord === undefined;
+	const unregisteredNote = unregistered
+		? `\n[steward] The delivery of this turn was not registered (reason=${unregisteredReason ?? "unknown"}), so this report/done was not settled; the body is only the delivery content.`
+		: "";
+
+	const directToBoss = !dept || (sender.role === "manager" && !parentDept);
+	const shouldGoBoss = escalate || ledgerTask?.assigner === "boss" || (!ledgerTask && directToBoss);
+	// Reports from second-level (and deeper) managers go to the parent department manager by default; if that manager is vacant, routeTarget is emptied to fall into the parent's handover book.
+	const parentLead = parentDept ? departmentBy(host.team, parentDept)?.manager : undefined;
+	let routeTarget = shouldGoBoss
+		? "boss"
+		: ledgerTask
+			? ledgerTask.assigner
+			: sender.role === "manager" && parentDept
+				? (parentLead || "")
+				: upOf(host.team, sender);
+	// Guard against a demoted-but-retained (not fired) former manager wrongly receiving subordinate task reports: if the task carries assignerDepartment and the original assigner no longer heads that department,
+	// redirect to that department's current manager (or empty the route to the handover book when vacant).
+	if (!shouldGoBoss && ledgerTask?.assignerDepartment && routeTarget && routeTarget !== "boss") {
+		const assignerDeptRec = departmentBy(host.team, ledgerTask.assignerDepartment);
+		const assignerMember = host.team.members[routeTarget];
+		const stillCurrentDeptMgr = Boolean(
+			assignerDeptRec &&
+			assignerDeptRec.manager === routeTarget &&
+			assignerMember?.role === "manager" &&
+			assignerMember.department === ledgerTask.assignerDepartment,
+		);
+		if (assignerDeptRec && !stillCurrentDeptMgr) {
+			routeTarget = assignerDeptRec.manager || "";
+		}
+	}
+
+	const taskTag = event.taskId ? ` (task ${event.taskId})` : "";
+	const persistedThisTurn = Boolean(!deliverableWriteError && writtenDeliverablePath);
+	const deliverableVersion = persistedThisTurn ? registeredRecord?.deliverableVersion : undefined;
+	const deliverablePath = persistedThisTurn ? registeredRecord?.deliverablePath : undefined;
+	const explorerReportFile = !deliverable && isExplorerDone && event.taskId ? `${event.taskId}.md` : "";
+	const deliverableReceipt =
+		deliverable && persistedThisTurn && deliverableVersion && deliverablePath
+			? formatDeliverableReceiptBody({
+					fields: deliverable.fields,
+					body: deliverable.body,
+					version: deliverableVersion,
+					displayPath: relative(host.paths.projectRoot, deliverablePath),
+				})
+			: undefined;
+	const writeFailNote = deliverableWriteError
+		? `\n[steward] Deliverable file could not be persisted (${deliverableWriteError}); full deliverable text is included inline above.`
+		: "";
+	const deliveredBody = deliverableReceipt
+		? redactCommandSecrets(deliverableReceipt.text)
+		: explorerReportFile
+			? summarizeReceipt(event.text, undefined, event.taskId!, explorerReportFile)
+			: redactCommandSecrets(`${event.text}${writeFailNote}`);
+	const donePrefix = deliverable
+		? `[deliver v${deliverableVersion ?? attemptedDeliverableVersion ?? 1} from ${from}]`
+		: `[report/done from ${from}]`;
+	const linkedReviewOf = registeredRecord?.reviewOf ?? routeTask?.reviewOf;
+	const isLinkedReviewDone = isDone && settled && Boolean(linkedReviewOf);
+	const isAutoCloseDone = isExplorerDone || isLinkedReviewDone;
+	const linkedVerdict = registeredRecord?.reviewVerdictStatus;
+	const linkedVerdictLabel =
+		linkedVerdict === "accepted"
+			? "Accepted"
+			: linkedVerdict === "changes_required"
+				? "Changes Required"
+				: linkedVerdict === "gaps_found"
+					? "Gaps Found"
+					: "Reviewed";
+	const isolatedWt = isDone && settled && !isAutoCloseDone && event.taskId ? host.worktreeOf(event.taskId) : undefined;
+	const hasIsolatedTaskWorktree = Boolean(isolatedWt && !isDepartmentWorktree(isolatedWt));
+	// Best-effort git diff summary (full patch when <= 4 KB, always `--stat`) run strictly outside `withStateLock`,
+	// letting the superior verify small patches directly from the receipt without an extra `worktree show` round.
+	const worktreeDiffSection = hasIsolatedTaskWorktree
+		? (cachedDeliverDiff?.text ?? formatDeliverWorktreeDiffDetailed(isolatedWt!)?.text)
+		: undefined;
+	const worktreeDiffBlock = worktreeDiffSection ? `\n\n${worktreeDiffSection}` : "";
+	const doneHint = (() => {
+		if (!settled) return "";
+		if (isLinkedReviewDone && linkedReviewOf) {
+			const subjectWt = host.worktreeOf(linkedReviewOf);
+			const subjectHasIsolatedWt = Boolean(subjectWt && !isDepartmentWorktree(subjectWt));
+			if (linkedVerdict === "accepted") {
+				return subjectHasIsolatedWt
+					? `\n[next] finish_task({ taskId: "${linkedReviewOf}", merge: true })`
+					: `\n[next] finish_task({ taskId: "${linkedReviewOf}" })`;
+			}
+			if (linkedVerdict === "changes_required" || linkedVerdict === "gaps_found") {
+				return `\n[next] rework_task({ taskId: "${linkedReviewOf}", text: "..." })`;
+			}
+			return subjectHasIsolatedWt
+				? `\n[next] finish_task({ taskId: "${linkedReviewOf}", merge: true }) | rework_task`
+				: `\n[next] finish_task({ taskId: "${linkedReviewOf}" }) | rework_task`;
+		}
+		if (isExplorerDone) return "";
+		return hasIsolatedTaskWorktree
+			? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
+			: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`;
+	})();
+	// The durable "receipt not routed" marker is cleared only once the receipt really left this process (a durable buffer counts as routed);
+	// an interrupted run keeps it and the next identical replay recovers the notification.
+	const markReceiptDone = (): void => {
+		if (!settled || !event.taskId || deliverableVersion === undefined) return;
+		markDeliverableReceiptDoneForHost(host, event.taskId, deliverableVersion);
+	};
+
+	// Configurable post-delivery acceptance pipeline: when enabled for this delivered task,
+	// suppress the premature intermediate `[deliver vN]` wake and run checks + optional/auto review
+	// asynchronously so the superior wakes once with a single `[ACCEPT]` (or `[ACCEPT BLOCKED]`) card.
+	if (
+		settled &&
+		!isAutoCloseDone &&
+		!escalate &&
+		event.taskId &&
+		shouldRunAcceptancePipeline(registeredRecord?.acceptance, host.config.acceptance, {
+			hasWorktree: hasIsolatedTaskWorktree,
+			isAutoCloseTask: isAutoCloseDone,
+			isManagerTask: sender.role === "manager",
+		})
+	) {
+		markReceiptDone();
+		const pipelineOwner = shouldGoBoss ? "boss" : (routeTarget || "boss");
+		host.emitViz({
+			kind: "message",
+			from: sender.name,
+			fromLabel: from,
+			to: pipelineOwner,
+			toLabel: pipelineOwner === "boss" ? "boss" : host.codenameOf(pipelineOwner),
+			messageKind: "report",
+			taskId: event.taskId,
+			department: dept || undefined,
+			summary: `v${deliverableVersion ?? 1} entered acceptance pipeline`,
+		});
+		host.startAcceptancePipeline({
+			taskId: event.taskId,
+			version: deliverableVersion ?? 1,
+			routeTarget: pipelineOwner,
+			target: sender.name,
+			targetLabel: from,
+			...(dept ? { department: dept } : {}),
+			hasWorktree: hasIsolatedTaskWorktree,
+			...(isolatedWt?.path ? { worktreePath: isolatedWt.path } : {}),
+			...(isolatedWt?.branch ? { worktreeBranch: isolatedWt.branch } : {}),
+			...(cachedDeliverDiff?.stat ? { diffStat: cachedDeliverDiff.stat } : {}),
+			...(cachedDeliverDiff?.touchedFiles ? { touchedFiles: cachedDeliverDiff.touchedFiles } : {}),
+			...(deliverablePath ? { deliverableRelPath: relative(host.paths.projectRoot, deliverablePath) } : {}),
+			...(registeredRecord?.acceptance ? { spec: registeredRecord.acceptance } : {}),
+		});
+		return;
+	}
+
+	// When a linked `reviewOf` task completes for a subject task managed by the acceptance pipeline,
+	// update the subject's `acceptanceState` and replace the verbose review receipt with the crisp `[ACCEPT]` card on approval.
+	const acceptanceReviewSettlement =
+		isLinkedReviewDone && linkedReviewOf && event.taskId
+			? host.onLinkedReviewSettledForAcceptance({
+					subjectTaskId: linkedReviewOf,
+					reviewTaskId: event.taskId,
+					reviewer: sender.name,
+					reviewerLabel: from,
+					verdictStatus: linkedVerdict ?? "reviewed",
+					...(deliverable?.fields?.summary ? { reviewSummary: deliverable.fields.summary } : {}),
+					...(deliverablePath ? { reportPath: relative(host.paths.projectRoot, deliverablePath) } : {}),
+				})
+			: undefined;
+	const acceptanceCardText = acceptanceReviewSettlement?.cardText;
+	const liveTaskForGuard = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
+	const reportGuard: NotificationGuard = isDone
+		? settled && !isAutoCloseDone && event.taskId
+			? {
+					category: "deliver",
+					taskId: event.taskId,
+					...(registeredRecord?.stateRevision !== undefined
+						? { taskRevision: registeredRecord.stateRevision }
+						: liveTaskForGuard?.stateRevision !== undefined
+							? { taskRevision: liveTaskForGuard.stateRevision }
+							: {}),
+					...(deliverableVersion !== undefined ? { deliverableVersion } : {}),
+					reworkCount: registeredRecord?.reworkCount ?? liveTaskForGuard?.reworkCount ?? 0,
+					emittedAt: Date.now(),
+				}
+			: {
+					category: "system",
+					...(event.taskId ? { taskId: event.taskId } : {}),
+					emittedAt: Date.now(),
+				}
+		: {
+				category: isProgress ? "progress" : "blocker",
+				...(event.taskId ? { taskId: event.taskId } : {}),
+				...(liveTaskForGuard?.stateRevision !== undefined ? { taskRevision: liveTaskForGuard.stateRevision } : {}),
+				...(liveTaskForGuard?.deliverableVersion !== undefined ? { deliverableVersion: liveTaskForGuard.deliverableVersion } : {}),
+				...(liveTaskForGuard ? { reworkCount: liveTaskForGuard.reworkCount ?? 0 } : {}),
+				emittedAt: Date.now(),
+			};
+
+	if (shouldGoBoss) {
+		host.emitViz({
+			kind: "message",
+			from: sender.name,
+			fromLabel: from,
+			to: "boss",
+			toLabel: "boss",
+			messageKind: escalate ? "escalate" : "report",
+			...(event.taskId ? { taskId: event.taskId } : {}),
+			department: dept || undefined,
+			summary: deliveredBody,
+		});
+		const criticalNote = criticalEscalate ? ` · critical escalation reason: ${redactCommandSecrets(event.reason!.trim())}` : "";
+		const header = isDone
+			? unregistered
+				? `${donePrefix}${taskTag} (delivery unregistered · not settled${criticalNote})`
+				: isLinkedReviewDone && linkedReviewOf
+					? `${donePrefix}${taskTag} (review of ${linkedReviewOf} complete · ${linkedVerdictLabel} · auto-closed${criticalNote})`
+					: isExplorerDone
+						? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""}${criticalNote})`
+						: `${donePrefix}${taskTag} (submitted for acceptance to boss${criticalNote})`
+			: isProgress
+				? `[progress from ${from}]${taskTag} (${escalate ? "escalated stage progress" : "stage progress"} · still running${criticalNote})`
+				: `[reply from ${from}]${taskTag} (${escalate ? "critical escalation" : "reported to boss"}${criticalNote})`;
+		if (!isProgress && !isDone) {
+			host.noteAwaitingReply(sender.name, "boss");
+		}
+		const reportEventType: WaitEventType = isDone ? "delivery" : isProgress ? "progress" : "blocker";
+		const bossPayload = acceptanceCardText ?? `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
+		const bossBarrier = host.waitBarriers.get("boss");
+		const bossTaskIdForBarrier =
+			acceptanceCardText && linkedReviewOf && bossBarrier?.remaining.has(linkedReviewOf)
+				? linkedReviewOf
+				: event.taskId;
+		const bossSubjectRec = acceptanceCardText && linkedReviewOf ? host.assignedTasks.get(linkedReviewOf) : undefined;
+		const bossGuard: NotificationGuard =
+			acceptanceCardText && linkedReviewOf
+				? {
+						category: "deliver",
+						taskId: linkedReviewOf,
+						...(bossSubjectRec?.stateRevision !== undefined ? { taskRevision: bossSubjectRec.stateRevision } : {}),
+						...(bossSubjectRec?.deliverableVersion !== undefined ? { deliverableVersion: bossSubjectRec.deliverableVersion } : {}),
+						reworkCount: bossSubjectRec?.reworkCount ?? 0,
+						emittedAt: Date.now(),
+					}
+				: reportGuard;
+		const routed = hooks.announceToBoss(bossPayload, urgent, {
+			...(bossTaskIdForBarrier ? { taskId: bossTaskIdForBarrier } : {}),
+			// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
+			settlesTask: settled,
+			// A completion receipt is a settling kind and may wait for collection and merge without breaking the caller's current turn;
+			// but an escalated alert (escalate) must arrive immediately and never be demoted to queued by isDone.
+			deferrable: isDone && !escalate,
+			eventType: reportEventType,
+			// The buffered copy carries its own marker version, so only a real routing settles it.
+			...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+			guard: bossGuard,
+		});
+		// A barrier-buffered receipt only lives in memory: it counts as routed only once `announceToBoss` really handed it over (or flushed the batch).
+		if (routed) markReceiptDone();
+
+		if (criticalEscalate && dept) {
+			const mgrName = upOf(host.team, sender);
+			const mgr = mgrName !== "boss" && !host.stoppingMembers.has(mgrName) ? host.team.members[mgrName] : undefined;
+			if (mgr && !host.pausedTarget(mgr.name)) {
+				const ccText = `[cc · critical escalation from ${from}] (escalated to boss · reason: ${redactCommandSecrets(event.reason!.trim())})\n${deliveredBody}`;
+				void host.pool.insert(mgr.name, ccText).catch(() => {});
+			}
+		}
+		return;
+	}
+
+	const recipient = routeTarget && routeTarget !== "boss" && !host.stoppingMembers.has(routeTarget)
+		? host.team.members[routeTarget]
+		: undefined;
+	const targetDept =
+		recipient?.department ||
+		(ledgerTask ? ledgerTask.assignerDepartment : undefined) ||
+		(sender.role === "manager" && parentDept ? parentDept : dept);
+	host.emitViz({
+		kind: "message",
+		from: sender.name,
+		fromLabel: from,
+		to: recipient?.name ?? (targetDept ? `dept:${targetDept}` : "boss"),
+		toLabel: recipient?.codename ?? (targetDept ? `${targetDept} inbox` : "boss"),
+		messageKind: "report",
+		...(event.taskId ? { taskId: event.taskId } : {}),
+		department: targetDept || undefined,
+		summary: deliveredBody,
+	});
+	const recipientLabel = recipient?.codename ?? (targetDept ? `the department head of "${targetDept}"` : "boss");
+	const header = isDone
+		? unregistered
+			? `${donePrefix}${taskTag} (delivery unregistered · not settled)`
+			: isLinkedReviewDone && linkedReviewOf
+				? `${donePrefix}${taskTag} (review of ${linkedReviewOf} complete · ${linkedVerdictLabel} · auto-closed)`
+				: isExplorerDone
+					? `${donePrefix}${taskTag} (investigation complete · auto-closed${explorerReportFile ? ` · report ${explorerReportFile}` : ""})`
+					: `${donePrefix}${taskTag} (submitted for acceptance to ${recipientLabel})`
+		: isProgress
+			? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
+			: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
+	const fullText = acceptanceCardText ?? `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
+	const mgrSubjectRec = acceptanceCardText && linkedReviewOf ? host.assignedTasks.get(linkedReviewOf) : undefined;
+	const effectiveMgrGuard: NotificationGuard =
+		acceptanceCardText && linkedReviewOf
+			? {
+					category: "deliver",
+					taskId: linkedReviewOf,
+					...(mgrSubjectRec?.stateRevision !== undefined ? { taskRevision: mgrSubjectRec.stateRevision } : {}),
+					...(mgrSubjectRec?.deliverableVersion !== undefined ? { deliverableVersion: mgrSubjectRec.deliverableVersion } : {}),
+					reworkCount: mgrSubjectRec?.reworkCount ?? 0,
+					emittedAt: Date.now(),
+				}
+			: reportGuard;
+	const item = {
+		kind: "report" as const,
+		from,
+		to: recipient?.name ?? (routeTarget || "vacant"),
+		...(event.taskId ? { taskId: event.taskId } : {}),
+		text: fullText,
+		// Version-scoped settlement: a batched receipt must not clear a marker that a newer submission set in the meantime.
+		...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+		guard: effectiveMgrGuard,
+	};
+	if (!isProgress && !isDone) {
+		host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
+	}
+	if (recipient && !host.pausedTarget(recipient.name)) {
+		const recipientBarrier = host.waitBarriers.get(recipient.name);
+		const recipientHasEventFilter = Boolean(recipientBarrier?.events && recipientBarrier.events.size > 0);
+		const reportEventType: WaitEventType = isDone ? "delivery" : isProgress ? "progress" : "blocker";
+		// Only regular progress that is neither urgent nor settling (and not under an active event filter) takes the manager's follow-up batcher (existing semantics).
+		// Completion receipts (done) and event-filtered waits must enter intercept first: buffered/aggregated when the barrier is present; without one, intercept returns pass and the old direct path is used.
+		const batchableFollowUp = !urgent && !isDone && recipient.role === "manager" && !recipientHasEventFilter;
+		if (batchableFollowUp) {
+			hooks.deliverSuperiorFollowUp(recipient.name, {
+				text: fullText,
+				kind: "report",
+				from,
+				taskId: event.taskId,
+				department: targetDept,
+				...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+				guard: reportGuard,
+			});
+			markReceiptDone();
+			return;
+		}
+		const intercepted = urgent || isDone || recipientHasEventFilter
+			? host.waitBarriers.intercept(recipient.name, {
+					taskId:
+						acceptanceCardText && linkedReviewOf && recipientBarrier?.remaining.has(linkedReviewOf)
+							? linkedReviewOf
+							: event.taskId,
+					from,
+					department: targetDept,
+					text: fullText,
+					urgent,
+					// Likewise only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones go direct and the latch stays.
+					settlesTask: settled,
+					// A completion receipt of an escalated alert must likewise arrive immediately.
+					deferrable: isDone && !escalate,
+					eventType: reportEventType,
+					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+					guard: effectiveMgrGuard,
+				})
+			: undefined;
+		if (intercepted?.action === "buffered") {
+			// A buffered copy only lives in this process's memory (a stop clears the barrier): it is not a routing yet, so the durable marker stays set and
+			// a restart still recovers the acceptance notice. The batch's real release (flush/release/handover) settles it by version.
+			return;
+		}
+		let payload = fullText;
+		let flushedReceipts: { taskId: string; version: number }[] = [];
+		let flushedMergedItems: QueuedFollowUp[] | undefined;
+		let flushedGuard: NotificationGuard | undefined = reportGuard;
+		if (intercepted && intercepted.action === "flush") {
+			const filtered = hooks.filterLiveBarrierReceipts(recipient.name, intercepted.collected);
+			if (intercepted.collected.length > 0 && filtered.live.length === 0) {
+				markReceiptDone();
+				return;
+			}
+			payload =
+				filtered.dropped.length === 0
+					? intercepted.text
+					: filtered.live.length === 1
+						? filtered.live[0]!.text
+						: filtered.live.map((entry) => entry.text).join("\n\n---\n\n");
+			flushedReceipts = hooks.barrierReceiptsDone(filtered.live);
+			if (filtered.live.length > 1) {
+				flushedMergedItems = filtered.live.map((entry) => ({
+					text: entry.text,
+					...(entry.taskId ? { taskId: entry.taskId } : {}),
+					...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+					...(entry.guard ? { guard: entry.guard } : {}),
+				}));
+				flushedGuard = undefined;
+			} else if (filtered.live.length === 1) {
+				flushedGuard = filtered.live[0]!.guard;
+			}
+		} else {
+			const singleCheck = hooks.filterLiveNotifications(recipient.name, [item]);
+			if (singleCheck.live.length === 0) {
+				markReceiptDone();
+				return;
+			}
+		}
+		// Every receipt merged into a flushed batch counts as routed exactly when that batch really leaves (or lands in a durable queue).
+		const settleFlushed = (): void => {
+			if (flushedReceipts.length > 0) hooks.markReceiptsDoneFor([{ text: payload, receiptsDone: flushedReceipts }]);
+		};
+		if (urgent && recipient.role === "manager") {
+			const isRunning = host.tracker.get(recipient.name)?.state === "running";
+			if (!isRunning && hooks.coalesceConfig().delayMs > 0) {
+				host.steerBatcher.enqueue(recipient.name, {
+					text: payload,
+					kind: "report",
+					from,
+					...(event.taskId ? { taskId: event.taskId } : {}),
+					department: targetDept,
+					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
+					...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
+					...(flushedMergedItems ? { mergedItems: flushedMergedItems } : flushedGuard ? { guard: flushedGuard } : {}),
+				});
+				hooks.scheduleIdleSteerFlush(recipient.name);
+				// The marker stays set here on purpose: the item only lives in the in-memory batcher, and clearing it before the batch really reaches the
+				// manager would lose the recovery notice if the process exits in between. `insertFollowUps` clears it once the batch went out.
+				return;
+			}
+		}
+		// An urgent blocker / critical report to a running manager must steer-interrupt immediately, never be queued into the regular followUp buffer.
+		const deliveryMode = urgent ? "steer" : undefined;
+		const decorated = recipient.role === "manager" ? hooks.decorateOutboundPayload(recipient.name, payload) : undefined;
+		const outboundPayload = decorated ? decorated.text : payload;
+		void host.pool.insert(recipient.name, outboundPayload, undefined, deliveryMode).then(
+			() => {
+				decorated?.commit();
+				markReceiptDone();
+				settleFlushed();
+			},
+			() => {
+				decorated?.release();
+				// Replay the decorated payload: the capacity footer (and its `[Tail-alert]`) must survive the handover.
+				host.queueHandover(targetDept, {
+					...item,
+					text: outboundPayload,
+					...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
+				});
+				markReceiptDone();
+				settleFlushed();
+			},
+		);
+		return;
+	}
+	// No deliverable recipient: only a receipt that really landed in the durable handover book counts as routed. When the write falls back to boss
+	// (closing, or no department) the marker stays set, so a restart still recovers the notice.
+	if (host.queueHandover(targetDept, item)) markReceiptDone();
+}
