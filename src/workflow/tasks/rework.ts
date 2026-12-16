@@ -923,6 +923,8 @@ export async function reworkTaskForHost(
 				delete rec.reviewVerdict;
 				delete rec.acceptanceState;
 				delete rec.deliveredAt;
+				delete rec.mergedAt;
+				delete rec.droppedUnmergedAt;
 				delete rec.reviewStartedAt;
 				delete rec.reviewFinishedAt;
 				delete rec.lastBlockerText;
@@ -1003,6 +1005,8 @@ export async function reworkTaskForHost(
 				delete rec.reviewVerdict;
 				delete rec.acceptanceState;
 				delete rec.deliveredAt;
+				delete rec.mergedAt;
+				delete rec.droppedUnmergedAt;
 				delete rec.reviewStartedAt;
 				delete rec.reviewFinishedAt;
 				delete rec.lastBlockerText;

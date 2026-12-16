@@ -464,6 +464,70 @@ it("dependency failure, cancel cascade, rework re-evaluation, and unmerged workt
 	expect(readTaskLedger(rt.paths).get(downF.taskId)?.dependencyBlock?.reason).toContain("dropped without merging");
 });
 
+it("rework clears stale mergedAt so a new downstream on merged stays waiting until the reworked round merges", async () => {
+	const dir = freshGitRepo("task-deps-rework-merged");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-deps-rework-merged",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	rt.pool.runTask = async (member) => {
+		const memberDir = boundDirs.get(member) ?? dir;
+		writeFileSync(join(memberDir, "src/store.ts"), "export const version = 2;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+	rt.start();
+
+	const upstream = await rt.createTask("w1", "Merged upstream", undefined, undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-merged-upstream",
+		generation: 1,
+		taskId: upstream.taskId,
+		fields: { summary: "v1 ready" },
+		body: renderDeliverableBody({ summary: "v1 ready" }),
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const merged = rt.mergeWorktree(upstream.taskId);
+	expect(merged.ok, merged.message).toBe(true);
+	const mergedRow = readTaskLedger(rt.paths).get(upstream.taskId);
+	expect(mergedRow?.state).toBe("pending_review");
+	expect(mergedRow?.mergedAt).toBeTypeOf("number");
+
+	const reworked = await rt.reworkTask("boss", upstream.taskId, "Rework after the earlier merge");
+	expect(reworked.ok, reworked.message).toBe(true);
+	const reworkedRow = readTaskLedger(rt.paths).get(upstream.taskId);
+	expect(reworkedRow?.mergedAt, "rework must clear the previous round's mergedAt").toBeUndefined();
+	expect(reworkedRow?.droppedUnmergedAt).toBeUndefined();
+
+	const downstream = await rt.createTask("w2", "Dependent waiting for reworked merge", undefined, undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "merged" }],
+	});
+	expect(downstream.waitingDependency, "downstream must wait for the reworked round to merge").toBe(true);
+	const downstreamRow = readTaskLedger(rt.paths).get(downstream.taskId);
+	expect(downstreamRow?.waitingDependency).toBe(true);
+	expect(rt.worktreeOf(downstream.taskId)).toBeUndefined();
+});
+
 it("Manager member_rpc batch dependsOn + disk get_task visibility + delta [WAITING DEPENDENCY] stripping", async () => {
 	const dir = freshGitRepo("task-deps-mgr");
 	const rt = new StewardRuntime({
