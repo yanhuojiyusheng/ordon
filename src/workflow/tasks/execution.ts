@@ -827,6 +827,7 @@ export function settleTaskOutcomeForHost(
 								reportPath: relative(host.paths.projectRoot, fallbackRoundReportPath),
 								at: Date.now(),
 							};
+							subjectRec.reviewFinishedAt = subjectRec.reviewVerdict.at;
 							bumpTaskStateRevision(subjectRec);
 						}
 					}
@@ -1100,6 +1101,51 @@ export function settleTaskOutcomeForHost(
 		timeoutDetail,
 	);
 	const who = host.codenameOf(target);
+	// A linked review task can settle without a `deliver` RPC: either its turn ends with review text (auto-closed) or its turn fails. Settle the subject's acceptance state so it never hangs in `reviewing`.
+	let linkedAcceptanceCard: { cardText: string; subjectTaskId: string } | undefined;
+	if (!host.closing && !alreadyReportedDone && assigned.reviewOf) {
+		// `failed` / `no_verdict` are non-verdict blocked outcomes handled by the pipeline; RuntimeHost's narrow signature is widened in accept*.ts.
+		type LinkedSettlement = Omit<Parameters<RuntimeHost["onLinkedReviewSettledForAcceptance"]>[0], "verdictStatus"> & {
+			verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found" | "failed" | "no_verdict";
+		};
+		const settleLinkedReview = host.onLinkedReviewSettledForAcceptance as (
+			options: LinkedSettlement,
+		) => ReturnType<RuntimeHost["onLinkedReviewSettledForAcceptance"]>;
+		if (error && assigned.state === "pending_review") {
+			const failed = settleLinkedReview({
+				subjectTaskId: assigned.reviewOf,
+				reviewTaskId: taskId,
+				reviewer: target,
+				reviewerLabel: who,
+				verdictStatus: "failed",
+				reviewSummary: `reviewer failed: ${error}`,
+				reportPath: relative(host.paths.projectRoot, fallbackRoundReportPath),
+			});
+			if (failed?.cardText) linkedAcceptanceCard = { cardText: failed.cardText, subjectTaskId: assigned.reviewOf };
+		} else if (autoClosed && !error) {
+			const reviewText = assigned.lastReportText?.trim() ? assigned.lastReportText : reply;
+			const emptyReviewText = !reviewText.trim();
+			const reviewSummary = clipText(
+				redactCommandSecrets(reviewText).replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim(),
+				90,
+				"…",
+			);
+			const settled = settleLinkedReview({
+				subjectTaskId: assigned.reviewOf,
+				reviewTaskId: taskId,
+				reviewer: target,
+				reviewerLabel: who,
+				verdictStatus: emptyReviewText ? "no_verdict" : parseReviewVerdict(reviewText),
+				...(emptyReviewText
+					? { reviewSummary: "reviewer produced no verdict" }
+					: reviewSummary
+						? { reviewSummary }
+						: {}),
+				reportPath: relative(host.paths.projectRoot, fallbackRoundReportPath),
+			});
+			if (settled?.cardText) linkedAcceptanceCard = { cardText: settled.cardText, subjectTaskId: assigned.reviewOf };
+		}
+	}
 	if (!host.closing && !error && reply.trim()) {
 		try {
 			const touchedFiles = record
@@ -1183,17 +1229,39 @@ export function settleTaskOutcomeForHost(
 						reworkCount: assigned.reworkCount ?? 0,
 						emittedAt: Date.now(),
 					};
-		const isUrgentSettle = Boolean(error || cleanupWarning);
-		host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
-			from: host.codenameOf(target),
-			taskId,
-			department: pending.assignerDepartment,
-			generation: pending.assignerGeneration,
-			urgent: isUrgentSettle,
-			deferrable: !isUrgentSettle,
-			eventType: isUrgentSettle ? "blocker" : "delivery",
-			guard: settleGuard,
-		});
+		const linkedSubject = linkedAcceptanceCard ? host.assignedTasks.get(linkedAcceptanceCard.subjectTaskId) : undefined;
+		if (linkedAcceptanceCard && linkedSubject) {
+			const isBlocked = linkedSubject.acceptanceState?.stage === "blocked";
+			host.deliverReceipt(linkedSubject.assigner === "user" || !linkedSubject.assigner ? "boss" : linkedSubject.assigner, linkedAcceptanceCard.cardText, {
+				from: host.codenameOf(target),
+				taskId: linkedSubject.taskId,
+				...(linkedSubject.assignerDepartment ? { department: linkedSubject.assignerDepartment } : {}),
+				generation: pending.assignerGeneration,
+				urgent: true,
+				deferrable: !isBlocked,
+				eventType: isBlocked ? "blocker" : "delivery",
+				guard: {
+					category: "deliver",
+					taskId: linkedSubject.taskId,
+					...(linkedSubject.stateRevision !== undefined ? { taskRevision: linkedSubject.stateRevision } : {}),
+					...(linkedSubject.deliverableVersion !== undefined ? { deliverableVersion: linkedSubject.deliverableVersion } : {}),
+					reworkCount: linkedSubject.reworkCount ?? 0,
+					emittedAt: Date.now(),
+				},
+			});
+		} else {
+			const isUrgentSettle = Boolean(error || cleanupWarning);
+			host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
+				from: host.codenameOf(target),
+				taskId,
+				department: pending.assignerDepartment,
+				generation: pending.assignerGeneration,
+				urgent: isUrgentSettle,
+				deferrable: !isUrgentSettle,
+				eventType: isUrgentSettle ? "blocker" : "delivery",
+				guard: settleGuard,
+			});
+		}
 	}
 	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
 		hooks.reconcileDependentTasks(taskId);

@@ -44,6 +44,7 @@ import {
 	hasActiveAcceptanceForOwnerForHost,
 	observeMemberVerificationForHost,
 	onLinkedReviewSettledForAcceptanceForHost,
+	recoverInterruptedAcceptanceForHost,
 	startAcceptancePipelineForHost,
 	type AcceptancePipelineHooks,
 	type StartAcceptancePipelineOptions,
@@ -899,6 +900,8 @@ export class StewardRuntime {
 		this.scheduleTempCleanup();
 		// A restart may find durable temporary-release holds whose bg_task/worktree blocker is already gone; retry once after wiring is complete.
 		void this.retryDeferredTemporaryReleases();
+		// Resume acceptance checks/reviewer dispatch interrupted by a shutdown or crash.
+		this.recoverInterruptedAcceptance();
 	}
 
 	private clearTempCleanupTimers(): void {
@@ -1328,6 +1331,7 @@ export class StewardRuntime {
 			const resetIdle = this.clearIdleInterruptedMembers();
 			if (resetIdle > 0) this.options.onChange?.();
 			await this.retryDeferredTemporaryReleases();
+			this.recoverInterruptedAcceptance();
 			return {
 				ok: true,
 				resumedTasks: 0,
@@ -1484,6 +1488,8 @@ export class StewardRuntime {
 
 		// Retry deferred temporary releases only after paused tasks/members above have been restored, so the retry cannot release a member that still owns resumed work.
 		await this.retryDeferredTemporaryReleases();
+		// Resume acceptance checks/reviewer dispatch interrupted by the pause.
+		this.recoverInterruptedAcceptance();
 
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
@@ -3331,7 +3337,7 @@ export class StewardRuntime {
 		reviewTaskId: string;
 		reviewer: string;
 		reviewerLabel: string;
-		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found";
+		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found" | "failed" | "no_verdict";
 		reviewSummary?: string;
 		reportPath?: string;
 	}): { cardText?: string; state?: TaskAcceptanceState } | undefined {
@@ -3340,6 +3346,10 @@ export class StewardRuntime {
 
 	private drainWaitingAcceptanceReviewers(): void {
 		drainWaitingAcceptanceReviewersForHost(this.host, this.acceptancePipelineHooks());
+	}
+
+	private recoverInterruptedAcceptance(): void {
+		recoverInterruptedAcceptanceForHost(this.host, this.acceptancePipelineHooks());
 	}
 
 	async createTask(

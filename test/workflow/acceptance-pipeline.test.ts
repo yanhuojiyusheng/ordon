@@ -656,3 +656,351 @@ it("E2E exempt policy (review: auto): docs-only change skips review, emits exemp
 	writeFileSync(join(wtDir, "README.md"), "# Demo\n\nTampered.\n", "utf8");
 	expect(computeWorktreeDrift(wtDir, dir, snapBefore)).toContain("worktree modified after deliver");
 });
+
+it("E2E review text without deliver settles acceptance (R1): Blocks subject and emits [ACCEPT BLOCKED]", async () => {
+	const dir = freshGitRepo("steward-acc-r1");
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-acc-r1",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string; error?: string }>>>();
+	const boundDirs = new Map<string, string>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string; error?: string }>();
+		gates.set(name, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	const task = await rt.createTask("hai", "Implement guarded feature", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required" },
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	writeFileSync(join(boundDirs.get("hai")!, "src/store.ts"), "export const version = 7;\n", "utf8");
+	const fields = { summary: "Added guarded feature" };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-r1",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+	await waitUntil(() => gates.has("yu"), 8_000, "yu review dispatched");
+	const reviewTaskId = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.reviewTaskId;
+	expect(reviewTaskId).toBeTruthy();
+
+	// Reviewer ends its turn with plain review text and never calls deliver.
+	gates.get("yu")!.resolve({ status: "done", text: "Changes Required: add the missing guard" });
+
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "blocked",
+		8_000,
+		"subject blocked after review text",
+	);
+	const subject = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(subject.acceptanceState?.blockReason).toContain("changes_required by Yu");
+	expect(subject.reviewVerdict?.status).toBe("changes_required");
+	expect(subject.reviewFinishedAt).toBeGreaterThan(0);
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]")), 5_000, "[ACCEPT BLOCKED] card");
+	const card = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]"))!;
+	expect(card).toContain(`[ACCEPT BLOCKED] ${task.taskId}`);
+	expect(card).toContain("changes_required by Yu");
+});
+
+it("E2E reviewer turn failure settles acceptance (R2): Blocks subject and emits [ACCEPT BLOCKED]", async () => {
+	const dir = freshGitRepo("steward-acc-r2");
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-acc-r2",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string; error?: string }>>>();
+	const boundDirs = new Map<string, string>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string; error?: string }>();
+		gates.set(name, g);
+		return await g.promise as never;
+	};
+	rt.start();
+
+	const task = await rt.createTask("hai", "Implement feature under failing review", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required" },
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	writeFileSync(join(boundDirs.get("hai")!, "src/store.ts"), "export const version = 8;\n", "utf8");
+	const fields = { summary: "Version 8" };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-r2",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+	await waitUntil(() => gates.has("yu"), 8_000, "yu review dispatched");
+
+	gates.get("yu")!.resolve({ status: "failed", text: "", error: "reviewer provider crashed" });
+
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "blocked",
+		8_000,
+		"subject blocked after reviewer failure",
+	);
+	const subject = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(subject.acceptanceState?.blockReason).toContain("reviewer failed: reviewer provider crashed");
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]")), 5_000, "[ACCEPT BLOCKED] card");
+	const card = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]"))!;
+	expect(card).toContain(`[ACCEPT BLOCKED] ${task.taskId}`);
+	expect(card).toContain("reviewer provider crashed");
+});
+
+it("E2E pause/resume recovery (R3): interrupted checks resume without re-running completed side-effecting checks", async () => {
+	const dir = freshGitRepo("steward-acc-r3");
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-acc-r3",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "min", codename: "Min", role: "worker", department: "" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>>>();
+	const boundDirs = new Map<string, string>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string }>();
+		gates.set(name, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	// Keep another member busy so pauseWork actually pauses (and cancels in-flight checks).
+	const busy = await rt.createTask("min", "Long unrelated work");
+	await waitUntil(() => gates.has("min"), 5_000, "min busy start");
+
+	const check1 = `AUTH_TOKEN=supersecretvalue node -e "require('node:fs').appendFileSync('side-effect.log','x'); console.log('Tests  1 passed (1)')"`;
+	const check2 = `node -e "const fs=require('node:fs');const done=()=>console.log('Tests  2 passed (2)');const wait=()=>fs.existsSync('release.flag')?done():setTimeout(wait,25);fs.writeFileSync('check2.started','1');wait();"`;
+	const task = await rt.createTask("hai", "Run side-effecting checks", undefined, undefined, {
+		isolate: true,
+		acceptance: { checks: [check1, check2], review: "required" },
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	const wtDir = boundDirs.get("hai")!;
+	writeFileSync(join(wtDir, "src/store.ts"), "export const version = 9;\n", "utf8");
+	const fields = { summary: "Version 9" };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-r3",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => existsSync(join(wtDir, "check2.started")), 8_000, "check2 started");
+	expect(readFileSync(join(wtDir, "side-effect.log"), "utf8")).toBe("x");
+	expect(readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage).toBe("verifying");
+	expect(readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.checks.length).toBe(1);
+	expect(readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.checks[0]?.command).toContain("AUTH_TOKEN=[REDACTED]");
+
+	const paused = await rt.pauseWork("interrupt acceptance checks");
+	expect(paused.ok, paused.message).toBe(true);
+	expect(readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage).toBe("verifying");
+	// Release the blocked second check before resuming; recovery re-runs only check2.
+	writeFileSync(join(wtDir, "release.flag"), "go", "utf8");
+	const resumed = await rt.resumeWork();
+	expect(resumed.ok, resumed.message).toBe(true);
+
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "reviewing",
+		8_000,
+		"review dispatched after resume",
+	);
+	expect(readFileSync(join(wtDir, "side-effect.log"), "utf8")).toBe("x");
+	const st = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+	expect(st?.checks.map((c) => c.ok)).toEqual([true, true]);
+	expect(st?.checks).toHaveLength(2);
+	// Cleanup: let the busy member settle so teardown is orderly.
+	gates.get("min")?.resolve({ status: "done", text: "done" });
+	await rt.finishTask("boss", busy.taskId, { outcome: "done" });
+}, 20_000);
+
+it("E2E empty review turn does not approve (R1-empty): Blocks with no verdict", async () => {
+	const dir = freshGitRepo("steward-acc-r1-empty");
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-acc-r1-empty",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>>>();
+	const boundDirs = new Map<string, string>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string }>();
+		gates.set(name, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	const task = await rt.createTask("hai", "Implement feature with empty review", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required" },
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	writeFileSync(join(boundDirs.get("hai")!, "src/store.ts"), "export const version = 10;\n", "utf8");
+	const fields = { summary: "Version 10" };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-r1-empty",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+	await waitUntil(() => gates.has("yu"), 8_000, "yu review dispatched");
+
+	gates.get("yu")!.resolve({ status: "done", text: "   " });
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "blocked",
+		8_000,
+		"subject blocked after empty review",
+	);
+	const subject = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(subject.acceptanceState?.blockReason).toContain("reviewer produced no verdict");
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]")), 5_000, "[ACCEPT BLOCKED] card");
+	expect(bossMessages.some((m) => m.includes("[ACCEPT]"))).toBe(false);
+});
+
+it("E2E v1 multi-check partial failure records firstCheckPassed false", async () => {
+	const dir = freshGitRepo("steward-acc-first-check");
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-acc-first-check",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, rt.paths, [{ name: "hai", codename: "Hai", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>>>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.runTask = async (name) => {
+		const g = deferred<{ status: "done" | "failed"; text: string }>();
+		gates.set(name, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	const task = await rt.createTask("hai", "Partial check failure", undefined, undefined, {
+		isolate: true,
+		acceptance: { checks: ["true", "false"], review: "none" },
+	});
+	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
+	const fields = { summary: "Partial failure" };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "del-first-check",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+	});
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "blocked",
+		8_000,
+		"subject blocked after partial failure",
+	);
+	const subject = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(subject.acceptanceState?.checks.map((c) => c.ok)).toEqual([true, false]);
+	expect(subject.firstCheckPassed).toBe(false);
+}, 10_000);

@@ -8,6 +8,7 @@ import {
 	evaluateReviewExemption,
 	formatAcceptanceCard,
 	resolveEffectiveReviewMode,
+	type AcceptanceCheckResult,
 	type TaskAcceptanceSpec,
 	type TaskAcceptanceState,
 } from "./acceptance.js";
@@ -20,6 +21,7 @@ import {
 import { extractBgCheckSummary } from "./bg-tasks.js";
 import type { NotificationGuard } from "./followup-batch.js";
 import { extractModulesFromPaths, profileKey, readMemberProfiles } from "./member-profile.js";
+import { redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type { AssignedTaskRecord, RuntimeHost } from "./runtime-types.js";
 import { bumpTaskStateRevision } from "./task-store.js";
@@ -291,6 +293,7 @@ async function runAcceptanceChecksAndAdvance(
 	checkCwd: string,
 	targetDir: string,
 	checks: readonly string[],
+	priorResults: readonly AcceptanceCheckResult[] = [],
 ): Promise<void> {
 	const liveFingerprint = computeWorktreeContentFingerprint(checkCwd);
 	const reusableEntries = readTaskVerification(host.paths, options.taskId).entries;
@@ -304,6 +307,15 @@ async function runAcceptanceChecksAndAdvance(
 		...(liveFingerprint ? { liveFingerprint } : {}),
 		reusableEntries,
 		onCheckCompleted: (res) => {
+			// Persist each completed check before recording the verification ledger so a pause/crash cannot force a completed (possibly side-effecting) check to run again.
+			host.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(options.taskId);
+				const st = rec?.acceptanceState;
+				if (!rec || rec.state !== "pending_review" || !st || st.forVersion !== options.version || st.stage !== "verifying") return;
+				st.checks = [...st.checks, res];
+				st.updatedAt = Date.now();
+				markDirty();
+			});
 			if (!liveFingerprint || !isTrustworthyVerificationCommand(res.command)) return;
 			recordTaskVerification(host.paths, options.taskId, {
 				command: res.command,
@@ -321,9 +333,11 @@ async function runAcceptanceChecksAndAdvance(
 		},
 	});
 	if (run.aborted || host.closing || host.stopped) return;
+	const combinedResults = [...priorResults, ...run.results];
+	const failedCheck = combinedResults.find((c) => !c.ok);
 
-	if (!run.ok) {
-		const failCmd = run.firstFailure?.command ?? "acceptance check";
+	if (!run.ok || failedCheck) {
+		const failCmd = failedCheck?.command ?? run.firstFailure?.command ?? "acceptance check";
 		const blockReason = `check failed: ${failCmd}`;
 		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(options.taskId);
@@ -339,11 +353,11 @@ async function runAcceptanceChecksAndAdvance(
 			rec.acceptanceState = {
 				...rec.acceptanceState,
 				stage: "blocked",
-				checks: run.results,
+				checks: combinedResults,
 				blockReason,
 				updatedAt: Date.now(),
 			};
-			if (rec.firstCheckPassed === undefined && options.version === 1 && run.results.length > 0) {
+			if (rec.firstCheckPassed === undefined && options.version === 1 && combinedResults.length > 0) {
 				rec.firstCheckPassed = false;
 			}
 			bumpTaskStateRevision(rec);
@@ -371,10 +385,10 @@ async function runAcceptanceChecksAndAdvance(
 		}
 		rec.acceptanceState = {
 			...rec.acceptanceState,
-			checks: run.results,
+			checks: combinedResults,
 			updatedAt: Date.now(),
 		};
-		if (rec.firstCheckPassed === undefined && options.version === 1 && run.results.length > 0) {
+		if (rec.firstCheckPassed === undefined && options.version === 1 && combinedResults.length > 0) {
 			rec.firstCheckPassed = true;
 		}
 		markDirty();
@@ -631,12 +645,13 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 		reviewTaskId: string;
 		reviewer: string;
 		reviewerLabel: string;
-		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found";
+		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found" | "failed" | "no_verdict";
 		reviewSummary?: string;
 		reportPath?: string;
 	},
 ): { cardText?: string; state?: TaskAcceptanceState } | undefined {
 	const approved = options.verdictStatus === "accepted" || options.verdictStatus === "reviewed";
+	const nonVerdictBlock = options.verdictStatus === "failed" || options.verdictStatus === "no_verdict";
 	const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 		const subject = tasks.get(options.subjectTaskId);
 		if (!subject || subject.state !== "pending_review" || !subject.acceptanceState) return undefined;
@@ -656,7 +671,9 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 				stage: "blocked",
 				reviewTaskId: options.reviewTaskId,
 				reviewer: options.reviewer,
-				blockReason: `${options.verdictStatus} by ${options.reviewerLabel}${reasonSummary}`,
+				blockReason: nonVerdictBlock
+					? (options.reviewSummary ?? (options.verdictStatus === "failed" ? "reviewer failed" : "reviewer produced no verdict"))
+					: `${options.verdictStatus} by ${options.reviewerLabel}${reasonSummary}`,
 				updatedAt: Date.now(),
 			};
 		}
@@ -666,9 +683,6 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 	});
 	if (!mutated.applied || !mutated.value) return undefined;
 	hooks.onChange();
-	if (!approved) {
-		return { state: mutated.value.state };
-	}
 	const rec = mutated.value.rec;
 	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
 	const hasWorktree = delivery.isolated;
@@ -706,6 +720,113 @@ export function drainWaitingAcceptanceReviewersForHost(
 	for (const item of waiting) {
 		void dispatchOrQueueAcceptanceReview(host, hooks, item.taskId, item.version).catch(() => {});
 	}
+}
+
+function completedAcceptanceCheckPrefix(specChecks: readonly string[], completed: readonly AcceptanceCheckResult[]): number {
+	let prefix = 0;
+	while (
+		prefix < completed.length &&
+		prefix < specChecks.length &&
+		completed[prefix]!.command === redactCommandSecrets(specChecks[prefix]!)
+	) {
+		prefix += 1;
+	}
+	return prefix;
+}
+
+/**
+ * Recover interrupted acceptance runs after a pause, shutdown, or crash: resume verifying tasks from the first
+ * uncompleted check (never re-running checks already persisted in `acceptanceState.checks`) and drain waiting reviewers.
+ */
+export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: AcceptancePipelineHooks): void {
+	if (host.closing || host.stopped || host.isPaused) return;
+	host.reload();
+	host.reloadAssignedTasks();
+	for (const rec of [...host.assignedTasks.values()]) {
+		const st = rec.acceptanceState;
+		if (!st || rec.state !== "pending_review") continue;
+		const version = rec.deliverableVersion ?? 1;
+		if (st.forVersion !== version || st.stage !== "verifying") continue;
+		if (hooks.acceptanceRunner.isRunning(rec.taskId)) continue;
+		const routeTarget = resolveAcceptanceRouteOwner(host, rec);
+		const { targetDir } = resolveAcceptanceTargetDir(host, rec.taskId, rec.target);
+		const specChecks = rec.acceptance?.checks ?? [];
+		if (specChecks.length === 0) {
+			void advanceAcceptanceAfterChecks(host, hooks, rec.taskId, version, targetDir).catch((error) => {
+				appendCrashLog({
+					source: "acceptance-recovery",
+					cwd: host.cwd,
+					summary: `acceptance recovery advance error for ${rec.taskId}: ${(error as Error).message}`,
+					error,
+				});
+			});
+			continue;
+		}
+		const prefix = completedAcceptanceCheckPrefix(specChecks, st.checks);
+		const priorResults = st.checks.slice(0, prefix);
+		const failed = priorResults.find((c) => !c.ok);
+		if (failed) {
+			const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(rec.taskId);
+				if (!live || live.state !== "pending_review" || !live.acceptanceState || live.acceptanceState.forVersion !== version) return undefined;
+				live.acceptanceState = {
+					...live.acceptanceState,
+					stage: "blocked",
+					checks: priorResults,
+					blockReason: `check failed: ${failed.command}`,
+					updatedAt: Date.now(),
+				};
+				if (live.firstCheckPassed === undefined && version === 1) live.firstCheckPassed = false;
+				bumpTaskStateRevision(live);
+				markDirty();
+				return { rec: { ...live }, state: live.acceptanceState };
+			});
+			if (mutated.applied && mutated.value) {
+				emitAcceptanceCardToOwner(host, hooks, resolveAcceptanceRouteOwner(host, mutated.value.rec), mutated.value.rec, mutated.value.state, targetDir);
+				hooks.onChange();
+			}
+			continue;
+		}
+		const remaining = specChecks.slice(prefix);
+		if (remaining.length === 0) {
+			if (rec.firstCheckPassed === undefined && version === 1) {
+				host.mutateAssignedTasks((tasks, markDirty) => {
+					const live = tasks.get(rec.taskId);
+					if (!live || live.state !== "pending_review" || live.firstCheckPassed !== undefined) return;
+					live.firstCheckPassed = true;
+					markDirty();
+				});
+			}
+			void advanceAcceptanceAfterChecks(host, hooks, rec.taskId, version, targetDir).catch((error) => {
+				appendCrashLog({
+					source: "acceptance-recovery",
+					cwd: host.cwd,
+					summary: `acceptance recovery advance error for ${rec.taskId}: ${(error as Error).message}`,
+					error,
+				});
+			});
+			continue;
+		}
+		const wt = host.worktreeOf(rec.taskId);
+		const checkCwd = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : targetDir;
+		void runAcceptanceChecksAndAdvance(
+			host,
+			hooks,
+			{ taskId: rec.taskId, version, routeTarget },
+			checkCwd,
+			targetDir,
+			remaining,
+			priorResults,
+		).catch((error) => {
+			appendCrashLog({
+				source: "acceptance-recovery",
+				cwd: host.cwd,
+				summary: `acceptance recovery check error for ${rec.taskId}: ${(error as Error).message}`,
+				error,
+			});
+		});
+	}
+	drainWaitingAcceptanceReviewersForHost(host, hooks);
 }
 
 function emitAcceptanceCardToOwner(
