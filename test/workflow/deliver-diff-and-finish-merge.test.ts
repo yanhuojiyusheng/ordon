@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { formatFacts, readFacts, recordFact } from "../../src/workflow/facts.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { DELIVER_INLINE_DIFF_MAX_BYTES, formatDeliverWorktreeDiff } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -251,6 +252,176 @@ it("finish_task({ merge: true }): atomically merges, cleans worktree, and closes
 	const batch = await rt.finishTasks("boss", [rootTask.taskId, tReadOnly.taskId], { outcome: "done", merge: true });
 	expect(batch.ok, batch.message).toBe(true);
 	expect(rt.assignedTasks.size).toBe(0);
+});
+
+it("finish_task({ merge: true }): merge success is recorded and closed even when post-merge cleanup fails, with a cleanup warning instead of a merge failure", async (ctx) => {
+	if (process.platform === "win32") ctx.skip("win32 has no POSIX directory permission semantics, so EACCES cannot be produced");
+	if (process.getuid?.() === 0) ctx.skip("as root a 0500 dir does not block recursive deletion, so EACCES cannot be produced");
+	const { dir, rt } = setupRuntime("finish-merge-cleanup-incomplete", []);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") writeFileSync(join(wtDir, "feature-cleanup.ts"), "export const cleanup = true;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add cleanup-resilient feature", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-cleanup-incomplete",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const wtPath = rt.worktreeOf(task.taskId)!.path;
+	const indexDir = join(rt.paths.root, "worktree-index");
+	expect(existsSync(join(indexDir, `${task.taskId}.json`)), "precondition: the worktree index file exists").toBeTruthy();
+	// Block the final index removal so git merge and directory deletion succeed while cleanup returns EACCES.
+	chmodSync(indexDir, 0o500);
+	let res;
+	try {
+		res = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
+	} finally {
+		chmodSync(indexDir, 0o755);
+	}
+
+	expect(res.ok, res.message).toBe(true);
+	expect(res.message, "must not report the landed merge as a merge failure").not.toContain("merge failed (task kept open)");
+	expect(res.message, "must state the merge already applied").toContain("the merge is already applied");
+	expect(res.message, "must report the incomplete cleanup as a warning").toContain("cleanup was incomplete");
+	expect(res.message).toContain("[merge]");
+	expect(rt.assignedTasks.has(task.taskId), "the merged task must be closed").toBe(false);
+	expect(existsSync(wtPath), "the merged worktree directory must be gone").toBe(false);
+	expect(readFileSync(join(dir, "feature-cleanup.ts"), "utf8")).toBe("export const cleanup = true;\n");
+	const hist = readTaskHistory(rt.paths).find((h) => h.taskId === task.taskId);
+	expect(hist?.mergedAt, "history must record mergedAt even when cleanup was incomplete").toBeTypeOf("number");
+
+	// The leftover index record is reachable by drop and cleans up once permissions are restored.
+	expect(rt.worktreeOf(task.taskId)).toBeTruthy();
+	const dropped = await rt.settleWorktree(task.taskId, "drop");
+	expect(dropped.ok, dropped.message).toBe(true);
+	expect(rt.worktreeOf(task.taskId)).toBeUndefined();
+});
+
+it("finish_task({ merge: true }): directory/branch cleanup failure still closes as merged and records mergedAt", async (ctx) => {
+	if (process.platform === "win32") ctx.skip("win32 has no POSIX directory permission semantics, so EACCES cannot be produced");
+	if (process.getuid?.() === 0) ctx.skip("as root a 0500 dir does not block recursive deletion, so EACCES cannot be produced");
+	const { dir, rt } = setupRuntime("finish-merge-branch-cleanup-incomplete", []);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") writeFileSync(join(wtDir, "feature-branch-cleanup.ts"), "export const branchCleanup = true;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add branch-cleanup-resilient feature", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const wt = rt.worktreeOf(task.taskId)!;
+	// Pre-commit inside the worktree so the merge needs no new ref write on the temporary branch before cleanup.
+	gitIn(wt.path, "add", "feature-branch-cleanup.ts");
+	gitIn(wt.path, "commit", "-m", "worker commit");
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-branch-cleanup-incomplete",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const refParts = wt.branch.split("/");
+	const refDir = join(dir, ".git", "refs", "heads", ...refParts.slice(0, -1));
+	expect(existsSync(join(refDir, refParts.at(-1)!)), "precondition: the temporary branch loose ref exists").toBeTruthy();
+	// Remove the worktree directory first, then fail branch deletion so the leftover record still looks "unmerged" by validity.
+	chmodSync(refDir, 0o500);
+	let res;
+	try {
+		res = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
+	} finally {
+		chmodSync(refDir, 0o755);
+	}
+
+	expect(res.ok, res.message).toBe(true);
+	expect(res.message, "must not report the landed merge as a merge failure").not.toContain("merge failed (task kept open)");
+	expect(res.message, "must not be rejected by the stale leftover validity check").not.toContain("still has unsettled changes");
+	expect(res.message).toContain("the merge is already applied");
+	expect(res.message).toContain("cleanup was incomplete");
+	expect(res.message, "the leftover record must be presented as a cleanup warning").toContain("cleanup of the leftover worktree record");
+	expect(rt.assignedTasks.has(task.taskId), "the merged task must be closed").toBe(false);
+	expect(existsSync(wt.path), "the merged worktree directory must be gone").toBe(false);
+	expect(readFileSync(join(dir, "feature-branch-cleanup.ts"), "utf8")).toBe("export const branchCleanup = true;\n");
+	const hist = readTaskHistory(rt.paths).find((h) => h.taskId === task.taskId);
+	expect(hist?.mergedAt, "history must record mergedAt even when branch cleanup failed").toBeTypeOf("number");
+
+	// The leftover record and still-ahead branch can be cleaned by a forced drop after permissions are restored.
+	expect(rt.worktreeOf(task.taskId)).toBeTruthy();
+	const dropped = await rt.settleWorktree(task.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	expect(rt.worktreeOf(task.taskId)).toBeUndefined();
+});
+
+it("finish_task({ merge: true }): retained unmerged deliverables are still refused after a merge (no protection bypass)", async () => {
+	const { dir, rt } = setupRuntime("finish-merge-unmerged-protection", []);
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");
+	gitIn(dir, "add", ".gitignore");
+	gitIn(dir, "commit", "-m", "ignore dist deliverables");
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			writeFileSync(join(wtDir, "feature-kept.ts"), "export const kept = true;\n", "utf8");
+			mkdirSync(join(wtDir, "dist"), { recursive: true });
+			writeFileSync(join(wtDir, "dist", "report.txt"), "kept deliverable\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add feature with retained deliverable", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-kept-protection",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const wt = rt.worktreeOf(task.taskId)!;
+	const res = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
+	expect(res.ok, `a worktree kept for ignored deliverables must not close: ${res.message}`).toBe(false);
+	expect(res.message).toContain("still has unsettled changes");
+	expect(rt.assignedTasks.has(task.taskId), "the task must stay open while the retained scene needs retrieval").toBe(true);
+	expect(existsSync(join(wt.path, "dist", "report.txt")), "the retained deliverable must remain intact").toBe(true);
+
+	const dropped = await rt.settleWorktree(task.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "cleanup" });
+	expect(cancelled.ok, cancelled.message).toBe(true);
 });
 
 it("finish_task({ merge: true }): manager merges subordinate worktree into department main branch and closes via member RPC", async () => {

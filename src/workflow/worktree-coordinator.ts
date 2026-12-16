@@ -71,7 +71,7 @@ function sleepMs(ms: number): void {
  */
 /** A pair of receipt texts: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
 /** One receipt: `message` for the model (English), `messageZh` is the verbatim pre-migration Chinese original (command path only). */
-type WorktreeReply = { ok: boolean; message: string; messageZh?: string };
+type WorktreeReply = { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string };
 
 function msg(message: string, messageZh: string): { message: string; messageZh: string } {
 	return { message, messageZh };
@@ -816,7 +816,7 @@ export class WorktreeCoordinator {
 	async settleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		run: () => { ok: boolean; message: string; messageZh?: string },
+		run: () => WorktreeReply,
 		options: {
 			force?: boolean;
 			mainWriter?: string;
@@ -829,7 +829,7 @@ export class WorktreeCoordinator {
 			commit?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
-	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
+	): Promise<WorktreeReply> {
 		const prev = this.settleChain;
 		let release!: () => void;
 		this.settleChain = new Promise<void>((resolve) => {
@@ -848,7 +848,7 @@ export class WorktreeCoordinator {
 	private async executeSettleWorktree(
 		taskId: string,
 		action: "merge" | "drop",
-		run: () => { ok: boolean; message: string; messageZh?: string },
+		run: () => WorktreeReply,
 		options: {
 			force?: boolean;
 			mainWriter?: string;
@@ -860,7 +860,7 @@ export class WorktreeCoordinator {
 			commit?: string;
 			shouldRebind?: (member: string, record: WorktreeRecord) => boolean;
 		} = {},
-	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
+	): Promise<WorktreeReply> {
 		const refusal = this.precheckSettle(taskId, action, options);
 		if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 		const record = this.worktreeOf(taskId);
@@ -1389,7 +1389,7 @@ export class WorktreeCoordinator {
 	mergeWorktree(
 		taskId: string,
 		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string } = {},
-	): { ok: boolean; message: string; messageZh?: string } {
+	): { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string } {
 		const record = this.worktreeOf(taskId);
 		// With no record, say plainly that there is no isolated checkout instead of falling back to the old "has targetDir/parentPath" classification to judge the target.
 		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
@@ -1601,10 +1601,16 @@ export class WorktreeCoordinator {
 				}
 				const cleaned = removeWorktree(record, { teamName: this.paths.teamName });
 				return {
-					ok: cleaned.ok,
+					// The merge already landed: a failed cleanup is a warning about leftover records, never a merge failure.
+					ok: true,
+					...(cleaned.ok ? {} : { cleanupIncomplete: true }),
 					...msg(
-						cleaned.ok ? `${mergeOutcome.en}; the worktree and branch are cleaned up.` : `${mergeOutcome.en}, but cleanup was incomplete: ${cleaned.reason ?? "unknown"}`,
-						cleaned.ok ? `${mergeOutcome.zh}，worktree 与分支已清理。` : `${mergeOutcome.zh}，但清理没干净：${cleaned.reasonZh ?? cleaned.reason ?? "未知"}`,
+						cleaned.ok
+							? `${mergeOutcome.en}; the worktree and branch are cleaned up.`
+							: `${mergeOutcome.en}; the merge is already applied, but cleanup was incomplete: ${cleaned.reason ?? "unknown"}. The task can still close as merged; clean up the leftover worktree record later with worktree({ action: "drop", taskId: "${record.taskId}", force: true }) (or worktree({ action: "prune" }) when its branch has no unmerged commits).`,
+						cleaned.ok
+							? `${mergeOutcome.zh}，worktree 与分支已清理。`
+							: `${mergeOutcome.zh}；合并已生效，但清理没干净：${cleaned.reasonZh ?? cleaned.reason ?? "未知"}。任务仍可按已合入结单；残留的工作树记录可稍后用 worktree({ action: "drop", taskId: "${record.taskId}", force: true })（或在分支无未合入提交时用 worktree({ action: "prune" })）清理。`,
 					),
 				};
 			} finally {

@@ -663,6 +663,7 @@ async function finishTaskLocked(
 	let mergeReceiptNote = "";
 	let mergedWorktreeBranch: string | undefined;
 	let mergeApplied = false;
+	let mergeCleanupIncomplete = false;
 	if (options.merge && outcome === "done" && target !== "boss") {
 		// Pre-merge gates: everything cheap and non-worktree-dependent must refuse BEFORE the worktree merge lands,
 		// because a merge cannot be rolled back afterwards (a post-merge refusal would leave the worktree merged yet the task open).
@@ -789,6 +790,7 @@ async function finishTaskLocked(
 				mergedWorktreeBranch = liveWt.branch;
 				mergeReceiptNote = merged.message;
 				mergeApplied = true;
+				mergeCleanupIncomplete = (merged as { cleanupIncomplete?: boolean }).cleanupIncomplete === true;
 			} else {
 				const liveTeam = host.reload();
 				const sender = liveTeam.members[actor];
@@ -838,11 +840,12 @@ async function finishTaskLocked(
 				mergedWorktreeBranch = liveWt.branch;
 				mergeReceiptNote = merged.message;
 				mergeApplied = true;
+				mergeCleanupIncomplete = (merged as { cleanupIncomplete?: boolean }).cleanupIncomplete === true;
 			}
 		}
 	}
 
-	const preWorktreeBlock = checkUnsettledWorktree(target);
+	const preWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(target);
 	if (preWorktreeBlock) return postMergeFailure(preWorktreeBlock);
 
 	const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
@@ -995,7 +998,7 @@ async function finishTaskLocked(
 				rejectedReason = liveDescendantBlock;
 				return undefined;
 			}
-			const liveWorktreeBlock = checkUnsettledWorktree(live.target);
+			const liveWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(live.target);
 			if (liveWorktreeBlock) {
 				rejectedReason = liveWorktreeBlock;
 				return undefined;
@@ -1635,7 +1638,9 @@ async function finishTaskLocked(
 	const remainingWt = wt ? host.worktreeOf(cleanId) : undefined;
 	if (remainingWt) {
 		const validity = inspectWorktreeValidity(remainingWt);
-		if (outcome === "cancelled") {
+		if (mergeCleanupIncomplete) {
+			worktreeHint = `\n[worktree] The merge already landed, but cleanup of the leftover worktree record ${remainingWt.path} (branch ${remainingWt.branch || "none"}) was incomplete; clean it up later with worktree({ action: "drop", taskId: "${cleanId}", force: true }) (or worktree({ action: "prune" }) when its branch has no unmerged commits).`;
+		} else if (outcome === "cancelled") {
 			worktreeHint = validity.valid
 				? actor === "boss"
 					? `\n[worktree] The task was cancelled but its isolated directory ${remainingWt.path} (branch ${remainingWt.branch || "none"}) still holds work (${validity.reason}); if you are sure nothing needs keeping, call worktree({ action: "drop", taskId: "${cleanId}", force: true }) to force a cleanup.`

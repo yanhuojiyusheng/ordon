@@ -4567,7 +4567,7 @@ export class StewardRuntime {
 			skipTempSweep?: boolean;
 			deferMergedRecord?: boolean;
 		} = {},
-	): Promise<{ ok: boolean; message: string; messageZh?: string }> {
+	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string }> {
 		const inFlight = this.taskPromises.get(taskId);
 		if (inFlight) {
 			const row = readTaskLedger(this.paths).get(taskId);
@@ -4711,7 +4711,7 @@ export class StewardRuntime {
 	mergeWorktree(
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; deferMergedRecord?: boolean },
-	): { ok: boolean; message: string; messageZh?: string } {
+	): { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string } {
 		const record = this.worktrees.worktreeOf(taskId);
 		if (!record) return { ok: false, message: `Task ${taskId} has no isolated checkout`, messageZh: `任务 ${taskId} 没有隔离 checkout` };
 		// // Target detection must come from the same source as the actual merge: when an old record's `parentPath` points at a root alias (duplicate separators, symlink) it is still a root target,
