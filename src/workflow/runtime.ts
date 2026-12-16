@@ -2133,7 +2133,7 @@ export class StewardRuntime {
 		return this.roster.rejectHire(note, requestId);
 	}
 
-	async stopWork(target: string): Promise<{ ok: boolean; message: string }> {
+	async stopWork(target: string): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		const trimmed = target.trim();
 		const all = trimmed === "all";
 		// // Who is in this pause snapshot, and with which generation, must be captured **before** stopping work: when `roster.stopWork` returns success the
@@ -2167,6 +2167,7 @@ export class StewardRuntime {
 					return {
 						ok: result.ok,
 						message: `${result.message} Warning: the pause state could not be updated on disk (${persisted.error}); a new foreground may still try to resume the cancelled work.`,
+						...(result.messageZh ? { messageZh: `${result.messageZh} 警告：暂停状态更新磁盘失败（${persisted.error}）；新的前台可能仍会尝试恢复已取消的工作。` } : {}),
 					};
 				}
 			} else {
@@ -2175,11 +2176,11 @@ export class StewardRuntime {
 				this.prunePausedMembers(settled);
 			}
 		}
-		// // Externally still only `{ ok, message }`: `targets` holds the really stopped identities for internal wrap-up and never leaks to the command or view layer.
-		return { ok: result.ok, message: result.message };
+		// // Externally still only `{ ok, message, messageZh }`: `targets` holds the really stopped identities for internal wrap-up and never leaks to the command or view layer.
+		return { ok: result.ok, message: result.message, ...(result.messageZh ? { messageZh: result.messageZh } : {}) };
 	}
 
-	compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string }> {
+	compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		return this.roster.compactWork(target, instructions);
 	}
 

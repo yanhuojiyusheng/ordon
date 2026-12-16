@@ -477,21 +477,31 @@ export async function stopMemberWorkForHost<T>(
 export async function stopWorkForHost(host: RuntimeHost, target: string): Promise<{
 	ok: boolean;
 	message: string;
+	/** The original Chinese receipt text before migration (CLI human-visible side only). */
+	messageZh?: string;
 	/** On success carries the identities actually stopped (the pre-stop roster snapshot, not an after-the-fact `locate`); nothing on failure. */
 	targets?: readonly StoppedTargetIdentity[];
 }> {
 	host.reload();
 	const all = target === "all";
 	const selected = all ? undefined : host.memberTarget(target, "stop");
-	if (selected && "message" in selected) return { ok: false, message: selected.message };
+	if (selected && "message" in selected) {
+		return { ok: false, message: selected.message, ...(selected.messageZh ? { messageZh: selected.messageZh } : {}) };
+	}
 	const names = selected ? [selected.member.name] : Object.keys(host.team.members).filter((name) => name !== "boss");
-	if (!names.length) return { ok: true, message: "no member tasks to stop" };
+	if (!names.length) return { ok: true, message: "no member tasks to stop", messageZh: "没有成员任务可停止" };
 	const who = selected ? selected.member.codename : "all members";
+	const whoZh = selected ? selected.member.codename : "全体成员";
 	return stopMemberWorkForHost(host, names, (stopped, assigned, targets) => {
 		// Existing semantics of `/steward stop`: a real shutdown with the member still on the roster, so nothing more must be committed after the ledger cleanup.
 		const removed = clearStoppedLedgerForHost(host, stopped, assigned);
 		flushStoppedTaskHistoryForHost(host, removed, "task stopped manually");
-		return { ok: true, message: `Stopped work of ${who} (cancelled ${stopped.size} task(s))`, targets };
+		return {
+			ok: true,
+			message: `Stopped work of ${who} (cancelled ${stopped.size} task(s))`,
+			messageZh: `已停止${whoZh}的工作（取消 ${stopped.size} 条任务）`,
+			targets,
+		};
 	})
 		.catch((error: Error) => ({ ok: false, message: error.message }));
 }
@@ -500,15 +510,20 @@ export async function compactWorkForHost(
 	host: RuntimeHost,
 	target: string,
 	instructions?: string,
-): Promise<{ ok: boolean; message: string }> {
+): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 	host.reload();
 	const all = target === "all";
 	const selected = all ? undefined : host.memberTarget(target, "compact");
-	if (selected && "message" in selected) return { ok: false, message: selected.message };
+	if (selected && "message" in selected) {
+		return { ok: false, message: selected.message, ...(selected.messageZh ? { messageZh: selected.messageZh } : {}) };
+	}
 	const names = selected ? [selected.member.name] : Object.keys(host.team.members).filter((name) => name !== "boss");
-	if (!names.length) return { ok: true, message: "team is empty; no member sessions to compress" };
+	if (!names.length) {
+		return { ok: true, message: "team is empty; no member sessions to compress", messageZh: "团队为空，没有可压缩的成员会话" };
+	}
 
 	const results: string[] = [];
+	const resultsZh: string[] = [];
 	let failures = 0;
 	for (const name of names) {
 		const who = `${host.codenameOf(name)}(${name})`;
@@ -516,19 +531,23 @@ export async function compactWorkForHost(
 		if (state === "running" || state === "waiting" || state === "stuck") {
 			failures += 1;
 			results.push(`${who}: currently ${state}; wait for completion or run /steward stop ${name} first`);
+			resultsZh.push(`${who}：正在 ${state}，请等完工或先 /steward stop ${name}`);
 			continue;
 		}
 		try {
 			const out = await host.pool.compact(name, instructions);
 			host.memberSnapshots.delete(name);
 			const before = typeof out.tokensBefore === "number" ? ` (before ${out.tokensBefore} tok)` : "";
+			const beforeZh = typeof out.tokensBefore === "number" ? `（压缩前 ${out.tokensBefore} tok）` : "";
 			results.push(`${who}: compressed${before}`);
+			resultsZh.push(`${who}：已压缩${beforeZh}`);
 		} catch (error) {
 			failures += 1;
 			results.push(`${who}: compression failed (${(error as Error).message})`);
+			resultsZh.push(`${who}：压缩失败（${(error as Error).message}）`);
 		}
 	}
-	return { ok: failures === 0, message: results.join("\n") };
+	return { ok: failures === 0, message: results.join("\n"), messageZh: resultsZh.join("\n") };
 }
 
 export async function fireForHost(

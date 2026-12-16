@@ -18,6 +18,8 @@ import stewardExtension, { runStewardCommand } from "../../src/index.js";
 import { formatAllCommandsHelp, formatSubcommandHelp } from "../../src/extension/command-help.js";
 import { resolveCommandHelp } from "../../src/extension/steward.js";
 import { stewardPaths } from "../../src/project/paths.js";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { readStewardSubcommands } from "../helpers/steward-subcommands.js";
 
 /** Repository root (this file lives in `test/extension/`). */
@@ -279,5 +281,166 @@ it("7B: an in-place config.language switch en↔zh on the same runtime changes t
 		notes.length = 0;
 		await runStewardCommand("-h", deps);
 		expect(notes.at(-1), `after switching to ${to} the overview must follow`).toBe(formatAllCommandsHelp(to));
+	}
+});
+
+/**
+ * A real runtime over the shared temp project with the given members hired; `pool.compact` is stubbed to a fixed result.
+ * Stop/compact are CLI-only receipts, so the test drives both the backend (`StewardRuntime`) and the `/steward` echo.
+ */
+function makeStopCompactRuntime(members: Array<{ name: string; codename: string; role: "worker" | "manager" }>): {
+	runtime: StewardRuntime;
+	compacted: Array<{ name: string; instructions?: string }>;
+} {
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	if (members.length > 0) hireMembers(team, paths, members.map((member) => ({ ...member, department: "" })));
+	saveTeam(paths, team);
+	const compacted: Array<{ name: string; instructions?: string }> = [];
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	runtime.pool.compact = async (name, instructions) => {
+		compacted.push({ name, ...(instructions ? { instructions } : {}) });
+		return { tokensBefore: 12345, summary: "compacted" };
+	};
+	return { runtime, compacted };
+}
+
+/** Run a `/steward` command against the real runtime and return the last human-visible notice. */
+async function echoWith(runtime: StewardRuntime, language: Lang, command: string): Promise<string> {
+	runtime.config.language = language;
+	const notes: string[] = [];
+	await runStewardCommand(command, {
+		runtime,
+		ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+		ctx: { cwd: dir, hasUI: true, ui: { notify: (text: string) => notes.push(text), confirm: async () => true } },
+		resetAll() {},
+		reviewPendingHire: async () => {},
+	} as unknown as Deps);
+	expect(notes.length, `${command} (${language}) must produce a visible receipt`).toBeGreaterThan(0);
+	return notes[notes.length - 1] as string;
+}
+
+/**
+ * Stop/compact receipt gate: the roster backend keeps `messageZh` (the verbatim pre-migration Chinese original) on refusals,
+ * empty rosters and per-member result lines; the `StewardRuntime` passthrough must not drop it, and the zh `/steward` echo
+ * shows the Chinese copy while the en echo stays Chinese-free.
+ */
+it("stop receipts: refusals, empty roster, single member and 'all' keep messageZh and reach the zh CLI echo", async () => {
+	// Empty roster (no members to stop): both languages are differentiated.
+	{
+		const { runtime } = makeStopCompactRuntime([]);
+		try {
+			const empty = await runtime.stopWork("all");
+			expect(empty, `empty roster stop must succeed without work: ${JSON.stringify(empty)}`).toMatchObject({
+				ok: true,
+				message: "no member tasks to stop",
+				messageZh: "没有成员任务可停止",
+			});
+			expect(await echoWith(runtime, "zh", "stop all")).toBe("没有成员任务可停止");
+			expect(await echoWith(runtime, "en", "stop all")).toBe("no member tasks to stop");
+		} finally {
+			runtime.stop();
+		}
+	}
+
+	const { runtime } = makeStopCompactRuntime([{ name: "w1", codename: "Alex", role: "worker" }]);
+	try {
+		// Unknown member refusal: the backend `memberTarget` messageZh must survive the runtime passthrough.
+		const missing = await runtime.stopWork("nobody");
+		expect(missing, `unknown member stop must be refused: ${JSON.stringify(missing)}`).toMatchObject({
+			ok: false,
+			message: "No such member: nobody (existing: w1)",
+			messageZh: "没有这个成员：nobody（现有：w1）",
+		});
+		expect(await echoWith(runtime, "zh", "stop nobody")).toBe("没有这个成员：nobody（现有：w1）");
+		expect(CJK.test(await echoWith(runtime, "en", "stop nobody")), "the en echo must not leak Chinese").toBe(false);
+
+		// Single member success.
+		const single = await runtime.stopWork("Alex");
+		expect(single, `stopping a member must succeed: ${JSON.stringify(single)}`).toMatchObject({
+			ok: true,
+			message: "Stopped work of Alex (cancelled 0 task(s))",
+			messageZh: "已停止Alex的工作（取消 0 条任务）",
+		});
+		expect(await echoWith(runtime, "zh", "stop Alex")).toBe("已停止Alex的工作（取消 0 条任务）");
+		expect(await echoWith(runtime, "en", "stop Alex")).toBe("Stopped work of Alex (cancelled 0 task(s))");
+
+		// Whole-team stop reports the all-members subject in both languages.
+		const all = await runtime.stopWork("all");
+		expect(all, `stopping all members must succeed: ${JSON.stringify(all)}`).toMatchObject({
+			ok: true,
+			message: "Stopped work of all members (cancelled 0 task(s))",
+			messageZh: "已停止全体成员的工作（取消 0 条任务）",
+		});
+	} finally {
+		runtime.stop();
+	}
+});
+
+it("compact receipts: refusal, empty roster, success, busy and failure lines keep messageZh and reach the zh CLI echo", async () => {
+	{
+		const { runtime } = makeStopCompactRuntime([]);
+		try {
+			const empty = await runtime.compactWork("all");
+			expect(empty, `empty roster compact must succeed without work: ${JSON.stringify(empty)}`).toMatchObject({
+				ok: true,
+				message: "team is empty; no member sessions to compress",
+				messageZh: "团队为空，没有可压缩的成员会话",
+			});
+			expect(await echoWith(runtime, "zh", "compact all")).toBe("团队为空，没有可压缩的成员会话");
+			expect(await echoWith(runtime, "en", "compact all")).toBe("team is empty; no member sessions to compress");
+		} finally {
+			runtime.stop();
+		}
+	}
+
+	const { runtime, compacted } = makeStopCompactRuntime([
+		{ name: "w1", codename: "Alex", role: "worker" },
+		{ name: "w2", codename: "Sam", role: "worker" },
+	]);
+	try {
+		const missing = await runtime.compactWork("nobody");
+		expect(missing, `unknown member compact must be refused: ${JSON.stringify(missing)}`).toMatchObject({
+			ok: false,
+			message: "No such member: nobody (existing: w1, w2)",
+			messageZh: "没有这个成员：nobody（现有：w1, w2）",
+		});
+		expect(await echoWith(runtime, "zh", "compact nobody")).toBe("没有这个成员：nobody（现有：w1, w2）");
+
+		// A running member is refused: the per-member line carries its zh original; the idle one still compacts.
+		runtime.tracker.begin("w1", "t-busy");
+		const busy = await runtime.compactWork("all");
+		runtime.tracker.finish("w1", "done", false);
+		expect(compacted.length === 1 && compacted[0]?.name === "w2", `only the idle member may be compacted: ${JSON.stringify(compacted)}`).toBeTruthy();
+		expect(busy, `busy + idle compact must report per-member lines: ${JSON.stringify(busy)}`).toMatchObject({
+			ok: false,
+			message: "Alex(w1): currently running; wait for completion or run /steward stop w1 first\nSam(w2): compressed (before 12345 tok)",
+			messageZh: "Alex(w1)：正在 running，请等完工或先 /steward stop w1\nSam(w2)：已压缩（压缩前 12345 tok）",
+		});
+
+		// Idle single member through the CLI: zh shows the Chinese receipt verbatim, en stays Chinese-free.
+		const zh = await echoWith(runtime, "zh", "compact Alex keep only interface changes");
+		expect(zh, `zh compact echo must show the Chinese receipt: ${zh}`).toBe("Alex(w1)：已压缩（压缩前 12345 tok）");
+		expect(compacted.at(-1), `instructions must still be forwarded: ${JSON.stringify(compacted)}`).toMatchObject({
+			name: "w1",
+			instructions: "keep only interface changes",
+		});
+		const en = await echoWith(runtime, "en", "compact Alex");
+		expect(en, `en compact echo must be the English receipt: ${en}`).toBe("Alex(w1): compressed (before 12345 tok)");
+		expect(CJK.test(en), "the en compact echo must not leak Chinese").toBe(false);
+
+		// Compaction failure keeps the per-member zh original as well.
+		runtime.pool.compact = async () => {
+			throw new Error("boom");
+		};
+		const failed = await runtime.compactWork("w1");
+		expect(failed, `a failing compaction must be reported: ${JSON.stringify(failed)}`).toMatchObject({
+			ok: false,
+			message: "Alex(w1): compression failed (boom)",
+			messageZh: "Alex(w1)：压缩失败（boom）",
+		});
+	} finally {
+		runtime.stop();
 	}
 });

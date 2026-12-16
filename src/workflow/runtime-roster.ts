@@ -1735,12 +1735,14 @@ export class RosterController {
 	stopWork(target: string): Promise<{
 		ok: boolean;
 		message: string;
+		/** The pre-migration Chinese original of the receipt (CLI human-visible side only). */
+		messageZh?: string;
 		targets?: readonly StoppedTargetIdentity[];
 	}> {
 		return stopWorkForHost(this.host, target);
 	}
 
-	compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string }> {
+	compactWork(target: string, instructions?: string): Promise<{ ok: boolean; message: string; messageZh?: string }> {
 		return compactWorkForHost(this.host, target, instructions);
 	}
 

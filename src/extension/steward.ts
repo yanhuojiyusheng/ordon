@@ -414,10 +414,10 @@ export interface StewardCommandDeps {
 			options?: { notifyDirectSpan?: boolean },
 		): Promise<{ ok: boolean; message: string }>;
 		fire(names: string[]): Promise<{ ok: boolean; message: string }>;
-		stopWork(target: string): Promise<{ ok: boolean; message: string }>;
+		stopWork(target: string): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 		pauseWork?(reason?: string): Promise<PauseResult>;
 		resumeWork?(): Promise<ResumeResult>;
-		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string }>;
+		compactWork?(target: string, instructions?: string): Promise<{ ok: boolean; message: string; messageZh?: string }>;
 		pendingApproval(): HireRequest | undefined;
 		// Departments: boss creates departments/sub-departments, transfers members, replaces the manager (the manager must already be seated).
 		createDepartment(
@@ -923,7 +923,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				return;
 			}
 			const result = await runtime.stopWork(restText);
-			notify(ctx, result.message, result.ok ? "info" : "error");
+			// The backend receipt carries `messageZh` (the pre-migration Chinese original); the zh UI echoes it verbatim, en echoes `message`.
+			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
 		}
 		case "compact": {
@@ -944,7 +945,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			}
 			const instructions = rest.slice(1).join(" ").trim() || undefined;
 			const result = await runtime.compactWork(target, instructions);
-			notify(ctx, result.message, result.ok ? "info" : "error");
+			notify(ctx, pickLang(lang, { en: result.message, zh: result.messageZh ?? result.message }), result.ok ? "info" : "error");
 			return;
 		}
 		case "fire": {
