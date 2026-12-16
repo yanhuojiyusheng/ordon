@@ -984,8 +984,13 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
 	// Only `--force` / `-f` are flags: a team literally named `force` is a valid target name.
+	const parsed = parseTeamSubcommandArgs(rest, ["--force", "-f"]);
+	if (parsed.unexpected) {
+		notify(ctx, teamArgsError(lang, "clear", ["--force", "-f"], parsed.unexpected), "warning");
+		return;
+	}
 	const force = rest.some((arg) => arg === "--force" || arg === "-f");
-	const explicitRaw = rest.find((arg) => !arg.startsWith("-"));
+	const explicitRaw = parsed.name;
 	const currentTeam = deps.currentTeam?.() ?? runtime.paths.teamName ?? DEFAULT_TEAM;
 	let teamName = currentTeam;
 	if (explicitRaw) {
@@ -1211,6 +1216,31 @@ function teamUsage(lang: StewardLanguage): string {
 	return pickLang(lang, { en: TEAM_USAGE_EN, zh: TEAM_USAGE_ZH });
 }
 
+/** Parse the tail of a `/steward team` subcommand: only `flags` are accepted options and at most one positional team name may appear.
+ * Returns the first rejected token (an unknown option or a surplus word) so the caller refuses rather than silently dropping it and
+ * creating/switching to/deleting a different team than the user typed. */
+function parseTeamSubcommandArgs(args: readonly string[], flags: readonly string[]): { name?: string; unexpected?: string } {
+	let name: string | undefined;
+	for (const token of args) {
+		if (flags.includes(token)) continue;
+		if (token.startsWith("-") || name !== undefined) return { unexpected: token };
+		name = token;
+	}
+	return name === undefined ? {} : { name };
+}
+
+/** Rejection copy for an unexpected `/steward team` token, followed by the subcommand usage block. */
+function teamArgsError(lang: StewardLanguage, subcommand: string, allowed: readonly string[], unexpected: string): string {
+	const allowedNote = allowed.length > 0
+		? tr(lang, ` (accepted option(s): ${allowed.join(", ")})`, `（可用选项：${allowed.join("、")}）`)
+		: "";
+	return `${tr(
+		lang,
+		`Unexpected argument "${unexpected}" for /steward team ${subcommand}${allowedNote}: only one team name is accepted`,
+		`/steward team ${subcommand} 收到多余参数「${unexpected}」${allowedNote}：只能指定一个团队名称`,
+	)}\n${teamUsage(lang)}`;
+}
+
 function teamLogSummary(paths: ReturnType<typeof stewardPaths>, lang: StewardLanguage = "en"): string {
 	let bytes = 0;
 	let files = 0;
@@ -1275,8 +1305,13 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 
 	if (action === "create" || action === "new") {
 		const args = rest.slice(1);
+		const parsed = parseTeamSubcommandArgs(args, ["--stay"]);
+		if (parsed.unexpected) {
+			notify(ctx, teamArgsError(lang, "create", ["--stay"], parsed.unexpected), "warning");
+			return;
+		}
 		const stay = args.includes("--stay");
-		const rawName = args.find((arg) => !arg.startsWith("-"));
+		const rawName = parsed.name;
 		if (!rawName) {
 			notify(ctx, teamUsage(lang), "warning");
 			return;
@@ -1320,7 +1355,12 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 	}
 
 	if (action === "use" || action === "switch") {
-		const rawName = rest[1];
+		const parsed = parseTeamSubcommandArgs(rest.slice(1), []);
+		if (parsed.unexpected) {
+			notify(ctx, teamArgsError(lang, "use", [], parsed.unexpected), "warning");
+			return;
+		}
+		const rawName = parsed.name;
 		if (!rawName) {
 			notify(ctx, teamUsage(lang), "warning");
 			return;
@@ -1351,8 +1391,13 @@ export async function handleTeamCommand(rest: string[], deps: StewardCommandDeps
 
 	if (action === "delete" || action === "rm" || action === "remove") {
 		const args = rest.slice(1);
+		const parsed = parseTeamSubcommandArgs(args, ["--force", "-f"]);
+		if (parsed.unexpected) {
+			notify(ctx, teamArgsError(lang, "delete", ["--force", "-f"], parsed.unexpected), "warning");
+			return;
+		}
 		const force = args.some((arg) => arg === "--force" || arg === "-f");
-		const rawName = args.find((arg) => !arg.startsWith("-"));
+		const rawName = parsed.name;
 		if (!rawName) {
 			notify(ctx, teamUsage(lang), "warning");
 			return;
