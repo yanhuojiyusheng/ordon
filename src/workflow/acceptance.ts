@@ -668,9 +668,9 @@ export function evaluateAutoReworkEscalation(input: AutoReworkEscalationInput): 
 		if (escalation) {
 			return { allow: false, reason: `reviewer escalated to superior (${escalation})` };
 		}
-		if (detectWorkerDisagreement(input.workerReworkResponse)) {
-			return { allow: false, reason: "disagreement or escalation flagged between worker and reviewer" };
-		}
+	}
+	if (detectWorkerDisagreement(input.workerReworkResponse)) {
+		return { allow: false, reason: "disagreement or escalation flagged between worker and reviewer" };
 	}
 	return { allow: true };
 }

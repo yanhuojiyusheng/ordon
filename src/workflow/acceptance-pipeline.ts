@@ -364,6 +364,7 @@ async function runAcceptanceChecksAndAdvance(
 			preCheckRec?.brief?.writeScope?.length && preCheckRec.deliverableTouchedFiles?.length
 				? findOutOfScopePaths(preCheckRec.deliverableTouchedFiles, preCheckRec.brief.writeScope)
 				: undefined;
+		const workerReworkResponse = extractReworkResponseFromDeliverable(preCheckRec?.deliverablePath);
 		const decision = evaluateAutoReworkEscalation({
 			trigger: "check_failed",
 			policy: autoPolicy,
@@ -371,6 +372,7 @@ async function runAcceptanceChecksAndAdvance(
 			currentSignature: failSig,
 			lastSignature: preCheckRec?.autoRework?.lastSignature,
 			...(outOfScopeFiles?.length ? { outOfScopeFiles } : {}),
+			...(workerReworkResponse ? { workerReworkResponse } : {}),
 		});
 
 		if (decision.allow) {
@@ -851,7 +853,16 @@ async function dispatchOrQueueAcceptanceReview(
 		const created = await hooks.createReviewTask(chosen.name, owner, taskId, checksNote);
 		host.mutateAssignedTasks((tasks, markDirty) => {
 			const live = tasks.get(taskId);
-			if (!live?.acceptanceState || live.acceptanceState.forVersion !== version) return;
+			if (
+				!live ||
+				live.state !== "pending_review" ||
+				(live.deliverableVersion ?? 1) !== version ||
+				!live.acceptanceState ||
+				live.acceptanceState.forVersion !== version ||
+				(live.acceptanceState.stage !== "verifying" && live.acceptanceState.stage !== "waiting_reviewer")
+			) {
+				return;
+			}
 			live.acceptanceState = {
 				...live.acceptanceState,
 				stage: "reviewing",
@@ -948,12 +959,15 @@ async function dispatchAutomatedAcceptanceRework(
 		targetDir: string;
 	},
 ): Promise<void> {
-	if (host.closing || host.stopped) return;
 	let res: ReworkTaskResult;
-	try {
-		res = await hooks.reworkTask(options.owner, options.taskId, options.prompt, { automated: true });
-	} catch (err) {
-		res = { ok: false, status: "error", message: (err as Error).message };
+	if (host.closing || host.stopped) {
+		res = { ok: false, status: "blocked", message: host.closing ? "host is shutting down" : "host is stopped" };
+	} else {
+		try {
+			res = await hooks.reworkTask(options.owner, options.taskId, options.prompt, { automated: true });
+		} catch (err) {
+			res = { ok: false, status: "error", message: (err as Error).message };
+		}
 	}
 
 	if (res.ok) {
@@ -1065,6 +1079,8 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 	const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 		const subject = tasks.get(options.subjectTaskId);
 		if (!subject || subject.state !== "pending_review" || !subject.acceptanceState) return undefined;
+		if (subject.acceptanceState.stage !== "reviewing") return undefined;
+		if (subject.acceptanceState.reviewTaskId && subject.acceptanceState.reviewTaskId !== options.reviewTaskId) return undefined;
 		if (subject.deliverableVersion && subject.acceptanceState.forVersion !== subject.deliverableVersion) return undefined;
 		if (approved) {
 			subject.acceptanceState = {

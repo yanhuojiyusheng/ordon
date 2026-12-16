@@ -16,8 +16,10 @@ import {
 	normalizeTaskAcceptanceStrict,
 	resolveEffectiveAutoRework,
 } from "../../src/workflow/acceptance.js";
+import { onLinkedReviewSettledForAcceptanceForHost } from "../../src/workflow/acceptance-pipeline.js";
 import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/deliverable.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
@@ -221,6 +223,25 @@ it("pure autoRework normalization, defaults, escalation guardrails, and card ren
 			lastSignature: "check_failed:tsc:TS2322",
 		}),
 	).toEqual({ allow: false, reason: "repeated identical failure across consecutive auto-rework rounds" });
+	expect(
+		evaluateAutoReworkEscalation({
+			trigger: "check_failed",
+			policy,
+			usedRounds: 1,
+			currentSignature: "check_failed:tsc:TS2322",
+			lastSignature: "check_failed:tsc:TS1005",
+			workerReworkResponse: "I disagree: fixing this requires an architecture decision and a scope change.",
+		}),
+	).toEqual({ allow: false, reason: "disagreement or escalation flagged between worker and reviewer" });
+	expect(
+		evaluateAutoReworkEscalation({
+			trigger: "check_failed",
+			policy,
+			usedRounds: 1,
+			currentSignature: "check_failed:tsc:TS2322",
+			lastSignature: "check_failed:tsc:TS1005",
+		}),
+	).toEqual({ allow: true });
 
 	const resolvedCard = formatAcceptanceCard({
 		taskId: "t-ar-1",
@@ -613,4 +634,171 @@ it("E2E guardrails escalate immediately on reviewer Escalate:, worker disagreeme
 	expect(disCard).toContain("Escalated");
 	expect(disCard).toContain("disagreement or escalation flagged between worker and reviewer");
 	expect(hasTurn("mu")).toBe(false);
+});
+
+it("E2E check_failed auto-rework escalates when the worker flags disagreement or scope/architecture needs", async () => {
+	const dir = freshGitRepo("steward-ar-check-disagree");
+	const { rt, bossMessages, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-check-disagree", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+	]);
+	const task = await rt.createTask("hai", "Keep check failing", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			checks: [
+				"node -e 'const fs=require(\"fs\"); console.error(fs.readFileSync(\"src/store.ts\",\"utf8\").trim()); process.exit(1)'",
+			],
+			review: "none",
+			autoRework: { maxRounds: 3, on: ["check_failed"] },
+		},
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai v1");
+	const haiT1 = takeTurn("hai")!;
+	const haiWt = boundDirs.get("hai")!;
+	writeFileSync(join(haiWt, "src", "store.ts"), "export const version = 100;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-dis-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Attempt 1" },
+		body: renderDeliverableBody({ summary: "Attempt 1" }),
+	});
+	haiT1.gate.resolve({ status: "done", text: "done v1" });
+
+	// v1 fails -> auto-rework 1/3; worker returns a different failure but flags disagreement/architecture need.
+	await waitUntil(() => hasTurn("hai"), 8_000, "hai auto-rework 1");
+	const haiT2 = takeTurn("hai")!;
+	writeFileSync(join(haiWt, "src", "store.ts"), "export const version = 101;\n", "utf8");
+	const v2Fields = {
+		summary: "Attempt 2",
+		reworkResponse: "I disagree with this check: fixing it requires an architecture decision and a scope change.",
+	};
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-dis-v2",
+		generation: 1,
+		taskId: task.taskId,
+		expectedVersion: 2,
+		fields: v2Fields,
+		body: renderDeliverableBody(v2Fields),
+	});
+	haiT2.gate.resolve({ status: "done", text: "done v2" });
+
+	await waitUntil(
+		() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(task.taskId)),
+		8_000,
+		"check_failed disagreement escalation",
+	);
+	const blocked = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(task.taskId))!;
+	expect(blocked).toContain("disagreement or escalation flagged between worker and reviewer");
+	expect(hasTurn("hai")).toBe(false);
+});
+
+it("rejects stale linked review settlements and fails closed when automated rework dispatch is blocked by shutdown", async () => {
+	const fakeAcceptanceHost = (options: { closing?: boolean; reviewTaskId?: string } = {}) => {
+		const record = {
+			taskId: "t-ar-fake",
+			target: "hai",
+			assigner: "boss",
+			state: "pending_review",
+			deliverableVersion: 2,
+			acceptance: { review: "required", reviewer: "yu", autoRework: { maxRounds: 2, on: ["changes_required"] } },
+			acceptanceState: {
+				forVersion: 2,
+				stage: "reviewing",
+				reviewTaskId: options.reviewTaskId ?? "rev-current",
+				reviewer: "yu",
+				checks: [],
+				reviewDecision: "required",
+				startedAt: 1,
+				updatedAt: 1,
+			},
+		} as unknown as AssignedTaskRecord;
+		const tasks = new Map([[record.taskId, record]]);
+		const cards: string[] = [];
+		const reworkCalls: Array<{ from: string; taskId: string; text: string }> = [];
+		const host = {
+			cwd: tmpdir(),
+			closing: options.closing === true,
+			stopped: false,
+			config: {
+				acceptance: {
+					defaultReview: "optional",
+					exemptDocsOnly: true,
+					exemptMaxLines: 20,
+					exemptMaxFiles: 2,
+					exemptGlobs: [],
+					defaultAutoReworkMaxRounds: 2,
+				},
+			},
+			assignedTasks: tasks,
+			team: { members: {} },
+			stoppingMembers: new Set<string>(),
+			codenameOf: (name: string) => name,
+			worktreeOf: () => undefined,
+			homeWorktreeOf: () => undefined,
+			mutateAssignedTasks: (fn: (taskMap: typeof tasks, markDirty: () => void) => unknown) => ({
+				applied: true,
+				value: fn(tasks, () => {}),
+			}),
+		} as unknown as RuntimeHost;
+		const hooks = {
+			resolveWorktreeDepartment: () => undefined,
+			reworkTask: async (from: string, taskId: string, text: string) => {
+				reworkCalls.push({ from, taskId, text });
+				return { ok: true, taskId, target: "hai", codename: "Hai", message: "dispatched" };
+			},
+			announceToBoss: (text: string) => {
+				cards.push(text);
+				return true;
+			},
+			deliverReceipt: () => ({ delivered: true }),
+			onChange: () => {},
+		} as unknown as Parameters<typeof onLinkedReviewSettledForAcceptanceForHost>[1];
+		return { host, hooks, record, cards, reworkCalls };
+	};
+
+	// Stale review for an older reviewTaskId must not mutate the current review or dispatch auto-rework.
+	const stale = fakeAcceptanceHost({ reviewTaskId: "rev-newer" });
+	const staleResult = onLinkedReviewSettledForAcceptanceForHost(stale.host, stale.hooks, {
+		subjectTaskId: stale.record.taskId,
+		reviewTaskId: "rev-older",
+		reviewer: "yu",
+		reviewerLabel: "Yu",
+		verdictStatus: "changes_required",
+		reviewSummary: "Changes Required: stale finding",
+	});
+	expect(staleResult).toBeUndefined();
+	expect(stale.record.acceptanceState).toMatchObject({ stage: "reviewing", reviewTaskId: "rev-newer" });
+	expect(stale.record.autoRework).toBeUndefined();
+	expect(stale.reworkCalls).toEqual([]);
+
+	// Matching fresh review auto-reworks normally.
+	const fresh = fakeAcceptanceHost();
+	const freshResult = onLinkedReviewSettledForAcceptanceForHost(fresh.host, fresh.hooks, {
+		subjectTaskId: fresh.record.taskId,
+		reviewTaskId: "rev-current",
+		reviewer: "yu",
+		reviewerLabel: "Yu",
+		verdictStatus: "changes_required",
+		reviewSummary: "Changes Required: missing null check",
+	});
+	expect(freshResult?.autoReworked).toBe(true);
+	await waitUntil(() => fresh.reworkCalls.length === 1, 2_000, "fresh auto-rework dispatch");
+
+	// If shutdown blocks dispatch, the task must fail closed to blocked with an escalation reason and card.
+	const closing = fakeAcceptanceHost({ closing: true });
+	const closingResult = onLinkedReviewSettledForAcceptanceForHost(closing.host, closing.hooks, {
+		subjectTaskId: closing.record.taskId,
+		reviewTaskId: "rev-current",
+		reviewer: "yu",
+		reviewerLabel: "Yu",
+		verdictStatus: "changes_required",
+		reviewSummary: "Changes Required: missing null check",
+	});
+	expect(closingResult?.autoReworked).toBe(true);
+	await waitUntil(() => closing.cards.length === 1, 2_000, "closing dispatch fallback card");
+	expect(closing.record.acceptanceState?.stage).toBe("blocked");
+	expect(closing.record.acceptanceState?.autoReworkEscalationReason).toContain("auto-rework dispatch failed");
+	expect(closing.reworkCalls).toEqual([]);
 });
