@@ -855,3 +855,114 @@ it("Manager create_task({ reviewOf }) over member_rpc: enforces scope, updates d
 	await waitFor(() => !rt.reload().members["temp-rev"]);
 	expect(rt.reload().members["temp-rev"]).toBeUndefined();
 });
+
+it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, archives history/verdict, and leaves the shared turn intact", async () => {
+	const dir = freshGitRepo("review-concurrent-autoclose");
+	const bossPayloads: string[] = [];
+	const rt = trackRuntime(
+		new StewardRuntime({
+			cwd: dir,
+			sessionId: "sess-review-concurrent",
+			idleCoalesceMs: 0,
+			deliverToBoss: (text) => {
+				bossPayloads.push(text);
+				return true;
+			},
+		}),
+	);
+	const rtState = rt as unknown as { readonly pending: Map<string, unknown>; readonly concurrentTasks: Set<string> };
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Bai", role: "worker", department: "" },
+		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+
+	const busyGate = deferred<{ status: "done"; text: string }>();
+	let chenBusyStarted = false;
+	const chenCalls: string[] = [];
+	rt.pool.runTask = async (member, text) => {
+		if (member === "w1") {
+			const wtDir = boundDirs.get("w1") ?? dir;
+			writeFileSync(join(wtDir, "app.ts"), "export const v = 2;\n", "utf8");
+			const fields = { summary: "Updated app.ts to v2", verification: "unit pass" };
+			const active = rt.assignedTasksOf("w1").find((t) => t.state === "active");
+			if (active) {
+				await rt.handleMemberRpc("w1", {
+					kind: "deliver",
+					requestId: `del-w1-${Date.now()}`,
+					generation: 1,
+					taskId: active.taskId,
+					fields,
+					body: renderDeliverableBody(fields),
+				});
+			}
+			return { status: "done", text: "delivered v1" };
+		}
+		chenCalls.push(text);
+		if (!chenBusyStarted) {
+			chenBusyStarted = true;
+			await busyGate.promise;
+			return { status: "done", text: "long analysis complete" };
+		}
+		return { status: "done", text: "unexpected separate review turn" };
+	};
+
+	const createTool = createCreateTaskTool(() => rt);
+	const busyTask = await rt.createTask("chen", "Long read-only analysis", "boss");
+	await waitFor(() => chenBusyStarted);
+	const subjectRes = await createTool.execute(
+		"tc-subject",
+		{ target: "w1", title: "Bump app version", goal: "Update app.ts to v2", isolate: true },
+		undefined,
+		undefined,
+		{} as never,
+	);
+	const subjectId = (subjectRes.details as { taskId: string }).taskId;
+	await waitFor(() => rt.assignedTasksOf("w1").some((t) => t.taskId === subjectId && t.state === "pending_review"));
+	await rt.settlePending(5_000);
+
+	// While chen is busy, the review task rides the shared turn as a concurrent task.
+	const revRes = await createTool.execute("tc-rev", { target: "chen", reviewOf: subjectId }, undefined, undefined, {} as never);
+	expect(revRes.isError).toBeFalsy();
+	const revTaskId = (revRes.details as { taskId: string }).taskId;
+	expect(rtState.concurrentTasks.has(revTaskId), "busy reviewer review task should join concurrentTasks").toBe(true);
+	expect(rtState.pending.has(revTaskId)).toBe(true);
+
+	const accFields = { summary: "Accepted — v2 bump verified" };
+	const delRes = await rt.handleMemberRpc("chen", {
+		kind: "deliver",
+		requestId: "del-concurrent-review",
+		generation: 1,
+		taskId: revTaskId,
+		fields: accFields,
+		body: renderDeliverableBody(accFields),
+	});
+	expect(delRes.ok).toBe(true);
+
+	// The concurrent review task must be archived (no pending_review zombie row) with its history entry.
+	expect(readTaskLedger(rt.paths).get(revTaskId), "concurrent review deliver must not leave a zombie row").toBeUndefined();
+	const hist = readTaskHistory(rt.paths, 20).find((h) => h.taskId === revTaskId);
+	expect(hist?.reviewOf).toBe(subjectId);
+	expect(hist?.outcome).toBe("done");
+	expect(readTaskLedger(rt.paths).get(subjectId)?.reviewVerdict?.status).toBe("accepted");
+	expect(bossPayloads.some((p) => p.includes(revTaskId) && p.includes(`review of ${subjectId} complete · Accepted · auto-closed`))).toBe(true);
+
+	// The busy task keeps its own turn/pending identity; the review task never spawned a separate turn.
+	expect(rtState.concurrentTasks.has(revTaskId)).toBe(false);
+	expect(rtState.pending.has(revTaskId)).toBe(false);
+	expect(rtState.pending.has(busyTask.taskId)).toBe(true);
+	expect(chenCalls.length).toBe(1);
+
+	busyGate.resolve({ status: "done", text: "long analysis complete" });
+	await rt.settlePending(5_000);
+	expect(chenBusyStarted).toBe(true);
+});

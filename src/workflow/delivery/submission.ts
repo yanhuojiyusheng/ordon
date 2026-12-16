@@ -688,7 +688,10 @@ export function deliverReportForHost(
 						...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
 					});
 				}
-				const standaloneAutoClose = (isExplorerDone || Boolean(rec.reviewOf)) && !host.pending.has(doneTaskId);
+				// Explorer / linked-review tasks auto-close on delivery. A concurrent ticket riding another task's shared turn
+				// (busy non-writing member) has no dedicated turn end to archive it later, so close it here as well.
+				const standaloneAutoClose =
+					(isExplorerDone || Boolean(rec.reviewOf)) && (!host.pending.has(doneTaskId) || host.concurrentTasks.has(doneTaskId));
 				if (standaloneAutoClose) {
 					closedAutoSnapshot = {
 						assigner: rec.assigner,
