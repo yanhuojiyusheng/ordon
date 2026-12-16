@@ -3,6 +3,11 @@ import { Type } from "typebox";
 import type { MemberFinishTaskItem } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
+const dismissedFindingSchema = Type.Object({
+	ref: Type.String({ minLength: 1, description: 'Short finding identifier or label (e.g. "#3", "P2-legacy")' }),
+	reason: Type.String({ minLength: 1, description: "Concise rationale for not turning this finding into a fix task" }),
+});
+
 const finishItemSchema = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "Task id to finish" }),
 	summary: Type.Optional(
@@ -13,6 +18,11 @@ const finishItemSchema = Type.Object({
 	merge: Type.Optional(
 		Type.Boolean({
 			description: "Optional per-item merge override (inherits top-level merge when omitted; only with outcome=\"done\")",
+		}),
+	),
+	dismissedFindings: Type.Optional(
+		Type.Array(dismissedFindingSchema, {
+			description: "Optional per-item dismissed review/analysis findings ({ ref, reason }) recorded for [FOLLOW-UP TRACKING]",
 		}),
 	),
 });
@@ -52,6 +62,11 @@ const parameters = Type.Object({
 			description: "Optional (only with outcome=\"done\"): atomically merge each subordinate task's isolated worktree into your department main branch (--no-ff) and clean it up before closing the task (if merge fails, the task stays open; no-op when a task has no isolated worktree)",
 		}),
 	),
+	dismissedFindings: Type.Optional(
+		Type.Array(dismissedFindingSchema, {
+			description: "Optional: review/analysis findings intentionally not fixed ({ ref, reason }); persisted into [FOLLOW-UP TRACKING] and also works on an already-closed review/explorer taskId",
+		}),
+	),
 });
 
 export function createMemberFinishTaskTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -83,6 +98,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 						taskId: clean,
 						...(item.summary?.trim() ? { summary: item.summary.trim() } : {}),
 						...(item.merge !== undefined ? { merge: item.merge } : {}),
+						...(item.dismissedFindings?.length ? { dismissedFindings: item.dismissedFindings } : {}),
 					});
 				}
 				const label = items.map((i) => i.taskId).join(", ");
@@ -96,6 +112,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 						...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
 						...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
 						...(params.merge ? { merge: true } : {}),
+						...(params.dismissedFindings?.length ? { dismissedFindings: params.dismissedFindings } : {}),
 					},
 					emit,
 					callHost,

@@ -16,7 +16,7 @@ import type {
 import type { VizEvent } from "../tui/view/types.js";
 import type { BgTaskActionResult } from "./bg-tasks.js";
 import type { TaskAcceptanceSpec, TaskAcceptanceState } from "./acceptance.js";
-import type { TaskBrief, TaskPatchInput } from "./brief.js";
+import type { DismissedFinding, TaskBrief, TaskPatchInput } from "./brief.js";
 import type { CapacityBgTaskView } from "./capacity.js";
 import type { TaskPlanSnapshot } from "./task-plan.js";
 import type { TaskDependency } from "./task-deps.js";
@@ -73,6 +73,7 @@ export interface FinishTaskItemOverride {
 	merge?: boolean;
 	strategy?: WorktreeMergeStrategy;
 	message?: string;
+	dismissedFindings?: DismissedFinding[];
 }
 
 export interface BatchFinishTaskItem {
@@ -162,6 +163,9 @@ export interface TalkResult {
 	rootTaskId?: string;
 	reviewOf?: string;
 	reviewOfVersion?: number;
+	followUpOf?: string;
+	findingRef?: string;
+	sourceClosed?: boolean;
 	dependsOn?: TaskDependency[];
 	/** `true` when the task was persisted in `queued` state waiting for upstream dependencies instead of launching immediately. */
 	waitingDependency?: boolean;

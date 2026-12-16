@@ -105,6 +105,21 @@ const taskItemSchema = Type.Object({
 			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
 		}),
 	),
+	followUpOf: Type.Optional(
+		Type.String({
+			description: '[optional] Convert a completed/pending_review analysis or review taskId into a follow-up fix task: auto-inherits the source report pointer, relevant files, and a bounded excerpt of confirmed findings/repro steps into context while creating an independent taskId and fresh worktree (cannot combine with reviewOf or target="boss").',
+		}),
+	),
+	findingRef: Type.Optional(
+		Type.String({
+			description: '[optional, requires followUpOf] Short finding label (e.g. "#1", "P1-auth") linking this follow-up fix task to a specific finding for [FOLLOW-UP TRACKING] trees in get_task.',
+		}),
+	),
+	closeSource: Type.Optional(
+		Type.Boolean({
+			description: "[optional, requires followUpOf] When true, automatically closes the source task as done right after dispatch if it is still open in pending_review without an unmerged worktree (ideal for one-shot readOnly review -> fix conversion).",
+		}),
+	),
 	dependsOn: Type.Optional(
 		Type.Array(dependencyItemSchema, {
 			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
@@ -174,6 +189,21 @@ const parameters = Type.Object({
 			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
 		}),
 	),
+	followUpOf: Type.Optional(
+		Type.String({
+			description: '[optional] Convert a completed/pending_review analysis or review taskId into a follow-up fix task: auto-inherits the source report pointer, relevant files, and a bounded excerpt of confirmed findings/repro steps into context while creating an independent taskId and fresh worktree (cannot combine with reviewOf or target="boss").',
+		}),
+	),
+	findingRef: Type.Optional(
+		Type.String({
+			description: '[optional, requires followUpOf] Short finding label (e.g. "#1", "P1-auth") linking this follow-up fix task to a specific finding for [FOLLOW-UP TRACKING] trees in get_task.',
+		}),
+	),
+	closeSource: Type.Optional(
+		Type.Boolean({
+			description: "[optional, requires followUpOf] When true, automatically closes the source task as done right after dispatch if it is still open in pending_review without an unmerged worktree (ideal for one-shot readOnly review -> fix conversion).",
+		}),
+	),
 	dependsOn: Type.Optional(
 		Type.Array(dependencyItemSchema, {
 			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
@@ -229,6 +259,9 @@ interface BossTaskItemInput {
 	goal?: string;
 	parentTaskId?: string;
 	reviewOf?: string;
+	followUpOf?: string;
+	findingRef?: string;
+	closeSource?: boolean;
 	dependsOn?: TaskDependency[];
 	acceptance?: TaskAcceptanceSpec;
 	files?: string[];
@@ -252,6 +285,9 @@ interface BossBatchItemOutcome {
 	reportPath?: string;
 	waitingDependency?: boolean;
 	unmetDependencies?: TaskDependency[];
+	followUpOf?: string;
+	findingRef?: string;
+	sourceClosed?: boolean;
 	warnings?: string[];
 	parallelNotes?: string[];
 	message: string;
@@ -338,6 +374,9 @@ async function dispatchOneBossTask(
 			title: item.title,
 			parentTaskId: item.parentTaskId,
 			...(rawReviewOf ? { reviewOf: rawReviewOf } : {}),
+			...(item.followUpOf?.trim() ? { followUpOf: item.followUpOf.trim() } : {}),
+			...(item.findingRef?.trim() ? { findingRef: item.findingRef.trim() } : {}),
+			...(item.closeSource ? { closeSource: true } : {}),
 			...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
 			...(item.acceptance ? { acceptance: item.acceptance } : {}),
 			files: item.files,
@@ -355,14 +394,17 @@ async function dispatchOneBossTask(
 		const parallelBlock = result.parallelNotes?.length
 			? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
 			: "";
+		const followUpTag = result.followUpOf
+			? ` (followUpOf=${result.followUpOf}${result.findingRef ? ` ${result.findingRef}` : ""}${result.sourceClosed ? ", source closed" : ""})`
+			: "";
 		const textMsg =
 			result.target === "boss"
 				? `Created root task taskId=${result.taskId}.`
 				: result.waitingDependency
-					? `Queued task for ${codename}, taskId=${result.taskId} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}`
+					? `Queued task for ${codename}, taskId=${result.taskId}${followUpTag} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}`
 					: result.reviewOf
 						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}`
-						: `Created task for ${codename}, taskId=${result.taskId} (report: ${result.reportPath}).${warnBlock}${parallelBlock}`;
+						: `Created task for ${codename}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}`;
 		return {
 			outcome: {
 				index,
@@ -373,6 +415,9 @@ async function dispatchOneBossTask(
 				reportPath: result.reportPath,
 				...(result.waitingDependency ? { waitingDependency: true } : {}),
 				...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
+				...(result.followUpOf ? { followUpOf: result.followUpOf } : {}),
+				...(result.findingRef ? { findingRef: result.findingRef } : {}),
+				...(result.sourceClosed ? { sourceClosed: true } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
 				...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
 				ok: true,
@@ -414,6 +459,9 @@ export function createCreateTaskTool(
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
 				params.reviewOf !== undefined ||
+				params.followUpOf !== undefined ||
+				params.findingRef !== undefined ||
+				params.closeSource !== undefined ||
 				params.dependsOn !== undefined ||
 				params.acceptance !== undefined ||
 				params.files !== undefined ||
@@ -505,12 +553,15 @@ export function createCreateTaskTool(
 					...results.map((r) => {
 						if (r.ok) {
 							const keyPart = r.key ? ` [${r.key}]` : "";
+							const followPart = r.followUpOf
+								? ` (followUpOf=${r.followUpOf}${r.findingRef ? ` ${r.findingRef}` : ""}${r.sourceClosed ? ", source closed" : ""})`
+								: "";
 							const waitPart = r.waitingDependency
 								? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
 								: "";
 							const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
 							const parallelPart = r.parallelNotes?.length ? ` [Same-file parallel (disjoint symbols): ${r.parallelNotes.join("; ")}]` : "";
-							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}${parallelPart}`;
+							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${followPart}${waitPart}${warnPart}${parallelPart}`;
 						}
 						return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.message}`;
 					}),
@@ -545,6 +596,9 @@ export function createCreateTaskTool(
 					goal: params.goal,
 					parentTaskId: params.parentTaskId,
 					reviewOf: params.reviewOf,
+					followUpOf: params.followUpOf,
+					findingRef: params.findingRef,
+					closeSource: params.closeSource,
 					dependsOn: params.dependsOn,
 					acceptance: params.acceptance,
 					files: params.files,

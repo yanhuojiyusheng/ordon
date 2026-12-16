@@ -3,7 +3,13 @@ import { dirname, resolve } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { legacyLogFile, type StewardPaths } from "../project/paths.js";
-import { normalizeTaskTitle } from "./brief.js";
+import {
+	mergeDismissedFindings,
+	normalizeDismissedFindingsLenient,
+	normalizeFindingRef,
+	normalizeTaskTitle,
+	type DismissedFinding,
+} from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { normalizeTaskDependenciesLenient, type TaskDependency } from "./task-deps.js";
 import { readTaskLedger } from "./task-store.js";
@@ -38,6 +44,9 @@ export interface TaskHistoryRecord {
 	parentTaskId?: string;
 	rootTaskId?: string;
 	reviewOf?: string;
+	followUpOf?: string;
+	findingRef?: string;
+	dismissedFindings?: DismissedFinding[];
 	dependsOn?: TaskDependency[];
 	mergedAt?: number;
 	droppedUnmergedAt?: number;
@@ -76,6 +85,9 @@ export interface InFlightTaskRecord {
 	parentTaskId?: string;
 	rootTaskId?: string;
 	reviewOf?: string;
+	followUpOf?: string;
+	findingRef?: string;
+	dismissedFindings?: DismissedFinding[];
 	dependsOn?: TaskDependency[];
 	mergedAt?: number;
 	droppedUnmergedAt?: number;
@@ -213,6 +225,11 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			...(typeof raw.parentTaskId === "string" && raw.parentTaskId.trim() ? { parentTaskId: raw.parentTaskId.trim() } : {}),
 			...(typeof raw.rootTaskId === "string" && raw.rootTaskId.trim() ? { rootTaskId: raw.rootTaskId.trim() } : {}),
 			...(typeof raw.reviewOf === "string" && raw.reviewOf.trim() ? { reviewOf: raw.reviewOf.trim() } : {}),
+			...(typeof raw.followUpOf === "string" && raw.followUpOf.trim() ? { followUpOf: raw.followUpOf.trim() } : {}),
+			...(normalizeFindingRef(raw.findingRef) ? { findingRef: normalizeFindingRef(raw.findingRef) } : {}),
+			...(normalizeDismissedFindingsLenient(raw.dismissedFindings)
+				? { dismissedFindings: normalizeDismissedFindingsLenient(raw.dismissedFindings) }
+				: {}),
 			...(normalizeTaskDependenciesLenient(raw.dependsOn) ? { dependsOn: normalizeTaskDependenciesLenient(raw.dependsOn) } : {}),
 			...(typeof raw.mergedAt === "number" && Number.isFinite(raw.mergedAt) && raw.mergedAt > 0
 				? { mergedAt: Math.floor(raw.mergedAt) }
@@ -333,6 +350,15 @@ export function appendTaskHistory(
 	const parentTaskId = record.parentTaskId?.trim() || undefined;
 	const rootTaskId = record.rootTaskId?.trim() || undefined;
 	const reviewOf = record.reviewOf?.trim() || undefined;
+	const followUpOf = record.followUpOf?.trim() || undefined;
+	const findingRef = normalizeFindingRef(record.findingRef ? redactCommandSecrets(record.findingRef) : undefined);
+	const dismissedFindings = normalizeDismissedFindingsLenient(
+		record.dismissedFindings?.map((f) => ({
+			ref: redactCommandSecrets(f.ref),
+			reason: redactCommandSecrets(f.reason),
+			...(f.at !== undefined ? { at: f.at } : {}),
+		})),
+	);
 	const rawNormPlan = normalizeStoredPlan(record.plan);
 	const normPlan: TaskPlanSnapshot | undefined = rawNormPlan
 		? {
@@ -368,6 +394,9 @@ export function appendTaskHistory(
 		...(parentTaskId ? { parentTaskId } : {}),
 		...(rootTaskId ? { rootTaskId } : {}),
 		...(reviewOf ? { reviewOf } : {}),
+		...(followUpOf ? { followUpOf } : {}),
+		...(findingRef ? { findingRef } : {}),
+		...(dismissedFindings ? { dismissedFindings } : {}),
 		...(normalizeTaskDependenciesLenient(record.dependsOn) ? { dependsOn: normalizeTaskDependenciesLenient(record.dependsOn) } : {}),
 		...(typeof record.mergedAt === "number" && Number.isFinite(record.mergedAt) && record.mergedAt > 0
 			? { mergedAt: Math.floor(record.mergedAt) }
@@ -457,7 +486,7 @@ export function appendTaskHistory(
 export function patchTaskHistoryWorktreeStatus(
 	paths: StewardPaths,
 	taskId: string,
-	patch: { mergedAt?: number; droppedUnmergedAt?: number },
+	patch: { mergedAt?: number; droppedUnmergedAt?: number; dismissedFindings?: readonly DismissedFinding[] },
 	options: AppendTaskHistoryOptions = {},
 ): boolean {
 	const cleanId = taskId.trim();
@@ -483,15 +512,32 @@ export function patchTaskHistoryWorktreeStatus(
 					const parsed = parseHistoryLine(line);
 					if (!parsed || parsed.taskId !== cleanId) return line;
 					const nextRec: TaskHistoryRecord = { ...parsed };
+					let rowChanged = false;
 					if (patch.mergedAt !== undefined) {
 						nextRec.mergedAt = Math.floor(patch.mergedAt);
 						delete nextRec.droppedUnmergedAt;
-						changed = true;
+						rowChanged = true;
 					} else if (patch.droppedUnmergedAt !== undefined && nextRec.mergedAt === undefined) {
 						nextRec.droppedUnmergedAt = Math.floor(patch.droppedUnmergedAt);
-						changed = true;
+						rowChanged = true;
 					}
-					return changed ? JSON.stringify(nextRec) : line;
+					if (patch.dismissedFindings && patch.dismissedFindings.length > 0) {
+						const cleanIncoming = patch.dismissedFindings.map((f) => ({
+							ref: redactCommandSecrets(f.ref),
+							reason: redactCommandSecrets(f.reason),
+							...(f.at !== undefined ? { at: f.at } : {}),
+						}));
+						const merged = mergeDismissedFindings(nextRec.dismissedFindings, cleanIncoming);
+						if (merged) {
+							nextRec.dismissedFindings = merged;
+							rowChanged = true;
+						}
+					}
+					if (rowChanged) {
+						changed = true;
+						return JSON.stringify(nextRec);
+					}
+					return line;
 				});
 				if (!changed) return;
 				replaceTaskHistoryAtomic(paths.taskHistory, `${nextLines.join("\n")}\n`);
@@ -502,7 +548,7 @@ export function patchTaskHistoryWorktreeStatus(
 			if (!(error instanceof ProjectBusyError)) {
 				warnUnpersisted(
 					options,
-					`worktree status update of task ${cleanId} failed to write to ${paths.taskHistory} (non-lock cause: ${describeError(error)})`,
+					`history patch of task ${cleanId} failed to write to ${paths.taskHistory} (non-lock cause: ${describeError(error)})`,
 				);
 				throw error;
 			}
@@ -514,9 +560,20 @@ export function patchTaskHistoryWorktreeStatus(
 
 	warnUnpersisted(
 		options,
-		`worktree status update of task ${cleanId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
+		`history patch of task ${cleanId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
 	);
 	return false;
+}
+
+/** Record dismissed findings onto an already-archived task in `task-history.jsonl` (merges by finding ref, M13-redacted). */
+export function recordHistoryDismissedFindings(
+	paths: StewardPaths,
+	taskId: string,
+	dismissedFindings: readonly DismissedFinding[],
+	options: AppendTaskHistoryOptions = {},
+): boolean {
+	if (!dismissedFindings.length) return false;
+	return patchTaskHistoryWorktreeStatus(paths, taskId, { dismissedFindings }, options);
 }
 
 /* Checks whether a non-empty JSONL file ends with `

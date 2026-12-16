@@ -7,6 +7,11 @@ import type { FinishTaskItemOverride } from "../../workflow/runtime-types.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 
+const dismissedFindingSchema = Type.Object({
+	ref: Type.String({ minLength: 1, description: 'Short finding identifier or label (e.g. "#3", "P2-legacy")' }),
+	reason: Type.String({ minLength: 1, description: "Concise rationale for not turning this finding into a fix task" }),
+});
+
 const finishItemSchema = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "Real task id to close" }),
 	summary: Type.Optional(
@@ -27,6 +32,11 @@ const finishItemSchema = Type.Object({
 	message: Type.Optional(
 		Type.String({
 			description: "[optional] Per-item custom commit message for the root main branch merge (only with merge=true)",
+		}),
+	),
+	dismissedFindings: Type.Optional(
+		Type.Array(dismissedFindingSchema, {
+			description: "[optional] Per-item dismissed review/analysis findings (with rationale) recorded onto the task's [FOLLOW-UP TRACKING] ledger",
 		}),
 	),
 });
@@ -74,6 +84,11 @@ const parameters = Type.Object({
 	message: Type.Optional(
 		Type.String({
 			description: "[optional] Only with merge=true: custom commit message for the root main branch merge (defaults to the task title; for per-item messages in a batch, use items[].message)",
+		}),
+	),
+	dismissedFindings: Type.Optional(
+		Type.Array(dismissedFindingSchema, {
+			description: "[optional] Review/analysis findings intentionally not fixed (each { ref, reason }); persisted into [FOLLOW-UP TRACKING] and also works on an already-closed review/explorer taskId in task-history.jsonl",
 		}),
 	),
 });
@@ -154,6 +169,7 @@ export function createFinishTaskTool(
 							...(item.merge !== undefined ? { merge: item.merge } : {}),
 							...(item.strategy ? { strategy: item.strategy } : {}),
 							...(item.message?.trim() ? { message: item.message.trim() } : {}),
+							...(item.dismissedFindings?.length ? { dismissedFindings: item.dismissedFindings } : {}),
 						});
 					}
 				} else {
@@ -180,6 +196,7 @@ export function createFinishTaskTool(
 					const singleStrategy = override?.strategy ?? mergeOpts.strategy;
 					const singleMessage = override?.message ?? mergeOpts.message;
 					const singleSummary = override?.summary !== undefined ? override.summary : params.summary;
+					const singleDismissed = override?.dismissedFindings ?? params.dismissedFindings;
 					const result = await runtime.finishTask("boss", onlyId, {
 						outcome,
 						summary: singleSummary,
@@ -187,6 +204,7 @@ export function createFinishTaskTool(
 						...(singleMerge ? { merge: true } : {}),
 						...(singleStrategy ? { strategy: singleStrategy } : {}),
 						...(singleMessage ? { message: singleMessage } : {}),
+						...(singleDismissed?.length ? { dismissedFindings: singleDismissed } : {}),
 					});
 					if (!result.ok) {
 						return {

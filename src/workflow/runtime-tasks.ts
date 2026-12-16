@@ -22,7 +22,10 @@ import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
 	hasWriteScopeEntries,
+	mergeDismissedFindings,
 	mergeTaskBrief,
+	normalizeDismissedFindingsStrict,
+	normalizeFindingRef,
 	normalizeTaskTitle,
 	normalizeWriteScopeList,
 	normalizeWriteScopeStrict,
@@ -30,6 +33,7 @@ import {
 	toStoredBrief,
 	writeScopeEntryPath,
 	type ActiveWriteScope,
+	type DismissedFinding,
 	type TaskBrief,
 	type TaskPatchInput,
 	type WriteScopeEntry,
@@ -53,7 +57,13 @@ import {
 	type ProfileSubject,
 } from "./member-profile.js";
 import { appendTaskMetric, formatDuration, readTaskMetrics, usageDelta } from "./metrics.js";
-import { appendTaskHistory, patchTaskHistoryWorktreeStatus, readTaskHistoryAll } from "./task-history.js";
+import {
+	appendTaskHistory,
+	patchTaskHistoryWorktreeStatus,
+	readTaskHistoryAll,
+	recordHistoryDismissedFindings,
+	type TaskHistoryRecord,
+} from "./task-history.js";
 import {
 	detectDependencyCycle,
 	evaluateTaskDependencies,
@@ -2464,6 +2474,9 @@ export class TaskController {
 				const reviewOfLine = rec.reviewOf
 					? `\nReview of: ${rec.reviewOf}${rec.reviewOfVersion ? ` (v${rec.reviewOfVersion})` : ""}`
 					: "";
+				const followUpOfLine = rec.followUpOf
+					? `\nFollow-up of: ${rec.followUpOf}${rec.findingRef ? ` (${rec.findingRef})` : ""}`
+					: "";
 				const depsLine = rec.dependsOn?.length
 					? `\nDepends on: ${formatDependencySummary(rec.dependsOn)}${rec.waitingDependency ? (rec.dependencyBlock ? ` (BLOCKED: ${rec.dependencyBlock.reason})` : " (waiting)") : " (satisfied)"}`
 					: "";
@@ -2544,13 +2557,34 @@ export class TaskController {
 							})
 						: "";
 				const verificationBlock = verBlockText ? `\n\n${verBlockText}` : "";
+				const trackingBlock = this.formatFollowUpTrackingBlock(rec.taskId, rec.dismissedFindings);
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${trackingBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
 				return `[TASK ${cleanId}]\nStatus: active\nOwner: ${this.host.codenameOf(pending.target)}\nAssigner: ${pending.sender}\n\n${pending.text}`;
+			}
+			let histMatch: TaskHistoryRecord | undefined;
+			try {
+				const allHistory = readTaskHistoryAll(this.host.paths);
+				histMatch = allHistory.find((h) => h.taskId === cleanId);
+			} catch {
+				histMatch = undefined;
+			}
+			if (histMatch) {
+				const hTitle = histMatch.title ? `\nTitle: ${histMatch.title}` : "";
+				const hParent = histMatch.parentTaskId ? `\nParent task: ${histMatch.parentTaskId}` : "";
+				const hReviewOf = histMatch.reviewOf ? `\nReview of: ${histMatch.reviewOf}` : "";
+				const hFollowUp = histMatch.followUpOf
+					? `\nFollow-up of: ${histMatch.followUpOf}${histMatch.findingRef ? ` (${histMatch.findingRef})` : ""}`
+					: "";
+				const hReport = histMatch.deliverablePath ?? histMatch.reportPath;
+				const hReportLine = hReport ? `\nReport: ${relative(this.host.paths.projectRoot, hReport) || hReport}` : "";
+				const hSummary = histMatch.summary ? `\n\n[SUMMARY]\n${histMatch.summary}` : "";
+				const hTracking = this.formatFollowUpTrackingBlock(histMatch.taskId, histMatch.dismissedFindings);
+				return `[TASK ${histMatch.taskId}]${hTitle}\nStatus: closed (${histMatch.outcome}${histMatch.mergedAt ? ", merged" : ""})\nOwner: ${histMatch.targetLabel}\nAssigner: ${histMatch.assignerLabel}${hParent}${hReviewOf}${hFollowUp}${hReportLine}${hSummary}${hTracking}`;
 			}
 			return `${TASK_NOT_FOUND_PREFIX}${cleanId}`;
 		}
@@ -2710,6 +2744,47 @@ export class TaskController {
 		this.host.deliverBarrierRelease(entry, taskId);
 	}
 
+	private formatFollowUpTrackingBlock(
+		sourceTaskId: string,
+		dismissedFindings?: readonly DismissedFinding[],
+	): string {
+		const lines: string[] = [];
+		const openIds = new Set<string>();
+		for (const rec of this.host.assignedTasks.values()) {
+			if (rec.followUpOf !== sourceTaskId) continue;
+			openIds.add(rec.taskId);
+			const refLabel = rec.findingRef ? `${rec.findingRef} ` : "";
+			const owner = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
+			let badge = rec.waitingDependency ? (rec.dependencyBlock ? "blocked (dependency)" : "waiting_dependency") : rec.state;
+			if (rec.state === "pending_review") {
+				if (rec.reviewVerdict?.status === "accepted") badge = "pending_review · Review passed";
+				else if (rec.reviewVerdict?.status === "changes_required") badge = "pending_review · Changes Required";
+				else if (rec.reviewVerdict?.status === "gaps_found") badge = "pending_review · Gaps Found";
+				else if (rec.acceptanceState?.stage === "ready") badge = "pending_review · verified ✓";
+				else if (rec.acceptanceState?.stage === "blocked") badge = "pending_review · BLOCKED";
+			}
+			const titlePart = rec.title ? ` (${rec.title})` : "";
+			lines.push(`- ${refLabel}-> ${rec.taskId} (${owner})${titlePart} · ${badge}`);
+		}
+		try {
+			for (const h of readTaskHistoryAll(this.host.paths)) {
+				if (h.followUpOf !== sourceTaskId || openIds.has(h.taskId)) continue;
+				const refLabel = h.findingRef ? `${h.findingRef} ` : "";
+				const titlePart = h.title ? ` (${h.title})` : "";
+				const statusParts: string[] = [h.outcome];
+				if (h.outcome === "done") statusParts.push("verified ✓");
+				if (h.mergedAt) statusParts.push("merged");
+				lines.push(`- ${refLabel}-> ${h.taskId} (${h.targetLabel})${titlePart} · ${statusParts.join(" · ")}`);
+			}
+		} catch {
+			// Best-effort history scan.
+		}
+		for (const d of dismissedFindings ?? []) {
+			lines.push(`- ${d.ref} -> dismissed — ${d.reason}`);
+		}
+		return lines.length > 0 ? `\n\n[FOLLOW-UP TRACKING]\n${lines.join("\n")}` : "";
+	}
+
 	async finishTask(
 		actor: string,
 		taskId: string,
@@ -2723,6 +2798,7 @@ export class TaskController {
 			merge?: boolean;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
+			dismissedFindings?: DismissedFinding[];
 		} = {},
 	): Promise<FinishTaskResult> {
 		this.host.reload();
@@ -2806,6 +2882,7 @@ export class TaskController {
 			const itemStrategy = override?.strategy !== undefined ? override.strategy : options.strategy;
 			const itemMessage = override?.message !== undefined ? override.message : options.message;
 			const itemSummary = override?.summary !== undefined ? override.summary : options.summary;
+			const itemDismissed = override?.dismissedFindings;
 			const itemOptions = {
 				outcome,
 				...(itemSummary !== undefined ? { summary: itemSummary } : {}),
@@ -2814,6 +2891,7 @@ export class TaskController {
 				...(itemMerge ? { merge: true } : {}),
 				...(itemStrategy !== undefined ? { strategy: itemStrategy } : {}),
 				...(itemMessage !== undefined ? { message: itemMessage } : {}),
+				...(itemDismissed?.length ? { dismissedFindings: itemDismissed } : {}),
 			};
 			const wtBefore = itemMerge === true ? this.host.worktreeOf(id) : undefined;
 			const targetDir = wtBefore ? (wtBefore.parentPath?.trim() || this.host.cwd) : undefined;
@@ -2950,11 +3028,52 @@ export class TaskController {
 			merge?: boolean;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
+			dismissedFindings?: DismissedFinding[];
 		} = {},
 	): Promise<FinishTaskResult> {
+		let normalizedDismissed: DismissedFinding[] | undefined;
+		try {
+			normalizedDismissed = normalizeDismissedFindingsStrict(options.dismissedFindings, redactCommandSecrets);
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
 		let record = this.host.assignedTasks.get(cleanId);
 		let pendingJob = this.host.pending.get(cleanId);
 		if (!record && !pendingJob) {
+			if (normalizedDismissed?.length) {
+				let histRow: TaskHistoryRecord | undefined;
+				try {
+					histRow = readTaskHistoryAll(this.host.paths).find((h) => h.taskId === cleanId);
+				} catch {
+					histRow = undefined;
+				}
+				if (histRow) {
+					const histVerdict = authorize(this.host.team, {
+						from: actor,
+						action: "finish_task",
+						assigner: histRow.assigner,
+						assignerDepartment: histRow.department,
+					});
+					if (!histVerdict.ok) return { ok: false, message: histVerdict.reason ?? "finish_task refused" };
+					const actorGenVerdict = verifyActorGeneration(this.host.team, actor, options.actorGeneration);
+					if (!actorGenVerdict.ok) return { ok: false, message: actorGenVerdict.reason ?? "finish_task refused" };
+					if (this.host.closing) {
+						return { ok: false, message: `Steward is shutting down; dismissed findings for ${cleanId} were not persisted.` };
+					}
+					const patched = recordHistoryDismissedFindings(this.host.paths, cleanId, normalizedDismissed);
+					if (!patched) {
+						return { ok: false, message: `Could not persist dismissed findings onto closed task ${cleanId}.` };
+					}
+					return {
+						ok: true,
+						taskId: cleanId,
+						target: histRow.target,
+						codename: histRow.targetLabel,
+						outcome: histRow.outcome === "cancelled" ? "cancelled" : "done",
+						message: `Recorded ${normalizedDismissed.length} dismissed finding(s) on closed task ${cleanId} (${normalizedDismissed.map((d) => d.ref).join(", ")}).`,
+					};
+				}
+			}
 			return { ok: false, message: `No in-flight or pending-review task ${cleanId} (it may be settled already or the id is wrong)` };
 		}
 		const target = record?.target ?? pendingJob!.target;
@@ -3804,6 +3923,12 @@ export class TaskController {
 					...(finalRec.parentTaskId ? { parentTaskId: finalRec.parentTaskId } : {}),
 					...(finalRec.rootTaskId ? { rootTaskId: finalRec.rootTaskId } : {}),
 					...(finalRec.reviewOf ? { reviewOf: finalRec.reviewOf } : {}),
+					...(finalRec.followUpOf ? { followUpOf: finalRec.followUpOf } : {}),
+					...(finalRec.findingRef ? { findingRef: finalRec.findingRef } : {}),
+					...(() => {
+						const mergedDismissed = mergeDismissedFindings(finalRec.dismissedFindings, normalizedDismissed);
+						return mergedDismissed?.length ? { dismissedFindings: mergedDismissed } : {};
+					})(),
 					...(finalRec.dependsOn?.length ? { dependsOn: finalRec.dependsOn } : {}),
 					...(finalRec.mergedAt !== undefined
 						? { mergedAt: finalRec.mergedAt }
@@ -4714,6 +4839,8 @@ export class TaskController {
 			parentTaskId?: string;
 			reviewOf?: string;
 			reviewOfVersion?: number;
+			followUpOf?: string;
+			findingRef?: string;
 			dependsOn?: TaskDependency[];
 			acceptance?: TaskAcceptanceSpec;
 			isolate?: boolean;
@@ -5017,6 +5144,8 @@ export class TaskController {
 					rootTaskId: resolvedLineage.rootTaskId,
 					...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
 					...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
+					...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
+					...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),
 					...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
 					...(waitingDependency ? { waitingDependency: true } : {}),
 					...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
@@ -5085,6 +5214,8 @@ export class TaskController {
 			rootTaskId: resolvedLineage.rootTaskId,
 			...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
 			...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
+			...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
+			...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),
 			...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
 			...(waitingDependency ? { waitingDependency: true } : {}),
 			...(unmetDependencies?.length ? { unmetDependencies } : {}),
@@ -6408,6 +6539,8 @@ export class TaskController {
 								...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
 								...(closed.rootTaskId ? { rootTaskId: closed.rootTaskId } : {}),
 								...(closed.reviewOf ? { reviewOf: closed.reviewOf } : {}),
+								...(closed.followUpOf ? { followUpOf: closed.followUpOf } : {}),
+								...(closed.findingRef ? { findingRef: closed.findingRef } : {}),
 								text: closed.text,
 								outcome: "done",
 								createdAt: closed.createdAt,
@@ -6790,6 +6923,8 @@ export class TaskController {
 							...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
 							...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
 							...(res.record.reviewOf ? { reviewOf: res.record.reviewOf } : {}),
+							...(res.record.followUpOf ? { followUpOf: res.record.followUpOf } : {}),
+							...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
 							text: res.record.text,
 							outcome: "done",
 							createdAt: res.record.createdAt,

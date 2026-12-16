@@ -15,6 +15,7 @@ import {
 	findOutOfScopePaths,
 	formatWriteScopeEntry,
 	hasWriteScopeEntries,
+	type DismissedFinding,
 	type WriteScopeEntry,
 } from "./brief.js";
 import { formatDependencySummary, planBatchDependencyOrder, type TaskDependency } from "./task-deps.js";
@@ -2381,6 +2382,8 @@ export class DeliveryController {
 				parentTaskId?: string;
 				rootTaskId?: string;
 				reviewOf?: string;
+				followUpOf?: string;
+				findingRef?: string;
 				reviewVerdict?: ReviewVerdictStatus;
 				firstCheckPassed?: boolean;
 				text: string;
@@ -2712,6 +2715,8 @@ export class DeliveryController {
 						parentTaskId: rec.parentTaskId,
 						rootTaskId: rec.rootTaskId,
 						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
+						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
 						...(linkedReviewVerdict
 							? { reviewVerdict: linkedReviewVerdict }
 							: sender.role === "reviewer"
@@ -2749,6 +2754,8 @@ export class DeliveryController {
 						...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
 						reworkCount: rec.reworkCount ?? 0,
 						...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
+						...(rec.followUpOf ? { followUpOf: rec.followUpOf } : {}),
+						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
 						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
 						...(rec.acceptance ? { acceptance: rec.acceptance } : {}),
 					},
@@ -2806,6 +2813,8 @@ export class DeliveryController {
 							...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
 							...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),
 							...(closedAutoSnapshot.reviewOf ? { reviewOf: closedAutoSnapshot.reviewOf } : {}),
+							...(closedAutoSnapshot.followUpOf ? { followUpOf: closedAutoSnapshot.followUpOf } : {}),
+							...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
 							text: closedAutoSnapshot.text,
 							outcome: "done",
 							createdAt: closedAutoSnapshot.createdAt,
@@ -3636,13 +3645,13 @@ export class DeliveryController {
 			return { ok: false, text: "finish_task cannot combine items with taskId or taskIds; pick one." };
 		}
 		let ids: string[];
-		let itemOverrides: Map<string, { summary?: string; merge?: boolean }> | undefined;
+		let itemOverrides: Map<string, { summary?: string; merge?: boolean; dismissedFindings?: DismissedFinding[] }> | undefined;
 		if (event.items !== undefined) {
 			if (event.items.length === 0) {
 				return { ok: false, text: "finish_task items must be a non-empty array." };
 			}
 			ids = [];
-			itemOverrides = new Map<string, { summary?: string; merge?: boolean }>();
+			itemOverrides = new Map<string, { summary?: string; merge?: boolean; dismissedFindings?: DismissedFinding[] }>();
 			for (const item of event.items) {
 				const clean = String(item.taskId ?? "").trim();
 				if (!clean) return { ok: false, text: "Every finish_task item requires a non-empty taskId." };
@@ -3653,6 +3662,7 @@ export class DeliveryController {
 				itemOverrides.set(clean, {
 					...(item.summary !== undefined ? { summary: item.summary } : {}),
 					...(item.merge !== undefined ? { merge: item.merge } : {}),
+					...(item.dismissedFindings?.length ? { dismissedFindings: item.dismissedFindings } : {}),
 				});
 			}
 		} else {
@@ -3673,12 +3683,14 @@ export class DeliveryController {
 			const override = itemOverrides?.get(onlyId);
 			const singleMerge = override?.merge !== undefined ? override.merge : event.merge;
 			const singleSummary = override?.summary !== undefined ? override.summary : event.summary;
+			const singleDismissed = override?.dismissedFindings ?? event.dismissedFindings;
 			const result = await this.host.finishTask(actor.name, onlyId, {
 				outcome: event.outcome,
 				summary: singleSummary,
 				actorGeneration: actor.generation,
 				...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
 				...(singleMerge ? { merge: true } : {}),
+				...(singleDismissed?.length ? { dismissedFindings: singleDismissed } : {}),
 			});
 			return {
 				ok: result.ok,
@@ -4725,6 +4737,9 @@ export class DeliveryController {
 				reportPath?: string;
 				waitingDependency?: boolean;
 				unmetDependencies?: TaskDependency[];
+				followUpOf?: string;
+				findingRef?: string;
+				sourceClosed?: boolean;
 				warnings?: string[];
 				parallelNotes?: string[];
 				text: string;
@@ -4785,6 +4800,9 @@ export class DeliveryController {
 						...(Array.isArray(single.details?.unmetDependencies)
 							? { unmetDependencies: single.details.unmetDependencies as TaskDependency[] }
 							: {}),
+						...(typeof single.details?.followUpOf === "string" ? { followUpOf: single.details.followUpOf } : {}),
+						...(typeof single.details?.findingRef === "string" ? { findingRef: single.details.findingRef } : {}),
+						...(single.details?.sourceClosed === true ? { sourceClosed: true } : {}),
 						...(Array.isArray(single.details?.warnings) ? { warnings: single.details.warnings as string[] } : {}),
 						...(Array.isArray(single.details?.parallelNotes) ? { parallelNotes: single.details.parallelNotes as string[] } : {}),
 						text: single.text,
@@ -4815,12 +4833,15 @@ export class DeliveryController {
 				...results.map((r) => {
 					if (r.ok) {
 						const keyPart = r.key ? ` [${r.key}]` : "";
+						const followPart = r.followUpOf
+							? ` (followUpOf=${r.followUpOf}${r.findingRef ? ` ${r.findingRef}` : ""}${r.sourceClosed ? ", source closed" : ""})`
+							: "";
 						const waitPart = r.waitingDependency
 							? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
 							: "";
 						const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
 						const parallelPart = r.parallelNotes?.length ? ` [Same-file parallel (disjoint symbols): ${r.parallelNotes.join("; ")}]` : "";
-						return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${waitPart}${warnPart}${parallelPart}`;
+						return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${followPart}${waitPart}${warnPart}${parallelPart}`;
 					}
 					return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.text}`;
 				}),
@@ -4852,6 +4873,9 @@ export class DeliveryController {
 			title?: string;
 			parentTaskId?: string;
 			reviewOf?: string;
+			followUpOf?: string;
+			findingRef?: string;
+			closeSource?: boolean;
 			dependsOn?: TaskDependency[];
 			acceptance?: TaskAcceptanceSpec;
 			goal?: string;
@@ -4876,13 +4900,19 @@ export class DeliveryController {
 			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
 		}
 		const reviewOf = item.reviewOf?.trim() || undefined;
+		const followUpOf = item.followUpOf?.trim() || undefined;
+		const findingRef = item.findingRef?.trim() || undefined;
+		const closeSource = item.closeSource === true;
 		const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
 		const acceptance = item.acceptance;
-		const brief = item.title || item.parentTaskId || reviewOf || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
+		const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly
 			? {
 				...(item.title !== undefined ? { title: item.title } : {}),
 				...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 				...(reviewOf ? { reviewOf } : {}),
+				...(followUpOf ? { followUpOf } : {}),
+				...(findingRef ? { findingRef } : {}),
+				...(closeSource ? { closeSource: true } : {}),
 				...(dependsOn ? { dependsOn } : {}),
 				...(acceptance ? { acceptance } : {}),
 				files: item.files,
@@ -4904,11 +4934,14 @@ export class DeliveryController {
 		const loopHint = reverseTask
 			? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 			: "";
+		const followUpTag = result.followUpOf
+			? `; followUpOf=${result.followUpOf}${result.findingRef ? ` (${result.findingRef})` : ""}${result.sourceClosed ? ", source closed" : ""}`
+			: "";
 		const createdText = result.waitingDependency
-			? `Queued task for ${target.codename} (task ${result.taskId}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${loopHint}`
+			? `Queued task for ${target.codename} (task ${result.taskId}${followUpTag}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${loopHint}`
 			: result.reviewOf
 				? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${loopHint}`
-				: `Created task for ${target.codename} (task ${result.taskId}).${warn}${parallel}${loopHint}`;
+				: `Created task for ${target.codename} (task ${result.taskId}${followUpTag}).${warn}${parallel}${loopHint}`;
 		return {
 			ok: true,
 			text: createdText,
@@ -4919,6 +4952,9 @@ export class DeliveryController {
 				reportPath: result.reportPath,
 				...(result.reviewOf ? { reviewOf: result.reviewOf } : {}),
 				...(result.reviewOfVersion !== undefined ? { reviewOfVersion: result.reviewOfVersion } : {}),
+				...(result.followUpOf ? { followUpOf: result.followUpOf } : {}),
+				...(result.findingRef ? { findingRef: result.findingRef } : {}),
+				...(result.sourceClosed ? { sourceClosed: true } : {}),
 				...(result.waitingDependency ? { waitingDependency: true } : {}),
 				...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),

@@ -28,6 +28,157 @@ export interface WriteScopeSpec {
 
 export type WriteScopeEntry = string | WriteScopeSpec;
 
+/** One finding from a review/analysis task intentionally dismissed rather than converted into a fix task. */
+export interface DismissedFinding {
+	/** Short finding identifier or label (e.g. `"#3"`, `"P2-legacy"`). */
+	ref: string;
+	/** Concise rationale for not acting on this finding. */
+	reason: string;
+	/** Optional epoch ms when recorded. */
+	at?: number;
+}
+
+const MAX_FINDING_REF_CHARS = 48;
+const MAX_DISMISSED_FINDINGS = 32;
+const MAX_DISMISSED_REASON_CHARS = 240;
+
+/** Normalize a short finding reference label (e.g. `"#1"`, `"P1-auth"`). */
+export function normalizeFindingRef(raw: unknown): string | undefined {
+	if (typeof raw !== "string") return undefined;
+	const clean = raw.replace(/\s+/g, " ").trim();
+	if (!clean) return undefined;
+	return clean.length > MAX_FINDING_REF_CHARS ? clean.slice(0, MAX_FINDING_REF_CHARS).trim() : clean;
+}
+
+/** Strict validation of `dismissedFindings` at tool/runtime entry points. */
+export function normalizeDismissedFindingsStrict(raw: unknown, redact?: (s: string) => string): DismissedFinding[] | undefined {
+	if (raw === undefined || raw === null) return undefined;
+	if (!Array.isArray(raw)) {
+		throw new Error("dismissedFindings must be an array of { ref, reason } objects.");
+	}
+	if (raw.length === 0) return undefined;
+	if (raw.length > MAX_DISMISSED_FINDINGS) {
+		throw new Error(`dismissedFindings cannot contain more than ${MAX_DISMISSED_FINDINGS} entries.`);
+	}
+	const out: DismissedFinding[] = [];
+	const seen = new Set<string>();
+	const now = Date.now();
+	for (const [idx, item] of raw.entries()) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) {
+			throw new Error(`dismissedFindings[${idx}] must be an object with non-empty ref and reason.`);
+		}
+		const obj = item as { ref?: unknown; reason?: unknown; at?: unknown };
+		const ref = normalizeFindingRef(typeof obj.ref === "string" && redact ? redact(obj.ref) : obj.ref);
+		if (!ref) {
+			throw new Error(`dismissedFindings[${idx}].ref must be a non-empty string.`);
+		}
+		const rawReason = typeof obj.reason === "string" ? (redact ? redact(obj.reason) : obj.reason) : "";
+		const reason = rawReason.replace(/\s+/g, " ").trim();
+		if (!reason) {
+			throw new Error(`dismissedFindings[${idx}].reason must be a non-empty string.`);
+		}
+		const key = ref.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const clippedReason = reason.length > MAX_DISMISSED_REASON_CHARS ? `${reason.slice(0, MAX_DISMISSED_REASON_CHARS - 1).trim()}…` : reason;
+		const at = typeof obj.at === "number" && Number.isFinite(obj.at) && obj.at > 0 ? Math.floor(obj.at) : now;
+		out.push({ ref, reason: clippedReason, at });
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+/** Lenient normalization of persisted `dismissedFindings` (ignores corrupt entries when reading JSON/JSONL). */
+export function normalizeDismissedFindingsLenient(raw: unknown): DismissedFinding[] | undefined {
+	if (!Array.isArray(raw) || raw.length === 0) return undefined;
+	const out: DismissedFinding[] = [];
+	const seen = new Set<string>();
+	for (const item of raw) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const obj = item as { ref?: unknown; reason?: unknown; at?: unknown };
+		const ref = normalizeFindingRef(obj.ref);
+		const reason = typeof obj.reason === "string" ? obj.reason.replace(/\s+/g, " ").trim() : "";
+		if (!ref || !reason) continue;
+		const key = ref.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const clippedReason = reason.length > MAX_DISMISSED_REASON_CHARS ? `${reason.slice(0, MAX_DISMISSED_REASON_CHARS - 1).trim()}…` : reason;
+		out.push({
+			ref,
+			reason: clippedReason,
+			...(typeof obj.at === "number" && Number.isFinite(obj.at) && obj.at > 0 ? { at: Math.floor(obj.at) } : {}),
+		});
+		if (out.length >= MAX_DISMISSED_FINDINGS) break;
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+/** Merge two `dismissedFindings` lists (updating existing `ref` reasons, bounded to 32 entries). */
+export function mergeDismissedFindings(
+	existing: readonly DismissedFinding[] | undefined,
+	incoming: readonly DismissedFinding[] | undefined,
+): DismissedFinding[] | undefined {
+	const byKey = new Map<string, DismissedFinding>();
+	for (const item of existing ?? []) {
+		byKey.set(item.ref.toLowerCase(), item);
+	}
+	for (const item of incoming ?? []) {
+		byKey.set(item.ref.toLowerCase(), item);
+	}
+	const merged = [...byKey.values()].slice(0, MAX_DISMISSED_FINDINGS);
+	return merged.length > 0 ? merged : undefined;
+}
+
+/**
+ * Extract high-signal context (Summary, Problem, Verification / repro steps, Risks) from a source review/analysis
+ * deliverable or report document for `followUpOf` inheritance, stripping metadata headers and `## Plan`.
+ */
+export function extractFollowUpReportExcerpt(rawDocument: string | undefined, maxChars = 1_200): string {
+	if (!rawDocument || !rawDocument.trim()) return "";
+	const text = rawDocument.replace(/\r\n/g, "\n").trim();
+	if (!text) return "";
+	const sections = new Map<string, string>();
+	let currentHeading: string | undefined;
+	let buf: string[] = [];
+	const flush = () => {
+		if (!currentHeading) return;
+		const body = buf.join("\n").trim();
+		if (body) sections.set(currentHeading, body);
+		buf = [];
+	};
+	for (const line of text.split("\n")) {
+		const m = /^##\s+(.+?)\s*$/.exec(line);
+		if (m) {
+			flush();
+			currentHeading = m[1]!.trim().toLowerCase();
+			continue;
+		}
+		if (currentHeading) buf.push(line);
+	}
+	flush();
+
+	const wantedOrder: Array<{ key: string; label: string }> = [
+		{ key: "summary", label: "Summary" },
+		{ key: "problem", label: "Problem" },
+		{ key: "verification", label: "Verification" },
+		{ key: "risks", label: "Risks" },
+		{ key: "changes", label: "Findings / Changes" },
+	];
+	const picked: string[] = [];
+	for (const { key, label } of wantedOrder) {
+		const content = sections.get(key);
+		if (content) picked.push(`${label}: ${content}`);
+	}
+	let combined = picked.join("\n\n");
+	if (!combined) {
+		// Fallback for legacy non-structured reports: strip leading `# Deliverable:` / `- Key:` metadata lines.
+		const bodyLines = text.split("\n").filter((line) => !/^#\s+Deliverable:/i.test(line) && !/^- (?:Task|Version|Author|Worktree \/ Branch|Created|Digest):/i.test(line));
+		combined = bodyLines.join("\n").trim();
+	}
+	if (!combined) return "";
+	if (combined.length <= maxChars) return combined;
+	return `${combined.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+}
+
 /** Structured contract at dispatch time: all fields optional and blank by default, cutting cross-field repetition and context bloat. */
 export interface TaskBrief {
 	/** Short title of ≤20 characters (used by task trees, waiting trees, stats and member/superior summaries). */
@@ -36,6 +187,12 @@ export interface TaskBrief {
 	parentTaskId?: string;
 	/** Formal review linkage: taskId of the submitted `pending_review` task being reviewed (`create_task({ reviewOf })`). Always read-only and auto-closes on deliver. */
 	reviewOf?: string;
+	/** Follow-up conversion linkage: taskId of an upstream review/analysis task (open `pending_review` or archived `done`) whose report, files, and context are auto-inherited. */
+	followUpOf?: string;
+	/** Optional short finding label (e.g. `"#1"`, `"P1-auth"`) linking this follow-up fix task to a specific finding from `followUpOf`. */
+	findingRef?: string;
+	/** Optional: when `true` with `followUpOf`, auto-closes the source task (`outcome: "done"`) if it is still open in `pending_review` without an unmerged worktree. */
+	closeSource?: boolean;
 	/** Explicit upstream execution dependencies (`delivered` / `accepted` / `merged`) that must be satisfied before dispatching this task. */
 	dependsOn?: TaskDependency[];
 	/** Optional post-delivery acceptance pipeline (automated checks + review policy / pinned reviewer). */
@@ -66,7 +223,7 @@ export interface TaskBrief {
  * structured fields and `formatTaskBrief` joins them once for display, so nothing is ever lost; only legacy ledgers
  * (without these fields) fall back to parsing the body.
  */
-export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId" | "reviewOf" | "acceptance"> {
+export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "title" | "parentTaskId" | "reviewOf" | "followUpOf" | "findingRef" | "closeSource" | "acceptance"> {
 	/**
 	 * The verbatim goal at project creation. It must be stored separately: a goal may carry its own newlines, even lines
 	 * shaped like `- verify:` fields, and `parseTaskBrief` splitting by body alone cannot tell them apart from the contract

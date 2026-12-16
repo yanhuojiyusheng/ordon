@@ -71,6 +71,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
   ↓ 派活实施 → 下属 deliver 提交版本化成果 → boss 验收 finish_task 结清子单 → 最后 finish_task 结掉自身根任务
 ```
 
+- **只读审查一键转修复与发现追踪（`followUpOf` + `findingRef` + `dismissedFindings`）**：在单条或批量 `create_task({ tasks })` 中传入 `followUpOf: "<reviewTaskId>"`（可附带 `findingRef: "#1"` 与 `closeSource: true`），可将处于 `pending_review` 或已归档 `done` 的只读审查/分析任务转换为一个或多个独立修复任务（各自保留独立 `taskId` 与干净隔离工作树，绝不破坏原审查记录），程序自动继承原审查报告路径、相关文件及经 M13 脱敏裁剪的已确认问题与复现线索到 `context`（无未合入工作树的 `pending_review` 只读任务还可由 `closeSource: true` 顺手结单）。未采纳的发现可通过 `finish_task({ taskId, dismissedFindings: [{ ref, reason }] })` 附原因登记（兼容未结单与已自动结单的审查/探索任务），调用 `get_task({ taskId })` 即可实时查看原审查任务下各条发现的 `[FOLLOW-UP TRACKING]` 追踪树（在途 / 已验证合入 / 未采纳原因）。
 - **需求演进可就地修订**：用户中途调整或补充需求时，boss 与部长可调用 `update_task({ taskId, goal?, files?, writeScope?, context?, boundaries?, verify? })` 就地更新未结单任务的契约（若下属工单处于 `pending_review`，会自动重激活并切回原隔离 worktree 续改；修改 `writeScope` 会实时同步至运行中的成员会话）。
 - **空团队硬拦而不是软提示**：花名册为空且尚未完成首批入册时，对成员的 `create_task` / `talk` 直接拦截，`write` / `edit` 以及**会写文件的** `bash` / `powershell` 命令被 `tool_call` 钩子 `block`（`runtime.blockedFromEditing()`）。
 - **bash 交给内核，不靠字符串黑名单**：调研全靠 `bash`（`git log`、`git diff`、`rg`、`ls`、`pnpm typecheck`），一刀切会把调研也堵死。`runtime.shellGate()` 只有一种判法：

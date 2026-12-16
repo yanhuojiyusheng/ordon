@@ -9,7 +9,15 @@ import {
 	type TaskAcceptanceSpec,
 	type TaskAcceptanceState,
 } from "./acceptance.js";
-import { normalizeTaskTitle, toStoredBrief, type StoredBrief, type WriteScopeEntry } from "./brief.js";
+import {
+	normalizeDismissedFindingsLenient,
+	normalizeFindingRef,
+	normalizeTaskTitle,
+	toStoredBrief,
+	type DismissedFinding,
+	type StoredBrief,
+	type WriteScopeEntry,
+} from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
@@ -84,6 +92,12 @@ export interface UnifiedTaskRecord {
 	reviewOfVersion?: number;
 	/** Latest verdict written back onto this subject task by a completed linked `reviewOf` task. */
 	reviewVerdict?: TaskReviewVerdict;
+	/** Follow-up conversion linkage: upstream review/analysis taskId from which this task inherited report, files, and context (`create_task({ followUpOf })`). */
+	followUpOf?: string;
+	/** Optional finding reference label (e.g. `"#1"`) tying this follow-up task to a specific finding in `followUpOf`. */
+	findingRef?: string;
+	/** Findings from this review/analysis task explicitly dismissed with rationale (`finish_task({ dismissedFindings })`). */
+	dismissedFindings?: DismissedFinding[];
 	/** Explicit upstream execution dependencies (`delivered` / `accepted` / `merged`) declared via `create_task({ dependsOn })`. */
 	dependsOn?: TaskDependency[];
 	/** `true` while this task has not been dispatched to its target yet because one or more `dependsOn` gates are still unmet. */
@@ -797,6 +811,17 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				} else {
 					delete rec.reviewVerdict;
 				}
+				if (typeof entry.followUpOf === "string" && entry.followUpOf.trim()) {
+					rec.followUpOf = entry.followUpOf.trim();
+				} else {
+					delete rec.followUpOf;
+				}
+				const normFindingRef = normalizeFindingRef(entry.findingRef);
+				if (normFindingRef) rec.findingRef = normFindingRef;
+				else delete rec.findingRef;
+				const normDismissed = normalizeDismissedFindingsLenient(entry.dismissedFindings);
+				if (normDismissed) rec.dismissedFindings = normDismissed;
+				else delete rec.dismissedFindings;
 				const normAcceptance = normalizeTaskAcceptanceLenient(entry.acceptance);
 				if (normAcceptance) rec.acceptance = normAcceptance;
 				else delete rec.acceptance;

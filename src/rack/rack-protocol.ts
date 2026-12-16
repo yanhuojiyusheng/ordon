@@ -8,7 +8,7 @@ import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
 import type { TaskAcceptanceSpec } from "../workflow/acceptance.js";
-import type { WriteScopeEntry } from "../workflow/brief.js";
+import type { DismissedFinding, WriteScopeEntry } from "../workflow/brief.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
@@ -390,6 +390,9 @@ export interface DelegateTaskItem {
 	title?: string;
 	parentTaskId?: string;
 	reviewOf?: string;
+	followUpOf?: string;
+	findingRef?: string;
+	closeSource?: boolean;
 	dependsOn?: TaskDependency[];
 	acceptance?: TaskAcceptanceSpec;
 	goal?: string;
@@ -418,6 +421,7 @@ export interface MemberFinishTaskItem {
 	taskId: string;
 	summary?: string;
 	merge?: boolean;
+	dismissedFindings?: DismissedFinding[];
 }
 
 /** Events the rack pushes proactively, already trimmed to the shape the foreground needs. */
@@ -489,7 +493,7 @@ export type RackEvent =
 	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
 	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
 	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report); `merge: true` merges and cleans the task's isolated worktree first. */
-	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; items?: MemberFinishTaskItem[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean }
+	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; items?: MemberFinishTaskItem[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean; dismissedFindings?: DismissedFinding[] }
 	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
 	| {
 			kind: "delegate";
@@ -501,6 +505,9 @@ export type RackEvent =
 			title?: string;
 			parentTaskId?: string;
 			reviewOf?: string;
+			followUpOf?: string;
+			findingRef?: string;
+			closeSource?: boolean;
 			dependsOn?: TaskDependency[];
 			goal?: string;
 			files?: string[];

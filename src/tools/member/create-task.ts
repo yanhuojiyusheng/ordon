@@ -91,6 +91,21 @@ const taskItemSchema = Type.Object({
 			description: "Optional: formal review link to an open pending_review taskId under your scope; forces readOnly: true, auto-attaches worktree/deliverable pointers, moves the subject to [READY] REVIEWING, and auto-closes on deliver with verdict write-back.",
 		}),
 	),
+	followUpOf: Type.Optional(
+		Type.String({
+			description: "Optional: convert a completed/pending_review analysis or review taskId in your scope into a follow-up fix task; auto-inherits the source report, relevant files, and a bounded findings/repro excerpt into context while keeping an independent taskId and fresh worktree (cannot combine with reviewOf).",
+		}),
+	),
+	findingRef: Type.Optional(
+		Type.String({
+			description: 'Optional (requires followUpOf): short finding label (e.g. "#1", "P1-auth") tying this follow-up fix task to a specific finding for [FOLLOW-UP TRACKING] trees.',
+		}),
+	),
+	closeSource: Type.Optional(
+		Type.Boolean({
+			description: "Optional (requires followUpOf): when true, automatically closes the source task as done right after dispatch if it is still open in pending_review without an unmerged worktree.",
+		}),
+	),
 	dependsOn: Type.Optional(
 		Type.Array(dependencyItemSchema, {
 			description: 'Optional: upstream execution dependencies — task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh branch HEAD. Cannot be combined with reviewOf.',
@@ -153,6 +168,21 @@ const parameters = Type.Object({
 			description: "Optional: formal review link to an open pending_review taskId under your scope; forces readOnly: true, auto-attaches worktree/deliverable pointers, moves the subject to [READY] REVIEWING, and auto-closes on deliver with verdict write-back.",
 		}),
 	),
+	followUpOf: Type.Optional(
+		Type.String({
+			description: "Optional: convert a completed/pending_review analysis or review taskId in your scope into a follow-up fix task; auto-inherits the source report, relevant files, and a bounded findings/repro excerpt into context while keeping an independent taskId and fresh worktree (cannot combine with reviewOf).",
+		}),
+	),
+	findingRef: Type.Optional(
+		Type.String({
+			description: 'Optional (requires followUpOf): short finding label (e.g. "#1", "P1-auth") tying this follow-up fix task to a specific finding for [FOLLOW-UP TRACKING] trees.',
+		}),
+	),
+	closeSource: Type.Optional(
+		Type.Boolean({
+			description: "Optional (requires followUpOf): when true, automatically closes the source task as done right after dispatch if it is still open in pending_review without an unmerged worktree.",
+		}),
+	),
 	dependsOn: Type.Optional(
 		Type.Array(dependencyItemSchema, {
 			description: 'Optional: upstream execution dependencies — task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh branch HEAD. Cannot be combined with reviewOf.',
@@ -212,6 +242,9 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.title !== undefined ||
 				params.parentTaskId !== undefined ||
 				params.reviewOf !== undefined ||
+				params.followUpOf !== undefined ||
+				params.findingRef !== undefined ||
+				params.closeSource !== undefined ||
 				params.dependsOn !== undefined ||
 				params.acceptance !== undefined ||
 				params.files !== undefined ||
@@ -237,6 +270,9 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(item.title !== undefined ? { title: item.title } : {}),
 					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 					...(item.reviewOf?.trim() ? { reviewOf: item.reviewOf.trim() } : {}),
+					...(item.followUpOf?.trim() ? { followUpOf: item.followUpOf.trim() } : {}),
+					...(item.findingRef?.trim() ? { findingRef: item.findingRef.trim() } : {}),
+					...(item.closeSource ? { closeSource: true } : {}),
 					...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
 					...(item.acceptance ? { acceptance: item.acceptance } : {}),
 					...(item.files ? { files: item.files } : {}),
@@ -284,6 +320,9 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.title !== undefined ? { title: params.title } : {}),
 					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
 					...(params.reviewOf?.trim() ? { reviewOf: params.reviewOf.trim() } : {}),
+					...(params.followUpOf?.trim() ? { followUpOf: params.followUpOf.trim() } : {}),
+					...(params.findingRef?.trim() ? { findingRef: params.findingRef.trim() } : {}),
+					...(params.closeSource ? { closeSource: true } : {}),
 					...(params.dependsOn?.length ? { dependsOn: params.dependsOn } : {}),
 					...(params.acceptance ? { acceptance: params.acceptance } : {}),
 					...(params.files ? { files: params.files } : {}),

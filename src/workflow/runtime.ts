@@ -66,11 +66,15 @@ import {
 import { readTaskVerification, recordTaskVerification } from "./verification-store.js";
 import {
 	deriveTaskTitle,
+	extractFollowUpReportExcerpt,
 	extractTaskGoal,
 	formatTaskBrief,
 	hasWriteScopeEntries,
 	makeStoredBrief,
+	normalizeFindingRef,
 	normalizeTaskTitle,
+	parseTaskBrief,
+	type DismissedFinding,
 	type TaskBrief,
 	type TaskPatchInput,
 	type WriteScopeEntry,
@@ -87,7 +91,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
-import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, redactCommandSecrets, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
@@ -125,6 +129,7 @@ import {
 import { NOTE_STOPPED, StatusTracker } from "./status.js";
 import {
 	readTaskHistory,
+	readTaskHistoryAll,
 	type InFlightTaskRecord,
 	type TaskHistoryRecord,
 } from "./task-history.js";
@@ -3936,10 +3941,22 @@ export class StewardRuntime {
 		actorGeneration?: number,
 	): Promise<TalkResult> {
 		const reviewOfId = brief?.reviewOf?.trim() || undefined;
+		const followUpOfId = brief?.followUpOf?.trim() || undefined;
+		const findingRef = normalizeFindingRef(brief?.findingRef);
+		const closeSource = brief?.closeSource === true;
 		const dependsOn = brief?.dependsOn;
 		// // Check emptiness on the original body first (unless `reviewOf` auto-derives a default review goal), then compose the contract:
 		// // `formatTaskBrief()` already produces non-empty text as soon as one contract field exists, so zero-width characters are checked via `hasVisibleText`.
 		if (!reviewOfId && !hasVisibleText(text)) throw new Error("task text cannot be empty");
+		if (reviewOfId && followUpOfId) {
+			throw new Error("create_task cannot combine reviewOf with followUpOf; pick one linkage.");
+		}
+		if (findingRef && !followUpOfId) {
+			throw new Error("create_task findingRef requires followUpOf.");
+		}
+		if (closeSource && !followUpOfId) {
+			throw new Error("create_task closeSource: true requires followUpOf.");
+		}
 		if (reviewOfId && dependsOn && dependsOn.length > 0) {
 			throw new Error("create_task cannot combine reviewOf with dependsOn — pass reviewOf once the subject is in pending_review, or use dependsOn with condition \"delivered\" on a readOnly review task.");
 		}
@@ -4054,6 +4071,115 @@ export class StewardRuntime {
 			};
 		}
 
+		let closeSourceCandidateId: string | undefined;
+		if (followUpOfId) {
+			if (resolved === "boss") {
+				throw new Error("create_task cannot set followUpOf when creating a boss root task.");
+			}
+			this.reload();
+			this.tasks.reloadAssignedTasks();
+			const openSource = this.assignedTasks.get(followUpOfId);
+			let histSource: ReturnType<typeof readTaskHistoryAll>[number] | undefined;
+			if (!openSource) {
+				try {
+					histSource = readTaskHistoryAll(this.paths).find((h) => h.taskId === followUpOfId);
+				} catch {
+					histSource = undefined;
+				}
+			}
+			if (!openSource && !histSource) {
+				throw new Error(`Refused: followUpOf task "${followUpOfId}" was not found in open tasks or task history.`);
+			}
+			const srcTarget = openSource ? openSource.target : histSource!.target;
+			const srcAssigner = openSource ? openSource.assigner : histSource!.assigner;
+			const srcDept = (openSource ? openSource.assignerDepartment : histSource!.department)?.trim() ?? "";
+			if (srcTarget === "boss") {
+				throw new Error(`Refused: cannot attach followUpOf to boss root task "${followUpOfId}".`);
+			}
+			if (openSource && openSource.state !== "pending_review") {
+				throw new Error(`Refused: followUpOf task "${followUpOfId}" is still ${openSource.state} — wait for it to deliver before creating a follow-up task.`);
+			}
+			if (!openSource && histSource && histSource.outcome !== "done") {
+				throw new Error(`Refused: followUpOf task "${followUpOfId}" closed as ${histSource.outcome} (expected done or pending_review).`);
+			}
+			if (assigner && assigner !== "boss") {
+				const mgr = this.team.members[assigner];
+				const mgrDept = (mgr?.department ?? "").trim();
+				const inScope =
+					srcAssigner === assigner ||
+					(Boolean(mgrDept) && srcDept === mgrDept) ||
+					(Boolean(srcDept) && actingSuperiorOfDepartment(this.team, srcDept) === assigner);
+				if (!inScope) {
+					throw new Error(`Refused: followUpOf task "${followUpOfId}" is outside your management scope.`);
+				}
+			}
+
+			const srcTitle = (openSource?.title ?? histSource?.title) || followUpOfId;
+			const srcAuthor = openSource ? this.codenameOf(openSource.target) : histSource!.targetLabel;
+			const srcDelPath = openSource ? openSource.deliverablePath : histSource!.deliverablePath;
+			const srcRepPath = openSource ? openSource.reportPath : histSource!.reportPath;
+			const primaryReport = srcDelPath && existsSync(srcDelPath) ? srcDelPath : srcRepPath && existsSync(srcRepPath) ? srcRepPath : undefined;
+			const relReport = primaryReport ? relative(this.cwd, primaryReport) || primaryReport : undefined;
+
+			const inheritedFiles: string[] = [];
+			const addInheritedFile = (p: string | undefined, allowInternal = false) => {
+				if (!p) return;
+				const trimmed = p.trim();
+				if (!trimmed || inheritedFiles.includes(trimmed)) return;
+				if (!allowInternal && /(?:^|\/)\.(?:pi\/)?steward(?:\/|$)/.test(trimmed.replace(/\\/g, "/"))) return;
+				inheritedFiles.push(trimmed);
+			};
+			if (relReport) addInheritedFile(relReport, true);
+			const srcTouched = openSource ? openSource.deliverableTouchedFiles : histSource!.touchedFiles;
+			for (const p of (srcTouched ?? []).slice(0, 10)) addInheritedFile(p);
+			const srcBriefFiles = openSource
+				? openSource.brief?.files
+				: histSource?.text
+					? parseTaskBrief(histSource.text).brief.files
+					: undefined;
+			for (const p of (srcBriefFiles ?? []).slice(0, 10)) addInheritedFile(p);
+			for (const extra of brief?.files ?? []) addInheritedFile(extra, true);
+			const boundedFiles = inheritedFiles.slice(0, 16);
+
+			let reportExcerpt = "";
+			if (primaryReport) {
+				try {
+					reportExcerpt = extractFollowUpReportExcerpt(redactCommandSecrets(readFileSync(primaryReport, "utf8")), 1_200);
+				} catch {
+					reportExcerpt = "";
+				}
+			}
+			if (!reportExcerpt) {
+				const fallbackText = openSource?.lastReportText ?? histSource?.summary ?? "";
+				if (fallbackText.trim()) {
+					reportExcerpt = extractFollowUpReportExcerpt(redactCommandSecrets(fallbackText), 1_200);
+				}
+			}
+			const headerParts = [
+				`source="${srcTitle}" by ${srcAuthor}`,
+				...(relReport ? [`report=${relReport}`] : []),
+			];
+			const followUpHeader = `[Follow-up of ${followUpOfId}${findingRef ? ` (${findingRef})` : ""}] ${headerParts.join(" · ")}`;
+			const contextPieces = [
+				followUpHeader,
+				reportExcerpt,
+				brief?.context?.trim() ?? "",
+			].filter(Boolean);
+			effectiveBrief = {
+				...brief,
+				followUpOf: followUpOfId,
+				...(findingRef ? { findingRef } : {}),
+				...(boundedFiles.length > 0 ? { files: boundedFiles } : {}),
+				context: contextPieces.join("\n\n"),
+			};
+			if (closeSource && openSource && openSource.state === "pending_review") {
+				const srcWt = this.worktreeOf(followUpOfId);
+				if (!srcWt || isDepartmentWorktree(srcWt)) {
+					closeSourceCandidateId = followUpOfId;
+				}
+			}
+		}
+
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(effectiveText, effectiveBrief, this.cwd);
 		const created = await this.insert(resolved, payload, {
@@ -4065,6 +4191,8 @@ export class StewardRuntime {
 			...(effectiveBrief?.parentTaskId?.trim() ? { parentTaskId: effectiveBrief.parentTaskId.trim() } : {}),
 			...(reviewOfId ? { reviewOf: reviewOfId } : {}),
 			...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
+			...(followUpOfId ? { followUpOf: followUpOfId } : {}),
+			...(findingRef ? { findingRef } : {}),
 			...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
 			...(effectiveBrief?.acceptance ? { acceptance: effectiveBrief.acceptance } : {}),
 			...(effectiveBrief?.isolate ? { isolate: true } : {}),
@@ -4073,6 +4201,17 @@ export class StewardRuntime {
 			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
+		if (closeSourceCandidateId) {
+			try {
+				const closeRes = await this.finishTask(assigner ?? "boss", closeSourceCandidateId, {
+					outcome: "done",
+					actorGeneration,
+				});
+				if (closeRes.ok) created.sourceClosed = true;
+			} catch {
+				// Best-effort source close must not roll back the already-dispatched follow-up task.
+			}
+		}
 		// If a deferred temporary member or temporary department just received new work, cancel the pending auto-release marker.
 		if (resolved !== "boss") this.roster.clearAutoReleasePending(resolved);
 		// Re-arm from the fresh task list: a manager-dispatched task produces no boss-bound receipt, so without this a silent
@@ -4119,6 +4258,7 @@ export class StewardRuntime {
 			merge?: boolean;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
+			dismissedFindings?: DismissedFinding[];
 		} = {},
 	): Promise<FinishTaskResult> {
 		return this.tasks.finishTask(actor, taskId, options);
@@ -4192,6 +4332,8 @@ export class StewardRuntime {
 			parentTaskId?: string;
 			reviewOf?: string;
 			reviewOfVersion?: number;
+			followUpOf?: string;
+			findingRef?: string;
 			isolate?: boolean;
 			readOnly?: boolean;
 			files?: string[];

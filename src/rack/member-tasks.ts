@@ -49,6 +49,8 @@ export interface DiskTaskRecord {
 	rootTaskId?: string;
 	reviewOf?: string;
 	reviewOfVersion?: number;
+	followUpOf?: string;
+	findingRef?: string;
 	dependsOn?: TaskDependency[];
 	waitingDependency?: boolean;
 	dependencyBlock?: TaskDependencyBlock;
@@ -1222,8 +1224,12 @@ export function readMemberTasksFromDisk(
 				});
 				return rendered ? `\n\n${rendered}` : "";
 			})();
+			const followUpOfLine =
+				typeof found.followUpOf === "string" && found.followUpOf.trim()
+					? `\nFollow-up of: ${found.followUpOf.trim()}${typeof found.findingRef === "string" && found.findingRef.trim() ? ` (${found.findingRef.trim()})` : ""}`
+					: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}${verificationPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}${verificationPart}`,
 			);
 		}
 
