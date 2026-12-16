@@ -884,7 +884,10 @@ export async function handleSettingsCommand(rest: string[], deps: StewardCommand
 			}
 		}
 		const [keyRaw = "", ...valParts] = positional;
-		const parsed = parseSettingCliAssignment(keyRaw, valParts.join(" "), currentLang());
+		// `parseStewardCommand()` splits on whitespace without stripping quotes, so a value written as `"zh"` (or a
+		// multi-word quoted value split across tokens) arrives with its outer quote characters: strip only a matching
+		// whole-value wrapper and hand every other form to the existing parser unchanged.
+		const parsed = parseSettingCliAssignment(keyRaw, stripMatchingQuotes(valParts.join(" ")), currentLang());
 		if (!parsed.ok) {
 			notify(ctx, parsed.message, "warning");
 			return;
