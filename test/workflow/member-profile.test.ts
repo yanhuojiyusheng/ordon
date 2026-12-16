@@ -60,6 +60,7 @@ function setupRuntime(tag: string) {
 	rt.pool.insert = async () => "";
 	rt.pool.setMemberDir = async () => {};
 	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
 	return { dir, rt };
 }
 
