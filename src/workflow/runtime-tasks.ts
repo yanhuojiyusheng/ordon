@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { NotPromise } from "../project/lock.js";
@@ -7,7 +7,6 @@ import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
-import { writeTextAtomic } from "../team/team.js";
 import { actingSuperiorOfDepartment } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
 import {
@@ -18,9 +17,7 @@ import { clearTaskVerification } from "./verification-store.js";
 import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
-	hasWriteScopeEntries,
 	mergeDismissedFindings,
-	mergeTaskBrief,
 	normalizeDismissedFindingsStrict,
 	normalizeFindingRef,
 	normalizeTaskTitle,
@@ -76,9 +73,10 @@ import {
 	TASK_LEDGER_UNREADABLE_PREFIX,
 	TASK_NOT_FOUND_PREFIX,
 } from "./tasks/query.js";
+import { releaseOwnWorktreeClaimsForHost, resumeTasksForHost } from "./tasks/recovery.js";
+import { OwnershipRefused, RowVanished, START_STATES, type StartGate } from "./tasks/shared.js";
+import { updatePlanForHost, updateTaskForHost } from "./tasks/update.js";
 import {
-	hasVisibleText,
-	isRuntimeInstanceActive,
 	messageFrom,
 	type AssignedTaskRecord,
 	type BatchFinishTaskItem,
@@ -97,13 +95,9 @@ import {
 import { isUserDirectDispatch } from "./user-origin.js";
 import { readReportDigest } from "./suspend.js";
 import {
-	advancePlanSteps,
 	autoCompleteFinalPlanStep,
-	formatPlanReceipt,
 	renderPlanMarkdownSection,
-	renderPlanTreeLines,
 	stampPlanEpoch,
-	validatePlanAction,
 	type TaskPlanSnapshot,
 } from "./task-plan.js";
 import type { BufferedReceipt, NotificationGuard } from "./wait-barrier.js";
@@ -112,7 +106,6 @@ import {
 	isTaskReportSettled,
 	lockTaskSession,
 	readTasks,
-	reportSnapshot,
 	reportStatKey,
 	type StoredTask,
 	type TaskStart,
@@ -124,7 +117,6 @@ import {
 	type TaskLedgerUnpersistedReason,
 	type TaskStoreMutateOptions,
 	type TaskStoreMutation,
-	type WorktreeClaim,
 } from "./task-store.js";
 import type { TaskMetricMeta, UsageSnapshot } from "./task-usage.js";
 import {
@@ -203,37 +195,6 @@ type ReworkDelivery = "schedule" | "join" | "defer";
 /** Summary of "not delivered" items within one `sendTalk` delivery: reason wording + the taskIds involved. */
 type DeliveryMisses = { reasons: string[]; ids: Set<string>; ledger: Map<string, AssignedTaskRecord> };
 
-const REWORK_OBSERVE_TIMEOUT_MS = 1_000;
-
-/**
- * update_task only makes a **boundary observation** of the rework of a ticket awaiting review: after the rework body/state are persisted, reworkTask may still be stuck in the [TASKS]
- * push or the live-turn insert (no acknowledgement receipt, possibly never returning). Here we only wait briefly for a normal verdict:
- * - a timeout/refusal only ends the wait: nothing is cancelled, nothing is triggered twice, and no unhandled rejection is left behind;
- * - the caller reports "contract saved, rework result unconfirmed", and never judges the already persisted contract as an overall failure.
- */
-type ReworkObservation =
-	| { status: "settled"; result: ReworkTaskResult }
-	| { status: "unconfirmed" };
-
-function observeRework(promise: Promise<ReworkTaskResult>, timeoutMs = REWORK_OBSERVE_TIMEOUT_MS): Promise<ReworkObservation> {
-	return new Promise((resolve) => {
-		let finished = false;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const finish = (observation: ReworkObservation) => {
-			if (finished) return;
-			finished = true;
-			if (timer) clearTimeout(timer);
-			resolve(observation);
-		};
-		timer = setTimeout(() => finish({ status: "unconfirmed" }), timeoutMs);
-		timer.unref?.();
-		promise.then(
-			(result) => finish({ status: "settled", result }),
-			() => finish({ status: "unconfirmed" }),
-		);
-	});
-}
-
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
 	if (!signal) return promise;
 	if (signal.aborted) {
@@ -306,39 +267,7 @@ function appendReworkPrompt(existing: string | undefined, message: string): stri
 	return existing.includes(message) ? existing : `${existing}\n\n${message}`;
 }
 
-/** Raised when start/wrap-up finds inside the lock that this row no longer belongs to this dispatch: thrown to the caller for uniform silent wrap-up (no report, no delivery, no status push). */
-class OwnershipRefused extends Error {
-	readonly reason: string;
-
-	constructor(reason: string) {
-		super(reason);
-		this.reason = reason;
-		this.name = "OwnershipRefused";
-	}
-}
-
-/**
- * Raised when the locked write finds the row gone although the caller demanded one (`requireExistingRow`): another front-end
- * settled this ticket between the caller's filter and this write, so the snapshot must never be rebuilt into a ghost row.
- */
-class RowVanished extends Error {
-	readonly taskId: string;
-
-	constructor(taskId: string) {
-		super(`the task is no longer on the ledger (possibly settled by another front-end); ${taskId} was not enqueued`);
-		this.taskId = taskId;
-		this.name = "RowVanished";
-	}
-}
-
-/** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
-export const START_STATES = ["active", "queued"] as const satisfies readonly TaskLifecycleState[];
-/**
- * Verdict of the pre-start ledger credential: `delivered` means the row already carries `report(done)` (the member's own live turn reported
- * before this round dequeued). The dispatch must not re-run it — the delivered body settles through the delivery path — while a `stale` row
- * means another front-end settled or reassigned the ticket and this round must not start at all.
- */
-export type StartGate = { kind: "stale"; reason: string } | { kind: "delivered" } | undefined;
+export { START_STATES, type StartGate };
 /**
  * Sole prefix of a `getTaskText` receipt when an explicit taskId does not match.
  *
@@ -546,45 +475,6 @@ function describeAcceptedReworkPersist(result: AcceptedReworkPersist, deferred =
 			return ` (${deliveredLabel}; but this ledger write-back was refused: ${result.reason}; cross-check get_task/[TASKS] before handling.)`;
 		case "unpersisted":
 			return ` (${deliveredLabel}; but the ledger write-back was not registered (${describeUnpersistedReason(result.reason)}); the latest rework requirement was not persisted — cross-check get_task/[TASKS] and do not blindly resend the same request.)`;
-	}
-}
-
-/** A Linux zombie process (Z/X) has finished running yet `kill(pid, 0)` still returns 0, so it is judged as exited. */
-function isLinuxZombieProcess(pid: number): boolean {
-	if (process.platform !== "linux") return false;
-	try {
-		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-		const rparen = stat.lastIndexOf(")");
-		if (rparen === -1) return false;
-		const state = stat.slice(rparen + 2, rparen + 3);
-		return state === "Z" || state === "X";
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Liveness check of a claim's owner.
- *
- * - Same process with `ownerInstanceId`: leftovers of this instance itself that are not in `keep` (`selfInstanceId` match), or stopped instances → cleaned up as finished;
- *   another instance in the same process that is still alive → treated as alive, never cleaned up by mistake.
- * - Same process without `ownerInstanceId` (old ledger or a hand-made fixture): conservatively kept as alive.
- * - Cross-process: `kill(pid, 0)` still hits (including `EPERM`) and it is not a Linux zombie → treated as alive; `ESRCH` or a zombie state counts as exited.
- * - Old records lacking a valid `ownerPid` are cleaned up as orphans under the old semantics.
- */
-function claimOwnerAlive(claim: WorktreeClaim | undefined, selfInstanceId?: string): boolean {
-	const pid = claim?.ownerPid;
-	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-	if (pid === process.pid) {
-		if (!claim?.ownerInstanceId) return true;
-		if (selfInstanceId && claim.ownerInstanceId === selfInstanceId) return false;
-		return isRuntimeInstanceActive(claim.ownerInstanceId);
-	}
-	try {
-		process.kill(pid, 0);
-		return !isLinuxZombieProcess(pid);
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code !== "ESRCH";
 	}
 }
 
@@ -3786,463 +3676,33 @@ export class TaskController {
 		patch: TaskPatchInput,
 		actorGeneration?: number,
 	): Promise<UpdateTaskResult> {
-		if (this.host.closing) {
-			// The closing period is "wrap up only, no new ledger entries": it must never go through TaskStore.mutate(closing)'s callback+afterWrite,
-			// otherwise a long-to-short conversion deletes the body the old ledger still references, and a long-to-long conversion writes a mismatched body the ledger never committed while reporting success.
-			return { ok: false, status: "blocked", message: "Team is shutting down; update_task was refused (no new ledger writes during shutdown)." };
-		}
-		this.host.reload();
-		const cleanId = taskIdRaw.trim();
-		if (!cleanId) return { ok: false, status: "blocked", message: "update_task requires a non-empty taskId" };
-		const hasAnyField =
-			patch.title !== undefined ||
-			patch.goal !== undefined ||
-			patch.files !== undefined ||
-			patch.writeScope !== undefined ||
-			patch.context !== undefined ||
-			patch.boundaries !== undefined ||
-			patch.verify !== undefined;
-		if (!hasAnyField) {
-			return { ok: false, status: "blocked", message: "update_task needs at least one field to change (title / goal / files / writeScope / context / boundaries / verify)" };
-		}
-		if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
-			return { ok: false, status: "blocked", message: "update_task goal cannot be empty" };
-		}
-
-		this.reloadAssignedTasks();
-		const record = this.host.assignedTasks.get(cleanId);
-		if (!record) {
-			return { ok: false, status: "blocked", message: `No unsettled task ${cleanId} (it may be settled already or the id is wrong)` };
-		}
-		const verdict = authorize(this.host.team, {
-			from: actor,
-			action: "update_task",
-			assigner: record.assigner,
-			assignerDepartment: record.assignerDepartment,
-		});
-		if (!verdict.ok) {
-			return { ok: false, status: "blocked", message: verdict.reason ?? "update_task refused" };
-		}
-		// Lock-free first line of defence against a same-name rehire; the authoritative check runs against the roster read inside the ledger lock below.
-		const actorVerdict = verifyActorGeneration(this.host.team, actor, actorGeneration);
-		if (!actorVerdict.ok) {
-			return { ok: false, status: "blocked", message: actorVerdict.reason ?? "update_task refused" };
-		}
-		if (record.target !== "boss" && this.host.isPaused) {
-			return { ok: false, status: "blocked", message: "The team is paused; call resume before editing member tasks." };
-		}
-
-		// Recompute inside the lock from the latest `rec.text/rec.brief`: the outside snapshot may already have been rewritten by another process,
-		// and composing the body from an old snapshot and then blind-writing would wipe the context/files the other side just wrote (cross-process last writer wins).
-		let prevState: TaskLifecycleState = record.state;
-		let nextText = record.text;
-		let nextFiles: string[] = [];
-		let nextWriteScope: WriteScopeEntry[] = [];
-		let warnings: string[] = [];
-		let parallelNotes: string[] = [];
-		let bodyRollback: { path: string; previous: string | undefined } | undefined;
-		let oldBodyPath: string | undefined;
-		// The verdict above is computed from a lock-free snapshot: a concurrent hand-over (manager demoted, task moved to the new manager) can
-		// rewrite both the roster and the row before this lock is taken, and then the old identity would still edit a task it no longer owns.
-		let refusedMessage: string | undefined;
-		const restoreBody = (): void => {
-			if (!bodyRollback) return;
-			try {
-				if (bodyRollback.previous === undefined) rmSync(bodyRollback.path, { force: true });
-				else writeTextAtomic(bodyRollback.path, bodyRollback.previous);
-			} catch (error) {
-				this.host.onWarning(`Updating the task body failed, and rolling back the old body also failed: ${(error as Error).message}`);
-			}
-		};
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const rec = tasks.get(cleanId);
-				if (!rec) throw new Error(`Task ${cleanId} no longer exists`);
-				// Re-authorize against the live roster and the live row inside the same lock (first line of defence is the lock-free check above,
-				// this is the authoritative one): the assigner/role the snapshot authorized may already belong to a different manager.
-				const liveTeam = this.host.reload();
-				const liveGeneration = verifyActorGeneration(liveTeam, actor, actorGeneration);
-				if (!liveGeneration.ok) {
-					refusedMessage = liveGeneration.reason ?? "update_task refused";
-					throw new Error(refusedMessage);
-				}
-				const liveVerdict = authorize(liveTeam, {
-					from: actor,
-					action: "update_task",
-					assigner: rec.assigner,
-					assignerDepartment: rec.assignerDepartment,
-				});
-				if (!liveVerdict.ok) {
-					refusedMessage = liveVerdict.reason ?? "update_task refused";
-					throw new Error(refusedMessage);
-				}
-				prevState = rec.state;
-				if (patch.writeScope !== undefined) {
-					try {
-						normalizeWriteScopeStrict(patch.writeScope);
-					} catch (err) {
-						refusedMessage = (err as Error).message;
-						throw new Error(refusedMessage);
-					}
-				}
-				if (rec.readOnly && hasWriteScopeEntries(patch.writeScope)) {
-					refusedMessage = "update_task cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
-					throw new Error(refusedMessage);
-				}
-				const merged = mergeTaskBrief(rec.text, patch, rec.brief);
-				nextText = merged.text;
-				nextFiles = merged.files;
-				nextWriteScope = merged.writeScope;
-				const overlapCheck =
-					rec.target !== "boss" && patch.writeScope !== undefined
-						? this.collectWriteScopeOverlapWarnings(actor, rec.target, nextWriteScope, {
-								excludeTaskId: cleanId,
-								readOnly: rec.readOnly,
-								dependsOn: rec.dependsOn,
-								tasks,
-							})
-						: { warnings: [], parallelNotes: [] };
-				warnings = overlapCheck.warnings;
-				parallelNotes = overlapCheck.parallelNotes;
-				if (patch.title !== undefined) {
-					const nextTitle = normalizeTaskTitle(patch.title);
-					if (nextTitle) rec.title = nextTitle;
-					else delete rec.title;
-				}
-				rec.text = nextText;
-				rec.brief = merged.brief;
-				// When `patch.files` is not passed, the files in the body may also come from the contract the other side just wrote,
-				// so only the body is synced here and `run.files` is never touched (or deleted) on the way.
-				if (rec.run && patch.files !== undefined) {
-					if (nextFiles.length > 0) rec.run.files = nextFiles;
-					else delete rec.run.files;
-				}
-				if (rec.run && patch.writeScope !== undefined) {
-					if (nextWriteScope.length > 0) rec.run.writeScope = nextWriteScope;
-					else delete rec.run.writeScope;
-				}
-				if (rec.waitingDependency) {
-					const nextSpec: TaskDispatchSpec = { ...(rec.dispatchSpec ?? {}) };
-					if (patch.files !== undefined) {
-						if (nextFiles.length > 0) nextSpec.files = nextFiles;
-						else delete nextSpec.files;
-					}
-					if (patch.writeScope !== undefined) {
-						if (nextWriteScope.length > 0) nextSpec.writeScope = nextWriteScope;
-						else delete nextSpec.writeScope;
-					}
-					rec.dispatchSpec = nextSpec;
-				}
-				const taskFilePath = taskBodyFile(this.host.paths, cleanId);
-				if (nextText.length > MEMBER_TASK_MAX_CHARS) {
-					// The ledger is authoritative: keep the old body in memory first, then atomically replace the body and record the rollback; if the ledger write fails,
-					// restore inside the same lock, so a reader never sees "new body + old ledger".
-					const previous = existsSync(taskFilePath) ? readFileSync(taskFilePath, "utf8") : undefined;
-					writeTextAtomic(taskFilePath, nextText);
-					bodyRollback = { path: taskFilePath, previous };
-					// The ledger stores absolute paths: even in an isolated checkout a member can only open this team's state directory with absolute paths.
-					rec.taskFile = taskFilePath;
-				} else if (rec.taskFile) {
-					delete rec.taskFile;
-					// Delete the old body only after the ledger is really persisted; if the ledger write fails, the old ledger must still point at the old body.
-					oldBodyPath = taskFilePath;
-				}
-				bumpTaskStateRevision(rec);
-				markDirty();
-			}, {
-				strict: true,
-				onFailure: restoreBody,
-				afterWrite: () => {
-					if (!oldBodyPath) return;
-					try {
-						unlinkSync(oldBodyPath);
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-							this.host.onWarning(`Task body was shortened, but cleaning up the old body failed: ${(error as Error).message}`);
-						}
-					}
-				},
-			});
-		} catch (error) {
-			if (refusedMessage) return { ok: false, status: "blocked", message: refusedMessage };
-			return { ok: false, status: "error", message: `Failed to update the task: ${(error as Error).message}` };
-		}
-
-		const pendingJob = this.host.pending.get(cleanId);
-		if (pendingJob) {
-			pendingJob.text = nextText;
-			if (patch.files !== undefined) {
-				if (nextFiles.length > 0) pendingJob.files = nextFiles;
-				else delete pendingJob.files;
-			}
-			if (patch.writeScope !== undefined) {
-				if (nextWriteScope.length > 0) pendingJob.writeScope = nextWriteScope;
-				else delete pendingJob.writeScope;
-			}
-		}
-
-		const actorLabel = actor === "boss" ? "boss" : this.host.codenameOf(actor);
-		if (record.target === "boss") {
-			this.host.planState.task = extractTaskGoal(nextText);
-			this.host.emitViz({
-				kind: "message",
-				from: actor,
-				fromLabel: actorLabel,
-				to: "boss",
-				toLabel: "boss",
-				messageKind: "assign",
-				taskId: cleanId,
-				summary: `Update root task: ${extractTaskGoal(nextText)}`,
-			});
-			this.host.onChange();
-			return {
-				ok: true,
-				taskId: cleanId,
-				target: "boss",
-				codename: "boss",
-				message: `Root task ${cleanId} updated (contract saved to the task ledger; [TASKS] refreshes next turn).`,
-			};
-		}
-
-		const codename = this.host.codenameOf(record.target);
-		const liveUpdated = this.host.assignedTasks.get(cleanId);
-		if (liveUpdated?.waitingDependency) {
-			const warnNote = warnings.length ? `\n[Potential write overlap]\n${warnings.map((w) => `- ${w}`).join("\n")}` : "";
-			this.host.onChange();
-			return {
-				ok: true,
-				taskId: cleanId,
-				target: record.target,
-				codename,
-				state: liveUpdated.state,
-				...(warnings.length ? { warnings } : {}),
-				message: `Task ${cleanId} of ${codename} (waiting on dependencies) updated; the revised contract will take effect automatically once its dependencies are satisfied.${warnNote}`,
-			};
-		}
-		// A contract revision of a ticket awaiting review must really send the ticket back for rework (so the member sees an executable Current);
-		// `sendTalk` also refuses (paused / ledger not persisted / session unavailable), and at that point the superior must not be told "reactivated" falsely.
-		// The contract is already in the ledger; the hot [TASKS] push and the live-turn wake-up are best effort only:
-		// setContext returns directly when there is no rack and swallows push errors, and insert may wait a whole idle turn (900s by default).
-		// Only start them in the background here: the update receipt does not wait for them, and "no acknowledgement" is never described as "synced".
-		let reactivateError: string | undefined;
-		let reworkConfirmed = false;
-		let reworkUnconfirmed = false;
-		let reloadError: string | undefined;
-		let settledState: TaskLifecycleState | undefined;
-		if (prevState === "pending_review") {
-			if (patch.writeScope !== undefined && pendingJob) {
-				await this.host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
-			}
-			// The rework body/state may already be persisted while reworkTask is still stuck on an unacknowledged sync/wake-up; the boundary only observes briefly,
-			// a timeout or exception must not be taken as "the whole update failed", and must not trigger another rework either.
-			const observation = await observeRework(
-				this.reworkTask(
-					actor,
-					cleanId,
-					`The contract of task ${cleanId} was updated; adjust per the latest [TASKS] status block, then resubmit for acceptance.`,
-				),
-			);
-			if (observation.status === "settled") {
-				try {
-					this.reloadAssignedTasks(true);
-					const readFault = this.host.taskStore.readFault;
-					if (readFault) {
-						reloadError = readFault.message;
-					} else {
-						settledState = this.host.assignedTasks.get(cleanId)?.state;
-					}
-				} catch (error) {
-					// A failed ledger read does not affect the saved contract: report it as unconfirmed, but explicitly mark "re-read failed" —
-					// leaving only an absent `state` would make the caller misread it as "state is normal".
-					reloadError = error instanceof Error ? error.message : String(error);
-				}
-				if (observation.result.ok && (settledState === "active" || settledState === "queued")) {
-					reworkConfirmed = true;
-				} else if (!observation.result.ok && settledState === "pending_review") {
-					// The ledger still sits at pending_review: that is an explicit refusal, not a delivery anomaly.
-					reactivateError = observation.result.message ?? "rework not activated";
-					void this.host.syncMemberContext(record.target, true).catch(() => {});
-				} else {
-					// reworkTask reported an error yet the ledger became active/queued, or succeeded yet no state is visible: do not force a success/failure verdict.
-					reworkUnconfirmed = true;
-				}
-			} else {
-				reworkUnconfirmed = true;
-			}
-		} else {
-			if (patch.writeScope !== undefined && prevState === "active") {
-				await this.host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
-			}
-			void this.host.syncMemberContext(record.target, true).catch(() => {});
-			if (prevState === "active") {
-				const targetMember = this.host.team.members[record.target];
-				const streaming = targetMember && isSuperiorOf(this.host.team, actor, targetMember) ? "steer" : "followUp";
-				// Whether the status block was pushed to the live session cannot be confirmed (and there is no acknowledgement receipt), so the wake-up must target the ledger, not an unconfirmed [TASKS].
-				void this.host.pool
-					.insert(
-						record.target,
-						`[from ${actorLabel}]\nThe contract of task ${cleanId} was updated on the ledger; call get_task({ taskId: "${cleanId}" }) to read the latest body, then proceed under the new contract.`,
-						undefined,
-						streaming,
-					)
-					.catch(() => {});
-			}
-		}
-		const syncNote = prevState === "active"
-			? `[TASKS] live sync and mid-turn wake-ups are best effort; if delivery is not confirmed, the member's next turn / reconnect or get_task({ taskId: "${cleanId}" }) will read the latest contract`
-			: `[TASKS] live sync is best effort; if delivery is not confirmed, the member's next turn / reconnect or get_task({ taskId: "${cleanId}" }) will read the latest contract`;
-		const confirmedState = settledState === "queued" ? "queued" : "active";
-		this.host.emitViz({
-			kind: "message",
-			from: actor,
-			fromLabel: actorLabel,
-			to: record.target,
-			toLabel: codename,
-			messageKind: "assign",
-			taskId: cleanId,
-			summary: `Update task: ${extractTaskGoal(nextText)}`,
-		});
-		this.host.onChange();
-		return {
-			ok: true,
-			taskId: cleanId,
-			target: record.target,
-			codename,
-			state: prevState === "pending_review" ? settledState : prevState,
-			...(reloadError ? { stateReloadFailed: true as const } : {}),
-			...(reworkConfirmed ? { reactivated: true } : {}),
-			...(warnings.length > 0 ? { warnings } : {}),
-			...(parallelNotes.length > 0 ? { parallelNotes } : {}),
-			message:
-				prevState !== "pending_review"
-					? `Task ${cleanId} of ${codename} updated (state: ${prevState}); the contract was saved to the task ledger, ${syncNote}, no need to call update_task again.`
-					: reworkConfirmed
-						? `Task ${cleanId} of ${codename} updated (state: ${confirmedState === "queued" ? "requeued as queued; it switches back to the worktree automatically once the member's current task finishes" : "reactivated as active"}); the contract was saved to the task ledger and the rework was confirmed.`
-						: reworkUnconfirmed
-							? reloadError
-								? `Task ${cleanId} of ${codename} updated; the contract was saved but the ledger re-read failed (${reloadError}), so the current state is unknown — call get_task({ taskId: "${cleanId}" }) to verify, and do not trigger rework_task again.`
-								: `Task ${cleanId} of ${codename} updated; the contract was saved but the rework result is unconfirmed — call get_task({ taskId: "${cleanId}" }) to verify, and do not trigger rework_task again.`
-							: `Task ${cleanId} of ${codename} updated; the contract was saved to the task ledger but the rework was not activated (${reactivateError}); to continue, check the cause and call rework_task or reassign — no need to call update_task again.`,
-		};
+		return updateTaskForHost(
+			this.host,
+			{
+				reloadAssignedTasks: (force) => this.reloadAssignedTasks(force),
+				mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
+				assignedTasksOf: (name) => this.assignedTasksOf(name),
+				collectWriteScopeOverlapWarnings: (a, t, ws, opts) => this.collectWriteScopeOverlapWarnings(a, t, ws, opts),
+				reworkTask: (from, taskId, message) => this.reworkTask(from, taskId, message),
+			},
+			actor,
+			taskIdRaw,
+			patch,
+			actorGeneration,
+		);
 	}
 
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
-		const checked = validatePlanAction(rawInput);
-		if (!checked.ok) return { ok: false, message: checked.message };
-
-		this.reloadAssignedTasks();
-		const ownOpen = this.assignedTasksOf(actor).filter(
-			(rec) => rec.state === "active" || rec.state === "queued",
-		);
-		let targetTaskId = checked.taskId;
-		if (targetTaskId) {
-			const exact = this.host.assignedTasks.get(targetTaskId);
-			if (!exact) {
-				return { ok: false, message: `No unsettled task ${targetTaskId}` };
-			}
-			if (exact.target !== actor) {
-				return { ok: false, message: `Task ${targetTaskId} is not yours, so you cannot write a plan for it` };
-			}
-		} else {
-			const activeOwn = ownOpen.filter((rec) => rec.state === "active");
-			const candidates = activeOwn.length > 0 ? activeOwn : ownOpen;
-			if (candidates.length === 0) {
-				return {
-					ok: false,
-					message:
-						actor === "boss"
-							? 'No active root task: call create_task({ target: "boss", goal: "..." }) to create one before making a plan.'
-							: "You have no active task, so there is no need to call plan.",
-				};
-			}
-			if (candidates.length > 1) {
-				if (actor === "boss") {
-					// Omitting taskId always follows the UI's `[TASKS] Current` (active first, the first one in that order);
-					// taking the last one would make a plan boss intended to continue for A land silently on B created later, while the block still shows A's step tree.
-					targetTaskId = candidates[0]!.taskId;
-				} else {
-					return {
-						ok: false,
-						message: `You have ${candidates.length} parallel tasks (${candidates.map((r) => r.taskId).join(", ")}); pass taskId explicitly to plan.`,
-					};
-				}
-			} else {
-				targetTaskId = candidates[0]!.taskId;
-			}
-		}
-
-		const resolvedId = targetTaskId;
-		const mutation = this.mutateAssignedTasks(
-			(tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot; receipt?: string } => {
-				const rec = tasks.get(resolvedId);
-				if (!rec || rec.target !== actor) {
-					return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };
-				}
-				if (checked.mode === "advance") {
-					const advanced = advancePlanSteps(rec.plan, checked.count, checked.note, Date.now());
-					if (!advanced.ok) return { ok: false, reason: advanced.message };
-					if (advanced.changed) {
-						rec.plan = advanced.plan;
-						rec.lastProgressAt = advanced.plan.updatedAt;
-						stampPlanEpoch(rec);
-						markDirty();
-					}
-					return { ok: true, plan: advanced.plan, receipt: advanced.receipt };
-				}
-				if (checked.steps.length === 0) {
-					if (rec.plan) {
-						delete rec.plan;
-						markDirty();
-					}
-					return { ok: true, plan: undefined, receipt: formatPlanReceipt(undefined, resolvedId) };
-				}
-				const unchanged =
-					rec.plan !== undefined &&
-					(rec.plan.note ?? undefined) === checked.note &&
-					rec.plan.steps.length === checked.steps.length &&
-					rec.plan.steps.every(
-						(step, idx) => step.title === checked.steps[idx]?.title && step.status === checked.steps[idx]?.status,
-					);
-				if (unchanged) {
-					return { ok: true, plan: rec.plan, receipt: formatPlanReceipt(rec.plan, resolvedId) };
-				}
-				const nextPlan: TaskPlanSnapshot = {
-					...(checked.note ? { note: checked.note } : {}),
-					steps: checked.steps,
-					updatedAt: Date.now(),
-					revision: (rec.plan?.revision ?? 0) + 1,
-				};
-				rec.plan = nextPlan;
-				rec.lastProgressAt = nextPlan.updatedAt;
-				stampPlanEpoch(rec);
-				markDirty();
-				return { ok: true, plan: nextPlan, receipt: formatPlanReceipt(nextPlan, resolvedId) };
+		return updatePlanForHost(
+			this.host,
+			{
+				reloadAssignedTasks: (force) => this.reloadAssignedTasks(force),
+				mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
+				assignedTasksOf: (name) => this.assignedTasksOf(name),
 			},
+			actor,
+			rawInput,
 		);
-
-		if (!mutation.applied) {
-			return { ok: false, message: `plan could not be written to the task ledger (reason=${mutation.reason}); retry later.` };
-		}
-		if (!mutation.value.ok) {
-			return { ok: false, message: mutation.value.reason ?? "plan update failed" };
-		}
-		// Detached plain snapshot: safe for `structuredClone` (Pi `emitContext` / `writePlanEntry`) and immune to later ledger mutations.
-		const savedPlan = mutation.value.plan ? structuredClone(mutation.value.plan) : undefined;
-
-		if (actor !== "boss") {
-			this.host.refreshMemberPlanStatus(actor, savedPlan ? renderPlanTreeLines(savedPlan) : undefined);
-			// Strictly zero re-anchors: only update the host cache block for later compaction/restart; reanchor=false never triggers a LiveContext re-anchor.
-			void this.host.syncMemberContext(actor, false).catch(() => {});
-		} else {
-			this.host.onChange();
-		}
-
-		return {
-			ok: true,
-			taskId: resolvedId,
-			plan: savedPlan,
-			message: mutation.value.receipt ?? formatPlanReceipt(savedPlan, resolvedId),
-		};
 	}
 
 	private resolveTaskLineage(
@@ -5017,257 +4477,24 @@ export class TaskController {
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
-		// When the ledger is corrupted the entire crash recovery must degrade to "skip + warn": since 724249e a bad read throws
-		// TaskLedgerCorruptError, and if it escapes into the reload/resume main chain it also breaks the boss buffer replay that follows.
-		// The fail-closed rule is unchanged: the ledger stays untouched, and the unreadable state keeps being reported by get_task/the status block.
-		try {
-			return this.resumeTasksInner(interrupted);
-		} catch (error) {
-			this.host.onWarning(`Task ledger unreadable; interrupted-task recovery is paused for this round with the scene preserved: ${(error as Error).message}`);
-			return 0;
-		}
+		return resumeTasksForHost(
+			this.host,
+			{
+				mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
+				ensureActiveUsageBuckets: (m, g, c) => this.ensureActiveUsageBuckets(m, g, c),
+				registerTask: (id, p, opts) => this.registerTask(id, p, opts),
+				queueTask: (id, p, r, opts) => this.queueTask(id, p, r, opts),
+				releaseQueueSlot: (id, p) => this.releaseQueueSlot(id, p),
+				unresumedTaskIds: this.unresumedTaskIds,
+			},
+			interrupted,
+		);
 	}
 
-	private resumeTasksInner(interrupted?: readonly ReloadTask[]): number {
-		// Crash recovery: rows that only wrote `worktreeClaim` but no `run` have no session snapshot to re-deliver,
-		// yet the claim would occupy the worktree forever until prune/merge/drop. So the recovery entry releases orphaned claims safely first,
-		// and tasks still in memory inside the handoff must be kept, clearing only claim-only rows that really have no owner.
-		this.releaseOrphanedWorktreeClaims(interrupted);
-		// The report was published before the ledger but the process was killed before clearing the run: a report newer than this round's start counts as settled,
-		// so the leftover run is cleared and pending_review advanced, otherwise the worktree credential stays held after completion.
-		this.reconcilePublishedRuns(interrupted);
-		const { sessionId } = this.host.options;
-		if (interrupted ? !interrupted.length : !sessionId || !readTasks(this.host.paths).some((t) => t.sessionId === sessionId)) {
-			return 0;
-		}
-		this.host.assertOpen("boss");
-		if (sessionId) this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
-		this.host.reload();
-		const ids = interrupted && new Set(interrupted.map(({ taskId }) => taskId));
-		const pending = (sessionId ? readTasks(this.host.paths).filter((task) => task.sessionId === sessionId) : interrupted ?? [])
-			.filter((task) => !this.host.pending.has(task.taskId) && (!ids || ids.has(task.taskId)) && !isTaskReportSettled(this.host.paths, task));
-		const invalid = new Set(pending.filter((task) => !this.host.isCurrentTask(task)).map((task) => task.taskId));
-		if (sessionId && invalid.size) {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				for (const id of invalid) {
-					const row = tasks.get(id);
-					if (!row?.run) continue;
-					if (row.state !== "pending_review" && !row.reportedDone && !row.lastReportText) {
-						tasks.delete(id);
-					} else {
-						clearTaskRun(row);
-					}
-					markDirty();
-				}
-			});
-		}
-		// When a non-writing role resumes several concurrent active tickets, all their apportionment buckets must exist before any resumed
-		// body runs, so a tail ticket submitted during the head round is not recorded as 0 for not being dequeued yet. Registration is
-		// synchronous (queueTask only schedules its body as a microtask), so collecting the targets and backfilling once after the loop is
-		// still ahead of every body. A failed resumeOne is remembered in `unresumedTaskIds`, so all later backfills skip it too.
-		const backfillTargets = new Map<string, { target: string; generation: number }>();
-		let resumed = 0;
-		for (const { taskId, ...task } of pending) {
-			if (invalid.has(taskId)) continue;
-			if (!this.host.isSerialTask(task.target)) {
-				const key = `${task.target}\0${task.generation}`;
-				if (!backfillTargets.has(key)) backfillTargets.set(key, { target: task.target, generation: task.generation });
-			}
-			const alreadyReportedAtResume = this.host.assignedTasks.get(taskId)?.reportedDone === true;
-			const resumingPending: QueuedTask = {
-				...task,
-				cancellation: new AbortController(),
-				resuming: true,
-				...(!alreadyReportedAtResume ? { resumedBeforeDelivery: true } : {}),
-			};
-			// Register first, then queue the turn: a failed registration (ledger / tasks.json cannot be written to disk) only loses this one restore,
-			// and neither the snapshot nor pending is left with an aborted zombie, so the next `resumeTasks` can pick it up again.
-			// A disk failure here must not fake success, nor merge n errors into one count.
-			const resumeReportPath =
-				this.host.assignedTasks.get(taskId)?.reportPath ??
-				reportFile(
-					this.host.paths,
-					taskId,
-					task.target,
-					task.generation,
-					this.host.team.members[task.target]?.sessionFile,
-				);
-			if (this.resumeOne(taskId, resumingPending, resumeReportPath)) resumed += 1;
-		}
-		for (const { target, generation } of backfillTargets.values()) {
-			this.ensureActiveUsageBuckets(target, generation, this.host.usageOf(target));
-		}
-		return resumed;
-	}
-
-	/**
-	 * On instance shutdown (not pause) release `worktreeClaim` entries claimed by this instance that have no `run`,
-	 * so a leftover fake-alive claim from a same-process `/new` or team switch does not lock the isolated worktree long-term.
-	 */
 	releaseOwnWorktreeClaims(): void {
-		if (!existsSync(this.host.paths.tasks)) return;
-		const selfId = this.host.instanceId;
-		const isOwn = (rec: { run?: unknown; worktreeClaim?: WorktreeClaim }): boolean =>
-			rec.worktreeClaim?.ownerInstanceId === selfId && !rec.run;
-		let hasOwn = false;
-		try {
-			hasOwn = [...readTaskLedger(this.host.paths).values()].some(isOwn);
-		} catch {
-			return;
-		}
-		if (!hasOwn) return;
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				let changed = false;
-				for (const rec of tasks.values()) {
-					if (!isOwn(rec)) continue;
-					clearTaskRun(rec);
-					markDirty();
-					changed = true;
-				}
-				return changed;
-			});
-		} catch {
-			// A busy lock or failed disk write does not block shutdown: this instance has been removed from the active table, and later recovery clears it by ownerInstanceId.
-		}
-	}
-
-	/**
-	 * Release orphaned `worktreeClaim` entries that have no `run` and whose claimant is already gone; tasks still in handoff/pending,
-	 * and tasks whose claimant (`ownerPid`/`ownerInstanceId`) is still alive, must be kept.
-	 */
-	private releaseOrphanedWorktreeClaims(interrupted?: readonly ReloadTask[]): void {
-		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
-		for (const taskId of this.host.pending.keys()) keep.add(taskId);
-		const selfId = this.host.instanceId;
-		const orphaned = (rec: { taskId: string; run?: unknown; worktreeClaim?: WorktreeClaim }): boolean =>
-			Boolean(rec.worktreeClaim) && !rec.run && !keep.has(rec.taskId) && !claimOwnerAlive(rec.worktreeClaim, selfId);
-		// Scan without a lock first: with no candidates nothing is written, so the recovery entry does not raise a spurious write-failure warning.
-		// On an unreadable ledger only this step is skipped (the ledger is read further below and the top-level resumeTasks reports the warning uniformly).
-		let hasCandidate = false;
-		try {
-			hasCandidate = [...readTaskLedger(this.host.paths).values()].some(orphaned);
-		} catch (error) {
-			this.host.onWarning(`Task ledger unreadable; skipping orphaned worktree claim cleanup: ${(error as Error).message}`);
-			return;
-		}
-		if (!hasCandidate) return;
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				let changed = false;
-				for (const rec of tasks.values()) {
-					if (!orphaned(rec)) continue;
-					clearTaskRun(rec);
-					markDirty();
-					changed = true;
-				}
-				return changed;
-			});
-		} catch (error) {
-			this.host.onWarning(`Cleanup of orphaned worktree claims failed; the scene is preserved for the next recovery: ${(error as Error).message}`);
-		}
-	}
-
-	/** Crash window where the report was published but the ledger still holds an old run: advance pending_review and clear the run when "this session already reported + the report is newer than this round's start". */
-	private reconcilePublishedRuns(interrupted?: readonly ReloadTask[]): void {
-		const keep = new Set<string>((interrupted ?? []).map((task) => task.taskId));
-		for (const taskId of this.host.pending.keys()) keep.add(taskId);
-		const isReconcilable = (rec: AssignedTaskRecord): boolean => {
-			const run = rec.run;
-			if (!run || keep.has(rec.taskId)) return false;
-			// Only `settleDeliveredReport` (after `report(done)`) has the crash window of "publish the report first, then write the ledger to clear the run";
-			// a normal wrap-up writes the ledger first and publishes the report in afterWrite, so an unfinished in-flight turn must never be advanced to pending_review early.
-			if (rec.reportedDone !== true) return false;
-			// Under concurrent foregrounds only this session's own run is settled, so an active foreground's task that is still wrapping up is not taken over.
-			if (this.host.options.sessionId && run.sessionId && run.sessionId !== this.host.options.sessionId) return false;
-			const startedAt = run.started?.at;
-			if (startedAt === undefined) return false;
-			const snap = reportSnapshot(
-				rec.reportPath ??
-					reportFile(
-						this.host.paths,
-						rec.taskId,
-						rec.target,
-						rec.generation,
-						this.host.team.members[rec.target]?.sessionFile,
-					),
-			);
-			return snap !== undefined && snap.mtimeMs > startedAt;
-		};
-		// Scan the candidate reports first in the same way: with no matching row, no lock is taken and no ledger is written.
-		let hasPublished = false;
-		try {
-			hasPublished = [...readTaskLedger(this.host.paths).values()].some(isReconcilable);
-		} catch (error) {
-			this.host.onWarning(`Task ledger unreadable; skipping published-report reconciliation: ${(error as Error).message}`);
-			return;
-		}
-		if (!hasPublished) return;
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				let changed = false;
-				for (const rec of tasks.values()) {
-					if (!isReconcilable(rec)) continue;
-					const run = rec.run!;
-					if (run.reworkPrompt || run.reworkWorktree || run.priorReportKey) {
-						const recReportPath =
-							rec.reportPath ??
-							reportFile(
-								this.host.paths,
-								rec.taskId,
-								rec.target,
-								rec.generation,
-								this.host.team.members[rec.target]?.sessionFile,
-							);
-						if (!isTaskReportSettled(this.host.paths, {
-							taskId: rec.taskId,
-							target: rec.target,
-							generation: rec.generation,
-							reportPath: recReportPath,
-							...(run.reworkPrompt ? { reworkPrompt: run.reworkPrompt } : {}),
-							...(run.reworkWorktree ? { reworkWorktree: run.reworkWorktree } : {}),
-							...(run.priorReportKey ? { priorReportKey: run.priorReportKey } : {}),
-							acceptedAt: run.acceptedAt,
-							...(run.started ? { started: run.started } : {}),
-						})) continue;
-					}
-					rec.state = "pending_review";
-					clearTaskRun(rec);
-					markDirty();
-					changed = true;
-				}
-				return changed;
-			});
-		} catch (error) {
-			this.host.onWarning(`Reconciling published reports failed; the scene is preserved for the next recovery: ${(error as Error).message}`);
-		}
-	}
-
-	/** Restore an interrupted ticket: returns whether a turn was really enqueued (a disk-write failure or a withdrawal both count as unrestored). */
-	private resumeOne(taskId: string, pending: QueuedTask, reportPath: string): number {
-		try {
-			// The snapshot is already on disk (it is what woke us up), so here only re-validate and placehold.
-			this.registerTask(taskId, pending, { resume: true });
-		} catch (error) {
-			this.unresumedTaskIds.add(taskId);
-			this.host.onWarning(`Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
-			return 0;
-		}
-		try {
-			// A session-scoped replay must not rebuild a row that another front-end settled after the filter collected it: the ticket is skipped
-			// (the snapshot stays untouched, so a later genuine recovery can still pick it up), and rework/talk re-enqueues keep their existing contract.
-			void this.queueTask(taskId, pending, reportPath, this.host.options.sessionId ? { requireExistingRow: true } : undefined).catch(() => {});
-		} catch (error) {
-			// No ledger write means no start: drop this registration's in-memory placeholder and leave the snapshot as it is for the next recovery.
-			this.releaseQueueSlot(taskId, pending);
-			this.unresumedTaskIds.add(taskId);
-			this.host.onWarning(error instanceof RowVanished
-				? `Restore task ${taskId} skipped: ${error.message}; its snapshot is left as is`
-				: `Restore task ${taskId} failed; the task snapshot is preserved for a retry: ${(error as Error).message}`);
-			return 0;
-		}
-		this.unresumedTaskIds.delete(taskId);
-		return 1;
+		releaseOwnWorktreeClaimsForHost(this.host, {
+			mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
+		});
 	}
 
 	/**
