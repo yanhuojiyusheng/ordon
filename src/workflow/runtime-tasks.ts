@@ -8,16 +8,13 @@ import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from ".
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
 import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
 import { writeTextAtomic } from "../team/team.js";
-import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, isDescendantDepartment } from "../team/department.js";
+import { actingSuperiorOfDepartment } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
 import {
-	compactAcceptanceEvidence,
 	normalizeTaskAcceptanceStrict,
 	type TaskAcceptanceSpec,
 } from "./acceptance.js";
-import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
-import { formatVerificationBlock } from "./verification.js";
-import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
+import { clearTaskVerification } from "./verification-store.js";
 import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
@@ -29,7 +26,6 @@ import {
 	normalizeTaskTitle,
 	normalizeWriteScopeList,
 	normalizeWriteScopeStrict,
-	REWORK_SECTION_MARKER,
 	toStoredBrief,
 	writeScopeEntryPath,
 	type ActiveWriteScope,
@@ -41,25 +37,16 @@ import {
 import { parseReviewVerdict } from "./deliverable.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { removeHandoverByTaskId } from "./handover.js";
-import { bossVisibleMembers, MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
+import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
 import {
-	aggregateDepartmentModules,
 	enrichMemberTaskMetrics,
-	formatMemberProfilesView,
-	MemberProfilesStoreError,
-	PROFILE_DIRECT_CHAIN_PREFIX,
-	PROFILE_NOT_FOUND_PREFIX,
 	profileStorageOf,
-	readMemberProfiles,
 	recordMemberTaskCompletion,
 	recordReviewerFindingAdopted,
-	resetMemberProfiles,
-	type ProfileSubject,
 } from "./member-profile.js";
-import { appendTaskMetric, formatDuration, readTaskMetrics, usageDelta } from "./metrics.js";
+import { appendTaskMetric, usageDelta } from "./metrics.js";
 import {
 	appendTaskHistory,
-	patchTaskHistoryWorktreeStatus,
 	readTaskHistoryAll,
 	recordHistoryDismissedFindings,
 	type TaskHistoryRecord,
@@ -70,12 +57,25 @@ import {
 	formatDependencySummary,
 	hasMergedDependencyOn,
 	normalizeTaskDependenciesStrict,
-	type DependencyEvaluationContext,
 	type DependencyUpstreamHistoryView,
 	type TaskDependency,
 	type TaskDispatchSpec,
 } from "./task-deps.js";
-import { clipText, formatNumberedNotes, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
+import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
+import {
+	buildDependencyHistoryMap,
+	reconcileDependentTasksForHost,
+	recordTaskWorktreeDroppedUnmergedForHost,
+	recordTaskWorktreeMergedForHost,
+} from "./tasks/dependencies.js";
+import {
+	getMemberProfilesTextForHost,
+	getTaskTextForHost,
+	resetMemberProfilesForHost,
+	summarizeTaskProfileMetrics,
+	TASK_LEDGER_UNREADABLE_PREFIX,
+	TASK_NOT_FOUND_PREFIX,
+} from "./tasks/query.js";
 import {
 	hasVisibleText,
 	isRuntimeInstanceActive,
@@ -94,14 +94,12 @@ import {
 	type UpdatePlanResult,
 	type UpdateTaskResult,
 } from "./runtime-types.js";
-import { safeStatusNote } from "./status.js";
 import { isUserDirectDispatch } from "./user-origin.js";
 import { readReportDigest } from "./suspend.js";
 import {
 	advancePlanSteps,
 	autoCompleteFinalPlanStep,
 	formatPlanReceipt,
-	planCounts,
 	renderPlanMarkdownSection,
 	renderPlanTreeLines,
 	stampPlanEpoch,
@@ -347,14 +345,7 @@ export type StartGate = { kind: "stale"; reason: string } | { kind: "delivered" 
  * The tool entry (`src/tools/boss/get-task.ts`) marks the receipt as failed (`isError`) based on it:
  * with plain text "task not found" and no error flag, the model treats a miss as a successful return.
  */
-export const TASK_NOT_FOUND_PREFIX = "Task not found: ";
-/**
- * Prefix of the `getTaskText` receipt when the ledger file exists but cannot be read.
- *
- * The tool entry (`src/tools/boss/get-task.ts`) marks `isError` based on it: an unreadable ledger must never masquerade as
- * "no tasks" or "task not found", otherwise the model believes the ledger is empty.
- */
-export const TASK_LEDGER_UNREADABLE_PREFIX = "Task ledger corrupted";
+export { TASK_LEDGER_UNREADABLE_PREFIX, TASK_NOT_FOUND_PREFIX };
 /** Row states allowed in a wrap-up window: a member calling `report(done)` flips the row to `pending_review`, which is also a legal end state for this turn. */
 export const SETTLE_STATES = ["active", "queued", "pending_review"] as const satisfies readonly TaskLifecycleState[];
 
@@ -2255,477 +2246,29 @@ export class TaskController {
 		}
 	}
 
-	private liveAvailabilityOf(memberName: string): string {
-		const live = this.host.tracker.get(memberName);
-		if (!live) return "idle";
-		if (live.state === "running") return "busy";
-		if (live.state === "waiting") return "waiting";
-		if (live.state === "stuck") return "stuck";
-		if (live.state === "dead") return "dead";
-		return "idle";
-	}
-
-	/**
-	 * Render objective per-member profiles (familiar modules, completions, first-pass acceptance, rework counts, recent work).
-	 * - `includeAll: false` (default, Boss `get_task`): enforces direct-chain boundaries (direct reports + level-1 managers +
-	 *   vacant-dept staff) and attaches aggregated `dept modules` onto sitting managers without exposing subordinate names.
-	 * - `includeAll: true` (human CLI `/steward profile`): shows every on-duty member across all departments.
-	 */
 	private summarizeTaskProfileMetrics(
 		taskId: string,
 		target: string,
 		fallbackDurationMs?: number,
 	): { durationMs?: number; tokens?: number } {
-		let durationMs = 0;
-		let tokens = 0;
-		try {
-			for (const row of readTaskMetrics(this.host.paths)) {
-				if (row.taskId !== taskId || row.member !== target) continue;
-				if (row.durationMs > 0) durationMs += row.durationMs;
-				if (row.usage.total > 0) tokens += row.usage.total;
-			}
-		} catch {
-			// Best-effort metrics lookup.
-		}
-		const resolvedDuration =
-			durationMs > 0
-				? durationMs
-				: typeof fallbackDurationMs === "number" && Number.isFinite(fallbackDurationMs) && fallbackDurationMs > 0
-					? fallbackDurationMs
-					: undefined;
-		return {
-			...(resolvedDuration !== undefined ? { durationMs: resolvedDuration } : {}),
-			...(tokens > 0 ? { tokens } : {}),
-		};
+		return summarizeTaskProfileMetrics(this.host, taskId, target, fallbackDurationMs);
 	}
 
 	getMemberProfilesText(
 		options: { member?: string; module?: string; lang?: "en" | "zh"; includeAll?: boolean } = {},
 	): string {
-		this.host.reload();
-		const team = this.host.team;
-		const storage = profileStorageOf(this.host.paths);
-		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths, { metricsPaths: storage.metricsPaths });
-		const includeAll = options.includeAll === true;
-		const lang = options.lang ?? "en";
-
-		const visibleNames = new Set<string>();
-		if (includeAll) {
-			for (const m of Object.values(team.members)) {
-				if (m.role !== "boss") visibleNames.add(m.name);
-			}
-		} else {
-			for (const m of Object.values(team.members)) {
-				if (m.role === "boss") continue;
-				if (!checkBossDirectCommandGate(team, m.name, "create_task")) {
-					visibleNames.add(m.name);
-				}
-			}
-		}
-
-		const toSubject = (member: Member): ProfileSubject => {
-			let deptModules: ProfileSubject["deptModules"];
-			if (member.role === "manager" && member.department) {
-				const dept = member.department;
-				const subtreeMembers = Object.values(team.members)
-					.filter(
-						(m) =>
-							m.role !== "boss" &&
-							(m.department === dept || (Boolean(m.department) && isDescendantDepartment(team, m.department, dept))),
-					)
-					.map((m) => ({ name: m.name, generation: m.generation ?? 1 }));
-				const agg = aggregateDepartmentModules(store, subtreeMembers);
-				if (Object.keys(agg).length > 0) deptModules = agg;
-			}
-			return {
-				name: member.name,
-				codename: member.codename,
-				role: member.role,
-				...(member.department ? { department: member.department } : {}),
-				generation: member.generation ?? 1,
-				...(member.temporary ? { temporary: true } : {}),
-				liveStatus: this.liveAvailabilityOf(member.name),
-				...(deptModules ? { deptModules } : {}),
-			};
-		};
-
-		const memberQuery = options.member?.trim();
-		if (memberQuery) {
-			const target = locate(team, memberQuery);
-			if (!target || target.role === "boss") {
-				return `${PROFILE_NOT_FOUND_PREFIX}${memberQuery}`;
-			}
-			if (!includeAll && !visibleNames.has(target.name)) {
-				const dept = target.department ? departmentBy(team, target.department) : undefined;
-				const mgr = dept?.manager ? team.members[dept.manager] : undefined;
-				const mgrLabel = mgr ? `${mgr.codename}(${mgr.name})` : "their department manager";
-				return `${PROFILE_DIRECT_CHAIN_PREFIX}${target.codename}(${target.name}) sits inside department "${target.department}" under sitting manager ${mgrLabel}. Inspect the manager's profile (their dept modules summarizes department familiarity) or delegate through them.`;
-			}
-			return formatMemberProfilesView([toSubject(target)], store, {
-				moduleFilter: options.module,
-				detailed: true,
-				lang,
-			});
-		}
-
-		const subjects = Object.values(team.members)
-			.filter((m) => m.role !== "boss" && visibleNames.has(m.name))
-			.sort((a, b) => {
-				// Managers first, then by department and name for deterministic scanning.
-				const roleRank = (r: Role) => (r === "manager" ? 0 : r === "worker" ? 1 : r === "reviewer" ? 2 : 3);
-				return (
-					roleRank(a.role) - roleRank(b.role) ||
-					(a.department ?? "").localeCompare(b.department ?? "") ||
-					a.name.localeCompare(b.name)
-				);
-			})
-			.map(toSubject);
-
-		return formatMemberProfilesView(subjects, store, {
-			moduleFilter: options.module,
-			detailed: false,
-			lang,
-		});
+		return getMemberProfilesTextForHost(this.host, options);
 	}
 
 	/** Reset/clear stored objective profiles (human CLI only; never touches `task-history.jsonl` or cost metrics). */
 	resetMemberProfiles(target: "all" | string): { ok: boolean; target: string; clearedCount: number; message: string } {
-		this.host.reload();
-		const clean = target.trim();
-		if (!clean) {
-			return { ok: false, target: "", clearedCount: 0, message: "Specify a member name/codename or \"all\"." };
-		}
-		const storage = profileStorageOf(this.host.paths);
-		const isAll = clean.toLowerCase() === "all";
-		const matched = isAll ? undefined : locate(this.host.team, clean);
-		const resolvedName = isAll ? "all" : matched && matched.role !== "boss" ? matched.name : clean;
-		try {
-			const { clearedCount } = resetMemberProfiles(storage, resolvedName);
-			if (isAll) {
-				return {
-					ok: true,
-					target: "all",
-					clearedCount,
-					message: `Cleared ${clearedCount} member profile(s) (task-history.jsonl and cost metrics preserved).`,
-				};
-			}
-			return {
-				ok: true,
-				target: resolvedName,
-				clearedCount,
-				message:
-					clearedCount > 0
-						? `Cleared profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} (task-history.jsonl preserved).`
-						: `Profile for ${matched ? `${matched.codename}(${resolvedName})` : resolvedName} is now empty (0 prior entries cleared).`,
-			};
-		} catch (error) {
-			if (!(error instanceof MemberProfilesStoreError)) throw error;
-			return {
-				ok: false,
-				target: resolvedName,
-				clearedCount: 0,
-				message: `Cannot reset member profiles (${error.reason === "unsupported-version" ? "unsupported store version" : "corrupt store"}): ${error.message}. The existing member-profiles.json was left untouched; repair or remove it manually, then retry.`,
-			};
-		}
+		return resetMemberProfilesForHost(this.host, target);
 	}
 
 	getTaskText(
 		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string } = {},
 	): string {
-		this.host.reload();
-		const cleanId = options.taskId?.trim();
-		if (!cleanId && (options.section === "profiles" || options.member?.trim() || options.module?.trim())) {
-			return this.getMemberProfilesText({
-				member: options.member,
-				module: options.module,
-				lang: "en",
-				includeAll: false,
-			});
-		}
-		// Unreadable ≠ empty ledger: answer with a recognizable read error first, instead of "task not found" over an empty/stale in-memory snapshot.
-		const ledgerFault = this.host.taskStore.readFault;
-		if (ledgerFault) {
-			// The underlying ledger's error wording may still be Chinese: restate the reason after the English prefix uniformly, and the entry marks isError based on it.
-			return ledgerFault.message.startsWith(TASK_LEDGER_UNREADABLE_PREFIX)
-				? ledgerFault.message
-				: `${TASK_LEDGER_UNREADABLE_PREFIX}: ${ledgerFault.message}`;
-		}
-		const now = Date.now();
-		const formatInlinePlan = (plan: TaskPlanSnapshot | undefined): string => {
-			if (!plan || plan.steps.length === 0) return "";
-			const counts = planCounts(plan);
-			const cur = counts.current ? ` · ${counts.current}` : "";
-			return ` [plan ${counts.done}/${counts.total}${cur}]`;
-		};
-		if (cleanId) {
-			if (cleanId.toLowerCase() === "goal") {
-				const bossActive = this.assignedTasksOf("boss").find((r) => r.state === "active") ?? this.assignedTasksOf("boss")[0];
-				const goal = bossActive ? extractTaskGoal(bossActive.text) : this.host.planState.task;
-				return goal?.trim() ? `[GOAL]\n${goal.trim()}` : "No task goal has been set.";
-			}
-			const rec = this.host.assignedTasks.get(cleanId);
-			if (rec) {
-				const wt = rec.worktreeBranch ? `\nworktree: ${rec.worktreeBranch}` : "";
-				const deliverableLine = rec.deliverablePath
-					? `\nDeliverable: v${rec.deliverableVersion ?? 1} (${relative(this.host.paths.projectRoot, rec.deliverablePath)})`
-					: "";
-				const titleLine = rec.title ? `\nTitle: ${rec.title}` : "";
-				const parentLine = rec.parentTaskId ? `\nParent task: ${rec.parentTaskId}` : "";
-				const reviewOfLine = rec.reviewOf
-					? `\nReview of: ${rec.reviewOf}${rec.reviewOfVersion ? ` (v${rec.reviewOfVersion})` : ""}`
-					: "";
-				const followUpOfLine = rec.followUpOf
-					? `\nFollow-up of: ${rec.followUpOf}${rec.findingRef ? ` (${rec.findingRef})` : ""}`
-					: "";
-				const depsLine = rec.dependsOn?.length
-					? `\nDepends on: ${formatDependencySummary(rec.dependsOn)}${rec.waitingDependency ? (rec.dependencyBlock ? ` (BLOCKED: ${rec.dependencyBlock.reason})` : " (waiting)") : " (satisfied)"}`
-					: "";
-				const statusLabel = rec.waitingDependency
-					? rec.dependencyBlock
-						? "blocked (dependency)"
-						: "waiting_dependency"
-					: rec.state;
-				const activeReviewers = [...this.host.assignedTasks.values()].filter(
-					(r) => r.reviewOf === rec.taskId && (r.state === "active" || r.state === "queued") && r.reportedDone !== true,
-				);
-				const reviewStatusLine = activeReviewers.length > 0
-					? `\nReview status: reviewing (${activeReviewers.map((r) => `${r.target} · ${r.taskId}`).join(", ")})`
-					: rec.reviewVerdict && (!rec.reviewVerdict.forVersion || !rec.deliverableVersion || rec.reviewVerdict.forVersion === rec.deliverableVersion)
-						? `\nReview verdict: ${rec.reviewVerdict.status} by ${rec.reviewVerdict.reviewerLabel}(${rec.reviewVerdict.reviewer})${rec.reviewVerdict.forVersion ? ` on v${rec.reviewVerdict.forVersion}` : ""}${rec.reviewVerdict.summary ? ` — ${rec.reviewVerdict.summary}` : ""}${rec.reviewVerdict.reportPath ? ` (${rec.reviewVerdict.reportPath})` : ""}`
-						: "";
-				const acceptanceLine = rec.acceptanceState && (!rec.deliverableVersion || rec.acceptanceState.forVersion === rec.deliverableVersion)
-					? (() => {
-							const ev = compactAcceptanceEvidence(rec.acceptanceState);
-							const detailParts = [
-								rec.acceptanceState.stage,
-								...(ev ? [ev] : []),
-								...(rec.acceptanceState.reviewer ? [`reviewer=${rec.acceptanceState.reviewer}`] : []),
-								...(rec.acceptanceState.blockReason ? [`blocked: ${rec.acceptanceState.blockReason}`] : []),
-							];
-							return `\nAcceptance: ${detailParts.join(" · ")}`;
-						})()
-					: rec.acceptance
-						? `\nAcceptance policy: ${[
-								rec.acceptance.checks?.length ? `${rec.acceptance.checks.length} check(s)` : undefined,
-								rec.acceptance.review ? `review=${rec.acceptance.review}` : undefined,
-								rec.acceptance.reviewer ? `reviewer=${rec.acceptance.reviewer}` : undefined,
-							]
-								.filter(Boolean)
-								.join(", ")}`
-						: "";
-				const timelineParts: string[] = [];
-				const effectiveStartedAt = rec.startedAt ?? rec.run?.started?.at;
-				if (effectiveStartedAt) timelineParts.push(`started ${formatDuration(Math.max(0, now - effectiveStartedAt))} ago`);
-				if ((rec.reworkCount ?? 0) >= 1 && rec.roundStartedAt) {
-					timelineParts.push(`rework #${rec.reworkCount} round ${formatDuration(Math.max(0, now - rec.roundStartedAt))}`);
-				}
-				if ((rec.state === "active" || rec.state === "queued") && rec.lastProgressAt) {
-					timelineParts.push(`last progress ${formatDuration(Math.max(0, now - rec.lastProgressAt))} ago`);
-				}
-				if (rec.deliveredAt) timelineParts.push(`delivered ${formatDuration(Math.max(0, now - rec.deliveredAt))} ago`);
-				if (rec.reviewStartedAt) {
-					if (rec.reviewFinishedAt && rec.reviewFinishedAt >= rec.reviewStartedAt) {
-						timelineParts.push(`reviewed in ${formatDuration(Math.max(0, rec.reviewFinishedAt - rec.reviewStartedAt))}`);
-					} else {
-						timelineParts.push(`review ${formatDuration(Math.max(0, now - rec.reviewStartedAt))}`);
-					}
-				}
-				const timelineLine = timelineParts.length > 0 ? `\nTimeline: ${timelineParts.join(" · ")}` : "";
-				const planBlock = rec.plan && rec.plan.steps.length > 0
-					? (() => {
-							const counts = planCounts(rec.plan);
-							const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
-							return `\n\n[PLAN ${counts.done}/${counts.total} · updated ${age} ago]\n${renderPlanTreeLines(rec.plan).join("\n")}`;
-						})()
-					: "";
-				const reworkBlock = rec.lastReworkText ? `\n\n[${REWORK_SECTION_MARKER}]\n${rec.lastReworkText}` : "";
-				const taskNotesBlock = rec.notes && rec.notes.length > 0
-					? `\n\n[TASK NOTES]\n${formatNumberedNotes(rec.notes)}`
-					: "";
-				const verLedger = readTaskVerification(this.host.paths, rec.taskId);
-				const verWt = this.host.worktreeOf(rec.taskId);
-				const verBlockText =
-					verLedger.entries.length > 0 || (rec.acceptance?.checks?.length ?? 0) > 0
-						? formatVerificationBlock({
-								entries: verLedger.entries,
-								liveFingerprint:
-									verWt && existsSync(verWt.path)
-										? computeWorktreeContentFingerprint(verWt.path)
-										: rec.acceptanceState?.contentFingerprint,
-								requiredChecks: rec.acceptance?.checks,
-								now,
-							})
-						: "";
-				const verificationBlock = verBlockText ? `\n\n${verBlockText}` : "";
-				const trackingBlock = this.formatFollowUpTrackingBlock(rec.taskId, rec.dismissedFindings);
-				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
-				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${trackingBlock}${last}`;
-			}
-			const pending = this.host.pending.get(cleanId);
-			if (pending) {
-				return `[TASK ${cleanId}]\nStatus: active\nOwner: ${this.host.codenameOf(pending.target)}\nAssigner: ${pending.sender}\n\n${pending.text}`;
-			}
-			let histMatch: TaskHistoryRecord | undefined;
-			try {
-				const allHistory = readTaskHistoryAll(this.host.paths);
-				histMatch = allHistory.find((h) => h.taskId === cleanId);
-			} catch {
-				histMatch = undefined;
-			}
-			if (histMatch) {
-				const hTitle = histMatch.title ? `\nTitle: ${histMatch.title}` : "";
-				const hParent = histMatch.parentTaskId ? `\nParent task: ${histMatch.parentTaskId}` : "";
-				const hReviewOf = histMatch.reviewOf ? `\nReview of: ${histMatch.reviewOf}` : "";
-				const hFollowUp = histMatch.followUpOf
-					? `\nFollow-up of: ${histMatch.followUpOf}${histMatch.findingRef ? ` (${histMatch.findingRef})` : ""}`
-					: "";
-				const hReport = histMatch.deliverablePath ?? histMatch.reportPath;
-				const hReportLine = hReport ? `\nReport: ${relative(this.host.paths.projectRoot, hReport) || hReport}` : "";
-				const hSummary = histMatch.summary ? `\n\n[SUMMARY]\n${histMatch.summary}` : "";
-				const hTracking = this.formatFollowUpTrackingBlock(histMatch.taskId, histMatch.dismissedFindings);
-				return `[TASK ${histMatch.taskId}]${hTitle}\nStatus: closed (${histMatch.outcome}${histMatch.mergedAt ? ", merged" : ""})\nOwner: ${histMatch.targetLabel}\nAssigner: ${histMatch.assignerLabel}${hParent}${hReviewOf}${hFollowUp}${hReportLine}${hSummary}${hTracking}`;
-			}
-			return `${TASK_NOT_FOUND_PREFIX}${cleanId}`;
-		}
-
-		if (options.section === "ready") {
-			const ready = this.host.formatReadyQueue("boss");
-			if (ready === undefined) {
-				return `${TASK_LEDGER_UNREADABLE_PREFIX}: unable to read tasks.json`;
-			}
-			return ready;
-		}
-
-		const allRecords = [...this.host.assignedTasks.values()];
-		const bossRecords = allRecords.filter((rec) => rec.target === "boss");
-		const visibleBossMemberNames = new Set(bossVisibleMembers(this.host.team).allVisible.map((m) => m.name));
-		const bossActingMembers = Object.values(this.host.team.members).filter(
-			(m) => m.role !== "boss" && !visibleBossMemberNames.has(m.name) && actingSuperiorOfMember(this.host.team, m) === "boss",
-		);
-		for (const m of bossActingMembers) visibleBossMemberNames.add(m.name);
-		const isBossActingOnTask = (rec: AssignedTaskRecord): boolean => {
-			const assignerDept = rec.assignerDepartment?.trim();
-			if (assignerDept && actingSuperiorOfDepartment(this.host.team, assignerDept) === "boss") return true;
-			const targetDept = this.host.team.members[rec.target]?.department?.trim();
-			if (targetDept && actingSuperiorOfDepartment(this.host.team, targetDept) === "boss") return true;
-			return false;
-		};
-		// The boss overview shows only the tickets and states of members visible at two levels (plus tickets dispatched by boss himself or delegated to boss because a level is vacant); third-level execution details stay transparent;
-		// an explicit query by taskId (the branch above) is unrestricted, so boss can review and merge any worktree.
-		const memberRecords = allRecords.filter(
-			(rec) => rec.target !== "boss" && (visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec)),
-		);
-		const visiblePlanRecords = allRecords.filter(
-			(rec) => rec.target === "boss" || visibleBossMemberNames.has(rec.target) || rec.assigner === "boss" || isBossActingOnTask(rec),
-		);
-		const rawGoal = this.host.planState.task?.trim();
-		const section = options.section ?? "assigned";
-		const parts: string[] = [];
-
-		if (section === "assigned" && options.section === undefined && bossRecords.length === 0 && rawGoal) {
-			parts.push(`[GOAL]\n${rawGoal}`);
-		}
-
-		if (section === "all" || section === "plan") {
-			const withPlan = visiblePlanRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
-			if (withPlan.length === 0) {
-				if (rawGoal && bossRecords.length === 0) {
-					parts.push(`[GOAL]\n${rawGoal}\n\n[ACTIVE PLANS]\nNo active plans registered.`);
-				} else {
-					parts.push("[ACTIVE PLANS]\nNo active plans registered.");
-				}
-			} else {
-				const planBlocks = [`[ACTIVE PLANS ${withPlan.length}]`];
-				for (const rec of withPlan) {
-					const ownerLabel = rec.target === "boss" ? "boss" : `${this.host.codenameOf(rec.target)}(${rec.target})`;
-					const age = formatDuration(Math.max(0, now - rec.plan!.updatedAt));
-					const goal = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
-					const shortGoal = clipText(goal, 80);
-					planBlocks.push(`- ${ownerLabel} · ${rec.taskId} (updated ${age} ago) · ${shortGoal}`);
-					for (const line of renderPlanTreeLines(rec.plan!, { indent: "  " })) {
-						planBlocks.push(line);
-					}
-				}
-				parts.push(planBlocks.join("\n"));
-			}
-		}
-
-		if (section === "all" || section === "assigned") {
-			if (bossRecords.length > 0) {
-				const bossLines = [`[BOSS TASKS ${bossRecords.length}]`];
-				for (const rec of bossRecords) {
-					const summary = rec.title ? rec.title : clipText(extractTaskGoal(rec.text).replace(/\s+/g, " ").trim(), 140);
-					bossLines.push(`- ${rec.taskId} [${rec.state}]${formatInlinePlan(rec.plan)} · ${summary}`);
-				}
-				parts.push(bossLines.join("\n"));
-			}
-			const members = [...bossVisibleMembers(this.host.team).allVisible, ...bossActingMembers];
-			if (members.length > 0) {
-				const byStatus = new Map(this.host.tracker.all().map((s) => [s.name, s]));
-				const pendingByMember = new Map<string, string[]>();
-				const planByMember = new Map<string, TaskPlanSnapshot>();
-				for (const rec of memberRecords) {
-					if (rec.state === "pending_review") {
-						const list = pendingByMember.get(rec.target) ?? [];
-						list.push(rec.taskId);
-						pendingByMember.set(rec.target, list);
-					} else if (rec.state === "active" && rec.plan && !planByMember.has(rec.target)) {
-						planByMember.set(rec.target, rec.plan);
-					}
-				}
-				const statusLines = ["[TEAM STATUS]"];
-				for (const member of [...members].sort((a, b) => a.name.localeCompare(b.name))) {
-					const st = byStatus.get(member.name);
-					const state = st?.state ?? "idle";
-					const dept = member.department?.trim() || "direct";
-					const job = st?.taskId ? ` · ${st.taskId}` : "";
-					const activePlan = planByMember.get(member.name);
-					const planPart = activePlan
-						? (() => {
-								const c = planCounts(activePlan);
-								return ` · plan ${c.done}/${c.total}${c.current ? `(${c.current})` : ""}`;
-							})()
-						: st?.planTotal
-							? ` · plan ${st.planDone ?? 0}/${st.planTotal}`
-							: "";
-					const reviews = pendingByMember.get(member.name) ?? [];
-					const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
-					const note = st ? safeStatusNote(st.note) : undefined;
-					const notePart = note && !(state === "idle" && note === "last task failed") ? ` · ${note}` : "";
-					statusLines.push(`- ${this.host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${job}${planPart}${reviewPart}${notePart}`);
-				}
-				parts.push(statusLines.join("\n"));
-			}
-			if (memberRecords.length === 0) {
-				parts.push("[ASSIGNED TASKS]\nNo unclosed member tasks.");
-			} else {
-				const lines = [`[ASSIGNED TASKS ${memberRecords.length}]`];
-				const waitingLines: string[] = [];
-				for (const rec of memberRecords) {
-					const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
-					const parentTag = rec.parentTaskId ? ` parent=${rec.parentTaskId}` : "";
-					const summary = rec.title ? rec.title : clipText(extractTaskGoal(rec.text).replace(/\s+/g, " ").trim(), 140);
-					const stateTag = rec.waitingDependency
-						? rec.dependencyBlock
-							? "blocked:dep"
-							: "waiting:dep"
-						: rec.state;
-					lines.push(`- ${rec.taskId} [${stateTag}] ${this.host.codenameOf(rec.target)} ← ${rec.assignerLabel}${parentTag}${wt}${formatInlinePlan(rec.plan)} · ${summary}`);
-					if (rec.waitingDependency && !rec.dependencyBlock && rec.dependsOn?.length) {
-						waitingLines.push(`  ${rec.taskId} → ${formatDependencySummary(rec.dependsOn)}`);
-					}
-				}
-				parts.push(lines.join("\n"));
-				if (waitingLines.length > 0) {
-					parts.push(`[WAITING DEPENDENCY]\n${waitingLines.join("\n")}`);
-				}
-			}
-			if (section === "assigned" && options.section === undefined && allRecords.some((r) => r.plan?.steps.length)) {
-				parts.push('Team-wide plan tree: get_task({ section: "plan" })');
-			}
-		}
-		return parts.join("\n\n");
+		return getTaskTextForHost(this.host, (t) => this.assignedTasksOf(t), options);
 	}
 
 	/**
@@ -2742,47 +2285,6 @@ export class TaskController {
 		// The delivery controller owns the routing (including the paused/stopped/handover cases) and, crucially, settles the versioned receipt markers of
 		// everything this batch carried only once it really left or landed in a durable queue; a barrier buffered merely in memory never clears a marker.
 		this.host.deliverBarrierRelease(entry, taskId);
-	}
-
-	private formatFollowUpTrackingBlock(
-		sourceTaskId: string,
-		dismissedFindings?: readonly DismissedFinding[],
-	): string {
-		const lines: string[] = [];
-		const openIds = new Set<string>();
-		for (const rec of this.host.assignedTasks.values()) {
-			if (rec.followUpOf !== sourceTaskId) continue;
-			openIds.add(rec.taskId);
-			const refLabel = rec.findingRef ? `${rec.findingRef} ` : "";
-			const owner = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-			let badge = rec.waitingDependency ? (rec.dependencyBlock ? "blocked (dependency)" : "waiting_dependency") : rec.state;
-			if (rec.state === "pending_review") {
-				if (rec.reviewVerdict?.status === "accepted") badge = "pending_review · Review passed";
-				else if (rec.reviewVerdict?.status === "changes_required") badge = "pending_review · Changes Required";
-				else if (rec.reviewVerdict?.status === "gaps_found") badge = "pending_review · Gaps Found";
-				else if (rec.acceptanceState?.stage === "ready") badge = "pending_review · verified ✓";
-				else if (rec.acceptanceState?.stage === "blocked") badge = "pending_review · BLOCKED";
-			}
-			const titlePart = rec.title ? ` (${rec.title})` : "";
-			lines.push(`- ${refLabel}-> ${rec.taskId} (${owner})${titlePart} · ${badge}`);
-		}
-		try {
-			for (const h of readTaskHistoryAll(this.host.paths)) {
-				if (h.followUpOf !== sourceTaskId || openIds.has(h.taskId)) continue;
-				const refLabel = h.findingRef ? `${h.findingRef} ` : "";
-				const titlePart = h.title ? ` (${h.title})` : "";
-				const statusParts: string[] = [h.outcome];
-				if (h.outcome === "done") statusParts.push("verified ✓");
-				if (h.mergedAt) statusParts.push("merged");
-				lines.push(`- ${refLabel}-> ${h.taskId} (${h.targetLabel})${titlePart} · ${statusParts.join(" · ")}`);
-			}
-		} catch {
-			// Best-effort history scan.
-		}
-		for (const d of dismissedFindings ?? []) {
-			lines.push(`- ${d.ref} -> dismissed — ${d.reason}`);
-		}
-		return lines.length > 0 ? `\n\n[FOLLOW-UP TRACKING]\n${lines.join("\n")}` : "";
 	}
 
 	async finishTask(
@@ -7151,291 +6653,46 @@ export class TaskController {
 		}
 	}
 
+	private dependencyHooks() {
+		return {
+			reloadAssignedTasks: () => this.reloadAssignedTasks(),
+			mutateAssignedTasks: <T = void>(
+				mutator: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T & NotPromise<T>,
+				options?: TaskStoreMutateOptions<T>,
+			) => this.mutateAssignedTasks(mutator, options),
+			newPendingTask: (
+				target: string,
+				text: string,
+				assigner?: string,
+				sender?: string,
+				isolate?: boolean,
+				files?: string[],
+				readOnly?: boolean,
+				writeScope?: WriteScopeEntry[],
+			) => this.newPendingTask(target, text, assigner, sender, isolate, files, readOnly, writeScope),
+			queueTask: (taskId: string, pending: QueuedTask, reportPath: string) => this.queueTask(taskId, pending, reportPath),
+		};
+	}
+
 	private buildDependencyHistoryMap(): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }> {
-		const map = new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }>();
-		try {
-			for (const h of readTaskHistoryAll(this.host.paths)) {
-				map.set(h.taskId, {
-					taskId: h.taskId,
-					outcome: h.outcome,
-					assigner: h.assigner,
-					department: h.department,
-					...(h.worktreeBranch ? { worktreeBranch: h.worktreeBranch } : {}),
-					...(h.mergedAt !== undefined ? { mergedAt: h.mergedAt } : {}),
-					...(h.droppedUnmergedAt !== undefined ? { droppedUnmergedAt: h.droppedUnmergedAt } : {}),
-				});
-			}
-		} catch {
-			// Best-effort history read.
-		}
-		return map;
+		return buildDependencyHistoryMap(this.host);
 	}
 
 	/** Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents. */
 	recordTaskWorktreeMerged(taskId: string, at = Date.now()): void {
-		const cleanId = taskId.trim();
-		if (!cleanId) return;
-		let stampedOpen = false;
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const rec = tasks.get(cleanId);
-				if (!rec) return;
-				rec.mergedAt = Math.floor(at);
-				delete rec.droppedUnmergedAt;
-				bumpTaskStateRevision(rec);
-				stampedOpen = true;
-				markDirty();
-			});
-		} catch {
-			// Best-effort stamp.
-		}
-		if (!stampedOpen) {
-			try {
-				patchTaskHistoryWorktreeStatus(this.host.paths, cleanId, { mergedAt: at });
-			} catch {
-				// Best-effort history patch.
-			}
-		}
-		this.reconcileDependentTasks(cleanId);
+		recordTaskWorktreeMergedForHost(this.host, this.dependencyHooks(), taskId, at);
 	}
 
 	/** Stamp `droppedUnmergedAt` on an unmerged task and immediately block any downstream waiting on `merged`. */
 	recordTaskWorktreeDroppedUnmerged(taskId: string, at = Date.now()): void {
-		const cleanId = taskId.trim();
-		if (!cleanId) return;
-		let stampedOpen = false;
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const rec = tasks.get(cleanId);
-				if (!rec) return;
-				if (rec.mergedAt === undefined) {
-					rec.droppedUnmergedAt = Math.floor(at);
-					bumpTaskStateRevision(rec);
-					markDirty();
-				}
-				stampedOpen = true;
-			});
-		} catch {
-			// Best-effort stamp.
-		}
-		if (!stampedOpen) {
-			try {
-				patchTaskHistoryWorktreeStatus(this.host.paths, cleanId, { droppedUnmergedAt: at });
-			} catch {
-				// Best-effort history patch.
-			}
-		}
-		this.reconcileDependentTasks(cleanId);
+		recordTaskWorktreeDroppedUnmergedForHost(this.host, this.dependencyHooks(), taskId, at);
 	}
 
-	/**
-	 * Re-evaluate every open task currently waiting on `dependsOn`.
-	 * - Satisfied tasks atomically drop `waitingDependency` and launch via `queueTask` (cutting fresh worktrees off the current HEAD).
-	 * - Blocked tasks persist `dependencyBlock` and notify their assigner once so `[READY]` `BLOCKED` surfaces them immediately.
-	 * - Previously blocked tasks whose upstream recovered (e.g. via `rework_task`) return cleanly to waiting.
-	 */
-	reconcileDependentTasks(_triggerTaskId?: string): {
+	reconcileDependentTasks(triggerTaskId?: string): {
 		activated: Array<{ taskId: string; target: string; codename: string }>;
 		blocked: Array<{ taskId: string; assigner: string; reason: string }>;
 	} {
-		const activated: Array<{ taskId: string; target: string; codename: string }> = [];
-		const blocked: Array<{ taskId: string; assigner: string; reason: string }> = [];
-		if (this.host.closing || this.host.stopped || this.host.isPaused) {
-			return { activated, blocked };
-		}
-		this.host.reload();
-		this.reloadAssignedTasks();
-		if (this.host.taskStore.readFault !== undefined) {
-			return { activated, blocked };
-		}
-		const hasWaiting = [...this.host.assignedTasks.values()].some((r) => r.waitingDependency === true);
-		if (!hasWaiting) return { activated, blocked };
-
-		const historyById = this.buildDependencyHistoryMap();
-		const ctxBase = (): DependencyEvaluationContext => ({
-			openTasks: this.host.assignedTasks,
-			historyById,
-			hasLiveWorktree: (id) => Boolean(this.host.worktreeOf(id)),
-			now: Date.now(),
-		});
-
-		const pendingNotices: Array<{ taskId: string; assigner: string; assignerDepartment?: string; assignerGeneration?: number; target: string; reason: string }> = [];
-		const { sessionId } = this.host.options;
-
-		for (let pass = 0; pass < 32; pass += 1) {
-			let progressed = false;
-			const waitingRows = [...this.host.assignedTasks.values()]
-				.filter((r) => r.waitingDependency === true)
-				.sort((a, b) => a.createdAt - b.createdAt);
-			if (waitingRows.length === 0) break;
-
-			for (const row of waitingRows) {
-				const evalRes = evaluateTaskDependencies(row.dependsOn, ctxBase());
-				if (evalRes.status === "satisfied") {
-					const targetMember = this.host.team.members[row.target];
-					if (!targetMember || this.host.stoppingMembers.has(row.target)) {
-						const reason = `target member ${row.target} is no longer active`;
-						const prevReason = row.dependencyBlock?.reason;
-						if (prevReason !== reason) {
-							try {
-								this.mutateAssignedTasks((tasks, markDirty) => {
-									const live = tasks.get(row.taskId);
-									if (!live || !live.waitingDependency) return;
-									live.dependencyBlock = {
-										upstreamTaskId: row.dependsOn?.[0]?.taskId ?? row.taskId,
-										condition: row.dependsOn?.[0]?.condition ?? "accepted",
-										reason,
-										at: Date.now(),
-									};
-									bumpTaskStateRevision(live);
-									markDirty();
-								});
-							} catch {
-								// Best-effort block mark.
-							}
-							blocked.push({ taskId: row.taskId, assigner: row.assigner, reason });
-							pendingNotices.push({
-								taskId: row.taskId,
-								assigner: row.assigner,
-								assignerDepartment: row.assignerDepartment,
-								assignerGeneration: row.assignerGeneration,
-								target: row.target,
-								reason,
-							});
-							progressed = true;
-						}
-						continue;
-					}
-					const spec = row.dispatchSpec;
-					const assignerForPending = row.assigner === "boss" || row.assigner === "user" ? undefined : row.assigner;
-					const pendingTask = this.newPendingTask(
-						row.target,
-						row.text,
-						assignerForPending,
-						spec?.sender ?? row.assignerLabel,
-						spec?.isolate,
-						spec?.files ?? row.brief?.files,
-						spec?.readOnly ?? row.readOnly,
-						spec?.writeScope ?? row.brief?.writeScope,
-					);
-					const nextState: TaskLifecycleState =
-						this.host.isSerialTask(row.target) && this.host.taskQueues.has(row.target) ? "queued" : "active";
-					let claimed = false;
-					try {
-						this.mutateAssignedTasks((tasks, markDirty) => {
-							const live = tasks.get(row.taskId);
-							if (!live || !live.waitingDependency) return;
-							delete live.waitingDependency;
-							delete live.dependencyBlock;
-							delete live.dispatchSpec;
-							live.state = nextState;
-							live.generation = pendingTask.generation;
-							if (sessionId) live.run = toRunSnapshot(pendingTask, sessionId);
-							bumpTaskStateRevision(live);
-							claimed = true;
-							markDirty();
-						}, { strict: true });
-					} catch {
-						claimed = false;
-					}
-					if (!claimed) continue;
-					try {
-						this.host.pending.set(row.taskId, pendingTask);
-						const running = this.queueTask(row.taskId, pendingTask, row.reportPath);
-						void running.catch(() => {});
-						this.host.clearAutoReleasePending(row.target);
-						const codename = this.host.codenameOf(row.target);
-						activated.push({ taskId: row.taskId, target: row.target, codename });
-						this.host.emitViz({
-							kind: "message",
-							from: row.assigner,
-							fromLabel: row.assignerLabel,
-							to: row.target,
-							toLabel: codename,
-							messageKind: "assign",
-							taskId: row.taskId,
-							summary: `Auto-activated after dependencies satisfied: ${row.title ?? extractTaskGoal(row.text)}`,
-						});
-						void this.host.syncMemberContext(row.target, true).catch(() => {});
-						progressed = true;
-					} catch (error) {
-						this.host.onWarning(`Failed to auto-activate dependent task ${row.taskId}: ${(error as Error).message}`);
-					}
-					continue;
-				}
-				if (evalRes.status === "blocked") {
-					const prevReason = row.dependencyBlock?.reason;
-					if (prevReason !== evalRes.block.reason) {
-						try {
-							this.mutateAssignedTasks((tasks, markDirty) => {
-								const live = tasks.get(row.taskId);
-								if (!live || !live.waitingDependency) return;
-								live.dependencyBlock = evalRes.block;
-								bumpTaskStateRevision(live);
-								markDirty();
-							});
-						} catch {
-							// Best-effort block persist.
-						}
-						blocked.push({ taskId: row.taskId, assigner: row.assigner, reason: evalRes.block.reason });
-						pendingNotices.push({
-							taskId: row.taskId,
-							assigner: row.assigner,
-							assignerDepartment: row.assignerDepartment,
-							assignerGeneration: row.assignerGeneration,
-							target: row.target,
-							reason: evalRes.block.reason,
-						});
-						progressed = true;
-					}
-					continue;
-				}
-				// `waiting`: clear stale `dependencyBlock` if the upstream recovered (e.g. failed upstream reworked back to active)
-				if (row.dependencyBlock) {
-					try {
-						this.mutateAssignedTasks((tasks, markDirty) => {
-							const live = tasks.get(row.taskId);
-							if (!live || !live.waitingDependency || !live.dependencyBlock) return;
-							delete live.dependencyBlock;
-							bumpTaskStateRevision(live);
-							markDirty();
-						});
-						progressed = true;
-					} catch {
-						// Best-effort clear.
-					}
-				}
-			}
-
-			if (!progressed) break;
-		}
-
-		for (const notice of pendingNotices) {
-			const text = `[steward] Dependent task ${notice.taskId} (${this.host.codenameOf(notice.target)}) is blocked: ${notice.reason}. Rework the upstream task or cancel ${notice.taskId} with finish_task({ taskId: "${notice.taskId}", outcome: "cancelled" }).`;
-			if (notice.assigner === "boss" || notice.assigner === "user") {
-				this.host.announceToBoss(text, false, {
-					taskId: notice.taskId,
-					eventType: "blocker",
-					guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
-				});
-			} else {
-				this.host.deliverReceipt(notice.assigner, text, {
-					taskId: notice.taskId,
-					from: "steward",
-					department: notice.assignerDepartment,
-					generation: notice.assignerGeneration,
-					urgent: false,
-					eventType: "blocker",
-					guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
-				});
-			}
-		}
-
-		if (activated.length > 0 || blocked.length > 0) {
-			this.host.armTailAlertWake();
-			this.host.onChange();
-		}
-		return { activated, blocked };
+		return reconcileDependentTasksForHost(this.host, this.dependencyHooks(), triggerTaskId);
 	}
 
 	/** When a shared turn is aborted because the main task was cancelled, re-enqueue the non-write concurrent tasks riding that turn, which were not cancelled, as independent turns. */

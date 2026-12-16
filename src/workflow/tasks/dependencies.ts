@@ -1,0 +1,343 @@
+/**
+ * DAG task dependency reconciliation & worktree merge/drop stamping extracted from `TaskController`.
+ */
+
+import type { NotPromise } from "../../project/lock.js";
+import { extractTaskGoal, type WriteScopeEntry } from "../brief.js";
+import type { TaskLifecycleState } from "../inject.js";
+import type { AssignedTaskRecord, QueuedTask, RuntimeHost } from "../runtime-types.js";
+import {
+	evaluateTaskDependencies,
+	type DependencyEvaluationContext,
+	type DependencyUpstreamHistoryView,
+} from "../task-deps.js";
+import { patchTaskHistoryWorktreeStatus, readTaskHistoryAll } from "../task-history.js";
+import {
+	bumpTaskStateRevision,
+	toRunSnapshot,
+	type TaskStoreMutateOptions,
+	type TaskStoreMutation,
+} from "../task-store.js";
+
+export interface DependencyReconcileHooks {
+	reloadAssignedTasks: () => void;
+	mutateAssignedTasks: <T = void>(
+		mutator: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T & NotPromise<T>,
+		options?: TaskStoreMutateOptions<T>,
+	) => TaskStoreMutation<T>;
+	newPendingTask: (
+		target: string,
+		text: string,
+		assigner?: string,
+		sender?: string,
+		isolate?: boolean,
+		files?: string[],
+		readOnly?: boolean,
+		writeScope?: WriteScopeEntry[],
+	) => QueuedTask;
+	queueTask: (taskId: string, pending: QueuedTask, reportPath: string) => Promise<void>;
+}
+
+/** Build an in-memory map of archived task outcomes/worktree timestamps for dependency evaluation. */
+export function buildDependencyHistoryMap(
+	host: RuntimeHost,
+): Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }> {
+	const map = new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }>();
+	try {
+		for (const h of readTaskHistoryAll(host.paths)) {
+			map.set(h.taskId, {
+				taskId: h.taskId,
+				outcome: h.outcome,
+				assigner: h.assigner,
+				department: h.department,
+				...(h.worktreeBranch ? { worktreeBranch: h.worktreeBranch } : {}),
+				...(h.mergedAt !== undefined ? { mergedAt: h.mergedAt } : {}),
+				...(h.droppedUnmergedAt !== undefined ? { droppedUnmergedAt: h.droppedUnmergedAt } : {}),
+			});
+		}
+	} catch {
+		// Best-effort history read.
+	}
+	return map;
+}
+
+/** Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents. */
+export function recordTaskWorktreeMergedForHost(
+	host: RuntimeHost,
+	hooks: DependencyReconcileHooks,
+	taskId: string,
+	at = Date.now(),
+): void {
+	const cleanId = taskId.trim();
+	if (!cleanId) return;
+	let stampedOpen = false;
+	try {
+		hooks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(cleanId);
+			if (!rec) return;
+			rec.mergedAt = Math.floor(at);
+			delete rec.droppedUnmergedAt;
+			bumpTaskStateRevision(rec);
+			stampedOpen = true;
+			markDirty();
+		});
+	} catch {
+		// Best-effort stamp.
+	}
+	if (!stampedOpen) {
+		try {
+			patchTaskHistoryWorktreeStatus(host.paths, cleanId, { mergedAt: at });
+		} catch {
+			// Best-effort history patch.
+		}
+	}
+	reconcileDependentTasksForHost(host, hooks, cleanId);
+}
+
+/** Stamp `droppedUnmergedAt` on an unmerged task and immediately block any downstream waiting on `merged`. */
+export function recordTaskWorktreeDroppedUnmergedForHost(
+	host: RuntimeHost,
+	hooks: DependencyReconcileHooks,
+	taskId: string,
+	at = Date.now(),
+): void {
+	const cleanId = taskId.trim();
+	if (!cleanId) return;
+	let stampedOpen = false;
+	try {
+		hooks.mutateAssignedTasks((tasks, markDirty) => {
+			const rec = tasks.get(cleanId);
+			if (!rec) return;
+			if (rec.mergedAt === undefined) {
+				rec.droppedUnmergedAt = Math.floor(at);
+				bumpTaskStateRevision(rec);
+				markDirty();
+			}
+			stampedOpen = true;
+		});
+	} catch {
+		// Best-effort stamp.
+	}
+	if (!stampedOpen) {
+		try {
+			patchTaskHistoryWorktreeStatus(host.paths, cleanId, { droppedUnmergedAt: at });
+		} catch {
+			// Best-effort history patch.
+		}
+	}
+	reconcileDependentTasksForHost(host, hooks, cleanId);
+}
+
+/**
+ * Re-evaluate every open task currently waiting on `dependsOn`.
+ * - Satisfied tasks atomically drop `waitingDependency` and launch via `queueTask` (cutting fresh worktrees off the current HEAD).
+ * - Blocked tasks persist `dependencyBlock` and notify their assigner once so `[READY]` `BLOCKED` surfaces them immediately.
+ * - Previously blocked tasks whose upstream recovered (e.g. via `rework_task`) return cleanly to waiting.
+ */
+export function reconcileDependentTasksForHost(
+	host: RuntimeHost,
+	hooks: DependencyReconcileHooks,
+	_triggerTaskId?: string,
+): {
+	activated: Array<{ taskId: string; target: string; codename: string }>;
+	blocked: Array<{ taskId: string; assigner: string; reason: string }>;
+} {
+	const activated: Array<{ taskId: string; target: string; codename: string }> = [];
+	const blocked: Array<{ taskId: string; assigner: string; reason: string }> = [];
+	if (host.closing || host.stopped || host.isPaused) {
+		return { activated, blocked };
+	}
+	host.reload();
+	hooks.reloadAssignedTasks();
+	if (host.taskStore.readFault !== undefined) {
+		return { activated, blocked };
+	}
+	const hasWaiting = [...host.assignedTasks.values()].some((r) => r.waitingDependency === true);
+	if (!hasWaiting) return { activated, blocked };
+
+	const historyById = buildDependencyHistoryMap(host);
+	const ctxBase = (): DependencyEvaluationContext => ({
+		openTasks: host.assignedTasks,
+		historyById,
+		hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
+		now: Date.now(),
+	});
+
+	const pendingNotices: Array<{ taskId: string; assigner: string; assignerDepartment?: string; assignerGeneration?: number; target: string; reason: string }> = [];
+	const { sessionId } = host.options;
+
+	for (let pass = 0; pass < 32; pass += 1) {
+		let progressed = false;
+		const waitingRows = [...host.assignedTasks.values()]
+			.filter((r) => r.waitingDependency === true)
+			.sort((a, b) => a.createdAt - b.createdAt);
+		if (waitingRows.length === 0) break;
+
+		for (const row of waitingRows) {
+			const evalRes = evaluateTaskDependencies(row.dependsOn, ctxBase());
+			if (evalRes.status === "satisfied") {
+				const targetMember = host.team.members[row.target];
+				if (!targetMember || host.stoppingMembers.has(row.target)) {
+					const reason = `target member ${row.target} is no longer active`;
+					const prevReason = row.dependencyBlock?.reason;
+					if (prevReason !== reason) {
+						try {
+							hooks.mutateAssignedTasks((tasks, markDirty) => {
+								const live = tasks.get(row.taskId);
+								if (!live || !live.waitingDependency) return;
+								live.dependencyBlock = {
+									upstreamTaskId: row.dependsOn?.[0]?.taskId ?? row.taskId,
+									condition: row.dependsOn?.[0]?.condition ?? "accepted",
+									reason,
+									at: Date.now(),
+								};
+								bumpTaskStateRevision(live);
+								markDirty();
+							});
+						} catch {
+							// Best-effort block mark.
+						}
+						blocked.push({ taskId: row.taskId, assigner: row.assigner, reason });
+						pendingNotices.push({
+							taskId: row.taskId,
+							assigner: row.assigner,
+							assignerDepartment: row.assignerDepartment,
+							assignerGeneration: row.assignerGeneration,
+							target: row.target,
+							reason,
+						});
+						progressed = true;
+					}
+					continue;
+				}
+				const spec = row.dispatchSpec;
+				const assignerForPending = row.assigner === "boss" || row.assigner === "user" ? undefined : row.assigner;
+				const pendingTask = hooks.newPendingTask(
+					row.target,
+					row.text,
+					assignerForPending,
+					spec?.sender ?? row.assignerLabel,
+					spec?.isolate,
+					spec?.files ?? row.brief?.files,
+					spec?.readOnly ?? row.readOnly,
+					spec?.writeScope ?? row.brief?.writeScope,
+				);
+				const nextState: TaskLifecycleState =
+					host.isSerialTask(row.target) && host.taskQueues.has(row.target) ? "queued" : "active";
+				let claimed = false;
+				try {
+					hooks.mutateAssignedTasks((tasks, markDirty) => {
+						const live = tasks.get(row.taskId);
+						if (!live || !live.waitingDependency) return;
+						delete live.waitingDependency;
+						delete live.dependencyBlock;
+						delete live.dispatchSpec;
+						live.state = nextState;
+						live.generation = pendingTask.generation;
+						if (sessionId) live.run = toRunSnapshot(pendingTask, sessionId);
+						bumpTaskStateRevision(live);
+						claimed = true;
+						markDirty();
+					}, { strict: true });
+				} catch {
+					claimed = false;
+				}
+				if (!claimed) continue;
+				try {
+					host.pending.set(row.taskId, pendingTask);
+					const running = hooks.queueTask(row.taskId, pendingTask, row.reportPath);
+					void running.catch(() => {});
+					host.clearAutoReleasePending(row.target);
+					const codename = host.codenameOf(row.target);
+					activated.push({ taskId: row.taskId, target: row.target, codename });
+					host.emitViz({
+						kind: "message",
+						from: row.assigner,
+						fromLabel: row.assignerLabel,
+						to: row.target,
+						toLabel: codename,
+						messageKind: "assign",
+						taskId: row.taskId,
+						summary: `Auto-activated after dependencies satisfied: ${row.title ?? extractTaskGoal(row.text)}`,
+					});
+					void host.syncMemberContext(row.target, true).catch(() => {});
+					progressed = true;
+				} catch (error) {
+					host.onWarning(`Failed to auto-activate dependent task ${row.taskId}: ${(error as Error).message}`);
+				}
+				continue;
+			}
+			if (evalRes.status === "blocked") {
+				const prevReason = row.dependencyBlock?.reason;
+				if (prevReason !== evalRes.block.reason) {
+					try {
+						hooks.mutateAssignedTasks((tasks, markDirty) => {
+							const live = tasks.get(row.taskId);
+							if (!live || !live.waitingDependency) return;
+							live.dependencyBlock = evalRes.block;
+							bumpTaskStateRevision(live);
+							markDirty();
+						});
+					} catch {
+						// Best-effort block persist.
+					}
+					blocked.push({ taskId: row.taskId, assigner: row.assigner, reason: evalRes.block.reason });
+					pendingNotices.push({
+						taskId: row.taskId,
+						assigner: row.assigner,
+						assignerDepartment: row.assignerDepartment,
+						assignerGeneration: row.assignerGeneration,
+						target: row.target,
+						reason: evalRes.block.reason,
+					});
+					progressed = true;
+				}
+				continue;
+			}
+			// `waiting`: clear stale `dependencyBlock` if the upstream recovered (e.g. failed upstream reworked back to active)
+			if (row.dependencyBlock) {
+				try {
+					hooks.mutateAssignedTasks((tasks, markDirty) => {
+						const live = tasks.get(row.taskId);
+						if (!live || !live.waitingDependency || !live.dependencyBlock) return;
+						delete live.dependencyBlock;
+						bumpTaskStateRevision(live);
+						markDirty();
+					});
+					progressed = true;
+				} catch {
+					// Best-effort clear.
+				}
+			}
+		}
+
+		if (!progressed) break;
+	}
+
+	for (const notice of pendingNotices) {
+		const text = `[steward] Dependent task ${notice.taskId} (${host.codenameOf(notice.target)}) is blocked: ${notice.reason}. Rework the upstream task or cancel ${notice.taskId} with finish_task({ taskId: "${notice.taskId}", outcome: "cancelled" }).`;
+		if (notice.assigner === "boss" || notice.assigner === "user") {
+			host.announceToBoss(text, false, {
+				taskId: notice.taskId,
+				eventType: "blocker",
+				guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
+			});
+		} else {
+			host.deliverReceipt(notice.assigner, text, {
+				taskId: notice.taskId,
+				from: "steward",
+				department: notice.assignerDepartment,
+				generation: notice.assignerGeneration,
+				urgent: false,
+				eventType: "blocker",
+				guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
+			});
+		}
+	}
+
+	if (activated.length > 0 || blocked.length > 0) {
+		host.armTailAlertWake();
+		host.onChange();
+	}
+	return { activated, blocked };
+}
