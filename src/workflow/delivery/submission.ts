@@ -1272,7 +1272,8 @@ export function deliverReportForHost(
 	}
 
 	// When a linked `reviewOf` task completes for a subject task managed by the acceptance pipeline,
-	// update the subject's `acceptanceState` and replace the verbose review receipt with the crisp `[ACCEPT]` card on approval.
+	// update the subject's `acceptanceState` and replace the verbose review receipt with the crisp `[ACCEPT]` card on approval
+	// (or suppress waking the superior altogether when automated rework is dispatched directly to the worker).
 	const acceptanceReviewSettlement =
 		isLinkedReviewDone && linkedReviewOf && event.taskId
 			? host.onLinkedReviewSettledForAcceptance({
@@ -1282,9 +1283,14 @@ export function deliverReportForHost(
 					reviewerLabel: from,
 					verdictStatus: linkedVerdict ?? "reviewed",
 					...(deliverable?.fields?.summary ? { reviewSummary: deliverable.fields.summary } : {}),
+					...(deliverable?.body ? { reviewBody: deliverable.body } : event.text ? { reviewBody: event.text } : {}),
 					...(deliverablePath ? { reportPath: relative(host.paths.projectRoot, deliverablePath) } : {}),
 				})
 			: undefined;
+	if (acceptanceReviewSettlement?.autoReworked) {
+		markReceiptDone();
+		return;
+	}
 	const acceptanceCardText = acceptanceReviewSettlement?.cardText;
 	const liveTaskForGuard = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
 	const reportGuard: NotificationGuard = isDone

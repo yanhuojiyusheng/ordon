@@ -240,8 +240,11 @@ function settleRecoveredAcceptanceReview(
 		reviewerLabel: host.codenameOf(reviewer),
 		verdictStatus: verdict?.status ?? parseReviewVerdict(verdictSource),
 		...(verdict?.summary ?? verdictSource ? { reviewSummary: verdict?.summary ?? verdictSource } : {}),
+		...(verdictSource ? { reviewBody: verdictSource } : {}),
 		reportPath: verdict?.reportPath ?? relative(host.paths.projectRoot, reportPath),
+		skipAutoRework: true,
 	});
+	if (settled?.autoReworked) return;
 	if (!settled?.cardText) {
 		const liveLedger = readTaskLedger(host.paths);
 		const liveSubject = liveLedger.get(subjectId);

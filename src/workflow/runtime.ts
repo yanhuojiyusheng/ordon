@@ -569,7 +569,8 @@ export class StewardRuntime {
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
 			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
-			reworkTask: (from, taskId, text, signal, actorGeneration) => rt.reworkTask(from, taskId, text, signal, actorGeneration),
+			reworkTask: (from, taskId, text, signal, actorGeneration, options) =>
+				rt.reworkTask(from, taskId, text, signal, actorGeneration, options),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
 			blockedFromEditing: () => rt.blockedFromEditing(),
@@ -3345,6 +3346,7 @@ export class StewardRuntime {
 						...(context ? { context } : {}),
 					},
 				),
+			reworkTask: (from, taskId, text, options) => this.reworkTask(from, taskId, text, undefined, undefined, options),
 			announceToBoss: (text, urgent, meta) => this.delivery.announceToBoss(text, urgent, meta),
 			deliverReceipt: (route, text, meta) => this.delivery.deliverReceipt(route, text, meta),
 			onChange: () => this.options.onChange?.(),
@@ -3375,8 +3377,10 @@ export class StewardRuntime {
 		reviewerLabel: string;
 		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found" | "failed" | "no_verdict";
 		reviewSummary?: string;
+		reviewBody?: string;
 		reportPath?: string;
-	}): { cardText?: string; state?: TaskAcceptanceState } | undefined {
+		skipAutoRework?: boolean;
+	}): { cardText?: string; state?: TaskAcceptanceState; autoReworked?: boolean } | undefined {
 		return onLinkedReviewSettledForAcceptanceForHost(this.host, this.acceptancePipelineHooks(), options);
 	}
 
@@ -3788,8 +3792,9 @@ export class StewardRuntime {
 		text: string,
 		signal?: AbortSignal,
 		actorGeneration?: number,
+		options?: { automated?: boolean },
 	): Promise<ReworkTaskResult> {
-		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration);
+		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration, options);
 	}
 
 	finishTask(

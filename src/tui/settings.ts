@@ -522,6 +522,26 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		toPatch: (n) => ({ acceptance: { exemptMaxFiles: n } }),
 	},
 	{
+		id: "acceptance.defaultAutoReworkMaxRounds",
+		title: { en: "Acceptance Auto-Rework Rounds", zh: "验收自动返工最大轮次" },
+		description: {
+			en: "Default max automated rework rounds on check failure or changes_required before escalating to superior (0 = Off, 1-5)",
+			zh: "验收检查失败或审查需修改时，默认自动返工给员工的最大轮次，超限后升级给上级（0 = 关闭，1-5）",
+		},
+		min: 1,
+		max: 5,
+		step: 1,
+		allowZeroOff: true,
+		zeroHint: { en: "0 = Off", zh: "0 = 关闭" },
+		unitName: { en: "rounds", zh: "轮" },
+		getDisplayInt: (cfg) => Math.max(0, Math.floor(cfg.acceptance.defaultAutoReworkMaxRounds ?? 2)),
+		formatDisplay: (cfg, lang) => {
+			const v = cfg.acceptance.defaultAutoReworkMaxRounds ?? 2;
+			return v <= 0 ? offLabel(lang) : `${v}`;
+		},
+		toPatch: (n) => ({ acceptance: { defaultAutoReworkMaxRounds: n } }),
+	},
+	{
 		id: "maxTeamSize",
 		title: { en: "Max Team Size", zh: "团队人数硬上限" },
 		description: {
@@ -2343,6 +2363,7 @@ export class StewardSettingsComponent extends Container {
 			},
 			numeric("acceptance.exemptMaxLines"),
 			numeric("acceptance.exemptMaxFiles"),
+			numeric("acceptance.defaultAutoReworkMaxRounds"),
 		];
 	}
 
@@ -2614,6 +2635,31 @@ export function parseSettingCliAssignment(
 				ok: true,
 				patch: { acceptance: { [field]: num } },
 				display: `${key} = ${num === 0 ? offLabel(lang) : num}`,
+			};
+		}
+		case "acceptance.defaultAutoReworkMaxRounds": {
+			const low = val.toLowerCase();
+			if (low === "off" || low === "false" || low === "0") {
+				return {
+					ok: true,
+					patch: { acceptance: { defaultAutoReworkMaxRounds: 0 } },
+					display: `acceptance.defaultAutoReworkMaxRounds = ${offLabel(lang)}`,
+				};
+			}
+			const num = Number(val);
+			if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0 || num > 5) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: "acceptance.defaultAutoReworkMaxRounds must be an integer 0..5 (0 = Off)",
+						zh: "acceptance.defaultAutoReworkMaxRounds 必须为 0..5 的整数（0 表示关闭）",
+					}),
+				};
+			}
+			return {
+				ok: true,
+				patch: { acceptance: { defaultAutoReworkMaxRounds: num } },
+				display: `acceptance.defaultAutoReworkMaxRounds = ${num}`,
 			};
 		}
 		case "acceptance.exemptGlobs": {
@@ -3012,7 +3058,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -3048,6 +3094,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  acceptance.exemptDocsOnly       ${cfg.acceptance.exemptDocsOnly}`,
 		`  acceptance.exemptMaxLines       ${cfg.acceptance.exemptMaxLines <= 0 ? offLabel(lang) : cfg.acceptance.exemptMaxLines}`,
 		`  acceptance.exemptMaxFiles       ${cfg.acceptance.exemptMaxFiles <= 0 ? offLabel(lang) : cfg.acceptance.exemptMaxFiles}`,
+		`  acceptance.defaultAutoRework    ${(cfg.acceptance.defaultAutoReworkMaxRounds ?? 2) <= 0 ? offLabel(lang) : cfg.acceptance.defaultAutoReworkMaxRounds ?? 2}`,
 		...(cfg.acceptance.exemptGlobs?.length ? [`  acceptance.exemptGlobs          ${cfg.acceptance.exemptGlobs.join(", ")}`] : []),
 		`  cloneInlineTokenLimit           ${formatTokenCount(cfg.cloneInlineTokenLimit, "50k")}`,
 		`  bossDelivery                    ${cfg.bossDelivery}`,

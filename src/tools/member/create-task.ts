@@ -43,6 +43,35 @@ const acceptanceSpecSchema = Type.Object({
 			},
 		),
 	),
+	autoRework: Type.Optional(
+		Type.Union(
+			[
+				Type.Literal(false),
+				Type.Object({
+					maxRounds: Type.Integer({
+						minimum: 0,
+						maximum: 5,
+						description: "Maximum automated rework rounds before escalating to superior (0 disables auto-rework; default from config.acceptance.defaultAutoReworkMaxRounds, usually 2).",
+					}),
+					on: Type.Optional(
+						Type.Array(
+							Type.Union([
+								Type.Literal("check_failed"),
+								Type.Literal("changes_required"),
+								Type.Literal("gaps_found"),
+							]),
+							{
+								description: 'Failure/verdict conditions eligible for automatic rework (default ["check_failed", "changes_required"]). Integration conflicts, out-of-scope edits, reviewer escalations, and worker disagreements always escalate immediately.',
+							},
+						),
+					),
+				}),
+			],
+			{
+				description: "Optional override for automated rework on check failure or changes_required (enabled by default per project config; pass false or { maxRounds: 0 } to escalate on first failure).",
+			},
+		),
+	),
 });
 
 const writeScopeEntrySchema = Type.Union([

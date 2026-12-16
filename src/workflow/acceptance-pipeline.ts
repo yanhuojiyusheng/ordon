@@ -1,14 +1,17 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { relative, resolve } from "node:path";
 import { appendCrashLog } from "../project/crash-log.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, departmentBy } from "../team/department.js";
 import type { Member } from "../team/types.js";
 import {
+	evaluateAutoReworkEscalation,
 	evaluateReviewExemption,
 	formatAcceptanceCard,
+	resolveEffectiveAutoRework,
 	resolveEffectiveIntegrationMode,
 	resolveEffectiveReviewMode,
+	type AcceptanceAutoReworkTrigger,
 	type AcceptanceCheckResult,
 	type TaskAcceptanceSpec,
 	type TaskAcceptanceState,
@@ -21,11 +24,12 @@ import {
 	runIntegrationCandidateChecks,
 } from "./acceptance-runner.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
+import { findOutOfScopePaths } from "./brief.js";
 import type { NotificationGuard } from "./followup-batch.js";
 import { extractModulesFromPaths, profileKey, readMemberProfiles } from "./member-profile.js";
-import { redactCommandSecrets } from "./report.js";
+import { clipText, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
-import type { AssignedTaskRecord, RuntimeHost } from "./runtime-types.js";
+import type { AssignedTaskRecord, ReworkTaskResult, RuntimeHost } from "./runtime-types.js";
 import { bumpTaskStateRevision } from "./task-store.js";
 import { isTrustworthyVerificationCommand, type VerificationSource } from "./verification.js";
 import { readTaskVerification, recordTaskVerification } from "./verification-store.js";
@@ -42,6 +46,12 @@ export interface AcceptancePipelineHooks {
 		subjectTaskId: string,
 		context?: string,
 	): Promise<{ taskId: string }>;
+	reworkTask(
+		from: string,
+		taskId: string,
+		text: string,
+		options?: { automated?: boolean },
+	): Promise<ReworkTaskResult>;
 	announceToBoss(text: string, urgent: boolean, meta?: ReceiptMeta): boolean;
 	deliverReceipt(route: string, text: string, meta?: ReceiptMeta): ReceiptDelivery;
 	onChange(): void;
@@ -206,7 +216,11 @@ export function startAcceptancePipelineForHost(
 	const persisted = host.mutateAssignedTasks((tasks, markDirty) => {
 		const rec = tasks.get(options.taskId);
 		if (!rec || rec.state !== "pending_review" || (rec.deliverableVersion ?? 1) !== options.version) return false;
-		rec.acceptanceState = initialState;
+		const autoReworkCount = rec.autoRework?.count ?? 0;
+		rec.acceptanceState = {
+			...initialState,
+			...(autoReworkCount > 0 ? { autoReworkCount } : {}),
+		};
 		markDirty();
 		return true;
 	});
@@ -343,6 +357,78 @@ async function runAcceptanceChecksAndAdvance(
 	if (!run.ok || failedCheck) {
 		const failCmd = failedCheck?.command ?? run.firstFailure?.command ?? "acceptance check";
 		const blockReason = `check failed: ${failCmd}`;
+		const failSig = `check_failed:${failCmd}:${failedCheck?.errorSnippet ?? failedCheck?.exitCode ?? ""}`;
+		const preCheckRec = host.assignedTasks.get(options.taskId);
+		const autoPolicy = resolveEffectiveAutoRework(preCheckRec?.acceptance, host.config.acceptance);
+		const outOfScopeFiles =
+			preCheckRec?.brief?.writeScope?.length && preCheckRec.deliverableTouchedFiles?.length
+				? findOutOfScopePaths(preCheckRec.deliverableTouchedFiles, preCheckRec.brief.writeScope)
+				: undefined;
+		const decision = evaluateAutoReworkEscalation({
+			trigger: "check_failed",
+			policy: autoPolicy,
+			usedRounds: preCheckRec?.autoRework?.count ?? 0,
+			currentSignature: failSig,
+			lastSignature: preCheckRec?.autoRework?.lastSignature,
+			...(outOfScopeFiles?.length ? { outOfScopeFiles } : {}),
+		});
+
+		if (decision.allow) {
+			const reserved = host.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(options.taskId);
+				if (
+					!rec ||
+					rec.state !== "pending_review" ||
+					(rec.deliverableVersion ?? 1) !== options.version ||
+					!rec.acceptanceState ||
+					rec.acceptanceState.forVersion !== options.version
+				) {
+					return undefined;
+				}
+				const nextRound = (rec.autoRework?.count ?? 0) + 1;
+				rec.autoRework = {
+					count: nextRound,
+					lastSignature: failSig,
+					...(rec.autoRework?.preferredReviewer ? { preferredReviewer: rec.autoRework.preferredReviewer } : {}),
+				};
+				rec.acceptanceState = {
+					...rec.acceptanceState,
+					checks: combinedResults,
+					autoReworkCount: nextRound,
+					updatedAt: Date.now(),
+				};
+				if (rec.firstCheckPassed === undefined && options.version === 1 && combinedResults.length > 0) {
+					rec.firstCheckPassed = false;
+				}
+				markDirty();
+				return { rec: { ...rec }, nextRound };
+			});
+			if (reserved.applied && reserved.value) {
+				const owner = resolveAcceptanceRouteOwner(host, reserved.value.rec);
+				const prompt = buildAutoReworkPromptForCheckFailure({
+					taskId: options.taskId,
+					version: options.version,
+					round: reserved.value.nextRound,
+					maxRounds: autoPolicy.maxRounds,
+					failedCheck: failedCheck ?? run.firstFailure,
+					failCmd,
+				});
+				await dispatchAutomatedAcceptanceRework(host, hooks, {
+					owner,
+					taskId: options.taskId,
+					version: options.version,
+					round: reserved.value.nextRound,
+					maxRounds: autoPolicy.maxRounds,
+					trigger: "check_failed",
+					prompt,
+					fallbackBlockReason: blockReason,
+					targetDir,
+				});
+			}
+			return;
+		}
+
+		const escalationReason = autoPolicy.maxRounds > 0 ? decision.reason : undefined;
 		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(options.taskId);
 			if (
@@ -359,6 +445,7 @@ async function runAcceptanceChecksAndAdvance(
 				stage: "blocked",
 				checks: combinedResults,
 				blockReason,
+				...(escalationReason ? { autoReworkEscalationReason: escalationReason } : {}),
 				updatedAt: Date.now(),
 			};
 			if (rec.firstCheckPassed === undefined && options.version === 1 && combinedResults.length > 0) {
@@ -584,6 +671,7 @@ function findEligibleAcceptanceReviewers(
 	subjectTarget: string,
 	pinnedReviewer: string | undefined,
 	touchedFiles: readonly string[] | undefined,
+	preferredReviewer?: string,
 ): { eligible: Member[]; idle: Member[] } {
 	host.reload();
 	const eligible: Member[] = [];
@@ -644,7 +732,14 @@ function findEligibleAcceptanceReviewers(
 			}
 			return score;
 		};
-		idle.sort((a, b) => scoreOf(b) - scoreOf(a) || a.name.localeCompare(b.name));
+		idle.sort((a, b) => {
+			if (preferredReviewer) {
+				const aPref = a.name === preferredReviewer ? 1 : 0;
+				const bPref = b.name === preferredReviewer ? 1 : 0;
+				if (aPref !== bPref) return bPref - aPref;
+			}
+			return scoreOf(b) - scoreOf(a) || a.name.localeCompare(b.name);
+		});
 	}
 
 	return { eligible, idle };
@@ -683,6 +778,7 @@ async function dispatchOrQueueAcceptanceReview(
 			rec.target,
 			rec.acceptance?.reviewer,
 			rec.deliverableTouchedFiles,
+			rec.autoRework?.preferredReviewer,
 		);
 
 		if (eligible.length === 0) {
@@ -735,15 +831,23 @@ async function dispatchOrQueueAcceptanceReview(
 		}
 
 		const chosen = idle[0]!;
-		const checksNote =
-			rec.acceptanceState.checks.length > 0
-				? `Automated acceptance checks already passed on this frozen worktree (skip re-running identical commands unless diagnosing a defect):\n${rec.acceptanceState.checks
-						.map((c) => {
-							const sum = c.summary?.length ? c.summary.map((s) => `${s.name}: ${s.status}`).join(", ") : "PASS";
-							return `- \`${c.command}\` -> ${sum}`;
-						})
-						.join("\n")}`
-				: undefined;
+		const contextParts: string[] = [];
+		if (rec.acceptanceState.checks.length > 0) {
+			contextParts.push(
+				`Automated acceptance checks already passed on this frozen worktree (skip re-running identical commands unless diagnosing a defect):\n${rec.acceptanceState.checks
+					.map((c) => {
+						const sum = c.summary?.length ? c.summary.map((s) => `${s.name}: ${s.status}`).join(", ") : "PASS";
+						return `- \`${c.command}\` -> ${sum}`;
+					})
+					.join("\n")}`,
+			);
+		}
+		if (rec.autoRework?.count && rec.autoRework.count > 0) {
+			contextParts.push(
+				`Re-review after automated rework round ${rec.autoRework.count} (v${version}): verify the worker's reworkResponse against prior findings first; lead summary with "Escalate:" if resolving this requires a superior scope, requirement, architecture, or cross-department decision.`,
+			);
+		}
+		const checksNote = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
 		const created = await hooks.createReviewTask(chosen.name, owner, taskId, checksNote);
 		host.mutateAssignedTasks((tasks, markDirty) => {
 			const live = tasks.get(taskId);
@@ -763,9 +867,151 @@ async function dispatchOrQueueAcceptanceReview(
 	}
 }
 
+function extractReworkResponseFromDeliverable(deliverablePath: string | undefined): string | undefined {
+	if (!deliverablePath || !existsSync(deliverablePath)) return undefined;
+	try {
+		const raw = readFileSync(deliverablePath, "utf8").slice(0, 16_384);
+		const match = /^##\s+Rework Response\s*\n([\s\S]*?)(?:\n##\s+|$)/im.exec(raw);
+		const body = match?.[1]?.trim();
+		return body || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function buildAutoReworkPromptForCheckFailure(options: {
+	taskId: string;
+	version: number;
+	round: number;
+	maxRounds: number;
+	failedCheck?: AcceptanceCheckResult;
+	failCmd: string;
+}): string {
+	const lines = [
+		`[Auto-rework ${options.round}/${options.maxRounds} · acceptance check failed]`,
+		`Task ${options.taskId} (v${options.version}) failed automated verification:`,
+		`- Command: ${redactCommandSecrets(options.failCmd)}`,
+		`- Exit code: ${options.failedCheck?.exitCode ?? "?"}`,
+	];
+	if (options.failedCheck?.errorSnippet) {
+		lines.push(`- Error: ${redactCommandSecrets(options.failedCheck.errorSnippet)}`);
+	}
+	if (options.failedCheck?.logPath) {
+		lines.push(`- Log: ${options.failedCheck.logPath}`);
+	}
+	lines.push(
+		'Fix the failure in your worktree, re-verify locally, and submit the next deliverable with `deliver` (include `reworkResponse`). If resolving this requires a scope, requirement, or architecture change, state that clearly in `reworkResponse` or `report(kind: "blocker")`.',
+	);
+	return lines.join("\n");
+}
+
+function buildAutoReworkPromptForReviewRejection(options: {
+	taskId: string;
+	version: number;
+	round: number;
+	maxRounds: number;
+	reviewerLabel: string;
+	verdictStatus: "changes_required" | "gaps_found";
+	reviewSummary?: string;
+	reviewBody?: string;
+	reportPath?: string;
+}): string {
+	const lines = [
+		`[Auto-rework ${options.round}/${options.maxRounds} · review ${options.verdictStatus} by ${options.reviewerLabel}]`,
+		`Task ${options.taskId} (v${options.version}) requires fixes before merge:`,
+	];
+	const detailSource = options.reviewBody?.trim() || options.reviewSummary?.trim();
+	if (detailSource) {
+		lines.push(clipText(redactCommandSecrets(detailSource), 1_600, "…"));
+	}
+	if (options.reportPath) {
+		lines.push(`Full review report: ${options.reportPath}`);
+	}
+	lines.push(
+		'Address the blocking review findings in your worktree, verify locally, and submit the next deliverable with `deliver` (include `reworkResponse` explaining how each point was resolved). If you disagree or resolving this requires a scope, requirement, or architecture decision, state that clearly in `reworkResponse` so it escalates to your superior.',
+	);
+	return lines.join("\n");
+}
+
+async function dispatchAutomatedAcceptanceRework(
+	host: RuntimeHost,
+	hooks: Pick<AcceptancePipelineHooks, "reworkTask" | "announceToBoss" | "deliverReceipt" | "onChange">,
+	options: {
+		owner: string;
+		taskId: string;
+		version: number;
+		round: number;
+		maxRounds: number;
+		trigger: AcceptanceAutoReworkTrigger;
+		prompt: string;
+		fallbackBlockReason: string;
+		targetDir: string;
+	},
+): Promise<void> {
+	if (host.closing || host.stopped) return;
+	let res: ReworkTaskResult;
+	try {
+		res = await hooks.reworkTask(options.owner, options.taskId, options.prompt, { automated: true });
+	} catch (err) {
+		res = { ok: false, status: "error", message: (err as Error).message };
+	}
+
+	if (res.ok) {
+		host.emitViz({
+			kind: "message",
+			from: options.owner,
+			fromLabel: options.owner === "boss" ? "boss" : host.codenameOf(options.owner),
+			to: host.assignedTasks.get(options.taskId)?.target ?? options.taskId,
+			toLabel: (() => {
+				const target = host.assignedTasks.get(options.taskId)?.target;
+				return target ? host.codenameOf(target) : options.taskId;
+			})(),
+			messageKind: "talk",
+			taskId: options.taskId,
+			summary: `auto-rework ${options.round}/${options.maxRounds} (${options.trigger})`,
+		});
+		hooks.onChange();
+		return;
+	}
+
+	// Fallback: if automated rework could not be dispatched (e.g. paused/stopped/roster changed),
+	// immediately transition to `blocked` and wake the superior so the task can never silently hang.
+	const dispatchFailReason = `auto-rework dispatch failed: ${clipText(redactCommandSecrets(res.message || "unknown error"), 160, "…")}`;
+	const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+		const live = tasks.get(options.taskId);
+		if (
+			!live ||
+			live.state !== "pending_review" ||
+			(live.deliverableVersion ?? 1) !== options.version ||
+			!live.acceptanceState ||
+			live.acceptanceState.forVersion !== options.version
+		) {
+			return undefined;
+		}
+		live.acceptanceState = {
+			...live.acceptanceState,
+			stage: "blocked",
+			blockReason: options.fallbackBlockReason,
+			autoReworkEscalationReason: dispatchFailReason,
+			updatedAt: Date.now(),
+		};
+		bumpTaskStateRevision(live);
+		markDirty();
+		return { rec: { ...live }, state: live.acceptanceState };
+	});
+	if (mutated.applied && mutated.value) {
+		const owner = resolveAcceptanceRouteOwner(host, mutated.value.rec);
+		emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, options.targetDir);
+		hooks.onChange();
+	}
+}
+
 export function onLinkedReviewSettledForAcceptanceForHost(
 	host: RuntimeHost,
-	hooks: Pick<AcceptancePipelineHooks, "resolveWorktreeDepartment" | "onChange">,
+	hooks: Pick<
+		AcceptancePipelineHooks,
+		"resolveWorktreeDepartment" | "reworkTask" | "announceToBoss" | "deliverReceipt" | "onChange"
+	>,
 	options: {
 		subjectTaskId: string;
 		reviewTaskId: string;
@@ -773,11 +1019,49 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 		reviewerLabel: string;
 		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found" | "failed" | "no_verdict";
 		reviewSummary?: string;
+		reviewBody?: string;
 		reportPath?: string;
+		skipAutoRework?: boolean;
 	},
-): { cardText?: string; state?: TaskAcceptanceState } | undefined {
+): { cardText?: string; state?: TaskAcceptanceState; autoReworked?: boolean } | undefined {
 	const approved = options.verdictStatus === "accepted" || options.verdictStatus === "reviewed";
 	const nonVerdictBlock = options.verdictStatus === "failed" || options.verdictStatus === "no_verdict";
+	const canAttemptAutoRework =
+		!options.skipAutoRework &&
+		!approved &&
+		!nonVerdictBlock &&
+		(options.verdictStatus === "changes_required" || options.verdictStatus === "gaps_found");
+
+	const preSubject = host.assignedTasks.get(options.subjectTaskId);
+	const autoPolicy = resolveEffectiveAutoRework(preSubject?.acceptance, host.config.acceptance);
+	const reviewSig = canAttemptAutoRework
+		? `${options.verdictStatus}:${options.reviewer}:${(options.reviewSummary ?? options.reviewBody ?? "").replace(/\s+/g, " ").trim().slice(0, 120).toLowerCase()}`
+		: undefined;
+	const outOfScopeFiles =
+		canAttemptAutoRework && preSubject?.brief?.writeScope?.length && preSubject.deliverableTouchedFiles?.length
+			? findOutOfScopePaths(preSubject.deliverableTouchedFiles, preSubject.brief.writeScope)
+			: undefined;
+	const workerReworkResponse = canAttemptAutoRework
+		? extractReworkResponseFromDeliverable(preSubject?.deliverablePath)
+		: undefined;
+	const autoDecision = canAttemptAutoRework
+		? evaluateAutoReworkEscalation({
+				trigger: options.verdictStatus as "changes_required" | "gaps_found",
+				policy: autoPolicy,
+				usedRounds: preSubject?.autoRework?.count ?? 0,
+				currentSignature: reviewSig,
+				lastSignature: preSubject?.autoRework?.lastSignature,
+				...(outOfScopeFiles?.length ? { outOfScopeFiles } : {}),
+				reviewText: options.reviewBody || options.reviewSummary,
+				workerReworkResponse,
+			})
+		: undefined;
+
+	const reasonSummary = options.reviewSummary ? `: ${options.reviewSummary}` : "";
+	const fallbackBlockReason = nonVerdictBlock
+		? (options.reviewSummary ?? (options.verdictStatus === "failed" ? "reviewer failed" : "reviewer produced no verdict"))
+		: `${options.verdictStatus} by ${options.reviewerLabel}${reasonSummary}`;
+
 	const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 		const subject = tasks.get(options.subjectTaskId);
 		if (!subject || subject.state !== "pending_review" || !subject.acceptanceState) return undefined;
@@ -790,27 +1074,91 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 				reviewer: options.reviewer,
 				updatedAt: Date.now(),
 			};
-		} else {
-			const reasonSummary = options.reviewSummary ? `: ${options.reviewSummary}` : "";
+			bumpTaskStateRevision(subject);
+			markDirty();
+			return { rec: { ...subject }, state: subject.acceptanceState, autoReworked: false as const };
+		}
+
+		if (autoDecision?.allow && canAttemptAutoRework) {
+			const nextRound = (subject.autoRework?.count ?? 0) + 1;
+			subject.autoRework = {
+				count: nextRound,
+				...(reviewSig ? { lastSignature: reviewSig } : {}),
+				preferredReviewer: options.reviewer,
+			};
 			subject.acceptanceState = {
 				...subject.acceptanceState,
-				stage: "blocked",
+				stage: "verifying",
 				reviewTaskId: options.reviewTaskId,
 				reviewer: options.reviewer,
-				blockReason: nonVerdictBlock
-					? (options.reviewSummary ?? (options.verdictStatus === "failed" ? "reviewer failed" : "reviewer produced no verdict"))
-					: `${options.verdictStatus} by ${options.reviewerLabel}${reasonSummary}`,
+				autoReworkCount: nextRound,
 				updatedAt: Date.now(),
 			};
+			markDirty();
+			return { rec: { ...subject }, state: subject.acceptanceState, autoReworked: true as const, nextRound };
 		}
+
+		const escalationReason =
+			canAttemptAutoRework && autoPolicy.maxRounds > 0 ? autoDecision?.reason : undefined;
+		subject.acceptanceState = {
+			...subject.acceptanceState,
+			stage: "blocked",
+			reviewTaskId: options.reviewTaskId,
+			reviewer: options.reviewer,
+			blockReason: fallbackBlockReason,
+			...(escalationReason ? { autoReworkEscalationReason: escalationReason } : {}),
+			updatedAt: Date.now(),
+		};
 		bumpTaskStateRevision(subject);
 		markDirty();
-		return { rec: { ...subject }, state: subject.acceptanceState };
+		return { rec: { ...subject }, state: subject.acceptanceState, autoReworked: false as const };
 	});
 	if (!mutated.applied || !mutated.value) return undefined;
 	hooks.onChange();
+
 	const rec = mutated.value.rec;
 	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
+
+	if (mutated.value.autoReworked) {
+		const owner = resolveAcceptanceRouteOwner(host, rec);
+		const version = mutated.value.state.forVersion;
+		const round = mutated.value.nextRound;
+		const prompt = buildAutoReworkPromptForReviewRejection({
+			taskId: rec.taskId,
+			version,
+			round,
+			maxRounds: autoPolicy.maxRounds,
+			reviewerLabel: options.reviewerLabel,
+			verdictStatus: options.verdictStatus as "changes_required" | "gaps_found",
+			...(options.reviewSummary ? { reviewSummary: options.reviewSummary } : {}),
+			...(options.reviewBody ? { reviewBody: options.reviewBody } : {}),
+			...(options.reportPath ? { reportPath: options.reportPath } : {}),
+		});
+		void Promise.resolve()
+			.then(() =>
+				dispatchAutomatedAcceptanceRework(host, hooks, {
+					owner,
+					taskId: rec.taskId,
+					version,
+					round,
+					maxRounds: autoPolicy.maxRounds,
+					trigger: options.verdictStatus as "changes_required" | "gaps_found",
+					prompt,
+					fallbackBlockReason,
+					targetDir: delivery.targetDir,
+				}),
+			)
+			.catch((error) => {
+				appendCrashLog({
+					source: "acceptance-auto-rework",
+					cwd: host.cwd,
+					summary: `automated rework error for ${rec.taskId}: ${(error as Error).message}`,
+					error,
+				});
+			});
+		return { autoReworked: true, state: mutated.value.state };
+	}
+
 	const hasWorktree = delivery.isolated;
 	const driftReport = computeIntegrationDrift({
 		worktreePath: delivery.record?.path,

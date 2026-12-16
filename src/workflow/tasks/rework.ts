@@ -701,6 +701,7 @@ export async function reworkTaskForHost(
 	text: string,
 	signal?: AbortSignal,
 	actorGeneration?: number,
+	options?: { automated?: boolean },
 ): Promise<ReworkTaskResult> {
 	if (signal?.aborted) return { ok: false, status: "blocked", message: "rework_task was cancelled." };
 	host.reload();
@@ -951,6 +952,7 @@ export async function reworkTaskForHost(
 				captureAdoptedVerdict(rec);
 				delete rec.reviewVerdict;
 				delete rec.acceptanceState;
+				if (!options?.automated) delete rec.autoRework;
 				delete rec.deliveredAt;
 				delete rec.mergedAt;
 				delete rec.droppedUnmergedAt;
@@ -1033,6 +1035,7 @@ export async function reworkTaskForHost(
 				captureAdoptedVerdict(rec);
 				delete rec.reviewVerdict;
 				delete rec.acceptanceState;
+				if (!options?.automated) delete rec.autoRework;
 				delete rec.deliveredAt;
 				delete rec.mergedAt;
 				delete rec.droppedUnmergedAt;

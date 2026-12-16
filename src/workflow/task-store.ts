@@ -110,6 +110,12 @@ export interface UnifiedTaskRecord {
 	acceptance?: TaskAcceptanceSpec;
 	/** Live post-delivery acceptance pipeline status for the latest delivered version (`forVersion === deliverableVersion`). */
 	acceptanceState?: TaskAcceptanceState;
+	/** Durable automated-acceptance rework tracking (preserved across automated rework rounds; cleared on manual superior rework). */
+	autoRework?: {
+		count: number;
+		lastSignature?: string;
+		preferredReviewer?: string;
+	};
 	/** Objective first-round programmatic check result (`true` = all checks passed on v1, `false` = failed on v1). Preserved across rework rounds. */
 	firstCheckPassed?: boolean;
 	/** Timestamp (ms) when this task's isolated worktree was merged into its target branch (`worktree merge` or `finish_task({ merge: true })`). */
@@ -835,6 +841,28 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				const normAcceptanceState = normalizeAcceptanceStateLenient(entry.acceptanceState);
 				if (normAcceptanceState) rec.acceptanceState = normAcceptanceState;
 				else delete rec.acceptanceState;
+				if (entry.autoRework && typeof entry.autoRework === "object" && !Array.isArray(entry.autoRework)) {
+					const ar = entry.autoRework as Record<string, unknown>;
+					const count =
+						typeof ar.count === "number" && Number.isFinite(ar.count) && ar.count > 0 ? Math.floor(ar.count) : 0;
+					const lastSignature =
+						typeof ar.lastSignature === "string" && ar.lastSignature.trim() ? ar.lastSignature.trim() : undefined;
+					const preferredReviewer =
+						typeof ar.preferredReviewer === "string" && ar.preferredReviewer.trim()
+							? ar.preferredReviewer.trim()
+							: undefined;
+					if (count > 0 || preferredReviewer) {
+						rec.autoRework = {
+							count,
+							...(lastSignature ? { lastSignature } : {}),
+							...(preferredReviewer ? { preferredReviewer } : {}),
+						};
+					} else {
+						delete rec.autoRework;
+					}
+				} else {
+					delete rec.autoRework;
+				}
 				if (typeof entry.firstCheckPassed === "boolean") rec.firstCheckPassed = entry.firstCheckPassed;
 				else delete rec.firstCheckPassed;
 				const normPhaseTs = (val: unknown): number | undefined =>

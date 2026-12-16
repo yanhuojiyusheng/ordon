@@ -12,6 +12,23 @@ export type AcceptanceReviewMode = (typeof ACCEPTANCE_REVIEW_MODES)[number];
 export const ACCEPTANCE_INTEGRATION_MODES = ["never", "on-overlap", "always"] as const;
 export type AcceptanceIntegrationMode = (typeof ACCEPTANCE_INTEGRATION_MODES)[number];
 
+export const ACCEPTANCE_AUTO_REWORK_TRIGGERS = ["check_failed", "changes_required", "gaps_found"] as const;
+export type AcceptanceAutoReworkTrigger = (typeof ACCEPTANCE_AUTO_REWORK_TRIGGERS)[number];
+
+export const MAX_AUTO_REWORK_ROUNDS = 5;
+export const DEFAULT_AUTO_REWORK_MAX_ROUNDS = 2;
+export const DEFAULT_AUTO_REWORK_TRIGGERS: readonly AcceptanceAutoReworkTrigger[] = [
+	"check_failed",
+	"changes_required",
+];
+
+export interface TaskAcceptanceAutoReworkSpec {
+	/** Maximum automated rework rounds before escalating to the superior (`0` = disabled; `1..5`). */
+	maxRounds: number;
+	/** Failure/verdict conditions eligible for automatic rework (default `["check_failed", "changes_required"]`). */
+	on?: AcceptanceAutoReworkTrigger[];
+}
+
 export interface TaskAcceptanceSpec {
 	/** Verification shell commands run automatically in the frozen worktree after `deliver` (max 8; never `git push`). */
 	checks?: string[];
@@ -33,6 +50,13 @@ export interface TaskAcceptanceSpec {
 	 * - `"never"`: report `[Integration Drift]` without running candidate trial-merge checks.
 	 */
 	integration?: AcceptanceIntegrationMode;
+	/**
+	 * Automatic rework policy when post-delivery checks or formal review fail with an actionable issue:
+	 * - omitted: uses project `config.acceptance.defaultAutoReworkMaxRounds` (default `2`) and `["check_failed", "changes_required"]`;
+	 * - `false` or `{ maxRounds: 0 }`: disable automatic rework and escalate immediately to the superior;
+	 * - `{ maxRounds: 1..5, on?: ("check_failed" | "changes_required" | "gaps_found")[] }`: override defaults.
+	 */
+	autoRework?: false | TaskAcceptanceAutoReworkSpec;
 }
 
 export interface AcceptancePolicyConfig {
@@ -46,6 +70,8 @@ export interface AcceptancePolicyConfig {
 	exemptMaxFiles: number;
 	/** Optional additional repo-relative glob patterns whose exclusive edits are exempt under `"auto"`. */
 	exemptGlobs?: string[];
+	/** Default max automated rework rounds for tasks in the acceptance pipeline (`0` = off, `1..5`, default `2`). */
+	defaultAutoReworkMaxRounds?: number;
 }
 
 export interface AcceptanceCheckSummaryEntry {
@@ -100,6 +126,10 @@ export interface TaskAcceptanceState {
 	integrationChecks?: AcceptanceCheckResult[];
 	/** Conflicting file paths reported if the trial merge failed with a merge conflict. */
 	integrationConflictFiles?: string[];
+	/** Automated rework rounds completed so far for this task. */
+	autoReworkCount?: number;
+	/** Why automatic rework stopped or was skipped and escalated to the superior. */
+	autoReworkEscalationReason?: string;
 	startedAt: number;
 	updatedAt: number;
 }
@@ -129,6 +159,7 @@ export const MAX_ACCEPTANCE_EXEMPT_GLOBS = 16;
 
 const REVIEW_MODE_SET = new Set<string>(ACCEPTANCE_REVIEW_MODES);
 const INTEGRATION_MODE_SET = new Set<string>(ACCEPTANCE_INTEGRATION_MODES);
+const AUTO_REWORK_TRIGGER_SET = new Set<string>(ACCEPTANCE_AUTO_REWORK_TRIGGERS);
 const INTEGRATION_STATUS_SET = new Set<string>(["not_needed", "passed", "conflict", "failed"]);
 const RUN_STAGE_SET = new Set<string>(["verifying", "waiting_reviewer", "reviewing", "ready", "blocked"]);
 const GIT_PUSH_RE = /(?:^|[\s;|&`(])git(?:\s+-[^\s]+)*\s+push\b/i;
@@ -139,6 +170,10 @@ export function isAcceptanceReviewMode(value: unknown): value is AcceptanceRevie
 
 export function isAcceptanceIntegrationMode(value: unknown): value is AcceptanceIntegrationMode {
 	return typeof value === "string" && INTEGRATION_MODE_SET.has(value);
+}
+
+export function isAcceptanceAutoReworkTrigger(value: unknown): value is AcceptanceAutoReworkTrigger {
+	return typeof value === "string" && AUTO_REWORK_TRIGGER_SET.has(value);
 }
 
 /** Strict normalization used at tool / `create_task` entry points (throws descriptive errors on malformed input). */
@@ -201,15 +236,55 @@ export function normalizeTaskAcceptanceStrict(raw: unknown): TaskAcceptanceSpec 
 		integration = obj.integration;
 	}
 
+	let autoRework: false | TaskAcceptanceAutoReworkSpec | undefined;
+	if (obj.autoRework !== undefined) {
+		if (obj.autoRework === false) {
+			autoRework = false;
+		} else if (typeof obj.autoRework === "object" && obj.autoRework !== null && !Array.isArray(obj.autoRework)) {
+			const ar = obj.autoRework as Record<string, unknown>;
+			if (
+				typeof ar.maxRounds !== "number" ||
+				!Number.isFinite(ar.maxRounds) ||
+				!Number.isInteger(ar.maxRounds) ||
+				ar.maxRounds < 0 ||
+				ar.maxRounds > MAX_AUTO_REWORK_ROUNDS
+			) {
+				throw new Error(`acceptance.autoRework.maxRounds must be an integer between 0 and ${MAX_AUTO_REWORK_ROUNDS}.`);
+			}
+			let on: AcceptanceAutoReworkTrigger[] | undefined;
+			if (ar.on !== undefined) {
+				if (!Array.isArray(ar.on)) {
+					throw new Error(
+						`acceptance.autoRework.on must be an array of ${ACCEPTANCE_AUTO_REWORK_TRIGGERS.join(" | ")}.`,
+					);
+				}
+				const cleanedOn: AcceptanceAutoReworkTrigger[] = [];
+				for (const item of ar.on) {
+					if (!isAcceptanceAutoReworkTrigger(item)) {
+						throw new Error(
+							`acceptance.autoRework.on entries must be one of ${ACCEPTANCE_AUTO_REWORK_TRIGGERS.join(" | ")} (got ${JSON.stringify(item)}).`,
+						);
+					}
+					if (!cleanedOn.includes(item)) cleanedOn.push(item);
+				}
+				if (cleanedOn.length > 0) on = cleanedOn;
+			}
+			autoRework = ar.maxRounds === 0 ? false : { maxRounds: ar.maxRounds, ...(on?.length ? { on } : {}) };
+		} else {
+			throw new Error("acceptance.autoRework must be false or an object { maxRounds, on? }.");
+		}
+	}
+
 	if (reviewer && review === "none") {
 		throw new Error('acceptance cannot set both reviewer and review: "none".');
 	}
-	if (!checks?.length && !review && !reviewer && !integration) return undefined;
+	if (!checks?.length && !review && !reviewer && !integration && autoRework === undefined) return undefined;
 	return {
 		...(checks?.length ? { checks } : {}),
 		...(review ? { review } : reviewer ? { review: "required" } : {}),
 		...(reviewer ? { reviewer } : {}),
 		...(integration ? { integration } : {}),
+		...(autoRework !== undefined ? { autoRework } : {}),
 	};
 }
 
@@ -229,12 +304,30 @@ export function normalizeTaskAcceptanceLenient(raw: unknown): TaskAcceptanceSpec
 	const review = isAcceptanceReviewMode(obj.review) ? obj.review : undefined;
 	const reviewer = typeof obj.reviewer === "string" && obj.reviewer.trim() ? obj.reviewer.trim() : undefined;
 	const integration = isAcceptanceIntegrationMode(obj.integration) ? obj.integration : undefined;
-	if (!checks?.length && !review && !reviewer && !integration) return undefined;
+	let autoRework: false | TaskAcceptanceAutoReworkSpec | undefined;
+	if (obj.autoRework === false) {
+		autoRework = false;
+	} else if (typeof obj.autoRework === "object" && obj.autoRework !== null && !Array.isArray(obj.autoRework)) {
+		const ar = obj.autoRework as Record<string, unknown>;
+		if (typeof ar.maxRounds === "number" && Number.isFinite(ar.maxRounds) && ar.maxRounds >= 0) {
+			const clamped = Math.min(MAX_AUTO_REWORK_ROUNDS, Math.floor(ar.maxRounds));
+			if (clamped === 0) {
+				autoRework = false;
+			} else {
+				const on = Array.isArray(ar.on)
+					? [...new Set(ar.on.filter(isAcceptanceAutoReworkTrigger))]
+					: undefined;
+				autoRework = { maxRounds: clamped, ...(on?.length ? { on } : {}) };
+			}
+		}
+	}
+	if (!checks?.length && !review && !reviewer && !integration && autoRework === undefined) return undefined;
 	return {
 		...(checks?.length ? { checks } : {}),
 		...(review ? { review } : {}),
 		...(reviewer ? { reviewer } : {}),
 		...(integration ? { integration } : {}),
+		...(autoRework !== undefined ? { autoRework } : {}),
 	};
 }
 
@@ -317,6 +410,12 @@ export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceSta
 			: {}),
 		...(integrationChecks.length > 0 ? { integrationChecks } : {}),
 		...(integrationConflictFiles?.length ? { integrationConflictFiles } : {}),
+		...(typeof obj.autoReworkCount === "number" && Number.isFinite(obj.autoReworkCount) && obj.autoReworkCount > 0
+			? { autoReworkCount: Math.floor(obj.autoReworkCount) }
+			: {}),
+		...(typeof obj.autoReworkEscalationReason === "string" && obj.autoReworkEscalationReason.trim()
+			? { autoReworkEscalationReason: obj.autoReworkEscalationReason.trim() }
+			: {}),
 		startedAt: typeof obj.startedAt === "number" && Number.isFinite(obj.startedAt) ? obj.startedAt : 0,
 		updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
 	};
@@ -450,6 +549,132 @@ export function resolveEffectiveIntegrationMode(
 	return "never";
 }
 
+export interface EffectiveAutoReworkPolicy {
+	maxRounds: number;
+	on: AcceptanceAutoReworkTrigger[];
+}
+
+/**
+ * Resolve effective automatic rework policy for a task in the acceptance pipeline.
+ * Defaults to project `defaultAutoReworkMaxRounds` (default `2`) and `["check_failed", "changes_required"]`
+ * unless the superior explicitly overrides or disables it via `acceptance.autoRework`.
+ */
+export function resolveEffectiveAutoRework(
+	spec: TaskAcceptanceSpec | undefined,
+	policy: AcceptancePolicyConfig | undefined,
+): EffectiveAutoReworkPolicy {
+	if (spec?.autoRework === false) {
+		return { maxRounds: 0, on: [] };
+	}
+	if (spec?.autoRework) {
+		const maxRounds = Math.min(MAX_AUTO_REWORK_ROUNDS, Math.max(0, Math.floor(spec.autoRework.maxRounds)));
+		const on = spec.autoRework.on?.length ? [...spec.autoRework.on] : [...DEFAULT_AUTO_REWORK_TRIGGERS];
+		return { maxRounds, on };
+	}
+	const rawDefault = policy?.defaultAutoReworkMaxRounds;
+	const maxRounds =
+		typeof rawDefault === "number" && Number.isFinite(rawDefault)
+			? Math.min(MAX_AUTO_REWORK_ROUNDS, Math.max(0, Math.floor(rawDefault)))
+			: DEFAULT_AUTO_REWORK_MAX_ROUNDS;
+	return { maxRounds, on: maxRounds > 0 ? [...DEFAULT_AUTO_REWORK_TRIGGERS] : [] };
+}
+
+const REVIEWER_EXPLICIT_ESCALATE_RE =
+	/(?:^|\n)\s*(?:[-*•#`*\[\s]*)?(?:escalat(?:e|ed|ing)\s*:|\[escalate\b|needs_boss\b|升级\s*[:：])/i;
+
+const REVIEWER_SEMANTIC_ESCALATE_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+	{
+		label: "architecture decision",
+		re: /\b(?:architecture decision|architectural decision|design decision|breaking (?:api|contract|schema) change)\b|架构决策|架构调整|重大设计决策/i,
+	},
+	{
+		label: "scope or requirement change",
+		re: /\b(?:expand(?:ing)? scope|scope change|out of scope|requirement change|change(?:s|d)? (?:original )?requirements?|re-?scope)\b|扩大(?:修改)?范围|变更需求|需求变更|修改原始需求/i,
+	},
+	{
+		label: "cross-department dependency",
+		re: /\b(?:cross-?department(?:al)?|cross-?dept)\b|跨部门/i,
+	},
+	{
+		label: "superior arbitration requested",
+		re: /\b(?:needs? boss|escalat(?:e|ing) to boss|boss decision|disagree(?:ment)? with (?:worker|reviewer))\b|需要\s*boss|交由\s*boss|升级给\s*boss|存在分歧/i,
+	},
+];
+
+const WORKER_DISAGREEMENT_RE =
+	/\b(?:disagree|escalat(?:e|ing) to boss|needs? boss|out of scope|scope change|requirement change|architecture decision|cannot fix without)\b|存在分歧|不同意|需要\s*boss|交由\s*boss|扩大(?:修改)?范围|需求变更|架构决策/i;
+
+/** Detect whether a reviewer report explicitly asks for superior escalation or flags architecture/scope/cross-dept decisions. */
+export function detectReviewerEscalation(reviewText: string | undefined): string | undefined {
+	if (!reviewText || !reviewText.trim()) return undefined;
+	if (REVIEWER_EXPLICIT_ESCALATE_RE.test(reviewText)) {
+		return "explicit Escalate marker";
+	}
+	for (const pattern of REVIEWER_SEMANTIC_ESCALATE_PATTERNS) {
+		if (pattern.re.test(reviewText)) {
+			return pattern.label;
+		}
+	}
+	return undefined;
+}
+
+/** Detect whether a worker's `reworkResponse` signals disagreement or requests superior scope/architecture arbitration. */
+export function detectWorkerDisagreement(reworkResponse: string | undefined): boolean {
+	if (!reworkResponse || !reworkResponse.trim()) return false;
+	return WORKER_DISAGREEMENT_RE.test(reworkResponse);
+}
+
+export interface AutoReworkEscalationInput {
+	trigger: AcceptanceAutoReworkTrigger;
+	policy: EffectiveAutoReworkPolicy;
+	usedRounds: number;
+	currentSignature?: string;
+	lastSignature?: string;
+	outOfScopeFiles?: readonly string[];
+	reviewText?: string;
+	workerReworkResponse?: string;
+}
+
+export interface AutoReworkDecision {
+	allow: boolean;
+	reason?: string;
+}
+
+/**
+ * Pure guardrail deciding whether a failed acceptance check or review rejection can safely enter
+ * an automated worker rework loop, or must immediately escalate to the superior (`[ACCEPT BLOCKED]`).
+ */
+export function evaluateAutoReworkEscalation(input: AutoReworkEscalationInput): AutoReworkDecision {
+	if (input.policy.maxRounds <= 0) {
+		return { allow: false, reason: "auto-rework disabled" };
+	}
+	if (!input.policy.on.includes(input.trigger)) {
+		return { allow: false, reason: `trigger "${input.trigger}" not enabled for auto-rework` };
+	}
+	if (input.usedRounds >= input.policy.maxRounds) {
+		return { allow: false, reason: `auto-rework limit reached (${input.usedRounds}/${input.policy.maxRounds})` };
+	}
+	if (input.outOfScopeFiles && input.outOfScopeFiles.length > 0) {
+		return {
+			allow: false,
+			reason: `out-of-scope edits outside writeScope (${input.outOfScopeFiles.slice(0, 3).join(", ")})`,
+		};
+	}
+	if (input.currentSignature && input.lastSignature && input.currentSignature === input.lastSignature) {
+		return { allow: false, reason: "repeated identical failure across consecutive auto-rework rounds" };
+	}
+	if (input.trigger === "changes_required" || input.trigger === "gaps_found") {
+		const escalation = detectReviewerEscalation(input.reviewText);
+		if (escalation) {
+			return { allow: false, reason: `reviewer escalated to superior (${escalation})` };
+		}
+		if (detectWorkerDisagreement(input.workerReworkResponse)) {
+			return { allow: false, reason: "disagreement or escalation flagged between worker and reviewer" };
+		}
+	}
+	return { allow: true };
+}
+
 /** Render a structured `[Integration Drift]` block when base advancement affects or overlaps this task. Returns `""` when no drift exists. */
 export function formatIntegrationDriftBlock(report: IntegrationDriftReport | undefined): string {
 	if (!report) return "";
@@ -573,6 +798,17 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 					? `CONFLICT${input.state.integrationConflictFiles?.length ? ` (${input.state.integrationConflictFiles.slice(0, 3).join(", ")})` : ""}`
 					: "FAIL";
 		rows.push(["Integration", intLabel]);
+	}
+
+	if (input.state.autoReworkCount && input.state.autoReworkCount > 0) {
+		const n = input.state.autoReworkCount;
+		rows.push([
+			"Auto-rework",
+			isBlocked ? `${n} round${n === 1 ? "" : "s"} attempted` : `${n} round${n === 1 ? "" : "s"} resolved`,
+		]);
+	}
+	if (isBlocked && input.state.autoReworkEscalationReason) {
+		rows.push(["Escalated", input.state.autoReworkEscalationReason]);
 	}
 
 	rows.push(["Drift", input.driftReport?.summary ?? input.driftText]);

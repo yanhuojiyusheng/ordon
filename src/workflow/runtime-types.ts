@@ -443,7 +443,14 @@ export interface RuntimeHost {
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
-	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal, actorGeneration?: number): Promise<ReworkTaskResult>;
+	reworkTask(
+		from: string,
+		taskId: string,
+		text: string,
+		signal?: AbortSignal,
+		actorGeneration?: number,
+		options?: { automated?: boolean },
+	): Promise<ReworkTaskResult>;
 	finishTask(
 		actor: string,
 		taskId: string,
@@ -666,8 +673,10 @@ export interface RuntimeHost {
 		reviewerLabel: string;
 		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found";
 		reviewSummary?: string;
+		reviewBody?: string;
 		reportPath?: string;
-	}): { cardText?: string; state?: TaskAcceptanceState } | undefined;
+		skipAutoRework?: boolean;
+	}): { cardText?: string; state?: TaskAcceptanceState; autoReworked?: boolean } | undefined;
 	/** Auto-dispatch any tasks parked in `acceptanceState.stage === "waiting_reviewer"` once an eligible reviewer becomes idle. */
 	drainWaitingAcceptanceReviewers(): void;
 	/** Abort any in-flight acceptance checks for `taskId`. */

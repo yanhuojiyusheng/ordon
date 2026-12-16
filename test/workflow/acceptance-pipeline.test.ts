@@ -205,6 +205,7 @@ it("config and settings CLI persist acceptance policy fields", () => {
 			exemptDocsOnly: false,
 			exemptMaxLines: 35,
 			exemptMaxFiles: 4,
+			defaultAutoReworkMaxRounds: 2,
 			exemptGlobs: ["*.md", "docs/**"],
 		});
 	} finally {
@@ -384,6 +385,7 @@ it("E2E check failure (A1): failing check skips reviewer, marks BLOCKED, logs re
 				"node -e 'const fs = require(\"fs\"); if (!fs.readFileSync(\"src/store.ts\",\"utf8\").includes(\"version = 2\")) { console.error(\"AssertionError: token ghp_1234567890abcdef1234567890abcdef1234\"); process.exit(1); }'",
 			],
 			review: "none",
+			autoRework: false,
 		},
 	});
 
@@ -694,7 +696,7 @@ it("E2E review text without deliver settles acceptance (R1): Blocks subject and 
 
 	const task = await rt.createTask("hai", "Implement guarded feature", undefined, undefined, {
 		isolate: true,
-		acceptance: { review: "required" },
+		acceptance: { review: "required", autoRework: false },
 	});
 	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
 	writeFileSync(join(boundDirs.get("hai")!, "src/store.ts"), "export const version = 7;\n", "utf8");
@@ -982,7 +984,7 @@ it("E2E v1 multi-check partial failure records firstCheckPassed false", async ()
 
 	const task = await rt.createTask("hai", "Partial check failure", undefined, undefined, {
 		isolate: true,
-		acceptance: { checks: ["true", "false"], review: "none" },
+		acceptance: { checks: ["true", "false"], review: "none", autoRework: false },
 	});
 	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
 	const fields = { summary: "Partial failure" };

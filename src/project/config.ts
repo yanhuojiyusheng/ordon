@@ -11,8 +11,10 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import {
+	DEFAULT_AUTO_REWORK_MAX_ROUNDS,
 	isAcceptanceReviewMode,
 	MAX_ACCEPTANCE_EXEMPT_GLOBS,
+	MAX_AUTO_REWORK_ROUNDS,
 	type AcceptanceReviewMode,
 } from "../workflow/acceptance.js";
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
@@ -324,11 +326,18 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 			].slice(0, MAX_ACCEPTANCE_EXEMPT_GLOBS);
 			exemptGlobs = cleaned.length > 0 ? cleaned : undefined;
 		}
+		const defaultAutoReworkMaxRounds =
+			typeof rawAcc.defaultAutoReworkMaxRounds === "number" &&
+			Number.isFinite(rawAcc.defaultAutoReworkMaxRounds) &&
+			rawAcc.defaultAutoReworkMaxRounds >= 0
+				? Math.min(MAX_AUTO_REWORK_ROUNDS, Math.floor(rawAcc.defaultAutoReworkMaxRounds))
+				: (fallback.defaultAutoReworkMaxRounds ?? DEFAULT_AUTO_REWORK_MAX_ROUNDS);
 		return {
 			defaultReview,
 			exemptDocsOnly,
 			exemptMaxLines,
 			exemptMaxFiles,
+			defaultAutoReworkMaxRounds,
 			...(exemptGlobs?.length ? { exemptGlobs } : {}),
 		};
 	};
@@ -494,6 +503,7 @@ export interface ConfigPatch {
 		exemptMaxLines?: number;
 		exemptMaxFiles?: number;
 		exemptGlobs?: string[] | null;
+		defaultAutoReworkMaxRounds?: number;
 	};
 	view?: {
 		motion?: "on" | "off";
@@ -625,6 +635,16 @@ function applyConfigPatch(
 			if (cleaned.length > 0) prevAcc.exemptGlobs = cleaned;
 			else if (clearWithNull) prevAcc.exemptGlobs = null;
 			else delete prevAcc.exemptGlobs;
+		}
+		if (
+			typeof patch.acceptance.defaultAutoReworkMaxRounds === "number" &&
+			Number.isFinite(patch.acceptance.defaultAutoReworkMaxRounds) &&
+			patch.acceptance.defaultAutoReworkMaxRounds >= 0
+		) {
+			prevAcc.defaultAutoReworkMaxRounds = Math.min(
+				MAX_AUTO_REWORK_ROUNDS,
+				Math.floor(patch.acceptance.defaultAutoReworkMaxRounds),
+			);
 		}
 		next.acceptance = prevAcc;
 	}

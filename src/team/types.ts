@@ -400,5 +400,6 @@ export const DEFAULT_CONFIG: StewardConfig = {
 		exemptDocsOnly: true,
 		exemptMaxLines: 20,
 		exemptMaxFiles: 2,
+		defaultAutoReworkMaxRounds: 2,
 	},
 };

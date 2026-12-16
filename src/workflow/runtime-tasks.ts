@@ -510,12 +510,13 @@ export class TaskController {
 		text: string,
 		signal?: AbortSignal,
 		actorGeneration?: number,
+		options?: { automated?: boolean },
 	): Promise<ReworkTaskResult> {
 		return reworkTaskForHost(
 			this.host,
 			{
 				reloadAssignedTasks: (force) => this.reloadAssignedTasks(force),
-				mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
+				mutateAssignedTasks: (mutate, opts) => this.mutateAssignedTasks(mutate, opts),
 				assignedTasksOf: (name) => this.assignedTasksOf(name),
 				newPendingTask: (t, txt, a, s, i, f, ro, ws) => this.newPendingTask(t, txt, a, s, i, f, ro, ws),
 				queueTask: (id, p, r, opts) => this.queueTask(id, p, r, opts),
@@ -527,6 +528,7 @@ export class TaskController {
 			text,
 			signal,
 			actorGeneration,
+			options,
 		);
 	}
 

@@ -1107,6 +1107,7 @@ export function settleTaskOutcomeForHost(
 	const who = host.codenameOf(target);
 	// A linked review task can settle without a `deliver` RPC: either its turn ends with review text (auto-closed) or its turn fails. Settle the subject's acceptance state so it never hangs in `reviewing`.
 	let linkedAcceptanceCard: { cardText: string; subjectTaskId: string } | undefined;
+	let linkedAutoReworked = false;
 	if (!host.closing && !alreadyReportedDone && assigned.reviewOf) {
 		// `failed` / `no_verdict` are non-verdict blocked outcomes handled by the pipeline; RuntimeHost's narrow signature is widened in accept*.ts.
 		type LinkedSettlement = Omit<Parameters<RuntimeHost["onLinkedReviewSettledForAcceptance"]>[0], "verdictStatus"> & {
@@ -1145,9 +1146,11 @@ export function settleTaskOutcomeForHost(
 					: reviewSummary
 						? { reviewSummary }
 						: {}),
+				...(!emptyReviewText ? { reviewBody: reviewText } : {}),
 				reportPath: relative(host.paths.projectRoot, fallbackRoundReportPath),
 			});
-			if (settled?.cardText) linkedAcceptanceCard = { cardText: settled.cardText, subjectTaskId: assigned.reviewOf };
+			if (settled?.autoReworked) linkedAutoReworked = true;
+			else if (settled?.cardText) linkedAcceptanceCard = { cardText: settled.cardText, subjectTaskId: assigned.reviewOf };
 		}
 	}
 	if (!host.closing && !error && reply.trim()) {
@@ -1201,7 +1204,7 @@ export function settleTaskOutcomeForHost(
 	const apiActiveNote = keptActiveOnApiError
 		? `\n\n[steward] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly without rework_task; use finish_task({ taskId: "${taskId}", outcome: "cancelled" }) only to cancel it.`
 		: "";
-	if (!host.closing && !alreadyReportedDone) {
+	if (!host.closing && !alreadyReportedDone && !linkedAutoReworked) {
 		const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
 		host.emitViz({
 			kind: "message",

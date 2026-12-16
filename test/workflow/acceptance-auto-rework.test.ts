@@ -1,0 +1,616 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { loadConfig, patchConfigFile } from "../../src/project/config.js";
+import { stewardPaths } from "../../src/project/paths.js";
+import { hireMembers, saveTeam } from "../../src/team/team.js";
+import { parseSettingCliAssignment } from "../../src/tui/settings.js";
+import {
+	detectReviewerEscalation,
+	detectWorkerDisagreement,
+	evaluateAutoReworkEscalation,
+	formatAcceptanceCard,
+	normalizeTaskAcceptanceLenient,
+	normalizeTaskAcceptanceStrict,
+	resolveEffectiveAutoRework,
+} from "../../src/workflow/acceptance.js";
+import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/deliverable.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
+import { readTaskLedger } from "../../src/workflow/task-store.js";
+
+const tmpDirs: string[] = [];
+const runtimes: StewardRuntime[] = [];
+
+afterEach(async () => {
+	while (runtimes.length > 0) {
+		const rt = runtimes.pop()!;
+		try {
+			await rt.stopAndWait();
+		} catch {
+			// Ignore teardown errors.
+		}
+	}
+	while (tmpDirs.length > 0) {
+		const dir = tmpDirs.pop()!;
+		try {
+			rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Ignore cleanup errors.
+		}
+	}
+});
+
+function gitIn(dir: string, ...args: string[]): string {
+	return execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+}
+
+function freshGitRepo(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), `${prefix}-`));
+	tmpDirs.push(dir);
+	gitIn(dir, "init", "-b", "master");
+	gitIn(dir, "config", "user.name", "Test User");
+	gitIn(dir, "config", "user.email", "test@example.com");
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(join(dir, "README.md"), "# Demo\n", "utf8");
+	writeFileSync(join(dir, "src", "store.ts"), "export const version = 1;\n", "utf8");
+	writeFileSync(join(dir, "src", "other.ts"), "export const other = 1;\n", "utf8");
+	gitIn(dir, "add", ".");
+	gitIn(dir, "commit", "-m", "init");
+	return dir;
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+
+async function waitUntil(pred: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (pred()) return;
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	throw new Error(`Timed out waiting for ${label}`);
+}
+
+function createHarness(
+	dir: string,
+	sessionId: string,
+	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
+) {
+	const bossMessages: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId,
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossMessages.push(text);
+			return true;
+		},
+	});
+	runtimes.push(rt);
+	hireMembers(
+		rt.team,
+		rt.paths,
+		members.map((m) => ({ ...m, department: "" })),
+	);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const turnQueues = new Map<
+		string,
+		Array<{ prompt: string; gate: ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>> }>
+	>();
+	const boundDirs = new Map<string, string>();
+	const promptsByMember = new Map<string, string[]>();
+
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async (name, cwd) => {
+		if (cwd) boundDirs.set(name, cwd);
+	};
+	rt.pool.runTask = async (name, prompt) => {
+		const list = promptsByMember.get(name) ?? [];
+		list.push(prompt);
+		promptsByMember.set(name, list);
+		const gate = deferred<{ status: "done" | "failed"; text: string }>();
+		const q = turnQueues.get(name) ?? [];
+		q.push({ prompt, gate });
+		turnQueues.set(name, q);
+		return await gate.promise;
+	};
+	rt.start();
+
+	const takeTurn = (name: string) => {
+		const q = turnQueues.get(name);
+		if (!q || q.length === 0) return undefined;
+		return q.shift();
+	};
+	const hasTurn = (name: string) => (turnQueues.get(name)?.length ?? 0) > 0;
+
+	return { rt, bossMessages, boundDirs, promptsByMember, takeTurn, hasTurn };
+}
+
+it("pure autoRework normalization, defaults, escalation guardrails, and card rendering", () => {
+	expect(
+		normalizeTaskAcceptanceStrict({
+			checks: ["echo ok"],
+			autoRework: { maxRounds: 3, on: ["check_failed", "changes_required", "gaps_found"] },
+		}),
+	).toEqual({
+		checks: ["echo ok"],
+		autoRework: { maxRounds: 3, on: ["check_failed", "changes_required", "gaps_found"] },
+	});
+	expect(normalizeTaskAcceptanceStrict({ autoRework: false })).toEqual({ autoRework: false });
+	expect(normalizeTaskAcceptanceStrict({ autoRework: { maxRounds: 0 } })).toEqual({ autoRework: false });
+	expect(() => normalizeTaskAcceptanceStrict({ autoRework: { maxRounds: 6 } })).toThrow(/between 0 and 5/);
+	expect(() => normalizeTaskAcceptanceStrict({ autoRework: { maxRounds: 2, on: ["bogus"] } })).toThrow(/must be one of/);
+	expect(normalizeTaskAcceptanceLenient({ autoRework: { maxRounds: 9, on: ["changes_required", "bad"] } })).toEqual({
+		autoRework: { maxRounds: 5, on: ["changes_required"] },
+	});
+
+	// Default ON (2 rounds) when omitted; superior can disable via false or project config 0.
+	expect(resolveEffectiveAutoRework(undefined, undefined)).toEqual({
+		maxRounds: 2,
+		on: ["check_failed", "changes_required"],
+	});
+	expect(resolveEffectiveAutoRework({ autoRework: false }, undefined)).toEqual({ maxRounds: 0, on: [] });
+	expect(
+		resolveEffectiveAutoRework(undefined, {
+			defaultReview: "optional",
+			exemptDocsOnly: true,
+			exemptMaxLines: 20,
+			exemptMaxFiles: 2,
+			defaultAutoReworkMaxRounds: 0,
+		}),
+	).toEqual({ maxRounds: 0, on: [] });
+
+	// Reviewer Escalate: parses as changes_required (blocking merge) AND triggers immediate escalation.
+	expect(parseReviewVerdict("Escalate: architecture decision required on shared lock")).toBe("changes_required");
+	expect(detectReviewerEscalation("Escalate: needs architecture decision")).toBe("explicit Escalate marker");
+	expect(detectReviewerEscalation("Changes Required: this needs an architecture decision before editing")).toBe(
+		"architecture decision",
+	);
+	expect(detectReviewerEscalation("Changes Required: fixing this requires scope change outside module")).toBe(
+		"scope or requirement change",
+	);
+	expect(detectReviewerEscalation("Changes Required: cross-department dependency on billing")).toBe(
+		"cross-department dependency",
+	);
+	expect(detectReviewerEscalation("Changes Required: missing null check on line 42")).toBeUndefined();
+	expect(detectWorkerDisagreement("I disagree with the reviewer; this needs boss decision.")).toBe(true);
+	expect(detectWorkerDisagreement("Added the null check and regression test.")).toBe(false);
+
+	const policy = { maxRounds: 2, on: ["check_failed", "changes_required"] as Array<"check_failed" | "changes_required"> };
+	expect(
+		evaluateAutoReworkEscalation({
+			trigger: "changes_required",
+			policy,
+			usedRounds: 0,
+			reviewText: "Changes Required: handle empty input on line 12",
+		}),
+	).toEqual({ allow: true });
+	expect(
+		evaluateAutoReworkEscalation({
+			trigger: "changes_required",
+			policy,
+			usedRounds: 2,
+			reviewText: "Changes Required: still broken",
+		}),
+	).toEqual({ allow: false, reason: "auto-rework limit reached (2/2)" });
+	expect(
+		evaluateAutoReworkEscalation({
+			trigger: "check_failed",
+			policy,
+			usedRounds: 0,
+			outOfScopeFiles: ["src/other.ts"],
+		}),
+	).toEqual({ allow: false, reason: "out-of-scope edits outside writeScope (src/other.ts)" });
+	expect(
+		evaluateAutoReworkEscalation({
+			trigger: "check_failed",
+			policy,
+			usedRounds: 1,
+			currentSignature: "check_failed:tsc:TS2322",
+			lastSignature: "check_failed:tsc:TS2322",
+		}),
+	).toEqual({ allow: false, reason: "repeated identical failure across consecutive auto-rework rounds" });
+
+	const resolvedCard = formatAcceptanceCard({
+		taskId: "t-ar-1",
+		target: "hai",
+		targetLabel: "Hai",
+		version: 2,
+		hasWorktree: true,
+		state: {
+			forVersion: 2,
+			stage: "ready",
+			checks: [],
+			reviewDecision: "required",
+			reviewer: "yu",
+			autoReworkCount: 1,
+			startedAt: 1,
+			updatedAt: 2,
+		},
+		driftText: "none",
+		reviewerLabel: "Yu",
+	});
+	expect(resolvedCard).toContain("Auto-rework");
+	expect(resolvedCard).toContain("1 round resolved");
+
+	const escalatedCard = formatAcceptanceCard({
+		taskId: "t-ar-2",
+		target: "hai",
+		targetLabel: "Hai",
+		version: 2,
+		hasWorktree: true,
+		state: {
+			forVersion: 2,
+			stage: "blocked",
+			checks: [],
+			reviewDecision: "required",
+			reviewer: "yu",
+			autoReworkCount: 2,
+			autoReworkEscalationReason: "auto-rework limit reached (2/2)",
+			blockReason: "changes_required by Yu: still missing check",
+			startedAt: 1,
+			updatedAt: 2,
+		},
+		driftText: "none",
+		reviewerLabel: "Yu",
+	});
+	expect(escalatedCard).toContain("Auto-rework");
+	expect(escalatedCard).toContain("2 rounds attempted");
+	expect(escalatedCard).toContain("Escalated");
+	expect(escalatedCard).toContain("auto-rework limit reached (2/2)");
+});
+
+it("config and settings CLI persist acceptance.defaultAutoReworkMaxRounds (default 2)", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-ar-cfg-"));
+	tmpDirs.push(dir);
+	const prevGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
+	try {
+		const paths = stewardPaths(dir);
+		expect(loadConfig(paths).acceptance.defaultAutoReworkMaxRounds).toBe(2);
+
+		const offRes = parseSettingCliAssignment("acceptance.defaultAutoReworkMaxRounds", "off");
+		expect(offRes.ok).toBe(true);
+		if (offRes.ok) patchConfigFile(paths.config, offRes.patch);
+		expect(loadConfig(paths).acceptance.defaultAutoReworkMaxRounds).toBe(0);
+
+		const threeRes = parseSettingCliAssignment("acceptance.defaultAutoReworkMaxRounds", "3");
+		expect(threeRes.ok).toBe(true);
+		if (threeRes.ok) patchConfigFile(paths.config, threeRes.patch);
+		expect(loadConfig(paths).acceptance.defaultAutoReworkMaxRounds).toBe(3);
+
+		expect(parseSettingCliAssignment("acceptance.defaultAutoReworkMaxRounds", "6").ok).toBe(false);
+	} finally {
+		if (prevGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+		else process.env.PI_STEWARD_GLOBAL_CONFIG = prevGlobal;
+	}
+});
+
+it("E2E review auto-rework loop: changes_required reworks worker without waking Boss, re-dispatches same reviewer, and wakes Boss once on approval", async () => {
+	const dir = freshGitRepo("steward-ar-review");
+	const { rt, bossMessages, boundDirs, promptsByMember, takeTurn, hasTurn } = createHarness(dir, "boss-ar-review", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "yu", codename: "Yu", role: "reviewer" },
+		{ name: "lin", codename: "Lin", role: "reviewer" },
+	]);
+
+	// Note: autoRework omitted -> defaults to ON (2 rounds)!
+	const task = await rt.createTask("hai", "Implement store version 2", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			checks: ["node -e 'const fs=require(\"fs\"); if (!fs.readFileSync(\"src/store.ts\",\"utf8\").includes(\"version = 2\")) process.exit(1)'"],
+			review: "required",
+			reviewer: "yu",
+		},
+	});
+
+	// Round 1: Worker delivers v1 with version = 2 (check passes), reviewer yu requests changes.
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai v1 turn");
+	const haiTurn1 = takeTurn("hai")!;
+	const wtDir = boundDirs.get("hai")!;
+	writeFileSync(join(wtDir, "src", "store.ts"), "export const version = 2;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "ar-del-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Updated version to 2" },
+		body: renderDeliverableBody({ summary: "Updated version to 2" }),
+	});
+	haiTurn1.gate.resolve({ status: "done", text: "done v1" });
+
+	await waitUntil(() => hasTurn("yu"), 8_000, "yu review v1");
+	const yuTurn1 = takeTurn("yu")!;
+	const review1Id = readTaskLedger(rt.paths).get(task.taskId)!.acceptanceState!.reviewTaskId!;
+	const rev1Fields = {
+		summary: "Changes Required: export versionLabel constant in src/store.ts",
+		risks: "P1: src/store.ts:1 missing versionLabel export expected by callers.",
+	};
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "ar-rev-v1",
+		generation: 1,
+		taskId: review1Id,
+		fields: rev1Fields,
+		body: renderDeliverableBody(rev1Fields),
+	});
+	yuTurn1.gate.resolve({ status: "done", text: "changes required" });
+
+	// Worker must automatically receive rework turn WITHOUT waking Boss!
+	await waitUntil(() => hasTurn("hai"), 8_000, "hai auto-rework turn");
+	expect(bossMessages).toEqual([]);
+	const haiTurn2 = takeTurn("hai")!;
+	const reworkText1 = readTaskLedger(rt.paths).get(task.taskId)?.lastReworkText ?? "";
+	expect(reworkText1).toContain("[Auto-rework 1/2");
+	expect(reworkText1).toContain("versionLabel");
+
+	// Worker fixes the review finding and delivers v2 with reworkResponse.
+	writeFileSync(join(wtDir, "src", "store.ts"), 'export const version = 2;\nexport const versionLabel = "v2";\n', "utf8");
+	const v2Fields = {
+		summary: "Added versionLabel export",
+		reworkResponse: "Exported versionLabel in src/store.ts as requested by Yu.",
+	};
+	const delV2Res = await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "ar-del-v2",
+		generation: 1,
+		taskId: task.taskId,
+		expectedVersion: 2,
+		fields: v2Fields,
+		body: renderDeliverableBody(v2Fields),
+	});
+	expect(delV2Res.ok).toBe(true);
+	haiTurn2.gate.resolve({ status: "done", text: "done v2" });
+
+	// Reviewer yu is automatically re-dispatched for v2 with re-review context!
+	await waitUntil(
+		() => hasTurn("yu"),
+		8_000,
+		`yu re-review v2 (state=${JSON.stringify(readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState)} boss=${JSON.stringify(bossMessages)})`,
+	);
+	const yuTurn2 = takeTurn("yu")!;
+	const review2Id = readTaskLedger(rt.paths).get(task.taskId)!.acceptanceState!.reviewTaskId!;
+	expect(readTaskLedger(rt.paths).get(review2Id)?.text ?? "").toContain("automated rework round 1");
+	expect(promptsByMember.get("lin") ?? []).toEqual([]);
+	const rev2Fields = { summary: "Accepted: versionLabel added and verified." };
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "ar-rev-v2",
+		generation: 1,
+		taskId: review2Id,
+		fields: rev2Fields,
+		body: renderDeliverableBody(rev2Fields),
+	});
+	yuTurn2.gate.resolve({ status: "done", text: "accepted" });
+
+	// Boss wakes ONCE with a single crisp [ACCEPT] card showing Auto-rework resolved!
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT]")), 8_000, "final [ACCEPT]");
+	expect(bossMessages).toHaveLength(1);
+	expect(bossMessages[0]).toContain("[ACCEPT]");
+	expect(bossMessages[0]).toContain("Auto-rework");
+	expect(bossMessages[0]).toContain("1 round resolved");
+	expect(bossMessages[0]).toContain("approved by Yu");
+	expect(bossMessages[0]).toContain("Ready to merge");
+});
+
+it("E2E check_failed auto-rework resolves on fix and early-stops on repeated identical failure", async () => {
+	const dir = freshGitRepo("steward-ar-check");
+	const { rt, bossMessages, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-check", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "mu", codename: "Mu", role: "worker" },
+	]);
+
+	// 1. Happy check_failed recovery: v1 fails check -> auto-rework -> v2 fixes -> [ACCEPT]
+	const tRecover = await rt.createTask("hai", "Set version to 2", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			checks: ["node -e 'const fs=require(\"fs\"); if (!fs.readFileSync(\"src/store.ts\",\"utf8\").includes(\"version = 2\")) { console.error(\"ERR_VERSION_MISMATCH\"); process.exit(1); }'"],
+			review: "none",
+		},
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai v1");
+	const haiT1 = takeTurn("hai")!;
+	const haiWt = boundDirs.get("hai")!;
+	writeFileSync(join(haiWt, "src", "store.ts"), "export const version = 99;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-v1",
+		generation: 1,
+		taskId: tRecover.taskId,
+		fields: { summary: "Attempt 1" },
+		body: renderDeliverableBody({ summary: "Attempt 1" }),
+	});
+	haiT1.gate.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => hasTurn("hai"), 8_000, "hai auto-rework on check failure");
+	expect(bossMessages).toEqual([]);
+	const haiT2 = takeTurn("hai")!;
+	const chkReworkText = readTaskLedger(rt.paths).get(tRecover.taskId)?.lastReworkText ?? "";
+	expect(chkReworkText).toContain("[Auto-rework 1/2");
+	expect(chkReworkText).toContain("ERR_VERSION_MISMATCH");
+
+	writeFileSync(join(haiWt, "src", "store.ts"), "export const version = 2;\n", "utf8");
+	const fixFields = { summary: "Fixed version to 2", reworkResponse: "Updated version constant to 2." };
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-v2",
+		generation: 1,
+		taskId: tRecover.taskId,
+		expectedVersion: 2,
+		fields: fixFields,
+		body: renderDeliverableBody(fixFields),
+	});
+	haiT2.gate.resolve({ status: "done", text: "fixed" });
+
+	await waitUntil(() => bossMessages.some((m) => m.includes(tRecover.taskId)), 8_000, "tRecover [ACCEPT]");
+	expect(bossMessages.find((m) => m.includes(tRecover.taskId))).toContain("1 round resolved");
+
+	// 2. Duplicate failure early-stop: v1 fails with ERR_STUCK -> auto-rework 1/3 -> v2 fails identically -> immediate [ACCEPT BLOCKED]!
+	const tStuck = await rt.createTask("mu", "Stuck check task", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			checks: ["node -e 'console.error(\"ERR_STUCK_IDENTICAL\"); process.exit(1)'"],
+			review: "none",
+			autoRework: { maxRounds: 3, on: ["check_failed"] },
+		},
+	});
+	await waitUntil(() => hasTurn("mu"), 5_000, "mu v1");
+	const muT1 = takeTurn("mu")!;
+	await rt.handleMemberRpc("mu", {
+		kind: "deliver",
+		requestId: "stuck-v1",
+		generation: 1,
+		taskId: tStuck.taskId,
+		fields: { summary: "Attempt 1" },
+		body: renderDeliverableBody({ summary: "Attempt 1" }),
+	});
+	muT1.gate.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => hasTurn("mu"), 8_000, "mu auto-rework 1");
+	const muT2 = takeTurn("mu")!;
+	const stuckV2 = { summary: "Attempt 2", reworkResponse: "Retried without changing failing assertion." };
+	await rt.handleMemberRpc("mu", {
+		kind: "deliver",
+		requestId: "stuck-v2",
+		generation: 1,
+		taskId: tStuck.taskId,
+		expectedVersion: 2,
+		fields: stuckV2,
+		body: renderDeliverableBody(stuckV2),
+	});
+	muT2.gate.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(tStuck.taskId)), 8_000, "stuck blocked");
+	const blocked = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(tStuck.taskId))!;
+	expect(blocked).toContain("repeated identical failure");
+	expect(hasTurn("mu")).toBe(false);
+});
+
+it("E2E guardrails escalate immediately on reviewer Escalate:, worker disagreement, and out-of-scope writeScope edits", async () => {
+	const dir = freshGitRepo("steward-ar-guardrails");
+	const { rt, bossMessages, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-guardrails", [
+		{ name: "hai", codename: "Hai", role: "worker" },
+		{ name: "mu", codename: "Mu", role: "worker" },
+		{ name: "yu", codename: "Yu", role: "reviewer" },
+	]);
+
+	// Guardrail 1: Reviewer leads with `Escalate:` -> immediate [ACCEPT BLOCKED], zero auto-rework!
+	const tEsc = await rt.createTask("hai", "Implement feature needing arch call", undefined, undefined, {
+		isolate: true,
+		acceptance: { review: "required", reviewer: "yu", autoRework: { maxRounds: 2 } },
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai start");
+	const haiT1 = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 3;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "esc-v1",
+		generation: 1,
+		taskId: tEsc.taskId,
+		fields: { summary: "Version 3" },
+		body: renderDeliverableBody({ summary: "Version 3" }),
+	});
+	haiT1.gate.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => hasTurn("yu"), 8_000, "yu review esc");
+	const yuT1 = takeTurn("yu")!;
+	const revEscId = readTaskLedger(rt.paths).get(tEsc.taskId)!.acceptanceState!.reviewTaskId!;
+	const escFields = { summary: "Escalate: architecture decision required before merging v3 schema" };
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "esc-rev-1",
+		generation: 1,
+		taskId: revEscId,
+		fields: escFields,
+		body: renderDeliverableBody(escFields),
+	});
+	yuT1.gate.resolve({ status: "done", text: "escalate" });
+
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(tEsc.taskId)), 8_000, "esc blocked");
+	const escCard = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(tEsc.taskId))!;
+	expect(escCard).toContain("Escalated");
+	expect(escCard).toContain("explicit Escalate marker");
+	expect(hasTurn("hai")).toBe(false);
+
+	// Guardrail 2: Worker disagreement in v2 reworkResponse + subsequent review rejection -> immediate [ACCEPT BLOCKED] even with budget left!
+	const tDisagree = await rt.createTask("mu", "Feature with disagreement", undefined, undefined, {
+		isolate: true,
+		acceptance: {
+			review: "required",
+			reviewer: "yu",
+			autoRework: { maxRounds: 3, on: ["changes_required"] },
+		},
+	});
+	await waitUntil(() => hasTurn("mu"), 5_000, "mu start");
+	const muT1 = takeTurn("mu")!;
+	writeFileSync(join(boundDirs.get("mu")!, "src", "store.ts"), "export const version = 4;\n", "utf8");
+	await rt.handleMemberRpc("mu", {
+		kind: "deliver",
+		requestId: "dis-v1",
+		generation: 1,
+		taskId: tDisagree.taskId,
+		fields: { summary: "Version 4" },
+		body: renderDeliverableBody({ summary: "Version 4" }),
+	});
+	muT1.gate.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => hasTurn("yu"), 8_000, "yu review dis v1");
+	const yuDis1 = takeTurn("yu")!;
+	const revDis1Id = readTaskLedger(rt.paths).get(tDisagree.taskId)!.acceptanceState!.reviewTaskId!;
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "dis-rev-1",
+		generation: 1,
+		taskId: revDis1Id,
+		fields: { summary: "Changes Required: rename version to schemaVersion" },
+		body: renderDeliverableBody({ summary: "Changes Required: rename version to schemaVersion" }),
+	});
+	yuDis1.gate.resolve({ status: "done", text: "changes required" });
+
+	await waitUntil(() => hasTurn("mu"), 8_000, "mu auto-rework 1");
+	const muT2 = takeTurn("mu")!;
+	const disV2Fields = {
+		summary: "Kept version export name",
+		reworkResponse: "I disagree: renaming version to schemaVersion is a breaking scope change and needs boss decision.",
+	};
+	await rt.handleMemberRpc("mu", {
+		kind: "deliver",
+		requestId: "dis-v2",
+		generation: 1,
+		taskId: tDisagree.taskId,
+		expectedVersion: 2,
+		fields: disV2Fields,
+		body: renderDeliverableBody(disV2Fields),
+	});
+	muT2.gate.resolve({ status: "done", text: "done v2" });
+
+	await waitUntil(() => hasTurn("yu"), 8_000, "yu review dis v2");
+	const yuDis2 = takeTurn("yu")!;
+	const revDis2Id = readTaskLedger(rt.paths).get(tDisagree.taskId)!.acceptanceState!.reviewTaskId!;
+	await rt.handleMemberRpc("yu", {
+		kind: "deliver",
+		requestId: "dis-rev-2",
+		generation: 1,
+		taskId: revDis2Id,
+		fields: { summary: "Changes Required: still using version instead of schemaVersion" },
+		body: renderDeliverableBody({ summary: "Changes Required: still using version instead of schemaVersion" }),
+	});
+	yuDis2.gate.resolve({ status: "done", text: "changes required again" });
+
+	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(tDisagree.taskId)), 8_000, "disagree blocked");
+	const disCard = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(tDisagree.taskId))!;
+	expect(disCard).toContain("Escalated");
+	expect(disCard).toContain("disagreement or escalation flagged between worker and reviewer");
+	expect(hasTurn("mu")).toBe(false);
+});

@@ -48,8 +48,8 @@ export function parseReviewVerdict(raw: string | undefined): ReviewVerdictStatus
 		.replace(/^(?:\*{1,2}|\[|`)+/, "")
 		.trim();
 	if (
-		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed)?)\b/i.test(head) ||
-		/^(?:需修改|需要修改|打回|不通过|拒绝)/.test(head)
+		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed)?|escalat(?:e|ed|ing))\b/i.test(head) ||
+		/^(?:需修改|需要修改|打回|不通过|拒绝|升级)/.test(head)
 	) {
 		return "changes_required";
 	}
