@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
 import { legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
+import { isContextMode, type ContextMode } from "../rack/rack-protocol.js";
 import { writeJsonAtomic } from "../team/team.js";
 import {
 	normalizeAcceptanceStateLenient,
@@ -41,6 +42,7 @@ export interface TaskRunSnapshot {
 	started?: TaskStart;
 	isolate?: boolean;
 	readOnly?: boolean;
+	contextMode?: ContextMode;
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
 	reworkPrompt?: string;
@@ -116,6 +118,8 @@ export interface UnifiedTaskRecord {
 		lastSignature?: string;
 		preferredReviewer?: string;
 	};
+	/** Explicit context strategy requested on dispatch (`continue` / `fresh` / `distilled`). */
+	contextMode?: ContextMode;
 	/** Objective first-round programmatic check result (`true` = all checks passed on v1, `false` = failed on v1). Preserved across rework rounds. */
 	firstCheckPassed?: boolean;
 	/** Timestamp (ms) when this task's isolated worktree was merged into its target branch (`worktree merge` or `finish_task({ merge: true })`). */
@@ -306,6 +310,7 @@ function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPat
 			...(task.started ? { started: task.started } : {}),
 			...(task.isolate ? { isolate: true } : {}),
 			...(task.readOnly ? { readOnly: true } : {}),
+			...(task.contextMode ? { contextMode: task.contextMode } : {}),
 			...(task.files?.length ? { files: task.files } : {}),
 			...(task.writeScope?.length ? { writeScope: task.writeScope } : {}),
 			...(task.reworkPrompt ? { reworkPrompt: task.reworkPrompt } : {}),
@@ -669,6 +674,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.independent = true;
 				} else {
 					delete rec.independent;
+				}
+				if (isContextMode(entry.contextMode)) {
+					rec.contextMode = entry.contextMode;
+				} else {
+					delete rec.contextMode;
 				}
 				const normDepBlock = normalizeDependencyBlockLenient(entry.dependencyBlock);
 				if (normDepBlock) rec.dependencyBlock = normDepBlock;
@@ -1298,6 +1308,7 @@ export function toRunSnapshot(
 		...(pending.started ? { started: pending.started } : {}),
 		...(pending.isolate ? { isolate: true } : {}),
 		...(pending.readOnly ? { readOnly: true } : {}),
+		...(pending.contextMode ? { contextMode: pending.contextMode } : {}),
 		...(pending.files?.length ? { files: pending.files } : {}),
 		...(pending.writeScope?.length ? { writeScope: pending.writeScope } : {}),
 		...(pending.reworkPrompt ? { reworkPrompt: pending.reworkPrompt } : {}),

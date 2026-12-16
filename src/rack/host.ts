@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
+import { distillSessionFileForContextMode, resetSessionFileFresh } from "../workflow/clone-seed.js";
 import type { WriteScopeEntry } from "../workflow/brief.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import type { ThinkingLevel } from "./model-spec.js";
@@ -2635,6 +2636,99 @@ export class RackPool implements Host {
 			...(data?.fellBack !== undefined ? { fellBack: data.fellBack } : {}),
 			...(data?.skipped !== undefined ? { skipped: data.skipped } : {}),
 			...(data?.reason ? { reason: data.reason } : {}),
+		};
+	}
+
+	/**
+	 * Reset a member's session context to a clean parentless root branch (`fresh` or `distilled`),
+	 * keeping 100% of historical billing/usage entries intact on disk.
+	 *
+	 * - Online member: sends `reset-member-context` RPC to the hosting rack (waits up to `waitIdleMs` if busy).
+	 * - Offline / cold member: applies the reset directly to the on-disk JSONL file without cold-spawning a rack
+	 *   (except Explorer `"distilled"`, which delegates to `resetExplorerContext({ ensure: true })`).
+	 */
+	async resetMemberContext(
+		name: string,
+		mode: "fresh" | "distilled",
+		options?: { reason?: string; inlineTokenLimit?: number; waitIdleMs?: number; signal?: AbortSignal },
+	): Promise<{ ok: boolean; mode: "fresh" | "distilled"; chars?: number; estimatedTokens?: number; skipped?: boolean; reason?: string }> {
+		const rackName = this.memberRack.get(name);
+		const rack = rackName ? this.racks.get(rackName) : undefined;
+		if (rack?.isUp && rack.hasMember(name)) {
+			const waitIdleMs = Math.max(0, options?.waitIdleMs ?? 0);
+			const res = await rack.sendIfUp(
+				{
+					type: "reset-member-context",
+					name,
+					mode,
+					...(options?.reason ? { reason: options.reason } : {}),
+					...(options?.inlineTokenLimit !== undefined ? { inlineTokenLimit: options.inlineTokenLimit } : {}),
+					...(waitIdleMs > 0 ? { waitIdleMs } : {}),
+				},
+				120_000 + waitIdleMs + 15_000,
+			);
+			const data = res as
+				| { ok?: boolean; chars?: number; estimatedTokens?: number; skipped?: boolean; reason?: string }
+				| undefined;
+			return {
+				ok: data?.ok === true,
+				mode,
+				...(typeof data?.chars === "number" ? { chars: data.chars } : {}),
+				...(typeof data?.estimatedTokens === "number" ? { estimatedTokens: data.estimatedTokens } : {}),
+				...(data?.skipped !== undefined ? { skipped: data.skipped } : {}),
+				...(data?.reason ? { reason: data.reason } : {}),
+			};
+		}
+
+		// Cold/offline member: apply directly on disk without unnecessarily spawning a rack.
+		const roleInfo = this.memberRole.get(name);
+		if (mode === "distilled" && roleInfo?.role === "explorer") {
+			const expRes = await this.resetExplorerContext(name, {
+				ensure: true,
+				waitIdleMs: options?.waitIdleMs,
+				signal: options?.signal,
+			});
+			return {
+				ok: expRes.ok,
+				mode: "distilled",
+				...(expRes.chars !== undefined ? { chars: expRes.chars } : {}),
+				...(expRes.skipped !== undefined ? { skipped: expRes.skipped } : {}),
+				...(expRes.reason ? { reason: expRes.reason } : {}),
+			};
+		}
+		const sessionPath = this.memberSession.get(name);
+		if (!sessionPath) {
+			return { ok: true, mode, skipped: true, reason: "no session file yet" };
+		}
+		if (mode === "fresh") {
+			const res = resetSessionFileFresh(sessionPath, options?.reason);
+			return { ok: true, mode: "fresh", chars: 0, ...(res.reset ? {} : { skipped: true }) };
+		}
+		const role = roleInfo?.role ?? "worker";
+		const knowledge = distillSessionFileForContextMode(
+			sessionPath,
+			{
+				sourceName: name,
+				sourceCodename: roleInfo?.codename ?? name,
+				sourceRole: role,
+				targetName: name,
+				targetCodename: roleInfo?.codename ?? name,
+				targetRole: role,
+				mode: "role_switch",
+			},
+			{
+				...(options?.inlineTokenLimit !== undefined ? { inlineTokenLimit: options.inlineTokenLimit } : {}),
+				...(options?.reason ? { reason: options.reason } : {}),
+			},
+		);
+		if (!knowledge) {
+			return { ok: true, mode: "distilled", chars: 0, skipped: true };
+		}
+		return {
+			ok: true,
+			mode: "distilled",
+			chars: knowledge.seedText.length,
+			estimatedTokens: knowledge.estimatedTokens,
 		};
 	}
 

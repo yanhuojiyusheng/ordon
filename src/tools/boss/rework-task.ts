@@ -1,7 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { REWORK_MAX_CHARS, validateReworkText } from "../../rack/rack-protocol.js";
+import { REWORK_MAX_CHARS, validateReworkText, type ContextMode } from "../../rack/rack-protocol.js";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import type { TaskLifecycleState } from "../../workflow/inject.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
@@ -14,6 +14,12 @@ const parameters = Type.Object({
 		minLength: 1,
 		description: `[required] Incremental change requirements for this round, or the specific gaps that failed acceptance (≤ ${REWORK_MAX_CHARS} chars; state the problem points, file:line, and regression criteria; no full raw logs)`,
 	}),
+	contextMode: Type.Optional(
+		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
+			description:
+				'[optional] Context strategy for this rework round while keeping the same taskId and worktree: "continue" (default, preserve conversation history), "fresh" (clear prior conversation onto a clean root branch), or "distilled" (keep distilled read-only project knowledge on a clean root branch). Refused while the task is actively streaming.',
+		}),
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
 			description:
@@ -80,7 +86,14 @@ export function createReworkTaskTool(
 				}
 			}
 			try {
-				const result = await runtime.reworkTask("boss", params.taskId, checked.text, signal);
+				const result = await runtime.reworkTask(
+					"boss",
+					params.taskId,
+					checked.text,
+					signal,
+					undefined,
+					params.contextMode ? { contextMode: params.contextMode as ContextMode } : undefined,
+				);
 				if (!result.ok) {
 					return {
 						content: [{ type: "text", text: result.message }],

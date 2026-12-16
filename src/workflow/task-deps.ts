@@ -7,6 +7,7 @@
  * can safely import types and helpers from here.
  */
 
+import type { ContextMode } from "../rack/rack-protocol.js";
 import { normalizeWriteScopeList, type WriteScopeEntry } from "./brief.ts";
 
 export const TASK_DEPENDENCY_CONDITIONS = ["delivered", "accepted", "merged"] as const;
@@ -32,6 +33,7 @@ export interface TaskDependencyBlock {
 export interface TaskDispatchSpec {
 	isolate?: boolean;
 	readOnly?: boolean;
+	contextMode?: ContextMode;
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
 	sender?: string;
@@ -113,15 +115,20 @@ export function normalizeDispatchSpecLenient(raw: unknown): TaskDispatchSpec | u
 	const obj = raw as Record<string, unknown>;
 	const isolate = obj.isolate === true ? true : undefined;
 	const readOnly = obj.readOnly === true ? true : undefined;
+	const contextMode: ContextMode | undefined =
+		obj.contextMode === "continue" || obj.contextMode === "fresh" || obj.contextMode === "distilled"
+			? obj.contextMode
+			: undefined;
 	const files = Array.isArray(obj.files)
 		? obj.files.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
 		: undefined;
 	const writeScope = Array.isArray(obj.writeScope) ? normalizeWriteScopeList(obj.writeScope) : undefined;
 	const sender = typeof obj.sender === "string" && obj.sender.trim() ? obj.sender.trim() : undefined;
-	if (!isolate && !readOnly && !files?.length && !writeScope?.length && !sender) return undefined;
+	if (!isolate && !readOnly && !contextMode && !files?.length && !writeScope?.length && !sender) return undefined;
 	return {
 		...(isolate ? { isolate: true } : {}),
 		...(readOnly ? { readOnly: true } : {}),
+		...(contextMode ? { contextMode } : {}),
 		...(files?.length ? { files } : {}),
 		...(writeScope?.length ? { writeScope } : {}),
 		...(sender ? { sender } : {}),

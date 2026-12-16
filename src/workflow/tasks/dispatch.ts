@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { assertSafeName, MemberPathEscapeError, reportFile, taskBodyFile } from "../../project/paths.js";
+import { assertSafeName, MemberPathEscapeError, reportFile, sessionFile, taskBodyFile } from "../../project/paths.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
+import { parseContextModeStrict, type ContextMode } from "../../rack/rack-protocol.js";
 import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../../team/authz.js";
 import { actingSuperiorOfDepartment } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
@@ -14,12 +15,21 @@ import {
 	normalizeWriteScopeList,
 	normalizeWriteScopeStrict,
 	toStoredBrief,
+	writeScopeEntryPath,
 	type ActiveWriteScope,
 	type TaskBrief,
 	type WriteScopeEntry,
 } from "../brief.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "../inject.js";
-import { profileStorageOf, recordManagerDepartmentOutcome } from "../member-profile.js";
+import {
+	evaluateDispatchContextHint,
+	extractModulesFromPaths,
+	inspectMemberSessionContext,
+	profileKey,
+	profileStorageOf,
+	readMemberProfiles,
+	recordManagerDepartmentOutcome,
+} from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import {
 	messageFrom,
@@ -59,6 +69,7 @@ export interface DispatchInsertOptions {
 	isolate?: boolean;
 	readOnly?: boolean;
 	independent?: boolean;
+	contextMode?: ContextMode;
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
 	brief?: TaskBrief;
@@ -568,6 +579,11 @@ export async function insertTaskForHost(
 	}
 	const normalizedDeps = normalizeTaskDependenciesStrict(opts.dependsOn ?? opts.brief?.dependsOn);
 	const normalizedAcceptance = normalizeTaskAcceptanceStrict(opts.acceptance ?? opts.brief?.acceptance);
+	const checkedContextMode = parseContextModeStrict(opts.contextMode);
+	if (!checkedContextMode.ok) {
+		throw new Error(checkedContextMode.message);
+	}
+	const explicitContextMode = checkedContextMode.mode;
 	if (opts.reviewOf && normalizedAcceptance) {
 		throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
 	}
@@ -700,8 +716,10 @@ export async function insertTaskForHost(
 
 	// First-round pre-check: only reads the on-disk ledger, constructs no pendingTask and writes nothing.
 	if (host.hasPausedTask(target)) throw new Error(`${target} still has a paused task; go back to the original Pi session and say "continue".`);
-	const concurrentNonWrite = !host.isSerialTask(target) && host.taskQueues.has(target);
-	const initialState: TaskLifecycleState = host.isSerialTask(target) && host.taskQueues.has(target) ? "queued" : "active";
+	const needsContextReset = explicitContextMode === "fresh" || explicitContextMode === "distilled";
+	const concurrentNonWrite = !needsContextReset && !host.isSerialTask(target) && host.taskQueues.has(target);
+	const initialState: TaskLifecycleState =
+		(needsContextReset || host.isSerialTask(target)) && host.taskQueues.has(target) ? "queued" : "active";
 	const pendingTask = newPendingTaskForHost(
 		host,
 		target,
@@ -713,6 +731,7 @@ export async function insertTaskForHost(
 		opts.readOnly,
 		incomingWriteScope.length > 0 ? incomingWriteScope : undefined,
 	);
+	if (explicitContextMode) pendingTask.contextMode = explicitContextMode;
 
 	let running: Promise<void> | undefined;
 	let taskFile: string | undefined;
@@ -835,7 +854,8 @@ export async function insertTaskForHost(
 				? {
 						...(opts.isolate ? { isolate: true } : {}),
 						...(opts.readOnly ? { readOnly: true } : {}),
-				...(opts.independent ? { independent: true } : {}),
+						...(opts.independent ? { independent: true } : {}),
+						...(explicitContextMode ? { contextMode: explicitContextMode } : {}),
 						...(opts.files?.length ? { files: [...opts.files] } : {}),
 						...(incomingWriteScope.length > 0 ? { writeScope: [...incomingWriteScope] } : {}),
 						...(opts.sender ? { sender: opts.sender } : {}),
@@ -863,6 +883,7 @@ export async function insertTaskForHost(
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
 				...(opts.independent ? { independent: true } : {}),
+				...(explicitContextMode ? { contextMode: explicitContextMode } : {}),
 				...(taskFile ? { taskFile } : {}),
 				state: waitingDependency ? "queued" : initialState,
 				stateRevision: 1,
@@ -916,6 +937,42 @@ export async function insertTaskForHost(
 		announce();
 	};
 
+	let contextHint: string | undefined;
+	if (!host.closing && explicitContextMode !== "fresh" && explicitContextMode !== "distilled") {
+		try {
+			const targetMember = host.team.members[target];
+			if (targetMember && targetMember.role !== "explorer") {
+				const sPath =
+					host.pool.sessionOf(target) ??
+					sessionFile(host.paths, target, targetMember.generation ?? 1, targetMember.sessionFile);
+				const sessionContext = inspectMemberSessionContext(sPath);
+				if (sessionContext) {
+					const storage = profileStorageOf(host.paths);
+					const profStore = readMemberProfiles(storage.profilesPath, storage.historyPaths, {
+						metricsPaths: storage.metricsPaths,
+					});
+					const prof = profStore.profiles[profileKey(target, targetMember.generation ?? 1)];
+					const recentModules = prof?.recentTasks[0]?.modules;
+					const incomingPaths = [
+						...incomingWriteScope.map(writeScopeEntryPath).filter((p): p is string => Boolean(p)),
+						...(opts.files ?? []),
+					];
+					const incomingModules = extractModulesFromPaths(incomingPaths);
+					contextHint = evaluateDispatchContextHint({
+						target: `${targetMember.codename}(${target})`,
+						role: targetMember.role,
+						explicitContextMode,
+						sessionContext,
+						recentModules,
+						incomingModules,
+					});
+				}
+			}
+		} catch {
+			// Best-effort advisory hint only.
+		}
+	}
+
 	const talkResult: TalkResult = {
 		taskId,
 		target,
@@ -933,6 +990,7 @@ export async function insertTaskForHost(
 		reportPath,
 		...(warnings.length ? { warnings } : {}),
 		...(parallelNotes.length ? { parallelNotes } : {}),
+		...(contextHint ? { contextHint } : {}),
 	};
 
 	// Record objective department manager ops (subordinate dispatch + post-merge regression on merged dept tasks).

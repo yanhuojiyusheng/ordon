@@ -405,7 +405,20 @@ export function composeTaskPromptForHost(
 		const readOnlyReworkNote = pending.readOnly
 			? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 			: undefined;
-		const parts = [messageFrom(pending.sender, trigger), readOnlyReworkNote, supplemental || undefined, prior ? resumeNote : undefined, timeoutNote].filter(Boolean);
+		const contextResetReworkNote =
+			pending.contextMode === "fresh"
+				? "[Fresh context] Prior conversation history was cleared onto a clean root branch; inspect the existing worktree changes and [TASKS] contract fresh before continuing."
+				: pending.contextMode === "distilled"
+					? "[Distilled context] Prior conversation history was distilled to verified project knowledge on a clean root branch; inspect the existing worktree changes and [TASKS] contract before continuing."
+					: undefined;
+		const parts = [
+			messageFrom(pending.sender, trigger),
+			contextResetReworkNote,
+			readOnlyReworkNote,
+			supplemental || undefined,
+			prior ? resumeNote : undefined,
+			timeoutNote,
+		].filter(Boolean);
 		return {
 			prompt: parts.join("\n\n"),
 			nextSnapshot: { generation },
@@ -415,10 +428,16 @@ export function composeTaskPromptForHost(
 	const readOnlyNote = pending.readOnly
 		? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 		: undefined;
+	const contextModeNote =
+		!prior && pending.contextMode === "fresh"
+			? "[Fresh context] Session started on a clean root branch without prior conversation history."
+			: !prior && pending.contextMode === "distilled" && member.role !== "explorer"
+				? "[Distilled context] Session started on a clean root branch seeded with distilled read-only project knowledge."
+				: undefined;
 	const trigger = prior
 		? `Resume task ${taskId} (verify the outcome of the interrupted operation first; the full task and background are in the latest [TASKS] state block below)`
 		: `New task ${taskId} (details in the latest [TASKS] state block below)`;
-	const body = [trigger, readOnlyNote, timeoutNote].filter(Boolean).join("\n\n");
+	const body = [trigger, contextModeNote, readOnlyNote, timeoutNote].filter(Boolean).join("\n\n");
 	return {
 		prompt: messageFrom(pending.sender, body),
 		nextSnapshot: { generation },
@@ -1439,10 +1458,35 @@ export async function executeTaskBodyForHost(
 		memberRole = member.role;
 		memberDepartment = member.department;
 		memberModel = resolveMemberModelConfig(member, host.config, host.defaultModel, host.team).model;
-		if (memberRole === "explorer" && !prior && pending.reworkPrompt === undefined) {
-			await host.pool
-				.resetExplorerContext?.(target, { ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })
-				.catch(() => undefined);
+		const requestedContextMode = pending.contextMode;
+		if (!prior) {
+			if (memberRole === "explorer") {
+				if (requestedContextMode === "fresh") {
+					await host.pool
+						.resetMemberContext?.(target, "fresh", {
+							reason: pending.reworkPrompt ? `rework:${taskId}` : `task:${taskId}`,
+							waitIdleMs: 30_000,
+							signal: cancellation.signal,
+						})
+						.catch(() => undefined);
+				} else if (
+					requestedContextMode !== "continue" &&
+					(pending.reworkPrompt === undefined || requestedContextMode === "distilled")
+				) {
+					await host.pool
+						.resetExplorerContext?.(target, { ensure: true, waitIdleMs: 30_000, signal: cancellation.signal })
+						.catch(() => undefined);
+				}
+			} else if (requestedContextMode === "fresh" || requestedContextMode === "distilled") {
+				await host.pool
+					.resetMemberContext?.(target, requestedContextMode, {
+						reason: pending.reworkPrompt ? `rework:${taskId}` : `task:${taskId}`,
+						inlineTokenLimit: host.config.cloneInlineTokenLimit,
+						waitIdleMs: 30_000,
+						signal: cancellation.signal,
+					})
+					.catch(() => undefined);
+			}
 			if (!active()) {
 				if (cancellation.signal.aborted) requeueSurvivingConcurrentTasksForHost(host, hooks, target);
 				return;

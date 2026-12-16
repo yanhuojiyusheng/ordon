@@ -197,6 +197,12 @@ const taskItemSchema = Type.Object({
 			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
 		}),
 	),
+	contextMode: Type.Optional(
+		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
+			description:
+				'[optional] Context strategy for this task: "continue" (keep session history; default for worker/reviewer/manager), "fresh" (reset onto a clean root branch before starting), or "distilled" (keep distilled project knowledge on a clean root branch; default for explorer). Applied cleanly at the idle boundary without interrupting an in-flight turn.',
+		}),
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
 			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
@@ -286,6 +292,12 @@ const parameters = Type.Object({
 			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
 		}),
 	),
+	contextMode: Type.Optional(
+		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
+			description:
+				'[optional] Context strategy for this task: "continue" (keep session history; default for worker/reviewer/manager), "fresh" (reset onto a clean root branch before starting), or "distilled" (keep distilled project knowledge on a clean root branch; default for explorer). Applied cleanly at the idle boundary without interrupting an in-flight turn.',
+		}),
+	),
 	overrideManager: Type.Optional(
 		Type.Boolean({
 			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
@@ -319,6 +331,7 @@ interface BossTaskItemInput {
 	isolate?: boolean;
 	readOnly?: boolean;
 	independent?: boolean;
+	contextMode?: import("../../rack/rack-protocol.js").ContextMode;
 	overrideManager?: boolean;
 }
 
@@ -338,6 +351,7 @@ interface BossBatchItemOutcome {
 	sourceClosed?: boolean;
 	warnings?: string[];
 	parallelNotes?: string[];
+	contextHint?: string;
 	message: string;
 }
 
@@ -435,6 +449,7 @@ async function dispatchOneBossTask(
 			isolate: item.isolate,
 			readOnly: item.readOnly,
 			...(item.independent ? { independent: true } : {}),
+			...(item.contextMode ? { contextMode: item.contextMode } : {}),
 		});
 		const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
 		const warnBlock = result.warnings?.length
@@ -443,6 +458,7 @@ async function dispatchOneBossTask(
 		const parallelBlock = result.parallelNotes?.length
 			? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
 			: "";
+		const contextHintBlock = result.contextHint ? `\n[Context Hint] ${result.contextHint}` : "";
 		const followUpTag = result.followUpOf
 			? ` (followUpOf=${result.followUpOf}${result.findingRef ? ` ${result.findingRef}` : ""}${result.sourceClosed ? ", source closed" : ""})`
 			: "";
@@ -450,10 +466,10 @@ async function dispatchOneBossTask(
 			result.target === "boss"
 				? `Created root task taskId=${result.taskId}.`
 				: result.waitingDependency
-					? `Queued task for ${codename}, taskId=${result.taskId}${followUpTag} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}`
+					? `Queued task for ${codename}, taskId=${result.taskId}${followUpTag} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}${contextHintBlock}`
 					: result.reviewOf
-						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}`
-						: `Created task for ${codename}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}`;
+						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}${contextHintBlock}`
+						: `Created task for ${codename}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}${contextHintBlock}`;
 		return {
 			outcome: {
 				index,
@@ -469,6 +485,7 @@ async function dispatchOneBossTask(
 				...(result.sourceClosed ? { sourceClosed: true } : {}),
 				...(result.warnings?.length ? { warnings: result.warnings } : {}),
 				...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
+				...(result.contextHint ? { contextHint: result.contextHint } : {}),
 				ok: true,
 				status: "accepted",
 				message: textMsg,
@@ -521,6 +538,7 @@ export function createCreateTaskTool(
 				params.isolate !== undefined ||
 				params.readOnly !== undefined ||
 				params.independent !== undefined ||
+				params.contextMode !== undefined ||
 				params.overrideManager !== undefined;
 
 			if (params.tasks !== undefined) {
@@ -611,7 +629,8 @@ export function createCreateTaskTool(
 								: "";
 							const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
 							const parallelPart = r.parallelNotes?.length ? ` [Same-file parallel (disjoint symbols): ${r.parallelNotes.join("; ")}]` : "";
-							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${followPart}${waitPart}${warnPart}${parallelPart}`;
+							const hintPart = r.contextHint ? ` [Context Hint: ${r.contextHint}]` : "";
+							return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${followPart}${waitPart}${warnPart}${parallelPart}${hintPart}`;
 						}
 						return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.message}`;
 					}),
@@ -659,6 +678,7 @@ export function createCreateTaskTool(
 					isolate: params.isolate,
 					readOnly: params.readOnly,
 					independent: params.independent,
+					contextMode: params.contextMode,
 					overrideManager: params.overrideManager,
 				},
 				0,

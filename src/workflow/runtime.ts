@@ -3753,6 +3753,7 @@ export class StewardRuntime {
 			...(effectiveBrief?.isolate ? { isolate: true } : {}),
 			...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
 			...(effectiveBrief?.independent ? { independent: true } : {}),
+			...(effectiveBrief?.contextMode ? { contextMode: effectiveBrief.contextMode } : {}),
 			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
 			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
@@ -3798,7 +3799,7 @@ export class StewardRuntime {
 		text: string,
 		signal?: AbortSignal,
 		actorGeneration?: number,
-		options?: { automated?: boolean },
+		options?: { automated?: boolean; contextMode?: import("../rack/rack-protocol.js").ContextMode },
 	): Promise<ReworkTaskResult> {
 		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration, options);
 	}

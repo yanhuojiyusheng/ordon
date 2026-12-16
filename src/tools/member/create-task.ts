@@ -183,6 +183,12 @@ const taskItemSchema = Type.Object({
 			description: "Optional (explorer only): clean-room independent acceptance mode — forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, [BOARD], or [FACTS].",
 		}),
 	),
+	contextMode: Type.Optional(
+		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
+			description:
+				'Optional: context strategy for this task ("continue" keeps session history, "fresh" resets onto a clean root branch before starting, "distilled" keeps distilled project knowledge on a clean root branch). Defaults to role policy (explorer="distilled", others="continue").',
+		}),
+	),
 });
 
 const parameters = Type.Object({
@@ -265,6 +271,12 @@ const parameters = Type.Object({
 			description: "Optional (explorer only): clean-room independent acceptance mode — forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance, and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, [BOARD], or [FACTS].",
 		}),
 	),
+	contextMode: Type.Optional(
+		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
+			description:
+				'Optional: context strategy for this task ("continue" keeps session history, "fresh" resets onto a clean root branch before starting, "distilled" keeps distilled project knowledge on a clean root branch). Defaults to role policy (explorer="distilled", others="continue").',
+		}),
+	),
 	tasks: Type.Optional(
 		Type.Array(taskItemSchema, {
 			minItems: 1,
@@ -301,7 +313,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				params.verify !== undefined ||
 				params.isolate !== undefined ||
 				params.readOnly !== undefined ||
-				params.independent !== undefined;
+				params.independent !== undefined ||
+				params.contextMode !== undefined;
 
 			if (params.tasks !== undefined) {
 				if (hasSingleFields) {
@@ -331,6 +344,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(item.isolate ? { isolate: true } : {}),
 					...(item.readOnly ? { readOnly: true } : {}),
 					...(item.independent ? { independent: true } : {}),
+					...(item.contextMode ? { contextMode: item.contextMode } : {}),
 				}));
 				const requestId = nextRequestId("create_task");
 				const targetSummary = items.map((i) => i.target).join(", ");
@@ -382,6 +396,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					...(params.isolate ? { isolate: true } : {}),
 					...(params.readOnly ? { readOnly: true } : {}),
 					...(params.independent ? { independent: true } : {}),
+					...(params.contextMode ? { contextMode: params.contextMode } : {}),
 				},
 				emit,
 				callHost,

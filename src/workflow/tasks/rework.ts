@@ -2,7 +2,12 @@ import { existsSync } from "node:fs";
 import { relative } from "node:path";
 import { reportFile } from "../../project/paths.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
-import { validateReworkText, validateTalkText } from "../../rack/rack-protocol.js";
+import {
+	parseContextModeStrict,
+	validateReworkText,
+	validateTalkText,
+	type ContextMode,
+} from "../../rack/rack-protocol.js";
 import { authorize, isSuperiorOf, locate, verifyActorGeneration } from "../../team/authz.js";
 import { actingSuperiorOfDepartment } from "../../team/department.js";
 import type { Team } from "../../team/types.js";
@@ -705,7 +710,7 @@ export async function reworkTaskForHost(
 	text: string,
 	signal?: AbortSignal,
 	actorGeneration?: number,
-	options?: { automated?: boolean },
+	options?: { automated?: boolean; contextMode?: ContextMode },
 ): Promise<ReworkTaskResult> {
 	if (signal?.aborted) return { ok: false, status: "blocked", message: "rework_task was cancelled." };
 	host.reload();
@@ -714,6 +719,10 @@ export async function reworkTaskForHost(
 	const checkedText = validateReworkText(text);
 	if (!checkedText.ok) return { ok: false, status: "blocked", message: checkedText.message };
 	const cleanText = checkedText.text;
+	const checkedContextMode = parseContextModeStrict(options?.contextMode);
+	if (!checkedContextMode.ok) return { ok: false, status: "blocked", message: checkedContextMode.message };
+	const requestedContextMode = checkedContextMode.mode;
+	const wantsContextReset = requestedContextMode === "fresh" || requestedContextMode === "distilled";
 
 	if (host.isPaused) {
 		return { ok: false, status: "blocked", message: "The team is paused; call resume (or /steward resume) before sending work back for rework." };
@@ -827,6 +836,7 @@ export async function reworkTaskForHost(
 		);
 		if (rec.assignerDepartment) reworkPending.assignerDepartment = rec.assignerDepartment;
 		reworkPending.reworkPrompt = reworkMessage;
+		if (requestedContextMode) reworkPending.contextMode = requestedContextMode;
 		if (wt) reworkPending.reworkWorktree = wt;
 		reworkPending.priorReportKey = reportStatKey(rec.reportPath);
 		return {
@@ -841,6 +851,15 @@ export async function reworkTaskForHost(
 
 	const plan = makePlan(initialRec);
 	const livePendingBeforeLock = host.pending.get(taskId) as PendingWithDir | undefined;
+	if (wantsContextReset && initialRec.state === "active" && !isFailedOrphan) {
+		if (!livePendingBeforeLock || livePendingBeforeLock.started !== undefined) {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Cannot apply contextMode="${requestedContextMode}" while task ${taskId} is actively running; wait for the current turn to deliver or pause before resetting context.`,
+			};
+		}
+	}
 	const needsLedgerWrite = (() => {
 		if (initialRec.state === "pending_review") return true;
 		if (initialRec.state !== "active") return false;
@@ -967,6 +986,9 @@ export async function reworkTaskForHost(
 				rec.roundStartedAt = reworkNow;
 				rec.lastProgressAt = reworkNow;
 				if (pending && started && dirReady) {
+					if (wantsContextReset) {
+						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
+					}
 					rec.state = "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
@@ -977,6 +999,9 @@ export async function reworkTaskForHost(
 					return { id: taskId, kind: "R3", plan, delivery };
 				}
 				if (pending && started) {
+					if (wantsContextReset) {
+						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
+					}
 					plan.pending = pending;
 					plan.merge = true;
 					plan.appendOnly = true;
@@ -995,6 +1020,10 @@ export async function reworkTaskForHost(
 				if (pending && rec.run) {
 					plan.pending = pending;
 					plan.merge = true;
+					if (requestedContextMode) {
+						pending.contextMode = requestedContextMode;
+						rec.run.contextMode = requestedContextMode;
+					}
 					rec.state = queuedBehind ? "queued" : "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
@@ -1010,6 +1039,7 @@ export async function reworkTaskForHost(
 				if (pending) {
 					plan.pending = pending;
 					plan.merge = true;
+					if (requestedContextMode) pending.contextMode = requestedContextMode;
 					rec.state = queuedBehind ? "queued" : "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
@@ -1194,6 +1224,13 @@ export async function reworkTaskForHost(
 	}
 
 	if (outcome.kind === "R6") {
+		if (outcome.why === "streaming-context-reset") {
+			return {
+				ok: false,
+				status: "blocked",
+				message: `Cannot apply contextMode="${requestedContextMode}" while task ${taskId} is actively running; wait for the current turn to deliver or pause before resetting context.`,
+			};
+		}
 		if (outcome.why === "review-active") {
 			return {
 				ok: false,
@@ -1250,7 +1287,7 @@ export async function reworkTaskForHost(
 		const ledgerReady = refreshReworkLedger(host, hooks, misses);
 		if (!ledgerReady) {
 			dropDelivery(host, hooks, outcome, `Rework for task ${outcome.id} was not sent: ledger read failed (cannot confirm the task is still valid).`, misses);
-		} else if (host.taskQueues.has(target.name) && !host.isSerialTask(target.name)) {
+		} else if (!wantsContextReset && host.taskQueues.has(target.name) && !host.isSerialTask(target.name)) {
 			if (mayDeliver(host, hooks, outcome, { sent: false, owner: true }, misses)) {
 				host.pending.set(outcome.id, outcome.plan.pending);
 				let inserted = false;
@@ -1412,14 +1449,21 @@ export async function reworkTaskForHost(
 		taskId,
 		summary: cleanText,
 	});
-	const finalState = authoritative.get(taskId)?.state;
+	const finalRow = authoritative.get(taskId);
+	const finalState = finalRow?.state;
 	const stateNote = finalState === "queued" ? " (queued; it switches back to the worktree automatically once the member's current task finishes)" : "";
+	const contextModeNote = requestedContextMode ? ` [contextMode: ${requestedContextMode}]` : "";
+	const finalReworkCount = finalRow?.reworkCount ?? 0;
+	const contextHint =
+		!wantsContextReset && !options?.automated && finalReworkCount >= 2
+			? `\n[Context Hint] Task ${taskId} has now been reworked ${finalReworkCount} times. If the current approach is stuck, consider rework_task({ taskId: "${taskId}", contextMode: "fresh", text: "..." }).`
+			: "";
 	return {
 		ok: true,
 		taskId,
 		target: target.name,
 		codename: target.codename,
 		...(finalState ? { state: finalState } : {}),
-		message: `Sent task ${taskId} back to ${target.codename}(${target.name}) for rework${stateNote}. ${persistNote}${planNote}${dependentWarn}`,
+		message: `Sent task ${taskId} back to ${target.codename}(${target.name}) for rework${contextModeNote}${stateNote}. ${persistNote}${planNote}${dependentWarn}${contextHint}`,
 	};
 }

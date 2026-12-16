@@ -2,6 +2,7 @@ import type { NotPromise } from "../project/lock.js";
 import { reportFile } from "../project/paths.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
+import type { ContextMode } from "../rack/rack-protocol.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import type { TaskPatchInput, WriteScopeEntry } from "./brief.js";
 import type { TaskLifecycleState } from "./inject.js";
@@ -510,7 +511,7 @@ export class TaskController {
 		text: string,
 		signal?: AbortSignal,
 		actorGeneration?: number,
-		options?: { automated?: boolean },
+		options?: { automated?: boolean; contextMode?: ContextMode },
 	): Promise<ReworkTaskResult> {
 		return reworkTaskForHost(
 			this.host,

@@ -2,6 +2,7 @@ import type { NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type {
+	ContextMode,
 	HireDepartmentExistingMove,
 	HireManagerInput,
 	MemberContextBlock,
@@ -184,6 +185,8 @@ export interface TalkResult {
 	warnings?: string[];
 	/** Informational notes when parallel tasks touch the same file with disjoint declared `symbols` (no overlap warning). */
 	parallelNotes?: string[];
+	/** Soft advisory nudge suggesting `contextMode: "fresh" | "distilled"` when the target has heavy session context on an unrelated module. */
+	contextHint?: string;
 }
 
 export type QueuedTask = PendingTask &
@@ -455,7 +458,7 @@ export interface RuntimeHost {
 		text: string,
 		signal?: AbortSignal,
 		actorGeneration?: number,
-		options?: { automated?: boolean },
+		options?: { automated?: boolean; contextMode?: ContextMode },
 	): Promise<ReworkTaskResult>;
 	finishTask(
 		actor: string,

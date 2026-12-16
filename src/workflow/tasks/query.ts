@@ -6,6 +6,7 @@
 
 import { existsSync } from "node:fs";
 import { relative } from "node:path";
+import { sessionFile } from "../../project/paths.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, isDescendantDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
@@ -16,6 +17,7 @@ import { bossVisibleMembers } from "../inject.js";
 import {
 	aggregateDepartmentModules,
 	formatMemberProfilesView,
+	inspectMemberSessionContext,
 	MemberProfilesStoreError,
 	PROFILE_DIRECT_CHAIN_PREFIX,
 	PROFILE_NOT_FOUND_PREFIX,
@@ -124,6 +126,15 @@ export function getMemberProfilesTextForHost(
 			const agg = aggregateDepartmentModules(store, subtreeMembers);
 			if (Object.keys(agg).length > 0) deptModules = agg;
 		}
+		let sessionContext: ProfileSubject["sessionContext"];
+		try {
+			const sPath =
+				host.pool.sessionOf(member.name) ??
+				sessionFile(host.paths, member.name, member.generation ?? 1, member.sessionFile);
+			sessionContext = inspectMemberSessionContext(sPath);
+		} catch {
+			sessionContext = undefined;
+		}
 		return {
 			name: member.name,
 			codename: member.codename,
@@ -132,6 +143,7 @@ export function getMemberProfilesTextForHost(
 			generation: member.generation ?? 1,
 			...(member.temporary ? { temporary: true } : {}),
 			liveStatus: liveAvailabilityOf(host, member.name),
+			...(sessionContext ? { sessionContext } : {}),
 			...(deptModules ? { deptModules } : {}),
 		};
 	};

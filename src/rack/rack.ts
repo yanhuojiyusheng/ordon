@@ -190,6 +190,7 @@ import {
 	createSteerQueue,
 	computeExplorerDistillTimeoutMs,
 	computeExplorerSeedMaxChars,
+	CONTEXT_RESET_TYPE,
 	memberLanguageOf,
 	memberWaitTimeoutMsOf,
 	memberRpcTimeoutReply,
@@ -1405,6 +1406,142 @@ async function resetExplorerContextInSession(
 }
 
 /**
+ * Reset a live member session onto a clean root branch (`parentId: null`) for `contextMode: "fresh" | "distilled"`
+ * while keeping 100% of historical usage/cost entries intact on prior branches of the same JSONL file.
+ */
+async function resetMemberContextInSession(
+	entry: SessionEntry,
+	mode: "fresh" | "distilled",
+	options: { reason?: string; inlineTokenLimit?: number },
+): Promise<{ ok: boolean; mode: "fresh" | "distilled"; chars?: number; estimatedTokens?: number; skipped?: boolean; reason?: string }> {
+	if (mode === "distilled" && entry.role === "explorer") {
+		const maxChars = computeExplorerSeedMaxChars(entry.session.model);
+		const timeoutMs = computeExplorerDistillTimeoutMs(maxChars);
+		const expRes = await resetExplorerContextInSession(entry, maxChars, timeoutMs);
+		return {
+			ok: expRes.ok,
+			mode: "distilled",
+			chars: expRes.chars,
+			...(expRes.skipped ? { skipped: true } : {}),
+			...(expRes.reason ? { reason: expRes.reason } : {}),
+		};
+	}
+
+	const manager = entry.session.sessionManager;
+	const currentMessages = manager.buildSessionContext().messages;
+	if (currentMessages.length === 0) {
+		return { ok: true, mode, chars: 0, skipped: true };
+	}
+
+	if (mode === "fresh") {
+		manager.resetLeaf();
+		manager.appendCustomEntry(CONTEXT_RESET_TYPE, {
+			mode: "fresh",
+			...(options.reason ? { reason: options.reason } : {}),
+			at: Date.now(),
+		});
+		entry.session.agent.state.messages = manager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
+		memberLive.clear(entry.name);
+		send({
+			type: "event",
+			name: entry.name,
+			event: {
+				kind: "log",
+				generation: entry.generation,
+				level: "info",
+				text: `Context reset to clean root branch (mode: fresh${options.reason ? `; ${options.reason}` : ""})`,
+			},
+		});
+		return { ok: true, mode: "fresh", chars: 0 };
+	}
+
+	// Non-explorer `distilled` mode: local zero-extra-turn knowledge distillation (≤50k inline; >50k Pi compaction fallback).
+	const priorEntries = manager.getEntries();
+	const inlineLimit =
+		typeof options.inlineTokenLimit === "number" && Number.isFinite(options.inlineTokenLimit) && options.inlineTokenLimit >= 1_000
+			? Math.floor(options.inlineTokenLimit)
+			: CLONE_INLINE_TOKEN_LIMIT;
+	const distillMeta: CloneSeedMeta = {
+		sourceName: entry.name,
+		sourceCodename: entry.name,
+		sourceRole: entry.role,
+		targetName: entry.name,
+		targetCodename: entry.name,
+		targetRole: entry.role,
+		mode: "role_switch",
+	};
+	const knowledge = extractCloneKnowledge(priorEntries, distillMeta, { inlineTokenLimit: inlineLimit });
+	manager.resetLeaf();
+	if (knowledge.empty || !knowledge.seedText) {
+		manager.appendCustomEntry(CONTEXT_RESET_TYPE, {
+			mode: "distilled",
+			empty: true,
+			...(options.reason ? { reason: options.reason } : {}),
+			at: Date.now(),
+		});
+		entry.session.agent.state.messages = manager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
+		memberLive.clear(entry.name);
+		send({
+			type: "event",
+			name: entry.name,
+			event: {
+				kind: "log",
+				generation: entry.generation,
+				level: "info",
+				text: `Context reset to clean root branch (mode: distilled; no reusable reads extracted)`,
+			},
+		});
+		return { ok: true, mode: "distilled", chars: 0, estimatedTokens: 0 };
+	}
+
+	manager.appendCustomMessageEntry(CLONE_SEED_TYPE, knowledge.seedText, true, {
+		contextDistill: true,
+		mode: "distilled",
+		clonedFrom: entry.name,
+		sourceRole: entry.role,
+		targetRole: entry.role,
+		readCount: knowledge.readCount,
+		conclusionCount: knowledge.conclusionCount,
+		estimatedTokens: knowledge.estimatedTokens,
+		compacted: false,
+	});
+	if (knowledge.needsCompaction && knowledge.compactionInputText) {
+		await compactRoleSwitchSeedInManager(
+			entry.session,
+			manager,
+			entry.modelRuntime,
+			{
+				meta: distillMeta,
+				estimatedTokens: knowledge.estimatedTokens,
+				compactionInputText: knowledge.compactionInputText,
+				overflowPaths: knowledge.compactionOverflowPaths,
+				preserveHistory: true,
+			},
+			entry.name,
+			entry.generation,
+		);
+	}
+	entry.session.agent.state.messages = manager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
+	memberLive.clear(entry.name);
+	send({
+		type: "event",
+		name: entry.name,
+		event: {
+			kind: "log",
+			generation: entry.generation,
+			level: "info",
+			text: `Context distilled onto clean root branch (seed: ~${knowledge.estimatedTokens} tok, ${knowledge.readCount} read(s))`,
+		},
+	});
+	return {
+		ok: true,
+		mode: "distilled",
+		chars: knowledge.seedText.length,
+		estimatedTokens: knowledge.estimatedTokens,
+	};
+}
+
+/**
  * Replay deliveries parked during an explorer distillation onto the (now clean) active branch: notifications (`say`) are
  * appended silently first, then parked prompts/steers are merged and submitted once through the regular idle steer relay.
  */
@@ -2606,6 +2743,44 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 						? Math.floor(cmd.timeoutMs)
 						: computeExplorerDistillTimeoutMs(maxChars);
 				const result = await resetExplorerContextInSession(entry, maxChars, timeoutMs);
+				reply(id, true, result);
+				return;
+			}
+			case "reset-member-context": {
+				const name = String(cmd.name);
+				const mode = cmd.mode === "fresh" || cmd.mode === "distilled" ? cmd.mode : undefined;
+				if (!mode) {
+					reply(id, false, undefined, `invalid context reset mode: ${String(cmd.mode)}`);
+					return;
+				}
+				let entry = sessions.get(name);
+				if (!entry || entry.stopping || closingSessions) {
+					reply(id, true, { ok: false, mode, skipped: true, reason: "session unavailable" });
+					return;
+				}
+				const waitIdleMs =
+					typeof cmd.waitIdleMs === "number" && Number.isFinite(cmd.waitIdleMs) && cmd.waitIdleMs > 0
+						? Math.min(Math.floor(cmd.waitIdleMs), 60_000)
+						: 0;
+				const idleDeadline = Date.now() + waitIdleMs;
+				const isBusy = (e: SessionEntry) => e.busy || e.distilling === true || e.session.isStreaming || e.pendingSteers.size > 0;
+				while (isBusy(entry) && Date.now() < idleDeadline) {
+					await new Promise((resolve) => setTimeout(resolve, 100));
+					const current = sessions.get(name);
+					if (!current || current !== entry || current.stopping || closingSessions) {
+						reply(id, true, { ok: false, mode, skipped: true, reason: "session unavailable" });
+						return;
+					}
+					entry = current;
+				}
+				if (isBusy(entry)) {
+					reply(id, true, { ok: false, mode, skipped: true, reason: "session busy" });
+					return;
+				}
+				const result = await resetMemberContextInSession(entry, mode, {
+					reason: typeof cmd.reason === "string" ? cmd.reason : undefined,
+					inlineTokenLimit: typeof cmd.inlineTokenLimit === "number" ? cmd.inlineTokenLimit : undefined,
+				});
 				reply(id, true, result);
 				return;
 			}

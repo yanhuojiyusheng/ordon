@@ -1,3 +1,4 @@
+import type { ContextMode } from "../rack/rack-protocol.js";
 import type { TaskAcceptanceSpec } from "./acceptance.js";
 import type { TaskDependency } from "./task-deps.js";
 
@@ -213,6 +214,8 @@ export interface TaskBrief {
 	readOnly?: boolean;
 	/** When true (explorer only), run a clean-room independent acceptance pass: forces `readOnly: true`, forbids `reviewOf`/`followUpOf`/`isolate`/`writeScope`, and auto-injects the root task's original requirement and acceptance criteria without prior review verdicts or fix suggestions. */
 	independent?: boolean;
+	/** Orthogonal Context strategy: `"continue"` (keep session history), `"fresh"` (reset onto a clean root branch), or `"distilled"` (reset with distilled project knowledge). Defaults to role policy (`explorer: "distilled"`, others `"continue"`). */
+	contextMode?: ContextMode;
 }
 
 /**

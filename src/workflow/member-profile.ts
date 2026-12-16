@@ -1316,6 +1316,181 @@ export function resetMemberProfiles(
 	});
 }
 
+export interface MemberSessionContextTelemetry {
+	/** Latest active-branch context token count from the most recent assistant message usage (0 when empty). */
+	contextTokens: number;
+	/** Active model context window (tokens) when known. */
+	contextWindow?: number;
+	/** Number of native `compaction` entries on the active root branch. */
+	compactions: number;
+	/** Number of task dispatches / user prompt turns on the active root branch. */
+	tasksInSession: number;
+}
+
+const SESSION_TASK_PROMPT_RE = /(?:^|\n)(?:\[from [^\]]+\]\s*\n)?(?:New task|Rework task)\s+t-[A-Za-z0-9_-]+|\[rework from\b/i;
+
+function extractPlainMessageText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as { type?: unknown; text?: unknown };
+		if (rec.type === "text" && typeof rec.text === "string") parts.push(rec.text);
+	}
+	return parts.join("\n");
+}
+
+function assistantUsageTotalTokens(usage: unknown): number | undefined {
+	if (!usage || typeof usage !== "object") return undefined;
+	const u = usage as Record<string, unknown>;
+	const total = typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0
+		? Math.round(u.totalTokens)
+		: typeof u.total === "number" && Number.isFinite(u.total) && u.total > 0
+			? Math.round(u.total)
+			: undefined;
+	if (total !== undefined) return total;
+	const input = typeof u.input === "number" && Number.isFinite(u.input) && u.input > 0 ? u.input : 0;
+	const output = typeof u.output === "number" && Number.isFinite(u.output) && u.output > 0 ? u.output : 0;
+	const cacheRead = typeof u.cacheRead === "number" && Number.isFinite(u.cacheRead) && u.cacheRead > 0 ? u.cacheRead : 0;
+	const cacheWrite = typeof u.cacheWrite === "number" && Number.isFinite(u.cacheWrite) && u.cacheWrite > 0 ? u.cacheWrite : 0;
+	const sum = Math.round(input + output + cacheRead + cacheWrite);
+	return sum > 0 ? sum : undefined;
+}
+
+/**
+ * Pure, strip-types-safe inspector for a member's live session context telemetry on its active root branch
+ * (walking from the latest leaf back to the latest `parentId: null` root without truncating at `compaction`
+ * so `compactions` reflects all compactions on the current session branch).
+ */
+export function inspectMemberSessionContext(
+	sessionPath: string | undefined,
+	options?: { contextWindow?: number },
+): MemberSessionContextTelemetry | undefined {
+	if (!sessionPath || !existsSync(sessionPath)) return undefined;
+	let raw: string;
+	try {
+		raw = readFileSync(sessionPath, "utf8");
+	} catch {
+		return undefined;
+	}
+	const nonHeaders: Record<string, unknown>[] = [];
+	const byId = new Map<string, Record<string, unknown>>();
+	let leaf: Record<string, unknown> | undefined;
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed = JSON.parse(trimmed) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+			const rec = parsed as Record<string, unknown>;
+			if (rec.type === "session") continue;
+			nonHeaders.push(rec);
+			if (typeof rec.id === "string" && rec.id) {
+				byId.set(rec.id, rec);
+				leaf = rec;
+			}
+		} catch {
+			// Skip half-written or corrupt JSONL lines.
+		}
+	}
+	if (nonHeaders.length === 0) return undefined;
+
+	let activeRootBranch: Record<string, unknown>[];
+	if (leaf && byId.size > 0) {
+		const reversed: Record<string, unknown>[] = [];
+		const visited = new Set<string>();
+		let current: Record<string, unknown> | undefined = leaf;
+		while (current) {
+			const id = typeof current.id === "string" ? current.id : "";
+			if (id) {
+				if (visited.has(id)) break;
+				visited.add(id);
+			}
+			reversed.push(current);
+			const parentId: string = typeof current.parentId === "string" ? current.parentId : "";
+			current = parentId ? byId.get(parentId) : undefined;
+		}
+		activeRootBranch = reversed.reverse();
+	} else {
+		activeRootBranch = nonHeaders;
+	}
+
+	let compactions = 0;
+	let taskPromptCount = 0;
+	let userMessageCount = 0;
+	let contextTokens = 0;
+	for (const rec of activeRootBranch) {
+		if (rec.type === "compaction") {
+			compactions += 1;
+			continue;
+		}
+		if (rec.type !== "message") continue;
+		const msg = rec.message && typeof rec.message === "object" ? (rec.message as Record<string, unknown>) : undefined;
+		if (!msg) continue;
+		if (msg.role === "user") {
+			userMessageCount += 1;
+			const text = extractPlainMessageText(msg.content);
+			if (SESSION_TASK_PROMPT_RE.test(text)) {
+				taskPromptCount += 1;
+			}
+		} else if (msg.role === "assistant") {
+			const tok = assistantUsageTotalTokens(msg.usage);
+			if (tok !== undefined) contextTokens = tok;
+		}
+	}
+
+	const contextWindow =
+		typeof options?.contextWindow === "number" && Number.isFinite(options.contextWindow) && options.contextWindow > 0
+			? Math.floor(options.contextWindow)
+			: undefined;
+	return {
+		contextTokens,
+		...(contextWindow !== undefined ? { contextWindow } : {}),
+		compactions,
+		tasksInSession: taskPromptCount > 0 ? taskPromptCount : userMessageCount,
+	};
+}
+
+/**
+ * Pure advisory context nudge evaluated at dispatch time when `contextMode` was omitted or `"continue"`.
+ * Never auto-clears context; only returns a concise 1-2 line suggestion when the target has high context
+ * usage or many accumulated session tasks and the incoming task touches unrelated module(s).
+ */
+export function evaluateDispatchContextHint(input: {
+	target: string;
+	role: string;
+	explicitContextMode?: string;
+	sessionContext?: MemberSessionContextTelemetry;
+	recentModules?: readonly string[];
+	incomingModules?: readonly string[];
+}): string | undefined {
+	if (input.role === "explorer") return undefined;
+	if (input.explicitContextMode === "fresh" || input.explicitContextMode === "distilled") return undefined;
+	const sc = input.sessionContext;
+	if (!sc) return undefined;
+	const ratio = sc.contextWindow && sc.contextWindow > 0 ? sc.contextTokens / sc.contextWindow : undefined;
+	const highContext = ratio !== undefined && ratio >= 0.7;
+	const longSession = sc.tasksInSession >= 6 || sc.compactions >= 2;
+	if (!highContext && !longSession) return undefined;
+
+	const recent = [...new Set((input.recentModules ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean))];
+	const incoming = [...new Set((input.incomingModules ?? []).map((m) => m.trim().toLowerCase()).filter(Boolean))];
+	if (recent.length === 0 || incoming.length === 0) return undefined;
+	const recentSet = new Set(recent);
+	if (incoming.some((m) => recentSet.has(m))) return undefined;
+
+	const statsParts: string[] = [];
+	if (sc.tasksInSession > 0) statsParts.push(`${sc.tasksInSession} tasks in session`);
+	if (ratio !== undefined) {
+		statsParts.push(`context usage ${Math.round(ratio * 100)}% (${formatProfileTokens(sc.contextTokens)}/${formatProfileTokens(sc.contextWindow!)})`);
+	} else if (sc.contextTokens > 0) {
+		statsParts.push(`context ${formatProfileTokens(sc.contextTokens)} tok`);
+	}
+	if (sc.compactions > 0) statsParts.push(`${sc.compactions} compaction${sc.compactions === 1 ? "" : "s"}`);
+	return `${input.target} has ${statsParts.join(", ")} (recent: ${recent.slice(0, 2).join(", ")}; incoming: ${incoming.slice(0, 2).join(", ")}). Consider contextMode: "fresh" or "distilled" if this task is unrelated.`;
+}
+
 export interface ProfileSubject {
 	name: string;
 	codename: string;
@@ -1325,6 +1500,8 @@ export interface ProfileSubject {
 	temporary?: boolean;
 	/** Optional live availability tag (`idle` / `busy` / `waiting` / `offline`). */
 	liveStatus?: string;
+	/** Optional live session context telemetry read from the member's active session branch. */
+	sessionContext?: MemberSessionContextTelemetry;
 	/** For sitting managers: aggregated module counts across all on-duty members in this department subtree (names never exposed). */
 	deptModules?: Record<string, MemberModuleStat>;
 }
@@ -1870,6 +2047,46 @@ export function formatMemberProfilesView(
 					const modSuffix = r.modules?.length ? ` (${r.modules.join(", ")})` : "";
 					lines.push(`    - ${r.taskId}: ${r.title}${badge}${modSuffix}`);
 				}
+			}
+		}
+
+		const sc = subject.sessionContext;
+		if (sc && (sc.contextTokens > 0 || sc.compactions > 0 || sc.tasksInSession > 0)) {
+			const lastMod = profile?.recentTasks[0]?.modules?.[0];
+			const usageStr =
+				sc.contextWindow && sc.contextWindow > 0
+					? `${formatProfileTokens(sc.contextTokens)} / ${formatProfileTokens(sc.contextWindow)} (${Math.round((sc.contextTokens / sc.contextWindow) * 100)}%)`
+					: `${formatProfileTokens(sc.contextTokens)} tok`;
+			if (detailed) {
+				lines.push(lang === "zh" ? "  会话上下文:" : "  session context:");
+				if (lang === "zh") {
+					const parts = [
+						`已用上下文: ${usageStr}`,
+						`压缩次数: ${sc.compactions}`,
+						`本会话任务: ${sc.tasksInSession}`,
+					];
+					if (lastMod) parts.push(`最近模块: ${lastMod}`);
+					lines.push(`    ${parts.join(" · ")}`);
+				} else {
+					const parts = [
+						`context used: ${usageStr}`,
+						`compactions: ${sc.compactions}`,
+						`tasks in session: ${sc.tasksInSession}`,
+					];
+					if (lastMod) parts.push(`last module: ${lastMod}`);
+					lines.push(`    ${parts.join(" · ")}`);
+				}
+			} else {
+				const compactUsage =
+					sc.contextWindow && sc.contextWindow > 0
+						? `${formatProfileTokens(sc.contextTokens)}/${formatProfileTokens(sc.contextWindow)} (${Math.round((sc.contextTokens / sc.contextWindow) * 100)}%)`
+						: `${formatProfileTokens(sc.contextTokens)} tok`;
+				const parts =
+					lang === "zh"
+						? [`上下文: ${compactUsage}`, `压缩: ${sc.compactions}`, `本会话任务: ${sc.tasksInSession}`]
+						: [`context: ${compactUsage}`, `compactions: ${sc.compactions}`, `tasks in session: ${sc.tasksInSession}`];
+				if (lastMod) parts.push(lang === "zh" ? `最近模块: ${lastMod}` : `last module: ${lastMod}`);
+				lines.push(`  ${parts.join(" · ")}`);
 			}
 		}
 		blocks.push(lines.join("\n"));

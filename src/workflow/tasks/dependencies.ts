@@ -223,8 +223,11 @@ export function reconcileDependentTasksForHost(
 					spec?.readOnly ?? row.readOnly,
 					spec?.writeScope ?? row.brief?.writeScope,
 				);
+				const effectiveContextMode = spec?.contextMode ?? row.contextMode;
+				if (effectiveContextMode) pendingTask.contextMode = effectiveContextMode;
+				const needsContextReset = effectiveContextMode === "fresh" || effectiveContextMode === "distilled";
 				const nextState: TaskLifecycleState =
-					host.isSerialTask(row.target) && host.taskQueues.has(row.target) ? "queued" : "active";
+					(needsContextReset || host.isSerialTask(row.target)) && host.taskQueues.has(row.target) ? "queued" : "active";
 				let claimed = false;
 				try {
 					hooks.mutateAssignedTasks((tasks, markDirty) => {

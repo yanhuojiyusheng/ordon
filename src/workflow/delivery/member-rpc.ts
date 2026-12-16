@@ -117,7 +117,14 @@ async function executeMemberReworkTask(
 	if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
-	const result = await host.reworkTask(actor.name, event.taskId, event.text, undefined, actor.generation);
+	const result = await host.reworkTask(
+		actor.name,
+		event.taskId,
+		event.text,
+		undefined,
+		actor.generation,
+		event.contextMode ? { contextMode: event.contextMode } : undefined,
+	);
 	return {
 		ok: result.ok,
 		text: result.message,
@@ -1214,6 +1221,7 @@ async function delegateSingleTask(
 		isolate?: boolean;
 		readOnly?: boolean;
 		independent?: boolean;
+		contextMode?: import("../../rack/rack-protocol.js").ContextMode;
 	},
 ): Promise<MemberRpcReply> {
 	const verdict = authorize(team, { from: actor.name, action: "create_task", target: item.target });
@@ -1233,7 +1241,7 @@ async function delegateSingleTask(
 	const closeSource = item.closeSource === true;
 	const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
 	const acceptance = item.acceptance;
-	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly || item.independent
+	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly || item.independent || item.contextMode
 		? {
 			...(item.title !== undefined ? { title: item.title } : {}),
 			...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
@@ -1251,6 +1259,7 @@ async function delegateSingleTask(
 			...(item.isolate ? { isolate: true } : {}),
 			...(item.readOnly ? { readOnly: true } : {}),
 			...(item.independent ? { independent: true } : {}),
+			...(item.contextMode ? { contextMode: item.contextMode } : {}),
 		}
 		: undefined;
 	const goal = item.goal ?? item.task ?? "";
@@ -1259,6 +1268,7 @@ async function delegateSingleTask(
 	const parallel = result.parallelNotes?.length
 		? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
 		: "";
+	const contextHint = result.contextHint ? `\n[Context Hint] ${result.contextHint}` : "";
 	const reverseTask = host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
 	const loopHint = reverseTask
 		? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
@@ -1267,10 +1277,10 @@ async function delegateSingleTask(
 		? `; followUpOf=${result.followUpOf}${result.findingRef ? ` (${result.findingRef})` : ""}${result.sourceClosed ? ", source closed" : ""}`
 		: "";
 	const createdText = result.waitingDependency
-		? `Queued task for ${target.codename} (task ${result.taskId}${followUpTag}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${loopHint}`
+		? `Queued task for ${target.codename} (task ${result.taskId}${followUpTag}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${contextHint}${loopHint}`
 		: result.reviewOf
-			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${loopHint}`
-			: `Created task for ${target.codename} (task ${result.taskId}${followUpTag}).${warn}${parallel}${loopHint}`;
+			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${contextHint}${loopHint}`
+			: `Created task for ${target.codename} (task ${result.taskId}${followUpTag}).${warn}${parallel}${contextHint}${loopHint}`;
 	return {
 		ok: true,
 		text: createdText,

@@ -367,6 +367,15 @@ export type RackCommand =
 	| { id: string; type: "abort"; name: string }
 	| { id: string; type: "release-dir"; name: string }
 	| { id: string; type: "compact"; name: string; instructions?: string }
+	| {
+			id: string;
+			type: "reset-member-context";
+			name: string;
+			mode: "fresh" | "distilled";
+			reason?: string;
+			inlineTokenLimit?: number;
+			waitIdleMs?: number;
+	  }
 	| { id: string; type: "status"; name: string }
 	| { id: string; type: "dispose"; name: string }
 	| { id: string; type: "shutdown" }
@@ -422,6 +431,7 @@ export interface DelegateTaskItem {
 	isolate?: boolean;
 	readOnly?: boolean;
 	independent?: boolean;
+	contextMode?: ContextMode;
 }
 
 /** File classification buckets for layered `worktree({ action: "show" })` review, ordered by default review priority. */
@@ -510,7 +520,7 @@ export type RackEvent =
 	/** Pure conversation message (creates no task, does not reactivate task state, attaches no worktree; available to everyone within their authorization). */
 	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
 	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
-	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string }
+	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string; contextMode?: ContextMode }
 	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report); `merge: true` merges and cleans the task's isolated worktree first. */
 	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; items?: MemberFinishTaskItem[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean; dismissedFindings?: DismissedFinding[] }
 	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
@@ -537,6 +547,7 @@ export type RackEvent =
 			isolate?: boolean;
 			readOnly?: boolean;
 			independent?: boolean;
+			contextMode?: ContextMode;
 			/** Batch task dispatch entries (mutually exclusive with single target/task, hire, and fire). */
 			tasks?: DelegateTaskItem[];
 			hire?: Array<{
@@ -787,6 +798,48 @@ export const EXPLORER_SEED_TYPE = "steward-explorer-seed";
 
 /** Custom session marker appended when an explorer resets to a clean root branch with no prior/distilled seed. */
 export const EXPLORER_RESET_TYPE = "steward-explorer-reset";
+
+/** Custom session marker appended when a member's context is explicitly reset via `contextMode: "fresh" | "distilled"` onto a clean root branch (`parentId: null`) while preserving all historical billing entries. */
+export const CONTEXT_RESET_TYPE = "steward-context-reset";
+
+/** Allowed values for the orthogonal Context dimension (`create_task` / `rework_task`). */
+export const CONTEXT_MODES = ["continue", "fresh", "distilled"] as const;
+export type ContextMode = (typeof CONTEXT_MODES)[number];
+
+/** Role defaults when `contextMode` is omitted (preserves existing behavior across all four roles). */
+export const DEFAULT_ROLE_CONTEXT_MODE: Readonly<Record<Role, ContextMode>> = {
+	boss: "continue",
+	worker: "continue",
+	reviewer: "continue",
+	explorer: "distilled",
+	manager: "continue",
+};
+
+const CONTEXT_MODE_SET = new Set<string>(CONTEXT_MODES);
+
+export function isContextMode(value: unknown): value is ContextMode {
+	return typeof value === "string" && CONTEXT_MODE_SET.has(value);
+}
+
+/** Strict validation at tool/RPC boundaries: rejects unknown values with a clear error message. */
+export function parseContextModeStrict(value: unknown): { ok: true; mode?: ContextMode } | { ok: false; message: string } {
+	if (value === undefined || value === null || value === "") return { ok: true, mode: undefined };
+	if (typeof value === "string") {
+		const normalized = value.trim().toLowerCase();
+		if (!normalized) return { ok: true, mode: undefined };
+		if (CONTEXT_MODE_SET.has(normalized)) return { ok: true, mode: normalized as ContextMode };
+	}
+	return {
+		ok: false,
+		message: `Invalid contextMode (${JSON.stringify(value)}): expected one of ${CONTEXT_MODES.join(" | ")}.`,
+	};
+}
+
+/** Resolve the effective context mode for a role when an explicit `contextMode` may be omitted. */
+export function resolveEffectiveContextMode(explicit: ContextMode | undefined, role: Role | undefined): ContextMode {
+	if (explicit) return explicit;
+	return role ? (DEFAULT_ROLE_CONTEXT_MODE[role] ?? "continue") : "continue";
+}
 
 /** Baseline / floor character budget for an explorer's distilled project-understanding seed carried across task resets. */
 export const EXPLORER_SEED_MAX_CHARS = 5000;

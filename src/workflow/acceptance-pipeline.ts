@@ -1182,6 +1182,7 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
 		reviewerLabel: options.reviewerLabel,
 		...(options.reviewSummary ? { reviewSummary: options.reviewSummary } : {}),
+		...(rec.reworkCount ? { reworkCount: rec.reworkCount } : {}),
 	});
 	return { cardText, state: mutated.value.state };
 }
@@ -1342,6 +1343,7 @@ function emitAcceptanceCardToOwner(
 		driftReport,
 		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
 		...(state.reviewer ? { reviewerLabel: host.codenameOf(state.reviewer) } : {}),
+		...(rec.reworkCount ? { reworkCount: rec.reworkCount } : {}),
 	});
 	const isBlocked = state.stage === "blocked";
 	const guard: NotificationGuard = {

@@ -10,6 +10,7 @@ import {
 	type LegacyAssignedRead,
 	type UnifiedTaskRecord,
 } from "./task-store.js";
+import type { ContextMode } from "../rack/rack-protocol.js";
 import type { WriteScopeEntry } from "./brief.js";
 import type { WorktreeRecord } from "./worktree.js";
 
@@ -22,6 +23,7 @@ export interface PendingTask {
 	assignerDepartment?: string;
 	isolate?: boolean;
 	readOnly?: boolean;
+	contextMode?: ContextMode;
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
 }
@@ -178,6 +180,7 @@ function toStoredTask(rec: UnifiedTaskRecord): StoredTask | undefined {
 		...(rec.assignerDepartment !== undefined ? { assignerDepartment: rec.assignerDepartment } : {}),
 		...(run.isolate ? { isolate: true } : {}),
 		...(run.readOnly || rec.readOnly ? { readOnly: true } : {}),
+		...(run.contextMode ? { contextMode: run.contextMode } : rec.contextMode ? { contextMode: rec.contextMode } : {}),
 		...(run.files?.length ? { files: run.files } : {}),
 		...(run.writeScope?.length ? { writeScope: run.writeScope } : rec.brief?.writeScope?.length ? { writeScope: rec.brief.writeScope } : {}),
 		sessionId: run.sessionId,

@@ -735,6 +735,7 @@ export interface AcceptanceCardInput {
 	deliverableRelPath?: string;
 	reviewerLabel?: string;
 	reviewSummary?: string;
+	reworkCount?: number;
 }
 
 function formatCheckLineRows(checks: readonly AcceptanceCheckResult[]): Array<[label: string, value: string]> {
@@ -844,6 +845,12 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 		}
 		if (!failedCheck && input.state.blockReason) {
 			lines.push(`  Reason    ${input.state.blockReason}`);
+		}
+		const totalReworks = Math.max(input.reworkCount ?? 0, input.state.autoReworkCount ?? 0);
+		if (totalReworks >= 2) {
+			lines.push(
+				`  [Context Hint] Repeated rework (${totalReworks} rounds) failed to converge; consider rework_task({ taskId: "${input.taskId}", contextMode: "fresh", text: "..." }).`,
+			);
 		}
 		lines.push(`[next] rework_task({ taskId: "${input.taskId}", text: "..." })`);
 	} else {

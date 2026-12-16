@@ -24,6 +24,7 @@ import { posix } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import {
 	buildExplorerDistillPrompt,
+	CONTEXT_RESET_TYPE,
 	EXPLORER_RESET_TYPE,
 	EXPLORER_SEED_TYPE,
 } from "../rack/rack-protocol.ts";
@@ -885,6 +886,127 @@ export function distillRoleSwitchSessionFile(
 				customType: CLONE_PENDING_COMPACT_TYPE,
 				data: {
 					meta: roleMeta,
+					estimatedTokens: knowledge.estimatedTokens,
+					compactionInputText: knowledge.compactionInputText,
+					overflowPaths: knowledge.compactionOverflowPaths,
+					preserveHistory: true,
+				},
+			};
+			appended.push(JSON.stringify(pendingEntry));
+		}
+	}
+
+	atomicWriteLines(sessionFile, [...existingLines, ...appended]);
+	return knowledge;
+}
+
+/**
+ * Cold/on-disk `contextMode: "fresh"` reset: appends a clean parentless root branch (`parentId: null`)
+ * marked with `CONTEXT_RESET_TYPE` at the end of the member's existing session JSONL, dropping all prior
+ * conversation history from the active branch while preserving 100% of historical billing/usage entries.
+ */
+export function resetSessionFileFresh(sessionFile: string, reason?: string): { reset: boolean } {
+	if (!sessionFile || !existsSync(sessionFile)) return { reset: false };
+	const raw = readFileSync(sessionFile, "utf8");
+	const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+	const entries = parseSessionJsonlEntries(sessionFile);
+	const nonHeaders = entries.filter((entry) => asRecord(entry)?.type !== "session");
+	if (nonHeaders.length === 0) return { reset: false };
+	const activeBranch = resolveActiveBranchEntries(entries);
+	const hasConversation = activeBranch.some((entry) => {
+		const rec = asRecord(entry);
+		return rec?.type === "message" || rec?.type === "custom_message" || rec?.type === "compaction";
+	});
+	if (!hasConversation) return { reset: false };
+	const resetEntry = {
+		type: "custom",
+		id: shortEntryId(),
+		parentId: null,
+		timestamp: new Date().toISOString(),
+		customType: CONTEXT_RESET_TYPE,
+		data: {
+			mode: "fresh",
+			...(reason ? { reason } : {}),
+		},
+	};
+	atomicWriteLines(sessionFile, [...existingLines, JSON.stringify(resetEntry)]);
+	return { reset: true };
+}
+
+/**
+ * Cold/on-disk `contextMode: "distilled"` reset for non-explorer sessions: extracts verified read-only knowledge
+ * and recent conclusions locally (zero extra LLM turns when ≤50k tokens; Pi compaction marker with `preserveHistory`
+ * when >50k tokens) onto a new parentless root branch (`parentId: null`) while keeping 100% of billing history.
+ */
+export function distillSessionFileForContextMode(
+	sessionFile: string,
+	meta: CloneSeedMeta,
+	options?: { inlineTokenLimit?: number; summaryInputTokenCap?: number; reason?: string },
+): ExtractedCloneKnowledge | undefined {
+	if (!sessionFile || !existsSync(sessionFile)) return undefined;
+	const raw = readFileSync(sessionFile, "utf8");
+	const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
+	const entries = parseSessionJsonlEntries(sessionFile);
+	const nonHeaders = entries.filter((entry) => asRecord(entry)?.type !== "session");
+	if (nonHeaders.length === 0) return undefined;
+	const activeBranch = resolveActiveBranchEntries(entries);
+	const hasConversation = activeBranch.some((entry) => {
+		const rec = asRecord(entry);
+		return rec?.type === "message" || rec?.type === "custom_message" || rec?.type === "compaction";
+	});
+	if (!hasConversation) return undefined;
+
+	const distillMeta: CloneSeedMeta = { ...meta, mode: "role_switch" };
+	const knowledge = extractCloneKnowledge(entries, distillMeta, options);
+	const now = new Date().toISOString();
+	const appended: string[] = [];
+
+	if (knowledge.empty || !knowledge.seedText) {
+		const resetEntry = {
+			type: "custom",
+			id: shortEntryId(),
+			parentId: null,
+			timestamp: now,
+			customType: CONTEXT_RESET_TYPE,
+			data: {
+				mode: "distilled",
+				empty: true,
+				...(options?.reason ? { reason: options.reason } : {}),
+			},
+		};
+		appended.push(JSON.stringify(resetEntry));
+	} else {
+		const seedId = shortEntryId();
+		const seedEntry = {
+			type: "custom_message",
+			id: seedId,
+			parentId: null,
+			timestamp: now,
+			customType: CLONE_SEED_TYPE,
+			content: knowledge.seedText,
+			display: true,
+			details: {
+				contextDistill: true,
+				mode: "distilled",
+				clonedFrom: distillMeta.sourceName,
+				sourceRole: distillMeta.sourceRole,
+				targetRole: distillMeta.targetRole,
+				readCount: knowledge.readCount,
+				conclusionCount: knowledge.conclusionCount,
+				estimatedTokens: knowledge.estimatedTokens,
+				compacted: false,
+			},
+		};
+		appended.push(JSON.stringify(seedEntry));
+		if (knowledge.needsCompaction && knowledge.compactionInputText) {
+			const pendingEntry = {
+				type: "custom",
+				id: shortEntryId(),
+				parentId: seedId,
+				timestamp: now,
+				customType: CLONE_PENDING_COMPACT_TYPE,
+				data: {
+					meta: distillMeta,
 					estimatedTokens: knowledge.estimatedTokens,
 					compactionInputText: knowledge.compactionInputText,
 					overflowPaths: knowledge.compactionOverflowPaths,

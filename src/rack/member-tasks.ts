@@ -21,6 +21,7 @@ import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../work
 import {
 	aggregateDepartmentModules,
 	formatMemberProfilesView,
+	inspectMemberSessionContext,
 	PROFILE_DIRECT_CHAIN_PREFIX,
 	PROFILE_NOT_FOUND_PREFIX,
 	readMemberProfilesFromRoot,
@@ -1112,6 +1113,15 @@ function formatDiskMemberProfiles(
 			const agg = aggregateDepartmentModules(store, subtree);
 			if (Object.keys(agg).length > 0) deptModules = agg;
 		}
+		let sessionContext: ProfileSubject["sessionContext"];
+		const sessionRel = typeof m.sessionFile === "string" ? m.sessionFile.trim() : "";
+		if (sessionRel) {
+			try {
+				sessionContext = inspectMemberSessionContext(resolve(stewardRoot, sessionRel));
+			} catch {
+				sessionContext = undefined;
+			}
+		}
 		return {
 			name,
 			codename: m.codename?.trim() || name,
@@ -1120,6 +1130,7 @@ function formatDiskMemberProfiles(
 			generation: typeof m.generation === "number" && m.generation >= 1 ? Math.floor(m.generation) : 1,
 			...(m.temporary === true ? { temporary: true } : {}),
 			liveStatus: liveStatusOf(m),
+			...(sessionContext ? { sessionContext } : {}),
 			...(deptModules ? { deptModules } : {}),
 		};
 	};
