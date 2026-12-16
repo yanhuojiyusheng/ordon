@@ -1,12 +1,10 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
-import { upOf } from "../prompts/roles.js";
 import { RackNotSentError } from "../rack/host.js";
-import { waitBarrierOwnedBy, type MemberRpcPayload, type MemberRpcReply } from "../rack/rack-protocol.js";
+import type { MemberRpcPayload, MemberRpcReply } from "../rack/rack-protocol.js";
 import { departmentBy, departmentOf } from "../team/department.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus } from "../team/types.js";
-import { formatDependencySummary } from "./task-deps.js";
 import {
 	createTailAlertWake,
 	FooterDeltaTracker,
@@ -30,13 +28,23 @@ import {
 	type NotificationGuard,
 	type QueuedFollowUp,
 } from "./followup-batch.js";
-import { formatDuration } from "./metrics.js";
 import {
 	readDeliverableDocumentBody,
 	verifyDeliverableFile,
 	type DeliverableFields,
 } from "./deliverable.js";
 import { clipText } from "./report.js";
+import {
+	armWaitBarrierForHost,
+	checkBossWaitForHost,
+	deliverBarrierReleaseForHost,
+	formatActiveProgressForHost,
+	handoverWaitBarrierForHost,
+	notifyStuckForHost,
+	preserveWaitBarriersForHost,
+	releaseWaitBarrierForHost,
+	type WaitBarrierHooks,
+} from "./delivery/wait-barriers.js";
 import {
 	deliverDeliverableForHost,
 	deliverReportForHost,
@@ -47,6 +55,7 @@ import {
 export type { DeliverOutcome };
 import {
 	executeDelegateForHost,
+	executeMemberWorktree as executeMemberWorktreeForHost,
 	handleDelegateForHost,
 	handleMemberBoardForHost,
 	handleMemberDeptForHost,
@@ -59,26 +68,24 @@ import {
 	handleMemberWorktreeForHost,
 	replyToManagerForHost,
 } from "./delivery/member-rpc.js";
-import {
-	messageFrom,
-	type AssignedTaskRecord,
-	type BoardEvent,
-	type DelegateEvent,
-	type DeliverEvent,
-	type DeptEvent,
-	type FinishTaskEvent,
-	type MemberIdentity,
-	type PlanEvent,
-	type ReportEvent,
-	type ReworkTaskEvent,
-	type RuntimeHost,
-	type TalkEvent,
-	type UpdateTaskEvent,
-	type WorktreeEvent,
+import type {
+	AssignedTaskRecord,
+	BoardEvent,
+	DelegateEvent,
+	DeliverEvent,
+	DeptEvent,
+	FinishTaskEvent,
+	MemberIdentity,
+	PlanEvent,
+	ReportEvent,
+	ReworkTaskEvent,
+	RuntimeHost,
+	TalkEvent,
+	UpdateTaskEvent,
+	WorktreeEvent,
 } from "./runtime-types.js";
-import { planCounts } from "./task-plan.js";
 import { readTasks, type StoredTask } from "./task-journal.js";
-import { formatBarrierBatch, resolveWaitMode, type BufferedReceipt, type WaitEventType, type WaitRequest } from "./wait-barrier.js";
+import type { BufferedReceipt, WaitEventType, WaitRequest } from "./wait-barrier.js";
 import { fastWorktreeConflictMarker, isDepartmentWorktree } from "./worktree.js";
 
 /** Where a receipt actually went: `delivered`=handed to the session or buffered, `handover`=recipient unreachable, written to the department handover book, `unroutable`=not even the handover book could be written. */
@@ -1458,221 +1465,28 @@ export class DeliveryController {
 		return this.deliverBossDirect(text, urgent, meta);
 	}
 
-	/**
-	 * True when `taskId` is waiting on dependencies owned by `owner` and can still auto-activate without human/superior
-	 * intervention (every unmet edge is `delivered` on a live in-flight upstream or transitively auto-runnable upstream).
-	 */
-	private isAutoRunnableDependentTask(owner: string, taskId: string, visited = new Set<string>()): boolean {
-		if (visited.has(taskId)) return false;
-		visited.add(taskId);
-		const rec = this.host.assignedTasks.get(taskId);
-		if (!rec || !rec.waitingDependency || rec.dependencyBlock) return false;
-		const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
-		if (!owned || !rec.dependsOn?.length) return false;
-		let hasActiveUpstream = false;
-		for (const dep of rec.dependsOn) {
-			const up = this.host.assignedTasks.get(dep.taskId);
-			if (!up) continue;
-			if (up.state === "pending_review" && up.reportedDone === true && dep.condition === "delivered") {
-				continue;
-			}
-			// `accepted` / `merged` gates require superior action, so waiting solely on them cannot self-progress.
-			if (dep.condition !== "delivered") return false;
-			if (this.host.pending.has(dep.taskId) || this.isAutoRunnableDependentTask(owner, dep.taskId, visited)) {
-				hasActiveUpstream = true;
-				continue;
-			}
-			return false;
-		}
-		return hasActiveUpstream;
+	private waitBarrierHooks(): WaitBarrierHooks {
+		return {
+			cancelIdleCoalesce: (owner) => this.cancelIdleCoalesce(owner),
+			filterLiveBarrierReceipts: (owner, collected) => this.filterLiveBarrierReceipts(owner, collected),
+			barrierReceiptsDone: (collected) => this.barrierReceiptsDone(collected),
+			markReceiptsDoneFor: (items) => this.markReceiptsDoneFor(items),
+			routeReceipt: (route, text, meta) => this.routeReceipt(route, text, meta),
+		};
 	}
 
-	/**
-	 * True when `taskId` is currently making automated progress inside the post-delivery acceptance pipeline
-	 * (`verifying` checks, `waiting_reviewer`, or `reviewing` via an auto-dispatched reviewer).
-	 */
-	private isTaskInAcceptancePipeline(owner: string, taskId: string): boolean {
-		const rec = this.host.assignedTasks.get(taskId);
-		if (!rec || rec.state !== "pending_review" || !rec.acceptanceState) return false;
-		if (rec.deliverableVersion && rec.acceptanceState.forVersion !== rec.deliverableVersion) return false;
-		const stage = rec.acceptanceState.stage;
-		if (stage !== "verifying" && stage !== "waiting_reviewer" && stage !== "reviewing") return false;
-		return owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
-	}
-
-	/**
-	 * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running `bg_task`s, running/waiting members, pending hire approvals, or a talk sent in this turn).
-	 * Forbids wait when nothing matching is pending, avoiding an empty timer and useless wake-up loops.
-	 */
 	checkBossWait(
 		request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
 		awaitingReply = false,
 	): { allowed: true } | { allowed: false; reason: string } {
-		if (this.host.isPaused) {
-			return {
-				allowed: false,
-				reason: "The team is paused; no need to wait. Call resume (or /steward resume) to continue work.",
-			};
-		}
-		this.host.reloadAssignedTasks();
-		const requestedTasks = request.tasks?.map((id) => id.trim()).filter(Boolean);
-		const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
-		const requestedEvents = request.events?.filter(Boolean);
-		const ownRunningBgIds = new Set(this.host.runningBgTaskIdsOf("boss"));
-
-		const hasOwnActiveTask = Boolean(
-			requestedTasks?.some(
-				(id) =>
-					waitBarrierOwnedBy("boss", this.host.pending.get(id)) ||
-					this.isAutoRunnableDependentTask("boss", id) ||
-					this.isTaskInAcceptancePipeline("boss", id),
-			),
-		);
-		const hasOwnRunningBg = Boolean(requestedBgTasks?.some((id) => ownRunningBgIds.has(id)));
-		if (requestedTasks?.length || requestedBgTasks?.length) {
-			// Same rule as armWaitBarrier: only in-flight targets owned by the caller count, otherwise someone else's in-flight tasks would be released first
-			// and then pruned by arm into skipped, while the receipt claims "all finished" — contrary to fact and inviting duplicate assignment.
-			if (!hasOwnActiveTask && !hasOwnRunningBg) {
-				const waitingOnManualDep = requestedTasks?.find((id) => this.host.assignedTasks.get(id)?.waitingDependency === true);
-				if (waitingOnManualDep) {
-					const rec = this.host.assignedTasks.get(waitingOnManualDep)!;
-					const depText = rec.dependencyBlock
-						? `blocked (${rec.dependencyBlock.reason})`
-						: `waiting on ${formatDependencySummary(rec.dependsOn ?? [])}`;
-					return {
-						allowed: false,
-						reason: `Task ${waitingOnManualDep} is ${depText} and cannot activate until its upstream task(s) are accepted/merged. Handle the upstream task first instead of waiting.`,
-					};
-				}
-				const stillInFlight = Boolean(requestedTasks?.some((id) => this.host.pending.has(id)));
-				if (stillInFlight) {
-					return {
-						allowed: false,
-						reason:
-							"The given task is still in flight but was not dispatched by you, so it is outside your wait scope; no need to wait. Wait for tasks you dispatched, or end this turn.",
-					};
-				}
-				if (requestedBgTasks?.length && !requestedTasks?.length) {
-					return {
-						allowed: false,
-						reason:
-							'The given background task(s) are no longer running; no need to wait. Check bg_task({ action: "status" }), keep going, or end this turn.',
-					};
-				}
-				return {
-					allowed: false,
-					reason: "The given tasks have all ended or are not in flight; no need to wait. Accept/settle them, keep going, or end this turn.",
-				};
-			}
-		}
-
-		const hasRunningBg = ownRunningBgIds.size > 0;
-		const hasActiveMember = this.host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
-		const hasPendingApproval = Boolean(this.host.pendingApproval());
-		const hasActiveAcceptance = this.host.hasActiveAcceptanceForOwner("boss");
-		const hasMemberActivity = this.host.pending.size > 0 || awaitingReply || hasActiveMember || hasActiveAcceptance;
-
-		if (requestedEvents?.length) {
-			const hasLiveSource = requestedEvents.some((ev) => {
-				switch (ev) {
-					case "delivery":
-					case "progress":
-					case "blocker":
-						return requestedTasks?.length ? hasOwnActiveTask : hasMemberActivity;
-					case "bg_complete":
-					case "bg_failed":
-						return requestedBgTasks?.length ? hasOwnRunningBg : hasRunningBg;
-					case "talk":
-						return awaitingReply || hasMemberActivity;
-					case "approval":
-						return hasPendingApproval;
-				}
-			});
-			if (!hasLiveSource) {
-				return {
-					allowed: false,
-					reason: `None of the requested wait events (${requestedEvents.join(", ")}) have an active source in flight; no need to wait. Check current state, start work, or end this turn.`,
-				};
-			}
-			return { allowed: true };
-		}
-
-		if (requestedTasks?.length || requestedBgTasks?.length) return { allowed: true };
-		if (this.host.pending.size > 0 || awaitingReply || hasRunningBg || hasActiveMember || hasPendingApproval || hasActiveAcceptance) {
-			return { allowed: true };
-		}
-
-		this.host.reloadAssignedTasks();
-		const pendingReview = [...this.host.assignedTasks.values()]
-			.filter((rec) => rec.state === "pending_review")
-			.map((rec) => rec.taskId);
-		if (pendingReview.length > 0) {
-			return {
-				allowed: false,
-				reason: `No member task is in flight or running, so there is nothing to wait for (${pendingReview.length} task(s) await acceptance: ${pendingReview.join(", ")}). Accept/settle them, keep going, or end this turn.`,
-			};
-		}
-		return {
-			allowed: false,
-			reason: "No dispatched in-flight task, running background task, or pending approval exists, so there is nothing to wait for. To wait for user input, just reply and end this turn.",
-		};
+		return checkBossWaitForHost(this.host, request, awaitingReply);
 	}
 
 	armWaitBarrier(
 		owner: string,
 		request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
 	): { armed: boolean; skipped?: boolean; tracking: string[] } {
-		const mode = resolveWaitMode(request);
-		const requestedTasks = request.tasks?.map((id) => id.trim()).filter(Boolean);
-		const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
-		const requestedEvents = request.events?.filter(Boolean);
-		const hasEventFilter = Boolean(requestedEvents && requestedEvents.length > 0);
-		if (mode !== "all") {
-			if (!hasEventFilter) return { armed: false, tracking: [] };
-			const entry = this.host.waitBarriers.arm(owner, [], { mode: "any", events: requestedEvents });
-			return { armed: Boolean(entry), tracking: [] };
-		}
-		// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight member tasks and running bg_tasks owned by the caller.
-		const ownedByOwner = (id: string) =>
-			waitBarrierOwnedBy(owner, this.host.pending.get(id)) ||
-			this.isAutoRunnableDependentTask(owner, id) ||
-			this.isTaskInAcceptancePipeline(owner, id);
-		const ownBgIds = new Set(this.host.runningBgTaskIdsOf(owner));
-		const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
-		const acceptanceOnlyTaskIds: string[] = [];
-		if (!hasExplicitTargets) {
-			for (const rec of this.host.assignedTasks.values()) {
-				const st = rec.acceptanceState;
-				if (!st || rec.state !== "pending_review") continue;
-				if (rec.deliverableVersion && st.forVersion !== rec.deliverableVersion) continue;
-				if (st.stage !== "verifying" && st.stage !== "waiting_reviewer") continue;
-				if (owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner) {
-					acceptanceOnlyTaskIds.push(rec.taskId);
-				}
-			}
-		}
-		const activeTaskIds = hasExplicitTargets
-			? (requestedTasks ?? []).filter(ownedByOwner)
-			: [...new Set([...[...this.host.pending.keys()].filter(ownedByOwner), ...acceptanceOnlyTaskIds])];
-		const activeBgIds = hasExplicitTargets
-			? (requestedBgTasks ?? []).filter((id) => ownBgIds.has(id))
-			: [...ownBgIds];
-		const combinedIds = [...activeTaskIds, ...activeBgIds];
-		if (combinedIds.length === 0) return { armed: false, skipped: true, tracking: [] };
-		const entry = this.host.waitBarriers.arm(owner, combinedIds, {
-			mode: "all",
-			...(hasEventFilter ? { events: requestedEvents } : {}),
-		});
-		// A re-arm over targets whose receipts are all already collected owes nothing more: release it here through the shared path instead of parking the
-		// batch until the one-hour timeout (the replay path cannot retire a target that is no longer listed).
-		if (entry && entry.remaining.size === 0 && entry.collected.length > 0) {
-			const released = this.host.waitBarriers.release(owner, "completed");
-			if (released?.text) {
-				this.deliverBarrierRelease({ owner, text: released.text, collected: released.collected }, released.collected[0]?.taskId ?? "");
-			}
-			return { armed: false, tracking: [] };
-		}
-		return { armed: Boolean(entry), tracking: entry?.targets ?? [] };
+		return armWaitBarrierForHost(this.host, this.waitBarrierHooks(), owner, request);
 	}
 
 	releaseWaitBarrier(
@@ -1680,223 +1494,26 @@ export class DeliveryController {
 		reason: "timeout" | "interrupted" = "interrupted",
 		deliver = true,
 	): { hadBarrier: boolean; delivered: boolean; parked: boolean; remaining: string[] } {
-		const released = this.host.waitBarriers.release(owner, reason);
-		if (!released) return { hadBarrier: false, delivered: false, parked: false, remaining: [] };
-		this.host.reloadAssignedTasks();
-		const ledgerReadable = this.host.taskStore.readFault === undefined;
-		const ownRunningBg = new Set(this.host.runningBgTaskIdsOf(owner));
-		const liveRemaining = ledgerReadable
-			? released.remaining.filter((id) => {
-					if (ownRunningBg.has(id)) return true;
-					const rec = this.host.assignedTasks.get(id);
-					if (rec) {
-						if (this.isTaskInAcceptancePipeline(owner, id)) return true;
-						return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
-					}
-					return this.host.pending.has(id);
-				})
-			: released.remaining;
-		const filtered = this.filterLiveBarrierReceipts(owner, released.collected);
-		if (deliver && filtered.live.length > 0) {
-			let payload =
-				filtered.dropped.length === 0 && liveRemaining.length === released.remaining.length && released.text
-					? released.text
-					: formatBarrierBatch(filtered.live, { reason, total: released.total, remaining: liveRemaining });
-			if (reason === "timeout" && liveRemaining.length > 0) {
-				const progress = this.formatActiveProgress(owner, new Set(liveRemaining));
-				if (progress) payload = `${payload}\n\n[IN-FLIGHT PROGRESS]\n${progress}`;
-			}
-			// Route the released aggregate exactly like a barrier release does: the collected receipts keep their versioned markers until each real sink
-			// settles them, so a manager parking the batch in memory still owes the notice after a crash.
-			const routed = this.deliverBarrierRelease(
-				{ owner, text: payload, collected: filtered.live },
-				filtered.live[0]?.taskId ?? "",
-			);
-			// `delivered` must mirror the real route: a refused or unroutable release still owes its markers, so reporting `true` here let the caller
-			// stop treating the batch as outstanding while the notice had never left. `parked` is the other half of that truth: the copy is owned by an
-			// in-memory sink (a batcher that flushes on the next idle, or a merge refill), so a caller must not follow a park with its own fallback wake —
-			// that wake and the later parked flush would wake the same reader twice for one closeout.
-			return {
-				hadBarrier: true,
-				delivered: routed === "delivered",
-				parked: routed === "parked",
-				remaining: liveRemaining,
-			};
-		}
-		return { hadBarrier: true, delivered: false, parked: false, remaining: liveRemaining };
+		return releaseWaitBarrierForHost(this.host, this.waitBarrierHooks(), owner, reason, deliver);
 	}
 
 	formatActiveProgress(owner = "boss", onlyTaskIds?: ReadonlySet<string>): string {
-		this.host.reloadAssignedTasks();
-		const ledgerReadable = this.host.taskStore.readFault === undefined;
-		const now = Date.now();
-		const lines: string[] = [];
-		for (const [taskId, task] of this.host.pending) {
-			if (onlyTaskIds && !onlyTaskIds.has(taskId)) continue;
-			const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
-			if (!belongs) continue;
-			const rec = this.host.assignedTasks.get(taskId);
-			if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
-			const status = this.host.tracker.get(task.target);
-			const who = `${this.host.codenameOf(task.target)}(${task.target})`;
-			const state = status?.state ?? "queued";
-			const elapsed = formatDuration(Math.max(0, now - (task.started?.at ?? task.acceptedAt)));
-			const planPart = (() => {
-				if (!rec?.plan || rec.plan.steps.length === 0) return "";
-				const counts = planCounts(rec.plan);
-				const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
-				return ` · plan ${counts.done}/${counts.total}${counts.current ? ` ("${counts.current}")` : ""} (updated ${age} ago)`;
-			})();
-			const tool = status?.currentToolName ? ` · tool ${status.currentToolName}` : "";
-			const preview = clipText((status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim(), 60, "");
-			const tail = preview ? ` · latest: ${preview}` : "";
-			lines.push(`- ${who} · ${taskId} · ${state} · elapsed ${elapsed}${planPart}${tool}${tail}`);
-		}
-		for (const bg of this.host.runningBgTasksOf(owner)) {
-			if (onlyTaskIds && !onlyTaskIds.has(bg.id)) continue;
-			const elapsed = formatDuration(Math.max(0, now - bg.startedAt));
-			const label = bg.label ? ` (${bg.label})` : "";
-			const cmd = clipText(bg.command.replace(/\s+/g, " ").trim(), 60, "…");
-			const tainted = bg.tainted ? " · tainted by merge" : "";
-			lines.push(`- bg_task ${bg.id}${label} · running · elapsed ${elapsed}${tainted} · cmd: ${cmd}`);
-		}
-		return lines.join("\n");
+		return formatActiveProgressForHost(this.host, owner, onlyTaskIds);
 	}
 
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void {
-		this.cancelIdleCoalesce(owner);
-		const released = this.host.waitBarriers.release(owner, "interrupted");
-		const storedBarrierReceipts: QueuedFollowUp[] = [];
-		if (released?.collected.length) {
-			for (const item of released.collected) {
-				const stored = this.persistHandoverItem(owner, item.department ?? department, item, options);
-				if (stored) {
-					storedBarrierReceipts.push({
-						text: item.text,
-						...(item.taskId ? { taskId: item.taskId } : {}),
-						...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
-					});
-				} else {
-					// The release already dropped the barrier, so a failed book write would lose the notice outright: re-enter it into the regular buffer so the
-					// next drain owns it again (and the orderly-stop parking below can persist it if the book stays unwritable).
-					this.host.followUpBatcher.enqueue(
-						owner,
-						{
-							kind: "receipt",
-							from: item.from ?? "?",
-							text: item.text,
-							...(item.taskId ? { taskId: item.taskId } : {}),
-							...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
-							...(item.guard ? { guard: item.guard } : {}),
-						},
-						{ allowSteer: false },
-					);
-				}
-			}
-		}
-		const steers = this.host.steerBatcher.take(owner);
-		const followUps = this.host.followUpBatcher.take(owner);
-		const parkedStored: QueuedFollowUp[] = [];
-		// A failed write keeps the marker AND the item: the receipt is pushed back into its own buffer so the next drain/restart still owns it.
-		for (const item of steers) {
-			if (this.persistHandoverItem(owner, item.department ?? department, item, options)) parkedStored.push(item);
-			else this.host.steerBatcher.enqueue(owner, item);
-		}
-		for (const item of followUps) {
-			if (this.persistHandoverItem(owner, item.department ?? department, item, options)) parkedStored.push(item);
-			else this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
-		}
-		// The handover book is durable, so only the receipts whose item really landed there count as routed: a marker left set would make the next replay
-		// recover a second copy, while a write failure (or a fallback to boss) must keep it for the next recovery attempt.
-		this.markReceiptsDoneFor([...parkedStored, ...storedBarrierReceipts]);
+		handoverWaitBarrierForHost(this.host, this.waitBarrierHooks(), owner, department, options);
 	}
 
-	/** Persist one buffered/barrier receipt into the durable handover book; returns whether the write really landed. */
-	private persistHandoverItem(
-		owner: string,
-		department: string | undefined,
-		item: {
-			kind?: "receipt" | "report";
-			from?: string;
-			taskId?: string;
-			text: string;
-			receiptVersion?: number;
-			receiptsDone?: readonly { taskId: string; version: number }[];
-			guard?: NotificationGuard;
-		},
-		options?: { silent?: boolean },
-	): boolean {
-		const entry = {
-			kind: item.kind ?? "receipt",
-			from: item.from ?? "?",
-			to: owner,
-			taskId: item.taskId,
-			text: item.text,
-			...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
-			...(item.receiptsDone?.length ? { receiptsDone: [...item.receiptsDone] } : {}),
-			...(item.guard ? { guard: item.guard } : {}),
-		};
-		// During shutdown `queueHandover` is a no-op by design; the buffer is already drained, so write straight to the book without waking anyone.
-		if (this.host.closing || this.host.stopped) {
-			if (!department) return false;
-			try {
-				pushHandover(this.host.paths, department, entry);
-				return true;
-			} catch (error) {
-				this.host.onWarning(`failed to save unsent receipt for ${owner}: ${String(error)}`);
-				return false;
-			}
-		}
-		return this.host.queueHandover(department, entry, options);
-	}
-
-	/**
-	 * Deliver the aggregated text of a released barrier (settle/timeout/stop settle) and settle the versioned markers of every receipt it carried,
-	 * but only once the text really left this process (boss: handed to the durable boss queue; member: inserted or written to the durable handover book).
-	 */
-	/** Delivery verdict for a released barrier entry; `unroutable` keeps the merged receipts' markers set for the next recovery. */
 	deliverBarrierRelease(
 		entry: { owner: string; text: string | undefined; collected: readonly BufferedReceipt[] },
 		taskId: string,
 	): ReceiptDelivery {
-		if (!entry.text) return "unroutable";
-		const filtered = this.filterLiveBarrierReceipts(entry.owner, entry.collected);
-		if (entry.collected.length > 0 && filtered.live.length === 0) return "delivered";
-		const activeCollected = filtered.live;
-		const effectiveText =
-			filtered.dropped.length === 0
-				? entry.text
-				: activeCollected.length === 1
-					? activeCollected[0]!.text
-					: activeCollected.map((item) => item.text).join("\n\n---\n\n");
-		const receipts = this.barrierReceiptsDone(activeCollected);
-		const mergedParts: QueuedFollowUp[] | undefined =
-			activeCollected.length > 1
-				? activeCollected.map((item) => ({
-						text: item.text,
-						...(item.taskId ? { taskId: item.taskId } : {}),
-						...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
-						...(item.guard ? { guard: item.guard } : {}),
-					}))
-				: undefined;
-		const singleGuard = activeCollected.length === 1 ? activeCollected[0]!.guard : undefined;
-		// The merged text stands for every surviving receipt in the batch: route it through the normal receipt path carrying their versioned markers, so each
-		// real sink (boss queue/file, manager insert, durable handover book) settles them and an in-memory park keeps them for the next recovery.
-		return this.routeReceipt(entry.owner, effectiveText, {
-			from: "steward",
-			taskId: activeCollected[0]?.taskId ?? taskId,
-			department: this.host.team.members[entry.owner]?.department,
-			...(receipts.length > 0 ? { receiptsDone: receipts } : {}),
-			...(mergedParts ? { mergedItems: mergedParts } : singleGuard ? { guard: singleGuard } : {}),
-		});
+		return deliverBarrierReleaseForHost(this.host, this.waitBarrierHooks(), entry, taskId);
 	}
 
-	/** Persist every member-side barrier's buffered receipts into the durable handover book before the runtime gate closes (boss has its own replay channel). */
 	preserveWaitBarriers(): void {
-		for (const owner of this.host.waitBarriers.owners()) {
-			if (owner === "boss") continue;
-			this.handoverWaitBarrier(owner, this.host.team.members[owner]?.department, { silent: true });
-		}
+		preserveWaitBarriersForHost(this.host, this.waitBarrierHooks());
 	}
 
 	/** After dispatch a lost acknowledgement can mean the session already accepted the message. Never replay blindly. */
@@ -1906,57 +1523,9 @@ export class DeliveryController {
 		);
 	}
 
+
 	notifyStuck(status: MemberStatus): void {
-		if (this.host.closing || this.host.stopped || this.host.stoppingMembers.has(status.name)) return;
-		const member = this.host.reload().members[status.name];
-		if (!member) return;
-		const task = status.taskId ? this.host.pending.get(status.taskId) : undefined;
-		const route = task ? (task.assigner ?? "boss") : upOf(this.host.team, member);
-		const taskLabel = status.taskId ? ` (task ${status.taskId})` : "";
-		const text = `Member ${member.codename} may be stuck${taskLabel}: ${status.note ?? "no progress for a long time"}. Check whether the task is still running.`;
-		if (route === "boss") this.host.planState.pushStall(text);
-		this.host.reloadAssignedTasks();
-		const liveRec = status.taskId ? this.host.assignedTasks.get(status.taskId) : undefined;
-		// Only attach a ledger-backed staleness guard when the task is tracked by the ledger or pending queue
-		// (synthetic tracker-only stalls with no ledger row must not self-evict on entry).
-		const stallGuard: NotificationGuard | undefined =
-			status.taskId && (liveRec || task)
-				? {
-						category: "stall",
-						taskId: status.taskId,
-						...(liveRec?.stateRevision !== undefined ? { taskRevision: liveRec.stateRevision } : {}),
-						...(liveRec?.deliverableVersion !== undefined ? { deliverableVersion: liveRec.deliverableVersion } : {}),
-						...(liveRec ? { reworkCount: liveRec.reworkCount ?? 0 } : {}),
-						emittedAt: Date.now(),
-					}
-				: undefined;
-		// Deliver (or write to the handover book) before emitting: the manager's presence/deliverability is a dependency of this delivery, so the check must happen
-		// before announcing "receipt out". An ambiguous delivery failure only warns to prevent duplicate handover.
-		const delivered = this.routeReceipt(route, messageFrom("steward", text), {
-			from: "steward",
-			taskId: status.taskId,
-			department: task?.assignerDepartment,
-			generation: task?.assignerGeneration,
-			urgent: true,
-			settlesTask: false,
-			eventType: "blocker",
-			...(stallGuard ? { guard: stallGuard } : {}),
-		});
-		const routeNote =
-			delivered === "handover"
-				? ` (${route} is temporarily not deliverable; the receipt was saved to the handover book)`
-				: delivered === "unroutable"
-					? " (the receipt has no route and was not written to the handover book)"
-					: "";
-		this.host.emitViz({
-			kind: "message",
-			from: "system",
-			to: route,
-			toLabel: route === "boss" ? "boss" : this.host.codenameOf(route),
-			messageKind: "system",
-			taskId: status.taskId,
-			summary: `${text}${routeNote}`,
-		});
+		notifyStuckForHost(this.host, this.waitBarrierHooks(), status);
 	}
 
 	deliverReceipt(
@@ -2214,6 +1783,15 @@ export class DeliveryController {
 
 	handleMemberWorktree(actor: MemberIdentity, event: WorktreeEvent): Promise<void> {
 		return handleMemberWorktreeForHost(this.host, this.memberRpcHooks(), actor, event);
+	}
+
+	/** @internal White-box test compatibility wrapper (delegates to `src/workflow/delivery/member-rpc.ts`). */
+	executeMemberWorktree(
+		actor: MemberIdentity,
+		event: WorktreeEvent,
+		options?: { fromRpc?: boolean },
+	): Promise<MemberRpcReply & { stale?: boolean }> {
+		return executeMemberWorktreeForHost(this.host, actor, event, options);
 	}
 
 	handleMemberDept(actor: MemberIdentity, event: DeptEvent): Promise<void> {

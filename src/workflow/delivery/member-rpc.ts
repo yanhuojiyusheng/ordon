@@ -657,7 +657,7 @@ async function bindDeferredHome(host: RuntimeHost, actor: MemberIdentity, record
 	if (warn) host.onWarning(`${actor.name} could not switch into the department worktree (${record.path}): ${warn}`);
 }
 
-async function executeMemberWorktree(
+export async function executeMemberWorktree(
 	host: RuntimeHost,
 	actor: MemberIdentity,
 	event: WorktreeEvent,
