@@ -1225,7 +1225,11 @@ function xargsStdinUnknown(tokens: string[]): boolean {
 		break;
 	}
 	if (hasArgFile) return false;
-	if (inner >= tokens.length) return true; // the command itself may still arrive on stdin
+	if (inner >= tokens.length) {
+		// A truly bare `xargs` (no options or command) defaults to `echo`; stdin words are only its arguments, never a command head.
+		// Options without a visible command stay fail-closed because the option stream may be truncated by the tokenizer.
+		return tokens.length > idx + 1;
+	}
 	const innerBase = commandBasename(tokens[inner]!);
 	// Only a head that could turn those extra words into a guarded act needs the conservative answer; `xargs echo` stays allowed.
 	return isKnownCommandHead(innerBase) && !PASSIVE_HEADS.has(innerBase);

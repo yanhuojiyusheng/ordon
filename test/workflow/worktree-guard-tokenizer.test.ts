@@ -642,6 +642,20 @@ it("worktree guard tokenizer: `xargs` reading stdin cannot be read statically, s
 	}
 });
 
+it("worktree guard tokenizer: bare xargs with no command defaults to echo and is not mistaken for a guarded command", () => {
+	for (const cmd of [
+		"xargs",
+		"timeout 5 xargs",
+		"printf 'src/a.ts\\n' | xargs",
+		"git diff --name-only 3d531222 -- src | xargs",
+	]) {
+		expect(containsGitStashCommand(cmd), `bare xargs must not be read as git stash: ${cmd}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(cmd), `bare xargs must not be read as a dependency install: ${cmd}`).toBe(false);
+		expect(containsWorktreeNodeModulesSymlinkCommand(cmd), `bare xargs must not be read as a node_modules symlink: ${cmd}`).toBe(false);
+		expect(checkWorktreeToolCall({ toolName: "bash", input: { command: cmd } }, "/repo/wt", { isolated: true }), `bare xargs must not be blocked: ${cmd}`).toBeUndefined();
+	}
+});
+
 it("worktree guard tokenizer: manager shell payloads, stdin-fed shells and passive name-taking heads", () => {
 	// `npm x -c "git stash"` really stashes: the payload of `-c`/`--call` (and everything after `--`) is a shell command.
 	for (const cmd of [
