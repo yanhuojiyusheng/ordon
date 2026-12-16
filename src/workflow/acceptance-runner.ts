@@ -5,7 +5,19 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	copyFileSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readlinkSync,
+	rmSync,
+	symlinkSync,
+	writeSync,
+} from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import type { AcceptanceCheckResult, IntegrationDriftReport, TaskAcceptanceState } from "./acceptance.js";
@@ -52,7 +64,7 @@ const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
 	try {
-		return execFileSync("git", args, {
+		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
 			cwd,
 			encoding: "utf8",
 			timeout: GIT_EXEC_TIMEOUT_MS,
@@ -152,7 +164,7 @@ export interface WorktreeFingerprintSnapshot {
 
 function runGitBuffer(cwd: string, args: string[], maxBuffer = 16 * 1024 * 1024): Buffer | undefined {
 	try {
-		return execFileSync("git", args, {
+		return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
 			cwd,
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			maxBuffer,
@@ -259,6 +271,8 @@ function extractSymbolFromCodeLine(line: string): string | undefined {
 function extractSymbolsByFileFromDiff(diffText: string): Map<string, string[]> {
 	const byFile = new Map<string, string[]>();
 	let currentFile = "";
+	let lastOldFile = "";
+	let inHeader = false;
 	const push = (file: string, sym: string): void => {
 		if (!file || !sym) return;
 		let list = byFile.get(file);
@@ -270,9 +284,29 @@ function extractSymbolsByFileFromDiff(diffText: string): Map<string, string[]> {
 	};
 
 	for (const line of diffText.split(/\r?\n/)) {
-		if (line.startsWith("+++ b/")) {
-			currentFile = normalizeScopePath(line.slice(6));
+		if (line.startsWith("diff --git ")) {
+			inHeader = true;
+			lastOldFile = "";
 			continue;
+		}
+		if (inHeader) {
+			if (line.startsWith("--- a/")) {
+				lastOldFile = normalizeScopePath(line.slice(6));
+				continue;
+			}
+			if (line.startsWith("+++ b/")) {
+				currentFile = normalizeScopePath(line.slice(6));
+				inHeader = false;
+				continue;
+			}
+			if (line.startsWith("+++ /dev/null")) {
+				// Deleted file: attribute removals to the old path so upstream deletions/renames keep their symbols.
+				currentFile = lastOldFile;
+				inHeader = false;
+				continue;
+			}
+			if (!line.startsWith("@@ ")) continue;
+			inHeader = false;
 		}
 		if (line.startsWith("--- ") || line.startsWith("+++ ")) continue;
 		if (line.startsWith("@@ ")) {
@@ -292,6 +326,39 @@ function extractSymbolsByFileFromDiff(diffText: string): Map<string, string[]> {
 		}
 	}
 	return byFile;
+}
+
+function hasFileLikeExtension(lastSegment: string): boolean {
+	if (!lastSegment) return false;
+	const stem = lastSegment.startsWith(".") ? lastSegment.slice(1) : lastSegment;
+	const dot = stem.lastIndexOf(".");
+	if (dot <= 0 || dot === stem.length - 1) return false;
+	return /[A-Za-z]/.test(stem.slice(dot + 1));
+}
+
+/** Whether a writeScope entry names a directory prefix (mirrors `brief.ts` directory-like detection). */
+function isDirectoryLikeWriteScopeEntry(entry: WriteScopeEntry): boolean {
+	if (typeof entry === "string") {
+		const trimmed = entry.trim();
+		if (trimmed.startsWith("file:")) return false;
+		if (trimmed.startsWith("dir:")) return true;
+		if (/[\\/]+$/.test(trimmed)) return true;
+		const norm = normalizeScopePath(trimmed);
+		if (!norm) return false;
+		return !hasFileLikeExtension(norm.slice(norm.lastIndexOf("/") + 1));
+	}
+	if (entry && typeof entry === "object") {
+		if (typeof entry.dir === "string") return true;
+		if (typeof entry.file === "string") return false;
+		if (entry.symbols && entry.symbols.length > 0) return false;
+		if (typeof entry.path === "string") {
+			if (/[\\/]+$/.test(entry.path.trim())) return true;
+			const norm = normalizeScopePath(entry.path);
+			if (!norm) return false;
+			return !hasFileLikeExtension(norm.slice(norm.lastIndexOf("/") + 1));
+		}
+	}
+	return false;
 }
 
 function collectDeclaredWriteScopeSymbols(writeScope: readonly WriteScopeEntry[] | undefined): Set<string> {
@@ -314,7 +381,7 @@ function collectDeclaredWriteScopeSymbols(writeScope: readonly WriteScopeEntry[]
 
 function readTaskReferenceCorpus(worktreePath: string, baseSha: string): string {
 	const chunks: string[] = [];
-	const diff = runGitText(worktreePath, ["diff", "-U0", baseSha, "--", ...STATE_PATHSPECS], 2 * 1024 * 1024);
+	const diff = runGitText(worktreePath, ["diff", "-U0", "--no-renames", baseSha, "--", ...STATE_PATHSPECS], 2 * 1024 * 1024);
 	if (diff) chunks.push(diff);
 	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
 	if (untrackedRaw) {
@@ -470,10 +537,11 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 	const relatedModuleFiles: string[] = [];
 	const affectedSymbols: string[] = [];
 
-	if (!diverged && aheadCommits > 0 && effectiveBaseSha && currentBaseSha) {
+	if ((aheadCommits > 0 || diverged) && effectiveBaseSha && currentBaseSha) {
 		const baseChangedRaw = runGitText(targetDir, [
 			"diff",
 			"--name-only",
+			"--no-renames",
 			`${effectiveBaseSha}..${currentBaseSha}`,
 			"--",
 			...STATE_PATHSPECS,
@@ -494,6 +562,7 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 				if (norm) taskTouched.add(norm);
 			}
 			for (const entry of options.writeScope ?? []) {
+				if (isDirectoryLikeWriteScopeEntry(entry)) continue;
 				const rawPath = writeScopeEntryPath(entry);
 				if (rawPath && !/[*?]/.test(rawPath)) {
 					const norm = normalizeScopePath(rawPath);
@@ -504,6 +573,7 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 				const wtChangedRaw = runGitText(worktreePath, [
 					"diff",
 					"--name-only",
+					"--no-renames",
 					effectiveBaseSha,
 					"--",
 					...STATE_PATHSPECS,
@@ -548,7 +618,7 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 			if (inspectFiles.length > 0) {
 				const upstreamDiff = runGitText(
 					targetDir,
-					["diff", "-U0", `${effectiveBaseSha}..${currentBaseSha}`, "--", ...inspectFiles],
+					["diff", "-U0", "--no-renames", `${effectiveBaseSha}..${currentBaseSha}`, "--", ...inspectFiles],
 					2 * 1024 * 1024,
 				);
 				if (upstreamDiff) {
@@ -1162,7 +1232,25 @@ export async function runIntegrationCandidateChecks(
 				if (!src.startsWith(`${srcRoot}/`) || !dst.startsWith(`${dstRoot}/`)) continue;
 				try {
 					const st = lstatSync(src);
-					if (st.isSymbolicLink() || !st.isFile()) continue;
+					if (st.isSymbolicLink()) {
+						const linkTarget = readlinkSync(src);
+						let dstStat: ReturnType<typeof lstatSync> | undefined;
+						try {
+							dstStat = lstatSync(dst);
+						} catch {
+							dstStat = undefined;
+						}
+						if (dstStat) {
+							if (!dstStat.isSymbolicLink() || readlinkSync(dst) !== linkTarget) {
+								conflicts.push(rel);
+							}
+						} else {
+							mkdirSync(dirname(dst), { recursive: true });
+							symlinkSync(linkTarget, dst);
+						}
+						continue;
+					}
+					if (!st.isFile()) continue;
 					if (existsSync(dst)) {
 						const dstStat = lstatSync(dst);
 						if (!dstStat.isFile() || !readFileSync(dst).equals(readFileSync(src))) {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
@@ -265,6 +265,150 @@ it("Layer 1: detects pre-deliver base commits via merge-base, overlapping files,
 	});
 	expect(overlapReport.overlappingFiles).toEqual(["src/workflow/api.mjs"]);
 	expect(overlapReport.summary).toContain("1 overlapping file");
+});
+
+it("drift detects cross-directory base renames against the worker's old path and keeps deleted-file symbols", () => {
+	const dir = freshGitRepo("steward-drift-rename");
+	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
+	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-rename");
+	gitIn(dir, "worktree", "add", "-b", "steward/wt-rename", wtDir, baseC0);
+
+	writeFileSync(
+		join(wtDir, "src", "workflow", "api.mjs"),
+		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}-worker`;\n}\n',
+		"utf8",
+	);
+	const snap = captureWorktreeFingerprint(wtDir, dir, "master");
+
+	// Base moves api.mjs to another directory while keeping high similarity so default git diff sees a rename.
+	mkdirSync(join(dir, "src", "core"), { recursive: true });
+	gitIn(dir, "mv", "src/workflow/api.mjs", "src/core/api.mjs");
+	writeFileSync(
+		join(dir, "src", "core", "api.mjs"),
+		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}`;\n}\n',
+		"utf8",
+	);
+	gitIn(dir, "add", "-A");
+	gitIn(dir, "commit", "-m", "move api to src/core");
+
+	const report = computeIntegrationDrift({
+		worktreePath: wtDir,
+		targetDir: dir,
+		state: snap,
+		writeScope: [{ path: "src/workflow/api.mjs", symbols: ["resolveTarget"] }],
+	});
+	expect(report.aheadCommits).toBe(1);
+	expect(report.overlappingFiles).toContain("src/workflow/api.mjs");
+	expect(report.affectedSymbols).toContain("resolveTarget");
+});
+
+it("drift keeps directory writeScope entries from polluting related-module detection", () => {
+	const dir = freshGitRepo("steward-drift-dirscope");
+	writeFileSync(join(dir, "src", "root-helper.mjs"), "export const rootHelper = 1;\n", "utf8");
+	gitIn(dir, "add", "src/root-helper.mjs");
+	gitIn(dir, "commit", "-m", "add root helper");
+	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
+	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-dirscope");
+	gitIn(dir, "worktree", "add", "-b", "steward/wt-dirscope", wtDir, baseC0);
+	const snap = captureWorktreeFingerprint(wtDir, dir, "master");
+
+	writeFileSync(join(dir, "src", "root-helper.mjs"), "export const rootHelper = 2;\n", "utf8");
+	writeFileSync(
+		join(dir, "src", "workflow", "api.mjs"),
+		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}-base`;\n}\n',
+		"utf8",
+	);
+	gitIn(dir, "add", "-A");
+	gitIn(dir, "commit", "-m", "base edits root helper and api");
+
+	const objectScope = computeIntegrationDrift({
+		worktreePath: wtDir,
+		targetDir: dir,
+		state: snap,
+		writeScope: [{ dir: "src/workflow" }],
+	});
+	expect(objectScope.aheadCommits).toBe(1);
+	expect(objectScope.overlappingFiles).toEqual(["src/workflow/api.mjs"]);
+	expect(objectScope.relatedModuleFiles).toEqual([]);
+
+	const stringScope = computeIntegrationDrift({
+		worktreePath: wtDir,
+		targetDir: dir,
+		state: snap,
+		writeScope: ["src/workflow/"],
+	});
+	expect(stringScope.overlappingFiles).toEqual(["src/workflow/api.mjs"]);
+	expect(stringScope.relatedModuleFiles).toEqual([]);
+});
+
+it("drift keeps overlap and symbol analysis on a diverged base", () => {
+	const dir = freshGitRepo("steward-drift-diverged");
+	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
+	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-diverged");
+	gitIn(dir, "worktree", "add", "-b", "steward/wt-diverged", wtDir, baseC0);
+	writeFileSync(
+		join(wtDir, "src", "workflow", "api.mjs"),
+		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}-worker`;\n}\n',
+		"utf8",
+	);
+	const snap = captureWorktreeFingerprint(wtDir, dir, "master");
+
+	// Replace master with an unrelated root commit so merge-base disappears (diverged history).
+	gitIn(dir, "checkout", "--orphan", "fresh-root");
+	gitIn(dir, "rm", "-rf", ".");
+	mkdirSync(join(dir, "src", "workflow"), { recursive: true });
+	writeFileSync(
+		join(dir, "src", "workflow", "api.mjs"),
+		'export function resolveTarget(host, taskId) {\n\treturn `${host}:${taskId}-fresh`;\n}\n',
+		"utf8",
+	);
+	gitIn(dir, "add", "src/workflow/api.mjs");
+	gitIn(dir, "commit", "-m", "fresh root");
+	gitIn(dir, "branch", "-f", "master", "fresh-root");
+	gitIn(dir, "checkout", "master");
+
+	const report = computeIntegrationDrift({
+		worktreePath: wtDir,
+		targetDir: dir,
+		state: snap,
+		writeScope: [{ path: "src/workflow/api.mjs", symbols: ["resolveTarget"] }],
+	});
+	expect(report.diverged).toBe(true);
+	expect(report.overlappingFiles).toContain("src/workflow/api.mjs");
+	expect(report.affectedSymbols).toContain("resolveTarget");
+});
+
+it("trial merge overlay includes non-ASCII untracked files and untracked symlinks", async () => {
+	const dir = freshGitRepo("steward-drift-overlay");
+	const paths = stewardPaths(dir);
+	const runner = new AcceptanceRunner();
+	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
+	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-overlay");
+	gitIn(dir, "worktree", "add", "-b", "steward/wt-overlay", wtDir, baseC0);
+	writeFileSync(join(wtDir, "文档.txt"), "worker-notes\n", "utf8");
+	symlinkSync("文档.txt", join(wtDir, "notes-link.txt"));
+
+	writeFileSync(join(dir, "README.md"), "# Demo\nOverlay base.\n", "utf8");
+	gitIn(dir, "add", "README.md");
+	gitIn(dir, "commit", "-m", "base update");
+
+	const res = await runIntegrationCandidateChecks({
+		paths,
+		taskId: "t-overlay",
+		version: 1,
+		owner: "boss",
+		worktreePath: wtDir,
+		targetDir: dir,
+		baseBranch: "master",
+		checks: [
+			"test -f '文档.txt' && grep -q worker-notes '文档.txt'",
+			"test -L notes-link.txt && test \"$(readlink notes-link.txt)\" = \"文档.txt\"",
+		],
+		runner,
+	});
+	expect(res.aborted).toBe(false);
+	expect(res.status).toBe("passed");
+	expect(listIntegrationTmpDirs(dir)).toEqual([]);
 });
 
 function createTestRuntime(
