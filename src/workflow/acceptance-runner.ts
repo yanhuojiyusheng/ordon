@@ -13,6 +13,7 @@ import {
 	mkdirSync,
 	openSync,
 	readFileSync,
+	readSync,
 	readlinkSync,
 	rmSync,
 	symlinkSync,
@@ -138,8 +139,20 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 				if (!st.isFile()) continue;
 				hash.update(`SIZE:${st.size}\n`);
 				if (remaining > 0 && st.size > 0) {
-					const bytes = readFileSync(abs);
-					const slice = bytes.length > remaining ? bytes.subarray(0, remaining) : bytes;
+					const length = Math.min(st.size, remaining);
+					const buffer = Buffer.allocUnsafe(length);
+					let offset = 0;
+					const fd = openSync(abs, "r");
+					try {
+						while (offset < length) {
+							const read = readSync(fd, buffer, offset, length - offset, offset);
+							if (read <= 0) break;
+							offset += read;
+						}
+					} finally {
+						closeSync(fd);
+					}
+					const slice = offset === length ? buffer : buffer.subarray(0, offset);
 					hash.update(slice);
 					remaining -= slice.length;
 				}

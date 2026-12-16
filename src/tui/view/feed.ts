@@ -3,6 +3,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { dirname, join } from "node:path";
 import { ProjectBusyError, tryFileLock, withFileLock } from "../../project/lock.js";
 import { replaceFileAtomic } from "../../project/atomic-file.js";
+import { redactCommandSecrets } from "../../workflow/report.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
 import { type StewardLanguage, fill, LIST_SEP, pickLang, TXT } from "./text.js";
@@ -447,7 +448,8 @@ export class ViewFeed {
 	hydrateBossFromEntries(entries: readonly unknown[] | undefined): void {
 		if (this.bossRecent.length > 0 || this.bossLiveTail || !Array.isArray(entries) || entries.length === 0) return;
 		const lines: string[] = [];
-		const bound = (line: string) => line.slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+		// M13: every restored line (assistant text and tool summaries alike) is redacted before clipping so secrets never reach the canvas.
+		const bound = (line: string) => redactCommandSecrets(line).slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
 		for (const raw of entries) {
 			if (!raw || typeof raw !== "object") continue;
 			const entry = raw as Record<string, unknown>;
@@ -474,7 +476,7 @@ export class ViewFeed {
 					// M13: shell/script tools keep only the tool name, never restoring historical arguments that may contain secrets; collaboration and path tools show a readable summary.
 					const rawArgs = block.arguments ?? block.args ?? block.input;
 					const desc = SAFE_HYDRATE_ARG_TOOLS.has(toolName) ? describeTool(toolName, rawArgs) : toolName;
-					lines.push(`▸ ${desc}`);
+					lines.push(`▸ ${bound(desc)}`);
 				}
 			}
 		}
@@ -560,21 +562,23 @@ export class ViewFeed {
 		this.enterBossRunning(now);
 		const parts = (this.bossLiveTail + delta).split(/\r?\n/);
 		const tail = parts.pop() ?? "";
-		const bound = (line: string) => line.slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+		// M13: only complete lines are assembled and redacted; the raw tail stays unredacted until it is either completed or exposed by bossSnapshot.
+		const clipLine = (line: string) => line.slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+		const bound = (line: string) => redactCommandSecrets(line).slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
 		if (parts.length > 0) {
 			const complete = parts.slice(-BOSS_LOG_MAX).map(bound);
 			this.bossRecent = [...this.bossRecent, ...complete].slice(-BOSS_LOG_MAX);
 		}
-		this.bossLiveTail = bound(tail);
+		this.bossLiveTail = clipLine(tail);
 		this.notify();
 	}
 
 	onBossToolStart(toolName: string, args: unknown, now = Date.now()): void {
 		this.enterBossRunning(now);
-		const summary = describeTool(toolName, args);
+		const summary = redactCommandSecrets(describeTool(toolName, args));
 		this.bossTool = summary;
 		if (this.bossLiveTail) {
-			this.bossRecent = [...this.bossRecent, this.bossLiveTail].slice(-BOSS_LOG_MAX);
+			this.bossRecent = [...this.bossRecent, redactCommandSecrets(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
 		}
 		this.bossRecent = [...this.bossRecent, `▸ ${summary}`].slice(-BOSS_LOG_MAX);
@@ -600,7 +604,7 @@ export class ViewFeed {
 
 	onBossSettled(now = Date.now(), options?: { forceIdle?: boolean }): { totalActiveMs: number; lastEventAt: number } {
 		if (this.bossLiveTail) {
-			this.bossRecent = [...this.bossRecent, this.bossLiveTail].slice(-BOSS_LOG_MAX);
+			this.bossRecent = [...this.bossRecent, redactCommandSecrets(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
 		}
 		this.bossTool = undefined;
@@ -642,7 +646,7 @@ export class ViewFeed {
 			lastEventAt: this.bossLastEventAt,
 			...(this.bossTool ? { currentTool: this.bossTool } : {}),
 			recent: this.bossRecent.slice(),
-			...(this.bossLiveTail ? { liveTail: this.bossLiveTail } : {}),
+			...(this.bossLiveTail ? { liveTail: redactCommandSecrets(this.bossLiveTail) } : {}),
 			...(opts.pendingHint ? { pendingHint: opts.pendingHint } : {}),
 			...(this.bossWaitUntil !== undefined ? { waitUntil: this.bossWaitUntil } : {}),
 			...(opts.waitingOn?.length ? { waitingOn: opts.waitingOn } : {}),

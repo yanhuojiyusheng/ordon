@@ -2,9 +2,12 @@
 export declare const MEMBER_ROLES: readonly string[];
 export declare function stripComments(text: string): string;
 export declare function blankCommentsAndStrings(text: string): string;
+export declare function pythonCodeComments(text: string): { line: number; text: string }[];
+export declare function codeComments(text: string, options?: { hash?: boolean; language?: "ts" | "python" }): { line: number; text: string }[];
 export declare const ACTIVE_IT_MODIFIERS: readonly string[];
 export declare const INACTIVE_IT_MODIFIERS: readonly string[];
 export declare function itRegistrations(text: string): { modifiers: string[]; calls: number }[];
+export declare function registrationTitles(text: string): string[];
 export declare function countItRegistrations(text: string): number;
 export declare function itRegistrationModifiers(text: string): string[];
 export declare function countCheckRegistrations(text: string): number;

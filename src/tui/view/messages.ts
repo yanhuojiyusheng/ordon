@@ -1,3 +1,4 @@
+import { redactCommandSecrets } from "../../workflow/report.js";
 import { clipDisplay, flattenPreview } from "../../workflow/status.js";
 import { type StewardLanguage, pickLang, TXT } from "./text.js";
 import type { ViewFilter, ViewMessage, ViewMessageKind } from "./types.js";
@@ -7,7 +8,7 @@ export const MESSAGE_SUMMARY_MAX_COLS = 60;
 
 /** Compress raw message bodies into safe, single-line, fixed-width summaries. */
 export function summarizeMessage(text: string, maxCols = MESSAGE_SUMMARY_MAX_COLS): string {
-	const cleaned = flattenPreview(text).trim();
+	const cleaned = redactCommandSecrets(flattenPreview(text)).trim();
 	if (!cleaned) return "";
 	return clipDisplay(cleaned, maxCols);
 }

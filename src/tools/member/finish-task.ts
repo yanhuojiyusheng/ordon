@@ -101,6 +101,11 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 						...(item.dismissedFindings?.length ? { dismissedFindings: item.dismissedFindings } : {}),
 					});
 				}
+				if (items.length > 1 && params.dismissedFindings?.length) {
+					return refused(
+						"Refused: top-level dismissedFindings cannot be attributed to a multi-item batch; attach findings per item via items[].dismissedFindings.",
+					);
+				}
 				const label = items.map((i) => i.taskId).join(", ");
 				return dispatchMemberRequest(
 					{
@@ -132,6 +137,11 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 				ids.push(clean);
 			}
 			if (ids.length === 0) return refused("finish_task requires taskId, taskIds, or a non-empty items list");
+			if (ids.length > 1 && params.dismissedFindings?.length) {
+				return refused(
+					"Refused: top-level dismissedFindings cannot be attributed to a taskId/taskIds batch; attach findings per item via items[].dismissedFindings, or finish each task separately.",
+				);
+			}
 			const label = ids.join(", ");
 			return dispatchMemberRequest(
 				{
@@ -143,6 +153,7 @@ export function createMemberFinishTaskTool(generation: number, emit: EmitMemberE
 					...(params.summary?.trim() ? { summary: params.summary.trim() } : {}),
 					...(params.cascade !== undefined ? { cascade: params.cascade } : {}),
 					...(params.merge ? { merge: true } : {}),
+					...(params.dismissedFindings?.length ? { dismissedFindings: params.dismissedFindings } : {}),
 				},
 				emit,
 				callHost,

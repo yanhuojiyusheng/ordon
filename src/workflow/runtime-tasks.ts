@@ -113,8 +113,8 @@ export class TaskController {
 	 * It is attached automatically once on the next new dispatch or rework to the same member, so the member does not see only `Command aborted` and re-run the deadlocking command verbatim.
 	 */
 	private lastTimeoutByMember = new Map<string, TimeoutRecord>();
-	/** Same-process finish re-entry set: blocks a concurrent second finish_task for the same task during two-phase finish (stop the turn first, then delete the live ledger row). */
-	private readonly finishingTasks = new Set<string>();
+	/** Same-process finish re-entry set: blocks a concurrent second finish_task for the same task during two-phase finish (stop the turn first, then delete the live ledger row); also read by the acceptance pipeline so deferred checks cannot race a finishing task. */
+	readonly finishingTasks = new Set<string>();
 	/**
 	 * Ticket ids whose latest `resumeOne` failed: their ledger row stays `active` for the next recovery, but they have not been
 	 * enqueued in this process, so every backfill entry (`resumeTasks`, task-body activation, reload) must skip them or an empty
@@ -438,8 +438,9 @@ export class TaskController {
 	 *   which re-`set`s `pending` and really runs it once more behind the member's existing queue tail.
 	 *   `resuming: true` makes `prepareTaskWorkspace` take the "restore an existing worktree" path, the same shape as `resumeTasks`.
 	 */
-	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number {
+	async recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): Promise<number> {
 		let resumed = 0;
+		const attempts: Array<{ taskId: string; queued: Promise<void>; state: "pending" | "ok" | "failed" }> = [];
 		for (const [taskId, task] of quiesced) {
 			const current = this.host.pending.get(taskId);
 			// Already replaced by another object: do not grab it (it may be a new generation from the stop window or someone else's re-queue).
@@ -458,7 +459,7 @@ export class TaskController {
 				// `requireExistingRow` is mandatory here, exactly like `startRework`/`resumeOne`: the quiesce+abort window spans an `await`, so another
 				// front-end may already have settled this ticket; rebuilding it from this stale snapshot would resurrect a settled row, run one more
 				// round and overwrite the report that front-end just published. A missing row instead throws `RowVanished`, which drops the slot above.
-				void this.queueTask(
+				const queued = this.queueTask(
 					taskId,
 					{ ...task, cancellation: new AbortController(), resuming: true },
 					this.host.assignedTasks.get(taskId)?.reportPath ??
@@ -470,10 +471,33 @@ export class TaskController {
 							this.host.team.members[task.target]?.sessionFile,
 						),
 					{ requireExistingRow: true },
-				).catch(() => {});
-				resumed += 1;
+				);
+				const attempt: { taskId: string; queued: Promise<void>; state: "pending" | "ok" | "failed" } = {
+					taskId,
+					queued,
+					state: "pending",
+				};
+				void queued.then(
+					() => {
+						attempt.state = "ok";
+					},
+					(error) => {
+						attempt.state = "failed";
+						this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
+					},
+				);
+				attempts.push(attempt);
 			} catch (error) {
 				this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
+			}
+		}
+		if (attempts.length > 0) {
+			// Let already-settled queue promises classify success/failure before returning, without awaiting the full task
+			// execution: `queueTask` settles only after the task (and its previous queue tail) finishes, which can be
+			// long-running or even blocked behind the very turn this recovery is rescuing.
+			await Promise.resolve();
+			for (const attempt of attempts) {
+				if (attempt.state !== "failed") resumed += 1;
 			}
 		}
 		return resumed;

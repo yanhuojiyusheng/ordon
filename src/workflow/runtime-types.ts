@@ -494,7 +494,7 @@ export interface RuntimeHost {
 	/** /** Cut only the result channel (abort signal + cancellation notice), keyed precisely by taskId; pending entries are left alone. */
 	quiesceTasks(taskIds: ReadonlySet<string>): number;
 	/** /** After a failed review, restore same-generation tasks to a resumable state (from the entry snapshot taken before they were stopped; newer generations do not take over). */
-	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): number;
+	recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): Promise<number>;
 	/** /** Single choke point for cross-controller writes to pending/concurrentTasks: clear the in-memory tracking entry by taskId. */
 	dropTaskTracking(taskId: string): boolean;
 	/** /** Settle a concurrent ticket: if taskId is in concurrentTasks, drop its pending entry as well and return true. */

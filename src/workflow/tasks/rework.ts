@@ -975,15 +975,6 @@ export async function reworkTaskForHost(
 					};
 				}
 			}
-			if (sessionId) delete rec.worktreeClaim;
-			else if (plan.wt && !rec.run) {
-				rec.worktreeClaim = {
-					path: plan.wt.path,
-					createdAt: plan.wt.createdAt,
-					ownerPid: process.pid,
-					ownerInstanceId: host.instanceId,
-				};
-			}
 			const pending = host.pending.get(taskId) as PendingWithDir | undefined;
 			const started = pending?.started !== undefined;
 			const dirReady = pending?.dirReady === true;
@@ -999,10 +990,25 @@ export async function reworkTaskForHost(
 				...(memberDirInLock ? { memberDir: memberDirInLock } : {}),
 				dirReady,
 			});
+			// Every R6 refusal after the claim update is a streaming-context-reset refusal: decide them before writing
+			// `worktreeClaim`, otherwise trackLedgerMap still persists the premature claim change on a refused rework.
+			if (
+				wantsContextReset &&
+				((inStartupWindow(pending) && rec.state === "active") ||
+					(rec.state === "pending_review" && Boolean(pending) && started))
+			) {
+				return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
+			}
+			if (sessionId) delete rec.worktreeClaim;
+			else if (plan.wt && !rec.run) {
+				rec.worktreeClaim = {
+					path: plan.wt.path,
+					createdAt: plan.wt.createdAt,
+					ownerPid: process.pid,
+					ownerInstanceId: host.instanceId,
+				};
+			}
 			if (inStartupWindow(pending) && rec.state === "active") {
-				if (wantsContextReset) {
-					return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
-				}
 				plan.pending = pending as PendingWithDir;
 				plan.merge = true;
 				plan.appendOnly = true;
@@ -1039,9 +1045,6 @@ export async function reworkTaskForHost(
 				rec.roundStartedAt = reworkNow;
 				rec.lastProgressAt = reworkNow;
 				if (pending && started && dirReady) {
-					if (wantsContextReset) {
-						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
-					}
 					rec.state = "active";
 					rec.reportedDone = false;
 					rec.metricStatus = undefined;
@@ -1053,9 +1056,6 @@ export async function reworkTaskForHost(
 					return { id: taskId, kind: "R3", plan, delivery };
 				}
 				if (pending && started) {
-					if (wantsContextReset) {
-						return { id: taskId, kind: "R6", plan, delivery: "defer", why: "streaming-context-reset" };
-					}
 					plan.pending = pending;
 					plan.merge = true;
 					plan.appendOnly = true;

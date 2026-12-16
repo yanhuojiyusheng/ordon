@@ -520,9 +520,12 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	// Causes for skipped entries and roster anomalies are passed back to the caller (an optional parameter: omitting it means you do not care, so existing call sites need no change).
 	const collected = warnings ?? [];
 	const team = parseTeam(parsed, paths.team, collected);
-	// Same watermark rule as the missing-file branch: a roster that is on disk never reports a revision older than the stamp,
-	// even if a stale writer managed to land it after the wipe.
-	team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName));
+	// Same watermark rule as the missing-file branch — but only for an *empty* roster: a non-empty roster read while a wipe
+	// is in flight (stamp already advanced, `team.json` not yet removed) must keep its own older revision, otherwise the
+	// stamp would promote that doomed snapshot to the watermark and its later `saveTeam()` would resurrect the wiped roster.
+	if (Object.keys(team.members).length === 0 && (team.departments?.length ?? 0) === 0) {
+		team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName));
+	}
 	// Written without validation: old data's root may be `<project root>/.pi` / `<project root>/.steward`,
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;

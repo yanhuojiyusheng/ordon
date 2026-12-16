@@ -23,11 +23,13 @@ import {
 	ACTIVE_IT_MODIFIERS,
 	INACTIVE_IT_MODIFIERS,
 	MEMBER_ROLES,
+	codeComments,
 	countCheckRegistrations,
 	countItRegistrations,
 	docToolsOfRow,
 	itRegistrationModifiers,
 	parseRoleTools,
+	registrationTitles,
 	roleRowOf,
 	teamStatePathHits,
 	toolSetDiff,
@@ -1746,72 +1748,23 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 			const rel = `${dir}/${entry.name}`;
 			return entry.isDirectory() ? walkTree(rel) : [rel];
 		});
-	// Comments only: quoted strings (including templates) are skipped, so bilingual payloads never look like comments.
-	const commentHits = (file, text, { hash = false, exempt = () => false } = {}) => {
+	// Comments only: a regex/string/template-aware scan skips literals (including quotes inside regex literals), so
+	// bilingual payloads never look like comments and `/['"]/; // Chinese` still reports the trailing comment.
+	const commentHits = (file, text, { language = "ts", exempt = () => false } = {}) => {
 		const hits = [];
-		const n = text.length;
-		let i = 0;
-		let line = 1;
-		const record = (start, end) => {
-			const segment = text.slice(start, end);
-			if (!CJK.test(segment) || exempt(segment)) return;
-			hits.push(`${file}:${line} “${segment.trim().split("\n")[0].slice(0, 60)}”`);
-		};
-		while (i < n) {
-			const char = text[i];
-			if (char === "\n") {
-				line++;
-				i++;
-				continue;
-			}
-			if (char === '"' || char === "'" || char === "`") {
-				const quote = char;
-				i++;
-				while (i < n) {
-					if (text[i] === "\\") {
-						i += 2;
-						continue;
-					}
-					if (text[i] === "\n") line++;
-					if (text[i] === quote) {
-						i++;
-						break;
-					}
-					i++;
-				}
-				continue;
-			}
-			if (char === "/" && text[i + 1] === "/") {
-				const end = text.indexOf("\n", i);
-				record(i + 2, end === -1 ? n : end);
-				i = end === -1 ? n : end;
-				continue;
-			}
-			if (char === "/" && text[i + 1] === "*") {
-				const close = text.indexOf("*/", i + 2);
-				const end = close === -1 ? n : close;
-				record(i + 2, end);
-				line += (text.slice(i + 2, end).match(/\n/g) ?? []).length;
-				i = end + 2;
-				continue;
-			}
-			if (hash && char === "#") {
-				const end = text.indexOf("\n", i);
-				record(i + 1, end === -1 ? n : end);
-				i = end === -1 ? n : end;
-				continue;
-			}
-			i++;
+		for (const comment of codeComments(text, { language })) {
+			const segment = comment.text;
+			if (!CJK.test(segment) || exempt(segment)) continue;
+			hits.push(`${file}:${comment.line} “${segment.trim().split("\n")[0].slice(0, 60)}”`);
 		}
 		return hits;
 	};
 
 	// (a) Every it / test / describe title under `test/**/*.test.ts` is English (the allowlisted files keep their
-	// Chinese in payloads, never in titles).
+	// Chinese in payloads, never in titles). The AST scan also sees curried registrations like `it.each([1])("title", fn)`.
 	const titleHits = [];
-	const titleRe = /\b(?:it|test|describe)(?:[.\w]*)\s*\(\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)/g;
 	for (const file of testScripts) {
-		for (const match of read(file).matchAll(titleRe)) if (CJK.test(match[1])) titleHits.push(`${file}: ${match[1].slice(0, 60)}`);
+		for (const title of registrationTitles(read(file))) if (CJK.test(title)) titleHits.push(`${file}: ${title.slice(0, 60)}`);
 	}
 	assert(titleHits.length === 0, `it/test/describe titles must stay English: ${titleHits.join(" | ")}`);
 
@@ -1823,7 +1776,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		for (const file of walkTree(dir)) {
 			if (!/\.(ts|mjs|py)$/.test(file)) continue;
 			const exempt = file === "scripts/check-docs.mjs" ? exemption : () => false;
-			commentCheckHits.push(...commentHits(file, read(file), { hash: file.endsWith(".py"), exempt }));
+			commentCheckHits.push(...commentHits(file, read(file), { language: file.endsWith(".py") ? "python" : "ts", exempt }));
 		}
 	}
 	assert(commentCheckHits.length === 0, `code comments must stay English: ${commentCheckHits.join(" | ")}`);

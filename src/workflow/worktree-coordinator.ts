@@ -275,6 +275,9 @@ export class WorktreeCoordinator {
 				const olderDisplaced = this.displacedBindings.get(target);
 				if (olderDisplaced && olderDisplaced.release !== previous.release) this.orphanedLocks.add(olderDisplaced.release);
 				this.displacedBindings.set(target, previous);
+			} else if (previous && previous.release !== release) {
+				// Same-path rebind: overwriting the binding below would lose the old release closure and leak its SQLite shared lock.
+				this.releaseOnce(previous);
 			}
 			this.boundWorktrees.set(target, { release, dir: record.path });
 			return {

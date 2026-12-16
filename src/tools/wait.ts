@@ -73,7 +73,14 @@ export function createWaitTool(
 		promptSnippet: "Suspend the current turn until member tasks, bg_task runs, approvals, or matching events wake you (default mode=\"any\", configurable fallback timeout built in).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
-			signal?.throwIfAborted();
+			// A user abort returns the shared cancelled result instead of throwing a bare `AbortError`, matching the other tools.
+			if (signal?.aborted) {
+				return {
+					content: [{ type: "text", text: "wait cancelled." }],
+					details: { status: "blocked", ok: false },
+					isError: true,
+				};
+			}
 			const tasks = params.tasks?.map((id) => id.trim()).filter(Boolean);
 			const bgTasks = params.bgTasks?.map((id) => id.trim()).filter(Boolean);
 			const validEvents = params.events?.filter((ev): ev is WaitEventType =>

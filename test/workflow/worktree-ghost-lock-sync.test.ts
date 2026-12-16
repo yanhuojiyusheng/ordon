@@ -223,3 +223,31 @@ it("release: an unregistered isolate binding is dropped instead of confirmed thr
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+/**
+ * Regression (BUG-04): `isolateFor` rebinding the same `record.path` overwrote the existing binding entry directly, losing the old
+ * release closure and leaking its SQLite shared lock forever. The old closure must be released before republishing the same path.
+ */
+it("isolate: rebinding the same checkout path releases the previous binding's shared lock", () => {
+	const dir = freshRepo("wt-isolate-same-path");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
+	const coord = new WorktreeCoordinator(dir, paths, pool);
+	const record = createWorktree({ root: dir, taskId: "t-same" });
+	const oldLock = checkoutLock(record, paths);
+	const internalsOf = coord as unknown as { boundWorktrees: Map<string, { release: () => void; dir: string }> };
+	internalsOf.boundWorktrees.set("w1", { release: oldLock.release, dir: record.path });
+	try {
+		const next = coord.isolateFor("t-same", "w1", team, needsIsolation({ root: dir, hasWriter: true }), record, "boss");
+		expect(next.isolation).toBe(true);
+		coord.releaseAllLocks();
+		expect(oldLock.busy(), "the overwritten binding's shared lock must be released, not leaked").toBe(false);
+	} finally {
+		oldLock.release();
+		coord.releaseAllLocks();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

@@ -167,7 +167,10 @@ export function reconcileDependentTasksForHost(
 	const pendingNotices: Array<{ taskId: string; assigner: string; assignerDepartment?: string; assignerGeneration?: number; target: string; reason: string }> = [];
 	const { sessionId } = host.options;
 
-	for (let pass = 0; pass < 32; pass += 1) {
+	// Continue as long as a pass makes progress; the bound only guards against a cycle and scales with the waiting set
+	// (a fixed 32-pass cap left the tail of dependency chains deeper than 32 hanging forever).
+	const maxPasses = Math.max(32, [...host.assignedTasks.values()].filter((r) => r.waitingDependency === true).length + 1);
+	for (let pass = 0; pass < maxPasses; pass += 1) {
 		let progressed = false;
 		const waitingRows = [...host.assignedTasks.values()]
 			.filter((r) => r.waitingDependency === true)

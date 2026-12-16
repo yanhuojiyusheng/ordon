@@ -6,6 +6,7 @@ import { planCounts, type TaskPlanSnapshot } from "../workflow/task-plan.js";
 import { FOCUS_WINDOW_ROWS, focusWindow } from "./focus-log.js";
 import { GUTTER, type Seg, segLine, segWidth } from "./frame.js";
 import { clipDisplay, flattenPreview } from "../workflow/status.js";
+import { redactCommandSecrets } from "../workflow/report.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import { summarizeTuiError } from "./fault.js";
 import { sanitizeCellText } from "./view/canvas.js";
@@ -642,30 +643,32 @@ export class StewardPanel implements Component {
 			[...core, ...whoPart],
 			[...core],
 		];
-		const candidates: Seg[][] = [];
+		type Candidate = { segs: Seg[]; tailStart: number };
+		const candidates: Candidate[] = [];
+		const withTail = (head: Seg[], tailSegs: Seg[]): Candidate => ({ segs: [...head, ...tailSegs], tailStart: head.length });
 		// Try with the reason first (dropping decorations → conversation note), then without it (again decorations → conversation note), honoring "reason last" literally.
 		for (const head of heads) {
 			// The budget first reserves the fill separator (≥1 column) plus its 1-column padding on each side, and the display width of the reason label prefix
 			// (the label's wide characters count as two columns each); whatever is left goes to the reason.
 			const budget = width - segWidth(head) - segWidth(tail) - 3 - segWidth([["muted", reasonPrefix]]);
-			if (budget >= MIN_REASON_COLS) candidates.push([...head, ["muted", `${reasonPrefix}${summarizeTuiError(error, budget, lang)}`], ...tail]);
+			if (budget >= MIN_REASON_COLS) candidates.push(withTail([...head, ["muted", `${reasonPrefix}${summarizeTuiError(error, budget, lang)}`]], tail));
 		}
 		for (const head of heads) {
-			candidates.push([...head, ...tail]);
+			candidates.push(withTail(head, tail));
 		}
 		if (!who) {
 			// Already focused on boss with 42–59 columns: keep the fixed left segment rather than hiding the error text just to repeat the switch-back hint.
 			const shortEscTail: Seg[] = [["dim", " · "], ["muted", esc], ["borderMuted", " ─"]];
-			candidates.push([...deco, ...core, ...shortEscTail]);
+			candidates.push(withTail([...deco, ...core], shortEscTail));
 		}
 		// At extreme narrowness even the reason is dropped, leaving only the always-kept parts (guidance + esc).
-		candidates.push([...tail]);
+		candidates.push({ segs: [...tail], tailStart: 0 });
 		// One tier narrower (20–43 columns): the always-kept parts as a whole (44 columns) do not fit, but the shortest command alone does fit while a member is focused.
 		// Without this tier this range would show only the "team data read failed" note with no way out — the user knows the data is broken
 		// yet cannot see how to get back to boss. The boss focus does not get this tier (the existing error row stays as-is).
-		if (who) candidates.push([["borderMuted", "/steward switch boss"]]);
-		for (const segs of candidates) {
-			const at = segs.length - tail.length;
+		if (who) candidates.push({ segs: [["borderMuted", "/steward switch boss"]], tailStart: 0 });
+		for (const { segs, tailStart } of candidates) {
+			const at = tailStart;
 			// When only the tail remains (the always-kept parts already take most of the row) add no fill: a leading `────` looks worse than blank space.
 			if (at > 0) {
 				// Leave 1 column on each side of the fill so the `─` seam never touches the content.
@@ -809,8 +812,8 @@ export class StewardPanel implements Component {
 		const marker = "  ";
 		const room = Math.max(1, width - GUTTER.side.length - marker.length);
 		const win = focusWindow(
-			focused.recent ?? [],
-			focused.lastText,
+			(focused.recent ?? []).map((line) => redactCommandSecrets(line)),
+			focused.lastText !== undefined ? redactCommandSecrets(focused.lastText) : undefined,
 			Math.max(1, Math.min(FOCUS_WINDOW_ROWS, bodyBudget - planRows)),
 			room,
 			focused.state === "running" ? pickLang(lang, TEXT.thinking) : undefined,

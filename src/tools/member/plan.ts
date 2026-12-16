@@ -84,6 +84,7 @@ const MULTI_TASK_ROLES = new Set(["manager", "worker", "reviewer", "explorer"]);
 type MemberPlanDetails =
 	| { status: "updated"; taskId: string; note?: string; steps: PlanStep[] }
 	| { status: "archived"; taskId?: string; steps: PlanStep[] }
+	| { status: "unknown"; ok: false; requestId: string }
 	| { status: "error"; ok: false };
 
 export interface MemberActiveTaskRef {
@@ -208,7 +209,24 @@ export function createMemberPlanTool(
 					...(checked.mode === "advance" ? { advance: checked.count } : { steps: checked.steps }),
 					updatedAt,
 				});
-				if (!reply.ok) return refused(reply.text);
+				if (!reply.ok) {
+					// A timed-out/aborted RPC only drops the rack-local wait entry: the host may already have applied the plan
+					// update (an `advance` is not idempotent, so blindly retrying would tick one extra step). Keep the
+					// `unknown` status and requestId, matching `dispatchMemberRequest` semantics.
+					if (reply.details?.status === "unknown") {
+						return {
+							content: [
+								{
+									type: "text" as const,
+									text: `${reply.text}\n\nFor plan specifically: this update for task ${targetTaskId} may already have been applied. Check the current plan (get_task) before retrying; do not resend an advance blindly.`,
+								},
+							],
+							details: { status: "unknown" as const, ok: false as const, requestId },
+							isError: true,
+						};
+					}
+					return refused(reply.text, requestId);
+				}
 				const replySteps = extractPlanSteps(reply.details?.steps);
 				const replyNote = typeof reply.details?.note === "string" ? reply.details.note : checked.note;
 				const replyTaskId = typeof reply.details?.taskId === "string" ? reply.details.taskId : targetTaskId;

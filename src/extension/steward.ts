@@ -675,7 +675,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				if (!pending) notify(ctx, t("Team is empty", "团队为空"), "info");
 				return;
 			}
-			notify(ctx, renderRoster(rows, undefined, runtime.departmentLines?.()).join("\n"), "info");
+			notify(ctx, renderRoster(rows, undefined, runtime.departmentLines?.(), lang).join("\n"), "info");
 			return;
 		}
 		case "dept":
@@ -696,7 +696,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			// The usage text only exists as that one constant in commands.ts, so it is not duplicated here.
 			let inputs: ReturnType<typeof parseHireArgs>;
 			try {
-				inputs = parseHireArgs(rest);
+				inputs = parseHireArgs(rest, lang);
 			} catch (error) {
 				notify(ctx, `${(error as Error).message}\n${hireUsage(lang)}`, "warning");
 				return;
@@ -1129,6 +1129,7 @@ export default function (pi: ExtensionAPI) {
 
 	const snapshotSourceOf = (rt: StewardRuntime): SnapshotSource => ({
 		cwd: rt.cwd,
+		teamRoot: rt.paths.root,
 		get team() {
 			return rt.team;
 		},

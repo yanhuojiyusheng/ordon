@@ -200,7 +200,9 @@ export function renderArchive(file: ArchiveFile): string {
 export function writeArchive(paths: StewardPaths, file: ArchiveFile): string {
 	mkdirSync(paths.archive, { recursive: true });
 	const path = archiveFile(paths, file.name, file.firedAt);
-	writeFileSync(path, `${renderArchive(file)}\n`, "utf8");
+	replaceFileAtomic(`${path}.${process.pid}.tmp`, path, (tmpPath) => {
+		writeFileSync(tmpPath, `${renderArchive(file)}\n`, "utf8");
+	});
 	return path;
 }
 
@@ -229,7 +231,9 @@ export function writeDepartmentArchive(
 	}
 	lines.push("");
 	lines.push(`> Recall whole department: \`/steward recall --dept ${department}\``);
-	writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
+	replaceFileAtomic(`${path}.${process.pid}.tmp`, path, (tmpPath) => {
+		writeFileSync(tmpPath, `${lines.join("\n")}\n`, "utf8");
+	});
 	return path;
 }
 

@@ -394,10 +394,11 @@ export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot)
 }
 
 /** Map a written path back to a repo-relative source path; undefined means the write cannot affect the skeleton (outside the root or an ignored path). */
-function toRepoRelevantPath(root: string, hintPath: string): string | undefined {
+/** @internal Exported for path-containment regression tests. */
+export function toRepoRelevantPath(root: string, hintPath: string): string | undefined {
 	const abs = isAbsolute(hintPath) ? hintPath : resolve(root, hintPath);
 	const rel = relative(root, abs).split(sep).join("/");
-	if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+	if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return undefined;
 	if (isIgnoredRelPath(rel, DEFAULT_MAX_DEPTH)) return undefined;
 	return rel;
 }

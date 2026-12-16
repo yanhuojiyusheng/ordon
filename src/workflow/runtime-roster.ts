@@ -252,6 +252,9 @@ export class RosterController {
 						to: managerName,
 						...(entry.taskId ? { taskId: entry.taskId } : {}),
 						text: entry.text,
+						...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+						...(entry.receiptsDone?.length ? { receiptsDone: [...entry.receiptsDone] } : {}),
+						...(entry.guard ? { guard: entry.guard } : {}),
 					});
 				} catch {
 					keep.push(entry);
@@ -1267,6 +1270,8 @@ export class RosterController {
 								to: previousManager,
 								...(buffered.taskId ? { taskId: buffered.taskId } : {}),
 								text: buffered.text,
+								...(buffered.receiptVersion !== undefined ? { receiptVersion: buffered.receiptVersion } : {}),
+								...(buffered.guard ? { guard: buffered.guard } : {}),
 							});
 						} catch {
 							// A failing handover-book write does not block the manager-replacement commit.
@@ -1382,6 +1387,9 @@ export class RosterController {
 							to: owner,
 							taskId: entry.taskId,
 							text: entry.text,
+							...(entry.receiptVersion !== undefined ? { receiptVersion: entry.receiptVersion } : {}),
+							...(entry.receiptsDone?.length ? { receiptsDone: [...entry.receiptsDone] } : {}),
+							...(entry.guard ? { guard: entry.guard } : {}),
 						});
 						drained += 1;
 					} catch {
@@ -1469,14 +1477,17 @@ export class RosterController {
 				for (const item of followUps) this.host.followUpBatcher.enqueue(owner, item);
 				continue;
 			}
-			const items = [...steers, ...followUps];
+			const items = [
+				...steers.map((item) => ({ item, steer: true })),
+				...followUps.map((item) => ({ item, steer: false })),
+			];
 			const department = this.host.team.members[owner]?.department
-				|| items[0]?.department
+				|| items[0]?.item.department
 				|| (book ? departmentOfVacated(book, owner) : undefined);
 			// Persist only real departments: members directly under boss / historical aliases like `general` have no handover book to write,
 			// and writing there only creates a black hole nobody ever replays.
 			if (!department || LEGACY_DIRECT_NAMES.has(department)) continue;
-			for (const item of items) {
+			for (const { item, steer } of items) {
 				const entry = {
 					kind: item.kind ?? "receipt",
 					from: item.from ?? "?",
@@ -1485,14 +1496,17 @@ export class RosterController {
 					text: item.text,
 					...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
 					...(item.receiptsDone?.length ? { receiptsDone: [...item.receiptsDone] } : {}),
+					...(item.guard ? { guard: item.guard } : {}),
 				};
 				try {
 					pushHandover(this.host.paths, department, entry);
 					// The book is durable now, so the versioned markers this receipt carried are settled exactly here (once per item, never before the write).
 					this.host.settleReceiptMarkers?.([item]);
 				} catch (error) {
-					// A failed write keeps the marker set and hands the item back to its buffer, so nothing is silently dropped if the process survives.
-					this.host.steerBatcher.enqueue(owner, item);
+					// A failed write keeps the marker set and hands the item back to its original buffer (steer stays steer,
+					// follow-up stays follow-up, guard included), so nothing is silently dropped if the process survives.
+					if (steer) this.host.steerBatcher.enqueue(owner, item);
+					else this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
 					this.host.onWarning(`failed to save pending handover messages of "${department}" while stopping: ${(error as Error).message}`);
 				}
 			}

@@ -696,8 +696,12 @@ it("view/regressions: preserves explorer transcript across resetLeaf, recovers o
 	expect(recovered.some((e) => e.lines.join("\n").includes("START_HUGE_RESULT_"))).toBe(true);
 
 	// 3) Rework fallback `<taskId>.md` newer than stale `.v1.md` wins in DeliverableContentCache, and file removal evicts cacheKey
-	const staleV1 = join(dir, "t-rw.v1.md");
-	const newerFallback = join(dir, "t-rw.md");
+	const paths3 = stewardPaths(dir);
+	ensureDirs(paths3);
+	const delDir3 = join(paths3.members, "m1", "deliverables");
+	mkdirSync(delDir3, { recursive: true });
+	const staleV1 = join(delDir3, "t-rw.v1.md");
+	const newerFallback = join(delDir3, "t-rw.md");
 	writeFileSync(staleV1, "# Deliverable: t-rw (v1)\n\n## Summary\n\nSTALE_V1_BODY\n", "utf8");
 	writeFileSync(newerFallback, "# t-rw\n\n- status: failed\n\n## Result\n\nNEWER_REWORK_FALLBACK_BODY\n", "utf8");
 	const past = new Date(Date.now() - 10_000);

@@ -10,8 +10,9 @@
  */
 
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
-import { dirname, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { memberPathInside, stewardRoot } from "../../project/paths.js";
 import { scrubInjectedText } from "../../workflow/clone-seed.js";
 import { listDeliverableVersions } from "../../workflow/deliverable.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
@@ -497,24 +498,40 @@ function isRegularFile(filePath: string | undefined): filePath is string {
  * - When both exist and point to different files (e.g. round 1 wrote `.v1.md`, then round 2 rework failed or fell back to `<taskId>.md`),
  *   prefer `reportPath` whenever its mtime is at least as recent as `deliverablePath` so stale prior-round deliverables never mask a newer fallback report.
  */
-export function resolveTaskArtifactPath(task: {
-	deliverablePath?: string;
-	reportPath?: string;
-}): string | undefined {
-	const hasDel = isRegularFile(task.deliverablePath);
-	const hasRep = isRegularFile(task.reportPath);
+/** Whether a persisted artifact path resolves (lexically and through realpath) inside the current team's artifact roots; returns the normalized absolute path on success. */
+function containedTeamArtifact(candidate: string | undefined, teamRoot: string): string | undefined {
+	if (!candidate) return undefined;
+	// Validate and return against the same teamRoot base: a relative recorded path must never be opened relative to process.cwd().
+	const resolved = isAbsolute(candidate) ? candidate : resolve(teamRoot, candidate);
+	const contained = ["members", "deliverables", "reports"].some((dir) =>
+		memberPathInside({ root: teamRoot, members: join(teamRoot, dir) }, resolved),
+	);
+	return contained ? resolved : undefined;
+}
+
+export function resolveTaskArtifactPath(
+	task: {
+		deliverablePath?: string;
+		reportPath?: string;
+	},
+	teamRoot?: string,
+): string | undefined {
+	const deliverablePath = teamRoot ? containedTeamArtifact(task.deliverablePath, teamRoot) : task.deliverablePath;
+	const reportPath = teamRoot ? containedTeamArtifact(task.reportPath, teamRoot) : task.reportPath;
+	const hasDel = isRegularFile(deliverablePath);
+	const hasRep = isRegularFile(reportPath);
 	if (hasDel && hasRep) {
-		if (task.reportPath === task.deliverablePath) return task.deliverablePath;
+		if (reportPath === deliverablePath) return deliverablePath;
 		try {
-			const delMtime = statSync(task.deliverablePath!).mtimeMs;
-			const repMtime = statSync(task.reportPath!).mtimeMs;
-			return repMtime >= delMtime ? task.reportPath : task.deliverablePath;
+			const delMtime = statSync(deliverablePath!).mtimeMs;
+			const repMtime = statSync(reportPath!).mtimeMs;
+			return repMtime >= delMtime ? reportPath : deliverablePath;
 		} catch {
-			return task.reportPath;
+			return reportPath;
 		}
 	}
-	if (hasDel) return task.deliverablePath;
-	if (hasRep) return task.reportPath;
+	if (hasDel) return deliverablePath;
+	if (hasRep) return reportPath;
 	return undefined;
 }
 
@@ -525,8 +542,10 @@ export function resolveTaskArtifactPath(task: {
 export function readTaskDeliverableFile(
 	task: { taskId: string; deliverablePath?: string; deliverableVersion?: number; reportPath?: string },
 	projectRoot?: string,
+	teamRootOverride?: string,
 ): TaskDeliverableView | undefined {
-	const preferredPath = resolveTaskArtifactPath(task);
+	const teamRoot = teamRootOverride ?? (projectRoot ? stewardRoot(projectRoot) : undefined);
+	const preferredPath = resolveTaskArtifactPath(task, teamRoot);
 	if (!preferredPath) return undefined;
 
 	let raw: string;
@@ -585,9 +604,11 @@ export class DeliverableContentCache {
 	read(
 		task: { taskId: string; deliverablePath?: string; deliverableVersion?: number; reportPath?: string } | undefined,
 		projectRoot?: string,
+		teamRootOverride?: string,
 	): TaskDeliverableView | undefined {
 		if (!task) return undefined;
-		const candidate = resolveTaskArtifactPath(task);
+		const teamRoot = teamRootOverride ?? (projectRoot ? stewardRoot(projectRoot) : undefined);
+		const candidate = resolveTaskArtifactPath(task, teamRoot);
 		if (!candidate) return undefined;
 		const cacheKey = `${task.taskId}\0${candidate}`;
 		let st: ReturnType<typeof statSync>;
@@ -606,7 +627,7 @@ export class DeliverableContentCache {
 		if (cached && cached.sig.ino === sig.ino && cached.sig.size === sig.size && cached.sig.mtimeMs === sig.mtimeMs) {
 			return cached.view;
 		}
-		const view = readTaskDeliverableFile(task, projectRoot);
+		const view = readTaskDeliverableFile(task, projectRoot, teamRoot);
 		if (!view) return undefined;
 		if (this.cache.size >= 32) this.cache.clear();
 		this.cache.set(cacheKey, { sig, view });

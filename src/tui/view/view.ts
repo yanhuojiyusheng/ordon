@@ -391,7 +391,7 @@ export class StewardViewComponent implements Component {
 		let taskDeliverable: TaskDeliverableView | undefined;
 		if (this.tasksOpen && this.tasksDetailOpen && this.tasksTab !== "waiting") {
 			const selectedTask = this.resolveSelectedTasksPaneItem(snapshot, lang);
-			taskDeliverable = this.deliverableCache.read(selectedTask, source.cwd);
+			taskDeliverable = this.deliverableCache.read(selectedTask, source.cwd, source.teamRoot);
 		} else if (this.detailId) {
 			if (this.detailMode === "task_detail") {
 				const roleTasks = roleTasksOf(snapshot, this.detailId);
@@ -401,7 +401,7 @@ export class StewardViewComponent implements Component {
 				} else {
 					const idx = Math.max(0, Math.min(this.detailTaskCursor, roleTasks.length - 1));
 					const entry = roleTasks[idx]!;
-					taskDeliverable = this.deliverableCache.read(entry.inflight ?? entry.history, source.cwd);
+					taskDeliverable = this.deliverableCache.read(entry.inflight ?? entry.history, source.cwd, source.teamRoot);
 				}
 			} else if (this.detailMode === "log") {
 				if (this.detailId === "boss") {

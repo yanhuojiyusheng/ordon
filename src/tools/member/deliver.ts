@@ -143,8 +143,21 @@ export function createDeliverTool(
 				}
 			}
 
-			const expectedVersion = (matchedTask?.deliverableVersion ?? 0) + 1;
-			const requireReworkResponse = expectedVersion >= 2 || (matchedTask?.reworkCount ?? 0) > 0;
+			// A v1 deliverable already committed by the host while the RPC timed out leaves the task in `pending_review`
+			// with `deliverableVersion=1`/`reworkCount=0`. Resending the identical body with no `reworkResponse` is a retry,
+			// not a v2 rework: keep `expectedVersion` at the committed version so the host can recognize the replay, and
+			// demand no `reworkResponse`. An explicit non-empty `reworkResponse` is a deliberate next version instead — it
+			// keeps the normal next-version semantics (`expectedVersion = committedVersion + 1`), otherwise the host would
+			// refuse the changed digest at the committed version and the member would deadlock.
+			const committedVersion = matchedTask?.deliverableVersion ?? 0;
+			const pendingReviewRetry =
+				matchedTask?.state === "pending_review" &&
+				(matchedTask?.reworkCount ?? 0) === 0 &&
+				!params.reworkResponse?.trim();
+			const expectedVersion = pendingReviewRetry ? Math.max(1, committedVersion) : committedVersion + 1;
+			const requireReworkResponse = pendingReviewRetry
+				? false
+				: expectedVersion >= 2 || (matchedTask?.reworkCount ?? 0) > 0;
 
 			const rawFields: Partial<DeliverableFields> = {
 				summary: params.summary,

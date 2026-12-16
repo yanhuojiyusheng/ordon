@@ -693,10 +693,26 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 		});
 	};
 
-	roots.forEach((root, idx) => {
-		visit(root, root.taskId, 0, [], idx === roots.length - 1);
+	// Cycle fallback: a parentTaskId cycle leaves its whole ring unreachable from any root, so surface each remaining
+	// component as its own depth-0 row instead of silently dropping its cost.
+	const reachable = new Set<string>();
+	const markReachable = (node: GoalDraftNode): void => {
+		if (reachable.has(node.taskId)) return;
+		reachable.add(node.taskId);
+		for (const child of childrenMap.get(node.taskId) ?? []) markReachable(child);
+	};
+	for (const root of roots) markReachable(root);
+	const orphanRoots: GoalDraftNode[] = [];
+	for (const node of nodes.values()) {
+		if (reachable.has(node.taskId)) continue;
+		orphanRoots.push(node);
+		markReachable(node);
+	}
+	const allRoots = [...roots, ...orphanRoots];
+	allRoots.forEach((root, idx) => {
+		visit(root, root.taskId, 0, [], idx === allRoots.length - 1);
 	});
-	return { rows, rootCount: roots.length };
+	return { rows, rootCount: allRoots.length };
 }
 
 /** Render the plain-text "cost attributed by top-level goal" tree (used by `/steward cost goals --plain` and `--plain -d`). */

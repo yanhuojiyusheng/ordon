@@ -464,7 +464,7 @@ export async function stopMemberWorkForHost<T>(
 			// `quiesced` may contain work "not of the snapshot generation but equal to the latest generation" (registered after being re-hired as a new generation inside the stop window);
 			// the generation assertion looks only at the latest roster: such new-generation work must not stay aborted (that would make them never settleable).
 			for (const [id, task] of host.pending) if (stopped.has(id)) quiesced.set(id, task);
-			host.recoverQuiesced(quiesced, latestGeneration);
+			await host.recoverQuiesced(quiesced, latestGeneration);
 			throw error;
 		} finally {
 			release();

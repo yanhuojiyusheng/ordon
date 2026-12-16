@@ -4,8 +4,8 @@
  * wiped roster back. The fix is a project-level version stamp (`roster-version/<team>.json`): the stamp survives the wipe and
  * `loadTeam()` continues the empty roster from it, so a pre-wipe snapshot always merges as the older side.
  */
-import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { createTeamDir, deleteTeamState, rosterStampFile, rosterStampRevision, type StewardPaths, wipeStewardState } from "../../src/project/paths.ts";
@@ -141,4 +141,75 @@ it("team clear: a corrupt or unreadable stamp degrades to 0 instead of blocking 
 	expect(rosterStampRevision(dir), "a corrupt stamp reads as 0, never throws").toBe(0);
 	expect(wipeStewardState(dir).removed.length, "the clear itself still works with a broken stamp").toBe(0);
 	expect(rosterStampRevision(dir), "and it repairs the stamp on the next clear").toBeGreaterThan(0);
+});
+
+it("team clear: the watermark is published before the roster is removed (a failed delete cannot leave the old watermark)", () => {
+	const { dir, paths } = freshProject("roster-clear-stamp-order");
+	seedRoster(paths, ["alice"]);
+	const before = loadTeam(paths).revision ?? 0;
+	// Block the recursive delete: without write permission on the team directory rmSync cannot unlink its entries.
+	chmodSync(paths.root, 0o500);
+	try {
+		expect(() => wipeStewardState(dir), "the wipe fails while the roster cannot be removed").toThrow();
+	} finally {
+		chmodSync(paths.root, 0o700);
+	}
+	expect(existsSync(paths.team), "the roster survived the failed removal").toBe(true);
+	expect(rosterStampRevision(dir), "the watermark was already published before the removal started").toBeGreaterThan(before);
+});
+
+it("team delete: the watermark is published before the named team directory is removed", () => {
+	const { dir } = freshProject("roster-delete-stamp-order");
+	const alpha = createTeamDir(dir, "alpha");
+	seedRoster(alpha, ["alice", "bob"]);
+	chmodSync(alpha.root, 0o500);
+	try {
+		expect(() => deleteTeamState(dir, "alpha"), "the delete fails while the roster cannot be removed").toThrow();
+	} finally {
+		chmodSync(alpha.root, 0o700);
+	}
+	expect(existsSync(alpha.team), "the roster survived the failed removal").toBe(true);
+	expect(rosterStampRevision(dir, "alpha"), "the watermark was already published before the removal started").toBeGreaterThan(0);
+});
+
+it("team clear: a loadTeam() racing inside the stamp-before-delete window cannot resurrect the roster", () => {
+	const { dir, paths } = freshProject("roster-clear-window");
+	seedRoster(paths, ["alice", "bob"]);
+	const revisionBefore = loadTeam(paths).revision ?? 0;
+	// Reproduce the in-flight window: the pre-delete watermark R+1 is on disk while team.json still exists.
+	const stampFile = rosterStampFile(dir);
+	mkdirSync(dirname(stampFile), { recursive: true });
+	writeFileSync(stampFile, `${JSON.stringify({ revision: revisionBefore + 1, clearedAt: "2026-12-16T00:00:00.000Z" })}\n`, "utf8");
+	const windowSnapshot = loadTeam(paths);
+	expect(Object.keys(windowSnapshot.members).length, "the concurrent load still sees the old roster").toBe(2);
+	expect(windowSnapshot.revision, "a non-empty roster must not inherit the watermark while a wipe is in flight").toBe(revisionBefore);
+
+	// The wipe completes: the roster is removed and the watermark advances past the in-flight R+1.
+	wipeStewardState(dir);
+	expect(existsSync(paths.team), "the roster is gone after the wipe").toBe(false);
+	expect(rosterStampRevision(dir), "the final watermark dominates the in-flight one").toBeGreaterThan(revisionBefore + 1);
+
+	// The in-window session now saves its snapshot: the wipe must win and the roster must stay empty.
+	saveTeam(paths, windowSnapshot);
+	expect(Object.keys(loadTeam(paths).members), "the in-window snapshot must never resurrect the wiped roster").toStrictEqual([]);
+	expect(Object.keys(windowSnapshot.members), "the losing caller converges to the emptied roster").toStrictEqual([]);
+});
+
+it("team delete: a loadTeam() racing inside the stamp-before-delete window cannot resurrect a deleted team", () => {
+	const { dir } = freshProject("roster-delete-window");
+	const alpha = createTeamDir(dir, "alpha");
+	seedRoster(alpha, ["alice", "bob"]);
+	const revisionBefore = loadTeam(alpha).revision ?? 0;
+	const stampFile = rosterStampFile(dir, "alpha");
+	mkdirSync(dirname(stampFile), { recursive: true });
+	writeFileSync(stampFile, `${JSON.stringify({ revision: revisionBefore + 1, clearedAt: "2026-12-16T00:00:00.000Z" })}\n`, "utf8");
+	const windowSnapshot = loadTeam(alpha);
+	expect(Object.keys(windowSnapshot.members).length, "the concurrent load still sees the old roster").toBe(2);
+	expect(windowSnapshot.revision, "a non-empty roster must not inherit the watermark while a delete is in flight").toBe(revisionBefore);
+
+	deleteTeamState(dir, "alpha");
+	expect(rosterStampRevision(dir, "alpha"), "the final watermark dominates the in-flight one").toBeGreaterThan(revisionBefore + 1);
+
+	saveTeam(alpha, windowSnapshot);
+	expect(Object.keys(loadTeam(alpha).members), "the in-window snapshot must never resurrect a deleted roster").toStrictEqual([]);
 });

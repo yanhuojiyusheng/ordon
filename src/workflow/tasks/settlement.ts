@@ -438,7 +438,6 @@ async function finishTaskLocked(
 			};
 		}
 	}
-	host.cancelAcceptanceForTask(cleanId);
 	if (actor !== "boss" && (options.strategy || options.message?.trim())) {
 		return {
 			ok: false,
@@ -1163,6 +1162,9 @@ async function finishTaskLocked(
 	}
 
 	const finalRec = removedRecord;
+	// Cancel the acceptance pipeline only once the settlement really wins the ledger: cancelling before the refusal
+	// prechecks kills the running checks while keeping the row in `verifying` forever.
+	host.cancelAcceptanceForTask(cleanId);
 	host.evictStaleNotificationsForTask(cleanId);
 	if (finalRec.assignerDepartment) {
 		try {

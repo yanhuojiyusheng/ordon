@@ -233,6 +233,18 @@ export function createFinishTaskTool(
 					};
 				}
 
+				if (params.dismissedFindings?.length) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "Refused: top-level dismissedFindings cannot be attributed to a multi-task batch; attach findings per item via items[].dismissedFindings, or call finish_task per task.",
+							},
+						],
+						details: { ok: false, status: "error" },
+						isError: true,
+					};
+				}
 				const batch = await runtime.finishTasks("boss", ids, {
 					outcome,
 					summary: params.summary,

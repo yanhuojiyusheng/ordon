@@ -75,7 +75,7 @@ it("ghost re-queue A: recoverQuiesced must not rebuild a row settled by another 
 	try {
 		// The other front-end settles inside the window between quiesce and this recovery call.
 		settleElsewhere(fixture, taskId);
-		const resumed = rt.tasks.recoverQuiesced(new Map([[taskId, queued]]), new Map([["w1", 1]]));
+		const resumed = await rt.tasks.recoverQuiesced(new Map([[taskId, queued]]), new Map([["w1", 1]]));
 		await rt.settlePending(5000);
 		const rows = [...readTaskLedger(fixture.paths).keys()];
 		const reportAfter = readFileSync(reportPath, "utf8");
@@ -169,4 +169,53 @@ it("ghost re-queue B (control): resumeTasks already refuses to resurrect the sam
 	} finally {
 		await rt.stopAndWait();
 	}
+});
+
+it("ghost re-queue E: recoverQuiesced reports async queue failures instead of counting them as resumed", async () => {
+	const fixture = freshProject("recover-async-fail");
+	buildTeam(fixture);
+	const warnings: string[] = [];
+	const rt = runtimeInternals(
+		new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-recover-async",
+			deliverToBoss: () => {},
+			onWarning: (message: string) => warnings.push(message),
+		}),
+	);
+	stubPool(rt);
+	const taskId = "t-recover-async";
+	const pendingEntry = { taskId, target: "w1", assigner: "boss", text: "recover me", cancellation: new AbortController() };
+	const queued = queuedTaskOf(pendingEntry, { generation: 1, sender: "boss", acceptedAt: Date.now() });
+	rt.tasks.queueTask = () => Promise.reject(new Error("async resume failure"));
+	const resumed = await rt.tasks.recoverQuiesced(new Map([[taskId, queued]]), new Map([["w1", 1]]));
+	expect(resumed, "a failed queue must not count as resumed").toBe(0);
+	expect(warnings.join("\n"), "the async failure must surface through onWarning").toContain("async resume failure");
+});
+
+it("ghost re-queue F: recoverQuiesced awaits queued successes and returns the resumed count", async () => {
+	const fixture = freshProject("recover-async-success");
+	buildTeam(fixture);
+	const warnings: string[] = [];
+	const rt = runtimeInternals(
+		new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-recover-success",
+			deliverToBoss: () => {},
+			onWarning: (message: string) => warnings.push(message),
+		}),
+	);
+	stubPool(rt);
+	const taskId = "t-recover-success";
+	const pendingEntry = { taskId, target: "w1", assigner: "boss", text: "recover me too", cancellation: new AbortController() };
+	const queued = queuedTaskOf(pendingEntry, { generation: 1, sender: "boss", acceptedAt: Date.now() });
+	let calls = 0;
+	rt.tasks.queueTask = () => {
+		calls += 1;
+		return Promise.resolve();
+	};
+	const resumed = await rt.tasks.recoverQuiesced(new Map([[taskId, queued]]), new Map([["w1", 1]]));
+	expect(calls, "the same-generation task must be re-queued once").toBe(1);
+	expect(resumed, "a settled queue success must be counted").toBe(1);
+	expect(warnings, "a successful recovery must not emit a warning").toEqual([]);
 });

@@ -17,6 +17,8 @@ import type {
 /** Narrow interface for reading the visualization snapshot from the runtime (so unit tests can build a stub directly). */
 export interface SnapshotSource {
 	cwd: string;
+	/** Actual runtime team root (rt.paths.root): artifact lookups use this instead of the active-team pointer so multi-session team switches never drift. */
+	teamRoot?: string;
 	team: Team;
 	draftPhase?: string;
 	currentTask?: string;

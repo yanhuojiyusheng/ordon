@@ -356,6 +356,11 @@ export function assertDepartmentName(raw: string | undefined): string {
 	const name = (raw ?? "").trim();
 	if (!name) throw new TeamError("department name cannot be empty (leave it blank for a boss direct report)", "");
 	if (/[\r\n\t]/.test(name)) throw new TeamError(`department name cannot contain newlines or tabs: ${JSON.stringify(name)}`, "");
+	// C0 (\u0000-\u001f) and C1 (\u007f-\u009f) controls, matching `assertCodename`: department names are spliced into
+	// terminal notices/boards, so an ESC/OSC/C1 payload must never pass through.
+	if (/[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+		throw new TeamError(`department name cannot contain control characters (ESC/OSC/C0/C1): ${JSON.stringify(name)}`, "");
+	}
 	if (PROTOTYPE_KEYS.has(name)) {
 		throw new TeamError(`department name cannot be a JavaScript prototype key: ${name}`, "");
 	}

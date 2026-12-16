@@ -437,6 +437,10 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`Accept or drop the pending worktrees first:\n${worktrees.join("\n")}`);
+		// Publish the version watermark *before* deleting the roster: the stamp lives at the project level (never inside
+		// `teamStateDirs`), so a crash or a failed removal mid-wipe can no longer leave the old revision R as the only
+		// watermark on disk while the roster is already gone — a live session's `saveTeam()` would then resurrect it.
+		writeRosterStamp(root, resolved, previousRevision + 1);
 		const removed: string[] = [];
 		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;
@@ -449,9 +453,12 @@ export function wipeStewardState(root: string, teamName?: string): { removed: st
 			}
 			removed.push(dir);
 		}
+		// Advance the watermark once more after the roster is really gone: a session that called `loadTeam()` inside the
+		// window between the first stamp write and the removal may hold the old roster promoted to R+1; this final stamp
+		// keeps even that snapshot stale, so its `saveTeam()` cannot resurrect the wiped roster.
+		writeRosterStamp(root, resolved, previousRevision + 2);
 		// The team directory and `team.json` stay gone (existing contracts); only this project-level stamp remains, so
 		// `loadTeam()` continues the empty roster from a revision newer than anything a pre-wipe session holds.
-		writeRosterStamp(root, resolved, previousRevision + 1);
 		return { removed };
 	});
 }
@@ -464,18 +471,23 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`Team "${resolved}" has pending worktrees — accept or drop them first:\n${worktrees.join("\n")}`);
+		// Same watermark ordering as `wipeStewardState`: publish the stamp before removing the roster so a crash or a
+		// failed delete can never leave the old revision R behind as the only watermark on disk.
+		writeRosterStamp(root, resolved, previousRevision + 1);
 		const dirs: string[] = [];
 		for (const dir of teamStateDirs(root, resolved)) {
 			if (!existsSync(dir)) continue;
 			rmSync(dir, { recursive: true, force: true });
 			dirs.push(dir);
 		}
+		// Same second watermark pass as `wipeStewardState`: a snapshot loaded inside the stamp-before-delete window must
+		// stay stale relative to the final watermark.
+		writeRosterStamp(root, resolved, previousRevision + 2);
 		if (readActiveTeam(root) === resolved) {
 			writeActiveTeam(root, DEFAULT_TEAM);
 		}
 		// Same version watermark as `wipeStewardState`: the deleted team's roster may only come back empty, never from
 		// a session that still holds the pre-delete snapshot.
-		writeRosterStamp(root, resolved, previousRevision + 1);
 		return dirs;
 	});
 	// The lock directory (`paths.locks`) is kept as a whole and neither read nor deleted here: the lifecycle of the

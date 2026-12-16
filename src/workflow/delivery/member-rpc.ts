@@ -50,12 +50,11 @@ export interface MemberRpcHooks {
 function persistManagerReceipt(host: RuntimeHost, member: Member, payload: string, silent: boolean): boolean {
 	const department = member.department;
 	if (!department) return false;
-	host.queueHandover(
+	return host.queueHandover(
 		department,
 		{ kind: "receipt", from: "steward", to: member.name, text: payload },
 		{ silent },
 	);
-	return true;
 }
 
 export async function replyToManagerForHost(host: RuntimeHost, actor: MemberIdentity, text: string): Promise<void> {

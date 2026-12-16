@@ -20,27 +20,45 @@ export const MEMBER_ROLES = ["manager", "worker", "reviewer", "explorer"];
  * an expression may start (line start, after `([{=:;,` and the other operator characters, or after a keyword such as
  * `return`), which keeps `a / b` and `f(x) / y` as division.
  */
-function scan(text, maskStrings) {
+function scan(text, maskStrings, options = {}) {
 	/** Nested contexts: `code` frames carry the brace depth of an ongoing `${...}` interpolation. */
 	const stack = [{ kind: "code", braces: 0 }];
 	let out = "";
 	let i = 0;
 	const blank = (ch) => (ch === "\n" ? ch : " ");
+	const comments = options.comments;
+	const hash = options.hash === true;
+	const pushComment = (contentStart, contentEnd) => {
+		if (!comments) return;
+		comments.push({ contentStart, contentEnd, line: 1 + (text.slice(0, contentStart).match(/\n/g) ?? []).length });
+	};
 	while (i < text.length) {
 		const top = stack[stack.length - 1];
 		const ch = text[i];
 		const next = text[i + 1];
 		if (top.kind === "code") {
 			if (ch === "/" && next === "/") {
+				const end = text.indexOf("\n", i);
+				pushComment(i + 2, end === -1 ? text.length : end);
 				stack.push({ kind: "line" });
 				out += "  ";
 				i += 2;
 				continue;
 			}
 			if (ch === "/" && next === "*") {
+				const close = text.indexOf("*/", i + 2);
+				pushComment(i + 2, close === -1 ? text.length : close);
 				stack.push({ kind: "block" });
 				out += "  ";
 				i += 2;
+				continue;
+			}
+			if (hash && ch === "#") {
+				const end = text.indexOf("\n", i);
+				pushComment(i + 1, end === -1 ? text.length : end);
+				stack.push({ kind: "line" });
+				out += " ";
+				i += 1;
 				continue;
 			}
 			// Always enter string/template frames, even when keeping their bodies verbatim: `stripComments` must not
@@ -167,18 +185,46 @@ function scan(text, maskStrings) {
 /** Keywords after which a `/` starts a regex rather than a division (`return /re/`, `case /re/:`). */
 const REGEX_PREFIX_WORDS = new Set(["return", "case", "typeof", "delete", "void", "in", "of", "instanceof", "yield", "await", "new", "throw"]);
 
+/** Control headers whose closing `)` may be followed directly by an expression statement starting with a regex. */
+const CONTROL_PAREN_WORDS = new Set(["if", "while", "for", "with"]);
+
 /** Operator characters after which a `/` starts a regex rather than a division. */
 const REGEX_PREFIX_CHARS = "([{=:;,+-*%<>!&|?~^";
 
+/** Word immediately before the `(` matching the `)` at `closeIndex`, or "" when there is none. */
+function wordBeforeMatchingParen(codeSoFar, closeIndex) {
+	let depth = 0;
+	for (let i = closeIndex; i >= 0; i -= 1) {
+		if (codeSoFar[i] === ")") depth += 1;
+		else if (codeSoFar[i] === "(") {
+			depth -= 1;
+			if (depth === 0) {
+				let end = i - 1;
+				while (end >= 0 && /\s/.test(codeSoFar[end])) end -= 1;
+				let start = end;
+				while (start >= 0 && /[\w$]/.test(codeSoFar[start])) start -= 1;
+				return codeSoFar.slice(start + 1, end + 1);
+			}
+		}
+	}
+	return "";
+}
+
 /**
  * True when the next `/` at this position opens a regex literal instead of a division: at the start of a line/file, right
- * after an operator, or after a keyword such as `return`. A division always follows an operand (`a / b`, `f(x) / y`, `1 / 2`).
+ * after an operator, after a keyword such as `return`, or after a control header such as `if (ok)`. A division always
+ * follows an operand (`a / b`, `f(x) / y`, `1 / 2`, `x++ / 2`), including postfix `++`/`--`.
  */
 function regexMayStart(codeSoFar) {
 	let index = codeSoFar.length - 1;
 	while (index >= 0 && /\s/.test(codeSoFar[index])) index -= 1;
 	if (index < 0) return true;
+	// Postfix increment/decrement leaves an operand, so the following slash is division (`x++ / 2`).
+	if ((codeSoFar[index] === "+" && codeSoFar[index - 1] === "+") || (codeSoFar[index] === "-" && codeSoFar[index - 1] === "-")) {
+		return false;
+	}
 	const ch = codeSoFar[index];
+	if (ch === ")") return CONTROL_PAREN_WORDS.has(wordBeforeMatchingParen(codeSoFar, index));
 	if (REGEX_PREFIX_CHARS.includes(ch)) return true;
 	if (!/[\w$]/.test(ch)) return false;
 	let start = index;
@@ -194,6 +240,87 @@ export function stripComments(text) {
 /** Blank out comments and the bodies of string/template literals, so a literal line can never look like code. */
 export function blankCommentsAndStrings(text) {
 	return scan(text, true);
+}
+
+/**
+ * Python comment scanner: only `#` line comments are comments; `//` and block-comment-like text stay code, while
+ * single/double quoted strings and triple-quoted strings hide any `#` inside them. JS regex detection does not apply.
+ */
+export function pythonCodeComments(text) {
+	const comments = [];
+	let i = 0;
+	let line = 1;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "\n") {
+			line += 1;
+			i += 1;
+			continue;
+		}
+		if (ch === "#") {
+			const end = text.indexOf("\n", i + 1);
+			const contentEnd = end === -1 ? text.length : end;
+			comments.push({ line, text: text.slice(i + 1, contentEnd) });
+			i = contentEnd;
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			const triple = text[i + 1] === ch && text[i + 2] === ch;
+			if (triple) {
+				i += 3;
+				while (i < text.length) {
+					if (text[i] === "\\") {
+						if (text[i + 1] === "\n") line += 1;
+						i += 2;
+						continue;
+					}
+					if (text[i] === "\n") line += 1;
+					if (text[i] === ch && text[i + 1] === ch && text[i + 2] === ch) {
+						i += 3;
+						break;
+					}
+					i += 1;
+				}
+				continue;
+			}
+			i += 1;
+			while (i < text.length) {
+				if (text[i] === "\\") {
+					if (text[i + 1] === "\n") line += 1;
+					i += 2;
+					continue;
+				}
+				if (text[i] === "\n") {
+					line += 1;
+					i += 1;
+					break;
+				}
+				if (text[i] === ch) {
+					i += 1;
+					break;
+				}
+				i += 1;
+			}
+			continue;
+		}
+		i += 1;
+	}
+	return comments;
+}
+
+/**
+ * Every real comment (with its 1-based starting line) from code. `language: "python"` uses the independent Python
+ * scanner; the default TypeScript/JavaScript scanner is string/template/regex-aware so quoted characters inside a regex
+ * literal or a string never hide or fabricate a comment. `hash` enables `#` line comments in the JS-family scan.
+ */
+export function codeComments(text, options = {}) {
+	if (options.language === "python") return pythonCodeComments(text);
+	const comments = [];
+	scan(text, false, { comments, hash: options.hash === true });
+	return comments.map((comment) => ({
+		line: comment.line,
+		text: text.slice(comment.contentStart, comment.contentEnd),
+	}));
 }
 
 /** Modifier names that keep an `it` registration active: they change how the case runs, not whether it runs. */
@@ -217,8 +344,8 @@ function unwrapGrouping(node) {
 	return current;
 }
 
-/** Peel a call chain back to its root: `{ modifiers, calls }` for a bare `it`, `undefined` for any other root. */
-function peelItChain(node) {
+/** Peel a call chain back to one of the allowed roots: `{ modifiers, calls }`, or `undefined` for any other root. */
+function peelRegistrationChain(node, roots) {
 	const modifiers = [];
 	let calls = 0;
 	let current = unwrapGrouping(node);
@@ -233,9 +360,17 @@ function peelItChain(node) {
 			current = unwrapGrouping(current.expression);
 			continue;
 		}
-		if (ts.isIdentifier(current) && current.text === "it") return { modifiers: modifiers.reverse(), calls };
+		if (ts.isIdentifier(current) && roots.includes(current.text)) return { modifiers: modifiers.reverse(), calls };
 		return undefined;
 	}
+}
+
+/** Vitest's `it` and `test` are aliases; both register cases. */
+const IT_ROOTS = ["it", "test"];
+
+/** Peel a call chain back to a bare `it` or `test`, `undefined` for any other root. */
+function peelItChain(node) {
+	return peelRegistrationChain(node, IT_ROOTS);
 }
 
 const registrationCache = new Map();
@@ -272,6 +407,56 @@ export function itRegistrations(text) {
 	if (registrationCache.size >= 512) registrationCache.clear();
 	registrationCache.set(text, found);
 	return found;
+}
+
+/** Recursively collect static literal fragments of a title expression (strings, templates and `+` concatenations). */
+function collectStaticTitleText(node) {
+	const current = unwrapGrouping(node);
+	if (ts.isStringLiteral(current) || ts.isNoSubstitutionTemplateLiteral(current)) return current.text;
+	if (ts.isTemplateExpression(current)) {
+		let out = current.head.text;
+		for (const span of current.templateSpans) {
+			out += collectStaticTitleText(span.expression);
+			out += span.literal.text;
+		}
+		return out;
+	}
+	if (ts.isBinaryExpression(current) && current.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+		return collectStaticTitleText(current.left) + collectStaticTitleText(current.right);
+	}
+	return "";
+}
+
+/**
+ * First-argument title literals of every `it` / `test` / `describe` registration, including curried forms such as
+ * `it.each(cases)("title", fn)` and static fragments of template literals (`it(\`title ${x}\`, fn)`) or `+` concatenations
+ * (`it("title" + x, fn)`): the second parenthesis group is the registration call, so its title is checked too.
+ */
+export function registrationTitles(text) {
+	const source = ts.createSourceFile("check-docs-titles.ts", text, ts.ScriptTarget.Latest, /*setParentNodes*/ true, ts.ScriptKind.TS);
+	const titles = [];
+	const visit = (node) => {
+		if (ts.isCallExpression(node)) {
+			const parent = node.parent;
+			const isInnerCall =
+				parent !== undefined &&
+				((ts.isPropertyAccessExpression(parent) && parent.expression === node) ||
+					(ts.isCallExpression(parent) && parent.expression === node));
+			if (!isInnerCall) {
+				const chain = peelRegistrationChain(node, [...IT_ROOTS, "describe"]);
+				if (chain !== undefined && chain.calls > 0) {
+					const first = node.arguments[0];
+					if (first) {
+						const title = collectStaticTitleText(first);
+						if (title) titles.push(title);
+					}
+				}
+			}
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(source);
+	return titles;
 }
 
 /**
@@ -350,7 +535,7 @@ export function toolSetDiff(codeTools, docTools) {
 
 /** Team-scoped state names that must never be hardcoded at the project-level `.pi/steward/` root. */
 const TEAM_SCOPED_STATE =
-	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/(agents|members|departments|boards|archive|logs|board\.md|tasks\.json|team\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json)(?![\w-])/g;
+	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/(agents|members|departments|boards|archive|logs|board\.md|map\.md|tasks\.json|team\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json|member-profiles\.json|pause-state\.json|boss-buffer\.json)(?![\w-])/g;
 /** Concrete task directories: `.pi/steward/tasks/<id>/` (and the no-id `.pi/steward/tasks/` form). */
 const TEAM_SCOPED_TASKS = /(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/tasks\/[\w.<>/-]*/g;
 /** Fragments that are legitimately project-level: the global crash log. */

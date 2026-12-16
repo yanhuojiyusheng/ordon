@@ -5,7 +5,7 @@ import { getStatus, setStatus, loadTeam } from "../team/team.js";
 import type { RackEvent } from "../rack/rack-protocol.js";
 import { assertSafeName, memberSessionFile, MemberPathEscapeError, statusFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { clipText } from "./report.js";
+import { clipText, redactCommandSecrets } from "./report.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
 /**
@@ -431,7 +431,8 @@ function appendPreview(status: MemberStatus, delta: string): void {
 	const part = flattenPreview(delta);
 	const next = !previous || previous.endsWith(" ") ? part.trimStart() : part;
 	if (!next) return;
-	const combined = previous + next;
+	// M13: redact the assembled preview so a secret split across deltas is still masked.
+	const combined = redactCommandSecrets(previous + next);
  // Trailing spaces are shown only once following text arrives and never claim buffer budget from existing content.
 	const keep = GHOST_TEXT_MAX + (combined.endsWith(" ") ? 1 : 0);
 	let first = Math.max(0, combined.length - keep);
@@ -449,7 +450,7 @@ function appendPreview(status: MemberStatus, delta: string): void {
 function appendFocusText(status: MemberStatus, delta: string): void {
 	const lines = ((status.lastText ?? "") + delta).split(/\r?\n/);
 	const tail = lines.pop();
-	const boundLine = (line: string) => line.slice(-FOCUS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+	const boundLine = (line: string) => redactCommandSecrets(line).slice(-FOCUS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
 	if (tail) status.lastText = boundLine(tail);
 	else delete status.lastText;
 	if (lines.length) {
@@ -508,7 +509,7 @@ export function hydrateMemberOutputFromSession(sessionPath: string): {
 	if (!raw) return {};
 
 	const recent: string[] = [];
-	const boundLine = (line: string) => line.slice(-FOCUS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+	const boundLine = (line: string) => redactCommandSecrets(line).slice(-FOCUS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
 	let lastTextBlock = "";
 
 	for (const line of raw.split(/\r?\n/)) {
@@ -1181,7 +1182,7 @@ export class StatusTracker {
 					status.recent = [...(status.recent ?? []), status.lastText].slice(-FOCUS_LOG_MAX);
 					delete status.lastText;
 				}
-				const formatted = plan.treeLines.map((line) => `  ${line}`);
+				const formatted = plan.treeLines.map((line) => `  ${redactCommandSecrets(line)}`);
 				status.recent = [...(status.recent ?? []), ...formatted].slice(-FOCUS_LOG_MAX);
 			}
 		}
@@ -1414,7 +1415,7 @@ export class StatusTracker {
     // Memory keeps the human-readable line (the panel and focus window need to know what is running);
     // persisting and injection keep only the tool name (see the toolNameOnly comment: arguments may hold secrets).
 				const tool = String(event.tool ?? "?");
-				status.currentTool = describeTool(tool, event.args);
+				status.currentTool = redactCommandSecrets(describeTool(tool, event.args));
 				status.currentToolName = toolNameOnly(tool);
 				appendFocusText(status, `$ ${status.currentTool}\n`);
     // Keep the preview while a tool runs; the next output segment is separated from the previous by one space.

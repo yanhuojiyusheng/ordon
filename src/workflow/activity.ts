@@ -270,6 +270,15 @@ function isInsideAny(point: number, intervals: ReadonlyArray<readonly [number, n
 	return false;
 }
 
+/** Portion of `interval` not already covered by `existing` intervals (overlapping/repeated rows never double-count work). */
+function uncoveredMs(interval: readonly [number, number], existing: ReadonlyArray<readonly [number, number]>): number {
+	const [a, b] = interval;
+	if (!(b > a)) return 0;
+	let covered = 0;
+	for (const [ea, eb] of mergeIntervals(existing)) covered += overlapMs(ea, eb, a, b);
+	return Math.max(0, b - a - covered);
+}
+
 function mergeTasks(
 	metrics: readonly TaskMetricRecord[],
 	taskHistory: readonly TaskHistoryRecord[] | undefined,
@@ -356,8 +365,19 @@ function mergeTasks(
 
 	for (const t of tasks ?? []) {
 		const prev = map.get(t.taskId);
-		const start = t.startedAt ?? t.createdAt;
-		const end = Math.max(now, start);
+		const startedAt = typeof t.startedAt === "number" && Number.isFinite(t.startedAt) && t.startedAt > 0 ? t.startedAt : undefined;
+		// Only a row that is truly executing grows with the clock. A delivered task waiting for acceptance
+		// (`pending_review`, or `reportedDone` while wrapping up) has already been measured by its execution metric;
+		// extending it to `now` would inflate work hours the longer the superior takes to settle it.
+		const running = t.state === "active" && t.reportedDone !== true && startedAt !== undefined;
+		// `InFlightTaskRecord` does not expose `deliveredAt` today; read it defensively so a metric-less pending_review
+		// row is still bounded by its delivery time instead of falling back to `now`.
+		const rawDeliveredAt = (t as { deliveredAt?: unknown }).deliveredAt;
+		const deliveredAt =
+			typeof rawDeliveredAt === "number" && Number.isFinite(rawDeliveredAt) && rawDeliveredAt > 0 ? rawDeliveredAt : undefined;
+		const start = startedAt ?? t.createdAt;
+		const end = running ? Math.max(now, start) : Math.max(start, deliveredAt ?? start);
+		const liveInterval: [number, number] | undefined = end > start ? [start, end] : undefined;
 		if (prev) {
 			prev.assigner = t.assigner || prev.assigner;
 			prev.assignerLabel = t.assignerLabel || prev.assignerLabel;
@@ -368,8 +388,17 @@ function mergeTasks(
 			prev.reportedDone = Boolean(t.reportedDone) || t.state === "pending_review";
 			prev.status = t.state;
 			prev.createdAt = Math.min(prev.createdAt || t.createdAt, t.createdAt);
-			prev.finishedAt = Math.max(prev.finishedAt, end);
-			prev.intervals.push([start, end]);
+			if (running) {
+				prev.finishedAt = Math.max(prev.finishedAt, end);
+				if (liveInterval) {
+					// Rework rounds are non-overlapping: accumulate the newly covered live interval on top of the metric/history
+					// duration (same accumulation rule as the metric rows above) instead of collapsing it with `Math.max`.
+					prev.durationMs += uncoveredMs(liveInterval, prev.intervals);
+					prev.intervals.push(liveInterval);
+				}
+			}
+			// A non-running row keeps the recorded metric/history duration and intervals untouched: that execution is already
+			// measured, and reaching for `now` here is what inflated pending_review work hours.
 		} else {
 			map.set(t.taskId, {
 				taskId: t.taskId,
@@ -380,13 +409,13 @@ function mergeTasks(
 				isBoss: t.target === "boss",
 				createdAt: t.createdAt,
 				startedAt: start,
-				finishedAt: end,
-				durationMs: Math.max(0, end - start),
+				finishedAt: liveInterval ? liveInterval[1] : start,
+				durationMs: liveInterval ? liveInterval[1] - liveInterval[0] : 0,
 				isLive: true,
 				reportedDone: Boolean(t.reportedDone) || t.state === "pending_review",
 				status: t.state,
 				hasRework: false,
-				intervals: end > start ? [[start, end]] : [],
+				intervals: liveInterval ? [liveInterval] : [],
 			});
 		}
 	}

@@ -3339,6 +3339,7 @@ export class StewardRuntime {
 		return {
 			acceptanceRunner: this.acceptanceRunner,
 			dispatchingAcceptanceReviews: this.dispatchingAcceptanceReviews,
+			finishingTasks: this.tasks.finishingTasks,
 			resolveWorktreeDepartment: (record) => this.resolveWorktreeDepartment(record),
 			hasQueuedTasksForMember: (name) => this.taskQueues.has(name),
 			createReviewTask: (reviewerName, owner, subjectTaskId, context) =>

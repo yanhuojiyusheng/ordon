@@ -986,10 +986,10 @@ function renderModalLines(
 	scroll: number,
 	palette: ViewPalette,
 ): { offset: number; max: number } {
-	const mw = Math.max(30, Math.min(canvas.width - 4, 128));
+	const mw = Math.max(8, Math.min(canvas.width - 4, 128));
 	const mh = Math.max(8, Math.min(canvas.height - 2, lines.length + 4));
-	const mx = Math.floor((canvas.width - mw) / 2);
-	const my = Math.floor((canvas.height - mh) / 2);
+	const mx = Math.max(0, Math.floor((canvas.width - mw) / 2));
+	const my = Math.max(0, Math.floor((canvas.height - mh) / 2));
 	canvas.drawBox(mx, my, mw, mh, palette.style("accent", { bold: true }), {
 		kind: borderKind(palette),
 		title,

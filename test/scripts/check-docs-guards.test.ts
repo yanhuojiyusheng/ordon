@@ -7,11 +7,14 @@ import { describe, expect, it } from "vitest";
 import {
 	MEMBER_ROLES,
 	blankCommentsAndStrings,
+	codeComments,
 	countCheckRegistrations,
 	countItRegistrations,
 	docToolsOfRow,
 	itRegistrationModifiers,
 	parseRoleTools,
+	pythonCodeComments,
+	registrationTitles,
 	roleRowOf,
 	teamStatePathHits,
 	toolSetDiff,
@@ -307,12 +310,120 @@ describe("check:docs guards are fail-closed", () => {
 		// The old counter counted the commented `it(` (+1) exactly as much as the real one, so the pair below stayed
 		// at the measured total; the stripped counter must only see the renamed (non-`it`) registration.
 		const before = 'it("real", fn);\n/*\n it("ghost", fn);\n*/';
-		const after = 'test("real", fn);\n/*\n it("ghost", fn);\n*/';
+		const after = 'spec("real", fn);\n/*\n it("ghost", fn);\n*/';
 		expect(countItRegistrations(before)).toBe(1);
 		expect(
 			countItRegistrations(after),
 			"renaming a case while adding a commented ghost must drop the count",
 		).toBe(0);
+	});
+
+	it("Vitest test() alias counts as an active registration like it()", () => {
+		const fixture = [
+			'it("a", fn);',
+			'test("b", fn);',
+			'test.each([1])("c", fn);',
+			'test.skip("d", fn);',
+		].join("\n");
+		expect(
+			countItRegistrations(fixture),
+			"both it() and test() aliases must count as active cases",
+		).toBe(3);
+		expect(
+			itRegistrationModifiers(fixture),
+			"test.skip must still be reported as an inactive modifier",
+		).toEqual(["each", "skip"]);
+	});
+
+	it("codeComments sees real comments after regex literals containing quotes and ignores quoted comment markers", () => {
+		const cjk = String.fromCharCode(0x4e2d, 0x6587);
+		const fixture = [
+			`const re = /['"]/g; // ${cjk}`,
+			`const text = "// ${cjk}";`,
+			`/* ${cjk} */`,
+			`const hash = 1; # ${cjk}`,
+		].join("\n");
+		const comments = codeComments(fixture, { hash: true });
+		expect(
+			comments.map((comment) => comment.line),
+			"a regex-quoted comment, block comment and hash comment are the only real comments",
+		).toEqual([1, 3, 4]);
+		expect(
+			comments.every((comment) => comment.text.includes(cjk)),
+			"every collected comment keeps its body for CJK detection",
+		).toBe(true);
+	});
+
+	it("codeComments handles postfix ++/-- and control-statement headers before regex literals", () => {
+		const cjk = String.fromCharCode(0x4e2d, 0x6587);
+		const fixture = [
+			`const a = x++ / 2; // ${cjk}-postfix-inc`,
+			`const b = x-- / 2; // ${cjk}-postfix-dec`,
+			`if (ok) /['"]/.test(s); // ${cjk}-if-regex`,
+			`while (ok) /['"]/.test(s); // ${cjk}-while-regex`,
+			`const c = f(x) / 2; // ${cjk}-division`,
+		].join("\n");
+		const comments = codeComments(fixture);
+		expect(
+			comments.map((comment) => comment.line),
+			"postfix division and control-header regex forms must all preserve their trailing comments",
+		).toEqual([1, 2, 3, 4, 5]);
+		expect(
+			comments.every((comment) => comment.text.includes(cjk)),
+			"each trailing comment keeps its CJK body for the comment gate",
+		).toBe(true);
+	});
+
+	it("pythonCodeComments scans only # line comments and ignores JS regex and // behavior", () => {
+		const cjk = String.fromCharCode(0x4e2d, 0x6587);
+		const fixture = [
+			`def f(a, /, b): # ${cjk}-def`,
+			`x = a // b # ${cjk}-floordiv`,
+			`x = a // 1`,
+			`s = "# ${cjk}-string"`,
+			`t = """# ${cjk}-triple-double"""`,
+			`u = '''# ${cjk}-triple-single'''`,
+			`v = 'a # ${cjk}' + "b # ${cjk}"`,
+		].join("\n");
+		const comments = codeComments(fixture, { language: "python" });
+		expect(
+			comments.map((comment) => comment.line),
+			"only the two real Python # comments are reported",
+		).toEqual([1, 2]);
+		expect(
+			comments.every((comment) => comment.text.includes(cjk)),
+			"Python comments keep their CJK body for the comment gate",
+		).toBe(true);
+		expect(
+			pythonCodeComments(fixture),
+			"the direct Python scanner matches the language-selected path",
+		).toEqual(comments);
+	});
+
+	it("registrationTitles extracts curried, template, concatenated and parenthesized titles", () => {
+		const cjk = String.fromCharCode(0x4e2d, 0x6587);
+		const templateTitle = "it(`" + cjk + "${x}`, fn);";
+		const concatTitle = 'it("' + cjk + '" + x, fn);';
+		const parenTitle = 'it(("' + cjk + '"), fn);';
+		const fixture = [
+			`it.each([1])("${cjk}-each", fn);`,
+			`describe.each([[1]])("${cjk}-describe", fn);`,
+			`test("${cjk}-test", fn);`,
+			templateTitle,
+			concatTitle,
+			parenTitle,
+			`it("plain", fn);`,
+		].join("\n");
+		const titles = registrationTitles(fixture);
+		expect(titles, `all registration titles should be extracted: ${JSON.stringify(titles)}`).toEqual([
+			`${cjk}-each`,
+			`${cjk}-describe`,
+			`${cjk}-test`,
+			cjk,
+			cjk,
+			cjk,
+			"plain",
+		]);
 	});
 
 	it("ROLE_TOOLS parses exactly the four member roles, and a missing role row fails the exact-set gate", () => {
@@ -403,6 +514,13 @@ describe("check:docs guards are fail-closed", () => {
 				"1: .pi/steward/tasks/../escape",
 			],
 			["draft `.pi/steward/plan.draft.md`", "1: .pi/steward/plan.draft.md"],
+			[
+				"writes `.pi/steward/member-profiles.json`",
+				"1: .pi/steward/member-profiles.json",
+			],
+			["writes `.pi/steward/pause-state.json`", "1: .pi/steward/pause-state.json"],
+			["writes `.pi/steward/boss-buffer.json`", "1: .pi/steward/boss-buffer.json"],
+			["writes `.pi/steward/map.md`", "1: .pi/steward/map.md"],
 			[
 				"handoff `.pi/steward/assigned-tasks.json`",
 				"1: .pi/steward/assigned-tasks.json",

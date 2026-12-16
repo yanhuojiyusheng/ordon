@@ -811,7 +811,7 @@ it("hire params: a multi-word department name must not silently hire a ghost mem
 	const h = await hireHarness("hire-dept-space");
 	await h.hire("w1:Alex --部门 AI Infra");
 	const last = h.heard.at(-1) ?? "";
-	expect(last.includes("空格"), `a multi-word department name must produce an actionable hint: ${last}`).toBeTruthy();
+	expect(last.includes("contains a space"), `a multi-word department name must produce an actionable hint: ${last}`).toBeTruthy();
 	expect(last.includes('--部门 "'), `the hint must show the unambiguous quoted form: ${last}`).toBeTruthy();
 	const after = h.members();
 	expect(!after.includes("Infra"), `the roster must not contain the ghost member Infra: ${after.join(",") || "(empty)"}`).toBeTruthy();
@@ -825,7 +825,7 @@ it("hire params: trailing words after --dept must not be silently hired as ghost
 	const h = await hireHarness("hire-dept-extra");
 	await h.hire("w2:Mia --dept docs extra");
 	const last = h.heard.at(-1) ?? "";
-	expect(last.includes("空格") && last.includes('--dept "'), `--dept with several words must also fail with a hint: ${last}`).toBeTruthy();
+	expect(last.includes("contains a space") && last.includes('--dept "'), `--dept with several words must also fail with a hint: ${last}`).toBeTruthy();
 	const after = h.members();
 	expect(!after.includes("extra"), `the roster must not contain the ghost member extra: ${after.join(",") || "(empty)"}`).toBeTruthy();
 	expect(after.length === 1 && after[0] === "w0", `a rejected argument hires nobody: ${after.join(",") || "(empty)"}`).toBeTruthy();
@@ -850,15 +850,15 @@ it("hire params: empty quotes after the department flag must fail with zero rost
 	const h = await hireHarness("hire-dept-empty-quote");
 	await h.hire('w1:Alex --部门 ""');
 	const empty = h.heard.at(-1) ?? "";
-	expect(empty.includes("只有空白") && empty.includes("不能是空的"), `an empty quoted value must clearly report whitespace-only content: ${empty}`).toBeTruthy();
+	expect(empty.includes("quoted name is blank") && empty.includes("cannot be empty"), `an empty quoted value must clearly report whitespace-only content: ${empty}`).toBeTruthy();
 	expect(h.members().length === 1 && h.members()[0] === "w0", `empty quotes must hire nobody: ${h.members().join(",")}`).toBeTruthy();
 	await h.hire('w2:Mia --部门 "   "');
 	const blank = h.heard.at(-1) ?? "";
-	expect(blank.includes("只有空白"), `a whitespace-only quoted value must also report empty: ${blank}`).toBeTruthy();
+	expect(blank.includes("quoted name is blank"), `a whitespace-only quoted value must also report empty: ${blank}`).toBeTruthy();
 	expect(h.members().length, `a whitespace-only quoted value must hire nobody: ${h.members().join(",")}`).toBe(1);
 	await h.hire("w3:Ash --dept=");
 	const eqEmpty = h.heard.at(-1) ?? "";
-	expect(eqEmpty.includes("等号后面要写部门名"), `an empty value after equals must report a missing value: ${eqEmpty}`).toBeTruthy();
+	expect(eqEmpty.includes("--dept= needs a department name"), `an empty value after equals must report a missing value: ${eqEmpty}`).toBeTruthy();
 	expect(h.members().length, `an empty equals value must hire nobody: ${h.members().join(",")}`).toBe(1);
 	h.cleanup();
 });
@@ -866,13 +866,13 @@ it("hire params: empty quotes after the department flag must fail with zero rost
 it("hire params: three duplicate-specification forms (bare / cross-alias / equals+bare) fail with zero runtime.hire calls and zero team.json additions", async () => {
 	const h = await hireHarness("hire-dept-dup");
 	await h.hire("w1:Alex --部门 docs --部门 AI");
-	expect((h.heard.at(-1) ?? "").includes("只能指定一次"), `a bare duplicate must fail: ${h.heard.at(-1)}`).toBeTruthy();
+	expect((h.heard.at(-1) ?? "").includes("Department name given twice"), `a bare duplicate must fail: ${h.heard.at(-1)}`).toBeTruthy();
 	h.assertNoWrite("bare duplicate");
 	await h.hire("w2:Mia --dept docs --部门 AI");
-	expect((h.heard.at(-1) ?? "").includes("只能指定一次"), `a cross-alias duplicate must fail: ${h.heard.at(-1)}`).toBeTruthy();
+	expect((h.heard.at(-1) ?? "").includes("Department name given twice"), `a cross-alias duplicate must fail: ${h.heard.at(-1)}`).toBeTruthy();
 	h.assertNoWrite("cross-alias duplicate");
 	await h.hire("w3:Ash --部门=docs --部门 AI");
-	expect((h.heard.at(-1) ?? "").includes("只能指定一次"), `a duplicate mixing equals and bare form must fail: ${h.heard.at(-1)}`).toBeTruthy();
+	expect((h.heard.at(-1) ?? "").includes("Department name given twice"), `a duplicate mixing equals and bare form must fail: ${h.heard.at(-1)}`).toBeTruthy();
 	h.assertNoWrite("equals+bare duplicate");
 	expect(h.members().length, `a duplicate specification must hire nobody: ${h.members().join(",")}`).toBe(1);
 	// An empty department name must not be mistaken for "already set": first `--dept ""` reports empty, then specifying it once should hire normally.
@@ -885,13 +885,13 @@ it("hire params: three duplicate-specification forms (bare / cross-alias / equal
 it("hire params: seven invalid forms (missing value / empty quotes / option as value / duplicates) are all rejected with zero runtime.hire calls and zero team.json additions", async () => {
 	const h = await hireHarness("hire-dept-zero-write");
 	const cases: Array<[string, string, string]> = [
-		["--部门 missing value", "w1:Alex --部门", "后面要写部门名"],
-		["--部门= empty value", "w2:Mia --部门=", "等号后面要写部门名"],
-		['--部门 "" empty quotes', 'w3:Ash --部门 ""', "只有空白"],
-		['--部门 "   " whitespace-only quotes', 'w4:Lee --部门 "   "', "只有空白"],
-		['--部门 "AI Infra unclosed quote', 'w5:Lan --部门 "AI Infra', "引号没有闭合"],
-		["--部门 --dept option as value", "w6:Bob --部门 --dept docs", "不是另一个选项"],
-		["--部门=--dept option as value", "w7:Zane --部门=--dept", "不是另一个选项"],
+		["--部门 missing value", "w1:Alex --部门", "needs a department name"],
+		["--部门= empty value", "w2:Mia --部门=", "needs a department name"],
+		['--部门 "" empty quotes', 'w3:Ash --部门 ""', "quoted name is blank"],
+		['--部门 "   " whitespace-only quotes', 'w4:Lee --部门 "   "', "quoted name is blank"],
+		['--部门 "AI Infra unclosed quote', 'w5:Lan --部门 "AI Infra', "unclosed quote"],
+		["--部门 --dept option as value", "w6:Bob --部门 --dept docs", "not another option"],
+		["--部门=--dept option as value", "w7:Zane --部门=--dept", "not another option"],
 	];
 	for (const [label, args, expectText] of cases) {
 		await h.hire(args);
@@ -913,14 +913,14 @@ it("hire params: the equals form must not treat trailing words as members, and t
 	const beforeInline = h.counts();
 	await h.hire("w2:Mia --部门=docs w3:Lee");
 	const inlineTrail = h.heard.at(-1) ?? "";
-	expect(inlineTrail.includes("空格") && inlineTrail.includes("引号"), `trailing words after the equals form must report ambiguity with a hint: ${inlineTrail}`).toBeTruthy();
+	expect(inlineTrail.includes("contains a space") && inlineTrail.includes("quote the whole name"), `trailing words after the equals form must report ambiguity with a hint: ${inlineTrail}`).toBeTruthy();
 	h.assertNoWrite("equals form followed by members", beforeInline);
 	expect(!h.members().includes("w2") && !h.members().includes("w3"), `a rejected equals form must hire nobody: ${h.members().join(",")}`).toBeTruthy();
 	// The bare form has no boundary: it must likewise report ambiguity and suggest a spelling (with zero ledger additions).
 	const before = h.counts();
 	await h.hire("w4:Ash --部门 docs w5:Lee");
 	const bare = h.heard.at(-1) ?? "";
-	expect(bare.includes("空格") && bare.includes('--部门 "'), `bare multi-word values must report ambiguity with a hint: ${bare}`).toBeTruthy();
+	expect(bare.includes("contains a space") && bare.includes('--部门 "'), `bare multi-word values must report ambiguity with a hint: ${bare}`).toBeTruthy();
 	h.assertNoWrite("bare multi-word", before);
 	expect(!h.members().includes("w4") && !h.members().includes("w5"), `a rejected bare form must hire nobody: ${h.members().join(",")}`).toBeTruthy();
 	// The quoted form is still the only valid spelling that carries spaces (member first).
@@ -942,7 +942,7 @@ it("hire params: trailing words after the equals form must not become ghost memb
 	const beforeSpace = h.counts();
 	await h.hire("w1:Alex --部门=AI Infra");
 	const space = h.heard.at(-1) ?? "";
-	expect(space.includes("空格") && space.includes("引号"), `an equals form with a space must report ambiguity and show the quoted form: ${space}`).toBeTruthy();
+	expect(space.includes("contains a space") && space.includes("quote the whole name"), `an equals form with a space must report ambiguity and show the quoted form: ${space}`).toBeTruthy();
 	h.assertNoWrite("equals + AI Infra", beforeSpace);
 	const afterSpace = h.members();
 	expect(!afterSpace.includes("Infra") && !afterSpace.includes("w1"), `no ghost member may be hired: ${afterSpace.join(",")}`).toBeTruthy();
@@ -951,7 +951,7 @@ it("hire params: trailing words after the equals form must not become ghost memb
 	const beforeExtra = h.counts();
 	await h.hire("w2:Mia --部门=docs extra");
 	const extra = h.heard.at(-1) ?? "";
-	expect(extra.includes("空格") && extra.includes("引号"), `equals + trailing word must report ambiguity: ${extra}`).toBeTruthy();
+	expect(extra.includes("contains a space") && extra.includes("quote the whole name"), `equals + trailing word must report ambiguity: ${extra}`).toBeTruthy();
 	h.assertNoWrite("equals + extra", beforeExtra);
 	expect(!h.members().includes("extra") && !h.members().includes("w2"), `extra must not be hired: ${h.members().join(",")}`).toBeTruthy();
 	expect(!readFileSync(h.paths.team, "utf8").includes("extra"), "team.json must not contain extra either").toBeTruthy();
@@ -966,11 +966,11 @@ it("hire params: trailing words after the equals form must not become ghost memb
 it("hire params: another option must not be taken as the department name", async () => {
 	const h = await hireHarness("hire-dept-opt-as-name");
 	await h.hire("w1:Alex --部门 --dept docs");
-	expect((h.heard.at(-1) ?? "").includes("不是另一个选项"), `an immediately following option must fail: ${h.heard.at(-1)}`).toBeTruthy();
+	expect((h.heard.at(-1) ?? "").includes("not another option"), `an immediately following option must fail: ${h.heard.at(-1)}`).toBeTruthy();
 	h.assertNoWrite("bare form followed by an option");
 	expect(h.members().length, `--dept must not be taken as a department name to hire: ${h.members().join(",")}`).toBe(1);
 	await h.hire("w2:Mia --部门=--dept");
-	expect((h.heard.at(-1) ?? "").includes("不是另一个选项"), `the equals form followed by an option must fail too: ${h.heard.at(-1)}`).toBeTruthy();
+	expect((h.heard.at(-1) ?? "").includes("not another option"), `the equals form followed by an option must fail too: ${h.heard.at(-1)}`).toBeTruthy();
 	h.assertNoWrite("equals form followed by an option");
 	expect(h.members().length, `the equals form must hire nobody: ${h.members().join(",")}`).toBe(1);
 	h.cleanup();
@@ -989,8 +989,8 @@ it("hire params: trailing words after a closed quote must not become ghost membe
 			h.assertNoWrite(`trailing words after a quote (${label})`, before);
 			expect(readFileSync(h.paths.team, "utf8"), "a rejected command must not rewrite the roster").toBe(roster);
 			const last = h.heard.at(-1) ?? "";
-			expect(last.includes("引号后面还有"), `trailing words after a closed quote must report "引号后面还有": ${label} -> ${last}`).toBeTruthy();
-			expect(last.includes("成员参数写在 --部门 之前"), `the hint must say to put the member argument first: ${last}`).toBeTruthy();
+			expect(last.includes("is followed by"), `trailing words after a closed quote must report "引号后面还有": ${label} -> ${last}`).toBeTruthy();
+			expect(last.includes("Put member args before --部门"), `the hint must say to put the member argument first: ${last}`).toBeTruthy();
 		}
 	} finally {
 		h.cleanup();

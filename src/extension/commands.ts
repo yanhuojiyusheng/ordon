@@ -506,7 +506,7 @@ export async function handleDeptCommand(rest: string[], deps: StewardCommandDeps
 				`Every member of this department steps away together (their current work pauses and their workspaces are archived); the whole department can be recalled within 30 minutes.${childrenNote} Continue?`,
 				`整部门成员会一起暂离（手上的活停下、现场归档），30 分钟内可以整部门召回。${childrenNote}继续？`,
 			);
-		const ok = await ctx.ui.confirm(confirmTitle, confirmBody);
+		const ok = await withDialogGuard(() => ctx.ui.confirm(confirmTitle, confirmBody));
 		if (!ok) {
 			notify(ctx, tr(lang, "Cancelled", "已取消"), "info");
 			return;
@@ -1549,9 +1549,10 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 			if (quote) {
 				while (!(raw.length >= 2 && raw.endsWith(quote))) {
 					const piece = args[i + 1];
-					if (piece === undefined || isOptionToken(piece)) {
-					return { error: tr(lang, `unclosed quote in -m / --message: ${raw}`, `-m / --message 的引号未闭合：${raw}`) };
-				}
+					// Inside an open quote every token is message text, even one spelled like a flag (`--no-ff`, `-m`): only a missing token means the quote is unclosed.
+					if (piece === undefined) {
+						return { error: tr(lang, `unclosed quote in -m / --message: ${raw}`, `-m / --message 的引号未闭合：${raw}`) };
+					}
 					raw += ` ${args[++i]!}`;
 				}
 			}
@@ -1750,12 +1751,14 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			return;
 		}
 		const count = Math.max(records.length, artifacts.length);
-		const ok = await ctx.ui.confirm(
-			tr(lang, "Discard all isolated worktrees", "批量丢弃隔离目录"),
-			tr(
-				lang,
-				`This force-discards all ${count} isolated worktree/index item(s) and steward/* temp branches; unmerged changes will be lost. Continue?`,
-				`将强制丢弃全部 ${count} 项隔离目录/索引及 steward/* 临时分支，未合并的改动会丢失。确认继续？`,
+		const ok = await withDialogGuard(() =>
+			ctx.ui.confirm(
+				tr(lang, "Discard all isolated worktrees", "批量丢弃隔离目录"),
+				tr(
+					lang,
+					`This force-discards all ${count} isolated worktree/index item(s) and steward/* temp branches; unmerged changes will be lost. Continue?`,
+					`将强制丢弃全部 ${count} 项隔离目录/索引及 steward/* 临时分支，未合并的改动会丢失。确认继续？`,
+				),
 			),
 		);
 		if (!ok) {
@@ -1828,9 +1831,11 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 					}`,
 				)
 				: tr(lang, "discard (the changes are no longer wanted)", "丢弃（改动不要了）");
-		const ok = await ctx.ui.confirm(
-			tr(lang, "Handle isolated task", "处理隔离任务"),
-			tr(lang, `Task ${taskId}: ${verb}?`, `任务 ${taskId}：${verb}？`),
+		const ok = await withDialogGuard(() =>
+			ctx.ui.confirm(
+				tr(lang, "Handle isolated task", "处理隔离任务"),
+				tr(lang, `Task ${taskId}: ${verb}?`, `任务 ${taskId}：${verb}？`),
+			),
 		);
 		if (!ok) {
 			notify(ctx, tr(lang, "Cancelled", "已取消"), "info");

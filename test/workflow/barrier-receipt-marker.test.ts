@@ -1818,3 +1818,192 @@ it("per-item urgency: a routine receipt released by an urgent sibling is queued,
 		f.dispose();
 	}
 });
+
+// ---------------------------------------------------------------- BUG-03: pending-notification migrations keep receipt markers and guards
+it("BUG-03 site 1: manager follow-up drain keeps receiptVersion, receiptsDone and guard on the handover item", () => {
+	const f = harness("bug03-site1");
+	try {
+		const rt = f.make("sess-bug03-1");
+		try {
+			const followUps = (
+				rt as unknown as {
+					followUpBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>, options?: { allowSteer?: boolean }): unknown;
+					};
+				}
+			).followUpBatcher;
+			const guard = { category: "deliver" as const, taskId: "t-a", emittedAt: 123 };
+			const receiptsDone = [{ taskId: "t-a", version: 2 }];
+			followUps.enqueue(
+				"m1",
+				{
+					kind: "receipt",
+					from: "Alex",
+					taskId: "t-a",
+					text: "A is done",
+					receiptVersion: 2,
+					receiptsDone,
+					guard,
+					department: "docs",
+				},
+				{ allowSteer: false },
+			);
+			const roster = (
+				rt as unknown as {
+					roster: { drainManagerFollowUpsToHandover(managerName: string, deptName: string): void };
+				}
+			).roster;
+			roster.drainManagerFollowUpsToHandover("m1", "docs");
+			const items = loadHandover(f.paths)?.departments.docs?.items ?? [];
+			expect(items.length, "the drained follow-up must be persisted to the handover book").toBe(1);
+			expect(items[0]!.receiptVersion).toBe(2);
+			expect(items[0]!.receiptsDone).toEqual(receiptsDone);
+			expect(items[0]!.guard).toEqual(guard);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("BUG-03 site 2: releasing a demoted manager's wait barrier keeps receiptVersion and guard in handover", () => {
+	const f = harness("bug03-site2");
+	try {
+		const team = loadTeam(f.paths);
+		hireMembers(team, f.paths, [{ name: "m2", codename: "Cy", role: "manager", department: "docs" }]);
+		saveTeam(f.paths, team);
+		const rt = f.make("sess-bug03-2");
+		try {
+			const guard = { category: "deliver" as const, taskId: "t-wb", emittedAt: 456 };
+			barriers(rt).arm("m1", ["t-wb"]);
+			const entry = barriers(rt).get("m1");
+			expect(entry, "precondition: the previous manager holds an armed barrier").toBeDefined();
+			entry!.collected.push({ from: "Alex", taskId: "t-wb", text: "barrier done", receiptVersion: 3, guard });
+			const roster = (
+				rt as unknown as {
+					roster: {
+						transferDepartmentTasks(
+							disk: unknown,
+							deptName: string,
+							newManagerName: string,
+							previousManager: string | undefined,
+							transferredToNew: string[],
+							transferredToSuperior: Array<{ taskId: string; to: string }>,
+						): void;
+					};
+				}
+			).roster;
+			roster.transferDepartmentTasks(loadTeam(f.paths), "docs", "m2", "m1", [], []);
+			const items = loadHandover(f.paths)?.departments.docs?.items ?? [];
+			expect(items.length, "the released barrier receipt must land in the handover book").toBe(1);
+			expect(items[0]!.receiptVersion).toBe(3);
+			expect(items[0]!.guard).toEqual(guard);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+it("BUG-03 site 3: transferred follow-up drain keeps receiptVersion, receiptsDone and guard", () => {
+	const f = harness("bug03-site3");
+	try {
+		const rt = f.make("sess-bug03-3");
+		try {
+			const followUps = (
+				rt as unknown as {
+					followUpBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>, options?: { allowSteer?: boolean }): unknown;
+					};
+				}
+			).followUpBatcher;
+			const guard = { category: "deliver" as const, taskId: "t-tx", emittedAt: 789 };
+			const receiptsDone = [{ taskId: "t-tx", version: 1 }];
+			followUps.enqueue(
+				"m1",
+				{
+					kind: "receipt",
+					from: "Alex",
+					taskId: "t-tx",
+					text: "tx done",
+					receiptVersion: 1,
+					receiptsDone,
+					guard,
+					department: "docs",
+				},
+				{ allowSteer: false },
+			);
+			const roster = (
+				rt as unknown as {
+					roster: {
+						drainTransferredFollowUpsAndBarriers(
+							deptName: string,
+							transferred: ReadonlyArray<{ taskId: string; previousAssigner: string }>,
+							skipWakeOwner?: string,
+						): number;
+					};
+				}
+			).roster;
+			const drained = roster.drainTransferredFollowUpsAndBarriers("docs", [{ taskId: "t-tx", previousAssigner: "m1" }]);
+			expect(drained).toBe(1);
+			const items = loadHandover(f.paths)?.departments.docs?.items ?? [];
+			expect(items.length, "the transferred follow-up must be persisted to the handover book").toBe(1);
+			expect(items[0]!.receiptVersion).toBe(1);
+			expect(items[0]!.receiptsDone).toEqual(receiptsDone);
+			expect(items[0]!.guard).toEqual(guard);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- BUG-11: preserveFollowUps refills by source with guard intact
+it("BUG-11: preserveFollowUps refills failed items into their original batcher with the guard intact", () => {
+	const f = harness("bug11-preserve");
+	try {
+		const rt = f.make("sess-bug11");
+		try {
+			const guard = { category: "system" as const, taskId: "t-pf", emittedAt: 55 };
+			const steerBatches = (
+				rt as unknown as {
+					steerBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>): number;
+						items(owner: string): readonly Record<string, unknown>[];
+					};
+				}
+			).steerBatcher;
+			const followUpBatches = (
+				rt as unknown as {
+					followUpBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>, options?: { allowSteer?: boolean }): unknown;
+						items(owner: string): readonly Record<string, unknown>[];
+					};
+				}
+			).followUpBatcher;
+			steerBatches.enqueue("m1", { kind: "receipt", from: "Alex", taskId: "t-pf", text: "steer copy", guard });
+			followUpBatches.enqueue(
+				"m1",
+				{ kind: "receipt", from: "Alex", taskId: "t-pf", text: "follow-up copy", guard },
+				{ allowSteer: false },
+			);
+			// Make the handover book path a directory so every pushHandover throws and the refill path runs.
+			mkdirSync(handoverFile(f.paths), { recursive: true });
+			(rt as unknown as { roster: { preserveFollowUps(): void } }).roster.preserveFollowUps();
+			const steers = steerBatches.items("m1");
+			const followUps = followUpBatches.items("m1");
+			expect(steers.map((item) => item.text), "a steer returns to steerBatcher").toEqual(["steer copy"]);
+			expect(followUps.map((item) => item.text), "a regular follow-up returns to followUpBatcher").toEqual(["follow-up copy"]);
+			expect(steers[0]?.guard).toEqual(guard);
+			expect(followUps[0]?.guard).toEqual(guard);
+		} finally {
+			rmSync(handoverFile(f.paths), { recursive: true, force: true });
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});

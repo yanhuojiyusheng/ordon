@@ -38,6 +38,8 @@ import { isDepartmentWorktree, type WorktreeRecord } from "./worktree.js";
 export interface AcceptancePipelineHooks {
 	readonly acceptanceRunner: AcceptanceRunner;
 	readonly dispatchingAcceptanceReviews: Set<string>;
+	/** Tasks with an in-flight same-process finish_task: pipeline async continuations must yield to it instead of racing review/rework/cards. */
+	readonly finishingTasks?: ReadonlySet<string>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;
 	hasQueuedTasksForMember(name: string): boolean;
 	createReviewTask(
@@ -168,11 +170,16 @@ export function hasActiveAcceptanceForOwnerForHost(
 	return false;
 }
 
+function isTaskFinishing(hooks: Pick<AcceptancePipelineHooks, "finishingTasks">, taskId: string): boolean {
+	return hooks.finishingTasks?.has(taskId) === true;
+}
+
 export function startAcceptancePipelineForHost(
 	host: RuntimeHost,
 	hooks: AcceptancePipelineHooks,
 	options: StartAcceptancePipelineOptions,
 ): void {
+	if (isTaskFinishing(hooks, options.taskId)) return;
 	const delivery = resolveTaskDeliveryWorktree(host, options.taskId, options.target);
 	const { targetDir, baseBranch } = delivery;
 	const fingerprintRoot = options.worktreePath ?? delivery.record?.path;
@@ -313,6 +320,7 @@ async function runAcceptanceChecksAndAdvance(
 	checks: readonly string[],
 	priorResults: readonly AcceptanceCheckResult[] = [],
 ): Promise<void> {
+	if (isTaskFinishing(hooks, options.taskId)) return;
 	const liveFingerprint = computeWorktreeContentFingerprint(checkCwd);
 	const reusableEntries = readTaskVerification(host.paths, options.taskId).entries;
 	const run = await hooks.acceptanceRunner.runChecks({
@@ -350,7 +358,7 @@ async function runAcceptanceChecksAndAdvance(
 			});
 		},
 	});
-	if (run.aborted || host.closing || host.stopped) return;
+	if (run.aborted || host.closing || host.stopped || isTaskFinishing(hooks, options.taskId)) return;
 	const combinedResults = [...priorResults, ...run.results];
 	const failedCheck = combinedResults.find((c) => !c.ok);
 
@@ -498,7 +506,7 @@ async function advanceAcceptanceAfterChecks(
 	version: number,
 	targetDir?: string,
 ): Promise<void> {
-	if (host.closing || host.stopped || host.isPaused) return;
+	if (host.closing || host.stopped || host.isPaused || isTaskFinishing(hooks, taskId)) return;
 	host.reload();
 	host.reloadAssignedTasks();
 	const rec = host.assignedTasks.get(taskId);
@@ -569,7 +577,7 @@ async function advanceAcceptanceAfterChecks(
 				checks: rec.acceptance?.checks ?? [],
 				runner: hooks.acceptanceRunner,
 			});
-			if (candidate.aborted || host.closing || host.stopped || host.isPaused) return;
+			if (candidate.aborted || host.closing || host.stopped || host.isPaused || isTaskFinishing(hooks, taskId)) return;
 
 			if (candidate.status === "conflict" || candidate.status === "failed") {
 				const blockReason =
@@ -635,6 +643,7 @@ async function advanceAcceptanceAfterChecks(
 	}
 
 	if (rec.acceptanceState.reviewDecision !== "required") {
+		if (isTaskFinishing(hooks, taskId)) return;
 		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 			const live = tasks.get(taskId);
 			if (
@@ -655,7 +664,7 @@ async function advanceAcceptanceAfterChecks(
 			markDirty();
 			return { rec: { ...live }, state: live.acceptanceState };
 		});
-		if (mutated.applied && mutated.value) {
+		if (mutated.applied && mutated.value && !isTaskFinishing(hooks, taskId)) {
 			const owner = resolveAcceptanceRouteOwner(host, mutated.value.rec);
 			emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
 			hooks.onChange();
@@ -754,12 +763,13 @@ async function dispatchOrQueueAcceptanceReview(
 	version: number,
 	targetDir?: string,
 ): Promise<void> {
-	if (host.closing || host.stopped || host.isPaused) return;
+	if (host.closing || host.stopped || host.isPaused || isTaskFinishing(hooks, taskId)) return;
 	if (hooks.dispatchingAcceptanceReviews.has(taskId)) return;
 	hooks.dispatchingAcceptanceReviews.add(taskId);
 	try {
 		host.reload();
 		host.reloadAssignedTasks();
+		if (isTaskFinishing(hooks, taskId)) return;
 		const rec = host.assignedTasks.get(taskId);
 		if (
 			!rec ||
@@ -808,7 +818,7 @@ async function dispatchOrQueueAcceptanceReview(
 				markDirty();
 				return { rec: { ...live }, state: live.acceptanceState };
 			});
-			if (mutated.applied && mutated.value) {
+			if (mutated.applied && mutated.value && !isTaskFinishing(hooks, taskId)) {
 				emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
 				hooks.onChange();
 			}
@@ -833,6 +843,7 @@ async function dispatchOrQueueAcceptanceReview(
 		}
 
 		const chosen = idle[0]!;
+		if (isTaskFinishing(hooks, taskId)) return;
 		const contextParts: string[] = [];
 		if (rec.acceptanceState.checks.length > 0) {
 			contextParts.push(
@@ -851,6 +862,7 @@ async function dispatchOrQueueAcceptanceReview(
 		}
 		const checksNote = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
 		const created = await hooks.createReviewTask(chosen.name, owner, taskId, checksNote);
+		if (isTaskFinishing(hooks, taskId)) return;
 		host.mutateAssignedTasks((tasks, markDirty) => {
 			const live = tasks.get(taskId);
 			if (
@@ -949,7 +961,7 @@ function buildAutoReworkPromptForReviewRejection(options: {
 
 async function dispatchAutomatedAcceptanceRework(
 	host: RuntimeHost,
-	hooks: Pick<AcceptancePipelineHooks, "reworkTask" | "announceToBoss" | "deliverReceipt" | "onChange">,
+	hooks: Pick<AcceptancePipelineHooks, "reworkTask" | "announceToBoss" | "deliverReceipt" | "onChange" | "finishingTasks">,
 	options: {
 		owner: string;
 		taskId: string;
@@ -962,6 +974,7 @@ async function dispatchAutomatedAcceptanceRework(
 		targetDir: string;
 	},
 ): Promise<void> {
+	if (isTaskFinishing(hooks, options.taskId)) return;
 	let res: ReworkTaskResult;
 	if (host.closing || host.stopped) {
 		res = { ok: false, status: "blocked", message: host.closing ? "host is shutting down" : "host is stopped" };
@@ -973,6 +986,7 @@ async function dispatchAutomatedAcceptanceRework(
 		}
 	}
 
+	if (isTaskFinishing(hooks, options.taskId)) return;
 	if (res.ok) {
 		host.emitViz({
 			kind: "message",
@@ -1016,7 +1030,7 @@ async function dispatchAutomatedAcceptanceRework(
 		markDirty();
 		return { rec: { ...live }, state: live.acceptanceState };
 	});
-	if (mutated.applied && mutated.value) {
+	if (mutated.applied && mutated.value && !isTaskFinishing(hooks, options.taskId)) {
 		const owner = resolveAcceptanceRouteOwner(host, mutated.value.rec);
 		emitAcceptanceCardToOwner(host, hooks, owner, mutated.value.rec, mutated.value.state, options.targetDir);
 		hooks.onChange();
@@ -1027,7 +1041,7 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 	host: RuntimeHost,
 	hooks: Pick<
 		AcceptancePipelineHooks,
-		"resolveWorktreeDepartment" | "reworkTask" | "announceToBoss" | "deliverReceipt" | "onChange"
+		"resolveWorktreeDepartment" | "reworkTask" | "announceToBoss" | "deliverReceipt" | "onChange" | "finishingTasks"
 	>,
 	options: {
 		subjectTaskId: string;
@@ -1041,6 +1055,7 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 		skipAutoRework?: boolean;
 	},
 ): { cardText?: string; state?: TaskAcceptanceState; autoReworked?: boolean } | undefined {
+	if (isTaskFinishing(hooks, options.subjectTaskId)) return undefined;
 	const approved = options.verdictStatus === "accepted" || options.verdictStatus === "reviewed";
 	const nonVerdictBlock = options.verdictStatus === "failed" || options.verdictStatus === "no_verdict";
 	const canAttemptAutoRework =
@@ -1247,6 +1262,7 @@ export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: Ac
 	for (const rec of [...host.assignedTasks.values()]) {
 		const st = rec.acceptanceState;
 		if (!st || rec.state !== "pending_review") continue;
+		if (isTaskFinishing(hooks, rec.taskId)) continue;
 		const version = rec.deliverableVersion ?? 1;
 		if (st.forVersion !== version || st.stage !== "verifying") continue;
 		if (hooks.acceptanceRunner.isRunning(rec.taskId)) continue;
@@ -1333,12 +1349,13 @@ export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: Ac
 
 function emitAcceptanceCardToOwner(
 	host: RuntimeHost,
-	hooks: Pick<AcceptancePipelineHooks, "announceToBoss" | "deliverReceipt">,
+	hooks: Pick<AcceptancePipelineHooks, "announceToBoss" | "deliverReceipt" | "finishingTasks">,
 	owner: string,
 	rec: AssignedTaskRecord,
 	state: TaskAcceptanceState,
 	targetDir: string,
 ): void {
+	if (isTaskFinishing(hooks, rec.taskId)) return;
 	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
 	const hasWorktree = delivery.isolated;
 	const driftReport = computeIntegrationDrift({

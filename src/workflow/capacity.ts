@@ -2556,7 +2556,15 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		idleMembers: actionableIdleMembers,
 		readyItems: nextReadyMap,
 		waitingDepsSig,
-		decisionsSig: decisionsView.signature,
+		// Commit the decisions baseline only when [DECISIONS] actually rendered — or when the queue is empty, so a
+		// recurrence of the same signature (render → queue cleared → same signature returns) is not suppressed forever.
+		// A non-empty queue below the mergedCount >= 2 display threshold keeps the previous baseline for the same reason a
+		// single-item wake must not consume it.
+		...(shouldShowDecisions || actionableDecisionCount === 0
+			? { decisionsSig: decisionsView.signature }
+			: prevBaseline?.decisionsSig !== undefined
+				? { decisionsSig: prevBaseline.decisionsSig }
+				: {}),
 	};
 	const commit = () => {
 		alertCommit();
@@ -2658,8 +2666,12 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 	for (const task of normalizedTasks) {
 		if (task.target === owner || task.target === "boss" || task.waitingDependency === true) continue;
 		const targetMember = team.members[task.target];
-		if (targetMember?.role === "manager") continue;
-		if (isUnavailable?.(task.target)) continue;
+		// Trigger A renders a manager-targeted pending_review accept edge while Trigger B/C skip manager targets;
+		// only skip manager targets for the active/queued straggler paths so scheduling stays aligned with rendering.
+		if (targetMember?.role === "manager" && task.state !== "pending_review") continue;
+		// Trigger A renders a pending_review accept edge regardless of the deliverer's availability (acceptance is the
+		// owner's action and the deliverable already exists), so only the straggler paths skip paused/stopping targets.
+		if (task.state !== "pending_review" && isUnavailable?.(task.target)) continue;
 		if (isAutoClosingReviewDelivered(task)) continue;
 		const owned = isTaskOwnedByDispatcher(task, owner, mgrDept, team);
 		const dept = taskScopeDeptOf(team, task);
