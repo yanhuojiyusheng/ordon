@@ -37,7 +37,7 @@ import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.
 import { readTaskMetrics } from "../metrics.js";
 import { clipText, redactCommandSecrets, renderReport, summarizeReceipt } from "../report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "../runtime-delivery.js";
-import type { DeliverEvent, ReportEvent, RuntimeHost } from "../runtime-types.js";
+import type { AssignedTaskRecord, DeliverEvent, ReportEvent, RuntimeHost } from "../runtime-types.js";
 import { appendTaskHistory } from "../task-history.js";
 import { updateTasks } from "../task-journal.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, type TaskPlanSnapshot } from "../task-plan.js";
@@ -58,6 +58,47 @@ export function compactOneLineSummary(raw: string | undefined, maxChars: number)
 		.trim();
 	if (!cleaned) return undefined;
 	return clipText(cleaned, maxChars, "…");
+}
+
+/**
+ * Apply a review task's verdict to its subject row. Shared by live review submission and crash recovery so both write
+ * the same version-guarded verdict shape (a verdict for an older subject deliverable never overwrites a newer one).
+ */
+export function applyReviewVerdictToSubject(input: {
+	tasks: Map<string, AssignedTaskRecord>;
+	reviewRec: AssignedTaskRecord;
+	verdictSource: string;
+	reviewerLabel: string;
+	reviewerGeneration: number;
+	reportPath?: string;
+	at?: number;
+}): ReviewVerdictStatus {
+	const status = parseReviewVerdict(input.verdictSource);
+	const subjectRec = input.reviewRec.reviewOf ? input.tasks.get(input.reviewRec.reviewOf) : undefined;
+	if (!subjectRec) return status;
+	const reviewedVer = input.reviewRec.reviewOfVersion ?? 0;
+	const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
+	if (reviewedVer !== 0 && currentSubjectVer > reviewedVer) return status;
+	const verdictSummary = compactOneLineSummary(input.verdictSource, 90);
+	const at = input.at ?? Date.now();
+	subjectRec.reviewVerdict = {
+		status,
+		reviewer: input.reviewRec.target,
+		reviewerLabel: input.reviewerLabel,
+		reviewerGeneration: input.reviewerGeneration,
+		reviewTaskId: input.reviewRec.taskId,
+		...(currentSubjectVer >= 1
+			? { forVersion: currentSubjectVer }
+			: reviewedVer >= 1
+				? { forVersion: reviewedVer }
+				: {}),
+		...(verdictSummary ? { summary: verdictSummary } : {}),
+		...(input.reportPath ? { reportPath: input.reportPath } : {}),
+		at,
+	};
+	subjectRec.reviewFinishedAt = at;
+	bumpTaskStateRevision(subjectRec);
+	return status;
 }
 
 /** In-lock result of the delivery registration: only `registered` means "in-lock, the sender really owned it and it is on disk". */
@@ -625,38 +666,19 @@ export function deliverReportForHost(
 				}
 				let linkedReviewVerdict: ReviewVerdictStatus | undefined;
 				if (rec.reviewOf) {
-					const verdictSource = deliverable?.fields.summary ?? event.text;
-					linkedReviewVerdict = parseReviewVerdict(verdictSource);
-					const verdictSummary = compactOneLineSummary(verdictSource, 90);
-					const subjectRec = tasks.get(rec.reviewOf);
-					if (subjectRec) {
-						const reviewedVer = rec.reviewOfVersion ?? 0;
-						const currentSubjectVer = subjectRec.deliverableVersion ?? 0;
-						if (reviewedVer === 0 || currentSubjectVer <= reviewedVer) {
-							const verdictReportPath = committed?.path
-								? relative(host.paths.projectRoot, committed.path)
-								: rec.reportPath
-									? relative(host.paths.projectRoot, rec.reportPath)
-									: undefined;
-							subjectRec.reviewVerdict = {
-								status: linkedReviewVerdict,
-								reviewer: sender.name,
-								reviewerLabel: from,
-								reviewerGeneration: senderGen,
-								reviewTaskId: doneTaskId,
-								...(currentSubjectVer >= 1
-									? { forVersion: currentSubjectVer }
-									: reviewedVer >= 1
-										? { forVersion: reviewedVer }
-										: {}),
-								...(verdictSummary ? { summary: verdictSummary } : {}),
-								...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
-								at: Date.now(),
-							};
-							subjectRec.reviewFinishedAt = subjectRec.reviewVerdict.at;
-							bumpTaskStateRevision(subjectRec);
-						}
-					}
+					const verdictReportPath = committed?.path
+						? relative(host.paths.projectRoot, committed.path)
+						: rec.reportPath
+							? relative(host.paths.projectRoot, rec.reportPath)
+							: undefined;
+					linkedReviewVerdict = applyReviewVerdictToSubject({
+						tasks,
+						reviewRec: rec,
+						verdictSource: deliverable?.fields.summary ?? event.text,
+						reviewerLabel: from,
+						reviewerGeneration: senderGen,
+						...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
+					});
 				}
 				const standaloneAutoClose = (isExplorerDone || Boolean(rec.reviewOf)) && !host.pending.has(doneTaskId);
 				if (standaloneAutoClose) {
