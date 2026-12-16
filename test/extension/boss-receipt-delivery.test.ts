@@ -27,7 +27,14 @@ it("M5: receipts append without triggering the model; answer slicing only honors
 	const sayCase = rackSource.slice(rackSource.indexOf('case "say":'), rackSource.indexOf('case "wait-settled":'));
 	expect(sayCase.length, "cannot find the say command implementation").toBeGreaterThan(0);
 	expect(!sayCase.includes("sendUserMessage"), "say still uses sendUserMessage (starts a new turn, M5 regresses)").toBeTruthy();
-	expect(sayCase.includes("appendCustomMessageEntry"), "say should use appendCustomMessageEntry to append without entering the loop").toBeTruthy();
+	expect(
+		sayCase.includes("sendCustomMessage") && /triggerTurn:\s*false/.test(sayCase),
+		"say should use Pi's sendCustomMessage with triggerTurn:false so a streaming turn defers it to turn_end",
+	).toBeTruthy();
+	expect(
+		!sayCase.includes("appendCustomMessageEntry"),
+		"say must not bypass Pi's streaming deferral with a direct sessionManager append (splits tool_call from tool_result)",
+	).toBeTruthy();
 	// The reply slice must only recognise real user messages.
 	expect(/isUserTurn|role === "user"/.test(rackSource), "drainAnswers does not slice by user turns").toBeTruthy();
 	expect(!sayCase.includes("source: \"extension\""), "should not guess from a source field (rack has no such concept)").toBeTruthy();

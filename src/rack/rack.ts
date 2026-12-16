@@ -2685,13 +2685,22 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 					reply(id, true, { messages: entry.session.messages.length, appended: true, deferred: true });
 					return;
 				}
-				entry.session.sessionManager.appendCustomMessageEntry(
-					"steward-receipt",
-					[{ type: "text", text }],
-					true,
-					{ from: "steward" },
+				// Route through Pi's sendCustomMessage instead of appending to sessionManager directly: while the member
+				// is streaming (including an assistant tool call awaiting its result), Pi parks a triggerTurn:false custom
+				// message in `_pendingCustomMessages` and flushes it at the turn_end boundary. Appending directly there
+				// would split assistant(tool_calls) from its tool_result on the next request; after the turn_end flush the
+				// receipt follows the real tool result and is visible to the model on the next request without waking a turn.
+				const deferred = entry.session.isStreaming;
+				await entry.session.sendCustomMessage(
+					{
+						customType: "steward-receipt",
+						content: [{ type: "text", text }],
+						display: true,
+						details: { from: "steward" },
+					},
+					{ triggerTurn: false },
 				);
-				reply(id, true, { messages: entry.session.messages.length, appended: true });
+				reply(id, true, { messages: entry.session.messages.length, appended: true, ...(deferred ? { deferred: true } : {}) });
 				return;
 			}
 			case "wait-settled": {

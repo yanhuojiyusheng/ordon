@@ -63,13 +63,14 @@ it("rack-subprocess: say appends a receipt into a real child's session without s
 		expect(before.messages, "a fresh session starts empty").toBe(0);
 
 		const appended = await rack.send({ type: "say", name: "w1", text: "[steward-receipt] subprocess say body" }, 15_000);
-		// The child only reports `appended` after it appended a custom message: a receipt never enters the user-message ranges, so `messages`
-		// (user/assistant only) stays 0 and the JSONL starts only once a real conversation exists.
+		// The child only reports `appended` after it appended a custom message: a receipt never enters the user-message ranges, so no
+		// user/assistant turn is added and the JSONL still starts only once a real conversation exists (the live agent state now
+		// carries the single custom message through Pi's sendCustomMessage, so `messages` counts it while `busy` stays false).
 		expect(appended.appended, `say must append into the live session: ${JSON.stringify(appended)}`).toBe(true);
 		expect(existsSync(sessionFile), "a receipt-only session must not materialize a transcript file").toBe(false);
 		const after = await rack.send({ type: "status", name: "w1" }, 15_000);
 		expect(after.busy, "`say` must not start a turn").toBe(false);
-		expect(after.messages, "`say` must not add a user/assistant message").toBe(0);
+		expect(after.messages, "`say` must add only the one custom receipt message, never a user/assistant turn").toBe(1);
 
 		// Aborting an idle member must ack without tearing the session down: the next receipt still lands in the same live session.
 		await pool.abort("w1");
