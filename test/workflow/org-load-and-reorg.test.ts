@@ -265,6 +265,206 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 			await rt.stopAndWait();
 		}
 	});
+
+	it("dept(create, hireManager) preflights implicit temporary departments and explorer uniqueness without orphan writes", async () => {
+		const dir = initGitRepo("steward-dept-hiremgr-preflight-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+			{ name: "qing", codename: "Qing", role: "explorer", department: "" },
+			{ name: "lead", codename: "Lead", role: "manager", department: "Other" },
+			{ name: "nova", codename: "Nova", role: "explorer", department: "Other" },
+		]);
+		saveTeam(paths, team);
+
+		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = rtOf(rawRt);
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+
+		try {
+			// A temporary manager makes a fresh department implicitly temporary: a standing moved-in member must be refused before hiring.
+			const tempMgr = await rawRt.createDepartmentWithHiredManager(
+				"TempQA",
+				{ name: "jia", codename: "Jia", temporary: true },
+				{ members: ["chen"] },
+			);
+			expect(tempMgr.ok).toBe(false);
+			let after = loadTeam(paths);
+			expect(after.members.jia).toBeUndefined();
+			expect(after.departments.some((d) => d.name === "TempQA")).toBe(false);
+			expect(after.members.chen?.department).toBe("");
+
+			// Two explorers moved into one new department fail upfront before the manager hire commits.
+			const dupExplorer = await rawRt.createDepartmentWithHiredManager(
+				"Quality",
+				{ name: "jia", codename: "Jia" },
+				{ members: ["qing", "nova"] },
+			);
+			expect(dupExplorer.ok).toBe(false);
+			expect(dupExplorer.message).toMatch(/explorer/i);
+			after = loadTeam(paths);
+			expect(after.members.jia).toBeUndefined();
+			expect(after.departments.some((d) => d.name === "Quality")).toBe(false);
+			expect(after.members.qing?.department).toBe("");
+			expect(after.members.nova?.department).toBe("Other");
+		} finally {
+			await rt.stopAndWait();
+		}
+	});
+
+	it("hire(departments[].existingMembers) preflights unknown targets, implicit temporary departments, and explorer conflicts atomically", async () => {
+		const dir = initGitRepo("steward-hire-existing-preflight-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
+			{ name: "qing", codename: "Qing", role: "explorer", department: "" },
+			{ name: "lead", codename: "Lead", role: "manager", department: "Other" },
+			{ name: "nova", codename: "Nova", role: "explorer", department: "Other" },
+			{ name: "qlead", codename: "Qlead", role: "manager", department: "Quality" },
+			{ name: "old", codename: "Old", role: "explorer", department: "Quality" },
+		]);
+		saveTeam(paths, team);
+
+		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = rtOf(rawRt);
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+		const hireTool = createBossHireTool(() => rawRt);
+
+		try {
+			// Unknown target department is rejected before hiring anyone.
+			const unknown = await rawRt.hireWithExistingMoves(
+				[{ name: "newbie", codename: "Newbie", role: "worker", department: "" }],
+				[{ department: "Ghost", members: ["chen"] }],
+			);
+			expect(unknown.ok).toBe(false);
+			expect(unknown.message).toMatch(/No department "Ghost"/);
+			let after = loadTeam(paths);
+			expect(after.members.newbie).toBeUndefined();
+			expect(after.members.chen?.department).toBe("");
+
+			// Implicit temporary department from a temporary manager refuses a standing existing member before hiring.
+			const tempMgr = await hireTool.execute(
+				"h-temp",
+				{
+					departments: [
+						{
+							name: "TempQA",
+							manager: { name: "jia", codename: "Jia", temporary: true },
+							existingMembers: ["chen"],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				TOOL_CTX,
+			);
+			expect(tempMgr.isError).toBe(true);
+			after = loadTeam(paths);
+			expect(after.members.jia).toBeUndefined();
+			expect(after.departments.some((d) => d.name === "TempQA")).toBe(false);
+			expect(after.members.chen?.department).toBe("");
+
+			// Existing target explorer + moved-in explorer fails before the new hire commits.
+			const existingClash = await rawRt.hireWithExistingMoves(
+				[{ name: "newbie", codename: "Newbie", role: "worker", department: "Quality" }],
+				[{ department: "Quality", members: ["qing"] }],
+			);
+			expect(existingClash.ok).toBe(false);
+			expect(existingClash.message).toMatch(/explorer/i);
+			after = loadTeam(paths);
+			expect(after.members.newbie).toBeUndefined();
+			expect(after.members.qing?.department).toBe("");
+
+			// Same-batch new explorer + moved-in explorer fails before hiring manager/member.
+			const batchClash = await hireTool.execute(
+				"h-batch",
+				{
+					departments: [
+						{
+							name: "NewQA",
+							manager: { name: "jia", codename: "Jia" },
+							members: [{ name: "ex", codename: "Ex", role: "explorer" }],
+							existingMembers: ["qing"],
+						},
+					],
+				},
+				undefined,
+				undefined,
+				TOOL_CTX,
+			);
+			expect(batchClash.isError).toBe(true);
+			after = loadTeam(paths);
+			expect(after.members.jia).toBeUndefined();
+			expect(after.members.ex).toBeUndefined();
+			expect(after.departments.some((d) => d.name === "NewQA")).toBe(false);
+
+			// Two moved-in explorers into the same target department fail before hiring.
+			const movesClash = await rawRt.hireWithExistingMoves(
+				[{ name: "jia", codename: "Jia", role: "manager", department: "NewQA2" }],
+				[{ department: "NewQA2", members: ["qing", "nova"] }],
+			);
+			expect(movesClash.ok).toBe(false);
+			expect(movesClash.message).toMatch(/explorer/i);
+			after = loadTeam(paths);
+			expect(after.members.jia).toBeUndefined();
+			expect(after.departments.some((d) => d.name === "NewQA2")).toBe(false);
+			expect(after.members.qing?.department).toBe("");
+			expect(after.members.nova?.department).toBe("Other");
+		} finally {
+			await rt.stopAndWait();
+		}
+	});
+
+	it("post-hire move failures return an explicit error instead of warning-success", async () => {
+		const dir = initGitRepo("steward-reorg-move-failure-");
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [{ name: "chen", codename: "Chen", role: "reviewer", department: "" }]);
+		saveTeam(paths, team);
+
+		const rawRt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+		const rt = rtOf(rawRt);
+		rt.pool.insert = async () => "";
+		rt.pool.say = async () => {};
+
+		const roster = (rawRt as unknown as {
+			roster: {
+				moveMembers: (
+					department: string,
+					members: string[],
+					options?: { actor?: string },
+				) => Promise<{ ok: boolean; message: string; moved?: string[] }>;
+			};
+		}).roster;
+		const originalMove = roster.moveMembers.bind(roster);
+		try {
+			roster.moveMembers = async () => ({ ok: false, message: "simulated move failure" });
+
+			const bulk = await rawRt.hireWithExistingMoves(
+				[{ name: "jia", codename: "Jia", role: "manager", department: "Quality" }],
+				[{ department: "Quality", members: ["chen"] }],
+			);
+			expect(bulk.ok).toBe(false);
+			expect(bulk.status).toBe("error");
+			expect(bulk.message).toMatch(/Failed to move existing members/);
+
+			const created = await rawRt.createDepartmentWithHiredManager(
+				"Quality2",
+				{ name: "jia2", codename: "Jia2" },
+				{ members: ["chen"] },
+			);
+			expect(created.ok).toBe(false);
+			expect(created.status).toBe("error");
+			expect(created.message).toMatch(/Failed to move existing members/);
+		} finally {
+			roster.moveMembers = originalMove;
+			await rt.stopAndWait();
+		}
+	});
 });
 
 describe("coordination-load [Org Hint] and deterministic grouping suggestions", () => {

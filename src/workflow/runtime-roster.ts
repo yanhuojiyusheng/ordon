@@ -13,6 +13,7 @@ import {
 	appointManager,
 	childDepartments,
 	createDepartment as createDepartmentEntry,
+	departmentAncestors,
 	departmentBy,
 	departmentDepth,
 	departmentLabel,
@@ -465,7 +466,7 @@ export class RosterController {
 			creatingDept?: boolean;
 		}>,
 		actor = "boss",
-		plannedNewDepartments?: ReadonlyMap<string, { parent?: string; temporary?: boolean }>,
+		plannedNewDepartments?: ReadonlyMap<string, { parent?: string; temporary?: boolean; explorers?: readonly string[] }>,
 	): { ok: true } | { ok: false; message: string } {
 		const disk = this.host.reload();
 		const maxDepth = this.host.config.maxDepartmentDepth;
@@ -489,7 +490,10 @@ export class RosterController {
 			if (spec.creatingDept && existingDept) {
 				return { ok: false, message: `Department "${deptName}" already exists` };
 			}
-			let effectiveParent = (spec.parent ?? existingDept?.parent ?? plannedNewDepartments?.get(deptName)?.parent ?? "").trim() || undefined;
+			if (!spec.creatingDept && !existingDept && !plannedNewDepartments?.has(deptName)) {
+				return { ok: false, message: `No department "${deptName}"` };
+			}
+			let effectiveParent = (spec.parent ?? existingDept?.parent ?? (!existingDept ? plannedNewDepartments?.get(deptName)?.parent : undefined) ?? "").trim() || undefined;
 			if (actor !== "boss") {
 				if (effectiveParent && effectiveParent !== actorDept) {
 					return {
@@ -512,7 +516,12 @@ export class RosterController {
 				if (!liveParent && !plannedParent) {
 					return { ok: false, message: `Parent department "${effectiveParent}" does not exist` };
 				}
-				parentTemporary = Boolean(liveParent?.temporary || plannedParent?.temporary);
+				parentTemporary =
+					Boolean(
+						liveParent &&
+							(liveParent.temporary === true ||
+								departmentAncestors(disk, liveParent.name).some((ancestor) => ancestor.temporary === true)),
+					) || plannedParent?.temporary === true;
 				const parentDepth = liveParent ? departmentDepth(disk, liveParent.name) : 1;
 				if (!existingDept && parentDepth + 1 > maxDepth) {
 					return {
@@ -529,10 +538,11 @@ export class RosterController {
 					message: `Sub-department "${deptName}" under temporary parent "${effectiveParent}" must also be temporary`,
 				};
 			}
+			const plannedTemporary = !existingDept && plannedNewDepartments?.get(deptName)?.temporary === true;
 			const effectiveTemporary =
 				spec.temporary === true ||
 				existingDept?.temporary === true ||
-				plannedNewDepartments?.get(deptName)?.temporary === true ||
+				plannedTemporary ||
 				parentTemporary;
 
 			const seenInDept = new Set<string>();
@@ -571,6 +581,52 @@ export class RosterController {
 						};
 					}
 				}
+			}
+		}
+
+		// Explorer uniqueness must hold in the final batch outcome: existing roster occupants,
+		// same-batch new explorer hires, and moved-in explorers (including several moves into one target).
+		const explorerOwners = new Map<string, Set<string>>();
+		const addExplorer = (dept: string, name: string): void => {
+			const owners = explorerOwners.get(dept);
+			if (owners) owners.add(name);
+			else explorerOwners.set(dept, new Set([name]));
+		};
+		for (const member of Object.values(disk.members)) {
+			if (member.role === "explorer") addExplorer(departmentOf(member), member.name);
+		}
+		for (const [dept, plan] of plannedNewDepartments ?? []) {
+			for (const name of plan.explorers ?? []) {
+				const existingExplorer = [...(explorerOwners.get(dept) ?? [])].find((owner) => owner !== name);
+				if (existingExplorer) {
+					return {
+						ok: false,
+						message: `department "${dept}" already has explorer "${existingExplorer}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+					};
+				}
+				addExplorer(dept, name);
+			}
+		}
+		for (const spec of specs) {
+			const deptName = spec.department.trim();
+			const seenInSpec = new Set<string>();
+			for (const raw of spec.members) {
+				const token = raw.trim();
+				if (!token) continue;
+				const member = locate(disk, token);
+				if (!member || seenInSpec.has(member.name)) continue;
+				seenInSpec.add(member.name);
+				const currentDept = departmentOf(member);
+				if (currentDept === deptName || member.role !== "explorer") continue;
+				const existingExplorer = [...(explorerOwners.get(deptName) ?? [])].find((owner) => owner !== member.name);
+				if (existingExplorer) {
+					return {
+						ok: false,
+						message: `department "${deptName}" already has explorer "${existingExplorer}"; keep at most 1 explorer per department or tier and queue tasks serially (use reviewer for parallel audits)`,
+					};
+				}
+				explorerOwners.get(currentDept)?.delete(member.name);
+				addExplorer(deptName, member.name);
 			}
 		}
 		return { ok: true };
@@ -619,12 +675,45 @@ export class RosterController {
 			applicant = { name: actor, generation: options.actorGeneration ?? actorMember.generation ?? 1, department: actorDept };
 		}
 
+		const parentObj = effectiveParent ? departmentBy(disk, effectiveParent) : undefined;
+		const parentTemporary = Boolean(
+			parentObj &&
+				(parentObj.temporary === true ||
+					departmentAncestors(disk, parentObj.name).some((ancestor) => ancestor.temporary === true)),
+		);
+		if (parentTemporary && options.temporary === false) {
+			return {
+				ok: false,
+				message: `Sub-department "${deptName}" under temporary parent "${effectiveParent}" must also be temporary`,
+			};
+		}
+		if (options.temporary === false && hireManager.temporary === true) {
+			return {
+				ok: false,
+				message: `Standing department "${deptName}" cannot hire temporary manager "${hireManager.name}"`,
+			};
+		}
+		const effectiveTemporary =
+			options.temporary === true ||
+			parentTemporary ||
+			(options.temporary !== false && hireManager.temporary === true);
+		if (effectiveTemporary && hireManager.temporary === false) {
+			return {
+				ok: false,
+				message: `Temporary department "${deptName}" cannot hire non-temporary manager "${hireManager.name}"`,
+			};
+		}
+
 		const preflight = this.validateExistingDepartmentMoves(
 			[
 				{
 					department: deptName,
 					...(effectiveParent ? { parent: effectiveParent } : {}),
-					...(options.temporary !== undefined ? { temporary: options.temporary } : {}),
+					...(effectiveTemporary
+						? { temporary: true }
+						: options.temporary !== undefined
+							? { temporary: options.temporary }
+							: {}),
 					members,
 					creatingDept: true,
 				},
@@ -632,15 +721,6 @@ export class RosterController {
 			actor,
 		);
 		if (!preflight.ok) return { ok: false, message: preflight.message };
-
-		const parentObj = effectiveParent ? departmentBy(disk, effectiveParent) : undefined;
-		const effectiveTemporary = options.temporary === true || parentObj?.temporary === true;
-		if (effectiveTemporary && hireManager.temporary === false) {
-			return {
-				ok: false,
-				message: `Temporary department "${deptName}" cannot hire non-temporary manager "${hireManager.name}"`,
-			};
-		}
 
 		const hireRes = await this.host.hire(
 			[
@@ -698,11 +778,11 @@ export class RosterController {
 		if (!moveRes.ok) {
 			return {
 				ok: false,
-				status: hireRes.status,
+				status: "error",
 				department: deptName,
 				manager: mgrName,
 				moved: moveRes.moved ?? [],
-				message: `${hireRes.message}\nWARNING: Failed to move existing members into "${deptName}": ${moveRes.message}`,
+				message: `${hireRes.message}\nERROR: Failed to move existing members into "${deptName}": ${moveRes.message}`,
 			};
 		}
 		return {
@@ -736,15 +816,29 @@ export class RosterController {
 
 		const actor = applicant?.name ?? "boss";
 		if (cleanedMoves.length > 0) {
-			const planned = new Map<string, { parent?: string; temporary?: boolean }>();
+			const planned = new Map<string, { parent?: string; temporary?: boolean; explorers?: string[] }>();
+			const explicitTemporary = new Map<string, boolean | undefined>();
+			const temporaryManagers = new Set<string>();
 			for (const inp of inputs) {
 				const d = inp.department?.trim();
 				if (!d) continue;
 				const prev = planned.get(d);
+				if (inp.departmentTemporary !== undefined && !explicitTemporary.has(d)) {
+					explicitTemporary.set(d, inp.departmentTemporary);
+				}
+				if (inp.role === "manager" && inp.temporary === true) temporaryManagers.add(d);
+				const explorers = prev?.explorers ? [...prev.explorers] : [];
+				if (inp.role === "explorer") explorers.push(inp.name);
 				planned.set(d, {
 					parent: prev?.parent ?? inp.parentDepartment?.trim() ?? (applicant?.department || undefined),
-					temporary: prev?.temporary || inp.departmentTemporary === true,
+					explorers,
 				});
+			}
+			for (const [d, entry] of planned) {
+				const explicit = explicitTemporary.get(d);
+				// Same implicit rule as `checkDepartments()` / `hireMembers()`: an unspecified department with a temporary manager is temporary.
+				const implicitTemporary = temporaryManagers.has(d) && explicit !== false;
+				planned.set(d, { ...entry, temporary: explicit === true || implicitTemporary });
 			}
 			const preflight = this.validateExistingDepartmentMoves(cleanedMoves, actor, planned);
 			if (!preflight.ok) {
@@ -765,13 +859,22 @@ export class RosterController {
 		}
 
 		const moveMessages: string[] = [];
-		const moveWarnings: string[] = [];
+		const appliedMoves: string[] = [];
 		for (const mv of cleanedMoves) {
 			const moveRes = await this.moveMembers(mv.department, mv.members, { actor });
-			if (moveRes.ok) moveMessages.push(moveRes.message);
-			else moveWarnings.push(`WARNING (${mv.department}): ${moveRes.message}`);
+			if (!moveRes.ok) {
+				const appliedNote = appliedMoves.length > 0 ? ` Moves already applied: ${appliedMoves.join("; ")}.` : "";
+				return {
+					...hireRes,
+					ok: false,
+					status: "error",
+					message: `${hireRes.message}\nERROR: Failed to move existing members into "${mv.department}": ${moveRes.message}${appliedNote}`,
+				};
+			}
+			moveMessages.push(moveRes.message);
+			appliedMoves.push(`${mv.department}: ${mv.members.join(", ")}`);
 		}
-		const extra = [...moveMessages, ...moveWarnings].join("\n");
+		const extra = moveMessages.join("\n");
 		return {
 			...hireRes,
 			message: extra ? `${hireRes.message}\n${extra}` : hireRes.message,
