@@ -1028,11 +1028,39 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 	return lines.join("\n");
 }
 
+function sessionContextWindowOf(
+	sessionPath: string,
+	resolveContextWindow: (provider: string, modelId: string) => number | undefined,
+): number | undefined {
+	let raw: string;
+	try {
+		raw = readFileSync(sessionPath, "utf8");
+	} catch {
+		return undefined;
+	}
+	let latest: { provider: string; modelId: string } | undefined;
+	for (const line of raw.split(/\r?\n/)) {
+		if (!line.includes('"model_change"')) continue;
+		try {
+			const rec = JSON.parse(line) as { type?: unknown; provider?: unknown; modelId?: unknown };
+			if (rec.type === "model_change" && typeof rec.provider === "string" && typeof rec.modelId === "string") {
+				latest = { provider: rec.provider, modelId: rec.modelId };
+			}
+		} catch {
+			// Skip half-written or corrupt JSONL lines.
+		}
+	}
+	if (!latest) return undefined;
+	const window = resolveContextWindow(latest.provider, latest.modelId);
+	return typeof window === "number" && Number.isFinite(window) && window > 0 ? Math.floor(window) : undefined;
+}
+
 function formatDiskMemberProfiles(
 	stewardRoot: string,
 	memberName: string,
 	role: string,
 	filter?: { member?: string; module?: string },
+	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
 ): string {
 	const store = readMemberProfilesFromRoot(stewardRoot);
 	interface DiskTeamMember {
@@ -1117,7 +1145,9 @@ function formatDiskMemberProfiles(
 		const sessionRel = typeof m.sessionFile === "string" ? m.sessionFile.trim() : "";
 		if (sessionRel) {
 			try {
-				sessionContext = inspectMemberSessionContext(resolve(stewardRoot, sessionRel));
+				const sessionPath = resolve(stewardRoot, sessionRel);
+				const contextWindow = resolveContextWindow ? sessionContextWindowOf(sessionPath, resolveContextWindow) : undefined;
+				sessionContext = inspectMemberSessionContext(sessionPath, contextWindow !== undefined ? { contextWindow } : undefined);
 			} catch {
 				sessionContext = undefined;
 			}
@@ -1238,9 +1268,10 @@ export function readMemberTasksFromDisk(
 	generation?: number,
 	section?: "all" | "ready" | "decisions" | "profiles",
 	filter?: { member?: string; module?: string },
+	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
 ): string {
 	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
-		return formatDiskMemberProfiles(stewardRoot, memberName, role, filter);
+		return formatDiskMemberProfiles(stewardRoot, memberName, role, filter, resolveContextWindow);
 	}
 	const read = readDiskTaskLedger(stewardRoot);
 	if (!read.ok) {

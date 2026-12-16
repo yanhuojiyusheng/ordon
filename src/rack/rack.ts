@@ -1505,40 +1505,61 @@ async function resetMemberContextInSession(
 		estimatedTokens: knowledge.estimatedTokens,
 		compacted: false,
 	});
-	if (knowledge.needsCompaction && knowledge.compactionInputText) {
-		await compactRoleSwitchSeedInManager(
-			entry.session,
-			manager,
-			entry.modelRuntime,
-			{
-				meta: distillMeta,
-				estimatedTokens: knowledge.estimatedTokens,
-				compactionInputText: knowledge.compactionInputText,
-				overflowPaths: knowledge.compactionOverflowPaths,
-				preserveHistory: true,
-			},
-			entry.name,
-			entry.generation,
-		);
-	}
 	entry.session.agent.state.messages = manager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
-	memberLive.clear(entry.name);
-	send({
-		type: "event",
-		name: entry.name,
-		event: {
-			kind: "log",
-			generation: entry.generation,
-			level: "info",
-			text: `Context distilled onto clean root branch (seed: ~${knowledge.estimatedTokens} tok, ${knowledge.readCount} read(s))`,
-		},
-	});
-	return {
-		ok: true,
-		mode: "distilled",
-		chars: knowledge.seedText.length,
-		estimatedTokens: knowledge.estimatedTokens,
-	};
+	const needsCompaction = Boolean(knowledge.needsCompaction && knowledge.compactionInputText);
+	let releaseDistill: (() => void) | undefined;
+	if (needsCompaction) {
+		// Compaction calls a model asynchronously; park deliveries / notifications until the new root branch is final (same
+		// contract as explorer distillation), otherwise a mid-reset prompt would run against the already-reset leaf.
+		entry.distilling = true;
+		entry.busy = true;
+		entry.distillDone = new Promise<void>((resolve) => {
+			releaseDistill = resolve;
+		});
+	}
+	try {
+		if (needsCompaction && knowledge.compactionInputText) {
+			await compactRoleSwitchSeedInManager(
+				entry.session,
+				manager,
+				entry.modelRuntime,
+				{
+					meta: distillMeta,
+					estimatedTokens: knowledge.estimatedTokens,
+					compactionInputText: knowledge.compactionInputText,
+					overflowPaths: knowledge.compactionOverflowPaths,
+					preserveHistory: true,
+				},
+				entry.name,
+				entry.generation,
+			);
+		}
+		entry.session.agent.state.messages = manager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
+		memberLive.clear(entry.name);
+		send({
+			type: "event",
+			name: entry.name,
+			event: {
+				kind: "log",
+				generation: entry.generation,
+				level: "info",
+				text: `Context distilled onto clean root branch (seed: ~${knowledge.estimatedTokens} tok, ${knowledge.readCount} read(s))`,
+			},
+		});
+		return {
+			ok: true,
+			mode: "distilled",
+			chars: knowledge.seedText.length,
+			estimatedTokens: knowledge.estimatedTokens,
+		};
+	} finally {
+		if (needsCompaction) {
+			entry.distilling = false;
+			entry.distillDone = undefined;
+			releaseDistill?.();
+			releaseDistillParked(entry, true);
+		}
+	}
 }
 
 /**
@@ -1962,7 +1983,11 @@ async function openMemberSession(
 			}
 			return undefined;
 		},
-		(taskId, section, filter) => readMemberTasksFromDisk(stewardRoot, name, role, taskId, generation, section, filter),
+		(taskId, section, filter) =>
+			readMemberTasksFromDisk(stewardRoot, name, role, taskId, generation, section, filter, (provider, modelId) => {
+				const model = modelRuntime.getModel(provider, modelId) ?? modelRuntime.getModels().find((m) => m.provider === provider && m.id === modelId);
+				return model?.contextWindow;
+			}),
 		listOwnOpenTasks,
 		parentDepartment,
 		(request) => callHostRpc(name, generation, request),

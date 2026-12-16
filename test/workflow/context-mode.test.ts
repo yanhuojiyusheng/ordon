@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { sessionFile, stewardPaths } from "../../src/project/paths.js";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import {
 	CONTEXT_RESET_TYPE,
 	DEFAULT_ROLE_CONTEXT_MODE,
@@ -252,6 +253,52 @@ it("cold on-disk fresh & distilled resets switch to a parentless root branch whi
 	expect(activeAfterDistill[0]?.parentId).toBeNull();
 	expect(String(activeAfterDistill[0]?.content ?? "")).toContain("src/workflow/mod1.ts");
 	expect(readFileSync(distillPath, "utf8")).toContain('"totalTokens":64000');
+});
+
+it("rack profile telemetry resolves the session model context window from the latest model_change", () => {
+	const root = makeTempDir("steward-ctx-rack-telemetry-");
+	const sessionPath = join(root, "sessions", "hai.jsonl");
+	makeSampleSessionJsonl(sessionPath, { taskTurns: 1, compactions: 0, contextTokens: 48_000 });
+	const lines = readFileSync(sessionPath, "utf8").split("\n");
+	// Session model metadata is header-adjacent and not part of the active message branch.
+	lines.splice(
+		1,
+		0,
+		JSON.stringify({
+			type: "model_change",
+			id: "mc-1",
+			parentId: null,
+			timestamp: "2026-12-16T00:00:00.000Z",
+			provider: "stub",
+			modelId: "probe",
+		}),
+	);
+	writeFileSync(sessionPath, lines.join("\n"), "utf8");
+	writeFileSync(
+		join(root, "team.json"),
+		JSON.stringify({
+			departments: [],
+			members: { hai: { name: "hai", codename: "Hai", role: "worker", sessionFile: "sessions/hai.jsonl" } },
+		}),
+		"utf8",
+	);
+
+	const resolved: Array<[string, string]> = [];
+	const view = readMemberTasksFromDisk(
+		root,
+		"hai",
+		"worker",
+		undefined,
+		1,
+		"profiles",
+		{ member: "hai" },
+		(provider, modelId) => {
+			resolved.push([provider, modelId]);
+			return provider === "stub" && modelId === "probe" ? 200_000 : undefined;
+		},
+	);
+	expect(resolved).toEqual([["stub", "probe"]]);
+	expect(view).toContain("context used: 48.0k / 200.0k (24%)");
 });
 
 it("profile views display live session context telemetry and soft hints fire only when warranted", () => {
