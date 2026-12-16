@@ -105,7 +105,7 @@ function seedLinkedReviewFixture(
 	tag: string,
 	subjectPatch: Partial<UnifiedTaskRecord> = {},
 	reviewText = REVIEW_TEXT,
-	options: { includeReviewRow?: boolean } = {},
+	options: { includeReviewRow?: boolean; reviewPatch?: Partial<UnifiedTaskRecord> } = {},
 ) {
 	const fixture = freshProject(tag);
 	hireMembers(fixture.team, fixture.paths, [
@@ -161,6 +161,7 @@ function seedLinkedReviewFixture(
 				acceptedAt: startedAt,
 				started: { at: startedAt },
 			},
+			...(options.reviewPatch as object),
 		});
 	}
 	seedLedger(fixture.paths, rows);
@@ -326,6 +327,26 @@ it("recovery/reviewOf with verdict already written by report registration does n
 		const subject = expectDefined(ledger.get(subjectId), "subject row must remain");
 		expect(subject.reviewVerdict).toEqual(preexistingVerdict);
 		expect(subject.reviewFinishedAt).toBe(1234);
+	} finally {
+		rt.stop();
+	}
+});
+
+it("recovery/auto-closed review keeps assignerDepartment separate from target department in history", () => {
+	const { fixture, reviewId } = seedLinkedReviewFixture("recovery-assigner-dept", {}, REVIEW_TEXT, {
+		reviewPatch: { assigner: "m_other", assignerLabel: "Other Lead", assignerDepartment: "Other dept" },
+	});
+	const rt = makeRuntime(fixture.dir, "sess-review-recovery");
+	stubPool(rt);
+	try {
+		expect(rt.resumeTasks()).toBe(0);
+		expect(readTaskLedger(fixture.paths).get(reviewId), "review task must be auto-closed").toBeUndefined();
+		const row = expectDefined(
+			readTaskHistory(fixture.paths).find((entry) => entry.taskId === reviewId),
+			"auto-close history row must exist",
+		);
+		expect(row.department, "target member department stays on department").toBe("Fix section");
+		expect(row.assignerDepartment, "assigner department must be persisted separately").toBe("Other dept");
 	} finally {
 		rt.stop();
 	}
