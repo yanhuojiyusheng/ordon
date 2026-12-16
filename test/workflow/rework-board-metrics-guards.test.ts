@@ -365,6 +365,8 @@ it("boss-worktree-guard: blocks direct root repo edits while active worktrees ex
 	const dir = mkdtempSync(join(tmpdir(), "steward-boss-wt-guard-"));
 	try {
 		runGit(dir, ["init", "-b", "master"]);
+		runGit(dir, ["config", "user.name", "Test"]);
+		runGit(dir, ["config", "user.email", "test@example.com"]);
 		writeFileSync(join(dir, "app.ts"), "export const v = 1;\n", "utf8");
 		runGit(dir, ["add", "app.ts"]);
 		runGit(dir, ["commit", "-m", "init"]);

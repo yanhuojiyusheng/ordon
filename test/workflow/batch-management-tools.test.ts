@@ -33,6 +33,8 @@ function runGit(cwd: string, args: string[]): string {
 function freshGitRepo(prefix: string): string {
 	const dir = mkdtempSync(join(tmpdir(), `steward-${prefix}-`));
 	runGit(dir, ["init", "-b", "master"]);
+	runGit(dir, ["config", "user.name", "Test"]);
+	runGit(dir, ["config", "user.email", "test@example.com"]);
 	writeFileSync(join(dir, ".gitignore"), ".pi/\n.steward-tmp-owner.json\n", "utf8");
 	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
 	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");

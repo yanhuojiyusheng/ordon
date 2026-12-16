@@ -80,6 +80,8 @@ function initGitRepo(cwd: string): void {
 			},
 		});
 	git("init", "-b", "main");
+	git("config", "user.name", "Test");
+	git("config", "user.email", "test@example.com");
 	mkdirSync(join(cwd, "src", "workflow"), { recursive: true });
 	writeFileSync(join(cwd, "src", "workflow", "sample.ts"), "export const v = 1;\n", "utf8");
 	git("add", ".");
