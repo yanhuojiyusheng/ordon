@@ -7,6 +7,7 @@ import type { Member } from "../team/types.js";
 import {
 	evaluateReviewExemption,
 	formatAcceptanceCard,
+	resolveEffectiveIntegrationMode,
 	resolveEffectiveReviewMode,
 	type AcceptanceCheckResult,
 	type TaskAcceptanceSpec,
@@ -15,8 +16,9 @@ import {
 import {
 	AcceptanceRunner,
 	captureWorktreeFingerprint,
+	computeIntegrationDrift,
 	computeWorktreeContentFingerprint,
-	computeWorktreeDrift,
+	runIntegrationCandidateChecks,
 } from "./acceptance-runner.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
 import type { NotificationGuard } from "./followup-batch.js";
@@ -185,10 +187,12 @@ export function startAcceptancePipelineForHost(
 	}
 
 	const checks = options.spec?.checks ?? [];
+	const integrationMode = resolveEffectiveIntegrationMode(options.spec, { hasIsolatedWorktree: delivery.isolated });
+	const initialNeedsVerify = checks.length > 0 || (delivery.isolated && integrationMode !== "never");
 	const now = Date.now();
 	const initialState: TaskAcceptanceState = {
 		forVersion: options.version,
-		stage: checks.length > 0 ? "verifying" : reviewDecision === "required" ? "waiting_reviewer" : "ready",
+		stage: initialNeedsVerify ? "verifying" : reviewDecision === "required" ? "waiting_reviewer" : "ready",
 		...(fp.contentFingerprint ? { contentFingerprint: fp.contentFingerprint } : {}),
 		...(fp.baseHeadSha ? { baseHeadSha: fp.baseHeadSha } : {}),
 		...(fp.baseBranch ? { baseBranch: fp.baseBranch } : {}),
@@ -418,7 +422,129 @@ async function advanceAcceptanceAfterChecks(
 	) {
 		return;
 	}
-	const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, taskId, rec.target).targetDir;
+	const delivery = resolveTaskDeliveryWorktree(host, taskId, rec.target);
+	const resolvedTargetDir = targetDir ?? delivery.targetDir;
+
+	// Layer 2: Pre-merge ephemeral trial-merge integration verification when the base branch moved ahead.
+	const integrationMode = resolveEffectiveIntegrationMode(rec.acceptance, { hasIsolatedWorktree: delivery.isolated });
+	if (
+		integrationMode !== "never" &&
+		delivery.isolated &&
+		delivery.record?.path &&
+		existsSync(delivery.record.path) &&
+		!rec.acceptanceState.integrationStatus
+	) {
+		const preDrift = computeIntegrationDrift({
+			worktreePath: delivery.record.path,
+			targetDir: resolvedTargetDir,
+			state: rec.acceptanceState,
+			...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+			...(rec.deliverableTouchedFiles ? { taskFiles: rec.deliverableTouchedFiles } : {}),
+			...(rec.brief?.writeScope ? { writeScope: rec.brief.writeScope } : {}),
+		});
+		const hasDrift = preDrift.aheadCommits > 0 || preDrift.diverged;
+		const hasOverlap = preDrift.overlappingFiles.length > 0 || preDrift.relatedModuleFiles.length > 0;
+		const shouldRunIntegration =
+			(integrationMode === "always" && hasDrift) || (integrationMode === "on-overlap" && hasDrift && hasOverlap);
+
+		if (!shouldRunIntegration) {
+			host.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(taskId);
+				if (
+					!live ||
+					live.state !== "pending_review" ||
+					(live.deliverableVersion ?? 1) !== version ||
+					!live.acceptanceState ||
+					live.acceptanceState.forVersion !== version ||
+					live.acceptanceState.integrationStatus
+				) {
+					return;
+				}
+				live.acceptanceState = {
+					...live.acceptanceState,
+					integrationStatus: "not_needed",
+					updatedAt: Date.now(),
+				};
+				markDirty();
+			});
+		} else {
+			const owner = resolveAcceptanceRouteOwner(host, rec);
+			const candidate = await runIntegrationCandidateChecks({
+				paths: host.paths,
+				taskId,
+				version,
+				owner,
+				worktreePath: delivery.record.path,
+				targetDir: resolvedTargetDir,
+				...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+				checks: rec.acceptance?.checks ?? [],
+				runner: hooks.acceptanceRunner,
+			});
+			if (candidate.aborted || host.closing || host.stopped || host.isPaused) return;
+
+			if (candidate.status === "conflict" || candidate.status === "failed") {
+				const blockReason =
+					candidate.status === "conflict"
+						? `integration merge conflict${candidate.conflictFiles?.length ? `: ${candidate.conflictFiles.slice(0, 4).join(", ")}` : ""}`
+						: `integration check failed: ${candidate.firstFailure?.command ?? candidate.errorMessage ?? "candidate check"}`;
+				const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
+					const live = tasks.get(taskId);
+					if (
+						!live ||
+						live.state !== "pending_review" ||
+						(live.deliverableVersion ?? 1) !== version ||
+						!live.acceptanceState ||
+						live.acceptanceState.forVersion !== version
+					) {
+						return undefined;
+					}
+					live.acceptanceState = {
+						...live.acceptanceState,
+						stage: "blocked",
+						integrationStatus: candidate.status,
+						...(candidate.baseSha ? { integrationBaseSha: candidate.baseSha } : {}),
+						...(candidate.results.length > 0 ? { integrationChecks: candidate.results } : {}),
+						...(candidate.conflictFiles?.length ? { integrationConflictFiles: candidate.conflictFiles } : {}),
+						blockReason,
+						updatedAt: Date.now(),
+					};
+					bumpTaskStateRevision(live);
+					markDirty();
+					return { rec: { ...live }, state: live.acceptanceState };
+				});
+				if (mutated.applied && mutated.value) {
+					const routeOwner = resolveAcceptanceRouteOwner(host, mutated.value.rec);
+					emitAcceptanceCardToOwner(host, hooks, routeOwner, mutated.value.rec, mutated.value.state, resolvedTargetDir);
+					hooks.onChange();
+				}
+				return;
+			}
+
+			const passedSaved = host.mutateAssignedTasks((tasks, markDirty) => {
+				const live = tasks.get(taskId);
+				if (
+					!live ||
+					live.state !== "pending_review" ||
+					(live.deliverableVersion ?? 1) !== version ||
+					!live.acceptanceState ||
+					live.acceptanceState.forVersion !== version
+				) {
+					return false;
+				}
+				live.acceptanceState = {
+					...live.acceptanceState,
+					integrationStatus: "passed",
+					...(candidate.baseSha ? { integrationBaseSha: candidate.baseSha } : {}),
+					...(candidate.results.length > 0 ? { integrationChecks: candidate.results } : {}),
+					updatedAt: Date.now(),
+				};
+				markDirty();
+				return true;
+			});
+			if (!passedSaved.applied || !passedSaved.value) return;
+		}
+	}
+
 	if (rec.acceptanceState.reviewDecision !== "required") {
 		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 			const live = tasks.get(taskId);
@@ -686,7 +812,14 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 	const rec = mutated.value.rec;
 	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
 	const hasWorktree = delivery.isolated;
-	const driftText = computeWorktreeDrift(delivery.record?.path, delivery.targetDir, mutated.value.state);
+	const driftReport = computeIntegrationDrift({
+		worktreePath: delivery.record?.path,
+		targetDir: delivery.targetDir,
+		state: mutated.value.state,
+		...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+		...(rec.deliverableTouchedFiles ? { taskFiles: rec.deliverableTouchedFiles } : {}),
+		...(rec.brief?.writeScope ? { writeScope: rec.brief.writeScope } : {}),
+	});
 	const cardText = formatAcceptanceCard({
 		taskId: rec.taskId,
 		...(rec.title ? { title: rec.title } : {}),
@@ -696,7 +829,8 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 		hasWorktree,
 		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
 		state: mutated.value.state,
-		driftText,
+		driftText: driftReport.summary,
+		driftReport,
 		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
 		reviewerLabel: options.reviewerLabel,
 		...(options.reviewSummary ? { reviewSummary: options.reviewSummary } : {}),
@@ -839,7 +973,14 @@ function emitAcceptanceCardToOwner(
 ): void {
 	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
 	const hasWorktree = delivery.isolated;
-	const driftText = computeWorktreeDrift(delivery.record?.path, targetDir, state);
+	const driftReport = computeIntegrationDrift({
+		worktreePath: delivery.record?.path,
+		targetDir,
+		state,
+		...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+		...(rec.deliverableTouchedFiles ? { taskFiles: rec.deliverableTouchedFiles } : {}),
+		...(rec.brief?.writeScope ? { writeScope: rec.brief.writeScope } : {}),
+	});
 	const cardText = formatAcceptanceCard({
 		taskId: rec.taskId,
 		...(rec.title ? { title: rec.title } : {}),
@@ -849,7 +990,8 @@ function emitAcceptanceCardToOwner(
 		hasWorktree,
 		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
 		state,
-		driftText,
+		driftText: driftReport.summary,
+		driftReport,
 		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
 		...(state.reviewer ? { reviewerLabel: host.codenameOf(state.reviewer) } : {}),
 	});

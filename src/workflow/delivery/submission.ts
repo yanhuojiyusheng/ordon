@@ -11,9 +11,9 @@ import { upOf } from "../../prompts/roles.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { departmentBy, parentOf } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
-import { shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "../acceptance.js";
+import { formatIntegrationDriftBlock, shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "../acceptance.js";
 import { resolveTaskDeliveryWorktree } from "../acceptance-pipeline.js";
-import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
+import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { findOutOfScopePaths, formatWriteScopeEntry } from "../brief.js";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
@@ -1176,7 +1176,27 @@ export function deliverReportForHost(
 	const worktreeDiffSection = hasIsolatedTaskWorktree
 		? (cachedDeliverDiff?.text ?? formatDeliverWorktreeDiffDetailed(isolatedWt!)?.text)
 		: undefined;
-	const worktreeDiffBlock = worktreeDiffSection ? `\n\n${worktreeDiffSection}` : "";
+	let bareDriftSection = "";
+	if (hasIsolatedTaskWorktree && isolatedWt?.path && existsSync(isolatedWt.path) && event.taskId) {
+		const delivery = resolveTaskDeliveryWorktree(host, event.taskId, sender.name);
+		const liveAssigned = host.assignedTasks.get(event.taskId);
+		const drift = computeIntegrationDrift({
+			worktreePath: isolatedWt.path,
+			targetDir: delivery.targetDir,
+			...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+			...(cachedDeliverDiff?.touchedFiles
+				? { taskFiles: cachedDeliverDiff.touchedFiles }
+				: liveAssigned?.deliverableTouchedFiles
+					? { taskFiles: liveAssigned.deliverableTouchedFiles }
+					: {}),
+			...(liveAssigned?.brief?.writeScope ? { writeScope: liveAssigned.brief.writeScope } : {}),
+		});
+		if (drift.overlappingFiles.length > 0 || drift.relatedModuleFiles.length > 0 || drift.diverged) {
+			const block = formatIntegrationDriftBlock(drift);
+			if (block) bareDriftSection = `\n\n${block}`;
+		}
+	}
+	const worktreeDiffBlock = `${worktreeDiffSection ? `\n\n${worktreeDiffSection}` : ""}${bareDriftSection}`;
 	const doneHint = (() => {
 		if (!settled) return "";
 		if (isLinkedReviewDone && linkedReviewOf) {

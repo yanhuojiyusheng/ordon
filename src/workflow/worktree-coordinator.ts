@@ -6,6 +6,8 @@ import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
+import { formatIntegrationDriftBlock } from "./acceptance.js";
+import { computeIntegrationDrift } from "./acceptance-runner.js";
 import {
 	WorktreeError,
 	type BilingualMessage,
@@ -1331,11 +1333,33 @@ export class WorktreeCoordinator {
 				: `${liveBranch || record.branch}（基线 ${record.base || "未知"}）`;
 		const tag = isDepartmentWorktree(record) && record.department ? ` [department main branch: ${record.department}]` : "";
 		const tagZh = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
+		let driftSection = "";
+		if (!isDepartmentWorktree(record)) {
+			try {
+				const resolved = resolveMergeTarget(record);
+				const driftTargetDir = resolved.ok ? resolved.plan.targetDir : this.cwd;
+				const ledgerRec = readTaskLedger(this.paths).get(taskId);
+				const drift = computeIntegrationDrift({
+					worktreePath: record.path,
+					targetDir: driftTargetDir,
+					...(ledgerRec?.acceptanceState ? { state: ledgerRec.acceptanceState } : {}),
+					...(record.base ? { baseBranch: record.base } : {}),
+					...(ledgerRec?.deliverableTouchedFiles ? { taskFiles: ledgerRec.deliverableTouchedFiles } : {}),
+					...(ledgerRec?.brief?.writeScope ? { writeScope: ledgerRec.brief.writeScope } : {}),
+				});
+				if (drift.aheadCommits > 0 || drift.diverged || drift.worktreeModifiedAfterDeliver) {
+					const block = formatIntegrationDriftBlock(drift);
+					if (block) driftSection = `\n\n${block}`;
+				}
+			} catch {
+				// Best effort: never fail worktree show if drift inspection hits an unusual git layout.
+			}
+		}
 		return {
 			ok: true,
 			...msg(
-				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${review.summary}`,
-				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${review.summaryZh}`,
+				`worktree: ${record.path}${tag}\nbranch: ${branchLabel}\n${review.summary}${driftSection}`,
+				`worktree: ${record.path}${tagZh}\n分支: ${branchLabelZh}\n${review.summaryZh}${driftSection}`,
 			),
 			...(includeDiff ? { diff: review.diff } : {}),
 		};

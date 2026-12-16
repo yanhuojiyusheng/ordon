@@ -35,6 +35,14 @@ const acceptanceSpecSchema = Type.Object({
 			description: "Optional pinned reviewer name or codename in scope (implies review required; defaults to auto-picking best idle reviewer).",
 		}),
 	),
+	integration: Type.Optional(
+		Type.Union(
+			[Type.Literal("on-overlap"), Type.Literal("always"), Type.Literal("never")],
+			{
+				description: 'Pre-merge integration check policy when the target base branch advanced: "on-overlap" (default when checks are set on an isolated worktree: trial-merge and run checks on an ephemeral candidate worktree only when upstream commits touch overlapping files or modules), "always" (run whenever base advanced), or "never" (report [Integration Drift] without candidate checks).',
+			},
+		),
+	),
 });
 
 const writeScopeEntrySchema = Type.Union([

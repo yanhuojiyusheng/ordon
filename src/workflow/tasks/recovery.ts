@@ -3,7 +3,7 @@ import { basename, relative } from "node:path";
 import { departmentBy, actingSuperiorOfDepartment } from "../../team/department.js";
 import { reportFile } from "../../project/paths.js";
 import { formatAcceptanceCard, type TaskAcceptanceState } from "../acceptance.js";
-import { computeWorktreeDrift } from "../acceptance-runner.js";
+import { computeIntegrationDrift } from "../acceptance-runner.js";
 import { applyReviewVerdictToSubject } from "../delivery/submission.js";
 import { parseReviewVerdict } from "../deliverable.js";
 import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.js";
@@ -274,6 +274,14 @@ function buildRecoveredAcceptanceCard(
 		const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
 		if (deptWt && existsSync(deptWt.path)) targetDir = deptWt.path;
 	}
+	const driftReport = computeIntegrationDrift({
+		worktreePath: hasWorktree ? wt?.path : undefined,
+		targetDir,
+		state,
+		...(hasWorktree && wt?.base ? { baseBranch: wt.base } : {}),
+		...(rec.deliverableTouchedFiles ? { taskFiles: rec.deliverableTouchedFiles } : {}),
+		...(rec.brief?.writeScope ? { writeScope: rec.brief.writeScope } : {}),
+	});
 	return formatAcceptanceCard({
 		taskId: rec.taskId,
 		...(rec.title ? { title: rec.title } : {}),
@@ -283,7 +291,8 @@ function buildRecoveredAcceptanceCard(
 		hasWorktree,
 		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
 		state,
-		driftText: computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, state),
+		driftText: driftReport.summary,
+		driftReport,
 		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
 		...(state.reviewer ? { reviewerLabel: host.codenameOf(state.reviewer) } : {}),
 	});

@@ -4,17 +4,19 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
-import type { AcceptanceCheckResult, TaskAcceptanceState } from "./acceptance.js";
+import type { AcceptanceCheckResult, IntegrationDriftReport, TaskAcceptanceState } from "./acceptance.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
+import { matchesWriteScope, normalizeScopePath, type WriteScopeEntry, writeScopeEntryPath } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import {
 	findReusableVerificationPass,
 	type WorktreeVerificationEntry,
 } from "./verification.js";
+import { projectWorktreeNodeModules } from "./worktree.js";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60_000;
 const GIT_EXEC_TIMEOUT_MS = 10_000;
@@ -148,9 +150,205 @@ export interface WorktreeFingerprintSnapshot {
 	baseBranch?: string;
 }
 
+function runGitBuffer(cwd: string, args: string[], maxBuffer = 16 * 1024 * 1024): Buffer | undefined {
+	try {
+		return execFileSync("git", args, {
+			cwd,
+			timeout: GIT_EXEC_TIMEOUT_MS,
+			maxBuffer,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+function isGitAncestor(cwd: string, ancestorSha: string, descendantSha: string): boolean {
+	try {
+		execFileSync("git", ["merge-base", "--is-ancestor", ancestorSha, descendantSha], {
+			cwd,
+			timeout: GIT_EXEC_TIMEOUT_MS,
+			stdio: ["ignore", "ignore", "ignore"],
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+const SYMBOL_KEYWORDS = new Set([
+	"if",
+	"else",
+	"for",
+	"while",
+	"do",
+	"switch",
+	"case",
+	"catch",
+	"try",
+	"finally",
+	"return",
+	"throw",
+	"new",
+	"typeof",
+	"instanceof",
+	"await",
+	"yield",
+	"import",
+	"export",
+	"from",
+	"default",
+	"constructor",
+	"super",
+	"this",
+	"function",
+	"class",
+	"interface",
+	"type",
+	"enum",
+	"const",
+	"let",
+	"var",
+	"async",
+	"public",
+	"private",
+	"protected",
+	"static",
+	"readonly",
+	"abstract",
+	"true",
+	"false",
+	"null",
+	"undefined",
+	"void",
+	"def",
+	"func",
+	"fn",
+	"struct",
+	"impl",
+	"pub",
+	"get",
+	"set",
+]);
+
+const SYMBOL_DECL_PATTERNS: readonly RegExp[] = [
+	/\b(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/,
+	/\b(?:export\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/,
+	/\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)\s*=>|function\b)/,
+	/^\s*(?:(?:public|private|protected|static|readonly|async|override|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>{}()]+>)?\s*\([^)]*\)\s*(?::|\{)/,
+	/\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+	/\bfunc\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/,
+	/\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\(/,
+];
+
+function extractSymbolFromCodeLine(line: string): string | undefined {
+	for (const re of SYMBOL_DECL_PATTERNS) {
+		const m = re.exec(line);
+		const name = m?.[1];
+		if (name && name.length >= 2 && !SYMBOL_KEYWORDS.has(name)) {
+			return name;
+		}
+	}
+	return undefined;
+}
+
 /**
- * Capture a deterministic snapshot of the frozen worktree's content + target base branch HEAD
- * at `deliver` time so Drift can be reported accurately when the `[ACCEPT]` card is emitted.
+ * Extract changed/touched symbol names from `git diff -U0` output (hunk headers + changed declaration lines),
+ * grouped by file path so overlapping files can be prioritized over related sibling modules.
+ */
+function extractSymbolsByFileFromDiff(diffText: string): Map<string, string[]> {
+	const byFile = new Map<string, string[]>();
+	let currentFile = "";
+	const push = (file: string, sym: string): void => {
+		if (!file || !sym) return;
+		let list = byFile.get(file);
+		if (!list) {
+			list = [];
+			byFile.set(file, list);
+		}
+		if (!list.includes(sym)) list.push(sym);
+	};
+
+	for (const line of diffText.split(/\r?\n/)) {
+		if (line.startsWith("+++ b/")) {
+			currentFile = normalizeScopePath(line.slice(6));
+			continue;
+		}
+		if (line.startsWith("--- ") || line.startsWith("+++ ")) continue;
+		if (line.startsWith("@@ ")) {
+			const markerEnd = line.indexOf(" @@", 3);
+			if (markerEnd > 0) {
+				const ctx = line.slice(markerEnd + 3).trim();
+				if (ctx) {
+					const sym = extractSymbolFromCodeLine(ctx);
+					if (sym) push(currentFile, sym);
+				}
+			}
+			continue;
+		}
+		if ((line.startsWith("+") || line.startsWith("-")) && !line.startsWith("+++") && !line.startsWith("---")) {
+			const sym = extractSymbolFromCodeLine(line.slice(1));
+			if (sym) push(currentFile, sym);
+		}
+	}
+	return byFile;
+}
+
+function collectDeclaredWriteScopeSymbols(writeScope: readonly WriteScopeEntry[] | undefined): Set<string> {
+	const out = new Set<string>();
+	if (!writeScope) return out;
+	for (const entry of writeScope) {
+		if (typeof entry === "string" || !entry.symbols) continue;
+		for (const raw of entry.symbols) {
+			const trimmed = raw.trim();
+			if (!trimmed) continue;
+			out.add(trimmed);
+			const dotIdx = trimmed.lastIndexOf(".");
+			if (dotIdx > 0 && dotIdx < trimmed.length - 1) {
+				out.add(trimmed.slice(dotIdx + 1));
+			}
+		}
+	}
+	return out;
+}
+
+function readTaskReferenceCorpus(worktreePath: string, baseSha: string): string {
+	const chunks: string[] = [];
+	const diff = runGitText(worktreePath, ["diff", "-U0", baseSha, "--", ...STATE_PATHSPECS], 2 * 1024 * 1024);
+	if (diff) chunks.push(diff);
+	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
+	if (untrackedRaw) {
+		const canonicalRoot = resolve(worktreePath);
+		let budget = 128 * 1024;
+		for (const rel of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+			if (budget <= 0) break;
+			const abs = resolve(canonicalRoot, rel);
+			if (!abs.startsWith(`${canonicalRoot}/`)) continue;
+			try {
+				const st = lstatSync(abs);
+				if (st.isSymbolicLink() || !st.isFile() || st.size === 0) continue;
+				const content = readFileSync(abs, "utf8");
+				const slice = content.length > budget ? content.slice(0, budget) : content;
+				chunks.push(slice);
+				budget -= slice.length;
+			} catch {
+				// Ignore unreadable untracked file.
+			}
+		}
+	}
+	return chunks.join("\n");
+}
+
+function symbolAppearsInText(symbol: string, corpus: string): boolean {
+	if (!corpus || !symbol) return false;
+	const escaped = symbol.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`).test(corpus);
+}
+
+/**
+ * Capture a deterministic snapshot of the frozen worktree's content + its true ancestor on the target
+ * base branch (`git merge-base <wtHead> <baseRef>`) at `deliver` time so Integration Drift detects
+ * commits merged both while the worker was coding and after `deliver`.
  */
 export function captureWorktreeFingerprint(
 	worktreePath: string | undefined,
@@ -160,7 +358,15 @@ export function captureWorktreeFingerprint(
 	const resolvedBranch =
 		baseBranch?.trim() || runGitText(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() || undefined;
 	const baseRef = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : "HEAD";
-	const baseHeadSha = runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim();
+	const currentBaseSha = runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim();
+	let baseHeadSha = currentBaseSha;
+	if (worktreePath && existsSync(worktreePath) && currentBaseSha) {
+		const wtHead = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
+		if (wtHead) {
+			const mergeBase = runGitText(targetDir, ["merge-base", wtHead, currentBaseSha])?.trim();
+			if (mergeBase) baseHeadSha = mergeBase;
+		}
+	}
 	const contentFingerprint = worktreePath ? hashWorktreeContent(worktreePath) : undefined;
 	return {
 		...(contentFingerprint ? { contentFingerprint } : {}),
@@ -169,54 +375,296 @@ export function captureWorktreeFingerprint(
 	};
 }
 
+export interface ComputeIntegrationDriftOptions {
+	worktreePath?: string;
+	targetDir: string;
+	state?: Partial<
+		Pick<
+			TaskAcceptanceState,
+			| "contentFingerprint"
+			| "baseHeadSha"
+			| "baseBranch"
+			| "checks"
+			| "integrationStatus"
+			| "integrationBaseSha"
+			| "integrationConflictFiles"
+		>
+	>;
+	/** Explicit base branch fallback (e.g. `worktree.base` when no acceptanceState exists yet). */
+	baseBranch?: string;
+	/** Known files touched by this task (e.g. `deliverableTouchedFiles`). */
+	taskFiles?: readonly string[];
+	/** Declared structured writeScope entries on the task brief. */
+	writeScope?: readonly WriteScopeEntry[];
+	/** Hint that integrated verification has not run yet. */
+	integrationPending?: boolean;
+}
+
 /**
- * Compute live Drift relative to the snapshot captured at `deliver` time:
- * - how many commits the target base branch has moved ahead (or diverged),
- * - and whether the frozen worktree's content fingerprint changed since `deliver`.
+ * Compute structured `[Integration Drift]` comparing a task worktree against the current target base branch:
+ * - True commit advancement since the worktree's git `merge-base` (not just post-deliver drift)
+ * - Exact file overlaps with the task's touched files & declared `writeScope`
+ * - Related module files modified in the same directory on the base branch
+ * - Potentially affected symbols extracted from upstream diff hunks & declaration signatures
+ * - Verification status notes distinguishing old-base worker checks from latest-base candidate checks
+ */
+export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions): IntegrationDriftReport {
+	const { worktreePath, targetDir, state } = options;
+	const resolvedBranch =
+		state?.baseBranch?.trim() ||
+		options.baseBranch?.trim() ||
+		runGitText(targetDir, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() ||
+		undefined;
+	const baseRef = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : "HEAD";
+	const baseLabel = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : undefined;
+	const currentBaseSha = runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim();
+
+	let wtHead: string | undefined;
+	let wtMergeBase: string | undefined;
+	let diverged = false;
+	if (worktreePath && existsSync(worktreePath)) {
+		wtHead = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
+		if (wtHead && currentBaseSha) {
+			wtMergeBase = runGitText(targetDir, ["merge-base", wtHead, currentBaseSha])?.trim();
+			if (!wtMergeBase) {
+				diverged = true;
+			}
+		}
+	}
+
+	// Choose the earlier ancestor between `wtMergeBase` and `state.baseHeadSha` so neither
+	// pre-deliver nor post-deliver base commits can slip through.
+	let effectiveBaseSha: string | undefined;
+	if (wtMergeBase && state?.baseHeadSha) {
+		if (wtMergeBase === state.baseHeadSha) {
+			effectiveBaseSha = wtMergeBase;
+		} else if (isGitAncestor(targetDir, state.baseHeadSha, wtMergeBase)) {
+			effectiveBaseSha = state.baseHeadSha;
+		} else {
+			effectiveBaseSha = wtMergeBase;
+		}
+	} else {
+		effectiveBaseSha = wtMergeBase ?? state?.baseHeadSha;
+	}
+
+	let aheadCommits = 0;
+	if (!diverged && effectiveBaseSha && currentBaseSha && effectiveBaseSha !== currentBaseSha) {
+		if (isGitAncestor(targetDir, effectiveBaseSha, currentBaseSha)) {
+			const countText = runGitText(targetDir, ["rev-list", "--count", `${effectiveBaseSha}..${currentBaseSha}`])?.trim();
+			const parsed = Number.parseInt(countText ?? "", 10);
+			aheadCommits = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+		} else {
+			diverged = true;
+		}
+	}
+
+	let worktreeModifiedAfterDeliver = false;
+	if (worktreePath && state?.contentFingerprint && existsSync(worktreePath)) {
+		const liveFingerprint = hashWorktreeContent(worktreePath);
+		if (liveFingerprint && liveFingerprint !== state.contentFingerprint) {
+			worktreeModifiedAfterDeliver = true;
+		}
+	}
+
+	const overlappingFiles: string[] = [];
+	const relatedModuleFiles: string[] = [];
+	const affectedSymbols: string[] = [];
+
+	if (!diverged && aheadCommits > 0 && effectiveBaseSha && currentBaseSha) {
+		const baseChangedRaw = runGitText(targetDir, [
+			"diff",
+			"--name-only",
+			`${effectiveBaseSha}..${currentBaseSha}`,
+			"--",
+			...STATE_PATHSPECS,
+		]);
+		const baseChangedFiles = [
+			...new Set(
+				(baseChangedRaw ?? "")
+					.split(/\r?\n/)
+					.map((l) => normalizeScopePath(l))
+					.filter(Boolean),
+			),
+		].sort();
+
+		if (baseChangedFiles.length > 0) {
+			const taskTouched = new Set<string>();
+			for (const f of options.taskFiles ?? []) {
+				const norm = normalizeScopePath(f);
+				if (norm) taskTouched.add(norm);
+			}
+			for (const entry of options.writeScope ?? []) {
+				const rawPath = writeScopeEntryPath(entry);
+				if (rawPath && !/[*?]/.test(rawPath)) {
+					const norm = normalizeScopePath(rawPath);
+					if (norm) taskTouched.add(norm);
+				}
+			}
+			if (worktreePath && existsSync(worktreePath)) {
+				const wtChangedRaw = runGitText(worktreePath, [
+					"diff",
+					"--name-only",
+					effectiveBaseSha,
+					"--",
+					...STATE_PATHSPECS,
+				]);
+				for (const line of (wtChangedRaw ?? "").split(/\r?\n/)) {
+					const norm = normalizeScopePath(line);
+					if (norm) taskTouched.add(norm);
+				}
+				const wtUntrackedRaw = runGitText(worktreePath, [
+					"ls-files",
+					"--others",
+					"--exclude-standard",
+					"--",
+					...STATE_PATHSPECS,
+				]);
+				for (const line of (wtUntrackedRaw ?? "").split(/\r?\n/)) {
+					const norm = normalizeScopePath(line);
+					if (norm) taskTouched.add(norm);
+				}
+			}
+
+			const taskDirs = new Set<string>();
+			for (const f of taskTouched) {
+				const dir = dirname(f);
+				if (dir && dir !== ".") taskDirs.add(dir);
+			}
+
+			const scopeList = options.writeScope ?? [];
+			for (const baseFile of baseChangedFiles) {
+				const overlaps = taskTouched.has(baseFile) || (scopeList.length > 0 && matchesWriteScope(baseFile, scopeList));
+				if (overlaps) {
+					overlappingFiles.push(baseFile);
+					continue;
+				}
+				const dir = dirname(baseFile);
+				if (dir && dir !== "." && taskDirs.has(dir)) {
+					relatedModuleFiles.push(baseFile);
+				}
+			}
+
+			const inspectFiles = [...overlappingFiles, ...relatedModuleFiles].slice(0, 20);
+			if (inspectFiles.length > 0) {
+				const upstreamDiff = runGitText(
+					targetDir,
+					["diff", "-U0", `${effectiveBaseSha}..${currentBaseSha}`, "--", ...inspectFiles],
+					2 * 1024 * 1024,
+				);
+				if (upstreamDiff) {
+					const symbolsByFile = extractSymbolsByFileFromDiff(upstreamDiff);
+					const declaredSymbols = collectDeclaredWriteScopeSymbols(options.writeScope);
+					const taskCorpus =
+						worktreePath && existsSync(worktreePath) ? readTaskReferenceCorpus(worktreePath, effectiveBaseSha) : "";
+					const overlappingSet = new Set(overlappingFiles);
+					const prioritized: string[] = [];
+					const secondary: string[] = [];
+
+					for (const [file, syms] of symbolsByFile.entries()) {
+						const isDirectOverlap = overlappingSet.has(file);
+						for (const sym of syms) {
+							const referenced = declaredSymbols.has(sym) || symbolAppearsInText(sym, taskCorpus);
+							if (referenced) {
+								if (!prioritized.includes(sym)) prioritized.push(sym);
+							} else if (isDirectOverlap) {
+								if (!secondary.includes(sym)) secondary.push(sym);
+							}
+						}
+					}
+
+					for (const sym of [...prioritized, ...secondary]) {
+						if (affectedSymbols.length >= 8) break;
+						if (!affectedSymbols.includes(sym)) affectedSymbols.push(sym);
+					}
+				}
+			}
+		}
+	}
+
+	const verificationNotes: string[] = [];
+	if (aheadCommits > 0 || diverged) {
+		if (state?.checks && state.checks.length > 0) {
+			verificationNotes.push(
+				state.checks.every((c) => c.ok) ? "Worker checks passed on old base" : "Worker checks failed on old base",
+			);
+		}
+		if (state?.integrationStatus === "passed") {
+			const shortSha = state.integrationBaseSha ? state.integrationBaseSha.slice(0, 8) : undefined;
+			if (state.integrationBaseSha && currentBaseSha && state.integrationBaseSha !== currentBaseSha) {
+				verificationNotes.push(
+					`Integrated check passed on earlier base (${shortSha}); base advanced again`,
+				);
+			} else {
+				verificationNotes.push(
+					shortSha ? `Integrated checks passed on ${shortSha}` : "Integrated checks passed on latest base",
+				);
+			}
+		} else if (state?.integrationStatus === "failed") {
+			const shortSha = state.integrationBaseSha ? state.integrationBaseSha.slice(0, 8) : undefined;
+			verificationNotes.push(
+				shortSha ? `Integrated checks failed on ${shortSha}` : "Integrated checks failed on latest base",
+			);
+		} else if (state?.integrationStatus === "conflict") {
+			const conflictPart = state.integrationConflictFiles?.length
+				? ` (${state.integrationConflictFiles.slice(0, 4).join(", ")})`
+				: "";
+			verificationNotes.push(`Trial merge conflicted${conflictPart}`);
+		} else if (options.integrationPending || overlappingFiles.length > 0 || relatedModuleFiles.length > 0) {
+			verificationNotes.push("Integrated verification pending");
+		}
+	}
+
+	const parts: string[] = [];
+	if (diverged) {
+		parts.push(`diverged on ${baseRef}`);
+	} else if (aheadCommits > 0) {
+		let driftPart = `+${aheadCommits} commit${aheadCommits === 1 ? "" : "s"} on ${baseRef}`;
+		if (overlappingFiles.length > 0) {
+			driftPart += ` (${overlappingFiles.length} overlapping file${overlappingFiles.length === 1 ? "" : "s"})`;
+		} else if (relatedModuleFiles.length > 0) {
+			driftPart += ` (${relatedModuleFiles.length} related module file${relatedModuleFiles.length === 1 ? "" : "s"})`;
+		}
+		parts.push(driftPart);
+	}
+	if (worktreeModifiedAfterDeliver) {
+		parts.push("worktree modified after deliver");
+	}
+
+	return {
+		summary: parts.length > 0 ? parts.join("; ") : "none",
+		...(baseLabel ? { baseBranch: baseLabel } : {}),
+		...(effectiveBaseSha ? { baseMergeBaseSha: effectiveBaseSha } : {}),
+		...(currentBaseSha ? { currentBaseSha } : {}),
+		aheadCommits,
+		diverged,
+		worktreeModifiedAfterDeliver,
+		overlappingFiles,
+		relatedModuleFiles,
+		affectedSymbols,
+		verificationNotes,
+	};
+}
+
+/**
+ * Compute compact live Drift string relative to the snapshot captured at `deliver` time.
  */
 export function computeWorktreeDrift(
 	worktreePath: string | undefined,
 	targetDir: string,
-	state: Pick<TaskAcceptanceState, "contentFingerprint" | "baseHeadSha" | "baseBranch">,
+	state: Partial<
+		Pick<
+			TaskAcceptanceState,
+			| "contentFingerprint"
+			| "baseHeadSha"
+			| "baseBranch"
+			| "checks"
+			| "integrationStatus"
+			| "integrationBaseSha"
+			| "integrationConflictFiles"
+		>
+	>,
 ): string {
-	const parts: string[] = [];
-	const baseRef = state.baseBranch || "HEAD";
-	if (state.baseHeadSha) {
-		const currentHead = runGitText(targetDir, ["rev-parse", "--verify", baseRef])?.trim();
-		if (currentHead && currentHead !== state.baseHeadSha) {
-			let isAncestor = false;
-			try {
-				execFileSync("git", ["merge-base", "--is-ancestor", state.baseHeadSha, currentHead], {
-					cwd: targetDir,
-					timeout: GIT_EXEC_TIMEOUT_MS,
-					stdio: ["ignore", "ignore", "ignore"],
-				});
-				isAncestor = true;
-			} catch {
-				isAncestor = false;
-			}
-			if (isAncestor) {
-				const countText = runGitText(targetDir, ["rev-list", "--count", `${state.baseHeadSha}..${currentHead}`])?.trim();
-				const count = Number.parseInt(countText ?? "", 10);
-				if (Number.isFinite(count) && count > 0) {
-					parts.push(`+${count} commit${count === 1 ? "" : "s"} on ${baseRef}`);
-				} else {
-					parts.push(`base updated (${baseRef})`);
-				}
-			} else {
-				parts.push(`diverged on ${baseRef}`);
-			}
-		}
-	}
-
-	if (worktreePath && state.contentFingerprint && existsSync(worktreePath)) {
-		const liveFingerprint = hashWorktreeContent(worktreePath);
-		if (liveFingerprint && liveFingerprint !== state.contentFingerprint) {
-			parts.push("worktree modified after deliver");
-		}
-	}
-
-	return parts.length > 0 ? parts.join("; ") : "none";
+	return computeIntegrationDrift({ worktreePath, targetDir, state }).summary;
 }
 
 function killProcessGroup(pid: number | undefined): void {
@@ -276,6 +724,8 @@ export interface RunAcceptanceChecksOptions {
 	liveFingerprint?: string;
 	/** Previously observed trustworthy verification entries for this task's worktree. */
 	reusableEntries?: readonly WorktreeVerificationEntry[];
+	/** Optional tag inserted into check log filenames (e.g. `"integration"`). */
+	logTag?: string;
 	/** Optional callback invoked after each freshly executed check finishes (used to populate the shared verification ledger). */
 	onCheckCompleted?: (result: AcceptanceCheckResult) => void;
 }
@@ -369,7 +819,8 @@ export class AcceptanceRunner {
 					});
 					continue;
 				}
-				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}-check${idx + 1}.log`;
+				const tagPart = options.logTag ? `-${safeFileSegment(options.logTag)}` : "";
+				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}${tagPart}-check${idx + 1}.log`;
 				const logAbsPath = join(logDir, logFileName);
 				const logRelPath = relative(options.paths.projectRoot, logAbsPath).replace(/\\/g, "/");
 				const result = await this.runSingleCheck(entry, command, options.cwd, logAbsPath, logRelPath, timeoutMs);
@@ -519,5 +970,294 @@ export class AcceptanceRunner {
 			child.on("error", (err) => finalize(null, err));
 			child.on("close", (code) => finalize(code));
 		});
+	}
+}
+
+export interface RunIntegrationCandidateOptions {
+	paths: StewardPaths;
+	taskId: string;
+	version: number;
+	owner: string;
+	worktreePath: string;
+	targetDir: string;
+	baseBranch?: string;
+	checks: readonly string[];
+	runner: AcceptanceRunner;
+	timeoutMs?: number;
+}
+
+export interface RunIntegrationCandidateResult {
+	aborted: boolean;
+	status: "passed" | "conflict" | "failed";
+	baseSha?: string;
+	results: AcceptanceCheckResult[];
+	firstFailure?: AcceptanceCheckResult;
+	conflictFiles?: string[];
+	errorMessage?: string;
+}
+
+function extractConflictFilesFromGitError(cwd: string, err: unknown): string[] {
+	const files = new Set<string>();
+	const unmerged = runGitText(cwd, ["diff", "--name-only", "--diff-filter=U"]);
+	for (const line of (unmerged ?? "").split(/\r?\n/)) {
+		const norm = normalizeScopePath(line);
+		if (norm) files.add(norm);
+	}
+	const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
+	const combined = [
+		typeof e.stdout === "string" ? e.stdout : Buffer.isBuffer(e.stdout) ? e.stdout.toString("utf8") : "",
+		typeof e.stderr === "string" ? e.stderr : Buffer.isBuffer(e.stderr) ? e.stderr.toString("utf8") : "",
+		e.message ?? "",
+	].join("\n");
+	for (const line of combined.split(/\r?\n/)) {
+		const mPatch = /error:\s+patch failed:\s+([^:\n]+?)(?::\d+|$)/i.exec(line);
+		if (mPatch?.[1]) {
+			const norm = normalizeScopePath(mPatch[1]);
+			if (norm) files.add(norm);
+			continue;
+		}
+		const mExists = /error:\s+([^:\n]+?):\s+(?:already exists|patch does not apply|does not exist)/i.exec(line);
+		if (mExists?.[1]) {
+			const norm = normalizeScopePath(mExists[1]);
+			if (norm) files.add(norm);
+			continue;
+		}
+		const mConflict = /CONFLICT \([^)]*\):.*?\bin\s+([^\s]+)\s*$/i.exec(line);
+		if (mConflict?.[1]) {
+			const norm = normalizeScopePath(mConflict[1]);
+			if (norm) files.add(norm);
+		}
+	}
+	return [...files].sort();
+}
+
+/**
+ * Create an ephemeral detached worktree at the latest target base HEAD, trial-merge the frozen
+ * task worktree's committed + uncommitted + untracked changes without mutating either the main
+ * repository or the worker's worktree, execute `checks` on the integrated candidate, and always
+ * remove the temporary worktree in `finally`.
+ */
+export async function runIntegrationCandidateChecks(
+	options: RunIntegrationCandidateOptions,
+): Promise<RunIntegrationCandidateResult> {
+	const resolvedBranch =
+		options.baseBranch?.trim() || runGitText(options.targetDir, ["rev-parse", "--abbrev-ref", "HEAD"])?.trim() || undefined;
+	const baseRef = resolvedBranch && resolvedBranch !== "HEAD" ? resolvedBranch : "HEAD";
+	const currentBaseSha = runGitText(options.targetDir, ["rev-parse", "--verify", baseRef])?.trim();
+	const wtHead = existsSync(options.worktreePath)
+		? runGitText(options.worktreePath, ["rev-parse", "HEAD"])?.trim()
+		: undefined;
+	if (!currentBaseSha || !wtHead) {
+		return {
+			aborted: false,
+			status: "failed",
+			results: [],
+			errorMessage: "unable to resolve git HEAD for integration candidate",
+		};
+	}
+	const mergeBase = runGitText(options.targetDir, ["merge-base", wtHead, currentBaseSha])?.trim();
+	const tmpRoot = join(options.paths.root, "tmp");
+	mkdirSync(tmpRoot, { recursive: true });
+	const tmpDir = join(tmpRoot, `integration-${safeFileSegment(options.taskId)}-${randomBytes(4).toString("hex")}`);
+
+	const gitEnv = {
+		...process.env,
+		GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "steward",
+		GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "steward@local",
+		GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "steward",
+		GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "steward@local",
+		GIT_TERMINAL_PROMPT: "0",
+	};
+
+	try {
+		execFileSync("git", ["worktree", "add", "--detach", tmpDir, currentBaseSha], {
+			cwd: options.targetDir,
+			timeout: GIT_EXEC_TIMEOUT_MS * 3,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: gitEnv,
+		});
+	} catch (err) {
+		try {
+			if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+		} catch {
+			// Best effort.
+		}
+		return {
+			aborted: false,
+			status: "failed",
+			baseSha: currentBaseSha,
+			results: [],
+			errorMessage: clipText(redactCommandSecrets(`failed to create integration worktree: ${(err as Error).message}`), ERROR_SNIPPET_MAX_CHARS),
+		};
+	}
+
+	try {
+		try {
+			projectWorktreeNodeModules(options.targetDir, tmpDir);
+		} catch {
+			// Non-fatal: repositories without node_modules still run integration checks normally.
+		}
+
+		// Step 1: Trial-merge committed changes on the worker branch (if any).
+		if (!mergeBase || wtHead !== mergeBase) {
+			try {
+				execFileSync("git", ["merge", "--no-commit", "--no-ff", wtHead], {
+					cwd: tmpDir,
+					timeout: GIT_EXEC_TIMEOUT_MS * 3,
+					stdio: ["ignore", "pipe", "pipe"],
+					env: gitEnv,
+				});
+			} catch (err) {
+				const conflictFiles = extractConflictFilesFromGitError(tmpDir, err);
+				return {
+					aborted: false,
+					status: "conflict",
+					baseSha: currentBaseSha,
+					results: [],
+					...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+				};
+			}
+		}
+
+		// Step 2: Apply uncommitted tracked changes (staged + unstaged) from the frozen worker worktree via 3-way apply.
+		const uncommittedPatch = runGitBuffer(options.worktreePath, ["diff", "--binary", wtHead, "--", ...STATE_PATHSPECS]);
+		if (uncommittedPatch && uncommittedPatch.length > 0) {
+			try {
+				execFileSync("git", ["apply", "--3way", "--whitespace=nowarn"], {
+					cwd: tmpDir,
+					input: uncommittedPatch,
+					timeout: GIT_EXEC_TIMEOUT_MS * 3,
+					stdio: ["pipe", "pipe", "pipe"],
+					env: gitEnv,
+				});
+			} catch (err) {
+				const conflictFiles = extractConflictFilesFromGitError(tmpDir, err);
+				return {
+					aborted: false,
+					status: "conflict",
+					baseSha: currentBaseSha,
+					results: [],
+					...(conflictFiles.length > 0 ? { conflictFiles } : {}),
+				};
+			}
+		}
+
+		// Step 3: Overlay untracked non-state files from the frozen worker worktree.
+		const untrackedRaw = runGitText(options.worktreePath, [
+			"ls-files",
+			"--others",
+			"--exclude-standard",
+			"--",
+			...STATE_PATHSPECS,
+		]);
+		if (untrackedRaw) {
+			const srcRoot = resolve(options.worktreePath);
+			const dstRoot = resolve(tmpDir);
+			const conflicts: string[] = [];
+			for (const relRaw of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+				const rel = normalizeScopePath(relRaw);
+				if (!rel) continue;
+				const src = resolve(srcRoot, rel);
+				const dst = resolve(dstRoot, rel);
+				if (!src.startsWith(`${srcRoot}/`) || !dst.startsWith(`${dstRoot}/`)) continue;
+				try {
+					const st = lstatSync(src);
+					if (st.isSymbolicLink() || !st.isFile()) continue;
+					if (existsSync(dst)) {
+						const dstStat = lstatSync(dst);
+						if (!dstStat.isFile() || !readFileSync(dst).equals(readFileSync(src))) {
+							conflicts.push(rel);
+							continue;
+						}
+					} else {
+						mkdirSync(dirname(dst), { recursive: true });
+						copyFileSync(src, dst);
+					}
+				} catch {
+					// Ignore unreadable ephemeral files.
+				}
+			}
+			if (conflicts.length > 0) {
+				return {
+					aborted: false,
+					status: "conflict",
+					baseSha: currentBaseSha,
+					results: [],
+					conflictFiles: conflicts.sort(),
+				};
+			}
+		}
+
+		if (options.checks.length === 0) {
+			return {
+				aborted: false,
+				status: "passed",
+				baseSha: currentBaseSha,
+				results: [],
+			};
+		}
+
+		// Step 4: Execute acceptance checks inside the integrated candidate worktree (never reusing old-base passes).
+		const run = await options.runner.runChecks({
+			paths: options.paths,
+			taskId: options.taskId,
+			version: options.version,
+			owner: options.owner,
+			cwd: tmpDir,
+			checks: options.checks,
+			logTag: "integration",
+			...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+		});
+		if (run.aborted) {
+			return {
+				aborted: true,
+				status: "failed",
+				baseSha: currentBaseSha,
+				results: run.results,
+			};
+		}
+		if (!run.ok) {
+			return {
+				aborted: false,
+				status: "failed",
+				baseSha: currentBaseSha,
+				results: run.results,
+				...(run.firstFailure ? { firstFailure: run.firstFailure } : {}),
+			};
+		}
+		return {
+			aborted: false,
+			status: "passed",
+			baseSha: currentBaseSha,
+			results: run.results,
+		};
+	} finally {
+		try {
+			execFileSync("git", ["worktree", "remove", "--force", tmpDir], {
+				cwd: options.targetDir,
+				timeout: GIT_EXEC_TIMEOUT_MS * 2,
+				stdio: ["ignore", "ignore", "ignore"],
+			});
+		} catch {
+			try {
+				rmSync(tmpDir, { recursive: true, force: true });
+			} catch {
+				// Best effort.
+			}
+			try {
+				execFileSync("git", ["worktree", "prune"], {
+					cwd: options.targetDir,
+					timeout: GIT_EXEC_TIMEOUT_MS,
+					stdio: ["ignore", "ignore", "ignore"],
+				});
+			} catch {
+				// Best effort.
+			}
+		}
+		try {
+			if (existsSync(tmpDir)) rmSync(tmpDir, { recursive: true, force: true });
+		} catch {
+			// Best effort.
+		}
 	}
 }

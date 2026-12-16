@@ -9,6 +9,9 @@
 export const ACCEPTANCE_REVIEW_MODES = ["required", "optional", "none", "auto"] as const;
 export type AcceptanceReviewMode = (typeof ACCEPTANCE_REVIEW_MODES)[number];
 
+export const ACCEPTANCE_INTEGRATION_MODES = ["never", "on-overlap", "always"] as const;
+export type AcceptanceIntegrationMode = (typeof ACCEPTANCE_INTEGRATION_MODES)[number];
+
 export interface TaskAcceptanceSpec {
 	/** Verification shell commands run automatically in the frozen worktree after `deliver` (max 8; never `git push`). */
 	checks?: string[];
@@ -22,6 +25,14 @@ export interface TaskAcceptanceSpec {
 	review?: AcceptanceReviewMode;
 	/** Optional pinned reviewer member name or codename (defaults to auto-picking the best idle reviewer in scope). */
 	reviewer?: string;
+	/**
+	 * Pre-merge integration verification policy when the target base branch has moved ahead of this task's worktree:
+	 * - `"on-overlap"` (default when `checks` are configured on an isolated worktree): run `checks` on an ephemeral
+	 *   trial-merged candidate worktree only when upstream commits overlap this task's files or modules;
+	 * - `"always"`: run candidate integration checks whenever the base branch advanced;
+	 * - `"never"`: report `[Integration Drift]` without running candidate trial-merge checks.
+	 */
+	integration?: AcceptanceIntegrationMode;
 }
 
 export interface AcceptancePolicyConfig {
@@ -81,19 +92,53 @@ export interface TaskAcceptanceState {
 	reviewer?: string;
 	/** Non-empty failure/escalation reason when `stage === "blocked"`. */
 	blockReason?: string;
+	/** Outcome of pre-merge trial-merge integration verification against the latest base HEAD. */
+	integrationStatus?: "not_needed" | "passed" | "conflict" | "failed";
+	/** Base HEAD SHA that the integration candidate verified against. */
+	integrationBaseSha?: string;
+	/** Results of `checks` run on the ephemeral trial-merged candidate worktree. */
+	integrationChecks?: AcceptanceCheckResult[];
+	/** Conflicting file paths reported if the trial merge failed with a merge conflict. */
+	integrationConflictFiles?: string[];
 	startedAt: number;
 	updatedAt: number;
+}
+
+export interface IntegrationDriftReport {
+	/** Compact one-line summary for `Drift` row (e.g. `"none"`, `"+4 commits on master (1 overlapping file)"`). */
+	summary: string;
+	baseBranch?: string;
+	baseMergeBaseSha?: string;
+	currentBaseSha?: string;
+	/** Commits the target base branch advanced ahead of the worktree's true merge-base. */
+	aheadCommits: number;
+	diverged: boolean;
+	worktreeModifiedAfterDeliver: boolean;
+	/** Files modified both on `mergeBase..currentBase` and by this task (touched files + writeScope). */
+	overlappingFiles: string[];
+	/** Files modified on `mergeBase..currentBase` in the same directory/module as this task's files (excluding `overlappingFiles`). */
+	relatedModuleFiles: string[];
+	/** Potentially affected symbols extracted from upstream diff hunk headers & changed declarations. */
+	affectedSymbols: string[];
+	/** Human-readable verification status lines (e.g. `"Worker checks passed on old base"`). */
+	verificationNotes: string[];
 }
 
 export const MAX_ACCEPTANCE_CHECKS = 8;
 export const MAX_ACCEPTANCE_EXEMPT_GLOBS = 16;
 
 const REVIEW_MODE_SET = new Set<string>(ACCEPTANCE_REVIEW_MODES);
+const INTEGRATION_MODE_SET = new Set<string>(ACCEPTANCE_INTEGRATION_MODES);
+const INTEGRATION_STATUS_SET = new Set<string>(["not_needed", "passed", "conflict", "failed"]);
 const RUN_STAGE_SET = new Set<string>(["verifying", "waiting_reviewer", "reviewing", "ready", "blocked"]);
 const GIT_PUSH_RE = /(?:^|[\s;|&`(])git(?:\s+-[^\s]+)*\s+push\b/i;
 
 export function isAcceptanceReviewMode(value: unknown): value is AcceptanceReviewMode {
 	return typeof value === "string" && REVIEW_MODE_SET.has(value);
+}
+
+export function isAcceptanceIntegrationMode(value: unknown): value is AcceptanceIntegrationMode {
+	return typeof value === "string" && INTEGRATION_MODE_SET.has(value);
 }
 
 /** Strict normalization used at tool / `create_task` entry points (throws descriptive errors on malformed input). */
@@ -146,14 +191,25 @@ export function normalizeTaskAcceptanceStrict(raw: unknown): TaskAcceptanceSpec 
 		reviewer = obj.reviewer.trim();
 	}
 
+	let integration: AcceptanceIntegrationMode | undefined;
+	if (obj.integration !== undefined) {
+		if (!isAcceptanceIntegrationMode(obj.integration)) {
+			throw new Error(
+				`acceptance.integration must be one of ${ACCEPTANCE_INTEGRATION_MODES.join(" | ")} (got ${JSON.stringify(obj.integration)}).`,
+			);
+		}
+		integration = obj.integration;
+	}
+
 	if (reviewer && review === "none") {
 		throw new Error('acceptance cannot set both reviewer and review: "none".');
 	}
-	if (!checks?.length && !review && !reviewer) return undefined;
+	if (!checks?.length && !review && !reviewer && !integration) return undefined;
 	return {
 		...(checks?.length ? { checks } : {}),
 		...(review ? { review } : reviewer ? { review: "required" } : {}),
 		...(reviewer ? { reviewer } : {}),
+		...(integration ? { integration } : {}),
 	};
 }
 
@@ -172,12 +228,50 @@ export function normalizeTaskAcceptanceLenient(raw: unknown): TaskAcceptanceSpec
 		: undefined;
 	const review = isAcceptanceReviewMode(obj.review) ? obj.review : undefined;
 	const reviewer = typeof obj.reviewer === "string" && obj.reviewer.trim() ? obj.reviewer.trim() : undefined;
-	if (!checks?.length && !review && !reviewer) return undefined;
+	const integration = isAcceptanceIntegrationMode(obj.integration) ? obj.integration : undefined;
+	if (!checks?.length && !review && !reviewer && !integration) return undefined;
 	return {
 		...(checks?.length ? { checks } : {}),
 		...(review ? { review } : {}),
 		...(reviewer ? { reviewer } : {}),
+		...(integration ? { integration } : {}),
 	};
+}
+
+function normalizeCheckResultsLenient(raw: unknown): AcceptanceCheckResult[] {
+	const checks: AcceptanceCheckResult[] = [];
+	if (!Array.isArray(raw)) return checks;
+	for (const entry of raw) {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+		const e = entry as Record<string, unknown>;
+		if (typeof e.command !== "string" || !e.command.trim() || typeof e.ok !== "boolean") continue;
+		const summary = Array.isArray(e.summary)
+			? e.summary.filter(
+					(s): s is AcceptanceCheckSummaryEntry =>
+						typeof s === "object" &&
+						s !== null &&
+						typeof (s as Record<string, unknown>).name === "string" &&
+						typeof (s as Record<string, unknown>).status === "string",
+				)
+			: undefined;
+		checks.push({
+			command: e.command.trim(),
+			ok: e.ok,
+			...(typeof e.exitCode === "number" || e.exitCode === null ? { exitCode: e.exitCode } : {}),
+			durationMs: typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? e.durationMs : 0,
+			...(summary?.length ? { summary } : {}),
+			...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),
+			...(typeof e.logPath === "string" && e.logPath.trim() ? { logPath: e.logPath.trim() } : {}),
+			...(e.cached === true ? { cached: true } : {}),
+			...(e.cachedFrom === "worker" || e.cachedFrom === "reviewer" || e.cachedFrom === "host" || e.cachedFrom === "bg"
+				? { cachedFrom: e.cachedFrom }
+				: {}),
+			...(typeof e.cachedAt === "number" && Number.isFinite(e.cachedAt) && e.cachedAt > 0
+				? { cachedAt: Math.floor(e.cachedAt) }
+				: {}),
+		});
+	}
+	return checks;
 }
 
 export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceState | undefined {
@@ -192,39 +286,17 @@ export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceSta
 		obj.reviewDecision === "optional"
 			? obj.reviewDecision
 			: "optional";
-	const checks: AcceptanceCheckResult[] = [];
-	if (Array.isArray(obj.checks)) {
-		for (const entry of obj.checks) {
-			if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-			const e = entry as Record<string, unknown>;
-			if (typeof e.command !== "string" || !e.command.trim() || typeof e.ok !== "boolean") continue;
-			const summary = Array.isArray(e.summary)
-				? e.summary.filter(
-						(s): s is AcceptanceCheckSummaryEntry =>
-							typeof s === "object" &&
-							s !== null &&
-							typeof (s as Record<string, unknown>).name === "string" &&
-							typeof (s as Record<string, unknown>).status === "string",
-					)
-				: undefined;
-			checks.push({
-				command: e.command.trim(),
-				ok: e.ok,
-				...(typeof e.exitCode === "number" || e.exitCode === null ? { exitCode: e.exitCode } : {}),
-				durationMs: typeof e.durationMs === "number" && Number.isFinite(e.durationMs) && e.durationMs >= 0 ? e.durationMs : 0,
-				...(summary?.length ? { summary } : {}),
-				...(typeof e.errorSnippet === "string" && e.errorSnippet.trim() ? { errorSnippet: e.errorSnippet.trim() } : {}),
-				...(typeof e.logPath === "string" && e.logPath.trim() ? { logPath: e.logPath.trim() } : {}),
-				...(e.cached === true ? { cached: true } : {}),
-				...(e.cachedFrom === "worker" || e.cachedFrom === "reviewer" || e.cachedFrom === "host" || e.cachedFrom === "bg"
-					? { cachedFrom: e.cachedFrom }
-					: {}),
-				...(typeof e.cachedAt === "number" && Number.isFinite(e.cachedAt) && e.cachedAt > 0
-					? { cachedAt: Math.floor(e.cachedAt) }
-					: {}),
-			});
-		}
-	}
+	const checks = normalizeCheckResultsLenient(obj.checks);
+	const integrationChecks = normalizeCheckResultsLenient(obj.integrationChecks);
+	const integrationStatus =
+		typeof obj.integrationStatus === "string" && INTEGRATION_STATUS_SET.has(obj.integrationStatus)
+			? (obj.integrationStatus as TaskAcceptanceState["integrationStatus"])
+			: undefined;
+	const integrationConflictFiles = Array.isArray(obj.integrationConflictFiles)
+		? obj.integrationConflictFiles
+				.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+				.map((f) => f.trim())
+		: undefined;
 	return {
 		forVersion: Math.floor(obj.forVersion),
 		stage: obj.stage as AcceptanceRunStage,
@@ -239,6 +311,12 @@ export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceSta
 		...(typeof obj.reviewTaskId === "string" && obj.reviewTaskId.trim() ? { reviewTaskId: obj.reviewTaskId.trim() } : {}),
 		...(typeof obj.reviewer === "string" && obj.reviewer.trim() ? { reviewer: obj.reviewer.trim() } : {}),
 		...(typeof obj.blockReason === "string" && obj.blockReason.trim() ? { blockReason: obj.blockReason.trim() } : {}),
+		...(integrationStatus ? { integrationStatus } : {}),
+		...(typeof obj.integrationBaseSha === "string" && obj.integrationBaseSha.trim()
+			? { integrationBaseSha: obj.integrationBaseSha.trim() }
+			: {}),
+		...(integrationChecks.length > 0 ? { integrationChecks } : {}),
+		...(integrationConflictFiles?.length ? { integrationConflictFiles } : {}),
 		startedAt: typeof obj.startedAt === "number" && Number.isFinite(obj.startedAt) ? obj.startedAt : 0,
 		updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
 	};
@@ -349,6 +427,7 @@ export function shouldRunAcceptancePipeline(
 	if (options.isAutoCloseTask) return false;
 	const hasChecks = Boolean(spec?.checks && spec.checks.length > 0);
 	if (hasChecks) return true;
+	if (options.hasWorktree && spec?.integration && spec.integration !== "never") return true;
 	const mode = resolveEffectiveReviewMode(spec, policy);
 	if (mode === "required" || mode === "auto") {
 		// Without an explicit task-level `acceptance`, only apply project-level `defaultReview` to worktree-bearing write tasks
@@ -361,6 +440,62 @@ export function shouldRunAcceptancePipeline(
 	return false;
 }
 
+/** Resolve effective pre-merge integration verification mode (`"on-overlap"` by default when checks exist on an isolated worktree). */
+export function resolveEffectiveIntegrationMode(
+	spec: TaskAcceptanceSpec | undefined,
+	options: { hasIsolatedWorktree: boolean },
+): AcceptanceIntegrationMode {
+	if (spec?.integration) return spec.integration;
+	if (options.hasIsolatedWorktree && spec?.checks && spec.checks.length > 0) return "on-overlap";
+	return "never";
+}
+
+/** Render a structured `[Integration Drift]` block when base advancement affects or overlaps this task. Returns `""` when no drift exists. */
+export function formatIntegrationDriftBlock(report: IntegrationDriftReport | undefined): string {
+	if (!report) return "";
+	if (report.aheadCommits <= 0 && !report.diverged && !report.worktreeModifiedAfterDeliver) return "";
+	const lines: string[] = ["[Integration Drift]"];
+	if (report.diverged) {
+		lines.push(`  Base diverged${report.baseBranch ? ` on ${report.baseBranch}` : ""}`);
+	} else if (report.aheadCommits > 0) {
+		lines.push(
+			`  Base advanced: ${report.aheadCommits} commit${report.aheadCommits === 1 ? "" : "s"}${report.baseBranch ? ` on ${report.baseBranch}` : ""}`,
+		);
+	}
+	if (report.worktreeModifiedAfterDeliver) {
+		lines.push("  Worktree modified after deliver");
+	}
+	if (report.overlappingFiles.length > 0) {
+		lines.push("  Changed files overlapping this task:");
+		for (const f of report.overlappingFiles.slice(0, 8)) {
+			lines.push(`    ${f}`);
+		}
+		if (report.overlappingFiles.length > 8) {
+			lines.push(`    … (+${report.overlappingFiles.length - 8} more)`);
+		}
+	}
+	if (report.relatedModuleFiles.length > 0) {
+		lines.push("  Related module files changed on base:");
+		for (const f of report.relatedModuleFiles.slice(0, 6)) {
+			lines.push(`    ${f}`);
+		}
+		if (report.relatedModuleFiles.length > 6) {
+			lines.push(`    … (+${report.relatedModuleFiles.length - 6} more)`);
+		}
+	}
+	if (report.affectedSymbols.length > 0) {
+		lines.push("  Potentially affected symbols:");
+		lines.push(`    ${report.affectedSymbols.slice(0, 8).join(", ")}`);
+	}
+	if (report.verificationNotes.length > 0) {
+		lines.push("  Verification:");
+		for (const note of report.verificationNotes) {
+			lines.push(`    ${note}`);
+		}
+	}
+	return lines.join("\n");
+}
+
 export interface AcceptanceCardInput {
 	taskId: string;
 	title?: string;
@@ -371,6 +506,7 @@ export interface AcceptanceCardInput {
 	diffStat?: { files: number; added: number; deleted: number; binary?: number };
 	state: TaskAcceptanceState;
 	driftText: string;
+	driftReport?: IntegrationDriftReport;
 	deliverableRelPath?: string;
 	reviewerLabel?: string;
 	reviewSummary?: string;
@@ -429,7 +565,17 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 		}
 	}
 
-	rows.push(["Drift", input.driftText]);
+	if (input.state.integrationStatus && input.state.integrationStatus !== "not_needed") {
+		const intLabel =
+			input.state.integrationStatus === "passed"
+				? `PASS${input.state.integrationBaseSha ? ` (on ${input.state.integrationBaseSha.slice(0, 8)})` : ""}`
+				: input.state.integrationStatus === "conflict"
+					? `CONFLICT${input.state.integrationConflictFiles?.length ? ` (${input.state.integrationConflictFiles.slice(0, 3).join(", ")})` : ""}`
+					: "FAIL";
+		rows.push(["Integration", intLabel]);
+	}
+
+	rows.push(["Drift", input.driftReport?.summary ?? input.driftText]);
 
 	const labelWidth = Math.max(10, ...rows.map(([label]) => label.length + 2));
 	const lines: string[] = [banner];
@@ -437,8 +583,23 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 		lines.push(`  ${label.padEnd(labelWidth)}${value}`);
 	}
 
+	const showDriftDetails = Boolean(
+		input.driftReport &&
+			(input.driftReport.overlappingFiles.length > 0 ||
+				input.driftReport.relatedModuleFiles.length > 0 ||
+				input.driftReport.affectedSymbols.length > 0 ||
+				(input.state.integrationStatus && input.state.integrationStatus !== "not_needed")),
+	);
+	if (showDriftDetails) {
+		const driftBlock = formatIntegrationDriftBlock(input.driftReport);
+		if (driftBlock) {
+			lines.push("", driftBlock);
+		}
+	}
+
 	if (isBlocked) {
-		const failedCheck = input.state.checks.find((c) => !c.ok);
+		const failedCheck =
+			input.state.integrationChecks?.find((c) => !c.ok) ?? input.state.checks.find((c) => !c.ok);
 		if (failedCheck?.errorSnippet) {
 			lines.push(`  Failure   ${failedCheck.errorSnippet}`);
 		}
