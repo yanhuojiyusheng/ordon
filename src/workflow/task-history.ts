@@ -44,6 +44,11 @@ export interface TaskHistoryRecord {
 	text: string;
 	outcome: TaskHistoryOutcome;
 	createdAt: number;
+	startedAt?: number;
+	deliveredAt?: number;
+	reviewStartedAt?: number;
+	reviewFinishedAt?: number;
+	acceptedAt?: number;
 	finishedAt: number;
 	durationMs: number;
 	closedBy: string;
@@ -218,6 +223,21 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 			text: typeof raw.text === "string" ? raw.text : "",
 			outcome: raw.outcome,
 			createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : raw.finishedAt,
+			...(typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt) && raw.startedAt > 0
+				? { startedAt: Math.floor(raw.startedAt) }
+				: {}),
+			...(typeof raw.deliveredAt === "number" && Number.isFinite(raw.deliveredAt) && raw.deliveredAt > 0
+				? { deliveredAt: Math.floor(raw.deliveredAt) }
+				: {}),
+			...(typeof raw.reviewStartedAt === "number" && Number.isFinite(raw.reviewStartedAt) && raw.reviewStartedAt > 0
+				? { reviewStartedAt: Math.floor(raw.reviewStartedAt) }
+				: {}),
+			...(typeof raw.reviewFinishedAt === "number" && Number.isFinite(raw.reviewFinishedAt) && raw.reviewFinishedAt > 0
+				? { reviewFinishedAt: Math.floor(raw.reviewFinishedAt) }
+				: {}),
+			...(typeof raw.acceptedAt === "number" && Number.isFinite(raw.acceptedAt) && raw.acceptedAt > 0
+				? { acceptedAt: Math.floor(raw.acceptedAt) }
+				: {}),
 			finishedAt: Number.isFinite(raw.finishedAt) ? raw.finishedAt : raw.createdAt,
 			durationMs:
 				typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
@@ -358,6 +378,21 @@ export function appendTaskHistory(
 		text: clipHistory(redactCommandSecrets(record.text), MAX_TASK_TEXT),
 		outcome: record.outcome,
 		createdAt: record.createdAt,
+		...(typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt > 0
+			? { startedAt: Math.floor(record.startedAt) }
+			: {}),
+		...(typeof record.deliveredAt === "number" && Number.isFinite(record.deliveredAt) && record.deliveredAt > 0
+			? { deliveredAt: Math.floor(record.deliveredAt) }
+			: {}),
+		...(typeof record.reviewStartedAt === "number" && Number.isFinite(record.reviewStartedAt) && record.reviewStartedAt > 0
+			? { reviewStartedAt: Math.floor(record.reviewStartedAt) }
+			: {}),
+		...(typeof record.reviewFinishedAt === "number" && Number.isFinite(record.reviewFinishedAt) && record.reviewFinishedAt > 0
+			? { reviewFinishedAt: Math.floor(record.reviewFinishedAt) }
+			: {}),
+		...(typeof record.acceptedAt === "number" && Number.isFinite(record.acceptedAt) && record.acceptedAt > 0
+			? { acceptedAt: Math.floor(record.acceptedAt) }
+			: {}),
 		finishedAt: record.finishedAt,
 		durationMs: Math.max(0, record.durationMs),
 		closedBy: record.closedBy,

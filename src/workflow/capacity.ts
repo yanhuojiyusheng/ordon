@@ -19,8 +19,29 @@ import {
 	type TaskDependencyBlock,
 } from "./task-deps.js";
 
-/** Minimum runtime of an in-flight task (15 minutes) before it qualifies as a long-tail straggler. */
+/** Minimum runtime of an active execution task (15 minutes) before it qualifies as a long-tail straggler even with ongoing progress. */
 export const TAIL_LONG_TASK_MS = 15 * 60_000;
+
+/** Silence window (10 minutes) without meaningful progress (`report(progress)`, `plan`, or live tool/token activity) before an active task triggers a stall/tail alert. */
+export const TAIL_NO_PROGRESS_MS = 10 * 60_000;
+
+/** Minimum wait-for-acceptance duration (10 minutes) since delivery/review completion before an untouched `pending_review` task triggers Trigger A. */
+export const TAIL_ACCEPT_WAIT_MS = 10 * 60_000;
+
+/** Minimum wait-for-acceptance duration (5 minutes) since delivery/review completion for a reworked `pending_review` task before triggering Trigger A. */
+export const TAIL_REWORK_ACCEPT_WAIT_MS = 5 * 60_000;
+
+/** Minimum duration of the current rework round (5 minutes) before a `reworkCount >= 2` active task fires as a bottleneck (prevents 0-second alerts right after `rework_task`). */
+export const TAIL_REWORK_ROUND_MS = 5 * 60_000;
+
+/** Minimum duration of a linked `reviewOf` review task (12 minutes) before firing a review-bottleneck alert. */
+export const TAIL_REVIEW_LONG_MS = 12 * 60_000;
+
+/** Silence window (8 minutes) without reviewer activity before a linked `reviewOf` task fires a review-bottleneck alert. */
+export const TAIL_REVIEW_NO_PROGRESS_MS = 8 * 60_000;
+
+/** Silence window (5 minutes) without stdout/stderr output before a running `bg_task` fires a silent-command alert. */
+export const TAIL_BG_SILENT_MS = 5 * 60_000;
 
 /** Minimum interval (10 minutes) between repeated `[Tail-alert]` reminders for the same active straggler task. */
 export const TAIL_ALERT_COOLDOWN_MS = 10 * 60_000;
@@ -115,6 +136,16 @@ export interface CapacityTaskView {
 	stalledNote?: string;
 	createdAt: number;
 	startedAt?: number;
+	/** Start of the current execution/rework round (reset on `rework_task`). */
+	roundStartedAt?: number;
+	/** Latest meaningful progress timestamp (combining `report(progress)`, `plan` updates, and live member token/tool events). */
+	lastProgressAt?: number;
+	/** Latest delivery timestamp into `pending_review`. */
+	deliveredAt?: number;
+	/** Latest linked `reviewOf` review start timestamp on this subject task. */
+	reviewStartedAt?: number;
+	/** Latest linked `reviewOf` review completion timestamp on this subject task. */
+	reviewFinishedAt?: number;
 }
 
 export interface PendingJobView {
@@ -129,6 +160,8 @@ export interface CapacityBgTaskView {
 	label?: string;
 	command: string;
 	startedAt: number;
+	/** Epoch ms of the latest stdout/stderr output chunk (used to detect silent/hung background verification commands). */
+	lastOutputAt?: number;
 	tainted?: boolean;
 }
 
@@ -660,9 +693,62 @@ function taskAgeMs(task: CapacityTaskView, now: number): number {
 	return Math.max(0, now - (task.startedAt ?? task.createdAt));
 }
 
+function roundAgeMs(task: CapacityTaskView, now: number): number {
+	return Math.max(0, now - (task.roundStartedAt ?? task.startedAt ?? task.createdAt));
+}
+
+function progressSilenceMs(task: CapacityTaskView, now: number): number | undefined {
+	if (task.lastProgressAt === undefined || !Number.isFinite(task.lastProgressAt) || task.lastProgressAt <= 0) {
+		return undefined;
+	}
+	return Math.max(0, now - task.lastProgressAt);
+}
+
+/**
+ * Determine the exact moment a `pending_review` task became ready for superior acceptance:
+ * `max(deliveredAt, reviewFinishedAt, acceptanceState.updatedAt when stage === "ready")`.
+ * Falls back to `startedAt ?? createdAt` (`explicit: false`) only for legacy records lacking phase timestamps.
+ */
+function acceptWaitAnchorOf(task: CapacityTaskView): { anchor: number; explicit: boolean } {
+	const acc = liveAcceptanceStateOf(task);
+	const candidates = [
+		task.deliveredAt,
+		task.reviewFinishedAt,
+		acc?.stage === "ready" ? acc.updatedAt : undefined,
+	].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+	if (candidates.length > 0) {
+		return { anchor: Math.max(...candidates), explicit: true };
+	}
+	return { anchor: task.startedAt ?? task.createdAt, explicit: false };
+}
+
+function isAcceptWaitEligible(task: CapacityTaskView, now: number): boolean {
+	// Reworked tasks (`reworkCount >= 1`) still trigger the one-shot Land-and-Split nudge as soon as their new version lands,
+	// so Boss/Manager considers landing core & splitting P2s before issuing another rework round.
+	if ((task.reworkCount ?? 0) >= 1) return true;
+	const { anchor, explicit } = acceptWaitAnchorOf(task);
+	const waitMs = Math.max(0, now - anchor);
+	return waitMs >= (explicit ? TAIL_ACCEPT_WAIT_MS : TAIL_LONG_TASK_MS);
+}
+
+function formatAcceptWaitReason(task: CapacityTaskView, now: number): string {
+	const { anchor, explicit } = acceptWaitAnchorOf(task);
+	if (!explicit) return formatBottleneckReason(task, now);
+	const waitMs = Math.max(0, now - anchor);
+	const parts: string[] = [];
+	if ((task.reworkCount ?? 0) >= 1) parts.push(`reworks: ${task.reworkCount}`);
+	parts.push(`awaiting acceptance ${formatDuration(waitMs)}`);
+	return parts.join(", ");
+}
+
 function isBottleneckTask(task: CapacityTaskView, now: number): boolean {
-	if ((task.reworkCount ?? 0) >= 2) return true;
-	return taskAgeMs(task, now) >= TAIL_LONG_TASK_MS;
+	const silence = progressSilenceMs(task, now);
+	if (silence !== undefined && silence >= TAIL_NO_PROGRESS_MS) return true;
+	const roundMs = roundAgeMs(task, now);
+	if ((task.reworkCount ?? 0) >= 2) {
+		return task.roundStartedAt !== undefined ? roundMs >= TAIL_REWORK_ROUND_MS : true;
+	}
+	return roundMs >= TAIL_LONG_TASK_MS;
 }
 
 /**
@@ -688,20 +774,61 @@ function pickWorstBottleneck(tasks: readonly CapacityTaskView[], now: number): C
 			best = t;
 			continue;
 		}
+		const tSilent = (progressSilenceMs(t, now) ?? 0) >= TAIL_NO_PROGRESS_MS ? 1 : 0;
+		const bSilent = (progressSilenceMs(best, now) ?? 0) >= TAIL_NO_PROGRESS_MS ? 1 : 0;
+		if (tSilent !== bSilent) {
+			if (tSilent > bSilent) best = t;
+			continue;
+		}
 		const rDiff = (t.reworkCount ?? 0) - (best.reworkCount ?? 0);
-		if (rDiff > 0 || (rDiff === 0 && taskAgeMs(t, now) > taskAgeMs(best, now))) {
+		if (rDiff > 0 || (rDiff === 0 && roundAgeMs(t, now) > roundAgeMs(best, now))) {
 			best = t;
 		}
 	}
 	return best;
 }
 
-function formatBottleneckReason(task: CapacityTaskView, now: number): string {
+function countWaitingDependentsOf(taskId: string, allTasks: readonly CapacityTaskView[]): number {
+	let count = 0;
+	for (const t of allTasks) {
+		if (t.waitingDependency !== true || t.dependencyBlock) continue;
+		if (t.dependsOn?.some((dep) => dep.taskId === taskId)) count += 1;
+	}
+	return count;
+}
+
+function formatBottleneckReason(task: CapacityTaskView, now: number, blockedDependents = 0): string {
 	const parts: string[] = [];
-	if ((task.reworkCount ?? 0) >= 1) parts.push(`reworks: ${task.reworkCount}`);
-	const elapsedMs = taskAgeMs(task, now);
-	if (elapsedMs >= TAIL_LONG_TASK_MS) parts.push(`elapsed ${formatDuration(elapsedMs)}`);
+	const reworks = task.reworkCount ?? 0;
+	const roundMs = roundAgeMs(task, now);
+	const silence = progressSilenceMs(task, now);
+	if (reworks >= 1) parts.push(`reworks: ${reworks}`);
+	if (silence !== undefined && silence >= TAIL_NO_PROGRESS_MS) {
+		parts.push(`no progress ${formatDuration(silence)}`);
+		parts.push(reworks >= 1 && task.roundStartedAt !== undefined ? `round ${formatDuration(roundMs)}` : `elapsed ${formatDuration(roundMs)}`);
+	} else if (reworks >= 1 && task.roundStartedAt !== undefined) {
+		parts.push(`round ${formatDuration(roundMs)}`);
+		if (silence !== undefined) parts.push(`last progress ${formatDuration(silence)} ago`);
+	} else if (roundMs >= TAIL_LONG_TASK_MS) {
+		parts.push(`elapsed ${formatDuration(roundMs)}`);
+		if (silence !== undefined) parts.push(`last progress ${formatDuration(silence)} ago`);
+	}
+	if (blockedDependents > 0) {
+		parts.push(`blocking ${blockedDependents} waiting task${blockedDependents === 1 ? "" : "s"}`);
+	}
 	return parts.join(", ") || "long-running";
+}
+
+function evaluateReviewBottleneck(
+	reviewTask: CapacityTaskView,
+	subjectTask: CapacityTaskView | undefined,
+	now: number,
+): { bottleneck: boolean; reviewMs: number; silenceMs?: number } {
+	const revStart = reviewTask.startedAt ?? subjectTask?.reviewStartedAt ?? reviewTask.createdAt;
+	const reviewMs = Math.max(0, now - revStart);
+	const silenceMs = progressSilenceMs(reviewTask, now);
+	const bottleneck = (silenceMs !== undefined && silenceMs >= TAIL_REVIEW_NO_PROGRESS_MS) || reviewMs >= TAIL_REVIEW_LONG_MS;
+	return { bottleneck, reviewMs, ...(silenceMs !== undefined ? { silenceMs } : {}) };
 }
 
 /** Strip an existing trailing `[Capacity]` / `[READY]` / `[Tail-alert]` block before re-appending a fresh snapshot on retry/replay. */
@@ -1500,7 +1627,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			if (isFailedPendingReview(t)) return false;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(t))) return false;
 			if (liveAcceptanceStateOf(t)?.stage === "blocked") return false;
-			if (!((t.reworkCount ?? 0) >= 1 || taskAgeMs(t, now) >= TAIL_LONG_TASK_MS)) return false;
+			if (!isAcceptWaitEligible(t, now)) return false;
 			if (!alertTracker) return true;
 			const edgeKey = acceptEdgeKeyOf(t);
 			return alertTracker.canFireAcceptEdge(edgeKey) && alertTracker.suppressionEndAt(edgeKey, now) === undefined;
@@ -1522,7 +1649,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				const targets = alertTracker ? reserved.map((r) => r.task) : eligibleAccept;
 				if (targets.length === 1) {
 					const only = targets[0]!;
-					alertLine = `[Tail-alert] ${only.taskId} awaits your acceptance (${formatBottleneckReason(only, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
+					alertLine = `[Tail-alert] ${only.taskId} awaits your acceptance (${formatAcceptWaitReason(only, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
 				} else if (targets.length > 1) {
 					const sample = formatNameSample(
 						targets.map((t) => t.taskId),
@@ -1570,7 +1697,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 					alertTracker.releaseOwnerAlert(owner, ownerLease);
 				}
 				if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
-					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}) — keep ${bottleneck.taskId} strictly on blocking P0/P1; peel untouched files via update_task + create_task to idle workers, or merge accepted core first and fan out follow-ups.`;
+					const depCount = countWaitingDependentsOf(bottleneck.taskId, taskList);
+					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now, depCount)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}) — keep ${bottleneck.taskId} strictly on blocking P0/P1; peel untouched files via update_task + create_task to idle workers, or merge accepted core first and fan out follow-ups.`;
 					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
 						alertCommit = () => {
 							alertTracker.confirmCooldown(cdKey, cdLease, now);
@@ -1626,7 +1754,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 						3,
 					);
 					const leadRef = bottleneckSummary.managerName ?? bottleneckSummary.dept.name;
-					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now)}) while ${idleNames} sit idle — dispatch idle review/explorer capacity on already-merged commits (<base>..<dept-branch>), or instruct ${leadRef} to Land-and-Split non-blocking P2s instead of waiting on a full-department barrier.`;
+					const depCount = countWaitingDependentsOf(bottleneckTask.taskId, taskList);
+					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now, depCount)}) while ${idleNames} sit idle — dispatch idle review/explorer capacity on already-merged commits (<base>..<dept-branch>), or instruct ${leadRef} to Land-and-Split non-blocking P2s instead of waiting on a full-department barrier.`;
 					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
 						alertCommit = () => {
 							alertTracker.confirmCooldown(cdKey, cdLease, now);
@@ -1637,6 +1766,95 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 							alertTracker.releaseOwnerAlert(owner, ownerLease);
 						};
 					}
+				}
+			}
+		}
+	}
+
+	// Trigger R: Long-running or silent linked `reviewOf` review task (measured by review duration & reviewer activity, not subject creation time)
+	if (ownerCanAlert && !alertLine) {
+		const taskById = new Map(taskList.map((t) => [t.taskId, t]));
+		let worstReview: { review: CapacityTaskView; subjectId: string; reviewMs: number; silenceMs?: number } | undefined;
+		for (const [subjectId, reviews] of activeReviewsBySubject.entries()) {
+			const subjectTask = taskById.get(subjectId);
+			for (const reviewTask of reviews) {
+				if (!isTaskOwnedByDispatcher(reviewTask, owner, mgrDept, team)) continue;
+				const cdKey = `${owner}\0review-straggler\0${reviewTask.taskId}`;
+				if (alertTracker && alertTracker.suppressionEndAt(cdKey, now) !== undefined) continue;
+				const evalRes = evaluateReviewBottleneck(reviewTask, subjectTask, now);
+				if (!evalRes.bottleneck) continue;
+				if (!worstReview || evalRes.reviewMs > worstReview.reviewMs) {
+					worstReview = {
+						review: reviewTask,
+						subjectId,
+						reviewMs: evalRes.reviewMs,
+						...(evalRes.silenceMs !== undefined ? { silenceMs: evalRes.silenceMs } : {}),
+					};
+				}
+			}
+		}
+		if (worstReview) {
+			const cdKey = `${owner}\0review-straggler\0${worstReview.review.taskId}`;
+			const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
+			const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+			if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
+				alertTracker.releaseOwnerAlert(owner, ownerLease);
+			}
+			if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
+				const reasonParts = [`reviewing ${formatDuration(worstReview.reviewMs)}`];
+				if (worstReview.silenceMs !== undefined && worstReview.silenceMs >= TAIL_REVIEW_NO_PROGRESS_MS) {
+					reasonParts.push(`no progress ${formatDuration(worstReview.silenceMs)}`);
+				} else if (worstReview.silenceMs !== undefined) {
+					reasonParts.push(`last progress ${formatDuration(worstReview.silenceMs)} ago`);
+				}
+				alertLine = `[Tail-alert] Review of ${worstReview.subjectId} by ${worstReview.review.target} (${worstReview.review.taskId}: ${reasonParts.join(", ")}) — check progress via get_task({ taskId: "${worstReview.review.taskId}" }) or reassign if stalled.`;
+				if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
+					alertCommit = () => {
+						alertTracker.confirmCooldown(cdKey, cdLease, now);
+						alertTracker.confirmOwnerAlert(owner, ownerLease, now);
+					};
+					alertRelease = () => {
+						alertTracker.releaseEdgeLease(cdKey, cdLease);
+						alertTracker.releaseOwnerAlert(owner, ownerLease);
+					};
+				}
+			}
+		}
+	}
+
+	// Trigger BG: Running background verification command (`bg_task`) with prolonged silence (no stdout/stderr output)
+	if (ownerCanAlert && !alertLine && input.runningBgTasks && input.runningBgTasks.length > 0) {
+		let worstBg: { bg: CapacityBgTaskView; silentMs: number; runMs: number } | undefined;
+		for (const bg of input.runningBgTasks) {
+			if (bg.lastOutputAt === undefined || !Number.isFinite(bg.lastOutputAt) || bg.lastOutputAt <= 0) continue;
+			const silentMs = Math.max(0, now - bg.lastOutputAt);
+			if (silentMs < TAIL_BG_SILENT_MS) continue;
+			const cdKey = `${owner}\0bg-silent\0${bg.id}`;
+			if (alertTracker && alertTracker.suppressionEndAt(cdKey, now) !== undefined) continue;
+			const runMs = Math.max(0, now - bg.startedAt);
+			if (!worstBg || silentMs > worstBg.silentMs) {
+				worstBg = { bg, silentMs, runMs };
+			}
+		}
+		if (worstBg) {
+			const cdKey = `${owner}\0bg-silent\0${worstBg.bg.id}`;
+			const ownerLease = alertTracker ? alertTracker.reserveOwnerAlert(owner, now) : undefined;
+			const cdLease = alertTracker && ownerLease !== undefined ? alertTracker.reserveCooldown(cdKey, now) : undefined;
+			if (alertTracker && ownerLease !== undefined && cdLease === undefined) {
+				alertTracker.releaseOwnerAlert(owner, ownerLease);
+			}
+			if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
+				const tag = cleanReadyLine(worstBg.bg.label ?? worstBg.bg.command, 32) ?? worstBg.bg.id;
+				alertLine = `[Tail-alert] Background command ${worstBg.bg.id} (${tag}) silent for ${formatDuration(worstBg.silentMs)} (running ${formatDuration(worstBg.runMs)}) — check bg_task({ action: "status", id: "${worstBg.bg.id}" }) or cancel if hung.`;
+				if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
+					alertCommit = () => {
+						alertTracker.confirmCooldown(cdKey, cdLease, now);
+						alertTracker.confirmOwnerAlert(owner, ownerLease, now);
+					};
+					alertRelease = () => {
+						alertTracker.releaseEdgeLease(cdKey, cdLease);
+						alertTracker.releaseOwnerAlert(owner, ownerLease);
+					};
 				}
 			}
 		}
@@ -1835,6 +2053,9 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 			if (alertTracker && !alertTracker.canFireAcceptEdge(acceptKey)) return [];
 			return [acceptKey];
 		}
+		if (task.reviewOf) {
+			return [`${owner}\0review-straggler\0${task.taskId}`];
+		}
 		const dept = (team.members[task.target]?.department ?? "").trim();
 		const directKey = `${owner}\0direct-straggler\0${task.taskId}`;
 		if (!dept || isBoss) return dept ? [`${owner}\0dept-straggler\0${dept}:${task.taskId}`] : [directKey];
@@ -1846,6 +2067,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		if (earliestDue === undefined || at < earliestDue) earliestDue = at;
 	};
 	const normalizedTasks = normalizeCapacityTasks(input);
+	const taskById = new Map(normalizedTasks.map((t) => [t.taskId, t]));
 	const activeReviewsBySubject = buildActiveReviewsBySubject(normalizedTasks);
 	for (const task of normalizedTasks) {
 		if (task.target === owner || task.target === "boss" || task.waitingDependency === true) continue;
@@ -1860,12 +2082,39 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 			const acc = liveAcceptanceStateOf(task);
 			if (acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "blocked") continue;
 		}
-		const startedAt = task.startedAt ?? task.createdAt;
 		const tracked =
 			task.state === "pending_review" ? true : (task.state === "active" || task.state === "queued") && task.reportedDone !== true;
 		if (!tracked) continue;
+		let rawDue: number;
+		if (task.state === "pending_review") {
+			if ((task.reworkCount ?? 0) >= 1) {
+				rawDue = now;
+			} else {
+				const { anchor, explicit } = acceptWaitAnchorOf(task);
+				rawDue = anchor + (explicit ? TAIL_ACCEPT_WAIT_MS : TAIL_LONG_TASK_MS);
+			}
+		} else if (task.reviewOf) {
+			const subject = taskById.get(task.reviewOf);
+			const revStart = task.startedAt ?? subject?.reviewStartedAt ?? task.createdAt;
+			const revDurationDue = revStart + TAIL_REVIEW_LONG_MS;
+			const revSilenceDue =
+				task.lastProgressAt !== undefined && task.lastProgressAt > 0
+					? task.lastProgressAt + TAIL_REVIEW_NO_PROGRESS_MS
+					: Number.POSITIVE_INFINITY;
+			rawDue = Math.min(revDurationDue, revSilenceDue);
+		} else {
+			const roundStart = task.roundStartedAt ?? task.startedAt ?? task.createdAt;
+			const roundThreshold =
+				(task.reworkCount ?? 0) >= 2 && task.roundStartedAt !== undefined ? TAIL_REWORK_ROUND_MS : TAIL_LONG_TASK_MS;
+			const roundDue = roundStart + roundThreshold;
+			const progressDue =
+				task.lastProgressAt !== undefined && task.lastProgressAt > 0
+					? task.lastProgressAt + TAIL_NO_PROGRESS_MS
+					: Number.POSITIVE_INFINITY;
+			rawDue = Math.min(roundDue, progressDue);
+		}
 		// Clamped to `now` so an already-overdue straggler is due immediately, then deferred only by its own key.
-		const wanted = Math.max(startedAt + TAIL_LONG_TASK_MS, now);
+		const wanted = Math.max(rawDue, now);
 		const keys = alertKeys(task);
 		if (keys.length === 0) continue;
 		let due = wanted;
@@ -1876,6 +2125,18 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 			}
 		}
 		consider(due);
+	}
+	if (input.runningBgTasks && input.runningBgTasks.length > 0) {
+		for (const bg of input.runningBgTasks) {
+			if (bg.lastOutputAt === undefined || !Number.isFinite(bg.lastOutputAt) || bg.lastOutputAt <= 0) continue;
+			const bgKey = `${owner}\0bg-silent\0${bg.id}`;
+			let due = Math.max(bg.lastOutputAt + TAIL_BG_SILENT_MS, now);
+			if (alertTracker) {
+				const suppressedUntil = alertTracker.suppressionEndAt(bgKey, now);
+				if (suppressedUntil !== undefined && suppressedUntil > due) due = suppressedUntil;
+			}
+			consider(due);
+		}
 	}
 	// Nothing pending in scope: no wake at all. Otherwise defer by any active owner-level `[Tail-alert]` cooldown/lease too.
 	if (earliestDue !== undefined && alertTracker) {

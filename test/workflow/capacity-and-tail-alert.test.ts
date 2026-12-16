@@ -22,6 +22,7 @@ import {
 	TAIL_ALERT_WAKE_MAX_RETRIES,
 	TAIL_ALERT_WAKE_RETRY_MS,
 	TAIL_LONG_TASK_MS,
+	TAIL_NO_PROGRESS_MS,
 	TailAlertTracker,
 	tailAlertWakeDelayMs,
 	type CapacityTaskView,
@@ -955,13 +956,14 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 		// Mountain-stuck notices are unrelated boss traffic; only a `[Tail-alert]` wake counts here.
 		const tailAlertWakes = () => bossPayloads.filter((payload) => payload.includes("[Tail-alert]"));
 
-		// No message is produced by hand: only the armed wake can fire.
-		await vi.advanceTimersByTimeAsync(TAIL_LONG_TASK_MS - 1);
-		expect(tailAlertWakes(), "nothing is due before the 15-minute crossing").toHaveLength(0);
+		// No message is produced by hand: only the armed wake can fire (a completely silent task crosses `TAIL_NO_PROGRESS_MS` at 10m).
+		await vi.advanceTimersByTimeAsync(TAIL_NO_PROGRESS_MS - 1);
+		expect(tailAlertWakes(), "nothing is due before the 10-minute silent-progress crossing").toHaveLength(0);
 		await vi.advanceTimersByTimeAsync(1);
 		expect(tailAlertWakes(), "the crossing itself wakes the boss").toHaveLength(1);
 		expect(tailAlertWakes()[0]!.split("\n")[0], "standalone wake must start with a non-empty first line so Pi Follow-up preview is never blank").toMatch(/^\[Capacity\] /);
 		expect(tailAlertWakes()[0]).toContain('[Tail-alert] Cross-department bottleneck in "dev"');
+		expect(tailAlertWakes()[0]).toContain("no progress");
 		expect((tailAlertWakes()[0]!.match(/\[Capacity\]/g) ?? []).length).toBe(1);
 
 		// One wake per alert: the committed cooldown holds the next 10 minutes, then the same straggler alerts again.

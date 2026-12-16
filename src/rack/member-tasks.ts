@@ -80,6 +80,12 @@ export interface DiskTaskRecord {
 	lastBlockerAt?: number;
 	metricStatus?: string;
 	createdAt?: number;
+	startedAt?: number;
+	roundStartedAt?: number;
+	lastProgressAt?: number;
+	deliveredAt?: number;
+	reviewStartedAt?: number;
+	reviewFinishedAt?: number;
 	/** Generation that owned this row (absent on legacy rows): a rehired name must not see its predecessor's rows. */
 	generation?: number;
 	plan?: unknown;
@@ -541,6 +547,15 @@ function resolveDiskTaskWorktreeConflict(
 	return undefined;
 }
 
+function formatDiskAge(ms: number): string {
+	const sec = Math.max(0, Math.floor(ms / 1_000));
+	if (sec < 60) return `${sec}s`;
+	const min = Math.floor(sec / 60);
+	if (min < 60) return `${min}m${sec % 60 ? `${sec % 60}s` : ""}`;
+	const hr = Math.floor(min / 60);
+	return `${hr}h${min % 60 ? `${min % 60}m` : ""}`;
+}
+
 function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
 	if (delegated.length === 0) return "[READY]\n(no tasks awaiting acceptance or blocked)";
 	let members: Record<string, { role?: string; sessionFile?: string }> = {};
@@ -599,14 +614,6 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		list.push(rec);
 	}
 	const nowMs = Date.now();
-	const formatDiskAge = (ms: number): string => {
-		const sec = Math.max(0, Math.floor(ms / 1_000));
-		if (sec < 60) return `${sec}s`;
-		const min = Math.floor(sec / 60);
-		if (min < 60) return `${min}m${sec % 60 ? `${sec % 60}s` : ""}`;
-		const hr = Math.floor(min / 60);
-		return `${hr}h${min % 60 ? `${min % 60}m` : ""}`;
-	};
 	const VERDICT_PREFIX_RE =
 		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|gaps[\s_-]+found|missing[\s_-]+gaps|accepted|approved|lgtm|pass(?:ed)?|fail(?:ed)?|需修改|需要修改|打回|不通过|存在缺口|发现缺口|审查通过|验收通过|通过)\s*[:：\-—–·]?\s*/i;
 
@@ -1137,6 +1144,26 @@ export function readMemberTasksFromDisk(
 								.filter(Boolean)
 								.join(", ")}`
 						: "";
+			const timelineParts: string[] = [];
+			const nowTs = Date.now();
+			const fmtTsAge = (ms: number | undefined): string | undefined =>
+				typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? formatDiskAge(Math.max(0, nowTs - ms)) : undefined;
+			const startAge = fmtTsAge(found.startedAt);
+			const roundAge =
+				typeof found.reworkCount === "number" && found.reworkCount >= 1 ? fmtTsAge(found.roundStartedAt) : undefined;
+			const progAge = fmtTsAge(found.lastProgressAt);
+			const delAge = fmtTsAge(found.deliveredAt);
+			const revStartAge = fmtTsAge(found.reviewStartedAt);
+			if (startAge) timelineParts.push(`started ${startAge} ago`);
+			if (roundAge) timelineParts.push(`rework #${found.reworkCount} round ${roundAge}`);
+			if (progAge && (found.state === "active" || found.state === "queued")) timelineParts.push(`last progress ${progAge} ago`);
+			if (delAge) timelineParts.push(`delivered ${delAge} ago`);
+			if (revStartAge && typeof found.reviewFinishedAt === "number" && found.reviewFinishedAt >= (found.reviewStartedAt ?? 0)) {
+				timelineParts.push(`reviewed in ${formatDiskAge(Math.max(0, found.reviewFinishedAt - found.reviewStartedAt!))}`);
+			} else if (revStartAge) {
+				timelineParts.push(`review ${revStartAge}`);
+			}
+			const timelineLine = timelineParts.length > 0 ? `\nTimeline: ${timelineParts.join(" · ")}` : "";
 			let parentLine = "";
 			if (found.target === memberName && typeof found.parentTaskId === "string" && found.parentTaskId.trim()) {
 				const pid = found.parentTaskId.trim();
@@ -1167,7 +1194,7 @@ export function readMemberTasksFromDisk(
 					})()
 				: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}`,
 			);
 		}
 

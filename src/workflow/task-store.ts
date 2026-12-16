@@ -151,6 +151,18 @@ export interface UnifiedTaskRecord {
 	/** Monotonic state revision bumped on create, deliver/turn-end, rework, and contract update; used to discard stale queued notifications before injection. */
 	stateRevision?: number;
 	createdAt: number;
+	/** Epoch ms when the task first began active execution (persisted across rounds & restarts). */
+	startedAt?: number;
+	/** Epoch ms when the current execution or rework round began (reset on each `rework_task`). */
+	roundStartedAt?: number;
+	/** Epoch ms of the latest persisted meaningful progress (`report(progress)`, `plan` update, or round start). */
+	lastProgressAt?: number;
+	/** Epoch ms of the latest delivery/turn-end transition into `pending_review` (cleared on rework). */
+	deliveredAt?: number;
+	/** Epoch ms when the latest linked `reviewOf` review task started for this subject task (cleared on rework). */
+	reviewStartedAt?: number;
+	/** Epoch ms when the latest linked `reviewOf` review task finished for this subject task (cleared on rework). */
+	reviewFinishedAt?: number;
  /* Roster generation of the executor (avoids cross-file joins). */
 	generation?: number;
  /* Last state written to metrics.jsonl, used to avoid double billing and to back-fill the done metric of an early closeout. */
@@ -785,6 +797,20 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				const normAcceptanceState = normalizeAcceptanceStateLenient(entry.acceptanceState);
 				if (normAcceptanceState) rec.acceptanceState = normAcceptanceState;
 				else delete rec.acceptanceState;
+				const normPhaseTs = (val: unknown): number | undefined =>
+					typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
+				for (const field of [
+					"startedAt",
+					"roundStartedAt",
+					"lastProgressAt",
+					"deliveredAt",
+					"reviewStartedAt",
+					"reviewFinishedAt",
+				] as const) {
+					const parsed = normPhaseTs(entry[field]);
+					if (parsed !== undefined) rec[field] = parsed;
+					else delete rec[field];
+				}
 				if (Array.isArray(entry.notes)) {
 					const cleanNotes = entry.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
 					if (cleanNotes.length > 0) rec.notes = cleanNotes;

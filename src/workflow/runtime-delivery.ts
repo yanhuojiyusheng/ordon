@@ -608,6 +608,23 @@ export class DeliveryController {
 				(!liveStatus.taskId || liveStatus.taskId === rec.taskId)
 					? liveStatus.note?.trim() || (liveStatus.state === "dead" ? "process exited" : "no progress")
 					: undefined;
+			const effectiveStartedAt = rec.startedAt ?? rec.run?.started?.at;
+			const effectiveRoundStartedAt = rec.roundStartedAt ?? rec.run?.started?.at;
+			const liveEventProgress =
+				liveStatus &&
+				(liveStatus.state === "running" || liveStatus.state === "waiting") &&
+				(!liveStatus.taskId || liveStatus.taskId === rec.taskId) &&
+				typeof liveStatus.lastEventAt === "number" &&
+				liveStatus.lastEventAt > 0
+					? liveStatus.lastEventAt
+					: undefined;
+			const candidateProgressTimes = [
+				rec.lastProgressAt,
+				rec.plan?.updatedAt,
+				liveEventProgress,
+			].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+			const effectiveLastProgressAt =
+				candidateProgressTimes.length > 0 ? Math.max(...candidateProgressTimes) : undefined;
 			tasks.push({
 				taskId: rec.taskId,
 				target: rec.target,
@@ -635,7 +652,12 @@ export class DeliveryController {
 				...(rec.metricStatus ? { metricStatus: rec.metricStatus } : {}),
 				...(stalledNote ? { stalledNote } : {}),
 				createdAt: rec.createdAt,
-				...(rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
+				...(effectiveStartedAt !== undefined ? { startedAt: effectiveStartedAt } : {}),
+				...(effectiveRoundStartedAt !== undefined ? { roundStartedAt: effectiveRoundStartedAt } : {}),
+				...(effectiveLastProgressAt !== undefined ? { lastProgressAt: effectiveLastProgressAt } : {}),
+				...(rec.deliveredAt !== undefined ? { deliveredAt: rec.deliveredAt } : {}),
+				...(rec.reviewStartedAt !== undefined ? { reviewStartedAt: rec.reviewStartedAt } : {}),
+				...(rec.reviewFinishedAt !== undefined ? { reviewFinishedAt: rec.reviewFinishedAt } : {}),
 			});
 		}
 		return {
@@ -2353,6 +2375,7 @@ export class DeliveryController {
 				touchedFiles?: string[];
 				plan?: TaskPlanSnapshot;
 				createdAt: number;
+				startedAt?: number;
 			} | undefined;
 			const mutation = this.host.mutateAssignedTasks((tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
@@ -2647,6 +2670,7 @@ export class DeliveryController {
 								...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
 								at: Date.now(),
 							};
+							subjectRec.reviewFinishedAt = subjectRec.reviewVerdict.at;
 							bumpTaskStateRevision(subjectRec);
 						}
 					}
@@ -2670,12 +2694,14 @@ export class DeliveryController {
 						...(rec.deliverableTouchedFiles?.length ? { touchedFiles: rec.deliverableTouchedFiles } : {}),
 						...(rec.plan ? { plan: rec.plan } : {}),
 						createdAt: rec.createdAt,
+						...(rec.startedAt !== undefined ? { startedAt: rec.startedAt } : rec.run?.started?.at !== undefined ? { startedAt: rec.run.started.at } : {}),
 					};
 					standaloneAutoClosedTask = true;
 					standaloneAutoCloseAssigner = rec.assigner;
 					tasks.delete(doneTaskId);
 				} else {
 					rec.state = "pending_review";
+					rec.deliveredAt = Date.now();
 					bumpTaskStateRevision(rec);
 				}
 				markDirty();
@@ -2750,6 +2776,9 @@ export class DeliveryController {
 							text: closedAutoSnapshot.text,
 							outcome: "done",
 							createdAt: closedAutoSnapshot.createdAt,
+							...(closedAutoSnapshot.startedAt !== undefined ? { startedAt: closedAutoSnapshot.startedAt } : {}),
+							deliveredAt: now,
+							acceptedAt: now,
 							finishedAt: now,
 							durationMs: Math.max(0, now - closedAutoSnapshot.createdAt),
 							closedBy: sender.name,
@@ -2989,6 +3018,18 @@ export class DeliveryController {
 				// the member context tail already carries this turn's report(done) tool result; a forced re-anchor would shatter the 50k~96k prefix cache on the closing turn or the immediately following wait/board.
 				void this.host.syncMemberContext(sender.name, false).catch(() => {});
 			}
+		} else if (isProgress && !isDone && event.taskId && taskMatchesSender && !this.host.closing) {
+			const progressTaskId = event.taskId;
+			const progressAt = Date.now();
+			this.host.mutateAssignedTasks(
+				(tasks, markDirty) => {
+					const rec = tasks.get(progressTaskId);
+					if (!rec || rec.target !== sender.name) return;
+					rec.lastProgressAt = Math.max(rec.lastProgressAt ?? 0, progressAt);
+					markDirty();
+				},
+				{ retry: { attempts: 0, intervalMs: 0 }, onUnpersisted: () => {} },
+			);
 		} else if (!isProgress && !isDone && event.taskId && taskMatchesSender && !this.host.closing) {
 			const blockerTaskId = event.taskId;
 			const blockerSummary = compactOneLineSummary(event.text, 80);

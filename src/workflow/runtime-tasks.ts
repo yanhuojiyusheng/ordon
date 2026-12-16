@@ -1504,14 +1504,20 @@ export class TaskController {
 					}
 					if (rec.state === "pending_review") {
 						const nextReworkCount = (rec.reworkCount ?? 0) + 1;
+						const reworkNow = Date.now();
 						delete rec.deliverableReceiptPending;
 						delete rec.deliverableDiffStat;
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
 						delete rec.reviewVerdict;
 						delete rec.acceptanceState;
+						delete rec.deliveredAt;
+						delete rec.reviewStartedAt;
+						delete rec.reviewFinishedAt;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
+						rec.roundStartedAt = reworkNow;
+						rec.lastProgressAt = reworkNow;
 						if (pending && started && dirReady) {
 							rec.state = "active";
 							rec.reportedDone = false;
@@ -1579,14 +1585,20 @@ export class TaskController {
 						return { id: taskId, kind: "R1", plan, delivery: "schedule" };
 					}
 					if (activeOrphan) {
+						const reworkNow = Date.now();
 						delete rec.deliverableReceiptPending;
 						delete rec.deliverableDiffStat;
 						delete rec.deliverableTouchedFiles;
 						delete rec.deliverableVerifySummary;
 						delete rec.reviewVerdict;
 						delete rec.acceptanceState;
+						delete rec.deliveredAt;
+						delete rec.reviewStartedAt;
+						delete rec.reviewFinishedAt;
 						delete rec.lastBlockerText;
 						delete rec.lastBlockerAt;
+						rec.roundStartedAt = reworkNow;
+						rec.lastProgressAt = reworkNow;
 						rec.state = queuedBehind ? "queued" : "active";
 						rec.reportedDone = false;
 						rec.metricStatus = undefined;
@@ -2427,6 +2439,24 @@ export class TaskController {
 								.filter(Boolean)
 								.join(", ")}`
 						: "";
+				const timelineParts: string[] = [];
+				const effectiveStartedAt = rec.startedAt ?? rec.run?.started?.at;
+				if (effectiveStartedAt) timelineParts.push(`started ${formatDuration(Math.max(0, now - effectiveStartedAt))} ago`);
+				if ((rec.reworkCount ?? 0) >= 1 && rec.roundStartedAt) {
+					timelineParts.push(`rework #${rec.reworkCount} round ${formatDuration(Math.max(0, now - rec.roundStartedAt))}`);
+				}
+				if ((rec.state === "active" || rec.state === "queued") && rec.lastProgressAt) {
+					timelineParts.push(`last progress ${formatDuration(Math.max(0, now - rec.lastProgressAt))} ago`);
+				}
+				if (rec.deliveredAt) timelineParts.push(`delivered ${formatDuration(Math.max(0, now - rec.deliveredAt))} ago`);
+				if (rec.reviewStartedAt) {
+					if (rec.reviewFinishedAt && rec.reviewFinishedAt >= rec.reviewStartedAt) {
+						timelineParts.push(`reviewed in ${formatDuration(Math.max(0, rec.reviewFinishedAt - rec.reviewStartedAt))}`);
+					} else {
+						timelineParts.push(`review ${formatDuration(Math.max(0, now - rec.reviewStartedAt))}`);
+					}
+				}
+				const timelineLine = timelineParts.length > 0 ? `\nTimeline: ${timelineParts.join(" · ")}` : "";
 				const planBlock = rec.plan && rec.plan.steps.length > 0
 					? (() => {
 							const counts = planCounts(rec.plan);
@@ -2440,7 +2470,7 @@ export class TaskController {
 					: "";
 				const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 				const ownerLabel = rec.target === "boss" ? "boss" : this.host.codenameOf(rec.target);
-				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
+				return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${last}`;
 			}
 			const pending = this.host.pending.get(cleanId);
 			if (pending) {
@@ -3706,6 +3736,11 @@ export class TaskController {
 					text: finalRec.text ?? pendingJob?.text ?? "",
 					outcome,
 					createdAt,
+					...(finalRec.startedAt !== undefined ? { startedAt: finalRec.startedAt } : {}),
+					...(finalRec.deliveredAt !== undefined ? { deliveredAt: finalRec.deliveredAt } : {}),
+					...(finalRec.reviewStartedAt !== undefined ? { reviewStartedAt: finalRec.reviewStartedAt } : {}),
+					...(finalRec.reviewFinishedAt !== undefined ? { reviewFinishedAt: finalRec.reviewFinishedAt } : {}),
+					...(outcome === "done" ? { acceptedAt: finishedAt } : {}),
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - createdAt),
 					closedBy: actor,
@@ -4401,6 +4436,7 @@ export class TaskController {
 					if (!advanced.ok) return { ok: false, reason: advanced.message };
 					if (advanced.changed) {
 						rec.plan = advanced.plan;
+						rec.lastProgressAt = advanced.plan.updatedAt;
 						stampPlanEpoch(rec);
 						markDirty();
 					}
@@ -4430,6 +4466,7 @@ export class TaskController {
 					revision: (rec.plan?.revision ?? 0) + 1,
 				};
 				rec.plan = nextPlan;
+				rec.lastProgressAt = nextPlan.updatedAt;
 				stampPlanEpoch(rec);
 				markDirty();
 				return { ok: true, plan: nextPlan, receipt: formatPlanReceipt(nextPlan, resolvedId) };
@@ -4774,6 +4811,8 @@ export class TaskController {
 					if (liveSubject.state !== "pending_review") {
 						throw new Error(`Refused: reviewOf task "${opts.reviewOf}" is now ${liveSubject.state} (no longer pending_review).`);
 					}
+					liveSubject.reviewStartedAt = Date.now();
+					delete liveSubject.reviewFinishedAt;
 				}
 				if (normalizedDeps && normalizedDeps.length > 0) {
 					const histMap =
@@ -5896,6 +5935,9 @@ export class TaskController {
 						} else {
 							row.run = { ...toRunSnapshot(pending, this.host.options.sessionId), started };
 						}
+						if (row.startedAt === undefined) row.startedAt = startedAt;
+						row.roundStartedAt = startedAt;
+						row.lastProgressAt = Math.max(row.lastProgressAt ?? 0, startedAt);
 						markDirty();
 					});
 					if (refused !== undefined) throw new OwnershipRefused(refused);
@@ -6094,6 +6136,7 @@ export class TaskController {
 				// Only after staging succeeds is the terminal state pushed: `pending_review` (= awaiting the dispatcher's decision), with this round's own run snapshot dropped by **this round's** `run.started.at`.
 				if (rec.state !== "pending_review") {
 					rec.state = "pending_review";
+					if (rec.deliveredAt === undefined) rec.deliveredAt = Date.now();
 					markDirty();
 				}
 				if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
@@ -6196,6 +6239,11 @@ export class TaskController {
 								text: closed.text,
 								outcome: "done",
 								createdAt: closed.createdAt,
+								...(closed.startedAt !== undefined ? { startedAt: closed.startedAt } : {}),
+								...(closed.deliveredAt !== undefined ? { deliveredAt: closed.deliveredAt } : {}),
+								...(closed.reviewStartedAt !== undefined ? { reviewStartedAt: closed.reviewStartedAt } : {}),
+								...(closed.reviewFinishedAt !== undefined ? { reviewFinishedAt: closed.reviewFinishedAt } : {}),
+								acceptedAt: finishedAt,
 								finishedAt,
 								durationMs: Math.max(0, finishedAt - closed.createdAt),
 								closedBy: target,

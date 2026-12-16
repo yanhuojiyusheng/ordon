@@ -79,6 +79,8 @@ export interface BgTaskView {
 	taskId?: string;
 	status: BgTaskStatus;
 	startedAt: number;
+	/** Epoch ms of the latest stdout/stderr output chunk (initialized to `startedAt`). */
+	lastOutputAt: number;
 	finishedAt?: number;
 	exitCode?: number | null;
 	signal?: string | null;
@@ -457,6 +459,7 @@ function toView(task: InternalBgTask): BgTaskView {
 		...(task.taskId ? { taskId: task.taskId } : {}),
 		status: task.status,
 		startedAt: task.startedAt,
+		lastOutputAt: task.lastOutputAt,
 		...(task.finishedAt !== undefined ? { finishedAt: task.finishedAt } : {}),
 		...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
 		...(task.signal !== undefined ? { signal: task.signal } : {}),
@@ -519,12 +522,13 @@ export class BgTaskManager {
 	/** Compact read-only snapshots of running background tasks for `[Capacity]` rendering. */
 	runningSummariesOf(
 		owner: string,
-	): Array<{ id: string; label?: string; command: string; startedAt: number; tainted: boolean }> {
+	): Array<{ id: string; label?: string; command: string; startedAt: number; lastOutputAt: number; tainted: boolean }> {
 		return this.runningFor(owner).map((t) => ({
 			id: t.id,
 			...(t.label ? { label: t.label } : {}),
 			command: t.command,
 			startedAt: t.startedAt,
+			lastOutputAt: t.lastOutputAt,
 			tainted: t.taintedByMerge,
 		}));
 	}
@@ -650,6 +654,7 @@ export class BgTaskManager {
 			...(input.taskId ? { taskId: input.taskId } : {}),
 			status: "running",
 			startedAt,
+			lastOutputAt: startedAt,
 			...(snapshot.branch ? { startBranch: snapshot.branch } : {}),
 			...(snapshot.commit ? { startCommit: snapshot.commit } : {}),
 			...(snapshot.fullCommit ? { startFullCommit: snapshot.fullCommit } : {}),
@@ -674,6 +679,7 @@ export class BgTaskManager {
 
 		const ingestChunk = (stream: "stdout" | "stderr", chunk: Buffer | string) => {
 			const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+			if (text.length > 0) task.lastOutputAt = Date.now();
 			const combined = (stream === "stdout" ? task.partialStdout : task.partialStderr) + text;
 			const parts = combined.split(/\r?\n/);
 			const remainder = parts.pop() ?? "";
