@@ -727,7 +727,8 @@ export class TaskController {
 				options: { kind: "done" | "cancelled"; reason: string; skipOwners?: ReadonlySet<string> },
 			) => this.notifyWaitersTaskEnded(items, options),
 			recordBossRootMetric: (spec: BossRootMetricSpec, finishedAt: number) => this.recordBossRootMetric(spec, finishedAt),
-			recordTaskWorktreeMerged: (taskId: string) => this.recordTaskWorktreeMerged(taskId),
+			recordTaskWorktreeMerged: (taskId: string, options?: { cleanupIncomplete?: boolean }) =>
+				this.recordTaskWorktreeMerged(taskId, Date.now(), options),
 			reconcileDependentTasks: (triggerTaskId?: string) => this.reconcileDependentTasks(triggerTaskId),
 		};
 	}
@@ -1021,8 +1022,8 @@ export class TaskController {
 	}
 
 	/** Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents. */
-	recordTaskWorktreeMerged(taskId: string, at = Date.now()): void {
-		recordTaskWorktreeMergedForHost(this.host, this.dependencyHooks(), taskId, at);
+	recordTaskWorktreeMerged(taskId: string, at = Date.now(), options: { cleanupIncomplete?: boolean } = {}): void {
+		recordTaskWorktreeMergedForHost(this.host, this.dependencyHooks(), taskId, at, options);
 	}
 
 	/** Stamp `droppedUnmergedAt` on an unmerged task and immediately block any downstream waiting on `merged`. */

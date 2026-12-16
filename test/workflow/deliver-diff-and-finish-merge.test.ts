@@ -377,6 +377,124 @@ it("finish_task({ merge: true }): directory/branch cleanup failure still closes 
 	expect(rt.worktreeOf(task.taskId)).toBeUndefined();
 });
 
+it("worktree merge cleanup failure: separate finish_task(done) still closes as merged and records mergedAt", async (ctx) => {
+	if (process.platform === "win32") ctx.skip("win32 has no POSIX directory permission semantics, so EACCES cannot be produced");
+	if (process.getuid?.() === 0) ctx.skip("as root a 0500 dir does not block recursive deletion, so EACCES cannot be produced");
+	const { dir, rt } = setupRuntime("direct-merge-cleanup-incomplete", []);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") writeFileSync(join(wtDir, "feature-direct-cleanup.ts"), "export const directCleanup = true;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add direct-merge cleanup-resilient feature", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const wt = rt.worktreeOf(task.taskId)!;
+	gitIn(wt.path, "add", "feature-direct-cleanup.ts");
+	gitIn(wt.path, "commit", "-m", "worker commit");
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-direct-merge-branch-cleanup-incomplete",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const refParts = wt.branch.split("/");
+	const refDir = join(dir, ".git", "refs", "heads", ...refParts.slice(0, -1));
+	chmodSync(refDir, 0o500);
+	let merged;
+	try {
+		merged = rt.mergeWorktree(task.taskId);
+	} finally {
+		chmodSync(refDir, 0o755);
+	}
+	// The merge already landed and records the incomplete cleanup on the open task row.
+	expect(merged.ok, merged.message).toBe(true);
+	expect(merged.cleanupIncomplete).toBe(true);
+	expect(merged.message).toContain("cleanup was incomplete");
+	expect(merged.message).toContain("The task can still close as merged");
+	expect(rt.worktreeOf(task.taskId), "the leftover worktree record must stay reachable for drop/prune").toBeTruthy();
+	expect(existsSync(wt.path), "the merged worktree directory must be gone").toBe(false);
+	const rawLedger = JSON.parse(readFileSync(rt.paths.tasks, "utf8")) as { tasks: Array<Record<string, unknown>> };
+	expect(rawLedger.tasks.find((t) => t.taskId === task.taskId)).toMatchObject({ mergeCleanupIncomplete: true });
+
+	// The follow-up finish_task(done) must not be rejected by the stale leftover validity check.
+	const finished = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+	expect(finished.ok, finished.message).toBe(true);
+	expect(finished.message).not.toContain("still has unsettled changes");
+	expect(finished.message).toContain("cleanup of the leftover worktree record");
+	expect(rt.assignedTasks.has(task.taskId), "the merged task must be closed").toBe(false);
+	expect(readFileSync(join(dir, "feature-direct-cleanup.ts"), "utf8")).toBe("export const directCleanup = true;\n");
+	const hist = readTaskHistory(rt.paths).find((h) => h.taskId === task.taskId);
+	expect(hist?.mergedAt, "history must record mergedAt for a landed direct merge").toBeTypeOf("number");
+
+	// The leftover record and still-ahead branch can be cleaned by a forced drop after permissions are restored.
+	const dropped = await rt.settleWorktree(task.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	expect(rt.worktreeOf(task.taskId)).toBeUndefined();
+});
+
+it("worktree merge keeping ignored deliverables: separate finish_task(done) is still refused (no protection bypass)", async () => {
+	const { dir, rt } = setupRuntime("direct-merge-unmerged-protection", []);
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");
+	gitIn(dir, "add", ".gitignore");
+	gitIn(dir, "commit", "-m", "ignore dist deliverables");
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			writeFileSync(join(wtDir, "feature-direct-kept.ts"), "export const kept = true;\n", "utf8");
+			mkdirSync(join(wtDir, "dist"), { recursive: true });
+			writeFileSync(join(wtDir, "dist", "report.txt"), "kept deliverable\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add feature with retained deliverable via direct merge", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-direct-merge-kept-protection",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const wt = rt.worktreeOf(task.taskId)!;
+	const merged = rt.mergeWorktree(task.taskId);
+	expect(merged.ok, merged.message).toBe(true);
+	expect(merged.cleanupIncomplete).toBeUndefined();
+	expect(merged.message).toContain("did not enter the merge commit");
+	const res = await rt.finishTask("boss", task.taskId, { outcome: "done" });
+	expect(res.ok, `a worktree kept for ignored deliverables must not close: ${res.message}`).toBe(false);
+	expect(res.message).toContain("still has unsettled changes");
+	expect(rt.assignedTasks.has(task.taskId), "the task must stay open while the retained scene needs retrieval").toBe(true);
+	expect(existsSync(join(wt.path, "dist", "report.txt")), "the retained deliverable must remain intact").toBe(true);
+
+	const dropped = await rt.settleWorktree(task.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "cleanup" });
+	expect(cancelled.ok, cancelled.message).toBe(true);
+});
+
 it("finish_task({ merge: true }): retained unmerged deliverables are still refused after a merge (no protection bypass)", async () => {
 	const { dir, rt } = setupRuntime("finish-merge-unmerged-protection", []);
 	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");

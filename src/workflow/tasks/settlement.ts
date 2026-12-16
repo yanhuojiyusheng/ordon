@@ -122,7 +122,7 @@ export interface SettlementHooks {
 	): void;
 	recordBossRootMetric(spec: BossRootMetricSpec, finishedAt: number): void;
 	/** Stamp `mergedAt` on the still-open row (or archived history) and immediately re-evaluate downstream `merged` dependents. */
-	recordTaskWorktreeMerged(taskId: string): void;
+	recordTaskWorktreeMerged(taskId: string, options?: { cleanupIncomplete?: boolean }): void;
 	reconcileDependentTasks(triggerTaskId?: string): {
 		activated: Array<{ taskId: string; target: string; codename: string }>;
 		blocked: Array<{ taskId: string; assigner: string; reason: string }>;
@@ -545,13 +545,17 @@ async function finishTaskLocked(
 		preCancelReviewIds = openLinkedReviewsForSubject(host.assignedTasks, cleanId).map((r) => r.taskId);
 	}
 
-	const checkUnsettledWorktree = (liveTarget: string): string | undefined => {
+	const checkUnsettledWorktree = (liveTarget: string, taskRecord?: AssignedTaskRecord): string | undefined => {
 		if (outcome !== "done" || liveTarget === "boss") return undefined;
 		const liveWt = host.worktreeOf(cleanId);
 		if (!liveWt || isDepartmentWorktree(liveWt)) return undefined;
 		// A manager cannot merge a root-based worktree (no `parentTaskId`); only Boss can merge into root main.
 		// Block whenever the caller CAN settle the worktree itself (Boss for any worktree, or a manager for a department-branch child worktree).
 		if (actor !== "boss" && !liveWt.parentTaskId) return undefined;
+		// A direct `worktree merge` that landed but could not remove its leftover record persists this marker (only together with mergedAt).
+		// Merges that intentionally keep unmerged history or ignored deliverables never set it, so the unmerged-work protection stays intact.
+		const rec = taskRecord ?? host.assignedTasks.get(cleanId);
+		if (rec?.mergeCleanupIncomplete === true && rec.mergedAt !== undefined) return undefined;
 		const validity = inspectWorktreeValidity(liveWt);
 		if (!validity.valid) return undefined;
 		return `Cannot mark task ${cleanId} done: its isolated worktree (${liveWt.branch} at ${liveWt.path}) still has unsettled changes (${validity.reason}). Merge and close in one call with finish_task({ taskId: "${cleanId}", merge: true }) — or handle it separately with worktree({ action: "merge" | "drop", taskId: "${cleanId}" }).`;
@@ -739,7 +743,7 @@ async function finishTaskLocked(
 		if (mergeApplied && !mergeLandedRecorded) {
 			mergeLandedRecorded = true;
 			try {
-				hooks.recordTaskWorktreeMerged(cleanId);
+				hooks.recordTaskWorktreeMerged(cleanId, mergeCleanupIncomplete ? { cleanupIncomplete: true } : {});
 			} catch {
 				// Best-effort: when the ledger is unwritable here too, the failure receipt still discloses the landed merge.
 			}
@@ -845,7 +849,7 @@ async function finishTaskLocked(
 		}
 	}
 
-	const preWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(target);
+	const preWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(target, record);
 	if (preWorktreeBlock) return postMergeFailure(preWorktreeBlock);
 
 	const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
@@ -998,7 +1002,7 @@ async function finishTaskLocked(
 				rejectedReason = liveDescendantBlock;
 				return undefined;
 			}
-			const liveWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(live.target);
+			const liveWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(live.target, live);
 			if (liveWorktreeBlock) {
 				rejectedReason = liveWorktreeBlock;
 				return undefined;
@@ -1638,7 +1642,8 @@ async function finishTaskLocked(
 	const remainingWt = wt ? host.worktreeOf(cleanId) : undefined;
 	if (remainingWt) {
 		const validity = inspectWorktreeValidity(remainingWt);
-		if (mergeCleanupIncomplete) {
+		const cleanupIncomplete = mergeCleanupIncomplete || (finalRec.mergeCleanupIncomplete === true && finalRec.mergedAt !== undefined);
+		if (cleanupIncomplete) {
 			worktreeHint = `\n[worktree] The merge already landed, but cleanup of the leftover worktree record ${remainingWt.path} (branch ${remainingWt.branch || "none"}) was incomplete; clean it up later with worktree({ action: "drop", taskId: "${cleanId}", force: true }) (or worktree({ action: "prune" }) when its branch has no unmerged commits).`;
 		} else if (outcome === "cancelled") {
 			worktreeHint = validity.valid

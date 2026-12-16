@@ -66,7 +66,8 @@ export interface BgTaskRequestParams {
 }
 export type MemberIdentity = Pick<Member, "name" | "generation">;
 
-export type AssignedTaskRecord = UnifiedTaskRecord;
+/** Task ledger row; `mergeCleanupIncomplete` is a runtime-visible marker persisted on the open row when a landed merge could not remove its leftover worktree record. */
+export type AssignedTaskRecord = UnifiedTaskRecord & { mergeCleanupIncomplete?: boolean };
 export type { TaskRunSnapshot };
 
 export type FinishTaskResult =
@@ -533,7 +534,7 @@ export interface RuntimeHost {
 			skipTempSweep?: boolean;
 			deferMergedRecord?: boolean;
 		},
-	): Promise<{ ok: boolean; message: string; messageZh?: string }>;
+	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
 	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T & NotPromise<T>): { ok: true; value: T } | { ok: false; reason: string };
@@ -545,7 +546,7 @@ export interface RuntimeHost {
 	mergeWorktree(
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
-	): { ok: boolean; message: string; messageZh?: string };
+	): { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string };
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;

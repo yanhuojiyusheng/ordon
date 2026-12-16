@@ -68,6 +68,7 @@ export function recordTaskWorktreeMergedForHost(
 	hooks: DependencyReconcileHooks,
 	taskId: string,
 	at = Date.now(),
+	options: { cleanupIncomplete?: boolean } = {},
 ): void {
 	const cleanId = taskId.trim();
 	if (!cleanId) return;
@@ -78,6 +79,9 @@ export function recordTaskWorktreeMergedForHost(
 			if (!rec) return;
 			rec.mergedAt = Math.floor(at);
 			delete rec.droppedUnmergedAt;
+			// Only a landed merge whose cleanup failed is marked; a merge that keeps unmerged history/deliverables leaves the guard intact.
+			if (options.cleanupIncomplete === true) rec.mergeCleanupIncomplete = true;
+			else delete rec.mergeCleanupIncomplete;
 			bumpTaskStateRevision(rec);
 			stampedOpen = true;
 			markDirty();

@@ -4748,7 +4748,7 @@ export class StewardRuntime {
 				// ignore
 			}
 			if (!options?.deferMergedRecord) {
-				this.tasks.recordTaskWorktreeMerged(taskId);
+				this.tasks.recordTaskWorktreeMerged(taskId, Date.now(), result.cleanupIncomplete ? { cleanupIncomplete: true } : {});
 			}
 		} else if (pendingGitState(resolved.plan.targetDir)) {
 			// A merge conflict still mutates the target checkout with conflict markers; mark any running bg_task tainted.
