@@ -775,7 +775,16 @@ async function finishTaskLocked(
 					message: `Cannot finish task ${cleanId}: ${liveWt.taskId} is a department main-branch worktree; merge it via worktree({ action: "merge", taskId: "${liveWt.taskId}" }).`,
 				};
 			}
-			if (actor === "boss") {
+			const currentRecord = host.assignedTasks.get(cleanId) ?? record;
+			if (currentRecord?.mergedAt !== undefined && currentRecord.mergeCleanupIncomplete === true) {
+				// A previous merge already landed and only its cleanup failed (leaving a mergedAt + mergeCleanupIncomplete
+				// row); retrying with merge:true must close as merged instead of attempting a second merge, whose leftover
+				// directory is typically already gone.
+				mergedWorktreeBranch = liveWt.branch;
+				mergeReceiptNote = `the worktree merge already landed earlier; no second merge was attempted and the task closed as merged (cleanup of the leftover worktree record ${liveWt.path}, branch ${liveWt.branch || "none"}, was incomplete)`;
+				mergeApplied = true;
+				mergeCleanupIncomplete = true;
+			} else if (actor === "boss") {
 				const editBlocked = host.blockedFromEditing();
 				if (editBlocked) return { ok: false, message: editBlocked };
 				const merged = await host.settleWorktree(cleanId, "merge", {
