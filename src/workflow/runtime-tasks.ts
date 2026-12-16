@@ -1,40 +1,29 @@
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, relative } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { NotPromise } from "../project/lock.js";
-import { assertSafeName, MemberPathEscapeError, reportFile, sessionFile, taskBodyFile } from "../project/paths.js";
+import { reportFile, sessionFile } from "../project/paths.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
 import { EXPLORER_SEED_MAX_CHARS, validateReworkText, validateTalkText } from "../rack/rack-protocol.js";
 import { formatTimeoutDiagnostic, redactCommandSecrets, type TaskOutcome, type TimeoutDiagnostic } from "../rack/host.js";
-import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
+import { authorize, isSuperiorOf, locate, verifyActorGeneration } from "../team/authz.js";
 import { actingSuperiorOfDepartment } from "../team/department.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role, type Team } from "../team/types.js";
-import {
-	normalizeTaskAcceptanceStrict,
-	type TaskAcceptanceSpec,
-} from "./acceptance.js";
 import { clearTaskVerification } from "./verification-store.js";
 import {
 	extractTaskGoal,
-	findWriteScopeOverlaps,
 	mergeDismissedFindings,
 	normalizeDismissedFindingsStrict,
-	normalizeFindingRef,
-	normalizeTaskTitle,
 	normalizeWriteScopeList,
-	normalizeWriteScopeStrict,
-	toStoredBrief,
 	writeScopeEntryPath,
-	type ActiveWriteScope,
 	type DismissedFinding,
-	type TaskBrief,
 	type TaskPatchInput,
 	type WriteScopeEntry,
 } from "./brief.js";
 import { parseReviewVerdict } from "./deliverable.js";
 import { buildSharedFact, recordFact } from "./facts.js";
 import { removeHandoverByTaskId } from "./handover.js";
-import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "./inject.js";
+import type { TaskLifecycleState } from "./inject.js";
 import {
 	enrichMemberTaskMetrics,
 	profileStorageOf,
@@ -48,23 +37,23 @@ import {
 	recordHistoryDismissedFindings,
 	type TaskHistoryRecord,
 } from "./task-history.js";
-import {
-	detectDependencyCycle,
-	evaluateTaskDependencies,
-	formatDependencySummary,
-	hasMergedDependencyOn,
-	normalizeTaskDependenciesStrict,
-	type DependencyUpstreamHistoryView,
-	type TaskDependency,
-	type TaskDispatchSpec,
-} from "./task-deps.js";
-import { clipText, makeTaskId, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
+import type { DependencyUpstreamHistoryView, TaskDependency } from "./task-deps.js";
+import { clipText, renderReport, summarizeReceipt, type SnapshotMemory } from "./report.js";
 import {
 	buildDependencyHistoryMap,
 	reconcileDependentTasksForHost,
 	recordTaskWorktreeDroppedUnmergedForHost,
 	recordTaskWorktreeMergedForHost,
 } from "./tasks/dependencies.js";
+import {
+	collectWriteScopeOverlapWarningsForHost,
+	insertTaskForHost,
+	newPendingTaskForHost,
+	registerTaskForHost,
+	releaseQueueSlotForHost,
+	rollbackRegistrationForHost,
+	type DispatchInsertOptions,
+} from "./tasks/dispatch.js";
 import {
 	getMemberProfilesTextForHost,
 	getTaskTextForHost,
@@ -103,11 +92,9 @@ import {
 import type { BufferedReceipt, NotificationGuard } from "./wait-barrier.js";
 import {
 	clearTaskRun,
-	isTaskReportSettled,
 	lockTaskSession,
 	readTasks,
 	reportStatKey,
-	type StoredTask,
 	type TaskStart,
 } from "./task-journal.js";
 import {
@@ -3705,620 +3692,19 @@ export class TaskController {
 		);
 	}
 
-	private resolveTaskLineage(
-		taskId: string,
-		assignerId: string,
-		isUserDirect: boolean,
-		explicitParentId: string | undefined,
-		tasks: ReadonlyMap<string, AssignedTaskRecord>,
-	): { parentTaskId?: string; rootTaskId: string } {
-		let cachedHistory: Map<string, { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string }> | undefined;
-		const lookup = (id: string): { taskId: string; target: string; parentTaskId?: string; rootTaskId?: string } | undefined => {
-			const live = tasks.get(id);
-			if (live) return live;
-			if (!cachedHistory) {
-				// Attaching/deriving an old parent ticket must read the full history: the default 200-entry window would misjudge a legitimate old parent chain as "parent task not found".
-				cachedHistory = new Map(readTaskHistoryAll(this.host.paths).map((h) => [h.taskId, h]));
-			}
-			return cachedHistory.get(id);
-		};
-
-		let parentId: string | undefined;
-		const rawExplicit = explicitParentId?.trim();
-		if (rawExplicit) {
-			if (rawExplicit === taskId) throw new Error("a task cannot be its own parent");
-			const found = lookup(rawExplicit);
-			if (!found) throw new Error(`Parent task not found: ${rawExplicit}`);
-			if (assignerId !== "boss" && found.target !== assignerId) {
-				throw new Error(`The given parent task ${rawExplicit} is not one of your tasks, so a child task cannot be attached to it`);
-			}
-			parentId = found.taskId;
-		} else if (!isUserDirect) {
-			const candidates = [...tasks.values()].filter(
-				(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
-			);
-			// Active takes precedence over queued; a silent attach is only allowed when there is a single candidate. Multiple candidates make the real intent undecidable,
-			// so the caller must specify parentTaskId explicitly, preventing "silently pick the newest" from attaching a child to the wrong parent.
-			const activeCandidates = candidates.filter((rec) => rec.state === "active");
-			const queuedCandidates = candidates.filter((rec) => rec.state === "queued");
-			const pool = activeCandidates.length > 0 ? activeCandidates : queuedCandidates;
-			if (pool.length > 1) {
-				const stateLabel = activeCandidates.length > 0 ? "active" : "queued";
-				throw new Error(
-					`Found multiple ${stateLabel} parent tasks (${pool.map((rec) => rec.taskId).join(", ")}); parentTaskId must be specified explicitly to attach a child task.`,
-				);
-			}
-			parentId = pool[0]?.taskId;
-		}
-
-		if (!parentId) return { rootTaskId: taskId };
-
-		let rootId = parentId;
-		const visited = new Set<string>([taskId]);
-		let cursor: string | undefined = parentId;
-		while (cursor && !visited.has(cursor)) {
-			visited.add(cursor);
-			const node = lookup(cursor);
-			if (!node) {
-				rootId = cursor;
-				break;
-			}
-			if (node.rootTaskId) {
-				rootId = node.rootTaskId;
-				break;
-			}
-			rootId = node.taskId;
-			cursor = node.parentTaskId;
-		}
-		return { parentTaskId: parentId, rootTaskId: rootId };
-	}
-
-	/**
-	 * Resolve where a dispatched task's report file goes. An unsafe member directory (escaping `members/` through an outside
-	 * symlink) degrades the same way a read does: dispatch must not fail, and the report falls back to the team-level
-	 * deliverables path instead of ever writing outside the team's storage.
-	 */
-	private dispatchReportPath(target: string, taskId: string, member: Member | undefined): string {
-		try {
-			return reportFile(this.host.paths, taskId, target, member?.generation ?? 1, member?.sessionFile);
-		} catch (error) {
-			if (!(error instanceof MemberPathEscapeError)) throw error;
-			this.host.onWarning(
-				`member "${target}" directory resolves outside the members root; task ${taskId} falls back to the team-level deliverables path`,
-			);
-			return reportFile(this.host.paths, taskId);
-		}
-	}
-
-	async insert(
-		targetRaw: string,
-		text: string,
-		opts: {
-			taskId?: string;
-			assigner?: string;
-			sender?: string;
-			title?: string;
-			parentTaskId?: string;
-			reviewOf?: string;
-			reviewOfVersion?: number;
-			followUpOf?: string;
-			findingRef?: string;
-			dependsOn?: TaskDependency[];
-			acceptance?: TaskAcceptanceSpec;
-			isolate?: boolean;
-			readOnly?: boolean;
-			files?: string[];
-			writeScope?: WriteScopeEntry[];
-			brief?: TaskBrief;
-			/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
-			actorGeneration?: number;
-		} = {},
-	): Promise<TalkResult> {
-		this.host.reload();
-		if (!text.trim()) throw new Error("task body cannot be empty");
-		if (opts.readOnly && opts.isolate) {
-			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
-		}
-		const incomingWriteScope = normalizeWriteScopeStrict(opts.writeScope ?? opts.brief?.writeScope);
-		if (opts.readOnly && incomingWriteScope.length > 0) {
-			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
-		}
-		const normalizedDeps = normalizeTaskDependenciesStrict(opts.dependsOn ?? opts.brief?.dependsOn);
-		const normalizedAcceptance = normalizeTaskAcceptanceStrict(opts.acceptance ?? opts.brief?.acceptance);
-		if (opts.reviewOf && normalizedAcceptance) {
-			throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
-		}
-		// Persisted from the same source as the displayed body: a local update only changes this one field and no longer reverse-parses the body.
-		const storedBrief = toStoredBrief(opts.brief);
-		const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
-		const explicitParentId = (opts.parentTaskId ?? opts.brief?.parentTaskId)?.trim() || undefined;
-		const trimmedTarget = targetRaw.trim();
-		const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
-		if (isSelfBoss) {
-			if (normalizedDeps?.length) {
-				throw new Error("create_task cannot set dependsOn when creating a boss root task.");
-			}
-			if (normalizedAcceptance) {
-				throw new Error("create_task cannot set acceptance when creating a boss root task.");
-			}
-			if (opts.assigner && opts.assigner !== "boss") {
-				throw new Error("Refused: tasks cannot be created for boss; use report to brief a superior");
-			}
-			const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
-			const reportPath = reportFile(this.host.paths, taskId);
-			if (this.host.assignedTasks.has(taskId) || existsSync(reportPath)) {
-				throw new Error(`Task ${taskId} already exists`);
-			}
-			let taskFile: string | undefined;
-			if (text.length > MEMBER_TASK_MAX_CHARS) {
-				try {
-					const bodyPath = taskBodyFile(this.host.paths, taskId);
-					mkdirSync(dirname(bodyPath), { recursive: true });
-					writeFileSync(bodyPath, text, "utf8");
-					taskFile = bodyPath;
-				} catch {
-					// A failed persist does not block ticket creation.
-				}
-			}
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				if (tasks.has(taskId)) throw new Error(`Task ${taskId} already exists`);
-				tasks.set(taskId, {
-					taskId,
-					target: "boss",
-					assigner: "user",
-					assignerLabel: "user",
-					...(normTitle ? { title: normTitle } : {}),
-					rootTaskId: taskId,
-					text,
-					...(storedBrief ? { brief: storedBrief } : {}),
-					...(opts.readOnly ? { readOnly: true } : {}),
-					...(taskFile ? { taskFile } : {}),
-					state: "active",
-					stateRevision: 1,
-					reportPath,
-					createdAt: Date.now(),
-				});
-				markDirty();
-			}, { strict: true });
-			const pureGoal = extractTaskGoal(text);
-			this.host.planState.task = pureGoal;
-			this.host.planState.finished = false;
-			this.host.emitViz({
-				kind: "message",
-				from: "user",
-				fromLabel: "you",
-				to: "boss",
-				toLabel: "boss",
-				messageKind: "assign",
-				taskId,
-				summary: normTitle ?? pureGoal,
-			});
-			this.host.onChange();
-			return {
-				taskId,
-				target: "boss",
-				...(normTitle ? { title: normTitle } : {}),
-				rootTaskId: taskId,
-				reply: "",
-				reportPath,
-			};
-		}
-
-		const target = trimmedTarget;
-		assertSafeName(target, "member name");
-		if (!this.host.team.members[target]) {
-			const known = Object.keys(this.host.team.members).join(", ") || "(none)";
-			throw new Error(`unknown member "${target}"; team: ${known}`);
-		}
-		if (normalizedAcceptance?.reviewer) {
-			const locatedReviewer = locate(this.host.team, normalizedAcceptance.reviewer);
-			if (!locatedReviewer) {
-				const known = Object.keys(this.host.team.members).join(", ") || "(none)";
-				throw new Error(`unknown acceptance.reviewer "${normalizedAcceptance.reviewer}"; team: ${known}`);
-			}
-			if (locatedReviewer.name === target) {
-				throw new Error(`Refused: acceptance.reviewer "${locatedReviewer.name}" cannot be the same member as task target "${target}" (no self-review).`);
-			}
-			const reviewerScope = authorize(this.host.team, {
-				from: opts.assigner ?? "boss",
-				action: "create_task",
-				target: locatedReviewer.name,
-			});
-			if (!reviewerScope.ok) {
-				throw new Error(reviewerScope.reason ?? `Refused: acceptance.reviewer "${locatedReviewer.name}" is outside your dispatch scope.`);
-			}
-			normalizedAcceptance.reviewer = locatedReviewer.name;
-		}
-		this.host.assertOpen(target);
-		if (this.host.isPaused) {
-			throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
-		}
-		const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
-		const targetMember = this.host.team.members[target];
-		const reportPath = this.dispatchReportPath(target, taskId, targetMember);
-		if (this.host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && this.host.worktreeOf(taskId))) {
-			throw new Error(`Task ${taskId} already exists`);
-		}
-		if (targetMember?.role === "reviewer") {
-			this.assertNoUnfrozenWorktreeReview(text, opts.parentTaskId);
-		}
-		this.reloadAssignedTasks();
-		const overlapActor = opts.assigner ?? "boss";
-		const { warnings, parallelNotes } = this.collectWriteScopeOverlapWarnings(overlapActor, target, incomingWriteScope, {
-			readOnly: opts.readOnly,
-			dependsOn: normalizedDeps,
-		});
-		const historyLookup = normalizedDeps?.length ? this.buildDependencyHistoryMap() : undefined;
-		const isUserDirect = opts.sender === "user" && !opts.assigner;
-		const fromId = isUserDirect ? "user" : (opts.assigner ?? "boss");
-		const fromLabel = isUserDirect ? "you" : fromId === "boss" ? "boss" : this.host.codenameOf(fromId);
-		const assignerMember = opts.assigner ? this.host.team.members[opts.assigner] : undefined;
-
-		// First-round pre-check: only reads the on-disk ledger, constructs no pendingTask and writes nothing.
-		if (this.host.hasPausedTask(target)) throw new Error(`${target} still has a paused task; go back to the original Pi session and say "continue".`);
-		const concurrentNonWrite = !this.host.isSerialTask(target) && this.host.taskQueues.has(target);
-		const initialState: TaskLifecycleState = this.host.isSerialTask(target) && this.host.taskQueues.has(target) ? "queued" : "active";
-		const pendingTask = this.newPendingTask(
-			target,
+	async insert(targetRaw: string, text: string, opts: DispatchInsertOptions = {}): Promise<TalkResult> {
+		return insertTaskForHost(
+			this.host,
+			{
+				reloadAssignedTasks: (force) => this.reloadAssignedTasks(force),
+				mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
+				buildDependencyHistoryMap: () => this.buildDependencyHistoryMap(),
+				queueTask: (id, p, r, options) => this.queueTask(id, p, r, options),
+			},
+			targetRaw,
 			text,
-			opts.assigner,
-			opts.sender,
-			opts.isolate,
-			opts.files,
-			opts.readOnly,
-			incomingWriteScope.length > 0 ? incomingWriteScope : undefined,
+			opts,
 		);
-
-		let running: Promise<void> | undefined;
-		let taskFile: string | undefined;
-		let taskFilePath: string | undefined;
-		let assignedWritten = false;
-		let waitingDependency = false;
-		let unmetDependencies: TaskDependency[] | undefined;
-		let resolvedLineage: { parentTaskId?: string; rootTaskId: string } = { rootTaskId: taskId };
-		const { sessionId } = this.host.options;
-		if (sessionId) this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
-		try {
-			this.mutateAssignedTasks((tasks, markDirty) => {
-				const activeRuns: StoredTask[] = [];
-				for (const rec of tasks.values()) {
-					if (!rec.run?.sessionId) continue;
-					const st: StoredTask = {
-						taskId: rec.taskId,
-						target: rec.target,
-						text: rec.text,
-						assigner: rec.assigner === "boss" ? undefined : rec.assigner,
-						assignerDepartment: rec.assignerDepartment,
-						assignerGeneration: rec.assignerGeneration,
-						isolate: rec.run.isolate,
-						...(rec.run.readOnly || rec.readOnly ? { readOnly: true } : {}),
-						files: rec.run.files,
-						...(rec.run.writeScope?.length ? { writeScope: rec.run.writeScope } : {}),
-						sessionId: rec.run.sessionId,
-						sender: rec.run.sender,
-						generation: rec.run.generation ?? rec.generation ?? 1,
-						acceptedAt: rec.run.acceptedAt,
-						started: rec.run.started,
-						reworkPrompt: rec.run.reworkPrompt,
-						reworkWorktree: rec.run.reworkWorktree,
-						priorReportKey: rec.run.priorReportKey,
-					};
-					if (!isTaskReportSettled(this.host.paths, st)) activeRuns.push(st);
-				}
-				// Same-name rehire guard: the roster is re-read inside the ledger write, so a dispatch composed by the previous generation cannot land.
-				const liveActor = verifyActorGeneration(this.host.reload(), opts.assigner ?? "boss", opts.actorGeneration);
-				if (!liveActor.ok) throw new Error(liveActor.reason ?? "create_task refused");
-				if (activeRuns.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
-				if (this.host.hasPausedTask(pendingTask.target, activeRuns)) {
-					throw new Error(`${pendingTask.target} still has a paused task; go back to the original Pi session and say "continue".`);
-				}
-				if (opts.reviewOf) {
-					const liveSubject = tasks.get(opts.reviewOf);
-					if (!liveSubject) {
-						throw new Error(`Refused: reviewOf task "${opts.reviewOf}" is no longer open.`);
-					}
-					if (liveSubject.state !== "pending_review") {
-						throw new Error(`Refused: reviewOf task "${opts.reviewOf}" is now ${liveSubject.state} (no longer pending_review).`);
-					}
-					liveSubject.reviewStartedAt = Date.now();
-					delete liveSubject.reviewFinishedAt;
-				}
-				if (normalizedDeps && normalizedDeps.length > 0) {
-					const histMap =
-						historyLookup ??
-						new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string }>();
-					for (const dep of normalizedDeps) {
-						if (dep.taskId === taskId) {
-							throw new Error(`Refused: task ${taskId} cannot depend on itself.`);
-						}
-						const openUp = tasks.get(dep.taskId);
-						const histUp = openUp ? undefined : histMap.get(dep.taskId);
-						if (!openUp && !histUp) {
-							throw new Error(`Refused: dependsOn references unknown task "${dep.taskId}".`);
-						}
-						if (opts.assigner && opts.assigner !== "boss") {
-							const upAssigner = openUp ? openUp.assigner : histUp!.assigner;
-							const upDept = openUp ? (openUp.assignerDepartment ?? "") : (histUp!.department ?? "");
-							const mgrDept = (assignerMember?.department ?? "").trim();
-							const inScope =
-								upAssigner === opts.assigner ||
-								(Boolean(mgrDept) && upDept.trim() === mgrDept) ||
-								(Boolean(upDept.trim()) && actingSuperiorOfDepartment(this.host.team, upDept.trim()) === opts.assigner);
-							if (!inScope) {
-								throw new Error(`Refused: dependsOn task "${dep.taskId}" is outside your management scope.`);
-							}
-						}
-					}
-					const cycle = detectDependencyCycle(taskId, normalizedDeps, tasks);
-					if (cycle) {
-						throw new Error(`Refused: circular dependency detected (${cycle.join(" -> ")}).`);
-					}
-					const depEval = evaluateTaskDependencies(normalizedDeps, {
-						openTasks: tasks,
-						historyById: histMap,
-						hasLiveWorktree: (id) => Boolean(this.host.worktreeOf(id)),
-					});
-					if (depEval.status === "blocked") {
-						throw new Error(
-							`Refused: dependency on ${depEval.block.upstreamTaskId} (${depEval.block.condition}) is already blocked (${depEval.block.reason}).`,
-						);
-					}
-					if (depEval.status === "waiting") {
-						waitingDependency = true;
-						unmetDependencies = depEval.unmet;
-					}
-				}
-				resolvedLineage = this.resolveTaskLineage(
-					taskId,
-					opts.assigner ?? "boss",
-					isUserDirect,
-					explicitParentId,
-					tasks,
-				);
-				if (text.length > MEMBER_TASK_MAX_CHARS) {
-					try {
-						taskFilePath = taskBodyFile(this.host.paths, taskId);
-						mkdirSync(dirname(taskFilePath), { recursive: true });
-						writeFileSync(taskFilePath, text, "utf8");
-						taskFile = taskFilePath;
-					} catch {
-						// A failed persist does not block dispatch.
-					}
-				}
-				const dispatchSpec: TaskDispatchSpec | undefined = waitingDependency
-					? {
-							...(opts.isolate ? { isolate: true } : {}),
-							...(opts.readOnly ? { readOnly: true } : {}),
-							...(opts.files?.length ? { files: [...opts.files] } : {}),
-							...(incomingWriteScope.length > 0 ? { writeScope: [...incomingWriteScope] } : {}),
-							...(opts.sender ? { sender: opts.sender } : {}),
-						}
-					: undefined;
-				tasks.set(taskId, {
-					taskId,
-					target,
-					assigner: opts.assigner ?? "boss",
-					assignerLabel: fromLabel,
-					assignerDepartment: assignerMember?.department,
-					assignerGeneration: assignerMember?.generation,
-					...(normTitle ? { title: normTitle } : {}),
-					...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
-					rootTaskId: resolvedLineage.rootTaskId,
-					...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
-					...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
-					...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
-					...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),
-					...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
-					...(waitingDependency ? { waitingDependency: true } : {}),
-					...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
-					...(normalizedAcceptance ? { acceptance: normalizedAcceptance } : {}),
-					text,
-					...(storedBrief ? { brief: storedBrief } : {}),
-					...(opts.readOnly ? { readOnly: true } : {}),
-					...(taskFile ? { taskFile } : {}),
-					state: waitingDependency ? "queued" : initialState,
-					stateRevision: 1,
-					reportPath,
-					createdAt: Date.now(),
-					generation: pendingTask.generation,
-					...(!waitingDependency && sessionId ? { run: toRunSnapshot(pendingTask, sessionId) } : {}),
-				});
-				markDirty();
-			}, { strict: true });
-			assignedWritten = true;
-			if (!waitingDependency) {
-				this.host.pending.set(taskId, pendingTask);
-				if (!concurrentNonWrite) {
-					running = this.queueTask(taskId, pendingTask, reportPath);
-					void running.catch(() => {});
-				}
-			}
-		} catch (error) {
-			this.rollbackInsert(taskId, pendingTask, taskFilePath, assignedWritten);
-			throw error;
-		}
-
-		// Event publishing is the **last** side effect in the whole dispatch flow and must sit outside every try/catch:
-		// the normal branch publishes only after `queueTask` really registered, the busy non-write branch only after a real delivery or a successful fallback queueing.
-		// This way an exception from a UI observer only loses one viz event and does not roll back an already booked, already queued ticket as "failed";
-		// conversely, a rejected or already rolled back dispatch never leaks an assign event.
-		const announce = () =>
-			this.host.emitViz({
-				kind: "message",
-				from: fromId,
-				fromLabel,
-				to: target,
-				toLabel: this.host.codenameOf(target),
-				messageKind: isUserDirect ? "user" : "assign",
-				taskId,
-				summary: text,
-			});
-
-		// The member is busy (non-write task): fall back to independent queueing. `queueTask`'s side effects all happen after enqueue, so when it throws synchronously
-		// the queue tail has not been touched, and a failure only rolls back this registration — never `taskQueues.delete(target)` taking the existing tail with it.
-		const queueFallback = () => {
-			let queued: Promise<void>;
-			try {
-				queued = this.queueTask(taskId, pendingTask, reportPath);
-			} catch (error) {
-				this.rollbackInsert(taskId, pendingTask, taskFilePath, true);
-				throw error;
-			}
-			void queued.catch(() => {});
-			announce();
-		};
-
-		const talkResult: TalkResult = {
-			taskId,
-			target,
-			...(normTitle ? { title: normTitle } : {}),
-			...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
-			rootTaskId: resolvedLineage.rootTaskId,
-			...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
-			...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
-			...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
-			...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),
-			...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
-			...(waitingDependency ? { waitingDependency: true } : {}),
-			...(unmetDependencies?.length ? { unmetDependencies } : {}),
-			reply: "",
-			reportPath,
-			...(warnings.length ? { warnings } : {}),
-			...(parallelNotes.length ? { parallelNotes } : {}),
-		};
-
-		if (waitingDependency) {
-			this.host.emitViz({
-				kind: "message",
-				from: fromId,
-				fromLabel,
-				to: target,
-				toLabel: this.host.codenameOf(target),
-				messageKind: "assign",
-				taskId,
-				summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? extractTaskGoal(text)}`,
-			});
-			this.host.onChange();
-			return talkResult;
-		}
-
-		if (!concurrentNonWrite) {
-			// The registration already completed synchronously above (failures throw there); the turn itself runs in the background and the whole ticket is not awaited.
-			announce();
-			void this.host.syncMemberContext(target, true).catch(() => {});
-			return talkResult;
-		}
-
-		// Before the trigger message reaches the member's current turn, it must never be added to concurrentTasks,
-		// so that a previous task finishing during `syncMemberContext` cannot settle this task early with the previous task's reply.
-		try {
-			await this.host.syncMemberContext(target, true);
-		} catch (error) {
-			// Context push failure = this dispatch was not delivered; the ledger/pending/tasks.json/body must all be rolled back together.
-			this.rollbackInsert(taskId, pendingTask, taskFilePath, assignedWritten);
-			throw error;
-		}
-		if (!this.host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
-			return talkResult;
-		}
-		if (this.host.assignedTasks.get(taskId)?.reportedDone) {
-			this.host.pending.delete(taskId);
-			if (this.host.options.sessionId) {
-				this.mutateAssignedTasks((tasks, markDirty) => {
-					const row = tasks.get(taskId);
-					if (row?.run) {
-						clearTaskRun(row);
-						markDirty();
-					}
-				});
-			}
-			return talkResult;
-		}
-		if (!this.host.taskQueues.has(target)) {
-			queueFallback();
-		} else {
-			const triggerText = messageFrom(opts.sender ?? fromLabel, `New task ${taskId} (details in the latest [TASKS] state block below)`);
-			const targetMember = this.host.team.members[target];
-			const triggerStreaming: "steer" | "followUp" = targetMember && isSuperiorOf(this.host.team, fromId, targetMember)
-				? "steer"
-				: "followUp";
-			let inserted = false;
-			try {
-				await this.host.pool.insert(target, triggerText, undefined, triggerStreaming);
-				inserted = true;
-			} catch {
-				inserted = false;
-			}
-			if (!this.host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {
-				return talkResult;
-			}
-			if (this.host.assignedTasks.get(taskId)?.reportedDone) {
-				this.host.pending.delete(taskId);
-				if (this.host.options.sessionId) {
-					this.mutateAssignedTasks((tasks, markDirty) => {
-						const row = tasks.get(taskId);
-						if (row?.run) {
-							clearTaskRun(row);
-							markDirty();
-						}
-					});
-				}
-				return talkResult;
-			}
-			if (inserted && this.host.taskQueues.has(target)) {
-				this.host.concurrentTasks.add(taskId);
-				const targetMember = this.host.team.members[target];
-				const model = targetMember ? resolveMemberModelConfig(targetMember, this.host.config, this.host.defaultModel, this.host.team).model : undefined;
-				this.host.usageTracker.activateConcurrent(
-					taskId,
-					{
-						member: target,
-						generation: pendingTask.generation,
-						role: targetMember?.role ?? "worker",
-						department: targetMember?.department ?? "",
-						...(model ? { model } : {}),
-						worktree: false,
-						startedAt: Date.now(),
-					},
-					this.host.usageOf(target),
-				);
-				announce();
-			} else {
-				queueFallback();
-			}
-		}
-		this.host.onChange();
-		return talkResult;
-	}
-
-	/** Refuse dispatching an independent reviewer to a live unfrozen isolated task worktree before the author calls `deliver`. */
-	private assertNoUnfrozenWorktreeReview(taskText: string, parentTaskId?: string): void {
-		if (!taskText) return;
-		this.reloadAssignedTasks();
-		const cleanParent = parentTaskId?.trim();
-		for (const wt of this.host.worktreeList()) {
-			if (isDepartmentWorktree(wt) || isScratchWorktree(wt)) continue;
-			if (cleanParent && wt.taskId === cleanParent) continue;
-			const rec = this.host.assignedTasks.get(wt.taskId);
-			if (!rec || rec.state === "pending_review" || rec.reportedDone === true) continue;
-			const referencesLiveWorktree =
-				(wt.path && taskText.includes(wt.path)) ||
-				(wt.branch && taskText.includes(wt.branch)) ||
-				taskText.includes(`worktrees/${wt.taskId}`);
-			if (referencesLiveWorktree) {
-				throw new Error(
-					`Refused: task ${wt.taskId} (${rec.target}) is still ${rec.state} and has not called deliver yet — wait for deliver to freeze its worktree before dispatching an independent reviewer.`,
-				);
-			}
-		}
-	}
-
-	private isOverlapMemberVisible(actor: string, target: string): boolean {
-		if (target === actor) return true;
-		if (actor === "boss") {
-			return !checkBossDirectCommandGate(this.host.team, target, "create_task");
-		}
-		return authorize(this.host.team, { from: actor, action: "talk", target }).ok;
 	}
 
 	private collectWriteScopeOverlapWarnings(
@@ -4332,118 +3718,7 @@ export class TaskController {
 			tasks?: ReadonlyMap<string, AssignedTaskRecord>;
 		} = {},
 	): { warnings: string[]; parallelNotes: string[] } {
-		if (options.readOnly === true || target === "boss" || !this.host.isWriteTask(target)) {
-			return { warnings: [], parallelNotes: [] };
-		}
-		const incoming = normalizeWriteScopeList(incomingWriteScope);
-		if (incoming.length === 0) return { warnings: [], parallelNotes: [] };
-		const tasks = options.tasks ?? this.host.assignedTasks;
-		const activeScopes: ActiveWriteScope[] = [];
-		const seenTaskIds = new Set<string>();
-		for (const rec of tasks.values()) {
-			seenTaskIds.add(rec.taskId);
-			if (rec.taskId === options.excludeTaskId) continue;
-			// A task explicitly serialized behind `rec` via `merged` cannot run concurrently with `rec`.
-			if (hasMergedDependencyOn(options.dependsOn, rec.taskId)) continue;
-			if (options.excludeTaskId && rec.waitingDependency && hasMergedDependencyOn(rec.dependsOn, options.excludeTaskId)) continue;
-			if (rec.target === "boss" || rec.readOnly === true || !this.host.isWriteTask(rec.target)) continue;
-			const member = this.host.team.members[rec.target];
-			const department = member?.department || rec.assignerDepartment || undefined;
-			if (rec.state === "active" || rec.state === "queued") {
-				const declared = normalizeWriteScopeList(
-					rec.brief?.writeScope ?? rec.run?.writeScope ?? this.host.pending.get(rec.taskId)?.writeScope,
-				);
-				if (declared.length === 0) continue;
-				activeScopes.push({
-					taskId: rec.taskId,
-					target: rec.target,
-					codename: this.host.codenameOf(rec.target),
-					...(department ? { department } : {}),
-					state: rec.state,
-					writeScope: declared,
-				});
-			} else if (rec.state === "pending_review") {
-				const wt = this.host.worktreeOf(rec.taskId);
-				if (!wt || isDepartmentWorktree(wt)) continue;
-				const declared = normalizeWriteScopeList(rec.brief?.writeScope);
-				const touched = rec.deliverableTouchedFiles ?? [];
-				if (declared.length === 0 && touched.length === 0) continue;
-				activeScopes.push({
-					taskId: rec.taskId,
-					target: rec.target,
-					codename: this.host.codenameOf(rec.target),
-					...(department ? { department } : {}),
-					state: "pending_review",
-					unmergedWorktree: true,
-					writeScope: declared,
-					...(touched.length > 0 ? { touchedFiles: touched } : {}),
-				});
-			}
-		}
-		for (const [taskId, task] of this.host.pending.entries()) {
-			if (seenTaskIds.has(taskId) || taskId === options.excludeTaskId) continue;
-			if (task.target === "boss" || task.readOnly === true || !this.host.isWriteTask(task.target)) continue;
-			const declared = normalizeWriteScopeList(task.writeScope);
-			if (declared.length === 0) continue;
-			const department = this.host.team.members[task.target]?.department || task.assignerDepartment || undefined;
-			activeScopes.push({
-				taskId,
-				target: task.target,
-				codename: this.host.codenameOf(task.target),
-				...(department ? { department } : {}),
-				state: "active",
-				writeScope: declared,
-			});
-		}
-		const warnings: string[] = [];
-		const parallelNotes: string[] = [];
-		for (const overlap of findWriteScopeOverlaps(incoming, activeScopes, target, { excludeTaskId: options.excludeTaskId })) {
-			const ownerLabel = this.isOverlapMemberVisible(actor, overlap.target)
-				? `${overlap.codename}(${overlap.target})`
-				: overlap.department
-					? `dept "${overlap.department}"`
-					: "another branch";
-			const stateLabel = overlap.unmergedWorktree ? "pending_review, unmerged worktree" : overlap.state;
-			const extraHits = overlap.hits.length > 6 ? ` (+${overlap.hits.length - 6} more)` : "";
-			if (overlap.severity === "disjoint_symbols") {
-				const hitSummary = overlap.hits
-					.slice(0, 6)
-					.map((h) => {
-						const pathPart = h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`;
-						const otherSyms = h.otherSymbols?.length ? `other [${h.otherSymbols.join(", ")}]` : "";
-						const inSyms = h.incomingSymbols?.length ? `incoming [${h.incomingSymbols.join(", ")}]` : "";
-						const symDetail = [otherSyms, inSyms].filter(Boolean).join(" vs ");
-						return symDetail ? `${pathPart} (${symDetail})` : pathPart;
-					})
-					.join(", ");
-				parallelNotes.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`);
-				continue;
-			}
-			const orderedHits = [...overlap.hits].sort((a, b) =>
-				a.relation === b.relation ? 0 : a.relation === "conflict" ? -1 : 1,
-			);
-			const hitSummary = orderedHits
-				.slice(0, 6)
-				.map((h) => {
-					const pathPart = h.incomingPattern === h.otherPath ? h.otherPath : `${h.incomingPattern} <-> ${h.otherPath}`;
-					if (h.relation === "disjoint_symbols") {
-						return `${pathPart} (disjoint symbols: [${h.otherSymbols?.join(", ") ?? ""}] vs [${h.incomingSymbols?.join(", ") ?? ""}])`;
-					}
-					if (h.sharedSymbols?.length) {
-						return `${pathPart} [symbol: ${h.sharedSymbols.join(", ")}]`;
-					}
-					if (h.otherSymbols?.length || h.incomingSymbols?.length) {
-						const side = h.otherSymbols?.length
-							? `other [${h.otherSymbols.join(", ")}]`
-							: `incoming [${h.incomingSymbols!.join(", ")}]`;
-						return `${pathPart} (${side} vs whole file)`;
-					}
-					return pathPart;
-				})
-				.join(", ");
-			warnings.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`);
-		}
-		return { warnings, parallelNotes };
+		return collectWriteScopeOverlapWarningsForHost(this.host, actor, target, incomingWriteScope, options);
 	}
 
 	newPendingTask(
@@ -4456,24 +3731,7 @@ export class TaskController {
 		readOnly?: boolean,
 		writeScope?: WriteScopeEntry[],
 	): QueuedTask {
-		const member = assigner ? this.host.team.members[assigner] : undefined;
-		const cleanFiles = files?.map((f) => f.trim()).filter(Boolean);
-		const cleanWriteScope = normalizeWriteScopeList(writeScope);
-		return {
-			target,
-			text,
-			assigner,
-			assignerGeneration: member?.generation,
-			assignerDepartment: member?.department,
-			...(isolate ? { isolate: true } : {}),
-			...(readOnly ? { readOnly: true } : {}),
-			...(cleanFiles?.length ? { files: cleanFiles } : {}),
-			...(cleanWriteScope.length > 0 ? { writeScope: cleanWriteScope } : {}),
-			sender: sender ?? (member?.codename || assigner || "boss"),
-			generation: this.host.team.members[target]?.generation ?? 1,
-			acceptedAt: Date.now(),
-			cancellation: new AbortController(),
-		};
+		return newPendingTaskForHost(this.host, target, text, assigner, sender, isolate, files, readOnly, writeScope);
 	}
 
 	resumeTasks(interrupted?: readonly ReloadTask[]): number {
@@ -4506,178 +3764,34 @@ export class TaskController {
 	 * up), so the snapshot is not rewritten and the ticket is not blocked as "already exists" or "there is still a paused task" — the caller
 	 * has already filtered duplicates and session ownership upstream. A re-registration only placeholds; on failure it is thrown to the recovery path as usual and counted per item.
 	 */
-	private registerTask(
-		taskId: string,
-		pending: QueuedTask,
-		options?: { resume?: boolean },
-	): void {
-		const { sessionId } = this.host.options;
-		// The recovery path (`resume`) skips the rewrite and the validation: the snapshot is already on disk, and what the duplicate/paused checks would block is this ticket itself.
-		if (!options?.resume) {
-			const verify = (tasks: readonly StoredTask[]) => {
-				if (tasks.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
-				if (this.host.hasPausedTask(pending.target, tasks)) throw new Error(`${pending.target} still has a paused task; go back to the original Pi session and say "continue".`);
-			};
-			if (sessionId) {
-				this.host.releaseTaskSession ??= lockTaskSession(this.host.paths, sessionId);
-				this.mutateAssignedTasks((ledger, markDirty) => {
-					const activeRuns: StoredTask[] = [];
-					for (const rec of ledger.values()) {
-						if (!rec.run?.sessionId) continue;
-						const st: StoredTask = {
-							taskId: rec.taskId,
-							target: rec.target,
-							text: rec.text,
-							assigner: rec.assigner === "boss" ? undefined : rec.assigner,
-							assignerDepartment: rec.assignerDepartment,
-							assignerGeneration: rec.assignerGeneration,
-							isolate: rec.run.isolate,
-							files: rec.run.files,
-							sessionId: rec.run.sessionId,
-							sender: rec.run.sender,
-							generation: rec.run.generation ?? rec.generation ?? 1,
-							acceptedAt: rec.run.acceptedAt,
-							started: rec.run.started,
-							reworkPrompt: rec.run.reworkPrompt,
-							reworkWorktree: rec.run.reworkWorktree,
-							priorReportKey: rec.run.priorReportKey,
-						};
-						const stReportPath =
-							rec.reportPath ??
-							reportFile(
-								this.host.paths,
-								rec.taskId,
-								rec.target,
-								rec.generation,
-								this.host.team.members[rec.target]?.sessionFile,
-							);
-						if (!isTaskReportSettled(this.host.paths, { ...st, reportPath: stReportPath })) activeRuns.push(st);
-					}
-					verify(activeRuns);
-					const assigner = pending.assigner ?? "boss";
-					const assignerMember = pending.assigner ? this.host.team.members[pending.assigner] : undefined;
-					const assignerLabel = pending.sender === "user" && !pending.assigner
-						? "you"
-						: assigner === "boss"
-							? "boss"
-							: this.host.codenameOf(assigner);
-					const existing = ledger.get(taskId);
-					if (existing) {
-						existing.generation = pending.generation;
-						existing.run = toRunSnapshot(pending, sessionId);
-					} else {
-						ledger.set(taskId, {
-							taskId,
-							target: pending.target,
-							assigner,
-							assignerLabel,
-							...(assignerMember?.department !== undefined ? { assignerDepartment: assignerMember.department } : {}),
-							...(assignerMember?.generation !== undefined ? { assignerGeneration: assignerMember.generation } : {}),
-							text: pending.text,
-							state: "active",
-							reportPath: reportFile(
-								this.host.paths,
-								taskId,
-								pending.target,
-								pending.generation,
-								this.host.team.members[pending.target]?.sessionFile,
-							),
-							createdAt: Date.now(),
-							generation: pending.generation,
-							run: toRunSnapshot(pending, sessionId),
-						});
-					}
-					markDirty();
-				}, { strict: true });
-			} else {
-				verify(readTasks(this.host.paths));
-			}
-		}
-		this.host.pending.set(taskId, pending);
+	private registerTask(taskId: string, pending: QueuedTask, options?: { resume?: boolean }): void {
+		registerTaskForHost(
+			this.host,
+			(mutate, opts) => this.mutateAssignedTasks(mutate, opts),
+			taskId,
+			pending,
+			options,
+		);
 	}
 
-	private rollbackRegistration(taskId: string, pending: QueuedTask, taskFilePath: string | undefined, options?: { resume?: boolean }): void {
-		this.releaseQueueSlot(taskId, pending);
-		if (this.host.options.sessionId && !options?.resume) {
-			try {
-				this.mutateAssignedTasks((tasks, markDirty) => {
-					const rec = tasks.get(taskId);
-					if (!rec) return;
-					if (rec.reportedDone || rec.state === "pending_review") {
-						if (rec.run) {
-							clearTaskRun(rec);
-							markDirty();
-						}
-					} else {
-						tasks.delete(taskId);
-						markDirty();
-					}
-				}, { strict: true });
-			} catch {
-				// The registration already failed, so a cleanup failure must not mask the original error.
-			}
-		}
-		if (taskFilePath) {
-			try {
-				rmSync(taskFilePath, { force: true });
-			} catch {
-				// Same as above: a body-cleanup failure does not mask the original error.
-			}
-		}
-	}
-
-	/**
-	 * Drop this item's in-memory placeholder (pending / concurrentTasks), only its own copy, never the member's queue.
-	 *
-	 * `cancellation` is a **field owned by the pending-to-enqueue object** (one per `newPendingTask`), and abort only affects the instance passed in;
-	 * a pending rebuilt later for the same taskId is another instance with another signal and is not hit by mistake. The pending/concurrent delete
-	 * still checks identity against `=== pending`: a registration for the same id rebuilt elsewhere must not be swept away by this wrap-up.
-	 */
-	private releaseQueueSlot(taskId: string, pending: QueuedTask): void {
-		if (this.host.pending.get(taskId) === pending) {
-			this.host.pending.delete(taskId);
-			this.host.concurrentTasks.delete(taskId);
-		}
-		pending.cancellation.abort();
-	}
-
-	/**
-	 * Rollback when a whole dispatch fails: pending / the tasks.json snapshot / the oversized-body file / the ledger row.
-	 *
-	 * The ledger row is deleted only when it is **still exactly this registration** (`active`/`queued` and not `reportedDone`): a record the member already
-	 * legitimately submitted, or that another path advanced to `pending_review`, must not be erased because of one failed wrap-up.
-	 * The queue and `concurrentTasks` are not touched at all — every failure point sits before `queueTask` really enqueues, and dropping the queue tail here would
-	 * take the member's existing tail with it.
-	 */
-	private rollbackInsert(
+	private rollbackRegistration(
 		taskId: string,
 		pending: QueuedTask,
 		taskFilePath: string | undefined,
-		assignedWritten: boolean,
+		options?: { resume?: boolean },
 	): void {
-		this.releaseQueueSlot(taskId, pending);
-		if (taskFilePath) {
-			try {
-				rmSync(taskFilePath, { force: true });
-			} catch {
-				// A body-cleanup failure does not mask the original error.
-			}
-		}
-		if (!assignedWritten) return;
-		const removeRow = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
-			const rec = tasks.get(taskId);
-			if (!rec || rec.reportedDone || rec.state === "pending_review") return;
-			tasks.delete(taskId);
-			markDirty();
-		};
-		try {
-			// The rollback must be strict too: if that ledger row really was written to disk it must really be deleted, otherwise after a restart there is a
-			// zombie row "rejected, yet still in the ledger".
-			this.mutateAssignedTasks(removeRow, { strict: true });
-		} catch {
-			// Even the rollback write failed: fall back to non-strict, at least align this process's memory, and do not mask the original error.
-			this.mutateAssignedTasks(removeRow);
-		}
+		rollbackRegistrationForHost(
+			this.host,
+			(mutate, opts) => this.mutateAssignedTasks(mutate, opts),
+			taskId,
+			pending,
+			taskFilePath,
+			options,
+		);
+	}
+
+	private releaseQueueSlot(taskId: string, pending: QueuedTask): void {
+		releaseQueueSlotForHost(this.host, taskId, pending);
 	}
 
 	acceptTask(taskId: string, pending: QueuedTask, reportPath: string): Promise<void> {
