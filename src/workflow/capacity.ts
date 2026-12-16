@@ -2538,7 +2538,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	const shouldShowDecisions =
 		mergedCount >= 2 &&
 		actionableDecisionCount >= 1 &&
-		(!prevBaseline || decisionsView.signature !== prevBaseline.decisionsSig || mergedCount >= 2 || forceFull);
+		(!prevBaseline || decisionsView.signature !== prevBaseline.decisionsSig || forceFull);
 	const decisionsBlock = shouldShowDecisions
 		? renderDecisionsBlock(decisionsView, { maxRows: READY_FOOTER_MAX_ROWS, showWhenEmpty: false })
 		: "";

@@ -847,7 +847,24 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	return lines.join("\n");
 }
 
+function readDiskTeamMemberSessionFiles(stewardRoot: string): Record<string, { sessionFile?: string }> {
+	let members: Record<string, { sessionFile?: string }> = {};
+	try {
+		const teamPath = join(stewardRoot, "team.json");
+		if (existsSync(teamPath)) {
+			const parsed = JSON.parse(readFileSync(teamPath, "utf8")) as {
+				members?: Record<string, { sessionFile?: string }>;
+			};
+			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
+		}
+	} catch {
+		// Best-effort metadata lookup.
+	}
+	return members;
+}
+
 function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
+	const members = readDiskTeamMemberSessionFiles(stewardRoot);
 	const mergeReady: Array<{ taskId: string; hasWorktree: boolean; line: string; createdAt: number }> = [];
 	const rework: Array<{ line: string; createdAt: number }> = [];
 	const needsDecision: Array<{ line: string; priority: number; createdAt: number }> = [];
@@ -858,7 +875,12 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 
 	const activeReviewSubjects = new Set<string>();
 	for (const rec of delegated) {
-		if ((rec.state === "active" || rec.state === "queued") && typeof rec.reviewOf === "string" && rec.reviewOf.trim()) {
+		if (
+			(rec.state === "active" || rec.state === "queued") &&
+			rec.reportedDone !== true &&
+			typeof rec.reviewOf === "string" &&
+			rec.reviewOf.trim()
+		) {
 			activeReviewSubjects.add(rec.reviewOf.trim());
 		}
 	}
@@ -886,6 +908,16 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		}
 		if (typeof rec.reviewOf === "string" && rec.reviewOf.trim()) {
 			if (rec.state === "active" || rec.state === "queued") reviewingCount += 1;
+			continue;
+		}
+
+		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, members[target]?.sessionFile);
+		if (conflict) {
+			needsDecision.push({
+				line: `  ${[taskId, target, ...(label ? [label] : []), `git conflict (${conflict})`].join("  ")}`,
+				priority: 0,
+				createdAt,
+			});
 			continue;
 		}
 
@@ -1024,7 +1056,6 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 	if (inProgTotal > 0) {
 		lines.push(`IN PROGRESS  ${inProgTotal} (${ipParts.join(" · ")})`);
 	}
-	void stewardRoot;
 	return lines.join("\n");
 }
 

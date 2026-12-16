@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -359,6 +359,32 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 		mergedCount: 1,
 	});
 	expect(nextSinglePlan.footer).not.toContain("[DECISIONS]");
+
+	// An unchanged merged wake also suppresses the duplicate [DECISIONS] block (signature dedup).
+	const repeatBatchPlan = planCapacityFooter({
+		owner: "boss",
+		team: rt.team,
+		tasks,
+		now: now + 1_500,
+		deltaTracker: tracker,
+		mergedCount: 2,
+	});
+	expect(repeatBatchPlan.footer).not.toContain("[DECISIONS]");
+	repeatBatchPlan.commit();
+
+	// A real decision-queue change re-enables [DECISIONS] on the next merged wake.
+	const changedTasks = tasks.map((t) => (t.taskId === "t-05" ? { ...t, lastBlockerText: "needs scope call" } : t));
+	const changedBatchPlan = planCapacityFooter({
+		owner: "boss",
+		team: rt.team,
+		tasks: changedTasks,
+		now: now + 2_000,
+		deltaTracker: tracker,
+		mergedCount: 2,
+	});
+	expect(changedBatchPlan.footer).toContain("[DECISIONS]");
+	expect(changedBatchPlan.footer).toContain("NEEDS DECISION (2)");
+	changedBatchPlan.commit();
 });
 
 it('get_task({ section: "decisions" }) works for both Boss runtime and Manager disk reader', () => {
@@ -453,4 +479,159 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 	expect(mgrText).toContain("t-eng-2");
 	expect(mgrText).toContain('finish_task({ items: [{ taskId: "t-eng-1", merge: true }, { taskId: "t-eng-2", merge: true }] })');
 	expect(mgrText).not.toContain("t-boss-1");
+});
+
+it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides completed reviews from the reviewing gate', () => {
+	const dir = freshDir("steward-decisions-disk-conflict");
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-dec-disk-conflict",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, paths, [
+		{ name: "mgr", codename: "Mgr", role: "manager", department: "eng" },
+		{ name: "hai", codename: "Hai", role: "worker", department: "eng" },
+		{ name: "mu", codename: "Mu", role: "worker", department: "eng" },
+		{ name: "yu", codename: "Yu", role: "reviewer", department: "eng" },
+	]);
+	saveTeam(paths, rt.team);
+	rt.reload();
+
+	const store = new TaskStore(paths);
+	const now = Date.now();
+	store.mutate((map, markDirty) => {
+		map.set("t-ok-1", {
+			taskId: "t-ok-1",
+			target: "hai",
+			assigner: "mgr",
+			assignerLabel: "Mgr",
+			assignerDepartment: "eng",
+			title: "Healthy patch 1",
+			text: "Healthy patch 1",
+			state: "pending_review",
+			worktreeBranch: "steward/t-ok-1",
+			reportPath: join(paths.root, "t-ok-1.md"),
+			deliverableVersion: 1,
+			createdAt: now - 4_000,
+			acceptanceState: {
+				forVersion: 1,
+				stage: "ready",
+				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
+				reviewDecision: "exempt",
+				exemptReason: "docs-only",
+				startedAt: now - 3_000,
+				updatedAt: now - 2_000,
+			},
+		});
+		map.set("t-ok-2", {
+			taskId: "t-ok-2",
+			target: "mu",
+			assigner: "mgr",
+			assignerLabel: "Mgr",
+			assignerDepartment: "eng",
+			title: "Healthy patch 2",
+			text: "Healthy patch 2",
+			state: "pending_review",
+			worktreeBranch: "steward/t-ok-2",
+			reportPath: join(paths.root, "t-ok-2.md"),
+			deliverableVersion: 1,
+			createdAt: now - 3_500,
+			acceptanceState: {
+				forVersion: 1,
+				stage: "ready",
+				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
+				reviewDecision: "exempt",
+				exemptReason: "docs-only",
+				startedAt: now - 3_000,
+				updatedAt: now - 2_000,
+			},
+		});
+		map.set("t-conflict", {
+			taskId: "t-conflict",
+			target: "hai",
+			assigner: "mgr",
+			assignerLabel: "Mgr",
+			assignerDepartment: "eng",
+			title: "Conflicted patch",
+			text: "Conflicted patch",
+			state: "pending_review",
+			worktreeBranch: "steward/t-conflict",
+			reportPath: join(paths.root, "t-conflict.md"),
+			deliverableVersion: 1,
+			createdAt: now - 3_000,
+		});
+		map.set("t-sub", {
+			taskId: "t-sub",
+			target: "hai",
+			assigner: "mgr",
+			assignerLabel: "Mgr",
+			assignerDepartment: "eng",
+			title: "Reviewed patch",
+			text: "Reviewed patch",
+			state: "pending_review",
+			worktreeBranch: "steward/t-sub",
+			reportPath: join(paths.root, "t-sub.md"),
+			deliverableVersion: 1,
+			createdAt: now - 2_500,
+			acceptanceState: {
+				forVersion: 1,
+				stage: "ready",
+				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
+				reviewDecision: "required",
+				reviewer: "yu",
+				startedAt: now - 2_000,
+				updatedAt: now - 1_000,
+			},
+			reviewVerdict: {
+				status: "accepted",
+				reviewer: "yu",
+				reviewerLabel: "Yu",
+				reviewTaskId: "t-rev",
+				forVersion: 1,
+				at: now - 1_000,
+			},
+		});
+		map.set("t-rev", {
+			taskId: "t-rev",
+			target: "yu",
+			assigner: "mgr",
+			assignerLabel: "Mgr",
+			assignerDepartment: "eng",
+			title: "Review t-sub",
+			text: "Review t-sub",
+			state: "active",
+			reviewOf: "t-sub",
+			reportedDone: true,
+			reportPath: join(paths.root, "t-rev.md"),
+			createdAt: now - 1_500,
+		});
+		markDirty();
+	});
+
+	// worktree-index + MERGE_HEAD makes t-conflict a real git conflict.
+	const wtDir = join(paths.root, "fake-wt-conflict");
+	mkdirSync(join(wtDir, ".git"), { recursive: true });
+	writeFileSync(join(wtDir, ".git", "MERGE_HEAD"), "deadbeef\n");
+	const idxDir = join(paths.root, "worktree-index");
+	mkdirSync(idxDir, { recursive: true });
+	writeFileSync(join(idxDir, "t-conflict.json"), JSON.stringify({ path: wtDir, kind: "isolated" }));
+
+	const readyText = readMemberTasksFromDisk(paths.root, "mgr", "manager", undefined, 1, "ready");
+	expect(readyText).toContain("BLOCKED (1)");
+	expect(readyText).toContain("git conflict (MERGE_HEAD)");
+
+	const mgrText = readMemberTasksFromDisk(paths.root, "mgr", "manager", undefined, 1, "decisions");
+	expect(mgrText).toContain("NEEDS DECISION (1)");
+	expect(mgrText).toContain("t-conflict");
+	expect(mgrText).toContain("git conflict (MERGE_HEAD)");
+	// Conflict task is not offered as merge-ready; the accepted review lets t-sub settle.
+	expect(mgrText).toContain("MERGE READY (3)");
+	expect(mgrText).toContain("t-ok-1");
+	expect(mgrText).toContain("t-ok-2");
+	expect(mgrText).toContain("t-sub");
+	expect(mgrText).not.toContain('{ taskId: "t-conflict"');
+	expect(mgrText).toContain('finish_task({ items: [{ taskId: "t-ok-1", merge: true }, { taskId: "t-ok-2", merge: true }, { taskId: "t-sub", merge: true }] })');
 });
