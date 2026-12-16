@@ -119,12 +119,20 @@ export function formatCacheRate(usage: Pick<MemberUsage, "input" | "cacheRead" |
 	return `cache ${(rate * 100).toFixed(0)}%`;
 }
 
-/** Format a duration (milliseconds → human-readable seconds/minutes). */
+/**
+ * Format a duration (milliseconds → human-readable seconds/minutes): under a minute keeps one decimal (`12.3s`),
+ * longer values print `${mins}m${secs}s`.
+ *
+ * Rounding to whole seconds happens *before* the minute/second split, so a value just below the next minute carries
+ * (`119_600ms` → `2m0s`) instead of printing an invalid `1m60s`; the sub-minute branch hands over at the same rounding
+ * boundary (`59_950ms` → `1m0s`, not `60.0s`).
+ */
 export function formatDuration(ms: number): string {
 	if (!Number.isFinite(ms) || ms < 0) return "0.0s";
-	if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-	const mins = Math.floor(ms / 60_000);
-	const secs = ((ms % 60_000) / 1000).toFixed(0);
+	if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`;
+	const totalSeconds = Math.round(ms / 1000);
+	const mins = Math.floor(totalSeconds / 60);
+	const secs = totalSeconds % 60;
 	return `${mins}m${secs}s`;
 }
 
