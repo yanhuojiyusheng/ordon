@@ -727,6 +727,7 @@ export class TaskController {
 				options: { kind: "done" | "cancelled"; reason: string; skipOwners?: ReadonlySet<string> },
 			) => this.notifyWaitersTaskEnded(items, options),
 			recordBossRootMetric: (spec: BossRootMetricSpec, finishedAt: number) => this.recordBossRootMetric(spec, finishedAt),
+			recordTaskWorktreeMerged: (taskId: string) => this.recordTaskWorktreeMerged(taskId),
 			reconcileDependentTasks: (triggerTaskId?: string) => this.reconcileDependentTasks(triggerTaskId),
 		};
 	}

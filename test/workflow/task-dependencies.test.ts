@@ -24,6 +24,7 @@ import {
 	type DependencyEvaluationContext,
 	type TaskDependency,
 } from "../../src/workflow/task-deps.js";
+import { readTaskHistoryAll } from "../../src/workflow/task-history.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
@@ -526,6 +527,106 @@ it("rework clears stale mergedAt so a new downstream on merged stays waiting unt
 	const downstreamRow = readTaskLedger(rt.paths).get(downstream.taskId);
 	expect(downstreamRow?.waitingDependency).toBe(true);
 	expect(rt.worktreeOf(downstream.taskId)).toBeUndefined();
+});
+
+it("post-merge settlement conflict keeps mergedAt so a retry close still satisfies downstream `merged` dependencies", async () => {
+	const dir = freshGitRepo("task-deps-merge-retry");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-deps-merge-retry",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const startedMembers: string[] = [];
+	rt.pool.runTask = async (member) => {
+		startedMembers.push(member);
+		if (member === "w1") {
+			writeFileSync(join(boundDirs.get("w1") ?? dir, "src/store.ts"), "export const version = 2;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+	rt.start();
+
+	const upstream = await rt.createTask("w1", "Merged upstream change", undefined, undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-merge-retry-upstream",
+		generation: 1,
+		taskId: upstream.taskId,
+		fields: { summary: "v1 ready" },
+		body: renderDeliverableBody({ summary: "v1 ready" }),
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const downstream = await rt.createTask("w2", "Dependent on merged upstream", undefined, undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "merged" }],
+	});
+	expect(downstream.waitingDependency).toBe(true);
+
+	// Inject the reported race: the merge lands, then another front-end appends a report in the settlement window,
+	// so the stage-2 fingerprint recheck rejects this close with `[merge already applied]`.
+	const originalSettleWorktree = rt.settleWorktree.bind(rt);
+	let injectedConflict = false;
+	(rt as unknown as { settleWorktree: typeof rt.settleWorktree }).settleWorktree = async (taskId, action, options) => {
+		const res = await originalSettleWorktree(taskId, action, options);
+		if (!injectedConflict && res.ok && action === "merge" && taskId === upstream.taskId) {
+			injectedConflict = true;
+			const controller = rt as unknown as {
+				tasks: {
+					mutateAssignedTasks: (
+						fn: (tasks: Map<string, { lastReportText?: string }>, markDirty: () => void) => void,
+					) => void;
+				};
+			};
+			controller.tasks.mutateAssignedTasks((tasks, markDirty) => {
+				const row = tasks.get(upstream.taskId);
+				if (!row) return;
+				row.lastReportText = `${row.lastReportText ?? ""}\nconcurrent report`;
+				markDirty();
+			});
+		}
+		return res;
+	};
+
+	const failed = await rt.finishTask("boss", upstream.taskId, { outcome: "done", merge: true });
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("Settlement re-check conflict");
+	expect(failed.message).toContain("[merge already applied]");
+	expect(
+		readTaskLedger(rt.paths).get(upstream.taskId)?.mergedAt,
+		"the landed merge must be recorded on the still-open task row before the retry",
+	).toBeTypeOf("number");
+
+	// Downstream `merged` dependency must be released by the persisted stamp, not blocked as an unmerged close.
+	const waitW2 = Date.now() + 5_000;
+	while (Date.now() < waitW2 && !startedMembers.includes("w2")) await new Promise((r) => setTimeout(r, 15));
+	expect(startedMembers).toContain("w2");
+	const downRow = readTaskLedger(rt.paths).get(downstream.taskId)!;
+	expect(downRow.waitingDependency).toBeUndefined();
+	expect(downRow.dependencyBlock).toBeUndefined();
+
+	const retried = await rt.finishTask("boss", upstream.taskId, { outcome: "done" });
+	expect(retried.ok, retried.message).toBe(true);
+	const history = readTaskHistoryAll(rt.paths).find((h) => h.taskId === upstream.taskId);
+	expect(history?.mergedAt, "a retry close without merge:true must still archive the landed merge").toBeTypeOf("number");
+	expect(readTaskLedger(rt.paths).get(downstream.taskId)?.dependencyBlock).toBeUndefined();
 });
 
 it("Manager member_rpc batch dependsOn + disk get_task visibility + delta [WAITING DEPENDENCY] stripping", async () => {
