@@ -863,6 +863,94 @@ it("explorer/distill-budget: scales to 10% of contextWindow with floor/ceiling/m
 	expect(clipped.endsWith("\n… [truncated]")).toBe(true);
 });
 
+it("explorer/distill-budget: skipped and fallback resets re-clip a carried seed to the current smaller budget", async () => {
+	const { dir } = freshProject("steward-explorer-reshrink-");
+	const paths = stewardPaths(dir);
+	const file = sessionFile(paths, "e1");
+	const sessionDir = join(paths.members, "e1");
+	mkdirSync(sessionDir, { recursive: true });
+	const manager = SessionManager.open(file, sessionDir, dir);
+
+	// Simulate a seed produced while the explorer ran on a large-window model.
+	const seedBody = `## Modules\n${"- src/workflow/runtime.ts:100 — structural entry\n".repeat(250)}`;
+	expect(seedBody.length).toBeGreaterThan(10_000);
+	manager.appendCustomMessageEntry(EXPLORER_SEED_TYPE, `${EXPLORER_SEED_HEADER}\n\n${seedBody}`, true);
+
+	const activeSeedBody = (): string => {
+		const msgs = manager.buildSessionContext().messages as Array<Record<string, unknown>>;
+		expect(msgs.length).toBe(1);
+		const content = String(msgs[0]?.content ?? "");
+		expect(content.startsWith(EXPLORER_SEED_HEADER)).toBe(true);
+		return content.slice(EXPLORER_SEED_HEADER.length).trim();
+	};
+
+	// 1) Model switched to a smaller window and no exploration happened yet: skipped path must still clip the carried seed.
+	let promptCalls = 0;
+	const skipped = await runExplorerDistillReset({
+		manager,
+		getMessages: () => manager.buildSessionContext().messages,
+		prompt: async () => {
+			promptCalls += 1;
+		},
+		abort: async () => {},
+		syncMessages: () => {},
+		maxChars: 5_000,
+		timeoutMs: 5000,
+	});
+	expect(skipped.skipped).toBe(true);
+	expect(skipped.ok).toBe(true);
+	expect(promptCalls, "the skipped path must not run a distillation turn").toBe(0);
+	expect(skipped.chars, "the skipped result reports the clipped seed size").toBeLessThanOrEqual(5_000);
+	expect(skipped.chars).toBe(activeSeedBody().length);
+	expect(activeSeedBody().length).toBeLessThanOrEqual(5_000);
+	expect(activeSeedBody().endsWith("… [truncated]")).toBe(true);
+	// A second skipped reset at the same budget is a no-op (no branch churn).
+	const skippedAgain = await runExplorerDistillReset({
+		manager,
+		getMessages: () => manager.buildSessionContext().messages,
+		prompt: async () => {},
+		abort: async () => {},
+		syncMessages: () => {},
+		maxChars: 5_000,
+		timeoutMs: 5000,
+	});
+	expect(skippedAgain.skipped).toBe(true);
+	expect(skippedAgain.chars).toBe(skipped.chars);
+
+	// 2) After exploration, a failed distillation falls back to the prior seed but clips it to the current smaller budget.
+	manager.appendMessage({ role: "user", content: [{ type: "text", text: "Investigate module Y" }], timestamp: 2000 });
+	const failed = await runExplorerDistillReset({
+		manager,
+		getMessages: () => manager.buildSessionContext().messages,
+		prompt: async () => {
+			throw new Error("transient upstream error");
+		},
+		abort: async () => {},
+		syncMessages: () => {},
+		maxChars: 3_000,
+		timeoutMs: 5000,
+	});
+	expect(failed.ok).toBe(true);
+	expect(failed.fellBack).toBe(true);
+	expect(failed.chars).toBeLessThanOrEqual(3_000);
+	expect(activeSeedBody().length).toBeLessThanOrEqual(3_000);
+	// 3) After another exploration, an empty distillation answer also falls back within a further shrunken budget.
+	manager.appendMessage({ role: "user", content: [{ type: "text", text: "Investigate module Z" }], timestamp: 3000 });
+	const emptyFallback = await runExplorerDistillReset({
+		manager,
+		getMessages: () => manager.buildSessionContext().messages,
+		prompt: async () => {},
+		abort: async () => {},
+		syncMessages: () => {},
+		maxChars: 2_000,
+		timeoutMs: 5000,
+	});
+	expect(emptyFallback.ok).toBe(true);
+	expect(emptyFallback.fellBack).toBe(true);
+	expect(emptyFallback.chars).toBeLessThanOrEqual(2_000);
+	expect(activeSeedBody().length).toBeLessThanOrEqual(2_000);
+});
+
 it("explorer/bili-isolation: RackPool isolates explorer into a dedicated allowBili=false OS process with bili kill-switch env and migrates across role switches", async () => {
 	// 1) rackSpawnEnv strips inherited bili proxy/rewrite vars and arms bili kill switches when allowBili=false
 	const bossEnv: NodeJS.ProcessEnv = {

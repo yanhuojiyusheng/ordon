@@ -1110,7 +1110,24 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 		}
 	}
 	if (!hasExploration) {
-		return { ok: true, chars: priorSeed.length, fellBack: false, skipped: true };
+		// A model switch to a smaller context window (or an explicit smaller maxChars) shrinks the budget without any
+		// new exploration: re-clip the carried seed so the skipped path can never leave an oversized seed in place.
+		const clipped = priorSeed ? clipExplorerSeed(priorSeed, input.maxChars) : "";
+		if (clipped !== priorSeed) {
+			input.manager.resetLeaf();
+			if (clipped) {
+				input.manager.appendCustomMessageEntry(
+					EXPLORER_SEED_TYPE,
+					`${EXPLORER_SEED_HEADER}\n\n${clipped}`,
+					true,
+					{ explorerDistill: true, chars: clipped.length, fellBack: false, clippedFrom: priorSeed.length },
+				);
+			} else {
+				input.manager.appendCustomEntry(EXPLORER_RESET_TYPE, { reason: "seed over budget", fellBack: false });
+			}
+			input.syncMessages(input.manager.buildSessionContext().messages);
+		}
+		return { ok: true, chars: clipped.length, fellBack: false, skipped: true };
 	}
 
 	let distilled = "";
