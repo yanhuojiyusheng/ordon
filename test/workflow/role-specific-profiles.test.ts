@@ -354,3 +354,127 @@ it("E2E runtime attribution: Explorer independent acceptance + followUpOf adopti
 	expect(mgrView).toContain("internal reworks: 1");
 	expect(mgrView).toContain("boss ops saved: 3");
 });
+
+it("extracts explorer findings from body without double-counting and backfills reviewer/explorer role stats", () => {
+	const dir = freshDir("steward-role-prof-regress");
+	const paths = stewardPaths(dir);
+	const storage = profileStorageOf(paths);
+
+	const risks = "No behavior change in the default path.";
+	const body = renderDeliverableBody({
+		summary: "Changes Required: 2 high-priority issues found",
+		risks,
+		verification: [
+			"- P0: src/workflow/recovery.ts:120 loses pending acceptance on restart",
+			"- P1: src/team/authz.ts:45 misses vacant department proxy check",
+		].join("\n"),
+	});
+	// Body findings count even when a non-empty risks field is also supplied, and repeated lines are deduped.
+	const fromBody = extractExplorerFindingsEvidence({
+		summary: "Changes Required: 2 high-priority issues found",
+		risks,
+		body,
+		modules: ["workflow", "team"],
+	});
+	expect(fromBody).toMatchObject({
+		confirmed: 2,
+		highPriorityFirst: 2,
+		unique: 2,
+		crossConfirmed: 0,
+		hasFindings: true,
+	});
+	const deduped = extractExplorerFindingsEvidence({
+		summary: "Changes Required: 1 high-priority issue",
+		risks: "- P0: src/workflow/recovery.ts:120 loses pending acceptance on restart",
+		body: renderDeliverableBody({
+			summary: "Changes Required: 1 high-priority issue",
+			risks: "- P0: src/workflow/recovery.ts:120 loses pending acceptance on restart",
+		}),
+		modules: ["workflow"],
+	});
+	expect(deduped.confirmed).toBe(1);
+
+	// Empty summary falls back to the body's Summary verdict instead of defaulting to "reviewed".
+	const bodyVerdict = extractExplorerFindingsEvidence({
+		summary: "",
+		body: renderDeliverableBody({ summary: "Gaps Found: missing regression coverage" }),
+		modules: ["workflow"],
+	});
+	expect(bodyVerdict).toMatchObject({ confirmed: 1, unique: 1, hasFindings: true });
+
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId: "t-bf-rev",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "lin",
+		targetLabel: "Lin",
+		targetRole: "reviewer",
+		targetGeneration: 1,
+		department: "",
+		text: "Review the change",
+		outcome: "done",
+		createdAt: 1_000,
+		finishedAt: 2_000,
+		durationMs: 1_000,
+		closedBy: "boss",
+		closedByLabel: "boss",
+		reworkCount: 0,
+		summary: "Changes Required: missing guard",
+	});
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId: "t-bf-exp",
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "qing",
+		targetLabel: "Qing",
+		targetRole: "explorer",
+		targetGeneration: 1,
+		department: "",
+		text: "Independent acceptance",
+		outcome: "done",
+		createdAt: 1_000,
+		finishedAt: 3_000,
+		durationMs: 2_000,
+		closedBy: "qing",
+		closedByLabel: "Qing",
+		reworkCount: 0,
+		independent: true,
+		touchedFiles: ["src/workflow/recovery.ts", "src/team/authz.ts"],
+		summary: [
+			"Changes Required: 2 high-priority issues found",
+			"- P0: src/workflow/recovery.ts:120 loses pending acceptance on restart",
+			"- P1: src/team/authz.ts:45 misses vacant department proxy check",
+		].join("\n"),
+	});
+
+	const store = readMemberProfiles(storage.profilesPath, storage.historyPaths, {
+		metricsPaths: storage.metricsPaths,
+	});
+	expect(store.profiles[profileKey("lin", 1)]?.reviewStats).toMatchObject({
+		reviewedCount: 1,
+		flaggedCount: 1,
+		adoptedCount: 0,
+	});
+	expect(store.profiles[profileKey("qing", 1)]?.explorerStats).toMatchObject({
+		independentCount: 1,
+		confirmedFindingsCount: 2,
+		highPriorityFirstCount: 2,
+		uniqueFindingsCount: 2,
+		crossConfirmedCount: 0,
+		reproTotalCount: 1,
+	});
+
+	const view = formatMemberProfilesView(
+		[
+			{ name: "lin", codename: "Lin", role: "reviewer", generation: 1 },
+			{ name: "qing", codename: "Qing", role: "explorer", generation: 1 },
+		],
+		store,
+		{ detailed: true, lang: "en" },
+	);
+	expect(view).toContain("reviewed: 1 · flagged issues: 1");
+	expect(view).toContain("independent runs: 1");
+	expect(view).toContain("confirmed findings: 2");
+});

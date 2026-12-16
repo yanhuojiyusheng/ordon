@@ -834,12 +834,30 @@ function backfillFromHistoryPaths(
 							: undefined;
 				const durationMs = metric && metric.durationMs > 0 ? metric.durationMs : phaseDuration;
 				const tokens = metric && metric.tokens > 0 ? metric.tokens : undefined;
-				const isReview = typeof rec.reviewOf === "string" && rec.reviewOf.trim().length > 0;
-				const reviewVerdict = isReview && typeof rec.summary === "string" ? parseReviewVerdict(rec.summary) : undefined;
+				const rawRole = typeof rec.targetRole === "string" ? rec.targetRole.trim() : "";
+				const role =
+					rawRole === "worker" || rawRole === "manager" || rawRole === "reviewer" || rawRole === "explorer"
+						? rawRole
+						: rec.independent === true
+							? "explorer"
+							: undefined;
+				const isReview =
+					(typeof rec.reviewOf === "string" && rec.reviewOf.trim().length > 0) || role === "reviewer";
+				const summaryText = typeof rec.summary === "string" ? rec.summary : undefined;
+				const reviewVerdict = isReview && summaryText ? parseReviewVerdict(summaryText) : undefined;
+				const explorerFindings =
+					role === "explorer" || rec.independent === true
+						? extractExplorerFindingsEvidence({
+								independent: rec.independent !== false,
+								...(summaryText ? { summary: summaryText } : {}),
+								modules: extractModulesFromPaths(touchedFiles?.length ? touchedFiles : fallbackPaths),
+							})
+						: undefined;
 				parsedRows.push({
 					taskId,
 					target,
 					generation,
+					...(role ? { role } : {}),
 					...(typeof rec.title === "string" ? { title: rec.title } : {}),
 					text,
 					finishedAt,
@@ -850,6 +868,7 @@ function backfillFromHistoryPaths(
 					...(tokens !== undefined ? { tokens } : {}),
 					...(isReview ? { isReview: true } : {}),
 					...(reviewVerdict ? { reviewVerdict } : {}),
+					...(explorerFindings ? { explorerFindings } : {}),
 				});
 			} catch {
 				// Skip corrupt JSONL line.
@@ -995,16 +1014,21 @@ export function extractExplorerFindingsEvidence(input: {
 	modules?: readonly string[];
 	siblingFlaggedModules?: ReadonlySet<string>;
 }): ExplorerFindingsInput {
-	const scanText = (input.risks?.trim() ? [input.risks, input.summary] : [input.body, input.summary])
-		.filter(Boolean)
-		.join("\n");
-	const verdict = parseReviewVerdict(input.summary ?? input.body);
+	const verdict = parseReviewVerdict(input.summary?.trim() ? input.summary : input.body);
 	let highPriorityCount = 0;
-	for (const line of scanText.split(/\r?\n/)) {
-		if (HIGH_PRIORITY_FINDING_LINE_RE.test(line)) {
-			highPriorityCount += 1;
-			if (highPriorityCount >= 20) break;
+	const seenLines = new Set<string>();
+	for (const source of [input.body, input.risks, input.summary]) {
+		if (!source) continue;
+		for (const line of source.split(/\r?\n/)) {
+			const normalized = line.trim().replace(/\s+/g, " ").toLowerCase();
+			if (!normalized || seenLines.has(normalized)) continue;
+			seenLines.add(normalized);
+			if (HIGH_PRIORITY_FINDING_LINE_RE.test(line)) {
+				highPriorityCount += 1;
+				if (highPriorityCount >= 20) break;
+			}
 		}
+		if (highPriorityCount >= 20) break;
 	}
 	const confirmed =
 		highPriorityCount > 0 ? highPriorityCount : isFlaggedVerdict(verdict) ? 1 : 0;
@@ -1671,7 +1695,7 @@ export function formatMemberProfilesView(
 		}
 
 		const hasRoleStats = Boolean(
-			profile && (profile.doneCount > 0 || profile.explorerStats || profile.managerStats),
+			profile && (profile.doneCount > 0 || profile.reviewStats || profile.explorerStats || profile.managerStats),
 		);
 		if (!hasRoleStats || !profile) {
 			lines.push(lang === "zh" ? "  暂无已完成任务记录" : "  no completed tasks recorded yet");
