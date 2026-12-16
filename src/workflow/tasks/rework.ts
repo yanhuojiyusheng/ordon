@@ -26,6 +26,7 @@ import type {
 } from "../runtime-types.js";
 import { readReportDigest } from "../suspend.js";
 import { clearTaskRun, lockTaskSession, readTasks, reportStatKey } from "../task-journal.js";
+import { clearPendingWorktreeMergeMarker } from "../task-history.js";
 import type { TaskPlanSnapshot } from "../task-plan.js";
 import {
 	bumpTaskStateRevision,
@@ -929,6 +930,7 @@ export async function reworkTaskForHost(
 	}
 
 	let persistedReworkText = false;
+	let clearedLandedMergeMarker = false;
 	let adoptedReviewVerdict:
 		| { reviewer: string; generation: number; reviewTaskId: string }
 		| undefined;
@@ -1038,6 +1040,8 @@ export async function reworkTaskForHost(
 				delete rec.deliveredAt;
 				delete rec.mergedAt;
 				delete rec.droppedUnmergedAt;
+				delete rec.mergeCleanupIncomplete;
+				clearedLandedMergeMarker = true;
 				delete rec.reviewStartedAt;
 				delete rec.reviewFinishedAt;
 				delete rec.lastBlockerText;
@@ -1126,6 +1130,8 @@ export async function reworkTaskForHost(
 				delete rec.deliveredAt;
 				delete rec.mergedAt;
 				delete rec.droppedUnmergedAt;
+				delete rec.mergeCleanupIncomplete;
+				clearedLandedMergeMarker = true;
 				delete rec.reviewStartedAt;
 				delete rec.reviewFinishedAt;
 				delete rec.lastBlockerText;
@@ -1217,6 +1223,13 @@ export async function reworkTaskForHost(
 			ok: false,
 			message: `Rework for task ${taskId} did not take effect: ${describeUnpersistedReason(mutation.reason)}; the ledger was not persisted and the message was not sent. Retry later.`,
 		};
+	}
+	if (mutation?.applied && clearedLandedMergeMarker) {
+		try {
+			clearPendingWorktreeMergeMarker(host.paths, taskId);
+		} catch {
+			// A stale marker after a reopened round is harmless; the ledger deletion of mergedAt is authoritative.
+		}
 	}
 	host.cancelAcceptanceForTask(taskId);
 	if (adoptedReviewVerdict && !host.closing) {

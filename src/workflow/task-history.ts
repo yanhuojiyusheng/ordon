@@ -26,6 +26,7 @@ const LOCK_RETRY_BUDGET_MS = 500;
 const LOCK_RETRY_INTERVAL_MS = 5;
 /* History writes only take their own short lock and never contend with the main `state.sqlite` used by the roster and task ledger. */
 const HISTORY_LOCK_FILE = "task-history.sqlite";
+const PENDING_MERGE_LOCK_FILE = "pending-worktree-merges.sqlite";
 /* Lower bound for the retry interval: `Atomics.wait(..., 0)` spins and burns CPU on the lock. */
 const MIN_RETRY_INTERVAL_MS = 1;
 
@@ -382,11 +383,8 @@ function describeError(error: unknown): string {
  * when retries run out we warn explicitly and drop this write. Non-lock I/O errors (EACCES/ENOSPC...) warn first and then rethrow unchanged.
  * Neither path blocks the closeout nor introduces bypass state.
  */
-export function appendTaskHistory(
-	paths: StewardPaths,
-	record: TaskHistoryRecord,
-	options: AppendTaskHistoryOptions = {},
-): void {
+/** Apply the task-history normalization and M13 redaction to a history record without writing it. */
+export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHistoryRecord {
 	const summary = record.summary ? clipHistory(redactCommandSecrets(record.summary), MAX_SUMMARY_TEXT) : undefined;
 	const normTitle = normalizeTaskTitle(record.title ? redactCommandSecrets(record.title) : undefined);
 	const parentTaskId = record.parentTaskId?.trim() || undefined;
@@ -492,7 +490,16 @@ export function appendTaskHistory(
 		...(normPlan ? { plan: normPlan } : {}),
 		...(summary ? { summary } : {}),
 	};
+	return normalized;
+}
 
+/** Append a history row; returns false when the history lock stayed busy through the retry budget (the row was not persisted). */
+export function appendTaskHistory(
+	paths: StewardPaths,
+	record: TaskHistoryRecord,
+	options: AppendTaskHistoryOptions = {},
+): boolean {
+	const normalized = normalizeTaskHistoryRecord(record);
 	const line = `${JSON.stringify(normalized)}\n`;
 	const budgetMs = Math.max(0, options.retryBudgetMs ?? LOCK_RETRY_BUDGET_MS);
 	const intervalMs = Math.max(MIN_RETRY_INTERVAL_MS, options.retryIntervalMs ?? LOCK_RETRY_INTERVAL_MS);
@@ -510,7 +517,7 @@ export function appendTaskHistory(
 				appendFileSync(paths.taskHistory, fileEndsWithNewline(paths.taskHistory) ? line : `\n${line}`, "utf8");
 				compactTaskHistory(paths);
 			}, { timeoutMs: 0 });
-			return;
+			return true;
 		} catch (error) {
 			if (!(error instanceof ProjectBusyError)) {
 				// Disk/permission and other non-lock errors: callers silently catch them, so the warning must be handed out before keeping the original throw.
@@ -530,6 +537,7 @@ export function appendTaskHistory(
 		options,
 		`closeout history of task ${record.taskId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
 	);
+	return false;
 }
 
 /**
@@ -616,6 +624,123 @@ export function patchTaskHistoryWorktreeStatus(
 		`history patch of task ${cleanId} could not be written to ${paths.taskHistory} (gave up after retrying ${budgetMs}ms for the task history lock): ${busy?.message ?? "lock is held by another process"}`,
 	);
 	return false;
+}
+
+/** Durable landed-merge marker kept beside task history when the open task ledger and history cannot record `mergedAt` yet. */
+export interface PendingWorktreeMergeMarker {
+	taskId: string;
+	mergedAt: number;
+	cleanupIncomplete?: boolean;
+	/** Closed history row snapshot kept when the closeout history append could not land yet. */
+	historyRecord?: TaskHistoryRecord;
+}
+
+function pendingWorktreeMergeMarkerFile(paths: Pick<StewardPaths, "taskHistory">): string {
+	return resolve(dirname(paths.taskHistory), "pending-worktree-merges.json");
+}
+
+function readPendingWorktreeMergeMarkers(paths: Pick<StewardPaths, "taskHistory">): PendingWorktreeMergeMarker[] {
+	try {
+		const raw = JSON.parse(readFileSync(pendingWorktreeMergeMarkerFile(paths), "utf8")) as {
+			version?: unknown;
+			markers?: unknown;
+		};
+		if (raw.version !== 1 || !Array.isArray(raw.markers)) return [];
+		const out: PendingWorktreeMergeMarker[] = [];
+		for (const item of raw.markers) {
+			if (!item || typeof item !== "object") continue;
+			const rec = item as Record<string, unknown>;
+			const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+			const mergedAt =
+				typeof rec.mergedAt === "number" && Number.isFinite(rec.mergedAt) && rec.mergedAt > 0
+					? Math.floor(rec.mergedAt)
+					: undefined;
+			if (!taskId || mergedAt === undefined) continue;
+			let historyRecord: TaskHistoryRecord | undefined;
+			try {
+				const parsedHistory = rec.historyRecord ? parseHistoryLine(JSON.stringify(rec.historyRecord)) : undefined;
+				historyRecord = parsedHistory ? normalizeTaskHistoryRecord(parsedHistory) : undefined;
+			} catch {
+				historyRecord = undefined;
+			}
+			out.push({
+				taskId,
+				mergedAt,
+				...(rec.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}),
+				...(historyRecord ? { historyRecord } : {}),
+			});
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+/** Read a pending landed-merge marker (lock-free snapshot from the atomic marker file). */
+export function readPendingWorktreeMergeMarker(
+	paths: Pick<StewardPaths, "taskHistory">,
+	taskId: string,
+): PendingWorktreeMergeMarker | undefined {
+	const cleanId = taskId.trim();
+	if (!cleanId) return undefined;
+	return readPendingWorktreeMergeMarkers(paths).find((marker) => marker.taskId === cleanId);
+}
+
+/** Persist a landed-merge marker under the task-history lock; returns false when no marker storage can be written. */
+export function writePendingWorktreeMergeMarker(
+	paths: StewardPaths,
+	taskId: string,
+	marker: { mergedAt: number; cleanupIncomplete?: boolean; historyRecord?: TaskHistoryRecord },
+): boolean {
+	const cleanId = taskId.trim();
+	const mergedAt = Number.isFinite(marker.mergedAt) && marker.mergedAt > 0 ? Math.floor(marker.mergedAt) : undefined;
+	if (!cleanId || mergedAt === undefined) return false;
+	try {
+		withPathLock(paths, PENDING_MERGE_LOCK_FILE, () => {
+			const allExisting = readPendingWorktreeMergeMarkers(paths);
+			const prior = allExisting.find((item) => item.taskId === cleanId);
+			const existing = allExisting.filter((item) => item.taskId !== cleanId);
+			const historyRecord = marker.historyRecord ? normalizeTaskHistoryRecord(marker.historyRecord) : prior?.historyRecord;
+			const cleanupIncomplete = marker.cleanupIncomplete === true ? true : marker.cleanupIncomplete === false ? undefined : prior?.cleanupIncomplete;
+			const next: PendingWorktreeMergeMarker[] = [
+				...existing,
+				{
+					taskId: cleanId,
+					mergedAt,
+					...(cleanupIncomplete === true ? { cleanupIncomplete: true } : {}),
+					...(historyRecord ? { historyRecord } : {}),
+				},
+			];
+			const file = pendingWorktreeMergeMarkerFile(paths);
+			mkdirSync(dirname(file), { recursive: true });
+			replaceFileAtomic(`${file}.${process.pid}.tmp`, file, (tmpPath) => {
+				writeFileSync(tmpPath, `${JSON.stringify({ version: 1, markers: next })}\n`, "utf8");
+			});
+		});
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Clear a pending landed-merge marker once the task closes or is reworked; best-effort. */
+export function clearPendingWorktreeMergeMarker(paths: StewardPaths, taskId: string): void {
+	const cleanId = taskId.trim();
+	if (!cleanId) return;
+	try {
+		withPathLock(paths, PENDING_MERGE_LOCK_FILE, () => {
+			const existing = readPendingWorktreeMergeMarkers(paths);
+			const next = existing.filter((marker) => marker.taskId !== cleanId);
+			if (next.length === existing.length) return;
+			const file = pendingWorktreeMergeMarkerFile(paths);
+			mkdirSync(dirname(file), { recursive: true });
+			replaceFileAtomic(`${file}.${process.pid}.tmp`, file, (tmpPath) => {
+				writeFileSync(tmpPath, `${JSON.stringify({ version: 1, markers: next })}\n`, "utf8");
+			});
+		});
+	} catch {
+		// Best-effort cleanup; a stale marker for a closed/reworked task is harmless unless another round reuses the id.
+	}
 }
 
 /** Record dismissed findings onto an already-archived task in `task-history.jsonl` (merges by finding ref, M13-redacted). */

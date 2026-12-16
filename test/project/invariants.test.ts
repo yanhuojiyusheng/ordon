@@ -32,7 +32,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/roster/hiring.ts": 3,
 	"workflow/roster/recall.ts": 2,
 	"workflow/runtime.ts": 11,
-	"workflow/task-history.ts": 3,
+	"workflow/task-history.ts": 5,
 	"workflow/task-journal.ts": 1,
 	"workflow/task-store.ts": 1,
 	"workflow/token-trace.ts": 1,
@@ -68,7 +68,7 @@ it("L4: every with*Lock call site passes a synchronous callback (fail-closed reg
 	const sites = scanLockCallbacks(join(ROOT, "src"));
 	const perFile: Record<string, number> = {};
 	for (const site of sites) perFile[site.file] = (perFile[site.file] ?? 0) + 1;
-	// Fail-closed: the audit found 16 files / 43 call sites; anything the registry does not list must be registered
+	// Fail-closed: anything the registry does not list must be registered
 	// explicitly instead of silently dropping out of the guard.
 	expect(perFile, "every with*Lock call site must be listed in REGISTERED_LOCK_CALL_SITES").toEqual(REGISTERED_LOCK_CALL_SITES);
 	const problems = sites

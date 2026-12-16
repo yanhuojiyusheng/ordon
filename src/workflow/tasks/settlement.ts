@@ -13,7 +13,7 @@ import {
 	type DismissedFinding,
 } from "../brief.js";
 import { parseReviewVerdict } from "../deliverable.js";
-import { buildSharedFact, recordFact, removeFact } from "../facts.js";
+import { buildSharedFact, markFactMerged, recordFact, removeFact } from "../facts.js";
 import { removeHandoverByTaskId } from "../handover.js";
 import {
 	profileStorageOf,
@@ -34,8 +34,13 @@ import type {
 } from "../runtime-types.js";
 import {
 	appendTaskHistory,
+	clearPendingWorktreeMergeMarker,
+	patchTaskHistoryWorktreeStatus,
+	readPendingWorktreeMergeMarker,
 	readTaskHistoryAll,
 	recordHistoryDismissedFindings,
+	writePendingWorktreeMergeMarker,
+	type PendingWorktreeMergeMarker,
 	type TaskHistoryRecord,
 } from "../task-history.js";
 import { lockTaskSession, readTasks } from "../task-journal.js";
@@ -121,8 +126,8 @@ export interface SettlementHooks {
 		},
 	): void;
 	recordBossRootMetric(spec: BossRootMetricSpec, finishedAt: number): void;
-	/** Stamp `mergedAt` on the still-open row (or archived history) and immediately re-evaluate downstream `merged` dependents. */
-	recordTaskWorktreeMerged(taskId: string, options?: { cleanupIncomplete?: boolean }): void;
+	/** Stamp `mergedAt` on the still-open row (or archived history) and immediately re-evaluate downstream `merged` dependents; returns whether durable persistence succeeded. */
+	recordTaskWorktreeMerged(taskId: string, options?: { cleanupIncomplete?: boolean }): boolean;
 	reconcileDependentTasks(triggerTaskId?: string): {
 		activated: Array<{ taskId: string; target: string; codename: string }>;
 		blocked: Array<{ taskId: string; assigner: string; reason: string }>;
@@ -343,6 +348,105 @@ export async function finishTasksForHost(
 	};
 }
 
+/** Recover a landed-merge marker whose task row was already closed by another front-end (or whose closeout history append failed). */
+function recoverClosedTaskPendingMerge(
+	host: RuntimeHost,
+	hooks: SettlementHooks,
+	actor: string,
+	cleanId: string,
+	marker: PendingWorktreeMergeMarker,
+	options: FinishTaskOptions,
+): FinishTaskResult | undefined {
+	let historyRow: TaskHistoryRecord | undefined;
+	try {
+		historyRow = readTaskHistoryAll(host.paths).find((row) => row.taskId === cleanId);
+	} catch {
+		historyRow = undefined;
+	}
+	const authRow = historyRow ?? marker.historyRecord;
+	if (!authRow) return undefined;
+	const verdict = authorize(host.team, {
+		from: actor,
+		action: "finish_task",
+		assigner: authRow.assigner,
+		assignerDepartment: authRow.assignerDepartment?.trim() ?? "",
+	});
+	if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+	const actorVerdict = verifyActorGeneration(host.team, actor, options.actorGeneration);
+	if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "finish_task refused" };
+	if (historyRow) {
+		if (historyRow.mergedAt === undefined) {
+			let patched = false;
+			try {
+				patched = patchTaskHistoryWorktreeStatus(host.paths, cleanId, { mergedAt: marker.mergedAt }, {
+					onUnpersisted: (message) => host.onWarning(message),
+				});
+			} catch {
+				patched = false;
+			}
+			if (!patched) {
+				return {
+					ok: false,
+					message: `Landed merge recovery for already-closed task ${cleanId} could not patch task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_task({ taskId: "${cleanId}", outcome: "done" }) later.`,
+				};
+			}
+		}
+		try {
+			markFactMerged(host.paths, cleanId);
+		} catch {
+			// Best-effort FACTS cleanup on recovery.
+		}
+		clearPendingWorktreeMergeMarker(host.paths, cleanId);
+		hooks.reconcileDependentTasks(cleanId);
+		return {
+			ok: true,
+			taskId: cleanId,
+			target: historyRow.target,
+			codename: historyRow.targetLabel,
+			outcome: historyRow.outcome === "cancelled" ? "cancelled" : "done",
+			message: `Recovered landed merge for already-closed task ${cleanId}: restored mergedAt in task history, cleared the FACTS pending-merge marker, and re-evaluated downstream merged dependencies.`,
+		};
+	}
+	if (marker.historyRecord) {
+		if (host.closing) {
+			return {
+				ok: false,
+				message: `Steward is shutting down; landed-merge history recovery for closed task ${cleanId} was not persisted (pending marker kept).`,
+			};
+		}
+		let appended = false;
+		try {
+			appended = appendTaskHistory(host.paths, marker.historyRecord, {
+				onUnpersisted: (message) => host.onWarning(message),
+			});
+		} catch {
+			appended = false;
+		}
+		if (!appended) {
+			return {
+				ok: false,
+				message: `Landed merge recovery for already-closed task ${cleanId} could not append task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_task({ taskId: "${cleanId}", outcome: "done" }) later.`,
+			};
+		}
+		try {
+			markFactMerged(host.paths, cleanId);
+		} catch {
+			// Best-effort FACTS cleanup on recovery.
+		}
+		clearPendingWorktreeMergeMarker(host.paths, cleanId);
+		hooks.reconcileDependentTasks(cleanId);
+		return {
+			ok: true,
+			taskId: cleanId,
+			target: marker.historyRecord.target,
+			codename: marker.historyRecord.targetLabel ?? marker.historyRecord.target,
+			outcome: marker.historyRecord.outcome === "cancelled" ? "cancelled" : "done",
+			message: `Recovered landed merge for already-closed task ${cleanId}: appended its pending task-history row with mergedAt and re-evaluated downstream merged dependencies.`,
+		};
+	}
+	return undefined;
+}
+
 async function finishTaskLocked(
 	host: RuntimeHost,
 	hooks: SettlementHooks,
@@ -358,7 +462,12 @@ async function finishTaskLocked(
 	}
 	let record = host.assignedTasks.get(cleanId);
 	let pendingJob = host.pending.get(cleanId);
+	const pendingMergeMarker = readPendingWorktreeMergeMarker(host.paths, cleanId);
 	if (!record && !pendingJob) {
+		if (pendingMergeMarker) {
+			const recovered = recoverClosedTaskPendingMerge(host, hooks, actor, cleanId, pendingMergeMarker, options);
+			if (recovered) return recovered;
+		}
 		if (normalizedDismissed?.length) {
 			let histRow: TaskHistoryRecord | undefined;
 			try {
@@ -395,6 +504,16 @@ async function finishTaskLocked(
 		}
 		return { ok: false, message: `No in-flight or pending-review task ${cleanId} (it may be settled already or the id is wrong)` };
 	}
+	const landedMergeMarker: PendingWorktreeMergeMarker | undefined = pendingMergeMarker;
+	const applyPendingMerge = (rec: AssignedTaskRecord | undefined): AssignedTaskRecord | undefined => {
+		if (!rec || !landedMergeMarker) return rec;
+		return {
+			...rec,
+			...(rec.mergedAt === undefined ? { mergedAt: landedMergeMarker.mergedAt } : {}),
+			...(landedMergeMarker.cleanupIncomplete === true ? { mergeCleanupIncomplete: true } : {}),
+		};
+	};
+	record = applyPendingMerge(record);
 	const target = record?.target ?? pendingJob!.target;
 	const assigner = record?.assigner ?? pendingJob?.assigner ?? "boss";
 	const assignerDepartment = record?.assignerDepartment ?? pendingJob?.assignerDepartment;
@@ -652,7 +771,7 @@ async function finishTaskLocked(
 					message: `Settlement re-check conflict: task ${cleanId} was reworked or updated while awaiting wrap-up; refresh and re-confirm.`,
 				};
 			}
-			record = refreshed;
+			record = applyPendingMerge(refreshed);
 			pendingJob = host.pending.get(cleanId);
 		}
 	}
@@ -739,22 +858,31 @@ async function finishTaskLocked(
 	// `recordTaskWorktreeMerged` (stamps the open row or patches archived history, then re-evaluates dependents) exactly
 	// once per failure, independent of the message language.
 	let mergeLandedRecorded = false;
+	let mergeLandedPersisted = false;
 	const postMergeFailure = (message: string, messageZh?: string): FinishTaskResult => {
 		if (mergeApplied && !mergeLandedRecorded) {
 			mergeLandedRecorded = true;
 			try {
-				hooks.recordTaskWorktreeMerged(cleanId, mergeCleanupIncomplete ? { cleanupIncomplete: true } : {});
+				mergeLandedPersisted = hooks.recordTaskWorktreeMerged(cleanId, mergeCleanupIncomplete ? { cleanupIncomplete: true } : {}) === true;
 			} catch {
-				// Best-effort: when the ledger is unwritable here too, the failure receipt still discloses the landed merge.
+				mergeLandedPersisted = false;
 			}
 		}
+		const notPersistedNote =
+			mergeApplied && !mergeLandedPersisted
+				? "\n[merge state not recorded] The landed merge could NOT be persisted to the task ledger, task history, or the pending-merge marker (state storage is unwritable or locked). The changes ARE in the target branch, but retrying without repairing state storage may archive the task without mergedAt and leave FACTS/downstream `merged` dependencies incomplete; repair the state path first, then retry close."
+				: "";
+		const notPersistedNoteZh =
+			mergeApplied && !mergeLandedPersisted
+				? "\n[合入状态未落盘] 合入已生效但无法写入任务账本、历史或待补记标记（状态目录不可写或被锁）；改动已在目标分支上，但未修复状态存储前重试结单可能丢失 mergedAt，导致 FACTS/下游 merged 依赖不完整，请先修复状态路径再重试。"
+				: "";
 		return {
 			ok: false,
 			message: mergeApplied
-				? `${message}\n[merge already applied] The worktree merge succeeded before this settlement failed and was NOT rolled back; the changes are already in the target branch. Fix the cause above, then retry finish_task({ taskId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
+				? `${message}${notPersistedNote}\n[merge already applied] The worktree merge succeeded before this settlement failed and was NOT rolled back; the changes are already in the target branch. Fix the cause above, then retry finish_task({ taskId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
 				: message,
 			...(mergeApplied && messageZh
-				? { messageZh: `${messageZh}\n[合入已生效] 工作树合并已成功且未回滚，改动已在目标分支上；排除上述原因后用 finish_task({ taskId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。` }
+				? { messageZh: `${messageZh}${notPersistedNoteZh}\n[合入已生效] 工作树合并已成功且未回滚，改动已在目标分支上；排除上述原因后用 finish_task({ taskId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。` }
 				: messageZh
 					? { messageZh }
 					: {}),
@@ -775,7 +903,7 @@ async function finishTaskLocked(
 					message: `Cannot finish task ${cleanId}: ${liveWt.taskId} is a department main-branch worktree; merge it via worktree({ action: "merge", taskId: "${liveWt.taskId}" }).`,
 				};
 			}
-			const currentRecord = host.assignedTasks.get(cleanId) ?? record;
+			const currentRecord = applyPendingMerge(host.assignedTasks.get(cleanId)) ?? record;
 			if (currentRecord?.mergedAt !== undefined && currentRecord.mergeCleanupIncomplete === true) {
 				// A previous merge already landed and only its cleanup failed (leaving a mergedAt + mergeCleanupIncomplete
 				// row); retrying with merge:true must close as merged instead of attempting a second merge, whose leftover
@@ -959,6 +1087,7 @@ async function finishTaskLocked(
 	let rejectedReason: string | undefined;
 	let finalReply = "";
 	let closeReportWarning: string | undefined;
+	let historyPersistWarning = "";
 	const rollbackPhase1Abort = (): void => {
 		if (!pendingJob) return;
 		pendingJob.settledByFinish = false;
@@ -1011,7 +1140,8 @@ async function finishTaskLocked(
 				rejectedReason = liveDescendantBlock;
 				return undefined;
 			}
-			const liveWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(live.target, live);
+			const effectiveLive = applyPendingMerge(live) ?? live;
+			const liveWorktreeBlock = mergeCleanupIncomplete ? undefined : checkUnsettledWorktree(live.target, effectiveLive);
 			if (liveWorktreeBlock) {
 				rejectedReason = liveWorktreeBlock;
 				return undefined;
@@ -1029,7 +1159,7 @@ async function finishTaskLocked(
 				}
 			}
 			const snap: AssignedTaskRecord = {
-				...live,
+				...effectiveLive,
 				...(closedPlan ? { plan: closedPlan } : {}),
 			};
 			tasks.delete(cleanId);
@@ -1263,7 +1393,7 @@ async function finishTaskLocked(
 					beforeClose.duplicateVerifyDurationMs - afterClose.duplicateVerifyDurationMs,
 				),
 			};
-			appendTaskHistory(host.paths, {
+			const historyRecord: TaskHistoryRecord = {
 				version: 1,
 				taskId: cleanId,
 				assigner,
@@ -1313,9 +1443,40 @@ async function finishTaskLocked(
 				...(completedTouchedFiles ? { touchedFiles: completedTouchedFiles } : {}),
 				...(finalRec.plan ? { plan: finalRec.plan } : {}),
 				...(summaryText ? { summary: summaryText } : {}),
-			}, {
-				onUnpersisted: (message) => host.onWarning(message),
-			});
+			};
+			const historyMergedAt = historyRecord.mergedAt;
+			if (historyMergedAt !== undefined) {
+				try {
+					writePendingWorktreeMergeMarker(host.paths, cleanId, {
+						mergedAt: historyMergedAt,
+						...(landedMergeMarker?.cleanupIncomplete === true || finalRec.mergeCleanupIncomplete === true
+							? { cleanupIncomplete: true }
+							: {}),
+						historyRecord,
+					});
+				} catch {
+					// If the marker snapshot cannot be written, the append below still reports its own failure.
+				}
+			}
+			let historyPersisted = false;
+			try {
+				historyPersisted = appendTaskHistory(host.paths, historyRecord, {
+					onUnpersisted: (message) => host.onWarning(message),
+				});
+			} catch (error) {
+				host.onWarning(`closeout history of task ${cleanId} failed: ${(error as Error).message}`);
+				historyPersisted = false;
+			}
+			if (historyPersisted) {
+				try {
+					clearPendingWorktreeMergeMarker(host.paths, cleanId);
+				} catch {
+					// Marker cleanup is best-effort after the archived history row is safely persisted.
+				}
+			} else if (historyMergedAt !== undefined) {
+				historyPersistWarning = `\n[history not persisted] Task ${cleanId} was removed from the task ledger but its task-history row could not be written (history lock busy or unwritable); the landed-merge pending marker was kept. Retry finish_task({ taskId: "${cleanId}", outcome: "done" }) once task-history storage is writable to archive mergedAt and release downstream merged dependencies.`;
+				host.onWarning(historyPersistWarning.trim());
+			}
 			if (outcome === "done" && target !== "boss") {
 				try {
 					const targetRole = host.team.members[target]?.role;
@@ -1408,6 +1569,13 @@ async function finishTaskLocked(
 	// worktree dropped unmerged keeps its fact removed instead of resurrecting it at closeout.
 	const factWorktreeMerged = finalRec.mergedAt !== undefined || mergeApplied;
 	const factWorktreeDropped = !factWorktreeMerged && finalRec.droppedUnmergedAt !== undefined;
+	if (!host.closing && factWorktreeMerged) {
+		try {
+			markFactMerged(host.paths, cleanId);
+		} catch {
+			// A failed shared-fact cleanup does not block closeout.
+		}
+	}
 	if (!host.closing && outcome === "done" && finalReply.trim()) {
 		try {
 			if (factWorktreeDropped) {
@@ -1700,6 +1868,6 @@ async function finishTaskLocked(
 		...(cascadedTaskIdsAll.length > 0 ? { cascadedTaskIds: cascadedTaskIdsAll } : {}),
 		message: `Task ${cleanId} of ${codename} ${actionLabel}${
 			closeReportWarning ? "" : ` (removed from their [TASKS] status block; report: ${reportPath})`
-		}.${mergeNote}${cascadeNote}${depNote}${worktreeHint}${tempNote}`,
+		}.${mergeNote}${cascadeNote}${depNote}${worktreeHint}${tempNote}${historyPersistWarning}`,
 	};
 }

@@ -3,11 +3,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { acquireProjectLock } from "../../src/project/lock.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { formatFacts, readFacts, recordFact } from "../../src/workflow/facts.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { appendTaskHistory, readPendingWorktreeMergeMarker, readTaskHistory, writePendingWorktreeMergeMarker } from "../../src/workflow/task-history.ts";
+import { readTaskLedger, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { DELIVER_INLINE_DIFF_MAX_BYTES, formatDeliverWorktreeDiff } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -841,4 +843,383 @@ it("finish_task({ merge: true }): post-merge settlement failure reports the merg
 		.split("\n")
 		.filter((subject) => subject.includes(t.taskId));
 	expect(mergeCommits.length, `expected exactly one merge commit, got ${JSON.stringify(mergeCommits)}`).toBe(1);
+});
+
+it("finish_task({ merge: true }): a post-merge shutdown persists a pending marker so a restarted retry archives mergedAt, clears FACTS pending-merge, and releases downstream `merged` dependents", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-shutdown-marker", bossPayloads);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") {
+			writeFileSync(join(boundDirs.get(member) ?? dir, "shutdown-merge.ts"), "export const shutdownMerge = true;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const upstream = await rt.createTask("w1", "Shutdown merge upstream", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-shutdown-marker",
+		generation: 1,
+		taskId: upstream.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(del.ok, del.text).toBe(true);
+	const downstream = await rt.createTask("w2", "Dependent on merged upstream", "boss", undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "merged" }],
+	});
+	expect(downstream.waitingDependency).toBe(true);
+
+	const originalSettle = rt.settleWorktree.bind(rt);
+	let shutdownInjected = false;
+	(rt as unknown as { settleWorktree: typeof rt.settleWorktree }).settleWorktree = async (taskId, action, options) => {
+		const res = await originalSettle(taskId, action, options);
+		if (!shutdownInjected && res.ok && action === "merge" && taskId === upstream.taskId) {
+			shutdownInjected = true;
+			(rt as unknown as { closing: boolean }).closing = true;
+		}
+		return res;
+	};
+
+	const failed = await rt.finishTask("boss", upstream.taskId, { outcome: "done", merge: true });
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("Settlement skipped: steward is shutting down");
+	expect(failed.message).toContain("[merge already applied]");
+	expect(failed.message).not.toContain("[merge state not recorded]");
+	expect(readFileSync(join(dir, "shutdown-merge.ts"), "utf8")).toBe("export const shutdownMerge = true;\n");
+	expect(rt.worktreeOf(upstream.taskId)).toBeUndefined();
+	// The in-process closing branch skipped the ledger, so the open row on disk has no mergedAt yet.
+	expect(readTaskLedger(rt.paths).get(upstream.taskId)?.mergedAt).toBeUndefined();
+	(rt as unknown as { closing: boolean }).closing = false;
+	await rt.stopAndWait();
+
+	const restarted = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-shutdown-restarted",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(restarted);
+	restarted.pool.say = async () => {};
+	restarted.pool.insert = async () => "";
+	restarted.pool.setMemberDir = async () => {};
+	restarted.pool.releaseMemberDir = async () => {};
+	const restartedStarted: string[] = [];
+	restarted.pool.runTask = async (member) => {
+		restartedStarted.push(member);
+		return { status: "done", text: "done" };
+	};
+	restarted.start();
+	const retried = await restarted.finishTask("boss", upstream.taskId, { outcome: "done" });
+	expect(retried.ok, retried.message).toBe(true);
+	const history = readTaskHistory(restarted.paths).find((h) => h.taskId === upstream.taskId);
+	expect(history?.mergedAt, "restart retry must archive the mergedAt recovered from the pending marker").toBeTypeOf("number");
+	const fact = readFacts(restarted.paths).find((item) => item.taskId === upstream.taskId);
+	expect(fact, "closeout must write the merged task fact").toBeTruthy();
+	expect(fact?.worktreeBranch, "the recovered merged fact must not keep a pending-merge branch marker").toBeUndefined();
+	expect(formatFacts(readFacts(restarted.paths))).not.toContain("(pending merge)");
+	expect(readPendingWorktreeMergeMarker(restarted.paths, upstream.taskId), "the marker must be cleared after close").toBeUndefined();
+	const waitW2 = Date.now() + 5_000;
+	while (Date.now() < waitW2 && !restartedStarted.includes("w2")) await new Promise((r) => setTimeout(r, 15));
+	expect(restartedStarted, "downstream waiting on merged must auto-activate after the recovered close").toContain("w2");
+	const downstreamRow = readTaskLedger(restarted.paths).get(downstream.taskId)!;
+	expect(downstreamRow.waitingDependency).toBeUndefined();
+	expect(downstreamRow.dependencyBlock).toBeUndefined();
+});
+
+it("finish_task({ merge: true }): a post-merge ledger outage persists a pending marker; when marker storage also fails the receipt says the merge state was not recorded", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-ledger-outage-marker", bossPayloads);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	let fileSeq = 0;
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") {
+			fileSeq += 1;
+			writeFileSync(join(boundDirs.get(member) ?? dir, `outage-${fileSeq}.ts`), `export const outage${fileSeq} = true;\n`, "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const deliverTask = async (taskId: string, requestId: string) => {
+		const del = await rt.handleMemberRpc("w1", {
+			kind: "deliver",
+			requestId,
+			generation: 1,
+			taskId,
+			fields: { summary: "Done" },
+			body: "## Summary\n\nDone",
+			expectedVersion: 1,
+		});
+		expect(del.ok, del.text).toBe(true);
+	};
+
+	const taskController = (rt as unknown as { tasks: { mutateAssignedTasks: (...args: unknown[]) => unknown } }).tasks;
+	const originalMutate = taskController.mutateAssignedTasks;
+	const originalSettle = rt.settleWorktree.bind(rt);
+	let ledgerDownAfterMerge = false;
+	taskController.mutateAssignedTasks = (...args: unknown[]) => {
+		if (ledgerDownAfterMerge) throw new Error("simulated ledger outage after merge");
+		return originalMutate.apply(taskController, args);
+	};
+	(rt as unknown as { settleWorktree: typeof rt.settleWorktree }).settleWorktree = async (taskId, action, options) => {
+		const res = await originalSettle(taskId, action, options);
+		if (res.ok && action === "merge") ledgerDownAfterMerge = true;
+		return res;
+	};
+
+	const tMarked = await rt.createTask("w1", "Ledger outage merge", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	await deliverTask(tMarked.taskId, "del-outage-marker");
+	const failed = await rt.finishTask("boss", tMarked.taskId, { outcome: "done", merge: true });
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("simulated ledger outage after merge");
+	expect(failed.message).toContain("[merge already applied]");
+	expect(failed.message).not.toContain("[merge state not recorded]");
+	expect(readTaskLedger(rt.paths).get(tMarked.taskId)?.mergedAt).toBeUndefined();
+	ledgerDownAfterMerge = false;
+	await rt.stopAndWait();
+
+	const restarted = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-outage-restarted",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(restarted);
+	restarted.pool.say = async () => {};
+	restarted.pool.insert = async () => "";
+	restarted.pool.setMemberDir = async () => {};
+	restarted.pool.releaseMemberDir = async () => {};
+	restarted.pool.runTask = async () => ({ status: "done", text: "done" });
+	restarted.start();
+	const retried = await restarted.finishTask("boss", tMarked.taskId, { outcome: "done" });
+	expect(retried.ok, retried.message).toBe(true);
+	expect(readTaskHistory(restarted.paths).find((h) => h.taskId === tMarked.taskId)?.mergedAt).toBeTypeOf("number");
+});
+
+it("finish_task({ merge: true }): when the ledger and pending-marker storage both fail after a landed merge, the receipt explicitly says the merge state was not recorded", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-unrecorded", bossPayloads);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") {
+			writeFileSync(join(boundDirs.get(member) ?? dir, "unrecorded.ts"), "export const unrecorded = true;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+	const t = await rt.createTask("w1", "Unrecordable merge", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-unrecorded",
+		generation: 1,
+		taskId: t.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(del.ok, del.text).toBe(true);
+	// Occupy the marker path with a directory so the fallback marker write fails too.
+	mkdirSync(join(rt.paths.logs, "pending-worktree-merges.json"), { recursive: true });
+
+	const taskController = (rt as unknown as { tasks: { mutateAssignedTasks: (...args: unknown[]) => unknown } }).tasks;
+	const originalMutate = taskController.mutateAssignedTasks;
+	const originalSettle = rt.settleWorktree.bind(rt);
+	let ledgerDownAfterMerge = false;
+	taskController.mutateAssignedTasks = (...args: unknown[]) => {
+		if (ledgerDownAfterMerge) throw new Error("simulated ledger outage for unrecorded merge");
+		return originalMutate.apply(taskController, args);
+	};
+	(rt as unknown as { settleWorktree: typeof rt.settleWorktree }).settleWorktree = async (taskId, action, options) => {
+		const res = await originalSettle(taskId, action, options);
+		if (res.ok && action === "merge") ledgerDownAfterMerge = true;
+		return res;
+	};
+	const failed = await rt.finishTask("boss", t.taskId, { outcome: "done", merge: true });
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("simulated ledger outage for unrecorded merge");
+	expect(failed.message).toContain("[merge already applied]");
+	expect(failed.message, "when no state path can be written the receipt must say so explicitly").toContain(
+		"[merge state not recorded]",
+	);
+});
+
+it("finish_task({ merge: true }): retry close under task-history lock contention keeps the pending marker and recovers the archived mergedAt on a later retry", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-history-lock-marker", bossPayloads);
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") {
+			writeFileSync(join(boundDirs.get(member) ?? dir, "history-lock.ts"), "export const historyLock = true;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+	const t = await rt.createTask("w1", "History lock merge TOKEN=supersecretvalue123", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-history-lock",
+		generation: 1,
+		taskId: t.taskId,
+		fields: { summary: "Done TOKEN=deliverSecretValue456" },
+		body: "## Summary\n\nDone TOKEN=deliverSecretValue456",
+		expectedVersion: 1,
+	});
+	expect(del.ok, del.text).toBe(true);
+
+	// First create a durable pending marker via the post-merge ledger-outage failure path.
+	const taskController = (rt as unknown as { tasks: { mutateAssignedTasks: (...args: unknown[]) => unknown } }).tasks;
+	const originalMutate = taskController.mutateAssignedTasks;
+	const originalSettle = rt.settleWorktree.bind(rt);
+	let ledgerDownAfterMerge = false;
+	taskController.mutateAssignedTasks = (...args: unknown[]) => {
+		if (ledgerDownAfterMerge) throw new Error("simulated ledger outage before history-lock retry");
+		return originalMutate.apply(taskController, args);
+	};
+	(rt as unknown as { settleWorktree: typeof rt.settleWorktree }).settleWorktree = async (taskId, action, options) => {
+		const res = await originalSettle(taskId, action, options);
+		if (res.ok && action === "merge") ledgerDownAfterMerge = true;
+		return res;
+	};
+	const failed = await rt.finishTask("boss", t.taskId, { outcome: "done", merge: true });
+	expect(failed.ok).toBe(false);
+	expect(failed.message).toContain("[merge already applied]");
+	taskController.mutateAssignedTasks = originalMutate;
+	(rt as unknown as { settleWorktree: typeof rt.settleWorktree }).settleWorktree = originalSettle;
+	expect(readPendingWorktreeMergeMarker(rt.paths, t.taskId), "the failed first close must have written the fallback marker").toBeDefined();
+
+	const releaseHistoryLock = acquireProjectLock(join(rt.paths.locks, "task-history.sqlite"), "exclusive");
+	let busyRetry: Awaited<ReturnType<typeof rt.finishTask>>;
+	try {
+		busyRetry = await rt.finishTask("boss", t.taskId, { outcome: "done", summary: "close API_KEY=closeSecretValue789" });
+	} finally {
+		releaseHistoryLock();
+	}
+	expect(busyRetry.ok, busyRetry.message).toBe(true);
+	expect(busyRetry.message, "the receipt must expose the unpersisted history write").toContain("[history not persisted]");
+	expect(readTaskLedger(rt.paths).get(t.taskId), "the ledger row is closed even though history was busy").toBeUndefined();
+	expect(readTaskHistory(rt.paths).find((h) => h.taskId === t.taskId), "history is still missing while the lock was held").toBeUndefined();
+	expect(readPendingWorktreeMergeMarker(rt.paths, t.taskId), "the pending marker must be kept when history did not land").toBeDefined();
+	const markerRaw = readFileSync(join(rt.paths.logs, "pending-worktree-merges.json"), "utf8");
+	expect(markerRaw, "the pending marker snapshot must be M13-redacted").not.toContain("supersecretvalue123");
+	expect(markerRaw).not.toContain("deliverSecretValue456");
+	expect(markerRaw).not.toContain("closeSecretValue789");
+	expect(markerRaw).toContain("[REDACTED]");
+
+	// With the history lock free, a later retry consumes the marker and appends the archived history row with mergedAt.
+	const recovered = await rt.finishTask("boss", t.taskId, { outcome: "done" });
+	expect(recovered.ok, recovered.message).toBe(true);
+	expect(recovered.message).toContain("Recovered landed merge");
+	const history = readTaskHistory(rt.paths).find((h) => h.taskId === t.taskId);
+	expect(history?.mergedAt, "the marker-held history snapshot must restore mergedAt").toBeTypeOf("number");
+	expect(history?.text ?? "").not.toContain("supersecretvalue123");
+	expect(history?.text ?? "").toContain("TOKEN=[REDACTED]");
+	expect(readPendingWorktreeMergeMarker(rt.paths, t.taskId), "the marker is cleared once history lands").toBeUndefined();
+});
+
+it("finish_task({ merge: true }): a pending marker whose task row was already closed by another front-end patches archived history, clears the marker, and releases downstream merged dependents", async () => {
+	const bossPayloads: string[] = [];
+	const { dir, rt } = setupRuntime("finish-merge-closed-marker-recovery", bossPayloads);
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	const started: string[] = [];
+	rt.pool.runTask = async (member) => {
+		started.push(member);
+		if (member === "w1") {
+			writeFileSync(join(boundDirs.get(member) ?? dir, "closed-marker.ts"), "export const closedMarker = true;\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+	const upstream = await rt.createTask("w1", "Closed marker upstream", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-closed-marker",
+		generation: 1,
+		taskId: upstream.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(del.ok, del.text).toBe(true);
+	const downstream = await rt.createTask("w2", "Dependent on closed upstream", "boss", undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "merged" }],
+	});
+	expect(downstream.waitingDependency).toBe(true);
+
+	// Simulate another front-end closing the row first without mergedAt, while the landed-merge marker still exists.
+	const ledger = readTaskLedger(rt.paths);
+	const rec = ledger.get(upstream.taskId)!;
+	ledger.delete(upstream.taskId);
+	writeTaskLedger(rt.paths, ledger);
+	const mergedAt = Date.now() - 1_000;
+	appendTaskHistory(rt.paths, {
+		version: 1,
+		taskId: upstream.taskId,
+		assigner: rec.assigner,
+		assignerLabel: rec.assignerLabel,
+		target: rec.target,
+		targetLabel: "Aria",
+		targetRole: "worker",
+		department: "",
+		text: rec.text,
+		outcome: "done",
+		createdAt: rec.createdAt,
+		finishedAt: mergedAt,
+		durationMs: 1,
+		closedBy: "boss",
+		closedByLabel: "boss",
+		...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
+		reportPath: rec.reportPath,
+	});
+	expect(writePendingWorktreeMergeMarker(rt.paths, upstream.taskId, { mergedAt })).toBe(true);
+
+	const recovered = await rt.finishTask("boss", upstream.taskId, { outcome: "done" });
+	expect(recovered.ok, recovered.message).toBe(true);
+	expect(recovered.message).toContain("Recovered landed merge for already-closed task");
+	const history = readTaskHistory(rt.paths).find((h) => h.taskId === upstream.taskId);
+	expect(history?.mergedAt, "the closed history row must receive mergedAt from the marker").toBe(mergedAt);
+	expect(readPendingWorktreeMergeMarker(rt.paths, upstream.taskId), "the orphan marker must be cleared after recovery").toBeUndefined();
+	const waitW2 = Date.now() + 5_000;
+	while (Date.now() < waitW2 && !started.includes("w2")) await new Promise((r) => setTimeout(r, 15));
+	expect(started, "downstream waiting on merged must auto-activate after history recovery").toContain("w2");
+	const downstreamRow = readTaskLedger(rt.paths).get(downstream.taskId)!;
+	expect(downstreamRow.waitingDependency).toBeUndefined();
+	expect(downstreamRow.dependencyBlock).toBeUndefined();
 });

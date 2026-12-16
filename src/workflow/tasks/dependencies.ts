@@ -11,7 +11,7 @@ import {
 	type DependencyEvaluationContext,
 	type DependencyUpstreamHistoryView,
 } from "../task-deps.js";
-import { patchTaskHistoryWorktreeStatus, readTaskHistoryAll } from "../task-history.js";
+import { patchTaskHistoryWorktreeStatus, readTaskHistoryAll, writePendingWorktreeMergeMarker } from "../task-history.js";
 import {
 	bumpTaskStateRevision,
 	toRunSnapshot,
@@ -62,41 +62,61 @@ export function buildDependencyHistoryMap(
 	return map;
 }
 
-/** Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents. */
+/**
+ * Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents.
+ * Returns whether the landed-merge status was durably persisted (open ledger row, archived history row, or the
+ * independent pending-merge marker). During shutdown or a ledger write failure the marker is the fallback that keeps
+ * `mergedAt` recoverable across a restart and a later retry close.
+ */
 export function recordTaskWorktreeMergedForHost(
 	host: RuntimeHost,
 	hooks: DependencyReconcileHooks,
 	taskId: string,
 	at = Date.now(),
 	options: { cleanupIncomplete?: boolean } = {},
-): void {
+): boolean {
 	const cleanId = taskId.trim();
-	if (!cleanId) return;
+	if (!cleanId) return false;
+	const mergedAt = Math.floor(at);
 	let stampedOpen = false;
-	try {
-		hooks.mutateAssignedTasks((tasks, markDirty) => {
-			const rec = tasks.get(cleanId);
-			if (!rec) return;
-			rec.mergedAt = Math.floor(at);
-			delete rec.droppedUnmergedAt;
-			// Only a landed merge whose cleanup failed is marked; a merge that keeps unmerged history/deliverables leaves the guard intact.
-			if (options.cleanupIncomplete === true) rec.mergeCleanupIncomplete = true;
-			else delete rec.mergeCleanupIncomplete;
-			bumpTaskStateRevision(rec);
-			stampedOpen = true;
-			markDirty();
-		});
-	} catch {
-		// Best-effort stamp.
-	}
-	if (!stampedOpen) {
+	// TaskStore's closing mode mutates only in-memory records and returns applied:true without writing disk; skip it so
+	// durability is judged by a real open-row write or the independent marker below.
+	if (!host.closing) {
 		try {
-			patchTaskHistoryWorktreeStatus(host.paths, cleanId, { mergedAt: at });
+			const mutation = hooks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(cleanId);
+				if (!rec) return false;
+				rec.mergedAt = mergedAt;
+				delete rec.droppedUnmergedAt;
+				// Only a landed merge whose cleanup failed is marked; a merge that keeps unmerged history/deliverables leaves the guard intact.
+				if (options.cleanupIncomplete === true) rec.mergeCleanupIncomplete = true;
+				else delete rec.mergeCleanupIncomplete;
+				bumpTaskStateRevision(rec);
+				markDirty();
+				return true;
+			});
+			stampedOpen = mutation.applied && mutation.value === true;
 		} catch {
-			// Best-effort history patch.
+			stampedOpen = false;
 		}
 	}
+	let patchedHistory = false;
+	if (!stampedOpen) {
+		try {
+			patchedHistory = patchTaskHistoryWorktreeStatus(host.paths, cleanId, { mergedAt });
+		} catch {
+			patchedHistory = false;
+		}
+	}
+	let persistedMarker = false;
+	if (!stampedOpen && !patchedHistory) {
+		persistedMarker = writePendingWorktreeMergeMarker(host.paths, cleanId, {
+			mergedAt,
+			...(options.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}),
+		});
+	}
 	reconcileDependentTasksForHost(host, hooks, cleanId);
+	return stampedOpen || patchedHistory || persistedMarker;
 }
 
 /** Stamp `droppedUnmergedAt` on an unmerged task and immediately block any downstream waiting on `merged`. */

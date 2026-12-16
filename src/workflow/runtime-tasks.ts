@@ -1021,9 +1021,9 @@ export class TaskController {
 		return buildDependencyHistoryMap(this.host);
 	}
 
-	/** Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents. */
-	recordTaskWorktreeMerged(taskId: string, at = Date.now(), options: { cleanupIncomplete?: boolean } = {}): void {
-		recordTaskWorktreeMergedForHost(this.host, this.dependencyHooks(), taskId, at, options);
+	/** Stamp `mergedAt` on an open or archived task and immediately re-evaluate downstream `merged` dependents; returns whether durable persistence succeeded. */
+	recordTaskWorktreeMerged(taskId: string, at = Date.now(), options: { cleanupIncomplete?: boolean } = {}): boolean {
+		return recordTaskWorktreeMergedForHost(this.host, this.dependencyHooks(), taskId, at, options);
 	}
 
 	/** Stamp `droppedUnmergedAt` on an unmerged task and immediately block any downstream waiting on `merged`. */
