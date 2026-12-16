@@ -385,8 +385,9 @@ it("trial merge overlay includes non-ASCII untracked files and untracked symlink
 	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
 	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-overlay");
 	gitIn(dir, "worktree", "add", "-b", "steward/wt-overlay", wtDir, baseC0);
-	writeFileSync(join(wtDir, "文档.txt"), "worker-notes\n", "utf8");
-	symlinkSync("文档.txt", join(wtDir, "notes-link.txt"));
+	const unicodeName = "\u6587\u6863.txt";
+	writeFileSync(join(wtDir, unicodeName), "worker-notes\n", "utf8");
+	symlinkSync(unicodeName, join(wtDir, "notes-link.txt"));
 
 	writeFileSync(join(dir, "README.md"), "# Demo\nOverlay base.\n", "utf8");
 	gitIn(dir, "add", "README.md");
@@ -401,8 +402,8 @@ it("trial merge overlay includes non-ASCII untracked files and untracked symlink
 		targetDir: dir,
 		baseBranch: "master",
 		checks: [
-			"test -f '文档.txt' && grep -q worker-notes '文档.txt'",
-			"test -L notes-link.txt && test \"$(readlink notes-link.txt)\" = \"文档.txt\"",
+			`test -f '${unicodeName}' && grep -q worker-notes '${unicodeName}'`,
+			`test -L notes-link.txt && test "$(readlink notes-link.txt)" = "${unicodeName}"`,
 		],
 		runner,
 	});
