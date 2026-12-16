@@ -130,6 +130,11 @@ export interface TaskAcceptanceState {
 	integrationConflictFiles?: string[];
 	/** Automated rework rounds completed so far for this task. */
 	autoReworkCount?: number;
+	/** Explicit per-version reservation marker persisted before the asynchronous `rework_task` lands (crash recovery). Cleared by `rework_task` or the next deliverable version. */
+	pendingAutoRework?: {
+		trigger: AcceptanceAutoReworkTrigger;
+		round: number;
+	};
 	/** Why automatic rework stopped or was skipped and escalated to the superior. */
 	autoReworkEscalationReason?: string;
 	startedAt: number;
@@ -391,6 +396,20 @@ export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceSta
 				.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
 				.map((f) => f.trim())
 		: undefined;
+	const pendingAutoReworkRaw =
+		typeof obj.pendingAutoRework === "object" && obj.pendingAutoRework !== null && !Array.isArray(obj.pendingAutoRework)
+			? (obj.pendingAutoRework as Record<string, unknown>)
+			: undefined;
+	const pendingAutoReworkRound =
+		typeof pendingAutoReworkRaw?.round === "number" &&
+		Number.isFinite(pendingAutoReworkRaw.round) &&
+		pendingAutoReworkRaw.round > 0
+			? Math.floor(pendingAutoReworkRaw.round)
+			: undefined;
+	const pendingAutoRework =
+		pendingAutoReworkRaw && isAcceptanceAutoReworkTrigger(pendingAutoReworkRaw.trigger) && pendingAutoReworkRound !== undefined
+			? { trigger: pendingAutoReworkRaw.trigger, round: pendingAutoReworkRound }
+			: undefined;
 	return {
 		forVersion: Math.floor(obj.forVersion),
 		stage: obj.stage as AcceptanceRunStage,
@@ -414,6 +433,7 @@ export function normalizeAcceptanceStateLenient(raw: unknown): TaskAcceptanceSta
 		...(typeof obj.autoReworkCount === "number" && Number.isFinite(obj.autoReworkCount) && obj.autoReworkCount > 0
 			? { autoReworkCount: Math.floor(obj.autoReworkCount) }
 			: {}),
+		...(pendingAutoRework ? { pendingAutoRework } : {}),
 		...(typeof obj.autoReworkEscalationReason === "string" && obj.autoReworkEscalationReason.trim()
 			? { autoReworkEscalationReason: obj.autoReworkEscalationReason.trim() }
 			: {}),

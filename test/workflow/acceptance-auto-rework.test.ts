@@ -550,6 +550,164 @@ it("E2E acceptance restart: a review rejection reserved for auto-rework redispat
 	);
 });
 
+it("E2E acceptance restart: a check_failed rework after a manual rework writes an explicit reservation marker and recovers without double-counting", async () => {
+	const dir = freshGitRepo("steward-ar-check-restart");
+	const sessionId = "boss-ar-check-restart";
+	const checkCmd =
+		"node -e 'const fs=require(\"fs\"); if (!fs.readFileSync(\"src/store.ts\",\"utf8\").includes(\"version = 2\")) { console.error(\"ERR_VERSION_MISMATCH\"); process.exit(1); }'";
+	const { rt, boundDirs, takeTurn, hasTurn } = createHarness(dir, sessionId, [{ name: "hai", codename: "Hai", role: "worker" }]);
+
+	const task = await rt.createTask("hai", "Set version to 2", undefined, undefined, {
+		isolate: true,
+		acceptance: { checks: [checkCmd], review: "none", autoRework: { maxRounds: 2, on: ["check_failed"] } },
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai v1 turn");
+	const haiTurn1 = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 2;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-rst-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Updated version to 2" },
+		body: renderDeliverableBody({ summary: "Updated version to 2" }),
+	});
+	haiTurn1.gate.resolve({ status: "done", text: "done v1" });
+	await waitUntil(
+		() => readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage === "ready",
+		8_000,
+		"v1 acceptance ready",
+	);
+
+	// First rework is manual: reworkCount becomes 1 while autoRework is cleared, so the first auto reservation has equal counters.
+	const manual = await rt.reworkTask("boss", task.taskId, "Manual polish before acceptance");
+	expect(manual.ok, manual.message).toBe(true);
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai manual rework turn");
+	const haiTurn2 = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 99;\n", "utf8");
+	// Freeze at the exact crash window: the check runner persists the failed check + reservation, then its awaited dispatch never lands.
+	const internals = rt as unknown as { tasks: { reworkTask: () => Promise<unknown> } };
+	internals.tasks.reworkTask = () => new Promise(() => {});
+	const v2Fields = { summary: "Manual rework v2", reworkResponse: "Applied manual polish." };
+	const delV2 = await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-rst-v2",
+		generation: 1,
+		taskId: task.taskId,
+		expectedVersion: 2,
+		fields: v2Fields,
+		body: renderDeliverableBody(v2Fields),
+	});
+	expect(delV2.ok, delV2.text).toBe(true);
+	haiTurn2.gate.resolve({ status: "done", text: "done v2" });
+	await waitUntil(() => {
+		const st = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+		return (
+			st?.stage === "verifying" &&
+			st.pendingAutoRework?.trigger === "check_failed" &&
+			st.pendingAutoRework.round === 1 &&
+			st.checks.some((c) => !c.ok)
+		);
+	}, 8_000, "reserved check auto-rework marker");
+	const reserved = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(reserved.reworkCount, "only the manual rework has been delivered").toBe(1);
+	expect(reserved.autoRework?.count, "the first auto round equals the total rework count after a manual rework").toBe(1);
+	expect(reserved.acceptanceState?.autoReworkCount).toBe(1);
+	expect(reserved.acceptanceState?.pendingAutoRework, "the reservation is persisted as an explicit per-version marker").toEqual({
+		trigger: "check_failed",
+		round: 1,
+	});
+	await rt.stopAndWait();
+
+	const restarted = createHarness(dir, sessionId, [], { existingTeam: true });
+	await waitUntil(() => restarted.hasTurn("hai"), 8_000, "restarted hai check auto-rework turn");
+	const recovered = readTaskLedger(restarted.rt.paths).get(task.taskId)!;
+	expect(restarted.bossMessages).toEqual([]);
+	expect(recovered.state).toBe("active");
+	expect(recovered.autoRework?.count, "recovery must reuse the reserved round instead of counting it again").toBe(1);
+	expect(recovered.reworkCount, "rework_task must advance reworkCount exactly once more").toBe(2);
+	expect(recovered.acceptanceState).toBeUndefined();
+	expect(recovered.lastReworkText ?? "").toContain("[Auto-rework 1/2");
+	expect(recovered.lastReworkText ?? "").toContain("ERR_VERSION_MISMATCH");
+});
+
+it("E2E acceptance restart: a previous auto-reworked version with an unreserved current failure stays blocked", async () => {
+	const dir = freshGitRepo("steward-ar-check-unreserved");
+	const sessionId = "boss-ar-check-unreserved";
+	const checkCmd =
+		"node -e 'const fs=require(\"fs\"); if (!fs.readFileSync(\"src/store.ts\",\"utf8\").includes(\"version = 2\")) { console.error(\"ERR_RESERVATION_MISSING\"); process.exit(1); }'";
+	const { rt, boundDirs, takeTurn, hasTurn } = createHarness(dir, sessionId, [{ name: "hai", codename: "Hai", role: "worker" }]);
+
+	const task = await rt.createTask("hai", "Set version to 2", undefined, undefined, {
+		isolate: true,
+		acceptance: { checks: [checkCmd], review: "none", autoRework: { maxRounds: 2, on: ["check_failed"] } },
+	});
+	await waitUntil(() => hasTurn("hai"), 5_000, "hai v1 turn");
+	const haiTurn1 = takeTurn("hai")!;
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 99;\n", "utf8");
+	await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-unres-v1",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Attempt 1" },
+		body: renderDeliverableBody({ summary: "Attempt 1" }),
+	});
+	haiTurn1.gate.resolve({ status: "done", text: "done v1" });
+	await waitUntil(() => hasTurn("hai"), 8_000, "hai auto-rework round 1");
+	const haiTurn2 = takeTurn("hai")!;
+	const beforeV2 = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(beforeV2.autoRework?.count).toBe(1);
+	expect(beforeV2.reworkCount).toBe(1);
+
+	// Freeze after the next failed check is persisted but before the (non-reserved) escalation decision runs.
+	const internals = rt as unknown as {
+		acceptanceRunner: { runChecks: (options: unknown) => Promise<unknown> };
+	};
+	const originalRunChecks = internals.acceptanceRunner.runChecks.bind(internals.acceptanceRunner);
+	internals.acceptanceRunner.runChecks = async (options) => {
+		await originalRunChecks(options);
+		return new Promise(() => {});
+	};
+	writeFileSync(join(boundDirs.get("hai")!, "src", "store.ts"), "export const version = 99;\n", "utf8");
+	const v2Fields = { summary: "Attempt 2", reworkResponse: "Retried without fixing the version." };
+	const delV2 = await rt.handleMemberRpc("hai", {
+		kind: "deliver",
+		requestId: "chk-unres-v2",
+		generation: 1,
+		taskId: task.taskId,
+		expectedVersion: 2,
+		fields: v2Fields,
+		body: renderDeliverableBody(v2Fields),
+	});
+	expect(delV2.ok, delV2.text).toBe(true);
+	haiTurn2.gate.resolve({ status: "done", text: "done v2" });
+	await waitUntil(() => {
+		const st = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+		return st?.stage === "verifying" && st.checks.some((c) => !c.ok);
+	}, 8_000, "persisted unreserved failed check");
+	const unreserved = readTaskLedger(rt.paths).get(task.taskId)!;
+	expect(unreserved.acceptanceState?.pendingAutoRework, "no round was reserved for this failed check").toBeUndefined();
+	expect(unreserved.acceptanceState?.autoReworkCount, "the previous version's auto round is still recorded").toBe(1);
+	expect(unreserved.reworkCount).toBe(1);
+	await rt.stopAndWait();
+
+	const restarted = createHarness(dir, sessionId, [], { existingTeam: true });
+	await waitUntil(
+		() => restarted.bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]") && m.includes(task.taskId)),
+		8_000,
+		"unreserved failed check blocked card",
+	);
+	const recovered = readTaskLedger(restarted.rt.paths).get(task.taskId)!;
+	expect(recovered.state).toBe("pending_review");
+	expect(recovered.acceptanceState?.stage).toBe("blocked");
+	expect(recovered.acceptanceState?.blockReason ?? "").toContain("check failed:");
+	expect(recovered.acceptanceState?.pendingAutoRework).toBeUndefined();
+	expect(recovered.autoRework?.count, "blocking must not consume another auto round").toBe(1);
+	expect(recovered.reworkCount).toBe(1);
+	expect(restarted.hasTurn("hai"), "an unreserved failed check must not dispatch auto-rework").toBe(false);
+});
+
 it("E2E check_failed auto-rework resolves on fix and early-stops on repeated identical failure", async () => {
 	const dir = freshGitRepo("steward-ar-check");
 	const { rt, bossMessages, boundDirs, takeTurn, hasTurn } = createHarness(dir, "boss-ar-check", [

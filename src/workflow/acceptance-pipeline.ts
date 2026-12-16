@@ -405,6 +405,7 @@ async function runAcceptanceChecksAndAdvance(
 					...rec.acceptanceState,
 					checks: combinedResults,
 					autoReworkCount: nextRound,
+					pendingAutoRework: { trigger: "check_failed", round: nextRound },
 					updatedAt: Date.now(),
 				};
 				if (rec.firstCheckPassed === undefined && options.version === 1 && combinedResults.length > 0) {
@@ -1019,13 +1020,15 @@ async function dispatchAutomatedAcceptanceRework(
 		) {
 			return undefined;
 		}
-		live.acceptanceState = {
+		const blockedState = {
 			...live.acceptanceState,
-			stage: "blocked",
+			stage: "blocked" as const,
 			blockReason: options.fallbackBlockReason,
 			autoReworkEscalationReason: dispatchFailReason,
 			updatedAt: Date.now(),
 		};
+		delete blockedState.pendingAutoRework;
+		live.acceptanceState = blockedState;
 		bumpTaskStateRevision(live);
 		markDirty();
 		return { rec: { ...live }, state: live.acceptanceState };
@@ -1126,6 +1129,10 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 				reviewTaskId: options.reviewTaskId,
 				reviewer: options.reviewer,
 				autoReworkCount: nextRound,
+				pendingAutoRework: {
+					trigger: options.verdictStatus as "changes_required" | "gaps_found",
+					round: nextRound,
+				},
 				updatedAt: Date.now(),
 			};
 			markDirty();
@@ -1268,7 +1275,9 @@ function pendingReviewAutoReworkOf(
 	if (!verdict || verdict.reviewTaskId !== st.reviewTaskId) return undefined;
 	if (verdict.status !== "changes_required" && verdict.status !== "gaps_found") return undefined;
 	if (verdict.forVersion !== undefined && verdict.forVersion !== version) return undefined;
-	const round = st.autoReworkCount ?? rec.autoRework?.count ?? 0;
+	const marker = st.pendingAutoRework;
+	if (marker && marker.trigger !== verdict.status) return undefined;
+	const round = marker?.round ?? st.autoReworkCount ?? rec.autoRework?.count ?? 0;
 	if (round <= 0) return undefined;
 	return { trigger: verdict.status, round, reviewer: st.reviewer ?? verdict.reviewer };
 }
@@ -1310,9 +1319,61 @@ async function redispatchPendingReviewAutoRework(
 }
 
 /**
+ * Crash window of automated rework after a failed acceptance check: `runAcceptanceChecksAndAdvance` persists the failed
+ * check, the reserved `autoReworkCount`/`autoRework.count`, and an explicit per-version `pendingAutoRework` marker
+ * before awaiting the asynchronous `rework_task`. `rework_task` deletes `acceptanceState` once it lands, so a
+ * still-present `verifying` state carrying this marker provably reserved the round but never persisted the rework.
+ * Reuse that reserved round without incrementing it again. Rework counters are deliberately not used as evidence:
+ * `reworkCount` also counts manual reworks, and `autoRework.count` can persist from an earlier version where no round
+ * was reserved for the current failed check; those cases must still transition to `blocked`.
+ */
+function pendingCheckAutoReworkOf(
+	rec: AssignedTaskRecord,
+	version: number,
+	failedCheck: AcceptanceCheckResult,
+): { round: number; failedCheck: AcceptanceCheckResult; failCmd: string } | undefined {
+	const st = rec.acceptanceState;
+	if (!st || st.stage !== "verifying" || st.forVersion !== version) return undefined;
+	const marker = st.pendingAutoRework;
+	if (!marker || marker.trigger !== "check_failed" || marker.round <= 0) return undefined;
+	return { round: marker.round, failedCheck, failCmd: failedCheck.command };
+}
+
+async function redispatchPendingCheckAutoRework(
+	host: RuntimeHost,
+	hooks: AcceptancePipelineHooks,
+	rec: AssignedTaskRecord,
+	version: number,
+	pending: { round: number; failedCheck: AcceptanceCheckResult; failCmd: string },
+	targetDir: string,
+): Promise<void> {
+	const autoPolicy = resolveEffectiveAutoRework(rec.acceptance, host.config.acceptance);
+	const maxRounds = Math.max(autoPolicy.maxRounds, pending.round);
+	const prompt = buildAutoReworkPromptForCheckFailure({
+		taskId: rec.taskId,
+		version,
+		round: pending.round,
+		maxRounds,
+		failedCheck: pending.failedCheck,
+		failCmd: pending.failCmd,
+	});
+	await dispatchAutomatedAcceptanceRework(host, hooks, {
+		owner: resolveAcceptanceRouteOwner(host, rec),
+		taskId: rec.taskId,
+		version,
+		round: pending.round,
+		maxRounds,
+		trigger: "check_failed",
+		prompt,
+		fallbackBlockReason: `check failed: ${pending.failCmd}`,
+		targetDir,
+	});
+}
+
+/**
  * Recover interrupted acceptance runs after a pause, shutdown, or crash: resume verifying tasks from the first
  * uncompleted check (never re-running checks already persisted in `acceptanceState.checks`), re-dispatch a reserved
- * automated rework that never landed, and drain waiting reviewers.
+ * automated rework (review rejection or failed check) that never landed, and drain waiting reviewers.
  */
 export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: AcceptancePipelineHooks): void {
 	if (host.closing || host.stopped || host.isPaused) return;
@@ -1355,16 +1416,30 @@ export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: Ac
 		const priorResults = st.checks.slice(0, prefix);
 		const failed = priorResults.find((c) => !c.ok);
 		if (failed) {
+			const pendingCheckRework = pendingCheckAutoReworkOf(rec, version, failed);
+			if (pendingCheckRework) {
+				void redispatchPendingCheckAutoRework(host, hooks, rec, version, pendingCheckRework, targetDir).catch((error) => {
+					appendCrashLog({
+						source: "acceptance-recovery",
+						cwd: host.cwd,
+						summary: `acceptance recovery auto-rework error for ${rec.taskId}: ${(error as Error).message}`,
+						error,
+					});
+				});
+				continue;
+			}
 			const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 				const live = tasks.get(rec.taskId);
 				if (!live || live.state !== "pending_review" || !live.acceptanceState || live.acceptanceState.forVersion !== version) return undefined;
-				live.acceptanceState = {
+				const blockedState = {
 					...live.acceptanceState,
-					stage: "blocked",
+					stage: "blocked" as const,
 					checks: priorResults,
 					blockReason: `check failed: ${failed.command}`,
 					updatedAt: Date.now(),
 				};
+				delete blockedState.pendingAutoRework;
+				live.acceptanceState = blockedState;
 				if (live.firstCheckPassed === undefined && version === 1) live.firstCheckPassed = false;
 				bumpTaskStateRevision(live);
 				markDirty();
