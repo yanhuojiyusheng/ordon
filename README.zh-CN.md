@@ -186,6 +186,19 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 | reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/deliver/report/wait | 只读 + 跑测试，**没有写权限**；用 `deliver` 提交审查结论，可随时 `report({ to: "boss" })` 越级 |
 | explorer | read/grep/find/ls/bash/codemode + get_task/plan/talk/deliver/report/wait | 干净新人视角的只读独立验收员与专项调查员（禁 `write`/`edit`、禁 `bili`）；适合里程碑/合流后无偏见独立验收、未知根因调查与冷启动摸底（补丁审查、返修复核与并行审计分片仍由有连续记忆的 `reviewer` 负责；每个部门/层级最多 1 名，后续任务串行排队）；串行单任务纯净上下文（隐藏排队单），`deliver`（上限 8000 字）自动结单，随后趁热缓存蒸馏**纯项目结构地图（≤5000 字，严禁保留任何结论/裁决）**并切新根分支清空上下文；若该次重置被跳过（成员离线 / rack 重启、团队暂停、本轮被中断），会在下一张新任务开始前自愈补做，续跑与返工则保留原上下文 |
 
+### 四个正交维度（`Role × Context × Lifecycle × Access`）
+
+`pi-steward` 保持精简的 4 个核心角色，将员工的职责、上下文策略、生命周期与执行权限拆分为四个相互正交的维度（同时遵守角色硬约束，如 `reviewer` 与 `explorer` 保持只读、`manager` 遵守部门工作树规则）：
+
+| 维度 | 可选值 | 决定什么 |
+| --- | --- | --- |
+| **Role（角色）** | `worker` / `reviewer` / `explorer` / `manager` | 员工职责、工具边界与汇报链 |
+| **Context（上下文）** | `continue` / `fresh` / `distilled` | 员工带着什么上下文开始任务或返工（`worker`/`reviewer`/`manager` 默认 `continue`，`explorer` 默认 `distilled`） |
+| **Lifecycle（生命周期）** | `permanent` / `temporary` | 员工或专项部门在任务完成后常驻保留还是自动释放 |
+| **Access（执行权限）** | `readOnly` / `scoped write`（`isolate` + `writeScope`） | 任务可以读取或修改哪些文件与工作树 |
+
+通过正交组合即可覆盖熟悉模块的长期开发者（`worker + continue + permanent`）、干净上下文开发或返工重置（`worker + fresh + permanent`）、保留项目地图的开发者（`worker + distilled + permanent`）、临时突击开发（`worker + fresh + temporary`）、独立补丁复审（`reviewer + fresh + permanent`）以及全新视角/陌生项目探索（`explorer + distilled/fresh + permanent/temporary`），无需无限膨胀角色数量。
+
 - **全员 `codemode` 与 `model-only` 边界**：默认给 boss（进入 steward 模式时自动激活）与全部员工角色开启 Pi 内置的 `codemode` 沙箱脚本工具（员工侧关闭 `models` API 以遵守角色模型分层并节省 token）；前后台全部写状态、控制流与管理类工具（`wait` / `plan` / `hire` / `fire` / `dept` / `worktree` / `board` / `note` / `create_task` / `update_task` / `rework_task` / `finish_task` / `talk` / `deliver` / `report` / `pause` / `resume`）统一标为 `exposure: "model-only"`，仅纯只读查询工具 `get_task` 对 `codemode` 脚本开放。可在全局 `~/.pi/steward/config.json` 或项目 `.pi/steward/config.json` 中设 `"codemode": false` 关闭。
 - **只读角色 `bwrap` 内核沙箱（Linux 默认开启）**：Linux 下 `reviewer` / `explorer` 的 `bash`，以及 git 仓库内尚未驻留本部门主分支工作树的 `manager` 的 `bash`（驻留后自动解除），默认由 `bwrap --ro-bind / / --tmpfs /tmp` 包裹运行（可通过配置项 `"readonlySandbox": false` 关闭）；其中 `/tmp` 是可写的 **tmpfs 只活在单条命令内**（写完即丢、不跨调用保留；cwd 本身在 `/tmp` 下时不挂 tmpfs，`/tmp` 随全系统只读）。非 Linux、未安装 `bwrap` 或禁用了 user namespace 的环境自动降级为只读角色约定。
 - `manager` 与 `boss` 能力同构（持有 `write`/`edit`/`bash`/`board`/`worktree`），但受目录与层级双守卫：git 仓库内未切入本部门 `worktree` 时硬拦 `write`/`edit` 根主目录，且 `worktree merge` 严格限定合入本部门主分支（严禁自合上级或根主分支）。
