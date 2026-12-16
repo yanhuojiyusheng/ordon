@@ -17,6 +17,7 @@ import {
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 	WORKTREE_PURE_SLEEP_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
+import { containsGitPushCommand } from "./git-push-guard.ts";
 import { formatDuration } from "./metrics.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 
@@ -42,7 +43,6 @@ export const BG_TASK_FAILURE_TAIL_MAX_CHARS = 1800;
 const ROLLING_MEMORY_LINES = 400;
 const ROLLING_SUMMARY_MAX_CHARS = 64 * 1024;
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
-const GIT_PUSH_RE = /(?:^|[\s;&|()])git(?:\s+-\S+(?:\s+\S+)?)*\s+push(?:\s|$)/i;
 const STATE_PATHSPECS = [
 	":(exclude).pi/steward",
 	":(exclude).pi/steward/**",
@@ -218,7 +218,7 @@ export function validateBgTaskCommand(command: string): { ok: true; command: str
 	if (trimmed.length > 4_000) {
 		return { ok: false, reason: "Refused: bg_task command exceeds the 4,000-character limit." };
 	}
-	if (GIT_PUSH_RE.test(trimmed)) {
+	if (containsGitPushCommand(trimmed)) {
 		return { ok: false, reason: "Refused: bg_task never runs git push automatically." };
 	}
 	if (isPureSleepCommand(trimmed)) {

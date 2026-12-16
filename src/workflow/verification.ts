@@ -7,6 +7,7 @@
  */
 
 import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
+import { containsGitPushCommand } from "./git-push-guard.ts";
 
 export type VerificationSource = "worker" | "reviewer" | "host" | "bg";
 
@@ -43,7 +44,6 @@ export interface WorktreeVerificationLedger {
 export const MAX_VERIFICATION_ENTRIES = 24;
 
 const VERIFICATION_SOURCE_SET = new Set<string>(["worker", "reviewer", "host", "bg"]);
-const GIT_PUSH_RE = /(?:^|[\s;|&`(])git(?:\s+-[^\s]+)*\s+push\b/i;
 
 /**
  * Patterns that can spoof or swallow a failing exit code or run compound/mutating shell expressions.
@@ -88,7 +88,7 @@ export function normalizeVerificationCommand(raw: string): string {
 export function isTrustworthyVerificationCommand(raw: string): boolean {
 	const trimmed = raw.trim();
 	if (!trimmed || trimmed.length > 500) return false;
-	if (GIT_PUSH_RE.test(trimmed)) return false;
+	if (containsGitPushCommand(trimmed)) return false;
 	if (UNTRUSTWORTHY_SHELL_RE.test(trimmed)) return false;
 	if (ENV_OVERRIDE_PREFIX_RE.test(trimmed)) return false;
 	return true;

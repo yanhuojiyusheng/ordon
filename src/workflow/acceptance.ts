@@ -6,6 +6,8 @@
  * can safely import types and helpers from here.
  */
 
+import { containsGitPushCommand } from "./git-push-guard.ts";
+
 export const ACCEPTANCE_REVIEW_MODES = ["required", "optional", "none", "auto"] as const;
 export type AcceptanceReviewMode = (typeof ACCEPTANCE_REVIEW_MODES)[number];
 
@@ -162,7 +164,6 @@ const INTEGRATION_MODE_SET = new Set<string>(ACCEPTANCE_INTEGRATION_MODES);
 const AUTO_REWORK_TRIGGER_SET = new Set<string>(ACCEPTANCE_AUTO_REWORK_TRIGGERS);
 const INTEGRATION_STATUS_SET = new Set<string>(["not_needed", "passed", "conflict", "failed"]);
 const RUN_STAGE_SET = new Set<string>(["verifying", "waiting_reviewer", "reviewing", "ready", "blocked"]);
-const GIT_PUSH_RE = /(?:^|[\s;|&`(])git(?:\s+-[^\s]+)*\s+push\b/i;
 
 export function isAcceptanceReviewMode(value: unknown): value is AcceptanceReviewMode {
 	return typeof value === "string" && REVIEW_MODE_SET.has(value);
@@ -198,7 +199,7 @@ export function normalizeTaskAcceptanceStrict(raw: unknown): TaskAcceptanceSpec 
 				throw new Error(`acceptance.checks[${idx}] must be a non-empty command string.`);
 			}
 			const trimmed = cmd.trim();
-			if (GIT_PUSH_RE.test(trimmed)) {
+			if (containsGitPushCommand(trimmed)) {
 				throw new Error(`Refused: acceptance.checks[${idx}] cannot run git push.`);
 			}
 			if (seen.has(trimmed)) continue;
@@ -296,7 +297,7 @@ export function normalizeTaskAcceptanceLenient(raw: unknown): TaskAcceptanceSpec
 		? [
 				...new Set(
 					obj.checks
-						.filter((c): c is string => typeof c === "string" && c.trim().length > 0 && !GIT_PUSH_RE.test(c))
+						.filter((c): c is string => typeof c === "string" && c.trim().length > 0 && !containsGitPushCommand(c))
 						.map((c) => c.trim()),
 				),
 			].slice(0, MAX_ACCEPTANCE_CHECKS)

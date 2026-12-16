@@ -1,0 +1,490 @@
+/**
+ * Shared shell-aware `git push` guard.
+ *
+ * One detector feeds every "never git push" enforcement point (acceptance checks, verification
+ * trust classification, and bg_task command validation) so the three guards can never drift apart
+ * again. Zero non-`node:*` dependencies so strip-types rack modules can import it directly.
+ *
+ * Covered bypass shapes:
+ * - git global options with values, both `=` and separate-argument forms (`-c k=v`, `-C dir`,
+ *   `--git-dir dir`, `--git-dir=dir`, `--work-tree`, `--namespace`, `--super-prefix`,
+ *   `--config-env`, `--exec-path`, ...) and no-value global options (`--no-pager`, `--bare`, `-p`,
+ *   `--paginate`, `--no-replace-objects`, `--literal-pathspecs`, ...) in any combination;
+ * - rewritten command names and subcommands (`/usr/bin/git`, `C:\Program Files\Git\bin\git.exe`,
+ *   `git.exe`, `"git"`, `'git'`, `"gi"t`, `g\it`, `git "push"`, `git p\ush`);
+ * - leading env assignments and wrapper prefixes (`KEY=VAL`, `env`, `env -u FOO`, `command -p`,
+ *   `exec`, `nohup`, `sudo ...`), compound commands separated by `;` `&&` `||` `|` `&` newline,
+ *   nested shell `-c` strings, and command substitutions (`$(...)` including nesting, and
+ *   backticks) outside single quotes — single-quoted substitutions do not expand in POSIX shells.
+ *
+ * Normal commands stay unaffected: `git status`, `git diff`, `git log --grep=push`,
+ * `git commit -m "push"`, `echo "git push"`, `rg "git push"`, `KEY=VAL pnpm test`, etc.
+ */
+
+/** Placeholder substituted for a command substitution inside the outer segment so its inner spaces never split the outer word. */
+const SUBSTITUTION_PLACEHOLDER = "__shell_substitution__";
+
+/** Characters that separate simple commands outside quotes; `&&`/`||` split into empty segments harmlessly. */
+const SEGMENT_SEPARATORS = new Set([";", "&", "|", "\n"]);
+
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** Shell options that consume the next token as their value (`bash -o pipefail -c ...`). */
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O"]);
+
+/** Shell control keywords that can precede the command word in a segment (`then git push`, `do ...`, `! git push`). */
+const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")"]);
+const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
+
+/** git global options that consume a following value (or an attached `=`/glued short-option value). */
+const GIT_GLOBAL_VALUE_OPTIONS = new Set([
+	"-c",
+	"-C",
+	"--git-dir",
+	"--work-tree",
+	"--namespace",
+	"--super-prefix",
+	"--exec-path",
+	"--config-env",
+	"--attr-source",
+	"--list-cmds",
+]);
+/** Short git global options whose value may be glued to the flag (`-ck=v`, `-C/path`). */
+const GIT_GLOBAL_ATTACHED_PREFIXES = ["-c", "-C"];
+/** `env` options that consume a following value. */
+const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
+/** `sudo` options that consume a following value. */
+const SUDO_VALUE_OPTIONS = new Set([
+	"-u",
+	"--user",
+	"-g",
+	"--group",
+	"-C",
+	"--close-from",
+	"-h",
+	"--host",
+	"-p",
+	"--prompt",
+	"-r",
+	"--role",
+	"-t",
+	"--type",
+	"-U",
+	"--other-user",
+	"-T",
+	"--command-timeout",
+	"-D",
+	"--chdir",
+	"-R",
+	"--chroot",
+]);
+
+/** Coalesce an unquoted Windows drive path to `git.exe` (e.g. `C:\Program Files\Git\bin\git.exe`) into one shell word. */
+function coalesceWindowsGitPaths(command: string): string {
+	return command.replace(
+		/(?<!["'])[A-Za-z]:\\[^"'`;|&()<>\n]*?\\git(?:\.exe)?(?=[\s;|&)]|$)/gi,
+		(match) => `"${match}"`,
+	);
+}
+
+/** Extract the balanced `$(...)` body starting right after `$(`; returns the inner text and the index just past `)`. */
+function extractParenSubstitution(input: string, from: number): { inner: string; end: number } {
+	let depth = 1;
+	let quote = 0;
+	for (let i = from; i < input.length; i++) {
+		const ch = input[i]!;
+		const next = input[i + 1];
+		if (quote === 1) {
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			i++;
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === '"') quote = 0;
+			continue;
+		}
+		if (ch === "'") {
+			quote = 1;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			continue;
+		}
+		if (ch === "(") depth += 1;
+		else if (ch === ")") {
+			depth -= 1;
+			if (depth === 0) return { inner: input.slice(from, i), end: i + 1 };
+		}
+	}
+	return { inner: input.slice(from), end: input.length };
+}
+
+/** Extract a backtick substitution body starting right after the opening backtick. */
+function extractBacktickSubstitution(input: string, from: number): { inner: string; end: number } {
+	let inner = "";
+	for (let i = from; i < input.length; i++) {
+		const ch = input[i]!;
+		const next = input[i + 1];
+		if (ch === "\\" && next !== undefined) {
+			inner += ch + next;
+			i++;
+			continue;
+		}
+		if (ch === "`") return { inner, end: i + 1 };
+		inner += ch;
+	}
+	return { inner, end: input.length };
+}
+
+/**
+ * Split `input` into simple-command segments on unquoted separators and collect command-substitution
+ * bodies (`$(...)`, backticks) found outside single quotes (unquoted and inside double quotes alike).
+ */
+function scanShell(input: string): { segments: string[]; substitutions: string[] } {
+	const segments: string[] = [];
+	const substitutions: string[] = [];
+	let current = "";
+	// 0 = outside quotes, 1 = inside single quotes (fully literal), 2 = inside double quotes.
+	let quote = 0;
+	for (let i = 0; i < input.length; i++) {
+		const ch = input[i]!;
+		const next = input[i + 1];
+		if (quote === 1) {
+			current += ch;
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			if (next === "\n") {
+				i++;
+				continue;
+			}
+			current += ch + next;
+			i++;
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === '"') {
+				quote = 0;
+				current += ch;
+				continue;
+			}
+		} else if (ch === "'") {
+			quote = 1;
+			current += ch;
+			continue;
+		} else if (ch === '"') {
+			quote = 2;
+			current += ch;
+			continue;
+		}
+		if (ch === "$" && next === "(") {
+			const found = extractParenSubstitution(input, i + 2);
+			substitutions.push(found.inner);
+			current += SUBSTITUTION_PLACEHOLDER;
+			i = found.end - 1;
+			continue;
+		}
+		if (ch === "`") {
+			const found = extractBacktickSubstitution(input, i + 1);
+			substitutions.push(found.inner);
+			current += SUBSTITUTION_PLACEHOLDER;
+			i = found.end - 1;
+			continue;
+		}
+		if (quote === 0 && SEGMENT_SEPARATORS.has(ch)) {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		current += ch;
+	}
+	segments.push(current);
+	return { segments, substitutions };
+}
+
+/**
+ * POSIX-style word splitter aware of quotes and backslash escapes; an unterminated quote simply yields
+ * the tokens collected so far (the prefix the shell would have parsed before the syntax error).
+ */
+function tokenizeSegment(segment: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let inToken = false;
+	let quote = 0;
+	for (let i = 0; i < segment.length; i++) {
+		const ch = segment[i]!;
+		const next = segment[i + 1];
+		if (quote === 1) {
+			if (ch === "'") quote = 0;
+			else current += ch;
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === "\\") {
+				if (next === undefined) break;
+				if (next === "\n") {
+					i++;
+					continue;
+				}
+				if (next === '"' || next === "\\" || next === "$" || next === "`") current += next;
+				else current += ch + next;
+				i++;
+				continue;
+			}
+			if (ch === '"') quote = 0;
+			else current += ch;
+			continue;
+		}
+		if (ch === "\\") {
+			if (next === undefined) break;
+			if (next === "\n") {
+				i++;
+				continue;
+			}
+			current += next;
+			inToken = true;
+			i++;
+			continue;
+		}
+		if (ch === "'") {
+			quote = 1;
+			inToken = true;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			inToken = true;
+			continue;
+		}
+		if (ch === "(" || ch === ")") {
+			if (inToken) {
+				tokens.push(current);
+				current = "";
+				inToken = false;
+			}
+			tokens.push(ch);
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (inToken) {
+				tokens.push(current);
+				current = "";
+				inToken = false;
+			}
+			continue;
+		}
+		current += ch;
+		inToken = true;
+	}
+	if (inToken) tokens.push(current);
+	return tokens;
+}
+
+/** Basename of a command word (handling `/` and `\` separators), lowercased, with a trailing `.exe` stripped. */
+function commandBasename(word: string): string {
+	const parts = word.split(/[\\/]/).filter((part) => part.length > 0);
+	const base = (parts.at(-1) ?? word).toLowerCase();
+	return base.endsWith(".exe") ? base.slice(0, -4) : base;
+}
+
+/** Whether a token is a shell executable (`sh`, `bash`, `/bin/bash`, ...). */
+function isShellExecutable(word: string): boolean {
+	return SHELL_EXECUTABLES.has(commandBasename(word));
+}
+
+/** Whether a token looks like the `-c` flag or a combined short flag containing `c` (e.g. `-lc`). */
+function isDashCFlag(token: string): boolean {
+	return /^-[A-Za-z]*c[A-Za-z]*$/.test(token);
+}
+
+/** Check one simple-command segment for a `git push` invocation. */
+function segmentRunsGitPush(segment: string): boolean {
+	const tokens = tokenizeSegment(segment);
+	let i = 0;
+
+	const skipAssignmentsAndKeywords = (): void => {
+		while (i < tokens.length) {
+			const token = tokens[i]!;
+			if (ENV_ASSIGNMENT_RE.test(token) || SHELL_KEYWORDS.has(token)) {
+				i += 1;
+				continue;
+			}
+			break;
+		}
+	};
+
+	for (;;) {
+		skipAssignmentsAndKeywords();
+		const token = tokens[i];
+		if (token === undefined) return false;
+		if (token === "env") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-S" || opt === "--split-string") {
+					// `env -S "git push"` runs the value as a command string.
+					const nested = tokens[i + 1];
+					return nested !== undefined ? commandContainsGitPush(nested) : false;
+				}
+				if (opt.startsWith("--split-string=")) return commandContainsGitPush(opt.slice("--split-string=".length));
+				if (ENV_VALUE_OPTIONS.has(opt)) {
+					i += 2;
+					continue;
+				}
+				if (opt.startsWith("--unset=") || opt.startsWith("--chdir=")) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "command") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "exec") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-a") {
+					i += 2;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "nohup") {
+			i += 1;
+			if (tokens[i] === "--") i += 1;
+			continue;
+		}
+		if (token === "sudo") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (SUDO_VALUE_OPTIONS.has(opt)) {
+					i += 2;
+					continue;
+				}
+				if (/^--[a-z-]+=/i.test(opt) || ENV_ASSIGNMENT_RE.test(opt) || (opt.startsWith("-") && opt.length > 1)) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "eval") {
+			return commandContainsGitPush(tokens.slice(i + 1).join(" "));
+		}
+		break;
+	}
+
+	const commandWord = tokens[i];
+	if (commandWord === undefined) return false;
+	if (isShellExecutable(commandWord)) {
+		// A nested shell string (`bash -lc "git push"`) executes its argument as a command.
+		for (let k = i + 1; k < tokens.length; k++) {
+			const token = tokens[k]!;
+			if (isDashCFlag(token)) {
+				const nested = tokens[k + 1];
+				if (nested === undefined) return false;
+				if (commandContainsGitPush(nested)) return true;
+				k += 1;
+				continue;
+			}
+			if (SHELL_VALUE_OPTIONS.has(token)) {
+				k += 1;
+				continue;
+			}
+			if (token === "--" || !token.startsWith("-")) break;
+		}
+		return false;
+	}
+	if (commandBasename(commandWord) !== "git") return false;
+	i += 1;
+
+	// Walk git's global options (with their values, glued or separate) until the subcommand.
+	while (i < tokens.length) {
+		const token = tokens[i]!;
+		if (token === "--") {
+			i += 1;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+		const eq = token.indexOf("=");
+		const name = eq >= 0 ? token.slice(0, eq) : token;
+		if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
+			i += eq >= 0 ? 1 : 2;
+			continue;
+		}
+		if (GIT_GLOBAL_ATTACHED_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length)) {
+			i += 1;
+			continue;
+		}
+		// Every other global option is a no-value flag (`--no-pager`, `--bare`, `-p`, ...); skip it alone.
+		i += 1;
+	}
+	const subcommand = tokens[i];
+	return subcommand !== undefined && subcommand.toLowerCase() === "push";
+}
+
+/** Recursive core: scan substitutions and compound segments of an already-normalized command string. */
+function commandContainsGitPush(input: string): boolean {
+	const { segments, substitutions } = scanShell(input);
+	for (const substitution of substitutions) {
+		if (commandContainsGitPush(substitution)) return true;
+	}
+	for (const segment of segments) {
+		if (segmentRunsGitPush(segment)) return true;
+	}
+	return false;
+}
+
+/**
+ * True when `command` would invoke `git push` under a POSIX-like shell, including global options,
+ * rewritten/quoted command names, env/wrapper prefixes, compound statements, nested shell `-c`
+ * strings, and command substitutions. Conservative detector for guard rails — never used for rewriting.
+ */
+export function containsGitPushCommand(command: string): boolean {
+	if (typeof command !== "string" || !command.trim()) return false;
+	return commandContainsGitPush(coalesceWindowsGitPaths(command));
+}

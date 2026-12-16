@@ -1,0 +1,204 @@
+/**
+ * Regression tests for the shared `git push` guard (BUG: three drifting guard regexes let
+ * global options, rewritten command names, wrapper prefixes, compound statements, and command
+ * substitutions bypass the "never git push" rule) and its three enforcement call sites.
+ */
+
+import { expect, it } from "vitest";
+import { normalizeTaskAcceptanceLenient, normalizeTaskAcceptanceStrict } from "../../src/workflow/acceptance.ts";
+import { validateBgTaskCommand } from "../../src/workflow/bg-tasks.ts";
+import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
+import { isTrustworthyVerificationCommand } from "../../src/workflow/verification.ts";
+
+it("guard blocks git global options with values, no-value options, and their combinations", () => {
+	const commands = [
+		"git -c k=v push origin main",
+		"git -c user.email=a@b push origin main",
+		"git -cfoo=bar push origin main",
+		"git -C . push origin main",
+		"git -C. push origin main",
+		"git --git-dir dir push origin main",
+		"git --git-dir=dir push origin main",
+		"git --work-tree dir push origin main",
+		"git --work-tree=dir push origin main",
+		"git --namespace ns push origin main",
+		"git --namespace=ns push origin main",
+		"git --super-prefix p push origin main",
+		"git --super-prefix=p push origin main",
+		"git --config-env=k=v push origin main",
+		"git --config-env k=v push origin main",
+		"git --exec-path dir push origin main",
+		"git --exec-path=dir push origin main",
+		"git --no-pager push origin main",
+		"git --bare push origin main",
+		"git -p push origin main",
+		"git --paginate push origin main",
+		"git --no-replace-objects push origin main",
+		"git --literal-pathspecs push origin main",
+		"git -c a=b -c c=d push origin main",
+		"git --no-pager -c k=v -C . --git-dir=dir --bare push origin main",
+		"git -p --no-pager --literal-pathspecs push origin main",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard blocks rewritten, path-qualified, quoted, and backslash-escaped command names and subcommands", () => {
+	const commands = [
+		"/usr/bin/git push origin main",
+		"/usr/local/bin/git.exe push origin main",
+		"C:\\Program Files\\Git\\bin\\git.exe push origin main",
+		"\"C:\\Program Files\\Git\\bin\\git.exe\" push origin main",
+		"git.exe push origin main",
+		"\"git\" push origin main",
+		"'git' push origin main",
+		"\"gi\"t push origin main",
+		"g\\it push origin main",
+		"git \"push\" origin main",
+		"git p\\ush origin main",
+		"/usr/bin/git -c k=v push origin main",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard blocks env assignments, wrapper prefixes, compound statements, nested shells, and command substitutions", () => {
+	const commands = [
+		"KEY=VAL git push origin main",
+		"A=1 B=2 git push origin main",
+		"A=1 B=2 git -C . push origin main",
+		"env git push origin main",
+		"env KEY=VAL git push origin main",
+		"env -u FOO git push origin main",
+		"command git push origin main",
+		"command -p git push origin main",
+		"exec git push origin main",
+		"nohup git push origin main",
+		"sudo git push origin main",
+		"sudo -u root git push origin main",
+		"A=1 sudo -E env -u FOO command -p git -c k=v push origin main",
+		"echo hi; git push origin main",
+		"echo hi && git push origin main",
+		"false || git push origin main",
+		"echo hi | git push origin main",
+		"git push origin main &",
+		"echo hi\ngit push origin main",
+		"then git push origin main",
+		"(git push origin main)",
+		"echo hi; A=1 env git -C . push",
+		"bash -c 'git push origin main'",
+		"sh -c \"git -c k=v push origin main\"",
+		"bash -lc 'git push origin main'",
+		"bash -o pipefail -c 'git push origin main'",
+		"bash -O extglob -c 'git push origin main'",
+		"nohup -- git push origin main",
+		"git \\\n push origin main",
+		"echo $(git push origin main)",
+		"echo \"$(git push origin main)\"",
+		"x=$(git push origin main)",
+		"echo $(echo $(git -c k=v push origin main))",
+		"echo \"$(echo \"$(git -c k=v push origin main)\")\"",
+		"echo `git push origin main`",
+		"echo \"`git push origin main`\"",
+		"git -C \"$(pwd)\" push origin main",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard does not flag normal verification and inspection commands", () => {
+	const commands = [
+		"git status",
+		"git diff",
+		"git diff --stat",
+		"git log --grep=push",
+		"git commit -m \"push\"",
+		"git commit -m \"fix: never git push from checks\"",
+		"git show HEAD",
+		"git rev-parse --abbrev-ref HEAD",
+		"git pushx origin main",
+		"echo \"git push\"",
+		"echo 'git push'",
+		"echo git push",
+		"rg \"git push\"",
+		"rg -n 'git push' src/",
+		"grep 'git push' src/",
+		"pnpm test",
+		"npx vitest run -t \"git push\"",
+		"git -C . status",
+		"git -c core.quotepath=false diff",
+		"KEY=VAL pnpm test",
+		"pnpm test -- --grep 'git push'",
+		"echo '$(git push origin main)'",
+		"echo '`git push origin main`'",
+		"echo \"\\$(git push origin main)\"",
+		"sudo -u root git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+	expect(containsGitPushCommand("")).toBe(false);
+	expect(containsGitPushCommand("   ")).toBe(false);
+});
+
+it("acceptance strict normalization rejects git push bypasses and accepts ordinary checks", () => {
+	const bypasses = [
+		"git -c user.email=a@b push origin main",
+		"git -C . push origin main",
+		"/usr/bin/git push origin main",
+		"\"git\" push origin main",
+		"KEY=VAL git push origin main",
+		"echo \"$(git push origin main)\"",
+	];
+	for (const check of bypasses) {
+		expect(() => normalizeTaskAcceptanceStrict({ checks: [check] }), `strict check must refuse: ${check}`).toThrow(
+			/cannot run git push/,
+		);
+	}
+	const ok = normalizeTaskAcceptanceStrict({ checks: ["git -C . status", "pnpm test"] });
+	expect(ok?.checks).toEqual(["git -C . status", "pnpm test"]);
+});
+
+it("acceptance lenient normalization drops bypassing checks when reading persisted tasks", () => {
+	const spec = normalizeTaskAcceptanceLenient({
+		checks: ["git -c k=v push", "git status", "/usr/bin/git push origin main", "git -c core.quotepath=false diff"],
+	});
+	expect(spec?.checks).toEqual(["git status", "git -c core.quotepath=false diff"]);
+});
+
+it("verification trust classification refuses bypassing commands but keeps clean verification commands", () => {
+	for (const command of [
+		"git push origin main",
+		"git -C . push origin main",
+		"git --git-dir=dir push origin main",
+		"env -u FOO git push origin main",
+		"sudo git push origin main",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `must not trust: ${command}`).toBe(false);
+	}
+	for (const command of ["pnpm test", "git status", "git commit -m \"push\"", "npx vitest run -t \"git push\""]) {
+		expect(isTrustworthyVerificationCommand(command), `must stay trustworthy: ${command}`).toBe(true);
+	}
+});
+
+it("bg_task command validation rejects git push bypasses and accepts normal background commands", () => {
+	for (const command of [
+		"git push origin main",
+		"git -c a=b push origin main",
+		"git -C . push origin main",
+		"/usr/bin/git push origin main",
+		"\"git\" push origin main",
+		"bash -lc 'git push origin main'",
+	]) {
+		const result = validateBgTaskCommand(command);
+		expect(result.ok, `must refuse: ${command}`).toBe(false);
+		if (!result.ok) expect(result.reason).toContain("git push");
+	}
+	for (const command of ["pnpm check", "git status", "git diff --stat"]) {
+		const result = validateBgTaskCommand(command);
+		expect(result.ok, `must allow: ${command}`).toBe(true);
+	}
+});
