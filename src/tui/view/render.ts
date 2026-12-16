@@ -2201,15 +2201,46 @@ function drawTasksPane(
 		return;
 	}
 
-	// Tab bar: 1 task tree / 2 wait tree / 3 plan / 4 history tree
+	// Tab bar: 1 task tree / 2 wait tree / 3 plan / 4 history tree. When the full padded labels do not fit
+	// (compact 60-74 columns), fall back to short labels and then count-less labels so no tab — especially
+	// [4] History — is clipped or dropped.
+	const tabDefs: Array<{ key: TasksTab; n: number; full: string; short: string }> = [
+		{
+			key: "inflight",
+			n: snapshot.tasks.length,
+			full: fill(lang, TXT.tasks.tabInflight, { n: snapshot.tasks.length }),
+			short: pickLang(lang, TXT.tasks.tabShortInflight),
+		},
+		{
+			key: "waiting",
+			n: waitingRows.length,
+			full: fill(lang, TXT.tasks.tabWaiting, { n: waitingRows.length }),
+			short: pickLang(lang, TXT.tasks.tabShortWaiting),
+		},
+		{
+			key: "plans",
+			n: planItems.length,
+			full: fill(lang, TXT.tasks.tabPlans, { n: planItems.length }),
+			short: pickLang(lang, TXT.tasks.tabShortPlans),
+		},
+		{
+			key: "history",
+			n: snapshot.taskHistory.length,
+			full: fill(lang, TXT.tasks.tabHistory, { n: snapshot.taskHistory.length }),
+			short: pickLang(lang, TXT.tasks.tabShortHistory),
+		},
+	];
+	const labelsWidth = (labels: readonly string[]): number =>
+		labels.reduce((sum, label) => sum + visibleWidth(label), 0) + Math.max(0, labels.length - 1);
+	const labelVariants = [
+		tabDefs.map((d) => d.full),
+		tabDefs.map((d) => `${d.short} ${d.n}`),
+		tabDefs.map((d) => d.short),
+	];
+	const chosenLabels = labelVariants.find((labels) => labelsWidth(labels) <= innerW) ?? labelVariants[labelVariants.length - 1]!;
+	const tabs: Array<[TasksTab, string]> = tabDefs.map((d, i) => [d.key, chosenLabels[i]!]);
 	let tabX = innerX;
 	const maxTabX = innerX + innerW;
-	const tabs: Array<[TasksTab, string]> = [
-		["inflight", fill(lang, TXT.tasks.tabInflight, { n: snapshot.tasks.length })],
-		["waiting", fill(lang, TXT.tasks.tabWaiting, { n: waitingRows.length })],
-		["plans", fill(lang, TXT.tasks.tabPlans, { n: planItems.length })],
-		["history", fill(lang, TXT.tasks.tabHistory, { n: snapshot.taskHistory.length })],
-	];
 	const tabStyleOf = (target: TasksTab) =>
 		tab === target ? palette.style("accent", { bold: true, inverse: true }) : palette.style("muted");
 	for (let i = 0; i < tabs.length; i += 1) {

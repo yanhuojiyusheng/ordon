@@ -549,6 +549,100 @@ it("view/task-and-wait-trees: k panel four tabs (in-flight tree / recursive wait
 	expect(histView.includes("[在途]") && histView.includes("Cache refactor") && histView.includes("Metrics collection"), `history tree should highlight open parent/root tasks with [in flight]: \n${histView}`).toBeTruthy();
 });
 
+it("view/task-panel-tabs: all four task tabs including [4] History stay visible at every supported width from compact 60 columns up", () => {
+	const team = dev<Team>({
+		version: 1,
+		createdAt: "",
+		root: "/tmp/task-tabs-view",
+		departments: [{ name: "eng", manager: "m1", members: ["m1", "w1"] }],
+		members: {
+			m1: { name: "m1", codename: "Lin", role: "manager", department: "eng", hiredAt: "", sessionFile: "" },
+			w1: { name: "w1", codename: "Alex", role: "worker", department: "eng", hiredAt: "", sessionFile: "" },
+		},
+	});
+	const feed = new ViewFeed();
+	const source = dev<SnapshotSource>({
+		...makeSnapshotSource(team),
+		inFlightTasks: () => [
+			{
+				taskId: "t-root",
+				assigner: "user",
+				assignerLabel: "user",
+				target: "boss",
+				targetLabel: "boss",
+				department: "",
+				state: "active",
+				title: "Cache refactor",
+				rootTaskId: "t-root",
+				text: "Complete repo-wide cache architecture upgrade",
+				createdAt: 1_000,
+			},
+		],
+		taskHistory: () => [
+			{
+				version: 1,
+				taskId: "t-old",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "m1",
+				targetLabel: "Lin",
+				department: "eng",
+				title: "Metrics collection",
+				text: "Write cache monitoring metrics",
+				outcome: "done",
+				createdAt: 1_000,
+				finishedAt: 2_000,
+				durationMs: 1_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+				summary: "Metrics collection finished",
+			},
+		],
+	});
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 12_000 });
+	const tabBar = (w: number, lang: "en" | "zh"): string => {
+		const layout = computeLayout(snap, w, 24, { page: 0, scrollY: 0, timelineMode: "hidden" });
+		const lines = renderViewLines(
+			snap,
+			layout,
+			createPalette(undefined, false, lang),
+			dev<RenderState>({
+				lang,
+				now: 12_000,
+				selectedId: undefined,
+				detailId: undefined,
+				detailScroll: 0,
+				showHelp: false,
+				tasksOpen: true,
+				tasksTab: "inflight",
+				tasksCursor: 0,
+				tasksDetailOpen: false,
+				tasksDetailScroll: 0,
+				filter: "all",
+				timelineMode: "hidden",
+				timelineCursor: 0,
+				arrows: [],
+			}),
+		).map((l) => stripTerminalSequences(l));
+		return nth(lines, layout.deptArea.y + 1) ?? "";
+	};
+	const historyLabel = { en: "[4] History", zh: "[4] 历史" } as const;
+	for (let w = 60; w <= 130; w += 1) {
+		for (const lang of ["en", "zh"] as const) {
+			const line = tabBar(w, lang);
+			expect(line.includes("…"), `w=${w} ${lang} tab bar must never truncate a tab: ${JSON.stringify(line)}`).toBeFalsy();
+			const order = ["[1]", "[2]", "[3]", "[4]"].map((prefix) => line.indexOf(prefix));
+			expect(order.every((idx) => idx >= 0) && order.every((idx, i) => i === 0 || idx > order[i - 1]!), `w=${w} ${lang} all four tabs must render in order: ${JSON.stringify(line)}`).toBeTruthy();
+			expect(line.includes(historyLabel[lang]), `w=${w} ${lang} [4] History tab must be readable: ${JSON.stringify(line)}`).toBeTruthy();
+		}
+	}
+	// Wide panes keep the full padded labels with counts; compact 60-column panes use short labels with counts.
+	const wideEn = tabBar(130, "en");
+	expect(wideEn.includes(" [1] Tasks (1) ") && wideEn.includes(" [2] Waiting (0) ") && wideEn.includes(" [3] Plans (0) ") && wideEn.includes(" [4] History (1) "), `wide tab bar should keep full labels: ${JSON.stringify(wideEn)}`).toBeTruthy();
+	const compactEn = tabBar(60, "en");
+	expect(compactEn.includes("[1] Tasks 1") && compactEn.includes("[2] Wait 0") && compactEn.includes("[3] Plans 0") && compactEn.includes("[4] History 1"), `compact tab bar should use short labels with counts: ${JSON.stringify(compactEn)}`).toBeTruthy();
+});
+
 it("view/scroll-clip: viewport clipping with smooth scroll, partial-card visibility, routing and click boundary protection", () => {
 	// 1) Canvas.withClip clipping bounds and wide-char truncation never overflow.
 	const c = new Canvas(16, 6);

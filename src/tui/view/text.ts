@@ -209,6 +209,10 @@ export const TXT = {
 		tabWaiting: { en: " [2] Waiting ({n}) ", zh: " [2] 等待树 ({n}) " },
 		tabPlans: { en: " [3] Plans ({n}) ", zh: " [3] 计划 ({n}) " },
 		tabHistory: { en: " [4] History ({n}) ", zh: " [4] 历史树 ({n}) " },
+		tabShortInflight: { en: "[1] Tasks", zh: "[1] 任务" },
+		tabShortWaiting: { en: "[2] Wait", zh: "[2] 等待" },
+		tabShortPlans: { en: "[3] Plans", zh: "[3] 计划" },
+		tabShortHistory: { en: "[4] History", zh: "[4] 历史" },
 		subHint: { en: "  Tab/←→/1-4 switch · ↑↓ move · Enter details", zh: "  Tab/←→/1-4 切换 · ↑↓ 移动 · Enter 详情" },
 		emptyInflight: {
 			en: "No in-flight or review-pending tasks · tasks assigned to boss show up here as a live parent/child tree",
