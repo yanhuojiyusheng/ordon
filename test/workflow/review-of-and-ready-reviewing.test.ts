@@ -16,8 +16,12 @@ import {
 	TAIL_LONG_TASK_MS,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
+import { ZERO_USAGE } from "../../src/team/types.ts";
 import { parseReviewVerdict, renderDeliverableBody } from "../../src/workflow/deliverable.ts";
+import { profileKey, readMemberProfiles } from "../../src/workflow/member-profile.ts";
+import { readTaskMetrics } from "../../src/workflow/metrics.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import type { TaskUsageTracker, UsageSnapshot } from "../../src/workflow/task-usage.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { activeLinkedReviewsForSubject } from "../../src/workflow/tasks/shared.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
@@ -871,6 +875,9 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 		}),
 	);
 	const rtState = rt as unknown as { readonly pending: Map<string, unknown>; readonly concurrentTasks: Set<string> };
+	const tracker = (rt as unknown as { usageTracker: TaskUsageTracker }).usageTracker;
+	let usage: UsageSnapshot = { usage: { ...ZERO_USAGE }, cost: 0 };
+	rt.usageOf = () => ({ usage: { ...usage.usage }, cost: usage.cost });
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.releaseMemberDir = async () => {};
@@ -936,6 +943,8 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 	const revTaskId = (revRes.details as { taskId: string }).taskId;
 	expect(rtState.concurrentTasks.has(revTaskId), "busy reviewer review task should join concurrentTasks").toBe(true);
 	expect(rtState.pending.has(revTaskId)).toBe(true);
+	// 1000 tokens accrued while both the busy task and the concurrent review share the same turn.
+	usage = { usage: { input: 600, output: 200, cacheRead: 200, cacheWrite: 0, total: 1_000 }, cost: 0.004 };
 
 	const accFields = { summary: "Accepted — v2 bump verified" };
 	const delRes = await rt.handleMemberRpc("chen", {
@@ -962,7 +971,33 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 	expect(rtState.pending.has(busyTask.taskId)).toBe(true);
 	expect(chenCalls.length).toBe(1);
 
+	// The concurrent review's share is booked exactly once at auto-close, and its bucket is gone.
+	const reviewMetrics = readTaskMetrics(rt.paths).filter((row) => row.taskId === revTaskId);
+	expect(reviewMetrics).toHaveLength(1);
+	expect(reviewMetrics[0]?.member).toBe("chen");
+	expect(reviewMetrics[0]?.status).toBe("done");
+	expect(reviewMetrics[0]?.usage.total).toBe(500);
+	expect(reviewMetrics[0]?.cost).toBeCloseTo(0.002, 6);
+	expect(tracker.hasUnsettledBucket("chen", 1, revTaskId), "auto-closed review must not leave a reported bucket").toBe(false);
+	expect(tracker.hasActiveBuckets("chen", 1), "the busy task keeps its active sharing bucket").toBe(true);
+	const profile = readMemberProfiles(rt.paths.memberProfiles).profiles[profileKey("chen", 1)];
+	expect(profile?.recentTasks.find((item) => item.taskId === revTaskId)?.tokens).toBe(500);
+
 	busyGate.resolve({ status: "done", text: "long analysis complete" });
 	await rt.settlePending(5_000);
 	expect(chenBusyStarted).toBe(true);
+
+	// The shared turn total is conserved across both tickets and no bucket remains.
+	const finalMetrics = readTaskMetrics(rt.paths);
+	expect(finalMetrics.filter((row) => row.taskId === revTaskId)).toHaveLength(1);
+	const busyMetrics = finalMetrics.filter((row) => row.taskId === busyTask.taskId);
+	expect(busyMetrics).toHaveLength(1);
+	expect(busyMetrics[0]?.usage.total).toBe(500);
+	const sharedTotal = finalMetrics
+		.filter((row) => row.member === "chen" && (row.taskId === revTaskId || row.taskId === busyTask.taskId))
+		.reduce((sum, row) => sum + row.usage.total, 0);
+	expect(sharedTotal, "review 500 + busy 500 must equal the shared turn's 1000 tokens").toBe(1_000);
+	expect(tracker.hasUnsettledBucket("chen", 1, revTaskId)).toBe(false);
+	expect(tracker.hasUnsettledBucket("chen", 1, busyTask.taskId)).toBe(false);
+	expect(tracker.hasActiveBuckets("chen", 1)).toBe(false);
 });

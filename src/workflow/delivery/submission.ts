@@ -40,7 +40,7 @@ import {
 	recordManagerDepartmentOutcome,
 	recordMemberTaskCompletion,
 } from "../member-profile.js";
-import { readTaskMetrics } from "../metrics.js";
+import { appendTaskMetric, readTaskMetrics } from "../metrics.js";
 import { clipText, redactCommandSecrets, renderReport, summarizeReceipt } from "../report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "../runtime-delivery.js";
 import type { AssignedTaskRecord, DeliverEvent, ReportEvent, RuntimeHost } from "../runtime-types.js";
@@ -831,6 +831,48 @@ export function deliverReportForHost(
 						});
 					} catch {
 						// Best-effort history append.
+					}
+					// A concurrent auto-closed ticket (e.g. a review riding a busy member's shared turn) has no dedicated
+					// turn-end settlement path: consume its usage bucket here so its share is booked exactly once and no
+					// leftover `reported` bucket survives after the shared turn settles.
+					if (host.concurrentTasks.has(doneTaskId)) {
+						try {
+							const settled = host.usageTracker.consumeTask(
+								sender.name,
+								senderGen,
+								doneTaskId,
+								host.usageOf(sender.name),
+								now,
+							);
+							if (settled && (settled.usage.total > 0 || settled.cost > 0)) {
+								const metricStart = Math.min(settled.meta.startedAt, now);
+								const round = Math.max(1, (closedAutoSnapshot.reworkCount ?? 0) + 1);
+								appendTaskMetric(host.paths, {
+									version: 1,
+									taskId: doneTaskId,
+									member: sender.name,
+									codename: from,
+									role: settled.meta.role,
+									department: settled.meta.department,
+									status: "done",
+									startedAt: metricStart,
+									finishedAt: now,
+									durationMs: settled.durationMs ?? Math.max(0, now - metricStart),
+									usage: settled.usage,
+									cost: settled.cost,
+									worktree: settled.meta.worktree,
+									retries: 0,
+									round,
+									...(round >= 2 ? { rework: true } : {}),
+									...(settled.meta.model ? { model: settled.meta.model } : {}),
+									...(closedAutoSnapshot.title ? { title: closedAutoSnapshot.title } : {}),
+									...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
+									...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),
+								});
+							}
+						} catch {
+							// A failed metrics write does not block concurrent auto-close archiving.
+						}
 					}
 					try {
 						let metricDuration = 0;
