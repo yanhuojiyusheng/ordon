@@ -80,6 +80,48 @@ it("worktree merge -m keeps flag-like words inside an open quote as message text
 	expect(unclosed.error ?? "", "a truly unclosed quote still reports an error").toContain("unclosed quote");
 });
 
+it("worktree merge --message= accepts quoted multi-word messages split by command tokenization", async () => {
+	// `parseStewardCommand` splits on whitespace, so `--message="fix typo"` reaches the parser as two tokens.
+	const split = parseWorktreeMergeArgs(["t-123", '--message="fix', 'typo"'], "en");
+	expect(split.error, `a split quoted --message= must parse: ${JSON.stringify(split)}`).toBe(undefined);
+	expect(split.taskId, "the taskId must still parse before the message").toBe("t-123");
+	expect(split.message, "all quoted tokens must join into the message").toBe("fix typo");
+
+	const single = parseWorktreeMergeArgs(['--message="fix lock"', "t-123"], "en");
+	expect(single.error, `a single-token quoted --message= must parse: ${JSON.stringify(single)}`).toBe(undefined);
+	expect(single.taskId === "t-123" && single.message === "fix lock", `both taskId and message must survive: ${JSON.stringify(single)}`).toBeTruthy();
+
+	const flagLike = parseWorktreeMergeArgs(["t-123", '--message="fix', "--no-ff", "wording", 'docs"'], "en");
+	expect(flagLike.error, `a flag-like word inside the quote is message text: ${JSON.stringify(flagLike)}`).toBe(undefined);
+	expect(flagLike.message, "the quoted flag-like word must stay in the message").toBe("fix --no-ff wording docs");
+	expect(flagLike.strategy, "a flag-like word inside the quote must not set a strategy").toBe(undefined);
+
+	const unclosed = parseWorktreeMergeArgs(["t-123", '--message="fix'], "en");
+	expect(unclosed.error ?? "", "an unclosed --message= quote still reports an error").toContain("unclosed quote");
+	const empty = parseWorktreeMergeArgs(["t-123", '--message=""'], "en");
+	expect(empty.error ?? "", "an empty --message= value still reports an error").toContain("non-empty commit message");
+
+	// End to end through the real command tokenizer: `--message="fix typo"` must reach settle with the joined message.
+	const { dir } = freshProject("line3-message-eq");
+	const settles: Array<{ taskId: string; options?: { message?: string } }> = [];
+	const notices: string[] = [];
+	const deps = fakeDeps(
+		dir,
+		{
+			config: { bossDelivery: "steer", language: "en" },
+			worktreeList: () => [{ taskId: "t-123", branch: "steward/t-123", base: "main", path: dir, root: dir }],
+			settleWorktree: async (taskId: string, _action: string, options?: { message?: string }) => {
+				settles.push({ taskId, ...(options ? { options } : {}) });
+				return { ok: true, message: "ok" };
+			},
+		},
+		notices,
+	);
+	await runStewardCommand('worktree merge t-123 --message="fix typo"', deps);
+	expect(notices.some((text) => text.includes("one task id at a time")), `the split message must not be read as an extra task id: ${notices.join(" | ")}`).toBe(false);
+	expect(settles.length === 1 && settles[0]?.taskId === "t-123" && settles[0]?.options?.message === "fix typo", `the joined --message= must reach settle: ${JSON.stringify({ notices, settles })}`).toBeTruthy();
+});
+
 it("all three ctx.ui.confirm call sites run under withDialogGuard", async () => {
 	const { dir } = freshProject("line3-dialog-guard");
 	const events: string[] = [];

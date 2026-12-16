@@ -1526,6 +1526,20 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 	// Flag tokens (including the `--message=` form): when they follow `-m`, the commit message is missing and must not be read as message text.
 	const isOptionToken = (value: string): boolean =>
 		value === "--squash" || value === "--no-ff" || value === "-m" || value === "--message" || value.startsWith("--message=");
+	// `parseStewardCommand` splits on whitespace without stripping quotes, so a quoted multi-word value arrives as several
+	// tokens; join them until the closing quote. Inside an open quote every token is message text, even one spelled like a flag.
+	const joinQuoted = (first: string, startIndex: number): { raw: string; endIndex: number } | { unclosed: string } => {
+		let raw = first;
+		let index = startIndex;
+		const quote = raw.startsWith('"') ? '"' : raw.startsWith("'") ? "'" : undefined;
+		if (!quote) return { raw, endIndex: index };
+		while (!(raw.length >= 2 && raw.endsWith(quote))) {
+			const piece = args[index + 1];
+			if (piece === undefined) return { unclosed: raw };
+			raw += ` ${args[++index]!}`;
+		}
+		return { raw, endIndex: index };
+	};
 	for (let i = 0; i < args.length; i += 1) {
 		const token = args[i]!;
 		if (token === "--squash") {
@@ -1545,25 +1559,25 @@ export function parseWorktreeMergeArgs(args: readonly string[], lang: StewardLan
 			if (first === undefined || isOptionToken(first)) {
 				return { error: tr(lang, "-m / --message needs a commit message (quote multi-word messages)", "-m / --message 需要提供提交说明（多词消息请用引号括起来）") };
 			}
-			let raw = args[++i]!;
-			const quote = raw.startsWith('"') ? '"' : raw.startsWith("'") ? "'" : undefined;
-			if (quote) {
-				while (!(raw.length >= 2 && raw.endsWith(quote))) {
-					const piece = args[i + 1];
-					// Inside an open quote every token is message text, even one spelled like a flag (`--no-ff`, `-m`): only a missing token means the quote is unclosed.
-					if (piece === undefined) {
-						return { error: tr(lang, `unclosed quote in -m / --message: ${raw}`, `-m / --message 的引号未闭合：${raw}`) };
-					}
-					raw += ` ${args[++i]!}`;
-				}
+			const collected = joinQuoted(args[++i]!, i);
+			// Inside an open quote every token is message text, even one spelled like a flag (`--no-ff`, `-m`): only a missing token means the quote is unclosed.
+			if ("unclosed" in collected) {
+				return { error: tr(lang, `unclosed quote in -m / --message: ${collected.unclosed}`, `-m / --message 的引号未闭合：${collected.unclosed}`) };
 			}
-			const joined = stripMatchingQuotes(raw);
+			i = collected.endIndex;
+			const joined = stripMatchingQuotes(collected.raw);
 			if (!joined) return { error: tr(lang, "-m / --message needs a non-empty commit message", "-m / --message 需要提供非空提交说明") };
 			message = joined;
 			continue;
 		}
 		if (token.startsWith("--message=")) {
-			const val = stripMatchingQuotes(token.slice("--message=".length));
+			// The attached `--message=` value can itself be quoted: `--message="fix typo"` arrives split into `--message="fix` + `typo"`.
+			const collected = joinQuoted(token.slice("--message=".length), i);
+			if ("unclosed" in collected) {
+				return { error: tr(lang, `unclosed quote in --message=: ${collected.unclosed}`, `--message= 的引号未闭合：${collected.unclosed}`) };
+			}
+			i = collected.endIndex;
+			const val = stripMatchingQuotes(collected.raw);
 			if (!val) return { error: tr(lang, "--message= needs a non-empty commit message", "--message= 需要提供非空提交说明") };
 			message = val;
 			continue;
