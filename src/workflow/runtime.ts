@@ -3444,17 +3444,19 @@ export class StewardRuntime {
 				addAutoFile(extra);
 			}
 			const wt = this.worktreeOf(subject.taskId);
+			const isolatedSubjectWt = wt && !isDepartmentWorktree(wt) ? wt : undefined;
+			const reviewWt = isolatedSubjectWt ?? this.host.homeWorktreeOf(subject.target);
 			const contextParts: string[] = [
 				`task=${subject.taskId}`,
 				`author=${authorCodename}(${subject.target})`,
 				...(reviewOfVersion >= 1 ? [`deliverable=v${reviewOfVersion}`] : []),
-				...(wt ? [`worktree=${relative(this.cwd, wt.path) || wt.path} (branch ${wt.branch}, base ${wt.base})`] : []),
+				...(reviewWt ? [`worktree=${relative(this.cwd, reviewWt.path) || reviewWt.path} (branch ${reviewWt.branch}, base ${reviewWt.base})`] : []),
 				...(subject.deliverableDiffStat
 					? [`diff=+${subject.deliverableDiffStat.added}/-${subject.deliverableDiffStat.deleted} (${subject.deliverableDiffStat.files} file(s))`]
 					: []),
 			];
 			const reviewHeader = `[Review target] ${contextParts.join(" · ")}. Lead deliver summary with Accepted / Changes Required / Gaps Found.`;
-			const wtVerifyDir = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : this.cwd;
+			const wtVerifyDir = reviewWt && existsSync(reviewWt.path) ? reviewWt.path : this.cwd;
 			const liveReviewFp = computeWorktreeContentFingerprint(wtVerifyDir);
 			const cachedVerification = readTaskVerification(this.paths, subject.taskId);
 			const validVerificationBlock =

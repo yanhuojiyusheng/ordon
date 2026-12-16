@@ -12,6 +12,7 @@ import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { departmentBy, parentOf } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
 import { shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "../acceptance.js";
+import { resolveTaskDeliveryWorktree } from "../acceptance-pipeline.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { findOutOfScopePaths, formatWriteScopeEntry } from "../brief.js";
 import {
@@ -295,19 +296,23 @@ export function deliverReportForHost(
 	// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 	if (isDone && event.taskId) {
 		const doneTaskId = event.taskId;
+		const preDelivery = !isExplorerDone ? resolveTaskDeliveryWorktree(host, doneTaskId, sender.name) : undefined;
 		const preIsolatedWt = !isExplorerDone ? host.worktreeOf(doneTaskId) : undefined;
 		const hasPreIsolatedWt = Boolean(preIsolatedWt && !isDepartmentWorktree(preIsolatedWt));
 		// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
 		const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
-		cachedDeliverDiff = preDeliverDiff;
+		// Delivery stats for a department manager come from its actual department worktree (it has no isolated task worktree),
+		// while writeScope enforcement and the inline receipt diff stay bound to isolated task worktrees only.
+		const preDeliverStatsDiff =
+			preDeliverDiff ?? (preDelivery?.record ? formatDeliverWorktreeDiffDetailed(preDelivery.record) : undefined);
+		cachedDeliverDiff = preDeliverStatsDiff;
 		const preDeliverCachedVerify = (() => {
 			try {
 				const store = readTaskVerification(host.paths, doneTaskId);
 				if (store.entries.length === 0) return undefined;
 				// Only verification of the exact delivered worktree content counts: entries recorded before later edits are stale,
 				// and failures on an older fingerprint must not poison the verdict once the current content passed.
-				const deliveryRoot =
-					hasPreIsolatedWt && preIsolatedWt && existsSync(preIsolatedWt.path) ? preIsolatedWt.path : host.cwd;
+				const deliveryRoot = preDelivery?.root ?? host.cwd;
 				const liveFingerprint = computeWorktreeContentFingerprint(deliveryRoot);
 				if (!liveFingerprint) return undefined;
 				// Latest run per (relCwd, normalizedCommand) among entries matching the delivered content fingerprint.
@@ -572,9 +577,9 @@ export function deliverReportForHost(
 				}
 				rec.lastReportText = redactCommandSecrets(event.text);
 				rec.reportedDone = true;
-				if (preDeliverDiff?.stat) rec.deliverableDiffStat = preDeliverDiff.stat;
+				if (preDeliverStatsDiff?.stat) rec.deliverableDiffStat = preDeliverStatsDiff.stat;
 				else delete rec.deliverableDiffStat;
-				if (preDeliverDiff?.touchedFiles?.length) rec.deliverableTouchedFiles = preDeliverDiff.touchedFiles.slice(0, 200);
+				if (preDeliverStatsDiff?.touchedFiles?.length) rec.deliverableTouchedFiles = preDeliverStatsDiff.touchedFiles.slice(0, 200);
 				else delete rec.deliverableTouchedFiles;
 				const verifySummary = deliverable ? compactOneLineSummary(deliverable.fields.verification, 60) : undefined;
 				if (verifySummary) rec.deliverableVerifySummary = verifySummary;

@@ -59,21 +59,66 @@ export interface StartAcceptancePipelineOptions {
 	spec?: TaskAcceptanceSpec;
 }
 
-function resolveAcceptanceTargetDir(
+export interface TaskDeliveryWorktree {
+	/** Directory actually holding the delivered content (isolated task worktree, department manager worktree, or cwd). */
+	root: string;
+	/** Backing worktree record when one exists (isolated task worktree or the manager's department main-branch worktree). */
+	record?: WorktreeRecord;
+	/** True only for an isolated per-task worktree (the branch `finish_task(..., merge: true)` merges). */
+	isolated: boolean;
+	/** Repository/base directory used for base-branch drift checks. */
+	targetDir: string;
+	baseBranch?: string;
+}
+
+/**
+ * Resolve the directory where a task's delivered content really lives. Department managers have no isolated task worktree;
+ * their delivery is the department main-branch worktree, so acceptance checks, verification fingerprints and delivery stats
+ * must use that worktree instead of the root cwd.
+ */
+export function resolveTaskDeliveryWorktree(
 	host: RuntimeHost,
-	hooks: Pick<AcceptancePipelineHooks, "resolveWorktreeDepartment">,
 	taskId: string,
-): { targetDir: string; baseBranch?: string } {
+	member?: string,
+): TaskDeliveryWorktree {
 	const wt = host.worktreeOf(taskId);
 	if (wt && !isDepartmentWorktree(wt)) {
-		const deptName = hooks.resolveWorktreeDepartment(wt);
+		const deptName = host.resolveWorktreeDepartment(wt);
 		const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
-		if (deptWt && existsSync(deptWt.path)) {
-			return { targetDir: deptWt.path, ...(wt.base ? { baseBranch: wt.base } : {}) };
-		}
-		return { targetDir: host.cwd, ...(wt.base ? { baseBranch: wt.base } : {}) };
+		const targetDir = deptWt && existsSync(deptWt.path) ? deptWt.path : host.cwd;
+		const root = existsSync(wt.path) ? wt.path : targetDir;
+		return {
+			root,
+			record: wt,
+			isolated: true,
+			targetDir,
+			...(wt.base ? { baseBranch: wt.base } : {}),
+		};
 	}
-	return { targetDir: host.cwd };
+	const target = member ?? host.assignedTasks.get(taskId)?.target;
+	const home = target ? host.homeWorktreeOf(target) : undefined;
+	if (home && existsSync(home.path)) {
+		return {
+			root: home.path,
+			record: home,
+			isolated: false,
+			targetDir: host.cwd,
+			...(home.base ? { baseBranch: home.base } : {}),
+		};
+	}
+	return { root: host.cwd, isolated: false, targetDir: host.cwd };
+}
+
+function resolveAcceptanceTargetDir(
+	host: RuntimeHost,
+	taskId: string,
+	member?: string,
+): { targetDir: string; baseBranch?: string } {
+	const delivery = resolveTaskDeliveryWorktree(host, taskId, member);
+	return {
+		targetDir: delivery.targetDir,
+		...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+	};
 }
 
 function resolveAcceptanceRouteOwner(host: RuntimeHost, rec: AssignedTaskRecord): string {
@@ -114,8 +159,10 @@ export function startAcceptancePipelineForHost(
 	hooks: AcceptancePipelineHooks,
 	options: StartAcceptancePipelineOptions,
 ): void {
-	const { targetDir, baseBranch } = resolveAcceptanceTargetDir(host, hooks, options.taskId);
-	const fp = captureWorktreeFingerprint(options.worktreePath, targetDir, baseBranch);
+	const delivery = resolveTaskDeliveryWorktree(host, options.taskId, options.target);
+	const { targetDir, baseBranch } = delivery;
+	const fingerprintRoot = options.worktreePath ?? delivery.record?.path;
+	const fp = captureWorktreeFingerprint(fingerprintRoot, targetDir, baseBranch);
 	const mode = resolveEffectiveReviewMode(options.spec, host.config.acceptance);
 	let reviewDecision: TaskAcceptanceState["reviewDecision"];
 	let exemptReason: string | undefined;
@@ -161,7 +208,7 @@ export function startAcceptancePipelineForHost(
 	hooks.onChange();
 
 	if (checks.length > 0) {
-		const checkCwd = options.worktreePath && existsSync(options.worktreePath) ? options.worktreePath : targetDir;
+		const checkCwd = fingerprintRoot && existsSync(fingerprintRoot) ? fingerprintRoot : targetDir;
 		void runAcceptanceChecksAndAdvance(host, hooks, options, checkCwd, targetDir, checks).catch((error) => {
 			appendCrashLog({
 				source: "acceptance-pipeline",
@@ -206,8 +253,8 @@ export function observeMemberVerificationForHost(
 	const targetTaskId = rec.reviewOf || rec.taskId;
 	const source: VerificationSource =
 		rec.reviewOf || active.role === "reviewer" ? "reviewer" : "worker";
-	const wt = host.worktreeOf(targetTaskId);
-	const baseRoot = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : host.cwd;
+	const targetRec = rec.reviewOf ? host.assignedTasks.get(targetTaskId) : rec;
+	const baseRoot = resolveTaskDeliveryWorktree(host, targetTaskId, targetRec?.target ?? active.name).root;
 	const canonicalBase = resolve(baseRoot);
 	const canonicalCwd = resolve(event.cwd || baseRoot);
 	if (canonicalCwd !== canonicalBase && !canonicalCwd.startsWith(`${canonicalBase}/`)) {
@@ -357,7 +404,7 @@ async function advanceAcceptanceAfterChecks(
 	) {
 		return;
 	}
-	const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, hooks, taskId).targetDir;
+	const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, taskId, rec.target).targetDir;
 	if (rec.acceptanceState.reviewDecision !== "required") {
 		const mutated = host.mutateAssignedTasks((tasks, markDirty) => {
 			const live = tasks.get(taskId);
@@ -488,7 +535,7 @@ async function dispatchOrQueueAcceptanceReview(
 			return;
 		}
 		const owner = resolveAcceptanceRouteOwner(host, rec);
-		const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, hooks, taskId).targetDir;
+		const resolvedTargetDir = targetDir ?? resolveAcceptanceTargetDir(host, taskId, rec.target).targetDir;
 		const { eligible, idle } = findEligibleAcceptanceReviewers(
 			host,
 			hooks,
@@ -623,10 +670,9 @@ export function onLinkedReviewSettledForAcceptanceForHost(
 		return { state: mutated.value.state };
 	}
 	const rec = mutated.value.rec;
-	const wt = host.worktreeOf(rec.taskId);
-	const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
-	const { targetDir } = resolveAcceptanceTargetDir(host, hooks, rec.taskId);
-	const driftText = computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, mutated.value.state);
+	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
+	const hasWorktree = delivery.isolated;
+	const driftText = computeWorktreeDrift(delivery.record?.path, delivery.targetDir, mutated.value.state);
 	const cardText = formatAcceptanceCard({
 		taskId: rec.taskId,
 		...(rec.title ? { title: rec.title } : {}),
@@ -670,9 +716,9 @@ function emitAcceptanceCardToOwner(
 	state: TaskAcceptanceState,
 	targetDir: string,
 ): void {
-	const wt = host.worktreeOf(rec.taskId);
-	const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
-	const driftText = computeWorktreeDrift(hasWorktree ? wt?.path : undefined, targetDir, state);
+	const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
+	const hasWorktree = delivery.isolated;
+	const driftText = computeWorktreeDrift(delivery.record?.path, targetDir, state);
 	const cardText = formatAcceptanceCard({
 		taskId: rec.taskId,
 		...(rec.title ? { title: rec.title } : {}),
