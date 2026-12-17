@@ -171,6 +171,14 @@ interface RollupTask {
 	reworkRounds: number;
 	/** Exact merged active intervals of the folded rows, so parallelism never counts intra-task gaps as active time. */
 	intervals: Array<[number, number]>;
+	/** Latest non-empty row model seen for this task (optional: older rollup files predate attribution fields). */
+	model?: string;
+	/** Latest non-empty row title seen for this task (optional: older rollup files predate attribution fields). */
+	title?: string;
+	/** First non-empty row parent task id seen for this task (optional: older rollup files predate attribution fields). */
+	parentTaskId?: string;
+	/** First non-empty row root task id seen for this task (optional: older rollup files predate attribution fields). */
+	rootTaskId?: string;
 }
 
 /** Cumulative rollup of the detail rows already folded out of `metrics.jsonl`. */
@@ -260,6 +268,10 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 				rows: num(row.rows),
 				reworkRounds: num(row.reworkRounds),
 				intervals: sanitizeIntervals(row.intervals),
+				...(typeof row.model === "string" && row.model ? { model: row.model } : {}),
+				...(typeof row.title === "string" && row.title.trim() ? { title: row.title.trim() } : {}),
+				...(typeof row.parentTaskId === "string" && row.parentTaskId.trim() ? { parentTaskId: row.parentTaskId.trim() } : {}),
+				...(typeof row.rootTaskId === "string" && row.rootTaskId.trim() ? { rootTaskId: row.rootTaskId.trim() } : {}),
 			});
 		}
 		return { version: 1, tasks };
@@ -288,6 +300,10 @@ export function rollupRows(paths: Pick<StewardPaths, "logs">): TaskMetricRecord[
 			cost: task.cost,
 			worktree: false,
 			retries: task.retries,
+			...(task.model ? { model: task.model } : {}),
+			...(task.title ? { title: task.title } : {}),
+			...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
+			...(task.rootTaskId ? { rootTaskId: task.rootTaskId } : {}),
 			...(task.reworkRounds > 0 ? { foldedReworkRounds: task.reworkRounds } : {}),
 			...(task.intervals.length > 0 ? { foldedIntervals: task.intervals.map(([s, e]) => [s, e] as [number, number]) } : {}),
 		}),
@@ -424,6 +440,10 @@ function compactTaskMetrics(paths: StewardPaths): void {
 					rows: 1,
 					reworkRounds: rework ? 1 : 0,
 					intervals: [[start, end]],
+					...(r.model ? { model: r.model } : {}),
+					...(r.title ? { title: r.title } : {}),
+					...(r.parentTaskId ? { parentTaskId: r.parentTaskId } : {}),
+					...(r.rootTaskId ? { rootTaskId: r.rootTaskId } : {}),
 				});
 				continue;
 			}
@@ -432,6 +452,10 @@ function compactTaskMetrics(paths: StewardPaths): void {
 			prev.role = r.role;
 			prev.department = r.department;
 			prev.status = r.status;
+			if (r.model) prev.model = r.model;
+			if (r.title) prev.title = r.title;
+			if (!prev.parentTaskId && r.parentTaskId) prev.parentTaskId = r.parentTaskId;
+			if (!prev.rootTaskId && r.rootTaskId) prev.rootTaskId = r.rootTaskId;
 			prev.startedAt = Math.min(prev.startedAt, start);
 			prev.finishedAt = Math.max(prev.finishedAt, end);
 			prev.durationMs += num(r.durationMs);

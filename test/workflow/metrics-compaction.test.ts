@@ -126,6 +126,54 @@ it("metrics compaction: a task split across the fold boundary keeps its totals a
 	}
 });
 
+it("metrics compaction: folded rollup rows retain title, model, parentTaskId and rootTaskId attribution", () => {
+	const { readTaskMetrics, rollupRows } = metricsModule;
+	const { stewardPaths } = pathsModule;
+	const dir = mkdtempSync(join(tmpdir(), "steward-metrics-attribution-"));
+	try {
+		const paths = stewardPaths(dir);
+		const allRows: Array<ReturnType<typeof metricRow> & { model: string; parentTaskId: string; rootTaskId: string }> = [];
+		const appendWithAttribution = (fromTask: number, tasks: number) => {
+			for (let task = fromTask; task < fromTask + tasks; task += 1) {
+				for (let round = 1; round <= 4; round += 1) {
+					const row = {
+						...metricRow(round, task),
+						model: `model-${task % 2}`,
+						parentTaskId: `root-${Math.floor(task / 10)}`,
+						rootTaskId: `root-${Math.floor(task / 10)}`,
+					};
+					metricsModule.appendTaskMetric(paths, row);
+					allRows.push(row);
+				}
+			}
+		};
+		// 2080 rows forces a first fold; 120 more tasks forces a second fold merged into the existing rollup.
+		appendWithAttribution(0, 520);
+		appendWithAttribution(520, 120);
+
+		const folded = rollupRows(paths);
+		expect(folded.length, "compaction must actually fold rows").toBeGreaterThan(0);
+		const originals = new Map(allRows.map((row) => [row.taskId, row]));
+		for (const row of folded) {
+			const original = originals.get(row.taskId);
+			expect(row.title, `folded title of ${row.taskId}`).toBe(original?.title);
+			expect(row.model, `folded model of ${row.taskId}`).toBe(original?.model);
+			expect(row.parentTaskId, `folded parentTaskId of ${row.taskId}`).toBe(original?.parentTaskId);
+			expect(row.rootTaskId, `folded rootTaskId of ${row.taskId}`).toBe(original?.rootTaskId);
+		}
+		const byTask = new Map(readTaskMetrics(paths).map((row) => [row.taskId, row]));
+		for (const original of allRows.filter((row) => row.round === 1)) {
+			const row = byTask.get(original.taskId);
+			expect(row?.title, `read title of ${original.taskId}`).toBe(original.title);
+			expect(row?.model, `read model of ${original.taskId}`).toBe(original.model);
+			expect(row?.parentTaskId, `read parentTaskId of ${original.taskId}`).toBe(original.parentTaskId);
+			expect(row?.rootTaskId, `read rootTaskId of ${original.taskId}`).toBe(original.rootTaskId);
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("metrics compaction: a malformed rollup degrades to detail-only reads instead of throwing", () => {
 	const { readTaskMetrics, summarizeTaskMetrics } = metricsModule;
 	const { stewardPaths } = pathsModule;
