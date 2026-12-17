@@ -433,6 +433,16 @@ export function prependBoundedNoteEntries(
 	};
 
 	if (clippedNewest) {
+		// Dropping prior non-empty entries must not be silent: re-clip the newest entry to leave room for the trailing
+		// notice so the reader can tell older notes were discarded (the notice only counts when it actually fits).
+		const hadPrior = existing.some((item) => item.trim().length > 0);
+		const noticeCap = maxChars - (NOTES_TRIM_NOTICE.length + 1);
+		if (hadPrior && noticeCap >= 5) {
+			const clipped = clipFirstNumberedEntry(cleanedEntry, noticeCap);
+			const kept = [clipped];
+			const text = renderWithNewline(kept, true);
+			if (text.length <= maxChars) return { entries: kept, trimmed: true, text };
+		}
 		const kept = [newest];
 		return { entries: kept, trimmed: false, text: renderWithNewline(kept, false) };
 	}

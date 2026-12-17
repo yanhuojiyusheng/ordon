@@ -51,8 +51,8 @@ it("note cap: with one oversized note next to old entries the final text stays w
 		const content = readFileSync(file, "utf8");
 		expect(content.length, `the notes must stay within the cap, actual ${content.length}`).toBeLessThanOrEqual(4_000);
 		expect(content.startsWith("1. 2026-12-01 new entry\n") && content.includes("B".repeat(100)) && !content.includes("old entry: do not touch"), `the newest entry must be kept at 1. and the old one trimmed`).toBeTruthy();
-		// When a single entry fills the entire cap after clipping, no room remains for the notice.
-		expect(!content.includes("(earlier handover notes were trimmed to the cap)"), `trimming only one entry must not write a hint footer`).toBeTruthy();
+		// The newest entry is clipped just enough to leave room for the trailing notice, so dropping the old entry is not silent.
+		expect(content.includes("(earlier handover notes were trimmed to the cap)"), `dropping an old entry must write the trim notice footer: ${content.slice(-120)}`).toBeTruthy();
 		// R-19: both cut points of the head+tail split can break surrogate pairs — the head ends on the high half of one emoji and the tail starts on the low half of another.
 		const wide = join(dir, "w2.md");
 		const entry = `${"x".repeat(1990)}😀${"y".repeat(100)}😀${"z".repeat(1990)}`;
@@ -131,6 +131,31 @@ it("note cap: when old entries are really trimmed the text ends with the hint fo
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+it("note cap: clipped newest entry renders the trim notice when prior non-empty notes were dropped", async () => {
+	const { prependBoundedNoteEntries, NOTES_TRIM_NOTICE, MAX_NOTES_CHARS } = __load0;
+	const longEntry = `new entry\n${"X".repeat(MAX_NOTES_CHARS + 200)}`;
+
+	const dropped = prependBoundedNoteEntries(["old prior note"], longEntry, MAX_NOTES_CHARS);
+	expect(dropped.trimmed, "dropping prior notes while clipping the newest must report trimmed: true").toBe(true);
+	expect(dropped.entries.length, "only the clipped newest entry survives").toBe(1);
+	expect(dropped.text.length, `text plus notice must stay within the cap, actual ${dropped.text.length}`).toBeLessThanOrEqual(MAX_NOTES_CHARS);
+	expect(dropped.text.startsWith("1. new entry\n"), `newest entry must stay at 1.: ${dropped.text.slice(0, 40)}`).toBe(true);
+	expect(dropped.text.trimEnd().endsWith(NOTES_TRIM_NOTICE), `dropped prior notes must render the trim notice: ${dropped.text.slice(-80)}`).toBe(true);
+
+	// Clipping a lone newest entry drops nothing, so no notice may be rendered.
+	const solo = prependBoundedNoteEntries([], longEntry, MAX_NOTES_CHARS);
+	expect(solo.trimmed, "clipping a lone newest entry must not report trimming").toBe(false);
+	expect(!solo.text.includes(NOTES_TRIM_NOTICE), "a lone clipped entry must not render the trim notice").toBe(true);
+	// Whitespace-only prior entries are not real notes, so they do not trigger the notice either.
+	const blanks = prependBoundedNoteEntries(["   ", ""], longEntry, MAX_NOTES_CHARS);
+	expect(blanks.trimmed, "whitespace-only prior entries must not count as dropped notes").toBe(false);
+	expect(!blanks.text.includes(NOTES_TRIM_NOTICE), "whitespace-only prior entries must not render the trim notice").toBe(true);
+	// When the cap is too small for the notice, the hard cap wins and no over-budget footer is appended.
+	const tiny = prependBoundedNoteEntries(["old prior note"], longEntry, 40);
+	expect(tiny.text.length, `tiny cap must still be enforced, actual ${tiny.text.length}`).toBeLessThanOrEqual(40);
+	expect(!tiny.text.includes(NOTES_TRIM_NOTICE), "a notice that cannot fit must not exceed the cap").toBe(true);
 });
 
 it("session compaction: /steward compact refuses running members and resets the dedupe snapshot after compacting an idle one", async () => {
