@@ -1962,6 +1962,126 @@ it("BUG-03 site 3: transferred follow-up drain keeps receiptVersion, receiptsDon
 	}
 });
 
+// ---------------------------------------------------------------- BUG-03 site 4: a transferred settle must release through the shared barrier path
+const drainTransferredOf = (runtime: StewardRuntime) =>
+	(
+		runtime as unknown as {
+			roster: {
+				drainTransferredFollowUpsAndBarriers(
+					deptName: string,
+					transferred: ReadonlyArray<{ taskId: string; previousAssigner: string }>,
+					skipWakeOwner?: string,
+				): number;
+			};
+		}
+	).roster.drainTransferredFollowUpsAndBarriers.bind((runtime as unknown as { roster: object }).roster);
+
+it("BUG-03 site 4: a transferred wait-barrier release filters stale guards and settles the versioned markers it carried", async () => {
+	const f = harness("bug03-site4");
+	try {
+		// The live receipt's guard stays valid (still pending_review at version 1); the stale one belongs to a task that already left pending_review.
+		const live = seedTask(f.paths, {
+			taskId: "t-t4-live",
+			target: "w1",
+			assigner: "m1",
+			state: "pending_review",
+			reportedDone: true,
+			deliverablePath: join(f.dir, "live.md"),
+			deliverableVersion: 1,
+		}).taskId;
+		const stale = seedTask(f.paths, {
+			taskId: "t-t4-stale",
+			target: "w2",
+			assigner: "m1",
+			deliverablePath: join(f.dir, "stale.md"),
+			deliverableVersion: 1,
+		}).taskId;
+		const rt = f.make("sess-bug03-4");
+		try {
+			// Marked after start, exactly like a mid-run commit: a pre-seeded marker would trip the startup recovery sweep instead.
+			markPending(rt, live, 1);
+			markPending(rt, stale, 1);
+			const guard = (taskId: string) => ({
+				category: "deliver" as const,
+				taskId,
+				deliverableVersion: 1,
+				reworkCount: 0,
+				emittedAt: 1,
+			});
+			barriers(rt).arm("m1", [live, stale]);
+			const entry = barriers(rt).get("m1");
+			expect(entry, "precondition: the old assigner holds an armed barrier").toBeDefined();
+			entry!.collected.push(
+				{ from: "w1", taskId: live, department: "docs", text: "live body", receiptVersion: 1, guard: guard(live) },
+				{ from: "w2", taskId: stale, department: "docs", text: "stale body", receiptVersion: 1, guard: guard(stale) },
+			);
+			drainTransferredOf(rt)("docs", [
+				{ taskId: live, previousAssigner: "m1" },
+				{ taskId: stale, previousAssigner: "m1" },
+			]);
+			expect(barriers(rt).has("m1"), "the settled barrier must be released").toBe(false);
+			expect(pendingMarker(f.paths, stale), "a stale receipt must not leave its marker dangling").toBeUndefined();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(f.inserts.length, `the surviving receipt must reach the manager: ${JSON.stringify(f.inserts)}`).toBe(1);
+			expect(f.inserts[0]!.name, "the release goes to the old assigner's sink").toBe("m1");
+			expect(f.inserts[0]!.text, "the live body must ride the released batch").toContain("live body");
+			expect(f.inserts[0]!.text, "the stale body must be filtered out, not re-announced").not.toContain("stale body");
+			expect(pendingMarker(f.paths, live), "a receipt that really left settles its marker").toBeUndefined();
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- BUG-03 site 5: the skip gate suppresses the wake but never the marker settlement
+it("BUG-03 site 5: skipping the org-change actor's own barrier release wakes nobody and still settles the carried markers", async () => {
+	const f = harness("bug03-site5");
+	try {
+		const bossTask = seedTask(f.paths, {
+			taskId: "t-t5-boss",
+			target: "w1",
+			assigner: "boss",
+			deliverablePath: join(f.dir, "boss.md"),
+			deliverableVersion: 1,
+		}).taskId;
+		const memberTask = seedTask(f.paths, {
+			taskId: "t-t5-member",
+			target: "w1",
+			assigner: "m1",
+			deliverablePath: join(f.dir, "member.md"),
+			deliverableVersion: 1,
+		}).taskId;
+		const rt = f.make("sess-bug03-5");
+		try {
+			markPending(rt, bossTask, 1);
+			markPending(rt, memberTask, 1);
+			const drain = drainTransferredOf(rt);
+			// The boss is the org-change actor and is not waiting: its released batch must not interrupt the current turn...
+			barriers(rt).arm("boss", [bossTask]);
+			barriers(rt).get("boss")!.collected.push({ from: "w1", taskId: bossTask, department: "docs", text: "boss body", receiptVersion: 1 });
+			drain("docs", [{ taskId: bossTask, previousAssigner: "boss" }], "boss");
+			expect(barriers(rt).has("boss"), "the settled barrier must still be released").toBe(false);
+			expect(f.bossMsgs.length, `a non-waiting skipped actor must not be woken: ${JSON.stringify(f.bossMsgs)}`).toBe(0);
+			expect(pendingMarker(f.paths, bossTask), "the suppressed batch's marker must settle, or a restart re-announces it").toBeUndefined();
+			// ...and the same gate applied to a member: no wake, no dangling marker either.
+			barriers(rt).arm("m1", [memberTask]);
+			barriers(rt).get("m1")!.collected.push({ from: "w1", taskId: memberTask, department: "docs", text: "member body", receiptVersion: 1 });
+			drain("docs", [{ taskId: memberTask, previousAssigner: "m1" }], "m1");
+			expect(barriers(rt).has("m1")).toBe(false);
+			expect(f.inserts.length, `a non-waiting skipped member must not be woken: ${JSON.stringify(f.inserts)}`).toBe(0);
+			expect(pendingMarker(f.paths, memberTask), "the suppressed member batch must not leave a marker behind").toBeUndefined();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(f.inserts.length + f.bossMsgs.length, "nothing may leak out later either").toBe(0);
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
 // ---------------------------------------------------------------- BUG-11: preserveFollowUps refills by source with guard intact
 it("BUG-11: preserveFollowUps refills failed items into their original batcher with the guard intact", () => {
 	const f = harness("bug11-preserve");

@@ -1364,6 +1364,8 @@ export class RosterController {
 	 * After department creation/transfer hands unfinished tasks to the target department manager:
 	 * 1. Move undelivered buffered receipts for the transferred tasks in the old assigner's `followUpBatcher` into the target department's handover book;
 	 * 2. Settle entries in the old assigner's `waitBarriers` that watch this batch of transferred tasks, so the old barrier does not idle forever on receipts that no longer come back to it.
+	 *    A released entry goes through the shared barrier-release path (guard filtering + versioned marker settlement); the org-change actor itself is
+	 *    never woken mid-turn, but the markers its dropped batch carried still settle so a startup recovery cannot re-announce them.
 	 */
 	private drainTransferredFollowUpsAndBarriers(
 		deptName: string,
@@ -1404,19 +1406,31 @@ export class RosterController {
 			}
 		}
 		for (const entry of this.host.waitBarriers.settle(transferredIds, "transferred")) {
+			// The task id this barrier itself just collected: a batch can carry ends from different assigners, so a caller-supplied id could mislabel the
+			// receipt metadata and the durable handover entry (same convention as `notifyWaitersTaskEnded`).
+			const taskId = entry.collected.at(-1)?.taskId ?? "";
 			if (skipWakeOwner && entry.owner === skipWakeOwner) {
 				const isWaiting =
 					entry.owner === "boss"
 						? this.host.bossState === "waiting"
 						: this.host.tracker.get(entry.owner)?.state === "waiting";
-				if (!isWaiting) continue;
+				if (!isWaiting) {
+					// The org-change actor is mid-turn, so its released text must not interrupt them; but the batch is gone for good, so every versioned
+					// marker it carried settles here — otherwise a restart would re-announce a notice that was deliberately suppressed (a stale
+					// copy settles too, so no ledger marker can dangle).
+					const markers: QueuedFollowUp[] = [];
+					for (const receipt of entry.collected) {
+						if (receipt.taskId && receipt.receiptVersion !== undefined) {
+							markers.push({ text: receipt.text, taskId: receipt.taskId, receiptVersion: receipt.receiptVersion });
+						}
+					}
+					if (markers.length > 0) this.host.settleReceiptMarkers?.(markers);
+					continue;
+				}
 			}
-			if (entry.owner === "boss") {
-				this.host.announceToBoss(entry.text, false);
-			} else {
-				const dept = this.host.team.members[entry.owner]?.department;
-				this.host.deliverMemberDirect(entry.owner, entry.text, { department: dept });
-			}
+			// Shared barrier-release helper: it drops stale guards, merges the surviving batch, carries receiptVersion/receiptsDone/guard through a real
+			// routing point (session insert or the durable handover book) and settles each marker only once the text really left this process.
+			this.host.deliverBarrierRelease(entry, taskId);
 		}
 		return drained;
 	}
