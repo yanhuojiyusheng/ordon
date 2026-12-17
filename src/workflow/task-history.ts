@@ -561,48 +561,54 @@ export function patchTaskHistoryWorktreeStatus(
 	for (;;) {
 		try {
 			withPathLock(paths, HISTORY_LOCK_FILE, () => {
-				let raw: string;
-				try {
-					raw = readFileSync(paths.taskHistory, "utf8");
-				} catch {
-					return;
-				}
-				const lines = raw.split("\n").filter((l) => l.trim().length > 0);
-				let changed = false;
-				const nextLines = lines.map((line) => {
-					const parsed = parseHistoryLine(line);
-					if (!parsed || parsed.taskId !== cleanId) return line;
-					const nextRec: TaskHistoryRecord = { ...parsed };
-					let rowChanged = false;
-					if (patch.mergedAt !== undefined) {
-						nextRec.mergedAt = Math.floor(patch.mergedAt);
-						delete nextRec.droppedUnmergedAt;
-						rowChanged = true;
-					} else if (patch.droppedUnmergedAt !== undefined && nextRec.mergedAt === undefined) {
-						nextRec.droppedUnmergedAt = Math.floor(patch.droppedUnmergedAt);
-						rowChanged = true;
+				// Rows may still live in the team-root legacy file, which readers merge before the current file; patch both under the
+				// same history lock so a legacy-only (or duplicated) record never reports patched=false with a stale status.
+				const legacyFile = legacyLogFile(paths, "task-history.jsonl");
+				const historyFiles = legacyFile !== paths.taskHistory ? [legacyFile, paths.taskHistory] : [paths.taskHistory];
+				for (const historyFile of historyFiles) {
+					let raw: string;
+					try {
+						raw = readFileSync(historyFile, "utf8");
+					} catch {
+						continue;
 					}
-					if (patch.dismissedFindings && patch.dismissedFindings.length > 0) {
-						const cleanIncoming = patch.dismissedFindings.map((f) => ({
-							ref: redactCommandSecrets(f.ref),
-							reason: redactCommandSecrets(f.reason),
-							...(f.at !== undefined ? { at: f.at } : {}),
-						}));
-						const merged = mergeDismissedFindings(nextRec.dismissedFindings, cleanIncoming);
-						if (merged) {
-							nextRec.dismissedFindings = merged;
+					const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+					let changed = false;
+					const nextLines = lines.map((line) => {
+						const parsed = parseHistoryLine(line);
+						if (!parsed || parsed.taskId !== cleanId) return line;
+						const nextRec: TaskHistoryRecord = { ...parsed };
+						let rowChanged = false;
+						if (patch.mergedAt !== undefined) {
+							nextRec.mergedAt = Math.floor(patch.mergedAt);
+							delete nextRec.droppedUnmergedAt;
+							rowChanged = true;
+						} else if (patch.droppedUnmergedAt !== undefined && nextRec.mergedAt === undefined) {
+							nextRec.droppedUnmergedAt = Math.floor(patch.droppedUnmergedAt);
 							rowChanged = true;
 						}
-					}
-					if (rowChanged) {
-						changed = true;
-						return JSON.stringify(nextRec);
-					}
-					return line;
-				});
-				if (!changed) return;
-				replaceTaskHistoryAtomic(paths.taskHistory, `${nextLines.join("\n")}\n`);
-				updated = true;
+						if (patch.dismissedFindings && patch.dismissedFindings.length > 0) {
+							const cleanIncoming = patch.dismissedFindings.map((f) => ({
+								ref: redactCommandSecrets(f.ref),
+								reason: redactCommandSecrets(f.reason),
+								...(f.at !== undefined ? { at: f.at } : {}),
+							}));
+							const merged = mergeDismissedFindings(nextRec.dismissedFindings, cleanIncoming);
+							if (merged) {
+								nextRec.dismissedFindings = merged;
+								rowChanged = true;
+							}
+						}
+						if (rowChanged) {
+							changed = true;
+							return JSON.stringify(nextRec);
+						}
+						return line;
+					});
+					if (!changed) continue;
+					replaceTaskHistoryAtomic(historyFile, `${nextLines.join("\n")}\n`);
+					updated = true;
+				}
 			}, { timeoutMs: 0 });
 			return updated;
 		} catch (error) {
