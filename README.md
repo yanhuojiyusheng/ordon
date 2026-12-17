@@ -397,27 +397,28 @@ Outcomes of the two review rounds and their verification live in the [review/clo
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm check          # type checks, lint, unit tests, doc assertions, strip-types direct-run check (terse output by default, full detail on failure)
-pnpm check:verbose  # like pnpm check but prints every passing detail (equivalent to PI_UNIT_VERBOSE=1 pnpm check)
-pnpm typecheck      # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
-pnpm lint           # Biome over the TypeScript and JavaScript in src/, test/ and scripts/
-pnpm unit           # the whole Vitest suite (= vitest run; pass test files or a -t keyword filter, details via PI_UNIT_VERBOSE=1)
-pnpm check:docs     # doc assertions (pass --verbose / -v for every passing detail)
-pnpm analyze:tokens # analyse .pi/steward/teams/<name>/logs/token-trace.jsonl (accepts --sessions / --file / --json)
-pnpm probe:roles    # really spawn a rack subprocess and assert reviewer gets no write and manager can dispatch
-pnpm probe:bili     # really spawn a rack subprocess and check Bili tool admission with an isolated extension fixture
-pnpm probe:insert   # really spawn a rack subprocess and verify a followUp inserted mid-task is accepted and both complete
-pnpm probe:generation # really spawn a rack subprocess and verify a re-hired namesake's old session is really disposed (no generation-reuse)
-pnpm probe:reply    # really spawn a rack subprocess and verify a receipt only appends a custom_message and triggers no extra model turn within 3s
-pnpm probe:terminal # really spawn a rack subprocess and verify a member throwing this turn settles the report as failed with the error text
-pnpm e2e            # run the whole loop for real inside tmux
-pnpm dev            # pi -e .
+pnpm check             # type checks, lint, unit tests, doc assertions, strip-types direct-run check (terse output by default, full detail on failure)
+pnpm check:verbose     # like pnpm check but prints every passing detail (cross-platform wrapper that sets PI_UNIT_VERBOSE=1)
+pnpm typecheck         # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
+pnpm lint              # Biome over the TypeScript and JavaScript in src/, test/ and scripts/
+pnpm unit              # the whole Vitest suite (= vitest run --configLoader native; pass test files or -t <keyword>, details via PI_UNIT_VERBOSE=1; alias: pnpm test, watch mode: pnpm test:watch)
+pnpm check:docs        # doc assertions (pass `-- --verbose` or `-- -v` for every passing detail)
+pnpm check:strip-types # verify rack.ts and its direct .ts value-import chain load under node --experimental-strip-types
+pnpm analyze:tokens    # analyse .pi/steward/teams/<name>/logs/token-trace.jsonl (accepts `-- --cwd / --team / --file / --sessions / --top / --json`)
+pnpm probe:roles       # spawn a real rack subprocess and verify tool declarations for all four roles plus reviewer report escalation (needs model credentials)
+pnpm probe:bili        # spawn a real rack subprocess and check Bili tool admission & non-bili env isolation with isolated fixtures (no model credentials needed)
+pnpm probe:insert      # spawn a real rack subprocess and verify a followUp inserted mid-task is accepted and both complete (needs model credentials)
+pnpm probe:generation  # spawn a real rack subprocess and verify a re-hired namesake's old session is really disposed (needs model credentials)
+pnpm probe:reply       # spawn a real rack subprocess and verify a receipt only appends a custom_message and triggers no extra model turn within 3s (needs model credentials)
+pnpm probe:terminal    # spawn a real rack subprocess and verify a member throwing this turn settles the report as failed with the error text (needs model credentials)
+pnpm e2e               # run the whole loop for real inside tmux (needs tmux and model credentials)
+pnpm dev               # pi -e .
 ```
 
-All unit tests live under [`test/`](test/) as `*.test.ts` grouped by functional domain (Vitest 4), and `pnpm unit` is `vitest run`: the whole suite by default, or specified files (`pnpm unit test/workflow/task-model-tree.test.ts`) or a `-t <keyword>` title filter. Vitest uses `pool: "forks"` fork isolation — SQLite file locks, `process.chdir`, spawn and signal races are steadiest in a dedicated process pool. Its fork count is adaptive: standalone runs scale with CPU/RAM, while checkouts under the project's isolated `.pi/steward` worktrees take a quarter of that budget (at least 1 worker, never more than standalone), so parallel `pnpm check` runs do not oversubscribe a low-budget host; `PI_UNIT_WORKERS` overrides either path. Async failures are never swallowed: an un-awaited rejection reddens that file and the whole `pnpm unit` run, so there is no silent "it finished but asserted nothing". `pnpm unit` and `pnpm check:docs` are terse by default (summary only on success, skipped items still shown, full detail on failure); set `PI_UNIT_VERBOSE=1` for detail (shortcut `pnpm check:verbose`, the same switch puts Vitest in verbose reporter mode and turns `silent` off). Tests that need model responses always use local fixtures (a temporary `PI_CODING_AGENT_DIR` plus a local openai-completions endpoint) and never rely on real credentials or any `*_API_KEY` in the environment.
+All unit tests live under [`test/`](test/) as `*.test.ts` grouped by functional domain (Vitest 4), and `pnpm unit` (alias `pnpm test`) runs `vitest run --configLoader native`: the whole suite by default, or specified files (`pnpm unit test/workflow/task-model-tree.test.ts`) or a `-t <keyword>` title filter (`pnpm test:watch` runs Vitest in watch mode). Vitest uses `pool: "forks"` fork isolation — SQLite file locks, `process.chdir`, spawn and signal races are steadiest in a dedicated process pool. Its fork count is adaptive: standalone runs scale with CPU/RAM, while checkouts under the project's isolated `.pi/steward` worktrees take a quarter of that budget (at least 1 worker, never more than standalone), so parallel `pnpm check` runs do not oversubscribe a low-budget host; `PI_UNIT_WORKERS` overrides either path. Async failures are never swallowed: an un-awaited rejection reddens that file and the whole `pnpm unit` run, so there is no silent "it finished but asserted nothing". `pnpm unit` and `pnpm check:docs` are terse by default (summary only on success, skipped items still shown, full detail on failure); set `PI_UNIT_VERBOSE=1` for detail (cross-platform shortcut `pnpm check:verbose`, the same switch puts Vitest in verbose reporter mode and turns `silent` off). Tests that need model responses always use local fixtures (a temporary `PI_CODING_AGENT_DIR` plus a local openai-completions endpoint) and never rely on real credentials or any `*_API_KEY` in the environment.
 
 [CI](.github/workflows/ci.yml) runs `pnpm check` on pull requests and `master` updates, needing no model credentials. [Nightly TUI E2E](.github/workflows/nightly.yml) runs daily and can be triggered manually on the default branch. It installs Python 3 and tmux and calls OpenAI `gpt-5.4` with the repository secret `OPENAI_API_KEY`; a missing secret records the skip reason.
 
-`pnpm e2e` starts pi inside a temporary project with tmux, then asserts 29 behaviours covering the boss creating a root task, the first hire approval and roster join, the status bar and footer for a normal and a 56-column terminal, and a member fixing a demo README and delivering a report. When `--keep DIR` is passed, the demo project is created in a new subdirectory of DIR. Any failed assertion exits with code 1.
+`pnpm e2e` starts pi inside a temporary project with tmux, then asserts 29 behaviours covering the boss creating a root task, the first hire approval and roster join, the status bar and footer for a normal and a 56-column terminal, and a member fixing a demo README and delivering a report. Pass `--keep DIR` (e.g. `pnpm e2e -- --keep DIR` or `python3 scripts/e2e-tui.py --keep DIR`) to create the demo project in a new subdirectory of DIR, or `--lang zh|en` to pin the UI language. Any failed assertion exits with code 1.
 
-`python3 scripts/e2e-tui.py --selfcheck` validates the criteria and approval keystrokes offline, using simulated tmux output and approval state.
+`python3 scripts/e2e-tui.py --selfcheck` validates the criteria and approval keystrokes offline, using simulated tmux output and approval state (`--preflight` validates the 29-check assertion registry offline).

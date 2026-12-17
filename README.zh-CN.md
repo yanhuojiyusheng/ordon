@@ -391,31 +391,32 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 
 两轮审查的处理结果及对应验证见 [结案表](docs/REVIEW-RESOLUTION.md)。`pnpm check:docs` 校验编号和断言引用。
 
-## Develop
+## 开发
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm check          # 类型检查、lint、单测、文档断言、strip-types 直跑校验（默认精简输出，失败时完整展开）
-pnpm check:verbose  # 同 pnpm check，展开全部通过明细（等价于 PI_UNIT_VERBOSE=1 pnpm check）
-pnpm typecheck      # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
-pnpm lint           # Biome 检查 src/、test/ 和 scripts/ 中的 TypeScript 和 JavaScript
-pnpm unit           # 整套 Vitest 单测（= vitest run；可传测试文件或 -t 关键字筛选，明细看 PI_UNIT_VERBOSE=1）
-pnpm check:docs     # 文档断言（传 --verbose / -v 展开全部通过明细）
-pnpm analyze:tokens # 分析 .pi/steward/teams/<name>/logs/token-trace.jsonl（可传 --sessions / --file / --json）
-pnpm probe:roles    # 真起 rack 子进程，断言 reviewer 拿不到 write、manager 能派活
-pnpm probe:bili     # 真起 rack 子进程，用隔离的扩展夹具检查 Bili 工具放行
-pnpm probe:insert   # 真起 rack 子进程，验证成员跑活时再插一条 followUp 不被拒、两条都跑完
-pnpm probe:generation # 真起 rack 子进程，验证解雇同名重招时旧会话真被 dispose（换代次不复用旧会话）
-pnpm probe:reply    # 真起 rack 子进程，验证回执只追加 custom_message、3 秒内不额外触发一轮模型
-pnpm probe:terminal # 真起 rack 子进程，验证成员这轮抛出时报告落 failed 并带错误文本
-pnpm e2e            # tmux 里真跑一遍闭环
-pnpm dev            # pi -e .
+pnpm check             # 类型检查、lint、单测、文档断言、strip-types 直跑校验（默认精简输出，失败时完整展开）
+pnpm check:verbose     # 同 pnpm check，展开全部通过明细（跨平台封装，自动设置 PI_UNIT_VERBOSE=1）
+pnpm typecheck         # tsc --noEmit && tsc -p tsconfig.test.json --noEmit
+pnpm lint              # Biome 检查 src/、test/ 和 scripts/ 中的 TypeScript 和 JavaScript
+pnpm unit              # 整套 Vitest 单测（= vitest run --configLoader native；可传测试文件或 -t <关键字> 筛选，明细看 PI_UNIT_VERBOSE=1；别名 pnpm test，监听模式 pnpm test:watch）
+pnpm check:docs        # 文档断言（透传 `-- --verbose` 或 `-- -v` 展开全部通过明细）
+pnpm check:strip-types # 校验 rack.ts 及其直接 .ts 值导入链可在 node --experimental-strip-types 下直跑
+pnpm analyze:tokens    # 分析 .pi/steward/teams/<name>/logs/token-trace.jsonl（支持 `-- --cwd / --team / --file / --sessions / --top / --json`）
+pnpm probe:roles       # 真起 rack 子进程，校验四个角色的工具集声明与 reviewer 越级 report 上报（需模型凭证）
+pnpm probe:bili        # 真起 rack 子进程，用隔离夹具检查 Bili 工具放行与非 Bili 进程环境隔离（无需模型凭证）
+pnpm probe:insert      # 真起 rack 子进程，验证成员跑活时再插一条 followUp 不被拒、两条都跑完（需模型凭证）
+pnpm probe:generation  # 真起 rack 子进程，验证解雇同名重招时旧会话真被 dispose（需模型凭证）
+pnpm probe:reply       # 真起 rack 子进程，验证回执只追加 custom_message、3 秒内不额外触发一轮模型（需模型凭证）
+pnpm probe:terminal    # 真起 rack 子进程，验证成员这轮抛出时报告落 failed 并带错误文本（需模型凭证）
+pnpm e2e               # tmux 里真跑一遍闭环（需 tmux 与模型凭证）
+pnpm dev               # pi -e .
 ```
 
-单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit` 即 `vitest run`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.test.ts`）或用 `-t <关键字>` 按标题筛选。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。其 fork 数量自适应：独立运行时按 CPU/内存预算伸缩，位于项目隔离目录 `.pi/steward` 下 worktree 中的检出只使用该预算的四分之一（至少 1 个 worker，且不超过独立运行上限），避免并行运行 `pnpm check` 压垮预算有限的主机；`PI_UNIT_WORKERS` 可覆盖两种路径的默认值。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。
+单测全部在 [`test/`](test/) 下按功能域写成 `*.test.ts`（Vitest 4），`pnpm unit`（别名 `pnpm test`）运行 `vitest run --configLoader native`：默认整套跑，也可只跑指定文件（`pnpm unit test/workflow/task-model-tree.test.ts`）或用 `-t <关键字>` 按标题筛选（监听模式用 `pnpm test:watch`）。Vitest 用 `pool: "forks"` 的 fork 进程隔离——SQLite 文件锁、`process.chdir`、spawn 与信号竞态在独立进程池里最稳。其 fork 数量自适应：独立运行时按 CPU/内存预算伸缩，位于项目隔离目录 `.pi/steward` 下 worktree 中的检出只使用该预算的四分之一（至少 1 个 worker，且不超过独立运行上限），避免并行运行 `pnpm check` 压垮预算有限的主机；`PI_UNIT_WORKERS` 可覆盖两种路径的默认值。异步失败不会被吞掉：未 `await` 的拒绝会让该文件连同整套 `pnpm unit` 一起红，不存在「跑完了但其实没断言」的静默通过。`pnpm unit` 与 `pnpm check:docs` 默认精简输出（通过时仅打印汇总，跳过项照常显示，失败时完整展开），排查明细时设 `PI_UNIT_VERBOSE=1`（跨平台快捷命令 `pnpm check:verbose`，同一开关也会把 Vitest 切到 verbose reporter 并关掉 `silent`）。需要模型响应的单测一律使用本地夹具（临时 `PI_CODING_AGENT_DIR` + 本地 openai-completions 端点），不依赖真实凭据与环境里的任意 `*_API_KEY`。
 
 [CI](.github/workflows/ci.yml) 在 PR 和 `master` 更新时运行 `pnpm check`，无需模型凭证。[Nightly TUI E2E](.github/workflows/nightly.yml) 每天运行，也可在默认分支手动触发。它安装 Python 3 和 tmux，并使用仓库 Secret `OPENAI_API_KEY` 调用 OpenAI `gpt-5.4`。缺少 Secret 时会记录跳过原因。
 
-`pnpm e2e` 用 tmux 在临时项目里启动 Pi，然后断言 29 项行为，涵盖 boss 建立根任务、首次雇佣审批和入册、普通及 56 列终端的状态条与页脚，以及成员修正演示 README 并提交报告。传入 `--keep DIR` 时，演示项目建在 DIR 的新子目录内。任一断言失败时退出码为 1。
+`pnpm e2e` 用 tmux 在临时项目里启动 Pi，然后断言 29 项行为，涵盖 boss 建立根任务、首次雇佣审批和入册、普通及 56 列终端的状态条与页脚，以及成员修正演示 README 并提交报告。可通过 `--keep DIR`（如 `pnpm e2e -- --keep DIR` 或 `python3 scripts/e2e-tui.py --keep DIR`）把演示项目建在 DIR 的新子目录内，也支持 `--lang zh|en` 固定界面语言。任一断言失败时退出码为 1。
 
-`python3 scripts/e2e-tui.py --selfcheck` 可离线验证判据和审批按键，使用模拟的 tmux 输出及审批状态。
+`python3 scripts/e2e-tui.py --selfcheck` 可离线验证判据和审批按键，使用模拟的 tmux 输出及审批状态（`--preflight` 可离线校验 29 项断言注册表）。
