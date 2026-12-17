@@ -1766,7 +1766,9 @@ export class WorktreeCoordinator {
 			if (!cleaned.ok) {
 				return { ok: false, message: `Failed to drop experimental scratch worktree ${scratchId}: ${cleaned.reason ?? "unknown"}` };
 			}
-			if (removeHeldLockFile(lockPath, release)) release = undefined;
+			// removeHeldLockFile always releases the held lock exactly once (even when it returns false), so never release it again in `finally`.
+			removeHeldLockFile(lockPath, release);
+			release = undefined;
 			return {
 				ok: true,
 				message: `Dropped experimental scratch worktree ${scratchId} (branch ${current.branch || "none"}).`,
@@ -1801,7 +1803,9 @@ export class WorktreeCoordinator {
 				const cleaned = removeWorktree(current, { force: true, teamName: this.paths.teamName });
 				if (cleaned.ok) {
 					removed.push(current.taskId);
-					if (removeHeldLockFile(lockPath, release)) release = undefined;
+					// removeHeldLockFile always releases the held lock exactly once (even when it returns false), so never release it again in `finally`.
+					removeHeldLockFile(lockPath, release);
+					release = undefined;
 				} else {
 					failed.push(`${current.taskId}: ${cleaned.reason ?? "cleanup failed"}`);
 				}
