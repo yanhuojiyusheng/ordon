@@ -109,6 +109,50 @@ it("guard blocks env assignments, wrapper prefixes, compound statements, nested 
 	}
 });
 
+it("guard blocks command wrappers, find -exec, and process substitutions", () => {
+	const commands = [
+		"time git push origin main",
+		"time -p git push origin main",
+		"timeout 10 git push origin main",
+		"timeout 10s git push origin main",
+		"timeout -s KILL 5 git push origin main",
+		"timeout --preserve-status 10 git push origin main",
+		"timeout 10 -- git push origin main",
+		"nice -n 5 git push origin main",
+		"nice -n5 git push origin main",
+		"nice -5 git push origin main",
+		"setsid git push origin main",
+		"setsid -f git push origin main",
+		"stdbuf -o0 git push origin main",
+		"stdbuf -o 0 -e L git push origin main",
+		"ionice -c3 git push origin main",
+		"ionice -c 3 -n 7 git push origin main",
+		"xargs git push origin main",
+		"xargs -0 -n 1 git push origin main",
+		"xargs -I{} git push origin main",
+		"chrt -f 99 git push origin main",
+		"taskset -c 0-3 git push origin main",
+		"taskset 0x3 git push origin main",
+		"watch -n1 git push origin main",
+		"watch -n 1 'git push origin main'",
+		"watch -x git -C . push origin main",
+		"bash -c \"time git push origin main\"",
+		"timeout 10 nice -n 5 git push origin main",
+		"sudo timeout 10 git push origin main",
+		"find . -name '*.ts' -exec git push origin main \\;",
+		"find . -exec git push {} +",
+		"find . -execdir git -C . push origin main \\;",
+		"find . -exec bash -c 'git push origin main' \\;",
+		"cat <(git push origin main)",
+		"echo hi >(git push origin main)",
+		"diff <(git status) <(git -c k=v push origin main)",
+		"bash -c \"cat <(timeout 10 git push origin main)\"",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
 it("guard does not flag normal verification and inspection commands", () => {
 	const commands = [
 		"git status",
@@ -136,6 +180,22 @@ it("guard does not flag normal verification and inspection commands", () => {
 		"echo '`git push origin main`'",
 		"echo \"\\$(git push origin main)\"",
 		"sudo -u root git status",
+		"time pnpm test",
+		"timeout 10 pnpm check",
+		"nice -n 5 pnpm test",
+		"setsid pnpm test",
+		"stdbuf -o0 pnpm test",
+		"ionice -c3 pnpm test",
+		"xargs rg \"git push\" src/",
+		"xargs -n 1 git status",
+		"chrt -f 99 pnpm test",
+		"taskset -c 0-3 pnpm test",
+		"watch -n1 git status",
+		"watch -n1 'pnpm test'",
+		"find . -name '*.ts' -exec echo 'git push' \\;",
+		"find . -exec rg 'git push' src \\;",
+		"cat <(git status)",
+		"echo 'cat <(git push origin main)'",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
@@ -152,6 +212,10 @@ it("acceptance strict normalization rejects git push bypasses and accepts ordina
 		"\"git\" push origin main",
 		"KEY=VAL git push origin main",
 		"echo \"$(git push origin main)\"",
+		"timeout 10 git push origin main",
+		"nice -n 5 git push origin main",
+		"cat <(git push origin main)",
+		"find . -exec git push origin main \\;",
 	];
 	for (const check of bypasses) {
 		expect(() => normalizeTaskAcceptanceStrict({ checks: [check] }), `strict check must refuse: ${check}`).toThrow(
@@ -164,7 +228,16 @@ it("acceptance strict normalization rejects git push bypasses and accepts ordina
 
 it("acceptance lenient normalization drops bypassing checks when reading persisted tasks", () => {
 	const spec = normalizeTaskAcceptanceLenient({
-		checks: ["git -c k=v push", "git status", "/usr/bin/git push origin main", "git -c core.quotepath=false diff"],
+		checks: [
+			"git -c k=v push",
+			"git status",
+			"/usr/bin/git push origin main",
+			"timeout 10 git push origin main",
+			"watch -n1 git push origin main",
+			"cat <(git push origin main)",
+			"find . -exec git push origin main \\;",
+			"git -c core.quotepath=false diff",
+		],
 	});
 	expect(spec?.checks).toEqual(["git status", "git -c core.quotepath=false diff"]);
 });
@@ -176,6 +249,10 @@ it("verification trust classification refuses bypassing commands but keeps clean
 		"git --git-dir=dir push origin main",
 		"env -u FOO git push origin main",
 		"sudo git push origin main",
+		"timeout 10 git push origin main",
+		"watch -n1 git push origin main",
+		"cat <(git push origin main)",
+		"find . -exec git push origin main \\;",
 	]) {
 		expect(isTrustworthyVerificationCommand(command), `must not trust: ${command}`).toBe(false);
 	}
@@ -192,12 +269,15 @@ it("bg_task command validation rejects git push bypasses and accepts normal back
 		"/usr/bin/git push origin main",
 		"\"git\" push origin main",
 		"bash -lc 'git push origin main'",
+		"timeout 10 git push origin main",
+		"xargs git push origin main",
+		"cat <(git push origin main)",
 	]) {
 		const result = validateBgTaskCommand(command);
 		expect(result.ok, `must refuse: ${command}`).toBe(false);
 		if (!result.ok) expect(result.reason).toContain("git push");
 	}
-	for (const command of ["pnpm check", "git status", "git diff --stat"]) {
+	for (const command of ["pnpm check", "git status", "git diff --stat", "timeout 10 pnpm check"]) {
 		const result = validateBgTaskCommand(command);
 		expect(result.ok, `must allow: ${command}`).toBe(true);
 	}

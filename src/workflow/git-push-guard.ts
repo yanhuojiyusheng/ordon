@@ -13,9 +13,11 @@
  * - rewritten command names and subcommands (`/usr/bin/git`, `C:\Program Files\Git\bin\git.exe`,
  *   `git.exe`, `"git"`, `'git'`, `"gi"t`, `g\it`, `git "push"`, `git p\ush`);
  * - leading env assignments and wrapper prefixes (`KEY=VAL`, `env`, `env -u FOO`, `command -p`,
- *   `exec`, `nohup`, `sudo ...`), compound commands separated by `;` `&&` `||` `|` `&` newline,
- *   nested shell `-c` strings, and command substitutions (`$(...)` including nesting, and
- *   backticks) outside single quotes — single-quoted substitutions do not expand in POSIX shells.
+ *   `exec`, `nohup`, `sudo ...`, `time`, `timeout`, `nice`, `setsid`, `stdbuf`, `ionice`, `xargs`,
+ *   `chrt`, `taskset`, `watch`), `find -exec`/`-execdir`/`-ok`/`-okdir`, compound commands separated
+ *   by `;` `&&` `||` `|` `&` newline, nested shell `-c` strings, and command/process substitutions
+ *   (`$(...)` including nesting, backticks, `<( )`, `>( )`) outside single quotes — single-quoted
+ *   substitutions do not expand in POSIX shells.
  *
  * Normal commands stay unaffected: `git status`, `git diff`, `git log --grep=push`,
  * `git commit -m "push"`, `echo "git push"`, `rg "git push"`, `KEY=VAL pnpm test`, etc.
@@ -52,6 +54,26 @@ const GIT_GLOBAL_VALUE_OPTIONS = new Set([
 const GIT_GLOBAL_ATTACHED_PREFIXES = ["-c", "-C"];
 /** `env` options that consume a following value. */
 const ENV_VALUE_OPTIONS = new Set(["-u", "--unset", "-C", "--chdir"]);
+/** `xargs` options that consume a following value. */
+const XARGS_VALUE_OPTIONS = new Set([
+	"-a",
+	"--arg-file",
+	"-d",
+	"--delimiter",
+	"-E",
+	"--eof",
+	"-I",
+	"--replace",
+	"-L",
+	"--max-lines",
+	"-n",
+	"--max-args",
+	"-P",
+	"--max-procs",
+	"-s",
+	"--max-chars",
+	"--process-slot-var",
+]);
 /** `sudo` options that consume a following value. */
 const SUDO_VALUE_OPTIONS = new Set([
 	"-u",
@@ -188,6 +210,14 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 			i = found.end - 1;
 			continue;
 		}
+		if ((ch === "<" || ch === ">") && next === "(") {
+			// Process substitution (`<(cmd)` / `>(cmd)`) runs its body as a command.
+			const found = extractParenSubstitution(input, i + 2);
+			substitutions.push(found.inner);
+			current += SUBSTITUTION_PLACEHOLDER;
+			i = found.end - 1;
+			continue;
+		}
 		if (ch === "`") {
 			const found = extractBacktickSubstitution(input, i + 1);
 			substitutions.push(found.inner);
@@ -299,6 +329,11 @@ function isShellExecutable(word: string): boolean {
 /** Whether a token looks like the `-c` flag or a combined short flag containing `c` (e.g. `-lc`). */
 function isDashCFlag(token: string): boolean {
 	return /^-[A-Za-z]*c[A-Za-z]*$/.test(token);
+}
+
+/** Quote shell tokens so re-scanning them yields the same simple-command words. */
+function joinShellTokens(tokens: readonly string[]): string {
+	return tokens.map((token) => `'${token.replace(/'/g, "'\\''")}'`).join(" ");
 }
 
 /** Check one simple-command segment for a `git push` invocation. */
@@ -414,6 +449,259 @@ function segmentRunsGitPush(segment: string): boolean {
 		}
 		if (token === "eval") {
 			return commandContainsGitPush(tokens.slice(i + 1).join(" "));
+		}
+		if (token === "time") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-o" || opt === "--output" || opt === "-f" || opt === "--format") {
+					i += 2;
+					continue;
+				}
+				if (/^--(output|format)=/.test(opt) || /^-[of].+/.test(opt)) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "timeout") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-s" || opt === "--signal" || opt === "-k" || opt === "--kill-after") {
+					i += 2;
+					continue;
+				}
+				if (opt.startsWith("--signal=") || opt.startsWith("--kill-after=")) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			// DURATION positional, then an optional `--` before COMMAND.
+			if (i < tokens.length) i += 1;
+			if (tokens[i] === "--") i += 1;
+			continue;
+		}
+		if (token === "nice") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-n" || opt === "--adjustment") {
+					i += 2;
+					continue;
+				}
+				if (/^--adjustment=/.test(opt) || /^-n.+/.test(opt) || /^-\d/.test(opt)) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "setsid") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "stdbuf") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-i" || opt === "-o" || opt === "-e" || opt === "--input" || opt === "--output" || opt === "--error") {
+					i += 2;
+					continue;
+				}
+				if (/^--(input|output|error)=/.test(opt) || /^-[ioe].+/.test(opt)) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "ionice") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-c" || opt === "--class" || opt === "-n" || opt === "--classdata") {
+					i += 2;
+					continue;
+				}
+				if (/^--(class|classdata)=/.test(opt) || /^-[cn].+/.test(opt)) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "xargs") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (XARGS_VALUE_OPTIONS.has(opt)) {
+					i += 2;
+					continue;
+				}
+				if (
+					/^--(arg-file|delimiter|eof|max-args|max-chars|max-lines|max-procs|process-slot-var|replace)=/.test(opt) ||
+					/^-[aEdILnPs].+/.test(opt)
+				) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			continue;
+		}
+		if (token === "chrt") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (
+					opt === "-T" ||
+					opt === "--sched-runtime" ||
+					opt === "-P" ||
+					opt === "--sched-period" ||
+					opt === "-D" ||
+					opt === "--sched-deadline"
+				) {
+					i += 2;
+					continue;
+				}
+				if (/^--(sched-runtime|sched-period|sched-deadline)=/.test(opt)) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			// PRIORITY positional.
+			if (i < tokens.length) i += 1;
+			continue;
+		}
+		if (token === "taskset") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			// MASK / CPU-LIST positional.
+			if (i < tokens.length) i += 1;
+			continue;
+		}
+		if (token === "watch") {
+			i += 1;
+			while (i < tokens.length) {
+				const opt = tokens[i]!;
+				if (opt === "--") {
+					i += 1;
+					break;
+				}
+				if (opt === "-n" || opt === "--interval" || opt === "--equexit") {
+					i += 2;
+					continue;
+				}
+				if (/^--(interval|equexit)=/.test(opt) || /^-n.+/.test(opt)) {
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1) {
+					i += 1;
+					continue;
+				}
+				break;
+			}
+			// `watch` hands its remaining arguments to a shell.
+			return i < tokens.length && commandContainsGitPush(tokens.slice(i).join(" "));
+		}
+		if (commandBasename(token) === "find") {
+			for (let k = i + 1; k < tokens.length; k++) {
+				const t = tokens[k]!;
+				if (t !== "-exec" && t !== "-execdir" && t !== "-ok" && t !== "-okdir") continue;
+				let end = k + 1;
+				while (end < tokens.length && tokens[end] !== ";" && tokens[end] !== "+") end += 1;
+				if (commandContainsGitPush(joinShellTokens(tokens.slice(k + 1, end)))) return true;
+				k = end;
+			}
+			return false;
 		}
 		break;
 	}
