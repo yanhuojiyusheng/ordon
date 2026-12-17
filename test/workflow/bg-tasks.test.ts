@@ -9,12 +9,15 @@ import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
 import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
+import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import {
 	BG_TASK_MAX_CONCURRENT_PER_OWNER,
 	extractBgCheckSummary,
 	validateBgTaskCommand,
 } from "../../src/workflow/bg-tasks.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { findReusableVerificationPass } from "../../src/workflow/verification.ts";
+import { readTaskVerification } from "../../src/workflow/verification-store.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -276,6 +279,78 @@ it("concurrent merge tainting: merging a worktree into root succeeds and taints 
 	expect(receipt).toContain("working tree changed mid-run");
 	expect(receipt).toContain(`merged ${task.taskId}`);
 	expect(receipt).toContain("1 additional commit");
+});
+
+it("task-bound bg_task records verification only when the worktree content fingerprint is unchanged", async () => {
+	const dir = freshGitRepo("bg-verify-drift");
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-verify-drift",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		writeFileSync(join(wtDir, "feature.ts"), "export const added = 42;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+
+	const task = await rt.createTask("w1", "Add feature file", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const wt = rt.worktreeOf(task.taskId);
+	expect(wt, "isolated task worktree must exist").toBeDefined();
+
+	const command = 'node -e "setTimeout(function(){}, 500)"';
+	const unchangedFp = computeWorktreeContentFingerprint(wt!.path);
+	expect(unchangedFp).toBeTruthy();
+
+	// 1) Unchanged content across the bg run: PASS is recorded and reusable for the exact fingerprint.
+	const clean = rt.runBgTask("boss", { action: "start", command, taskId: task.taskId });
+	expect(clean.ok, clean.text).toBe(true);
+	await waitFor(
+		() => rt.runBgTask("boss", { action: "status", id: clean.task!.id }).task?.status === "passed",
+		5_000,
+	);
+	let entries = readTaskVerification(rt.paths, task.taskId).entries;
+	expect(entries.some((e) => e.source === "bg" && e.ok && e.fingerprint === unchangedFp)).toBe(true);
+	expect(findReusableVerificationPass(entries, command, unchangedFp, ".")).toBeDefined();
+
+	// 2) Worktree mutated + committed mid-run: no ledger entry may be written for the new fingerprint.
+	bossPayloads.length = 0;
+	const drifted = rt.runBgTask("boss", { action: "start", command, taskId: task.taskId });
+	expect(drifted.ok, drifted.text).toBe(true);
+	writeFileSync(join(wt!.path, "mid-run.ts"), "export const midRun = true;\n", "utf8");
+	gitIn(wt!.path, "add", "mid-run.ts");
+	gitIn(wt!.path, "commit", "-m", "mid-run commit");
+	const driftedFp = computeWorktreeContentFingerprint(wt!.path);
+	expect(driftedFp).toBeTruthy();
+	expect(driftedFp).not.toBe(unchangedFp);
+	await waitFor(
+		() => rt.runBgTask("boss", { action: "status", id: drifted.task!.id }).task?.status === "passed",
+		5_000,
+	);
+	await waitFor(() => bossPayloads.some((p) => p.includes(`[BG TASK COMPLETE] ${drifted.task!.id}`)));
+	entries = readTaskVerification(rt.paths, task.taskId).entries;
+	expect(findReusableVerificationPass(entries, command, driftedFp, ".")).toBeUndefined();
+	expect(entries.some((e) => e.fingerprint === driftedFp)).toBe(false);
+	const driftedReceipt = bossPayloads.find((p) => p.includes(`[BG TASK COMPLETE] ${drifted.task!.id}`))!;
+	expect(driftedReceipt).toContain("Verification not recorded");
 });
 
 it("Manager bg_task RPC + permissions + wait gate + empty-team draftToolGate", async () => {

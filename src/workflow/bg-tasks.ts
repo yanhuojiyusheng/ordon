@@ -88,6 +88,8 @@ export interface BgTaskView {
 	startCommit?: string;
 	startFullCommit?: string;
 	startDirty?: boolean;
+	/** SHA-256 worktree content fingerprint captured when the bg task started (guards verification ledger writes against mid-run drift). */
+	startFingerprint?: string;
 	endBranch?: string;
 	endCommit?: string;
 	endFullCommit?: string;
@@ -113,6 +115,8 @@ export interface BgTaskStartInput {
 	timeoutSeconds?: number;
 	/** Optional sandboxed command argv (e.g. from `shellGate()` during empty-team bootstrap or read-only manager mode). */
 	sandboxArgv?: string[];
+	/** Worktree content fingerprint captured at start (computed by runtime.ts; rejecting verification writes after mid-run drift). */
+	startFingerprint?: string;
 }
 
 export interface BgTaskActionResult {
@@ -474,6 +478,7 @@ function toView(task: InternalBgTask): BgTaskView {
 		...(task.startCommit ? { startCommit: task.startCommit } : {}),
 		...(task.startFullCommit ? { startFullCommit: task.startFullCommit } : {}),
 		...(task.startDirty !== undefined ? { startDirty: task.startDirty } : {}),
+		...(task.startFingerprint ? { startFingerprint: task.startFingerprint } : {}),
 		...(task.endBranch ? { endBranch: task.endBranch } : {}),
 		...(task.endCommit ? { endCommit: task.endCommit } : {}),
 		...(task.endFullCommit ? { endFullCommit: task.endFullCommit } : {}),
@@ -666,6 +671,7 @@ export class BgTaskManager {
 			...(snapshot.commit ? { startCommit: snapshot.commit } : {}),
 			...(snapshot.fullCommit ? { startFullCommit: snapshot.fullCommit } : {}),
 			...(snapshot.dirty !== undefined ? { startDirty: snapshot.dirty } : {}),
+			...(input.startFingerprint ? { startFingerprint: input.startFingerprint } : {}),
 			taintedByMerge: false,
 			taintReasons: [],
 			logFile,

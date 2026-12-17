@@ -2878,6 +2878,7 @@ export class StewardRuntime {
 	private handleBgTaskComplete(event: BgTaskCompletionEvent): void {
 		if (this.closing || this.stopped) return;
 		const { task, receiptText } = event;
+		let notifiedReceipt = receiptText;
 		if (
 			task.taskId &&
 			!task.taintedByMerge &&
@@ -2885,7 +2886,9 @@ export class StewardRuntime {
 			isTrustworthyVerificationCommand(task.command)
 		) {
 			const fp = computeWorktreeContentFingerprint(task.dir);
-			if (fp) {
+			const commitMatches = !task.startFullCommit || !task.endFullCommit || task.startFullCommit === task.endFullCommit;
+			const fingerprintMatches = Boolean(fp && task.startFingerprint && fp === task.startFingerprint);
+			if (fp && task.startFingerprint && commitMatches && fingerprintMatches) {
 				const bgSummary = extractBgCheckSummary(`${task.command}\n${receiptText}`, task.exitCode);
 				recordTaskVerification(this.paths, task.taskId, {
 					command: task.command,
@@ -2900,6 +2903,9 @@ export class StewardRuntime {
 					...(task.logFile ? { logPath: relative(this.cwd, task.logFile) } : {}),
 					at: task.finishedAt ?? Date.now(),
 				});
+			} else if (fp && task.startFingerprint && (!commitMatches || !fingerprintMatches)) {
+				// The worktree content changed mid-run: never record a PASS/FAIL for content the command did not execute.
+				notifiedReceipt = `${receiptText}\n[steward] Verification not recorded: worktree content changed while ${task.id} was running.`;
 			}
 		}
 		if (this.completedBgReceiptIds.has(task.id) || this.acknowledgedBgTasks.has(task.id)) return;
@@ -2920,9 +2926,9 @@ export class StewardRuntime {
 				toLabel: "boss",
 				messageKind: "system",
 				...(task.taskId ? { taskId: task.taskId } : {}),
-				summary: receiptText,
+				summary: notifiedReceipt,
 			});
-			this.announceToBoss(receiptText, bgFailed, {
+			this.announceToBoss(notifiedReceipt, bgFailed, {
 				taskId: task.id,
 				settlesTask: true,
 				deferrable: !bgFailed,
@@ -2938,9 +2944,9 @@ export class StewardRuntime {
 				messageKind: "system",
 				...(task.taskId ? { taskId: task.taskId } : {}),
 				department: task.ownerDepartment || undefined,
-				summary: receiptText,
+				summary: notifiedReceipt,
 			});
-			this.deliverReceipt(task.owner, receiptText, {
+			this.deliverReceipt(task.owner, notifiedReceipt, {
 				taskId: task.id,
 				from: "steward",
 				department: task.ownerDepartment,
@@ -3118,6 +3124,7 @@ export class StewardRuntime {
 			}
 		}
 
+		const startFingerprint = boundTaskId ? computeWorktreeContentFingerprint(targetDir) : undefined;
 		const started = this.bgTasks.start({
 			owner,
 			...(member?.department ? { ownerDepartment: member.department } : {}),
@@ -3127,6 +3134,7 @@ export class StewardRuntime {
 			dir: targetDir,
 			dirLabel,
 			...(boundTaskId ? { taskId: boundTaskId } : {}),
+			...(startFingerprint ? { startFingerprint } : {}),
 			...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 			...(sandboxArgv ? { sandboxArgv } : {}),
 		});
