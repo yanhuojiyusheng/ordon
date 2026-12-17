@@ -2,7 +2,7 @@
  * Host-side atomic storage for per-task content-addressed worktree verification results.
  *
  * Stored under `.pi/steward/teams/<name>/verification/<safeTaskId>.json` (M13-redacted, bounded to
- * `MAX_VERIFICATION_ENTRIES` newest entries, deduplicated per `(relCwd, normalizedCommand)`).
+ * `MAX_VERIFICATION_ENTRIES` newest entries, deduplicated per `(relCwd, normalizedCommand, fingerprint)`).
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -92,18 +92,21 @@ export function recordTaskVerification(
 	};
 
 	const current = readTaskVerification(paths, taskId);
-	const priorSameCmd = current.entries.find(
-		(existing) => existing.relCwd === sanitized.relCwd && existing.normalizedCommand === sanitized.normalizedCommand,
-	);
-	if (priorSameCmd && priorSameCmd.fingerprint === sanitized.fingerprint) {
+	// Dedupe per content fingerprint: identical content folds into repeat counters, while a run on changed
+	// content keeps its own entry so prior run counts/durations survive summarizeVerificationStats totals
+	// (and cross-ledger duplicate detection) instead of being erased by the latest revision's replace.
+	const sameKey = (existing: WorktreeVerificationEntry): boolean =>
+		existing.relCwd === sanitized.relCwd &&
+		existing.normalizedCommand === sanitized.normalizedCommand &&
+		existing.fingerprint === sanitized.fingerprint;
+	const priorSameContent = current.entries.find(sameKey);
+	if (priorSameContent) {
 		// Keep the first run's durationMs and accumulate every repeat separately so total = first + repeats.
-		sanitized.repeatCount = (priorSameCmd.repeatCount ?? 0) + 1;
-		sanitized.repeatDurationMs = (priorSameCmd.repeatDurationMs ?? 0) + sanitized.durationMs;
-		sanitized.durationMs = priorSameCmd.durationMs;
+		sanitized.repeatCount = (priorSameContent.repeatCount ?? 0) + 1;
+		sanitized.repeatDurationMs = (priorSameContent.repeatDurationMs ?? 0) + sanitized.durationMs;
+		sanitized.durationMs = priorSameContent.durationMs;
 	}
-	const deduped = current.entries.filter(
-		(existing) => !(existing.relCwd === sanitized.relCwd && existing.normalizedCommand === sanitized.normalizedCommand),
-	);
+	const deduped = current.entries.filter((existing) => !sameKey(existing));
 	deduped.push(sanitized);
 	const next: WorktreeVerificationLedger = {
 		version: 1,

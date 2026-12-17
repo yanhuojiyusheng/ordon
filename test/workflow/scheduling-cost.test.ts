@@ -32,6 +32,7 @@ import {
 	readAllTaskVerifications,
 	readTaskVerification,
 	recordTaskVerification,
+	summarizeVerificationStats,
 } from "../../src/workflow/verification-store.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { buildTeam, freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
@@ -287,7 +288,8 @@ describe("verification-store repeat execution tracking", () => {
 		const all = readAllTaskVerifications(proj.paths);
 		expect(all).toHaveLength(2);
 
-		// Fingerprint changes -> repeat counters reset for the new content
+		// Fingerprint changes -> the new content gets its own entry with fresh repeat counters,
+		// while the prior revision's entry (and its accumulated counts) is preserved.
 		recordTaskVerification(proj.paths, "t-100", {
 			command: "pnpm exec tsc --noEmit",
 			relCwd: ".",
@@ -299,8 +301,44 @@ describe("verification-store repeat execution tracking", () => {
 			at: 5000,
 		});
 		const afterChange = readTaskVerification(proj.paths, "t-100");
-		expect(afterChange.entries[0]!.repeatCount).toBeUndefined();
-		expect(afterChange.entries[0]!.repeatDurationMs).toBeUndefined();
+		expect(afterChange.entries).toHaveLength(2);
+		const priorRevision = afterChange.entries.find((e) => e.fingerprint === "fp-aaa");
+		expect(priorRevision?.durationMs).toBe(4200);
+		expect(priorRevision?.repeatCount).toBe(2);
+		expect(priorRevision?.repeatDurationMs).toBe(8000);
+		const newContent = afterChange.entries.find((e) => e.fingerprint === "fp-bbb");
+		expect(newContent?.repeatCount).toBeUndefined();
+		expect(newContent?.repeatDurationMs).toBeUndefined();
+		expect(newContent?.durationMs).toBe(4000);
+	});
+
+	it("keeps prior run counts and durations when the same command re-runs on changed content", () => {
+		const proj = freshProject("sched-verify-rerun");
+		const record = (fingerprint: string, durationMs: number, at: number) => {
+			recordTaskVerification(proj.paths, "t-200", {
+				command: "pnpm test",
+				relCwd: ".",
+				fingerprint,
+				ok: true,
+				exitCode: 0,
+				durationMs,
+				source: "worker",
+				at,
+			});
+		};
+		// 3 revisions of the same command (one of them re-run identically) must not collapse to the latest run.
+		record("fp-1", 5000, 1000);
+		record("fp-1", 4000, 2000);
+		record("fp-2", 6000, 3000);
+		record("fp-3", 7000, 4000);
+
+		const ledger = readTaskVerification(proj.paths, "t-200");
+		expect(ledger.entries).toHaveLength(3);
+		const stats = summarizeVerificationStats(ledger);
+		expect(stats.totalVerifyRuns).toBe(4);
+		expect(stats.totalVerifyDurationMs).toBe(22_000);
+		expect(stats.duplicateVerifyRuns).toBe(1);
+		expect(stats.duplicateVerifyDurationMs).toBe(4000);
 	});
 
 	it("finish_task folds verification aggregates into task history before clearing the ledger", async () => {
