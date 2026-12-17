@@ -394,6 +394,44 @@ it("failed pause write does not resurrect a pause after another foreground pause
 	expect(a.runtime.isPaused, "A must adopt B's newer resumed state").toBe(false);
 	b.reload();
 	expect(b.isPaused, "B must remain unpaused").toBe(false);
+	a.release();
+});
+
+it("a failed resume clear does not resurrect the pause after another foreground resumes", async () => {
+	const fixture = freshGitProject("pause-failed-clear-resume");
+	buildTeam(fixture);
+	const a = await busyTeam(fixture.dir, "sess-failed-clear-a", "work paused before a failing clear");
+	expect((await a.runtime.pauseWork("A pauses before the failing resume")).ok).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: the pause is on disk").toBe(true);
+
+	const b = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-failed-clear-b", deliverToBoss: () => {} }));
+	stubPool(b);
+	b.start();
+	expect(b.isPaused, "precondition: B reads the shared pause").toBe(true);
+
+	// A's resume clear fails while another process holds the state lock: A stays paused in memory with the failure awaiting retry.
+	const releaseLock = holdStateLock(fixture.paths.locks);
+	let failed: { ok: boolean; message: string } | undefined;
+	try {
+		failed = await a.runtime.resumeWork();
+	} finally {
+		releaseLock();
+	}
+	expect(failed?.ok, `the clear must fail while the lock is held: ${JSON.stringify(failed)}`).toBe(false);
+	expect(a.runtime.isPaused, "A stays paused in memory after the failed clear").toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "the shared pause file is still there").toBe(true);
+
+	// B resumes for real: pause.json is removed and a resume tombstone is stamped.
+	expect((await b.resumeWork()).ok, `B's resume succeeds once the lock is free: ${JSON.stringify(b.isPaused)}`).toBe(true);
+	expect(existsSync(pauseStateFile(fixture.paths)), "precondition: B removed the shared pause file").toBe(false);
+
+	// A's next reload retries the failed clear as a compare-and-write: against B's tombstone the stale retry must be
+	// abandoned (adopting the resumed truth) instead of rewriting pause.json and re-pausing the whole team.
+	a.runtime.reload();
+	expect(existsSync(pauseStateFile(fixture.paths)), "the failed clear must not resurrect the pause after B's resume").toBe(false);
+	expect(a.runtime.isPaused, "A adopts B's newer resumed state").toBe(false);
+	b.reload();
+	expect(b.isPaused, "B must remain unpaused").toBe(false);
 	b.stop();
 	a.release();
 });

@@ -2377,7 +2377,9 @@ export class StewardRuntime {
 		} catch (error) {
 			// // The in-memory pause/resume flow still works without the file, but the caller must tell the user: this state dies with the session.
 			this.pausePersistFailure = pausePersistMessage(error);
-			if (!clearWholeFile && expectedBaseline === undefined) {
+			// * Every failed write needs a baseline for the next retry's compare-and-write, including a failed clear: without it a retry would
+			// * blindly rewrite the paused snapshot after another foreground already resumed (foreign tombstone) and resurrect the pause.
+			if (expectedBaseline === undefined) {
 				this.pausePersistBaseline = {
 					pauseContent: this.readOptionalPauseFile(file),
 					tombstoneContent: this.readOptionalPauseFile(tombstone),
