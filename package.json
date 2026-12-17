@@ -22,7 +22,7 @@
 	},
 	"scripts": {
 		"check": "pnpm typecheck && pnpm lint && pnpm unit && pnpm check:docs && pnpm check:strip-types",
-		"check:verbose": "PI_UNIT_VERBOSE=1 pnpm check",
+		"check:verbose": "node -e \"process.env.PI_UNIT_VERBOSE='1'; process.exitCode = require('node:child_process').spawnSync('pnpm check', { shell: true, stdio: 'inherit' }).status ?? 1\"",
 		"typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
 		"lint": "biome lint src test scripts",
 		"e2e": "python3 scripts/e2e-tui.py",
