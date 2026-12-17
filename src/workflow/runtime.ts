@@ -1635,7 +1635,15 @@ export class StewardRuntime {
 		if (candidates.size === 0) return settled;
 		// // The ledger generation can only be matched from the `tasks.json` snapshot of the same taskId: `AssignedTaskRecord` itself carries no member generation
 		// // (`assignerGeneration` is the dispatcher's; comparing it would swap the two sides).
-		const generations = new Map(readTasks(this.paths).map((task) => [task.taskId, task.generation]));
+		// // An unreadable ledger must not throw out of `stopWork`: by now `roster.stopWork` has already cleared the stopped rows, and the pause snapshot is the
+		// // only thing left to prune — so degrade to an empty map (warn + skip this gate's fallback) instead of aborting the wrap-up and leaving cancelled
+		// // tasks resumable on disk.
+		let generations = new Map<string, number>();
+		try {
+			generations = new Map(readTasks(this.paths).map((task) => [task.taskId, task.generation]));
+		} catch (error) {
+			this.options.onWarning?.(`Task ledger unreadable; settling stop without the ledger generation gate: ${(error as Error).message}`);
+		}
 		for (const [name, snapshotGeneration] of candidates) {
 			// // Skip one by one rather than returning: when another stop all interrupts this stop, entries already computed stay effective.
 			// // What this gates is a **whole-process** shutdown (`stopped`/`closing`, when no state is written any more); "the target of this stop" does not rely on this field,

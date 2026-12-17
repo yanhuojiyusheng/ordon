@@ -457,12 +457,20 @@ const eStopScenario = (tag: string) => {
 	]);
 	saveTeam(paths, team);
 	const inserts: MemberMessage[] = [];
+	const warnings: string[] = [];
 	const started = new Map<string, WaitSignal>([
 		["w1", waitSignal()],
 		["w2", waitSignal()],
 		["w3", waitSignal()],
 	]);
-	const runtime = new StewardRuntime({ cwd: dir, sessionId: `sess-e-${tag}`, deliverToBoss: () => {}, onWarning: () => {} });
+	const runtime = new StewardRuntime({
+		cwd: dir,
+		sessionId: `sess-e-${tag}`,
+		deliverToBoss: () => {},
+		onWarning: (message) => {
+			warnings.push(message);
+		},
+	});
 	runtime.tracker.hydrate();
 	runtime.pool.setMemberDir = async () => {};
 	runtime.pool.releaseMemberDir = async () => {};
@@ -482,7 +490,7 @@ const eStopScenario = (tag: string) => {
 		});
 		return { status: "failed", text: "", error: "cancelled" };
 	};
-	return { paths, runtime, inserts, started, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+	return { paths, runtime, inserts, warnings, started, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 };
 
 it("E: after /steward stop in the paused state, reset relies on the pause snapshot (5 positive / 9 negative cases, no blanket interrupted clearing)", async () => {
@@ -928,5 +936,40 @@ it("E: after /steward stop in the paused state, reset relies on the pause snapsh
 		}
 	}
 
+	}
+});
+
+it("E-corrupt-ledger: stop must settle a paused member and prune the pause snapshot even when tasks.json becomes unreadable mid-stop", async () => {
+	const s = eStopScenario("corrupt-ledger");
+	try {
+		// Talk-only pause: the stop has no ledger rows to clear, so the roster's own stop succeeds and the pause snapshot is the only state left to prune.
+		s.runtime.tracker.begin("w1");
+		const paused = await s.runtime.pauseWork("E corrupt ledger");
+		expect(paused.ok && paused.pausedMembers.includes("w1"), `setup: w1 should be paused: ${JSON.stringify(paused)}`).toBeTruthy();
+		expect(s.runtime.tracker.get("w1")?.state, "setup: w1 should be interrupted").toBe("interrupted");
+
+		// The ledger turns unreadable inside the stop window (after the roster's own ledger snapshot, before the close-out reads it):
+		// `settlePausedAfterStop` used to throw out of `stopWork` here, cancelling pause snapshot pruning after the stop already succeeded.
+		const realAbort = s.runtime.pool.abort.bind(s.runtime.pool);
+		s.runtime.pool.abort = async (member: string) => {
+			writeFileSync(s.paths.tasks, "{corrupt-json", "utf8");
+			return realAbort(member);
+		};
+
+		const stopped = await s.runtime.stopWork("w1");
+		expect(stopped.ok, `stop w1 must succeed (degrade, not throw) with an unreadable ledger: ${JSON.stringify(stopped)}`).toBeTruthy();
+		const after = s.runtime.tracker.get("w1");
+		expect(after?.state === "idle" && after?.note === NOTE_STOPPED, `w1 must still settle to idle + stopped, actual ${JSON.stringify(after)}`).toBeTruthy();
+		expect(
+			internals(s.runtime).pausedTalkMembers.length === 0 && internals(s.runtime).pausedTasks.length === 0 && internals(s.runtime).retryMembers.size === 0,
+			`the pause snapshot must be pruned despite the unreadable ledger, actual ${JSON.stringify({ talk: internals(s.runtime).pausedTalkMembers, tasks: internals(s.runtime).pausedTasks.length, retry: internals(s.runtime).retryMembers.size })}`,
+		).toBeTruthy();
+		expect(s.runtime.hasPausedTasks(), "stop must not leave resumable paused work behind").toBe(false);
+		expect(
+			s.warnings.some((message) => message.includes("settling stop without the ledger generation gate")),
+			`the degraded settle must warn through onWarning, actual ${JSON.stringify(s.warnings)}`,
+		).toBeTruthy();
+	} finally {
+		s.cleanup();
 	}
 });
