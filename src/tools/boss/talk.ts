@@ -56,6 +56,14 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 					isError: true,
 				};
 			}
+			const target = String(params.target ?? "").trim();
+			if (!target) {
+				return {
+					content: [{ type: "text", text: "talk target cannot be empty" }],
+					details: { ok: false, status: "blocked" },
+					isError: true,
+				};
+			}
 			const checked = validateTalkText(params.text);
 			if (!checked.ok) {
 				return {
@@ -66,7 +74,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			}
 			const team = typeof runtime.reload === "function" ? runtime.reload() : runtime.team;
 			if (team) {
-				const crossLevelBlocked = checkBossDirectCommandGate(team, params.target, "talk", params.overrideManager);
+				const crossLevelBlocked = checkBossDirectCommandGate(team, target, "talk", params.overrideManager);
 				if (crossLevelBlocked) {
 					return {
 						content: [{ type: "text", text: crossLevelBlocked }],
@@ -76,7 +84,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				}
 			}
 			try {
-				const result = await runtime.sendTalk("boss", params.target, checked.text, params.taskId, signal);
+				const result = await runtime.sendTalk("boss", target, checked.text, params.taskId, signal);
 				if (!result.ok) {
 					return {
 						content: [{ type: "text", text: result.message }],
