@@ -1517,8 +1517,10 @@ const regexCanStartAt = (text, index) => {
  * is skipped as well (that copy belongs to the human i18n track, not to the prompt SSOT). Only the literal `Error(`
  * call is exempt: other helper wrappers — `fail("…")`, `new TypeError("…")`, `assert("…")` — are deliberately **not**
  * exempt, so they surface as false positives instead of quietly loosening the gate.
- * Fail-closed: a string / template / regex / comment / interpolation that does not close before EOF is pushed to
- * `broken` (the caller asserts on it) rather than skipped, so a half-parsed file can never make the gate green.
+ * Fail-closed: a string / template / regex / block comment / interpolation that does not close before EOF is pushed
+ * to `broken` (the caller asserts on it) rather than skipped, so a half-parsed file can never make the gate green.
+ * A `//` line comment is the one exception: reaching EOF without a trailing newline still ends it legally, so its
+ * frame is dropped instead of being misreported as an unterminated block comment.
  */
 const stringLiteralsOf = (text) => {
 	const literals = [];
@@ -1651,6 +1653,8 @@ const stringLiteralsOf = (text) => {
 			if (frame.braces > 0) broken.push({ kind: "unterminated template interpolation", start: frame.start });
 			continue;
 		}
+		// A line comment ends at the newline or at EOF: a file without a trailing newline is legal, not half-parsed.
+		if (frame.kind === "line") continue;
 		const kind =
 			frame.kind === "string"
 				? "unterminated string literal"
