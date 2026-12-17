@@ -210,8 +210,8 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 			i = found.end - 1;
 			continue;
 		}
-		if ((ch === "<" || ch === ">") && next === "(") {
-			// Process substitution (`<(cmd)` / `>(cmd)`) runs its body as a command.
+		if (quote === 0 && (ch === "<" || ch === ">") && next === "(") {
+			// Process substitution (`<(cmd)` / `>(cmd)`) runs its body only outside quotes; inside "..." it is literal text.
 			const found = extractParenSubstitution(input, i + 2);
 			substitutions.push(found.inner);
 			current += SUBSTITUTION_PLACEHOLDER;
@@ -356,7 +356,8 @@ function segmentRunsGitPush(segment: string): boolean {
 		skipAssignmentsAndKeywords();
 		const token = tokens[i];
 		if (token === undefined) return false;
-		if (token === "env") {
+		const wrapper = commandBasename(token);
+		if (wrapper === "env") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -422,12 +423,12 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "nohup") {
+		if (wrapper === "nohup") {
 			i += 1;
 			if (tokens[i] === "--") i += 1;
 			continue;
 		}
-		if (token === "sudo") {
+		if (wrapper === "sudo") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -450,7 +451,7 @@ function segmentRunsGitPush(segment: string): boolean {
 		if (token === "eval") {
 			return commandContainsGitPush(tokens.slice(i + 1).join(" "));
 		}
-		if (token === "time") {
+		if (wrapper === "time") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -474,7 +475,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "timeout") {
+		if (wrapper === "timeout") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -501,7 +502,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			if (tokens[i] === "--") i += 1;
 			continue;
 		}
-		if (token === "nice") {
+		if (wrapper === "nice") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -525,7 +526,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "setsid") {
+		if (wrapper === "setsid") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -541,7 +542,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "stdbuf") {
+		if (wrapper === "stdbuf") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -565,7 +566,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "ionice") {
+		if (wrapper === "ionice") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -589,7 +590,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "xargs") {
+		if (wrapper === "xargs") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -616,7 +617,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "chrt") {
+		if (wrapper === "chrt") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -649,13 +650,24 @@ function segmentRunsGitPush(segment: string): boolean {
 			if (i < tokens.length) i += 1;
 			continue;
 		}
-		if (token === "taskset") {
+		if (wrapper === "taskset") {
 			i += 1;
+			let consumedCpuList = false;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
 				if (opt === "--") {
 					i += 1;
 					break;
+				}
+				if (opt === "-c" || opt === "--cpu-list") {
+					consumedCpuList = true;
+					i += 2;
+					continue;
+				}
+				if (opt.startsWith("--cpu-list=") || /^-c.+/.test(opt)) {
+					consumedCpuList = true;
+					i += 1;
+					continue;
 				}
 				if (opt.startsWith("-") && opt.length > 1) {
 					i += 1;
@@ -663,11 +675,11 @@ function segmentRunsGitPush(segment: string): boolean {
 				}
 				break;
 			}
-			// MASK / CPU-LIST positional.
-			if (i < tokens.length) i += 1;
+			// Positional MASK only when `-c` / `--cpu-list` did not already supply the CPU list.
+			if (!consumedCpuList && i < tokens.length) i += 1;
 			continue;
 		}
-		if (token === "watch") {
+		if (wrapper === "watch") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;

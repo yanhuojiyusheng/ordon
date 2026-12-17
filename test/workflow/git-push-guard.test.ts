@@ -147,6 +147,11 @@ it("guard blocks command wrappers, find -exec, and process substitutions", () =>
 		"echo hi >(git push origin main)",
 		"diff <(git status) <(git -c k=v push origin main)",
 		"bash -c \"cat <(timeout 10 git push origin main)\"",
+		"taskset -c0 git push origin main",
+		"taskset --cpu-list=0-3 git push origin main",
+		"taskset 0x1 git push origin main",
+		"/usr/bin/timeout 10 git push origin main",
+		"/usr/bin/env -u FOO /usr/bin/xargs git push",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
@@ -196,6 +201,10 @@ it("guard does not flag normal verification and inspection commands", () => {
 		"find . -exec rg 'git push' src \\;",
 		"cat <(git status)",
 		"echo 'cat <(git push origin main)'",
+		"echo \"<(git push origin main)\"",
+		"rg \"<(git push)\" src/",
+		"taskset -c0 pnpm test",
+		"taskset --cpu-list=0-3 pnpm test",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
