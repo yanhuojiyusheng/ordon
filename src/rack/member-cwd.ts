@@ -37,7 +37,7 @@ export function toRelativeIfInside(filePath: string, baseDir: string): string {
 	const rawBase = baseDir.trim();
 	if (!rawFile || !rawBase) return filePath;
 	const rel = relative(canonicalPath(rawBase), canonicalPath(rawFile));
-	if (!rel || rel === "." || rel.startsWith("..") || isAbsolute(rel)) return filePath;
+	if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)) return filePath;
 	return rel.replace(/\\/g, "/");
 }
 
