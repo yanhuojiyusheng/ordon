@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { bossBufferOwnerFile, stewardPaths } from "../../src/project/paths.ts";
 import { alignDepartments } from "../../src/team/department.ts";
 import { ensureDirs, loadTeam, saveTeam, hireMembers } from "../../src/team/team.ts";
+import { FOLLOWUP_STEER_THRESHOLD } from "../../src/workflow/followup-batch.ts";
 import { handoverFile, loadHandover } from "../../src/workflow/handover.ts";
 import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
 import { deliverableFileHash } from "../../src/workflow/deliverable.ts";
@@ -2001,6 +2002,39 @@ it("BUG-11: preserveFollowUps refills failed items into their original batcher w
 			expect(followUps[0]?.guard).toEqual(guard);
 		} finally {
 			rmSync(handoverFile(f.paths), { recursive: true, force: true });
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
+
+// ---------------------------------------------------------------- BUG-12: preserveFollowUps keeps >= threshold boss follow-ups buffered
+it("BUG-12: preserveFollowUps keeps a full threshold of buffered boss follow-ups for takeBossBuffer", () => {
+	const f = harness("bug12-boss-preserve");
+	try {
+		const rt = f.make("sess-bug12");
+		try {
+			const followUpBatches = (
+				rt as unknown as {
+					followUpBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>, options?: { allowSteer?: boolean }): unknown;
+						count(owner: string): number;
+					};
+				}
+			).followUpBatcher;
+			const items = Array.from({ length: FOLLOWUP_STEER_THRESHOLD }, (_, i) => ({
+				kind: "receipt",
+				from: "Alex",
+				text: `boss queued ${i}`,
+				persistedId: `bug12-${i}`,
+			}));
+			for (const item of items) followUpBatches.enqueue("boss", item, { allowSteer: false });
+			(rt as unknown as { roster: { preserveFollowUps(): void } }).roster.preserveFollowUps();
+			expect(followUpBatches.count("boss"), "all buffered boss follow-ups must survive preserveFollowUps").toBe(items.length);
+			const taken = rt.takeBossBuffer();
+			expect(taken.map((item) => item.text)).toEqual(items.map((item) => item.text));
+		} finally {
 			rt.stop();
 		}
 	} finally {

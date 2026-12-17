@@ -1474,7 +1474,9 @@ export class RosterController {
 			// Boss buffers have a dedicated channel (cwd + sessionId exact match for reload handoff) and are not persisted here.
 			if (owner === "boss") {
 				for (const item of steers) this.host.steerBatcher.enqueue(owner, item);
-				for (const item of followUps) this.host.followUpBatcher.enqueue(owner, item);
+				// Boss follow-ups must never trigger the steer upgrade here: the returned outcome is ignored, so reaching the threshold
+				// would clear the queue and drop every buffered item before `persistBossBuffer` can take it.
+				for (const item of followUps) this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
 				continue;
 			}
 			const items = [
