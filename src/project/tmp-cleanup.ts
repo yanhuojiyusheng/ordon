@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { acquireProjectLock, ProjectBusyError, withWorktreeLockRegistry } from "./lock.js";
-import { LEGACY_STEWARD_DIR, STEWARD_LOCK_DIR } from "./paths.js";
+import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, withWorktreeLockRegistry } from "./lock.js";
+import { LEGACY_STEWARD_DIR, STEWARD_LOCK_DIR, TEAMS_DIR } from "./paths.js";
 
 /** Default idle threshold: a directory may be cleaned only after 30 minutes without any file change. */
 export const DEFAULT_STALE_TMP_MS = 30 * 60 * 1000;
@@ -195,9 +195,8 @@ function isDirectoryStale(dir: string, cutoffMs: number): boolean {
 	return true;
 }
 
-/** Detect whether the directory holds a steward SQLite file lock held by a live process. */
-function hasActiveStewardLock(dir: string): boolean {
-	const lockDir = join(dir, STEWARD_LOCK_DIR);
+/** Probe the direct `*.sqlite` lock files of one lock directory, never treating the resident registry as a checkout lock. */
+function hasActiveStewardLockInDir(lockDir: string): boolean {
 	let entries: string[];
 	try {
 		entries = readdirSync(lockDir);
@@ -210,9 +209,44 @@ function hasActiveStewardLock(dir: string): boolean {
 	for (const name of entries) {
 		if (!name.endsWith(".sqlite")) continue;
 		// Never treat the resident worktree registry itself as an active checkout lock.
-		if (name === "worktree-locks.sqlite") continue;
-		const lockPath = join(lockDir, name);
-		if (isProjectLockHeld(lockPath)) return true;
+		if (name === WORKTREE_LOCK_REGISTRY_FILE) continue;
+		if (isProjectLockHeld(join(lockDir, name))) return true;
+	}
+	return false;
+}
+
+/**
+ * Detect whether the directory holds a Steward SQLite file lock held by a live process.
+ * Covers both the legacy flat lock directory (`.pi/steward-locks/*.sqlite`) and the current per-team layout
+ * (`.pi/steward-locks/teams/<team>/*.sqlite`), ignoring the resident worktree registry at either level.
+ */
+function hasActiveStewardLock(dir: string): boolean {
+	const lockRoot = join(dir, STEWARD_LOCK_DIR);
+	if (hasActiveStewardLockInDir(lockRoot)) return true;
+	const teamsDir = join(lockRoot, TEAMS_DIR);
+	let teamNames: string[];
+	try {
+		const teamsStat = lstatSync(teamsDir);
+		if (teamsStat.isSymbolicLink() || !teamsStat.isDirectory()) return false;
+		teamNames = readdirSync(teamsDir);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		// A missing teams directory simply means no per-team locks; other permission/IO errors are conservatively treated
+		// as locked and skip cleanup.
+		return code !== "ENOENT" && code !== "ENOTDIR";
+	}
+	for (const teamName of teamNames) {
+		const teamDir = join(teamsDir, teamName);
+		let teamStat: ReturnType<typeof lstatSync>;
+		try {
+			teamStat = lstatSync(teamDir);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") continue;
+			return true;
+		}
+		if (teamStat.isSymbolicLink() || !teamStat.isDirectory()) continue;
+		if (hasActiveStewardLockInDir(teamDir)) return true;
 	}
 	return false;
 }
@@ -224,7 +258,8 @@ function hasActiveStewardLock(dir: string): boolean {
  *   directories would be deleted);
  * - `process.cwd()` and the caller's `exclude` are excluded (including ancestors/descendants);
  * - a directory is deleted only after a deep check finds no writes within the last `maxAgeMs` (default 30 minutes)
- *   (when the scan exceeds the depth limit, "cannot confirm" means keep) and no active `.pi/steward-locks/*.sqlite` lock;
+ *   (when the scan exceeds the depth limit, "cannot confirm" means keep) and no active lock in `.pi/steward-locks/`
+ *   (legacy flat `*.sqlite` or current `teams/<team>/*.sqlite`);
  * - bounded by count and time budgets; exceptions are never thrown outward.
  */
 export function sweepStaleTempDirs(options: SweepStaleTempOptions = {}): SweepStaleTempResult {
@@ -376,7 +411,7 @@ interface ProjectTmpEntryMeta {
 	path: string;
 	latestMtimeMs: number;
 	bytes: number;
-	/** Whether the entry itself is a directory (only then can it hold its own `.pi/steward-locks/*.sqlite`). */
+	/** Whether the entry itself is a directory (only then can it hold its own `.pi/steward-locks/` locks). */
 	isDirectory: boolean;
 	/**
 	 * Whether every descendant was inspected. A scan cut short by the node budget or the depth limit cannot prove the entry
@@ -632,8 +667,8 @@ export function sweepProjectTmpDir(tmpDir: string, options: SweepProjectTmpOptio
 		result.skippedActive += 1;
 	};
 	const isEntryLocked = (fullPath: string, name: string, meta: ProjectTmpEntryMeta): boolean =>
-		// Only a directory can carry its own flat `.pi/steward-locks/*.sqlite` (a file path would make that probe see
-		// ENOTDIR and report every stale file as locked).
+		// Only a directory can carry its own `.pi/steward-locks/` locks (a file path would make that probe see ENOTDIR
+		// and report every stale file as locked).
 		(meta.isDirectory && hasActiveStewardLock(fullPath)) ||
 		[...lockIdentities].some((identity) => entryMatchesLockIdentity(name, identity));
 	const budgetHit = (): boolean =>
