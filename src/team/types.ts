@@ -1,4 +1,4 @@
-import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../rack/model-spec.js";
+import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../rack/model-spec.ts";
 import type { AcceptancePolicyConfig } from "../workflow/acceptance.js";
 
 export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel, type AcceptancePolicyConfig };

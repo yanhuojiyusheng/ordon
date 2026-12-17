@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { withPathLock } from "../project/lock.ts";
+import { isRole } from "../team/types.ts";
 import { deriveTaskTitle, parseTaskBrief, writeScopeEntryPath } from "./brief.ts";
 import { parseReviewVerdict, type ReviewVerdictStatus } from "./deliverable.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
@@ -745,8 +746,6 @@ interface BackfillMetricRound {
 	rootTaskId?: string;
 }
 
-const BACKFILL_ROLES = new Set(["boss", "manager", "worker", "reviewer", "explorer"]);
-
 function backfillNum(value: unknown): number {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
@@ -766,7 +765,7 @@ function backfillStatus(raw: unknown): BackfillMetricRound["status"] {
 }
 
 function backfillRole(raw: unknown): string {
-	return typeof raw === "string" && BACKFILL_ROLES.has(raw) ? raw : "worker";
+	return isRole(raw) ? raw : "worker";
 }
 
 /** Same round identity as `metricRecordKey` in `metrics.ts`: duplicate legacy/current rows collapse while distinct rework rounds stay separate. */
@@ -999,7 +998,7 @@ function backfillFromHistoryPaths(
 				const tokens = metric && metric.tokens > 0 ? metric.tokens : undefined;
 				const rawRole = typeof rec.targetRole === "string" ? rec.targetRole.trim() : "";
 				const role =
-					rawRole === "worker" || rawRole === "manager" || rawRole === "reviewer" || rawRole === "explorer"
+					isRole(rawRole) && rawRole !== "boss"
 						? rawRole
 						: rec.independent === true
 							? "explorer"
