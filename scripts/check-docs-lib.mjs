@@ -510,15 +510,21 @@ export function parseRoleTools(protocolText) {
 	return roles;
 }
 
-/** The tool-table row for a role in README / DESIGN (`| worker | a/b | ...`), or "" when the row is missing. */
+/** The tool-table row for a role in README / DESIGN (`| worker | a/b | ...` or `| **worker** | ... |`), or "" when the row is missing. */
 export function roleRowOf(docText, role) {
-	return docText.split("\n").find((line) => new RegExp(`^\\|\\s*${role}\\b`).test(line)) ?? "";
+	return docText.split("\n").find((line) => new RegExp(`^\\|\\s*(?:\\*\\*|\`)?${role}\\b`).test(line)) ?? "";
 }
 
-/** Parse the tool cell of a role row: `a/b + c/d` → the exact tool set. */
+/** Parse the tool cell of a role row: `a/b + c/d` or backticked `**Base:** \`a\`, \`b\`<br>...` → the exact tool set. */
 export function docToolsOfRow(row) {
+	const cell = row.split("|")[2] ?? "";
+	const backticked = [...cell.matchAll(/`([^`]+)`/g)]
+		.flatMap((match) => (match[1] ?? "").split(/[+/,]/))
+		.map((tool) => tool.trim())
+		.filter(Boolean);
+	if (backticked.length > 0) return new Set(backticked);
 	return new Set(
-		(row.split("|")[2] ?? "")
+		cell
 			.split(/[+/]/)
 			.map((tool) => tool.trim())
 			.filter(Boolean),
