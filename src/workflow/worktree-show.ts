@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "../project/paths.js";
@@ -1056,15 +1057,51 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
 export interface WorkingTreeSnapshot {
 	head?: string;
 	files: Set<string>;
+	/** Per-file working-tree status + content fingerprint so edits to files already dirty before the task are still detected. */
+	fingerprints?: Map<string, string>;
+}
+
+function changedFileStatuses(dir: string): Map<string, string> {
+	const status = git(dir, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...PROJECT_PATHS]);
+	const statuses = new Map<string, string>();
+	if (!status.ok || !status.stdout) return statuses;
+	for (const entry of status.stdout.split("\0")) {
+		if (entry.length < 4) continue;
+		const filePath = entry.slice(3);
+		if (!filePath) continue;
+		statuses.set(filePath, entry.slice(0, 2));
+	}
+	return statuses;
+}
+
+function changedFileFingerprints(dir: string, files: readonly string[]): Map<string, string> {
+	const statuses = changedFileStatuses(dir);
+	const fingerprints = new Map<string, string>();
+	for (const file of files) {
+		let content: string;
+		try {
+			const abs = join(dir, file);
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink()) content = `link:${readlinkSync(abs)}`;
+			else if (st.isFile()) content = `file:${createHash("sha256").update(readFileSync(abs)).digest("hex")}`;
+			else content = `other:${st.mode}`;
+		} catch {
+			content = "missing";
+		}
+		fingerprints.set(file, `${statuses.get(file) ?? ""}\0${content}`);
+	}
+	return fingerprints;
 }
 
 /** Take a lightweight git snapshot of the main directory before a task starts, used to compute the files changed by this task afterwards. */
 export function snapshotWorkingTree(dir: string): WorkingTreeSnapshot | undefined {
 	if (!repoRoot(dir)) return undefined;
 	const headRes = git(dir, ["rev-parse", "HEAD"]);
+	const files = listChangedFiles(dir);
 	return {
 		head: headRes.ok && headRes.stdout ? headRes.stdout : undefined,
-		files: new Set(listChangedFiles(dir)),
+		files: new Set(files),
+		fingerprints: changedFileFingerprints(dir, files),
 	};
 }
 
@@ -1078,8 +1115,15 @@ export function diffWorkingTreeSnapshot(dir: string, before: WorkingTreeSnapshot
 			for (const file of splitNul(committed.stdout)) changed.add(file);
 		}
 	}
-	for (const file of listChangedFiles(dir)) {
-		if (!before.files.has(file)) changed.add(file);
+	const afterFiles = listChangedFiles(dir);
+	const afterFingerprints = changedFileFingerprints(dir, afterFiles);
+	for (const file of afterFiles) {
+		if (!before.files.has(file)) {
+			changed.add(file);
+			continue;
+		}
+		// Files already dirty before the task still count when their content or git status changed during the task.
+		if (before.fingerprints && before.fingerprints.get(file) !== afterFingerprints.get(file)) changed.add(file);
 	}
 	return [...changed].sort((a, b) => a.localeCompare(b));
 }
