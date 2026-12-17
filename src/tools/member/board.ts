@@ -64,9 +64,9 @@ export function createMemberBoardTool(
 				);
 			}
 			const isWrite = hasBoardWriteArgs(params);
-			if (targetDept && isWrite && targetDept !== (department ?? "").trim()) {
+			if (targetDept && isWrite) {
 				return refused(
-					`You may only edit the ${deptLabel} board and cannot rewrite the "${targetDept}" board; pass department only to read a direct sub-department board.`,
+					`You may only edit the ${deptLabel} board; pass department only to read a direct sub-department board and omit department to edit your own board.`,
 				);
 			}
 			const shape = validateBoardMutationShape(params);

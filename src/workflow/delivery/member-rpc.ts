@@ -399,6 +399,12 @@ function executeMemberBoard(
 	}
 	const targetDept = trimmedDept || departmentOf(sender);
 	const isWrite = hasBoardWriteArgs(event);
+	if (trimmedDept && isWrite) {
+		return {
+			ok: false,
+			text: `Refused: department cannot be combined with any board write argument; omit department to edit your own department board, or pass department only to read a direct sub-department board.`,
+		};
+	}
 	const verdict = authorize(team, {
 		from: actor.name,
 		action: "board",
