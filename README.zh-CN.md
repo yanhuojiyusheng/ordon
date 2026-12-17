@@ -180,11 +180,11 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, strategy?, mess
 
 | 角色 | 工具集 | 职责 |
 | --- | --- | --- |
-| boss | 前台会话，全套工具（含 `plan` / `hire` / `fire` / `dept` / `create_task` / `update_task` / `rework_task` / `get_task` / `finish_task` / `talk` / `worktree` / `bg_task` / `board` / `note` / `pause` / `resume` / `wait` / `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结单、线性合入并交付 |
-| manager（部长） | read/write/edit/grep/find/ls/bash/codemode + board/hire/fire/dept/create_task/update_task/rework_task/get_task/finish_task/plan/worktree/bg_task/talk/note/deliver/report/wait | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓）、通过 `bg_task` 后台异步跑部门验证，向直属下属与子部长派活验收并向上级汇报 |
-| worker | read/write/edit/grep/find/bash/ls/codemode + get_task/plan/talk/deliver/report/wait | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `deliver` 提交版本化成果 |
-| reviewer | read/grep/find/ls/bash/codemode + get_task/plan/talk/deliver/report/wait | 只读 + 跑测试，**没有写权限**；用 `deliver` 提交审查结论，可随时 `report({ to: "boss" })` 越级 |
-| explorer | read/grep/find/ls/bash/codemode + get_task/plan/talk/deliver/report/wait | 干净新人视角的只读独立验收员与专项调查员（禁 `write`/`edit`、禁 `bili`）；适合里程碑/合流后无偏见独立验收、未知根因调查与冷启动摸底（补丁审查、返修复核与并行审计分片仍由有连续记忆的 `reviewer` 负责；每个部门/层级最多 1 名，后续任务串行排队）；串行单任务纯净上下文（隐藏排队单），`deliver`（上限 8000 字）自动结单，随后趁热缓存蒸馏**纯项目结构地图（≤5000 字，严禁保留任何结论/裁决）**并切新根分支清空上下文；若该次重置被跳过（成员离线 / rack 重启、团队暂停、本轮被中断），会在下一张新任务开始前自愈补做，续跑与返工则保留原上下文 |
+| **boss** | 前台会话，全套工具（含 `plan`, `hire`, `fire`, `dept`, `create_task`, `update_task`, `rework_task`, `get_task`, `finish_task`, `talk`, `worktree`, `bg_task`, `board`, `note`, `pause`, `resume`, `wait`, `codemode`） | 全局把关：只读调研、自建根任务、组建团队、默认委派直属梯队（仅极简改动与全局验证亲自执行）、验收结单、线性合入并交付 |
+| **manager（部长）** | **基础**：`read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**管理**：`board`, `hire`, `fire`, `dept`, `create_task`, `update_task`, `rework_task`, `get_task`, `finish_task`, `plan`, `worktree`, `bg_task`, `talk`, `note`, `deliver`, `report`, `wait` | 部门小 boss：维护本部门看板、按需建部门主分支并在部门 worktree 内执行微调/解冲突与本部门 `worktree merge`/`sync`（未入部门 worktree 硬拦直写 git 根仓）、通过 `bg_task` 后台异步跑部门验证，向直属下属与子部长派活验收并向上级汇报 |
+| **worker** | **基础**：`read`, `write`, `edit`, `grep`, `find`, `bash`, `ls`, `codemode`<br>**协作**：`get_task`, `plan`, `talk`, `deliver`, `report`, `wait` | 干活；部门内仅可 `talk` 同事与部长（禁止 `talk` boss），用 `deliver` 提交版本化成果 |
+| **reviewer** | **基础**：`read`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**协作**：`get_task`, `plan`, `talk`, `deliver`, `report`, `wait` | 只读 + 跑测试，**没有写权限**；用 `deliver` 提交审查结论，可随时 `report({ to: "boss" })` 越级 |
+| **explorer** | **基础**：`read`, `grep`, `find`, `ls`, `bash`, `codemode`<br>**协作**：`get_task`, `plan`, `talk`, `deliver`, `report`, `wait` | 干净新人视角的只读独立验收员与专项调查员（禁 `write`/`edit`、禁 `bili`）；适合里程碑/合流后无偏见独立验收、未知根因调查与冷启动摸底（补丁审查、返修复核与并行审计分片仍由 `reviewer` 负责；每部门/层级最多 1 名，任务串行排队）。<br>串行单任务纯净上下文（隐藏排队单），`deliver`（上限 8000 字）自动结单，随后蒸馏**纯项目结构地图（≤5000 字，严禁保留结论/裁决）**并切新根分支清空上下文；若重置被跳过，会在下个新任务前自愈补做，续跑与返工保留原上下文 |
 
 ### 四个正交维度（`Role × Context × Lifecycle × Access`）
 
