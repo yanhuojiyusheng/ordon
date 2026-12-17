@@ -1262,6 +1262,27 @@ it("dept params: an unclosed quote / empty quotes / missing value always fail wi
 	trail.cleanup();
 });
 
+it("dept params: tokens written before --dept are rejected in the bare and equals forms, with zero roster change", async () => {
+	// Regression: `parseRecallDepartment` scanned for the flag and kept only `rest.slice(index + 1)`, so `recall w1 --dept docs`
+	// silently dropped `w1` and recalled the whole department: the same silent-misattribution class as the P1 hire ghost-member bug.
+	for (const [label, args] of [
+		["bare", "recall w1 --dept AI Infra"],
+		["equals", "recall w1 --dept=AI Infra"],
+		["Chinese alias", "recall w1 --部门 AI Infra"],
+	] as Array<[string, string]>) {
+		const h = await deptHarness(`dept-recall-leading-${label}`, { department: "AI Infra" });
+		await h.runtime.suspendDepartment("AI Infra");
+		const before = h.snap();
+		const msg = await h.run(must(args, "command-line arguments are missing"));
+		expect(before, `${label}: leading tokens must leave the roster and the recall pool untouched: ${msg} / ${h.snap()}`).toBe(h.snap());
+		expect(msg.includes("w1"), `${label}: the ignored tokens must be named: ${msg}`).toBeTruthy();
+		expect(msg.includes("会被忽略"), `${label}: the error must say those tokens are ignored: ${msg}`).toBeTruthy();
+		expect(msg.includes("用法：/steward"), `${label}: must show the usage: ${msg}`).toBeTruthy();
+		expect(!msg.includes("已召回"), `${label}: must not report a recall: ${msg}`).toBeTruthy();
+		h.cleanup();
+	}
+});
+
 it("P1 regression: readonly.ts blocks ANSI-C quotes, braces, parameter expansion and glued short options, while allowing valid git/pnpm options and grep -i; during bootstrap the allowlist blocks third-party write tools outside mcp__*", async () => {
 	const { isReadOnlyCommand } = __load0;
 	const { draftToolGate } = __load1;

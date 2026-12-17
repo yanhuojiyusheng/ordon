@@ -175,6 +175,7 @@ const DEPT_INLINE = /^(?:--部门|--dept)=([\s\S]*)$/;
  * `--dept "AI Infra"` / `--dept='AI Infra'` (quoted: joined across tokens, no stray words after the closing quote),
  * `--dept=AI Infra` / `--dept="AI Infra"` (equals form: the value follows the same rules as the bare spelling).
  * `undefined` means `--dept` was not given (not a whole-department recall).
+ * Tokens before the flag are rejected (`recall w1 --dept docs`): dropping them would recall the whole department instead of `w1`.
  */
 export function parseRecallDepartment(rest: readonly string[], lang: StewardLanguage = "zh"): string | undefined {
 	let index = -1;
@@ -193,6 +194,19 @@ export function parseRecallDepartment(rest: readonly string[], lang: StewardLang
 		}
 	}
 	if (index < 0) return undefined;
+	// Tokens before the flag are just as unattributable as trailing ones (`recall w1 --dept docs`): the dept branch
+	// would run and recall the whole department while `w1` is silently dropped (the same silent-misattribution class
+	// as the hire ghost-member bug, rejected by `assertBareBoundary`).
+	if (index > 0) {
+		const leading = rest.slice(0, index).join(" ");
+		throw new DeptArgsError(
+			tr(
+				lang,
+				`Tokens before --dept ("${leading}") would be ignored; remove them or write them after the department name`,
+				`--dept 前面的「${leading}」会被忽略；请删掉它们，或写到部门名后面`,
+			),
+		);
+	}
 	const flag = "--dept";
 	// The equals form treats the value as the first token; cross-token and quoted reads match the bare spelling.
 	const tokens = inline === undefined ? rest.slice(index + 1) : [inline, ...rest.slice(index + 1)];
