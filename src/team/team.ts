@@ -1150,10 +1150,9 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	// keep at most 1 explorer per department or boss-direct tier, but a fire → hire a new explorer → recall the old one round slips a
 	// second explorer into the same scope because the recall snapshot predates the new hire. Resolve the final scope first: a department
 	// that no longer exists falls back to boss-direct, exactly as the restore below does.
+	const recalledDepartment = departmentOf(entry.member);
 	const finalDepartment =
-		entry.member.department && team.departments.some((d) => d.name === entry.member.department)
-			? departmentOf(entry.member)
-			: "";
+		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
 	if (entry.member.role === "explorer") {
 		const existingExplorer = Object.values(team.members).find(
 			(other) => other.name !== entry.name && other.role === "explorer" && departmentOf(other) === finalDepartment,
@@ -1172,8 +1171,10 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	if (team.archived) delete team.archived[member.name];
 	team.revived = withEntry(team.revived, member.name, Date.now());
 	if (member.department) {
-		const dept = team.departments.find((d) => d.name === member.department);
+		const department = departmentOf(member);
+		const dept = department ? team.departments.find((d) => d.name === department) : undefined;
 		if (dept) {
+			member.department = dept.name;
 			if (!dept.members.includes(member.name)) dept.members.push(member.name);
 			if (member.role === "manager") {
 				if (dept.manager && dept.manager !== member.name) member.role = "worker";
