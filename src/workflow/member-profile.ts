@@ -723,43 +723,206 @@ function applyCompletionToStore(store: MemberProfilesStore, input: ProfileComple
 	store.profiles[key] = existing;
 }
 
-/** Read accumulated per-task `(durationMs, tokens)` from `metrics.jsonl` for one-time cold-start backfill. */
+interface BackfillMetricRound {
+	taskId: string;
+	member: string;
+	codename: string;
+	role: string;
+	department: string;
+	status: "done" | "unknown" | "failed" | "cancelled";
+	startedAt: number;
+	finishedAt: number;
+	durationMs: number;
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+	cost: number;
+	worktree: boolean;
+	retries: number;
+	round?: number;
+	rework?: boolean;
+	model?: string;
+	title?: string;
+	parentTaskId?: string;
+	rootTaskId?: string;
+}
+
+const BACKFILL_ROLES = new Set(["boss", "manager", "worker", "reviewer", "explorer"]);
+
+function backfillNum(value: unknown): number {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function backfillUsage(raw: unknown): BackfillMetricRound["usage"] {
+	const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+	const input = backfillNum(obj.input);
+	const output = backfillNum(obj.output);
+	const cacheRead = backfillNum(obj.cacheRead);
+	const cacheWrite = backfillNum(obj.cacheWrite);
+	const total = backfillNum(obj.total) || input + output + cacheRead + cacheWrite;
+	return { input, output, cacheRead, cacheWrite, total };
+}
+
+function backfillStatus(raw: unknown): BackfillMetricRound["status"] {
+	return raw === "done" || raw === "failed" || raw === "cancelled" ? raw : "unknown";
+}
+
+function backfillRole(raw: unknown): string {
+	return typeof raw === "string" && BACKFILL_ROLES.has(raw) ? raw : "worker";
+}
+
+/** Same round identity as `metricRecordKey` in `metrics.ts`: duplicate legacy/current rows collapse while distinct rework rounds stay separate. */
+function backfillRoundKey(r: BackfillMetricRound): string {
+	return [
+		r.taskId, r.member, r.codename, r.role, r.department, r.status,
+		r.startedAt, r.finishedAt, r.durationMs,
+		r.usage.input, r.usage.output, r.usage.cacheRead, r.usage.cacheWrite, r.usage.total,
+		r.cost, r.retries ? 1 : 0, r.worktree ? 1 : 0,
+		r.round ?? 1, r.rework ? 1 : 0,
+		r.model ?? "", r.title ?? "", r.parentTaskId ?? "", r.rootTaskId ?? "",
+	].join("\0");
+}
+
+function readMetricRowsForBackfill(file: string): BackfillMetricRound[] {
+	if (!file || !existsSync(file)) return [];
+	let content: string;
+	try {
+		content = readFileSync(file, "utf8");
+	} catch {
+		return [];
+	}
+	const rows: BackfillMetricRound[] = [];
+	for (const line of content.split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		try {
+			const raw = JSON.parse(line) as Record<string, unknown>;
+			if (raw.version !== 1 || typeof raw.taskId !== "string" || typeof raw.member !== "string") continue;
+			const taskId = raw.taskId.trim();
+			const member = raw.member.trim();
+			if (!taskId || !member) continue;
+			const startedAt = backfillNum(raw.startedAt);
+			const finishedAt = Math.max(startedAt, backfillNum(raw.finishedAt));
+			const title = typeof raw.title === "string" ? redactCommandSecrets(raw.title).trim() : "";
+			const parentTaskId = typeof raw.parentTaskId === "string" ? raw.parentTaskId.trim() : "";
+			const rootTaskId = typeof raw.rootTaskId === "string" ? raw.rootTaskId.trim() : "";
+			const model = typeof raw.model === "string" ? raw.model : "";
+			const roundRaw = raw.round;
+			rows.push({
+				taskId,
+				member,
+				codename: typeof raw.codename === "string" && raw.codename ? raw.codename : member,
+				role: backfillRole(raw.role),
+				department: typeof raw.department === "string" ? raw.department : "",
+				status: backfillStatus(raw.status),
+				startedAt,
+				finishedAt,
+				durationMs: backfillNum(raw.durationMs) || Math.max(0, finishedAt - startedAt),
+				usage: backfillUsage(raw.usage),
+				cost: backfillNum(raw.cost),
+				worktree: raw.worktree === true,
+				retries: backfillNum(raw.retries),
+				...(typeof roundRaw === "number" && Number.isFinite(roundRaw) && roundRaw >= 1 ? { round: Math.floor(roundRaw) } : {}),
+				...(raw.rework === true ? { rework: true } : {}),
+				...(model ? { model } : {}),
+				...(title ? { title } : {}),
+				...(parentTaskId ? { parentTaskId } : {}),
+				...(rootTaskId ? { rootTaskId } : {}),
+			});
+		} catch {
+			// Skip corrupt JSONL line.
+		}
+	}
+	return rows;
+}
+
+/** Read folded per-task rollup rows (`logs/metrics-rollup.json`) with the same synthetic-row shape `rollupRows` in `metrics.ts` produces. */
+function readRollupRowsForBackfill(file: string): BackfillMetricRound[] {
+	if (!file || !existsSync(file)) return [];
+	let content: string;
+	try {
+		content = readFileSync(file, "utf8");
+	} catch {
+		return [];
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(content);
+	} catch {
+		return [];
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+	const rollup = parsed as { version?: unknown; tasks?: unknown };
+	if (rollup.version !== 1 || !Array.isArray(rollup.tasks)) return [];
+	const rows: BackfillMetricRound[] = [];
+	for (const item of rollup.tasks) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const raw = item as Record<string, unknown>;
+		if (typeof raw.taskId !== "string" || !raw.taskId.trim()) continue;
+		const member = typeof raw.member === "string" ? raw.member.trim() : "";
+		if (!member) continue;
+		const taskId = raw.taskId.trim();
+		const startedAt = backfillNum(raw.startedAt);
+		const finishedAt = Math.max(startedAt, backfillNum(raw.finishedAt));
+		const title = typeof raw.title === "string" ? redactCommandSecrets(raw.title).trim() : "";
+		const parentTaskId = typeof raw.parentTaskId === "string" ? raw.parentTaskId.trim() : "";
+		const rootTaskId = typeof raw.rootTaskId === "string" ? raw.rootTaskId.trim() : "";
+		const model = typeof raw.model === "string" ? raw.model : "";
+		rows.push({
+			taskId,
+			member,
+			codename: typeof raw.codename === "string" && raw.codename ? raw.codename : member,
+			role: backfillRole(raw.role),
+			department: typeof raw.department === "string" ? raw.department : "",
+			status: backfillStatus(raw.status),
+			startedAt,
+			finishedAt,
+			durationMs: backfillNum(raw.durationMs) || Math.max(0, finishedAt - startedAt),
+			usage: backfillUsage(raw.usage),
+			cost: backfillNum(raw.cost),
+			worktree: false,
+			retries: backfillNum(raw.retries),
+			...(model ? { model } : {}),
+			...(title ? { title } : {}),
+			...(parentTaskId ? { parentTaskId } : {}),
+			...(rootTaskId ? { rootTaskId } : {}),
+		});
+	}
+	return rows;
+}
+
+/**
+ * Read accumulated per-task `(durationMs, tokens)` for one-time cold-start backfill.
+ * Mirrors `readTaskMetrics`/`summarizeTaskMetrics` in `metrics.ts`: folded rollup rows plus legacy/current detail rows,
+ * deduplicated by full round identity so the same round present in both files counts once and distinct rework rounds add up.
+ */
 function readMetricsMapForBackfill(
 	metricsPaths: readonly string[] | undefined,
 ): Map<string, { durationMs: number; tokens: number }> {
 	const map = new Map<string, { durationMs: number; tokens: number }>();
 	if (!metricsPaths || metricsPaths.length === 0) return map;
+	const detailFiles = new Set<string>();
+	const rollupFiles = new Set<string>();
 	for (const file of metricsPaths) {
-		if (!file || !existsSync(file)) continue;
-		let content: string;
-		try {
-			content = readFileSync(file, "utf8");
-		} catch {
-			continue;
-		}
-		for (const line of content.split(/\r?\n/)) {
-			if (!line.trim()) continue;
-			try {
-				const rec = JSON.parse(line) as Record<string, unknown>;
-				const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
-				const member = typeof rec.member === "string" ? rec.member.trim() : "";
-				if (!taskId || !member || member === "boss") continue;
-				const dur = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs > 0 ? rec.durationMs : 0;
-				const usage = rec.usage as Record<string, unknown> | undefined;
-				const totalTok =
-					usage && typeof usage.total === "number" && Number.isFinite(usage.total) && usage.total > 0
-						? usage.total
-						: 0;
-				if (dur <= 0 && totalTok <= 0) continue;
-				const compositeKey = `${member}\0${taskId}`;
-				const prev = map.get(compositeKey) ?? { durationMs: 0, tokens: 0 };
-				prev.durationMs += dur;
-				prev.tokens += totalTok;
-				map.set(compositeKey, prev);
-			} catch {
-				// Skip corrupt JSONL line.
-			}
-		}
+		if (!file) continue;
+		detailFiles.add(file);
+		rollupFiles.add(join(dirname(file), "metrics-rollup.json"));
+	}
+	const seenRounds = new Set<string>();
+	const accumulate = (row: BackfillMetricRound): void => {
+		if (row.member === "boss") return;
+		const roundKey = backfillRoundKey(row);
+		if (seenRounds.has(roundKey)) return;
+		seenRounds.add(roundKey);
+		if (row.durationMs <= 0 && row.usage.total <= 0) return;
+		const compositeKey = `${row.member}\0${row.taskId}`;
+		const prev = map.get(compositeKey) ?? { durationMs: 0, tokens: 0 };
+		prev.durationMs += row.durationMs;
+		prev.tokens += row.usage.total;
+		map.set(compositeKey, prev);
+	};
+	for (const file of rollupFiles) {
+		for (const row of readRollupRowsForBackfill(file)) accumulate(row);
+	}
+	for (const file of detailFiles) {
+		for (const row of readMetricRowsForBackfill(file)) accumulate(row);
 	}
 	return map;
 }
