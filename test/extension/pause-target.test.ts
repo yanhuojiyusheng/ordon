@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { freshProject } from "../helpers/fixture.ts";
 import type { StewardPaths } from "../../src/project/paths.ts";
@@ -227,6 +227,55 @@ it("F6: the pause predicate must cover talk-only members, journaled tasks withou
 		} finally {
 			dispose(f);
 		}
+	}
+});
+
+// ---------------------------------------------------------------- F6: a corrupt ledger must degrade out of the pause gate instead of throwing
+it("F6: a corrupt tasks.json must degrade through the no-arg pausedTarget/hasPausedTask path and still honor in-memory pause records", async () => {
+	const f = makeRuntime("corrupt-ledger", [
+		{ name: "w1", codename: "Alex", role: "worker", department: "core" },
+	]);
+	try {
+		const { runtime, paths } = f;
+		writeFileSync(paths.tasks, "{corrupt", "utf8");
+		// The default argument of hasPausedTask used to call readTasks() unguarded, so every no-arg pausedTarget caller
+		// (the delivery gate, the roster checks, status) threw a TaskLedgerCorruptError out of the read.
+		let thrown: unknown;
+		try {
+			view(runtime).hasPausedTask("w1");
+			runtime.pausedTarget("w1");
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown, `a corrupt ledger must not throw out of the pause gate, actual: ${String(thrown)}`).toBeUndefined();
+		expect(
+			view(runtime).hasPausedTask("w1"),
+			"with no pause record at all the unreadable ledger must read as no formal tasks",
+		).toBe(false);
+		expect(
+			runtime.pausedTarget("w1"),
+			"the no-arg pausedTarget forwarding must degrade exactly like hasPausedTask",
+		).toBe(false);
+		expect(
+			f.warnings.some((message) => message.includes("Task ledger unreadable")),
+			`the degradation must be reported through onWarning: ${f.warnings.join(" | ")}`,
+		).toBeTruthy();
+		expect(
+			readFileSync(paths.tasks, "utf8"),
+			"the corrupt ledger itself must stay untouched for manual repair",
+		).toBe("{corrupt");
+		// In-memory pause sources (checked before the journal fallback) must still win over the unreadable ledger.
+		view(runtime).pausedTalkMembers.push("w1");
+		expect(
+			view(runtime).hasPausedTask("w1"),
+			"a talk-only paused member must still block deliveries while the ledger is unreadable",
+		).toBe(true);
+		expect(
+			runtime.pausedTarget("w1"),
+			"pausedTarget must forward the same in-memory verdict with a corrupt ledger",
+		).toBe(true);
+	} finally {
+		dispose(f);
 	}
 });
 

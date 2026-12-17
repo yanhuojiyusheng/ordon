@@ -4370,7 +4370,21 @@ export class StewardRuntime {
 	 *  * formal tasks without a sessionId never reach the journal, and failed wake-ups are recorded only in memory.
 	 *  * The decision must be made per `target`; it must not degrade into a global `isPaused` gate (which would also block members that were never paused).
 	 */
-	private hasPausedTask(target: string, tasks: readonly StoredTask[] = readTasks(this.paths)): boolean {
+	/**
+	 *  * The journal read behind `hasPausedTask`'s default argument: a corrupt/unreadable `tasks.json` degrades to "no formal tasks"
+	 *  * with an explicit warning (the same rule as `resumableDiskTasks`) instead of throwing out of the delivery gate. A missing ledger
+	 *  * is already an empty ledger inside `readTaskLedger`, so it needs no special case here.
+	 */
+	private safeJournalTasks(): readonly StoredTask[] {
+		try {
+			return readTasks(this.paths);
+		} catch (error) {
+			this.options.onWarning?.(`Task ledger unreadable; treating it as no formal tasks: ${(error as Error).message}`);
+			return [];
+		}
+	}
+
+	private hasPausedTask(target: string, tasks: readonly StoredTask[] = this.safeJournalTasks()): boolean {
 		// // ① talk-only paused members: no ticket, never findable in the journal, only the in-memory list can tell.
 		if (this.pausedTalkMembers.includes(target)) return true;
 		// // ② retry-only members: only the same generation counts (a re-hire voids the old record, which must not block the new generation).
