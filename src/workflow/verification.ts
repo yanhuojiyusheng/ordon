@@ -204,6 +204,17 @@ function shortCommandLabel(command: string): string {
 	return norm.length > 38 ? `${norm.slice(0, 37)}…` : norm;
 }
 
+/**
+ * Split a declared check on shell step operators (`;`, `&&`, `||`, `|`, newline) into its individual
+ * commands so compound declared checks can be matched against individually recorded trusted runs.
+ */
+function splitDeclaredCheckSteps(check: string): string[] {
+	return check
+		.split(/\n|\|\||&&|;|\|/)
+		.map((step) => normalizeVerificationCommand(step))
+		.filter(Boolean);
+}
+
 export interface FormatVerificationBlockOptions {
 	entries: readonly WorktreeVerificationEntry[];
 	/** Live SHA-256 content fingerprint of the worktree; entries with a different fingerprint are treated as `STALE`. */
@@ -270,15 +281,74 @@ export function formatVerificationBlock(options: FormatVerificationBlockOptions)
 		]);
 	};
 
+	// Index recorded runs by normalized command across every relCwd so a declared check matches records
+	// captured from a subdirectory as well as from the worktree root.
+	const byNorm = new Map<string, Array<{ key: string; entry: WorktreeVerificationEntry }>>();
+	for (const [key, entry] of byKey) {
+		const list = byNorm.get(entry.normalizedCommand);
+		if (list) list.push({ key, entry });
+		else byNorm.set(entry.normalizedCommand, [{ key, entry }]);
+	}
+	// Prefer the run bound to the live content fingerprint, then the newest run.
+	const pickMatch = (norm: string): { key: string; entry: WorktreeVerificationEntry } | undefined => {
+		const list = byNorm.get(norm);
+		if (!list?.length) return undefined;
+		return list.reduce((best, cand) => {
+			if (liveFp) {
+				const candFresh = cand.entry.fingerprint === liveFp;
+				const bestFresh = best.entry.fingerprint === liveFp;
+				if (candFresh !== bestFresh) return candFresh ? cand : best;
+			}
+			return cand.entry.at >= best.entry.at ? cand : best;
+		});
+	};
+	// Suppress duplicate rows: every recorded run of a satisfied command is consumed by its declared check.
+	const markRendered = (norm: string): void => {
+		for (const [key, entry] of byKey) {
+			if (entry.normalizedCommand === norm) renderedKeys.add(key);
+		}
+	};
+
 	// 1) Declared acceptance checks first (preserving declaration order)
 	for (const reqCmd of required) {
-		const key = `.\0${reqCmd}`;
-		renderedKeys.add(key);
-		const entry = byKey.get(key);
-		if (entry) {
-			pushEntryRows(entry, true);
-		} else if (!options.validOnly) {
-			rows.push([shortCommandLabel(reqCmd), "NOT RUN"]);
+		// Compound checks (`&&`, `;`, `||`, pipes, …) can never be recorded as one trusted run,
+		// so match them against their individually recorded steps instead of always reporting NOT RUN.
+		const steps = splitDeclaredCheckSteps(reqCmd);
+		const matches = steps.map((step) => pickMatch(step));
+		const matchedCount = matches.filter(Boolean).length;
+		if (matchedCount === 0) {
+			if (!options.validOnly) rows.push([shortCommandLabel(reqCmd), "NOT RUN"]);
+			continue;
+		}
+		const allStepsRecorded = matchedCount === steps.length;
+		const allFresh = matches.every((m) => m && (!liveFp || m.entry.fingerprint === liveFp));
+		const allOk = matches.every((m) => m?.entry.ok);
+		if (
+			steps.length > 1 &&
+			allStepsRecorded &&
+			allFresh &&
+			allOk &&
+			matches.every((m) => !m?.entry.summary?.length)
+		) {
+			// Every step of the compound check passed on the live content → one aggregate row.
+			const latest = matches.reduce((a, b) => ((b?.entry.at ?? 0) > (a?.entry.at ?? 0) ? b : a))!.entry;
+			for (const step of steps) markRendered(step);
+			const srcTag = latest.actor ? `${latest.source}:${latest.actor}` : latest.source;
+			const age = latest.at > 0 ? `${formatAgeCompact(Math.max(0, now - latest.at))} ago` : "";
+			const meta = [age, srcTag].filter(Boolean).join(", ");
+			rows.push([shortCommandLabel(reqCmd), `PASS${meta ? ` · ${meta}` : ""}`]);
+			continue;
+		}
+		// Partial / failed / stale / summarized: render step-by-step so missing steps stay visible.
+		for (const [i, step] of steps.entries()) {
+			const match = matches[i];
+			if (match) {
+				if (renderedKeys.has(match.key)) continue;
+				markRendered(step);
+				pushEntryRows(match.entry, true);
+			} else if (!options.validOnly) {
+				rows.push([shortCommandLabel(step), "NOT RUN"]);
+			}
 		}
 	}
 

@@ -14,6 +14,7 @@ import {
 	formatVerificationBlock,
 	isRecognizedVerificationCommand,
 	isTrustworthyVerificationCommand,
+	type WorktreeVerificationEntry,
 } from "../../src/workflow/verification.js";
 import {
 	readAllTaskVerifications,
@@ -150,6 +151,133 @@ it("verification classifiers: accepts clean verification commands and rejects ex
 
 	const staleBlock = formatVerificationBlock({ entries, liveFingerprint: "fp-bbb", now });
 	expect(staleBlock).toContain("STALE (worktree changed");
+});
+
+it("verification block: declared checks match ledger runs by normalized command across relCwd and split shell-operator steps", () => {
+	const now = 3_000_000;
+	const fp = "fp-live";
+	const mkEntry = (command: string, overrides: Partial<WorktreeVerificationEntry> = {}): WorktreeVerificationEntry => ({
+		command,
+		normalizedCommand: command,
+		relCwd: ".",
+		fingerprint: fp,
+		ok: true,
+		exitCode: 0,
+		durationMs: 120,
+		source: "worker",
+		at: now - 1_000,
+		...overrides,
+	});
+	const tscCmd = "pnpm exec tsc --noEmit";
+	const lintCmd = "pnpm lint";
+	const compound = `${tscCmd} && ${lintCmd}`;
+
+	// 1) relCwd: a declared check matches a run recorded from a subdirectory (no spurious NOT RUN, no duplicate row).
+	const subEntry = mkEntry(tscCmd, { relCwd: "packages/app" });
+	const subBlock = formatVerificationBlock({
+		entries: [subEntry],
+		liveFingerprint: fp,
+		requiredChecks: [tscCmd],
+		now,
+	});
+	expect(subBlock).toContain("PASS");
+	expect(subBlock).not.toContain("NOT RUN");
+	expect(subBlock.match(/pnpm exec tsc --noEmit/g)).toHaveLength(1);
+
+	// 2) Fresh subdir run wins over a stale root run; the stale duplicate is not surfaced.
+	const staleRoot = mkEntry(tscCmd, { fingerprint: "fp-old", at: now - 5_000 });
+	const preferFresh = formatVerificationBlock({
+		entries: [staleRoot, subEntry],
+		liveFingerprint: fp,
+		requiredChecks: [tscCmd],
+		now,
+	});
+	expect(preferFresh).toContain("PASS");
+	expect(preferFresh).not.toContain("STALE");
+	expect(preferFresh).not.toContain("NOT RUN");
+
+	// 3) Compound declared check whose steps were each recorded as a trusted run → one aggregate PASS row.
+	const lintEntry = mkEntry(lintCmd, { at: now - 500 });
+	const compoundPass = formatVerificationBlock({
+		entries: [mkEntry(tscCmd), lintEntry],
+		liveFingerprint: fp,
+		requiredChecks: [compound],
+		now,
+	});
+	expect(compoundPass).toContain(compound);
+	expect(compoundPass).toContain("PASS");
+	expect(compoundPass).not.toContain("NOT RUN");
+	// Steps are consumed by the declared check and must not reappear as extra rows.
+	expect(compoundPass.match(/pnpm lint/g)).toHaveLength(1);
+
+	// 4) Partially recorded compound check: recorded step shows PASS, missing step stays visible as NOT RUN.
+	const compoundPartial = formatVerificationBlock({
+		entries: [mkEntry(tscCmd)],
+		liveFingerprint: fp,
+		requiredChecks: [compound],
+		now,
+	});
+	expect(compoundPartial).toContain("PASS");
+	expect(compoundPartial).toContain("NOT RUN");
+
+	// 5) A failing step is never aggregated into PASS.
+	const compoundFail = formatVerificationBlock({
+		entries: [mkEntry(tscCmd), mkEntry(lintCmd, { ok: false, exitCode: 1 })],
+		liveFingerprint: fp,
+		requiredChecks: [compound],
+		now,
+	});
+	expect(compoundFail).toContain("FAIL (exit 1)");
+	expect(compoundFail).not.toContain("NOT RUN");
+
+	// 6) validOnly: missing steps are omitted instead of NOT RUN (reviewer-context contract).
+	const compoundValidOnly = formatVerificationBlock({
+		entries: [mkEntry(tscCmd)],
+		liveFingerprint: fp,
+		requiredChecks: [compound],
+		validOnly: true,
+		now,
+	});
+	expect(compoundValidOnly).toContain("PASS");
+	expect(compoundValidOnly).not.toContain("NOT RUN");
+
+	// 7) Nothing recorded: a single NOT RUN row for the whole declared check (unchanged behavior).
+	const noneRun = formatVerificationBlock({
+		entries: [mkEntry("pnpm unit")],
+		liveFingerprint: fp,
+		requiredChecks: [compound],
+		now,
+	});
+	expect(noneRun).toContain("NOT RUN");
+	expect(noneRun.match(/NOT RUN/g)).toHaveLength(1);
+
+	// 8) Acceptance gating unchanged: cache reuse still requires the exact relCwd binding.
+	expect(findReusableVerificationPass([subEntry], tscCmd, fp)).toBeUndefined();
+	expect(findReusableVerificationPass([mkEntry(tscCmd)], tscCmd, fp)?.relCwd).toBe(".");
+
+	// 9) Store round-trip: a subdir run recorded through the ledger satisfies the declared check.
+	const root = mkdtempSync(join(tmpdir(), "verify-relcwd-"));
+	tmpDirs.push(root);
+	recordTaskVerification({ root }, "t-relcwd-declared", {
+		command: tscCmd,
+		relCwd: "packages/app",
+		fingerprint: fp,
+		ok: true,
+		exitCode: 0,
+		durationMs: 300,
+		source: "worker",
+		at: now - 200,
+	});
+	const ledger = readTaskVerification({ root }, "t-relcwd-declared");
+	expect(ledger.entries[0]?.relCwd).toBe("packages/app");
+	const storeBlock = formatVerificationBlock({
+		entries: ledger.entries,
+		liveFingerprint: fp,
+		requiredChecks: [tscCmd],
+		now,
+	});
+	expect(storeBlock).toContain("PASS");
+	expect(storeBlock).not.toContain("NOT RUN");
 });
 
 it("verification cache: drops legacy pipe/background entries and refuses to record untrusted commands", () => {
