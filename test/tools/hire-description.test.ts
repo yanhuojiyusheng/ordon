@@ -5,22 +5,19 @@ import { createHireTool as createMemberHireTool } from "../../src/tools/member/h
 const bossHire = createBossHireTool(() => ({}) as never);
 const memberHire = createMemberHireTool(1, () => true);
 
-describe("hire tool descriptions present approval thresholds as configurable defaults", () => {
+describe("hire tool descriptions present maxTeamSize cap without approval thresholds", () => {
 	for (const [label, tool] of [
 		["boss", bossHire],
 		["member", memberHire],
 	] as const) {
-		it(`${label} hire description names the default approval-start size and its config key`, () => {
-			expect(tool.description).toContain("default 10");
-			expect(tool.description).toContain("hireApprovalMinSize");
+		it(`${label} hire description names maxTeamSize and states hires join directly with no approval`, () => {
+			expect(tool.description).toContain("maxTeamSize");
+			expect(tool.description).toContain("no approval needed");
+			expect(tool.description).not.toContain("hireApprovalMinSize");
+			expect(tool.description).not.toContain("growthApprovalThreshold");
 		});
 
-		it(`${label} hire description names the default growth threshold and its config key`, () => {
-			expect(tool.description).toContain("default 30%");
-			expect(tool.description).toContain("growthApprovalThreshold");
-		});
-
-		it(`${label} hire description points at where the thresholds are configured`, () => {
+		it(`${label} hire description points at where maxTeamSize is configured`, () => {
 			expect(tool.description).toContain(".pi/steward/config.json");
 		});
 	}

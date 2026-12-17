@@ -457,8 +457,7 @@ it("member management tools via synchronous RPC: return the real taskId/board/di
 			expect(emittedFallback.length, `with callHost injected the legacy one-way emit must not be used: ${emittedFallback.length}`).toBe(0);
 			expect(stewardWakeups.length, `synchronous RPC must not inject redundant [from steward] wakeups into the manager session: ${JSON.stringify(stewardWakeups)}`).toBe(0);
 
-			// 5) A hire at 10+ members with a single batch of >=30% triggers human approval: it returns status="pending" at once without blocking the tool call, and the manager is notified asynchronously after the user decides
-			// buildSampleTeam already has 7 members: top up 2 to 9 without approval (<10 is approval-free), then hire 3 in one batch (9+3=12>=10 and 3>=ceil(9*0.3)=3), which triggers human approval
+			// 5) A hire at 10+ members joins synchronously within maxTeamSize with no approval dialog
 			await rt.hire([
 				{ name: "extra1", codename: "Owen", role: "worker", department: "fix" },
 				{ name: "extra2", codename: "Olga", role: "worker", department: "fix" },
@@ -471,12 +470,7 @@ it("member management tools via synchronous RPC: return the real taskId/board/di
 					{ name: "b3", codename: "Bly", role: "worker", },
 				],
 			});
-			expect(!bigHire.isError && bigHire.details?.status === "pending" && typeof resolveDialog === "function", `an over-threshold hire should return pending immediately instead of blocking on a dialog: ${JSON.stringify(bigHire)}`).toBeTruthy();
-			resolveDialog!(true);
-			for (let i = 0; i < 30 && !rt.team.members.b1!; i += 1) {
-				await new Promise((r) => setTimeout(r, 10));
-			}
-			expect(Boolean(rt.team.members.b1!) && stewardWakeups.some((w) => w.name === "m_fix" && w.text.includes("Bea")), `after user approval the roster should be updated and a decision notice delivered to the requesting manager: ${JSON.stringify(stewardWakeups)}`).toBeTruthy();
+			expect(!bigHire.isError && bigHire.details?.status === "completed" && Boolean(rt.team.members.b1) && resolveDialog === undefined, `a hire within maxTeamSize should complete synchronously with no dialog: ${JSON.stringify(bigHire)}`).toBeTruthy();
 
 			await rt.stopAndWait();
 		} finally {

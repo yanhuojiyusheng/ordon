@@ -107,36 +107,33 @@ it("doc contract: the three hire-approval threshold factors match the README des
 		}
 		return team;
 	};
-	const rows: Array<[number, number, boolean]> = [
-		[0, 1, true],
-		[0, 3, true],
-		[3, 1, false],
-		[3, 6, false],
-		[8, 1, false],
-		[9, 1, false],
-		[9, 2, false],
-		[9, 3, true],
-		[10, 1, false],
-		[10, 2, false],
-		[10, 3, true],
-		[11, 3, false],
-		[11, 4, true],
-		[7, 4, true],
-		[config.maxTeamSize - 1, 5, false],
+	const rows: Array<[number, number]> = [
+		[0, 1],
+		[0, 3],
+		[3, 1],
+		[3, 6],
+		[8, 1],
+		[9, 1],
+		[9, 3],
+		[10, 3],
+		[11, 4],
+		[7, 4],
+		[config.maxTeamSize - 1, 1],
+		[config.maxTeamSize - 1, 5],
 	];
-	for (const [current, batch, expectApproval] of rows) {
+	for (const [current, batch] of rows) {
 		const v = evaluateHire(mk(current), config, batch);
 		if (current + batch > config.maxTeamSize) {
 			expect(!v.allowed, `${current}+${batch} exceeds the hard cap and must be rejected`).toBeTruthy();
 			continue;
 		}
-		expect(v.allowed, `${current}+${batch} must be allowed (approval may still be needed): ${v.reason}`).toBeTruthy();
-		expect(v.needsApproval, `${current}+${batch} must match the README approval rule, actual: ${v.reason}`).toBe(expectApproval);
-		expect(!(v.smallQuota && v.needsApproval), `${current}+${batch}: the small-quota and needs-approval flags cannot both be true`).toBeTruthy();
+		expect(v.allowed, `${current}+${batch} within maxTeamSize must be allowed: ${v.reason}`).toBeTruthy();
+		expect(v.needsApproval, `${current}+${batch} within maxTeamSize must join directly without approval, actual: ${v.reason}`).toBe(false);
+		expect(v.smallQuota, `${current}+${batch} within maxTeamSize must mark smallQuota=true`).toBe(true);
 	}
 	const readme = readFileSync(join(root, "README.md"), "utf8");
-	expect(/首批[^\n]*审批|first (?:team build|batch)[^\n]*approv/i.test(readme), "the README must state that the first team build needs approval").toBeTruthy();
-	expect(/没有时限|等多久|无时限|no time limit/i.test(readme), "the README must state that approval has no time limit").toBeTruthy();
+	expect(/maxTeamSize/i.test(readme), "the README must state the maxTeamSize hard cap").toBeTruthy();
+	expect(/no approval/i.test(readme), "the README must state that hiring within maxTeamSize needs no approval").toBeTruthy();
 });
 
 

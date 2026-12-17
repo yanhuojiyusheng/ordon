@@ -217,14 +217,9 @@ it("empty-team bootstrap gate: self-created root task/plan/hire pass, while disp
 	});
 	expect(planned.ok && planned.taskId === rootTask.taskId, `in an empty team the Boss-created root task and plan must pass: ${JSON.stringify(planned)}`).toBeTruthy();
 
-	// Submit the first-batch hire request: it lands in approval and stays blocked meanwhile
+	// First-batch hire joins directly within maxTeamSize and unblocks the gate immediately
 	const asked = await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
-	expect(!asked.ok && runtime.pendingApproval(), "the first batch in an empty team must first file a request").toBeTruthy();
-	expect(/user approval|用户批准/.test(runtime.blockedByDraft() ?? ""), "while approval is pending member dispatch and talk stay blocked").toBeTruthy();
-	expect(/already pending approval/.test(runtime.hireBlock() ?? ""), "a pending request prevents duplicate submissions").toBeTruthy();
-
-	// After the user approves, everything opens up immediately and later tasks face no gate at all
-	expect((await runtime.approveHire()).ok, "after user approval the members are registered").toBeTruthy();
+	expect(asked.ok && asked.status === "admitted" && !runtime.pendingApproval(), "the first batch within maxTeamSize joins directly with no pending approval").toBeTruthy();
 	expect(runtime.blockedByDraft(), "after the first batch is registered the gate passes").toBe(undefined);
 	runtime.setTask("next new task");
 	expect(runtime.blockedByDraft(), "an existing team never hits the gate on new tasks").toBe(undefined);

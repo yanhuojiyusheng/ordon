@@ -86,33 +86,43 @@ it("M1: two concurrent hire batches cannot both slip past the hard cap", async (
 		{ name: `${tag}2`, codename: `${tag}B`, role: "worker", department: "" },
 	];
 	const [a, b] = await Promise.all([runtime.hire(batch("a")), runtime.hire(batch("b"))]);
-	expect(Object.keys(loadTeam(paths).members).length, "nothing joins the roster before approval").toBe(0);
-	const pending = runtime.pendingApproval();
-	expect(pending?.members.map((m) => m.name).join(","), "the pending request is still the first batch").toBe("a1,a2");
-	expect(!a.ok && /request submitted/.test(a.message), "the first batch is submitted and waits for the user's decision").toBeTruthy();
-	expect(!b.ok && b.message.includes(pending!.id), "the second batch should point at the existing request").toBeTruthy();
+	const admittedCount = [a, b].filter((r) => r.ok && r.status === "admitted").length;
+	const refusedCount = [a, b].filter((r) => !r.ok && /hard cap/.test(r.message)).length;
+	expect(admittedCount, "exactly one batch of 2 should be admitted under maxTeamSize=2").toBe(1);
+	expect(refusedCount, "the concurrent second batch must be rejected by the hard cap").toBe(1);
+	expect(Object.keys(loadTeam(paths).members).length, "total roster size must never exceed maxTeamSize=2").toBe(2);
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });
 
 it("M1: the roster changed while a request is pending, so approval rechecks capacity and duplicate names against the roster of that moment", async () => {
 	const { StewardRuntime } = runtimeModule;
+	const { saveApproval } = await import("../../src/team/approval.ts");
 	const dir = mkdtempSync(join(tmpdir(), "steward-m1b-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
 	hireMembers(team, paths, Array.from({ length: 10 }, (_, i) => ({ name: `x${i + 1}`, role: "worker", department: "" })));
 	saveTeam(paths, team);
 	writeFileSync(paths.config, JSON.stringify({ maxTeamSize: 13 }));
+	// Seed a legacy pending approval request for 3 members (10+3=13 fits before concurrent growth).
+	saveApproval(paths, {
+		version: 1,
+		id: "hire-m1b-cap",
+		kind: "hire",
+		status: "pending",
+		requestedAt: Date.now(),
+		reason: "legacy pending request",
+		first: false,
+		members: [
+			{ name: "z1", codename: "Zed", role: "worker", department: "" },
+			{ name: "z2", codename: "Bo", role: "worker", department: "" },
+			{ name: "z3", codename: "Cy", role: "worker", department: "" },
+		],
+	});
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await runtime.hire([
-		{ name: "z1", codename: "Zed", role: "worker", department: "" },
-		{ name: "z2", codename: "Bo", role: "worker", department: "" },
-		{ name: "z3", codename: "Cy", role: "worker", department: "" },
-	]);
-	expect(!asked.ok, "hiring 3 into a team of 10 hits the 30% approval line, so it should raise a request instead of joining directly").toBeTruthy();
-	expect(runtime.pendingApproval(), "a pending request should be left behind").toBeTruthy();
+	expect(runtime.pendingApproval(), "a pending request should be loaded from disk").toBeTruthy();
 
-// While this approval is pending, the other side exhausts the quota (simulating concurrent submits / manual file edits).
+	// While this approval is pending, the other side exhausts the quota (simulating concurrent submits / manual file edits).
 	const now = loadTeam(paths);
 	hireMembers(now, paths, [{ name: "y1", codename: "Wade", role: "worker", department: "" }]);
 	saveTeam(paths, now);
@@ -127,8 +137,17 @@ it("M1: the roster changed while a request is pending, so approval rechecks capa
 	rmSync(dir, { recursive: true, force: true });
 
 	const again = freshProject("approval-codename-recheck");
+	saveApproval(again.paths, {
+		version: 1,
+		id: "hire-m1b-codename",
+		kind: "hire",
+		status: "pending",
+		requestedAt: Date.now(),
+		reason: "legacy pending request",
+		first: true,
+		members: [{ name: "a", codename: "Max", role: "worker", department: "" }],
+	});
 	const approvalRuntime = new StewardRuntime({ cwd: again.dir, deliverToBoss: () => {} });
-	await approvalRuntime.hire([{ name: "a", codename: "Max" }]);
 	hireMembers(again.team, again.paths, [{ name: "b", codename: "Max", role: "worker", department: "" }]);
 	saveTeam(again.paths, again.team);
 	const clash = await approvalRuntime.approveHire();

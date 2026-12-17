@@ -269,21 +269,26 @@ it("hire: after an approval-free manager fills a vacant department, the bindings
 it("hire: after an approval-gated manager fills a vacant department, remaining members and vacant sub-department members are refreshed the same way", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const { dir, paths } = await vacantHireFixture("hire-bind-approval");
-	const { writeFileSync } = await import("node:fs");
-	const { join } = await import("node:path");
-// Only 10+ members fall under the growth threshold; 8 extra direct workers push the gate into the approval tier, and growthApprovalThreshold=0 forces approval.
+	const { saveApproval } = __load5;
 	const disk = loadTeam(paths);
 	hireMembers(disk, paths, Array.from({ length: 8 }, (_, i) => ({ name: `f${i}`, codename: `Pad${i}`, role: "worker", department: "" })));
 	saveTeam(paths, disk);
-	writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ growthApprovalThreshold: 0 }));
+	saveApproval(paths, {
+		version: 1,
+		id: "hire-bind-approval-1",
+		kind: "hire",
+		status: "pending",
+		requestedAt: Date.now(),
+		reason: "legacy pending request",
+		first: false,
+		members: [{ name: "m1", codename: "NewLead", role: "manager", department: "d" }],
+	});
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	const bound: Array<Record<string, unknown>> = [];
 	hireBindingProbe(rt, bound);
 	const latest = (name: string) => bound.filter((entry) => entry.name === name).at(-1);
 	try {
-		const result = await rt.hire([{ name: "m1", codename: "NewLead", role: "manager", department: "d" }]);
-		expect(!result.ok && result.status === "pending", `the approval tier should go pending: ${result.message}`).toBeTruthy();
-		const approved = await rt.approveHire(result.requestId);
+		const approved = await rt.approveHire("hire-bind-approval-1");
 		expect(approved.ok && approved.status === "admitted", `after approval it should join: ${approved.message}`).toBeTruthy();
 		expect(latest("w1")?.up, `after the approval-gated hire, w1's superior binding should be m1, got ${JSON.stringify(latest("w1"))}`).toBe("m1");
 		expect(latest("w2")?.up, `after the approval-gated hire, the superior binding of the vacant sub-department member w2 should be m1, got ${JSON.stringify(latest("w2"))}`).toBe("m1");
@@ -543,11 +548,10 @@ it("clone-seed: user messages, thinking, injected blocks and special/bili tools 
 });
 
 it("hire(cloneFrom): boss/member/chained clones work, manager authority boundaries hold, approval is persisted and a departed source degrades gracefully", async () => {
-	const { writeFileSync } = await import("node:fs");
 	const { join } = await import("node:path");
 	const { StewardRuntime } = runtimeModule;
 	const { CLONE_SEED_TYPE } = __load6;
-	const { loadApproval } = __load5;
+	const { loadApproval, saveApproval } = __load5;
 	const { hireApprovalDialog } = __load7;
 	const { dir, paths } = freshProject("hire-clone-e2e");
 
@@ -644,16 +648,19 @@ it("hire(cloneFrom): boss/member/chained clones work, manager authority boundari
 		]);
 		expect(fromEmpty.ok && fromEmpty.message.includes("has no inherit-able read-only research yet"), `a blank source should politely suggest creating a fresh session: ${fromEmpty.message}`).toBeTruthy();
 
-// 5) The approval flow persists cloneFrom + popup display + graceful degradation while the source is away
-		const disk = loadTeam(paths);
-		hireMembers(disk, paths, Array.from({ length: 6 }, (_, i) => ({ name: `pad${i}`, codename: `Pad${i}`, role: "worker", department: "" })));
-		saveTeam(paths, disk);
-		writeFileSync(join(dir, ".pi/steward/config.json"), JSON.stringify({ growthApprovalThreshold: 0 }));
-		rt.config.growthApprovalThreshold = 0;
-		const pendingHire = await rt.hire([
-			{ name: "w6", codename: "Fi", role: "worker", department: "dev", cloneFrom: "w1", cloneFocus: "focus on the APP entry" },
-		]);
-		expect(!pendingHire.ok && pendingHire.status === "pending", `a clone over the threshold should go to approval: ${pendingHire.message}`).toBeTruthy();
+// 5) Legacy persisted approval preserves cloneFrom + popup display + graceful degradation when the source leaves before approval
+		saveApproval(paths, {
+			version: 1,
+			id: "hire-clone-legacy-1",
+			kind: "hire",
+			status: "pending",
+			requestedAt: Date.now(),
+			reason: "legacy pending clone request",
+			first: false,
+			members: [
+				{ name: "w6", codename: "Fi", role: "worker", department: "dev", cloneFrom: "w1", cloneFocus: "focus on the APP entry" },
+			],
+		});
 		const savedReq = loadApproval(paths);
 		expect(savedReq?.members[0]?.cloneFrom === "w1" && savedReq?.members[0]?.cloneFocus === "focus on the APP entry", `approval.json must persist cloneFrom/cloneFocus: ${JSON.stringify(savedReq)}`).toBeTruthy();
 		let dialogTitle = "";
@@ -675,7 +682,7 @@ it("hire(cloneFrom): boss/member/chained clones work, manager authority boundari
 
 // Simulate the source member w1 leaving while approval is pending: after approval a blank session is created without blocking enrollment.
 		await rt.fire(["w1"]);
-		const approved = await rt.approveHire(pendingHire.requestId);
+		const approved = await rt.approveHire("hire-clone-legacy-1");
 		expect(approved.ok && approved.status === "admitted" && approved.message.includes("has left; created as a fresh blank session"), `after the source member leaves, an approved hire should degrade to a blank session: ${approved.message}`).toBeTruthy();
 	} finally {
 		rt.stop();

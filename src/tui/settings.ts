@@ -216,11 +216,6 @@ function parseTokenLabel(label: string): number {
 	return Number.isFinite(num) && num >= 0 ? Math.floor(num) : 0;
 }
 
-function formatGrowthRatio(ratio: number, lang: StewardLanguage): string {
-	if (ratio <= 0) return pickLang(lang, { en: "0% (Always)", zh: "0% (全审)" });
-	return `${Math.round(ratio * 100)}%`;
-}
-
 function formatDurationMs(ms: number, zeroLabel: string): string {
 	if (!ms || ms <= 0) return zeroLabel;
 	if (ms % 60_000 === 0) return `${ms / 60_000}m`;
@@ -570,36 +565,6 @@ const NUMERIC_SPECS: readonly NumericSettingSpec[] = [
 		getDisplayInt: (cfg) => cfg.maxDepartmentDepth,
 		formatDisplay: (cfg) => String(cfg.maxDepartmentDepth),
 		toPatch: (n) => ({ maxDepartmentDepth: n }),
-	},
-	{
-		id: "hireApprovalMinSize",
-		title: { en: "Hire Approval Min Team Size", zh: "扩编审批起始人数" },
-		description: {
-			en: "Minimum resulting team size where expansion batches require growth approval (default 10; smaller teams auto-approve after first batch)",
-			zh: "已有团队扩编后达到该人数起启用增幅审批（默认 10；低于该人数时直接免审入册，首个空团队建队仍必审）",
-		},
-		min: 1,
-		max: 500,
-		step: 1,
-		unitName: { en: "members", zh: "人" },
-		getDisplayInt: (cfg) => cfg.hireApprovalMinSize,
-		formatDisplay: (cfg) => String(cfg.hireApprovalMinSize),
-		toPatch: (n) => ({ hireApprovalMinSize: n }),
-	},
-	{
-		id: "growthApprovalThreshold",
-		title: { en: "Expansion Approval Ratio (%)", zh: "扩编审批增幅比例 (%)" },
-		description: {
-			en: "Once team reaches approval min size, a batch ≥ ceil(current × ratio) triggers approval (0% = approve every expansion)",
-			zh: "团队达到审批起始人数后，单批增员达现有规模该比例（向上取整）时弹出雇佣审批；0% 表示每次都审",
-		},
-		min: 0,
-		max: 100,
-		step: 5,
-		unitName: { en: "%", zh: "%" },
-		getDisplayInt: (cfg) => Math.round(cfg.growthApprovalThreshold * 100),
-		formatDisplay: (cfg, lang) => formatGrowthRatio(cfg.growthApprovalThreshold, lang),
-		toPatch: (n) => ({ growthApprovalThreshold: n / 100 }),
 	},
 	{
 		id: "directSpanRemindThreshold",
@@ -2337,8 +2302,6 @@ export class StewardSettingsComponent extends Container {
 			},
 			numeric("maxTeamSize"),
 			numeric("maxDepartmentDepth"),
-			numeric("hireApprovalMinSize"),
-			numeric("growthApprovalThreshold"),
 			numeric("directSpanRemindThreshold"),
 			numeric("rackSize"),
 			numeric("stallTimeoutMs"),
@@ -2734,8 +2697,7 @@ export function parseSettingCliAssignment(
 		}
 		case "rackSize":
 		case "maxTeamSize":
-		case "maxDepartmentDepth":
-		case "hireApprovalMinSize": {
+		case "maxDepartmentDepth": {
 			const num = Number(val);
 			if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1) {
 				return {
@@ -2769,25 +2731,6 @@ export function parseSettingCliAssignment(
 				ok: true,
 				patch: { directSpanRemindThreshold: num },
 				display: `directSpanRemindThreshold = ${num}`,
-			};
-		}
-		case "growthApprovalThreshold": {
-			const lower = val.toLowerCase();
-			const num = lower.endsWith("%") ? Number(lower.slice(0, -1)) / 100 : Number(lower);
-			if (!Number.isFinite(num) || num < 0 || num > 1) {
-				return {
-					ok: false,
-					message:
-						pickLang(lang, {
-							en: "growthApprovalThreshold must be a number or percentage between 0 and 1 (e.g. 0.3 / 30%, max 100%)",
-							zh: "growthApprovalThreshold 必须为 0～1 之间的数字或百分比（如 0.3 / 30%，上限 100%）",
-						}),
-				};
-			}
-			return {
-				ok: true,
-				patch: { growthApprovalThreshold: num },
-				display: `growthApprovalThreshold = ${formatGrowthRatio(num, lang)}`,
 			};
 		}
 		case "stallTimeoutMs": {
@@ -3110,7 +3053,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / hireApprovalMinSize / growthApprovalThreshold / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -3157,8 +3100,6 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		`  roleSkills / managerSkills      ${summarizeSkillOverrides(cfg, lang)}`,
 		`  maxTeamSize                     ${cfg.maxTeamSize}`,
 		`  maxDepartmentDepth              ${cfg.maxDepartmentDepth}`,
-		`  hireApprovalMinSize             ${cfg.hireApprovalMinSize}`,
-		`  growthApprovalThreshold         ${formatGrowthRatio(cfg.growthApprovalThreshold, lang)}`,
 		`  directSpanRemindThreshold       ${cfg.directSpanRemindThreshold <= 0 ? offLabel(lang) : cfg.directSpanRemindThreshold}`,
 		`  rackSize                        ${cfg.rackSize}`,
 		`  stallTimeoutMs                  ${formatDurationMs(cfg.stallTimeoutMs, "120s")}`,

@@ -30,7 +30,7 @@ const basePersonFields = {
 	temporary: Type.Optional(
 		Type.Boolean({
 			description:
-				"Optional: mark this member as temporary (exempt from permanent span reminders and expansion growth approval; standalone temporary members auto-release when their assigned tasks finish while keeping deliverables and history)",
+				"Optional: mark this member as temporary (exempt from permanent span reminders; standalone temporary members auto-release when their assigned tasks finish while keeping deliverables and history)",
 		}),
 	),
 };
@@ -54,7 +54,7 @@ const departmentSchema = Type.Object({
 	temporary: Type.Optional(
 		Type.Boolean({
 			description:
-				"Optional: create a temporary task-force department (e.g. short-term audit or verification squad). All its members and sub-departments must be temporary (non-temporary hires are refused), it is exempt from permanent span reminders and expansion growth approval, and the whole temporary department auto-dissolves once its manager's task finishes while preserving deliverables, archives, and history",
+				"Optional: create a temporary task-force department (e.g. short-term audit or verification squad). All its members and sub-departments must be temporary (non-temporary hires are refused), it is exempt from permanent span reminders, and the whole temporary department auto-dissolves once its manager's task finishes while preserving deliverables, archives, and history",
 		}),
 	),
 	manager: Type.Optional(
@@ -109,7 +109,7 @@ const parameters = Type.Object({
 	),
 	members: Type.Optional(
 		Type.Array(flatMemberSchema, {
-			description: "Optional: recruit direct boss members (department left empty) or assign department flatly; can be mixed with departments in one batch, with only one approval prompt for the whole batch",
+			description: "Optional: recruit direct boss members (department left empty) or assign department flatly; can be mixed with departments in one batch",
 		}),
 	),
 });
@@ -223,7 +223,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Batch-recruit team members. Builds standing function departments or temporary task-force departments (temporary: true) with manager and members in one departments call, or recruits direct boss members (standing or temporary: true) via members; the two can be mixed in one batch with a single approval prompt. Standalone temporary members auto-release when their assigned tasks finish; temporary departments cannot hire non-temporary staff and auto-dissolve when their manager's task finishes (deliverables and history are preserved). Staff to task difficulty and gaps, preferring the reuse of idle members that match. The first batch on an empty team needs approval; with an existing team, temporary expansions join directly within maxTeamSize, and permanent hires that keep it under the approval-start size (default 10 members, configurable via hireApprovalMinSize) are admitted without approval; once the team reaches that size, a permanent batch reaching the growth threshold of current size (default 30%, rounded up, configurable via growthApprovalThreshold; both settings live in .pi/steward/config.json or /steward settings) needs approval; exceeding the hard cap is rejected.",
+			"Batch-recruit team members. Builds standing function departments or temporary task-force departments (temporary: true) with manager and members in one departments call, or recruits direct boss members (standing or temporary: true) via members; the two can be mixed in one batch. Standalone temporary members auto-release when their assigned tasks finish; temporary departments cannot hire non-temporary staff and auto-dissolve when their manager's task finishes (deliverables and history are preserved). Staff to task difficulty and gaps, preferring the reuse of idle members that match. All hires within maxTeamSize (default 30, configurable via .pi/steward/config.json or /steward settings) join the roster directly with no approval needed; exceeding maxTeamSize is rejected.",
 		promptSnippet: "Batch-recruit direct members or departments (standing or temporary: true; supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {

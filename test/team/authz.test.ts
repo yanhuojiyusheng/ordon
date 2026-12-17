@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type RackEvent } from "../../src/rack/rack-protocol.ts";
+import { saveApproval } from "../../src/team/approval.ts";
 import { authorize, hireDepartment, verifyActorGeneration } from "../../src/team/authz.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -82,11 +83,11 @@ describe("Authorization: who may do what to whom", () => {
 			trackRuntime(runtime);
 			runtime.start();
 			await request("m2", [{ name: "fake", role: "worker" }], "fake");
-			expect(runtime.pendingApproval(), "displaying a codename must not make an ordinary member look like a manager").toBeUndefined();
+			expect(loadTeam(paths).members.fake, "displaying a codename must not make an ordinary member look like a manager").toBeUndefined();
 			await request("m1", [{ name: "bad", role: "boss" }], "bad");
 			await request("m1", [{ name: "bad2", role: "manager" }], "bad2");
-			expect(runtime.pendingApproval(), "a manager cannot hire a boss or another manager").toBeUndefined();
-			// Hiring 3 people at once after reaching 10 members hits the 30% (rounded up) threshold, producing a pending request that verifies permission re-checks after a restart.
+			expect(loadTeam(paths).members.bad ?? loadTeam(paths).members.bad2, "a manager cannot hire a boss or another manager").toBeUndefined();
+			// Ordinary-member hires within maxTeamSize are admitted directly for the sitting manager.
 			await request(
 				"m1",
 				[
@@ -96,7 +97,21 @@ describe("Authorization: who may do what to whom", () => {
 				],
 				"valid",
 			);
-			expect(runtime.pendingApproval()?.members[0]?.name, "the sitting manager may request ordinary members for this department").toBe("valid");
+			const afterHire = loadTeam(paths);
+			expect(afterHire.members.valid && afterHire.members.valid2 && afterHire.members.valid3, "the sitting manager may hire ordinary members for this department directly").toBeTruthy();
+			// Seed a legacy pending approval request from m1 to verify permission re-checks after a restart.
+			saveApproval(paths, {
+				version: 1,
+				id: "hire-authz-recheck",
+				kind: "hire",
+				status: "pending",
+				requestedAt: Date.now(),
+				reason: "legacy pending request",
+				first: false,
+				members: [{ name: "valid4", role: "worker", department: "docs" }],
+				applicant: { name: "m1", generation: 1, department: "docs" },
+			});
+			expect(runtime.pendingApproval()?.members[0]?.name, "the seeded pending request belongs to m1").toBe("valid4");
 			expect((await runtime.fire(["m1"])).ok, "the original manager is suspended while the request is pending").toBe(true);
 			runtime.stop();
 			const reopened = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
@@ -107,7 +122,7 @@ describe("Authorization: who may do what to whom", () => {
 				const disk = loadTeam(paths);
 				expect(disk.members.m1?.role === "worker" && disk.departments[0]?.manager === "m2", "a recall keeps identity and session while management permission sits with the sitting manager").toBe(true);
 				const result = await reopened.approveHire();
-				expect(!result.ok && !loadTeam(paths).members.valid, "after a restart, approval must also recheck that the original requester still holds the post").toBe(true);
+				expect(!result.ok && !loadTeam(paths).members.valid4, "after a restart, approval must also recheck that the original requester still holds the post").toBe(true);
 				expect(reopened.lastRequest?.decidedBy, "a failed permission recheck must persist a terminal state").toBe("recheck");
 			} finally {
 				reopened.stop();

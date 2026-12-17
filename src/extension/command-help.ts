@@ -172,8 +172,8 @@ const HELP_ENTRIES = {
 				"`--部门` 必须写在所有成员参数之后（也支持 `--dept`）；省略时成员直属 boss。",
 			),
 			h(
-				"The first hire on an empty team, or one batch reaching 30% of the current headcount after 10 members, triggers an untimed approval; other expansion joins directly.",
-				"空团队首次组队，或满 10 人后单批达现有规模 30% 时触发无时限雇佣审批；其余扩编直接入册。",
+				"All valid hires within `maxTeamSize` (default 30) join the roster directly with no approval needed; batches exceeding `maxTeamSize` are refused.",
+				"只要招完总人数不超过 `maxTeamSize`（默认 30），所有合法雇佣均直接免审入册；超出上限整批拒绝。",
 			),
 		],
 		examples: [
@@ -571,8 +571,8 @@ const HELP_ENTRIES = {
 				"交互界面沿用 Pi 原生 `/settings` 风格（默认英文界面、支持 `language` 切换 `en`/`zh`；直接输入搜索、↑↓ 选择、`←`/`→` 调数值或双向切换、Enter 弹出纯数字输入框或子菜单、Esc 返回）。",
 			),
 			h(
-				"Editable items include the project language (`language`), member compaction (`memberCompaction.bili` / `triggerRatio` / `maxTokens`), clone/role-swap distillation limits (`cloneInlineTokenLimit`), `bossDelivery`, `codemode`, `readonlySandbox`, per-level manager models, thinking levels and skills (`managerModels.<level>` / `managerThinking.<level>` / `managerSkills.<level>`, unset levels inherit their manager) plus `roleModels` / `roleThinking` / `roleSkills` (member skills are all disabled by default; foreground Boss stays unchanged), the expansion-approval headcount (`hireApprovalMinSize`, 10 by default) and ratio, the direct-span reminder threshold (`directSpanRemindThreshold`, 9 by default, 0 disables), team size/levels, timeouts and view effects.",
-				"支持修改项目主体语言（`language`）、员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、按部门层级部长模型、思考强度与 skills（`managerModels.<level>` / `managerThinking.<level>` / `managerSkills.<level>`，未配层级默认继承直属上级）与 `roleModels` / `roleThinking` / `roleSkills`（员工 skills 默认全部不启用，前台 Boss 保持不变）、扩编审批起始人数（`hireApprovalMinSize`，默认 10）与增幅比例、划分部门直属提醒人数（`directSpanRemindThreshold`，默认 9，0 关闭）、团队人数/层级、超时项与视图动效。",
+				"Editable items include the project language (`language`), member compaction (`memberCompaction.bili` / `triggerRatio` / `maxTokens`), clone/role-swap distillation limits (`cloneInlineTokenLimit`), `bossDelivery`, `codemode`, `readonlySandbox`, per-level manager models, thinking levels and skills (`managerModels.<level>` / `managerThinking.<level>` / `managerSkills.<level>`, unset levels inherit their manager) plus `roleModels` / `roleThinking` / `roleSkills` (member skills are all disabled by default; foreground Boss stays unchanged), the direct-span reminder threshold (`directSpanRemindThreshold`, 9 by default, 0 disables), team size/levels (`maxTeamSize`, `maxDepartmentDepth`), timeouts and view effects.",
+				"支持修改项目主体语言（`language`）、员工压缩策略（`memberCompaction.bili` / `triggerRatio` / `maxTokens`）、克隆/换角蒸馏阈值（`cloneInlineTokenLimit`）、`bossDelivery`、`codemode`、`readonlySandbox`、按部门层级部长模型、思考强度与 skills（`managerModels.<level>` / `managerThinking.<level>` / `managerSkills.<level>`，未配层级默认继承直属上级）与 `roleModels` / `roleThinking` / `roleSkills`（员工 skills 默认全部不启用，前台 Boss 保持不变）、划分部门直属提醒人数（`directSpanRemindThreshold`，默认 9，0 关闭）、团队最大人数与部门层级（`maxTeamSize`、`maxDepartmentDepth`）、超时项与视图动效。",
 			),
 			h(
 				"Every change is written atomically into the selected layer's (global/project/team) `config.json` and applied in place: boss `codemode` and global policies take effect immediately, and affected member sessions finish their in-flight turn before rebuilding with the new config on the next dispatch or reconnect.",
@@ -582,7 +582,7 @@ const HELP_ENTRIES = {
 		examples: [
 			h("/steward settings", "/steward settings"),
 			h("/steward settings set language zh", "/steward settings set language zh"),
-			h("/steward settings set hireApprovalMinSize 12", "/steward settings set hireApprovalMinSize 12"),
+			h("/steward settings set maxTeamSize 40", "/steward settings set maxTeamSize 40"),
 			h("/steward settings set managerModels.2 openai/gpt-5.3-codex", "/steward settings set managerModels.2 openai/gpt-5.3-codex"),
 			h("/steward settings set roleModels.worker openai/gpt-5-mini --global", "/steward settings set roleModels.worker openai/gpt-5-mini --global"),
 			h("/steward settings set roleSkills.worker systematic-debugging,ponytail", "/steward settings set roleSkills.worker systematic-debugging,ponytail"),

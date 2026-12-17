@@ -40,8 +40,8 @@ it("command: /steward settings set strips a matching whole-value quote wrapper b
 		expect((disk().acceptance as Record<string, unknown>).exemptGlobs, "persisted globs must have no stray quotes").toEqual(["docs/**", "*.md"]);
 
 		// Bare values and inner-quote/array forms keep the existing parser behavior.
-		await runStewardCommand("settings set hireApprovalMinSize 12", deps);
-		expect(runtime.config.hireApprovalMinSize, "bare numeric values stay unchanged").toBe(12);
+		await runStewardCommand("settings set maxTeamSize 42", deps);
+		expect(runtime.config.maxTeamSize, "bare numeric values stay unchanged").toBe(42);
 		await runStewardCommand('settings set acceptance.exemptGlobs ["docs/**","*.md"]', deps);
 		expect((disk().acceptance as Record<string, unknown>).exemptGlobs, "non-wrapper values stay untouched by the quote stripper").toEqual(['["docs/**"', '"*.md"]']);
 	} finally {

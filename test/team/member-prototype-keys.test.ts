@@ -135,14 +135,12 @@ it("prototype keys: restoreMember does not mistake an inherited member for an ac
 	expect(lookup(plain.members, "propertyIsEnumerable")!.generation, "the recalled member keeps its generation").toBe(1);
 });
 
-it("prototype keys: a real runtime admits a prototype-key name into a fresh team only through approval, and persists it", async () => {
+it("prototype keys: a real runtime admits a prototype-key name into a fresh team directly, and persists it", async () => {
 	const { dir } = freshProject("proto-runtime-first");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	trackRuntime(runtime);
 	const asked = await runtime.hire([{ name: "constructor", codename: "Ct", role: "worker" }]);
-	expect(!asked.ok && asked.status === "pending", `the first hire still needs approval: ${asked.message}`).toBeTruthy();
-	const approved = await runtime.approveHire();
-	expect(approved.ok, `approval must admit the batch instead of rejecting it as 'already exists': ${approved.message}`).toBeTruthy();
+	expect(asked.ok && asked.status === "admitted", `first hire within maxTeamSize joins directly: ${asked.message}`).toBeTruthy();
 	const back = loadTeam(runtime.paths);
 	expect(lookup(back.members, "constructor")!.generation, "the admitted member must be on disk at a numeric generation").toBe(1);
 });

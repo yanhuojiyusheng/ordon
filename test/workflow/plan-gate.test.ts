@@ -96,9 +96,8 @@ it("gate: during empty-team bootstrap write/edit are blocked, the first hired ba
 	});
 	expect(rootTask.taskId && !runtime.canEditFiles(), "before the first batch is registered the self-created root task keeps file writes blocked").toBeTruthy();
 
-	await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
-	expect(runtime.blockedFromEditing(), "file edits stay forbidden while approval is pending").not.toBe(undefined);
-	expect((await runtime.approveHire()).ok, "approval must register the members").toBeTruthy();
+	const hiredFirst = await runtime.hire([{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
+	expect(hiredFirst.ok && hiredFirst.status === "admitted", "first batch within maxTeamSize joins directly without approval").toBeTruthy();
 	expect(runtime.blockedFromEditing(), "after the first batch is registered file edits pass").toBe(undefined);
 	expect(runtime.canEditFiles(), "canEditFiles must be true after the first batch is registered").toBeTruthy();
 
@@ -662,18 +661,13 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	const gated = await toolCall(beforeHire);
 	expect(gated?.block, "write must still be blocked before the first batch is registered").toBe(true);
 	expect(/team|first batch|hire/.test(gated?.reason ?? ""), `the block must guide the caller to hire: ${gated?.reason}`).toBeTruthy();
-	// 4. Once the first batch of applications is approved and hired → allowed, and later new tasks no longer trigger write interception.
+	// 4. First batch of hires joins directly within maxTeamSize (no popup) → write unblocked, and later tasks stay unblocked.
 	const hireTool = toolOf(handlers, "tool:hire");
 	expect(hireTool, "the extension must register the hire tool").toBeTruthy();
 	let opened = 0;
-	ctx.ui.select = async (title: string, choices: string[], options?: { timeout?: number }) => {
+	ctx.ui.select = async () => {
 		opened++;
-		// Default `en`: an online path without `config.language` should get English titles (the zh/en phrasing is covered by other cases).
-		expect(title.includes("Alex") && title.includes("Hire approval"), `the popup must show the pending members: ${title}`).toBeTruthy();
-		expect(options?.timeout, "hire approval has no timeout").toBe(undefined);
-		expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "the request is saved before the popup").toBe("pending");
-		expect(!loadTeam(paths).members.w1, "members are not registered before the user decides").toBeTruthy();
-		return choices[0];
+		return undefined;
 	};
 	const hired = await hireTool.execute(
 		"h1",
@@ -682,7 +676,8 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 		undefined,
 		ctx,
 	);
-	expect(opened === 1 && hired.details?.status === "admitted", "hire must open the popup automatically and return the result after the user accepts").toBeTruthy();
+	expect(opened === 0 && hired.details?.status === "admitted", "hire within maxTeamSize must join directly with no popup").toBeTruthy();
+	expect(Boolean(loadTeam(paths).members.w1), "member is registered on disk immediately").toBeTruthy();
 	const theme = { fg: (_color: string, text: string) => text };
 	const renderContext = { outputPad: 0 };
 	setCardLang("zh");
@@ -701,7 +696,6 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	const expanded = renderer(createTask).renderResult(dispatched, { expanded: true }, theme, renderContext).render(80).join("\n");
 	expect(collapsed.includes("Alex · task-preview") && !collapsed.includes("reports/"), "the dispatch summary must keep the member and the task number").toBeTruthy();
 	expect(expanded.includes("reports/task-preview.md"), "expanding the dispatch result must show the report path").toBeTruthy();
-	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "approval and registration become visible together").toBe("approved");
 	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };
 	expect(!(await toolCall(after))?.block, "write must no longer be blocked after the first batch is registered").toBeTruthy();
 	void beforePlanBranch;
@@ -716,12 +710,13 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 		return choices[1];
 	};
 	await hookOf(handlers, "cmd:steward")("hire w2:Mia --部门 docs", ctx);
-	expect(opened === 1 && loadTeam(paths).members.w2, "growing an existing team to 2 members registers directly with no popup").toBeTruthy();
+	expect(opened === 0 && loadTeam(paths).members.w2, "growing an existing team to 2 members registers directly with no popup").toBeTruthy();
 	const largerBatch = Array.from({ length: 8 }, (_, i) => `w${i + 3}`).join(" ");
 	await hookOf(handlers, "cmd:steward")(`hire ${largerBatch} --部门 docs`, ctx);
-	expect(opened === 2 && !loadTeam(paths).members.w3, "a manual request growing the team to 10 must pop up and can be rejected").toBeTruthy();
-	const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
-	expect(rejected.status === "rejected" && rejected.decidedBy === "user", "an explicit rejection must persist the user decision").toBeTruthy();
+	expect(opened === 0 && loadTeam(paths).members.w3, "growing the team to 10 within maxTeamSize registers directly with no popup").toBeTruthy();
+	const overCapBatch = Array.from({ length: 21 }, (_, i) => `w${i + 11}`).join(" ");
+	await hookOf(handlers, "cmd:steward")(`hire ${overCapBatch} --部门 docs`, ctx);
+	expect(opened === 0 && !loadTeam(paths).members.w11, "a batch exceeding maxTeamSize is hard-rejected with no popup").toBeTruthy();
 	const finishTaskTool = toolOf(handlers, "tool:finish_task");
 	expect(finishTaskTool && !handlers.has("tool:finish"), "the extension closes work through finish_task only and no longer registers a finish tool").toBeTruthy();
 	hookOf(handlers, "session_shutdown")?.({ type: "session_shutdown" }, ctx);
@@ -1016,7 +1011,7 @@ it("injection: an empty team with a self-created root task still needs hire to f
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	await runtime.createTask("boss", "fix the typo in the README");
 	const state = runtime.stewardState()?.state ?? "";
-	expect(state.includes("hire") && state.includes("first employment request"), `an empty team must be guided to hire: ${state}`).toBeTruthy();
+	expect(state.includes("hire") && state.includes("initial team"), `an empty team must be guided to hire: ${state}`).toBeTruthy();
 	expect(!state.includes("直调 finish"), `an empty team must not be told to wrap up directly: ${state}`).toBeTruthy();
 	runtime.stop();
 });

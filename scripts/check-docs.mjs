@@ -566,20 +566,18 @@ check("M14: README spells out Vitest isolation and failure semantics", () => {
 check("M14: the README approval notes match the real behaviour of approval.ts / hire.ts", () => {
 	const hire = read("src/team/hire.ts");
 	const approval = read("src/team/approval.ts");
-	const types = read("src/team/types.ts");
 	const runtime = readRuntimeBundle();
 	for (const [label, pattern] of [
-		["fewer than 10 members", /fewer than 10/i],
-		["team formation", /a team must be formed|initial team must be approved/i],
+		["maxTeamSize hard cap", /maxTeamSize/i],
+		["team formation", /a team must be formed/i],
 		["no time limit", /no time limit/i],
-		["approve hire / reject hire", /the user to "hire" or "reject"/i],
-		["Esc postpones", /Esc postpones/i],
+		["approve hire / reject hire", /"hire" or "reject"/i],
+		["Esc postpones", /Esc`? postpones/i],
 	]) {
 		assert(pattern.test(readme), `README must mention “${label}”`);
 	}
-	assert(/first (?:team build|batch)[^\n]*approv/i.test(readme), "README must state that the first hiring batch needs approval");
 	assert(!readme.includes("超时只在"), "approvals have no time limit, README must not still say “only on timeout…”");
-	// The request must really hit disk (the write function exists and the runtime calls it), otherwise "still approvable after restart" is unfounded.
+	// Legacy approval persistence/recovery must remain intact even though new hires join directly within maxTeamSize.
 	assert(approval.includes("export function saveApproval"), "approval.ts must persist the request to disk");
 	assert(approval.includes('"pending" | "approved" | "rejected"'), "the request must distinguish pending from the two terminal states");
 	assert(/saveApproval\((?:this\.)?(?:host\.)?paths, request\)/.test(runtime), "hire must persist the request when filing it");
@@ -587,14 +585,12 @@ check("M14: the README approval notes match the real behaviour of approval.ts / 
 	assert(/withStateLock\((?:this\.)?(?:host\.)?paths, \(\) => (?:this\.)?stageHire/.test(runtime), "filing, review, enlistment and terminal state must happen under one state lock");
 	assert(hire.includes("allowed: false"), "hire.ts must be able to hard-reject (beyond the hard cap)");
 	assert(runtime.includes("if (!verdict.allowed)"), "runtime must run the hard-reject check before filing");
-	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime must exempt small quotas (enlist directly, no request)");
+	assert(runtime.includes("if (!verdict.needsApproval)"), "runtime must enlist directly when approval is not needed");
 	const dialog = read("src/tui/dialog.ts");
 	assert(dialog.includes("ctx.ui.select(title, [approve, refuse], { signal })"), "the hire dialog must distinguish approve, reject and postpone, without a time limit");
 	const steward = read("src/extension/steward.ts");
 	assert(!/case "(?:approve|reject)":/.test(steward), "approve and reject must be collected by the hire dialog");
-	assert(hire.includes("HIRE_APPROVAL_MIN_SIZE = 10"), "an existing team hiring fewer than 10 members must enlist directly");
-	assert(types.includes("growthApprovalThreshold: 0.3"), "the default growth threshold must be 0.3");
-	assert(types.includes("absoluteApprovalThreshold: 9"), "the default absolute threshold must be 9");
+	assert(!hire.includes("needsApproval: true"), "hire.ts must not require approval for hires within maxTeamSize");
 });
 
 // The resolution table itself must be verified, otherwise it is an essay nobody can check.
@@ -1845,7 +1841,6 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/workflow/board-and-inject-metrics.test.ts",
 		"test/workflow/message-zh-gate.test.ts",
 		"test/workflow/message-zh.test.ts",
-		"test/workflow/plan-draft.test.ts",
 		"test/workflow/plan-gate.test.ts",
 		"test/workflow/receipt-keys-bilingual.test.ts",
 		"test/workflow/rework-generation-guard.test.ts",

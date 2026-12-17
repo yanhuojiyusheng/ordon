@@ -286,11 +286,11 @@ export interface StewardConfig {
 	maxDepartmentDepth: number;
 	/** Direct-report count that triggers soft reminders to organize into departments (default 9; 0 = Off). */
 	directSpanRemindThreshold: number;
-	/** Minimum resulting team size at which expansion batches are subject to growth approval (default 10; < threshold auto-approved). */
+	/** Legacy compatibility field retained for config parsing; hiring is gated only by maxTeamSize. */
 	hireApprovalMinSize: number;
-	/** Fractional growth requiring approval when the resulting team reaches hireApprovalMinSize (ceil(current * ratio)). */
+	/** Legacy compatibility field retained for config parsing; hiring is gated only by maxTeamSize. */
 	growthApprovalThreshold: number;
-	/** Legacy compatibility field retained for config parsing; expansion approval follows hireApprovalMinSize + growthApprovalThreshold. */
+	/** Legacy compatibility field retained for config parsing; hiring is gated only by maxTeamSize. */
 	absoluteApprovalThreshold: number;
 	/** A run with no events for this long and no active tool is considered stuck. */
 	stallTimeoutMs: number;

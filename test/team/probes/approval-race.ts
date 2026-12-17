@@ -25,11 +25,27 @@ fs.renameSync = ((source: fs.PathLike, target: fs.PathLike) => {
 syncBuiltinESMExports();
 
 const module = new URL("../../../src/workflow/runtime.ts", import.meta.url).href;
+const lockModule = new URL("../../../src/project/lock.ts", import.meta.url).href;
+const approvalModule = new URL("../../../src/team/approval.ts", import.meta.url).href;
 const { StewardRuntime } = await import(module);
+const { withStateLock } = await import(lockModule);
+const { saveApproval } = await import(approvalModule);
 const owner = new StewardRuntime({ cwd, deliverToBoss: () => {} });
 try {
-	if (action === "submit") await owner.hire([{ name: "first", role: "worker" }]);
-	else if (action === "reject") {
+	if (action === "submit") {
+		withStateLock(owner.paths, () => {
+			saveApproval(owner.paths, {
+				version: 1,
+				id: `hire-probe-${Date.now().toString(36)}`,
+				kind: "hire",
+				status: "pending",
+				requestedAt: Date.now(),
+				reason: "legacy pending request",
+				first: true,
+				members: [{ name: "first", role: "worker", department: "" }],
+			});
+		});
+	} else if (action === "reject") {
 		if (!owner.rejectHire().ok) throw new Error("rejection was not saved");
 	} else if (!(await owner.approveHire()).ok) throw new Error("approval was not saved");
 } finally {

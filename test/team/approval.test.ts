@@ -49,6 +49,27 @@ afterEach(() => {
 });
 
 
+/** Seed a legacy pending approval request on disk (new hires within maxTeamSize are admitted directly). */
+let seededCounter = 0;
+function seedPending(
+	paths: ReturnType<typeof stewardPaths>,
+	members: __load1.HireRequestMember[],
+	opts: Partial<Pick<__load1.HireRequest, "id" | "first" | "reason" | "requestedAt">> = {},
+): __load1.HireRequest {
+	const request: __load1.HireRequest = {
+		version: 1,
+		id: opts.id ?? `hire-seeded-${++seededCounter}`,
+		kind: "hire",
+		status: "pending",
+		requestedAt: opts.requestedAt ?? Date.now(),
+		reason: opts.reason ?? "first hire requires user approval",
+		first: opts.first ?? true,
+		members,
+	};
+	__load1.saveApproval(paths, request);
+	return request;
+}
+
 it("Gate: while an empty team is pending approval or unfinished subordinate tasks remain, the Boss root task finish_task(done) is blocked", async () => {
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-fin-"));
@@ -58,8 +79,8 @@ it("Gate: while an empty team is pending approval or unfinished subordinate task
 	const missing = await runtime.finishTask("boss", "t-missing", { outcome: "done" });
 	expect(!missing.ok, "a non-existent root task must not be closed").toBeTruthy();
 	const rootTask = await runtime.createTask("boss", "tidy up the repo docs");
-	await runtime.hire([{ name: "w1", codename: "Sam", role: "worker", department: "" }]);
-	expect(runtime.pendingApproval(), "the first hire on an empty team should go pending approval").toBeTruthy();
+	seedPending(paths, [{ name: "w1", codename: "Sam", role: "worker", department: "" }]);
+	expect(runtime.pendingApproval(), "a legacy pending approval request should be recognized").toBeTruthy();
 	const whilePending = await runtime.finishTask("boss", rootTask.taskId, { outcome: "done" });
 	expect(!whilePending.ok && /user approval/.test(whilePending.message), `the root task must not be closed while approval is pending: ${whilePending.message}`).toBeTruthy();
 	await runtime.approveHire();
@@ -100,9 +121,12 @@ it("Approval: a corrupt file is reported, its bytes are backed up, and a later h
 
 		const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 		try {
-			const hired = await runtime.hire([{ name: "after-corrupt", role: "worker", department: "" }]);
-			expect(hired.status, `a later hire must create a new pending request: ${hired.message}`).toBe("pending");
-			expect(runtime.pendingApproval()?.members[0]?.name, "the fresh request carries the new member").toBe("after-corrupt");
+			seedPending(paths, [{ name: "after-corrupt", role: "worker", department: "" }]);
+			expect(runtime.pendingApproval()?.members[0]?.name, "a fresh request replaces the corrupt file and carries the new member").toBe("after-corrupt");
+			const approved = await runtime.approveHire();
+			expect(approved.ok, `the fresh request should approve cleanly: ${approved.message}`).toBe(true);
+			const hired = await runtime.hire([{ name: "direct-after-corrupt", role: "worker", department: "" }]);
+			expect(hired.status, `subsequent hires within maxTeamSize admit directly: ${hired.message}`).toBe("admitted");
 		} finally {
 			runtime.stop();
 		}
@@ -115,19 +139,14 @@ it("Approval: the first batch is persisted and still pending after a restart", a
 	const { StewardRuntime } = runtimeModule;
 	const dir = mkdtempSync(join(tmpdir(), "steward-approval-a-"));
 	const paths = stewardPaths(dir);
-	let shownId;
+	ensureDirs(paths);
+	const seeded = seedPending(paths, [{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
 	const first = new StewardRuntime({
 		cwd: dir,
 		deliverToBoss: () => {},
-		requestHireApproval: async (request) => {
-			shownId = request.id;
-			return undefined;
-		},
 	});
-	const asked = await first.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
-	expect(!asked.ok && asked.status === "pending" && asked.requestId === shownId, `the first batch should return a pending status and id: ${asked.message}`).toBeTruthy();
 	const pending = first.pendingApproval()!;
-	expect(pending && pending.first && pending.id === shownId, "Esc should keep the already opened first-batch request").toBeTruthy();
+	expect(pending && pending.first && pending.id === seeded.id, "a persisted first-batch request should remain pending").toBeTruthy();
 	expect(pending.members.length === 1 && pending.members[0]!.name === "a1", "the request must carry the full member list").toBeTruthy();
 	// Really written to disk (a restart trusts files only)
 	expect(existsSync(paths.approval), `the request should be persisted to ${paths.approval}`).toBeTruthy();
@@ -198,7 +217,7 @@ it("Approval: cross-process submission and decision are serialized on the same b
 		});
 		const rejected = JSON.parse(readFileSync(paths.approval, "utf8"));
 		expect(rejected.id === request.id && rejected.status === "rejected" && Object.keys(loadTeam(paths).members).length === 0, "the terminal state must match the roster").toBeTruthy();
-		await runtime.hire([{ name: "later", role: "worker" }]);
+		seedPending(paths, [{ name: "later", role: "worker", department: "" }]);
 		const next = runtime.pendingApproval()!;
 		expect(next && next.id !== request.id, "a new batch request should be created").toBeTruthy();
 		expect(!runtime.rejectHire("stale dialog", request.id).ok && !(await runtime.approveHire(request.id)).ok, "neither a stale approval nor a stale rejection may act on the new request").toBeTruthy();
@@ -220,8 +239,8 @@ it("Approval: legacy requests without version converge by name + hire time, and 
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await runtime.hire([{ name: "legacy1", codename: "Sam", role: "worker", department: "docs" }]);
-	expect(!asked.ok && runtime.pendingApproval(), "the first batch should first go pending approval").toBeTruthy();
+	seedPending(paths, [{ name: "legacy1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(runtime.pendingApproval(), "the legacy batch should start pending approval").toBeTruthy();
 	// Simulate a pre-upgrade old request: no version and no hireRequestId; the member is already on the roster, but codename/role/department were changed later.
 	const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
 	delete legacy.version;
@@ -248,7 +267,7 @@ it("Approval: reconciling a legacy request does not mistake a same-name member r
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
 	let restarted;
 	try {
-		await runtime.hire([{ name: "rehire", codename: "Rex", role: "worker", department: "docs" }]);
+		seedPending(paths, [{ name: "rehire", codename: "Rex", role: "worker", department: "docs" }]);
 		// A pre-upgrade old request: no version; the member with the same name in the roster was re-registered elsewhere (in a new batch).
 		const legacy = JSON.parse(readFileSync(paths.approval, "utf8"));
 		delete legacy.version;
@@ -277,8 +296,8 @@ it("Approval: changes another instance makes to the approval file are visible on
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const a = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
-	const asked = await a.hire([{ name: "w1", codename: "Yan", role: "worker" }]);
-	expect(asked.ok, "the first batch should create a request instead of admitting members directly").toBe(false);
+	seedPending(paths, [{ name: "w1", codename: "Yan", role: "worker", department: "" }]);
+	expect(a.pendingApproval(), "the seeded batch should be pending on disk").toBeTruthy();
 	// Hand-edit the approval file to approved (simulating another instance or the user approving it): the old implementation only read the in-memory cache and hung forever.
 	const file = JSON.parse(readFileSync(paths.approval, "utf8"));
 	file.status = "approved";
@@ -308,7 +327,7 @@ it("Approval: recheck the first-batch flag against the current roster and restor
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	const { paths } = runtime;
 	try {
-		await runtime.hire([{ name: "candidate" }]);
+		seedPending(paths, [{ name: "candidate", role: "worker", department: "" }]);
 		const original = runtime.pendingApproval()!;
 		expect(original?.first, "the request submitted on an empty team is the first batch").toBeTruthy();
 		const team = loadTeam(paths);
@@ -342,7 +361,7 @@ it("Approval: after a rejection, implementation and dispatch stay blocked and th
 	runtime.setTask("tidy up the repo docs");
 	const rootTask = await runtime.createTask("boss", "tidy up the repo docs");
 	expect(rootTask.taskId, "the Boss should be able to create its own root task").toBeTruthy();
-	await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
+	seedPending(paths, [{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
 	expect(runtime.pendingApproval(), "there should be a request waiting for approval").toBeTruthy();
 
 	// While awaiting approval: file edits, dispatches and wrap-ups are all blocked (only read-only research is let through).
@@ -366,9 +385,10 @@ it("Approval: after a rejection, implementation and dispatch stay blocked and th
 	expect(runtime.pendingApproval(), "after rejection there should be no pending request").toBe(undefined);
 	expect(JSON.parse(readFileSync(paths.approval, "utf8")).status, "the persisted status should be updated to rejected").toBe("rejected");
 	expect(runtime.blockedFromEditing(), "edits must still be blocked after a rejection").not.toBe(undefined);
-	const again = await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
-	expect(!again.ok && runtime.pendingApproval(), "submitting again can only create a new request; it must not admit members by itself").toBeTruthy();
 	expect(Object.keys(runtime.team.members).length, "after rejection the team should still be empty").toBe(0);
+	const again = await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
+	expect(again.ok && again.status === "admitted" && !runtime.pendingApproval(), "a subsequent hire within maxTeamSize admits directly").toBeTruthy();
+	expect(Object.keys(runtime.team.members).length, "after direct admission the team has 1 member").toBe(1);
 	runtime.stop();
 });
 
@@ -380,8 +400,7 @@ it("Approval: after approval and admission the boss can personally execute any s
 	runtime.start();
 	runtime.setTask("tidy up the repo docs");
 	await runtime.createTask("boss", "tidy up the repo docs");
-	const asked = await runtime.hire([{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
-	expect(!asked.ok, "the first batch should create a request first").toBeTruthy();
+	seedPending(paths, [{ name: "a1", codename: "Sam", role: "worker", department: "docs" }]);
 	const request = runtime.pendingApproval()!;
 	const approved = await runtime.approveHire();
 	expect(approved.ok, `approval should succeed: ${approved.message}`).toBeTruthy();

@@ -176,7 +176,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Hire in bulk for your department (members hires direct worker/reviewer/explorer; supports temporary: true, required inside a temporary department), or create or extend direct sub-departments under your department via departments (standing or temporary: true; bounded by maxDepartmentDepth). Reuse existing idle members of your department first; when there is a role gap, independent subtasks could run in parallel but idle workers are short, or cross-module work needs isolated context, actively hire. Temporary expansions join directly within maxTeamSize (standalone temporary staff auto-release when their own tasks finish; temporary sub-departments auto-dissolve when their manager's task finishes). Permanent hiring that keeps the whole team under the approval-start size (default 10 members, configurable via hireApprovalMinSize) needs no approval and joins the roster directly; once the team reaches that size, a permanent batch reaching the growth threshold of the whole team (default 30%, rounded up, e.g. 3 or more at 10 members with defaults; configurable via growthApprovalThreshold; both settings live in .pi/steward/config.json or /steward settings) requires approval.",
+			"Hire in bulk for your department (members hires direct worker/reviewer/explorer; supports temporary: true, required inside a temporary department), or create or extend direct sub-departments under your department via departments (standing or temporary: true; bounded by maxDepartmentDepth). Reuse existing idle members of your department first; when there is a role gap, independent subtasks could run in parallel but idle workers are short, or cross-module work needs isolated context, actively hire. Standalone temporary staff auto-release when their own tasks finish; temporary sub-departments auto-dissolve when their manager's task finishes. All hires within maxTeamSize (default 30, configurable via .pi/steward/config.json or /steward settings) join the roster directly with no approval needed; exceeding maxTeamSize is rejected.",
 		promptSnippet: "Hire in bulk for your department or create/extend direct sub-departments (standing or temporary: true; supports cloneFrom cloning).",
 		parameters,
 		async execute(_id, params) {
@@ -197,7 +197,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 				callHost,
 				{
 					disconnectedText: "The front-end did not pick up this hire request (connection closed); try again when it is back.",
-					submittedText: `Hire request handed to the front-end (${flattened.hire.length} member(s), request ${requestId}); the front-end handles approval and persistence, and the result will be sent back to your session.`,
+					submittedText: `Hire request handed to the front-end (${flattened.hire.length} member(s), request ${requestId}); the front-end validates maxTeamSize and persists the roster, and the result will be sent back to your session.`,
 					submittedDetails: { count: flattened.hire.length },
 				},
 			);

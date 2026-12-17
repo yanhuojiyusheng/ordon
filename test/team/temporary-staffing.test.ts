@@ -82,27 +82,26 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
 }
 
 describe("Temporary members and temporary task-force departments", () => {
-	it("approval relaxation: pure temporary hires skip approval even from 0->N within maxTeamSize, mixed/permanent 0->N still require approval, and mixed growth batches judge permanent growth only", () => {
+	it("approval relaxation: all hires within maxTeamSize join directly (0->N, temporary, mixed, and permanent) while maxTeamSize remains a hard cap", () => {
 		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-temp-eval-")));
 		const paths = stewardPaths(dir);
 		const emptyTeam = loadTeam(paths);
 
-		// Pure temporary hire on an empty team (0 -> N) skips approval within maxTeamSize.
+		// Empty team (0 -> N): temporary, mixed, and permanent hires within maxTeamSize all join directly without approval.
 		const firstTemp = evaluateHire(emptyTeam, DEFAULT_CONFIG, 3, { temporaryCount: 3 });
 		expect(firstTemp.allowed).toBe(true);
 		expect(firstTemp.needsApproval).toBe(false);
 		expect(firstTemp.smallQuota).toBe(true);
 		expect(firstTemp.reason).toContain("temporary expansion");
 
-		// Mixed or permanent hire on an empty team (0 -> N) still requires approval.
 		const firstMixed = evaluateHire(emptyTeam, DEFAULT_CONFIG, 3, { temporaryCount: 2 });
 		expect(firstMixed.allowed).toBe(true);
-		expect(firstMixed.needsApproval).toBe(true);
+		expect(firstMixed.needsApproval).toBe(false);
 		const firstPerm = evaluateHire(emptyTeam, DEFAULT_CONFIG, 3, { temporaryCount: 0 });
 		expect(firstPerm.allowed).toBe(true);
-		expect(firstPerm.needsApproval).toBe(true);
+		expect(firstPerm.needsApproval).toBe(false);
 
-		// Hard cap maxTeamSize STILL blocks pure temporary hires on an empty team exceeding the ceiling.
+		// Hard cap maxTeamSize STILL blocks hires on an empty team exceeding the ceiling.
 		const emptyOverCap = evaluateHire(emptyTeam, { ...DEFAULT_CONFIG, maxTeamSize: 2 }, 3, { temporaryCount: 3 });
 		expect(emptyOverCap.allowed).toBe(false);
 		expect(emptyOverCap.reason).toContain("hard cap");
@@ -116,29 +115,27 @@ describe("Temporary members and temporary task-force departments", () => {
 		}));
 		hireMembers(emptyTeam, paths, names);
 
-		// Pure temporary expansion (e.g. 5 temp reviewers at 10 members -> 15) skips growth approval.
+		// Expansions within maxTeamSize (temporary, mixed, or permanent) all join directly without approval.
 		const pureTemp = evaluateHire(emptyTeam, DEFAULT_CONFIG, 5, { temporaryCount: 5 });
 		expect(pureTemp.allowed).toBe(true);
 		expect(pureTemp.needsApproval).toBe(false);
 		expect(pureTemp.reason).toContain("temporary expansion");
 
-		// Mixed batch: 1 permanent + 4 temporary at 10 -> permanent count 1 < 3 -> no approval.
 		const mixedSmallPerm = evaluateHire(emptyTeam, DEFAULT_CONFIG, 5, { temporaryCount: 4 });
 		expect(mixedSmallPerm.allowed).toBe(true);
 		expect(mixedSmallPerm.needsApproval).toBe(false);
 
-		// Mixed batch: 3 permanent + 2 temporary at 10 -> permanent count 3 >= 3 -> requires approval.
 		const mixedBigPerm = evaluateHire(emptyTeam, DEFAULT_CONFIG, 5, { temporaryCount: 2 });
 		expect(mixedBigPerm.allowed).toBe(true);
-		expect(mixedBigPerm.needsApproval).toBe(true);
+		expect(mixedBigPerm.needsApproval).toBe(false);
 
-		// Hard cap maxTeamSize STILL blocks temporary batches exceeding the ceiling.
+		// Hard cap maxTeamSize STILL blocks batches exceeding the ceiling.
 		const overCap = evaluateHire(emptyTeam, { ...DEFAULT_CONFIG, maxTeamSize: 12 }, 3, { temporaryCount: 3 });
 		expect(overCap.allowed).toBe(false);
 		expect(overCap.reason).toContain("hard cap");
 	});
 
-	it("runtime admits pure temporary direct hires and temporary departments from an empty team without approval, while mixed empty-team hires stay pending", async () => {
+	it("runtime admits direct hires, temporary departments, and mixed batches from an empty team without approval within maxTeamSize", async () => {
 		// 1) Pure temporary direct hire on an empty team (autoApprove: false -> no approval prompt available).
 		const dir1 = freshGitRepo("empty-temp-direct");
 		const rt1 = makeRuntime(dir1, { autoApprove: false });
@@ -175,16 +172,16 @@ describe("Temporary members and temporary task-force departments", () => {
 		expect(rt2.pendingApproval()).toBeUndefined();
 		expect(departmentBy(loadTeam(rt2.paths), "audit-squad")?.temporary).toBe(true);
 
-		// 3) Mixed batch (1 permanent + 1 temporary) on an empty team still requires user approval.
+		// 3) Mixed batch (1 permanent + 1 temporary) on an empty team also joins directly within maxTeamSize.
 		const dir3 = freshGitRepo("empty-mixed");
 		const rt3 = makeRuntime(dir3, { autoApprove: false });
 		const mixedRes = await rt3.hire([
 			{ name: "perm_w1", codename: "XiaoMing", role: "worker", department: "" },
 			{ name: "tmp_r1", codename: "XiaoHong", role: "reviewer", department: "", temporary: true },
 		]);
-		expect(mixedRes.ok).toBe(false);
-		expect(mixedRes.status).toBe("pending");
-		expect(rt3.pendingApproval()?.status).toBe("pending");
+		expect(mixedRes.ok, mixedRes.message).toBe(true);
+		expect(mixedRes.status).toBe("admitted");
+		expect(rt3.pendingApproval()).toBeUndefined();
 	});
 
 	it("enforces temporary department invariants across hire, member RPC hire, and dept create/move/lead", async () => {

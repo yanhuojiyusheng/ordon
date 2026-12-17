@@ -150,86 +150,32 @@ it("batch approval: an existing team hiring up to 10 members joins directly, and
 		}
 		return team;
 	};
-// The threshold and the hard cap come together: with c=25 a batch of 7 hits 32 people, so maxTeamSize must be raised or the hard-reject branch trips first.
 	const cfg = (growthApprovalThreshold: number, maxTeamSize: number = DEFAULT_CONFIG.maxTeamSize) => ({ ...DEFAULT_CONFIG, growthApprovalThreshold, maxTeamSize });
 	const strict = { ...DEFAULT_CONFIG, growthApprovalThreshold: 0, absoluteApprovalThreshold: 1 };
-	expect(evaluateHire(mk(3), strict, 6).smallQuota, "hiring 3 into 9 should still skip approval").toBeTruthy();
-	expect(evaluateHire(mk(3), DEFAULT_CONFIG, 7).needsApproval, "hiring 7 from 3 (reaching 10 and ≥ ceil(3×30%)=1) should go through approval").toBeTruthy();
-	expect(evaluateHire(mk(10), DEFAULT_CONFIG, 2).smallQuota, "hiring 2 at 10 (< ceil(10×30%)=3) should join without approval").toBeTruthy();
-	expect(evaluateHire(mk(10), DEFAULT_CONFIG, 3).needsApproval, "hiring 3 at 10 (≥ ceil(10×30%)=3) should require approval").toBeTruthy();
-	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 3).smallQuota, "hiring 3 at 11 (< ceil(11×30%)=4) should join without approval").toBeTruthy();
-	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 4).needsApproval, "hiring 4 at 11 (≥ ceil(11×30%)=4) should require approval").toBeTruthy();
+	expect(evaluateHire(mk(3), strict, 6).smallQuota, "hiring 3 into 9 joins directly within maxTeamSize").toBeTruthy();
+	expect(evaluateHire(mk(3), DEFAULT_CONFIG, 7).needsApproval, "hiring 7 from 3 joins directly within maxTeamSize").toBe(false);
+	expect(evaluateHire(mk(10), DEFAULT_CONFIG, 2).smallQuota, "hiring 2 at 10 joins directly within maxTeamSize").toBeTruthy();
+	expect(evaluateHire(mk(10), DEFAULT_CONFIG, 3).needsApproval, "hiring 3 at 10 joins directly within maxTeamSize").toBe(false);
+	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 3).smallQuota, "hiring 3 at 11 joins directly within maxTeamSize").toBeTruthy();
+	expect(evaluateHire(mk(11), DEFAULT_CONFIG, 4).needsApproval, "hiring 4 at 11 joins directly within maxTeamSize").toBe(false);
+	expect(evaluateHire(mk(25), cfg(0.28, 30), 6).allowed, "25+6 exceeds maxTeamSize=30 and must be hard-refused").toBe(false);
 
-// Configurable hireApprovalMinSize: moving the approval start to 6 or 15 is judged by the new threshold
-	const min6 = { ...DEFAULT_CONFIG, hireApprovalMinSize: 6 };
-	expect(evaluateHire(mk(3), min6, 2).smallQuota, "with the threshold at 6, 3->5 (<6) still skips approval").toBe(true);
-	expect(evaluateHire(mk(3), min6, 3).needsApproval, "with the threshold at 6, 3->6 (>=6 and batch=3 >= ceil(3*0.3)=1) should require approval").toBe(true);
-	const min15 = { ...DEFAULT_CONFIG, hireApprovalMinSize: 15 };
-	expect(evaluateHire(mk(10), min15, 4).smallQuota, "with the threshold at 15, 10->14 (<15) joins without approval").toBe(true);
-	expect(evaluateHire(mk(10), min15, 5).needsApproval, "with the threshold at 15, 10->15 (>=15 and batch=5 >= ceil(10*0.3)=3) should require approval").toBe(true);
-
-// ---- decimal exactness of the threshold judgement ----
-// The old `toPrecision(12)` flattened 3.000000000001 into 3, undercounting the gate by one person.
+	// Legacy helper decimal exactness (BigInt round-up arithmetic stays intact).
 	const tiny = 0.3000000000001;
 	expect(approvalBatchThreshold(10, tiny), `10×0.3000000000001 should round up to 4, got ${approvalBatchThreshold(10, tiny)}`).toBe(4);
-	expect(evaluateHire(mk(10), cfg(tiny), 3).needsApproval, `3 is below the threshold of 4 so it should skip approval, got: ${evaluateHire(mk(10), cfg(tiny), 3).reason}`).toBe(false);
-	expect(evaluateHire(mk(10), cfg(tiny), 4).needsApproval, `4 reaches the threshold so it should require approval, got: ${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBe(true);
-	expect(evaluateHire(mk(10), cfg(tiny), 4).reason.includes("approval threshold 4 people"), `the threshold wording should print 4: ${evaluateHire(mk(10), cfg(tiny), 4).reason}`).toBeTruthy();
-
-// `11×0.36363636363636365 = 4.00000000000000015…`: 4/11 is strictly below that threshold, so the gate must be 5 people.
-// Double division (`batch/current >= g`) rounds 4 up to a pass — this pins down that it must never fall back to float comparison.
 	const longRatio = 0.36363636363636365;
 	expect(approvalBatchThreshold(11, longRatio), `11×0.36363636363636365 should round up to 5, got ${approvalBatchThreshold(11, longRatio)}`).toBe(5);
-	expect(evaluateHire(mk(11), cfg(longRatio), 4).needsApproval, `4 is below the threshold of 5 so it should skip approval, got: ${evaluateHire(mk(11), cfg(longRatio), 4).reason}`).toBe(false);
-	expect(evaluateHire(mk(11), cfg(longRatio), 5).needsApproval, `5 reaches the threshold so it should require approval, got: ${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBe(true);
-	expect(evaluateHire(mk(11), cfg(longRatio), 5).reason.includes("approval threshold 5 people"), `the threshold wording should print 5: ${evaluateHire(mk(11), cfg(longRatio), 5).reason}`).toBeTruthy();
-
-// Control case: ordinary percentages must not be broken by the exactness fix.
 	expect(approvalBatchThreshold(25, 0.28), `25×28% should round up to 7, got ${approvalBatchThreshold(25, 0.28)}`).toBe(7);
-	expect(evaluateHire(mk(25), cfg(0.28, 40), 6).needsApproval, `hiring 6 at 25 should skip approval, got: ${evaluateHire(mk(25), cfg(0.28, 40), 6).reason}`).toBe(false);
-	expect(evaluateHire(mk(25), cfg(0.28, 40), 7).needsApproval, `hiring 7 at 25 should require approval, got: ${evaluateHire(mk(25), cfg(0.28, 40), 7).reason}`).toBe(true);
-
-// Naive-ceil regression guard: `100×0.07` is `7.000000000000001` in double, and must not be pushed up to 8.
 	expect(approvalBatchThreshold(100, 0.07), `100×7% should round up to 7 (naive ceil gives 8), got ${approvalBatchThreshold(100, 0.07)}`).toBe(7);
-	expect(evaluateHire(mk(100), cfg(0.07, 200), 6).needsApproval, `hiring 6 at 100 should skip approval, got: ${evaluateHire(mk(100), cfg(0.07, 200), 6).reason}`).toBe(false);
-
-// Zero tier: the gate runs as a minimum batch of 1, but `ceil(10×0%)=0 ≠ 1`, so that formula must not be printed.
 	expect(approvalBatchThreshold(10, 0), `a 0 growth threshold should fall back to the minimum batch of 1, got ${approvalBatchThreshold(10, 0)}`).toBe(1);
-	const zeroVerdict = evaluateHire(mk(10), cfg(0), 1);
-	expect(zeroVerdict.needsApproval, `at tier 0, hiring 1 into 10 should require approval, got: ${zeroVerdict.reason}`).toBe(true);
-	expect(zeroVerdict.reason.includes("approval threshold 1 person"), `the tier-0 wording should say it runs on the minimum batch of 1: ${zeroVerdict.reason}`).toBeTruthy();
-	expect(!zeroVerdict.reason.includes("ceil(10×0%)"), `the tier-0 wording should not print the invalid formula ceil(10×0%): ${zeroVerdict.reason}`).toBeTruthy();
-
-// Copy precision: the threshold percentage prints exactly from the configured decimal literal; the `Math.round` version turned 30.1% into 30%.
-	const p301 = evaluateHire(mk(10), cfg(0.301), 4);
-	expect(p301.reason.includes("30.1%"), `0.301 should print as 30.1%: ${p301.reason}`).toBeTruthy();
-	const pTiny = evaluateHire(mk(10), cfg(tiny), 4);
-	expect(pTiny.reason.includes("30.00000000001%"), `0.3000000000001 should print exactly as 30.00000000001%: ${pTiny.reason}`).toBeTruthy();
-	const pPlain = evaluateHire(mk(10), cfg(0.3), 3);
-	expect(pPlain.reason.includes("30%") && !pPlain.reason.includes("30.0%"), `0.3 should print as 30% not 30.0%: ${pPlain.reason}`).toBeTruthy();
-
-// The exact `reason` text the delivery requires: it lands in the output when running `node scripts/unit.mjs` too.
-	const thresholdSamples: Array<[number, number, number, number]> = [
-		[10, tiny, 3, 30],
-		[10, tiny, 4, 30],
-		[11, longRatio, 4, 30],
-		[11, longRatio, 5, 30],
-		[10, 0.301, 4, 30],
-		[10, 0, 1, 30],
-		[25, 0.28, 7, 40],
-		[100, 0.07, 7, 200],
-	];
-	for (const [c, g, b, max] of thresholdSamples) {
-		console.log(`      threshold sample c=${c} g=${g} b=${b} → thr=${approvalBatchThreshold(c, g)} · ${evaluateHire(mk(c), cfg(g, max), b).reason}`);
-	}
 });
 
-it("batch approval: even hiring 3 into an empty team requires approval (the initial team needs the user's nod)", () => {
+it("batch approval: hiring 3 into an empty team joins directly within maxTeamSize", () => {
 	const team: Team = { version: 1, createdAt: "", root: "/tmp", departments: [], members: {} };
 	const verdict = evaluateHire(team, DEFAULT_CONFIG, 3);
-	expect(verdict.allowed, `the first batch on an empty team should be allowed (it just needs approval): ${verdict.reason}`).toBeTruthy();
-	expect(verdict.needsApproval, `the initial team must raise a prompt for the user to agree: ${verdict.reason}`).toBeTruthy();
-	expect(!verdict.smallQuota, "the initial team is not a small quota and must not self-approve on timeout").toBeTruthy();
+	expect(verdict.allowed, `the first batch on an empty team within maxTeamSize should be allowed: ${verdict.reason}`).toBeTruthy();
+	expect(verdict.needsApproval, `the initial team joins directly without approval: ${verdict.reason}`).toBe(false);
+	expect(verdict.smallQuota, "within maxTeamSize joins directly").toBeTruthy();
 });
 
 it("batch approval: a batch over the hard cap is refused entirely", () => {
@@ -653,20 +599,13 @@ it("hire reason: English and the zh original come out together, the approval dia
 		return team;
 	};
 	const verdict = evaluateHire(mk(11), DEFAULT_CONFIG, 4);
-	expect(verdict.needsApproval, `hiring 4 at 11 should require approval: ${verdict.reason}`).toBe(true);
+	expect(verdict.needsApproval, `hiring 4 at 11 joins directly within maxTeamSize: ${verdict.reason}`).toBe(false);
 	expect(cjk.test(verdict.reason), `the English reason must not contain Chinese: ${verdict.reason}`).toBe(false);
 	expect(/，/.test(verdict.reason), `the English reason must not keep a Chinese comma: ${verdict.reason}`).toBe(false);
-	expect(verdict.reason.includes("approval threshold 4 people"), `the English reason should state the approval threshold: ${verdict.reason}`).toBe(true);
-	expect(verdict.reasonZh.includes("审批门槛 4 人"), `the zh original should state the approval threshold: ${verdict.reasonZh}`).toBe(true);
-	expect(verdict.reasonZh.includes("审批门槛 4 人（增幅 30%）"), `the zh original should keep the e594474 threshold wording: ${verdict.reasonZh}`).toBe(true);
-	const smallGrowth = evaluateHire(mk(11), DEFAULT_CONFIG, 2);
-	expect(smallGrowth.needsApproval, `hiring 2 at 11 should skip approval: ${smallGrowth.reason}`).toBe(false);
-	expect(/，/.test(smallGrowth.reason), `the English small-growth reason must not keep a Chinese comma: ${smallGrowth.reason}`).toBe(false);
-	expect(smallGrowth.reasonZh.includes("小幅增长") && smallGrowth.reasonZh.includes("（本批 2 人 < 4，审批门槛 4 人（增幅 30%）") && smallGrowth.reasonZh.includes("），+18%"), `the zh small-growth reason should keep the threshold wording and Chinese punctuation: ${smallGrowth.reasonZh}`).toBe(true);
-	const zero = evaluateHire(mk(10), { ...DEFAULT_CONFIG, growthApprovalThreshold: 0 }, 1);
-	expect(zero.reasonZh, `the tier-0 zh original should be preserved verbatim: ${zero.reasonZh}`).toBe("本批 1 人：审批门槛 1 人（增幅阈值 0%，按最小批次 1 执行），+10%");
+	expect(verdict.reason.includes("within maxTeamSize"), `the English reason should state within maxTeamSize: ${verdict.reason}`).toBe(true);
+	expect(verdict.reasonZh.includes("未超最大人数上限"), `the zh original should state the cap: ${verdict.reasonZh}`).toBe(true);
 
-// Approval-popup consumer side: the same request takes reasonZh for zh and reason for en (breaking either branch goes red).
+	// Approval-popup consumer side: a legacy request takes reasonZh for zh and reason for en (breaking either branch goes red).
 	const { hireApprovalDialog } = await import("../../src/tui/dialog.ts");
 	const request = {
 		id: "hire-reason-lang",
@@ -699,15 +638,13 @@ it("hire reason: every branch's zh original is real Chinese, never the English s
 	// One scenario per verdict branch, with the exact Chinese phrase each branch must carry.
 	const scenarios = [
 		{ verdict: evaluateHire(mk(2), { ...DEFAULT_CONFIG, maxTeamSize: 2 }, 1), phrase: "已达团队人数硬上限" },
-		{ verdict: evaluateHire(mk(0), DEFAULT_CONFIG, 3), phrase: "团队为空，属首次招聘" },
-		{ verdict: evaluateHire(mk(3), DEFAULT_CONFIG, 2), phrase: "小团队" },
-		{ verdict: evaluateHire(mk(11), DEFAULT_CONFIG, 2), phrase: "小幅增长" },
-		{ verdict: evaluateHire(mk(11), DEFAULT_CONFIG, 4), phrase: "审批门槛 4 人（增幅 30%）" },
+		{ verdict: evaluateHire(mk(0), DEFAULT_CONFIG, 3, { temporaryCount: 3 }), phrase: "临时增援" },
+		{ verdict: evaluateHire(mk(0), DEFAULT_CONFIG, 3), phrase: "未超最大人数上限" },
+		{ verdict: evaluateHire(mk(11), DEFAULT_CONFIG, 4), phrase: "未超最大人数上限" },
 	];
 	for (const { verdict, phrase } of scenarios) {
 		expect(verdict.reasonZh.includes(phrase), `zh original missing "${phrase}": ${verdict.reasonZh}`).toBe(true);
-		// The English branch words leaking into reasonZh is exactly the reported bug; keep it pinned for every branch.
-		expect(/hard cap|first hire|small team|small growth|batch/i.test(verdict.reasonZh), `zh original still contains an English branch phrase: ${verdict.reasonZh}`).toBe(false);
+		expect(/hard cap|within maxTeamSize|temporary expansion/i.test(verdict.reasonZh), `zh original still contains an English branch phrase: ${verdict.reasonZh}`).toBe(false);
 		expect(/[\u4e00-\u9fff]/.test(verdict.reasonZh), `zh original must contain Chinese: ${verdict.reasonZh}`).toBe(true);
 		expect(verdict.reasonZh === verdict.reason, `zh original must differ from the English reason: ${verdict.reasonZh}`).toBe(false);
 	}

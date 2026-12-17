@@ -104,17 +104,9 @@ describe("Department-grouped hire and the soft reminder at 9 direct reports", ()
 			);
 
 			expect(pendingRes.isError).toBeFalsy();
-			expect(pendingRes.details?.status).toBe("pending");
-
-			const savedApproval = loadApproval(paths);
-			expect(savedApproval?.status).toBe("pending");
-			expect(savedApproval?.members.find((m) => m.name === "fe_lead")?.parentDepartment).toBe("research");
-			expect(savedApproval?.members.find((m) => m.name === "fe_w1")?.parentDepartment).toBe("research");
-
-			const approved = await rt.approveHire(savedApproval?.id);
-			expect(approved.ok).toBe(true);
-			expect(approved.status).toBe("admitted");
-			expect(approved.members).toHaveLength(7);
+			expect(pendingRes.details?.status).toBe("admitted");
+			expect(pendingRes.details?.members).toHaveLength(7);
+			expect(loadApproval(paths)).toBeUndefined();
 
 			const team = loadTeam(paths);
 			expect(departmentBy(team, "research")?.manager).toBe("rd_lead");

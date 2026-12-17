@@ -6,7 +6,7 @@
 
 > **让模型负责判断、规划、创造和验收，让程序负责记录、同步、调度和重复性操作。**
 
-Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/explorer）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，仅空团队首批组队与超阈值扩编触发雇佣审批。状态目录在 `.pi/steward/`。
+Status: **v0.5.0** — 层级化团队（boss → 部长 → worker/reviewer/explorer）、成员带代号、批量招人开除、共享黑板、每轮状态注入、**单行状态条**界面（不画整屏框、不接管页脚）、`/steward <任意文字>` 发起任务、`/steward cost` 看花费，以及 **`Task` 契约与 `Plan` 自驱解耦**：全员共用零弹窗三态 `plan` 工具，在 `maxTeamSize` 硬上限内招人直接免审入册。状态目录在 `.pi/steward/`。
 
 ## Install
 
@@ -28,7 +28,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward view                   # 打开终端全屏团队可视化（boss 置顶、多级部门分栏、实时状态、消息箭头与 k 四页签任务/等待树面板，Esc/q 退出；h 打开快捷键帮助，窗口过矮时帮助浮层末行会提示还有多少行没显示）
 /steward dept                   # 按树形列部门；dept new <部门> <部长> [--parent <父部门>] 建部/子部，dept move <部门|direct> <成员...> 调人，dept lead <部门> <部长> 补任，dept suspend <部门> [说明] 整部门暂离（模型侧 dept 工具另支持 dissolve 解散空壳部门；没有成员的部门执行 suspend 会直接解散，不可召回）
 /steward recall                 # 列可召回的暂离成员；recall <成员> 或 recall --dept <部门> 召回
-/steward hire w1:阿岩 --部门 研发部  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（空团队首批与超阈值扩编弹审批）
+/steward hire w1:阿岩 --部门 研发部  # 手动招人（带空格的部门名用引号）；boss 也能用 hire 工具批量招（maxTeamSize 内直接入册）
 /steward fire w1                # 暂离（开除）：停活归档，30 分钟内可 recall 恢复原会话；逾期离职，同名再招是新人（代次+1）
 /steward pause [原因]           # 暂停全部工作中的成员并保存任务、账本与 worktree 状态，空闲成员保持 idle
 /steward resume                 # 恢复暂停的工作：清除旧状态块并重新注入最新状态块唤醒原工作成员，idle 保持 idle
@@ -59,15 +59,15 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 
 ## `Task` 契约与 `Plan` 自驱解耦
 
-将跨主体交付契约（`Task`）与个人自驱步骤清单（`Plan`）解耦，撤销立项计划弹窗，将审批集中到 `hire` 入口：
+将跨主体交付契约（`Task`）与个人自驱步骤清单（`Plan`）解耦，撤销立项计划弹窗，所有招聘在 `maxTeamSize` 上限内直接免审入册：
 
 ```
 /steward 修复 README 里的错字
   ↓ 闲聊问答直接回复；实质性需求由 boss 先只读调研，调 create_task({ target: "boss", goal: "..." }) 自建根任务
   ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, taskId?, steps }) 维护 2～8 步三态清单（传 [] 清空，零弹窗、保前缀缓存）
   ↓ 空团队首建期：write / edit 与对成员 create_task / talk 被硬拦；bash 套只读沙箱跑
-  ↓ hire 提交首批雇佣申请（落盘 approval.json，无时限）→ 自动弹出雇佣审批 → 用户同意 → 成员入册
-  ↓ 已有团队跨任务复用全程无弹窗（招完少于 10 人直接免审入册）
+  ↓ hire 直接招募初始团队（maxTeamSize 内免审批直接入册）→ 成员入册
+  ↓ 已有团队跨任务复用全程无弹窗（仅受 maxTeamSize 最大人数硬上限约束）
   ↓ 派活实施 → 下属 deliver 提交版本化成果 → boss 验收 finish_task 结清子单 → 最后 finish_task 结掉自身根任务
 ```
 
@@ -78,7 +78,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
   沙箱可用 → **每一条** shell 命令都换成只读沙箱（Linux 的 `bwrap --ro-bind / /`）跑：整个文件系统挂只读、`/tmp` 换一份**只活这一条命令**的 tmpfs，命令照常出结果但写不动任何业务文件（写进 `/tmp` 的内容命令结束即丢弃，不跨下一次调用保留；cwd 落在 `/tmp` 下时这份 tmpfs 不挂，`/tmp` 也一并只读）。
   白名单（`src/workflow/readonly.ts` 的 `isReadOnlyCommand()`）**不做快速通道**：它只认命令名和常见参数，认不出 `git grep -O'cmd'`、`less -o FILE`、`rg --pre`、`fd -x`、`find -fls`、`sort -oFILE` 这些藏在参数里的写/执行能力（审计就是拿这些打穿的），为毫秒级开销留一条旁路不值得。
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只由白名单认作只读的命令放行，其余一律拦。降级是一份**枚举出来的只读子集**上的白名单——命令名加上已知的写入/执行开关（`sort -oFILE` / `sort -T DIR` / `sort --compress-program`、`git grep -O`、`tsc --noEmit false --outDir DIR`、`tsc --incremental` / `--tsBuildInfoFile` / `--generateTrace` / `--build`、`pnpm test --reporter=junit --outputFile=FILE` / `--coverage` / `--config 可执行配置` 等一律拦，仅内置 `--reporter=verbose` 与 `--configLoader native` 放行），对每个放行的命令并不构成安全保证；认不出的命令一律拒绝。它是字符串筛查、不是沙箱：看不见 `tsconfig.json` / 包脚本 / 配置文件内部做了什么，因此一个被放行的命令配上看似无害的参数，仍可能经由项目配置写文件。降级只是**收窄命令面**，**不等于隔离**——它限定 `bash` 能跑什么，但不具备 `bwrap` 对文件系统的强制约束。
-- **必须组建团队**。花名册为空时用 `hire` 申请首次雇佣，成员入册后再实施；**审批没有时限**，切会话、重启 Pi 都不影响，用户回来批了才算数。已有团队跨任务复用，招完少于 10 人直接入册。
+- **必须组建团队**。花名册为空时用 `hire` 在 `maxTeamSize` 上限内直接招募初始成员（免审批），成员入册后再实施；已有团队跨任务复用，仅受 `maxTeamSize`（默认 30）最大人数硬上限约束。
 - **默认委派为主，boss 可以亲自执行极简改动与全局验证**。boss 核心聚焦架构判断、拆活划界、验收把关与合并交付，实质性开发、深度调研和独立审查默认委派给团队成员；仅极简零碎改动（如 1~2 行修正）或全局把关步骤可由 boss 在已立项根任务下亲自执行（立项后不会计入 `runtime.shouldWarnSelfEdit()` 的无单自改统计）。
 - **全员通用 `plan` 与查看入口**：boss 与全体成员（`manager` / `worker` / `reviewer` / `explorer`）共用三态 `plan` 工具（`pending` / `in_progress` / `done`）。在交互终端可用 `/steward plan`（或在 `/steward view` 内按 `p` 直达 `[3] 计划` 页签，或按 `k` 后在任务面板按 `3`）查看全队步骤树，加 `--plain` 输出纯文本；结单时最终 `Plan` 快照随成果记录归档在 `members/<dir>/deliverables/` 下。
 - Boss 的根任务 `Plan` 快照随 `steward-plan` 会话记录保存，重启或 `/tree` 切换对话分支时按当前分支恢复。
@@ -249,7 +249,7 @@ hire({ members: [
 fire({ names: ["w1", "w2"] })
 ```
 
-- 按招完的总人数计算。已有团队扩至少于 10 人免审批；达到 10 人及以上后，仅单批达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需要审批。需要审批时，申请列出整批拟聘成员，由用户一次决定。
+- 按招完的总人数计算：所有未超 `maxTeamSize` 硬上限（默认 30）的批次（含首次建队、扩编、常驻或临时）均直接免审入册。
 - `department` **留空 = 直属 boss**（不进任何部门）。进一个还不存在的部门时，这一批里要么
   只有一个人（它先落位，部长等 boss 补任），要么带一名 `role: "manager"` 的部长。
 - 任何一个名字重复、代号是岗位名、或超硬上限（默认 30）都会**整批拒绝**，不做半批。
@@ -299,7 +299,7 @@ fire({ names: ["w1", "w2"] })
 | 工具 | 作用 |
 | --- | --- |
 | `plan({ note?, taskId?, steps })` | 全员共用的 2～8 步三态个人执行清单（传 `[]` 清空，持有多条活跃任务时可显式传 `taskId`；琐碎或 1～2 步任务严禁调用，零弹窗、零重锚保缓存、返回零 Token 常量回执 `"Plan updated"`） |
-| `hire({ departments?, members? })` | 批量招人（支持常驻或 `temporary: true` 临时成员/临时专项部门）；空团队首批，以及之后招完不低 10 人（`hireApprovalMinSize`）且常驻人数增幅达招前规模 30%（`growthApprovalThreshold`，向上取整，例如 10 人时 3 人及以上）的批次，走无时限审批；已有团队下的临时增援在 `maxTeamSize` 硬上限内免扩编审批且不计入常驻 `[span reminder]`。单个临时成员在自身任务完成后自动释放，临时部门禁止招入或调入非临时成员，在部长任务完成后整组自动解散（保留交付物、归档与任务历史） |
+| `hire({ departments?, members? })` | 批量招人（支持常驻或 `temporary: true` 临时成员/临时专项部门）；在 `maxTeamSize`（默认 30）最大人数硬上限内直接免审入册，超过 `maxTeamSize` 整批拒绝。临时成员/临时部门不计入常驻 `[span reminder]`；单个临时成员在自身任务完成后自动释放，临时部门禁止招入或调入非临时成员，在部长任务完成后整组自动解散（保留交付物、归档与任务历史） |
 | `fire({ names: [...] })` | 批量暂离（不是销毁）：任务立刻停、现场写进 `.pi/steward/teams/<name>/archive/`，30 分钟内可 `/steward recall`；逾期才真离职 |
 | `dept({ action, ... })` | 组织架构调整：`create` 建部门/子部门（可同步划归现有成员）、`move` 调动已有成员归属（支持调回直属 boss）、`lead` 换任/补任部长、`dissolve` 安全解散无成员/无子部门/无待交接积压/无未合入工作树的空壳部门（模型侧；CLI 的 `/steward dept suspend` 是整部门暂离，对无成员部门则直接永久解散且不可召回）；自动重绑角色、刷新 `[STEWARD ACTIVE]` 并静默通知受影响成员 |
 | `create_task({ target, goal?, title?, parentTaskId?, reviewOf?, dependsOn?, acceptance?, overrideManager?, ... })` | 正式立项或向直属梯队派活（支持单条或 `tasks: [...]` 批量，批内支持临时 `key` 别名在单次调用中排完多阶段 DAG；`target: "boss"` 自建根任务；部门有在任部长时默认硬拦越级直派，仅紧急止损传 `overrideManager: true`）；传 `dependsOn: [{ taskId, condition: "delivered" \| "accepted" \| "merged" }]` 可声明上游执行依赖（建单前防环检测，等待期间不占成员队列、不提前拉旧基线 worktree，上游满足后基于最新 HEAD 自动建树激活，上游失败/取消/未合入丢弃时阻塞进 `[READY] BLOCKED`，返工时自动重评并告警已启动下游）；传 `acceptance: { checks?, review?: "required" \| "auto" \| "optional" \| "none", reviewer? }` 可启用交付后自动验收流水线（`deliver` 后冻结工作树并记录内容指纹，异步在冻结工作树内执行 M13 脱敏检查命令且首个失败即熔断进 `[ACCEPT BLOCKED]`，按项目配置 `config.acceptance` / `/steward settings` 判定纯文档、小改动或 `exemptGlobs` 免审策略，否则按模块熟悉度自动派发或排队空闲审查员并注入已通过检查摘要，全部收口后仅唤醒上级一次并给出含 Diff / 检查摘要 / 审查结论 / 实时 Drift 的统一 `[ACCEPT]` 决策卡，最终合并权仍由上级保留）；传 `reviewOf: "<待验收 taskId>"` 可建立正式只读审查关联（`goal` 可省，自动附带 worktree/交付物路径与变更文件），将被审任务移入 `[READY] REVIEWING`（抑制重复待验收与空闲审查员提醒），并在审查员 `deliver` 后自动结单归档、把版本绑定结论回写到被审任务（`Review passed` 回 `ACCEPT`，`Changes Required`/`Gaps Found` 归入 `BLOCKED`） |
@@ -340,12 +340,12 @@ Current: t-20261204-01 [active] from=user · 修复 README 里的错字
 - **前台即 boss**：不为 boss 另开 session。`before_agent_start` 在模式内把 `agents/boss.md` 追加进系统提示，退出即恢复。
 - **rack 子进程**：每 `rackSize`（默认 6）个成员共享一个 `pi` 子进程，每个成员是进程内一个 `AgentSession`（实测每 session 约 +13MB PSS，而独立进程约 193MB）。进程存活时多个成员并发干活。
 - **模型与思考强度分层（含多级部长继承）**：支持用户级 `~/.pi/steward/config.json` 与项目级 `.pi/steward/config.json` 配置合并（项目优先，`roleModels` / `roleThinking` / `managerModels` / `managerThinking` 均按键合并，项目里写成 `""` 或 `null` 可清除全局覆盖），`hire` 也可传 `model` / `thinkingLevel` 覆盖单人配置。其中 `managerModels` / `managerThinking` 支持按部门嵌套深度（`"1"` = 一级部长、`"2"` = 二级部长…）单独配置，未配置的子部门部长默认逐级继承直属上级模型与思考强度（兼容旧 `roleModels.manager` 作为 L1 兜底）。生效优先级：`单人覆盖 > 部长对应层级配置（或角色配置）> 上级部长/上级层级配置 > boss 当前模型与思考强度 > Pi 默认`。未单独配置模型的成员默认跟随 boss 当前模型（boss 切模型后下次派活自动同步）；模型名无法解析或缺少 provider 凭证时自动回退 Pi 默认模型并弹出 warning，不阻塞派活。
-- **员工上下文压缩策略与会话内热配置（`/steward settings`）**：可在 `config.json` 中或直接在会话窗口运行 `/steward settings`（别名 `/steward setting`，默认英文界面并内置 `language` 项切换 `en`/`zh`；支持搜索、`←`/`→` 方向键调整数值、Enter 纯数字输入、多级部长模型/思考子菜单与即时热生效；非交互模式或加 `--plain` 输出纯文本，也支持 `/steward settings set <key> <value> [--global|--project|--team]`）调整全部可配置项（含 `hireApprovalMinSize` 扩编审批起始人数，默认 10；`directSpanRemindThreshold` 划分部门直属提醒人数，默认 7，0 关闭）。其中 `memberCompaction` 独立控制员工侧上下文压缩（不影响前台 boss）：`memberCompaction.bili` 默认 `true`（用户已安装 `billion-context` 时自动引入，未安装则不引入；设为 `false` 可禁止员工加载 `billion-context` 及其工具，仅保留给 boss）；`memberCompaction.triggerRatio` 默认 `0.7`（Pi 原生自动压缩默认在上下文达到模型窗口 70% 时触发，设为 `0` 关闭比例上限、沿用 Pi 默认配置），可选 `memberCompaction.maxTokens` 叠加绝对 token 硬顶（取更紧上限）。修改 `codemode`、`bossDelivery`、超时、审批阈值与视图动效后立刻热生效；修改员工压缩/沙箱/角色或部长模型后不打断在途回合，受影响成员下次派活自动按新配置平滑重建。
+- **员工上下文压缩策略与会话内热配置（`/steward settings`）**：可在 `config.json` 中或直接在会话窗口运行 `/steward settings`（别名 `/steward setting`，默认英文界面并内置 `language` 项切换 `en`/`zh`；支持搜索、`←`/`→` 方向键调整数值、Enter 纯数字输入、多级部长模型/思考子菜单与即时热生效；非交互模式或加 `--plain` 输出纯文本，也支持 `/steward settings set <key> <value> [--global|--project|--team]`）调整全部可配置项（含 `maxTeamSize` 团队最大人数硬上限，默认 30；`directSpanRemindThreshold` 划分部门直属提醒人数，默认 9，0 关闭）。其中 `memberCompaction` 独立控制员工侧上下文压缩（不影响前台 boss）：`memberCompaction.bili` 默认 `true`（用户已安装 `billion-context` 时自动引入，未安装则不引入；设为 `false` 可禁止员工加载 `billion-context` 及其工具，仅保留给 boss）；`memberCompaction.triggerRatio` 默认 `0.7`（Pi 原生自动压缩默认在上下文达到模型窗口 70% 时触发，设为 `0` 关闭比例上限、沿用 Pi 默认配置），可选 `memberCompaction.maxTokens` 叠加绝对 token 硬顶（取更紧上限）。修改 `codemode`、`bossDelivery`、超时、人数上限与视图动效后立刻热生效；修改员工压缩/沙箱/角色或部长模型后不打断在途回合，受影响成员下次派活自动按新配置平滑重建。
 - **崩溃自愈**：rack 被 kill 后成员 `dead → idle`，进程自动重拉、按 session 文件重放（含角色与专属 prompt），未跑完的活重试同一 taskId（不重复跑）。
 - **回合级 Token 追踪与成本窗口**：默认开启全链路脱敏埋点，记录 boss 前台、`rack` 成员、工具/旁路用量与 Bili 压缩税到 `.pi/steward/teams/<name>/logs/token-trace.jsonl`（可用 `PI_STEWARD_TOKEN_TRACE=0/false/off/none` 关闭或传自定义路径，`PI_STEWARD_TOKEN_TRACE_MAX_BYTES` 控制轮转体积，默认 10 MiB）。`/steward cost` 在交互终端打开 6 页签全屏成本分析窗口（总览、成员、工具与沟通、缓存与压缩、明细流水、目标树；列表仅展示成员中文代号，详情弹窗保留英文 ID 与任务编号）；`--plain` 或非交互环境自动回退纯文本报表，`/steward cost goals --plain` 单独输出目标树归因纯文本。
-- **招人审批与临时编制**：首批组队必须审批。已有团队招完少于 10 人时免审批；临时增援（`temporary: true` 临时成员或临时专项部门）在 `maxTeamSize` 硬上限内同样免扩编审批，且不计入常驻 `directSpanRemindThreshold` 部门化提醒。达到 10 人后仅当本批常驻增幅达到现有规模 30%（向上取整，例如 10 人时一次招 3 人及以上）才需审批，低于该批量直接入册。需审批的申请先保存到 `.pi/steward/teams/<name>/approval.json`，再自动弹出名单供用户选择「同意雇佣」或「拒绝雇佣」。审批没有时限。按 Esc 暂缓，重开会话时自动恢复，也可用 `/steward status` 重新打开。单个临时成员在名下任务完成后自动释放；临时部门严禁招入/调入非临时成员与非临时子部门，在部长任务完成后整组自动解散（若仍有未合入工作树或未结单子任务则安全暂缓并在收口后自动触发），完整保留交付物、归档与任务历史。
+- **最大人数上限与临时编制**：无论首次建队还是后续扩编、常驻还是临时，只要招完总人数不超过 `maxTeamSize`（默认 30）均直接免审入册；超出 `maxTeamSize` 整批拒绝。临时增援（`temporary: true` 临时成员或临时专项部门）不计入常驻 `directSpanRemindThreshold` 部门化提醒。单个临时成员在名下任务完成后自动释放；临时部门严禁招入/调入非临时成员与非临时子部门，在部长任务完成后整组自动解散（若仍有未合入工作树或未结单子任务则安全暂缓并在收口后自动触发），完整保留交付物、归档与任务历史。历史上已落盘在 `.pi/steward/teams/<name>/approval.json` 的遗留待批申请仍可无时限恢复处理。
 - **成员任务串行**。同一成员上一个写任务结算、退出隔离目录后，才开始下一单（非写角色支持多任务并行激活防跨部门死锁）。各任务单独保存报告。回执和主管汇总仍可通过 `followUp` 送入成员会话。
-- **初始团队必须审批**：队伍从 0 到 N 是最该让人点头的一次，不算小额度、不会自动通过。等审批期间只做只读调研（命令进只读沙箱）、维护根任务与 `plan`、等待审批；修改文件与向成员派活都被拦着。批准入册后默认委派团队开工，极简改动与全局验证也支持 boss 亲自执行。
+- **空团队首建期保护**：花名册为空时只做只读调研（命令进只读沙箱）、维护根任务与 `plan`、调用 `hire` 建队；修改文件与向成员派活都被拦着。成员入册后默认委派团队开工，极简改动与全局验证也支持 boss 亲自执行。
 - **卡住告警与活跃续期超时**：有工具在跑或模型请求还开着时不判 `stuck`；请求结束后的无事件静默超过阈值（`stallTimeoutMs`，默认 120 秒）才标为 `stuck` 并唤醒派活人。任务执行超时（`taskTimeoutMs`，默认 900 秒，设为 `0` 可关闭）采用**活跃续期**：只要成员持续有吐字、工具起止或新回合事件就会自动刷新计时，长任务不会在工作途中被误杀；真正无活动超时或达到可选的总活跃时长上限（`maxTaskDurationMs`，默认 `0` 不限）时，会先主动 `abort` 后台成员会话再结算失败报告。
 - **状态语义**：`dead`（×）只表示「这个人的进程/会话现在真没了」（rack 崩溃的一瞬、投递就抛的那一次），重连成功即回 `idle`；**一轮任务失败（超时/报错/无正文）只等于这一轮失败**，成员回 `idle`，原因写在 note 里——他不会因为一次超时就变成「死人」，也不会因此拒绝接活。重启后磁盘上的 `running`/`stuck`/`waiting`/`dead` 显示为 `interrupted`。未完成的派活等用户在原会话说「继续」。 Pi 的 `/reload` 会中断旧员工进程，扩展重载后在同一会话和原工作目录自动续跑本次中断的任务。
 

@@ -455,7 +455,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			next.push("The first employment request was not approved; the team is still empty. Confirm the reason with the user, adjust the roster and call hire again; do not bypass approval to modify files.");
 		} else if (taskText || bossTasks.length > 0) {
 			next.push(
-				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): for a substantive request, first call create_task({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then call hire to submit the first employment request and wait for user approval.",
+				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): for a substantive request, first call create_task({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then call hire to recruit your initial team (hires within maxTeamSize join directly).",
 			);
 		}
 	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {

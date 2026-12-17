@@ -168,8 +168,8 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			await runStewardCommand("settings set roleThinking.reviewer high", deps as unknown as CommandDeps);
 			expect(rt.config.roleThinking?.reviewer, "roleThinking.reviewer must hot-update").toBe("high");
 
-			await runStewardCommand("settings set hireApprovalMinSize 15", deps as unknown as CommandDeps);
-			expect(rt.config.hireApprovalMinSize, "hireApprovalMinSize must hot-update to 15").toBe(15);
+			await runStewardCommand("settings set maxTeamSize 15", deps as unknown as CommandDeps);
+			expect(rt.config.maxTeamSize, "maxTeamSize must hot-update to 15").toBe(15);
 
 			await runStewardCommand("settings set directSpanRemindThreshold 9", deps as unknown as CommandDeps);
 			expect(rt.config.directSpanRemindThreshold, "directSpanRemindThreshold must hot-update to 9").toBe(9);
@@ -199,7 +199,7 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			await runStewardCommand("settings --plain", deps as unknown as CommandDeps);
 			expect(
 				notices.at(-1)?.msg.includes("Steward Active Settings") &&
-					notices.at(-1)?.msg.includes("hireApprovalMinSize") &&
+					notices.at(-1)?.msg.includes("maxTeamSize") &&
 					notices.at(-1)?.msg.includes("directSpanRemindThreshold") &&
 					notices.at(-1)?.msg.includes("memberCompaction.bili") &&
 					notices.at(-1)?.msg.includes("cloneInlineTokenLimit"),
@@ -254,15 +254,14 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			expect(rt.config.memberCompaction.bili, "Enter in the interactive panel toggles bili immediately").toBe(true);
 			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "the bottom status line must show the hot-apply feedback").toBeTruthy();
 
-			// Back to English, then locate Hire Approval Min Team Size (currently 15) through search, clear the search first and exercise left/right stepping and Enter numeric input
-			// Navigate straight down to hireApprovalMinSize (index 2 -> index 14, twelve down presses)
-			for (let i = 0; i < 12; i += 1) comp.handleInput("\x1b[B");
-			expect(comp.render(100).join("\n").includes("扩编审批起始人数"), "the cursor must land on the hire-approval minimum-size item").toBeTruthy();
-			// Right steps +1 (15 -> 16), left steps -1 (16 -> 15)
+			// Navigate straight down to maxTeamSize (index 2 -> index 12, ten down presses)
+			for (let i = 0; i < 10; i += 1) comp.handleInput("\x1b[B");
+			expect(comp.render(100).join("\n").includes("团队人数硬上限"), "the cursor must land on the maxTeamSize item").toBeTruthy();
+			// Right steps +5 (15 -> 20), left steps -5 (20 -> 15)
 			comp.handleInput("\x1b[C");
-			expect(rt.config.hireApprovalMinSize, "the right arrow must step +1").toBe(16);
+			expect(rt.config.maxTeamSize, "the right arrow must step +5").toBe(20);
 			comp.handleInput("\x1b[D");
-			expect(rt.config.hireApprovalMinSize, "the left arrow must step -1").toBe(15);
+			expect(rt.config.maxTeamSize, "the left arrow must step -5").toBe(15);
 
 			// Enter opens the numeric input: letters and symbols must be filtered out silently, only digits 0-9 are accepted
 			comp.handleInput("\r");
@@ -276,9 +275,9 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			comp.handleInput("4");
 			comp.handleInput(".");
 			comp.handleInput("\r");
-			expect(rt.config.hireApprovalMinSize, "digits-only input must filter non-digit characters and submit 24").toBe(24);
+			expect(rt.config.maxTeamSize, "digits-only input must filter non-digit characters and submit 24").toBe(24);
 
-			// Two rows further down to the department-direct-report reminder count (index 13 -> index 15), then exercise left/right stepping
+			// Two rows further down to the department-direct-report reminder count (index 12 -> index 14), then exercise left/right stepping
 			comp.handleInput("\x1b[B");
 			comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("划分部门直属提醒人数"), "the cursor must land on the department direct-report reminder item").toBeTruthy();
@@ -287,8 +286,8 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			comp.handleInput("\x1b[D");
 			expect(rt.config.directSpanRemindThreshold, "the left arrow must step -1 (8 -> 7)").toBe(7);
 
-			// Up to the role and tiered-manager model (index 16 -> index 9, seven up presses), Enter opens the multi-tier manager submenu
-			for (let i = 0; i < 7; i += 1) comp.handleInput("\x1b[A");
+			// Up to the role and tiered-manager model (index 14 -> index 9, five up presses), Enter opens the multi-tier manager submenu
+			for (let i = 0; i < 5; i += 1) comp.handleInput("\x1b[A");
 			comp.handleInput("\r");
 			const roleSubScreen = comp.render(100).join("\n");
 			expect(

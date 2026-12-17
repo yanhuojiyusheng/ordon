@@ -105,17 +105,12 @@ const teamOf = (n: number): Team => {
 };
 
 describe("AGENTS.md hire-approval contract", () => {
-	it("states the round-up threshold as reaching it, at the post-batch head count", () => {
+	it("states that hiring is gated only by maxTeamSize with no approval thresholds", () => {
 		const agents = readAgents();
-		const sentence = agents.split("\n").find((line) => line.includes("approval-gated by threshold"));
-		expect(sentence, "AGENTS.md must keep the hire-approval rule sentence").toBeTruthy();
-		expect(/past \d+% of its current size/i.test(sentence ?? ""), "the rule is reaching the threshold, not passing it").toBe(false);
-		// Each claim the sentence makes must hold against the real implementation.
-		const example = /at (\d+) members a batch of (\d+) needs approval and a batch of (\d+) joins directly/.exec(sentence ?? "");
-		expect(example, "AGENTS.md must keep the 10-member example the rule is judged by").not.toBeNull();
-		const [, current = "0", approved = "0", direct = "0"] = example ?? [];
-		expect(evaluateHire(teamOf(Number(current)), DEFAULT_CONFIG, Number(approved)).needsApproval, "the documented approving batch must really need approval").toBe(true);
-		expect(evaluateHire(teamOf(Number(current)), DEFAULT_CONFIG, Number(direct)).needsApproval, "the documented direct batch must really join directly").toBe(false);
-		expect(evaluateHire(teamOf(9), DEFAULT_CONFIG, 1).needsApproval, "a batch that only brings the roster to the minimum size still follows the growth line").toBe(false);
+		const sentence = agents.split("\n").find((line) => line.includes("gated only by `maxTeamSize`"));
+		expect(sentence, "AGENTS.md must keep the maxTeamSize-only hire rule sentence").toBeTruthy();
+		expect(evaluateHire(teamOf(0), DEFAULT_CONFIG, 3).needsApproval, "initial 0->N hire joins directly without approval").toBe(false);
+		expect(evaluateHire(teamOf(10), DEFAULT_CONFIG, 5).needsApproval, "10+ expansion joins directly without approval within maxTeamSize").toBe(false);
+		expect(evaluateHire(teamOf(DEFAULT_CONFIG.maxTeamSize), DEFAULT_CONFIG, 1).allowed, "exceeding maxTeamSize is hard-refused").toBe(false);
 	});
 });

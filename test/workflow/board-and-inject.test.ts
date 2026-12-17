@@ -243,7 +243,7 @@ it("inject: an empty team is prompted to create the root task and call hire for 
 	expect(!block.includes("task=fix README"), "the header line must not repeat the task ([GOAL] already has it)").toBeTruthy();
 	expect(block.includes("[GOAL]\nfix README"), `must have a plain [GOAL] section: ${block}`).toBeTruthy();
 	expect(!block.includes("<objective>"), "the XML <objective> tag is no longer used").toBeTruthy();
-	expect(block.includes("hire") && block.includes("first employment request"), `an empty team must point at hire for the first employment request: ${block}`).toBeTruthy();
+	expect(block.includes("hire") && block.includes("initial team"), `an empty team must point at hire to recruit the initial team: ${block}`).toBeTruthy();
 	expect(block.includes("create_task"), `an empty team must mention creating the root task: ${block}`).toBeTruthy();
 	expect(block.includes("[NOW]"), "must have a NOW section").toBeTruthy();
 });
