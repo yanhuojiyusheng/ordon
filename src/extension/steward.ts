@@ -1850,7 +1850,7 @@ export default function (pi: ExtensionAPI) {
 						viewController?.close();
 						return ensureCost().open(ctx, tab);
 					},
-					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
+					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: entry.teamName ?? resolveSessionTeam(ctx.cwd) }),
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 					onConfigUpdated: ({ codemodeChanged }) => {
 						if (codemodeChanged) syncBossCodemode(Boolean(commandUi.inMode) && runtime.config.codemode !== false);
@@ -1876,7 +1876,7 @@ export default function (pi: ExtensionAPI) {
 			lastCtx ??= ctx;
 			return ensureRuntime(ctx);
 		},
-		(entry) => writePlanEntry(pi, { ...entry, teamName: runtime?.paths.teamName ?? (lastCtx ? resolveSessionTeam(lastCtx.cwd) : DEFAULT_TEAM) }),
+		(entry) => writePlanEntry(pi, { ...entry, teamName: entry.teamName ?? (runtime?.paths.teamName ?? (lastCtx ? resolveSessionTeam(lastCtx.cwd) : DEFAULT_TEAM)) }),
 		(request, ctx) => {
 			cancelBossWait();
 			const active = ctx ? ensureRuntime(ctx) : runtime;
