@@ -2,24 +2,18 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { docToolsOfRow, roleRowOf } from "../../scripts/check-docs-lib.mjs";
 import { ROLE_TOOLS } from "../../src/rack/rack-protocol.ts";
 
 type DocRole = "manager" | "worker" | "reviewer" | "explorer";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 
-/** Parse the tool cell of a doc's role row: `a/b/c + d/e` → the exact tool set. */
+/** Parse the tool cell of a doc's role row (shared with check:docs to support both compact and backtick-formatted tables). */
 const docToolsOf = (doc: string, role: DocRole): Set<string> => {
-	const row = readFileSync(join(root, doc), "utf8")
-		.split("\n")
-		.find((line) => new RegExp(`^\\|\\s*${role}\\b`).test(line));
+	const row = roleRowOf(readFileSync(join(root, doc), "utf8"), role);
 	expect(row, `${doc} must keep a ${role} role-tool row`).toBeTruthy();
-	return new Set(
-		(row!.split("|")[2] ?? "")
-			.split(/[+/]/)
-			.map((tool) => tool.trim())
-			.filter(Boolean),
-	);
+	return docToolsOfRow(row);
 };
 
 describe("role tool contract", () => {
