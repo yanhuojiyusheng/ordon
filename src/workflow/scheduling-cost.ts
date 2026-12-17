@@ -287,13 +287,12 @@ function countCompletedTasks(
 		if (m.member === "boss") bossById.set(m.taskId, m.status);
 		else staffById.set(m.taskId, m.status);
 	}
+	// Closed tasks: the durable history outcome is authoritative — a late/partial metrics
+	// append (or a cleared row leaving status `unknown`) must not shadow a `done` close.
 	for (const h of taskHistory ?? []) {
 		if (!h.taskId) continue;
-		if (h.target === "boss") {
-			if (!bossById.has(h.taskId)) bossById.set(h.taskId, h.outcome);
-		} else {
-			if (!staffById.has(h.taskId)) staffById.set(h.taskId, h.outcome);
-		}
+		if (h.target === "boss") bossById.set(h.taskId, h.outcome);
+		else staffById.set(h.taskId, h.outcome);
 	}
 
 	let staffDone = 0;

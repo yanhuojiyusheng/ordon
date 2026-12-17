@@ -743,6 +743,75 @@ describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
 		expect(result.kpis.totalVerifyDurationMs).toBe(5000 + 4500 + 4800);
 	});
 
+	it("counts closed tasks from durable history outcome even when metrics status is shadowed", () => {
+		const historyRecord = (
+			taskId: string,
+			outcome: TaskHistoryRecord["outcome"],
+			target = "bai",
+		): TaskHistoryRecord => ({
+			version: 1,
+			taskId,
+			assigner: "boss",
+			assignerLabel: "boss",
+			target,
+			targetLabel: target,
+			department: "eng",
+			text: "task",
+			outcome,
+			createdAt: 1000,
+			finishedAt: 2000,
+			durationMs: 1000,
+			closedBy: "boss",
+			closedByLabel: "boss",
+		});
+		const metricRow = (
+			taskId: string,
+			status: TaskMetricRecord["status"],
+			member = "bai",
+		): TaskMetricRecord => ({
+			version: 1,
+			taskId,
+			member,
+			codename: member,
+			role: member === "boss" ? "boss" : "worker",
+			department: "eng",
+			status,
+			startedAt: 1000,
+			finishedAt: 5000,
+			durationMs: 4000,
+			usage: { input: 1000, output: 400, cacheRead: 5000, cacheWrite: 0, total: 6400 },
+			cost: 0.2,
+			worktree: true,
+			retries: 0,
+		});
+
+		// Staff task: newest metrics summary row is not `done` (late/partial append) while the
+		// durable close record says `done` — must not be shadowed into an undercount.
+		const shadowed = analyzeSchedulingCost({
+			traces: [],
+			metrics: [metricRow("t-shadowed", "unknown")],
+			taskHistory: [historyRecord("t-shadowed", "done")],
+		});
+		expect(shadowed.kpis.completedTasks).toBe(1);
+
+		// Boss fallback path: no staff history, boss close shadowed by a non-`done` metrics row.
+		const bossShadowed = analyzeSchedulingCost({
+			traces: [],
+			metrics: [metricRow("t-boss-shadowed", "failed", "boss")],
+			taskHistory: [historyRecord("t-boss-shadowed", "done", "boss")],
+		});
+		expect(bossShadowed.kpis.completedTasks).toBe(1);
+
+		// History is authoritative for closed tasks in both directions: a `cancelled` close
+		// must not count as completed even when a metrics row says `done`.
+		const cancelled = analyzeSchedulingCost({
+			traces: [],
+			metrics: [metricRow("t-cancelled", "done")],
+			taskHistory: [historyRecord("t-cancelled", "cancelled")],
+		});
+		expect(cancelled.kpis.completedTasks).toBe(0);
+	});
+
 	it("handles legacy traces without statusInjectChars/costBreakdown and detects no-op wakes cleanly", () => {
 		const legacyTailWake = makeTurn({
 			trigger: { kind: "receipt", from: "tail_alert" },
