@@ -325,7 +325,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				}
 				const items: DelegateTaskItem[] = params.tasks.map((item) => ({
 					...(item.key?.trim() ? { key: item.key.trim() } : {}),
-					target: item.target,
+					target: item.target.trim(),
 					task: item.goal ?? "",
 					...(item.goal !== undefined ? { goal: item.goal } : {}),
 					...(item.title !== undefined ? { title: item.title } : {}),
@@ -370,6 +370,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim() && !params.independent)) {
 				return refused("create_task requires target and goal (or reviewOf, or independent: true, or a non-empty tasks array for batch dispatch).");
 			}
+			const target = params.target.trim();
 			const requestId = nextRequestId("create_task");
 			const goalText = params.goal ?? "";
 			return dispatchMemberRequest(
@@ -377,7 +378,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					kind: "delegate",
 					requestId,
 					generation,
-					target: params.target,
+					target,
 					task: goalText,
 					...(params.goal !== undefined ? { goal: params.goal } : {}),
 					...(params.title !== undefined ? { title: params.title } : {}),
@@ -402,8 +403,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				callHost,
 				{
 					disconnectedText: "The front-end did not pick up this create_task (connection closed); try again when it is back.",
-					submittedText: `Submitted to the front-end (request ${requestId}): create a task for ${params.target}. The acceptance result and taskId will be sent back to your session.`,
-					submittedDetails: { target: params.target },
+					submittedText: `Submitted to the front-end (request ${requestId}): create a task for ${target}. The acceptance result and taskId will be sent back to your session.`,
+					submittedDetails: { target },
 				},
 			);
 		},
