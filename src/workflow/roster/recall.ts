@@ -1223,6 +1223,7 @@ export async function recallForHost(
 				restored.map((member) => member.name),
 			),
 		);
+		host.reconcileDependentTasks();
 	}
 	return { ok: true, message: [head, ...hints].join("\n"), messageZh: [headZh, ...hintsZh].join("\n") };
 }

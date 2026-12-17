@@ -6,7 +6,7 @@ import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { createDepartment } from "../../src/team/department.js";
-import { hireMembers, saveTeam } from "../../src/team/team.js";
+import { addRecall, fireMembers, hireMembers, saveTeam } from "../../src/team/team.js";
 import { createCreateTaskTool } from "../../src/tools/boss/create-task.js";
 import {
 	buildCapacityFooter,
@@ -812,4 +812,139 @@ it("worktree drop stamp falls back to the history patch when the ledger mutate i
 		historyRow?.droppedUnmergedAt,
 		"an unapplied mutate must still durably stamp droppedUnmergedAt through the history fallback",
 	).toBe(Math.floor(at));
+});
+
+it("fired target member missing -> dependent blocked -> re-hire -> dependent auto-unblocks and dispatches", async () => {
+	const dir = freshGitRepo("task-deps-rehire");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-deps-rehire",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async () => {};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const started: string[] = [];
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done"; text: string }>>>();
+	rt.pool.runTask = async (member) => {
+		started.push(member);
+		const g = deferred<{ status: "done"; text: string }>();
+		gates.set(member, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	const up = await rt.createTask("w1", "Upstream work");
+	const down = await rt.createTask("w2", "Follow-up on upstream", undefined, undefined, {
+		dependsOn: [{ taskId: up.taskId, condition: "accepted" }],
+	});
+	expect(down.waitingDependency).toBe(true);
+
+	const waitW1 = Date.now() + 5_000;
+	while (Date.now() < waitW1 && !gates.has("w1")) await new Promise((r) => setTimeout(r, 15));
+	expect(started).toEqual(["w1"]);
+
+	// Fire the dependent's target while the dependency is still unsatisfied. A completed `fire` clears the fired member's rows in `clearStoppedLedgerForHost`,
+	// so reproduce the documented "roster applied, ledger cleanup incomplete" state (crash or strict ledger write failure after the roster commit) where the
+	// member is gone from the roster while the waiting dependent row persists.
+	fireMembers(rt.team, rt.paths, ["w2"]);
+	saveTeam(rt.paths, rt.team);
+
+	// Settle the upstream: dependency becomes satisfied but the target member is gone -> BLOCKED.
+	gates.get("w1")!.resolve({ status: "done", text: "delivered upstream" });
+	await rt.settlePending(5_000);
+	const fin = await rt.finishTask("boss", up.taskId, { outcome: "done" });
+	expect(fin.ok, fin.message).toBe(true);
+
+	const blockedRow = readTaskLedger(rt.paths).get(down.taskId);
+	expect(blockedRow?.waitingDependency, "dependent row must survive the fire and stay waiting").toBe(true);
+	expect(blockedRow?.dependencyBlock?.reason).toContain("target member w2 is no longer active");
+
+	// Re-hire the same name: the roster mutation must reconcile and dispatch the dependent.
+	const rehired = await rt.hire([{ name: "w2", codename: "W2", role: "worker", department: "" }]);
+	expect(rehired.ok, rehired.message).toBe(true);
+
+	const waitW2 = Date.now() + 5_000;
+	while (Date.now() < waitW2 && !started.includes("w2")) await new Promise((r) => setTimeout(r, 15));
+	expect(started, "dependent must be dispatched to the re-hired member").toContain("w2");
+	const afterRow = readTaskLedger(rt.paths).get(down.taskId)!;
+	expect(afterRow.waitingDependency).toBeUndefined();
+	expect(afterRow.dependencyBlock).toBeUndefined();
+
+	gates.get("w2")!.resolve({ status: "done", text: "done follow-up" });
+	await rt.settlePending(5_000);
+});
+
+it("recall of a fired target member unblocks and dispatches their waiting dependent", async () => {
+	const dir = freshGitRepo("task-deps-recall");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-deps-recall",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async () => {};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(rt.paths, rt.team);
+
+	const started: string[] = [];
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done"; text: string }>>>();
+	rt.pool.runTask = async (member) => {
+		started.push(member);
+		const g = deferred<{ status: "done"; text: string }>();
+		gates.set(member, g);
+		return await g.promise;
+	};
+	rt.start();
+
+	const up = await rt.createTask("w1", "Upstream work");
+	const down = await rt.createTask("w2", "Follow-up on upstream", undefined, undefined, {
+		dependsOn: [{ taskId: up.taskId, condition: "accepted" }],
+	});
+	expect(down.waitingDependency).toBe(true);
+	const waitW1 = Date.now() + 5_000;
+	while (Date.now() < waitW1 && !gates.has("w1")) await new Promise((r) => setTimeout(r, 15));
+	expect(started).toEqual(["w1"]);
+
+	// Same incomplete ledger cleanup window as the re-hire case, plus the recall record a real fire writes.
+	const [removed] = fireMembers(rt.team, rt.paths, ["w2"]);
+	if (!removed) throw new Error("expected fired member snapshot");
+	addRecall(rt.team, removed, "fire");
+	saveTeam(rt.paths, rt.team);
+
+	gates.get("w1")!.resolve({ status: "done", text: "delivered upstream" });
+	await rt.settlePending(5_000);
+	const fin = await rt.finishTask("boss", up.taskId, { outcome: "done" });
+	expect(fin.ok, fin.message).toBe(true);
+	expect(readTaskLedger(rt.paths).get(down.taskId)?.dependencyBlock?.reason).toContain("target member w2 is no longer active");
+
+	const recalled = await rt.recall("w2");
+	expect(recalled.ok, recalled.message).toBe(true);
+	const waitW2 = Date.now() + 5_000;
+	while (Date.now() < waitW2 && !started.includes("w2")) await new Promise((r) => setTimeout(r, 15));
+	expect(started, "dependent must be dispatched to the recalled member").toContain("w2");
+	const afterRow = readTaskLedger(rt.paths).get(down.taskId)!;
+	expect(afterRow.waitingDependency).toBeUndefined();
+	expect(afterRow.dependencyBlock).toBeUndefined();
+
+	gates.get("w2")!.resolve({ status: "done", text: "done follow-up" });
+	await rt.settlePending(5_000);
 });

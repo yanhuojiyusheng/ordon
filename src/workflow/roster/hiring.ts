@@ -521,6 +521,7 @@ function publishHireResult(
 			}
 		}
 	}
+	if (result.ok && result.status === "admitted" && result.members.length > 0) host.reconcileDependentTasks();
 	host.onChange();
 	return result;
 }

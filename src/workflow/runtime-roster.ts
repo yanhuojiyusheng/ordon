@@ -1165,6 +1165,7 @@ export class RosterController {
 					`新部长本人名下 ${transferredToSuperior.length} 条原部门工单已转归上级验收（${transferredToSuperior.map((x) => `${x.taskId}→${x.to}`).join("、")}）。`,
 				);
 			}
+			if (deptManager) this.host.reconcileDependentTasks();
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
 			return {
