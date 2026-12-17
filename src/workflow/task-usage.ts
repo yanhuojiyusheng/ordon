@@ -841,17 +841,35 @@ export class TaskUsageTracker {
   * Such tasks already lost their ledger row and will never reach `finish_task`, while `settleDeliveredReport` gates on "the row is still
   * `reportedDone`", so without a row it can only exit early - unless this bucket is consumed first, this round of usage evaporates together with `cancelTask`.
   * Only `reported` counts: work still in `active` has not reported and must not be booked as done here.
+  *
+  * Mirrors `consumeTask`'s reported branch: the increment still beyond the watermark is synced first and, when no other active bucket shares it,
+  * added to this bucket, so usage the member produced after `report(kind="done")` (e.g. the closing turn) is booked instead of dropped here.
 	 */
-	consumeReportedTask(member: string, generation: number, taskId: string, now = Date.now()): TaskUsageSettlement | undefined {
+	consumeReportedTask(
+		member: string,
+		generation: number,
+		taskId: string,
+		current: UsageSnapshot,
+		now = Date.now(),
+	): TaskUsageSettlement | undefined {
 		const state = this.findStateForTask(member, generation, taskId);
 		if (!state) return undefined;
+		this.syncState(state, current, now);
 		const rep = state.reported.get(taskId);
 		if (!rep) return undefined;
 		state.reported.delete(taskId);
-		if (state.lastReportedTaskId === taskId) state.lastReportedTaskId = undefined;
 		if (this.taskToMember.get(taskId) === memberKey(state.member, state.generation)) {
 			this.taskToMember.delete(taskId);
 		}
+		if (state.active.size === 0 && state.lastReportedTaskId === taskId) {
+			const extra = this.deltaAboveWatermark(state, current);
+			if (extra.usage.total > 0 || extra.cost > 0) {
+				addInto(rep.accumulated, extra.usage, extra.cost);
+				state.watermark = cloneSnapshot(current);
+				state.watermarkAt = now;
+			}
+		}
+		if (state.lastReportedTaskId === taskId) state.lastReportedTaskId = undefined;
 		const durationMs = this.resolveBucketDurationMs(rep, now);
 		return {
 			taskId,

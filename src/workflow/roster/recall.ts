@@ -220,7 +220,7 @@ function settleMetricOnStop(host: RuntimeHost, rec: UnifiedTaskRecord): void {
 	let settled: ReturnType<RuntimeHost["usageTracker"]["consumeTask"]>;
 	try {
 		settled = isReported
-			? host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId, finishedAt)
+			? host.usageTracker.consumeReportedTask(rec.target, gen, rec.taskId, host.usageOf(rec.target), finishedAt)
 			: host.usageTracker.consumeTask(rec.target, gen, rec.taskId, host.usageOf(rec.target), finishedAt);
 	} catch {
 		// An internal meter exception must not block the stop/fire; the bucket stays in memory for later cleanup.
