@@ -1060,13 +1060,14 @@ export function findCodename(team: Team, codename: string): string | undefined {
 	return undefined;
 }
 
-/** Fire a batch; if any name is missing the whole batch is skipped (avoiding a half-fired state). */
+/** Fire a batch atomically: duplicate names are folded first, then every target is validated before any mutation so a bad name cannot leave a half-fired roster. */
 export function fireMembers(team: Team, paths: StewardPaths, names: string[], warnings?: string[]): Member[] {
-	for (const name of names) {
+	const unique = [...new Set(names)];
+	for (const name of unique) {
 		assertSafeName(name, "member name");
 		if (!team.members[name]) throw new TeamError(`unknown member: ${name}`, paths.team);
 	}
-	return names.map((name) => fireMember(team, paths, name, warnings));
+	return unique.map((name) => fireMember(team, paths, name, warnings));
 }
 
 /** Recall window: 30 minutes (product rule, measured in real time, saved with the project). */
