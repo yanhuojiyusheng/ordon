@@ -6,6 +6,7 @@ import { legacyLogFile, type StewardPaths } from "../project/paths.js";
 import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cost.js";
 import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
+import { redactCommandSecrets } from "./report.js";
 
 /** Observability metrics of one settled task, appended line by line to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl`. */
 export interface TaskMetricRecord {
@@ -252,6 +253,7 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 			if (typeof row.taskId !== "string" || !row.taskId) continue;
 			const startedAt = num(row.startedAt);
 			const finishedAt = Math.max(startedAt, num(row.finishedAt));
+			const title = typeof row.title === "string" ? redactMetricTitle(row.title) : "";
 			tasks.push({
 				taskId: row.taskId,
 				member: typeof row.member === "string" ? row.member : "",
@@ -269,7 +271,7 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 				reworkRounds: num(row.reworkRounds),
 				intervals: sanitizeIntervals(row.intervals),
 				...(typeof row.model === "string" && row.model ? { model: row.model } : {}),
-				...(typeof row.title === "string" && row.title.trim() ? { title: row.title.trim() } : {}),
+				...(title ? { title } : {}),
 				...(typeof row.parentTaskId === "string" && row.parentTaskId.trim() ? { parentTaskId: row.parentTaskId.trim() } : {}),
 				...(typeof row.rootTaskId === "string" && row.rootTaskId.trim() ? { rootTaskId: row.rootTaskId.trim() } : {}),
 			});
@@ -356,6 +358,14 @@ function countMetricNewlines(filePath: string): number {
 }
 
 /**
+ * M13: task titles are model-supplied free text, so mask secrets before a row is persisted and when pre-existing rows are read.
+ * `redactCommandSecrets` is idempotent and the trim matches the readers' title normalization, so legacy and new rows compare equal.
+ */
+function redactMetricTitle(title: string): string {
+	return redactCommandSecrets(title).trim();
+}
+
+/**
  * Append one task metric to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl` (single-line JSONL, best-effort side channel) and fold the old
  * prefix into the rollup once the detail file passes its line threshold.
  *
@@ -369,7 +379,8 @@ function countMetricNewlines(filePath: string): number {
  */
 export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord): void {
 	mkdirSync(dirname(paths.metrics), { recursive: true });
-	const line = `${JSON.stringify(record)}\n`;
+	const safeRecord = record.title === undefined ? record : { ...record, title: redactMetricTitle(record.title) };
+	const line = `${JSON.stringify(safeRecord)}\n`;
 	const intervalMs = Math.max(METRICS_LOCK_MIN_RETRY_INTERVAL_MS, METRICS_LOCK_RETRY_INTERVAL_MS);
 	const deadline = Date.now() + METRICS_LOCK_RETRY_BUDGET_MS;
 	let busy: ProjectBusyError | undefined;
@@ -567,6 +578,7 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 			const role: Role = isRole(parsed.role) ? parsed.role : "worker";
 			const startedAt = num(parsed.startedAt);
 			const finishedAt = Math.max(startedAt, num(parsed.finishedAt));
+			const title = typeof parsed.title === "string" ? redactMetricTitle(parsed.title) : "";
 			out.push({
 				version: 1,
 				taskId: parsed.taskId,
@@ -587,7 +599,7 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 					: {}),
 				...(parsed.rework === true ? { rework: true } : {}),
 				...(typeof parsed.model === "string" && parsed.model ? { model: parsed.model } : {}),
-				...(typeof parsed.title === "string" && parsed.title.trim() ? { title: parsed.title.trim() } : {}),
+				...(title ? { title } : {}),
 				...(typeof parsed.parentTaskId === "string" && parsed.parentTaskId.trim() ? { parentTaskId: parsed.parentTaskId.trim() } : {}),
 				...(typeof parsed.rootTaskId === "string" && parsed.rootTaskId.trim() ? { rootTaskId: parsed.rootTaskId.trim() } : {}),
 			});
