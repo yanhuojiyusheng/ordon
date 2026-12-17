@@ -65,12 +65,12 @@ const check = (name, ok, detail) => {
 try {
 	await send({ type: "hello" });
 
-	// talk is a scope-restricted tool every role has; management tools (board/hire/fire/dept/create_task/update_task/rework_task/finish_task/worktree/note) go to manager only.
+	// talk is a scope-restricted tool every role has; management tools (board/hire/fire/dept/create_task/update_task/rework_task/finish_task/bg_task/note) go to manager only, while worktree is shared by manager and worker.
 	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"]],
-		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"]],
-		["manager", ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "talk", "note", "report", "deliver", "wait"], []],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"]],
+		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note", "bg_task"]],
+		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note", "bg_task"]],
+		["manager", ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "bg_task", "talk", "note", "report", "deliver", "wait"], []],
+		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "worktree", "talk", "report", "deliver", "wait"], ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "note", "bg_task"]],
 	]) {
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "Scout", up: "boss" });
