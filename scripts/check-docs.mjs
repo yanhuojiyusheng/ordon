@@ -266,13 +266,16 @@ check("Sample text: README quotes the live runtime strings instead of stale Chin
 	);
 });
 
-// L1: the README version must agree in three places: package.json, src/extension/steward.ts and README.
+// L1: the README version must agree across package.json, src/extension/steward.ts, README.md, and README.zh-CN.md.
 check("L1: README version matches package.json / src/extension/steward.ts", () => {
 	const fromPkg = pkg.version;
 	const fromIndex = (index.match(/const VERSION = "([^"]+)"/) ?? [])[1];
 	assert(fromIndex === fromPkg, `src/extension/steward.ts has VERSION=${fromIndex} while package.json has ${fromPkg}`);
 	const fromReadme = (readme.match(/Status: \*\*v([0-9.]+)\*\*/) ?? [])[1];
 	assert(fromReadme === fromPkg, `README says v${fromReadme} while package.json has ${fromPkg}`);
+	const readmeZh = read("README.zh-CN.md");
+	const fromReadmeZh = (readmeZh.match(/Status: \*\*v([0-9.]+)\*\*/) ?? [])[1];
+	assert(fromReadmeZh === fromPkg, `README.zh-CN.md says v${fromReadmeZh} while package.json has ${fromPkg}`);
 });
 
 // L1: the e2e assertion count quoted in README must match the script's runtime registry, not a raw `add(` text count.
