@@ -16,6 +16,11 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
+import {
+	armWaitBarrierForHost,
+	checkBossWaitForHost,
+	type WaitBarrierHooks,
+} from "../../src/workflow/delivery/wait-barriers.js";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import {
@@ -29,6 +34,7 @@ import {
 import { readTaskHistoryAll, appendTaskHistory } from "../../src/workflow/task-history.js";
 import { recordTaskWorktreeDroppedUnmergedForHost, type DependencyReconcileHooks } from "../../src/workflow/tasks/dependencies.js";
 import { readTaskLedger, type TaskStoreMutation } from "../../src/workflow/task-store.js";
+import { WaitBarrierManager } from "../../src/workflow/wait-barrier.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -947,4 +953,66 @@ it("recall of a fired target member unblocks and dispatches their waiting depend
 
 	gates.get("w2")!.resolve({ status: "done", text: "done follow-up" });
 	await rt.settlePending(5_000);
+});
+
+it("auto-runnable dependent detection allows a diamond delivered DAG and still blocks real cycles", () => {
+	const rec = (taskId: string, dependsOn: TaskDependency[]): AssignedTaskRecord => ({
+		taskId,
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: taskId,
+		state: "queued",
+		waitingDependency: true,
+		dependsOn,
+		reportPath: `/tmp/${taskId}.md`,
+		createdAt: 1,
+	});
+	// t-root is the only in-flight task. t-base waits on t-root delivered; t-left and t-right both wait on t-base delivered
+	// (a legal diamond that requires revisiting t-base from the second sibling); t-join waits on both diamond branches.
+	const assignedTasks = new Map<string, AssignedTaskRecord>([
+		["t-root", { ...rec("t-root", []), waitingDependency: false, state: "active" }],
+		["t-base", rec("t-base", [{ taskId: "t-root", condition: "delivered" }])],
+		["t-left", rec("t-left", [{ taskId: "t-base", condition: "delivered" }])],
+		["t-right", rec("t-right", [{ taskId: "t-base", condition: "delivered" }])],
+		[
+			"t-join",
+			rec("t-join", [
+				{ taskId: "t-left", condition: "delivered" },
+				{ taskId: "t-right", condition: "delivered" },
+			]),
+		],
+		["t-cyc-a", rec("t-cyc-a", [{ taskId: "t-cyc-b", condition: "delivered" }])],
+		["t-cyc-b", rec("t-cyc-b", [{ taskId: "t-cyc-a", condition: "delivered" }])],
+	]);
+	const host = {
+		assignedTasks,
+		pending: new Map([["t-root", { taskId: "t-root", assigner: "boss" }]]),
+		isPaused: false,
+		reloadAssignedTasks: () => {},
+		runningBgTaskIdsOf: () => [],
+		tracker: { all: () => [] },
+		pendingApproval: () => undefined,
+		hasActiveAcceptanceForOwner: () => false,
+		waitBarriers: new WaitBarrierManager(),
+		team: { members: {} },
+	} as unknown as RuntimeHost;
+	const hooks = {} as unknown as WaitBarrierHooks;
+
+	// The join task must be treated as auto-runnable through the shared diamond branch.
+	expect(checkBossWaitForHost(host, { tasks: ["t-join"], mode: "all" })).toEqual({ allowed: true });
+	expect(armWaitBarrierForHost(host, hooks, "boss", { tasks: ["t-join"], mode: "all" })).toEqual({
+		armed: true,
+		tracking: ["t-join"],
+	});
+
+	// A real delivered cycle still cannot self-progress.
+	const cycleWait = checkBossWaitForHost(host, { tasks: ["t-cyc-a"], mode: "all" });
+	expect(cycleWait.allowed).toBe(false);
+	expect(cycleWait.allowed ? "" : cycleWait.reason).toContain("waiting on t-cyc-b delivered");
+	expect(armWaitBarrierForHost(host, hooks, "boss", { tasks: ["t-cyc-a"], mode: "all" })).toEqual({
+		armed: false,
+		skipped: true,
+		tracking: [],
+	});
 });

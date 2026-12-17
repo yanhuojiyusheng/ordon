@@ -33,11 +33,14 @@ function isAutoRunnableDependentTask(
 	visited = new Set<string>(),
 ): boolean {
 	if (visited.has(taskId)) return false;
-	visited.add(taskId);
 	const rec = host.assignedTasks.get(taskId);
 	if (!rec || !rec.waitingDependency || rec.dependencyBlock) return false;
 	const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
 	if (!owned || !rec.dependsOn?.length) return false;
+	// Keep `visited` scoped to the current ancestry path: a shared upstream in a diamond DAG must stay reachable from
+	// every sibling branch, while a node already on the path still signals a real cycle.
+	const path = new Set(visited);
+	path.add(taskId);
 	let hasActiveUpstream = false;
 	for (const dep of rec.dependsOn) {
 		const up = host.assignedTasks.get(dep.taskId);
@@ -47,7 +50,7 @@ function isAutoRunnableDependentTask(
 		}
 		// `accepted` / `merged` gates require superior action, so waiting solely on them cannot self-progress.
 		if (dep.condition !== "delivered") return false;
-		if (host.pending.has(dep.taskId) || isAutoRunnableDependentTask(host, owner, dep.taskId, visited)) {
+		if (host.pending.has(dep.taskId) || isAutoRunnableDependentTask(host, owner, dep.taskId, path)) {
 			hasActiveUpstream = true;
 			continue;
 		}
