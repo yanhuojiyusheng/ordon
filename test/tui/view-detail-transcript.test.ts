@@ -905,15 +905,59 @@ it("view/detail: dedupes multi-line live streaming text once and reports the exa
 	// frame budget now that counting rows is single-pass (previously each loop rescanned the remainder with visibleWidth).
 	// A single timing sample is noisy under full-suite host contention (scheduler preemption or a GC pause). Take the median
 	// of 3 identical renders instead of the best sample: a transient spike cannot fail a healthy run, while a real
-	// regression that slows most samples still fails the unchanged frame budget. If the first two samples agree (both pass
+	// regression that slows most samples still fails the calibrated frame budget. If the first two samples agree (both pass
 	// or both fail), the median is already decided, so skip the third render.
+	//
+	// Host contention also inflates *every* sample (observed 127ms -> 419ms on the CJK 80-block case during a full-suite
+	// run), so fixed absolute budgets alone still flake when other processes saturate the CPU. Self-calibrate instead:
+	// before each budgeted measurement, time a short fixed CPU workload built from the same terminal-width primitives the
+	// wrapper uses (mixed ASCII/CJK/ANSI lines through visibleWidth/sliceByColumn/stripTerminalSequences). The lines are
+	// regenerated with a unique salt and exceed pi-tui's 512-entry width cache, so every call does real work; the median
+	// of 3 passes divided by CALIBRATION_REFERENCE_MS (the idle dev-host time for this fixed workload) is the current
+	// machine/load slowdown factor. Budgets are scaled by that factor, clamped to [1, 5]: a faster/idler host never
+	// tightens the original budgets, and the cap keeps a stalled calibration sample from loosening the guard past
+	// usefulness. Regression sensitivity survives because a real O(n²) walk slows the render path by ~7-10x on top of
+	// any host load, which scales the calibrated budget proportionally too.
 	const PERF_SAMPLES = 3;
+	const CALIBRATION_PASSES = 3;
+	const CALIBRATION_LINES = 600;
+	const CALIBRATION_REFERENCE_MS = 4;
+	const MAX_SLOWDOWN = 5;
 	const median = (values: number[]): number => {
 		const sorted = [...values].sort((a, b) => a - b);
 		const mid = Math.floor(sorted.length / 2);
 		return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!;
 	};
-	const measure = (blocks: number, line: string, limitMs: number): { elapsedMs: number; out: string; samples: number } => {
+	let calibrationSalt = 0;
+	const calibrationPassMs = (): number => {
+		const base = calibrationSalt++;
+		const lines = Array.from(
+			{ length: CALIBRATION_LINES },
+			(_, i) => `the quick brown fox \u5b57 jumps over the lazy dog \u001b[31mred\u001b[0m ${base}-${i}`,
+		);
+		const startedAt = performance.now();
+		let sink = 0;
+		for (const line of lines) {
+			sink += visibleWidth(line) + sliceByColumn(line, 3, 40).length + stripTerminalSequences(line).length;
+		}
+		if (sink < 0) throw new Error("unreachable");
+		return performance.now() - startedAt;
+	};
+	// One untimed pass warms the JIT for the calibration primitives before the first measured pass.
+	calibrationPassMs();
+	const calibrationSlowdown = (): number => {
+		const samples: number[] = [];
+		for (let pass = 0; pass < CALIBRATION_PASSES; pass++) samples.push(calibrationPassMs());
+		const slowdown = median(samples) / CALIBRATION_REFERENCE_MS;
+		return Math.min(MAX_SLOWDOWN, Math.max(1, slowdown));
+	};
+	const measure = (
+		blocks: number,
+		line: string,
+		baseLimitMs: number,
+	): { elapsedMs: number; limitMs: number; slowdown: number; out: string; samples: number } => {
+		const slowdown = calibrationSlowdown();
+		const limitMs = baseLimitMs * slowdown;
 		const transcript: TranscriptEntry[] = Array.from({ length: blocks }, (_, i) => ({
 			kind: "tool_result",
 			label: `bash-${i}`,
@@ -943,26 +987,28 @@ it("view/detail: dedupes multi-line live streaming text once and reports the exa
 			if (sample === 0) out = rendered;
 			if (elapsed.length === 2 && (elapsed[0]! < limitMs) === (elapsed[1]! < limitMs)) break;
 		}
-		return { elapsedMs: median(elapsed), out, samples: elapsed.length };
+		return { elapsedMs: median(elapsed), limitMs, slowdown, out, samples: elapsed.length };
 	};
+	const describeTiming = (label: string, result: { elapsedMs: number; limitMs: number; slowdown: number; samples: number }): string =>
+		`${label} folded render median of ${result.samples} took ${Math.round(result.elapsedMs)}ms (budget ${Math.round(result.limitMs)}ms, calibration ${result.slowdown.toFixed(2)}x)`;
 	const perf20 = measure(20, "y".repeat(tokenChars), 50);
 	expect(perf20.out).toContain("press e to expand");
-	// Measured 3ms on the dev host after the single-pass ASCII walk; 50ms is one frame budget headroom and still catches an O(n²) relapse.
-	expect(perf20.elapsedMs, `20×24k ASCII folded render median of ${perf20.samples} took ${Math.round(perf20.elapsedMs)}ms`).toBeLessThan(50);
+	// Base 50ms budget: measured 3ms on the dev host after the single-pass ASCII walk, and still catches an O(n²) relapse.
+	expect(perf20.elapsedMs, describeTiming("20×24k ASCII", perf20)).toBeLessThan(perf20.limitMs);
 
 	const perf160 = measure(160, "y".repeat(tokenChars), 50);
-	// 160 blocks is the reviewer's frame-budget scenario: measured 14ms locally after the fix, so 50ms is the hard ceiling.
-	expect(perf160.elapsedMs, `160×24k ASCII folded render median of ${perf160.samples} took ${Math.round(perf160.elapsedMs)}ms`).toBeLessThan(50);
+	// Base 50ms budget: 160 blocks is the reviewer's frame-budget scenario, measured 14ms locally after the fix.
+	expect(perf160.elapsedMs, describeTiming("160×24k ASCII", perf160)).toBeLessThan(perf160.limitMs);
 
 	// Non-ASCII (CJK) rows: the bounded slice candidate keeps the exact-count walk O(n) instead of rescanning the
 	// remainder; measured 44ms (20 blocks) and 127ms (80 blocks) locally after the ANSI-boundary alignment, so the
-	// budgets leave headroom on slower CI while still failing the old O(n²) walk (606ms / 2.4s).
+	// 180/350ms base budgets leave headroom on slower CI while still failing the old O(n²) walk (606ms / 2.4s).
 	const cjkLine = "\u5b57".repeat(tokenChars);
 	const cjk20 = measure(20, cjkLine, 180);
 	expect(cjk20.out).toContain("press e to expand");
-	expect(cjk20.elapsedMs, `20×24k CJK folded render median of ${cjk20.samples} took ${Math.round(cjk20.elapsedMs)}ms`).toBeLessThan(180);
+	expect(cjk20.elapsedMs, describeTiming("20×24k CJK", cjk20)).toBeLessThan(cjk20.limitMs);
 	const cjk80 = measure(80, cjkLine, 350);
-	expect(cjk80.elapsedMs, `80×24k CJK folded render median of ${cjk80.samples} took ${Math.round(cjk80.elapsedMs)}ms`).toBeLessThan(350);
+	expect(cjk80.elapsedMs, describeTiming("80×24k CJK", cjk80)).toBeLessThan(cjk80.limitMs);
 
 	// A trailing ANSI reset + U+200B at an exact row boundary must stay on the same row (no phantom extra row).
 	const nearBoundary = "\u5b57".repeat(Math.floor(contentW / 2));
