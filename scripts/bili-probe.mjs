@@ -11,8 +11,10 @@ const rackPath = fileURLToPath(new URL("../src/rack/rack.ts", import.meta.url));
 const hostPath = fileURLToPath(new URL("../src/rack/host.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
 const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
-// Management tools belong to manager only; talk, by contrast, is given to every role, but the peers it can reach are constrained at runtime.
-const MANAGEMENT_TOOLS = ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note"];
+// Manager-only management tools; talk is given to every role with peers constrained at runtime.
+const MANAGEMENT_TOOLS = ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "bg_task", "note"];
+// Tools manager and worker share: workers write/edit and use worktree for scratch checkouts; reviewer/explorer get none of them.
+const MANAGER_WORKER_SHARED_TOOLS = ["write", "edit", "worktree"];
 const fixture = `export default (pi) => {
 	for (const name of ${JSON.stringify([...biliTools, "unrelated_tool"])}) {
 		pi.registerTool({ name, label: name, description: name, parameters: { type: "object", properties: {} },
@@ -178,7 +180,12 @@ try {
 			const management = MANAGEMENT_TOOLS.filter((name) => tools.includes(name));
 			if (role === "manager") assert.deepEqual(management, MANAGEMENT_TOOLS, role);
 			else assert.deepEqual(management, [], `${role} must not receive management tools: ${management.join(",")}`);
-			if (role === "reviewer" || role === "explorer") assert(!tools.includes("write") && !tools.includes("edit"), role);
+			const shared = MANAGER_WORKER_SHARED_TOOLS.filter((name) => tools.includes(name));
+			if (role === "manager" || role === "worker") {
+				assert.deepEqual(shared, MANAGER_WORKER_SHARED_TOOLS, `${role} must receive manager/worker shared tools: ${MANAGER_WORKER_SHARED_TOOLS.join(",")}`);
+			} else {
+				assert.deepEqual(shared, [], `${role} must not receive manager/worker shared tools: ${shared.join(",")}`);
+			}
 		}
 		assert.deepEqual(await listTools("worker", ["read"]), ["read"]);
 		// Even with an explicit tools override mentioning bili tools, explorer must still exclude them.
