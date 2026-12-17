@@ -1487,8 +1487,15 @@ export class RosterController {
 				|| items[0]?.item.department
 				|| (book ? departmentOfVacated(book, owner) : undefined);
 			// Persist only real departments: members directly under boss / historical aliases like `general` have no handover book to write,
-			// and writing there only creates a black hole nobody ever replays.
-			if (!department || LEGACY_DIRECT_NAMES.has(department)) continue;
+			// and writing there only creates a black hole nobody ever replays. Hand their items back to the source batchers instead of
+			// dropping them: `persistLeftoverMemberBuffers` (runtime stop) parks them durably for replay at the next startup.
+			if (!department || LEGACY_DIRECT_NAMES.has(department)) {
+				for (const { item, steer } of items) {
+					if (steer) this.host.steerBatcher.enqueue(owner, item);
+					else this.host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
+				}
+				continue;
+			}
 			for (const { item, steer } of items) {
 				const entry = {
 					kind: item.kind ?? "receipt",

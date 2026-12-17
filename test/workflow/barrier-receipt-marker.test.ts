@@ -2041,3 +2041,56 @@ it("BUG-12: preserveFollowUps keeps a full threshold of buffered boss follow-ups
 		f.dispose();
 	}
 });
+
+// ---------------------------------------------------------------- BUG-13: boss-direct member buffers survive preserveFollowUps + persistLeftoverMemberBuffers
+it("BUG-13: a boss-direct member's buffered steer and follow-up are parked instead of lost on stop", () => {
+	const f = harness("bug13-direct-preserve");
+	try {
+		const team = loadTeam(f.paths);
+		hireMembers(team, f.paths, [{ name: "d1", codename: "Dana", role: "worker", department: "" }]);
+		saveTeam(f.paths, team);
+		const rt = f.make("sess-bug13");
+		try {
+			const guard = { category: "deliver" as const, taskId: "t-direct", emittedAt: 99 };
+			const steerBatches = (
+				rt as unknown as {
+					steerBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>): number;
+					};
+				}
+			).steerBatcher;
+			const followUpBatches = (
+				rt as unknown as {
+					followUpBatcher: {
+						enqueue(owner: string, item: Record<string, unknown>, options?: { allowSteer?: boolean }): unknown;
+					};
+				}
+			).followUpBatcher;
+			steerBatches.enqueue("d1", { kind: "receipt", from: "Alex", taskId: "t-direct", text: "direct steer", guard });
+			followUpBatches.enqueue(
+				"d1",
+				{ kind: "receipt", from: "Alex", taskId: "t-direct", text: "direct follow-up", guard },
+				{ allowSteer: false },
+			);
+			rt.stop();
+			const deferredFile = join(f.paths.root, "deferred-followups.json");
+			expect(existsSync(deferredFile), "the boss-direct member buffers are parked instead of dropped").toBe(true);
+			const parsed = JSON.parse(readFileSync(deferredFile, "utf8")) as {
+				entries: { owner: string; item: { text: string; guard?: unknown } }[];
+			};
+			const parked = parsed.entries.filter((entry) => entry.owner === "d1");
+			expect(parked.map((entry) => entry.item.text), "both source batchers are reinserted in order").toEqual([
+				"direct steer",
+				"direct follow-up",
+			]);
+			expect(parked[0]?.item.guard).toEqual(guard);
+			expect(parked[1]?.item.guard).toEqual(guard);
+			const handoverDepartments = loadHandover(f.paths)?.departments ?? {};
+			expect(Object.keys(handoverDepartments), "no handover book is created for a boss-direct member").not.toContain("");
+		} finally {
+			rt.stop();
+		}
+	} finally {
+		f.dispose();
+	}
+});
