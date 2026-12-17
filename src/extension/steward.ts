@@ -623,6 +623,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				// A /steward without a task clears the current task, while attach keeps it.
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
+				deps.onExternalStateChange?.();
 				ui.attach();
 				notify(ctx,
 					t(
