@@ -150,6 +150,103 @@ it("department manager delivery runs checks, verification cache, and delivery st
 	expect(bossMessages.some((m) => m.includes("[deliver v1"))).toBe(false);
 });
 
+it("department manager delivery resumes interrupted checks in the department worktree after pause/resume", async () => {
+	const dir = freshGitRepo("steward-dept-recovery");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-dept-recovery",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, rt.paths, [{ name: "m1", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(rt.team, rt.paths, { name: "dev", manager: "m1" });
+	hireMembers(rt.team, rt.paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev", manager: "m1" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<
+		string,
+		{ resolve: (value: { status: "done" | "failed"; text: string }) => void }
+	>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.runTask = async (name) => {
+		if (name === "w1" || name === "m1") {
+			let resolve!: (value: { status: "done" | "failed"; text: string }) => void;
+			const promise = new Promise<{ status: "done" | "failed"; text: string }>((r) => {
+				resolve = r;
+			});
+			gates.set(name, { resolve });
+			return await promise;
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const ensured = rt.ensureDepartmentWorktree("dev", { owner: "m1", assigner: "boss" });
+	expect(ensured.ok).toBe(true);
+	if (!ensured.ok) return;
+	const deptPath = ensured.record.path;
+	writeFileSync(join(deptPath, "dept-only.ts"), "export const deptOnly = true;\n", "utf8");
+
+	rt.start();
+	const busy = await rt.createTask("w1", "Long unrelated work");
+	await waitUntil(() => gates.has("w1"), 5_000, "w1 busy start");
+
+	const check1 = `node -e "require('fs').readFileSync('dept-only.ts'); console.log('Tests  1 passed (1)')"`;
+	const check2 = `node -e "const fs=require('node:fs'); if (!fs.existsSync('dept-only.ts')) { console.error('wrong cwd: '+process.cwd()); process.exit(1); } const done=()=>console.log('Tests  2 passed (2)'); const wait=()=>fs.existsSync('release.flag')?done():setTimeout(wait,25); fs.writeFileSync('check2.started','1'); wait();"`;
+	const task = await rt.createTask("m1", "Ship department change", "boss", undefined, {
+		title: "Ship department change",
+		acceptance: { checks: [check1, check2], review: "none" },
+	});
+	await waitUntil(() => gates.has("m1"), 5_000, "m1 start");
+
+	const fields = { summary: "Department change shipped on the department branch." };
+	const delivered = await rt.handleMemberRpc("m1", {
+		kind: "deliver",
+		requestId: "del-dept-recovery",
+		generation: 1,
+		taskId: task.taskId,
+		fields,
+		body: renderDeliverableBody(fields),
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+	gates.get("m1")!.resolve({ status: "done", text: "done" });
+
+	await waitUntil(() => existsSync(join(deptPath, "check2.started")), 8_000, "check2 started in department worktree");
+	const beforePause = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+	expect(beforePause?.stage).toBe("verifying");
+	expect(beforePause?.checks).toHaveLength(1);
+
+	const paused = await rt.pauseWork("interrupt department manager acceptance checks");
+	expect(paused.ok, paused.message).toBe(true);
+	writeFileSync(join(deptPath, "release.flag"), "go", "utf8");
+	const resumed = await rt.resumeWork();
+	expect(resumed.ok, resumed.message).toBe(true);
+
+	await waitUntil(
+		() => {
+			const stage = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.stage;
+			return stage === "ready" || stage === "blocked" || stage === "reviewing";
+		},
+		8_000,
+		"department manager recovery checks to finish",
+	);
+	const state = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
+	expect(state?.stage).toBe("ready");
+	expect(state?.checks.map((c) => c.ok)).toEqual([true, true]);
+	expect(existsSync(join(deptPath, "check2.started"))).toBe(true);
+	expect(existsSync(join(dir, "check2.started"))).toBe(false);
+
+	gates.get("w1")!.resolve({ status: "done", text: "done" });
+	await rt.finishTask("boss", busy.taskId, { outcome: "done" });
+}, 25_000);
+
 it("department manager verification recorded inside the department worktree binds to the department fingerprint", async () => {
 	const dir = freshGitRepo("steward-dept-observe");
 	const rt = new StewardRuntime({

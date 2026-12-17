@@ -1471,8 +1471,8 @@ export function recoverInterruptedAcceptanceForHost(host: RuntimeHost, hooks: Ac
 			});
 			continue;
 		}
-		const wt = host.worktreeOf(rec.taskId);
-		const checkCwd = wt && !isDepartmentWorktree(wt) && existsSync(wt.path) ? wt.path : targetDir;
+		const delivery = resolveTaskDeliveryWorktree(host, rec.taskId, rec.target);
+		const checkCwd = delivery.record?.path && existsSync(delivery.record.path) ? delivery.record.path : targetDir;
 		void runAcceptanceChecksAndAdvance(
 			host,
 			hooks,
