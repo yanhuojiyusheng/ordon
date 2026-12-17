@@ -58,6 +58,8 @@ export interface CloneSeedMeta {
 	cloneFocus?: string;
 	/** `"clone"` (default, new hire clone) or `"role_switch"` (in-service member switching role). */
 	mode?: "clone" | "role_switch";
+	/** Effective inline token ceiling used to render the seed; preserved so later compaction output shares the same budget. */
+	inlineTokenLimit?: number;
 }
 
 export interface CloneReadRecord {
@@ -86,6 +88,8 @@ export interface ExtractedCloneKnowledge {
 	compactionInputText?: string;
 	/** Earlier consulted paths that exceeded `CLONE_SUMMARY_INPUT_TOKEN_CAP` and were not fed to compaction. */
 	compactionOverflowPaths: string[];
+	/** Effective inline token ceiling used for this extraction, carried into the pending-compaction marker. */
+	inlineTokenLimit?: number;
 }
 
 export interface PendingCloneCompaction {
@@ -445,6 +449,44 @@ function buildSeedHeader(meta: CloneSeedMeta, compacted: boolean): string {
 	return lines.join("\n");
 }
 
+/** Room reserved inside a snapshot budget for the folded-paths notice whenever at least one read is folded. */
+const OVERFLOW_NOTICE_RESERVE_CHARS = 200;
+/** Longest single path label rendered inside a folded-paths list. */
+const MAX_OVERFLOW_PATH_LABEL_CHARS = 180;
+
+/**
+ * Render the folded-paths section within a hard `maxChars` ceiling. Lists as many one-line labels as fit, clips
+ * oversized labels, and keeps the total count plus an omission line so the reader still knows what was folded.
+ */
+function renderFoldedPathsSection(overflowLabels: readonly string[], maxChars: number, reason: string): string | undefined {
+	const total = overflowLabels.length;
+	if (total === 0 || maxChars <= 0) return undefined;
+	const heading = `## Earlier paths consulted (${total} ${reason}; read on demand)`;
+	const clipped = overflowLabels.map((label) =>
+		clipText(String(label).replace(/\s+/g, " ").trim(), MAX_OVERFLOW_PATH_LABEL_CHARS, "…"),
+	);
+	const full = `${heading}\n${clipped.map((label) => `- ${label}`).join("\n")}`;
+	if (full.length <= maxChars) return full;
+
+	const omission = (count: number): string => `- … and ${count} more paths not listed; read on demand`;
+	const minimal = `${heading}\n${omission(total)}`;
+	if (minimal.length > maxChars) return clipText(minimal, maxChars, "…");
+
+	const lines: string[] = [];
+	let used = heading.length;
+	for (let i = 0; i < clipped.length; i += 1) {
+		const omittedAfter = total - (i + 1);
+		const tail = omittedAfter > 0 ? `\n${omission(omittedAfter)}` : "";
+		const line = `- ${clipped[i]!}`;
+		if (used + 1 + line.length + tail.length > maxChars) break;
+		lines.push(line);
+		used += 1 + line.length;
+	}
+	const omitted = total - lines.length;
+	if (omitted > 0) lines.push(omission(omitted));
+	return [heading, ...lines].join("\n");
+}
+
 function renderBoundedSnapshot(
 	meta: CloneSeedMeta,
 	parts: {
@@ -482,22 +524,29 @@ function renderBoundedSnapshot(
 	}
 
 	// Pick reads that fit the budget newest-first (back to front), so the most recent research keeps its full body.
-	const keptReads: CloneReadRecord[] = [];
-	const overflowLabels: string[] = [];
-	let usedChars = prefixText.length + 128;
-
-	for (let i = parts.reads.length - 1; i >= 0; i -= 1) {
-		const item = parts.reads[i]!;
-		const block = `### ${item.label}\n${item.content}`;
-		if (usedChars + block.length + 2 <= maxChars) {
-			keptReads.push(item);
-			usedChars += block.length + 2;
-		} else {
-			overflowLabels.push(item.label);
+	const selectReads = (readBudget: number): { kept: CloneReadRecord[]; overflow: string[] } => {
+		const kept: CloneReadRecord[] = [];
+		const overflow: string[] = [];
+		let usedChars = prefixText.length + 128;
+		for (let i = parts.reads.length - 1; i >= 0; i -= 1) {
+			const item = parts.reads[i]!;
+			const block = `### ${item.label}\n${item.content}`;
+			if (usedChars + block.length + 2 <= readBudget) {
+				kept.push(item);
+				usedChars += block.length + 2;
+			} else {
+				overflow.push(item.label);
+			}
 		}
+		kept.reverse();
+		overflow.reverse();
+		return { kept, overflow };
+	};
+	let { kept: keptReads, overflow: overflowLabels } = selectReads(maxChars);
+	if (overflowLabels.length > 0) {
+		// Leave room inside the same ceiling for the folded-paths notice (count + as many labels as fit).
+		({ kept: keptReads, overflow: overflowLabels } = selectReads(Math.max(1, maxChars - OVERFLOW_NOTICE_RESERVE_CHARS)));
 	}
-	keptReads.reverse();
-	overflowLabels.reverse();
 
 	const finalSections: string[] = [prefixText];
 	if (keptReads.length > 0) {
@@ -505,12 +554,12 @@ function renderBoundedSnapshot(
 			`## Code and search results already read (deduplicated, newest first)\n\n${keptReads.map((item) => `### ${item.label}\n${item.content}`).join("\n\n")}`,
 		);
 	}
+	let text = finalSections.join("\n\n");
 	if (overflowLabels.length > 0) {
-		finalSections.push(
-			`## Earlier paths consulted (folded for budget; read on demand)\n${overflowLabels.map((label) => `- ${label}`).join("\n")}`,
-		);
+		const folded = renderFoldedPathsSection(overflowLabels, maxChars - text.length - 2, "folded for budget");
+		if (folded) text = `${text}\n\n${folded}`;
 	}
-	return { text: finalSections.join("\n\n"), overflowPaths: overflowLabels };
+	return { text, overflowPaths: overflowLabels };
 }
 
 /**
@@ -694,6 +743,7 @@ export function extractCloneKnowledge(
 			overflowPaths: [],
 			seedText: "",
 			compactionOverflowPaths: [],
+			inlineTokenLimit: inlineLimit,
 		};
 	}
 
@@ -713,6 +763,7 @@ export function extractCloneKnowledge(
 			overflowPaths: [],
 			seedText: full.text,
 			compactionOverflowPaths: [],
+			inlineTokenLimit: inlineLimit,
 		};
 	}
 
@@ -730,6 +781,7 @@ export function extractCloneKnowledge(
 		seedText: fallback.text,
 		compactionInputText: compactionInput.text,
 		compactionOverflowPaths: compactionInput.overflowPaths,
+		inlineTokenLimit: inlineLimit,
 	};
 }
 
@@ -738,18 +790,18 @@ export function buildCompactedCloneSeed(
 	summary: string,
 	meta: CloneSeedMeta,
 	overflowPaths: readonly string[] = [],
+	options?: { inlineTokenLimit?: number },
 ): string {
 	const cleaned = scrubInjectedText(summary);
-	const sections = [
+	const baseText = [
 		buildSeedHeader(meta, true),
 		`## Inherited memory (Pi-compacted)\n${cleaned}`,
-	];
-	if (overflowPaths.length > 0) {
-		sections.push(
-			`## Earlier paths consulted (not fed to compaction; read on demand)\n${overflowPaths.map((label) => `- ${label}`).join("\n")}`,
-		);
-	}
-	return sections.join("\n\n");
+	].join("\n\n");
+	if (overflowPaths.length === 0) return baseText;
+	const tokenLimit = Math.max(1_000, options?.inlineTokenLimit ?? meta.inlineTokenLimit ?? CLONE_INLINE_TOKEN_LIMIT);
+	const maxChars = Math.max(4_000, tokenLimit * 4);
+	const folded = renderFoldedPathsSection(overflowPaths, maxChars - baseText.length - 2, "not fed to compaction");
+	return folded ? `${baseText}\n\n${folded}` : baseText;
 }
 
 function atomicWriteLines(filePath: string, lines: readonly string[]): void {
@@ -805,7 +857,7 @@ export function writeCloneSeedSessionFile(
 			timestamp: now,
 			customType: CLONE_PENDING_COMPACT_TYPE,
 			data: {
-				meta,
+				meta: knowledge.inlineTokenLimit !== undefined ? { ...meta, inlineTokenLimit: knowledge.inlineTokenLimit } : meta,
 				...(parentSession ? { parentSession } : {}),
 				estimatedTokens: knowledge.estimatedTokens,
 				compactionInputText: knowledge.compactionInputText,
@@ -885,7 +937,7 @@ export function distillRoleSwitchSessionFile(
 				timestamp: now,
 				customType: CLONE_PENDING_COMPACT_TYPE,
 				data: {
-					meta: roleMeta,
+					meta: knowledge.inlineTokenLimit !== undefined ? { ...roleMeta, inlineTokenLimit: knowledge.inlineTokenLimit } : roleMeta,
 					estimatedTokens: knowledge.estimatedTokens,
 					compactionInputText: knowledge.compactionInputText,
 					overflowPaths: knowledge.compactionOverflowPaths,
@@ -1006,7 +1058,7 @@ export function distillSessionFileForContextMode(
 				timestamp: now,
 				customType: CLONE_PENDING_COMPACT_TYPE,
 				data: {
-					meta: distillMeta,
+					meta: knowledge.inlineTokenLimit !== undefined ? { ...distillMeta, inlineTokenLimit: knowledge.inlineTokenLimit } : distillMeta,
 					estimatedTokens: knowledge.estimatedTokens,
 					compactionInputText: knowledge.compactionInputText,
 					overflowPaths: knowledge.compactionOverflowPaths,
@@ -1050,6 +1102,9 @@ export function readPendingCloneCompaction(sessionFile: string | undefined): Pen
 				targetRole: String(meta.targetRole ?? ""),
 				...(typeof meta.cloneFocus === "string" && meta.cloneFocus ? { cloneFocus: meta.cloneFocus } : {}),
 				...(meta.mode === "role_switch" ? { mode: "role_switch" } : {}),
+				...(typeof meta.inlineTokenLimit === "number" && Number.isFinite(meta.inlineTokenLimit)
+					? { inlineTokenLimit: meta.inlineTokenLimit }
+					: {}),
 			},
 			...(typeof data?.parentSession === "string" && data.parentSession ? { parentSession: data.parentSession } : {}),
 			estimatedTokens: typeof data?.estimatedTokens === "number" ? data.estimatedTokens : estimateTextTokens(compactionInputText),
