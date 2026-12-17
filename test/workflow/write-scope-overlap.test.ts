@@ -19,7 +19,7 @@ const CANDIDATE_CHARS = [
 	"ω",
 	"Α",
 	"Ω",
-	"中",
+	"é",
 ];
 
 function hasWitnessPath(a: string, b: string): boolean {

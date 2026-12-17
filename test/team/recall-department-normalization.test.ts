@@ -42,39 +42,39 @@ const recalled = (name: string, role: "manager" | "worker" | "explorer", departm
 
 it("restoreMember keeps a legacy manager's canonical department instead of detaching and downgrading", () => {
 	const team = legacyTeam({
-		departments: [{ name: "  研发部  " }],
+		departments: [{ name: "  Research  " }],
 		members: {},
-		recalls: [recalled("lead", "manager", " 研发部 ")],
+		recalls: [recalled("lead", "manager", " Research ")],
 	});
 	const restored = restoreMember(team, team.recalls![0]!);
 
-	expect(team.departments.map((dept) => dept.name)).toEqual(["研发部"]);
-	expect(restored.department).toBe("研发部");
-	expect(departmentOf(restored)).toBe("研发部");
+	expect(team.departments.map((dept) => dept.name)).toEqual(["Research"]);
+	expect(restored.department).toBe("Research");
+	expect(departmentOf(restored)).toBe("Research");
 	expect(restored.role).toBe("manager");
-	expect(departmentBy(team, "研发部")?.manager).toBe("lead");
-	expect(departmentBy(team, "研发部")?.members).toContain("lead");
-	expect(membersOf(team, "研发部").map((member) => member.name)).toEqual(["lead"]);
+	expect(departmentBy(team, "Research")?.manager).toBe("lead");
+	expect(departmentBy(team, "Research")?.members).toContain("lead");
+	expect(membersOf(team, "Research").map((member) => member.name)).toEqual(["lead"]);
 });
 
 it("restoreMember keeps a legacy worker's department with leading/trailing spaces on the canonical department", () => {
 	const team = legacyTeam({
-		departments: [{ name: "研发部" }],
+		departments: [{ name: "Research" }],
 		members: {},
-		recalls: [recalled("w1", "worker", " 研发部 ")],
+		recalls: [recalled("w1", "worker", " Research ")],
 	});
 	const restored = restoreMember(team, team.recalls![0]!);
 
-	expect(restored.department).toBe("研发部");
+	expect(restored.department).toBe("Research");
 	expect(restored.role).toBe("worker");
-	expect(membersOf(team, "研发部").map((member) => member.name)).toEqual(["w1"]);
+	expect(membersOf(team, "Research").map((member) => member.name)).toEqual(["w1"]);
 });
 
 it("restoreMember still detaches a manager whose department no longer exists and downgrades to worker", () => {
 	const team = legacyTeam({
-		departments: [{ name: "研发部" }],
+		departments: [{ name: "Research" }],
 		members: {},
-		recalls: [recalled("lead", "manager", " 已解散 ")],
+		recalls: [recalled("lead", "manager", " Retired ")],
 	});
 	const restored = restoreMember(team, team.recalls![0]!);
 
@@ -85,28 +85,28 @@ it("restoreMember still detaches a manager whose department no longer exists and
 
 it("restoreMember keeps the sitting manager when a legacy padded department manager is recalled", () => {
 	const team = legacyTeam({
-		departments: [{ name: "研发部", manager: "m2" }],
+		departments: [{ name: "Research", manager: "m2" }],
 		members: {
-			m2: { name: "m2", codename: "Em", role: "manager", department: "研发部", generation: 1 },
+			m2: { name: "m2", codename: "Em", role: "manager", department: "Research", generation: 1 },
 		},
-		recalls: [recalled("lead", "manager", " 研发部 ")],
+		recalls: [recalled("lead", "manager", " Research ")],
 	});
 	const restored = restoreMember(team, team.recalls![0]!);
 
-	expect(restored.department).toBe("研发部");
+	expect(restored.department).toBe("Research");
 	expect(restored.role).toBe("worker");
-	expect(departmentBy(team, "研发部")?.manager).toBe("m2");
-	expect(membersOf(team, "研发部").map((member) => member.name).sort()).toEqual(["lead", "m2"]);
+	expect(departmentBy(team, "Research")?.manager).toBe("m2");
+	expect(membersOf(team, "Research").map((member) => member.name).sort()).toEqual(["lead", "m2"]);
 });
 
 it("restoreMember checks explorer uniqueness against the canonical department for legacy padded names", () => {
 	const team = legacyTeam({
-		departments: [{ name: "研发部" }],
+		departments: [{ name: "Research" }],
 		members: {
-			ex2: { name: "ex2", codename: "Ex", role: "explorer", department: "研发部", generation: 1 },
+			ex2: { name: "ex2", codename: "Ex", role: "explorer", department: "Research", generation: 1 },
 		},
-		recalls: [recalled("ex3", "explorer", " 研发部 ")],
+		recalls: [recalled("ex3", "explorer", " Research ")],
 	});
-	expect(() => restoreMember(team, team.recalls![0]!)).toThrow(/department "研发部" already has explorer "ex2"/);
+	expect(() => restoreMember(team, team.recalls![0]!)).toThrow(/department "Research" already has explorer "ex2"/);
 	expect(team.members.ex3).toBeUndefined();
 });
