@@ -21,6 +21,7 @@ import {
 	captureWorktreeFingerprint,
 	computeIntegrationDrift,
 	computeWorktreeContentFingerprint,
+	isPathWithinRoot,
 	runIntegrationCandidateChecks,
 } from "./acceptance-runner.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
@@ -284,7 +285,7 @@ export function observeMemberVerificationForHost(
 	const baseRoot = resolveTaskDeliveryWorktree(host, targetTaskId, targetRec?.target ?? active.name).root;
 	const canonicalBase = resolve(baseRoot);
 	const canonicalCwd = resolve(event.cwd || baseRoot);
-	if (canonicalCwd !== canonicalBase && !canonicalCwd.startsWith(`${canonicalBase}/`)) {
+	if (!isPathWithinRoot(canonicalBase, canonicalCwd)) {
 		// Command ran outside the target worktree (e.g. another directory); never bind its result to this worktree.
 		return;
 	}

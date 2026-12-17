@@ -19,7 +19,7 @@ import {
 	symlinkSync,
 	writeSync,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import type { AcceptanceCheckResult, IntegrationDriftReport, TaskAcceptanceState } from "./acceptance.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
@@ -62,6 +62,22 @@ const STATE_PATHSPECS = [
 ];
 
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
+const WIN32_PATH_RE = /^(?:[A-Za-z]:|\\)/;
+
+/**
+ * Whether `candidate` is `root` itself or lies inside `root` (lexical containment check).
+ *
+ * Uses normalized `path.relative()` semantics instead of `${root}/` string prefix checks, which fail on
+ * win32 where `resolve()` emits backslash-separated paths. Win32-shaped paths are detected explicitly so
+ * the same helper can be exercised with win32 paths from POSIX test hosts.
+ */
+export function isPathWithinRoot(root: string, candidate: string): boolean {
+	const useWin32 = WIN32_PATH_RE.test(root) || WIN32_PATH_RE.test(candidate) || root.includes("\\") || candidate.includes("\\");
+	const rel = useWin32 ? win32.relative(root, candidate) : relative(root, candidate);
+	if (rel === "") return true;
+	if (useWin32 ? win32.isAbsolute(rel) : isAbsolute(rel)) return false;
+	return rel !== ".." && !rel.startsWith(`..${useWin32 ? win32.sep : sep}`);
+}
 
 function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): string | undefined {
 	try {
@@ -104,7 +120,7 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 	const canonicalRoot = resolve(worktreePath);
 	for (const lockName of LOCKFILE_CANDIDATES) {
 		const abs = resolve(canonicalRoot, lockName);
-		if (!abs.startsWith(`${canonicalRoot}/`)) continue;
+		if (!isPathWithinRoot(canonicalRoot, abs)) continue;
 		try {
 			const st = lstatSync(abs);
 			if (st.isSymbolicLink() || !st.isFile()) continue;
@@ -129,7 +145,7 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 		for (const rel of untrackedFiles) {
 			hash.update(`UNTRACKED:${rel}\n`);
 			const abs = resolve(canonicalRoot, rel);
-			if (!abs.startsWith(`${canonicalRoot}/`)) continue;
+			if (!isPathWithinRoot(canonicalRoot, abs)) continue;
 			try {
 				const st = lstatSync(abs);
 				if (st.isSymbolicLink()) {
@@ -403,7 +419,7 @@ function readTaskReferenceCorpus(worktreePath: string, baseSha: string): string 
 		for (const rel of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
 			if (budget <= 0) break;
 			const abs = resolve(canonicalRoot, rel);
-			if (!abs.startsWith(`${canonicalRoot}/`)) continue;
+			if (!isPathWithinRoot(canonicalRoot, abs)) continue;
 			try {
 				const st = lstatSync(abs);
 				if (st.isSymbolicLink() || !st.isFile() || st.size === 0) continue;
@@ -1242,7 +1258,7 @@ export async function runIntegrationCandidateChecks(
 				if (!rel) continue;
 				const src = resolve(srcRoot, rel);
 				const dst = resolve(dstRoot, rel);
-				if (!src.startsWith(`${srcRoot}/`) || !dst.startsWith(`${dstRoot}/`)) continue;
+				if (!isPathWithinRoot(srcRoot, src) || !isPathWithinRoot(dstRoot, dst)) continue;
 				try {
 					const st = lstatSync(src);
 					if (st.isSymbolicLink()) {
