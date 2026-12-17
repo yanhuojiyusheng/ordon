@@ -33,7 +33,7 @@ import { projectWorktreeNodeModules } from "./worktree.js";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60_000;
 const GIT_EXEC_TIMEOUT_MS = 10_000;
-const MAX_FINGERPRINT_UNTRACKED_BYTES = 1024 * 1024;
+const FINGERPRINT_HASH_CHUNK_BYTES = 64 * 1024;
 const MAX_LOCKFILE_HASH_BYTES = 2 * 1024 * 1024;
 const MAX_CHECK_LOG_BYTES = 1024 * 1024;
 const MAX_SUMMARY_BUFFER_CHARS = 64 * 1024;
@@ -93,6 +93,26 @@ function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): s
 	}
 }
 
+/** Split `git ... -z` output into raw paths, preserving trailing spaces and special characters. */
+function splitGitNulPaths(raw: string | undefined): string[] {
+	if (!raw) return [];
+	return raw.split("\0").filter((entry) => entry.length > 0);
+}
+
+function hashFileContentInto(hash: ReturnType<typeof createHash>, absPath: string): void {
+	const fd = openSync(absPath, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(FINGERPRINT_HASH_CHUNK_BYTES);
+		while (true) {
+			const read = readSync(fd, buffer, 0, buffer.length, null);
+			if (read <= 0) break;
+			hash.update(read === buffer.length ? buffer : buffer.subarray(0, read));
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * Compute a deterministic SHA-256 fingerprint for a worktree binding:
  * 1) HEAD SHA
@@ -108,7 +128,7 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 	const status = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
 	const stagedDiff = runGitText(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS]);
 	const unstagedDiff = runGitText(worktreePath, ["diff", "--", ...STATE_PATHSPECS]);
-	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
+	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
 
 	const hash = createHash("sha256");
 	hash.update(`ENV:${process.version}:${process.platform}:${process.arch}\n`);
@@ -135,46 +155,21 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 		}
 	}
 
-	if (untrackedRaw) {
-		const untrackedFiles = untrackedRaw
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.sort();
-		let remaining = MAX_FINGERPRINT_UNTRACKED_BYTES;
-		for (const rel of untrackedFiles) {
-			hash.update(`UNTRACKED:${rel}\n`);
-			const abs = resolve(canonicalRoot, rel);
-			if (!isPathWithinRoot(canonicalRoot, abs)) continue;
-			try {
-				const st = lstatSync(abs);
-				if (st.isSymbolicLink()) {
-					hash.update("SYMLINK\n");
-					continue;
-				}
-				if (!st.isFile()) continue;
-				hash.update(`SIZE:${st.size}\n`);
-				if (remaining > 0 && st.size > 0) {
-					const length = Math.min(st.size, remaining);
-					const buffer = Buffer.allocUnsafe(length);
-					let offset = 0;
-					const fd = openSync(abs, "r");
-					try {
-						while (offset < length) {
-							const read = readSync(fd, buffer, offset, length - offset, offset);
-							if (read <= 0) break;
-							offset += read;
-						}
-					} finally {
-						closeSync(fd);
-					}
-					const slice = offset === length ? buffer : buffer.subarray(0, offset);
-					hash.update(slice);
-					remaining -= slice.length;
-				}
-			} catch {
-				// Best effort: skip unreadable ephemeral file.
+	for (const rel of splitGitNulPaths(untrackedRaw).sort()) {
+		hash.update(`UNTRACKED:${rel}\n`);
+		const abs = resolve(canonicalRoot, rel);
+		if (!isPathWithinRoot(canonicalRoot, abs)) continue;
+		try {
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink()) {
+				hash.update("SYMLINK\n");
+				continue;
 			}
+			if (!st.isFile()) continue;
+			hash.update(`SIZE:${st.size}\n`);
+			if (st.size > 0) hashFileContentInto(hash, abs);
+		} catch {
+			// Best effort: skip unreadable ephemeral file.
 		}
 	}
 
@@ -412,11 +407,11 @@ function readTaskReferenceCorpus(worktreePath: string, baseSha: string): string 
 	const chunks: string[] = [];
 	const diff = runGitText(worktreePath, ["diff", "-U0", "--no-renames", baseSha, "--", ...STATE_PATHSPECS], 2 * 1024 * 1024);
 	if (diff) chunks.push(diff);
-	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
+	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
 	if (untrackedRaw) {
 		const canonicalRoot = resolve(worktreePath);
 		let budget = 128 * 1024;
-		for (const rel of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+		for (const rel of splitGitNulPaths(untrackedRaw)) {
 			if (budget <= 0) break;
 			const abs = resolve(canonicalRoot, rel);
 			if (!isPathWithinRoot(canonicalRoot, abs)) continue;
@@ -615,13 +610,11 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 					"ls-files",
 					"--others",
 					"--exclude-standard",
+					"-z",
 					"--",
 					...STATE_PATHSPECS,
 				]);
-				for (const line of (wtUntrackedRaw ?? "").split(/\r?\n/)) {
-					const norm = normalizeScopePath(line);
-					if (norm) taskTouched.add(norm);
-				}
+				for (const rel of splitGitNulPaths(wtUntrackedRaw)) taskTouched.add(rel);
 			}
 
 			const taskDirs = new Set<string>();
@@ -1246,6 +1239,7 @@ export async function runIntegrationCandidateChecks(
 			"ls-files",
 			"--others",
 			"--exclude-standard",
+			"-z",
 			"--",
 			...STATE_PATHSPECS,
 		]);
@@ -1253,9 +1247,7 @@ export async function runIntegrationCandidateChecks(
 			const srcRoot = resolve(options.worktreePath);
 			const dstRoot = resolve(tmpDir);
 			const conflicts: string[] = [];
-			for (const relRaw of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
-				const rel = normalizeScopePath(relRaw);
-				if (!rel) continue;
+			for (const rel of splitGitNulPaths(untrackedRaw)) {
 				const src = resolve(srcRoot, rel);
 				const dst = resolve(dstRoot, rel);
 				if (!isPathWithinRoot(srcRoot, src) || !isPathWithinRoot(dstRoot, dst)) continue;
