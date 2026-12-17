@@ -339,6 +339,13 @@ export function extractBgCheckSummary(rawOutput: string, exitCode: number | null
 		entries.push({ name: "Strip types", status: stripFailed ? "FAIL" : "PASS" });
 	}
 
+	// A non-zero/cancelled exit with no parsed failure marker means the output is not proof of success
+	// (e.g. wrapper crash, OOM-killed tsc, spawn failure): never surface PASS-like rows for it.
+	if (!succeeded && !entries.some((e) => e.status.startsWith("FAIL"))) {
+		const exitTag = exitCode === null || exitCode === undefined ? "unknown" : String(exitCode);
+		return entries.map((e) => ({ name: e.name, status: `UNVERIFIED (exit ${exitTag})` }));
+	}
+
 	return entries;
 }
 

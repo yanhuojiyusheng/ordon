@@ -78,6 +78,28 @@ it("bg_task helpers: validates guardrails and extracts generic multi-runner chec
 	expect(failedSummary).toContainEqual({ name: "Cargo", status: "FAIL (2 failed, 12 passed)" });
 });
 
+it("bg_task helpers: non-zero exit without parsed failure markers never reports PASS", () => {
+	const passLookingLog = [
+		"$ tsc --noEmit",
+		"Checked 463 files in 86ms. No fixes applied.",
+		"Tests  1937 passed | 4 skipped (1941)",
+		"check:docs: 44 of 44 checks passed",
+		"$ node --experimental-strip-types -e \"import('./src/rack/rack.ts')\"",
+	].join("\n");
+	const nonZero = extractBgCheckSummary(passLookingLog, 1);
+	expect(nonZero).toEqual([
+		{ name: "TypeScript", status: "UNVERIFIED (exit 1)" },
+		{ name: "Biome", status: "UNVERIFIED (exit 1)" },
+		{ name: "Vitest", status: "UNVERIFIED (exit 1)" },
+		{ name: "Docs", status: "UNVERIFIED (exit 1)" },
+		{ name: "Strip types", status: "UNVERIFIED (exit 1)" },
+	]);
+	const aborted = extractBgCheckSummary(passLookingLog, null);
+	expect(aborted.every((e) => e.status === "UNVERIFIED (exit unknown)")).toBe(true);
+	// Exit 0 keeps the existing passing-output formats.
+	expect(extractBgCheckSummary(passLookingLog, 0)[0]).toEqual({ name: "TypeScript", status: "PASS" });
+});
+
 it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift after new commits, enforces concurrency cap, and supports cancel", async () => {
 	const dir = freshGitRepo("bg-boss-e2e");
 	const bossPayloads: string[] = [];
@@ -162,14 +184,21 @@ it("Boss bg_task E2E: async run wakes wait, redacts logs, reports commit drift a
 	expect(statusText).toContain(`Current commit: ${newSha}`);
 	expect(statusText).toContain("Validation ran on an earlier commit. Current HEAD contains 2 additional commits.");
 
-	// 5) Failure routes `[BG TASK FAILED]` with tail output
+	// 5) Failure routes `[BG TASK FAILED]` with tail output and no misleading PASS summary rows
 	bossPayloads.length = 0;
-	const failStart = rt.runBgTask("boss", { command: 'echo "boom failure line" >&2; exit 2', label: "fail probe" });
+	const failStart = rt.runBgTask("boss", {
+		command:
+			'printf "$ tsc --noEmit\\nChecked 12 files in 5ms. No fixes applied.\\nTests  10 passed (10)\\n"; echo "boom failure line" >&2; exit 2',
+		label: "fail probe",
+	});
 	expect(failStart.ok).toBe(true);
 	await waitFor(() => bossPayloads.some((p) => p.includes("[BG TASK FAILED]")));
 	const failReceipt = bossPayloads.find((p) => p.includes("[BG TASK FAILED]"))!;
 	expect(failReceipt).toContain("exit 2");
 	expect(failReceipt).toContain("boom failure line");
+	expect(failReceipt).toContain("UNVERIFIED (exit 2)");
+	expect(failReceipt).not.toContain("PASS");
+	expect(failReceipt).not.toContain("10/10");
 
 	// 6) Concurrency cap (max 2) + cancel suppresses unsolicited completion wake
 	bossPayloads.length = 0;
