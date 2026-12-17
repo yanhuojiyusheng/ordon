@@ -1563,7 +1563,8 @@ export default function (pi: ExtensionAPI) {
 	const restoreSessionPlan = (ctx: ExtensionContext): void => {
 		const teamName = resolveSessionTeam(ctx.cwd);
 		const restored = readPlanEntry(ctx, teamName);
-		if (restored) {
+		// A branch with no matching snapshot must reset an existing runtime too; only skip creating a fresh runtime when there is nothing to restore.
+		if (restored || runtime) {
 			ensureRuntime(ctx).restoreBossBranchPlan(restored);
 		}
 	};
