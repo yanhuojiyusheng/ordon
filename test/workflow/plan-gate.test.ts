@@ -1392,3 +1392,35 @@ it("gate: git's exec switches and file's --compile are refused in every getopt p
 		expect(isReadOnlyCommand(`file -m ${magic} subject.txt`), "a plain magic-file read must still pass").toBeTruthy();
 	}
 });
+
+it("gate: date refuses clock-setting -s/--set forms while read-only date formats stay allowed", () => {
+	const { isReadOnlyCommand } = __load0;
+	const allowed = [
+		"date",
+		"date -u",
+		"date +%s",
+		"date -u +%Y-%m-%dT%H:%M:%SZ",
+		"date -d 2020-01-01 +%s",
+		"date -d 'next monday' +%F",
+		"date --date=2020-01-01 +%s",
+		"date -Iseconds",
+		"date -I",
+		"date --iso-8601",
+		"date --iso-8601=seconds",
+		"date -r README.md",
+	];
+	for (const command of allowed) expect(isReadOnlyCommand(command), `must pass: ${command}`).toBeTruthy();
+	const blocked = [
+		"date -s 2020-01-01",
+		"date -s2020-01-01",
+		"date --set 2020-01-01",
+		"date --set=2020-01-01",
+		"date --se=2020-01-01",
+		"date -us 2020-01-01",
+		"date -su 2020-01-01",
+		"date -us2020-01-01",
+		"date -u -s 2020-01-01",
+		"date -u --set 2020-01-01",
+	];
+	for (const command of blocked) expect(!isReadOnlyCommand(command), `must be blocked: ${command}`).toBeTruthy();
+});

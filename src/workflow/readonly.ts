@@ -310,6 +310,22 @@ const SORT_WRITE_OPTIONS = ["--output", "--compress-program", "--temporary-direc
 const GIT_EXEC_LONG_OPTIONS = ["--open-files-in-pager", "--ext-diff", "--textconv", "--output"];
 const FILE_COMPILE_OPTIONS = ["--compile"];
 
+/* `date` long/short options that set the system clock (`-s`, `--set`). */
+const DATE_SET_LONG_OPTIONS = ["--set"];
+/* Short `date` options that consume the rest of the token as an argument (`-d`, `-f`, `-r`, and the optional `-Iseconds` form), ending a short-cluster scan. */
+const DATE_ARG_SHORT_FLAGS = new Set(["d", "f", "r", "I"]);
+
+/* Whether a `date` argument sets the clock: `--set` (any unique prefix) or a short option cluster containing `s` before an argument-taking flag. */
+function isDateSetArgument(token: string): boolean {
+	if (isLongOptionSpelling(token, DATE_SET_LONG_OPTIONS)) return true;
+	if (!token.startsWith("-") || token.startsWith("--") || token.length < 2) return false;
+	for (const ch of token.slice(1)) {
+		if (ch === "s") return true;
+		if (DATE_ARG_SHORT_FLAGS.has(ch)) return false;
+	}
+	return false;
+}
+
 /* getopt_long accepts any unique prefix of a long option (`--o` for `--output`, `--com` for `--compress-program` …), with or without an `=value`,
  * so a spelling test must go through a prefix set instead of comparing the full name. `--` alone or a token shorter than `--x` is not a long option. */
 function isLongOptionSpelling(token: string, names: readonly string[]): boolean {
@@ -376,6 +392,8 @@ function isReadOnlySegment(segment: string): boolean {
  // Generic "write output to a file" switches: `--output`, `--out` and the like are dangerous across tools.
 	if (args.some((w) => /^--(?:output|out)(?:=|$)/.test(w))) return false;
 	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || w === "--inplace" || w === "--in-place")) return false;
+ // `date -s` / `--set` changes the host clock; `date -Iseconds` and other read-only forms stay allowed.
+	if (cmd === "date" && args.some(isDateSetArgument)) return false;
  // `--in-place` / `--inplace` write files in place across tools and stay globally blocked;
  // the short flag `-i` is blocked only for in-place rewrite tools (`yq`; `sed`/`perl`/`python` are already blocked outright), which keeps `grep -i` / `rg -i` / `git grep -i` working.
 	if (args.some((w) => w === "--in-place" || w === "--inplace" || w.startsWith("--in-place=") || w.startsWith("--inplace="))) return false;
