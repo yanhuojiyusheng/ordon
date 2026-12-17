@@ -278,6 +278,19 @@ it("verification block: declared checks match ledger runs by normalized command 
 	});
 	expect(storeBlock).toContain("PASS");
 	expect(storeBlock).not.toContain("NOT RUN");
+
+	// 10) Quoted shell operators inside a declared compound check (e.g. `vitest run -t "foo|bar" && pnpm typecheck`)
+	// are not shredded into broken step fragments while the unquoted `&&` still splits the steps cleanly.
+	const quotedStep = 'pnpm vitest run -t "foo|bar"';
+	const quotedCompoundBlock = formatVerificationBlock({
+		entries: [mkEntry(tscCmd)],
+		liveFingerprint: fp,
+		requiredChecks: [`${quotedStep} && ${tscCmd}`],
+		now,
+	});
+	expect(quotedCompoundBlock).toContain(quotedStep);
+	expect(quotedCompoundBlock).toContain("PASS");
+	expect(quotedCompoundBlock.match(/NOT RUN/g)).toHaveLength(1);
 });
 
 it("verification cache: drops legacy pipe/background entries and refuses to record untrusted commands", () => {

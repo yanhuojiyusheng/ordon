@@ -205,14 +205,65 @@ function shortCommandLabel(command: string): string {
 }
 
 /**
- * Split a declared check on shell step operators (`;`, `&&`, `||`, `|`, newline) into its individual
- * commands so compound declared checks can be matched against individually recorded trusted runs.
+ * Split a declared check on unquoted shell step operators (`;`, `&&`, `||`, `|`, newline) into its
+ * individual commands so compound declared checks can be matched against individually recorded trusted
+ * runs without breaking quoted patterns such as `vitest run -t "foo|bar"`.
  */
 function splitDeclaredCheckSteps(check: string): string[] {
-	return check
-		.split(/\n|\|\||&&|;|\|/)
-		.map((step) => normalizeVerificationCommand(step))
-		.filter(Boolean);
+	const steps: string[] = [];
+	let current = "";
+	// 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+	let quote = 0;
+	const flush = (): void => {
+		const norm = normalizeVerificationCommand(current);
+		if (norm) steps.push(norm);
+		current = "";
+	};
+	for (let i = 0; i < check.length; i++) {
+		const ch = check[i]!;
+		const next = check[i + 1];
+		if (quote === 1) {
+			current += ch;
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			current += ch + next;
+			i += 1;
+			continue;
+		}
+		if (quote === 2) {
+			current += ch;
+			if (ch === '"') quote = 0;
+			continue;
+		}
+		if (ch === "'") {
+			quote = 1;
+			current += ch;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			current += ch;
+			continue;
+		}
+		if (ch === "\n" || ch === ";") {
+			flush();
+			continue;
+		}
+		if ((ch === "|" && next === "|") || (ch === "&" && next === "&")) {
+			flush();
+			i += 1;
+			continue;
+		}
+		if (ch === "|") {
+			flush();
+			continue;
+		}
+		current += ch;
+	}
+	flush();
+	return steps;
 }
 
 export interface FormatVerificationBlockOptions {
