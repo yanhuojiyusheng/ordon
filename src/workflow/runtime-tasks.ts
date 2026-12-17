@@ -437,10 +437,13 @@ export class TaskController {
 	 *   then `queueTask` is really called with a **new task identity** (new object + new `AbortController` + `resuming: true`),
 	 *   which re-`set`s `pending` and really runs it once more behind the member's existing queue tail.
 	 *   `resuming: true` makes `prepareTaskWorkspace` take the "restore an existing worktree" path, the same shape as `resumeTasks`.
+	 *
+	 * Returns the number of attempts **accepted by the queue**: a synchronous `queueTask` throw (e.g. `RowVanished`) is the only failure observable
+	 * before returning and is not counted (it only warns), while the queue promise settles when the resumed run finishes — potentially long after
+	 * this count is already in the caller's hands — so a later rejection never mutates the count and is reported through `onWarning` instead.
 	 */
 	async recoverQuiesced(quiesced: ReadonlyMap<string, QueuedTask>, generations: ReadonlyMap<string, number>): Promise<number> {
 		let resumed = 0;
-		const attempts: Array<{ taskId: string; queued: Promise<void>; state: "pending" | "ok" | "failed" }> = [];
 		for (const [taskId, task] of quiesced) {
 			const current = this.host.pending.get(taskId);
 			// Already replaced by another object: do not grab it (it may be a new generation from the stop window or someone else's re-queue).
@@ -472,32 +475,14 @@ export class TaskController {
 						),
 					{ requireExistingRow: true },
 				);
-				const attempt: { taskId: string; queued: Promise<void>; state: "pending" | "ok" | "failed" } = {
-					taskId,
-					queued,
-					state: "pending",
-				};
-				void queued.then(
-					() => {
-						attempt.state = "ok";
-					},
-					(error) => {
-						attempt.state = "failed";
-						this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
-					},
-				);
-				attempts.push(attempt);
+				// Accepted: count it now. The queue promise cannot settle within this call (it tracks the whole resumed run behind the
+				// member's queue tail), so awaiting a microtask to "classify" it could only ever see `pending` and pretend to succeed/fail.
+				resumed += 1;
+				void queued.catch((error) => {
+					this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
+				});
 			} catch (error) {
 				this.host.onWarning(`Restore task ${taskId} failed: ${(error as Error).message}`);
-			}
-		}
-		if (attempts.length > 0) {
-			// Let already-settled queue promises classify success/failure before returning, without awaiting the full task
-			// execution: `queueTask` settles only after the task (and its previous queue tail) finishes, which can be
-			// long-running or even blocked behind the very turn this recovery is rescuing.
-			await Promise.resolve();
-			for (const attempt of attempts) {
-				if (attempt.state !== "failed") resumed += 1;
 			}
 		}
 		return resumed;

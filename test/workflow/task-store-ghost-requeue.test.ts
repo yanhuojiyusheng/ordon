@@ -171,7 +171,7 @@ it("ghost re-queue B (control): resumeTasks already refuses to resurrect the sam
 	}
 });
 
-it("ghost re-queue E: recoverQuiesced reports async queue failures instead of counting them as resumed", async () => {
+it("ghost re-queue E: recoverQuiesced surfaces an async queue failure through onWarning without waiting for the run", async () => {
 	const fixture = freshProject("recover-async-fail");
 	buildTeam(fixture);
 	const warnings: string[] = [];
@@ -189,7 +189,9 @@ it("ghost re-queue E: recoverQuiesced reports async queue failures instead of co
 	const queued = queuedTaskOf(pendingEntry, { generation: 1, sender: "boss", acceptedAt: Date.now() });
 	rt.tasks.queueTask = () => Promise.reject(new Error("async resume failure"));
 	const resumed = await rt.tasks.recoverQuiesced(new Map([[taskId, queued]]), new Map([["w1", 1]]));
-	expect(resumed, "a failed queue must not count as resumed").toBe(0);
+	// Acceptance is counted upfront: a rejection that lands after the queue accepted the attempt can only be reported through
+	// `onWarning` — the count is already in the caller's hands and the queue promise tracks the whole resumed run.
+	expect(resumed, "a queue-accepted attempt must count as queued").toBe(1);
 	expect(warnings.join("\n"), "the async failure must surface through onWarning").toContain("async resume failure");
 });
 
@@ -218,4 +220,51 @@ it("ghost re-queue F: recoverQuiesced awaits queued successes and returns the re
 	expect(calls, "the same-generation task must be re-queued once").toBe(1);
 	expect(resumed, "a settled queue success must be counted").toBe(1);
 	expect(warnings, "a successful recovery must not emit a warning").toEqual([]);
+});
+
+it("ghost re-queue G: recoverQuiesced counts queue-accepted attempts upfront and classifies synchronous queue failures as failed", async () => {
+	const fixture = freshProject("recover-count");
+	buildTeam(fixture);
+	const warnings: string[] = [];
+	const rt = runtimeInternals(
+		new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-recover-count",
+			deliverToBoss: () => {},
+			onWarning: (message: string) => warnings.push(message),
+		}),
+	);
+	stubPool(rt);
+	const generations = new Map([["w1", 1]]);
+	const entryOf = (taskId: string, text: string) =>
+		queuedTaskOf(
+			{ taskId, target: "w1", assigner: "boss", text, cancellation: new AbortController() },
+			{ generation: 1, sender: "boss", acceptedAt: Date.now() },
+		);
+	// Queued: the queue accepts and hands back a promise that cannot settle inside this call — no microtask settle-wait,
+	// the attempt still counts as resumed/queued.
+	let accepted = 0;
+	rt.tasks.queueTask = () => {
+		accepted += 1;
+		return new Promise<void>(() => {});
+	};
+	const queuedResumed = await rt.tasks.recoverQuiesced(
+		new Map([["t-recover-queued", entryOf("t-recover-queued", "queue me")]]),
+		generations,
+	);
+	expect(accepted, "the accepted attempt must really reach queueTask").toBe(1);
+	expect(queuedResumed, "a queue-accepted attempt must count without awaiting its settlement").toBe(1);
+	expect(warnings, "a queued attempt must not warn").toEqual([]);
+	// Failed: `queueTask` throws synchronously (the `RowVanished` shape) — not counted, and the failure warns.
+	rt.tasks.queueTask = () => {
+		throw new Error("row vanished during the stop window");
+	};
+	const failedResumed = await rt.tasks.recoverQuiesced(
+		new Map([["t-recover-failed", entryOf("t-recover-failed", "drop me")]]),
+		generations,
+	);
+	expect(failedResumed, "a synchronously failed queue must not count as resumed").toBe(0);
+	expect(warnings.join("\n"), "the synchronous failure must surface through onWarning").toContain(
+		"row vanished during the stop window",
+	);
 });
