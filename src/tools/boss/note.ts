@@ -40,13 +40,15 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			const runtime = getRuntime(ctx);
 			const blocked = runtime.blockedFromEditing();
 			if (blocked) return { content: [{ type: "text", text: blocked }], details: { ok: false }, isError: true };
+			const target = params.target.trim();
+			if (!target) return { content: [{ type: "text", text: "note target cannot be empty" }], details: { ok: false }, isError: true };
 			try {
 				const mode = params.mode === "replace" ? "replace" : "prepend";
 				const taskId = params.taskId?.trim() || undefined;
 				const dest =
 					mode === "replace"
-						? runtime.writeNotes(params.target, params.text, taskId)
-						: runtime.prependNotes(params.target, params.text, "boss", taskId);
+						? runtime.writeNotes(target, params.text, taskId)
+						: runtime.prependNotes(target, params.text, "boss", taskId);
 				return {
 					content: [{ type: "text", text: `${mode === "replace" ? "replaced" : "prepended"} ${dest}` }],
 					details: { path: dest, mode, ...(taskId ? { taskId } : {}) },
