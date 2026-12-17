@@ -117,7 +117,7 @@ function hashFileContentInto(hash: ReturnType<typeof createHash>, absPath: strin
  * Compute a deterministic SHA-256 fingerprint for a worktree binding:
  * 1) HEAD SHA
  * 2) Staged diff (`git diff --cached`), unstaged diff (`git diff`), and `git status --porcelain=v1`
- * 3) Untracked file contents (sorted, bounded, symlink-safe)
+ * 3) Untracked file contents (sorted, symlink-safe, streamed in full)
  * 4) Dependency lockfiles / package manifest present in the worktree
  * 5) Runtime environment signature (`node`, `platform`, `arch`)
  */
