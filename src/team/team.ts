@@ -840,6 +840,44 @@ export function hireMember(
 	const generation = (team.retired?.[name] ?? 0) + 1;
 	const model = input.model?.trim();
 	const codename = assertCodename(input.codename, name);
+	// Name and codename share one lookup namespace (locate tries name first, then codename), so a new member must not reuse an active or
+	// recallable member's other identifier in either direction.
+	const codenameOwner = findCodename(team, name);
+	if (codenameOwner) {
+		throw new TeamError(`member id "${name}" is already the codename of active member ${codenameOwner}, pick another id`, paths.team);
+	}
+	const codeOwner = findCodename(team, codename);
+	if (codeOwner && codeOwner !== name) {
+		throw new TeamError(`codename "${codename}" is taken by ${codeOwner}, pick another`, paths.team);
+	}
+	if (Object.hasOwn(team.members, codename)) {
+		throw new TeamError(`codename "${codename}" is the id of on-duty member ${codename}, pick another`, paths.team);
+	}
+	const recalls = liveRecalls(team);
+	const recalledCodenameOwner = recalls.find((entry) => entry.name !== name && entry.member.codename === name);
+	if (recalledCodenameOwner) {
+		const remainMinutes = Math.max(1, Math.ceil((recalledCodenameOwner.deadline - Date.now()) / 60000));
+		throw new TeamError(
+			`member id "${name}" is the codename of suspended member ${recalledCodenameOwner.name} (recallable for ${remainMinutes} more minutes); pick another id or wait for the window to end`,
+			paths.team,
+		);
+	}
+	const recalledCodenameTaken = recalls.find((entry) => entry.name !== name && entry.member.codename === codename);
+	if (recalledCodenameTaken) {
+		const remainMinutes = Math.max(1, Math.ceil((recalledCodenameTaken.deadline - Date.now()) / 60000));
+		throw new TeamError(
+			`codename "${codename}" is held by suspended member ${recalledCodenameTaken.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
+			paths.team,
+		);
+	}
+	const recalledIdOwner = recalls.find((entry) => entry.name !== name && entry.name === codename);
+	if (recalledIdOwner) {
+		const remainMinutes = Math.max(1, Math.ceil((recalledIdOwner.deadline - Date.now()) / 60000));
+		throw new TeamError(
+			`codename "${codename}" is the id of suspended member ${recalledIdOwner.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
+			paths.team,
+		);
+	}
 	const department = (input.department ?? "").trim();
 	const temporary = input.temporary === true;
 	const member: Member = {
@@ -966,6 +1004,8 @@ export function validateHireMembers(
 			explorersByDept.set((existing.department ?? "").trim(), existing.name);
 		}
 	}
+	const recalls = liveRecalls(team);
+	const remainingRecallMinutes = (entry: RecallEntry) => Math.max(1, Math.ceil((entry.deadline - Date.now()) / 60000));
 	for (const input of inputs) {
 		const name = assertSafeName(input.name, "member name");
 		const lowered = name.toLowerCase();
@@ -987,6 +1027,22 @@ export function validateHireMembers(
 		}
 		if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
+		// Name and codename share one lookup namespace (locate tries name first, then codename), so a new id must not shadow an existing codename either.
+		const activeCodenameHolder = findCodename(team, name);
+		if (activeCodenameHolder) {
+			throw new TeamError(`member id "${name}" is already the codename of active member ${activeCodenameHolder}, pick another id`, paths.team);
+		}
+		const batchCodenameHolder = codes.get(name);
+		if (batchCodenameHolder) {
+			throw new TeamError(`member id "${name}" is already the codename of ${batchCodenameHolder} in this batch, pick another id`, paths.team);
+		}
+		const recalledCodenameHolder = recalls.find((entry) => entry.name !== name && entry.member.codename === name);
+		if (recalledCodenameHolder) {
+			throw new TeamError(
+				`member id "${name}" is the codename of suspended member ${recalledCodenameHolder.name} (recallable for ${remainingRecallMinutes(recalledCodenameHolder)} more minutes); pick another id or wait for the window to end`,
+				paths.team,
+			);
+		}
 		if (input.role === "explorer") {
 			const deptKey = (input.department ?? "").trim();
 			const existingExplorer = explorersByDept.get(deptKey);
@@ -1002,14 +1058,26 @@ export function validateHireMembers(
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename "${code}" is taken by ${clash}, pick another`, paths.team);
-		// People inside the leave window are not in members but may be recalled at any time (and get their codename back): hiring the same codename
+		if (Object.hasOwn(team.members, code)) {
+			throw new TeamError(`codename "${code}" is the id of on-duty member ${code}, pick another`, paths.team);
+		}
+		if (code !== name && names.has(code)) {
+			throw new TeamError(`codename "${code}" is the id of another member in this batch, pick another`, paths.team);
+		}
+		// People inside the leave window are not in members but may be recalled at any time (and get their identity back): hiring either identifier
 		// would make findCodename/locate match two people at once and target resolve to the wrong person. Rehiring the same name is not blocked (hireMember
 		// strips that person's old recall entry on the way, which amounts to swapping in a new occupant of the same generation slot).
-		const recalled = liveRecalls(team).find((entry) => entry.name !== name && entry.member.codename === code);
+		const recalled = recalls.find((entry) => entry.name !== name && entry.member.codename === code);
 		if (recalled) {
-			const remainMinutes = Math.max(1, Math.ceil((recalled.deadline - Date.now()) / 60000));
 			throw new TeamError(
-				`codename "${code}" is held by suspended member ${recalled.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
+				`codename "${code}" is held by suspended member ${recalled.name} (recallable for ${remainingRecallMinutes(recalled)} more minutes); pick another or wait for the window to end`,
+				paths.team,
+			);
+		}
+		const recalledById = recalls.find((entry) => entry.name !== name && entry.name === code);
+		if (recalledById) {
+			throw new TeamError(
+				`codename "${code}" is the id of suspended member ${recalledById.name} (recallable for ${remainingRecallMinutes(recalledById)} more minutes); pick another or wait for the window to end`,
 				paths.team,
 			);
 		}
@@ -1137,12 +1205,26 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			"",
 		);
 	}
-	// The recall path must re-check codenames too: the hiring side (validateHireMembers) already blocks duplicate codenames, but disk may hold
-	// rosters written by older versions where a leave-taker and an active member share a codename, and a direct recall would put two people in place and misresolve target.
+	// The recall path must re-check both identifiers too: the hiring side (validateHireMembers) already blocks duplicate and cross-colliding names/codenames,
+	// but disk may hold rosters written by older versions where a leave-taker and an active member share or cross an identifier, and a direct recall would put two
+	// people in place and misresolve target.
 	const codenameHolder = findCodename(team, entry.member.codename);
 	if (codenameHolder && codenameHolder !== entry.name) {
 		throw new TeamError(
 			`codename "${entry.member.codename}" is held by an on-duty member ${codenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
+			"",
+		);
+	}
+	const activeCodenameHolder = findCodename(team, entry.name);
+	if (activeCodenameHolder && activeCodenameHolder !== entry.name) {
+		throw new TeamError(
+			`member id "${entry.name}" is already the codename of on-duty member ${activeCodenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
+			"",
+		);
+	}
+	if (Object.hasOwn(team.members, entry.member.codename) && entry.member.codename !== entry.name) {
+		throw new TeamError(
+			`codename "${entry.member.codename}" is the id of on-duty member ${entry.member.codename}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
 			"",
 		);
 	}
