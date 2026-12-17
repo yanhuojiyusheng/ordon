@@ -1,7 +1,7 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { InvalidNameError } from "../../project/paths.js";
+import { assertSafeName, InvalidNameError } from "../../project/paths.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { setCardLang } from "../card-lang.js";
 
@@ -24,10 +24,20 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
+			const names = params.names.map((name) => name.trim()).filter(Boolean);
 			let result: { ok: boolean; message: string };
 			let reason: string | undefined;
 			try {
-				result = await runtime.fire(params.names);
+				if (names.length === 0) {
+					// Reject an all-blank or empty batch before calling the runtime: keep the established
+					// `invalid member name: "   "` card for whitespace-only names and the same clean shape for an empty batch.
+					const [first] = params.names;
+					if (first !== undefined) assertSafeName(first, "member name");
+					result = { ok: false, message: "fire requires at least one non-empty member name" };
+					reason = result.message;
+				} else {
+					result = await runtime.fire(names);
+				}
 			} catch (error) {
 				// `assertSafeName` throws an `InvalidNameError` for whitespace-only or path-traversal names; letting that rejection
 				// escape makes the host fall back to an empty `details={}` card. Surface the same clean isError shape an unknown
