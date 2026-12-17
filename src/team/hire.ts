@@ -108,23 +108,13 @@ export function evaluateHire(
 		};
 	}
 
-	if (current === 0) {
-		return {
-			allowed: true,
-			needsApproval: true,
-			smallQuota: false,
-			reason: `batch ${batch}: first hire: team is empty`,
-			reasonZh: `本批 ${batch} 人：团队为空，属首次招聘`,
-		};
-	}
-
 	const temporaryCount = Math.min(
 		batch,
 		Math.max(0, Math.trunc(Number.isFinite(options?.temporaryCount) ? (options?.temporaryCount ?? 0) : 0)),
 	);
 	const permanentCount = batch - temporaryCount;
 
-	// Temporary expansion on an existing team skips growth-rate approval (still bounded by maxTeamSize above).
+	// Pure temporary hires skip approval (including on an empty team), while still bounded by maxTeamSize above.
 	if (temporaryCount > 0 && permanentCount === 0) {
 		return {
 			allowed: true,
@@ -132,6 +122,16 @@ export function evaluateHire(
 			smallQuota: true,
 			reason: `temporary expansion: ${current}→${next} (+${temporaryCount} temporary, ≤ maxTeamSize ${config.maxTeamSize})`,
 			reasonZh: `临时增援：${current}→${next}（+${temporaryCount} 名临时成员，≤ 硬上限 ${config.maxTeamSize}）`,
+		};
+	}
+
+	if (current === 0) {
+		return {
+			allowed: true,
+			needsApproval: true,
+			smallQuota: false,
+			reason: `batch ${batch}: first hire: team is empty`,
+			reasonZh: `本批 ${batch} 人：团队为空，属首次招聘`,
 		};
 	}
 
