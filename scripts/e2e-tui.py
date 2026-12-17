@@ -18,7 +18,7 @@ Why tmux instead of a bare pty:
 Checks (any failure makes the exit code non-zero):
   1. entering the mode without a bare `start` works: the `steward · talking to …` status bar appears above the editor
   2. the native Pi footer (path + token/context/model) stays visible
-  3. the real approval dialog is approved only after it appears, and the approval end state matches the `.pi/steward/teams/default/team.json` batch
+  3. the first hire batch joins the roster directly without an approval dialog, and the roster matches `.pi/steward/teams/default/team.json`
   4. members really ran tools (the status bar showed `N running`, N >= 1)
   5. esc while boss is idle leaves the mode (shell disappears) without exiting the process; esc while busy only interrupts this turn
      (decideEscape at src/tui/ui.ts:70-74 returns let-host-handle while busy),
@@ -192,23 +192,6 @@ def capture(screen: str, check: bool = True) -> bool:
     return True
 
 
-def read_approval(cwd: str) -> dict:
-    try:
-        with open(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), encoding="utf-8") as fh:
-            return json.load(fh)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
-
-
-def approved_batch(request_id: str, approval: dict, members: dict[str, dict]) -> bool:
-    return (
-        approval.get("id") == request_id
-        and approval.get("status") == "approved"
-        and bool(approval.get("members"))
-        and all(members.get(m["name"], {}).get("hireRequestId") == request_id for m in approval["members"])
-    )
-
-
 def hire_dialog_hit(text: str, request_id: str | None) -> bool:
     """Whether the screen shows a hire approval box (title `Hire approval · <id>` plus an approve button)."""
     if not request_id:
@@ -218,59 +201,56 @@ def hire_dialog_hit(text: str, request_id: str | None) -> bool:
     return title_hit and approve_hit
 
 
-def send_enter() -> None:
-    """Send Enter once the approval box appeared: the selector defaults to "approve hire". Without this the approval stays pending forever."""
-    time.sleep(APPROVAL_ENTER_DELAY)  # the dialog mounts asynchronously, at capture time it may be half-rendered
-    tm("send-keys", "-t", TMUX_SESSION, "Enter")
+def hire_dialog_visible(text: str) -> bool:
+    """Whether any legacy hire approval box is on screen (title plus approve action), regardless of request id."""
+    title_hit = any(label in text for label in HIRE_APPROVAL_TITLE)
+    approve_hit = any(label in text for label in APPROVE_HIRE)
+    return title_hit and approve_hit
 
 
-def await_hire_approval(cwd: str, screen: str) -> dict[str, str]:
-    """Wait for the first hire approval box → pin the root task title → send Enter to pick "approve hire" → wait for the hire to be registered.
+def await_direct_hire(cwd: str, screen: str) -> dict[str, str]:
+    """Wait for the first hire batch to enter the roster directly → pin the root task title at that frame.
 
-    The returned snapshot carries `approval` (hit frame) and `approval_saved` (end state);
-    without a box, or without a registered hire after Enter, it carries `hire_wait_timeout` / `approval_timeout` for check to flag.
+    The current flow enlists batches within maxTeamSize without an approval dialog or an on-disk approval request.
+    The returned snapshot carries `members_after_hire` and `hire_frame`; timeout or an unreadable pane carries
+    `hire_wait_timeout`, and a legacy approval dialog seen meanwhile is recorded in `saw_approval_dialog`.
     """
     out: dict[str, str] = {}
     saw_plan_dialog = False
-    deadline = time.time() + HIRE_DIALOG_TIMEOUT
+    saw_approval_dialog = False
+    deadline = time.time() + HIRE_ENROLL_TIMEOUT
     while time.time() < deadline:
-        time.sleep(0.5)
+        time.sleep(HIRE_POLL_INTERVAL)
         if not capture(screen, check=False):
-            out["hire_wait_timeout"] = "the tmux pane became unreadable while waiting for the approval"
+            out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
+            out["saw_approval_dialog"] = "true" if saw_approval_dialog else "false"
+            out["hire_wait_timeout"] = "the tmux pane became unreadable while waiting for direct roster enlistment"
             return out
         text = open(screen, encoding="utf-8").read()
         if REMOVED_PLAN_DIALOG in text:
             saw_plan_dialog = True
-        pending = read_approval(cwd)
-        request_id = pending.get("id")
-        if pending.get("status") == "pending" and hire_dialog_hit(text, request_id):
-            out["approval"] = text
-            out["request_id"] = request_id
-            out["members_before_approval"] = json.dumps(read_members(cwd), ensure_ascii=False)
+        if hire_dialog_visible(text):
+            saw_approval_dialog = True
+        members = read_members(cwd)
+        if members:
+            out["hire_frame"] = text
+            out["members_after_hire"] = json.dumps(members, ensure_ascii=False)
             break
     else:
         out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
-        out["hire_wait_timeout"] = f"no hire approval dialog within {HIRE_DIALOG_TIMEOUT}s"
+        out["saw_approval_dialog"] = "true" if saw_approval_dialog else "false"
+        out["hire_wait_timeout"] = f"no member entered the roster directly within {HIRE_ENROLL_TIMEOUT}s"
         return out
     out["saw_plan_dialog"] = "true" if saw_plan_dialog else "false"
-    print("went straight into the first-batch hire approval (no plan confirmation box)", flush=True)
-    # pin the root task title at the approval frame: the root task is archived after closing, later reads only see the archive.
+    out["saw_approval_dialog"] = "true" if saw_approval_dialog else "false"
+    print("went straight into the first-batch hire enlistment (no approval dialog)", flush=True)
+    # pin the root task title at the hire frame: the root task is archived after closing, later reads only see the archive.
     out["root_titles"] = json.dumps(boss_root_titles(cwd), ensure_ascii=False)
-    send_enter()
-    deadline = time.time() + APPROVAL_ADMIT_TIMEOUT
-    while time.time() < deadline:
-        approval = read_approval(cwd)
-        if approved_batch(request_id, approval, read_members(cwd)):
-            out["approval_saved"] = json.dumps(approval, ensure_ascii=False)
-            print(f"request {request_id} approved and entered the roster", flush=True)
-            return out
-        time.sleep(0.25)
-        out["approval_timeout"] = f"the approval did not turn approved within {APPROVAL_ADMIT_TIMEOUT}s after Enter"
     return out
 
 
 def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int) -> dict[str, str]:
-    """Drive the real Pi through a dedicated tmux session, saving key screens and the approval state."""
+    """Drive the real Pi through a dedicated tmux session, saving key screens and the direct-hire roster state."""
     snapshots: dict[str, str] = {}
     command = shlex.join(["pi", "-ne", "-e", REPO, "--session-dir", session_dir])
     stderr = shlex.quote(os.path.join(cwd, "pi.stderr.log"))
@@ -295,13 +275,12 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}: assign one executor to handle it and accept it.", "C-m")
 
         # new flow (932386f): boss itself creates the root task via `create_task({ target: "boss" })`,
-        # so there is no upfront plan confirmation dialog; the first hire approval is still the human gate.
-        approval_snap = await_hire_approval(cwd, screen)
-        snapshots.update(approval_snap)
-        if "approval" not in approval_snap:
+        # so there is no upfront plan confirmation dialog; within maxTeamSize the first hire batch joins the roster directly.
+        hire_snap = await_direct_hire(cwd, screen)
+        snapshots.update(hire_snap)
+        if "members_after_hire" not in hire_snap:
             return snapshots
-        request_id = approval_snap["request_id"]
-        titles = json.loads(approval_snap.get("root_titles", "[]"))
+        titles = json.loads(hire_snap.get("root_titles", "[]"))
 
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -436,12 +415,10 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
 
 # fallback text: the only line in the window while a member has not spoken yet. It is not "member output",
 # so judging "the window has content" with it is a tautology (that is exactly how the audit rejected it).
-# upper bound for the first hire approval box (includes boss research and the hire write).
-HIRE_DIALOG_TIMEOUT = 120
-# gap between the box appearing and sending Enter: the dialog mounts asynchronously and may be half-rendered at capture time.
-APPROVAL_ENTER_DELAY = 1.5
-# upper bound after Enter for the approval to become approved and the member to be registered.
-APPROVAL_ADMIT_TIMEOUT = 30
+# upper bound for the first hire batch to enter the roster directly (includes boss research and the hire write).
+HIRE_ENROLL_TIMEOUT = 120
+# poll interval while waiting for the direct roster enlistment.
+HIRE_POLL_INTERVAL = 0.5
 # the upfront plan confirmation dialog removed in 932386f. Only used to assert it does **not** appear, never to wait on it.
 REMOVED_PLAN_DIALOG = "编制计划 · 待确认"
 # upper bound for boss going idle: on timeout press esc anyway and mark still-busy (never let the probe wait forever).
@@ -466,7 +443,7 @@ def display_width(text: str) -> int:
 # then `src/workflow/brief.ts:113 extractTaskGoal` strips the files/context/boundaries/verify tail),
 # boss may reword it (writing "fix the typo in README.md" for "fix the typo in README"),
 # so the assertion cannot substring-match the fixed `TASK`; it compares the ledger's root goal with what remains on screen;
-# the root task is archived after closing, so snapshot the title at the approval frame.
+# the root task is archived after closing, so snapshot the title at the hire admission frame.
 #
 # the old script read the `- task:` line of `.pi/steward/plan.md` — nobody writes that file since 932386f,
 # so the return value was always empty and "the task name is still visible" was permanently red.
@@ -499,7 +476,7 @@ def boss_root_task(cwd: str) -> dict | None:
 
 
 def boss_root_titles(cwd: str) -> list[str]:
-    """Goal list of boss's root task (active first); archived after closing, so read it at the approval frame."""
+    """Goal list of boss's root task (active first); archived after closing, so read it at the hire admission frame."""
     roots = [task for task in read_tasks(cwd) if task.get("target") == "boss"]
     roots.sort(key=lambda task: task.get("state") != "active")
     return [extract_task_goal(task["text"]) for task in roots]
@@ -1160,8 +1137,8 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         results.append((name, ok, detail))
 
     # 932386f removed the upfront plan confirmation dialog: boss creates the root task via `create_task({ target: "boss" })`
-    # and goes straight to the first hire approval. This assertion therefore changed its criterion — proving "a root task without a dialog".
-    # The root task title comes from the snapshot drive took at the approval frame: the root task is archived after closing, a live read is falsely red.
+    # and goes straight to the first hire. This assertion therefore changed its criterion — proving "a root task without a dialog".
+    # The root task title comes from the snapshot drive took at the hire admission frame: the root task is archived after closing, a live read is falsely red.
     titles = json.loads(snapshots.get("root_titles", "[]"))
     no_dialog = snapshots.get("saw_plan_dialog") != "true"
     add(
@@ -1170,19 +1147,32 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         f"root task '{titles[0][:40]}', no plan confirmation dialog throughout"
         if no_dialog and titles
         else f"plan confirmation dialog flashed={not no_dialog}; root task title captured at runtime={titles or 'none'}"
-        f"; wait result={snapshots.get('hire_wait_timeout', 'approval dialog reached')}",
+        f"; wait result={snapshots.get('hire_wait_timeout', 'direct hire admitted')}",
     )
 
-    request_id = snapshots.get("request_id", "")
-    approval = snapshots.get("approval", "")
-    asked = bool(request_id) and any(label in approval for label in APPROVE_HIRE) and snapshots.get("members_before_approval") == "{}"
-    add("first-batch hire pops up automatically; nobody joins before approval", asked, f"pending request {request_id}" if asked else "did not see the dialog, the pending request and the empty roster at the same time")
-    saved = read_approval(cwd)
-    admitted = bool(request_id) and "approval_saved" in snapshots and approved_batch(request_id, saved, read_members(cwd))
+    admitted_members = json.loads(snapshots.get("members_after_hire", "{}"))
+    hire_frame = snapshots.get("hire_frame", "")
+    direct = bool(admitted_members) and snapshots.get("saw_approval_dialog") != "true" and not hire_dialog_visible(hire_frame)
     add(
-        "after choosing Approve the approval and the roster batch are persisted",
+        "first-batch hire joins the roster directly without an approval dialog",
+        direct,
+        f"direct roster batch {sorted(admitted_members)}; no approval dialog seen"
+        if direct
+        else f"members at admission={sorted(admitted_members)}; approval dialog seen={snapshots.get('saw_approval_dialog')}; frame has dialog={hire_dialog_visible(hire_frame)}",
+    )
+    live = read_members(cwd)
+    approval_path = os.path.join(cwd, ".pi/steward/teams/default/approval.json")
+    admitted = (
+        bool(admitted_members)
+        and bool(live)
+        and set(admitted_members) <= set(live)
+        and not os.path.exists(approval_path)
+        and snapshots.get("saw_approval_dialog") != "true"
+    )
+    add(
+        "the directly admitted roster batch is persisted without an approval request",
         admitted,
-        f"request {saved.get('id')} final state {saved.get('status')}; {snapshots.get('approval_timeout', 'admitted after Enter')}",
+        f"roster batch {sorted(admitted_members)} persisted; active members={sorted(live)}; approval file present={os.path.exists(approval_path)}; {snapshots.get('hire_wait_timeout', 'joined directly')}",
     )
 
     entered = snapshots.get("entered", "")
@@ -1194,7 +1184,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
         head[:100] or "no `steward · talking to …` status bar found",
     )
     # The task name comes from boss's root task goal (tasks.json) and may appear on a wide status bar.
-    # The criterion checks the screen against the title **as it was** at the approval frame, accepting product truncation with `…` (`status.ts:234`),
+    # The criterion checks the screen against the title **as it was** at the hire admission frame, accepting product truncation with `…` (`status.ts:234`),
     # but never accepting a rewrite into another title (that would mean the user cannot see their own task).
     titled, title_note = False, "no boss root task title captured at runtime (red, not skipped)"
     for title in titles:
@@ -1538,7 +1528,7 @@ def selfcheck() -> int:
     """Offline deterministic probes: no pi, no tmux, no model call.
 
     Covers only the pure criteria that easily degrade into "permanently red / permanently spinning" (directory isolation, root task title,
-    session order, member first task, status-bar width), plus a real-driver approval regression on fake tmux (including the negative control for an ignored Enter).
+    session order, member first task, status-bar width), plus a real-driver direct-hire regression on fake tmux (including a stale approval-dialog negative control).
     The real model path (whether boss calls `create_task` before `hire`, whether it really edits the README) can only be verified by `pnpm e2e`.
     """
     results: list[tuple[str, bool, str]] = []
@@ -1672,7 +1662,7 @@ def selfcheck() -> int:
         expect("a narrow status row has no task segment", status_task_segment(narrow) == "", repr(status_task_segment(narrow)))
 
         # 4b) Minimal coverage of the en default path (`config.json` without language ⇒ en):
-        #      status bar / esc hint / hire approval box / cost view boss label are all judgeable in both languages.
+        #      status bar / esc hint / legacy hire approval box detection / cost view boss label are all judgeable in both languages.
         en_title = "Fix the typo in README"
         en_wide = f"── steward · talking to boss [1/3] · 3 members · 1 running · {en_title} ──── esc interrupt ─"
         en_narrow = "── steward · talking to boss [1/4] · 3 members · 1 running ──── esc interrupt ─"
@@ -1694,14 +1684,19 @@ def selfcheck() -> int:
         zh_dialog = "● 雇佣审批 · hire-test\n  同意雇佣\n  拒绝雇佣\n"
         en_dialog = "● Hire approval · hire-test\n  Approve hire\n  Refuse hire\n"
         expect(
-            "the hire approval box is detectable in both en and zh",
-            hire_dialog_hit(zh_dialog, "hire-test") and hire_dialog_hit(en_dialog, "hire-test"),
-            f"zh={hire_dialog_hit(zh_dialog, 'hire-test')} en={hire_dialog_hit(en_dialog, 'hire-test')}",
+            "the legacy hire approval box is detectable in both en and zh",
+            hire_dialog_hit(zh_dialog, "hire-test")
+            and hire_dialog_hit(en_dialog, "hire-test")
+            and hire_dialog_visible(zh_dialog)
+            and hire_dialog_visible(en_dialog),
+            f"zh={hire_dialog_visible(zh_dialog)} en={hire_dialog_visible(en_dialog)}",
         )
         expect(
-            "an approval box without an id is not a hit (negative control)",
-            not hire_dialog_hit(en_dialog, None) and not hire_dialog_hit(en_dialog, "other-id"),
-            "a missing id or a mismatched id must not hit",
+            "an approval box without an id or approve action is not a hit (negative control)",
+            not hire_dialog_hit(en_dialog, None)
+            and not hire_dialog_hit(en_dialog, "other-id")
+            and not hire_dialog_visible("● Hire approval · hire-test\n  Refuse hire\n"),
+            "a missing id, a mismatched id, or a missing approve action must not hit",
         )
         expect(
             "the cost view boss label is detectable in both en and zh",
@@ -1740,7 +1735,7 @@ def selfcheck() -> int:
         registry_checks(expect)
         retention_checks(expect, work)
 
-        # 7) Driver layer: run the real `await_hire_approval` on fake tmux (not just matching screen text).
+        # 7) Driver layer: run the real `await_direct_hire` on fake tmux (not just matching screen text).
         driver_layer_checks(expect, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -2342,7 +2337,7 @@ def retention_checks(expect, work: str) -> None:
 
 
 def driver_layer_checks(expect, work: str) -> None:
-    """Verify sending Enter and the approval registration on fake tmux."""
+    """Verify direct roster enlistment detection on fake tmux without sending Enter."""
     from unittest.mock import patch
 
     root = os.path.join(work, "drive")
@@ -2350,13 +2345,6 @@ def driver_layer_checks(expect, work: str) -> None:
     for path in (bin_dir, state, cwd):
         os.makedirs(path)
     screen = os.path.join(root, "screen.log")
-    with open(os.path.join(state, "frame"), "w", encoding="utf-8") as fh:
-        fh.write(
-            "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
-            "● Hire approval · hire-test\n"
-            "  the team is still empty, approve a first batch\n"
-            "  Approve hire\n  Refuse hire\n"
-        )
     fake_tmux = os.path.join(bin_dir, "tmux")
     with open(fake_tmux, "w", encoding="utf-8") as fh:
         fh.write(
@@ -2365,75 +2353,97 @@ def driver_layer_checks(expect, work: str) -> None:
             'state="${FAKE_STATE}"\n'
             "printf '%s\\n' \"$*\" >> \"$state/tmux.log\"\n"
             'case "${1:-}" in\n'
-            '  capture-pane) cat "$state/frame" ;;\n'
-            "  send-keys)\n"
-            '    for a in "$@"; do last="$a"; done\n'
-            '    if [ "$last" = "Enter" ] && [ "${FAKE_IGNORE_ENTER:-0}" != "1" ]; then\n'
+            "  capture-pane)\n"
+            '    count=0\n'
+            '    if [ -f "$state/capture-count" ]; then count=$(cat "$state/capture-count"); fi\n'
+            '    count=$((count + 1))\n'
+            '    printf "%s" "$count" > "$state/capture-count"\n'
+            '    if [ "${FAKE_ADMIT:-1}" = "1" ] && [ "$count" -ge "${FAKE_ADMIT_AFTER:-2}" ]; then\n'
             '      cwd=$(cat "$state/cwd-path")\n'
-            "      sed -i 's/\"pending\"/\"approved\"/' \"$cwd/.pi/steward/teams/default/approval.json\"\n"
-            "      printf '%s' '{\"members\":{\"Max\":{\"name\":\"Max\",\"codename\":\"Max\",\"role\":\"worker\",\"status\":\"idle\",\"hireRequestId\":\"hire-test\"}}}' > \"$cwd/.pi/steward/teams/default/team.json\"\n"
-            "    fi ;;\n"
+            "      printf '%s' '{\"members\":{\"Max\":{\"name\":\"Max\",\"codename\":\"Max\",\"role\":\"worker\",\"status\":\"idle\"}}}' > \"$cwd/.pi/steward/teams/default/team.json\"\n"
+            "    fi\n"
+            '    cat "$state/frame" ;;\n'
+            "  send-keys) exit 99 ;;\n"
             "  has-session) ;;\n"
             "esac\n"
             "exit 0\n"
         )
     os.chmod(fake_tmux, 0o755)
+    normal_frame = (
+        "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
+        "● boss · thinking…\n"
+    )
+    stale_dialog = (
+        "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
+        "● Hire approval · hire-test\n"
+        "  the team is still empty, approve a first batch\n"
+        "  Approve hire\n  Refuse hire\n"
+    )
 
-    def reset() -> None:
+    def reset(frame: str) -> None:
         os.makedirs(os.path.join(cwd, ".pi/steward/teams/default"), exist_ok=True)
         with open(os.path.join(state, "cwd-path"), "w", encoding="utf-8") as fh:
             fh.write(cwd)
-        with open(os.path.join(cwd, ".pi/steward/teams/default/approval.json"), "w", encoding="utf-8") as fh:
-            fh.write('{"id":"hire-test","status":"pending","members":[{"name":"Max"}]}')
+        with open(os.path.join(state, "frame"), "w", encoding="utf-8") as fh:
+            fh.write(frame)
         with open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
             fh.write('{"members":{}}')
         with open(os.path.join(cwd, ".pi/steward/teams/default/tasks.json"), "w", encoding="utf-8") as fh:
             fh.write('{"version":2,"tasks":[{"taskId":"t-root","target":"boss","text":"fix typo\\n","state":"active"}]}')
+        approval_path = os.path.join(cwd, ".pi/steward/teams/default/approval.json")
+        if os.path.exists(approval_path):
+            os.remove(approval_path)
+        count_path = os.path.join(state, "capture-count")
+        if os.path.exists(count_path):
+            os.remove(count_path)
 
-    def run(ignore_enter: bool) -> tuple[dict, str]:
+    def run(admit: bool, frame: str = normal_frame, timeout: float = 1.0) -> tuple[dict[str, str], str]:
         log_path = os.path.join(state, "tmux.log")
         if os.path.exists(log_path):
             os.remove(log_path)
-        reset()
+        reset(frame)
         environment = {
             "PATH": os.pathsep.join((bin_dir, os.environ.get("PATH", ""))),
             "FAKE_STATE": state,
-            "FAKE_IGNORE_ENTER": "1" if ignore_enter else "0",
+            "FAKE_ADMIT": "1" if admit else "0",
+            "FAKE_ADMIT_AFTER": "2",
         }
         with patch.dict(os.environ, environment), patch.multiple(
             sys.modules[__name__],
             TMUX_SESSION="e2e-drive-test",
-            APPROVAL_ENTER_DELAY=0,
-            APPROVAL_ADMIT_TIMEOUT=1,
+            HIRE_ENROLL_TIMEOUT=timeout,
+            HIRE_POLL_INTERVAL=0.05,
         ):
-            snap = await_hire_approval(cwd, screen)
+            snap = await_direct_hire(cwd, screen)
         log = open(log_path, encoding="utf-8").read() if os.path.exists(log_path) else ""
         return snap, log
 
-    snap, log = run(ignore_enter=False)
-    approval = json.loads(snap.get("approval_saved", "{}"))
-    members = json.loads(open(os.path.join(cwd, ".pi/steward/teams/default/team.json"), encoding="utf-8").read())["members"]
+    snap, log = run(admit=True)
+    members = json.loads(snap.get("members_after_hire", "{}"))
     expect(
-        "drive layer: after hitting the approval box really send Enter and move to the admitted state",
-        "approval" in snap
-        and "send-keys" in log
-        and "Enter" in log
-        and approval.get("status") == "approved"
-        and all(members.get(m["name"], {}).get("hireRequestId") == "hire-test" for m in approval.get("members", []))
-        and snap.get("root_titles") not in (None, "[]"),
-        f"snap={sorted(snap)}; Enter={'Enter' in log}",
+        "drive layer: direct roster enlistment is detected without sending Enter or showing a dialog",
+        "Max" in members
+        and snap.get("saw_approval_dialog") == "false"
+        and snap.get("root_titles") not in (None, "[]")
+        and "hire_wait_timeout" not in snap
+        and "send-keys" not in log
+        and "Enter" not in log,
+        f"snap={sorted(snap)}; tmux={log.strip().replace(os.linesep, ' | ')[:160]}",
     )
-    snap, _ = run(ignore_enter=True)
+    snap, log = run(admit=False, frame=stale_dialog, timeout=0.25)
     expect(
-        "drive layer: a dead Enter must be judged not-admitted (negative control)",
-        "approval" in snap and "approval_saved" not in snap and "approval_timeout" in snap,
-        f"snap={sorted(snap)}",
+        "drive layer: a stale approval dialog is recorded but judged not-admitted (negative control)",
+        "members_after_hire" not in snap
+        and "hire_wait_timeout" in snap
+        and snap.get("saw_approval_dialog") == "true"
+        and "send-keys" not in log,
+        f"snap={sorted(snap)}; dialog={snap.get('saw_approval_dialog')}",
     )
     with patch(f"{__name__}.tm", return_value=subprocess.CompletedProcess(["tmux"], 1)):
-        snap = await_hire_approval(cwd, screen)
+        snap = await_direct_hire(cwd, screen)
     expect(
-        "drive layer: an unreadable pane reports the approval as unavailable",
-        "approval" not in snap and "hire_wait_timeout" in snap,
+        "drive layer: an unreadable pane reports the direct hire as unavailable",
+        "members_after_hire" not in snap and "hire_wait_timeout" in snap,
         repr(snap),
     )
 

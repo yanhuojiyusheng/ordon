@@ -6,10 +6,9 @@ python3 scripts/probe-switch.py [--keep DIR] [--budget seconds]
 python3 scripts/probe-switch.py --self-test   # offline fixture: starts no pi / touches no model
 
 What it does:
-1. run `pi -ne -e <repo>` inside tmux, send `/steward <task>`, wait for the **hire approval** dialog
-and press Enter only after the request is confirmed on disk;
-2. wait for the approval to enter the roster, for the mode switch, and for `N running` in the status
-bar, then run `/steward switch <member>`;
+1. run `pi -ne -e <repo>` inside tmux, send `/steward <task>`, and wait for the first hire batch to
+join the roster directly (within maxTeamSize, no approval dialog);
+2. wait for the mode switch and for `N running` in the status bar, then run `/steward switch <member>`;
 3. capture the screen every 0.3 seconds afterwards, keep the **first frame whose focus window shows
 `▸ `**, and keep observing for a few more seconds to compare whether that row keeps growing
 (= really streaming, not frozen).
@@ -30,12 +29,8 @@ import time
 import uuid
 
 from probe_screen import (
-    APPROVAL_FRAME,
-    LEGACY_ZH_APPROVAL_FRAME,
     LEGACY_ZH_FRAME,
     REAL_FRAME,
-    approval_prompt_visible,
-    approved_batch,
     flicker_verdict,
     focus_frame,
     focus_state,
@@ -43,7 +38,6 @@ from probe_screen import (
     live_row,
     nap,
     panel_window,
-    read_approval,
     read_members,
     sees_running,
     switch_verdict,
@@ -64,8 +58,13 @@ def screen(*, check: bool = True) -> str:
     return tm("capture-pane", "-p", "-t", SESSION, check=check).stdout
 
 
+def direct_hire_admitted(members: dict) -> bool:
+    """Whether the roster shows direct enrollment of the first hire batch (no approval gate)."""
+    return isinstance(members, dict) and bool(members)
+
+
 def self_test() -> int:
-    """Validate the approval, focus-window, streaming and timeout criteria offline; starts no pi."""
+    """Validate the direct-hire roster, focus-window, streaming and timeout criteria offline; starts no pi."""
     failed = 0
 
     def check(name: str, ok: bool, detail: str = "") -> None:
@@ -74,12 +73,8 @@ def self_test() -> int:
         if not ok:
             failed += 1
 
-    check("approval dialog is visible", approval_prompt_visible(APPROVAL_FRAME, "req-1"))
-    check("legacy Chinese approval frame still parses", approval_prompt_visible(LEGACY_ZH_APPROVAL_FRAME, "req-1"))
-    check("the old plan box is not an approval", not approval_prompt_visible("┏ plan · pending\n┃ confirm start", "req-1"))
-    approval = {"id": "req-1", "status": "approved", "members": [{"name": "m1"}]}
-    check("approval final state matches the roster batch", approved_batch("req-1", approval, {"m1": {"hireRequestId": "req-1"}}))
-    check("the old roster does not count as approved", not approved_batch("req-1", approval, {"m1": {}}))
+    check("an empty roster is not direct admission", not direct_hire_admitted({}))
+    check("a populated roster counts as direct admission", direct_hire_admitted({"m1": {"name": "m1"}}))
 
     framed = focus_frame("running", "the sentence being written", ("✓ read README", "● fix typo"))
     rows = panel_window(framed)
@@ -151,32 +146,12 @@ def main() -> int:
         nap(deadline, 9)
         tm("send-keys", "-t", SESSION, f"/steward {TASK}", "C-m")
 
-        # The current flow has no "plan · pending confirmation": wait for the automatic prompt and the matching on-disk request to appear together.
-        request_id = ""
-        while time.time() < deadline:
-            text = screen_text()
-            pending = read_approval(cwd)
-            candidate = pending.get("id")
-            if pending.get("status") == "pending" and candidate and approval_prompt_visible(text, candidate):
-                request_id = candidate
-                out["approval"] = text
-                nap(deadline, 1.5)  # The dialog mounts asynchronously: wait until it renders fully before pressing Enter
-                tm("send-keys", "-t", SESSION, "Enter")
-                break
-            nap(deadline, 0.5)
-        if not request_id:
-            print("approval dialog: MISS")
-            return 2
-        print(f"approval dialog: OK ({request_id})")
-
-        ok, _ = wait_stage(
-            "approval enters the roster",
-            lambda _: approved_batch(request_id, read_approval(cwd), read_members(cwd)),
-            30,
-            0.25,
-        )
+        # The current flow has no approval dialog: the first hire batch enters the roster directly, so watch the roster on disk.
+        ok, _ = wait_stage("direct hire enters the roster", lambda _: direct_hire_admitted(read_members(cwd)), 120, 0.5)
         if not ok:
+            print("direct hire: MISS")
             return 2
+        print(f"direct hire: OK ({sorted(read_members(cwd))})")
 
         ok, text = wait_stage("enter steward mode", lambda t: "talking to" in t or "对话对象" in t, 20, 1.0)
         if not ok:
