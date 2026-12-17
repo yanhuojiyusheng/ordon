@@ -129,19 +129,26 @@ export function recordTaskWorktreeDroppedUnmergedForHost(
 	const cleanId = taskId.trim();
 	if (!cleanId) return;
 	let stampedOpen = false;
-	try {
-		hooks.mutateAssignedTasks((tasks, markDirty) => {
-			const rec = tasks.get(cleanId);
-			if (!rec) return;
-			if (rec.mergedAt === undefined) {
-				rec.droppedUnmergedAt = Math.floor(at);
-				bumpTaskStateRevision(rec);
-				markDirty();
-			}
-			stampedOpen = true;
-		});
-	} catch {
-		// Best-effort stamp.
+	// TaskStore's closing mode mutates only in-memory records and returns applied:true without writing disk; skip it so
+	// durability is judged by a real open-row write or the history patch below.
+	if (!host.closing) {
+		try {
+			const mutation = hooks.mutateAssignedTasks((tasks, markDirty) => {
+				const rec = tasks.get(cleanId);
+				if (!rec) return false;
+				if (rec.mergedAt === undefined) {
+					rec.droppedUnmergedAt = Math.floor(at);
+					bumpTaskStateRevision(rec);
+					markDirty();
+				}
+				return true;
+			});
+			// A non-strict mutate returns {applied:false} without syncing memory: the callback stamp is discarded, so it
+			// must not suppress the history fallback or the drop stamp would be lost entirely (downstream `merged` waits forever).
+			stampedOpen = mutation.applied && mutation.value === true;
+		} catch {
+			stampedOpen = false;
+		}
 	}
 	if (!stampedOpen) {
 		try {

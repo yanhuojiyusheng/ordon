@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { createDepartment } from "../../src/team/department.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
@@ -15,6 +16,7 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
+import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import {
 	detectDependencyCycle,
@@ -24,8 +26,9 @@ import {
 	type DependencyEvaluationContext,
 	type TaskDependency,
 } from "../../src/workflow/task-deps.js";
-import { readTaskHistoryAll } from "../../src/workflow/task-history.js";
-import { readTaskLedger } from "../../src/workflow/task-store.js";
+import { readTaskHistoryAll, appendTaskHistory } from "../../src/workflow/task-history.js";
+import { recordTaskWorktreeDroppedUnmergedForHost, type DependencyReconcileHooks } from "../../src/workflow/tasks/dependencies.js";
+import { readTaskLedger, type TaskStoreMutation } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -733,4 +736,80 @@ it("Manager member_rpc batch dependsOn + disk get_task visibility + delta [WAITI
 	expect(f2).toBe("");
 	const standaloneReady = formatReadyQueue({ owner: "lead", team: rt.team, tasks: waitingTasks, now });
 	expect(standaloneReady).toContain("[WAITING DEPENDENCY]\n  t-down \u2192 t-up merged");
+});
+
+it("worktree drop stamp falls back to the history patch when the ledger mutate is not applied", () => {
+	const dir = mkdtempSync(join(tmpdir(), "task-deps-drop-stamp-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	const taskId = "t-drop-busy";
+	const at = 1_700_000_000_000;
+	// The task already has an archived history row (e.g. an earlier closed round) while its ledger row is still open.
+	appendTaskHistory(paths, {
+		version: 1,
+		taskId,
+		assigner: "boss",
+		assignerLabel: "boss",
+		target: "w1",
+		targetLabel: "W1",
+		targetRole: "worker",
+		department: "",
+		text: "Upstream round whose worktree was dropped",
+		outcome: "done",
+		createdAt: 1,
+		finishedAt: at - 1_000,
+		durationMs: 1,
+		closedBy: "boss",
+		closedByLabel: "boss",
+		reportPath: join(dir, "report.md"),
+	});
+	const openRow: AssignedTaskRecord = {
+		taskId,
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "Reopened upstream round",
+		state: "active",
+		reportPath: join(dir, "report.md"),
+		createdAt: 1,
+	};
+	const openTasks = new Map<string, AssignedTaskRecord>([[taskId, openRow]]);
+	let callbackRuns = 0;
+	const failNewPending = (): never => {
+		throw new Error("newPendingTask must not be called while stamping a drop");
+	};
+	const hooks: DependencyReconcileHooks = {
+		reloadAssignedTasks: () => {},
+		// Mirrors TaskStore's non-strict write failure (task-store.ts commitOnce): the callback runs once against a
+		// copy of the ledger, memory is never synced and `{applied:false, reason:"write"}` comes back, so the
+		// callback's in-memory stamp is discarded while `stampedOpen` must not suppress the history fallback.
+		mutateAssignedTasks: <T>(mutator: (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => T): TaskStoreMutation<T> => {
+			callbackRuns += 1;
+			const copy = new Map<string, AssignedTaskRecord>();
+			for (const [id, row] of openTasks) copy.set(id, { ...row });
+			mutator(copy, () => {});
+			return { applied: false, reason: "write" };
+		},
+		newPendingTask: failNewPending,
+		queueTask: async () => {},
+	};
+	const host = {
+		closing: false,
+		stopped: false,
+		isPaused: false,
+		paths,
+		assignedTasks: openTasks,
+		taskStore: { readFault: undefined },
+		reload: () => {},
+	} as unknown as RuntimeHost;
+
+	recordTaskWorktreeDroppedUnmergedForHost(host, hooks, taskId, at);
+
+	expect(callbackRuns, "the ledger mutate callback must run exactly once").toBe(1);
+	expect(openTasks.get(taskId)?.droppedUnmergedAt, "an unapplied mutate must not leave a stale in-memory stamp").toBeUndefined();
+	const historyRow = readTaskHistoryAll(paths).find((h) => h.taskId === taskId);
+	expect(
+		historyRow?.droppedUnmergedAt,
+		"an unapplied mutate must still durably stamp droppedUnmergedAt through the history fallback",
+	).toBe(Math.floor(at));
 });
