@@ -605,6 +605,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "attach": {
 			// Report M12: attach means "attach to the existing view" and should not wipe the task title as a side effect
 			// (it used to call setTask(undefined) first, so one attach and the title was gone).
+			// The receipt promises input goes straight to boss: restore boss focus first (through focusOn so manual
+			// /steward switch and its reload handoff stay intact), otherwise a focused member keeps taking input.
+			if (runtime.focus) runtime.focusOn(undefined);
 			ui.attach();
 			notify(ctx,
 				t(
