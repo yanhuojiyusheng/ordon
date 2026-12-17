@@ -64,9 +64,17 @@ export function formatErrorDetail(error: unknown): string {
 	}
 	if (typeof error === "string") return error.trim();
 	try {
-		return JSON.stringify(error);
+		const json = JSON.stringify(error);
+		if (typeof json === "string") return json;
+		// JSON.stringify returns undefined for Symbol, function, undefined, and objects whose toJSON returns undefined:
+		// falling through to String() keeps formatErrorDetail's contract (always string) so crash-log writes cannot throw.
 	} catch {
+		// BigInt, circular structures, or a throwing toJSON: fall through to String().
+	}
+	try {
 		return String(error);
+	} catch {
+		return "[unserializable value]";
 	}
 }
 
