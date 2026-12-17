@@ -437,6 +437,27 @@ export function handoverWaitBarrierForHost(
 }
 
 /**
+ * Rebuild a barrier release text after `filterLiveBarrierReceipts` dropped stale receipts: keep the `formatBarrierBatch` header
+ * (wait outcome, counts, still-in-flight list) and the trailing `[IN-FLIGHT PROGRESS]` appendix — both belong to no single
+ * receipt — and replace only the merged receipt-body segment with the surviving bodies (mirrors `deliverBarrierBatch` in
+ * runtime-delivery.ts). Dropping them outright sent the boss bare bodies with no wait context.
+ */
+function replaceBarrierBodies(
+	text: string,
+	original: readonly BufferedReceipt[],
+	surviving: readonly BufferedReceipt[],
+): string {
+	const bodiesOf = (items: readonly BufferedReceipt[]): string => items.map((item) => item.text).join("\n\n---\n\n");
+	const merged = bodiesOf(original);
+	if (!merged) return text;
+	const at = text.lastIndexOf(merged);
+	if (at === -1) return bodiesOf(surviving);
+	const header = text.slice(0, at);
+	const tail = text.slice(at + merged.length);
+	return `${header}${bodiesOf(surviving)}${tail}`;
+}
+
+/**
  * Deliver the aggregated text of a released barrier (settle/timeout/stop settle) and settle the versioned markers of every receipt it carried,
  * but only once the text really left this process (boss: handed to the durable boss queue; member: inserted or written to the durable handover book).
  * Delivery verdict for a released barrier entry; `unroutable` keeps the merged receipts' markers set for the next recovery.
@@ -454,9 +475,7 @@ export function deliverBarrierReleaseForHost(
 	const effectiveText =
 		filtered.dropped.length === 0
 			? entry.text
-			: activeCollected.length === 1
-				? activeCollected[0]!.text
-				: activeCollected.map((item) => item.text).join("\n\n---\n\n");
+			: replaceBarrierBodies(entry.text, entry.collected, activeCollected);
 	const receipts = hooks.barrierReceiptsDone(activeCollected);
 	const mergedParts: QueuedFollowUp[] | undefined =
 		activeCollected.length > 1
