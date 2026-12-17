@@ -475,13 +475,23 @@ function globToRegExp(pattern: string): RegExp {
 	return new RegExp(regex, "i");
 }
 
-const DOC_FILE_RE = /(?:^|\/)(?:README|CHANGELOG|HISTORY|CONTRIBUTING|LICENSE|NOTICE|AGENTS)(?:\.[^/]+)?$|\.(?:md|mdx|txt|rst|adoc)$/i;
+// Genuine documentation only: doc extensions are accepted anywhere, and the well-known doc basenames
+// only match at repo root when extensionless or using a doc extension (already covered by `DOC_EXT_RE`).
+// Files under `docs/` are exempt only for doc/media assets: executable, script, and config extensions
+// (e.g. `.sh`, `.ts`, `.json`) are never treated as documentation even inside `docs/`.
+const DOC_EXT_RE = /\.(?:md|mdx|txt|rst|adoc)$/i;
+const DOC_FILE_RE = new RegExp(
+	`${DOC_EXT_RE.source}|^(?:README|CHANGELOG|HISTORY|CONTRIBUTING|LICENSE|NOTICE|AGENTS)$`,
+	"i",
+);
 const DOC_DIR_RE = /^docs\//i;
+const DOC_DIR_ASSET_RE = /\.(?:md|mdx|txt|rst|adoc|png|jpe?g|gif|webp|svg|ico|bmp|avif|pdf)$/i;
 
 export function isDocPath(filePath: string): boolean {
 	const norm = normalizeRepoRelPath(filePath);
 	if (!norm) return false;
-	return DOC_DIR_RE.test(norm) || DOC_FILE_RE.test(norm);
+	if (DOC_DIR_RE.test(norm)) return DOC_DIR_ASSET_RE.test(norm);
+	return DOC_FILE_RE.test(norm);
 }
 
 /**

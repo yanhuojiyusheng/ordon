@@ -12,6 +12,7 @@ import { parseSettingCliAssignment } from "../../src/tui/settings.js";
 import {
 	evaluateReviewExemption,
 	formatAcceptanceCard,
+	isDocPath,
 	normalizeTaskAcceptanceStrict,
 	resolveEffectiveReviewMode,
 	shouldRunAcceptancePipeline,
@@ -168,6 +169,49 @@ it("acceptance pure helpers: strict normalization, review exemptions, and [ACCEP
 	expect(card).toContain("none");
 	expect(card).toContain("Ready to merge");
 	expect(card).toContain('finish_task({ taskId: "t-108", merge: true })');
+});
+
+it("isDocPath and docs-only exemption match genuine documentation only, never code under docs/", () => {
+	for (const docPath of [
+		"README.md",
+		"CHANGELOG",
+		"LICENSE",
+		"AGENTS.md",
+		"docs/guide.md",
+		"docs/notes.txt",
+		"docs/images/arch.png",
+		"docs\\diagram.svg",
+	]) {
+		expect(isDocPath(docPath), docPath).toBe(true);
+	}
+	for (const codePath of [
+		"src/README.ts",
+		"AGENTS.json",
+		"LICENSE.sh",
+		"docs/scripts/deploy.sh",
+		"docs/config.json",
+		"docs/tool.py",
+		"README.ts",
+		"nested/README",
+	]) {
+		expect(isDocPath(codePath), codePath).toBe(false);
+	}
+
+	const docsOnlyPolicy: AcceptancePolicyConfig = {
+		defaultReview: "auto",
+		exemptDocsOnly: true,
+		exemptMaxLines: 0,
+		exemptMaxFiles: 0,
+	};
+	expect(
+		evaluateReviewExemption(["README.md", "docs/guide.md", "CHANGELOG", "docs/notes.txt"], { files: 4, added: 40, deleted: 5 }, docsOnlyPolicy),
+	).toEqual({ exempt: true, reason: "docs-only" });
+	for (const codeFiles of [["src/README.ts"], ["AGENTS.json"], ["LICENSE.sh"], ["docs/scripts/deploy.sh"], ["docs/guide.md", "docs/config.json"]]) {
+		expect(
+			evaluateReviewExemption(codeFiles, { files: codeFiles.length, added: 40, deleted: 5 }, docsOnlyPolicy),
+			codeFiles.join(","),
+		).toEqual({ exempt: false });
+	}
 });
 
 it("config and settings CLI persist acceptance policy fields", () => {
