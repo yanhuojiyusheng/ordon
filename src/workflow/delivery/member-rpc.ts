@@ -1410,14 +1410,15 @@ export async function executeDelegateForHost(
 			const itemTarget = String(rawItem.target ?? "").trim();
 			const itemGoal = String(rawItem.goal ?? rawItem.task ?? "");
 			const itemReviewOf = rawItem.reviewOf?.trim() || undefined;
+			const itemIndependent = rawItem.independent === true;
 			if (!itemTarget) {
 				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: "", ok: false, text: "create_task requires a non-empty target." };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
 				continue;
 			}
-			if (!itemGoal.trim() && !itemReviewOf) {
-				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf)." };
+			if (!itemGoal.trim() && !itemReviewOf && !itemIndependent) {
+				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf / independent: true)." };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
 				continue;
