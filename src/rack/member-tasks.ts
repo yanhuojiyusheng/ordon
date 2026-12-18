@@ -495,13 +495,15 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 		};
 		const rawDepts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
 		const members = rawTeam?.members ?? {};
-		// Legacy team.json can carry padded department fields: canonicalize name/parent before building the lookup map
-		// so legacy padded names still match trimmed member.department and task assignerDepartment keys.
+		// Legacy team.json can carry padded department fields: canonicalize name/parent/manager before building the
+		// lookup map so legacy padded names still match trimmed member.department and task assignerDepartment keys;
+		// a blank manager counts as no manager (same as the foreground roster loader).
 		const depts = rawDepts
 			.map((d) => ({
 				...d,
 				name: typeof d.name === "string" ? d.name.trim() : "",
 				parent: typeof d.parent === "string" ? d.parent.trim() : undefined,
+				manager: typeof d.manager === "string" ? d.manager.trim() : "",
 			}))
 			.filter((d) => d.name);
 		const deptMap = new Map(depts.map((d) => [d.name, d]));
@@ -1244,9 +1246,10 @@ function formatDiskMemberProfiles(
 		if (!d || typeof d.name !== "string") continue;
 		const name = d.name.trim();
 		if (!name) continue;
+		const manager = typeof d.manager === "string" ? d.manager.trim() : "";
 		depts.push({
 			name,
-			...(typeof d.manager === "string" ? { manager: d.manager } : {}),
+			...(manager ? { manager } : {}),
 			...(typeof d.parent === "string" ? { parent: d.parent.trim() } : {}),
 		});
 	}
