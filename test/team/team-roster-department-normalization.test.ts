@@ -53,7 +53,7 @@ it("loadTeam trims padded dissolvedDep keys, merges conflicts to the latest time
 		dissolvedDep: {
 			" Research ": 200,
 			"Research": 100,
-			" 研发部 ": 300,
+			" Analytics ": 300,
 			" Ops ": 400,
 			"   ": 500,
 			" constructor ": 600,
@@ -61,9 +61,9 @@ it("loadTeam trims padded dissolvedDep keys, merges conflicts to the latest time
 	});
 
 	expect(paddedFirst.team.dissolvedDep?.["Research"]).toBe(200);
-	expect(paddedFirst.team.dissolvedDep?.["研发部"]).toBe(300);
+	expect(paddedFirst.team.dissolvedDep?.["Analytics"]).toBe(300);
 	expect(paddedFirst.team.dissolvedDep?.["Ops"]).toBe(400);
-	expect(Object.keys(paddedFirst.team.dissolvedDep ?? {}).sort()).toEqual(["Ops", "Research", "constructor", "研发部"]);
+	expect(Object.keys(paddedFirst.team.dissolvedDep ?? {}).sort()).toEqual(["Analytics", "Ops", "Research", "constructor"]);
 	expect(Object.hasOwn(paddedFirst.team.dissolvedDep ?? {}, " Research ")).toBe(false);
 	expect(Object.hasOwn(paddedFirst.team.dissolvedDep ?? {}, "   ")).toBe(false);
 	expect(paddedFirst.warnings.some((text) => text.includes("blank department name"))).toBe(true);
