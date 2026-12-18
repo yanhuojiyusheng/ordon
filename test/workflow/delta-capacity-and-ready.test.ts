@@ -454,6 +454,7 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 		},
 	});
 	runtimes.push(rt);
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	rt.pool.insert = async (member, text) => {

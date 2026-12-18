@@ -349,6 +349,8 @@ export interface StewardConfig {
 	 * - `queue` — everything waits for this turn to end before reaching boss (pi's followUp semantics).
 	 */
 	bossDelivery: BossDelivery;
+	/** Model-facing dynamic feedback density for Boss & Manager receipt footers (`minimal` | `compact` | `normal` | `verbose`; default `"compact"`). */
+	agentFeedback: AgentFeedbackLevel;
 	/** Default model configured per role (e.g. `{ worker: "openai/gpt-5-mini", reviewer: "anthropic/claude-opus-4-5" }`). */
 	roleModels?: Partial<Record<MemberRole, string>>;
 	/** Default thinking level configured per role (e.g. `{ worker: "low", reviewer: "high" }`). */
@@ -402,6 +404,21 @@ export interface MemberCompactionConfig {
 export type StewardLanguage = "en" | "zh";
 
 /** How receipts are delivered. */
+/**
+ * Model-facing dynamic feedback density for outbound receipt footers (shared by Boss and Department Managers).
+ *
+ * - `minimal`: L1 critical alerts only (`[Tail-alert]`, blockers/failures/stalls in body); zero footer capacity/queues/hints.
+ * - `compact` (default): L1 immediate + L2 de-duplicated (omits tasks already in receipt body, drops redundant `[READY Δ]` when `[DECISIONS]` renders, omits `[Next]` when body carries `[next]`, hides `[Org Hint]`, shows `[Capacity]` only when scheduling context exists).
+ * - `normal`: incremental `[Capacity]` + `[READY Δ]` + `[DECISIONS]` + `[Hint]`/`[Org Hint]` + `[Next]` + `[Tail-alert]`.
+ * - `verbose`: always full `[Capacity]` (with idle names), full `[READY]`, `[DECISIONS]`, and all hints.
+ */
+export const AGENT_FEEDBACK_LEVELS = ["minimal", "compact", "normal", "verbose"] as const;
+export type AgentFeedbackLevel = (typeof AGENT_FEEDBACK_LEVELS)[number];
+
+export function isAgentFeedbackLevel(value: unknown): value is AgentFeedbackLevel {
+	return typeof value === "string" && (AGENT_FEEDBACK_LEVELS as readonly string[]).includes(value);
+}
+
 export type BossDelivery = "auto" | "steer" | "queue";
 
 export const DEFAULT_CONFIG: StewardConfig = {
@@ -419,6 +436,7 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	waitTimeoutMs: 60 * 60_000,
 	notifyCoalesceMs: 3_000,
 	bossDelivery: "auto",
+	agentFeedback: "compact",
 	codemode: true,
 	readonlySandbox: true,
 	cloneInlineTokenLimit: 50_000,

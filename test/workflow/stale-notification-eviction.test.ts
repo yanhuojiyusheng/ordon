@@ -167,6 +167,7 @@ it("boss queues: finish_task eagerly evicts stale deliver notifications, skips e
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -370,6 +371,7 @@ it("rework and talk semantics: rework evicts stale v1 deliver while talk and aut
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -454,6 +456,7 @@ it("wait barrier & manager queues & handover replay: stale receipts are pruned e
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async (member: string, text: string) => {
 		memberInserts.push({ member, text });
@@ -639,6 +642,7 @@ it("evicting an acknowledged bg_complete in a merged batch does not settle the s
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});

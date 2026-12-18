@@ -432,6 +432,7 @@ it("F: on shutdown a manager buffer lands in the real department handover book, 
 		);
 		alignDepartments(team);
 		saveTeam(paths, team);
+		writeFileSync(paths.config, JSON.stringify({ agentFeedback: "normal" }), "utf8");
 
 		// Capture the runtime instance the extension builds internally: ensureRuntime only fires on command/tool paths, so session_start alone never yields it.
 		const started: LooseRuntime[] = [];

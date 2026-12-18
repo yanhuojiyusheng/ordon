@@ -7,6 +7,7 @@ import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus } from "../team/types.js";
 import {
 	createTailAlertWake,
+	extractReceiptPayloadContext,
 	FooterDeltaTracker,
 	formatDecisionsQueue,
 	formatReadyQueue,
@@ -21,6 +22,7 @@ import {
 	type OrgLoadGroupSuggestion,
 	type OrgLoadView,
 	type PendingJobView,
+	type ReceiptPayloadContext,
 	type RootExplorerOpportunityView,
 } from "./capacity.js";
 import { findWriteScopeOverlaps, normalizeWriteScopeList, type ActiveWriteScope } from "./brief.js";
@@ -551,7 +553,7 @@ export class DeliveryController {
 
 	private buildCapacityInput(
 		owner: string,
-		options: { includeDeltaTracker?: boolean; forceFull?: boolean; mergedCount?: number } = {},
+		options: { includeDeltaTracker?: boolean; forceFull?: boolean; mergedCount?: number; payloadContext?: ReceiptPayloadContext } = {},
 	): CapacityInput | undefined {
 		this.host.reloadAssignedTasks();
 		if (this.host.taskStore.readFault !== undefined) {
@@ -652,6 +654,8 @@ export class DeliveryController {
 			...(options.includeDeltaTracker !== false ? { deltaTracker: this.footerDelta } : {}),
 			...(options.forceFull ? { forceFull: true } : {}),
 			...(options.mergedCount !== undefined ? { mergedCount: options.mergedCount } : {}),
+			feedback: this.host.config.agentFeedback,
+			...(options.payloadContext ? { payloadContext: options.payloadContext } : {}),
 		};
 	}
 
@@ -963,9 +967,11 @@ export class DeliveryController {
 			return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 		}
 		try {
+			const payloadContext = extractReceiptPayloadContext(clean);
 			const input = this.buildCapacityInput(owner, {
 				forceFull: options.forceFull,
 				...(options.mergedCount !== undefined ? { mergedCount: options.mergedCount } : {}),
+				payloadContext,
 			});
 			if (!input) return { text: clean, commit: () => {}, release: () => {}, footer: "" };
 			const planned = planCapacityFooter(input);

@@ -2156,7 +2156,9 @@ export default function (pi: ExtensionAPI) {
 				content: event.content,
 			};
 			const reminder =
-				bossPlanReminder.maybeBuildReminder(reminderEvent, () => {
+				activeRuntime.config.agentFeedback === "minimal"
+					? undefined
+					: bossPlanReminder.maybeBuildReminder(reminderEvent, () => {
 					const bossTasks = activeRuntime
 						.assignedTasksOf("boss")
 						.filter((t) => t.state === "active" || t.state === "queued");

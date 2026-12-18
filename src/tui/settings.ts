@@ -36,7 +36,10 @@ import type { ConfigPatch, ConfigScope } from "../project/config.js";
 import { ALL_LOADED_SKILLS_WILDCARD, normalizeSkillNames, THINKING_LEVELS } from "../rack/model-spec.js";
 import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/index.js";
 import {
+	AGENT_FEEDBACK_LEVELS,
+	isAgentFeedbackLevel,
 	isThinkingLevel,
+	type AgentFeedbackLevel,
 	type BossDelivery,
 	type MemberRole,
 	type StewardConfig,
@@ -2208,6 +2211,17 @@ export class StewardSettingsComponent extends Container {
 				values: ["auto", "steer", "queue"],
 			},
 			{
+				id: "agentFeedback",
+				label: pickLang(lang, { en: "Agent Feedback Density", zh: "模型动态反馈密度" }),
+				description:
+					pickLang(lang, {
+						en: "minimal: alerts only; compact (default): deduplicated decision footers; normal: incremental delta + hints; verbose: full snapshots",
+						zh: "minimal：仅关键告警；compact（默认）：去重精简决策尾部；normal：增量队列与全部提示；verbose：完整快照",
+					}),
+				currentValue: cfg.agentFeedback,
+				values: [...AGENT_FEEDBACK_LEVELS],
+			},
+			{
 				id: "codemode",
 				label: pickLang(lang, { en: "Codemode Sandbox", zh: "全员 Codemode 沙箱" }),
 				description:
@@ -2366,6 +2380,7 @@ export class StewardSettingsComponent extends Container {
 		this.settingsList.updateValue("acceptance.defaultReview", cfg.acceptance.defaultReview);
 		this.settingsList.updateValue("acceptance.exemptDocsOnly", cfg.acceptance.exemptDocsOnly ? "true" : "false");
 		this.settingsList.updateValue("bossDelivery", cfg.bossDelivery);
+		this.settingsList.updateValue("agentFeedback", cfg.agentFeedback);
 		this.settingsList.updateValue("codemode", cfg.codemode ? "true" : "false");
 		this.settingsList.updateValue("readonlySandbox", cfg.readonlySandbox ? "true" : "false");
 		this.settingsList.updateValue("roleModels", summarizeModelOverrides(cfg, lang));
@@ -2411,6 +2426,11 @@ export class StewardSettingsComponent extends Container {
 				return;
 			case "bossDelivery":
 				this.applyAndSync({ bossDelivery: newValue as BossDelivery });
+				return;
+			case "agentFeedback":
+				if (isAgentFeedbackLevel(newValue)) {
+					this.applyAndSync({ agentFeedback: newValue as AgentFeedbackLevel });
+				}
 				return;
 			case "codemode":
 				this.applyAndSync({ codemode: newValue === "true" });
@@ -2508,6 +2528,18 @@ export function parseSettingCliAssignment(
 				};
 			}
 			return { ok: true, patch: { bossDelivery: val }, display: `bossDelivery = ${val}` };
+		}
+		case "agentFeedback": {
+			if (!isAgentFeedbackLevel(val)) {
+				return {
+					ok: false,
+					message: pickLang(lang, {
+						en: "agentFeedback must be minimal | compact | normal | verbose",
+						zh: "agentFeedback 仅支持 minimal | compact | normal | verbose",
+					}),
+				};
+			}
+			return { ok: true, patch: { agentFeedback: val }, display: `agentFeedback = ${val}` };
 		}
 		case "codemode":
 		case "readonlySandbox": {
@@ -3053,7 +3085,7 @@ export function parseSettingCliAssignment(
 				};
 			}
 			const supportedList =
-				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
+				"language / memberCompaction.bili / memberCompaction.triggerRatio / memberCompaction.maxTokens / acceptance.defaultReview / acceptance.exemptDocsOnly / acceptance.exemptMaxLines / acceptance.exemptMaxFiles / acceptance.defaultAutoReworkMaxRounds / acceptance.exemptGlobs / cloneInlineTokenLimit / bossDelivery / agentFeedback / codemode / readonlySandbox / roleModels.<role> / managerModels.<level> / roleThinking.<role> / managerThinking.<level> / roleSkills.<role> / managerSkills.<level> / maxTeamSize / maxDepartmentDepth / directSpanRemindThreshold / rackSize / stallTimeoutMs / taskTimeoutMs / maxTaskDurationMs / waitTimeoutMs / notifyCoalesceMs / view.motion / view.ascii";
 			return {
 				ok: false,
 				message:
@@ -3093,6 +3125,7 @@ export function formatSettingsSummary(cfg: StewardConfig, configPath: string): s
 		...(cfg.acceptance.exemptGlobs?.length ? [`  acceptance.exemptGlobs          ${cfg.acceptance.exemptGlobs.join(", ")}`] : []),
 		`  cloneInlineTokenLimit           ${formatTokenCount(cfg.cloneInlineTokenLimit, "50k")}`,
 		`  bossDelivery                    ${cfg.bossDelivery}`,
+		`  agentFeedback                   ${cfg.agentFeedback}`,
 		`  codemode                        ${cfg.codemode}`,
 		`  readonlySandbox                 ${cfg.readonlySandbox}`,
 		`  roleModels / managerModels      ${summarizeModelOverrides(cfg, lang)}`,

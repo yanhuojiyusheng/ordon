@@ -7,7 +7,7 @@
  */
 
 import { actingSuperiorOfDepartment, childDepartments } from "../team/department.js";
-import type { Department, Member, Team } from "../team/types.js";
+import type { AgentFeedbackLevel, Department, Member, Team } from "../team/types.js";
 import { compactAcceptanceEvidence, type TaskAcceptanceState } from "./acceptance.js";
 import { extractTaskGoal } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
@@ -221,6 +221,34 @@ export interface OrgLoadView {
 	suggestedGroups?: OrgLoadGroupSuggestion[];
 }
 
+/** Context extracted from an outbound receipt body so compact footers never echo tasks or `[next]` hints already shown above. */
+export interface ReceiptPayloadContext {
+	/** Task IDs already featured as primary cards/headers inside the receipt body. */
+	coveredTaskIds?: readonly string[];
+	/** True when the receipt body already includes an inline `[next]` or `Available actions:` recommendation. */
+	hasInlineNext?: boolean;
+}
+
+const ACCEPT_CARD_TASK_RE = /^\[ACCEPT(?: BLOCKED)?\]\s+([A-Za-z0-9._-]+)/gm;
+const RECEIPT_HEADER_TASK_RE = /^\[(?:deliver|reply|report|STALLED)[^\n]*?\(task\s+([A-Za-z0-9._-]+)/gm;
+const INLINE_NEXT_RE = /^(?:\[next\]\s+|Available actions:)/m;
+
+/** Extract primary covered `taskId`s and inline `[next]` presence from an outbound receipt payload for self-echo suppression. */
+export function extractReceiptPayloadContext(payload: string): ReceiptPayloadContext {
+	const ids = new Set<string>();
+	for (const re of [ACCEPT_CARD_TASK_RE, RECEIPT_HEADER_TASK_RE]) {
+		re.lastIndex = 0;
+		for (let match = re.exec(payload); match; match = re.exec(payload)) {
+			if (match[1]) ids.add(match[1]);
+		}
+	}
+	const hasInlineNext = INLINE_NEXT_RE.test(payload);
+	return {
+		...(ids.size > 0 ? { coveredTaskIds: [...ids] } : {}),
+		...(hasInlineNext ? { hasInlineNext: true } : {}),
+	};
+}
+
 export interface CapacityInput {
 	/** Recipient of the outbound wake-up message (`"boss"` or a `manager` member name). */
 	owner: string;
@@ -243,6 +271,10 @@ export interface CapacityInput {
 	forceFull?: boolean;
 	/** Number of notifications merged into this outbound wake (`>= 2` triggers compact `[DECISIONS]` summary attachment). */
 	mergedCount?: number;
+	/** Model-facing feedback density (`minimal` | `compact` | `normal` | `verbose`). Defaults to `"normal"` when omitted in standalone calls; runtime passes `config.agentFeedback` (`"compact"` default). */
+	feedback?: AgentFeedbackLevel;
+	/** Optional outbound receipt body context used under `compact` to suppress self-echoing the same task/action. */
+	payloadContext?: ReceiptPayloadContext;
 }
 
 /**
@@ -1369,6 +1401,7 @@ function renderReadyDeltaBlock(
 	rows: { blocked: readonly ReadyQueueRow[]; accept: readonly ReadyQueueRow[]; reviewing: readonly ReadyQueueRow[] },
 	prevReady: ReadonlyMap<string, ReadyItemSnapshot>,
 	maxRows: number,
+	suppressTaskIds?: ReadonlySet<string>,
 ): string {
 	const currentIds = new Set<string>();
 	const deltaLines: string[] = [];
@@ -1379,6 +1412,7 @@ function renderReadyDeltaBlock(
 			currentIds.add(row.taskId);
 			const prev = prevReady.get(row.taskId);
 			if (!prev || prev.bucket !== row.bucket || prev.fingerprint !== row.fingerprint) {
+				if (suppressTaskIds?.has(row.taskId)) continue;
 				deltaLines.push(`  + ${READY_BUCKET_TAG[row.bucket]}  ${row.line.trimStart()}`);
 			}
 		}
@@ -2041,7 +2075,14 @@ function normalizeCapacityTasks(input: CapacityInput): CapacityTaskView[] {
  */
 export function planCapacityFooter(input: CapacityInput): { footer: string; commit: () => void; release: () => void } {
 	const noop = () => {};
-	const { owner, team, alertTracker, deltaTracker, forceFull = false } = input;
+	const { owner, team, alertTracker, deltaTracker } = input;
+	const feedback: AgentFeedbackLevel = input.feedback ?? "normal";
+	const forceFull = Boolean(input.forceFull) || feedback === "verbose";
+	const coveredSet =
+		feedback === "compact" && !forceFull && input.payloadContext?.coveredTaskIds?.length
+			? new Set(input.payloadContext.coveredTaskIds)
+			: undefined;
+	const hasInlineNext = Boolean(feedback === "compact" && !forceFull && input.payloadContext?.hasInlineNext);
 	const now = input.now ?? Date.now();
 	const computed = computeCapacitySummary(input);
 	if (!computed) return { footer: "", commit: noop, release: noop };
@@ -2069,9 +2110,19 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		includeReportSnippet: false,
 	});
 	const nextReadyMap = readySnapshotMapOf(readyRows);
-	const readyBlock = prevBaseline
-		? renderReadyDeltaBlock(readyRows, prevBaseline.readyItems, READY_FOOTER_MAX_ROWS)
-		: renderReadyBlock(readyRows, READY_FOOTER_MAX_ROWS, false);
+	const displayReadyRows = coveredSet
+		? {
+				blocked: readyRows.blocked.filter((r) => !coveredSet.has(r.taskId)),
+				accept: readyRows.accept.filter((r) => !coveredSet.has(r.taskId)),
+				reviewing: readyRows.reviewing.filter((r) => !coveredSet.has(r.taskId)),
+			}
+		: readyRows;
+	const rawReadyBlock =
+		feedback === "minimal"
+			? ""
+			: prevBaseline
+				? renderReadyDeltaBlock(readyRows, prevBaseline.readyItems, READY_FOOTER_MAX_ROWS, coveredSet)
+				: renderReadyBlock(displayReadyRows, READY_FOOTER_MAX_ROWS, false);
 
 	// 4) Evaluate role-aware, edge/cooldown-gated `[Tail-alert]`
 	const directIdleWorkers = directBuckets.worker.idle;
@@ -2346,7 +2397,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		},
 	);
 	let reviewerHintApplicable = false;
-	if (!alertLine && deliveredWorktrees.length > 0) {
+	if (feedback !== "minimal" && !alertLine && deliveredWorktrees.length > 0) {
 		const directIdleReviewers = [
 			...directBuckets.reviewer.idle,
 			...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.reviewer.idle),
@@ -2387,6 +2438,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// any explorer task is open or completed under the current root task.
 	let explorerHintApplicable = false;
 	if (
+		feedback !== "minimal" &&
 		!alertLine &&
 		!reviewerHintApplicable &&
 		!hintLine &&
@@ -2478,7 +2530,14 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// yields to `[Tail-alert]`, Reviewer `[Hint]`, and Explorer `[Hint]`, and fires before static 10-person span caps
 	// when parallel worktrees, pending decisions, scope overlaps, dependencies, or reworks push direct coordination load high.
 	let orgHintApplicable = false;
-	if (!alertLine && !reviewerHintApplicable && !explorerHintApplicable && !hintLine && input.orgLoad) {
+	if (
+		(feedback === "normal" || feedback === "verbose") &&
+		!alertLine &&
+		!reviewerHintApplicable &&
+		!explorerHintApplicable &&
+		!hintLine &&
+		input.orgLoad
+	) {
 		const load = input.orgLoad;
 		const canSubdivide = load.depth < load.maxDepartmentDepth && load.directStaffCount >= 4;
 		const highParallelLoad =
@@ -2521,8 +2580,16 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// unchanged wakes stay 0 bytes; offloads wake-up priority & wrap-up checklists from static system prompts).
 	// Yields to state predicates (`*HintApplicable`), not merely rendered `hintLine`, so deduped hints never let
 	// lower-priority `[Next]` lines leak onto an unchanged wake.
+	const totalBusyInScope =
+		directBuckets.worker.busy.length +
+		directBuckets.reviewer.busy.length +
+		directBuckets.explorer.busy.length +
+		childSummaries.reduce((sum, s) => sum + s.totalBusyStaff, 0);
+	const uncoveredBlockedCount = displayReadyRows.blocked.length;
+	const uncoveredAcceptCount = displayReadyRows.accept.length;
+
 	let nextLine = "";
-	if (!alertLine) {
+	if (feedback !== "minimal" && !alertLine) {
 		const reserveNext = (keys: readonly string[]): boolean => {
 			if (!deltaTracker) return true;
 			const reserved = deltaTracker.reserveHintEdges(keys, now);
@@ -2530,11 +2597,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			hintReserved = [...hintReserved, ...reserved];
 			return true;
 		};
-		const totalBusyInScope =
-			directBuckets.worker.busy.length +
-			directBuckets.reviewer.busy.length +
-			directBuckets.explorer.busy.length +
-			childSummaries.reduce((sum, s) => sum + s.totalBusyStaff, 0);
 		const hasOpenSubtasks = taskList.some((t) => t.target !== "boss");
 		const higherHintApplicable = reviewerHintApplicable || explorerHintApplicable || orgHintApplicable;
 
@@ -2552,19 +2614,20 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			if (reserveNext([key])) {
 				nextLine = `[Next] All subtasks under root ${opp.rootTaskId} are closed — run final verification if needed, close root via finish_task, and report conclusion, key changes, trade-offs, and verification.`;
 			}
-		} else if (readyRows.blocked.length > 0) {
+		} else if (readyRows.blocked.length > 0 && (!hasInlineNext || uncoveredBlockedCount > 0)) {
 			const keys = readyRows.blocked.map((b) => `${owner}\0next-blocked\0${b.taskId}:${b.line}`);
 			if (reserveNext(keys)) {
 				nextLine =
 					"[Next] Unblock BLOCKED first — use rework_task for P0/P1 failures, or update_task to expand writeScope on scope blockers.";
 			}
-		} else if (!higherHintApplicable && awaitingAcceptance.length > 0 && totalIdleWorkersInScope >= 1) {
+		} else if (!hasInlineNext && !higherHintApplicable && awaitingAcceptance.length > 0 && totalIdleWorkersInScope >= 1) {
 			const keys = awaitingAcceptance.map((t) => `${owner}\0next-accept\0${t.taskId}:v${t.deliverableVersion ?? 0}`);
 			if (reserveNext(keys)) {
 				nextLine =
 					"[Next] Land-and-Split: merge verified P0/P1 via finish_task({ ..., merge: true }) now; split non-blocking P2/docs into fresh tasks for idle workers.";
 			}
 		} else if (
+			!hasInlineNext &&
 			!higherHintApplicable &&
 			awaitingAcceptance.length === 0 &&
 			totalIdleWorkersInScope === 0 &&
@@ -2592,11 +2655,23 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		unreviewedAcceptCount > 0 ||
 		Boolean(alertLine) ||
 		Boolean(hintLine);
-	const capacityLine = capacityChanged ? renderCapacityLine(showIdleNames) : "";
+	const allowCapacityLine =
+		feedback === "minimal"
+			? false
+			: feedback === "compact"
+				? Boolean(
+						forceFull ||
+							alertLine ||
+							reviewerHintApplicable ||
+							uncoveredBlockedCount > 0 ||
+							(capacityChanged && (uncoveredAcceptCount > 0 || totalBusyInScope > 0 || hasRunningBg)),
+					)
+				: capacityChanged;
+	const capacityLine = allowCapacityLine ? renderCapacityLine(showIdleNames) : "";
 	const waitingDepsSig = readyRows.waitingDeps.map((w) => w.line).join("\n");
 	const waitingDepsChanged = !prevBaseline || waitingDepsSig !== prevBaseline.waitingDepsSig;
 	const waitingDepsBlock =
-		readyRows.waitingDeps.length > 0 && (waitingDepsChanged || forceFull)
+		feedback !== "minimal" && readyRows.waitingDeps.length > 0 && (waitingDepsChanged || forceFull)
 			? renderWaitingDependencyBlock(readyRows.waitingDeps, READY_FOOTER_MAX_ROWS)
 			: "";
 
@@ -2612,12 +2687,15 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		decisionsView.mergeReady.length + decisionsView.rework.length + decisionsView.needsDecision.length;
 	const mergedCount = input.mergedCount ?? 1;
 	const shouldShowDecisions =
+		feedback !== "minimal" &&
 		mergedCount >= 2 &&
 		actionableDecisionCount >= 1 &&
 		(!prevBaseline || decisionsView.signature !== prevBaseline.decisionsSig || forceFull);
 	const decisionsBlock = shouldShowDecisions
 		? renderDecisionsBlock(decisionsView, { maxRows: READY_FOOTER_MAX_ROWS, showWhenEmpty: false })
 		: "";
+	// In `compact`, `[DECISIONS]` already supersedes `[READY Δ]` for batched wakes so tasks are never listed twice.
+	const readyBlock = feedback === "compact" && decisionsBlock ? "" : rawReadyBlock;
 
 	const footerLines: string[] = [];
 	if (capacityLine) footerLines.push(capacityLine);

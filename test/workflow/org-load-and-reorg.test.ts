@@ -607,6 +607,7 @@ describe("coordination-load [Org Hint] and deterministic grouping suggestions", 
 		saveTeam(paths, team);
 
 		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		rt.config.agentFeedback = "normal";
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.runTask = async () => new Promise(() => {});

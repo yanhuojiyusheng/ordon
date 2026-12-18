@@ -2,8 +2,10 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
 	DEFAULT_CONFIG,
+	isAgentFeedbackLevel,
 	isThinkingLevel,
 	type AcceptancePolicyConfig,
+	type AgentFeedbackLevel,
 	type BossDelivery,
 	type MemberRole,
 	type StewardConfig,
@@ -375,6 +377,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 			raw.bossDelivery === "queue" || raw.bossDelivery === "steer" || raw.bossDelivery === "auto"
 				? raw.bossDelivery
 				: base.bossDelivery,
+		agentFeedback: isAgentFeedbackLevel(raw.agentFeedback) ? raw.agentFeedback : base.agentFeedback,
 		codemode: typeof raw.codemode === "boolean" ? raw.codemode : base.codemode,
 		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
 		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
@@ -485,6 +488,7 @@ export type ConfigScope = "project" | "global" | "team";
 export interface ConfigPatch {
 	language?: StewardLanguage;
 	bossDelivery?: BossDelivery;
+	agentFeedback?: AgentFeedbackLevel;
 	codemode?: boolean;
 	readonlySandbox?: boolean;
 	cloneInlineTokenLimit?: number;
@@ -587,6 +591,7 @@ function applyConfigPatch(
 	const scalarKeys = [
 		"language",
 		"bossDelivery",
+		"agentFeedback",
 		"codemode",
 		"readonlySandbox",
 		"cloneInlineTokenLimit",

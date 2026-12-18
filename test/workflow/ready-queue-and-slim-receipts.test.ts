@@ -231,6 +231,7 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 		},
 	});
 	trackRuntime(rt);
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.releaseMemberDir = async () => {};

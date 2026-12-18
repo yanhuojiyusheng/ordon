@@ -418,6 +418,7 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
@@ -1164,6 +1165,7 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	// A member turn that never finishes: the task stays `active` with its `run.started` stamp, exactly like a long tail.
@@ -1447,6 +1449,7 @@ it("runtime tail-alert wake: a due wake that renders no alert retries at a bound
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -1501,6 +1504,7 @@ it("runtime tail-alert wake: a manager-dispatched task with no boss-bound messag
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -1539,6 +1543,7 @@ it("runtime tail-alert wake: a refused wake retries with backoff and leaves the 
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -1599,6 +1604,7 @@ it("runtime delivery: a refused boss delivery releases the alert lease so a late
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
@@ -1660,6 +1666,7 @@ it("runtime delivery: a failed manager insert and follow-up flush replay the han
 	saveTeam(paths, team);
 
 	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-cap-handover", idleCoalesceMs: 0, deliverToBoss: () => true });
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	// The manager rack is offline: every delivery to `dev-lead` fails, so both the direct receipt and the batched flush fall back
@@ -1783,6 +1790,7 @@ it("runtime tail-alert wake: defers while boss is running, skips auto-wake on ab
 			return true;
 		},
 	});
+	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
