@@ -1843,11 +1843,12 @@ export class StewardRuntime {
 		const resolved = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 		const allowedSkills = resolveMemberSkillsConfig(member, this.config, this.team);
 		this.pool.bindGeneration(member.name, member.generation ?? 1);
+		const dept = departmentOf(member);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
 			up: upOf(this.team, member),
-			department: member.department,
-			parentDepartment: member.department ? (parentOf(this.team, member.department) ?? "") : "",
+			department: dept,
+			parentDepartment: dept ? (parentOf(this.team, dept) ?? "") : "",
 			...(resolved.model ? { model: resolved.model } : {}),
 			...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
 			skills: allowedSkills,
