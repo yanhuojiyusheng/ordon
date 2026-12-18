@@ -226,6 +226,13 @@ export function describeTool(tool: string, args: unknown): string {
 			detail = [action, name, manager ? `(${manager})` : undefined].filter(Boolean).join(" ") || undefined;
 			break;
 		}
+		case "pool": {
+			const action = pick("action");
+			const name = pick("name");
+			const role = pick("role");
+			detail = [action, name, role ? `(${role})` : undefined].filter(Boolean).join(" ") || undefined;
+			break;
+		}
 		case "deliver": {
 			const taskId = pick("taskId");
 			const summary = pick("summary");

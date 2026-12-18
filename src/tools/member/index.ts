@@ -11,6 +11,7 @@ import { createMemberGetTaskTool } from "./get-task.ts";
 import { createHireTool } from "./hire.ts";
 import { createNoteTool } from "./note.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "./plan.ts";
+import { createMemberPoolTool } from "./pool.ts";
 import { createReportTool } from "./report.ts";
 import type { CallHostRpc, EmitMemberEvent } from "./request.ts";
 import { createMemberReworkTaskTool } from "./rework-task.ts";
@@ -64,6 +65,7 @@ export function createMemberTools(
 		...(tools.includes("worktree") ? [createMemberWorktreeTool(generation, role, emit, callHost)] : []),
 		...(tools.includes("bg_task") ? [createMemberBgTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
+		...(tools.includes("pool") ? [createMemberPoolTool(generation, emit, callHost)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),

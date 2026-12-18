@@ -73,6 +73,12 @@ export interface DispatchInsertOptions {
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
 	brief?: TaskBrief;
+	/** Originating pool name when this task was claimed from a homogeneous `MemberPool`. */
+	pool?: string;
+	/** Optional parent live workflow id. */
+	workflowId?: string;
+	/** Optional node id within `workflowId`. */
+	workflowNodeId?: string;
 	/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
 	actorGeneration?: number;
 }
@@ -928,6 +934,9 @@ export async function insertTaskForHost(
 				...(resolvedLineage.parentTaskId ? { parentTaskId: resolvedLineage.parentTaskId } : {}),
 				rootTaskId: resolvedLineage.rootTaskId,
 				...(opts.reviewOf ? { reviewOf: opts.reviewOf } : {}),
+				...(opts.pool ? { pool: opts.pool } : {}),
+				...(opts.workflowId ? { workflowId: opts.workflowId } : {}),
+				...(opts.workflowNodeId ? { workflowNodeId: opts.workflowNodeId } : {}),
 				...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
 				...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
 				...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),

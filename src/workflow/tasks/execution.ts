@@ -192,13 +192,21 @@ export function queueTaskForHost(
 	const tracked = (previous?.catch(() => {}) ?? Promise.resolve())
 		.then(() => hooks.executeTaskBody(taskId, pending, reportPath))
 		.finally(() => {
-			host.armTailAlertWake();
 			hooks.releaseQueueSlot(taskId, pending);
 			if (host.taskPromises.get(taskId) === tracked) host.taskPromises.delete(taskId);
 			if (host.taskQueues.get(target) === tracked) host.taskQueues.delete(target);
 			host.draining.delete(tracked);
+			try {
+				host.armTailAlertWake();
+			} catch {
+				// Tail-alert wake scheduling must never prevent queue cleanup or pool draining.
+			}
 			if (!host.closing && host.team.members[target]?.role === "reviewer" && !host.taskQueues.has(target)) {
 				host.drainWaitingAcceptanceReviewers();
+			}
+			if (!host.closing && !host.taskQueues.has(target)) {
+				const freedPool = host.team.members[target]?.pool;
+				if (freedPool) host.drainPoolQueue(freedPool);
 			}
 		});
 	host.draining.add(tracked);

@@ -21,6 +21,18 @@ import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { resolvePoolInScope } from "../team/pool.js";
+import type { PoolToolParams } from "../tools/pool-schema.js";
+import {
+	drainPoolQueueForHost,
+	enqueueWaitingPoolTaskForHost,
+	handlePoolActionForHost,
+	markTemporaryPoolAutoReleasePending,
+	pickBestIdlePoolMember,
+	sweepTemporaryPoolsForHost,
+	type PoolActionResult,
+	type PoolSchedulerHooks,
+} from "./tasks/pool-scheduler.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
@@ -659,6 +671,9 @@ export class StewardRuntime {
 			releaseTemporaryAfterTask: (target, options) => rt.roster.releaseTemporaryAfterTask(target, options),
 			clearAutoReleasePending: (target) => rt.roster.clearAutoReleasePending(target),
 			sweepDeferredTemporaryReleases: (options) => rt.roster.sweepDeferredTemporaryReleases(options),
+			handlePoolAction: (actor, params, opts) => rt.handlePoolAction(actor, params, opts),
+			drainPoolQueue: (poolName) => rt.drainPoolQueue(poolName),
+			onPoolTaskSettled: (poolName) => rt.onPoolTaskSettled(poolName),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
 			startAcceptancePipeline: (options) => rt.startAcceptancePipeline(options),
 			onLinkedReviewSettledForAcceptance: (options) => rt.onLinkedReviewSettledForAcceptance(options),
@@ -700,6 +715,7 @@ export class StewardRuntime {
 		// A runtime that stays silent (no boss-bound message at all) still has to wake at the next tail-alert crossing.
 		this.delivery.armTailAlertWake("boss");
 		this.tasks.reconcileDependentTasks();
+		this.drainPoolQueue();
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;
 			const generation = "generation" in event ? event.generation : undefined;
@@ -716,6 +732,7 @@ export class StewardRuntime {
 				event.kind === "board" ||
 				event.kind === "worktree" ||
 				event.kind === "dept" ||
+				event.kind === "pool" ||
 				event.kind === "wait_timeout" ||
 				event.kind === "wait_barrier"
 			) {
@@ -742,6 +759,10 @@ export class StewardRuntime {
 					void this.delivery.handleMemberWorktree(actor, event);
 				} else if (event.kind === "dept") {
 					void this.delivery.handleMemberDept(actor, event);
+				} else if (event.kind === "pool") {
+					void this.handlePoolAction(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
+						this.delivery.replyToManager(actor, res.message),
+					);
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, {
 						tasks: event.tasks,
@@ -3426,6 +3447,60 @@ export class StewardRuntime {
 		recoverInterruptedAcceptanceForHost(this.host, this.acceptancePipelineHooks());
 	}
 
+	private poolSchedulerHooks(): PoolSchedulerHooks {
+		return {
+			reloadAssignedTasks: () => {
+				this.tasks.reloadAssignedTasks();
+				return this.assignedTasks;
+			},
+			mutateAssignedTasks: (mutate, opts) => this.tasks.mutateAssignedTasks(mutate, opts),
+			newPendingTask: (target, text, assigner, sender, isolate, files, readOnly, writeScope) =>
+				this.tasks.newPendingTask(target, text, assigner, sender, isolate, files, readOnly, writeScope),
+			queueTask: (taskId, pending, reportPath) =>
+				this.tasks.queueTask(taskId, pending as QueuedTask, reportPath ?? ""),
+			hireBatch: async (specs, opts) => {
+				const actor = opts?.actor ?? "boss";
+				if (actor === "boss") {
+					return this.hire(specs, undefined, { notifyDirectSpan: false });
+				}
+				const actorMember = this.team.members[actor];
+				const dept = actorMember ? departmentOf(actorMember) : "";
+				return this.hire(
+					specs.map((s) => ({ ...s, department: s.department ?? dept })),
+					{
+						name: actor,
+						generation: opts?.actorGeneration ?? actorMember?.generation ?? 1,
+						department: dept,
+					},
+					{ notifyDirectSpan: false },
+				);
+			},
+			fireMembers: async (names, opts) => {
+				const res = await this.fire(names, opts?.actor ?? "boss");
+				return { ok: res.ok, message: res.message };
+			},
+			syncMemberContext: (member, force) => this.syncMemberContext(member, force),
+			onChange: () => this.options.onChange?.(),
+		};
+	}
+
+	handlePoolAction(
+		actor: string,
+		params: PoolToolParams,
+		options?: { actorGeneration?: number },
+	): Promise<PoolActionResult> {
+		return handlePoolActionForHost(this.host, this.poolSchedulerHooks(), actor, params, options);
+	}
+
+	drainPoolQueue(poolName?: string): { claimed: Array<{ taskId: string; pool: string; member: string }> } {
+		return drainPoolQueueForHost(this.host, this.poolSchedulerHooks(), poolName);
+	}
+
+	async onPoolTaskSettled(poolName?: string): Promise<void> {
+		if (poolName) markTemporaryPoolAutoReleasePending(this.host, poolName);
+		await sweepTemporaryPoolsForHost(this.host, this.poolSchedulerHooks());
+	}
+
 	async createTask(
 		target: string,
 		text: string,
@@ -3464,7 +3539,53 @@ export class StewardRuntime {
 		if (brief?.readOnly && hasWriteScopeEntries(brief.writeScope)) {
 			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 		}
-		const resolved = locate(this.team, target)?.name ?? target;
+		this.reload();
+		this.tasks.reloadAssignedTasks();
+		const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(this.team.members[assigner]!) : "";
+		const matchedPool = resolvePoolInScope(this.team, target, callerScopeDept);
+		let resolved = locate(this.team, target)?.name ?? target;
+		let claimedFromPool: string | undefined;
+		if (matchedPool) {
+			if (this.isPaused) {
+				throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
+			}
+			if (matchedPool.members.length === 0) {
+				throw new Error(`Refused: pool "${matchedPool.name}" has no members; add or hire members first.`);
+			}
+			if (independent) {
+				throw new Error(`Refused: independent: true requires an explorer member and cannot target pool "${matchedPool.name}".`);
+			}
+			const excludeTargets: string[] = [];
+			if (reviewOfId) {
+				const subj = this.assignedTasks.get(reviewOfId);
+				if (subj?.target && subj.target !== "boss") excludeTargets.push(subj.target);
+			}
+			const idleMember = pickBestIdlePoolMember(this.host, matchedPool, {
+				files: brief?.files,
+				writeScope: brief?.writeScope,
+				excludeTargets,
+			});
+			if (idleMember) {
+				resolved = idleMember;
+				claimedFromPool = matchedPool.name;
+			} else {
+				const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
+				const effectiveBriefForPool: TaskBrief | undefined =
+					matchedPool.role === "reviewer" && !brief?.readOnly ? { ...brief, readOnly: true } : brief;
+				const payload = formatTaskBrief(text, effectiveBriefForPool, this.cwd);
+				const queued = enqueueWaitingPoolTaskForHost(this.host, this.poolSchedulerHooks(), {
+					pool: matchedPool,
+					text,
+					payload,
+					assigner,
+					sender,
+					brief: effectiveBriefForPool,
+					actorGeneration,
+					...(excludeTargets.length > 0 ? { excludeTargets } : {}),
+				});
+				return queued;
+			}
+		}
 		if (resolved === "boss") this.tasks.flushPendingBossMetrics();
 
 		let effectiveText = text;
@@ -3871,8 +3992,10 @@ export class StewardRuntime {
 			...(effectiveBrief?.contextMode ? { contextMode: effectiveBrief.contextMode } : {}),
 			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
 			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
+			...(claimedFromPool ? { pool: claimedFromPool } : {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
+		if (claimedFromPool) created.pool = claimedFromPool;
 		if (closeSourceCandidateId) {
 			try {
 				const closeRes = await this.finishTask(assigner ?? "boss", closeSourceCandidateId, {
@@ -4024,6 +4147,9 @@ export class StewardRuntime {
 			files?: string[];
 			writeScope?: WriteScopeEntry[];
 			brief?: TaskBrief;
+			pool?: string;
+			workflowId?: string;
+			workflowNodeId?: string;
 			actorGeneration?: number;
 		} = {},
 	): Promise<TalkResult> {
@@ -4052,6 +4178,7 @@ export class StewardRuntime {
 	private resumeTasksCore(interrupted?: readonly ReloadTask[]): number {
 		const resumed = this.tasks.resumeTasks(interrupted);
 		this.tasks.reconcileDependentTasks();
+		this.drainPoolQueue();
 		if (resumed > 0) {
 			this.roster.replayHandovers();
 			this.delivery.recoverPendingReceipts();

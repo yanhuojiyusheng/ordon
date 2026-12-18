@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import type { MemberRpcPayload, MemberRpcReply } from "../../rack/rack-protocol.js";
 import { authorize, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
+import { resolvePoolInScope } from "../../team/pool.js";
 import type { Member, Role } from "../../team/types.js";
 import type { AcceptanceIntegrationMode, AcceptanceReviewMode, TaskAcceptanceSpec } from "../acceptance.js";
 import { resolveCreateTaskDefaults } from "../../tools/create-task-schema.js";
@@ -1258,11 +1259,20 @@ async function delegateSingleTask(
 		contextMode?: import("../../rack/rack-protocol.js").ContextMode;
 	},
 ): Promise<MemberRpcReply> {
-	const verdict = authorize(team, { from: actor.name, action: "create_task", target: item.target });
-	const target = verdict.ok ? locate(team, item.target) : undefined;
-	if (!target) {
+	const actorMember = team.members[actor.name];
+	const actorDept = actorMember ? departmentOf(actorMember) : "";
+	const matchedPool = actorMember?.role === "manager" && actorDept
+		? resolvePoolInScope(team, item.target, actorDept)
+		: undefined;
+	const verdict = matchedPool
+		? authorize(team, { from: actor.name, action: "pool", department: actorDept })
+		: authorize(team, { from: actor.name, action: "create_task", target: item.target });
+	const target = matchedPool ? undefined : verdict.ok ? locate(team, item.target) : undefined;
+	if (!matchedPool && !target) {
 		return { ok: false, text: verdict.reason ?? "create_task refused" };
 	}
+	const resolvedTargetRole = matchedPool ? matchedPool.role : target!.role;
+	const resolvedTargetLabel = matchedPool ? `pool:${matchedPool.name}` : target!.codename;
 	const reviewOf = item.reviewOf?.trim() || undefined;
 	const followUpOf = item.followUpOf?.trim() || undefined;
 	const findingRef = item.findingRef?.trim() || undefined;
@@ -1301,7 +1311,7 @@ async function delegateSingleTask(
 					...(item.autoRework !== undefined ? { autoRework: item.autoRework } : {}),
 					...(item.integration ? { integration: item.integration } : {}),
 				},
-				{ isBossRoot: false, targetRole: target.role },
+				{ isBossRoot: false, targetRole: resolvedTargetRole },
 			);
 			effectiveIsolate = defaults.isolate;
 			effectiveReadOnly = defaults.readOnly;
@@ -1340,32 +1350,48 @@ async function delegateSingleTask(
 			...(item.contextMode ? { contextMode: item.contextMode } : {}),
 		}
 		: undefined;
-	const result = await host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
+	const result = await host.createTask(
+		matchedPool ? matchedPool.name : target!.name,
+		goal,
+		manager.name,
+		undefined,
+		brief,
+		actor.generation,
+	);
+	const actualLabel = result.waitingPool && result.pool
+		? `pool:${result.pool}`
+		: result.pool
+			? `${host.codenameOf(result.target)} [pool:${result.pool}]`
+			: resolvedTargetLabel;
 	const warn = result.warnings?.length ? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}` : "";
 	const parallel = result.parallelNotes?.length
 		? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
 		: "";
 	const contextHint = result.contextHint ? `\n[Context Hint] ${result.contextHint}` : "";
-	const reverseTask = host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name);
-	const loopHint = reverseTask
+	const reverseTask = target ? host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name) : undefined;
+	const loopHint = reverseTask && target
 		? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
 		: "";
 	const followUpTag = result.followUpOf
 		? `; followUpOf=${result.followUpOf}${result.findingRef ? ` (${result.findingRef})` : ""}${result.sourceClosed ? ", source closed" : ""}`
 		: "";
-	const createdText = result.waitingDependency
-		? `Queued task for ${target.codename} (task ${result.taskId}${followUpTag}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${contextHint}${loopHint}`
-		: result.reviewOf
-			? `Created review task for ${target.codename} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${contextHint}${loopHint}`
-			: `Created task for ${target.codename} (task ${result.taskId}${followUpTag}).${warn}${parallel}${contextHint}${loopHint}`;
+	const createdText = result.waitingPool && result.pool
+		? `Queued task on pool "${result.pool}" (position #${result.poolQueuePosition ?? 1}, task ${result.taskId}${followUpTag}) — will auto-claim on first idle member.${warn}${parallel}${contextHint}${loopHint}`
+		: result.waitingDependency
+			? `Queued task for ${actualLabel} (task ${result.taskId}${followUpTag}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${contextHint}${loopHint}`
+			: result.reviewOf
+				? `Created review task for ${actualLabel} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${contextHint}${loopHint}`
+				: `Created task for ${actualLabel} (task ${result.taskId}${followUpTag}).${warn}${parallel}${contextHint}${loopHint}`;
 	return {
 		ok: true,
 		text: createdText,
 		details: {
 			taskId: result.taskId,
 			target: result.target,
-			codename: target.codename,
+			codename: result.waitingPool && result.pool ? `pool:${result.pool}` : host.codenameOf(result.target),
 			reportPath: result.reportPath,
+			...(result.pool ? { pool: result.pool } : {}),
+			...(result.waitingPool ? { waitingPool: true } : {}),
 			...(result.reviewOf ? { reviewOf: result.reviewOf } : {}),
 			...(result.reviewOfVersion !== undefined ? { reviewOfVersion: result.reviewOfVersion } : {}),
 			...(result.followUpOf ? { followUpOf: result.followUpOf } : {}),
@@ -1714,6 +1740,29 @@ export async function handleMemberRpcForHost(
 			case "dept": {
 				const { stale: _s, ...reply } = await executeMemberDept(host, actor, request, { fromRpc: true });
 				return reply;
+			}
+			case "pool": {
+				const res = await host.handlePoolAction(
+					actor.name,
+					{
+						action: request.action,
+						...(request.name ? { name: request.name } : {}),
+						...(request.role ? { role: request.role } : {}),
+						...(request.members ? { members: request.members } : {}),
+						...(request.hire ? { hire: request.hire } : {}),
+						...(request.temporary !== undefined ? { temporary: request.temporary } : {}),
+						...(request.releaseMembers !== undefined ? { releaseMembers: request.releaseMembers } : {}),
+					},
+					{ actorGeneration: actor.generation },
+				);
+				return {
+					ok: res.ok,
+					text: res.message,
+					details: {
+						...(res.name ? { name: res.name } : {}),
+						...(res.members ? { members: res.members } : {}),
+					},
+				};
 			}
 			case "delegate": {
 				const { stale: _s, ...reply } = await executeDelegateForHost(host, actor, request, { fromRpc: true });

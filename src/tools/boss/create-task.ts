@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
+import { resolvePoolInScope } from "../../team/pool.js";
 import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 import {
 	formatDependencySummary,
@@ -97,13 +98,18 @@ function formatSingleOutcomeText(result: TalkResult, codename: string, sourceClo
 	if (result.target === "boss") {
 		return `Created root task taskId=${result.taskId}.`;
 	}
+	if (result.waitingPool && result.pool) {
+		const pos = result.poolQueuePosition ? ` #${result.poolQueuePosition}` : "";
+		return `Queued task on pool "${result.pool}" (position${pos}), taskId=${result.taskId}${followUpTag} — will automatically launch on the first idle member.${warnBlock}${parallelBlock}${contextHintBlock}`;
+	}
 	if (result.waitingDependency) {
 		return `Queued task for ${codename}, taskId=${result.taskId}${followUpTag} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}${contextHintBlock}`;
 	}
 	if (result.reviewOf) {
 		return `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}${contextHintBlock}`;
 	}
-	return `Created task for ${codename}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}${contextHintBlock}`;
+	const poolTag = result.pool ? ` [pool:${result.pool}]` : "";
+	return `Created task for ${codename}${poolTag}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}${contextHintBlock}`;
 }
 
 async function dispatchOneBossTask(
@@ -172,7 +178,7 @@ async function dispatchOneBossTask(
 					},
 				};
 			}
-			targetRole = locate(team, rawTarget)?.role;
+			targetRole = locate(team, rawTarget)?.role ?? resolvePoolInScope(team, rawTarget, "")?.role;
 		}
 	}
 	try {
@@ -194,7 +200,11 @@ async function dispatchOneBossTask(
 			...(item.independent ? { independent: true } : {}),
 			...(item.contextMode ? { contextMode: item.contextMode } : {}),
 		});
-		const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
+		const codename = result.target === "boss"
+			? "boss"
+			: result.waitingPool && result.pool
+				? `pool:${result.pool}`
+				: runtime.codenameOf(result.target);
 		const textMsg = formatSingleOutcomeText(result, codename, Boolean(result.sourceClosed));
 		return {
 			outcome: {

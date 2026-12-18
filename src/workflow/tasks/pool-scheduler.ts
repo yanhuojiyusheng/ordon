@@ -1,0 +1,787 @@
+/**
+ * Homogeneous `MemberPool` lifecycle operations, shared FIFO work-queue scheduling,
+ * idle-claim draining, and temporary-pool auto-dissolution.
+ */
+
+import { withStateLock } from "../../project/lock.js";
+import { reportFile } from "../../project/paths.js";
+import type { ContextMode } from "../../rack/rack-protocol.js";
+import { authorize, locate } from "../../team/authz.js";
+import { departmentAncestors, departmentBy, departmentOf } from "../../team/department.js";
+import {
+	alignPools,
+	poolBy,
+	poolsInScope,
+	resolvePoolInScope,
+	validateMemberForPool,
+	validateNewPoolName,
+} from "../../team/pool.js";
+import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../team/team.js";
+import { isPoolRole, type MemberPool, type PoolRole, type Team } from "../../team/types.js";
+import type { PoolToolParams } from "../../tools/pool-schema.js";
+import { extractTaskGoal, makeStoredBrief, type TaskBrief, type WriteScopeEntry } from "../brief.js";
+import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
+import { makeTaskId } from "../report.js";
+import type { AssignedTaskRecord, HireResult, QueuedTask, RuntimeHost, TalkResult } from "../runtime-types.js";
+import type { TaskDispatchSpec } from "../task-deps.js";
+import { bumpTaskStateRevision } from "../task-store.js";
+import type { MutateAssignedTasksFn } from "./shared.js";
+
+export interface PoolActionResult {
+	ok: boolean;
+	name?: string;
+	members?: string[];
+	message: string;
+}
+
+export interface PoolSchedulerHooks {
+	reloadAssignedTasks(): Map<string, AssignedTaskRecord>;
+	mutateAssignedTasks: MutateAssignedTasksFn;
+	newPendingTask(
+		target: string,
+		text: string,
+		assigner?: string,
+		sender?: string,
+		isolate?: boolean,
+		files?: string[],
+		readOnly?: boolean,
+		writeScope?: WriteScopeEntry[],
+	): QueuedTask;
+	queueTask(taskId: string, pending: QueuedTask, reportPath?: string): Promise<void>;
+	hireBatch(
+		specs: Array<{
+			name: string;
+			codename?: string;
+			role: PoolRole;
+			department?: string;
+			persona?: string;
+			model?: string;
+			thinkingLevel?: import("../../rack/model-spec.js").ThinkingLevel;
+			cloneFrom?: string;
+			cloneFocus?: string;
+			temporary?: boolean;
+		}>,
+		options?: { actor?: string; actorGeneration?: number },
+	): Promise<HireResult>;
+	fireMembers(names: string[], options?: { actor?: string; archive?: boolean }): Promise<{ ok: boolean; message: string }>;
+	syncMemberContext(member: string, force?: boolean): Promise<void>;
+	onChange(): void;
+}
+
+/** Check whether a pool member is genuinely idle and eligible to claim the next queued pool task. */
+export function isPoolMemberIdle(
+	host: RuntimeHost,
+	memberName: string,
+	options: { excludeTargets?: readonly string[] } = {},
+): boolean {
+	if (options.excludeTargets?.includes(memberName)) return false;
+	if (host.stoppingMembers.has(memberName)) return false;
+	const member = host.team.members[memberName];
+	if (!member || member.sessionFileUnavailable) return false;
+	if (host.pausedTarget(memberName)) return false;
+	const trackerState = host.tracker.get(memberName)?.state;
+	if (trackerState === "running" || trackerState === "waiting" || trackerState === "stuck") return false;
+	for (const job of host.pending.values()) {
+		if (job.target === memberName) return false;
+	}
+	if (host.taskQueues.has(memberName)) return false;
+	for (const rec of host.assignedTasks.values()) {
+		if (rec.target !== memberName) continue;
+		if (rec.waitingDependency || rec.waitingPool) continue;
+		if ((rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true) return false;
+	}
+	return true;
+}
+
+function scopePathsOf(files?: readonly string[], writeScope?: readonly WriteScopeEntry[]): string[] {
+	const out: string[] = [];
+	if (files?.length) out.push(...files);
+	if (writeScope?.length) {
+		for (const entry of writeScope) {
+			if (typeof entry === "string") out.push(entry);
+			else if (entry.file) out.push(entry.file);
+			else if (entry.dir) out.push(entry.dir);
+			else if (entry.path) out.push(entry.path);
+		}
+	}
+	return out;
+}
+
+/**
+ * Pick the best idle member in `pool` deterministically:
+ * 1) Highest familiarity score on task `files` / `writeScope` modules (from `member-profiles.json`);
+ * 2) Least recently active (`lastEventAt` ascending) so work spreads evenly;
+ * 3) Alphabetical member name tie-break.
+ */
+export function pickBestIdlePoolMember(
+	host: RuntimeHost,
+	pool: MemberPool,
+	options: { files?: readonly string[]; writeScope?: readonly WriteScopeEntry[]; excludeTargets?: readonly string[] } = {},
+): string | undefined {
+	const candidates = pool.members.filter((m) => isPoolMemberIdle(host, m, { excludeTargets: options.excludeTargets }));
+	if (candidates.length === 0) return undefined;
+	if (candidates.length === 1) return candidates[0];
+
+	const modules = extractModulesFromPaths(scopePathsOf(options.files, options.writeScope));
+	let profiles: ReturnType<typeof readMemberProfiles> | undefined;
+	if (modules.length > 0) {
+		try {
+			profiles = readMemberProfiles(host.paths.memberProfiles);
+		} catch {
+			profiles = undefined;
+		}
+	}
+
+	const familiarityOf = (name: string): number => {
+		if (!profiles || modules.length === 0) return 0;
+		const gen = host.team.members[name]?.generation ?? 1;
+		const p = profiles.profiles[`${name}#${gen}`];
+		if (!p?.modules) return 0;
+		let score = 0;
+		for (const mod of modules) {
+			const stat = p.modules[mod];
+			if (stat) score += stat.count;
+		}
+		return score;
+	};
+
+	candidates.sort((a, b) => {
+		const famDiff = familiarityOf(b) - familiarityOf(a);
+		if (famDiff !== 0) return famDiff;
+		const lastA = host.tracker.get(a)?.lastEventAt ?? 0;
+		const lastB = host.tracker.get(b)?.lastEventAt ?? 0;
+		if (lastA !== lastB) return lastA - lastB;
+		return a.localeCompare(b);
+	});
+	return candidates[0];
+}
+
+/** Resolve caller's owning scope department (`""` for boss, manager's department for a sitting manager). */
+function callerScopeDepartment(team: Team, actor: string): { ok: true; department: string } | { ok: false; reason: string } {
+	if (actor === "boss") return { ok: true, department: "" };
+	const m = team.members[actor];
+	const dept = m ? departmentOf(m) : "";
+	if (!m || m.role !== "manager" || !dept || departmentBy(team, dept)?.manager !== actor) {
+		return { ok: false, reason: "Refused: only boss or a sitting department manager can manage pools." };
+	}
+	return { ok: true, department: dept };
+}
+
+/** Count currently waiting (unclaimed) pool tasks for a pool name. */
+export function countWaitingPoolTasks(tasks: ReadonlyMap<string, AssignedTaskRecord>, poolName: string): number {
+	let count = 0;
+	for (const rec of tasks.values()) {
+		if (rec.waitingPool === true && rec.pool === poolName) count += 1;
+	}
+	return count;
+}
+
+/**
+ * Execute a `pool` tool action (`create` | `add` | `remove` | `dissolve` | `list`) for Boss or a sitting Manager.
+ */
+export async function handlePoolActionForHost(
+	host: RuntimeHost,
+	hooks: PoolSchedulerHooks,
+	actor: string,
+	params: PoolToolParams,
+	options: { actorGeneration?: number } = {},
+): Promise<PoolActionResult> {
+	const team0 = host.reload();
+	hooks.reloadAssignedTasks();
+	const scopeRes = callerScopeDepartment(team0, actor);
+	if (!scopeRes.ok) return { ok: false, message: scopeRes.reason };
+	const scopeDept = scopeRes.department;
+
+	const auth = authorize(team0, { from: actor, action: "pool", department: scopeDept || undefined });
+	if (!auth.ok) return { ok: false, message: auth.reason ?? "Refused: pool action unauthorized." };
+
+	if (params.action === "list") {
+		const scoped = poolsInScope(team0, scopeDept);
+		if (scoped.length === 0) {
+			return {
+				ok: true,
+				message: scopeDept
+					? `No pools in department "${scopeDept}".`
+					: "No pools in the boss direct tier.",
+			};
+		}
+		const lines = scoped.map((p) => {
+			const idle = p.members.filter((m) => isPoolMemberIdle(host, m));
+			const busy = p.members.length - idle.length;
+			const queued = countWaitingPoolTasks(host.assignedTasks, p.name);
+			const tempTag = p.temporary ? " · temporary" : "";
+			const qTag = queued > 0 ? ` · queued:${queued}` : "";
+			const memberNames = p.members.map((m) => `${host.codenameOf(m)}(${m})`).join(", ") || "(empty)";
+			return `- ${p.name} [${p.role}${tempTag}] ${busy}/${p.members.length} busy${qTag} · members: ${memberNames}`;
+		});
+		return { ok: true, message: lines.join("\n") };
+	}
+
+	const rawName = params.name?.trim() ?? "";
+	if (!rawName) return { ok: false, message: `pool ${params.action} requires a non-empty pool name.` };
+
+	if (params.action === "create") {
+		const role = params.role;
+		if (!isPoolRole(role)) {
+			return { ok: false, message: 'pool create requires role: "worker" or "reviewer".' };
+		}
+		const nameCheck = validateNewPoolName(team0, rawName);
+		if (!nameCheck.ok) return { ok: false, message: nameCheck.reason };
+		const poolName = nameCheck.name;
+
+		const deptObj = scopeDept ? departmentBy(team0, scopeDept) : undefined;
+		const inTempDept = Boolean(
+			deptObj &&
+				(deptObj.temporary === true ||
+					departmentAncestors(team0, deptObj.name).some((anc) => anc.temporary === true)),
+		);
+		if (inTempDept && params.temporary === false) {
+			return {
+				ok: false,
+				message: `Refused: temporary department "${scopeDept}" only allows temporary pools (set temporary: true or omit it).`,
+			};
+		}
+		const temporary = params.temporary === true || inTempDept;
+
+		// Preflight ALL existing member specs BEFORE hiring anyone (zero orphan hires on failure).
+		const existingRefs = [...new Set((params.members ?? []).map((m) => m.trim()).filter(Boolean))];
+		const resolvedExisting: string[] = [];
+		for (const ref of existingRefs) {
+			const found = locate(team0, ref);
+			if (!found) {
+				return { ok: false, message: `Refused: unknown member "${ref}".` };
+			}
+			const check = validateMemberForPool(found, { poolName, role, department: scopeDept, temporary });
+			if (!check.ok) return { ok: false, message: check.reason };
+			if (!resolvedExisting.includes(found.name)) resolvedExisting.push(found.name);
+		}
+
+		const hireSpecs = (params.hire ?? []).map((h) => ({
+			name: h.name.trim(),
+			...(h.codename?.trim() ? { codename: h.codename.trim() } : {}),
+			role,
+			...(scopeDept ? { department: scopeDept } : {}),
+			...(h.persona?.trim() ? { persona: h.persona.trim() } : {}),
+			...(h.model?.trim() ? { model: h.model.trim() } : {}),
+			...(h.thinkingLevel ? { thinkingLevel: h.thinkingLevel } : {}),
+			...(h.cloneFrom?.trim() ? { cloneFrom: h.cloneFrom.trim() } : {}),
+			...(h.cloneFocus?.trim() ? { cloneFocus: h.cloneFocus.trim() } : {}),
+			...(temporary ? { temporary: true } : {}),
+		}));
+		if (resolvedExisting.length === 0 && hireSpecs.length === 0) {
+			return {
+				ok: false,
+				message: `pool create "${poolName}" requires at least one member in members[] or hire[].`,
+			};
+		}
+		for (const spec of hireSpecs) {
+			if (spec.name === poolName) {
+				return { ok: false, message: `Refused: hired member name "${spec.name}" cannot equal pool name "${poolName}".` };
+			}
+		}
+
+		const hiredNames: string[] = [];
+		if (hireSpecs.length > 0) {
+			const hireRes = await hooks.hireBatch(hireSpecs, { actor, actorGeneration: options.actorGeneration });
+			if (!hireRes.ok || hireRes.status !== "admitted") {
+				return { ok: false, message: hireRes.message || `pool create "${poolName}" hire failed.` };
+			}
+			for (const m of hireRes.members) hiredNames.push(m.name);
+		}
+
+		const allMembers = [...new Set([...resolvedExisting, ...hiredNames])];
+		let createdPool: MemberPool | undefined;
+		let persistErr: string | undefined;
+		withStateLock(host.paths, () => {
+			const disk = loadTeam(host.paths);
+			const recheck = validateNewPoolName(disk, poolName);
+			if (!recheck.ok) {
+				persistErr = recheck.reason;
+				return;
+			}
+			for (const mName of allMembers) {
+				const liveM = disk.members[mName];
+				if (!liveM) {
+					persistErr = `Member "${mName}" is no longer on the roster.`;
+					return;
+				}
+				const mc = validateMemberForPool(liveM, { poolName, role, department: scopeDept, temporary });
+				if (!mc.ok) {
+					persistErr = mc.reason;
+					return;
+				}
+			}
+			revivePool(disk, poolName);
+			createdPool = {
+				name: poolName,
+				role,
+				department: scopeDept,
+				members: allMembers,
+				...(temporary ? { temporary: true } : {}),
+				createdAt: new Date().toISOString(),
+			};
+			disk.pools = [...(disk.pools ?? []), createdPool];
+			alignPools(disk);
+			saveTeamNow(host.paths, disk);
+		});
+		if (persistErr || !createdPool) {
+			return { ok: false, message: persistErr ?? `Failed to persist pool "${poolName}".` };
+		}
+		host.reload();
+		hooks.onChange();
+		const memberList = allMembers.map((m) => `${host.codenameOf(m)}(${m})`).join(", ");
+		return {
+			ok: true,
+			name: poolName,
+			members: allMembers,
+			message: `Created ${temporary ? "temporary " : ""}${role} pool "${poolName}" (${allMembers.length} member(s): ${memberList}). Dispatch tasks directly with target: "${poolName}".`,
+		};
+	}
+
+	const existingPool = resolvePoolInScope(team0, rawName, scopeDept);
+	if (!existingPool) {
+		const anywhere = poolBy(team0, rawName);
+		if (anywhere) {
+			const where = anywhere.department ? `department "${anywhere.department}"` : "boss direct tier";
+			return { ok: false, message: `Refused: pool "${anywhere.name}" belongs to ${where}, outside your tier.` };
+		}
+		return { ok: false, message: `Pool "${rawName}" not found in your tier.` };
+	}
+
+	if (params.action === "add") {
+		const existingRefs = [...new Set((params.members ?? []).map((m) => m.trim()).filter(Boolean))];
+		const resolvedExisting: string[] = [];
+		for (const ref of existingRefs) {
+			const found = locate(team0, ref);
+			if (!found) return { ok: false, message: `Refused: unknown member "${ref}".` };
+			const check = validateMemberForPool(found, {
+				poolName: existingPool.name,
+				role: existingPool.role,
+				department: existingPool.department,
+				temporary: existingPool.temporary,
+			});
+			if (!check.ok) return { ok: false, message: check.reason };
+			if (!resolvedExisting.includes(found.name)) resolvedExisting.push(found.name);
+		}
+		const hireSpecs = (params.hire ?? []).map((h) => ({
+			name: h.name.trim(),
+			...(h.codename?.trim() ? { codename: h.codename.trim() } : {}),
+			role: existingPool.role,
+			...(existingPool.department ? { department: existingPool.department } : {}),
+			...(h.persona?.trim() ? { persona: h.persona.trim() } : {}),
+			...(h.model?.trim() ? { model: h.model.trim() } : {}),
+			...(h.thinkingLevel ? { thinkingLevel: h.thinkingLevel } : {}),
+			...(h.cloneFrom?.trim() ? { cloneFrom: h.cloneFrom.trim() } : {}),
+			...(h.cloneFocus?.trim() ? { cloneFocus: h.cloneFocus.trim() } : {}),
+			...(existingPool.temporary ? { temporary: true } : {}),
+		}));
+		if (resolvedExisting.length === 0 && hireSpecs.length === 0) {
+			return { ok: false, message: `pool add "${existingPool.name}" requires members[] and/or hire[].` };
+		}
+
+		const hiredNames: string[] = [];
+		if (hireSpecs.length > 0) {
+			const hireRes = await hooks.hireBatch(hireSpecs, { actor, actorGeneration: options.actorGeneration });
+			if (!hireRes.ok || hireRes.status !== "admitted") {
+				return { ok: false, message: hireRes.message || `pool add "${existingPool.name}" hire failed.` };
+			}
+			for (const m of hireRes.members) hiredNames.push(m.name);
+		}
+
+		const toAdd = [...new Set([...resolvedExisting, ...hiredNames])];
+		const addedMembers: string[] = [];
+		let persistErr: string | undefined;
+		withStateLock(host.paths, () => {
+			const disk = loadTeam(host.paths);
+			const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
+			if (!livePool) {
+				persistErr = `Pool "${existingPool.name}" no longer exists.`;
+				return;
+			}
+			for (const mName of toAdd) {
+				const liveM = disk.members[mName];
+				if (!liveM) {
+					persistErr = `Member "${mName}" is no longer on the roster.`;
+					return;
+				}
+				const check = validateMemberForPool(liveM, {
+					poolName: livePool.name,
+					role: livePool.role,
+					department: livePool.department,
+					temporary: livePool.temporary,
+				});
+				if (!check.ok) {
+					persistErr = check.reason;
+					return;
+				}
+				if (!livePool.members.includes(mName)) {
+					livePool.members.push(mName);
+					addedMembers.push(mName);
+				}
+			}
+			delete livePool.autoReleasePending;
+			alignPools(disk);
+			saveTeamNow(host.paths, disk);
+		});
+		if (persistErr) return { ok: false, message: persistErr };
+		host.reload();
+		const drained = drainPoolQueueForHost(host, hooks, existingPool.name);
+		hooks.onChange();
+		const claimNote =
+			drained.claimed.length > 0
+				? ` Immediately claimed ${drained.claimed.length} queued task(s): ${drained.claimed.map((c) => `${c.taskId}->${c.member}`).join(", ")}.`
+				: "";
+		return {
+			ok: true,
+			name: existingPool.name,
+			members: addedMembers,
+			message: `Added ${addedMembers.length} member(s) to pool "${existingPool.name}": ${addedMembers.map((m) => `${host.codenameOf(m)}(${m})`).join(", ") || "(already present)"}.${claimNote}`,
+		};
+	}
+
+	if (params.action === "remove") {
+		const refs = [...new Set((params.members ?? []).map((m) => m.trim()).filter(Boolean))];
+		if (refs.length === 0) return { ok: false, message: `pool remove "${existingPool.name}" requires members[].` };
+		const toRemove: string[] = [];
+		for (const ref of refs) {
+			const found = locate(team0, ref);
+			if (!found || !existingPool.members.includes(found.name)) {
+				return { ok: false, message: `Refused: "${ref}" is not a member of pool "${existingPool.name}".` };
+			}
+			toRemove.push(found.name);
+		}
+		withStateLock(host.paths, () => {
+			const disk = loadTeam(host.paths);
+			const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
+			if (!livePool) return;
+			livePool.members = livePool.members.filter((m) => !toRemove.includes(m));
+			for (const mName of toRemove) {
+				const m = disk.members[mName];
+				if (m && m.pool === livePool.name) delete m.pool;
+			}
+			alignPools(disk);
+			saveTeamNow(host.paths, disk);
+		});
+		host.reload();
+		hooks.onChange();
+		return {
+			ok: true,
+			name: existingPool.name,
+			members: toRemove,
+			message: `Removed ${toRemove.length} member(s) from pool "${existingPool.name}" back to direct individuals: ${toRemove.join(", ")}.`,
+		};
+	}
+
+	// action === "dissolve"
+	const queuedCount = countWaitingPoolTasks(host.assignedTasks, existingPool.name);
+	if (queuedCount > 0) {
+		return {
+			ok: false,
+			message: `Refused: pool "${existingPool.name}" still has ${queuedCount} queued unclaimed task(s). Cancel or settle them before dissolving.`,
+		};
+	}
+	const prevMembers = [...existingPool.members];
+	withStateLock(host.paths, () => {
+		const disk = loadTeam(host.paths);
+		dissolvePoolRecord(disk, existingPool.name);
+		alignPools(disk);
+		saveTeamNow(host.paths, disk);
+	});
+	host.reload();
+
+	let releaseNote = "";
+	if (params.releaseMembers === true && existingPool.temporary === true && prevMembers.length > 0) {
+		const releasable = prevMembers.filter((mName) => {
+			if (!host.team.members[mName]) return false;
+			if (!isPoolMemberIdle(host, mName)) return false;
+			const hasOpen = [...host.assignedTasks.values()].some((t) => t.target === mName);
+			if (hasOpen) return false;
+			const hasWt = host.worktreeList().some((wt) => wt.owner === mName);
+			if (hasWt) return false;
+			if (host.runningBgTasksOf(mName).length > 0) return false;
+			return true;
+		});
+		if (releasable.length > 0) {
+			const fired = await hooks.fireMembers(releasable, { actor, archive: true });
+			releaseNote = fired.ok
+				? ` Released ${releasable.length} idle temporary member(s): ${releasable.join(", ")}.`
+				: ` Warning: member release incomplete (${fired.message}).`;
+		}
+	}
+	hooks.onChange();
+	return {
+		ok: true,
+		name: existingPool.name,
+		members: prevMembers,
+		message: `Dissolved pool "${existingPool.name}" (${prevMembers.length} member(s) returned to direct tier).${releaseNote}`,
+	};
+}
+
+/**
+ * Enqueue a task onto a `MemberPool`'s shared waiting queue (when all eligible pool members are busy).
+ * Persists a `waitingPool: true` row in `tasks.json` so it survives restarts and is claimed FIFO as soon as any member frees up.
+ */
+export function enqueueWaitingPoolTaskForHost(
+	host: RuntimeHost,
+	hooks: PoolSchedulerHooks,
+	input: {
+		pool: MemberPool;
+		text: string;
+		payload: string;
+		assigner?: string;
+		sender: string;
+		brief?: TaskBrief;
+		actorGeneration?: number;
+		excludeTargets?: readonly string[];
+		workflowId?: string;
+		workflowNodeId?: string;
+	},
+): TalkResult {
+	const taskId = makeTaskId();
+	const now = Date.now();
+	const assigner = input.assigner ?? "boss";
+	const assignerMember = assigner !== "boss" ? host.team.members[assigner] : undefined;
+	const assignerDepartment = assignerMember ? departmentOf(assignerMember) : "";
+	const storedBrief = makeStoredBrief(input.text, input.brief);
+	const effectiveReadOnly = input.pool.role === "reviewer" || input.brief?.readOnly === true;
+	const effectiveIsolate = effectiveReadOnly ? false : input.brief?.isolate === true;
+	const dispatchSpec: TaskDispatchSpec = {
+		sender: input.sender,
+		...(effectiveIsolate ? { isolate: true } : {}),
+		...(effectiveReadOnly ? { readOnly: true } : {}),
+		...(input.brief?.contextMode ? { contextMode: input.brief.contextMode } : {}),
+		...(input.brief?.files?.length ? { files: [...input.brief.files] } : {}),
+		...(input.brief?.writeScope?.length ? { writeScope: [...input.brief.writeScope] } : {}),
+	};
+
+	const parentTaskId = input.brief?.parentTaskId?.trim() || undefined;
+	const parentRec = parentTaskId ? host.assignedTasks.get(parentTaskId) : undefined;
+	const rootTaskId = parentRec?.rootTaskId ?? parentRec?.taskId;
+
+	const record: AssignedTaskRecord = {
+		taskId,
+		target: `pool:${input.pool.name}`,
+		pool: input.pool.name,
+		waitingPool: true,
+		...(input.excludeTargets?.length ? { excludeTargets: [...input.excludeTargets] } : {}),
+		assigner,
+		assignerLabel: input.sender,
+		...(assignerDepartment ? { assignerDepartment } : {}),
+		...(input.actorGeneration !== undefined ? { assignerGeneration: input.actorGeneration } : {}),
+		...(input.brief?.title !== undefined ? { title: input.brief.title } : {}),
+		...(parentTaskId ? { parentTaskId } : {}),
+		...(rootTaskId ? { rootTaskId } : {}),
+		...(input.brief?.reviewOf ? { reviewOf: input.brief.reviewOf } : {}),
+		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
+		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
+		...(input.brief?.acceptance ? { acceptance: input.brief.acceptance } : {}),
+		...(effectiveReadOnly ? { readOnly: true } : {}),
+		...(input.brief?.contextMode ? { contextMode: input.brief.contextMode } : {}),
+		...(storedBrief ? { brief: storedBrief } : {}),
+		dispatchSpec,
+		text: input.payload,
+		reportPath: "",
+		state: "queued",
+		stateRevision: 1,
+		createdAt: now,
+		...(input.workflowId ? { workflowId: input.workflowId } : {}),
+		...(input.workflowNodeId ? { workflowNodeId: input.workflowNodeId } : {}),
+	};
+
+	let queuePos = 1;
+	hooks.mutateAssignedTasks(
+		(tasks, markDirty) => {
+			queuePos = countWaitingPoolTasks(tasks, input.pool.name) + 1;
+			tasks.set(taskId, record);
+			markDirty();
+		},
+		{ strict: true },
+	);
+	hooks.onChange();
+
+	return {
+		taskId,
+		target: `pool:${input.pool.name}`,
+		pool: input.pool.name,
+		waitingPool: true,
+		poolQueuePosition: queuePos,
+		reply: "",
+		reportPath: "",
+		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
+		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
+	};
+}
+
+/**
+ * Drain FIFO waiting pool tasks into any currently idle eligible members of `poolName` (or all pools when omitted).
+ * Safe to invoke after `deliver`, `finish_task`, `pool add`, or runtime startup/resume.
+ */
+export function drainPoolQueueForHost(
+	host: RuntimeHost,
+	hooks: PoolSchedulerHooks,
+	poolName?: string,
+): { claimed: Array<{ taskId: string; pool: string; member: string }> } {
+	const claimed: Array<{ taskId: string; pool: string; member: string }> = [];
+	if (host.closing || host.stopped || host.isPaused) return { claimed };
+	host.reload();
+	hooks.reloadAssignedTasks();
+	if (host.taskStore.readFault !== undefined) return { claimed };
+
+	const waitingRows = [...host.assignedTasks.values()]
+		.filter((r) => r.waitingPool === true && r.pool && (!poolName || r.pool === poolName))
+		.sort((a, b) => a.createdAt - b.createdAt);
+	if (waitingRows.length === 0) return { claimed };
+
+	const { sessionId } = host.options;
+	for (const row of waitingRows) {
+		const pName = row.pool!;
+		const pool = poolBy(host.team, pName);
+		if (!pool || pool.members.length === 0) continue;
+
+		const memberName = pickBestIdlePoolMember(host, pool, {
+			files: row.dispatchSpec?.files ?? row.brief?.files,
+			writeScope: row.dispatchSpec?.writeScope ?? row.brief?.writeScope,
+			excludeTargets: row.excludeTargets,
+		});
+		if (!memberName) continue;
+
+		const spec = row.dispatchSpec;
+		const assignerForPending = row.assigner === "boss" || row.assigner === "user" ? undefined : row.assigner;
+		const pendingTask = hooks.newPendingTask(
+			memberName,
+			row.text,
+			assignerForPending,
+			spec?.sender ?? row.assignerLabel,
+			spec?.isolate,
+			spec?.files ?? row.brief?.files,
+			spec?.readOnly ?? row.readOnly,
+			spec?.writeScope ?? row.brief?.writeScope,
+		);
+		const effectiveContextMode: ContextMode | undefined = spec?.contextMode ?? row.contextMode;
+		if (effectiveContextMode) pendingTask.contextMode = effectiveContextMode;
+
+		const claimedMember = host.team.members[memberName];
+		const claimedReportPath = reportFile(
+			host.paths,
+			row.taskId,
+			memberName,
+			pendingTask.generation,
+			claimedMember?.sessionFile,
+		);
+		let didClaim = false;
+		try {
+			hooks.mutateAssignedTasks(
+				(tasks, markDirty) => {
+					const live = tasks.get(row.taskId);
+					if (!live || live.waitingPool !== true) return;
+					delete live.waitingPool;
+					delete live.dispatchSpec;
+					live.target = memberName;
+					live.reportPath = claimedReportPath;
+					live.state = "active";
+					live.generation = pendingTask.generation;
+					if (sessionId) {
+						live.run = {
+							sessionId,
+							sender: pendingTask.sender,
+							generation: pendingTask.generation,
+							acceptedAt: pendingTask.acceptedAt,
+							...(pendingTask.isolate ? { isolate: true } : {}),
+							...(pendingTask.readOnly ? { readOnly: true } : {}),
+							...(pendingTask.contextMode ? { contextMode: pendingTask.contextMode } : {}),
+							...(pendingTask.files?.length ? { files: [...pendingTask.files] } : {}),
+							...(pendingTask.writeScope?.length ? { writeScope: [...pendingTask.writeScope] } : {}),
+						};
+					}
+					bumpTaskStateRevision(live);
+					didClaim = true;
+					markDirty();
+				},
+				{ strict: true },
+			);
+		} catch (error) {
+			didClaim = false;
+			host.onWarning(`Failed to claim pool task ${row.taskId} for ${memberName}: ${(error as Error).message}`);
+		}
+		if (!didClaim) continue;
+
+		try {
+			host.pending.set(row.taskId, pendingTask);
+			const running = hooks.queueTask(row.taskId, pendingTask, claimedReportPath);
+			void running.catch(() => {});
+			host.clearAutoReleasePending(memberName);
+			claimed.push({ taskId: row.taskId, pool: pName, member: memberName });
+			host.emitViz({
+				kind: "message",
+				from: row.assigner,
+				fromLabel: row.assignerLabel,
+				to: memberName,
+				toLabel: host.codenameOf(memberName),
+				messageKind: "assign",
+				taskId: row.taskId,
+				summary: `Claimed from pool "${pName}": ${row.title ?? extractTaskGoal(row.text)}`,
+			});
+			void hooks.syncMemberContext(memberName, true).catch(() => {});
+		} catch (error) {
+			host.onWarning(`Failed to launch claimed pool task ${row.taskId} on ${memberName}: ${(error as Error).message}`);
+		}
+	}
+	if (claimed.length > 0) hooks.onChange();
+	return { claimed };
+}
+
+/**
+ * Auto-dissolve temporary pools once all their tasks are settled, zero waiting tasks remain,
+ * and no pool member holds an unmerged worktree or running background command.
+ */
+export async function sweepTemporaryPoolsForHost(
+	host: RuntimeHost,
+	hooks: PoolSchedulerHooks,
+): Promise<{ dissolved: string[] }> {
+	const dissolved: string[] = [];
+	if (host.closing || host.stopped) return { dissolved };
+	const team = host.reload();
+	hooks.reloadAssignedTasks();
+	const tempPools = (team.pools ?? []).filter((p) => p.temporary === true && p.autoReleasePending === true);
+	if (tempPools.length === 0) return { dissolved };
+
+	for (const pool of tempPools) {
+		if (countWaitingPoolTasks(host.assignedTasks, pool.name) > 0) continue;
+		const memberSet = new Set(pool.members);
+		const hasOpenTask = [...host.assignedTasks.values()].some((t) => memberSet.has(t.target));
+		if (hasOpenTask) continue;
+		const hasPending = [...host.pending.values()].some((j) => memberSet.has(j.target));
+		if (hasPending) continue;
+		const hasWorktree = host.worktreeList().some((wt) => wt.owner && memberSet.has(wt.owner));
+		if (hasWorktree) continue;
+		const hasBg = pool.members.some((m) => host.runningBgTasksOf(m).length > 0);
+		if (hasBg) continue;
+
+		const membersToRelease = pool.members.filter((m) => Boolean(host.team.members[m]));
+		withStateLock(host.paths, () => {
+			const disk = loadTeam(host.paths);
+			dissolvePoolRecord(disk, pool.name);
+			alignPools(disk);
+			saveTeamNow(host.paths, disk);
+		});
+		host.reload();
+		if (membersToRelease.length > 0) {
+			await hooks.fireMembers(membersToRelease, { actor: "boss", archive: true });
+		}
+		dissolved.push(pool.name);
+	}
+	if (dissolved.length > 0) hooks.onChange();
+	return { dissolved };
+}
+
+/** Mark a temporary pool as ready for auto-dissolve once one of its tasks finishes. */
+export function markTemporaryPoolAutoReleasePending(host: RuntimeHost, poolName: string): void {
+	withStateLock(host.paths, () => {
+		const disk = loadTeam(host.paths);
+		const pool = poolBy(disk, poolName);
+		if (!pool || pool.temporary !== true || pool.autoReleasePending === true) return;
+		pool.autoReleasePending = true;
+		saveTeamNow(host.paths, disk);
+	});
+	host.reload();
+}

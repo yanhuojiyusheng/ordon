@@ -5,7 +5,8 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
+import type { MemberCost, MemberUsage, PoolRole, Role, ThinkingLevel } from "../team/types.js";
+import type { PoolHireMemberInput } from "../tools/pool-schema.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
 import type {
 	AcceptanceIntegrationMode,
@@ -638,6 +639,19 @@ export type RackEvent =
 			members?: string[];
 			temporary?: boolean;
 	  }
+	/** A manager managing homogeneous worker/reviewer pools inside its own department. */
+	| {
+			kind: "pool";
+			requestId: string;
+			generation: number;
+			action: "create" | "add" | "remove" | "dissolve" | "list";
+			name?: string;
+			role?: PoolRole;
+			members?: string[];
+			hire?: PoolHireMemberInput[];
+			temporary?: boolean;
+			releaseMembers?: boolean;
+	  }
 	/** A member syncing or advancing the personal plan snapshot of the current task (without re-anchoring the status block). */
 	| {
 			kind: "plan";
@@ -709,6 +723,7 @@ const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	board: true,
 	worktree: true,
 	dept: true,
+	pool: true,
 	plan: true,
 	update_task: true,
 	bg_task: true,
@@ -728,7 +743,7 @@ export function isRackEvent(value: unknown): value is RackEvent {
 /** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
-	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "deliver" | "plan" | "bg_task" }
+	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "pool" | "deliver" | "plan" | "bg_task" }
 >;
 
 /** Failure semantics of a member RPC that never produced a reply.
@@ -799,7 +814,7 @@ export type RackFrame =
  * These tools are registered by rack inside the subprocess (see src/rack/rack.ts); the foreground is not involved.
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "bg_task", "talk", "note", "deliver", "report", "wait"],
+	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "pool", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "bg_task", "talk", "note", "deliver", "report", "wait"],
 	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "worktree", "talk", "deliver", "report", "wait"],
 	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
 	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],

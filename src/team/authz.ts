@@ -34,8 +34,8 @@ import {
 	parentOf,
 } from "./department.js";
 
-/** Action kinds: management actions (hire/fire/note/board/dept/create_task/update_task/rework_task/finish_task/worktree) and conversation (talk) all go through authorization. */
-export type Action = "hire" | "fire" | "note" | "board" | "dept" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
+/** Action kinds: management actions (hire/fire/note/board/dept/pool/workflow/create_task/update_task/rework_task/finish_task/worktree) and conversation (talk) all go through authorization. */
+export type Action = "hire" | "fire" | "note" | "board" | "dept" | "pool" | "workflow" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
 	/** The initiator's member name (the foreground passes `"boss"`). */
@@ -323,6 +323,17 @@ export function authorize(team: Team, request: Request): Verdict {
 			actingSuperiorOfDepartment(team, targetDept) !== caller.name
 		) {
 			return { ok: false, reason: `Refused: as manager of "${dept}" you may only restructure within "${dept}" and its direct or vacancy-managed sub-departments, not "${targetDept}"` };
+		}
+		return { ok: true };
+	}
+
+	if (request.action === "pool" || request.action === "workflow") {
+		const targetDept = request.department?.trim();
+		if (targetDept && targetDept !== dept) {
+			return {
+				ok: false,
+				reason: `Refused: as manager of "${dept}" you may only manage ${request.action}s within "${dept}", not "${targetDept}"`,
+			};
 		}
 		return { ok: true };
 	}

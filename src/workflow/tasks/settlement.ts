@@ -689,8 +689,11 @@ async function finishTaskLocked(
 	const actorLabel = actor === "boss" ? "boss" : host.codenameOf(actor);
 	const targetGen = target === "boss" ? 1 : (record?.generation ?? pendingJob?.generation ?? host.team.members[target]?.generation ?? 1);
 	const targetSessionFile = target === "boss" ? undefined : host.team.members[target]?.sessionFile;
-	const fallbackCloseReportPath = reportFile(host.paths, cleanId, target, targetGen, targetSessionFile);
-	const reportPath = record?.reportPath ?? fallbackCloseReportPath;
+	const isUnclaimedPoolTarget = record?.waitingPool === true || target.startsWith("pool:");
+	const fallbackCloseReportPath = isUnclaimedPoolTarget
+		? reportFile(host.paths, cleanId)
+		: reportFile(host.paths, cleanId, target, targetGen, targetSessionFile);
+	const reportPath = record?.reportPath?.trim() ? record.reportPath : fallbackCloseReportPath;
 
 	// Cross-foreground cancellation protection: if the ticket is running in another foreground session that is still online, this foreground cannot abort its turn, so refuse directly instead of faking a successful cancellation.
 	if (outcome === "cancelled" && !pendingJob) {
@@ -785,6 +788,12 @@ async function finishTaskLocked(
 		return {
 			ok: false,
 			message: `Cannot mark task ${cleanId} done: it is still waiting on dependencies and has not executed yet. Cancel it with outcome: "cancelled" if no longer needed.`,
+		};
+	}
+	if (record?.waitingPool && outcome === "done") {
+		return {
+			ok: false,
+			message: `Cannot mark task ${cleanId} done: it is still queued in pool "${record.pool ?? "unknown"}" waiting for an idle member. Cancel it with outcome: "cancelled" if no longer needed.`,
 		};
 	}
 
@@ -1859,6 +1868,11 @@ async function finishTaskLocked(
 	const depNote = depParts.length > 0 ? `\n[dependencies] ${depParts.join("; ")}.` : "";
 	if (!host.closing) {
 		host.drainWaitingAcceptanceReviewers();
+		const settledPool = record?.pool ?? host.team.members[target]?.pool;
+		if (settledPool) {
+			host.drainPoolQueue(settledPool);
+			await host.onPoolTaskSettled(settledPool);
+		}
 	}
 
 	host.onChange();

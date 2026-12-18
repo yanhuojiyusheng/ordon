@@ -50,6 +50,7 @@ export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
 export type BoardEvent = Extract<RackEvent, { kind: "board" }>;
 export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
+export type PoolEvent = Extract<RackEvent, { kind: "pool" }>;
 export type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
@@ -179,6 +180,12 @@ export interface TalkResult {
 	waitingDependency?: boolean;
 	/** Unmet upstream dependencies when `waitingDependency === true`. */
 	unmetDependencies?: TaskDependency[];
+	/** Originating pool name when dispatched to a homogeneous `MemberPool`. */
+	pool?: string;
+	/** `true` when queued on a pool's shared waiting queue awaiting an idle member. */
+	waitingPool?: boolean;
+	/** 1-based position in the pool waiting queue when `waitingPool === true`. */
+	poolQueuePosition?: number;
 	/** /** Kept for old-call compatibility. The result is later returned to the assigner as `[reply from …]`. */
 	reply: string;
 	reportPath: string;
@@ -657,6 +664,16 @@ export interface RuntimeHost {
 	clearAutoReleasePending(target: string): void;
 	/** Re-check deferred temporary releases after a worktree settles or a background task finishes. */
 	sweepDeferredTemporaryReleases(options?: { actor?: string; members?: readonly string[]; departments?: readonly string[] }): Promise<string[]>;
+	/** Run a `pool` management action (`create` / `add` / `remove` / `dissolve` / `list`) for Boss or a sitting Manager. */
+	handlePoolAction(
+		actor: string,
+		params: import("../tools/pool-schema.js").PoolToolParams,
+		options?: { actorGeneration?: number },
+	): Promise<{ ok: boolean; name?: string; members?: string[]; message: string }>;
+	/** Drain FIFO waiting tasks for `poolName` (or all pools when omitted) into newly idle members. */
+	drainPoolQueue(poolName?: string): { claimed: Array<{ taskId: string; pool: string; member: string }> };
+	/** Mark a temporary pool as ready to auto-dissolve once all its tasks & worktrees settle, then sweep. */
+	onPoolTaskSettled(poolName?: string): Promise<void>;
 	/** Re-evaluate tasks waiting on `dependsOn` after an upstream deliver/merge/finish/rework/fail/drop transition. */
 	reconcileDependentTasks(triggerTaskId?: string): {
 		activated: Array<{ taskId: string; target: string; codename: string }>;

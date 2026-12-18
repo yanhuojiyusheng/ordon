@@ -967,6 +967,7 @@ export function deliverReportForHost(
 		);
 		if (mutation.applied && !host.closing) {
 			host.reconcileDependentTasks(doneTaskId);
+			if (sender.pool) host.drainPoolQueue(sender.pool);
 		}
 		if (mutation.applied && standaloneAutoClosedTask && !host.closing) {
 			void host

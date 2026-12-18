@@ -120,6 +120,16 @@ export interface UnifiedTaskRecord {
 	dependsOn?: TaskDependency[];
 	/** `true` while this task has not been dispatched to its target yet because one or more `dependsOn` gates are still unmet. */
 	waitingDependency?: boolean;
+	/** Originating homogeneous `MemberPool` name when this task was dispatched to a pool. */
+	pool?: string;
+	/** `true` while this task sits in `pool`'s shared waiting queue awaiting an idle eligible member. */
+	waitingPool?: boolean;
+	/** Optional member names excluded from claiming this pool task (e.g. excluding a subject task's author from an eval). */
+	excludeTargets?: string[];
+	/** Optional parent live workflow id when created by the `workflow` engine. */
+	workflowId?: string;
+	/** Optional node id within `workflowId`. */
+	workflowNodeId?: string;
 	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or had its worktree dropped unmerged. */
 	dependencyBlock?: TaskDependencyBlock;
 	/** Original dispatch options persisted while `waitingDependency === true` so activation (or restart recovery) cuts a fresh worktree with the exact contract. */
@@ -704,6 +714,35 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.waitingDependency = true;
 				} else {
 					delete rec.waitingDependency;
+				}
+				if (typeof entry.pool === "string" && entry.pool.trim()) {
+					rec.pool = entry.pool.trim();
+				} else {
+					delete rec.pool;
+				}
+				if (entry.waitingPool === true) {
+					rec.waitingPool = true;
+				} else {
+					delete rec.waitingPool;
+				}
+				if (Array.isArray(entry.excludeTargets)) {
+					const cleanExcl = entry.excludeTargets
+						.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+						.map((item) => item.trim());
+					if (cleanExcl.length > 0) rec.excludeTargets = [...new Set(cleanExcl)];
+					else delete rec.excludeTargets;
+				} else {
+					delete rec.excludeTargets;
+				}
+				if (typeof entry.workflowId === "string" && entry.workflowId.trim()) {
+					rec.workflowId = entry.workflowId.trim();
+				} else {
+					delete rec.workflowId;
+				}
+				if (typeof entry.workflowNodeId === "string" && entry.workflowNodeId.trim()) {
+					rec.workflowNodeId = entry.workflowNodeId.trim();
+				} else {
+					delete rec.workflowNodeId;
 				}
 				if (entry.independent === true) {
 					rec.independent = true;

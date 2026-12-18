@@ -13,6 +13,7 @@ import { createHireTool } from "./hire.js";
 import { createNoteTool } from "./note.js";
 import { createPauseTool } from "./pause.js";
 import { createPlanTool } from "./plan.js";
+import { createPoolTool } from "./pool.js";
 import { createResumeTool } from "./resume.js";
 import { createReworkTaskTool } from "./rework-task.js";
 import { createTalkTool } from "./talk.js";
@@ -41,6 +42,7 @@ export function registerBossTools(
 	pi.registerTool(createHireTool(getRuntime));
 	pi.registerTool(createFireTool(getRuntime));
 	pi.registerTool(createDeptTool(getRuntime));
+	pi.registerTool(createPoolTool(getRuntime));
 	pi.registerTool(createNoteTool(getRuntime));
 	pi.registerTool(createBoardTool(getRuntime));
 	pi.registerTool(createCreateTaskTool(getRuntime));

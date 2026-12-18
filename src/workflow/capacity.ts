@@ -7,6 +7,7 @@
  */
 
 import { actingSuperiorOfDepartment, childDepartments } from "../team/department.js";
+import { poolsInScope } from "../team/pool.js";
 import type { Department, Member, Team } from "../team/types.js";
 import { compactAcceptanceEvidence, type TaskAcceptanceState } from "./acceptance.js";
 import { extractTaskGoal } from "./brief.js";
@@ -120,6 +121,10 @@ export interface CapacityTaskView {
 	dependsOn?: readonly TaskDependency[];
 	/** `true` while this task has not been dispatched yet because upstream dependencies are unmet. */
 	waitingDependency?: boolean;
+	/** Originating pool name when dispatched to a `MemberPool`. */
+	pool?: string;
+	/** `true` while sitting in a pool's shared waiting queue awaiting an idle member. */
+	waitingPool?: boolean;
 	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or dropped unmerged. */
 	dependencyBlock?: TaskDependencyBlock;
 	/** Live post-delivery acceptance pipeline status for the latest delivered version. */
@@ -1392,12 +1397,17 @@ interface CapacitySummaryComputation {
 
 function buildCapacitySignature(
 	directBuckets: RoleBuckets,
+	poolSummaries: ReadonlyArray<{ name: string; busy: number; total: number; queued: number }>,
 	childSummaries: readonly DeptSummary[],
 	runningBgTasks: ReadonlyArray<CapacityBgTaskView> | undefined,
 ): string {
 	const bucketSig = (b: RoleBucket) =>
 		`${b.busy.length}/${b.busy.length + b.idle.length}:${[...b.idle].sort().join(",")}`;
 	const directPart = `W=${bucketSig(directBuckets.worker)};R=${bucketSig(directBuckets.reviewer)};E=${bucketSig(directBuckets.explorer)}`;
+	const poolPart = [...poolSummaries]
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map((p) => `${p.name}:${p.busy}/${p.total}:q=${p.queued}`)
+		.join("|");
 	const deptPart = [...childSummaries]
 		.sort((a, b) => a.dept.name.localeCompare(b.dept.name))
 		.map((s) => {
@@ -1421,7 +1431,7 @@ function buildCapacitySignature(
 				.map((bg) => `${bg.id}:${bg.tainted ? "1" : "0"}`)
 				.join(",")
 		: "";
-	return `${directPart}||${deptPart}||${bgPart}`;
+	return `${directPart}||${poolPart}||${deptPart}||${bgPart}`;
 }
 
 function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputation | undefined {
@@ -1437,11 +1447,14 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 
 	const busyMembers = new Set<string>();
 	for (const t of taskList) {
-		if (t.target === "boss" || t.waitingDependency === true) continue;
+		if (t.target === "boss" || t.waitingDependency === true || t.waitingPool === true) continue;
 		if ((t.state === "active" || t.state === "queued") && t.reportedDone !== true) {
 			busyMembers.add(t.target);
 		}
 	}
+
+	const directPools = poolsInScope(team, mgrDept);
+	const pooledMemberNames = new Set<string>(directPools.flatMap((p) => p.members));
 
 	const directBuckets = emptyBuckets();
 	for (const m of Object.values(team.members)) {
@@ -1449,6 +1462,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		const mDept = (m.department ?? "").trim();
 		if (isBoss ? mDept !== "" : mDept !== mgrDept) continue;
 		if (isUnavailable?.(m.name)) continue;
+		if (pooledMemberNames.has(m.name)) continue;
 		const key = classifyBucketRole(m.role);
 		if (busyMembers.has(m.name)) {
 			directBuckets[key].busy.push(m.name);
@@ -1456,6 +1470,17 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 			directBuckets[key].idle.push(m.name);
 		}
 	}
+
+	const poolSummaries = directPools.map((p) => {
+		const activeMembers = p.members.filter((name) => Boolean(team.members[name]) && !isUnavailable?.(name));
+		const busy = activeMembers.filter((name) => busyMembers.has(name)).length;
+		const queued = taskList.filter((t) => t.waitingPool === true && t.pool === p.name).length;
+		return { name: p.name, busy, total: activeMembers.length, queued };
+	});
+	const poolChips = poolSummaries.map((p) => {
+		const qPart = p.queued > 0 ? ` (queued: ${p.queued})` : "";
+		return `pool:${p.name} ${p.busy}/${p.total}${qPart}`;
+	});
 
 	const directChildDepts = isBoss
 		? team.departments.filter((d) => !(d.parent ?? "").trim())
@@ -1470,7 +1495,8 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		directBuckets.reviewer.busy.length +
 		directBuckets.reviewer.idle.length +
 		directBuckets.explorer.busy.length +
-		directBuckets.explorer.idle.length;
+		directBuckets.explorer.idle.length +
+		poolSummaries.reduce((sum, p) => sum + p.total, 0);
 
 	const activeReviewsBySubject = buildActiveReviewsBySubject(taskList);
 	const ownedPendingReview = taskList.filter(
@@ -1519,18 +1545,19 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 
 	const renderCapacityLine = (showIdleNames: boolean): string => {
 		const directText = formatDirectBuckets(directBuckets, showIdleNames);
+		const directCombined = [directText, ...poolChips].filter(Boolean).join(" · ");
 		if (childSummaries.length > 0) {
 			const segments: string[] = [];
-			if (directText) segments.push(`direct: ${directText}`);
+			if (directCombined) segments.push(`direct: ${directCombined}`);
 			segments.push(`depts: ${childSummaries.map((s) => formatDeptSummaryChip(s, showIdleNames)).join(" · ")}`);
 			if (bgChip) segments.push(bgChip);
 			return `[Capacity] ${segments.join(" | ")}`;
 		}
-		const flatParts = [directText, bgChip].filter(Boolean);
+		const flatParts = [directCombined, bgChip].filter(Boolean);
 		return flatParts.length > 0 ? `[Capacity] ${flatParts.join(" · ")}` : "";
 	};
 
-	const capacitySig = buildCapacitySignature(directBuckets, childSummaries, input.runningBgTasks);
+	const capacitySig = buildCapacitySignature(directBuckets, poolSummaries, childSummaries, input.runningBgTasks);
 
 	return {
 		isBoss,
@@ -2441,7 +2468,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 	const taskById = new Map(normalizedTasks.map((t) => [t.taskId, t]));
 	const activeReviewsBySubject = buildActiveReviewsBySubject(normalizedTasks);
 	for (const task of normalizedTasks) {
-		if (task.target === owner || task.target === "boss" || task.waitingDependency === true) continue;
+		if (task.target === owner || task.target === "boss" || task.waitingDependency === true || task.waitingPool === true) continue;
 		const targetMember = team.members[task.target];
 		// Trigger A renders a manager-targeted pending_review accept edge while Trigger B/C skip manager targets;
 		// only skip manager targets for the active/queued straggler paths so scheduling stays aligned with rendering.

@@ -575,7 +575,7 @@ export class DeliveryController {
 			const wt = this.host.worktreeOf(rec.taskId);
 			const isolatedWt = wt && !isDepartmentWorktree(wt) ? wt : undefined;
 			const wtConflict = isolatedWt && existsSync(isolatedWt.path) ? fastWorktreeConflictMarker(isolatedWt.path) : undefined;
-			const liveStatus = this.host.tracker.get(rec.target);
+			const liveStatus = rec.waitingPool || rec.target.startsWith("pool:") ? undefined : this.host.tracker.get(rec.target);
 			const stalledNote =
 				(liveStatus?.state === "stuck" || liveStatus?.state === "dead") &&
 				(!liveStatus.taskId || liveStatus.taskId === rec.taskId)
@@ -611,6 +611,8 @@ export class DeliveryController {
 				...(rec.reviewVerdict ? { reviewVerdict: rec.reviewVerdict } : {}),
 				...(rec.dependsOn?.length ? { dependsOn: rec.dependsOn } : {}),
 				...(rec.waitingDependency ? { waitingDependency: true } : {}),
+				...(rec.pool ? { pool: rec.pool } : {}),
+				...(rec.waitingPool ? { waitingPool: true } : {}),
 				...(rec.dependencyBlock ? { dependencyBlock: rec.dependencyBlock } : {}),
 				...(rec.acceptanceState ? { acceptanceState: rec.acceptanceState } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),

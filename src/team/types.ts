@@ -33,6 +33,15 @@ export function isRole(value: unknown): value is Role {
 /** Non-boss roles that can run inside the rack. */
 export type MemberRole = Exclude<Role, "boss">;
 
+/** Homogeneous leaf roles eligible for membership in a `MemberPool` (never `manager` or `explorer`). */
+export const POOL_ROLES = ["worker", "reviewer"] as const;
+export type PoolRole = (typeof POOL_ROLES)[number];
+
+/** Narrow an unknown value to a valid `PoolRole`. */
+export function isPoolRole(value: unknown): value is PoolRole {
+	return value === "worker" || value === "reviewer";
+}
+
 /** Posts a manager may recruit into its own department. */
 export function isStaffRole(role: unknown): role is Exclude<Role, "boss" | "manager"> {
 	return role === "worker" || role === "reviewer" || role === "explorer";
@@ -96,6 +105,28 @@ export interface Member {
 	temporary?: boolean;
 	/** True when a standalone temporary member's task finished but auto-release was deferred (e.g. waiting on an unmerged worktree or running bg_task). */
 	autoReleasePending?: boolean;
+	/** Optional homogeneous `MemberPool` name this member currently belongs to (within its `department` scope). */
+	pool?: string;
+}
+
+/**
+ * Homogeneous pool of interchangeable leaf members (`worker` or `reviewer`, never `manager` or `explorer`),
+ * with zero management layer, zero sub-departments, shared waiting queue, idle-claim scheduling, and rework affinity.
+ */
+export interface MemberPool {
+	/** Stable ASCII pool id (globally disjoint from member names/codenames and department names). */
+	name: string;
+	/** Strict homogeneous leaf role (`"worker"` | `"reviewer"`). */
+	role: PoolRole;
+	/** Owning tier scope (`""` = boss direct tier; non-empty = owning department name). */
+	department: string;
+	/** Ordered member `name`s belonging to this pool. */
+	members: string[];
+	/** Temporary pool: all members must be `temporary: true`; auto-dissolves once all pool tasks/worktrees settle. */
+	temporary?: boolean;
+	/** Deferred auto-dissolve marker while waiting on unmerged worktrees or running bg_tasks. */
+	autoReleasePending?: boolean;
+	createdAt: string;
 }
 
 export interface Department {
@@ -117,6 +148,8 @@ export interface Team {
 	/** Absolute path of the project root this team belongs to. */
 	root: string;
 	departments: Department[];
+	/** Optional homogeneous member pools (no manager, no nested sub-departments). */
+	pools?: MemberPool[];
 	members: Record<string, Member>;
 	/**
 	 * On-disk revision: incremented on every successful save (report M6).
@@ -147,6 +180,8 @@ export interface Team {
 	 * so members reappear in a "dissolved" department. Record it explicitly and filter by it when merging.
 	 */
 	dissolvedDep?: Record<string, number>;
+	/** Dissolved pool names → timestamp (prevents union-merge resurrection from stale snapshots). */
+	dissolvedPools?: Record<string, number>;
 	/** Foreground boss's accumulated usage and cost across sessions/reloads. */
 	bossUsage?: MemberUsage;
 	bossCost?: MemberCost;

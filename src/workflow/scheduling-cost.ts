@@ -135,7 +135,7 @@ export interface SchedulingCostInput {
 
 const ACCEPT_MERGE_WORKTREE_ACTIONS = new Set(["merge", "drop", "sync"]);
 const REVIEW_WORKTREE_ACTIONS = new Set(["show", "list"]);
-const PLANNING_TOOLS = new Set(["plan", "update_task", "hire", "fire", "dept", "board", "note", "bg_task"]);
+const PLANNING_TOOLS = new Set(["plan", "update_task", "hire", "fire", "dept", "pool", "workflow", "board", "note", "bg_task"]);
 const EXPLORE_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "powershell"]);
 const DISPATCH_TOOLS = new Set(["talk", "pause", "resume"]);
 const CONTEXT_ONLY_TOOLS = new Set(["wait", "compress", "absorb", "decompress", "search_context", "acp_status", "acp_cache", "acp_rule", "acp_retire", "acp_rewrite"]);

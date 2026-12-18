@@ -4,6 +4,8 @@ import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boa
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments, departmentOf } from "./department.js";
+import { alignPools, POOL_NAME_RE } from "./pool.js";
+import { isPoolRole, type MemberPool } from "./types.js";
 import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
 /** Thrown when the team.json structure is invalid. */
@@ -193,6 +195,7 @@ export function cloneTeam(team: Team): Team {
 	if (copy.revived) copy.revived = bareRecord(copy.revived);
 	if (copy.archived) copy.archived = bareRecord(copy.archived);
 	if (copy.dissolvedDep) copy.dissolvedDep = bareRecord(copy.dissolvedDep);
+	if (copy.dissolvedPools) copy.dissolvedPools = bareRecord(copy.dissolvedPools);
 	if (copy.bossSessions) copy.bossSessions = bareRecord(copy.bossSessions);
 	return copy;
 }
@@ -230,7 +233,7 @@ function parseUsage(value: unknown): MemberUsage | undefined {
 }
 
 /** Optional container field: when present it must be an "array of records" or a "record"; bad entries are skipped one by one. */
-const RECORD_MAPS = ["retired", "tombstones", "revived", "archived", "dissolvedDep"] as const;
+const RECORD_MAPS = ["retired", "tombstones", "revived", "archived", "dissolvedDep", "dissolvedPools"] as const;
 
 /** Validate one member record; return it when valid, otherwise the reason (plain words, goes into the warning). */
 function checkMember(
@@ -313,6 +316,7 @@ function checkMember(
 			: {}),
 		...(value.temporary === true ? { temporary: true } : {}),
 		...(value.autoReleasePending === true ? { autoReleasePending: true } : {}),
+		...(typeof value.pool === "string" && value.pool.trim() ? { pool: value.pool.trim() } : {}),
 	};
 	return warn ? { ok: true, member, warn } : { ok: true, member };
 }
@@ -398,6 +402,36 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		});
 	});
 
+	const pools: MemberPool[] = [];
+	if (Array.isArray(raw.pools)) {
+		const seenPools = new Set<string>();
+		raw.pools.forEach((value, index) => {
+			if (!isRecord(value) || typeof value.name !== "string" || !value.name.trim()) {
+				warnings.push(`unusable roster pool #${index + 1}, skipped: missing name`);
+				return;
+			}
+			const name = value.name.trim();
+			if (!POOL_NAME_RE.test(name) || !isPoolRole(value.role)) {
+				warnings.push(`unusable roster pool "${name}" (#${index + 1}), skipped: invalid name or role`);
+				return;
+			}
+			if (seenPools.has(name)) {
+				warnings.push(`duplicate roster pool "${name}" (#${index + 1}); keeping first entry`);
+				return;
+			}
+			seenPools.add(name);
+			pools.push({
+				name,
+				role: value.role,
+				department: typeof value.department === "string" ? value.department.trim() : "",
+				members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
+				...(value.temporary === true ? { temporary: true } : {}),
+				...(value.autoReleasePending === true ? { autoReleasePending: true } : {}),
+				createdAt: typeof value.createdAt === "string" && value.createdAt ? value.createdAt : new Date().toISOString(),
+			});
+		});
+	}
+
 	const bossUsage = parseUsage(raw.bossUsage);
 	const bossCost = typeof raw.bossCost === "number" && Number.isFinite(raw.bossCost) ? raw.bossCost : undefined;
 	let bossSession: Team["bossSession"];
@@ -436,6 +470,7 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
 		root: typeof raw.root === "string" ? raw.root : "",
 		departments,
+		...(pools.length > 0 ? { pools } : {}),
 		members,
 		...(raw.revision !== undefined ? { revision: raw.revision } : {}),
 		...(bossUsage ? { bossUsage } : {}),
@@ -474,10 +509,10 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 			// `dissolvedDep` is the exception: its keys are department names and may contain Chinese and spaces, but they are still
 			// trimmed to the canonical department name, and padded/canonical duplicates collapse to the latest timestamp deterministically.
 			let key = rawKey;
-			if (field === "dissolvedDep") {
+			if (field === "dissolvedDep" || field === "dissolvedPools") {
 				key = rawKey.trim();
 				if (!key) {
-					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(rawKey)}, skipped: blank department name`);
+					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(rawKey)}, skipped: blank name`);
 					continue;
 				}
 			} else {
@@ -489,7 +524,7 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 				}
 			}
 			const existing = clean[key];
-			clean[key] = field === "dissolvedDep" && existing !== undefined ? Math.max(existing, entry) : entry;
+			clean[key] = (field === "dissolvedDep" || field === "dissolvedPools") && existing !== undefined ? Math.max(existing, entry) : entry;
 		}
 		team[field] = clean;
 	}
@@ -541,6 +576,7 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
 	alignDepartments(team, collected);
+	alignPools(team, collected);
 	normalizeSessionFiles(team, paths, collected);
 	return team;
 }
@@ -699,6 +735,7 @@ export function saveTeam(paths: StewardPaths, team: Team, options: { requireCurr
 export function saveTeamNow(paths: StewardPaths, team: Team): void {
 	team.revision = Math.max(team.revision ?? 0, rosterStampRevision(paths.projectRoot, paths.teamName)) + 1;
 	alignDepartments(team);
+	alignPools(team);
 	writeJsonAtomic(paths.team, team);
 }
 
@@ -743,6 +780,7 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 	const retiredTable = bareRecord(current.retired);
 	const archivedTable = bareRecord(current.archived);
 	const dissolvedTable = bareRecord(current.dissolvedDep);
+	const dissolvedPoolsTable = bareRecord(current.dissolvedPools);
 	for (const name of Object.keys(tombstones)) delete members[name];
 	for (const [name, previous] of Object.entries(older?.members ?? {})) {
 		const member = members[name];
@@ -773,6 +811,12 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 	for (const dept of stale && options.supersede !== true ? memory.departments : []) {
 		if (!dissolvedTable[dept.name] && !departments.some((item) => item.name === dept.name)) departments.push({ ...dept });
 	}
+	const pools = (current.pools ?? []).map((p) => ({ ...p, members: [...p.members] }));
+	for (const p of stale && options.supersede !== true ? (memory.pools ?? []) : []) {
+		if (!dissolvedPoolsTable[p.name] && !pools.some((item) => item.name === p.name)) {
+			pools.push({ ...p, members: [...p.members] });
+		}
+	}
 	const bestBossUsage =
 		(older?.bossUsage?.total ?? 0) > (current.bossUsage?.total ?? 0) ? older?.bossUsage : current.bossUsage;
 	const bestBossCost = Math.max(current.bossCost ?? 0, older?.bossCost ?? 0);
@@ -795,8 +839,10 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 		// table, and `...current` would spread that plain prototype straight into the merged roster.
 		...(current.revived ? { revived: bareRecord(current.revived) } : {}),
 		...(current.dissolvedDep ? { dissolvedDep: dissolvedTable } : {}),
+		...(current.dissolvedPools ? { dissolvedPools: dissolvedPoolsTable } : {}),
 		...(current.archived ? { archived: archivedTable } : {}),
 		departments,
+		...(pools.length > 0 ? { pools } : {}),
 		recalls: recalls?.length ? recalls : undefined,
 		...(bestBossUsage ? { bossUsage: bestBossUsage } : {}),
 		...(bestBossCost > 0 || current.bossCost !== undefined ? { bossCost: bestBossCost } : {}),
@@ -806,6 +852,7 @@ export function mergeTeam(memory: Team, disk: Team | undefined, options: { super
 		...(bestBossLastEventAt > 0 ? { bossLastEventAt: bestBossLastEventAt } : {}),
 	};
 	alignDepartments(next);
+	alignPools(next);
 	return next;
 }
 
@@ -1327,6 +1374,23 @@ export function reviveDepartment(team: Team, name: string): void {
 	if (!team.dissolvedDep) return;
 	delete team.dissolvedDep[name];
 	if (Object.keys(team.dissolvedDep).length === 0) team.dissolvedDep = undefined;
+}
+
+/** Dissolve a pool (records tombstone so stale disk merges never resurrect it) and clear member.pool pointers. */
+export function dissolvePoolRecord(team: Team, name: string, now = Date.now()): void {
+	team.pools = (team.pools ?? []).filter((p) => p.name !== name);
+	if (team.pools.length === 0) delete team.pools;
+	for (const m of Object.values(team.members)) {
+		if (m.pool === name) delete m.pool;
+	}
+	team.dissolvedPools = withEntry(team.dissolvedPools, name, now);
+}
+
+/** Clear the dissolve marker when recreating a pool with a previously dissolved name. */
+export function revivePool(team: Team, name: string): void {
+	if (!team.dissolvedPools) return;
+	delete team.dissolvedPools[name];
+	if (Object.keys(team.dissolvedPools).length === 0) team.dissolvedPools = undefined;
 }
 
 /** Write a member state file (`members/<dir>/status.json`). */
