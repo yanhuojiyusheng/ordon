@@ -177,6 +177,7 @@ function readStrictTaskLedger(path: string):
 	}
 	const tasks: DiskTaskRecord[] = [];
 	const snapshotInvalid: string[] = [];
+	const seenTaskIds = new Set<string>();
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
 		const where = `Record ${index + 1}`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -188,6 +189,7 @@ function readStrictTaskLedger(path: string):
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
 			return { ok: false, path, reason: `${where} (taskId=${taskId}) is missing target` };
 		}
+		const target = rec.target.trim();
 		// Legacy snapshots and leftover migrated rows naturally have no state: normalize to `active`, or the status block and lists would hide the whole record.
 		// An illegal value written by v1 is a manual edit or migration leftover: migration compatibility skips only that row plus one diagnostic (same policy as the foreground v1 branch);
 		// v2 is the single source of truth, so one illegal row breaks the whole file — dropping a row lets the next write erase it forever.
@@ -198,7 +200,19 @@ function readStrictTaskLedger(path: string):
 			snapshotInvalid.push(detail);
 			continue;
 		}
-		tasks.push({ ...rec, state });
+		// One taskId is one work order, keyed on the trimmed id: `" t1 "` and `"t1"` collide. Both v2 and legacy v1 snapshots fail the whole read,
+		// exactly like the foreground `task-store.ts` (the v1 snapshot branch throws on duplicate ids too).
+		if (seenTaskIds.has(taskId)) {
+			return {
+				ok: false,
+				path,
+				reason: `${where} (taskId=${taskId}) duplicates the taskId of an earlier record; loading both is impossible and one row would be silently dropped on the next write`,
+			};
+		}
+		seenTaskIds.add(taskId);
+		const normalized: DiskTaskRecord = { ...rec, taskId, target, state };
+		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
+		tasks.push(normalized);
 	}
 	const diagnostics = snapshotInvalid.length > 0 ? [snapshotUnmergedMessage(path, snapshotInvalid)] : [];
 	return { ok: true, version, tasks, migrated, diagnostics };
@@ -226,6 +240,7 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 	if (!Array.isArray(envelope.tasks)) return { status: "broken", reason: "tasks is not an array" };
 	const records: DiskTaskRecord[] = [];
 	const invalid: string[] = [];
+	const seenTaskIds = new Set<string>();
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
 		const where = `Record ${index + 1}`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -242,13 +257,22 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 			invalid.push(`${where} (taskId=${taskId}) is missing target`);
 			continue;
 		}
+		const target = rec.target.trim();
 		// Legacy package rows naturally have no state: normalize to active; an explicitly broken value invalidates only that row, not the whole package.
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !isDiskLedgerState(state)) {
 			invalid.push(`${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`);
 			continue;
 		}
-		records.push({ ...rec, taskId, state });
+		// Keep the first copy and name the collision in diagnostics, same policy as the foreground legacy package reader.
+		if (seenTaskIds.has(taskId)) {
+			invalid.push(`${where} (taskId=${taskId}) duplicates the taskId of an earlier record`);
+			continue;
+		}
+		seenTaskIds.add(taskId);
+		const normalized: DiskTaskRecord = { ...rec, taskId, target, state };
+		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
+		records.push(normalized);
 	}
 	return { status: "parsed", records, invalid };
 }
@@ -304,21 +328,27 @@ function snapshotUnmergedMessage(path: string, invalid: readonly string[]): stri
 }
 
 /**
- * Legacy runtimes and manual edits can leave surrounding whitespace in `assignerDepartment`.
- * Trim it at the parse boundary while preserving absent (undefined) and explicit empty-string semantics,
- * so rack get_task/wait delegated checks match the canonical department key.
+ * Legacy runtimes and manual edits can leave surrounding whitespace in task identity fields
+ * (`taskId`/`target`/`assigner`/`assignerDepartment`). Trim them at the parse boundary while preserving
+ * absent (undefined) and explicit empty-string semantics, so rack get_task/wait checks match the canonical keys.
  */
 function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
-	if (typeof record.assignerDepartment === "string") {
-		const trimmed = record.assignerDepartment.trim();
-		return trimmed === record.assignerDepartment ? record : { ...record, assignerDepartment: trimmed };
+	let normalized = record;
+	for (const field of ["taskId", "target", "assigner"] as const) {
+		const value = normalized[field];
+		if (typeof value === "string" && value.trim() !== value) {
+			normalized = { ...normalized, [field]: value.trim() };
+		}
 	}
-	if (Object.hasOwn(record, "assignerDepartment")) {
-		const normalized = { ...record };
-		delete normalized.assignerDepartment;
-		return normalized;
+	if (typeof normalized.assignerDepartment === "string") {
+		const trimmed = normalized.assignerDepartment.trim();
+		if (trimmed !== normalized.assignerDepartment) normalized = { ...normalized, assignerDepartment: trimmed };
+	} else if (Object.hasOwn(normalized, "assignerDepartment")) {
+		const cleaned = { ...normalized };
+		delete cleaned.assignerDepartment;
+		normalized = cleaned;
 	}
-	return record;
+	return normalized;
 }
 
 export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
@@ -493,8 +523,10 @@ export function isDelegatedDiskTask(
 	memberName: string,
 	actingVacantDepts: ReadonlySet<string>,
 ): boolean {
-	if (record.target === memberName) return false;
-	if (record.assigner === memberName) return true;
+	const target = typeof record.target === "string" ? record.target.trim() : "";
+	if (target === memberName) return false;
+	const assigner = typeof record.assigner === "string" ? record.assigner.trim() : "";
+	if (assigner === memberName) return true;
 	return typeof record.assignerDepartment === "string" && actingVacantDepts.has(record.assignerDepartment.trim());
 }
 
