@@ -103,14 +103,15 @@ function resolveCloneSource(host: RuntimeHost, rawCloneFrom: string | undefined,
 	if (!source) {
 		throw new Error(`Clone source "${raw}" does not exist or is not on the roster`);
 	}
+	const applicantDept = departmentOf(applicant);
 	const sourceDept = departmentOf(source);
 	const inScope = Boolean(
 		sourceDept &&
-		(sourceDept === applicant.department ||
-			departmentAncestors(host.team, sourceDept).some((anc) => anc.name === applicant.department)),
+		(sourceDept === applicantDept ||
+			departmentAncestors(host.team, sourceDept).some((anc) => anc.name === applicantDept)),
 	);
 	if (!inScope) {
-		throw new Error(`Rejected: a manager can only clone itself or active members of its own/direct sub-departments (${source.codename} is not under "${applicant.department}")`);
+		throw new Error(`Rejected: a manager can only clone itself or active members of its own/direct sub-departments (${source.codename} is not under "${applicantDept}")`);
 	}
 	return source.name;
 }
@@ -203,14 +204,15 @@ function managedHireBlock(host: RuntimeHost, applicant: HireApplicant, members: 
 	if (!member || member.name === "boss" || (member.generation ?? 1) !== applicant.generation) {
 		return "Rejected: the original applicant has left or changed identity";
 	}
-	const verdict = authorize(host.team, { from: member.name, action: "hire", department: applicant.department });
+	const applicantDept = departmentOf(applicant);
+	const verdict = authorize(host.team, { from: member.name, action: "hire", department: applicantDept });
 	if (!verdict.ok) return verdict.reason ?? "Rejected: the original applicant has no hiring permission";
 	for (const entry of members) {
 		const targetDept = (entry.department ?? "").trim();
 		const parentDept = (entry.parentDepartment ?? "").trim();
-		if (targetDept === applicant.department) {
+		if (targetDept === applicantDept) {
 			if (parentDept) {
-				return `Rejected: direct hiring in department "${applicant.department}" cannot specify parentDepartment`;
+				return `Rejected: direct hiring in department "${applicantDept}" cannot specify parentDepartment`;
 			}
 			if (!isStaffRole(entry.role)) {
 				return "Rejected: an incumbent manager can only hire worker, reviewer or explorer for its own department";
@@ -218,23 +220,23 @@ function managedHireBlock(host: RuntimeHost, applicant: HireApplicant, members: 
 			continue;
 		}
 		if (!targetDept) {
-			return `Rejected: an incumbent manager can only hire for its own department "${applicant.department}" or direct sub-departments`;
+			return `Rejected: an incumbent manager can only hire for its own department "${applicantDept}" or direct sub-departments`;
 		}
 		const existingSub = departmentBy(host.team, targetDept);
 		if (existingSub) {
-			if ((existingSub.parent ?? "") !== applicant.department) {
-				return `Rejected: an incumbent manager can only hire for its own department "${applicant.department}" or direct sub-departments ("${targetDept}" is not your direct sub-department)`;
+			if ((existingSub.parent ?? "") !== applicantDept) {
+				return `Rejected: an incumbent manager can only hire for its own department "${applicantDept}" or direct sub-departments ("${targetDept}" is not your direct sub-department)`;
 			}
-			if (parentDept && parentDept !== applicant.department) {
-				return `Rejected: direct sub-department "${targetDept}" must have "${applicant.department}" as its parent`;
+			if (parentDept && parentDept !== applicantDept) {
+				return `Rejected: direct sub-department "${targetDept}" must have "${applicantDept}" as its parent`;
 			}
 			if (!isStaffRole(entry.role) && entry.role !== "manager") {
 				return "Rejected: sub-departments can only hire manager, worker, reviewer or explorer";
 			}
 			continue;
 		}
-		if (parentDept !== applicant.department) {
-			return `Rejected: a sub-department "${targetDept}" created by an incumbent manager must hang under its own department "${applicant.department}"`;
+		if (parentDept !== applicantDept) {
+			return `Rejected: a sub-department "${targetDept}" created by an incumbent manager must hang under its own department "${applicantDept}"`;
 		}
 		if (!isStaffRole(entry.role) && entry.role !== "manager") {
 			return "Rejected: sub-departments can only hire manager, worker, reviewer or explorer";
