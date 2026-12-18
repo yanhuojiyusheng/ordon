@@ -23,6 +23,7 @@ import {
 	type ReceiptPayloadContext,
 } from "./capacity.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
+import { isWorkflowQuiescent } from "./graph-model.js";
 import { readWorkflowLedger } from "./graph-store.js";
 import {
 	IDLE_COALESCE_MAX_MS,
@@ -580,8 +581,8 @@ export class DeliveryController {
 				const wf = cachedWorkflows[rec.workflowId];
 				const node = wf?.nodes[rec.workflowNodeId];
 				if (wf && wf.status === "active" && node) {
-					const waveNotified = wf.notifiedWaves?.includes(node.waveId) === true;
-					if (node.state !== "blocked" && (node.state !== "ready" || !waveNotified)) {
+					// Still engine-managed while other graph nodes execute; once the graph is quiescent the owner holds the decision.
+					if (node.state !== "blocked" && !isWorkflowQuiescent(wf)) {
 						workflowManagedInFlight = true;
 					}
 				}

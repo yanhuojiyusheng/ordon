@@ -1,17 +1,20 @@
 /**
- * Universal Live-DAG Workflow Execution Engine.
+ * Unified Workflow Graph Execution Engine (`nodes + edges`).
  *
- * Orchestrates domain-agnostic `work`, `gate` (0-token frozen-worktree shell checks), and `eval`
- * (read-only pass/fail evaluation) nodes across Individual members, homogeneous Pools, and
- * Departments (recursive sub-layers), with:
- * - Automatic upstream output piping (`pipe: "summary" | "full" | "none"`)
- * - Conditional routing (`when: "always" | "pass" | "fail"`)
- * - Bounded `onFail.rework` loops with rework affinity to the original member & worktree
- * - Silent intermediate handoffs & default per-wave join/barrier wake-up
- * - Consolidated `[WORKFLOW READY]` / `[WORKFLOW BLOCKED]` decision cards
- * - Live graph expansion (`add`) with optional auto-closing of consumed read-only sources
- * - Durable persistence (`workflows.json`) + automatic archival (`logs/workflow-history.jsonl`)
- * - Zero auto-merge into main branches (explicit owner `finish_task({ merge: true })` required)
+ * Every workflow is a directed control-flow graph that starts at `owner` (Boss or a sitting manager)
+ * and returns to `owner`. Tokens travel along edges:
+ * - Agent nodes dispatch tasks to individuals, pools, or department managers. Write agents fire their
+ *   outgoing edges on delivery and stay `pending_review` until the owner settles them; read-only
+ *   agents emit `pass` / `fail` and auto-close.
+ * - Run nodes execute 0-token shell commands in the worktree inherited from the nearest upstream write
+ *   node (or the owner checkout) and emit `pass` / `fail`.
+ * - Owner checkpoints pause the graph and wake the owner; `workflow({ action: "resume" })` continues.
+ *
+ * Joins wait for every forward incoming edge (null `skipped` tokens prevent diamond deadlocks), back-edges
+ * re-enter loops (in-place `rework_task` for an unmerged write node, a fresh task otherwise), forward
+ * activation of a write node waits for upstream write nodes to merge, unhandled `fail` blocks the node,
+ * unhandled `pass` returns to owner, and a single consolidated card is emitted whenever the graph goes
+ * quiescent. The engine never merges: `finish_task({ merge: true })` keeps that authority.
  */
 
 import { randomBytes } from "node:crypto";
@@ -27,32 +30,32 @@ import type { Member, Team } from "../team/types.js";
 import type { WorkflowToolParams } from "../tools/workflow-schema.js";
 import type { AcceptanceCheckResult } from "./acceptance.js";
 import { resolveTaskDeliveryWorktree } from "./acceptance-pipeline.js";
-import {
-	type AcceptanceRunner,
-	computeIntegrationDrift,
-	runIntegrationCandidateChecks,
-} from "./acceptance-runner.js";
+import { type AcceptanceRunner, computeIntegrationDrift, runIntegrationCandidateChecks } from "./acceptance-runner.js";
 import type { WriteScopeEntry } from "./brief.js";
 import { type DeliverableVerdict, resolveReviewVerdict } from "./deliverable.js";
 import {
-	compileAndValidateWorkflowNodes,
-	findLoopResetNodes,
-	isSettledWorkflowNodeState,
-	type WorkflowEdge,
-	type WorkflowHistoryRecord,
-	type WorkflowNodeRecord,
-	type WorkflowRecord,
-} from "./graph-types.js";
+	checkpointBranches,
+	compileWorkflowGraph,
+	END_BRANCH,
+	edgeMatchesOutcome,
+	type GraphEdge,
+	type GraphEdgeState,
+	type GraphEdgeToken,
+	type GraphNodeRecord,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+	isTerminalNodeState,
+	isVerdictNode,
+	isWorkflowQuiescent,
+	isWriteNode,
+	loopBody,
+	OWNER_NODE,
+} from "./graph-model.js";
+import { renderWorkflowGraph } from "./graph-render.js";
 import { appendWorkflowHistory, mutateWorkflowLedger, readWorkflowLedger } from "./graph-store.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
-import type {
-	AssignedTaskRecord,
-	FinishTaskResult,
-	ReworkTaskResult,
-	RuntimeHost,
-	TalkResult,
-} from "./runtime-types.js";
+import type { AssignedTaskRecord, FinishTaskResult, ReworkTaskResult, RuntimeHost, TalkResult } from "./runtime-types.js";
 import { readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
 import { formatDeliverWorktreeDiffDetailed, isDepartmentWorktree } from "./worktree.js";
 
@@ -88,12 +91,7 @@ export interface WorkflowEngineHooks {
 		excludeTargets?: string[];
 		skipLegacyAcceptance: true;
 	}): Promise<TalkResult>;
-	reworkTask(
-		from: string,
-		taskId: string,
-		text: string,
-		options?: { automated?: boolean },
-	): Promise<ReworkTaskResult>;
+	reworkTask(from: string, taskId: string, text: string, options?: { automated?: boolean }): Promise<ReworkTaskResult>;
 	finishTask(
 		actor: string,
 		taskId: string,
@@ -122,34 +120,51 @@ export interface WorkflowDeliveryOutcome {
 	suppressDefaultReceipt: boolean;
 }
 
-interface PendingDispatch {
-	workflowId: string;
-	nodeId: string;
+/** Side effects collected under the ledger lock and executed after it is released. */
+interface Effects {
+	dispatch: Array<{ nodeId: string; mode: "fresh" | "rework"; feedback?: string }>;
+	runs: string[];
+	abortRuns: string[];
+	blocked: Array<{ nodeId: string; reason: string }>;
 }
+
+const newEffects = (): Effects => ({ dispatch: [], runs: [], abortRuns: [], blocked: [] });
+
+interface EngineCtx {
+	host: RuntimeHost;
+	historyMap: Map<string, TaskHistoryRecord>;
+	now: number;
+}
+
 
 function makeWorkflowId(): string {
 	return `wf-${randomBytes(4).toString("hex")}`;
 }
 
+const runKey = (wfId: string, nodeId: string): string => `wf:${wfId}:${nodeId}`;
+
+function edgeState(wf: GraphWorkflowRecord, e: GraphEdge): GraphEdgeState {
+	let st = wf.edgeStates[e.id];
+	if (!st) {
+		st = { token: "none", runs: 0 };
+		wf.edgeStates[e.id] = st;
+	}
+	return st;
+}
+
+// ---------------------------------------------------------------------------
+// Scope & lookups
+// ---------------------------------------------------------------------------
+
 function resolveActorScope(
 	team: Team,
 	actor: string,
 ): { ok: true; owner: string; ownerDepartment: string } | { ok: false; message: string } {
-	if (actor === "boss") {
-		return { ok: true, owner: "boss", ownerDepartment: "" };
-	}
+	if (actor === "boss") return { ok: true, owner: "boss", ownerDepartment: "" };
 	const loc = locate(team, actor);
-	if (!loc) {
-		return { ok: false, message: `Refused: actor "${actor}" is not on the team roster.` };
-	}
-	const verdict = authorize(team, {
-		from: actor,
-		action: "workflow",
-		department: loc.department ?? "",
-	});
-	if (!verdict.ok) {
-		return { ok: false, message: verdict.reason ?? "workflow action refused" };
-	}
+	if (!loc) return { ok: false, message: `Refused: actor "${actor}" is not on the team roster.` };
+	const verdict = authorize(team, { from: actor, action: "workflow", department: loc.department ?? "" });
+	if (!verdict.ok) return { ok: false, message: verdict.reason ?? "workflow action refused" };
 	return { ok: true, owner: loc.name, ownerDepartment: loc.department ?? "" };
 }
 
@@ -158,17 +173,11 @@ function resolveTargetInScope(
 	actor: string,
 	ownerDepartment: string,
 	rawTarget: string,
-):
-	| { ok: true; canonical: string; isPool: boolean; readOnlyRole: boolean }
-	| { ok: false; message: string } {
+): { ok: true; canonical: string; readOnlyRole: boolean } | { ok: false; message: string } {
 	const trimmed = rawTarget.trim();
-	if (!trimmed) {
-		return { ok: false, message: "Workflow node target must be non-empty." };
-	}
+	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
 	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
-	if (pool) {
-		return { ok: true, canonical: pool.name, isPool: true, readOnlyRole: pool.role === "reviewer" };
-	}
+	if (pool) return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer" };
 	const member = findMember(team, trimmed);
 	if (!member) {
 		return {
@@ -177,210 +186,392 @@ function resolveTargetInScope(
 		};
 	}
 	const auth = authorize(team, { from: actor, action: "create_task", target: member.name });
-	if (!auth.ok) {
-		return { ok: false, message: auth.reason ?? `Cannot target "${trimmed}" from ${actor}.` };
-	}
+	if (!auth.ok) return { ok: false, message: auth.reason ?? `Cannot target "${trimmed}" from ${actor}.` };
 	if (actor === "boss") {
 		const gateReason = checkBossDirectCommandGate(team, member.name, "create_task");
-		if (gateReason) {
-			return { ok: false, message: gateReason };
-		}
+		if (gateReason) return { ok: false, message: gateReason };
 	}
-	return {
-		ok: true,
-		canonical: member.name,
-		isPool: false,
-		readOnlyRole: member.role === "reviewer" || member.role === "explorer",
-	};
+	return { ok: true, canonical: member.name, readOnlyRole: member.role === "reviewer" || member.role === "explorer" };
+}
+
+function buildHistoryMap(host: RuntimeHost): Map<string, TaskHistoryRecord> {
+	const map = new Map<string, TaskHistoryRecord>();
+	for (const rec of readTaskHistory(host.paths)) map.set(rec.taskId, rec);
+	return map;
 }
 
 function lookupExternalTask(
 	host: RuntimeHost,
 	taskId: string,
-	historyCache?: Map<string, TaskHistoryRecord>,
+	historyMap: Map<string, TaskHistoryRecord>,
 ): { live?: AssignedTaskRecord; history?: TaskHistoryRecord } {
 	const live = host.assignedTasks.get(taskId);
 	if (live) return { live };
-	if (historyCache) {
-		const cached = historyCache.get(taskId);
-		return cached ? { history: cached } : {};
-	}
-	const history = readTaskHistory(host.paths);
-	for (let i = history.length - 1; i >= 0; i -= 1) {
-		const item = history[i];
-		if (item && item.taskId === taskId) return { history: item };
-	}
-	return {};
+	const history = historyMap.get(taskId);
+	return history ? { history } : {};
 }
 
-function buildHistoryMap(host: RuntimeHost): Map<string, TaskHistoryRecord> {
-	const map = new Map<string, TaskHistoryRecord>();
-	for (const rec of readTaskHistory(host.paths)) {
-		map.set(rec.taskId, rec);
-	}
-	return map;
+function verdictMatches(when: string, verdict: string | undefined): boolean {
+	if (when === "always") return true;
+	if (when === "pass") return verdict !== "fail";
+	if (when === "fail") return verdict === "fail";
+	return false;
 }
 
-type EdgeStatus = "satisfied" | "waiting" | "impossible" | "blocked";
-
-function evaluateEdge(
-	host: RuntimeHost,
-	wf: WorkflowRecord,
-	edge: WorkflowEdge,
-	historyMap: Map<string, TaskHistoryRecord>,
-): EdgeStatus {
-	const up = wf.nodes[edge.from];
-	if (up) {
-		if (up.state === "cancelled" || up.state === "blocked") return "blocked";
-		if (up.state === "skipped") return "impossible";
-
-		if (up.kind === "gate" || up.kind === "eval") {
-			if (up.state === "passed") {
-				if (edge.when === "fail") return "impossible";
-				return "satisfied";
-			}
-			if (up.state === "failed") {
-				if (edge.when === "pass") return "impossible";
-				return "satisfied";
-			}
-			return "waiting";
-		}
-
-		// up.kind === "work"
-		let conditionMet = false;
-		switch (edge.condition) {
-			case "delivered":
-				conditionMet =
-					up.state === "pending_review" ||
-					up.state === "ready" ||
-					up.state === "passed" ||
-					up.state === "merged";
-				break;
-			case "passed":
-				conditionMet = up.state === "ready" || up.state === "passed" || up.state === "merged";
-				break;
-			case "accepted":
-				conditionMet = up.state === "passed" || up.state === "merged";
-				break;
-			case "merged":
-				conditionMet = up.state === "merged" || (up.readOnly === true && up.state === "passed");
-				break;
-		}
-		if (!conditionMet) return "waiting";
-		if (edge.when === "pass" && up.verdict === "fail") return "impossible";
-		if (edge.when === "fail" && up.verdict !== "fail") return "impossible";
-		return "satisfied";
-	}
-
-	// External task reference
-	const ext = lookupExternalTask(host, edge.from, historyMap);
+function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
+	const ext = lookupExternalTask(ctx.host, e.from, ctx.historyMap);
 	if (ext.live) {
-		const rec = ext.live;
-		if (edge.condition === "delivered" || edge.condition === "passed") {
-			if (rec.state === "pending_review" && rec.reportedDone === true) {
-				if (edge.when === "pass" && rec.deliverableVerdict === "fail") return "impossible";
-				if (edge.when === "fail" && rec.deliverableVerdict !== "fail") return "impossible";
-				return "satisfied";
-			}
+		if (ext.live.state === "pending_review" && ext.live.reportedDone === true) {
+			return verdictMatches(e.when, ext.live.deliverableVerdict) ? "fired" : "skipped";
 		}
-		return "waiting";
+		return "none";
 	}
 	if (ext.history) {
-		const h = ext.history;
-		if (h.outcome === "cancelled") return "blocked";
-		if (edge.condition === "merged") {
-			if (h.droppedUnmergedAt !== undefined) return "blocked";
-			if (h.mergedAt === undefined && h.worktreeBranch) return "blocked";
-		}
-		return "satisfied";
+		if (ext.history.outcome !== "done") return "skipped";
+		return verdictMatches(e.when, undefined) ? "fired" : "skipped";
 	}
-	return "blocked";
+	return "skipped";
 }
 
-function hasPostDeliveryDownstream(wf: WorkflowRecord, workNodeId: string): boolean {
-	for (const node of Object.values(wf.nodes)) {
-		if (node.id === workNodeId) continue;
-		if (node.state === "cancelled" || node.state === "skipped") continue;
-		if (node.subject === workNodeId) return true;
-		if (node.after.some((e) => e.from === workNodeId && e.condition === "delivered")) return true;
-	}
-	return false;
-}
-
-function hasFailBranchDownstream(wf: WorkflowRecord, nodeId: string): boolean {
-	for (const node of Object.values(wf.nodes)) {
-		if (node.id === nodeId) continue;
-		if (node.state === "cancelled" || node.state === "skipped") continue;
-		if (node.after.some((e) => e.from === nodeId && (e.when === "fail" || e.when === "always"))) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function isSubjectValidationComplete(wf: WorkflowRecord, workNodeId: string): boolean {
-	const validators = Object.values(wf.nodes).filter(
-		(n) => n.subject === workNodeId && (n.kind === "gate" || n.kind === "eval"),
+function hasPendingExternal(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
+	return wf.edges.some(
+		(e) =>
+			e.from !== OWNER_NODE &&
+			!wf.nodes[e.from] &&
+			(wf.edgeStates[e.id]?.token ?? "none") === "none" &&
+			(host.pending.has(e.from) || host.assignedTasks.has(e.from)),
 	);
-	if (validators.length === 0) return true;
-	return validators.every((v) => v.state === "passed" || v.state === "skipped");
 }
 
-function isWaveInFlight(wf: WorkflowRecord, waveId: number): boolean {
-	for (const node of Object.values(wf.nodes)) {
-		if (node.waveId !== waveId) continue;
-		if (node.state === "waiting" || node.state === "running") return true;
-		if (node.kind === "work" && node.state === "pending_review") {
-			if (!isSubjectValidationComplete(wf, node.id)) return true;
-			// Still in flight if a downstream node in the same wave depends on this work node's delivery.
-			const sameWaveDeliveryConsumer = Object.values(wf.nodes).some(
-				(other) =>
-					other.waveId === waveId &&
-					other.id !== node.id &&
-					(other.state === "waiting" || other.state === "running") &&
-					other.after.some((e) => e.from === node.id && e.condition === "delivered"),
-			);
-			if (sameWaveDeliveryConsumer) return true;
+/** Nearest upstream write task along fired forward edges (worktree / subject inheritance). */
+function findSubject(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	nodeId: string,
+): { taskId: string; nodeId?: string; member?: string } | undefined {
+	const seen = new Set<string>([nodeId]);
+	const queue = [nodeId];
+	while (queue.length) {
+		const cur = queue.shift()!;
+		for (const e of wf.edges) {
+			if (e.to !== cur || e.back || e.from === OWNER_NODE) continue;
+			if (wf.edgeStates[e.id]?.token !== "fired") continue;
+			const up = wf.nodes[e.from];
+			if (!up) {
+				const live = host.assignedTasks.get(e.from);
+				if (live && !live.readOnly && live.run?.readOnly !== true) return { taskId: e.from, member: live.target };
+				continue;
+			}
+			if (isWriteNode(up) && up.taskId) {
+				return { taskId: up.taskId, nodeId: up.id, ...(up.assignedMember ? { member: up.assignedMember } : {}) };
+			}
+			if (!seen.has(up.id)) {
+				seen.add(up.id);
+				queue.push(up.id);
+			}
 		}
 	}
-	return false;
+	return undefined;
 }
 
-function resolveUpstreamAbsolutePath(host: RuntimeHost, rawPath: string | undefined): string | undefined {
+/** Upstream write tasks (along fired forward edges) that must merge before `nodeId` (a write node) may start fresh. */
+function mergeHolds(host: RuntimeHost, wf: GraphWorkflowRecord, nodeId: string): string[] {
+	const holds: string[] = [];
+	const seen = new Set<string>([nodeId]);
+	const stack = [nodeId];
+	while (stack.length) {
+		const cur = stack.pop()!;
+		for (const e of wf.edges) {
+			if (e.to !== cur || e.back || e.from === OWNER_NODE) continue;
+			if (wf.edgeStates[e.id]?.token !== "fired") continue;
+			const up = wf.nodes[e.from];
+			if (!up) {
+				const live = host.assignedTasks.get(e.from);
+				if (live?.state === "pending_review" && host.worktreeOf(e.from)) holds.push(e.from);
+				continue;
+			}
+			if (seen.has(up.id)) continue;
+			seen.add(up.id);
+			if (isWriteNode(up)) {
+				if (up.taskId && host.assignedTasks.get(up.taskId)?.state === "pending_review" && host.worktreeOf(up.taskId)) {
+					holds.push(`${up.id} (${up.taskId})`);
+				}
+				continue;
+			}
+			stack.push(up.id);
+		}
+	}
+	return holds;
+}
+
+// ---------------------------------------------------------------------------
+// Token routing (synchronous, inside the ledger lock)
+// ---------------------------------------------------------------------------
+
+function clearRoundOutcome(node: GraphNodeRecord): void {
+	delete node.verdict;
+	delete node.branch;
+	delete node.blockReason;
+	delete node.holdReason;
+}
+
+/** Activate a node whose join is satisfied (or that a back-edge re-entered). Returns false when held. */
+function activateNode(ctx: EngineCtx, wf: GraphWorkflowRecord, node: GraphNodeRecord, fx: Effects, feedback?: string): boolean {
+	const bump = (): void => {
+		node.activations += 1;
+		node.updatedAt = ctx.now;
+		wf.activitySeq += 1;
+		clearRoundOutcome(node);
+	};
+	if (node.kind === "owner") {
+		bump();
+		node.state = "paused";
+		return true;
+	}
+	if (node.kind === "run") {
+		bump();
+		node.state = "running";
+		fx.runs.push(node.id);
+		return true;
+	}
+	const liveTask = node.taskId ? ctx.host.assignedTasks.get(node.taskId) : undefined;
+	if (!node.readOnly && node.taskId && liveTask?.state === "pending_review") {
+		bump();
+		node.state = "running";
+		fx.dispatch.push({ nodeId: node.id, mode: "rework", ...(feedback ? { feedback } : {}) });
+		return true;
+	}
+	if (!node.readOnly) {
+		const holds = mergeHolds(ctx.host, wf, node.id);
+		if (holds.length) {
+			const reason = `waits for merge of ${holds.join(", ")}`;
+			if (node.holdReason !== reason) {
+				node.holdReason = reason;
+				node.updatedAt = ctx.now;
+			}
+			return false;
+		}
+	}
+	if (node.taskId) {
+		node.historyTaskIds = [...(node.historyTaskIds ?? []), node.taskId];
+		delete node.taskId;
+		delete node.assignedMember;
+	}
+	bump();
+	node.state = "running";
+	fx.dispatch.push({ nodeId: node.id, mode: "fresh", ...(feedback ? { feedback } : {}) });
+	return true;
+}
+
+/** Re-enter the loop closed by `back` (body = nodes on forward paths from its target to its source). */
+function reenterLoop(ctx: EngineCtx, wf: GraphWorkflowRecord, back: GraphEdge, fx: Effects, feedback: string): void {
+	const body = loopBody(wf, back.to, back.from);
+	for (const id of body) {
+		const n = wf.nodes[id];
+		if (!n || id === back.to) continue;
+		if (n.state === "running") {
+			if (n.kind !== "run") continue;
+			fx.abortRuns.push(id);
+		}
+		n.state = "waiting";
+		clearRoundOutcome(n);
+		n.updatedAt = ctx.now;
+	}
+	for (const e of wf.edges) {
+		if (e.id === back.id) continue;
+		if (e.back) {
+			if (body.has(e.from) && body.has(e.to)) edgeState(wf, e).runs = 0;
+			continue;
+		}
+		if (body.has(e.from)) edgeState(wf, e).token = "none";
+	}
+	const target = wf.nodes[back.to] as GraphNodeRecord | undefined;
+	if (!target) return;
+	if (target.state === "running" && target.kind !== "run") return;
+	if (target.state === "running") fx.abortRuns.push(target.id);
+	target.state = "waiting";
+	target.enteredVia = back.id;
+	activateNode(ctx, wf, target, fx, feedback);
+}
+
+/**
+ * Route a completed node's outgoing edges based on its recorded outcome (`verdict` / `branch`).
+ * Back-edges take precedence (loop re-entry); unhandled `fail` on a pass/fail node blocks it.
+ */
+function routeCompletion(ctx: EngineCtx, wf: GraphWorkflowRecord, node: GraphNodeRecord, fx: Effects, failReason?: string): void {
+	const outs = wf.edges.filter((e) => e.from === node.id);
+	const matched = outs.filter((e) => edgeMatchesOutcome(e, node));
+	const back = matched.find((e) => e.back);
+	if (back) {
+		const st = edgeState(wf, back);
+		if (back.max !== undefined && st.runs >= back.max) {
+			const reason = `loop limit reached on ${back.from} -> ${back.to} (${st.runs}/${back.max})${failReason ? `: ${failReason}` : ""}`;
+			node.state = "blocked";
+			node.blockReason = reason;
+			fx.blocked.push({ nodeId: node.id, reason });
+			return;
+		}
+		st.runs += 1;
+		st.token = "fired";
+		const bound = back.max !== undefined ? `${st.runs}/${back.max}` : `#${st.runs}`;
+		const header = `[workflow ${wf.id} · loop ${back.from} → ${back.to} ${bound}]`;
+		const detail = failReason ?? node.outputSummary ?? "";
+		reenterLoop(ctx, wf, back, fx, `${header}\n${redactCommandSecrets(detail)}`.trim());
+		return;
+	}
+	if (matched.length === 0 && isVerdictNode(node) && node.verdict === "fail") {
+		const reason = failReason ?? `"${node.id}" returned fail and no outgoing edge handles fail`;
+		node.state = "blocked";
+		node.blockReason = reason;
+		fx.blocked.push({ nodeId: node.id, reason });
+		return;
+	}
+	for (const e of outs) {
+		if (e.back) continue;
+		const st = edgeState(wf, e);
+		if (matched.includes(e)) {
+			st.token = "fired";
+			st.runs += 1;
+		} else {
+			st.token = "skipped";
+		}
+	}
+}
+
+function skipOutgoing(wf: GraphWorkflowRecord, nodeId: string): void {
+	for (const e of wf.edges) {
+		if (e.from !== nodeId || e.back) continue;
+		const st = edgeState(wf, e);
+		if (st.token === "none") st.token = "skipped";
+	}
+}
+
+/** Advance joins to a fixed point: resolve external edges, skip all-null joins, activate satisfied ones. */
+function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects): boolean {
+	let dirty = false;
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const e of wf.edges) {
+			if (e.from === OWNER_NODE || wf.nodes[e.from]) continue;
+			const st = edgeState(wf, e);
+			if (st.token !== "none") continue;
+			const token = evaluateExternalEdge(ctx, e);
+			if (token === "none") continue;
+			st.token = token;
+			if (token === "fired") st.runs += 1;
+			changed = true;
+			dirty = true;
+		}
+		for (const id of wf.nodeOrder) {
+			const node = wf.nodes[id] as GraphNodeRecord | undefined;
+			if (!node || node.state !== "waiting") continue;
+			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
+			if (fwdIn.length === 0) continue;
+			const tokens = fwdIn.map((e) => edgeState(wf, e).token);
+			if (tokens.some((t) => t === "none")) continue;
+			if (tokens.every((t) => t === "skipped")) {
+				node.state = "skipped";
+				delete node.holdReason;
+				node.updatedAt = ctx.now;
+				skipOutgoing(wf, id);
+				changed = true;
+				dirty = true;
+				continue;
+			}
+			const prevHold = node.holdReason;
+			// A held loop re-entry keeps its back-edge marker so the loop feedback is still piped once it starts.
+			if (!prevHold) delete node.enteredVia;
+			if (activateNode(ctx, wf, node, fx)) {
+				changed = true;
+				dirty = true;
+			} else if (node.holdReason !== prevHold) {
+				dirty = true;
+			}
+		}
+	}
+	if (dirty) wf.updatedAt = ctx.now;
+	return dirty;
+}
+
+function isCompletedOutcomeState(node: GraphNodeRecord): boolean {
+	return (
+		node.state === "passed" ||
+		node.state === "failed" ||
+		node.state === "pending_review" ||
+		node.state === "merged" ||
+		node.state === "done"
+	);
+}
+
+/** Initialize tokens for freshly added edges (owner edges fire; edges from completed nodes replay their outcome). */
+function seedAddedEdges(wf: GraphWorkflowRecord, edgeIds: readonly string[]): void {
+	const ids = new Set(edgeIds);
+	for (const e of wf.edges) {
+		if (!ids.has(e.id)) continue;
+		const st = edgeState(wf, e);
+		st.token = "none";
+		st.runs = 0;
+		if (e.back) continue;
+		if (e.from === OWNER_NODE) {
+			st.token = "fired";
+			st.runs = 1;
+			continue;
+		}
+		const from = wf.nodes[e.from];
+		if (!from) continue;
+		if (from.state === "skipped" || from.state === "cancelled") st.token = "skipped";
+		else if (isCompletedOutcomeState(from)) st.token = edgeMatchesOutcome(e, from) ? "fired" : "skipped";
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Context building (outside the lock)
+// ---------------------------------------------------------------------------
+
+function resolveAbsPath(host: RuntimeHost, rawPath: string | undefined): string | undefined {
 	if (!rawPath?.trim()) return undefined;
 	return isAbsolute(rawPath) ? rawPath : resolve(host.paths.projectRoot, rawPath);
 }
 
 function buildUpstreamPipeBlock(
 	host: RuntimeHost,
-	wf: WorkflowRecord,
-	node: WorkflowNodeRecord,
+	wf: GraphWorkflowRecord,
+	node: GraphNodeRecord,
 	historyMap: Map<string, TaskHistoryRecord>,
 ): string | undefined {
-	if (node.pipe === "none" || node.after.length === 0) return undefined;
+	const incoming = wf.edges.filter(
+		(e) =>
+			e.to === node.id &&
+			e.from !== OWNER_NODE &&
+			wf.edgeStates[e.id]?.token === "fired" &&
+			(!e.back || e.id === node.enteredVia),
+	);
 	const entries: string[] = [];
-	const seenFrom = new Set<string>();
-
-	for (const edge of node.after) {
+	const seen = new Set<string>();
+	for (const edge of incoming) {
+		const mode = edge.pipe ?? node.pipe;
+		if (mode === "none") continue;
 		const key = `${edge.from}#${edge.ref ?? ""}`;
-		if (seenFrom.has(key)) continue;
-		seenFrom.add(key);
+		if (seen.has(key)) continue;
+		seen.add(key);
 
-		const upNode = wf.nodes[edge.from];
+		const up = wf.nodes[edge.from];
 		let label = edge.from;
 		let verdictText = "";
 		let summaryText = "";
 		let absPath: string | undefined;
-
-		if (upNode) {
-			const who = upNode.assignedMember ? host.codenameOf(upNode.assignedMember) : upNode.target;
-			label = `${upNode.id} (${upNode.kind}${who ? ` · ${who}` : ""}${upNode.taskId ? ` · ${upNode.taskId}` : ""})`;
-			if (upNode.verdict) verdictText = ` · verdict=${upNode.verdict}`;
-			summaryText = upNode.outputSummary?.trim() ?? "";
-			absPath = resolveUpstreamAbsolutePath(host, upNode.outputPath);
-			if (!absPath && upNode.taskId) {
-				const live = host.assignedTasks.get(upNode.taskId);
-				absPath = resolveUpstreamAbsolutePath(host, live?.deliverablePath ?? live?.reportPath);
+		if (up) {
+			const who = up.assignedMember ? host.codenameOf(up.assignedMember) : up.target;
+			const kindLabel = up.kind === "owner" ? "owner checkpoint" : up.kind;
+			label = `${up.id} (${kindLabel}${who ? ` · ${who}` : ""}${up.taskId ? ` · ${up.taskId}` : ""})`;
+			if (up.verdict) verdictText = ` · verdict=${up.verdict}`;
+			if (up.branch) verdictText = ` · branch=${up.branch}`;
+			summaryText = up.outputSummary?.trim() ?? "";
+			absPath = resolveAbsPath(host, up.outputPath);
+			if (!absPath && up.taskId) {
+				const live = host.assignedTasks.get(up.taskId);
+				absPath = resolveAbsPath(host, live?.deliverablePath ?? live?.reportPath);
 			}
 		} else {
 			const ext = lookupExternalTask(host, edge.from, historyMap);
@@ -388,253 +579,169 @@ function buildUpstreamPipeBlock(
 				label = `${ext.live.taskId} (${host.codenameOf(ext.live.target)})`;
 				if (ext.live.deliverableVerdict) verdictText = ` · verdict=${ext.live.deliverableVerdict}`;
 				summaryText = ext.live.lastReportText?.trim() ?? "";
-				absPath = resolveUpstreamAbsolutePath(host, ext.live.deliverablePath ?? ext.live.reportPath);
+				absPath = resolveAbsPath(host, ext.live.deliverablePath ?? ext.live.reportPath);
 			} else if (ext.history) {
 				label = `${ext.history.taskId} (${ext.history.targetLabel})`;
 				summaryText = ext.history.summary?.trim() ?? "";
-				absPath = resolveUpstreamAbsolutePath(host, ext.history.deliverablePath ?? ext.history.reportPath);
+				absPath = resolveAbsPath(host, ext.history.deliverablePath ?? ext.history.reportPath);
 			}
 		}
-
 		const refTag = edge.ref ? ` · ref #${edge.ref}` : "";
-		const lines = [`- ${label}${verdictText}${refTag}`];
-
-		if (node.pipe === "full" && absPath && existsSync(absPath)) {
+		const loopTag = edge.back ? " · loop feedback" : "";
+		const lines = [`- ${label}${verdictText}${refTag}${loopTag}`];
+		if (mode === "full" && absPath && existsSync(absPath)) {
 			try {
 				const raw = redactCommandSecrets(readFileSync(absPath, "utf8").trim());
-				if (raw) {
-					lines.push(`  output:\n${clipText(raw, MAX_UPSTREAM_FULL_CHARS, "\n… [truncated]")}`);
-				}
+				if (raw) lines.push(`  output:\n${clipText(raw, MAX_UPSTREAM_FULL_CHARS, "\n… [truncated]")}`);
 			} catch {
 				if (summaryText) lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
 			}
 		} else if (summaryText) {
 			lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
 		}
-		if (absPath) {
-			lines.push(`  deliverable: ${absPath}`);
-		}
+		if (absPath) lines.push(`  deliverable: ${absPath}`);
 		entries.push(lines.join("\n"));
 	}
-
-	if (entries.length === 0) return undefined;
-	return `[UPSTREAM]\n${entries.join("\n")}`;
+	return entries.length ? `[UPSTREAM]\n${entries.join("\n")}` : undefined;
 }
 
-function buildEvalContextAndFiles(
+function buildSubjectBlock(
 	host: RuntimeHost,
-	wf: WorkflowRecord,
-	node: WorkflowNodeRecord,
-	historyMap: Map<string, TaskHistoryRecord>,
-): { context?: string; files: string[]; excludeTargets: string[]; defaultGoal: string } {
-	const files = [...(node.files ?? [])];
-	const excludeTargets: string[] = [];
-	const parts: string[] = [];
-
-	const pipeBlock = buildUpstreamPipeBlock(host, wf, node, historyMap);
-	if (pipeBlock) parts.push(pipeBlock);
-	if (node.context) parts.push(node.context);
-
-	let subjectLabel = node.subject ?? "";
-	if (node.subject) {
-		const subNode = wf.nodes[node.subject];
-		const subTaskId = subNode?.taskId ?? (subNode ? undefined : node.subject);
-		if (subNode?.assignedMember) excludeTargets.push(subNode.assignedMember);
-		if (subTaskId) {
-			subjectLabel = subNode ? `${subNode.id} (${subTaskId})` : subTaskId;
-			const live = host.assignedTasks.get(subTaskId);
-			if (live?.target && !live.waitingPool && !excludeTargets.includes(live.target)) {
-				excludeTargets.push(live.target);
-			}
-			const delivery = resolveTaskDeliveryWorktree(host, subTaskId, live?.target ?? subNode?.assignedMember);
-			const subDeliverable = resolveUpstreamAbsolutePath(
-				host,
-				subNode?.outputPath ?? live?.deliverablePath ?? live?.reportPath,
-			);
-			const subLines = [`[SUBJECT] ${subjectLabel}`];
-			if (subNode?.goal || live?.brief?.goal) {
-				subLines.push(`Goal: ${clipText(redactCommandSecrets(subNode?.goal ?? live?.brief?.goal ?? ""), 300, "…")}`);
-			}
-			if (delivery.isolated && delivery.record?.path) {
-				subLines.push(`Worktree: ${delivery.record.path} (branch: ${delivery.record.branch})`);
-				const diff = formatDeliverWorktreeDiffDetailed(delivery.record);
-				if (diff?.text) subLines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
-			}
-			if (subDeliverable) {
-				subLines.push(`Deliverable: ${subDeliverable}`);
-				if (!files.includes(subDeliverable)) files.push(subDeliverable);
-			}
-			parts.push(subLines.join("\n"));
-		}
+	wf: GraphWorkflowRecord,
+	subject: { taskId: string; nodeId?: string; member?: string },
+	files: string[],
+): string {
+	const subNode = subject.nodeId ? wf.nodes[subject.nodeId] : undefined;
+	const live = host.assignedTasks.get(subject.taskId);
+	const label = subNode ? `${subNode.id} (${subject.taskId})` : subject.taskId;
+	const lines = [`[SUBJECT] ${label}`];
+	const goal = subNode?.goal ?? live?.brief?.goal;
+	if (goal) lines.push(`Goal: ${clipText(redactCommandSecrets(goal), 300, "…")}`);
+	const delivery = resolveTaskDeliveryWorktree(host, subject.taskId, live?.target ?? subject.member);
+	if (delivery.isolated && delivery.record?.path) {
+		lines.push(`Worktree: ${delivery.record.path} (branch: ${delivery.record.branch})`);
+		const diff = formatDeliverWorktreeDiffDetailed(delivery.record);
+		if (diff?.text) lines.push(clipText(redactCommandSecrets(diff.text), 2_400, "\n… [diff truncated]"));
 	}
-
-	const defaultGoal = subjectLabel
-		? `Evaluate ${subjectLabel} against its task contract and deliverable. Verify correctness and edge cases, then call deliver with verdict: "pass" or "fail" and concise evidence.`
-		: `Complete this read-only evaluation and call deliver with verdict: "pass" or "fail" and concise evidence.`;
-
-	return {
-		...(parts.length > 0 ? { context: parts.join("\n\n") } : {}),
-		files,
-		excludeTargets,
-		defaultGoal,
-	};
-}
-
-function formatGateCheckSummary(results: readonly AcceptanceCheckResult[]): string {
-	return results
-		.map((r) => {
-			const icon = r.ok ? "✓" : "✗";
-			const sec = (r.durationMs / 1000).toFixed(1);
-			const cmd = clipText(redactCommandSecrets(r.command), 56, "…");
-			return `${icon} ${cmd} (${sec}s)`;
-		})
-		.join(" · ");
-}
-
-function formatWorkflowReadyCard(host: RuntimeHost, wf: WorkflowRecord, waveId: number): string {
-	const waveNodes = wf.nodeOrder
-		.map((id) => wf.nodes[id])
-		.filter((n): n is WorkflowNodeRecord => Boolean(n && n.waveId === waveId));
-	const primaryNodes = waveNodes.filter((n) => !n.inlineGenerated);
-	const displayNodes = primaryNodes.length > 0 ? primaryNodes : waveNodes;
-
-	const readyWriteTaskIds: string[] = [];
-	const readOnlyPassedNodes: WorkflowNodeRecord[] = [];
-	const lines: string[] = [
-		`[WORKFLOW READY] ${wf.id}${wf.name ? ` · ${wf.name}` : ""} (wave ${waveId} · ${displayNodes.length}/${displayNodes.length} converged)`,
-	];
-
-	for (const node of displayNodes) {
-		if (node.state === "skipped") {
-			lines.push(`- ${node.id} · skipped (condition not matched)`);
-			continue;
-		}
-		if (node.state === "cancelled") {
-			lines.push(`- ${node.id} · cancelled`);
-			continue;
-		}
-		const liveTask = node.taskId ? host.assignedTasks.get(node.taskId) : undefined;
-		const who = node.assignedMember
-			? host.codenameOf(node.assignedMember)
-			: liveTask?.target && !liveTask.waitingPool
-				? host.codenameOf(liveTask.target)
-				: node.target ?? node.kind;
-		const ver = liveTask?.deliverableVersion ? ` · v${liveTask.deliverableVersion}` : "";
-		const rw = node.reworkRoundsUsed > 0 ? ` · rework ${node.reworkRoundsUsed}` : "";
-		const verdictTag = node.verdict ? ` · ${node.verdict}` : "";
-		lines.push(
-			`- ${node.id} (${node.taskId ? `${node.taskId} · ` : ""}${who}${ver}${rw}${verdictTag}) [${node.state}]`,
-		);
-
-		if (node.kind === "work" && node.state === "ready" && node.taskId) {
-			if (!node.readOnly) readyWriteTaskIds.push(node.taskId);
-		} else if ((node.kind === "eval" || (node.kind === "work" && node.readOnly)) && (node.state === "passed" || node.state === "failed")) {
-			readOnlyPassedNodes.push(node);
-		}
-
-		if (node.outputSummary) {
-			lines.push(`  Summary: ${clipText(redactCommandSecrets(node.outputSummary), 180, "…")}`);
-		}
-		if (node.outputPath) {
-			const rel = isAbsolute(node.outputPath) ? relative(host.paths.projectRoot, node.outputPath) : node.outputPath;
-			lines.push(`  Deliverable: ${rel}`);
-		}
-
-		// Attach diff / drift / validators for work nodes.
-		if (node.kind === "work" && node.taskId) {
-			const wt = host.worktreeOf(node.taskId);
-			if (wt && !isDepartmentWorktree(wt)) {
-				const diff = formatDeliverWorktreeDiffDetailed(wt);
-				if (diff?.stat) {
-					lines.push(`  Diff: ${diff.stat.files} file(s) +${diff.stat.added}/-${diff.stat.deleted}`);
-				}
-				const delivery = resolveTaskDeliveryWorktree(host, node.taskId, node.assignedMember);
-				const drift = computeIntegrationDrift({
-					worktreePath: wt.path,
-					targetDir: delivery.targetDir,
-					...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
-					...(diff?.touchedFiles ? { taskFiles: diff.touchedFiles } : {}),
-				});
-				if (drift.overlappingFiles.length > 0) {
-					lines.push(`  Drift: OVERLAP (${drift.overlappingFiles.slice(0, 4).join(", ")})`);
-				} else if (drift.diverged) {
-					lines.push(`  Drift: base ahead (${drift.aheadCommits} commit(s), non-overlapping)`);
-				} else {
-					lines.push("  Drift: none");
-				}
-			}
-
-			const validators = wf.nodeOrder
-				.map((id) => wf.nodes[id])
-				.filter((n): n is WorkflowNodeRecord => Boolean(n && n.subject === node.id));
-			for (const v of validators) {
-				if (v.kind === "gate" && v.gateResults?.length) {
-					lines.push(`  Gate (${v.id}): ${formatGateCheckSummary(v.gateResults)}`);
-				} else if (v.kind === "eval") {
-					const evalWho = v.assignedMember ? host.codenameOf(v.assignedMember) : (v.target ?? "eval");
-					const evalSummary = v.outputSummary ? `: ${clipText(redactCommandSecrets(v.outputSummary), 120, "…")}` : "";
-					lines.push(`  Eval (${v.id}): ${v.state === "passed" ? "✓" : "✗"} ${evalWho} (${v.verdict ?? v.state}${evalSummary})`);
-				}
-			}
-		} else if (node.kind === "gate" && node.gateResults?.length) {
-			lines.push(`  Gate: ${formatGateCheckSummary(node.gateResults)}`);
-		}
+	const deliverable = resolveAbsPath(host, subNode?.outputPath ?? live?.deliverablePath ?? live?.reportPath);
+	if (deliverable) {
+		lines.push(`Deliverable: ${deliverable}`);
+		if (!files.includes(deliverable)) files.push(deliverable);
 	}
-
-	if (readyWriteTaskIds.length === 1) {
-		const tid = readyWriteTaskIds[0]!;
-		const hasWt = Boolean(host.worktreeOf(tid) && !isDepartmentWorktree(host.worktreeOf(tid)!));
-		lines.push(
-			hasWt
-				? `[next] finish_task({ taskId: "${tid}", merge: true }) | rework_task`
-				: `[next] finish_task({ taskId: "${tid}" }) | rework_task`,
-		);
-	} else if (readyWriteTaskIds.length > 1) {
-		lines.push(
-			`[next] finish_task({ taskIds: ${JSON.stringify(readyWriteTaskIds)}, merge: true })`,
-		);
-	} else if (readOnlyPassedNodes.length > 0) {
-		lines.push(
-			`[next] workflow({ action: "add", workflowId: "${wf.id}", nodes: [...] }) to expand next wave, or finish remaining tasks`,
-		);
-	}
-
 	return lines.join("\n");
 }
 
-function formatWorkflowBlockedCard(
-	host: RuntimeHost,
-	wf: WorkflowRecord,
-	blockedNode: WorkflowNodeRecord,
-	reason: string,
-): string {
-	const lines: string[] = [
-		`[WORKFLOW BLOCKED] ${wf.id}${wf.name ? ` · ${wf.name}` : ""} · node "${blockedNode.id}" (${blockedNode.kind})`,
-	];
-	if (blockedNode.subject) {
-		const sub = wf.nodes[blockedNode.subject];
-		const subTask = sub?.taskId ?? blockedNode.subject;
-		const subWho = sub?.assignedMember ? host.codenameOf(sub.assignedMember) : sub?.target;
-		lines.push(`Subject: ${blockedNode.subject} (${subTask}${subWho ? ` · ${subWho}` : ""})`);
-	} else if (blockedNode.taskId) {
-		const who = blockedNode.assignedMember ? host.codenameOf(blockedNode.assignedMember) : blockedNode.target;
-		lines.push(`Task: ${blockedNode.taskId}${who ? ` · ${who}` : ""}`);
+// ---------------------------------------------------------------------------
+// Cards
+// ---------------------------------------------------------------------------
+
+function describeForRender(host: RuntimeHost): (node: GraphNodeRecord) => string | undefined {
+	return (node) => {
+		const parts: string[] = [];
+		if (node.assignedMember && node.assignedMember !== node.target) parts.push(`→ ${host.codenameOf(node.assignedMember)}`);
+		const live = node.taskId ? host.assignedTasks.get(node.taskId) : undefined;
+		if (live?.deliverableVersion) parts.push(`v${live.deliverableVersion}`);
+		return parts.length ? parts.join(" ") : undefined;
+	};
+}
+
+function renderGraph(host: RuntimeHost, wf: GraphWorkflowRecord): string {
+	return renderWorkflowGraph(wf, { describe: describeForRender(host) });
+}
+
+function formatGateSummary(results: readonly AcceptanceCheckResult[]): string {
+	return results
+		.map((r) => `${r.ok ? "✓" : "✗"} ${clipText(redactCommandSecrets(r.command), 56, "…")} (${(r.durationMs / 1000).toFixed(1)}s)`)
+		.join(" · ");
+}
+
+function settleLine(host: RuntimeHost, node: GraphNodeRecord): string {
+	const taskId = node.taskId!;
+	const live = host.assignedTasks.get(taskId);
+	const who = node.assignedMember ? host.codenameOf(node.assignedMember) : (node.target ?? "");
+	const parts = [`- ${node.id} · ${taskId}${who ? ` · ${who}` : ""}${live?.deliverableVersion ? ` · v${live.deliverableVersion}` : ""}`];
+	const wt = host.worktreeOf(taskId);
+	if (wt && !isDepartmentWorktree(wt)) {
+		const diff = formatDeliverWorktreeDiffDetailed(wt);
+		if (diff?.stat) parts.push(`Diff ${diff.stat.files} file(s) +${diff.stat.added}/-${diff.stat.deleted}`);
+		const delivery = resolveTaskDeliveryWorktree(host, taskId, node.assignedMember);
+		const drift = computeIntegrationDrift({
+			worktreePath: wt.path,
+			targetDir: delivery.targetDir,
+			...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+			...(diff?.touchedFiles ? { taskFiles: diff.touchedFiles } : {}),
+		});
+		parts.push(
+			drift.overlappingFiles.length
+				? `Drift: OVERLAP (${drift.overlappingFiles.slice(0, 4).join(", ")})`
+				: drift.diverged
+					? `Drift: base ahead ${drift.aheadCommits}`
+					: "Drift: none",
+		);
 	}
-	if (blockedNode.onFail) {
-		const reworkNode = wf.nodes[blockedNode.onFail.rework];
-		const used = reworkNode?.reworkRoundsUsed ?? 0;
-		lines.push(`Auto-rework: ${used}/${blockedNode.onFail.maxRounds} rounds exhausted`);
+	if (node.outputSummary) parts.push(clipText(redactCommandSecrets(node.outputSummary), 140, "…"));
+	return parts.join(" · ");
+}
+
+/** Consolidated quiescence card: paused checkpoints, delivered write tasks to settle, outputs, holds, blocks. */
+function formatQuiescentBody(host: RuntimeHost, wf: GraphWorkflowRecord): { heading: string; body: string[] } {
+	const nodes = wf.nodeOrder.map((id) => wf.nodes[id]).filter((n): n is GraphNodeRecord => Boolean(n));
+	const paused = nodes.filter((n) => n.state === "paused");
+	const settle = nodes.filter((n) => n.state === "pending_review" && n.taskId && host.assignedTasks.has(n.taskId));
+	const held = nodes.filter((n) => n.state === "waiting" && n.holdReason);
+	const blocked = nodes.filter((n) => n.state === "blocked");
+	const outputs = nodes.filter(
+		(n) => n.kind !== "owner" && (n.state === "passed" || n.state === "failed") && (n.outputSummary || n.outputPath),
+	);
+	const heading = paused.length ? "[WORKFLOW CHECKPOINT]" : "[WORKFLOW READY]";
+	const body: string[] = [];
+	for (const p of paused) {
+		const branches = checkpointBranches(wf, p.id);
+		const choice = branches.length ? `branch: ${[...branches, END_BRANCH].map((b) => `"${b}"`).join(" | ")}` : `branch?: "${END_BRANCH}"`;
+		body.push(`Paused: ${p.id}${p.goal ? ` — ${clipText(redactCommandSecrets(p.goal), 120, "…")}` : ""}`);
+		body.push(`  → workflow({ action: "resume", workflowId: "${wf.id}", nodeId: "${p.id}", ${choice}, note? })`);
 	}
-	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
-	if (blockedNode.gateResults?.length) {
-		lines.push(`Gate: ${formatGateCheckSummary(blockedNode.gateResults)}`);
-		const failed = blockedNode.gateResults.find((r) => !r.ok);
-		if (failed?.errorSnippet) {
-			lines.push(`Error: ${clipText(redactCommandSecrets(failed.errorSnippet), 320, "…")}`);
+	if (settle.length) {
+		body.push("Delivered (awaiting settlement):");
+		for (const n of settle) body.push(settleLine(host, n));
+	}
+	if (outputs.length) {
+		body.push("Outputs:");
+		for (const n of outputs.slice(0, 8)) {
+			const path = n.outputPath ? ` · ${isAbsolute(n.outputPath) ? relative(host.paths.projectRoot, n.outputPath) : n.outputPath}` : "";
+			const gate = n.kind === "run" && n.gateResults?.length ? formatGateSummary(n.gateResults) : clipText(redactCommandSecrets(n.outputSummary ?? ""), 160, "…");
+			body.push(`- ${n.id} (${n.verdict ?? n.state}): ${gate}${path}`);
 		}
 	}
+	for (const h of held) body.push(`Held: ${h.id} ${h.holdReason}`);
+	for (const b of blocked) body.push(`Blocked: ${b.id} — ${clipText(redactCommandSecrets(b.blockReason ?? ""), 160, "…")}`);
+	const settleIds = settle.map((n) => n.taskId!);
+	if (settleIds.length === 1) {
+		const wt = host.worktreeOf(settleIds[0]!);
+		body.push(`[next] finish_task({ taskId: "${settleIds[0]}"${wt && !isDepartmentWorktree(wt) ? ", merge: true" : ""} }) | rework_task`);
+	} else if (settleIds.length > 1) {
+		body.push(`[next] finish_task({ taskIds: ${JSON.stringify(settleIds)}, merge: true }) | rework_task`);
+	}
+	return { heading, body };
+}
+
+function formatBlockedCard(host: RuntimeHost, wf: GraphWorkflowRecord, node: GraphNodeRecord, reason: string): string {
+	const lines = [`[WORKFLOW BLOCKED] ${wf.id}${wf.name ? ` · ${wf.name}` : ""} · node "${node.id}" (${node.kind})`];
+	const subject = findSubject(host, wf, node.id);
+	if (subject) {
+		const who = subject.member ? ` · ${host.codenameOf(subject.member)}` : "";
+		lines.push(`Subject: ${subject.nodeId ?? subject.taskId} (${subject.taskId}${who})`);
+	} else if (node.taskId) {
+		lines.push(`Task: ${node.taskId}${node.assignedMember ? ` · ${host.codenameOf(node.assignedMember)}` : ""}`);
+	}
+	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
+	if (node.gateResults?.length) {
+		lines.push(`Run: ${formatGateSummary(node.gateResults)}`);
+		const failed = node.gateResults.find((r) => !r.ok);
+		if (failed?.errorSnippet) lines.push(`Error: ${clipText(redactCommandSecrets(failed.errorSnippet), 320, "…")}`);
+	}
 	lines.push(
-		`[next] workflow({ action: "retry", workflowId: "${wf.id}", nodeIds: ["${blockedNode.id}"], resetRounds: true }) | rework_task | workflow({ action: "cancel", workflowId: "${wf.id}" })`,
+		`[next] workflow({ action: "retry", workflowId: "${wf.id}", nodeIds: ["${node.id}"], resetRounds: true }) | rework_task | workflow({ action: "cancel", workflowId: "${wf.id}" })`,
 	);
 	return lines.join("\n");
 }
@@ -642,7 +749,7 @@ function formatWorkflowBlockedCard(
 function notifyWorkflowOwner(
 	host: RuntimeHost,
 	hooks: Pick<WorkflowEngineHooks, "announceToBoss" | "deliverReceipt">,
-	wf: WorkflowRecord,
+	wf: GraphWorkflowRecord,
 	text: string,
 	options: { urgent: boolean; eventType: "delivery" | "blocker"; taskId?: string },
 ): void {
@@ -655,13 +762,10 @@ function notifyWorkflowOwner(
 		});
 		return;
 	}
-	// Resolve current sitting manager of ownerDepartment if owner changed.
 	let route = wf.owner;
 	if (wf.ownerDepartment) {
-		const deptRec = departmentBy(host.team, wf.ownerDepartment);
-		if (deptRec?.manager && host.team.members[deptRec.manager] && !host.stoppingMembers.has(deptRec.manager)) {
-			route = deptRec.manager;
-		}
+		const dept = departmentBy(host.team, wf.ownerDepartment);
+		if (dept?.manager && host.team.members[dept.manager] && !host.stoppingMembers.has(dept.manager)) route = dept.manager;
 	}
 	hooks.deliverReceipt(route, text, {
 		...(options.taskId ? { taskId: options.taskId } : {}),
@@ -673,15 +777,9 @@ function notifyWorkflowOwner(
 	});
 }
 
-function archiveWorkflow(
-	host: RuntimeHost,
-	wf: WorkflowRecord,
-	status: "completed" | "cancelled",
-	reason?: string,
-): void {
-	const now = Date.now();
-	const history: WorkflowHistoryRecord = {
-		version: 1,
+function archiveWorkflow(host: RuntimeHost, wf: GraphWorkflowRecord, status: "completed" | "cancelled", reason?: string): void {
+	const record: GraphWorkflowHistoryRecord = {
+		version: 2,
 		id: wf.id,
 		...(wf.name ? { name: wf.name } : {}),
 		owner: wf.owner,
@@ -689,23 +787,24 @@ function archiveWorkflow(
 		...(wf.parentTaskId ? { parentTaskId: wf.parentTaskId } : {}),
 		status,
 		nodeCount: wf.nodeOrder.length,
-		waveCount: wf.waveSeq,
+		edgeCount: wf.edges.length,
 		createdAt: wf.createdAt,
-		finishedAt: now,
+		finishedAt: Date.now(),
 		...(reason ? { reason } : {}),
 		nodeSummary: wf.nodeOrder
 			.map((id) => wf.nodes[id])
-			.filter((n): n is WorkflowNodeRecord => Boolean(n))
+			.filter((n): n is GraphNodeRecord => Boolean(n))
 			.map((n) => ({
 				id: n.id,
 				kind: n.kind,
 				state: n.state,
 				...(n.taskId ? { taskId: n.taskId } : {}),
+				...(n.historyTaskIds?.length ? { historyTaskIds: n.historyTaskIds } : {}),
 				...(n.verdict ? { verdict: n.verdict } : {}),
-				reworkRoundsUsed: n.reworkRoundsUsed,
+				activations: n.activations,
 			})),
 	};
-	appendWorkflowHistory(host.paths, history);
+	appendWorkflowHistory(host.paths, record);
 	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		if (ledger.workflows[wf.id]) {
 			delete ledger.workflows[wf.id];
@@ -714,256 +813,117 @@ function archiveWorkflow(
 	});
 }
 
-/**
- * Synchronously advance waiting nodes inside `wf` (in-memory during a `mutateWorkflowLedger` callback):
- * - Marks nodes whose edges became `"impossible"` as `"skipped"` (and cascades).
- * - Marks nodes whose edges became `"blocked"` as `"blocked"` (and records alert).
- * - Promotes `work` nodes whose validators all passed from `"pending_review"` to `"ready"`.
- * - Collects newly runnable nodes (all `after` edges `"satisfied"`) to be dispatched outside the lock.
- */
-function advanceWorkflowInLock(
-	host: RuntimeHost,
-	wf: WorkflowRecord,
-	historyMap: Map<string, TaskHistoryRecord>,
-	now: number,
-): {
-	dirty: boolean;
-	toDispatch: PendingDispatch[];
-	newlyBlocked: Array<{ nodeId: string; reason: string }>;
-	convergedWaves: number[];
-} {
-	let dirty = false;
-	const toDispatch: PendingDispatch[] = [];
-	const newlyBlocked: Array<{ nodeId: string; reason: string }> = [];
+// ---------------------------------------------------------------------------
+// Effect execution (outside the lock)
+// ---------------------------------------------------------------------------
 
-	// Iterate to a fixed point so cascading skips/readiness settle in one pass.
-	let changed = true;
-	while (changed) {
-		changed = false;
-
-		// 1. Promote work nodes whose post-delivery validators all completed.
-		for (const id of wf.nodeOrder) {
-			const node = wf.nodes[id];
-			if (!node || node.kind !== "work" || node.state !== "pending_review") continue;
-			if (isSubjectValidationComplete(wf, node.id)) {
-				const anyValidator = Object.values(wf.nodes).some(
-					(v) => v.subject === node.id && (v.kind === "gate" || v.kind === "eval"),
-				);
-				if (anyValidator) {
-					node.state = node.readOnly ? "passed" : "ready";
-					node.updatedAt = now;
-					dirty = true;
-					changed = true;
-				}
-			}
-		}
-
-		// 2. Evaluate waiting nodes.
-		for (const id of wf.nodeOrder) {
-			const node = wf.nodes[id];
-			if (!node || node.state !== "waiting") continue;
-
-			if (node.after.length === 0) {
-				node.state = "running";
-				node.updatedAt = now;
-				toDispatch.push({ workflowId: wf.id, nodeId: node.id });
-				dirty = true;
-				changed = true;
-				continue;
-			}
-
-			let allSatisfied = true;
-			let anyImpossible = false;
-			let blockedEdge: WorkflowEdge | undefined;
-
-			for (const edge of node.after) {
-				const st = evaluateEdge(host, wf, edge, historyMap);
-				if (st === "impossible") {
-					anyImpossible = true;
-					allSatisfied = false;
-					break;
-				}
-				if (st === "blocked") {
-					blockedEdge = edge;
-					allSatisfied = false;
-					break;
-				}
-				if (st === "waiting") {
-					allSatisfied = false;
-				}
-			}
-
-			if (anyImpossible) {
-				node.state = "skipped";
-				node.updatedAt = now;
-				dirty = true;
-				changed = true;
-				continue;
-			}
-			if (blockedEdge) {
-				const reason = `upstream "${blockedEdge.from}" is blocked or cancelled`;
-				node.state = "blocked";
-				node.blockReason = reason;
-				node.updatedAt = now;
-				newlyBlocked.push({ nodeId: node.id, reason });
-				dirty = true;
-				changed = true;
-				continue;
-			}
-			if (allSatisfied) {
-				node.state = "running";
-				node.updatedAt = now;
-				toDispatch.push({ workflowId: wf.id, nodeId: node.id });
-				dirty = true;
-				changed = true;
-			}
-		}
-	}
-
-	// 3. Check wave convergence (only emit once per waveId).
-	const convergedWaves: number[] = [];
-	const notified = new Set(wf.notifiedWaves ?? []);
-	const waveIds = [...new Set(Object.values(wf.nodes).map((n) => n.waveId))].sort((a, b) => a - b);
-	for (const waveId of waveIds) {
-		if (notified.has(waveId)) continue;
-		if (isWaveInFlight(wf, waveId)) continue;
-		const waveNodes = Object.values(wf.nodes).filter((n) => n.waveId === waveId);
-		const hasActionable = waveNodes.some(
-			(n) =>
-				!n.inlineGenerated &&
-				(n.state === "ready" || n.state === "passed" || n.state === "failed"),
-		);
-		const anyBlocked = waveNodes.some((n) => n.state === "blocked");
-		if (hasActionable && !anyBlocked) {
-			convergedWaves.push(waveId);
-			notified.add(waveId);
-			dirty = true;
-		}
-	}
-	if (convergedWaves.length > 0) {
-		wf.notifiedWaves = [...notified].sort((a, b) => a - b);
-	}
-	if (dirty) wf.updatedAt = now;
-
-	return { dirty, toDispatch, newlyBlocked, convergedWaves };
+function markBlocked(host: RuntimeHost, wfId: string, nodeId: string, reason: string): void {
+	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const node = ledger.workflows[wfId]?.nodes[nodeId];
+		if (!node) return;
+		node.state = "blocked";
+		node.blockReason = reason;
+		node.updatedAt = Date.now();
+		markDirty();
+	});
 }
 
-/** Launch all newly activated nodes outside the state lock (work/eval tasks + async shell gates). */
-async function launchDispatchedNodes(
+async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
-	items: readonly PendingDispatch[],
-): Promise<void> {
-	if (items.length === 0) return;
+	wfId: string,
+	item: Effects["dispatch"][number],
+): Promise<{ nodeId: string; reason: string } | undefined> {
+	const wf = readWorkflowLedger(host.paths).workflows[wfId];
+	const node = wf?.nodes[item.nodeId] as GraphNodeRecord | undefined;
+	if (!wf || !node || wf.status !== "active" || node.state !== "running" || node.kind !== "agent") return undefined;
 	const historyMap = buildHistoryMap(host);
+	const pipe = buildUpstreamPipeBlock(host, wf, node, historyMap);
 
-	for (const item of items) {
-		const ledger = readWorkflowLedger(host.paths);
-		const wf = ledger.workflows[item.workflowId];
-		const node = wf?.nodes[item.nodeId];
-		if (!wf || !node || wf.status !== "active" || node.state !== "running") continue;
-
-		if (node.kind === "gate") {
-			launchGateExecution(host, hooks, wf, node);
-			continue;
+	if (item.mode === "rework" && node.taskId) {
+		const text = [
+			item.feedback ?? `[workflow ${wf.id} · "${node.id}" re-activated]`,
+			item.feedback ? undefined : pipe,
+			"Continue in your current worktree and call deliver again when verified.",
+		]
+			.filter(Boolean)
+			.join("\n\n");
+		const res = await hooks.reworkTask(wf.owner, node.taskId, text, { automated: true });
+		if (!res.ok) {
+			const reason = `automatic rework of "${node.id}" (${node.taskId}) failed: ${res.message}`;
+			markBlocked(host, wfId, node.id, reason);
+			return { nodeId: node.id, reason };
 		}
-
-		// work or eval node
-		try {
-			let goal = node.goal ?? "";
-			let context = node.context;
-			let files = node.files ? [...node.files] : undefined;
-			let excludeTargets: string[] | undefined;
-
-			if (node.kind === "eval") {
-				const evalPrep = buildEvalContextAndFiles(host, wf, node, historyMap);
-				goal = node.goal?.trim() || evalPrep.defaultGoal;
-				context = evalPrep.context;
-				files = evalPrep.files.length > 0 ? evalPrep.files : undefined;
-				excludeTargets = evalPrep.excludeTargets.length > 0 ? evalPrep.excludeTargets : undefined;
-			} else {
-				const pipeBlock = buildUpstreamPipeBlock(host, wf, node, historyMap);
-				if (pipeBlock) {
-					context = context ? `${pipeBlock}\n\n${context}` : pipeBlock;
-				}
-			}
-
-			const res = await hooks.dispatchWorkflowTask({
-				actor: wf.owner,
-				target: node.target!,
-				goal,
-				...(node.title ? { title: node.title } : {}),
-				...(context ? { context } : {}),
-				...(files?.length ? { files } : {}),
-				...(node.writeScope?.length ? { writeScope: node.writeScope } : {}),
-				...(node.readOnly || node.kind === "eval" ? { readOnly: true } : {}),
-				...(node.isolate !== undefined ? { isolate: node.isolate } : {}),
-				...(node.contextMode ? { contextMode: node.contextMode } : {}),
-				...(node.independent ? { independent: true } : {}),
-				...(wf.parentTaskId ? { parentTaskId: wf.parentTaskId } : {}),
-				workflowId: wf.id,
-				workflowNodeId: node.id,
-				workflowNodeKind: node.kind,
-				...(excludeTargets?.length ? { excludeTargets } : {}),
-				skipLegacyAcceptance: true,
-			});
-
-			mutateWorkflowLedger(host.paths, (nextLedger, markDirty) => {
-				const curWf = nextLedger.workflows[wf.id];
-				const curNode = curWf?.nodes[node.id];
-				if (!curWf || !curNode) return;
-				curNode.taskId = res.taskId;
-				if (!res.waitingPool && res.target && !res.target.startsWith("pool:")) {
-					curNode.assignedMember = res.target;
-				}
-				curNode.updatedAt = Date.now();
-				curWf.updatedAt = Date.now();
-				markDirty();
-			});
-		} catch (error) {
-			const msg = `failed to dispatch workflow node "${node.id}": ${(error as Error).message}`;
-			const blockedSnap = mutateWorkflowLedger(host.paths, (nextLedger, markDirty) => {
-				const curWf = nextLedger.workflows[wf.id];
-				const curNode = curWf?.nodes[node.id];
-				if (!curWf || !curNode) return undefined;
-				curNode.state = "blocked";
-				curNode.blockReason = msg;
-				curNode.updatedAt = Date.now();
-				curWf.updatedAt = Date.now();
-				markDirty();
-				return { wf: structuredClone(curWf), node: structuredClone(curNode) };
-			});
-			if (blockedSnap) {
-				notifyWorkflowOwner(
-					host,
-					hooks,
-					blockedSnap.wf,
-					formatWorkflowBlockedCard(host, blockedSnap.wf, blockedSnap.node, msg),
-					{ urgent: true, eventType: "blocker" },
-				);
-			}
-		}
+		return undefined;
 	}
-	hooks.onChange();
+
+	try {
+		const files = [...(node.files ?? [])];
+		const excludeTargets: string[] = [];
+		const parts: string[] = [];
+		if (pipe) parts.push(pipe);
+		if (item.feedback && !pipe?.includes("loop feedback")) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
+		if (node.readOnly) {
+			const subject = findSubject(host, wf, node.id);
+			if (subject) {
+				if (subject.member) excludeTargets.push(subject.member);
+				parts.push(buildSubjectBlock(host, wf, subject, files));
+			}
+		}
+		if (node.context) parts.push(node.context);
+		const goal = node.readOnly
+			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`
+			: (node.goal ?? "");
+		const res = await hooks.dispatchWorkflowTask({
+			actor: wf.owner,
+			target: node.target!,
+			goal,
+			...(node.title ? { title: node.title } : {}),
+			...(parts.length ? { context: parts.join("\n\n") } : {}),
+			...(files.length ? { files } : {}),
+			...(node.writeScope?.length ? { writeScope: node.writeScope } : {}),
+			...(node.readOnly ? { readOnly: true } : {}),
+			...(node.isolate !== undefined ? { isolate: node.isolate } : {}),
+			...(node.contextMode ? { contextMode: node.contextMode } : {}),
+			...(node.independent ? { independent: true } : {}),
+			...(wf.parentTaskId ? { parentTaskId: wf.parentTaskId } : {}),
+			workflowId: wf.id,
+			workflowNodeId: node.id,
+			workflowNodeKind: node.readOnly ? "eval" : "work",
+			...(excludeTargets.length ? { excludeTargets } : {}),
+			skipLegacyAcceptance: true,
+		});
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const cur = ledger.workflows[wfId]?.nodes[node.id];
+			if (!cur) return;
+			cur.taskId = res.taskId;
+			if (!res.waitingPool && res.target && !res.target.startsWith("pool:")) cur.assignedMember = res.target;
+			cur.updatedAt = Date.now();
+			markDirty();
+		});
+		return undefined;
+	} catch (error) {
+		const reason = `failed to dispatch node "${node.id}": ${(error as Error).message}`;
+		markBlocked(host, wfId, node.id, reason);
+		return { nodeId: node.id, reason };
+	}
 }
 
-function launchGateExecution(
-	host: RuntimeHost,
-	hooks: WorkflowEngineHooks,
-	wf: WorkflowRecord,
-	node: WorkflowNodeRecord,
-): void {
-	const subjectNode = node.subject ? wf.nodes[node.subject] : undefined;
-	const subjectTaskId = subjectNode?.taskId ?? (subjectNode ? undefined : node.subject);
-	const liveSubject = subjectTaskId ? host.assignedTasks.get(subjectTaskId) : undefined;
-	const evaluatedVersion = liveSubject?.deliverableVersion ?? 1;
+function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, nodeId: string): void {
+	const wf = readWorkflowLedger(host.paths).workflows[wfId];
+	const node = wf?.nodes[nodeId];
+	if (!wf || !node || node.kind !== "run" || node.state !== "running") return;
+	const subject = findSubject(host, wf, nodeId);
+	const live = subject ? host.assignedTasks.get(subject.taskId) : undefined;
+	const evaluatedVersion = live?.deliverableVersion ?? 1;
+	const activation = node.activations;
 
 	let cwd = host.cwd;
 	let targetDir = host.cwd;
 	let baseBranch: string | undefined;
 	let isolated = false;
-	if (subjectTaskId) {
-		const delivery = resolveTaskDeliveryWorktree(host, subjectTaskId, liveSubject?.target ?? subjectNode?.assignedMember);
+	if (subject) {
+		const delivery = resolveTaskDeliveryWorktree(host, subject.taskId, live?.target ?? subject.member);
 		cwd = delivery.root;
 		targetDir = delivery.targetDir;
 		baseBranch = delivery.baseBranch;
@@ -975,22 +935,13 @@ function launchGateExecution(
 			targetDir = deptWt.path;
 		}
 	}
-
-	const gateRunKey = `wf:${wf.id}:${node.id}`;
-	const commands = node.commands ?? [];
-
-	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const curNode = ledger.workflows[wf.id]?.nodes[node.id];
-		if (!curNode) return;
-		curNode.evaluatedVersion = evaluatedVersion;
-		curNode.updatedAt = Date.now();
-		markDirty();
-	});
+	const key = runKey(wf.id, node.id);
+	const commands = node.run ?? [];
 
 	void (async () => {
 		const run = await hooks.acceptanceRunner.runChecks({
 			paths: host.paths,
-			taskId: gateRunKey,
+			taskId: key,
 			version: evaluatedVersion,
 			owner: wf.owner,
 			cwd,
@@ -998,28 +949,19 @@ function launchGateExecution(
 			logTag: "gate",
 		});
 		if (run.aborted) return;
-
 		let ok = run.ok;
 		let results = run.results;
 		let failReason = run.firstFailure
-			? `Gate command failed: ${redactCommandSecrets(run.firstFailure.command)}${run.firstFailure.errorSnippet ? `\n${redactCommandSecrets(run.firstFailure.errorSnippet)}` : ""}`
+			? `Run command failed: ${redactCommandSecrets(run.firstFailure.command)}${run.firstFailure.errorSnippet ? `\n${redactCommandSecrets(run.firstFailure.errorSnippet)}` : ""}`
 			: "";
-
-		// Optional integration trial-merge verification on isolated worktree when base branch advanced.
-		if (ok && isolated && subjectTaskId && node.integration && node.integration !== "never") {
-			const drift = computeIntegrationDrift({
-				worktreePath: cwd,
-				targetDir,
-				...(baseBranch ? { baseBranch } : {}),
-			});
+		if (ok && isolated && subject && node.integration && node.integration !== "never") {
+			const drift = computeIntegrationDrift({ worktreePath: cwd, targetDir, ...(baseBranch ? { baseBranch } : {}) });
 			const needsIntegration =
-				node.integration === "always"
-					? drift.diverged
-					: drift.overlappingFiles.length > 0 || drift.relatedModuleFiles.length > 0;
+				node.integration === "always" ? drift.diverged : drift.overlappingFiles.length > 0 || drift.relatedModuleFiles.length > 0;
 			if (needsIntegration) {
 				const integ = await runIntegrationCandidateChecks({
 					paths: host.paths,
-					taskId: gateRunKey,
+					taskId: key,
 					version: evaluatedVersion,
 					owner: wf.owner,
 					worktreePath: cwd,
@@ -1031,7 +973,7 @@ function launchGateExecution(
 				if (integ.aborted) return;
 				if (integ.status !== "passed") {
 					ok = false;
-					if (integ.results.length > 0) results = integ.results;
+					if (integ.results.length) results = integ.results;
 					failReason =
 						integ.status === "conflict"
 							? `Integration trial-merge conflict on ${integ.conflictFiles?.join(", ") || "base branch"}`
@@ -1041,324 +983,187 @@ function launchGateExecution(
 				}
 			}
 		}
-
-		await handleValidationOutcome(host, hooks, {
-			workflowId: wf.id,
-			nodeId: node.id,
-			evaluatedVersion,
-			passed: ok,
-			summary: formatGateCheckSummary(results),
-			failReason: failReason || "Gate check failed.",
-			gateResults: results,
+		await applyNodeOutcome(host, hooks, wfId, nodeId, activation, (node) => {
+			node.verdict = ok ? "pass" : "fail";
+			node.state = ok ? "passed" : "failed";
+			node.evaluatedVersion = evaluatedVersion;
+			node.gateResults = results;
+			node.outputSummary = formatGateSummary(results);
+			return ok ? undefined : failReason || "Run command failed.";
 		});
 	})().catch((error) => {
 		appendCrashLog({
-			source: "workflow-gate",
+			source: "workflow-run",
 			cwd: host.cwd,
-			summary: `workflow gate error for ${wf.id}/${node.id}: ${(error as Error).message}`,
+			summary: `workflow run error for ${wfId}/${nodeId}: ${(error as Error).message}`,
 			error,
 		});
 	});
 }
 
-async function handleValidationOutcome(
+/** Record an asynchronous node outcome (run commands) and route it. */
+async function applyNodeOutcome(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
-	input: {
-		workflowId: string;
-		nodeId: string;
-		evaluatedVersion: number;
-		passed: boolean;
-		summary: string;
-		outputPath?: string;
-		failReason: string;
-		gateResults?: AcceptanceCheckResult[];
-	},
+	wfId: string,
+	nodeId: string,
+	activation: number,
+	apply: (node: GraphNodeRecord) => string | undefined,
 ): Promise<void> {
-	const historyMap = buildHistoryMap(host);
-	const now = Date.now();
-
-	const decision = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const wf = ledger.workflows[input.workflowId];
-		const node = wf?.nodes[input.nodeId];
-		if (!wf || !node || wf.status !== "active") return { kind: "ignore" as const };
-		if (node.state !== "running") return { kind: "ignore" as const };
-
-		node.verdict = input.passed ? "pass" : "fail";
-		node.evaluatedVersion = input.evaluatedVersion;
-		node.outputSummary = input.summary;
-		if (input.outputPath) node.outputPath = input.outputPath;
-		if (input.gateResults) node.gateResults = input.gateResults;
-		node.updatedAt = now;
-
-		if (input.passed) {
-			node.state = "passed";
-			delete node.blockReason;
-			const adv = advanceWorkflowInLock(host, wf, historyMap, now);
-			markDirty();
-			return {
-				kind: "advanced" as const,
-				wf: structuredClone(wf),
-				toDispatch: adv.toDispatch,
-				newlyBlocked: adv.newlyBlocked,
-				convergedWaves: adv.convergedWaves,
-			};
-		}
-
-		// Failed! Check bounded `onFail.rework` loop first.
-		if (node.onFail) {
-			const reworkNode = wf.nodes[node.onFail.rework];
-			if (reworkNode && reworkNode.kind === "work" && reworkNode.taskId) {
-				if (reworkNode.reworkRoundsUsed < node.onFail.maxRounds) {
-					reworkNode.reworkRoundsUsed += 1;
-					reworkNode.state = "running";
-					reworkNode.updatedAt = now;
-					// Reset every descendant node in the loop (including this failed validator) to waiting.
-					const resetIds = findLoopResetNodes(wf, reworkNode.id);
-					for (const rid of resetIds) {
-						const rNode = wf.nodes[rid];
-						if (!rNode || rNode.state === "cancelled") continue;
-						rNode.state = "waiting";
-						delete rNode.verdict;
-						delete rNode.blockReason;
-						delete rNode.gateResults;
-						rNode.updatedAt = now;
-					}
-					if (wf.notifiedWaves?.length) {
-						wf.notifiedWaves = wf.notifiedWaves.filter((w) => w !== reworkNode.waveId && w !== node.waveId);
-					}
-					wf.updatedAt = now;
-					markDirty();
-					return {
-						kind: "rework" as const,
-						owner: wf.owner,
-						workflowId: wf.id,
-						reworkNodeId: reworkNode.id,
-						reworkTaskId: reworkNode.taskId,
-						round: reworkNode.reworkRoundsUsed,
-						maxRounds: node.onFail.maxRounds,
-						sourceNodeId: node.id,
-						sourceKind: node.kind,
-						reason: input.failReason,
-						resetIds,
-					};
-				}
-			}
-		}
-
-		// No auto-rework available: if an explicit downstream fail-branch exists, mark `"failed"` and route silently!
-		if (hasFailBranchDownstream(wf, node.id)) {
-			node.state = "failed";
-			const adv = advanceWorkflowInLock(host, wf, historyMap, now);
-			markDirty();
-			return {
-				kind: "advanced" as const,
-				wf: structuredClone(wf),
-				toDispatch: adv.toDispatch,
-				newlyBlocked: adv.newlyBlocked,
-				convergedWaves: adv.convergedWaves,
-			};
-		}
-
-		// Otherwise mark blocked and wake owner immediately!
-		node.state = "blocked";
-		node.blockReason = input.failReason;
-		const adv = advanceWorkflowInLock(host, wf, historyMap, now);
+	const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+	const fx = newEffects();
+	const applied = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ledger.workflows[wfId];
+		const node = wf?.nodes[nodeId];
+		if (!wf || !node || wf.status !== "active" || node.state !== "running" || node.activations !== activation) return false;
+		const failReason = apply(node);
+		node.updatedAt = ctx.now;
+		routeCompletion(ctx, wf, node, fx, failReason);
+		advanceInLock(ctx, wf, fx);
 		markDirty();
-		return {
-			kind: "blocked" as const,
-			wf: structuredClone(wf),
-			node: structuredClone(node),
-			reason: input.failReason,
-			toDispatch: adv.toDispatch,
-		};
+		return true;
 	});
-
-	if (decision.kind === "ignore") return;
-
-	if (decision.kind === "rework") {
-		// Abort any sibling gates on the reset nodes before sending rework.
-		for (const rid of decision.resetIds) {
-			hooks.acceptanceRunner.cancel(`wf:${decision.workflowId}:${rid}`);
-		}
-		const reworkText =
-			`[workflow auto-rework ${decision.round}/${decision.maxRounds} · triggered by ${decision.sourceKind} "${decision.sourceNodeId}"]\n` +
-			`${redactCommandSecrets(decision.reason)}\n\n` +
-			`Fix the reported issue in your current worktree and call deliver again when verified.`;
-		const rwRes = await hooks.reworkTask(decision.owner, decision.reworkTaskId, reworkText, {
-			automated: true,
-		});
-		if (!rwRes.ok) {
-			const failMsg = `Automatic rework of "${decision.reworkNodeId}" (${decision.reworkTaskId}) failed: ${rwRes.message}`;
-			const snap = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-				const curWf = ledger.workflows[decision.workflowId];
-				const curNode = curWf?.nodes[decision.sourceNodeId];
-				if (!curWf || !curNode) return undefined;
-				curNode.state = "blocked";
-				curNode.blockReason = failMsg;
-				curNode.updatedAt = Date.now();
-				curWf.updatedAt = Date.now();
-				markDirty();
-				return { wf: structuredClone(curWf), node: structuredClone(curNode) };
-			});
-			if (snap) {
-				notifyWorkflowOwner(
-					host,
-					hooks,
-					snap.wf,
-					formatWorkflowBlockedCard(host, snap.wf, snap.node, failMsg),
-					{ urgent: true, eventType: "blocker" },
-				);
-			}
-		}
-		hooks.onChange();
-		return;
-	}
-
-	if (decision.kind === "blocked") {
-		notifyWorkflowOwner(
-			host,
-			hooks,
-			decision.wf,
-			formatWorkflowBlockedCard(host, decision.wf, decision.node, decision.reason),
-			{ urgent: true, eventType: "blocker" },
-		);
-		hooks.onChange();
-		return;
-	}
-
-	// kind === "advanced"
-	if (decision.toDispatch.length > 0) {
-		await launchDispatchedNodes(host, hooks, decision.toDispatch);
-	}
-	for (const blk of decision.newlyBlocked) {
-		const bNode = decision.wf.nodes[blk.nodeId];
-		if (bNode) {
-			notifyWorkflowOwner(
-				host,
-				hooks,
-				decision.wf,
-				formatWorkflowBlockedCard(host, decision.wf, bNode, blk.reason),
-				{ urgent: true, eventType: "blocker" },
-			);
-		}
-	}
-	for (const waveId of decision.convergedWaves) {
-		const card = formatWorkflowReadyCard(host, decision.wf, waveId);
-		notifyWorkflowOwner(host, hooks, decision.wf, card, { urgent: false, eventType: "delivery" });
-	}
-	hooks.onChange();
+	if (applied) await executeEffects(host, hooks, wfId, fx);
 }
 
 /**
+ * Run collected effects, then emit the quiescence card / archive if the graph went idle.
+ * With `inline`, blocked notices and the card are returned for the caller's tool result instead.
+ */
+async function executeEffects(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	fx: Effects,
+	options: { inline?: boolean; forceArchive?: boolean } = {},
+): Promise<string[]> {
+	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
+	for (const id of fx.runs) launchRun(host, hooks, wfId, id);
+	const blocked = [...fx.blocked];
+	for (const item of fx.dispatch) {
+		const failure = await dispatchAgent(host, hooks, wfId, item);
+		if (failure) blocked.push(failure);
+	}
+	const inlineNotes: string[] = [];
+	if (blocked.length) {
+		const snap = readWorkflowLedger(host.paths).workflows[wfId];
+		for (const b of blocked) {
+			const node = snap?.nodes[b.nodeId];
+			if (!snap || !node) continue;
+			if (options.inline) inlineNotes.push(`Blocked: ${b.nodeId} — ${clipText(redactCommandSecrets(b.reason), 300, "…")}`);
+			else notifyWorkflowOwner(host, hooks, snap, formatBlockedCard(host, snap, node, b.reason), { urgent: true, eventType: "blocker" });
+		}
+	}
+	const card = settleQuiescence(host, hooks, wfId, options);
+	if (card) inlineNotes.push(card);
+	hooks.onChange();
+	return inlineNotes;
+}
+
+function settleQuiescence(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	options: { inline?: boolean; forceArchive?: boolean },
+): string | undefined {
+	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ledger.workflows[wfId];
+		if (!wf || wf.status !== "active") return undefined;
+		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return undefined;
+		const nodes = Object.values(wf.nodes);
+		const openTasks = nodes.some((n) => n.taskId && host.assignedTasks.has(n.taskId));
+		const finished = !openTasks && (options.forceArchive === true || nodes.every((n) => isTerminalNodeState(n.state)));
+		let card: { heading: string; body: string[] } | undefined;
+		if (wf.notifiedSeq !== wf.activitySeq) {
+			const onlyBlocked =
+				nodes.some((n) => n.state === "blocked") &&
+				!nodes.some((n) => n.state === "paused" || n.state === "pending_review" || (n.state === "waiting" && n.holdReason));
+			if (!onlyBlocked) {
+				card = formatQuiescentBody(host, wf);
+				wf.notifiedSeq = wf.activitySeq;
+				markDirty();
+			}
+		}
+		let archived: GraphWorkflowRecord | undefined;
+		if (finished) {
+			wf.status = "completed";
+			wf.updatedAt = Date.now();
+			markDirty();
+			archived = structuredClone(wf);
+		}
+		return { card, archived, snapshot: structuredClone(wf) };
+	});
+	if (!out) return undefined;
+	let inlineText: string | undefined;
+	if (out.card) {
+		if (options.inline) {
+			inlineText = [out.card.heading, ...out.card.body].join("\n");
+		} else {
+			const text = [`${out.card.heading} ${out.snapshot.id}${out.snapshot.name ? ` · ${out.snapshot.name}` : ""}`, renderGraph(host, out.snapshot), ...out.card.body].join(
+				"\n",
+			);
+			notifyWorkflowOwner(host, hooks, out.snapshot, text, { urgent: false, eventType: "delivery" });
+		}
+	}
+	if (out.archived) archiveWorkflow(host, out.archived, "completed");
+	return inlineText;
+}
+
+// ---------------------------------------------------------------------------
+// Runtime hooks
+// ---------------------------------------------------------------------------
+
+/**
  * Called by `submission.ts` whenever a task bound to a workflow node calls `deliver`.
- * Returns `{ suppressDefaultReceipt: true }` whenever the workflow engine owns the notification
- * lifecycle (silent handoff, auto-rework, wave barrier, or consolidated `[WORKFLOW READY]`/`[WORKFLOW BLOCKED]` card).
+ * Returns `{ suppressDefaultReceipt: true }` when the engine owns the notification lifecycle.
  */
 export function onWorkflowTaskDeliveredForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
 	input: WorkflowDeliveryInput,
 ): WorkflowDeliveryOutcome {
-	const historyMap = buildHistoryMap(host);
-	const now = Date.now();
 	const summaryLine = clipText(redactCommandSecrets(input.summary || input.body), MAX_UPSTREAM_SUMMARY_CHARS, "…");
-
-	const ledgerBefore = readWorkflowLedger(host.paths);
-	const wfBefore = ledgerBefore.workflows[input.workflowId];
-	const nodeBefore = wfBefore?.nodes[input.workflowNodeId];
-	if (!wfBefore || !nodeBefore || wfBefore.status !== "active") {
+	const before = readWorkflowLedger(host.paths).workflows[input.workflowId];
+	const nodeBefore = before?.nodes[input.workflowNodeId];
+	if (!before || !nodeBefore || before.status !== "active" || nodeBefore.kind !== "agent" || nodeBefore.taskId !== input.taskId) {
 		return { suppressDefaultReceipt: false };
 	}
-
-	// Eval node delivery -> resolve pass/fail verdict and route through validation outcome handler.
-	if (nodeBefore.kind === "eval") {
-		const resolvedStatus = resolveReviewVerdict(input.body || input.summary, input.explicitVerdict);
-		const passed =
-			input.explicitVerdict !== undefined
-				? input.explicitVerdict === "pass"
-				: resolvedStatus !== "changes_required" && resolvedStatus !== "gaps_found";
-		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const n = ledger.workflows[input.workflowId]?.nodes[input.workflowNodeId];
-			if (!n) return;
-			n.assignedMember = input.sender.name;
-			markDirty();
-		});
-		const subNode = nodeBefore.subject ? wfBefore.nodes[nodeBefore.subject] : undefined;
-		const subTaskId = subNode?.taskId ?? (subNode ? undefined : nodeBefore.subject);
-		const subVersion = subTaskId ? (host.assignedTasks.get(subTaskId)?.deliverableVersion ?? 1) : 1;
-		void handleValidationOutcome(host, hooks, {
-			workflowId: input.workflowId,
-			nodeId: input.workflowNodeId,
-			evaluatedVersion: subVersion,
-			passed,
-			summary: summaryLine,
-			...(input.deliverablePath ? { outputPath: input.deliverablePath } : {}),
-			failReason: `Evaluation by ${input.senderLabel} returned fail: ${clipText(redactCommandSecrets(input.summary || input.body), 420, "…")}`,
-		}).catch((error) => {
-			appendCrashLog({
-				source: "workflow-eval",
-				cwd: host.cwd,
-				summary: `workflow eval settlement error for ${input.workflowId}/${input.workflowNodeId}: ${(error as Error).message}`,
-				error,
-			});
-		});
-		return { suppressDefaultReceipt: true };
-	}
-
-	// Work node delivery
-	const result = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+	const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+	const fx = newEffects();
+	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ledger.workflows[input.workflowId];
 		const node = wf?.nodes[input.workflowNodeId];
-		if (!wf || !node || wf.status !== "active") return undefined;
-
+		if (!wf || !node || wf.status !== "active" || node.taskId !== input.taskId) return "ignore" as const;
 		node.assignedMember = input.sender.name;
 		node.outputSummary = summaryLine;
 		if (input.deliverablePath) node.outputPath = input.deliverablePath;
-		if (input.explicitVerdict) node.verdict = input.explicitVerdict;
-		node.updatedAt = now;
-
-		if (hasPostDeliveryDownstream(wf, node.id)) {
-			node.state = "pending_review";
-		} else {
-			node.state = node.readOnly ? "passed" : "ready";
-		}
-
-		const adv = advanceWorkflowInLock(host, wf, historyMap, now);
+		node.evaluatedVersion = input.deliverableVersion;
+		node.updatedAt = ctx.now;
 		markDirty();
-		return {
-			wf: structuredClone(wf),
-			toDispatch: adv.toDispatch,
-			newlyBlocked: adv.newlyBlocked,
-			convergedWaves: adv.convergedWaves,
-		};
-	});
-
-	if (!result) return { suppressDefaultReceipt: false };
-
-	// Dispatch downstream nodes asynchronously (outside lock) and emit wave/blocked cards if converged.
-	void (async () => {
-		if (result.toDispatch.length > 0) {
-			await launchDispatchedNodes(host, hooks, result.toDispatch);
-		}
-		for (const blk of result.newlyBlocked) {
-			const bNode = result.wf.nodes[blk.nodeId];
-			if (bNode) {
-				notifyWorkflowOwner(
-					host,
-					hooks,
-					result.wf,
-					formatWorkflowBlockedCard(host, result.wf, bNode, blk.reason),
-					{ urgent: true, eventType: "blocker" },
-				);
+		// A re-delivery outside the engine's control (e.g. a manual rework_task) only refreshes outputs.
+		if (node.state !== "running") return "refreshed" as const;
+		let failReason: string | undefined;
+		if (node.readOnly) {
+			const status = resolveReviewVerdict(input.body || input.summary, input.explicitVerdict);
+			const passed =
+				input.explicitVerdict !== undefined
+					? input.explicitVerdict === "pass"
+					: status !== "changes_required" && status !== "gaps_found";
+			node.verdict = passed ? "pass" : "fail";
+			node.state = passed ? "passed" : "failed";
+			if (!passed) {
+				failReason = `Evaluation by ${input.senderLabel} returned fail: ${clipText(redactCommandSecrets(input.summary || input.body), 420, "…")}`;
 			}
+		} else {
+			if (input.explicitVerdict) node.verdict = input.explicitVerdict;
+			node.state = "pending_review";
 		}
-		for (const waveId of result.convergedWaves) {
-			const card = formatWorkflowReadyCard(host, result.wf, waveId);
-			notifyWorkflowOwner(host, hooks, result.wf, card, { urgent: false, eventType: "delivery" });
-		}
-		hooks.onChange();
-	})().catch((error) => {
+		routeCompletion(ctx, wf, node, fx, failReason);
+		advanceInLock(ctx, wf, fx);
+		return "routed" as const;
+	});
+	if (routed !== "routed") return { suppressDefaultReceipt: false };
+	void executeEffects(host, hooks, input.workflowId, fx).catch((error) => {
 		appendCrashLog({
 			source: "workflow-advance",
 			cwd: host.cwd,
@@ -1366,206 +1171,141 @@ export function onWorkflowTaskDeliveredForHost(
 			error,
 		});
 	});
-
 	return { suppressDefaultReceipt: true };
 }
 
 /**
- * Called by `settlement.ts` when any task finishes (`outcome: "done" | "cancelled"`).
- * Updates matching workflow nodes (and external dependencies), advances downstream nodes,
- * and auto-archives completed workflows once all non-skipped/non-cancelled nodes settle.
+ * Called by `settlement.ts` when any task closes (`done` | `cancelled`): settles write nodes
+ * (`merged`), propagates cancellations as null tokens, releases merge holds, and archives finished graphs.
  */
 export function onWorkflowTaskSettledForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
 	taskId: string,
 	outcome: "done" | "cancelled",
-	options?: { merged?: boolean },
+	_options?: { merged?: boolean },
 ): void {
-	const ledgerNow = readWorkflowLedger(host.paths);
-	const affectedWorkflowIds = new Set<string>();
-	for (const wf of Object.values(ledgerNow.workflows)) {
-		if (wf.status !== "active") continue;
-		if (wf.parentTaskId === taskId) {
-			affectedWorkflowIds.add(wf.id);
-			continue;
-		}
-		for (const node of Object.values(wf.nodes)) {
-			if (
-				node.taskId === taskId ||
-				node.subject === taskId ||
-				node.after.some((e) => e.from === taskId)
-			) {
-				affectedWorkflowIds.add(wf.id);
-				break;
-			}
-		}
-	}
-	if (affectedWorkflowIds.size === 0) return;
-
-	const historyMap = buildHistoryMap(host);
-	const now = Date.now();
-	const toDispatchAll: PendingDispatch[] = [];
-	const alerts: Array<{ wf: WorkflowRecord; text: string; urgent: boolean; eventType: "delivery" | "blocker" }> = [];
-	const toArchive: WorkflowRecord[] = [];
-
-	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		for (const wfId of affectedWorkflowIds) {
-			const wf = ledger.workflows[wfId];
-			if (!wf || wf.status !== "active") continue;
-			let touched = false;
-
+	const ledger = readWorkflowLedger(host.paths);
+	const affected = Object.values(ledger.workflows)
+		.filter(
+			(wf) =>
+				wf.status === "active" &&
+				(wf.parentTaskId === taskId ||
+					Object.values(wf.nodes).some((n) => n.taskId === taskId) ||
+					wf.edges.some((e) => e.from === taskId)),
+		)
+		.map((wf) => ({ id: wf.id, parentClosed: wf.parentTaskId === taskId }));
+	if (affected.length === 0) return;
+	const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+	const pending: Array<{ id: string; fx: Effects; parentClosed: boolean }> = [];
+	for (const item of affected) {
+		const fx = newEffects();
+		mutateWorkflowLedger(host.paths, (next, markDirty) => {
+			const wf = next.workflows[item.id];
+			if (!wf || wf.status !== "active") return;
 			for (const node of Object.values(wf.nodes)) {
 				if (node.taskId !== taskId) continue;
 				if (outcome === "cancelled") {
-					if (node.state !== "cancelled") {
+					if (!isTerminalNodeState(node.state)) {
 						node.state = "cancelled";
-						node.updatedAt = now;
-						touched = true;
+						node.updatedAt = ctx.now;
+						skipOutgoing(wf, node.id);
 					}
-				} else {
-					// outcome === "done"
-					if (node.kind === "work") {
-						const nextState = node.readOnly && !options?.merged ? "passed" : "merged";
-						if (node.state !== nextState) {
-							node.state = nextState;
-							node.updatedAt = now;
-							touched = true;
-						}
-					}
+				} else if (node.state === "pending_review") {
+					node.state = "merged";
+					node.updatedAt = ctx.now;
+				} else if (node.state === "running") {
+					// The owner closed an in-flight task directly: treat it as a passing completion.
+					node.verdict ??= "pass";
+					node.state = node.readOnly ? "passed" : "merged";
+					node.updatedAt = ctx.now;
+					routeCompletion(ctx, wf, node, fx);
 				}
 			}
-
-			const adv = advanceWorkflowInLock(host, wf, historyMap, now);
-			if (touched || adv.dirty) {
-				markDirty();
-			}
-			toDispatchAll.push(...adv.toDispatch);
-			for (const blk of adv.newlyBlocked) {
-				const bNode = wf.nodes[blk.nodeId];
-				if (bNode) {
-					alerts.push({
-						wf: structuredClone(wf),
-						text: formatWorkflowBlockedCard(host, wf, bNode, blk.reason),
-						urgent: true,
-						eventType: "blocker",
-					});
-				}
-			}
-			for (const waveId of adv.convergedWaves) {
-				alerts.push({
-					wf: structuredClone(wf),
-					text: formatWorkflowReadyCard(host, wf, waveId),
-					urgent: false,
-					eventType: "delivery",
-				});
-			}
-
-			// Auto-archive once all nodes have settled AND either:
-			// (a) at least one work node merged/closed via finish_task, or
-			// (b) the workflow's parentTaskId was just closed.
-			const allNodes = Object.values(wf.nodes);
-			const allSettled = allNodes.length > 0 && allNodes.every((n) => isSettledWorkflowNodeState(n.state));
-			const hasExplicitSettlement =
-				wf.parentTaskId === taskId ||
-				allNodes.some((n) => n.kind === "work" && n.state === "merged");
-			const hasOpenWorkflowTask = allNodes.some((n) => n.taskId && host.assignedTasks.has(n.taskId));
-			if (allSettled && hasExplicitSettlement && !hasOpenWorkflowTask) {
-				wf.status = "completed";
-				wf.updatedAt = now;
-				markDirty();
-				toArchive.push(structuredClone(wf));
-			}
-		}
-	});
-
-	for (const wf of toArchive) {
-		archiveWorkflow(host, wf, "completed");
-	}
-
-	if (toDispatchAll.length > 0 || alerts.length > 0) {
-		void (async () => {
-			if (toDispatchAll.length > 0) {
-				await launchDispatchedNodes(host, hooks, toDispatchAll);
-			}
-			for (const a of alerts) {
-				notifyWorkflowOwner(host, hooks, a.wf, a.text, { urgent: a.urgent, eventType: a.eventType });
-			}
-			hooks.onChange();
-		})().catch((error) => {
-			appendCrashLog({
-				source: "workflow-settle",
-				cwd: host.cwd,
-				summary: `workflow post-settle error for ${taskId}: ${(error as Error).message}`,
-				error,
-			});
+			advanceInLock(ctx, wf, fx);
+			markDirty();
 		});
+		pending.push({ id: item.id, fx, parentClosed: item.parentClosed });
 	}
+	void (async () => {
+		for (const p of pending) await executeEffects(host, hooks, p.id, p.fx, { forceArchive: p.parentClosed });
+	})().catch((error) => {
+		appendCrashLog({
+			source: "workflow-settle",
+			cwd: host.cwd,
+			summary: `workflow post-settle error for ${taskId}: ${(error as Error).message}`,
+			error,
+		});
+	});
 }
 
-/** Whether `owner` (`"boss"` or sitting manager) has any active workflow node still in flight (including waitingPool/running gates). */
-export function hasActiveWorkflowForOwnerForHost(
-	host: RuntimeHost,
-	owner: string,
-	workflowId?: string,
-): boolean {
+/** Whether `owner` has workflow work actually executing (never true when only paused at its own checkpoint). */
+export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: string, workflowId?: string): boolean {
 	const ledger = readWorkflowLedger(host.paths);
 	for (const wf of Object.values(ledger.workflows)) {
-		if (wf.status !== "active") continue;
+		if (wf.status !== "active" || wf.owner !== owner) continue;
 		if (workflowId && wf.id !== workflowId) continue;
-		if (wf.owner !== owner) continue;
-		for (const node of Object.values(wf.nodes)) {
-			if (node.state === "running") return true;
-			if (node.state === "waiting") {
-				// Only counts as self-progressing if at least one upstream is still running/waiting.
-				const hasInFlightUpstream = node.after.some((e) => {
-					const up = wf.nodes[e.from];
-					return up ? up.state === "running" || up.state === "waiting" : host.pending.has(e.from);
-				});
-				if (hasInFlightUpstream) return true;
-			}
-		}
+		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return true;
 	}
 	return false;
 }
 
-/** Resume any `gate` nodes that were `"running"` when the process restarted. */
-export function resumeRunningWorkflowGatesForHost(
-	host: RuntimeHost,
-	hooks: WorkflowEngineHooks,
-): void {
+/** Relaunch run nodes that were executing when the process restarted. */
+export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
 	const ledger = readWorkflowLedger(host.paths);
 	for (const wf of Object.values(ledger.workflows)) {
 		if (wf.status !== "active") continue;
 		for (const node of Object.values(wf.nodes)) {
-			if (node.kind === "gate" && node.state === "running") {
-				launchGateExecution(host, hooks, wf, node);
-			}
+			if (node.kind === "run" && node.state === "running") launchRun(host, hooks, wf.id, node.id);
 		}
 	}
 }
 
-function formatWorkflowStatusText(host: RuntimeHost, wf: WorkflowRecord): string {
-	const lines: string[] = [
-		`Workflow ${wf.id}${wf.name ? ` · ${wf.name}` : ""} [${wf.status}] (owner: ${wf.owner}${wf.ownerDepartment ? ` / ${wf.ownerDepartment}` : ""}, waves: ${wf.waveSeq}, nodes: ${wf.nodeOrder.length})`,
-	];
-	for (const id of wf.nodeOrder) {
-		const n = wf.nodes[id];
-		if (!n) continue;
-		const who = n.assignedMember
-			? host.codenameOf(n.assignedMember)
-			: n.target ?? (n.kind === "gate" ? "shell-gate" : "");
-		const taskPart = n.taskId ? ` · ${n.taskId}` : "";
-		const verdictPart = n.verdict ? ` · verdict=${n.verdict}` : "";
-		const rwPart = n.reworkRoundsUsed > 0 ? ` · rework=${n.reworkRoundsUsed}` : "";
-		const afterPart = n.after.length > 0 ? ` <- [${n.after.map((e) => e.from).join(", ")}]` : "";
-		const blockPart = n.blockReason ? ` · BLOCKED: ${clipText(n.blockReason, 100, "…")}` : "";
-		lines.push(`  - ${n.id} (${n.kind} · w${n.waveId}) [${n.state}] ${who}${taskPart}${verdictPart}${rwPart}${afterPart}${blockPart}`);
-	}
-	return lines.join("\n");
+// ---------------------------------------------------------------------------
+// Tool actions
+// ---------------------------------------------------------------------------
+
+function formatStatus(host: RuntimeHost, wf: GraphWorkflowRecord): string {
+	const header = `owner: ${wf.owner}${wf.ownerDepartment ? ` / ${wf.ownerDepartment}` : ""} · ${wf.nodeOrder.length} node(s) · ${wf.edges.length} edge(s)`;
+	return `${renderGraph(host, wf)}\n  ${header}`;
 }
 
-/** Main entry point for Boss and sitting Manager `workflow` tool calls (`create` / `add` / `status` / `retry` / `cancel`). */
+function canonicalizeNodes(
+	team: Team,
+	actor: string,
+	ownerDepartment: string,
+	nodes: NonNullable<WorkflowToolParams["nodes"]>,
+): { ok: true; nodes: NonNullable<WorkflowToolParams["nodes"]>; readOnlyTargets: Set<string> } | { ok: false; message: string } {
+	const out: NonNullable<WorkflowToolParams["nodes"]> = {};
+	const readOnlyTargets = new Set<string>();
+	for (const [id, def] of Object.entries(nodes)) {
+		const cloned = { ...def };
+		if (cloned.target) {
+			const resolved = resolveTargetInScope(team, actor, ownerDepartment, cloned.target);
+			if (!resolved.ok) return { ok: false, message: `Node "${id}": ${resolved.message}` };
+			cloned.target = resolved.canonical;
+			if (resolved.readOnlyRole) readOnlyTargets.add(resolved.canonical);
+		}
+		out[id] = cloned;
+	}
+	return { ok: true, nodes: out, readOnlyTargets };
+}
+
+function externalResolver(host: RuntimeHost, historyMap: Map<string, TaskHistoryRecord>) {
+	return (taskId: string): { readOnly?: boolean } | undefined => {
+		const ext = lookupExternalTask(host, taskId, historyMap);
+		if (ext.live) return { readOnly: ext.live.readOnly === true || ext.live.run?.readOnly === true };
+		if (ext.history) return { readOnly: !ext.history.worktreeBranch };
+		return undefined;
+	};
+}
+
+function activatedSince(before: GraphWorkflowRecord | undefined, after: GraphWorkflowRecord | undefined): string[] {
+	if (!after) return [];
+	return after.nodeOrder.filter((id) => (after.nodes[id]?.activations ?? 0) > (before?.nodes[id]?.activations ?? 0));
+}
+
+/** Main entry point for Boss and sitting Manager `workflow` tool calls. */
 export async function handleWorkflowActionForHost(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -1574,433 +1314,338 @@ export async function handleWorkflowActionForHost(
 ): Promise<WorkflowActionResult> {
 	const team = host.reload();
 	const scope = resolveActorScope(team, actor);
-	if (!scope.ok) {
-		return { ok: false, action: params.action, message: scope.message };
-	}
+	if (!scope.ok) return { ok: false, action: params.action, message: scope.message };
 	host.reloadAssignedTasks();
+	const action = params.action;
+	const fail = (message: string, workflowId?: string): WorkflowActionResult => ({
+		ok: false,
+		action,
+		...(workflowId ? { workflowId } : {}),
+		message,
+	});
 
-	if (params.action === "status") {
+	if (action === "status") {
 		const ledger = readWorkflowLedger(host.paths);
 		const wfId = params.workflowId?.trim();
 		if (wfId) {
 			const wf = ledger.workflows[wfId];
-			if (!wf) {
-				return { ok: false, action: "status", workflowId: wfId, message: `Workflow "${wfId}" not found in active workflows.` };
-			}
-			if (wf.owner !== scope.owner && actor !== "boss") {
-				return { ok: false, action: "status", workflowId: wfId, message: `Refused: workflow "${wfId}" belongs to ${wf.owner}.` };
-			}
-			return { ok: true, action: "status", workflowId: wf.id, message: formatWorkflowStatusText(host, wf) };
+			if (!wf) return fail(`Workflow "${wfId}" not found in active workflows.`, wfId);
+			if (wf.owner !== scope.owner && actor !== "boss") return fail(`Refused: workflow "${wfId}" belongs to ${wf.owner}.`, wfId);
+			return { ok: true, action, workflowId: wf.id, message: formatStatus(host, wf) };
 		}
-		const visible = Object.values(ledger.workflows).filter((wf) =>
-			actor === "boss" ? true : wf.owner === scope.owner,
-		);
-		if (visible.length === 0) {
-			return { ok: true, action: "status", message: "No active workflows." };
-		}
-		const summary = visible.map((wf) => formatWorkflowStatusText(host, wf)).join("\n\n");
-		return { ok: true, action: "status", message: summary };
+		const visible = Object.values(ledger.workflows).filter((wf) => actor === "boss" || wf.owner === scope.owner);
+		if (visible.length === 0) return { ok: true, action, message: "No active workflows." };
+		return { ok: true, action, message: visible.map((wf) => formatStatus(host, wf)).join("\n\n") };
 	}
 
-	if (params.action === "create") {
-		if (!params.nodes?.length) {
-			return { ok: false, action: "create", message: "workflow create requires a non-empty nodes array." };
+	if (action === "create") {
+		if (!params.nodes || Object.keys(params.nodes).length === 0) {
+			return fail('workflow create requires nodes: { id: { target, goal } | { run: [...] } | { owner: true } }.');
 		}
+		const canon = canonicalizeNodes(team, actor, scope.ownerDepartment, params.nodes);
+		if (!canon.ok) return fail(canon.message);
 		const now = Date.now();
 		const historyMap = buildHistoryMap(host);
-
-		// Pre-validate and canonicalize targets for all nodes (and inline evals).
-		const canonicalInputs = [];
-		const readOnlyTargets = new Set<string>();
-		for (const rawNode of params.nodes) {
-			const cloned = { ...rawNode };
-			if (cloned.target) {
-				const resolved = resolveTargetInScope(team, actor, scope.ownerDepartment, cloned.target);
-				if (!resolved.ok) return { ok: false, action: "create", message: resolved.message };
-				cloned.target = resolved.canonical;
-				if (resolved.readOnlyRole) readOnlyTargets.add(resolved.canonical);
-			}
-			if (cloned.eval?.target) {
-				const resolvedEval = resolveTargetInScope(team, actor, scope.ownerDepartment, cloned.eval.target);
-				if (!resolvedEval.ok) return { ok: false, action: "create", message: resolvedEval.message };
-				cloned.eval = { ...cloned.eval, target: resolvedEval.canonical };
-				if (resolvedEval.readOnlyRole) readOnlyTargets.add(resolvedEval.canonical);
-			}
-			canonicalInputs.push(cloned);
-		}
-
-		let compiled: ReturnType<typeof compileAndValidateWorkflowNodes>;
+		let compiled: ReturnType<typeof compileWorkflowGraph>;
 		try {
-			compiled = compileAndValidateWorkflowNodes(canonicalInputs, {
-				waveId: 1,
-				now,
-				isReadOnlyTarget: (t) => readOnlyTargets.has(t),
-				resolveExternalTask: (taskId) => {
-					const ext = lookupExternalTask(host, taskId, historyMap);
-					if (ext.live) return { readOnly: ext.live.readOnly === true || ext.live.run?.readOnly === true };
-					if (ext.history) return { readOnly: !ext.history.worktreeBranch };
-					return undefined;
-				},
-			});
+			compiled = compileWorkflowGraph(
+				{ nodes: canon.nodes, ...(params.edges ? { edges: params.edges } : {}) },
+				{ now, isReadOnlyTarget: (t) => canon.readOnlyTargets.has(t), resolveExternalTask: externalResolver(host, historyMap) },
+			);
 		} catch (error) {
-			return { ok: false, action: "create", message: `Refused: ${(error as Error).message}` };
+			return fail(`Refused: ${(error as Error).message}`);
 		}
-
 		const wfId = makeWorkflowId();
-		const cleanName = params.name?.trim()
-			? clipText(redactCommandSecrets(params.name.trim()), MAX_WORKFLOW_NAME_CHARS, "…")
-			: undefined;
-		const nodeMap: Record<string, WorkflowNodeRecord> = {};
-		for (const n of compiled.nodes) nodeMap[n.id] = n;
-
-		const wf: WorkflowRecord = {
-			version: 1,
+		const name = params.name?.trim() ? clipText(redactCommandSecrets(params.name.trim()), MAX_WORKFLOW_NAME_CHARS, "…") : undefined;
+		const wf: GraphWorkflowRecord = {
+			version: 2,
 			id: wfId,
-			...(cleanName ? { name: cleanName } : {}),
+			...(name ? { name } : {}),
 			owner: scope.owner,
 			ownerDepartment: scope.ownerDepartment,
 			...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
 			status: "active",
-			waveSeq: 1,
-			nodes: nodeMap,
-			nodeOrder: compiled.order,
+			nodes: compiled.nodes,
+			nodeOrder: compiled.nodeOrder,
+			edges: compiled.edges,
+			edgeStates: {},
+			edgeSeq: compiled.edgeSeq,
+			activitySeq: 0,
 			createdAt: now,
 			updatedAt: now,
 		};
-
-		const adv = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		seedAddedEdges(wf, compiled.edges.map((e) => e.id));
+		const ctx: EngineCtx = { host, historyMap, now };
+		const fx = newEffects();
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			ledger.workflows[wfId] = wf;
-			const a = advanceWorkflowInLock(host, ledger.workflows[wfId]!, historyMap, now);
+			advanceInLock(ctx, wf, fx);
 			markDirty();
-			return a;
 		});
-
-		await launchDispatchedNodes(host, hooks, adv.toDispatch);
-		const snap = readWorkflowLedger(host.paths).workflows[wfId] ?? wf;
-		for (const waveId of adv.convergedWaves) {
-			notifyWorkflowOwner(host, hooks, snap, formatWorkflowReadyCard(host, snap, waveId), {
-				urgent: false,
-				eventType: "delivery",
-			});
-		}
-		hooks.onChange();
-
-		const startedIds = adv.toDispatch.map((d) => d.nodeId);
-		return {
-			ok: true,
-			action: "create",
-			workflowId: wfId,
-			message:
-				`Created workflow ${wfId}${cleanName ? ` (${cleanName})` : ""} with ${compiled.order.length} node(s); ` +
-				`activated ${startedIds.length} node(s): ${startedIds.join(", ") || "(none)"}.\n` +
-				formatWorkflowStatusText(host, snap),
-		};
-	}
-
-	if (params.action === "add") {
-		const wfId = params.workflowId?.trim();
-		if (!wfId) {
-			return { ok: false, action: "add", message: "workflow add requires workflowId." };
-		}
-		if (!params.nodes?.length) {
-			return { ok: false, action: "add", message: "workflow add requires a non-empty nodes array." };
-		}
-		const ledgerBefore = readWorkflowLedger(host.paths);
-		const existingWf = ledgerBefore.workflows[wfId];
-		if (!existingWf || existingWf.status !== "active") {
-			return { ok: false, action: "add", workflowId: wfId, message: `Active workflow "${wfId}" not found.` };
-		}
-		if (existingWf.owner !== scope.owner) {
-			return {
-				ok: false,
-				action: "add",
-				workflowId: wfId,
-				message: `Refused: workflow "${wfId}" is owned by ${existingWf.owner}.`,
-			};
-		}
-
-		const now = Date.now();
-		const nextWave = existingWf.waveSeq + 1;
-		const historyMap = buildHistoryMap(host);
-
-		const canonicalInputs = [];
-		const readOnlyTargets = new Set<string>();
-		for (const rawNode of params.nodes) {
-			const cloned = { ...rawNode };
-			if (cloned.target) {
-				const resolved = resolveTargetInScope(team, actor, scope.ownerDepartment, cloned.target);
-				if (!resolved.ok) return { ok: false, action: "add", workflowId: wfId, message: resolved.message };
-				cloned.target = resolved.canonical;
-				if (resolved.readOnlyRole) readOnlyTargets.add(resolved.canonical);
-			}
-			if (cloned.eval?.target) {
-				const resolvedEval = resolveTargetInScope(team, actor, scope.ownerDepartment, cloned.eval.target);
-				if (!resolvedEval.ok) return { ok: false, action: "add", workflowId: wfId, message: resolvedEval.message };
-				cloned.eval = { ...cloned.eval, target: resolvedEval.canonical };
-				if (resolvedEval.readOnlyRole) readOnlyTargets.add(resolvedEval.canonical);
-			}
-			canonicalInputs.push(cloned);
-		}
-
-		let compiled: ReturnType<typeof compileAndValidateWorkflowNodes>;
-		try {
-			compiled = compileAndValidateWorkflowNodes(canonicalInputs, {
-				waveId: nextWave,
-				now,
-				existingNodes: existingWf.nodes,
-				isReadOnlyTarget: (t) => readOnlyTargets.has(t),
-				resolveExternalTask: (taskId) => {
-					const ext = lookupExternalTask(host, taskId, historyMap);
-					if (ext.live) return { readOnly: ext.live.readOnly === true || ext.live.run?.readOnly === true };
-					if (ext.history) return { readOnly: !ext.history.worktreeBranch };
-					return undefined;
-				},
-			});
-		} catch (error) {
-			return { ok: false, action: "add", workflowId: wfId, message: `Refused: ${(error as Error).message}` };
-		}
-
-		// Optionally auto-close read-only `pending_review` upstream source tasks consumed by this wave.
-		const closedSources: string[] = [];
-		if (params.closeSources !== false) {
-			const candidateTaskIds = new Set<string>();
-			for (const n of compiled.nodes) {
-				for (const edge of n.after) {
-					const up = existingWf.nodes[edge.from];
-					if (up?.taskId && up.readOnly) candidateTaskIds.add(up.taskId);
-					else if (!up) candidateTaskIds.add(edge.from);
-				}
-				if (n.subject) {
-					const up = existingWf.nodes[n.subject];
-					if (up?.taskId && up.readOnly) candidateTaskIds.add(up.taskId);
-					else if (!up) candidateTaskIds.add(n.subject);
-				}
-			}
-			for (const srcTaskId of candidateTaskIds) {
-				const rec = host.assignedTasks.get(srcTaskId);
-				if (!rec || rec.state !== "pending_review" || !rec.reportedDone) continue;
-				const isReadOnly =
-					rec.readOnly === true ||
-					rec.run?.readOnly === true ||
-					!host.worktreeOf(srcTaskId);
-				if (!isReadOnly) continue;
-				const fin = await hooks.finishTask(actor, srcTaskId, "done", {
-					summary: `Consumed by workflow ${wfId} wave ${nextWave}`,
-				});
-				if (fin.ok) closedSources.push(srcTaskId);
-			}
-		}
-
-		const refreshedHistory = buildHistoryMap(host);
-		const adv = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const wf = ledger.workflows[wfId];
-			if (!wf || wf.status !== "active") return undefined;
-			wf.waveSeq = nextWave;
-			for (const n of compiled.nodes) {
-				wf.nodes[n.id] = n;
-			}
-			wf.nodeOrder.push(...compiled.order);
-			const a = advanceWorkflowInLock(host, wf, refreshedHistory, now);
-			markDirty();
-			return a;
-		});
-
-		if (!adv) {
-			return { ok: false, action: "add", workflowId: wfId, message: `Workflow "${wfId}" is no longer active.` };
-		}
-
-		await launchDispatchedNodes(host, hooks, adv.toDispatch);
+		const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
 		const snap = readWorkflowLedger(host.paths).workflows[wfId];
-		if (snap) {
-			for (const waveId of adv.convergedWaves) {
-				notifyWorkflowOwner(host, hooks, snap, formatWorkflowReadyCard(host, snap, waveId), {
-					urgent: false,
-					eventType: "delivery",
-				});
-			}
-		}
-		hooks.onChange();
-
-		const startedIds = adv.toDispatch.map((d) => d.nodeId);
-		const closedNote = closedSources.length > 0 ? ` Closed ${closedSources.length} read-only source task(s): ${closedSources.join(", ")}.` : "";
+		const started = activatedSince(undefined, snap ?? wf);
 		return {
 			ok: true,
-			action: "add",
+			action,
 			workflowId: wfId,
-			message:
-				`Added wave ${nextWave} (${compiled.order.length} node(s)) to workflow ${wfId}; ` +
-				`activated ${startedIds.length} node(s): ${startedIds.join(", ") || "(none)"}.${closedNote}\n` +
-				(snap ? formatWorkflowStatusText(host, snap) : ""),
+			message: [
+				`Created workflow ${wfId}${name ? ` (${name})` : ""}: ${compiled.nodeOrder.length} node(s), ${compiled.edges.length} edge(s); activated: ${started.join(", ") || "(none)"}.`,
+				renderGraph(host, snap ?? wf),
+				...notes,
+			].join("\n"),
 		};
 	}
 
-	if (params.action === "retry") {
-		const wfId = params.workflowId?.trim();
-		if (!wfId) {
-			return { ok: false, action: "retry", message: "workflow retry requires workflowId." };
-		}
-		const now = Date.now();
-		const historyMap = buildHistoryMap(host);
+	const wfId = params.workflowId?.trim();
+	if (!wfId) return fail(`workflow ${action} requires workflowId.`);
+	const before = readWorkflowLedger(host.paths).workflows[wfId];
+	if (!before || before.status !== "active") return fail(`Active workflow "${wfId}" not found.`, wfId);
+	if (before.owner !== scope.owner) return fail(`Refused: workflow "${wfId}" is owned by ${before.owner}.`, wfId);
 
+	if (action === "resume") {
+		const paused = before.nodeOrder.filter((id) => before.nodes[id]?.state === "paused");
+		if (paused.length === 0) return fail(`Workflow "${wfId}" has no paused checkpoint.`, wfId);
+		const nodeId = params.nodeId?.trim() || (paused.length === 1 ? paused[0] : undefined);
+		if (!nodeId) return fail(`Several checkpoints are paused (${paused.join(", ")}); pass nodeId.`, wfId);
+		if (!paused.includes(nodeId)) return fail(`Node "${nodeId}" is not a paused checkpoint (paused: ${paused.join(", ")}).`, wfId);
+		const labels = checkpointBranches(before, nodeId);
+		const hasAlways = before.edges.some((e) => e.from === nodeId && e.when === "always");
+		let branch = params.branch?.trim() || undefined;
+		if (!branch && !hasAlways) {
+			if (labels.length === 1) branch = labels[0];
+			else if (labels.length > 1) {
+				return fail(`Checkpoint "${nodeId}" needs a branch: ${[...labels, END_BRANCH].map((b) => `"${b}"`).join(" | ")}.`, wfId);
+			}
+		}
+		if (branch && branch !== END_BRANCH && !labels.includes(branch)) {
+			return fail(`Unknown branch "${branch}" on "${nodeId}"; use ${[...labels, END_BRANCH].map((b) => `"${b}"`).join(" | ")}.`, wfId);
+		}
+		const exhausted = before.edges.find(
+			(e) =>
+				e.from === nodeId &&
+				e.back &&
+				e.max !== undefined &&
+				(branch ? e.when === branch : e.when === "always") &&
+				(before.edgeStates[e.id]?.runs ?? 0) >= e.max,
+		);
+		if (exhausted) {
+			return fail(
+				`Loop limit reached on ${exhausted.from} -> ${exhausted.to} (${exhausted.max}/${exhausted.max}); choose another branch or "${END_BRANCH}".`,
+				wfId,
+			);
+		}
+		const note = params.note?.trim() ? clipText(redactCommandSecrets(params.note.trim()), MAX_UPSTREAM_SUMMARY_CHARS, "…") : undefined;
+		const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+		const fx = newEffects();
+		const ok = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wfId];
+			const node = wf?.nodes[nodeId];
+			if (!wf || !node || node.state !== "paused") return false;
+			node.state = "done";
+			if (branch) node.branch = branch;
+			if (note) node.outputSummary = note;
+			else delete node.outputSummary;
+			node.updatedAt = ctx.now;
+			routeCompletion(ctx, wf, node, fx);
+			advanceInLock(ctx, wf, fx);
+			markDirty();
+			return true;
+		});
+		if (!ok) return fail(`Checkpoint "${nodeId}" is no longer paused.`, wfId);
+		const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
+		const after = readWorkflowLedger(host.paths).workflows[wfId];
+		const started = activatedSince(before, after);
+		return {
+			ok: true,
+			action,
+			workflowId: wfId,
+			message: [
+				`Resumed ${nodeId}${branch ? ` via "${branch}"` : ""}; activated: ${started.join(", ") || "(none)"}.`,
+				after ? renderGraph(host, after) : `Workflow ${wfId} finished and was archived.`,
+				...notes,
+			].join("\n"),
+		};
+	}
+
+	if (action === "add") {
+		if ((!params.nodes || Object.keys(params.nodes).length === 0) && !params.edges?.length) {
+			return fail("workflow add requires nodes and/or edges.", wfId);
+		}
+		const canon = canonicalizeNodes(team, actor, scope.ownerDepartment, params.nodes ?? {});
+		if (!canon.ok) return fail(canon.message, wfId);
+		const historyMap = buildHistoryMap(host);
+		const compileCtx = (existing: GraphWorkflowRecord) => ({
+			now: Date.now(),
+			existing,
+			isReadOnlyTarget: (t: string) => canon.readOnlyTargets.has(t),
+			resolveExternalTask: externalResolver(host, historyMap),
+		});
+		let preview: ReturnType<typeof compileWorkflowGraph>;
+		try {
+			preview = compileWorkflowGraph({ nodes: canon.nodes, ...(params.edges ? { edges: params.edges } : {}) }, compileCtx(before));
+		} catch (error) {
+			return fail(`Refused: ${(error as Error).message}`, wfId);
+		}
+		const closed: string[] = [];
+		if (params.closeSources !== false) {
+			for (const srcId of preview.externalRefs) {
+				const rec = host.assignedTasks.get(srcId);
+				if (!rec || rec.state !== "pending_review" || !rec.reportedDone) continue;
+				if (!(rec.readOnly === true || rec.run?.readOnly === true || !host.worktreeOf(srcId))) continue;
+				const fin = await hooks.finishTask(actor, srcId, "done", { summary: `Consumed by workflow ${wfId}` });
+				if (fin.ok) closed.push(srcId);
+			}
+		}
+		const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+		const fx = newEffects();
 		const res = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			const wf = ledger.workflows[wfId];
-			if (!wf || wf.status !== "active") {
-				return { ok: false as const, message: `Active workflow "${wfId}" not found.` };
+			if (!wf || wf.status !== "active") return { ok: false as const, message: `Workflow "${wfId}" is no longer active.` };
+			let compiled: ReturnType<typeof compileWorkflowGraph>;
+			try {
+				compiled = compileWorkflowGraph({ nodes: canon.nodes, ...(params.edges ? { edges: params.edges } : {}) }, compileCtx(wf));
+			} catch (error) {
+				return { ok: false as const, message: `Refused: ${(error as Error).message}` };
 			}
-			if (wf.owner !== scope.owner) {
-				return { ok: false as const, message: `Refused: workflow "${wfId}" is owned by ${wf.owner}.` };
-			}
-			const requested = params.nodeIds?.map((s) => s.trim()).filter(Boolean);
-			const targets = requested?.length
-				? requested
-				: wf.nodeOrder.filter((id) => {
-						const st = wf.nodes[id]?.state;
-						return st === "blocked" || st === "failed";
-					});
-			if (targets.length === 0) {
-				return { ok: false as const, message: `No blocked or failed nodes found to retry in workflow "${wfId}".` };
-			}
-			const retried: string[] = [];
-			for (const nid of targets) {
-				const n = wf.nodes[nid];
-				if (!n) {
-					return { ok: false as const, message: `Node "${nid}" not found in workflow "${wfId}".` };
-				}
-				if (n.state !== "blocked" && n.state !== "failed") {
-					return { ok: false as const, message: `Node "${nid}" is in state "${n.state}" and cannot be retried.` };
-				}
-				n.state = "waiting";
-				delete n.blockReason;
-				delete n.verdict;
-				delete n.gateResults;
-				n.updatedAt = now;
-				if (params.resetRounds) {
-					n.reworkRoundsUsed = 0;
-					if (n.onFail?.rework && wf.nodes[n.onFail.rework]) {
-						wf.nodes[n.onFail.rework]!.reworkRoundsUsed = 0;
-					}
-				}
-				if (wf.notifiedWaves?.length) {
-					wf.notifiedWaves = wf.notifiedWaves.filter((w) => w !== n.waveId);
-				}
-				retried.push(nid);
-				// Also unblock any downstream nodes that were blocked only because of this node.
-				for (const descId of findLoopResetNodes(wf, nid)) {
-					const desc = wf.nodes[descId];
-					if (desc && desc.state === "blocked") {
-						desc.state = "waiting";
-						delete desc.blockReason;
-						desc.updatedAt = now;
-					}
-				}
-			}
-			const adv = advanceWorkflowInLock(host, wf, historyMap, now);
+			wf.nodes = compiled.nodes;
+			wf.nodeOrder = compiled.nodeOrder;
+			wf.edges = compiled.edges;
+			wf.edgeSeq = compiled.edgeSeq;
+			const live = new Set(compiled.edges.map((e) => e.id));
+			for (const id of Object.keys(wf.edgeStates)) if (!live.has(id)) delete wf.edgeStates[id];
+			seedAddedEdges(wf, compiled.addedEdges);
+			advanceInLock(ctx, wf, fx);
+			wf.updatedAt = ctx.now;
 			markDirty();
-			return { ok: true as const, retried, toDispatch: adv.toDispatch };
+			return { ok: true as const, added: compiled.addedNodes };
 		});
-
-		if (!res.ok) {
-			return { ok: false, action: "retry", workflowId: wfId, message: res.message };
-		}
-
-		await launchDispatchedNodes(host, hooks, res.toDispatch);
-		hooks.onChange();
-		const snap = readWorkflowLedger(host.paths).workflows[wfId];
+		if (!res.ok) return fail(res.message, wfId);
+		const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
+		const after = readWorkflowLedger(host.paths).workflows[wfId];
+		const started = activatedSince(before, after);
+		const closedNote = closed.length ? ` Closed read-only source task(s): ${closed.join(", ")}.` : "";
 		return {
 			ok: true,
-			action: "retry",
+			action,
 			workflowId: wfId,
-			message:
-				`Retried ${res.retried.length} node(s) in workflow ${wfId}: ${res.retried.join(", ")}.\n` +
-				(snap ? formatWorkflowStatusText(host, snap) : ""),
+			message: [
+				`Added ${res.added.length} node(s) to ${wfId}; activated: ${started.join(", ") || "(none)"}.${closedNote}`,
+				after ? renderGraph(host, after) : `Workflow ${wfId} finished and was archived.`,
+				...notes,
+			].join("\n"),
+		};
+	}
+
+	if (action === "retry") {
+		const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+		const fx = newEffects();
+		const res = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wfId];
+			if (!wf || wf.status !== "active") return { ok: false as const, message: `Active workflow "${wfId}" not found.` };
+			const requested = params.nodeIds?.map((s) => s.trim()).filter(Boolean);
+			const targets = requested?.length ? requested : wf.nodeOrder.filter((id) => wf.nodes[id]?.state === "blocked");
+			if (targets.length === 0) return { ok: false as const, message: `No blocked nodes to retry in workflow "${wfId}".` };
+			for (const id of targets) {
+				const node = wf.nodes[id];
+				if (!node) return { ok: false as const, message: `Node "${id}" not found in workflow "${wfId}".` };
+				if (node.state !== "blocked") {
+					return { ok: false as const, message: `Node "${id}" is "${node.state}"; only blocked nodes can be retried.` };
+				}
+			}
+			for (const id of targets) {
+				const node = wf.nodes[id]!;
+				node.state = "waiting";
+				clearRoundOutcome(node);
+				node.updatedAt = ctx.now;
+				if (params.resetRounds) {
+					for (const e of wf.edges) if (e.back && (e.from === id || e.to === id)) edgeState(wf, e).runs = 0;
+				}
+			}
+			advanceInLock(ctx, wf, fx);
+			markDirty();
+			return { ok: true as const, retried: targets };
+		});
+		if (!res.ok) return fail(res.message, wfId);
+		const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
+		const after = readWorkflowLedger(host.paths).workflows[wfId];
+		return {
+			ok: true,
+			action,
+			workflowId: wfId,
+			message: [`Retried ${res.retried.join(", ")} in ${wfId}.`, after ? renderGraph(host, after) : "", ...notes]
+				.filter(Boolean)
+				.join("\n"),
 		};
 	}
 
 	// action === "cancel"
-	const wfId = params.workflowId?.trim();
-	if (!wfId) {
-		return { ok: false, action: "cancel", message: "workflow cancel requires workflowId." };
-	}
-	const now = Date.now();
 	const reason = params.reason?.trim() || "Cancelled by owner";
-
-	const cancelPlan = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+	const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+	const fx = newEffects();
+	const plan = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ledger.workflows[wfId];
-		if (!wf || wf.status !== "active") {
-			return { ok: false as const, message: `Active workflow "${wfId}" not found.` };
-		}
-		if (wf.owner !== scope.owner) {
-			return { ok: false as const, message: `Refused: workflow "${wfId}" is owned by ${wf.owner}.` };
-		}
+		if (!wf || wf.status !== "active") return { ok: false as const, message: `Active workflow "${wfId}" not found.` };
 		const requested = params.nodeIds?.map((s) => s.trim()).filter(Boolean);
-		const cancelWhole = !requested?.length;
+		const whole = !requested?.length;
 		const toCancel = new Set<string>();
-		if (cancelWhole) {
+		if (whole) {
 			for (const id of wf.nodeOrder) toCancel.add(id);
 		} else {
-			for (const nid of requested!) {
-				if (!wf.nodes[nid]) {
-					return { ok: false as const, message: `Node "${nid}" not found in workflow "${wfId}".` };
+			for (const id of requested!) {
+				if (!wf.nodes[id]) return { ok: false as const, message: `Node "${id}" not found in workflow "${wfId}".` };
+				// Cancel the node and every forward descendant.
+				const stack = [id];
+				while (stack.length) {
+					const cur = stack.pop()!;
+					if (toCancel.has(cur)) continue;
+					toCancel.add(cur);
+					for (const e of wf.edges) if (e.from === cur && !e.back && wf.nodes[e.to]) stack.push(e.to);
 				}
-				toCancel.add(nid);
-				for (const desc of findLoopResetNodes(wf, nid)) toCancel.add(desc);
 			}
 		}
-
-		const tasksToCancel: string[] = [];
-		const gatesToAbort: string[] = [];
-		const cancelledNodeIds: string[] = [];
-
-		for (const nid of toCancel) {
-			const n = wf.nodes[nid];
-			if (!n || isSettledWorkflowNodeState(n.state)) continue;
-			n.state = "cancelled";
-			n.blockReason = reason;
-			n.updatedAt = now;
-			cancelledNodeIds.push(nid);
-			if (n.kind === "gate") gatesToAbort.push(`wf:${wf.id}:${nid}`);
-			if (n.taskId && host.assignedTasks.has(n.taskId)) tasksToCancel.push(n.taskId);
+		const tasks: string[] = [];
+		const aborts: string[] = [];
+		const cancelled: string[] = [];
+		for (const id of toCancel) {
+			const node = wf.nodes[id];
+			if (!node || isTerminalNodeState(node.state)) continue;
+			if (node.kind === "run" && node.state === "running") aborts.push(id);
+			if (node.taskId && host.assignedTasks.has(node.taskId)) tasks.push(node.taskId);
+			node.state = "cancelled";
+			node.blockReason = reason;
+			node.updatedAt = ctx.now;
+			skipOutgoing(wf, id);
+			cancelled.push(id);
 		}
-
-		const allDone = Object.values(wf.nodes).every((n) => isSettledWorkflowNodeState(n.state));
-		let archivedWf: WorkflowRecord | undefined;
-		if (cancelWhole || allDone) {
+		if (!whole) advanceInLock(ctx, wf, fx);
+		let archived: GraphWorkflowRecord | undefined;
+		if (whole || Object.values(wf.nodes).every((n) => isTerminalNodeState(n.state))) {
 			wf.status = "cancelled";
-			wf.updatedAt = now;
-			archivedWf = structuredClone(wf);
+			archived = structuredClone(wf);
 		}
-		wf.updatedAt = now;
+		wf.updatedAt = ctx.now;
 		markDirty();
-		return {
-			ok: true as const,
-			cancelledNodeIds,
-			tasksToCancel,
-			gatesToAbort,
-			archivedWf,
-		};
+		return { ok: true as const, tasks, aborts, cancelled, archived };
 	});
-
-	if (!cancelPlan.ok) {
-		return { ok: false, action: "cancel", workflowId: wfId, message: cancelPlan.message };
+	if (!plan.ok) return fail(plan.message, wfId);
+	for (const id of plan.aborts) hooks.acceptanceRunner.cancel(runKey(wfId, id));
+	for (const tid of plan.tasks) await hooks.finishTask(actor, tid, "cancelled", { summary: reason });
+	if (plan.archived) {
+		archiveWorkflow(host, plan.archived, "cancelled", reason);
+		hooks.onChange();
+		return {
+			ok: true,
+			action,
+			workflowId: wfId,
+			message: `Cancelled and archived workflow ${wfId} (${plan.cancelled.length} node(s) cancelled).`,
+		};
 	}
-
-	for (const gateKey of cancelPlan.gatesToAbort) {
-		hooks.acceptanceRunner.cancel(gateKey);
-	}
-	for (const tid of cancelPlan.tasksToCancel) {
-		await hooks.finishTask(actor, tid, "cancelled", { summary: reason });
-	}
-	if (cancelPlan.archivedWf) {
-		archiveWorkflow(host, cancelPlan.archivedWf, "cancelled", reason);
-	}
-	hooks.onChange();
-
+	const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
 	return {
 		ok: true,
-		action: "cancel",
+		action,
 		workflowId: wfId,
-		message: cancelPlan.archivedWf
-			? `Cancelled and archived workflow ${wfId} (${cancelPlan.cancelledNodeIds.length} node(s) cancelled).`
-			: `Cancelled ${cancelPlan.cancelledNodeIds.length} node(s) in workflow ${wfId}: ${cancelPlan.cancelledNodeIds.join(", ")}.`,
+		message: [`Cancelled ${plan.cancelled.length} node(s) in ${wfId}: ${plan.cancelled.join(", ")}.`, ...notes].join("\n"),
 	};
 }

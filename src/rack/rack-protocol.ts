@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, PoolRole, Role, ThinkingLevel } from "../team/types.js";
 import type { PoolHireMemberInput } from "../tools/pool-schema.js";
-import type { WorkflowNodeInput } from "../tools/workflow-schema.js";
+import type { WorkflowEdgeInput, WorkflowNodeInput } from "../tools/workflow-schema.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
 import type {
 	AcceptanceIntegrationMode,
@@ -653,16 +653,20 @@ export type RackEvent =
 			temporary?: boolean;
 			releaseMembers?: boolean;
 	  }
-	/** A manager managing live-DAG workflows inside its own department. */
+	/** A manager managing unified nodes+edges workflow graphs inside its own department. */
 	| {
 			kind: "workflow";
 			requestId: string;
 			generation: number;
-			action: "create" | "add" | "status" | "retry" | "cancel";
+			action: "create" | "resume" | "add" | "status" | "retry" | "cancel";
 			workflowId?: string;
 			name?: string;
 			parentTaskId?: string;
-			nodes?: WorkflowNodeInput[];
+			nodes?: Record<string, WorkflowNodeInput>;
+			edges?: WorkflowEdgeInput[];
+			nodeId?: string;
+			branch?: string;
+			note?: string;
 			nodeIds?: string[];
 			closeSources?: boolean;
 			resetRounds?: boolean;

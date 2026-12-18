@@ -20,9 +20,9 @@ export function createWorkflowTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Orchestrate multi-step work, shell gates, and read-only evaluations as a live durable DAG across individuals, pools, and departments. Supports upstream piping (pipe), conditional branches (when: pass/fail/always), bounded auto-rework loops (onFail / inline gate+eval+maxRework), silent intermediate handoffs, and consolidated per-wave wake-up cards. Never auto-merges into main branches (call finish_task({ merge: true }) explicitly). Actions: create, add, status, retry, cancel.",
+			'Orchestrate multi-step work as a durable control-flow graph that starts at and returns to you (owner). nodes: id -> { target, goal } (agent: member, pool, or department manager; read-only agents emit pass/fail) | { run: [cmds] } (0-token shell pass/fail in the upstream worktree) | { owner: true } (checkpoint: pauses and wakes you). edges: arrows like "fix -> check -> verify", "check -> fix (fail, max=2)", "land -> audit (continue, max=3)"; nodes without edges connect to owner, loops need max=N or a checkpoint. Joins wait for all inputs; a downstream write node waits for upstream writes to merge. Never merges: settle with finish_task({ merge: true }). Actions: create, resume, add, status, retry, cancel.',
 		promptSnippet:
-			"Run or expand a live DAG workflow (work/gate/eval nodes, piping, auto-rework loops, silent handoffs, wave join wake-up).",
+			"Run a nodes+edges workflow graph (agent / run / owner checkpoint nodes, arrow edges, bounded loops, resume at checkpoints).",
 		parameters: workflowParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
@@ -40,7 +40,8 @@ export function createWorkflowTool(
 		},
 		renderCall(args, theme) {
 			const act = args.action ?? "status";
-			const label = args.workflowId || args.name || (args.nodes ? `${args.nodes.length} nodes` : "");
+			const nodeCount = args.nodes ? Object.keys(args.nodes).length : 0;
+			const label = args.workflowId || args.name || (nodeCount ? `${nodeCount} nodes` : "");
 			return new Text(theme.fg("toolTitle", theme.bold(`workflow ${act}${label ? ` ${label}` : ""}`)), 0, 0);
 		},
 		renderResult(result, _opts, theme) {

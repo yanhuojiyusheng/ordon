@@ -16,18 +16,22 @@ export function createMemberWorkflowTool(generation: number, emit: EmitMemberEve
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Orchestrate multi-step work, shell gates, and read-only evaluations inside your department as a live durable DAG across direct reports, pools, and sub-department managers. Supports upstream piping, conditional branches, bounded auto-rework loops, silent intermediate handoffs, and consolidated per-wave wake-up cards. Never auto-merges into the department main branch. Actions: create, add, status, retry, cancel.",
+			'Orchestrate multi-step work inside your department as a durable control-flow graph that starts at and returns to you (owner). nodes: id -> { target, goal } (direct report, department pool, or sub-department manager) | { run: [cmds] } (0-token shell pass/fail) | { owner: true } (checkpoint). edges: arrows like "fix -> check (fail, max=2)"; nodes without edges connect to owner, loops need max=N or a checkpoint. Never merges into the department branch: settle with finish_task. Actions: create, resume, add, status, retry, cancel.',
 		promptSnippet:
-			"Run or expand a live DAG workflow inside your department (create/add/status/retry/cancel).",
+			"Run a nodes+edges workflow graph inside your department (create/resume/add/status/retry/cancel).",
 		parameters: workflowParametersSchema,
 		async execute(_id, params) {
 			const action = params.action;
 			const wfId = params.workflowId?.trim();
-			if ((action === "add" || action === "retry" || action === "cancel") && !wfId) {
+			if ((action === "resume" || action === "add" || action === "retry" || action === "cancel") && !wfId) {
 				return refused(`workflow ${action} requires workflowId.`);
 			}
-			if ((action === "create" || action === "add") && !params.nodes?.length) {
-				return refused(`workflow ${action} requires a non-empty nodes array.`);
+			const nodeCount = params.nodes ? Object.keys(params.nodes).length : 0;
+			if (action === "create" && nodeCount === 0) {
+				return refused("workflow create requires a non-empty nodes map.");
+			}
+			if (action === "add" && nodeCount === 0 && !params.edges?.length) {
+				return refused("workflow add requires nodes and/or edges.");
 			}
 			const requestId = nextRequestId("workflow");
 			const targetLabel = wfId || params.name?.trim() || action;
@@ -40,7 +44,11 @@ export function createMemberWorkflowTool(generation: number, emit: EmitMemberEve
 					...(wfId ? { workflowId: wfId } : {}),
 					...(params.name?.trim() ? { name: params.name.trim() } : {}),
 					...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
-					...(params.nodes?.length ? { nodes: params.nodes } : {}),
+					...(nodeCount ? { nodes: params.nodes } : {}),
+					...(params.edges?.length ? { edges: params.edges } : {}),
+					...(params.nodeId?.trim() ? { nodeId: params.nodeId.trim() } : {}),
+					...(params.branch?.trim() ? { branch: params.branch.trim() } : {}),
+					...(params.note?.trim() ? { note: params.note.trim() } : {}),
 					...(params.nodeIds?.length ? { nodeIds: params.nodeIds } : {}),
 					...(params.closeSources !== undefined ? { closeSources: params.closeSources } : {}),
 					...(params.resetRounds !== undefined ? { resetRounds: params.resetRounds } : {}),

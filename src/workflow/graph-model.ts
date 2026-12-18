@@ -140,6 +140,8 @@ export interface GraphNodeRecord {
 	blockReason?: string;
 	/** Why a join-satisfied node is still held (e.g. waiting for an upstream write task to merge). */
 	holdReason?: string;
+	/** Back-edge id that triggered the current activation (its source output is piped as loop feedback). */
+	enteredVia?: string;
 	updatedAt: number;
 }
 
