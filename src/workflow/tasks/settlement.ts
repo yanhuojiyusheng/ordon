@@ -90,6 +90,8 @@ export interface FinishTaskOptions {
 	strategy?: WorktreeMergeStrategy;
 	message?: string;
 	dismissedFindings?: DismissedFinding[];
+	/** Internal batch-only flag: roll back conflicted merge attempts cleanly so non-conflicting sibling items proceed. */
+	abortOnConflict?: boolean;
 }
 
 export interface FinishTasksBatchOptions {
@@ -286,6 +288,9 @@ export async function finishTasksForHost(
 				message: `Skipped merge + close: ${conflictBlocker} left a merge conflict in ${label}; resolve or abort that conflict first, then settle ${id}.`,
 			});
 			continue;
+		}
+		if (ordered.length > 1 && itemMerge === true && targetDir && !pendingGitState(targetDir)) {
+			itemOptions.abortOnConflict = true;
 		}
 		const res = await finishTaskForHost(host, hooks, actor, id, itemOptions);
 		if (res.ok) {
@@ -920,6 +925,7 @@ async function finishTaskLocked(
 					...(options.message?.trim() ? { message: options.message.trim() } : {}),
 					...(options.wrapUpWaitMs !== undefined ? { wrapUpWaitMs: options.wrapUpWaitMs } : {}),
 					deferMergedRecord: true,
+					...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 				});
 				if (!merged.ok) {
 					return {
@@ -970,6 +976,7 @@ async function finishTaskLocked(
 					requester: actor,
 					...(options.wrapUpWaitMs !== undefined ? { wrapUpWaitMs: options.wrapUpWaitMs } : {}),
 					deferMergedRecord: true,
+					...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 				});
 				if (!merged.ok) {
 					return {

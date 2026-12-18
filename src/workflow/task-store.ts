@@ -19,7 +19,13 @@ import {
 	type StoredBrief,
 	type WriteScopeEntry,
 } from "./brief.js";
-import type { DeliverableDecisionBrief, DeliverableVerificationItem, ReviewVerdictStatus } from "./deliverable.js";
+import {
+	normalizeDeliverableVerdict,
+	type DeliverableDecisionBrief,
+	type DeliverableVerdict,
+	type DeliverableVerificationItem,
+	type ReviewVerdictStatus,
+} from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import {
@@ -177,6 +183,8 @@ export interface UnifiedTaskRecord {
 	deliverableVerifySummary?: string;
 	/** Compact conclusion-first decision snapshot persisted at `deliver` time for zero-IO `[ACCEPT]` cards. */
 	deliverableDecision?: DeliverableDecisionBrief;
+	/** Explicit structured verdict (`"pass"` | `"fail"`) submitted via `deliver({ verdict })` (drives workflow conditional edges). */
+	deliverableVerdict?: DeliverableVerdict;
 	/** Latest unresolved M13-redacted `report(kind="blocker")` one-line summary for `[READY]` `BLOCKED` bucket (cleared on deliver/rework/superior talk/finish). */
 	lastBlockerText?: string;
 	/** Timestamp (ms) of the latest unresolved blocker report. */
@@ -852,8 +860,10 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					const remainingIssues = Array.isArray(rawDec.remainingIssues)
 						? rawDec.remainingIssues.filter((r): r is string => typeof r === "string" && r.trim().length > 0).map((r) => r.trim()).slice(0, 4)
 						: [];
+					const decVerdict = normalizeDeliverableVerdict(rawDec.verdict);
 					rec.deliverableDecision = {
 						summary: summaryText,
+						...(decVerdict ? { verdict: decVerdict } : {}),
 						...(typeof rawDec.rootCause === "string" && rawDec.rootCause.trim() ? { rootCause: rawDec.rootCause.trim() } : {}),
 						...(typeof rawDec.changes === "string" && rawDec.changes.trim() ? { changes: rawDec.changes.trim() } : {}),
 						...(verification.length > 0 ? { verification } : {}),
@@ -866,6 +876,12 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					};
 				} else {
 					delete rec.deliverableDecision;
+				}
+				const parsedDeliverableVerdict = normalizeDeliverableVerdict(entry.deliverableVerdict);
+				if (parsedDeliverableVerdict) {
+					rec.deliverableVerdict = parsedDeliverableVerdict;
+				} else {
+					delete rec.deliverableVerdict;
 				}
 				if (typeof entry.lastBlockerText === "string" && entry.lastBlockerText.trim()) {
 					rec.lastBlockerText = entry.lastBlockerText.trim();

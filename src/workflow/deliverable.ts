@@ -28,6 +28,18 @@ function cleanOptionalField(value: unknown): string | undefined {
 	return hasVisibleContent(trimmed) ? trimmed : undefined;
 }
 
+/** Explicit structured verdict accepted by `deliver({ verdict: "pass" | "fail" })` for evaluation/check/review tasks. */
+export const DELIVERABLE_VERDICTS = ["pass", "fail"] as const;
+export type DeliverableVerdict = (typeof DELIVERABLE_VERDICTS)[number];
+
+/** Normalize a raw verdict value (`"pass"` | `"fail"`), returning `undefined` if omitted or unrecognized. */
+export function normalizeDeliverableVerdict(value: unknown): DeliverableVerdict | undefined {
+	if (typeof value !== "string") return undefined;
+	const lowered = value.trim().toLowerCase();
+	if (lowered === "pass" || lowered === "fail") return lowered;
+	return undefined;
+}
+
 /** Canonical parsed verdict from a linked `reviewOf` deliverable summary. */
 export type ReviewVerdictStatus = "accepted" | "changes_required" | "gaps_found" | "reviewed";
 
@@ -135,6 +147,19 @@ export function parseReviewVerdict(raw: string | undefined): ReviewVerdictStatus
 	return "reviewed";
 }
 
+/**
+ * Resolve a review/evaluation verdict, giving precedence to explicit structured `deliver({ verdict })`
+ * before falling back to leading-keyword parsing on the summary text.
+ */
+export function resolveReviewVerdict(
+	verdictSource: string | undefined,
+	explicitVerdict?: DeliverableVerdict,
+): ReviewVerdictStatus {
+	if (explicitVerdict === "pass") return "accepted";
+	if (explicitVerdict === "fail") return "changes_required";
+	return parseReviewVerdict(verdictSource);
+}
+
 /** Structured verification entry accepted by `deliver({ verification: [...] })`. */
 export type DeliverableVerificationResult = "passed" | "failed" | "skipped";
 
@@ -148,6 +173,8 @@ export interface DeliverableVerificationItem {
 /** Structured fields accepted by the `deliver` tool across all roles (optional fields may be omitted when not applicable). */
 export interface DeliverableFields {
 	summary: string;
+	/** Optional explicit pass/fail verdict for evaluation/check/review tasks (drives workflow routing). */
+	verdict?: DeliverableVerdict;
 	rootCause?: string;
 	/** Legacy alias for `rootCause` (kept for backward compatibility). */
 	problem?: string;
@@ -167,6 +194,7 @@ export interface DeliverableFields {
 /** Raw input accepted by `validateDeliverable` / `normalizeDeliverableFields` (supports both concise strings and structured arrays). */
 export interface DeliverableInput {
 	summary?: string;
+	verdict?: DeliverableVerdict | string;
 	rootCause?: string;
 	problem?: string;
 	reworkResponse?: string;
@@ -182,6 +210,7 @@ export interface DeliverableInput {
 /** Compact, conclusion-first decision snapshot persisted on `AssignedTaskRecord` for zero-IO `[ACCEPT]` cards. */
 export interface DeliverableDecisionBrief {
 	summary: string;
+	verdict?: DeliverableVerdict;
 	rootCause?: string;
 	changes?: string;
 	verification?: DeliverableVerificationItem[];
@@ -262,6 +291,7 @@ function cleanStringOrBulletList(raw: unknown): { text?: string; explicitEmptyAr
 /** Trim, redact M13 secrets, and drop blank/invisible optional fields from raw deliverable input. */
 export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFields {
 	const summary = typeof raw.summary === "string" ? redactCommandSecrets(raw.summary.trim()) : "";
+	const verdict = normalizeDeliverableVerdict(raw.verdict);
 	const rootCause = cleanOptionalField(raw.rootCause);
 	const problem = cleanOptionalField(raw.problem);
 	const reworkResponse = cleanOptionalField(raw.reworkResponse);
@@ -281,6 +311,7 @@ export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFi
 	const remainingIssues = cleanStringOrBulletList(raw.remainingIssues).text;
 	return {
 		summary,
+		...(verdict !== undefined ? { verdict } : {}),
 		...(rootCause !== undefined ? { rootCause } : {}),
 		...(problem !== undefined && problem !== rootCause ? { problem } : {}),
 		...(reworkResponse !== undefined ? { reworkResponse } : {}),
@@ -351,6 +382,7 @@ export function extractDeliverableDecisionBrief(raw: DeliverableInput): Delivera
 	const remainingIssues = splitCompactBulletLines(fields.remainingIssues, 4, 140);
 	return {
 		summary,
+		...(fields.verdict ? { verdict: fields.verdict } : {}),
 		...(rootCause ? { rootCause } : {}),
 		...(changes ? { changes } : {}),
 		...(verification?.length ? { verification } : {}),
@@ -380,6 +412,12 @@ export function validateDeliverable(
 	const inlineMaxChars = options.inlineMaxChars ?? DELIVERABLE_INLINE_MAX_CHARS;
 	const fields = normalizeDeliverableFields(raw);
 
+	if (raw.verdict !== undefined && fields.verdict === undefined) {
+		return {
+			ok: false,
+			error: 'deliver `verdict` must be "pass" or "fail" (omit when not applicable).',
+		};
+	}
 	if (!hasVisibleContent(fields.summary)) {
 		return {
 			ok: false,
@@ -433,6 +471,9 @@ export function renderDeliverableDocument(fields: DeliverableFields, meta: Deliv
 		`- Version: ${versionLine}`,
 		`- Author: ${authorLine}`,
 	];
+	if (fields.verdict) {
+		headerLines.push(`- Verdict: ${fields.verdict}`);
+	}
 	if (meta.worktreeBranch || meta.worktreePath) {
 		const wt =
 			meta.worktreeBranch && meta.worktreePath

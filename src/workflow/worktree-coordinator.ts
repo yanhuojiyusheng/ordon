@@ -1388,8 +1388,8 @@ export class WorktreeCoordinator {
 
 	mergeWorktree(
 		taskId: string,
-		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string } = {},
-	): { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string } {
+		options: { mainWriter?: string; targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; keepWorktree?: boolean; commit?: string; abortOnConflict?: boolean } = {},
+	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string } {
 		const record = this.worktreeOf(taskId);
 		// With no record, say plainly that there is no isolated checkout instead of falling back to the old "has targetDir/parentPath" classification to judge the target.
 		if (!record) return { ok: false, ...msg(`task ${taskId} has no isolated checkout`, `任务 ${taskId} 没有隔离 checkout`) };
@@ -1477,6 +1477,7 @@ export class WorktreeCoordinator {
 					...(options.message ? { message: options.message } : {}),
 					...(options.keepWorktree ? { keepWorktree: true } : {}),
 					...(requestedCommit ? { commit: requestedCommit } : {}),
+					...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 				});
 				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
@@ -1486,6 +1487,16 @@ export class WorktreeCoordinator {
 					const conflictsZh = merged.conflicting?.length
 						? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}`
 						: "";
+					if (merged.conflictAborted) {
+						return {
+							ok: false,
+							conflictAborted: true,
+							...msg(
+								`merge conflict rolled back on ${mergeDestination}; task branch ${record.branch} and worktree ${record.path} kept open:\n${merged.reason ?? "unknown reason"}${conflicts}`,
+								`已在 ${mergeDestination} 回滚本次合并冲突，任务分支 ${record.branch} 与 worktree ${record.path} 保持开启：\n${merged.reasonZh ?? merged.reason ?? "未知原因"}${conflictsZh}`,
+							),
+						};
+					}
 					return {
 						ok: false,
 						...msg(

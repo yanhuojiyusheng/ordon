@@ -533,8 +533,9 @@ export interface RuntimeHost {
 			wrapUpWaitMs?: number;
 			skipTempSweep?: boolean;
 			deferMergedRecord?: boolean;
+			abortOnConflict?: boolean;
 		},
-	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string }>;
+	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string }>;
 	worktreeList(): WorktreeRecord[];
 	worktreeOf(taskId: string): WorktreeRecord | undefined;
 	withReusedWorktree<T>(taskId: string, expected: WorktreeRecord, run: () => T & NotPromise<T>): { ok: true; value: T } | { ok: false; reason: string };
@@ -545,8 +546,8 @@ export interface RuntimeHost {
 	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string };
 	mergeWorktree(
 		taskId: string,
-		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string },
-	): { ok: boolean; cleanupIncomplete?: boolean; message: string; messageZh?: string };
+		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; abortOnConflict?: boolean },
+	): { ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string };
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string };
 	readDepartmentBoard(department: string): string;
 	writeDepartmentBoard(department: string, content: string): string;

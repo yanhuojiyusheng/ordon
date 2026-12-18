@@ -2206,6 +2206,12 @@ export function mergeWorktree(
 		 * commit of `refs/heads/<branch>` instead of merging newer WIP commits on the department branch.
 		 */
 		commit?: string;
+		/**
+		 * Batch-only safety option (default `false`): when `true` and a merge leaves conflict markers in a previously clean `targetDir`,
+		 * roll back only that failed merge (`git merge --abort` for `--no-ff`, `git reset --merge` for `--squash`) so subsequent
+		 * non-conflicting tasks in the same batch can proceed while keeping this task's worktree and branch untouched.
+		 */
+		abortOnConflict?: boolean;
 	} = {},
 ): {
 	ok: boolean;
@@ -2230,6 +2236,8 @@ export function mergeWorktree(
 	/** The pre-migration Chinese original of `reason` (the model side takes only `reason`). */
 	reasonZh?: string;
 	conflicting?: string[];
+	/** `true` when `options.abortOnConflict` rolled back a conflicted merge attempt and left `targetDir` clean. */
+	conflictAborted?: boolean;
 	/** Deliverables blocked by `.gitignore` and absent from the merge commit (never block the merge, only decide whether the scene is kept). */
 	ignored?: string[];
 	/** How many `ignored` entries exceed the receipt cap. */
@@ -2535,6 +2543,23 @@ export function mergeWorktree(
 		const after = pendingState(targetDir);
 		if (after) {
 			const detail = (squashed.stderr || squashed.stdout || "merge failed").trim();
+			if (options.abortOnConflict === true) {
+				git(targetDir, ["reset", "--merge"]);
+				const squashMsgPath = git(targetDir, ["rev-parse", "--git-path", "SQUASH_MSG"]);
+				if (squashMsgPath.ok && squashMsgPath.stdout.trim()) {
+					rmSync(resolve(targetDir, squashMsgPath.stdout.trim()), { force: true });
+				}
+				if (!pendingState(targetDir)) {
+					const filesNote = after.conflicting.length > 0 ? ` (${after.conflicting.join(", ")})` : "";
+					return {
+						ok: false,
+						conflictAborted: true,
+						reason: `merge conflict in ${targetLabel}${filesNote}; rolled back this batch attempt cleanly so non-conflicting siblings can proceed (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+						reasonZh: `在 ${targetLabelZh} 发生合并冲突${filesNote}；批量模式下已干净回滚本次冲突尝试以便继续合并其他无冲突任务（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+						conflicting: after.conflicting,
+					};
+				}
+			}
 			return {
 				ok: false,
 				...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow, message: snapshotMsg }, {
@@ -2571,6 +2596,19 @@ export function mergeWorktree(
 	const after = pendingState(targetDir);
 	if (after) {
 		const detail = (merged.stderr || merged.stdout || "merge failed").trim();
+		if (options.abortOnConflict === true) {
+			git(targetDir, after.kind === "merge" ? ["merge", "--abort"] : ["reset", "--merge"]);
+			if (!pendingState(targetDir)) {
+				const filesNote = after.conflicting.length > 0 ? ` (${after.conflicting.join(", ")})` : "";
+				return {
+					ok: false,
+					conflictAborted: true,
+					reason: `merge conflict in ${targetLabel}${filesNote}; rolled back this batch attempt cleanly so non-conflicting siblings can proceed (task branch ${record.branch} and worktree ${record.path} kept intact).\nraw output: ${detail}`,
+					reasonZh: `在 ${targetLabelZh} 发生合并冲突${filesNote}；批量模式下已干净回滚本次冲突尝试以便继续合并其他无冲突任务（任务分支 ${record.branch} 与 worktree ${record.path} 原样保留）。\n原始信息：${detail}`,
+					conflicting: after.conflicting,
+				};
+			}
+		}
 		return {
 			ok: false,
 			...pendingReasonPair(targetDir, after, true, detail, { taskId: record.taskId, committed: committedNow, message: snapshotMsg }, {
@@ -2600,6 +2638,8 @@ export function syncWorktree(
 	/** The pre-migration Chinese original of `reason` (the model side takes only `reason`). */
 	reasonZh?: string;
 	conflicting?: string[];
+	/** `true` when `options.abortOnConflict` rolled back a conflicted merge attempt and left `targetDir` clean. */
+	conflictAborted?: boolean;
 } {
 	const fromBranch = (options.fromBranch ?? record.base).trim();
 	if (!fromBranch) {

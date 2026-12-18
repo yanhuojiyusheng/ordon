@@ -47,6 +47,12 @@ const parameters = Type.Object({
 		description:
 			"Required (1–3 concise sentences): core outcome or verdict. Conclusions first, zero process log.",
 	}),
+	verdict: Type.Optional(
+		Type.Union([Type.Literal("pass"), Type.Literal("fail")], {
+			description:
+				'Optional for evaluation/check/review tasks: explicit "pass" or "fail" verdict (drives automated workflow routing). Omit on ordinary implementation tasks.',
+		}),
+	),
 	rootCause: Type.Optional(
 		Type.String({
 			description:
@@ -194,6 +200,7 @@ export function createDeliverTool(
 
 			const rawFields: DeliverableInput = {
 				summary: params.summary,
+				verdict: params.verdict,
 				rootCause: params.rootCause,
 				problem: params.problem,
 				reworkResponse: params.reworkResponse,

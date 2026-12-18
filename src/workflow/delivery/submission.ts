@@ -26,11 +26,13 @@ import {
 	parseReviewVerdict,
 	renderDeliverableBody,
 	renderDeliverableDocument,
+	resolveReviewVerdict,
 	validateDeliverable,
 	verifyDeliverableFile,
 	writeDeliverableAtomic,
 	type DeliverableFields,
 	type DeliverableFileCheck,
+	type DeliverableVerdict,
 	type ReviewVerdictStatus,
 } from "../deliverable.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
@@ -75,12 +77,13 @@ export function applyReviewVerdictToSubject(input: {
 	tasks: Map<string, AssignedTaskRecord>;
 	reviewRec: AssignedTaskRecord;
 	verdictSource: string;
+	explicitVerdict?: DeliverableVerdict;
 	reviewerLabel: string;
 	reviewerGeneration: number;
 	reportPath?: string;
 	at?: number;
 }): ReviewVerdictStatus {
-	const status = parseReviewVerdict(input.verdictSource);
+	const status = resolveReviewVerdict(input.verdictSource, input.explicitVerdict);
 	const subjectRec = input.reviewRec.reviewOf ? input.tasks.get(input.reviewRec.reviewOf) : undefined;
 	if (!subjectRec) return status;
 	const reviewedVer = input.reviewRec.reviewOfVersion ?? 0;
@@ -637,6 +640,8 @@ export function deliverReportForHost(
 				const decisionBrief = deliverable ? extractDeliverableDecisionBrief(deliverable.fields) : undefined;
 				if (decisionBrief) rec.deliverableDecision = decisionBrief;
 				else delete rec.deliverableDecision;
+				if (deliverable?.fields.verdict) rec.deliverableVerdict = deliverable.fields.verdict;
+				else delete rec.deliverableVerdict;
 				delete rec.lastBlockerText;
 				delete rec.lastBlockerAt;
 				if (!rec.reviewOf) {
@@ -687,6 +692,7 @@ export function deliverReportForHost(
 						tasks,
 						reviewRec: rec,
 						verdictSource: deliverable?.fields.summary ?? event.text,
+						...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
 						reviewerLabel: from,
 						reviewerGeneration: senderGen,
 						...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
@@ -710,8 +716,8 @@ export function deliverReportForHost(
 						...(rec.independent ? { independent: true } : {}),
 						...(linkedReviewVerdict
 							? { reviewVerdict: linkedReviewVerdict }
-							: sender.role === "reviewer"
-								? { reviewVerdict: parseReviewVerdict(deliverable?.fields.summary ?? event.text) }
+							: sender.role === "reviewer" || deliverable?.fields.verdict
+								? { reviewVerdict: resolveReviewVerdict(deliverable?.fields.summary ?? event.text, deliverable?.fields.verdict) }
 								: {}),
 						...(rec.firstCheckPassed !== undefined ? { firstCheckPassed: rec.firstCheckPassed } : {}),
 						text: rec.text,
