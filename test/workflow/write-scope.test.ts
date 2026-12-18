@@ -91,7 +91,9 @@ describe("writeScope glob engine and brief contract", () => {
 	it("computes glob-vs-glob and path-vs-glob overlaps without false positives", () => {
 		expect(scopePatternsOverlap("src/team/approval.ts", "src/team/approval.ts")).toBe(true);
 		expect(scopePatternsOverlap("src/team/approval.ts", "src/team/*.ts")).toBe(true);
-		expect(scopePatternsOverlap("src/team/approval.ts", "**/*.md")).toBe(false);
+		// Bare strings are auto entries: matchesScopePattern treats them as both an exact file and a directory prefix,
+		// so a file-like name still overlaps globs that can match a descendant path (e.g. `src/team/approval.ts/x.md`).
+		expect(scopePatternsOverlap("src/team/approval.ts", "**/*.md")).toBe(true);
 		expect(scopePatternsOverlap("src/team/a.ts", "src/team/b.ts")).toBe(false);
 		expect(scopePatternsOverlap("test/team/approval*.test.ts", "test/team/*-edge.test.ts")).toBe(true);
 		expect(scopePatternsOverlap("test/team/approval*.test.ts", "test/team/*.md")).toBe(false);
@@ -102,8 +104,8 @@ describe("writeScope glob engine and brief contract", () => {
 		expect(scopePatternsOverlap("**/*.test.ts", "test/team/approval*.test.ts")).toBe(true);
 	});
 
-	it("warns on hidden and dotted directories without turning explicit files into directory prefixes", () => {
-		const expectBothWays = (a: string, b: string, expected: boolean): void => {
+	it("warns on hidden/dotted directory scopes and auto entries while keeping explicit files file-only", () => {
+		const expectBothWays = (a: WriteScopeEntry, b: WriteScopeEntry, expected: boolean): void => {
 			expect(scopePatternsOverlap(a, b), `${a} <-> ${b}`).toBe(expected);
 			expect(scopePatternsOverlap(b, a), `${b} <-> ${a}`).toBe(expected);
 		};
@@ -120,11 +122,16 @@ describe("writeScope glob engine and brief contract", () => {
 		expectBothWays("docs/v1.2/", "docs/v1.2/guide.md", true);
 		expectBothWays("docs/v1.2/", "docs/v1.2/**/*.md", true);
 
-		// Explicit files (including hidden extension-bearing files) must stay file-only against unrelated broad globs.
-		expectBothWays("src/team/approval.ts", "**/*.md", false);
+		// Bare strings are auto entries (file-or-directory semantics in matchesScopePattern), so even file-like names
+		// contribute a `/**` variant and overlap broad globs that can match a descendant path.
+		expectBothWays("src/team/approval.ts", "**/*.md", true);
 		expectBothWays("src/team/approval.ts", "test/**", false);
-		expectBothWays("src/team/approval.ts", "**/*.test.ts", false);
-		expectBothWays(".env.local", "**/*.md", false);
+		expectBothWays("src/team/approval.ts", "**/*.test.ts", true);
+		expectBothWays(".env.local", "**/*.md", true);
+
+		// Explicit `{ file }` entries keep file-only semantics and must not gain a directory prefix.
+		expectBothWays({ file: "src/team/approval.ts" }, "**/*.md", false);
+		expectBothWays({ file: ".env.local" }, "**/*.md", false);
 	});
 
 	it("round-trips writeScope through formatTaskBrief, parseTaskBrief, and mergeTaskBrief", () => {

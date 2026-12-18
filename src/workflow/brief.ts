@@ -845,8 +845,10 @@ export function scopePatternsOverlap(aRaw: WriteScopeEntry, bRaw: WriteScopeEntr
 	}
 	const aSegs = a.split("/");
 	const bSegs = b.split("/");
-	const aExpandsDir = aParsed.kind === "dir" || (aParsed.kind === "auto" && isDirectoryLikePattern(aParsed.raw, a));
-	const bExpandsDir = bParsed.kind === "dir" || (bParsed.kind === "auto" && isDirectoryLikePattern(bParsed.raw, b));
+	// Auto entries (bare strings) match both the exact path and any descendant in matchesScopePattern,
+	// so they must always contribute their file and directory (`/**`) variants here as well.
+	const aExpandsDir = aParsed.kind === "dir" || aParsed.kind === "auto";
+	const bExpandsDir = bParsed.kind === "dir" || bParsed.kind === "auto";
 	const aVariants: string[][] = aExpandsDir ? [aSegs, [...aSegs, "**"]] : [aSegs];
 	const bVariants: string[][] = bExpandsDir ? [bSegs, [...bSegs, "**"]] : [bSegs];
 	for (const va of aVariants) {
