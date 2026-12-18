@@ -188,11 +188,35 @@ export interface RecallEntry {
 	departmentTemporary?: boolean;
 }
 
+/** Fine-grained live execution phase derived purely from runtime events (never requires manual `report`). */
+export type MemberLivePhase =
+	| "working"
+	| "reasoning"
+	| "awaiting_model"
+	| "retrying"
+	| "compacting";
+
+/** In-memory API auto-retry metadata captured from Pi SDK `auto_retry_start` (stripped on disk by `redactStatus`). */
+export interface MemberRetryInfo {
+	attempt: number;
+	maxAttempts: number;
+	nextRetryAt: number;
+	reason?: string;
+}
+
 export interface MemberStatus {
 	name: string;
 	state: MemberState;
 	/** Epoch ms of the last observed token or tool event. */
 	lastEventAt: number;
+	/** Fine-grained live execution phase while `state === "running"` (`working` / `reasoning` / `awaiting_model` / `retrying` / `compacting`). */
+	activityPhase?: MemberLivePhase;
+	/** In-memory short label of the latest observed runtime operation (e.g. `"model request started"`, `"tool bash started"`). */
+	lastOperation?: string;
+	/** In-memory active API retry info (cleared once retry ends or tokens resume). */
+	retry?: MemberRetryInfo;
+	/** Epoch ms when context compaction started (in-memory only; cleared on `compaction_end`). */
+	compactingSince?: number;
 	/** Epoch ms when the current run started. */
 	runStartedAt?: number;
 	/** Epoch ms when the current wait started (counts up from 0 on each entry into `waiting`; credited into `totalActiveMs`). */

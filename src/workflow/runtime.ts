@@ -2848,6 +2848,13 @@ export class StewardRuntime {
 		return this.delivery.formatActiveProgress(owner);
 	}
 
+	findIdleStalledTargets(
+		owner = "boss",
+		options: { idleTimeoutMs: number; tasks?: readonly string[]; now?: number },
+	) {
+		return this.delivery.findIdleStalledTargets(owner, options);
+	}
+
 	formatCapacityFooter(owner = "boss", options?: { forceFull?: boolean }): string {
 		return this.delivery.formatCapacityFooter(owner, options);
 	}

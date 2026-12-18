@@ -1260,9 +1260,14 @@ export function settleTaskOutcomeForHost(
 		: isolation.reason
 			? `\n\n[worktree] ${isolation.reason}`
 			: "";
-	const finishReminder = !error && !alreadyReportedDone && assigned && !autoClosed
-		? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
-		: "";
+	const endedWithoutDeliver = Boolean(
+		!error && !alreadyReportedDone && assigned && !autoClosed && !reply.trim() && foreignDeliveries.length === 0,
+	);
+	const finishReminder = endedWithoutDeliver
+		? `\n\n[ENDED WITHOUT DELIVER] ${who}'s turn ended for task ${taskId} with no formal deliverable and no reply text (report: ${basename(effectiveReportPath)}). Inspect via get_task({ taskId: "${taskId}" }), re-dispatch via rework_task({ taskId: "${taskId}", text: "..." }), or cancel via finish_task({ taskId: "${taskId}", outcome: "cancelled" }).`
+		: !error && !alreadyReportedDone && assigned && !autoClosed
+			? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
+			: "";
 	const foreignNote = foreignDeliveries.length > 0 && !alreadyReportedDone
 		? `\n\n[steward] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
 		: "";
@@ -1322,7 +1327,7 @@ export function settleTaskOutcomeForHost(
 				},
 			});
 		} else {
-			const isUrgentSettle = Boolean(error || cleanupWarning);
+			const isUrgentSettle = Boolean(error || cleanupWarning || endedWithoutDeliver);
 			host.deliverReceipt(route, `${header}\n${summary}${isolationNote}${warning}${foreignNote}${apiActiveNote}${finishReminder}`, {
 				from: host.codenameOf(target),
 				taskId,

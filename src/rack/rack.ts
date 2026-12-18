@@ -966,8 +966,59 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 			cancelWait(entry);
 			entry.trace.onTurnStart(kind === "auto_retry_start");
 		}
+		if (kind === "auto_retry_start") {
+			const attempt = typeof record.attempt === "number" && Number.isFinite(record.attempt) ? Math.max(1, Math.floor(record.attempt)) : 1;
+			const maxAttempts =
+				typeof record.maxAttempts === "number" && Number.isFinite(record.maxAttempts)
+					? Math.max(attempt, Math.floor(record.maxAttempts))
+					: attempt;
+			const delayMs = typeof record.delayMs === "number" && Number.isFinite(record.delayMs) ? Math.max(0, Math.floor(record.delayMs)) : 0;
+			const rawReason = typeof record.errorMessage === "string" ? redactCommandSecrets(record.errorMessage).replace(/\s+/g, " ").trim() : "";
+			const reason = rawReason ? rawReason.slice(0, 80) : undefined;
+			send({
+				type: "event",
+				name,
+				event: stamp({
+					kind: "retry_start",
+					attempt,
+					maxAttempts,
+					delayMs,
+					...(reason ? { reason } : {}),
+				}),
+			});
+		}
 		// turn_start precedes the provider's first chunk, so automatic-retry waits also count as request time.
 		send({ type: "event", name, event: stamp({ kind: "request_start" }) });
+		return;
+	}
+	if (kind === "auto_retry_end") {
+		const attempt = typeof record.attempt === "number" && Number.isFinite(record.attempt) ? Math.max(1, Math.floor(record.attempt)) : undefined;
+		send({
+			type: "event",
+			name,
+			event: stamp({
+				kind: "retry_end",
+				success: record.success === true,
+				...(attempt !== undefined ? { attempt } : {}),
+			}),
+		});
+		return;
+	}
+	if (kind === "compaction_start") {
+		const reason = typeof record.reason === "string" && record.reason.trim() ? record.reason.trim().slice(0, 32) : undefined;
+		send({
+			type: "event",
+			name,
+			event: stamp({ kind: "compaction_start", ...(reason ? { reason } : {}) }),
+		});
+		return;
+	}
+	if (kind === "compaction_end") {
+		send({
+			type: "event",
+			name,
+			event: stamp({ kind: "compaction_end", ...(record.aborted === true ? { aborted: true } : {}) }),
+		});
 		return;
 	}
 	if (kind === "message_end" && (record.message as { role?: string } | undefined)?.role === "assistant") {
@@ -1009,7 +1060,15 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		// while members emit thinking first). Thinking travels with the body as a ghost, so the user at least sees activity.
 		if (delta?.type !== "text_delta" && delta?.type !== "thinking_delta") return;
 		sessions.get(name)?.trace.onDelta();
-		send({ type: "event", name, event: stamp({ kind: "text_delta", text: String(delta.delta ?? "") }) });
+		send({
+			type: "event",
+			name,
+			event: stamp({
+				kind: "text_delta",
+				text: String(delta.delta ?? ""),
+				...(delta.type === "thinking_delta" ? { thinking: true } : {}),
+			}),
+		});
 		return;
 	}
 	if (kind === "tool_execution_start") {

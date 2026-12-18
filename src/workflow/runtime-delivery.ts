@@ -45,11 +45,14 @@ import {
 	armWaitBarrierForHost,
 	checkBossWaitForHost,
 	deliverBarrierReleaseForHost,
+	findIdleStalledTargetsForHost,
 	formatActiveProgressForHost,
+	formatStalledCard,
 	handoverWaitBarrierForHost,
 	notifyStuckForHost,
 	preserveWaitBarriersForHost,
 	releaseWaitBarrierForHost,
+	type StalledTargetDiagnostic,
 	type WaitBarrierHooks,
 } from "./delivery/wait-barriers.js";
 import {
@@ -1850,6 +1853,15 @@ export class DeliveryController {
 
 	formatActiveProgress(owner = "boss", onlyTaskIds?: ReadonlySet<string>): string {
 		return formatActiveProgressForHost(this.host, owner, onlyTaskIds);
+	}
+
+	findIdleStalledTargets(
+		owner = "boss",
+		options: { idleTimeoutMs: number; tasks?: readonly string[]; now?: number },
+	): { targets: StalledTargetDiagnostic[]; text: string } {
+		const targets = findIdleStalledTargetsForHost(this.host, owner, options);
+		const text = targets.map(formatStalledCard).join("\n\n---\n\n");
+		return { targets, text };
 	}
 
 	handoverWaitBarrier(owner: string, department: string | undefined, options?: { silent?: boolean }): void {

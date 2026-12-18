@@ -273,6 +273,48 @@ export function formatFollowUpTrackingBlock(
 	return lines.length > 0 ? `\n\n[FOLLOW-UP TRACKING]\n${lines.join("\n")}` : "";
 }
 
+function formatMemberLiveActivity(
+	st: {
+		state: string;
+		lastEventAt: number;
+		runStartedAt?: number;
+		activityPhase?: string;
+		lastOperation?: string;
+		currentTool?: string;
+		currentToolName?: string;
+		retry?: { attempt: number; maxAttempts: number; nextRetryAt: number; reason?: string };
+		compactingSince?: number;
+	} | undefined,
+	now: number,
+): { phaseLabel: string; badge: string; detailLine: string } | undefined {
+	if (!st || (st.state !== "running" && st.state !== "stuck")) return undefined;
+	const phaseLabel = st.retry
+		? `retrying ${st.retry.attempt}/${st.retry.maxAttempts}`
+		: st.compactingSince
+			? "compacting"
+			: (st.activityPhase ?? (st.currentTool || st.currentToolName ? "working" : "running"));
+	const elapsedPart =
+		st.runStartedAt && st.runStartedAt > 0
+			? ` · ${formatDuration(Math.max(0, now - st.runStartedAt))}`
+			: "";
+	const badge = ` (${phaseLabel}${elapsedPart})`;
+	const detailParts: string[] = [];
+	if (st.retry) {
+		const reason = st.retry.reason ?? "API retry";
+		const remMs = Math.max(0, st.retry.nextRetryAt - now);
+		detailParts.push(remMs > 0 ? `retry: ${reason} · next retry: ${formatDuration(remMs)}` : `retry: ${reason}`);
+	} else if (st.currentTool) {
+		detailParts.push(`tool: ${st.currentTool}`);
+	} else if (st.currentToolName) {
+		detailParts.push(`tool: ${st.currentToolName}`);
+	} else if (st.lastOperation) {
+		detailParts.push(`last op: ${st.lastOperation}`);
+	}
+	const activityAge = formatDuration(Math.max(0, now - st.lastEventAt));
+	detailParts.push(`last activity: ${activityAge} ago`);
+	return { phaseLabel, badge, detailLine: detailParts.join(" · ") };
+}
+
 export function getTaskTextForHost(
 	host: RuntimeHost,
 	assignedTasksOf: (target: string) => AssignedTaskRecord[],
@@ -377,6 +419,11 @@ export function getTaskTextForHost(
 				}
 			}
 			const timelineLine = timelineParts.length > 0 ? `\nTimeline: ${timelineParts.join(" · ")}` : "";
+			const liveStatus =
+				rec.target !== "boss" && (rec.state === "active" || rec.state === "queued")
+					? formatMemberLiveActivity(host.tracker.get(rec.target), now)
+					: undefined;
+			const liveLine = liveStatus ? `\nLive: ${liveStatus.phaseLabel} · ${liveStatus.detailLine}` : "";
 			const planBlock = rec.plan && rec.plan.steps.length > 0
 				? (() => {
 						const counts = planCounts(rec.plan);
@@ -406,7 +453,7 @@ export function getTaskTextForHost(
 			const trackingBlock = formatFollowUpTrackingBlock(host, rec.taskId, rec.dismissedFindings);
 			const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 			const ownerLabel = rec.target === "boss" ? "boss" : host.codenameOf(rec.target);
-			return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${trackingBlock}${last}`;
+			return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${liveLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${trackingBlock}${last}`;
 		}
 		const pending = host.pending.get(cleanId);
 		if (pending) {
@@ -546,7 +593,12 @@ export function getTaskTextForHost(
 				const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
 				const note = st ? safeStatusNote(st.note) : undefined;
 				const notePart = note && !(state === "idle" && note === "last task failed") ? ` · ${note}` : "";
-				statusLines.push(`- ${host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${job}${planPart}${reviewPart}${notePart}`);
+				const live = formatMemberLiveActivity(st, now);
+				const liveBadge = live ? live.badge : "";
+				statusLines.push(`- ${host.codenameOf(member.name)}(${member.role}) · ${dept} · ${state}${liveBadge}${job}${planPart}${reviewPart}${notePart}`);
+				if (live) {
+					statusLines.push(`  ${live.detailLine}`);
+				}
 			}
 			parts.push(statusLines.join("\n"));
 		}

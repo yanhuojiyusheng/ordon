@@ -206,6 +206,7 @@ export function checkMemberWait(input: {
 				case "delivery":
 				case "progress":
 				case "blocker":
+				case "stalled":
 					return isManager && (wantedTasks?.length ? hasWantedTask : outgoingActive.length > 0);
 				case "bg_complete":
 				case "bg_failed":
@@ -466,10 +467,16 @@ export interface MemberFinishTaskItem {
 
 /** Events the rack pushes proactively, already trimmed to the shape the foreground needs. */
 export type RackEvent =
-	| { kind: "text_delta"; text: string; generation?: number }
+	| { kind: "text_delta"; text: string; thinking?: boolean; generation?: number }
 	/** Start/end of a model request: while a request is open, silence means waiting on the network/first packet and is not judged as a hang. */
 	| { kind: "request_start"; generation?: number }
 	| { kind: "request_end"; generation?: number }
+	/** API auto-retry scheduled/finished by Pi SDK (carries attempt/maxAttempts/delayMs and M13-redacted reason). */
+	| { kind: "retry_start"; attempt: number; maxAttempts: number; delayMs: number; reason?: string; generation?: number }
+	| { kind: "retry_end"; success: boolean; attempt?: number; generation?: number }
+	/** Context compaction lifecycle from Pi SDK so superiors see `compacting` instead of guessing why a member is quiet. */
+	| { kind: "compaction_start"; reason?: string; generation?: number }
+	| { kind: "compaction_end"; aborted?: boolean; generation?: number }
 	| { kind: "tool_start"; tool: string; args?: unknown; generation?: number }
 	| { kind: "tool_update"; tool: string; generation?: number }
 	| { kind: "tool_end"; tool: string; isError: boolean; generation?: number }
@@ -674,6 +681,10 @@ const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	text_delta: true,
 	request_start: true,
 	request_end: true,
+	retry_start: true,
+	retry_end: true,
+	compaction_start: true,
+	compaction_end: true,
 	tool_start: true,
 	tool_update: true,
 	tool_end: true,

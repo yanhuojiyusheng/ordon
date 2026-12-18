@@ -386,6 +386,9 @@ export function redactStatus(status: MemberStatus): MemberStatus {
 		recent: _recent,
 		preview: _preview,
 		planCurrent: _planCurrent,
+		lastOperation: _lastOp,
+		retry: _retry,
+		compactingSince: _compactingSince,
 		note,
 		...rest
 	} = status;
@@ -1397,9 +1400,18 @@ export class StatusTracker {
 		switch (event.kind) {
 			case "agent_start":
 				this.activeSessions.add(name);
+				delete status.retry;
+				delete status.compactingSince;
+				status.activityPhase = "awaiting_model";
+				status.lastOperation = "agent turn started";
 				this.recordActivity(status, now);
 				break;
 			case "text_delta": {
+				delete status.retry;
+				if ((this.activeTools.get(name) ?? 0) === 0 && !status.compactingSince) {
+					status.activityPhase = event.thinking ? "reasoning" : "working";
+					status.lastOperation = event.thinking ? "reasoning" : "streaming response";
+				}
 				this.recordActivity(status, now);
 				const delta = String(event.text ?? "");
 				if (delta) {
@@ -1410,10 +1422,55 @@ export class StatusTracker {
 			}
 			case "request_start":
 				this.streaming.add(name);
+				if (status.activityPhase !== "retrying" && !status.compactingSince) {
+					status.activityPhase = "awaiting_model";
+					status.lastOperation = "model request started";
+				}
 				this.recordActivity(status, now);
 				break;
 			case "request_end": {
 				this.streaming.delete(name);
+				if ((this.activeTools.get(name) ?? 0) === 0 && status.activityPhase !== "retrying" && !status.compactingSince) {
+					status.lastOperation = "model response finished";
+				}
+				status.lastEventAt = now;
+				break;
+			}
+			case "retry_start": {
+				const reason = event.reason ? redactCommandSecrets(event.reason).slice(0, 80) : undefined;
+				status.activityPhase = "retrying";
+				status.retry = {
+					attempt: event.attempt,
+					maxAttempts: event.maxAttempts,
+					nextRetryAt: now + Math.max(0, event.delayMs),
+					...(reason ? { reason } : {}),
+				};
+				status.lastOperation = `API retry ${event.attempt}/${event.maxAttempts}`;
+				this.recordActivity(status, now);
+				break;
+			}
+			case "retry_end": {
+				delete status.retry;
+				status.lastOperation = event.success ? "API retry succeeded" : "API retry ended";
+				if (status.activityPhase === "retrying") {
+					status.activityPhase = this.streaming.has(name) ? "awaiting_model" : "working";
+				}
+				status.lastEventAt = now;
+				break;
+			}
+			case "compaction_start": {
+				status.activityPhase = "compacting";
+				status.compactingSince = now;
+				status.lastOperation = event.reason ? `compacting context (${event.reason})` : "compacting context";
+				this.recordActivity(status, now);
+				break;
+			}
+			case "compaction_end": {
+				delete status.compactingSince;
+				status.lastOperation = event.aborted ? "compaction aborted" : "compaction finished";
+				if (status.activityPhase === "compacting") {
+					status.activityPhase = this.streaming.has(name) ? "awaiting_model" : "working";
+				}
 				status.lastEventAt = now;
 				break;
 			}
@@ -1424,8 +1481,12 @@ export class StatusTracker {
     // Memory keeps the human-readable line (the panel and focus window need to know what is running);
     // persisting and injection keep only the tool name (see the toolNameOnly comment: arguments may hold secrets).
 				const tool = String(event.tool ?? "?");
+				const safeToolName = toolNameOnly(tool);
 				status.currentTool = redactCommandSecrets(describeTool(tool, event.args));
-				status.currentToolName = toolNameOnly(tool);
+				status.currentToolName = safeToolName;
+				delete status.retry;
+				status.activityPhase = "working";
+				status.lastOperation = `tool ${safeToolName ?? tool} started`;
 				appendFocusText(status, `$ ${status.currentTool}\n`);
     // Keep the preview while a tool runs; the next output segment is separated from the previous by one space.
 				if (status.preview) appendPreview(status, " ");
@@ -1434,15 +1495,21 @@ export class StatusTracker {
 			}
 			case "tool_update": {
 				// Tool streaming heartbeat: refresh liveness timestamp without bumping revision (zero prompt-cache impact).
+				status.activityPhase = "working";
 				status.lastEventAt = now;
 				break;
 			}
 			case "tool_end": {
 				const running = Math.max(0, (this.activeTools.get(name) ?? 1) - 1);
 				this.activeTools.set(name, running);
+				const safeToolName = toolNameOnly(String(event.tool ?? "?"));
 				if (running === 0) {
 					delete status.currentTool;
 					delete status.currentToolName;
+					status.lastOperation = `tool ${safeToolName ?? "tool"} finished`;
+					if (status.activityPhase !== "retrying" && !status.compactingSince) {
+						status.activityPhase = "awaiting_model";
+					}
 				}
 				status.lastEventAt = now;
     // A transient tool finishing is reflected only in the panel and the on-disk status, without bumping revision, to avoid breaking boss's prompt cache.
@@ -1458,6 +1525,10 @@ export class StatusTracker {
 				status.lastEventAt = now;
 				delete status.currentTool;
 				delete status.currentToolName;
+				delete status.activityPhase;
+				delete status.retry;
+				delete status.compactingSince;
+				status.lastOperation = "waiting";
 				this.activeTools.set(name, 0);
 				this.streaming.delete(name);
 				this.revision += 1;
@@ -1472,6 +1543,10 @@ export class StatusTracker {
 					this.settleRunSegment(status, now, false);
 					delete status.currentTool;
 					delete status.currentToolName;
+					delete status.activityPhase;
+					delete status.lastOperation;
+					delete status.retry;
+					delete status.compactingSince;
 					this.activeTools.set(name, 0);
 					this.activeSessions.delete(name);
 					this.streaming.delete(name);
@@ -1527,6 +1602,10 @@ export class StatusTracker {
 			this.settleRunSegment(status, now, false);
 			delete status.currentTool;
 			delete status.currentToolName;
+			delete status.activityPhase;
+			delete status.lastOperation;
+			delete status.retry;
+			delete status.compactingSince;
 			this.activeTools.set(name, 0);
 			this.activeSessions.delete(name);
 			this.streaming.delete(name);
@@ -1543,6 +1622,9 @@ export class StatusTracker {
 		status.state = "dead";
 		status.note = NOTE_DEAD;
 		status.lastEventAt = now;
+		delete status.activityPhase;
+		delete status.retry;
+		delete status.compactingSince;
 		this.activeTools.set(name, 0);
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
@@ -1565,6 +1647,9 @@ export class StatusTracker {
 		this.settleRunSegment(status, now, true);
 		delete status.currentTool;
 		delete status.currentToolName;
+		delete status.activityPhase;
+		delete status.retry;
+		delete status.compactingSince;
 		this.activeTools.set(name, 0);
 		this.activeSessions.delete(name);
 		this.streaming.delete(name);
@@ -1639,6 +1724,16 @@ export class StatusTracker {
  /* Current number of active tools (for tests). */
 	activeToolCount(name: string): number {
 		return this.activeTools.get(name) ?? 0;
+	}
+
+	/** Whether a model request (`request_start` without matching `request_end`) is currently open for `name`. */
+	isRequestOpen(name: string): boolean {
+		return this.streaming.has(name);
+	}
+
+	/** Whether a live rack session turn (`agent_start` without terminal `settled`) is active for `name`. */
+	isSessionActive(name: string): boolean {
+		return this.activeSessions.has(name);
 	}
 
 }

@@ -1063,7 +1063,16 @@ export default function (pi: ExtensionAPI) {
 		activeTeamName = resolveTeamName(cwd);
 		return activeTeamName;
 	};
-	let bossWait: { deadline: number; barrier?: boolean; timer?: ReturnType<typeof setTimeout> } | undefined;
+	let bossWait:
+		| {
+				deadline: number;
+				barrier?: boolean;
+				idleTimeoutMs?: number;
+				tasks?: string[];
+				timer?: ReturnType<typeof setTimeout>;
+				stallTimer?: ReturnType<typeof setInterval>;
+		  }
+		| undefined;
 	/** Whether the boss opened a talk this round that has not been retracted (allowing wait right after in the same turn, avoiding the race where the member has not reported agent_start yet). */
 	let bossAwaitingReply = false;
 	/** The user just dispatched a task via `/steward <task>` or `/steward start <task>`; inject the formation guidance once at the next `before_agent_start`. */
@@ -1113,6 +1122,7 @@ export default function (pi: ExtensionAPI) {
 
 	const cancelBossWait = (): void => {
 		clearTimeout(bossWait?.timer);
+		clearInterval(bossWait?.stallTimer);
 		bossWait = undefined;
 	};
 
@@ -1898,14 +1908,23 @@ export default function (pi: ExtensionAPI) {
 			if (request.mode === "all" || (request.events && request.events.length > 0)) {
 				const outcome = active?.armWaitBarrier("boss", request);
 				if (outcome?.skipped) return { skipped: true };
-				bossWait = { deadline: performance.now() + request.seconds * 1000, barrier: Boolean(outcome?.armed) };
+				bossWait = {
+					deadline: performance.now() + request.seconds * 1000,
+					barrier: Boolean(outcome?.armed),
+					...(request.idleTimeoutMs !== undefined ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
+					...(request.tasks?.length ? { tasks: request.tasks } : {}),
+				};
 				viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 				// bossState does not switch to "waiting" early inside a tool execution (the turn is not settled yet, and an early switch is easily mistaken for an orphan idle-wait),
 				// it is switched to "waiting" uniformly by agent_settled below once the turn has really settled.
 				return outcome?.armed && outcome.tracking.length > 0 ? { tracking: outcome.tracking } : undefined;
 			}
 			runtime?.releaseWaitBarrier("boss", "interrupted", true);
-			bossWait = { deadline: performance.now() + request.seconds * 1000 };
+			bossWait = {
+				deadline: performance.now() + request.seconds * 1000,
+				...(request.idleTimeoutMs !== undefined ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
+				...(request.tasks?.length ? { tasks: request.tasks } : {}),
+			};
 			viewFeed.onBossWait(Date.now() + request.seconds * 1000);
 			return undefined;
 		},
@@ -2240,6 +2259,34 @@ export default function (pi: ExtensionAPI) {
 			);
 		}, Math.max(0, wait.deadline - performance.now()));
 		wait.timer.unref();
+		if (wait.idleTimeoutMs !== undefined && !wait.stallTimer) {
+			const idleMs = wait.idleTimeoutMs;
+			const pollMs = Math.min(5_000, Math.max(500, Math.floor(idleMs / 4)));
+			wait.stallTimer = setInterval(() => {
+				if (bossWait !== wait) return;
+				if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+				const stalled = runtime?.findIdleStalledTargets("boss", {
+					idleTimeoutMs: idleMs,
+					...(wait.tasks?.length ? { tasks: wait.tasks } : {}),
+				});
+				if (!stalled || stalled.targets.length === 0) return;
+				cancelBossWait();
+				runtime?.releaseWaitBarrier("boss", "interrupted", true);
+				const capacityFooter = runtime?.formatCapacityFooter("boss", { forceFull: true }) ?? "";
+				const wakeMsg = `${stalled.text}${capacityFooter}`;
+				viewFeed.pushMessage({
+					from: "system",
+					to: "boss",
+					kind: "system",
+					summary: `${t("Stall wakeup", "无活动超时唤醒")} (${stalled.targets.map((s) => s.codename).join(", ")})`,
+				});
+				pi.sendMessage(
+					{ customType: "steward-wait", content: wakeMsg, display: true },
+					{ triggerTurn: true, deliverAs: "followUp" },
+				);
+			}, pollMs);
+			wait.stallTimer.unref();
+		}
 	});
 	// After the history is rewritten (compaction / session-tree switch) the old anchor is invalid and is dropped outright.
 	pi.on("session_compact", (event, ctx) => {

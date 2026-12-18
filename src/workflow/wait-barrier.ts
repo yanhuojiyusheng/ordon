@@ -39,10 +39,16 @@ export function formatWaitFallbackWindow(seconds: number): string {
 
 export type WaitMode = "any" | "all";
 
+/** Default activity-stall wakeup window when `wait({ events: [..., "stalled"] })` omits `idleTimeoutMs` (5 minutes). */
+export const DEFAULT_WAIT_IDLE_TIMEOUT_MS = 5 * 60_000;
+/** Minimum configurable activity-stall wakeup window in milliseconds (1 second). */
+export const MIN_WAIT_IDLE_TIMEOUT_MS = 1_000;
+
 export const WAIT_EVENT_TYPES = [
 	"delivery",
 	"progress",
 	"blocker",
+	"stalled",
 	"bg_complete",
 	"bg_failed",
 	"talk",
@@ -57,6 +63,19 @@ export interface WaitRequest {
 	bgTasks?: string[];
 	events?: WaitEventType[];
 	mode?: WaitMode;
+	/** Optional activity-stall threshold in ms (e.g. `300000` for 5m): wakes with `[STALLED]` when a watched member has no runtime activity for this long. */
+	idleTimeoutMs?: number;
+}
+
+/** Resolve the effective activity-stall wakeup threshold in ms (`undefined` when neither `idleTimeoutMs` nor `"stalled"` event was requested). */
+export function resolveWaitIdleTimeoutMs(request: Pick<WaitRequest, "events" | "idleTimeoutMs">): number | undefined {
+	if (typeof request.idleTimeoutMs === "number" && Number.isFinite(request.idleTimeoutMs) && request.idleTimeoutMs >= MIN_WAIT_IDLE_TIMEOUT_MS) {
+		return Math.min(Math.floor(request.idleTimeoutMs), MAX_WAIT_TIMEOUT_MS);
+	}
+	if (request.events?.includes("stalled")) {
+		return DEFAULT_WAIT_IDLE_TIMEOUT_MS;
+	}
+	return undefined;
 }
 
 export interface ArmBarrierOptions {
@@ -78,6 +97,7 @@ export function matchesWaitEvent(
 	if (!eventType) return true;
 	if (events.has(eventType)) return true;
 	if (eventType === "bg_failed" && events.has("bg_complete")) return true;
+	if (eventType === "stalled" && events.has("blocker")) return true;
 	return false;
 }
 

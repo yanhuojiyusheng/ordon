@@ -2,6 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Type } from "typebox";
 import {
 	formatWaitFallbackWindow,
+	resolveWaitIdleTimeoutMs,
 	resolveWaitMode,
 	resolveWaitSeconds,
 	WAIT_EVENT_TYPES,
@@ -42,7 +43,14 @@ function makeWaitParameters(role: "boss" | "member") {
 		events: Type.Optional(
 			Type.Array(Type.Enum([...WAIT_EVENT_TYPES]), {
 				description:
-					'Optional event filter (e.g. ["delivery", "blocker", "bg_complete"]): non-matching routine updates buffer without waking early until a matching event, urgent alert, user message, or timeout arrives. Valid values: delivery, progress, blocker, bg_complete (matches pass & fail), bg_failed, talk, approval.',
+					'Optional event filter (e.g. ["delivery", "blocker", "stalled"]): non-matching routine updates buffer without waking early until a matching event, urgent alert, user message, or timeout arrives. Valid values: delivery, progress, blocker, stalled, bg_complete (matches pass & fail), bg_failed, talk, approval.',
+			}),
+		),
+		idleTimeoutMs: Type.Optional(
+			Type.Number({
+				minimum: 1_000,
+				description:
+					'Optional activity-stall wakeup threshold in ms (e.g. 300000 for 5m): wakes with a [STALLED] diagnostic card if a watched in-flight member has no runtime activity (tokens, tool updates, or scheduled retry) for this duration. Defaults to 300000 when events includes "stalled".',
 			}),
 		),
 		mode: Type.Optional(
@@ -89,12 +97,15 @@ export function createWaitTool(
 			const events = validEvents?.length ? [...new Set(validEvents)] : undefined;
 			const mode = resolveWaitMode({ tasks, bgTasks, mode: params.mode });
 			const seconds = resolveWaitSeconds(getDefaultTimeoutMs?.(ctx));
+			const idleTimeoutMs = resolveWaitIdleTimeoutMs({ events, idleTimeoutMs: params.idleTimeoutMs });
 			const fallbackLabel = formatWaitFallbackWindow(seconds);
+			const idleNote = idleTimeoutMs ? ` · idle stall wakeup: ${formatWaitFallbackWindow(idleTimeoutMs / 1_000)}` : "";
 			const request: WaitRequest = {
 				seconds,
 				...(tasks?.length ? { tasks } : {}),
 				...(bgTasks?.length ? { bgTasks } : {}),
 				...(events?.length ? { events } : {}),
+				...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
 				mode,
 			};
 			const outcome = startWait(request, ctx);
@@ -110,10 +121,16 @@ export function createWaitTool(
 					content: [
 						{
 							type: "text",
-							text: `Barrier wait started (${outcome.tracking.length} target(s): ${outcome.tracking.join(", ")}${eventNote}); routine completions are batched, failures or blockers wake you immediately (built-in ${fallbackLabel} fallback wake).`,
+							text: `Barrier wait started (${outcome.tracking.length} target(s): ${outcome.tracking.join(", ")}${eventNote}${idleNote}); routine completions are batched, failures or blockers wake you immediately (built-in ${fallbackLabel} fallback wake).`,
 						},
 					],
-					details: { mode: "all", tracking: outcome.tracking, ...(events?.length ? { events } : {}), seconds },
+					details: {
+						mode: "all",
+						tracking: outcome.tracking,
+						...(events?.length ? { events } : {}),
+						...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+						seconds,
+					},
 					terminate: true,
 				};
 			}
@@ -122,10 +139,10 @@ export function createWaitTool(
 					{
 						type: "text",
 						text: mode === "all"
-							? `Barrier wait started; you continue after all target tasks/background tasks finish, a critical alert arrives, or the ${fallbackLabel} fallback expires.`
+							? `Barrier wait started${idleNote}; you continue after all target tasks/background tasks finish, a critical alert arrives, or the ${fallbackLabel} fallback expires.`
 							: events?.length
-								? `Waiting for events [${events.join(", ")}]; non-matching routine updates buffer without waking early, while matching events, urgent alerts, or user messages wake you immediately (built-in ${fallbackLabel} fallback wake).`
-								: `Waiting for messages; any task delivery, blocker, background task completion/failure, approval, or incoming message wakes you immediately (built-in ${fallbackLabel} fallback wake).`,
+								? `Waiting for events [${events.join(", ")}]${idleNote}; non-matching routine updates buffer without waking early, while matching events, urgent alerts, or user messages wake you immediately (built-in ${fallbackLabel} fallback wake).`
+								: `Waiting for messages${idleNote}; any task delivery, blocker, background task completion/failure, approval, or incoming message wakes you immediately (built-in ${fallbackLabel} fallback wake).`,
 					},
 				],
 				details: {
@@ -134,6 +151,7 @@ export function createWaitTool(
 					...(tasks?.length ? { tasks } : {}),
 					...(bgTasks?.length ? { bgTasks } : {}),
 					...(events?.length ? { events } : {}),
+					...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
 				},
 				terminate: true,
 			};

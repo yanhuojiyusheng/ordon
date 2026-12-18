@@ -151,6 +151,7 @@ export function checkBossWaitForHost(
 				case "delivery":
 				case "progress":
 				case "blocker":
+				case "stalled":
 					return requestedTasks?.length ? hasOwnActiveTask : hasMemberActivity;
 				case "bg_complete":
 				case "bg_failed":
@@ -321,18 +322,38 @@ export function formatActiveProgressForHost(
 		if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
 		const status = host.tracker.get(task.target);
 		const who = `${host.codenameOf(task.target)}(${task.target})`;
-		const state = status?.state ?? "queued";
+		const baseState = status?.state ?? "queued";
+		const phaseTag = status?.retry
+			? `retrying ${status.retry.attempt}/${status.retry.maxAttempts}`
+			: status?.compactingSince
+				? "compacting"
+				: status?.activityPhase;
+		const state = phaseTag && (baseState === "running" || baseState === "stuck") ? `${baseState}(${phaseTag})` : baseState;
 		const elapsed = formatDuration(Math.max(0, now - (task.started?.at ?? task.acceptedAt)));
+		const activityAge = status ? ` · last activity ${formatDuration(Math.max(0, now - status.lastEventAt))} ago` : "";
 		const planPart = (() => {
 			if (!rec?.plan || rec.plan.steps.length === 0) return "";
 			const counts = planCounts(rec.plan);
 			const age = formatDuration(Math.max(0, now - rec.plan.updatedAt));
 			return ` · plan ${counts.done}/${counts.total}${counts.current ? ` ("${counts.current}")` : ""} (updated ${age} ago)`;
 		})();
-		const tool = status?.currentToolName ? ` · tool ${status.currentToolName}` : "";
+		const retryPart = status?.retry
+			? (() => {
+					const rem = Math.max(0, status.retry.nextRetryAt - now);
+					const reason = status.retry.reason ? ` (${status.retry.reason})` : "";
+					return rem > 0 ? ` · next retry ${formatDuration(rem)}${reason}` : reason ? ` · retry${reason}` : "";
+				})()
+			: "";
+		const tool = status?.currentTool
+			? ` · tool ${status.currentTool}`
+			: status?.currentToolName
+				? ` · tool ${status.currentToolName}`
+				: status?.lastOperation
+					? ` · op: ${status.lastOperation}`
+					: "";
 		const preview = clipText((status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim(), 60, "");
 		const tail = preview ? ` · latest: ${preview}` : "";
-		lines.push(`- ${who} · ${taskId} · ${state} · elapsed ${elapsed}${planPart}${tool}${tail}`);
+		lines.push(`- ${who} · ${taskId} · ${state} · elapsed ${elapsed}${activityAge}${planPart}${retryPart}${tool}${tail}`);
 	}
 	for (const bg of host.runningBgTasksOf(owner)) {
 		if (onlyTaskIds && !onlyTaskIds.has(bg.id)) continue;
@@ -513,6 +534,129 @@ export function preserveWaitBarriersForHost(
 	}
 }
 
+export interface StalledTargetDiagnostic {
+	member: string;
+	codename: string;
+	taskId?: string;
+	silentMs: number;
+	lastOperation: string;
+	processAlive: boolean;
+	toolRunning?: string;
+	requestOpen: boolean;
+	compacting: boolean;
+	retryNote?: string;
+	note?: string;
+}
+
+/** Format a crisp, actionable `[STALLED]` diagnostic card showing last runtime operation, live runtime flags, and next actions. */
+export function formatStalledCard(diag: StalledTargetDiagnostic): string {
+	const taskPart = diag.taskId ? ` (task ${diag.taskId})` : "";
+	const silentText = formatDuration(Math.max(0, diag.silentMs));
+	const runtimeLines: string[] = [
+		diag.processAlive ? "  process alive" : "  process not alive",
+		diag.toolRunning ? `  tool running (${diag.toolRunning})` : "  no tool running",
+		diag.requestOpen ? "  model request open" : "  no model request open",
+	];
+	if (diag.compacting) runtimeLines.push("  compacting context");
+	runtimeLines.push(diag.retryNote ? `  ${diag.retryNote}` : "  no retry scheduled");
+	const actions = diag.taskId
+		? `get_task({ taskId: "${diag.taskId}" }) | talk({ target: "${diag.member}", text: "..." }) | rework_task({ taskId: "${diag.taskId}", text: "..." }) | finish_task({ taskId: "${diag.taskId}", outcome: "cancelled" })`
+		: `get_task() | talk({ target: "${diag.member}", text: "..." })`;
+	return [
+		`[STALLED] Member ${diag.codename} (${diag.member}) may be stuck${taskPart} · ${silentText} without activity`,
+		"",
+		"Last operation:",
+		`  ${diag.lastOperation}`,
+		"",
+		"Runtime:",
+		...runtimeLines,
+		"",
+		"Available actions:",
+		`  ${actions}`,
+	].join("\n");
+}
+
+function buildStalledDiagnosticForHost(
+	host: RuntimeHost,
+	memberName: string,
+	status: MemberStatus,
+	taskId: string | undefined,
+	now: number,
+): StalledTargetDiagnostic {
+	const silentMs = Math.max(0, now - status.lastEventAt);
+	const activeTools = host.tracker.activeToolCount(memberName);
+	const requestOpen = host.tracker.isRequestOpen(memberName);
+	const processAlive = status.state !== "dead";
+	const toolRunning = activeTools > 0 ? (status.currentTool ?? status.currentToolName ?? "running tool") : undefined;
+	const retryNote = status.retry
+		? (() => {
+				const rem = Math.max(0, status.retry.nextRetryAt - now);
+				const reason = status.retry.reason ? ` (${status.retry.reason})` : "";
+				return rem > 0
+					? `retry ${status.retry.attempt}/${status.retry.maxAttempts} scheduled in ${formatDuration(rem)}${reason}`
+					: `retry ${status.retry.attempt}/${status.retry.maxAttempts} pending${reason}`;
+			})()
+		: undefined;
+	const lastOperation =
+		toolRunning
+			? `tool running: ${toolRunning}`
+			: status.lastOperation
+				? status.lastOperation
+				: requestOpen
+					? "model request started"
+					: status.note ?? "no activity recorded";
+	return {
+		member: memberName,
+		codename: host.codenameOf(memberName),
+		...(taskId ? { taskId } : {}),
+		silentMs,
+		lastOperation,
+		processAlive,
+		...(toolRunning ? { toolRunning } : {}),
+		requestOpen,
+		compacting: Boolean(status.compactingSince),
+		...(retryNote ? { retryNote } : {}),
+		...(status.note ? { note: status.note } : {}),
+	};
+}
+
+/**
+ * Inspect watched in-flight tasks for `owner` and return structured `[STALLED]` diagnostics for any member
+ * whose runtime activity (`lastEventAt`) has been silent for at least `idleTimeoutMs` (excluding active retry countdowns).
+ */
+export function findIdleStalledTargetsForHost(
+	host: RuntimeHost,
+	owner: string,
+	options: { idleTimeoutMs: number; tasks?: readonly string[]; now?: number },
+): StalledTargetDiagnostic[] {
+	const now = options.now ?? Date.now();
+	const thresholdMs = Math.max(1_000, Math.floor(options.idleTimeoutMs));
+	const filterSet = options.tasks && options.tasks.length > 0 ? new Set(options.tasks.map((t) => t.trim()).filter(Boolean)) : undefined;
+	host.reloadAssignedTasks();
+	const ledgerReadable = host.taskStore.readFault === undefined;
+	const seenMembers = new Set<string>();
+	const stalled: StalledTargetDiagnostic[] = [];
+
+	for (const [taskId, task] of host.pending) {
+		if (filterSet && !filterSet.has(taskId)) continue;
+		const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
+		if (!belongs) continue;
+		const rec = host.assignedTasks.get(taskId);
+		if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
+		if (seenMembers.has(task.target)) continue;
+		const status = host.tracker.get(task.target);
+		if (!status) continue;
+		if (status.state !== "running" && status.state !== "stuck") continue;
+		// An actively scheduled API retry countdown is a known backoff window, not an unexplained hang.
+		if (status.retry && status.retry.nextRetryAt > now) continue;
+		const silentMs = Math.max(0, now - status.lastEventAt);
+		if (silentMs < thresholdMs) continue;
+		seenMembers.add(task.target);
+		stalled.push(buildStalledDiagnosticForHost(host, task.target, status, taskId, now));
+	}
+	return stalled;
+}
+
 export function notifyStuckForHost(
 	host: RuntimeHost,
 	hooks: Pick<WaitBarrierHooks, "routeReceipt">,
@@ -523,9 +667,11 @@ export function notifyStuckForHost(
 	if (!member) return;
 	const task = status.taskId ? host.pending.get(status.taskId) : undefined;
 	const route = task ? (task.assigner ?? "boss") : upOf(host.team, member);
-	const taskLabel = status.taskId ? ` (task ${status.taskId})` : "";
-	const text = `Member ${member.codename} may be stuck${taskLabel}: ${status.note ?? "no progress for a long time"}. Check whether the task is still running.`;
-	if (route === "boss") host.planState.pushStall(text);
+	const now = Date.now();
+	const diag = buildStalledDiagnosticForHost(host, status.name, status, status.taskId, now);
+	const text = formatStalledCard(diag);
+	const shortStallLine = `Member ${member.codename} may be stuck${status.taskId ? ` (task ${status.taskId})` : ""}: ${status.note ?? `${formatDuration(diag.silentMs)} without activity`}.`;
+	if (route === "boss") host.planState.pushStall(shortStallLine);
 	host.reloadAssignedTasks();
 	const liveRec = status.taskId ? host.assignedTasks.get(status.taskId) : undefined;
 	// Only attach a ledger-backed staleness guard when the task is tracked by the ledger or pending queue
@@ -538,7 +684,7 @@ export function notifyStuckForHost(
 					...(liveRec?.stateRevision !== undefined ? { taskRevision: liveRec.stateRevision } : {}),
 					...(liveRec?.deliverableVersion !== undefined ? { deliverableVersion: liveRec.deliverableVersion } : {}),
 					...(liveRec ? { reworkCount: liveRec.reworkCount ?? 0 } : {}),
-					emittedAt: Date.now(),
+					emittedAt: now,
 				}
 			: undefined;
 	// Deliver (or write to the handover book) before emitting: the manager's presence/deliverability is a dependency of this delivery, so the check must happen
@@ -550,7 +696,7 @@ export function notifyStuckForHost(
 		generation: task?.assignerGeneration,
 		urgent: true,
 		settlesTask: false,
-		eventType: "blocker",
+		eventType: "stalled",
 		...(stallGuard ? { guard: stallGuard } : {}),
 	});
 	const routeNote =
@@ -566,6 +712,6 @@ export function notifyStuckForHost(
 		toLabel: route === "boss" ? "boss" : host.codenameOf(route),
 		messageKind: "system",
 		taskId: status.taskId,
-		summary: `${text}${routeNote}`,
+		summary: `${shortStallLine}${routeNote}`,
 	});
 }
