@@ -46,9 +46,9 @@ it("manager-receipt-department-normalization: a legacy whitespace department sti
 			return "";
 		};
 
-		// The runtime really loaded the legacy whitespace value (otherwise this test would not exercise the bug).
+		// Loading normalizes the legacy whitespace department to the canonical name, so the paused replies land in the canonical book.
 		const loaded = runtime.reload().members.m1!;
-		expect(loaded.department, "legacy member.department must retain its whitespace after loadTeam").toBe(" Research ");
+		expect(loaded.department, "loadTeam must normalize legacy member.department to the canonical department").toBe("Research");
 		const generation = loaded.generation ?? 1;
 
 		// Pause the manager so replyToManagerForHost takes the silent durable handover branch.

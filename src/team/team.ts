@@ -260,7 +260,7 @@ function checkMember(
 	} else {
 		return { ok: false, reason: `unknown role=${JSON.stringify(value.role)} (only ${ROLES.join("/")} accepted)` };
 	}
-	const department = typeof value.department === "string" ? value.department : warn ? "" : undefined;
+	const department = typeof value.department === "string" ? value.department.trim() : warn ? "" : undefined;
 	if (department === undefined) return { ok: false, reason: "missing department" };
 	// Old rosters have no generation, which is normal (the concept did not exist yet); fill it in as generation 1.
 	// The whole repo uses `generation ?? 1`, so filling it in here matches every reader.
@@ -325,13 +325,14 @@ function checkRecall(value: unknown): RecallEntry | undefined {
 	if (!checked.ok) return undefined;
 	if (typeof value.firedAt !== "number" || typeof value.deadline !== "number") return undefined;
 	const reason = value.reason === "suspend" ? "suspend" : "fire";
+	const department = typeof value.department === "string" ? value.department.trim() : "";
 	return {
 		name: value.name,
 		member: checked.member,
 		firedAt: value.firedAt,
 		deadline: value.deadline,
 		reason,
-		...(typeof value.department === "string" && value.department ? { department: value.department } : {}),
+		...(department ? { department } : {}),
 		...(value.departmentTemporary === true ? { departmentTemporary: true } : {}),
 	};
 }
@@ -1155,13 +1156,15 @@ export function addRecall(
 ): RecallEntry {
 	const now = options.now ?? Date.now();
 	const deadline = now + (options.windowMs ?? RECALL_WINDOW_MS);
+	const department = departmentOf(member);
+	const snapshot = member.department === department ? member : { ...member, department };
 	const entry: RecallEntry = {
 		name: member.name,
-		member,
+		member: snapshot,
 		firedAt: now,
 		deadline,
 		reason,
-		...(member.department ? { department: member.department } : {}),
+		...(department ? { department } : {}),
 		...(options.departmentTemporary ? { departmentTemporary: true } : {}),
 	};
 	const rest = (team.recalls ?? []).filter((item) => item.name !== member.name && item.deadline > now);

@@ -60,9 +60,7 @@ it("workflow/member-wire-department-normalization: legacy whitespace department 
 		};
 		try {
 			const manager = rt.team.members.m2;
-			expect(manager?.department, "reloading legacy data should keep the raw whitespace department to reproduce the bug").toBe(
-				" Research ",
-			);
+			expect(manager?.department, "loading legacy data should normalize the whitespace department").toBe("Research");
 			expect(rt.team.departments.find((dept) => dept.name === "Research")?.manager, "m2 should still be seated in Research").toBe("m2");
 
 			(rt as unknown as WireHost).wire(manager!);
