@@ -186,7 +186,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 		() => {},
 	);
 	const expectedBossModelOnly = new Set([
-		"wait", "pause", "resume", "hire", "fire", "dept", "worktree", "bg_task",
+		"wait", "pause", "resume", "hire", "fire", "dept", "pool", "workflow", "worktree", "bg_task",
 		"create_task", "board", "note",
 		"update_task", "rework_task", "finish_task", "plan", "talk",
 	]);
@@ -206,7 +206,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	const memberToolsList = createMemberTools(toolsForRole("manager"), 1, "manager", "docs", () => true, () => {});
 	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));
 	const expectedMemberModelOnly = new Set([
-		"wait", "hire", "fire", "dept", "worktree", "bg_task",
+		"wait", "hire", "fire", "dept", "pool", "workflow", "worktree", "bg_task",
 		"create_task", "board", "note",
 		"update_task", "rework_task", "finish_task", "plan", "talk", "deliver", "report",
 	]);

@@ -25,6 +25,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"team/team.ts": 1,
 	"tui/view/feed.ts": 3,
 	"workflow/facts.ts": 2,
+	"workflow/graph-store.ts": 2,
 	"workflow/handover.ts": 5,
 	"workflow/member-profile.ts": 7,
 	"workflow/metrics.ts": 2,
@@ -35,6 +36,7 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/task-history.ts": 5,
 	"workflow/task-journal.ts": 1,
 	"workflow/task-store.ts": 1,
+	"workflow/tasks/pool-scheduler.ts": 6,
 	"workflow/token-trace.ts": 1,
 	"workflow/worktree.ts": 3,
 };

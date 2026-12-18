@@ -14,10 +14,6 @@ function hasSingleModeFields(params: MemberCreateTaskParams): boolean {
 		params.goal !== undefined ||
 		params.files !== undefined ||
 		params.writeScope !== undefined ||
-		params.checks !== undefined ||
-		params.reviewOf !== undefined ||
-		params.followUpOf !== undefined ||
-		params.dependsOn !== undefined ||
 		params.readOnly !== undefined ||
 		params.options !== undefined
 	);
@@ -25,30 +21,19 @@ function hasSingleModeFields(params: MemberCreateTaskParams): boolean {
 
 function toDelegateItem(parsed: ParsedCreateTaskItem): DelegateTaskItem {
 	return {
-		...(parsed.key ? { key: parsed.key } : {}),
 		target: parsed.target,
 		task: parsed.goal,
 		goal: parsed.goal,
 		applyDefaults: true,
 		...(parsed.title !== undefined ? { title: parsed.title } : {}),
 		...(parsed.parentTaskId ? { parentTaskId: parsed.parentTaskId } : {}),
-		...(parsed.reviewOf ? { reviewOf: parsed.reviewOf } : {}),
-		...(parsed.followUpOf ? { followUpOf: parsed.followUpOf } : {}),
-		...(parsed.findingRef ? { findingRef: parsed.findingRef } : {}),
-		...(parsed.keepSourceOpen ? { keepSourceOpen: true } : {}),
-		...(parsed.dependsOn?.length ? { dependsOn: parsed.dependsOn } : {}),
 		...(parsed.files !== undefined ? { files: parsed.files } : {}),
 		...(parsed.writeScope !== undefined ? { writeScope: parsed.writeScope } : {}),
-		...(parsed.checks?.length ? { checks: parsed.checks } : {}),
 		...(parsed.context !== undefined ? { context: parsed.context } : {}),
 		...(parsed.isolate !== undefined ? { isolate: parsed.isolate } : {}),
 		...(parsed.readOnly ? { readOnly: true } : {}),
 		...(parsed.independent ? { independent: true } : {}),
 		...(parsed.contextMode ? { contextMode: parsed.contextMode } : {}),
-		...(parsed.review ? { review: parsed.review } : {}),
-		...(parsed.reviewer ? { reviewer: parsed.reviewer } : {}),
-		...(parsed.autoRework !== undefined ? { autoRework: parsed.autoRework } : {}),
-		...(parsed.integration ? { integration: parsed.integration } : {}),
 	};
 }
 
@@ -58,8 +43,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			"Create one or a batch of tasks (pass target+goal, or tasks: [...]) for direct subordinates or peers. Write tasks default to isolated worktree + auto acceptance; review/explorer tasks default to readOnly. Never assign to boss.",
-		promptSnippet: "Assign one or multiple task contracts to direct subordinates or peers.",
+			"Create an atomic task or flat parallel batch (target+goal, or tasks: [...]) for direct subordinates, sub-managers, peers, or a department pool. Write tasks default to an isolated worktree; reviewer/explorer tasks default to readOnly. Use workflow for multi-step DAGs, shell gates, evals, and bounded auto-rework loops. Never assign to boss.",
+		promptSnippet: "Dispatch atomic tasks to direct subordinates, sub-managers, peers, or a department pool.",
 		parameters: memberCreateTaskParametersSchema,
 		async execute(_id, params) {
 			if (params.tasks !== undefined) {
@@ -103,10 +88,6 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 					goal: params.goal,
 					files: params.files,
 					writeScope: params.writeScope,
-					checks: params.checks,
-					reviewOf: params.reviewOf,
-					followUpOf: params.followUpOf,
-					dependsOn: params.dependsOn,
 					readOnly: params.readOnly,
 					options: params.options,
 				});
@@ -114,8 +95,8 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 				return refused(`create_task failed: ${(error as Error).message}`);
 			}
 
-			if (!parsed.target || (!parsed.goal.trim() && !parsed.reviewOf && !parsed.independent)) {
-				return refused("create_task requires target and goal (or reviewOf, or options.independent: true, or a non-empty tasks array for batch dispatch).");
+			if (!parsed.target || (!parsed.goal.trim() && !parsed.independent)) {
+				return refused("create_task requires target and goal (or options.independent: true, or a non-empty tasks array for batch dispatch).");
 			}
 			const item = toDelegateItem(parsed);
 			const requestId = nextRequestId("create_task");

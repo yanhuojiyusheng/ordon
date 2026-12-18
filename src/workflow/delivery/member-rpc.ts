@@ -1282,8 +1282,8 @@ async function delegateSingleTask(
 
 	let effectiveIsolate = item.isolate === true ? true : undefined;
 	let effectiveReadOnly = item.readOnly === true ? true : undefined;
-	let effectiveVerify = item.verify;
-	let effectiveAcceptance = item.acceptance;
+	const effectiveVerify = item.verify;
+	const effectiveAcceptance = item.acceptance;
 
 	if (item.applyDefaults) {
 		try {
@@ -1293,30 +1293,18 @@ async function delegateSingleTask(
 					goal,
 					...(item.title !== undefined ? { title: item.title } : {}),
 					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
-					...(reviewOf ? { reviewOf } : {}),
-					...(followUpOf ? { followUpOf } : {}),
-					...(findingRef ? { findingRef } : {}),
-					...(item.keepSourceOpen ? { keepSourceOpen: true } : {}),
-					...(dependsOn ? { dependsOn } : {}),
 					...(item.files !== undefined ? { files: item.files } : {}),
 					...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
-					...(item.checks?.length ? { checks: item.checks } : {}),
 					...(item.context !== undefined ? { context: item.context } : {}),
 					...(item.isolate !== undefined ? { isolate: item.isolate } : {}),
 					...(item.readOnly ? { readOnly: true } : {}),
 					...(item.independent ? { independent: true } : {}),
 					...(item.contextMode ? { contextMode: item.contextMode } : {}),
-					...(item.review ? { review: item.review } : {}),
-					...(item.reviewer ? { reviewer: item.reviewer } : {}),
-					...(item.autoRework !== undefined ? { autoRework: item.autoRework } : {}),
-					...(item.integration ? { integration: item.integration } : {}),
 				},
 				{ isBossRoot: false, targetRole: resolvedTargetRole },
 			);
 			effectiveIsolate = defaults.isolate;
 			effectiveReadOnly = defaults.readOnly;
-			effectiveVerify = defaults.verify;
-			effectiveAcceptance = defaults.acceptance;
 		} catch (error) {
 			return { ok: false, text: (error as Error).message };
 		}

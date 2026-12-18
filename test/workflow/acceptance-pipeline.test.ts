@@ -7,7 +7,6 @@ import { loadConfig, patchConfigFile } from "../../src/project/config.js";
 import { stewardPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.js";
 import { parseSettingCliAssignment } from "../../src/tui/settings.js";
 import {
 	evaluateReviewExemption,
@@ -297,24 +296,16 @@ it("E2E happy path: deliver runs checks in frozen worktree, auto-dispatches idle
 	};
 	rt.start();
 
-	const createTool = createCreateTaskTool(() => rt);
-	const res = await createTool.execute(
-		"acc-1",
-		{
-			target: "hai",
-			goal: "Update version in src/store.ts",
-			checks: ["node -e 'console.log(\"Tests  6 passed (6)\")'"],
-			options: {
-				title: "Fix store export",
-				review: "required",
-			},
+	const created = await rt.createTask("hai", "Update version in src/store.ts", undefined, undefined, {
+		title: "Fix store export",
+		isolate: true,
+		verify: 'node -e \'console.log("Tests  6 passed (6)")\'',
+		acceptance: {
+			checks: ['node -e \'console.log("Tests  6 passed (6)")\''],
+			review: "required",
 		},
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(res.isError).toBeFalsy();
-	const taskId = (res.details as { taskId: string }).taskId;
+	});
+	const taskId = created.taskId;
 
 	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
 	const wtDir = boundDirs.get("hai")!;

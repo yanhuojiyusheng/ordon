@@ -512,7 +512,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 			if (field === "dissolvedDep" || field === "dissolvedPools") {
 				key = rawKey.trim();
 				if (!key) {
-					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(rawKey)}, skipped: blank name`);
+					const label = field === "dissolvedDep" ? "blank department name" : "blank pool name";
+					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(rawKey)}, skipped: ${label}`);
 					continue;
 				}
 			} else {

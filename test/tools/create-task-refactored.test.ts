@@ -9,8 +9,6 @@ import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { createCreateTaskTool } from "../../src/tools/boss/create-task.js";
 import { createUpdateTaskTool } from "../../src/tools/boss/update-task.js";
 import {
-	parseDependsOnShorthand,
-	parseFollowUpShorthand,
 	parseWriteScopeShorthand,
 	resolveCreateTaskDefaults,
 } from "../../src/tools/create-task-schema.js";
@@ -110,59 +108,33 @@ describe("create_task shorthand parsers", () => {
 		expect(() => parseWriteScopeShorthand(["src/dir/#fnA"])).toThrow(/directory.*cannot specify #symbols/i);
 	});
 
-	it("parses followUpOf taskId and optional #findingRef (including ##1)", () => {
-		expect(parseFollowUpShorthand("t-123")).toEqual({ followUpOf: "t-123" });
-		expect(parseFollowUpShorthand("t-123#P1-auth")).toEqual({ followUpOf: "t-123", findingRef: "P1-auth" });
-		expect(parseFollowUpShorthand("t-123##1")).toEqual({ followUpOf: "t-123", findingRef: "#1" });
-		expect(() => parseFollowUpShorthand("#1")).toThrow(/missing a source taskId/i);
-		expect(() => parseFollowUpShorthand("t-123#")).toThrow(/missing a findingRef/i);
-	});
-
-	it("parses dependsOn defaulting to :merged and rejecting invalid suffixes", () => {
-		expect(parseDependsOnShorthand(["step1", "t-99:delivered", "t-100:accepted", "t-101:merged"])).toEqual([
-			{ taskId: "step1", condition: "merged" },
-			{ taskId: "t-99", condition: "delivered" },
-			{ taskId: "t-100", condition: "accepted" },
-			{ taskId: "t-101", condition: "merged" },
-		]);
-		expect(() => parseDependsOnShorthand(["step1:done"])).toThrow(/Invalid dependsOn condition/i);
-		expect(() => parseDependsOnShorthand([":merged"])).toThrow(/missing an upstream taskId/i);
-	});
-
-	it("applies intent-driven defaults for write, root, and read-only role tasks", () => {
+	it("parses atomic create_task defaults for write, manager, boss root, and read-only role tasks", () => {
 		const regularWrite = resolveCreateTaskDefaults(
-			{ target: "w1", goal: "Fix bug", checks: ["pnpm typecheck", "pnpm test"], autoRework: 3 },
+			{ target: "w1", goal: "Fix bug" },
 			{ isBossRoot: false, targetRole: "worker" },
 		);
 		expect(regularWrite.isolate).toBe(true);
 		expect(regularWrite.readOnly).toBeUndefined();
-		expect(regularWrite.verify).toBe("pnpm typecheck && pnpm test");
-		expect(regularWrite.acceptance).toEqual({
-			checks: ["pnpm typecheck", "pnpm test"],
-			autoRework: { maxRounds: 3 },
-		});
 
-		const neutralPlainWrite = resolveCreateTaskDefaults(
-			{ target: "w1", goal: "Draft architecture doc" },
-			{ isBossRoot: false, targetRole: "worker" },
+		const managerTask = resolveCreateTaskDefaults(
+			{ target: "m1", goal: "Coordinate backend module" },
+			{ isBossRoot: false, targetRole: "manager" },
 		);
-		expect(neutralPlainWrite.isolate).toBe(true);
-		expect(neutralPlainWrite.acceptance).toBeUndefined();
+		expect(managerTask.isolate).toBeUndefined();
+		expect(managerTask.readOnly).toBeUndefined();
 
 		const optOutIsolate = resolveCreateTaskDefaults(
-			{ target: "w1", goal: "Quick tweak", isolate: false, autoRework: false },
+			{ target: "w1", goal: "Quick tweak", isolate: false },
 			{ isBossRoot: false, targetRole: "worker" },
 		);
 		expect(optOutIsolate.isolate).toBeUndefined();
-		expect(optOutIsolate.acceptance).toEqual({ autoRework: false });
 
 		const bossRoot = resolveCreateTaskDefaults(
-			{ target: "boss", goal: "Ship feature", checks: ["pnpm check"] },
+			{ target: "boss", goal: "Ship feature" },
 			{ isBossRoot: true },
 		);
 		expect(bossRoot.isolate).toBeUndefined();
-		expect(bossRoot.acceptance).toBeUndefined();
-		expect(bossRoot.verify).toBe("pnpm check");
+		expect(bossRoot.readOnly).toBeUndefined();
 
 		const autoReadOnlyReviewer = resolveCreateTaskDefaults(
 			{ target: "rev", goal: "Audit module" },
@@ -170,7 +142,6 @@ describe("create_task shorthand parsers", () => {
 		);
 		expect(autoReadOnlyReviewer.readOnly).toBe(true);
 		expect(autoReadOnlyReviewer.isolate).toBeUndefined();
-		expect(autoReadOnlyReviewer.acceptance).toBeUndefined();
 
 		expect(() =>
 			resolveCreateTaskDefaults(
@@ -212,22 +183,14 @@ describe("create_task runtime behavior after refactor", () => {
 		};
 		rt.start();
 
-		const createTool = createCreateTaskTool(() => rt);
-		const ctx = {} as never;
-
-		// 1) Explicit options.review: "auto" with no reviewer in team -> degrades gracefully to ready!
+		// 1) Internal acceptance review: "auto" with no reviewer in team -> degrades gracefully to ready!
 		arm();
-		const resAuto = await createTool.execute(
-			"c-auto",
-			{ target: "w1", goal: "Implement feature with auto acceptance", options: { review: "auto" } },
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(resAuto.isError).toBeFalsy();
-		const autoTaskId = (resAuto.details as { taskId: string }).taskId;
+		const resAuto = await rt.createTask("w1", "Implement feature with auto acceptance", undefined, undefined, {
+			isolate: true,
+			acceptance: { review: "auto" },
+		});
+		const autoTaskId = resAuto.taskId;
 		await startedP;
-		// Verify default isolate: true created an isolated worktree even for a single worker!
 		expect(rt.worktreeOf(autoTaskId)).toBeTruthy();
 
 		const fields = { summary: "Implemented feature" };
@@ -255,17 +218,13 @@ describe("create_task runtime behavior after refactor", () => {
 		await rt.finishTask("boss", autoTaskId, { outcome: "cancelled" });
 		await rt.settlePending(3_000);
 
-		// 2) Explicit options.review: "required" with no reviewer -> still blocks with [ACCEPT BLOCKED].
+		// 2) Internal acceptance review: "required" with no reviewer -> still blocks with [ACCEPT BLOCKED].
 		arm();
-		const resReq = await createTool.execute(
-			"c-req",
-			{ target: "w1", goal: "Strict reviewed change", options: { review: "required" } },
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(resReq.isError).toBeFalsy();
-		const reqTaskId = (resReq.details as { taskId: string }).taskId;
+		const resReq = await rt.createTask("w1", "Strict reviewed change", undefined, undefined, {
+			isolate: true,
+			acceptance: { review: "required" },
+		});
+		const reqTaskId = resReq.taskId;
 		await startedP;
 		const delRes2 = await rt.handleMemberRpc("w1", {
 			kind: "deliver",
@@ -359,37 +318,22 @@ describe("create_task runtime behavior after refactor", () => {
 		releaseRev();
 		await rt.settlePending(3_000);
 
-		// 1) With options.keepSourceOpen: true -> source stays pending_review.
-		const keepRes = await createTool.execute(
-			"c-f1",
-			{
-				target: "w1",
-				followUpOf: `${revId}##1`,
-				goal: "Fix #1",
-				options: { keepSourceOpen: true, review: "optional" },
-			},
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(keepRes.isError).toBeFalsy();
+		// 1) Internal followUpOf without closeSource -> source stays pending_review.
+		await rt.createTask("w1", "Fix #1", undefined, undefined, {
+			followUpOf: revId,
+			findingRef: "#1",
+			isolate: true,
+		});
 		expect(rt.assignedTasks.get(revId)?.state).toBe("pending_review");
 
-		// 2) Without keepSourceOpen -> source is auto-closed after dispatch.
-		const closeRes = await createTool.execute(
-			"c-f2",
-			{
-				target: "w1",
-				followUpOf: `${revId}##2`,
-				goal: "Fix #2",
-				options: { review: "optional" },
-			},
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(closeRes.isError).toBeFalsy();
-		expect((closeRes.details as { sourceClosed?: boolean }).sourceClosed).toBe(true);
+		// 2) Internal followUpOf with closeSource: true -> source is auto-closed after dispatch.
+		const closeRes = await rt.createTask("w1", "Fix #2", undefined, undefined, {
+			followUpOf: revId,
+			findingRef: "#2",
+			closeSource: true,
+			isolate: true,
+		});
+		expect(closeRes.sourceClosed).toBe(true);
 		expect(rt.assignedTasks.has(revId)).toBe(false);
 	});
 
@@ -453,9 +397,7 @@ describe("create_task runtime behavior after refactor", () => {
 				target: "w1",
 				goal: "Parallel fix",
 				writeScope: ["src/dir/"],
-				checks: ["pnpm typecheck"],
-				dependsOn: ["t-up:delivered"],
-				options: { isolate: false, autoRework: 1 },
+				options: { isolate: false },
 			},
 			undefined,
 			undefined,
@@ -468,9 +410,6 @@ describe("create_task runtime behavior after refactor", () => {
 			expect(delEv.applyDefaults).toBe(true);
 			expect(delEv.isolate).toBe(false);
 			expect(delEv.writeScope).toEqual([{ dir: "src/dir" }]);
-			expect(delEv.checks).toEqual(["pnpm typecheck"]);
-			expect(delEv.dependsOn).toEqual([{ taskId: "t-up", condition: "delivered" }]);
-			expect(delEv.autoRework).toBe(1);
 		}
 	});
 });

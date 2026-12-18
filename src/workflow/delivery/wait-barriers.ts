@@ -94,7 +94,7 @@ export function checkBossWaitForHost(
 	const requestedEvents = request.events?.filter(Boolean);
 	const ownRunningBgIds = new Set(host.runningBgTaskIdsOf("boss"));
 	if (requestedWorkflowId) {
-		if (!host.hasActiveWorkflowForOwner("boss", requestedWorkflowId)) {
+		if (host.hasActiveWorkflowForOwner?.("boss", requestedWorkflowId) !== true) {
 			return {
 				allowed: false,
 				reason: `Workflow "${requestedWorkflowId}" has no nodes currently in flight; check workflow({ action: "status", workflowId: "${requestedWorkflowId}" }), settle ready tasks, expand with add, or end this turn.`,
@@ -153,7 +153,7 @@ export function checkBossWaitForHost(
 	const hasActiveMember = host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 	const hasPendingApproval = Boolean(host.pendingApproval());
 	const hasActiveAcceptance = host.hasActiveAcceptanceForOwner("boss");
-	const hasActiveWorkflow = host.hasActiveWorkflowForOwner("boss");
+	const hasActiveWorkflow = host.hasActiveWorkflowForOwner?.("boss") === true;
 	const hasWaitingPoolTask = [...host.assignedTasks.values()].some(
 		(rec) => rec.waitingPool === true && (rec.assigner === "boss" || rec.assigner === "user"),
 	);

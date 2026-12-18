@@ -7,7 +7,6 @@ import { stewardPaths } from "../../src/project/paths.js";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { createDepartment } from "../../src/team/department.js";
 import { addRecall, fireMembers, hireMembers, saveTeam } from "../../src/team/team.js";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.js";
 import {
 	buildCapacityFooter,
 	FooterDeltaTracker,
@@ -212,49 +211,31 @@ it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off pos
 
 	rt.start();
 
-	// Single batch create_task with intra-batch key aliases (even sharing writeScope `src/store.ts` between A & B)
-	const createTool = createCreateTaskTool(() => rt);
-	const batchRes = await createTool.execute(
-		"tc-dag",
-		{
-			tasks: [
-				{
-					key: "store",
-					target: "bai",
-					goal: "Add ProfileStoreError to src/store.ts",
-					writeScope: ["src/store.ts"],
-					options: { title: "Fix profile store", review: "optional" },
-				},
-				{
-					key: "cli",
-					target: "le",
-					goal: "Use ProfileStoreError in src/cli.ts",
-					writeScope: ["src/store.ts", "src/cli.ts"],
-					dependsOn: ["store"],
-					options: { title: "Handle store error", review: "optional" },
-				},
-				{
-					key: "review",
-					target: "chen",
-					goal: "Independently review CLI handling of ProfileStoreError",
-					readOnly: true,
-					dependsOn: ["cli:delivered"],
-					options: { title: "Review CLI handling" },
-				},
-			],
-		},
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(batchRes.isError).toBeFalsy();
-	const batchText = (batchRes.content[0] as { text: string }).text;
-	expect(batchText).toContain("3/3 succeeded");
+	const resA = await rt.createTask("bai", "Add ProfileStoreError to src/store.ts", undefined, undefined, {
+		title: "Fix profile store",
+		isolate: true,
+		writeScope: ["src/store.ts"],
+		acceptance: { review: "optional" },
+	});
+	const idA = resA.taskId;
+	const resB = await rt.createTask("le", "Use ProfileStoreError in src/cli.ts", undefined, undefined, {
+		title: "Handle store error",
+		isolate: true,
+		writeScope: ["src/store.ts", "src/cli.ts"],
+		dependsOn: [{ taskId: idA, condition: "merged" }],
+		acceptance: { review: "optional" },
+	});
+	const idB = resB.taskId;
+	const resC = await rt.createTask("chen", "Independently review CLI handling of ProfileStoreError", undefined, undefined, {
+		title: "Review CLI handling",
+		readOnly: true,
+		dependsOn: [{ taskId: idB, condition: "delivered" }],
+	});
+	const idC = resC.taskId;
 	// A and B are serialized via `merged`, so no false concurrent writeScope overlap warning is emitted
-	expect(batchText).not.toContain("Potential write overlap");
-	const [idA, idB, idC] = (batchRes.details as { taskIds: string[] }).taskIds as [string, string, string];
-	expect(batchText).toContain(`waiting on: ${idA} merged`);
-	expect(batchText).toContain(`waiting on: ${idB} delivered`);
+	expect(resB.warnings ?? []).toEqual([]);
+	expect(resB.waitingDependency).toBe(true);
+	expect(resC.waitingDependency).toBe(true);
 
 	// Wait briefly so A's async prepareTaskWorkspace finishes creating A's worktree
 	const waitStart = Date.now() + 5_000;

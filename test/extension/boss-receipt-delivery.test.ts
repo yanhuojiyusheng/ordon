@@ -154,7 +154,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		});
 		const events: RackEvent[] = [];
 		const createTaskTool = firstTool(toolViews(createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {})), "create_task");
-		const sharedKeys = "target,goal,files,writeScope,checks,reviewOf,followUpOf,dependsOn,readOnly,options,tasks";
+		const sharedKeys = "target,goal,files,writeScope,readOnly,options,tasks";
 		expect(Object.keys(bossCreate.parameters.properties).join(","), `boss create_task fields should match the compact schema: ${Object.keys(bossCreate.parameters.properties)}`).toBe(sharedKeys);
 		expect(Object.keys(createTaskTool.parameters.properties).join(","), `manager create_task fields should match the compact schema: ${Object.keys(createTaskTool.parameters.properties)}`).toBe(sharedKeys);
 		expect(bossCreate.parameters.properties.writeScope.type === "array" && mustOwn(createTaskTool.parameters.properties, "writeScope", "writeScope").type === "array", "writeScope should be a string array").toBeTruthy();
@@ -164,7 +164,6 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 			goal: "fix the API",
 			files: ["src/api.ts:1"],
 			writeScope: ["src/api.ts"],
-			checks: ["pnpm unit"],
 			options: {
 				title: "fix API validation",
 				context: "confirmed the parameter is a string",
@@ -175,8 +174,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 				created.goal === "fix the API" &&
 				created.files?.[0] === "src/api.ts:1" &&
 				created.writeScope?.[0] === "src/api.ts" &&
-				created.checks?.[0] === "pnpm unit" &&
-				created.applyDefaults === true, "manager create_task should pass through compact fields (including options.title, writeScope, checks)").toBeTruthy();
+				created.applyDefaults === true, "manager create_task should pass through compact atomic fields (including options.title, writeScope)").toBeTruthy();
 		await createTaskTool.execute("c2", {
 			target: "w1",
 			goal: "explicit parent task pass-through",
@@ -202,7 +200,7 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		await internals(runtime).handleDelegate({ name: "m1", generation: 1 }, eventOfKind(events[0], "delegate", "the manager delegates"));
 		await runtime.settlePending(1000);
 		expect(sent[0]?.includes("New task "), `a manager delegation should send a compact trigger message: ${sent[0]}`).toBeTruthy();
-		expect(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- verify: pnpm unit") && !activeW1State.includes("<steward-map>"), `a manager delegation should deliver the compact contract to the worker state block: ${activeW1State}`).toBeTruthy();
+		expect(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- writeScope: src/api.ts") && !activeW1State.includes("<steward-map>"), `a manager delegation should deliver the compact contract to the worker state block: ${activeW1State}`).toBeTruthy();
 		runtime.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

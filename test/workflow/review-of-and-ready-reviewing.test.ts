@@ -6,8 +6,6 @@ import { afterEach, expect, it } from "vitest";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import type { Team } from "../../src/team/types.ts";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.ts";
-import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.ts";
 import {
 	buildCapacityFooter,
 	formatReadyQueue,
@@ -287,26 +285,17 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 		return await gate.promise;
 	};
 
-	const createTool = createCreateTaskTool(() => rt);
-	const workerRes = await createTool.execute(
-		"tc-w1",
-		{ target: "w1", goal: "Update app.ts to v2", options: { title: "Bump app version", review: "optional" } },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	const workerTaskId = (workerRes.details as { taskId: string }).taskId;
+	const workerRes = await rt.createTask("w1", "Update app.ts to v2", undefined, undefined, {
+		title: "Bump app version",
+		isolate: true,
+		acceptance: { review: "optional" },
+	});
+	const workerTaskId = workerRes.taskId;
 
 	// Validation: cannot attach reviewOf while subject task is still active
-	const activeRefused = await createTool.execute(
-		"tc-early",
-		{ target: "chen", reviewOf: workerTaskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(activeRefused.isError).toBe(true);
-	expect((activeRefused.content[0] as { text: string }).text).toContain("has not submitted for acceptance yet");
+	await expect(
+		rt.createTask("chen", "", undefined, undefined, { reviewOf: workerTaskId }),
+	).rejects.toThrow(/has not submitted for acceptance yet/);
 
 	// Complete worker delivery -> subject is now pending_review with v1 deliverable & isolated worktree
 	workerGate.resolve();
@@ -315,46 +304,24 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	expect(rt.formatReadyQueue("boss")).toContain(workerTaskId);
 
 	// Validation: self-review, isolate:true, writeScope, and unknown taskId are rejected
-	const selfRefused = await createTool.execute(
-		"tc-self",
-		{ target: "w1", reviewOf: workerTaskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(selfRefused.isError).toBe(true);
-	expect((selfRefused.content[0] as { text: string }).text).toContain("cannot review their own task");
+	await expect(
+		rt.createTask("w1", "", undefined, undefined, { reviewOf: workerTaskId }),
+	).rejects.toThrow(/cannot review their own task/);
 
-	const isolateRefused = await createTool.execute(
-		"tc-iso",
-		{ target: "chen", reviewOf: workerTaskId, options: { isolate: true } },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(isolateRefused.isError).toBe(true);
+	await expect(
+		rt.createTask("chen", "", undefined, undefined, { reviewOf: workerTaskId, isolate: true }),
+	).rejects.toThrow();
 
-	const missingRefused = await createTool.execute(
-		"tc-miss",
-		{ target: "chen", reviewOf: "t-nonexistent" },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(missingRefused.isError).toBe(true);
+	await expect(
+		rt.createTask("chen", "", undefined, undefined, { reviewOf: "t-nonexistent" }),
+	).rejects.toThrow();
 
 	// Dispatch linked review WITHOUT goal -> auto-enriches with worktree, deliverable, touched files, and moves subject into REVIEWING
 	bossPayloads.length = 0;
-	const rev1Res = await createTool.execute(
-		"tc-rev1",
-		{ target: "chen", reviewOf: workerTaskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(rev1Res.isError).toBeFalsy();
-	const rev1TaskId = (rev1Res.details as { taskId: string }).taskId;
-	expect((rev1Res.content[0] as { text: string }).text).toContain(`reviewOf=${workerTaskId} v1`);
+	const rev1Res = await rt.createTask("chen", "", undefined, undefined, { reviewOf: workerTaskId });
+	const rev1TaskId = rev1Res.taskId;
+	expect(rev1Res.reviewOf).toBe(workerTaskId);
+	expect(rev1Res.reviewOfVersion).toBe(1);
 
 	await waitFor(() => capturedReviewPrompts.length === 1);
 	expect(capturedReviewPrompts[0]).toContain("[Read-only analysis task]");
@@ -442,16 +409,9 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	expect(readyV2).toContain("ACCEPT (1)");
 	expect(readyV2).not.toContain("BLOCKED (");
 
-	// Batch dispatch linked review on v2 -> cancel restores ACCEPT; then re-dispatch and Accept -> ACCEPT shows Review passed (chen)
-	const revCancelRes = await createTool.execute(
-		"tc-rev-cancel",
-		{ tasks: [{ target: "ning", reviewOf: workerTaskId, goal: "Check v2 bump" }] },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(revCancelRes.isError).toBeFalsy();
-	const revCancelId = (revCancelRes.details as { taskIds: string[] }).taskIds[0]!;
+	// Dispatch linked review on v2 -> cancel restores ACCEPT; then re-dispatch and Accept -> ACCEPT shows Review passed (chen)
+	const revCancelRes = await rt.createTask("ning", "Check v2 bump", undefined, undefined, { reviewOf: workerTaskId });
+	const revCancelId = revCancelRes.taskId;
 	expect(rt.formatReadyQueue("boss")).toContain("REVIEWING (1)");
 	const cancelled = await rt.finishTask("boss", revCancelId, { outcome: "cancelled" });
 	expect(cancelled.ok).toBe(true);
@@ -461,14 +421,8 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	bossPayloads.length = 0;
 	const rev2Gate = deferred<{ status: "done"; text: string }>();
 	rt.pool.runTask = async () => await rev2Gate.promise;
-	const rev2Res = await createTool.execute(
-		"tc-rev2",
-		{ target: "chen", reviewOf: workerTaskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	const rev2TaskId = (rev2Res.details as { taskId: string }).taskId;
+	const rev2Res = await rt.createTask("chen", "", undefined, undefined, { reviewOf: workerTaskId });
+	const rev2TaskId = rev2Res.taskId;
 
 	const accFields = { summary: "Accepted — v3 change verified and clean" };
 	const delAcc = await rt.handleMemberRpc("chen", {
@@ -552,25 +506,21 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 		return await gate.promise;
 	};
 
-	const createTool = createCreateTaskTool(() => rt);
 	const makeSubject = async (suffix: string): Promise<string> => {
-		const res = await createTool.execute(
-			`tc-sub-${suffix}`,
-			{ target: "w1", goal: `Update app for ${suffix}`, options: { title: `Bump ${suffix}`, review: "optional" } },
-			undefined,
-			undefined,
-			{} as never,
-		);
-		const id = (res.details as { taskId: string }).taskId;
+		const res = await rt.createTask("w1", `Update app for ${suffix}`, undefined, undefined, {
+			title: `Bump ${suffix}`,
+			isolate: true,
+			acceptance: { review: "optional" },
+		});
+		const id = res.taskId;
 		await waitFor(() => rt.assignedTasksOf("w1").some((t) => t.taskId === id && t.state === "pending_review"));
 		await rt.settlePending(5_000);
 		return id;
 	};
-	const makeReview = async (subjectId: string, requestId: string): Promise<string> => {
+	const makeReview = async (subjectId: string, _requestId: string): Promise<string> => {
 		const before = reviewGates.length;
-		const res = await createTool.execute(requestId, { target: "chen", reviewOf: subjectId }, undefined, undefined, {} as never);
-		expect(res.isError).toBeFalsy();
-		const id = (res.details as { taskId: string }).taskId;
+		const res = await rt.createTask("chen", "", undefined, undefined, { reviewOf: subjectId });
+		const id = res.taskId;
 		await waitFor(() => reviewGates.length === before + 1);
 		return id;
 	};
@@ -742,16 +692,8 @@ it("finish_task(merge: true) rechecks active linked reviews before merging after
 	});
 	const finishP = rt.finishTask("boss", task.taskId, { merge: true, wrapUpWaitMs: 5_000 });
 	await new Promise((r) => setTimeout(r, 50));
-	const createTool = createCreateTaskTool(() => rt);
-	const reviewRes = await createTool.execute(
-		"tc-rev-merge-race",
-		{ target: "chen", reviewOf: task.taskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect(reviewRes.isError).toBeFalsy();
-	const reviewId = (reviewRes.details as { taskId: string }).taskId;
+	const reviewRes = await rt.createTask("chen", "", undefined, undefined, { reviewOf: task.taskId });
+	const reviewId = reviewRes.taskId;
 	gates.get("w1")!.resolve({ status: "done", text: "closing turn ended" });
 	const finishRes = await finishP;
 	expect(finishRes.ok).toBe(false);
@@ -803,30 +745,26 @@ it("Manager create_task({ reviewOf }) over member_rpc: enforces scope, updates d
 	const bossOtherTask = await rt.createTask("other-w", "Boss direct task", "boss");
 	await rt.settlePending(5_000);
 
-	const mgrCreateTool = createMemberCreateTaskTool(
-		1,
-		() => true,
-		(req) => rt.handleMemberRpc("m1", req),
-	);
-
 	// Scope check: manager m1 cannot attach reviewOf to boss's unrelated task
-	const crossRefused = await mgrCreateTool.execute(
-		"m-cross",
-		{ target: "temp-rev", reviewOf: bossOtherTask.taskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	expect((crossRefused.content[0] as { text: string }).text).toContain("outside your management scope");
+	const crossRefused = await rt.handleMemberRpc("m1", {
+		kind: "delegate",
+		requestId: "m-cross",
+		generation: 1,
+		target: "temp-rev",
+		task: "",
+		reviewOf: bossOtherTask.taskId,
+	});
+	expect(crossRefused.text).toContain("outside your management scope");
 
 	// Manager dispatches temporary reviewer via reviewOf (omitting goal)
-	const revRes = await mgrCreateTool.execute(
-		"m-rev",
-		{ target: "temp-rev", reviewOf: subTask.taskId },
-		undefined,
-		undefined,
-		{} as never,
-	);
+	const revRes = await rt.handleMemberRpc("m1", {
+		kind: "delegate",
+		requestId: "m-rev",
+		generation: 1,
+		target: "temp-rev",
+		task: "",
+		reviewOf: subTask.taskId,
+	});
 	expect(revRes.details).toMatchObject({ reviewOf: subTask.taskId });
 	const revTaskId = (revRes.details as unknown as { taskId: string }).taskId;
 
@@ -924,24 +862,20 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 		return { status: "done", text: "unexpected separate review turn" };
 	};
 
-	const createTool = createCreateTaskTool(() => rt);
 	const busyTask = await rt.createTask("chen", "Long read-only analysis", "boss");
 	await waitFor(() => chenBusyStarted);
-	const subjectRes = await createTool.execute(
-		"tc-subject",
-		{ target: "w1", goal: "Update app.ts to v2", options: { title: "Bump app version", review: "optional" } },
-		undefined,
-		undefined,
-		{} as never,
-	);
-	const subjectId = (subjectRes.details as { taskId: string }).taskId;
+	const subjectRes = await rt.createTask("w1", "Update app.ts to v2", undefined, undefined, {
+		title: "Bump app version",
+		isolate: true,
+		acceptance: { review: "optional" },
+	});
+	const subjectId = subjectRes.taskId;
 	await waitFor(() => rt.assignedTasksOf("w1").some((t) => t.taskId === subjectId && t.state === "pending_review"));
 	await rt.settlePending(5_000);
 
 	// While chen is busy, the review task rides the shared turn as a concurrent task.
-	const revRes = await createTool.execute("tc-rev", { target: "chen", reviewOf: subjectId }, undefined, undefined, {} as never);
-	expect(revRes.isError).toBeFalsy();
-	const revTaskId = (revRes.details as { taskId: string }).taskId;
+	const revRes = await rt.createTask("chen", "", undefined, undefined, { reviewOf: subjectId });
+	const revTaskId = revRes.taskId;
 	expect(rtState.concurrentTasks.has(revTaskId), "busy reviewer review task should join concurrentTasks").toBe(true);
 	expect(rtState.pending.has(revTaskId)).toBe(true);
 	// 1000 tokens accrued while both the busy task and the concurrent review share the same turn.

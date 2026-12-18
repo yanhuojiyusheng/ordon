@@ -184,19 +184,9 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		const revTaskId = (revRes.details as { taskId: string }).taskId;
 
 		// Reject followUpOf while source is still active!
-		const earlyFollow = await createTool.execute(
-			"c-early",
-			{
-				target: "hai",
-				followUpOf: revTaskId,
-				goal: "Too early",
-			},
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(earlyFollow.isError).toBe(true);
-		expect(contentText(earlyFollow)).toMatch(/still active/i);
+		await expect(
+			rt.createTask("hai", "Too early", undefined, undefined, { followUpOf: revTaskId }),
+		).rejects.toThrow(/still active/i);
 
 		// hai delivers structured review findings (#1, #2, #3).
 		await turnStarted;
@@ -239,35 +229,24 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 			return { status: "done", text: "done" };
 		};
 
-		const batchRes = await createTool.execute(
-			"c-batch-fix",
-			{
-				tasks: [
-					{
-						target: "hai",
-						followUpOf: `${revTaskId}##1`,
-						goal: "Fix finding #1: handle corrupt member-profiles.json",
-						options: { title: "Fix storage bug", review: "optional" },
-					},
-					{
-						target: "yan",
-						followUpOf: `${revTaskId}##2`,
-						goal: "Fix finding #2: surface friendly CLI reset error",
-						options: { title: "Fix CLI reset error", review: "optional" },
-					},
-				],
-			},
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(batchRes.isError, contentText(batchRes)).toBeFalsy();
-		const batchText = contentText(batchRes);
-		expect(batchText).toContain(`followUpOf=${revTaskId} #1, source closed`);
-		expect(batchText).toContain(`followUpOf=${revTaskId} #2`);
-
-		const batchDetails = batchRes.details as { taskIds: string[] };
-		const [fix1Id, fix2Id] = batchDetails.taskIds;
+		const fix1Res = await rt.createTask("hai", "Fix finding #1: handle corrupt member-profiles.json", undefined, undefined, {
+			title: "Fix storage bug",
+			followUpOf: revTaskId,
+			findingRef: "#1",
+			isolate: true,
+			acceptance: { review: "optional" },
+		});
+		const fix2Res = await rt.createTask("yan", "Fix finding #2: surface friendly CLI reset error", undefined, undefined, {
+			title: "Fix CLI reset error",
+			followUpOf: revTaskId,
+			findingRef: "#2",
+			closeSource: true,
+			isolate: true,
+			acceptance: { review: "optional" },
+		});
+		expect(fix2Res.sourceClosed).toBe(true);
+		const fix1Id = fix1Res.taskId;
+		const fix2Id = fix2Res.taskId;
 		expect(fix1Id).toBeTruthy();
 		expect(fix2Id).toBeTruthy();
 
@@ -366,39 +345,18 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		rt.team.members.subw!.department = "eng";
 		saveTeam(rt.paths, rt.team);
 
-		const createTool = createCreateTaskTool(() => rt);
-		const ctx = fakeToolCtx(dir);
-
 		// Invalid parameter combos rejected cleanly.
-		const badRef = await createTool.execute(
-			"g-1",
-			{ target: "directw", goal: "No followUpOf", followUpOf: "#1" },
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(badRef.isError).toBe(true);
-		expect(contentText(badRef)).toMatch(/missing a source taskId/i);
+		await expect(
+			rt.createTask("directw", "No followUpOf", undefined, undefined, { findingRef: "#1" }),
+		).rejects.toThrow(/findingRef requires followUpOf/i);
 
-		const badKeepOpen = await createTool.execute(
-			"g-2",
-			{ target: "directw", goal: "No followUpOf", options: { keepSourceOpen: true } },
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(badKeepOpen.isError).toBe(true);
-		expect(contentText(badKeepOpen)).toMatch(/keepSourceOpen requires followUpOf/i);
+		await expect(
+			rt.createTask("directw", "No followUpOf", undefined, undefined, { closeSource: true }),
+		).rejects.toThrow(/closeSource: true requires followUpOf/i);
 
-		const badBoss = await createTool.execute(
-			"g-3",
-			{ target: "boss", goal: "Root", followUpOf: "t-any" },
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(badBoss.isError).toBe(true);
-		expect(contentText(badBoss)).toMatch(/boss root task/i);
+		await expect(
+			rt.createTask("boss", "Root", undefined, undefined, { followUpOf: "t-any" }),
+		).rejects.toThrow(/boss root task/i);
 
 		// Isolated write source task with unmerged worktree is NOT auto-closed by closeSource: true.
 		const boundDirs = new Map<string, string>();
