@@ -269,7 +269,7 @@ it("delta footer: omits unchanged [Capacity]/[READY], emits compact [READY delta
 	});
 	expect(wake6).not.toContain("[Capacity]");
 	expect(wake6).toBe(
-		"\n\n[READY \u0394] B:1 \u00b7 A:1 \u00b7 R:0\n  + BLOCKED  t-104  bai  Follow-up docs  blocker: Waiting for schema choice",
+		"\n\n[READY \u0394] B:1 \u00b7 A:1 \u00b7 R:0\n  + BLOCKED  t-104  bai  Follow-up docs  blocker: Waiting for schema choice\n[Next] Unblock BLOCKED first \u2014 use rework_task for P0/P1 failures, or update_task to expand writeScope on scope blockers.",
 	);
 
 	// 7) `get_task({ section: "ready" })` (`formatReadyQueue`) stays full & uncapped without mutating delta state

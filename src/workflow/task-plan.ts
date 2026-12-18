@@ -454,12 +454,16 @@ export function appendTextToToolResultContent<T extends { type: string; text?: s
  * (`compress` / `session_compact`). Never touches nested `codemode` sub-calls (`parentToolCallId`), error results,
  * non-text results, or lifecycle tools, and emits at most one single-line reminder per turn (zero prefix cache break).
  */
+/** Minimum dispatched subtasks under a planless root task before emitting a one-shot dynamic plan reminder. */
+export const MISSING_PLAN_SUBTASK_THRESHOLD = 3;
+
 export class PlanReminderTracker {
 	private turnsSincePlanTouch = 0;
 	private planTouchedThisTurn = false;
 	private remindedThisTurn = false;
 	private compactedPending = false;
 	private trackedTaskId: string | undefined;
+	private readonly remindedMissingPlanRoots = new Set<string>();
 	private readonly interval: number;
 
 	constructor(interval = PLAN_REMINDER_TURN_INTERVAL) {
@@ -502,6 +506,7 @@ export class PlanReminderTracker {
 		this.remindedThisTurn = false;
 		this.compactedPending = false;
 		this.trackedTaskId = undefined;
+		this.remindedMissingPlanRoots.clear();
 	}
 
 	isDue(): boolean {
@@ -567,6 +572,32 @@ export class PlanReminderTracker {
 		this.compactedPending = false;
 		this.remindedThisTurn = true;
 		return line;
+	}
+
+	/**
+	 * One-shot zero-cache-break dynamic reminder when a root task has dispatched >=3 subtasks without any plan yet.
+	 * Emits at most once per root taskId and skips if `plan` was already touched or another reminder fired this turn.
+	 */
+	maybeBuildMissingPlanReminder(
+		event: {
+			toolName?: string;
+			parentToolCallId?: string;
+			isError?: boolean;
+			content?: ReadonlyArray<{ type: string; text?: string }>;
+		},
+		readRootState: () => { rootTaskId: string; hasPlan: boolean; subtaskCount: number } | undefined,
+	): string | undefined {
+		if (event.toolName !== "create_task" || event.parentToolCallId || event.isError) return undefined;
+		if (this.planTouchedThisTurn || this.remindedThisTurn) return undefined;
+		if (!Array.isArray(event.content) || !event.content.some((c) => c.type === "text" && typeof c.text === "string")) {
+			return undefined;
+		}
+		const state = readRootState();
+		if (!state || state.hasPlan || state.subtaskCount < MISSING_PLAN_SUBTASK_THRESHOLD) return undefined;
+		if (this.remindedMissingPlanRoots.has(state.rootTaskId)) return undefined;
+		this.remindedMissingPlanRoots.add(state.rootTaskId);
+		this.remindedThisTurn = true;
+		return `[Plan hint] Root task ${state.rootTaskId} now has ${state.subtaskCount} subtasks without a plan — call plan({ steps: [...] }) in parallel with your next tool to track phases.`;
 	}
 }
 

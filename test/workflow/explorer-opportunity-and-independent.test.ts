@@ -353,7 +353,7 @@ describe("Explorer Opportunity [Hint] in capacity footer", () => {
 			now: 20_000,
 		});
 		expect(first.footer).toContain("[Hint] Fresh-eyes acceptance opportunity (root t-root-big: 6 done across 4 modules, 2 review(s), 2 reworks, 0 explorer)");
-		expect(first.footer).toContain('idle explorer: qing; consider create_task({ target: "qing", independent: true');
+		expect(first.footer).toContain('idle explorer: qing; consider create_task({ target: "qing", options: { independent: true');
 
 		// Releasing a refused send lets the retry emit the hint again
 		first.release();

@@ -69,18 +69,21 @@ const READY_BLOCK_PATTERN = String.raw`\[READY(?: Δ)?\][^\n]*(?:\n(?:ACCEPT|BLO
 const DECISIONS_BLOCK_PATTERN = String.raw`\[DECISIONS\][^\n]*(?:\n(?:MERGE READY|REWORK|NEEDS DECISION|IN PROGRESS|  )[^\n]*)*`;
 const WAITING_DEP_BLOCK_PATTERN = String.raw`\[WAITING DEPENDENCY\](?:\n  [^\n]*)*`;
 const HINT_LINE_PATTERN = String.raw`\[(?:Hint|Org Hint)\][^\n]*(?:\n  [^\n]*)*`;
+const NEXT_LINE_PATTERN = String.raw`\[Next\][^\n]*`;
 const TAIL_ALERT_LINE_PATTERN = String.raw`\[Tail-alert\][^\n]*`;
 const CAPACITY_FOOTER_RE = new RegExp(
 	String.raw`(?:^|\n\n)(?:` +
-		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`\[Capacity\][^\n]*(?:\n${READY_BLOCK_PATTERN})?(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
-		String.raw`${READY_BLOCK_PATTERN}(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`${READY_BLOCK_PATTERN}(?:\n${DECISIONS_BLOCK_PATTERN})?(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
-		String.raw`${DECISIONS_BLOCK_PATTERN}(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`${DECISIONS_BLOCK_PATTERN}(?:\n${WAITING_DEP_BLOCK_PATTERN})?(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
-		String.raw`${WAITING_DEP_BLOCK_PATTERN}(?:\n${HINT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`${WAITING_DEP_BLOCK_PATTERN}(?:\n${HINT_LINE_PATTERN})?(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
-		String.raw`${HINT_LINE_PATTERN}(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		String.raw`${HINT_LINE_PATTERN}(?:\n${NEXT_LINE_PATTERN})?(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
+		"|" +
+		String.raw`${NEXT_LINE_PATTERN}(?:\n${TAIL_ALERT_LINE_PATTERN})?` +
 		"|" +
 		String.raw`${TAIL_ALERT_LINE_PATTERN}` +
 		String.raw`)$`,
@@ -2342,6 +2345,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			);
 		},
 	);
+	let reviewerHintApplicable = false;
 	if (!alertLine && deliveredWorktrees.length > 0) {
 		const directIdleReviewers = [
 			...directBuckets.reviewer.idle,
@@ -2365,6 +2369,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 						)
 					: "";
 		if (reviewerRef) {
+			reviewerHintApplicable = true;
 			const hintKeys = deliveredWorktrees.map(
 				(t) => `${owner}\0hint\0${t.taskId}:v${t.deliverableVersion ?? 0}:r${t.reworkCount ?? 0}`,
 			);
@@ -2380,7 +2385,14 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// 5b) Explorer Opportunity `[Hint]` (soft, objective, edge-deduplicated once per `(owner, rootTaskId, phase)`):
 	// never fires alongside a higher-priority `[Tail-alert]` or Reviewer `[Hint]`, and permanently suppresses once
 	// any explorer task is open or completed under the current root task.
-	if (!alertLine && !hintLine && input.explorerOpportunity && input.explorerOpportunity.explorerTasksCount === 0) {
+	let explorerHintApplicable = false;
+	if (
+		!alertLine &&
+		!reviewerHintApplicable &&
+		!hintLine &&
+		input.explorerOpportunity &&
+		input.explorerOpportunity.explorerTasksCount === 0
+	) {
 		const opp = input.explorerOpportunity;
 		const directIdleExplorers = [
 			...directBuckets.explorer.idle,
@@ -2432,6 +2444,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 						: undefined;
 
 		if (phase) {
+			explorerHintApplicable = true;
 			const edgeKey = `${owner}\0explorer-hint\0${opp.rootTaskId}:${phase}`;
 			const shouldEmitExplorerHint = !deltaTracker
 				? true
@@ -2447,7 +2460,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				if (directIdleExplorers.length > 0) {
 					const explorerRef = formatNameSample(directIdleExplorers, 2);
 					const primaryTarget = directIdleExplorers[0]!;
-					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer: ${explorerRef}; consider create_task({ target: "${primaryTarget}", independent: true, goal: "..." }) before final delivery.`;
+					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer: ${explorerRef}; consider create_task({ target: "${primaryTarget}", options: { independent: true }, goal: "..." }) before final delivery.`;
 				} else if (idleExplorerDepts.length > 0) {
 					const deptRef = formatNameSample(
 						idleExplorerDepts.map((s) => s.dept.name),
@@ -2464,7 +2477,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// 5c) Coordination-load `[Org Hint]` (soft, purely structural, edge-deduplicated once per `(owner, anchorId)`):
 	// yields to `[Tail-alert]`, Reviewer `[Hint]`, and Explorer `[Hint]`, and fires before static 10-person span caps
 	// when parallel worktrees, pending decisions, scope overlaps, dependencies, or reworks push direct coordination load high.
-	if (!alertLine && !hintLine && input.orgLoad) {
+	let orgHintApplicable = false;
+	if (!alertLine && !reviewerHintApplicable && !explorerHintApplicable && !hintLine && input.orgLoad) {
 		const load = input.orgLoad;
 		const canSubdivide = load.depth < load.maxDepartmentDepth && load.directStaffCount >= 4;
 		const highParallelLoad =
@@ -2474,6 +2488,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			load.directStaffCount >= 4 && (load.recentReworks >= 3 || load.activeDependencies >= 3);
 		const wideSpanEarly = load.directStaffCount >= 7;
 		if (canSubdivide && (highParallelLoad || highCoordinationLoad || wideSpanEarly)) {
+			orgHintApplicable = true;
 			const edgeKey = `${owner}\0org-hint\0${load.anchorId}`;
 			const shouldEmitOrgHint = !deltaTracker
 				? true
@@ -2498,6 +2513,66 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				} else {
 					hintLine = header;
 				}
+			}
+		}
+	}
+
+	// 5d) Stage-aware single-line `[Next]` action cue (suppressed when `[Tail-alert]` fires, edge-deduplicated so
+	// unchanged wakes stay 0 bytes; offloads wake-up priority & wrap-up checklists from static system prompts).
+	// Yields to state predicates (`*HintApplicable`), not merely rendered `hintLine`, so deduped hints never let
+	// lower-priority `[Next]` lines leak onto an unchanged wake.
+	let nextLine = "";
+	if (!alertLine) {
+		const reserveNext = (keys: readonly string[]): boolean => {
+			if (!deltaTracker) return true;
+			const reserved = deltaTracker.reserveHintEdges(keys, now);
+			if (reserved.length === 0) return false;
+			hintReserved = [...hintReserved, ...reserved];
+			return true;
+		};
+		const totalBusyInScope =
+			directBuckets.worker.busy.length +
+			directBuckets.reviewer.busy.length +
+			directBuckets.explorer.busy.length +
+			childSummaries.reduce((sum, s) => sum + s.totalBusyStaff, 0);
+		const hasOpenSubtasks = taskList.some((t) => t.target !== "boss");
+		const higherHintApplicable = reviewerHintApplicable || explorerHintApplicable || orgHintApplicable;
+
+		if (
+			isBoss &&
+			!explorerHintApplicable &&
+			!orgHintApplicable &&
+			input.explorerOpportunity &&
+			input.explorerOpportunity.openStaffTasks === 0 &&
+			input.explorerOpportunity.completedStaffTasks >= 1 &&
+			!hasOpenSubtasks
+		) {
+			const opp = input.explorerOpportunity;
+			const key = `${owner}\0next-wrapup\0${opp.rootTaskId}:${opp.completedStaffTasks}`;
+			if (reserveNext([key])) {
+				nextLine = `[Next] All subtasks under root ${opp.rootTaskId} are closed — run final verification if needed, close root via finish_task, and report conclusion, key changes, trade-offs, and verification.`;
+			}
+		} else if (readyRows.blocked.length > 0) {
+			const keys = readyRows.blocked.map((b) => `${owner}\0next-blocked\0${b.taskId}:${b.line}`);
+			if (reserveNext(keys)) {
+				nextLine =
+					"[Next] Unblock BLOCKED first — use rework_task for P0/P1 failures, or update_task to expand writeScope on scope blockers.";
+			}
+		} else if (!higherHintApplicable && awaitingAcceptance.length > 0 && totalIdleWorkersInScope >= 1) {
+			const keys = awaitingAcceptance.map((t) => `${owner}\0next-accept\0${t.taskId}:v${t.deliverableVersion ?? 0}`);
+			if (reserveNext(keys)) {
+				nextLine =
+					"[Next] Land-and-Split: merge verified P0/P1 via finish_task({ ..., merge: true }) now; split non-blocking P2/docs into fresh tasks for idle workers.";
+			}
+		} else if (
+			!higherHintApplicable &&
+			awaitingAcceptance.length === 0 &&
+			totalIdleWorkersInScope === 0 &&
+			totalBusyInScope > 0
+		) {
+			const key = `${owner}\0next-wait\0${capacitySig}`;
+			if (reserveNext([key])) {
+				nextLine = "[Next] Active subtasks are running with no local actions pending — call wait() if nothing local remains.";
 			}
 		}
 	}
@@ -2550,6 +2625,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	if (decisionsBlock) footerLines.push(decisionsBlock);
 	if (waitingDepsBlock) footerLines.push(waitingDepsBlock);
 	if (hintLine) footerLines.push(hintLine);
+	if (nextLine) footerLines.push(nextLine);
 	if (alertLine) footerLines.push(alertLine);
 
 	const nextBaseline: OwnerFooterBaseline = {

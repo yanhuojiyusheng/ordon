@@ -2130,20 +2130,37 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (ui?.inMode && runtime) {
 			const activeRuntime = runtime;
-			const reminder = bossPlanReminder.maybeBuildReminder(
-				{
-					toolName: event.toolName,
-					parentToolCallId: event.parentToolCallId,
-					isError: event.isError,
-					content: event.content,
-				},
-				() => {
+			const reminderEvent = {
+				toolName: event.toolName,
+				parentToolCallId: event.parentToolCallId,
+				isError: event.isError,
+				content: event.content,
+			};
+			const reminder =
+				bossPlanReminder.maybeBuildReminder(reminderEvent, () => {
 					const bossTasks = activeRuntime
 						.assignedTasksOf("boss")
 						.filter((t) => t.state === "active" || t.state === "queued");
 					return selectUnfinishedPlanTask(bossTasks);
-				},
-			);
+				}) ??
+				bossPlanReminder.maybeBuildMissingPlanReminder(reminderEvent, () => {
+					const bossTasks = activeRuntime
+						.assignedTasksOf("boss")
+						.filter((t) => t.state === "active" || t.state === "queued");
+					const activeRoot = bossTasks.find((t) => t.state === "active") ?? bossTasks[0];
+					if (!activeRoot) return undefined;
+					const rootId = activeRoot.rootTaskId ?? activeRoot.taskId;
+					let subtaskCount = 0;
+					for (const rec of activeRuntime.assignedTasks.values()) {
+						if (rec.target === "boss" || rec.taskId === activeRoot.taskId) continue;
+						if ((rec.rootTaskId ?? rec.parentTaskId) === rootId) subtaskCount += 1;
+					}
+					return {
+						rootTaskId: rootId,
+						hasPlan: Boolean(activeRoot.plan && activeRoot.plan.steps.length > 0),
+						subtaskCount,
+					};
+				});
 			if (reminder) {
 				return {
 					content: appendTextToToolResultContent(event.content, reminder),
