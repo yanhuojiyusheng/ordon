@@ -31,36 +31,66 @@ function cleanOptionalField(value: unknown): string | undefined {
 /** Canonical parsed verdict from a linked `reviewOf` deliverable summary. */
 export type ReviewVerdictStatus = "accepted" | "changes_required" | "gaps_found" | "reviewed";
 
+/** Leading Markdown/emoji decoration tokens stripped before classifying a verdict line. */
+const LEADING_VERDICT_DECORATION_RE =
+	/^(?:>\s*|#{1,6}\s*|(?:[-*+•]\s+)|\d+[.)]\s+|[~*_`\[\]]+|[\p{Extended_Pictographic}\uFE0F\u200D\u2713\u2714\u2717\u2718]+\s*)/u;
+/** Pure `Summary` / `Verdict` heading or label line that carries no verdict text of its own. */
+const VERDICT_LABEL_ONLY_RE = /^(?:summary|verdict)\s*[*_`~]*\s*(?:[:：\-–—]\s*[*_`~]*)?\s*$/i;
+/** Optional leading `Verdict:` / `Summary:` label (with Markdown emphasis around it). */
+const VERDICT_LABEL_PREFIX_RE = /^(?:verdict|summary)(?:\s*[*_`~]+)?\s*[:：\-–—]\s*(?:[*_`~]+)?\s*/i;
+/** Closing Markdown emphasis runs that may wrap the verdict phrase. */
+const TRAILING_VERDICT_DECORATION_RE = /[*_`~]+\s*$/;
+
+/** Strip leading blockquote/list/heading/emphasis/bracket/emoji decoration from a verdict line. */
+function stripVerdictDecorations(value: string): string {
+	let line = value.trim();
+	for (;;) {
+		const match = LEADING_VERDICT_DECORATION_RE.exec(line);
+		if (!match || match[0].length === 0) break;
+		line = line.slice(match[0].length).trimStart();
+	}
+	return line;
+}
+
+/** Normalize one raw line into the candidate verdict text (empty when the line is only a heading/label/decoration). */
+function candidateVerdictText(rawLine: string): string {
+	const trimmed = rawLine.trim();
+	if (!trimmed) return "";
+	let line = stripVerdictDecorations(trimmed);
+	if (!line || VERDICT_LABEL_ONLY_RE.test(line)) return "";
+	line = stripVerdictDecorations(line.replace(VERDICT_LABEL_PREFIX_RE, ""));
+	line = line.replace(TRAILING_VERDICT_DECORATION_RE, "").trim();
+	return line;
+}
+
 /**
  * Parse the leading verdict keyword from a reviewer/explorer deliverable `summary` or delivery text.
+ * Skips `Summary` / `Verdict` heading-only lines and tolerates common Markdown/emoji decoration around the verdict.
  * Checks rejection/changes-required before acceptance so phrases like `"Not Accepted"` never misclassify as accepted.
  */
 export function parseReviewVerdict(raw: string | undefined): ReviewVerdictStatus {
 	if (!raw) return "reviewed";
-	const firstLine =
-		raw
-			.split(/\r?\n/)
-			.map((line) => line.trim())
-			.find((line) => line.length > 0 && !/^#{1,6}\s+summary\s*$/i.test(line)) ?? "";
-	const head = firstLine
-		.replace(/^(?:[-*•]+|\d+[.)])\s+/, "")
-		.replace(/^#{1,6}\s+/, "")
-		.replace(/^(?:\*{1,2}|\[|`)+/, "")
-		.trim();
+	let head = "";
+	for (const line of raw.split(/\r?\n/)) {
+		const candidate = candidateVerdictText(line);
+		if (!candidate) continue;
+		head = candidate;
+		break;
+	}
 	if (
-		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed)?|escalat(?:e|ed|ing))\b/i.test(head) ||
+		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed)?|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(head) ||
 		/^(?:需修改|需要修改|打回|不通过|拒绝|升级)/.test(head)
 	) {
 		return "changes_required";
 	}
 	if (
-		/^(?:gaps[\s_-]+found|missing[\s_-]+gaps|incomplete)\b/i.test(head) ||
+		/^(?:gaps[\s_-]+found|missing[\s_-]+gaps|incomplete)(?![A-Za-z0-9])/i.test(head) ||
 		/^(?:存在缺口|发现缺口|有缺口)/.test(head)
 	) {
 		return "gaps_found";
 	}
 	if (
-		/^(?:accepted|approved|lgtm|pass(?:ed)?)\b/i.test(head) ||
+		/^(?:accepted|approved|lgtm|pass(?:ed)?)(?![A-Za-z0-9])/i.test(head) ||
 		/^(?:审查通过|验收通过|通过)/.test(head)
 	) {
 		return "accepted";
