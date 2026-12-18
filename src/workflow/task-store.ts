@@ -291,11 +291,12 @@ function normalizeLedgerText(text: unknown): string {
  * escapes `members/` throw while lifting, which aborted the whole snapshot read and made every other row look corrupt.
  */
 function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPath"> {
+	const assigner = typeof task.assigner === "string" ? task.assigner.trim() : "boss";
 	return {
 		taskId: task.taskId,
-		target: task.target,
-		assigner: task.assigner ?? "boss",
-		assignerLabel: task.sender || task.assigner || "boss",
+		target: task.target.trim(),
+		assigner,
+		assignerLabel: task.sender || assigner || "boss",
 		...(typeof task.assignerDepartment === "string" ? { assignerDepartment: task.assignerDepartment.trim() } : {}),
 		...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
 		text: task.text,
@@ -420,6 +421,7 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 		}
 		seen.add(taskId);
 		const record = { ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() };
+		if (typeof entry.assigner === "string") record.assigner = entry.assigner.trim();
 		if (typeof entry.assignerDepartment === "string") record.assignerDepartment = entry.assignerDepartment.trim();
 		else delete record.assignerDepartment;
 		records.push(record);
@@ -641,6 +643,9 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					);
 				}
 				const rec = { ...(entry as unknown as UnifiedTaskRecord), state: state as TaskLifecycleState };
+				// Member lookups (assignedTasksOf, finish_task authorization) match canonical names: trim surrounding blanks left by legacy data or manual edits.
+				rec.target = entry.target.trim();
+				if (typeof entry.assigner === "string") rec.assigner = entry.assigner.trim();
 				// Department routing/handover lookups match the canonical name: trim surrounding blanks left by legacy data or manual edits,
 				// keeping absent (undefined) and explicit empty-string semantics intact.
 				if (typeof entry.assignerDepartment === "string") {
