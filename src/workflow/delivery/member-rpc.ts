@@ -48,7 +48,7 @@ export interface MemberRpcHooks {
 
 /** Writes a manager-side receipt into the department handover book; returns whether a writable department was actually found. */
 function persistManagerReceipt(host: RuntimeHost, member: Member, payload: string, silent: boolean): boolean {
-	const department = member.department;
+	const department = departmentOf(member);
 	if (!department) return false;
 	return host.queueHandover(
 		department,
