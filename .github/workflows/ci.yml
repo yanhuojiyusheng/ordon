@@ -23,3 +23,8 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Offline TUI self-check
+        run: python3 scripts/e2e-tui.py --selfcheck
