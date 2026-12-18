@@ -5,6 +5,7 @@ import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { departmentBy, departmentOf, membersOf } from "../../src/team/department.js";
 import { ensureDirs, loadTeam, restoreMember } from "../../src/team/team.js";
+import { StewardRuntime } from "../../src/workflow/runtime.js";
 
 /**
  * A legacy recall snapshot may keep leading/trailing spaces in `member.department`
@@ -16,13 +17,17 @@ afterEach(() => {
 	while (dirs.length > 0) rmSync(dirs.pop() as string, { recursive: true, force: true });
 });
 
-function legacyTeam(raw: unknown) {
+function legacyPaths(raw: unknown) {
 	const dir = mkdtempSync(join(tmpdir(), "steward-recall-dept-"));
 	dirs.push(dir);
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	writeFileSync(paths.team, `${JSON.stringify(raw, null, "\t")}\n`, "utf8");
-	return loadTeam(paths);
+	return { dir, paths };
+}
+
+function legacyTeam(raw: unknown) {
+	return loadTeam(legacyPaths(raw).paths);
 }
 
 const recalled = (name: string, role: "manager" | "worker" | "explorer", department: string, deadline = Date.now() + 60_000) => ({
@@ -97,6 +102,50 @@ it("restoreMember keeps the sitting manager when a legacy padded department mana
 	expect(restored.role).toBe("worker");
 	expect(departmentBy(team, "Research")?.manager).toBe("m2");
 	expect(membersOf(team, "Research").map((member) => member.name).sort()).toEqual(["lead", "m2"]);
+});
+
+it("whole-department recall matches a legacy padded recall department and restores the canonical department", async () => {
+	const { dir, paths } = legacyPaths({
+		departments: [{ name: "Research" }],
+		members: {},
+		recalls: [recalled("lead", "manager", " Research "), recalled("w1", "worker", " Research ")],
+	});
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		const result = await runtime.recall("Research", { department: true });
+		expect(result.ok, result.message).toBe(true);
+		const team = loadTeam(paths);
+		expect(team.members.lead?.department).toBe("Research");
+		expect(team.members.w1?.department).toBe("Research");
+		expect(team.departments.map((dept) => dept.name)).toEqual(["Research"]);
+		expect(departmentBy(team, "Research")?.manager).toBe("lead");
+	} finally {
+		runtime.stop();
+	}
+});
+
+it("whole-department recall recreates missing legacy departments under canonical names with the temporary flag intact", async () => {
+	const { dir, paths } = legacyPaths({
+		departments: [],
+		members: {},
+		recalls: [
+			{ ...recalled("t1", "worker", " Temp Squad "), departmentTemporary: true },
+			recalled("p1", "worker", " Night Ops "),
+		],
+	});
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {}, onChange: () => {} });
+	try {
+		expect((await runtime.recall("Temp Squad", { department: true })).ok).toBe(true);
+		expect((await runtime.recall("Night Ops", { department: true })).ok).toBe(true);
+		const team = loadTeam(paths);
+		expect(team.members.t1?.department).toBe("Temp Squad");
+		expect(team.members.p1?.department).toBe("Night Ops");
+		expect(team.departments.map((dept) => dept.name).sort()).toEqual(["Night Ops", "Temp Squad"]);
+		expect(departmentBy(team, "Temp Squad")?.temporary).toBe(true);
+		expect(departmentBy(team, "Night Ops")?.temporary).toBeUndefined();
+	} finally {
+		runtime.stop();
+	}
 });
 
 it("restoreMember checks explorer uniqueness against the canonical department for legacy padded names", () => {
