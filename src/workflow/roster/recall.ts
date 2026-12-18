@@ -712,7 +712,7 @@ export function recallsForHost(
 	return recallsOf(host.team).map((entry) => ({
 		name: entry.name,
 		codename: entry.member.codename,
-		department: entry.member.department ?? "",
+		department: departmentOf(entry.member),
 		deadline: entry.deadline,
 		reason: entry.reason,
 	}));

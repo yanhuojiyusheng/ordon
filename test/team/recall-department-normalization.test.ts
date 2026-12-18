@@ -5,7 +5,9 @@ import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { departmentBy, departmentOf, membersOf } from "../../src/team/department.js";
 import { ensureDirs, loadTeam, restoreMember } from "../../src/team/team.js";
+import { recallsForHost } from "../../src/workflow/roster/recall.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
+import type { RuntimeHost } from "../../src/workflow/runtime-types.js";
 
 /**
  * A legacy recall snapshot may keep leading/trailing spaces in `member.department`
@@ -146,6 +148,19 @@ it("whole-department recall recreates missing legacy departments under canonical
 	} finally {
 		runtime.stop();
 	}
+});
+
+it("recallsForHost trims a legacy padded recall department and keeps the empty-department semantics", () => {
+	const team = legacyTeam({
+		departments: [{ name: "Research" }],
+		members: {},
+		recalls: [recalled("w1", "worker", " Research "), recalled("d1", "worker", "   ")],
+	});
+	const host = { reload: () => {}, team } as unknown as RuntimeHost;
+
+	const list = recallsForHost(host);
+	expect(list.find((entry) => entry.name === "w1")?.department).toBe("Research");
+	expect(list.find((entry) => entry.name === "d1")?.department).toBe("");
 });
 
 it("restoreMember checks explorer uniqueness against the canonical department for legacy padded names", () => {
