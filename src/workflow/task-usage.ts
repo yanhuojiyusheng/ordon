@@ -100,8 +100,13 @@ export function aggregatePreCrashTraceUsage(
 ): RehydratedTraceTask | undefined {
 	const matched: TokenTraceRecord[] = [];
 	const lowerBound = filter.createdAt !== undefined && filter.createdAt > 0 ? filter.createdAt - 5_000 : 0;
+	const filterMember = filter.member.trim();
+	const filterTaskId = filter.taskId.trim();
 	for (const rec of traces) {
-		if (!rec || rec.agent?.name !== filter.member || rec.taskId !== filter.taskId) continue;
+		if (!rec) continue;
+		const memberName = typeof rec.agent?.name === "string" ? rec.agent.name.trim() : "";
+		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		if (!memberName || memberName !== filterMember || taskId !== filterTaskId) continue;
 		if (rec.agent.generation !== undefined && rec.agent.generation !== filter.generation) continue;
 		const ts = typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts > 0 ? rec.ts : 0;
 		if (!ts) continue;

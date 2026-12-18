@@ -422,14 +422,15 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 
 	const rawAgent = obj.agent as Record<string, unknown> | undefined;
 	if (!rawAgent || typeof rawAgent !== "object") return undefined;
-	const agentName = typeof rawAgent.name === "string" && rawAgent.name ? rawAgent.name : "";
+	const agentName = typeof rawAgent.name === "string" ? rawAgent.name.trim() : "";
 	if (!agentName) return undefined;
 	const role = isRole(rawAgent.role) ? rawAgent.role : "worker";
+	const rawCodename = typeof rawAgent.codename === "string" ? rawAgent.codename.trim() : "";
 	const agent: TokenTraceAgent = {
 		name: agentName,
-		codename: typeof rawAgent.codename === "string" && rawAgent.codename ? rawAgent.codename : agentName,
+		codename: rawCodename || agentName,
 		role,
-		department: typeof rawAgent.department === "string" ? rawAgent.department : "",
+		department: typeof rawAgent.department === "string" ? rawAgent.department.trim() : "",
 		...(typeof rawAgent.generation === "number" && Number.isFinite(rawAgent.generation)
 			? { generation: rawAgent.generation }
 			: {}),
@@ -466,7 +467,7 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 			argsChars: num(tc.argsChars),
 			...(typeof tc.target === "string" && tc.target ? { target: tc.target } : {}),
 			...(typeof tc.reportKind === "string" && tc.reportKind ? { reportKind: tc.reportKind } : {}),
-			...(typeof tc.taskId === "string" && tc.taskId ? { taskId: tc.taskId } : {}),
+			...(typeof tc.taskId === "string" && tc.taskId.trim() ? { taskId: tc.taskId.trim() } : {}),
 			...(typeof tc.subAction === "string" && tc.subAction && tc.subAction.length <= 32 ? { subAction: tc.subAction } : {}),
 		});
 	}
@@ -523,12 +524,13 @@ function normalizeRecord(raw: unknown): TokenTraceRecord | undefined {
 				}
 			: undefined;
 
+	const taskId = typeof obj.taskId === "string" ? obj.taskId.trim() : "";
 	return {
 		version: 1,
 		kind,
 		ts,
 		agent,
-		...(typeof obj.taskId === "string" && obj.taskId ? { taskId: obj.taskId } : {}),
+		...(taskId ? { taskId } : {}),
 		...(typeof obj.sessionId === "string" && obj.sessionId ? { sessionId: obj.sessionId } : {}),
 		...(typeof obj.turnIndex === "number" && Number.isFinite(obj.turnIndex) ? { turnIndex: obj.turnIndex } : {}),
 		...(model && (model.provider || model.id || model.thinkingLevel) ? { model } : {}),
@@ -906,6 +908,10 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 	const misses: CacheMissEvent[] = [];
 
 	for (const r of records) {
+		const agentName = typeof r.agent?.name === "string" ? r.agent.name.trim() : "";
+		const rawCodename = typeof r.agent?.codename === "string" ? r.agent.codename.trim() : "";
+		const agentCodename = rawCodename || agentName;
+		const agentDepartment = typeof r.agent?.department === "string" ? r.agent.department.trim() : "";
 		const isTurn = r.kind === "turn";
 		if (isTurn) turns += 1;
 		else if (r.kind === "tool_usage") toolUsages += 1;
@@ -983,13 +989,13 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 		}
 
 		// 3) Aggregate by member and role
-		let agentAcc = agentMap.get(r.agent.name);
+		let agentAcc = agentMap.get(agentName);
 		if (!agentAcc) {
 			agentAcc = {
-				name: r.agent.name,
-				codename: r.agent.codename,
+				name: agentName,
+				codename: agentCodename,
 				role: r.agent.role,
-				department: r.agent.department,
+				department: agentDepartment,
 				turns: 0,
 				otherRecords: 0,
 				usage: emptyUsageTotals(),
@@ -1002,11 +1008,11 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 				biliTurns: 0,
 				modelCounts: new Map(),
 			};
-			agentMap.set(r.agent.name, agentAcc);
+			agentMap.set(agentName, agentAcc);
 		}
-		agentAcc.codename = r.agent.codename || agentAcc.codename;
+		agentAcc.codename = agentCodename || agentAcc.codename;
 		agentAcc.role = r.agent.role;
-		agentAcc.department = r.agent.department;
+		agentAcc.department = agentDepartment;
 		if (isTurn) agentAcc.turns += 1;
 		else agentAcc.otherRecords += 1;
 		addUsageTotals(agentAcc.usage, r.usage);
@@ -1036,7 +1042,7 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 			};
 			roleMap.set(r.agent.role, roleAcc);
 		}
-		roleAcc.agentNames.add(r.agent.name);
+		roleAcc.agentNames.add(agentName);
 		if (isTurn) roleAcc.turns += 1;
 		addUsageTotals(roleAcc.usage, r.usage);
 		roleAcc.cost += num(r.usage.cost);
@@ -1131,12 +1137,12 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 					edgeKind = tc.reportKind ? `report:${tc.reportKind}` : "report";
 				}
 				if (edgeTarget) {
-					const eKey = `${r.agent.name}->${edgeTarget}::${edgeKind}`;
+					const eKey = `${agentName}->${edgeTarget}::${edgeKind}`;
 					let edgeAcc = edgeMap.get(eKey);
 					if (!edgeAcc) {
 						edgeAcc = {
-							from: r.agent.name,
-							fromLabel: r.agent.codename,
+							from: agentName,
+							fromLabel: agentCodename,
 							to: edgeTarget,
 							kind: edgeKind,
 							count: 0,
@@ -1188,8 +1194,8 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 
 			misses.push({
 				ts: r.ts,
-				agentName: r.agent.name,
-				codename: r.agent.codename,
+				agentName,
+				codename: agentCodename,
 				role: r.agent.role,
 				...(modelLabel ? { model: modelLabel } : {}),
 				cause,
