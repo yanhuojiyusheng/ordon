@@ -1,7 +1,7 @@
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { loadTeam } from "../../src/team/team.ts";
-import { readHandover } from "../../src/workflow/handover.ts";
+import { handoverFile, readHandover } from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { freshProject, trackRuntime } from "../helpers/fixture.ts";
 import { runtimeInternals } from "../workflow/_ledger-fixture.ts";
@@ -168,8 +168,10 @@ it("persists pause handover under the canonical Research key for a legacy padded
 	rt.tracker.begin("w1");
 	const paused = await rt.pauseWork("handover test");
 	expect(paused.ok, paused.message).toBe(true);
-	expect(readHandover(paths, " Research ")).toEqual([]);
+	const rawBook = JSON.parse(readFileSync(handoverFile(paths), "utf8")) as { departments?: Record<string, unknown> };
+	expect(Object.keys(rawBook.departments ?? {}), "raw handover book must persist only the canonical department key").toEqual(["Research"]);
 	const stored = readHandover(paths, "Research");
 	expect(stored).toHaveLength(1);
+	expect(readHandover(paths, " Research "), "reading through a legacy padded name normalizes to the same canonical book").toEqual(stored);
 	expect(stored[0]?.text).toContain("paused handover receipt");
 });

@@ -5,10 +5,10 @@
  * boundary trims it while preserving absent/empty-string semantics, including the v1 snapshot migration path.
  */
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { readHandover } from "../../src/workflow/handover.ts";
+import { handoverFile, readHandover } from "../../src/workflow/handover.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedgerState, readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
@@ -167,7 +167,8 @@ it("whitespace assignerDepartment lands a vacant-department report in the canoni
 			!inserts.some((item) => item.name === "lead"),
 			`demoted lead must not receive the report: ${JSON.stringify(inserts)}`,
 		).toBe(true);
-		expect(readHandover(paths, " Research "), "no handover entry may use the padded department key").toHaveLength(0);
+		const rawBook = JSON.parse(readFileSync(handoverFile(paths), "utf8")) as { departments?: Record<string, { items?: Array<{ taskId?: string }> }> };
+		expect(Object.keys(rawBook.departments ?? {}), "no handover entry may use the padded department key").not.toContain(" Research ");
 		expect(
 			readHandover(paths, "Research").some((item) => item.taskId === "t-vacant"),
 			"vacant department report must land in the canonical Research handover book",
