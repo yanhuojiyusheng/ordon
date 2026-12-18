@@ -328,13 +328,14 @@ function snapshotUnmergedMessage(path: string, invalid: readonly string[]): stri
 }
 
 /**
- * Legacy runtimes and manual edits can leave surrounding whitespace in task identity fields
- * (`taskId`/`target`/`assigner`/`assignerDepartment`). Trim them at the parse boundary while preserving
- * absent (undefined) and explicit empty-string semantics, so rack get_task/wait checks match the canonical keys.
+ * Legacy runtimes and manual edits can leave surrounding whitespace in task and review identity fields
+ * (`taskId`/`target`/`assigner`/`assignerDepartment`/`reviewOf`/`reviewVerdict` identity fields). Trim them at
+ * the parse boundary while preserving absent (undefined) and explicit empty-string semantics, so rack
+ * get_task/wait checks match the canonical keys.
  */
 function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
 	let normalized = record;
-	for (const field of ["taskId", "target", "assigner"] as const) {
+	for (const field of ["taskId", "target", "assigner", "reviewOf"] as const) {
 		const value = normalized[field];
 		if (typeof value === "string" && value.trim() !== value) {
 			normalized = { ...normalized, [field]: value.trim() };
@@ -347,6 +348,25 @@ function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
 		const cleaned = { ...normalized };
 		delete cleaned.assignerDepartment;
 		normalized = cleaned;
+	}
+	if (
+		normalized.reviewVerdict &&
+		typeof normalized.reviewVerdict === "object" &&
+		!Array.isArray(normalized.reviewVerdict)
+	) {
+		let verdict = normalized.reviewVerdict;
+		let changed = false;
+		for (const field of ["reviewer", "reviewerLabel", "reviewTaskId", "summary", "reportPath"] as const) {
+			const value = verdict[field];
+			if (typeof value === "string" && value.trim() !== value) {
+				if (!changed) {
+					verdict = { ...verdict };
+					changed = true;
+				}
+				verdict[field] = value.trim();
+			}
+		}
+		if (changed) normalized = { ...normalized, reviewVerdict: verdict };
 	}
 	return normalized;
 }
@@ -707,7 +727,13 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 				(rec.reportedDone !== true &&
 					typeof rec.lastReportText === "string" &&
 					/^Failed:/i.test(rec.lastReportText.trim())));
-		if (rec.reviewOf && state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+		if (
+			typeof rec.reviewOf === "string" &&
+			rec.reviewOf.trim() &&
+			state === "pending_review" &&
+			rec.reportedDone === true &&
+			!isFailedPending
+		) {
 			continue;
 		}
 		const label =
@@ -1445,7 +1471,11 @@ export function readMemberTasksFromDisk(
 				? `\nDepends on: ${formatDependencySummary(foundDeps)}${found.waitingDependency ? (foundDepBlock ? ` (BLOCKED: ${foundDepBlock.reason})` : " (waiting)") : " (satisfied)"}`
 				: "";
 			const activeReviewers = delegated.filter(
-				(r) => r.reviewOf === found.taskId && (r.state === "active" || r.state === "queued" || !r.state) && r.reportedDone !== true,
+				(r) =>
+					typeof r.reviewOf === "string" &&
+					r.reviewOf.trim() === found.taskId &&
+					(r.state === "active" || r.state === "queued" || !r.state) &&
+					r.reportedDone !== true,
 			);
 			const reviewStatusLine =
 				activeReviewers.length > 0
@@ -1453,6 +1483,7 @@ export function readMemberTasksFromDisk(
 					: found.reviewVerdict &&
 						  typeof found.reviewVerdict.status === "string" &&
 						  typeof found.reviewVerdict.reviewer === "string" &&
+						  found.reviewVerdict.reviewer.trim() &&
 						  (found.reviewVerdict.forVersion === undefined ||
 								found.deliverableVersion === undefined ||
 								found.reviewVerdict.forVersion === found.deliverableVersion)
