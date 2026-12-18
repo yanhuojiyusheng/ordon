@@ -118,4 +118,70 @@ describe("member profile cold-start metrics backfill", () => {
 		expect(yan.tokenSamples).toEqual([4_200]);
 		expect(yan.recentTasks[0]).toMatchObject({ taskId: "t-fold", durationMs: 42_000, tokens: 4_200 });
 	});
+
+	it("normalizes padded codename and department so legacy detail and rollup rows deduplicate cleanly", () => {
+		const { paths } = freshProject("profile-backfill-padded-identity");
+		appendDoneHistory(paths, "t-pad-detail", "yan");
+		appendDoneHistory(paths, "t-pad-rollup", "yan");
+
+		const legacyDetailRow = metricRow({
+			taskId: " t-pad-detail ",
+			member: " yan ",
+			codename: "  Yan  ",
+			department: "  Research  ",
+			durationMs: 12_000,
+			usage: { input: 600, output: 200, cacheRead: 0, cacheWrite: 0, total: 800 },
+		});
+		const canonicalDetailRow = metricRow({
+			taskId: "t-pad-detail",
+			member: "yan",
+			codename: "Yan",
+			department: "Research",
+			durationMs: 12_000,
+			usage: { input: 600, output: 200, cacheRead: 0, cacheWrite: 0, total: 800 },
+		});
+		const blankCodenameDetailRow = metricRow({
+			taskId: "t-pad-rollup",
+			member: "yan",
+			codename: "   ",
+			department: "Research",
+			durationMs: 18_000,
+			usage: { input: 900, output: 300, cacheRead: 0, cacheWrite: 0, total: 1_200 },
+		});
+		writeFileSync(legacyLogFile(paths, "metrics.jsonl"), `${JSON.stringify(legacyDetailRow)}\n`, "utf8");
+		writeFileSync(
+			paths.metrics,
+			`${JSON.stringify(canonicalDetailRow)}\n${JSON.stringify(blankCodenameDetailRow)}\n`,
+			"utf8",
+		);
+		writeFileSync(
+			join(paths.logs, "metrics-rollup.json"),
+			`${JSON.stringify({
+				version: 1,
+				tasks: [
+					{
+						taskId: " t-pad-rollup ",
+						member: " yan ",
+						codename: " yan ",
+						role: "worker",
+						department: "  Research  ",
+						status: "done",
+						startedAt: 1_000,
+						finishedAt: 11_000,
+						durationMs: 18_000,
+						usage: { input: 900, output: 300, cacheRead: 0, cacheWrite: 0, total: 1_200 },
+						cost: 0.01,
+						retries: 0,
+					},
+				],
+			})}\n`,
+			"utf8",
+		);
+
+		const storage = profileStorageOf(paths);
+		const store = readMemberProfiles(storage.profilesPath, storage.historyPaths, { metricsPaths: storage.metricsPaths });
+		const yan = store.profiles[profileKey("yan", 1)]!;
+		expect(yan.durationSamples).toEqual([12_000, 18_000]);
+		expect(yan.tokenSamples).toEqual([800, 1_200]);
+	});
 });

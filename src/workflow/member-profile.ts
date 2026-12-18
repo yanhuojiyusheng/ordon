@@ -799,6 +799,7 @@ function readMetricRowsForBackfill(file: string): BackfillMetricRound[] {
 			if (!taskId || !member) continue;
 			const startedAt = backfillNum(raw.startedAt);
 			const finishedAt = Math.max(startedAt, backfillNum(raw.finishedAt));
+			const codename = typeof raw.codename === "string" ? raw.codename.trim() : "";
 			const title = typeof raw.title === "string" ? redactCommandSecrets(raw.title).trim() : "";
 			const parentTaskId = typeof raw.parentTaskId === "string" ? raw.parentTaskId.trim() : "";
 			const rootTaskId = typeof raw.rootTaskId === "string" ? raw.rootTaskId.trim() : "";
@@ -807,9 +808,9 @@ function readMetricRowsForBackfill(file: string): BackfillMetricRound[] {
 			rows.push({
 				taskId,
 				member,
-				codename: typeof raw.codename === "string" && raw.codename ? raw.codename : member,
+				codename: codename || member,
 				role: backfillRole(raw.role),
-				department: typeof raw.department === "string" ? raw.department : "",
+				department: typeof raw.department === "string" ? raw.department.trim() : "",
 				status: backfillStatus(raw.status),
 				startedAt,
 				finishedAt,
@@ -860,6 +861,7 @@ function readRollupRowsForBackfill(file: string): BackfillMetricRound[] {
 		const taskId = raw.taskId.trim();
 		const startedAt = backfillNum(raw.startedAt);
 		const finishedAt = Math.max(startedAt, backfillNum(raw.finishedAt));
+		const codename = typeof raw.codename === "string" ? raw.codename.trim() : "";
 		const title = typeof raw.title === "string" ? redactCommandSecrets(raw.title).trim() : "";
 		const parentTaskId = typeof raw.parentTaskId === "string" ? raw.parentTaskId.trim() : "";
 		const rootTaskId = typeof raw.rootTaskId === "string" ? raw.rootTaskId.trim() : "";
@@ -867,9 +869,9 @@ function readRollupRowsForBackfill(file: string): BackfillMetricRound[] {
 		rows.push({
 			taskId,
 			member,
-			codename: typeof raw.codename === "string" && raw.codename ? raw.codename : member,
+			codename: codename || member,
 			role: backfillRole(raw.role),
-			department: typeof raw.department === "string" ? raw.department : "",
+			department: typeof raw.department === "string" ? raw.department.trim() : "",
 			status: backfillStatus(raw.status),
 			startedAt,
 			finishedAt,
