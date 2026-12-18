@@ -450,6 +450,8 @@ function parseHistoryLine(raw: string): Partial<DiskHistoryParent> | undefined {
 }
 
 function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
+	const wantedId = parentId.trim();
+	if (!wantedId) return undefined;
 	const candidates = [join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")];
 	for (const file of candidates) {
 		if (!existsSync(file)) continue;
@@ -459,9 +461,11 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 				const raw = lines[i]?.trim();
 				if (!raw) continue;
 				const parsed = parseHistoryLine(raw);
-				if (parsed?.taskId === parentId) {
+				// Legacy history rows may carry padded taskId values: compare on the trimmed canonical id and return it too.
+				const parsedId = typeof parsed?.taskId === "string" ? parsed.taskId.trim() : "";
+				if (parsed && parsedId && parsedId === wantedId) {
 					return {
-						taskId: parsed.taskId,
+						taskId: parsedId,
 						target: typeof parsed.target === "string" ? parsed.target : undefined,
 						assigner: typeof parsed.assigner === "string" ? parsed.assigner : undefined,
 						assignerLabel: typeof parsed.assignerLabel === "string" ? parsed.assignerLabel : undefined,
