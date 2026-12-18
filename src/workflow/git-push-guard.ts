@@ -11,7 +11,9 @@
  *   `--config-env`, `--exec-path`, ...) and no-value global options (`--no-pager`, `--bare`, `-p`,
  *   `--paginate`, `--no-replace-objects`, `--literal-pathspecs`, ...) in any combination;
  * - rewritten command names and subcommands (`/usr/bin/git`, `C:\Program Files\Git\bin\git.exe`,
- *   `git.exe`, `"git"`, `'git'`, `"gi"t`, `g\it`, `git "push"`, `git p\ush`);
+ *   `git.exe`, `"git"`, `'git'`, `"gi"t`, `g\it`, `git "push"`, `git p\ush`), plus ANSI-C
+ *   quoting (`$'git'`, `$'p\x75sh'` with escape decoding) and locale quoting (`$"push"`), including
+ *   concatenated fragments (`g$'it'`, `g$"it"`);
  * - leading env assignments and wrapper prefixes (`KEY=VAL`, `env`, `env -u FOO`, `command -p`,
  *   `exec`, `nohup`, `sudo ...`, `time`, `timeout`, `nice`, `setsid`, `stdbuf`, `ionice`, `xargs`,
  *   `chrt`, `taskset`, `watch`), `find -exec`/`-execdir`/`-ok`/`-okdir`, compound commands separated
@@ -108,6 +110,87 @@ function coalesceWindowsGitPaths(command: string): string {
 	);
 }
 
+/** Given the index of the opening `'` of an ANSI-C string, return the index of its closing `'` (or `input.length` if unterminated). */
+function findAnsiCQuoteEnd(input: string, quoteIndex: number): number {
+	for (let i = quoteIndex + 1; i < input.length; i++) {
+		const ch = input[i]!;
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") return i;
+	}
+	return input.length;
+}
+
+/**
+ * Decode bash `$'…'` ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn` octal, `\n\t\r`, `\\`, `\'`,
+ * ...) for guard matching; unknown escapes keep both bytes the way bash does.
+ */
+function decodeAnsiCEscapes(content: string): string {
+	let out = "";
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i]!;
+		if (ch !== "\\") {
+			out += ch;
+			continue;
+		}
+		const next = content[i + 1];
+		if (next === undefined) {
+			out += "\\";
+			break;
+		}
+		const simple: Record<string, string> = {
+			a: "\x07",
+			b: "\b",
+			e: "\x1b",
+			E: "\x1b",
+			f: "\f",
+			n: "\n",
+			r: "\r",
+			t: "\t",
+			v: "\v",
+			"\\": "\\",
+			"'": "'",
+			'"': '"',
+			"?": "?",
+		};
+		if (simple[next] !== undefined) {
+			out += simple[next];
+			i += 1;
+			continue;
+		}
+		if (next === "x" || next === "u" || next === "U") {
+			const max = next === "x" ? 2 : next === "u" ? 4 : 8;
+			const digits = content
+				.slice(i + 2)
+				.match(/^[0-9a-fA-F]+/)?.[0]
+				?.slice(0, max);
+			if (digits) {
+				const code = Number.parseInt(digits, 16);
+				if (code <= 0x10ffff) {
+					out += String.fromCodePoint(code);
+					i += 1 + digits.length;
+					continue;
+				}
+			}
+			out += "\\" + next;
+			i += 1;
+			continue;
+		}
+		if (/[0-7]/.test(next)) {
+			const digits = content.slice(i + 1).match(/^[0-7]+/)?.[0].slice(0, 3) ?? "";
+			out += String.fromCodePoint(Number.parseInt(digits, 8));
+			i += digits.length;
+			continue;
+		}
+		// Unknown escape: bash keeps both bytes literally.
+		out += "\\" + next;
+		i += 1;
+	}
+	return out;
+}
+
 /** Extract the balanced `$(...)` body starting right after `$(`; returns the inner text and the index just past `)`. */
 function extractParenSubstitution(input: string, from: number): { inner: string; end: number } {
 	let depth = 1;
@@ -125,6 +208,11 @@ function extractParenSubstitution(input: string, from: number): { inner: string;
 		}
 		if (quote === 2) {
 			if (ch === '"') quote = 0;
+			continue;
+		}
+		if (ch === "$" && next === "'") {
+			const end = findAnsiCQuoteEnd(input, i + 1);
+			i = end < input.length ? end : input.length - 1;
 			continue;
 		}
 		if (ch === "'") {
@@ -177,6 +265,14 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 		if (quote === 1) {
 			current += ch;
 			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (quote === 0 && ch === "$" && next === "'") {
+			// ANSI-C strings keep backslash-escaped quotes inside and never contain live substitutions or separators.
+			const end = findAnsiCQuoteEnd(input, i + 1);
+			const sliceEnd = end < input.length ? end + 1 : input.length;
+			current += input.slice(i, sliceEnd);
+			i = end < input.length ? end : input.length - 1;
 			continue;
 		}
 		if (ch === "\\" && next !== undefined) {
@@ -267,6 +363,20 @@ function tokenizeSegment(segment: string): string[] {
 			}
 			if (ch === '"') quote = 0;
 			else current += ch;
+			continue;
+		}
+		if (ch === "$" && next === "'") {
+			const end = findAnsiCQuoteEnd(segment, i + 1);
+			current += decodeAnsiCEscapes(segment.slice(i + 2, end));
+			inToken = true;
+			i = end < segment.length ? end : segment.length - 1;
+			continue;
+		}
+		if (ch === "$" && next === '"') {
+			// Bash locale strings `$"…"` are double quotes with a translation layer; the `$` disappears from the word.
+			quote = 2;
+			inToken = true;
+			i++;
 			continue;
 		}
 		if (ch === "\\") {
