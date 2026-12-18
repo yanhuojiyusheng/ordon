@@ -1129,6 +1129,32 @@ function extractConflictFilesFromGitError(cwd: string, err: unknown): string[] {
 	return [...files].sort();
 }
 
+const OVERLAY_PATH_CONFLICT_CODES = new Set(["EEXIST", "ENOTDIR", "EISDIR"]);
+
+/**
+ * Whether writing to `dst` would require replacing an existing non-directory (file or symlink)
+ * ancestor inside `root` with a directory (a file↔directory path conflict).
+ */
+function overlayPathHasNonDirectoryAncestor(root: string, dst: string): boolean {
+	let current = dirname(dst);
+	while (current !== root && isPathWithinRoot(root, current)) {
+		try {
+			if (!lstatSync(current).isDirectory()) return true;
+		} catch {
+			// Missing intermediate ancestor: keep checking higher segments.
+		}
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return false;
+}
+
+function isOverlayPathConflictError(err: unknown): boolean {
+	const code = (err as NodeJS.ErrnoException | undefined)?.code;
+	return typeof code === "string" && OVERLAY_PATH_CONFLICT_CODES.has(code);
+}
+
 /**
  * Create an ephemeral detached worktree at the latest target base HEAD, trial-merge the frozen
  * task worktree's committed + uncommitted + untracked changes without mutating either the main
@@ -1271,6 +1297,8 @@ export async function runIntegrationCandidateChecks(
 							if (!dstStat.isSymbolicLink() || readlinkSync(dst) !== linkTarget) {
 								conflicts.push(rel);
 							}
+						} else if (overlayPathHasNonDirectoryAncestor(dstRoot, dst)) {
+							conflicts.push(rel);
 						} else {
 							mkdirSync(dirname(dst), { recursive: true });
 							symlinkSync(linkTarget, dst);
@@ -1284,11 +1312,14 @@ export async function runIntegrationCandidateChecks(
 							conflicts.push(rel);
 							continue;
 						}
+					} else if (overlayPathHasNonDirectoryAncestor(dstRoot, dst)) {
+						conflicts.push(rel);
 					} else {
 						mkdirSync(dirname(dst), { recursive: true });
 						copyFileSync(src, dst);
 					}
-				} catch {
+				} catch (err) {
+					if (isOverlayPathConflictError(err)) conflicts.push(rel);
 					// Ignore unreadable ephemeral files.
 				}
 			}
