@@ -313,18 +313,24 @@ export function writeNoteFile(filePath: string, content: string): void {
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	replaceFileAtomic(tmp, filePath, (tmpPath) => {
-		writeFileSync(tmpPath, content, "utf8");
+		writeFileSync(tmpPath, normalizeNoteLineEndings(content), "utf8");
 	});
 }
 
 const NUMBERED_NOTE_ITEM_RE = /^(\d+)\. (.*)$/;
 
+/** Normalize CRLF, lone CR, and Unicode line/paragraph separators to `\n` so note parsing and numbered rendering share one line model. */
+function normalizeNoteLineEndings(text: string): string {
+	return text.replace(/\r\n?|[\u2028\u2029]/g, "\n");
+}
+
 /** Format one numbered note item (`1. ...`), indenting continuation lines so embedded sub-lists never collide with top-level numbering. */
 function formatSingleNumberedNote(index: number, entry: string): string {
 	const prefix = `${index}. `;
-	if (!entry.includes("\n")) return `${prefix}${entry}`;
+	const normalized = normalizeNoteLineEndings(entry);
+	if (!normalized.includes("\n")) return `${prefix}${normalized}`;
 	const indent = " ".repeat(prefix.length);
-	const lines = entry.split("\n");
+	const lines = normalized.split("\n");
 	return `${prefix}${lines[0]}\n${lines.slice(1).map((line) => (line.length > 0 ? `${indent}${line}` : "")).join("\n")}`;
 }
 
@@ -344,7 +350,7 @@ export function formatNumberedNotes(entries: readonly string[], trimmed = false)
  * 3) Plain unnumbered text (e.g. written by `mode: "replace"`), treated as a single entry.
  */
 export function parseNoteEntries(raw: string): string[] {
-	const normalized = raw.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+	const normalized = normalizeNoteLineEndings(raw).replace(/^\n+|\n+$/g, "");
 	if (!normalized.trim()) return [];
 	const lines = normalized.split("\n");
 	while (lines.length > 0 && lines[0]!.trim() === NOTES_TRIM_NOTICE) lines.shift();
@@ -409,7 +415,7 @@ export function prependBoundedNoteEntries(
 	entry: string,
 	maxChars = MAX_NOTES_CHARS,
 ): { entries: string[]; trimmed: boolean; text: string } {
-	const cleanedEntry = entry.replace(/\r\n/g, "\n").replace(/^\n+|\n+$/g, "");
+	const cleanedEntry = normalizeNoteLineEndings(entry).replace(/^\n+|\n+$/g, "");
 	if (maxChars <= 0 || !cleanedEntry.trim()) {
 		return { entries: [], trimmed: false, text: "" };
 	}
@@ -426,7 +432,7 @@ export function prependBoundedNoteEntries(
 		clippedNewest = true;
 	}
 
-	const candidates = [newest, ...existing.filter((item) => item.trim().length > 0)];
+	const candidates = [newest, ...existing.map(normalizeNoteLineEndings).filter((item) => item.trim().length > 0)];
 	const renderWithNewline = (slice: readonly string[], withNotice: boolean): string => {
 		const body = formatNumberedNotes(slice, withNotice);
 		return body ? `${body}\n` : "";
