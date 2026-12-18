@@ -269,7 +269,7 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			const createTool = createCreateTaskTool(() => rt);
 			const resOverlap = await createTool.execute(
 				"c-1",
-				{ target: "w2", goal: "Touch other.ts too", writeScope: ["other.ts"], isolate: true },
+				{ target: "w2", goal: "Touch other.ts too", writeScope: ["other.ts"] },
 				undefined,
 				undefined,
 				fakeToolCtx(dir),

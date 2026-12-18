@@ -78,7 +78,7 @@ it("member RPC batch create_task: accepts empty-goal independent: true explorer 
 			"m-ct-batch-independent",
 			{
 				tasks: [
-					{ target: "qing", independent: true },
+					{ target: "qing", options: { independent: true } },
 					{ target: "w1" },
 				],
 			},
@@ -90,7 +90,7 @@ it("member RPC batch create_task: accepts empty-goal independent: true explorer 
 		expect(batch.isError, batchText).toBe(true);
 		expect(batchText).toContain("Batch create_task: 1/2 succeeded, 1 failed");
 		expect(batchText).toContain("OK Qing · taskId=");
-		expect(batchText).toContain("FAILED w1 · create_task requires a non-empty goal (or reviewOf / independent: true).");
+		expect(batchText).toContain("FAILED w1 · create_task requires a non-empty goal (or reviewOf / options.independent: true).");
 
 		const taskId = batchText.match(/taskId=(t-[a-z0-9-]+)/)?.[1];
 		expect(taskId).toBeTruthy();

@@ -230,8 +230,7 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 				{
 					target: "w1",
 					goal: "Refactor rework plan",
-					isolate: true,
-					writeScope: [{ path: "runtime-tasks.ts", symbols: ["TaskController.reworkTask"] }],
+					writeScope: ["runtime-tasks.ts#TaskController.reworkTask"],
 				},
 				undefined,
 				undefined,
@@ -245,8 +244,7 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 				{
 					target: "w2",
 					goal: "Add profile reset",
-					isolate: true,
-					writeScope: [{ path: "runtime-tasks.ts", symbols: ["resetMemberProfiles"] }],
+					writeScope: ["runtime-tasks.ts#resetMemberProfiles"],
 				},
 				undefined,
 				undefined,
@@ -265,8 +263,7 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 				{
 					target: "w3",
 					goal: "Fix rework edge case",
-					isolate: true,
-					writeScope: [{ path: "runtime-tasks.ts", symbols: ["reworkTask"] }],
+					writeScope: ["runtime-tasks.ts#reworkTask"],
 				},
 				undefined,
 				undefined,
@@ -284,7 +281,7 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 				"u1",
 				{
 					taskId: task2Id,
-					writeScope: [{ path: "runtime-tasks.ts", symbols: ["reworkTask"] }],
+					writeScope: ["runtime-tasks.ts#reworkTask"],
 				},
 				undefined,
 				undefined,
@@ -295,21 +292,21 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 			expect(updText).toContain("[Potential write overlap]");
 			expect(updText).toContain("[symbol: reworkTask]");
 
-			// readOnly: true with structured writeScope is rejected.
+			// readOnly: true with writeScope shorthand is rejected.
 			const roErr = await createTool.execute(
 				"c-ro",
 				{
 					target: "w1",
 					goal: "Analyze",
 					readOnly: true,
-					writeScope: [{ file: ".gitignore" }],
+					writeScope: ["file:.gitignore"],
 				},
 				undefined,
 				undefined,
 				ctx,
 			);
 			expect(roErr.isError).toBe(true);
-			expect((roErr.content[0] as { text: string }).text).toMatch(/readOnly.*writeScope/i);
+			expect((roErr.content[0] as { text: string }).text).toMatch(/writeScope.*read-only/i);
 		} finally {
 			release();
 			await rt.settlePending(5_000);

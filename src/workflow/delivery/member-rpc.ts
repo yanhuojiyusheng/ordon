@@ -3,7 +3,8 @@ import type { MemberRpcPayload, MemberRpcReply } from "../../rack/rack-protocol.
 import { authorize, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
-import type { TaskAcceptanceSpec } from "../acceptance.js";
+import type { AcceptanceIntegrationMode, AcceptanceReviewMode, TaskAcceptanceSpec } from "../acceptance.js";
+import { resolveCreateTaskDefaults } from "../../tools/create-task-schema.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
 import { hasWriteScopeEntries, type DismissedFinding, type WriteScopeEntry } from "../brief.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
@@ -1201,6 +1202,27 @@ export async function handleMemberDeptForHost(
 	if (!out.stale) await hooks.replyToManager(actor, out.text);
 }
 
+/** Auto-close a read-only `pending_review` followUpOf source task once manager dispatch settles (unless `keepSourceOpen: true`). */
+async function tryAutoCloseManagerFollowUpSource(
+	host: RuntimeHost,
+	actor: MemberIdentity,
+	sourceTaskId: string,
+): Promise<boolean> {
+	const rec = host.assignedTasks.get(sourceTaskId);
+	if (!rec || rec.state !== "pending_review") return false;
+	const wt = host.worktreeOf(sourceTaskId);
+	if (wt && !isDepartmentWorktree(wt)) return false;
+	try {
+		const res = await host.finishTask(actor.name, sourceTaskId, {
+			outcome: "done",
+			actorGeneration: actor.generation,
+		});
+		return res.ok;
+	} catch {
+		return false;
+	}
+}
+
 async function delegateSingleTask(
 	host: RuntimeHost,
 	actor: MemberIdentity,
@@ -1215,8 +1237,15 @@ async function delegateSingleTask(
 		followUpOf?: string;
 		findingRef?: string;
 		closeSource?: boolean;
+		keepSourceOpen?: boolean;
 		dependsOn?: TaskDependency[];
 		acceptance?: TaskAcceptanceSpec;
+		checks?: string[];
+		review?: AcceptanceReviewMode;
+		reviewer?: string;
+		autoRework?: false | number;
+		integration?: AcceptanceIntegrationMode;
+		applyDefaults?: boolean;
 		goal?: string;
 		files?: string[];
 		writeScope?: WriteScopeEntry[];
@@ -1234,40 +1263,83 @@ async function delegateSingleTask(
 	if (!target) {
 		return { ok: false, text: verdict.reason ?? "create_task refused" };
 	}
-	if (item.readOnly && item.isolate) {
-		return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
-	}
-	if (item.readOnly && hasWriteScopeEntries(item.writeScope)) {
-		return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
-	}
 	const reviewOf = item.reviewOf?.trim() || undefined;
 	const followUpOf = item.followUpOf?.trim() || undefined;
 	const findingRef = item.findingRef?.trim() || undefined;
 	const closeSource = item.closeSource === true;
 	const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
-	const acceptance = item.acceptance;
-	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || acceptance || item.files || item.writeScope || item.context || item.boundaries || item.verify || item.isolate || item.readOnly || item.independent || item.contextMode
+	const goal = item.goal ?? item.task ?? "";
+
+	let effectiveIsolate = item.isolate === true ? true : undefined;
+	let effectiveReadOnly = item.readOnly === true ? true : undefined;
+	let effectiveVerify = item.verify;
+	let effectiveAcceptance = item.acceptance;
+
+	if (item.applyDefaults) {
+		try {
+			const defaults = resolveCreateTaskDefaults(
+				{
+					target: item.target,
+					goal,
+					...(item.title !== undefined ? { title: item.title } : {}),
+					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
+					...(reviewOf ? { reviewOf } : {}),
+					...(followUpOf ? { followUpOf } : {}),
+					...(findingRef ? { findingRef } : {}),
+					...(item.keepSourceOpen ? { keepSourceOpen: true } : {}),
+					...(dependsOn ? { dependsOn } : {}),
+					...(item.files !== undefined ? { files: item.files } : {}),
+					...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
+					...(item.checks?.length ? { checks: item.checks } : {}),
+					...(item.context !== undefined ? { context: item.context } : {}),
+					...(item.isolate !== undefined ? { isolate: item.isolate } : {}),
+					...(item.readOnly ? { readOnly: true } : {}),
+					...(item.independent ? { independent: true } : {}),
+					...(item.contextMode ? { contextMode: item.contextMode } : {}),
+					...(item.review ? { review: item.review } : {}),
+					...(item.reviewer ? { reviewer: item.reviewer } : {}),
+					...(item.autoRework !== undefined ? { autoRework: item.autoRework } : {}),
+					...(item.integration ? { integration: item.integration } : {}),
+				},
+				{ isBossRoot: false, targetRole: target.role },
+			);
+			effectiveIsolate = defaults.isolate;
+			effectiveReadOnly = defaults.readOnly;
+			effectiveVerify = defaults.verify;
+			effectiveAcceptance = defaults.acceptance;
+		} catch (error) {
+			return { ok: false, text: (error as Error).message };
+		}
+	} else {
+		if (item.readOnly && item.isolate) {
+			return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
+		}
+		if (item.readOnly && hasWriteScopeEntries(item.writeScope)) {
+			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
+		}
+	}
+
+	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || effectiveAcceptance || item.files || item.writeScope || item.context || item.boundaries || effectiveVerify || effectiveIsolate || effectiveReadOnly || item.independent || item.contextMode
 		? {
 			...(item.title !== undefined ? { title: item.title } : {}),
 			...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
 			...(reviewOf ? { reviewOf } : {}),
 			...(followUpOf ? { followUpOf } : {}),
 			...(findingRef ? { findingRef } : {}),
-			...(closeSource ? { closeSource: true } : {}),
+			...(closeSource && !item.applyDefaults ? { closeSource: true } : {}),
 			...(dependsOn ? { dependsOn } : {}),
-			...(acceptance ? { acceptance } : {}),
+			...(effectiveAcceptance ? { acceptance: effectiveAcceptance } : {}),
 			files: item.files,
 			...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
 			context: item.context,
 			boundaries: item.boundaries,
-			verify: item.verify,
-			...(item.isolate ? { isolate: true } : {}),
-			...(item.readOnly ? { readOnly: true } : {}),
+			verify: effectiveVerify,
+			...(effectiveIsolate ? { isolate: true } : {}),
+			...(effectiveReadOnly ? { readOnly: true } : {}),
 			...(item.independent ? { independent: true } : {}),
 			...(item.contextMode ? { contextMode: item.contextMode } : {}),
 		}
 		: undefined;
-	const goal = item.goal ?? item.task ?? "";
 	const result = await host.createTask(target.name, goal, manager.name, undefined, brief, actor.generation);
 	const warn = result.warnings?.length ? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}` : "";
 	const parallel = result.parallelNotes?.length
@@ -1410,6 +1482,16 @@ export async function executeDelegateForHost(
 		}>(event.tasks.length);
 		const resolvedKeys = new Map<string, string>();
 		const failedKeys = new Map<string, string>();
+		const followUpTracker = new Map<string, { succeeded: number; failed: number; keepOpen: boolean }>();
+		const recordFollowUp = (item: { applyDefaults?: boolean; followUpOf?: string; keepSourceOpen?: boolean }, ok: boolean) => {
+			const src = item.applyDefaults ? item.followUpOf?.trim() : undefined;
+			if (!src) return;
+			const state = followUpTracker.get(src) ?? { succeeded: 0, failed: 0, keepOpen: false };
+			if (ok) state.succeeded += 1;
+			else state.failed += 1;
+			if (item.keepSourceOpen) state.keepOpen = true;
+			followUpTracker.set(src, state);
+		};
 		for (const i of plan.order) {
 			const rawItem = event.tasks[i]!;
 			const itemKey = rawItem.key?.trim() || undefined;
@@ -1421,12 +1503,14 @@ export async function executeDelegateForHost(
 				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: "", ok: false, text: "create_task requires a non-empty target." };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
+				recordFollowUp(rawItem, false);
 				continue;
 			}
 			if (!itemGoal.trim() && !itemReviewOf && !itemIndependent) {
-				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf / independent: true)." };
+				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf / options.independent: true)." };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
+				recordFollowUp(rawItem, false);
 				continue;
 			}
 			let failedUpstream: string | undefined;
@@ -1443,6 +1527,7 @@ export async function executeDelegateForHost(
 				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: `create_task skipped: ${failedUpstream}.` };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
+				recordFollowUp(rawItem, false);
 				continue;
 			}
 			const item = resolvedDeps ? { ...rawItem, dependsOn: resolvedDeps } : rawItem;
@@ -1473,6 +1558,7 @@ export async function executeDelegateForHost(
 					text: single.text,
 				};
 				resultsByIndex[i] = rec;
+				recordFollowUp(rawItem, rec.ok);
 				if (itemKey) {
 					if (rec.ok && rec.taskId) resolvedKeys.set(itemKey, rec.taskId);
 					else failedKeys.set(itemKey, rec.text);
@@ -1486,7 +1572,18 @@ export async function executeDelegateForHost(
 					text: `create_task failed: ${(error as Error).message}`,
 				};
 				resultsByIndex[i] = fail;
+				recordFollowUp(rawItem, false);
 				if (itemKey) failedKeys.set(itemKey, fail.text);
+			}
+		}
+		for (const [sourceId, state] of followUpTracker.entries()) {
+			if (state.succeeded > 0 && state.failed === 0 && !state.keepOpen) {
+				const closed = await tryAutoCloseManagerFollowUpSource(host, actor, sourceId);
+				if (closed) {
+					for (const rec of resultsByIndex) {
+						if (rec.ok && rec.followUpOf === sourceId) rec.sourceClosed = true;
+					}
+				}
 			}
 		}
 		const results = resultsByIndex;
@@ -1525,7 +1622,27 @@ export async function executeDelegateForHost(
 		};
 	}
 
-	return delegateSingleTask(host, actor, manager, team, event);
+	const singleReply = await delegateSingleTask(host, actor, manager, team, event);
+	if (
+		singleReply.ok &&
+		event.applyDefaults &&
+		event.followUpOf?.trim() &&
+		!event.keepSourceOpen &&
+		singleReply.details?.sourceClosed !== true
+	) {
+		const closed = await tryAutoCloseManagerFollowUpSource(host, actor, event.followUpOf.trim());
+		if (closed) {
+			return {
+				...singleReply,
+				text: singleReply.text.replace(
+					new RegExp(`(followUpOf=${event.followUpOf.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: \\([^)]*\\))?)`),
+					"$1, source closed",
+				),
+				details: { ...(singleReply.details ?? {}), sourceClosed: true },
+			};
+		}
+	}
+	return singleReply;
 }
 
 export async function handleDelegateForHost(

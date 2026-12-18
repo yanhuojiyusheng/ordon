@@ -405,7 +405,6 @@ it("dispatch warning: parallel write tasks declaring overlapping writeScope path
 			target: "w2",
 			goal: "refactor the workflow directory",
 			writeScope: ["src/workflow/"],
-			isolate: true,
 		}, undefined, undefined, toolCtx(dir));
 		expect(!toolRes.isError && detailOf(toolRes).status === "accepted", `the overlap warning should be a non-blocking acceptance: ${JSON.stringify(toolRes)}`).toBeTruthy();
 		expect(

@@ -473,7 +473,7 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		await hook(handlers, "cmd:steward")("start contract integrity check", ctx);
 		const created = await asTool(hook(handlers, "tool:create_task")).execute(
 			"c1",
-			{ target: "boss", goal: "migrate the export pipeline", files, context, boundaries: ["do not touch src/tui"], verify: "pnpm unit" },
+			{ target: "boss", goal: "migrate the export pipeline", files, checks: ["pnpm unit"], options: { context } },
 			undefined,
 			undefined,
 			ctx,
@@ -481,7 +481,7 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		expect(!created.isError, `create_task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
 		const rootId = String(created.details?.taskId);
 		const createdRec = ledgerRecord(rootId);
-		expect(JSON.stringify(createdRec?.brief), `a new ticket must persist the structured contract (goal verbatim): ${JSON.stringify(createdRec?.brief)}`).toBe(JSON.stringify({ goal: "migrate the export pipeline", files, context, boundaries: ["do not touch src/tui"], verify: "pnpm unit" }));
+		expect(JSON.stringify(createdRec?.brief), `a new ticket must persist the structured contract (goal verbatim): ${JSON.stringify(createdRec?.brief)}`).toBe(JSON.stringify({ goal: "migrate the export pipeline", files, context, verify: "pnpm unit" }));
 
 		// A real reload: after restarting the session the ledger is read back from tasks.json.
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
@@ -501,7 +501,7 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		expect(JSON.stringify(merged.brief?.files), `file names containing \"comma+space\" must not be split: ${JSON.stringify(merged.brief?.files)}`).toBe(JSON.stringify(files));
 		expect(merged.brief?.context, `a context with field-prefix lines must be kept verbatim: ${JSON.stringify(merged.brief?.context)}`).toBe(context);
 		expect(merged.text.includes(`- context: ${context}`), `the rendered body must carry the full context compactly and verbatim (field-prefix lines included): \n${merged.text}`).toBeTruthy();
-		expect(JSON.stringify(merged.brief?.boundaries), "untouched fields must not be lost").toBe(JSON.stringify(["do not touch src/tui"]));
+		expect(merged.brief?.verify, "untouched fields must not be lost").toBe("pnpm unit");
 
 		// goal carries its own newlines + a `- verify:`-style line and no optional entry at all: body parsing stops at the first line,
 		// so when context is changed locally the goal must be preserved wholesale (which is why goal is part of the structured contract).

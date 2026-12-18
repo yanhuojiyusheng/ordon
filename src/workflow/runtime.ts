@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
 	loadConfigForHost,
 	patchConfigFile,
@@ -3753,7 +3753,15 @@ export class StewardRuntime {
 			const srcDelPath = openSource ? openSource.deliverablePath : histSource!.deliverablePath;
 			const srcRepPath = openSource ? openSource.reportPath : histSource!.reportPath;
 			const primaryReport = srcDelPath && existsSync(srcDelPath) ? srcDelPath : srcRepPath && existsSync(srcRepPath) ? srcRepPath : undefined;
-			const relReport = primaryReport ? relative(this.cwd, primaryReport) || primaryReport : undefined;
+			const isIsolatedFollowUp =
+				!brief?.readOnly &&
+				(brief?.isolate === true ||
+					Boolean(this.team.members[resolved]?.role === "worker" && departmentOf(this.team.members[resolved]!)));
+			const reportPointer = primaryReport
+				? isIsolatedFollowUp
+					? primaryReport
+					: relative(this.cwd, primaryReport) || primaryReport
+				: undefined;
 
 			const inheritedFiles: string[] = [];
 			const addInheritedFile = (p: string | undefined, allowInternal = false) => {
@@ -3763,7 +3771,7 @@ export class StewardRuntime {
 				if (!allowInternal && /(?:^|\/)\.(?:pi\/)?steward(?:\/|$)/.test(trimmed.replace(/\\/g, "/"))) return;
 				inheritedFiles.push(trimmed);
 			};
-			if (relReport) addInheritedFile(relReport, true);
+			if (reportPointer) addInheritedFile(reportPointer, true);
 			const srcTouched = openSource ? openSource.deliverableTouchedFiles : histSource!.touchedFiles;
 			for (const p of (srcTouched ?? []).slice(0, 10)) addInheritedFile(p);
 			const srcBriefFiles = openSource
@@ -3791,7 +3799,7 @@ export class StewardRuntime {
 			}
 			const headerParts = [
 				`source="${srcTitle}" by ${srcAuthor}`,
-				...(relReport ? [`report=${relReport}`] : []),
+				...(reportPointer ? [`report=${reportPointer}`] : []),
 			];
 			const followUpHeader = `[Follow-up of ${followUpOfId}${findingRef ? ` (${findingRef})` : ""}] ${headerParts.join(" · ")}`;
 			const contextPieces = [
@@ -3812,6 +3820,27 @@ export class StewardRuntime {
 					closeSourceCandidateId = followUpOfId;
 				}
 			}
+		}
+
+		// For isolated write tasks, convert relative `.pi/steward/...` file pointers to main-repo absolute paths so
+		// workers inside a git worktree (where gitignored `.pi/steward/` does not exist) never hit ENOENT on first read.
+		const willIsolateWriteTask =
+			resolved !== "boss" &&
+			!effectiveBrief?.readOnly &&
+			(effectiveBrief?.isolate === true ||
+				Boolean(this.team.members[resolved]?.role === "worker" && departmentOf(this.team.members[resolved]!)));
+		if (willIsolateWriteTask && effectiveBrief?.files?.length) {
+			const resolvedFiles = effectiveBrief.files.map((raw) => {
+				const trimmed = raw.trim();
+				if (!trimmed || isAbsolute(trimmed)) return trimmed;
+				const suffixMatch = /^(.*?)(:\d+(?:-\d+|:\d+)?)$/.exec(trimmed);
+				const pathPart = suffixMatch ? suffixMatch[1]! : trimmed;
+				const suffix = suffixMatch ? suffixMatch[2]! : "";
+				const posixPath = pathPart.replace(/\\/g, "/");
+				if (!/^(?:\.\/)?(?:\.pi\/steward|\.steward)(?:\/|$)/.test(posixPath)) return trimmed;
+				return `${resolve(this.cwd, pathPart)}${suffix}`;
+			});
+			effectiveBrief = { ...effectiveBrief, files: resolvedFiles };
 		}
 
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");

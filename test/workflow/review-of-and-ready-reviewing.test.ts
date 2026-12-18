@@ -289,7 +289,7 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	const createTool = createCreateTaskTool(() => rt);
 	const workerRes = await createTool.execute(
 		"tc-w1",
-		{ target: "w1", title: "Bump app version", goal: "Update app.ts to v2", isolate: true },
+		{ target: "w1", goal: "Update app.ts to v2", options: { title: "Bump app version", review: "optional" } },
 		undefined,
 		undefined,
 		{} as never,
@@ -326,7 +326,7 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 
 	const isolateRefused = await createTool.execute(
 		"tc-iso",
-		{ target: "chen", reviewOf: workerTaskId, isolate: true },
+		{ target: "chen", reviewOf: workerTaskId, options: { isolate: true } },
 		undefined,
 		undefined,
 		{} as never,
@@ -555,7 +555,7 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 	const makeSubject = async (suffix: string): Promise<string> => {
 		const res = await createTool.execute(
 			`tc-sub-${suffix}`,
-			{ target: "w1", title: `Bump ${suffix}`, goal: `Update app for ${suffix}`, isolate: true },
+			{ target: "w1", goal: `Update app for ${suffix}`, options: { title: `Bump ${suffix}`, review: "optional" } },
 			undefined,
 			undefined,
 			{} as never,
@@ -928,7 +928,7 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 	await waitFor(() => chenBusyStarted);
 	const subjectRes = await createTool.execute(
 		"tc-subject",
-		{ target: "w1", title: "Bump app version", goal: "Update app.ts to v2", isolate: true },
+		{ target: "w1", goal: "Update app.ts to v2", options: { title: "Bump app version", review: "optional" } },
 		undefined,
 		undefined,
 		{} as never,

@@ -1,339 +1,24 @@
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
-import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
-import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
-import type { TaskAcceptanceSpec } from "../../workflow/acceptance.js";
-import type { WriteScopeEntry } from "../../workflow/brief.js";
+import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
+import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
 import {
 	formatDependencySummary,
 	planBatchDependencyOrder,
 	type TaskDependency,
 } from "../../workflow/task-deps.js";
-import type { StewardRuntime, TalkResult } from "../../workflow/runtime.js";
+import { isDepartmentWorktree } from "../../workflow/worktree.js";
+import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import {
+	bossCreateTaskParametersSchema,
+	parseCreateTaskItem,
+	resolveCreateTaskDefaults,
+	type BossCreateTaskParams,
+	type ParsedCreateTaskItem,
+} from "../create-task-schema.js";
 
 const SELF_TARGETS = new Set(["boss", "self", "me"]);
-
-const dependencyItemSchema = Type.Object({
-	taskId: Type.String({
-		description: "Upstream taskId (or a sibling item's batch key inside create_task({ tasks }))",
-	}),
-	condition: Type.Union(
-		[Type.Literal("delivered"), Type.Literal("accepted"), Type.Literal("merged")],
-		{
-			description: 'Gate condition: "delivered" (upstream submitted deliverable), "accepted" (upstream settled done), or "merged" (upstream worktree merged into target branch; non-worktree tasks satisfy on done)',
-		},
-	),
-});
-
-const acceptanceSpecSchema = Type.Object({
-	checks: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			maxItems: 8,
-			description: "Verification shell commands run automatically in the frozen worktree after deliver (max 8; git push forbidden). Stops on first failure and surfaces [ACCEPT BLOCKED].",
-		}),
-	),
-	review: Type.Optional(
-		Type.Union(
-			[Type.Literal("required"), Type.Literal("auto"), Type.Literal("optional"), Type.Literal("none")],
-			{
-				description: 'Post-deliver review gate: "required" (always auto-dispatch reviewer), "auto" (exempt docs-only/small/exemptGlobs per project config, otherwise review), "optional" (checks only, no auto-review), or "none" (explicitly skip review).',
-			},
-		),
-	),
-	reviewer: Type.Optional(
-		Type.String({
-			description: "Optional pinned reviewer name or codename in scope (implies review required; defaults to auto-picking best idle reviewer).",
-		}),
-	),
-	integration: Type.Optional(
-		Type.Union(
-			[Type.Literal("on-overlap"), Type.Literal("always"), Type.Literal("never")],
-			{
-				description: 'Pre-merge integration check policy when the target base branch advanced: "on-overlap" (default when checks are set on an isolated worktree: trial-merge and run checks on an ephemeral candidate worktree only when upstream commits touch overlapping files or modules), "always" (run whenever base advanced), or "never" (report [Integration Drift] without candidate checks).',
-			},
-		),
-	),
-	autoRework: Type.Optional(
-		Type.Union(
-			[
-				Type.Literal(false),
-				Type.Object({
-					maxRounds: Type.Integer({
-						minimum: 0,
-						maximum: 5,
-						description: "Maximum automated rework rounds before escalating to superior (0 disables auto-rework; default from config.acceptance.defaultAutoReworkMaxRounds, usually 2).",
-					}),
-					on: Type.Optional(
-						Type.Array(
-							Type.Union([
-								Type.Literal("check_failed"),
-								Type.Literal("changes_required"),
-								Type.Literal("gaps_found"),
-							]),
-							{
-								description: 'Failure/verdict conditions eligible for automatic rework (default ["check_failed", "changes_required"]). Integration conflicts, out-of-scope edits, reviewer escalations, and worker disagreements always escalate immediately.',
-							},
-						),
-					),
-				}),
-			],
-			{
-				description: "Optional override for automated rework on check failure or changes_required (enabled by default per project config; pass false or { maxRounds: 0 } to escalate on first failure).",
-			},
-		),
-	),
-});
-
-const writeScopeEntrySchema = Type.Union([
-	Type.String(),
-	Type.Object({
-		file: Type.Optional(
-			Type.String({
-				description: 'Explicit exact file path (never expanded as a directory prefix; e.g. ".gitignore", "Makefile")',
-			}),
-		),
-		dir: Type.Optional(
-			Type.String({
-				description: 'Explicit directory prefix (matches dir and dir/**; e.g. ".github", "conf.d")',
-			}),
-		),
-		path: Type.Optional(
-			Type.String({
-				description: "File, directory, or glob path (treated as an exact file when symbols is provided)",
-			}),
-		),
-		symbols: Type.Optional(
-			Type.Array(Type.String({ minLength: 1 }), {
-				description: "Advisory symbol/method intents inside this file (disjoint symbols on the same file downgrade overlap warnings to parallel info notes)",
-			}),
-		),
-	}),
-]);
-
-const taskItemSchema = Type.Object({
-	key: Type.Optional(
-		Type.String({
-			description: '[optional, batch mode] Local alias within this tasks[] call so downstream siblings in the same batch can reference it in dependsOn[].taskId',
-		}),
-	),
-	target: Type.String({
-		description: '[required] Recipient: "boss" creates a root task for the current user requirement; a member name or codename assigns a sub-task',
-	}),
-	title: Type.Optional(
-		Type.String({
-			description: "[optional] Short task title ≤20 chars (for the task tree, wait tree, stats, and letting subordinates see the parent task; derived from goal when omitted)",
-		}),
-	),
-	goal: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: "[required unless reviewOf is set] Write only the goal, incremental change points, or check points for this task (optional when reviewOf is set: defaults to reviewing that task's latest submission)",
-		}),
-	),
-	parentTaskId: Type.Optional(
-		Type.String({
-			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
-		}),
-	),
-	reviewOf: Type.Optional(
-		Type.String({
-			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
-		}),
-	),
-	followUpOf: Type.Optional(
-		Type.String({
-			description: '[optional] Convert a completed/pending_review analysis or review taskId into a follow-up fix task: auto-inherits the source report pointer, relevant files, and a bounded excerpt of confirmed findings/repro steps into context while creating an independent taskId and fresh worktree (cannot combine with reviewOf or target="boss").',
-		}),
-	),
-	findingRef: Type.Optional(
-		Type.String({
-			description: '[optional, requires followUpOf] Short finding label (e.g. "#1", "P1-auth") linking this follow-up fix task to a specific finding for [FOLLOW-UP TRACKING] trees in get_task.',
-		}),
-	),
-	closeSource: Type.Optional(
-		Type.Boolean({
-			description: "[optional, requires followUpOf] When true, automatically closes the source task as done right after dispatch if it is still open in pending_review without an unmerged worktree (ideal for one-shot readOnly review -> fix conversion).",
-		}),
-	),
-	dependsOn: Type.Optional(
-		Type.Array(dependencyItemSchema, {
-			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
-		}),
-	),
-	acceptance: Type.Optional(
-		Type.Object(acceptanceSpecSchema.properties, {
-			description: '[optional] Post-delivery automated acceptance pipeline: after deliver, runs checks in the frozen worktree, evaluates review exemption or auto-dispatches a reviewer, and delivers one decision-ready [ACCEPT] card with Diff, checks, Review, and Drift. Cannot be combined with reviewOf or target="boss".',
-		}),
-	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
-	writeScope: Type.Optional(
-		Type.Array(writeScopeEntrySchema, {
-			description: '[optional] Expected repository write scope: plain strings (paths, dir prefixes like "src/team/", or globs) OR structured items ({ file: ".gitignore" }, { dir: ".github" }, or { path: "src/foo.ts", symbols: ["Class.method"] }). Disjoint symbols on the same file emit an info note instead of an overlap warning; blocks member edits outside declared paths (mutually exclusive with readOnly: true)',
-		}),
-	),
-	context: Type.Optional(
-		Type.String({
-			description: "[optional] Only add prerequisite facts the recipient does not know yet (leave empty for facts already in [BOARD]/[FACTS] or in the member's conversation history)",
-		}),
-	),
-	boundaries: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "[optional] Off-limits scope and boundary conditions to hold (short phrase list); leave empty for simple tasks",
-		}),
-	),
-	verify: Type.Optional(Type.String({ description: "[optional] Acceptance command or criterion; leave empty for a pure query/summary" })),
-	isolate: Type.Optional(
-		Type.Boolean({ description: "[optional] Parallel-write isolation (set true to force a dedicated git worktree; mutually exclusive with readOnly: true)" }),
-	),
-	readOnly: Type.Optional(
-		Type.Boolean({
-			description: "[optional] Read-only analysis task (set true to skip the git worktree and the main write lock so multiple workers can investigate in parallel; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
-		}),
-	),
-	independent: Type.Optional(
-		Type.Boolean({
-			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance/contextMode:\"continue\", and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
-		}),
-	),
-	contextMode: Type.Optional(
-		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
-			description:
-				'[optional] Context strategy for this task: "continue" (keep session history; default for worker/reviewer/manager), "fresh" (reset onto a clean root branch before starting), or "distilled" (keep distilled project knowledge on a clean root branch; default for explorer). Applied cleanly at the idle boundary without interrupting an in-flight turn.',
-		}),
-	),
-	overrideManager: Type.Optional(
-		Type.Boolean({
-			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
-		}),
-	),
-});
-
-const parameters = Type.Object({
-	target: Type.Optional(
-		Type.String({
-			description: '[single mode] Recipient: "boss" creates a root task for the current user requirement; a member name or codename assigns a sub-task (omit when passing tasks)',
-		}),
-	),
-	title: Type.Optional(
-		Type.String({
-			description: "[optional] Short task title ≤20 chars (for the task tree, wait tree, stats, and letting subordinates see the parent task; derived from goal when omitted)",
-		}),
-	),
-	goal: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description: "[single mode] Write only the goal, incremental change points, or check points for this task (optional when reviewOf is set; omit when passing tasks)",
-		}),
-	),
-	parentTaskId: Type.Optional(
-		Type.String({
-			description: "[optional] Parent taskId. When assigning to a member it is auto-attached only if exactly 1 active parent task (or exactly 1 queued one when none is active) sits under you; multiple candidates are rejected and must be specified explicitly.",
-		}),
-	),
-	reviewOf: Type.Optional(
-		Type.String({
-			description: "[optional] Formal review link to an open pending_review taskId: forces readOnly: true, auto-attaches the subject's worktree/deliverable path & touched files, moves the subject to [READY] REVIEWING (suppressing acceptance/reviewer-hint noise), and auto-closes this review task on deliver while recording its verdict onto the subject task.",
-		}),
-	),
-	followUpOf: Type.Optional(
-		Type.String({
-			description: '[optional] Convert a completed/pending_review analysis or review taskId into a follow-up fix task: auto-inherits the source report pointer, relevant files, and a bounded excerpt of confirmed findings/repro steps into context while creating an independent taskId and fresh worktree (cannot combine with reviewOf or target="boss").',
-		}),
-	),
-	findingRef: Type.Optional(
-		Type.String({
-			description: '[optional, requires followUpOf] Short finding label (e.g. "#1", "P1-auth") linking this follow-up fix task to a specific finding for [FOLLOW-UP TRACKING] trees in get_task.',
-		}),
-	),
-	closeSource: Type.Optional(
-		Type.Boolean({
-			description: "[optional, requires followUpOf] When true, automatically closes the source task as done right after dispatch if it is still open in pending_review without an unmerged worktree (ideal for one-shot readOnly review -> fix conversion).",
-		}),
-	),
-	dependsOn: Type.Optional(
-		Type.Array(dependencyItemSchema, {
-			description: '[optional] Upstream execution dependencies: task stays queued (no worktree created yet) until every { taskId, condition } gate is satisfied, then auto-activates off the fresh HEAD. Cannot be combined with reviewOf or target="boss".',
-		}),
-	),
-	acceptance: Type.Optional(
-		Type.Object(acceptanceSpecSchema.properties, {
-			description: '[optional] Post-delivery automated acceptance pipeline: after deliver, runs checks in the frozen worktree, evaluates review exemption or auto-dispatches a reviewer, and delivers one decision-ready [ACCEPT] card with Diff, checks, Review, and Drift. Cannot be combined with reviewOf or target="boss".',
-		}),
-	),
-	files: Type.Optional(Type.Array(Type.String(), { description: "[optional] Read-only reference pointers (entry files, file:line, or worktree paths; never triggers write-overlap warnings)" })),
-	writeScope: Type.Optional(
-		Type.Array(writeScopeEntrySchema, {
-			description: '[optional] Expected repository write scope: plain strings (paths, dir prefixes like "src/team/", or globs) OR structured items ({ file: ".gitignore" }, { dir: ".github" }, or { path: "src/foo.ts", symbols: ["Class.method"] }). Disjoint symbols on the same file emit an info note instead of an overlap warning; blocks member edits outside declared paths (mutually exclusive with readOnly: true)',
-		}),
-	),
-	context: Type.Optional(
-		Type.String({
-			description: "[optional] Only add prerequisite facts the recipient does not know yet (leave empty for facts already in [BOARD]/[FACTS] or in the member's conversation history)",
-		}),
-	),
-	boundaries: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "[optional] Off-limits scope and boundary conditions to hold (short phrase list); leave empty for simple tasks",
-		}),
-	),
-	verify: Type.Optional(Type.String({ description: "[optional] Acceptance command or criterion; leave empty for a pure query/summary" })),
-	isolate: Type.Optional(
-		Type.Boolean({ description: "[optional] Parallel-write isolation (set true to force a dedicated git worktree; mutually exclusive with readOnly: true)" }),
-	),
-	readOnly: Type.Optional(
-		Type.Boolean({
-			description: "[optional] Read-only analysis task (set true to skip the git worktree and the main write lock so multiple workers can investigate in parallel; at runtime only repo reads and writes under .pi/steward/tmp/ are allowed; mutually exclusive with isolate: true)",
-		}),
-	),
-	independent: Type.Optional(
-		Type.Boolean({
-			description: "[optional, explorer only] Clean-room independent acceptance mode: forces readOnly: true, forbids reviewOf/followUpOf/isolate/writeScope/acceptance/contextMode:\"continue\", and auto-injects the root task's original requirement & acceptance criteria without prior review verdicts, fix suggestions, [BOARD], or [FACTS].",
-		}),
-	),
-	contextMode: Type.Optional(
-		Type.Union([Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")], {
-			description:
-				'[optional] Context strategy for this task: "continue" (keep session history; default for worker/reviewer/manager), "fresh" (reset onto a clean root branch before starting), or "distilled" (keep distilled project knowledge on a clean root branch; default for explorer). Applied cleanly at the idle boundary without interrupting an in-flight turn.',
-		}),
-	),
-	overrideManager: Type.Optional(
-		Type.Boolean({
-			description: "[optional] Emergency bypass switch: bypassing the sitting manager to assign directly to department members or a sub-department is forbidden by default; set true explicitly only when the manager is unreachable or for emergency damage control",
-		}),
-	),
-	tasks: Type.Optional(
-		Type.Array(taskItemSchema, {
-			minItems: 1,
-			description: "[batch mode] Dispatch several tasks in one call (mutually exclusive with top-level target/goal). Supports intra-batch key aliases in dependsOn for single-call DAG scheduling (topologically ordered, cycles rejected upfront); a failing item does not block independent siblings.",
-		}),
-	),
-});
-
-interface BossTaskItemInput {
-	key?: string;
-	target: string;
-	title?: string;
-	goal?: string;
-	parentTaskId?: string;
-	reviewOf?: string;
-	followUpOf?: string;
-	findingRef?: string;
-	closeSource?: boolean;
-	dependsOn?: TaskDependency[];
-	acceptance?: TaskAcceptanceSpec;
-	files?: string[];
-	writeScope?: WriteScopeEntry[];
-	context?: string;
-	boundaries?: string[];
-	verify?: string;
-	isolate?: boolean;
-	readOnly?: boolean;
-	independent?: boolean;
-	contextMode?: import("../../rack/rack-protocol.js").ContextMode;
-	overrideManager?: boolean;
-}
 
 interface BossBatchItemOutcome {
 	index: number;
@@ -368,21 +53,75 @@ type CreateTaskDetails =
 	  }
 	| { status: "blocked" | "error"; ok: false };
 
+function hasSingleModeFields(params: BossCreateTaskParams): boolean {
+	return (
+		params.target !== undefined ||
+		params.goal !== undefined ||
+		params.files !== undefined ||
+		params.writeScope !== undefined ||
+		params.checks !== undefined ||
+		params.reviewOf !== undefined ||
+		params.followUpOf !== undefined ||
+		params.dependsOn !== undefined ||
+		params.readOnly !== undefined ||
+		params.options !== undefined
+	);
+}
+
+/** Auto-close a read-only `pending_review` followUpOf source task once dispatch settles (unless `keepSourceOpen: true`). */
+async function tryAutoCloseFollowUpSource(runtime: StewardRuntime, sourceTaskId: string): Promise<boolean> {
+	if (typeof runtime.finishTask !== "function") return false;
+	const rec = runtime.assignedTasks?.get(sourceTaskId);
+	if (!rec || rec.state !== "pending_review") return false;
+	const wt = typeof runtime.worktreeOf === "function" ? runtime.worktreeOf(sourceTaskId) : undefined;
+	if (wt && !isDepartmentWorktree(wt)) return false;
+	try {
+		const res = await runtime.finishTask("boss", sourceTaskId, { outcome: "done" });
+		return res.ok;
+	} catch {
+		return false;
+	}
+}
+
+function formatSingleOutcomeText(result: TalkResult, codename: string, sourceClosed: boolean): string {
+	const warnBlock = result.warnings?.length
+		? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+		: "";
+	const parallelBlock = result.parallelNotes?.length
+		? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+		: "";
+	const contextHintBlock = result.contextHint ? `\n[Context Hint] ${result.contextHint}` : "";
+	const followUpTag = result.followUpOf
+		? ` (followUpOf=${result.followUpOf}${result.findingRef ? ` ${result.findingRef}` : ""}${sourceClosed ? ", source closed" : ""})`
+		: "";
+	if (result.target === "boss") {
+		return `Created root task taskId=${result.taskId}.`;
+	}
+	if (result.waitingDependency) {
+		return `Queued task for ${codename}, taskId=${result.taskId}${followUpTag} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}${contextHintBlock}`;
+	}
+	if (result.reviewOf) {
+		return `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}${contextHintBlock}`;
+	}
+	return `Created task for ${codename}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}${contextHintBlock}`;
+}
+
 async function dispatchOneBossTask(
 	runtime: StewardRuntime,
-	item: BossTaskItemInput,
+	item: ParsedCreateTaskItem,
 	index: number,
 ): Promise<{
 	outcome: BossBatchItemOutcome;
 	rawResult?: TalkResult;
 }> {
-	const rawTarget = String(item.target ?? "").trim();
-	const rawGoal = String(item.goal ?? "");
-	const rawReviewOf = item.reviewOf?.trim() || undefined;
+	const rawTarget = item.target;
+	const rawGoal = item.goal;
+	const rawReviewOf = item.reviewOf;
 	if (!rawTarget) {
 		return {
 			outcome: {
 				index,
+				...(item.key ? { key: item.key } : {}),
 				target: "",
 				ok: false,
 				status: "error",
@@ -394,20 +133,23 @@ async function dispatchOneBossTask(
 		return {
 			outcome: {
 				index,
+				...(item.key ? { key: item.key } : {}),
 				target: rawTarget,
 				ok: false,
 				status: "error",
-				message: "create_task requires a non-empty goal (or set reviewOf / independent: true).",
+				message: "create_task requires a non-empty goal (or set reviewOf / options.independent: true).",
 			},
 		};
 	}
 	const isSelf = SELF_TARGETS.has(rawTarget.toLowerCase());
+	let targetRole: string | undefined;
 	if (!isSelf) {
 		const blocked = runtime.blockedByDraft?.() ?? runtime.firstBatchBlock?.();
 		if (blocked) {
 			return {
 				outcome: {
 					index,
+					...(item.key ? { key: item.key } : {}),
 					target: rawTarget,
 					ok: false,
 					status: "blocked",
@@ -422,6 +164,7 @@ async function dispatchOneBossTask(
 				return {
 					outcome: {
 						index,
+						...(item.key ? { key: item.key } : {}),
 						target: rawTarget,
 						ok: false,
 						status: "blocked",
@@ -429,51 +172,34 @@ async function dispatchOneBossTask(
 					},
 				};
 			}
+			targetRole = locate(team, rawTarget)?.role;
 		}
 	}
 	try {
+		const defaults = resolveCreateTaskDefaults(item, { isBossRoot: isSelf, targetRole });
 		const result = await runtime.createTask(rawTarget, rawGoal, undefined, undefined, {
-			title: item.title,
-			parentTaskId: item.parentTaskId,
+			...(item.title !== undefined ? { title: item.title } : {}),
+			...(item.parentTaskId ? { parentTaskId: item.parentTaskId } : {}),
 			...(rawReviewOf ? { reviewOf: rawReviewOf } : {}),
-			...(item.followUpOf?.trim() ? { followUpOf: item.followUpOf.trim() } : {}),
-			...(item.findingRef?.trim() ? { findingRef: item.findingRef.trim() } : {}),
-			...(item.closeSource ? { closeSource: true } : {}),
+			...(item.followUpOf ? { followUpOf: item.followUpOf } : {}),
+			...(item.findingRef ? { findingRef: item.findingRef } : {}),
 			...(item.dependsOn?.length ? { dependsOn: item.dependsOn } : {}),
-			...(item.acceptance ? { acceptance: item.acceptance } : {}),
-			files: item.files,
-			writeScope: item.writeScope,
-			context: item.context,
-			boundaries: item.boundaries,
-			verify: item.verify,
-			isolate: item.isolate,
-			readOnly: item.readOnly,
+			...(defaults.acceptance ? { acceptance: defaults.acceptance } : {}),
+			...(item.files !== undefined ? { files: item.files } : {}),
+			...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
+			...(item.context !== undefined ? { context: item.context } : {}),
+			...(defaults.verify !== undefined ? { verify: defaults.verify } : {}),
+			...(defaults.isolate ? { isolate: true } : {}),
+			...(defaults.readOnly ? { readOnly: true } : {}),
 			...(item.independent ? { independent: true } : {}),
 			...(item.contextMode ? { contextMode: item.contextMode } : {}),
 		});
 		const codename = result.target === "boss" ? "boss" : runtime.codenameOf(result.target);
-		const warnBlock = result.warnings?.length
-			? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
-			: "";
-		const parallelBlock = result.parallelNotes?.length
-			? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
-			: "";
-		const contextHintBlock = result.contextHint ? `\n[Context Hint] ${result.contextHint}` : "";
-		const followUpTag = result.followUpOf
-			? ` (followUpOf=${result.followUpOf}${result.findingRef ? ` ${result.findingRef}` : ""}${result.sourceClosed ? ", source closed" : ""})`
-			: "";
-		const textMsg =
-			result.target === "boss"
-				? `Created root task taskId=${result.taskId}.`
-				: result.waitingDependency
-					? `Queued task for ${codename}, taskId=${result.taskId}${followUpTag} (waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warnBlock}${parallelBlock}${contextHintBlock}`
-					: result.reviewOf
-						? `Created review task for ${codename}, taskId=${result.taskId} (reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}; auto-closes on deliver).${warnBlock}${parallelBlock}${contextHintBlock}`
-						: `Created task for ${codename}, taskId=${result.taskId}${followUpTag} (report: ${result.reportPath}).${warnBlock}${parallelBlock}${contextHintBlock}`;
+		const textMsg = formatSingleOutcomeText(result, codename, Boolean(result.sourceClosed));
 		return {
 			outcome: {
 				index,
-				...(item.key?.trim() ? { key: item.key.trim() } : {}),
+				...(item.key ? { key: item.key } : {}),
 				target: result.target,
 				codename,
 				taskId: result.taskId,
@@ -496,6 +222,7 @@ async function dispatchOneBossTask(
 		return {
 			outcome: {
 				index,
+				...(item.key ? { key: item.key } : {}),
 				target: rawTarget,
 				ok: false,
 				status: "error",
@@ -507,42 +234,21 @@ async function dispatchOneBossTask(
 
 export function createCreateTaskTool(
 	getRuntime: (ctx: ExtensionContext) => StewardRuntime,
-): ToolDefinition<typeof parameters, CreateTaskDetails> {
+): ToolDefinition<typeof bossCreateTaskParametersSchema, CreateTaskDetails> {
 	return {
 		name: "create_task",
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			'Create one or several tasks (generates taskId(s) into [TASKS]): for a substantive requirement, create the root task first with target="boss" (chit-chat needs no task); pass a member name/codename to split off a sub-task, or pass tasks: [...] to dispatch several tasks in one call. goal holds only the core objective; everything else is optional.',
-		promptSnippet: 'Create your own root task (target="boss") or dispatch one or several (tasks: [...]) task contracts to your direct echelon.',
-		parameters,
+			'Create one or a batch of tasks (pass target+goal, or tasks: [...]). Use target="boss" for the root task; write tasks default to isolated worktree + auto acceptance; review/explorer tasks default to readOnly.',
+		promptSnippet: 'Create a root task (target="boss") or dispatch one/multiple tasks to your direct echelon.',
+		parameters: bossCreateTaskParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
-			const hasSingleFields =
-				params.target !== undefined ||
-				params.goal !== undefined ||
-				params.title !== undefined ||
-				params.parentTaskId !== undefined ||
-				params.reviewOf !== undefined ||
-				params.followUpOf !== undefined ||
-				params.findingRef !== undefined ||
-				params.closeSource !== undefined ||
-				params.dependsOn !== undefined ||
-				params.acceptance !== undefined ||
-				params.files !== undefined ||
-				params.writeScope !== undefined ||
-				params.context !== undefined ||
-				params.boundaries !== undefined ||
-				params.verify !== undefined ||
-				params.isolate !== undefined ||
-				params.readOnly !== undefined ||
-				params.independent !== undefined ||
-				params.contextMode !== undefined ||
-				params.overrideManager !== undefined;
 
 			if (params.tasks !== undefined) {
-				if (hasSingleFields) {
+				if (hasSingleModeFields(params)) {
 					return {
 						content: [
 							{
@@ -561,9 +267,19 @@ export function createCreateTaskTool(
 						isError: true,
 					};
 				}
+				let parsedItems: ParsedCreateTaskItem[];
+				try {
+					parsedItems = params.tasks.map((raw) => parseCreateTaskItem(raw));
+				} catch (error) {
+					return {
+						content: [{ type: "text", text: `create_task failed: ${(error as Error).message}` }],
+						details: { ok: false, status: "error" },
+						isError: true,
+					};
+				}
 				let plan: { order: number[]; keyToIndex: Map<string, number> };
 				try {
-					plan = planBatchDependencyOrder(params.tasks);
+					plan = planBatchDependencyOrder(parsedItems);
 				} catch (error) {
 					return {
 						content: [{ type: "text", text: (error as Error).message }],
@@ -571,12 +287,22 @@ export function createCreateTaskTool(
 						isError: true,
 					};
 				}
-				const resultsByIndex = new Array<BossBatchItemOutcome>(params.tasks.length);
+				const resultsByIndex = new Array<BossBatchItemOutcome>(parsedItems.length);
 				const resolvedKeys = new Map<string, string>();
 				const failedKeys = new Map<string, string>();
+				const followUpTracker = new Map<string, { succeeded: number; failed: number; keepOpen: boolean }>();
+				const recordFollowUp = (sourceId: string | undefined, ok: boolean, keepOpen: boolean) => {
+					if (!sourceId) return;
+					const state = followUpTracker.get(sourceId) ?? { succeeded: 0, failed: 0, keepOpen: false };
+					if (ok) state.succeeded += 1;
+					else state.failed += 1;
+					if (keepOpen) state.keepOpen = true;
+					followUpTracker.set(sourceId, state);
+				};
+
 				for (const i of plan.order) {
-					const rawItem = params.tasks[i]!;
-					const itemKey = rawItem.key?.trim() || undefined;
+					const rawItem = parsedItems[i]!;
+					const itemKey = rawItem.key;
 					let failedUpstream: string | undefined;
 					const resolvedDeps: TaskDependency[] | undefined = rawItem.dependsOn?.map((dep) => {
 						const ref = dep.taskId.trim();
@@ -598,6 +324,7 @@ export function createCreateTaskTool(
 						};
 						resultsByIndex[i] = failOutcome;
 						if (itemKey) failedKeys.set(itemKey, failOutcome.message);
+						recordFollowUp(rawItem.followUpOf, false, Boolean(rawItem.keepSourceOpen));
 						continue;
 					}
 					const { outcome } = await dispatchOneBossTask(
@@ -606,11 +333,26 @@ export function createCreateTaskTool(
 						i,
 					);
 					resultsByIndex[i] = outcome;
+					recordFollowUp(rawItem.followUpOf, outcome.ok, Boolean(rawItem.keepSourceOpen));
 					if (itemKey) {
 						if (outcome.ok && outcome.taskId) resolvedKeys.set(itemKey, outcome.taskId);
 						else failedKeys.set(itemKey, outcome.message);
 					}
 				}
+
+				// After the entire batch finishes dispatching, auto-close read-only pending_review followUpOf sources
+				// whose batch items all succeeded (unless any item asked for options.keepSourceOpen: true).
+				for (const [sourceId, state] of followUpTracker.entries()) {
+					if (state.succeeded > 0 && state.failed === 0 && !state.keepOpen) {
+						const closed = await tryAutoCloseFollowUpSource(runtime, sourceId);
+						if (closed) {
+							for (const res of resultsByIndex) {
+								if (res.ok && res.followUpOf === sourceId) res.sourceClosed = true;
+							}
+						}
+					}
+				}
+
 				const results = resultsByIndex;
 				const succeeded = results.filter((r) => r.ok).length;
 				const failed = results.length - succeeded;
@@ -650,39 +392,36 @@ export function createCreateTaskTool(
 				};
 			}
 
-			if (!params.target?.trim() || (!params.goal?.trim() && !params.reviewOf?.trim() && !params.independent)) {
+			let parsedSingle: ParsedCreateTaskItem;
+			try {
+				parsedSingle = parseCreateTaskItem({
+					target: params.target ?? "",
+					goal: params.goal,
+					files: params.files,
+					writeScope: params.writeScope,
+					checks: params.checks,
+					reviewOf: params.reviewOf,
+					followUpOf: params.followUpOf,
+					dependsOn: params.dependsOn,
+					readOnly: params.readOnly,
+					options: params.options,
+				});
+			} catch (error) {
 				return {
-					content: [{ type: "text", text: "create_task requires target and goal (or reviewOf, or independent: true, or a non-empty tasks array for batch dispatch)." }],
+					content: [{ type: "text", text: `create_task failed: ${(error as Error).message}` }],
 					details: { ok: false, status: "error" },
 					isError: true,
 				};
 			}
-			const { outcome, rawResult } = await dispatchOneBossTask(
-				runtime,
-				{
-					target: params.target,
-					title: params.title,
-					goal: params.goal,
-					parentTaskId: params.parentTaskId,
-					reviewOf: params.reviewOf,
-					followUpOf: params.followUpOf,
-					findingRef: params.findingRef,
-					closeSource: params.closeSource,
-					dependsOn: params.dependsOn,
-					acceptance: params.acceptance,
-					files: params.files,
-					writeScope: params.writeScope,
-					context: params.context,
-					boundaries: params.boundaries,
-					verify: params.verify,
-					isolate: params.isolate,
-					readOnly: params.readOnly,
-					independent: params.independent,
-					contextMode: params.contextMode,
-					overrideManager: params.overrideManager,
-				},
-				0,
-			);
+
+			if (!parsedSingle.target || (!parsedSingle.goal.trim() && !parsedSingle.reviewOf && !parsedSingle.independent)) {
+				return {
+					content: [{ type: "text", text: "create_task requires target and goal (or reviewOf, or options.independent: true, or a non-empty tasks array for batch dispatch)." }],
+					details: { ok: false, status: "error" },
+					isError: true,
+				};
+			}
+			const { outcome, rawResult } = await dispatchOneBossTask(runtime, parsedSingle, 0);
 			if (!outcome.ok || !rawResult) {
 				return {
 					content: [{ type: "text", text: outcome.message }],
@@ -690,9 +429,16 @@ export function createCreateTaskTool(
 					isError: true,
 				};
 			}
+			let sourceClosed = Boolean(rawResult.sourceClosed);
+			if (!sourceClosed && parsedSingle.followUpOf && !parsedSingle.keepSourceOpen) {
+				sourceClosed = await tryAutoCloseFollowUpSource(runtime, parsedSingle.followUpOf);
+			}
+			const finalResult: TalkResult = sourceClosed ? { ...rawResult, sourceClosed: true } : rawResult;
+			const finalCodename = outcome.codename ?? rawResult.target;
+			const finalMessage = formatSingleOutcomeText(finalResult, finalCodename, sourceClosed);
 			return {
-				content: [{ type: "text", text: outcome.message }],
-				details: { ...rawResult, status: "accepted", codename: outcome.codename ?? rawResult.target },
+				content: [{ type: "text", text: finalMessage }],
+				details: { ...finalResult, status: "accepted", codename: finalCodename },
 			};
 		},
 		renderResult(result, { expanded }, theme, { outputPad }) {

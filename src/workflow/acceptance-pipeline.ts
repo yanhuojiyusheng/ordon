@@ -796,6 +796,8 @@ async function dispatchOrQueueAcceptanceReview(
 		);
 
 		if (eligible.length === 0) {
+			const effectiveMode = resolveEffectiveReviewMode(rec.acceptance, host.config.acceptance);
+			const strictReviewRequired = Boolean(rec.acceptance?.reviewer) || effectiveMode === "required";
 			const blockReason = rec.acceptance?.reviewer
 				? `pinned reviewer "${rec.acceptance.reviewer}" unavailable in scope`
 				: "no reviewer available in scope";
@@ -810,12 +812,26 @@ async function dispatchOrQueueAcceptanceReview(
 				) {
 					return undefined;
 				}
-				live.acceptanceState = {
-					...live.acceptanceState,
-					stage: "blocked",
-					blockReason,
-					updatedAt: Date.now(),
-				};
+				if (!strictReviewRequired) {
+					// `review: "auto"` degrades smoothly to ready when the team has not hired a reviewer in scope,
+					// so small/worker-only teams are never stuck on `[ACCEPT BLOCKED]`.
+					const nextState: TaskAcceptanceState = {
+						...live.acceptanceState,
+						stage: "ready",
+						reviewDecision: "exempt",
+						exemptReason: "no reviewer hired in scope",
+						updatedAt: Date.now(),
+					};
+					delete nextState.blockReason;
+					live.acceptanceState = nextState;
+				} else {
+					live.acceptanceState = {
+						...live.acceptanceState,
+						stage: "blocked",
+						blockReason,
+						updatedAt: Date.now(),
+					};
+				}
 				bumpTaskStateRevision(live);
 				markDirty();
 				return { rec: { ...live }, state: live.acceptanceState };

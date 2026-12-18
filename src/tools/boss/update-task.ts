@@ -5,32 +5,7 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 import { checkBossDirectCommandGate } from "../../team/authz.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
-
-const writeScopeEntrySchema = Type.Union([
-	Type.String(),
-	Type.Object({
-		file: Type.Optional(
-			Type.String({
-				description: 'Explicit exact file path (never expanded as a directory prefix; e.g. ".gitignore")',
-			}),
-		),
-		dir: Type.Optional(
-			Type.String({
-				description: 'Explicit directory prefix (matches dir and dir/**; e.g. ".github", "conf.d")',
-			}),
-		),
-		path: Type.Optional(
-			Type.String({
-				description: "File, directory, or glob path (treated as an exact file when symbols is provided)",
-			}),
-		),
-		symbols: Type.Optional(
-			Type.Array(Type.String({ minLength: 1 }), {
-				description: "Advisory symbol/method intents inside this file (disjoint symbols on the same file downgrade overlap warnings to parallel info notes)",
-			}),
-		),
-	}),
-]);
+import { parseWriteScopeShorthand, writeScopeShorthandSchema } from "../create-task-schema.js";
 
 const parameters = Type.Object({
 	taskId: Type.String({ minLength: 1, description: "[required] Unclosed taskId to modify (boss's own root task, or a sub-task assigned to a member)" }),
@@ -50,11 +25,7 @@ const parameters = Type.Object({
 			description: "[optional] Updated read-only reference pointers (entry files, file:line, or worktree paths; [] clears, omit to keep)",
 		}),
 	),
-	writeScope: Type.Optional(
-		Type.Array(writeScopeEntrySchema, {
-			description: '[optional] Updated expected repository write scope: strings (paths, dir prefixes, globs) or structured items ({ file }, { dir }, { path, symbols }); [] clears restriction, omit to keep; synced live to the running member session',
-		}),
-	),
+	writeScope: Type.Optional(writeScopeShorthandSchema),
 	context: Type.Optional(
 		Type.String({
 			description: "[optional] Updated prerequisite facts (empty string clears, omit to keep)",
@@ -113,11 +84,21 @@ export function createUpdateTaskTool(
 					};
 				}
 			}
+			let parsedWriteScope: ReturnType<typeof parseWriteScopeShorthand>;
+			try {
+				parsedWriteScope = parseWriteScopeShorthand(params.writeScope);
+			} catch (error) {
+				return {
+					content: [{ type: "text", text: `update_task failed: ${(error as Error).message}` }],
+					details: { ok: false, status: "error" },
+					isError: true,
+				};
+			}
 			const result = await runtime.updateTask("boss", params.taskId, {
 				...(params.title !== undefined ? { title: params.title } : {}),
 				...(params.goal !== undefined ? { goal: params.goal } : {}),
 				...(params.files !== undefined ? { files: params.files } : {}),
-				...(params.writeScope !== undefined ? { writeScope: params.writeScope } : {}),
+				...(parsedWriteScope !== undefined ? { writeScope: parsedWriteScope } : {}),
 				...(params.context !== undefined ? { context: params.context } : {}),
 				...(params.boundaries !== undefined ? { boundaries: params.boundaries } : {}),
 				...(params.verify !== undefined ? { verify: params.verify } : {}),

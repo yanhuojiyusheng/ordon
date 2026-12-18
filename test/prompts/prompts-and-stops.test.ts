@@ -146,7 +146,7 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		expect(!/\{\{[^}]+\}\}/.test(boss), "boss prompt should contain no unexpanded placeholders").toBeTruthy();
-		for (const keyword of ["create_task", "update_task", "`plan`", "isolate: true", 'mode: "any"', 'mode: "all"', "worktree", "rework_task", "finish_task"]) {
+		for (const keyword of ["create_task", "update_task", "`plan`", "isolated worktrees", 'mode: "any"', 'mode: "all"', "worktree", "rework_task", "finish_task"]) {
 			expect(boss.includes(keyword), `boss control prompt should include key collaboration convention: ${keyword}`).toBeTruthy();
 		}
 

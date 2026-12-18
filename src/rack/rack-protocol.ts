@@ -7,7 +7,11 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, Role, ThinkingLevel } from "../team/types.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
-import type { TaskAcceptanceSpec } from "../workflow/acceptance.js";
+import type {
+	AcceptanceIntegrationMode,
+	AcceptanceReviewMode,
+	TaskAcceptanceSpec,
+} from "../workflow/acceptance.js";
 import type { DismissedFinding, WriteScopeEntry } from "../workflow/brief.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
@@ -420,8 +424,15 @@ export interface DelegateTaskItem {
 	followUpOf?: string;
 	findingRef?: string;
 	closeSource?: boolean;
+	keepSourceOpen?: boolean;
 	dependsOn?: TaskDependency[];
 	acceptance?: TaskAcceptanceSpec;
+	checks?: string[];
+	review?: AcceptanceReviewMode;
+	reviewer?: string;
+	autoRework?: false | number;
+	integration?: AcceptanceIntegrationMode;
+	applyDefaults?: boolean;
 	goal?: string;
 	files?: string[];
 	writeScope?: WriteScopeEntry[];
@@ -537,7 +548,15 @@ export type RackEvent =
 			followUpOf?: string;
 			findingRef?: string;
 			closeSource?: boolean;
+			keepSourceOpen?: boolean;
 			dependsOn?: TaskDependency[];
+			acceptance?: TaskAcceptanceSpec;
+			checks?: string[];
+			review?: AcceptanceReviewMode;
+			reviewer?: string;
+			autoRework?: false | number;
+			integration?: AcceptanceIntegrationMode;
+			applyDefaults?: boolean;
 			goal?: string;
 			files?: string[];
 			writeScope?: WriteScopeEntry[];

@@ -340,9 +340,37 @@ function parseWriteScopeEntry(entry: WriteScopeEntry, strict = false): ParsedWri
 		}
 		if (trimmed.startsWith("file:")) {
 			const rawPath = trimmed.slice(5).trim();
+			const hashIdx = symbols.length === 0 ? rawPath.indexOf("#") : -1;
+			if (hashIdx >= 0) {
+				const filePart = rawPath.slice(0, hashIdx).trim();
+				const symPart = rawPath.slice(hashIdx + 1).trim();
+				const parsedSyms = symPart.split(",").map((s) => s.trim()).filter(Boolean);
+				if (strict && (!filePart || parsedSyms.length === 0)) {
+					throw new Error(`Invalid writeScope symbol shorthand "${trimmed}".`);
+				}
+				const norm = normalizeScopePath(filePart);
+				if (!norm) return undefined;
+				return { kind: "file", path: norm, raw: filePart, symbols: parsedSyms };
+			}
 			const norm = normalizeScopePath(rawPath);
 			if (!norm) return undefined;
 			return { kind: "file", path: norm, raw: rawPath, symbols };
+		}
+		if (symbols.length === 0 && trimmed.includes("#")) {
+			const hashIdx = trimmed.indexOf("#");
+			const filePart = trimmed.slice(0, hashIdx).trim();
+			const symPart = trimmed.slice(hashIdx + 1).trim();
+			const parsedSyms = symPart.split(",").map((s) => s.trim()).filter(Boolean);
+			if (strict && (!filePart || parsedSyms.length === 0)) {
+				throw new Error(`Invalid writeScope symbol shorthand "${trimmed}".`);
+			}
+			const norm = normalizeScopePath(filePart);
+			if (!norm) return undefined;
+			if (hasGlobChars(norm)) {
+				if (strict) throw new Error(`writeScope glob "${filePart}" cannot specify #symbols.`);
+				return { kind: "glob", path: norm, raw: filePart, symbols: [] };
+			}
+			if (parsedSyms.length > 0) return { kind: "file", path: norm, raw: filePart, symbols: parsedSyms };
 		}
 		const norm = normalizeScopePath(trimmed);
 		if (!norm) return undefined;

@@ -171,10 +171,10 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 			"c-rev",
 			{
 				target: "hai",
-				title: "Audit member profile",
 				readOnly: true,
 				files: ["src/workflow/profile.ts", "src/workflow/cli.ts"],
 				goal: "Audit member profile storage and CLI reset",
+				options: { title: "Audit member profile" },
 			},
 			undefined,
 			undefined,
@@ -245,21 +245,15 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 				tasks: [
 					{
 						target: "hai",
-						title: "Fix storage bug",
-						followUpOf: revTaskId,
-						findingRef: "#1",
-						closeSource: true,
-						isolate: true,
+						followUpOf: `${revTaskId}##1`,
 						goal: "Fix finding #1: handle corrupt member-profiles.json",
+						options: { title: "Fix storage bug", review: "optional" },
 					},
 					{
 						target: "yan",
-						title: "Fix CLI reset error",
-						followUpOf: revTaskId,
-						findingRef: "#2",
-						closeSource: true,
-						isolate: true,
+						followUpOf: `${revTaskId}##2`,
 						goal: "Fix finding #2: surface friendly CLI reset error",
+						options: { title: "Fix CLI reset error", review: "optional" },
 					},
 				],
 			},
@@ -378,23 +372,23 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		// Invalid parameter combos rejected cleanly.
 		const badRef = await createTool.execute(
 			"g-1",
-			{ target: "directw", goal: "No followUpOf", findingRef: "#1" },
+			{ target: "directw", goal: "No followUpOf", followUpOf: "#1" },
 			undefined,
 			undefined,
 			ctx,
 		);
 		expect(badRef.isError).toBe(true);
-		expect(contentText(badRef)).toMatch(/findingRef requires followUpOf/i);
+		expect(contentText(badRef)).toMatch(/missing a source taskId/i);
 
-		const badClose = await createTool.execute(
+		const badKeepOpen = await createTool.execute(
 			"g-2",
-			{ target: "directw", goal: "No followUpOf", closeSource: true },
+			{ target: "directw", goal: "No followUpOf", options: { keepSourceOpen: true } },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(badClose.isError).toBe(true);
-		expect(contentText(badClose)).toMatch(/closeSource.*requires followUpOf/i);
+		expect(badKeepOpen.isError).toBe(true);
+		expect(contentText(badKeepOpen)).toMatch(/keepSourceOpen requires followUpOf/i);
 
 		const badBoss = await createTool.execute(
 			"g-3",

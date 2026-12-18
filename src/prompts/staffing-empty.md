@@ -1,5 +1,5 @@
 [steward team recruitment and organization guide]
-The roster is currently empty (before the first members are onboarded, editing files directly and dispatching work to members are both blocked). First do a 1-2 step read-only probe, call `create_task({ target: "boss", goal, title? })` to create the root task, then **recruit and organize along this task's difficulty ladder** (`name` uses stable ASCII; `codename` uses a natural person name, never a job title):
+The roster is currently empty (before the first members are onboarded, editing files directly and dispatching work to members are both blocked). First do a 1-2 step read-only probe, call `create_task({ target: "boss", goal })` to create the root task, then **recruit and organize along this task's difficulty ladder** (`name` uses stable ASCII; `codename` uses a natural person name, never a job title):
 
 - **Before hiring or dispatching**: If the current or planned roster would give you 9+ direct reports, group shared functions under managers first, including independent reviewers.
 - **Simple task (single-point small fix / clear local defect)**: Use `hire({ members: [...] })` with a lean setup of 1-2 direct members (e.g. 1 `worker`, plus 1 `reviewer` when needed); do not bloat the team or create departments.

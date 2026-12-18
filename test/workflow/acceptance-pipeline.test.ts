@@ -302,11 +302,10 @@ it("E2E happy path: deliver runs checks in frozen worktree, auto-dispatches idle
 		"acc-1",
 		{
 			target: "hai",
-			title: "Fix store export",
 			goal: "Update version in src/store.ts",
-			isolate: true,
-			acceptance: {
-				checks: ["node -e 'console.log(\"Tests  6 passed (6)\")'"],
+			checks: ["node -e 'console.log(\"Tests  6 passed (6)\")'"],
+			options: {
+				title: "Fix store export",
 				review: "required",
 			},
 		},
