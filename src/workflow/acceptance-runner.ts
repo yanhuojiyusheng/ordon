@@ -162,7 +162,13 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 		try {
 			const st = lstatSync(abs);
 			if (st.isSymbolicLink()) {
-				hash.update("SYMLINK\n");
+				let target: string | undefined;
+				try {
+					target = readlinkSync(abs);
+				} catch {
+					target = undefined;
+				}
+				hash.update(target === undefined ? "SYMLINK:unreadable\n" : `SYMLINK:${target.length}:${target}\n`);
 				continue;
 			}
 			if (!st.isFile()) continue;
