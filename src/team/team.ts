@@ -389,7 +389,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		const parent = typeof value.parent === "string" && value.parent.trim() ? value.parent.trim() : undefined;
 		departments.push({
 			name,
-			manager: typeof value.manager === "string" ? value.manager : "",
+			// Trim like the department name/member department: a padded manager id misses team.members[dept.manager] and silently vacates the post.
+			manager: typeof value.manager === "string" ? value.manager.trim() : "",
 			members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
 			...(parent ? { parent } : {}),
 			...(value.temporary === true ? { temporary: true } : {}),
@@ -463,15 +464,23 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 			continue;
 		}
 		const clean = bareRecord<number>(undefined);
-		for (const [key, entry] of Object.entries(value)) {
+		for (const [rawKey, entry] of Object.entries(value)) {
 			if (typeof entry !== "number" || !Number.isFinite(entry)) {
-				warnings.push(`roster field ${field}.${key} is not a number, skipped`);
+				warnings.push(`roster field ${field}.${rawKey} is not a number, skipped`);
 				continue;
 			}
 			// Keys must follow the same rules as member names: these tables are all "indexed by member name", and one wrong character in a key
 			// means the record does not exist — a misplaced tombstone key resurrects the fired person in a union merge.
-			// `dissolvedDep` is the exception: its keys are department names and may contain Chinese and spaces.
-			if (field !== "dissolvedDep") {
+			// `dissolvedDep` is the exception: its keys are department names and may contain Chinese and spaces, but they are still
+			// trimmed to the canonical department name, and padded/canonical duplicates collapse to the latest timestamp deterministically.
+			let key = rawKey;
+			if (field === "dissolvedDep") {
+				key = rawKey.trim();
+				if (!key) {
+					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(rawKey)}, skipped: blank department name`);
+					continue;
+				}
+			} else {
 				try {
 					assertSafeName(key, "member name");
 				} catch (error) {
@@ -479,7 +488,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 					continue;
 				}
 			}
-			clean[key] = entry;
+			const existing = clean[key];
+			clean[key] = field === "dissolvedDep" && existing !== undefined ? Math.max(existing, entry) : entry;
 		}
 		team[field] = clean;
 	}
