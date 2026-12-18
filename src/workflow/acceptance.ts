@@ -6,6 +6,7 @@
  * can safely import types and helpers from here.
  */
 
+import type { DeliverableDecisionBrief } from "./deliverable.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 
 export const ACCEPTANCE_REVIEW_MODES = ["required", "optional", "none", "auto"] as const;
@@ -752,6 +753,14 @@ export function formatIntegrationDriftBlock(report: IntegrationDriftReport | und
 	return lines.join("\n");
 }
 
+export interface AcceptanceCardDiffCategory {
+	category: "source" | "tests" | "config" | "docs" | "other";
+	files: number;
+	added: number;
+	deleted: number;
+	binary?: number;
+}
+
 export interface AcceptanceCardInput {
 	taskId: string;
 	title?: string;
@@ -759,7 +768,15 @@ export interface AcceptanceCardInput {
 	targetLabel: string;
 	version: number;
 	hasWorktree: boolean;
-	diffStat?: { files: number; added: number; deleted: number; binary?: number };
+	diffStat?: {
+		files: number;
+		added: number;
+		deleted: number;
+		binary?: number;
+		byCategory?: readonly AcceptanceCardDiffCategory[];
+	};
+	/** Compact conclusion-first deliverable brief (rootCause, fix/summary, verification items, risks, remainingIssues). */
+	decision?: DeliverableDecisionBrief;
 	state: TaskAcceptanceState;
 	driftText: string;
 	driftReport?: IntegrationDriftReport;
@@ -769,17 +786,26 @@ export interface AcceptanceCardInput {
 	reworkCount?: number;
 }
 
+const ACCEPTANCE_DIFF_CATEGORY_LABELS: Record<AcceptanceCardDiffCategory["category"], string> = {
+	source: "Source",
+	tests: "Tests",
+	config: "Config",
+	docs: "Docs",
+	other: "Other",
+};
+
 function formatCheckLineRows(checks: readonly AcceptanceCheckResult[]): Array<[label: string, value: string]> {
 	const rows: Array<[label: string, value: string]> = [];
 	for (const check of checks) {
 		const cacheTag = check.cached ? ` (cached · ${check.cachedFrom ?? "verified"})` : "";
 		if (check.summary && check.summary.length > 0) {
 			for (const entry of check.summary) {
-				rows.push([entry.name, `${entry.status}${cacheTag}`]);
+				const icon = check.ok ? "✓ " : "✗ ";
+				rows.push([entry.name, `${icon}${entry.status}${cacheTag}`]);
 			}
 		} else {
 			const shortCmd = check.command.length > 36 ? `${check.command.slice(0, 35)}…` : check.command;
-			rows.push([shortCmd, check.ok ? `PASS${cacheTag}` : `FAIL (exit ${check.exitCode ?? "?"})`]);
+			rows.push([shortCmd, check.ok ? `✓ PASS${cacheTag}` : `✗ FAIL (exit ${check.exitCode ?? "?"})`]);
 		}
 	}
 	return rows;
@@ -797,14 +823,47 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 		: `[ACCEPT] ${input.taskId}${headerTitle} (${input.targetLabel} · v${input.version})`;
 
 	const rows: Array<[string, string]> = [];
+	const decision = input.decision;
+	if (decision?.rootCause) {
+		rows.push(["Root cause", decision.rootCause]);
+	}
+	if (decision?.summary) {
+		const fixLabel = input.hasWorktree || decision.rootCause ? "Fix" : "Summary";
+		rows.push([fixLabel, decision.summary]);
+	}
+
 	if (input.diffStat) {
-		const { files, added, deleted, binary } = input.diffStat;
+		const { files, added, deleted, binary, byCategory } = input.diffStat;
 		const binPart = binary ? ` (${binary} binary)` : "";
 		rows.push(["Diff", `${files} file${files === 1 ? "" : "s"} +${added}/-${deleted}${binPart}`]);
+		if (byCategory && byCategory.length > 0) {
+			for (const entry of byCategory) {
+				const catName = ACCEPTANCE_DIFF_CATEGORY_LABELS[entry.category].padEnd(8);
+				const filePart = `${entry.files} file${entry.files === 1 ? "" : "s"}`.padEnd(9);
+				const binCatPart = entry.binary ? ` (${entry.binary} binary)` : "";
+				rows.push(["", `${catName}${filePart}+${entry.added}/-${entry.deleted}${binCatPart}`]);
+			}
+		}
 	} else if (input.hasWorktree) {
 		rows.push(["Diff", "worktree"]);
 	} else {
 		rows.push(["Diff", "no worktree"]);
+	}
+
+	if (decision?.verification && decision.verification.length > 0) {
+		const reproNames = decision.verification
+			.filter((item) => item.reproducedBeforeFix === true)
+			.map((item) => item.name);
+		if (reproNames.length > 0) {
+			rows.push(["Repro", `✓ reproduced before fix (${reproNames.slice(0, 2).join(", ")})`]);
+		}
+		decision.verification.forEach((item, idx) => {
+			const icon = item.result === "passed" ? "✓" : item.result === "failed" ? "✗" : "○";
+			const detailPart = item.detail ? ` — ${item.detail}` : "";
+			rows.push([idx === 0 ? "Verify" : "", `${icon} ${item.name} (${item.result})${detailPart}`]);
+		});
+	} else if (decision?.verificationSummary && input.state.checks.length === 0) {
+		rows.push(["Verify", decision.verificationSummary]);
 	}
 
 	rows.push(...formatCheckLineRows(input.state.checks));
@@ -816,19 +875,19 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 	} else if (input.state.reviewDecision === "required") {
 		if (input.state.stage === "ready") {
 			const who = input.reviewerLabel ?? input.state.reviewer ?? "reviewer";
-			rows.push(["Review", `approved by ${who}`]);
+			rows.push(["Review", `✓ approved by ${who}`]);
 		} else if (input.state.stage === "blocked" && input.state.blockReason) {
-			rows.push(["Review", input.state.blockReason]);
+			rows.push(["Review", `✗ ${input.state.blockReason}`]);
 		}
 	}
 
 	if (input.state.integrationStatus && input.state.integrationStatus !== "not_needed") {
 		const intLabel =
 			input.state.integrationStatus === "passed"
-				? `PASS${input.state.integrationBaseSha ? ` (on ${input.state.integrationBaseSha.slice(0, 8)})` : ""}`
+				? `✓ PASS${input.state.integrationBaseSha ? ` (on ${input.state.integrationBaseSha.slice(0, 8)})` : ""}`
 				: input.state.integrationStatus === "conflict"
-					? `CONFLICT${input.state.integrationConflictFiles?.length ? ` (${input.state.integrationConflictFiles.slice(0, 3).join(", ")})` : ""}`
-					: "FAIL";
+					? `✗ CONFLICT${input.state.integrationConflictFiles?.length ? ` (${input.state.integrationConflictFiles.slice(0, 3).join(", ")})` : ""}`
+					: "✗ FAIL";
 		rows.push(["Integration", intLabel]);
 	}
 
@@ -843,9 +902,23 @@ export function formatAcceptanceCard(input: AcceptanceCardInput): string {
 		rows.push(["Escalated", input.state.autoReworkEscalationReason]);
 	}
 
-	rows.push(["Drift", input.driftReport?.summary ?? input.driftText]);
+	const driftSummary = input.driftReport?.summary ?? input.driftText;
+	rows.push(["Drift", driftSummary === "none" ? "✓ none" : driftSummary]);
 
-	const labelWidth = Math.max(10, ...rows.map(([label]) => label.length + 2));
+	if (decision?.risks && decision.risks.length > 0) {
+		decision.risks.forEach((risk, idx) => {
+			rows.push([idx === 0 ? "Risks" : "", risk]);
+		});
+	} else if (decision?.noKnownRisks) {
+		rows.push(["Risks", "None known"]);
+	}
+	if (decision?.remainingIssues && decision.remainingIssues.length > 0) {
+		decision.remainingIssues.forEach((item, idx) => {
+			rows.push([idx === 0 ? "Follow-up" : "", item]);
+		});
+	}
+
+	const labelWidth = Math.max(10, ...rows.map(([label]) => (label ? label.length + 2 : 0)));
 	const lines: string[] = [banner];
 	for (const [label, value] of rows) {
 		lines.push(`  ${label.padEnd(labelWidth)}${value}`);

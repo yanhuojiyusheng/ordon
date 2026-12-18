@@ -135,15 +135,60 @@ export function parseReviewVerdict(raw: string | undefined): ReviewVerdictStatus
 	return "reviewed";
 }
 
+/** Structured verification entry accepted by `deliver({ verification: [...] })`. */
+export type DeliverableVerificationResult = "passed" | "failed" | "skipped";
+
+export interface DeliverableVerificationItem {
+	name: string;
+	result: DeliverableVerificationResult;
+	reproducedBeforeFix?: boolean;
+	detail?: string;
+}
+
 /** Structured fields accepted by the `deliver` tool across all roles (optional fields may be omitted when not applicable). */
 export interface DeliverableFields {
 	summary: string;
+	rootCause?: string;
+	/** Legacy alias for `rootCause` (kept for backward compatibility). */
 	problem?: string;
 	reworkResponse?: string;
 	approach?: string;
 	changes?: string;
 	verification?: string;
+	/** Preserved structured verification items when supplied via array input (carries `reproducedBeforeFix` signal). */
+	verificationItems?: DeliverableVerificationItem[];
 	risks?: string;
+	/** True when caller explicitly passed `risks: []` to confirm no known residual risks. */
+	noKnownRisks?: boolean;
+	/** Non-blocking follow-ups or out-of-scope P2 items (`remainingIssues`). */
+	remainingIssues?: string;
+}
+
+/** Raw input accepted by `validateDeliverable` / `normalizeDeliverableFields` (supports both concise strings and structured arrays). */
+export interface DeliverableInput {
+	summary?: string;
+	rootCause?: string;
+	problem?: string;
+	reworkResponse?: string;
+	approach?: string;
+	changes?: string;
+	verification?: string | readonly DeliverableVerificationItem[];
+	verificationItems?: readonly DeliverableVerificationItem[];
+	risks?: string | readonly string[];
+	noKnownRisks?: boolean;
+	remainingIssues?: string | readonly string[];
+}
+
+/** Compact, conclusion-first decision snapshot persisted on `AssignedTaskRecord` for zero-IO `[ACCEPT]` cards. */
+export interface DeliverableDecisionBrief {
+	summary: string;
+	rootCause?: string;
+	changes?: string;
+	verification?: DeliverableVerificationItem[];
+	verificationSummary?: string;
+	risks?: string[];
+	noKnownRisks?: boolean;
+	remainingIssues?: string[];
 }
 
 /** Framework-populated metadata header written above the deliverable body (does not count toward DELIVERABLE_MAX_CHARS). */
@@ -168,23 +213,84 @@ export type DeliverableValidationResult =
 	| { ok: true; fields: DeliverableFields; body: string; bodyChars: number; inline: boolean }
 	| { ok: false; error: string };
 
+function cleanVerificationItems(raw: unknown): DeliverableVerificationItem[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const items: DeliverableVerificationItem[] = [];
+	for (const entry of raw) {
+		if (!entry || typeof entry !== "object") continue;
+		const rec = entry as Record<string, unknown>;
+		const name = cleanOptionalField(rec.name);
+		if (!name) continue;
+		const rawResult = typeof rec.result === "string" ? rec.result.trim().toLowerCase() : "";
+		const result: DeliverableVerificationResult =
+			rawResult === "failed" || rawResult === "fail"
+				? "failed"
+				: rawResult === "skipped" || rawResult === "skip"
+					? "skipped"
+					: "passed";
+		const reproducedBeforeFix = rec.reproducedBeforeFix === true ? true : rec.reproducedBeforeFix === false ? false : undefined;
+		const detail = cleanOptionalField(rec.detail);
+		items.push({
+			name,
+			result,
+			...(reproducedBeforeFix !== undefined ? { reproducedBeforeFix } : {}),
+			...(detail !== undefined ? { detail } : {}),
+		});
+	}
+	return items.length > 0 ? items : undefined;
+}
+
+export function formatVerificationItemLine(item: DeliverableVerificationItem): string {
+	const icon = item.result === "passed" ? "✓" : item.result === "failed" ? "✗" : "○";
+	const tags: string[] = [item.result];
+	if (item.reproducedBeforeFix === true) tags.push("reproduced before fix");
+	const detailPart = item.detail ? ` — ${item.detail}` : "";
+	return `${icon} ${item.name} (${tags.join(", ")})${detailPart}`;
+}
+
+function cleanStringOrBulletList(raw: unknown): { text?: string; explicitEmptyArray: boolean } {
+	if (Array.isArray(raw)) {
+		const cleaned = raw
+			.map((item) => cleanOptionalField(item))
+			.filter((item): item is string => item !== undefined);
+		if (cleaned.length === 0) return { explicitEmptyArray: true };
+		return { text: cleaned.map((line) => `- ${line}`).join("\n"), explicitEmptyArray: false };
+	}
+	return { text: cleanOptionalField(raw), explicitEmptyArray: false };
+}
+
 /** Trim, redact M13 secrets, and drop blank/invisible optional fields from raw deliverable input. */
-export function normalizeDeliverableFields(raw: Partial<DeliverableFields>): DeliverableFields {
+export function normalizeDeliverableFields(raw: DeliverableInput): DeliverableFields {
 	const summary = typeof raw.summary === "string" ? redactCommandSecrets(raw.summary.trim()) : "";
+	const rootCause = cleanOptionalField(raw.rootCause);
 	const problem = cleanOptionalField(raw.problem);
 	const reworkResponse = cleanOptionalField(raw.reworkResponse);
 	const approach = cleanOptionalField(raw.approach);
 	const changes = cleanOptionalField(raw.changes);
-	const verification = cleanOptionalField(raw.verification);
-	const risks = cleanOptionalField(raw.risks);
+	const verificationItems = Array.isArray(raw.verification)
+		? cleanVerificationItems(raw.verification)
+		: cleanVerificationItems(raw.verificationItems);
+	const verification = Array.isArray(raw.verification)
+		? verificationItems
+			? verificationItems.map((item) => `- ${formatVerificationItemLine(item)}`).join("\n")
+			: undefined
+		: cleanOptionalField(raw.verification);
+	const risksNorm = cleanStringOrBulletList(raw.risks);
+	const risks = risksNorm.text;
+	const noKnownRisks = !risks && (risksNorm.explicitEmptyArray || raw.noKnownRisks === true) ? true : undefined;
+	const remainingIssues = cleanStringOrBulletList(raw.remainingIssues).text;
 	return {
 		summary,
-		...(problem !== undefined ? { problem } : {}),
+		...(rootCause !== undefined ? { rootCause } : {}),
+		...(problem !== undefined && problem !== rootCause ? { problem } : {}),
 		...(reworkResponse !== undefined ? { reworkResponse } : {}),
 		...(approach !== undefined ? { approach } : {}),
 		...(changes !== undefined ? { changes } : {}),
 		...(verification !== undefined ? { verification } : {}),
+		...(verificationItems !== undefined ? { verificationItems } : {}),
 		...(risks !== undefined ? { risks } : {}),
+		...(noKnownRisks ? { noKnownRisks: true } : {}),
+		...(remainingIssues !== undefined ? { remainingIssues } : {}),
 	};
 }
 
@@ -192,16 +298,18 @@ export function normalizeDeliverableFields(raw: Partial<DeliverableFields>): Del
  * Render the structured deliverable body in canonical section order.
  * Omitted or blank optional fields are skipped so deliverables stay compact and never contain empty placeholder headings.
  */
-export function renderDeliverableBody(rawFields: DeliverableFields): string {
+export function renderDeliverableBody(rawFields: DeliverableInput): string {
 	const fields = normalizeDeliverableFields(rawFields);
 	const sections: Array<[string, string | undefined]> = [
 		["Summary", fields.summary],
 		["Rework Response", fields.reworkResponse],
+		["Root Cause", fields.rootCause],
 		["Problem", fields.problem],
 		["Approach", fields.approach],
 		["Changes", fields.changes],
 		["Verification", fields.verification],
 		["Risks", fields.risks],
+		["Remaining Issues", fields.remainingIssues],
 	];
 	const parts: string[] = [];
 	for (const [heading, content] of sections) {
@@ -211,17 +319,59 @@ export function renderDeliverableBody(rawFields: DeliverableFields): string {
 	return parts.join("\n\n");
 }
 
+function splitCompactBulletLines(raw: string | undefined, maxItems: number, maxLineChars: number): string[] | undefined {
+	if (!raw) return undefined;
+	const out: string[] = [];
+	for (const line of raw.split(/\r?\n/)) {
+		const cleaned = line.replace(/^\s*(?:[-*+•]|\d+[.)])\s+/, "").trim();
+		if (!hasVisibleContent(cleaned)) continue;
+		out.push(oneLine(cleaned, maxLineChars));
+		if (out.length >= maxItems) break;
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+/** Extract a bounded, conclusion-first decision brief (omitting process/approach prose) for `[ACCEPT]` cards. */
+export function extractDeliverableDecisionBrief(raw: DeliverableInput): DeliverableDecisionBrief | undefined {
+	const fields = normalizeDeliverableFields(raw);
+	if (!hasVisibleContent(fields.summary)) return undefined;
+	const summary = oneLine(fields.summary, 240);
+	const rootCauseRaw = fields.rootCause ?? fields.problem;
+	const rootCause = rootCauseRaw ? oneLine(rootCauseRaw, 220) : undefined;
+	const changes = fields.changes ? oneLine(fields.changes, 220) : undefined;
+	const verification = fields.verificationItems?.slice(0, 6).map((item) => ({
+		name: oneLine(item.name, 100),
+		result: item.result,
+		...(item.reproducedBeforeFix !== undefined ? { reproducedBeforeFix: item.reproducedBeforeFix } : {}),
+		...(item.detail ? { detail: oneLine(item.detail, 80) } : {}),
+	}));
+	const verificationSummary = !verification && fields.verification ? oneLine(fields.verification, 180) : undefined;
+	const risks = splitCompactBulletLines(fields.risks, 4, 140);
+	const noKnownRisks = !risks && fields.noKnownRisks ? true : undefined;
+	const remainingIssues = splitCompactBulletLines(fields.remainingIssues, 4, 140);
+	return {
+		summary,
+		...(rootCause ? { rootCause } : {}),
+		...(changes ? { changes } : {}),
+		...(verification?.length ? { verification } : {}),
+		...(verificationSummary ? { verificationSummary } : {}),
+		...(risks?.length ? { risks } : {}),
+		...(noKnownRisks ? { noKnownRisks: true } : {}),
+		...(remainingIssues?.length ? { remainingIssues } : {}),
+	};
+}
+
 /**
  * Validate deliverable fields and body length before persisting or notifying a superior.
  *
  * Rules:
  * - `summary` is always required and must contain visible text.
  * - `reworkResponse` is required on rework submissions (`version >= 2`).
- * - Other fields (`problem`, `approach`, `changes`, `verification`, `risks`) may be omitted when not applicable.
+ * - Other fields (`rootCause`/`problem`, `approach`, `changes`, `verification`, `risks`, `remainingIssues`) may be omitted when not applicable.
  * - The rendered body (excluding framework metadata header) must not exceed `DELIVERABLE_MAX_CHARS` (8,000 chars).
  */
 export function validateDeliverable(
-	raw: Partial<DeliverableFields>,
+	raw: DeliverableInput,
 	options: { version?: number; requireReworkResponse?: boolean; maxChars?: number; inlineMaxChars?: number } = {},
 ): DeliverableValidationResult {
 	const version = Math.max(1, Math.floor(options.version ?? 1));
@@ -444,10 +594,11 @@ function oneLine(text: string, maxChars: number): string {
 /**
  * Format the body of the superior's delivery receipt:
  * - `body.length <= DELIVERABLE_INLINE_MAX_CHARS` (1,000): displays the full rendered deliverable inline with no path pointer.
- * - `body.length > DELIVERABLE_INLINE_MAX_CHARS`: displays a compact summary + explicit version and file path to read on demand.
+ * - `body.length > DELIVERABLE_INLINE_MAX_CHARS`: displays a conclusion-first decision summary (outcome, root cause, verification,
+ *   risks/remaining issues, rework response; omits verbose investigation/approach prose) + explicit version and file path.
  */
 export function formatDeliverableReceiptBody(input: {
-	fields: DeliverableFields;
+	fields: DeliverableInput;
 	body: string;
 	version: number;
 	displayPath: string;
@@ -460,8 +611,25 @@ export function formatDeliverableReceiptBody(input: {
 		return { inline: true, text: safeBody };
 	}
 	const lines: string[] = [`Summary: ${oneLine(safeFields.summary, RECEIPT_SUMMARY_MAX_CHARS)}`];
-	if (safeFields.verification) {
+	const rootCause = safeFields.rootCause ?? safeFields.problem;
+	if (rootCause) {
+		lines.push(`Root cause: ${oneLine(rootCause, RECEIPT_LINE_MAX_CHARS)}`);
+	}
+	if (safeFields.verificationItems?.length) {
+		const reproCount = safeFields.verificationItems.filter((item) => item.reproducedBeforeFix === true).length;
+		const summaryItems = safeFields.verificationItems.slice(0, 3).map(formatVerificationItemLine).join("; ");
+		const reproTag = reproCount > 0 && !summaryItems.includes("reproduced before fix") ? " (reproduced before fix)" : "";
+		lines.push(`Verification: ${oneLine(`${summaryItems}${reproTag}`, RECEIPT_LINE_MAX_CHARS)}`);
+	} else if (safeFields.verification) {
 		lines.push(`Verification: ${oneLine(safeFields.verification, RECEIPT_LINE_MAX_CHARS)}`);
+	}
+	if (safeFields.risks) {
+		lines.push(`Risks: ${oneLine(safeFields.risks, RECEIPT_LINE_MAX_CHARS)}`);
+	} else if (safeFields.noKnownRisks) {
+		lines.push("Risks: None known");
+	}
+	if (safeFields.remainingIssues) {
+		lines.push(`Remaining issues: ${oneLine(safeFields.remainingIssues, RECEIPT_LINE_MAX_CHARS)}`);
 	}
 	if ((input.version >= 2 || Boolean(safeFields.reworkResponse)) && safeFields.reworkResponse) {
 		lines.push(`Rework response: ${oneLine(safeFields.reworkResponse, RECEIPT_LINE_MAX_CHARS)}`);

@@ -19,6 +19,7 @@ import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	deliverableDigest,
 	deliverableFileHash,
+	extractDeliverableDecisionBrief,
 	formatDeliverableReceiptBody,
 	listDeliverableVersions,
 	normalizeDeliverableFields,
@@ -633,6 +634,9 @@ export function deliverReportForHost(
 				const verifySummary = deliverable ? compactOneLineSummary(deliverable.fields.verification, 60) : undefined;
 				if (verifySummary) rec.deliverableVerifySummary = verifySummary;
 				else delete rec.deliverableVerifySummary;
+				const decisionBrief = deliverable ? extractDeliverableDecisionBrief(deliverable.fields) : undefined;
+				if (decisionBrief) rec.deliverableDecision = decisionBrief;
+				else delete rec.deliverableDecision;
 				delete rec.lastBlockerText;
 				delete rec.lastBlockerAt;
 				if (!rec.reviewOf) {

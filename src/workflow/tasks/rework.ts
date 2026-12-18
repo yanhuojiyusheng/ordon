@@ -1033,6 +1033,7 @@ export async function reworkTaskForHost(
 				delete rec.deliverableDiffStat;
 				delete rec.deliverableTouchedFiles;
 				delete rec.deliverableVerifySummary;
+				delete rec.deliverableDecision;
 				captureAdoptedVerdict(rec);
 				delete rec.reviewVerdict;
 				delete rec.acceptanceState;
@@ -1123,6 +1124,7 @@ export async function reworkTaskForHost(
 				delete rec.deliverableDiffStat;
 				delete rec.deliverableTouchedFiles;
 				delete rec.deliverableVerifySummary;
+				delete rec.deliverableDecision;
 				captureAdoptedVerdict(rec);
 				delete rec.reviewVerdict;
 				delete rec.acceptanceState;

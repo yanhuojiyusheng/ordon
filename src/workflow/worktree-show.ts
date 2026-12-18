@@ -81,12 +81,53 @@ function gitBounded(
  */
 export const DELIVER_INLINE_DIFF_MAX_BYTES = 4096;
 
+/** Per-category net diff breakdown (`source` / `tests` / `config` / `docs` / `other`) for at-a-glance `[ACCEPT]` cards. */
+export interface DeliverWorktreeDiffCategoryStat {
+	category: WorktreeFileCategory;
+	files: number;
+	added: number;
+	deleted: number;
+	binary?: number;
+}
+
 /** Lightweight net diff summary returned alongside a `deliver` receipt preview and cached on the task ledger for `[READY]`. */
 export interface DeliverWorktreeDiffStat {
 	files: number;
 	added: number;
 	deleted: number;
 	binary?: number;
+	byCategory?: DeliverWorktreeDiffCategoryStat[];
+}
+
+function buildDiffCategoryStats(
+	entries: ReadonlyArray<{ path: string; added: number; deleted: number; binary?: boolean; category?: WorktreeFileCategory }>,
+): DeliverWorktreeDiffCategoryStat[] | undefined {
+	const buckets = new Map<WorktreeFileCategory, { files: number; added: number; deleted: number; binary: number }>();
+	for (const entry of entries) {
+		const cat = entry.category ?? classifyWorktreeFile(entry.path);
+		let bucket = buckets.get(cat);
+		if (!bucket) {
+			bucket = { files: 0, added: 0, deleted: 0, binary: 0 };
+			buckets.set(cat, bucket);
+		}
+		bucket.files += 1;
+		bucket.added += Math.max(0, entry.added);
+		bucket.deleted += Math.max(0, entry.deleted);
+		if (entry.binary) bucket.binary += 1;
+	}
+	const result: DeliverWorktreeDiffCategoryStat[] = [];
+	for (const cat of WORKTREE_FILE_CATEGORIES) {
+		const bucket = buckets.get(cat);
+		if (!bucket || bucket.files === 0) continue;
+		result.push({
+			category: cat,
+			files: bucket.files,
+			added: bucket.added,
+			deleted: bucket.deleted,
+			...(bucket.binary > 0 ? { binary: bucket.binary } : {}),
+		});
+	}
+	return result.length > 0 ? result : undefined;
 }
 
 export interface DeliverWorktreeDiffResult {
@@ -108,6 +149,7 @@ function summarizeWorktreeDiffStat(
 	);
 	if (!numstat.ok && untracked.length === 0) return undefined;
 	const seen = new Set<string>();
+	const catEntries: Array<{ path: string; added: number; deleted: number; binary: boolean }> = [];
 	let added = 0;
 	let deleted = 0;
 	let binary = 0;
@@ -123,9 +165,13 @@ function summarizeWorktreeDiffStat(
 			seen.add(filePath);
 			if (addedRaw === "-" || deletedRaw === "-") {
 				binary += 1;
+				catEntries.push({ path: filePath, added: 0, deleted: 0, binary: true });
 			} else {
-				added += Math.max(0, Number.parseInt(addedRaw, 10) || 0);
-				deleted += Math.max(0, Number.parseInt(deletedRaw, 10) || 0);
+				const a = Math.max(0, Number.parseInt(addedRaw, 10) || 0);
+				const d = Math.max(0, Number.parseInt(deletedRaw, 10) || 0);
+				added += a;
+				deleted += d;
+				catEntries.push({ path: filePath, added: a, deleted: d, binary: false });
 			}
 		}
 	}
@@ -134,15 +180,22 @@ function summarizeWorktreeDiffStat(
 		if (!filePath || seen.has(filePath)) continue;
 		seen.add(filePath);
 		const info = inspectUntrackedFileStats(dir, rawFilePath);
-		if (info.binary) binary += 1;
-		else added += info.added;
+		if (info.binary) {
+			binary += 1;
+			catEntries.push({ path: filePath, added: 0, deleted: 0, binary: true });
+		} else {
+			added += info.added;
+			catEntries.push({ path: filePath, added: info.added, deleted: 0, binary: false });
+		}
 	}
+	const byCategory = buildDiffCategoryStats(catEntries);
 	return {
 		stat: {
 			files: seen.size,
 			added,
 			deleted,
 			...(binary > 0 ? { binary } : {}),
+			...(byCategory ? { byCategory } : {}),
 		},
 		touchedFiles: [...seen],
 	};
@@ -259,6 +312,7 @@ export function formatDeliverWorktreeDiffDetailed(
 			: statParts;
 		const binary = inventory.files.filter((f) => f.binary).length;
 		const fallbackSummary = inventory.error ? summarizeWorktreeDiffStat(record.path, ref, untracked) : undefined;
+		const invByCategory = inventory.error ? undefined : buildDiffCategoryStats(inventory.files);
 		const invStat: DeliverWorktreeDiffStat | undefined = inventory.error
 			? fallbackSummary?.stat
 			: {
@@ -266,6 +320,7 @@ export function formatDeliverWorktreeDiffDetailed(
 					added: inventory.totalAdded,
 					deleted: inventory.totalDeleted,
 					...(binary > 0 ? { binary } : {}),
+					...(invByCategory ? { byCategory: invByCategory } : {}),
 				};
 		const touchedFiles = inventory.error
 			? fallbackSummary?.touchedFiles

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
 import { legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
-import { isContextMode, type ContextMode } from "../rack/rack-protocol.js";
+import { isContextMode, WORKTREE_FILE_CATEGORIES, type ContextMode, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { writeJsonAtomic } from "../team/team.js";
 import {
 	normalizeAcceptanceStateLenient,
@@ -19,7 +19,7 @@ import {
 	type StoredBrief,
 	type WriteScopeEntry,
 } from "./brief.js";
-import type { ReviewVerdictStatus } from "./deliverable.js";
+import type { DeliverableDecisionBrief, DeliverableVerificationItem, ReviewVerdictStatus } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import {
@@ -50,12 +50,22 @@ export interface TaskRunSnapshot {
 	priorReportKey?: string;
 }
 
+/** Per-category net diff breakdown persisted on `DeliverableDiffStat` for zero-subprocess `[ACCEPT]` cards. */
+export interface DeliverableDiffCategoryStat {
+	category: WorktreeFileCategory;
+	files: number;
+	added: number;
+	deleted: number;
+	binary?: number;
+}
+
 /** Lightweight net diff summary cached on a task record at `deliver` time so `[READY]` renders without spawning git. */
 export interface DeliverableDiffStat {
 	files: number;
 	added: number;
 	deleted: number;
 	binary?: number;
+	byCategory?: DeliverableDiffCategoryStat[];
 }
 
 /** Compact verdict written back onto a subject task when a linked `reviewOf` review task completes. */
@@ -165,6 +175,8 @@ export interface UnifiedTaskRecord {
 	deliverableTouchedFiles?: string[];
 	/** Compact M13-redacted one-line verification summary extracted from `deliver.fields.verification` for `[READY]`. */
 	deliverableVerifySummary?: string;
+	/** Compact conclusion-first decision snapshot persisted at `deliver` time for zero-IO `[ACCEPT]` cards. */
+	deliverableDecision?: DeliverableDecisionBrief;
 	/** Latest unresolved M13-redacted `report(kind="blocker")` one-line summary for `[READY]` `BLOCKED` bucket (cleared on deliver/rework/superior talk/finish). */
 	lastBlockerText?: string;
 	/** Timestamp (ms) of the latest unresolved blocker report. */
@@ -762,11 +774,38 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 						typeof added === "number" && Number.isFinite(added) && added >= 0 &&
 						typeof deleted === "number" && Number.isFinite(deleted) && deleted >= 0
 					) {
+						let byCategory: DeliverableDiffCategoryStat[] | undefined;
+						if (Array.isArray(entry.deliverableDiffStat.byCategory)) {
+							const validCats = new Set<string>(WORKTREE_FILE_CATEGORIES);
+							const parsed: DeliverableDiffCategoryStat[] = [];
+							for (const rawCat of entry.deliverableDiffStat.byCategory) {
+								if (!isRecord(rawCat)) continue;
+								if (typeof rawCat.category !== "string" || !validCats.has(rawCat.category)) continue;
+								if (
+									typeof rawCat.files !== "number" || !Number.isFinite(rawCat.files) || rawCat.files <= 0 ||
+									typeof rawCat.added !== "number" || !Number.isFinite(rawCat.added) || rawCat.added < 0 ||
+									typeof rawCat.deleted !== "number" || !Number.isFinite(rawCat.deleted) || rawCat.deleted < 0
+								) {
+									continue;
+								}
+								parsed.push({
+									category: rawCat.category as WorktreeFileCategory,
+									files: Math.floor(rawCat.files),
+									added: Math.floor(rawCat.added),
+									deleted: Math.floor(rawCat.deleted),
+									...(typeof rawCat.binary === "number" && Number.isFinite(rawCat.binary) && rawCat.binary > 0
+										? { binary: Math.floor(rawCat.binary) }
+										: {}),
+								});
+							}
+							if (parsed.length > 0) byCategory = parsed;
+						}
 						rec.deliverableDiffStat = {
 							files: Math.floor(files),
 							added: Math.floor(added),
 							deleted: Math.floor(deleted),
 							...(typeof binary === "number" && Number.isFinite(binary) && binary > 0 ? { binary: Math.floor(binary) } : {}),
+							...(byCategory ? { byCategory } : {}),
 						};
 					} else {
 						delete rec.deliverableDiffStat;
@@ -790,6 +829,43 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.deliverableVerifySummary = entry.deliverableVerifySummary.trim();
 				} else {
 					delete rec.deliverableVerifySummary;
+				}
+				if (isRecord(entry.deliverableDecision) && typeof entry.deliverableDecision.summary === "string" && entry.deliverableDecision.summary.trim()) {
+					const rawDec = entry.deliverableDecision;
+					const summaryText = entry.deliverableDecision.summary.trim();
+					const verification: DeliverableVerificationItem[] = [];
+					if (Array.isArray(rawDec.verification)) {
+						for (const item of rawDec.verification.slice(0, 6)) {
+							if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+							const res = item.result === "failed" || item.result === "skipped" ? item.result : "passed";
+							verification.push({
+								name: item.name.trim(),
+								result: res,
+								...(typeof item.reproducedBeforeFix === "boolean" ? { reproducedBeforeFix: item.reproducedBeforeFix } : {}),
+								...(typeof item.detail === "string" && item.detail.trim() ? { detail: item.detail.trim() } : {}),
+							});
+						}
+					}
+					const risks = Array.isArray(rawDec.risks)
+						? rawDec.risks.filter((r): r is string => typeof r === "string" && r.trim().length > 0).map((r) => r.trim()).slice(0, 4)
+						: [];
+					const remainingIssues = Array.isArray(rawDec.remainingIssues)
+						? rawDec.remainingIssues.filter((r): r is string => typeof r === "string" && r.trim().length > 0).map((r) => r.trim()).slice(0, 4)
+						: [];
+					rec.deliverableDecision = {
+						summary: summaryText,
+						...(typeof rawDec.rootCause === "string" && rawDec.rootCause.trim() ? { rootCause: rawDec.rootCause.trim() } : {}),
+						...(typeof rawDec.changes === "string" && rawDec.changes.trim() ? { changes: rawDec.changes.trim() } : {}),
+						...(verification.length > 0 ? { verification } : {}),
+						...(typeof rawDec.verificationSummary === "string" && rawDec.verificationSummary.trim()
+							? { verificationSummary: rawDec.verificationSummary.trim() }
+							: {}),
+						...(risks.length > 0 ? { risks } : {}),
+						...(rawDec.noKnownRisks === true && risks.length === 0 ? { noKnownRisks: true } : {}),
+						...(remainingIssues.length > 0 ? { remainingIssues } : {}),
+					};
+				} else {
+					delete rec.deliverableDecision;
 				}
 				if (typeof entry.lastBlockerText === "string" && entry.lastBlockerText.trim()) {
 					rec.lastBlockerText = entry.lastBlockerText.trim();

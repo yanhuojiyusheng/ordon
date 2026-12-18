@@ -293,6 +293,7 @@ function buildRecoveredAcceptanceCard(
 		version: state.forVersion,
 		hasWorktree,
 		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
+		...(rec.deliverableDecision ? { decision: rec.deliverableDecision } : {}),
 		state,
 		driftText: driftReport.summary,
 		driftReport,

@@ -329,7 +329,12 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 
 	const ledgerAfterDeliver = readTaskLedger(rt.paths);
 	const baiRow = ledgerAfterDeliver.get(wtTask.taskId)!;
-	expect(baiRow.deliverableDiffStat).toEqual({ files: 1, added: 2, deleted: 1 });
+	expect(baiRow.deliverableDiffStat).toEqual({
+		files: 1,
+		added: 2,
+		deleted: 1,
+		byCategory: [{ category: "source", files: 1, added: 2, deleted: 1 }],
+	});
 	expect(baiRow.deliverableVerifySummary).toContain("pnpm test parser -> 12/12 passed");
 	expect(baiRow.deliverableVerifySummary).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
 

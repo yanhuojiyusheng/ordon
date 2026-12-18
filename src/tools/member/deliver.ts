@@ -4,7 +4,7 @@ import {
 	DELIVERABLE_INLINE_MAX_CHARS,
 	DELIVERABLE_MAX_CHARS,
 	validateDeliverable,
-	type DeliverableFields,
+	type DeliverableInput,
 } from "../../workflow/deliverable.ts";
 import type { MemberActiveTaskRef } from "./plan.ts";
 import { nextRequestId, refused, type CallHostRpc, type EmitMemberEvent } from "./request.ts";
@@ -14,6 +14,26 @@ type DeliverDetails =
 	| { status: "submitted"; taskId: string; version: number; bodyChars: number; inline: boolean }
 	| { status: "error"; ok: false; requestId?: string }
 	| { status: "unknown"; ok: false; requestId: string };
+
+const verificationItemSchema = Type.Object({
+	name: Type.String({
+		minLength: 1,
+		description: "Short check or regression test name.",
+	}),
+	result: Type.Union([Type.Literal("passed"), Type.Literal("failed"), Type.Literal("skipped")], {
+		description: "Outcome of this check.",
+	}),
+	reproducedBeforeFix: Type.Optional(
+		Type.Boolean({
+			description: "True when this test/probe failed before the fix and passed after.",
+		}),
+	),
+	detail: Type.Optional(
+		Type.String({
+			description: "Optional one-line note (e.g. count or scope).",
+		}),
+	),
+});
 
 const parameters = Type.Object({
 	taskId: Type.Optional(
@@ -25,40 +45,53 @@ const parameters = Type.Object({
 	summary: Type.String({
 		minLength: 1,
 		description:
-			"Required (1–3 concise sentences): core outcome or verdict. Reviewer/explorer MUST start with Accepted / Changes Required / Gaps Found. High density, zero fluff.",
+			"Required (1–3 concise sentences): core outcome, behavior fix, or verdict. Reviewer/explorer MUST start with Accepted / Changes Required / Gaps Found. Conclusions first, zero process log.",
 	}),
+	rootCause: Type.Optional(
+		Type.String({
+			description:
+				"Optional (1–2 sentences): confirmed root cause for bug fixes or investigations. Omit when not applicable.",
+		}),
+	),
 	reworkResponse: Type.Optional(
 		Type.String({
 			description:
 				"Required on rework submissions (v2+) and when revising an already-delivered pending_review deliverable (including it requests the next version instead of an idempotent retry): point-by-point response to the previous rework feedback or the revisions made. Omit on v1.",
 		}),
 	),
-	problem: Type.Optional(
+	changes: Type.Optional(
 		Type.String({
-			description: "Optional: problem background, root cause, or scope boundary. Omit if trivial or unchanged on rework.",
+			description:
+				"Optional: concise behavior change and modified files (`path:line`), or key code locations & evidence for read-only roles.",
+		}),
+	),
+	verification: Type.Optional(
+		Type.Union([Type.Array(verificationItemSchema), Type.String()], {
+			description:
+				"Optional: preferred structured array `[{ name, result, reproducedBeforeFix?, detail? }]` (or one-line string summary) of checks actually run. No raw log dumps.",
+		}),
+	),
+	risks: Type.Optional(
+		Type.Union([Type.Array(Type.String()), Type.String()], {
+			description:
+				"Optional: residual functional/regression risks or P0/P1/P2 findings (`string[]` or text). Pass `[]` to confirm no known risks.",
+		}),
+	),
+	remainingIssues: Type.Optional(
+		Type.Union([Type.Array(Type.String()), Type.String()], {
+			description:
+				"Optional: non-blocking P2 items or out-of-scope follow-ups (`path:line`). Omit if none.",
 		}),
 	),
 	approach: Type.Optional(
 		Type.String({
 			description:
-				"Optional: implementation path and key trade-offs (worker/manager), or investigation/acceptance methodology (reviewer/explorer). Omit when not applicable.",
+				"Optional: deeper design trade-offs or investigation steps (saved in the deliverable file; omitted from compact summary cards).",
 		}),
 	),
-	changes: Type.Optional(
+	problem: Type.Optional(
 		Type.String({
-			description:
-				"Optional: changed files (`path:line` + change summary), or key code locations & evidence for read-only roles. Omit when not applicable.",
-		}),
-	),
-	verification: Type.Optional(
-		Type.String({
-			description: "Optional: commands/probes actually executed and one-line results (no raw log dumps). Omit if nothing was run.",
-		}),
-	),
-	risks: Type.Optional(
-		Type.String({
-			description:
-				"Optional: open risks, P0/P1/P2 findings, or unverified assumptions / out-of-scope follow-ups (`path:line`). Omit if none.",
+			description: "Legacy alias for `rootCause` (prefer `rootCause`).",
 		}),
 	),
 });
@@ -159,14 +192,16 @@ export function createDeliverTool(
 				? false
 				: expectedVersion >= 2 || (matchedTask?.reworkCount ?? 0) > 0;
 
-			const rawFields: Partial<DeliverableFields> = {
+			const rawFields: DeliverableInput = {
 				summary: params.summary,
-				reworkResponse: params.reworkResponse,
+				rootCause: params.rootCause,
 				problem: params.problem,
+				reworkResponse: params.reworkResponse,
 				approach: params.approach,
 				changes: params.changes,
 				verification: params.verification,
 				risks: params.risks,
+				remainingIssues: params.remainingIssues,
 			};
 			const checked = validateDeliverable(rawFields, {
 				version: expectedVersion,
