@@ -525,8 +525,18 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 	for (const t of input.tasks ?? []) {
 		const prev = nodes.get(t.taskId);
 		const title = taskDisplayTitle(t.title, t.text) || t.taskId;
-		const start = t.startedAt ?? t.createdAt;
-		const end = Math.max(now, start);
+		const startedAt =
+			typeof t.startedAt === "number" && Number.isFinite(t.startedAt) && t.startedAt > 0 ? t.startedAt : undefined;
+		// Match `buildTeamActivity` (src/workflow/activity.ts): only a task that is truly executing grows with the clock.
+		// Queued/pending_review rows (or a row that already reported done) must not turn acceptance wait into work time.
+		const running = t.state === "active" && t.reportedDone !== true && startedAt !== undefined;
+		// `InFlightTaskRecord` does not expose `deliveredAt`; read it defensively so a metric-less pending_review
+		// row is still capped at its delivery time instead of falling back to `now`.
+		const rawDeliveredAt = (t as { deliveredAt?: unknown }).deliveredAt;
+		const deliveredAt =
+			typeof rawDeliveredAt === "number" && Number.isFinite(rawDeliveredAt) && rawDeliveredAt > 0 ? rawDeliveredAt : undefined;
+		const start = startedAt ?? t.createdAt;
+		const end = running ? Math.max(now, start) : Math.max(start, deliveredAt ?? start);
 		if (prev) {
 			prev.title = title;
 			if (t.parentTaskId) prev.parentTaskId = t.parentTaskId;
