@@ -45,12 +45,12 @@ const parameters = Type.Object({
 	summary: Type.String({
 		minLength: 1,
 		description:
-			"Required (1–3 concise sentences): core outcome, behavior fix, or verdict. Reviewer/explorer MUST start with Accepted / Changes Required / Gaps Found. Conclusions first, zero process log.",
+			"Required (1–3 concise sentences): core outcome or verdict. Conclusions first, zero process log.",
 	}),
 	rootCause: Type.Optional(
 		Type.String({
 			description:
-				"Optional (1–2 sentences): confirmed root cause for bug fixes or investigations. Omit when not applicable.",
+				"Optional (1–2 sentences): underlying cause when diagnosing a failure or issue. Omit when not applicable.",
 		}),
 	),
 	reworkResponse: Type.Optional(
@@ -74,13 +74,13 @@ const parameters = Type.Object({
 	risks: Type.Optional(
 		Type.Union([Type.Array(Type.String()), Type.String()], {
 			description:
-				"Optional: residual functional/regression risks or P0/P1/P2 findings (`string[]` or text). Pass `[]` to confirm no known risks.",
+				"Optional: residual risks, blockers, or material findings (`string[]` or text). Pass `[]` to confirm no known risks.",
 		}),
 	),
 	remainingIssues: Type.Optional(
 		Type.Union([Type.Array(Type.String()), Type.String()], {
 			description:
-				"Optional: non-blocking P2 items or out-of-scope follow-ups (`path:line`). Omit if none.",
+				"Optional: non-blocking follow-ups or out-of-scope items (`path:line`). Omit if none.",
 		}),
 	),
 	approach: Type.Optional(
@@ -103,7 +103,7 @@ function deliverDocsFor(role: string | undefined): { description: string; prompt
 		`Only \`summary\` is always required (\`reworkResponse\` is required on v2+ rework); leave non-applicable optional fields empty. When this is your last open task, deliver terminates this turn immediately and freezes your worktree read-only until rework_task or talk (final plan step auto-completes; no need to pair with plan).`;
 	if (role === "reviewer" || role === "explorer") {
 		return {
-			description: `${base} Lead \`summary\` with Accepted / Changes Required / Gaps Found; use \`changes\` for key code evidence and \`risks\` for P0/P1/P2 findings.`,
+			description: `${base} State your clear verdict or conclusion upfront in \`summary\`; use \`changes\` for key inspected evidence and \`risks\` for concrete findings.`,
 			promptSnippet: `Call alone to submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars); terminates turn on sole task.`,
 		};
 	}

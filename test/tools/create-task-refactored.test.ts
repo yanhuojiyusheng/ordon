@@ -139,16 +139,22 @@ describe("create_task shorthand parsers", () => {
 		expect(regularWrite.verify).toBe("pnpm typecheck && pnpm test");
 		expect(regularWrite.acceptance).toEqual({
 			checks: ["pnpm typecheck", "pnpm test"],
-			review: "auto",
 			autoRework: { maxRounds: 3 },
 		});
+
+		const neutralPlainWrite = resolveCreateTaskDefaults(
+			{ target: "w1", goal: "Draft architecture doc" },
+			{ isBossRoot: false, targetRole: "worker" },
+		);
+		expect(neutralPlainWrite.isolate).toBe(true);
+		expect(neutralPlainWrite.acceptance).toBeUndefined();
 
 		const optOutIsolate = resolveCreateTaskDefaults(
 			{ target: "w1", goal: "Quick tweak", isolate: false, autoRework: false },
 			{ isBossRoot: false, targetRole: "worker" },
 		);
 		expect(optOutIsolate.isolate).toBeUndefined();
-		expect(optOutIsolate.acceptance).toEqual({ review: "auto", autoRework: false });
+		expect(optOutIsolate.acceptance).toEqual({ autoRework: false });
 
 		const bossRoot = resolveCreateTaskDefaults(
 			{ target: "boss", goal: "Ship feature", checks: ["pnpm check"] },
@@ -209,11 +215,11 @@ describe("create_task runtime behavior after refactor", () => {
 		const createTool = createCreateTaskTool(() => rt);
 		const ctx = {} as never;
 
-		// 1) Default write task (implicit isolate: true + review: "auto") with no reviewer in team -> degrades to ready!
+		// 1) Explicit options.review: "auto" with no reviewer in team -> degrades gracefully to ready!
 		arm();
 		const resAuto = await createTool.execute(
 			"c-auto",
-			{ target: "w1", goal: "Implement feature with default acceptance" },
+			{ target: "w1", goal: "Implement feature with auto acceptance", options: { review: "auto" } },
 			undefined,
 			undefined,
 			ctx,

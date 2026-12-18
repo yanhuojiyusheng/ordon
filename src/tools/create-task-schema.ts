@@ -401,12 +401,12 @@ export function parseCreateTaskItem(
 
 /**
  * Build `TaskAcceptanceSpec` and brief `verify` string from parsed `create_task` options,
- * applying intent-driven defaults for regular write tasks:
+ * applying domain-neutral defaults for regular write tasks:
  * - Regular write tasks (non-boss, non-readOnly, non-reviewOf, non-independent) default to
- *   `isolate: true` (unless `options.isolate === false`) and `acceptance.review: "auto"`
- *   (unless `options.review` or `options.reviewer` overrides it).
+ *   `isolate: true` (unless `options.isolate === false`) without forcing an automated review policy
+ *   (review runs only when explicitly requested via `options.review`/`options.reviewer` or project config).
  * - `checks` populates both `verify` (worker self-check guidance) and `acceptance.checks`
- *   (post-deliver frozen-worktree gate).
+ *   (post-deliver frozen-worktree exit predicate).
  * - For `target="boss"` root tasks, `checks` writes only to `verify` (inherited by clean-room
  *   `independent` explorers) and never mounts an acceptance pipeline.
  */
@@ -487,8 +487,8 @@ export function resolveCreateTaskDefaults(
 		};
 	}
 
-	// Regular write task: default to isolated worktree (unless explicitly disabled with options.isolate: false)
-	// and default acceptance pipeline with review: "auto".
+	// Regular write task: default to isolated worktree (unless explicitly disabled with options.isolate: false).
+	// Mount an acceptance spec only when checks or explicit acceptance options were supplied (neutral microkernel default).
 	const effectiveIsolate = item.isolate !== false;
 	const autoReworkSpec: TaskAcceptanceSpec["autoRework"] =
 		item.autoRework === false || item.autoRework === 0
@@ -497,17 +497,20 @@ export function resolveCreateTaskDefaults(
 				? { maxRounds: item.autoRework }
 				: undefined;
 
-	const acceptance: TaskAcceptanceSpec = {
-		...(checks ? { checks } : {}),
-		review: item.review ?? (item.reviewer ? "required" : "auto"),
-		...(item.reviewer ? { reviewer: item.reviewer } : {}),
-		...(item.integration ? { integration: item.integration } : {}),
-		...(autoReworkSpec !== undefined ? { autoRework: autoReworkSpec } : {}),
-	};
+	const hasAcceptance = Boolean(checks?.length || hasExplicitAcceptanceOverride);
+	const acceptance: TaskAcceptanceSpec | undefined = hasAcceptance
+		? {
+				...(checks ? { checks } : {}),
+				...(item.review ? { review: item.review } : item.reviewer ? { review: "required" } : {}),
+				...(item.reviewer ? { reviewer: item.reviewer } : {}),
+				...(item.integration ? { integration: item.integration } : {}),
+				...(autoReworkSpec !== undefined ? { autoRework: autoReworkSpec } : {}),
+			}
+		: undefined;
 
 	return {
 		...(effectiveIsolate ? { isolate: true } : {}),
 		...(verify ? { verify } : {}),
-		acceptance,
+		...(acceptance ? { acceptance } : {}),
 	};
 }
