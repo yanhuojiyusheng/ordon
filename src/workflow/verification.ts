@@ -83,16 +83,17 @@ export function normalizeVerificationCommand(raw: string): string {
 /**
  * Quote/escape-aware scan for shell syntax that could spoof or alter a verification exit code.
  *
- * - Single-quoted spans and backslash-escaped characters are shell literals, so operators inside them
- *   do not count (e.g. `vitest run -t 'foo|bar'`, `vitest run -t foo\|bar`).
+ * - Single-quoted spans (`'...'`), bash ANSI-C quoted spans (`$'...'`), and backslash-escaped characters are
+ *   shell literals, so operators inside them do not count (e.g. `vitest run -t 'foo|bar'`, `vitest run -t foo\|bar`).
  * - Double-quoted `| & ; < >` are literal arguments and stay allowed, but command substitution
  *   (`$(...)` and backticks) still executes and is rejected.
  * - Outside quotes every control/redirect operator (`;`, `|`, `&`, `<`, `>`, newline), subshell
- *   parenthesis, backtick, or `$(` is rejected; plain fd duplication (`2>&1`) stays allowed.
+ *   parenthesis, backtick, or `$(` is rejected; plain fd duplication (`2>&1`, `>&2`, `2>&-`) stays allowed,
+ *   while bash file redirects such as `>&out.txt` / `>& /tmp/out` are rejected.
  * - Unterminated quotes are rejected.
  */
 function hasUntrustworthyShellSyntax(command: string): boolean {
-	// 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+	// 0 = unquoted, 1 = single-quoted, 2 = double-quoted, 3 = ANSI-C single-quoted ($'...')
 	let quote = 0;
 	for (let i = 0; i < command.length; i++) {
 		const ch = command[i]!;
@@ -101,15 +102,34 @@ function hasUntrustworthyShellSyntax(command: string): boolean {
 			if (ch === "'") quote = 0;
 			continue;
 		}
-		if (ch === "\\") {
-			// Escaped characters are literal in unquoted and double-quoted contexts alike.
-			if (next !== undefined) i += 1;
+		if (quote === 3) {
+			if (ch === "\\") {
+				if (next !== undefined) i += 1;
+			} else if (ch === "'") {
+				quote = 0;
+			}
 			continue;
 		}
 		if (quote === 2) {
+			if (ch === "\\") {
+				// Inside double quotes POSIX/bash only escapes `"`, `\`, `$`, `` ` ``, and newline.
+				if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n") {
+					i += 1;
+				}
+				continue;
+			}
 			if (ch === '"') quote = 0;
 			else if (ch === "`") return true;
 			else if (ch === "$" && next === "(") return true;
+			continue;
+		}
+		if (ch === "\\") {
+			if (next !== undefined) i += 1;
+			continue;
+		}
+		if (ch === "$" && next === "'") {
+			quote = 3;
+			i += 1;
 			continue;
 		}
 		if (ch === "'") {
@@ -122,17 +142,15 @@ function hasUntrustworthyShellSyntax(command: string): boolean {
 		}
 		if (ch === "`") return true;
 		if (ch === "$" && next === "(") return true;
-		if (ch === "\n" || ch === ";" || ch === "|" || ch === "(" || ch === ")") return true;
-		if (ch === "&") {
-			// `2>&1` fd duplication: the `&` directly follows a redirect operator.
-			if (i > 0 && (command[i - 1] === ">" || command[i - 1] === "<")) continue;
-			return true;
-		}
+		if (ch === "\n" || ch === ";" || ch === "|" || ch === "(" || ch === ")" || ch === "&") return true;
 		if (ch === ">" || ch === "<") {
-			// Plain fd duplication (`2>&1`) stays trusted; every other redirect is rejected.
+			// Plain fd duplication (`2>&1`, `2>&-`, `<&0`) stays trusted; file redirects (`>&out.txt`, `>& /tmp/out`) are rejected.
 			if (next === "&") {
-				i += 1;
-				continue;
+				const fdMatch = /^[ \t]*(?:\d+|-)(?=$|[ \t])/.exec(command.slice(i + 2));
+				if (fdMatch) {
+					i += 1 + fdMatch[0].length;
+					continue;
+				}
 			}
 			return true;
 		}

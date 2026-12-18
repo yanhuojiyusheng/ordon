@@ -34,7 +34,9 @@ it("trusts verification filters whose shell operators stay inside quotes or esca
 		"pnpm vitest run -t 'foo\"bar|baz'",
 		'pnpm vitest run -t "foo\'bar|baz"',
 		"pnpm vitest run -t foo\\&\\&bar",
+		"pnpm vitest run -t $'foo\\'bar|baz'",
 		"pnpm test 2>&1",
+		"pnpm test 2>&- --run",
 	]) {
 		expect(isTrustworthyVerificationCommand(command), `must stay trustworthy: ${command}`).toBe(true);
 	}
@@ -44,10 +46,17 @@ it("rejects unclosed quotes, unquoted operators, redirects, and real command sub
 	for (const command of [
 		'pnpm vitest run -t "foo|bar',
 		"pnpm vitest run -t 'foo|bar",
+		"pnpm vitest run -t $'foo\\'bar",
+		"pnpm vitest run -t $'a\\'' || true # '",
+		"pnpm vitest run -t $'a\\'' ; true # '",
 		"pnpm vitest run -t foo|bar",
 		"pnpm vitest run -t foo & bar",
 		"pnpm test > out.txt",
 		"pnpm test >> out.txt",
+		"pnpm test >& out.txt",
+		"pnpm test >&out.txt",
+		"pnpm test >&1out.txt",
+		"pnpm test &> out.txt",
 		"pnpm test < in.txt",
 		"pnpm test 2> err.txt",
 		"pnpm test && pnpm lint",
