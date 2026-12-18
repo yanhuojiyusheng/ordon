@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import {
 	agentFile,
 	bossBufferFile,
@@ -71,7 +71,18 @@ import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 
-export const VERSION = "0.7.1";
+function readPackageVersion(): string {
+	try {
+		const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+			version?: unknown;
+		};
+		return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : "0.0.0";
+	} catch {
+		return "0.0.0";
+	}
+}
+
+export const VERSION: string = readPackageVersion();
 
 /** Pi returns the session cwd in a separate header. Clone extraction expects the JSONL order. */
 export function bossCloneEntries(manager?: { getHeader?: () => unknown; getEntries?: () => readonly unknown[] }): readonly unknown[] {
