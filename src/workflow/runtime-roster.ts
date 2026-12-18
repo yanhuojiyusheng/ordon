@@ -1498,9 +1498,10 @@ export class RosterController {
 				...steers.map((item) => ({ item, steer: true })),
 				...followUps.map((item) => ({ item, steer: false })),
 			];
-			const department = this.host.team.members[owner]?.department
-				|| items[0]?.item.department
-				|| (book ? departmentOfVacated(book, owner) : undefined);
+			const department =
+				this.host.team.members[owner]?.department?.trim() ||
+				items[0]?.item.department?.trim() ||
+				(book ? departmentOfVacated(book, owner)?.trim() : undefined);
 			// Persist only real departments: members directly under boss / historical aliases like `general` have no handover book to write,
 			// and writing there only creates a black hole nobody ever replays. Hand their items back to the source batchers instead of
 			// dropping them: `persistLeftoverMemberBuffers` (runtime stop) parks them durably for replay at the next startup.
@@ -1649,25 +1650,26 @@ export class RosterController {
 		options?: { silent?: boolean },
 	): boolean {
 		if (this.host.closing || this.host.stopped) return false;
+		const cleanDepartment = department?.trim() || undefined;
 		const silent = options?.silent === true;
 		let saved: ReturnType<typeof pushHandover>;
 		try {
-			saved = department ? pushHandover(this.host.paths, department, item) : undefined;
+			saved = cleanDepartment ? pushHandover(this.host.paths, cleanDepartment, item) : undefined;
 		} catch (error) {
 			if (silent) {
 				this.host.restoreReplayedBoss([
-					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
+					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department: cleanDepartment },
 				]);
 				return false;
 			}
-			this.host.announceToBoss(`${item.text}\n\n[handover] The handover box of "${department}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`);
+			this.host.announceToBoss(`${item.text}\n\n[handover] The handover box of "${cleanDepartment}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`);
 			return false;
 		}
 		if (silent) {
 			// Silent storage while paused or switching teams: never wake boss (prevents cross-team leakage), and never `deliverHandover` immediately to a manager being paused.
 			if (!saved) {
 				this.host.restoreReplayedBoss([
-					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department },
+					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department: cleanDepartment },
 				]);
 			}
 			return Boolean(saved);
@@ -1677,18 +1679,18 @@ export class RosterController {
 			from: "system",
 			to: "boss",
 			messageKind: "system",
-			department,
+			department: cleanDepartment,
 			summary: saved
-				? `handover stored "${department}" (${saved.id}): ${item.from}`
+				? `handover stored "${cleanDepartment}" (${saved.id}): ${item.from}`
 				: `recipient unavailable; handover fallback to boss: ${item.from}`,
 		});
-		const actingSuperior = department && saved ? actingSuperiorOfDepartment(this.host.team, department) : undefined;
+		const actingSuperior = cleanDepartment && saved ? actingSuperiorOfDepartment(this.host.team, cleanDepartment) : undefined;
 		const bossHint = actingSuperior === "boss" ? " (while vacant you can appoint a new manager via dept(lead), or handle it directly)" : "";
 		this.host.announceToBoss(saved
-			? `${item.text}\n\n[handover] Message saved to "${department}" (${saved.id}) and will be delivered to the current manager${bossHint}.`
+			? `${item.text}\n\n[handover] Message saved to "${cleanDepartment}" (${saved.id}) and will be delivered to the current manager${bossHint}.`
 			: `${item.text}\n\n[handover] Recipient currently unavailable; this message is passed to you.`);
 		if (
-			department &&
+			cleanDepartment &&
 			saved &&
 			actingSuperior &&
 			actingSuperior !== "boss" &&
@@ -1696,10 +1698,10 @@ export class RosterController {
 			!this.host.pausedTarget(actingSuperior) &&
 			this.host.team.members[actingSuperior]
 		) {
-			const notice = `[vacant-department handover reminder · "${department}"] Sub-department "${department}" currently has no manager; a message from ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} was received and stored in the handover book (${saved.id}). As acting supervisor you can appoint a new manager via dept({ action: "lead", department: "${department}", manager }), or handle it yourself with get_task / finish_task / rework_task.\n${item.text}`;
+			const notice = `[vacant-department handover reminder · "${cleanDepartment}"] Sub-department "${cleanDepartment}" currently has no manager; a message from ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} was received and stored in the handover book (${saved.id}). As acting supervisor you can appoint a new manager via dept({ action: "lead", department: "${cleanDepartment}", manager }), or handle it yourself with get_task / finish_task / rework_task.\n${item.text}`;
 			void this.host.pool.insert(actingSuperior, notice).catch(() => {});
 		}
-		if (department && saved) void this.deliverHandover(department);
+		if (cleanDepartment && saved) void this.deliverHandover(cleanDepartment);
 		return Boolean(saved);
 	}
 

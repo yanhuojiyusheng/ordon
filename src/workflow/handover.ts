@@ -69,6 +69,11 @@ function emptyInbox(): DepartmentInbox {
 	return { vacated: Object.create(null) as Record<string, number>, items: [] };
 }
 
+/** Canonical department key: legacy books/callers may carry padded names (`" Research "`), so trim at every boundary. */
+function normalizeDepartmentKey(department: string): string {
+	return department.trim();
+}
+
 /** Read the handover book; only ENOENT returns an empty book, while corruption or read failure throws, so a later write-back cannot silently wipe undelivered receipts. */
 export function loadHandover(paths: StewardPaths): HandoverBook {
 	const file = handoverFile(paths);
@@ -94,15 +99,23 @@ export function loadHandover(paths: StewardPaths): HandoverBook {
 	// by item into a plain `{}` makes `departments["__proto__"] = box` change the prototype instead of creating a key
 	// (historical data is then lost and the prototype polluted).
 	const departments = Object.create(null) as Record<string, DepartmentInbox>;
-	for (const [name, inbox] of Object.entries((parsed.departments as Record<string, unknown> | undefined) ?? {})) {
+	for (const [rawName, inbox] of Object.entries((parsed.departments as Record<string, unknown> | undefined) ?? {})) {
 		if (!isRecord(inbox)) continue;
+		// Trim legacy padded department keys and merge duplicates into one canonical inbox; skip empty keys (no valid department).
+		const name = normalizeDepartmentKey(rawName);
+		if (!name) continue;
+		const existing = departments[name];
+		const box = existing ?? emptyInbox();
+		if (!existing) departments[name] = box;
 		// `vacated` must also move into a null prototype: `vacate()` writes new keys onto it, and a plain object is likewise
-		// broken by prototype keys.
-		const vacated = Object.create(null) as Record<string, number>;
+		// broken by prototype keys (emptyInbox already gives it a null prototype).
 		if (isRecord(inbox.vacated)) {
-			for (const [who, at] of Object.entries(inbox.vacated)) vacated[who] = at as number;
+			for (const [who, at] of Object.entries(inbox.vacated)) {
+				const previous = box.vacated[who];
+				box.vacated[who] = typeof previous === "number" && typeof at === "number" ? Math.max(previous, at) : (at as number);
+			}
 		}
-		departments[name] = { vacated, items: Array.isArray(inbox.items) ? (inbox.items as HandoverItem[]) : [] };
+		if (Array.isArray(inbox.items)) box.items.push(...(inbox.items as HandoverItem[]));
 	}
 	return { version: 1, departments };
 }
@@ -131,14 +144,16 @@ function inbox(book: HandoverBook, department: string): DepartmentInbox {
 /** Whose department, who departed: `m1` left → messages should land in "docs". */
 export function departmentOfVacated(book: HandoverBook, name: string): string | undefined {
 	for (const [department, box] of Object.entries(book.departments)) {
-		if (Object.hasOwn(box.vacated, name)) return department;
+		const cleanDepartment = normalizeDepartmentKey(department);
+		if (cleanDepartment && Object.hasOwn(box.vacated, name)) return cleanDepartment;
 	}
 	return undefined;
 }
 
 /** Record "this department's manager departed". Until a replacement is appointed it stays the messages' landing place. */
 export function vacate(paths: StewardPaths, department: string, manager: string): void {
-	if (!department) return;
+	const cleanDepartment = normalizeDepartmentKey(department);
+	if (!cleanDepartment) return;
 	// `manager` is a key of `vacated` (a member-name index): check the character set first to block odd JSON-key characters.
 	// Division of labor: `assertDepartmentName` judges a department name's business validity (rejecting prototype keys and
 	// fallback names), while `assertHandoverName` judges the character set of "a member name used as a key" (prototype keys
@@ -146,7 +161,7 @@ export function vacate(paths: StewardPaths, department: string, manager: string)
 	assertHandoverName(manager);
 	withStateLock(paths, () => {
 		const book = loadHandover(paths);
-		inbox(book, department).vacated[manager] = Date.now();
+		inbox(book, cleanDepartment).vacated[manager] = Date.now();
 		save(paths, book);
 	});
 }
@@ -163,7 +178,8 @@ export function push(
 	department: string,
 	item: Omit<HandoverItem, "id" | "at">,
 ): HandoverItem | undefined {
-	if (!department) return undefined;
+	const cleanDepartment = normalizeDepartmentKey(department);
+	if (!cleanDepartment) return undefined;
 	// `to` is the original recipient (a member name), also used as a key once persisted, so check its character set at the entry.
 	assertHandoverName(item.to);
 	const entry: HandoverItem = {
@@ -173,7 +189,7 @@ export function push(
 	};
 	return withStateLock(paths, () => {
 		const book = loadHandover(paths);
-		inbox(book, department).items.push(entry);
+		inbox(book, cleanDepartment).items.push(entry);
 		save(paths, book);
 		return entry;
 	});
@@ -193,18 +209,22 @@ export function backlog(paths: StewardPaths): Array<{ department: string; count:
 
 /** Read in persisted order; a message is removed only after a session confirmation arrives. */
 export function readHandover(paths: StewardPaths, department: string): HandoverItem[] {
+	const cleanDepartment = normalizeDepartmentKey(department);
+	if (!cleanDepartment) return [];
 	const departments = loadHandover(paths).departments;
 	// The read path must never throw for any department name: a prototype key missing on disk is just an empty array; never
 	// "read" a fake department off the prototype chain.
-	if (!Object.hasOwn(departments, department)) return [];
-	return departments[department]?.items ?? [];
+	if (!Object.hasOwn(departments, cleanDepartment)) return [];
+	return departments[cleanDepartment]?.items ?? [];
 }
 
 export function acknowledgeHandover(paths: StewardPaths, department: string, id: string): boolean {
+	const cleanDepartment = normalizeDepartmentKey(department);
+	if (!cleanDepartment) return false;
 	return withStateLock(paths, () => {
 		const book = loadHandover(paths);
-		if (!Object.hasOwn(book.departments, department)) return false;
-		const box = book.departments[department];
+		if (!Object.hasOwn(book.departments, cleanDepartment)) return false;
+		const box = book.departments[cleanDepartment];
 		if (!box?.items.some((item) => item.id === id)) return false;
 		box.items = box.items.filter((item) => item.id !== id);
 		save(paths, book);
@@ -214,7 +234,7 @@ export function acknowledgeHandover(paths: StewardPaths, department: string, id:
 
 /** Remove stale entries from a department's handover book by task id (e.g. a proxy superior already accepted and closed, so a newly appointed manager does not receive a duplicate old receipt). */
 export function removeHandoverByTaskId(paths: StewardPaths, department: string, taskId: string): number {
-	const cleanDept = department.trim();
+	const cleanDept = normalizeDepartmentKey(department);
 	const cleanId = taskId.trim();
 	if (!cleanDept || !cleanId) return 0;
 	return withStateLock(paths, () => {
@@ -232,7 +252,7 @@ export function removeHandoverByTaskId(paths: StewardPaths, department: string, 
 
 /** Remove a dissolved temporary department's handover inbox completely so no stale backlog lingers after permanent auto-dissolve. */
 export function clearDepartmentHandover(paths: StewardPaths, department: string): void {
-	const cleanDept = department.trim();
+	const cleanDept = normalizeDepartmentKey(department);
 	if (!cleanDept) return;
 	withStateLock(paths, () => {
 		const book = loadHandover(paths);

@@ -4,11 +4,13 @@
  * diverges from the canonical department name and the receipt can never be read, replayed, or cleaned up.
  */
 
+import { readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import {
 	acknowledgeHandover,
 	backlog,
+	handoverFile,
 	push as pushHandover,
 	readHandover,
 	removeHandoverByTaskId,
@@ -64,7 +66,10 @@ it("manager-receipt-department-normalization: a legacy whitespace department sti
 		expect(backlog(paths), "backlog must report only the canonical department key").toEqual([
 			{ department: "Research", count: 2, vacated: [] },
 		]);
-		expect(readHandover(paths, " Research "), "no handover entry may be written under the raw whitespace key").toHaveLength(0);
+		const persistedDepartments = Object.keys(
+			(JSON.parse(readFileSync(handoverFile(paths), "utf8")) as { departments: Record<string, unknown> }).departments,
+		);
+		expect(persistedDepartments, "no handover entry may be written under the raw whitespace key").toEqual(["Research"]);
 
 		const stored = readHandover(paths, "Research");
 		expect(stored, "canonical read must return both pause-stored receipts").toHaveLength(2);
