@@ -991,6 +991,18 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		const target = typeof rec.target === "string" ? rec.target : "?";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
 		const label = cleanDiskReadyLine(deriveTaskTitle(rec.title, String(rec.text ?? "")), 28);
+		const isLinkedReview = typeof rec.reviewOf === "string" && rec.reviewOf.trim() !== "";
+		const isFailedPending =
+			rec.state === "pending_review" &&
+			(rec.metricStatus === "failed" ||
+				(rec.reportedDone !== true &&
+					typeof rec.lastReportText === "string" &&
+					/^Failed:/i.test(rec.lastReportText.trim())));
+		// Mirrors foreground `isAutoClosingReviewDelivered`: a delivered linked review hides until auto-close settles,
+		// unless its turn failed (then it must surface as a decision).
+		if (isLinkedReview && rec.state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+			continue;
+		}
 
 		if (rec.waitingDependency === true) {
 			const depBlock = normalizeDependencyBlockLenient(rec.dependencyBlock);
@@ -1006,8 +1018,10 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 			}
 			continue;
 		}
-		if (typeof rec.reviewOf === "string" && rec.reviewOf.trim()) {
-			if (rec.state === "active" || rec.state === "queued") reviewingCount += 1;
+		// Linked review tasks in progress count under `reviewing` rather than actionable merge items; other linked
+		// review states (failed pending_review) fall through to the same decision handling as ordinary tasks.
+		if (isLinkedReview && (rec.state === "active" || rec.state === "queued")) {
+			reviewingCount += 1;
 			continue;
 		}
 
@@ -1046,7 +1060,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		}
 
 		if (rec.state === "pending_review") {
-			if (rec.metricStatus === "failed") {
+			if (isFailedPending) {
 				const reason = compactDiskReadySnippet(rec.lastReportText, 56) ?? "turn failed";
 				needsDecision.push({
 					line: `  ${[taskId, target, ...(label ? [label] : []), reason].join("  ")}`,
