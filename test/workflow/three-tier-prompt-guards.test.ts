@@ -216,7 +216,7 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	}
 });
 
-it("Layer 2 stage-aware [Next] cues cover BLOCKED, Land-and-Split, wait(), wrap-up, edge dedupe, and missing-plan reminders", () => {
+it("Layer 2 objective dashboard: emits factual [READY]/[Capacity] with zero [Next] workflow coaching, plus one-shot missing-plan reminders", () => {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-layer2-next-")));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -229,7 +229,7 @@ it("Layer 2 stage-aware [Next] cues cover BLOCKED, Land-and-Split, wait(), wrap-
 	const now = 5_000_000;
 	const delta = new FooterDeltaTracker();
 
-	// 1) BLOCKED item -> emits BLOCKED [Next], edge-deduped on unchanged repeat, round-trips stripCapacityFooter
+	// 1) BLOCKED item -> surfaces factual BLOCKED row without prescriptive [Next] coaching, edge-deduped on repeat
 	const blockedTask: CapacityTaskView = {
 		taskId: "t-blk-1",
 		target: "w1",
@@ -240,16 +240,17 @@ it("Layer 2 stage-aware [Next] cues cover BLOCKED, Land-and-Split, wait(), wrap-
 	};
 	const blk1 = planCapacityFooter({ owner: "boss", team, tasks: [blockedTask], now, deltaTracker: delta });
 	blk1.commit();
-	expect(blk1.footer).toContain("[Next] Unblock BLOCKED first");
-	expect(blk1.footer).toContain("rework_task");
-	expect(blk1.footer).toContain("update_task");
+	expect(blk1.footer).toContain("BLOCKED (1)");
+	expect(blk1.footer).toContain("t-blk-1");
+	expect(blk1.footer).not.toContain("[Next]");
+	expect(blk1.footer).not.toContain("Land-and-Split");
 	expect(stripCapacityFooter(`Body${blk1.footer}`)).toBe("Body");
 
 	const blkRepeat = planCapacityFooter({ owner: "boss", team, tasks: [blockedTask], now: now + 1_000, deltaTracker: delta });
 	blkRepeat.commit();
 	expect(blkRepeat.footer).toBe("");
 
-	// 2) ACCEPT with idle worker (no reviewer in team) -> emits Land-and-Split [Next]
+	// 2) ACCEPT with idle worker -> factual ACCEPT row only, zero prescriptive Land-and-Split coaching
 	const acceptTask: CapacityTaskView = {
 		taskId: "t-acc-1",
 		target: "w1",
@@ -262,61 +263,11 @@ it("Layer 2 stage-aware [Next] cues cover BLOCKED, Land-and-Split, wait(), wrap-
 	};
 	const acc1 = planCapacityFooter({ owner: "boss", team, tasks: [acceptTask], now: now + 2_000, deltaTracker: delta });
 	acc1.commit();
-	expect(acc1.footer).toContain("[Next] Land-and-Split: merge verified P0/P1");
+	expect(acc1.footer).toContain("+ ACCEPT  t-acc-1");
+	expect(acc1.footer).not.toContain("[Next]");
+	expect(acc1.footer).not.toContain("Land-and-Split");
 
-	// 3) All workers busy, nothing blocked or awaiting acceptance -> emits wait() [Next]
-	const busyTasks: CapacityTaskView[] = [
-		{ taskId: "t-b1", target: "w1", assigner: "boss", state: "active", createdAt: now - 2_000 },
-		{ taskId: "t-b2", target: "w2", assigner: "boss", state: "active", createdAt: now - 2_000 },
-	];
-	const waitCue = planCapacityFooter({ owner: "boss", team, tasks: busyTasks, now: now + 3_000, deltaTracker: delta });
-	waitCue.commit();
-	expect(waitCue.footer).toContain("[Next] Active subtasks are running");
-	expect(waitCue.footer).toContain("call wait()");
-
-	// 4) All subtasks closed under active root -> emits wrap-up checklist [Next] once
-	const wrapUp = planCapacityFooter({
-		owner: "boss",
-		team,
-		tasks: [{ taskId: "t-root-1", target: "boss", assigner: "user", state: "active", createdAt: now - 60_000 }],
-		explorerOpportunity: {
-			rootTaskId: "t-root-1",
-			completedStaffTasks: 2,
-			completedReviews: 1,
-			touchedModulesCount: 1,
-			totalReworks: 0,
-			maxSingleTaskReworks: 0,
-			explorerTasksCount: 0,
-			openStaffTasks: 0,
-		},
-		now: now + 4_000,
-		deltaTracker: delta,
-	});
-	wrapUp.commit();
-	expect(wrapUp.footer).toContain("[Next] All subtasks under root t-root-1 are closed");
-	expect(wrapUp.footer).toContain("finish_task");
-
-	const wrapUpRepeat = planCapacityFooter({
-		owner: "boss",
-		team,
-		tasks: [{ taskId: "t-root-1", target: "boss", assigner: "user", state: "active", createdAt: now - 60_000 }],
-		explorerOpportunity: {
-			rootTaskId: "t-root-1",
-			completedStaffTasks: 2,
-			completedReviews: 1,
-			touchedModulesCount: 1,
-			totalReworks: 0,
-			maxSingleTaskReworks: 0,
-			explorerTasksCount: 0,
-			openStaffTasks: 0,
-		},
-		now: now + 5_000,
-		deltaTracker: delta,
-	});
-	wrapUpRepeat.commit();
-	expect(wrapUpRepeat.footer).toBe("");
-
-	// 5) PlanReminderTracker emits one-shot missing-plan reminder once >=3 subtasks exist under a planless root
+	// 3) PlanReminderTracker still emits one-shot missing-plan reminder once >=3 subtasks exist under a planless root
 	const tracker = new PlanReminderTracker();
 	const ctEvent = { toolName: "create_task", isError: false, content: [{ type: "text", text: "Created task" }] };
 	expect(

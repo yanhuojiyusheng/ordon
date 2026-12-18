@@ -217,7 +217,8 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 		alertTracker: tracker,
 	});
 	expect(firstAccept).toContain("[Tail-alert] t-reworked awaits your acceptance");
-	expect(firstAccept).toContain("Land-and-Split");
+	expect(firstAccept).toContain("while 4 worker(s) sit idle.");
+	expect(firstAccept).not.toContain("Land-and-Split");
 	// Same version does not repeat
 	expect(
 		buildCapacityFooter({ owner: "dev-lead", team, tasks: acceptEdgeTasks, now: t0 + 5_000, alertTracker: tracker }),
@@ -383,7 +384,7 @@ it("tail-alert: fires role-aware Land-and-Split, direct straggler, and cross-dep
 	expect(bossCross).not.toContain("t-dev-umbrella");
 	expect(bossCross).not.toContain("t-rel-umbrella");
 	expect(bossCross).toContain("audit sit idle");
-	expect(bossCross).toContain("<base>..<dept-branch>");
+	expect(bossCross).not.toContain("Land-and-Split");
 	expect(bossCross).not.toContain("main..");
 
 	// Idempotent across retries
@@ -497,12 +498,12 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 		await rt.stopAndWait();
 	}
 
-	// Verify both built-in SSOT prompts document `[Capacity]`, `[Tail-alert]`, and `Land-and-Split`
+	// Built-in SSOT prompts stay domain-agnostic microkernel guides (zero Land-and-Split workflow coaching)
 	const managerMd = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
 	for (const promptText of [BOSS_PROMPT, managerMd]) {
-		expect(promptText).toContain("[Capacity]");
-		expect(promptText).toContain("[Tail-alert]");
-		expect(promptText).toContain("Land-and-Split");
+		expect(promptText).not.toContain("Land-and-Split");
+		expect(promptText).toContain("finish_task");
+		expect(promptText).toContain("rework_task");
 	}
 });
 

@@ -2082,7 +2082,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		feedback === "compact" && !forceFull && input.payloadContext?.coveredTaskIds?.length
 			? new Set(input.payloadContext.coveredTaskIds)
 			: undefined;
-	const hasInlineNext = Boolean(feedback === "compact" && !forceFull && input.payloadContext?.hasInlineNext);
 	const now = input.now ?? Date.now();
 	const computed = computeCapacitySummary(input);
 	if (!computed) return { footer: "", commit: noop, release: noop };
@@ -2165,13 +2164,13 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				const targets = alertTracker ? reserved.map((r) => r.task) : eligibleAccept;
 				if (targets.length === 1) {
 					const only = targets[0]!;
-					alertLine = `[Tail-alert] ${only.taskId} awaits your acceptance (${formatAcceptWaitReason(only, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
+					alertLine = `[Tail-alert] ${only.taskId} awaits your acceptance (${formatAcceptWaitReason(only, now)}) while ${totalIdleWorkersInScope} worker(s) sit idle.`;
 				} else if (targets.length > 1) {
 					const sample = formatNameSample(
 						targets.map((t) => t.taskId),
 						3,
 					);
-					alertLine = `[Tail-alert] ${targets.length} tasks await your acceptance (${sample}) while ${totalIdleWorkersInScope} worker(s) sit idle — if core P0/P1 pass, merge & settle now (batch finish_task / worktree merge) and split non-blocking P2/tests/docs into new tasks for idle workers (Land-and-Split) instead of reworking in place.`;
+					alertLine = `[Tail-alert] ${targets.length} tasks await your acceptance (${sample}) while ${totalIdleWorkersInScope} worker(s) sit idle.`;
 				}
 				if (alertLine && alertTracker && ownerLease !== undefined) {
 					alertCommit = () => {
@@ -2216,7 +2215,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				}
 				if (!alertTracker || (ownerLease !== undefined && cdLease !== undefined)) {
 					const depCount = countWaitingDependentsOf(bottleneck.taskId, taskList);
-					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now, depCount)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}) — keep ${bottleneck.taskId} strictly on blocking P0/P1; peel untouched files via update_task + create_task to idle workers, or merge accepted core first and fan out follow-ups.`;
+					alertLine = `[Tail-alert] Long-tail bottleneck on ${bottleneck.taskId} (${formatBottleneckReason(bottleneck, now, depCount)}) with ${directIdleWorkers.length}/${directTotalWorkers} workers idle (${formatNameSample(directIdleWorkers, 3)}).`;
 					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
 						alertCommit = () => {
 							alertTracker.confirmCooldown(cdKey, cdLease, now);
@@ -2270,9 +2269,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 						idleDepts.map((s) => s.dept.name),
 						3,
 					);
-					const leadRef = bottleneckSummary.managerName ?? bottleneckSummary.dept.name;
 					const depCount = countWaitingDependentsOf(bottleneckTask.taskId, taskList);
-					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now, depCount)}) while ${idleNames} sit idle — dispatch idle review/explorer capacity on already-merged commits (<base>..<dept-branch>), or instruct ${leadRef} to Land-and-Split non-blocking P2s instead of waiting on a full-department barrier.`;
+					alertLine = `[Tail-alert] Cross-department bottleneck in "${bottleneckSummary.dept.name}" (${bottleneckTask.taskId}: ${formatBottleneckReason(bottleneckTask, now, depCount)}) while ${idleNames} sit idle.`;
 					if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
 						alertCommit = () => {
 							alertTracker.confirmCooldown(cdKey, cdLease, now);
@@ -2396,8 +2394,9 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			);
 		},
 	);
+	const allowSoftHints = feedback === "normal" || feedback === "verbose";
 	let reviewerHintApplicable = false;
-	if (feedback !== "minimal" && !alertLine && deliveredWorktrees.length > 0) {
+	if (allowSoftHints && !alertLine && deliveredWorktrees.length > 0) {
 		const directIdleReviewers = [
 			...directBuckets.reviewer.idle,
 			...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.reviewer.idle),
@@ -2438,7 +2437,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// any explorer task is open or completed under the current root task.
 	let explorerHintApplicable = false;
 	if (
-		feedback !== "minimal" &&
+		allowSoftHints &&
 		!alertLine &&
 		!reviewerHintApplicable &&
 		!hintLine &&
@@ -2529,9 +2528,8 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// 5c) Coordination-load `[Org Hint]` (soft, purely structural, edge-deduplicated once per `(owner, anchorId)`):
 	// yields to `[Tail-alert]`, Reviewer `[Hint]`, and Explorer `[Hint]`, and fires before static 10-person span caps
 	// when parallel worktrees, pending decisions, scope overlaps, dependencies, or reworks push direct coordination load high.
-	let orgHintApplicable = false;
 	if (
-		(feedback === "normal" || feedback === "verbose") &&
+		allowSoftHints &&
 		!alertLine &&
 		!reviewerHintApplicable &&
 		!explorerHintApplicable &&
@@ -2547,7 +2545,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			load.directStaffCount >= 4 && (load.recentReworks >= 3 || load.activeDependencies >= 3);
 		const wideSpanEarly = load.directStaffCount >= 7;
 		if (canSubdivide && (highParallelLoad || highCoordinationLoad || wideSpanEarly)) {
-			orgHintApplicable = true;
 			const edgeKey = `${owner}\0org-hint\0${load.anchorId}`;
 			const shouldEmitOrgHint = !deltaTracker
 				? true
@@ -2576,10 +2573,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		}
 	}
 
-	// 5d) Stage-aware single-line `[Next]` action cue (suppressed when `[Tail-alert]` fires, edge-deduplicated so
-	// unchanged wakes stay 0 bytes; offloads wake-up priority & wrap-up checklists from static system prompts).
-	// Yields to state predicates (`*HintApplicable`), not merely rendered `hintLine`, so deduped hints never let
-	// lower-priority `[Next]` lines leak onto an unchanged wake.
 	const totalBusyInScope =
 		directBuckets.worker.busy.length +
 		directBuckets.reviewer.busy.length +
@@ -2587,58 +2580,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		childSummaries.reduce((sum, s) => sum + s.totalBusyStaff, 0);
 	const uncoveredBlockedCount = displayReadyRows.blocked.length;
 	const uncoveredAcceptCount = displayReadyRows.accept.length;
-
-	let nextLine = "";
-	if (feedback !== "minimal" && !alertLine) {
-		const reserveNext = (keys: readonly string[]): boolean => {
-			if (!deltaTracker) return true;
-			const reserved = deltaTracker.reserveHintEdges(keys, now);
-			if (reserved.length === 0) return false;
-			hintReserved = [...hintReserved, ...reserved];
-			return true;
-		};
-		const hasOpenSubtasks = taskList.some((t) => t.target !== "boss");
-		const higherHintApplicable = reviewerHintApplicable || explorerHintApplicable || orgHintApplicable;
-
-		if (
-			isBoss &&
-			!explorerHintApplicable &&
-			!orgHintApplicable &&
-			input.explorerOpportunity &&
-			input.explorerOpportunity.openStaffTasks === 0 &&
-			input.explorerOpportunity.completedStaffTasks >= 1 &&
-			!hasOpenSubtasks
-		) {
-			const opp = input.explorerOpportunity;
-			const key = `${owner}\0next-wrapup\0${opp.rootTaskId}:${opp.completedStaffTasks}`;
-			if (reserveNext([key])) {
-				nextLine = `[Next] All subtasks under root ${opp.rootTaskId} are closed — run final verification if needed, close root via finish_task, and report conclusion, key changes, trade-offs, and verification.`;
-			}
-		} else if (readyRows.blocked.length > 0 && (!hasInlineNext || uncoveredBlockedCount > 0)) {
-			const keys = readyRows.blocked.map((b) => `${owner}\0next-blocked\0${b.taskId}:${b.line}`);
-			if (reserveNext(keys)) {
-				nextLine =
-					"[Next] Unblock BLOCKED first — use rework_task for P0/P1 failures, or update_task to expand writeScope on scope blockers.";
-			}
-		} else if (!hasInlineNext && !higherHintApplicable && awaitingAcceptance.length > 0 && totalIdleWorkersInScope >= 1) {
-			const keys = awaitingAcceptance.map((t) => `${owner}\0next-accept\0${t.taskId}:v${t.deliverableVersion ?? 0}`);
-			if (reserveNext(keys)) {
-				nextLine =
-					"[Next] Land-and-Split: merge verified P0/P1 via finish_task({ ..., merge: true }) now; split non-blocking P2/docs into fresh tasks for idle workers.";
-			}
-		} else if (
-			!hasInlineNext &&
-			!higherHintApplicable &&
-			awaitingAcceptance.length === 0 &&
-			totalIdleWorkersInScope === 0 &&
-			totalBusyInScope > 0
-		) {
-			const key = `${owner}\0next-wait\0${capacitySig}`;
-			if (reserveNext([key])) {
-				nextLine = "[Next] Active subtasks are running with no local actions pending — call wait() if nothing local remains.";
-			}
-		}
-	}
 
 	const capacityChanged = !prevBaseline || capacitySig !== prevBaseline.capacitySig;
 	const hasNewlyIdle =
@@ -2662,7 +2603,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				? Boolean(
 						forceFull ||
 							alertLine ||
-							reviewerHintApplicable ||
 							uncoveredBlockedCount > 0 ||
 							(capacityChanged && (uncoveredAcceptCount > 0 || totalBusyInScope > 0 || hasRunningBg)),
 					)
@@ -2703,7 +2643,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	if (decisionsBlock) footerLines.push(decisionsBlock);
 	if (waitingDepsBlock) footerLines.push(waitingDepsBlock);
 	if (hintLine) footerLines.push(hintLine);
-	if (nextLine) footerLines.push(nextLine);
 	if (alertLine) footerLines.push(alertLine);
 
 	const nextBaseline: OwnerFooterBaseline = {

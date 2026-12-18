@@ -204,7 +204,7 @@ it("agentFeedback levels: compact eliminates self-echo, unnecessary [Capacity], 
 	expect(v2.footer).toContain("[READY]");
 });
 
-it("compact keeps Reviewer [Hint] + [Capacity] when an idle reviewer is available for an unreviewed delivered worktree", () => {
+it("compact keeps purely objective dashboard (silences soft Reviewer [Hint]), while normal opts into Reviewer [Hint]", () => {
 	const { team } = makeTeam(true);
 	const now = 6_000_000;
 	const deliveredWt: CapacityTaskView = {
@@ -227,7 +227,15 @@ it("compact keeps Reviewer [Hint] + [Capacity] when an idle reviewer is availabl
 		payloadContext: { coveredTaskIds: ["t-201"] },
 		now,
 	});
-	expect(compactReview.footer).toContain("[Capacity]");
-	expect(compactReview.footer).toContain("[Hint] Idle reviewer capacity (yu)");
-	expect(compactReview.footer).not.toContain("ACCEPT (1)");
+	expect(compactReview.footer).toBe("");
+
+	const normalReview = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [deliveredWt],
+		feedback: "normal",
+		now,
+	});
+	expect(normalReview.footer).toContain("[Capacity]");
+	expect(normalReview.footer).toContain("[Hint] Idle reviewer capacity (yu)");
 });
