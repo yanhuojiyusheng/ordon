@@ -303,6 +303,24 @@ function snapshotUnmergedMessage(path: string, invalid: readonly string[]): stri
 	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${path}`;
 }
 
+/**
+ * Legacy runtimes and manual edits can leave surrounding whitespace in `assignerDepartment`.
+ * Trim it at the parse boundary while preserving absent (undefined) and explicit empty-string semantics,
+ * so rack get_task/wait delegated checks match the canonical department key.
+ */
+function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
+	if (typeof record.assignerDepartment === "string") {
+		const trimmed = record.assignerDepartment.trim();
+		return trimmed === record.assignerDepartment ? record : { ...record, assignerDepartment: trimmed };
+	}
+	if (Object.hasOwn(record, "assignerDepartment")) {
+		const normalized = { ...record };
+		delete normalized.assignerDepartment;
+		return normalized;
+	}
+	return record;
+}
+
 export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const primaryPath = join(stewardRoot, "tasks.json");
 	const legacyPath = join(stewardRoot, "assigned-tasks.json");
@@ -355,7 +373,7 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 		tasks = [...merged.values()];
 		if (legacy.invalid.length > 0) diagnostics.push(legacyUnmergedMessage(legacyPath, legacy.invalid));
 	}
-	return { ok: true, tasks, diagnostics };
+	return { ok: true, tasks: tasks.map(normalizeDiskTaskRecord), diagnostics };
 }
 
 /**
@@ -425,9 +443,18 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 			departments?: Array<{ name?: string; manager?: string; parent?: string }>;
 			members?: Record<string, { name?: string; role?: string; department?: string }>;
 		};
-		const depts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
+		const rawDepts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
 		const members = rawTeam?.members ?? {};
-		const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+		// Legacy team.json can carry padded department fields: canonicalize name/parent before building the lookup map
+		// so legacy padded names still match trimmed member.department and task assignerDepartment keys.
+		const depts = rawDepts
+			.map((d) => ({
+				...d,
+				name: typeof d.name === "string" ? d.name.trim() : "",
+				parent: typeof d.parent === "string" ? d.parent.trim() : undefined,
+			}))
+			.filter((d) => d.name);
+		const deptMap = new Map(depts.map((d) => [d.name, d]));
 		const activeManagerOf = (deptName: string): string | undefined => {
 			const d = deptMap.get(deptName);
 			if (!d?.manager) return undefined;
@@ -435,9 +462,9 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 			return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? d.manager : undefined;
 		};
 		for (const d of depts) {
-			if (!d.name || activeManagerOf(d.name)) continue;
+			if (activeManagerOf(d.name)) continue;
 			const seen = new Set<string>([d.name]);
-			let cursor = d.parent?.trim();
+			let cursor = d.parent;
 			let acting = "boss";
 			while (cursor && !seen.has(cursor) && deptMap.has(cursor)) {
 				seen.add(cursor);
@@ -446,7 +473,7 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 					acting = mgr;
 					break;
 				}
-				cursor = deptMap.get(cursor)?.parent?.trim();
+				cursor = deptMap.get(cursor)?.parent;
 			}
 			if (acting === memberName) actingVacantDepts.add(d.name);
 		}
@@ -454,6 +481,21 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 		// A failed team.json read does not block basic get_task / wait.
 	}
 	return actingVacantDepts;
+}
+
+/**
+ * Whether `record` counts as a task delegated by `memberName`: assigned directly, or a legacy row whose
+ * `assignerDepartment` belongs to a vacant department `memberName` backstops. Shared by the get_task receipt and
+ * the rack wait validation so both match the canonical (trimmed) department key.
+ */
+export function isDelegatedDiskTask(
+	record: DiskTaskRecord,
+	memberName: string,
+	actingVacantDepts: ReadonlySet<string>,
+): boolean {
+	if (record.target === memberName) return false;
+	if (record.assigner === memberName) return true;
+	return typeof record.assignerDepartment === "string" && actingVacantDepts.has(record.assignerDepartment.trim());
 }
 
 /**
@@ -1330,14 +1372,7 @@ export function readMemberTasksFromDisk(
 			(generation === undefined || r.generation === undefined || r.generation === generation),
 	);
 	const delegated =
-		role === "manager"
-			? all.filter(
-					(r) =>
-						r.target !== memberName &&
-						(r.assigner === memberName ||
-							(typeof r.assignerDepartment === "string" && actingVacantDepts.has(r.assignerDepartment))),
-				)
-			: [];
+		role === "manager" ? all.filter((r) => isDelegatedDiskTask(r, memberName, actingVacantDepts)) : [];
 	const directParentIds = new Set(
 		own
 			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))
