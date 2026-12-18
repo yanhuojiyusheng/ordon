@@ -71,7 +71,7 @@ import { LiveContext } from "./retention.js";
 import { StewardUI } from "../tui/ui.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 
-export const VERSION = "0.7.0";
+export const VERSION = "0.7.1";
 
 /** Pi returns the session cwd in a separate header. Clone extraction expects the JSONL order. */
 export function bossCloneEntries(manager?: { getHeader?: () => unknown; getEntries?: () => readonly unknown[] }): readonly unknown[] {
