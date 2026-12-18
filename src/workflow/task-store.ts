@@ -296,7 +296,7 @@ function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPat
 		target: task.target,
 		assigner: task.assigner ?? "boss",
 		assignerLabel: task.sender || task.assigner || "boss",
-		...(task.assignerDepartment !== undefined ? { assignerDepartment: task.assignerDepartment } : {}),
+		...(typeof task.assignerDepartment === "string" ? { assignerDepartment: task.assignerDepartment.trim() } : {}),
 		...(task.assignerGeneration !== undefined ? { assignerGeneration: task.assignerGeneration } : {}),
 		text: task.text,
 		state: "active",
@@ -419,7 +419,10 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 			continue;
 		}
 		seen.add(taskId);
-		records.push({ ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() });
+		const record = { ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() };
+		if (typeof entry.assignerDepartment === "string") record.assignerDepartment = entry.assignerDepartment.trim();
+		else delete record.assignerDepartment;
+		records.push(record);
 	}
 	return { status: "parsed", records, invalid, fingerprint };
 }
@@ -638,6 +641,13 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					);
 				}
 				const rec = { ...(entry as unknown as UnifiedTaskRecord), state: state as TaskLifecycleState };
+				// Department routing/handover lookups match the canonical name: trim surrounding blanks left by legacy data or manual edits,
+				// keeping absent (undefined) and explicit empty-string semantics intact.
+				if (typeof entry.assignerDepartment === "string") {
+					rec.assignerDepartment = entry.assignerDepartment.trim();
+				} else {
+					delete rec.assignerDepartment;
+				}
     // A malformed brief left by manual edits or an old version is not loaded into memory: `update_task` would overwrite the body with it.
 				if (entry.brief !== undefined) {
 					const brief = toStoredBrief(entry.brief);
