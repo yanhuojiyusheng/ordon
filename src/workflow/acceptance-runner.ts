@@ -1368,8 +1368,13 @@ export async function runIntegrationCandidateChecks(
 						continue;
 					}
 					if (!st.isFile()) continue;
-					if (existsSync(dst)) {
-						const dstStat = lstatSync(dst);
+					let dstStat: ReturnType<typeof lstatSync> | undefined;
+					try {
+						dstStat = lstatSync(dst);
+					} catch {
+						dstStat = undefined;
+					}
+					if (dstStat) {
 						if (!dstStat.isFile() || !readFileSync(dst).equals(readFileSync(src))) {
 							conflicts.push(rel);
 							continue;
