@@ -537,7 +537,7 @@ export function settleDeliveredReportForHost(
 					return undefined;
 				}
 			}
-			if (explorerAutoClose || Boolean(rec.reviewOf)) {
+			if (explorerAutoClose || Boolean(rec.reviewOf) || rec.workflowNodeKind === "eval") {
 				if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
 					rec.metricStatus = "done";
 					wroteMetricDone = true;
@@ -829,7 +829,7 @@ export function settleTaskOutcomeForHost(
 		const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : foreignDeliveries.length > 0 ? "" : reply;
 		const metricStatus = reported ? "done" as const : outcome.status;
 		let keptActiveOnApiError = false;
-		if (rec && (input.memberRole === "explorer" || Boolean(rec.reviewOf)) && (!error || reported)) {
+		if (rec && (input.memberRole === "explorer" || Boolean(rec.reviewOf) || rec.workflowNodeKind === "eval") && (!error || reported)) {
 			if (!reported) {
 				if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
 				rec.reportPath = fallbackRoundReportPath;
@@ -1258,7 +1258,9 @@ export function settleTaskOutcomeForHost(
 	const autoClosedTag = autoClosed
 		? assigned?.reviewOf
 			? ` · review of ${assigned.reviewOf} complete · auto-closed`
-			: " · investigation complete · auto-closed"
+			: assigned?.workflowNodeKind === "eval"
+				? " · evaluation complete · auto-closed"
+				: " · investigation complete · auto-closed"
 		: "";
 	const header = `[reply from ${who}] (task ${taskId}${routeNote}${reportNote}${autoClosedTag})`;
 	const isolationNote = record

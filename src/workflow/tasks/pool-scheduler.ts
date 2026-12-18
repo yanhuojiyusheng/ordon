@@ -535,6 +535,7 @@ export function enqueueWaitingPoolTaskForHost(
 		excludeTargets?: readonly string[];
 		workflowId?: string;
 		workflowNodeId?: string;
+		workflowNodeKind?: "work" | "gate" | "eval";
 	},
 ): TalkResult {
 	const taskId = makeTaskId();
@@ -586,6 +587,7 @@ export function enqueueWaitingPoolTaskForHost(
 		createdAt: now,
 		...(input.workflowId ? { workflowId: input.workflowId } : {}),
 		...(input.workflowNodeId ? { workflowNodeId: input.workflowNodeId } : {}),
+		...(input.workflowNodeKind ? { workflowNodeKind: input.workflowNodeKind } : {}),
 	};
 
 	let queuePos = 1;

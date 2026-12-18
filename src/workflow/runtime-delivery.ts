@@ -23,6 +23,7 @@ import {
 	type ReceiptPayloadContext,
 } from "./capacity.js";
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
+import { readWorkflowLedger } from "./graph-store.js";
 import {
 	IDLE_COALESCE_MAX_MS,
 	isNotificationStillValid,
@@ -571,7 +572,20 @@ export class DeliveryController {
 			});
 		}
 		const tasks: CapacityTaskView[] = [];
+		let cachedWorkflows: ReturnType<typeof readWorkflowLedger>["workflows"] | undefined;
 		for (const rec of this.host.assignedTasks.values()) {
+			let workflowManagedInFlight = false;
+			if (rec.state === "pending_review" && rec.workflowId && rec.workflowNodeId) {
+				cachedWorkflows ??= readWorkflowLedger(this.host.paths).workflows;
+				const wf = cachedWorkflows[rec.workflowId];
+				const node = wf?.nodes[rec.workflowNodeId];
+				if (wf && wf.status === "active" && node) {
+					const waveNotified = wf.notifiedWaves?.includes(node.waveId) === true;
+					if (node.state !== "blocked" && (node.state !== "ready" || !waveNotified)) {
+						workflowManagedInFlight = true;
+					}
+				}
+			}
 			const wt = this.host.worktreeOf(rec.taskId);
 			const isolatedWt = wt && !isDepartmentWorktree(wt) ? wt : undefined;
 			const wtConflict = isolatedWt && existsSync(isolatedWt.path) ? fastWorktreeConflictMarker(isolatedWt.path) : undefined;
@@ -615,6 +629,7 @@ export class DeliveryController {
 				...(rec.waitingPool ? { waitingPool: true } : {}),
 				...(rec.dependencyBlock ? { dependencyBlock: rec.dependencyBlock } : {}),
 				...(rec.acceptanceState ? { acceptanceState: rec.acceptanceState } : {}),
+				...(workflowManagedInFlight ? { workflowManagedInFlight: true } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),

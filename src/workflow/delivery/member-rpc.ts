@@ -1764,6 +1764,27 @@ export async function handleMemberRpcForHost(
 					},
 				};
 			}
+			case "workflow": {
+				const res = await host.handleWorkflowAction(actor.name, {
+					action: request.action,
+					...(request.workflowId ? { workflowId: request.workflowId } : {}),
+					...(request.name ? { name: request.name } : {}),
+					...(request.parentTaskId ? { parentTaskId: request.parentTaskId } : {}),
+					...(request.nodes ? { nodes: request.nodes } : {}),
+					...(request.nodeIds ? { nodeIds: request.nodeIds } : {}),
+					...(request.closeSources !== undefined ? { closeSources: request.closeSources } : {}),
+					...(request.resetRounds !== undefined ? { resetRounds: request.resetRounds } : {}),
+					...(request.reason ? { reason: request.reason } : {}),
+				});
+				return {
+					ok: res.ok,
+					text: res.message,
+					details: {
+						action: res.action,
+						...(res.workflowId ? { workflowId: res.workflowId } : {}),
+					},
+				};
+			}
 			case "delegate": {
 				const { stale: _s, ...reply } = await executeDelegateForHost(host, actor, request, { fromRpc: true });
 				return reply;

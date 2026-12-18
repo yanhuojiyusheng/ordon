@@ -233,6 +233,13 @@ export function describeTool(tool: string, args: unknown): string {
 			detail = [action, name, role ? `(${role})` : undefined].filter(Boolean).join(" ") || undefined;
 			break;
 		}
+		case "workflow": {
+			const action = pick("action");
+			const wfId = pick("workflowId", "name");
+			const nodes = pickArray("nodes");
+			detail = [action, wfId, nodes.length > 0 ? `${nodes.length} nodes` : undefined].filter(Boolean).join(" ") || undefined;
+			break;
+		}
 		case "deliver": {
 			const taskId = pick("taskId");
 			const summary = pick("summary");

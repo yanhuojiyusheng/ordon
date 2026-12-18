@@ -78,7 +78,7 @@ export function isTaskInAcceptancePipeline(host: RuntimeHost, owner: string, tas
  */
 export function checkBossWaitForHost(
 	host: RuntimeHost,
-	request: Pick<WaitRequest, "tasks" | "bgTasks" | "events" | "mode">,
+	request: Pick<WaitRequest, "tasks" | "bgTasks" | "workflowId" | "events" | "mode">,
 	awaitingReply = false,
 ): { allowed: true } | { allowed: false; reason: string } {
 	if (host.isPaused) {
@@ -90,8 +90,18 @@ export function checkBossWaitForHost(
 	host.reloadAssignedTasks();
 	const requestedTasks = request.tasks?.map((id) => id.trim()).filter(Boolean);
 	const requestedBgTasks = request.bgTasks?.map((id) => id.trim()).filter(Boolean);
+	const requestedWorkflowId = request.workflowId?.trim() || undefined;
 	const requestedEvents = request.events?.filter(Boolean);
 	const ownRunningBgIds = new Set(host.runningBgTaskIdsOf("boss"));
+	if (requestedWorkflowId) {
+		if (!host.hasActiveWorkflowForOwner("boss", requestedWorkflowId)) {
+			return {
+				allowed: false,
+				reason: `Workflow "${requestedWorkflowId}" has no nodes currently in flight; check workflow({ action: "status", workflowId: "${requestedWorkflowId}" }), settle ready tasks, expand with add, or end this turn.`,
+			};
+		}
+		return { allowed: true };
+	}
 
 	const hasOwnActiveTask = Boolean(
 		requestedTasks?.some(
@@ -143,7 +153,17 @@ export function checkBossWaitForHost(
 	const hasActiveMember = host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 	const hasPendingApproval = Boolean(host.pendingApproval());
 	const hasActiveAcceptance = host.hasActiveAcceptanceForOwner("boss");
-	const hasMemberActivity = host.pending.size > 0 || awaitingReply || hasActiveMember || hasActiveAcceptance;
+	const hasActiveWorkflow = host.hasActiveWorkflowForOwner("boss");
+	const hasWaitingPoolTask = [...host.assignedTasks.values()].some(
+		(rec) => rec.waitingPool === true && (rec.assigner === "boss" || rec.assigner === "user"),
+	);
+	const hasMemberActivity =
+		host.pending.size > 0 ||
+		awaitingReply ||
+		hasActiveMember ||
+		hasActiveAcceptance ||
+		hasActiveWorkflow ||
+		hasWaitingPoolTask;
 
 	if (requestedEvents?.length) {
 		const hasLiveSource = requestedEvents.some((ev) => {
@@ -172,7 +192,16 @@ export function checkBossWaitForHost(
 	}
 
 	if (requestedTasks?.length || requestedBgTasks?.length) return { allowed: true };
-	if (host.pending.size > 0 || awaitingReply || hasRunningBg || hasActiveMember || hasPendingApproval || hasActiveAcceptance) {
+	if (
+		host.pending.size > 0 ||
+		awaitingReply ||
+		hasRunningBg ||
+		hasActiveMember ||
+		hasPendingApproval ||
+		hasActiveAcceptance ||
+		hasActiveWorkflow ||
+		hasWaitingPoolTask
+	) {
 		return { allowed: true };
 	}
 

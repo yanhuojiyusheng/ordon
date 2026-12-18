@@ -104,6 +104,10 @@ export interface StewardPaths {
 	logs: string;
 	/** Task-level collaboration metrics (JSONL, one line appended per settled task) */
 	metrics: string;
+	/** Active live-DAG workflow ledger (`.pi/steward/teams/<name>/workflows.json`) */
+	workflows: string;
+	/** Archived completed/cancelled workflow history (JSONL, kept across restarts) */
+	workflowHistory: string;
 	/** Ledger of closed/stopped task history (JSONL, kept across restarts) */
 	taskHistory: string;
 	/** Objective per-member capability & completion profiles (JSON, resettable independently of task-history.jsonl) */
@@ -339,6 +343,8 @@ export function stewardPaths(root: string, teamName?: string): StewardPaths {
 		facts: join(base, "facts.json"),
 		logs: join(base, "logs"),
 		metrics: join(base, "logs", "metrics.jsonl"),
+		workflows: join(base, "workflows.json"),
+		workflowHistory: join(base, "logs", "workflow-history.jsonl"),
 		taskHistory: join(base, "logs", "task-history.jsonl"),
 		memberProfiles: join(base, "member-profiles.json"),
 		timeline: join(base, "logs", "timeline.jsonl"),

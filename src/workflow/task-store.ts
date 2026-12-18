@@ -130,6 +130,8 @@ export interface UnifiedTaskRecord {
 	workflowId?: string;
 	/** Optional node id within `workflowId`. */
 	workflowNodeId?: string;
+	/** Optional node kind (`"work"` | `"gate"` | `"eval"`) within `workflowId`. */
+	workflowNodeKind?: "work" | "gate" | "eval";
 	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or had its worktree dropped unmerged. */
 	dependencyBlock?: TaskDependencyBlock;
 	/** Original dispatch options persisted while `waitingDependency === true` so activation (or restart recovery) cuts a fresh worktree with the exact contract. */
@@ -743,6 +745,11 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					rec.workflowNodeId = entry.workflowNodeId.trim();
 				} else {
 					delete rec.workflowNodeId;
+				}
+				if (entry.workflowNodeKind === "work" || entry.workflowNodeKind === "gate" || entry.workflowNodeKind === "eval") {
+					rec.workflowNodeKind = entry.workflowNodeKind;
+				} else {
+					delete rec.workflowNodeKind;
 				}
 				if (entry.independent === true) {
 					rec.independent = true;

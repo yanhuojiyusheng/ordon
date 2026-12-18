@@ -129,6 +129,9 @@ type DoneRegistration =
 				reviewOf?: string;
 				reviewVerdictStatus?: ReviewVerdictStatus;
 				acceptance?: TaskAcceptanceSpec;
+				workflowId?: string;
+				workflowNodeId?: string;
+				workflowNodeKind?: "work" | "gate" | "eval";
 			};
 	  };
 
@@ -314,19 +317,7 @@ export function deliverReportForHost(
 	const routeTask = linkedTask ?? staleOwnedTask;
 	// The routing snapshot obtained when the in-lock registration succeeded: routing/settlement after registration only trusts it,
 	// never the pre-reload snapshot nor a re-read of shared memory. Non-empty means "registered / settled".
-	let registeredRecord:
-		| {
-				assigner: string;
-				assignerDepartment?: string;
-				deliverableVersion?: number;
-				deliverablePath?: string;
-				stateRevision?: number;
-				reworkCount?: number;
-				reviewOf?: string;
-				reviewVerdictStatus?: ReviewVerdictStatus;
-				acceptance?: TaskAcceptanceSpec;
-		  }
-		| undefined;
+	let registeredRecord: Extract<DoneRegistration, { registered: true }>["record"] | undefined;
 	// Why not registered: the ledger was not persisted (busy|read|write|callback) or the callback wrote nothing (no-op).
 	let unregisteredReason: string | undefined;
 	const isExplorerDone = isDone && sender.role === "explorer";
@@ -698,10 +689,11 @@ export function deliverReportForHost(
 						...(verdictReportPath ? { reportPath: verdictReportPath } : {}),
 					});
 				}
-				// Explorer / linked-review tasks auto-close on delivery. A concurrent ticket riding another task's shared turn
+				// Explorer / linked-review / workflow-eval tasks auto-close on delivery. A concurrent ticket riding another task's shared turn
 				// (busy non-writing member) has no dedicated turn end to archive it later, so close it here as well.
 				const standaloneAutoClose =
-					(isExplorerDone || Boolean(rec.reviewOf)) && (!host.pending.has(doneTaskId) || host.concurrentTasks.has(doneTaskId));
+					(isExplorerDone || Boolean(rec.reviewOf) || rec.workflowNodeKind === "eval") &&
+					(!host.pending.has(doneTaskId) || host.concurrentTasks.has(doneTaskId));
 				if (standaloneAutoClose) {
 					closedAutoSnapshot = {
 						assigner: rec.assigner,
@@ -756,6 +748,9 @@ export function deliverReportForHost(
 						...(rec.independent ? { independent: true } : {}),
 						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
 						...(rec.acceptance ? { acceptance: rec.acceptance } : {}),
+						...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
+						...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
+						...(rec.workflowNodeKind ? { workflowNodeKind: rec.workflowNodeKind } : {}),
 					},
 				};
 			},
@@ -1266,7 +1261,8 @@ export function deliverReportForHost(
 		: `[report/done from ${from}]`;
 	const linkedReviewOf = registeredRecord?.reviewOf ?? routeTask?.reviewOf;
 	const isLinkedReviewDone = isDone && settled && Boolean(linkedReviewOf);
-	const isAutoCloseDone = isExplorerDone || isLinkedReviewDone;
+	const isWorkflowEvalDone = isDone && settled && registeredRecord?.workflowNodeKind === "eval";
+	const isAutoCloseDone = isExplorerDone || isLinkedReviewDone || isWorkflowEvalDone;
 	const linkedVerdict = registeredRecord?.reviewVerdictStatus;
 	const linkedVerdictLabel =
 		linkedVerdict === "accepted"
@@ -1333,6 +1329,34 @@ export function deliverReportForHost(
 		markDeliverableReceiptDoneForHost(host, event.taskId, deliverableVersion);
 	};
 
+	// Live-DAG workflow hook: when this delivered task belongs to an active workflow node, let the
+	// workflow engine advance downstream nodes, run shell gates / evals, trigger bounded auto-rework,
+	// or emit the consolidated per-wave `[WORKFLOW READY]` / `[WORKFLOW BLOCKED]` card silently.
+	if (
+		settled &&
+		!escalate &&
+		event.taskId &&
+		registeredRecord?.workflowId &&
+		registeredRecord?.workflowNodeId
+	) {
+		const wfOutcome = host.onWorkflowTaskDelivered({
+			taskId: event.taskId,
+			workflowId: registeredRecord.workflowId,
+			workflowNodeId: registeredRecord.workflowNodeId,
+			sender,
+			senderLabel: from,
+			deliverableVersion: deliverableVersion ?? 1,
+			summary: deliverable?.fields?.summary ?? event.text,
+			body: deliverable?.body ?? event.text,
+			...(deliverablePath ? { deliverablePath } : {}),
+			...(deliverable?.fields?.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+		});
+		if (wfOutcome.suppressDefaultReceipt) {
+			markReceiptDone();
+			return;
+		}
+	}
+
 	// Configurable post-delivery acceptance pipeline: when enabled for this delivered task,
 	// suppress the premature intermediate `[deliver vN]` wake and run checks + optional/auto review
 	// asynchronously so the superior wakes once with a single `[ACCEPT]` (or `[ACCEPT BLOCKED]`) card.
@@ -1340,6 +1364,7 @@ export function deliverReportForHost(
 		settled &&
 		!isAutoCloseDone &&
 		!escalate &&
+		!registeredRecord?.workflowId &&
 		event.taskId &&
 		shouldRunAcceptancePipeline(registeredRecord?.acceptance, host.config.acceptance, {
 			hasWorktree: hasIsolatedTaskWorktree,

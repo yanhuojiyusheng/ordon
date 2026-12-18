@@ -17,6 +17,7 @@ import type { CallHostRpc, EmitMemberEvent } from "./request.ts";
 import { createMemberReworkTaskTool } from "./rework-task.ts";
 import { createTalkTool } from "./talk.ts";
 import { createMemberUpdateTaskTool } from "./update-task.ts";
+import { createMemberWorkflowTool } from "./workflow.ts";
 import { createMemberWorktreeTool } from "./worktree.ts";
 
 export function createMemberTools(
@@ -66,6 +67,7 @@ export function createMemberTools(
 		...(tools.includes("bg_task") ? [createMemberBgTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
 		...(tools.includes("pool") ? [createMemberPoolTool(generation, emit, callHost)] : []),
+		...(tools.includes("workflow") ? [createMemberWorkflowTool(generation, emit, callHost)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),

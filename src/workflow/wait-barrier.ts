@@ -61,6 +61,7 @@ export interface WaitRequest {
 	seconds: number;
 	tasks?: string[];
 	bgTasks?: string[];
+	workflowId?: string;
 	events?: WaitEventType[];
 	mode?: WaitMode;
 	/** Optional activity-stall threshold in ms (e.g. `300000` for 5m): wakes with `[STALLED]` when a watched member has no runtime activity for this long. */

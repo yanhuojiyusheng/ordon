@@ -40,6 +40,12 @@ function makeWaitParameters(role: "boss" | "member") {
 						: 'Optional (only applies to managers): running bg_task id list (e.g. ["bg-2"]) to watch alongside or instead of subordinate tasks; combines with tasks when mode="all"; ignored for non-managers',
 			}),
 		),
+		workflowId: Type.Optional(
+			Type.String({
+				minLength: 1,
+				description: "Optional: watch an active workflow id (waits until its current wave converges or blocks)",
+			}),
+		),
 		events: Type.Optional(
 			Type.Array(Type.Enum([...WAIT_EVENT_TYPES]), {
 				description:
@@ -91,6 +97,7 @@ export function createWaitTool(
 			}
 			const tasks = params.tasks?.map((id) => id.trim()).filter(Boolean);
 			const bgTasks = params.bgTasks?.map((id) => id.trim()).filter(Boolean);
+			const workflowId = params.workflowId?.trim() || undefined;
 			const validEvents = params.events?.filter((ev): ev is WaitEventType =>
 				(WAIT_EVENT_TYPES as readonly string[]).includes(ev),
 			);
@@ -104,6 +111,7 @@ export function createWaitTool(
 				seconds,
 				...(tasks?.length ? { tasks } : {}),
 				...(bgTasks?.length ? { bgTasks } : {}),
+				...(workflowId ? { workflowId } : {}),
 				...(events?.length ? { events } : {}),
 				...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
 				mode,

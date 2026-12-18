@@ -79,6 +79,8 @@ export interface DispatchInsertOptions {
 	workflowId?: string;
 	/** Optional node id within `workflowId`. */
 	workflowNodeId?: string;
+	/** Optional node kind (`"work"` | `"gate"` | `"eval"`) within `workflowId`. */
+	workflowNodeKind?: "work" | "gate" | "eval";
 	/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
 	actorGeneration?: number;
 }
@@ -937,6 +939,7 @@ export async function insertTaskForHost(
 				...(opts.pool ? { pool: opts.pool } : {}),
 				...(opts.workflowId ? { workflowId: opts.workflowId } : {}),
 				...(opts.workflowNodeId ? { workflowNodeId: opts.workflowNodeId } : {}),
+				...(opts.workflowNodeKind ? { workflowNodeKind: opts.workflowNodeKind } : {}),
 				...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
 				...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
 				...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),

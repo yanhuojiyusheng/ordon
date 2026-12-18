@@ -18,6 +18,7 @@ import { createResumeTool } from "./resume.js";
 import { createReworkTaskTool } from "./rework-task.js";
 import { createTalkTool } from "./talk.js";
 import { createUpdateTaskTool } from "./update-task.js";
+import { createWorkflowTool } from "./workflow.js";
 import { createWorktreeTool } from "./worktree.js";
 
 export function registerBossTools(
@@ -43,6 +44,7 @@ export function registerBossTools(
 	pi.registerTool(createFireTool(getRuntime));
 	pi.registerTool(createDeptTool(getRuntime));
 	pi.registerTool(createPoolTool(getRuntime));
+	pi.registerTool(createWorkflowTool(getRuntime));
 	pi.registerTool(createNoteTool(getRuntime));
 	pi.registerTool(createBoardTool(getRuntime));
 	pi.registerTool(createCreateTaskTool(getRuntime));

@@ -129,6 +129,8 @@ export interface CapacityTaskView {
 	dependencyBlock?: TaskDependencyBlock;
 	/** Live post-delivery acceptance pipeline status for the latest delivered version. */
 	acceptanceState?: TaskAcceptanceState;
+	/** `true` when this `pending_review` task is currently undergoing downstream workflow gate/eval or waiting for wave convergence. */
+	workflowManagedInFlight?: boolean;
 	reportedDone?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
@@ -947,7 +949,7 @@ function isAwaitingAcceptanceTask(
 	const inAcceptancePipeline =
 		acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing";
 	const isHardBlocked = Boolean(task.worktreeConflict?.trim()) || isFailedPendingReview(task) || acc?.stage === "blocked";
-	return !((hasActiveReview || inAcceptancePipeline) && !isHardBlocked);
+	return !((hasActiveReview || inAcceptancePipeline || task.workflowManagedInFlight === true) && !isHardBlocked);
 }
 
 function isFailedPendingReview(task: CapacityTaskView): boolean {

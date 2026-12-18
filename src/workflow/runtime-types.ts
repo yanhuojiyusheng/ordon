@@ -51,6 +51,7 @@ export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
 export type BoardEvent = Extract<RackEvent, { kind: "board" }>;
 export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
 export type PoolEvent = Extract<RackEvent, { kind: "pool" }>;
+export type WorkflowEvent = Extract<RackEvent, { kind: "workflow" }>;
 export type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
 export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
@@ -674,6 +675,19 @@ export interface RuntimeHost {
 	drainPoolQueue(poolName?: string): { claimed: Array<{ taskId: string; pool: string; member: string }> };
 	/** Mark a temporary pool as ready to auto-dissolve once all its tasks & worktrees settle, then sweep. */
 	onPoolTaskSettled(poolName?: string): Promise<void>;
+	/** Run a `workflow` action (`create` / `add` / `status` / `retry` / `cancel`) for Boss or a sitting Manager. */
+	handleWorkflowAction(
+		actor: string,
+		params: import("../tools/workflow-schema.js").WorkflowToolParams,
+	): Promise<{ ok: boolean; workflowId?: string; action: import("../tools/workflow-schema.js").WorkflowToolParams["action"]; message: string }>;
+	/** Notify the workflow engine when a workflow-bound task calls `deliver`. Returns whether default receipt routing should be suppressed. */
+	onWorkflowTaskDelivered(
+		input: import("./graph-engine.js").WorkflowDeliveryInput,
+	): import("./graph-engine.js").WorkflowDeliveryOutcome;
+	/** Notify the workflow engine when any task settles via `finish_task` (`done` / `cancelled`). */
+	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled", options?: { merged?: boolean }): void;
+	/** Whether `owner` (`"boss"` or sitting manager) currently has any active in-flight workflow node (including running gates or waitingPool tasks). */
+	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean;
 	/** Re-evaluate tasks waiting on `dependsOn` after an upstream deliver/merge/finish/rework/fail/drop transition. */
 	reconcileDependentTasks(triggerTaskId?: string): {
 		activated: Array<{ taskId: string; target: string; codename: string }>;

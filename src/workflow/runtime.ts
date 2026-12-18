@@ -23,6 +23,18 @@ import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import { resolvePoolInScope } from "../team/pool.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
+import type { WorkflowToolParams } from "../tools/workflow-schema.js";
+import {
+	handleWorkflowActionForHost,
+	hasActiveWorkflowForOwnerForHost,
+	onWorkflowTaskDeliveredForHost,
+	onWorkflowTaskSettledForHost,
+	resumeRunningWorkflowGatesForHost,
+	type WorkflowActionResult,
+	type WorkflowDeliveryInput,
+	type WorkflowDeliveryOutcome,
+	type WorkflowEngineHooks,
+} from "./graph-engine.js";
 import {
 	drainPoolQueueForHost,
 	enqueueWaitingPoolTaskForHost,
@@ -674,6 +686,10 @@ export class StewardRuntime {
 			handlePoolAction: (actor, params, opts) => rt.handlePoolAction(actor, params, opts),
 			drainPoolQueue: (poolName) => rt.drainPoolQueue(poolName),
 			onPoolTaskSettled: (poolName) => rt.onPoolTaskSettled(poolName),
+			handleWorkflowAction: (actor, params) => rt.handleWorkflowAction(actor, params),
+			onWorkflowTaskDelivered: (input) => rt.onWorkflowTaskDelivered(input),
+			onWorkflowTaskSettled: (taskId, outcome, opts) => rt.onWorkflowTaskSettled(taskId, outcome, opts),
+			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
 			startAcceptancePipeline: (options) => rt.startAcceptancePipeline(options),
 			onLinkedReviewSettledForAcceptance: (options) => rt.onLinkedReviewSettledForAcceptance(options),
@@ -716,6 +732,7 @@ export class StewardRuntime {
 		this.delivery.armTailAlertWake("boss");
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
+		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
 		this.pool.onMemberEvent((member, event) => {
 			if (this.stopped) return;
 			const generation = "generation" in event ? event.generation : undefined;
@@ -733,6 +750,7 @@ export class StewardRuntime {
 				event.kind === "worktree" ||
 				event.kind === "dept" ||
 				event.kind === "pool" ||
+				event.kind === "workflow" ||
 				event.kind === "wait_timeout" ||
 				event.kind === "wait_barrier"
 			) {
@@ -761,6 +779,10 @@ export class StewardRuntime {
 					void this.delivery.handleMemberDept(actor, event);
 				} else if (event.kind === "pool") {
 					void this.handlePoolAction(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
+						this.delivery.replyToManager(actor, res.message),
+					);
+				} else if (event.kind === "workflow") {
+					void this.handleWorkflowAction(actor.name, event).then((res) =>
 						this.delivery.replyToManager(actor, res.message),
 					);
 				} else if (event.kind === "wait_barrier") {
@@ -3501,6 +3523,80 @@ export class StewardRuntime {
 		await sweepTemporaryPoolsForHost(this.host, this.poolSchedulerHooks());
 	}
 
+	private workflowEngineHooks(): WorkflowEngineHooks {
+		return {
+			acceptanceRunner: this.acceptanceRunner,
+			dispatchWorkflowTask: async (opts) => {
+				const assigner = opts.actor === "boss" ? undefined : opts.actor;
+				const targetMember = this.team.members[opts.target];
+				const isReadOnly =
+					opts.readOnly === true ||
+					opts.workflowNodeKind === "eval" ||
+					targetMember?.role === "reviewer" ||
+					targetMember?.role === "explorer";
+				const effectiveIsolate =
+					isReadOnly
+						? false
+						: opts.isolate !== undefined
+							? opts.isolate
+							: targetMember?.role === "manager"
+								? false
+								: true;
+				const brief: TaskBrief = {
+					...(opts.title ? { title: opts.title } : {}),
+					...(opts.context ? { context: opts.context } : {}),
+					...(opts.files?.length ? { files: opts.files } : {}),
+					...(opts.writeScope?.length ? { writeScope: opts.writeScope } : {}),
+					...(isReadOnly ? { readOnly: true } : {}),
+					...(effectiveIsolate ? { isolate: true } : {}),
+					...(opts.contextMode ? { contextMode: opts.contextMode } : {}),
+					...(opts.independent ? { independent: true } : {}),
+					...(opts.parentTaskId ? { parentTaskId: opts.parentTaskId } : {}),
+				};
+				return this.createTask(
+					opts.target,
+					opts.goal,
+					assigner,
+					undefined,
+					brief,
+					undefined,
+					{
+						workflowId: opts.workflowId,
+						workflowNodeId: opts.workflowNodeId,
+						workflowNodeKind: opts.workflowNodeKind,
+						...(opts.excludeTargets?.length ? { excludeTargets: opts.excludeTargets } : {}),
+					},
+				);
+			},
+			reworkTask: (from, taskId, text, options) => this.reworkTask(from, taskId, text, undefined, undefined, options),
+			finishTask: (actor, taskId, outcome, options) =>
+				this.finishTask(actor, taskId, {
+					outcome,
+					...(options?.summary ? { summary: options.summary } : {}),
+					...(options?.merge !== undefined ? { merge: options.merge } : {}),
+				}),
+			announceToBoss: (text, urgent, meta) => this.delivery.announceToBoss(text, urgent, meta),
+			deliverReceipt: (route, text, meta) => this.delivery.deliverReceipt(route, text, meta),
+			onChange: () => this.options.onChange?.(),
+		};
+	}
+
+	handleWorkflowAction(actor: string, params: WorkflowToolParams): Promise<WorkflowActionResult> {
+		return handleWorkflowActionForHost(this.host, this.workflowEngineHooks(), actor, params);
+	}
+
+	onWorkflowTaskDelivered(input: WorkflowDeliveryInput): WorkflowDeliveryOutcome {
+		return onWorkflowTaskDeliveredForHost(this.host, this.workflowEngineHooks(), input);
+	}
+
+	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled", options?: { merged?: boolean }): void {
+		onWorkflowTaskSettledForHost(this.host, this.workflowEngineHooks(), taskId, outcome, options);
+	}
+
+	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean {
+		return hasActiveWorkflowForOwnerForHost(this.host, owner, workflowId);
+	}
+
 	async createTask(
 		target: string,
 		text: string,
@@ -3508,6 +3604,12 @@ export class StewardRuntime {
 		source?: "user",
 		brief?: TaskBrief,
 		actorGeneration?: number,
+		workflowMeta?: {
+			workflowId: string;
+			workflowNodeId: string;
+			workflowNodeKind: "work" | "eval";
+			excludeTargets?: string[];
+		},
 	): Promise<TalkResult> {
 		const reviewOfId = brief?.reviewOf?.trim() || undefined;
 		const followUpOfId = brief?.followUpOf?.trim() || undefined;
@@ -3555,10 +3657,12 @@ export class StewardRuntime {
 			if (independent) {
 				throw new Error(`Refused: independent: true requires an explorer member and cannot target pool "${matchedPool.name}".`);
 			}
-			const excludeTargets: string[] = [];
+			const excludeTargets: string[] = [...(workflowMeta?.excludeTargets ?? [])];
 			if (reviewOfId) {
 				const subj = this.assignedTasks.get(reviewOfId);
-				if (subj?.target && subj.target !== "boss") excludeTargets.push(subj.target);
+				if (subj?.target && subj.target !== "boss" && !excludeTargets.includes(subj.target)) {
+					excludeTargets.push(subj.target);
+				}
 			}
 			const idleMember = pickBestIdlePoolMember(this.host, matchedPool, {
 				files: brief?.files,
@@ -3582,6 +3686,13 @@ export class StewardRuntime {
 					brief: effectiveBriefForPool,
 					actorGeneration,
 					...(excludeTargets.length > 0 ? { excludeTargets } : {}),
+					...(workflowMeta
+						? {
+								workflowId: workflowMeta.workflowId,
+								workflowNodeId: workflowMeta.workflowNodeId,
+								workflowNodeKind: workflowMeta.workflowNodeKind,
+							}
+						: {}),
 				});
 				return queued;
 			}
@@ -3993,6 +4104,13 @@ export class StewardRuntime {
 			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
 			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
 			...(claimedFromPool ? { pool: claimedFromPool } : {}),
+			...(workflowMeta
+				? {
+						workflowId: workflowMeta.workflowId,
+						workflowNodeId: workflowMeta.workflowNodeId,
+						workflowNodeKind: workflowMeta.workflowNodeKind,
+					}
+				: {}),
 			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 		});
 		if (claimedFromPool) created.pool = claimedFromPool;
@@ -4179,6 +4297,7 @@ export class StewardRuntime {
 		const resumed = this.tasks.resumeTasks(interrupted);
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
+		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
 		if (resumed > 0) {
 			this.roster.replayHandovers();
 			this.delivery.recoverPendingReceipts();
