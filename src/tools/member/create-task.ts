@@ -43,7 +43,7 @@ export function createMemberCreateTaskTool(generation: number, emit: EmitMemberE
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			"Create an atomic task or flat parallel batch (target+goal, or tasks: [...]) for direct subordinates, sub-managers, peers, or a department pool. Write tasks default to an isolated worktree; reviewer/explorer tasks default to readOnly. Use workflow for multi-step DAGs, shell gates, evals, and bounded auto-rework loops. Never assign to boss.",
+			"Create an atomic task or flat parallel batch (target+goal, or tasks: [...]) for direct subordinates, sub-managers, peers, or a department pool. Write tasks default to an isolated worktree; reviewer/explorer tasks default to readOnly. Use workflow for multi-step graphs (run checks, owner checkpoints, bounded loops). Never assign to boss.",
 		promptSnippet: "Dispatch atomic tasks to direct subordinates, sub-managers, peers, or a department pool.",
 		parameters: memberCreateTaskParametersSchema,
 		async execute(_id, params) {

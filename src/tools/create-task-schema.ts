@@ -108,7 +108,7 @@ export const bossCreateTaskParametersSchema = Type.Object({
 	tasks: Type.Optional(
 		Type.Array(bossTaskItemSchema, {
 			minItems: 1,
-			description: "[batch] Dispatch multiple independent parallel tasks in one call (use workflow for DAGs/gates/evals)",
+			description: "[batch] Dispatch multiple independent parallel tasks in one call (use workflow for multi-step graphs)",
 		}),
 	),
 });
@@ -123,7 +123,7 @@ export const memberCreateTaskParametersSchema = Type.Object({
 	tasks: Type.Optional(
 		Type.Array(memberTaskItemSchema, {
 			minItems: 1,
-			description: "[batch] Dispatch multiple independent parallel tasks in one call (use workflow for DAGs/gates/evals)",
+			description: "[batch] Dispatch multiple independent parallel tasks in one call (use workflow for multi-step graphs)",
 		}),
 	),
 });

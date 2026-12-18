@@ -196,7 +196,7 @@ export function createCreateTaskTool(
 		label: "Create Task",
 		exposure: "model-only",
 		description:
-			'Create an atomic task or flat parallel batch (target+goal, or tasks: [...]) for "boss" (root task), a direct member, a department manager, or an in-scope pool. Write tasks default to an isolated worktree; reviewer/explorer tasks default to readOnly. Use workflow for multi-step DAGs, shell gates, evals, and bounded auto-rework loops.',
+			'Create an atomic task or flat parallel batch (target+goal, or tasks: [...]) for "boss" (root task), a direct member, a department manager, or an in-scope pool. Write tasks default to an isolated worktree; reviewer/explorer tasks default to readOnly. Use workflow for multi-step graphs (run checks, owner checkpoints, bounded loops).',
 		promptSnippet: 'Create a root task (target="boss") or dispatch atomic tasks to individuals, pools, or department managers.',
 		parameters: bossCreateTaskParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
