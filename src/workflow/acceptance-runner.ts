@@ -497,6 +497,63 @@ export interface ComputeIntegrationDriftOptions {
 	integrationPending?: boolean;
 }
 
+function splitPathSegments(normalizedPath: string): string[] {
+	return normalizedPath.split("/").filter(Boolean);
+}
+
+function isSegmentPrefix(prefix: readonly string[], full: readonly string[]): boolean {
+	if (prefix.length === 0 || prefix.length > full.length) return false;
+	for (let i = 0; i < prefix.length; i += 1) {
+		if (prefix[i] !== full[i]) return false;
+	}
+	return true;
+}
+
+interface WriteScopeLiteralPath {
+	segments: string[];
+	hasGlob: boolean;
+}
+
+function collectWriteScopeLiteralPaths(writeScope: readonly WriteScopeEntry[]): WriteScopeLiteralPath[] {
+	const out: WriteScopeLiteralPath[] = [];
+	for (const entry of writeScope) {
+		const rawPath = writeScopeEntryPath(entry);
+		const norm = rawPath ? normalizeScopePath(rawPath) : "";
+		if (!norm) continue;
+		const segments = splitPathSegments(norm);
+		if (segments.length === 0) continue;
+		const firstGlobIdx = segments.findIndex((seg) => /[*?[]/.test(seg));
+		out.push(
+			firstGlobIdx === -1
+				? { segments, hasGlob: false }
+				: { segments: segments.slice(0, firstGlobIdx), hasGlob: true },
+		);
+	}
+	return out;
+}
+
+function hasFileDirectoryAncestorCollision(
+	baseSegments: readonly string[],
+	taskTouchedSegments: readonly (readonly string[])[],
+	scopeLiterals: readonly WriteScopeLiteralPath[],
+): boolean {
+	for (const taskSegments of taskTouchedSegments) {
+		if (isSegmentPrefix(baseSegments, taskSegments) || isSegmentPrefix(taskSegments, baseSegments)) {
+			return true;
+		}
+	}
+	for (const scope of scopeLiterals) {
+		if (scope.hasGlob) {
+			// A glob pattern expects a directory tree rooted at its literal prefix; a base file occupying
+			// the prefix itself or one of its ancestors is a file<->directory collision.
+			if (isSegmentPrefix(baseSegments, scope.segments)) return true;
+		} else if (isSegmentPrefix(baseSegments, scope.segments) || isSegmentPrefix(scope.segments, baseSegments)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Compute structured `[Integration Drift]` comparing a task worktree against the current target base branch:
  * - True commit advancement since the worktree's git `merge-base` (not just post-deliver drift)
@@ -630,8 +687,13 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 			}
 
 			const scopeList = options.writeScope ?? [];
+			const taskTouchedSegments = [...taskTouched].map((f) => splitPathSegments(f));
+			const scopeLiteralPaths = collectWriteScopeLiteralPaths(scopeList);
 			for (const baseFile of baseChangedFiles) {
-				const overlaps = taskTouched.has(baseFile) || (scopeList.length > 0 && matchesWriteScope(baseFile, scopeList));
+				const overlaps =
+					taskTouched.has(baseFile) ||
+					(scopeList.length > 0 && matchesWriteScope(baseFile, scopeList)) ||
+					hasFileDirectoryAncestorCollision(splitPathSegments(baseFile), taskTouchedSegments, scopeLiteralPaths);
 				if (overlaps) {
 					overlappingFiles.push(baseFile);
 					continue;
