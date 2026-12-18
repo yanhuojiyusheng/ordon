@@ -205,6 +205,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 		});
 
 		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		rt.config.agentFeedback = "normal";
 		const baiGate = deferred<{
 			status: "done";
 			text: string;
@@ -276,6 +277,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 		saveTeam(paths, team);
 
 		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		rt.config.agentFeedback = "normal";
 		const gate = deferred<{
 			status: "done";
 			text: string;
@@ -436,6 +438,7 @@ describe("Explorer Opportunity [Hint] in capacity footer", () => {
 		saveTeam(paths, team);
 
 		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
+		rt.config.agentFeedback = "normal";
 		try {
 			const root = await rt.createTask("boss", "Refactor workflow modules", undefined, "user", {
 				title: "Workflow refactor",

@@ -61,7 +61,8 @@ it("git-conflict blocked pending_review task does not trigger Trigger A Tail-ale
 	const resolved = [pendingTask(now, { worktreeConflict: undefined })];
 	const resolvedPlan = planCapacityFooter({ owner: "boss", team, tasks: resolved, now, alertTracker: tracker });
 	expect(resolvedPlan.footer).toContain("[Tail-alert] t-1 awaits your acceptance");
-	expect(resolvedPlan.footer).toContain("Land-and-Split");
+	expect(resolvedPlan.footer).toContain("while 2 worker(s) sit idle.");
+	expect(resolvedPlan.footer).not.toContain("Land-and-Split");
 	resolvedPlan.commit();
 
 	// Once actually delivered, the accept edge is permanently consumed.
