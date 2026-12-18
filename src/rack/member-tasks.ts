@@ -1150,7 +1150,7 @@ function formatDiskMemberProfiles(
 		manager?: string;
 		parent?: string;
 	}
-	let depts: DiskTeamDept[] = [];
+	let rawDepts: DiskTeamDept[] = [];
 	let members: Record<string, DiskTeamMember> = {};
 	try {
 		const teamPath = join(stewardRoot, "team.json");
@@ -1159,11 +1159,24 @@ function formatDiskMemberProfiles(
 				departments?: DiskTeamDept[];
 				members?: Record<string, DiskTeamMember>;
 			};
-			if (Array.isArray(rawTeam?.departments)) depts = rawTeam.departments;
+			if (Array.isArray(rawTeam?.departments)) rawDepts = rawTeam.departments;
 			if (rawTeam?.members && typeof rawTeam.members === "object") members = rawTeam.members;
 		}
 	} catch {
 		// Best-effort team.json read.
+	}
+	// Legacy team.json files may carry padded department names/parents: normalize once here so deptMap,
+	// descendant walks, direct sub-manager matching and display sorting all share canonical keys; blank names are dropped.
+	const depts: Array<{ name: string; manager?: string; parent?: string }> = [];
+	for (const d of rawDepts) {
+		if (!d || typeof d.name !== "string") continue;
+		const name = d.name.trim();
+		if (!name) continue;
+		depts.push({
+			name,
+			...(typeof d.manager === "string" ? { manager: d.manager } : {}),
+			...(typeof d.parent === "string" ? { parent: d.parent.trim() } : {}),
+		});
 	}
 
 	const liveStatusOf = (m: DiskTeamMember): string => {
@@ -1183,15 +1196,16 @@ function formatDiskMemberProfiles(
 		return "idle";
 	};
 
-	const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+	const deptMap = new Map(depts.map((d) => [d.name, d]));
 	const isDescendant = (candidate: string | undefined, ancestor: string): boolean => {
-		if (!candidate) return false;
-		const seen = new Set<string>([candidate]);
-		let cursor = deptMap.get(candidate)?.parent?.trim();
+		const start = candidate?.trim();
+		if (!start) return false;
+		const seen = new Set<string>([start]);
+		let cursor = deptMap.get(start)?.parent;
 		while (cursor && !seen.has(cursor)) {
 			if (cursor === ancestor) return true;
 			seen.add(cursor);
-			cursor = deptMap.get(cursor)?.parent?.trim();
+			cursor = deptMap.get(cursor)?.parent;
 		}
 		return false;
 	};
@@ -1282,7 +1296,7 @@ function formatDiskMemberProfiles(
 	const actingVacant = actingVacantDeptsOf(stewardRoot, memberName, role);
 	const directSubManagers = new Set<string>();
 	for (const d of depts) {
-		if (!d.name || (d.parent ?? "").trim() !== myDept || !d.manager) continue;
+		if ((d.parent ?? "") !== myDept || !d.manager) continue;
 		const lead = members[d.manager];
 		if (lead && lead.role === "manager" && (lead.department ?? "").trim() === d.name) {
 			directSubManagers.add(d.manager);
@@ -1323,7 +1337,7 @@ function formatDiskMemberProfiles(
 	visibleEntries.sort(
 		([aName, a], [bName, b]) =>
 			roleRank(a.role) - roleRank(b.role) ||
-			(a.department ?? "").localeCompare(b.department ?? "") ||
+			(a.department ?? "").trim().localeCompare((b.department ?? "").trim()) ||
 			aName.localeCompare(bName),
 	);
 	return formatMemberProfilesView(
