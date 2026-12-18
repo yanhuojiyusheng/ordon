@@ -83,7 +83,7 @@ it("prompts: manager.md and roles.ts document peer talk/create_task scope and di
 	expect(managerPrompt).toContain("**direct members, direct sub-managers, and peers**");
 	expect(managerPrompt).toContain("same-parent colleagues and sibling managers");
 	expect(managerPrompt).toContain("`create_task`/`talk` reach");
-	expect(managerPrompt).toContain("`talk` also your superior");
+	expect(managerPrompt).toContain("`talk` also reaches your superior");
 	expect(managerPrompt).not.toContain("`create_task`, `update_task`, `rework_task`, and `talk` target only");
 
 	const team = peerTeam();

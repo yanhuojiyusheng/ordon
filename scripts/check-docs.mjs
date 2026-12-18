@@ -1185,14 +1185,14 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	const workerRules = read("src/prompts/worker.md");
 	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md must not hardcode this repo's pnpm commands");
 	const budgets = [
-		["src/prompts/boss.md", 2600],
+		["src/prompts/boss.md", 2000],
 		["src/prompts/staffing-empty.md", 2200],
 		["src/prompts/staffing-existing.md", 2000],
-		["src/prompts/manager.md", 4200],
+		["src/prompts/manager.md", 2300],
 		["src/prompts/member.md", 4200],
-		["src/prompts/worker.md", 4200],
-		["src/prompts/reviewer.md", 4500],
-		["src/prompts/explorer.md", 3200],
+		["src/prompts/worker.md", 2000],
+		["src/prompts/reviewer.md", 2000],
+		["src/prompts/explorer.md", 1800],
 	];
 	for (const [file, maxChars] of budgets) {
 		const len = read(file).length;

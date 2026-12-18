@@ -194,19 +194,25 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	expect(withTailAlert).toContain("[Tail-alert]");
 	expect(withTailAlert).not.toContain("[Hint]");
 
-	// 4) Layer 3 slim management prompt budgets remain tight and keep core principles
+	// 4) Layer 3 slim microkernel prompt budgets stay tight and domain-agnostic (zero hardcoded workflow scripts)
 	const bossMd = readFileSync(join(process.cwd(), "src/prompts/boss.md"), "utf8");
 	const managerMd = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
-	expect(bossMd.length).toBeLessThanOrEqual(2600);
-	expect(managerMd.length).toBeLessThanOrEqual(4200);
-	expect(bossMd).toContain("[Next]");
+	const workerMd = readFileSync(join(process.cwd(), "src/prompts/worker.md"), "utf8");
+	const reviewerMd = readFileSync(join(process.cwd(), "src/prompts/reviewer.md"), "utf8");
+	const explorerMd = readFileSync(join(process.cwd(), "src/prompts/explorer.md"), "utf8");
+	expect(bossMd.length).toBeLessThanOrEqual(2000);
+	expect(managerMd.length).toBeLessThanOrEqual(2300);
+	expect(workerMd.length).toBeLessThanOrEqual(2000);
+	expect(reviewerMd.length).toBeLessThanOrEqual(2000);
+	expect(explorerMd.length).toBeLessThanOrEqual(1800);
+	for (const md of [bossMd, managerMd, workerMd, reviewerMd, explorerMd]) {
+		expect(md).not.toContain("Land-and-Split");
+		expect(md).not.toMatch(/\bP0\/P1\b/);
+	}
 	for (const md of [bossMd, managerMd]) {
-		expect(md).toContain("[Capacity]");
-		expect(md).toContain("[READY]");
-		expect(md).toContain("[Hint]");
-		expect(md).toContain("[Tail-alert]");
 		expect(md).toContain("bg_task");
-		expect(md).toContain("Land-and-Split");
+		expect(md).toContain("writeScope");
+		expect(md).toContain("rework_task");
 	}
 });
 

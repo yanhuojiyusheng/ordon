@@ -146,7 +146,7 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		expect(!/\{\{[^}]+\}\}/.test(boss), "boss prompt should contain no unexpanded placeholders").toBeTruthy();
-		for (const keyword of ["create_task", "update_task", "`plan`", "isolated worktrees", 'mode: "any"', 'mode: "all"', "worktree", "rework_task", "finish_task"]) {
+		for (const keyword of ["create_task", "update_task", "`plan`", "isolated worktrees", "wait()", "worktree", "rework_task", "finish_task"]) {
 			expect(boss.includes(keyword), `boss control prompt should include key collaboration convention: ${keyword}`).toBeTruthy();
 		}
 
@@ -179,7 +179,6 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 			expect(prompt.includes('kind: "progress"'), `${name} prompt should stress proactive progress reporting on milestones`).toBeTruthy();
 			expect(prompt.includes("deliver"), `${name} prompt should explain the deliver submission/acceptance flow`).toBeTruthy();
 			expect(!prompt.includes('kind: "done"') && !prompt.includes('kind="done"'), `${name} prompt must not instruct calling retired report(kind="done")`).toBeTruthy();
-			expect(prompt.includes("Deliverable Fields"), `${name} prompt should give explicit deliverable field guidance`).toBeTruthy();
 			for (const field of ["`summary`", "`changes`", "`verification`", "`risks`"]) {
 				expect(prompt.includes(field), `${name} prompt should explain deliverable field ${field}`).toBeTruthy();
 			}
@@ -689,15 +688,15 @@ it("staffing checks the projected span before hiring and groups independent revi
 		expect(off).not.toContain("Before hiring");
 		expect(off).toContain("standing departments");
 	}
-	expect(BOSS_PROMPT).toContain("independent reviewers");
+	expect(BOSS_PROMPT).toContain("standing departments by function");
 	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(prompt).not.toContain("Flat-first");
-		expect(prompt).toContain("Before dispatch");
+		expect(prompt).not.toContain("Land-and-Split");
+		expect(prompt).not.toMatch(/\bP0\/P1\b/);
 	}
 });
 
 it("prompts & tools: audits go to reviewers and explorers stay capped at one per department or tier", () => {
-	const managerTemplate = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
 	const bossHire = JSON.stringify(
 		createBossHireTool(() => {
 			throw new Error("unused");
@@ -707,8 +706,6 @@ it("prompts & tools: audits go to reviewers and explorers stay capped at one per
 	for (const [label, text] of [
 		["staffing-empty.md", STAFFING_EMPTY_PROMPT],
 		["staffing-existing.md", STAFFING_EXISTING_TEMPLATE],
-		["boss.md", BOSS_PROMPT],
-		["manager.md", managerTemplate],
 	] as const) {
 		expect(/≤1 `explorer`|at most 1 `explorer`|at most 1 per department/.test(text), `${label} must cap explorers at one per department or tier`).toBeTruthy();
 		expect(/audit[^\n]*`reviewer`/.test(text), `${label} must route audits to reviewers`).toBeTruthy();
@@ -738,12 +735,7 @@ it("prompts & docs: deliver freeze wording names rework_task/finish_task (never 
 
 it("prompts & tools: plan guides the model to update alongside the next tool at phase switches, and tool descriptions contain no host-internal jargon", () => {
 	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
-	const managerTemplate = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
-	for (const [label, text] of [
-		["boss.md", BOSS_PROMPT],
-		["member.md", memberTemplate],
-		["manager.md", managerTemplate],
-	] as const) {
+	for (const [label, text] of [["member.md", memberTemplate]] as const) {
 		expect(/phase switch/i.test(text), `${label} must guide updating plan on phase switches`).toBeTruthy();
 		expect(/in parallel with your next tool/i.test(text), `${label} must tell the model plan can run in parallel with the next tool`).toBeTruthy();
 		expect(/go stale/i.test(text), `${label} must warn against letting plan go stale`).toBeTruthy();
