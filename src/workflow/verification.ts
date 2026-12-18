@@ -46,11 +46,10 @@ export const MAX_VERIFICATION_ENTRIES = 24;
 const VERIFICATION_SOURCE_SET = new Set<string>(["worker", "reviewer", "host", "bg"]);
 
 /**
- * Patterns that can spoof or swallow a failing exit code or run compound/mutating shell expressions.
- * Commands matching any of these are NEVER eligible for trusted verification caching.
+ * Shell builtins that can spoof or swallow a failing exit code even without an operator.
+ * Matched anywhere in the command so `set +e` / `exit 0` stay untrusted.
  */
-const UNTRUSTWORTHY_SHELL_RE =
-	/(?:\|\|\s*(?:true|:|exit\s+0)\b|;\s*(?:true|:|exit\s+0)\b|\bset\s+\+e\b|\bexit\s+0\b|[`]|[$]\(|[><]\s*[^&]|&&|\|\||;|\n|\||(?:^|[^&>])&(?![&>]))/i;
+const UNTRUSTWORTHY_BUILTIN_RE = /\bset\s+\+e\b|\bexit\s+0\b/i;
 
 /**
  * Env-var prefix overrides that could weaken or bypass test/lint checks (e.g. `SKIP_TESTS=1 pnpm test`).
@@ -82,14 +81,76 @@ export function normalizeVerificationCommand(raw: string): string {
 }
 
 /**
+ * Quote/escape-aware scan for shell syntax that could spoof or alter a verification exit code.
+ *
+ * - Single-quoted spans and backslash-escaped characters are shell literals, so operators inside them
+ *   do not count (e.g. `vitest run -t 'foo|bar'`, `vitest run -t foo\|bar`).
+ * - Double-quoted `| & ; < >` are literal arguments and stay allowed, but command substitution
+ *   (`$(...)` and backticks) still executes and is rejected.
+ * - Outside quotes every control/redirect operator (`;`, `|`, `&`, `<`, `>`, newline), subshell
+ *   parenthesis, backtick, or `$(` is rejected; plain fd duplication (`2>&1`) stays allowed.
+ * - Unterminated quotes are rejected.
+ */
+function hasUntrustworthyShellSyntax(command: string): boolean {
+	// 0 = unquoted, 1 = single-quoted, 2 = double-quoted
+	let quote = 0;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		const next = command[i + 1];
+		if (quote === 1) {
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (ch === "\\") {
+			// Escaped characters are literal in unquoted and double-quoted contexts alike.
+			if (next !== undefined) i += 1;
+			continue;
+		}
+		if (quote === 2) {
+			if (ch === '"') quote = 0;
+			else if (ch === "`") return true;
+			else if (ch === "$" && next === "(") return true;
+			continue;
+		}
+		if (ch === "'") {
+			quote = 1;
+			continue;
+		}
+		if (ch === '"') {
+			quote = 2;
+			continue;
+		}
+		if (ch === "`") return true;
+		if (ch === "$" && next === "(") return true;
+		if (ch === "\n" || ch === ";" || ch === "|" || ch === "(" || ch === ")") return true;
+		if (ch === "&") {
+			// `2>&1` fd duplication: the `&` directly follows a redirect operator.
+			if (i > 0 && (command[i - 1] === ">" || command[i - 1] === "<")) continue;
+			return true;
+		}
+		if (ch === ">" || ch === "<") {
+			// Plain fd duplication (`2>&1`) stays trusted; every other redirect is rejected.
+			if (next === "&") {
+				i += 1;
+				continue;
+			}
+			return true;
+		}
+	}
+	return quote !== 0;
+}
+
+/**
  * True when `command` is a clean single verification command whose exit code cannot be trivially spoofed
- * (no `|| true`, `;`, `&&`, pipes/background operators, subshells, file redirects, env overrides, or `git push`).
+ * (no unquoted `|| true`, `;`, `&&`, pipes/background operators, subshells, file redirects, or `git push`;
+ * literal quoted filter operators such as `vitest run -t "foo|bar"` stay trustworthy).
  */
 export function isTrustworthyVerificationCommand(raw: string): boolean {
 	const trimmed = raw.trim();
 	if (!trimmed || trimmed.length > 500) return false;
 	if (containsGitPushCommand(trimmed)) return false;
-	if (UNTRUSTWORTHY_SHELL_RE.test(trimmed)) return false;
+	if (UNTRUSTWORTHY_BUILTIN_RE.test(trimmed)) return false;
+	if (hasUntrustworthyShellSyntax(trimmed)) return false;
 	if (ENV_OVERRIDE_PREFIX_RE.test(trimmed)) return false;
 	return true;
 }
