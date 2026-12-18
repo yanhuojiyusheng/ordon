@@ -512,7 +512,7 @@ export class DeliveryController {
 	): void {
 		const persisted: QueuedFollowUp[] = [];
 		for (const [index, entry] of items.entries()) {
-			const dept = entry.department ?? department;
+			const dept = entry.department?.trim() || department?.trim() || undefined;
 			const text = capacity?.text && items.length === 1
 				? capacity.text
 				: capacity?.footer && index === items.length - 1
@@ -1959,10 +1959,10 @@ export class DeliveryController {
 		const team = this.host.reload();
 		let effectiveRoute = route;
 		let recipient = team.members[effectiveRoute];
-		let department = meta.department;
+		let department = meta.department?.trim() || undefined;
 		if (!department) {
 			try {
-				department = departmentOfVacated(loadHandover(this.host.paths), route);
+				department = departmentOfVacated(loadHandover(this.host.paths), route)?.trim() || undefined;
 			} catch (error) {
 				this.host.onWarning(`handover book unreadable; original file kept: ${(error as Error).message}`);
 			}
@@ -1979,7 +1979,7 @@ export class DeliveryController {
 			);
 			if (lostDeptManagerSeat && deptRec) {
 				const rec = this.host.assignedTasks.get(meta.taskId);
-				const isFormerDeptAssigner = Boolean(rec && rec.assigner === route && rec.assignerDepartment === department);
+				const isFormerDeptAssigner = Boolean(rec && rec.assigner === route && rec.assignerDepartment?.trim() === department);
 				if (isFormerDeptAssigner) {
 					effectiveRoute = deptRec.manager || "";
 					recipient = effectiveRoute ? team.members[effectiveRoute] : undefined;

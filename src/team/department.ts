@@ -651,7 +651,9 @@ export function checkDepartments(
 			if (parentName === dept) {
 				return { ok: false, reason: `department "${dept}" cannot be its own parent department` };
 			}
-			if (freshParents.has(dept) && freshParents.get(dept) !== parentName) {
+			// An omitted parentDepartment (common on ordinary members) is unspecified, not a conflict with the manager's explicit parent.
+			const specifiedParent = freshParents.get(dept);
+			if (specifiedParent && specifiedParent !== parentName) {
 				return { ok: false, reason: `the parent of department "${dept}" differs within the same batch` };
 			}
 			freshParents.set(dept, parentName);

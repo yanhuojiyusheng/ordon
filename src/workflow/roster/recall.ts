@@ -712,7 +712,7 @@ export function recallsForHost(
 	return recallsOf(host.team).map((entry) => ({
 		name: entry.name,
 		codename: entry.member.codename,
-		department: entry.member.department ?? "",
+		department: departmentOf(entry.member),
 		deadline: entry.deadline,
 		reason: entry.reason,
 	}));
@@ -1102,8 +1102,9 @@ export async function recallForHost(
 			// Overdue cleanup, budget check, putting members back, session-file recompute and persisting are all done inside the same lock against the same latest roster:
 			// changing memory and then `save()` would take the stale merge, and the tombstone on disk would delete just-recalled members in reverse.
 			const expired = expireRecalls(disk);
+			const departmentTarget = target.trim();
 			const wanted = options.department
-				? recallsOf(disk).filter((entry) => (entry.member.department ?? "") === target)
+				? recallsOf(disk).filter((entry) => departmentOf(entry.member) === departmentTarget)
 				: recallsOf(disk).filter((entry) => entry.name === target || entry.member.codename === target);
 			if (wanted.length === 0) {
 				const why =
@@ -1122,12 +1123,12 @@ export async function recallForHost(
 				return;
 			}
 			if (options.department) {
-				const names = [...new Set(wanted.map((entry) => entry.member.department ?? "").filter(Boolean))];
+				const names = [...new Set(wanted.map((entry) => departmentOf(entry.member)).filter(Boolean))];
 				for (const name of names) {
 					reviveDepartment(disk, name);
 					if (!disk.departments.some((dept) => dept.name === name)) {
 						const isTempDept = wanted.some(
-							(entry) => (entry.member.department ?? "") === name && entry.departmentTemporary === true,
+							(entry) => departmentOf(entry.member) === name && entry.departmentTemporary === true,
 						);
 						disk.departments.push({ name, manager: "", members: [], ...(isTempDept ? { temporary: true } : {}) });
 						revivedDepartments.push(name);

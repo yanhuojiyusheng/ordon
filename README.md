@@ -22,8 +22,8 @@ Node.js >= 22.19.0 is required. The rack sources inside the extension run throug
 /steward fix the typos in README   # if the first word is not a subcommand, the whole string becomes a new task
 /steward start                  # enter the mode without a task
 /steward init                   # write .pi/steward/teams/<name>/agents/boss.md (editable)
-/steward attach                 # open the panel without touching the current task (a bare /steward does the same)
-                                 # (attach no longer clears the task title above the editor; use /steward <new task> to switch)
+/steward attach                 # open the panel without touching the current task
+                                 # (attach no longer clears the task title above the editor; a bare /steward clears the current task, and /steward <new task> switches it)
 /steward status                 # list index, codename, role, state and current tool by department
 /steward view                   # open the full-screen terminal team view (boss pinned on top, multi-level department columns, live state, message arrows and a k-key four-tab task/wait-tree panel; Esc/q exits; h opens the keybinding help, and on short windows the help overlay states how many lines are hidden)
 /steward dept                   # list departments as a tree; dept new <dept> <member> [--parent <parent>] creates a department/sub-department, dept move <dept|direct> <members...> moves members, dept lead <dept> <member> appoints a manager, dept suspend <dept> [note] puts a whole department on temporary leave (the CLI has no dissolve subcommand; the model-side dept tool's dissolve only retires empty-shell departments; a department with no members is dissolved permanently by the CLI instead, without recall)
@@ -157,7 +157,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, taskIds?, detai
 ## Interface
 
 ```
-─ steward · talking to boss · 2 people · 1 running ──────── esc to exit ─
+─ steward · talking to boss · 2 people · 1 running ──────── esc exit ─
  1. ● 阿岩 · worker · running                       checking the second paragraph
  2. ○ 小满 · worker · idle
    … the native chat area (tables, code blocks and tool calls keep pi's native rendering) …
@@ -167,7 +167,7 @@ worktree({ action: "show" | "merge" | "drop" | "prune", taskId?, taskIds?, detai
 - **No full-screen frame and no footer takeover**: the status line sits above the editor (`setWidget(…, {placement:"aboveEditor"})`),
   and pi's own footer (path/branch/tokens/context/model) always stays visible — the early version wrapped the screen in a heavy frame with a full-screen overlay + `setFooter`
   and the footer disappeared. The chat area is not touched at all (adding a gutter bar to each message would break markdown).
-- The panel sits above the input box, **always ending in a single status line**: conversation target, team size and running count, plus the task name when there is room; a stuck or lost member adds `⚠ N abnormal` on the right; the right-edge hint follows the state (boss busy shows `esc to interrupt`, idle shows `esc to exit`).
+- The panel sits above the input box, **always ending in a single status line**: conversation target, team size and running count, plus the task name when there is room; a stuck or lost member adds `⚠ N abnormal` on the right; the right-edge hint follows the state (boss busy shows `esc interrupt`, idle shows `esc exit`).
 - While the boss has an execution plan, a plan box hangs above the status line (at most 9 lines): a `╭─ boss plan · k/N · note` header and one line per step `│ ✓ done / ● running / ○ pending`; without a plan the panel is just the status line. The member list no longer lives in the panel: the full roster (indexes and internal `name`) comes from `/steward status`, and the whole team from `/steward view`.
 - Switching to a member (`/steward switch <name>`) moves the status line's target and hangs a focus block: a focus header (`╭─ ● 阿岩 · worker/研发部 · running`), its three-state steps (if any) and the live log — scrolling upward within a fixed-height block (the log keeps `8 − planRows` rows, at least 1, when a step tree with a truncation hint is shown),
   keeping original newlines, indentation, punctuation and the latest tool details, with the line being written marked `▸`.
@@ -419,6 +419,6 @@ All unit tests live under [`test/`](test/) as `*.test.ts` grouped by functional 
 
 [CI](.github/workflows/ci.yml) runs `pnpm check` on pull requests and `master` updates, needing no model credentials. [Nightly TUI E2E](.github/workflows/nightly.yml) runs daily and can be triggered manually on the default branch. It installs Python 3 and tmux and calls OpenAI `gpt-5.4` with the repository secret `OPENAI_API_KEY`; a missing secret records the skip reason.
 
-`pnpm e2e` starts pi inside a temporary project with tmux, then asserts 29 behaviours covering the boss creating a root task, the first hire approval and roster join, the status bar and footer for a normal and a 56-column terminal, and a member fixing a demo README and delivering a report. Pass `--keep DIR` (e.g. `pnpm e2e -- --keep DIR` or `python3 scripts/e2e-tui.py --keep DIR`) to create the demo project in a new subdirectory of DIR, or `--lang zh|en` to pin the UI language. Any failed assertion exits with code 1.
+`pnpm e2e` starts pi inside a temporary project with tmux, then asserts 29 behaviours covering the boss creating a root task, the first hire joining the roster directly without approval, the status bar and footer for a normal and a 56-column terminal, and a member fixing a demo README and delivering a report. Pass `--keep DIR` (e.g. `pnpm e2e -- --keep DIR` or `python3 scripts/e2e-tui.py --keep DIR`) to create the demo project in a new subdirectory of DIR, or `--lang zh|en` to pin the UI language. Any failed assertion exits with code 1.
 
 `python3 scripts/e2e-tui.py --selfcheck` validates the criteria and approval keystrokes offline, using simulated tmux output and approval state (`--preflight` validates the 29-check assertion registry offline).

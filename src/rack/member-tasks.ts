@@ -177,6 +177,7 @@ function readStrictTaskLedger(path: string):
 	}
 	const tasks: DiskTaskRecord[] = [];
 	const snapshotInvalid: string[] = [];
+	const seenTaskIds = new Set<string>();
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
 		const where = `Record ${index + 1}`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -188,6 +189,7 @@ function readStrictTaskLedger(path: string):
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
 			return { ok: false, path, reason: `${where} (taskId=${taskId}) is missing target` };
 		}
+		const target = rec.target.trim();
 		// Legacy snapshots and leftover migrated rows naturally have no state: normalize to `active`, or the status block and lists would hide the whole record.
 		// An illegal value written by v1 is a manual edit or migration leftover: migration compatibility skips only that row plus one diagnostic (same policy as the foreground v1 branch);
 		// v2 is the single source of truth, so one illegal row breaks the whole file — dropping a row lets the next write erase it forever.
@@ -198,7 +200,19 @@ function readStrictTaskLedger(path: string):
 			snapshotInvalid.push(detail);
 			continue;
 		}
-		tasks.push({ ...rec, state });
+		// One taskId is one work order, keyed on the trimmed id: `" t1 "` and `"t1"` collide. Both v2 and legacy v1 snapshots fail the whole read,
+		// exactly like the foreground `task-store.ts` (the v1 snapshot branch throws on duplicate ids too).
+		if (seenTaskIds.has(taskId)) {
+			return {
+				ok: false,
+				path,
+				reason: `${where} (taskId=${taskId}) duplicates the taskId of an earlier record; loading both is impossible and one row would be silently dropped on the next write`,
+			};
+		}
+		seenTaskIds.add(taskId);
+		const normalized: DiskTaskRecord = { ...rec, taskId, target, state };
+		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
+		tasks.push(normalized);
 	}
 	const diagnostics = snapshotInvalid.length > 0 ? [snapshotUnmergedMessage(path, snapshotInvalid)] : [];
 	return { ok: true, version, tasks, migrated, diagnostics };
@@ -226,6 +240,7 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 	if (!Array.isArray(envelope.tasks)) return { status: "broken", reason: "tasks is not an array" };
 	const records: DiskTaskRecord[] = [];
 	const invalid: string[] = [];
+	const seenTaskIds = new Set<string>();
 	for (const [index, entry] of (envelope.tasks as unknown[]).entries()) {
 		const where = `Record ${index + 1}`;
 		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
@@ -242,13 +257,22 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 			invalid.push(`${where} (taskId=${taskId}) is missing target`);
 			continue;
 		}
+		const target = rec.target.trim();
 		// Legacy package rows naturally have no state: normalize to active; an explicitly broken value invalidates only that row, not the whole package.
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !isDiskLedgerState(state)) {
 			invalid.push(`${where} (taskId=${taskId}) has invalid state: ${typeof state === "string" ? state : JSON.stringify(state)}`);
 			continue;
 		}
-		records.push({ ...rec, taskId, state });
+		// Keep the first copy and name the collision in diagnostics, same policy as the foreground legacy package reader.
+		if (seenTaskIds.has(taskId)) {
+			invalid.push(`${where} (taskId=${taskId}) duplicates the taskId of an earlier record`);
+			continue;
+		}
+		seenTaskIds.add(taskId);
+		const normalized: DiskTaskRecord = { ...rec, taskId, target, state };
+		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
+		records.push(normalized);
 	}
 	return { status: "parsed", records, invalid };
 }
@@ -303,6 +327,50 @@ function snapshotUnmergedMessage(path: string, invalid: readonly string[]): stri
 	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${path}`;
 }
 
+/**
+ * Legacy runtimes and manual edits can leave surrounding whitespace in task and review identity fields
+ * (`taskId`/`target`/`assigner`/`assignerDepartment`/`reviewOf`/`reviewVerdict` identity fields). Trim them at
+ * the parse boundary while preserving absent (undefined) and explicit empty-string semantics, so rack
+ * get_task/wait checks match the canonical keys.
+ */
+function normalizeDiskTaskRecord(record: DiskTaskRecord): DiskTaskRecord {
+	let normalized = record;
+	for (const field of ["taskId", "target", "assigner", "reviewOf"] as const) {
+		const value = normalized[field];
+		if (typeof value === "string" && value.trim() !== value) {
+			normalized = { ...normalized, [field]: value.trim() };
+		}
+	}
+	if (typeof normalized.assignerDepartment === "string") {
+		const trimmed = normalized.assignerDepartment.trim();
+		if (trimmed !== normalized.assignerDepartment) normalized = { ...normalized, assignerDepartment: trimmed };
+	} else if (Object.hasOwn(normalized, "assignerDepartment")) {
+		const cleaned = { ...normalized };
+		delete cleaned.assignerDepartment;
+		normalized = cleaned;
+	}
+	if (
+		normalized.reviewVerdict &&
+		typeof normalized.reviewVerdict === "object" &&
+		!Array.isArray(normalized.reviewVerdict)
+	) {
+		let verdict = normalized.reviewVerdict;
+		let changed = false;
+		for (const field of ["reviewer", "reviewerLabel", "reviewTaskId", "summary", "reportPath"] as const) {
+			const value = verdict[field];
+			if (typeof value === "string" && value.trim() !== value) {
+				if (!changed) {
+					verdict = { ...verdict };
+					changed = true;
+				}
+				verdict[field] = value.trim();
+			}
+		}
+		if (changed) normalized = { ...normalized, reviewVerdict: verdict };
+	}
+	return normalized;
+}
+
 export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 	const primaryPath = join(stewardRoot, "tasks.json");
 	const legacyPath = join(stewardRoot, "assigned-tasks.json");
@@ -355,7 +423,7 @@ export function readDiskTaskLedger(stewardRoot: string): DiskLedgerRead {
 		tasks = [...merged.values()];
 		if (legacy.invalid.length > 0) diagnostics.push(legacyUnmergedMessage(legacyPath, legacy.invalid));
 	}
-	return { ok: true, tasks, diagnostics };
+	return { ok: true, tasks: tasks.map(normalizeDiskTaskRecord), diagnostics };
 }
 
 /**
@@ -382,6 +450,8 @@ function parseHistoryLine(raw: string): Partial<DiskHistoryParent> | undefined {
 }
 
 function findParentInHistory(stewardRoot: string, parentId: string): DiskHistoryParent | undefined {
+	const wantedId = parentId.trim();
+	if (!wantedId) return undefined;
 	const candidates = [join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")];
 	for (const file of candidates) {
 		if (!existsSync(file)) continue;
@@ -391,9 +461,11 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 				const raw = lines[i]?.trim();
 				if (!raw) continue;
 				const parsed = parseHistoryLine(raw);
-				if (parsed?.taskId === parentId) {
+				// Legacy history rows may carry padded taskId values: compare on the trimmed canonical id and return it too.
+				const parsedId = typeof parsed?.taskId === "string" ? parsed.taskId.trim() : "";
+				if (parsed && parsedId && parsedId === wantedId) {
 					return {
-						taskId: parsed.taskId,
+						taskId: parsedId,
 						target: typeof parsed.target === "string" ? parsed.target : undefined,
 						assigner: typeof parsed.assigner === "string" ? parsed.assigner : undefined,
 						assignerLabel: typeof parsed.assignerLabel === "string" ? parsed.assignerLabel : undefined,
@@ -425,9 +497,20 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 			departments?: Array<{ name?: string; manager?: string; parent?: string }>;
 			members?: Record<string, { name?: string; role?: string; department?: string }>;
 		};
-		const depts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
+		const rawDepts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
 		const members = rawTeam?.members ?? {};
-		const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+		// Legacy team.json can carry padded department fields: canonicalize name/parent/manager before building the
+		// lookup map so legacy padded names still match trimmed member.department and task assignerDepartment keys;
+		// a blank manager counts as no manager (same as the foreground roster loader).
+		const depts = rawDepts
+			.map((d) => ({
+				...d,
+				name: typeof d.name === "string" ? d.name.trim() : "",
+				parent: typeof d.parent === "string" ? d.parent.trim() : undefined,
+				manager: typeof d.manager === "string" ? d.manager.trim() : "",
+			}))
+			.filter((d) => d.name);
+		const deptMap = new Map(depts.map((d) => [d.name, d]));
 		const activeManagerOf = (deptName: string): string | undefined => {
 			const d = deptMap.get(deptName);
 			if (!d?.manager) return undefined;
@@ -435,9 +518,9 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 			return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? d.manager : undefined;
 		};
 		for (const d of depts) {
-			if (!d.name || activeManagerOf(d.name)) continue;
+			if (activeManagerOf(d.name)) continue;
 			const seen = new Set<string>([d.name]);
-			let cursor = d.parent?.trim();
+			let cursor = d.parent;
 			let acting = "boss";
 			while (cursor && !seen.has(cursor) && deptMap.has(cursor)) {
 				seen.add(cursor);
@@ -446,7 +529,7 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 					acting = mgr;
 					break;
 				}
-				cursor = deptMap.get(cursor)?.parent?.trim();
+				cursor = deptMap.get(cursor)?.parent;
 			}
 			if (acting === memberName) actingVacantDepts.add(d.name);
 		}
@@ -454,6 +537,23 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 		// A failed team.json read does not block basic get_task / wait.
 	}
 	return actingVacantDepts;
+}
+
+/**
+ * Whether `record` counts as a task delegated by `memberName`: assigned directly, or a legacy row whose
+ * `assignerDepartment` belongs to a vacant department `memberName` backstops. Shared by the get_task receipt and
+ * the rack wait validation so both match the canonical (trimmed) department key.
+ */
+export function isDelegatedDiskTask(
+	record: DiskTaskRecord,
+	memberName: string,
+	actingVacantDepts: ReadonlySet<string>,
+): boolean {
+	const target = typeof record.target === "string" ? record.target.trim() : "";
+	if (target === memberName) return false;
+	const assigner = typeof record.assigner === "string" ? record.assigner.trim() : "";
+	if (assigner === memberName) return true;
+	return typeof record.assignerDepartment === "string" && actingVacantDepts.has(record.assignerDepartment.trim());
 }
 
 /**
@@ -633,7 +733,13 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 				(rec.reportedDone !== true &&
 					typeof rec.lastReportText === "string" &&
 					/^Failed:/i.test(rec.lastReportText.trim())));
-		if (rec.reviewOf && state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+		if (
+			typeof rec.reviewOf === "string" &&
+			rec.reviewOf.trim() &&
+			state === "pending_review" &&
+			rec.reportedDone === true &&
+			!isFailedPending
+		) {
 			continue;
 		}
 		const label =
@@ -891,6 +997,18 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		const target = typeof rec.target === "string" ? rec.target : "?";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
 		const label = cleanDiskReadyLine(deriveTaskTitle(rec.title, String(rec.text ?? "")), 28);
+		const isLinkedReview = typeof rec.reviewOf === "string" && rec.reviewOf.trim() !== "";
+		const isFailedPending =
+			rec.state === "pending_review" &&
+			(rec.metricStatus === "failed" ||
+				(rec.reportedDone !== true &&
+					typeof rec.lastReportText === "string" &&
+					/^Failed:/i.test(rec.lastReportText.trim())));
+		// Mirrors foreground `isAutoClosingReviewDelivered`: a delivered linked review hides until auto-close settles,
+		// unless its turn failed (then it must surface as a decision).
+		if (isLinkedReview && rec.state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+			continue;
+		}
 
 		if (rec.waitingDependency === true) {
 			const depBlock = normalizeDependencyBlockLenient(rec.dependencyBlock);
@@ -906,8 +1024,10 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 			}
 			continue;
 		}
-		if (typeof rec.reviewOf === "string" && rec.reviewOf.trim()) {
-			if (rec.state === "active" || rec.state === "queued") reviewingCount += 1;
+		// Linked review tasks in progress count under `reviewing` rather than actionable merge items; other linked
+		// review states (failed pending_review) fall through to the same decision handling as ordinary tasks.
+		if (isLinkedReview && (rec.state === "active" || rec.state === "queued")) {
+			reviewingCount += 1;
 			continue;
 		}
 
@@ -946,7 +1066,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		}
 
 		if (rec.state === "pending_review") {
-			if (rec.metricStatus === "failed") {
+			if (isFailedPending) {
 				const reason = compactDiskReadySnippet(rec.lastReportText, 56) ?? "turn failed";
 				needsDecision.push({
 					line: `  ${[taskId, target, ...(label ? [label] : []), reason].join("  ")}`,
@@ -1108,7 +1228,7 @@ function formatDiskMemberProfiles(
 		manager?: string;
 		parent?: string;
 	}
-	let depts: DiskTeamDept[] = [];
+	let rawDepts: DiskTeamDept[] = [];
 	let members: Record<string, DiskTeamMember> = {};
 	try {
 		const teamPath = join(stewardRoot, "team.json");
@@ -1117,11 +1237,25 @@ function formatDiskMemberProfiles(
 				departments?: DiskTeamDept[];
 				members?: Record<string, DiskTeamMember>;
 			};
-			if (Array.isArray(rawTeam?.departments)) depts = rawTeam.departments;
+			if (Array.isArray(rawTeam?.departments)) rawDepts = rawTeam.departments;
 			if (rawTeam?.members && typeof rawTeam.members === "object") members = rawTeam.members;
 		}
 	} catch {
 		// Best-effort team.json read.
+	}
+	// Legacy team.json files may carry padded department names/parents: normalize once here so deptMap,
+	// descendant walks, direct sub-manager matching and display sorting all share canonical keys; blank names are dropped.
+	const depts: Array<{ name: string; manager?: string; parent?: string }> = [];
+	for (const d of rawDepts) {
+		if (!d || typeof d.name !== "string") continue;
+		const name = d.name.trim();
+		if (!name) continue;
+		const manager = typeof d.manager === "string" ? d.manager.trim() : "";
+		depts.push({
+			name,
+			...(manager ? { manager } : {}),
+			...(typeof d.parent === "string" ? { parent: d.parent.trim() } : {}),
+		});
 	}
 
 	const liveStatusOf = (m: DiskTeamMember): string => {
@@ -1141,15 +1275,16 @@ function formatDiskMemberProfiles(
 		return "idle";
 	};
 
-	const deptMap = new Map(depts.filter((d) => typeof d.name === "string" && d.name).map((d) => [d.name!, d]));
+	const deptMap = new Map(depts.map((d) => [d.name, d]));
 	const isDescendant = (candidate: string | undefined, ancestor: string): boolean => {
-		if (!candidate) return false;
-		const seen = new Set<string>([candidate]);
-		let cursor = deptMap.get(candidate)?.parent?.trim();
+		const start = candidate?.trim();
+		if (!start) return false;
+		const seen = new Set<string>([start]);
+		let cursor = deptMap.get(start)?.parent;
 		while (cursor && !seen.has(cursor)) {
 			if (cursor === ancestor) return true;
 			seen.add(cursor);
-			cursor = deptMap.get(cursor)?.parent?.trim();
+			cursor = deptMap.get(cursor)?.parent;
 		}
 		return false;
 	};
@@ -1240,7 +1375,7 @@ function formatDiskMemberProfiles(
 	const actingVacant = actingVacantDeptsOf(stewardRoot, memberName, role);
 	const directSubManagers = new Set<string>();
 	for (const d of depts) {
-		if (!d.name || (d.parent ?? "").trim() !== myDept || !d.manager) continue;
+		if ((d.parent ?? "") !== myDept || !d.manager) continue;
 		const lead = members[d.manager];
 		if (lead && lead.role === "manager" && (lead.department ?? "").trim() === d.name) {
 			directSubManagers.add(d.manager);
@@ -1281,7 +1416,7 @@ function formatDiskMemberProfiles(
 	visibleEntries.sort(
 		([aName, a], [bName, b]) =>
 			roleRank(a.role) - roleRank(b.role) ||
-			(a.department ?? "").localeCompare(b.department ?? "") ||
+			(a.department ?? "").trim().localeCompare((b.department ?? "").trim()) ||
 			aName.localeCompare(bName),
 	);
 	return formatMemberProfilesView(
@@ -1330,14 +1465,7 @@ export function readMemberTasksFromDisk(
 			(generation === undefined || r.generation === undefined || r.generation === generation),
 	);
 	const delegated =
-		role === "manager"
-			? all.filter(
-					(r) =>
-						r.target !== memberName &&
-						(r.assigner === memberName ||
-							(typeof r.assignerDepartment === "string" && actingVacantDepts.has(r.assignerDepartment))),
-				)
-			: [];
+		role === "manager" ? all.filter((r) => isDelegatedDiskTask(r, memberName, actingVacantDepts)) : [];
 	const directParentIds = new Set(
 		own
 			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))
@@ -1364,7 +1492,11 @@ export function readMemberTasksFromDisk(
 				? `\nDepends on: ${formatDependencySummary(foundDeps)}${found.waitingDependency ? (foundDepBlock ? ` (BLOCKED: ${foundDepBlock.reason})` : " (waiting)") : " (satisfied)"}`
 				: "";
 			const activeReviewers = delegated.filter(
-				(r) => r.reviewOf === found.taskId && (r.state === "active" || r.state === "queued" || !r.state) && r.reportedDone !== true,
+				(r) =>
+					typeof r.reviewOf === "string" &&
+					r.reviewOf.trim() === found.taskId &&
+					(r.state === "active" || r.state === "queued" || !r.state) &&
+					r.reportedDone !== true,
 			);
 			const reviewStatusLine =
 				activeReviewers.length > 0
@@ -1372,6 +1504,7 @@ export function readMemberTasksFromDisk(
 					: found.reviewVerdict &&
 						  typeof found.reviewVerdict.status === "string" &&
 						  typeof found.reviewVerdict.reviewer === "string" &&
+						  found.reviewVerdict.reviewer.trim() &&
 						  (found.reviewVerdict.forVersion === undefined ||
 								found.deliverableVersion === undefined ||
 								found.reviewVerdict.forVersion === found.deliverableVersion)

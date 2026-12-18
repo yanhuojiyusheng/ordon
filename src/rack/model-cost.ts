@@ -103,7 +103,26 @@ function hasPositiveCost(cost: ModelCostRates | undefined): cost is ModelCostRat
 }
 
 function ratesSignature(cost: ModelCostRates): string {
-	return `${nonNeg(cost.input)}|${nonNeg(cost.output)}|${nonNeg(cost.cacheRead)}|${nonNeg(cost.cacheWrite)}`;
+	const base = `${nonNeg(cost.input)}|${nonNeg(cost.output)}|${nonNeg(cost.cacheRead)}|${nonNeg(cost.cacheWrite)}`;
+	const tiers = (Array.isArray(cost.tiers) ? cost.tiers : [])
+		.map((tier) => ({
+			above: nonNeg(tier.inputTokensAbove),
+			input: nonNeg(tier.input),
+			output: nonNeg(tier.output),
+			cacheRead: nonNeg(tier.cacheRead),
+			cacheWrite: nonNeg(tier.cacheWrite),
+		}))
+		.sort(
+			(a, b) =>
+				a.above - b.above ||
+				a.input - b.input ||
+				a.output - b.output ||
+				a.cacheRead - b.cacheRead ||
+				a.cacheWrite - b.cacheWrite,
+		)
+		.map((tier) => `${tier.above}/${tier.input}/${tier.output}/${tier.cacheRead}/${tier.cacheWrite}`)
+		.join(";");
+	return tiers ? `${base}|tiers:${tiers}` : base;
 }
 
 function findInRegistry(registry: ModelCostRegistry, provider: string, modelId: string): ModelLikeForCost | undefined {

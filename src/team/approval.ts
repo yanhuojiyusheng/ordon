@@ -110,9 +110,17 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 		members.push(member);
 	}
 	if (members.length === 0) return undefined;
-	const applicant = raw.applicant;
-	if (applicant !== undefined && (!isRecord(applicant) || typeof applicant.name !== "string"
-		|| typeof applicant.generation !== "number" || typeof applicant.department !== "string")) return undefined;
+	let applicant: HireApplicant | undefined;
+	if (raw.applicant !== undefined) {
+		if (!isRecord(raw.applicant) || typeof raw.applicant.name !== "string"
+			|| typeof raw.applicant.generation !== "number" || typeof raw.applicant.department !== "string") return undefined;
+		applicant = {
+			name: raw.applicant.name,
+			generation: raw.applicant.generation,
+			//  Legacy persisted requests may carry outer whitespace; trim so department matching uses the canonical name (same as parseMember).
+			department: raw.applicant.department.trim(),
+		};
+	}
 	const id = typeof raw.id === "string" && raw.id ? raw.id : `hire-${raw.requestedAt ?? Date.now()}`;
 	return {
 		...(raw.version === 1 ? { version: 1 as const } : {}),
@@ -124,7 +132,7 @@ export function parseApproval(raw: unknown): HireRequest | undefined {
 		...(typeof raw.reasonZh === "string" ? { reasonZh: raw.reasonZh } : {}),
 		first: raw.first === true,
 		members,
-		...(applicant ? { applicant: applicant as unknown as HireApplicant } : {}),
+		...(applicant ? { applicant } : {}),
 		...(decidedAt !== undefined ? { decidedAt } : {}),
 		...(raw.decidedBy === "user" || raw.decidedBy === "recheck" ? { decidedBy: raw.decidedBy } : {}),
 		...(typeof raw.note === "string" && raw.note ? { note: raw.note } : {}),

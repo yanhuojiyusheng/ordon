@@ -33,7 +33,7 @@ import { projectWorktreeNodeModules } from "./worktree.js";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60_000;
 const GIT_EXEC_TIMEOUT_MS = 10_000;
-const MAX_FINGERPRINT_UNTRACKED_BYTES = 1024 * 1024;
+const FINGERPRINT_HASH_CHUNK_BYTES = 64 * 1024;
 const MAX_LOCKFILE_HASH_BYTES = 2 * 1024 * 1024;
 const MAX_CHECK_LOG_BYTES = 1024 * 1024;
 const MAX_SUMMARY_BUFFER_CHARS = 64 * 1024;
@@ -93,11 +93,31 @@ function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): s
 	}
 }
 
+/** Split `git ... -z` output into raw paths, preserving trailing spaces and special characters. */
+function splitGitNulPaths(raw: string | undefined): string[] {
+	if (!raw) return [];
+	return raw.split("\0").filter((entry) => entry.length > 0);
+}
+
+function hashFileContentInto(hash: ReturnType<typeof createHash>, absPath: string): void {
+	const fd = openSync(absPath, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(FINGERPRINT_HASH_CHUNK_BYTES);
+		while (true) {
+			const read = readSync(fd, buffer, 0, buffer.length, null);
+			if (read <= 0) break;
+			hash.update(read === buffer.length ? buffer : buffer.subarray(0, read));
+		}
+	} finally {
+		closeSync(fd);
+	}
+}
+
 /**
  * Compute a deterministic SHA-256 fingerprint for a worktree binding:
  * 1) HEAD SHA
  * 2) Staged diff (`git diff --cached`), unstaged diff (`git diff`), and `git status --porcelain=v1`
- * 3) Untracked file contents (sorted, bounded, symlink-safe)
+ * 3) Untracked file contents (sorted, symlink-safe, streamed in full)
  * 4) Dependency lockfiles / package manifest present in the worktree
  * 5) Runtime environment signature (`node`, `platform`, `arch`)
  */
@@ -108,7 +128,7 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 	const status = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
 	const stagedDiff = runGitText(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS]);
 	const unstagedDiff = runGitText(worktreePath, ["diff", "--", ...STATE_PATHSPECS]);
-	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
+	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
 
 	const hash = createHash("sha256");
 	hash.update(`ENV:${process.version}:${process.platform}:${process.arch}\n`);
@@ -135,46 +155,27 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 		}
 	}
 
-	if (untrackedRaw) {
-		const untrackedFiles = untrackedRaw
-			.split(/\r?\n/)
-			.map((l) => l.trim())
-			.filter(Boolean)
-			.sort();
-		let remaining = MAX_FINGERPRINT_UNTRACKED_BYTES;
-		for (const rel of untrackedFiles) {
-			hash.update(`UNTRACKED:${rel}\n`);
-			const abs = resolve(canonicalRoot, rel);
-			if (!isPathWithinRoot(canonicalRoot, abs)) continue;
-			try {
-				const st = lstatSync(abs);
-				if (st.isSymbolicLink()) {
-					hash.update("SYMLINK\n");
-					continue;
+	for (const rel of splitGitNulPaths(untrackedRaw).sort()) {
+		hash.update(`UNTRACKED:${rel}\n`);
+		const abs = resolve(canonicalRoot, rel);
+		if (!isPathWithinRoot(canonicalRoot, abs)) continue;
+		try {
+			const st = lstatSync(abs);
+			if (st.isSymbolicLink()) {
+				let target: string | undefined;
+				try {
+					target = readlinkSync(abs);
+				} catch {
+					target = undefined;
 				}
-				if (!st.isFile()) continue;
-				hash.update(`SIZE:${st.size}\n`);
-				if (remaining > 0 && st.size > 0) {
-					const length = Math.min(st.size, remaining);
-					const buffer = Buffer.allocUnsafe(length);
-					let offset = 0;
-					const fd = openSync(abs, "r");
-					try {
-						while (offset < length) {
-							const read = readSync(fd, buffer, offset, length - offset, offset);
-							if (read <= 0) break;
-							offset += read;
-						}
-					} finally {
-						closeSync(fd);
-					}
-					const slice = offset === length ? buffer : buffer.subarray(0, offset);
-					hash.update(slice);
-					remaining -= slice.length;
-				}
-			} catch {
-				// Best effort: skip unreadable ephemeral file.
+				hash.update(target === undefined ? "SYMLINK:unreadable\n" : `SYMLINK:${target.length}:${target}\n`);
+				continue;
 			}
+			if (!st.isFile()) continue;
+			hash.update(`SIZE:${st.size}\n`);
+			if (st.size > 0) hashFileContentInto(hash, abs);
+		} catch {
+			// Best effort: skip unreadable ephemeral file.
 		}
 	}
 
@@ -412,11 +413,11 @@ function readTaskReferenceCorpus(worktreePath: string, baseSha: string): string 
 	const chunks: string[] = [];
 	const diff = runGitText(worktreePath, ["diff", "-U0", "--no-renames", baseSha, "--", ...STATE_PATHSPECS], 2 * 1024 * 1024);
 	if (diff) chunks.push(diff);
-	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "--", ...STATE_PATHSPECS]);
+	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
 	if (untrackedRaw) {
 		const canonicalRoot = resolve(worktreePath);
 		let budget = 128 * 1024;
-		for (const rel of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+		for (const rel of splitGitNulPaths(untrackedRaw)) {
 			if (budget <= 0) break;
 			const abs = resolve(canonicalRoot, rel);
 			if (!isPathWithinRoot(canonicalRoot, abs)) continue;
@@ -494,6 +495,63 @@ export interface ComputeIntegrationDriftOptions {
 	writeScope?: readonly WriteScopeEntry[];
 	/** Hint that integrated verification has not run yet. */
 	integrationPending?: boolean;
+}
+
+function splitPathSegments(normalizedPath: string): string[] {
+	return normalizedPath.split("/").filter(Boolean);
+}
+
+function isSegmentPrefix(prefix: readonly string[], full: readonly string[]): boolean {
+	if (prefix.length === 0 || prefix.length > full.length) return false;
+	for (let i = 0; i < prefix.length; i += 1) {
+		if (prefix[i] !== full[i]) return false;
+	}
+	return true;
+}
+
+interface WriteScopeLiteralPath {
+	segments: string[];
+	hasGlob: boolean;
+}
+
+function collectWriteScopeLiteralPaths(writeScope: readonly WriteScopeEntry[]): WriteScopeLiteralPath[] {
+	const out: WriteScopeLiteralPath[] = [];
+	for (const entry of writeScope) {
+		const rawPath = writeScopeEntryPath(entry);
+		const norm = rawPath ? normalizeScopePath(rawPath) : "";
+		if (!norm) continue;
+		const segments = splitPathSegments(norm);
+		if (segments.length === 0) continue;
+		const firstGlobIdx = segments.findIndex((seg) => /[*?[]/.test(seg));
+		out.push(
+			firstGlobIdx === -1
+				? { segments, hasGlob: false }
+				: { segments: segments.slice(0, firstGlobIdx), hasGlob: true },
+		);
+	}
+	return out;
+}
+
+function hasFileDirectoryAncestorCollision(
+	baseSegments: readonly string[],
+	taskTouchedSegments: readonly (readonly string[])[],
+	scopeLiterals: readonly WriteScopeLiteralPath[],
+): boolean {
+	for (const taskSegments of taskTouchedSegments) {
+		if (isSegmentPrefix(baseSegments, taskSegments) || isSegmentPrefix(taskSegments, baseSegments)) {
+			return true;
+		}
+	}
+	for (const scope of scopeLiterals) {
+		if (scope.hasGlob) {
+			// A glob pattern expects a directory tree rooted at its literal prefix; a base file occupying
+			// the prefix itself or one of its ancestors is a file<->directory collision.
+			if (isSegmentPrefix(baseSegments, scope.segments)) return true;
+		} else if (isSegmentPrefix(baseSegments, scope.segments) || isSegmentPrefix(scope.segments, baseSegments)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -615,13 +673,11 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 					"ls-files",
 					"--others",
 					"--exclude-standard",
+					"-z",
 					"--",
 					...STATE_PATHSPECS,
 				]);
-				for (const line of (wtUntrackedRaw ?? "").split(/\r?\n/)) {
-					const norm = normalizeScopePath(line);
-					if (norm) taskTouched.add(norm);
-				}
+				for (const rel of splitGitNulPaths(wtUntrackedRaw)) taskTouched.add(rel);
 			}
 
 			const taskDirs = new Set<string>();
@@ -631,8 +687,13 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 			}
 
 			const scopeList = options.writeScope ?? [];
+			const taskTouchedSegments = [...taskTouched].map((f) => splitPathSegments(f));
+			const scopeLiteralPaths = collectWriteScopeLiteralPaths(scopeList);
 			for (const baseFile of baseChangedFiles) {
-				const overlaps = taskTouched.has(baseFile) || (scopeList.length > 0 && matchesWriteScope(baseFile, scopeList));
+				const overlaps =
+					taskTouched.has(baseFile) ||
+					(scopeList.length > 0 && matchesWriteScope(baseFile, scopeList)) ||
+					hasFileDirectoryAncestorCollision(splitPathSegments(baseFile), taskTouchedSegments, scopeLiteralPaths);
 				if (overlaps) {
 					overlappingFiles.push(baseFile);
 					continue;
@@ -1130,6 +1191,32 @@ function extractConflictFilesFromGitError(cwd: string, err: unknown): string[] {
 	return [...files].sort();
 }
 
+const OVERLAY_PATH_CONFLICT_CODES = new Set(["EEXIST", "ENOTDIR", "EISDIR"]);
+
+/**
+ * Whether writing to `dst` would require replacing an existing non-directory (file or symlink)
+ * ancestor inside `root` with a directory (a file↔directory path conflict).
+ */
+function overlayPathHasNonDirectoryAncestor(root: string, dst: string): boolean {
+	let current = dirname(dst);
+	while (current !== root && isPathWithinRoot(root, current)) {
+		try {
+			if (!lstatSync(current).isDirectory()) return true;
+		} catch {
+			// Missing intermediate ancestor: keep checking higher segments.
+		}
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return false;
+}
+
+function isOverlayPathConflictError(err: unknown): boolean {
+	const code = (err as NodeJS.ErrnoException | undefined)?.code;
+	return typeof code === "string" && OVERLAY_PATH_CONFLICT_CODES.has(code);
+}
+
 /**
  * Create an ephemeral detached worktree at the latest target base HEAD, trial-merge the frozen
  * task worktree's committed + uncommitted + untracked changes without mutating either the main
@@ -1246,6 +1333,7 @@ export async function runIntegrationCandidateChecks(
 			"ls-files",
 			"--others",
 			"--exclude-standard",
+			"-z",
 			"--",
 			...STATE_PATHSPECS,
 		]);
@@ -1253,9 +1341,7 @@ export async function runIntegrationCandidateChecks(
 			const srcRoot = resolve(options.worktreePath);
 			const dstRoot = resolve(tmpDir);
 			const conflicts: string[] = [];
-			for (const relRaw of untrackedRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
-				const rel = normalizeScopePath(relRaw);
-				if (!rel) continue;
+			for (const rel of splitGitNulPaths(untrackedRaw)) {
 				const src = resolve(srcRoot, rel);
 				const dst = resolve(dstRoot, rel);
 				if (!isPathWithinRoot(srcRoot, src) || !isPathWithinRoot(dstRoot, dst)) continue;
@@ -1273,6 +1359,8 @@ export async function runIntegrationCandidateChecks(
 							if (!dstStat.isSymbolicLink() || readlinkSync(dst) !== linkTarget) {
 								conflicts.push(rel);
 							}
+						} else if (overlayPathHasNonDirectoryAncestor(dstRoot, dst)) {
+							conflicts.push(rel);
 						} else {
 							mkdirSync(dirname(dst), { recursive: true });
 							symlinkSync(linkTarget, dst);
@@ -1280,17 +1368,25 @@ export async function runIntegrationCandidateChecks(
 						continue;
 					}
 					if (!st.isFile()) continue;
-					if (existsSync(dst)) {
-						const dstStat = lstatSync(dst);
+					let dstStat: ReturnType<typeof lstatSync> | undefined;
+					try {
+						dstStat = lstatSync(dst);
+					} catch {
+						dstStat = undefined;
+					}
+					if (dstStat) {
 						if (!dstStat.isFile() || !readFileSync(dst).equals(readFileSync(src))) {
 							conflicts.push(rel);
 							continue;
 						}
+					} else if (overlayPathHasNonDirectoryAncestor(dstRoot, dst)) {
+						conflicts.push(rel);
 					} else {
 						mkdirSync(dirname(dst), { recursive: true });
 						copyFileSync(src, dst);
 					}
-				} catch {
+				} catch (err) {
+					if (isOverlayPathConflictError(err)) conflicts.push(rel);
 					// Ignore unreadable ephemeral files.
 				}
 			}

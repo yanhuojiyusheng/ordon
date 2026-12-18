@@ -6,6 +6,7 @@ import { assertSafeName, memberPathInside, reportFile, reportFileIfInside, type 
 import {
 	readTaskLedger,
 	readTaskLedgerState,
+	toRunSnapshot,
 	writeTaskLedger,
 	type LegacyAssignedRead,
 	type UnifiedTaskRecord,
@@ -276,19 +277,9 @@ export function updateTasks(paths: StewardPaths, update: (tasks: StoredTask[]) =
 
 		for (const task of next) {
 			const existing = ledger.get(task.taskId);
-			const run = {
-				sessionId: task.sessionId,
-				sender: task.sender,
-				generation: task.generation,
-				acceptedAt: task.acceptedAt,
-				...(task.started ? { started: task.started } : {}),
-				...(task.isolate ? { isolate: true } : {}),
-				...(task.readOnly ? { readOnly: true } : {}),
-				...(task.files?.length ? { files: task.files } : {}),
-				...(task.reworkPrompt ? { reworkPrompt: task.reworkPrompt } : {}),
-				...(task.reworkWorktree ? { reworkWorktree: task.reworkWorktree } : {}),
-				...(task.priorReportKey ? { priorReportKey: task.priorReportKey } : {}),
-			};
+			// Persist through the same canonical snapshot builder as dispatch: a hand-built run used to drop
+			// contextMode/writeScope, silently losing them on every rewrite of a legacy/run-only row.
+			const run = toRunSnapshot(task, task.sessionId);
 			if (existing) {
 				existing.generation = task.generation;
 				existing.run = run;

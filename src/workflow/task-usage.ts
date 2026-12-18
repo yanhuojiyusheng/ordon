@@ -100,8 +100,13 @@ export function aggregatePreCrashTraceUsage(
 ): RehydratedTraceTask | undefined {
 	const matched: TokenTraceRecord[] = [];
 	const lowerBound = filter.createdAt !== undefined && filter.createdAt > 0 ? filter.createdAt - 5_000 : 0;
+	const filterMember = filter.member.trim();
+	const filterTaskId = filter.taskId.trim();
 	for (const rec of traces) {
-		if (!rec || rec.agent?.name !== filter.member || rec.taskId !== filter.taskId) continue;
+		if (!rec) continue;
+		const memberName = typeof rec.agent?.name === "string" ? rec.agent.name.trim() : "";
+		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
+		if (!memberName || memberName !== filterMember || taskId !== filterTaskId) continue;
 		if (rec.agent.generation !== undefined && rec.agent.generation !== filter.generation) continue;
 		const ts = typeof rec.ts === "number" && Number.isFinite(rec.ts) && rec.ts > 0 ? rec.ts : 0;
 		if (!ts) continue;
@@ -320,11 +325,9 @@ export class TaskUsageTracker {
 
  /* Freezes the current active segment into `priorDurationMs` and clears `segmentStartedAt` (used for reporting, suspending or taking a persisted snapshot). */
 	private freezeBucketDuration(bucket: TaskBucket, now: number): void {
-		if (bucket.priorDurationMs === undefined) return;
-		if (bucket.segmentStartedAt !== undefined) {
-			bucket.priorDurationMs += Math.max(0, now - bucket.segmentStartedAt);
-			bucket.segmentStartedAt = undefined;
-		}
+		if (bucket.segmentStartedAt === undefined) return;
+		bucket.priorDurationMs = (bucket.priorDurationMs ?? 0) + Math.max(0, now - bucket.segmentStartedAt);
+		bucket.segmentStartedAt = undefined;
 	}
 
 	/**
@@ -432,7 +435,10 @@ export class TaskUsageTracker {
 	exportSnapshot(now = Date.now()): TaskUsageTrackerSnapshot {
 		const members: TaskUsageTrackerSnapshot["members"] = [];
 		const serializeBucket = (bucket: TaskBucket) => {
-			const frozenPrior = this.resolveBucketDurationMs(bucket, now);
+			// Capture the elapsed part of the active segment without mutating the live bucket, so a paused snapshot keeps active time while the live segment keeps running.
+			const resolved = this.resolveBucketDurationMs(bucket, now);
+			const frozenPrior =
+				resolved ?? (bucket.segmentStartedAt !== undefined ? Math.max(0, now - bucket.segmentStartedAt) : undefined);
 			return {
 				taskId: bucket.taskId,
 				meta: { ...bucket.meta },
@@ -575,7 +581,7 @@ export class TaskUsageTracker {
 				...meta,
 				startedAt: existingActive.meta.startedAt,
 			};
-			if (existingActive.priorDurationMs !== undefined && existingActive.segmentStartedAt === undefined) {
+			if (existingActive.segmentStartedAt === undefined) {
 				existingActive.segmentStartedAt = now;
 			}
 			this.taskToMember.set(taskId, key);
@@ -588,9 +594,7 @@ export class TaskUsageTracker {
 				...meta,
 				startedAt: Math.min(existingSuspended.meta.startedAt, meta.startedAt),
 			};
-			if (existingSuspended.priorDurationMs !== undefined) {
-				existingSuspended.segmentStartedAt = now;
-			}
+			existingSuspended.segmentStartedAt = now;
 			state.active.set(taskId, existingSuspended);
 			this.taskToMember.set(taskId, key);
 			return;
@@ -602,9 +606,7 @@ export class TaskUsageTracker {
 				...meta,
 				startedAt: updateStartedAtOnReopen ? existingReported.meta.startedAt : meta.startedAt,
 			};
-			if (existingReported.priorDurationMs !== undefined) {
-				existingReported.segmentStartedAt = now;
-			}
+			existingReported.segmentStartedAt = now;
 			state.active.set(taskId, existingReported);
 			if (state.lastReportedTaskId === taskId) state.lastReportedTaskId = undefined;
 			this.taskToMember.set(taskId, key);
@@ -614,6 +616,7 @@ export class TaskUsageTracker {
 			taskId,
 			meta: { ...meta },
 			accumulated: { usage: { ...ZERO_USAGE }, cost: 0 },
+			segmentStartedAt: now,
 		});
 		this.taskToMember.set(taskId, key);
 	}

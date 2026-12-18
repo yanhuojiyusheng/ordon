@@ -250,16 +250,21 @@ export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRol
 		for (const item of parsed.tasks) {
 			if (!item || typeof item !== "object") continue;
 			const row = item as Partial<RollupTask>;
-			if (typeof row.taskId !== "string" || !row.taskId) continue;
+			if (typeof row.taskId !== "string" || typeof row.member !== "string") continue;
+			// Identity fields normalize at the read boundary: padded names must merge with their canonical form, and blank identity rows are invalid.
+			const taskId = row.taskId.trim();
+			const member = row.member.trim();
+			if (!taskId || !member) continue;
+			const codename = typeof row.codename === "string" ? row.codename.trim() : "";
 			const startedAt = num(row.startedAt);
 			const finishedAt = Math.max(startedAt, num(row.finishedAt));
 			const title = typeof row.title === "string" ? redactMetricTitle(row.title) : "";
 			tasks.push({
-				taskId: row.taskId,
-				member: typeof row.member === "string" ? row.member : "",
-				codename: typeof row.codename === "string" && row.codename ? row.codename : typeof row.member === "string" ? row.member : "",
+				taskId,
+				member,
+				codename: codename || member,
 				role: isRole(row.role) ? row.role : "worker",
-				department: typeof row.department === "string" ? row.department : "",
+				department: typeof row.department === "string" ? row.department.trim() : "",
 				status: row.status === "done" || row.status === "failed" || row.status === "cancelled" ? row.status : "unknown",
 				startedAt,
 				finishedAt,
@@ -569,6 +574,11 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 		try {
 			const parsed = JSON.parse(trimmed) as Partial<TaskMetricRecord>;
 			if (parsed.version !== 1 || typeof parsed.taskId !== "string" || typeof parsed.member !== "string") continue;
+			// Same identity normalization as readMetricsRollup: padded fields trim, blank taskId/member rows are invalid, and an empty
+			// codename falls back to the trimmed member.
+			const taskId = parsed.taskId.trim();
+			const member = parsed.member.trim();
+			if (!taskId || !member) continue;
 			const status =
 				parsed.status === "done" || parsed.status === "failed" || parsed.status === "cancelled" || parsed.status === "unknown"
 					? parsed.status
@@ -578,14 +588,15 @@ function parseMetricText(content: string): TaskMetricRecord[] {
 			const role: Role = isRole(parsed.role) ? parsed.role : "worker";
 			const startedAt = num(parsed.startedAt);
 			const finishedAt = Math.max(startedAt, num(parsed.finishedAt));
+			const codename = typeof parsed.codename === "string" ? parsed.codename.trim() : "";
 			const title = typeof parsed.title === "string" ? redactMetricTitle(parsed.title) : "";
 			out.push({
 				version: 1,
-				taskId: parsed.taskId,
-				member: parsed.member,
-				codename: typeof parsed.codename === "string" && parsed.codename ? parsed.codename : parsed.member,
+				taskId,
+				member,
+				codename: codename || member,
 				role,
-				department: typeof parsed.department === "string" ? parsed.department : "",
+				department: typeof parsed.department === "string" ? parsed.department.trim() : "",
 				status,
 				startedAt,
 				finishedAt,

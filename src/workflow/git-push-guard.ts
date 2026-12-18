@@ -9,9 +9,13 @@
  * - git global options with values, both `=` and separate-argument forms (`-c k=v`, `-C dir`,
  *   `--git-dir dir`, `--git-dir=dir`, `--work-tree`, `--namespace`, `--super-prefix`,
  *   `--config-env`, `--exec-path`, ...) and no-value global options (`--no-pager`, `--bare`, `-p`,
- *   `--paginate`, `--no-replace-objects`, `--literal-pathspecs`, ...) in any combination;
+ *   `--paginate`, `--no-replace-objects`, `--literal-pathspecs`, ...) in any combination, plus
+ *   inline `-c alias.<name>=<value>` aliases expanded to `push` (including shell aliases and
+ *   chained/global-option alias values, with recursion bounded);
  * - rewritten command names and subcommands (`/usr/bin/git`, `C:\Program Files\Git\bin\git.exe`,
- *   `git.exe`, `"git"`, `'git'`, `"gi"t`, `g\it`, `git "push"`, `git p\ush`);
+ *   `git.exe`, `"git"`, `'git'`, `"gi"t`, `g\it`, `git "push"`, `git p\ush`), plus ANSI-C
+ *   quoting (`$'git'`, `$'p\x75sh'` with escape decoding) and locale quoting (`$"push"`), including
+ *   concatenated fragments (`g$'it'`, `g$"it"`);
  * - leading env assignments and wrapper prefixes (`KEY=VAL`, `env`, `env -u FOO`, `command -p`,
  *   `exec`, `nohup`, `sudo ...`, `time`, `timeout`, `nice`, `setsid`, `stdbuf`, `ionice`, `xargs`,
  *   `chrt`, `taskset`, `watch`), `find -exec`/`-execdir`/`-ok`/`-okdir`, compound commands separated
@@ -108,6 +112,87 @@ function coalesceWindowsGitPaths(command: string): string {
 	);
 }
 
+/** Given the index of the opening `'` of an ANSI-C string, return the index of its closing `'` (or `input.length` if unterminated). */
+function findAnsiCQuoteEnd(input: string, quoteIndex: number): number {
+	for (let i = quoteIndex + 1; i < input.length; i++) {
+		const ch = input[i]!;
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") return i;
+	}
+	return input.length;
+}
+
+/**
+ * Decode bash `$'…'` ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn` octal, `\n\t\r`, `\\`, `\'`,
+ * ...) for guard matching; unknown escapes keep both bytes the way bash does.
+ */
+function decodeAnsiCEscapes(content: string): string {
+	let out = "";
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i]!;
+		if (ch !== "\\") {
+			out += ch;
+			continue;
+		}
+		const next = content[i + 1];
+		if (next === undefined) {
+			out += "\\";
+			break;
+		}
+		const simple: Record<string, string> = {
+			a: "\x07",
+			b: "\b",
+			e: "\x1b",
+			E: "\x1b",
+			f: "\f",
+			n: "\n",
+			r: "\r",
+			t: "\t",
+			v: "\v",
+			"\\": "\\",
+			"'": "'",
+			'"': '"',
+			"?": "?",
+		};
+		if (simple[next] !== undefined) {
+			out += simple[next];
+			i += 1;
+			continue;
+		}
+		if (next === "x" || next === "u" || next === "U") {
+			const max = next === "x" ? 2 : next === "u" ? 4 : 8;
+			const digits = content
+				.slice(i + 2)
+				.match(/^[0-9a-fA-F]+/)?.[0]
+				?.slice(0, max);
+			if (digits) {
+				const code = Number.parseInt(digits, 16);
+				if (code <= 0x10ffff) {
+					out += String.fromCodePoint(code);
+					i += 1 + digits.length;
+					continue;
+				}
+			}
+			out += "\\" + next;
+			i += 1;
+			continue;
+		}
+		if (/[0-7]/.test(next)) {
+			const digits = content.slice(i + 1).match(/^[0-7]+/)?.[0].slice(0, 3) ?? "";
+			out += String.fromCodePoint(Number.parseInt(digits, 8));
+			i += digits.length;
+			continue;
+		}
+		// Unknown escape: bash keeps both bytes literally.
+		out += "\\" + next;
+		i += 1;
+	}
+	return out;
+}
+
 /** Extract the balanced `$(...)` body starting right after `$(`; returns the inner text and the index just past `)`. */
 function extractParenSubstitution(input: string, from: number): { inner: string; end: number } {
 	let depth = 1;
@@ -125,6 +210,11 @@ function extractParenSubstitution(input: string, from: number): { inner: string;
 		}
 		if (quote === 2) {
 			if (ch === '"') quote = 0;
+			continue;
+		}
+		if (ch === "$" && next === "'") {
+			const end = findAnsiCQuoteEnd(input, i + 1);
+			i = end < input.length ? end : input.length - 1;
 			continue;
 		}
 		if (ch === "'") {
@@ -177,6 +267,14 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 		if (quote === 1) {
 			current += ch;
 			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (quote === 0 && ch === "$" && next === "'") {
+			// ANSI-C strings keep backslash-escaped quotes inside and never contain live substitutions or separators.
+			const end = findAnsiCQuoteEnd(input, i + 1);
+			const sliceEnd = end < input.length ? end + 1 : input.length;
+			current += input.slice(i, sliceEnd);
+			i = end < input.length ? end : input.length - 1;
 			continue;
 		}
 		if (ch === "\\" && next !== undefined) {
@@ -269,6 +367,20 @@ function tokenizeSegment(segment: string): string[] {
 			else current += ch;
 			continue;
 		}
+		if (ch === "$" && next === "'") {
+			const end = findAnsiCQuoteEnd(segment, i + 1);
+			current += decodeAnsiCEscapes(segment.slice(i + 2, end));
+			inToken = true;
+			i = end < segment.length ? end : segment.length - 1;
+			continue;
+		}
+		if (ch === "$" && next === '"') {
+			// Bash locale strings `$"…"` are double quotes with a translation layer; the `$` disappears from the word.
+			quote = 2;
+			inToken = true;
+			i++;
+			continue;
+		}
 		if (ch === "\\") {
 			if (next === undefined) break;
 			if (next === "\n") {
@@ -334,6 +446,71 @@ function isDashCFlag(token: string): boolean {
 /** Quote shell tokens so re-scanning them yields the same simple-command words. */
 function joinShellTokens(tokens: readonly string[]): string {
 	return tokens.map((token) => `'${token.replace(/'/g, "'\\''")}'`).join(" ");
+}
+
+/** Record an inline `git -c alias.<name>=<value>` config argument; the last assignment wins. */
+function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): void {
+	const eq = configArg.indexOf("=");
+	if (eq <= 0) return;
+	const key = configArg.slice(0, eq);
+	const match = /^alias\.([A-Za-z][A-Za-z0-9-]*)$/i.exec(key);
+	if (!match) return;
+	aliases.set(match[1]!.toLowerCase(), configArg.slice(eq + 1));
+}
+
+/** Maximum recursive alias expansion depth before treating the alias as unusable (git rejects recursion). */
+const MAX_GIT_ALIAS_DEPTH = 8;
+
+/**
+ * Check the tokens after a `git` command word, parsing global options and resolving inline
+ * `-c alias.<name>=<value>` aliases (shell `!` aliases and nested git alias expansions).
+ */
+function gitTokensRunPush(
+	tokens: readonly string[],
+	inheritedAliases: ReadonlyMap<string, string>,
+	activeAliases: ReadonlySet<string>,
+	depth: number,
+): boolean {
+	const aliases = new Map(inheritedAliases);
+	let i = 0;
+	while (i < tokens.length) {
+		const token = tokens[i]!;
+		if (token === "--") {
+			i += 1;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+		const eq = token.indexOf("=");
+		const name = eq >= 0 ? token.slice(0, eq) : token;
+		if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
+			if (name === "-c") {
+				const configArg = eq >= 0 ? token.slice(eq + 1) : tokens[i + 1];
+				if (configArg !== undefined) recordInlineGitAlias(aliases, configArg);
+			}
+			i += eq >= 0 ? 1 : 2;
+			continue;
+		}
+		if (GIT_GLOBAL_ATTACHED_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length)) {
+			if (token.startsWith("-c")) recordInlineGitAlias(aliases, token.slice(2));
+			i += 1;
+			continue;
+		}
+		// Every other global option is a no-value flag (`--no-pager`, `--bare`, `-p`, ...); skip it alone.
+		i += 1;
+	}
+	const subcommand = tokens[i];
+	if (subcommand === undefined) return false;
+	if (subcommand.toLowerCase() === "push") return true;
+	const aliasName = subcommand.toLowerCase();
+	const aliasValue = aliases.get(aliasName);
+	if (aliasValue === undefined) return false;
+	if (aliasValue.startsWith("!")) return commandContainsGitPush(aliasValue.slice(1));
+	if (activeAliases.has(aliasName) || depth >= MAX_GIT_ALIAS_DEPTH) return false;
+	const expanded = tokenizeSegment(aliasValue);
+	if (expanded.length === 0) return false;
+	const nextActive = new Set(activeAliases);
+	nextActive.add(aliasName);
+	return gitTokensRunPush([...expanded, ...tokens.slice(i + 1)], aliases, nextActive, depth + 1);
 }
 
 /** Check one simple-command segment for a `git push` invocation. */
@@ -740,31 +917,7 @@ function segmentRunsGitPush(segment: string): boolean {
 		return false;
 	}
 	if (commandBasename(commandWord) !== "git") return false;
-	i += 1;
-
-	// Walk git's global options (with their values, glued or separate) until the subcommand.
-	while (i < tokens.length) {
-		const token = tokens[i]!;
-		if (token === "--") {
-			i += 1;
-			break;
-		}
-		if (!token.startsWith("-") || token === "-") break;
-		const eq = token.indexOf("=");
-		const name = eq >= 0 ? token.slice(0, eq) : token;
-		if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
-			i += eq >= 0 ? 1 : 2;
-			continue;
-		}
-		if (GIT_GLOBAL_ATTACHED_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length)) {
-			i += 1;
-			continue;
-		}
-		// Every other global option is a no-value flag (`--no-pager`, `--bare`, `-p`, ...); skip it alone.
-		i += 1;
-	}
-	const subcommand = tokens[i];
-	return subcommand !== undefined && subcommand.toLowerCase() === "push";
+	return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0);
 }
 
 /** Recursive core: scan substitutions and compound segments of an already-normalized command string. */

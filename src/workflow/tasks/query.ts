@@ -8,7 +8,7 @@ import { existsSync } from "node:fs";
 import { relative } from "node:path";
 import { sessionFile } from "../../project/paths.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
-import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, isDescendantDepartment } from "../../team/department.js";
+import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, departmentOf, isDescendantDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { compactAcceptanceEvidence } from "../acceptance.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
@@ -113,15 +113,15 @@ export function getMemberProfilesTextForHost(
 	}
 
 	const toSubject = (member: Member): ProfileSubject => {
+		const dept = departmentOf(member);
 		let deptModules: ProfileSubject["deptModules"];
-		if (member.role === "manager" && member.department) {
-			const dept = member.department;
+		if (member.role === "manager" && dept) {
 			const subtreeMembers = Object.values(team.members)
-				.filter(
-					(m) =>
-						m.role !== "boss" &&
-						(m.department === dept || (Boolean(m.department) && isDescendantDepartment(team, m.department, dept))),
-				)
+				.filter((m) => {
+					if (m.role === "boss") return false;
+					const memberDept = departmentOf(m);
+					return memberDept === dept || (Boolean(memberDept) && isDescendantDepartment(team, memberDept, dept));
+				})
 				.map((m) => ({ name: m.name, generation: m.generation ?? 1 }));
 			const agg = aggregateDepartmentModules(store, subtreeMembers);
 			if (Object.keys(agg).length > 0) deptModules = agg;
@@ -139,7 +139,7 @@ export function getMemberProfilesTextForHost(
 			name: member.name,
 			codename: member.codename,
 			role: member.role,
-			...(member.department ? { department: member.department } : {}),
+			...(dept ? { department: dept } : {}),
 			generation: member.generation ?? 1,
 			...(member.temporary ? { temporary: true } : {}),
 			liveStatus: liveAvailabilityOf(host, member.name),

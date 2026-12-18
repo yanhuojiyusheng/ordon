@@ -177,6 +177,7 @@ import {
 } from "./member-cwd.ts";
 import {
 	actingVacantDeptsOf,
+	isDelegatedDiskTask,
 	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
 	readDiskTaskLedger,
 	readMemberTasksFromDisk,
@@ -1940,14 +1941,7 @@ async function openMemberSession(
 			const diskTasks = disk.tasks;
 			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
 			const delegatedTasks =
-				role === "manager"
-					? diskTasks.filter(
-							(r) =>
-								r.target !== name &&
-								(r.assigner === name ||
-									(typeof r.assignerDepartment === "string" && actingDepts.has(r.assignerDepartment))),
-						)
-					: [];
+				role === "manager" ? diskTasks.filter((r) => isDelegatedDiskTask(r, name, actingDepts)) : [];
 			const verdict = checkMemberWait({
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),

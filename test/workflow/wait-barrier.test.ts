@@ -35,7 +35,7 @@ import {
 } from "../../src/workflow/task-store.ts";
 import {
 	detectWaitStalls,
-	type WaitBarrierManager,
+	WaitBarrierManager,
 } from "../../src/workflow/wait-barrier.ts";
 import type { RackEvent } from "../../src/rack/rack-protocol.ts";
 
@@ -2032,6 +2032,66 @@ it("barrier/F7-16: a buffered done plus a stuck alert must not drop an in-flight
 		await f.shutdown();
 		rmSync(f.dir, { recursive: true, force: true });
 	}
+});
+
+it("wait-barrier arm: a cached non-settling progress receipt stays unsettled on re-arm while a cached settling receipt stays held", () => {
+	const barriers = new WaitBarrierManager();
+	barriers.arm("boss", ["t-a", "t-b"], { mode: "all", events: ["delivery"] });
+	const progress = barriers.intercept("boss", {
+		taskId: "t-a",
+		text: "progress on A",
+		urgent: false,
+		settlesTask: false,
+		eventType: "progress",
+	});
+	expect(progress.action).toBe("buffered");
+	expect(barriers.get("boss")?.remaining.size).toBe(2);
+
+	const rearmed = barriers.arm("boss", ["t-a", "t-b"], { mode: "all" });
+	expect([...(rearmed?.remaining ?? [])].sort()).toEqual(["t-a", "t-b"]);
+	const afterB = barriers.intercept("boss", {
+		taskId: "t-b",
+		text: "B done",
+		urgent: false,
+		settlesTask: true,
+		eventType: "delivery",
+	});
+	expect(afterB.action).toBe("buffered");
+	expect(barriers.get("boss")?.remaining.size).toBe(1);
+	const afterA = barriers.intercept("boss", {
+		taskId: "t-a",
+		text: "A done",
+		urgent: false,
+		settlesTask: true,
+		eventType: "delivery",
+	});
+	expect(afterA.action).toBe("flush");
+	if (afterA.action === "flush") {
+		expect(afterA.text).toContain("progress on A");
+		expect(afterA.text).toContain("A done");
+	}
+
+	// Existing semantics: a cached receipt that settles the task still counts as held on re-arm.
+	const heldBarriers = new WaitBarrierManager();
+	heldBarriers.arm("boss", ["t-c", "t-d"], { mode: "all" });
+	expect(
+		heldBarriers.intercept("boss", {
+			taskId: "t-c",
+			text: "C done",
+			urgent: false,
+			settlesTask: true,
+		}).action,
+	).toBe("buffered");
+	const rearmedHeld = heldBarriers.arm("boss", ["t-c", "t-d"], { mode: "all" });
+	expect([...(rearmedHeld?.remaining ?? [])]).toEqual(["t-d"]);
+	expect(
+		heldBarriers.intercept("boss", {
+			taskId: "t-d",
+			text: "D done",
+			urgent: false,
+			settlesTask: true,
+		}).action,
+	).toBe("flush");
 });
 
 it("barrier/F7-17: legacy Chinese handover logs are still readable and their bodies pass through verbatim (Chinese anchors stay compatible)", async () => {

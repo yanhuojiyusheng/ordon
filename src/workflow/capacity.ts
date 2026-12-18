@@ -2085,6 +2085,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	// Multiple eligible tasks are coalesced into ONE alert line instead of firing separately per task.
 	if (ownerCanAlert && totalIdleWorkersInScope >= 1) {
 		const eligibleAccept = awaitingAcceptance.filter((t) => {
+			if (t.worktreeConflict?.trim()) return false;
 			if (isFailedPendingReview(t)) return false;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(t))) return false;
 			if (liveAcceptanceStateOf(t)?.stage === "blocked") return false;
@@ -2678,6 +2679,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		const inChildDept = Boolean(directChildDeptRoot(team, isBoss, mgrDept, dept));
 		if (task.state === "pending_review") {
 			if (!owned) continue;
+			if (task.worktreeConflict?.trim()) continue;
 			if (!isAwaitingAcceptanceTask(task, activeReviewsBySubject)) continue;
 			if (isFailedPendingReview(task)) continue;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(task))) continue;

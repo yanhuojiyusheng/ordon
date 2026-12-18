@@ -183,6 +183,15 @@ it("member board tool + RPC: manager prepends, edits, deletes, and hits 2000-cha
 		expect(del.isError).not.toBe(true);
 		expect(rt.readDepartmentBoard("eng")).toBe("# Eng baseline\nKeep RPC stable");
 
+		// Explicit department is read-only even when it names the caller's own department; omit department to edit.
+		const beforeExplicit = rt.readDepartmentBoard("eng");
+		const ownDeptWrite = await call({ department: "eng", content: "should not apply" });
+		expect(ownDeptWrite.isError).toBe(true);
+		expect(textOf(ownDeptWrite)).toContain("omit department to edit your own board");
+		const paddedOwnDeptWrite = await call({ department: " eng ", prepend: "should not apply" });
+		expect(paddedOwnDeptWrite.isError).toBe(true);
+		expect(rt.readDepartmentBoard("eng")).toBe(beforeExplicit);
+
 		// Blank department must be refused before dispatch instead of silently falling back to the caller's own board.
 		const beforeBlank = rt.readDepartmentBoard("eng");
 		const blankRead = await call({ department: "   " });
@@ -246,6 +255,28 @@ it("host-board-validation: executeMemberBoard rejects whitespace-only department
 		const ownRead = await rpc("m1", { kind: "board", requestId: "req-3", generation: 1, department: "" });
 		expect(ownRead.ok).toBe(true);
 		expect(ownRead.text).toContain("original core board");
+
+		// Explicit non-empty department cannot be combined with any write, even for the caller's own department.
+		const explicitOwnWrite = await rpc("m1", {
+			kind: "board",
+			requestId: "req-4",
+			generation: 1,
+			department: "core",
+			content: "explicit own department write",
+		});
+		expect(explicitOwnWrite.ok).toBe(false);
+		expect(explicitOwnWrite.text).toContain("cannot be combined with any board write argument");
+		expect(rt.readDepartmentBoard("core")).toBe("original core board");
+
+		// Omitting department still writes the caller's own department board normally.
+		const omittedDeptWrite = await rpc("m1", {
+			kind: "board",
+			requestId: "req-5",
+			generation: 1,
+			content: "updated core board",
+		});
+		expect(omittedDeptWrite.ok).toBe(true);
+		expect(rt.readDepartmentBoard("core")).toBe("updated core board");
 	} finally {
 		rt.stop();
 		rmSync(dir, { recursive: true, force: true });

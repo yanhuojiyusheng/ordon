@@ -12,6 +12,8 @@ export interface PlanEntry {
 	taskId?: string;
 	/** Short summary of the current `/steward <task>` session task. */
 	task?: string;
+	/** This branch explicitly cleared its task/plan snapshot (written by `writePlanEntry({ task: undefined })`). */
+	cleared?: boolean;
 	/** Latest `Plan` snapshot of the Boss root task; `null` means that branch has cleared its plan. */
 	bossPlan?: TaskPlanSnapshot | null;
 }
@@ -27,7 +29,8 @@ export function writePlanEntry(pi: ExtensionAPI, entry: PlanEntry): void {
 			version: 2,
 			...(entry.teamName ? { teamName: entry.teamName } : {}),
 			...(entry.taskId ? { taskId: entry.taskId } : {}),
-			...(entry.task !== undefined ? { task: entry.task } : {}),
+			// `task: null` is an explicit clear marker (mirrors `bossPlan: null`), so restore can tell a cleared branch from an old entry.
+			...(entry.task !== undefined ? { task: entry.task } : { task: null }),
 			...(entry.bossPlan !== undefined
 				? { bossPlan: entry.bossPlan ? structuredClone(entry.bossPlan) : null }
 				: {}),
@@ -63,10 +66,14 @@ export function readPlanEntry(ctx: ExtensionContext, expectedTeamName?: string):
 						: data.bossPlan !== undefined
 							? (normalizeStoredPlan(data.bossPlan) ?? null)
 							: undefined;
+				const task = typeof data.task === "string" ? data.task : undefined;
+				// `task: null` is the explicit clear marker; a legacy v2 entry without a string task also carries no title to restore.
+				const cleared = task === undefined;
 				return {
 					teamName: entryTeam,
 					...(typeof data.taskId === "string" && data.taskId ? { taskId: data.taskId } : {}),
-					...(typeof data.task === "string" ? { task: data.task } : { task: undefined }),
+					...(task !== undefined ? { task } : { task: undefined }),
+					...(cleared ? { cleared: true } : {}),
 					...(bossPlan !== undefined ? { bossPlan } : {}),
 				};
 			}
@@ -77,7 +84,7 @@ export function readPlanEntry(ctx: ExtensionContext, expectedTeamName?: string):
 						: typeof data.draft?.task === "string"
 							? data.draft.task
 							: undefined;
-				return { teamName: entryTeam, task: legacyTask };
+				return { teamName: entryTeam, task: legacyTask, ...(legacyTask === undefined ? { cleared: true } : {}) };
 			}
 			// An unknown version may come from a newer host: skip it instead of letting it hide an older valid snapshot on the same branch.
 			continue;

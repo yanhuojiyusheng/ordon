@@ -33,11 +33,14 @@ function isAutoRunnableDependentTask(
 	visited = new Set<string>(),
 ): boolean {
 	if (visited.has(taskId)) return false;
-	visited.add(taskId);
 	const rec = host.assignedTasks.get(taskId);
 	if (!rec || !rec.waitingDependency || rec.dependencyBlock) return false;
 	const owned = owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
 	if (!owned || !rec.dependsOn?.length) return false;
+	// Keep `visited` scoped to the current ancestry path: a shared upstream in a diamond DAG must stay reachable from
+	// every sibling branch, while a node already on the path still signals a real cycle.
+	const path = new Set(visited);
+	path.add(taskId);
 	let hasActiveUpstream = false;
 	for (const dep of rec.dependsOn) {
 		const up = host.assignedTasks.get(dep.taskId);
@@ -47,7 +50,7 @@ function isAutoRunnableDependentTask(
 		}
 		// `accepted` / `merged` gates require superior action, so waiting solely on them cannot self-progress.
 		if (dep.condition !== "delivered") return false;
-		if (host.pending.has(dep.taskId) || isAutoRunnableDependentTask(host, owner, dep.taskId, visited)) {
+		if (host.pending.has(dep.taskId) || isAutoRunnableDependentTask(host, owner, dep.taskId, path)) {
 			hasActiveUpstream = true;
 			continue;
 		}
@@ -358,6 +361,7 @@ function persistHandoverItem(
 	},
 	options?: { silent?: boolean },
 ): boolean {
+	const cleanDepartment = department?.trim() || undefined;
 	const entry = {
 		kind: item.kind ?? "receipt",
 		from: item.from ?? "?",
@@ -370,16 +374,16 @@ function persistHandoverItem(
 	};
 	// During shutdown `queueHandover` is a no-op by design; the buffer is already drained, so write straight to the book without waking anyone.
 	if (host.closing || host.stopped) {
-		if (!department) return false;
+		if (!cleanDepartment) return false;
 		try {
-			pushHandover(host.paths, department, entry);
+			pushHandover(host.paths, cleanDepartment, entry);
 			return true;
 		} catch (error) {
 			host.onWarning(`failed to save unsent receipt for ${owner}: ${String(error)}`);
 			return false;
 		}
 	}
-	return host.queueHandover(department, entry, options);
+	return host.queueHandover(cleanDepartment, entry, options);
 }
 
 export function handoverWaitBarrierForHost(
@@ -394,7 +398,7 @@ export function handoverWaitBarrierForHost(
 	const storedBarrierReceipts: QueuedFollowUp[] = [];
 	if (released?.collected.length) {
 		for (const item of released.collected) {
-			const stored = persistHandoverItem(host, owner, item.department ?? department, item, options);
+			const stored = persistHandoverItem(host, owner, item.department?.trim() || department?.trim(), item, options);
 			if (stored) {
 				storedBarrierReceipts.push({
 					text: item.text,
@@ -424,11 +428,11 @@ export function handoverWaitBarrierForHost(
 	const parkedStored: QueuedFollowUp[] = [];
 	// A failed write keeps the marker AND the item: the receipt is pushed back into its own buffer so the next drain/restart still owns it.
 	for (const item of steers) {
-		if (persistHandoverItem(host, owner, item.department ?? department, item, options)) parkedStored.push(item);
+		if (persistHandoverItem(host, owner, item.department?.trim() || department?.trim(), item, options)) parkedStored.push(item);
 		else host.steerBatcher.enqueue(owner, item);
 	}
 	for (const item of followUps) {
-		if (persistHandoverItem(host, owner, item.department ?? department, item, options)) parkedStored.push(item);
+		if (persistHandoverItem(host, owner, item.department?.trim() || department?.trim(), item, options)) parkedStored.push(item);
 		else host.followUpBatcher.enqueue(owner, item, { allowSteer: false });
 	}
 	// The handover book is durable, so only the receipts whose item really landed there count as routed: a marker left set would make the next replay

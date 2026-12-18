@@ -1505,9 +1505,11 @@ export function deliverReportForHost(
 		? host.team.members[routeTarget]
 		: undefined;
 	const targetDept =
-		recipient?.department ||
-		(ledgerTask ? ledgerTask.assignerDepartment : undefined) ||
-		(sender.role === "manager" && parentDept ? parentDept : dept);
+		recipient?.department?.trim() ||
+		ledgerTask?.assignerDepartment?.trim() ||
+		(sender.role === "manager" ? parentDept?.trim() : undefined) ||
+		dept?.trim() ||
+		undefined;
 	host.emitViz({
 		kind: "message",
 		from: sender.name,

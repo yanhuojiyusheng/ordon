@@ -1109,7 +1109,7 @@ export async function handleTeamClearCommand(rest: string[], deps: StewardComman
 			const { removed } = wipeStewardState(ctx.cwd, teamName);
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
 			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
-			deps.writePlanEntry?.({ task: undefined, bossPlan: null });
+			deps.writePlanEntry?.({ teamName, task: undefined, bossPlan: null });
 			notify(ctx,
 				removed.length > 0 || branchNote
 					? tr(
@@ -1183,6 +1183,7 @@ ${formatProbeFailureDetails(lang, listed.probeFailures)}`,
 		const { removed } = wipeStewardState(ctx.cwd, teamName);
 		const branchClean = pruneTeamOrphanBranches(ctx.cwd, teamName, { force });
 		const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
+		deps.writePlanEntry?.({ teamName, task: undefined, bossPlan: null });
 		notify(ctx,
 			removed.length > 0 || branchNote
 				? tr(
@@ -1543,6 +1544,7 @@ ${formatProbeFailureDetails(lang, listed.probeFailures)}`,
 			deleteTeamState(ctx.cwd, target);
 			const branchClean = pruneTeamOrphanBranches(ctx.cwd, target, { force });
 			const branchNote = formatTeamBranchCleanupNote(branchClean, lang);
+			deps.writePlanEntry?.({ teamName: target, task: undefined, bossPlan: null });
 			notify(ctx,
 				target === current
 					? tr(lang, `Deleted team "${target}"${branchNote}; switched back to "${DEFAULT_TEAM}"`, `已删除团队「${target}」${branchNote}，当前已切回「${DEFAULT_TEAM}」`)

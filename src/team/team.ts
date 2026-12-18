@@ -260,7 +260,7 @@ function checkMember(
 	} else {
 		return { ok: false, reason: `unknown role=${JSON.stringify(value.role)} (only ${ROLES.join("/")} accepted)` };
 	}
-	const department = typeof value.department === "string" ? value.department : warn ? "" : undefined;
+	const department = typeof value.department === "string" ? value.department.trim() : warn ? "" : undefined;
 	if (department === undefined) return { ok: false, reason: "missing department" };
 	// Old rosters have no generation, which is normal (the concept did not exist yet); fill it in as generation 1.
 	// The whole repo uses `generation ?? 1`, so filling it in here matches every reader.
@@ -325,13 +325,14 @@ function checkRecall(value: unknown): RecallEntry | undefined {
 	if (!checked.ok) return undefined;
 	if (typeof value.firedAt !== "number" || typeof value.deadline !== "number") return undefined;
 	const reason = value.reason === "suspend" ? "suspend" : "fire";
+	const department = typeof value.department === "string" ? value.department.trim() : "";
 	return {
 		name: value.name,
 		member: checked.member,
 		firedAt: value.firedAt,
 		deadline: value.deadline,
 		reason,
-		...(typeof value.department === "string" && value.department ? { department: value.department } : {}),
+		...(department ? { department } : {}),
 		...(value.departmentTemporary === true ? { departmentTemporary: true } : {}),
 	};
 }
@@ -388,7 +389,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 		const parent = typeof value.parent === "string" && value.parent.trim() ? value.parent.trim() : undefined;
 		departments.push({
 			name,
-			manager: typeof value.manager === "string" ? value.manager : "",
+			// Trim like the department name/member department: a padded manager id misses team.members[dept.manager] and silently vacates the post.
+			manager: typeof value.manager === "string" ? value.manager.trim() : "",
 			members: Array.isArray(value.members) ? value.members.filter((item): item is string => typeof item === "string") : [],
 			...(parent ? { parent } : {}),
 			...(value.temporary === true ? { temporary: true } : {}),
@@ -462,15 +464,23 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 			continue;
 		}
 		const clean = bareRecord<number>(undefined);
-		for (const [key, entry] of Object.entries(value)) {
+		for (const [rawKey, entry] of Object.entries(value)) {
 			if (typeof entry !== "number" || !Number.isFinite(entry)) {
-				warnings.push(`roster field ${field}.${key} is not a number, skipped`);
+				warnings.push(`roster field ${field}.${rawKey} is not a number, skipped`);
 				continue;
 			}
 			// Keys must follow the same rules as member names: these tables are all "indexed by member name", and one wrong character in a key
 			// means the record does not exist — a misplaced tombstone key resurrects the fired person in a union merge.
-			// `dissolvedDep` is the exception: its keys are department names and may contain Chinese and spaces.
-			if (field !== "dissolvedDep") {
+			// `dissolvedDep` is the exception: its keys are department names and may contain Chinese and spaces, but they are still
+			// trimmed to the canonical department name, and padded/canonical duplicates collapse to the latest timestamp deterministically.
+			let key = rawKey;
+			if (field === "dissolvedDep") {
+				key = rawKey.trim();
+				if (!key) {
+					warnings.push(`invalid name in roster field ${field}.${JSON.stringify(rawKey)}, skipped: blank department name`);
+					continue;
+				}
+			} else {
 				try {
 					assertSafeName(key, "member name");
 				} catch (error) {
@@ -478,7 +488,8 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
 					continue;
 				}
 			}
-			clean[key] = entry;
+			const existing = clean[key];
+			clean[key] = field === "dissolvedDep" && existing !== undefined ? Math.max(existing, entry) : entry;
 		}
 		team[field] = clean;
 	}
@@ -840,6 +851,44 @@ export function hireMember(
 	const generation = (team.retired?.[name] ?? 0) + 1;
 	const model = input.model?.trim();
 	const codename = assertCodename(input.codename, name);
+	// Name and codename share one lookup namespace (locate tries name first, then codename), so a new member must not reuse an active or
+	// recallable member's other identifier in either direction.
+	const codenameOwner = findCodename(team, name);
+	if (codenameOwner) {
+		throw new TeamError(`member id "${name}" is already the codename of active member ${codenameOwner}, pick another id`, paths.team);
+	}
+	const codeOwner = findCodename(team, codename);
+	if (codeOwner && codeOwner !== name) {
+		throw new TeamError(`codename "${codename}" is taken by ${codeOwner}, pick another`, paths.team);
+	}
+	if (Object.hasOwn(team.members, codename)) {
+		throw new TeamError(`codename "${codename}" is the id of on-duty member ${codename}, pick another`, paths.team);
+	}
+	const recalls = liveRecalls(team);
+	const recalledCodenameOwner = recalls.find((entry) => entry.name !== name && entry.member.codename === name);
+	if (recalledCodenameOwner) {
+		const remainMinutes = Math.max(1, Math.ceil((recalledCodenameOwner.deadline - Date.now()) / 60000));
+		throw new TeamError(
+			`member id "${name}" is the codename of suspended member ${recalledCodenameOwner.name} (recallable for ${remainMinutes} more minutes); pick another id or wait for the window to end`,
+			paths.team,
+		);
+	}
+	const recalledCodenameTaken = recalls.find((entry) => entry.name !== name && entry.member.codename === codename);
+	if (recalledCodenameTaken) {
+		const remainMinutes = Math.max(1, Math.ceil((recalledCodenameTaken.deadline - Date.now()) / 60000));
+		throw new TeamError(
+			`codename "${codename}" is held by suspended member ${recalledCodenameTaken.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
+			paths.team,
+		);
+	}
+	const recalledIdOwner = recalls.find((entry) => entry.name !== name && entry.name === codename);
+	if (recalledIdOwner) {
+		const remainMinutes = Math.max(1, Math.ceil((recalledIdOwner.deadline - Date.now()) / 60000));
+		throw new TeamError(
+			`codename "${codename}" is the id of suspended member ${recalledIdOwner.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
+			paths.team,
+		);
+	}
 	const department = (input.department ?? "").trim();
 	const temporary = input.temporary === true;
 	const member: Member = {
@@ -966,6 +1015,8 @@ export function validateHireMembers(
 			explorersByDept.set((existing.department ?? "").trim(), existing.name);
 		}
 	}
+	const recalls = liveRecalls(team);
+	const remainingRecallMinutes = (entry: RecallEntry) => Math.max(1, Math.ceil((entry.deadline - Date.now()) / 60000));
 	for (const input of inputs) {
 		const name = assertSafeName(input.name, "member name");
 		const lowered = name.toLowerCase();
@@ -987,6 +1038,22 @@ export function validateHireMembers(
 		}
 		if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
+		// Name and codename share one lookup namespace (locate tries name first, then codename), so a new id must not shadow an existing codename either.
+		const activeCodenameHolder = findCodename(team, name);
+		if (activeCodenameHolder) {
+			throw new TeamError(`member id "${name}" is already the codename of active member ${activeCodenameHolder}, pick another id`, paths.team);
+		}
+		const batchCodenameHolder = codes.get(name);
+		if (batchCodenameHolder) {
+			throw new TeamError(`member id "${name}" is already the codename of ${batchCodenameHolder} in this batch, pick another id`, paths.team);
+		}
+		const recalledCodenameHolder = recalls.find((entry) => entry.name !== name && entry.member.codename === name);
+		if (recalledCodenameHolder) {
+			throw new TeamError(
+				`member id "${name}" is the codename of suspended member ${recalledCodenameHolder.name} (recallable for ${remainingRecallMinutes(recalledCodenameHolder)} more minutes); pick another id or wait for the window to end`,
+				paths.team,
+			);
+		}
 		if (input.role === "explorer") {
 			const deptKey = (input.department ?? "").trim();
 			const existingExplorer = explorersByDept.get(deptKey);
@@ -1002,14 +1069,26 @@ export function validateHireMembers(
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename "${code}" is taken by ${clash}, pick another`, paths.team);
-		// People inside the leave window are not in members but may be recalled at any time (and get their codename back): hiring the same codename
+		if (Object.hasOwn(team.members, code)) {
+			throw new TeamError(`codename "${code}" is the id of on-duty member ${code}, pick another`, paths.team);
+		}
+		if (code !== name && names.has(code)) {
+			throw new TeamError(`codename "${code}" is the id of another member in this batch, pick another`, paths.team);
+		}
+		// People inside the leave window are not in members but may be recalled at any time (and get their identity back): hiring either identifier
 		// would make findCodename/locate match two people at once and target resolve to the wrong person. Rehiring the same name is not blocked (hireMember
 		// strips that person's old recall entry on the way, which amounts to swapping in a new occupant of the same generation slot).
-		const recalled = liveRecalls(team).find((entry) => entry.name !== name && entry.member.codename === code);
+		const recalled = recalls.find((entry) => entry.name !== name && entry.member.codename === code);
 		if (recalled) {
-			const remainMinutes = Math.max(1, Math.ceil((recalled.deadline - Date.now()) / 60000));
 			throw new TeamError(
-				`codename "${code}" is held by suspended member ${recalled.name} (recallable for ${remainMinutes} more minutes); pick another or wait for the window to end`,
+				`codename "${code}" is held by suspended member ${recalled.name} (recallable for ${remainingRecallMinutes(recalled)} more minutes); pick another or wait for the window to end`,
+				paths.team,
+			);
+		}
+		const recalledById = recalls.find((entry) => entry.name !== name && entry.name === code);
+		if (recalledById) {
+			throw new TeamError(
+				`codename "${code}" is the id of suspended member ${recalledById.name} (recallable for ${remainingRecallMinutes(recalledById)} more minutes); pick another or wait for the window to end`,
 				paths.team,
 			);
 		}
@@ -1060,13 +1139,14 @@ export function findCodename(team: Team, codename: string): string | undefined {
 	return undefined;
 }
 
-/** Fire a batch; if any name is missing the whole batch is skipped (avoiding a half-fired state). */
+/** Fire a batch atomically: duplicate names are folded first, then every target is validated before any mutation so a bad name cannot leave a half-fired roster. */
 export function fireMembers(team: Team, paths: StewardPaths, names: string[], warnings?: string[]): Member[] {
-	for (const name of names) {
+	const unique = [...new Set(names)];
+	for (const name of unique) {
 		assertSafeName(name, "member name");
 		if (!team.members[name]) throw new TeamError(`unknown member: ${name}`, paths.team);
 	}
-	return names.map((name) => fireMember(team, paths, name, warnings));
+	return unique.map((name) => fireMember(team, paths, name, warnings));
 }
 
 /** Recall window: 30 minutes (product rule, measured in real time, saved with the project). */
@@ -1086,13 +1166,15 @@ export function addRecall(
 ): RecallEntry {
 	const now = options.now ?? Date.now();
 	const deadline = now + (options.windowMs ?? RECALL_WINDOW_MS);
+	const department = departmentOf(member);
+	const snapshot = member.department === department ? member : { ...member, department };
 	const entry: RecallEntry = {
 		name: member.name,
-		member,
+		member: snapshot,
 		firedAt: now,
 		deadline,
 		reason,
-		...(member.department ? { department: member.department } : {}),
+		...(department ? { department } : {}),
 		...(options.departmentTemporary ? { departmentTemporary: true } : {}),
 	};
 	const rest = (team.recalls ?? []).filter((item) => item.name !== member.name && item.deadline > now);
@@ -1136,8 +1218,9 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			"",
 		);
 	}
-	// The recall path must re-check codenames too: the hiring side (validateHireMembers) already blocks duplicate codenames, but disk may hold
-	// rosters written by older versions where a leave-taker and an active member share a codename, and a direct recall would put two people in place and misresolve target.
+	// The recall path must re-check both identifiers too: the hiring side (validateHireMembers) already blocks duplicate and cross-colliding names/codenames,
+	// but disk may hold rosters written by older versions where a leave-taker and an active member share or cross an identifier, and a direct recall would put two
+	// people in place and misresolve target.
 	const codenameHolder = findCodename(team, entry.member.codename);
 	if (codenameHolder && codenameHolder !== entry.name) {
 		throw new TeamError(
@@ -1145,14 +1228,26 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 			"",
 		);
 	}
+	const activeCodenameHolder = findCodename(team, entry.name);
+	if (activeCodenameHolder && activeCodenameHolder !== entry.name) {
+		throw new TeamError(
+			`member id "${entry.name}" is already the codename of on-duty member ${activeCodenameHolder}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
+			"",
+		);
+	}
+	if (Object.hasOwn(team.members, entry.member.codename) && entry.member.codename !== entry.name) {
+		throw new TeamError(
+			`codename "${entry.member.codename}" is the id of on-duty member ${entry.member.codename}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
+			"",
+		);
+	}
 	// Explorer uniqueness must hold on the recall path too: hiring (validateHireMembers) and both move paths (moveInto / moveMemberToDirect)
 	// keep at most 1 explorer per department or boss-direct tier, but a fire → hire a new explorer → recall the old one round slips a
 	// second explorer into the same scope because the recall snapshot predates the new hire. Resolve the final scope first: a department
 	// that no longer exists falls back to boss-direct, exactly as the restore below does.
+	const recalledDepartment = departmentOf(entry.member);
 	const finalDepartment =
-		entry.member.department && team.departments.some((d) => d.name === entry.member.department)
-			? departmentOf(entry.member)
-			: "";
+		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
 	if (entry.member.role === "explorer") {
 		const existingExplorer = Object.values(team.members).find(
 			(other) => other.name !== entry.name && other.role === "explorer" && departmentOf(other) === finalDepartment,
@@ -1171,8 +1266,10 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	if (team.archived) delete team.archived[member.name];
 	team.revived = withEntry(team.revived, member.name, Date.now());
 	if (member.department) {
-		const dept = team.departments.find((d) => d.name === member.department);
+		const department = departmentOf(member);
+		const dept = department ? team.departments.find((d) => d.name === department) : undefined;
 		if (dept) {
+			member.department = dept.name;
 			if (!dept.members.includes(member.name)) dept.members.push(member.name);
 			if (member.role === "manager") {
 				if (dept.manager && dept.manager !== member.name) member.role = "worker";

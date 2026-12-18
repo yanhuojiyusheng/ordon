@@ -235,7 +235,11 @@ export class WaitBarrierManager {
 		const existing = this.barriers.get(owner);
 		// A re-arm starts a new wait call, but a receipt already collected for a target will never be collected again: listing that target as unsettled
 		// would leave the batch waiting for a copy the barrier itself holds, so it would never flush (silently, until the timeout/urgent break).
-		const held = new Set((existing?.collected ?? []).flatMap((item) => (item.taskId ? [item.taskId] : [])));
+		const held = new Set(
+			(existing?.collected ?? []).flatMap((item) =>
+				item.taskId && item.settlesTask !== false ? [item.taskId] : [],
+			),
+		);
 		const entry: BarrierEntry = {
 			owner,
 			mode,

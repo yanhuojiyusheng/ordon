@@ -605,6 +605,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 		case "attach": {
 			// Report M12: attach means "attach to the existing view" and should not wipe the task title as a side effect
 			// (it used to call setTask(undefined) first, so one attach and the title was gone).
+			// The receipt promises input goes straight to boss: restore boss focus first (through focusOn so manual
+			// /steward switch and its reload handoff stay intact), otherwise a focused member keeps taking input.
+			if (runtime.focus) runtime.focusOn(undefined);
 			ui.attach();
 			notify(ctx,
 				t(
@@ -620,6 +623,7 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				// A /steward without a task clears the current task, while attach keeps it.
 				runtime.setTask(undefined);
 				deps.writePlanEntry?.({ task: undefined });
+				deps.onExternalStateChange?.();
 				ui.attach();
 				notify(ctx,
 					t(
@@ -1560,7 +1564,8 @@ export default function (pi: ExtensionAPI) {
 	const restoreSessionPlan = (ctx: ExtensionContext): void => {
 		const teamName = resolveSessionTeam(ctx.cwd);
 		const restored = readPlanEntry(ctx, teamName);
-		if (restored) {
+		// A branch with no matching snapshot must reset an existing runtime too; only skip creating a fresh runtime when there is nothing to restore.
+		if (restored || runtime) {
 			ensureRuntime(ctx).restoreBossBranchPlan(restored);
 		}
 	};
@@ -1845,7 +1850,7 @@ export default function (pi: ExtensionAPI) {
 						viewController?.close();
 						return ensureCost().open(ctx, tab);
 					},
-					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: resolveSessionTeam(ctx.cwd) }),
+					writePlanEntry: (entry) => writePlanEntry(pi, { ...entry, teamName: entry.teamName ?? resolveSessionTeam(ctx.cwd) }),
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 					onConfigUpdated: ({ codemodeChanged }) => {
 						if (codemodeChanged) syncBossCodemode(Boolean(commandUi.inMode) && runtime.config.codemode !== false);
@@ -1871,7 +1876,7 @@ export default function (pi: ExtensionAPI) {
 			lastCtx ??= ctx;
 			return ensureRuntime(ctx);
 		},
-		(entry) => writePlanEntry(pi, { ...entry, teamName: runtime?.paths.teamName ?? (lastCtx ? resolveSessionTeam(lastCtx.cwd) : DEFAULT_TEAM) }),
+		(entry) => writePlanEntry(pi, { ...entry, teamName: entry.teamName ?? (runtime?.paths.teamName ?? (lastCtx ? resolveSessionTeam(lastCtx.cwd) : DEFAULT_TEAM)) }),
 		(request, ctx) => {
 			cancelBossWait();
 			const active = ctx ? ensureRuntime(ctx) : runtime;

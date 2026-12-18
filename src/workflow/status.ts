@@ -102,7 +102,16 @@ export function describeTool(tool: string, args: unknown): string {
 		case "plan": {
 			const steps = pickArray("steps", "plan");
 			const note = pick("note", "explanation");
-			if (steps.length === 0) {
+			const advance = a.advance;
+			const advanceCount =
+				advance === true
+					? 1
+					: typeof advance === "number" && Number.isInteger(advance) && advance >= 1 && advance <= 8
+						? advance
+						: undefined;
+			if (steps.length === 0 && advanceCount !== undefined) {
+				detail = [advance === true ? "advance" : `advance ${advanceCount}`, note].filter(Boolean).join(" · ");
+			} else if (steps.length === 0) {
 				detail = "cleared";
 			} else {
 				let done = 0;

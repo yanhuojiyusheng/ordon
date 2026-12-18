@@ -120,7 +120,7 @@ it("BUG-02: a refused finish_task keeps the running acceptance pipeline alive, w
 
 // ---------------------------------------------------------------- BUG-09
 
-it("BUG-09: the untracked fingerprint hashes only the bounded byte window", () => {
+it("BUG-09: the untracked fingerprint covers the whole file, not just a bounded byte window", () => {
 	const dir = freshRepo("line1-bug09");
 	const file = join(dir, "big-untracked.bin");
 	const size = 1024 * 1024 + 64;
@@ -128,24 +128,28 @@ it("BUG-09: the untracked fingerprint hashes only the bounded byte window", () =
 	writeFileSync(file, payload);
 	const first = computeWorktreeContentFingerprint(dir);
 	expect(first).toBeDefined();
+	expect(computeWorktreeContentFingerprint(dir), "an unchanged file keeps a stable fingerprint").toBe(first);
 
-	// A change beyond the capped window must not alter the fingerprint.
+	// A change past any small leading window (the file tail) must alter the fingerprint.
 	const tail = openSync(file, "r+");
 	try {
 		writeSync(tail, Buffer.from([9]), 0, 1, size - 1);
 	} finally {
 		closeSync(tail);
 	}
-	expect(computeWorktreeContentFingerprint(dir)).toBe(first);
+	const afterTail = computeWorktreeContentFingerprint(dir);
+	expect(afterTail, "a tail change beyond the old capped window alters the fingerprint").not.toBe(first);
 
-	// A change inside the window must alter the fingerprint.
+	// A change inside the leading window must also alter the fingerprint.
 	const head = openSync(file, "r+");
 	try {
 		writeSync(head, Buffer.from([9]), 0, 1, 0);
 	} finally {
 		closeSync(head);
 	}
-	expect(computeWorktreeContentFingerprint(dir)).not.toBe(first);
+	const afterHead = computeWorktreeContentFingerprint(dir);
+	expect(afterHead, "a head change alters the fingerprint").not.toBe(first);
+	expect(afterHead, "distinct byte regions produce distinct fingerprints").not.toBe(afterTail);
 });
 
 // ---------------------------------------------------------------- BUG-10

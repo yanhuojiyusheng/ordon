@@ -624,25 +624,86 @@ function classMatchesChar(tok: Extract<SegToken, { kind: "class" }>, ch: string)
 	return tok.negated ? !hit : hit;
 }
 
-function singleCharTokensOverlap(a: Exclude<SegToken, { kind: "star" }>, b: Exclude<SegToken, { kind: "star" }>): boolean {
-	if (a.kind === "any" || b.kind === "any") return true;
-	if (a.kind === "lit" && b.kind === "lit") return a.ch === b.ch;
-	if (a.kind === "lit" && b.kind === "class") return classMatchesChar(b, a.ch);
-	if (a.kind === "class" && b.kind === "lit") return classMatchesChar(a, b.ch);
-	// Two character classes: test printable ASCII chars (excluding `/`) plus any explicit characters mentioned in either class.
-	const clsA = a as Extract<SegToken, { kind: "class" }>;
-	const clsB = b as Extract<SegToken, { kind: "class" }>;
-	for (let code = 32; code <= 126; code += 1) {
-		const ch = String.fromCharCode(code);
-		if (ch !== "/" && classMatchesChar(clsA, ch) && classMatchesChar(clsB, ch)) return true;
+type CodeUnitInterval = [number, number];
+
+const SLASH_CODE_UNIT = "/".charCodeAt(0);
+// A single path segment can never contain `/`, and character classes never match it (see `classMatchesChar`).
+const SEGMENT_CHAR_DOMAIN: readonly CodeUnitInterval[] = [
+	[0, SLASH_CODE_UNIT - 1],
+	[SLASH_CODE_UNIT + 1, 0xffff],
+];
+
+function mergeCodeUnitIntervals(intervals: readonly CodeUnitInterval[]): CodeUnitInterval[] {
+	const sorted = intervals
+		.filter(([lo, hi]) => lo <= hi)
+		.map(([lo, hi]): CodeUnitInterval => [lo, hi])
+		.sort((a, b) => a[0] - b[0]);
+	const merged: CodeUnitInterval[] = [];
+	for (const [lo, hi] of sorted) {
+		const last = merged[merged.length - 1];
+		if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+		else merged.push([lo, hi]);
 	}
-	for (const ch of clsA.chars) if (classMatchesChar(clsB, ch)) return true;
-	for (const ch of clsB.chars) if (classMatchesChar(clsA, ch)) return true;
-	return clsA.negated && clsB.negated;
+	return merged;
+}
+
+function intersectCodeUnitIntervals(a: readonly CodeUnitInterval[], b: readonly CodeUnitInterval[]): CodeUnitInterval[] {
+	const out: CodeUnitInterval[] = [];
+	for (const [aLo, aHi] of a) {
+		for (const [bLo, bHi] of b) {
+			const lo = Math.max(aLo, bLo);
+			const hi = Math.min(aHi, bHi);
+			if (lo <= hi) out.push([lo, hi]);
+		}
+	}
+	return mergeCodeUnitIntervals(out);
+}
+
+function subtractCodeUnitIntervals(base: readonly CodeUnitInterval[], remove: readonly CodeUnitInterval[]): CodeUnitInterval[] {
+	let result = base.map(([lo, hi]): CodeUnitInterval => [lo, hi]);
+	for (const [rLo, rHi] of remove) {
+		const next: CodeUnitInterval[] = [];
+		for (const [lo, hi] of result) {
+			if (rHi < lo || rLo > hi) {
+				next.push([lo, hi]);
+				continue;
+			}
+			if (lo < rLo) next.push([lo, rLo - 1]);
+			if (rHi < hi) next.push([rHi + 1, hi]);
+		}
+		result = next;
+	}
+	return result;
+}
+
+function classExplicitIntervals(tok: Extract<SegToken, { kind: "class" }>): CodeUnitInterval[] {
+	return mergeCodeUnitIntervals([
+		...tok.ranges.map(([lo, hi]): CodeUnitInterval => [lo, hi]),
+		...[...tok.chars].map((ch): CodeUnitInterval => {
+			const code = ch.charCodeAt(0);
+			return [code, code];
+		}),
+	]);
+}
+
+/** Set of path-segment code units matched by a single-character token (the same semantics as `classMatchesChar`). */
+function tokenCharIntervals(tok: Exclude<SegToken, { kind: "star" }>): CodeUnitInterval[] {
+	if (tok.kind === "any") return SEGMENT_CHAR_DOMAIN.map(([lo, hi]): CodeUnitInterval => [lo, hi]);
+	if (tok.kind === "lit") {
+		const code = tok.ch.charCodeAt(0);
+		return intersectCodeUnitIntervals([[code, code]], SEGMENT_CHAR_DOMAIN);
+	}
+	const explicit = classExplicitIntervals(tok);
+	return tok.negated
+		? subtractCodeUnitIntervals(SEGMENT_CHAR_DOMAIN, explicit)
+		: intersectCodeUnitIntervals(SEGMENT_CHAR_DOMAIN, explicit);
+}
+
+function singleCharTokensOverlap(a: Exclude<SegToken, { kind: "star" }>, b: Exclude<SegToken, { kind: "star" }>): boolean {
+	return intersectCodeUnitIntervals(tokenCharIntervals(a), tokenCharIntervals(b)).length > 0;
 }
 
 function segmentPatternsIntersect(segA: string, segB: string): boolean {
-	if (segA === segB) return true;
 	const tokA = tokenizeSegment(segA);
 	const tokB = tokenizeSegment(segB);
 	const m = tokA.length;
@@ -784,8 +845,10 @@ export function scopePatternsOverlap(aRaw: WriteScopeEntry, bRaw: WriteScopeEntr
 	}
 	const aSegs = a.split("/");
 	const bSegs = b.split("/");
-	const aExpandsDir = aParsed.kind === "dir" || (aParsed.kind === "auto" && isDirectoryLikePattern(aParsed.raw, a));
-	const bExpandsDir = bParsed.kind === "dir" || (bParsed.kind === "auto" && isDirectoryLikePattern(bParsed.raw, b));
+	// Auto entries (bare strings) match both the exact path and any descendant in matchesScopePattern,
+	// so they must always contribute their file and directory (`/**`) variants here as well.
+	const aExpandsDir = aParsed.kind === "dir" || aParsed.kind === "auto";
+	const bExpandsDir = bParsed.kind === "dir" || bParsed.kind === "auto";
 	const aVariants: string[][] = aExpandsDir ? [aSegs, [...aSegs, "**"]] : [aSegs];
 	const bVariants: string[][] = bExpandsDir ? [bSegs, [...bSegs, "**"]] : [bSegs];
 	for (const va of aVariants) {

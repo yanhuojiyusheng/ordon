@@ -1843,11 +1843,12 @@ export class StewardRuntime {
 		const resolved = resolveMemberModelConfig(member, this.config, this.defaultModel, this.team);
 		const allowedSkills = resolveMemberSkillsConfig(member, this.config, this.team);
 		this.pool.bindGeneration(member.name, member.generation ?? 1);
+		const dept = departmentOf(member);
 		this.pool.bindRole(member.name, member.role, rolePrompt(this.team, member, this.paths), {
 			codename: member.codename,
 			up: upOf(this.team, member),
-			department: member.department,
-			parentDepartment: member.department ? (parentOf(this.team, member.department) ?? "") : "",
+			department: dept,
+			parentDepartment: dept ? (parentOf(this.team, dept) ?? "") : "",
 			...(resolved.model ? { model: resolved.model } : {}),
 			...(resolved.thinkingLevel ? { thinkingLevel: resolved.thinkingLevel } : {}),
 			skills: allowedSkills,
@@ -5458,12 +5459,13 @@ export class StewardRuntime {
 	}
 
 	/** /** Restore the Boss root task's personal execution-plan snapshot from a session branch entry (supports `/tree` rollback). */
-	restoreBossBranchPlan(entry: { taskId?: string; task?: string; bossPlan?: TaskPlanSnapshot | null } | undefined): void {
-		if (!entry) return;
-		if (entry.task !== undefined) {
-			this.planState.task = entry.task;
-		}
-		if (entry.taskId && entry.bossPlan !== undefined) {
+	restoreBossBranchPlan(
+		entry: { taskId?: string; task?: string; cleared?: boolean; bossPlan?: TaskPlanSnapshot | null } | undefined,
+	): void {
+		const cleared = !entry || entry.cleared === true || entry.task === undefined;
+		// No matching branch snapshot or an explicit clear resets the task title instead of retaining the previous branch's currentTask.
+		this.planState.task = cleared ? undefined : entry.task;
+		if (entry && entry.taskId && entry.bossPlan !== undefined) {
 			this.tasks.reloadAssignedTasks();
 			const existing = this.assignedTasks.get(entry.taskId);
 			if (existing && existing.target === "boss") {
@@ -5482,6 +5484,19 @@ export class StewardRuntime {
 						stampPlanEpoch(rec);
 						markDirty();
 					}
+				});
+			}
+		} else if (cleared) {
+			// No matching snapshot or an explicit clear also drops the previous branch's plan instead of leaving it beside the reset title.
+			this.tasks.reloadAssignedTasks();
+			const targetId = (entry?.cleared || entry?.task === undefined ? entry?.taskId : undefined) ?? this.bossCurrentRecord()?.taskId;
+			const existing = targetId ? this.assignedTasks.get(targetId) : undefined;
+			if (targetId && existing?.target === "boss" && existing.plan) {
+				this.tasks.mutateAssignedTasks((tasks, markDirty) => {
+					const rec = tasks.get(targetId);
+					if (!rec || rec.target !== "boss" || !rec.plan) return;
+					delete rec.plan;
+					markDirty();
 				});
 			}
 		}

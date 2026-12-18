@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { createBoardTool } from "../../src/tools/boss/board.js";
 import { createFireTool } from "../../src/tools/boss/fire.js";
 import { assertSafeName, InvalidNameError } from "../../src/project/paths.js";
-import { hireMembers, saveTeam } from "../../src/team/team.js";
+import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { freshProject, trackRuntime } from "../helpers/fixture.js";
 
@@ -44,7 +44,7 @@ function fixture(tag: string) {
 	saveTeam(paths, team);
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	trackRuntime(runtime);
-	return { dir, runtime };
+	return { dir, paths, runtime };
 }
 
 /** Content hash of every file under `dir`, keyed by relative path: any write changes this map. */
@@ -82,6 +82,40 @@ it("fire with a whitespace-only name returns the clean isError card with an expl
 	const rendered = fire.renderResult!(result as never, { expanded: false, isPartial: false }, theme, { outputPad: 0 } as never);
 	expect(String(rendered.render(80)), "the error card renders rather than disappearing").toContain("invalid member name");
 	expect(snapshot(dir), "a rejected name must not write any state file").toEqual(before);
+});
+
+it("fire trims padded names, drops blank entries, and fires the resolved member", async () => {
+	const { paths, runtime } = fixture("fire-padded");
+	const result = await call(createFireTool(() => runtime), { names: ["  w1  ", "   "] });
+	expect(result.isError, text(result)).toBeUndefined();
+	expect(result.details.ok).toBe(true);
+	expect(text(result)).toContain("w1");
+	expect(loadTeam(paths).members.w1, "the padded name is trimmed before roster lookup and removed from the roster").toBeUndefined();
+});
+
+it("fire rejects all-blank and empty batches before calling runtime.fire", async () => {
+	let calls = 0;
+	const runtime = {
+		config: { language: "en" },
+		fire: async () => {
+			calls += 1;
+			return { ok: true, message: "should not run" };
+		},
+	} as unknown as StewardRuntime;
+	const fire = createFireTool(() => runtime);
+
+	const blank = await call(fire, { names: ["   ", "\t"] });
+	expect(blank.isError).toBe(true);
+	expect(blank.details.ok).toBe(false);
+	expect(blank.details.reason).toBeTypeOf("string");
+	expect(text(blank)).toContain("invalid member name");
+
+	const empty = await call(fire, { names: [] });
+	expect(empty.isError).toBe(true);
+	expect(empty.details.ok).toBe(false);
+	expect(empty.details.reason).toBe("fire requires at least one non-empty member name");
+	expect(text(empty)).toBe("fire requires at least one non-empty member name");
+	expect(calls, "rejected batches must never reach runtime.fire").toBe(0);
 });
 
 it("fire with an unknown member keeps its existing clean result", async () => {

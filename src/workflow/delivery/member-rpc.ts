@@ -48,7 +48,7 @@ export interface MemberRpcHooks {
 
 /** Writes a manager-side receipt into the department handover book; returns whether a writable department was actually found. */
 function persistManagerReceipt(host: RuntimeHost, member: Member, payload: string, silent: boolean): boolean {
-	const department = member.department;
+	const department = departmentOf(member);
 	if (!department) return false;
 	return host.queueHandover(
 		department,
@@ -399,6 +399,12 @@ function executeMemberBoard(
 	}
 	const targetDept = trimmedDept || departmentOf(sender);
 	const isWrite = hasBoardWriteArgs(event);
+	if (trimmedDept && isWrite) {
+		return {
+			ok: false,
+			text: `Refused: department cannot be combined with any board write argument; omit department to edit your own department board, or pass department only to read a direct sub-department board.`,
+		};
+	}
 	const verdict = authorize(team, {
 		from: actor.name,
 		action: "board",
@@ -1410,14 +1416,15 @@ export async function executeDelegateForHost(
 			const itemTarget = String(rawItem.target ?? "").trim();
 			const itemGoal = String(rawItem.goal ?? rawItem.task ?? "");
 			const itemReviewOf = rawItem.reviewOf?.trim() || undefined;
+			const itemIndependent = rawItem.independent === true;
 			if (!itemTarget) {
 				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: "", ok: false, text: "create_task requires a non-empty target." };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
 				continue;
 			}
-			if (!itemGoal.trim() && !itemReviewOf) {
-				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf)." };
+			if (!itemGoal.trim() && !itemReviewOf && !itemIndependent) {
+				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf / independent: true)." };
 				resultsByIndex[i] = fail;
 				if (itemKey) failedKeys.set(itemKey, fail.text);
 				continue;

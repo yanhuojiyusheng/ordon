@@ -242,18 +242,24 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 		) {
 			return undefined;
 		}
+		// Identity/match fields are normalized to their trimmed form (legacy padded rows would otherwise miss
+		// trimmed lookups such as `patchTaskHistoryWorktreeStatus`); labels keep their display text, falling back
+		// to the trimmed identity value when blank.
+		const taskId = raw.taskId.trim();
+		const assigner = raw.assigner.trim();
+		const target = raw.target.trim();
 		return {
 			version: 1,
-			taskId: raw.taskId,
-			assigner: raw.assigner,
-			assignerLabel: typeof raw.assignerLabel === "string" && raw.assignerLabel ? raw.assignerLabel : raw.assigner,
-			target: raw.target,
-			targetLabel: typeof raw.targetLabel === "string" && raw.targetLabel ? raw.targetLabel : raw.target,
+			taskId,
+			assigner,
+			assignerLabel: typeof raw.assignerLabel === "string" && raw.assignerLabel.trim() ? raw.assignerLabel : assigner,
+			target,
+			targetLabel: typeof raw.targetLabel === "string" && raw.targetLabel.trim() ? raw.targetLabel : target,
 			...(isRole(raw.targetRole) ? { targetRole: raw.targetRole } : {}),
 			...(typeof raw.targetGeneration === "number" && Number.isFinite(raw.targetGeneration) && raw.targetGeneration >= 1
 				? { targetGeneration: Math.floor(raw.targetGeneration) }
 				: {}),
-			department: typeof raw.department === "string" ? raw.department : "",
+			department: typeof raw.department === "string" ? raw.department.trim() : "",
 			...(typeof raw.assignerDepartment === "string" && raw.assignerDepartment.trim()
 				? { assignerDepartment: raw.assignerDepartment.trim() }
 				: {}),
@@ -297,13 +303,13 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 				typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
 					? raw.durationMs
 					: Math.max(0, raw.finishedAt - raw.createdAt),
-			closedBy: typeof raw.closedBy === "string" && raw.closedBy ? raw.closedBy : raw.assigner,
+			closedBy: typeof raw.closedBy === "string" && raw.closedBy ? raw.closedBy : assigner,
 			closedByLabel:
 				typeof raw.closedByLabel === "string" && raw.closedByLabel
 					? raw.closedByLabel
 					: typeof raw.closedBy === "string" && raw.closedBy
 						? raw.closedBy
-						: raw.assigner,
+						: assigner,
 			...(typeof raw.worktreeBranch === "string" && raw.worktreeBranch ? { worktreeBranch: raw.worktreeBranch } : {}),
 			...(typeof raw.reportPath === "string" && raw.reportPath ? { reportPath: raw.reportPath } : {}),
 			...(typeof raw.deliverableVersion === "number" && Number.isFinite(raw.deliverableVersion) && raw.deliverableVersion >= 1
@@ -387,6 +393,10 @@ function describeError(error: unknown): string {
 export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHistoryRecord {
 	const summary = record.summary ? clipHistory(redactCommandSecrets(record.summary), MAX_SUMMARY_TEXT) : undefined;
 	const normTitle = normalizeTaskTitle(record.title ? redactCommandSecrets(record.title) : undefined);
+	const taskId = record.taskId.trim();
+	const assigner = record.assigner.trim();
+	const target = record.target.trim();
+	const department = record.department.trim();
 	const parentTaskId = record.parentTaskId?.trim() || undefined;
 	const rootTaskId = record.rootTaskId?.trim() || undefined;
 	const reviewOf = record.reviewOf?.trim() || undefined;
@@ -421,16 +431,16 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 		: undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
-		taskId: record.taskId,
-		assigner: record.assigner,
-		assignerLabel: record.assignerLabel || record.assigner,
-		target: record.target,
-		targetLabel: record.targetLabel || record.target,
+		taskId,
+		assigner,
+		assignerLabel: record.assignerLabel?.trim() ? record.assignerLabel : assigner,
+		target,
+		targetLabel: record.targetLabel?.trim() ? record.targetLabel : target,
 		...(isRole(record.targetRole) ? { targetRole: record.targetRole } : {}),
 		...(typeof record.targetGeneration === "number" && Number.isFinite(record.targetGeneration) && record.targetGeneration >= 1
 			? { targetGeneration: Math.floor(record.targetGeneration) }
 			: {}),
-		department: record.department,
+		department,
 		...(typeof record.assignerDepartment === "string" && record.assignerDepartment.trim()
 			? { assignerDepartment: record.assignerDepartment.trim() }
 			: {}),
@@ -561,48 +571,54 @@ export function patchTaskHistoryWorktreeStatus(
 	for (;;) {
 		try {
 			withPathLock(paths, HISTORY_LOCK_FILE, () => {
-				let raw: string;
-				try {
-					raw = readFileSync(paths.taskHistory, "utf8");
-				} catch {
-					return;
-				}
-				const lines = raw.split("\n").filter((l) => l.trim().length > 0);
-				let changed = false;
-				const nextLines = lines.map((line) => {
-					const parsed = parseHistoryLine(line);
-					if (!parsed || parsed.taskId !== cleanId) return line;
-					const nextRec: TaskHistoryRecord = { ...parsed };
-					let rowChanged = false;
-					if (patch.mergedAt !== undefined) {
-						nextRec.mergedAt = Math.floor(patch.mergedAt);
-						delete nextRec.droppedUnmergedAt;
-						rowChanged = true;
-					} else if (patch.droppedUnmergedAt !== undefined && nextRec.mergedAt === undefined) {
-						nextRec.droppedUnmergedAt = Math.floor(patch.droppedUnmergedAt);
-						rowChanged = true;
+				// Rows may still live in the team-root legacy file, which readers merge before the current file; patch both under the
+				// same history lock so a legacy-only (or duplicated) record never reports patched=false with a stale status.
+				const legacyFile = legacyLogFile(paths, "task-history.jsonl");
+				const historyFiles = legacyFile !== paths.taskHistory ? [legacyFile, paths.taskHistory] : [paths.taskHistory];
+				for (const historyFile of historyFiles) {
+					let raw: string;
+					try {
+						raw = readFileSync(historyFile, "utf8");
+					} catch {
+						continue;
 					}
-					if (patch.dismissedFindings && patch.dismissedFindings.length > 0) {
-						const cleanIncoming = patch.dismissedFindings.map((f) => ({
-							ref: redactCommandSecrets(f.ref),
-							reason: redactCommandSecrets(f.reason),
-							...(f.at !== undefined ? { at: f.at } : {}),
-						}));
-						const merged = mergeDismissedFindings(nextRec.dismissedFindings, cleanIncoming);
-						if (merged) {
-							nextRec.dismissedFindings = merged;
+					const lines = raw.split("\n").filter((l) => l.trim().length > 0);
+					let changed = false;
+					const nextLines = lines.map((line) => {
+						const parsed = parseHistoryLine(line);
+						if (!parsed || parsed.taskId !== cleanId) return line;
+						const nextRec: TaskHistoryRecord = { ...parsed };
+						let rowChanged = false;
+						if (patch.mergedAt !== undefined) {
+							nextRec.mergedAt = Math.floor(patch.mergedAt);
+							delete nextRec.droppedUnmergedAt;
+							rowChanged = true;
+						} else if (patch.droppedUnmergedAt !== undefined && nextRec.mergedAt === undefined) {
+							nextRec.droppedUnmergedAt = Math.floor(patch.droppedUnmergedAt);
 							rowChanged = true;
 						}
-					}
-					if (rowChanged) {
-						changed = true;
-						return JSON.stringify(nextRec);
-					}
-					return line;
-				});
-				if (!changed) return;
-				replaceTaskHistoryAtomic(paths.taskHistory, `${nextLines.join("\n")}\n`);
-				updated = true;
+						if (patch.dismissedFindings && patch.dismissedFindings.length > 0) {
+							const cleanIncoming = patch.dismissedFindings.map((f) => ({
+								ref: redactCommandSecrets(f.ref),
+								reason: redactCommandSecrets(f.reason),
+								...(f.at !== undefined ? { at: f.at } : {}),
+							}));
+							const merged = mergeDismissedFindings(nextRec.dismissedFindings, cleanIncoming);
+							if (merged) {
+								nextRec.dismissedFindings = merged;
+								rowChanged = true;
+							}
+						}
+						if (rowChanged) {
+							changed = true;
+							return JSON.stringify(nextRec);
+						}
+						return line;
+					});
+					if (!changed) continue;
+					replaceTaskHistoryAtomic(historyFile, `${nextLines.join("\n")}\n`);
+					updated = true;
+				}
 			}, { timeoutMs: 0 });
 			return updated;
 		} catch (error) {

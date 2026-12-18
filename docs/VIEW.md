@@ -111,7 +111,7 @@
 
 | Key / action | Effect |
 | --- | --- |
-| `Esc` / `q` | Close the view (on the member detail page, the task panel and the task detail page, go back one level first) |
+| `Esc` / `q` | Close the view. On the member detail page or task detail page both go back one level; on the task panel `Esc` closes the panel back to the main view while `q` closes the whole view |
 | `←` / `→` | Page departments (in the task panel, cycle the four tabs: Tasks / Waiting / Plans / History task and wait trees) |
 | `↑` / `↓` / `PgUp` / `PgDn` | Vertical scrolling (moves the selection when the timeline or the task panel is expanded) |
 | `Tab` / `Shift+Tab` | Cycle the selection through boss and all members, clearing it after a full round (in the task panel, switch tabs) |
