@@ -167,7 +167,6 @@ it("boss queues: finish_task eagerly evicts stale deliver notifications, skips e
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -244,9 +243,9 @@ it("boss queues: finish_task eagerly evicts stale deliver notifications, skips e
 		expect(delivered).not.toContain(tA.taskId);
 		expect(delivered).not.toContain("Still investigating A");
 		expect(delivered).not.toContain("Temporary blocker on A");
-		expect(delivered).toContain("ACCEPT (1)");
-		expect(delivered).toContain(`  ${tB.taskId}  w2`);
-		expect((delivered.match(/\[Capacity\]/g) ?? []).length).toBe(1);
+		// Solo surviving delivery with zero other open tasks has no self-echo `[READY]` or unnecessary `[Capacity]`
+		expect(delivered).not.toContain("ACCEPT (1)");
+		expect(delivered).not.toContain("[Capacity]");
 
 		// Now queue a second delivery scenario where ALL buffered items become stale before flush -> zero wakes!
 		const tC = await rt.createTask("w3", "Fix task C");
@@ -371,7 +370,6 @@ it("rework and talk semantics: rework evicts stale v1 deliver while talk and aut
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -456,7 +454,6 @@ it("wait barrier & manager queues & handover replay: stale receipts are pruned e
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async (member: string, text: string) => {
 		memberInserts.push({ member, text });
@@ -642,7 +639,6 @@ it("evicting an acknowledged bg_complete in a merged batch does not settle the s
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});

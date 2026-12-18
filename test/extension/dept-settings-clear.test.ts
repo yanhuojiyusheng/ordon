@@ -254,8 +254,8 @@ it("/steward settings: in-place hot apply at runtime, quick CLI read/write, thre
 			expect(rt.config.memberCompaction.bili, "Enter in the interactive panel toggles bili immediately").toBe(true);
 			expect(comp.render(100).join("\n").includes("✓ applied(project)"), "the bottom status line must show the hot-apply feedback").toBeTruthy();
 
-			// Navigate straight down to maxTeamSize (index 2 -> index 13, eleven down presses)
-			for (let i = 0; i < 11; i += 1) comp.handleInput("\x1b[B");
+			// Navigate straight down to maxTeamSize (index 2 -> index 12, ten down presses)
+			for (let i = 0; i < 10; i += 1) comp.handleInput("\x1b[B");
 			expect(comp.render(100).join("\n").includes("团队人数硬上限"), "the cursor must land on the maxTeamSize item").toBeTruthy();
 			// Right steps +5 (15 -> 20), left steps -5 (20 -> 15)
 			comp.handleInput("\x1b[C");

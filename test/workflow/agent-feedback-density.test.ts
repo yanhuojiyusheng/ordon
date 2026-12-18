@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { loadConfig, patchConfigFile } from "../../src/project/config.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { DEFAULT_CONFIG } from "../../src/team/types.ts";
@@ -12,7 +11,6 @@ import {
 	FooterDeltaTracker,
 	planCapacityFooter,
 	type CapacityTaskView,
-	type OrgLoadView,
 } from "../../src/workflow/capacity.ts";
 
 const tmpDirs: string[] = [];
@@ -35,27 +33,11 @@ function makeTeam(withReviewer = false) {
 	return { dir, paths, team };
 }
 
-it("agentFeedback config defaults to compact, persists via patchConfigFile, and validates via settings CLI", () => {
-	expect(DEFAULT_CONFIG.agentFeedback).toBe("compact");
-	const dir = mkdtempSync(join(tmpdir(), "steward-feedback-cfg-"));
-	tmpDirs.push(dir);
-	const paths = stewardPaths(dir);
-	ensureDirs(paths);
-
-	expect(loadConfig(paths).agentFeedback).toBe("compact");
-	patchConfigFile(paths.config, { agentFeedback: "minimal" });
-	expect(loadConfig(paths).agentFeedback).toBe("minimal");
-	patchConfigFile(paths.config, { agentFeedback: "verbose" });
-	expect(loadConfig(paths).agentFeedback).toBe("verbose");
-
-	const ok = parseSettingCliAssignment("agentFeedback", "normal", "en");
-	expect(ok.ok).toBe(true);
-	if (ok.ok) expect(ok.patch.agentFeedback).toBe("normal");
-	expect(parseSettingCliAssignment("agentFeedback", "bogus", "en").ok).toBe(false);
-
-	const summary = formatSettingsSummary(loadConfig(paths), paths.config);
-	expect(summary).toContain("agentFeedback");
-	expect(summary).toContain("verbose");
+it("outbound feedback uses one optimal default without exposing an agentFeedback tuning knob", () => {
+	expect("agentFeedback" in DEFAULT_CONFIG).toBe(false);
+	expect(parseSettingCliAssignment("agentFeedback", "compact", "en").ok).toBe(false);
+	const summary = formatSettingsSummary(DEFAULT_CONFIG, "/tmp/config.json");
+	expect(summary).not.toContain("agentFeedback");
 });
 
 it("extractReceiptPayloadContext captures covered taskIds and inline [next] markers", () => {
@@ -74,28 +56,17 @@ it("extractReceiptPayloadContext captures covered taskIds and inline [next] mark
 		coveredTaskIds: ["t-456"],
 	});
 
-	const stalledCard = "[STALLED] Member Lin (lin) may be stuck (task t-789) · 6m without activity\n\nAvailable actions:\n  get_task()";
+	const stalledCard =
+		"[STALLED] Member Lin (lin) may be stuck (task t-789) · 6m without activity\n\nAvailable actions:\n  get_task()";
 	expect(extractReceiptPayloadContext(stalledCard)).toEqual({
 		coveredTaskIds: ["t-789"],
 		hasInlineNext: true,
 	});
 });
 
-it("agentFeedback levels: compact eliminates self-echo, unnecessary [Capacity], [Org Hint], and [READY Δ]+[DECISIONS] stacking", () => {
-	const { team } = makeTeam(false);
+it("unified objective dashboard: eliminates self-echo, unnecessary [Capacity], [READY Δ]+[DECISIONS] stacking, and all soft hints", () => {
+	const { team } = makeTeam(true);
 	const now = 5_000_000;
-	const orgLoad: OrgLoadView = {
-		anchorId: "t-root",
-		depth: 0,
-		maxDepartmentDepth: 2,
-		directStaffCount: 7,
-		busyDirectStaffCount: 2,
-		activeWorktrees: 3,
-		pendingDecisions: 2,
-		overlappingScopes: 2,
-		activeDependencies: 1,
-		recentReworks: 2,
-	};
 
 	const singleAcceptTask: CapacityTaskView = {
 		taskId: "t-123",
@@ -110,19 +81,17 @@ it("agentFeedback levels: compact eliminates self-echo, unnecessary [Capacity], 
 		deliveredAt: now - 5_000,
 	};
 
-	// 1) compact on single [ACCEPT] card with no other open tasks -> 0 bytes footer!
-	const compactSingle = planCapacityFooter({
+	// 1) Solo [ACCEPT] receipt with no other open tasks -> 0 bytes footer (no echo, no unnecessary [Capacity], no [Hint])
+	const soloAccept = planCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [singleAcceptTask],
-		orgLoad,
-		feedback: "compact",
 		payloadContext: { coveredTaskIds: ["t-123"], hasInlineNext: true },
 		now,
 	});
-	expect(compactSingle.footer).toBe("");
+	expect(soloAccept.footer).toBe("");
 
-	// 2) compact when a SECOND uncovered task exists -> omits t-123 echo, surfaces ONLY t-124 + compact [Capacity], hides [Org Hint]
+	// 2) Second uncovered task exists -> omits t-123 echo, surfaces ONLY t-124 + [Capacity], zero soft hints
 	const secondAcceptTask: CapacityTaskView = {
 		taskId: "t-124",
 		target: "lin",
@@ -135,107 +104,64 @@ it("agentFeedback levels: compact eliminates self-echo, unnecessary [Capacity], 
 		createdAt: now - 40_000,
 		deliveredAt: now - 10_000,
 	};
-	const compactSecond = planCapacityFooter({
+	const withSibling = planCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [singleAcceptTask, secondAcceptTask],
-		orgLoad,
-		feedback: "compact",
 		payloadContext: { coveredTaskIds: ["t-123"], hasInlineNext: true },
 		now,
 	});
-	expect(compactSecond.footer).toContain("[Capacity]");
-	expect(compactSecond.footer).toContain("t-124");
-	expect(compactSecond.footer).not.toContain("t-123");
-	expect(compactSecond.footer).not.toContain("[Org Hint]");
-	expect(compactSecond.footer).not.toContain("[Next]");
+	expect(withSibling.footer).toContain("[Capacity]");
+	expect(withSibling.footer).toContain("t-124");
+	expect(withSibling.footer).not.toContain("t-123");
+	expect(withSibling.footer).not.toContain("[Hint]");
+	expect(withSibling.footer).not.toContain("[Org Hint]");
+	expect(withSibling.footer).not.toContain("[Next]");
 
-	// 3) compact on batched wake (mergedCount: 2) -> renders [DECISIONS], drops duplicate [READY]
-	const compactBatch = planCapacityFooter({
+	// 3) Batched wake (mergedCount: 2) -> renders [DECISIONS], drops duplicate [READY] / [READY Δ]
+	const batched = planCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [singleAcceptTask, secondAcceptTask],
 		mergedCount: 2,
-		feedback: "compact",
 		now,
 	});
-	expect(compactBatch.footer).toContain("[DECISIONS]");
-	expect(compactBatch.footer).not.toContain("[READY]");
-	expect(compactBatch.footer).not.toContain("[READY Δ]");
+	expect(batched.footer).toContain("[DECISIONS]");
+	expect(batched.footer).not.toContain("[READY]");
+	expect(batched.footer).not.toContain("[READY Δ]");
+	expect(batched.footer).not.toContain("[Hint]");
 
-	// 4) normal keeps [Capacity], [READY], and [Org Hint]
-	const normalFooter = planCapacityFooter({
-		owner: "boss",
-		team,
-		tasks: [singleAcceptTask],
-		orgLoad,
-		feedback: "normal",
-		now,
-	});
-	expect(normalFooter.footer).toContain("[Capacity]");
-	expect(normalFooter.footer).toContain("[READY]");
-	expect(normalFooter.footer).toContain("[Org Hint]");
-
-	// 5) minimal drops [Capacity]/[READY]/[Hint]/[Org Hint]/[Next] but STILL emits L1 [Tail-alert]
+	// 4) L1 [Tail-alert] always surfaces alongside [Capacity] when an overdue accept edge fires
 	const longWaitingAccept: CapacityTaskView = {
 		...singleAcceptTask,
 		reworkCount: 1,
 		deliveredAt: now - 10 * 60_000,
 	};
-	const minimalAlert = planCapacityFooter({
+	const alertPlan = planCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [longWaitingAccept],
-		orgLoad,
-		feedback: "minimal",
+		payloadContext: { coveredTaskIds: ["t-123"] },
 		now,
 	});
-	expect(minimalAlert.footer).toContain("[Tail-alert]");
-	expect(minimalAlert.footer).not.toContain("[Capacity]");
-	expect(minimalAlert.footer).not.toContain("[READY]");
-	expect(minimalAlert.footer).not.toContain("[Org Hint]");
+	expect(alertPlan.footer).toContain("[Tail-alert]");
+	expect(alertPlan.footer).toContain("[Capacity]");
+	expect(alertPlan.footer).not.toContain("[Hint]");
 
-	// 6) verbose forces full [Capacity] + [READY] even on identical repeated delta wakes
+	// 5) forceFull refreshes full [Capacity] + [READY] even on identical delta wakes, still with zero soft hints
 	const delta = new FooterDeltaTracker();
-	const v1 = planCapacityFooter({ owner: "boss", team, tasks: [singleAcceptTask], deltaTracker: delta, feedback: "verbose", now });
+	const v1 = planCapacityFooter({ owner: "boss", team, tasks: [singleAcceptTask], deltaTracker: delta, now });
 	v1.commit();
-	const v2 = planCapacityFooter({ owner: "boss", team, tasks: [singleAcceptTask], deltaTracker: delta, feedback: "verbose", now: now + 5_000 });
+	const v2 = planCapacityFooter({
+		owner: "boss",
+		team,
+		tasks: [singleAcceptTask],
+		deltaTracker: delta,
+		forceFull: true,
+		now: now + 5_000,
+	});
 	expect(v2.footer).toContain("[Capacity]");
 	expect(v2.footer).toContain("[READY]");
-});
-
-it("compact keeps purely objective dashboard (silences soft Reviewer [Hint]), while normal opts into Reviewer [Hint]", () => {
-	const { team } = makeTeam(true);
-	const now = 6_000_000;
-	const deliveredWt: CapacityTaskView = {
-		taskId: "t-201",
-		target: "chen",
-		assigner: "boss",
-		state: "pending_review",
-		title: "Auth refactor",
-		reportedDone: true,
-		deliverableVersion: 1,
-		hasWorktree: true,
-		createdAt: now - 30_000,
-		deliveredAt: now - 2_000,
-	};
-	const compactReview = planCapacityFooter({
-		owner: "boss",
-		team,
-		tasks: [deliveredWt],
-		feedback: "compact",
-		payloadContext: { coveredTaskIds: ["t-201"] },
-		now,
-	});
-	expect(compactReview.footer).toBe("");
-
-	const normalReview = planCapacityFooter({
-		owner: "boss",
-		team,
-		tasks: [deliveredWt],
-		feedback: "normal",
-		now,
-	});
-	expect(normalReview.footer).toContain("[Capacity]");
-	expect(normalReview.footer).toContain("[Hint] Idle reviewer capacity (yu)");
+	expect(v2.footer).not.toContain("[Hint]");
+	expect(v2.footer).not.toContain("[Org Hint]");
 });

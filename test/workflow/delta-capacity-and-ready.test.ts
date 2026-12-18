@@ -133,7 +133,7 @@ it("delta footer: omits unchanged [Capacity]/[READY], emits compact [READY delta
 		},
 	];
 
-	// 1) First wake: full compact [Capacity] + full [READY] + [Hint]
+	// 1) First wake: full compact [Capacity] + full [READY] (zero soft [Hint])
 	const wake1 = buildCapacityFooter({
 		owner: "boss",
 		team,
@@ -146,7 +146,7 @@ it("delta footer: omits unchanged [Capacity]/[READY], emits compact [READY delta
 	expect(wake1).not.toContain("awaiting_acceptance:");
 	expect(wake1).not.toContain("reviewing:");
 	expect(wake1).toContain("\n[READY]\nACCEPT (1)\n  t-101  bai  Fix approval parse  v1  wt:+44/-7  17 tests passed\nREVIEWING (1)\n  t-102  yan  Fix temp release  v1  chen \u00b7 1m0s");
-	expect(wake1).toContain("[Hint] Idle reviewer capacity (ning) while 1 delivered worktree(s) await acceptance");
+	expect(wake1).not.toContain("[Hint]");
 
 	// 2) Second wake 75 seconds later with IDENTICAL state (only ticking bg & reviewing durations changed):
 	//    [Capacity], [READY], and [Hint] are ALL omitted -> 0 bytes!
@@ -186,7 +186,7 @@ it("delta footer: omits unchanged [Capacity]/[READY], emits compact [READY delta
 	expect(wake3).toContain("  + ACCEPT  t-103  mu  Board validation  v1  wt:+35/-4");
 	expect(wake3).not.toContain("t-101");
 	expect(wake3).not.toContain("t-102");
-	expect(wake3).toContain("[Hint] Idle reviewer capacity (ning) while 2 delivered worktree(s) await acceptance");
+	expect(wake3).not.toContain("[Hint]");
 
 	// 4) Fourth wake: `chen` approves t-102 (REVIEWING -> ACCEPT with Review passed) and bg-1 finishes.
 	//    [Hint] does NOT re-fire because t-101 and t-103 were already hinted and t-102 is reviewed!
@@ -327,9 +327,9 @@ it("delta lease rollback: release() preserves pending baseline, delta, and [Hint
 	const firstAttempt = planCapacityFooter({ owner: "boss", team, tasks, now, deltaTracker: delta });
 	expect(firstAttempt.footer).toContain("[Capacity]");
 	expect(firstAttempt.footer).toContain("[READY]");
-	expect(firstAttempt.footer).toContain("[Hint] Idle reviewer capacity");
+	expect(firstAttempt.footer).not.toContain("[Hint]");
 
-	// Simulate send refusal: release() MUST roll back hint leases and leave baseline uncommitted
+	// Simulate send refusal: release() MUST leave baseline uncommitted so retry emits identical footer
 	firstAttempt.release();
 
 	const retryAttempt = planCapacityFooter({ owner: "boss", team, tasks, now: now + 1_000, deltaTracker: delta });
@@ -362,7 +362,7 @@ it("stripCapacityFooter and trace-extract handle delta-led, hint-led, and tail-a
 	});
 });
 
-it("footer token savings: steady-state delta wake is >75% shorter than full baseline on a 10-member team", () => {
+it("footer token savings: steady-state delta wake is >70% shorter than full baseline on a 10-member team", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-delta-savings-"));
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
@@ -424,7 +424,7 @@ it("footer token savings: steady-state delta wake is >75% shorter than full base
 
 	expect(unchangedDelta).toBe("");
 	expect(oneNewDelivery).toContain("[READY \u0394] B:0 \u00b7 A:5 \u00b7 R:0");
-	expect(oneNewDelivery.length).toBeLessThan(fullBaseline.length * 0.25);
+	expect(oneNewDelivery.length).toBeLessThan(fullBaseline.length * 0.3);
 });
 
 it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts queued completion receipt and suppresses duplicates; manager compaction resets delta baseline", async () => {
@@ -454,9 +454,16 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 		},
 	});
 	runtimes.push(rt);
-	rt.config.agentFeedback = "normal";
+	let releaseW1Task: (() => void) | undefined;
 	rt.pool.say = async () => {};
-	rt.pool.runTask = async () => ({ status: "done", text: "done" });
+	rt.pool.runTask = async (member) => {
+		if (member === "w1") {
+			await new Promise<void>((resolve) => {
+				releaseW1Task = resolve;
+			});
+		}
+		return { status: "done", text: "done" };
+	};
 	rt.pool.insert = async (member, text) => {
 		if (member === "dev-lead") managerInserts.push(text);
 		return "";
@@ -511,6 +518,7 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 	expect(bossPayloads.some((p) => p.includes("duplicate"))).toBe(false);
 
 	// 2) Manager delta baseline resets when manager emits a compressed turn_trace (compaction / bili compress)
+	const w1Task = await rt.createTask("w1", "Implement parser", "dev-lead");
 	const delivery = (
 		rt as unknown as {
 			delivery: {
@@ -522,6 +530,7 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 		kind: "report",
 		generation: 1,
 		escalate: false,
+		taskId: w1Task.taskId,
 		reportKind: "progress",
 		text: "first progress",
 	});
@@ -534,6 +543,7 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 		kind: "report",
 		generation: 1,
 		escalate: false,
+		taskId: w1Task.taskId,
 		reportKind: "progress",
 		text: "second progress",
 	});
@@ -559,10 +569,12 @@ it("bg_complete guard & runtime E2E: inspecting finished bg_task status evicts q
 		kind: "report",
 		generation: 1,
 		escalate: false,
+		taskId: w1Task.taskId,
 		reportKind: "progress",
 		text: "post-compact progress",
 	});
 	await new Promise((r) => setTimeout(r, 10));
 	expect(managerInserts).toHaveLength(3);
 	expect(managerInserts[2]).toContain("[Capacity]");
+	releaseW1Task?.();
 });

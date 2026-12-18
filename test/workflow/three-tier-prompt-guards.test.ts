@@ -159,20 +159,23 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		createdAt: now - 5_000,
 	};
 
-	// 1) Direct idle reviewer + delivered worktree -> emits `[Hint]` and round-trips stripCapacityFooter
+	// 1) Pure objective [Capacity] + [READY] footer (zero soft `[Hint]` coaching) and round-trips stripCapacityFooter
 	const withDirectReviewer = buildCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [deliveredWorktreeTask],
 		now,
 	});
-	expect(withDirectReviewer).toContain("[Hint] Idle reviewer capacity (r1) while 1 delivered worktree(s) await acceptance");
+	expect(withDirectReviewer).toContain("[Capacity]");
+	expect(withDirectReviewer).toContain("ACCEPT (1)");
+	expect(withDirectReviewer).not.toContain("[Hint]");
+	expect(withDirectReviewer).not.toContain("[Org Hint]");
 	const wrapped = appendCapacityFooter("Delivery body", { owner: "boss", team, tasks: [deliveredWorktreeTask], now });
 	expect(stripCapacityFooter(wrapped)).toBe("Delivery body");
 	expect(appendCapacityFooter(wrapped, { owner: "boss", team, tasks: [deliveredWorktreeTask], now })).toBe(wrapped);
 
-	// 2) When direct reviewer is busy, falls back to idle child review department name (never leaking leaf `qa-rev`!)
-	const deptOnlyHint = buildCapacityFooter({
+	// 2) Child department summary never leaks leaf `qa-rev` into Boss's footer
+	const deptFooter = buildCapacityFooter({
 		owner: "boss",
 		team,
 		tasks: [
@@ -181,10 +184,11 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		],
 		now,
 	});
-	expect(deptOnlyHint).toContain("[Hint] Idle reviewer capacity (qa) while 1 delivered worktree(s) await acceptance");
-	expect(deptOnlyHint).not.toContain("qa-rev");
+	expect(deptFooter).toContain("qa[");
+	expect(deptFooter).not.toContain("qa-rev");
+	expect(deptFooter).not.toContain("[Hint]");
 
-	// 3) When `[Tail-alert]` fires, `[Hint]` is suppressed to prevent stacking noise
+	// 3) `[Tail-alert]` fires objectively without any soft `[Hint]`
 	const withTailAlert = buildCapacityFooter({
 		owner: "boss",
 		team,

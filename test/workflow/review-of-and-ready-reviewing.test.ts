@@ -209,7 +209,7 @@ it("capacity & READY queue move active reviewOf subjects into REVIEWING, suppres
 	expect(footerRejected).not.toContain("[Hint]");
 	expect(footerRejected).not.toContain("[Tail-alert]");
 
-	// 4) Stale v2 verdict is ignored once worker delivers v3 -> unreviewed ACCEPT + idle reviewer Hint returns
+	// 4) Stale v2 verdict is ignored once worker delivers v3 -> unreviewed ACCEPT returns (without soft [Hint])
 	const v3Tasks: CapacityTaskView[] = [
 		{
 			...rejectedTasks[0]!,
@@ -223,7 +223,8 @@ it("capacity & READY queue move active reviewOf subjects into REVIEWING, suppres
 	expect(readyV3).not.toContain("BLOCKED (");
 	expect(readyV3).not.toContain("changes required");
 	const footerV3 = buildCapacityFooter({ owner: "boss", team, tasks: v3Tasks, now });
-	expect(footerV3).toContain("[Hint] Idle reviewer capacity");
+	expect(footerV3).toContain("ACCEPT (1)");
+	expect(footerV3).not.toContain("[Hint]");
 });
 
 it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWING, auto-closes on deliver with verdict, and clears verdict on rework", async () => {

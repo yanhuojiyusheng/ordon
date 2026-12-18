@@ -7,7 +7,7 @@
  */
 
 import { actingSuperiorOfDepartment, childDepartments } from "../team/department.js";
-import type { AgentFeedbackLevel, Department, Member, Team } from "../team/types.js";
+import type { Department, Member, Team } from "../team/types.js";
 import { compactAcceptanceEvidence, type TaskAcceptanceState } from "./acceptance.js";
 import { extractTaskGoal } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
@@ -168,60 +168,7 @@ export interface CapacityBgTaskView {
 	tainted?: boolean;
 }
 
-export interface RootExplorerOpportunityView {
-	rootTaskId: string;
-	rootTitle?: string;
-	/** Completed (`done`) non-boss, non-explorer staff tasks under this root. */
-	completedStaffTasks: number;
-	/** Completed formal `reviewOf` tasks under this root. */
-	completedReviews: number;
-	/** Distinct top-level repository modules touched across completed/delivered tasks under this root. */
-	touchedModulesCount: number;
-	/** Cumulative rework count across tasks under this root. */
-	totalReworks: number;
-	/** Maximum rework count observed on any single task under this root. */
-	maxSingleTaskReworks: number;
-	/** Count of open or completed explorer tasks under this root (> 0 permanently suppresses the hint). */
-	explorerTasksCount: number;
-	/** Count of still-open (`active`/`queued`/`pending_review`) staff tasks under this root. */
-	openStaffTasks: number;
-}
-
-export interface OrgLoadGroupSuggestion {
-	/** Suggested functional/module group label (e.g. `"Quality"`, `"workflow"`). */
-	label: string;
-	/** Direct member names in this suggested group (always >= 2). */
-	members: string[];
-	/** Concise factual basis (e.g. `"2 review/explorer"`, `"4 workflow tasks"`). */
-	reason: string;
-}
-
-export interface OrgLoadView {
-	/** Active root/parent task ID anchoring per-phase edge deduplication (or `"global"` when no root task is active). */
-	anchorId: string;
-	/** Current department depth of `owner` (0 for boss). */
-	depth: number;
-	/** Configured `maxDepartmentDepth` ceiling. */
-	maxDepartmentDepth: number;
-	/** Count of direct non-manager reports under `owner`. */
-	directStaffCount: number;
-	/** Count of direct non-manager reports currently busy. */
-	busyDirectStaffCount: number;
-	/** Open unmerged isolated task worktrees belonging to direct reports. */
-	activeWorktrees: number;
-	/** Direct tasks currently awaiting owner decision (`pending_review` + blocked). */
-	pendingDecisions: number;
-	/** Count of write-scope / touched-file conflict pairs across direct active/unmerged write tasks. */
-	overlappingScopes: number;
-	/** Open direct tasks with explicit `dependsOn` or `waitingDependency`. */
-	activeDependencies: number;
-	/** Cumulative rework count under the active root/parent task. */
-	recentReworks: number;
-	/** Optional deterministic grouping suggestions (only clusters with >= 2 direct members). */
-	suggestedGroups?: OrgLoadGroupSuggestion[];
-}
-
-/** Context extracted from an outbound receipt body so compact footers never echo tasks or `[next]` hints already shown above. */
+/** Context extracted from an outbound receipt body so footers never echo tasks or `[next]` lines already shown above. */
 export interface ReceiptPayloadContext {
 	/** Task IDs already featured as primary cards/headers inside the receipt body. */
 	coveredTaskIds?: readonly string[];
@@ -257,23 +204,17 @@ export interface CapacityInput {
 	pending?: ReadonlyMap<string, PendingJobView>;
 	/** Currently running `bg_task`s owned by `owner` (surfaced as a compact chip on `[Capacity]`). */
 	runningBgTasks?: ReadonlyArray<CapacityBgTaskView>;
-	/** Optional active-root summary used to emit a soft, edge-deduplicated Explorer fresh-eyes acceptance `[Hint]`. */
-	explorerOpportunity?: RootExplorerOpportunityView;
-	/** Optional coordination-load summary used to emit a soft, edge-deduplicated `[Org Hint]` before static span caps hit. */
-	orgLoad?: OrgLoadView;
 	/** True when a member is stopping or paused/suspended and therefore unavailable for immediate dispatch. */
 	isUnavailable?: (memberName: string) => boolean;
 	now?: number;
 	alertTracker?: TailAlertTracker;
-	/** Optional per-owner delta tracker enabling compact incremental `[READY Δ]`, unchanged `[Capacity]` omission, and `[Hint]` edge dedupe. */
+	/** Optional per-owner delta tracker enabling incremental `[READY Δ]` and unchanged `[Capacity]` omission. */
 	deltaTracker?: FooterDeltaTracker;
 	/** When `true`, bypass delta omission and emit a complete `[Capacity]` + `[READY]` snapshot (still updating the tracker baseline on commit). */
 	forceFull?: boolean;
-	/** Number of notifications merged into this outbound wake (`>= 2` triggers compact `[DECISIONS]` summary attachment). */
+	/** Number of notifications merged into this outbound wake (`>= 2` triggers `[DECISIONS]` summary attachment). */
 	mergedCount?: number;
-	/** Model-facing feedback density (`minimal` | `compact` | `normal` | `verbose`). Defaults to `"normal"` when omitted in standalone calls; runtime passes `config.agentFeedback` (`"compact"` default). */
-	feedback?: AgentFeedbackLevel;
-	/** Optional outbound receipt body context used under `compact` to suppress self-echoing the same task/action. */
+	/** Optional outbound receipt body context used to suppress self-echoing tasks already shown in the receipt and gate `[Capacity]` to active scheduling context. */
 	payloadContext?: ReceiptPayloadContext;
 }
 
@@ -504,17 +445,14 @@ interface OwnerFooterBaseline {
 }
 
 /**
- * Per-runtime incremental delta & `[Hint]` edge-dedupe tracker for outbound Boss/Manager footers.
+ * Per-runtime incremental delta tracker for outbound Boss/Manager footers.
  *
  * Uses commit-on-send semantics (mirroring `TailAlertTracker`): planning a footer never mutates the committed
- * baseline, and `[Hint]` edges are protected by a short in-flight lease that is confirmed on `commit()` or released
- * on `release()` so failed/refused sends never drop deltas or hints. Call `reset(owner)` on compaction or session-tree
+ * baseline until `commit()` is called after delivery succeeds. Call `reset(owner)` on compaction or session-tree
  * switches so the next wake emits a fresh complete snapshot.
  */
 export class FooterDeltaTracker {
 	private readonly baselines = new Map<string, OwnerFooterBaseline>();
-	private readonly seenHintEdges = new Set<string>();
-	private readonly hintLeases = new Map<string, number>();
 
 	getBaseline(owner: string): OwnerFooterBaseline | undefined {
 		return this.baselines.get(owner);
@@ -528,64 +466,17 @@ export class FooterDeltaTracker {
 		this.baselines.set(owner, baseline);
 	}
 
-	private hintLeaseHeld(key: string, now: number): boolean {
-		const armedAt = this.hintLeases.get(key);
-		if (armedAt === undefined) return false;
-		if (now - armedAt < TAIL_ALERT_LEASE_MS) return true;
-		this.hintLeases.delete(key);
-		return false;
-	}
-
-	/** Reserve leases for all not-yet-seen `[Hint]` edges in `keys`. Returns the newly reserved keys, or empty if all were already seen/leased. */
-	reserveHintEdges(keys: readonly string[], now: number): Array<{ key: string; token: number }> {
-		const reserved: Array<{ key: string; token: number }> = [];
-		for (const key of keys) {
-			if (this.seenHintEdges.has(key) || this.hintLeaseHeld(key, now)) continue;
-			this.hintLeases.set(key, now);
-			reserved.push({ key, token: now });
-		}
-		return reserved;
-	}
-
-	confirmHintEdges(entries: ReadonlyArray<{ key: string; token: number }>): void {
-		for (const { key, token } of entries) {
-			if (this.hintLeases.get(key) !== token) continue;
-			this.hintLeases.delete(key);
-			if (this.seenHintEdges.has(key)) continue;
-			if (this.seenHintEdges.size >= MAX_TRACKED_ALERTS) {
-				const oldest = this.seenHintEdges.values().next();
-				if (!oldest.done) this.seenHintEdges.delete(oldest.value);
-			}
-			this.seenHintEdges.add(key);
-		}
-	}
-
-	releaseHintEdges(entries: ReadonlyArray<{ key: string; token: number }>): void {
-		for (const { key, token } of entries) {
-			if (this.hintLeases.get(key) === token) this.hintLeases.delete(key);
-		}
-	}
-
-	/** Drop one owner's baseline & hint history (e.g. after compaction/branch switch), or clear all owners when omitted. */
+	/** Drop one owner's baseline (e.g. after compaction/branch switch), or clear all owners when omitted. */
 	reset(owner?: string): void {
 		if (owner === undefined) {
 			this.clear();
 			return;
 		}
 		this.baselines.delete(owner);
-		const prefix = `${owner}\0`;
-		for (const key of [...this.seenHintEdges]) {
-			if (key.startsWith(prefix)) this.seenHintEdges.delete(key);
-		}
-		for (const key of [...this.hintLeases.keys()]) {
-			if (key.startsWith(prefix)) this.hintLeases.delete(key);
-		}
 	}
 
 	clear(): void {
 		this.baselines.clear();
-		this.seenHintEdges.clear();
-		this.hintLeases.clear();
 	}
 }
 
@@ -2076,10 +1967,9 @@ function normalizeCapacityTasks(input: CapacityInput): CapacityTaskView[] {
 export function planCapacityFooter(input: CapacityInput): { footer: string; commit: () => void; release: () => void } {
 	const noop = () => {};
 	const { owner, team, alertTracker, deltaTracker } = input;
-	const feedback: AgentFeedbackLevel = input.feedback ?? "normal";
-	const forceFull = Boolean(input.forceFull) || feedback === "verbose";
+	const forceFull = Boolean(input.forceFull);
 	const coveredSet =
-		feedback === "compact" && !forceFull && input.payloadContext?.coveredTaskIds?.length
+		!forceFull && input.payloadContext?.coveredTaskIds?.length
 			? new Set(input.payloadContext.coveredTaskIds)
 			: undefined;
 	const now = input.now ?? Date.now();
@@ -2116,12 +2006,9 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				reviewing: readyRows.reviewing.filter((r) => !coveredSet.has(r.taskId)),
 			}
 		: readyRows;
-	const rawReadyBlock =
-		feedback === "minimal"
-			? ""
-			: prevBaseline
-				? renderReadyDeltaBlock(readyRows, prevBaseline.readyItems, READY_FOOTER_MAX_ROWS, coveredSet)
-				: renderReadyBlock(displayReadyRows, READY_FOOTER_MAX_ROWS, false);
+	const rawReadyBlock = prevBaseline
+		? renderReadyDeltaBlock(readyRows, prevBaseline.readyItems, READY_FOOTER_MAX_ROWS, coveredSet)
+		: renderReadyBlock(displayReadyRows, READY_FOOTER_MAX_ROWS, false);
 
 	// 4) Evaluate role-aware, edge/cooldown-gated `[Tail-alert]`
 	const directIdleWorkers = directBuckets.worker.idle;
@@ -2375,204 +2262,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		}
 	}
 
-	// 5) Contextual on-demand `[Hint]` (suppressed whenever a higher-priority `[Tail-alert]` already fires,
-	// and edge-deduplicated per unreviewed worktree deliverable version when `deltaTracker` is supplied):
-	// surface idle reviewer capacity directly when delivered worktrees are waiting for acceptance.
-	let hintLine = "";
-	let hintReserved: Array<{ key: string; token: number }> = [];
-	const deliveredWorktrees = awaitingAcceptance.filter(
-		(t) => {
-			const acc = liveAcceptanceStateOf(t);
-			return (
-				!isFailedPendingReview(t) &&
-				!t.worktreeConflict?.trim() &&
-				!liveReviewVerdictOf(t) &&
-				acc?.stage !== "blocked" &&
-				acc?.reviewDecision !== "exempt" &&
-				acc?.reviewDecision !== "skipped" &&
-				Boolean(t.hasWorktree || t.deliverableDiffStat)
-			);
-		},
-	);
-	const allowSoftHints = feedback === "normal" || feedback === "verbose";
-	let reviewerHintApplicable = false;
-	if (allowSoftHints && !alertLine && deliveredWorktrees.length > 0) {
-		const directIdleReviewers = [
-			...directBuckets.reviewer.idle,
-			...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.reviewer.idle),
-		];
-		const idleReviewDepts = childSummaries.filter(
-			(s) =>
-				Boolean(s.managerName) &&
-				!s.managerUnavailable &&
-				s.buckets.reviewer.idle.length > 0 &&
-				s.totalBusyStaff === 0 &&
-				s.leafActiveTasks.length === 0,
-		);
-		const reviewerRef =
-			directIdleReviewers.length > 0
-				? formatNameSample(directIdleReviewers, 3)
-				: idleReviewDepts.length > 0
-					? formatNameSample(
-							idleReviewDepts.map((s) => s.dept.name),
-							2,
-						)
-					: "";
-		if (reviewerRef) {
-			reviewerHintApplicable = true;
-			const hintKeys = deliveredWorktrees.map(
-				(t) => `${owner}\0hint\0${t.taskId}:v${t.deliverableVersion ?? 0}:r${t.reworkCount ?? 0}`,
-			);
-			const shouldEmitHint = !deltaTracker
-				? true
-				: (hintReserved = deltaTracker.reserveHintEdges(hintKeys, now)).length > 0;
-			if (shouldEmitHint) {
-				hintLine = `[Hint] Idle reviewer capacity (${reviewerRef}) while ${deliveredWorktrees.length} delivered worktree(s) await acceptance — dispatch independent review or finish_task({ ..., merge: true }) if already verified.`;
-			}
-		}
-	}
-
-	// 5b) Explorer Opportunity `[Hint]` (soft, objective, edge-deduplicated once per `(owner, rootTaskId, phase)`):
-	// never fires alongside a higher-priority `[Tail-alert]` or Reviewer `[Hint]`, and permanently suppresses once
-	// any explorer task is open or completed under the current root task.
-	let explorerHintApplicable = false;
-	if (
-		allowSoftHints &&
-		!alertLine &&
-		!reviewerHintApplicable &&
-		!hintLine &&
-		input.explorerOpportunity &&
-		input.explorerOpportunity.explorerTasksCount === 0
-	) {
-		const opp = input.explorerOpportunity;
-		const directIdleExplorers = [
-			...directBuckets.explorer.idle,
-			...childSummaries.filter((s) => !s.managerName).flatMap((s) => s.directVacantBuckets.explorer.idle),
-		];
-		const idleExplorerDepts = childSummaries.filter(
-			(s) =>
-				Boolean(s.managerName) &&
-				!s.managerUnavailable &&
-				s.buckets.explorer.idle.length > 0 &&
-				s.totalBusyStaff === 0 &&
-				s.leafActiveTasks.length === 0,
-		);
-		const totalExplorersInScope =
-			directBuckets.explorer.idle.length +
-			directBuckets.explorer.busy.length +
-			childSummaries.reduce(
-				(sum, s) => sum + s.buckets.explorer.idle.length + s.buckets.explorer.busy.length,
-				0,
-			);
-		const hasIdleExplorer = directIdleExplorers.length > 0 || idleExplorerDepts.length > 0;
-		const converged = opp.openStaffTasks === 0;
-		const convergedQualifies =
-			converged &&
-			((opp.completedStaffTasks >= 3 && opp.touchedModulesCount >= 3) ||
-				opp.completedStaffTasks >= 5 ||
-				opp.totalReworks >= 2 ||
-				opp.completedReviews >= 2);
-		const noExplorerConvergedQualifies =
-			converged &&
-			((opp.completedStaffTasks >= 3 && opp.touchedModulesCount >= 3) ||
-				opp.completedStaffTasks >= 5 ||
-				opp.totalReworks >= 2);
-		const milestoneQualifies =
-			!converged &&
-			hasIdleExplorer &&
-			opp.completedStaffTasks >= 3 &&
-			((opp.completedStaffTasks >= 4 && opp.touchedModulesCount >= 3) ||
-				opp.maxSingleTaskReworks >= 2 ||
-				opp.completedReviews >= 3);
-
-		const phase =
-			hasIdleExplorer && convergedQualifies
-				? "converged"
-				: hasIdleExplorer && milestoneQualifies
-					? "milestone"
-					: totalExplorersInScope === 0 && noExplorerConvergedQualifies
-						? "converged-hire"
-						: undefined;
-
-		if (phase) {
-			explorerHintApplicable = true;
-			const edgeKey = `${owner}\0explorer-hint\0${opp.rootTaskId}:${phase}`;
-			const shouldEmitExplorerHint = !deltaTracker
-				? true
-				: (hintReserved = deltaTracker.reserveHintEdges([edgeKey], now)).length > 0;
-			if (shouldEmitExplorerHint) {
-				const statParts: string[] = [
-					`${opp.completedStaffTasks} done${opp.touchedModulesCount >= 2 ? ` across ${opp.touchedModulesCount} modules` : ""}`,
-				];
-				if (opp.completedReviews > 0) statParts.push(`${opp.completedReviews} review(s)`);
-				if (opp.totalReworks >= 2) statParts.push(`${opp.totalReworks} reworks`);
-				statParts.push("0 explorer");
-				const statsText = statParts.join(", ");
-				if (directIdleExplorers.length > 0) {
-					const explorerRef = formatNameSample(directIdleExplorers, 2);
-					const primaryTarget = directIdleExplorers[0]!;
-					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer: ${explorerRef}; consider create_task({ target: "${primaryTarget}", options: { independent: true }, goal: "..." }) before final delivery.`;
-				} else if (idleExplorerDepts.length > 0) {
-					const deptRef = formatNameSample(
-						idleExplorerDepts.map((s) => s.dept.name),
-						2,
-					);
-					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}) — idle explorer in ${deptRef}; consider an independent acceptance pass before final delivery.`;
-				} else {
-					hintLine = `[Hint] Fresh-eyes acceptance opportunity (root ${opp.rootTaskId}: ${statsText}; no explorer on roster) — consider hiring a temporary explorer for independent acceptance before final delivery.`;
-				}
-			}
-		}
-	}
-
-	// 5c) Coordination-load `[Org Hint]` (soft, purely structural, edge-deduplicated once per `(owner, anchorId)`):
-	// yields to `[Tail-alert]`, Reviewer `[Hint]`, and Explorer `[Hint]`, and fires before static 10-person span caps
-	// when parallel worktrees, pending decisions, scope overlaps, dependencies, or reworks push direct coordination load high.
-	if (
-		allowSoftHints &&
-		!alertLine &&
-		!reviewerHintApplicable &&
-		!explorerHintApplicable &&
-		!hintLine &&
-		input.orgLoad
-	) {
-		const load = input.orgLoad;
-		const canSubdivide = load.depth < load.maxDepartmentDepth && load.directStaffCount >= 4;
-		const highParallelLoad =
-			load.directStaffCount >= 5 &&
-			(load.activeWorktrees >= 3 || load.pendingDecisions >= 3 || load.overlappingScopes >= 2);
-		const highCoordinationLoad =
-			load.directStaffCount >= 4 && (load.recentReworks >= 3 || load.activeDependencies >= 3);
-		const wideSpanEarly = load.directStaffCount >= 7;
-		if (canSubdivide && (highParallelLoad || highCoordinationLoad || wideSpanEarly)) {
-			const edgeKey = `${owner}\0org-hint\0${load.anchorId}`;
-			const shouldEmitOrgHint = !deltaTracker
-				? true
-				: (hintReserved = deltaTracker.reserveHintEdges([edgeKey], now)).length > 0;
-			if (shouldEmitOrgHint) {
-				const metricParts: string[] = [`direct ${load.directStaffCount}`];
-				if (load.activeWorktrees > 0) metricParts.push(`worktrees ${load.activeWorktrees}`);
-				if (load.pendingDecisions > 0) metricParts.push(`pending ${load.pendingDecisions}`);
-				if (load.overlappingScopes > 0) metricParts.push(`overlaps ${load.overlappingScopes}`);
-				if (load.activeDependencies > 0) metricParts.push(`deps ${load.activeDependencies}`);
-				if (load.recentReworks > 0) metricParts.push(`reworks ${load.recentReworks}`);
-				const deptNoun = isBoss ? "department" : "sub-department";
-				const header = `[Org Hint] High coordination load (${metricParts.join(" · ")}) — consider grouping related work into a ${deptNoun} via dept({ action: "create", name, hireManager, members }).`;
-				const groups = (load.suggestedGroups ?? [])
-					.filter((g) => g.members.length >= 2)
-					.slice(0, 3);
-				if (groups.length > 0) {
-					const groupText = groups
-						.map((g) => `${g.label} (${g.members.slice(0, 4).join(", ")}${g.members.length > 4 ? `, +${g.members.length - 4}` : ""} · ${g.reason})`)
-						.join(" | ");
-					hintLine = `${header}\n  Suggested: ${groupText}`;
-				} else {
-					hintLine = header;
-				}
-			}
-		}
-	}
-
 	const totalBusyInScope =
 		directBuckets.worker.busy.length +
 		directBuckets.reviewer.busy.length +
@@ -2594,24 +2283,24 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		hasNewlyIdle ||
 		readyRows.blocked.length > 0 ||
 		unreviewedAcceptCount > 0 ||
-		Boolean(alertLine) ||
-		Boolean(hintLine);
+		Boolean(alertLine);
+	// Outbound receipt decorations (`payloadContext` supplied) omit `[Capacity]` when there is no active scheduling
+	// context (e.g. a solo finished delivery with zero other open tasks). Standalone snapshot callers without
+	// `payloadContext` keep emitting `[Capacity]` on every change or `forceFull`.
 	const allowCapacityLine =
-		feedback === "minimal"
-			? false
-			: feedback === "compact"
-				? Boolean(
-						forceFull ||
-							alertLine ||
-							uncoveredBlockedCount > 0 ||
-							(capacityChanged && (uncoveredAcceptCount > 0 || totalBusyInScope > 0 || hasRunningBg)),
-					)
-				: capacityChanged;
+		input.payloadContext !== undefined
+			? Boolean(
+					forceFull ||
+						alertLine ||
+						uncoveredBlockedCount > 0 ||
+						(capacityChanged && (uncoveredAcceptCount > 0 || totalBusyInScope > 0 || hasRunningBg)),
+				)
+			: capacityChanged;
 	const capacityLine = allowCapacityLine ? renderCapacityLine(showIdleNames) : "";
 	const waitingDepsSig = readyRows.waitingDeps.map((w) => w.line).join("\n");
 	const waitingDepsChanged = !prevBaseline || waitingDepsSig !== prevBaseline.waitingDepsSig;
 	const waitingDepsBlock =
-		feedback !== "minimal" && readyRows.waitingDeps.length > 0 && (waitingDepsChanged || forceFull)
+		readyRows.waitingDeps.length > 0 && (waitingDepsChanged || forceFull)
 			? renderWaitingDependencyBlock(readyRows.waitingDeps, READY_FOOTER_MAX_ROWS)
 			: "";
 
@@ -2627,22 +2316,20 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		decisionsView.mergeReady.length + decisionsView.rework.length + decisionsView.needsDecision.length;
 	const mergedCount = input.mergedCount ?? 1;
 	const shouldShowDecisions =
-		feedback !== "minimal" &&
 		mergedCount >= 2 &&
 		actionableDecisionCount >= 1 &&
 		(!prevBaseline || decisionsView.signature !== prevBaseline.decisionsSig || forceFull);
 	const decisionsBlock = shouldShowDecisions
 		? renderDecisionsBlock(decisionsView, { maxRows: READY_FOOTER_MAX_ROWS, showWhenEmpty: false })
 		: "";
-	// In `compact`, `[DECISIONS]` already supersedes `[READY Δ]` for batched wakes so tasks are never listed twice.
-	const readyBlock = feedback === "compact" && decisionsBlock ? "" : rawReadyBlock;
+	// `[DECISIONS]` already supersedes `[READY]` / `[READY Δ]` for batched wakes so tasks are never listed twice.
+	const readyBlock = decisionsBlock ? "" : rawReadyBlock;
 
 	const footerLines: string[] = [];
 	if (capacityLine) footerLines.push(capacityLine);
 	if (readyBlock) footerLines.push(readyBlock);
 	if (decisionsBlock) footerLines.push(decisionsBlock);
 	if (waitingDepsBlock) footerLines.push(waitingDepsBlock);
-	if (hintLine) footerLines.push(hintLine);
 	if (alertLine) footerLines.push(alertLine);
 
 	const nextBaseline: OwnerFooterBaseline = {
@@ -2663,15 +2350,11 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	const commit = () => {
 		alertCommit();
 		if (deltaTracker) {
-			if (hintReserved.length > 0) deltaTracker.confirmHintEdges(hintReserved);
 			deltaTracker.commitBaseline(owner, nextBaseline);
 		}
 	};
 	const release = () => {
 		alertRelease();
-		if (deltaTracker && hintReserved.length > 0) {
-			deltaTracker.releaseHintEdges(hintReserved);
-		}
 	};
 
 	if (footerLines.length === 0) {

@@ -419,7 +419,6 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
@@ -478,7 +477,6 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 		expect((merged.match(/\[Capacity\]/g) ?? []).length).toBe(1);
 		expect(merged).toContain("W 0/3 (idle: w1, w2, w3)");
 		expect(merged).toContain("R 0/1 (idle: r1)");
-		expect(merged).toContain("ACCEPT (1)");
 		expect(merged).toContain(t1.taskId);
 		expect(merged).toContain(`[Tail-alert] ${t1.taskId} awaits your acceptance`);
 
@@ -1093,7 +1091,7 @@ it("tail-alert scheduling: Trigger C orphan task (missing target member) shares 
 	);
 });
 
-it("delta [Hint]: forceFull re-renders never re-emit an already-seen deliverable version", () => {
+it("forceFull re-renders refresh objective [Capacity] + [READY] without emitting any soft [Hint]", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-hint-forcefull-"));
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
@@ -1120,7 +1118,9 @@ it("delta [Hint]: forceFull re-renders never re-emit an already-seen deliverable
 		},
 	];
 	const first = planCapacityFooter({ owner: "boss", team, tasks, now: t0, deltaTracker: delta });
-	expect(first.footer).toContain("[Hint] Idle reviewer capacity");
+	expect(first.footer).toContain("[Capacity]");
+	expect(first.footer).toContain("[READY]");
+	expect(first.footer).not.toContain("[Hint]");
 	first.commit();
 
 	const forced1 = planCapacityFooter({ owner: "boss", team, tasks, now: t0 + 60_000, deltaTracker: delta, forceFull: true });
@@ -1166,7 +1166,6 @@ it("runtime tail-alert wake: a silent 15-minute stretch still pings the boss onc
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	// A member turn that never finishes: the task stays `active` with its `run.started` stamp, exactly like a long tail.
@@ -1450,7 +1449,6 @@ it("runtime tail-alert wake: a due wake that renders no alert retries at a bound
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -1505,7 +1503,6 @@ it("runtime tail-alert wake: a manager-dispatched task with no boss-bound messag
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -1544,7 +1541,6 @@ it("runtime tail-alert wake: a refused wake retries with backoff and leaves the 
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
@@ -1605,7 +1601,6 @@ it("runtime delivery: a refused boss delivery releases the alert lease so a late
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
@@ -1667,7 +1662,6 @@ it("runtime delivery: a failed manager insert and follow-up flush replay the han
 	saveTeam(paths, team);
 
 	const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-cap-handover", idleCoalesceMs: 0, deliverToBoss: () => true });
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 	// The manager rack is offline: every delivery to `dev-lead` fails, so both the direct receipt and the batched flush fall back
@@ -1791,7 +1785,6 @@ it("runtime tail-alert wake: defers while boss is running, skips auto-wake on ab
 			return true;
 		},
 	});
-	rt.config.agentFeedback = "normal";
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.runTask = () => new Promise(() => {});
