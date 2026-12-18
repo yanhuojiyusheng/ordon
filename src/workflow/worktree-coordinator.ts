@@ -1208,23 +1208,23 @@ export class WorktreeCoordinator {
 	 * Fail closed for manager permissions: allowed only when the department is clearly its own; refuse when ownership is unknown.
 	 */
 	resolveWorktreeDepartment(record: WorktreeRecord, team: Team, taskStore?: TaskStore): string | undefined {
-		if (record.department !== undefined) return record.department;
+		if (record.department !== undefined) return record.department.trim();
 		const lookupMemberDept = (name: string | undefined): string | undefined => {
 			if (!name) return undefined;
 			const active = team.members[name];
-			if (active) return active.department ?? "";
+			if (active) return (active.department ?? "").trim();
 			const recalled = team.recalls?.find((entry) => entry.name === name)?.member;
-			if (recalled) return recalled.department ?? "";
+			if (recalled) return (recalled.department ?? "").trim();
 			return undefined;
 		};
 		const taskRec = taskStore?.get(record.taskId);
 		if (taskRec) {
 			const dept = lookupMemberDept(taskRec.target) ?? taskRec.assignerDepartment;
-			if (dept !== undefined) return dept;
+			if (dept !== undefined) return dept.trim();
 		}
 		if (record.owner) {
 			const dept = lookupMemberDept(record.owner);
-			if (dept !== undefined) return dept;
+			if (dept !== undefined) return dept.trim();
 		}
 		const ownerSession = record.owner
 			? (team.members[record.owner]?.sessionFile ??
@@ -1243,7 +1243,7 @@ export class WorktreeCoordinator {
 					/^- member:\s*(\S+)/m.exec(raw) ??
 					/^- Author:\s*(?:.+?\()?\b([a-zA-Z0-9_-]+)(?:,\s*[a-z]+|\s*\([a-z]+\))\)?$/m.exec(raw);
 				const dept = lookupMemberDept(match?.[1]);
-				if (dept !== undefined) return dept;
+				if (dept !== undefined) return dept.trim();
 			} catch {
 				// Keep failing closed when the report cannot be read.
 			}
