@@ -146,6 +146,16 @@ describe("followUpOf helpers and dismissed findings normalization", () => {
 		const shuffled = existing.map((entry, index) => (index === 0 ? { ...entry, at: 100 } : entry));
 		const evictedByAt = mergeDismissedFindings(shuffled, [{ ref: "#33", reason: "new finding", at: 200 }]);
 		expect(evictedByAt!.map((entry) => entry.ref)).not.toContain("#2");
+
+		const oversizedIncoming = Array.from({ length: 40 }, (_, index) => ({
+			ref: `#in-${index + 1}`,
+			reason: `incoming ${index + 1}`,
+			at: index + 1,
+		}));
+		const bounded = mergeDismissedFindings(existing, oversizedIncoming);
+		expect(bounded).toHaveLength(32);
+		expect(bounded!.map((entry) => entry.ref)).not.toContain("#in-1");
+		expect(bounded!.map((entry) => entry.ref)).toContain("#in-40");
 	});
 });
 

@@ -129,14 +129,22 @@ export function mergeDismissedFindings(
 		byKey.set(key, item);
 	}
 	if (byKey.size > MAX_DISMISSED_FINDINGS) {
-		// Keep every newly supplied ref; when the bound is hit, evict the oldest unpinned entry so a new
-		// finding is never silently dropped just because the existing list was already full.
+		// Keep every newly supplied ref when possible; when the bound is hit, evict the oldest unpinned entry first so a
+		// new finding is never silently dropped just because the existing list was already full.
 		const overflow = byKey.size - MAX_DISMISSED_FINDINGS;
 		const candidates = [...byKey.entries()]
 			.map(([key, item], index) => ({ key, item, index }))
 			.filter((entry) => !incomingKeys.has(entry.key))
 			.sort((a, b) => (a.item.at ?? 0) - (b.item.at ?? 0) || a.index - b.index);
 		for (const entry of candidates.slice(0, overflow)) byKey.delete(entry.key);
+		// If `incoming` itself exceeds the cap, evict the oldest remaining entries so the list stays strictly bounded.
+		if (byKey.size > MAX_DISMISSED_FINDINGS) {
+			const remainingOverflow = byKey.size - MAX_DISMISSED_FINDINGS;
+			const remaining = [...byKey.entries()]
+				.map(([key, item], index) => ({ key, item, index }))
+				.sort((a, b) => (a.item.at ?? 0) - (b.item.at ?? 0) || a.index - b.index);
+			for (const entry of remaining.slice(0, remainingOverflow)) byKey.delete(entry.key);
+		}
 	}
 	const merged = [...byKey.values()];
 	return merged.length > 0 ? merged : undefined;
