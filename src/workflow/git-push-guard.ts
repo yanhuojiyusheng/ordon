@@ -40,6 +40,10 @@ const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O"]);
 /** Shell control keywords that can precede the command word in a segment (`then git push`, `do ...`, `! git push`). */
 const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")"]);
 const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
+/** Internal marker for a backslash-escaped `$`: shell-literal text, never a positional expansion. */
+const ESCAPED_DOLLAR_MARK = "\u0001";
+/** Internal marker for a `$` inside single quotes: shell-literal text that must never be expanded. */
+const SINGLE_QUOTED_DOLLAR_MARK = "\u0002";
 
 /** git global options that consume a following value (or an attached `=`/glued short-option value). */
 const GIT_GLOBAL_VALUE_OPTIONS = new Set([
@@ -127,9 +131,10 @@ function findAnsiCQuoteEnd(input: string, quoteIndex: number): number {
 
 /**
  * Decode bash `$'…'` ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn` octal, `\n\t\r`, `\\`, `\'`,
- * ...) for guard matching; unknown escapes keep both bytes the way bash does.
+ * ...) for guard matching; unknown escapes keep both bytes the way bash does. `echo -e` and `printf %b`
+ * also truncate output at `\c`, which callers request with `truncateAtC`.
  */
-function decodeAnsiCEscapes(content: string): string {
+function decodeAnsiCEscapes(content: string, options?: { truncateAtC?: boolean }): string {
 	let out = "";
 	for (let i = 0; i < content.length; i++) {
 		const ch = content[i]!;
@@ -157,6 +162,7 @@ function decodeAnsiCEscapes(content: string): string {
 			'"': '"',
 			"?": "?",
 		};
+		if (next === "c" && options?.truncateAtC === true) break;
 		if (simple[next] !== undefined) {
 			out += simple[next];
 			i += 1;
@@ -358,7 +364,8 @@ function tokenizeSegment(segment: string): string[] {
 					i++;
 					continue;
 				}
-				if (next === '"' || next === "\\" || next === "$" || next === "`") current += next;
+				if (next === "$") current += ESCAPED_DOLLAR_MARK;
+				else if (next === '"' || next === "\\" || next === "`") current += next;
 				else current += ch + next;
 				i++;
 				continue;
@@ -387,7 +394,7 @@ function tokenizeSegment(segment: string): string[] {
 				i++;
 				continue;
 			}
-			current += next;
+			current += next === "$" ? ESCAPED_DOLLAR_MARK : next;
 			inToken = true;
 			i++;
 			continue;
@@ -448,6 +455,208 @@ function joinShellTokens(tokens: readonly string[]): string {
 	return tokens.map((token) => `'${token.replace(/'/g, "'\\''")}'`).join(" ");
 }
 
+/** Best-effort output for trivial `echo`/`printf` substitutions so nested `-c` strings can be re-scanned. */
+function inferSubstitutionOutput(body: string): string | undefined {
+	const tokens = tokenizeSegment(body);
+	const command = tokens[0] === undefined ? undefined : commandBasename(tokens[0]);
+	if (command === "echo") {
+		let index = 1;
+		let interpretEscapes = false;
+		while (index < tokens.length && /^-[neE]+$/.test(tokens[index]!)) {
+			const cluster = tokens[index]!;
+			// Bash `echo` parses clustered short options left to right: `-Ee` ends escape-on, `-eE` off.
+			for (const letter of cluster.slice(1)) {
+				if (letter === "e") interpretEscapes = true;
+				else if (letter === "E") interpretEscapes = false;
+			}
+			index += 1;
+		}
+		const text = tokens.slice(index).join(" ");
+		return interpretEscapes ? decodeAnsiCEscapes(text, { truncateAtC: true }) : text;
+	}
+	if (command === "printf") {
+		let formatIndex = 1;
+		if (tokens[formatIndex] === "--") formatIndex += 1;
+		const format = tokens[formatIndex];
+		if (format === undefined) return undefined;
+		return renderPrintfFormat(format, tokens.slice(formatIndex + 1));
+	}
+	return undefined;
+}
+
+/**
+ * A full printf conversion: optional `N$` position, `[-+ #0]` flags, `*`/numeric width, optional `.*`/
+ * numeric precision, then the conversion character.
+ */
+const PRINTF_CONVERSION = /^%(?:(\d+)\$)?([-+ #0]*)(\*|\d+)?(?:\.(\*|\d+))?([sbqdiouxXfFeEgGc])/;
+
+/**
+ * Approximate POSIX/bash `printf`: the format string is reused until its arguments are exhausted, `%q`
+ * shell-quotes an argument, `%b` decodes escapes (truncating at `\c`), `%%` consumes nothing, and
+ * `N$` positions plus `*` width/precision consume the arguments real printf would consume. Unparsable
+ * conversions degrade to a literal `%` and consume nothing.
+ */
+function renderPrintfFormat(rawFormat: string, args: readonly string[]): string {
+	const format = decodeAnsiCEscapes(rawFormat, { truncateAtC: true });
+	let out = "";
+	let next = 0;
+	let highest = 0;
+	for (;;) {
+		const startNext = next;
+		const startHighest = highest;
+		let consumed = false;
+		let text = "";
+		for (let i = 0; i < format.length; i += 1) {
+			const ch = format[i]!;
+			if (ch !== "%") {
+				text += ch;
+				continue;
+			}
+			const rest = format.slice(i);
+			if (rest.startsWith("%%")) {
+				text += "%";
+				i += 1;
+				continue;
+			}
+			const match = PRINTF_CONVERSION.exec(rest);
+			if (match === null) {
+				// Unsupported or malformed: keep the literal `%` and consume no argument.
+				text += "%";
+				continue;
+			}
+			const matched = match[0]!;
+			const position = match[1];
+			const flags = match[2] ?? "";
+			const width = match[3];
+			const precision = match[4];
+			const conversion = match[5]!;
+			i += matched.length - 1;
+			let cursor = next;
+			let widthValue: number | undefined;
+			if (width === "*") {
+				// A `*` width takes its own argument, so the value comes from the argument after it.
+				const rawWidth = args[next];
+				if (rawWidth !== undefined) widthValue = Math.abs(Number.parseInt(rawWidth, 10));
+				cursor += 1;
+			} else if (width !== undefined) widthValue = Math.abs(Number.parseInt(width, 10));
+			if (precision === "*") cursor += 1;
+			const targetIndex = position === undefined ? cursor : Number.parseInt(position, 10) - 1;
+			if (position === undefined) next = cursor + 1;
+			const arg = args[targetIndex];
+			if (arg === undefined) continue;
+			consumed = true;
+			highest = Math.max(highest, targetIndex + 1);
+			let value: string;
+			if (conversion === "b") value = decodeAnsiCEscapes(arg, { truncateAtC: true });
+			else if (conversion === "q") value = joinShellTokens([arg]);
+			else value = arg;
+			// Left-aligned numeric width materializes padding *after* the value, which can separate
+			// words (`printf '%-10s%s' git push` prints `git       push`); keep that separator.
+			if (flags.includes("-") && widthValue !== undefined && Number.isFinite(widthValue)) {
+				const pad = widthValue - value.length;
+				if (pad > 0) value += " ".repeat(pad);
+			}
+			text += value;
+		}
+		out += text;
+		// Stop when nothing was consumed or when replaying the format would consume no *new* argument
+		// (`printf '%1$s' a b` re-reads the same position forever otherwise).
+		if (!consumed || highest >= args.length) break;
+		if (next === startNext && highest === startHighest) break;
+	}
+	return out;
+}
+
+/** Restore each substitution placeholder in segment order with its inferred output (or leave it when unknown). */
+function restoreSubstitutionPlaceholders(segments: readonly string[], substitutions: readonly string[]): string[] {
+	const outputs = substitutions.map(inferSubstitutionOutput);
+	let next = 0;
+	return segments.map((segment) => {
+		if (!segment.includes(SUBSTITUTION_PLACEHOLDER)) return segment;
+		const parts = segment.split(SUBSTITUTION_PLACEHOLDER);
+		let restored = parts[0]!;
+		for (let index = 1; index < parts.length; index += 1) {
+			const output = outputs[next];
+			next += 1;
+			restored += (output ?? SUBSTITUTION_PLACEHOLDER) + parts[index]!;
+		}
+		return restored;
+	});
+}
+
+/** Mask `$` inside single-quoted literal spans so positional expansion never touches them. */
+function maskSingleQuotedDollars(command: string): string {
+	let out = "";
+	let mode: 0 | 1 | 2 = 0;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		const next = command[i + 1];
+		if (mode === 1) {
+			if (ch === "'") {
+				mode = 0;
+				out += ch;
+			} else out += ch === "$" ? SINGLE_QUOTED_DOLLAR_MARK : ch;
+			continue;
+		}
+		if (mode === 2) {
+			if (ch === "\\") {
+				out += ch;
+				if (next !== undefined) {
+					out += next;
+					i += 1;
+				}
+				continue;
+			}
+			if (ch === '"') mode = 0;
+			out += ch;
+			continue;
+		}
+		if (ch === "'") {
+			mode = 1;
+			out += ch;
+			continue;
+		}
+		if (ch === '"') {
+			mode = 2;
+			out += ch;
+			continue;
+		}
+		if (ch === "\\") {
+			out += ch;
+			if (next !== undefined) {
+				out += next;
+				i += 1;
+			}
+			continue;
+		}
+		out += ch;
+	}
+	return out;
+}
+
+/** Substitute shell positional parameters (`$@`, `$*`, `$1`...) into a nested `-c` command string. */
+function expandShellPositionals(command: string, args: readonly string[]): string {
+	const positional = args.slice(1);
+	const quotedAll = positional.map((arg) => joinShellTokens([arg])).join(" ");
+	const quotedStar = joinShellTokens([positional.join(" ")]);
+	// A backslash-escaped `$` and any `$` inside single quotes are shell-literal text, never positional parameters
+	// (single-quoted `git \$1`, double-quoted `git \$1`, or `bash -c "git '$1'"`).
+	const masked = maskSingleQuotedDollars(command).replace(/\\\$/g, ESCAPED_DOLLAR_MARK);
+	let expanded = masked
+		.replace(/"\$\{?@\}?"/g, () => quotedAll)
+		.replace(/"\$\{?\*\}?"/g, () => quotedStar)
+		.replace(/\$\{?[@*]\}?/g, () => quotedAll);
+	expanded = expanded.replace(/\$\{(\d+)\}/g, (_match, digits: string) => {
+		const index = Number.parseInt(digits, 10);
+		return index === 0 ? (args[0] ?? "") : (positional[index - 1] ?? "");
+	});
+	expanded = expanded.replace(/\$(\d)/g, (_match, digit: string) => {
+		const index = Number.parseInt(digit, 10);
+		return index === 0 ? (args[0] ?? "") : (positional[index - 1] ?? "");
+	});
+	return expanded.replaceAll(SINGLE_QUOTED_DOLLAR_MARK, "$").replaceAll(ESCAPED_DOLLAR_MARK, "$");
+}
+
 /** Record an inline `git -c alias.<name>=<value>` config argument; the last assignment wins. */
 function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): void {
 	const eq = configArg.indexOf("=");
@@ -504,7 +713,14 @@ function gitTokensRunPush(
 	const aliasName = subcommand.toLowerCase();
 	const aliasValue = aliases.get(aliasName);
 	if (aliasValue === undefined) return false;
-	if (aliasValue.startsWith("!")) return commandContainsGitPush(aliasValue.slice(1));
+	if (aliasValue.startsWith("!")) {
+		const body = aliasValue.slice(1);
+		const trailing = tokens.slice(i + 1);
+		// git runs shell aliases as `sh -c '<body> "$@"' '<body>' <args...>`: the body sees the body as `$0` and every
+		// trailing argument as `$1...` in addition to git appending all trailing arguments to the body command line.
+		const expandedBody = expandShellPositionals(body, [body, ...trailing]);
+		return commandContainsGitPush(trailing.length > 0 ? `${expandedBody} ${joinShellTokens(trailing)}` : expandedBody);
+	}
 	if (activeAliases.has(aliasName) || depth >= MAX_GIT_ALIAS_DEPTH) return false;
 	const expanded = tokenizeSegment(aliasValue);
 	if (expanded.length === 0) return false;
@@ -898,15 +1114,14 @@ function segmentRunsGitPush(segment: string): boolean {
 	const commandWord = tokens[i];
 	if (commandWord === undefined) return false;
 	if (isShellExecutable(commandWord)) {
-		// A nested shell string (`bash -lc "git push"`) executes its argument as a command.
+		// A nested shell string (`bash -lc "git push"`) executes its argument as a command, with
+		// following tokens bound as positional parameters (`$0`, `$1`, `$@`).
 		for (let k = i + 1; k < tokens.length; k++) {
 			const token = tokens[k]!;
 			if (isDashCFlag(token)) {
 				const nested = tokens[k + 1];
 				if (nested === undefined) return false;
-				if (commandContainsGitPush(nested)) return true;
-				k += 1;
-				continue;
+				return commandContainsGitPush(expandShellPositionals(nested, tokens.slice(k + 2)));
 			}
 			if (SHELL_VALUE_OPTIONS.has(token)) {
 				k += 1;
@@ -926,7 +1141,7 @@ function commandContainsGitPush(input: string): boolean {
 	for (const substitution of substitutions) {
 		if (commandContainsGitPush(substitution)) return true;
 	}
-	for (const segment of segments) {
+	for (const segment of restoreSubstitutionPlaceholders(segments, substitutions)) {
 		if (segmentRunsGitPush(segment)) return true;
 	}
 	return false;

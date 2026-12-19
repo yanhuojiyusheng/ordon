@@ -109,6 +109,126 @@ it("guard blocks env assignments, wrapper prefixes, compound statements, nested 
 	}
 });
 
+it("guard blocks nested shell -c positional parameters and command substitution placeholders", () => {
+	const commands = [
+		"bash -c 'git \"$@\"' _ push",
+		"bash -c 'git $@' _ push",
+		"bash -c 'git \"$@\"' _ push origin main",
+		"sh -c 'git $1' _ push",
+		"bash -c 'git \"$1\"' _ push",
+		"bash -c 'git ${1}' _ push",
+		"bash -c 'git $0' push",
+		"bash -c 'git $2' _ _ push",
+		'bash -c "$(echo git) push"',
+		'bash -c "$(printf git) push"',
+		'bash -c "$(printf \'%s\' git) push"',
+		'bash -c "$(printf \'%b\' git) push"',
+		'bash -c "$(printf \'%b\' \'git push\')"' ,
+		'bash -c "$(printf \'%s \' git push)"',
+		'bash -c "$(printf \'%b \' git push)"',
+		'bash -c "$(printf -- \'%s \' git push)"',
+		'bash -c "$(printf \'%q %q\' git push)"',
+		'bash -c "$(echo -n git) push"',
+		'bash -c "`echo git` push"',
+		"bash -c '$(echo git) push'",
+		'bash -c "$(echo \'git push\')"',
+		"bash -c 'git -c alias.a=!git a push'",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+
+	const safeCommands = [
+		"bash -c 'git \"$@\"' _ status push",
+		"bash -c 'git \"$@\"' _ status",
+		"bash -c 'git status' _ push",
+		"bash -c 'git $1' _ status",
+		"bash -c 'git \"$*\"' _ push origin",
+		"bash -c 'echo \"$@\"' _ git push",
+		'bash -c "$(echo git) status"',
+		'bash -c "$(printf \'%b\' git) status"',
+		'bash -c "$(printf \'%s \' git status)"',
+		'bash -c "$(printf -- \'%s \' git status)"',
+		'bash -c "$(printf \'%q %q\' git status)"',
+		"bash -c \"git '$1'\" _ push",
+		"bash -c \"git '$@'\" _ push",
+		"bash -c 'git \\$1' _ push",
+		"bash -c \"git \\$1\" _ push",
+		'bash -c "$(echo status)"',
+		'bash -c "$(pwd)"',
+		'bash -c "$(git status)"',
+		"bash -c 'git \"$@\"' _ -c k=v status",
+	];
+	for (const command of safeCommands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks printf width/precision/positions and echo -e backslash payloads", () => {
+	const commands = [
+		`bash -c "$(printf '%10s' 'git') push"`,
+		`bash -c "$(printf '%-10s' 'git') push"`,
+		`bash -c "$(printf '%.10s' 'git push')"`,
+		`bash -c "$(printf '%1$s %2$s' git push)"`,
+		`bash -c "$(printf '%2$s %1$s' push git)"`,
+		`bash -c "$(printf '%5$s' a b c d 'git push')"`,
+		`bash -c "$(printf '%*s' 10 'git') push"`,
+		`bash -c "$(printf '%-*s%s' 10 git push)"`,
+		`bash -c "$(printf '%-10s%s' git push)"`,
+		`bash -c "$(printf '%3s %s' git push)"`,
+		`bash -c "$(printf '%b' 'git\\x20push')"`,
+		`bash -c "$(printf '%b %b' 'git\\x20' push)"`,
+		`bash -c "$(echo -e 'git\\x20push')"`,
+		`bash -c "$(echo -e 'git\\040push')"`,
+		`bash -c "$(echo -ne 'git\\040push')"`,
+		`bash -c "$(echo -en 'git\\x20push')"`,
+		`bash -c "$(echo -e 'git\\tpush')"`,
+		`bash -c "$(echo -Ee 'git\\x20push')"`,
+		`bash -c "$(echo -nEe 'git\\040push')"`,
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+
+	const safeCommands = [
+		`bash -c "$(printf '%10s' 'git') status"`,
+		`bash -c "$(printf '%-10s' 'git') status"`,
+		`bash -c "$(printf '%.10s' 'git status')"`,
+		`bash -c "$(printf '%1$s %2$s' git status)"`,
+		`bash -c "$(printf '%2$s %1$s' status git)"`,
+		`bash -c "$(printf '%*s' 10 'git') status"`,
+		`bash -c "$(printf '%*.*s' 10 10 'git') status"`,
+		`bash -c "$(printf '%-10s%s' git status)"`,
+		`bash -c "$(printf '%b' 'git\\x20status')"`,
+		`bash -c "$(echo -e 'git\\x20status')"`,
+		`bash -c "$(echo -e 'hello\\040world')"`,
+		`bash -c "$(echo -ne 'a\\nb')"`,
+		`printf '%10s %-10s\\n' a b`,
+		`echo -e 'git\\x20status'`,
+		`bash -c "$(echo -eE 'git\\x20push')"`,
+		`bash -c "$(echo -eE 'git\\040push')"`,
+		`printf '%5$s' a b c d status`,
+		`printf '%.3s%s' git status`,
+	];
+	for (const command of safeCommands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard terminates when a positional printf format re-reads a consumed argument", () => {
+	const commands = [
+		`bash -c "$(printf '%1$s' a b)"`,
+		`bash -c "$(printf '%1$s %1$s' a b)"`,
+		`echo $(printf '%1$s' a b)`,
+		`bash -c "$(printf '%2$s' a git) status"`,
+	];
+	const startedAt = Date.now();
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must terminate: ${command}`).toBe(false);
+	}
+	expect(Date.now() - startedAt).toBeLessThan(2_000);
+});
+
 it("guard blocks command wrappers, find -exec, and process substitutions", () => {
 	const commands = [
 		"time git push origin main",
