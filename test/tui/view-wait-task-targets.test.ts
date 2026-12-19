@@ -355,6 +355,41 @@ it("view/waiting-tree: a non-dispatch wait never borrows another owner's task, w
 	expect(m2Row?.task?.taskId, `the boss-dispatched edge boss->m2 still carries its own task: ${m2Row?.task?.taskId}`).toBe("T-own");
 });
 
+it("view/waiting-tree-member-to-boss: a member waiting on boss keeps its waitingOn, edge, and non-warning tree row", () => {
+	const team = makeTeamFixture(1, 2);
+	const feed = new ViewFeed();
+	feed.onBossTurnStart(9_000);
+	feed.onBossTextDelta("working", 10_000);
+	const statuses = new Map([
+		["m1", { name: "m1", state: "waiting", lastEventAt: 10_000, waitStartedAt: 9_000 }],
+	]);
+	const source = dev<SnapshotSource>({
+		...makeSnapshotSource(team, { statuses }),
+		waitingTargets: () => new Map([["m1", ["boss", "ghost-member"]]]),
+	});
+	const snap = buildViewSnapshot(source, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_500 });
+	const m1 = memberOf(snap);
+	expect(m1?.waitingOn).toEqual(["boss"]);
+	expect(snap.waitingLinks.some((link) => link.from === "m1" && link.to === "boss")).toBe(true);
+	expect(snap.waitingLinks.some((link) => link.to === "ghost-member")).toBe(false);
+	const rows = buildWaitingTreeRows(snap);
+	const m1Row = rows.find((row) => row.nodeId === "m1");
+	const bossRow = rows.find((row) => row.nodeId === "boss");
+	expect(m1Row?.statusNote).not.toContain("Waiting (no downstream target)");
+	expect(m1Row?.isWarning).not.toBe(true);
+	expect(bossRow?.nodeId).toBe("boss");
+	expect(bossRow?.isWarning).not.toBe(true);
+
+	const fallbackSource = dev<SnapshotSource>({
+		...makeSnapshotSource(team, {
+			statuses,
+			pendingTasks: new Map([["T-boss", { target: "boss", text: "Report to boss", assigner: "m1" }]]),
+		}),
+	});
+	const fallbackSnap = buildViewSnapshot(fallbackSource, feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_500 });
+	expect(memberOf(fallbackSnap)?.waitingOn).toEqual(["boss"]);
+});
+
 it("view/detail-expanded: an expanded long block reports the rows cut by the 500-row cap", () => {
 	const team = makeTeamFixture(1, 1);
 	const feed = new ViewFeed();

@@ -132,12 +132,13 @@ export function buildViewSnapshot(
 	}
 
 	const rawWaitingMap = source.waitingTargets?.() ?? new Map<string, string[]>();
+	const isKnownWaitingTarget = (id: string): boolean => id === "boss" || Boolean(team.members[id]);
 	const waitingTargetsOf = (owner: string, isWaiting: boolean): string[] => {
 		const explicit = rawWaitingMap.get(owner);
-		if (explicit?.length) return explicit.filter((id) => Boolean(team.members[id]));
+		if (explicit?.length) return explicit.filter(isKnownWaitingTarget);
 		if (!isWaiting) return [];
 		const fallback = pendingTargetsByOwner.get(owner);
-		if (fallback?.size) return [...fallback].filter((id) => Boolean(team.members[id]));
+		if (fallback?.size) return [...fallback].filter(isKnownWaitingTarget);
 		if (owner === "boss") {
 			const active: string[] = [];
 			for (const [name, st] of statuses) {
