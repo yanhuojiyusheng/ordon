@@ -986,10 +986,21 @@ export function hireMember(
 			}
 		}
 		if (!dept.members.includes(name)) dept.members.push(name);
+		const seatsManager = Boolean(input.manager) || (input.role === "manager" && !dept.manager);
 		if (input.manager) dept.manager = input.manager;
 		// A batch that brings a manager-role member to a vacant post seats it here, explicitly: `alignDepartments()` no longer
 		// self-appoints (that silent path bypassed the lead chain's rebind/notification and left the seat ambiguous).
 		else if (input.role === "manager" && !dept.manager) dept.manager = name;
+		if (seatsManager && dept.temporary) {
+			// Seating a manager is new work: clear any manager-departure or deferred-release hold for this department.
+			delete dept.autoReleasePending;
+			for (const memberName of dept.members) {
+				const seated = team.members[memberName];
+				// `hire` commits through `saveTeam()`'s merge, where deleting a property lets the disk snapshot's old true marker
+				// win again; an explicit false overrides it and is normalized away on the next load.
+				if (seated?.temporary && seated.autoReleasePending) seated.autoReleasePending = false;
+			}
+		}
 	}
 
 	return member;
@@ -1018,7 +1029,20 @@ export function fireMember(team: Team, paths: StewardPaths, name: string, warnin
 	for (const dept of team.departments) {
 		dept.members = dept.members.filter((m) => m !== name);
 		// Manager leaves: the department stays but is vacant for now, awaiting boss to fill it or dissolve it (task 3's handover relies on it for routing).
-		if (dept.manager === name) dept.manager = "";
+		if (dept.manager === name) {
+			dept.manager = "";
+			if (dept.temporary) {
+				// A temporary department loses its manager-settlement trigger with the manager. Clear any old manager hold and
+				// mark the remaining staff as a manager-departure vacancy: the release gate dissolves the department once no
+				// subordinate work, bg_task, or unmerged worktree remains. Seating a replacement manager naturally ends the
+				// vacancy without needing to clear a department-level flag on every appointment path.
+				delete dept.autoReleasePending;
+				for (const memberName of dept.members) {
+					const staff = team.members[memberName];
+					if (staff?.temporary) staff.autoReleasePending = true;
+				}
+			}
+		}
 	}
 
 	// Status files are runtime traces and are cleared with the roster; session files and deliverables are kept.

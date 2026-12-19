@@ -85,6 +85,11 @@ function setMemberAutoReleasePending(
 	}
 }
 
+function departmentHasActiveManager(team: Team, dept: Department): boolean {
+	const manager = dept.manager ? team.members[dept.manager] : undefined;
+	return Boolean(manager && manager.role === "manager" && departmentOf(manager) === dept.name);
+}
+
 function setDepartmentAutoReleasePending(
 	host: RuntimeHost,
 	hooks: Pick<TemporaryReleaseHooks, "commitRosterChange">,
@@ -92,17 +97,54 @@ function setDepartmentAutoReleasePending(
 	pending: boolean,
 ): void {
 	const current = departmentBy(host.team, deptName);
-	if (!current || Boolean(current.autoReleasePending) === pending) return;
+	if (!current) return;
+	// A vacant temporary department is held by its departure-marked staff (or an empty roster), never by a
+	// department-level hold: persisting it while the seat is vacant would let the next sweep dissolve the
+	// department under the replacement manager.
+	if (pending) {
+		if (!departmentHasActiveManager(host.team, current)) return;
+		// The hold is bound to the manager who settled via their member marker: a later `appointManager` (dept lead)
+		// demotes that manager and leaves a replacement without the marker, so the old hold is no longer honored.
+		const currentManager = host.team.members[current.manager];
+		if (current.autoReleasePending === true && currentManager?.autoReleasePending === true) return;
+	} else if (current.autoReleasePending !== true) return;
 	try {
 		hooks.commitRosterChange((disk) => {
 			const live = departmentBy(disk, deptName);
 			if (!live || !live.temporary) return;
-			if (pending) live.autoReleasePending = true;
-			else delete live.autoReleasePending;
+			if (pending) {
+				if (!departmentHasActiveManager(disk, live)) return;
+				live.autoReleasePending = true;
+				const liveManager = disk.members[live.manager];
+				if (liveManager?.temporary) liveManager.autoReleasePending = true;
+				for (const memberName of live.members) {
+					if (memberName === live.manager) continue;
+					const staff = disk.members[memberName];
+					// Drop stale manager-departure markers from staff so only the settled manager owns this hold.
+					if (staff?.temporary && staff.autoReleasePending) staff.autoReleasePending = false;
+				}
+			} else delete live.autoReleasePending;
 		});
 	} catch {
 		// Best-effort marker update; must not break the surrounding settlement.
 	}
+}
+
+/**
+ * A temporary department is due for the release gate when held after its manager settled, or when its manager
+ * seat is vacant and every remaining member was marked by that departure (or nobody is left).
+ * A recalled managerless department has no departure markers, so a later sweep keeps it alive for the new manager.
+ */
+function temporaryDepartmentNeedsRelease(team: Team, dept: Department): boolean {
+	if (dept.temporary !== true) return false;
+	if (departmentHasActiveManager(team, dept)) {
+		// The hold belongs to the manager who settled: after a replacement appointment the new manager carries no
+		// hold marker, so a stale department flag must not dissolve the department and fire the replacement.
+		return dept.autoReleasePending === true && team.members[dept.manager]?.autoReleasePending === true;
+	}
+	if (dept.autoReleasePending === true) return true;
+	const members = membersOf(team, dept.name);
+	return members.length === 0 || members.every((member) => member.temporary === true && member.autoReleasePending === true);
 }
 
 /**
@@ -119,16 +161,24 @@ export function clearAutoReleasePendingForHost(
 	const member = host.team.members[target];
 	if (!member) return;
 	const dept = departmentBy(host.team, departmentOf(member));
-	const memberNeedsClear = member.autoReleasePending === true;
-	const deptNeedsClear = Boolean(dept?.temporary && dept.autoReleasePending === true && dept.manager === target);
+	// A member marker inside a temporary department is the manager-departure signal for that department,
+	// not a standalone hold: new staff work must keep it until the department is released.
+	const memberNeedsClear = member.autoReleasePending === true && !dept?.temporary;
+	const deptNeedsClear = Boolean(
+		dept?.temporary &&
+			dept.manager === target &&
+			(dept.autoReleasePending === true || member.autoReleasePending === true),
+	);
 	if (!memberNeedsClear && !deptNeedsClear) return;
 	try {
 		hooks.commitRosterChange((disk) => {
 			const liveMember = disk.members[target];
-			if (liveMember?.autoReleasePending) delete liveMember.autoReleasePending;
-			const liveDept = liveMember ? departmentBy(disk, departmentOf(liveMember)) : undefined;
-			if (liveDept?.temporary && liveDept.autoReleasePending && liveDept.manager === target) {
-				delete liveDept.autoReleasePending;
+			if (!liveMember) return;
+			const liveDept = departmentBy(disk, departmentOf(liveMember));
+			if (liveMember.autoReleasePending && !liveDept?.temporary) delete liveMember.autoReleasePending;
+			if (liveDept?.temporary && liveDept.manager === target) {
+				if (liveDept.autoReleasePending) delete liveDept.autoReleasePending;
+				if (liveMember.autoReleasePending) delete liveMember.autoReleasePending;
 			}
 		});
 	} catch {
@@ -606,9 +656,10 @@ export async function releaseTemporaryAfterTaskForHost(
 	const deptName = departmentOf(member);
 	const dept = deptName ? departmentBy(host.team, deptName) : undefined;
 	if (dept?.temporary) {
-		if (member.role === "manager" && dept.manager === member.name) {
+		const managerFinished = member.role === "manager" && dept.manager === member.name;
+		if (managerFinished || temporaryDepartmentNeedsRelease(host.team, dept)) {
 			const parentTempPending = departmentAncestors(host.team, dept.name)
-				.filter((d) => d.temporary === true && d.autoReleasePending === true)
+				.filter((d) => temporaryDepartmentNeedsRelease(host.team, d))
 				.map((d) => d.name);
 			const res = await autoDissolveTemporaryDepartmentForHost(host, hooks, dept.name, options);
 			if (res.released && parentTempPending.length > 0) {
@@ -625,10 +676,11 @@ export async function releaseTemporaryAfterTaskForHost(
 			}
 			return res;
 		}
-		// Non-manager staff inside a temporary department stay warm until the temporary department's manager finishes.
-		// If this temporary department (or a temporary ancestor) was already waiting for subordinate tasks to settle, re-check it now.
-		const pendingDepts = [dept, ...departmentAncestors(host.team, dept.name)].filter(
-			(d) => d.temporary === true && d.autoReleasePending === true,
+		// Non-manager staff inside a temporary department stay warm until the temporary department's manager finishes,
+		// or until a manager departure left the department due for release. If this temporary department (or a temporary
+		// ancestor) was already waiting for subordinate tasks to settle, re-check it now.
+		const pendingDepts = [dept, ...departmentAncestors(host.team, dept.name)].filter((d) =>
+			temporaryDepartmentNeedsRelease(host.team, d),
 		);
 		if (pendingDepts.length > 0) {
 			const notes = await sweepDeferredTemporaryReleasesForHost(host, hooks, {
@@ -647,7 +699,7 @@ export async function releaseTemporaryAfterTaskForHost(
 	return { released: false };
 }
 
-/** Re-check all deferred (`autoReleasePending`) temporary departments and members after a worktree settles or a `bg_task` finishes. */
+/** Re-check all held or manager-departure-marked temporary departments and deferred members after a worktree settles or a `bg_task` finishes. */
 export async function sweepDeferredTemporaryReleasesForHost(
 	host: RuntimeHost,
 	hooks: TemporaryReleaseHooks,
@@ -659,7 +711,7 @@ export async function sweepDeferredTemporaryReleasesForHost(
 	const deptFilter = options.departments ? new Set(options.departments) : undefined;
 	const memberFilter = options.members ? new Set(options.members) : undefined;
 	const pendingDepts = host.team.departments
-		.filter((d) => d.temporary === true && d.autoReleasePending === true && (!deptFilter || deptFilter.has(d.name)))
+		.filter((d) => temporaryDepartmentNeedsRelease(host.team, d) && (!deptFilter || deptFilter.has(d.name)))
 		.sort((a, b) => departmentDepth(host.team, b.name) - departmentDepth(host.team, a.name));
 	for (const dept of pendingDepts) {
 		const res = await autoDissolveTemporaryDepartmentForHost(host, hooks, dept.name, { actor: options.actor });
