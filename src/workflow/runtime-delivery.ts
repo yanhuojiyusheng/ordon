@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
-import { withStateLock } from "../project/lock.js";
+import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { RackNotSentError } from "../rack/host.js";
 import type { MemberRpcPayload, MemberRpcReply } from "../rack/rack-protocol.js";
 import { departmentBy, departmentOf } from "../team/department.js";
@@ -922,6 +922,10 @@ export class DeliveryController {
 				return parsedEntries;
 			});
 		} catch (error) {
+			if (error instanceof ProjectBusyError) {
+				this.host.onWarning(`deferred member messages state lock busy; left untouched for retry on next start: ${error.message}`);
+				return;
+			}
 			this.host.onWarning(`deferred member messages unreadable; left untouched: ${(error as Error).message}`);
 			return;
 		}

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,13 +9,15 @@ import { ensureDirs } from "../../src/team/team.ts";
 import { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
 import type { RuntimeHost } from "../../src/workflow/runtime-types.ts";
 
-const waitForLocked = async (probe: Probe): Promise<void> => {
+const waitForOutput = async (probe: Probe, marker: string): Promise<void> => {
 	const deadline = Date.now() + 10_000;
-	while (!probe.stdout().includes("locked")) {
-		if (Date.now() > deadline) throw new Error(`probe never acquired the state lock:\n${probe.stderr()}`);
+	while (!probe.stdout().includes(marker)) {
+		if (Date.now() > deadline) throw new Error(`probe never emitted ${marker}:\n${probe.stderr()}`);
 		await new Promise((resolve) => setTimeout(resolve, 5));
 	}
 };
+
+const waitForLocked = (probe: Probe): Promise<void> => waitForOutput(probe, "locked");
 
 it("receipt routes and deferred follow-ups keep entries from a concurrent locked writer", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-receipt-routes-lock-"));
@@ -52,6 +54,60 @@ it("receipt routes and deferred follow-ups keep entries from a concurrent locked
 		const texts = deferred.entries.map((entry) => entry.item.text);
 		expect(texts).toContain("child deferred");
 		expect(texts, "the parent deferred message must not be overwritten by the concurrent writer").toContain("parent deferred");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("recoverDeferredFollowUps reports a busy state lock as retryable instead of unreadable", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-receipt-routes-busy-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	mkdirSync(paths.locks, { recursive: true });
+	const warnings: string[] = [];
+	const deferredFile = join(paths.root, "deferred-followups.json");
+	const parked = JSON.stringify({ version: 1, entries: [{ owner: "m1", item: { text: "parked while busy" } }], updatedAt: Date.now() });
+	writeFileSync(deferredFile, parked, "utf8");
+	const controller = new DeliveryController({
+		paths,
+		onWarning: (message: string) => warnings.push(message),
+	} as unknown as RuntimeHost);
+	const probe = spawnProbe(fileURLToPath(new URL("./_ledger-probes/hold-state-lock.probe.ts", import.meta.url)), {
+		args: [join(paths.locks, "state.sqlite")],
+	});
+	try {
+		await waitForOutput(probe, "held");
+		controller.recoverDeferredFollowUps();
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0], "lock contention must not be reported as corrupt state").toMatch(/lock busy/);
+		expect(warnings[0], "the parked entries are retried at the next start").toContain("retry on next start");
+		expect(warnings[0]).not.toMatch(/unreadable/);
+		expect(existsSync(deferredFile), "the parked file must be left untouched for the retry").toBe(true);
+		expect(readFileSync(deferredFile, "utf8")).toBe(parked);
+	} finally {
+		probe.child.kill("SIGTERM");
+		await probe.done;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("recoverDeferredFollowUps keeps the unreadable warning for a corrupt deferred file", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-receipt-routes-corrupt-"));
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const warnings: string[] = [];
+	const deferredFile = join(paths.root, "deferred-followups.json");
+	writeFileSync(deferredFile, "{not json", "utf8");
+	const controller = new DeliveryController({
+		paths,
+		onWarning: (message: string) => warnings.push(message),
+	} as unknown as RuntimeHost);
+	try {
+		controller.recoverDeferredFollowUps();
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("deferred member messages unreadable; left untouched:");
+		expect(warnings[0]).not.toMatch(/lock busy/);
+		expect(readFileSync(deferredFile, "utf8"), "a corrupt file stays untouched instead of being deleted").toBe("{not json");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
