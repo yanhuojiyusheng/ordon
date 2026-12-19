@@ -61,7 +61,12 @@ const COLON_SECRET_KEYWORD_RE =
 /** Candidate `key:` prefixes; the arbitrary-length key is bounded only by line/structural boundaries and validated in JS. */
 const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*["']?[ \t]*:[ \t]*)/g;
 const MAX_COLON_BRACE_CHARS = 512;
-const COLON_NUMERIC_VALUE_RE = /^\d+(?:\.\d+)?$/;
+/** Numeric / formatted token counters (e.g. `128000`, `12,345`, `12.5k / 200k`, `12345 (cached 4000)`). */
+const COLON_NUMERIC_VALUE_RE =
+	/^\d[\d,]*(?:\.\d+)?[kKmMbB]?(?:\s*\/\s*\d[\d,]*(?:\.\d+)?[kKmMbB]?)?(?:\s*\([A-Za-z0-9_., /%-]*\d[A-Za-z0-9_., /%-]*\))?$/;
+/** Unquoted JSON/TS type or literal keywords that are never credentials (`{"token": null}`, `{ token: string }`). */
+const COLON_NON_SECRET_LITERAL_RE =
+	/^(?:null|true|false|undefined|string|number|boolean|unknown|any|void|never|object|symbol|bigint)$/i;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 /**
  * Sensitive long options that take a value: split into an "equals form" and a "space form".
@@ -250,7 +255,7 @@ function parseColonQuotedValue(text: string, start: number, quote: '"' | "'"): n
 }
 
 /** Parse one colon-form value forward without unbounded greedy/backtracking scans; returns its exclusive end offset. */
-function parseColonValueEnd(text: string, start: number): number | undefined {
+function parseColonValueEnd(text: string, start: number, allowSpaces: boolean): number | undefined {
 	const first = text[start];
 	if (first === undefined || first === "\r" || first === "\n") return undefined;
 	if (first === '"' || first === "'") return parseColonQuotedValue(text, start, first);
@@ -266,6 +271,7 @@ function parseColonValueEnd(text: string, start: number): number | undefined {
 	while (i < text.length) {
 		const ch = text[i]!;
 		if (ch === "\r" || ch === "\n" || '"\'[],;'.includes(ch)) break;
+		if (!allowSpaces && (ch === " " || ch === "\t")) break;
 		if (ch === "{") {
 			const braceEnd = parseColonBraceValue(text, i);
 			if (braceEnd === undefined) break;
@@ -276,6 +282,25 @@ function parseColonValueEnd(text: string, start: number): number | undefined {
 		i += 1;
 	}
 	return i;
+}
+
+/** Classify where a colon key sits: line-start YAML (`^[ \t]*key:`), structured JSON/object (`"key":`, `{key:`, `, key:`), or inline prose. */
+function classifyColonContext(text: string, prefixStart: number, prefix: string): { lineStart: boolean; structured: boolean } {
+	let prev = prefixStart - 1;
+	while (prev >= 0 && (text[prev] === " " || text[prev] === "\t")) prev -= 1;
+	const lineStart = prev < 0 || text[prev] === "\n" || text[prev] === "\r";
+	const quotedKey = prefix.startsWith('"') || prefix.startsWith("'");
+	const structured = quotedKey || (!lineStart && (text[prev] === "{" || text[prev] === ","));
+	return { lineStart, structured };
+}
+
+/** In unquoted inline prose (`- Refresh token: rotate on login`), only credential-shaped tokens are redacted. */
+function looksLikeInlineColonSecret(value: string): boolean {
+	if (!value || value === "[REDACTED]") return false;
+	const core = value.replace(/[.,:;!?)]+$/, "");
+	if (!core) return false;
+	if (/[^A-Za-z]/.test(core)) return true;
+	return core.length >= 20 && /[a-z]/.test(core) && /[A-Z]/.test(core);
 }
 
 /** Linear single-pass colon-credential redactor (long keys and malformed braces must not trigger quadratic scans). */
@@ -292,12 +317,24 @@ function redactColonSecrets(text: string): string {
 			.trim()
 			.replace(/^["']|["']$/g, "");
 		if (!COLON_SECRET_KEYWORD_RE.test(key)) continue;
+		const { lineStart, structured } = classifyColonContext(text, match.index, prefix);
 		const valueStart = match.index + match[0].length;
-		const valueEnd = parseColonValueEnd(text, valueStart);
+		const isQuoted = text[valueStart] === '"' || text[valueStart] === "'";
+		// Only unquoted line-start YAML scalars may span spaces to EOL (`password_two: value with spaces secret`);
+		// inline prose and structured JSON/object literals stop at whitespace so surrounding text is never swallowed.
+		const allowSpaces = lineStart && !structured;
+		const valueEnd = parseColonValueEnd(text, valueStart, allowSpaces);
 		if (valueEnd === undefined) continue;
 		const value = text.slice(valueStart, valueEnd);
+		const trimmed = value.replace(/[ \t]+$/, "");
 		if (isStatisticalTokenKey(key) && isNumericColonValue(value)) continue;
-		out += text.slice(cursor, valueStart) + maskColonSecretValue(value);
+		if (!isQuoted && COLON_NON_SECRET_LITERAL_RE.test(trimmed)) continue;
+		if (!isQuoted && !lineStart && !structured && !looksLikeInlineColonSecret(trimmed)) continue;
+		const trailingPunct = !isQuoted && !lineStart && !structured ? /[.,:;!?)]+$/.exec(trimmed)?.[0] ?? "" : "";
+		const maskedValue = trailingPunct
+			? `${maskColonSecretValue(trimmed.slice(0, -trailingPunct.length))}${trailingPunct}${value.slice(trimmed.length)}`
+			: maskColonSecretValue(value);
+		out += text.slice(cursor, valueStart) + maskedValue;
 		cursor = valueEnd;
 		re.lastIndex = valueEnd;
 	}

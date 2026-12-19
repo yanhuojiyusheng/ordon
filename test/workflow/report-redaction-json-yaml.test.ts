@@ -143,4 +143,25 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		const once = redactCommandSecrets(`{"password":"${SECRET}","api_key": ${SECRET},"note":"keep"}\nsecret: '${SECRET}'`);
 		expect(redactCommandSecrets(once), "double redaction must not rewrite the masked text").toBe(once);
 	});
+
+	it("preserves natural-language markdown prose, TypeScript types, and formatted token counters while still masking inline secrets", () => {
+		const prose = [
+			"- Refresh token: rotate on every login and revoke old family",
+			"- Password: hash with argon2id before persisting",
+			"Error: invalid token: expected JWT",
+			"interface Auth { token: string; password: string; api_key: undefined }",
+			'{"token": null, "password": false}',
+			"total_tokens: 12345 (cached 4000)",
+			"tokens: 12.5k / 200k",
+		].join("\n");
+		expect(redactCommandSecrets(prose)).toBe(prose);
+
+		const inlineSecret = `- Sent token: tok_secret_98765 and password: "${SECRET}" (api_key: key_abc123).`;
+		const redacted = redactCommandSecrets(inlineSecret);
+		expect(redacted).not.toContain("tok_secret_98765");
+		expect(redacted).not.toContain(SECRET);
+		expect(redacted).not.toContain("key_abc123");
+		expect(redacted).toBe('- Sent token: [REDACTED] and password: "[REDACTED]" (api_key: [REDACTED]).');
+		expect(redactCommandSecrets(redacted)).toBe(redacted);
+	});
 });
