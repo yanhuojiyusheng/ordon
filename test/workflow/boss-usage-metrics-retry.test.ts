@@ -250,3 +250,48 @@ it("boss-root-metrics: repeated direct failures keep the earlier pending metric 
 	expect(rows[0]?.usage.total).toBe(2_400);
 	expect(rows[0]?.cost).toBeCloseTo(0.48, 6);
 });
+
+it("boss-root-metrics: running branch keeps an earlier pending metric instead of overwriting it", async () => {
+	const { dir, paths } = freshProject("boss-root-metric-running-keep-earlier");
+	let bossUsage: MemberUsage = { ...ZERO_USAGE };
+	let bossCost = 0;
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-boss-metric-running-keep-earlier",
+		deliverToBoss: () => {},
+		getBossUsage: () => ({ usage: { ...bossUsage }, cost: bossCost, model: "magpie/group/sol" }),
+	});
+	trackRuntime(rt);
+	rt.start();
+	rt.setBossState("running");
+
+	const root1 = await rt.createTask("boss", "First running audit", "boss", undefined, { title: "First" });
+	bossUsage = { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, total: 600 };
+	bossCost = 0.12;
+	const fin1 = await rt.finishTask("boss", root1.taskId, { outcome: "done", summary: "done" });
+	expect(fin1.ok, fin1.message).toBe(true);
+
+	blockMetricsFile(paths.metrics);
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		expect(rt.flushPendingBossMetrics()).toBe(false);
+		const root2 = await rt.createTask("boss", "Second running audit", "boss", undefined, { title: "Second" });
+		bossUsage = { input: 2_000, output: 400, cacheRead: 0, cacheWrite: 0, total: 2_400 };
+		bossCost = 0.48;
+		const fin2 = await rt.finishTask("boss", root2.taskId, { outcome: "done", summary: "done" });
+		expect(fin2.ok, fin2.message).toBe(true);
+	} finally {
+		warn.mockRestore();
+	}
+
+	rmSync(paths.metrics, { recursive: true, force: true });
+	expect(rt.flushPendingBossMetrics()).toBe(true);
+	const rows = readTaskMetrics(paths);
+	const row1 = rows.filter((m) => m.taskId === root1.taskId);
+	expect(row1).toHaveLength(1);
+	// The first pending task kept ownership and the unadvanced watermark billed the cumulative delta to it.
+	expect(row1[0]?.usage.total).toBe(2_400);
+	expect(row1[0]?.cost).toBeCloseTo(0.48, 6);
+	expect(rows.filter((m) => m.taskId !== root1.taskId)).toHaveLength(0);
+	rt.stop();
+});

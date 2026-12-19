@@ -201,7 +201,7 @@ export class TaskController {
 	private recordBossRootMetric(spec: BossRootMetricSpec, finishedAt: number): void {
 		this.flushPendingBossMetrics(finishedAt);
 		if (this.host.bossState === "running") {
-			this.pendingBossRootMetric = spec;
+			if (!this.pendingBossRootMetric) this.pendingBossRootMetric = spec;
 		} else {
 			const result = this.writeBossRootMetric(spec, finishedAt);
 			// Keep the failed direct write for the next flush/stop, but never overwrite an earlier pending metric whose delta is still unwritten.
