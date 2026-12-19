@@ -620,7 +620,7 @@ function summarizeChildDepartment(
 		if (!inSubtree) continue;
 		if (t.state === "pending_review" || t.reportedDone === true) {
 			if (!isAutoClosingReviewDelivered(t)) pendingReviewCount += 1;
-		} else if (!isManagerTarget && !t.waitingDependency) {
+		} else if (!isManagerTarget && !t.waitingDependency && !t.waitingPool) {
 			leafActiveTasks.push(t);
 		}
 	}
@@ -2106,7 +2106,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 	if (ownerCanAlert && !alertLine && directTotalWorkers >= 3 && directIdleWorkers.length >= 2) {
 		const idleRatio = directIdleWorkers.length / directTotalWorkers;
 		const directActiveWorkerTasks = taskList.filter((t) => {
-			if (t.target === owner || t.target === "boss" || t.waitingDependency === true) return false;
+			if (t.target === owner || t.target === "boss" || t.waitingDependency === true || t.waitingPool === true) return false;
 			if ((t.state !== "active" && t.state !== "queued") || t.reportedDone === true) return false;
 			// Review tasks belong to Trigger C/R so their alert key always stays `review-straggler`.
 			if (t.reviewOf) return false;
