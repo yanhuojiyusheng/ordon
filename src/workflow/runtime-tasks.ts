@@ -139,15 +139,22 @@ export class TaskController {
 	private writeBossRootMetric(
 		pending: { taskId: string; status: "done" | "cancelled"; startedAt: number; title?: string; rootTaskId?: string },
 		finishedAt: number,
-	): boolean {
+	): "written" | "no-delta" | "failed" {
 		try {
 			const bossAfter = this.host.options.getBossUsage?.();
-			if (!bossAfter) return false;
+			if (!bossAfter) {
+				console.warn(
+					`[pi-steward] boss metric of ${pending.taskId} could not be written: Boss usage is unavailable; pending state is kept for retry`,
+				);
+				return "failed";
+			}
 			const before = this.bossMetricWatermark ?? { usage: { ...ZERO_USAGE }, cost: 0 };
 			const deltaUsage = usageDelta(before.usage, bossAfter.usage);
 			const deltaCost = Math.max(0, bossAfter.cost - before.cost);
-			this.bossMetricWatermark = { usage: { ...bossAfter.usage }, cost: bossAfter.cost };
-			if (deltaUsage.total <= 0 && deltaCost <= 0) return false;
+			if (deltaUsage.total <= 0 && deltaCost <= 0) {
+				this.bossMetricWatermark = { usage: { ...bossAfter.usage }, cost: bossAfter.cost };
+				return "no-delta";
+			}
 			const startedAt = Math.min(pending.startedAt, finishedAt);
 			appendTaskMetric(this.host.paths, {
 				version: 1,
@@ -169,18 +176,26 @@ export class TaskController {
 				...(pending.title ? { title: pending.title } : {}),
 				...(pending.rootTaskId ? { rootTaskId: pending.rootTaskId } : {}),
 			});
-			return true;
-		} catch {
-			// A failed Boss metrics persist does not block finish or settle.
-			return false;
+			// Only advance the watermark after the metric append succeeded; a thrown fs error must not lose this delta.
+			this.bossMetricWatermark = { usage: { ...bossAfter.usage }, cost: bossAfter.cost };
+			return "written";
+		} catch (error) {
+			// A failed Boss metrics persist does not block finish or settle, but keep the delta for a later retry.
+			console.warn(
+				`[pi-steward] boss metric of ${pending.taskId} could not be written: ${error instanceof Error ? error.message : String(error)}; pending state is kept for retry`,
+			);
+			return "failed";
 		}
 	}
 
 	flushPendingBossMetrics(finishedAt = Date.now()): boolean {
 		const pending = this.pendingBossRootMetric;
 		if (!pending) return false;
+		const result = this.writeBossRootMetric(pending, finishedAt);
+		if (result === "failed") return false;
+		// Clear only on success or an explicit no-delta determination; failures retain pending (and the watermark) for retry.
 		this.pendingBossRootMetric = undefined;
-		return this.writeBossRootMetric(pending, finishedAt);
+		return result === "written";
 	}
 
 	private recordBossRootMetric(spec: BossRootMetricSpec, finishedAt: number): void {
