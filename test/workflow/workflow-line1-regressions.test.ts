@@ -215,6 +215,7 @@ it("BUG-15: repo-relative path mapping still rejects real parent escapes and acc
 
 it("BUG-16: a failed handover write reports no persisted receipt instead of claiming success", async () => {
 	const warnings: string[] = [];
+	const queued: Array<{ owner: string; item: unknown; options: unknown }> = [];
 	const member = {
 		name: "m1",
 		codename: "Ada",
@@ -231,11 +232,22 @@ it("BUG-16: a failed handover write reports no persisted receipt instead of clai
 		onWarning: (message: string) => {
 			warnings.push(message);
 		},
+		followUpBatcher: {
+			enqueue: (owner: string, item: unknown, options?: unknown) => {
+				queued.push({ owner, item, options });
+				return { action: "buffered", count: 1 };
+			},
+		},
 	} as unknown as RuntimeHost;
 
 	await replyToManagerForHost(host, { name: "m1", generation: 1 }, "hello");
 
-	expect(warnings.join("\n")).toContain("was not persisted");
+	expect(warnings.join("\n")).toContain("re-queued");
+	expect(queued).toHaveLength(1);
+	expect(queued[0]?.owner).toBe("m1");
+	expect(queued[0]?.options).toEqual({ allowSteer: false });
+	expect((queued[0]?.item as { kind?: string; from?: string; text?: string }).kind).toBe("receipt");
+	expect((queued[0]?.item as { text?: string }).text).toContain("hello");
 });
 
 // ---------------------------------------------------------------- BUG-17

@@ -66,7 +66,19 @@ export async function replyToManagerForHost(host: RuntimeHost, actor: MemberIden
 	if (host.pausedTarget(member.name)) {
 		const saved = persistManagerReceipt(host, member, payload, true);
 		if (!saved) {
-			host.onWarning(`receipt delivery failed (${member.codename}): the member is paused and no department handover book can hold it, so the receipt was not persisted`);
+			// Silent handover returned false: keep the receipt in the member's own buffer so the next drain delivers it after resume,
+			// mirroring the handoverWaitBarrier fallback instead of dropping it (or leaking it to boss).
+			host.followUpBatcher.enqueue(
+				member.name,
+				{
+					kind: "receipt",
+					from: "steward",
+					text: payload,
+					...(member.department?.trim() ? { department: member.department.trim() } : {}),
+				},
+				{ allowSteer: false },
+			);
+			host.onWarning(`receipt delivery failed (${member.codename}): the member is paused and no department handover book can hold it, so the receipt was re-queued in the member buffer`);
 		}
 		return;
 	}
