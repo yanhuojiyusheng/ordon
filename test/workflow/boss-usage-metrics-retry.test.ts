@@ -97,7 +97,7 @@ it("boss-root-metrics: undefined Boss usage keeps pending, warns, and writes onc
 	expect(rows[0]?.cost).toBeCloseTo(0.42, 6);
 });
 
-it("boss-root-metrics: failed direct write leaves the watermark unadvanced for the next root task", async () => {
+it("boss-root-metrics: failed direct write keeps pending and flushes it before the next root task", async () => {
 	const { dir, paths } = freshProject("boss-root-metric-direct-failure");
 	let bossUsage: MemberUsage = { ...ZERO_USAGE };
 	let bossCost = 0;
@@ -131,12 +131,16 @@ it("boss-root-metrics: failed direct write leaves the watermark unadvanced for t
 	expect(fin2.ok, fin2.message).toBe(true);
 
 	const rows = readTaskMetrics(paths);
-	expect(rows.filter((m) => m.taskId === root1.taskId)).toHaveLength(0);
+	const row1 = rows.filter((m) => m.taskId === root1.taskId);
+	expect(row1).toHaveLength(1);
+	// The failed direct write was kept pending and flushed when the next root task was created.
+	expect(row1[0]?.usage.total).toBe(600);
+	expect(row1[0]?.cost).toBeCloseTo(0.12, 6);
 	const row2 = rows.filter((m) => m.taskId === root2.taskId);
 	expect(row2).toHaveLength(1);
-	// The failed first append did not advance the watermark, so the second write carries the cumulative delta.
-	expect(row2[0]?.usage.total).toBe(2_400);
-	expect(row2[0]?.cost).toBeCloseTo(0.48, 6);
+	// The watermark advanced with the pending flush, so root2 only bills its own delta.
+	expect(row2[0]?.usage.total).toBe(1_800);
+	expect(row2[0]?.cost).toBeCloseTo(0.36, 6);
 });
 
 it("boss-root-metrics: explicit no-delta clears pending without warning or duplicate write", async () => {
@@ -170,4 +174,79 @@ it("boss-root-metrics: explicit no-delta clears pending without warning or dupli
 	bossCost = 0.05;
 	expect(rt.flushPendingBossMetrics()).toBe(false);
 	expect(readTaskMetrics(paths).filter((m) => m.taskId === root.taskId)).toHaveLength(0);
+});
+
+it("boss-root-metrics: failed direct non-running write keeps pending and stop retries it", async () => {
+	const { dir, paths } = freshProject("boss-root-metric-direct-nonrunning-failure");
+	let bossUsage: MemberUsage = { ...ZERO_USAGE };
+	let bossCost = 0;
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-boss-metric-direct-nonrunning",
+		deliverToBoss: () => {},
+		getBossUsage: () => ({ usage: { ...bossUsage }, cost: bossCost, model: "magpie/group/sol" }),
+	});
+	trackRuntime(rt);
+	rt.start();
+
+	const root = await rt.createTask("boss", "Direct audit", "boss", undefined, { title: "Direct" });
+	bossUsage = { input: 700, output: 200, cacheRead: 0, cacheWrite: 0, total: 900 };
+	bossCost = 0.25;
+	blockMetricsFile(paths.metrics);
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const fin = await rt.finishTask("boss", root.taskId, { outcome: "done", summary: "done" });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(warn).toHaveBeenCalledTimes(1);
+	} finally {
+		warn.mockRestore();
+	}
+	// Still pending: the direct-write failure was retained instead of dropped.
+	expect(rt.flushPendingBossMetrics()).toBe(false);
+
+	rmSync(paths.metrics, { recursive: true, force: true });
+	rt.stop();
+	const rows = readTaskMetrics(paths).filter((m) => m.taskId === root.taskId);
+	expect(rows).toHaveLength(1);
+	expect(rows[0]?.usage.total).toBe(900);
+	expect(rows[0]?.cost).toBeCloseTo(0.25, 6);
+});
+
+it("boss-root-metrics: repeated direct failures keep the earlier pending metric instead of overwriting it", async () => {
+	const { dir, paths } = freshProject("boss-root-metric-direct-keep-earlier");
+	let bossUsage: MemberUsage = { ...ZERO_USAGE };
+	let bossCost = 0;
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-boss-metric-direct-keep-earlier",
+		deliverToBoss: () => {},
+		getBossUsage: () => ({ usage: { ...bossUsage }, cost: bossCost, model: "magpie/group/sol" }),
+	});
+	trackRuntime(rt);
+	rt.start();
+
+	const root1 = await rt.createTask("boss", "First direct audit", "boss", undefined, { title: "First" });
+	bossUsage = { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, total: 600 };
+	bossCost = 0.12;
+	blockMetricsFile(paths.metrics);
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const fin1 = await rt.finishTask("boss", root1.taskId, { outcome: "done", summary: "done" });
+		expect(fin1.ok, fin1.message).toBe(true);
+		const root2 = await rt.createTask("boss", "Second direct audit", "boss", undefined, { title: "Second" });
+		bossUsage = { input: 2_000, output: 400, cacheRead: 0, cacheWrite: 0, total: 2_400 };
+		bossCost = 0.48;
+		const fin2 = await rt.finishTask("boss", root2.taskId, { outcome: "done", summary: "done" });
+		expect(fin2.ok, fin2.message).toBe(true);
+	} finally {
+		warn.mockRestore();
+	}
+
+	rmSync(paths.metrics, { recursive: true, force: true });
+	rt.stop();
+	const rows = readTaskMetrics(paths);
+	expect(rows.filter((m) => m.taskId === root1.taskId)).toHaveLength(1);
+	expect(rows.filter((m) => m.taskId !== root1.taskId)).toHaveLength(0);
+	expect(rows[0]?.usage.total).toBe(2_400);
+	expect(rows[0]?.cost).toBeCloseTo(0.48, 6);
 });

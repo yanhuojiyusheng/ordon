@@ -203,7 +203,9 @@ export class TaskController {
 		if (this.host.bossState === "running") {
 			this.pendingBossRootMetric = spec;
 		} else {
-			this.writeBossRootMetric(spec, finishedAt);
+			const result = this.writeBossRootMetric(spec, finishedAt);
+			// Keep the failed direct write for the next flush/stop, but never overwrite an earlier pending metric whose delta is still unwritten.
+			if (result === "failed" && !this.pendingBossRootMetric) this.pendingBossRootMetric = spec;
 		}
 	}
 
