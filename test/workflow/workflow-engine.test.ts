@@ -469,3 +469,75 @@ it("a downstream write node holds until its upstream write node merges, then sta
 	expect(readFileSync(join(rt.worktreeOf(apiTask)!.path, "app.ts"), "utf8")).toContain("v = 42");
 	expect(rt.assignedTasks.get(apiTask)?.text ?? "").toContain("schema");
 });
+
+it("closing an unmerged write node records done instead of merged and holds downstream write nodes until boss merges", async () => {
+	const dir = initGitRepo("steward-wf2-unmerged-close-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lead", codename: "Lead", role: "manager", department: "" },
+		{ name: "bw", codename: "Bo", role: "worker", department: "" },
+	]);
+	createDepartment(team, paths, { name: "eng", manager: "lead" });
+	hireMembers(team, paths, [
+		{ name: "dw1", codename: "Ada", role: "worker", department: "eng" },
+		{ name: "dw2", codename: "Lin", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const bossMessages: string[] = [];
+	const { rt, deliverAs, waitForTurn, node } = createHarness(dir, bossMessages);
+
+	// Case 1: boss drops an isolated worktree unmerged and closes the task -> archived state is "done", never "merged".
+	const droppedWf = await rt.handleWorkflowAction("boss", {
+		action: "create",
+		nodes: { spike: { target: "bw", goal: "Throwaway spike" } },
+	});
+	expect(droppedWf.ok).toBe(true);
+	const dropWfId = droppedWf.workflowId!;
+	await waitFor(() => Boolean(node(dropWfId, "spike")?.taskId));
+	await waitForTurn("bw");
+	const spikeTask = node(dropWfId, "spike")!.taskId!;
+	writeFileSync(join(rt.worktreeOf(spikeTask)!.path, "app.ts"), "export const v = 0;\n", "utf8");
+	expect(deliverAs("bw", spikeTask, "Spike finished").ok).toBe(true);
+	await waitFor(() => node(dropWfId, "spike")?.state === "pending_review" && !rt.pending.has(spikeTask));
+	expect((await rt.settleWorktree(spikeTask, "drop", { force: true, wrapUpWaitMs: 0 })).ok).toBe(true);
+	expect((await rt.finishTask("boss", spikeTask, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
+	await waitFor(() => readWorkflowLedger(paths).workflows[dropWfId] === undefined);
+	const archived = readWorkflowHistory(paths).find((h) => h.id === dropWfId);
+	expect(archived?.nodeSummary.find((n) => n.id === "spike")?.state).toBe("done");
+
+	// Case 2: manager closes a root-based worker worktree (`!parentTaskId`); it stays unmerged on disk until boss merges.
+	const created = await rt.handleWorkflowAction("lead", {
+		action: "create",
+		nodes: { schema: { target: "dw1", goal: "Draft schema" }, api: { target: "dw2", goal: "Build API on schema" } },
+		edges: ["schema -> api"],
+	});
+	expect(created.ok).toBe(true);
+	const wfId = created.workflowId!;
+	await waitFor(() => Boolean(node(wfId, "schema")?.taskId));
+	await waitForTurn("dw1");
+	const schemaTask = node(wfId, "schema")!.taskId!;
+	const schemaWt = rt.worktreeOf(schemaTask)!;
+	writeFileSync(join(schemaWt.path, "app.ts"), "export const v = 99;\n", "utf8");
+	expect(deliverAs("dw1", schemaTask, "Schema drafted").ok).toBe(true);
+	await waitFor(() => node(wfId, "schema")?.state === "pending_review" && !rt.pending.has(schemaTask));
+
+	delete schemaWt.parentTaskId;
+	delete schemaWt.parentBranch;
+	delete schemaWt.parentPath;
+
+	expect((await rt.finishTask("lead", schemaTask, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
+	await waitFor(() => node(wfId, "schema")?.state === "done");
+	expect(node(wfId, "api")?.state).toBe("waiting");
+	expect(node(wfId, "api")?.taskId).toBeUndefined();
+	expect(node(wfId, "api")?.holdReason).toContain(`waits for merge of schema (${schemaTask})`);
+
+	expect((await rt.settleWorktree(schemaTask, "merge", { wrapUpWaitMs: 0 })).ok).toBe(true);
+	await waitFor(() => node(wfId, "schema")?.state === "merged" && Boolean(node(wfId, "api")?.taskId));
+	await waitForTurn("dw2");
+	const apiTask = node(wfId, "api")!.taskId!;
+	expect(readFileSync(join(rt.worktreeOf(apiTask)!.path, "app.ts"), "utf8")).toContain("v = 99");
+	expect((await rt.handleWorkflowAction("lead", { action: "cancel", workflowId: wfId })).ok).toBe(true);
+});

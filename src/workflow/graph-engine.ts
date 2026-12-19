@@ -274,6 +274,12 @@ function findSubject(
 	return undefined;
 }
 
+function hasIsolatedTaskWorktree(host: RuntimeHost, taskId: string | undefined): boolean {
+	if (!taskId) return false;
+	const wt = host.worktreeOf(taskId);
+	return Boolean(wt && !isDepartmentWorktree(wt));
+}
+
 /** Upstream write tasks (along fired forward edges) that must merge before `nodeId` (a write node) may start fresh. */
 function mergeHolds(host: RuntimeHost, wf: GraphWorkflowRecord, nodeId: string): string[] {
 	const holds: string[] = [];
@@ -287,14 +293,17 @@ function mergeHolds(host: RuntimeHost, wf: GraphWorkflowRecord, nodeId: string):
 			const up = wf.nodes[e.from];
 			if (!up) {
 				const live = host.assignedTasks.get(e.from);
-				if (live?.state === "pending_review" && host.worktreeOf(e.from)) holds.push(e.from);
+				if (hasIsolatedTaskWorktree(host, e.from) && (!live || live.state === "pending_review")) holds.push(e.from);
 				continue;
 			}
 			if (seen.has(up.id)) continue;
 			seen.add(up.id);
 			if (isWriteNode(up)) {
-				if (up.taskId && host.assignedTasks.get(up.taskId)?.state === "pending_review" && host.worktreeOf(up.taskId)) {
-					holds.push(`${up.id} (${up.taskId})`);
+				if (up.taskId && up.state !== "merged" && hasIsolatedTaskWorktree(host, up.taskId)) {
+					const liveState = host.assignedTasks.get(up.taskId)?.state;
+					if (liveState === "pending_review" || up.state === "done") {
+						holds.push(`${up.id} (${up.taskId})`);
+					}
 				}
 				continue;
 			}
@@ -1183,7 +1192,7 @@ export function onWorkflowTaskSettledForHost(
 	hooks: WorkflowEngineHooks,
 	taskId: string,
 	outcome: "done" | "cancelled",
-	_options?: { merged?: boolean },
+	options?: { merged?: boolean },
 ): void {
 	const ledger = readWorkflowLedger(host.paths);
 	const affected = Object.values(ledger.workflows)
@@ -1197,6 +1206,7 @@ export function onWorkflowTaskSettledForHost(
 		.map((wf) => ({ id: wf.id, parentClosed: wf.parentTaskId === taskId }));
 	if (affected.length === 0) return;
 	const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
+	const didMerge = options?.merged === true;
 	const pending: Array<{ id: string; fx: Effects; parentClosed: boolean }> = [];
 	for (const item of affected) {
 		const fx = newEffects();
@@ -1212,12 +1222,15 @@ export function onWorkflowTaskSettledForHost(
 						skipOutgoing(wf, node.id);
 					}
 				} else if (node.state === "pending_review") {
+					node.state = didMerge ? "merged" : "done";
+					node.updatedAt = ctx.now;
+				} else if (node.state === "done" && didMerge) {
 					node.state = "merged";
 					node.updatedAt = ctx.now;
 				} else if (node.state === "running") {
 					// The owner closed an in-flight task directly: treat it as a passing completion.
 					node.verdict ??= "pass";
-					node.state = node.readOnly ? "passed" : "merged";
+					node.state = node.readOnly ? "passed" : didMerge ? "merged" : "done";
 					node.updatedAt = ctx.now;
 					routeCompletion(ctx, wf, node, fx);
 				}

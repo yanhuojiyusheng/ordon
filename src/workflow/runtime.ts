@@ -5067,6 +5067,9 @@ export class StewardRuntime {
 			}
 			if (!options?.deferMergedRecord) {
 				this.tasks.recordTaskWorktreeMerged(taskId, Date.now(), result.cleanupIncomplete ? { cleanupIncomplete: true } : {});
+				if (!this.closing) {
+					this.onWorkflowTaskSettled(taskId, "done", { merged: true });
+				}
 			}
 		} else if (pendingGitState(resolved.plan.targetDir)) {
 			// A merge conflict still mutates the target checkout with conflict markers; mark any running bg_task tainted.
@@ -5084,6 +5087,9 @@ export class StewardRuntime {
 				// ignore
 			}
 			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
+			if (!this.closing) {
+				this.onWorkflowTaskSettled(taskId, "done", { merged: false });
+			}
 		}
 		return result;
 	}
@@ -5105,6 +5111,9 @@ export class StewardRuntime {
 				// ignore
 			}
 			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
+			if (!this.closing) {
+				this.onWorkflowTaskSettled(taskId, "done", { merged: false });
+			}
 		}
 		return {
 			ok: result.ok,
