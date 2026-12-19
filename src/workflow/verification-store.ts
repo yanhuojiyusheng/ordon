@@ -7,6 +7,7 @@
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { withFileLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { redactCommandSecrets } from "./report.js";
@@ -25,6 +26,11 @@ function safeTaskSegment(taskId: string): string {
 
 export function verificationFileOf(stewardRoot: string, taskId: string): string {
 	return join(stewardRoot, "verification", `${safeTaskSegment(taskId)}.json`);
+}
+
+/** Lock file guarding one task ledger's read-modify-write cycle; re-entrant on the same path via `withFileLock`. */
+function verificationLockPath(file: string): string {
+	return `${file}.lock`;
 }
 
 export interface VerificationStats {
@@ -91,43 +97,52 @@ export function recordTaskVerification(
 		at: Math.floor(entry.at),
 	};
 
-	const current = readTaskVerification(paths, taskId);
-	// Dedupe per content fingerprint: identical content folds into repeat counters, while a run on changed
-	// content keeps its own entry so prior run counts/durations survive summarizeVerificationStats totals
-	// (and cross-ledger duplicate detection) instead of being erased by the latest revision's replace.
-	const sameKey = (existing: WorktreeVerificationEntry): boolean =>
-		existing.relCwd === sanitized.relCwd &&
-		existing.normalizedCommand === sanitized.normalizedCommand &&
-		existing.fingerprint === sanitized.fingerprint;
-	const priorSameContent = current.entries.find(sameKey);
-	if (priorSameContent) {
-		// Keep the first run's durationMs and accumulate every repeat separately so total = first + repeats.
-		sanitized.repeatCount = (priorSameContent.repeatCount ?? 0) + 1;
-		sanitized.repeatDurationMs = (priorSameContent.repeatDurationMs ?? 0) + sanitized.durationMs;
-		sanitized.durationMs = priorSameContent.durationMs;
-	}
-	const deduped = current.entries.filter((existing) => !sameKey(existing));
-	deduped.push(sanitized);
-	const next: WorktreeVerificationLedger = {
-		version: 1,
-		taskId,
-		entries: deduped.slice(-MAX_VERIFICATION_ENTRIES),
-	};
-
 	const file = verificationFileOf(paths.root, taskId);
 	try {
-		mkdirSync(dirname(file), { recursive: true });
-		writeJsonAtomic(file, next);
+		return withFileLock(verificationLockPath(file), () => {
+			const current = readTaskVerification(paths, taskId);
+			// Dedupe per content fingerprint: identical content folds into repeat counters, while a run on changed
+			// content keeps its own entry so prior run counts/durations survive summarizeVerificationStats totals
+			// (and cross-ledger duplicate detection) instead of being erased by the latest revision's replace.
+			const sameKey = (existing: WorktreeVerificationEntry): boolean =>
+				existing.relCwd === sanitized.relCwd &&
+				existing.normalizedCommand === sanitized.normalizedCommand &&
+				existing.fingerprint === sanitized.fingerprint;
+			const priorSameContent = current.entries.find(sameKey);
+			if (priorSameContent) {
+				// Keep the first run's durationMs and accumulate every repeat separately so total = first + repeats.
+				sanitized.repeatCount = (priorSameContent.repeatCount ?? 0) + 1;
+				sanitized.repeatDurationMs = (priorSameContent.repeatDurationMs ?? 0) + sanitized.durationMs;
+				sanitized.durationMs = priorSameContent.durationMs;
+			}
+			const deduped = current.entries.filter((existing) => !sameKey(existing));
+			deduped.push(sanitized);
+			const next: WorktreeVerificationLedger = {
+				version: 1,
+				taskId,
+				entries: deduped.slice(-MAX_VERIFICATION_ENTRIES),
+			};
+
+			try {
+				mkdirSync(dirname(file), { recursive: true });
+				writeJsonAtomic(file, next);
+			} catch {
+				// Best-effort verification cache write must never block execution.
+			}
+			return next;
+		});
 	} catch {
-		// Best-effort verification cache write must never block execution.
+		// Best-effort verification cache write (including lock contention) must never block execution.
+		return readTaskVerification(paths, taskId);
 	}
-	return next;
 }
 
 export function clearTaskVerification(paths: Pick<StewardPaths, "root">, taskId: string): void {
 	const file = verificationFileOf(paths.root, taskId);
 	try {
-		if (existsSync(file)) rmSync(file, { force: true });
+		withFileLock(verificationLockPath(file), () => {
+			if (existsSync(file)) rmSync(file, { force: true });
+		});
 	} catch {
 		// Best-effort cleanup.
 	}

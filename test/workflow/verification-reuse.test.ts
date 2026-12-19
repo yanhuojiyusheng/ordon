@@ -2,7 +2,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, it } from "vitest";
+import { spawnProbe } from "../helpers/child-probe.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
@@ -372,6 +374,62 @@ it("verification cache: drops legacy pipe/background entries and refuses to reco
 	expect(afterTrusted.entries.map((e) => e.command).sort()).toEqual(["pnpm exec tsc --noEmit", "pnpm vitest run test/a.test.ts"]);
 	const raw = JSON.parse(readFileSync(verificationFileOf(root, taskId), "utf8")) as { entries: Array<{ command: string }> };
 	expect(raw.entries.map((e) => e.command).sort()).toEqual(["pnpm exec tsc --noEmit", "pnpm vitest run test/a.test.ts"]);
+});
+
+it("verification-store: serializes cross-process read-modify-write and preserves the other process entry", async () => {
+	const root = mkdtempSync(join(tmpdir(), "verify-race-"));
+	tmpDirs.push(root);
+	const taskId = "t-race";
+	const signal = join(root, "held.signal");
+	const probe = spawnProbe(fileURLToPath(new URL("./_verification-probes/verification-race.probe.ts", import.meta.url)), {
+		args: [root, taskId, signal, "300"],
+	});
+	const deadline = Date.now() + 5_000;
+	while (!existsSync(signal)) {
+		if (Date.now() > deadline) throw new Error(`probe did not acquire the verification lock: ${probe.stderr()}`);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	const recorded = recordTaskVerification({ root }, taskId, {
+		command: "pnpm vitest run test/parent.test.ts",
+		relCwd: ".",
+		fingerprint: "fp-parent",
+		ok: true,
+		exitCode: 0,
+		durationMs: 222,
+		source: "worker",
+		at: 2000,
+	});
+	const result = await probe.done;
+	expect(result.code, `probe must exit cleanly: ${probe.stderr()}`).toBe(0);
+	expect(recorded.entries.map((e) => e.command).sort()).toEqual([
+		"pnpm vitest run test/child.test.ts",
+		"pnpm vitest run test/parent.test.ts",
+	]);
+	const persisted = readTaskVerification({ root }, taskId);
+	expect(persisted.entries.map((e) => e.command).sort()).toEqual([
+		"pnpm vitest run test/child.test.ts",
+		"pnpm vitest run test/parent.test.ts",
+	]);
+});
+
+it("verification-store: keeps existing entries and folds duplicate recordings into repeat counters", () => {
+	const root = mkdtempSync(join(tmpdir(), "verify-preserve-"));
+	tmpDirs.push(root);
+	const taskId = "t-preserve";
+	const base = { relCwd: ".", fingerprint: "fp-same", ok: true, exitCode: 0, source: "worker" as const };
+	recordTaskVerification({ root }, taskId, { ...base, command: "pnpm exec tsc --noEmit", durationMs: 1000, at: 1000 });
+	recordTaskVerification({ root }, taskId, { ...base, command: "pnpm vitest run test/a.test.ts", durationMs: 2000, at: 2000 });
+	const afterBoth = readTaskVerification({ root }, taskId);
+	expect(afterBoth.entries.map((e) => e.command).sort()).toEqual(["pnpm exec tsc --noEmit", "pnpm vitest run test/a.test.ts"]);
+
+	recordTaskVerification({ root }, taskId, { ...base, command: "pnpm exec tsc --noEmit", durationMs: 1500, at: 3000 });
+	const afterRepeat = readTaskVerification({ root }, taskId);
+	expect(afterRepeat.entries).toHaveLength(2);
+	const repeated = afterRepeat.entries.find((e) => e.command === "pnpm exec tsc --noEmit");
+	expect(repeated?.durationMs).toBe(1000);
+	expect(repeated?.repeatCount).toBe(1);
+	expect(repeated?.repeatDurationMs).toBe(1500);
+	expect(afterRepeat.entries.find((e) => e.command === "pnpm vitest run test/a.test.ts")?.durationMs).toBe(2000);
 });
 
 it("worktree content fingerprint changes on unstaged, staged, untracked, lockfile, and HEAD mutations", () => {
