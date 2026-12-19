@@ -1852,6 +1852,7 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 		"test/tui/view-persistence.test.ts",
 		"test/tui/view-render.test.ts",
 		"test/workflow/board-and-inject-metrics.test.ts",
+		"test/workflow/legacy-brief-roundtrip.test.ts",
 		"test/workflow/message-zh-gate.test.ts",
 		"test/workflow/message-zh.test.ts",
 		"test/workflow/plan-gate.test.ts",
