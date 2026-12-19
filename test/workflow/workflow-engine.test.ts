@@ -9,8 +9,10 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createWorkflowTool } from "../../src/tools/boss/workflow.ts";
 import { createMemberWorkflowTool } from "../../src/tools/member/workflow.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
+import { handleWorkflowActionForHost, type WorkflowEngineHooks } from "../../src/workflow/graph-engine.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -699,4 +701,148 @@ it("pipes full upstream deliverable content and file path during in-place loop r
 	expect(reworkPrompt).toContain(detailedTailMarker);
 	expect(reworkPrompt).toContain("deliverable:");
 	expect((await rt.handleWorkflowAction("boss", { action: "cancel", workflowId: wfId })).ok).toBe(true);
+});
+
+function activeWorkflowFixture(paths: ReturnType<typeof stewardPaths>, wfId: string): void {
+	const now = Date.now();
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows[wfId] = {
+			version: 2,
+			id: wfId,
+			owner: "boss",
+			ownerDepartment: "",
+			status: "active",
+			nodes: {},
+			nodeOrder: [],
+			edges: [],
+			edgeStates: {},
+			edgeSeq: 0,
+			activitySeq: 0,
+			createdAt: now,
+			updatedAt: now,
+		};
+		markDirty();
+	});
+}
+
+function readOnlySourceTask(taskId: string): AssignedTaskRecord {
+	return {
+		taskId,
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "Read-only audit",
+		state: "pending_review",
+		reportedDone: true,
+		readOnly: true,
+		reportPath: "",
+		createdAt: Date.now(),
+	} as unknown as AssignedTaskRecord;
+}
+
+it("workflow add does not close a consumed source task when the locked recompile fails", async () => {
+	const dir = initGitRepo("steward-wf2-add-recompile-fail-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const wfId = "wf-add-recompile-fail";
+	activeWorkflowFixture(paths, wfId);
+	const sourceId = "t-readonly-source";
+	const source = readOnlySourceTask(sourceId);
+	const assignedTasks = new Map<string, AssignedTaskRecord>([[sourceId, source]]);
+	const originalGet = assignedTasks.get.bind(assignedTasks);
+	let raced = false;
+	assignedTasks.get = (taskId: string) => {
+		const rec = originalGet(taskId);
+		if (!raced && taskId === sourceId) {
+			raced = true;
+			// Simulate a concurrent cancellation between preview compile and the locked recompile.
+			mutateWorkflowLedger(paths, (ledger, markDirty) => {
+				const wf = ledger.workflows[wfId];
+				if (!wf) return;
+				wf.status = "cancelled";
+				markDirty();
+			});
+		}
+		return rec;
+	};
+	const closed: string[] = [];
+	const warnings: string[] = [];
+	const host = {
+		paths,
+		assignedTasks,
+		pending: new Map(),
+		reload: () => loadTeam(paths),
+		reloadAssignedTasks: () => {},
+		worktreeOf: () => undefined,
+		onWarning: (message: string) => warnings.push(message),
+	} as unknown as RuntimeHost;
+	const hooks = {
+		finishTask: async (_actor: string, taskId: string) => {
+			closed.push(taskId);
+			return { ok: true, message: "closed" };
+		},
+		acceptanceRunner: { cancel: () => {} },
+		onChange: () => {},
+	} as unknown as WorkflowEngineHooks;
+
+	const result = await handleWorkflowActionForHost(host, hooks, "boss", {
+		action: "add",
+		workflowId: wfId,
+		nodes: { gate: { owner: true } },
+		edges: [`${sourceId} -> gate`],
+	});
+	expect(raced).toBe(true);
+	expect(result.ok).toBe(false);
+	expect(result.message).toContain("no longer active");
+	expect(closed).toEqual([]);
+	expect(source.state).toBe("pending_review");
+	expect(warnings).toEqual([]);
+});
+
+it("workflow add warns explicitly when closing a consumed source task fails or throws", async () => {
+	const dir = initGitRepo("steward-wf2-add-close-warn-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const wfId = "wf-add-close-warn";
+	activeWorkflowFixture(paths, wfId);
+	const sourceA = "t-readonly-source-a";
+	const sourceB = "t-readonly-source-b";
+	const assignedTasks = new Map<string, AssignedTaskRecord>([
+		[sourceA, readOnlySourceTask(sourceA)],
+		[sourceB, readOnlySourceTask(sourceB)],
+	]);
+	const warnings: string[] = [];
+	const host = {
+		paths,
+		assignedTasks,
+		pending: new Map(),
+		team: loadTeam(paths),
+		reload: () => loadTeam(paths),
+		reloadAssignedTasks: () => {},
+		worktreeOf: () => undefined,
+		onWarning: (message: string) => warnings.push(message),
+	} as unknown as RuntimeHost;
+	const hooks = {
+		finishTask: async (_actor: string, taskId: string) => {
+			if (taskId === sourceA) return { ok: false, message: "simulated close refusal" };
+			throw new Error("simulated close exception");
+		},
+		acceptanceRunner: { cancel: () => {} },
+		onChange: () => {},
+	} as unknown as WorkflowEngineHooks;
+
+	const result = await handleWorkflowActionForHost(host, hooks, "boss", {
+		action: "add",
+		workflowId: wfId,
+		nodes: { gate: { owner: true } },
+		edges: [`${sourceA} -> gate`, `${sourceB} -> gate`],
+	});
+	expect(result.ok).toBe(true);
+	expect(result.message).toContain(`Failed to close consumed source task ${sourceA}`);
+	expect(result.message).toContain("simulated close refusal");
+	expect(result.message).toContain(`Failed to close consumed source task ${sourceB}`);
+	expect(result.message).toContain("simulated close exception");
+	expect(warnings).toHaveLength(2);
+	expect(assignedTasks.get(sourceA)?.state).toBe("pending_review");
+	expect(assignedTasks.get(sourceB)?.state).toBe("pending_review");
 });

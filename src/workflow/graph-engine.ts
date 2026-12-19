@@ -1597,21 +1597,10 @@ export async function handleWorkflowActionForHost(
 			isReadOnlyTarget: (t: string) => canon.readOnlyTargets.has(t),
 			resolveExternalTask: externalResolver(host, historyMap),
 		});
-		let preview: ReturnType<typeof compileWorkflowGraph>;
 		try {
-			preview = compileWorkflowGraph({ nodes: canon.nodes, ...(params.edges ? { edges: params.edges } : {}) }, compileCtx(before));
+			compileWorkflowGraph({ nodes: canon.nodes, ...(params.edges ? { edges: params.edges } : {}) }, compileCtx(before));
 		} catch (error) {
 			return fail(`Refused: ${(error as Error).message}`, wfId);
-		}
-		const closed: string[] = [];
-		if (params.closeSources !== false) {
-			for (const srcId of preview.externalRefs) {
-				const rec = host.assignedTasks.get(srcId);
-				if (!rec || rec.state !== "pending_review" || !rec.reportedDone) continue;
-				if (!(rec.readOnly === true || rec.run?.readOnly === true || !host.worktreeOf(srcId))) continue;
-				const fin = await hooks.finishTask(actor, srcId, "done", { summary: `Consumed by workflow ${wfId}` });
-				if (fin.ok) closed.push(srcId);
-			}
 		}
 		const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
 		const fx = newEffects();
@@ -1634,19 +1623,48 @@ export async function handleWorkflowActionForHost(
 			advanceInLock(ctx, wf, fx);
 			wf.updatedAt = ctx.now;
 			markDirty();
-			return { ok: true as const, added: compiled.addedNodes };
+			return { ok: true as const, added: compiled.addedNodes, externalRefs: compiled.externalRefs };
 		});
 		if (!res.ok) return fail(res.message, wfId);
+
+		// Only close consumed source tasks after the locked recompile + node write committed: a concurrent
+		// ledger change (cancel/edit) that makes the add fail must never close the source task without a
+		// replacement node. Close failures are surfaced as warnings instead of being swallowed.
+		const closed: string[] = [];
+		const closeWarnings: string[] = [];
+		if (params.closeSources !== false) {
+			for (const srcId of res.externalRefs) {
+				const rec = host.assignedTasks.get(srcId);
+				if (!rec || rec.state !== "pending_review" || !rec.reportedDone) continue;
+				if (!(rec.readOnly === true || rec.run?.readOnly === true || !host.worktreeOf(srcId))) continue;
+				try {
+					const fin = await hooks.finishTask(actor, srcId, "done", { summary: `Consumed by workflow ${wfId}` });
+					if (fin.ok) {
+						closed.push(srcId);
+					} else {
+						const warning = `Failed to close consumed source task ${srcId} for workflow ${wfId}: ${clipText(redactCommandSecrets(fin.message || "unknown refusal"), 300, "…")}`;
+						closeWarnings.push(warning);
+						host.onWarning(warning);
+					}
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					const warning = `Failed to close consumed source task ${srcId} for workflow ${wfId}: ${clipText(redactCommandSecrets(detail), 300, "…")}`;
+					closeWarnings.push(warning);
+					host.onWarning(warning);
+				}
+			}
+		}
 		const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
 		const after = readWorkflowLedger(host.paths).workflows[wfId];
 		const started = activatedSince(before, after);
 		const closedNote = closed.length ? ` Closed read-only source task(s): ${closed.join(", ")}.` : "";
+		const warningNote = closeWarnings.length ? ` Warnings: ${closeWarnings.join(" | ")}` : "";
 		return {
 			ok: true,
 			action,
 			workflowId: wfId,
 			message: [
-				`Added ${res.added.length} node(s) to ${wfId}; activated: ${started.join(", ") || "(none)"}.${closedNote}`,
+				`Added ${res.added.length} node(s) to ${wfId}; activated: ${started.join(", ") || "(none)"}.${closedNote}${warningNote}`,
 				after ? renderGraph(host, after) : `Workflow ${wfId} finished and was archived.`,
 				...notes,
 			].join("\n"),
