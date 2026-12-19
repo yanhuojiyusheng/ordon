@@ -108,7 +108,9 @@ export function renderTeamTab(
 	const laneInner = drawBoxSection(canvas, 0, top, w, laneH, laneTitle, palette, laneRight);
 	const nameW = Math.min(12, Math.max(6, Math.min(12, Math.floor(laneInner.iw * 0.16))));
 	const pctBlockW = showAllThreePct ? 16 : 5;
-	const trackCols = Math.max(8, laneInner.iw - nameW - 1 - pctBlockW - 1);
+	const availableTrackCols = laneInner.iw - nameW - 1 - pctBlockW - 1;
+	const showPctBlock = availableTrackCols >= 1;
+	const trackCols = showPctBlock ? availableTrackCols : Math.max(1, laneInner.iw - nameW - 1);
 
 	const showClockRow = laneInner.ih >= 4;
 	const showConcRow = laneInner.ih >= 3;
@@ -141,7 +143,7 @@ export function renderTeamTab(
 			const vis = cellVisual(lane.cells[c]!, palette);
 			canvas.setCell(trackX + c, ry, vis.ch, vis.style);
 		}
-		if (showAllThreePct) {
+		if (showPctBlock && showAllThreePct) {
 			drawRightText(
 				canvas,
 				pctX,
@@ -161,7 +163,7 @@ export function renderTeamTab(
 				palette.ascii,
 			);
 			drawRightText(canvas, pctX + 12, ry, 4, fmtRate(lane.idleRate), palette.style("dim"), palette.ascii);
-		} else {
+		} else if (showPctBlock) {
 			drawRightText(canvas, pctX, ry, 4, fmtRate(lane.runningRate), palette.style("text"), palette.ascii);
 		}
 	}
@@ -171,10 +173,10 @@ export function renderTeamTab(
 		const concLabel = pickLang(lang, bi("Conc", "并行"));
 		canvas.drawText(laneInner.ix, concY, clipByWidth(concLabel, nameW, palette.ascii), palette.style("accent", { bold: true }), nameW, false, palette.ascii);
 		drawConcurrencySparkline(canvas, trackX, concY, sampled.concurrencySeries, sampled.peakConcurrency, palette);
-		if (showAllThreePct) {
+		if (showPctBlock && showAllThreePct) {
 			const peakStr = pickLang(lang, bi(`avg ${act.avgParallelism.toFixed(1)} · pk ${act.peakParallelism}`, `均${act.avgParallelism.toFixed(1)} 峰${act.peakParallelism}`));
 			drawRightText(canvas, pctX, concY, pctBlockW, peakStr, palette.style("accent"), palette.ascii);
-		} else {
+		} else if (showPctBlock) {
 			drawRightText(canvas, pctX, concY, 4, act.avgParallelism.toFixed(1), palette.style("accent"), palette.ascii);
 		}
 
