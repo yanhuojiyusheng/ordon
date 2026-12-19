@@ -17,7 +17,7 @@ import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "..
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
-import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RoleDistillSpec } from "../rack/rack-protocol.js";
+import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
@@ -86,7 +86,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
-import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, redactCommandSecrets, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
@@ -676,6 +676,42 @@ export class StewardRuntime {
 		return this.worktrees.writers;
 	}
 
+	/** Keep a rack-pushed member event callback from escaping into the host's IPC/stream listener; failures are logged and warned instead. */
+	private guardMemberEventHandler(
+		source: string,
+		handler: (member: string, event: RackEvent) => void,
+	): (member: string, event: RackEvent) => void {
+		return (member, event) => {
+			try {
+				handler(member, event);
+			} catch (error) {
+				this.reportMemberCallbackFailure(source, member, error);
+			}
+		};
+	}
+
+	/** Attach the member-callback error boundary to a fire-and-forget promise spawned inside an event handler. */
+	private trackMemberCallbackPromise(source: string, member: string, promise: Promise<unknown>): void {
+		void promise.catch((error: unknown) => this.reportMemberCallbackFailure(source, member, error));
+	}
+
+	private reportMemberCallbackFailure(source: string, member: string, error: unknown): void {
+		const rawMessage = error instanceof Error ? error.message || error.name : String(error);
+		const message = redactCommandSecrets(rawMessage);
+		appendCrashLog({
+			source,
+			cwd: this.cwd,
+			members: [member],
+			summary: `${source} callback failed for ${member}: ${message}`,
+			error,
+		});
+		try {
+			this.options.onWarning?.(`${source} callback failed for ${member}: ${message}`);
+		} catch {
+			// A throwing warning sink must not turn a contained callback failure back into a host crash.
+		}
+	}
+
 	start(): void {
 		this.started = true;
 		this.tracker.hydrate();
@@ -705,7 +741,7 @@ export class StewardRuntime {
 		this.tasks.reconcileDependentTasks();
 		this.drainPoolQueue();
 		resumeRunningWorkflowGatesForHost(this.host, this.workflowEngineHooks());
-		this.pool.onMemberEvent((member, event) => {
+		this.pool.onMemberEvent(this.guardMemberEventHandler("runtime-member-event", (member, event) => {
 			if (this.stopped) return;
 			const generation = "generation" in event ? event.generation : undefined;
 			if (
@@ -734,28 +770,36 @@ export class StewardRuntime {
 				} else if (event.kind === "deliver") {
 					this.delivery.deliverDeliverable(sender, event);
 				} else if (event.kind === "talk") {
-					void this.delivery.handleMemberTalk(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberTalk(actor, event));
 				} else if (event.kind === "rework_task") {
-					void this.delivery.handleMemberReworkTask(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberReworkTask(actor, event));
 				} else if (event.kind === "finish_task") {
-					void this.delivery.handleMemberFinishTask(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberFinishTask(actor, event));
 				} else if (event.kind === "update_task") {
-					void this.delivery.handleMemberUpdateTask(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberUpdateTask(actor, event));
 				} else if (event.kind === "plan") {
 					this.delivery.handleMemberPlan(actor, event);
 				} else if (event.kind === "board") {
-					void this.delivery.handleMemberBoard(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberBoard(actor, event));
 				} else if (event.kind === "worktree") {
-					void this.delivery.handleMemberWorktree(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberWorktree(actor, event));
 				} else if (event.kind === "dept") {
-					void this.delivery.handleMemberDept(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberDept(actor, event));
 				} else if (event.kind === "pool") {
-					void this.handlePoolAction(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
-						this.delivery.replyToManager(actor, res.message),
+					this.trackMemberCallbackPromise(
+						"runtime-member-event",
+						member,
+						this.handlePoolAction(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
+							this.delivery.replyToManager(actor, res.message),
+						),
 					);
 				} else if (event.kind === "workflow") {
-					void this.handleWorkflowAction(actor.name, event).then((res) =>
-						this.delivery.replyToManager(actor, res.message),
+					this.trackMemberCallbackPromise(
+						"runtime-member-event",
+						member,
+						this.handleWorkflowAction(actor.name, event).then((res) =>
+							this.delivery.replyToManager(actor, res.message),
+						),
 					);
 				} else if (event.kind === "wait_barrier") {
 					const armed = this.armWaitBarrier(sender.name, {
@@ -765,7 +809,11 @@ export class StewardRuntime {
 						mode: event.mode,
 					});
 					if (armed.skipped && waitSkippedNotice(sender.role)) {
-						void this.delivery.replyToManager(actor, "The tasks you were waiting for have all ended or none are in flight; check the receipt and keep going.");
+						this.trackMemberCallbackPromise(
+							"runtime-member-event",
+							member,
+							this.delivery.replyToManager(actor, "The tasks you were waiting for have all ended or none are in flight; check the receipt and keep going."),
+						);
 					}
 				} else if (event.kind === "wait_timeout") {
 					const released = this.releaseWaitBarrier(sender.name, "timeout", true);
@@ -785,13 +833,13 @@ export class StewardRuntime {
 							messageKind: "system",
 							summary: `Wait timed out${suffix}`,
 						});
-						void this.delivery.replyToManager(actor, wakeText);
+						this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.replyToManager(actor, wakeText));
 					}
 				} else if (event.kind === "delegate") {
-					void this.handleDelegate(actor, event);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.handleDelegate(actor, event));
 				} else {
 					const out = this.executeMemberNote(actor, event);
-					void this.delivery.replyToManager(actor, out.text);
+					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.replyToManager(actor, out.text));
 				}
 				return;
 			}
@@ -901,16 +949,22 @@ export class StewardRuntime {
 			) {
 				this.checkWaitStalls();
 			}
-		});
+		}));
 		this.pool.onRackCrash((members) => this.handleRackCrash(members));
 		this.pool.onMemberRecovered((member) => {
-			this.tracker.markAlive(member);
-			const department = this.team.members[member]?.department;
-			if (department) void this.roster.deliverHandover(department);
-			if (!this.paused && this.followUpBatcher.has(member)) {
-				this.flushFollowUps(member);
+			try {
+				this.tracker.markAlive(member);
+				const department = this.team.members[member]?.department;
+				if (department) {
+					this.trackMemberCallbackPromise("runtime-member-recovered", member, this.roster.deliverHandover(department));
+				}
+				if (!this.paused && this.followUpBatcher.has(member)) {
+					this.flushFollowUps(member);
+				}
+				this.options.onChange?.();
+			} catch (error) {
+				this.reportMemberCallbackFailure("runtime-member-recovered", member, error);
 			}
-			this.options.onChange?.();
 		});
 		this.roster.replayHandovers();
 		// Member messages parked by an orderly stop (their handover write failed) are routed once through the normal path before any marker recovery.
