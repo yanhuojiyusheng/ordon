@@ -24,6 +24,7 @@ import {
 	TAIL_ALERT_WAKE_RETRY_MS,
 	TAIL_LONG_TASK_MS,
 	TAIL_NO_PROGRESS_MS,
+	TAIL_REWORK_ROUND_MS,
 	TailAlertTracker,
 	tailAlertWakeDelayMs,
 	type CapacityTaskView,
@@ -658,6 +659,70 @@ it("tail-alert scheduling: next 15-minute threshold crossing and cooldown end dr
 	cancelled?.cancel();
 	await new Promise((resolve) => setTimeout(resolve, 160));
 	expect(cancelledFired).toBe(0);
+});
+
+it("tail-alert scheduling: reworkCount>=2 without roundStartedAt uses the same 15-minute baseline for rendering and wake", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-tail-rework-baseline-"));
+	tmpDirs.push(dir);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "dev-lead", codename: "Leo", role: "manager", department: "" }]);
+	createDepartment(team, paths, { name: "dev", manager: "dev-lead" });
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Aria", role: "worker", department: "dev" },
+		{ name: "w2", codename: "Bram", role: "worker", department: "dev" },
+		{ name: "w3", codename: "Cora", role: "worker", department: "dev" },
+		{ name: "w4", codename: "Dion", role: "worker", department: "dev" },
+	]);
+
+	const t0 = 1_000_000;
+	// Legacy/rehydrated task with reworkCount >= 2 but no roundStartedAt: both the wake scheduler and the renderer must fall
+	// back to the same `startedAt ?? createdAt` baseline and TAIL_LONG_TASK_MS threshold (never a 0-second alert).
+	const task: CapacityTaskView = {
+		taskId: "t-rework-legacy",
+		target: "w1",
+		assigner: "dev-lead",
+		assignerDepartment: "dev",
+		state: "active",
+		reworkCount: 2,
+		createdAt: t0 - 20 * 60_000,
+		startedAt: t0 - 10 * 60_000,
+	};
+	const due = t0 + TAIL_LONG_TASK_MS - 10 * 60_000;
+	const tracker = new TailAlertTracker();
+	const input = (now: number) => ({ owner: "dev-lead", team, tasks: [task], now, alertTracker: tracker });
+
+	expect(nextTailAlertDueAt(input(t0))).toBe(due);
+	expect(tailAlertWakeDelayMs(input(t0))).toBe(due - t0);
+	expect(buildCapacityFooter(input(t0))).not.toContain("[Tail-alert]");
+	expect(buildCapacityFooter(input(due - 1))).not.toContain("[Tail-alert]");
+	expect(nextTailAlertDueAt(input(due - 1))).toBe(due);
+	expect(nextTailAlertDueAt(input(due))).toBe(due);
+	expect(buildCapacityFooter(input(due))).toContain("[Tail-alert] Long-tail bottleneck on t-rework-legacy");
+
+	// With no startedAt either, both sides use createdAt as the baseline; roundStartedAt (when present) still uses the 5m rework round.
+	const createdOnly: CapacityTaskView = { ...task, taskId: "t-rework-created", createdAt: t0 - 10 * 60_000, startedAt: undefined };
+	const createdInput = (now: number) => ({
+		owner: "dev-lead",
+		team,
+		tasks: [createdOnly],
+		now,
+		alertTracker: new TailAlertTracker(),
+	});
+	expect(nextTailAlertDueAt(createdInput(t0))).toBe(due);
+	expect(buildCapacityFooter(createdInput(t0))).not.toContain("[Tail-alert]");
+	const withRound: CapacityTaskView = { ...task, taskId: "t-rework-round", roundStartedAt: t0 - TAIL_REWORK_ROUND_MS };
+	const roundInput = (now: number) => ({
+		owner: "dev-lead",
+		team,
+		tasks: [withRound],
+		now,
+		alertTracker: new TailAlertTracker(),
+	});
+	expect(nextTailAlertDueAt(roundInput(t0 - 1))).toBe(t0);
+	expect(buildCapacityFooter(roundInput(t0 - 1))).not.toContain("[Tail-alert]");
+	expect(buildCapacityFooter(roundInput(t0))).toContain("[Tail-alert] Long-tail bottleneck on t-rework-round");
 });
 
 it("tail-alert scheduling: cross-department Trigger C is in scope for boss while a manager stays out of other departments", () => {

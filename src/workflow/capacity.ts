@@ -687,8 +687,16 @@ function taskAgeMs(task: CapacityTaskView, now: number): number {
 	return Math.max(0, now - (task.startedAt ?? task.createdAt));
 }
 
+function roundStartAtOf(task: CapacityTaskView): number {
+	return task.roundStartedAt ?? task.startedAt ?? task.createdAt;
+}
+
+function roundThresholdMsOf(task: CapacityTaskView): number {
+	return (task.reworkCount ?? 0) >= 2 && task.roundStartedAt !== undefined ? TAIL_REWORK_ROUND_MS : TAIL_LONG_TASK_MS;
+}
+
 function roundAgeMs(task: CapacityTaskView, now: number): number {
-	return Math.max(0, now - (task.roundStartedAt ?? task.startedAt ?? task.createdAt));
+	return Math.max(0, now - roundStartAtOf(task));
 }
 
 function progressSilenceMs(task: CapacityTaskView, now: number): number | undefined {
@@ -738,11 +746,7 @@ function formatAcceptWaitReason(task: CapacityTaskView, now: number): string {
 function isBottleneckTask(task: CapacityTaskView, now: number): boolean {
 	const silence = progressSilenceMs(task, now);
 	if (silence !== undefined && silence >= TAIL_NO_PROGRESS_MS) return true;
-	const roundMs = roundAgeMs(task, now);
-	if ((task.reworkCount ?? 0) >= 2) {
-		return task.roundStartedAt !== undefined ? roundMs >= TAIL_REWORK_ROUND_MS : true;
-	}
-	return roundMs >= TAIL_LONG_TASK_MS;
+	return roundAgeMs(task, now) >= roundThresholdMsOf(task);
 }
 
 /**
@@ -2522,10 +2526,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 					: Number.POSITIVE_INFINITY;
 			rawDue = Math.min(revDurationDue, revSilenceDue);
 		} else {
-			const roundStart = task.roundStartedAt ?? task.startedAt ?? task.createdAt;
-			const roundThreshold =
-				(task.reworkCount ?? 0) >= 2 && task.roundStartedAt !== undefined ? TAIL_REWORK_ROUND_MS : TAIL_LONG_TASK_MS;
-			const roundDue = roundStart + roundThreshold;
+			const roundDue = roundStartAtOf(task) + roundThresholdMsOf(task);
 			const progressDue =
 				task.lastProgressAt !== undefined && task.lastProgressAt > 0
 					? task.lastProgressAt + TAIL_NO_PROGRESS_MS
