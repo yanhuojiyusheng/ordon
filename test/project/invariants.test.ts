@@ -32,12 +32,14 @@ const REGISTERED_LOCK_CALL_SITES: Readonly<Record<string, number>> = {
 	"workflow/report.ts": 1,
 	"workflow/roster/hiring.ts": 3,
 	"workflow/roster/recall.ts": 2,
+	"workflow/runtime-delivery.ts": 3,
 	"workflow/runtime.ts": 11,
 	"workflow/task-history.ts": 5,
 	"workflow/task-journal.ts": 1,
 	"workflow/task-store.ts": 1,
 	"workflow/tasks/pool-scheduler.ts": 6,
 	"workflow/token-trace.ts": 1,
+	"workflow/verification-store.ts": 2,
 	"workflow/worktree.ts": 3,
 };
 
