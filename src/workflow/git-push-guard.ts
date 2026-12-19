@@ -533,10 +533,15 @@ function renderPrintfFormat(rawFormat: string, args: readonly string[]): string 
 			i += matched.length - 1;
 			let cursor = next;
 			let widthValue: number | undefined;
+			let leftAlign = flags.includes("-");
 			if (width === "*") {
-				// A `*` width takes its own argument, so the value comes from the argument after it.
+				// A `*` width takes its own argument (negative means left-aligned), so the value comes from the next arg.
 				const rawWidth = args[next];
-				if (rawWidth !== undefined) widthValue = Math.abs(Number.parseInt(rawWidth, 10));
+				if (rawWidth !== undefined) {
+					const parsedWidth = Number.parseInt(rawWidth, 10);
+					if (parsedWidth < 0) leftAlign = true;
+					widthValue = Math.abs(parsedWidth);
+				}
 				cursor += 1;
 			} else if (width !== undefined) widthValue = Math.abs(Number.parseInt(width, 10));
 			if (precision === "*") cursor += 1;
@@ -551,10 +556,11 @@ function renderPrintfFormat(rawFormat: string, args: readonly string[]): string 
 			else if (conversion === "q") value = joinShellTokens([arg]);
 			else value = arg;
 			// Left-aligned numeric width materializes padding *after* the value, which can separate
-			// words (`printf '%-10s%s' git push` prints `git       push`); keep that separator.
-			if (flags.includes("-") && widthValue !== undefined && Number.isFinite(widthValue)) {
+			// words (`printf '%-10s%s' git push` prints `git       push`). One space is equivalent to N spaces
+			// for shell tokenization and avoids RangeError/OOM on absurd widths like `%-9999999999s`.
+			if (leftAlign && widthValue !== undefined && Number.isFinite(widthValue)) {
 				const pad = widthValue - value.length;
-				if (pad > 0) value += " ".repeat(pad);
+				if (pad > 0) value += " ";
 			}
 			text += value;
 		}
