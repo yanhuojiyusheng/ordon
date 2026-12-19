@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
+import { withStateLock } from "../project/lock.js";
 import { RackNotSentError } from "../rack/host.js";
 import type { MemberRpcPayload, MemberRpcReply } from "../rack/rack-protocol.js";
 import { departmentBy, departmentOf } from "../team/department.js";
@@ -833,17 +834,19 @@ export class DeliveryController {
 
 	private recordReceiptRoutes(pairs: readonly { taskId: string; version: number }[]): void {
 		if (pairs.length === 0) return;
-		const known = this.routedReceipts();
-		const fresh = pairs.map((pair) => `${pair.taskId}@${pair.version}`).filter((key) => !known.has(key));
-		if (fresh.length === 0) return;
-		const merged = [...known, ...fresh].slice(-2000);
-		const routes = merged.flatMap((key) => {
-			const at = key.lastIndexOf("@");
-			const version = Number(key.slice(at + 1));
-			return at > 0 && Number.isFinite(version) ? [{ taskId: key.slice(0, at), version }] : [];
-		});
 		try {
-			writeJsonAtomic(this.receiptRoutesFile(), { version: 1, routes, updatedAt: Date.now() });
+			withStateLock(this.host.paths, () => {
+				const known = this.routedReceipts();
+				const fresh = pairs.map((pair) => `${pair.taskId}@${pair.version}`).filter((key) => !known.has(key));
+				if (fresh.length === 0) return;
+				const merged = [...known, ...fresh].slice(-2000);
+				const routes = merged.flatMap((key) => {
+					const at = key.lastIndexOf("@");
+					const version = Number(key.slice(at + 1));
+					return at > 0 && Number.isFinite(version) ? [{ taskId: key.slice(0, at), version }] : [];
+				});
+				writeJsonAtomic(this.receiptRoutesFile(), { version: 1, routes, updatedAt: Date.now() });
+			});
 		} catch (error) {
 			this.host.onWarning(`failed to record the receipt routing ledger: ${(error as Error).message}`);
 		}
@@ -880,15 +883,17 @@ export class DeliveryController {
 	private parkDeferred(deferred: readonly { owner: string; item: QueuedFollowUp }[], what: string): void {
 		if (deferred.length === 0) return;
 		try {
-			const parsed = existsSync(this.deferredFollowUpsFile())
-				? (JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as { entries?: { owner?: string; item?: QueuedFollowUp }[] })
-				: undefined;
-			const previous = (parsed?.entries ?? []).flatMap((entry) =>
-				typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
-					? [{ owner: entry.owner, item: entry.item }]
-					: [],
-			);
-			writeJsonAtomic(this.deferredFollowUpsFile(), { version: 1, entries: [...previous, ...deferred], updatedAt: Date.now() });
+			withStateLock(this.host.paths, () => {
+				const parsed = existsSync(this.deferredFollowUpsFile())
+					? (JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as { entries?: { owner?: string; item?: QueuedFollowUp }[] })
+					: undefined;
+				const previous = (parsed?.entries ?? []).flatMap((entry) =>
+					typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
+						? [{ owner: entry.owner, item: entry.item }]
+						: [],
+				);
+				writeJsonAtomic(this.deferredFollowUpsFile(), { version: 1, entries: [...previous, ...deferred], updatedAt: Date.now() });
+			});
 		} catch (error) {
 			this.host.onWarning(`failed to park ${what} while stopping: ${(error as Error).message}`);
 		}
@@ -897,27 +902,29 @@ export class DeliveryController {
 	/** Route messages parked by an orderly stop that could not be written into the handover book, once, through the normal path. */
 	recoverDeferredFollowUps(): void {
 		if (this.host.closing || this.host.stopped) return;
-		if (!existsSync(this.deferredFollowUpsFile())) return;
 		let entries: { owner: string; item: QueuedFollowUp }[] = [];
 		try {
-			const parsed = JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as {
-				entries?: { owner?: string; item?: QueuedFollowUp }[];
-			};
-			entries = (parsed?.entries ?? []).flatMap((entry) =>
-				typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
-					? [{ owner: entry.owner, item: entry.item }]
-					: [],
-			);
+			// Read and remove under the same state lock as `parkDeferred`: otherwise a concurrent park could be deleted
+			// before it is read (lost message) or land between read and delete and disappear without ever being routed.
+			entries = withStateLock(this.host.paths, () => {
+				if (!existsSync(this.deferredFollowUpsFile())) return [];
+				const parsed = JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as {
+					entries?: { owner?: string; item?: QueuedFollowUp }[];
+				};
+				const parsedEntries = (parsed?.entries ?? []).flatMap((entry) =>
+					typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
+						? [{ owner: entry.owner, item: entry.item }]
+						: [],
+				);
+				// Remove the file before releasing the lock: a crash while routing must never make the same entry route twice
+				// on the next start, and a concurrent park must wait until this removal is committed.
+				rmSync(this.deferredFollowUpsFile(), { force: true });
+				return parsedEntries;
+			});
 		} catch (error) {
 			this.host.onWarning(`deferred member messages unreadable; left untouched: ${(error as Error).message}`);
 			return;
 		}
-		if (entries.length === 0) {
-			rmSync(this.deferredFollowUpsFile(), { force: true });
-			return;
-		}
-		// Remove the file first: a crash while routing must never make the same entry route twice on the next start.
-		rmSync(this.deferredFollowUpsFile(), { force: true });
 		for (const entry of entries) this.deliverSuperiorFollowUp(entry.owner, entry.item);
 	}
 
