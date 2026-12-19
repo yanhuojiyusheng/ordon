@@ -31,7 +31,7 @@ import {
 	type TaskDependency,
 	type TaskDispatchSpec,
 } from "../task-deps.js";
-import { bumpTaskStateRevision } from "../task-store.js";
+import { bumpTaskStateRevision, readTaskLedger } from "../task-store.js";
 import { validateTaskDependencyLinks, type DependencyHistoryMap } from "./dispatch.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
@@ -458,11 +458,20 @@ export async function handlePoolActionForHost(
 			}
 			toRemove.push(found.name);
 		}
+		let removeErr: string | undefined;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
 			const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
 			if (!livePool) return;
-			livePool.members = livePool.members.filter((m) => !toRemove.includes(m));
+			const remaining = livePool.members.filter((m) => !toRemove.includes(m));
+			if (remaining.length === 0) {
+				const queuedCount = countWaitingPoolTasks(readTaskLedger(host.paths), livePool.name);
+				if (queuedCount > 0) {
+					removeErr = `Refused: pool "${livePool.name}" still has ${queuedCount} queued unclaimed task(s); cancel or transfer them before removing its last member.`;
+					return;
+				}
+			}
+			livePool.members = remaining;
 			for (const mName of toRemove) {
 				const m = disk.members[mName];
 				if (m && m.pool === livePool.name) delete m.pool;
@@ -471,6 +480,7 @@ export async function handlePoolActionForHost(
 			saveTeamNow(host.paths, disk);
 		});
 		host.reload();
+		if (removeErr) return { ok: false, message: removeErr };
 		hooks.onChange();
 		return {
 			ok: true,
@@ -489,13 +499,25 @@ export async function handlePoolActionForHost(
 		};
 	}
 	const prevMembers = [...existingPool.members];
+	let dissolveErr: string | undefined;
 	withStateLock(host.paths, () => {
 		const disk = loadTeam(host.paths);
-		dissolvePoolRecord(disk, existingPool.name);
+		const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
+		if (!livePool) {
+			dissolveErr = `Refused: pool "${existingPool.name}" no longer exists.`;
+			return;
+		}
+		const queuedCount = countWaitingPoolTasks(readTaskLedger(host.paths), livePool.name);
+		if (queuedCount > 0) {
+			dissolveErr = `Refused: pool "${livePool.name}" still has ${queuedCount} queued unclaimed task(s). Cancel or settle them before dissolving.`;
+			return;
+		}
+		dissolvePoolRecord(disk, livePool.name);
 		alignPools(disk);
 		saveTeamNow(host.paths, disk);
 	});
 	host.reload();
+	if (dissolveErr) return { ok: false, message: dissolveErr };
 
 	let releaseNote = "";
 	if (params.releaseMembers === true && existingPool.temporary === true && prevMembers.length > 0) {
@@ -680,7 +702,13 @@ export function drainPoolQueueForHost(
 	for (const row of waitingRows) {
 		const pName = row.pool!;
 		const pool = poolBy(host.team, pName);
-		if (!pool || pool.members.length === 0) continue;
+		if (!pool || pool.members.length === 0) {
+			const reason = !pool ? `pool "${pName}" no longer exists` : `pool "${pName}" has no members`;
+			host.onWarning(
+				`Queued pool task ${row.taskId} is blocked: ${reason}. Cancel it with outcome: "cancelled" or add a member to the pool.`,
+			);
+			continue;
+		}
 
 		const rowDeps: readonly TaskDependency[] | undefined = row.dependsOn;
 		if (rowDeps && rowDeps.length > 0) {
@@ -865,12 +893,18 @@ export async function sweepTemporaryPoolsForHost(
 		if (hasBg) continue;
 
 		const membersToRelease = pool.members.filter((m) => Boolean(host.team.members[m]));
+		let dissolvedNow = false;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
-			dissolvePoolRecord(disk, pool.name);
+			const livePool = poolBy(disk, pool.name);
+			if (!livePool || livePool.temporary !== true || livePool.autoReleasePending !== true) return;
+			if (countWaitingPoolTasks(readTaskLedger(host.paths), livePool.name) > 0) return;
+			dissolvePoolRecord(disk, livePool.name);
 			alignPools(disk);
 			saveTeamNow(host.paths, disk);
+			dissolvedNow = true;
 		});
+		if (!dissolvedNow) continue;
 		host.reload();
 		if (membersToRelease.length > 0) {
 			await hooks.fireMembers(membersToRelease, { actor: "boss", archive: true });

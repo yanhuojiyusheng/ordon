@@ -5,14 +5,19 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
-import { poolBy } from "../../src/team/pool.ts";
+import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, mergeTeam, saveTeam } from "../../src/team/team.ts";
 import { createPoolTool } from "../../src/tools/boss/pool.ts";
 import { createMemberPoolTool } from "../../src/tools/member/pool.ts";
 import { buildCapacityFooter } from "../../src/workflow/capacity.ts";
-import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
+import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { readTaskLedger } from "../../src/workflow/task-store.ts";
+import { readTaskLedger, writeTaskLedger, type UnifiedTaskRecord } from "../../src/workflow/task-store.ts";
+import {
+	handlePoolActionForHost,
+	sweepTemporaryPoolsForHost,
+	type PoolSchedulerHooks,
+} from "../../src/workflow/tasks/pool-scheduler.ts";
 import { validateTaskDependencyLinks } from "../../src/workflow/tasks/dispatch.ts";
 
 const tmpDirs: string[] = [];
@@ -266,6 +271,225 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 	expect(readTaskLedger(paths).get(t2.taskId)?.waitingPool).toBeUndefined();
 
 	// Release all gates for clean teardown
+	for (const resolve of gates.values()) resolve();
+});
+
+it("pool remove refuses clearing the last member while waitingPool tasks remain", async () => {
+	const dir = initGitRepo("steward-pool-remove-wait-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1", "w2"] })).ok,
+	).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	expect(
+		await waitUntil(
+			() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
+		),
+	).toBe(true);
+	const queued = await rt.createTask("fixers", "Queued", "boss");
+	expect(queued.waitingPool).toBe(true);
+
+	const refused = await rt.handlePoolAction("boss", {
+		action: "remove",
+		name: "fixers",
+		members: ["w1", "w2"],
+	});
+	expect(refused.ok).toBe(false);
+	expect(refused.message).toContain("queued unclaimed task");
+	expect(poolBy(loadTeam(paths), "fixers")?.members).toEqual(["w1", "w2"]);
+	expect(readTaskLedger(paths).get(queued.taskId)?.waitingPool).toBe(true);
+
+	// Removing a member while another remains is still allowed.
+	const partial = await rt.handlePoolAction("boss", { action: "remove", name: "fixers", members: ["w1"] });
+	expect(partial.ok, partial.message).toBe(true);
+	expect(poolBy(loadTeam(paths), "fixers")?.members).toEqual(["w2"]);
+
+	// Once the queued task is gone (cancelled/settled), removing the last member succeeds.
+	const ledger = readTaskLedger(paths);
+	ledger.delete(queued.taskId);
+	writeTaskLedger(paths, ledger);
+	const last = await rt.handlePoolAction("boss", { action: "remove", name: "fixers", members: ["w2"] });
+	expect(last.ok, last.message).toBe(true);
+	expect(poolBy(loadTeam(paths), "fixers")?.members).toEqual([]);
+
+	for (const resolve of gates.values()) resolve();
+});
+
+it("pool dissolve and temporary sweep re-check waitingPool tasks inside the state lock", async () => {
+	const waitingRecord = (taskId: string, pool: string): UnifiedTaskRecord => ({
+		taskId,
+		target: `pool:${pool}`,
+		assigner: "boss",
+		assignerLabel: "boss",
+		text: "Queued pool task",
+		state: "queued",
+		reportPath: "",
+		createdAt: 1,
+		pool,
+		waitingPool: true,
+	});
+
+	// 1) Dissolve: the in-memory task snapshot is stale/empty, but the ledger on disk has a waitingPool task.
+	const dir1 = initGitRepo("steward-pool-dissolve-lock-");
+	const paths1 = stewardPaths(dir1);
+	ensureDirs(paths1);
+	const team1 = loadTeam(paths1);
+	hireMembers(team1, paths1, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
+	team1.pools = [{ name: "fixers", role: "worker", department: "", members: ["w1"], createdAt: new Date().toISOString() }];
+	alignPools(team1);
+	saveTeam(paths1, team1);
+	writeTaskLedger(paths1, new Map([["t-wait-dissolve", waitingRecord("t-wait-dissolve", "fixers")]]));
+
+	const staleTasks = new Map<string, AssignedTaskRecord>();
+	const dissolveHost = {
+		paths: paths1,
+		assignedTasks: staleTasks,
+		reload: () => loadTeam(paths1),
+	} as unknown as RuntimeHost;
+	const dissolveHooks = {
+		reloadAssignedTasks: () => staleTasks,
+		onChange: () => {},
+	} as unknown as PoolSchedulerHooks;
+	const dissolveRes = await handlePoolActionForHost(dissolveHost, dissolveHooks, "boss", {
+		action: "dissolve",
+		name: "fixers",
+	});
+	expect(dissolveRes.ok).toBe(false);
+	expect(dissolveRes.message).toContain("queued unclaimed task");
+	expect(poolBy(loadTeam(paths1), "fixers")).toBeDefined();
+
+	// 2) Temporary sweep: same stale in-memory snapshot, ledger still contains a waitingPool task.
+	const dir2 = initGitRepo("steward-pool-sweep-lock-");
+	const paths2 = stewardPaths(dir2);
+	ensureDirs(paths2);
+	const team2 = loadTeam(paths2);
+	hireMembers(team2, paths2, [{ name: "tw1", codename: "TW1", role: "worker", department: "" }]);
+	team2.pools = [
+		{
+			name: "temp",
+			role: "worker",
+			department: "",
+			members: ["tw1"],
+			temporary: true,
+			autoReleasePending: true,
+			createdAt: new Date().toISOString(),
+		},
+	];
+	alignPools(team2);
+	saveTeam(paths2, team2);
+	writeTaskLedger(paths2, new Map([["t-wait-sweep", waitingRecord("t-wait-sweep", "temp")]]));
+
+	const staleTasks2 = new Map<string, AssignedTaskRecord>();
+	let currentTeam = loadTeam(paths2);
+	const sweepHost = {
+		paths: paths2,
+		closing: false,
+		stopped: false,
+		assignedTasks: staleTasks2,
+		pending: new Map(),
+		team: currentTeam,
+		reload: () => {
+			currentTeam = loadTeam(paths2);
+			return currentTeam;
+		},
+		worktreeList: () => [],
+		runningBgTasksOf: () => [],
+		onWarning: () => {},
+	} as unknown as RuntimeHost;
+	const sweepHooks = {
+		reloadAssignedTasks: () => staleTasks2,
+		fireMembers: async () => ({ ok: true, status: "admitted", message: "", members: [] }),
+		onChange: () => {},
+	} as unknown as PoolSchedulerHooks;
+	const swept = await sweepTemporaryPoolsForHost(sweepHost, sweepHooks);
+	expect(swept.dissolved).toEqual([]);
+	expect(poolBy(loadTeam(paths2), "temp")).toBeDefined();
+});
+
+it("pool drain explicitly warns for waitingPool tasks whose pool vanished or has no members", async () => {
+	const dir = initGitRepo("steward-pool-drain-warn-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const warnings: string[] = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1", "w2"] })).ok,
+	).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	expect(
+		await waitUntil(
+			() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
+		),
+	).toBe(true);
+	const queued = await rt.createTask("fixers", "Queued", "boss");
+	expect(queued.waitingPool).toBe(true);
+
+	// Simulate a pool that disappeared from disk (e.g. legacy data or a previous race).
+	const missingTeam = loadTeam(paths);
+	missingTeam.pools = (missingTeam.pools ?? []).filter((p) => p.name !== "fixers");
+	alignPools(missingTeam);
+	saveTeam(paths, missingTeam);
+	warnings.length = 0;
+	expect(rt.drainPoolQueue("fixers").claimed).toEqual([]);
+	expect(warnings.some((w) => w.includes(queued.taskId) && w.includes("no longer exists"))).toBe(true);
+	expect(readTaskLedger(paths).get(queued.taskId)?.waitingPool).toBe(true);
+
+	// Simulate a pool record that exists but has zero members.
+	const emptyTeam = loadTeam(paths);
+	emptyTeam.pools = [
+		{ name: "fixers", role: "worker", department: "", members: [], createdAt: new Date().toISOString() },
+	];
+	alignPools(emptyTeam);
+	saveTeam(paths, emptyTeam);
+	warnings.length = 0;
+	expect(rt.drainPoolQueue("fixers").claimed).toEqual([]);
+	expect(warnings.some((w) => w.includes(queued.taskId) && w.includes("has no members"))).toBe(true);
+	expect(readTaskLedger(paths).get(queued.taskId)?.waitingPool).toBe(true);
+
 	for (const resolve of gates.values()) resolve();
 });
 
