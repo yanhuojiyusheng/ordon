@@ -40,7 +40,7 @@ it("writeDepartmentBoard redacts credentials before they hit disk", () => {
 		"Bearer dept_bearer_secret_abcdef123456",
 		'{"api_key": "dept_json_secret_abcdef"}',
 	].join("\n");
-	const file = writeDepartmentBoard(paths, "研发部", content);
+	const file = writeDepartmentBoard(paths, "R&D", content);
 	const onDisk = readFileSync(file, "utf8");
 	for (const secret of [
 		"sk-deptsecret123456",
@@ -51,7 +51,7 @@ it("writeDepartmentBoard redacts credentials before they hit disk", () => {
 		expect(onDisk, `raw secret ${secret} must never reach the department board file`).not.toContain(secret);
 	}
 	expect(onDisk).toContain("[REDACTED]");
-	expect(readDepartmentBoard(paths, "研发部")).toBe(onDisk);
+	expect(readDepartmentBoard(paths, "R&D")).toBe(onDisk);
 });
 
 it("applyBoardMutation redacts the returned next content and measures the redacted length against the cap", () => {
