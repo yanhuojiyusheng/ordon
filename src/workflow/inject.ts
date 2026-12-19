@@ -567,15 +567,16 @@ function visibleBodySignature(text: string, maxChars: number): string {
 
 /**
  * Per-entry rendering rule of `formatMemberTasks`: rendering and fingerprinting share this one decision, so "rendering changed but the fingerprint did not" cannot drift.
- * Current = the first entry of `active` (followed by `queued`), Next = the second entry, the rest leave only a count/omission line in the block.
+ * Current = only an `active` task (never a `queued` one); Next = the second active task, or the first queued task when no second active exists.
+ * A queued task without an active one is rendered only as the compact `Next: <id> [queued]` summary (title or first goal line), never as Current with its full contract/rework body.
  */
 function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
 	current: MemberTaskEntry | undefined;
 	next: MemberTaskEntry | undefined;
 } {
- // Rendering rule = the first two of `[...active, ...queued]`: active entries come first and queued ones fill in when there is no active (q1 -> Current, q2 -> Next).
-	const actionable = [...tasks.filter((t) => t.state === "active"), ...tasks.filter((t) => t.state === "queued")];
-	return { current: actionable[0], next: actionable[1] };
+	const active = tasks.filter((t) => t.state === "active");
+	const queued = tasks.filter((t) => t.state === "queued");
+	return { current: active[0], next: active[1] ?? queued[0] };
 }
 
 /**
@@ -770,7 +771,7 @@ function formatMemberTasks(
 
 	const actionable = [...active, ...queued];
 	const { current, next } = taskRenderSlots(tasks);
-	const restActionable = actionable.slice(2);
+	const restActionable = actionable.filter((t) => t !== current && t !== next);
 
 	if (current) {
 		const wt = current.worktreeBranch ? ` worktree=${current.worktreeBranch}` : "";

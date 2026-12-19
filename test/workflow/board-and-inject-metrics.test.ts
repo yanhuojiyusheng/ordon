@@ -1112,7 +1112,7 @@ it("injection cache: the fingerprint only tracks fields actually rendered into t
 	expect(omittedLeft.scope, `the member scope must not change because of the body of an omitted entry: ${omittedLeft.scope} ≠ ${omittedRight.scope}`).toBe(omittedRight.scope);
 });
 
-it("injection cache: the slot order is the first two of [...active, ...queued] (queued-only and mixed order)", async () => {
+it("injection cache: Current only takes active tasks; queued-only renders Next, and mixed order holds active then queued", async () => {
 	buildMemberState
 	const team: Team = {
 		version: 1,
@@ -1134,7 +1134,7 @@ it("injection cache: the slot order is the first two of [...active, ...queued] (
 	// parentTaskId is rendered for Current only, not for Next: use it as the discriminator for "who occupies which slot".
 	const long = "a".repeat(1300);
 
-	// 1) Member queued-only [q1, q2]: Current=q1 (parentTaskId enters the fingerprint), Next=q2 (only the first 120 characters / the title are rendered).
+	// 1) Member queued-only [q1, q2]: no Current; Next=q1 (only the title or the first 120 goal chars are rendered), q2 is omitted entirely.
 	const memberQueuedOnly = (mutate: (tasks: MemberTaskEntry[]) => void) => {
 		const tasks = [memberTask("q1", long, "queued"), memberTask("q2", long, "queued")];
 		mutate(tasks);
@@ -1143,19 +1143,27 @@ it("injection cache: the slot order is the first two of [...active, ...queued] (
 	const q1Parent = memberQueuedOnly((tasks) => {
 		tasks[0]!.parentTaskId! = "t-parent-1";
 	});
-	expect(memberQueuedOnly(() => {}).scope, "in queued-only mode q1 is Current: changing its parentTaskId must invalidate the scope").not.toBe(q1Parent.scope);
+	expect(memberQueuedOnly(() => {}).scope, "in queued-only mode q1 is Next (summary only): parentTaskId is not rendered, so the scope must not drift").toBe(q1Parent.scope);
 	const q2Parent = memberQueuedOnly((tasks) => {
 		tasks[1]!.parentTaskId! = "t-parent-2";
 	});
-	expect(memberQueuedOnly(() => {}).scope, "in queued-only mode q2 is Next: parentTaskId is not rendered, so the scope must not drift").toBe(q2Parent.scope);
+	expect(memberQueuedOnly(() => {}).scope, "in queued-only mode q2 is omitted: parentTaskId is not rendered, so the scope must not drift").toBe(q2Parent.scope);
 	const q2Title = memberQueuedOnly((tasks) => {
 		tasks[1]!.title! = "change the title";
 	});
-	expect(memberQueuedOnly(() => {}).scope, "q2's title is rendered into Next, so changing it must invalidate").not.toBe(q2Title.scope);
+	expect(memberQueuedOnly(() => {}).scope, "q2 is omitted, so changing its title must not invalidate").toBe(q2Title.scope);
+	const q1Title = memberQueuedOnly((tasks) => {
+		tasks[0]!.title! = "change the title";
+	});
+	expect(memberQueuedOnly(() => {}).scope, "q1's title is rendered into Next, so changing it must invalidate").not.toBe(q1Title.scope);
+	const q1Inner = memberQueuedOnly((tasks) => {
+		tasks[0]!.text! = `z${long.slice(1)}`;
+	});
+	expect(memberQueuedOnly(() => {}).scope, "q1's first 120 goal characters are rendered into Next, so changing them inside the budget must invalidate").not.toBe(q1Inner.scope);
 	const q1Tail = memberQueuedOnly((tasks) => {
 		tasks[0]!.text! = swapTail(long, 1200, "z");
 	});
-	expect(memberQueuedOnly(() => {}).scope, "with q1 as Current the body renders up to 1200: edits past the truncation line must not drift").toBe(q1Tail.scope);
+	expect(memberQueuedOnly(() => {}).scope, "with q1 as Next only the first 120 characters render: edits past that budget must not drift").toBe(q1Tail.scope);
 
 	// 2) Boss queued-only: same rule ([TASKS] and formatMemberTasks share the slots).
 	const bossQueuedOnly = (mutate: (tasks: MemberTaskEntry[]) => void) => {
@@ -1163,11 +1171,14 @@ it("injection cache: the slot order is the first two of [...active, ...queued] (
 		mutate(tasks);
 		return bossTasks(tasks);
 	};
-	expect(bossQueuedOnly(() => {})!.lazyScope!, "in Boss queued-only mode q1 is Current: parentTaskId must enter lazyScope").not.toBe(bossQueuedOnly((tasks) => {
+	expect(bossQueuedOnly(() => {})!.lazyScope!, "in Boss queued-only mode q1 is Next (summary only): parentTaskId must not enter lazyScope").toBe(bossQueuedOnly((tasks) => {
 		tasks[0]!.parentTaskId! = "t-parent-1";
 	})!.lazyScope!);
-	expect(bossQueuedOnly(() => {})!.lazyScope!, "in Boss queued-only mode q2 is Next: parentTaskId must not enter lazyScope").toBe(bossQueuedOnly((tasks) => {
+	expect(bossQueuedOnly(() => {})!.lazyScope!, "in Boss queued-only mode q2 is omitted: parentTaskId must not enter lazyScope").toBe(bossQueuedOnly((tasks) => {
 		tasks[1]!.parentTaskId! = "t-parent-2";
+	})!.lazyScope!);
+	expect(bossQueuedOnly(() => {})!.lazyScope!, "in Boss queued-only mode q2 is omitted: title must not enter lazyScope").toBe(bossQueuedOnly((tasks) => {
+		tasks[1]!.title! = "change the title";
 	})!.lazyScope!);
 
 	// 3) Mixed order [q0 queued, a1 active, a2 active, q3 queued]: all actives first, Current=a1, Next=a2, and q0/q3 leave only the omitted count.
@@ -1192,6 +1203,49 @@ it("injection cache: the slot order is the first two of [...active, ...queued] (
 		tasks[0]!.text = swapTail(long, 10, "y");
 		tasks[3]!.title = "change the title";
 	})!.lazyScope!);
+});
+
+it("inject: queued-only tasks render as compact Next [queued] summaries, never as Current with the full contract or rework body", () => {
+	buildMemberState
+	const team: Team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [{ name: "fix", manager: "m1", members: ["w1"] }],
+		members: {
+			w1: { name: "w1", codename: "Rusty", role: "worker", department: "fix", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const memberTask = (id: string, text: string, state: TaskLifecycleState, over: Record<string, unknown> = {}): MemberTaskEntry => ({ taskId: id, assigner: "boss", assignerLabel: "boss", text, state, ...over });
+	const memberState = (tasks: MemberTaskEntry[]) => buildMemberState({ member: team.members.w1!, team, tasks }).state;
+	const queuedContract = `FULL-QUEUED-CONTRACT-MARKER ${'x'.repeat(200)}`;
+	const queuedRework = "QUEUED-REWORK-MARKER should stay out of the block";
+
+	// 1) queued-only [q1, q2]: no Current line; q1 is only a Next summary and q2 is omitted entirely.
+	const queuedOnly = memberState([
+		memberTask("q1", queuedContract, "queued", { title: "fix the queued render", lastReworkText: queuedRework, parentTaskId: "t-parent" }),
+		memberTask("q2", "SECOND-QUEUED-CONTRACT should stay out of the block", "queued"),
+	]);
+	expect(queuedOnly.includes("Current:"), `queued-only mode must not render a Current line: ${queuedOnly}`).toBe(false);
+	expect(queuedOnly.includes("Next: q1 [queued] from=boss · fix the queued render"), `q1 must be rendered as a compact Next summary: ${queuedOnly}`).toBe(true);
+	expect(queuedOnly.includes("FULL-QUEUED-CONTRACT-MARKER"), "the queued full contract must not be rendered").toBe(false);
+	expect(queuedOnly.includes("QUEUED-REWORK-MARKER"), "the queued rework body must not be rendered").toBe(false);
+	expect(queuedOnly.includes("SECOND-QUEUED-CONTRACT"), "omitted queued tasks must not render their body").toBe(false);
+	expect(queuedOnly.includes("1 other tasks omitted"), `the omitted queued task must still be counted: ${queuedOnly}`).toBe(true);
+
+	// 2) mixed [active, queued]: Current keeps the full active contract/rework, queued stays a Next summary.
+	const mixed = memberState([
+		memberTask("a1", "ACTIVE-CONTRACT", "active", { lastReworkText: "ACTIVE-REWORK" }),
+		memberTask("q1", queuedContract, "queued", { title: "up next", lastReworkText: queuedRework }),
+	]);
+	expect(mixed.includes("Current: a1 [active]") && mixed.includes("ACTIVE-CONTRACT") && mixed.includes("ACTIVE-REWORK"), `the active task must still render Current with full body and rework: ${mixed}`).toBe(true);
+	expect(mixed.includes("Next: q1 [queued] from=boss · up next"), `the queued task must render as Next summary: ${mixed}`).toBe(true);
+	expect(mixed.includes("FULL-QUEUED-CONTRACT-MARKER") || mixed.includes("QUEUED-REWORK-MARKER"), "the queued contract/rework must not leak next to an active Current").toBe(false);
+
+	// 3) untitled queued task: Next uses only the first 120 characters of the goal.
+	const untitled = memberState([memberTask("q-only", `${'g'.repeat(120)}TAIL-HIDDEN-${'h'.repeat(50)}`, "queued")]);
+	expect(untitled.includes(`Next: q-only [queued] from=boss · ${'g'.repeat(119)}…`), `untitled Next must render the 120-char goal prefix: ${untitled}`).toBe(true);
+	expect(untitled.includes("TAIL-HIDDEN"), "characters past the Next budget must not be rendered").toBe(false);
 });
 
 it("injection cache: the fingerprint aligns item by item with what is actually rendered (Next 120 / omitted entries / rework and GOAL/NOTES with no char-count hints)", async () => {
