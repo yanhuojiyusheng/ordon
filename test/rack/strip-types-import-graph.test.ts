@@ -41,7 +41,7 @@ function valueImportClosure(): { closure: string[]; suffixViolations: string[] }
 				suffixViolations.push(`${file}: ${spec}`);
 				continue;
 			}
-			const target = join(dirname(file), spec);
+			const target = join(dirname(file), spec).replace(/\\/g, "/");
 			if (!closure.includes(target)) closure.push(target);
 		}
 	}
@@ -60,9 +60,11 @@ it("strip-types: the check:strip-types list equals rack.ts's whole value-import 
 
 	const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> };
 	const command = pkg.scripts["check:strip-types"] ?? "";
-	const listed = [...command.matchAll(/import\(\s*'\.\/([^']+)'\s*\)/g)].map((hit) => hit[1] as string);
-	expect(listed.length, "check:strip-types must stay a static import list, not a bare exit-code command").toBeGreaterThan(0);
-	expect(new Set(listed).size, `check:strip-types lists a file twice: ${listed.join(", ")}`).toBe(listed.length);
+	expect(command).toBe("node --experimental-strip-types scripts/check-strip-types.mjs");
+	const runnerSource = readFileSync(join(root, "scripts/check-strip-types.mjs"), "utf8");
+	const listed = [...runnerSource.matchAll(/^\s*"(src\/[^"]+\.ts)",?\s*$/gm)].map((hit) => hit[1] as string);
+	expect(listed.length, "scripts/check-strip-types.mjs must keep a static import list").toBeGreaterThan(0);
+	expect(new Set(listed).size, `check-strip-types.mjs lists a file twice: ${listed.join(", ")}`).toBe(listed.length);
 
 	const stale = listed.filter((file) => !closure.includes(file));
 	const absent = closure.filter((file) => !listed.includes(file));

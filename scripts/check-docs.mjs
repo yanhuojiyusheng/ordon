@@ -1908,9 +1908,14 @@ const stripTypesValueImports = (text) => [
  */
 check("strip-types: package.json's check:strip-types list matches rack.ts's real .ts value-import closure", () => {
 	const command = pkg.scripts?.["check:strip-types"] ?? "";
-	const listed = [...command.matchAll(/import\(\s*'\.\/([^']+)'\s*\)/g)].map((hit) => hit[1]);
-	assert(listed.length > 0, "check:strip-types must stay a static import list rather than a bare exit-code command");
-	assert(listed.length === new Set(listed).size, `check:strip-types lists a file twice: ${listed.join(", ")}`);
+	assert(
+		command === "node --experimental-strip-types scripts/check-strip-types.mjs",
+		`check:strip-types must run scripts/check-strip-types.mjs under --experimental-strip-types (got: ${command})`,
+	);
+	const runnerSource = read("scripts/check-strip-types.mjs");
+	const listed = [...runnerSource.matchAll(/^\s*"(src\/[^"]+\.ts)",?\s*$/gm)].map((hit) => hit[1]);
+	assert(listed.length > 0, "scripts/check-strip-types.mjs must keep a non-empty static STRIP_TYPES_MODULES list");
+	assert(listed.length === new Set(listed).size, `check-strip-types.mjs lists a file twice: ${listed.join(", ")}`);
 
 	const suffixViolations = [];
 	const unreachable = [];
@@ -1921,7 +1926,7 @@ check("strip-types: package.json's check:strip-types list matches rack.ts's real
 			// `.ts` is the only legal relative value import: Node's erasure needs the explicit extension, and a bare or `.js` spec
 			// resolves to nothing (or to a stale copy), which is exactly the failure mode this gate exists to catch.
 			if (!spec.endsWith(".ts")) suffixViolations.push(`${closure[index]}: ${spec}`);
-			const target = join(dirname(closure[index]), spec);
+			const target = join(dirname(closure[index]), spec).replace(/\\/g, "/");
 			if (!spec.endsWith(".ts") || !existsSync(join(root, target))) {
 				unreachable.push(`${closure[index]}: ${spec}`);
 				continue;

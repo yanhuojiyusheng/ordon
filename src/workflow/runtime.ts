@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
 import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join, relative } from "node:path";
 import {
 	loadConfigForHost,
 	patchConfigFile,
@@ -21,7 +21,6 @@ import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
-import { resolvePoolInScope } from "../team/pool.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type { WorkflowToolParams } from "../tools/workflow-schema.js";
 import {
@@ -35,16 +34,8 @@ import {
 	type WorkflowDeliveryOutcome,
 	type WorkflowEngineHooks,
 } from "./graph-engine.js";
-import {
-	drainPoolQueueForHost,
-	enqueueWaitingPoolTaskForHost,
-	handlePoolActionForHost,
-	markTemporaryPoolAutoReleasePending,
-	pickBestIdlePoolMember,
-	sweepTemporaryPoolsForHost,
-	type PoolActionResult,
-	type PoolSchedulerHooks,
-} from "./tasks/pool-scheduler.js";
+import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
+import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
 import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
@@ -83,21 +74,7 @@ import {
 } from "./bg-tasks.js";
 import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./verification.js";
 import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
-import {
-	deriveTaskTitle,
-	extractFollowUpReportExcerpt,
-	extractTaskGoal,
-	formatTaskBrief,
-	hasWriteScopeEntries,
-	makeStoredBrief,
-	normalizeFindingRef,
-	normalizeTaskTitle,
-	parseTaskBrief,
-	type DismissedFinding,
-	type TaskBrief,
-	type TaskPatchInput,
-	type WriteScopeEntry,
-} from "./brief.js";
+import { deriveTaskTitle, extractTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
@@ -109,7 +86,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
-import { clipText, MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, redactCommandSecrets, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, writeNoteFile, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
@@ -145,12 +122,7 @@ import {
 	type UsageEvent,
 } from "./runtime-types.js";
 import { NOTE_STOPPED, StatusTracker } from "./status.js";
-import {
-	readTaskHistory,
-	readTaskHistoryAll,
-	type InFlightTaskRecord,
-	type TaskHistoryRecord,
-} from "./task-history.js";
+import { readTaskHistory, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { isTaskInAcceptancePipeline } from "./delivery/wait-barriers.js";
@@ -3605,536 +3577,33 @@ export class StewardRuntime {
 		source?: "user",
 		brief?: TaskBrief,
 		actorGeneration?: number,
-		workflowMeta?: {
-			taskId?: string;
-			workflowId: string;
-			workflowNodeId: string;
-			workflowNodeKind: "work" | "eval";
-			excludeTargets?: string[];
-		},
+		workflowMeta?: CreateTaskWorkflowMeta,
 	): Promise<TalkResult> {
-		const reviewOfId = brief?.reviewOf?.trim() || undefined;
-		const followUpOfId = brief?.followUpOf?.trim() || undefined;
-		const findingRef = normalizeFindingRef(brief?.findingRef);
-		const closeSource = brief?.closeSource === true;
-		const independent = brief?.independent === true;
-		const dependsOn = brief?.dependsOn;
-		// // Check emptiness on the original body first (unless `reviewOf` or `independent` auto-derives a default goal), then compose the contract:
-		// // `formatTaskBrief()` already produces non-empty text as soon as one contract field exists, so zero-width characters are checked via `hasVisibleText`.
-		if (!reviewOfId && !independent && !hasVisibleText(text)) throw new Error("task text cannot be empty");
-		if (reviewOfId && followUpOfId) {
-			throw new Error("create_task cannot combine reviewOf with followUpOf; pick one linkage.");
-		}
-		if (independent && (reviewOfId || followUpOfId)) {
-			throw new Error("create_task cannot combine independent: true with reviewOf or followUpOf — independent acceptance runs clean-room without inheriting prior review verdicts or fix suggestions.");
-		}
-		if (findingRef && !followUpOfId) {
-			throw new Error("create_task findingRef requires followUpOf.");
-		}
-		if (closeSource && !followUpOfId) {
-			throw new Error("create_task closeSource: true requires followUpOf.");
-		}
-		if (reviewOfId && dependsOn && dependsOn.length > 0) {
-			throw new Error("create_task cannot combine reviewOf with dependsOn — pass reviewOf once the subject is in pending_review, or use dependsOn with condition \"delivered\" on a readOnly review task.");
-		}
-		if (brief?.readOnly && brief?.isolate) {
-			throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
-		}
-		if (brief?.readOnly && hasWriteScopeEntries(brief.writeScope)) {
-			throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
-		}
-		this.reload();
-		this.tasks.reloadAssignedTasks();
-		const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(this.team.members[assigner]!) : "";
-		const matchedPool = resolvePoolInScope(this.team, target, callerScopeDept);
-		let resolved = locate(this.team, target)?.name ?? target;
-		let claimedFromPool: string | undefined;
-		if (matchedPool) {
-			if (this.isPaused) {
-				throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
-			}
-			if (matchedPool.members.length === 0) {
-				throw new Error(`Refused: pool "${matchedPool.name}" has no members; add or hire members first.`);
-			}
-			if (independent) {
-				throw new Error(`Refused: independent: true requires an explorer member and cannot target pool "${matchedPool.name}".`);
-			}
-			const excludeTargets: string[] = [...(workflowMeta?.excludeTargets ?? [])];
-			if (reviewOfId) {
-				const subj = this.assignedTasks.get(reviewOfId);
-				if (subj?.target && subj.target !== "boss" && !excludeTargets.includes(subj.target)) {
-					excludeTargets.push(subj.target);
-				}
-			}
-			const idleMember = pickBestIdlePoolMember(this.host, matchedPool, {
-				files: brief?.files,
-				writeScope: brief?.writeScope,
-				excludeTargets,
-			});
-			if (idleMember) {
-				resolved = idleMember;
-				claimedFromPool = matchedPool.name;
-			} else {
-				const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
-				const effectiveBriefForPool: TaskBrief | undefined =
-					matchedPool.role === "reviewer" && !brief?.readOnly ? { ...brief, readOnly: true } : brief;
-				const payload = formatTaskBrief(text, effectiveBriefForPool, this.cwd);
-				const queued = enqueueWaitingPoolTaskForHost(this.host, this.poolSchedulerHooks(), {
-					pool: matchedPool,
-					text,
-					payload,
-					assigner,
-					sender,
-					brief: effectiveBriefForPool,
-					actorGeneration,
-					...(excludeTargets.length > 0 ? { excludeTargets } : {}),
-					...(workflowMeta
-						? {
-								...(workflowMeta.taskId ? { taskId: workflowMeta.taskId } : {}),
-								workflowId: workflowMeta.workflowId,
-								workflowNodeId: workflowMeta.workflowNodeId,
-								workflowNodeKind: workflowMeta.workflowNodeKind,
-							}
-						: {}),
-				});
-				return queued;
-			}
-		}
-		if (resolved === "boss") this.tasks.flushPendingBossMetrics();
-
-		let effectiveText = text;
-		let effectiveBrief: TaskBrief | undefined = brief;
-		let reviewOfVersion: number | undefined;
-		if (independent) {
-			if (resolved === "boss") {
-				throw new Error("create_task cannot set independent: true when creating a boss root task.");
-			}
-			if (brief?.isolate) {
-				throw new Error("create_task with independent: true is always read-only and cannot set isolate: true.");
-			}
-			if (hasWriteScopeEntries(brief?.writeScope)) {
-				throw new Error("create_task with independent: true is always read-only and cannot set writeScope.");
-			}
-			if (brief?.acceptance) {
-				throw new Error("create_task cannot combine independent: true with acceptance (explorer tasks auto-close on deliver).");
-			}
-			if (brief?.contextMode === "continue") {
-				throw new Error(
-					'create_task cannot combine independent: true with contextMode: "continue" — independent acceptance runs clean-room and must reset the explorer session context.',
-				);
-			}
-			this.reload();
-			this.tasks.reloadAssignedTasks();
-			const targetMember = this.team.members[resolved];
-			if (!targetMember) {
-				const known = Object.keys(this.team.members).join(", ") || "(none)";
-				throw new Error(`unknown member "${resolved}"; team: ${known}`);
-			}
-			if (targetMember.role !== "explorer") {
-				throw new Error(
-					`Refused: independent: true is restricted to explorer members (got ${targetMember.codename}(${targetMember.name}), role=${targetMember.role}); hire or target an explorer.`,
-				);
-			}
-			// Walk up to the root requirement task (using explicit parentTaskId or the dispatcher's single active/queued parent)
-			// so only the original unbiased requirement, acceptance criteria, and constraints are inherited — never worker deliverables or review verdicts.
-			// Each hop resolves live assigned tasks first and the full task history second, so a historical parent or a live child whose
-			// recorded root already closed is traced to the real root instead of being mislabeled as the root itself.
-			const assignerId = assigner ?? "boss";
-			const explicitParent = brief?.parentTaskId?.trim() || undefined;
-			let historyById: Map<string, ReturnType<typeof readTaskHistoryAll>[number]> | undefined;
-			const lookupLineageNode = (id: string) => {
-				const live = this.assignedTasks.get(id);
-				if (live) {
-					const liveGoal = (live.brief?.goal?.trim() || extractTaskGoal(live.text).trim()).replace(/\s+/g, " ");
-					const rawBounds = live.brief?.boundaries;
-					const liveBounds = Array.isArray(rawBounds)
-						? rawBounds.map((b) => String(b).trim()).filter(Boolean).join(" | ")
-						: typeof rawBounds === "string"
-							? rawBounds.trim()
-							: "";
-					return {
-						taskId: live.taskId,
-						title: live.title,
-						goal: liveGoal,
-						verify: live.brief?.verify?.trim() ?? "",
-						boundaries: liveBounds,
-						parentTaskId: live.parentTaskId,
-						rootTaskId: live.rootTaskId,
-					};
-				}
-				historyById ??= new Map(readTaskHistoryAll(this.paths).map((h) => [h.taskId, h]));
-				const hist = historyById.get(id);
-				if (!hist) return undefined;
-				return {
-					taskId: hist.taskId,
-					title: hist.title,
-					goal: (extractTaskGoal(hist.text).trim() || (hist.title ?? "").trim()).replace(/\s+/g, " "),
-					// Closed history records do not persist brief.verify / brief.boundaries; leave them empty so the header states the gap explicitly.
-					verify: "",
-					boundaries: "",
-					parentTaskId: hist.parentTaskId,
-					rootTaskId: hist.rootTaskId,
-				};
-			};
-			let startParentId = explicitParent;
-			if (!startParentId && !explicitParent) {
-				const ownCandidates = [...this.assignedTasks.values()].filter(
-					(rec) => rec.target === assignerId && (rec.state === "active" || rec.state === "queued"),
-				);
-				const activeCandidates = ownCandidates.filter((rec) => rec.state === "active");
-				const pool = activeCandidates.length > 0 ? activeCandidates : ownCandidates;
-				const only = pool[0];
-				if (pool.length === 1 && only) startParentId = only.taskId;
-			}
-			let rootNode = startParentId ? lookupLineageNode(startParentId) : undefined;
-			let unresolvedRootId: string | undefined = startParentId && !rootNode ? startParentId : undefined;
-			const seenIds = new Set<string>();
-			while (rootNode && !seenIds.has(rootNode.taskId)) {
-				seenIds.add(rootNode.taskId);
-				const nextRootId =
-					rootNode.rootTaskId && rootNode.rootTaskId !== rootNode.taskId ? rootNode.rootTaskId : undefined;
-				const nextId = nextRootId ?? rootNode.parentTaskId;
-				if (!nextId) break;
-				const nextNode = lookupLineageNode(nextId);
-				if (!nextNode || seenIds.has(nextId)) {
-					// Never impersonate an intermediate/live child as the root; record the unresolved id so the header states the gap.
-					unresolvedRootId = nextId;
-					rootNode = undefined;
-					break;
-				}
-				rootNode = nextNode;
-			}
-			const rootLabel = rootNode ? rootNode.title || rootNode.taskId : unresolvedRootId;
-			if (!hasVisibleText(effectiveText)) {
-				effectiveText = rootLabel
-					? `Independent fresh-eyes acceptance of ${rootLabel}`
-					: "Independent fresh-eyes acceptance";
-			}
-			const headerLines: string[] = ["[Independent acceptance mode — clean-room verification]"];
-			if (rootNode) {
-				headerLines.push(
-					rootNode.goal
-						? `Original requirement (root ${rootNode.taskId}): ${clipText(rootNode.goal, 1_200)}`
-						: `Original requirement (root ${rootNode.taskId}): (not recorded)`,
-				);
-				headerLines.push(
-					`Acceptance criteria: ${rootNode.verify ? clipText(rootNode.verify, 400) : "(not recorded on the root task)"}`,
-				);
-				headerLines.push(`Constraints: ${rootNode.boundaries ? clipText(rootNode.boundaries, 400) : "(not recorded on the root task)"}`);
-			} else if (unresolvedRootId) {
-				headerLines.push(
-					`Original requirement (root ${unresolvedRootId}): (unavailable — root task not found in the open ledger or task history)`,
-				);
-				headerLines.push("Acceptance criteria: (not recorded on the root task)");
-				headerLines.push("Constraints: (not recorded on the root task)");
-			} else {
-				headerLines.push("Original requirement: (not recorded — no root requirement task could be resolved)");
-				headerLines.push("Acceptance criteria: (not recorded on the root task)");
-				headerLines.push("Constraints: (not recorded on the root task)");
-			}
-			headerLines.push(
-				rootNode
-					? "Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited."
-					: "Verify live code and behavior fresh from scratch and report any missing root requirement, acceptance criteria, or constraints above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
-			);
-			const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
-			effectiveBrief = {
-				...brief,
-				title: brief?.title ?? (rootLabel ? normalizeTaskTitle(`Accept ${rootLabel}`) : undefined),
-				readOnly: true,
-				independent: true,
-				context: mergedContext,
-			};
-		}
-		if (reviewOfId) {
-			if (resolved === "boss") {
-				throw new Error("create_task cannot set reviewOf when creating a boss root task.");
-			}
-			if (brief?.isolate) {
-				throw new Error("create_task with reviewOf is always read-only and cannot set isolate: true.");
-			}
-			if (hasWriteScopeEntries(brief?.writeScope)) {
-				throw new Error("create_task with reviewOf is always read-only and cannot set writeScope.");
-			}
-			this.reload();
-			this.tasks.reloadAssignedTasks();
-			const subject = this.assignedTasks.get(reviewOfId);
-			if (!subject) {
-				throw new Error(`Refused: reviewOf task "${reviewOfId}" was not found among open tasks (it may already be closed or the taskId is invalid).`);
-			}
-			if (subject.target === "boss") {
-				throw new Error(`Refused: cannot attach reviewOf to boss root task "${reviewOfId}".`);
-			}
-			if (subject.target === resolved) {
-				throw new Error(`Refused: ${this.codenameOf(resolved)} cannot review their own task ${reviewOfId}.`);
-			}
-			if (subject.state !== "pending_review") {
-				throw new Error(`Refused: task ${reviewOfId} (${subject.target}) is still ${subject.state} and has not submitted for acceptance yet — wait for deliver before dispatching a reviewOf task.`);
-			}
-			if (assigner && assigner !== "boss") {
-				const mgr = this.team.members[assigner];
-				const mgrDept = (mgr?.department ?? "").trim();
-				const subjectDept = (subject.assignerDepartment ?? "").trim();
-				const inScope =
-					subject.assigner === assigner ||
-					(Boolean(mgrDept) && subjectDept === mgrDept) ||
-					(Boolean(subjectDept) && actingSuperiorOfDepartment(this.team, subjectDept) === assigner);
-				if (!inScope) {
-					throw new Error(`Refused: reviewOf task "${reviewOfId}" is outside your management scope.`);
-				}
-			}
-			reviewOfVersion = subject.deliverableVersion ?? 0;
-			const subjectLabel = subject.title || subject.taskId;
-			const authorCodename = this.codenameOf(subject.target);
-			if (!hasVisibleText(effectiveText)) {
-				effectiveText = `Independent review of ${subject.taskId} (${subjectLabel}) by ${authorCodename}${reviewOfVersion >= 1 ? ` (v${reviewOfVersion})` : ""}`;
-			}
-			const autoFiles: string[] = [];
-			const addAutoFile = (p: string | undefined) => {
-				if (!p) return;
-				const trimmed = p.trim();
-				if (!trimmed || autoFiles.includes(trimmed)) return;
-				autoFiles.push(trimmed);
-			};
-			if (subject.deliverablePath && existsSync(subject.deliverablePath)) {
-				addAutoFile(relative(this.cwd, subject.deliverablePath) || subject.deliverablePath);
-			} else if (subject.reportPath && existsSync(subject.reportPath)) {
-				addAutoFile(relative(this.cwd, subject.reportPath) || subject.reportPath);
-			}
-			for (const touched of (subject.deliverableTouchedFiles ?? []).slice(0, 12)) {
-				addAutoFile(touched);
-			}
-			for (const extra of brief?.files ?? []) {
-				addAutoFile(extra);
-			}
-			const wt = this.worktreeOf(subject.taskId);
-			const isolatedSubjectWt = wt && !isDepartmentWorktree(wt) ? wt : undefined;
-			const reviewWt = isolatedSubjectWt ?? this.host.homeWorktreeOf(subject.target);
-			const contextParts: string[] = [
-				`task=${subject.taskId}`,
-				`author=${authorCodename}(${subject.target})`,
-				...(reviewOfVersion >= 1 ? [`deliverable=v${reviewOfVersion}`] : []),
-				...(reviewWt ? [`worktree=${relative(this.cwd, reviewWt.path) || reviewWt.path} (branch ${reviewWt.branch}, base ${reviewWt.base})`] : []),
-				...(subject.deliverableDiffStat
-					? [`diff=+${subject.deliverableDiffStat.added}/-${subject.deliverableDiffStat.deleted} (${subject.deliverableDiffStat.files} file(s))`]
-					: []),
-			];
-			const reviewHeader = `[Review target] ${contextParts.join(" · ")}. Lead deliver summary with Accepted / Changes Required / Gaps Found.`;
-			const wtVerifyDir = reviewWt && existsSync(reviewWt.path) ? reviewWt.path : this.cwd;
-			const liveReviewFp = computeWorktreeContentFingerprint(wtVerifyDir);
-			const cachedVerification = readTaskVerification(this.paths, subject.taskId);
-			const validVerificationBlock =
-				liveReviewFp && cachedVerification.entries.length > 0
-					? formatVerificationBlock({
-							entries: cachedVerification.entries,
-							liveFingerprint: liveReviewFp,
-							requiredChecks: subject.acceptance?.checks,
-							validOnly: true,
-						})
-					: "";
-			const verificationContext = validVerificationBlock
-				? `${validVerificationBlock}\n(Verified against the exact live worktree content fingerprint above; skip mechanically re-running identical checks unless checking edge cases — you may always re-run independently if suspicious.)`
-				: "";
-			const contextPieces = [reviewHeader, verificationContext, brief?.context?.trim() ?? ""].filter(Boolean);
-			const mergedContext = contextPieces.join("\n\n");
-			effectiveBrief = {
-				...brief,
-				title: brief?.title ?? normalizeTaskTitle(`Review ${subjectLabel}`),
-				reviewOf: reviewOfId,
-				readOnly: true,
-				...(autoFiles.length > 0 ? { files: autoFiles } : {}),
-				context: mergedContext,
-			};
-		}
-
-		let closeSourceCandidateId: string | undefined;
-		if (followUpOfId) {
-			if (resolved === "boss") {
-				throw new Error("create_task cannot set followUpOf when creating a boss root task.");
-			}
-			this.reload();
-			this.tasks.reloadAssignedTasks();
-			const openSource = this.assignedTasks.get(followUpOfId);
-			let histSource: ReturnType<typeof readTaskHistoryAll>[number] | undefined;
-			if (!openSource) {
-				try {
-					histSource = readTaskHistoryAll(this.paths).find((h) => h.taskId === followUpOfId);
-				} catch {
-					histSource = undefined;
-				}
-			}
-			if (!openSource && !histSource) {
-				throw new Error(`Refused: followUpOf task "${followUpOfId}" was not found in open tasks or task history.`);
-			}
-			const srcTarget = openSource ? openSource.target : histSource!.target;
-			const srcAssigner = openSource ? openSource.assigner : histSource!.assigner;
-			const srcDept = (openSource ? openSource.assignerDepartment : histSource!.assignerDepartment)?.trim() ?? "";
-			if (srcTarget === "boss") {
-				throw new Error(`Refused: cannot attach followUpOf to boss root task "${followUpOfId}".`);
-			}
-			if (openSource && openSource.state !== "pending_review") {
-				throw new Error(`Refused: followUpOf task "${followUpOfId}" is still ${openSource.state} — wait for it to deliver before creating a follow-up task.`);
-			}
-			if (!openSource && histSource && histSource.outcome !== "done") {
-				throw new Error(`Refused: followUpOf task "${followUpOfId}" closed as ${histSource.outcome} (expected done or pending_review).`);
-			}
-			if (assigner && assigner !== "boss") {
-				const mgr = this.team.members[assigner];
-				const mgrDept = (mgr?.department ?? "").trim();
-				const inScope =
-					srcAssigner === assigner ||
-					(Boolean(mgrDept) && srcDept === mgrDept) ||
-					(Boolean(srcDept) && actingSuperiorOfDepartment(this.team, srcDept) === assigner);
-				if (!inScope) {
-					throw new Error(`Refused: followUpOf task "${followUpOfId}" is outside your management scope.`);
-				}
-			}
-
-			const srcTitle = (openSource?.title ?? histSource?.title) || followUpOfId;
-			const srcAuthor = openSource ? this.codenameOf(openSource.target) : histSource!.targetLabel;
-			const srcDelPath = openSource ? openSource.deliverablePath : histSource!.deliverablePath;
-			const srcRepPath = openSource ? openSource.reportPath : histSource!.reportPath;
-			const primaryReport = srcDelPath && existsSync(srcDelPath) ? srcDelPath : srcRepPath && existsSync(srcRepPath) ? srcRepPath : undefined;
-			const isIsolatedFollowUp =
-				!brief?.readOnly &&
-				(brief?.isolate === true ||
-					Boolean(this.team.members[resolved]?.role === "worker" && departmentOf(this.team.members[resolved]!)));
-			const reportPointer = primaryReport
-				? isIsolatedFollowUp
-					? primaryReport
-					: relative(this.cwd, primaryReport) || primaryReport
-				: undefined;
-
-			const inheritedFiles: string[] = [];
-			const addInheritedFile = (p: string | undefined, allowInternal = false) => {
-				if (!p) return;
-				const trimmed = p.trim();
-				if (!trimmed || inheritedFiles.includes(trimmed)) return;
-				if (!allowInternal && /(?:^|\/)\.(?:pi\/)?steward(?:\/|$)/.test(trimmed.replace(/\\/g, "/"))) return;
-				inheritedFiles.push(trimmed);
-			};
-			if (reportPointer) addInheritedFile(reportPointer, true);
-			const srcTouched = openSource ? openSource.deliverableTouchedFiles : histSource!.touchedFiles;
-			for (const p of (srcTouched ?? []).slice(0, 10)) addInheritedFile(p);
-			const srcBriefFiles = openSource
-				? openSource.brief?.files
-				: histSource?.text
-					? parseTaskBrief(histSource.text).brief.files
-					: undefined;
-			for (const p of (srcBriefFiles ?? []).slice(0, 10)) addInheritedFile(p);
-			for (const extra of brief?.files ?? []) addInheritedFile(extra, true);
-			const boundedFiles = inheritedFiles.slice(0, 16);
-
-			let reportExcerpt = "";
-			if (primaryReport) {
-				try {
-					reportExcerpt = extractFollowUpReportExcerpt(redactCommandSecrets(readFileSync(primaryReport, "utf8")), 1_200);
-				} catch {
-					reportExcerpt = "";
-				}
-			}
-			if (!reportExcerpt) {
-				const fallbackText = openSource?.lastReportText ?? histSource?.summary ?? "";
-				if (fallbackText.trim()) {
-					reportExcerpt = extractFollowUpReportExcerpt(redactCommandSecrets(fallbackText), 1_200);
-				}
-			}
-			const headerParts = [
-				`source="${srcTitle}" by ${srcAuthor}`,
-				...(reportPointer ? [`report=${reportPointer}`] : []),
-			];
-			const followUpHeader = `[Follow-up of ${followUpOfId}${findingRef ? ` (${findingRef})` : ""}] ${headerParts.join(" · ")}`;
-			const contextPieces = [
-				followUpHeader,
-				reportExcerpt,
-				brief?.context?.trim() ?? "",
-			].filter(Boolean);
-			effectiveBrief = {
-				...brief,
-				followUpOf: followUpOfId,
-				...(findingRef ? { findingRef } : {}),
-				...(boundedFiles.length > 0 ? { files: boundedFiles } : {}),
-				context: contextPieces.join("\n\n"),
-			};
-			if (closeSource && openSource && openSource.state === "pending_review") {
-				const srcWt = this.worktreeOf(followUpOfId);
-				if (!srcWt || isDepartmentWorktree(srcWt)) {
-					closeSourceCandidateId = followUpOfId;
-				}
-			}
-		}
-
-		// For isolated write tasks, convert relative `.pi/steward/...` file pointers to main-repo absolute paths so
-		// workers inside a git worktree (where gitignored `.pi/steward/` does not exist) never hit ENOENT on first read.
-		const willIsolateWriteTask =
-			resolved !== "boss" &&
-			!effectiveBrief?.readOnly &&
-			(effectiveBrief?.isolate === true ||
-				Boolean(this.team.members[resolved]?.role === "worker" && departmentOf(this.team.members[resolved]!)));
-		if (willIsolateWriteTask && effectiveBrief?.files?.length) {
-			const resolvedFiles = effectiveBrief.files.map((raw) => {
-				const trimmed = raw.trim();
-				if (!trimmed || isAbsolute(trimmed)) return trimmed;
-				const suffixMatch = /^(.*?)(:\d+(?:-\d+|:\d+)?)$/.exec(trimmed);
-				const pathPart = suffixMatch ? suffixMatch[1]! : trimmed;
-				const suffix = suffixMatch ? suffixMatch[2]! : "";
-				const posixPath = pathPart.replace(/\\/g, "/");
-				if (!/^(?:\.\/)?(?:\.pi\/steward|\.steward)(?:\/|$)/.test(posixPath)) return trimmed;
-				return `${resolve(this.cwd, pathPart)}${suffix}`;
-			});
-			effectiveBrief = { ...effectiveBrief, files: resolvedFiles };
-		}
-
-		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
-		const payload = formatTaskBrief(effectiveText, effectiveBrief, this.cwd);
-		const created = await this.insert(resolved, payload, {
-			...(workflowMeta?.taskId ? { taskId: workflowMeta.taskId } : {}),
-			assigner,
-			sender,
-			// // The persisted contract contains the goal's original text: store it even without optional fields, otherwise a goal with its own line breaks/field-style lines could only be reverse-parsed from the body.
-			brief: makeStoredBrief(effectiveText, effectiveBrief),
-			...(effectiveBrief?.title !== undefined ? { title: effectiveBrief.title } : {}),
-			...(effectiveBrief?.parentTaskId?.trim() ? { parentTaskId: effectiveBrief.parentTaskId.trim() } : {}),
-			...(reviewOfId ? { reviewOf: reviewOfId } : {}),
-			...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
-			...(followUpOfId ? { followUpOf: followUpOfId } : {}),
-			...(findingRef ? { findingRef } : {}),
-			...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
-			...(effectiveBrief?.acceptance ? { acceptance: effectiveBrief.acceptance } : {}),
-			...(effectiveBrief?.isolate ? { isolate: true } : {}),
-			...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
-			...(effectiveBrief?.independent ? { independent: true } : {}),
-			...(effectiveBrief?.contextMode ? { contextMode: effectiveBrief.contextMode } : {}),
-			...(effectiveBrief?.files?.length ? { files: effectiveBrief.files } : {}),
-			...(effectiveBrief?.writeScope?.length ? { writeScope: effectiveBrief.writeScope } : {}),
-			...(claimedFromPool ? { pool: claimedFromPool } : {}),
-			...(workflowMeta
-				? {
-						workflowId: workflowMeta.workflowId,
-						workflowNodeId: workflowMeta.workflowNodeId,
-						workflowNodeKind: workflowMeta.workflowNodeKind,
-					}
-				: {}),
-			...(actorGeneration !== undefined ? { actorGeneration } : {}),
-		});
-		if (claimedFromPool) created.pool = claimedFromPool;
-		if (closeSourceCandidateId) {
-			try {
-				const closeRes = await this.finishTask(assigner ?? "boss", closeSourceCandidateId, {
-					outcome: "done",
-					actorGeneration,
-				});
-				if (closeRes.ok) created.sourceClosed = true;
-			} catch {
-				// Best-effort source close must not roll back the already-dispatched follow-up task.
-			}
-		}
-		// If a deferred temporary member or temporary department just received new work, cancel the pending auto-release marker.
-		if (resolved !== "boss") this.roster.clearAutoReleasePending(resolved);
-		// Re-arm from the fresh task list: a manager-dispatched task produces no boss-bound receipt, so without this a silent
-		// boss would only learn about its straggler on their next unrelated turn.
-		this.delivery.armTailAlertWake("boss");
-		return created;
+		return createTaskForHost(
+			this.host,
+			{
+				getTeam: () => this.team,
+				isPaused: () => this.isPaused,
+				reload: () => this.reload(),
+				reloadAssignedTasks: (force) => this.tasks.reloadAssignedTasks(force),
+				codenameOf: (name) => this.codenameOf(name),
+				flushPendingBossMetrics: (finishedAt) => this.tasks.flushPendingBossMetrics(finishedAt),
+				poolSchedulerHooks: () => this.poolSchedulerHooks(),
+				insert: (dest, payload, opts) => this.insert(dest, payload, opts),
+				finishTask: (actor, id, opts) => this.finishTask(actor, id, opts),
+				clearAutoReleasePending: (member) => this.roster.clearAutoReleasePending(member),
+				armBossTailAlertWake: () => this.delivery.armTailAlertWake("boss"),
+			},
+			target,
+			text,
+			{
+				...(assigner !== undefined ? { assigner } : {}),
+				...(source !== undefined ? { source } : {}),
+				...(brief !== undefined ? { brief } : {}),
+				...(actorGeneration !== undefined ? { actorGeneration } : {}),
+				...(workflowMeta !== undefined ? { workflowMeta } : {}),
+			},
+		);
 	}
 
 	/** /** Kept for old call sites: equivalent to `createTask`; for pure conversation please use `sendTalk`. */
