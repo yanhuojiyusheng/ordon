@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	checkWorktreeToolCall,
 	containsCrossWorktreeWriteCommand,
+	formatDeliveredFrozenBlockReason,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 	WORKTREE_DELIVERED_FROZEN_BLOCK_REASON,
 	worktreeTaskIdFromCwd,
@@ -136,19 +137,40 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 
 	it("blocks writes and mutating shell commands while deliveredFrozen is true, and restores writes once unfrozen", () => {
 		const { repo, ownWt } = createWorktreeFixture();
+		const ownFrozenReason = formatDeliveredFrozenBlockReason("t-own", ownWt);
+		expect(ownFrozenReason).toContain("taskId=t-own");
+		expect(ownFrozenReason).toContain(`worktree=${ownWt}`);
+		expect(ownFrozenReason).not.toContain("t-sib");
 
 		// Frozen: write/edit inside own worktree and mutating git/shell commands are blocked.
+		const frozenOptions = {
+			isolated: true,
+			repoRoot: repo,
+			role: "worker",
+			deliveredFrozen: true,
+			taskWorktreeId: "t-own",
+			worktreePath: ownWt,
+		};
 		expect(
 			checkWorktreeToolCall(
 				{ toolName: "write", input: { path: "README.md" } },
 				ownWt,
-				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+				frozenOptions,
 			),
-		).toEqual({ block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON });
+		).toEqual({ block: true, reason: ownFrozenReason });
 
 		expect(
 			checkWorktreeToolCall(
 				{ toolName: "edit", input: { path: join(ownWt, "README.md") } },
+				ownWt,
+				frozenOptions,
+			),
+		).toEqual({ block: true, reason: ownFrozenReason });
+
+		// Direct guard callers without a session task identity keep the legacy reason (backward-compatible with existing tests).
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "write", input: { path: "README.md" } },
 				ownWt,
 				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
 			),
@@ -165,10 +187,10 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 				checkWorktreeToolCall(
 					{ toolName: "bash", input: { command } },
 					ownWt,
-					{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: true },
+					frozenOptions,
 				),
 				`expected frozen bash command to be blocked: ${command}`,
-			).toEqual({ block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON });
+			).toEqual({ block: true, reason: ownFrozenReason });
 		}
 
 		// Frozen: read-only inspection and `.pi/steward/tmp/` scratch notes stay allowed.
@@ -205,5 +227,31 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 				{ isolated: true, repoRoot: repo, role: "worker", deliveredFrozen: false },
 			),
 		).toBeUndefined();
+	});
+
+	it("names the current session taskId and worktree path in frozen refusals without confusing sibling worktrees", () => {
+		const { repo, ownWt, siblingWt } = createWorktreeFixture();
+		const reason = formatDeliveredFrozenBlockReason("t-own", ownWt);
+		expect(reason).toContain(WORKTREE_DELIVERED_FROZEN_BLOCK_REASON);
+		expect(reason).toContain("taskId=t-own");
+		expect(reason).toContain(`worktree=${ownWt}`);
+		expect(reason).not.toContain("t-sib");
+		expect(reason).not.toContain(siblingWt);
+
+		const explicit = checkWorktreeToolCall(
+			{ toolName: "write", input: { path: join(siblingWt, "README.md") } },
+			ownWt,
+			{
+				isolated: true,
+				repoRoot: repo,
+				role: "worker",
+				deliveredFrozen: true,
+				taskWorktreeId: "t-own",
+				worktreePath: ownWt,
+			},
+		);
+		expect(explicit?.block).toBe(true);
+		expect(explicit?.reason).toContain("taskId=t-own");
+		expect(explicit?.reason).toContain(`worktree=${ownWt}`);
 	});
 });

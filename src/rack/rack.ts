@@ -786,7 +786,7 @@ function createWorktreeGuardExtension(
 				record,
 				cwd,
 				isolated
-					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope }
+					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope, taskWorktreeId, worktreePath: cwd }
 					: { role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope },
 			);
 			if (blocked) return blocked;

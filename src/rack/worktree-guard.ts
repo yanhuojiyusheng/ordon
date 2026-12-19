@@ -64,6 +64,16 @@ export const WORKTREE_DELIVERED_FROZEN_BLOCK_REASON =
 	"This isolated task worktree is frozen while your delivery is in `pending_review` awaiting acceptance: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked so reviewers see an immutable tree. " +
 	"Read-only inspection remains allowed; wait for `finish_task` or `rework_task` (which automatically unfreezes the worktree).";
 
+/** Name the exact task/worktree whose current session cwd is frozen, so cross-task path confusion is diagnosable at a glance. */
+export function formatDeliveredFrozenBlockReason(taskWorktreeId?: string, worktreePath?: string): string {
+	const details = [
+		taskWorktreeId ? `taskId=${taskWorktreeId}` : undefined,
+		worktreePath ? `worktree=${worktreePath}` : undefined,
+	].filter((part): part is string => Boolean(part));
+	if (details.length === 0) return WORKTREE_DELIVERED_FROZEN_BLOCK_REASON;
+	return `${WORKTREE_DELIVERED_FROZEN_BLOCK_REASON} This freeze is bound to the current session's worktree (${details.join(", ")}), not to another task/worktree path you may be targeting.`;
+}
+
 export const WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON =
 	"Do not run mutating `git worktree` commands (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`) directly in bash: " +
 	"all worktrees must be created inside your own member folder and managed through the `worktree` tool (`worktree({ action: \"create\" | \"drop\" | \"list\" | \"show\" })`). " +
@@ -2650,10 +2660,15 @@ export function findWriteScopeViolationPath(
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly WriteScopeEntry[] } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly WriteScopeEntry[]; taskWorktreeId?: string; worktreePath?: string } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
+	// Only annotate when the session host (rack.ts) supplies the cwd's task worktree identity; direct callers without it keep the stable legacy reason.
+	const frozenReason = formatDeliveredFrozenBlockReason(
+		options.taskWorktreeId,
+		options.taskWorktreeId ? (options.worktreePath ?? cwd) : undefined,
+	);
 	if (record.toolName === "write" || record.toolName === "edit") {
 		const rawPath =
 			typeof args?.path === "string"
@@ -2692,7 +2707,7 @@ export function checkWorktreeToolCall(
 				}
 			}
 			if (!allowReadOnlyTmp && !allowExternalScratch) {
-				return { block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON };
+				return { block: true, reason: frozenReason };
 			}
 			return undefined;
 		}
@@ -2717,7 +2732,7 @@ export function checkWorktreeToolCall(
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!command?.trim()) return undefined;
 	if (options.deliveredFrozen && !isReadOnlyCommand(command)) {
-		return { block: true, reason: WORKTREE_DELIVERED_FROZEN_BLOCK_REASON };
+		return { block: true, reason: frozenReason };
 	}
 	if (options.role === "manager" && isPureSleepCommand(command)) {
 		return { block: true, reason: WORKTREE_PURE_SLEEP_BLOCK_REASON };
