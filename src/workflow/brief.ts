@@ -1059,6 +1059,44 @@ function normalizeBoundaries(raw: unknown): string[] {
 }
 
 /**
+ * Lines that would start a new contract field (or legacy section) if left unescaped inside a multi-line field value.
+ * Escaping only such continuation lines keeps the normal formatted body byte-for-byte unchanged.
+ */
+function isBriefMarkerLine(line: string): boolean {
+	return (
+		BRIEF_FIELD_HEAD_RE.test(line) ||
+		line.startsWith("[派活契约]") ||
+		line.startsWith("[Task brief]") ||
+		line.startsWith("<steward-map>")
+	);
+}
+
+/**
+ * Escape continuation lines that `parseTaskBrief` would otherwise misread as a new field/section marker. Lines that
+ * already start with backslash(es) before the marker are escaped again so the original content survives round-trip;
+ * ordinary backslash-leading prose is left byte-for-byte untouched.
+ */
+function escapeBriefContinuationLines(value: string): string {
+	const lines = value.split("\n");
+	return lines
+		.map((line, index) => {
+			if (index === 0) return line;
+			let start = 0;
+			while (line[start] === "\\") start += 1;
+			return isBriefMarkerLine(line.slice(start)) ? `\\${line}` : line;
+		})
+		.join("\n");
+}
+
+/** Inverse of `escapeBriefContinuationLines`: only marker-shaped lines carrying our leading escape(s) are decoded. */
+function isEscapedBriefContinuation(line: string): boolean {
+	if (!line.startsWith("\\")) return false;
+	let start = 0;
+	while (line[start] === "\\") start += 1;
+	return isBriefMarkerLine(line.slice(start));
+}
+
+/**
  * Assemble `goal` plus non-empty optional contract fields into a compact ticket body (no `<steward-map>` symbol table
  * appended anymore). With no effective optional field it returns `goal` verbatim, keeping the first/last bytes
  * compatible with existing behavior.
@@ -1072,11 +1110,12 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 	const verify = brief.verify?.trim();
 
 	const meta: string[] = [];
-	if (files.length > 0) meta.push(`- files: ${files.join(", ")}`);
-	if (writeScope.length > 0) meta.push(`- writeScope: ${writeScope.map(formatWriteScopeEntry).join(", ")}`);
-	if (context) meta.push(`- context: ${context}`);
-	if (boundaries.length > 0) meta.push(`- boundaries: ${boundaries.join(" | ")}`);
-	if (verify) meta.push(`- verify: ${verify}`);
+	if (files.length > 0) meta.push(`- files: ${escapeBriefContinuationLines(files.join(", "))}`);
+	if (writeScope.length > 0)
+		meta.push(`- writeScope: ${escapeBriefContinuationLines(writeScope.map(formatWriteScopeEntry).join(", "))}`);
+	if (context) meta.push(`- context: ${escapeBriefContinuationLines(context)}`);
+	if (boundaries.length > 0) meta.push(`- boundaries: ${escapeBriefContinuationLines(boundaries.join(" | "))}`);
+	if (verify) meta.push(`- verify: ${escapeBriefContinuationLines(verify)}`);
 	if (meta.length === 0) return goal;
 
 	return `${goal.trimEnd()}\n${meta.join("\n")}`;
@@ -1186,6 +1225,11 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 	};
 	for (const raw of tail.split("\n")) {
 		const line = raw.replace(/\r$/, "");
+		// Decode an escaped continuation line before marker matching so field-shaped content stays inside its field.
+		if (field && isEscapedBriefContinuation(line)) {
+			lines.push(line.slice(1));
+			continue;
+		}
 		const head = BRIEF_FIELD_HEAD_RE.exec(line);
 		if (head) {
 			flush();
