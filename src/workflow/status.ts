@@ -1168,6 +1168,8 @@ export class StatusTracker {
 		delete status.waitStartedAt;
 		delete status.runOwner;
 		delete status.currentTool;
+		delete status.currentToolName;
+		delete status.lastOperation;
 	}
 
 	private settleRunSegment(status: MemberStatus, now: number, keepPrior: boolean): void {
@@ -1652,7 +1654,10 @@ export class StatusTracker {
 		status.state = "dead";
 		status.note = NOTE_DEAD;
 		status.lastEventAt = now;
+		delete status.currentTool;
+		delete status.currentToolName;
 		delete status.activityPhase;
+		delete status.lastOperation;
 		delete status.retry;
 		delete status.compactingSince;
 		this.activeTools.set(name, 0);
