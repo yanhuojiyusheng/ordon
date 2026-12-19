@@ -5,7 +5,10 @@
  */
 
 import { Type, type Static } from "typebox";
+import { END_BRANCH, MAX_LOOP_BOUND, MAX_RUN_COMMANDS, OWNER_NODE } from "../workflow/graph-model.ts";
 import { writeScopeShorthandSchema } from "./create-task-schema.ts";
+
+export { GRAPH_BADGE_LEGEND, renderWorkflowGraph } from "../workflow/graph-render.ts";
 
 const pipeSchema = Type.Union([Type.Literal("summary"), Type.Literal("full"), Type.Literal("none")], {
 	description: 'Upstream output piping: "summary" (default), "full", or "none"',
@@ -19,7 +22,7 @@ export const workflowNodeInputSchema = Type.Object({
 	run: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
-			maxItems: 8,
+			maxItems: MAX_RUN_COMMANDS,
 			description: "Run node: shell commands in the inherited upstream worktree (0 tokens; pass/fail; no git push)",
 		}),
 	),
@@ -52,7 +55,7 @@ export const workflowEdgeObjectSchema = Type.Object({
 	when: Type.Optional(
 		Type.String({ minLength: 1, description: '"always" | "pass" | "fail" | checkpoint branch label' }),
 	),
-	max: Type.Optional(Type.Integer({ minimum: 1, maximum: 5, description: "Loop bound on a loop-closing edge" })),
+	max: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_LOOP_BOUND, description: "Loop bound on a loop-closing edge" })),
 	pipe: Type.Optional(pipeSchema),
 	ref: Type.Optional(Type.String({ minLength: 1, description: "Slice label within the source output" })),
 });
@@ -88,7 +91,7 @@ export const workflowParametersSchema = Type.Object({
 	nodes: Type.Optional(
 		Type.Record(Type.String(), workflowNodeInputSchema, {
 			description:
-				'create/add: node id -> { target, goal } | { run: [...] } | { owner: true }. "owner" is the reserved start/end boundary.',
+				`create/add: node id -> { target, goal } | { run: [...] } | { owner: true }. "${OWNER_NODE}" is the reserved start/end boundary.`,
 		}),
 	),
 	edges: Type.Optional(
@@ -99,7 +102,7 @@ export const workflowParametersSchema = Type.Object({
 	),
 	nodeId: Type.Optional(Type.String({ minLength: 1, description: "resume: paused checkpoint id (optional if only one)" })),
 	branch: Type.Optional(
-		Type.String({ minLength: 1, description: 'resume: outgoing branch label, or "end" to stop at this checkpoint' }),
+		Type.String({ minLength: 1, description: `resume: outgoing branch label, or "${END_BRANCH}" to stop at this checkpoint` }),
 	),
 	note: Type.Optional(Type.String({ description: "resume: instruction piped to the next nodes" })),
 	nodeIds: Type.Optional(
