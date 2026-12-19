@@ -63,6 +63,7 @@ function setup(warnings: string[]) {
 	warnings.length = 0;
 	return {
 		rt,
+		paths,
 		crashLog,
 		memberHandler: (): ((member: string, event: RackEvent) => void) => {
 			if (!memberHandler) throw new Error("member event handler was not registered");
@@ -137,7 +138,7 @@ it("member recovered callback contains sync throws and rejected async handovers"
 		expect(() => ctx.recoveredHandler()("w1")).not.toThrow();
 		tracker.markAlive = originalMarkAlive;
 
-		ctx.rt.team.members.w1!.department = "ops";
+		ctx.rt.team.members.w1!.department = "old-dept";
 		const roster = ctx.rt as unknown as {
 			roster: { deliverHandover: (department: string) => Promise<unknown> };
 		};
@@ -145,6 +146,10 @@ it("member recovered callback contains sync throws and rejected async handovers"
 		roster.roster.deliverHandover = async () => {
 			throw new Error("recover async Bearer recover-async-secret");
 		};
+		const diskTeam = loadTeam(ctx.paths);
+		diskTeam.departments.push({ name: "ops", manager: "", members: ["w1"] });
+		diskTeam.members.w1!.department = "ops";
+		saveTeam(ctx.paths, diskTeam);
 		expect(() => ctx.recoveredHandler()("w1")).not.toThrow();
 		await new Promise((resolve) => setTimeout(resolve, 25));
 		roster.roster.deliverHandover = originalHandover;
@@ -162,5 +167,37 @@ it("member recovered callback contains sync throws and rejected async handovers"
 		expect(log).not.toContain("recover-async-secret");
 	} finally {
 		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+it("member recovered callback reloads the roster before delivering handover to the current department", () => {
+	const warnings: string[] = [];
+	const ctx = setup(warnings);
+	const roster = ctx.rt as unknown as {
+		roster: { deliverHandover: (department: string) => Promise<unknown> };
+	};
+	const originalHandover = roster.roster.deliverHandover;
+	const delivered: string[] = [];
+	roster.roster.deliverHandover = async (department) => {
+		delivered.push(department);
+		return 0;
+	};
+	try {
+		ctx.rt.team.members.w1!.department = "old-dept";
+		const moved = loadTeam(ctx.paths);
+		moved.departments.push({ name: "new-dept", manager: "", members: ["w1"] });
+		moved.members.w1!.department = "new-dept";
+		saveTeam(ctx.paths, moved);
+		ctx.recoveredHandler()("w1");
+		expect(delivered, "must use the freshly reloaded department, not the stale in-memory one").toEqual(["new-dept"]);
+
+		ctx.rt.team.members.w1!.department = "stale-dept";
+		const fired = loadTeam(ctx.paths);
+		fired.members.w1!.department = "";
+		saveTeam(ctx.paths, fired);
+		ctx.recoveredHandler()("w1");
+		expect(delivered, "a member fired from the old department must not receive its stale handover").toEqual(["new-dept"]);
+	} finally {
+		roster.roster.deliverHandover = originalHandover;
 	}
 });

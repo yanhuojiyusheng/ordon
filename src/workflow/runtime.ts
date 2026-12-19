@@ -954,7 +954,7 @@ export class StewardRuntime {
 		this.pool.onMemberRecovered((member) => {
 			try {
 				this.tracker.markAlive(member);
-				const department = this.team.members[member]?.department;
+				const department = this.reload().members[member]?.department;
 				if (department) {
 					this.trackMemberCallbackPromise("runtime-member-recovered", member, this.roster.deliverHandover(department));
 				}

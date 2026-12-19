@@ -135,3 +135,23 @@ it("status-note producers switched to English: markPaused/markDead/interrupt dow
 		rmSync(stops.dir, { recursive: true, force: true });
 	}
 });
+
+it("markAlive preserves the paused note on interrupted members and only clears notes when recovering from dead", () => {
+	const live = freshTracker("recover-note");
+	try {
+		const tracker = live.tracker;
+		tracker.begin("w1");
+		tracker.markPaused("w1");
+		tracker.markAlive("w1");
+		expect(tracker.get("w1")?.state, "a paused member stays interrupted after recovery").toBe("interrupted");
+		expect(tracker.get("w1")?.note, "markAlive must not wipe the paused note").toBe(NOTE_PAUSED);
+
+		tracker.markDead("w1");
+		tracker.markAlive("w1");
+		const after = tracker.get("w1");
+		expect(after?.state, "a dead member returns to idle after recovery").toBe("idle");
+		expect(after?.note, "the dead note is cleared after recovery").toBeUndefined();
+	} finally {
+		rmSync(live.dir, { recursive: true, force: true });
+	}
+});

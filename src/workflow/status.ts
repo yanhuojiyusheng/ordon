@@ -1716,8 +1716,10 @@ export class StatusTracker {
 	markAlive(name: string): void {
 		const status = this.states.get(name);
 		if (!status) return;
-		if (status.state === "dead") status.state = "idle";
-		delete status.note;
+		if (status.state === "dead") {
+			status.state = "idle";
+			delete status.note;
+		}
 		status.lastEventAt = Date.now();
 		this.flush(status);
 	}
