@@ -101,6 +101,36 @@ describe("check:docs strip-types import extraction stays statement-scoped", () =
 				source: 'export type { A };\r\nimport { b } from "./b.js";\r\n',
 				expected: ["./b.js"],
 			},
+			{
+				name: "leading BOM before an import/export statement is recognized",
+				source: '\uFEFFimport { a } from "./bom.js";\nexport { b } from "./bom-export.js";\n',
+				expected: ["./bom.js", "./bom-export.js"],
+			},
+			{
+				name: "leading spaces and tabs before top-level import/export are recognized",
+				source: '  import { a } from "./indented-import.js";\n\texport { b } from "./indented-export.js";\n',
+				expected: ["./indented-import.js", "./indented-export.js"],
+			},
+			{
+				name: "all-inline type import specifiers are type-only",
+				source: 'import { type A, type B as C, } from "./types-only.js";\nimport { value } from "./after-types.js";\n',
+				expected: ["./after-types.js"],
+			},
+			{
+				name: "all-inline type export specifiers are type-only",
+				source: 'export { type A, type default as B } from "./types-export.js";\n',
+				expected: [],
+			},
+			{
+				name: "mixed inline type and value specifiers remain value imports",
+				source: 'import { type A, B } from "./mixed-import.js";\nexport { type C, D } from "./mixed-export.js";\n',
+				expected: ["./mixed-import.js", "./mixed-export.js"],
+			},
+			{
+				name: "a binding named type is not treated as an inline type modifier",
+				source: 'import { type } from "./named-type.js";\nimport { type as Type } from "./type-alias.js";\n',
+				expected: ["./named-type.js", "./type-alias.js"],
+			},
 		] as const;
 		const sandbox = mkdtempSync(join(tmpdir(), "pi-import-scan-"));
 		try {

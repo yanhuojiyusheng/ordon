@@ -2002,6 +2002,81 @@ const parseStaticClause = (text, start, initialSpecifier) => {
 	}
 	return { end: text.length, specifier };
 };
+/** True when a `{ ... }` named clause has at least one specifier and every specifier uses an inline `type` modifier. */
+const namedClauseIsTypeOnly = (text, braceStart) => {
+	const nextToken = (start, limit) => {
+		let i = start;
+		while (i < limit) {
+			const ch = text[i];
+			if (/\s/.test(ch)) {
+				i += 1;
+				continue;
+			}
+			if (ch === "/" && text[i + 1] === "/") {
+				i = Math.min(skipLineComment(text, i + 2), limit);
+				continue;
+			}
+			if (ch === "/" && text[i + 1] === "*") {
+				i = Math.min(skipBlockComment(text, i + 2), limit);
+				continue;
+			}
+			break;
+		}
+		return i;
+	};
+	const isKeyword = (i, word) => text.startsWith(word, i) && !isIdentChar(text[i + word.length]);
+	let i = braceStart + 1;
+	let depth = 1;
+	let segmentStart = i;
+	let hasSpecifier = false;
+	let allTypeOnly = true;
+	const inspectSegment = (start, end) => {
+		const tokenStart = nextToken(start, end);
+		if (tokenStart >= end) return;
+		hasSpecifier = true;
+		if (isKeyword(tokenStart, "type")) {
+			const afterType = nextToken(tokenStart + 4, end);
+			if (afterType < end && !isKeyword(afterType, "as")) return;
+		}
+		allTypeOnly = false;
+	};
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "/" && text[i + 1] === "/") {
+			i = skipLineComment(text, i + 2);
+			continue;
+		}
+		if (ch === "/" && text[i + 1] === "*") {
+			i = skipBlockComment(text, i + 2);
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			i = skipQuoted(text, i).end;
+			continue;
+		}
+		if (ch === "`") {
+			i = skipTemplate(text, i);
+			continue;
+		}
+		if (ch === "{") {
+			depth += 1;
+			i += 1;
+		} else if (ch === "}") {
+			depth -= 1;
+			if (depth === 0) {
+				inspectSegment(segmentStart, i);
+				return hasSpecifier && allTypeOnly;
+			}
+			i += 1;
+		} else if (ch === "," && depth === 1) {
+			inspectSegment(segmentStart, i);
+			if (hasSpecifier && !allTypeOnly) return false;
+			segmentStart = i + 1;
+			i += 1;
+		} else i += 1;
+	}
+	return false;
+};
 const parseStaticStatement = (text, start, keyword) => {
 	let i = nextNonSpace(text, start + keyword.length);
 	let typeOnly = false;
@@ -2019,6 +2094,7 @@ const parseStaticStatement = (text, start, keyword) => {
 	} else if (text[i] !== "{" && text[i] !== "*") {
 		return null;
 	}
+	if (!typeOnly && text[i] === "{" && namedClauseIsTypeOnly(text, i)) typeOnly = true;
 	const clause = parseStaticClause(text, i, undefined);
 	return { ...clause, typeOnly };
 };
@@ -2045,13 +2121,15 @@ const stripTypesValueImports = (text) => {
 			continue;
 		}
 		if (i === 0 || text[i - 1] === "\n") {
-			const keyword = text.startsWith("import", i) && !isIdentChar(text[i + 6])
+			let start = i;
+			while (start < text.length && text[start] !== "\n" && (/\s/.test(text[start]) || text[start] === "\uFEFF")) start += 1;
+			const keyword = text.startsWith("import", start) && !isIdentChar(text[start + 6])
 				? "import"
-				: text.startsWith("export", i) && !isIdentChar(text[i + 6])
+				: text.startsWith("export", start) && !isIdentChar(text[start + 6])
 					? "export"
 					: null;
 			if (keyword) {
-				const parsed = parseStaticStatement(text, i, keyword);
+				const parsed = parseStaticStatement(text, start, keyword);
 				if (parsed) {
 					if (!parsed.typeOnly && parsed.specifier !== undefined) out.push(parsed.specifier);
 					i = parsed.end;
