@@ -1301,3 +1301,45 @@ it("sitting department manager manages department-scoped pool via member RPC wit
 	expect(dispatched.ok, dispatched.text).toBe(true);
 	expect(dispatched.details?.pool).toBe("be-pool");
 });
+
+it("finish_task(cancelled) on a waitingPool task settles without InvalidNameError on the pool target", async () => {
+	const dir = initGitRepo("steward-pool-cancel-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1"] })).ok,
+	).toBe(true);
+	const busy = await rt.createTask("fixers", "Busy", "boss");
+	expect(await waitUntil(() => gates.has(`${busy.target}:${busy.taskId}`))).toBe(true);
+	const queued = await rt.createTask("fixers", "Queued", "boss");
+	expect(queued.waitingPool).toBe(true);
+	expect(readTaskLedger(paths).get(queued.taskId)?.target).toBe("pool:fixers");
+
+	// Cancel the unclaimed pool-queued task: its target is the pseudo target "pool:fixers", which must never be looked
+	// up in the member status tracker (that lookup validates member names and throws InvalidNameError on the colon).
+	const cancelled = await rt.finishTask("boss", queued.taskId, { outcome: "cancelled" });
+	expect(cancelled.ok, cancelled.message).toBe(true);
+	expect(readTaskLedger(paths).has(queued.taskId)).toBe(false);
+
+	// A genuinely malformed member name must still fail closed in the status tracker.
+	expect(() => rt.tracker.get("pool:fixers")).toThrow(/Invalid/i);
+
+	for (const resolve of gates.values()) resolve();
+});

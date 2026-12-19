@@ -60,9 +60,15 @@ import {
 	activeLinkedReviewsForSubject,
 	activeReviewRefusalMessage,
 	cleanupReportTmp,
+	isPoolTarget,
 	openLinkedReviewsForSubject,
 	type MutateAssignedTasksFn,
 } from "./shared.js";
+
+/** Pool pseudo-targets (`pool:<name>`) address the queue, not a member: `tracker.get` validates member names and throws InvalidNameError on the colon. */
+function memberTrackerOf(host: RuntimeHost, target: string): ReturnType<RuntimeHost["tracker"]["get"]> {
+	return isPoolTarget(target) ? undefined : host.tracker.get(target);
+}
 
 /**
  * Row fingerprint from the finish stage 1 snapshot → in-lock recheck in stage 2 (only fields another foreground action can change):
@@ -726,12 +732,13 @@ async function finishTaskLocked(
 	// and consuming metrics: this lets the rack emit final turn usage (avoiding truncated metrics.jsonl) and release the
 	// worktree lock cleanly.
 	const initialConcurrent = host.concurrentTasks.has(cleanId);
+	const initialMemberTracker = memberTrackerOf(host, target);
 	const initialRunningThisTask = Boolean(
 		pendingJob &&
 			!initialConcurrent &&
-			(host.tracker.get(target)?.taskId === cleanId || host.worktrees.writers.get(cleanId) === target),
+			(initialMemberTracker?.taskId === cleanId || host.worktrees.writers.get(cleanId) === target),
 	);
-	const initialMemberState = host.tracker.get(target)?.state;
+	const initialMemberState = initialMemberTracker?.state;
 	const initialHasNextQueued = Boolean(
 		pendingJob && [...host.pending.values()].some((p) => p !== pendingJob && p.target === target),
 	);
@@ -1024,12 +1031,13 @@ async function finishTaskLocked(
 	const finishSnapshot = record ? finishRowFingerprint(record) : undefined;
 
 	const isConcurrent = host.concurrentTasks.has(cleanId);
+	const memberTracker = memberTrackerOf(host, target);
 	const runningThisTask = Boolean(
 		pendingJob &&
 			!isConcurrent &&
-			(host.tracker.get(target)?.taskId === cleanId || host.worktrees.writers.get(cleanId) === target),
+			(memberTracker?.taskId === cleanId || host.worktrees.writers.get(cleanId) === target),
 	);
-	const memberState = host.tracker.get(target)?.state;
+	const memberState = memberTracker?.state;
 	const hasNextQueued = Boolean(pendingJob && [...host.pending.values()].some((p) => p !== pendingJob && p.target === target));
 	const liveRunState = memberState === "running" || memberState === "stuck";
 	const sharedTurnByTarget = [...host.pending.entries()].some(
@@ -1106,7 +1114,7 @@ async function finishTaskLocked(
 				new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
 			]);
 		}
-		if (outcome === "cancelled" && host.tracker.get(target)?.taskId === cleanId) {
+		if (outcome === "cancelled" && memberTrackerOf(host, target)?.taskId === cleanId) {
 			host.tracker.finish(target, "cancelled");
 		}
 	}
@@ -1807,7 +1815,7 @@ async function finishTaskLocked(
 	clearTaskVerification(host.paths, cleanId);
 
 	const remainingForTarget = hooks.assignedTasksOf(target);
-	host.refreshMemberPlanStatus(target);
+	if (!isPoolTarget(target)) host.refreshMemberPlanStatus(target);
 
 	host.emitViz({
 		kind: "message",
@@ -1827,10 +1835,10 @@ async function finishTaskLocked(
 			: { released: false };
 
 	if (!tempRelease.released) {
-		await host.syncMemberContext(target, outcome === "cancelled");
+		if (!isPoolTarget(target)) await host.syncMemberContext(target, outcome === "cancelled");
 		host.broadcastMemberContexts(false);
 
-		const memberTracker = host.tracker.get(target);
+		const memberTracker = memberTrackerOf(host, target);
 		const memberStatus = memberTracker?.state ?? "idle";
 		const runningFinishedTask = memberTracker?.taskId === cleanId;
 		const hasActiveRemaining = remainingForTarget.some((r) => r.state === "active");

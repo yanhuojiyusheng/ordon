@@ -35,6 +35,7 @@ import { readTaskHistoryAll, type TaskHistoryRecord } from "../task-history.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "../task-plan.js";
 import { formatVerificationBlock } from "../verification.js";
 import { readTaskVerification } from "../verification-store.js";
+import { isPoolTarget } from "./shared.js";
 
 /** Fixed prefix returned by `getTaskText({ taskId })` when the task does not exist; `tools/boss/get-task.ts` relies on it to set `isError: true`. */
 export const TASK_NOT_FOUND_PREFIX = "Task not found: ";
@@ -420,7 +421,7 @@ export function getTaskTextForHost(
 			}
 			const timelineLine = timelineParts.length > 0 ? `\nTimeline: ${timelineParts.join(" · ")}` : "";
 			const liveStatus =
-				rec.target !== "boss" && (rec.state === "active" || rec.state === "queued")
+				rec.target !== "boss" && !isPoolTarget(rec.target) && (rec.state === "active" || rec.state === "queued")
 					? formatMemberLiveActivity(host.tracker.get(rec.target), now)
 					: undefined;
 			const liveLine = liveStatus ? `\nLive: ${liveStatus.phaseLabel} · ${liveStatus.detailLine}` : "";

@@ -35,6 +35,11 @@ export class RowVanished extends Error {
 	}
 }
 
+/** True for pool pseudo-targets (`pool:<name>`): they address the queue, not a member, so member-status lookups must skip them. */
+export function isPoolTarget(raw: string): boolean {
+	return /^pool:/i.test(raw.trim());
+}
+
 /** Row states allowed in a dispatch start window: `queued` while a write task waits, `active` otherwise. */
 export const START_STATES = ["active", "queued"] as const satisfies readonly TaskLifecycleState[];
 
