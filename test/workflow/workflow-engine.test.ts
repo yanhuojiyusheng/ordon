@@ -9,7 +9,8 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createWorkflowTool } from "../../src/tools/boss/workflow.ts";
 import { createMemberWorkflowTool } from "../../src/tools/member/workflow.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import { handleWorkflowActionForHost, type WorkflowEngineHooks } from "../../src/workflow/graph-engine.ts";
+import { handleWorkflowActionForHost, onWorkflowTaskDeliveredForHost, type WorkflowEngineHooks } from "../../src/workflow/graph-engine.ts";
+import { compileWorkflowGraph } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
@@ -797,6 +798,188 @@ it("workflow add does not close a consumed source task when the locked recompile
 	expect(closed).toEqual([]);
 	expect(source.state).toBe("pending_review");
 	expect(warnings).toEqual([]);
+});
+
+it("dispatch failure racing a workflow cancellation does not block-overwrite or notify", async () => {
+	const dir = initGitRepo("steward-wf2-stale-dispatch-cancel-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const announced: string[] = [];
+	const host = {
+		paths,
+		cwd: dir,
+		assignedTasks: new Map(),
+		pending: new Map(),
+		team,
+		stoppingMembers: new Set(),
+		codenameOf: (name: string) => team.members[name]?.codename ?? name,
+		reload: () => team,
+		reloadAssignedTasks: () => {},
+		worktreeOf: () => undefined,
+		onWarning: () => {},
+	} as unknown as RuntimeHost;
+	const hooks = {
+		acceptanceRunner: { cancel: () => {} },
+		dispatchWorkflowTask: async (opts: { workflowId: string; workflowNodeId: string }) => {
+			// Simulate the owner cancelling the workflow while dispatch is still in flight.
+			mutateWorkflowLedger(paths, (ledger, markDirty) => {
+				const wf = ledger.workflows[opts.workflowId];
+				const node = wf?.nodes[opts.workflowNodeId];
+				if (!wf || !node) return;
+				wf.status = "cancelled";
+				node.state = "cancelled";
+				node.updatedAt = Date.now();
+				markDirty();
+			});
+			throw new Error("simulated dispatch failure after cancellation");
+		},
+		announceToBoss: (text: string) => {
+			announced.push(text);
+			return true;
+		},
+		deliverReceipt: () => ({ delivered: true }),
+		onChange: () => {},
+	} as unknown as WorkflowEngineHooks;
+
+	const created = await handleWorkflowActionForHost(host, hooks, "boss", {
+		action: "create",
+		nodes: { step: { target: "w1", goal: "Do step" } },
+	});
+	expect(created.ok).toBe(true);
+	expect(created.message).not.toContain("Blocked:");
+	expect(announced).toEqual([]);
+	const wf = readWorkflowLedger(paths).workflows[created.workflowId!]!;
+	expect(wf.status).toBe("cancelled");
+	expect(wf.nodes.step?.state).toBe("cancelled");
+	expect(wf.nodes.step?.blockReason).toBeUndefined();
+	expect(wf.nodes.step?.taskId).toBeDefined();
+});
+
+it("failed automatic rework racing a terminal node transition leaves the node untouched and silent", async () => {
+	const dir = initGitRepo("steward-wf2-stale-rework-terminal-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "r1", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const now = Date.now();
+	const compiled = compileWorkflowGraph(
+		{
+			nodes: {
+				fix: { target: "w1", goal: "Fix it" },
+				review: { target: "r1", goal: "Review it" },
+			},
+			edges: ["fix -> review", "review -> fix (fail, max=2)"],
+		},
+		{ now, isReadOnlyTarget: (target) => target === "r1", resolveExternalTask: () => undefined },
+	);
+	const wfId = "wf-stale-rework";
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows[wfId] = {
+			version: 2,
+			id: wfId,
+			owner: "boss",
+			ownerDepartment: "",
+			status: "active",
+			nodes: compiled.nodes,
+			nodeOrder: compiled.nodeOrder,
+			edges: compiled.edges,
+			edgeStates: {},
+			edgeSeq: compiled.edgeSeq,
+			activitySeq: 2,
+			createdAt: now,
+			updatedAt: now,
+		};
+		const wf = ledger.workflows[wfId]!;
+		const fix = wf.nodes.fix!;
+		fix.state = "pending_review";
+		fix.taskId = "t-fix";
+		fix.assignedMember = "w1";
+		fix.activations = 1;
+		const review = wf.nodes.review!;
+		review.state = "running";
+		review.taskId = "t-review";
+		review.assignedMember = "r1";
+		review.activations = 1;
+		markDirty();
+	});
+
+	const fakeFixTask = { taskId: "t-fix", target: "w1", state: "pending_review", reportedDone: true } as unknown as AssignedTaskRecord;
+	const announced: string[] = [];
+	let reworkFinished!: () => void;
+	const reworkDone = new Promise<void>((resolve) => {
+		reworkFinished = resolve;
+	});
+	let changed = false;
+	const host = {
+		paths,
+		cwd: dir,
+		assignedTasks: new Map([[fakeFixTask.taskId, fakeFixTask]]),
+		pending: new Map(),
+		team,
+		stoppingMembers: new Set(),
+		codenameOf: (name: string) => team.members[name]?.codename ?? name,
+		reload: () => team,
+		reloadAssignedTasks: () => {},
+		worktreeOf: () => undefined,
+		onWarning: () => {},
+	} as unknown as RuntimeHost;
+	const hooks = {
+		acceptanceRunner: { cancel: () => {} },
+		dispatchWorkflowTask: async () => {
+			throw new Error("unexpected fresh dispatch");
+		},
+		reworkTask: async () => {
+			// The node reaches a terminal state (e.g. owner closed it directly) while rework is awaited.
+			mutateWorkflowLedger(paths, (ledger, markDirty) => {
+				const node = ledger.workflows[wfId]?.nodes.fix;
+				if (!node) return;
+				node.state = "done";
+				node.updatedAt = Date.now();
+				markDirty();
+			});
+			reworkFinished();
+			return { ok: false, message: "simulated automatic rework refusal" };
+		},
+		finishTask: async () => ({ ok: true, message: "closed" }),
+		announceToBoss: (text: string) => {
+			announced.push(text);
+			return true;
+		},
+		deliverReceipt: () => ({ delivered: true }),
+		onChange: () => {
+			changed = true;
+		},
+	} as unknown as WorkflowEngineHooks;
+
+	const outcome = onWorkflowTaskDeliveredForHost(host, hooks, {
+		taskId: "t-review",
+		workflowId: wfId,
+		workflowNodeId: "review",
+		sender: team.members.r1!,
+		senderLabel: "r1",
+		deliverableVersion: 1,
+		summary: "changes required",
+		body: "changes required",
+		explicitVerdict: "fail",
+	});
+	expect(outcome.suppressDefaultReceipt).toBe(true);
+	await reworkDone;
+	await waitFor(() => changed);
+
+	const wf = readWorkflowLedger(paths).workflows[wfId]!;
+	expect(wf.status).toBe("active");
+	expect(wf.nodes.fix?.state).toBe("done");
+	expect(wf.nodes.fix?.blockReason).toBeUndefined();
+	expect(announced.some((m) => m.includes("[WORKFLOW BLOCKED]"))).toBe(false);
 });
 
 it("workflow add warns explicitly when closing a consumed source task fails or throws", async () => {

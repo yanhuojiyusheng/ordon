@@ -835,16 +835,25 @@ function archiveWorkflow(host: RuntimeHost, wf: GraphWorkflowRecord, status: "co
 // Effect execution (outside the lock)
 // ---------------------------------------------------------------------------
 
+function isBlockableNodeState(state: GraphNodeRecord["state"]): boolean {
+	return state === "waiting" || state === "running" || state === "pending_review" || state === "paused";
+}
+
+/**
+ * Mark a node blocked only while its workflow is still active and the node is in a blockable
+ * non-terminal state. Stale async failures (after cancellation/completion) are ignored silently.
+ */
 function markBlocked(
 	host: RuntimeHost,
 	wfId: string,
 	nodeId: string,
 	reason: string,
 	clearPreallocatedTaskId?: string,
-): void {
-	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const node = ledger.workflows[wfId]?.nodes[nodeId];
-		if (!node) return;
+): boolean {
+	return mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const wf = ledger.workflows[wfId];
+		const node = wf?.nodes[nodeId];
+		if (!wf || wf.status !== "active" || !node || !isBlockableNodeState(node.state)) return false;
 		if (clearPreallocatedTaskId && node.taskId === clearPreallocatedTaskId) {
 			delete node.taskId;
 		}
@@ -852,6 +861,7 @@ function markBlocked(
 		node.blockReason = reason;
 		node.updatedAt = Date.now();
 		markDirty();
+		return true;
 	});
 }
 
@@ -935,8 +945,7 @@ async function dispatchAgent(
 		const res = await hooks.reworkTask(wf.owner, node.taskId, text, { automated: true });
 		if (!res.ok) {
 			const reason = `automatic rework of "${node.id}" (${node.taskId}) failed: ${res.message}`;
-			markBlocked(host, wfId, node.id, reason);
-			return { nodeId: node.id, reason };
+			return markBlocked(host, wfId, node.id, reason) ? { nodeId: node.id, reason } : undefined;
 		}
 		return undefined;
 	}
@@ -1015,8 +1024,7 @@ async function dispatchAgent(
 		return undefined;
 	} catch (error) {
 		const reason = `failed to dispatch node "${node.id}": ${(error as Error).message}`;
-		markBlocked(host, wfId, node.id, reason, preallocatedTaskId);
-		return { nodeId: node.id, reason };
+		return markBlocked(host, wfId, node.id, reason, preallocatedTaskId) ? { nodeId: node.id, reason } : undefined;
 	}
 }
 
@@ -1160,7 +1168,7 @@ async function executeEffects(
 		const snap = readWorkflowLedger(host.paths).workflows[wfId];
 		for (const b of blocked) {
 			const node = snap?.nodes[b.nodeId];
-			if (!snap || !node) continue;
+			if (!snap || snap.status !== "active" || !node || node.state !== "blocked") continue;
 			if (options.inline) inlineNotes.push(`Blocked: ${b.nodeId} — ${clipText(redactCommandSecrets(b.reason), 300, "…")}`);
 			else notifyWorkflowOwner(host, hooks, snap, formatBlockedCard(host, snap, node, b.reason), { urgent: true, eventType: "blocker" });
 		}
