@@ -1711,13 +1711,15 @@ export function deliverReportForHost(
 			() => {
 				decorated?.release();
 				// Replay the decorated payload: the capacity footer (and its `[Tail-alert]`) must survive the handover.
-				host.queueHandover(targetDept, {
+				const handedOver = host.queueHandover(targetDept, {
 					...item,
 					text: outboundPayload,
 					...(flushedReceipts.length > 0 ? { receiptsDone: flushedReceipts } : {}),
 				});
-				markReceiptDone();
-				settleFlushed();
+				if (handedOver) {
+					markReceiptDone();
+					settleFlushed();
+				}
 			},
 		);
 		return;
