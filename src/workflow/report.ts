@@ -58,8 +58,8 @@ const SECRET_ASSIGN_RE =
 /** Colon-form credential keys (`password`, `api_key`, `access_tokens`, …). */
 const COLON_SECRET_KEYWORD_RE =
 	/(?:PASSWORDS?|PASSWDS?|SECRETS?|TOKENS?|API[_-]?KEYS?|ACCESS[_-]?KEYS?|CREDENTIALS?|SESSION[_-]?IDS?|PRIVATE[_-]?KEYS?)(?![A-Za-z0-9])/i;
-/** Candidate `key:` prefixes; the arbitrary-length key is bounded only by line/structural boundaries and validated in JS. */
-const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*["']?[ \t]*:[ \t]*)/g;
+/** Candidate `key:` prefixes; keys may be wrapped in plain or backslash-escaped quotes (`"token":`, `\"token\":`). */
+const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])((?:\\?["'])?[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*:[ \t]*)/g;
 const MAX_COLON_BRACE_CHARS = 512;
 /** Numeric / formatted token counters (e.g. `128000`, `12,345`, `12.5k / 200k`, `12345 (cached 4000)`). */
 const COLON_NUMERIC_VALUE_RE =
@@ -170,8 +170,13 @@ function maskHeaderValue(prefix: string, header: string, value: string): string 
 	return `${prefix}${header}${quote}[REDACTED]${quote}`;
 }
 
-/** Mask a colon-form credential value while preserving its quote style and any trailing spaces before a delimiter. */
+/** Mask a colon-form credential value while preserving its quote style (plain or backslash-escaped) and trailing spaces. */
 function maskColonSecretValue(value: string): string {
+	if (value.startsWith('\\"') || value.startsWith("\\'")) {
+		const quote = value.slice(0, 2);
+		const masked = `${quote}[REDACTED]${quote}`;
+		return value === masked ? value : masked;
+	}
 	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
 	if (quote) return `${quote}[REDACTED]${quote}`;
 	const trailing = /[ \t]+$/.exec(value)?.[0] ?? "";
@@ -187,9 +192,12 @@ function isStatisticalTokenKey(key: string): boolean {
 	return /^tokens?[_-](?:count|limit|budget|window|size|length|max|min|total|usage|rate|price|cost|per)/i.test(key);
 }
 
-/** Numeric (optionally quoted) values are statistics; string values under plural token keys are still redacted as credentials. */
+/** Numeric (optionally quoted, plain or backslash-escaped) values are statistics; string values under plural token keys stay redacted. */
 function isNumericColonValue(value: string): boolean {
 	const trimmed = value.replace(/[ \t]+$/, "");
+	if ((trimmed.startsWith('\\"') && trimmed.endsWith('\\"')) || (trimmed.startsWith("\\'") && trimmed.endsWith("\\'"))) {
+		return trimmed.length >= 4 && COLON_NUMERIC_VALUE_RE.test(trimmed.slice(2, -2));
+	}
 	const quote = trimmed.startsWith('"') || trimmed.startsWith("'") ? trimmed[0] : "";
 	const inner = quote && trimmed.endsWith(quote) ? trimmed.slice(1, -1) : trimmed;
 	return COLON_NUMERIC_VALUE_RE.test(inner);
@@ -230,6 +238,49 @@ function parseColonBraceValue(text: string, start: number): number | undefined {
 	return undefined;
 }
 
+/** True when the value starts with a plain quote or a backslash-escaped quote (`\"…\"` / `\'…\'`). */
+function isColonValueQuoted(text: string, valueStart: number): boolean {
+	const first = text[valueStart];
+	if (first === '"' || first === "'") return true;
+	const next = text[valueStart + 1];
+	return first === "\\" && (next === '"' || next === "'");
+}
+
+/**
+ * Parse a backslash-escaped quoted value (`\"secret\"`) on the current line; returns the exclusive end offset when closed.
+ * A quote preceded by a single backslash (after pairing `\\` escapes) closes the value, while a JSON-escaped inner quote
+ * (`\\\"`) stays part of the value. Linear scan, no backtracking.
+ */
+function parseEscapedQuotedValue(text: string, start: number, quote: '"' | "'"): number | undefined {
+	let i = start + 2;
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\r" || ch === "\n") return undefined;
+		if (ch !== "\\") {
+			if (ch === quote) {
+				i += 1;
+				continue;
+			}
+			i += 1;
+			continue;
+		}
+		let j = i;
+		while (j < text.length && text[j] === "\\") j += 1;
+		const next = text[j];
+		if (next === undefined || next === "\r" || next === "\n") return undefined;
+		if (next === quote) {
+			const runLength = j - i;
+			// Odd backslash run: unescaped source quote (run % 4 === 1) closes, escaped source quote stays inside.
+			if (runLength % 2 === 1 && Math.floor(runLength / 2) % 2 === 0) return j + 1;
+			if (runLength % 2 === 0) return undefined;
+			i = j + 1;
+			continue;
+		}
+		i = j;
+	}
+	return undefined;
+}
+
 /** Parse a quoted colon value on the current line; returns the exclusive end offset when closed. */
 function parseColonQuotedValue(text: string, start: number, quote: '"' | "'"): number | undefined {
 	let i = start + 1;
@@ -259,6 +310,10 @@ function parseColonValueEnd(text: string, start: number, allowSpaces: boolean): 
 	const first = text[start];
 	if (first === undefined || first === "\r" || first === "\n") return undefined;
 	if (first === '"' || first === "'") return parseColonQuotedValue(text, start, first);
+	if (first === "\\") {
+		const next = text[start + 1];
+		if (next === '"' || next === "'") return parseEscapedQuotedValue(text, start, next);
+	}
 	let i: number;
 	if (first === "{") {
 		const braceEnd = parseColonBraceValue(text, start);
@@ -289,7 +344,11 @@ function classifyColonContext(text: string, prefixStart: number, prefix: string)
 	let prev = prefixStart - 1;
 	while (prev >= 0 && (text[prev] === " " || text[prev] === "\t")) prev -= 1;
 	const lineStart = prev < 0 || text[prev] === "\n" || text[prev] === "\r";
-	const quotedKey = prefix.startsWith('"') || prefix.startsWith("'");
+	const quotedKey =
+		prefix.startsWith('"') ||
+		prefix.startsWith("'") ||
+		prefix.startsWith('\\"') ||
+		prefix.startsWith("\\'");
 	const structured = quotedKey || (!lineStart && (text[prev] === "{" || text[prev] === ","));
 	return { lineStart, structured };
 }
@@ -315,11 +374,12 @@ function redactColonSecrets(text: string): string {
 		const key = prefix
 			.slice(0, colon)
 			.trim()
-			.replace(/^["']|["']$/g, "");
+			.replace(/^\\?["']/, "")
+			.replace(/\\?["']$/, "");
 		if (!COLON_SECRET_KEYWORD_RE.test(key)) continue;
 		const { lineStart, structured } = classifyColonContext(text, match.index, prefix);
 		const valueStart = match.index + match[0].length;
-		const isQuoted = text[valueStart] === '"' || text[valueStart] === "'";
+		const isQuoted = isColonValueQuoted(text, valueStart);
 		// Only unquoted line-start YAML scalars may span spaces to EOL (`password_two: value with spaces secret`);
 		// inline prose and structured JSON/object literals stop at whitespace so surrounding text is never swallowed.
 		const allowSpaces = lineStart && !structured;

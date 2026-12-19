@@ -164,4 +164,28 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		expect(redacted).toBe('- Sent token: [REDACTED] and password: "[REDACTED]" (api_key: [REDACTED]).');
 		expect(redactCommandSecrets(redacted)).toBe(redacted);
 	});
+
+	it("masks backslash-escaped JSON credential quotes while preserving escaped structure, non-credential keys and numeric stats", () => {
+		const raw = String.raw`{\"authToken\":\"${SECRET}\",\"api_key\":\"${SECRET}\",\"note\":\"keep me\",\"sessionFile\":\"/tmp/session.jsonl\",\"maxTokens\":\"128000\",\"total_tokens\":42}`;
+		const redacted = redactCommandSecrets(raw);
+		expect(redacted).not.toContain(SECRET);
+		expect(redacted).toBe(
+			String.raw`{\"authToken\":\"[REDACTED]\",\"api_key\":\"[REDACTED]\",\"note\":\"keep me\",\"sessionFile\":\"/tmp/session.jsonl\",\"maxTokens\":\"128000\",\"total_tokens\":42}`,
+		);
+		expect(redactCommandSecrets(redacted), "escaped redaction must be idempotent").toBe(redacted);
+	});
+
+	it("keeps inner escaped quotes inside escaped credential values and stays linear on malformed input", () => {
+		const raw = String.raw`{\"secret\":\"pre\\\"${SECRET}\\\"post\",\"note\":\"keep\"}`;
+		const redacted = redactCommandSecrets(raw);
+		expect(redacted).not.toContain(SECRET);
+		expect(redacted).toBe(String.raw`{\"secret\":\"[REDACTED]\",\"note\":\"keep\"}`);
+		expect(redactCommandSecrets(redacted)).toBe(redacted);
+
+		const malformed = String.raw`{\"token\":\"${"\\".repeat(20_000)}`;
+		const started = performance.now();
+		redactCommandSecrets(malformed);
+		const elapsed = performance.now() - started;
+		expect(elapsed, `malformed escaped-quote line took ${elapsed.toFixed(1)}ms`).toBeLessThan(500);
+	});
 });
