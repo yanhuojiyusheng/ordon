@@ -197,6 +197,61 @@ it("Plan model: Codex-style minimal hardening — completed/alias normalization,
 	expect(repeat.ok && repeat.plan?.revision === 1, `unchanged content must not rewrite disk or bump revision: ${JSON.stringify(repeat)}`).toBeTruthy();
 });
 
+it("Plan model: prefix normalization is idempotent — stacked prefixes collapse, negative numbers survive, and stored snapshots never drop on reload", () => {
+	const stacked = okPlan(
+		validatePlanInput({
+			steps: [
+				{ title: "1. - x", status: "done" },
+				{ title: "y", status: "pending" },
+			],
+		}),
+		"stacked prefixes must still validate",
+	);
+	expect(stepAt(stacked.steps, 0).title, "stacked number and bullet prefixes are stripped together").toBe("x");
+
+	const duplicate = validatePlanInput({
+		steps: [
+			{ title: "1. - x", status: "done" },
+			{ title: "x", status: "pending" },
+		],
+	});
+	expect(
+		!duplicate.ok && /duplicate/.test(duplicate.message),
+		`stacked prefixes collapse to a duplicate at write time instead of surviving until reload: ${JSON.stringify(duplicate)}`,
+	).toBeTruthy();
+
+	const negative = okPlan(
+		validatePlanInput({
+			steps: [
+				{ title: "-5°C threshold", status: "in_progress" },
+				{ title: "- 5°C ceiling", status: "pending" },
+			],
+		}),
+		"negative numbers must validate",
+	);
+	expect(stepAt(negative.steps, 0).title, "a negative sign without whitespace is not a list bullet").toBe("-5°C threshold");
+	expect(stepAt(negative.steps, 1).title, "a real bullet with whitespace is still stripped").toBe("5°C ceiling");
+
+	const snapshot: TaskPlanSnapshot = { steps: stacked.steps, updatedAt: 1, revision: 2 };
+	const reloaded = must(normalizeStoredPlan(snapshot), "an accepted snapshot survives reload");
+	expect(reloaded.steps, "reload normalization is idempotent").toEqual(snapshot.steps);
+	const again = must(normalizeStoredPlan(reloaded), "a reloaded snapshot survives a second reload");
+	expect(again.steps, "a second reload yields identical titles").toEqual(reloaded.steps);
+
+	const legacyCollision = must(
+		normalizeStoredPlan({
+			steps: [
+				{ title: "1. - x", status: "done" },
+				{ title: "x", status: "pending" },
+			],
+			updatedAt: 1,
+			revision: 3,
+		}),
+		"a legacy stored snapshot whose titles collapse to duplicates must not be silently dropped",
+	);
+	expect(legacyCollision.steps.map((step) => step.title)).toEqual(["x", "x"]);
+});
+
 it("empty-team bootstrap gate: self-created root task/plan/hire pass, while dispatching to members/talk is hard-blocked before the first batch is hired", async () => {
 	const { dir } = freshProject("empty-team-gate");
 	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });

@@ -49,8 +49,14 @@ export const PLAN_REMINDER_SKIP_TOOLS: ReadonlySet<string> = new Set([
 
 const INVISIBLE_CHARS = /[\u200b\u200c\u200d\u2060]/gu;
 const LINE_BREAK_RE = /[\r\n]/;
-const STEP_PREFIX_RE =
-	/^\s*(?:(?:[-*•]\s*(?:\[[ xX>~✓✔-]\]\s*)?|\[\s*[xX>~✓✔-]?\s*\]\s*)(?:\d{1,2}(?:[.)]\s+|、\s*))?|\d{1,2}(?:[.)]\s+|、\s*))/u;
+const STEP_CHECKBOX_PREFIX = String.raw`\[\s*[xX>~✓✔-]?\s*\]\s*`;
+const STEP_NUMBER_PREFIX = String.raw`\d{1,2}(?:[.)]\s+|、\s*)`;
+/* A bullet must be followed by whitespace or a checkbox: without that guard a negative number like `-5°C` is misread as a list marker. */
+const STEP_BULLET_PREFIX = String.raw`[-*•](?:\s+(?:${STEP_CHECKBOX_PREFIX})?|${STEP_CHECKBOX_PREFIX})`;
+const STEP_PREFIX_RE = new RegExp(
+	`^\\s*(?:${STEP_BULLET_PREFIX}(?:${STEP_NUMBER_PREFIX})?|${STEP_CHECKBOX_PREFIX}(?:${STEP_NUMBER_PREFIX})?|${STEP_NUMBER_PREFIX})`,
+	"u",
+);
 
 function hasVisible(text: string): boolean {
 	return text.replace(INVISIBLE_CHARS, "").trim().length > 0;
@@ -61,7 +67,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function normalizeStepTitle(rawTitle: string): string {
-	return rawTitle.replace(STEP_PREFIX_RE, "").replace(/\s+/g, " ").trim();
+	let title = rawTitle;
+	// Strip stacked list/number prefixes to a fixed point so validation and stored-plan re-normalization agree (idempotent).
+	for (;;) {
+		const next = title.replace(STEP_PREFIX_RE, "").replace(/\s+/g, " ").trim();
+		if (next === title) return title;
+		title = next;
+	}
 }
 
 function parsePlanMeta(
@@ -659,11 +671,34 @@ export function renderPlanMarkdownSection(
 /* Parses the `plan` field that may exist on disk, silently ignoring structurally broken payloads (tolerates historic single-step data). */
 export function normalizeStoredPlan(raw: unknown): TaskPlanSnapshot | undefined {
 	if (!isRecord(raw) || !Array.isArray(raw.steps) || raw.steps.length === 0) return undefined;
-	const checked = validatePlanInput({ note: raw.note, steps: raw.steps }, { allowSingleStep: true });
-	if (!checked.ok || checked.steps.length === 0) return undefined;
+	const steps: PlanStep[] = [];
+	let inProgressCount = 0;
+	for (const item of raw.steps) {
+		if (!isRecord(item)) return undefined;
+		const rawTitle =
+			typeof item.title === "string" ? item.title : typeof item.step === "string" ? item.step : undefined;
+		if (rawTitle === undefined || LINE_BREAK_RE.test(rawTitle)) return undefined;
+		const title = normalizeStepTitle(rawTitle);
+		if (!hasVisible(title)) return undefined;
+		const rawStatus = item.status === "completed" ? "done" : item.status;
+		if (rawStatus !== "pending" && rawStatus !== "in_progress" && rawStatus !== "done") return undefined;
+		if (rawStatus === "in_progress") inProgressCount += 1;
+		steps.push({ title, status: rawStatus });
+	}
+	// Lenient on previously accepted snapshots: normalize structurally, but never drop the whole plan just because
+	// stricter re-validation (duplicate titles, limits, extra in_progress) disagrees with the stored snapshot.
+	if (steps.length > 0 && inProgressCount === 0) {
+		const firstPending = steps.find((step) => step.status === "pending");
+		if (firstPending) firstPending.status = "in_progress";
+	}
+	let note: string | undefined;
+	if (typeof raw.note === "string") {
+		const trimmed = raw.note.replace(/\s+/g, " ").trim();
+		if (trimmed && hasVisible(trimmed)) note = trimmed;
+	}
 	return {
-		...(checked.note ? { note: checked.note } : {}),
-		steps: checked.steps,
+		...(note ? { note } : {}),
+		steps,
 		updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : Date.now(),
 		revision: typeof raw.revision === "number" && Number.isFinite(raw.revision) ? raw.revision : 1,
 	};
