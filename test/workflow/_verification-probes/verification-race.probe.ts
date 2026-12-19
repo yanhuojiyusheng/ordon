@@ -11,14 +11,19 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { acquireProjectLock } from "../../../src/project/lock.ts";
-import { readTaskVerification, verificationFileOf } from "../../../src/workflow/verification-store.ts";
+import {
+	readTaskVerification,
+	verificationFileOf,
+	verificationLockPath,
+} from "../../../src/workflow/verification-store.ts";
 
-const [root, taskId, signal, delayArg] = process.argv.slice(2);
+const [root, taskId, signal, delayArg, locksDir] = process.argv.slice(2);
 if (root === undefined || taskId === undefined || signal === undefined || delayArg === undefined) {
 	throw new Error("verification-race.probe: missing argv");
 }
 const file = verificationFileOf(root, taskId);
-const release = acquireProjectLock(`${file}.lock`, "exclusive", 0);
+const lockFile = verificationLockPath({ root, ...(locksDir ? { locks: locksDir } : {}) });
+const release = acquireProjectLock(lockFile, "exclusive", 0);
 try {
 	const current = readTaskVerification({ root }, taskId);
 	writeFileSync(signal, "held");

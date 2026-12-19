@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -378,18 +378,19 @@ it("verification cache: drops legacy pipe/background entries and refuses to reco
 
 it("verification-store: serializes cross-process read-modify-write and preserves the other process entry", async () => {
 	const root = mkdtempSync(join(tmpdir(), "verify-race-"));
+	const locks = join(root, "locks");
 	tmpDirs.push(root);
 	const taskId = "t-race";
 	const signal = join(root, "held.signal");
 	const probe = spawnProbe(fileURLToPath(new URL("./_verification-probes/verification-race.probe.ts", import.meta.url)), {
-		args: [root, taskId, signal, "300"],
+		args: [root, taskId, signal, "300", locks],
 	});
 	const deadline = Date.now() + 5_000;
 	while (!existsSync(signal)) {
 		if (Date.now() > deadline) throw new Error(`probe did not acquire the verification lock: ${probe.stderr()}`);
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
-	const recorded = recordTaskVerification({ root }, taskId, {
+	const recorded = recordTaskVerification({ root, locks }, taskId, {
 		command: "pnpm vitest run test/parent.test.ts",
 		relCwd: ".",
 		fingerprint: "fp-parent",
@@ -410,6 +411,9 @@ it("verification-store: serializes cross-process read-modify-write and preserves
 		"pnpm vitest run test/child.test.ts",
 		"pnpm vitest run test/parent.test.ts",
 	]);
+	// Lock file stays under `paths.locks` rather than polluting `verification/` with per-task `.lock` files.
+	expect(readdirSync(join(root, "verification"))).toEqual([`${taskId}.json`]);
+	expect(existsSync(join(locks, "verification.sqlite"))).toBe(true);
 });
 
 it("verification-store: keeps existing entries and folds duplicate recordings into repeat counters", () => {

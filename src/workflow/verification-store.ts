@@ -28,9 +28,18 @@ export function verificationFileOf(stewardRoot: string, taskId: string): string 
 	return join(stewardRoot, "verification", `${safeTaskSegment(taskId)}.json`);
 }
 
-/** Lock file guarding one task ledger's read-modify-write cycle; re-entrant on the same path via `withFileLock`. */
-function verificationLockPath(file: string): string {
-	return `${file}.lock`;
+export const VERIFICATION_LOCK_FILE = "verification.sqlite";
+
+/**
+ * Shared lock file guarding verification ledger read-modify-write cycles.
+ * Uses `paths.locks` (`.pi/steward-locks/teams/<name>/verification.sqlite`) whenever available so per-task `.lock`
+ * files never accumulate inside the team's `verification/` state directory; falls back to one shared lock under
+ * `verification/` for unit tests that only pass `{ root }`.
+ */
+export function verificationLockPath(
+	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+): string {
+	return paths.locks ? join(paths.locks, VERIFICATION_LOCK_FILE) : join(paths.root, "verification", VERIFICATION_LOCK_FILE);
 }
 
 export interface VerificationStats {
@@ -70,7 +79,7 @@ export function readTaskVerification(paths: Pick<StewardPaths, "root">, taskId: 
 }
 
 export function recordTaskVerification(
-	paths: Pick<StewardPaths, "root">,
+	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
 	taskId: string,
 	entry: Omit<WorktreeVerificationEntry, "normalizedCommand"> & { normalizedCommand?: string },
 ): WorktreeVerificationLedger {
@@ -99,7 +108,7 @@ export function recordTaskVerification(
 
 	const file = verificationFileOf(paths.root, taskId);
 	try {
-		return withFileLock(verificationLockPath(file), () => {
+		return withFileLock(verificationLockPath(paths), () => {
 			const current = readTaskVerification(paths, taskId);
 			// Dedupe per content fingerprint: identical content folds into repeat counters, while a run on changed
 			// content keeps its own entry so prior run counts/durations survive summarizeVerificationStats totals
@@ -137,10 +146,13 @@ export function recordTaskVerification(
 	}
 }
 
-export function clearTaskVerification(paths: Pick<StewardPaths, "root">, taskId: string): void {
+export function clearTaskVerification(
+	paths: Pick<StewardPaths, "root"> & Partial<Pick<StewardPaths, "locks">>,
+	taskId: string,
+): void {
 	const file = verificationFileOf(paths.root, taskId);
 	try {
-		withFileLock(verificationLockPath(file), () => {
+		withFileLock(verificationLockPath(paths), () => {
 			if (existsSync(file)) rmSync(file, { force: true });
 		});
 	} catch {
