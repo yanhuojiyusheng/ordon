@@ -356,7 +356,12 @@ export function membersOf(team: Team, name: string): Member[] {
 
 /** Names of departments whose manager post is vacant (needed by both appointment and handover). */
 export function vacancies(team: Team): string[] {
-	return team.departments.filter((d) => !d.manager || !team.members[d.manager]).map((d) => d.name);
+	return team.departments
+		.filter((d) => {
+			const lead = d.manager ? team.members[d.manager] : undefined;
+			return !lead || lead.role !== "manager" || departmentOf(lead) !== d.name;
+		})
+		.map((d) => d.name);
 }
 
 /** Validate a department name: short, single-line, not a fallback name. */

@@ -321,6 +321,19 @@ it("departments: a manager runs their own department, and the fallback general d
 	expect(vacancies(team).join(","), `docs should be listed as a manager vacancy: ${vacancies(team)}`).toBe("docs");
 });
 
+it("departments: vacancies() reports a stale manager pointer when that member lost the role or left the department", () => {
+	const team = fixtureTeam();
+	const docsManager = memberOf(team, "dm");
+	expect(vacancies(team), "both departments have a valid sitting manager").toEqual([]);
+	docsManager.role = "worker";
+	expect(vacancies(team), "a manager demoted to worker no longer fills the manager post").toEqual(["docs"]);
+	docsManager.role = "manager";
+	docsManager.department = "core";
+	expect(vacancies(team), "a manager moved to another department no longer fills the old department's post").toEqual(["docs"]);
+	docsManager.department = "docs";
+	expect(vacancies(team), "restoring the valid sitting manager clears the vacancy").toEqual([]);
+});
+
 it("departments: a manager cannot fabricate a department by hiring into a new one (privilege escalation)", () => {
 	const team = fixtureTeam();
 // Hiring into a non-existent department equals building a department + self-escalating, so it must be rejected.
