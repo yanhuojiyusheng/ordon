@@ -3,7 +3,7 @@ import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { BRIEF_TAIL_START_RE } from "./brief.js";
-import { clipText, summarizeReceipt } from "./report.js";
+import { clipText, redactCommandSecrets, summarizeReceipt } from "./report.js";
 
 /** Shared fact of a single completed task, automatically provided as reference to members doing parallel or later work. */
 export interface SharedFact {
@@ -32,7 +32,21 @@ function normalizeGoal(taskText: string): string {
 	const beforeContract = taskText.split(BRIEF_TAIL_START_RE)[0] ?? taskText;
 	const flat = beforeContract.replace(/\s+/g, " ").trim();
 	if (!flat) return NO_GOAL_TEXT;
-	return flat.length <= GOAL_MAX_CHARS ? flat : clipText(flat, GOAL_MAX_CHARS);
+	const redacted = redactCommandSecrets(flat);
+	return redacted.length <= GOAL_MAX_CHARS ? redacted : clipText(redacted, GOAL_MAX_CHARS);
+}
+
+function redactFactText(fact: SharedFact): SharedFact {
+	return {
+		...fact,
+		goal: redactCommandSecrets(fact.goal),
+		summary: redactCommandSecrets(fact.summary),
+		report: redactCommandSecrets(fact.report),
+		...(fact.worktreeBranch ? { worktreeBranch: redactCommandSecrets(fact.worktreeBranch) } : {}),
+		...(fact.touchedFiles
+			? { touchedFiles: fact.touchedFiles.map((file) => redactCommandSecrets(file)) }
+			: {}),
+	};
 }
 
 function escapeFactsClosingTag(text: string): string {
@@ -54,7 +68,14 @@ export function buildSharedFact(input: {
 	const compact = summarizeReceipt(input.reply, undefined, input.taskId, input.reportFileName, FACT_SUMMARY_MAX_CHARS)
 		.replace(/\s*\n+\s*/g, " | ")
 		.trim();
-	const touchedFiles = [...new Set((input.touchedFiles ?? []).map((f) => f.trim().replaceAll("\\", "/")).filter(Boolean))].slice(0, 12);
+	const touchedFiles = [
+		...new Set(
+			(input.touchedFiles ?? [])
+				.map((f) => f.trim().replaceAll("\\", "/"))
+				.filter(Boolean)
+				.map((f) => redactCommandSecrets(f)),
+		),
+	].slice(0, 12);
 	return {
 		taskId: input.taskId,
 		member: input.member,
@@ -62,7 +83,7 @@ export function buildSharedFact(input: {
 		goal: normalizeGoal(input.taskText),
 		summary: compact,
 		report: input.reportFileName,
-		...(input.worktreeBranch ? { worktreeBranch: input.worktreeBranch } : {}),
+		...(input.worktreeBranch ? { worktreeBranch: redactCommandSecrets(input.worktreeBranch) } : {}),
 		...(touchedFiles.length > 0 ? { touchedFiles } : {}),
 		at: input.at ?? Date.now(),
 	};
@@ -89,22 +110,25 @@ function sanitizeStoredFact(value: unknown): SharedFact | undefined {
 	const raw = value as Record<string, unknown>;
 	const taskId = factText(raw.taskId);
 	const codename = factText(raw.codename);
-	const summary = factText(raw.summary);
-	if (!taskId || !codename || !summary) return undefined;
+	const rawSummary = factText(raw.summary);
+	if (!taskId || !codename || !rawSummary) return undefined;
+	const summary = redactCommandSecrets(rawSummary);
 	const touchedFiles = Array.isArray(raw.touchedFiles)
 		? raw.touchedFiles
 				.map((file) => factText(file))
 				.filter((file): file is string => file !== undefined)
+				.map((file) => redactCommandSecrets(file))
 				.slice(0, 12)
 		: undefined;
-	const worktreeBranch = factText(raw.worktreeBranch);
+	const worktreeBranchText = factText(raw.worktreeBranch);
+	const worktreeBranch = worktreeBranchText ? redactCommandSecrets(worktreeBranchText) : undefined;
 	return {
 		taskId,
 		member: factText(raw.member) ?? codename,
 		codename,
-		goal: factText(raw.goal) ?? NO_GOAL_TEXT,
+		goal: redactCommandSecrets(factText(raw.goal) ?? NO_GOAL_TEXT),
 		summary,
-		report: factText(raw.report) ?? "",
+		report: redactCommandSecrets(factText(raw.report) ?? ""),
 		at: typeof raw.at === "number" && Number.isFinite(raw.at) && raw.at >= 0 ? raw.at : 0,
 		...(worktreeBranch ? { worktreeBranch } : {}),
 		...(touchedFiles && touchedFiles.length > 0 ? { touchedFiles } : {}),
@@ -156,7 +180,7 @@ function mutateFacts(paths: StewardPaths, update: (facts: SharedFact[]) => Share
 
 /** Append or overwrite the completed fact of the same taskId. */
 export function recordFact(paths: StewardPaths, fact: SharedFact): void {
-	mutateFacts(paths, (facts) => [...facts.filter((item) => item.taskId !== fact.taskId), fact]);
+	mutateFacts(paths, (facts) => [...facts.filter((item) => item.taskId !== fact.taskId), redactFactText(fact)]);
 }
 
 /** When the worktree has been merged, clear the pending-merge marker so later members know the change is on the base branch. */
@@ -198,7 +222,9 @@ export function formatFacts(facts: SharedFact[], excludeTaskId?: string): string
 			? `\n  Changed files: ${fact.touchedFiles.slice(0, 6).join(", ")}${fact.touchedFiles.length > 6 ? ` (+${fact.touchedFiles.length - 6} more, ${fact.touchedFiles.length} total)` : ""}`
 			: "";
 		const line = escapeFactsClosingTag(
-			`- [${fact.codename} · ${fact.taskId}${wt}] Goal: ${fact.goal}${filesLine}\n  Result: ${fact.summary}${fact.report ? ` (see ${fact.report})` : ""}`,
+			redactCommandSecrets(
+				`- [${fact.codename} · ${fact.taskId}${wt}] Goal: ${fact.goal}${filesLine}\n  Result: ${fact.summary}${fact.report ? ` (see ${fact.report})` : ""}`,
+			),
 		);
 		const cost = line.length + (selected.length > 0 ? 1 : 0);
 		if (selected.length > 0 && totalChars + cost > FACTS_MAX_CHARS) break;
