@@ -1641,8 +1641,9 @@ export class RosterController {
 	}
 
 	/**
-	 * Persist one handover item. The return value reports whether it really landed in the durable handover book (`false` = no department, or the write fell back
-	 * to boss after closing/failure): callers settle a durable receipt marker only on `true`.
+	 * Persist one handover item. The return value reports whether it really landed in the durable handover book (`false` = no department, closing/stopped, or a
+	 * failed write in silent mode; non-silent failures fall back to boss): callers settle a durable receipt marker only on `true`, and silent callers must keep or
+	 * re-enqueue the item on `false`.
 	 */
 	queueHandover(
 		department: string | undefined,
@@ -1656,22 +1657,13 @@ export class RosterController {
 		try {
 			saved = cleanDepartment ? pushHandover(this.host.paths, cleanDepartment, item) : undefined;
 		} catch (error) {
-			if (silent) {
-				this.host.restoreReplayedBoss([
-					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department: cleanDepartment },
-				]);
-				return false;
-			}
+			if (silent) return false;
 			this.host.announceToBoss(`${item.text}\n\n[handover] The handover box of "${cleanDepartment}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`);
 			return false;
 		}
 		if (silent) {
 			// Silent storage while paused or switching teams: never wake boss (prevents cross-team leakage), and never `deliverHandover` immediately to a manager being paused.
-			if (!saved) {
-				this.host.restoreReplayedBoss([
-					{ text: item.text, kind: item.kind, from: item.from, taskId: item.taskId, department: cleanDepartment },
-				]);
-			}
+			// On false the caller keeps/re-enqueues the item in the member's own buffer; never copy it into the boss replay queue.
 			return Boolean(saved);
 		}
 		this.host.emitViz({
