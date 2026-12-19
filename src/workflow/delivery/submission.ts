@@ -330,6 +330,8 @@ export function deliverReportForHost(
 	let replayedAssigner: string | undefined;
 	let replayedReceiptPending = false;
 	let replayedReceiptPendingVersion: number | undefined;
+	let replayedWorkflowId: string | undefined;
+	let replayedWorkflowNodeId: string | undefined;
 	// Fail-closed refusal: set when the deliverable must NOT be recorded at all (stale generation, orphan/stale version, persistence failure).
 	let deliverableRefusal: { text: string; version?: number } | undefined;
 	let cachedDeliverDiff: DeliverWorktreeDiffResult | undefined;
@@ -489,6 +491,8 @@ export function deliverReportForHost(
 							// only remaining delivery chance; the marker is only cleared *after* the recovered receipt really went out.
 							replayedReceiptPending = rec.deliverableReceiptPending === true;
 							replayedReceiptPendingVersion = committedVersion;
+							replayedWorkflowId = rec.workflowId;
+							replayedWorkflowNodeId = rec.workflowNodeId;
 							attemptedDeliverableVersion = undefined;
 							return {
 								registered: true,
@@ -500,6 +504,9 @@ export function deliverReportForHost(
 									...(rec.deliverablePath ? { deliverablePath: rec.deliverablePath } : {}),
 									...(rec.stateRevision !== undefined ? { stateRevision: rec.stateRevision } : {}),
 									reworkCount: rec.reworkCount ?? 0,
+									...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
+									...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
+									...(rec.workflowNodeKind ? { workflowNodeKind: rec.workflowNodeKind } : {}),
 								},
 							};
 						}
@@ -994,6 +1001,27 @@ export function deliverReportForHost(
 					replayed: true,
 					...(deliverable?.expectedVersion !== undefined ? { expectedVersion: deliverable.expectedVersion } : {}),
 				};
+			}
+			// A crash may have committed the deliverable before the workflow hook ran: replay must still notify the engine so a
+			// workflow-bound node does not stay `running` forever. The hook itself only routes while its node is still running,
+			// so repeated replays refresh the recorded output without advancing or notifying downstream nodes twice.
+			if (replayedWorkflowId && replayedWorkflowNodeId) {
+				const wfOutcome = host.onWorkflowTaskDelivered({
+					taskId: doneTaskId,
+					workflowId: replayedWorkflowId,
+					workflowNodeId: replayedWorkflowNodeId,
+					sender,
+					senderLabel: from,
+					deliverableVersion: replayedDeliverableVersion,
+					summary: deliverable?.fields.summary ?? event.text,
+					body: deliverable?.body ?? event.text,
+					...(replayedDeliverablePath ? { deliverablePath: replayedDeliverablePath } : {}),
+					...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
+				});
+				if (wfOutcome.suppressDefaultReceipt) {
+					if (replayedReceiptPending) markDeliverableReceiptDoneForHost(host, doneTaskId, replayedDeliverableVersion);
+					return;
+				}
 			}
 			if (replayedReceiptPending) {
 				// The ledger says the version is committed, but the superior's receipt was never routed (the process exited between the commit and
