@@ -477,6 +477,10 @@ it("pool drain explicitly warns for waitingPool tasks whose pool vanished or has
 	expect(rt.drainPoolQueue("fixers").claimed).toEqual([]);
 	expect(warnings.some((w) => w.includes(queued.taskId) && w.includes("no longer exists"))).toBe(true);
 	expect(readTaskLedger(paths).get(queued.taskId)?.waitingPool).toBe(true);
+	// Repeated drain with the same unchanged orphan reason must not spam duplicate warnings.
+	warnings.length = 0;
+	expect(rt.drainPoolQueue("fixers").claimed).toEqual([]);
+	expect(warnings).toEqual([]);
 
 	// Simulate a pool record that exists but has zero members.
 	const emptyTeam = loadTeam(paths);
@@ -489,6 +493,9 @@ it("pool drain explicitly warns for waitingPool tasks whose pool vanished or has
 	expect(rt.drainPoolQueue("fixers").claimed).toEqual([]);
 	expect(warnings.some((w) => w.includes(queued.taskId) && w.includes("has no members"))).toBe(true);
 	expect(readTaskLedger(paths).get(queued.taskId)?.waitingPool).toBe(true);
+	warnings.length = 0;
+	expect(rt.drainPoolQueue("fixers").claimed).toEqual([]);
+	expect(warnings).toEqual([]);
 
 	for (const resolve of gates.values()) resolve();
 });

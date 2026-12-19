@@ -675,6 +675,18 @@ export function enqueueWaitingPoolTaskForHost(
 	};
 }
 
+/** Deduplicate repeated orphan-pool warnings per `(host, taskId)` until the block reason changes or resolves. */
+const warnedOrphanPoolTasks = new WeakMap<RuntimeHost, Map<string, string>>();
+
+function orphanPoolWarnMapOf(host: RuntimeHost): Map<string, string> {
+	let map = warnedOrphanPoolTasks.get(host);
+	if (!map) {
+		map = new Map();
+		warnedOrphanPoolTasks.set(host, map);
+	}
+	return map;
+}
+
 /**
  * Drain FIFO waiting pool tasks into any currently idle eligible members of `poolName` (or all pools when omitted).
  * Safe to invoke after `deliver`, `finish_task`, `pool add`, or runtime startup/resume.
@@ -690,6 +702,12 @@ export function drainPoolQueueForHost(
 	hooks.reloadAssignedTasks();
 	if (host.taskStore.readFault !== undefined) return { claimed };
 
+	const orphanWarned = orphanPoolWarnMapOf(host);
+	for (const taskId of orphanWarned.keys()) {
+		const row = host.assignedTasks.get(taskId);
+		if (!row || row.waitingPool !== true) orphanWarned.delete(taskId);
+	}
+
 	const waitingRows = [...host.assignedTasks.values()]
 		.filter((r) => r.waitingPool === true && r.pool && (!poolName || r.pool === poolName))
 		.sort((a, b) => a.createdAt - b.createdAt);
@@ -704,11 +722,15 @@ export function drainPoolQueueForHost(
 		const pool = poolBy(host.team, pName);
 		if (!pool || pool.members.length === 0) {
 			const reason = !pool ? `pool "${pName}" no longer exists` : `pool "${pName}" has no members`;
-			host.onWarning(
-				`Queued pool task ${row.taskId} is blocked: ${reason}. Cancel it with outcome: "cancelled" or add a member to the pool.`,
-			);
+			if (orphanWarned.get(row.taskId) !== reason) {
+				orphanWarned.set(row.taskId, reason);
+				host.onWarning(
+					`Queued pool task ${row.taskId} is blocked: ${reason}. Cancel it with outcome: "cancelled" or add a member to the pool.`,
+				);
+			}
 			continue;
 		}
+		orphanWarned.delete(row.taskId);
 
 		const rowDeps: readonly TaskDependency[] | undefined = row.dependsOn;
 		if (rowDeps && rowDeps.length > 0) {
@@ -892,13 +914,17 @@ export async function sweepTemporaryPoolsForHost(
 		const hasBg = pool.members.some((m) => host.runningBgTasksOf(m).length > 0);
 		if (hasBg) continue;
 
-		const membersToRelease = pool.members.filter((m) => Boolean(host.team.members[m]));
+		let membersToRelease: string[] = [];
 		let dissolvedNow = false;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
 			const livePool = poolBy(disk, pool.name);
 			if (!livePool || livePool.temporary !== true || livePool.autoReleasePending !== true) return;
-			if (countWaitingPoolTasks(readTaskLedger(host.paths), livePool.name) > 0) return;
+			const liveLedger = readTaskLedger(host.paths);
+			if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
+			const liveMemberSet = new Set(livePool.members);
+			if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) return;
+			membersToRelease = livePool.members.filter((m) => Boolean(disk.members[m]));
 			dissolvePoolRecord(disk, livePool.name);
 			alignPools(disk);
 			saveTeamNow(host.paths, disk);
