@@ -22,9 +22,16 @@ import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { extractTaskGoal, makeStoredBrief, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
+import { buildDependencyHistoryMap, notifyDependencyBlockedForHost, type DependencyBlockedNotice } from "./dependencies.js";
 import type { AssignedTaskRecord, HireResult, QueuedTask, RuntimeHost, TalkResult } from "../runtime-types.js";
-import type { TaskDispatchSpec } from "../task-deps.js";
+import {
+	evaluateTaskDependencies,
+	normalizeTaskDependenciesStrict,
+	type TaskDependency,
+	type TaskDispatchSpec,
+} from "../task-deps.js";
 import { bumpTaskStateRevision } from "../task-store.js";
+import { validateTaskDependencyLinks, type DependencyHistoryMap } from "./dispatch.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
 export interface PoolActionResult {
@@ -545,6 +552,9 @@ export function enqueueWaitingPoolTaskForHost(
 	const assignerMember = assigner !== "boss" ? host.team.members[assigner] : undefined;
 	const assignerDepartment = assignerMember ? departmentOf(assignerMember) : "";
 	const storedBrief = makeStoredBrief(input.text, input.brief);
+	const normalizedDeps = normalizeTaskDependenciesStrict(input.brief?.dependsOn);
+	const historyLookup: DependencyHistoryMap | undefined =
+		normalizedDeps && normalizedDeps.length > 0 ? buildDependencyHistoryMap(host) : undefined;
 	const effectiveReadOnly = input.pool.role === "reviewer" || input.brief?.readOnly === true;
 	const effectiveIsolate = effectiveReadOnly ? false : input.brief?.isolate === true;
 	const dispatchSpec: TaskDispatchSpec = {
@@ -565,6 +575,7 @@ export function enqueueWaitingPoolTaskForHost(
 		target: `pool:${input.pool.name}`,
 		pool: input.pool.name,
 		waitingPool: true,
+		...(normalizedDeps?.length ? { dependsOn: normalizedDeps } : {}),
 		...(input.excludeTargets?.length ? { excludeTargets: [...input.excludeTargets] } : {}),
 		assigner,
 		assignerLabel: input.sender,
@@ -594,6 +605,18 @@ export function enqueueWaitingPoolTaskForHost(
 	let queuePos = 1;
 	hooks.mutateAssignedTasks(
 		(tasks, markDirty) => {
+			if (normalizedDeps && normalizedDeps.length > 0) {
+				validateTaskDependencyLinks({
+					taskId,
+					deps: normalizedDeps,
+					openTasks: tasks,
+					historyById: historyLookup ?? new Map(),
+					...(input.assigner !== undefined ? { assigner: input.assigner } : {}),
+					assignerDept: assignerDepartment,
+					team: host.team,
+					hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
+				});
+			}
 			queuePos = countWaitingPoolTasks(tasks, input.pool.name) + 1;
 			tasks.set(taskId, record);
 			markDirty();
@@ -636,10 +659,71 @@ export function drainPoolQueueForHost(
 	if (waitingRows.length === 0) return { claimed };
 
 	const { sessionId } = host.options;
+	let dependencyHistory: DependencyHistoryMap | undefined;
+	const pendingNotices: DependencyBlockedNotice[] = [];
+	let dependencyChanged = false;
 	for (const row of waitingRows) {
 		const pName = row.pool!;
 		const pool = poolBy(host.team, pName);
 		if (!pool || pool.members.length === 0) continue;
+
+		const rowDeps: readonly TaskDependency[] | undefined = row.dependsOn;
+		if (rowDeps && rowDeps.length > 0) {
+			dependencyHistory ??= buildDependencyHistoryMap(host);
+			const depEval = evaluateTaskDependencies(rowDeps, {
+				openTasks: host.assignedTasks,
+				historyById: dependencyHistory!,
+				hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
+			});
+			if (depEval.status === "blocked") {
+				const prevReason = row.dependencyBlock?.reason;
+				if (prevReason !== depEval.block.reason) {
+					let persisted = false;
+					try {
+						hooks.mutateAssignedTasks((tasks, markDirty) => {
+							const live = tasks.get(row.taskId);
+							if (!live || live.waitingPool !== true) return;
+							live.dependencyBlock = depEval.block;
+							bumpTaskStateRevision(live);
+							markDirty();
+						});
+						persisted = true;
+					} catch {
+						// Best-effort block persist.
+					}
+					if (persisted) {
+						pendingNotices.push({
+							taskId: row.taskId,
+							assigner: row.assigner,
+							assignerDepartment: row.assignerDepartment,
+							assignerGeneration: row.assignerGeneration,
+							target: row.target,
+							reason: depEval.block.reason,
+						});
+						dependencyChanged = true;
+					}
+				}
+				continue;
+			}
+			if (depEval.status !== "satisfied") {
+				// Waiting: clear a stale block if the upstream recovered (e.g. reworked back to active).
+				if (row.dependencyBlock) {
+					try {
+						hooks.mutateAssignedTasks((tasks, markDirty) => {
+							const live = tasks.get(row.taskId);
+							if (!live || live.waitingPool !== true || !live.dependencyBlock) return;
+							delete live.dependencyBlock;
+							bumpTaskStateRevision(live);
+							markDirty();
+						});
+						dependencyChanged = true;
+					} catch {
+						// Best-effort clear.
+					}
+				}
+				continue;
+			}
+		}
 
 		const memberName = pickBestIdlePoolMember(host, pool, {
 			files: row.dispatchSpec?.files ?? row.brief?.files,
@@ -678,6 +762,7 @@ export function drainPoolQueueForHost(
 					const live = tasks.get(row.taskId);
 					if (!live || live.waitingPool !== true) return;
 					delete live.waitingPool;
+					delete live.dependencyBlock;
 					delete live.dispatchSpec;
 					live.target = memberName;
 					live.reportPath = claimedReportPath;
@@ -729,7 +814,11 @@ export function drainPoolQueueForHost(
 			host.onWarning(`Failed to launch claimed pool task ${row.taskId} on ${memberName}: ${(error as Error).message}`);
 		}
 	}
-	if (claimed.length > 0) hooks.onChange();
+	for (const notice of pendingNotices) {
+		notifyDependencyBlockedForHost(host, notice);
+	}
+	if (pendingNotices.length > 0) host.armTailAlertWake();
+	if (claimed.length > 0 || dependencyChanged) hooks.onChange();
 	return { claimed };
 }
 

@@ -166,6 +166,37 @@ export function recordTaskWorktreeDroppedUnmergedForHost(
  * - Blocked tasks persist `dependencyBlock` and notify their assigner once so `[READY]` `BLOCKED` surfaces them immediately.
  * - Previously blocked tasks whose upstream recovered (e.g. via `rework_task`) return cleanly to waiting.
  */
+export interface DependencyBlockedNotice {
+	taskId: string;
+	assigner: string;
+	assignerDepartment?: string;
+	assignerGeneration?: number;
+	target: string;
+	reason: string;
+}
+
+/** Notify a waiting task's assigner that its upstream dependency is blocked (boss/user via announcement, members via receipt). */
+export function notifyDependencyBlockedForHost(host: RuntimeHost, notice: DependencyBlockedNotice): void {
+	const text = `[steward] Dependent task ${notice.taskId} (${host.codenameOf(notice.target)}) is blocked: ${notice.reason}. Rework the upstream task or cancel ${notice.taskId} with finish_task({ taskId: "${notice.taskId}", outcome: "cancelled" }).`;
+	if (notice.assigner === "boss" || notice.assigner === "user") {
+		host.announceToBoss(text, false, {
+			taskId: notice.taskId,
+			eventType: "blocker",
+			guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
+		});
+	} else {
+		host.deliverReceipt(notice.assigner, text, {
+			taskId: notice.taskId,
+			from: "steward",
+			department: notice.assignerDepartment,
+			generation: notice.assignerGeneration,
+			urgent: false,
+			eventType: "blocker",
+			guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
+		});
+	}
+}
+
 export function reconcileDependentTasksForHost(
 	host: RuntimeHost,
 	hooks: DependencyReconcileHooks,
@@ -185,7 +216,10 @@ export function reconcileDependentTasksForHost(
 		return { activated, blocked };
 	}
 	const hasWaiting = [...host.assignedTasks.values()].some((r) => r.waitingDependency === true);
-	if (!hasWaiting) return { activated, blocked };
+	if (!hasWaiting) {
+		host.drainPoolQueue?.();
+		return { activated, blocked };
+	}
 
 	const historyById = buildDependencyHistoryMap(host);
 	const ctxBase = (): DependencyEvaluationContext => ({
@@ -195,7 +229,7 @@ export function reconcileDependentTasksForHost(
 		now: Date.now(),
 	});
 
-	const pendingNotices: Array<{ taskId: string; assigner: string; assignerDepartment?: string; assignerGeneration?: number; target: string; reason: string }> = [];
+	const pendingNotices: DependencyBlockedNotice[] = [];
 	const { sessionId } = host.options;
 
 	// Continue as long as a pass makes progress; the bound only guards against a cycle and scales with the waiting set
@@ -353,25 +387,11 @@ export function reconcileDependentTasksForHost(
 	}
 
 	for (const notice of pendingNotices) {
-		const text = `[steward] Dependent task ${notice.taskId} (${host.codenameOf(notice.target)}) is blocked: ${notice.reason}. Rework the upstream task or cancel ${notice.taskId} with finish_task({ taskId: "${notice.taskId}", outcome: "cancelled" }).`;
-		if (notice.assigner === "boss" || notice.assigner === "user") {
-			host.announceToBoss(text, false, {
-				taskId: notice.taskId,
-				eventType: "blocker",
-				guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
-			});
-		} else {
-			host.deliverReceipt(notice.assigner, text, {
-				taskId: notice.taskId,
-				from: "steward",
-				department: notice.assignerDepartment,
-				generation: notice.assignerGeneration,
-				urgent: false,
-				eventType: "blocker",
-				guard: { category: "system", taskId: notice.taskId, emittedAt: Date.now() },
-			});
-		}
+		notifyDependencyBlockedForHost(host, notice);
 	}
+
+	// Dependency transitions (direct-member deliver, cross-pool deliver, worktree merge) must also wake pool waiting rows.
+	host.drainPoolQueue?.();
 
 	if (activated.length > 0 || blocked.length > 0) {
 		host.armTailAlertWake();

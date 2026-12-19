@@ -10,8 +10,10 @@ import { ensureDirs, hireMembers, loadTeam, mergeTeam, saveTeam } from "../../sr
 import { createPoolTool } from "../../src/tools/boss/pool.ts";
 import { createMemberPoolTool } from "../../src/tools/member/pool.ts";
 import { buildCapacityFooter } from "../../src/workflow/capacity.ts";
+import type { AssignedTaskRecord } from "../../src/workflow/runtime-types.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
+import { validateTaskDependencyLinks } from "../../src/workflow/tasks/dispatch.ts";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -43,6 +45,23 @@ function initGitRepo(prefix: string): string {
 	git(dir, ["add", "."]);
 	git(dir, ["commit", "-m", "init"]);
 	return dir;
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void;
+	const promise = new Promise<T>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return true;
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	return predicate();
 }
 
 it("pool homogeneity & preflight validation: rejects managers/explorers, cross-role, cross-dept, name collisions, and temp mismatch without orphan hires", async () => {
@@ -289,6 +308,547 @@ it("temporary pool auto-dissolves once all tasks settle and tombstone prevents s
 	// Union-merging a stale snapshot that still had `burst` must NOT resurrect it!
 	const merged = mergeTeam(staleSnapshot, after);
 	expect(poolBy(merged, "burst")).toBeUndefined();
+});
+
+it("pool waiting queue validates dependsOn (unknown, cross-scope, cycle) before enqueue", async () => {
+	const dir = initGitRepo("steward-pool-deps-validate-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "lead", codename: "Lead", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "backend", manager: "lead" });
+	hireMembers(team, paths, [
+		{ name: "be1", codename: "BE1", role: "worker", department: "backend" },
+		{ name: "be2", codename: "BE2", role: "worker", department: "backend" },
+	]);
+	saveTeam(paths, team);
+
+	const warnings: string[] = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	let releasedAll = false;
+	const waiters: Array<() => void> = [];
+	rt.pool.runTask = async () => {
+		await new Promise<void>((resolve) => {
+			if (releasedAll) resolve();
+			else waiters.push(resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+
+	const created = await rt.handlePoolAction("lead", {
+		action: "create",
+		name: "be-pool",
+		role: "worker",
+		members: ["be1", "be2"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const busy1 = await rt.createTask("be-pool", "Busy 1", "lead");
+	const busy2 = await rt.createTask("be-pool", "Busy 2", "lead");
+	expect(busy1.waitingPool).toBeUndefined();
+	expect(busy2.waitingPool).toBeUndefined();
+	const outside = await rt.createTask("w1", "Outside department upstream", "boss");
+	const rowsBefore = readTaskLedger(paths).size;
+
+	await expect(
+		rt.createTask("be-pool", "Unknown upstream", "lead", undefined, {
+			dependsOn: [{ taskId: "t-missing", condition: "delivered" }],
+		}),
+	).rejects.toThrow(/unknown task/);
+	await expect(
+		rt.createTask("be-pool", "Cross scope upstream", "lead", undefined, {
+			dependsOn: [{ taskId: outside.taskId, condition: "delivered" }],
+		}),
+	).rejects.toThrow(/outside your management scope/);
+	await expect(
+		rt.createTask(
+			"be-pool",
+			"Self cycle",
+			"lead",
+			undefined,
+			{ dependsOn: [{ taskId: "t-self-cycle", condition: "delivered" }] },
+			undefined,
+			{ taskId: "t-self-cycle", workflowId: "wf-pool-deps", workflowNodeId: "n-self", workflowNodeKind: "work" },
+		),
+	).rejects.toThrow(/cannot depend on itself/);
+	expect(readTaskLedger(paths).size).toBe(rowsBefore);
+	expect(readTaskLedger(paths).get("t-self-cycle")).toBeUndefined();
+
+	// Two-node cycle through the shared validator used by both dispatch and pool enqueue.
+	const cycleTasks = new Map<string, AssignedTaskRecord>([
+		[
+			"t-cycle-b",
+			{
+				taskId: "t-cycle-b",
+				target: "be1",
+				assigner: "lead",
+				assignerLabel: "Lead",
+				text: "cycle b",
+				reportPath: "",
+				state: "queued",
+				dependsOn: [{ taskId: "t-cycle-a", condition: "delivered" }],
+				createdAt: 1,
+			},
+		],
+	]);
+	expect(() =>
+		validateTaskDependencyLinks({
+			taskId: "t-cycle-a",
+			deps: [{ taskId: "t-cycle-b", condition: "delivered" }],
+			openTasks: cycleTasks,
+			historyById: new Map(),
+			assigner: "lead",
+			assignerDept: "backend",
+			team: loadTeam(paths),
+			hasLiveWorktree: () => false,
+		}),
+	).toThrow(/circular dependency/);
+
+	releasedAll = true;
+	for (const resolve of waiters) resolve();
+});
+
+it("pool waiting task with unmet dependsOn is not claimed until upstream gate is satisfied", async () => {
+	const dir = initGitRepo("steward-pool-deps-gate-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const warnings: string[] = [];
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: (w) => warnings.push(w) });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	const finished: string[] = [];
+	let releasedAll = false;
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		const key = `${member}:${activeRow?.taskId ?? "x"}`;
+		await new Promise<void>((resolve) => {
+			if (releasedAll) resolve();
+			else gates.set(key, resolve);
+		});
+		finished.push(member);
+		return { status: "done", text: "done" };
+	};
+
+	const created = await rt.handlePoolAction("boss", {
+		action: "create",
+		name: "fixers",
+		role: "worker",
+		members: ["w1", "w2"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const t1 = await rt.createTask("fixers", "Upstream task", "boss");
+	const t2 = await rt.createTask("fixers", "Filler task", "boss");
+	expect(t1.waitingPool).toBeUndefined();
+	expect(t2.waitingPool).toBeUndefined();
+	const t3 = await rt.createTask("fixers", "Dependent task", "boss", undefined, {
+		dependsOn: [{ taskId: t1.taskId, condition: "delivered" }],
+	});
+	expect(t3.waitingPool).toBe(true);
+	expect(readTaskLedger(paths).get(t3.taskId)?.dependsOn).toEqual([{ taskId: t1.taskId, condition: "delivered" }]);
+
+	const startDeadline = Date.now() + 5_000;
+	while (
+		Date.now() < startDeadline &&
+		!(gates.has(`${t1.target}:${t1.taskId}`) && gates.has(`${t2.target}:${t2.taskId}`))
+	) {
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	expect(gates.has(`${t1.target}:${t1.taskId}`)).toBe(true);
+	expect(gates.has(`${t2.target}:${t2.taskId}`)).toBe(true);
+
+	// Free the filler task's member while t1 is still undelivered: t3 must stay queued despite an idle member.
+	const del2 = await rt.handleMemberRpc(t2.target, {
+		kind: "deliver",
+		requestId: "del-t2",
+		generation: 1,
+		taskId: t2.taskId,
+		fields: { summary: "Filler done." },
+		body: "## Summary\n\nFiller done.",
+		expectedVersion: 1,
+	});
+	expect(del2.ok, del2.text).toBe(true);
+	gates.get(`${t2.target}:${t2.taskId}`)?.();
+	const idleDeadline = Date.now() + 5_000;
+	while (Date.now() < idleDeadline && !finished.includes(t2.target)) {
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	await new Promise((r) => setTimeout(r, 150));
+	expect(readTaskLedger(paths).get(t3.taskId)?.waitingPool).toBe(true);
+	expect(readTaskLedger(paths).get(t3.taskId)?.target).toBe("pool:fixers");
+
+	// Once t1 delivers, the dependency gate opens and the next pool drain claims t3 onto an idle member.
+	const del1 = await rt.handleMemberRpc(t1.target, {
+		kind: "deliver",
+		requestId: "del-t1",
+		generation: 1,
+		taskId: t1.taskId,
+		fields: { summary: "Upstream done." },
+		body: "## Summary\n\nUpstream done.",
+		expectedVersion: 1,
+	});
+	expect(del1.ok, del1.text).toBe(true);
+	gates.get(`${t1.target}:${t1.taskId}`)?.();
+	const claimDeadline = Date.now() + 5_000;
+	while (Date.now() < claimDeadline && readTaskLedger(paths).get(t3.taskId)?.waitingPool === true) {
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	const claimed = readTaskLedger(paths).get(t3.taskId);
+	expect(claimed?.waitingPool).toBeUndefined();
+	expect(["w1", "w2"]).toContain(claimed?.target);
+
+	releasedAll = true;
+	for (const resolve of gates.values()) resolve();
+});
+
+it("direct-member upstream deliver wakes a dependency-gated pool waiting row", async () => {
+	const dir = initGitRepo("steward-pool-deps-direct-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+		{ name: "up", codename: "UP", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	const finished: string[] = [];
+	let releasedAll = false;
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		const key = `${member}:${activeRow?.taskId ?? "x"}`;
+		await new Promise<void>((resolve) => {
+			if (releasedAll) resolve();
+			else gates.set(key, resolve);
+		});
+		finished.push(member);
+		return { status: "done", text: "done" };
+	};
+
+	const created = await rt.handlePoolAction("boss", {
+		action: "create",
+		name: "fixers",
+		role: "worker",
+		members: ["w1", "w2"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	expect(await waitUntil(() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`))).toBe(
+		true,
+	);
+
+	const upstream = await rt.createTask("up", "Direct upstream", "boss");
+	expect(await waitUntil(() => gates.has(`up:${upstream.taskId}`))).toBe(true);
+	const dependent = await rt.createTask("fixers", "Dependent task", "boss", undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "delivered" }],
+	});
+	expect(dependent.waitingPool).toBe(true);
+
+	// Free a pool member while the direct upstream is still undelivered: the dependent stays queued.
+	const delBusy = await rt.handleMemberRpc(busy1.target, {
+		kind: "deliver",
+		requestId: "del-busy",
+		generation: 1,
+		taskId: busy1.taskId,
+		fields: { summary: "Busy done." },
+		body: "## Summary\n\nBusy done.",
+		expectedVersion: 1,
+	});
+	expect(delBusy.ok, delBusy.text).toBe(true);
+	gates.get(`${busy1.target}:${busy1.taskId}`)?.();
+	expect(await waitUntil(() => finished.includes(busy1.target))).toBe(true);
+	await new Promise((r) => setTimeout(r, 120));
+	expect(readTaskLedger(paths).get(dependent.taskId)?.waitingPool).toBe(true);
+
+	// Direct-member deliver must wake the waiting pool row without any pool-scoped drain.
+	const delUp = await rt.handleMemberRpc("up", {
+		kind: "deliver",
+		requestId: "del-up",
+		generation: 1,
+		taskId: upstream.taskId,
+		fields: { summary: "Upstream done." },
+		body: "## Summary\n\nUpstream done.",
+		expectedVersion: 1,
+	});
+	expect(delUp.ok, delUp.text).toBe(true);
+	gates.get(`up:${upstream.taskId}`)?.();
+	expect(await waitUntil(() => readTaskLedger(paths).get(dependent.taskId)?.waitingPool !== true)).toBe(true);
+	expect(readTaskLedger(paths).get(dependent.taskId)?.target).toBe(busy1.target);
+
+	releasedAll = true;
+	for (const resolve of gates.values()) resolve();
+});
+
+it("cross-pool upstream deliver wakes a dependency-gated pool waiting row in another pool", async () => {
+	const dir = initGitRepo("steward-pool-deps-cross-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+		{ name: "w3", codename: "W3", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	const finished: string[] = [];
+	let releasedAll = false;
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		const key = `${member}:${activeRow?.taskId ?? "x"}`;
+		await new Promise<void>((resolve) => {
+			if (releasedAll) resolve();
+			else gates.set(key, resolve);
+		});
+		finished.push(member);
+		return { status: "done", text: "done" };
+	};
+
+	expect((await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1", "w2"] })).ok).toBe(true);
+	expect((await rt.handlePoolAction("boss", { action: "create", name: "other", role: "worker", members: ["w3"] })).ok).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	const otherTask = await rt.createTask("other", "Other pool upstream", "boss");
+	expect(
+		await waitUntil(
+			() =>
+				gates.has(`${busy1.target}:${busy1.taskId}`) &&
+				gates.has(`${busy2.target}:${busy2.taskId}`) &&
+				gates.has(`w3:${otherTask.taskId}`),
+		),
+	).toBe(true);
+	const dependent = await rt.createTask("fixers", "Cross-pool dependent", "boss", undefined, {
+		dependsOn: [{ taskId: otherTask.taskId, condition: "delivered" }],
+	});
+	expect(dependent.waitingPool).toBe(true);
+
+	const delBusy = await rt.handleMemberRpc(busy1.target, {
+		kind: "deliver",
+		requestId: "del-busy",
+		generation: 1,
+		taskId: busy1.taskId,
+		fields: { summary: "Busy done." },
+		body: "## Summary\n\nBusy done.",
+		expectedVersion: 1,
+	});
+	expect(delBusy.ok, delBusy.text).toBe(true);
+	gates.get(`${busy1.target}:${busy1.taskId}`)?.();
+	expect(await waitUntil(() => finished.includes(busy1.target))).toBe(true);
+	await new Promise((r) => setTimeout(r, 120));
+	expect(readTaskLedger(paths).get(dependent.taskId)?.waitingPool).toBe(true);
+
+	const delOther = await rt.handleMemberRpc("w3", {
+		kind: "deliver",
+		requestId: "del-other",
+		generation: 1,
+		taskId: otherTask.taskId,
+		fields: { summary: "Other upstream done." },
+		body: "## Summary\n\nOther upstream done.",
+		expectedVersion: 1,
+	});
+	expect(delOther.ok, delOther.text).toBe(true);
+	gates.get(`w3:${otherTask.taskId}`)?.();
+	expect(await waitUntil(() => readTaskLedger(paths).get(dependent.taskId)?.waitingPool !== true)).toBe(true);
+	expect(readTaskLedger(paths).get(dependent.taskId)?.target).toBe(busy1.target);
+
+	releasedAll = true;
+	for (const resolve of gates.values()) resolve();
+});
+
+it("merged dependency satisfied by worktree merge wakes a pool waiting row", async () => {
+	const dir = initGitRepo("steward-pool-deps-merge-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+		{ name: "iso", codename: "ISO", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	const finished: string[] = [];
+	let releasedAll = false;
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		const key = `${member}:${activeRow?.taskId ?? "x"}`;
+		await new Promise<void>((resolve) => {
+			if (releasedAll) resolve();
+			else gates.set(key, resolve);
+		});
+		finished.push(member);
+		return { status: "done", text: "done" };
+	};
+
+	expect((await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1", "w2"] })).ok).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	expect(await waitUntil(() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`))).toBe(
+		true,
+	);
+	const upstream = await rt.createTask("iso", "Isolated upstream", "boss", undefined, { isolate: true });
+	expect(await waitUntil(() => gates.has(`iso:${upstream.taskId}`) && boundDirs.has("iso"))).toBe(true);
+	writeFileSync(join(boundDirs.get("iso")!, "merged.txt"), "merged\n", "utf8");
+	const dependent = await rt.createTask("fixers", "Merged dependent", "boss", undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "merged" }],
+	});
+	expect(dependent.waitingPool).toBe(true);
+
+	const delUp = await rt.handleMemberRpc("iso", {
+		kind: "deliver",
+		requestId: "del-iso",
+		generation: 1,
+		taskId: upstream.taskId,
+		fields: { summary: "Isolated upstream done." },
+		body: "## Summary\n\nIsolated upstream done.",
+		expectedVersion: 1,
+	});
+	expect(delUp.ok, delUp.text).toBe(true);
+	gates.get(`iso:${upstream.taskId}`)?.();
+	expect(await waitUntil(() => finished.includes("iso"))).toBe(true);
+
+	const delBusy = await rt.handleMemberRpc(busy1.target, {
+		kind: "deliver",
+		requestId: "del-busy",
+		generation: 1,
+		taskId: busy1.taskId,
+		fields: { summary: "Busy done." },
+		body: "## Summary\n\nBusy done.",
+		expectedVersion: 1,
+	});
+	expect(delBusy.ok, delBusy.text).toBe(true);
+	gates.get(`${busy1.target}:${busy1.taskId}`)?.();
+	expect(await waitUntil(() => finished.includes(busy1.target))).toBe(true);
+	await new Promise((r) => setTimeout(r, 120));
+	expect(readTaskLedger(paths).get(dependent.taskId)?.waitingPool).toBe(true);
+
+	const merged = rt.mergeWorktree(upstream.taskId);
+	expect(merged.ok, merged.message).toBe(true);
+	expect(await waitUntil(() => readTaskLedger(paths).get(dependent.taskId)?.waitingPool !== true)).toBe(true);
+	expect(readTaskLedger(paths).get(dependent.taskId)?.target).toBe(busy1.target);
+
+	releasedAll = true;
+	for (const resolve of gates.values()) resolve();
+});
+
+it("blocked upstream persists dependencyBlock and notifies the assigner for a pool waiting row", async () => {
+	const dir = initGitRepo("steward-pool-deps-blocked-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+		{ name: "up", codename: "UP", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossPayloads: string[] = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-pool-deps-blocked",
+		idleCoalesceMs: 0,
+		deliverToBoss: (text) => {
+			bossPayloads.push(text);
+			return true;
+		},
+		onWarning: () => {},
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	const upStarted = deferred<void>();
+	const upRelease = deferred<void>();
+	let releasedAll = false;
+	rt.pool.runTask = async (member) => {
+		if (member === "up") {
+			upStarted.resolve();
+			await upRelease.promise;
+			return { status: "failed", text: "", error: "build crashed" };
+		}
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		const key = `${member}:${activeRow?.taskId ?? "x"}`;
+		await new Promise<void>((resolve) => {
+			if (releasedAll) resolve();
+			else gates.set(key, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+
+	expect((await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1", "w2"] })).ok).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	expect(await waitUntil(() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`))).toBe(
+		true,
+	);
+	const upstream = await rt.createTask("up", "Failing upstream", "boss");
+	await upStarted.promise;
+	const dependent = await rt.createTask("fixers", "Blocked dependent", "boss", undefined, {
+		dependsOn: [{ taskId: upstream.taskId, condition: "delivered" }],
+	});
+	expect(dependent.waitingPool).toBe(true);
+
+	upRelease.resolve();
+	expect(
+		await waitUntil(() =>
+			(readTaskLedger(paths).get(dependent.taskId)?.dependencyBlock?.reason ?? "").includes(
+				`upstream ${upstream.taskId} failed`,
+			),
+		),
+	).toBe(true);
+	const blockedRow = readTaskLedger(paths).get(dependent.taskId);
+	expect(blockedRow?.waitingPool).toBe(true);
+	expect(blockedRow?.dependencyBlock?.reason).toContain(`upstream ${upstream.taskId} failed`);
+	expect(bossPayloads.some((p) => p.includes(dependent.taskId) && p.includes("is blocked"))).toBe(true);
+
+	releasedAll = true;
+	for (const resolve of gates.values()) resolve();
 });
 
 it("sitting department manager manages department-scoped pool via member RPC with strict tier isolation", async () => {

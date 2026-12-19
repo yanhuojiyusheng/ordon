@@ -599,6 +599,71 @@ export function rollbackInsertForHost(
 	}
 }
 
+export type DependencyHistoryMap = Map<
+	string,
+	DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }
+>;
+
+export interface TaskDependencyLinkCheckInput {
+	taskId: string;
+	deps: readonly TaskDependency[];
+	openTasks: ReadonlyMap<string, AssignedTaskRecord>;
+	historyById: DependencyHistoryMap;
+	assigner?: string;
+	assignerDept?: string;
+	team: RuntimeHost["team"];
+	hasLiveWorktree: (id: string) => boolean;
+}
+
+/**
+ * Validate `dependsOn` edges against the live ledger + history: self-dependency, unknown upstream, assigner scope,
+ * cycle detection, and blocked-upstream refusal. Returns whether the edges are still waiting on unmet gates.
+ * Shared by direct dispatch and the pool waiting-queue enqueue path so both enforce the exact same contract.
+ */
+export function validateTaskDependencyLinks(
+	input: TaskDependencyLinkCheckInput,
+): { waiting: boolean; unmet?: TaskDependency[] } {
+	const { taskId, deps, openTasks, historyById, assigner, team } = input;
+	for (const dep of deps) {
+		if (dep.taskId === taskId) {
+			throw new Error(`Refused: task ${taskId} cannot depend on itself.`);
+		}
+		const openUp = openTasks.get(dep.taskId);
+		const histUp = openUp ? undefined : historyById.get(dep.taskId);
+		if (!openUp && !histUp) {
+			throw new Error(`Refused: dependsOn references unknown task "${dep.taskId}".`);
+		}
+		if (assigner && assigner !== "boss") {
+			const upAssigner = openUp ? openUp.assigner : histUp!.assigner;
+			const upDept = openUp ? (openUp.assignerDepartment ?? "") : (histUp!.assignerDepartment ?? "");
+			const mgrDept = (input.assignerDept ?? "").trim();
+			const inScope =
+				upAssigner === assigner ||
+				(Boolean(mgrDept) && upDept.trim() === mgrDept) ||
+				(Boolean(upDept.trim()) && actingSuperiorOfDepartment(team, upDept.trim()) === assigner);
+			if (!inScope) {
+				throw new Error(`Refused: dependsOn task "${dep.taskId}" is outside your management scope.`);
+			}
+		}
+	}
+	const cycle = detectDependencyCycle(taskId, deps, openTasks);
+	if (cycle) {
+		throw new Error(`Refused: circular dependency detected (${cycle.join(" -> ")}).`);
+	}
+	const depEval = evaluateTaskDependencies(deps, {
+		openTasks,
+		historyById,
+		hasLiveWorktree: input.hasLiveWorktree,
+	});
+	if (depEval.status === "blocked") {
+		throw new Error(
+			`Refused: dependency on ${depEval.block.upstreamTaskId} (${depEval.block.condition}) is already blocked (${depEval.block.reason}).`,
+		);
+	}
+	if (depEval.status === "waiting") return { waiting: true, unmet: depEval.unmet };
+	return { waiting: false };
+}
+
 export async function insertTaskForHost(
 	host: RuntimeHost,
 	hooks: DispatchHooks,
@@ -852,48 +917,20 @@ export async function insertTaskForHost(
 				delete liveSubject.reviewFinishedAt;
 			}
 			if (normalizedDeps && normalizedDeps.length > 0) {
-				const histMap =
-					historyLookup ??
-					new Map<string, DependencyUpstreamHistoryView & { assigner: string; department: string; assignerDepartment?: string }>();
-				for (const dep of normalizedDeps) {
-					if (dep.taskId === taskId) {
-						throw new Error(`Refused: task ${taskId} cannot depend on itself.`);
-					}
-					const openUp = tasks.get(dep.taskId);
-					const histUp = openUp ? undefined : histMap.get(dep.taskId);
-					if (!openUp && !histUp) {
-						throw new Error(`Refused: dependsOn references unknown task "${dep.taskId}".`);
-					}
-					if (opts.assigner && opts.assigner !== "boss") {
-						const upAssigner = openUp ? openUp.assigner : histUp!.assigner;
-						const upDept = openUp ? (openUp.assignerDepartment ?? "") : (histUp!.assignerDepartment ?? "");
-						const mgrDept = (assignerMember?.department ?? "").trim();
-						const inScope =
-							upAssigner === opts.assigner ||
-							(Boolean(mgrDept) && upDept.trim() === mgrDept) ||
-							(Boolean(upDept.trim()) && actingSuperiorOfDepartment(host.team, upDept.trim()) === opts.assigner);
-						if (!inScope) {
-							throw new Error(`Refused: dependsOn task "${dep.taskId}" is outside your management scope.`);
-						}
-					}
-				}
-				const cycle = detectDependencyCycle(taskId, normalizedDeps, tasks);
-				if (cycle) {
-					throw new Error(`Refused: circular dependency detected (${cycle.join(" -> ")}).`);
-				}
-				const depEval = evaluateTaskDependencies(normalizedDeps, {
+				const histMap = historyLookup ?? new Map();
+				const depCheck = validateTaskDependencyLinks({
+					taskId,
+					deps: normalizedDeps,
 					openTasks: tasks,
 					historyById: histMap,
+					...(opts.assigner !== undefined ? { assigner: opts.assigner } : {}),
+					assignerDept: assignerMember?.department ?? "",
+					team: host.team,
 					hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
 				});
-				if (depEval.status === "blocked") {
-					throw new Error(
-						`Refused: dependency on ${depEval.block.upstreamTaskId} (${depEval.block.condition}) is already blocked (${depEval.block.reason}).`,
-					);
-				}
-				if (depEval.status === "waiting") {
+				if (depCheck.waiting) {
 					waitingDependency = true;
-					unmetDependencies = depEval.unmet;
+					unmetDependencies = depCheck.unmet;
 				}
 			}
 			resolvedLineage = resolveTaskLineageForHost(
