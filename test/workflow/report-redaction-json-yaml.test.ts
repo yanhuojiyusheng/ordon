@@ -189,3 +189,109 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		expect(elapsed, `malformed escaped-quote line took ${elapsed.toFixed(1)}ms`).toBeLessThan(500);
 	});
 });
+
+describe("redactCommandSecrets URL/DSN, query signature and redis-cli credentials", () => {
+	it("masks userinfo credentials across database/message/protocol DSN schemes and non-git single-token authorities", () => {
+		const pw = "dsnPw42";
+		const token = "singleToken42";
+		const cases: Array<[string, string]> = [
+			[`mysql://svc:${pw}@db.example/app`, "mysql://[REDACTED]@db.example/app"],
+			[`mariadb://svc:${pw}@db.example/app`, "mariadb://[REDACTED]@db.example/app"],
+			[`mongodb+srv://svc:${pw}@cluster.example/app`, "mongodb+srv://[REDACTED]@cluster.example/app"],
+			[`redis://:${pw}@cache.example:6379/0`, "redis://[REDACTED]@cache.example:6379/0"],
+			[`rediss://svc:${pw}@cache.example`, "rediss://[REDACTED]@cache.example"],
+			[`amqps://svc:${pw}@mq.example:5671/vhost`, "amqps://[REDACTED]@mq.example:5671/vhost"],
+			[`mssql://svc:${pw}@sql.example/db`, "mssql://[REDACTED]@sql.example/db"],
+			[`sqlserver://svc:${pw}@sql.example/db`, "sqlserver://[REDACTED]@sql.example/db"],
+			[`ftp://svc:${pw}@files.example/pub`, "ftp://[REDACTED]@files.example/pub"],
+			[`https://${token}@git.example/org/repo.git`, "https://[REDACTED]@git.example/org/repo.git"],
+			[`redis://${token}@cache.example:6379`, "redis://[REDACTED]@cache.example:6379"],
+			["ssh://deploy@host.example/app", "ssh://[REDACTED]@host.example/app"],
+		];
+		for (const [input, expected] of cases) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, `no DSN credential may survive: ${input}`).not.toContain(pw);
+			expect(redacted, `no single-token authority may survive: ${input}`).not.toContain(token);
+			expect(redacted).toBe(expected);
+			expect(redactCommandSecrets(redacted), `URL redaction must be idempotent: ${input}`).toBe(redacted);
+		}
+	});
+
+	it("masks query signature credentials while preserving other parameters and punctuation", () => {
+		const sig = "querySig42";
+		const aws = `https://bucket.s3.example/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${sig}&X-Amz-Expires=300`;
+		const awsRedacted = redactCommandSecrets(aws);
+		expect(awsRedacted).not.toContain(sig);
+		expect(awsRedacted).toBe("https://bucket.s3.example/object?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=[REDACTED]&X-Amz-Expires=300");
+		expect(redactCommandSecrets(awsRedacted), "AWS signature redaction must be idempotent").toBe(awsRedacted);
+
+		for (const [input, expected] of [
+			[`https://api.example/cb?signature=${sig}&ok=1`, "https://api.example/cb?signature=[REDACTED]&ok=1"],
+			[`https://api.example/cb?sig=${sig}&ok=1`, "https://api.example/cb?sig=[REDACTED]&ok=1"],
+			[`see https://api.example/cb?SIGNATURE=${sig}.`, "see https://api.example/cb?SIGNATURE=[REDACTED]."],
+			[`see https://api.example/cb?sig=${sig}).`, "see https://api.example/cb?sig=[REDACTED])."],
+			[`curl 'https://api.example/cb?sig=${sig}' | jq`, "curl 'https://api.example/cb?sig=[REDACTED]' | jq"],
+			[`see \`https://api.example/cb?sig=${sig}\``, "see `https://api.example/cb?sig=[REDACTED]`"],
+			[`https://api.example/cb?sig=${sig}#section`, "https://api.example/cb?sig=[REDACTED]#section"],
+		] as const) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, `query secret must be masked: ${input}`).not.toContain(sig);
+			expect(redacted).toBe(expected);
+			expect(redactCommandSecrets(redacted), `query redaction must be idempotent: ${input}`).toBe(redacted);
+		}
+	});
+
+	it("masks redis-cli -a/--pass credentials and leaves unrelated flags and commands untouched", () => {
+		const pw = "redisPw42";
+		const cases: Array<[string, string]> = [
+			["redis-cli -a " + pw + " GET key", "redis-cli -a [REDACTED] GET key"],
+			["redis-cli -a" + pw + " GET key", "redis-cli -a[REDACTED] GET key"],
+			[`redis-cli -a '${pw}' GET key`, "redis-cli -a [REDACTED] GET key"],
+			["redis-cli -a=" + pw + " GET key", "redis-cli -a=[REDACTED] GET key"],
+			["redis-cli -a \"pre\\\"" + pw + "\" GET key", "redis-cli -a [REDACTED] GET key"],
+			["redis-cli --pass " + pw + " GET key", "redis-cli --pass [REDACTED] GET key"],
+			["redis-cli --pass=" + pw + " GET key", "redis-cli --pass=[REDACTED] GET key"],
+			[`redis-cli --pass '${pw}' GET key`, "redis-cli --pass [REDACTED] GET key"],
+			["redis-cli -h cache.example -p 6379 --pass=" + pw + " PING", "redis-cli -h cache.example -p 6379 --pass=[REDACTED] PING"],
+		];
+		for (const [input, expected] of cases) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, `redis-cli password must be masked: ${input}`).not.toContain(pw);
+			expect(redacted).toBe(expected);
+			expect(redactCommandSecrets(redacted), `redis-cli redaction must be idempotent: ${input}`).toBe(redacted);
+		}
+
+		for (const safe of [
+			"redis-cli -h cache.example -p 6379 PING",
+			"redis-cli --tls -p 6379 --scan",
+			"redis-cli --pass",
+			"redis-cli -a --tls",
+			"redis-cli --pass=",
+			"docker run -a stdin image",
+			"other-cli -a value",
+			"mysql -h db -u app shop",
+		]) {
+			expect(redactCommandSecrets(safe), `non-credential CLI text must stay intact: ${safe}`).toBe(safe);
+		}
+	});
+
+	it("keeps git SSH clone URLs, ordinary URLs, docs fragments and non-credential parameters intact", () => {
+		for (const safe of [
+			"git clone git@github.com:org/repo.git",
+			"ssh://git@github.com/org/repo.git",
+			"git+ssh://git@github.com:22/org/repo.git",
+			"git@gitlab.com:group/project.git",
+			"https://example.com/path/to/page",
+			"https://example.com/users/@me",
+			"https://example.com/reset?email=user@example.com",
+			"https://api.example.com/v1?page=2&sort=asc",
+			"jdbc:postgresql://db.example:5432/app",
+			"amqp://localhost:5672/%2f",
+			"mailto:dev@example.com",
+			"https://example.com/docs?notsignature=abc&designature=def",
+			"https://example.com/docs?sig=&signature=",
+		]) {
+			expect(redactCommandSecrets(safe), `legitimate URL/docs text must not be redacted: ${safe}`).toBe(safe);
+		}
+	});
+});

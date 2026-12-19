@@ -81,7 +81,16 @@ const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|API[-_]?KEY|PRIVATE[-_]?KEY|A
 const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*(?:"[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
 const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+(?:"[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
 const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
-const URL_CRED_RE = /(\b(?:https?|postgres(?:ql)?):\/\/)([^/\s@:]+):([^/\s@]+)@/gi;
+/**
+ * Credentials in schemeful URLs/DSNs (`scheme://user:pass@host`, `scheme://:pass@host`, `scheme://token@host`).
+ * The scheme is matched generically so database/message/protocol DSNs (mysql, mongodb+srv, redis, amqps, mssql, …) are
+ * covered without enumerating them; the authority stops at `/`, `?` or `#`, and a single-token `git@` username is kept
+ * so `ssh://git@github.com/org/repo.git` is not mistaken for a credential (scp-style `git@github.com:org/repo.git` has no
+ * `://` and never matches).
+ */
+const URL_CRED_RE = /(\b([a-z][a-z0-9+.-]*):\/\/)(?:(?:[^/\s@?#:]*):([^/\s@?#]+)|([^/\s@?#:]+))@/gi;
+/** Query-string credentials: AWS presigned signatures and generic `signature=`/`sig=` values. */
+const QUERY_SECRET_RE = /([?&](?:X-Amz-Signature|signature|sig)=)([^&\s"'<>\\`;|#]+)/gi;
 /**
  * Colon-separated credential headers (`Cookie: …`, `X-Api-Key: …`, `Authorization: Digest …`).
  *
@@ -151,6 +160,10 @@ const CLI_USER_SECRET_RE = /(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:\
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
 const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
+/** `redis-cli -a<password>` / `-a <password>`: scoped to redis-cli so unrelated `-a` flags stay readable. */
+const REDIS_CLI_SHORT_PASSWORD_RE = /(\bredis-cli\b[^;&|\n]*?[ \t]-a(?:=[ \t]*|[ \t]+(?=[^\s-])|(?=[^\s=-])))(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|[^\s"';|&]+)/g;
+/** `redis-cli --pass <password>` / `--pass=<password>`: scoped to redis-cli and distinct from `--password`. */
+const REDIS_CLI_LONG_PASSWORD_RE = /(\bredis-cli\b[^;&|\n]*?[ \t]--pass(?:=[ \t]*|[ \t]+(?=[^\s-])))(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|[^\s"';|&]+)/g;
 
 /** Replace an inline header value while preserving its quotes and trailing sentence punctuation (`,`, `)`, `.` …). */
 function redactInlineHeaderValue(prefix: string, value: string): string {
@@ -416,7 +429,14 @@ export function redactCommandSecrets(text: string): string {
 		.replace(FLAG_SECRET_SPACE_RE, "$1$2=[REDACTED]")
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
-		.replace(URL_CRED_RE, "$1[REDACTED]@")
+		.replace(URL_CRED_RE, (match: string, prefix: string, _scheme: string, _password: string | undefined, token: string | undefined) =>
+			// Keep the conventional `git@` SSH username intact; every other single-token authority is treated as a token.
+			token !== undefined && /^git$/i.test(token) ? match : `${prefix}[REDACTED]@`,
+		)
+		.replace(QUERY_SECRET_RE, (_match: string, prefix: string, value: string) => {
+			const trailing = /[,.;!?)]+$/.exec(value)?.[0] ?? "";
+			return `${prefix}[REDACTED]${trailing}`;
+		})
 		.replace(HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
 		.replace(QUOTED_HEADER_CRED_RE, (_match, prefix: string, header: string, value: string) => maskHeaderValue(prefix, header, value))
 		.replace(INLINE_COOKIE_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
@@ -426,7 +446,9 @@ export function redactCommandSecrets(text: string): string {
 	return redactColonSecrets(withHeaders)
 		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
-		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]");
+		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]")
+		.replace(REDIS_CLI_SHORT_PASSWORD_RE, "$1[REDACTED]")
+		.replace(REDIS_CLI_LONG_PASSWORD_RE, "$1[REDACTED]");
 }
 
 function clipTimeoutDetail(text: string, maxChars = TIMEOUT_DETAIL_MAX): string {
