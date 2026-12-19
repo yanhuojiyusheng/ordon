@@ -430,7 +430,12 @@ export function refreshRepoSkeleton(
 			const content = readTextBounded(file);
 			const symbols = content === undefined ? undefined : skeletonSymbols(rel, content);
 			const previous = cached.symbols.get(rel) ?? [];
-			if (symbols === undefined || symbols.length !== previous.length || symbols.some((label, i) => label !== previous[i])) {
+			if (symbols !== undefined) {
+				if (symbols.length !== previous.length || symbols.some((label, i) => label !== previous[i])) {
+					return writeRepoSkeleton(paths, root);
+				}
+			} else if (!existsSync(file)) {
+				// Only a real deletion is structural: an oversized or unreadable file still exists and is subject to the throttle.
 				return writeRepoSkeleton(paths, root);
 			}
 		}
