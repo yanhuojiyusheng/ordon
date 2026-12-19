@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -281,6 +281,38 @@ it("concurrent merge tainting: merging a worktree into root succeeds and taints 
 	expect(receipt).toContain("working tree changed mid-run");
 	expect(receipt).toContain(`merged ${task.taskId}`);
 	expect(receipt).toContain("1 additional commit");
+});
+
+it("markDirectoryMutated taints bg_task running in a subdirectory without matching sibling prefix dirs", () => {
+	const dir = freshGitRepo("bg-taint-subdir");
+	const nestedDir = join(dir, "sub", "nested");
+	const siblingDir = join(dir, "sub-sibling");
+	mkdirSync(nestedDir, { recursive: true });
+	mkdirSync(siblingDir, { recursive: true });
+	const manager = new BgTaskManager(stewardPaths(dir), () => {});
+	try {
+		const nested = manager.start({
+			owner: "boss",
+			command: 'node -e "setTimeout(() => {}, 30000)"',
+			dir: nestedDir,
+			dirLabel: "sub/nested",
+		});
+		const sibling = manager.start({
+			owner: "boss",
+			command: 'node -e "setTimeout(() => {}, 30000)"',
+			dir: siblingDir,
+			dirLabel: "sub-sibling",
+		});
+		expect(nested.ok, nested.text).toBe(true);
+		expect(sibling.ok, sibling.text).toBe(true);
+
+		expect(manager.markDirectoryMutated(join(dir, "sub"), "merged t-taint")).toBe(1);
+		const summaries = manager.runningSummariesOf("boss");
+		expect(summaries.find((s) => s.id === nested.task!.id)?.tainted).toBe(true);
+		expect(summaries.find((s) => s.id === sibling.task!.id)?.tainted).toBe(false);
+	} finally {
+		manager.cancelAll("test cleanup");
+	}
 });
 
 it("task-bound bg_task records verification only when the worktree content fingerprint is unchanged", async () => {

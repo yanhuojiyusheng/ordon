@@ -9,7 +9,7 @@
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { join, relative, resolve, sep } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import {
 	containsWorktreeNodeModulesSymlinkCommand,
@@ -153,6 +153,12 @@ function canonicalPath(dir: string): string {
 	} catch {
 		return resolve(dir);
 	}
+}
+
+function isSameOrDescendantPath(candidate: string, parent: string): boolean {
+	if (candidate === parent) return true;
+	const prefix = parent.endsWith(sep) ? parent : `${parent}${sep}`;
+	return candidate.startsWith(prefix);
 }
 
 /**
@@ -576,7 +582,7 @@ export class BgTaskManager {
 		let tainted = 0;
 		for (const task of this.tasks.values()) {
 			if (task.status !== "running") continue;
-			if (task.canonicalDir !== canonicalTarget) continue;
+			if (!isSameOrDescendantPath(task.canonicalDir, canonicalTarget)) continue;
 			task.taintedByMerge = true;
 			if (safeReason && !task.taintReasons.includes(safeReason)) {
 				task.taintReasons.push(safeReason);
