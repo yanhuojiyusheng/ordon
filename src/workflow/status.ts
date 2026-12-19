@@ -236,8 +236,24 @@ export function describeTool(tool: string, args: unknown): string {
 		case "workflow": {
 			const action = pick("action");
 			const wfId = pick("workflowId", "name");
-			const nodes = pickArray("nodes");
-			detail = [action, wfId, nodes.length > 0 ? `${nodes.length} nodes` : undefined].filter(Boolean).join(" ") || undefined;
+			const rawNodes = a.nodes;
+			const nodeCount = Array.isArray(rawNodes)
+				? rawNodes.length
+				: rawNodes && typeof rawNodes === "object"
+					? Object.keys(rawNodes).length
+					: 0;
+			const checkpoint = action === "resume" ? pick("nodeId") : undefined;
+			const branch = action === "resume" ? pick("branch") : undefined;
+			detail =
+				[
+					action,
+					wfId,
+					checkpoint,
+					branch ? `(${branch})` : undefined,
+					nodeCount > 0 ? `${nodeCount} nodes` : undefined,
+				]
+					.filter(Boolean)
+					.join(" ") || undefined;
 			break;
 		}
 		case "deliver": {
