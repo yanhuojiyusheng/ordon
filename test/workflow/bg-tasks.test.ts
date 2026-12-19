@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { draftToolGate } from "../../src/extension/steward.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
+import { stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
@@ -12,6 +13,7 @@ import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import {
 	BG_TASK_MAX_CONCURRENT_PER_OWNER,
+	BgTaskManager,
 	extractBgCheckSummary,
 	validateBgTaskCommand,
 } from "../../src/workflow/bg-tasks.ts";
@@ -504,5 +506,39 @@ it("manager bg_task taskId scope follows the normal department hierarchy in both
 
 	for (const res of [ownRes, childRes]) {
 		if (res.task?.id) rt.runBgTask("lead", { action: "cancel", id: res.task.id }, 1);
+	}
+});
+
+it("independent BgTaskManager instances sharing a team logsDir never truncate each other's bg_task logs", async () => {
+	const dir = freshGitRepo("bg-log-collision");
+	const paths = stewardPaths(dir);
+	const completions: string[] = [];
+	const m1 = new BgTaskManager(paths, (event) => completions.push(`${event.task.id}:${event.task.owner}`));
+	const m2 = new BgTaskManager(paths, (event) => completions.push(`${event.task.id}:${event.task.owner}`));
+	const r1 = m1.start({ owner: "boss", command: 'printf "from-manager-one\\n"; sleep 0.2', dir, dirLabel: "." });
+	const r2 = m2.start({ owner: "boss", command: 'printf "from-manager-two\\n"; sleep 0.2', dir, dirLabel: "." });
+	try {
+		expect(r1.ok, r1.text).toBe(true);
+		expect(r2.ok, r2.text).toBe(true);
+		expect(r1.task?.id).toBe("bg-1");
+		expect(r2.task?.id).toBe("bg-1");
+		const f1 = r1.task!.logFile;
+		const f2 = r2.task!.logFile;
+		expect(f1).toBe(join(paths.logs, "bg-tasks", "bg-1.log"));
+		expect(f2).not.toBe(f1);
+		expect(existsSync(f2)).toBe(true);
+		await waitFor(() => completions.length === 2);
+		const log1 = readFileSync(f1, "utf8");
+		const log2 = readFileSync(f2, "utf8");
+		expect(log1).toContain("from-manager-one");
+		expect(log1).not.toContain("from-manager-two");
+		expect(log2).toContain("from-manager-two");
+		expect(log2).not.toContain("from-manager-one");
+		expect(m1.status("boss", "bg-1").task?.logFile).toBe(f1);
+		expect(m2.status("boss", "bg-1").task?.logFile).toBe(f2);
+		expect(m2.status("boss", "bg-1").text).toContain("from-manager-two");
+	} finally {
+		m1.cancelAll("test cleanup");
+		m2.cancelAll("test cleanup");
 	}
 });

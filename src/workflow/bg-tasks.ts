@@ -155,6 +155,29 @@ function canonicalPath(dir: string): string {
 	}
 }
 
+/**
+ * Exclusively create the log file for a bg_task id so independent BgTaskManager instances (or processes) sharing the
+ * same team logs directory never open the same path with truncation. The first claimant keeps `<id>.log`; later
+ * claimants get deterministic suffixed names, while the visible task id stays unchanged.
+ */
+function allocateBgTaskLogFile(dir: string, id: string): { logFile: string; logFd?: number } {
+	try {
+		mkdirSync(dir, { recursive: true });
+	} catch {
+		return { logFile: join(dir, `${id}.log`) };
+	}
+	for (let attempt = 0; attempt < 1_000; attempt += 1) {
+		const logFile = join(dir, attempt === 0 ? `${id}.log` : `${id}-${attempt + 1}.log`);
+		try {
+			return { logFile, logFd: openSync(logFile, "wx") };
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+			return { logFile };
+		}
+	}
+	return { logFile: join(dir, `${id}-${process.pid}-${Date.now()}.log`) };
+}
+
 function stripAnsi(text: string): string {
 	return text.replace(ANSI_ESCAPE_RE, "");
 }
@@ -593,21 +616,19 @@ export class BgTaskManager {
 		const safeCommand = redactCommandSecrets(validated.command);
 		const safeLabel = input.label?.trim() ? clipText(redactCommandSecrets(input.label.trim()).replace(/\s+/g, " "), 48, "…") : undefined;
 		const snapshot = captureBgGitSnapshot(input.dir);
-		const logFile = join(this.logDir(), `${id}.log`);
-
-		let logFd: number | undefined;
-		try {
-			mkdirSync(this.logDir(), { recursive: true });
-			logFd = openSync(logFile, "w");
-			const header =
-				`# bg_task ${id}\n` +
-				`# command: ${safeCommand}\n` +
-				`# dir: ${input.dirLabel}\n` +
-				(snapshot.isGit ? `# git: ${snapshot.branch ?? "HEAD"} @ ${snapshot.commit ?? "unknown"}${snapshot.dirty ? " (dirty)" : ""}\n` : "") +
-				`# started: ${new Date(startedAt).toISOString()}\n\n`;
-			writeSync(logFd, header, null, "utf8");
-		} catch {
-			if (logFd !== undefined) {
+		const allocatedLog = allocateBgTaskLogFile(this.logDir(), id);
+		const logFile = allocatedLog.logFile;
+		let logFd = allocatedLog.logFd;
+		if (logFd !== undefined) {
+			try {
+				const header =
+					`# bg_task ${id}\n` +
+					`# command: ${safeCommand}\n` +
+					`# dir: ${input.dirLabel}\n` +
+					(snapshot.isGit ? `# git: ${snapshot.branch ?? "HEAD"} @ ${snapshot.commit ?? "unknown"}${snapshot.dirty ? " (dirty)" : ""}\n` : "") +
+					`# started: ${new Date(startedAt).toISOString()}\n\n`;
+				writeSync(logFd, header, null, "utf8");
+			} catch {
 				try {
 					closeSync(logFd);
 				} catch {
