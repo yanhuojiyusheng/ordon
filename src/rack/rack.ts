@@ -2912,9 +2912,10 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 				return;
 			}
 			case "shutdown": {
-				await closeSessions();
+				// The foreground frame must reach the pipe before exit; the bounded shutdown drains stdout, releases sessions
+				// through the memoized close, and caps a stuck close with the same deadline as SIGTERM/input-close.
 				reply(id, true);
-				setTimeout(() => process.exit(0), 0);
+				shutdown(0);
 				return;
 			}
 			default:
@@ -2935,21 +2936,24 @@ const STDIN_FRAME_MAX_CHARS = 1_000_000;
 let inputRejected = false;
 /**
  * Resolve once everything queued on stdout so far reached the OS pipe: `process.exit` would otherwise drop the fatal frame still
- * buffered. An empty write does not queue behind pending bytes, so this waits for `drain` instead; a pipe nobody reads never drains,
- * and the shutdown deadline — not this function — is what bounds that case.
+ * buffered. Waiting for `drain` alone misses a small pending buffer below the high-water mark: Node only emits `drain` after a write
+ * returned false, so a queued reply from a `write() === true` buffer would wait for the shutdown deadline. Poll the public
+ * `writableLength` instead (an empty write callback is not queued behind pending bytes); a pipe nobody reads is still bounded by the
+ * shutdown deadline.
  */
 function flushStdout(): Promise<void> {
 	return new Promise((resolve) => {
 		const out = process.stdout;
-		if (!out.writableLength) {
+		const drained = (): boolean => !out.writableLength || out.destroyed;
+		if (drained()) {
 			resolve();
 			return;
 		}
-		const done = (): void => {
-			out.off("drain", done);
+		const timer = setInterval(() => {
+			if (!drained()) return;
+			clearInterval(timer);
 			resolve();
-		};
-		out.on("drain", done);
+		}, 10);
 	});
 }
 
