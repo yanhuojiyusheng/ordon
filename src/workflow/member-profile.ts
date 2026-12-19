@@ -1143,9 +1143,11 @@ export function recordReviewerFindingAdopted(
 		};
 		const seenIds = stats.adoptedReviewIds ?? [];
 		if (seenIds.includes(reviewTaskId)) return;
-		stats.reviewedCount = Math.max(stats.reviewedCount, stats.flaggedCount, 1);
-		stats.flaggedCount = Math.max(stats.flaggedCount, stats.adoptedCount + 1);
-		stats.adoptedCount += 1;
+		const nextAdopted = stats.adoptedCount + 1;
+		const nextFlagged = Math.max(stats.flaggedCount, nextAdopted);
+		stats.reviewedCount = Math.max(stats.reviewedCount, nextFlagged, 1);
+		stats.flaggedCount = nextFlagged;
+		stats.adoptedCount = nextAdopted;
 		stats.adoptedReviewIds = [...seenIds, reviewTaskId].slice(-MAX_ADOPTED_REVIEW_IDS);
 		existing.reviewStats = stats;
 		const recent = existing.recentTasks.find((item) => item.taskId === reviewTaskId);

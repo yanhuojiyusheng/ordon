@@ -235,6 +235,26 @@ describe("member profile quality & efficiency math and formatting", () => {
 		expect(chen.reviewStats?.adoptedCount).toBe(1);
 		expect(chen.recentTasks[0]?.reviewAdopted).toBe(true);
 	});
+
+	it("keeps reviewed >= flagged >= adopted when crediting multiple adopted findings from a single completion", () => {
+		const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-prof-adopt-order-")));
+		const storage = { profilesPath: join(dir, "member-profiles.json"), lockDir: join(dir, "locks") };
+		recordMemberTaskCompletion(storage, {
+			taskId: "t-1",
+			target: "chen",
+			generation: 1,
+			role: "worker",
+			title: "Task 1",
+			finishedAt: 1_000,
+			reworkCount: 0,
+		});
+		recordReviewerFindingAdopted(storage, { reviewer: "chen", generation: 1, reviewTaskId: "rev-1" });
+		recordReviewerFindingAdopted(storage, { reviewer: "chen", generation: 1, reviewTaskId: "rev-2" });
+
+		const reread = readMemberProfiles(storage.profilesPath).profiles[profileKey("chen", 1)]!;
+		expect(reread.reviewStats).toMatchObject({ reviewedCount: 2, flaggedCount: 2, adoptedCount: 2 });
+		expect(reread.reviewStats?.adoptedReviewIds).toEqual(["rev-1", "rev-2"]);
+	});
 });
 
 describe("member profile quality & efficiency runtime E2E", () => {
