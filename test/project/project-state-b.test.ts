@@ -170,6 +170,7 @@ it("multi-team: dirs, separate logs, locks, and clear/delete are strictly isolat
 		listTeamNames,
 		readActiveTeam,
 		writeActiveTeam,
+		activeTeamFile,
 		wipeStewardState,
 		deleteTeamState,
 		normalizeTeamName,
@@ -223,6 +224,10 @@ it("multi-team: dirs, separate logs, locks, and clear/delete are strictly isolat
 		expect(existsSync(join(betaPaths.locks, "state.sqlite")), "the resident state.sqlite must not be deleted with the team (recreating under the same name would swap the inode and double-hold the lock)").toBeTruthy();
 		expect(existsSync(join(alphaPaths.locks, "state.sqlite")), "deleting beta must not reclaim other teams' lock files").toBeTruthy();
 		expect(readActiveTeam(dir), "after deleting the active team the active-team pointer should fall back to default").toBe("default");
+		expect(readFileSync(activeTeamFile(dir), "utf8").trim(), "the on-disk active-team file itself must be reset, not just masked by readActiveTeam").toBe("default");
+		// Recreating a team with the deleted name must not silently become active again through a stale pointer.
+		createTeamDir(dir, "beta");
+		expect(readActiveTeam(dir), "recreating the deleted team must not silently select it as active").toBe("default");
 
 		// Deleting default and an illegal team name are refused.
 		let rejectedDefault = false;

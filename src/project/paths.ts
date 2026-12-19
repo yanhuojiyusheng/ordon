@@ -477,6 +477,9 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 		const previousRevision = Math.max(rosterStampRevision(root, resolved), rosterRevisionOnDisk(root, resolved));
 		const worktrees = worktreeArtifacts(root, resolved);
 		if (worktrees.length) throw new Error(`Team "${resolved}" has pending worktrees — accept or drop them first:\n${worktrees.join("\n")}`);
+		// Capture the pointer before removing the team dir: `readActiveTeam` validates that the named team dir exists,
+		// so reading it after `rmSync` would always fall back to default and leave a stale active-team file behind.
+		const wasActive = readActiveTeam(root) === resolved;
 		// Same watermark ordering as `wipeStewardState`: publish the stamp before removing the roster so a crash or a
 		// failed delete can never leave the old revision R behind as the only watermark on disk.
 		writeRosterStamp(root, resolved, previousRevision + 1);
@@ -489,7 +492,7 @@ export function deleteTeamState(root: string, teamName: string): { removed: stri
 		// Same second watermark pass as `wipeStewardState`: a snapshot loaded inside the stamp-before-delete window must
 		// stay stale relative to the final watermark.
 		writeRosterStamp(root, resolved, previousRevision + 2);
-		if (readActiveTeam(root) === resolved) {
+		if (wasActive) {
 			writeActiveTeam(root, DEFAULT_TEAM);
 		}
 		// Same version watermark as `wipeStewardState`: the deleted team's roster may only come back empty, never from
