@@ -1014,7 +1014,8 @@ export function checkReadOnlyRoleToolCall(
  * and defer emitting the `report` frame until `agent_settled` (after final `usage` has been pushed).
  *
  * Deferring & sealing applies only to a non-escalated `report(done)` on the member's sole remaining
- * active/queued task while the member is mid-turn (`busy`):
+ * active task while the member is mid-turn (`busy`). Queued tasks do not keep the turn open: they are only
+ * activated after the current turn settles, and sealing lets the next task switch in promptly.
  * - Prevents post-done tool sprees (e.g. extra `bash`/`plan` calls mutating an already-submitted worktree),
  * - Guarantees final turn usage (both the report turn and closing stop turn) reaches the host BEFORE
  *   the superior is woken to run `worktree(merge)` / `finish_task(done)`,
@@ -1039,7 +1040,7 @@ export function shouldDeferAndSealDoneReport(input: {
 	const otherActionable = input.openTasks.some((t) => {
 		const id = t.taskId?.trim();
 		if (!id || id === submittedId) return false;
-		return t.state === undefined || t.state === "active" || t.state === "queued";
+		return t.state === undefined || t.state === "active";
 	});
 	return !otherActionable;
 }

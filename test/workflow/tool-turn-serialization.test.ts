@@ -268,7 +268,20 @@ it("rack post-done seal: non-escalated sole-task report(done) defers emission an
 		}),
 	).toBe(true);
 
-	// Another active or queued task must NOT seal so the member can continue working on it.
+	// Another active task must NOT seal so the member can continue working on it.
+	expect(
+		shouldDeferAndSealDoneReport({
+			busy: true,
+			escalate: false,
+			taskId: "t-1",
+			openTasks: [
+				{ taskId: "t-1", state: "active" },
+				{ taskId: "t-2", state: "active" },
+			],
+		}),
+	).toBe(false);
+
+	// A queued task is activated only after this turn settles, so it must NOT prevent sealing the sole active task.
 	expect(
 		shouldDeferAndSealDoneReport({
 			busy: true,
@@ -279,7 +292,7 @@ it("rack post-done seal: non-escalated sole-task report(done) defers emission an
 				{ taskId: "t-2", state: "queued" },
 			],
 		}),
-	).toBe(false);
+	).toBe(true);
 
 	// Escalations and idle calls must deliver immediately.
 	expect(
