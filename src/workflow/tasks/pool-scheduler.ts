@@ -5,7 +5,7 @@
 
 import { withStateLock } from "../../project/lock.js";
 import { assertSafeName, reportFile } from "../../project/paths.js";
-import type { ContextMode } from "../../rack/rack-protocol.js";
+import { parseContextModeStrict, type ContextMode } from "../../rack/rack-protocol.js";
 import { authorize, locate } from "../../team/authz.js";
 import { departmentAncestors, departmentBy, departmentOf } from "../../team/department.js";
 import {
@@ -19,6 +19,7 @@ import {
 import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../team/team.js";
 import { isPoolRole, type MemberPool, type PoolRole, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
+import { normalizeTaskAcceptanceStrict } from "../acceptance.js";
 import { extractTaskGoal, makeStoredBrief, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
@@ -540,6 +541,7 @@ export function enqueueWaitingPoolTaskForHost(
 		sender: string;
 		brief?: TaskBrief;
 		actorGeneration?: number;
+		reviewOfVersion?: number;
 		excludeTargets?: readonly string[];
 		workflowId?: string;
 		workflowNodeId?: string;
@@ -551,17 +553,27 @@ export function enqueueWaitingPoolTaskForHost(
 	const assigner = input.assigner ?? "boss";
 	const assignerMember = assigner !== "boss" ? host.team.members[assigner] : undefined;
 	const assignerDepartment = assignerMember ? departmentOf(assignerMember) : "";
+	const normalizedAcceptance = normalizeTaskAcceptanceStrict(input.brief?.acceptance);
+	const checkedContextMode = parseContextModeStrict(input.brief?.contextMode);
+	if (!checkedContextMode.ok) {
+		throw new Error(checkedContextMode.message);
+	}
+	const normalizedContextMode = checkedContextMode.mode;
+	const reviewOf = input.brief?.reviewOf?.trim() || undefined;
+	if (reviewOf && normalizedAcceptance) {
+		throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
+	}
 	const storedBrief = makeStoredBrief(input.text, input.brief);
 	const normalizedDeps = normalizeTaskDependenciesStrict(input.brief?.dependsOn);
 	const historyLookup: DependencyHistoryMap | undefined =
 		normalizedDeps && normalizedDeps.length > 0 ? buildDependencyHistoryMap(host) : undefined;
-	const effectiveReadOnly = input.pool.role === "reviewer" || input.brief?.readOnly === true;
+	const effectiveReadOnly = input.pool.role === "reviewer" || input.brief?.readOnly === true || Boolean(reviewOf);
 	const effectiveIsolate = effectiveReadOnly ? false : input.brief?.isolate === true;
 	const dispatchSpec: TaskDispatchSpec = {
 		sender: input.sender,
 		...(effectiveIsolate ? { isolate: true } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
-		...(input.brief?.contextMode ? { contextMode: input.brief.contextMode } : {}),
+		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
 		...(input.brief?.files?.length ? { files: [...input.brief.files] } : {}),
 		...(input.brief?.writeScope?.length ? { writeScope: [...input.brief.writeScope] } : {}),
 	};
@@ -584,12 +596,13 @@ export function enqueueWaitingPoolTaskForHost(
 		...(input.brief?.title !== undefined ? { title: input.brief.title } : {}),
 		...(parentTaskId ? { parentTaskId } : {}),
 		...(rootTaskId ? { rootTaskId } : {}),
-		...(input.brief?.reviewOf ? { reviewOf: input.brief.reviewOf } : {}),
+		...(reviewOf ? { reviewOf } : {}),
+		...(input.reviewOfVersion !== undefined ? { reviewOfVersion: input.reviewOfVersion } : {}),
 		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
 		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
-		...(input.brief?.acceptance ? { acceptance: input.brief.acceptance } : {}),
+		...(normalizedAcceptance ? { acceptance: normalizedAcceptance } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
-		...(input.brief?.contextMode ? { contextMode: input.brief.contextMode } : {}),
+		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
 		...(storedBrief ? { brief: storedBrief } : {}),
 		dispatchSpec,
 		text: input.payload,
@@ -633,6 +646,8 @@ export function enqueueWaitingPoolTaskForHost(
 		poolQueuePosition: queuePos,
 		reply: "",
 		reportPath: "",
+		...(reviewOf ? { reviewOf } : {}),
+		...(input.reviewOfVersion !== undefined ? { reviewOfVersion: input.reviewOfVersion } : {}),
 		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
 		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
 	};

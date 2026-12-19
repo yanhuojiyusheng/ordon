@@ -269,6 +269,158 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 	for (const resolve of gates.values()) resolve();
 });
 
+it("pool waiting path validates and derives reviewOf/followUpOf and normalizes acceptance/contextMode", async () => {
+	const dir = initGitRepo("steward-pool-linkage-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+		{ name: "w3", codename: "W3", role: "worker", department: "" },
+		{ name: "author", codename: "Author", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.setMemberTaskReadOnly = async () => {};
+	rt.pool.setMemberWriteScope = async () => {};
+
+	let holdNewTurns = true;
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		if (holdNewTurns) {
+			await new Promise<void>((resolve) => {
+				gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+			});
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const created = await rt.handlePoolAction("boss", {
+		action: "create",
+		name: "fixers",
+		role: "worker",
+		members: ["w1", "w2"],
+	});
+	expect(created.ok, created.message).toBe(true);
+	const solo = await rt.handlePoolAction("boss", {
+		action: "create",
+		name: "solo",
+		role: "worker",
+		members: ["w3"],
+	});
+	expect(solo.ok, solo.message).toBe(true);
+
+	const deliverPending = async (member: string, taskId: string, requestId: string) => {
+		await waitUntil(() => gates.has(`${member}:${taskId}`));
+		const del = await rt.handleMemberRpc(member, {
+			kind: "deliver",
+			requestId,
+			generation: 1,
+			taskId,
+			fields: { summary: "Found #1 issue" },
+			body: "## Summary\n\nFound #1 issue",
+			expectedVersion: 1,
+		});
+		expect(del.ok, del.text).toBe(true);
+		gates.get(`${member}:${taskId}`)?.();
+		await waitUntil(() => readTaskLedger(paths).get(taskId)?.state === "pending_review");
+		expect(readTaskLedger(paths).get(taskId)?.state).toBe("pending_review");
+	};
+
+	const subject = await rt.createTask("author", "Audit target", "boss", undefined, {
+		readOnly: true,
+		files: ["app.ts"],
+	});
+	await deliverPending("author", subject.taskId, "del-subject");
+
+	const subject2 = await rt.createTask("author", "Follow-up target", "boss", undefined, {
+		readOnly: true,
+		files: ["app.ts"],
+	});
+	await deliverPending("author", subject2.taskId, "del-subject2");
+
+	const subject3 = await rt.createTask("w3", "Audit solo target", "boss", undefined, { readOnly: true });
+	await deliverPending("w3", subject3.taskId, "del-subject3");
+
+	// Occupy both fixers so the next pool task takes the waiting-queue path.
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss", undefined, { readOnly: true });
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss", undefined, { readOnly: true });
+	expect(busy1.waitingPool).toBeUndefined();
+	expect(busy2.waitingPool).toBeUndefined();
+	await waitUntil(
+		() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
+	);
+
+	// Validation runs before enqueueing even while every pool member is busy.
+	await expect(rt.createTask("fixers", "", "boss", undefined, { reviewOf: busy1.taskId })).rejects.toThrow(/still active/i);
+	await expect(rt.createTask("fixers", "", "w1", undefined, { reviewOf: subject.taskId })).rejects.toThrow(
+		/outside your management scope/i,
+	);
+	await expect(rt.createTask("solo", "", "boss", undefined, { reviewOf: subject3.taskId })).rejects.toThrow(
+		/cannot review their own task/i,
+	);
+	await expect(
+		rt.createTask("fixers", "Bad acceptance", "boss", undefined, { acceptance: { checks: ["   "] } }),
+	).rejects.toThrow(/acceptance\.checks\[0\]/i);
+	await expect(
+		rt.createTask("fixers", "Bad context mode", "boss", undefined, { contextMode: "bogus" as never }),
+	).rejects.toThrow(/Invalid contextMode/i);
+
+	// reviewOf queued task inherits the review header, files, title, and forced readOnly.
+	const review = await rt.createTask("fixers", "", "boss", undefined, { reviewOf: subject.taskId });
+	expect(review.waitingPool).toBe(true);
+	expect(review.reviewOf).toBe(subject.taskId);
+	expect(review.reviewOfVersion).toBe(1);
+	let rec = readTaskLedger(paths).get(review.taskId)!;
+	expect(rec.reviewOf).toBe(subject.taskId);
+	expect(rec.reviewOfVersion).toBe(1);
+	expect(rec.readOnly).toBe(true);
+	expect(rec.dispatchSpec?.readOnly).toBe(true);
+	expect(rec.title?.startsWith("Review ")).toBe(true);
+	expect(rec.text).toContain(`[Review target] task=${subject.taskId}`);
+	expect(rec.text).toContain("Lead deliver summary with Accepted / Changes Required / Gaps Found.");
+	expect(rec.brief?.files?.some((f) => f.includes(`${subject.taskId}.v1.md`))).toBe(true);
+
+	// acceptance and contextMode are strictly normalized before the row is persisted.
+	const normalized = await rt.createTask("fixers", "Normalized queued", "boss", undefined, {
+		acceptance: { checks: ["  pnpm test  ", "pnpm test"] },
+		contextMode: " FRESH " as never,
+	});
+	expect(normalized.waitingPool).toBe(true);
+	rec = readTaskLedger(paths).get(normalized.taskId)!;
+	expect(rec.acceptance?.checks).toEqual(["pnpm test"]);
+	expect(rec.contextMode).toBe("fresh");
+	expect(rec.dispatchSpec?.contextMode).toBe("fresh");
+
+	// followUpOf queued task inherits report/files/context and closeSource still closes the source.
+	const followUp = await rt.createTask("fixers", "Fix finding", "boss", undefined, {
+		followUpOf: subject2.taskId,
+		findingRef: "#1",
+		closeSource: true,
+	});
+	expect(followUp.waitingPool).toBe(true);
+	expect(followUp.sourceClosed).toBe(true);
+	expect(readTaskLedger(paths).get(subject2.taskId)).toBeUndefined();
+	rec = readTaskLedger(paths).get(followUp.taskId)!;
+	expect(rec.followUpOf).toBe(subject2.taskId);
+	expect(rec.findingRef).toBe("#1");
+	expect(rec.text).toContain(`[Follow-up of ${subject2.taskId} (#1)]`);
+	expect(rec.text).toContain("Found #1 issue");
+	expect(rec.brief?.files?.some((f) => f.includes(`${subject2.taskId}.v1.md`))).toBe(true);
+	expect(rec.brief?.files).toContain("app.ts");
+
+	holdNewTurns = false;
+	for (const resolve of gates.values()) resolve();
+});
+
 it("temporary pool auto-dissolves once all tasks settle and tombstone prevents stale merge resurrection", async () => {
 	const dir = initGitRepo("steward-pool-temp-");
 	const paths = stewardPaths(dir);

@@ -8,11 +8,13 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { parseContextModeStrict } from "../../rack/rack-protocol.js";
 import { locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf } from "../../team/department.js";
 import { resolvePoolInScope } from "../../team/pool.js";
-import { enqueueWaitingPoolTaskForHost, pickBestIdlePoolMember, type PoolSchedulerHooks } from "./pool-scheduler.js";
+import { normalizeTaskAcceptanceStrict } from "../acceptance.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
+import { enqueueWaitingPoolTaskForHost, pickBestIdlePoolMember, type PoolSchedulerHooks } from "./pool-scheduler.js";
 import { formatVerificationBlock } from "../verification.js";
 import { readTaskVerification } from "../verification-store.js";
 import { extractFollowUpReportExcerpt, extractTaskGoal, formatTaskBrief, hasWriteScopeEntries, makeStoredBrief, normalizeFindingRef, normalizeTaskTitle, parseTaskBrief, type TaskBrief } from "../brief.js";
@@ -92,6 +94,22 @@ export async function createTaskForHost(
 	if (brief?.readOnly && hasWriteScopeEntries(brief.writeScope)) {
 		throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 	}
+	const normalizedAcceptance = normalizeTaskAcceptanceStrict(brief?.acceptance);
+	const checkedContextMode = parseContextModeStrict(brief?.contextMode);
+	if (!checkedContextMode.ok) {
+		throw new Error(checkedContextMode.message);
+	}
+	if (reviewOfId && normalizedAcceptance) {
+		throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
+	}
+	let effectiveBrief: TaskBrief | undefined;
+	if (brief) {
+		effectiveBrief = { ...brief };
+		delete effectiveBrief.acceptance;
+		delete effectiveBrief.contextMode;
+		if (normalizedAcceptance) effectiveBrief.acceptance = normalizedAcceptance;
+		if (checkedContextMode.mode) effectiveBrief.contextMode = checkedContextMode.mode;
+	}
 	hooks.reload();
 	hooks.reloadAssignedTasks();
 	const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(hooks.getTeam().members[assigner]!) : "";
@@ -108,51 +126,10 @@ export async function createTaskForHost(
 		if (independent) {
 			throw new Error(`Refused: independent: true requires an explorer member and cannot target pool "${matchedPool.name}".`);
 		}
-		const excludeTargets: string[] = [...(workflowMeta?.excludeTargets ?? [])];
-		if (reviewOfId) {
-			const subj = host.assignedTasks.get(reviewOfId);
-			if (subj?.target && subj.target !== "boss" && !excludeTargets.includes(subj.target)) {
-				excludeTargets.push(subj.target);
-			}
-		}
-		const idleMember = pickBestIdlePoolMember(host, matchedPool, {
-			files: brief?.files,
-			writeScope: brief?.writeScope,
-			excludeTargets,
-		});
-		if (idleMember) {
-			resolved = idleMember;
-			claimedFromPool = matchedPool.name;
-		} else {
-			const sender = source ?? (assigner ? hooks.codenameOf(assigner) : "boss");
-			const effectiveBriefForPool: TaskBrief | undefined =
-				matchedPool.role === "reviewer" && !brief?.readOnly ? { ...brief, readOnly: true } : brief;
-			const payload = formatTaskBrief(text, effectiveBriefForPool, host.cwd);
-			const queued = enqueueWaitingPoolTaskForHost(host, hooks.poolSchedulerHooks(), {
-				pool: matchedPool,
-				text,
-				payload,
-				assigner,
-				sender,
-				brief: effectiveBriefForPool,
-				actorGeneration,
-				...(excludeTargets.length > 0 ? { excludeTargets } : {}),
-				...(workflowMeta
-					? {
-							...(workflowMeta.taskId ? { taskId: workflowMeta.taskId } : {}),
-							workflowId: workflowMeta.workflowId,
-							workflowNodeId: workflowMeta.workflowNodeId,
-							workflowNodeKind: workflowMeta.workflowNodeKind,
-						}
-					: {}),
-			});
-			return queued;
-		}
 	}
 	if (resolved === "boss") hooks.flushPendingBossMetrics();
 
 	let effectiveText = text;
-	let effectiveBrief: TaskBrief | undefined = brief;
 	let reviewOfVersion: number | undefined;
 	if (independent) {
 		if (resolved === "boss") {
@@ -288,8 +265,8 @@ export async function createTaskForHost(
 		);
 		const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
 		effectiveBrief = {
-			...brief,
-			title: brief?.title ?? (rootLabel ? normalizeTaskTitle(`Accept ${rootLabel}`) : undefined),
+			...effectiveBrief,
+			title: effectiveBrief?.title ?? (rootLabel ? normalizeTaskTitle(`Accept ${rootLabel}`) : undefined),
 			readOnly: true,
 			independent: true,
 			context: mergedContext,
@@ -387,8 +364,8 @@ export async function createTaskForHost(
 		const contextPieces = [reviewHeader, verificationContext, brief?.context?.trim() ?? ""].filter(Boolean);
 		const mergedContext = contextPieces.join("\n\n");
 		effectiveBrief = {
-			...brief,
-			title: brief?.title ?? normalizeTaskTitle(`Review ${subjectLabel}`),
+			...effectiveBrief,
+			title: effectiveBrief?.title ?? normalizeTaskTitle(`Review ${subjectLabel}`),
 			reviewOf: reviewOfId,
 			readOnly: true,
 			...(autoFiles.length > 0 ? { files: autoFiles } : {}),
@@ -444,10 +421,13 @@ export async function createTaskForHost(
 		const srcDelPath = openSource ? openSource.deliverablePath : histSource!.deliverablePath;
 		const srcRepPath = openSource ? openSource.reportPath : histSource!.reportPath;
 		const primaryReport = srcDelPath && existsSync(srcDelPath) ? srcDelPath : srcRepPath && existsSync(srcRepPath) ? srcRepPath : undefined;
+		const resolvedMember = hooks.getTeam().members[resolved];
+		const isolatedPoolMember =
+			matchedPool !== undefined && matchedPool.role === "worker" && matchedPool.department.trim() !== "";
 		const isIsolatedFollowUp =
-			!brief?.readOnly &&
-			(brief?.isolate === true ||
-				Boolean(hooks.getTeam().members[resolved]?.role === "worker" && departmentOf(hooks.getTeam().members[resolved]!)));
+			!effectiveBrief?.readOnly &&
+			(effectiveBrief?.isolate === true ||
+				Boolean((resolvedMember?.role === "worker" && departmentOf(resolvedMember)) || isolatedPoolMember));
 		const reportPointer = primaryReport
 			? isIsolatedFollowUp
 				? primaryReport
@@ -499,7 +479,7 @@ export async function createTaskForHost(
 			brief?.context?.trim() ?? "",
 		].filter(Boolean);
 		effectiveBrief = {
-			...brief,
+			...effectiveBrief,
 			followUpOf: followUpOfId,
 			...(findingRef ? { findingRef } : {}),
 			...(boundedFiles.length > 0 ? { files: boundedFiles } : {}),
@@ -510,6 +490,66 @@ export async function createTaskForHost(
 			if (!srcWt || isDepartmentWorktree(srcWt)) {
 				closeSourceCandidateId = followUpOfId;
 			}
+		}
+	}
+
+	if (matchedPool) {
+		const excludeTargets: string[] = [...(workflowMeta?.excludeTargets ?? [])];
+		if (reviewOfId) {
+			const subj = host.assignedTasks.get(reviewOfId);
+			if (subj?.target && subj.target !== "boss" && !excludeTargets.includes(subj.target)) {
+				excludeTargets.push(subj.target);
+			}
+		}
+		const idleMember = pickBestIdlePoolMember(host, matchedPool, {
+			files: effectiveBrief?.files,
+			writeScope: effectiveBrief?.writeScope,
+			excludeTargets,
+		});
+		if (idleMember) {
+			resolved = idleMember;
+			claimedFromPool = matchedPool.name;
+		} else {
+			if (reviewOfId) {
+				const subj = host.assignedTasks.get(reviewOfId);
+				const eligibleMembers = matchedPool.members.filter((m) => !excludeTargets.includes(m));
+				if (subj?.target && eligibleMembers.length === 0 && matchedPool.members.includes(subj.target)) {
+					throw new Error(`Refused: ${hooks.codenameOf(subj.target)} cannot review their own task ${reviewOfId}.`);
+				}
+			}
+			const sender = source ?? (assigner ? hooks.codenameOf(assigner) : "boss");
+			const payload = formatTaskBrief(effectiveText, effectiveBrief, host.cwd);
+			const queued = enqueueWaitingPoolTaskForHost(host, hooks.poolSchedulerHooks(), {
+				pool: matchedPool,
+				text: effectiveText,
+				payload,
+				assigner,
+				sender,
+				brief: effectiveBrief,
+				actorGeneration,
+				...(reviewOfVersion !== undefined ? { reviewOfVersion } : {}),
+				...(excludeTargets.length > 0 ? { excludeTargets } : {}),
+				...(workflowMeta
+					? {
+							...(workflowMeta.taskId ? { taskId: workflowMeta.taskId } : {}),
+							workflowId: workflowMeta.workflowId,
+							workflowNodeId: workflowMeta.workflowNodeId,
+							workflowNodeKind: workflowMeta.workflowNodeKind,
+						}
+					: {}),
+			});
+			if (closeSourceCandidateId) {
+				try {
+					const closeRes = await hooks.finishTask(assigner ?? "boss", closeSourceCandidateId, {
+						outcome: "done",
+						actorGeneration,
+					});
+					if (closeRes.ok) queued.sourceClosed = true;
+				} catch {
+					// Best-effort source close must not roll back the already-enqueued follow-up task.
+				}
+			}
+			return queued;
 		}
 	}
 
