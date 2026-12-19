@@ -862,7 +862,7 @@ async function dispatchAgent(
 	if (item.mode === "rework" && node.taskId) {
 		const text = [
 			item.feedback ?? `[workflow ${wf.id} · "${node.id}" re-activated]`,
-			item.feedback ? undefined : pipe,
+			pipe,
 			"Continue in your current worktree and call deliver again when verified.",
 		]
 			.filter(Boolean)
@@ -892,7 +892,7 @@ async function dispatchAgent(
 		const excludeTargets: string[] = [];
 		const parts: string[] = [];
 		if (pipe) parts.push(pipe);
-		if (item.feedback && !pipe?.includes("loop feedback")) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
+		if (item.feedback) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
 		if (node.readOnly) {
 			const subject = findSubject(host, wf, node.id);
 			if (subject) {

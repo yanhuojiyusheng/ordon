@@ -603,3 +603,48 @@ it("pre-binds agent taskId before dispatch so instant synchronous delivery and e
 	expect(archived?.nodeSummary.find((n) => n.id === "verify")?.state).toBe("passed");
 	expect(node(wfId, "probe")).toBeUndefined();
 });
+
+it("pipes full upstream deliverable content and file path during in-place loop rework", async () => {
+	const dir = initGitRepo("steward-wf2-rework-pipe-full-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "r1", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossMessages: string[] = [];
+	const { rt, deliverAs, waitForTurn, node } = createHarness(dir, bossMessages);
+	const created = await rt.handleWorkflowAction("boss", {
+		action: "create",
+		nodes: {
+			fix: { target: "w1", goal: "Implement feature" },
+			review: { target: "r1", goal: "Audit implementation" },
+		},
+		edges: ["fix -> review", "review -> fix (fail, max=2, pipe=full)"],
+	});
+	expect(created.ok).toBe(true);
+	const wfId = created.workflowId!;
+	await waitFor(() => Boolean(node(wfId, "fix")?.taskId));
+	await waitForTurn("w1");
+	const fixTaskId = node(wfId, "fix")!.taskId!;
+	expect(deliverAs("w1", fixTaskId, "Initial implementation").ok).toBe(true);
+
+	await waitFor(() => Boolean(node(wfId, "review")?.taskId));
+	await waitForTurn("r1");
+	const reviewTaskId = node(wfId, "review")!.taskId!;
+	const detailedTailMarker = "DETAILED_REVIEW_TAIL_MARKER_BEYOND_420_CHARS";
+	const longReviewSummary = `Changes Required: ${"detailed audit finding ".repeat(28)}${detailedTailMarker}`;
+	expect(deliverAs("r1", reviewTaskId, longReviewSummary, "fail").ok).toBe(true);
+
+	await waitFor(() => node(wfId, "fix")?.state === "running" && node(wfId, "fix")?.activations === 2);
+	await waitForTurn("w1");
+	const reworkPrompt = rt.assignedTasks.get(fixTaskId)?.lastReworkText ?? "";
+	expect(reworkPrompt).toContain("[UPSTREAM]");
+	expect(reworkPrompt).toContain("output:");
+	expect(reworkPrompt).toContain(detailedTailMarker);
+	expect(reworkPrompt).toContain("deliverable:");
+	expect((await rt.handleWorkflowAction("boss", { action: "cancel", workflowId: wfId })).ok).toBe(true);
+});
