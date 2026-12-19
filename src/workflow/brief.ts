@@ -122,10 +122,23 @@ export function mergeDismissedFindings(
 	for (const item of existing ?? []) {
 		byKey.set(item.ref.toLowerCase(), item);
 	}
+	const incomingKeys = new Set<string>();
 	for (const item of incoming ?? []) {
-		byKey.set(item.ref.toLowerCase(), item);
+		const key = item.ref.toLowerCase();
+		incomingKeys.add(key);
+		byKey.set(key, item);
 	}
-	const merged = [...byKey.values()].slice(0, MAX_DISMISSED_FINDINGS);
+	if (byKey.size > MAX_DISMISSED_FINDINGS) {
+		// Keep every newly supplied ref; when the bound is hit, evict the oldest unpinned entry so a new
+		// finding is never silently dropped just because the existing list was already full.
+		const overflow = byKey.size - MAX_DISMISSED_FINDINGS;
+		const candidates = [...byKey.entries()]
+			.map(([key, item], index) => ({ key, item, index }))
+			.filter((entry) => !incomingKeys.has(entry.key))
+			.sort((a, b) => (a.item.at ?? 0) - (b.item.at ?? 0) || a.index - b.index);
+		for (const entry of candidates.slice(0, overflow)) byKey.delete(entry.key);
+	}
+	const merged = [...byKey.values()];
 	return merged.length > 0 ? merged : undefined;
 }
 

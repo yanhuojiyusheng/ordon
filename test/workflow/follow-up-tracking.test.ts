@@ -126,6 +126,27 @@ describe("followUpOf helpers and dismissed findings normalization", () => {
 		expect(merged!.find((d) => d.ref === "#3")?.reason).toBe("Updated reason");
 		expect(merged!.find((d) => d.ref === "#4")?.reason).toBe("Out of scope");
 	});
+
+	it("keeps a newly merged finding when the bounded list is already full", () => {
+		const existing = Array.from({ length: 32 }, (_, index) => ({
+			ref: `#${index + 1}`,
+			reason: `old finding ${index + 1}`,
+			at: index + 1,
+		}));
+		const merged = mergeDismissedFindings(existing, [{ ref: "#33", reason: "new finding", at: 33 }]);
+		expect(merged).toHaveLength(32);
+		expect(merged!.map((entry) => entry.ref)).toContain("#33");
+		expect(merged!.map((entry) => entry.ref)).not.toContain("#1");
+		expect(merged!.at(-1)?.ref).toBe("#33");
+
+		const overwritten = mergeDismissedFindings(existing, [{ ref: "#16", reason: "updated finding", at: 16 }]);
+		expect(overwritten).toHaveLength(32);
+		expect(overwritten!.find((entry) => entry.ref === "#16")?.reason).toBe("updated finding");
+
+		const shuffled = existing.map((entry, index) => (index === 0 ? { ...entry, at: 100 } : entry));
+		const evictedByAt = mergeDismissedFindings(shuffled, [{ ref: "#33", reason: "new finding", at: 200 }]);
+		expect(evictedByAt!.map((entry) => entry.ref)).not.toContain("#2");
+	});
 });
 
 describe("followUpOf read-only review to batch fix conversion and tracking tree E2E", () => {
