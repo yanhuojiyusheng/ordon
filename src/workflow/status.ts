@@ -1683,6 +1683,7 @@ export class StatusTracker {
 		delete status.currentTool;
 		delete status.currentToolName;
 		delete status.activityPhase;
+		delete status.lastOperation;
 		delete status.retry;
 		delete status.compactingSince;
 		this.activeTools.set(name, 0);

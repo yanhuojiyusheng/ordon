@@ -76,3 +76,26 @@ it("markDead clears currentTool, currentToolName and lastOperation in memory and
 	expect(persisted).not.toHaveProperty("currentToolName");
 	expect(persisted).not.toHaveProperty("lastOperation");
 });
+
+it("markPaused clears stale currentTool, currentToolName and lastOperation in memory and persisted status", () => {
+	const { paths, file } = freshPaths("paused");
+	const tracker = new StatusTracker(paths, DEFAULT_CONFIG, () => {}, () => {});
+	tracker.begin("w1", "T-1");
+	tracker.observe("w1", { kind: "tool_start", tool: "bash", args: { command: "echo hi" } });
+	const running = tracker.get("w1");
+	expect(running?.currentTool, "precondition: running status has a tool line").toBeTruthy();
+	expect(running?.currentToolName, "precondition: running status has a tool name").toBe("bash");
+	expect(running?.lastOperation, "precondition: running status has an operation").toBe("tool bash started");
+
+	tracker.markPaused("w1", "T-1");
+	const paused = tracker.get("w1");
+	expect(paused?.state).toBe("interrupted");
+	expect(paused?.currentTool).toBeUndefined();
+	expect(paused?.currentToolName).toBeUndefined();
+	expect(paused?.lastOperation).toBeUndefined();
+
+	const persisted = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+	expect(persisted).not.toHaveProperty("currentTool");
+	expect(persisted).not.toHaveProperty("currentToolName");
+	expect(persisted).not.toHaveProperty("lastOperation");
+});
