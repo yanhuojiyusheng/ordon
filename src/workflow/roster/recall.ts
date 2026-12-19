@@ -641,8 +641,18 @@ export async function fireForHost(
 			vacated = disk.departments
 				.filter((dept) => unique.includes(dept.manager))
 				.map(({ name, manager }) => ({ name, manager }));
+			const temporaryDepartments = new Set(
+				disk.departments.filter((dept) => dept.temporary === true).map((dept) => dept.name),
+			);
 			fired = fireMembers(disk, host.paths, unique);
-			for (const member of fired) addRecall(disk, member, "fire", { now: firedAt, windowMs: RECALL_WINDOW_MS });
+			for (const member of fired) {
+				const department = departmentOf(member);
+				addRecall(disk, member, "fire", {
+					now: firedAt,
+					windowMs: RECALL_WINDOW_MS,
+					...(department && temporaryDepartments.has(department) ? { departmentTemporary: true } : {}),
+				});
+			}
 		}, () => {
 			// In-lock, after `saveTeamNow`: the ledger is only touched once the roster is final. Ledger deletion is irreversible and one step early may delete others' work.
 			removedStopped = clearStoppedLedgerForHost(host, stopped, assigned);
