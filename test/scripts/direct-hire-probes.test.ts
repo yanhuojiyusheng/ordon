@@ -7,9 +7,10 @@ import { describe, expect, it } from "vitest";
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const read = (file: string) => readFileSync(join(root, file), "utf8");
 const runPython = (file: string, ...args: string[]) =>
-	execFileSync("python3", [join(root, file), ...args], {
+	execFileSync("python3", ["-B", join(root, file), ...args], {
 		encoding: "utf8",
 		timeout: 20_000,
+		env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
 	});
 
 describe("direct-hire probe compatibility", () => {

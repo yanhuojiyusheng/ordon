@@ -1602,11 +1602,21 @@ export class WorktreeCoordinator {
 				// With unmerged deliverables or an unconfirmed list, leave it for the user to retrieve from the isolated directory.
 				if (shouldKeepWorktree({ ok: merged.ignoredOk ?? true, files: merged.ignored ?? [] })) {
 					const delivery = ignoredDelivery();
+					const branchAhead = unmergedCommits !== undefined && unmergedCommits > 0;
+					const recovery: BilingualMessage = branchAhead
+						? {
+								en: `Move the files you need out, then retry merge — but a plain retry merge cannot clean up this kept worktree while the branch still has ${unmergedCommits} commit(s) not merged into ${record.base}: retry with strategy: "no-ff" to absorb that history, or pass force: true to drop the worktree and branch (this also deletes any remaining ignored files).`,
+								zh: `移走需保留的文件后重试 merge——但该分支仍有 ${unmergedCommits} 个提交不在 ${record.base} 里，直接重试 merge 无法清理这个保留的工作树：请改用 strategy: "no-ff" 吸收该历史，或传 force: true 丢弃工作树与分支（会连同剩余被忽略文件一起删除）。`,
+							}
+						: {
+								en: `Move the files you need out, then retry merge; it cleans up once the retry succeeds and nothing is left to retrieve (not guaranteed after the baseline or branch state changes). If the branch still carries unmerged commits (for example after a squash merge already landed), use strategy: "no-ff" to absorb that history, or pass force: true once these commits can be discarded.`,
+								zh: `移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若分支仍带未合入提交（例如 squash 已落地），要保留历史请改用 strategy: "no-ff" 吸收该历史，确认可废弃后再传 force: true。`,
+							};
 					return {
 						ok: true,
 						...msg(
-							`${mergeOutcome.en}.\n${delivery.en}\nthe isolation directory is kept: ${record.path} (branch ${record.branch}). Move the files you need out, then retry merge; it cleans up once the retry succeeds and nothing is left to retrieve (not guaranteed after the baseline or branch state changes). If you only squashed before and the branch still carries unmerged commits, the retry keeps the worktree again: use strategy: "no-ff" to keep history, or pass force: true once these commits can be discarded.`,
-							`${mergeOutcome.zh}。\n${delivery.zh}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。移走需保留的文件后可重试 merge；重试成功且没有待取回文件时会清理（基线或分支状态变化后不保证成功）。若此前只做过 squash、该分支仍带未合入提交，重试会继续保留现场：要保历史改用 strategy: "no-ff"，确认可废弃再传 force: true。`,
+							`${mergeOutcome.en}.\n${delivery.en}\nthe isolation directory is kept: ${record.path} (branch ${record.branch}). ${recovery.en}`,
+							`${mergeOutcome.zh}。\n${delivery.zh}\n隔离目录已保留：${record.path}（分支 ${record.branch}）。${recovery.zh}`,
 						),
 					};
 				}

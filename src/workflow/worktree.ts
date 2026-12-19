@@ -2054,12 +2054,27 @@ export function shouldIsolateTask(input: {
  * `ok` must be reported truthfully: silently turning a failed `ls-files` into "no deliverables" equals deciding for the user
  * that "cleanup is safe", which is exactly the gap being fixed.
  */
+/** Generated cache files/directories that never count as ignored deliverables. */
+const GENERATED_CACHE_DIRS = new Set(["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache"]);
+
+function isGeneratedCacheArtifact(path: string): boolean {
+	const segments = path.split("/");
+	const name = segments.at(-1) ?? "";
+	if (name.endsWith(".pyc") || name.endsWith(".pyo")) return true;
+	return segments.some((segment) => GENERATED_CACHE_DIRS.has(segment));
+}
+
 export function ignoredArtifacts(dir: string): { ok: boolean; files: string[]; more: number } {
 	const listed = git(dir, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...PROJECT_PATHS, ...DEPENDENCY_PATHSPECS]);
 	if (!listed.ok) return { ok: false, files: [], more: 0 };
 	const all = splitNul(listed.stdout)
 		.map((path) => path.replace(/\/+$/, "")) // Legacy normalisation of directory paths: strip trailing slashes before the lstat join.
-		.filter((path) => !path.split("/").includes("node_modules") && listedPathMayExist(join(dir, path)))
+		.filter(
+			(path) =>
+				!isGeneratedCacheArtifact(path) &&
+				!path.split("/").includes("node_modules") &&
+				listedPathMayExist(join(dir, path)),
+		)
 		.sort();
 	return { ok: true, files: all.slice(0, IGNORED_DELIVERY_LIMIT), more: Math.max(0, all.length - IGNORED_DELIVERY_LIMIT) };
 }

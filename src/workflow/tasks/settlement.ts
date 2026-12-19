@@ -798,6 +798,7 @@ async function finishTaskLocked(
 	}
 
 	let mergeReceiptNote = "";
+	let mergeReceiptNoteZh = "";
 	let mergedWorktreeBranch: string | undefined;
 	let mergeApplied = false;
 	let mergeCleanupIncomplete = false;
@@ -890,13 +891,25 @@ async function finishTaskLocked(
 			mergeApplied && !mergeLandedPersisted
 				? "\n[合入状态未落盘] 合入已生效但无法写入任务账本、历史或待补记标记（状态目录不可写或被锁）；改动已在目标分支上，但未修复状态存储前重试结单可能丢失 mergedAt，导致 FACTS/下游 merged 依赖不完整，请先修复状态路径再重试。"
 				: "";
+		const mergeReceipt = mergeApplied ? mergeReceiptNote.trim() : "";
+		const mergeReceiptZh = mergeApplied ? mergeReceiptNoteZh.trim() || mergeReceipt : "";
+		const mergeReceiptNoteEn = mergeReceipt ? `\n[merge] ${mergeReceipt}` : "";
+		const mergeReceiptNoteZhText = mergeReceiptZh ? `\n[merge] ${mergeReceiptZh}` : "";
+		// Only claim the worktree was already settled when no kept scene/cleanup record remains.
+		const worktreeCleaned = mergeApplied && !mergeCleanupIncomplete && !host.worktreeOf(cleanId);
+		const mergeAppliedGuidanceEn = worktreeCleaned
+			? `Fix the cause above, then retry finish_task({ taskId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
+			: `The worktree is still kept, so retrying finish_task({ taskId: "${cleanId}", outcome: "done" }) will be refused until you follow the recovery path in the [merge] receipt above and the worktree is cleaned up.`;
+		const mergeAppliedGuidanceZh = worktreeCleaned
+			? `排除上述原因后用 finish_task({ taskId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。`
+			: `工作树仍未清理，按上方 [merge] 回执中的原因和恢复路径清理现场前，重试 finish_task({ taskId: "${cleanId}", outcome: "done" }) 仍会被拒绝。`;
 		return {
 			ok: false,
 			message: mergeApplied
-				? `${message}${notPersistedNote}\n[merge already applied] The worktree merge succeeded before this settlement failed and was NOT rolled back; the changes are already in the target branch. Fix the cause above, then retry finish_task({ taskId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
+				? `${message}${notPersistedNote}${mergeReceiptNoteEn}\n[merge already applied] The worktree merge succeeded before this settlement failed and was NOT rolled back; the changes are already in the target branch. ${mergeAppliedGuidanceEn}`
 				: message,
 			...(mergeApplied && messageZh
-				? { messageZh: `${messageZh}${notPersistedNoteZh}\n[合入已生效] 工作树合并已成功且未回滚，改动已在目标分支上；排除上述原因后用 finish_task({ taskId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。` }
+				? { messageZh: `${messageZh}${notPersistedNoteZh}${mergeReceiptNoteZhText}\n[合入已生效] 工作树合并已成功且未回滚，改动已在目标分支上；${mergeAppliedGuidanceZh}` }
 				: messageZh
 					? { messageZh }
 					: {}),
@@ -924,6 +937,7 @@ async function finishTaskLocked(
 				// directory is typically already gone.
 				mergedWorktreeBranch = liveWt.branch;
 				mergeReceiptNote = `the worktree merge already landed earlier; no second merge was attempted and the task closed as merged (cleanup of the leftover worktree record ${liveWt.path}, branch ${liveWt.branch || "none"}, was incomplete)`;
+				mergeReceiptNoteZh = "";
 				mergeApplied = true;
 				mergeCleanupIncomplete = true;
 			} else if (actor === "boss") {
@@ -945,6 +959,7 @@ async function finishTaskLocked(
 				}
 				mergedWorktreeBranch = liveWt.branch;
 				mergeReceiptNote = merged.message;
+				mergeReceiptNoteZh = merged.messageZh ?? "";
 				mergeApplied = true;
 				mergeCleanupIncomplete = (merged as { cleanupIncomplete?: boolean }).cleanupIncomplete === true;
 			} else {
@@ -996,6 +1011,7 @@ async function finishTaskLocked(
 				}
 				mergedWorktreeBranch = liveWt.branch;
 				mergeReceiptNote = merged.message;
+				mergeReceiptNoteZh = merged.messageZh ?? "";
 				mergeApplied = true;
 				mergeCleanupIncomplete = (merged as { cleanupIncomplete?: boolean }).cleanupIncomplete === true;
 			}

@@ -612,6 +612,110 @@ it("finish_task({ merge: true }): retained unmerged deliverables are still refus
 	expect(cancelled.ok, cancelled.message).toBe(true);
 });
 
+it("finish_task({ merge: true }): generated Python caches do not block worktree cleanup", async () => {
+	const { dir, rt } = setupRuntime("finish-merge-generated-cache", []);
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\n__pycache__/\n*.pyc\n*.pyo\n.pytest_cache/\n", "utf8");
+	gitIn(dir, "add", ".gitignore");
+	gitIn(dir, "commit", "-m", "ignore generated caches");
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			writeFileSync(join(wtDir, "cache-fix.ts"), "export const cacheFix = true;\n", "utf8");
+			mkdirSync(join(wtDir, "scripts", "__pycache__"), { recursive: true });
+			writeFileSync(join(wtDir, "scripts", "__pycache__", "__init__.pyc"), "", "utf8");
+			writeFileSync(join(wtDir, "scripts", "__init__.pyc"), "", "utf8");
+			mkdirSync(join(wtDir, ".pytest_cache", "v", "cache"), { recursive: true });
+			writeFileSync(join(wtDir, ".pytest_cache", "v", "cache", "lastfailed"), "{}", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add cache-fix feature", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-generated-cache",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const wt = rt.worktreeOf(task.taskId)!;
+	expect(existsSync(join(wt.path, "scripts", "__pycache__", "__init__.pyc"))).toBe(true);
+	const res = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
+	expect(res.ok, res.message).toBe(true);
+	expect(res.message).not.toContain("still has unsettled changes");
+	expect(res.message).toContain("cleaned up");
+	expect(rt.worktreeOf(task.taskId), "generated caches must not keep the worktree").toBeUndefined();
+	expect(rt.assignedTasks.has(task.taskId)).toBe(false);
+	expect(readFileSync(join(dir, "cache-fix.ts"), "utf8")).toBe("export const cacheFix = true;\n");
+	expect(existsSync(wt.path)).toBe(false);
+});
+
+it("finish_task({ merge: true }): post-merge failure preserves the merge receipt and kept-worktree recovery guidance", async () => {
+	const { dir, rt } = setupRuntime("finish-merge-kept-receipt", []);
+	writeFileSync(join(dir, ".gitignore"), ".steward-tmp-owner.json\ndist/\n", "utf8");
+	gitIn(dir, "add", ".gitignore");
+	gitIn(dir, "commit", "-m", "ignore dist deliverables");
+	hireMembers(rt.team, rt.paths, [{ name: "w1", codename: "Aria", role: "worker", department: "" }]);
+	saveTeam(rt.paths, rt.team);
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		if (member === "w1") {
+			writeFileSync(join(wtDir, "feature-kept-receipt.ts"), "export const kept = true;\n", "utf8");
+			mkdirSync(join(wtDir, "dist"), { recursive: true });
+			writeFileSync(join(wtDir, "dist", "report.txt"), "kept deliverable\n", "utf8");
+		}
+		return { status: "done", text: "done" };
+	};
+
+	const task = await rt.createTask("w1", "Add feature with retained deliverable", "boss", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-kept-receipt",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const wt = rt.worktreeOf(task.taskId)!;
+	const res = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
+	expect(res.ok).toBe(false);
+	expect(res.message).toContain("still has unsettled changes");
+	expect(res.message).toContain("[merge] ");
+	expect(res.message).toContain("did not enter the merge commit");
+	expect(res.message).toContain("dist/report.txt");
+	expect(res.message).toContain("the isolation directory is kept");
+	expect(res.message).toContain('strategy: "no-ff"');
+	expect(res.message).toContain("force: true");
+	expect(res.message, "must not claim a kept worktree is already settled").not.toContain("worktree is already settled");
+	expect(res.message).not.toContain("no second merge is needed");
+	expect(rt.assignedTasks.has(task.taskId)).toBe(true);
+	expect(existsSync(join(wt.path, "dist", "report.txt"))).toBe(true);
+
+	const dropped = await rt.settleWorktree(task.taskId, "drop", { force: true });
+	expect(dropped.ok, dropped.message).toBe(true);
+	const cancelled = await rt.finishTask("boss", task.taskId, { outcome: "cancelled", summary: "cleanup" });
+	expect(cancelled.ok, cancelled.message).toBe(true);
+});
+
 it("finish_task({ merge: true }): manager merges subordinate worktree into department main branch and closes via member RPC", async () => {
 	const bossPayloads: string[] = [];
 	const { dir, rt } = setupRuntime("finish-merge-manager", bossPayloads);
@@ -828,6 +932,8 @@ it("finish_task({ merge: true }): post-merge settlement failure reports the merg
 	expect(failed.ok).toBe(false);
 	expect(failed.message).toContain("simulated ledger write failure");
 	expect(failed.message, "must disclose that the merge already landed and was not rolled back").toContain("[merge already applied]");
+expect(failed.message, "must preserve the merge receipt note").toContain("[merge] merged back into master");
+expect(failed.message, "must give the already-settled retry hint when the worktree was cleaned").toContain("the worktree is already settled");
 	expect(failed.message).toContain(`finish_task({ taskId: "${t.taskId}", outcome: "done" })`);
 	// Git was not rolled back: the merged file is on master and the task row is still open.
 	expect(readFileSync(join(dir, "post-fail.ts"), "utf8")).toBe("export const postFail = true;\n");
