@@ -55,6 +55,13 @@ const WORKTREE_PNPM_ENV_PREFIX_RE =
 	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
 const SECRET_ASSIGN_RE =
 	/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+/** Colon-form credential keys (`password`, `api_key`, `access_tokens`, …). */
+const COLON_SECRET_KEYWORD_RE =
+	/(?:PASSWORDS?|PASSWDS?|SECRETS?|TOKENS?|API[_-]?KEYS?|ACCESS[_-]?KEYS?|CREDENTIALS?|SESSION[_-]?IDS?|PRIVATE[_-]?KEYS?)(?![A-Za-z0-9])/i;
+/** Candidate `key:` prefixes; the arbitrary-length key is bounded only by line/structural boundaries and validated in JS. */
+const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])(["']?[A-Za-z0-9_.-]*["']?[ \t]*:[ \t]*)/g;
+const MAX_COLON_BRACE_CHARS = 512;
+const COLON_NUMERIC_VALUE_RE = /^\d+(?:\.\d+)?$/;
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 /**
  * Sensitive long options that take a value: split into an "equals form" and a "space form".
@@ -158,9 +165,148 @@ function maskHeaderValue(prefix: string, header: string, value: string): string 
 	return `${prefix}${header}${quote}[REDACTED]${quote}`;
 }
 
+/** Mask a colon-form credential value while preserving its quote style and any trailing spaces before a delimiter. */
+function maskColonSecretValue(value: string): string {
+	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
+	if (quote) return `${quote}[REDACTED]${quote}`;
+	const trailing = /[ \t]+$/.exec(value)?.[0] ?? "";
+	return `[REDACTED]${trailing}`;
+}
+
+/** Token-usage counters such as `maxTokens` / `total_tokens` are statistics, not credentials. */
+function isStatisticalTokenKey(key: string): boolean {
+	if (/^tokens$/i.test(key)) return true;
+	if (/(?:max|min|total|input|output|prompt|completion|cached|reasoning|num|number|count)[a-z0-9_-]*tokens?(?:[_-][a-z0-9]+)*$/i.test(key)) {
+		return true;
+	}
+	return /^tokens?[_-](?:count|limit|budget|window|size|length|max|min|total|usage|rate|price|cost|per)/i.test(key);
+}
+
+/** Numeric (optionally quoted) values are statistics; string values under plural token keys are still redacted as credentials. */
+function isNumericColonValue(value: string): boolean {
+	const trimmed = value.replace(/[ \t]+$/, "");
+	const quote = trimmed.startsWith('"') || trimmed.startsWith("'") ? trimmed[0] : "";
+	const inner = quote && trimmed.endsWith(quote) ? trimmed.slice(1, -1) : trimmed;
+	return COLON_NUMERIC_VALUE_RE.test(inner);
+}
+
+/** Bounded, non-backtracking brace segment parser; returns the exclusive end offset when valid. */
+function parseColonBraceValue(text: string, start: number): number | undefined {
+	const doubled = text[start + 1] === "{";
+	let i = start + (doubled ? 2 : 1);
+	const limit = Math.min(text.length, i + MAX_COLON_BRACE_CHARS);
+	if (doubled) {
+		while (i < limit) {
+			const ch = text[i]!;
+			if (ch === "\r" || ch === "\n" || ch === "{") return undefined;
+			if (ch === "}") return text[i + 1] === "}" && i + 1 < limit ? i + 2 : undefined;
+			i += 1;
+		}
+		return undefined;
+	}
+	const next = text[start + 1];
+	if (next === undefined || next === '"' || next === "'" || /\s/.test(next)) return undefined;
+	while (i < limit) {
+		const ch = text[i]!;
+		if (
+			ch === "\r" ||
+			ch === "\n" ||
+			ch === '"' ||
+			ch === "'" ||
+			ch === "[" ||
+			ch === "]" ||
+			ch === "," ||
+			ch === ";" ||
+			ch === "{"
+		) return undefined;
+		if (ch === "}") return i + 1;
+		i += 1;
+	}
+	return undefined;
+}
+
+/** Parse a quoted colon value on the current line; returns the exclusive end offset when closed. */
+function parseColonQuotedValue(text: string, start: number, quote: '"' | "'"): number | undefined {
+	let i = start + 1;
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\r" || ch === "\n") return undefined;
+		if (ch === "\\") {
+			const next = text[i + 1];
+			if (next === undefined || next === "\r" || next === "\n") return undefined;
+			i += 2;
+			continue;
+		}
+		if (ch === quote) {
+			if (quote === "'" && text[i + 1] === "'") {
+				i += 2;
+				continue;
+			}
+			return i + 1;
+		}
+		i += 1;
+	}
+	return undefined;
+}
+
+/** Parse one colon-form value forward without unbounded greedy/backtracking scans; returns its exclusive end offset. */
+function parseColonValueEnd(text: string, start: number): number | undefined {
+	const first = text[start];
+	if (first === undefined || first === "\r" || first === "\n") return undefined;
+	if (first === '"' || first === "'") return parseColonQuotedValue(text, start, first);
+	let i: number;
+	if (first === "{") {
+		const braceEnd = parseColonBraceValue(text, start);
+		if (braceEnd === undefined) return undefined;
+		i = braceEnd;
+	} else {
+		if (/\s/.test(first) || "\"'[]{},;".includes(first)) return undefined;
+		i = start + 1;
+	}
+	while (i < text.length) {
+		const ch = text[i]!;
+		if (ch === "\r" || ch === "\n" || '"\'[],;'.includes(ch)) break;
+		if (ch === "{") {
+			const braceEnd = parseColonBraceValue(text, i);
+			if (braceEnd === undefined) break;
+			i = braceEnd;
+			continue;
+		}
+		if (ch === "}") break;
+		i += 1;
+	}
+	return i;
+}
+
+/** Linear single-pass colon-credential redactor (long keys and malformed braces must not trigger quadratic scans). */
+function redactColonSecrets(text: string): string {
+	const re = new RegExp(COLON_PREFIX_RE.source, COLON_PREFIX_RE.flags);
+	let out = "";
+	let cursor = 0;
+	let match: RegExpExecArray | null;
+	while ((match = re.exec(text))) {
+		const prefix = match[1]!;
+		const colon = prefix.indexOf(":");
+		const key = prefix
+			.slice(0, colon)
+			.trim()
+			.replace(/^["']|["']$/g, "");
+		if (!COLON_SECRET_KEYWORD_RE.test(key)) continue;
+		const valueStart = match.index + match[0].length;
+		const valueEnd = parseColonValueEnd(text, valueStart);
+		if (valueEnd === undefined) continue;
+		const value = text.slice(valueStart, valueEnd);
+		if (isStatisticalTokenKey(key) && isNumericColonValue(value)) continue;
+		out += text.slice(cursor, valueStart) + maskColonSecretValue(value);
+		cursor = valueEnd;
+		re.lastIndex = valueEnd;
+	}
+	return cursor === 0 ? text : out + text.slice(cursor);
+}
+
 /** Mask common secrets, tokens and URL credentials in command lines or argument summaries (ordinary paths and test env vars are kept). */
 export function redactCommandSecrets(text: string): string {
-	return text
+	const withHeaders = text
 		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
 			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
 			const inner = quote ? arg.slice(1, -1) : arg;
@@ -179,7 +325,8 @@ export function redactCommandSecrets(text: string): string {
 		.replace(INLINE_COOKIE_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_COOKIE_BARE_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_TOKEN_HEADER_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
-		.replace(INLINE_AUTH_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
+		.replace(INLINE_AUTH_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value));
+	return redactColonSecrets(withHeaders)
 		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
 		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]");
