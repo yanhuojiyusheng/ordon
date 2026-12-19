@@ -1884,19 +1884,185 @@ check("i18n: test titles, comments, English docs, and test CJK allowlist stay cl
 });
 
 const RACK_ENTRY = "src/rack/rack.ts";
-// A statement-level matcher anchored at column 0 (`src/` keeps every import at column 0, and an indented dynamic `import()` is
-// matched separately); `[\s\S]*?` spans a multi-line `import { ... }` block without crossing into the next statement.
-const STRIP_STATIC_IMPORT_RE = /^(?:import|export)\s+(?!["'])(?:type\s+)?(?:[\s\S]*?)\bfrom\s*["']([^"']+)["']/gm;
-// Bare side-effect value imports (`import "./x.ts"`, no `from` keyword) still load at runtime, so they belong to the graph too;
-// the literal after `import` is the whole specifier. `import type` is erased and never matches this form.
-const STRIP_SIDE_EFFECT_IMPORT_RE = /^import\s*["']([^"']+)["']/gm;
 const STRIP_DYNAMIC_IMPORT_RE = /\bimport\(\s*["']([^"']+)["']\s*\)/g;
+const isIdentChar = (ch) => /[A-Za-z0-9_$]/.test(ch ?? "");
+const skipLineComment = (text, i) => {
+	const end = text.indexOf("\n", i);
+	return end === -1 ? text.length : end + 1;
+};
+const skipBlockComment = (text, i) => {
+	const end = text.indexOf("*/", i);
+	return end === -1 ? text.length : end + 2;
+};
+/** Skip a quoted literal starting at `start`; returns its end and raw contents. */
+const skipQuoted = (text, start) => {
+	const quote = text[start];
+	let i = start + 1;
+	while (i < text.length) {
+		if (text[i] === "\\") i += 2;
+		else if (text[i] === quote) return { end: i + 1, value: text.slice(start + 1, i) };
+		else i += 1;
+	}
+	return { end: text.length, value: text.slice(start + 1) };
+};
+/** Skip a template literal including nested `${...}` code, so template bodies never look like source statements. */
+const skipTemplate = (text, start) => {
+	let i = start + 1;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "\\") i += 2;
+		else if (ch === "`") return i + 1;
+		else if (ch === "$" && text[i + 1] === "{") i = skipTemplateInterpolation(text, i + 2);
+		else i += 1;
+	}
+	return text.length;
+};
+const skipTemplateInterpolation = (text, start) => {
+	let i = start;
+	let depth = 1;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "/" && text[i + 1] === "/") i = skipLineComment(text, i + 2);
+		else if (ch === "/" && text[i + 1] === "*") i = skipBlockComment(text, i + 2);
+		else if (ch === '"' || ch === "'") i = skipQuoted(text, i).end;
+		else if (ch === "`") i = skipTemplate(text, i);
+		else if (ch === "{") {
+			depth += 1;
+			i += 1;
+		} else if (ch === "}") {
+			depth -= 1;
+			i += 1;
+			if (depth === 0) return i;
+		} else i += 1;
+	}
+	return text.length;
+};
+const nextNonSpace = (text, start) => {
+	let i = start;
+	while (i < text.length && /\s/.test(text[i])) i += 1;
+	return i;
+};
+/** Consume one static import/export statement clause; never crosses a `;`/newline into the next statement. */
+const parseStaticClause = (text, start, initialSpecifier) => {
+	let i = start;
+	let braceDepth = 0;
+	let specifier = initialSpecifier;
+	let pendingFrom = false;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "/" && text[i + 1] === "/") {
+			i = skipLineComment(text, i + 2);
+			continue;
+		}
+		if (ch === "/" && text[i + 1] === "*") {
+			i = skipBlockComment(text, i + 2);
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			const quoted = skipQuoted(text, i);
+			if (pendingFrom && specifier === undefined) specifier = quoted.value;
+			pendingFrom = false;
+			i = quoted.end;
+			continue;
+		}
+		if (ch === "`") {
+			i = skipTemplate(text, i);
+			continue;
+		}
+		if (ch === "{") {
+			braceDepth += 1;
+			i += 1;
+			continue;
+		}
+		if (ch === "}") {
+			braceDepth = Math.max(0, braceDepth - 1);
+			i += 1;
+			continue;
+		}
+		if (ch === ";" && braceDepth === 0) return { end: i + 1, specifier };
+		if (ch === "\n" && braceDepth === 0) {
+			if (specifier !== undefined) return { end: i + 1, specifier };
+			const next = nextNonSpace(text, i + 1);
+			const rest = text.slice(next, next + 24);
+			const startsStatement = /^(?:import|export|const|let|var|function|class|interface|type|enum|namespace|declare|abstract|return|if|for|while|switch|try|throw)\b/.test(rest);
+			if (next >= text.length || startsStatement) return { end: i + 1, specifier };
+			i += 1;
+			continue;
+		}
+		if (isIdentChar(ch) && !isIdentChar(text[i - 1])) {
+			let j = i + 1;
+			while (j < text.length && isIdentChar(text[j])) j += 1;
+			const word = text.slice(i, j);
+			if (word === "from" && braceDepth === 0) pendingFrom = true;
+			i = j;
+			continue;
+		}
+		i += 1;
+	}
+	return { end: text.length, specifier };
+};
+const parseStaticStatement = (text, start, keyword) => {
+	let i = nextNonSpace(text, start + keyword.length);
+	let typeOnly = false;
+	if (text.startsWith("type", i) && !isIdentChar(text[i + 4])) {
+		typeOnly = true;
+		i = nextNonSpace(text, i + 4);
+	}
+	if (keyword === "import") {
+		if (text[i] === '"' || text[i] === "'") {
+			const quoted = skipQuoted(text, i);
+			const clause = parseStaticClause(text, quoted.end, quoted.value);
+			return { ...clause, typeOnly };
+		}
+		if (text[i] === "(" || text[i] === ".") return null;
+	} else if (text[i] !== "{" && text[i] !== "*") {
+		return null;
+	}
+	const clause = parseStaticClause(text, i, undefined);
+	return { ...clause, typeOnly };
+};
 /** Value imports of a source file: `import type` / `export type` are erased by the compiler and must never enter the runtime graph. */
-const stripTypesValueImports = (text) => [
-	...[...text.matchAll(STRIP_STATIC_IMPORT_RE)].filter((hit) => !/^(?:import|export)\s+type\b/.test(hit[0])).map((hit) => hit[1]),
-	...[...text.matchAll(STRIP_SIDE_EFFECT_IMPORT_RE)].map((hit) => hit[1]),
-	...[...text.matchAll(STRIP_DYNAMIC_IMPORT_RE)].map((hit) => hit[1]),
-];
+const stripTypesValueImports = (text) => {
+	const out = [];
+	let i = 0;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === "/" && text[i + 1] === "/") {
+			i = skipLineComment(text, i + 2);
+			continue;
+		}
+		if (ch === "/" && text[i + 1] === "*") {
+			i = skipBlockComment(text, i + 2);
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			i = skipQuoted(text, i).end;
+			continue;
+		}
+		if (ch === "`") {
+			i = skipTemplate(text, i);
+			continue;
+		}
+		if (i === 0 || text[i - 1] === "\n") {
+			const keyword = text.startsWith("import", i) && !isIdentChar(text[i + 6])
+				? "import"
+				: text.startsWith("export", i) && !isIdentChar(text[i + 6])
+					? "export"
+					: null;
+			if (keyword) {
+				const parsed = parseStaticStatement(text, i, keyword);
+				if (parsed) {
+					if (!parsed.typeOnly && parsed.specifier !== undefined) out.push(parsed.specifier);
+					i = parsed.end;
+					continue;
+				}
+			}
+		}
+		i += 1;
+	}
+	for (const hit of text.matchAll(STRIP_DYNAMIC_IMPORT_RE)) out.push(hit[1]);
+	return out;
+};
 
 /**
  * Direct-run gate linkage.
@@ -1907,6 +2073,17 @@ const stripTypesValueImports = (text) => [
  * rack.ts's relative **value** imports, require the `.ts` suffix rule on every edge, and assert the static list equals the closure.
  */
 check("strip-types: package.json's check:strip-types list matches rack.ts's real .ts value-import closure", () => {
+	const casesFile = process.env.PI_CHECK_DOCS_IMPORT_CASES;
+	if (casesFile) {
+		const cases = JSON.parse(readFileSync(casesFile, "utf8"));
+		for (const probe of cases) {
+			const actual = stripTypesValueImports(probe.source);
+			assert(
+				JSON.stringify(actual) === JSON.stringify(probe.expected),
+				`${probe.name}: expected ${JSON.stringify(probe.expected)}, got ${JSON.stringify(actual)}`,
+			);
+		}
+	}
 	const command = pkg.scripts?.["check:strip-types"] ?? "";
 	assert(
 		command === "node --experimental-strip-types scripts/check-strip-types.mjs",
