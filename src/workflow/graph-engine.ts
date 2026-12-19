@@ -57,7 +57,7 @@ import { clipText, makeTaskId, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type { AssignedTaskRecord, FinishTaskResult, ReworkTaskResult, RuntimeHost, TalkResult } from "./runtime-types.js";
 import { readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
-import { formatDeliverWorktreeDiffDetailed, isDepartmentWorktree } from "./worktree.js";
+import { formatDeliverWorktreeDiffDetailed, isDepartmentWorktree, isScratchWorktree } from "./worktree.js";
 
 const MAX_UPSTREAM_SUMMARY_CHARS = 400;
 const MAX_UPSTREAM_FULL_CHARS = 4_000;
@@ -278,7 +278,7 @@ function findSubject(
 function hasIsolatedTaskWorktree(host: RuntimeHost, taskId: string | undefined): boolean {
 	if (!taskId) return false;
 	const wt = host.worktreeOf(taskId);
-	return Boolean(wt && !isDepartmentWorktree(wt));
+	return Boolean(wt && !isDepartmentWorktree(wt) && !isScratchWorktree(wt) && existsSync(wt.path));
 }
 
 /** Upstream write tasks (along fired forward edges) that must merge before `nodeId` (a write node) may start fresh. */

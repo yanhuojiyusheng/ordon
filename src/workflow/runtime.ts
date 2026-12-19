@@ -4693,6 +4693,9 @@ export class StewardRuntime {
 				} catch {
 					// ignore
 				}
+				if (!this.closing) {
+					this.onWorkflowTaskSettled(taskId, "done", { merged: false });
+				}
 			}
 		}
 		return result;

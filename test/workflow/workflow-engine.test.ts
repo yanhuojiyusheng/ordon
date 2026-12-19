@@ -521,6 +521,51 @@ it("a downstream write node holds until its upstream write node merges, then sta
 	expect(rt.assignedTasks.get(apiTask)?.text ?? "").toContain("schema");
 });
 
+it("pruning an unreferenced pending upstream worktree releases downstream merge holds", async () => {
+	const dir = initGitRepo("steward-wf2-prune-hold-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "Ada", role: "worker", department: "" },
+		{ name: "w2", codename: "Bo", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossMessages: string[] = [];
+	const { rt, deliverAs, waitForTurn, node } = createHarness(dir, bossMessages);
+	const created = await rt.handleWorkflowAction("boss", {
+		action: "create",
+		nodes: { schema: { target: "w1", goal: "Inspect the schema" }, api: { target: "w2", goal: "Adapt the API" } },
+		edges: ["schema -> api"],
+	});
+	expect(created.ok).toBe(true);
+	const wfId = created.workflowId!;
+	await waitFor(() => Boolean(node(wfId, "schema")?.taskId));
+	await waitForTurn("w1");
+	const schemaTask = node(wfId, "schema")!.taskId!;
+
+	// Delivering an empty worktree leaves it clean, so the supervisor may prune it once the task is no longer executing.
+	expect(deliverAs("w1", schemaTask, "No edits needed").ok).toBe(true);
+	const pendingTasks = (rt as unknown as { pending: Set<string> }).pending;
+	await waitFor(
+		() =>
+			node(wfId, "schema")?.state === "pending_review" &&
+			!pendingTasks.has(schemaTask) &&
+			node(wfId, "api")?.holdReason?.includes(`waits for merge of schema (${schemaTask})`) === true,
+	);
+
+	const pruned = rt.pruneWorktrees({ pruneOrphanBranches: false });
+	expect(pruned.ok).toBe(true);
+	expect(pruned.prunedIds).toContain(schemaTask);
+	expect(rt.worktreeOf(schemaTask)).toBeUndefined();
+
+	await waitFor(() => Boolean(node(wfId, "api")?.taskId));
+	await waitForTurn("w2");
+	expect(node(wfId, "schema")?.state).toBe("done");
+	expect(rt.assignedTasks.get(node(wfId, "api")!.taskId!)?.text ?? "").toContain("schema");
+});
+
 it("closing an unmerged write node records done instead of merged and holds downstream write nodes until boss merges", async () => {
 	const dir = initGitRepo("steward-wf2-unmerged-close-");
 	const paths = stewardPaths(dir);
