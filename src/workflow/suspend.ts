@@ -142,7 +142,10 @@ export function removeDepartmentBoardSnapshot(paths: Pick<StewardPaths, "archive
  */
 export function readReportDigest(path: string): { status?: string; result?: string } {
 	try {
-		const text = readFileSync(path, "utf8");
+		// Redact the whole report before extracting and clipping the digest window: a quoted credential whose closing
+		// quote lies past the 400-char budget would otherwise be skipped by the quoted-value parser and leak a
+		// plaintext prefix into the archive.
+		const text = redactCommandSecrets(readFileSync(path, "utf8"));
 		const status = /^- status: (.+)$/m.exec(text)?.[1]?.trim();
 		const result = /## Result\n([\s\S]{0,400})/.exec(text)?.[1]?.trim();
 		if (status || result) {

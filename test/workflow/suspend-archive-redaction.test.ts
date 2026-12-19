@@ -1,10 +1,11 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import {
 	type ArchiveFile,
 	archiveFile,
 	departmentArchiveFile,
+	readReportDigest,
 	renderArchive,
 	writeArchive,
 	writeDepartmentArchive,
@@ -87,6 +88,36 @@ describe("suspend archive redaction", () => {
 		}
 		expect(written).toBe(`${renderArchive(file)}\n`);
 		expect(path).toBe(archiveFile(paths, file.name, file.firedAt));
+	});
+
+	it("redacts the full report before clipping readReportDigest so a straddling quoted credential cannot leak", () => {
+		const dir = freshRepo("suspend-digest-redaction", false);
+		const longSecret = `s${"x".repeat(440)}tail`;
+		const reportPath = `${dir}/report-digest.md`;
+		writeFileSync(
+			reportPath,
+			["- status: done", "", "## Result", `PASSWORD: "${longSecret}"`, "- plain summary line"].join("\n"),
+		);
+		const digest = readReportDigest(reportPath);
+		expect(digest.status).toBe("done");
+		expect(digest.result).toContain("PASSWORD: \"[REDACTED]\"");
+		expect(digest.result).not.toContain(longSecret.slice(0, 24));
+		expect(digest.result).not.toContain("xxxx");
+	});
+
+	it("redacts before clipping the deliverable Summary digest branch", () => {
+		const dir = freshRepo("suspend-digest-summary", false);
+		const longSecret = `y${"z".repeat(440)}tail`;
+		const reportPath = `${dir}/deliverable-digest.md`;
+		writeFileSync(
+			reportPath,
+			["# Deliverable: t-1", "", "## Summary", `PASSWORD: "${longSecret}"`, "", "## Changes", "body"].join("\n"),
+		);
+		const digest = readReportDigest(reportPath);
+		expect(digest.status).toBe("done");
+		expect(digest.result).toContain("PASSWORD: \"[REDACTED]\"");
+		expect(digest.result).not.toContain(longSecret.slice(0, 24));
+		expect(digest.result).not.toContain("zzzz");
 	});
 
 	it("redacts reasons, board snapshots and nested archive references in department dissolve archives", () => {
