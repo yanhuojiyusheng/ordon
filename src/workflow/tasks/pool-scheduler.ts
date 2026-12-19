@@ -4,7 +4,7 @@
  */
 
 import { withStateLock } from "../../project/lock.js";
-import { reportFile } from "../../project/paths.js";
+import { assertSafeName, reportFile } from "../../project/paths.js";
 import type { ContextMode } from "../../rack/rack-protocol.js";
 import { authorize, locate } from "../../team/authz.js";
 import { departmentAncestors, departmentBy, departmentOf } from "../../team/department.js";
@@ -525,6 +525,7 @@ export function enqueueWaitingPoolTaskForHost(
 	host: RuntimeHost,
 	hooks: PoolSchedulerHooks,
 	input: {
+		taskId?: string;
 		pool: MemberPool;
 		text: string;
 		payload: string;
@@ -538,7 +539,7 @@ export function enqueueWaitingPoolTaskForHost(
 		workflowNodeKind?: "work" | "gate" | "eval";
 	},
 ): TalkResult {
-	const taskId = makeTaskId();
+	const taskId = assertSafeName(input.taskId ?? makeTaskId(), "task id");
 	const now = Date.now();
 	const assigner = input.assigner ?? "boss";
 	const assignerMember = assigner !== "boss" ? host.team.members[assigner] : undefined;

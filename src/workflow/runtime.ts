@@ -3561,6 +3561,7 @@ export class StewardRuntime {
 					brief,
 					undefined,
 					{
+						...(opts.taskId ? { taskId: opts.taskId } : {}),
 						workflowId: opts.workflowId,
 						workflowNodeId: opts.workflowNodeId,
 						workflowNodeKind: opts.workflowNodeKind,
@@ -3605,6 +3606,7 @@ export class StewardRuntime {
 		brief?: TaskBrief,
 		actorGeneration?: number,
 		workflowMeta?: {
+			taskId?: string;
 			workflowId: string;
 			workflowNodeId: string;
 			workflowNodeKind: "work" | "eval";
@@ -3688,6 +3690,7 @@ export class StewardRuntime {
 					...(excludeTargets.length > 0 ? { excludeTargets } : {}),
 					...(workflowMeta
 						? {
+								...(workflowMeta.taskId ? { taskId: workflowMeta.taskId } : {}),
 								workflowId: workflowMeta.workflowId,
 								workflowNodeId: workflowMeta.workflowNodeId,
 								workflowNodeKind: workflowMeta.workflowNodeKind,
@@ -4085,6 +4088,7 @@ export class StewardRuntime {
 		const sender = source ?? (assigner ? this.codenameOf(assigner) : "boss");
 		const payload = formatTaskBrief(effectiveText, effectiveBrief, this.cwd);
 		const created = await this.insert(resolved, payload, {
+			...(workflowMeta?.taskId ? { taskId: workflowMeta.taskId } : {}),
 			assigner,
 			sender,
 			// // The persisted contract contains the goal's original text: store it even without optional fields, otherwise a goal with its own line breaks/field-style lines could only be reverse-parsed from the body.

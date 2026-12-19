@@ -53,7 +53,7 @@ import {
 } from "./graph-model.js";
 import { renderWorkflowGraph } from "./graph-render.js";
 import { appendWorkflowHistory, mutateWorkflowLedger, readWorkflowLedger } from "./graph-store.js";
-import { clipText, redactCommandSecrets } from "./report.js";
+import { clipText, makeTaskId, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type { AssignedTaskRecord, FinishTaskResult, ReworkTaskResult, RuntimeHost, TalkResult } from "./runtime-types.js";
 import { readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
@@ -73,6 +73,7 @@ export interface WorkflowActionResult {
 export interface WorkflowEngineHooks {
 	readonly acceptanceRunner: AcceptanceRunner;
 	dispatchWorkflowTask(options: {
+		taskId?: string;
 		actor: string;
 		target: string;
 		goal: string;
@@ -826,10 +827,19 @@ function archiveWorkflow(host: RuntimeHost, wf: GraphWorkflowRecord, status: "co
 // Effect execution (outside the lock)
 // ---------------------------------------------------------------------------
 
-function markBlocked(host: RuntimeHost, wfId: string, nodeId: string, reason: string): void {
+function markBlocked(
+	host: RuntimeHost,
+	wfId: string,
+	nodeId: string,
+	reason: string,
+	clearPreallocatedTaskId?: string,
+): void {
 	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const node = ledger.workflows[wfId]?.nodes[nodeId];
 		if (!node) return;
+		if (clearPreallocatedTaskId && node.taskId === clearPreallocatedTaskId) {
+			delete node.taskId;
+		}
 		node.state = "blocked";
 		node.blockReason = reason;
 		node.updatedAt = Date.now();
@@ -866,6 +876,17 @@ async function dispatchAgent(
 		return undefined;
 	}
 
+	const preallocatedTaskId = makeTaskId();
+	const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		const cur = ledger.workflows[wfId]?.nodes[node.id];
+		if (!cur || ledger.workflows[wfId]?.status !== "active" || cur.state !== "running") return false;
+		cur.taskId = preallocatedTaskId;
+		cur.updatedAt = Date.now();
+		markDirty();
+		return true;
+	});
+	if (!bound) return undefined;
+
 	try {
 		const files = [...(node.files ?? [])];
 		const excludeTargets: string[] = [];
@@ -884,6 +905,7 @@ async function dispatchAgent(
 			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`
 			: (node.goal ?? "");
 		const res = await hooks.dispatchWorkflowTask({
+			taskId: preallocatedTaskId,
 			actor: wf.owner,
 			target: node.target!,
 			goal,
@@ -905,15 +927,19 @@ async function dispatchAgent(
 		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 			const cur = ledger.workflows[wfId]?.nodes[node.id];
 			if (!cur) return;
-			cur.taskId = res.taskId;
-			if (!res.waitingPool && res.target && !res.target.startsWith("pool:")) cur.assignedMember = res.target;
+			if (!cur.taskId || cur.taskId === preallocatedTaskId) {
+				cur.taskId = res.taskId;
+			}
+			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
+				cur.assignedMember = res.target;
+			}
 			cur.updatedAt = Date.now();
 			markDirty();
 		});
 		return undefined;
 	} catch (error) {
 		const reason = `failed to dispatch node "${node.id}": ${(error as Error).message}`;
-		markBlocked(host, wfId, node.id, reason);
+		markBlocked(host, wfId, node.id, reason, preallocatedTaskId);
 		return { nodeId: node.id, reason };
 	}
 }
@@ -1134,7 +1160,7 @@ export function onWorkflowTaskDeliveredForHost(
 	const summaryLine = clipText(redactCommandSecrets(input.summary || input.body), MAX_UPSTREAM_SUMMARY_CHARS, "…");
 	const before = readWorkflowLedger(host.paths).workflows[input.workflowId];
 	const nodeBefore = before?.nodes[input.workflowNodeId];
-	if (!before || !nodeBefore || before.status !== "active" || nodeBefore.kind !== "agent" || nodeBefore.taskId !== input.taskId) {
+	if (!before || !nodeBefore || before.status !== "active" || nodeBefore.kind !== "agent" || (nodeBefore.taskId !== undefined && nodeBefore.taskId !== input.taskId)) {
 		return { suppressDefaultReceipt: false };
 	}
 	const ctx: EngineCtx = { host, historyMap: buildHistoryMap(host), now: Date.now() };
@@ -1142,7 +1168,8 @@ export function onWorkflowTaskDeliveredForHost(
 	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ledger.workflows[input.workflowId];
 		const node = wf?.nodes[input.workflowNodeId];
-		if (!wf || !node || wf.status !== "active" || node.taskId !== input.taskId) return "ignore" as const;
+		if (!wf || !node || wf.status !== "active" || (node.taskId !== undefined && node.taskId !== input.taskId)) return "ignore" as const;
+		node.taskId ??= input.taskId;
 		node.assignedMember = input.sender.name;
 		node.outputSummary = summaryLine;
 		if (input.deliverablePath) node.outputPath = input.deliverablePath;

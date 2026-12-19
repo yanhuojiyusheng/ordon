@@ -541,3 +541,65 @@ it("closing an unmerged write node records done instead of merged and holds down
 	expect(readFileSync(join(rt.worktreeOf(apiTask)!.path, "app.ts"), "utf8")).toContain("v = 99");
 	expect((await rt.handleWorkflowAction("lead", { action: "cancel", workflowId: wfId })).ok).toBe(true);
 });
+
+it("pre-binds agent taskId before dispatch so instant synchronous delivery and explorer auto-close never strand running nodes", async () => {
+	const dir = initGitRepo("steward-wf2-fast-deliver-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "e1", codename: "Scout", role: "explorer", department: "" },
+		{ name: "r1", codename: "Chen", role: "reviewer", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const bossMessages: string[] = [];
+	const { rt, node } = createHarness(dir, bossMessages);
+	rt.pool.runTask = async (member: string) => {
+		const open = [...rt.assignedTasks.values()].find((rec) => rec.target === member && rec.state === "active");
+		if (open) {
+			const sender = rt.reload().members[member]!;
+			(
+				rt as unknown as {
+					delivery: {
+						deliverDeliverable: (
+							m: typeof sender,
+							ev: {
+								kind: "deliver";
+								generation: number;
+								taskId: string;
+								expectedVersion: number;
+								fields: { summary: string; verdict: "pass" | "fail" };
+							},
+						) => { ok: boolean };
+					};
+				}
+			).delivery.deliverDeliverable(sender, {
+				kind: "deliver",
+				generation: sender.generation ?? 1,
+				taskId: open.taskId,
+				expectedVersion: 1,
+				fields: { summary: `Instant pass from ${member}`, verdict: "pass" },
+			});
+		}
+		return { status: "done", text: "ok" };
+	};
+
+	const created = await rt.handleWorkflowAction("boss", {
+		action: "create",
+		name: "instant-chain",
+		nodes: {
+			probe: { target: "e1", goal: "Instant explorer probe" },
+			verify: { target: "r1", goal: "Instant reviewer check" },
+		},
+		edges: ["probe -> verify"],
+	});
+	expect(created.ok).toBe(true);
+	const wfId = created.workflowId!;
+	await waitFor(() => readWorkflowLedger(paths).workflows[wfId] === undefined);
+	const archived = readWorkflowHistory(paths).find((h) => h.id === wfId);
+	expect(archived?.status).toBe("completed");
+	expect(archived?.nodeSummary.find((n) => n.id === "probe")?.state).toBe("passed");
+	expect(archived?.nodeSummary.find((n) => n.id === "verify")?.state).toBe("passed");
+	expect(node(wfId, "probe")).toBeUndefined();
+});
