@@ -20,7 +20,7 @@ import {
 	type UpdatePlanResult,
 	type UpdateTaskResult,
 } from "../runtime-types.js";
-import type { TaskDependency, TaskDispatchSpec } from "../task-deps.js";
+import { normalizeDispatchSpecLenient, type TaskDependency, type TaskDispatchSpec } from "../task-deps.js";
 import {
 	advancePlanSteps,
 	formatPlanReceipt,
@@ -224,7 +224,7 @@ export async function updateTaskForHost(
 				if (nextWriteScope.length > 0) rec.run.writeScope = nextWriteScope;
 				else delete rec.run.writeScope;
 			}
-			if (rec.waitingDependency) {
+			if (rec.waitingDependency || rec.waitingPool) {
 				const nextSpec: TaskDispatchSpec = { ...(rec.dispatchSpec ?? {}) };
 				if (patch.files !== undefined) {
 					if (nextFiles.length > 0) nextSpec.files = nextFiles;
@@ -234,7 +234,9 @@ export async function updateTaskForHost(
 					if (nextWriteScope.length > 0) nextSpec.writeScope = nextWriteScope;
 					else delete nextSpec.writeScope;
 				}
-				rec.dispatchSpec = nextSpec;
+				const normalizedSpec = normalizeDispatchSpecLenient(nextSpec);
+				if (normalizedSpec) rec.dispatchSpec = normalizedSpec;
+				else delete rec.dispatchSpec;
 			}
 			const taskFilePath = taskBodyFile(host.paths, cleanId);
 			if (nextText.length > MEMBER_TASK_MAX_CHARS) {

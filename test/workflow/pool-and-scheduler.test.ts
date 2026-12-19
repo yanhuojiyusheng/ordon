@@ -274,6 +274,108 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 	for (const resolve of gates.values()) resolve();
 });
 
+it("update_task refreshes waitingPool dispatchSpec so claim uses the latest contract", async () => {
+	const dir = initGitRepo("steward-pool-update-spec-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "w2", codename: "W2", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		onWarning: () => {},
+		sessionId: "sess-pool-update",
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1", "w2"] })).ok,
+	).toBe(true);
+	const busy1 = await rt.createTask("fixers", "Busy 1", "boss");
+	const busy2 = await rt.createTask("fixers", "Busy 2", "boss");
+	expect(
+		await waitUntil(
+			() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
+		),
+	).toBe(true);
+
+	const queued = await rt.createTask("fixers", "Old goal", "boss", undefined, {
+		files: ["old.ts"],
+		writeScope: ["old.ts"],
+		contextMode: "fresh",
+		boundaries: "old boundary",
+		verify: "old verify",
+	});
+	expect(queued.waitingPool).toBe(true);
+	let rec = readTaskLedger(paths).get(queued.taskId)!;
+	expect(rec.dispatchSpec?.files).toEqual(["old.ts"]);
+	expect(JSON.stringify(rec.dispatchSpec?.writeScope)).toContain("old.ts");
+
+	const updated = await rt.updateTask("boss", queued.taskId, {
+		goal: "New goal",
+		files: ["app.ts"],
+		writeScope: ["app.ts"],
+		boundaries: "new boundary",
+		verify: "new verify",
+		context: "new context",
+	});
+	expect(updated.ok, updated.message).toBe(true);
+	rec = readTaskLedger(paths).get(queued.taskId)!;
+	expect(rec.waitingPool).toBe(true);
+	expect(rec.dispatchSpec?.files).toEqual(["app.ts"]);
+	expect(rec.dispatchSpec?.writeScope).toEqual(rec.brief?.writeScope);
+	expect(JSON.stringify(rec.dispatchSpec?.writeScope)).toContain("app.ts");
+	expect(JSON.stringify(rec.dispatchSpec?.writeScope)).not.toContain("old.ts");
+	expect(rec.dispatchSpec?.contextMode).toBe("fresh");
+	expect(rec.brief?.files).toEqual(["app.ts"]);
+	expect(rec.text).toContain("New goal");
+	expect(rec.text).toContain("new boundary");
+	expect(rec.text).toContain("new verify");
+	expect(rec.text).toContain("new context");
+
+	// Clearing files/writeScope must remove them from the queued dispatch spec while preserving immutable contextMode.
+	const cleared = await rt.updateTask("boss", queued.taskId, { files: [], writeScope: [] });
+	expect(cleared.ok, cleared.message).toBe(true);
+	rec = readTaskLedger(paths).get(queued.taskId)!;
+	expect(rec.dispatchSpec?.files).toBeUndefined();
+	expect(rec.dispatchSpec?.writeScope).toBeUndefined();
+	expect(rec.dispatchSpec?.contextMode).toBe("fresh");
+
+	// Re-set the latest contract and verify the claim path consumes it (not the stale queued spec).
+	const finalUpdate = await rt.updateTask("boss", queued.taskId, { files: ["app.ts"], writeScope: ["app.ts"] });
+	expect(finalUpdate.ok, finalUpdate.message).toBe(true);
+	rec = readTaskLedger(paths).get(queued.taskId)!;
+	const expectedScope = rec.brief?.writeScope;
+	expect(rec.dispatchSpec?.files).toEqual(["app.ts"]);
+	expect(rec.dispatchSpec?.writeScope).toEqual(expectedScope);
+
+	for (const resolve of gates.values()) resolve();
+	expect(await waitUntil(() => readTaskLedger(paths).get(queued.taskId)?.waitingPool !== true)).toBe(true);
+	const claimed = readTaskLedger(paths).get(queued.taskId)!;
+	expect(claimed.state).toBe("active");
+	expect(claimed.run?.files).toEqual(["app.ts"]);
+	expect(claimed.run?.writeScope).toEqual(expectedScope);
+	expect(claimed.run?.contextMode).toBe("fresh");
+
+	for (const resolve of gates.values()) resolve();
+});
+
 it("pool remove refuses clearing the last member while waitingPool tasks remain", async () => {
 	const dir = initGitRepo("steward-pool-remove-wait-");
 	const paths = stewardPaths(dir);
