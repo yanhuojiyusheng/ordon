@@ -5,6 +5,8 @@
  * can share the exact same contract as the host side.
  */
 
+import { redactCommandSecrets } from "./report.ts";
+
 export const BOARD_WRITE_MAX_CHARS = 2000;
 export const BOARD_PREVIEW_CHARS = 800;
 
@@ -138,6 +140,9 @@ export function applyBoardMutation(
 		next = repl === "" ? normalizeDeletionSeam(current, firstIndex, firstIndex + needle.length) : replaced;
 	}
 
+	// Redact before measuring: the board is persisted redacted, and redaction can expand a short secret into
+	// `[REDACTED]`, so the limit must count the bytes that will actually land on disk.
+	next = redactCommandSecrets(next);
 	if (next.length > BOARD_WRITE_MAX_CHARS) {
 		return {
 			ok: false,

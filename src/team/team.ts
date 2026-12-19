@@ -5,6 +5,7 @@ import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments, departmentOf } from "./department.js";
 import { alignPools, POOL_NAME_RE } from "./pool.js";
+import { redactCommandSecrets } from "../workflow/report.js";
 import { isPoolRole, type MemberPool } from "./types.js";
 import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
@@ -1600,7 +1601,8 @@ export function readBoard(paths: StewardPaths): string {
 export function writeBoard(paths: StewardPaths, content: string): string {
 	const file = boardFile(paths);
 	// Same-directory temporary file + rename: the injected block reads the blackboard every turn, and a truncating write would hand readers half a file.
-	writeTextAtomic(file, content);
+	// Boards are a persisted state file: every write goes through M13 redaction so credentials never hit disk.
+	writeTextAtomic(file, redactCommandSecrets(content));
 	return file;
 }
 
@@ -1619,7 +1621,7 @@ export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, departm
 /** Atomically write a department board (used by that department's manager). */
 export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string, content: string): string {
 	const file = departmentBoardFile(paths, department);
-	writeTextAtomic(file, content);
+	writeTextAtomic(file, redactCommandSecrets(content));
 	return file;
 }
 
