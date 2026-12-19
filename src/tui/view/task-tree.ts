@@ -407,6 +407,9 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 		?? snapshot.tasks.find((t) => t.assigner === owner && t.target === target);
 
 	const rows: WaitingTreeRow[] = [];
+	// Shared descendants in a waiting DAG (diamond waits) are expanded once; later edges still emit an indented
+	// reference row so the dependency stays visible without recursively re-expanding the same subtree exponentially.
+	const expanded = new Set<string>();
 
 	const describeNode = (id: string, task: ViewTaskItem | undefined, isCycle: boolean): { note: string; warn: boolean } => {
 		if (isCycle) return { note: pickLang(lang, TXT.tree.cycle), warn: true };
@@ -442,6 +445,7 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 		path: string[],
 	): void => {
 		const isCycle = path.includes(nodeId);
+		const alreadyExpanded = !isCycle && expanded.has(nodeId);
 		const task = parentOwner
 			? findTaskForEdge(parentOwner, nodeId)
 			: snapshot.tasks.find((t) => t.target === nodeId && t.state === "active") ?? snapshot.tasks.find((t) => t.target === nodeId);
@@ -463,7 +467,8 @@ export function buildWaitingTreeRows(snapshot: ViewSnapshot, lang: StewardLangua
 			chain: nextChain,
 			...(warn ? { isWarning: true } : {}),
 		});
-		if (isCycle) return;
+		if (isCycle || alreadyExpanded) return;
+		expanded.add(nodeId);
 		if (!waiters.has(nodeId)) return;
 		const children = targetsByOwner.get(nodeId) ?? [];
 		const nextPath = [...path, nodeId];
