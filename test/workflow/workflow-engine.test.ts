@@ -501,7 +501,8 @@ it("closing an unmerged write node records done instead of merged and holds down
 	const spikeTask = node(dropWfId, "spike")!.taskId!;
 	writeFileSync(join(rt.worktreeOf(spikeTask)!.path, "app.ts"), "export const v = 0;\n", "utf8");
 	expect(deliverAs("bw", spikeTask, "Spike finished").ok).toBe(true);
-	await waitFor(() => node(dropWfId, "spike")?.state === "pending_review" && !rt.pending.has(spikeTask));
+	const pendingTasks = (rt as unknown as { pending: Set<string> }).pending;
+	await waitFor(() => node(dropWfId, "spike")?.state === "pending_review" && !pendingTasks.has(spikeTask));
 	expect((await rt.settleWorktree(spikeTask, "drop", { force: true, wrapUpWaitMs: 0 })).ok).toBe(true);
 	expect((await rt.finishTask("boss", spikeTask, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
 	await waitFor(() => readWorkflowLedger(paths).workflows[dropWfId] === undefined);
@@ -522,11 +523,15 @@ it("closing an unmerged write node records done instead of merged and holds down
 	const schemaWt = rt.worktreeOf(schemaTask)!;
 	writeFileSync(join(schemaWt.path, "app.ts"), "export const v = 99;\n", "utf8");
 	expect(deliverAs("dw1", schemaTask, "Schema drafted").ok).toBe(true);
-	await waitFor(() => node(wfId, "schema")?.state === "pending_review" && !rt.pending.has(schemaTask));
+	await waitFor(() => node(wfId, "schema")?.state === "pending_review" && !pendingTasks.has(schemaTask));
 
-	delete schemaWt.parentTaskId;
-	delete schemaWt.parentBranch;
-	delete schemaWt.parentPath;
+	const wtIndexPath = join(paths.root, "worktree-index", `${schemaTask}.json`);
+	const wtIndex = JSON.parse(readFileSync(wtIndexPath, "utf8")) as Record<string, unknown>;
+	const rootBranch = execFileSync("git", ["branch", "--show-current"], { cwd: dir, encoding: "utf8" }).trim();
+	wtIndex.base = rootBranch;
+	delete wtIndex.parentTaskId;
+	delete wtIndex.parentPath;
+	writeFileSync(wtIndexPath, JSON.stringify(wtIndex), "utf8");
 
 	expect((await rt.finishTask("lead", schemaTask, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
 	await waitFor(() => node(wfId, "schema")?.state === "done");
@@ -537,8 +542,7 @@ it("closing an unmerged write node records done instead of merged and holds down
 	expect((await rt.settleWorktree(schemaTask, "merge", { wrapUpWaitMs: 0 })).ok).toBe(true);
 	await waitFor(() => node(wfId, "schema")?.state === "merged" && Boolean(node(wfId, "api")?.taskId));
 	await waitForTurn("dw2");
-	const apiTask = node(wfId, "api")!.taskId!;
-	expect(readFileSync(join(rt.worktreeOf(apiTask)!.path, "app.ts"), "utf8")).toContain("v = 99");
+	expect(readFileSync(join(dir, "app.ts"), "utf8")).toContain("v = 99");
 	expect((await rt.handleWorkflowAction("lead", { action: "cancel", workflowId: wfId })).ok).toBe(true);
 });
 
@@ -596,6 +600,8 @@ it("pre-binds agent taskId before dispatch so instant synchronous delivery and e
 	});
 	expect(created.ok).toBe(true);
 	const wfId = created.workflowId!;
+	await waitFor(() => node(wfId, "probe")?.state === "passed" && node(wfId, "verify")?.state === "passed" && Boolean(node(wfId, "verify")?.taskId));
+	expect((await rt.finishTask("boss", node(wfId, "verify")!.taskId!, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
 	await waitFor(() => readWorkflowLedger(paths).workflows[wfId] === undefined);
 	const archived = readWorkflowHistory(paths).find((h) => h.id === wfId);
 	expect(archived?.status).toBe("completed");
