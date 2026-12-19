@@ -847,6 +847,63 @@ function markBlocked(
 	});
 }
 
+function isTaskLive(host: RuntimeHost, taskId: string): boolean {
+	return host.assignedTasks.has(taskId) || host.pending.has(taskId);
+}
+
+function warnStrandedDispatchTask(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wf: GraphWorkflowRecord,
+	nodeId: string,
+	taskId: string,
+	detail: string,
+	error?: unknown,
+): void {
+	const message = redactCommandSecrets(detail);
+	const summary = `workflow ${wf.id} node "${nodeId}": failed to cancel stranded dispatch task ${taskId}: ${message}`;
+	appendCrashLog({
+		source: "workflow-dispatch",
+		cwd: host.cwd,
+		summary,
+		detail: message,
+		...(error !== undefined ? { error } : {}),
+	});
+	try {
+		notifyWorkflowOwner(host, hooks, wf, `[Workflow: ${wf.id}] Warning: ${summary}`, {
+			urgent: true,
+			eventType: "blocker",
+		});
+	} catch {
+		// Best-effort owner warning: the crash log above already recorded the failure.
+	}
+}
+
+/** Cancel a task created by an in-flight dispatch that lost its workflow/node binding while awaiting dispatch. */
+async function cancelStrandedDispatchTask(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wf: GraphWorkflowRecord,
+	nodeId: string,
+	taskId: string,
+): Promise<void> {
+	if (!isTaskLive(host, taskId)) return;
+	const summary = `Cancelled: workflow ${wf.id} node "${nodeId}" was cancelled or rebound while its dispatch was in flight.`;
+	let failure: string | undefined;
+	let thrown: unknown;
+	try {
+		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", { summary });
+		if (res.ok) return;
+		failure = res.message;
+	} catch (error) {
+		thrown = error;
+		failure = error instanceof Error ? error.message : String(error);
+	}
+	// Idempotent: when another path already settled the task, the refusal is expected and leaves no orphan.
+	if (!isTaskLive(host, taskId)) return;
+	warnStrandedDispatchTask(host, hooks, wf, nodeId, taskId, failure || "unknown error", thrown);
+}
+
 async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -924,18 +981,29 @@ async function dispatchAgent(
 			...(excludeTargets.length ? { excludeTargets } : {}),
 			skipLegacyAcceptance: true,
 		});
-		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const cur = ledger.workflows[wfId]?.nodes[node.id];
-			if (!cur) return;
-			if (!cur.taskId || cur.taskId === preallocatedTaskId) {
-				cur.taskId = res.taskId;
+		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ledger.workflows[wfId];
+			const cur = liveWf?.nodes[node.id];
+			if (
+				!liveWf ||
+				liveWf.status !== "active" ||
+				!cur ||
+				cur.state !== "running" ||
+				cur.taskId !== preallocatedTaskId
+			) {
+				return false;
 			}
+			cur.taskId = res.taskId;
 			if (!cur.assignedMember && !res.waitingPool && res.target && !res.target.startsWith("pool:")) {
 				cur.assignedMember = res.target;
 			}
 			cur.updatedAt = Date.now();
 			markDirty();
+			return true;
 		});
+		if (!bound) {
+			await cancelStrandedDispatchTask(host, hooks, wf, node.id, res.taskId);
+		}
 		return undefined;
 	} catch (error) {
 		const reason = `failed to dispatch node "${node.id}": ${(error as Error).message}`;
