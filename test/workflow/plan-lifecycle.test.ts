@@ -500,7 +500,11 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		expect(merged.text.startsWith("migrate the export pipeline v2\n"), `changing only goal: \n${merged.text}`).toBeTruthy();
 		expect(JSON.stringify(merged.brief?.files), `file names containing \"comma+space\" must not be split: ${JSON.stringify(merged.brief?.files)}`).toBe(JSON.stringify(files));
 		expect(merged.brief?.context, `a context with field-prefix lines must be kept verbatim: ${JSON.stringify(merged.brief?.context)}`).toBe(context);
-		expect(merged.text.includes(`- context: ${context}`), `the rendered body must carry the full context compactly and verbatim (field-prefix lines included): \n${merged.text}`).toBeTruthy();
+		// The flat line-oriented body format cannot distinguish an unescaped `- verify:` continuation from a real field without
+		// corrupting legacy round-trips, so formatTaskBrief escapes only field-shaped continuation lines with a leading backslash.
+		// The structured brief above stays verbatim; the rendered body carries that same content in its unambiguous escaped form.
+		const escapedContext = context.replace(/\n(?=- (?:files|writeScope|context|boundaries|verify):)/g, "\n\\");
+		expect(merged.text.includes(`- context: ${escapedContext}`), `the rendered body must carry the full context compactly and unambiguously (field-prefix lines escaped): \n${merged.text}`).toBeTruthy();
 
 		// goal carries its own newlines + a `- verify:`-style line and no optional entry at all: body parsing stops at the first line,
 		// so when context is changed locally the goal must be preserved wholesale (which is why goal is part of the structured contract).
