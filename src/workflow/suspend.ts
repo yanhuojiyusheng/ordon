@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { assertSafeName, type StewardPaths } from "../project/paths.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import type { Member } from "../team/types.js";
-import { clipText } from "./report.js";
+import { clipText, redactCommandSecrets } from "./report.js";
 
 /**
  * Archive of suspensions (dismissal / department dissolution).
@@ -162,9 +162,11 @@ export function readReportDigest(path: string): { status?: string; result?: stri
 function renderTask(task: ArchiveTask, index: number): string {
 	const head = `### ${index + 1}. ${task.status === "running" ? "[stopped while running]" : task.status === "queued" ? "[queued, not started]" : task.status === "failed" ? "[failed]" : "[completed]"}${task.taskId ? ` \`${task.taskId}\`` : ""}`;
 	const lines = [head, ""];
-	lines.push(`- Task: ${clipText(task.text.replace(/\n/g, " "), 400, "")}`);
-	if (task.report) lines.push(`- Report: ${task.report}`);
-	if (task.note) lines.push(`- Note: ${task.note}`);
+	// Redact before clipping so a credential straddling the 400-char budget cannot survive as a partial plaintext prefix.
+	const taskText = redactCommandSecrets(task.text).replace(/\n/g, " ");
+	lines.push(`- Task: ${clipText(taskText, 400, "")}`);
+	if (task.report) lines.push(`- Report: ${redactCommandSecrets(task.report)}`);
+	if (task.note) lines.push(`- Note: ${redactCommandSecrets(task.note)}`);
 	return lines.join("\n");
 }
 
@@ -181,7 +183,7 @@ export function renderArchive(file: ArchiveFile): string {
 		`- Session file: ${file.sessionFile} (reused after recall)`,
 	);
 	if (file.summary) {
-		lines.push("", "## Handover notes", "", file.summary);
+		lines.push("", "## Handover notes", "", redactCommandSecrets(file.summary));
 	}
 	if (file.tasks.length > 0) {
 		lines.push("", "## Work in hand at suspension", "");
@@ -220,14 +222,14 @@ export function writeDepartmentArchive(
 	const lines: string[] = [`# Department dissolution archive: ${department}`, ""];
 	lines.push(`- Time: ${new Date(now).toLocaleString()}`);
 	lines.push(`- Members: ${entries.length}`);
-	if (reason) lines.push(`- Note: ${reason}`);
+	if (reason) lines.push(`- Note: ${redactCommandSecrets(reason)}`);
 	lines.push("", "## Member archives", "");
 	for (const entry of entries) {
 		lines.push(`- ${entry.file.codename} (${entry.file.name}) → ${entry.path}`);
 	}
 	const board = options?.board?.trim();
 	if (board) {
-		lines.push("", "## Department board snapshot", "", board);
+		lines.push("", "## Department board snapshot", "", redactCommandSecrets(board));
 	}
 	lines.push("");
 	lines.push(`> Recall whole department: \`/steward recall --dept ${department}\``);
