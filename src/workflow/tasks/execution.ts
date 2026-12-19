@@ -1353,6 +1353,9 @@ export function settleTaskOutcomeForHost(
 	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
 		hooks.reconcileDependentTasks(taskId);
 	}
+	if (!host.closing && autoClosed) {
+		host.onWorkflowTaskSettled(taskId, "done", { merged: false });
+	}
 }
 
 export function requeueSurvivingConcurrentTasksForHost(host: RuntimeHost, hooks: ExecutionHooks, target: string): void {

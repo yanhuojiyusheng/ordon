@@ -65,6 +65,7 @@ function createHarness(dir: string, bossMessages: string[]) {
 	runtimes.push(rt);
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
 	rt.pool.runTask = async (member: string) =>
 		await new Promise<{ status: "done"; text: string }>((resolve) => {
 			gates.set(member, () => resolve({ status: "done", text: "ok" }));
@@ -600,8 +601,6 @@ it("pre-binds agent taskId before dispatch so instant synchronous delivery and e
 	});
 	expect(created.ok).toBe(true);
 	const wfId = created.workflowId!;
-	await waitFor(() => node(wfId, "probe")?.state === "passed" && node(wfId, "verify")?.state === "passed" && Boolean(node(wfId, "verify")?.taskId));
-	expect((await rt.finishTask("boss", node(wfId, "verify")!.taskId!, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
 	await waitFor(() => readWorkflowLedger(paths).workflows[wfId] === undefined);
 	const archived = readWorkflowHistory(paths).find((h) => h.id === wfId);
 	expect(archived?.status).toBe("completed");
