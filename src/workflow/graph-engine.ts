@@ -345,6 +345,14 @@ function activateNode(ctx: EngineCtx, wf: GraphWorkflowRecord, node: GraphNodeRe
 		return true;
 	}
 	const liveTask = node.taskId ? ctx.host.assignedTasks.get(node.taskId) : undefined;
+	if (liveTask && (liveTask.state === "active" || liveTask.state === "queued")) {
+		const reason = `waits for ${liveTask.state} task ${node.taskId} to finish`;
+		if (node.holdReason !== reason) {
+			node.holdReason = reason;
+			node.updatedAt = ctx.now;
+		}
+		return false;
+	}
 	if (!node.readOnly && node.taskId && liveTask?.state === "pending_review") {
 		bump();
 		node.state = "running";

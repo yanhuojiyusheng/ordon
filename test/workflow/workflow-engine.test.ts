@@ -9,7 +9,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import { createWorkflowTool } from "../../src/tools/boss/workflow.ts";
 import { createMemberWorkflowTool } from "../../src/tools/member/workflow.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
 const tmpDirs: string[] = [];
@@ -257,6 +257,53 @@ it("loop exhaustion blocks with one urgent card and retry with resetRounds recov
 	await waitFor(() => node(wfId, "check")?.state === "passed");
 	await waitFor(() => bossMessages.some((m) => m.includes("[WORKFLOW READY]")));
 	expect(node(wfId, "step1")?.state).toBe("pending_review");
+});
+
+it("retry holds a node whose previous task is still active instead of dispatching a duplicate task", async () => {
+	const dir = initGitRepo("steward-wf2-retry-active-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+
+	const bossMessages: string[] = [];
+	const { rt, deliverAs, waitForTurn, node } = createHarness(dir, bossMessages);
+	const created = await rt.handleWorkflowAction("boss", {
+		action: "create",
+		nodes: { step: { target: "w1", goal: "Do step" } },
+	});
+	expect(created.ok).toBe(true);
+	const wfId = created.workflowId!;
+	await waitFor(() => Boolean(node(wfId, "step")?.taskId));
+	await waitForTurn("w1");
+	const firstTask = node(wfId, "step")!.taskId!;
+	expect(rt.assignedTasks.get(firstTask)?.state).toBe("active");
+
+	// Simulate a blocked node still pointing at its live task (the retry path that previously dispatched a fresh duplicate).
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		const n = ledger.workflows[wfId]?.nodes.step;
+		if (!n) return;
+		n.state = "blocked";
+		n.blockReason = "simulated blocked while task active";
+		markDirty();
+	});
+
+	const retried = await rt.handleWorkflowAction("boss", { action: "retry", workflowId: wfId, nodeIds: ["step"] });
+	expect(retried.ok).toBe(true);
+	expect(node(wfId, "step")?.state).toBe("waiting");
+	expect(node(wfId, "step")?.taskId).toBe(firstTask);
+	expect(node(wfId, "step")?.holdReason).toContain(`waits for active task ${firstTask}`);
+	expect([...rt.assignedTasks.values()].filter((r) => r.workflowId === wfId).map((r) => r.taskId)).toEqual([firstTask]);
+
+	// Once the old task settles, the held node activates exactly one fresh task and records the old one in history.
+	expect(deliverAs("w1", firstTask, "v1").ok).toBe(true);
+	await waitFor(() => rt.assignedTasks.get(firstTask)?.state === "pending_review");
+	expect((await rt.finishTask("boss", firstTask, { outcome: "done", wrapUpWaitMs: 0 })).ok).toBe(true);
+	await waitFor(() => Boolean(node(wfId, "step")?.taskId) && node(wfId, "step")!.taskId !== firstTask);
+	const secondTask = node(wfId, "step")!.taskId!;
+	expect(node(wfId, "step")?.historyTaskIds).toContain(firstTask);
+	expect([...rt.assignedTasks.values()].filter((r) => r.workflowId === wfId).map((r) => r.taskId)).toEqual([secondTask]);
 });
 
 it("owner checkpoints pause without self-deadlock and resume drives a fresh macro round on the merged HEAD", async () => {
