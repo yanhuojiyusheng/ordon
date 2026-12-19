@@ -295,3 +295,53 @@ it("boss-root-metrics: running branch keeps an earlier pending metric instead of
 	expect(rows.filter((m) => m.taskId !== root1.taskId)).toHaveLength(0);
 	rt.stop();
 });
+
+it("boss-root-metrics: failed pending flush in non-running state does not let the next root task steal attribution", async () => {
+	const { dir, paths } = freshProject("boss-root-metric-no-steal");
+	let bossUsage: MemberUsage = { ...ZERO_USAGE };
+	let bossCost = 0;
+	let usageCalls = 0;
+	let failNextUsageCalls = 0;
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-boss-metric-no-steal",
+		deliverToBoss: () => {},
+		getBossUsage: () => {
+			usageCalls += 1;
+			if (failNextUsageCalls > 0) {
+				failNextUsageCalls -= 1;
+				return undefined;
+			}
+			return { usage: { ...bossUsage }, cost: bossCost, model: "magpie/group/sol" };
+		},
+	});
+	trackRuntime(rt);
+	rt.start();
+
+	const root1 = await rt.createTask("boss", "First audit", "boss", undefined, { title: "First" });
+	bossUsage = { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, total: 600 };
+	bossCost = 0.12;
+	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		// Fail root1's direct write, root2's createTask flush, and root2's finishTask flush (3 calls total).
+		// If recordBossRootMetric attempted a second write for root2 on call #4, root2 would steal root1's delta.
+		failNextUsageCalls = 3;
+		const fin1 = await rt.finishTask("boss", root1.taskId, { outcome: "done", summary: "done" });
+		expect(fin1.ok, fin1.message).toBe(true);
+		const root2 = await rt.createTask("boss", "Second audit", "boss", undefined, { title: "Second" });
+		bossUsage = { input: 1_500, output: 300, cacheRead: 0, cacheWrite: 0, total: 1_800 };
+		bossCost = 0.36;
+		const fin2 = await rt.finishTask("boss", root2.taskId, { outcome: "done", summary: "done" });
+		expect(fin2.ok, fin2.message).toBe(true);
+		expect(usageCalls).toBe(3);
+	} finally {
+		warn.mockRestore();
+	}
+
+	expect(rt.flushPendingBossMetrics()).toBe(true);
+	const rows = readTaskMetrics(paths);
+	expect(rows).toHaveLength(1);
+	expect(rows[0]?.taskId).toBe(root1.taskId);
+	expect(rows[0]?.usage.total).toBe(1_800);
+	rt.stop();
+});

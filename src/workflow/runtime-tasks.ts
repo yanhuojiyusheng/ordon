@@ -200,12 +200,14 @@ export class TaskController {
 
 	private recordBossRootMetric(spec: BossRootMetricSpec, finishedAt: number): void {
 		this.flushPendingBossMetrics(finishedAt);
+		// If an earlier pending metric still failed to flush, keep it as the sole owner of the unadvanced watermark
+		// instead of issuing a second direct write that could bill the earlier delta to `spec` while leaving pending set.
+		if (this.pendingBossRootMetric) return;
 		if (this.host.bossState === "running") {
-			if (!this.pendingBossRootMetric) this.pendingBossRootMetric = spec;
+			this.pendingBossRootMetric = spec;
 		} else {
 			const result = this.writeBossRootMetric(spec, finishedAt);
-			// Keep the failed direct write for the next flush/stop, but never overwrite an earlier pending metric whose delta is still unwritten.
-			if (result === "failed" && !this.pendingBossRootMetric) this.pendingBossRootMetric = spec;
+			if (result === "failed") this.pendingBossRootMetric = spec;
 		}
 	}
 
