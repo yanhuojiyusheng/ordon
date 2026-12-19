@@ -2004,7 +2004,7 @@ export function planItemsOf(snapshot: ViewSnapshot, lang: StewardLanguage = "en"
  * Within `[x, maxX)` first reserve room for the trailing metadata, giving the remaining column width entirely to the main text;
  * truncate the main text only when the whole row truly does not fit, always keeping 1 blank cell between the main text and the metadata.
  */
-function drawPrimaryWithMeta(
+export function drawPrimaryWithMeta(
 	canvas: Canvas,
 	x: number,
 	y: number,
@@ -2025,7 +2025,7 @@ function drawPrimaryWithMeta(
 	const primaryBudget =
 		avail > metaW + 8
 			? avail - metaW - 1
-			: Math.max(4, Math.min(avail, Math.floor(avail * 0.55)));
+			: Math.min(avail, Math.max(4, Math.floor(avail * 0.55)));
 	const used = canvas.drawText(x, y, primary, primaryStyle, primaryBudget, true, ascii);
 	const metaX = used > 0 ? x + used + 1 : x;
 	if (metaX < maxX) {
