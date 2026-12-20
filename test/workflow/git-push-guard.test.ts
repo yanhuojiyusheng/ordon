@@ -336,6 +336,188 @@ it("guard does not flag normal verification and inspection commands", () => {
 	expect(containsGitPushCommand("   ")).toBe(false);
 });
 
+it("guard blocks stdin/herestring/process-substitution shells and shell value options around -c", () => {
+	const commands = [
+		'echo "git push" | sh',
+		"printf 'git push' | bash",
+		"cat script | sh -s",
+		`bash <<< "git push"`,
+		"sh <<< 'git push'",
+		"bash<<<'git push'",
+		"bash<f",
+		"bash < f",
+		"bash < ./script.sh",
+		"sh <(printf 'git push')",
+		"bash <(echo git push)",
+		"bash < <(printf 'git push')",
+		"bash -s <<< 'git push'",
+		"bash /dev/stdin <<< 'git push'",
+		"sh /dev/fd/0",
+		"sh /proc/self/fd/0 <<< 'git push'",
+		"bash -O extglob < f",
+		"bash -O extglob -- < f",
+		"bash --rcfile /tmp/r < f",
+		"bash --init-file /tmp/r < f",
+		"sh -o posix < f",
+		"bash --rcfile=r < f",
+		"bash --rcfile /tmp/r -c 'git push origin main'",
+		"bash --init-file /tmp/r -c 'git push origin main'",
+		"bash --rcfile=/tmp/r -c 'git push origin main'",
+		"bash --shopt xpg_echo -c 'git push origin main'",
+		"bash -O extglob -c 'git push origin main'",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash script.sh",
+		"bash -l",
+		"bash -O extglob run.sh",
+		"bash --rcfile r script.sh",
+		"bash --init-file r script.sh",
+		"sh -o posix run.sh",
+		"bash run.sh > out.txt",
+		"sh run.sh < input",
+		"bash -c 'git status'",
+		"cat <(git status)",
+		"echo '<<< git push'",
+		'bash "my script.sh" | tee log',
+		'bash "my script.sh" > out.log',
+		"bash --version | head -1",
+		"bash --help | head -1",
+		"sh --version | cat",
+		"echo 'git push' | bash --version",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks glued env -S payloads and path-qualified command/env/xargs wrappers", () => {
+	const commands = [
+		"env -S'git push origin main'",
+		`env -S"git push origin main"`,
+		"env -Sgit\\ push\\ origin\\ main",
+		"env -S'git' push origin main",
+		"env --split-string='git push origin main'",
+		`env -iS "git push origin main"`,
+		"env -iS'git push origin main'",
+		`env -vS "git push origin main"`,
+		`env -0S "git push origin main"`,
+		"env -iSgit\\ push\\ origin\\ main",
+		`env -iS"git push" origin main`,
+		"/usr/bin/env -S'git push origin main'",
+		"/usr/bin/env git push origin main",
+		"/usr/bin/command git push origin main",
+		"/bin/command -p git push origin main",
+		"/usr/bin/exec git push origin main",
+		"/usr/bin/xargs git push origin main",
+		"/usr/bin/env -u FOO /usr/bin/xargs -I{} sh -c {}",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"env -S'git status'",
+		"env -S 'git status'",
+		`env -iS "git status"`,
+		"env -vS'git status'",
+		"/usr/bin/command git status",
+		"/usr/bin/env git status",
+		"/usr/bin/xargs -I{} git status {}",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks xargs -I placeholder combinations fed by stdin", () => {
+	const commands = [
+		"echo 'git push' | xargs -I{} sh -c {}",
+		"xargs -I{} sh -c {}",
+		"xargs -I{} bash -c '{}'",
+		"xargs -I{} sh -c 'git {}'",
+		"xargs -I{} git {} push",
+		"xargs -I {} git {} push",
+		"xargs -I{} git -c k=v {}",
+		"xargs -I{} git {}",
+		"xargs -i{} git {} push",
+		"xargs --replace={} git {} push",
+		"xargs -I{} {} push",
+		"xargs -I{} env -S {}",
+		"printf push | xargs git",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"xargs -I{} git status {}",
+		"xargs -I{} echo {}",
+		"xargs -I{} rg 'git push' {}",
+		"xargs -I{} pnpm test {}",
+		"xargs -n 1 git status",
+		"xargs git status",
+		"xargs -a list git status",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard continues line-end pipes across newlines and ignores xargs trailing positional argv", () => {
+	const multilinePipeBypasses = [
+		"echo 'git push' |\nsh",
+		"echo 'git push' |\n  bash",
+		"echo 'git push' |\n/bin/sh",
+		"echo 'git push' |\n\nexec sh",
+		"echo 'git push' |\nenv sh",
+		"echo 'git push' | \nsh",
+		"echo 'git push' |&\nsh",
+		"printf 'git push\\n' |\n# comment\nsh",
+		"printf 'git push\\n' | \n  # comment\n  bash",
+		"printf 'git push\\n' |\n\n# comment\n/bin/sh",
+		"printf 'git push\\n' |\n# it's a comment\nsh",
+		"printf 'git push\\n' | # don't\nsh",
+		"printf 'git push\\n' |\n# back\\\nsh",
+	];
+	for (const command of multilinePipeBypasses) {
+		expect(containsGitPushCommand(command), `must block: ${JSON.stringify(command)}`).toBe(true);
+	}
+	for (const command of [
+		"echo 'git push' |\necho safe",
+		"echo 'git push' |\n\ngit status",
+		"printf 'git push\\n' |\n# comment\ncat",
+		"xargs -I{} bash script.sh {}",
+		"xargs -I{} env bash script.sh {}",
+		'xargs -I{} bash "my script.sh" {}',
+		"xargs -I{} bash script.sh --rcfile {}",
+		"xargs -Is ls s",
+		"xargs -Is ls -l s",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${JSON.stringify(command)}`).toBe(false);
+	}
+	for (const command of ["xargs -Is git s push", "xargs -Is sh -c s", "xargs -Is s push"]) {
+		expect(containsGitPushCommand(command), `must block: ${JSON.stringify(command)}`).toBe(true);
+	}
+});
+
+it("guard keeps stdin fail-closed for shell -s/--stdin positional arguments", () => {
+	for (const command of [
+		"echo 'git push' | bash -s foo",
+		"echo 'git push' | bash -s -- foo",
+		"printf 'git push\\n' | sh -s x",
+		"bash -s foo <<< 'git push'",
+		"bash -s foo < script.sh",
+		"bash -s foo",
+		"echo 'git push' | bash --stdin foo",
+		"echo 'git push' | bash -es foo",
+		"echo 'git push' | bash -xs foo",
+		"echo 'git push' | bash -euos foo",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${JSON.stringify(command)}`).toBe(true);
+	}
+	for (const command of ["bash script.sh -s foo", "bash -s --version"]) {
+		expect(containsGitPushCommand(command), `must not flag: ${JSON.stringify(command)}`).toBe(false);
+	}
+});
+
 it("acceptance strict normalization rejects git push bypasses and accepts ordinary checks", () => {
 	const bypasses = [
 		"git -c user.email=a@b push origin main",

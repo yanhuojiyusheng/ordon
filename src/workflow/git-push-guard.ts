@@ -34,8 +34,11 @@ const SUBSTITUTION_PLACEHOLDER = "__shell_substitution__";
 const SEGMENT_SEPARATORS = new Set([";", "&", "|", "\n"]);
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-/** Shell options that consume the next token as their value (`bash -o pipefail -c ...`). */
-const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O"]);
+/** Shell options that consume the next token as their value (`bash -o pipefail -c ...`, `bash --rcfile r -c ...`). */
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file", "--shopt"]);
+
+/** Script operands that are stdin rather than a file (`bash /dev/stdin <<< …`, `sh /dev/fd/0`). */
+const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
 
 /** Shell control keywords that can precede the command word in a segment (`then git push`, `do ...`, `! git push`). */
 const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")"]);
@@ -44,6 +47,10 @@ const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
 const ESCAPED_DOLLAR_MARK = "\u0001";
 /** Internal marker for a `$` inside single quotes: shell-literal text that must never be expanded. */
 const SINGLE_QUOTED_DOLLAR_MARK = "\u0002";
+/** Internal marker for a process substitution (`<(cmd)` / `>(cmd)`): it yields a stream, not command text. */
+const PROCESS_SUBSTITUTION_MARK = "\u0004";
+/** Internal marker for an unknown word supplied by `xargs` stdin or an `-I` placeholder. */
+const XARGS_UNKNOWN_MARK = "\u0005";
 
 /** git global options that consume a following value (or an attached `=`/glued short-option value). */
 const GIT_GLOBAL_VALUE_OPTIONS = new Set([
@@ -261,15 +268,29 @@ function extractBacktickSubstitution(input: string, from: number): { inner: stri
  * Split `input` into simple-command segments on unquoted separators and collect command-substitution
  * bodies (`$(...)`, backticks) found outside single quotes (unquoted and inside double quotes alike).
  */
-function scanShell(input: string): { segments: string[]; substitutions: string[] } {
+function scanShell(input: string): {
+	segments: string[];
+	pipedSegments: boolean[];
+	substitutions: Array<{ body: string; process: boolean }>;
+} {
 	const segments: string[] = [];
-	const substitutions: string[] = [];
+	const pipedSegments: boolean[] = [];
+	const substitutions: Array<{ body: string; process: boolean }> = [];
 	let current = "";
+	let nextPiped = false;
+	let atWordStart = true;
 	// 0 = outside quotes, 1 = inside single quotes (fully literal), 2 = inside double quotes.
 	let quote = 0;
 	for (let i = 0; i < input.length; i++) {
 		const ch = input[i]!;
 		const next = input[i + 1];
+		if (quote === 0 && atWordStart && ch === "#") {
+			// An unquoted `#` at the start of a word opens a comment through (not including) the newline.
+			// Skip it lexically so quotes, backslashes and substitutions inside it cannot swallow the next line.
+			const lineEnd = input.indexOf("\n", i);
+			i = lineEnd === -1 ? input.length : lineEnd - 1;
+			continue;
+		}
 		if (quote === 1) {
 			current += ch;
 			if (ch === "'") quote = 0;
@@ -280,6 +301,7 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 			const end = findAnsiCQuoteEnd(input, i + 1);
 			const sliceEnd = end < input.length ? end + 1 : input.length;
 			current += input.slice(i, sliceEnd);
+			atWordStart = false;
 			i = end < input.length ? end : input.length - 1;
 			continue;
 		}
@@ -289,6 +311,7 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 				continue;
 			}
 			current += ch + next;
+			atWordStart = false;
 			i++;
 			continue;
 		}
@@ -296,48 +319,74 @@ function scanShell(input: string): { segments: string[]; substitutions: string[]
 			if (ch === '"') {
 				quote = 0;
 				current += ch;
+				atWordStart = false;
 				continue;
 			}
 		} else if (ch === "'") {
 			quote = 1;
 			current += ch;
+			atWordStart = false;
 			continue;
 		} else if (ch === '"') {
 			quote = 2;
 			current += ch;
+			atWordStart = false;
 			continue;
 		}
 		if (ch === "$" && next === "(") {
 			const found = extractParenSubstitution(input, i + 2);
-			substitutions.push(found.inner);
+			substitutions.push({ body: found.inner, process: false });
 			current += SUBSTITUTION_PLACEHOLDER;
+			atWordStart = false;
 			i = found.end - 1;
 			continue;
 		}
 		if (quote === 0 && (ch === "<" || ch === ">") && next === "(") {
 			// Process substitution (`<(cmd)` / `>(cmd)`) runs its body only outside quotes; inside "..." it is literal text.
+			// Its output is a stream/file path, not command text, so keep a distinct marker token for fail-closed shell checks.
 			const found = extractParenSubstitution(input, i + 2);
-			substitutions.push(found.inner);
-			current += SUBSTITUTION_PLACEHOLDER;
+			substitutions.push({ body: found.inner, process: true });
+			current += ` ${PROCESS_SUBSTITUTION_MARK} `;
+			atWordStart = false;
 			i = found.end - 1;
 			continue;
 		}
 		if (ch === "`") {
 			const found = extractBacktickSubstitution(input, i + 1);
-			substitutions.push(found.inner);
+			substitutions.push({ body: found.inner, process: false });
 			current += SUBSTITUTION_PLACEHOLDER;
+			atWordStart = false;
 			i = found.end - 1;
 			continue;
 		}
 		if (quote === 0 && SEGMENT_SEPARATORS.has(ch)) {
 			segments.push(current);
+			pipedSegments.push(nextPiped);
+			const trimmedCurrent = current.trim();
+			const keepPipeAcrossNewline =
+				ch === "\n" && nextPiped && (trimmedCurrent === "" || trimmedCurrent.startsWith("#"));
 			current = "";
+			atWordStart = true;
+			if (ch === "|") {
+				// A single `|` (including `|&`) feeds the next command's stdin; `||` is a conditional list.
+				nextPiped = input[i - 1] !== "|" && input[i + 1] !== "|";
+			} else if (ch === "&" && input[i - 1] === "|") {
+				// Second character of `|&`: keep feeding the next command through the pipe.
+				nextPiped = true;
+			} else if (keepPipeAcrossNewline) {
+				// A line ending in `|`/`|&` continues the pipeline across bare newlines (and blank lines).
+				nextPiped = true;
+			} else {
+				nextPiped = false;
+			}
 			continue;
 		}
 		current += ch;
+		if (quote === 0) atWordStart = ch === " " || ch === "\t" || ch === "\r";
 	}
 	segments.push(current);
-	return { segments, substitutions };
+	pipedSegments.push(nextPiped);
+	return { segments, pipedSegments, substitutions };
 }
 
 /**
@@ -448,6 +497,11 @@ function isShellExecutable(word: string): boolean {
 /** Whether a token looks like the `-c` flag or a combined short flag containing `c` (e.g. `-lc`). */
 function isDashCFlag(token: string): boolean {
 	return /^-[A-Za-z]*c[A-Za-z]*$/.test(token);
+}
+
+/** Whether a shell option token selects stdin as the script source (`-s`, `--stdin`, or a short-flag cluster containing `s`). */
+function isShellStdinFlag(token: string): boolean {
+	return token === "--stdin" || /^-[A-Za-z]*s[A-Za-z]*$/.test(token);
 }
 
 /** Quote shell tokens so re-scanning them yields the same simple-command words. */
@@ -574,8 +628,12 @@ function renderPrintfFormat(rawFormat: string, args: readonly string[]): string 
 }
 
 /** Restore each substitution placeholder in segment order with its inferred output (or leave it when unknown). */
-function restoreSubstitutionPlaceholders(segments: readonly string[], substitutions: readonly string[]): string[] {
-	const outputs = substitutions.map(inferSubstitutionOutput);
+function restoreSubstitutionPlaceholders(
+	segments: readonly string[],
+	substitutions: ReadonlyArray<{ body: string; process: boolean }>,
+): string[] {
+	const commandSubstitutions = substitutions.filter((substitution) => !substitution.process);
+	const outputs = commandSubstitutions.map((substitution) => inferSubstitutionOutput(substitution.body));
 	let next = 0;
 	return segments.map((segment) => {
 		if (!segment.includes(SUBSTITUTION_PLACEHOLDER)) return segment;
@@ -715,6 +773,7 @@ function gitTokensRunPush(
 	}
 	const subcommand = tokens[i];
 	if (subcommand === undefined) return false;
+	if (subcommand.includes(XARGS_UNKNOWN_MARK) || subcommand.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 	if (subcommand.toLowerCase() === "push") return true;
 	const aliasName = subcommand.toLowerCase();
 	const aliasValue = aliases.get(aliasName);
@@ -735,9 +794,49 @@ function gitTokensRunPush(
 	return gitTokensRunPush([...expanded, ...tokens.slice(i + 1)], aliases, nextActive, depth + 1);
 }
 
-/** Check one simple-command segment for a `git push` invocation. */
-function segmentRunsGitPush(segment: string): boolean {
-	const tokens = tokenizeSegment(segment);
+/** Split redirection glue (`bash<<<'git push'`, `bash<f`) off a known command head into separate tokens. */
+function splitRedirectGlueTokens(rawTokens: readonly string[]): string[] {
+	const out: string[] = [];
+	for (const token of rawTokens) {
+		const glue = /^([^\s<>]+)(\d*[<>]+)([^]*)$/.exec(token);
+		if (glue === null || !glue[1] || !glue[2]) {
+			out.push(token);
+			continue;
+		}
+		const base = commandBasename(glue[1]);
+		if (!isShellExecutable(glue[1]) && base !== "git" && !WRAPPER_NAMES.has(base)) {
+			out.push(token);
+			continue;
+		}
+		out.push(glue[1], glue[2]);
+		if (glue[3]) out.push(glue[3]);
+	}
+	return out;
+}
+
+const WRAPPER_NAMES = new Set([
+	"env",
+	"command",
+	"exec",
+	"eval",
+	"nohup",
+	"sudo",
+	"time",
+	"timeout",
+	"nice",
+	"setsid",
+	"stdbuf",
+	"ionice",
+	"xargs",
+	"chrt",
+	"taskset",
+	"watch",
+	"find",
+]);
+
+/** Check one simple-command token list for a `git push` invocation. */
+function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boolean {
+	const tokens = splitRedirectGlueTokens(rawTokens);
 	let i = 0;
 
 	const skipAssignmentsAndKeywords = (): void => {
@@ -755,6 +854,7 @@ function segmentRunsGitPush(segment: string): boolean {
 		skipAssignmentsAndKeywords();
 		const token = tokens[i];
 		if (token === undefined) return false;
+		if (token.includes(XARGS_UNKNOWN_MARK) || token.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 		const wrapper = commandBasename(token);
 		if (wrapper === "env") {
 			i += 1;
@@ -765,17 +865,42 @@ function segmentRunsGitPush(segment: string): boolean {
 					break;
 				}
 				if (opt === "-S" || opt === "--split-string") {
-					// `env -S "git push"` runs the value as a command string.
-					const nested = tokens[i + 1];
-					return nested !== undefined ? commandContainsGitPush(nested) : false;
+					// `env -S "git push"` runs the value as a command string; trailing argv words are appended.
+					return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2));
 				}
-				if (opt.startsWith("--split-string=")) return commandContainsGitPush(opt.slice("--split-string=".length));
+				if (opt.startsWith("--split-string=")) {
+					return envSplitPayloadRunsPush(opt.slice("--split-string=".length), tokens.slice(i + 1));
+				}
+				if (opt.startsWith("-S") && opt.length > 2) {
+					return envSplitPayloadRunsPush(opt.slice(2), tokens.slice(i + 1));
+				}
 				if (ENV_VALUE_OPTIONS.has(opt)) {
 					i += 2;
 					continue;
 				}
 				if (opt.startsWith("--unset=") || opt.startsWith("--chdir=")) {
 					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-") && opt.length > 1 && !opt.startsWith("--")) {
+					// Bundled short flags (`-iS`, `-vS`, `-0S`, `-iS<rest>`): find `S`/value-taking
+					// `-u`/`-C` inside the cluster.
+					let advance = 1;
+					for (let j = 1; j < opt.length; j++) {
+						const flag = opt[j]!;
+						if (flag === "S") {
+							const attached = opt.slice(j + 1);
+							if (attached.length > 0) {
+								return envSplitPayloadRunsPush(attached, tokens.slice(i + 1));
+							}
+							return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2));
+						}
+						if (flag === "u" || flag === "C") {
+							advance = j + 1 < opt.length ? 1 : 2;
+							break;
+						}
+					}
+					i += advance;
 					continue;
 				}
 				if (opt.startsWith("-") && opt.length > 1) {
@@ -786,7 +911,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "command") {
+		if (wrapper === "command") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -802,7 +927,7 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "exec") {
+		if (wrapper === "exec") {
 			i += 1;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
@@ -847,7 +972,8 @@ function segmentRunsGitPush(segment: string): boolean {
 			}
 			continue;
 		}
-		if (token === "eval") {
+		if (wrapper === "eval") {
+			if (tokens.slice(i + 1).some((arg) => arg.includes(XARGS_UNKNOWN_MARK))) return true;
 			return commandContainsGitPush(tokens.slice(i + 1).join(" "));
 		}
 		if (wrapper === "time") {
@@ -991,18 +1117,55 @@ function segmentRunsGitPush(segment: string): boolean {
 		}
 		if (wrapper === "xargs") {
 			i += 1;
+			let replace: string | undefined;
+			let hasArgFile = false;
 			while (i < tokens.length) {
 				const opt = tokens[i]!;
 				if (opt === "--") {
 					i += 1;
 					break;
 				}
+				if (opt === "-a" || opt === "--arg-file") {
+					hasArgFile = true;
+					i += 2;
+					continue;
+				}
+				if (opt.startsWith("--arg-file=") || /^-a.+/.test(opt)) {
+					hasArgFile = true;
+					i += 1;
+					continue;
+				}
+				if (opt === "-I" || opt === "--replace") {
+					replace = tokens[i + 1];
+					i += 2;
+					continue;
+				}
+				if (opt.startsWith("--replace=")) {
+					replace = opt.slice("--replace=".length);
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-I") && opt.length > 2) {
+					replace = opt.slice(2);
+					i += 1;
+					continue;
+				}
+				if (opt === "-i") {
+					replace = "{}";
+					i += 1;
+					continue;
+				}
+				if (opt.startsWith("-i") && opt.length > 2) {
+					replace = opt.slice(2);
+					i += 1;
+					continue;
+				}
 				if (XARGS_VALUE_OPTIONS.has(opt)) {
 					i += 2;
 					continue;
 				}
 				if (
-					/^--(arg-file|delimiter|eof|max-args|max-chars|max-lines|max-procs|process-slot-var|replace)=/.test(opt) ||
+					/^--(delimiter|eof|max-args|max-chars|max-lines|max-procs|process-slot-var)=/.test(opt) ||
 					/^-[aEdILnPs].+/.test(opt)
 				) {
 					i += 1;
@@ -1014,7 +1177,24 @@ function segmentRunsGitPush(segment: string): boolean {
 				}
 				break;
 			}
-			continue;
+			let inner = tokens.slice(i);
+			if (replace !== undefined) {
+				// `-I{}` substitutes stdin words for the placeholder; treat each placeholder word as unknown so
+				// `xargs -I{} git {} push` / `xargs -I{} sh -c {}` fail closed instead of reading as safe words.
+				// A single-character placeholder (`-Is ls s`) must not rewrite substrings in the command word
+				// itself (`ls` -> `l\x05`); only an exact placeholder command word is unknown.
+				inner = inner.map((tok, index) => {
+					if (index === 0 && replace.length === 1) {
+						return tok === replace ? XARGS_UNKNOWN_MARK : tok;
+					}
+					return tok.includes(replace) ? tok.split(replace).join(XARGS_UNKNOWN_MARK) : tok;
+				});
+			} else if (!hasArgFile && inner.length > 0) {
+				// Without `-a`, xargs appends words read from stdin to the command line.
+				inner = [...inner, XARGS_UNKNOWN_MARK];
+			}
+			if (inner.length === 0) return false;
+			return tokensRunGitPush(inner, false);
 		}
 		if (wrapper === "chrt") {
 			i += 1;
@@ -1119,21 +1299,84 @@ function segmentRunsGitPush(segment: string): boolean {
 
 	const commandWord = tokens[i];
 	if (commandWord === undefined) return false;
+	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 	if (isShellExecutable(commandWord)) {
+		const rest = tokens.slice(i + 1);
 		// A nested shell string (`bash -lc "git push"`) executes its argument as a command, with
-		// following tokens bound as positional parameters (`$0`, `$1`, `$@`).
+		// following tokens bound as positional parameters (`$0`, `$1`, `$@`). Value options
+		// (`--rcfile r`, `--init-file r`, `-O extglob`, `-o pipefail`) are skipped past their value.
 		for (let k = i + 1; k < tokens.length; k++) {
 			const token = tokens[k]!;
+			if (token === "--") break;
+			if (token === "--version" || token === "--help") return false;
 			if (isDashCFlag(token)) {
 				const nested = tokens[k + 1];
 				if (nested === undefined) return false;
+				if (nested.includes(XARGS_UNKNOWN_MARK) || nested.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 				return commandContainsGitPush(expandShellPositionals(nested, tokens.slice(k + 2)));
 			}
-			if (SHELL_VALUE_OPTIONS.has(token)) {
-				k += 1;
+			const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+			if (SHELL_VALUE_OPTIONS.has(optionName)) {
+				const value = token.includes("=") ? token : tokens[k + 1];
+				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
+					return true;
+				}
+				if (!token.includes("=")) k += 1;
 				continue;
 			}
-			if (token === "--" || !token.startsWith("-")) break;
+			if (token.startsWith("-") || token.startsWith("+")) continue;
+			break;
+		}
+		// No `-c`: a shell reading its script from stdin/herestring/redirect/pipe/process substitution
+		// hides the payload from static inspection, so fail closed (aligned with worktree-guard).
+		let scriptOperand = false;
+		let redirectTarget = false;
+		let stdinSource = false;
+		let stdinMode = false;
+		let afterDoubleDash = false;
+		for (let k = 0; k < rest.length; k++) {
+			const word = rest[k]!;
+			if (scriptOperand) continue;
+			if (redirectTarget) {
+				redirectTarget = false;
+				continue;
+			}
+			if (STDIN_SCRIPT_PATHS.test(word)) {
+				stdinSource = true;
+				continue;
+			}
+			if (/^\d*[<>]/.test(word)) {
+				stdinSource = true;
+				redirectTarget = /^\d*[<>]+$/.test(word);
+				continue;
+			}
+			if (!afterDoubleDash && word === "--") {
+				afterDoubleDash = true;
+				continue;
+			}
+			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
+			if (!afterDoubleDash && SHELL_VALUE_OPTIONS.has(optionName)) {
+				const value = word.includes("=") ? word : rest[k + 1];
+				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
+					return true;
+				}
+				if (!word.includes("=")) k += 1;
+				continue;
+			}
+			if (!afterDoubleDash && /^[-+]/.test(word)) {
+				if (isShellStdinFlag(word)) stdinMode = true;
+				continue;
+			}
+			// `-s`/`--stdin` makes every non-option word a positional argument, not a script file; keep the
+			// stdin fail-closed check armed instead of treating the first positional as a script operand.
+			if (!stdinMode) {
+				// Only the script-operand position itself is command text; trailing argv words are not.
+				if (word.includes(XARGS_UNKNOWN_MARK) || word.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+				scriptOperand = true;
+			}
+		}
+		if (!scriptOperand && (stdinSource || pipedIn || stdinMode)) {
+			return true;
 		}
 		return false;
 	}
@@ -1141,14 +1384,22 @@ function segmentRunsGitPush(segment: string): boolean {
 	return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0);
 }
 
+/** `env -S` splits its payload into a command and appends trailing argv words; inspect the combined command. */
+function envSplitPayloadRunsPush(payload: string | undefined, trailing: readonly string[]): boolean {
+	if (payload === undefined) return false;
+	const commandText = trailing.length > 0 ? `${payload} ${joinShellTokens(trailing)}` : payload;
+	return commandContainsGitPush(commandText);
+}
+
 /** Recursive core: scan substitutions and compound segments of an already-normalized command string. */
 function commandContainsGitPush(input: string): boolean {
-	const { segments, substitutions } = scanShell(input);
+	const { segments, pipedSegments, substitutions } = scanShell(input);
 	for (const substitution of substitutions) {
-		if (commandContainsGitPush(substitution)) return true;
+		if (commandContainsGitPush(substitution.body)) return true;
 	}
-	for (const segment of restoreSubstitutionPlaceholders(segments, substitutions)) {
-		if (segmentRunsGitPush(segment)) return true;
+	const restored = restoreSubstitutionPlaceholders(segments, substitutions);
+	for (let index = 0; index < restored.length; index++) {
+		if (tokensRunGitPush(tokenizeSegment(restored[index]!), pipedSegments[index] === true)) return true;
 	}
 	return false;
 }
