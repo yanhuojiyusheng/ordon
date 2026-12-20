@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import {
+	configLockPath,
 	resolveConfigScopePath,
 	type ConfigPatch,
 	type ConfigScope,
@@ -698,12 +699,12 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	}
 	const path = runtime.paths.config;
 	let outcome: { ok: true } | { ok: false; message: string };
-	// Concurrency: `/steward settings` patches the same file through `patchConfigFile`, and `#24` gave that writer its own
-	// `${targetPath}.lock`. This read → merge → write must take the very same lock, otherwise a delivery write made from a
-	// stale read silently drops a config patch that landed in between (and vice versa). The whole read-validate-merge-write
-	// runs inside the lock; the lock file path is the config path plus `.lock`, so both writers exclude each other.
+	// Concurrency: `/steward settings` patches the same file through `patchConfigFile`, which takes `configLockPath`.
+	// This read → merge → write must take the very same lock, otherwise a delivery write made from a stale read silently
+	// drops a config patch that landed in between (and vice versa). The whole read-validate-merge-write runs inside the
+	// lock; `configLockPath` keeps state-dir config locks under `.pi/steward-locks/`, outside wipeable state.
 	try {
-		outcome = withFileLock(`${path}.lock`, () => {
+		outcome = withFileLock(configLockPath(path), () => {
 			let raw: Record<string, unknown> = {};
 			try {
 				const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
