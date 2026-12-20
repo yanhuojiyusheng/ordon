@@ -4884,8 +4884,6 @@ export class StewardRuntime {
 			const prevTotal = normalizeUsage(entry.usage);
 			const prevCost = entry.cost ?? 0;
 			const watermark = entry.usageWatermark ?? { usage: prevTotal, cost: prevCost };
-			// // A member's session file is append-only JSONL and getSessionStats() increases monotonically; an out-of-order older event with a smaller value is ignored outright.
-			if (incoming.total < watermark.usage.total) return undefined;
 			const delta = usageDelta(watermark.usage, incoming);
 			const costDelta = Math.max(0, incomingCost - watermark.cost);
 			if (delta.total <= 0 && costDelta <= 0 && entry.usageWatermark) return undefined;
@@ -4893,7 +4891,10 @@ export class StewardRuntime {
 			prevSnapshot = { usage: prevTotal, cost: prevCost };
 			entry.usage = StewardRuntime.sumUsage(prevTotal, delta);
 			entry.cost = prevCost + costDelta;
-			entry.usageWatermark = { usage: incoming, cost: incomingCost };
+			entry.usageWatermark = {
+				usage: maxUsage(watermark.usage, incoming),
+				cost: Math.max(watermark.cost, incomingCost),
+			};
 			saveTeamNow(this.paths, team);
 			updated = true;
 			return team;
