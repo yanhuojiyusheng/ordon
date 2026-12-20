@@ -62,6 +62,15 @@ export interface CloneSeedMeta {
 	inlineTokenLimit?: number;
 }
 
+/** Return a shallow copy with every string field (notably `cloneFocus`) redacted; never mutate the caller's meta. */
+function redactCloneSeedMeta(meta: CloneSeedMeta): CloneSeedMeta {
+	const entries = Object.entries(meta).map(([key, value]) => [
+		key,
+		typeof value === "string" ? redactCommandSecrets(value) : value,
+	]);
+	return Object.fromEntries(entries) as unknown as CloneSeedMeta;
+}
+
 export interface CloneReadRecord {
 	key: string;
 	tool: string;
@@ -861,7 +870,9 @@ export function writeCloneSeedSessionFile(
 			timestamp: now,
 			customType: CLONE_PENDING_COMPACT_TYPE,
 			data: {
-				meta: knowledge.inlineTokenLimit !== undefined ? { ...meta, inlineTokenLimit: knowledge.inlineTokenLimit } : meta,
+				meta: knowledge.inlineTokenLimit !== undefined
+					? { ...redactCloneSeedMeta(meta), inlineTokenLimit: knowledge.inlineTokenLimit }
+					: redactCloneSeedMeta(meta),
 				...(parentSession ? { parentSession } : {}),
 				estimatedTokens: knowledge.estimatedTokens,
 				compactionInputText: redactCommandSecrets(knowledge.compactionInputText),
@@ -941,7 +952,9 @@ export function distillRoleSwitchSessionFile(
 				timestamp: now,
 				customType: CLONE_PENDING_COMPACT_TYPE,
 				data: {
-					meta: knowledge.inlineTokenLimit !== undefined ? { ...roleMeta, inlineTokenLimit: knowledge.inlineTokenLimit } : roleMeta,
+					meta: knowledge.inlineTokenLimit !== undefined
+						? { ...redactCloneSeedMeta(roleMeta), inlineTokenLimit: knowledge.inlineTokenLimit }
+						: redactCloneSeedMeta(roleMeta),
 					estimatedTokens: knowledge.estimatedTokens,
 					compactionInputText: redactCommandSecrets(knowledge.compactionInputText),
 					overflowPaths: knowledge.compactionOverflowPaths.map((label) => redactCommandSecrets(String(label))),
@@ -1062,7 +1075,9 @@ export function distillSessionFileForContextMode(
 				timestamp: now,
 				customType: CLONE_PENDING_COMPACT_TYPE,
 				data: {
-					meta: knowledge.inlineTokenLimit !== undefined ? { ...distillMeta, inlineTokenLimit: knowledge.inlineTokenLimit } : distillMeta,
+					meta: knowledge.inlineTokenLimit !== undefined
+						? { ...redactCloneSeedMeta(distillMeta), inlineTokenLimit: knowledge.inlineTokenLimit }
+						: redactCloneSeedMeta(distillMeta),
 					estimatedTokens: knowledge.estimatedTokens,
 					compactionInputText: redactCommandSecrets(knowledge.compactionInputText),
 					overflowPaths: knowledge.compactionOverflowPaths.map((label) => redactCommandSecrets(String(label))),
@@ -1097,20 +1112,21 @@ export function readPendingCloneCompaction(sessionFile: string | undefined): Pen
 		const rawCompactionInput = typeof data?.compactionInputText === "string" ? data.compactionInputText : "";
 		const compactionInputText = rawCompactionInput ? redactCommandSecrets(rawCompactionInput) : "";
 		if (!meta || !compactionInputText) return undefined;
+		const restoredMeta: CloneSeedMeta = {
+			sourceName: String(meta.sourceName ?? ""),
+			sourceCodename: String(meta.sourceCodename ?? ""),
+			sourceRole: String(meta.sourceRole ?? ""),
+			targetName: String(meta.targetName ?? ""),
+			targetCodename: String(meta.targetCodename ?? ""),
+			targetRole: String(meta.targetRole ?? ""),
+			...(typeof meta.cloneFocus === "string" && meta.cloneFocus ? { cloneFocus: meta.cloneFocus } : {}),
+			...(meta.mode === "role_switch" ? { mode: "role_switch" } : {}),
+			...(typeof meta.inlineTokenLimit === "number" && Number.isFinite(meta.inlineTokenLimit)
+				? { inlineTokenLimit: meta.inlineTokenLimit }
+				: {}),
+		};
 		return {
-			meta: {
-				sourceName: String(meta.sourceName ?? ""),
-				sourceCodename: String(meta.sourceCodename ?? ""),
-				sourceRole: String(meta.sourceRole ?? ""),
-				targetName: String(meta.targetName ?? ""),
-				targetCodename: String(meta.targetCodename ?? ""),
-				targetRole: String(meta.targetRole ?? ""),
-				...(typeof meta.cloneFocus === "string" && meta.cloneFocus ? { cloneFocus: meta.cloneFocus } : {}),
-				...(meta.mode === "role_switch" ? { mode: "role_switch" } : {}),
-				...(typeof meta.inlineTokenLimit === "number" && Number.isFinite(meta.inlineTokenLimit)
-					? { inlineTokenLimit: meta.inlineTokenLimit }
-					: {}),
-			},
+			meta: redactCloneSeedMeta(restoredMeta),
 			...(typeof data?.parentSession === "string" && data.parentSession ? { parentSession: data.parentSession } : {}),
 			estimatedTokens: typeof data?.estimatedTokens === "number" ? data.estimatedTokens : estimateTextTokens(compactionInputText),
 			compactionInputText,

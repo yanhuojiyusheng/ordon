@@ -6,6 +6,7 @@ import {
 	CLONE_SEED_TYPE,
 	buildCompactedCloneSeed,
 	distillRoleSwitchSessionFile,
+	distillSessionFileForContextMode,
 	extractCloneKnowledge,
 	finalizeCloneSeedSessionFile,
 	parseSessionJsonlEntries,
@@ -162,4 +163,50 @@ it("clone-seed/redact: oversized compaction input, pending marker, and finalized
 		estimatedTokens: pending!.estimatedTokens,
 	});
 	expectRedacted(readFileSync(sessionFile, "utf8"), [rawSecrets[0], rawSecrets[1], rawSecrets[2]]);
+});
+
+it("clone-seed/redact: pending compaction meta.cloneFocus is redacted on write and read without mutating caller meta", () => {
+	const dir = freshDir();
+	const focusSecret = "focus_secret_token_123456";
+	const cloneFocus = `Check API_KEY=${focusSecret} before cloning`;
+	const focusMeta = { ...meta, cloneFocus };
+	const readBody = `export const big = "${"x".repeat(3_600)}";\nAPI_KEY=${focusSecret}`;
+	const entries = sourceEntries(dir, readBody, "large config needs compaction");
+	const knowledge = extractCloneKnowledge(entries, focusMeta, { inlineTokenLimit: 1_000, summaryInputTokenCap: 1_200 });
+	expect(knowledge.needsCompaction).toBe(true);
+
+	const cloneFile = join(dir, "focus-clone.jsonl");
+	writeCloneSeedSessionFile(cloneFile, dir, undefined, knowledge, focusMeta);
+	expectRedacted(readFileSync(cloneFile, "utf8"), [focusSecret]);
+	const clonePending = readPendingCloneCompaction(cloneFile);
+	expect(clonePending?.meta.cloneFocus).toContain("[REDACTED]");
+	expect(clonePending?.meta.cloneFocus).not.toContain(focusSecret);
+
+	const roleFile = join(dir, "focus-role.jsonl");
+	writeFileSync(roleFile, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+	const roleKnowledge = distillRoleSwitchSessionFile(roleFile, focusMeta, {
+		inlineTokenLimit: 1_000,
+		summaryInputTokenCap: 1_200,
+	});
+	expect(roleKnowledge?.needsCompaction).toBe(true);
+	const roleLines = readFileSync(roleFile, "utf8").split("\n").filter(Boolean);
+	expectRedacted(roleLines.slice(entries.length).join("\n"), [focusSecret]);
+	const rolePending = readPendingCloneCompaction(roleFile);
+	expect(rolePending?.meta.cloneFocus).toContain("[REDACTED]");
+	expect(rolePending?.meta.cloneFocus).not.toContain(focusSecret);
+
+	const distillFile = join(dir, "focus-distill.jsonl");
+	writeFileSync(distillFile, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+	const distillKnowledge = distillSessionFileForContextMode(distillFile, focusMeta, {
+		inlineTokenLimit: 1_000,
+		summaryInputTokenCap: 1_200,
+	});
+	expect(distillKnowledge?.needsCompaction).toBe(true);
+	const distillLines = readFileSync(distillFile, "utf8").split("\n").filter(Boolean);
+	expectRedacted(distillLines.slice(entries.length).join("\n"), [focusSecret]);
+	const distillPending = readPendingCloneCompaction(distillFile);
+	expect(distillPending?.meta.cloneFocus).toContain("[REDACTED]");
+	expect(distillPending?.meta.cloneFocus).not.toContain(focusSecret);
+
+	expect(focusMeta.cloneFocus).toBe(cloneFocus);
 });
