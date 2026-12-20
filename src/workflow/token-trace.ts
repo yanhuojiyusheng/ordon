@@ -1124,10 +1124,10 @@ export function summarizeTokenTrace(records: readonly TokenTraceRecord[]): Token
 					if (isErr) toolAcc.errorTurns += 1;
 				}
 
-				// Collaboration edges (talk / create_task / note / report)
+				// Collaboration edges (talk / create_wf / create_task / note / report)
 				let edgeTarget: string | undefined;
 				let edgeKind = tc.name;
-				if ((tc.name === "talk" || tc.name === "create_task" || tc.name === "note") && tc.target) {
+				if ((tc.name === "talk" || tc.name === "create_wf" || tc.name === "create_task" || tc.name === "note") && tc.target) {
 					edgeTarget = tc.target;
 				} else if (tc.name === "deliver") {
 					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
