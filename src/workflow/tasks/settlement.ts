@@ -243,7 +243,7 @@ export async function finishTasksForHost(
 			results: [],
 			succeeded: 0,
 			failed: 0,
-			message: "finish_task requires at least one valid taskId.",
+			message: "finish_wf requires at least one valid wfId.",
 		};
 	}
 
@@ -381,9 +381,9 @@ function recoverClosedTaskPendingMerge(
 		assigner: authRow.assigner,
 		assignerDepartment: authRow.assignerDepartment?.trim() ?? "",
 	});
-	if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+	if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_wf refused" };
 	const actorVerdict = verifyActorGeneration(host.team, actor, options.actorGeneration);
-	if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "finish_task refused" };
+	if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "finish_wf refused" };
 	if (historyRow) {
 		if (historyRow.mergedAt === undefined) {
 			let patched = false;
@@ -397,7 +397,7 @@ function recoverClosedTaskPendingMerge(
 			if (!patched) {
 				return {
 					ok: false,
-					message: `Landed merge recovery for already-closed task ${cleanId} could not patch task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_task({ taskId: "${cleanId}", outcome: "done" }) later.`,
+					message: `Landed merge recovery for already-closed task ${cleanId} could not patch task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_wf({ wfId: "${cleanId}", outcome: "done" }) later.`,
 				};
 			}
 		}
@@ -435,7 +435,7 @@ function recoverClosedTaskPendingMerge(
 		if (!appended) {
 			return {
 				ok: false,
-				message: `Landed merge recovery for already-closed task ${cleanId} could not append task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_task({ taskId: "${cleanId}", outcome: "done" }) later.`,
+				message: `Landed merge recovery for already-closed task ${cleanId} could not append task history (history lock busy or unwritable); the pending merge marker was kept — retry finish_wf({ wfId: "${cleanId}", outcome: "done" }) later.`,
 			};
 		}
 		try {
@@ -492,9 +492,9 @@ async function finishTaskLocked(
 					assigner: histRow.assigner,
 					assignerDepartment: histRow.assignerDepartment?.trim() ?? "",
 				});
-				if (!histVerdict.ok) return { ok: false, message: histVerdict.reason ?? "finish_task refused" };
+				if (!histVerdict.ok) return { ok: false, message: histVerdict.reason ?? "finish_wf refused" };
 				const actorGenVerdict = verifyActorGeneration(host.team, actor, options.actorGeneration);
-				if (!actorGenVerdict.ok) return { ok: false, message: actorGenVerdict.reason ?? "finish_task refused" };
+				if (!actorGenVerdict.ok) return { ok: false, message: actorGenVerdict.reason ?? "finish_wf refused" };
 				if (host.closing) {
 					return { ok: false, message: `Steward is shutting down; dismissed findings for ${cleanId} were not persisted.` };
 				}
@@ -529,12 +529,12 @@ async function finishTaskLocked(
 	const assignerDepartment = record?.assignerDepartment ?? pendingJob?.assignerDepartment;
 	if (!options.cascadeFromParent) {
 		const verdict = authorize(host.team, { from: actor, action: "finish_task", assigner, assignerDepartment });
-		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_task refused" };
+		if (!verdict.ok) return { ok: false, message: verdict.reason ?? "finish_wf refused" };
 	}
 	// Stage 0 generation check (lock-free snapshot, first line of defence): the authoritative recheck runs inside the stage-2 lock, right before the row
 	// is deleted, so a same-name rehire during the up-to-5s abort wait cannot let the old session settle the new member's ticket.
 	const actorVerdict = verifyActorGeneration(host.team, actor, options.actorGeneration);
-	if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "finish_task refused" };
+	if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "finish_wf refused" };
 
 	// Gate closed (process exiting): TaskStore's closing branch only changes memory and persists nothing, so going through two-phase finish as usual
 	// would reply "finished/persisted" while the tasks remain on disk and revive after a reopen, tearing reports/history apart from the ledger.
@@ -556,7 +556,7 @@ async function finishTaskLocked(
 	if ((options.strategy || options.message?.trim()) && !options.merge) {
 		return {
 			ok: false,
-			message: "Refused: strategy and message on finish_task require merge: true.",
+			message: "Refused: strategy and message on finish_wf require merge: true.",
 		};
 	}
 	const reviewLabelOf = (t: string): string => (t === "boss" ? "boss" : host.codenameOf(t));
@@ -572,7 +572,7 @@ async function finishTaskLocked(
 	if (actor !== "boss" && (options.strategy || options.message?.trim())) {
 		return {
 			ok: false,
-			message: "Refused: strategy and message on finish_task are reserved for boss root-branch merges; managers merge into their department main branch with no-ff.",
+			message: "Refused: strategy and message on finish_wf are reserved for boss root-branch merges; managers merge into their department main branch with no-ff.",
 		};
 	}
 	const shouldCascadeCancel = outcome === "cancelled" && options.cascade !== false && !options.cascadeFromParent;
@@ -655,7 +655,7 @@ async function finishTaskLocked(
 			return `${r.taskId}[${r.state} · ${dept} · ${owner} ← ${assignerLabel}]`;
 		};
 		if (liveTarget === "boss") {
-			return `This root task still has ${openDescendants.length} unsettled member task(s) (${openDescendants.map(describe).join(", ")}); accept or cancel the child tasks first (use get_task with a taskId for details, or contact the owning department head to close them out).`;
+			return `This root task still has ${openDescendants.length} unsettled member task(s) (${openDescendants.map(describe).join(", ")}); accept or cancel the child tasks first (use get_wf({ wfId }) for details, or contact the owning department head to close them out).`;
 		}
 		return `Task ${cleanId} still has ${openDescendants.length} unsettled child task(s) (${openDescendants.map(describe).join(", ")}); accept or cancel them before marking this one done (pass outcome: "cancelled" to void it).`;
 	};
@@ -687,7 +687,7 @@ async function finishTaskLocked(
 		if (rec?.mergeCleanupIncomplete === true && rec.mergedAt !== undefined) return undefined;
 		const validity = inspectWorktreeValidity(liveWt);
 		if (!validity.valid) return undefined;
-		return `Cannot mark task ${cleanId} done: its isolated worktree (${liveWt.branch} at ${liveWt.path}) still has unsettled changes (${validity.reason}). Merge and close in one call with finish_task({ taskId: "${cleanId}", merge: true }) — or handle it separately with worktree({ action: "merge" | "drop", taskId: "${cleanId}" }).`;
+		return `Cannot mark task ${cleanId} done: its isolated worktree (${liveWt.branch} at ${liveWt.path}) still has unsettled changes (${validity.reason}). Merge and close in one call with finish_wf({ wfId: "${cleanId}", merge: true }) — or handle it separately with worktree({ action: "merge" | "drop", taskId: "${cleanId}" }).`;
 	};
 
 	const codename = target === "boss" ? "boss" : host.codenameOf(target);
@@ -839,7 +839,7 @@ async function finishTaskLocked(
 					const probeGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
 					if (!probeGeneration.ok) {
 						preflightRefusal = {
-							message: `Settlement refused: ${probeGeneration.reason ?? "finish_task refused"}`,
+							message: `Settlement refused: ${probeGeneration.reason ?? "finish_wf refused"}`,
 							...(probeGeneration.reasonZh ? { messageZh: `结单被拒：${probeGeneration.reasonZh}` } : {}),
 						};
 						throw new Error(preflightRefusal.message);
@@ -904,11 +904,11 @@ async function finishTaskLocked(
 		// Only claim the worktree was already settled when no kept scene/cleanup record remains.
 		const worktreeCleaned = mergeApplied && !mergeCleanupIncomplete && !host.worktreeOf(cleanId);
 		const mergeAppliedGuidanceEn = worktreeCleaned
-			? `Fix the cause above, then retry finish_task({ taskId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
-			: `The worktree is still kept, so retrying finish_task({ taskId: "${cleanId}", outcome: "done" }) will be refused until you follow the recovery path in the [merge] receipt above and the worktree is cleaned up.`;
+			? `Fix the cause above, then retry finish_wf({ wfId: "${cleanId}", outcome: "done" }) to close the task (the worktree is already settled, so no second merge is needed).`
+			: `The worktree is still kept, so retrying finish_wf({ wfId: "${cleanId}", outcome: "done" }) will be refused until you follow the recovery path in the [merge] receipt above and the worktree is cleaned up.`;
 		const mergeAppliedGuidanceZh = worktreeCleaned
-			? `排除上述原因后用 finish_task({ taskId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。`
-			: `工作树仍未清理，按上方 [merge] 回执中的原因和恢复路径清理现场前，重试 finish_task({ taskId: "${cleanId}", outcome: "done" }) 仍会被拒绝。`;
+			? `排除上述原因后用 finish_wf({ wfId: "${cleanId}", outcome: "done" }) 重试结单即可（工作树已结算，无需再次合并）。`
+			: `工作树仍未清理，按上方 [merge] 回执中的原因和恢复路径清理现场前，重试 finish_wf({ wfId: "${cleanId}", outcome: "done" }) 仍会被拒绝。`;
 		return {
 			ok: false,
 			message: mergeApplied
@@ -1078,7 +1078,7 @@ async function finishTaskLocked(
 					const probeGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
 					if (!probeGeneration.ok) {
 						generationRefusal = {
-							message: `Settlement refused: ${probeGeneration.reason ?? "finish_task refused"}`,
+							message: `Settlement refused: ${probeGeneration.reason ?? "finish_wf refused"}`,
 							...(probeGeneration.reasonZh ? { messageZh: `结单被拒：${probeGeneration.reasonZh}` } : {}),
 						};
 						throw new Error(generationRefusal.message);
@@ -1152,7 +1152,7 @@ async function finishTaskLocked(
 			const liveTeam = host.reload();
 			const liveGeneration = verifyActorGeneration(liveTeam, actor, options.actorGeneration);
 			if (!liveGeneration.ok) {
-				rejectedReason = liveGeneration.reason ?? "finish_task refused";
+				rejectedReason = liveGeneration.reason ?? "finish_wf refused";
 				return undefined;
 			}
 			if (!options.cascadeFromParent) {
@@ -1163,7 +1163,7 @@ async function finishTaskLocked(
 					assignerDepartment: live.assignerDepartment,
 				});
 				if (!liveVerdict.ok) {
-					rejectedReason = liveVerdict.reason ?? "finish_task refused";
+					rejectedReason = liveVerdict.reason ?? "finish_wf refused";
 					return undefined;
 				}
 			}
@@ -1499,7 +1499,7 @@ async function finishTaskLocked(
 					// Marker cleanup is best-effort after the archived history row is safely persisted.
 				}
 			} else if (historyMergedAt !== undefined) {
-				historyPersistWarning = `\n[history not persisted] Task ${cleanId} was removed from the task ledger but its task-history row could not be written (history lock busy or unwritable); the landed-merge pending marker was kept. Retry finish_task({ taskId: "${cleanId}", outcome: "done" }) once task-history storage is writable to archive mergedAt and release downstream merged dependencies.`;
+				historyPersistWarning = `\n[history not persisted] Task ${cleanId} was removed from the task ledger but its task-history row could not be written (history lock busy or unwritable); the landed-merge pending marker was kept. Retry finish_wf({ wfId: "${cleanId}", outcome: "done" }) once task-history storage is writable to archive mergedAt and release downstream merged dependencies.`;
 				host.onWarning(historyPersistWarning.trim());
 			}
 			if (outcome === "done" && target !== "boss") {

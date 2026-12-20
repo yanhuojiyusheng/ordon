@@ -59,11 +59,11 @@ export async function updateTaskForHost(
 	if (host.closing) {
 		// The closing period is "wrap up only, no new ledger entries": it must never go through TaskStore.mutate(closing)'s callback+afterWrite,
 		// otherwise a long-to-short conversion deletes the body the old ledger still references, and a long-to-long conversion writes a mismatched body the ledger never committed while reporting success.
-		return { ok: false, status: "blocked", message: "Team is shutting down; update_task was refused (no new ledger writes during shutdown)." };
+		return { ok: false, status: "blocked", message: "Team is shutting down; update_wf was refused (no new ledger writes during shutdown)." };
 	}
 	host.reload();
 	const cleanId = taskIdRaw.trim();
-	if (!cleanId) return { ok: false, status: "blocked", message: "update_task requires a non-empty taskId" };
+	if (!cleanId) return { ok: false, status: "blocked", message: "update_wf requires a non-empty wfId" };
 	const hasAnyField =
 		patch.title !== undefined ||
 		patch.goal !== undefined ||
@@ -73,10 +73,10 @@ export async function updateTaskForHost(
 		patch.boundaries !== undefined ||
 		patch.verify !== undefined;
 	if (!hasAnyField) {
-		return { ok: false, status: "blocked", message: "update_task needs at least one field to change (title / goal / files / writeScope / context / boundaries / verify)" };
+		return { ok: false, status: "blocked", message: "update_wf needs at least one field to change (title / goal / files / writeScope / context / boundaries / verify)" };
 	}
 	if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
-		return { ok: false, status: "blocked", message: "update_task goal cannot be empty" };
+		return { ok: false, status: "blocked", message: "update_wf goal cannot be empty" };
 	}
 
 	hooks.reloadAssignedTasks();
@@ -91,12 +91,12 @@ export async function updateTaskForHost(
 		assignerDepartment: record.assignerDepartment,
 	});
 	if (!verdict.ok) {
-		return { ok: false, status: "blocked", message: verdict.reason ?? "update_task refused" };
+		return { ok: false, status: "blocked", message: verdict.reason ?? "update_wf refused" };
 	}
 	// Lock-free first line of defence against a same-name rehire; the authoritative check runs against the roster read inside the ledger lock below.
 	const actorVerdict = verifyActorGeneration(host.team, actor, actorGeneration);
 	if (!actorVerdict.ok) {
-		return { ok: false, status: "blocked", message: actorVerdict.reason ?? "update_task refused" };
+		return { ok: false, status: "blocked", message: actorVerdict.reason ?? "update_wf refused" };
 	}
 	if (record.target !== "boss" && host.isPaused) {
 		return { ok: false, status: "blocked", message: "The team is paused; call resume before editing member tasks." };
@@ -133,7 +133,7 @@ export async function updateTaskForHost(
 			const liveTeam = host.reload();
 			const liveGeneration = verifyActorGeneration(liveTeam, actor, actorGeneration);
 			if (!liveGeneration.ok) {
-				refusedMessage = liveGeneration.reason ?? "update_task refused";
+				refusedMessage = liveGeneration.reason ?? "update_wf refused";
 				throw new Error(refusedMessage);
 			}
 			const liveVerdict = authorize(liveTeam, {
@@ -143,7 +143,7 @@ export async function updateTaskForHost(
 				assignerDepartment: rec.assignerDepartment,
 			});
 			if (!liveVerdict.ok) {
-				refusedMessage = liveVerdict.reason ?? "update_task refused";
+				refusedMessage = liveVerdict.reason ?? "update_wf refused";
 				throw new Error(refusedMessage);
 			}
 			if (rec.state === "pending_review") {
@@ -160,7 +160,7 @@ export async function updateTaskForHost(
 				}
 			}
 			if (rec.readOnly && hasWriteScopeEntries(patch.writeScope)) {
-				refusedMessage = "update_task cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
+				refusedMessage = "update_wf cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
 				throw new Error(refusedMessage);
 			}
 			const merged = mergeTaskBrief(rec.text, patch, rec.brief);

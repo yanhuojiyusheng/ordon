@@ -705,7 +705,7 @@ export function assertUnregisteredDone(
 		`Must declare body is delivery content only: ${text}`,
 	).toBeTruthy();
 	expect(
-		!text.includes("finish_task({ taskId:"),
+		!text.includes("finish_wf({ wfId:"),
 		`When unregistered, doneHint must not appear: ${text}`,
 	).toBeTruthy();
 	if (extraText !== undefined) {

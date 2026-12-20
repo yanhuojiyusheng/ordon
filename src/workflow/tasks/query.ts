@@ -604,7 +604,7 @@ export function getTaskTextForHost(
 			}
 		}
 		if (section === "assigned" && options.section === undefined && allRecords.some((r) => r.plan?.steps.length)) {
-			parts.push('Team-wide plan tree: get_task({ section: "plan" })');
+			parts.push('Team-wide plan tree: get_wf({ section: "plan" })');
 		}
 	}
 	return parts.join("\n\n");

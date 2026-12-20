@@ -74,25 +74,25 @@ export async function createTaskForHost(
 	// // `formatTaskBrief()` already produces non-empty text as soon as one contract field exists, so zero-width characters are checked via `hasVisibleText`.
 	if (!reviewOfId && !independent && !hasVisibleText(text)) throw new Error("task text cannot be empty");
 	if (reviewOfId && followUpOfId) {
-		throw new Error("create_task cannot combine reviewOf with followUpOf; pick one linkage.");
+		throw new Error("create_wf cannot combine reviewOf with followUpOf; pick one linkage.");
 	}
 	if (independent && (reviewOfId || followUpOfId)) {
-		throw new Error("create_task cannot combine independent: true with reviewOf or followUpOf — independent acceptance runs clean-room without inheriting prior review verdicts or fix suggestions.");
+		throw new Error("create_wf cannot combine independent: true with reviewOf or followUpOf — independent acceptance runs clean-room without inheriting prior review verdicts or fix suggestions.");
 	}
 	if (findingRef && !followUpOfId) {
-		throw new Error("create_task findingRef requires followUpOf.");
+		throw new Error("create_wf findingRef requires followUpOf.");
 	}
 	if (closeSource && !followUpOfId) {
-		throw new Error("create_task closeSource: true requires followUpOf.");
+		throw new Error("create_wf closeSource: true requires followUpOf.");
 	}
 	if (reviewOfId && dependsOn && dependsOn.length > 0) {
-		throw new Error("create_task cannot combine reviewOf with dependsOn — pass reviewOf once the subject is in pending_review, or use dependsOn with condition \"delivered\" on a readOnly review task.");
+		throw new Error("create_wf cannot combine reviewOf with dependsOn — pass reviewOf once the subject is in pending_review, or use dependsOn with condition \"delivered\" on a readOnly review task.");
 	}
 	if (brief?.readOnly && brief?.isolate) {
-		throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
+		throw new Error("create_wf cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 	}
 	if (brief?.readOnly && hasWriteScopeEntries(brief.writeScope)) {
-		throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
+		throw new Error("create_wf cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 	}
 	const checkedContextMode = parseContextModeStrict(brief?.contextMode);
 	if (!checkedContextMode.ok) {
@@ -127,17 +127,17 @@ export async function createTaskForHost(
 	let reviewOfVersion: number | undefined;
 	if (independent) {
 		if (resolved === "boss") {
-			throw new Error("create_task cannot set independent: true when creating a boss root task.");
+			throw new Error("create_wf cannot set independent: true when creating a boss root task.");
 		}
 		if (brief?.isolate) {
-			throw new Error("create_task with independent: true is always read-only and cannot set isolate: true.");
+			throw new Error("create_wf with independent: true is always read-only and cannot set isolate: true.");
 		}
 		if (hasWriteScopeEntries(brief?.writeScope)) {
-			throw new Error("create_task with independent: true is always read-only and cannot set writeScope.");
+			throw new Error("create_wf with independent: true is always read-only and cannot set writeScope.");
 		}
 		if (brief?.contextMode === "continue") {
 			throw new Error(
-				'create_task cannot combine independent: true with contextMode: "continue" — independent acceptance runs clean-room and must reset the explorer session context.',
+				'create_wf cannot combine independent: true with contextMode: "continue" — independent acceptance runs clean-room and must reset the explorer session context.',
 			);
 		}
 		hooks.reload();
@@ -265,13 +265,13 @@ export async function createTaskForHost(
 	}
 	if (reviewOfId) {
 		if (resolved === "boss") {
-			throw new Error("create_task cannot set reviewOf when creating a boss root task.");
+			throw new Error("create_wf cannot set reviewOf when creating a boss root task.");
 		}
 		if (brief?.isolate) {
-			throw new Error("create_task with reviewOf is always read-only and cannot set isolate: true.");
+			throw new Error("create_wf with reviewOf is always read-only and cannot set isolate: true.");
 		}
 		if (hasWriteScopeEntries(brief?.writeScope)) {
-			throw new Error("create_task with reviewOf is always read-only and cannot set writeScope.");
+			throw new Error("create_wf with reviewOf is always read-only and cannot set writeScope.");
 		}
 		hooks.reload();
 		hooks.reloadAssignedTasks();
@@ -366,7 +366,7 @@ export async function createTaskForHost(
 	let closeSourceCandidateId: string | undefined;
 	if (followUpOfId) {
 		if (resolved === "boss") {
-			throw new Error("create_task cannot set followUpOf when creating a boss root task.");
+			throw new Error("create_wf cannot set followUpOf when creating a boss root task.");
 		}
 		hooks.reload();
 		hooks.reloadAssignedTasks();

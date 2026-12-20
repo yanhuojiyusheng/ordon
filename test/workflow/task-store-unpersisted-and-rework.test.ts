@@ -413,7 +413,7 @@ it("task-ledger-persist/I3-Receipt registration not persisted: body delivered as
 				`The description must include reason: ${text}`,
 			).toBeTruthy();
 			expect(
-				!text.includes("finish_task({ taskId:"),
+				!text.includes("finish_wf({ wfId:"),
 				`When unregistered, doneHint must not appear: ${text}`,
 			).toBeTruthy();
 			expect(

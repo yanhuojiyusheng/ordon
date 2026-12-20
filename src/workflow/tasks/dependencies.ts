@@ -177,7 +177,7 @@ export interface DependencyBlockedNotice {
 
 /** Notify a waiting task's assigner that its upstream dependency is blocked (boss/user via announcement, members via receipt). */
 export function notifyDependencyBlockedForHost(host: RuntimeHost, notice: DependencyBlockedNotice): void {
-	const text = `[steward] Dependent task ${notice.taskId} (${host.codenameOf(notice.target)}) is blocked: ${notice.reason}. Rework the upstream task or cancel ${notice.taskId} with finish_task({ taskId: "${notice.taskId}", outcome: "cancelled" }).`;
+	const text = `[steward] Dependent task ${notice.taskId} (${host.codenameOf(notice.target)}) is blocked: ${notice.reason}. Rework the upstream task or cancel ${notice.taskId} with finish_wf({ wfId: "${notice.taskId}", outcome: "cancelled" }).`;
 	if (notice.assigner === "boss" || notice.assigner === "user") {
 		host.announceToBoss(text, false, {
 			taskId: notice.taskId,

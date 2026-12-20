@@ -689,11 +689,11 @@ export async function insertTaskForHost(
 	host.reload();
 	if (!text.trim()) throw new Error("task body cannot be empty");
 	if (opts.readOnly && opts.isolate) {
-		throw new Error("create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
+		throw new Error("create_wf cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 	}
 	const incomingWriteScope = normalizeWriteScopeStrict(opts.writeScope ?? opts.brief?.writeScope);
 	if (opts.readOnly && incomingWriteScope.length > 0) {
-		throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
+		throw new Error("create_wf cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 	}
 	const normalizedDeps = normalizeTaskDependenciesStrict(opts.dependsOn ?? opts.brief?.dependsOn);
 	const checkedContextMode = parseContextModeStrict(opts.contextMode);
@@ -709,7 +709,7 @@ export async function insertTaskForHost(
 	const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
 	if (isSelfBoss) {
 		if (normalizedDeps?.length) {
-			throw new Error("create_task cannot set dependsOn when creating a boss root task.");
+			throw new Error("create_wf cannot set dependsOn when creating a boss root task.");
 		}
 		if (opts.assigner && opts.assigner !== "boss") {
 			throw new Error("Refused: tasks cannot be created for boss; use report to brief a superior");
@@ -864,7 +864,7 @@ export async function insertTaskForHost(
 			}
 			// Same-name rehire guard: the roster is re-read inside the ledger write, so a dispatch composed by the previous generation cannot land.
 			const liveActor = verifyActorGeneration(host.reload(), opts.assigner ?? "boss", opts.actorGeneration);
-			if (!liveActor.ok) throw new Error(liveActor.reason ?? "create_task refused");
+			if (!liveActor.ok) throw new Error(liveActor.reason ?? "create_wf refused");
 			if (activeRuns.some((task) => task.taskId === taskId)) throw new Error(`Task ${taskId} already exists`);
 			if (host.hasPausedTask(pendingTask.target, activeRuns)) {
 				throw new Error(`${pendingTask.target} still has a paused task; go back to the original Pi session and say "continue".`);

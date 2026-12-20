@@ -934,7 +934,8 @@ it("finish_task({ merge: true }): post-merge settlement failure reports the merg
 	expect(failed.message, "must disclose that the merge already landed and was not rolled back").toContain("[merge already applied]");
 expect(failed.message, "must preserve the merge receipt note").toContain("[merge] merged back into master");
 expect(failed.message, "must give the already-settled retry hint when the worktree was cleaned").toContain("the worktree is already settled");
-	expect(failed.message).toContain(`finish_task({ taskId: "${t.taskId}", outcome: "done" })`);
+	expect(failed.message).toContain(`finish_wf({ wfId: "${t.taskId}", outcome: "done" })`);
+	expect(failed.message).not.toMatch(/\b(?:create_task|update_task|finish_task|get_task)\b/);
 	// Git was not rolled back: the merged file is on master and the task row is still open.
 	expect(readFileSync(join(dir, "post-fail.ts"), "utf8")).toBe("export const postFail = true;\n");
 	expect(rt.assignedTasks.has(t.taskId), "settlement failure keeps the task open for retry").toBe(true);

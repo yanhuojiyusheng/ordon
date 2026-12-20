@@ -104,9 +104,9 @@ export function activeReviewRefusalMessage(
 			? `Cannot mark task ${subjectId} done while a formal review of this version is still active or queued (${listed});`
 			: `Cannot send task ${subjectId} back for rework while a formal review of this version is still active or queued (${listed});`;
 	const cancelReview = reviews[0]
-		? `cancel the review task first with finish_task({ taskId: "${reviews[0].taskId}", outcome: "cancelled" })`
-		: "cancel the linked review task first with finish_task({ outcome: \"cancelled\" })";
-	return `${lead} wait for the review to finish, ${cancelReview}, or cancel this task with finish_task({ taskId: "${subjectId}", outcome: "cancelled" }).`;
+		? `cancel the review task first with finish_wf({ wfId: "${reviews[0].taskId}", outcome: "cancelled" })`
+		: "cancel the linked review task first with finish_wf({ outcome: \"cancelled\" })";
+	return `${lead} wait for the review to finish, ${cancelReview}, or cancel this task with finish_wf({ wfId: "${subjectId}", outcome: "cancelled" }).`;
 }
 
 /** Clean up the half-written tmp of a persisted report (called when rename fails or another in-process publish fails); a deletion failure does not affect finish/delivery semantics. */
