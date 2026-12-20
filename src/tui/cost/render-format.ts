@@ -31,12 +31,29 @@ export function fmtUsd(cost: number): string {
 /** Unified token count formatting: exact integer under 10k, compact k/M/B above. */
 export function fmtTok(tokens: number): string {
 	const n = Math.max(0, Math.round(tokens));
-	if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
-	if (n >= 10_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-	if (n >= 100_000) return `${Math.round(n / 1_000)}k`;
-	if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`;
-	return String(n);
+	if (Number.isNaN(n)) return String(n);
+	if (n < 10_000) return String(n);
+	if (n < 100_000) {
+		const tenths = Math.round(n / 100);
+		return tenths >= 1_000 ? `${Math.round(n / 1_000)}k` : `${(tenths / 10).toFixed(1)}k`;
+	}
+	if (n < 1_000_000) {
+		const k = Math.round(n / 1_000);
+		return k >= 1_000 ? `${(Math.round(n / 100_000) / 10).toFixed(1)}M` : `${k}k`;
+	}
+	if (n < 10_000_000) {
+		const hundredths = Math.round(n / 10_000);
+		return hundredths >= 1_000
+			? `${(Math.round(n / 100_000) / 10).toFixed(1)}M`
+			: `${(hundredths / 100).toFixed(2)}M`;
+	}
+	if (n < 1_000_000_000) {
+		const tenths = Math.round(n / 100_000);
+		return tenths >= 10_000
+			? `${(Math.round(n / 10_000_000) / 100).toFixed(2)}B`
+			: `${(tenths / 10).toFixed(1)}M`;
+	}
+	return `${(Math.round(n / 10_000_000) / 100).toFixed(2)}B`;
 }
 
 export function fmtRate(rate: number | undefined): string {
