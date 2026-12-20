@@ -154,6 +154,58 @@ it("guard allows unrelated GIT_CONFIG_* environment entries and plain git status
 	}
 });
 
+it("guard blocks GIT_CONFIG_* aliases inherited across compound segments", () => {
+	const commands = [
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'\ngit p",
+		"export GIT_CONFIG_COUNT=1; export GIT_CONFIG_KEY_0=alias.p; export GIT_CONFIG_VALUE_0='!git push'; git p",
+		"declare -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"typeset -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"local GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"f() { local GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p; }",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"GIT_CONFIG_COUNT=1\nGIT_CONFIG_KEY_0=alias.p\nGIT_CONFIG_VALUE_0='!git push'\ngit p",
+		'export GIT_CONFIG_PARAMETERS="\'alias.p\'=\'!git push\'"; git p',
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=alias.q GIT_CONFIG_VALUE_1=push; git q",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard keeps fail-closed checks for inherited GIT_CONFIG_* alias state", () => {
+	const commands = [
+		"export GIT_CONFIG_COUNT=1; git p",
+		"export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$KEY GIT_CONFIG_VALUE_0='!git push'; git p",
+		'export GIT_CONFIG_PARAMETERS="$PARAMS"; git p',
+		"declare -x GIT_CONFIG_COUNT=$(echo 1) GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; git p",
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; unset -f GIT_CONFIG_KEY_0; git p",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard allows inherited GIT_CONFIG_* unrelated config and cleared aliases", () => {
+	const commands = [
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat; git status",
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat\ngit status",
+		"declare -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat; git status",
+		"typeset -x GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat; git status",
+		"local GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat; git status",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat; git status",
+		"export GIT_CONFIG_COUNT=0; git status",
+		'export GIT_CONFIG_PARAMETERS="\'core.pager\'=\'cat\'"; git status',
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git status",
+		"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push'; unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0; git p",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push' echo ok; git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guarded call sites reject inline alias git push bypasses", () => {
 	for (const check of [
 		"git -c alias.p=push p",

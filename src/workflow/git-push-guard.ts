@@ -243,11 +243,11 @@ function extractBacktickSubstitution(input: string, from: number): { inner: stri
 function scanShell(input: string): {
 	segments: string[];
 	pipedSegments: boolean[];
-	substitutions: Array<{ body: string; process: boolean }>;
+	substitutions: Array<{ body: string; process: boolean; segmentIndex: number }>;
 } {
 	const segments: string[] = [];
 	const pipedSegments: boolean[] = [];
-	const substitutions: Array<{ body: string; process: boolean }> = [];
+	const substitutions: Array<{ body: string; process: boolean; segmentIndex: number }> = [];
 	const pendingHeredocs: HeredocSpec[] = [];
 	let current = "";
 	let nextPiped = false;
@@ -308,7 +308,7 @@ function scanShell(input: string): {
 		}
 		if (ch === "$" && next === "(") {
 			const found = extractParenSubstitution(input, i + 2);
-			substitutions.push({ body: found.inner, process: false });
+			substitutions.push({ body: found.inner, process: false, segmentIndex: segments.length });
 			current += SUBSTITUTION_PLACEHOLDER;
 			atWordStart = false;
 			i = found.end - 1;
@@ -318,7 +318,7 @@ function scanShell(input: string): {
 			// Process substitution (`<(cmd)` / `>(cmd)`) runs its body only outside quotes; inside "..." it is literal text.
 			// Its output is a stream/file path, not command text, so keep a distinct marker token for fail-closed shell checks.
 			const found = extractParenSubstitution(input, i + 2);
-			substitutions.push({ body: found.inner, process: true });
+			substitutions.push({ body: found.inner, process: true, segmentIndex: segments.length });
 			current += ` ${PROCESS_SUBSTITUTION_MARK} `;
 			atWordStart = false;
 			i = found.end - 1;
@@ -326,7 +326,7 @@ function scanShell(input: string): {
 		}
 		if (ch === "`") {
 			const found = extractBacktickSubstitution(input, i + 1);
-			substitutions.push({ body: found.inner, process: false });
+			substitutions.push({ body: found.inner, process: false, segmentIndex: segments.length });
 			current += SUBSTITUTION_PLACEHOLDER;
 			atWordStart = false;
 			i = found.end - 1;
@@ -370,7 +370,7 @@ function scanShell(input: string): {
 					const consumed = consumeHeredocBody(input, bodyPos, spec);
 					if (!spec.quoted) {
 						for (const sub of extractUnquotedHeredocSubstitutions(consumed.body)) {
-							substitutions.push({ body: sub, process: false });
+							substitutions.push({ body: sub, process: false, segmentIndex: segments.length - 1 });
 						}
 					}
 					bodyPos = consumed.end;
@@ -817,6 +817,73 @@ function recordGitEnvAssignment(env: GitEnvConfig, assignment: ParsedEnvAssignme
 	if (GIT_CONFIG_ENV_RE.test(assignment.name)) {
 		env.set(assignment.name, { value: assignment.value, dynamic: assignment.dynamic });
 	}
+}
+
+const ENV_DECLARATION_BUILTINS = new Set(["export", "declare", "typeset", "local"]);
+
+/**
+ * Apply a shell segment that mutates the parent shell's exported `GIT_CONFIG_*` environment (`export` / `declare` /
+ * `typeset` / `local`, a standalone assignment segment, or `unset`) to `env`, returning whether the segment was
+ * consumed as such a mutation. Plain prefix assignments on a command are not propagated across segments.
+ */
+function applyInheritedGitEnvSegment(tokens: readonly string[], env: GitEnvConfig): boolean {
+	let start = 0;
+	while (start < tokens.length) {
+		const token = tokens[start]!;
+		if (SHELL_KEYWORDS.has(token)) {
+			start++;
+			continue;
+		}
+		if (token === "function") {
+			start += start + 1 < tokens.length ? 2 : 1;
+			continue;
+		}
+		if (
+			/^[A-Za-z_][A-Za-z0-9_]*$/.test(token) &&
+			tokens[start + 1] === "(" &&
+			tokens[start + 2] === ")"
+		) {
+			start += 3;
+			continue;
+		}
+		break;
+	}
+	if (start >= tokens.length) return false;
+	const assignments: ParsedEnvAssignment[] = [];
+	for (let index = start; index < tokens.length; index++) {
+		const assignment = parseEnvAssignment(tokens[index]!);
+		if (!assignment) {
+			assignments.length = 0;
+			break;
+		}
+		assignments.push(assignment);
+	}
+	if (assignments.length > 0) {
+		for (const assignment of assignments) recordGitEnvAssignment(env, assignment);
+		return true;
+	}
+	const head = stripVarMarks(tokens[start]!);
+	if (ENV_DECLARATION_BUILTINS.has(head)) {
+		for (let index = start + 1; index < tokens.length; index++) {
+			const arg = tokens[index]!;
+			if (arg === "--" || (arg.startsWith("-") && arg.length > 1)) continue;
+			const assignment = parseEnvAssignment(arg);
+			if (assignment) recordGitEnvAssignment(env, assignment);
+		}
+		return true;
+	}
+	if (head === "unset") {
+		const args = tokens.slice(start + 1);
+		// `unset -f` targets functions only; leave exported variables untouched. Dynamic names fail closed by keeping the entries.
+		if (args.some((arg) => arg.startsWith("-") && !arg.startsWith("--") && arg.slice(1).includes("f"))) return true;
+		for (const arg of args) {
+			if (arg === "--" || (arg.startsWith("-") && arg.length > 1) || isDynamicToken(arg)) continue;
+			const name = stripVarMarks(arg);
+			if (GIT_CONFIG_ENV_RE.test(name)) env.delete(name);
+		}
+		return true;
+	}
+	return false;
 }
 
 /**
@@ -1654,20 +1721,24 @@ function envSplitPayloadRunsPush(
 function commandContainsGitPush(input: string, depth = 0, inheritedGitEnv?: GitEnvConfig): boolean {
 	if (depth > MAX_COMMAND_NESTING_DEPTH) return true;
 	const { segments, pipedSegments, substitutions } = scanShell(input);
-	for (const substitution of substitutions) {
-		if (commandContainsGitPush(substitution.body, depth + 1, inheritedGitEnv)) return true;
-	}
-	for (const segment of segments) {
+	const segmentEnv: GitEnvConfig = new Map(inheritedGitEnv);
+	const restored = restoreSubstitutionPlaceholders(segments, substitutions);
+	for (let index = 0; index < restored.length; index++) {
+		for (const substitution of substitutions) {
+			if (substitution.segmentIndex === index && commandContainsGitPush(substitution.body, depth + 1, segmentEnv)) {
+				return true;
+			}
+		}
+		const segment = segments[index]!;
 		if (
 			/(?:^|\s)GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)=\S*/.test(segment) &&
 			segment.includes(SUBSTITUTION_PLACEHOLDER)
 		) {
 			return true;
 		}
-	}
-	const restored = restoreSubstitutionPlaceholders(segments, substitutions);
-	for (let index = 0; index < restored.length; index++) {
-		if (tokensRunGitPush(tokenizeSegment(restored[index]!), pipedSegments[index] === true, depth, true, inheritedGitEnv)) return true;
+		const tokens = tokenizeSegment(restored[index]!);
+		if (applyInheritedGitEnvSegment(tokens, segmentEnv)) continue;
+		if (tokensRunGitPush(tokens, pipedSegments[index] === true, depth, true, segmentEnv)) return true;
 	}
 	return false;
 }
