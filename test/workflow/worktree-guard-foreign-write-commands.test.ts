@@ -386,3 +386,66 @@ describe("worktree-guard: noclobber redirects", () => {
 		}
 	});
 });
+
+describe("worktree-guard: sed/curl/wget/git clone/apply cross-worktree writes", () => {
+	it("blocks foreign writes and allows read-only or own-worktree commands", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`sed 'w ${repo}/f' /dev/null`,
+			`sed -e 's/a/b/w ${repo}/f' /dev/null`,
+			`sed -e's/a/b/w ${repo}/f' /dev/null`,
+			`sed --expression 's/a/b/w ${repo}/f' /dev/null`,
+			`sed 'W ${repo}/f' /dev/null`,
+			`curl -o "${repo}/f" https://x`,
+			`curl -o"${repo}/f" https://x`,
+			`curl --output="${repo}/f" https://x`,
+			`curl --output "${repo}/f" https://x`,
+			`curl -sSLo "${repo}/f" https://x`,
+			`wget -O "${repo}/f" https://x`,
+			`wget -O"${repo}/f" https://x`,
+			`wget --output-document="${repo}/f" https://x`,
+			`wget --output-document "${repo}/f" https://x`,
+			`wget -P "${repo}/dir" https://x`,
+			`wget --directory-prefix="${repo}/dir" https://x`,
+			`wget --directory-prefix "${repo}/dir" https://x`,
+			`git clone https://example.com/repo.git "${repo}/dir"`,
+			`git clone -b main https://example.com/repo.git "${repo}/dir"`,
+			`git apply --directory="${repo}" patch.diff`,
+			`git apply --directory "${repo}" patch.diff`,
+			`git apply -p1 --directory="${repo}" patch.diff`,
+			`git apply -p 1 --directory "${repo}" patch.diff`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected cross-worktree write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`sed 's/a/b/g' "${repo}/README.md"`,
+			`sed 'w local.txt' input.txt`,
+			`sed -n '/foo/p' "${repo}/README.md"`,
+			`curl https://x`,
+			`curl -o out.txt https://x`,
+			`curl --output out.txt https://x`,
+			`wget -O out.txt https://x`,
+			`wget --output-document=out.txt https://x`,
+			`wget -P outdir https://x`,
+			`git clone https://example.com/repo.git`,
+			`git clone https://example.com/repo.git sub`,
+			`git apply patch.diff`,
+			`git apply -p1 patch.diff`,
+			`git apply --directory=src patch.diff`,
+			`git apply --directory src patch.diff`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe/own-worktree command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

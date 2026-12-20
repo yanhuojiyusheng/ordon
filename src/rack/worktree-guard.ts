@@ -2700,6 +2700,45 @@ function tokensMutateForeignGit(
 	// Inside an isolated worktree, `git worktree <add|remove|move|prune|lock|unlock|repair>` mutates repo-wide worktree state across siblings even without `-C`.
 	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs))
 		return true;
+	const subRaw = raw?.slice(subIdx + 1);
+	if (sub?.toLowerCase() === "clone") {
+		const cloneTarget = parseGitCloneTargetDirectory(subArgs, subRaw, ctx);
+		if (cloneTarget?.unresolved) return true;
+		if (cloneTarget?.value !== undefined) {
+			const target = isAbsolute(cloneTarget.value)
+				? cloneTarget.value
+				: resolve(gitCwd, cloneTarget.value);
+			if (
+				isForeignRepoPath(
+					target,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
+		}
+	}
+	if (sub?.toLowerCase() === "apply") {
+		for (const target of gitApplyDirectoryTargets(subArgs, subRaw, ctx)) {
+			if (target.unresolved) return true;
+			if (target.value === undefined) continue;
+			const dir = isAbsolute(target.value)
+				? target.value
+				: resolve(gitCwd, target.value);
+			if (
+				isForeignRepoPath(
+					dir,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
+		}
+	}
 	const targetsForeign =
 		unresolvedTargetDir ||
 		targetDirs.some((dir) =>
@@ -3011,6 +3050,29 @@ function tokensMutateForeignFiles(
 	}
 	if (cmd === "sed" || cmd === "perl") {
 		const parsed = parseSedPerlArgs(cmd, rest);
+		if (cmd === "sed") {
+			for (const script of parsed.scripts) {
+				const resolvedScript = resolveWordText(
+					raw?.[script.index],
+					rest[script.index]!,
+					ctx,
+				);
+				if (resolvedScript === undefined) return true;
+				const scriptText = resolvedScript.slice(script.prefixLength);
+				for (const target of sedScriptWriteTargets(scriptText)) {
+					if (
+						isForeignRepoPath(
+							target,
+							currentCwd,
+							baseCwd,
+							repoRoot,
+							ownWorktreesDir,
+						)
+					)
+						return true;
+				}
+			}
+		}
 		if (!parsed.inPlace) return false;
 		for (let k = 0; k < parsed.operandIndices.length; k++) {
 			const idx = parsed.operandIndices[k]!;
@@ -3020,6 +3082,27 @@ function tokensMutateForeignFiles(
 			if (
 				isForeignRepoPath(
 					resolved,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
+		}
+		return false;
+	}
+	if (cmd === "curl" || cmd === "wget") {
+		const targets =
+			cmd === "curl"
+				? curlOutputTargets(rest, raw, ctx)
+				: wgetOutputTargets(rest, raw, ctx);
+		for (const target of targets) {
+			if (target.unresolved) return true;
+			if (
+				target.value !== undefined &&
+				isForeignRepoPath(
+					target.value,
 					currentCwd,
 					baseCwd,
 					repoRoot,
@@ -3174,6 +3257,12 @@ const PERL_SHORT_OPTS_WITH_ARG = new Set(["e", "E", "F", "I", "M", "m"]);
 const SED_LONG_OPTS_WITH_ARG = new Set(["--expression", "--file", "--line-length"]);
 
 /** Parse sed/perl options enough to detect in-place edits without misreading option arguments as flags. */
+interface SedScriptSource {
+	text: string;
+	index: number;
+	prefixLength: number;
+}
+
 function parseSedPerlArgs(
 	cmd: "sed" | "perl",
 	rest: string[],
@@ -3182,12 +3271,14 @@ function parseSedPerlArgs(
 	operands: string[];
 	operandIndices: number[];
 	programProvided: boolean;
+	scripts: SedScriptSource[];
 } {
 	let inPlace = false;
 	let programProvided = false;
 	let endOpts = false;
 	const operands: string[] = [];
 	const operandIndices: number[] = [];
+	const scripts: SedScriptSource[] = [];
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (endOpts) {
@@ -3205,14 +3296,28 @@ function parseSedPerlArgs(
 				arg.startsWith("--in-place=") ||
 				(cmd === "sed" && matchLongDirOption(arg, "--in-place", 3).matched);
 			if (sedInPlace) inPlace = true;
-			if (
-				cmd === "sed" &&
-				(arg === "--expression" ||
-					arg.startsWith("--expression=") ||
-					arg === "--file" ||
-					arg.startsWith("--file="))
-			) {
+			if (cmd === "sed" && arg === "--expression") {
 				programProvided = true;
+				const script = rest[i + 1];
+				if (script !== undefined) {
+					scripts.push({ text: script, index: i + 1, prefixLength: 0 });
+					i += 1;
+				}
+				continue;
+			}
+			if (cmd === "sed" && arg.startsWith("--expression=")) {
+				programProvided = true;
+				scripts.push({
+					text: arg.slice("--expression=".length),
+					index: i,
+					prefixLength: "--expression=".length,
+				});
+				continue;
+			}
+			if (cmd === "sed" && (arg === "--file" || arg.startsWith("--file="))) {
+				programProvided = true;
+				if (arg === "--file" && i + 1 < rest.length) i += 1;
+				continue;
 			}
 			if (
 				!sedInPlace &&
@@ -3244,6 +3349,16 @@ function parseSedPerlArgs(
 			if (takesArg) {
 				if (opt === "e" || opt === "E" || (cmd === "sed" && opt === "f"))
 					programProvided = true;
+				if (cmd === "sed" && opt === "e") {
+					const attached = arg.slice(j + 1);
+					if (attached) {
+						scripts.push({ text: attached, index: i, prefixLength: j + 1 });
+					} else if (i + 1 < rest.length) {
+						scripts.push({ text: rest[i + 1]!, index: i + 1, prefixLength: 0 });
+						i += 1;
+					}
+					break;
+				}
 				if (j === arg.length - 1) i += 1;
 				break;
 			}
@@ -3262,7 +3377,364 @@ function parseSedPerlArgs(
 			}
 		}
 	}
-	return { inPlace, operands, operandIndices, programProvided };
+	if (cmd === "sed" && !programProvided && operands.length > 0) {
+		scripts.push({ text: operands[0]!, index: operandIndices[0]!, prefixLength: 0 });
+	}
+	return { inPlace, operands, operandIndices, programProvided, scripts };
+}
+
+function skipSedDelimited(script: string, start: number, delim: string): number {
+	let i = start;
+	while (i < script.length) {
+		if (script[i] === "\\" && i + 1 < script.length) {
+			i += 2;
+			continue;
+		}
+		if (script[i] === delim) return i + 1;
+		i += 1;
+	}
+	return i;
+}
+
+function skipSedAddress(script: string, start: number): number {
+	const ch = script[start];
+	if (!ch) return start;
+	if (ch === "$") return start + 1;
+	if (/[0-9]/.test(ch)) {
+		let i = start + 1;
+		while (i < script.length && /[0-9]/.test(script[i]!)) i += 1;
+		return i;
+	}
+	if (ch === "/") return skipSedDelimited(script, start + 1, "/");
+	if (ch === "\\" && start + 1 < script.length) {
+		return skipSedDelimited(script, start + 2, script[start + 1]!);
+	}
+	return start;
+}
+
+/** Extract filenames written by sed `w`/`W` commands, including `s///w file` flags. */
+function sedScriptWriteTargets(script: string): string[] {
+	const targets: string[] = [];
+	let i = 0;
+	const skipSpaces = () => {
+		while (i < script.length && (script[i] === " " || script[i] === "\t")) i += 1;
+	};
+	const skipToSeparator = () => {
+		while (i < script.length && script[i] !== "\n" && script[i] !== ";") i += 1;
+	};
+	while (i < script.length) {
+		while (
+			i < script.length &&
+			(script[i] === " " ||
+				script[i] === "\t" ||
+				script[i] === ";" ||
+				script[i] === "\n" ||
+				script[i] === "\r")
+		)
+			i += 1;
+		if (i >= script.length) break;
+		if (script[i] === "#") {
+			while (i < script.length && script[i] !== "\n") i += 1;
+			continue;
+		}
+		const addressEnd = skipSedAddress(script, i);
+		if (addressEnd > i) {
+			i = addressEnd;
+			if (script[i] === "~" || script[i] === "+") {
+				i += 1;
+				while (i < script.length && /[0-9]/.test(script[i]!)) i += 1;
+			}
+			skipSpaces();
+			if (script[i] === ",") {
+				i += 1;
+				skipSpaces();
+				const secondEnd = skipSedAddress(script, i);
+				if (secondEnd > i) {
+					i = secondEnd;
+					if (script[i] === "~" || script[i] === "+") {
+						i += 1;
+						while (i < script.length && /[0-9]/.test(script[i]!)) i += 1;
+					}
+				}
+				skipSpaces();
+			}
+			if (script[i] === "!") {
+				i += 1;
+				skipSpaces();
+			}
+		} else {
+			skipSpaces();
+			if (script[i] === "!") {
+				i += 1;
+				skipSpaces();
+			}
+		}
+		if (i >= script.length) break;
+		const command = script[i]!;
+		if (command === "w" || command === "W") {
+			i += 1;
+			const start = i;
+			skipToSeparator();
+			const target = script.slice(start, i).trim();
+			if (target) targets.push(target);
+			continue;
+		}
+		if (command === "s") {
+			const delim = script[i + 1];
+			if (!delim) {
+				i += 1;
+				continue;
+			}
+			let pos = skipSedDelimited(script, i + 2, delim);
+			pos = skipSedDelimited(script, pos, delim);
+			i = pos;
+			const flagsStart = i;
+			skipToSeparator();
+			const flags = script.slice(flagsStart, i);
+			const writeFlag = flags.indexOf("w");
+			if (writeFlag >= 0) {
+				const target = flags.slice(writeFlag + 1).trim();
+				if (target) targets.push(target);
+			}
+			continue;
+		}
+		if (command === "y") {
+			const delim = script[i + 1];
+			if (!delim) {
+				i += 1;
+				continue;
+			}
+			let pos = skipSedDelimited(script, i + 2, delim);
+			pos = skipSedDelimited(script, pos, delim);
+			i = pos;
+			skipToSeparator();
+			continue;
+		}
+		if (command === "{" || command === "}") {
+			i += 1;
+			continue;
+		}
+		if (command === "a" || command === "i" || command === "c") {
+			while (i < script.length && script[i] !== "\n") i += 1;
+			continue;
+		}
+		i += 1;
+		skipToSeparator();
+	}
+	return targets;
+}
+
+interface ResolvedOptionTarget {
+	unresolved: boolean;
+	value?: string;
+}
+
+function resolveOptionTarget(
+	rawWord: ShellWord | undefined,
+	fallback: string,
+	ctx: ShellVarContext | undefined,
+	prefixLength: number,
+): ResolvedOptionTarget {
+	const resolved = resolveWordText(rawWord, fallback, ctx);
+	if (resolved === undefined) return { unresolved: true };
+	return { unresolved: false, value: resolved.slice(prefixLength) };
+}
+
+const CURL_SHORT_OPTS_WITH_ARG = new Set([
+	"A", "b", "c", "C", "d", "D", "e", "E", "F", "H", "K", "m", "P", "Q", "r", "t", "T", "u", "U", "w", "x", "X", "y", "Y", "z",
+]);
+
+function curlOutputTargets(
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const targets: ResolvedOptionTarget[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (arg === "--") break;
+		if (arg === "--output") {
+			const next = rest[i + 1];
+			if (next !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+				i += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("--output=")) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output=".length));
+			continue;
+		}
+		if (arg.startsWith("--")) continue;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		const chars = arg.slice(1);
+		for (let j = 0; j < chars.length; j++) {
+			const ch = chars[j]!;
+			if (ch === "o") {
+				const attached = chars.slice(j + 1);
+				if (attached) {
+					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, j + 2));
+				} else if (i + 1 < rest.length) {
+					targets.push(resolveOptionTarget(raw?.[i + 1], rest[i + 1]!, ctx, 0));
+					i += 1;
+				}
+				break;
+			}
+			if (CURL_SHORT_OPTS_WITH_ARG.has(ch)) break;
+		}
+	}
+	return targets;
+}
+
+const WGET_SHORT_OPTS_WITH_ARG = new Set([
+	"a", "e", "i", "o", "t", "T", "w", "Q", "U", "l", "A", "R", "D", "I", "X", "B",
+]);
+
+function wgetOutputTargets(
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const targets: ResolvedOptionTarget[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (arg === "--") break;
+		if (arg === "--output-document" || arg === "--directory-prefix") {
+			const next = rest[i + 1];
+			if (next !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+				i += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("--output-document=")) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output-document=".length));
+			continue;
+		}
+		if (arg.startsWith("--directory-prefix=")) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--directory-prefix=".length));
+			continue;
+		}
+		if (arg.startsWith("--")) continue;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		const chars = arg.slice(1);
+		for (let j = 0; j < chars.length; j++) {
+			const ch = chars[j]!;
+			if (ch === "O" || ch === "P") {
+				const attached = chars.slice(j + 1);
+				if (attached) {
+					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, j + 2));
+				} else if (i + 1 < rest.length) {
+					targets.push(resolveOptionTarget(raw?.[i + 1], rest[i + 1]!, ctx, 0));
+					i += 1;
+				}
+				break;
+			}
+			if (WGET_SHORT_OPTS_WITH_ARG.has(ch)) break;
+		}
+	}
+	return targets;
+}
+
+const GIT_CLONE_SHORT_OPTS_WITH_VALUE = new Set(["b", "c", "j", "o", "u"]);
+const GIT_CLONE_LONG_OPTS_WITH_VALUE = new Set([
+	"--branch",
+	"--bundle-uri",
+	"--config",
+	"--depth",
+	"--filter",
+	"--jobs",
+	"--origin",
+	"--reference",
+	"--reference-if-able",
+	"--revision",
+	"--separate-git-dir",
+	"--server-option",
+	"--shallow-exclude",
+	"--shallow-since",
+	"--template",
+	"--upload-pack",
+]);
+
+function parseGitCloneTargetDirectory(
+	args: string[],
+	rawArgs: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget | undefined {
+	let endOpts = false;
+	let positionals = 0;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			if (arg.startsWith("--")) {
+				if (arg.includes("=")) continue;
+				if (GIT_CLONE_LONG_OPTS_WITH_VALUE.has(arg)) i += 1;
+				continue;
+			}
+			const chars = arg.slice(1);
+			for (let j = 0; j < chars.length; j++) {
+				if (GIT_CLONE_SHORT_OPTS_WITH_VALUE.has(chars[j]!)) {
+					if (j === chars.length - 1) i += 1;
+					break;
+				}
+			}
+			continue;
+		}
+		positionals += 1;
+		if (positionals === 2) {
+			const resolved = resolveWordText(rawArgs?.[i], arg, ctx);
+			return resolved === undefined
+				? { unresolved: true }
+				: { unresolved: false, value: resolved };
+		}
+	}
+	return undefined;
+}
+
+const GIT_APPLY_OPTS_WITH_VALUE = new Set([
+	"-p",
+	"-C",
+	"--build-fake-ancestor",
+	"--exclude",
+	"--include",
+	"--whitespace",
+]);
+
+function gitApplyDirectoryTargets(
+	args: string[],
+	rawArgs: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const targets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg === "--directory") {
+			const next = args[i + 1];
+			if (next !== undefined) {
+				targets.push(resolveOptionTarget(rawArgs?.[i + 1], next, ctx, 0));
+				i += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("--directory=")) {
+			targets.push(resolveOptionTarget(rawArgs?.[i], arg, ctx, "--directory=".length));
+			continue;
+		}
+		if (GIT_APPLY_OPTS_WITH_VALUE.has(arg)) {
+			i += 1;
+		}
+	}
+	return targets;
 }
 
 const TAR_SHORT_OPTS_WITH_ARG = new Set(["f", "T", "X", "b", "H", "L", "N", "K", "V", "g", "I"]);
@@ -4091,7 +4563,13 @@ function awkProgramMutatesForeignPath(
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 	if (cmd === "sort") return parseSortOutputTargets(rest).length === 0;
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
-	if (cmd === "sed") return !parseSedPerlArgs("sed", rest).inPlace;
+	if (cmd === "sed") {
+		const parsed = parseSedPerlArgs("sed", rest);
+		return (
+			!parsed.inPlace &&
+			parsed.scripts.every((script) => sedScriptWriteTargets(script.text).length === 0)
+		);
+	}
 	if (cmd === "tar") return parseTarArgs(rest).listOnly;
 	if (cmd === "unzip") return parseUnzipArgs(rest).listOnly;
 	if (cmd === "find") return !rest.some((a) => FIND_WRITE_ACTIONS.has(a));
