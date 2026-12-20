@@ -1690,7 +1690,7 @@ export class RosterController {
 			!this.host.pausedTarget(actingSuperior) &&
 			this.host.team.members[actingSuperior]
 		) {
-			const notice = `[vacant-department handover reminder · "${cleanDepartment}"] Sub-department "${cleanDepartment}" currently has no manager; a message from ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} was received and stored in the handover book (${saved.id}). As acting supervisor you can appoint a new manager via dept({ action: "lead", department: "${cleanDepartment}", manager }), or handle it yourself with get_task / finish_task / rework_task.\n${item.text}`;
+			const notice = `[vacant-department handover reminder · "${cleanDepartment}"] Sub-department "${cleanDepartment}" currently has no manager; a message from ${item.from}${item.taskId ? ` (task ${item.taskId})` : ""} was received and stored in the handover book (${saved.id}). As acting supervisor you can appoint a new manager via dept({ action: "lead", department: "${cleanDepartment}", manager }), or handle it yourself with get_wf / finish_wf / create_wf.\n${item.text}`;
 			void this.host.pool.insert(actingSuperior, notice).catch(() => {});
 		}
 		if (cleanDepartment && saved) void this.deliverHandover(cleanDepartment);

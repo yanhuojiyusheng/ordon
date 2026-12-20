@@ -198,7 +198,7 @@ export async function sendTalkForHost(
 	});
 	const pendingReviewNotice =
 		pendingReviewIds.length > 0
-			? `\n[NOTE] ${target.codename} has task(s) (${pendingReviewIds.join(", ")}) in pending review (pending_review, already detached from the isolated worktree); talk only asks factual questions and will not re-attach the worktree or reactivate the task — to change code or add tests, call rework_task({ taskId: "${pendingReviewIds[0]}", text }).`
+			? `\n[NOTE] ${target.codename} has task(s) (${pendingReviewIds.join(", ")}) awaiting settlement; talk only asks factual questions and will not re-attach a worktree or start a new round — to request changes, start a rework round via create_wf({ wfId: "${pendingReviewIds[0]}", ... }).`
 			: "";
 	return {
 		ok: true,

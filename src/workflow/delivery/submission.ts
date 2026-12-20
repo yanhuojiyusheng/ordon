@@ -52,7 +52,13 @@ import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, t
 import { bumpTaskStateRevision } from "../task-store.js";
 import { readTaskVerification } from "../verification-store.js";
 import type { BufferedReceipt, WaitEventType } from "../wait-barrier.js";
-import { formatDeliverWorktreeDiffDetailed, isDepartmentWorktree, type DeliverWorktreeDiffResult } from "../worktree.js";
+import {
+	checkpointWorktreeCommit,
+	formatDeliverWorktreeDiffDetailed,
+	isDepartmentWorktree,
+	listChangedFiles,
+	type DeliverWorktreeDiffResult,
+} from "../worktree.js";
 
 /** Collapse a multi-line verification/blocker text into a single M13-redacted line for compact `[READY]` display. */
 export function compactOneLineSummary(raw: string | undefined, maxChars: number): string | undefined {
@@ -130,6 +136,7 @@ type DoneRegistration =
 				workflowId?: string;
 				workflowNodeId?: string;
 				workflowNodeKind?: "work" | "gate" | "eval";
+				worktreeId?: string;
 			};
 	  };
 
@@ -339,11 +346,18 @@ export function deliverReportForHost(
 	// "I cannot see this row locally" must not skip registration and send the receipt out as already accepted.
 	if (isDone && event.taskId) {
 		const doneTaskId = event.taskId;
-		const preDelivery = !isExplorerDone ? resolveTaskDeliveryWorktree(host, doneTaskId, sender.name) : undefined;
-		const preIsolatedWt = !isExplorerDone ? host.worktreeOf(doneTaskId) : undefined;
+		const wtLookupId = routeTask?.worktreeId ?? doneTaskId;
+		const preDelivery = !isExplorerDone ? resolveTaskDeliveryWorktree(host, wtLookupId, sender.name) : undefined;
+		const preIsolatedWt = !isExplorerDone ? host.worktreeOf(wtLookupId) : undefined;
 		const hasPreIsolatedWt = Boolean(preIsolatedWt && !isDepartmentWorktree(preIsolatedWt));
 		// Best-effort git diff + net stat computed strictly outside `withStateLock`, reused for both the receipt preview and cached ledger stat.
 		const preDeliverDiff = hasPreIsolatedWt ? formatDeliverWorktreeDiffDetailed(preIsolatedWt!) : undefined;
+		// For shared pipeline worktrees, validate `writeScope` incrementally against `worktreeStartCommit` so sequential
+		// writers (`writeA -> writeB`) are only judged on the files changed by THIS step, never prior steps.
+		const stepWriteScopeFiles =
+			hasPreIsolatedWt && routeTask?.worktreeStartCommit
+				? listChangedFiles(preIsolatedWt!.path, routeTask.worktreeStartCommit)
+				: preDeliverDiff?.touchedFiles;
 		// Delivery stats for a department manager come from its actual department worktree (it has no isolated task worktree),
 		// while writeScope enforcement and the inline receipt diff stay bound to isolated task worktrees only.
 		const preDeliverStatsDiff =
@@ -472,13 +486,13 @@ export function deliverReportForHost(
 						if (committedVersion >= 1 && committedDigest !== undefined && committedDigest === digest) {
 							if (pointerTampered) {
 								deliverableRefusal = {
-									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId}, but its file ${relative(host.paths.projectRoot, rec.deliverablePath ?? "")} no longer carries the committed content (the file's digest differs from the recorded one), so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_task to refresh the task, then deliver again so the version is persisted.`,
+									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId}, but its file ${relative(host.paths.projectRoot, rec.deliverablePath ?? "")} no longer carries the committed content (the file's digest differs from the recorded one), so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_wf to refresh the task, then deliver again so the version is persisted.`,
 								};
 								return { registered: false };
 							}
 							if (!pointerCheck.ok) {
 								deliverableRefusal = {
-									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId} but its file ${rec.deliverablePath ? relative(host.paths.projectRoot, rec.deliverablePath) : "(no recorded path)"} ${pointerCheck.ok ? "" : pointerCheck.reason}, so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_task to refresh the task, then deliver again so the version is persisted.`,
+									text: `Refused: the ledger records v${committedVersion} as committed for task ${doneTaskId} but its file ${rec.deliverablePath ? relative(host.paths.projectRoot, rec.deliverablePath) : "(no recorded path)"} ${pointerCheck.ok ? "" : pointerCheck.reason}, so this retry cannot be verified as an already-committed submission; nothing was recorded — call get_wf to refresh the task, then deliver again so the version is persisted.`,
 								};
 								return { registered: false };
 							}
@@ -505,6 +519,7 @@ export function deliverReportForHost(
 									...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 									...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
 									...(rec.workflowNodeKind ? { workflowNodeKind: rec.workflowNodeKind } : {}),
+									...(rec.worktreeId ? { worktreeId: rec.worktreeId } : {}),
 								},
 							};
 						}
@@ -518,14 +533,14 @@ export function deliverReportForHost(
 									: "this body differs from the committed version and the submission does not request a newer version, so it looks like a stale retry of another version"
 								: `its file ${pointerCheck.reason}, so this retry cannot be verified as an already-committed submission`;
 							deliverableRefusal = {
-								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_task to confirm the committed version, then deliver again: resending the identical committed body is an idempotent retry, while a revised deliverable with \`reworkResponse\` (required for a revised v2+ submission) is submitted as the next version v${committedVersion + 1}.`,
+								text: `Refused: task ${doneTaskId} already has v${committedVersion} committed, but ${why}; nothing was recorded — call get_wf to confirm the committed version, then deliver again: resending the identical committed body is an idempotent retry, while a revised deliverable with \`reworkResponse\` (required for a revised v2+ submission) is submitted as the next version v${committedVersion + 1}.`,
 							};
 							return { registered: false };
 						}
 						// Enforce declared `writeScope` against the isolated worktree's real modified/untracked files before allocating/writing the deliverable:
 						// catches out-of-scope edits made through bash (`sed -i`, `cp`, redirects) fail-closed so the member can revert them or ask the superior to expand `writeScope`.
-						if (rec.brief?.writeScope?.length && preDeliverDiff?.touchedFiles?.length) {
-							const outOfScope = findOutOfScopePaths(preDeliverDiff.touchedFiles, rec.brief.writeScope);
+						if (rec.brief?.writeScope?.length && stepWriteScopeFiles?.length) {
+							const outOfScope = findOutOfScopePaths(stepWriteScopeFiles, rec.brief.writeScope);
 							if (outOfScope.length > 0) {
 								const previewFiles =
 									outOfScope.length <= 8
@@ -537,7 +552,7 @@ export function deliverReportForHost(
 										? formattedScope.join(", ")
 										: `${formattedScope.slice(0, 6).join(", ")} (+${formattedScope.length - 6} more)`;
 								deliverableRefusal = {
-									text: `Refused: task ${doneTaskId} restricts repository edits to writeScope (${previewScope}), but your isolated worktree modified file(s) outside writeScope: ${previewFiles}. Revert those out-of-scope edits before calling deliver, or call report({ kind: "blocker", ... }) to ask your superior to expand writeScope via update_task.`,
+									text: `Refused: task ${doneTaskId} restricts repository edits to writeScope (${previewScope}), but your isolated worktree modified file(s) outside writeScope: ${previewFiles}. Revert those out-of-scope edits before calling deliver, or call report({ kind: "blocker", ... }) to ask your superior to expand writeScope via update_wf.`,
 								};
 								return { registered: false };
 							}
@@ -572,7 +587,7 @@ export function deliverReportForHost(
 							rec.deliverableVersion !== undefined && rec.deliverableVersion >= 1 && Boolean(rec.deliverablePath && existsSync(rec.deliverablePath));
 						const previousVersion = hasLedgerPrev ? rec.deliverableVersion : lastFileOnDisk?.version;
 						const previousPath = hasLedgerPrev ? rec.deliverablePath : lastFileOnDisk?.file;
-						const wt = host.worktreeOf(doneTaskId);
+						const wt = host.worktreeOf(rec.worktreeId ?? doneTaskId);
 						// Pure computation before write: if deliverable persistence fails or is refused below, `rec.plan` stays untouched.
 						const deliveredPlan = autoCompleteFinalPlanStep(rec.plan);
 						const planMd = renderPlanMarkdownSection(deliveredPlan);
@@ -614,7 +629,7 @@ export function deliverReportForHost(
 							// fail closed and let the member refresh the authoritative version.
 							deliverableWriteError = undefined;
 							deliverableRefusal = {
-								text: `Refused: v${attemptedDeliverableVersion ?? 0} for task ${doneTaskId} already exists on disk (a pre-existing orphan or another writer won this version) and an existing deliverable is never overwritten; nothing was recorded — call get_task again to refresh the authoritative version, then deliver.`,
+								text: `Refused: v${attemptedDeliverableVersion ?? 0} for task ${doneTaskId} already exists on disk (a pre-existing orphan or another writer won this version) and an existing deliverable is never overwritten; nothing was recorded — call get_wf again to refresh the authoritative version, then deliver.`,
 								...(attemptedDeliverableVersion !== undefined ? { version: attemptedDeliverableVersion } : {}),
 							};
 							return { registered: false };
@@ -696,7 +711,7 @@ export function deliverReportForHost(
 				// Explorer / linked-review / workflow-eval tasks auto-close on delivery. A concurrent ticket riding another task's shared turn
 				// (busy non-writing member) has no dedicated turn end to archive it later, so close it here as well.
 				const standaloneAutoClose =
-					(isExplorerDone || Boolean(rec.reviewOf) || rec.workflowNodeKind === "eval") &&
+					(isExplorerDone || Boolean(rec.reviewOf) || Boolean(rec.workflowId)) &&
 					(!host.pending.has(doneTaskId) || host.concurrentTasks.has(doneTaskId));
 				if (standaloneAutoClose) {
 					closedAutoSnapshot = {
@@ -754,6 +769,7 @@ export function deliverReportForHost(
 						...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 						...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
 						...(rec.workflowNodeKind ? { workflowNodeKind: rec.workflowNodeKind } : {}),
+						...(rec.worktreeId ? { worktreeId: rec.worktreeId } : {}),
 					},
 				};
 			},
@@ -1033,8 +1049,8 @@ export function deliverReportForHost(
 				const replayedHasIsolatedWt = Boolean(replayedWt && !isDepartmentWorktree(replayedWt));
 				const recoveredHint = event.taskId
 					? replayedHasIsolatedWt
-						? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
-						: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`
+						? `\n[next] finish_wf({ wfId: "${replayedWorkflowId ?? event.taskId}", merge: true }) | create_wf({ wfId: "${replayedWorkflowId ?? event.taskId}", ... })`
+						: `\n[next] finish_wf({ wfId: "${replayedWorkflowId ?? event.taskId}" }) | create_wf({ wfId: "${replayedWorkflowId ?? event.taskId}", ... })`
 					: "";
 				const recoveredText = `[deliver v${version} from ${from}]${event.taskId ? ` (task ${event.taskId})` : ""} (submitted for acceptance · receipt recovered after an interrupted session; the deliverable was already committed and nothing was rewritten)\n${recoveredBody}${recoveredHint}`;
 				const recoveredRoute = replayedAssigner === "boss" || !dept ? "boss" : replayedAssigner || "boss";
@@ -1285,8 +1301,8 @@ export function deliverReportForHost(
 		: `[report/done from ${from}]`;
 	const linkedReviewOf = registeredRecord?.reviewOf ?? routeTask?.reviewOf;
 	const isLinkedReviewDone = isDone && settled && Boolean(linkedReviewOf);
-	const isWorkflowEvalDone = isDone && settled && registeredRecord?.workflowNodeKind === "eval";
-	const isAutoCloseDone = isExplorerDone || isLinkedReviewDone || isWorkflowEvalDone;
+	const isWorkflowStepDone = isDone && settled && Boolean(registeredRecord?.workflowId);
+	const isAutoCloseDone = isExplorerDone || isLinkedReviewDone || isWorkflowStepDone;
 	const linkedVerdict = registeredRecord?.reviewVerdictStatus;
 	const linkedVerdictLabel =
 		linkedVerdict === "accepted"
@@ -1296,7 +1312,10 @@ export function deliverReportForHost(
 				: linkedVerdict === "gaps_found"
 					? "Gaps Found"
 					: "Reviewed";
-	const isolatedWt = isDone && settled && !isAutoCloseDone && event.taskId ? host.worktreeOf(event.taskId) : undefined;
+	const isolatedWt =
+		isDone && settled && !isAutoCloseDone && event.taskId
+			? host.worktreeOf(registeredRecord?.worktreeId ?? routeTask?.worktreeId ?? event.taskId)
+			: undefined;
 	const hasIsolatedTaskWorktree = Boolean(isolatedWt && !isDepartmentWorktree(isolatedWt));
 	// Best-effort git diff summary (full patch when <= 4 KB, always `--stat`) run strictly outside `withStateLock`,
 	// letting the superior verify small patches directly from the receipt without an extra `worktree show` round.
@@ -1331,20 +1350,20 @@ export function deliverReportForHost(
 			const subjectHasIsolatedWt = Boolean(subjectWt && !isDepartmentWorktree(subjectWt));
 			if (linkedVerdict === "accepted") {
 				return subjectHasIsolatedWt
-					? `\n[next] finish_task({ taskId: "${linkedReviewOf}", merge: true })`
-					: `\n[next] finish_task({ taskId: "${linkedReviewOf}" })`;
+					? `\n[next] finish_wf({ wfId: "${linkedReviewOf}", merge: true })`
+					: `\n[next] finish_wf({ wfId: "${linkedReviewOf}" })`;
 			}
 			if (linkedVerdict === "changes_required" || linkedVerdict === "gaps_found") {
-				return `\n[next] rework_task({ taskId: "${linkedReviewOf}", text: "..." })`;
+				return `\n[next] create_wf({ wfId: "${linkedReviewOf}", ... })`;
 			}
 			return subjectHasIsolatedWt
-				? `\n[next] finish_task({ taskId: "${linkedReviewOf}", merge: true }) | rework_task`
-				: `\n[next] finish_task({ taskId: "${linkedReviewOf}" }) | rework_task`;
+				? `\n[next] finish_wf({ wfId: "${linkedReviewOf}", merge: true }) | create_wf({ wfId: "${linkedReviewOf}", ... })`
+				: `\n[next] finish_wf({ wfId: "${linkedReviewOf}" }) | create_wf({ wfId: "${linkedReviewOf}", ... })`;
 		}
 		if (isExplorerDone) return "";
 		return hasIsolatedTaskWorktree
-			? `\n[next] finish_task({ taskId: "${event.taskId}", merge: true }) | rework_task`
-			: `\n[next] finish_task({ taskId: "${event.taskId}" }) | rework_task`;
+			? `\n[next] finish_wf({ wfId: "${event.taskId}", merge: true }) | create_wf({ wfId: "${event.taskId}", ... })`
+			: `\n[next] finish_wf({ wfId: "${event.taskId}" }) | create_wf({ wfId: "${event.taskId}", ... })`;
 	})();
 	// The durable "receipt not routed" marker is cleared only once the receipt really left this process (a durable buffer counts as routed);
 	// an interrupted run keeps it and the next identical replay recovers the notification.
@@ -1353,9 +1372,25 @@ export function deliverReportForHost(
 		markDeliverableReceiptDoneForHost(host, event.taskId, deliverableVersion);
 	};
 
+	// Checkpoint commit for shared pipeline write steps strictly outside `withStateLock`, BEFORE advancing the workflow DAG
+	// so any sequential downstream write step immediately observes this commit as its `worktreeStartCommit`.
+	const sharedWtId = registeredRecord?.worktreeId ?? routeTask?.worktreeId;
+	if (settled && sharedWtId && !routeTask?.readOnly && registeredRecord?.workflowNodeKind !== "eval") {
+		const sharedWt = host.worktreeOf(sharedWtId);
+		if (sharedWt && !isDepartmentWorktree(sharedWt) && existsSync(sharedWt.path)) {
+			const cp = checkpointWorktreeCommit(
+				sharedWt.path,
+				`steward(${registeredRecord?.workflowId ?? sharedWtId}/${registeredRecord?.workflowNodeId ?? event.taskId ?? "step"}): ${sender.name} checkpoint`,
+			);
+			if (!cp.ok) {
+				host.onWarning(`Workflow ${registeredRecord?.workflowId ?? sharedWtId} step checkpoint commit failed: ${cp.reason}`);
+			}
+		}
+	}
+
 	// Live-DAG workflow hook: when this delivered task belongs to an active workflow node, let the
-	// workflow engine advance downstream nodes, run shell gates / evals, trigger bounded auto-rework,
-	// or emit the consolidated per-wave `[WORKFLOW READY]` / `[WORKFLOW BLOCKED]` card silently.
+	// workflow engine advance downstream nodes, run shell gates / evals, trigger bounded loops,
+	// or emit the consolidated `[WF READY]` / `[WF COMPLETE]` / `[WF BLOCKED]` card silently.
 	if (
 		settled &&
 		!escalate &&

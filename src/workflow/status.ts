@@ -79,6 +79,45 @@ export function describeTool(tool: string, args: unknown): string {
 			}
 			break;
 		}
+		case "create_wf": {
+			const wfId = pick("wfId");
+			const target = pick("target");
+			const name = pick("name");
+			const body = pick("goal");
+			const nodes = a.nodes && typeof a.nodes === "object" ? Object.keys(a.nodes as Record<string, unknown>).length : 0;
+			const items = Array.isArray(a.items) ? a.items.length : 0;
+			detail = [
+				wfId ? `rework ${wfId}` : undefined,
+				target ? `→ ${target}` : undefined,
+				name,
+				items > 0 ? `${items} items` : nodes > 0 ? `${nodes} nodes` : undefined,
+				body,
+			]
+				.filter(Boolean)
+				.join(": ")
+				.trim() || undefined;
+			break;
+		}
+		case "update_wf": {
+			const wfId = pick("wfId");
+			const nodeId = pick("nodeId");
+			const body = pick("goal", "context", "verify");
+			detail = [nodeId ? `${wfId}/${nodeId}` : wfId, body].filter(Boolean).join(": ") || undefined;
+			break;
+		}
+		case "finish_wf": {
+			const wfId = pick("wfId");
+			const outcome = pick("outcome") ?? "done";
+			const merge = a.merge === true ? " [merge]" : "";
+			detail = `${wfId ?? "batch"} (${outcome})${merge}`.trim();
+			break;
+		}
+		case "get_wf": {
+			const wfId = pick("wfId");
+			const section = pick("section");
+			detail = wfId ?? section ?? undefined;
+			break;
+		}
 		case "create_task": {
 			const target = pick("target");
 			const body = pick("goal", "task", "text");

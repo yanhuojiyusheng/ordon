@@ -66,6 +66,8 @@ export interface DispatchInsertOptions {
 	findingRef?: string;
 	dependsOn?: TaskDependency[];
 	isolate?: boolean;
+	/** Optional shared team-level pipeline worktree id (`wf-*`) reused across sequential write steps. */
+	worktreeId?: string;
 	readOnly?: boolean;
 	independent?: boolean;
 	contextMode?: ContextMode;
@@ -786,7 +788,7 @@ export async function insertTaskForHost(
 	const taskId = assertSafeName(opts.taskId ?? makeTaskId(), "task id");
 	const targetMember = host.team.members[target];
 	const reportPath = dispatchReportPath(host, target, taskId, targetMember);
-	if (host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && host.worktreeOf(taskId))) {
+	if (host.pending.has(taskId) || existsSync(reportPath) || (opts.taskId && !opts.worktreeId && host.worktreeOf(taskId))) {
 		throw new Error(`Task ${taskId} already exists`);
 	}
 	if (targetMember?.role === "reviewer") {
@@ -822,6 +824,7 @@ export async function insertTaskForHost(
 		incomingWriteScope.length > 0 ? incomingWriteScope : undefined,
 	);
 	if (explicitContextMode) pendingTask.contextMode = explicitContextMode;
+	if (opts.worktreeId) pendingTask.worktreeId = opts.worktreeId;
 
 	let running: Promise<void> | undefined;
 	let taskFile: string | undefined;
@@ -938,6 +941,10 @@ export async function insertTaskForHost(
 				...(opts.workflowId ? { workflowId: opts.workflowId } : {}),
 				...(opts.workflowNodeId ? { workflowNodeId: opts.workflowNodeId } : {}),
 				...(opts.workflowNodeKind ? { workflowNodeKind: opts.workflowNodeKind } : {}),
+				...(opts.worktreeId ? { worktreeId: opts.worktreeId } : {}),
+				...(opts.worktreeId && host.worktreeOf(opts.worktreeId)?.branch
+					? { worktreeBranch: host.worktreeOf(opts.worktreeId)!.branch }
+					: {}),
 				...(opts.reviewOfVersion !== undefined ? { reviewOfVersion: opts.reviewOfVersion } : {}),
 				...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
 				...(normalizeFindingRef(opts.findingRef) ? { findingRef: normalizeFindingRef(opts.findingRef) } : {}),

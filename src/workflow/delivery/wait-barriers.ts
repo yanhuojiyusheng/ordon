@@ -84,7 +84,7 @@ export function checkBossWaitForHost(
 		if (host.hasActiveWorkflowForOwner?.("boss", requestedWorkflowId) !== true) {
 			return {
 				allowed: false,
-				reason: `Workflow "${requestedWorkflowId}" has no nodes currently in flight; check workflow({ action: "status", workflowId: "${requestedWorkflowId}" }), settle ready tasks, expand with add, or end this turn.`,
+				reason: `Workflow "${requestedWorkflowId}" has no nodes currently in flight; inspect via get_wf({ wfId: "${requestedWorkflowId}" }), settle via finish_wf, start a rework round via create_wf({ wfId: "${requestedWorkflowId}", ... }), or end this turn.`,
 			};
 		}
 		return { allowed: true };
@@ -94,7 +94,8 @@ export function checkBossWaitForHost(
 		requestedTasks?.some(
 			(id) =>
 				waitBarrierOwnedBy("boss", host.pending.get(id)) ||
-				isAutoRunnableDependentTask(host, "boss", id),
+				isAutoRunnableDependentTask(host, "boss", id) ||
+				host.hasActiveWorkflowForOwner?.("boss", id) === true,
 		),
 	);
 	const hasOwnRunningBg = Boolean(requestedBgTasks?.some((id) => ownRunningBgIds.has(id)));
@@ -564,8 +565,8 @@ export function formatStalledCard(diag: StalledTargetDiagnostic): string {
 	if (diag.compacting) runtimeLines.push("  compacting context");
 	runtimeLines.push(diag.retryNote ? `  ${diag.retryNote}` : "  no retry scheduled");
 	const actions = diag.taskId
-		? `get_task({ taskId: "${diag.taskId}" }) | talk({ target: "${diag.member}", text: "..." }) | rework_task({ taskId: "${diag.taskId}", text: "..." }) | finish_task({ taskId: "${diag.taskId}", outcome: "cancelled" })`
-		: `get_task() | talk({ target: "${diag.member}", text: "..." })`;
+		? `get_wf({ wfId: "${diag.taskId}" }) | talk({ target: "${diag.member}", text: "..." }) | finish_wf({ wfId: "${diag.taskId}", outcome: "cancelled" })`
+		: `get_wf() | talk({ target: "${diag.member}", text: "..." })`;
 	return [
 		`[STALLED] Member ${diag.codename} (${diag.member}) may be stuck${taskPart} · ${silentText} without activity`,
 		"",

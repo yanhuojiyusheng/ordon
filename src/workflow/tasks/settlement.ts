@@ -1780,7 +1780,7 @@ async function finishTaskLocked(
 			summary: `Root task ${actionLabel}${summaryNote}`,
 		});
 		if (!host.closing) {
-			host.onWorkflowTaskSettled(cleanId, outcome, { merged: false });
+			host.onWorkflowTaskSettled(cleanId, outcome);
 		}
 		host.onChange();
 		if (closeReportWarning) host.onWarning(closeReportWarning);
@@ -1879,7 +1879,7 @@ async function finishTaskLocked(
 	}
 	const depNote = depParts.length > 0 ? `\n[dependencies] ${depParts.join("; ")}.` : "";
 	if (!host.closing) {
-		host.onWorkflowTaskSettled(cleanId, outcome, { merged: factWorktreeMerged });
+		host.onWorkflowTaskSettled(cleanId, outcome);
 		const settledPool = record?.pool ?? host.team.members[target]?.pool;
 		if (settledPool) {
 			host.drainPoolQueue(settledPool);

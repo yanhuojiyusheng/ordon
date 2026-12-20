@@ -11,6 +11,8 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
+import type { GraphWorkflowRecord } from "../workflow/graph-model.ts";
+import { renderWorkflowGraph } from "../workflow/graph-render.ts";
 import {
 	aggregateDepartmentModules,
 	formatMemberProfilesView,
@@ -548,8 +550,64 @@ export function isDelegatedDiskTask(
 	return typeof record.assignerDepartment === "string" && actingVacantDepts.has(record.assignerDepartment.trim());
 }
 
+/** Read v3 `workflows.json` directly from disk for member-side `get_wf` and `checkMemberWait` (best-effort, fail-safe). */
+export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWorkflowRecord> {
+	const file = join(stewardRoot, "workflows.json");
+	if (!existsSync(file)) return {};
+	try {
+		const raw = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown; workflows?: unknown };
+		if (!raw || raw.version !== 3 || !raw.workflows || typeof raw.workflows !== "object") return {};
+		return raw.workflows as Record<string, GraphWorkflowRecord>;
+	} catch {
+		return {};
+	}
+}
+
+function formatDiskWorkflowDetail(wf: GraphWorkflowRecord): string {
+	const lines: string[] = [renderWorkflowGraph(wf)];
+	lines.push(
+		`Owner: ${wf.owner}${wf.ownerDepartment ? ` (${wf.ownerDepartment})` : ""} · Round: #${wf.round} (${wf.reworkCount} rework)${wf.parentWfId ? ` · Parent: ${wf.parentWfId}` : ""}`,
+	);
+	if (wf.contributors.length > 0) lines.push(`Writers: ${wf.contributors.join(", ")}`);
+	if (wf.worktreeId) lines.push(`Worktree: ${wf.worktreeId}`);
+	for (const id of wf.nodeOrder) {
+		const n = wf.nodes[id];
+		if (!n || (!n.outputSummary && !n.outputPath && !n.blockReason)) continue;
+		lines.push(`  [${id}] ${n.blockReason ? `BLOCKED: ${n.blockReason}` : n.outputSummary ?? ""}${n.outputPath ? ` (${n.outputPath})` : ""}`);
+	}
+	return lines.join("\n");
+}
+
+function formatDiskWorkflowReadyOrDecisions(wfs: readonly GraphWorkflowRecord[], heading: "[READY]" | "[DECISIONS]"): string {
+	const awaiting = wfs.filter((w) => w.status === "awaiting_settlement");
+	const blocked = wfs.filter((w) => w.status === "blocked");
+	const running = wfs.filter((w) => w.status === "running");
+	if (awaiting.length === 0 && blocked.length === 0 && running.length === 0) return "";
+	const lines: string[] = [heading];
+	if (awaiting.length > 0) {
+		lines.push(`MERGE READY (${awaiting.length})`);
+		for (const wf of awaiting) {
+			lines.push(`  ${wf.id}  ${wf.contributors.join(",") || wf.owner}${wf.name ? `  ${wf.name}` : ""}${wf.round > 1 ? `  r${wf.round}` : ""}`);
+		}
+		lines.push(
+			awaiting.length >= 2
+				? `  -> finish_wf({ items: [${awaiting.slice(0, 5).map((w) => `{ wfId: "${w.id}", merge: true }`).join(", ")}] })`
+				: `  -> finish_wf({ wfId: "${awaiting[0]!.id}", merge: true })`,
+		);
+	}
+	if (blocked.length > 0) {
+		lines.push(`BLOCKED (${blocked.length})`);
+		for (const wf of blocked) {
+			const bNode = Object.values(wf.nodes).find((n) => n.state === "blocked");
+			lines.push(`  ${wf.id}${wf.name ? `  ${wf.name}` : ""}  ${bNode?.blockReason ? clipText(bNode.blockReason, 80, "…") : "blocked"}`);
+		}
+	}
+	if (running.length > 0) lines.push(`IN PROGRESS (${running.length}): ${running.map((w) => w.id).join(", ")}`);
+	return lines.join("\n");
+}
+
 /**
- * Sole prefix of the member-side `get_task` receipt when an explicit taskId does not match.
+ * Sole prefix of the member-side `get_wf` receipt when an explicit id does not match.
  *
  * The tool entry (`src/tools/member/get-task.ts`) marks the receipt as failed (`isError`) based on this prefix:
  * without an error marker the model would treat "no open task you can view" as a success.
@@ -1397,8 +1455,22 @@ export function readMemberTasksFromDisk(
 			.map((r) => (typeof r.parentTaskId === "string" ? r.parentTaskId.trim() : ""))
 			.filter(Boolean),
 	);
+	const allWorkflows = Object.values(readDiskWorkflows(stewardRoot));
+	const ownedWorkflows =
+		role === "manager"
+			? allWorkflows.filter((wf) => wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))
+			: [];
+	const visibleWorkflows = allWorkflows.filter(
+		(wf) =>
+			(role === "manager" && (wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))) ||
+			Object.values(wf.nodes).some((n) => n.assignedMember === memberName || n.target === memberName),
+	);
 
 	if (taskId) {
+		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
+		if (matchedWf) {
+			return withDiagnostics(formatDiskWorkflowDetail(matchedWf));
+		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {
 			const wt = found.worktreeBranch ? `\nworktree: ${found.worktreeBranch}` : "";
@@ -1554,10 +1626,12 @@ export function readMemberTasksFromDisk(
 	}
 
 	if (section === "ready") {
-		return withDiagnostics(formatDiskReadyQueue(stewardRoot, delegated));
+		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]");
+		return withDiagnostics(wfReady || formatDiskReadyQueue(stewardRoot, delegated));
 	}
 	if (section === "decisions") {
-		return withDiagnostics(formatDiskDecisionsQueue(stewardRoot, delegated));
+		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]");
+		return withDiagnostics(wfDec || formatDiskDecisionsQueue(stewardRoot, delegated));
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {
@@ -1568,6 +1642,11 @@ export function readMemberTasksFromDisk(
 	};
 
 	const sections: string[] = [];
+	if (ownedWorkflows.length > 0) {
+		sections.push(
+			`[WORKFLOWS ${ownedWorkflows.length}]\n${ownedWorkflows.map((wf) => renderWorkflowGraph(wf, { compactSingle: wf.isSingleShortcut === true })).join("\n\n")}`,
+		);
+	}
 	if (own.length === 0) {
 		sections.push("[MY TASKS]\nNo unclosed tasks.");
 	} else {

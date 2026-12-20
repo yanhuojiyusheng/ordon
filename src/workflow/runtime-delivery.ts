@@ -68,12 +68,9 @@ import {
 	handleDelegateForHost,
 	handleMemberBoardForHost,
 	handleMemberDeptForHost,
-	handleMemberFinishTaskForHost,
 	handleMemberPlanForHost,
-	handleMemberReworkTaskForHost,
 	handleMemberRpcForHost,
 	handleMemberTalkForHost,
-	handleMemberUpdateTaskForHost,
 	handleMemberWorktreeForHost,
 	replyToManagerForHost,
 } from "./delivery/member-rpc.js";
@@ -83,14 +80,11 @@ import type {
 	DelegateEvent,
 	DeliverEvent,
 	DeptEvent,
-	FinishTaskEvent,
 	MemberIdentity,
 	PlanEvent,
 	ReportEvent,
-	ReworkTaskEvent,
 	RuntimeHost,
 	TalkEvent,
-	UpdateTaskEvent,
 	WorktreeEvent,
 } from "./runtime-types.js";
 import { readTasks, type StoredTask } from "./task-journal.js";
@@ -581,7 +575,7 @@ export class DeliveryController {
 				cachedWorkflows ??= readWorkflowLedger(this.host.paths).workflows;
 				const wf = cachedWorkflows[rec.workflowId];
 				const node = wf?.nodes[rec.workflowNodeId];
-				if (wf && wf.status === "active" && node) {
+				if (wf && wf.status === "running" && node) {
 					// Still engine-managed while other graph nodes execute; once the graph is quiescent the owner holds the decision.
 					if (node.state !== "blocked" && !isWorkflowQuiescent(wf)) {
 						workflowManagedInFlight = true;
@@ -969,8 +963,8 @@ export class DeliveryController {
 			const recWt = this.host.worktreeOf(rec.taskId);
 			const recHasIsolatedWt = Boolean(recWt && !isDepartmentWorktree(recWt));
 			const acceptance = recHasIsolatedWt
-				? `[next] finish_task({ taskId: "${rec.taskId}", merge: true }) | rework_task`
-				: `[next] finish_task({ taskId: "${rec.taskId}" }) | rework_task`;
+				? `[next] finish_wf({ wfId: "${rec.workflowId ?? rec.taskId}", merge: true }) | create_wf({ wfId: "${rec.workflowId ?? rec.taskId}", ... })`
+				: `[next] finish_wf({ wfId: "${rec.workflowId ?? rec.taskId}" }) | create_wf({ wfId: "${rec.workflowId ?? rec.taskId}", ... })`;
 			const recoveryGuard: NotificationGuard | undefined =
 				rec.state === "pending_review"
 					? {
@@ -1880,18 +1874,6 @@ export class DeliveryController {
 
 	handleMemberTalk(actor: MemberIdentity, event: TalkEvent): Promise<void> {
 		return handleMemberTalkForHost(this.host, this.memberRpcHooks(), actor, event);
-	}
-
-	handleMemberReworkTask(actor: MemberIdentity, event: ReworkTaskEvent): Promise<void> {
-		return handleMemberReworkTaskForHost(this.host, this.memberRpcHooks(), actor, event);
-	}
-
-	handleMemberFinishTask(actor: MemberIdentity, event: FinishTaskEvent): Promise<void> {
-		return handleMemberFinishTaskForHost(this.host, this.memberRpcHooks(), actor, event);
-	}
-
-	handleMemberUpdateTask(actor: MemberIdentity, event: UpdateTaskEvent): Promise<void> {
-		return handleMemberUpdateTaskForHost(this.host, this.memberRpcHooks(), actor, event);
 	}
 
 	handleMemberPlan(actor: MemberIdentity, event: PlanEvent): void {

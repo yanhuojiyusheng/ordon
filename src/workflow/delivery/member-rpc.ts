@@ -2,30 +2,26 @@ import { existsSync } from "node:fs";
 import type { MemberRpcPayload, MemberRpcReply } from "../../rack/rack-protocol.js";
 import { authorize, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
-import { resolvePoolInScope } from "../../team/pool.js";
 import type { Member, Role } from "../../team/types.js";
-import { resolveCreateTaskDefaults } from "../../tools/create-task-schema.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
-import { hasWriteScopeEntries, type DismissedFinding, type WriteScopeEntry } from "../brief.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
 import type { DeliverOutcome } from "../runtime-delivery.js";
 import {
 	messageFrom,
 	type AssignedTaskRecord,
 	type BoardEvent,
+	type CreateWfEvent,
 	type DelegateEvent,
 	type DeliverEvent,
 	type DeptEvent,
-	type FinishTaskEvent,
+	type FinishWfEvent,
 	type MemberIdentity,
 	type PlanEvent,
-	type ReworkTaskEvent,
 	type RuntimeHost,
 	type TalkEvent,
-	type UpdateTaskEvent,
+	type UpdateWfEvent,
 	type WorktreeEvent,
 } from "../runtime-types.js";
-import { formatDependencySummary, planBatchDependencyOrder, type TaskDependency } from "../task-deps.js";
 import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
@@ -120,198 +116,79 @@ export async function handleMemberTalkForHost(
 	}
 }
 
-async function executeMemberReworkTask(
+async function executeMemberCreateWf(
 	host: RuntimeHost,
 	actor: MemberIdentity,
-	event: ReworkTaskEvent,
+	event: CreateWfEvent,
 ): Promise<MemberRpcReply & { stale?: boolean }> {
 	const sender = host.reload().members[actor.name];
 	if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
-	const result = await host.reworkTask(
-		actor.name,
-		event.taskId,
-		event.text,
-		undefined,
-		actor.generation,
-		event.contextMode ? { contextMode: event.contextMode } : undefined,
-	);
+	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
+	const res = await host.createWf(actor.name, params);
 	return {
-		ok: result.ok,
-		text: result.message,
-		...(result.ok ? { details: { taskId: result.taskId, target: result.target, codename: result.codename } } : {}),
-	};
-}
-
-export async function handleMemberReworkTaskForHost(
-	host: RuntimeHost,
-	hooks: Pick<MemberRpcHooks, "replyToManager">,
-	actor: MemberIdentity,
-	event: ReworkTaskEvent,
-): Promise<void> {
-	const out = await executeMemberReworkTask(host, actor, event);
-	if (!out.stale) await hooks.replyToManager(actor, out.text);
-}
-
-async function executeMemberFinishTask(
-	host: RuntimeHost,
-	actor: MemberIdentity,
-	event: FinishTaskEvent,
-): Promise<MemberRpcReply & { stale?: boolean }> {
-	const sender = host.reload().members[actor.name];
-	if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
-	}
-	if (event.items !== undefined && (event.taskId !== undefined || event.taskIds !== undefined)) {
-		return { ok: false, text: "finish_task cannot combine items with taskId or taskIds; pick one." };
-	}
-	let ids: string[];
-	let itemOverrides: Map<string, { summary?: string; merge?: boolean; dismissedFindings?: DismissedFinding[] }> | undefined;
-	if (event.items !== undefined) {
-		if (event.items.length === 0) {
-			return { ok: false, text: "finish_task items must be a non-empty array." };
-		}
-		ids = [];
-		itemOverrides = new Map<string, { summary?: string; merge?: boolean; dismissedFindings?: DismissedFinding[] }>();
-		for (const item of event.items) {
-			const clean = String(item.taskId ?? "").trim();
-			if (!clean) return { ok: false, text: "Every finish_task item requires a non-empty taskId." };
-			if (itemOverrides.has(clean)) {
-				return { ok: false, text: `Refused: duplicate taskId "${clean}" in finish_task items.` };
-			}
-			ids.push(clean);
-			itemOverrides.set(clean, {
-				...(item.summary !== undefined ? { summary: item.summary } : {}),
-				...(item.merge !== undefined ? { merge: item.merge } : {}),
-				...(item.dismissedFindings?.length ? { dismissedFindings: item.dismissedFindings } : {}),
-			});
-		}
-	} else {
-		ids = [];
-		const seen = new Set<string>();
-		for (const raw of [...(event.taskId ? [event.taskId] : []), ...(event.taskIds ?? [])]) {
-			const clean = String(raw ?? "").trim();
-			if (!clean || seen.has(clean)) continue;
-			seen.add(clean);
-			ids.push(clean);
-		}
-		if (ids.length === 0) {
-			return { ok: false, text: "finish_task requires a taskId, taskIds, or a non-empty items list" };
-		}
-	}
-	if (ids.length === 1) {
-		const onlyId = ids[0]!;
-		const override = itemOverrides?.get(onlyId);
-		const singleMerge = override?.merge !== undefined ? override.merge : event.merge;
-		const singleSummary = override?.summary !== undefined ? override.summary : event.summary;
-		const singleDismissed = override?.dismissedFindings ?? event.dismissedFindings;
-		const result = await host.finishTask(actor.name, onlyId, {
-			outcome: event.outcome,
-			summary: singleSummary,
-			actorGeneration: actor.generation,
-			...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
-			...(singleMerge ? { merge: true } : {}),
-			...(singleDismissed?.length ? { dismissedFindings: singleDismissed } : {}),
-		});
-		return {
-			ok: result.ok,
-			text: result.message,
-			...(result.ok
-				? {
-						details: {
-							taskId: result.taskId,
-							target: result.target,
-							codename: result.codename,
-							outcome: result.outcome,
-							...(result.reportPath ? { reportPath: result.reportPath } : {}),
-						},
-					}
-				: {}),
-		};
-	}
-	const batch = await host.finishTasks(actor.name, ids, {
-		outcome: event.outcome,
-		summary: event.summary,
-		actorGeneration: actor.generation,
-		...(event.cascade !== undefined ? { cascade: event.cascade } : {}),
-		...(event.merge ? { merge: true } : {}),
-		...(itemOverrides ? { itemOverrides } : {}),
-	});
-	return {
-		ok: batch.ok,
-		text: batch.message,
+		ok: res.ok,
+		text: res.message,
 		details: {
-			taskIds: ids,
-			outcome: batch.outcome,
-			succeeded: batch.succeeded,
-			failed: batch.failed,
+			...(res.wfId ? { wfId: res.wfId } : {}),
+			...(res.wfIds ? { wfIds: res.wfIds } : {}),
+			...(res.round !== undefined ? { round: res.round } : {}),
 		},
 	};
 }
 
-export async function handleMemberFinishTaskForHost(
-	host: RuntimeHost,
-	hooks: Pick<MemberRpcHooks, "replyToManager">,
-	actor: MemberIdentity,
-	event: FinishTaskEvent,
-): Promise<void> {
-	const out = await executeMemberFinishTask(host, actor, event);
-	if (!out.stale) await hooks.replyToManager(actor, out.text);
-}
-
-async function executeMemberUpdateTask(
+async function executeMemberUpdateWf(
 	host: RuntimeHost,
 	actor: MemberIdentity,
-	event: UpdateTaskEvent,
+	event: UpdateWfEvent,
 ): Promise<MemberRpcReply & { stale?: boolean }> {
 	const sender = host.reload().members[actor.name];
 	if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
-	const result = await host.updateTask(actor.name, event.taskId, {
-		...(event.title !== undefined ? { title: event.title } : {}),
-		...(event.goal !== undefined ? { goal: event.goal } : {}),
-		...(event.files !== undefined ? { files: event.files } : {}),
-		...(event.writeScope !== undefined ? { writeScope: event.writeScope } : {}),
-		...(event.context !== undefined ? { context: event.context } : {}),
-		...(event.boundaries !== undefined ? { boundaries: event.boundaries } : {}),
-		...(event.verify !== undefined ? { verify: event.verify } : {}),
-	}, actor.generation);
-	const warnBlock = result.ok && result.warnings?.length
-		? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}`
+	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
+	const res = await host.updateWf(actor.name, params);
+	const warnBlock = res.ok && res.warnings?.length
+		? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
 		: "";
-	const parallelBlock = result.ok && result.parallelNotes?.length
-		? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
+	const parallelBlock = res.ok && res.parallelNotes?.length
+		? `\n[Same-file parallel (disjoint symbols)]\n${res.parallelNotes.map((n) => `- ${n}`).join("\n")}`
 		: "";
 	return {
-		ok: result.ok,
-		text: `${result.message}${warnBlock}${parallelBlock}`,
-		...(result.ok
-			? {
-					details: {
-						taskId: result.taskId,
-						target: result.target,
-						codename: result.codename,
-						...(result.state ? { state: result.state } : {}),
-						...(result.stateReloadFailed ? { stateReloadFailed: true } : {}),
-						...(result.reactivated ? { reactivated: true } : {}),
-						...(result.warnings?.length ? { warnings: result.warnings } : {}),
-						...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
-					},
-				}
-			: {}),
+		ok: res.ok,
+		text: `${res.message}${warnBlock}${parallelBlock}`,
+		details: {
+			...(res.wfId ? { wfId: res.wfId } : {}),
+			...(res.nodeId ? { nodeId: res.nodeId } : {}),
+			...(res.taskId ? { taskId: res.taskId } : {}),
+			...(res.target ? { target: res.target } : {}),
+			...(res.codename ? { codename: res.codename } : {}),
+		},
 	};
 }
 
-export async function handleMemberUpdateTaskForHost(
+async function executeMemberFinishWf(
 	host: RuntimeHost,
-	hooks: Pick<MemberRpcHooks, "replyToManager">,
 	actor: MemberIdentity,
-	event: UpdateTaskEvent,
-): Promise<void> {
-	const out = await executeMemberUpdateTask(host, actor, event);
-	if (!out.stale) await hooks.replyToManager(actor, out.text);
+	event: FinishWfEvent,
+): Promise<MemberRpcReply & { stale?: boolean }> {
+	const sender = host.reload().members[actor.name];
+	if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
+		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
+	}
+	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
+	const res = await host.finishWf(actor.name, params);
+	return {
+		ok: res.ok,
+		text: modelText(res),
+		details: {
+			outcome: res.outcome,
+			succeeded: res.succeeded,
+			failed: res.failed,
+			wfIds: res.results.map((r) => r.wfId),
+		},
+	};
 }
 
 function executeMemberPlan(host: RuntimeHost, actor: MemberIdentity, event: PlanEvent): MemberRpcReply & { stale?: boolean } {
@@ -1214,188 +1091,6 @@ export async function handleMemberDeptForHost(
 	if (!out.stale) await hooks.replyToManager(actor, out.text);
 }
 
-/** Auto-close a read-only `pending_review` followUpOf source task once manager dispatch settles (unless `keepSourceOpen: true`). */
-async function tryAutoCloseManagerFollowUpSource(
-	host: RuntimeHost,
-	actor: MemberIdentity,
-	sourceTaskId: string,
-): Promise<boolean> {
-	const rec = host.assignedTasks.get(sourceTaskId);
-	if (!rec || rec.state !== "pending_review") return false;
-	const wt = host.worktreeOf(sourceTaskId);
-	if (wt && !isDepartmentWorktree(wt)) return false;
-	try {
-		const res = await host.finishTask(actor.name, sourceTaskId, {
-			outcome: "done",
-			actorGeneration: actor.generation,
-		});
-		return res.ok;
-	} catch {
-		return false;
-	}
-}
-
-async function delegateSingleTask(
-	host: RuntimeHost,
-	actor: MemberIdentity,
-	manager: Member,
-	team: ReturnType<RuntimeHost["reload"]>,
-	item: {
-		target: string;
-		task: string;
-		title?: string;
-		parentTaskId?: string;
-		reviewOf?: string;
-		followUpOf?: string;
-		findingRef?: string;
-		closeSource?: boolean;
-		keepSourceOpen?: boolean;
-		dependsOn?: TaskDependency[];
-		applyDefaults?: boolean;
-		goal?: string;
-		files?: string[];
-		writeScope?: WriteScopeEntry[];
-		context?: string;
-		boundaries?: string[] | string;
-		verify?: string;
-		isolate?: boolean;
-		readOnly?: boolean;
-		independent?: boolean;
-		contextMode?: import("../../rack/rack-protocol.js").ContextMode;
-	},
-): Promise<MemberRpcReply> {
-	const actorMember = team.members[actor.name];
-	const actorDept = actorMember ? departmentOf(actorMember) : "";
-	const matchedPool = actorMember?.role === "manager" && actorDept
-		? resolvePoolInScope(team, item.target, actorDept)
-		: undefined;
-	const verdict = matchedPool
-		? authorize(team, { from: actor.name, action: "pool", department: actorDept })
-		: authorize(team, { from: actor.name, action: "create_task", target: item.target });
-	const target = matchedPool ? undefined : verdict.ok ? locate(team, item.target) : undefined;
-	if (!matchedPool && !target) {
-		return { ok: false, text: verdict.reason ?? "create_task refused" };
-	}
-	const resolvedTargetRole = matchedPool ? matchedPool.role : target!.role;
-	const resolvedTargetLabel = matchedPool ? `pool:${matchedPool.name}` : target!.codename;
-	const reviewOf = item.reviewOf?.trim() || undefined;
-	const followUpOf = item.followUpOf?.trim() || undefined;
-	const findingRef = item.findingRef?.trim() || undefined;
-	const closeSource = item.closeSource === true;
-	const dependsOn = item.dependsOn?.length ? item.dependsOn : undefined;
-	const goal = item.goal ?? item.task ?? "";
-
-	let effectiveIsolate = item.isolate === true ? true : undefined;
-	let effectiveReadOnly = item.readOnly === true ? true : undefined;
-	const effectiveVerify = item.verify;
-
-	if (item.applyDefaults) {
-		try {
-			const defaults = resolveCreateTaskDefaults(
-				{
-					target: item.target,
-					goal,
-					...(item.title !== undefined ? { title: item.title } : {}),
-					...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
-					...(item.files !== undefined ? { files: item.files } : {}),
-					...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
-					...(item.context !== undefined ? { context: item.context } : {}),
-					...(item.isolate !== undefined ? { isolate: item.isolate } : {}),
-					...(item.readOnly ? { readOnly: true } : {}),
-					...(item.independent ? { independent: true } : {}),
-					...(item.contextMode ? { contextMode: item.contextMode } : {}),
-				},
-				{ isBossRoot: false, targetRole: resolvedTargetRole },
-			);
-			effectiveIsolate = defaults.isolate;
-			effectiveReadOnly = defaults.readOnly;
-		} catch (error) {
-			return { ok: false, text: (error as Error).message };
-		}
-	} else {
-		if (item.readOnly && item.isolate) {
-			return { ok: false, text: "create_task cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one)." };
-		}
-		if (item.readOnly && hasWriteScopeEntries(item.writeScope)) {
-			return { ok: false, text: "create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly)." };
-		}
-	}
-
-	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || item.files || item.writeScope || item.context || item.boundaries || effectiveVerify || effectiveIsolate || effectiveReadOnly || item.independent || item.contextMode
-		? {
-			...(item.title !== undefined ? { title: item.title } : {}),
-			...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
-			...(reviewOf ? { reviewOf } : {}),
-			...(followUpOf ? { followUpOf } : {}),
-			...(findingRef ? { findingRef } : {}),
-			...(closeSource && !item.applyDefaults ? { closeSource: true } : {}),
-			...(dependsOn ? { dependsOn } : {}),
-			files: item.files,
-			...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
-			context: item.context,
-			boundaries: item.boundaries,
-			verify: effectiveVerify,
-			...(effectiveIsolate ? { isolate: true } : {}),
-			...(effectiveReadOnly ? { readOnly: true } : {}),
-			...(item.independent ? { independent: true } : {}),
-			...(item.contextMode ? { contextMode: item.contextMode } : {}),
-		}
-		: undefined;
-	const result = await host.createTask(
-		matchedPool ? matchedPool.name : target!.name,
-		goal,
-		manager.name,
-		undefined,
-		brief,
-		actor.generation,
-	);
-	const actualLabel = result.waitingPool && result.pool
-		? `pool:${result.pool}`
-		: result.pool
-			? `${host.codenameOf(result.target)} [pool:${result.pool}]`
-			: resolvedTargetLabel;
-	const warn = result.warnings?.length ? `\n[Potential write overlap]\n${result.warnings.map((w) => `- ${w}`).join("\n")}` : "";
-	const parallel = result.parallelNotes?.length
-		? `\n[Same-file parallel (disjoint symbols)]\n${result.parallelNotes.map((n) => `- ${n}`).join("\n")}`
-		: "";
-	const contextHint = result.contextHint ? `\n[Context Hint] ${result.contextHint}` : "";
-	const reverseTask = target ? host.assignedTasksOf(manager.name).find((t) => t.assigner === target.name) : undefined;
-	const loopHint = reverseTask && target
-		? `\nHint: you hold task ${reverseTask.taskId} dispatched by ${target.codename}; if this was meant to deliver your result to them, call deliver({ taskId: "${reverseTask.taskId}", summary, ... }) directly next time.`
-		: "";
-	const followUpTag = result.followUpOf
-		? `; followUpOf=${result.followUpOf}${result.findingRef ? ` (${result.findingRef})` : ""}${result.sourceClosed ? ", source closed" : ""}`
-		: "";
-	const createdText = result.waitingPool && result.pool
-		? `Queued task on pool "${result.pool}" (position #${result.poolQueuePosition ?? 1}, task ${result.taskId}${followUpTag}) — will auto-claim on first idle member.${warn}${parallel}${contextHint}${loopHint}`
-		: result.waitingDependency
-			? `Queued task for ${actualLabel} (task ${result.taskId}${followUpTag}; waiting on: ${formatDependencySummary(result.unmetDependencies ?? result.dependsOn ?? [])}).${warn}${parallel}${contextHint}${loopHint}`
-			: result.reviewOf
-				? `Created review task for ${actualLabel} (task ${result.taskId}; reviewOf=${result.reviewOf}${result.reviewOfVersion ? ` v${result.reviewOfVersion}` : ""}, auto-closes on deliver).${warn}${parallel}${contextHint}${loopHint}`
-				: `Created task for ${actualLabel} (task ${result.taskId}${followUpTag}).${warn}${parallel}${contextHint}${loopHint}`;
-	return {
-		ok: true,
-		text: createdText,
-		details: {
-			taskId: result.taskId,
-			target: result.target,
-			codename: result.waitingPool && result.pool ? `pool:${result.pool}` : host.codenameOf(result.target),
-			reportPath: result.reportPath,
-			...(result.pool ? { pool: result.pool } : {}),
-			...(result.waitingPool ? { waitingPool: true } : {}),
-			...(result.reviewOf ? { reviewOf: result.reviewOf } : {}),
-			...(result.reviewOfVersion !== undefined ? { reviewOfVersion: result.reviewOfVersion } : {}),
-			...(result.followUpOf ? { followUpOf: result.followUpOf } : {}),
-			...(result.findingRef ? { findingRef: result.findingRef } : {}),
-			...(result.sourceClosed ? { sourceClosed: true } : {}),
-			...(result.waitingDependency ? { waitingDependency: true } : {}),
-			...(result.unmetDependencies?.length ? { unmetDependencies: result.unmetDependencies } : {}),
-			...(result.warnings?.length ? { warnings: result.warnings } : {}),
-			...(result.parallelNotes?.length ? { parallelNotes: result.parallelNotes } : {}),
-		},
-	};
-}
-
 export async function executeDelegateForHost(
 	host: RuntimeHost,
 	actor: MemberIdentity,
@@ -1408,7 +1103,7 @@ export async function executeDelegateForHost(
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
 	if (event.hire !== undefined && event.hire.length === 0) {
-		return { ok: false, text: "Refused: hire cannot be an empty array; name at least one member, or drop hire and use target + task instead." };
+		return { ok: false, text: "Refused: hire cannot be an empty array; name at least one member." };
 	}
 	if (event.fire !== undefined && event.fire.length === 0) {
 		return { ok: false, text: "Refused: fire cannot be an empty array; name at least one member to fire." };
@@ -1469,197 +1164,7 @@ export async function executeDelegateForHost(
 		const result = await host.fire(targets.map((target) => target!.name), actor.name);
 		return { ok: result.ok, text: result.message };
 	}
-
-	if (event.tasks !== undefined) {
-		if (event.tasks.length === 0) {
-			return { ok: false, text: "Refused: create_task tasks must be a non-empty array." };
-		}
-		let plan: { order: number[]; keyToIndex: Map<string, number> };
-		try {
-			plan = planBatchDependencyOrder(event.tasks);
-		} catch (error) {
-			return { ok: false, text: (error as Error).message };
-		}
-		const resultsByIndex = new Array<{
-			index: number;
-			key?: string;
-			target: string;
-			ok: boolean;
-			codename?: string;
-			taskId?: string;
-			reportPath?: string;
-			waitingDependency?: boolean;
-			unmetDependencies?: TaskDependency[];
-			followUpOf?: string;
-			findingRef?: string;
-			sourceClosed?: boolean;
-			warnings?: string[];
-			parallelNotes?: string[];
-			text: string;
-		}>(event.tasks.length);
-		const resolvedKeys = new Map<string, string>();
-		const failedKeys = new Map<string, string>();
-		const followUpTracker = new Map<string, { succeeded: number; failed: number; keepOpen: boolean }>();
-		const recordFollowUp = (item: { applyDefaults?: boolean; followUpOf?: string; keepSourceOpen?: boolean }, ok: boolean) => {
-			const src = item.applyDefaults ? item.followUpOf?.trim() : undefined;
-			if (!src) return;
-			const state = followUpTracker.get(src) ?? { succeeded: 0, failed: 0, keepOpen: false };
-			if (ok) state.succeeded += 1;
-			else state.failed += 1;
-			if (item.keepSourceOpen) state.keepOpen = true;
-			followUpTracker.set(src, state);
-		};
-		for (const i of plan.order) {
-			const rawItem = event.tasks[i]!;
-			const itemKey = rawItem.key?.trim() || undefined;
-			const itemTarget = String(rawItem.target ?? "").trim();
-			const itemGoal = String(rawItem.goal ?? rawItem.task ?? "");
-			const itemReviewOf = rawItem.reviewOf?.trim() || undefined;
-			const itemIndependent = rawItem.independent === true;
-			if (!itemTarget) {
-				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: "", ok: false, text: "create_task requires a non-empty target." };
-				resultsByIndex[i] = fail;
-				if (itemKey) failedKeys.set(itemKey, fail.text);
-				recordFollowUp(rawItem, false);
-				continue;
-			}
-			if (!itemGoal.trim() && !itemReviewOf && !itemIndependent) {
-				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: "create_task requires a non-empty goal (or reviewOf / options.independent: true)." };
-				resultsByIndex[i] = fail;
-				if (itemKey) failedKeys.set(itemKey, fail.text);
-				recordFollowUp(rawItem, false);
-				continue;
-			}
-			let failedUpstream: string | undefined;
-			const resolvedDeps: TaskDependency[] | undefined = rawItem.dependsOn?.map((dep) => {
-				const ref = dep.taskId.trim();
-				if (failedKeys.has(ref)) {
-					failedUpstream = `upstream batch key "${ref}" failed (${failedKeys.get(ref)})`;
-					return dep;
-				}
-				const mapped = resolvedKeys.get(ref);
-				return mapped ? { taskId: mapped, condition: dep.condition } : dep;
-			});
-			if (failedUpstream) {
-				const fail = { index: i, ...(itemKey ? { key: itemKey } : {}), target: itemTarget, ok: false, text: `create_task skipped: ${failedUpstream}.` };
-				resultsByIndex[i] = fail;
-				if (itemKey) failedKeys.set(itemKey, fail.text);
-				recordFollowUp(rawItem, false);
-				continue;
-			}
-			const item = resolvedDeps ? { ...rawItem, dependsOn: resolvedDeps } : rawItem;
-			const liveTeam = host.reload();
-			const liveManager = liveTeam.members[actor.name];
-			if (!liveManager || liveManager.name === "boss" || (liveManager.generation ?? 1) !== actor.generation) {
-				return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
-			}
-			try {
-				const single = await delegateSingleTask(host, actor, liveManager, liveTeam, item);
-				const rec = {
-					index: i,
-					...(itemKey ? { key: itemKey } : {}),
-					target: typeof single.details?.target === "string" ? single.details.target : itemTarget,
-					ok: single.ok,
-					...(typeof single.details?.codename === "string" ? { codename: single.details.codename } : {}),
-					...(typeof single.details?.taskId === "string" ? { taskId: single.details.taskId } : {}),
-					...(typeof single.details?.reportPath === "string" ? { reportPath: single.details.reportPath } : {}),
-					...(single.details?.waitingDependency === true ? { waitingDependency: true } : {}),
-					...(Array.isArray(single.details?.unmetDependencies)
-						? { unmetDependencies: single.details.unmetDependencies as TaskDependency[] }
-						: {}),
-					...(typeof single.details?.followUpOf === "string" ? { followUpOf: single.details.followUpOf } : {}),
-					...(typeof single.details?.findingRef === "string" ? { findingRef: single.details.findingRef } : {}),
-					...(single.details?.sourceClosed === true ? { sourceClosed: true } : {}),
-					...(Array.isArray(single.details?.warnings) ? { warnings: single.details.warnings as string[] } : {}),
-					...(Array.isArray(single.details?.parallelNotes) ? { parallelNotes: single.details.parallelNotes as string[] } : {}),
-					text: single.text,
-				};
-				resultsByIndex[i] = rec;
-				recordFollowUp(rawItem, rec.ok);
-				if (itemKey) {
-					if (rec.ok && rec.taskId) resolvedKeys.set(itemKey, rec.taskId);
-					else failedKeys.set(itemKey, rec.text);
-				}
-			} catch (error) {
-				const fail = {
-					index: i,
-					...(itemKey ? { key: itemKey } : {}),
-					target: itemTarget,
-					ok: false,
-					text: `create_task failed: ${(error as Error).message}`,
-				};
-				resultsByIndex[i] = fail;
-				recordFollowUp(rawItem, false);
-				if (itemKey) failedKeys.set(itemKey, fail.text);
-			}
-		}
-		for (const [sourceId, state] of followUpTracker.entries()) {
-			if (state.succeeded > 0 && state.failed === 0 && !state.keepOpen) {
-				const closed = await tryAutoCloseManagerFollowUpSource(host, actor, sourceId);
-				if (closed) {
-					for (const rec of resultsByIndex) {
-						if (rec.ok && rec.followUpOf === sourceId) rec.sourceClosed = true;
-					}
-				}
-			}
-		}
-		const results = resultsByIndex;
-		const succeeded = results.filter((r) => r.ok).length;
-		const failed = results.length - succeeded;
-		const taskIds = results.filter((r) => r.ok && r.taskId).map((r) => r.taskId!);
-		const lines = [
-			`Batch create_task: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}`,
-			...results.map((r) => {
-				if (r.ok) {
-					const keyPart = r.key ? ` [${r.key}]` : "";
-					const followPart = r.followUpOf
-						? ` (followUpOf=${r.followUpOf}${r.findingRef ? ` ${r.findingRef}` : ""}${r.sourceClosed ? ", source closed" : ""})`
-						: "";
-					const waitPart = r.waitingDependency
-						? ` (waiting on: ${formatDependencySummary(r.unmetDependencies ?? [])})`
-						: "";
-					const warnPart = r.warnings?.length ? ` [Potential write overlap: ${r.warnings.join("; ")}]` : "";
-					const parallelPart = r.parallelNotes?.length ? ` [Same-file parallel (disjoint symbols): ${r.parallelNotes.join("; ")}]` : "";
-					return `- [${r.index + 1}]${keyPart} OK ${r.codename ?? r.target} · taskId=${r.taskId}${followPart}${waitPart}${warnPart}${parallelPart}`;
-				}
-				return `- [${r.index + 1}] FAILED ${r.target || "(empty)"} · ${r.text}`;
-			}),
-		];
-		return {
-			ok: failed === 0,
-			text: lines.join("\n"),
-			details: {
-				batch: true,
-				total: results.length,
-				succeeded,
-				failed,
-				taskIds,
-				results,
-			},
-		};
-	}
-
-	const singleReply = await delegateSingleTask(host, actor, manager, team, event);
-	if (
-		singleReply.ok &&
-		event.applyDefaults &&
-		event.followUpOf?.trim() &&
-		!event.keepSourceOpen &&
-		singleReply.details?.sourceClosed !== true
-	) {
-		const closed = await tryAutoCloseManagerFollowUpSource(host, actor, event.followUpOf.trim());
-		if (closed) {
-			return {
-				...singleReply,
-				text: singleReply.text.replace(
-					new RegExp(`(followUpOf=${event.followUpOf.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?: \\([^)]*\\))?)`),
-					"$1, source closed",
-				),
-				details: { ...(singleReply.details ?? {}), sourceClosed: true },
-			};
-		}
-	}
-	return singleReply;
+	return { ok: false, text: "Refused: use create_wf to dispatch workflows; delegate only accepts hire or fire." };
 }
 
 export async function handleDelegateForHost(
@@ -1708,16 +1213,16 @@ export async function handleMemberRpcForHost(
 				const { stale: _s, ...reply } = await executeMemberTalk(host, actor, request);
 				return reply;
 			}
-			case "rework_task": {
-				const { stale: _s, ...reply } = await executeMemberReworkTask(host, actor, request);
+			case "create_wf": {
+				const { stale: _s, ...reply } = await executeMemberCreateWf(host, actor, request);
 				return reply;
 			}
-			case "finish_task": {
-				const { stale: _s, ...reply } = await executeMemberFinishTask(host, actor, request);
+			case "update_wf": {
+				const { stale: _s, ...reply } = await executeMemberUpdateWf(host, actor, request);
 				return reply;
 			}
-			case "update_task": {
-				const { stale: _s, ...reply } = await executeMemberUpdateTask(host, actor, request);
+			case "finish_wf": {
+				const { stale: _s, ...reply } = await executeMemberFinishWf(host, actor, request);
 				return reply;
 			}
 			case "board": {
@@ -1752,31 +1257,6 @@ export async function handleMemberRpcForHost(
 					details: {
 						...(res.name ? { name: res.name } : {}),
 						...(res.members ? { members: res.members } : {}),
-					},
-				};
-			}
-			case "workflow": {
-				const res = await host.handleWorkflowAction(actor.name, {
-					action: request.action,
-					...(request.workflowId ? { workflowId: request.workflowId } : {}),
-					...(request.name ? { name: request.name } : {}),
-					...(request.parentTaskId ? { parentTaskId: request.parentTaskId } : {}),
-					...(request.nodes ? { nodes: request.nodes } : {}),
-					...(request.edges ? { edges: request.edges } : {}),
-					...(request.nodeId ? { nodeId: request.nodeId } : {}),
-					...(request.branch ? { branch: request.branch } : {}),
-					...(request.note ? { note: request.note } : {}),
-					...(request.nodeIds ? { nodeIds: request.nodeIds } : {}),
-					...(request.closeSources !== undefined ? { closeSources: request.closeSources } : {}),
-					...(request.resetRounds !== undefined ? { resetRounds: request.resetRounds } : {}),
-					...(request.reason ? { reason: request.reason } : {}),
-				});
-				return {
-					ok: res.ok,
-					text: res.message,
-					details: {
-						action: res.action,
-						...(res.workflowId ? { workflowId: res.workflowId } : {}),
 					},
 				};
 			}

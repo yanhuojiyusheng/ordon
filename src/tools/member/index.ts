@@ -2,22 +2,20 @@ import type { StewardLanguage } from "../../i18n/index.ts";
 import { createWaitTool, type WaitRequest, type WaitStartOutcome } from "../wait.ts";
 import { createMemberBgTaskTool } from "./bg-task.ts";
 import { createMemberBoardTool } from "./board.ts";
-import { createMemberCreateTaskTool } from "./create-task.ts";
+import { createMemberCreateWfTool } from "./create-wf.ts";
 import { createDeliverTool } from "./deliver.ts";
 import { createMemberDeptTool } from "./dept.ts";
-import { createMemberFinishTaskTool } from "./finish-task.ts";
+import { createMemberFinishWfTool } from "./finish-wf.ts";
 import { createFireTool } from "./fire.ts";
-import { createMemberGetTaskTool } from "./get-task.ts";
+import { createMemberGetWfTool } from "./get-wf.ts";
 import { createHireTool } from "./hire.ts";
 import { createNoteTool } from "./note.ts";
 import { createMemberPlanTool, type MemberActiveTaskRef } from "./plan.ts";
 import { createMemberPoolTool } from "./pool.ts";
 import { createReportTool } from "./report.ts";
 import type { CallHostRpc, EmitMemberEvent } from "./request.ts";
-import { createMemberReworkTaskTool } from "./rework-task.ts";
 import { createTalkTool } from "./talk.ts";
-import { createMemberUpdateTaskTool } from "./update-task.ts";
-import { createMemberWorkflowTool } from "./workflow.ts";
+import { createMemberUpdateWfTool } from "./update-wf.ts";
 import { createMemberWorktreeTool } from "./worktree.ts";
 
 export function createMemberTools(
@@ -54,11 +52,10 @@ export function createMemberTools(
 	const wasRecentlyReportedDone = (taskId?: string): boolean =>
 		taskId ? recentReportedDone.has(taskId.trim()) : recentReportedDone.size > 0;
 	return [
-		...(tools.includes("create_task") ? [createMemberCreateTaskTool(generation, emit, callHost)] : []),
-		...(tools.includes("update_task") ? [createMemberUpdateTaskTool(generation, emit, callHost)] : []),
-		...(tools.includes("rework_task") ? [createMemberReworkTaskTool(generation, emit, callHost)] : []),
-		...(tools.includes("get_task") ? [createMemberGetTaskTool(readTasks)] : []),
-		...(tools.includes("finish_task") ? [createMemberFinishTaskTool(generation, emit, callHost)] : []),
+		...(tools.includes("create_wf") ? [createMemberCreateWfTool(generation, emit, callHost)] : []),
+		...(tools.includes("update_wf") ? [createMemberUpdateWfTool(generation, emit, callHost)] : []),
+		...(tools.includes("get_wf") ? [createMemberGetWfTool(readTasks)] : []),
+		...(tools.includes("finish_wf") ? [createMemberFinishWfTool(generation, emit, callHost)] : []),
 		...(tools.includes("plan")
 			? [createMemberPlanTool(generation, listOwnOpenTasks ?? (() => []), emit, role, wasRecentlyReportedDone, getLanguage, callHost)]
 			: []),
@@ -67,7 +64,6 @@ export function createMemberTools(
 		...(tools.includes("bg_task") ? [createMemberBgTaskTool(generation, emit, callHost)] : []),
 		...(tools.includes("dept") ? [createMemberDeptTool(generation, emit, callHost)] : []),
 		...(tools.includes("pool") ? [createMemberPoolTool(generation, emit, callHost)] : []),
-		...(tools.includes("workflow") ? [createMemberWorkflowTool(generation, emit, callHost)] : []),
 		...(tools.includes("hire") ? [createHireTool(generation, emit, callHost)] : []),
 		...(tools.includes("fire") ? [createFireTool(generation, emit, callHost)] : []),
 		...(tools.includes("note") ? [createNoteTool(generation, emit, callHost)] : []),

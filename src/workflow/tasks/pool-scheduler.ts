@@ -564,6 +564,7 @@ export function enqueueWaitingPoolTaskForHost(
 		actorGeneration?: number;
 		reviewOfVersion?: number;
 		excludeTargets?: readonly string[];
+		worktreeId?: string;
 		workflowId?: string;
 		workflowNodeId?: string;
 		workflowNodeKind?: "work" | "gate" | "eval";
@@ -620,6 +621,7 @@ export function enqueueWaitingPoolTaskForHost(
 		state: "queued",
 		stateRevision: 1,
 		createdAt: now,
+		...(input.worktreeId ? { worktreeId: input.worktreeId } : {}),
 		...(input.workflowId ? { workflowId: input.workflowId } : {}),
 		...(input.workflowNodeId ? { workflowNodeId: input.workflowNodeId } : {}),
 		...(input.workflowNodeKind ? { workflowNodeKind: input.workflowNodeKind } : {}),
@@ -820,6 +822,7 @@ export function drainPoolQueueForHost(
 		);
 		const effectiveContextMode: ContextMode | undefined = spec?.contextMode ?? row.contextMode;
 		if (effectiveContextMode) pendingTask.contextMode = effectiveContextMode;
+		if (row.worktreeId) pendingTask.worktreeId = row.worktreeId;
 
 		const claimedMember = host.team.members[memberName];
 		const claimedReportPath = reportFile(
@@ -849,6 +852,7 @@ export function drainPoolQueueForHost(
 							generation: pendingTask.generation,
 							acceptedAt: pendingTask.acceptedAt,
 							...(pendingTask.isolate ? { isolate: true } : {}),
+							...(pendingTask.worktreeId ? { worktreeId: pendingTask.worktreeId } : {}),
 							...(pendingTask.readOnly ? { readOnly: true } : {}),
 							...(pendingTask.contextMode ? { contextMode: pendingTask.contextMode } : {}),
 							...(pendingTask.files?.length ? { files: [...pendingTask.files] } : {}),

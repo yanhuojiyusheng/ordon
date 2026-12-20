@@ -40,6 +40,10 @@ const ACTIVITY_BUCKET_MS = 5_000;
 const TRANSITION_TTL_MS = 500;
 /** Allowlist of non-shell tools whose argument summary may safely be restored during history replay (strict M13: bash/codemode and the like never restore historical arguments). */
 const SAFE_HYDRATE_ARG_TOOLS = new Set([
+	"create_wf",
+	"update_wf",
+	"finish_wf",
+	"get_wf",
 	"create_task",
 	"update_task",
 	"rework_task",
@@ -54,6 +58,7 @@ const SAFE_HYDRATE_ARG_TOOLS = new Set([
 	"get_task",
 	"dept",
 	"department",
+	"pool",
 	"board",
 	"note",
 	"deliver",

@@ -9,7 +9,7 @@ const parameters = Type.Object({
 		Type.String({
 			minLength: 1,
 			description:
-				"[optional] Open task ID belonging to target. When set, stores a task-scoped note shown first in [NOTES] (preserved across rework_task and auto-cleaned when finish_task closes the task). Omit to store a persistent project-scoped note that stays across tasks.",
+				"[optional] Open task ID belonging to target. When set, stores a task-scoped note shown first in [NOTES] (auto-cleaned when the task closes). Omit to store a persistent project-scoped note that stays across tasks.",
 		}),
 	),
 	mode: Type.Optional(
@@ -26,7 +26,7 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Note",
 		exposure: "model-only",
 		description:
-			"Leave a silent handover tip in a member's [NOTES] block (never wakes or interrupts the member, unlike talk; does not rewrite task contract fields, unlike update_task). Pass taskId to attach a task-scoped tip to an open task (rendered first in [NOTES], kept across rework_task, auto-cleaned on finish_task). Omit taskId for a persistent project-scoped note in members/<dir>/notes.md. Default mode=\"prepend\" inserts at the top as item 1. (4,000-char cap, oldest trimmed from the tail); mode=\"replace\" overwrites the chosen scope.",
+			"Leave a silent handover tip in a member's [NOTES] block (never wakes or interrupts the member, unlike talk; does not rewrite workflow contract fields, unlike update_wf). Pass taskId to attach a task-scoped tip to an open task (rendered first in [NOTES], auto-cleaned on close). Omit taskId for a persistent project-scoped note in members/<dir>/notes.md. Default mode=\"prepend\" inserts at the top as item 1. (4,000-char cap, oldest trimmed from the tail); mode=\"replace\" overwrites the chosen scope.",
 		parameters,
 		/**
 		 * Deliberately outside both `checkBossDirectCommandGate` and `authorize()`: `note` is boss-only (this tool is

@@ -34,8 +34,8 @@ import {
 	parentOf,
 } from "./department.js";
 
-/** Action kinds: management actions (hire/fire/note/board/dept/pool/workflow/create_task/update_task/rework_task/finish_task/worktree) and conversation (talk) all go through authorization. */
-export type Action = "hire" | "fire" | "note" | "board" | "dept" | "pool" | "workflow" | "create_task" | "update_task" | "rework_task" | "finish_task" | "worktree" | "talk";
+/** Action kinds: management actions (hire/fire/note/board/dept/pool/workflow/create_wf/update_wf/finish_wf/create_task/update_task/finish_task/worktree) and conversation (talk) all go through authorization. */
+export type Action = "hire" | "fire" | "note" | "board" | "dept" | "pool" | "workflow" | "create_wf" | "update_wf" | "finish_wf" | "create_task" | "update_task" | "finish_task" | "worktree" | "talk";
 
 export interface Request {
 	/** The initiator's member name (the foreground passes `"boss"`). */
@@ -268,13 +268,11 @@ export function authorize(team: Team, request: Request): Verdict {
 		};
 	}
 
-	if (request.action === "finish_task" || request.action === "update_task" || request.action === "rework_task") {
+	if (request.action === "finish_task" || request.action === "update_task" || request.action === "finish_wf" || request.action === "update_wf") {
 		const actionLabel =
-			request.action === "update_task"
-				? "update the task with update_task"
-				: request.action === "rework_task"
-					? "send it back with rework_task"
-					: "close it with finish_task";
+			request.action === "update_task" || request.action === "update_wf"
+				? "update the workflow with update_wf"
+				: "close it with finish_wf";
 		if (!callerIsManager) {
 			return { ok: false, reason: `Refused: ${caller.codename} is not the serving department manager; only the assigner or boss may ${actionLabel}` };
 		}
@@ -383,9 +381,9 @@ export function authorize(team: Team, request: Request): Verdict {
 		return { ok: true };
 	}
 
-	if (request.action === "create_task") {
-		if (target.name === caller.name) return { ok: false, reason: "Refused: you cannot create_task for yourself" };
-		if (target.role === "boss") return { ok: false, reason: "Refused: you cannot create tasks for boss; use report to escalate" };
+	if (request.action === "create_task" || request.action === "create_wf") {
+		if (target.name === caller.name) return { ok: false, reason: "Refused: you cannot create_wf for yourself" };
+		if (target.role === "boss") return { ok: false, reason: "Refused: you cannot create workflows for boss; use report to escalate" };
 		if (
 			isDirectReportOfManager(team, dept, target) ||
 			isFractalPeer(team, caller, target) ||
@@ -395,7 +393,7 @@ export function authorize(team: Team, request: Request): Verdict {
 		}
 		return {
 			ok: false,
-			reason: `Refused: ${target.codename} ${departmentOf(target) ? `is in "${departmentOf(target)}"` : "is a boss direct report"}; a manager may only create_task for own direct reports (including direct sub-department managers) or peers (direct reports of the same parent and sibling managers), never skip levels or cross branches`,
+			reason: `Refused: ${target.codename} ${departmentOf(target) ? `is in "${departmentOf(target)}"` : "is a boss direct report"}; a manager may only create_wf for own direct reports (including direct sub-department managers) or peers (direct reports of the same parent and sibling managers), never skip levels or cross branches`,
 		};
 	}
 
@@ -426,7 +424,7 @@ export function authorize(team: Team, request: Request): Verdict {
 export function checkBossDirectCommandGate(
 	team: Team,
 	targetRaw: string,
-	action: "create_task" | "talk" | "update_task" | "rework_task",
+	action: "create_wf" | "update_wf" | "create_task" | "talk" | "update_task",
 	overrideManager?: boolean,
 ): string | undefined {
 	if (overrideManager === true) return undefined;
@@ -449,20 +447,19 @@ export function checkBossDirectCommandGate(
 	const responsible = ancestors.find((item) => Boolean(item.manager));
 	if (!responsible?.manager) return undefined;
 	const lead = responsible.manager;
+	const isAssign = action === "create_wf" || action === "create_task";
 	const actionLabel =
-		action === "create_task"
+		isAssign
 			? "assign work"
 			: action === "talk"
 				? "talk"
-				: action === "update_task"
-					? "amend the contract of a task owned by"
-					: "send back for rework a task owned by";
+				: "amend the contract of a workflow owned by";
 	const actionHint =
-		action === "create_task"
-			? `assign the task to the manager ${lead.codename}(${lead.name}) of "${responsible.department}" and let them coordinate the breakdown`
+		isAssign
+			? `assign the workflow to the manager ${lead.codename}(${lead.name}) of "${responsible.department}" and let them coordinate the breakdown`
 			: action === "talk"
-				? `contact the manager ${lead.codename}(${lead.name}) of "${responsible.department}" directly (check progress with get_task(); no need to wake subordinates)`
-				: `coordinate with the manager ${lead.codename}(${lead.name}) of "${responsible.department}" (check the task with get_task(); its contract and review belong to that branch)`;
+				? `contact the manager ${lead.codename}(${lead.name}) of "${responsible.department}" directly (check progress with get_wf(); no need to wake subordinates)`
+				: `coordinate with the manager ${lead.codename}(${lead.name}) of "${responsible.department}" (check progress with get_wf(); its contract and review belong to that branch)`;
 	return `Refused to skip levels (${actionLabel}): ${target.codename}(${target.name}) belongs to "${dept.name}", which has a serving manager. ${actionHint}; only when that manager is unreachable or for urgent damage control may you pass overrideManager: true to intervene explicitly.`;
 }
 

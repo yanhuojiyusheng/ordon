@@ -23,6 +23,7 @@ export interface PendingTask {
 	assignerGeneration?: number;
 	assignerDepartment?: string;
 	isolate?: boolean;
+	worktreeId?: string;
 	readOnly?: boolean;
 	contextMode?: ContextMode;
 	files?: string[];

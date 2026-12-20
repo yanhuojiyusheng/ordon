@@ -172,6 +172,7 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	// 1. Acceptance & merge
 	const hasAcceptMerge = calls.some(
 		(tc) =>
+			tc.name === "finish_wf" ||
 			tc.name === "finish_task" ||
 			(tc.name === "worktree" && tc.subAction !== undefined && ACCEPT_MERGE_WORKTREE_ACTIONS.has(tc.subAction)),
 	);
@@ -183,6 +184,7 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 			(tc) =>
 				tc.name === "review_task" ||
 				tc.name === "rework_task" ||
+				(tc.name === "create_wf" && tc.subAction === "rework") ||
 				(tc.name === "create_task" && (tc.subAction === "review" || tc.subAction === "batch_review")) ||
 				(tc.name === "worktree" && (!tc.subAction || REVIEW_WORKTREE_ACTIONS.has(tc.subAction))),
 		) ||
@@ -191,7 +193,10 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 
 	// 3. Task dispatch & staff messaging
 	const hasDispatch = calls.some(
-		(tc) => (tc.name === "create_task" && tc.subAction !== "boss") || DISPATCH_TOOLS.has(tc.name),
+		(tc) =>
+			(tc.name === "create_wf" && tc.subAction !== "boss") ||
+			(tc.name === "create_task" && tc.subAction !== "boss") ||
+			DISPATCH_TOOLS.has(tc.name),
 	);
 	if (hasDispatch) return "dispatch";
 
@@ -203,8 +208,9 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	const hasPlanning = calls.some(
 		(tc) =>
 			PLANNING_TOOLS.has(tc.name) ||
+			(tc.name === "create_wf" && tc.subAction === "boss") ||
 			(tc.name === "create_task" && tc.subAction === "boss") ||
-			(!isReportLikeWake && EXPLORE_TOOLS.has(tc.name) && trigger.from !== "get_task"),
+			(!isReportLikeWake && EXPLORE_TOOLS.has(tc.name) && trigger.from !== "get_task" && trigger.from !== "get_wf"),
 	);
 	if (hasPlanning) return "planning";
 

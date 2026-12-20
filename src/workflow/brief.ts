@@ -28,6 +28,78 @@ export interface WriteScopeSpec {
 
 export type WriteScopeEntry = string | WriteScopeSpec;
 
+const WRITE_SCOPE_GLOB_CHARS_RE = /[*?[\]]/;
+
+/**
+ * Parse compact string-shorthand `writeScope` entries into canonical `WriteScopeEntry[]`:
+ * - Trailing `/` (e.g. `"src/team/"`, `".github/"`) -> `{ dir: "src/team" }`
+ * - `"dir:..."` -> `{ dir: "..." }`
+ * - `"file:..."` -> `{ file: "..." }` (supports optional `#symA,symB`)
+ * - `"src/foo.ts#fnA,fnB"` -> `{ path: "src/foo.ts", symbols: ["fnA", "fnB"] }`
+ * - Everything else -> plain path / glob string
+ */
+export function parseWriteScopeShorthand(entries: readonly string[] | undefined): WriteScopeEntry[] | undefined {
+	if (entries === undefined) return undefined;
+	const out: WriteScopeEntry[] = [];
+	for (const raw of entries) {
+		const trimmed = String(raw ?? "").trim();
+		if (!trimmed) continue;
+		if (trimmed.startsWith("dir:")) {
+			const dirPath = trimmed.slice(4).trim().replace(/\/+$/, "");
+			if (!dirPath) throw new Error('writeScope "dir:" entry requires a non-empty directory path.');
+			if (dirPath.includes("#")) {
+				throw new Error(`writeScope directory "${trimmed}" cannot specify #symbols.`);
+			}
+			out.push({ dir: dirPath });
+			continue;
+		}
+		const isExplicitFile = trimmed.startsWith("file:");
+		const body = isExplicitFile ? trimmed.slice(5).trim() : trimmed;
+		if (!body) {
+			throw new Error('writeScope "file:" entry requires a non-empty file path.');
+		}
+		const hashIdx = body.indexOf("#");
+		if (hashIdx >= 0) {
+			const pathPart = body.slice(0, hashIdx).trim();
+			const rawSyms = body.slice(hashIdx + 1).trim();
+			if (!pathPart) {
+				throw new Error(`writeScope entry "${trimmed}" is missing a file path before "#".`);
+			}
+			if (pathPart.endsWith("/") || pathPart.endsWith("\\")) {
+				throw new Error(`writeScope directory "${pathPart}" cannot specify #symbols.`);
+			}
+			if (WRITE_SCOPE_GLOB_CHARS_RE.test(pathPart)) {
+				throw new Error(`writeScope glob "${pathPart}" cannot specify #symbols.`);
+			}
+			const symbols = [
+				...new Set(
+					rawSyms
+						.split(",")
+						.map((s) => s.trim())
+						.filter(Boolean),
+				),
+			];
+			if (symbols.length === 0) {
+				throw new Error(`writeScope entry "${trimmed}" must list at least one symbol after "#".`);
+			}
+			out.push(isExplicitFile ? { file: pathPart, symbols } : { path: pathPart, symbols });
+			continue;
+		}
+		if (isExplicitFile) {
+			out.push({ file: body });
+			continue;
+		}
+		if ((body.endsWith("/") || body.endsWith("\\")) && !WRITE_SCOPE_GLOB_CHARS_RE.test(body)) {
+			const dirPath = body.replace(/[\\/]+$/, "");
+			if (!dirPath) throw new Error(`writeScope directory "${trimmed}" cannot be empty.`);
+			out.push({ dir: dirPath });
+			continue;
+		}
+		out.push(body);
+	}
+	return out;
+}
+
 /** One finding from a review/analysis task intentionally dismissed rather than converted into a fix task. */
 export interface DismissedFinding {
 	/** Short finding identifier or label (e.g. `"#3"`, `"P2-legacy"`). */

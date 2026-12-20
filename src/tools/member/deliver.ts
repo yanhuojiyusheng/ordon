@@ -106,7 +106,7 @@ function deliverDocsFor(role: string | undefined): { description: string; prompt
 	const base =
 		`Call it alone once verified. Formally submit a completed task as an immutable versioned deliverable (v1, v2, ...; rendered body hard cap ${DELIVERABLE_MAX_CHARS} chars; concise bullet points only — never paste raw logs, full git diffs, or restate the task). ` +
 		`Deliverables <= ${DELIVERABLE_INLINE_MAX_CHARS} chars are shown inline to your superior; longer ones are persisted to your deliverables folder and sent as a compact summary + file path (the host auto-attaches a git diff summary for isolated worktrees). ` +
-		`Only \`summary\` is always required (\`reworkResponse\` is required on v2+ rework); leave non-applicable optional fields empty. When this is your last open task, deliver terminates this turn immediately and freezes your worktree read-only until rework_task or talk (final plan step auto-completes; no need to pair with plan).`;
+		`Only \`summary\` is always required (\`reworkResponse\` is required on v2+ rework); leave non-applicable optional fields empty. When this is your last open task, deliver terminates this turn immediately and freezes your worktree read-only until a new round or workflow settlement (final plan step auto-completes; no need to pair with plan).`;
 	if (role === "reviewer" || role === "explorer") {
 		return {
 			description: `${base} State your clear verdict or conclusion upfront in \`summary\`; use \`changes\` for key inspected evidence and \`risks\` for concrete findings.`,
@@ -152,7 +152,7 @@ export function createDeliverTool(
 				} else if (candidates.length === 0) {
 					if (pendingReview.length > 0) {
 						return refused(
-							`Refused: you have no active or queued task to auto-bind for deliver (${pendingReview.map((t) => t.taskId.trim()).join(", ")} already in pending_review awaiting acceptance). Wait for finish_task or rework_task, or check get_task and pass an active taskId explicitly.`,
+							`Refused: you have no active or queued task to auto-bind for deliver (${pendingReview.map((t) => t.taskId.trim()).join(", ")} already awaiting settlement). Wait for a new assignment or check get_wf and pass an active taskId explicitly.`,
 						);
 					}
 					return refused(

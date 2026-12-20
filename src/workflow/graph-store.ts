@@ -1,10 +1,10 @@
 /**
- * Durable local ledger (`workflows.json`, version 2) and append-only archive
- * (`logs/workflow-history.jsonl`) for the unified workflow graph engine.
+ * Durable local ledger (`workflows.json`, version 3) and append-only archive
+ * (`logs/workflow-history.jsonl`) for the unified workflow engine.
  *
  * Strictly obeys the synchronous `withStateLock` red line (never holds locks across `await`)
- * and M13 secret redaction on all persisted strings. Legacy version-1 (DAG) records are dropped
- * on load: they predate the graph model and cannot be resumed safely.
+ * and M13 secret redaction on all persisted strings. Legacy version-1 and version-2 ledgers
+ * predate the unified `wf-*` pipeline model and are dropped cleanly on load.
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -13,12 +13,15 @@ import { withStateLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import {
+	GRAPH_EDGE_OUTCOMES,
 	GRAPH_NODE_KINDS,
 	GRAPH_NODE_STATES,
 	GRAPH_WORKFLOW_STATUSES,
 	type GraphEdge,
+	type GraphEdgeOutcome,
 	type GraphEdgeState,
 	type GraphNodeRecord,
+	type GraphRoundArchive,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowLedger,
 	type GraphWorkflowRecord,
@@ -28,15 +31,15 @@ import { redactCommandSecrets } from "./report.js";
 const VALID_KINDS = new Set<string>(GRAPH_NODE_KINDS);
 const VALID_STATES = new Set<string>(GRAPH_NODE_STATES);
 const VALID_STATUSES = new Set<string>(GRAPH_WORKFLOW_STATUSES);
+const VALID_OUTCOMES = new Set<string>(GRAPH_EDGE_OUTCOMES);
 
-const emptyLedger = (): GraphWorkflowLedger => ({ version: 2, workflows: {} });
+const emptyLedger = (): GraphWorkflowLedger => ({ version: 3, workflows: {} });
 
 /**
  * Thrown when `workflows.json` **exists but cannot be read** (0 bytes, broken JSON, invalid structure).
  *
- * It must be strictly distinguished from "file absent => empty ledger": the latter is a normal first run,
- * the former is user data corruption, and silently treating it as an empty ledger would let the next dirty
- * `mutateWorkflowLedger` overwrite every active workflow permanently.
+ * Strictly distinguished from "file absent => empty ledger": silently treating corruption as an empty ledger
+ * would let the next dirty `mutateWorkflowLedger` overwrite every active workflow permanently.
  */
 export class WorkflowLedgerCorruptError extends Error {
 	readonly path: string;
@@ -57,7 +60,6 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 		...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
 		...(node.outputSummary ? { outputSummary: redactCommandSecrets(node.outputSummary) } : {}),
 		...(node.blockReason ? { blockReason: redactCommandSecrets(node.blockReason) } : {}),
-		...(node.holdReason ? { holdReason: redactCommandSecrets(node.holdReason) } : {}),
 		...(node.gateResults
 			? {
 					gateResults: node.gateResults.map((r) => ({
@@ -70,11 +72,27 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 	};
 }
 
+function redactRoundArchive(archive: GraphRoundArchive): GraphRoundArchive {
+	return {
+		...archive,
+		nodeSummary: archive.nodeSummary.map((n) => ({
+			...n,
+			...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
+		})),
+	};
+}
+
 function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 	const nodes: Record<string, GraphNodeRecord> = {};
 	for (const [id, node] of Object.entries(wf.nodes)) nodes[id] = redactNode(node);
 	const edges = wf.edges.map((edge) => (edge.ref ? { ...edge, ref: redactCommandSecrets(edge.ref) } : edge));
-	return { ...wf, ...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}), nodes, edges };
+	return {
+		...wf,
+		...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}),
+		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory.map(redactRoundArchive) } : {}),
+		nodes,
+		edges,
+	};
 }
 
 const finiteOr = (value: unknown, fallback: number): number =>
@@ -88,10 +106,13 @@ function sanitizeEdge(raw: unknown, wfKey: string, filePath: string): GraphEdge 
 	if (typeof e.id !== "string" || typeof e.from !== "string" || typeof e.to !== "string" || typeof e.when !== "string") {
 		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has an edge missing id/from/to/when`);
 	}
+	if (!VALID_OUTCOMES.has(e.when)) {
+		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" edge "${e.id}" has invalid when: ${e.when}`);
+	}
 	return {
 		...(e as GraphEdge),
+		when: e.when as GraphEdgeOutcome,
 		back: e.back === true,
-		...(e.implicit === true ? { implicit: true } : {}),
 	};
 }
 
@@ -100,7 +121,7 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" is not an object`);
 	}
 	const rec = raw as Partial<GraphWorkflowRecord> & { version?: unknown };
-	if (rec.version !== 2) {
+	if (rec.version !== 3) {
 		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid version: ${String(rec.version)}`);
 	}
 	if (typeof rec.id !== "string" || !rec.id.trim()) {
@@ -119,6 +140,7 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid edges`);
 	}
 
+	const now = Date.now();
 	const nodes: Record<string, GraphNodeRecord> = {};
 	for (const [nodeId, rawNode] of Object.entries(rec.nodes)) {
 		if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
@@ -136,7 +158,7 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 			state: typeof n.state === "string" && VALID_STATES.has(n.state) ? n.state : "waiting",
 			pipe: n.pipe === "full" || n.pipe === "none" ? n.pipe : "summary",
 			activations: finiteOr(n.activations, 0),
-			updatedAt: finiteOr(n.updatedAt, Date.now()),
+			updatedAt: finiteOr(n.updatedAt, now),
 		};
 	}
 	const nodeOrder = Array.isArray(rec.nodeOrder)
@@ -146,8 +168,7 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 
 	const edges = rec.edges.map((rawEdge) => sanitizeEdge(rawEdge, wfKey, filePath));
 	for (const e of edges) {
-		// Sources may also be external taskIds; targets must be a node or the owner boundary.
-		if (e.to !== "owner" && !nodes[e.to]) {
+		if (!nodes[e.to]) {
 			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" edge "${e.id}" targets unknown node "${e.to}"`);
 		}
 	}
@@ -161,14 +182,34 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 		};
 	}
 
+	const round = Math.max(1, Math.floor(finiteOr(rec.round, 1)));
+	const reworkCount = Math.max(0, Math.floor(finiteOr(rec.reworkCount, round - 1)));
+	const entryNodes = Array.isArray(rec.entryNodes)
+		? rec.entryNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(nodes[nid]))
+		: [];
+	const outputNodes = Array.isArray(rec.outputNodes)
+		? rec.outputNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(nodes[nid]))
+		: [];
+	const contributors = Array.isArray(rec.contributors)
+		? [...new Set(rec.contributors.filter((c): c is string => typeof c === "string" && c.trim().length > 0))]
+		: [];
+	const createdAt = finiteOr(rec.createdAt, now);
+
 	return {
-		version: 2,
+		version: 3,
 		id: rec.id,
 		...(typeof rec.name === "string" && rec.name.trim() ? { name: rec.name } : {}),
 		owner: rec.owner,
 		ownerDepartment: typeof rec.ownerDepartment === "string" ? rec.ownerDepartment : "",
-		...(typeof rec.parentTaskId === "string" && rec.parentTaskId.trim() ? { parentTaskId: rec.parentTaskId } : {}),
-		status: typeof rec.status === "string" && VALID_STATUSES.has(rec.status) ? rec.status : "active",
+		...(typeof rec.parentWfId === "string" && rec.parentWfId.trim() ? { parentWfId: rec.parentWfId } : {}),
+		round,
+		reworkCount,
+		...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
+		contributors,
+		entryNodes,
+		outputNodes,
+		...(rec.isSingleShortcut === true ? { isSingleShortcut: true } : {}),
+		status: typeof rec.status === "string" && VALID_STATUSES.has(rec.status) ? rec.status : "running",
 		nodes,
 		nodeOrder,
 		edges,
@@ -176,8 +217,12 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 		edgeSeq: finiteOr(rec.edgeSeq, edges.length),
 		activitySeq: finiteOr(rec.activitySeq, 0),
 		...(typeof rec.notifiedSeq === "number" && Number.isFinite(rec.notifiedSeq) ? { notifiedSeq: rec.notifiedSeq } : {}),
-		createdAt: finiteOr(rec.createdAt, Date.now()),
-		updatedAt: finiteOr(rec.updatedAt, Date.now()),
+		...(Array.isArray(rec.roundsHistory) && rec.roundsHistory.length > 0
+			? { roundsHistory: rec.roundsHistory as GraphRoundArchive[] }
+			: {}),
+		createdAt,
+		roundStartedAt: finiteOr(rec.roundStartedAt, createdAt),
+		updatedAt: finiteOr(rec.updatedAt, now),
 	};
 }
 
@@ -187,17 +232,26 @@ function sanitizeLoadedLedger(raw: unknown, filePath: string): GraphWorkflowLedg
 		throw new WorkflowLedgerCorruptError(filePath, "invalid top-level structure (must be an object)");
 	}
 	const obj = raw as { version?: unknown; workflows?: unknown };
-	if (obj.version !== 1 && obj.version !== 2) {
-		throw new WorkflowLedgerCorruptError(filePath, `invalid top-level structure (version must be 2, read ${String(obj.version)})`);
+	if (obj.version !== 1 && obj.version !== 2 && obj.version !== 3) {
+		throw new WorkflowLedgerCorruptError(
+			filePath,
+			`invalid top-level structure (version must be 3, read ${String(obj.version)})`,
+		);
 	}
 	if (!obj.workflows || typeof obj.workflows !== "object" || Array.isArray(obj.workflows)) {
 		throw new WorkflowLedgerCorruptError(filePath, "invalid top-level structure (workflows must be an object)");
 	}
-	// Legacy version-1 (DAG) ledgers predate the graph model and cannot be resumed safely; drop them on load.
-	if (obj.version === 1) return ledger;
+	// Legacy v1/v2 ledgers predate the unified v3 pipeline model and cannot be resumed safely; drop on load.
+	if (obj.version === 1 || obj.version === 2) return ledger;
 	for (const [id, item] of Object.entries(obj.workflows as Record<string, unknown>)) {
-		// A stray legacy v1 record inside a v2 ledger is likewise dropped instead of being treated as corruption.
-		if (item && typeof item === "object" && !Array.isArray(item) && (item as { version?: unknown }).version === 1) continue;
+		if (
+			item &&
+			typeof item === "object" &&
+			!Array.isArray(item) &&
+			((item as { version?: unknown }).version === 1 || (item as { version?: unknown }).version === 2)
+		) {
+			continue;
+		}
 		ledger.workflows[id] = sanitizeWorkflow(item, id, filePath);
 	}
 	return ledger;
@@ -237,7 +291,6 @@ function readLedgerUnlocked(filePath: string): GraphWorkflowLedger {
 	try {
 		text = readFileSync(filePath, "utf8");
 	} catch (error) {
-		// Only "file absent" is a legal empty ledger; any other read failure is user data corruption.
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyLedger();
 		throw new WorkflowLedgerCorruptError(filePath, `file read failed: ${(error as Error).message}`);
 	}
@@ -261,11 +314,8 @@ export interface ReadWorkflowLedgerOptions {
 }
 
 /**
- * Read the workflow ledger. A missing file is a normal empty ledger.
- *
- * A corrupt existing file degrades to an empty ledger for read-only callers (with a deduped warning and an exposed
- * `workflowLedgerReadFault`) so unrelated hot paths (startup, deliver, settlement, wait barriers) keep running.
- * Writers and strict callers pass `{ strict: true }` / use `mutateWorkflowLedger`, which still throws and preserves bytes.
+ * Read the workflow ledger. Missing file => empty ledger; corrupt file degrades on non-strict reads
+ * while preserving bytes on disk and exposing `workflowLedgerReadFault`.
  */
 export function readWorkflowLedger(
 	paths: Pick<StewardPaths, "workflows">,
@@ -288,7 +338,6 @@ export function readWorkflowLedger(
 	}
 }
 
-/** Reason the last workflow ledger read failed, cleared after a successful read (mirrors `TaskStore.readFault`). */
 export function workflowLedgerReadFault(paths: Pick<StewardPaths, "workflows">): Error | undefined {
 	return readFaults.get(paths.workflows);
 }
@@ -326,6 +375,11 @@ export function appendWorkflowHistory(
 		...record,
 		...(record.name ? { name: redactCommandSecrets(record.name) } : {}),
 		...(record.reason ? { reason: redactCommandSecrets(record.reason) } : {}),
+		nodeSummary: record.nodeSummary.map((n) => ({
+			...n,
+			...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
+		})),
+		...(record.roundsHistory?.length ? { roundsHistory: record.roundsHistory.map(redactRoundArchive) } : {}),
 	};
 	withStateLock(paths, () => {
 		mkdirSync(dirname(paths.workflowHistory), { recursive: true });
@@ -343,7 +397,7 @@ export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">
 			if (!trimmed) continue;
 			try {
 				const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
-				if (parsed && typeof parsed.id === "string") out.push(parsed);
+				if (parsed && typeof parsed.id === "string" && parsed.version === 3) out.push(parsed);
 			} catch {
 				// Ignore corrupt JSONL lines.
 			}

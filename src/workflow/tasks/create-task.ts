@@ -25,6 +25,7 @@ import type { DispatchInsertOptions } from "./dispatch.js";
 
 export interface CreateTaskWorkflowMeta {
 	taskId?: string;
+	worktreeId?: string;
 	workflowId: string;
 	workflowNodeId: string;
 	workflowNodeKind: "work" | "eval";
@@ -521,6 +522,7 @@ export async function createTaskForHost(
 				...(workflowMeta
 					? {
 							...(workflowMeta.taskId ? { taskId: workflowMeta.taskId } : {}),
+							...(workflowMeta.worktreeId ? { worktreeId: workflowMeta.worktreeId } : {}),
 							workflowId: workflowMeta.workflowId,
 							workflowNodeId: workflowMeta.workflowNodeId,
 							workflowNodeKind: workflowMeta.workflowNodeKind,
@@ -587,6 +589,7 @@ export async function createTaskForHost(
 		...(claimedFromPool ? { pool: claimedFromPool } : {}),
 		...(workflowMeta
 			? {
+					...(workflowMeta.worktreeId ? { worktreeId: workflowMeta.worktreeId } : {}),
 					workflowId: workflowMeta.workflowId,
 					workflowNodeId: workflowMeta.workflowNodeId,
 					workflowNodeKind: workflowMeta.workflowNodeKind,

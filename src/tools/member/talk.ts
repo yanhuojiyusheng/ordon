@@ -11,7 +11,7 @@ const parameters = Type.Object({
 	}),
 	taskId: Type.Optional(
 		Type.String({
-			description: "Optional: taskId used only as a context annotation (links your own or the other side's task; omit it for general communication; pure talk never reactivates a ticket or reattaches a worktree, use rework_task to send work back)",
+			description: "Optional: taskId/wfId used only as a context annotation (omit it for general communication; pure talk never starts a new workflow round or reattaches a worktree—use create_wf({ wfId, ... }) for rework)",
 		}),
 	),
 });
@@ -24,7 +24,7 @@ function talkDocsFor(role: string | undefined, department: string | undefined): 
 	if (role === "manager") {
 		return {
 			description:
-				`Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no ticket state and reattaches no worktree). You may contact your direct superior (boss for a top-level department, or your parent department manager — or your acting superior up to boss while superior manager seats are vacant), direct subordinates in this department (including direct sub-department managers, plus members of vacant direct sub-departments while acting down), and peer members (same-parent direct colleagues and sibling managers). Send work back with rework_task, assign work with create_task, check progress with get_task, and report upward with report.`,
+				`Pure communication tool: for in-flight correction, verifying facts before acceptance or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; it changes no workflow/task state and reattaches no worktree). You may contact your direct superior (boss for a top-level department, or your parent department manager — or your acting superior up to boss while superior manager seats are vacant), direct subordinates in this department (including direct sub-department managers, plus members of vacant direct sub-departments while acting down), and peer members (same-parent direct colleagues and sibling managers). Launch or rework workflows with create_wf, inspect progress with get_wf, settle with finish_wf, and report upward with report.`,
 			promptSnippet: `Send a short pure-communication message to authorized superiors, subordinates and peers (within ${TALK_MAX_CHARS} characters, changes no ticket state).`,
 		};
 	}

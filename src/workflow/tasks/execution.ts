@@ -39,13 +39,13 @@ import type { UsageSnapshot } from "../task-usage.js";
 import type { NotificationGuard } from "../wait-barrier.js";
 import {
 	diffWorkingTreeSnapshot,
+	headCommitOf,
 	listChangedFiles,
 	pendingGitState,
 	reviewBaseOf,
 	snapshotWorkingTree,
 	type WorkingTreeSnapshot,
 } from "../worktree.js";
-import { isPlanStaleFromReworkRegistration } from "./rework.js";
 import {
 	cleanupReportTmp,
 	OwnershipRefused,
@@ -237,7 +237,7 @@ async function prepareTaskWorkspace(
 	if (!active() || host.closing) {
 		return undefined;
 	}
-	const hasExplicitTaskWorktree = Boolean(pending.reworkWorktree || pending.started?.worktree);
+	const hasExplicitTaskWorktree = Boolean(pending.worktreeId || pending.reworkWorktree || pending.started?.worktree);
 	const home = hasExplicitTaskWorktree
 		? undefined
 		: host.homeWorktreeOf(target) ??
@@ -259,7 +259,7 @@ async function prepareTaskWorkspace(
 		active() &&
 		!host.closing &&
 		(host.worktrees.isSettling?.() ||
-			(effectiveWriteTask && !pending.isolate && !pending.reworkWorktree && !departmentIsolate && host.mainWriter))
+			(effectiveWriteTask && !pending.isolate && !pending.worktreeId && !pending.reworkWorktree && !departmentIsolate && host.mainWriter))
 	) {
 		if (host.worktrees.isSettling?.()) {
 			await host.worktrees.waitForSettling();
@@ -299,8 +299,24 @@ async function prepareTaskWorkspace(
 
 	let isolation: ReturnType<RuntimeHost["isolateFor"]> = { isolation: false, reason: "" };
 	let releaseMainWriter: (() => void) | undefined;
+	let stepStartCommit: string | undefined;
 	try {
-		if (effectiveWriteTask || existing) {
+		if (pending.worktreeId) {
+			const sharedWt = host.worktreeOf(pending.worktreeId);
+			if (!sharedWt || !existsSync(sharedWt.path)) {
+				throw new Error(`Cannot bind pipeline worktree ${pending.worktreeId}: worktree is missing on disk.`);
+			}
+			host.worktrees.writers.set(taskId, target);
+			const bound = host.bindSharedWorktree(pending.worktreeId, target, sharedWt);
+			isolation = {
+				isolation: true,
+				record: bound.record,
+				lockFile: bound.lockFile,
+				reason: `isolated in shared pipeline worktree: ${bound.record.path} (branch ${bound.record.branch})`,
+				reasonZh: `已在流水线工作树里隔离：${bound.record.path}（分支 ${bound.record.branch}）`,
+			};
+			stepStartCommit = headCommitOf(bound.record.path);
+		} else if (effectiveWriteTask || existing) {
 			const verdict = host.isolationVerdict(target, Boolean(pending.isolate || pending.reworkWorktree || departmentIsolate));
 			host.worktrees.writers.set(taskId, target);
 			if (existing || (!prior && verdict.isolation)) {
@@ -335,17 +351,22 @@ async function prepareTaskWorkspace(
 		if (!prior) {
 			const worktree = isolation.isolation ? { path: isolation.record.path, createdAt: isolation.record.createdAt } : undefined;
 			const started: TaskStart = { at: startedAt, worktree };
-			if (host.options.sessionId) {
+			if (host.options.sessionId || stepStartCommit || pending.worktreeId) {
 				let refused: string | undefined;
 				hooks.mutateAssignedTasks((tasks, markDirty) => {
 					const row = tasks.get(taskId);
 					refused = hooks.ownershipOfRow(row, pending);
 					if (refused !== undefined || !row) return;
-					if (row.run) {
-						row.run.started = started;
-					} else {
-						row.run = { ...toRunSnapshot(pending, host.options.sessionId), started };
+					if (host.options.sessionId) {
+						if (row.run) {
+							row.run.started = started;
+						} else {
+							row.run = { ...toRunSnapshot(pending, host.options.sessionId), started };
+						}
 					}
+					if (pending.worktreeId) row.worktreeId = pending.worktreeId;
+					if (isolation.isolation) row.worktreeBranch = isolation.record.branch;
+					if (stepStartCommit) row.worktreeStartCommit = stepStartCommit;
 					if (row.startedAt === undefined) row.startedAt = startedAt;
 					row.roundStartedAt = startedAt;
 					row.lastProgressAt = Math.max(row.lastProgressAt ?? 0, startedAt);
@@ -401,12 +422,11 @@ export function composeTaskPromptForHost(
 		const planKept =
 			Boolean(recForPlan?.plan) &&
 			ledgerReworkText.length > 0 &&
-			pending.reworkPrompt.includes(ledgerReworkText) &&
-			!isPlanStaleFromReworkRegistration(recForPlan as AssignedTaskRecord);
+			pending.reworkPrompt.includes(ledgerReworkText);
 		const planGuidance = planKept
 			? " The current checklist was kept; continue with plan({ advance: true }) or update it."
-			: " Previous plan was reset; if you need a checklist for rework, create it with plan({ steps: [...] }) before calling plan({ advance: true }).";
-		const trigger = `Rework task ${taskId}: the latest contract governs the rework requirements (see the latest [TASKS] state block below; call get_task({ taskId: "${taskId}" }) for the full text).${planGuidance}`;
+			: " Previous plan was reset; if you need a checklist, create it with plan({ steps: [...] }) before calling plan({ advance: true }).";
+		const trigger = `Continue task ${taskId}: the latest contract governs the requirements (see the latest [TASKS] state block below; call get_wf({ wfId: "${taskId}" }) for the full text).${planGuidance}`;
 		const readOnlyReworkNote = pending.readOnly
 			? "[Read-only analysis task] Repository files may not be modified (writing design drafts or temporary artifacts under .pi/steward/tmp/ is allowed; if code changes are needed, report to the assigner and ask for a write task)."
 			: undefined;
@@ -534,7 +554,7 @@ export function settleDeliveredReportForHost(
 					return undefined;
 				}
 			}
-			if (explorerAutoClose || Boolean(rec.reviewOf) || rec.workflowNodeKind === "eval") {
+			if (explorerAutoClose || Boolean(rec.reviewOf) || Boolean(rec.workflowId)) {
 				if (shouldWriteNonZeroMetric && rec.metricStatus !== "done") {
 					rec.metricStatus = "done";
 					wroteMetricDone = true;
@@ -826,9 +846,16 @@ export function settleTaskOutcomeForHost(
 		const finalText = reported && rec?.lastReportText?.trim() ? rec.lastReportText : foreignDeliveries.length > 0 ? "" : reply;
 		const metricStatus = reported ? "done" as const : outcome.status;
 		let keptActiveOnApiError = false;
-		if (rec && (input.memberRole === "explorer" || Boolean(rec.reviewOf) || rec.workflowNodeKind === "eval") && (!error || reported)) {
+		const isWorkflowStep = Boolean(rec?.workflowId);
+		if (rec && (isWorkflowStep || ((input.memberRole === "explorer" || Boolean(rec.reviewOf)) && (!error || reported)))) {
 			if (!reported) {
-				if (finalText.trim()) rec.lastReportText = redactCommandSecrets(finalText);
+				if (error) {
+					rec.lastReportText = timeoutDetail
+						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
+						: `Failed: ${redactCommandSecrets(error)}`;
+				} else if (finalText.trim()) {
+					rec.lastReportText = redactCommandSecrets(finalText);
+				}
 				rec.reportPath = fallbackRoundReportPath;
 				if (rec.reviewOf) {
 					const subjectRec = tasks.get(rec.reviewOf);
@@ -862,7 +889,7 @@ export function settleTaskOutcomeForHost(
 					}
 				}
 			}
-			const closedAutoPlan = autoCompleteFinalPlanStep(rec.plan);
+			const closedAutoPlan = !error || reported ? autoCompleteFinalPlanStep(rec.plan) : undefined;
 			if (closedAutoPlan && closedAutoPlan !== rec.plan) {
 				rec.plan = closedAutoPlan;
 				stampPlanEpoch(rec);
@@ -1016,7 +1043,7 @@ export function settleTaskOutcomeForHost(
 						...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
 						...(res.record.independent ? { independent: true } : {}),
 						text: res.record.text,
-						outcome: "done",
+						outcome: error && !res.reported ? "cancelled" : "done",
 						createdAt: res.record.createdAt,
 						finishedAt,
 						durationMs: Math.max(0, finishedAt - res.record.createdAt),
@@ -1223,17 +1250,55 @@ export function settleTaskOutcomeForHost(
 		!error && !alreadyReportedDone && assigned && !autoClosed && !reply.trim() && foreignDeliveries.length === 0,
 	);
 	const finishReminder = endedWithoutDeliver
-		? `\n\n[ENDED WITHOUT DELIVER] ${who}'s turn ended for task ${taskId} with no formal deliverable and no reply text (report: ${basename(effectiveReportPath)}). Inspect via get_task({ taskId: "${taskId}" }), re-dispatch via rework_task({ taskId: "${taskId}", text: "..." }), or cancel via finish_task({ taskId: "${taskId}", outcome: "cancelled" }).`
+		? `\n\n[ENDED WITHOUT DELIVER] ${who}'s turn ended for task ${taskId} with no formal deliverable and no reply text (report: ${basename(effectiveReportPath)}). Inspect via get_wf({ wfId: "${assigned.workflowId ?? taskId}" }), start a rework round via create_wf({ wfId: "${assigned.workflowId ?? taskId}", ... }), or cancel via finish_wf({ wfId: "${assigned.workflowId ?? taskId}", outcome: "cancelled" }).`
 		: !error && !alreadyReportedDone && assigned && !autoClosed
-			? `\n\n[steward] Task ${taskId} is not settled yet; if everything looks right, call finish_task({ taskId: "${taskId}" }), or rework_task({ taskId: "${taskId}", text }) to send it back for changes.`
+			? `\n\n[steward] Task ${taskId} is not settled yet; call finish_wf({ wfId: "${assigned.workflowId ?? taskId}" }) or start a rework round via create_wf({ wfId: "${assigned.workflowId ?? taskId}", ... }).`
 			: "";
 	const foreignNote = foreignDeliveries.length > 0 && !alreadyReportedDone
 		? `\n\n[steward] This turn registered ${describeForeignDeliveries(foreignDeliveries)}, which is not a delivery for task ${taskId}: task ${taskId} is still unsettled, and its body is not borrowed from that other delivery.`
 		: "";
 	const apiActiveNote = keptActiveOnApiError
-		? `\n\n[steward] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly without rework_task; use finish_task({ taskId: "${taskId}", outcome: "cancelled" }) only to cancel it.`
+		? `\n\n[steward] Task ${taskId} stayed active (not dropped to pending_review) because this was an upstream API/safety-filter interruption on a manager coordination task. Incoming subordinate receipts or a talk (rephrasing or steering clear of flagged content) will resume ${who} directly; use finish_wf({ wfId: "${assigned.workflowId ?? taskId}", outcome: "cancelled" }) only to cancel it.`
 		: "";
-	if (!host.closing && !alreadyReportedDone) {
+	let workflowHandledTurnEnd = false;
+	if (!host.closing && !alreadyReportedDone && assigned.workflowId && assigned.workflowNodeId) {
+		const isImplicitReadOnlyDelivery =
+			!error &&
+			(assigned.readOnly === true || input.memberRole === "explorer") &&
+			reply.trim().length > 0 &&
+			foreignDeliveries.length === 0;
+		const memberObj = host.team.members[target];
+		if (isImplicitReadOnlyDelivery && memberObj) {
+			const wfRes = host.onWorkflowTaskDelivered({
+				taskId,
+				workflowId: assigned.workflowId,
+				workflowNodeId: assigned.workflowNodeId,
+				sender: memberObj,
+				senderLabel: who,
+				deliverableVersion: 0,
+				summary: reply,
+				body: reply,
+				deliverablePath: effectiveReportPath,
+			});
+			workflowHandledTurnEnd = wfRes.suppressDefaultReceipt;
+		} else {
+			const failReason = error
+				? timeoutDetail
+					? `${error}; ${timeoutDetail}`
+					: error
+				: "Step turn ended without calling deliver.";
+			workflowHandledTurnEnd = host.onWorkflowTaskFailed({
+				taskId,
+				workflowId: assigned.workflowId,
+				workflowNodeId: assigned.workflowNodeId,
+				reason: failReason,
+				...(reply.trim() ? { fallbackText: reply } : {}),
+				reportPath: effectiveReportPath,
+				senderName: target,
+			});
+		}
+	}
+	if (!host.closing && !alreadyReportedDone && !workflowHandledTurnEnd) {
 		const warning = cleanupWarning ? `\n\n[worktree] ${cleanupWarning}` : "";
 		host.emitViz({
 			kind: "message",
@@ -1280,8 +1345,8 @@ export function settleTaskOutcomeForHost(
 	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
 		hooks.reconcileDependentTasks(taskId);
 	}
-	if (!host.closing && autoClosed) {
-		host.onWorkflowTaskSettled(taskId, "done", { merged: false });
+	if (!host.closing && autoClosed && !assigned.workflowId) {
+		host.onWorkflowTaskSettled(taskId, "done");
 	}
 }
 

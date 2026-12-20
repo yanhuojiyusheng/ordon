@@ -7,7 +7,11 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, PoolRole, Role, ThinkingLevel } from "../team/types.js";
 import type { PoolHireMemberInput } from "../tools/pool-schema.js";
-import type { WorkflowEdgeInput, WorkflowNodeInput } from "../tools/workflow-schema.js";
+import type {
+	MemberCreateWfParams,
+	MemberFinishWfParams,
+	MemberUpdateWfParams,
+} from "../tools/wf-schema.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
 import type { DismissedFinding, WriteScopeEntry } from "../workflow/brief.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
@@ -128,8 +132,10 @@ export function checkMemberWait(input: {
 	awaitingReply: boolean;
 	hasRunningBgTasks?: boolean;
 	runningBgTaskIds?: ReadonlySet<string>;
+	activeWorkflowIds?: ReadonlySet<string>;
 	requestedTasks?: readonly string[];
 	requestedBgTasks?: readonly string[];
+	requestedWorkflowId?: string;
 	requestedEvents?: readonly WaitEventType[];
 	delegatedTasks: ReadonlyArray<{
 		taskId?: string;
@@ -152,6 +158,18 @@ export function checkMemberWait(input: {
 		: [];
 	const runningBgSet = input.runningBgTaskIds;
 	const hasRunningBg = Boolean(input.hasRunningBgTasks || (runningBgSet && runningBgSet.size > 0));
+	const activeWfSet = isManager ? input.activeWorkflowIds : undefined;
+	const hasRunningWf = Boolean(activeWfSet && activeWfSet.size > 0);
+	const wantedWfId = isManager ? input.requestedWorkflowId?.trim() || undefined : undefined;
+	if (wantedWfId) {
+		if (!activeWfSet?.has(wantedWfId)) {
+			return {
+				allowed: false,
+				reason: `Workflow "${wantedWfId}" is not currently running; inspect via get_wf({ wfId: "${wantedWfId}" }) or settle via finish_wf.`,
+			};
+		}
+		return { allowed: true };
+	}
 	// `tasks` and `bgTasks` apply to managers; non-managers carrying them have those parameters ignored and fall through below.
 	const wantedTasks = isManager
 		? input.requestedTasks?.map((id) => id.trim()).filter(Boolean)
@@ -162,7 +180,7 @@ export function checkMemberWait(input: {
 	const wantedEvents = input.requestedEvents?.filter(Boolean);
 
 	const activeIds = new Set(outgoingActive.map((t) => t.taskId));
-	const hasWantedTask = Boolean(wantedTasks?.some((id) => activeIds.has(id)));
+	const hasWantedTask = Boolean(wantedTasks?.some((id) => activeIds.has(id) || activeWfSet?.has(id)));
 	const hasWantedBg = Boolean(
 		wantedBgTasks?.some((id) => (runningBgSet ? runningBgSet.has(id) : hasRunningBg)),
 	);
@@ -178,7 +196,7 @@ export function checkMemberWait(input: {
 			return {
 				allowed: false,
 				reason:
-					"The assigned subtasks have all ended or are no longer in flight; no need to wait. Just finish and close them, assign new work, or report upward.",
+					"The assigned workflows/tasks have all ended or are no longer in flight; no need to wait. Settle them with finish_wf, launch new work with create_wf, or report upward.",
 			};
 		}
 	}
@@ -190,12 +208,12 @@ export function checkMemberWait(input: {
 				case "progress":
 				case "blocker":
 				case "stalled":
-					return isManager && (wantedTasks?.length ? hasWantedTask : outgoingActive.length > 0);
+					return isManager && (wantedTasks?.length ? hasWantedTask : outgoingActive.length > 0 || hasRunningWf);
 				case "bg_complete":
 				case "bg_failed":
 					return isManager && (wantedBgTasks?.length ? hasWantedBg : hasRunningBg);
 				case "talk":
-					return input.awaitingReply || (isManager && outgoingActive.length > 0);
+					return input.awaitingReply || (isManager && (outgoingActive.length > 0 || hasRunningWf));
 				case "approval":
 					return isManager && input.awaitingReply;
 			}
@@ -212,7 +230,7 @@ export function checkMemberWait(input: {
 	if (wantedTasks?.length || wantedBgTasks?.length) {
 		return { allowed: true };
 	}
-	if ((isManager && (outgoingActive.length > 0 || hasRunningBg)) || input.awaitingReply) {
+	if ((isManager && (outgoingActive.length > 0 || hasRunningBg || hasRunningWf)) || input.awaitingReply) {
 		return { allowed: true };
 	}
 	if (isManager && outgoingReview.length > 0) {
@@ -512,13 +530,15 @@ export type RackEvent =
 			body: string;
 			expectedVersion?: number;
 	  }
-	/** Pure conversation message (creates no task, does not reactivate task state, attaches no worktree; available to everyone within their authorization). */
+	/** Pure conversation message (creates no workflow, does not reactivate task state, attaches no worktree; available to everyone within their authorization). */
 	| { kind: "talk"; requestId: string; generation: number; target: string; text: string; taskId?: string }
-	/** Superior explicitly sends work back for rework (reactivating the pending-acceptance task and re-attaching its original worktree). */
-	| { kind: "rework_task"; requestId: string; generation: number; taskId: string; text: string; contextMode?: ContextMode }
-	/** Superior accepts and closes the task (removes it from the target's `[TASKS]` and writes a report); `merge: true` merges and cleans the task's isolated worktree first. */
-	| { kind: "finish_task"; requestId: string; generation: number; taskId?: string; taskIds?: string[]; items?: MemberFinishTaskItem[]; outcome?: "done" | "cancelled"; summary?: string; cascade?: boolean; merge?: boolean; dismissedFindings?: DismissedFinding[] }
-	/** A manager's assignment (create_task) or hire/fire request (an empty target means a hire/fire request). */
+	/** Unified workflow creation / single shortcut / batch / rework round (`create_wf`) for a sitting manager. */
+	| ({ kind: "create_wf"; requestId: string; generation: number } & MemberCreateWfParams)
+	/** Amend an in-flight running workflow node contract (`update_wf`) for a sitting manager. */
+	| ({ kind: "update_wf"; requestId: string; generation: number } & MemberUpdateWfParams)
+	/** Settle/merge or cancel one or more owned workflows (`finish_wf`) for a sitting manager. */
+	| ({ kind: "finish_wf"; requestId: string; generation: number } & MemberFinishWfParams)
+	/** A manager's hire/fire request. */
 	| {
 			kind: "delegate";
 			/** Id of each management request. */
@@ -526,27 +546,6 @@ export type RackEvent =
 			generation: number;
 			target: string;
 			task: string;
-			title?: string;
-			parentTaskId?: string;
-			reviewOf?: string;
-			followUpOf?: string;
-			findingRef?: string;
-			closeSource?: boolean;
-			keepSourceOpen?: boolean;
-			dependsOn?: TaskDependency[];
-			applyDefaults?: boolean;
-			goal?: string;
-			files?: string[];
-			writeScope?: WriteScopeEntry[];
-			context?: string;
-			boundaries?: string[] | string;
-			verify?: string;
-			isolate?: boolean;
-			readOnly?: boolean;
-			independent?: boolean;
-			contextMode?: ContextMode;
-			/** Batch task dispatch entries (mutually exclusive with single target/task, hire, and fire). */
-			tasks?: DelegateTaskItem[];
 			hire?: Array<{
 				name: string;
 				codename?: string;
@@ -622,25 +621,6 @@ export type RackEvent =
 			temporary?: boolean;
 			releaseMembers?: boolean;
 	  }
-	/** A manager managing unified nodes+edges workflow graphs inside its own department. */
-	| {
-			kind: "workflow";
-			requestId: string;
-			generation: number;
-			action: "create" | "resume" | "add" | "status" | "retry" | "cancel";
-			workflowId?: string;
-			name?: string;
-			parentTaskId?: string;
-			nodes?: Record<string, WorkflowNodeInput>;
-			edges?: WorkflowEdgeInput[];
-			nodeId?: string;
-			branch?: string;
-			note?: string;
-			nodeIds?: string[];
-			closeSources?: boolean;
-			resetRounds?: boolean;
-			reason?: string;
-	  }
 	/** A member syncing or advancing the personal plan snapshot of the current task (without re-anchoring the status block). */
 	| {
 			kind: "plan";
@@ -651,20 +631,6 @@ export type RackEvent =
 			steps?: PlanStep[];
 			advance?: boolean | number;
 			updatedAt: number;
-	  }
-	/** A manager revising the contract of an open task it assigned. */
-	| {
-			kind: "update_task";
-			requestId: string;
-			generation: number;
-			taskId: string;
-			title?: string;
-			goal?: string;
-			files?: string[];
-			writeScope?: WriteScopeEntry[];
-			context?: string;
-			boundaries?: string[] | string;
-			verify?: string;
 	  }
 	/** A manager running/inspecting/cancelling a managed asynchronous background command (`bg_task`). */
 	| {
@@ -705,17 +671,16 @@ const RACK_EVENT_KIND_MAP: Record<RackEvent["kind"], true> = {
 	report: true,
 	deliver: true,
 	talk: true,
-	rework_task: true,
-	finish_task: true,
+	create_wf: true,
+	update_wf: true,
+	finish_wf: true,
 	delegate: true,
 	note: true,
 	board: true,
 	worktree: true,
 	dept: true,
 	pool: true,
-	workflow: true,
 	plan: true,
-	update_task: true,
 	bg_task: true,
 };
 
@@ -733,7 +698,7 @@ export function isRackEvent(value: unknown): value is RackEvent {
 /** Union of management tool payloads that support synchronous request-response RPC on the member side. */
 export type MemberRpcPayload = Extract<
 	RackEvent,
-	{ kind: "board" | "note" | "delegate" | "update_task" | "rework_task" | "finish_task" | "talk" | "worktree" | "dept" | "pool" | "workflow" | "deliver" | "plan" | "bg_task" }
+	{ kind: "board" | "note" | "delegate" | "create_wf" | "update_wf" | "finish_wf" | "talk" | "worktree" | "dept" | "pool" | "deliver" | "plan" | "bg_task" }
 >;
 
 /** Failure semantics of a member RPC that never produced a reply.
@@ -804,10 +769,10 @@ export type RackFrame =
  * These tools are registered by rack inside the subprocess (see src/rack/rack.ts); the foreground is not involved.
  */
 export const ROLE_TOOLS: Record<Exclude<Role, "boss">, readonly string[]> = {
-	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "pool", "workflow", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "bg_task", "talk", "note", "deliver", "report", "wait"],
-	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "worktree", "talk", "deliver", "report", "wait"],
-	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
-	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "deliver", "report", "wait"],
+	manager: ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "pool", "create_wf", "update_wf", "finish_wf", "get_wf", "plan", "worktree", "bg_task", "talk", "note", "deliver", "report", "wait"],
+	worker: ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_wf", "plan", "worktree", "talk", "deliver", "report", "wait"],
+	reviewer: ["read", "grep", "find", "ls", "bash", "codemode", "get_wf", "plan", "talk", "deliver", "report", "wait"],
+	explorer: ["read", "grep", "find", "ls", "bash", "codemode", "get_wf", "plan", "talk", "deliver", "report", "wait"],
 };
 
 /** Backwards-compatible name: worker's tool set is the default tool set. */
@@ -1283,26 +1248,7 @@ export function validateTalkText(raw: unknown): { ok: true; text: string } | { o
 	if (clean.length > TALK_MAX_CHARS) {
 		return {
 			ok: false,
-			message: `talk text too long (${clean.length}/${TALK_MAX_CHARS} chars): talk is only for in-flight course-correction or blocking clarification, never paste code snippets or raw logs; use rework_task to send work back, and put long background in board / note or pass just file:line.`,
-		};
-	}
-	return { ok: true, text: clean };
-}
-
-/** Maximum characters of one `rework_task` rework request (counted after `trim()`). */
-export const REWORK_MAX_CHARS = 2400;
-
-/** Validate a `rework_task` body: full reproduction conditions, file:line and regression requirements are allowed, while empty/zero-width-only strings and oversized raw log pastes are still rejected. */
-export function validateReworkText(raw: unknown): { ok: true; text: string } | { ok: false; message: string } {
-	const text = typeof raw === "string" ? raw : String(raw ?? "");
-	if (text.replace(TALK_INVISIBLE, "").trim().length === 0) {
-		return { ok: false, message: "rework_task text must not be empty" };
-	}
-	const clean = text.trim();
-	if (clean.length > REWORK_MAX_CHARS) {
-		return {
-			ok: false,
-			message: `rework_task text too long (${clean.length}/${REWORK_MAX_CHARS} chars): focus on this acceptance gap, file:line and regression criteria; do not paste full raw logs or large code blocks; put longer context in note / board.`,
+			message: `talk text too long (${clean.length}/${TALK_MAX_CHARS} chars): talk is only for in-flight course-correction or blocking clarification, never paste code snippets or raw logs; use create_wf({ wfId, ... }) for rework rounds, and put long background in board / note or pass just file:line.`,
 		};
 	}
 	return { ok: true, text: clean };

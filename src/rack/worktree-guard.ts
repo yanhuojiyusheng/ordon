@@ -83,8 +83,8 @@ export const WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON =
 	"Only read-only inspection (e.g. `git -C <other> log/diff/status/show`, `rg`, `cat`) is allowed across worktrees; make all changes inside your own current worktree and let your superior merge via the `worktree` tool.";
 
 export const WORKTREE_DELIVERED_FROZEN_BLOCK_REASON =
-	"This isolated task worktree is frozen while your delivery is in `pending_review` awaiting acceptance: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked so reviewers see an immutable tree. " +
-	"Read-only inspection remains allowed; wait for `finish_task` or `rework_task` (which automatically unfreezes the worktree).";
+	"This isolated worktree is frozen after your delivery so downstream reviewers/steps see an immutable tree: writing files or running mutating git/shell commands (such as `git merge`/`reset`/`checkout`/`commit`) is blocked. " +
+	"Read-only inspection remains allowed; wait for a new assignment or workflow settlement (`finish_wf` / `create_wf`).";
 
 /** Name the exact task/worktree whose current session cwd is frozen, so cross-task path confusion is diagnosable at a glance. */
 export function formatDeliveredFrozenBlockReason(taskWorktreeId?: string, worktreePath?: string): string {

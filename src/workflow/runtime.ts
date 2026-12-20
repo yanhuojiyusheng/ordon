@@ -22,14 +22,29 @@ import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireReque
 import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
-import type { WorkflowToolParams } from "../tools/workflow-schema.js";
+import type {
+	BossCreateWfParams,
+	BossFinishWfParams,
+	BossGetWfParams,
+	BossUpdateWfParams,
+	MemberCreateWfParams,
+	MemberFinishWfParams,
+	MemberGetWfParams,
+	MemberUpdateWfParams,
+} from "../tools/wf-schema.js";
 import {
-	handleWorkflowActionForHost,
+	createWfForHost,
+	finishWfForHost,
+	getWfTextForHost,
 	hasActiveWorkflowForOwnerForHost,
 	onWorkflowTaskDeliveredForHost,
+	onWorkflowTaskFailedForHost,
 	onWorkflowTaskSettledForHost,
 	resumeRunningWorkflowGatesForHost,
-	type WorkflowActionResult,
+	updateWfForHost,
+	type CreateWfResult,
+	type FinishWfResult,
+	type UpdateWfResult,
 	type WorkflowDeliveryInput,
 	type WorkflowDeliveryOutcome,
 	type WorkflowEngineHooks,
@@ -105,7 +120,6 @@ import {
 	type QueuedTask,
 	type ReloadTask,
 	type ResumeResult,
-	type ReworkTaskResult,
 	type RuntimeHost,
 	type SendTalkResult,
 	type StewardRuntimeOptions,
@@ -557,8 +571,6 @@ export class StewardRuntime {
 			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
 			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
-			reworkTask: (from, taskId, text, signal, actorGeneration, options) =>
-				rt.reworkTask(from, taskId, text, signal, actorGeneration, options),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
 			finishTasks: (actor, taskIds, opts) => rt.finishTasks(actor, taskIds, opts),
 			blockedFromEditing: () => rt.blockedFromEditing(),
@@ -652,9 +664,13 @@ export class StewardRuntime {
 			handlePoolAction: (actor, params, opts) => rt.handlePoolAction(actor, params, opts),
 			drainPoolQueue: (poolName) => rt.drainPoolQueue(poolName),
 			onPoolTaskSettled: (poolName) => rt.onPoolTaskSettled(poolName),
-			handleWorkflowAction: (actor, params) => rt.handleWorkflowAction(actor, params),
+			createWf: (actor, params) => rt.createWf(actor, params),
+			updateWf: (actor, params) => rt.updateWf(actor, params),
+			finishWf: (actor, params) => rt.finishWf(actor, params),
+			getWfText: (actor, params) => rt.getWfText(actor, params),
 			onWorkflowTaskDelivered: (input) => rt.onWorkflowTaskDelivered(input),
-			onWorkflowTaskSettled: (taskId, outcome, opts) => rt.onWorkflowTaskSettled(taskId, outcome, opts),
+			onWorkflowTaskFailed: (input) => rt.onWorkflowTaskFailed(input),
+			onWorkflowTaskSettled: (taskId, outcome) => rt.onWorkflowTaskSettled(taskId, outcome),
 			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
 		};
@@ -739,15 +755,14 @@ export class StewardRuntime {
 				event.kind === "delegate" ||
 				event.kind === "note" ||
 				event.kind === "talk" ||
-				event.kind === "rework_task" ||
-				event.kind === "finish_task" ||
-				event.kind === "update_task" ||
+				event.kind === "create_wf" ||
+				event.kind === "update_wf" ||
+				event.kind === "finish_wf" ||
 				event.kind === "plan" ||
 				event.kind === "board" ||
 				event.kind === "worktree" ||
 				event.kind === "dept" ||
 				event.kind === "pool" ||
-				event.kind === "workflow" ||
 				event.kind === "wait_timeout" ||
 				event.kind === "wait_barrier"
 			) {
@@ -760,12 +775,24 @@ export class StewardRuntime {
 					this.delivery.deliverDeliverable(sender, event);
 				} else if (event.kind === "talk") {
 					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberTalk(actor, event));
-				} else if (event.kind === "rework_task") {
-					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberReworkTask(actor, event));
-				} else if (event.kind === "finish_task") {
-					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberFinishTask(actor, event));
-				} else if (event.kind === "update_task") {
-					this.trackMemberCallbackPromise("runtime-member-event", member, this.delivery.handleMemberUpdateTask(actor, event));
+				} else if (event.kind === "create_wf") {
+					this.trackMemberCallbackPromise(
+						"runtime-member-event",
+						member,
+						this.createWf(actor.name, event).then((res) => this.delivery.replyToManager(actor, res.message)),
+					);
+				} else if (event.kind === "update_wf") {
+					this.trackMemberCallbackPromise(
+						"runtime-member-event",
+						member,
+						this.updateWf(actor.name, event).then((res) => this.delivery.replyToManager(actor, res.message)),
+					);
+				} else if (event.kind === "finish_wf") {
+					this.trackMemberCallbackPromise(
+						"runtime-member-event",
+						member,
+						this.finishWf(actor.name, event).then((res) => this.delivery.replyToManager(actor, res.message)),
+					);
 				} else if (event.kind === "plan") {
 					this.delivery.handleMemberPlan(actor, event);
 				} else if (event.kind === "board") {
@@ -779,14 +806,6 @@ export class StewardRuntime {
 						"runtime-member-event",
 						member,
 						this.handlePoolAction(actor.name, event, { actorGeneration: actor.generation }).then((res) =>
-							this.delivery.replyToManager(actor, res.message),
-						),
-					);
-				} else if (event.kind === "workflow") {
-					this.trackMemberCallbackPromise(
-						"runtime-member-event",
-						member,
-						this.handleWorkflowAction(actor.name, event).then((res) =>
 							this.delivery.replyToManager(actor, res.message),
 						),
 					);
@@ -3483,6 +3502,19 @@ export class StewardRuntime {
 	private workflowEngineHooks(): WorkflowEngineHooks {
 		return {
 			acceptanceRunner: this.acceptanceRunner,
+			createBossRoot: async (opts) => {
+				const brief: TaskBrief = {
+					...(opts.title ? { title: opts.title } : {}),
+					...(opts.files?.length ? { files: opts.files } : {}),
+					...(opts.context ? { context: opts.context } : {}),
+				};
+				return this.createTask("boss", opts.goal, "boss", undefined, brief, undefined, {
+					taskId: opts.wfId,
+					workflowId: opts.wfId,
+					workflowNodeId: "root",
+					workflowNodeKind: "work",
+				});
+			},
 			dispatchWorkflowTask: async (opts) => {
 				const assigner = opts.actor === "boss" ? undefined : opts.actor;
 				const targetMember = this.team.members[opts.target];
@@ -3494,11 +3526,13 @@ export class StewardRuntime {
 				const effectiveIsolate =
 					isReadOnly
 						? false
-						: opts.isolate !== undefined
-							? opts.isolate
-							: targetMember?.role === "manager"
-								? false
-								: true;
+						: opts.worktreeId
+							? true
+							: opts.isolate !== undefined
+								? opts.isolate
+								: targetMember?.role === "manager"
+									? false
+									: true;
 				const brief: TaskBrief = {
 					...(opts.title ? { title: opts.title } : {}),
 					...(opts.context ? { context: opts.context } : {}),
@@ -3519,6 +3553,7 @@ export class StewardRuntime {
 					undefined,
 					{
 						...(opts.taskId ? { taskId: opts.taskId } : {}),
+						...(opts.worktreeId ? { worktreeId: opts.worktreeId } : {}),
 						workflowId: opts.workflowId,
 						workflowNodeId: opts.workflowNodeId,
 						workflowNodeKind: opts.workflowNodeKind,
@@ -3526,29 +3561,56 @@ export class StewardRuntime {
 					},
 				);
 			},
-			reworkTask: (from, taskId, text, options) => this.reworkTask(from, taskId, text, undefined, undefined, options),
+			updateTask: (actor, taskId, patch) => this.updateTask(actor, taskId, patch),
 			finishTask: (actor, taskId, outcome, options) =>
 				this.finishTask(actor, taskId, {
 					outcome,
 					...(options?.summary ? { summary: options.summary } : {}),
 					...(options?.merge !== undefined ? { merge: options.merge } : {}),
+					...(options?.strategy ? { strategy: options.strategy } : {}),
+					...(options?.message ? { message: options.message } : {}),
 				}),
+			getTaskText: (options) => this.getTaskText(options),
 			announceToBoss: (text, urgent, meta) => this.delivery.announceToBoss(text, urgent, meta),
 			deliverReceipt: (route, text, meta) => this.delivery.deliverReceipt(route, text, meta),
 			onChange: () => this.options.onChange?.(),
 		};
 	}
 
-	handleWorkflowAction(actor: string, params: WorkflowToolParams): Promise<WorkflowActionResult> {
-		return handleWorkflowActionForHost(this.host, this.workflowEngineHooks(), actor, params);
+	createWf(actor: string, params: BossCreateWfParams | MemberCreateWfParams): Promise<CreateWfResult> {
+		return createWfForHost(this.host, this.workflowEngineHooks(), actor, params);
+	}
+
+	updateWf(actor: string, params: BossUpdateWfParams | MemberUpdateWfParams): Promise<UpdateWfResult> {
+		return updateWfForHost(this.host, this.workflowEngineHooks(), actor, params);
+	}
+
+	finishWf(actor: string, params: BossFinishWfParams | MemberFinishWfParams): Promise<FinishWfResult> {
+		return finishWfForHost(this.host, this.workflowEngineHooks(), actor, params);
+	}
+
+	getWfText(actor = "boss", params: BossGetWfParams | MemberGetWfParams = {}): string {
+		return getWfTextForHost(this.host, this.workflowEngineHooks(), actor, params);
 	}
 
 	onWorkflowTaskDelivered(input: WorkflowDeliveryInput): WorkflowDeliveryOutcome {
 		return onWorkflowTaskDeliveredForHost(this.host, this.workflowEngineHooks(), input);
 	}
 
-	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled", options?: { merged?: boolean }): void {
-		onWorkflowTaskSettledForHost(this.host, this.workflowEngineHooks(), taskId, outcome, options);
+	onWorkflowTaskFailed(input: {
+		taskId: string;
+		workflowId: string;
+		workflowNodeId: string;
+		reason: string;
+		fallbackText?: string;
+		reportPath?: string;
+		senderName?: string;
+	}): boolean {
+		return onWorkflowTaskFailedForHost(this.host, this.workflowEngineHooks(), input);
+	}
+
+	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled"): void {
+		onWorkflowTaskSettledForHost(this.host, this.workflowEngineHooks(), taskId, outcome);
 	}
 
 	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean {
@@ -3605,29 +3667,6 @@ export class StewardRuntime {
 
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult> {
 		return this.tasks.sendTalk(from, targetRaw, text, taskId, signal);
-	}
-
-	reworkTask(
-		from: string,
-		taskId: string,
-		text: string,
-		signal?: AbortSignal,
-		actorGeneration?: number,
-		options?: { automated?: boolean; contextMode?: import("../rack/rack-protocol.js").ContextMode },
-	): Promise<ReworkTaskResult> {
-		if (options?.contextMode === "continue") {
-			const cleanTaskId = taskId.trim();
-			this.reload();
-			this.tasks.reloadAssignedTasks();
-			if (this.assignedTasks.get(cleanTaskId)?.independent === true) {
-				return Promise.resolve({
-					ok: false,
-					status: "blocked",
-					message: `Cannot apply contextMode="continue" to independent task ${cleanTaskId}: independent acceptance runs clean-room and must reset the explorer session context.`,
-				});
-			}
-		}
-		return this.tasks.reworkTask(from, taskId, text, signal, actorGeneration, options);
 	}
 
 	finishTask(
@@ -4531,7 +4570,7 @@ export class StewardRuntime {
 			if (!options?.deferMergedRecord) {
 				this.tasks.recordTaskWorktreeMerged(taskId, Date.now(), result.cleanupIncomplete ? { cleanupIncomplete: true } : {});
 				if (!this.closing) {
-					this.onWorkflowTaskSettled(taskId, "done", { merged: true });
+					this.onWorkflowTaskSettled(taskId, "done");
 				}
 			}
 		} else if (pendingGitState(resolved.plan.targetDir)) {
@@ -4551,7 +4590,7 @@ export class StewardRuntime {
 			}
 			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
 			if (!this.closing) {
-				this.onWorkflowTaskSettled(taskId, "done", { merged: false });
+				this.onWorkflowTaskSettled(taskId, "done");
 			}
 		}
 		return result;
@@ -4575,7 +4614,7 @@ export class StewardRuntime {
 			}
 			this.tasks.recordTaskWorktreeDroppedUnmerged(taskId);
 			if (!this.closing) {
-				this.onWorkflowTaskSettled(taskId, "done", { merged: false });
+				this.onWorkflowTaskSettled(taskId, "done");
 			}
 		}
 		return {
@@ -4630,7 +4669,7 @@ export class StewardRuntime {
 					// ignore
 				}
 				if (!this.closing) {
-					this.onWorkflowTaskSettled(taskId, "done", { merged: false });
+					this.onWorkflowTaskSettled(taskId, "done");
 				}
 			}
 		}

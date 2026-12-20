@@ -9,7 +9,7 @@ const parameters = Type.Object({
 		Type.String({
 			minLength: 1,
 			description:
-				"Optional: open task ID belonging to target. When set, attaches a task-scoped note shown first in [NOTES] (preserved across rework_task and auto-cleaned when finish_task closes the task). Omit for a persistent project-scoped note that stays across tasks.",
+				"Optional: open task ID belonging to target. When set, attaches a task-scoped note shown first in [NOTES] (auto-cleaned when the task closes). Omit for a persistent project-scoped note that stays across tasks.",
 		}),
 	),
 });
@@ -20,7 +20,7 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent, callHo
 		label: "Note",
 		exposure: "model-only",
 		description:
-			"Prepend a silent handover tip (numbered 1. 2. 3., newest first, 4,000-char cap) to a direct subordinate in this department (including managers of direct sub-departments) or a peer member (same-parent direct reports and sibling managers) without waking or interrupting them. Pass taskId to attach a task-scoped tip shown first in [NOTES] and auto-cleaned when finish_task closes the task; omit taskId for a persistent project-scoped note.",
+			"Prepend a silent handover tip (numbered 1. 2. 3., newest first, 4,000-char cap) to a direct subordinate in this department (including managers of direct sub-departments) or a peer member (same-parent direct reports and sibling managers) without waking or interrupting them. Pass taskId to attach a task-scoped tip shown first in [NOTES] and auto-cleaned when the task closes; omit taskId for a persistent project-scoped note.",
 		parameters,
 		async execute(_id, params) {
 			const target = params.target.trim();

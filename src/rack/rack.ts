@@ -180,6 +180,7 @@ import {
 	isDelegatedDiskTask,
 	MEMBER_TASK_LEDGER_UNREADABLE_PREFIX,
 	readDiskTaskLedger,
+	readDiskWorkflows,
 	readMemberTasksFromDisk,
 } from "./member-tasks.ts";
 import {
@@ -468,10 +469,7 @@ function callHostRpc(name: string, generation: number, request: MemberRpcPayload
 				}
 			}
 			if (
-				(reply.ok &&
-					(request.kind === "talk" ||
-						request.kind === "rework_task" ||
-						(request.kind === "delegate" && Boolean(request.task || request.reviewOf || request.tasks?.length)))) ||
+				(reply.ok && (request.kind === "talk" || request.kind === "create_wf")) ||
 				reply.details?.status === "pending"
 			) {
 				entry.awaitingReply = true;
@@ -1929,11 +1927,7 @@ async function openMemberSession(
 		(event) => {
 			const entry = sessions.get(name);
 			if (entry) {
-				if (
-					event.kind === "talk" ||
-					event.kind === "rework_task" ||
-					(event.kind === "delegate" && "task" in event && Boolean(event.task))
-				) {
+				if (event.kind === "talk" || event.kind === "create_wf") {
 					entry.awaitingReply = true;
 				} else if (event.kind === "deliver") {
 					entry.awaitingReply = false;
@@ -2013,13 +2007,23 @@ async function openMemberSession(
 			const actingDepts = role === "manager" ? actingVacantDeptsOf(stewardRoot, name, role) : new Set<string>();
 			const delegatedTasks =
 				role === "manager" ? diskTasks.filter((r) => isDelegatedDiskTask(r, name, actingDepts)) : [];
+			const activeWorkflowIds =
+				role === "manager"
+					? new Set(
+							Object.values(readDiskWorkflows(stewardRoot))
+								.filter((wf) => wf.status === "running" && (wf.owner === name || (wf.ownerDepartment && actingDepts.has(wf.ownerDepartment))))
+								.map((wf) => wf.id),
+						)
+					: undefined;
 			const verdict = checkMemberWait({
 				role,
 				awaitingReply: Boolean(entry.awaitingReply),
 				hasRunningBgTasks: Boolean(entry.runningBgTasks && entry.runningBgTasks.size > 0),
 				runningBgTaskIds: entry.runningBgTasks,
+				...(activeWorkflowIds && activeWorkflowIds.size > 0 ? { activeWorkflowIds } : {}),
 				requestedTasks: request.tasks,
 				requestedBgTasks: request.bgTasks,
+				requestedWorkflowId: request.workflowId,
 				requestedEvents: request.events,
 				delegatedTasks,
 			});

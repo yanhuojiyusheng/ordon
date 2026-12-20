@@ -1,39 +1,38 @@
 /**
- * Unified workflow graph model: `nodes + edges` control-flow graph rooted at and returning to `owner`.
+ * Unified workflow graph model v3: one-shot `nodes + edges` pipelines owned by Boss or a sitting Manager.
  *
- * Pure and dependency-light (strip-types safe): types, the chained-arrow edge parser, the static
- * graph compiler (typo / island / dead-end / cycle-bound guards), and pure graph predicates that the
- * execution engine, the capacity footer, and the ASCII renderer share.
+ * Pure and dependency-light (strip-types safe): types, the chained-arrow edge parser, connected-component
+ * decomposition, static compiler (typo / dead-end / arbitrary-edge cycle-bound / serial-write enforcement),
+ * and pure graph predicates shared by the execution engine, capacity footer, and ASCII renderer.
  *
- * Node kinds (inferred from the input shape):
- * - `agent`: `{ target, goal, ... }` dispatched to an individual, an in-scope pool, or a department manager.
- * - `run`:   `{ run: [...] }` 0-token shell commands executed in the inherited upstream worktree.
- * - `owner`: `{ owner: true }` explicit checkpoint that pauses the graph until the owner calls `resume`.
- *
- * `"owner"` is the reserved implicit start/end boundary. Nodes without incoming edges are implicitly
- * fed by `owner`, nodes without outgoing edges implicitly return to `owner`.
+ * Key invariants:
+ * - Only 2 node kinds: `agent` (`{ target, goal, ... }`) and `run` (`{ run: [...] }`).
+ * - Only 3 edge outcomes: `always` | `pass` | `fail`.
+ * - `"owner"` is strictly forbidden in `nodes` and `edges`; entry nodes and normal exit nodes (`outputNodes`)
+ *   are inferred automatically (or validated against explicit `output`).
+ * - Disjoint connected components compile into independent one-shot pipelines that return immediately without
+ *   waiting on slower siblings.
+ * - Every cycle must contain at least one `max=N` (`1..5`) edge (on ANY edge in the cycle), and `max=N` is
+ *   forbidden on edges outside cycles.
+ * - Within one component (one shared pipeline worktree), write nodes must be pairwise ordered or mutually
+ *   exclusive via opposite `pass`/`fail` verdict guards; concurrent writes in one component are statically refused.
  */
 
 import type { ContextMode } from "../rack/rack-protocol.ts";
-import { parseWriteScopeShorthand } from "../tools/create-task-schema.ts";
 import type { AcceptanceCheckResult, AcceptanceIntegrationMode } from "./acceptance.ts";
-import type { WriteScopeEntry } from "./brief.ts";
+import { parseWriteScopeShorthand, type WriteScopeEntry } from "./brief.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 
-export const OWNER_NODE = "owner";
-export const END_BRANCH = "end";
+export const FORBIDDEN_OWNER_ENDPOINT = "owner";
 
-export const GRAPH_NODE_KINDS = ["agent", "run", "owner"] as const;
+export const GRAPH_NODE_KINDS = ["agent", "run"] as const;
 export type GraphNodeKind = (typeof GRAPH_NODE_KINDS)[number];
 
 export const GRAPH_NODE_STATES = [
 	"waiting",
 	"running",
-	"pending_review",
-	"paused",
 	"passed",
 	"failed",
-	"merged",
 	"done",
 	"skipped",
 	"blocked",
@@ -41,22 +40,29 @@ export const GRAPH_NODE_STATES = [
 ] as const;
 export type GraphNodeState = (typeof GRAPH_NODE_STATES)[number];
 
+export const GRAPH_EDGE_OUTCOMES = ["always", "pass", "fail"] as const;
+export type GraphEdgeOutcome = (typeof GRAPH_EDGE_OUTCOMES)[number];
+
 export const GRAPH_PIPE_MODES = ["summary", "full", "none"] as const;
 export type GraphPipeMode = (typeof GRAPH_PIPE_MODES)[number];
 
-export const GRAPH_WORKFLOW_STATUSES = ["active", "completed", "cancelled"] as const;
+export const GRAPH_WORKFLOW_STATUSES = [
+	"running",
+	"awaiting_settlement",
+	"blocked",
+	"completed",
+	"cancelled",
+] as const;
 export type GraphWorkflowStatus = (typeof GRAPH_WORKFLOW_STATUSES)[number];
 
 export const GRAPH_NODE_ID_RE = /^[A-Za-z0-9._-]{1,48}$/;
-export const GRAPH_BRANCH_RE = /^[a-z][a-z0-9_-]{0,23}$/;
 export const MAX_GRAPH_NODES = 128;
 export const MAX_GRAPH_EDGES = 512;
 export const MAX_RUN_COMMANDS = 8;
 export const MAX_LOOP_BOUND = 5;
 
-/** Model/tool-side node input (kind inferred from `owner` / `run` / `target`). */
+/** Model/tool-side node input (kind inferred from `run` vs `target`). */
 export interface GraphNodeInput {
-	owner?: boolean;
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
 	target?: string;
@@ -87,22 +93,19 @@ export interface GraphEdge {
 	id: string;
 	from: string;
 	to: string;
-	/** `"always"` | `"pass"` | `"fail"` | checkpoint branch label. */
-	when: string;
+	when: GraphEdgeOutcome;
 	max?: number;
 	pipe?: GraphPipeMode;
 	ref?: string;
-	/** Closes a cycle (target sits upstream on the DFS stack from `owner`). */
+	/** Closes a cycle along the DFS tree from `entryNodes` / external inputs (drives loop-body reset on re-entry). */
 	back: boolean;
-	/** Inferred `owner -> node` / `node -> owner` boundary edge. */
-	implicit?: boolean;
 }
 
 export type GraphEdgeToken = "none" | "fired" | "skipped";
 
 export interface GraphEdgeState {
 	token: GraphEdgeToken;
-	/** Times this edge has fired (bounded by `max` on back-edges). */
+	/** Number of times this edge has fired in the current round (checked against `max`). */
 	runs: number;
 }
 
@@ -123,75 +126,104 @@ export interface GraphNodeRecord {
 	independent?: boolean;
 	run?: string[];
 	integration?: AcceptanceIntegrationMode;
-	/** Live task bound to the current activation (agent nodes). */
+	/** Live step task bound to the current activation (agent nodes). */
 	taskId?: string;
-	/** Earlier task ids from previous activations (macro loops / fresh re-runs). */
+	/** Earlier step task ids from previous activations in this round. */
 	historyTaskIds?: string[];
-	/** Actual member bound to the task (important when `target` is a pool). */
+	/** Actual member who executed this node (important when `target` is a pool). */
 	assignedMember?: string;
 	activations: number;
 	evaluatedVersion?: number;
 	verdict?: "pass" | "fail";
-	/** Branch chosen when an owner checkpoint was resumed. */
-	branch?: string;
 	gateResults?: AcceptanceCheckResult[];
 	outputSummary?: string;
 	outputPath?: string;
 	blockReason?: string;
-	/** Why a join-satisfied node is still held (e.g. waiting for an upstream write task to merge). */
-	holdReason?: string;
-	/** Back-edge id that triggered the current activation (its source output is piped as loop feedback). */
+	/** Edge id that triggered the current loop activation (for piping feedback). */
 	enteredVia?: string;
 	updatedAt: number;
 }
 
+export interface GraphRoundNodeSummary {
+	id: string;
+	kind: GraphNodeKind;
+	state: GraphNodeState;
+	assignedMember?: string;
+	taskId?: string;
+	historyTaskIds?: string[];
+	verdict?: "pass" | "fail";
+	activations: number;
+	outputSummary?: string;
+	outputPath?: string;
+}
+
+export interface GraphRoundArchive {
+	round: number;
+	startedAt: number;
+	endedAt: number;
+	status: "awaiting_settlement" | "blocked" | "completed" | "cancelled";
+	nodeSummary: GraphRoundNodeSummary[];
+}
+
 export interface GraphWorkflowRecord {
-	version: 2;
+	version: 3;
 	id: string;
 	name?: string;
 	owner: string;
 	ownerDepartment: string;
-	parentTaskId?: string;
+	parentWfId?: string;
+	/** 1-based execution round on this `wfId` (`reworkCount === round - 1`). */
+	round: number;
+	reworkCount: number;
+	/** Shared pipeline worktree id (`wf.id`) once any write node allocates a worktree. */
+	worktreeId?: string;
+	/** Distinct members who executed write steps across all rounds of this `wfId`. */
+	contributors: string[];
+	/** Entry nodes activated when the round starts (no internal/external forward incoming edges, or cycle entries). */
+	entryNodes: string[];
+	/** Normal exit nodes of the current round (inferred or explicit `output`). */
+	outputNodes: string[];
+	/** True when created from the single-node shortcut (`create_wf({ target, goal })`). */
+	isSingleShortcut?: boolean;
 	status: GraphWorkflowStatus;
 	nodes: Record<string, GraphNodeRecord>;
 	nodeOrder: string[];
 	edges: GraphEdge[];
 	edgeStates: Record<string, GraphEdgeState>;
 	edgeSeq: number;
-	/** Bumped on every node activation; quiescence cards are emitted once per value. */
 	activitySeq: number;
 	notifiedSeq?: number;
+	roundsHistory?: GraphRoundArchive[];
 	createdAt: number;
+	roundStartedAt: number;
 	updatedAt: number;
 }
 
 export interface GraphWorkflowLedger {
-	version: 2;
+	version: 3;
 	workflows: Record<string, GraphWorkflowRecord>;
 }
 
 export interface GraphWorkflowHistoryRecord {
-	version: 2;
+	version: 3;
 	id: string;
 	name?: string;
 	owner: string;
 	ownerDepartment: string;
-	parentTaskId?: string;
+	parentWfId?: string;
+	round: number;
+	reworkCount: number;
+	contributors: string[];
+	worktreeId?: string;
+	mergedAt?: number;
 	status: "completed" | "cancelled";
 	nodeCount: number;
 	edgeCount: number;
 	createdAt: number;
 	finishedAt: number;
 	reason?: string;
-	nodeSummary: Array<{
-		id: string;
-		kind: GraphNodeKind;
-		state: GraphNodeState;
-		taskId?: string;
-		historyTaskIds?: string[];
-		verdict?: "pass" | "fail";
-		activations: number;
-	}>;
+	nodeSummary: GraphRoundNodeSummary[];
+	roundsHistory?: GraphRoundArchive[];
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +240,7 @@ export interface ParsedEdge {
 }
 
 const PIPE_SET = new Set<string>(GRAPH_PIPE_MODES);
+const OUTCOME_SET = new Set<string>(GRAPH_EDGE_OUTCOMES);
 
 function parseEndpoint(raw: string, source: string): { id: string; ref?: string } {
 	const text = raw.trim();
@@ -242,12 +275,12 @@ function parseAnnotation(raw: string, source: string): Pick<ParsedEdge, "when" |
 				}
 				out.pipe = value as GraphPipeMode;
 			} else {
-				throw new Error(`Edge "${source}": unknown annotation "${key}" (use max=N, pipe=..., or a branch label).`);
+				throw new Error(`Edge "${source}": unknown annotation "${key}" (use max=N, pipe=..., or pass/fail/always).`);
 			}
 			continue;
 		}
 		if (out.when !== undefined) {
-			throw new Error(`Edge "${source}" declares two branch labels ("${out.when}" and "${token}").`);
+			throw new Error(`Edge "${source}" declares two outcomes ("${out.when}" and "${token}").`);
 		}
 		out.when = token;
 	}
@@ -259,7 +292,7 @@ function parseAnnotation(raw: string, source: string): Pick<ParsedEdge, "when" |
  *
  * - `"a -> b"`, chained `"a -> b -> c"` (also `→`)
  * - `"audit#F1 -> fix"` (source slice reference)
- * - `"check -> fix (fail, max=2, pipe=summary)"`: the annotation applies to the final hop
+ * - `"audit -> fix (fail, max=2, pipe=summary)"`: the annotation applies to the final hop
  * - `{ from, to, when?, max?, pipe?, ref? }`
  */
 export function parseGraphEdge(input: GraphEdgeInput): ParsedEdge[] {
@@ -315,7 +348,6 @@ export function parseGraphEdge(input: GraphEdgeInput): ParsedEdge[] {
 			...(last ? annotation : {}),
 		});
 	}
-	// A "#ref" written on an intermediate endpoint describes its outgoing hop only; a target-side ref on the final hop is invalid.
 	const lastSeg = segments[segments.length - 1] ?? "";
 	if (lastSeg.includes("#")) {
 		throw new Error(`Edge "${source}": "#ref" is only allowed on a source endpoint.`);
@@ -324,29 +356,26 @@ export function parseGraphEdge(input: GraphEdgeInput): ParsedEdge[] {
 }
 
 // ---------------------------------------------------------------------------
-// Static compiler
+// Static compiler & component decomposition
 // ---------------------------------------------------------------------------
 
 export interface CompileGraphContext {
 	now: number;
-	/** Existing workflow when expanding with `add`. */
-	existing?: GraphWorkflowRecord;
 	/** Canonical target -> read-only role (reviewer / explorer / reviewer pool). */
 	isReadOnlyTarget?: (target: string) => boolean;
-	/** External task lookup for edge sources that are not node ids (e.g. `t-123 -> fix`). */
-	resolveExternalTask?: (taskId: string) => { readOnly?: boolean } | undefined;
+	/** External upstream `wfId` lookup for edge sources that are not node ids (e.g. `wf-abc -> fix`). */
+	resolveExternalWf?: (wfId: string) => { readOnly?: boolean } | undefined;
 }
 
-export interface CompiledGraph {
+export interface CompiledComponent {
 	nodes: Record<string, GraphNodeRecord>;
 	nodeOrder: string[];
 	edges: GraphEdge[];
 	edgeSeq: number;
-	/** Newly added node ids (in declaration order). */
-	addedNodes: string[];
-	/** Newly added edge ids. */
-	addedEdges: string[];
+	entryNodes: string[];
+	outputNodes: string[];
 	externalRefs: string[];
+	hasWriteNodes: boolean;
 }
 
 export function levenshtein(a: string, b: string): number {
@@ -380,8 +409,10 @@ function suggest(name: string, candidates: readonly string[]): string {
 
 function validateNodeId(id: string): string {
 	const clean = id.trim();
-	if (clean === OWNER_NODE) {
-		throw new Error(`"${OWNER_NODE}" is reserved for the workflow boundary; use { owner: true } under another id for a checkpoint.`);
+	if (clean === FORBIDDEN_OWNER_ENDPOINT) {
+		throw new Error(
+			`"${FORBIDDEN_OWNER_ENDPOINT}" is forbidden in workflow definitions; workflows start at entry nodes and return to you automatically.`,
+		);
 	}
 	if (!GRAPH_NODE_ID_RE.test(clean)) {
 		throw new Error(`Invalid node id "${id}": use 1..48 chars of [A-Za-z0-9._-].`);
@@ -408,26 +439,22 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	if (!input || typeof input !== "object" || Array.isArray(input)) {
 		throw new Error(`Node "${id}" must be an object.`);
 	}
-	const isOwner = input.owner === true;
+	if ("owner" in input && (input as { owner?: unknown }).owner !== undefined) {
+		throw new Error(
+			`Node "${id}": { owner: true } checkpoints are removed; workflows run one-shot and return automatically. To continue after reviewing results, call create_wf({ wfId, ... }).`,
+		);
+	}
 	const hasRun = input.run !== undefined;
 	const target = input.target?.trim() || undefined;
-	const kinds = [isOwner, hasRun, Boolean(target)].filter(Boolean).length;
+	const kinds = [hasRun, Boolean(target)].filter(Boolean).length;
 	if (kinds === 0) {
-		throw new Error(`Node "${id}" needs exactly one of: target (agent), run (commands), or owner: true (checkpoint).`);
+		throw new Error(`Node "${id}" needs exactly one of: target (agent) or run (commands).`);
 	}
 	if (kinds > 1) {
-		throw new Error(`Node "${id}" mixes node kinds; use exactly one of target, run, or owner: true.`);
+		throw new Error(`Node "${id}" mixes node kinds; use either target (agent) or run (commands).`);
 	}
 	const goal = input.goal?.trim() || undefined;
 	const base = { id, state: "waiting" as const, activations: 0, updatedAt: ctx.now };
-
-	if (isOwner) {
-		const stray = (["run", "target", "writeScope", "files", "readOnly", "isolate", "independent", "contextMode"] as const).filter(
-			(k) => input[k] !== undefined,
-		);
-		if (stray.length) throw new Error(`Checkpoint node "${id}" only accepts goal (got ${stray.join(", ")}).`);
-		return { ...base, kind: "owner", pipe: "none", ...(goal ? { goal } : {}) };
-	}
 
 	if (hasRun) {
 		const stray = (["writeScope", "files", "readOnly", "isolate", "independent", "contextMode", "goal", "title"] as const).filter(
@@ -438,9 +465,9 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		return { ...base, kind: "run", pipe: "none", run, ...(input.integration ? { integration: input.integration } : {}) };
 	}
 
-	if (!goal) throw new Error(`Agent node "${id}" requires goal.`);
-	if (input.integration !== undefined) throw new Error(`Agent node "${id}" cannot set integration (run nodes only).`);
 	const independent = input.independent === true;
+	if (!goal && !independent) throw new Error(`Agent node "${id}" requires goal (unless independent: true).`);
+	if (input.integration !== undefined) throw new Error(`Agent node "${id}" cannot set integration (run nodes only).`);
 	const readOnly =
 		input.readOnly === true || independent || (target ? ctx.isReadOnlyTarget?.(target) === true : false);
 	const writeScope = input.writeScope ? parseWriteScopeShorthand(input.writeScope) : undefined;
@@ -458,7 +485,7 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		kind: "agent",
 		pipe: input.pipe ?? (independent ? "none" : "summary"),
 		target,
-		goal,
+		...(goal ? { goal } : {}),
 		...(title ? { title } : {}),
 		...(context ? { context } : {}),
 		...(files?.length ? { files } : {}),
@@ -479,12 +506,49 @@ export function isWriteNode(node: Pick<GraphNodeRecord, "kind" | "readOnly"> | u
 	return Boolean(node && node.kind === "agent" && node.readOnly !== true);
 }
 
-function defaultWhen(fromNode: GraphNodeRecord | undefined): string {
+function defaultWhen(fromNode: GraphNodeRecord | undefined): GraphEdgeOutcome {
 	return isVerdictNode(fromNode) ? "pass" : "always";
 }
 
-/** Classify back-edges with a deterministic DFS from `owner` (then external roots) in declaration order. */
-export function classifyBackEdges(nodeIds: readonly string[], edges: readonly Pick<GraphEdge, "from" | "to">[], roots: readonly string[]): boolean[] {
+function hasUnhandledNormalExit(node: GraphNodeRecord, outs: readonly GraphEdge[]): boolean {
+	if (isVerdictNode(node)) {
+		return !outs.some((e) => e.when === "pass" || e.when === "always");
+	}
+	return !outs.some((e) => e.when === "always");
+}
+
+function bfsReach(seeds: readonly string[], adj: ReadonlyMap<string, readonly string[]>): Set<string> {
+	const seen = new Set<string>(seeds);
+	const queue = [...seeds];
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		for (const next of adj.get(cur) ?? []) {
+			if (!seen.has(next)) {
+				seen.add(next);
+				queue.push(next);
+			}
+		}
+	}
+	return seen;
+}
+
+function buildAdjacency(edges: readonly Pick<GraphEdge, "from" | "to">[], reverse = false): Map<string, string[]> {
+	const map = new Map<string, string[]>();
+	for (const e of edges) {
+		const [a, b] = reverse ? [e.to, e.from] : [e.from, e.to];
+		const list = map.get(a);
+		if (list) list.push(b);
+		else map.set(a, [b]);
+	}
+	return map;
+}
+
+/** Classify back-edges with a deterministic DFS from `roots` in declaration order. */
+export function classifyBackEdges(
+	nodeIds: readonly string[],
+	edges: readonly Pick<GraphEdge, "from" | "to">[],
+	roots: readonly string[],
+): boolean[] {
 	const out = new Map<string, number[]>();
 	edges.forEach((e, idx) => {
 		const list = out.get(e.from) ?? [];
@@ -494,7 +558,6 @@ export function classifyBackEdges(nodeIds: readonly string[], edges: readonly Pi
 	const back = edges.map(() => false);
 	const color = new Map<string, 0 | 1 | 2>();
 	const visit = (start: string): void => {
-		// Iterative DFS keeping an explicit stack of (node, next-edge cursor).
 		const stack: Array<{ id: string; cursor: number }> = [{ id: start, cursor: 0 }];
 		color.set(start, 1);
 		while (stack.length > 0) {
@@ -508,7 +571,6 @@ export function classifyBackEdges(nodeIds: readonly string[], edges: readonly Pi
 			const idx = list[top.cursor]!;
 			top.cursor += 1;
 			const to = edges[idx]!.to;
-			if (to === OWNER_NODE) continue;
 			const c = color.get(to) ?? 0;
 			if (c === 1) {
 				back[idx] = true;
@@ -527,114 +589,352 @@ export function classifyBackEdges(nodeIds: readonly string[], edges: readonly Pi
 	return back;
 }
 
+/** Return the first cycle found in a directed graph (empty array when acyclic). */
+function findDirectedCycle(nodeIds: readonly string[], edges: readonly Pick<GraphEdge, "from" | "to">[]): string[] {
+	const out = buildAdjacency(edges, false);
+	const color = new Map<string, 0 | 1 | 2>();
+	const parent = new Map<string, string>();
+	for (const start of nodeIds) {
+		if ((color.get(start) ?? 0) !== 0) continue;
+		const stack: Array<{ id: string; cursor: number }> = [{ id: start, cursor: 0 }];
+		color.set(start, 1);
+		while (stack.length > 0) {
+			const top = stack[stack.length - 1]!;
+			const neighbors = out.get(top.id) ?? [];
+			if (top.cursor >= neighbors.length) {
+				color.set(top.id, 2);
+				stack.pop();
+				continue;
+			}
+			const next = neighbors[top.cursor]!;
+			top.cursor += 1;
+			const c = color.get(next) ?? 0;
+			if (c === 1) {
+				const cycle = [next];
+				let cur = top.id;
+				while (cur && cur !== next) {
+					cycle.push(cur);
+					cur = parent.get(cur) ?? "";
+				}
+				cycle.push(next);
+				cycle.reverse();
+				return cycle;
+			}
+			if (c === 0) {
+				parent.set(next, top.id);
+				color.set(next, 1);
+				stack.push({ id: next, cursor: 0 });
+			}
+		}
+	}
+	return [];
+}
+
 /** Nodes on any forward path from `start` to `end` (inclusive), i.e. the body of the loop closed by `end -> start`. */
 export function loopBody(wf: Pick<GraphWorkflowRecord, "edges">, start: string, end: string): Set<string> {
 	const fwd = new Map<string, string[]>();
 	const rev = new Map<string, string[]>();
 	for (const e of wf.edges) {
-		if (e.back || e.to === OWNER_NODE || e.from === OWNER_NODE) continue;
+		if (e.back) continue;
 		fwd.set(e.from, [...(fwd.get(e.from) ?? []), e.to]);
 		rev.set(e.to, [...(rev.get(e.to) ?? []), e.from]);
 	}
-	const reach = (seed: string, adj: Map<string, string[]>): Set<string> => {
-		const seen = new Set<string>([seed]);
-		const stack = [seed];
-		while (stack.length) {
-			const cur = stack.pop()!;
-			for (const n of adj.get(cur) ?? []) {
-				if (!seen.has(n)) {
-					seen.add(n);
-					stack.push(n);
-				}
-			}
-		}
-		return seen;
-	};
-	const down = reach(start, fwd);
-	const up = reach(end, rev);
+	const down = bfsReach([start], fwd);
+	const up = bfsReach([end], rev);
 	const body = new Set<string>([start, end]);
 	for (const n of down) if (up.has(n)) body.add(n);
 	return body;
 }
 
 /**
- * Compile (and validate) a full graph, or merge an `add` batch into an existing graph.
- *
- * Guards: node id hygiene, kind exclusivity, unknown endpoints with "did you mean" hints, island
- * (unreachable from owner) and dead-end (cannot return to owner) rejection, bounded cycles (every
- * back-edge carries `max=N` or loops through an owner checkpoint), `max` only on loop-closing edges,
- * branch-label validity, and `git push` rejection in run commands. Throws before any state is written.
+ * Enforce static serial-write safety inside a single connected component:
+ * every pair of write nodes `(u, v)` must either be ordered in the forward DAG (`u ->* v` or `v ->* u`)
+ * or mutually exclusive via opposite `pass`/`fail` guards of a common ancestor verdict node.
  */
-export function compileWorkflowGraph(
-	input: { nodes: Record<string, GraphNodeInput>; edges?: readonly GraphEdgeInput[] },
-	ctx: CompileGraphContext,
-): CompiledGraph {
-	const existing = ctx.existing;
-	const nodes: Record<string, GraphNodeRecord> = existing ? structuredClone(existing.nodes) : {};
-	const nodeOrder = existing ? [...existing.nodeOrder] : [];
-	const addedNodes: string[] = [];
+function assertSerialWritesInComponent(
+	nodeOrder: readonly string[],
+	nodes: Readonly<Record<string, GraphNodeRecord>>,
+	internalEdges: readonly GraphEdge[],
+): void {
+	const writeIds = nodeOrder.filter((id) => isWriteNode(nodes[id]));
+	if (writeIds.length <= 1) return;
 
+	const fwdEdges = internalEdges.filter((e) => !e.back);
+	const fwdAdj = buildAdjacency(fwdEdges, false);
+	const fwdIn = new Map<string, GraphEdge[]>();
+	const indeg = new Map<string, number>(nodeOrder.map((id) => [id, 0]));
+	for (const e of fwdEdges) {
+		const list = fwdIn.get(e.to) ?? [];
+		list.push(e);
+		fwdIn.set(e.to, list);
+		indeg.set(e.to, (indeg.get(e.to) ?? 0) + 1);
+	}
+
+	// Topological sort of the forward DAG to compute sound `mustGuards` sets (every path from entry passes through these verdict outcomes).
+	const rank = new Map(nodeOrder.map((id, i) => [id, i]));
+	const ready = nodeOrder.filter((id) => (indeg.get(id) ?? 0) === 0);
+	const topo: string[] = [];
+	while (ready.length > 0) {
+		ready.sort((a, b) => (rank.get(a) ?? 0) - (rank.get(b) ?? 0));
+		const cur = ready.shift()!;
+		topo.push(cur);
+		for (const next of fwdAdj.get(cur) ?? []) {
+			const d = (indeg.get(next) ?? 0) - 1;
+			indeg.set(next, d);
+			if (d === 0) ready.push(next);
+		}
+	}
+	for (const id of nodeOrder) if (!topo.includes(id)) topo.push(id);
+
+	const mustGuards = new Map<string, Set<string>>();
+	for (const id of topo) {
+		const incoming = fwdIn.get(id) ?? [];
+		if (incoming.length === 0) {
+			mustGuards.set(id, new Set());
+			continue;
+		}
+		let intersection: Set<string> | undefined;
+		for (const e of incoming) {
+			const srcGuards = new Set<string>(mustGuards.get(e.from) ?? []);
+			if (isVerdictNode(nodes[e.from]) && (e.when === "pass" || e.when === "fail")) {
+				srcGuards.add(`${e.from}:${e.when}`);
+			}
+			if (!intersection) {
+				intersection = srcGuards;
+			} else {
+				for (const g of [...intersection]) {
+					if (!srcGuards.has(g)) intersection.delete(g);
+				}
+			}
+		}
+		mustGuards.set(id, intersection ?? new Set());
+	}
+
+	const reachCache = new Map<string, Set<string>>();
+	const reaches = (from: string, to: string): boolean => {
+		let set = reachCache.get(from);
+		if (!set) {
+			set = bfsReach([from], fwdAdj);
+			reachCache.set(from, set);
+		}
+		return set.has(to);
+	};
+
+	const areMutuallyExclusive = (u: string, v: string): boolean => {
+		const gu = mustGuards.get(u) ?? new Set<string>();
+		const gv = mustGuards.get(v) ?? new Set<string>();
+		for (const guard of gu) {
+			const idx = guard.lastIndexOf(":");
+			if (idx < 0) continue;
+			const node = guard.slice(0, idx);
+			const verdict = guard.slice(idx + 1);
+			const opposite = verdict === "pass" ? `${node}:fail` : `${node}:pass`;
+			if (gv.has(opposite)) return true;
+		}
+		return false;
+	};
+
+	for (let i = 0; i < writeIds.length; i += 1) {
+		const u = writeIds[i]!;
+		for (let j = i + 1; j < writeIds.length; j += 1) {
+			const v = writeIds[j]!;
+			if (reaches(u, v) || reaches(v, u) || areMutuallyExclusive(u, v)) continue;
+			throw new Error(
+				`Concurrent write nodes "${u}" and "${v}" cannot share one pipeline worktree. Serialize them with an edge ("${u} -> ${v}"), place them on opposite pass/fail branches, or split them into disconnected pipelines (or separate create_wf calls) so each gets its own isolated worktree.`,
+			);
+		}
+	}
+}
+
+function compileSingleComponent(
+	compNodeOrder: string[],
+	allNodes: Readonly<Record<string, GraphNodeRecord>>,
+	compEdges: GraphEdge[],
+	explicitOutput: readonly string[] | undefined,
+): CompiledComponent {
+	const compSet = new Set(compNodeOrder);
+	const nodes: Record<string, GraphNodeRecord> = {};
+	for (const id of compNodeOrder) nodes[id] = allNodes[id]!;
+
+	const internalEdges = compEdges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
+	const externalRefs = [...new Set(compEdges.filter((e) => !compSet.has(e.from)).map((e) => e.from))];
+
+	// 1) Entry nodes: nodes with no incoming edges at all, plus cycle-entry fallbacks until every node is reachable.
+	const hasIn = new Set(compEdges.map((e) => e.to));
+	const entryNodes = compNodeOrder.filter((id) => !hasIn.has(id));
+	const fullAdj = buildAdjacency(compEdges, false);
+	for (;;) {
+		const reach = bfsReach([...entryNodes, ...externalRefs], fullAdj);
+		const firstUnreachable = compNodeOrder.find((id) => !reach.has(id));
+		if (!firstUnreachable) break;
+		entryNodes.push(firstUnreachable);
+	}
+
+	// 2) Cycle validation:
+	//    (a) every edge carrying `max=N` must actually belong to a cycle (`e.from` reachable from `e.to` in internalEdges);
+	//    (b) removing all `max`-bounded edges must leave a DAG (so EVERY cycle is bounded!).
+	const internalAdj = buildAdjacency(internalEdges, false);
+	for (const e of compEdges) {
+		if (e.max === undefined) continue;
+		if (!compSet.has(e.from)) {
+			throw new Error(`Edge "${e.from} -> ${e.to}" has max=${e.max} on an external input edge; max=N is only valid on edges inside a cycle.`);
+		}
+		const reachFromTo = bfsReach([e.to], internalAdj);
+		if (!reachFromTo.has(e.from)) {
+			throw new Error(`Edge "${e.from} -> ${e.to}" has max=${e.max} but is not part of any cycle.`);
+		}
+	}
+	const unboundedEdges = internalEdges.filter((e) => e.max === undefined);
+	const unboundedCycle = findDirectedCycle(compNodeOrder, unboundedEdges);
+	if (unboundedCycle.length > 0) {
+		const path = unboundedCycle.join(" -> ");
+		const lastFrom = unboundedCycle[unboundedCycle.length - 2]!;
+		const lastTo = unboundedCycle[unboundedCycle.length - 1]!;
+		throw new Error(
+			`Unbounded cycle (${path}). Add max=N (1..${MAX_LOOP_BOUND}) to at least one edge in the cycle, e.g. "${lastFrom} -> ${lastTo} (fail, max=2)".`,
+		);
+	}
+
+	// 3) Back-edge classification (DFS from entryNodes + externalRefs).
+	const backFlags = classifyBackEdges(compNodeOrder, compEdges, [...entryNodes, ...externalRefs]);
+	const edges = compEdges.map((e, i) => ({ ...e, back: backFlags[i] === true }));
+
+	// 4) Output (normal exit) inference & validation + dead-end check.
+	const outsByNode = new Map<string, GraphEdge[]>();
+	for (const e of edges) {
+		const list = outsByNode.get(e.from) ?? [];
+		list.push(e);
+		outsByNode.set(e.from, list);
+	}
+	let outputNodes: string[];
+	if (explicitOutput && explicitOutput.length > 0) {
+		for (const outId of explicitOutput) {
+			const node = nodes[outId]!;
+			const outs = outsByNode.get(outId) ?? [];
+			if (!hasUnhandledNormalExit(node, outs)) {
+				const normalEdge = outs.find((e) => e.when === "always" || (isVerdictNode(node) && e.when === "pass"));
+				throw new Error(
+					`Output node "${outId}" already forwards its normal outcome to "${normalEdge?.to ?? "?"}"; remove that outgoing edge or specify the actual exit node in output.`,
+				);
+			}
+		}
+		outputNodes = [...explicitOutput];
+	} else {
+		outputNodes = compNodeOrder.filter((id) => hasUnhandledNormalExit(nodes[id]!, outsByNode.get(id) ?? []));
+	}
+	if (outputNodes.length === 0) {
+		throw new Error(
+			`Pipeline (${compNodeOrder.join(", ")}) has no exit node that can return to you. Give a verdict/review node an unhandled pass exit, drop a cycle edge, or specify output explicitly.`,
+		);
+	}
+
+	const revInternal = buildAdjacency(
+		edges.filter((e) => compSet.has(e.from) && compSet.has(e.to)),
+		true,
+	);
+	const canReachExit = bfsReach(outputNodes, revInternal);
+	const deadEnds = compNodeOrder.filter((id) => !canReachExit.has(id));
+	if (deadEnds.length > 0) {
+		throw new Error(
+			`Dead-end node(s): ${deadEnds.join(", ")} can never reach an exit node (${outputNodes.join(", ")}).`,
+		);
+	}
+
+	// 5) Static serial-write enforcement within this connected component.
+	assertSerialWritesInComponent(
+		compNodeOrder,
+		nodes,
+		edges.filter((e) => compSet.has(e.from) && compSet.has(e.to)),
+	);
+
+	return {
+		nodes,
+		nodeOrder: compNodeOrder,
+		edges,
+		edgeSeq: edges.length,
+		entryNodes,
+		outputNodes,
+		externalRefs,
+		hasWriteNodes: compNodeOrder.some((id) => isWriteNode(nodes[id])),
+	};
+}
+
+/**
+ * Compile, validate, and split a `nodes + edges` definition into independent connected components.
+ * Each returned component becomes its own one-shot `wf-*` pipeline returning immediately on completion.
+ */
+export function compileWorkflowComponents(
+	input: {
+		nodes: Record<string, GraphNodeInput>;
+		edges?: readonly GraphEdgeInput[];
+		output?: readonly string[];
+	},
+	ctx: CompileGraphContext,
+): CompiledComponent[] {
 	const entries = Object.entries(input.nodes ?? {});
-	if (entries.length === 0 && !(input.edges?.length && existing)) {
+	if (entries.length === 0) {
 		throw new Error("Workflow requires at least one node.");
 	}
+	const nodes: Record<string, GraphNodeRecord> = {};
+	const nodeOrder: string[] = [];
 	for (const [rawId, def] of entries) {
 		const id = validateNodeId(rawId);
 		if (nodes[id]) throw new Error(`Duplicate node id "${id}".`);
 		nodes[id] = compileNode(id, def, ctx);
 		nodeOrder.push(id);
-		addedNodes.push(id);
 	}
 	if (nodeOrder.length > MAX_GRAPH_NODES) {
 		throw new Error(`Workflow cannot exceed ${MAX_GRAPH_NODES} nodes (got ${nodeOrder.length}).`);
 	}
 
-	// Parse explicit edges.
-	const allIds = [...nodeOrder];
-	const externalRefs = new Set<string>();
-	const explicitParsed: ParsedEdge[] = [];
-	for (const raw of input.edges ?? []) explicitParsed.push(...parseGraphEdge(raw));
-
-	const resolveEndpoint = (id: string, role: "from" | "to", edgeLabel: string): void => {
-		if (id === OWNER_NODE || nodes[id]) return;
-		if (role === "from" && ctx.resolveExternalTask?.(id)) {
-			externalRefs.add(id);
-			return;
-		}
-		throw new Error(
-			`Edge "${edgeLabel}" references unknown ${role === "from" ? "source" : "target"} "${id}".${suggest(id, [OWNER_NODE, ...allIds])}`,
-		);
-	};
-
-	// Keep existing explicit edges (with ids/state); drop old implicit edges, they are re-inferred below.
-	const keptEdges: GraphEdge[] = existing ? existing.edges.filter((e) => !e.implicit).map((e) => ({ ...e })) : [];
-	let edgeSeq = existing?.edgeSeq ?? 0;
-	const seenKey = new Set(keptEdges.map((e) => `${e.from}|${e.to}|${e.when}`));
-	const added: GraphEdge[] = [];
-
-	for (const p of explicitParsed) {
-		const label = `${p.from} -> ${p.to}`;
-		resolveEndpoint(p.from, "from", label);
-		resolveEndpoint(p.to, "to", label);
-		if (p.from === OWNER_NODE && p.to === OWNER_NODE) throw new Error(`Edge "${label}" connects owner to itself.`);
-		const fromNode = nodes[p.from];
-		let when = p.when ?? defaultWhen(fromNode);
-		if (fromNode?.kind === "owner") {
-			if (when !== "always" && !GRAPH_BRANCH_RE.test(when)) {
-				throw new Error(`Edge "${label}": branch label "${when}" must match ${GRAPH_BRANCH_RE}.`);
+	const explicitOutput = input.output ? [...new Set(input.output.map((s) => s.trim()).filter(Boolean))] : undefined;
+	if (explicitOutput) {
+		for (const outId of explicitOutput) {
+			if (outId === FORBIDDEN_OWNER_ENDPOINT) {
+				throw new Error(`"${FORBIDDEN_OWNER_ENDPOINT}" cannot appear in output; list actual node id(s).`);
 			}
-		} else if (when !== "always" && when !== "pass" && when !== "fail") {
+			if (!nodes[outId]) {
+				throw new Error(`Unknown output node "${outId}".${suggest(outId, nodeOrder)}`);
+			}
+		}
+	}
+
+	// Parse and validate all explicit edges.
+	const parsed: ParsedEdge[] = [];
+	for (const raw of input.edges ?? []) parsed.push(...parseGraphEdge(raw));
+	if (parsed.length > MAX_GRAPH_EDGES) {
+		throw new Error(`Workflow cannot exceed ${MAX_GRAPH_EDGES} edges (got ${parsed.length}).`);
+	}
+
+	const seenKey = new Set<string>();
+	const allEdges: GraphEdge[] = [];
+	let seq = 0;
+
+	for (const p of parsed) {
+		const label = `${p.from} -> ${p.to}`;
+		if (p.from === FORBIDDEN_OWNER_ENDPOINT || p.to === FORBIDDEN_OWNER_ENDPOINT) {
 			throw new Error(
-				`Edge "${label}": "${when}" is not valid here; use pass | fail | always (custom branch labels only leave { owner: true } checkpoints).`,
+				`Edge "${label}": "${FORBIDDEN_OWNER_ENDPOINT}" is forbidden in edges — workflows start at entry nodes and return automatically at exit nodes.`,
 			);
 		}
-		if (p.from === OWNER_NODE) when = "always";
+		if (!nodes[p.to]) {
+			throw new Error(`Edge "${label}" references unknown target "${p.to}".${suggest(p.to, nodeOrder)}`);
+		}
+		const fromNode = nodes[p.from];
+		if (!fromNode && !ctx.resolveExternalWf?.(p.from)) {
+			throw new Error(`Edge "${label}" references unknown source "${p.from}".${suggest(p.from, nodeOrder)}`);
+		}
+		const whenRaw = p.when ?? defaultWhen(fromNode);
+		if (!OUTCOME_SET.has(whenRaw)) {
+			throw new Error(`Edge "${label}": "${whenRaw}" is not valid; use always | pass | fail.`);
+		}
+		const when = whenRaw as GraphEdgeOutcome;
 		const key = `${p.from}|${p.to}|${when}`;
 		if (seenKey.has(key)) continue;
 		seenKey.add(key);
-		edgeSeq += 1;
-		added.push({
-			id: `e${edgeSeq}`,
+		seq += 1;
+		allEdges.push({
+			id: `e${seq}`,
 			from: p.from,
 			to: p.to,
 			when,
@@ -644,130 +944,61 @@ export function compileWorkflowGraph(
 			back: false,
 		});
 	}
-	// Forward edges added into an already-activated node are meaningless (checked after back-edge classification).
-	const intoActive = new Set(
-		added.filter((e) => existing?.nodes[e.to] !== undefined && existing.nodes[e.to]!.state !== "waiting").map((e) => e.id),
-	);
 
-	const explicitEdges = [...keptEdges, ...added];
-
-	// Implicit boundary edges: no incoming -> fed by owner; no outgoing -> returns to owner.
-	const hasIn = new Set(explicitEdges.map((e) => e.to));
-	const hasOut = new Set(explicitEdges.map((e) => e.from));
-	const implicitEdges: GraphEdge[] = [];
-	const previousImplicit = new Map((existing?.edges ?? []).filter((e) => e.implicit).map((e) => [`${e.from}|${e.to}`, e]));
-	const pushImplicit = (from: string, to: string): void => {
-		const prev = previousImplicit.get(`${from}|${to}`);
-		if (prev) {
-			implicitEdges.push({ ...prev });
-			return;
+	// Partition into undirected connected components over internal edges (preserving declaration order).
+	const undirected = new Map<string, string[]>();
+	for (const id of nodeOrder) undirected.set(id, []);
+	for (const e of allEdges) {
+		if (nodes[e.from] && nodes[e.to]) {
+			undirected.get(e.from)!.push(e.to);
+			undirected.get(e.to)!.push(e.from);
 		}
-		edgeSeq += 1;
-		const edge: GraphEdge = { id: `e${edgeSeq}`, from, to, when: "always", back: false, implicit: true };
-		implicitEdges.push(edge);
-		added.push(edge);
-	};
-	const bfs = (seeds: string[], graph: Map<string, string[]>): Set<string> => {
-		const seen = new Set(seeds);
-		const queue = [...seeds];
-		while (queue.length) {
-			const cur = queue.shift()!;
-			for (const n of graph.get(cur) ?? []) {
-				if (!seen.has(n)) {
-					seen.add(n);
-					queue.push(n);
-				}
+	}
+	const visited = new Set<string>();
+	const components: CompiledComponent[] = [];
+	const orderIndex = new Map(nodeOrder.map((id, i) => [id, i]));
+
+	for (const start of nodeOrder) {
+		if (visited.has(start)) continue;
+		const comp = bfsReach([start], undirected);
+		for (const id of comp) visited.add(id);
+		const compOrder = [...comp].sort((a, b) => (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0));
+		const compEdges = allEdges
+			.filter((e) => comp.has(e.to) && (comp.has(e.from) || !nodes[e.from]))
+			.map((e, idx) => ({ ...e, id: `e${idx + 1}` }));
+		let compOutput: string[] | undefined;
+		if (explicitOutput) {
+			compOutput = explicitOutput.filter((id) => comp.has(id));
+			if (compOutput.length === 0) {
+				throw new Error(
+					`output does not specify an exit node for disconnected pipeline component (${compOrder.join(", ")}). Include an output node for every component or omit output to infer exits automatically.`,
+				);
 			}
 		}
-		return seen;
-	};
-	const adjacency = (list: readonly GraphEdge[], reverse: boolean): Map<string, string[]> => {
-		const map = new Map<string, string[]>();
-		for (const e of list) {
-			const [a, b] = reverse ? [e.to, e.from] : [e.from, e.to];
-			map.set(a, [...(map.get(a) ?? []), b]);
-		}
-		return map;
-	};
-	const externalRoots = [...new Set(explicitEdges.filter((e) => e.from !== OWNER_NODE && !nodes[e.from]).map((e) => e.from))];
-	const roots = [OWNER_NODE, ...externalRoots];
-
-	for (const id of nodeOrder) {
-		if (!hasIn.has(id)) pushImplicit(OWNER_NODE, id);
-	}
-	// Loop entry inference: a cycle whose only incoming edges are its own back-edges (e.g. "fix -> check",
-	// "check -> fix (fail, max=2)") is entered from owner at its first declared node.
-	for (;;) {
-		const reach = bfs(roots, adjacency([...implicitEdges, ...explicitEdges], false));
-		const firstUnreachable = nodeOrder.find((id) => !reach.has(id));
-		if (!firstUnreachable) break;
-		pushImplicit(OWNER_NODE, firstUnreachable);
-	}
-	for (const id of nodeOrder) {
-		if (!hasOut.has(id)) pushImplicit(id, OWNER_NODE);
+		components.push(compileSingleComponent(compOrder, nodes, compEdges, compOutput));
 	}
 
-	const edges = [...implicitEdges.filter((e) => e.from === OWNER_NODE), ...explicitEdges, ...implicitEdges.filter((e) => e.to === OWNER_NODE)];
-	if (edges.length > MAX_GRAPH_EDGES) {
-		throw new Error(`Workflow cannot exceed ${MAX_GRAPH_EDGES} edges (got ${edges.length}).`);
+	return components;
+}
+
+/**
+ * Convenience wrapper compiling a single connected workflow graph (throws if input splits into >1 component).
+ */
+export function compileWorkflowGraph(
+	input: {
+		nodes: Record<string, GraphNodeInput>;
+		edges?: readonly GraphEdgeInput[];
+		output?: readonly string[];
+	},
+	ctx: CompileGraphContext,
+): CompiledComponent {
+	const components = compileWorkflowComponents(input, ctx);
+	if (components.length !== 1) {
+		throw new Error(
+			`Expected a single connected workflow component, got ${components.length} disconnected components (${components.map((c) => c.nodeOrder.join("+")).join(", ")}).`,
+		);
 	}
-
-	// Back-edge classification (DFS from owner, then external roots).
-	const backFlags = classifyBackEdges(nodeOrder, edges, roots);
-	edges.forEach((e, i) => {
-		e.back = backFlags[i] === true;
-	});
-
-	const radj = adjacency(edges, true);
-
-	// Dead-end check: every node can return to owner (safe-default pass returns and checkpoint "end" count as exits).
-	for (const id of nodeOrder) {
-		const n = nodes[id]!;
-		const outs = edges.filter((e) => e.from === id);
-		const hasPassExit = outs.some((e) => e.when === "always" || e.when === "pass");
-		if (n.kind === "owner" || (isVerdictNode(n) && !hasPassExit)) {
-			radj.set(OWNER_NODE, radj.get(OWNER_NODE) ?? []);
-			radj.get(OWNER_NODE)!.push(id);
-		}
-	}
-	const canReturn = bfs([OWNER_NODE], radj);
-	const deadEnds = nodeOrder.filter((id) => !canReturn.has(id));
-	if (deadEnds.length) {
-		throw new Error(`Dead-end node(s): ${deadEnds.join(", ")} can never return to owner. Add an exit edge (e.g. "${deadEnds[0]} -> owner").`);
-	}
-
-	// Cycle guard and annotation placement.
-	for (const e of edges) {
-		const label = `${e.from} -> ${e.to}`;
-		if (!e.back) {
-			if (e.max !== undefined) {
-				throw new Error(`Edge "${label}" has max=${e.max} but does not close a loop; put max=N on the edge that points back upstream.`);
-			}
-			if (intoActive.has(e.id)) {
-				throw new Error(`Edge "${label}" points into node "${e.to}", which has already been activated; add a new node instead.`);
-			}
-			continue;
-		}
-		const body = loopBody({ edges }, e.to, e.from);
-		const viaCheckpoint = [...body].some((id) => nodes[id]?.kind === "owner");
-		if (e.max === undefined && !viaCheckpoint) {
-			const path = [...body].join(" -> ");
-			throw new Error(
-				`Unbounded loop "${label}" (body: ${path}). Add max=N (1..${MAX_LOOP_BOUND}) to this edge, e.g. "${label} (${e.when === "always" ? "" : `${e.when}, `}max=2)", or route the loop through an { owner: true } checkpoint.`,
-			);
-		}
-	}
-
-	const addedIds = new Set(added.map((e) => e.id));
-	return {
-		nodes,
-		nodeOrder,
-		edges,
-		edgeSeq,
-		addedNodes,
-		addedEdges: edges.filter((e) => addedIds.has(e.id)).map((e) => e.id),
-		externalRefs: [...externalRefs],
-	};
+	return components[0]!;
 }
 
 // ---------------------------------------------------------------------------
@@ -778,7 +1009,6 @@ export function isTerminalNodeState(state: GraphNodeState): boolean {
 	return (
 		state === "passed" ||
 		state === "failed" ||
-		state === "merged" ||
 		state === "done" ||
 		state === "skipped" ||
 		state === "cancelled"
@@ -786,12 +1016,10 @@ export function isTerminalNodeState(state: GraphNodeState): boolean {
 }
 
 /** Whether an edge leaving `node` matches the node's recorded outcome. */
-export function edgeMatchesOutcome(edge: Pick<GraphEdge, "when">, node: Pick<GraphNodeRecord, "kind" | "verdict" | "branch">): boolean {
-	if (node.kind === "owner") {
-		if (node.branch === END_BRANCH) return edge.when === END_BRANCH;
-		if (node.branch) return edge.when === node.branch || edge.when === "always";
-		return edge.when === "always";
-	}
+export function edgeMatchesOutcome(
+	edge: Pick<GraphEdge, "when">,
+	node: Pick<GraphNodeRecord, "kind" | "verdict">,
+): boolean {
 	if (edge.when === "always") return true;
 	if (edge.when === "pass") return node.verdict !== "fail";
 	if (edge.when === "fail") return node.verdict === "fail";
@@ -801,9 +1029,4 @@ export function edgeMatchesOutcome(edge: Pick<GraphEdge, "when">, node: Pick<Gra
 /** No node is executing (agents dispatched / run commands in flight). */
 export function isWorkflowQuiescent(wf: Pick<GraphWorkflowRecord, "nodes">): boolean {
 	return !Object.values(wf.nodes).some((n) => n.state === "running");
-}
-
-/** Outgoing branch labels of an owner checkpoint (excluding `always`). */
-export function checkpointBranches(wf: Pick<GraphWorkflowRecord, "edges">, nodeId: string): string[] {
-	return [...new Set(wf.edges.filter((e) => e.from === nodeId && e.when !== "always").map((e) => e.when))];
 }

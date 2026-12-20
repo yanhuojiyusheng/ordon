@@ -2,7 +2,6 @@ import type { NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type {
-	ContextMode,
 	HireDepartmentExistingMove,
 	HireManagerInput,
 	MemberContextBlock,
@@ -44,16 +43,15 @@ export type DeliverEvent = Extract<RackEvent, { kind: "deliver" }>;
 export type UsageEvent = Extract<RackEvent, { kind: "usage" }>;
 export type DelegateEvent = Extract<RackEvent, { kind: "delegate" }>;
 export type TalkEvent = Extract<RackEvent, { kind: "talk" }>;
-export type ReworkTaskEvent = Extract<RackEvent, { kind: "rework_task" }>;
-export type FinishTaskEvent = Extract<RackEvent, { kind: "finish_task" }>;
+export type CreateWfEvent = Extract<RackEvent, { kind: "create_wf" }>;
+export type UpdateWfEvent = Extract<RackEvent, { kind: "update_wf" }>;
+export type FinishWfEvent = Extract<RackEvent, { kind: "finish_wf" }>;
 export type WorktreeEvent = Extract<RackEvent, { kind: "worktree" }>;
 export type BoardEvent = Extract<RackEvent, { kind: "board" }>;
 export type DeptEvent = Extract<RackEvent, { kind: "dept" }>;
 export type PoolEvent = Extract<RackEvent, { kind: "pool" }>;
-export type WorkflowEvent = Extract<RackEvent, { kind: "workflow" }>;
 export type NoteEvent = Extract<RackEvent, { kind: "note" }>;
 export type PlanEvent = Extract<RackEvent, { kind: "plan" }>;
-export type UpdateTaskEvent = Extract<RackEvent, { kind: "update_task" }>;
 export type BgTaskEvent = Extract<RackEvent, { kind: "bg_task" }>;
 
 export interface BgTaskRequestParams {
@@ -115,10 +113,6 @@ export type UpdatePlanResult =
 
 export type SendTalkResult =
 	| { ok: true; target: string; codename: string; message: string }
-	| { ok: false; status?: "blocked" | "error"; message: string };
-
-export type ReworkTaskResult =
-	| { ok: true; taskId: string; target: string; codename: string; state?: TaskLifecycleState; message: string }
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export interface PauseResult {
@@ -460,14 +454,6 @@ export interface RuntimeHost {
 	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
-	reworkTask(
-		from: string,
-		taskId: string,
-		text: string,
-		signal?: AbortSignal,
-		actorGeneration?: number,
-		options?: { automated?: boolean; contextMode?: ContextMode },
-	): Promise<ReworkTaskResult>;
 	finishTask(
 		actor: string,
 		taskId: string,
@@ -683,17 +669,42 @@ export interface RuntimeHost {
 	drainPoolQueue(poolName?: string): { claimed: Array<{ taskId: string; pool: string; member: string }> };
 	/** Mark a temporary pool as ready to auto-dissolve once all its tasks & worktrees settle, then sweep. */
 	onPoolTaskSettled(poolName?: string): Promise<void>;
-	/** Run a `workflow` action (`create` / `add` / `status` / `retry` / `cancel`) for Boss or a sitting Manager. */
-	handleWorkflowAction(
+	/** Create/launch one or more unified `wf-*` workflows (or rework round N+1 on an existing `wfId`). */
+	createWf(
 		actor: string,
-		params: import("../tools/workflow-schema.js").WorkflowToolParams,
-	): Promise<{ ok: boolean; workflowId?: string; action: import("../tools/workflow-schema.js").WorkflowToolParams["action"]; message: string }>;
+		params: import("../tools/wf-schema.js").BossCreateWfParams | import("../tools/wf-schema.js").MemberCreateWfParams,
+	): Promise<import("./graph-engine.js").CreateWfResult>;
+	/** Amend an in-flight running workflow node contract (or Boss root workflow). */
+	updateWf(
+		actor: string,
+		params: import("../tools/wf-schema.js").BossUpdateWfParams | import("../tools/wf-schema.js").MemberUpdateWfParams,
+	): Promise<import("./graph-engine.js").UpdateWfResult>;
+	/** Settle/merge returned write workflows, cancel running/blocked workflows, or close Boss root. */
+	finishWf(
+		actor: string,
+		params: import("../tools/wf-schema.js").BossFinishWfParams | import("../tools/wf-schema.js").MemberFinishWfParams,
+	): Promise<import("./graph-engine.js").FinishWfResult>;
+	/** Inspect a single workflow/task or render overview sections. */
+	getWfText(
+		actor: string,
+		params?: import("../tools/wf-schema.js").BossGetWfParams | import("../tools/wf-schema.js").MemberGetWfParams,
+	): string;
 	/** Notify the workflow engine when a workflow-bound task calls `deliver`. Returns whether default receipt routing should be suppressed. */
 	onWorkflowTaskDelivered(
 		input: import("./graph-engine.js").WorkflowDeliveryInput,
 	): import("./graph-engine.js").WorkflowDeliveryOutcome;
+	/** Notify the workflow engine when a workflow step fails or ends without calling `deliver`. */
+	onWorkflowTaskFailed(input: {
+		taskId: string;
+		workflowId: string;
+		workflowNodeId: string;
+		reason: string;
+		fallbackText?: string;
+		reportPath?: string;
+		senderName?: string;
+	}): boolean;
 	/** Notify the workflow engine when any task settles via `finish_task` (`done` / `cancelled`). */
-	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled", options?: { merged?: boolean }): void;
+	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled"): void;
 	/** Whether `owner` (`"boss"` or sitting manager) currently has any active in-flight workflow node (including running gates or waitingPool tasks). */
 	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean;
 	/** Re-evaluate tasks waiting on `dependsOn` after an upstream deliver/merge/finish/rework/fail/drop transition. */

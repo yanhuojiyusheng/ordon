@@ -15,7 +15,6 @@ import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "../inject.js";
 import {
 	hasVisibleText,
 	type AssignedTaskRecord,
-	type ReworkTaskResult,
 	type RuntimeHost,
 	type UpdatePlanResult,
 	type UpdateTaskResult,
@@ -32,37 +31,6 @@ import {
 import { bumpTaskStateRevision } from "../task-store.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
-const REWORK_OBSERVE_TIMEOUT_MS = 1_000;
-
-/**
- * update_task only makes a **boundary observation** of the rework of a ticket awaiting review: after the rework body/state are persisted, reworkTask may still be stuck in the [TASKS]
- * push or the live-turn insert (no acknowledgement receipt, possibly never returning). Here we only wait briefly for a normal verdict:
- * - a timeout/refusal only ends the wait: nothing is cancelled, nothing is triggered twice, and no unhandled rejection is left behind;
- * - the caller reports "contract saved, rework result unconfirmed", and never judges the already persisted contract as an overall failure.
- */
-type ReworkObservation =
-	| { status: "settled"; result: ReworkTaskResult }
-	| { status: "unconfirmed" };
-
-function observeRework(promise: Promise<ReworkTaskResult>, timeoutMs = REWORK_OBSERVE_TIMEOUT_MS): Promise<ReworkObservation> {
-	return new Promise((resolve) => {
-		let finished = false;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const finish = (observation: ReworkObservation) => {
-			if (finished) return;
-			finished = true;
-			if (timer) clearTimeout(timer);
-			resolve(observation);
-		};
-		timer = setTimeout(() => finish({ status: "unconfirmed" }), timeoutMs);
-		timer.unref?.();
-		promise.then(
-			(result) => finish({ status: "settled", result }),
-			() => finish({ status: "unconfirmed" }),
-		);
-	});
-}
-
 export interface UpdateTaskHooks {
 	reloadAssignedTasks(force?: boolean): void;
 	mutateAssignedTasks: MutateAssignedTasksFn;
@@ -78,7 +46,6 @@ export interface UpdateTaskHooks {
 			tasks?: ReadonlyMap<string, AssignedTaskRecord>;
 		},
 	): { warnings: string[]; parallelNotes: string[] };
-	reworkTask(from: string, taskId: string, message: string): Promise<ReworkTaskResult>;
 }
 
 export async function updateTaskForHost(
@@ -324,79 +291,33 @@ export async function updateTaskForHost(
 			message: `Task ${cleanId} of ${codename} (waiting on dependencies) updated; the revised contract will take effect automatically once its dependencies are satisfied.${warnNote}`,
 		};
 	}
-	// A contract revision of a ticket awaiting review must really send the ticket back for rework (so the member sees an executable Current);
-	// `sendTalk` also refuses (paused / ledger not persisted / session unavailable), and at that point the superior must not be told "reactivated" falsely.
-	// The contract is already in the ledger; the hot [TASKS] push and the live-turn wake-up are best effort only:
-	// setContext returns directly when there is no rack and swallows push errors, and insert may wait a whole idle turn (900s by default).
-	// Only start them in the background here: the update receipt does not wait for them, and "no acknowledgement" is never described as "synced".
-	let reactivateError: string | undefined;
-	let reworkConfirmed = false;
-	let reworkUnconfirmed = false;
-	let reloadError: string | undefined;
-	let settledState: TaskLifecycleState | undefined;
 	if (prevState === "pending_review") {
-		if (patch.writeScope !== undefined && pendingJob) {
-			await host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
-		}
-		// The rework body/state may already be persisted while reworkTask is still stuck on an unacknowledged sync/wake-up; the boundary only observes briefly,
-		// a timeout or exception must not be taken as "the whole update failed", and must not trigger another rework either.
-		const observation = await observeRework(
-			hooks.reworkTask(
-				actor,
-				cleanId,
-				`The contract of task ${cleanId} was updated; adjust per the latest [TASKS] status block, then resubmit for acceptance.`,
-			),
-		);
-		if (observation.status === "settled") {
-			try {
-				hooks.reloadAssignedTasks(true);
-				const readFault = host.taskStore.readFault;
-				if (readFault) {
-					reloadError = readFault.message;
-				} else {
-					settledState = host.assignedTasks.get(cleanId)?.state;
-				}
-			} catch (error) {
-				// A failed ledger read does not affect the saved contract: report it as unconfirmed, but explicitly mark "re-read failed" —
-				// leaving only an absent `state` would make the caller misread it as "state is normal".
-				reloadError = error instanceof Error ? error.message : String(error);
-			}
-			if (observation.result.ok && (settledState === "active" || settledState === "queued")) {
-				reworkConfirmed = true;
-			} else if (!observation.result.ok && settledState === "pending_review") {
-				// The ledger still sits at pending_review: that is an explicit refusal, not a delivery anomaly.
-				reactivateError = observation.result.message ?? "rework not activated";
-				void host.syncMemberContext(record.target, true).catch(() => {});
-			} else {
-				// reworkTask reported an error yet the ledger became active/queued, or succeeded yet no state is visible: do not force a success/failure verdict.
-				reworkUnconfirmed = true;
-			}
-		} else {
-			reworkUnconfirmed = true;
-		}
-	} else {
-		if (patch.writeScope !== undefined && prevState === "active") {
-			await host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
-		}
-		void host.syncMemberContext(record.target, true).catch(() => {});
-		if (prevState === "active") {
-			const targetMember = host.team.members[record.target];
-			const streaming = targetMember && isSuperiorOf(host.team, actor, targetMember) ? "steer" : "followUp";
-			// Whether the status block was pushed to the live session cannot be confirmed (and there is no acknowledgement receipt), so the wake-up must target the ledger, not an unconfirmed [TASKS].
-			void host.pool
-				.insert(
-					record.target,
-					`[from ${actorLabel}]\nThe contract of task ${cleanId} was updated on the ledger; call get_task({ taskId: "${cleanId}" }) to read the latest body, then proceed under the new contract.`,
-					undefined,
-					streaming,
-				)
-				.catch(() => {});
-		}
+		return {
+			ok: false,
+			status: "blocked",
+			message: `Refused: task ${cleanId} is already awaiting settlement (pending_review); start a rework round via create_wf({ wfId: "${record.workflowId ?? cleanId}", ... }) instead of update_wf.`,
+		};
+	}
+	if (patch.writeScope !== undefined && prevState === "active") {
+		await host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
+	}
+	void host.syncMemberContext(record.target, true).catch(() => {});
+	if (prevState === "active") {
+		const targetMember = host.team.members[record.target];
+		const streaming = targetMember && isSuperiorOf(host.team, actor, targetMember) ? "steer" : "followUp";
+		// Whether the status block was pushed to the live session cannot be confirmed (and there is no acknowledgement receipt), so the wake-up must target the ledger, not an unconfirmed [TASKS].
+		void host.pool
+			.insert(
+				record.target,
+				`[from ${actorLabel}]\nThe contract of task ${cleanId} was updated on the ledger; call get_wf({ wfId: "${cleanId}" }) to read the latest body, then proceed under the new contract.`,
+				undefined,
+				streaming,
+			)
+			.catch(() => {});
 	}
 	const syncNote = prevState === "active"
-		? `[TASKS] live sync and mid-turn wake-ups are best effort; if delivery is not confirmed, the member's next turn / reconnect or get_task({ taskId: "${cleanId}" }) will read the latest contract`
-		: `[TASKS] live sync is best effort; if delivery is not confirmed, the member's next turn / reconnect or get_task({ taskId: "${cleanId}" }) will read the latest contract`;
-	const confirmedState = settledState === "queued" ? "queued" : "active";
+		? `[TASKS] live sync and mid-turn wake-ups are best effort; if delivery is not confirmed, the member's next turn / reconnect or get_wf({ wfId: "${cleanId}" }) will read the latest contract`
+		: `[TASKS] live sync is best effort; if delivery is not confirmed, the member's next turn / reconnect or get_wf({ wfId: "${cleanId}" }) will read the latest contract`;
 	host.emitViz({
 		kind: "message",
 		from: actor,
@@ -413,21 +334,10 @@ export async function updateTaskForHost(
 		taskId: cleanId,
 		target: record.target,
 		codename,
-		state: prevState === "pending_review" ? settledState : prevState,
-		...(reloadError ? { stateReloadFailed: true as const } : {}),
-		...(reworkConfirmed ? { reactivated: true } : {}),
+		state: prevState,
 		...(warnings.length > 0 ? { warnings } : {}),
 		...(parallelNotes.length > 0 ? { parallelNotes } : {}),
-		message:
-			prevState !== "pending_review"
-				? `Task ${cleanId} of ${codename} updated (state: ${prevState}); the contract was saved to the task ledger, ${syncNote}, no need to call update_task again.`
-				: reworkConfirmed
-					? `Task ${cleanId} of ${codename} updated (state: ${confirmedState === "queued" ? "requeued as queued; it switches back to the worktree automatically once the member's current task finishes" : "reactivated as active"}); the contract was saved to the task ledger and the rework was confirmed.`
-					: reworkUnconfirmed
-						? reloadError
-							? `Task ${cleanId} of ${codename} updated; the contract was saved but the ledger re-read failed (${reloadError}), so the current state is unknown — call get_task({ taskId: "${cleanId}" }) to verify, and do not trigger rework_task again.`
-							: `Task ${cleanId} of ${codename} updated; the contract was saved but the rework result is unconfirmed — call get_task({ taskId: "${cleanId}" }) to verify, and do not trigger rework_task again.`
-						: `Task ${cleanId} of ${codename} updated; the contract was saved to the task ledger but the rework was not activated (${reactivateError}); to continue, check the cause and call rework_task or reassign — no need to call update_task again.`,
+		message: `Task ${cleanId} of ${codename} updated (state: ${prevState}); the contract was saved to the task ledger, ${syncNote}.`,
 	};
 }
 
@@ -461,7 +371,7 @@ export function updatePlanForHost(
 				ok: false,
 				message:
 					actor === "boss"
-						? 'No active root task: call create_task({ target: "boss", goal: "..." }) to create one before making a plan.'
+						? 'No active root workflow: call create_wf({ target: "boss", goal: "..." }) to create one before making a plan.'
 						: "You have no active task, so there is no need to call plan.",
 			};
 		}

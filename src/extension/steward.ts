@@ -184,15 +184,15 @@ const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"find",
 	"ls",
 	"codemode",
-	"create_task",
-	"update_task",
-	"get_task",
-	"finish_task",
-	"rework_task",
+	"create_wf",
+	"update_wf",
+	"get_wf",
+	"finish_wf",
 	"plan",
 	"hire",
 	"fire",
 	"dept",
+	"pool",
 	"talk",
 	"wait",
 	"pause",
@@ -200,6 +200,7 @@ const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"board",
 	"note",
 	"worktree",
+	"bg_task",
 	"compress",
 	"search_context",
 	"acp_status",
@@ -333,7 +334,7 @@ export function bossActiveWorktreeEditGuard(
 		reason:
 			`Refused: cannot directly ${name} repository files while ${deps.activeWorktrees.length} active isolated worktree(s) exist (${preview}${more}). ` +
 			"Editing root source behind in-flight worktrees pollutes the baseline and triggers avoidable merge conflicts. " +
-			"Delegate the change via create_task(..., { isolate: true }) / rework_task, or merge/settle the active worktrees first (writes under .pi/steward/tmp/ and active root merge-conflict resolution remain allowed).",
+			"Delegate the change via create_wf(...), or merge/settle the active worktrees first via finish_wf (writes under .pi/steward/tmp/ and active root merge-conflict resolution remain allowed).",
 	};
 }
 
@@ -2098,7 +2099,7 @@ export default function (pi: ExtensionAPI) {
 		viewFeed.onBossToolStart(event.toolName, rawArgs);
 	});
 	pi.on("tool_execution_end", (event) => {
-		if ((event.toolName === "talk" || event.toolName === "rework_task") && !event.isError) bossAwaitingReply = true;
+		if ((event.toolName === "talk" || event.toolName === "create_wf") && !event.isError) bossAwaitingReply = true;
 		viewFeed.onBossToolEnd();
 		ui?.refresh();
 	});

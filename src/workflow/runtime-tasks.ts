@@ -2,7 +2,6 @@ import type { NotPromise } from "../project/lock.js";
 import { reportFile } from "../project/paths.js";
 import type { TaskOutcome } from "../rack/host.js";
 import { resolveMemberModelConfig } from "../rack/model-spec.js";
-import type { ContextMode } from "../rack/rack-protocol.js";
 import { ZERO_USAGE, type Member, type MemberCost, type MemberUsage, type Role } from "../team/types.js";
 import type { TaskPatchInput, WriteScopeEntry } from "./brief.js";
 import type { TaskLifecycleState } from "./inject.js";
@@ -46,13 +45,7 @@ import {
 	TASK_NOT_FOUND_PREFIX,
 } from "./tasks/query.js";
 import { releaseOwnWorktreeClaimsForHost, resumeTasksForHost } from "./tasks/recovery.js";
-import {
-	releaseAbandonedPendingForHost,
-	reworkTaskForHost,
-	sendTalkForHost,
-	startReworkForHost,
-	type ReworkPlan,
-} from "./tasks/rework.js";
+import { sendTalkForHost } from "./tasks/talk.js";
 import {
 	finishTaskForHost,
 	finishTasksForHost,
@@ -72,7 +65,6 @@ import type {
 	FinishTaskResult,
 	QueuedTask,
 	ReloadTask,
-	ReworkTaskResult,
 	RuntimeHost,
 	SendTalkResult,
 	TalkResult,
@@ -508,8 +500,7 @@ export class TaskController {
 	}
 
 	/**
-	 * Pure conversation message primitive (does not change ticket state, does not reactivate pending_review, does not attach a worktree, does not enter the rework queue).
-	 * To send work back for rework call `reworkTask(from, taskId, text)` explicitly.
+	 * Pure conversation message primitive (does not change ticket state, does not reactivate pending_review, does not attach a worktree).
 	 */
 	sendTalk(
 		from: string,
@@ -530,54 +521,6 @@ export class TaskController {
 			text,
 			taskIdRaw,
 			signal,
-		);
-	}
-
-	reworkTask(
-		from: string,
-		taskIdRaw: string,
-		text: string,
-		signal?: AbortSignal,
-		actorGeneration?: number,
-		options?: { automated?: boolean; contextMode?: ContextMode },
-	): Promise<ReworkTaskResult> {
-		return reworkTaskForHost(
-			this.host,
-			{
-				reloadAssignedTasks: (force) => this.reloadAssignedTasks(force),
-				mutateAssignedTasks: (mutate, opts) => this.mutateAssignedTasks(mutate, opts),
-				assignedTasksOf: (name) => this.assignedTasksOf(name),
-				newPendingTask: (t, txt, a, s, i, f, ro, ws) => this.newPendingTask(t, txt, a, s, i, f, ro, ws),
-				queueTask: (id, p, r, opts) => this.queueTask(id, p, r, opts),
-				ensureActiveUsageBuckets: (m, g, c) => this.ensureActiveUsageBuckets(m, g, c),
-				reconcileDependentTasks: (id) => this.reconcileDependentTasks(id),
-			},
-			from,
-			taskIdRaw,
-			text,
-			signal,
-			actorGeneration,
-			options,
-		);
-	}
-
-	/** @internal White-box test compatibility wrapper (delegates to `src/workflow/tasks/rework.ts`). */
-	startRework(taskId: string, plan: ReworkPlan | undefined, reportPath: string): string | undefined {
-		return startReworkForHost(
-			{ queueTask: (id, p, r, opts) => this.queueTask(id, p, r, opts) },
-			taskId,
-			plan,
-			reportPath,
-		);
-	}
-
-	/** @internal White-box test compatibility wrapper (delegates to `src/workflow/tasks/rework.ts`). */
-	releaseAbandonedPending(taskId: string, plan: ReworkPlan): void {
-		releaseAbandonedPendingForHost(
-			this.host,
-			{ mutateAssignedTasks: (mutate, opts) => this.mutateAssignedTasks(mutate, opts) },
-			taskId,
-			plan,
 		);
 	}
 
@@ -762,7 +705,6 @@ export class TaskController {
 				mutateAssignedTasks: (mutate, options) => this.mutateAssignedTasks(mutate, options),
 				assignedTasksOf: (name) => this.assignedTasksOf(name),
 				collectWriteScopeOverlapWarnings: (a, t, ws, opts) => this.collectWriteScopeOverlapWarnings(a, t, ws, opts),
-				reworkTask: (from, taskId, message) => this.reworkTask(from, taskId, message),
 			},
 			actor,
 			taskIdRaw,

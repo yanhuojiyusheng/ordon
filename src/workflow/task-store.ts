@@ -41,6 +41,7 @@ export interface TaskRunSnapshot {
 	acceptedAt: number;
 	started?: TaskStart;
 	isolate?: boolean;
+	worktreeId?: string;
 	readOnly?: boolean;
 	contextMode?: ContextMode;
 	files?: string[];
@@ -1430,6 +1431,7 @@ export function toRunSnapshot(
 		acceptedAt: pending.acceptedAt,
 		...(pending.started ? { started: pending.started } : {}),
 		...(pending.isolate ? { isolate: true } : {}),
+		...(pending.worktreeId ? { worktreeId: pending.worktreeId } : {}),
 		...(pending.readOnly ? { readOnly: true } : {}),
 		...(pending.contextMode ? { contextMode: pending.contextMode } : {}),
 		...(pending.files?.length ? { files: pending.files } : {}),

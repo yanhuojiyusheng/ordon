@@ -15,7 +15,7 @@ const parameters = Type.Object({
 	}),
 	taskId: Type.Optional(
 		Type.String({
-			description: "[optional] taskId only as a context annotation (links to your own or the recipient's task; omit for general communication; pure communication never reactivates a task or re-attaches a worktree, use rework_task to send work back)",
+			description: "[optional] taskId/wfId only as a context annotation (omit for general communication; pure talk never starts a new workflow round or re-attaches a worktree—use create_wf({ wfId, ... }) for rework)",
 		}),
 	),
 	overrideManager: Type.Optional(
@@ -35,7 +35,7 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Talk",
 		exposure: "model-only",
 		description:
-			`Send a pure-communication message to a team member (in-flight correction, pre-acceptance fact-check, or blocking single-point clarification, ≤ ${TALK_MAX_CHARS} chars; never changes task state, never reactivates pending_review, never re-attaches a worktree). Reach covers direct reports, sitting managers, direct sub-department managers, and sibling managers, subject to the direct-command gate. Use rework_task to send work back, get_task for live progress, and create_task to dispatch new work.`,
+			`Send a pure-communication message to a team member (in-flight correction, pre-acceptance fact-check, or blocking single-point clarification, ≤ ${TALK_MAX_CHARS} chars; never changes workflow/task state or re-attaches a worktree). Reach covers direct reports, sitting managers, direct sub-department managers, and sibling managers, subject to the direct-command gate. Use create_wf({ wfId, ... }) for rework rounds, get_wf for live progress, and create_wf to launch new work.`,
 		promptSnippet: `Send a direct report a pure-communication correction or fact-check (≤ ${TALK_MAX_CHARS} chars, no task-state changes).`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
