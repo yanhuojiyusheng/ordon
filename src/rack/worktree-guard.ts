@@ -10,7 +10,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { formatWriteScopeEntry, matchesWriteScope, type WriteScopeEntry } from "../workflow/brief.ts";
+import { formatWriteScopeEntry, matchesScopePattern, type WriteScopeEntry } from "../workflow/brief.ts";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 
 export const WORKTREE_STASH_BLOCK_REASON =
@@ -2362,6 +2362,12 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 	return worktreeNodeModules.test(abs) || worktreeNodeModules.test(canonicalAbs);
 }
 
+// Steward tmp/patches allowances are anchored to the repo root: `.pi/steward/tmp/**`, `.pi/steward/patches/**`,
+// `.pi/steward/teams/<team>/tmp/**`, `.pi/steward/teams/<team>/patches/**` (and the legacy `.steward/**` spelling).
+// A nested look-alike inside source trees (`src/x/.pi/steward/tmp/...`) is never a legitimate team artifact path.
+const STEWARD_ROOT_TMP_RE = /^\.(?:pi\/)?steward\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
+const STEWARD_ROOT_ARTIFACT_RE = /^\.(?:pi\/)?steward\/(?:(?:patches|tmp)|teams\/[^/]+\/(?:patches|tmp))(?:\/|$)/;
+
 /**
  * Decide whether a `write`/`edit` target path inside an isolation worktree escapes to the main repo root or another task's worktree.
  *
@@ -2399,8 +2405,9 @@ export function isWorktreeOutOfBoundsWritePath(
 	const mainRoot = roots.find((root) => abs === root || abs.startsWith(`${root}/`));
 	if (!mainRoot) return false;
 	const rel = abs.slice(mainRoot.length + 1);
-	// Allow only the team-shared frozen patch archive and the project temp directory (including subpackage startup `<subpkg>/.pi/steward[/teams/<team>]/(patches|tmp)/**`); main-repo sources, sibling packages, state ledgers and other worktrees are all hard-blocked.
-	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
+	// Allow only the team-shared frozen patch archive and project temp directory rooted at the repo root; main-repo sources,
+	// nested look-alike paths, sibling packages, state ledgers and other worktrees are all hard-blocked.
+	if (STEWARD_ROOT_ARTIFACT_RE.test(rel)) return false;
 	return true;
 }
 
@@ -2442,6 +2449,9 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 	const normRoot = gitRoot.replace(/\\/g, "/").replace(/\/+$/, "");
 	if (abs !== normRoot && !abs.startsWith(`${normRoot}/`)) return false;
 	const rel = abs.slice(normRoot.length + 1);
+	// Preserve the existing monorepo sub-package contract here: a manager starting from a sub-package may still use
+	// that sub-package's `.pi/steward/(tmp|patches)` state directory. Only out-of-bounds/read-only/writeScope guards
+	// anchor their allowlists strictly to the repository root.
 	if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:patches|tmp)(?:\/|$)/.test(rel)) return false;
 	return true;
 }
@@ -2463,7 +2473,7 @@ export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, rep
 		.replace(/\/+$/, "");
 	if (!abs.startsWith(`${baseRoot}/`)) return false;
 	const rel = abs.slice(baseRoot.length + 1);
-	return /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/.test(rel);
+	return STEWARD_ROOT_TMP_RE.test(rel);
 }
 
 const PURE_SLEEP_HEADS = new Set(["sleep", "sleep.exe", "start-sleep"]);
@@ -2645,8 +2655,8 @@ export function findWriteScopeViolationPath(
 	if (abs === normCwd) return ".";
 	if (abs.startsWith(`${normCwd}/`)) {
 		const rel = abs.slice(normCwd.length + 1);
-		if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/tmp(?:\/|$)/.test(rel)) return undefined;
-		return matchesWriteScope(rel, writeScope) ? undefined : rel;
+		if (STEWARD_ROOT_TMP_RE.test(rel)) return undefined;
+		return writeScope.some((pattern) => matchesScopePattern(rel, pattern)) ? undefined : rel;
 	}
 	const roots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined]
 		.filter((root): root is string => Boolean(root && root.trim()))
@@ -2655,8 +2665,8 @@ export function findWriteScopeViolationPath(
 		if (abs === root) return ".";
 		if (abs.startsWith(`${root}/`)) {
 			const rel = abs.slice(root.length + 1);
-			if (/(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/tmp(?:\/|$)/.test(rel)) return undefined;
-			return matchesWriteScope(rel, writeScope) ? undefined : rel;
+			if (STEWARD_ROOT_TMP_RE.test(rel)) return undefined;
+			return writeScope.some((pattern) => matchesScopePattern(rel, pattern)) ? undefined : rel;
 		}
 	}
 	return undefined;
