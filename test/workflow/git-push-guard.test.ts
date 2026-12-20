@@ -397,6 +397,83 @@ it("guard blocks shell +c command-string payloads alongside -c", () => {
 	}
 });
 
+it("guard does not treat long single-dash shell options as short value clusters", () => {
+	for (const command of [
+		"bash -NoProfile -c 'git push origin main'",
+		"bash -Command -c 'git push origin main'",
+		"sh -NoProfile -c 'git -C . push origin main'",
+		"bash -NoProfile -Oc extglob 'git push origin main'",
+		"bash -Oc extglob 'git push origin main'",
+		"bash -cO extglob 'git push origin main'",
+		"bash +Oc extglob 'git push origin main'",
+		"bash -lcO extglob 'git push origin main'",
+		"bash -clO extglob 'git push origin main'",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash -NoProfile -c 'git status'",
+		"bash -Command -c 'git status'",
+		"bash -NoProfile -Oc extglob 'git status'",
+		"bash -lcO extglob 'echo git push'",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard splits glued redirections in unquoted words without touching quoted literals", () => {
+	for (const command of [
+		"git push>/dev/null",
+		"git push>>out",
+		"git push 2>/dev/null",
+		"git push 2>>out",
+		"git -c k=v push>/dev/null",
+		"/usr/bin/git push>/dev/null",
+		"git push>/dev/null 2>&1",
+		"bash -c 'git push'>/dev/null",
+		"bash<<<'git push'",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		'echo "a>b"',
+		"echo 'git push>/dev/null'",
+		'git commit -m "a>b"',
+		"git status>/dev/null",
+		"git push2>/dev/null",
+		'rg "git push>/dev/null" src/',
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks unquoted variable command heads with git push subcommands but allows benign commands", () => {
+	for (const command of [
+		"$MY_BIN push origin main",
+		"${MY_BIN} push origin main",
+		"$MY_BIN -c k=v push origin main",
+		"$MY_BIN -C . push origin main",
+		'"$MY_BIN" push origin main',
+		"env $MY_BIN push origin main",
+		"sudo $MY_BIN push origin main",
+		"bash -c '$MY_BIN push origin main'",
+		"flock /tmp/lock $MY_BIN push origin main",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"$MY_BIN --version",
+		"${MY_BIN} --help",
+		"$MY_BIN status",
+		"$MY_BIN commit -m push",
+		"'$MY_BIN' push origin main",
+		"echo $MY_BIN push",
+		"git status $MY_BIN",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guard blocks glued npx/npm exec -c= shell payloads while accepting safe forms", () => {
 	const commands = [
 		"npx -c='git push origin main'",

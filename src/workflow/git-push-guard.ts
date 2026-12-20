@@ -51,6 +51,8 @@ const SINGLE_QUOTED_DOLLAR_MARK = "\u0002";
 const PROCESS_SUBSTITUTION_MARK = "\u0004";
 /** Internal marker for an unknown word supplied by `xargs` stdin or an `-I` placeholder. */
 const XARGS_UNKNOWN_MARK = "\u0005";
+/** Internal prefix marking a token that contains an unquoted (or double-quoted) variable expansion. */
+const UNQUOTED_VAR_MARK = "\u0006";
 
 /** git global options that consume a following value (or an attached `=`/glued short-option value). */
 const GIT_GLOBAL_VALUE_OPTIONS = new Set([
@@ -425,6 +427,12 @@ function ifsExpansionEnd(segment: string, start: number): number {
 	return -1;
 }
 
+/** Whether `$` at `index` starts a shell parameter expansion (variable, positional, or `${…}`). */
+function isVariableExpansionStart(text: string, index: number): boolean {
+	const next = text[index + 1];
+	return next !== undefined && (next === "{" || next === "(" || /[A-Za-z0-9_@*#?$!-]/.test(next));
+}
+
 /**
  * POSIX-style word splitter aware of quotes and backslash escapes; an unterminated quote simply yields
  * the tokens collected so far (the prefix the shell would have parsed before the syntax error).
@@ -433,7 +441,15 @@ function tokenizeSegment(segment: string): string[] {
 	const tokens: string[] = [];
 	let current = "";
 	let inToken = false;
+	let tokenHasVar = false;
 	let quote = 0;
+	const flushToken = (): void => {
+		if (!inToken) return;
+		tokens.push(tokenHasVar ? `${UNQUOTED_VAR_MARK}${current}` : current);
+		current = "";
+		inToken = false;
+		tokenHasVar = false;
+	};
 	for (let i = 0; i < segment.length; i++) {
 		const ch = segment[i]!;
 		const next = segment[i + 1];
@@ -456,7 +472,10 @@ function tokenizeSegment(segment: string): string[] {
 				continue;
 			}
 			if (ch === '"') quote = 0;
-			else current += ch;
+			else {
+				if (ch === "$" && isVariableExpansionStart(segment, i)) tokenHasVar = true;
+				current += ch;
+			}
 			continue;
 		}
 		if (ch === "$" && next === "'") {
@@ -478,14 +497,11 @@ function tokenizeSegment(segment: string): string[] {
 			if (ifsEnd >= 0) {
 				// Unquoted `$IFS` / `${IFS}` (and its simple slice forms) expands to whitespace and undergoes word
 				// splitting, so it separates words exactly like a space (`git${IFS}push` runs `git push`).
-				if (inToken) {
-					tokens.push(current);
-					current = "";
-					inToken = false;
-				}
+				flushToken();
 				i = ifsEnd;
 				continue;
 			}
+			if (isVariableExpansionStart(segment, i)) tokenHasVar = true;
 		}
 		if (ch === "\\") {
 			if (next === undefined) break;
@@ -508,27 +524,37 @@ function tokenizeSegment(segment: string): string[] {
 			inToken = true;
 			continue;
 		}
-		if (ch === "(" || ch === ")") {
-			if (inToken) {
-				tokens.push(current);
+		if (ch === "<" || ch === ">") {
+			// Split redirection operators out of glued words (`git push>/dev/null`, `2>>out`) so the
+			// command words before them stay intact; a leading fd digit stays glued to the operator.
+			let opEnd = i;
+			while (opEnd + 1 < segment.length && (segment[opEnd + 1] === "<" || segment[opEnd + 1] === ">")) opEnd++;
+			const op = segment.slice(i, opEnd + 1);
+			if (inToken && /^\d+$/.test(current)) {
+				tokens.push(current + op);
 				current = "";
 				inToken = false;
+				tokenHasVar = false;
+			} else {
+				flushToken();
+				tokens.push(op);
 			}
+			i = opEnd;
+			continue;
+		}
+		if (ch === "(" || ch === ")") {
+			flushToken();
 			tokens.push(ch);
 			continue;
 		}
 		if (/\s/.test(ch)) {
-			if (inToken) {
-				tokens.push(current);
-				current = "";
-				inToken = false;
-			}
+			flushToken();
 			continue;
 		}
 		current += ch;
 		inToken = true;
 	}
-	if (inToken) tokens.push(current);
+	flushToken();
 	return tokens;
 }
 
@@ -556,7 +582,10 @@ function isShellStdinFlag(token: string): boolean {
 
 /** Quote shell tokens so re-scanning them yields the same simple-command words. */
 function joinShellTokens(tokens: readonly string[]): string {
-	return tokens.map((token) => `'${token.replace(/'/g, "'\\''")}'`).join(" ");
+	return tokens
+		.map((token) => token.replaceAll(UNQUOTED_VAR_MARK, ""))
+		.map((token) => `'${token.replace(/'/g, "'\\''")}'`)
+		.join(" ");
 }
 
 /** Best-effort output for trivial `echo`/`printf` substitutions so nested `-c` strings can be re-scanned. */
@@ -1148,6 +1177,7 @@ function knownLauncherRunsGitPush(base: string, rest: readonly string[], depth: 
 
 /** Whether an argument token could itself be a command head worth re-testing from its word start. */
 function isPotentialInnerHead(word: string): boolean {
+	if (word.startsWith(UNQUOTED_VAR_MARK)) return true;
 	const base = commandBasename(word);
 	return base === "git" || isShellExecutable(word) || WRAPPER_NAMES.has(base) || isKnownLauncherHead(base);
 }
@@ -1644,6 +1674,12 @@ function tokensRunGitPush(
 
 	const commandWord = tokens[i];
 	if (commandWord === undefined) return false;
+	if (commandWord.startsWith(UNQUOTED_VAR_MARK)) {
+		// An unquoted variable in command-head position could expand to `git`; fail closed only when
+		// the trailing words look like a git invocation (`$BIN push`, `$BIN -C . push`) so ordinary
+		// commands like `$BIN --version` stay allowed.
+		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
+	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 	if (isShellExecutable(commandWord)) {
 		const rest = tokens.slice(i + 1);
@@ -1665,7 +1701,9 @@ function tokensRunGitPush(
 				if (isDashCFlag(token)) sawCommandFlag = true;
 				// A short option cluster takes a value when `o`/`O` appears anywhere in it (`-cO extglob`,
 				// `-Oc extglob`), while a `c` in the same cluster still selects command-string mode.
-				const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(token);
+				// Only lowercase letters plus an uppercase `O` belong to short clusters, so long
+				// single-dash options such as `-NoProfile` / `-Command` are not mistaken for value options.
+				const shortClusterTakesValue = /^[+-][a-z]*[oO][a-z]*$/.test(token);
 				if (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue) {
 					const value = token.includes("=") ? token : rest[k + 1];
 					if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
@@ -1714,7 +1752,7 @@ function tokensRunGitPush(
 				continue;
 			}
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-			const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word);
+			const shortClusterTakesValue = /^[+-][a-z]*[oO][a-z]*$/.test(word);
 			if (!afterDoubleDash && (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue)) {
 				const value = word.includes("=") ? word : rest[k + 1];
 				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
