@@ -79,4 +79,4 @@ it("L4: every with*Lock call site passes a synchronous callback (fail-closed reg
 		.filter((site) => site.problem)
 		.map((site) => `${site.file}:${site.line} ${site.helper}(${site.callback}) → ${site.problem}`);
 	expect(problems, `these lock callbacks are not provably synchronous: ${problems.join("; ")}`).toEqual([]);
-});
+}, 120_000);

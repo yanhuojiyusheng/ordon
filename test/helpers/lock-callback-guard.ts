@@ -34,6 +34,9 @@ const LOCK_CALLBACK_ARGS: Readonly<Record<string, number>> = {
 
 const LOCK_HELPER_NAMES = new Set(Object.keys(LOCK_CALLBACK_ARGS));
 
+/** Pre-compiled word-boundary matcher shared by the file pre-filter and the fail-closed suspicion check. */
+const LOCK_HELPER_MENTION_RE = new RegExp(`\\b(${[...LOCK_HELPER_NAMES].join("|")})\\b`);
+
 /** The lock module itself only defines these helpers; its own comments mention them and must not be scanned as call sites. */
 const LOCK_MODULE = "project/lock.ts";
 
@@ -86,30 +89,36 @@ function isScopeNode(node: ts.Node): boolean {
 	);
 }
 
-/** Search one scope's own declarations, pruning nested scopes (they resolve at their own layer) and the use subtree. */
-function findInScope(scope: ts.Node, name: string, skip: ts.Node): ts.Node | undefined {
-	let found: ts.Node | undefined;
+type ScopeDeclMap = Map<ts.Node, Map<string, ts.Node>>;
+
+/** Collect a single lexical scope's direct declarations once so repeated lookups stay O(scope depth). */
+function getScopeDeclarations(scope: ts.Node, cache: ScopeDeclMap): Map<string, ts.Node> {
+	const cached = cache.get(scope);
+	if (cached) return cached;
+	const decls = new Map<string, ts.Node>();
+	const record = (name: string, node: ts.Node): void => {
+		if (!decls.has(name)) decls.set(name, node);
+	};
 	const search = (node: ts.Node): void => {
-		if (found || node === skip) return;
-		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) found = node;
-		else if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
-		else if (ts.isParameter(node) && ts.isIdentifier(node.name) && node.name.text === name) found = node;
-		else if (ts.isImportSpecifier(node) && node.name.text === name) found = node;
-		if (found) return;
+		if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) record(node.name.text, node);
+		else if (ts.isFunctionDeclaration(node) && node.name) record(node.name.text, node);
+		else if (ts.isParameter(node) && ts.isIdentifier(node.name)) record(node.name.text, node);
+		else if (ts.isImportSpecifier(node)) record(node.name.text, node);
 		if (!ts.isSourceFile(node) && isScopeNode(node)) return;
 		ts.forEachChild(node, search);
 	};
 	ts.forEachChild(scope, search);
-	return found;
+	cache.set(scope, decls);
+	return decls;
 }
 
 /** Find the declaration of `name` visible from `use`, walking the lexical scope chain from innermost to module level. */
-function resolveDeclaration(name: string, use: ts.Node): ts.Node | undefined {
+function resolveDeclaration(name: string, use: ts.Node, cache: ScopeDeclMap): ts.Node | undefined {
 	let current: ts.Node | undefined = use.parent;
 	while (current) {
 		if (current !== use && isScopeNode(current)) {
-			const found = findInScope(current, name, use);
-			if (found) return found;
+			const found = getScopeDeclarations(current, cache).get(name);
+			if (found && found !== use && !(use.pos >= found.pos && use.end <= found.end)) return found;
 		}
 		current = current.parent;
 	}
@@ -127,8 +136,7 @@ function helperFromAccess(node: ts.Expression): string | undefined {
 
 /** First lock helper name mentioned in an expression's source text (used only for the fail-closed suspicion check). */
 function mentionedLockHelper(text: string): string | undefined {
-	for (const name of LOCK_HELPER_NAMES) if (new RegExp(`\\b${name}\\b`).test(text)) return name;
-	return undefined;
+	return LOCK_HELPER_MENTION_RE.exec(text)?.[1];
 }
 
 /** Either the resolved lock helper name, or a fail-closed suspicion when a helper is mentioned but not statically provable. */
@@ -138,22 +146,28 @@ interface CalleeResolution {
 }
 
 /** Resolve an expression that yields a (possible alias of a) lock helper, following `const alias = <helper>` chains. */
-function resolveExpression(expression: ts.Expression | undefined, sf: ts.SourceFile, chain: ReadonlySet<string>): CalleeResolution {
+function resolveExpression(
+	expression: ts.Expression | undefined,
+	sf: ts.SourceFile,
+	chain: ReadonlySet<string>,
+	cache: ScopeDeclMap,
+): CalleeResolution {
 	if (!expression) return {};
-	if (ts.isParenthesizedExpression(expression)) return resolveExpression(expression.expression, sf, chain);
+	if (ts.isParenthesizedExpression(expression)) return resolveExpression(expression.expression, sf, chain, cache);
 	const accessed = helperFromAccess(expression);
 	if (accessed) return { helper: accessed };
 	if (ts.isIdentifier(expression)) {
 		if (LOCK_HELPER_NAMES.has(expression.text)) return { helper: expression.text };
 		if (chain.has(expression.text)) return { suspicious: `alias cycle through \`${expression.text}\`` };
-		const declaration = resolveDeclaration(expression.text, expression);
+		const declaration = resolveDeclaration(expression.text, expression, cache);
 		if (declaration && ts.isVariableDeclaration(declaration)) {
-			return resolveExpression(declaration.initializer, sf, new Set(chain).add(expression.text));
+			return resolveExpression(declaration.initializer, sf, new Set(chain).add(expression.text), cache);
 		}
 		// Imported bindings, parameters and function declarations are not lock helpers we can prove: not a call site.
 		return {};
 	}
-	const mention = mentionedLockHelper(expression.getText(sf));
+	const rawSlice = sf.text.slice(expression.getStart(sf), expression.end);
+	const mention = mentionedLockHelper(rawSlice);
 	if (mention) {
 		return { suspicious: `callee \`${expression.getText(sf).replace(/\s+/g, " ").slice(0, 80)}\` mentions \`${mention}\` but is not statically resolvable` };
 	}
@@ -161,16 +175,16 @@ function resolveExpression(expression: ts.Expression | undefined, sf: ts.SourceF
 }
 
 /** Resolve a call expression's callee to the lock helper it invokes (directly, via alias, or via property access). */
-function resolveCallee(callee: ts.Expression, sf: ts.SourceFile): CalleeResolution {
-	return resolveExpression(callee, sf, new Set());
+function resolveCallee(callee: ts.Expression, sf: ts.SourceFile, cache: ScopeDeclMap): CalleeResolution {
+	return resolveExpression(callee, sf, new Set(), cache);
 }
 
 /** Prove a callback argument synchronous; every unresolved/rejected shape returns a problem string (fail-closed). */
-function callbackProblem(callback: ts.Expression, sf: ts.SourceFile): string | undefined {
+function callbackProblem(callback: ts.Expression, sf: ts.SourceFile, cache: ScopeDeclMap): string | undefined {
 	if (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) return functionProblem(callback, sf);
 	if (!ts.isIdentifier(callback)) return `unrecognized callback form: ${callback.getText(sf).slice(0, 80)}`;
 
-	const declaration = resolveDeclaration(callback.text, callback);
+	const declaration = resolveDeclaration(callback.text, callback, cache);
 	if (!declaration) return `callback reference \`${callback.text}\` cannot be resolved in the same file`;
 	if (ts.isParameter(declaration) || ts.isImportSpecifier(declaration)) {
 		return `callback reference \`${callback.text}\` comes from ${ts.isParameter(declaration) ? "a parameter" : "an import"}; its sync-ness cannot be proven`;
@@ -192,10 +206,15 @@ export function scanLockCallbacks(srcDir: string): LockCallbackSite[] {
 		const relativeFile = relative(srcDir, file).split("\\").join("/");
 		if (relativeFile === LOCK_MODULE) continue;
 		const source = readFileSync(file, "utf8");
+		// Every covered call shape (direct call, alias, property/element access, or suspicious mention) must literally
+		// spell a lock helper name in the file; skipping lock-free files preserves exact coverage while avoiding AST
+		// parsing of unrelated files under heavy parallel test load.
+		if (!LOCK_HELPER_MENTION_RE.test(source)) continue;
 		const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+		const scopeCache: ScopeDeclMap = new Map();
 		const visit = (node: ts.Node): void => {
 			if (ts.isCallExpression(node)) {
-				const resolution = resolveCallee(node.expression, sf);
+				const resolution = resolveCallee(node.expression, sf, scopeCache);
 				const helper = resolution.helper;
 				const suspicious = resolution.suspicious;
 				if (suspicious !== undefined) {
@@ -219,7 +238,7 @@ export function scanLockCallbacks(srcDir: string): LockCallbackSite[] {
 							line: sf.getLineAndCharacterOfPosition(callback.getStart(sf)).line + 1,
 							helper,
 							callback: callback.getText(sf).replace(/\s+/g, " ").slice(0, 120),
-							problem: callbackProblem(callback, sf),
+							problem: callbackProblem(callback, sf, scopeCache),
 						});
 					}
 				}
