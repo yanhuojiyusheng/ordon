@@ -272,6 +272,71 @@ const SHELL_COMMAND_FLAG = /^-[a-zA-Z]*c[a-zA-Z]*$/;
 /** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`); the value is not a script. */
 const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt"]);
 
+interface ShellArgParse {
+	sawCommandFlag: boolean;
+	commandString?: { word: string; index: number };
+	scriptOperand: boolean;
+	stdinSource: boolean;
+}
+
+/**
+ * Parse the arguments of a shell invocation (`bash -o pipefail -c -- '…'`): redirections are filtered out, then options are
+ * scanned up to the first operand. `-c` / short clusters select command-string mode, value-taking options consume their value,
+ * and `--` ends option parsing; the first non-option operand is the command string (or a script path without `-c`).
+ */
+function parseShellArgs(rest: string[]): ShellArgParse {
+	const args: Array<{ word: string; index: number }> = [];
+	let redirectTarget = false;
+	let stdinSource = false;
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i]!;
+		if (redirectTarget) {
+			redirectTarget = false;
+			continue;
+		}
+		if (STDIN_SCRIPT_PATHS.test(word)) {
+			stdinSource = true;
+			continue;
+		}
+		if (/^\d*[<>]/.test(word)) {
+			// `bash < f` / `bash < <(…)`: the redirect target is a stream, not a script operand.
+			stdinSource = true;
+			redirectTarget = /^\d*[<>]+$/.test(word);
+			continue;
+		}
+		args.push({ word, index: i });
+	}
+	let sawCommandFlag = false;
+	let scriptOperand = false;
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const { word, index } = args[i]!;
+		if (!word) {
+			// A word that folded to nothing (a stripped substitution) still occupies an operand slot.
+			if (sawCommandFlag) return { sawCommandFlag, commandString: { word, index }, scriptOperand, stdinSource };
+			continue;
+		}
+		if (!optionsDone && word === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && (word.startsWith("-") || word.startsWith("+")) && word.length > 1) {
+			if (SHELL_COMMAND_FLAG.test(word) || word.toLowerCase() === "-command") sawCommandFlag = true;
+			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
+			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`): the value is not an operand (nor a `-c` flag).
+			const shortClusterTakesValue = /^[+-][a-zA-Z]*[oO]$/.test(word);
+			if (SHELL_OPTS_WITH_VALUE.has(optionName) || shortClusterTakesValue) {
+				if (!word.includes("=")) i++;
+			}
+			continue;
+		}
+		optionsDone = true;
+		if (sawCommandFlag) return { sawCommandFlag, commandString: { word, index }, scriptOperand, stdinSource };
+		if (!/\s/.test(word)) scriptOperand = true;
+	}
+	return { sawCommandFlag, scriptOperand, stdinSource };
+}
+
 const PASSIVE_HEADS = new Set([	"echo", "printf", "cat", "head", "tail", "wc", "rg", "grep", "diff", "ls", "stat", "du", "df", "sort",
 	"uniq", "jq", "pwd", "file", "which", "type", "tree", "sed", "rev", "cut", "tr", "tee", "xxd", "od", "nl",
 	"basename", "dirname", "realpath", "readlink", "column", "date", "cal", "tac", "join", "paste", "fold", "fmt",
@@ -1001,52 +1066,18 @@ function inspectShellCommand(
 			}
 			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
 			if (SHELL_BINARIES.has(cmd) && depth < 4) {
-				let sawCommandFlag = false;
-				for (let i = 0; i < rest.length - 1; i++) {
-					const flag = rest[i]!;
-					// `-c` and combined short options (`bash -cl 'git stash'`, `sh -lc '…'`): the payload follows the flag cluster.
-					if (SHELL_COMMAND_FLAG.test(flag) || flag.toLowerCase() === "-command") {
-						sawCommandFlag = true;
-						const payload = rest[i + 1]!;
-						// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
-						// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
-						const payloadWord = raw?.[i + 1];
-						if (payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
-						if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
-					}
+				const { sawCommandFlag, commandString, scriptOperand, stdinSource } = parseShellArgs(rest);
+				if (commandString) {
+					const { word: payload, index } = commandString;
+					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
+					// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
+					const payloadWord = raw?.[index];
+					if (payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
+					if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
 				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
 				// device (`bash /dev/stdin <<< …`, `sh /dev/fd/0`) is the same as no operand at all.
-				let scriptOperand = false;
-				let redirectTarget = false;
-				let stdinSource = false;
-				for (let i = 0; i < rest.length; i++) {
-					const word = rest[i]!;
-					if (!word) continue;
-					if (redirectTarget) {
-						redirectTarget = false;
-						continue;
-					}
-					if (STDIN_SCRIPT_PATHS.test(word)) {
-						stdinSource = true;
-						continue;
-					}
-					if (/^\d*[<>]/.test(word)) {
-						// `bash < f` / `bash < <(…)`: the redirect target is a stream, not a script operand.
-						stdinSource = true;
-						redirectTarget = /^\d*[<>]+$/.test(word);
-						continue;
-					}
-					// Value-taking shell options (`bash -O extglob < f`, `bash --rcfile r < f`): the value is not a script operand.
-					const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-					if (SHELL_OPTS_WITH_VALUE.has(optionName)) {
-						if (!word.includes("=")) i++;
-						continue;
-					}
-					if (/^[-]/.test(word) || /\s/.test(word)) continue;
-					scriptOperand = true;
-				}
 				// `bash -s` / `printf 'git stash' | sh` / `bash < f` / `bash /dev/stdin`: stdin carries the payload, which is exactly
 				// the text the guard cannot read. A bare `bash` (no pipe, no redirect, no `-s`, no stdin device) inherits the caller's
 				// terminal instead, so it stays readable as "no payload handed over".
@@ -2515,14 +2546,7 @@ export function isPureSleepCommand(command: string, depth = 0): boolean {
 			}
 			if (PURE_SLEEP_NOOP_HEADS.has(cmd)) continue;
 			if (SHELL_BINARIES.has(cmd) && depth < 4) {
-				let inner: string | undefined;
-				for (let i = 0; i < unwrapped.rest.length - 1; i += 1) {
-					const flag = unwrapped.rest[i]!;
-					if (flag === "-c" || flag === "-lc" || flag === "-Command" || flag === "-command" || /^-[a-z]*c$/i.test(flag)) {
-						inner = unwrapped.rest[i + 1];
-						break;
-					}
-				}
+				const inner = parseShellArgs(unwrapped.rest).commandString?.word;
 				if (inner && isPureSleepCommand(inner, depth + 1)) {
 					sawSleep = true;
 					continue;
