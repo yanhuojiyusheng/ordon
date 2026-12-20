@@ -2592,7 +2592,7 @@ function parseAwkArgs(rest: string[]): { inPlace: boolean; operands: string[]; p
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
-			const includeOpt = matchLongDirOption(arg, "--include", 5);
+			const includeOpt = matchLongDirOption(arg, "--include", 3);
 			if (includeOpt.matched) {
 				let value: string | undefined = includeOpt.value;
 				if (includeOpt.takesNext && i + 1 < rest.length) value = rest[++i];
