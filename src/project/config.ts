@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
 	DEFAULT_CONFIG,
 	isThinkingLevel,
@@ -13,7 +13,7 @@ import {
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
-import { globalConfigPath, type StewardPaths } from "./paths.js";
+import { globalConfigPath, LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, TEAMS_DIR, type StewardPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "explorer"];
 const MANAGER_LEVEL_RE = /^[1-9]\d*$/;
@@ -534,12 +534,59 @@ export function resolveConfigScopePath(
 	return paths.config;
 }
 
+const STEWARD_DIR_SEGMENTS = STEWARD_DIR.split("/");
+
 /**
- * Lock file guarding one config layer's read-merge-write cycle. Derived from the config path itself, so the global,
- * project and named-team layers each contend only with writers of their own file.
+ * Map a config file living inside a steward state directory to its lock file under `.pi/steward-locks/`, which no
+ * `wipeStewardState` / `deleteTeamState` cleanup ever deletes. Returns `undefined` for config files outside the state
+ * tree (e.g. a custom global path), whose sibling `<path>.lock` is already safe.
+ */
+function stateConfigLockPath(resolvedTarget: string): string | undefined {
+	const parts = resolvedTarget.split(sep);
+	const fileIdx = parts.length - 1;
+	if (fileIdx < 1 || parts[fileIdx] !== "config.json") return undefined;
+	const isStewardDirAt = (index: number): boolean =>
+		index >= 0 &&
+		index + STEWARD_DIR_SEGMENTS.length <= parts.length &&
+		STEWARD_DIR_SEGMENTS.every((segment, offset) => parts[index + offset] === segment);
+	let stateIdx: number;
+	let tail: string[];
+	if (fileIdx >= STEWARD_DIR_SEGMENTS.length && isStewardDirAt(fileIdx - STEWARD_DIR_SEGMENTS.length)) {
+		// Project layer: <root>/.pi/steward/config.json
+		stateIdx = fileIdx - STEWARD_DIR_SEGMENTS.length;
+		tail = [];
+	} else if (fileIdx >= 1 && parts[fileIdx - 1] === LEGACY_STEWARD_DIR) {
+		// Legacy project layer: <root>/.steward/config.json
+		stateIdx = fileIdx - 1;
+		tail = [];
+	} else if (
+		fileIdx >= STEWARD_DIR_SEGMENTS.length + 2 &&
+		parts[fileIdx - 2] === TEAMS_DIR &&
+		isStewardDirAt(fileIdx - STEWARD_DIR_SEGMENTS.length - 2)
+	) {
+		// Team layer: <root>/.pi/steward/teams/<name>/config.json
+		stateIdx = fileIdx - STEWARD_DIR_SEGMENTS.length - 2;
+		tail = [TEAMS_DIR, parts[fileIdx - 1] ?? ""];
+	} else if (fileIdx >= 3 && parts[fileIdx - 2] === TEAMS_DIR && parts[fileIdx - 3] === LEGACY_STEWARD_DIR) {
+		// Legacy team layer: <root>/.steward/teams/<name>/config.json
+		stateIdx = fileIdx - 3;
+		tail = [TEAMS_DIR, parts[fileIdx - 1] ?? ""];
+	} else {
+		return undefined;
+	}
+	const rootDir = parts.slice(0, stateIdx).join(sep) || sep;
+	return join(rootDir, STEWARD_LOCK_DIR, ...tail, "config.json.lock");
+}
+
+/**
+ * Lock file guarding one config layer's read-merge-write cycle. Project/team config files inside `.pi/steward/` map to
+ * the permanent lock directory `.pi/steward-locks/` so `wipeStewardState` / `deleteTeamState` cannot unlink a lock file
+ * still held by a live writer (which would let a second writer create a new inode and double-hold). A global path under
+ * `.pi/steward/` maps to its own `.pi/steward-locks/` lock as well; custom paths outside the state tree keep the sibling
+ * `<path>.lock`. Each layer stays distinct so unrelated writers never exclude each other.
  */
 export function configLockPath(targetPath: string): string {
-	return `${targetPath}.lock`;
+	return stateConfigLockPath(resolve(targetPath)) ?? `${targetPath}.lock`;
 }
 
 /**

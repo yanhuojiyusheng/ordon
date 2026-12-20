@@ -46,18 +46,22 @@ it("patchConfigFile waits for a peer writer's lock and merges into its snapshot 
 	expect(merged.rackSize, "the patch must land in the peer's snapshot").toBe(3);
 });
 
-it("each config layer gets its own lock file, so global/project/team writers never exclude each other", () => {
+it("each config layer gets its own lock file under the permanent lock directory, so global/project/team writers never exclude each other", () => {
 	const base = "/tmp/project/.pi/steward";
 	const project = join(base, "config.json");
 	const team = join(base, "teams", "default", "config.json");
 	const global = join("/tmp/home/.pi/steward", "config.json");
-	const locks = [project, team, global].map((path) => configLockPath(path));
-	expect(locks, `lock paths must be distinct per layer: ${locks.join(", ")}`).toEqual([
-		`${project}.lock`,
-		`${team}.lock`,
-		`${global}.lock`,
+	const legacyProject = "/tmp/project/.steward/config.json";
+	const legacyTeam = "/tmp/project/.steward/teams/alpha/config.json";
+	const locks = [project, team, global, legacyProject, legacyTeam].map((path) => configLockPath(path));
+	expect(locks, `lock paths must stay out of the wipeable state dirs and distinct per layer: ${locks.join(", ")}`).toEqual([
+		"/tmp/project/.pi/steward-locks/config.json.lock",
+		"/tmp/project/.pi/steward-locks/teams/default/config.json.lock",
+		"/tmp/home/.pi/steward-locks/config.json.lock",
+		"/tmp/project/.pi/steward-locks/config.json.lock",
+		"/tmp/project/.pi/steward-locks/teams/alpha/config.json.lock",
 	]);
-	expect(new Set(locks).size, "a shared lock path would serialize unrelated config layers").toBe(3);
+	expect(new Set(locks).size, "a shared lock path would serialize unrelated config layers").toBe(4);
 });
 
 it("patchConfigFile re-enters its own lock file safely (hot-reload settings writes run inside the same hold)", () => {
