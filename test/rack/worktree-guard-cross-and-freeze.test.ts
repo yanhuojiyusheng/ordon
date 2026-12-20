@@ -99,6 +99,7 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`sed --in-pl 's/base/hack/' "${deptWt}/README.md"`,
 			`sed --in-p 's/base/hack/' "${repo}/README.md"`,
 			`sed --in 's/base/hack/' "${repo}/README.md"`,
+			`sed --i 's/base/hack/' "${repo}/README.md"`,
 			`sed --in-pl=.bak 's/base/hack/' "${deptWt}/README.md"`,
 			`sed -Ei 's/base/hack/' "${deptWt}/README.md"`,
 			`sed -ni 's/base/hack/p' "${deptWt}/README.md"`,
