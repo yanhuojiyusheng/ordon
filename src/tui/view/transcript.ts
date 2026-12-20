@@ -21,7 +21,7 @@ import type { TaskDeliverableView, TranscriptEntry } from "./types.js";
 /** Tail bytes read from an on-disk `session.jsonl` for detail inspection (keeps huge histories snappy). */
 export const TRANSCRIPT_TAIL_MAX_BYTES = 512 * 1024;
 /** Maximum structured transcript blocks retained for the detail pane. */
-export const TRANSCRIPT_MAX_ENTRIES = 160;
+export const TRANSCRIPT_MAX_ENTRIES = 240;
 /** Per-field character ceiling for a single formatted argument or tool result (avoids multi-MB memory spikes). */
 const MAX_BLOCK_CHARS = 24_000;
 /** Compact single-line JSON threshold for nested arrays/objects in tool arguments. */
@@ -317,6 +317,13 @@ export function buildTranscriptFromEntries(
 				if (bType === "text" && typeof block.text === "string") {
 					const lines = sanitizeMultiline(block.text);
 					if (lines.length > 0) out.push({ kind: "reply", ...(ts ? { ts } : {}), lines });
+				} else if (
+					(bType === "thinking" || bType === "reasoning") &&
+					(typeof block.thinking === "string" || typeof block.text === "string")
+				) {
+					const rawThinking = typeof block.thinking === "string" ? block.thinking : (block.text as string);
+					const lines = sanitizeMultiline(rawThinking);
+					if (lines.length > 0) out.push({ kind: "thinking", ...(ts ? { ts } : {}), lines });
 				} else if ((bType === "toolCall" || bType === "tool_use") && typeof block.name === "string" && block.name.trim()) {
 					const name = block.name.trim();
 					const callId = typeof block.id === "string" ? block.id : typeof block.toolCallId === "string" ? block.toolCallId : "";

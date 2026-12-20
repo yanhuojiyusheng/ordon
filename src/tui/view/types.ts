@@ -112,7 +112,7 @@ export interface TaskDeliverableView {
 	lines: string[];
 }
 
-export type TranscriptKind = "input" | "reply" | "tool_call" | "tool_result" | "system";
+export type TranscriptKind = "input" | "thinking" | "reply" | "tool_call" | "tool_result" | "system";
 
 /** One structured conversation block shown in the `/steward view` Boss/member detail pane. */
 export interface TranscriptEntry {

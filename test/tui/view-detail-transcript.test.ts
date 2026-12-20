@@ -1121,3 +1121,103 @@ it("view/detail: never cuts an ANSI sequence at the bounded candidate boundary a
 		}
 	}
 });
+
+it("view/transcript: preserves reasoning/thinking blocks and keeps just-ended lastText visible in detail view", () => {
+	const entries = [
+		{ type: "session", version: 3, id: "sess-reason", cwd: "/tmp/demo" },
+		{
+			type: "message",
+			id: "m1",
+			parentId: null,
+			timestamp: 1_700_000_010_000,
+			message: { role: "user", content: "Inspect the cache invalidation race." },
+		},
+		{
+			type: "message",
+			id: "m2",
+			parentId: "m1",
+			timestamp: 1_700_000_011_000,
+			message: {
+				role: "assistant",
+				content: [
+					{
+						type: "thinking",
+						thinking: "Checking the invalidation window across worker turns.\nAPI_KEY=sk-secretThinking123456",
+					},
+					{
+						type: "toolCall",
+						id: "tc-1",
+						name: "deliver",
+						arguments: { summary: "Found the invalidation race in cache.ts." },
+					},
+				],
+			},
+		},
+		{
+			type: "message",
+			id: "m3",
+			parentId: "m2",
+			timestamp: 1_700_000_012_000,
+			message: {
+				role: "toolResult",
+				toolCallId: "tc-1",
+				toolName: "deliver",
+				isError: false,
+				content: [{ type: "text", text: "Delivered v1." }],
+			},
+		},
+	];
+
+	const transcript = buildTranscriptFromEntries(entries);
+	expect(transcript.map((e) => e.kind)).toEqual(["input", "thinking", "tool_call", "tool_result"]);
+	const thinkingText = transcript[1]!.lines.join("\n");
+	expect(thinkingText).toContain("Checking the invalidation window");
+	expect(thinkingText).not.toContain("sk-secretThinking123456");
+	expect(thinkingText).toContain("API_KEY=[REDACTED]");
+
+	const team = makeTeamFixture(1, 1);
+	const memberName = Object.keys(team.members)[0]!;
+	const baseSource = makeSnapshotSource(team);
+	const source = {
+		...baseSource,
+		statuses: () => {
+			const map = baseSource.statuses();
+			map.set(memberName, {
+				...(map.get(memberName) ?? { name: memberName, state: "idle" as const, lastEventAt: 1_700_000_015_000 }),
+				state: "idle",
+				lastText: "Final response tail before session flush.",
+			});
+			return map;
+		},
+	};
+	const snapshot = buildViewSnapshot(source, new ViewFeed(), {
+		inMode: true,
+		bossCost: 0,
+		bossTokens: 0,
+		now: 1_700_000_015_000,
+	});
+	const layout = computeLayout(snapshot, 100, 32, { page: 0, scrollY: 0, timelineMode: "compact" });
+	const palette = createPalette(fakeTheme("dark"), false, "en");
+	const scrollLimits = { detail: 0, tasksDetail: 0, detailTask: 0 };
+	const state: RenderState = {
+		now: 1_700_000_015_000,
+		selectedId: memberName,
+		detailId: memberName,
+		detailScroll: 0,
+		detailMode: "log",
+		detailTranscript: transcript,
+		detailExpanded: false,
+		showHelp: false,
+		filter: "all",
+		timelineMode: "compact",
+		timelineCursor: 0,
+		arrows: [],
+		lang: "en",
+		scrollLimits,
+	};
+
+	const rendered = stripTerminalSequences(renderViewLines(snapshot, layout, palette, state).join("\n"));
+	expect(rendered).toContain("THINKING");
+	expect(rendered).toContain("Checking the invalidation window");
+	expect(rendered).toContain("Final response tail before session flush.");
+});

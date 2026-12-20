@@ -142,6 +142,7 @@ export const TXT = {
 		defaultValue: { en: "default", zh: "默认" },
 		planHead: { en: "Plan: {done}/{total} steps{note}", zh: "执行计划：{done}/{total} steps{note}" },
 		roleInput: { en: "INPUT", zh: "输入" },
+		roleThinking: { en: "THINKING", zh: "思考" },
 		roleReply: { en: "REPLY", zh: "回复" },
 		roleTool: { en: "TOOL", zh: "工具" },
 		roleResult: { en: "RESULT", zh: "返回" },

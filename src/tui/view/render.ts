@@ -1254,6 +1254,7 @@ function drawDetailPane(
 	}
 }
 
+const DETAIL_FOLD_THINKING_LINES = 14;
 const DETAIL_FOLD_TOOL_ARG_LINES = 12;
 const DETAIL_FOLD_TOOL_RESULT_LINES = 14;
 const DETAIL_EXPANDED_BLOCK_MAX_LINES = 500;
@@ -1463,17 +1464,17 @@ function buildDetailVisualRows(input: {
 		const formatTime = (ts: number | undefined): string => (ts ? ` · ${formatClock(ts)}` : "");
 		const entries: TranscriptEntry[] = [...transcript];
 
-		// Supplement live in-flight streaming output or running tool not yet flushed into session.jsonl.
+		// Supplement live in-flight streaming output (or a just-ended tail not yet flushed into session.jsonl).
 		const isRunning = isBoss ? snapshot.boss.state === "running" : member?.state === "running";
-		const rawLiveText = isRunning ? (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim() : undefined;
+		const rawLiveText = (isBoss ? snapshot.boss.liveTail : member?.lastText)?.trim();
 		const liveText = rawLiveText ? redactCommandSecrets(rawLiveText) : undefined;
 		if (liveText) {
-			const lastReply = [...entries].reverse().find((e) => e.kind === "reply");
+			const lastTextBlock = [...entries].reverse().find((e) => e.kind === "reply" || e.kind === "thinking");
 			const liveLines = liveText.split(/\r?\n/);
-			if (!lastReply || !replyEndsWithLiveText(lastReply.lines, liveLines)) {
+			if (!lastTextBlock || !replyEndsWithLiveText(lastTextBlock.lines, liveLines)) {
 				entries.push({
 					kind: "reply",
-					label: pickLang(lang, TXT.detail.liveTag),
+					...(isRunning ? { label: pickLang(lang, TXT.detail.liveTag) } : {}),
 					lines: liveLines,
 				});
 			}
@@ -1503,6 +1504,13 @@ function buildDetailVisualRows(input: {
 					style: palette.style("accent", { bold: true }),
 				});
 				pushWrappedBlock(entry.lines, palette.style("text"), "  ", undefined);
+			} else if (entry.kind === "thinking") {
+				const icon = ascii ? "~" : "◇";
+				rows.push({
+					text: `${icon} ${pickLang(lang, TXT.detail.roleThinking)}${timePart}`,
+					style: palette.style("muted", { bold: true }),
+				});
+				pushWrappedBlock(entry.lines, palette.style("muted"), "  ", DETAIL_FOLD_THINKING_LINES);
 			} else if (entry.kind === "reply") {
 				const icon = ascii ? "*" : "◆";
 				const tag = entry.label ? ` · ${entry.label}` : "";
