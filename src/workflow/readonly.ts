@@ -1,6 +1,6 @@
-import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -82,9 +82,10 @@ const PACKAGE_SAFE_OPTION_VALUES = new Map<string, readonly string[]>([
 ]);
 
 /* `tsc` switches that emit output, write a build-info file or a trace, or enter build/watch/init mode: a bare `--noEmit` says nothing about them. */
-const TSC_WRITE_OPTIONS = /^-{1,2}(?:outdir|outfile|out|declarationdir|tsbuildinfofile|incremental|composite|emitdeclarationonly|generatetrace|generatetracedirectory|build|b|watch|w|init)(?:=|$)/i;
+const TSC_WRITE_OPTIONS = /^-{1,2}(?:outdir|outfile|out|declarationdir|tsbuildinfofile|composite|emitdeclarationonly|generatetrace|generatetracedirectory|build|b|watch|w|init)(?:=|$)/i;
 /* TypeScript 5.9 accepts an explicit boolean value (`--noEmit false`), which silently re-enables emission. */
 const TSC_BOOLEAN_VALUE = /^(?:true|false|0|1|yes|no|on|off|t|f)$/i;
+const TSC_FALSE_VALUE = /^(?:false|0|no|off|f)$/i;
 const PACKAGE_WRITE_SHORT_CHARS = ["w", "u", "D", "S", "g"] as const;
 
 /* Pure read-only global flags allowed before a `git` subcommand (strictly rejects `-c`/`--config-env`/`--exec-path` and other options that execute or change config). */
@@ -342,26 +343,205 @@ function isNoEmitWithValue(args: readonly string[], i: number): boolean {
 	return next !== undefined && !next.startsWith("-") && TSC_BOOLEAN_VALUE.test(next);
 }
 
+type TscIncrementalOption = { kind: "none" } | { kind: "false"; consumedNext: boolean } | { kind: "write" };
+
+function parseTscIncrementalOption(args: readonly string[], index: number): TscIncrementalOption {
+	const arg = args[index]!;
+	const eq = arg.indexOf("=");
+	const name = (eq >= 0 ? arg.slice(0, eq) : arg).toLowerCase();
+	if (name !== "--incremental" && name !== "-incremental") return { kind: "none" };
+	if (eq >= 0) {
+		const value = arg.slice(eq + 1).toLowerCase();
+		return { kind: TSC_FALSE_VALUE.test(value) ? "false" : "write", consumedNext: false };
+	}
+	const next = args[index + 1];
+	if (next !== undefined && TSC_BOOLEAN_VALUE.test(next)) {
+		return { kind: TSC_FALSE_VALUE.test(next) ? "false" : "write", consumedNext: true };
+	}
+	return { kind: "write" };
+}
+
+type TscArgsAnalysis = {
+	bypass: boolean;
+	incrementalFalse: boolean;
+	projectPath?: string;
+	malformedProject: boolean;
+};
+
+function analyzeTscArgs(args: readonly string[]): TscArgsAnalysis {
+	let bypass = false;
+	let incrementalFalse = false;
+	let projectPath: string | undefined;
+	let malformedProject = false;
+	let projectSeen = false;
+	const setProject = (value: string | undefined): void => {
+		if (projectSeen || !value) {
+			malformedProject = true;
+			return;
+		}
+		projectSeen = true;
+		projectPath = value;
+	};
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		const lower = arg.toLowerCase();
+		const incremental = parseTscIncrementalOption(args, i);
+		if (incremental.kind === "write") {
+			bypass = true;
+			continue;
+		}
+		if (incremental.kind === "false") {
+			incrementalFalse = true;
+			if (incremental.consumedNext) i++;
+			continue;
+		}
+		if (TSC_WRITE_OPTIONS.test(arg)) bypass = true;
+		if (isNoEmitWithValue(args, i)) bypass = true;
+		if (lower === "-p" || lower === "--project") {
+			const next = args[i + 1];
+			if (next === undefined || next.startsWith("-")) {
+				malformedProject = true;
+			} else {
+				setProject(next);
+				i++;
+			}
+			continue;
+		}
+		if (lower.startsWith("--project=")) {
+			setProject(arg.slice(arg.indexOf("=") + 1));
+			continue;
+		}
+		if (lower.startsWith("-p=") || (lower.startsWith("-p") && !lower.startsWith("--"))) {
+			setProject(lower.startsWith("-p=") ? arg.slice(3) : arg.slice(2));
+			continue;
+		}
+		if (lower.startsWith("--proj")) malformedProject = true;
+	}
+	return { bypass, incrementalFalse, projectPath, malformedProject };
+}
+
 /*
  * Whether an argument list forwarded to `tsc` carries an emission/bypass switch: an emit/build/trace switch, or an explicit `--noEmit` value.
  * The read-only package-script tier needs this too, because a script such as `typecheck` (`tsc --noEmit && …`) forwards its arguments to `tsc`.
  */
-function hasTscEmitBypass(args: readonly string[]): boolean {
-	for (let i = 0; i < args.length; i++) {
-		if (TSC_WRITE_OPTIONS.test(args[i]!)) return true;
-		if (isNoEmitWithValue(args, i)) return true;
+function hasTscEmitBypass(args: readonly string[], allowIncrementalFalse = false): boolean {
+	const analysis = analyzeTscArgs(args);
+	return analysis.bypass || (!allowIncrementalFalse && analysis.incrementalFalse);
+}
+
+type TsconfigFlagState = { incremental?: boolean; composite?: boolean };
+
+function resolveTsconfigFile(candidate: string): string | undefined {
+	try {
+		const stat = statSync(candidate);
+		if (stat.isFile()) return candidate;
+		if (stat.isDirectory()) {
+			const nested = join(candidate, "tsconfig.json");
+			try {
+				return statSync(nested).isFile() ? nested : undefined;
+			} catch {
+				return undefined;
+			}
+		}
+	} catch {
+		// Fall through to the implicit `.json` suffix lookup.
 	}
-	return false;
+	if (!candidate.toLowerCase().endsWith(".json")) {
+		const withJson = `${candidate}.json`;
+		try {
+			return statSync(withJson).isFile() ? withJson : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+function resolveTsconfigReference(configPath: string, spec: string): string | undefined {
+	if (!isAbsolute(spec) && !spec.startsWith(".")) return undefined;
+	return resolveTsconfigFile(resolve(dirname(configPath), spec));
+}
+
+function loadTsconfigFlags(configPath: string, seen: Set<string>): TsconfigFlagState | undefined {
+	const resolved = resolve(configPath);
+	if (seen.has(resolved)) return undefined;
+	seen.add(resolved);
+	try {
+		let raw: string;
+		try {
+			raw = readFileSync(resolved, "utf8");
+		} catch {
+			return undefined;
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const config = parsed as Record<string, unknown>;
+		let merged: TsconfigFlagState = {};
+		const extendsValue = config.extends;
+		if (typeof extendsValue === "string") {
+			const basePath = resolveTsconfigReference(resolved, extendsValue);
+			if (!basePath) return undefined;
+			const base = loadTsconfigFlags(basePath, seen);
+			if (!base) return undefined;
+			merged = { ...base };
+		} else if (Array.isArray(extendsValue)) {
+			for (const entry of extendsValue) {
+				if (typeof entry !== "string") return undefined;
+				const basePath = resolveTsconfigReference(resolved, entry);
+				if (!basePath) return undefined;
+				const base = loadTsconfigFlags(basePath, seen);
+				if (!base) return undefined;
+				merged = { ...merged, ...base };
+			}
+		} else if (extendsValue !== undefined) {
+			return undefined;
+		}
+		const options = config.compilerOptions;
+		if (options !== undefined) {
+			if (typeof options !== "object" || options === null || Array.isArray(options)) return undefined;
+			const compilerOptions = options as Record<string, unknown>;
+			if (Object.prototype.hasOwnProperty.call(compilerOptions, "incremental")) {
+				if (typeof compilerOptions.incremental !== "boolean") return undefined;
+				merged.incremental = compilerOptions.incremental;
+			}
+			if (Object.prototype.hasOwnProperty.call(compilerOptions, "composite")) {
+				if (typeof compilerOptions.composite !== "boolean") return undefined;
+				merged.composite = compilerOptions.composite;
+			}
+		}
+		return merged;
+	} finally {
+		seen.delete(resolved);
+	}
+}
+
+function resolveTscProjectFile(cwd: string, projectPath: string | undefined): string | undefined {
+	const candidate = projectPath === undefined ? join(cwd, "tsconfig.json") : resolve(cwd, projectPath);
+	return resolveTsconfigFile(candidate);
 }
 
 /* Whether a `tsc` invocation is a pure `--noEmit` check: the flag must be bare (no explicit boolean value) and no emit/build/trace switch may appear. */
-function isTscNoEmitCheck(args: readonly string[]): boolean {
-	if (hasTscEmitBypass(args)) return false;
-	return args.some((arg) => arg.toLowerCase() === "--noemit");
+function isTscNoEmitCheck(args: readonly string[], cwd?: string): boolean {
+	const analysis = analyzeTscArgs(args);
+	if (analysis.bypass || analysis.malformedProject) return false;
+	if (!args.some((arg) => arg.toLowerCase() === "--noemit")) return false;
+	const effectiveCwd = cwd?.trim() ? resolve(cwd) : process.cwd();
+	const configPath = resolveTscProjectFile(effectiveCwd, analysis.projectPath);
+	if (!configPath) return false;
+	const flags = loadTsconfigFlags(configPath, new Set());
+	if (!flags) return false;
+	if (flags.composite === true) return false;
+	if (!analysis.incrementalFalse && flags.incremental === true) return false;
+	return true;
 }
 
 /* Whether a single subcommand is read-only (redirects/command substitutions outside quotes are already blocked in `scanCommands`). */
-function isReadOnlySegment(segment: string): boolean {
+function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	const text = segment.trim();
 	if (!text) return true;
 	const words = tokenizeReadOnlySegment(text);
@@ -402,7 +582,7 @@ function isReadOnlySegment(segment: string): boolean {
 	if (cmd === "git" && args.some((w) => /^--(?:output|out)(?:=|$)/.test(w) || isLongOptionSpelling(w, GIT_EXEC_LONG_OPTIONS))) return false;
  // For `tsc` only a bare `--noEmit` is a pure check: `tsc --noEmit false --outDir dist` writes files,
  // and `--incremental` / `--tsBuildInfoFile` / `--generateTrace` / `--build` write even with `--noEmit` set.
-	if (cmd === "tsc" && !isTscNoEmitCheck(args)) return false;
+	if (cmd === "tsc" && !isTscNoEmitCheck(args, cwd)) return false;
  // Switches hidden in arguments that "execute an external command / write a file" are blocked in the allowlist tier too (the sandbox tier needs no such check):
 	// `git grep -O<cmd>` / `git grep --open-files-in-pager`、`less -o` / `--log-file`。
 	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
@@ -545,7 +725,7 @@ function isReadOnlySegment(segment: string): boolean {
  *
  * Returning `true` means "this is a read-only research command, let it run".
  */
-export function isReadOnlyCommand(command: string): boolean {
+export function isReadOnlyCommand(command: string, cwd?: string): boolean {
 	if (!command.trim()) return false;
 	const scan = scanCommands(command);
  // Unclosed quotes / dangling trailing backslash: the shell semantics are unclear, so refuse conservatively.
@@ -554,7 +734,7 @@ export function isReadOnlyCommand(command: string): boolean {
  // (including `$(...)` inside double quotes and backticks, which the shell also executes): they would write files or run unknown commands, so they are blocked.
 	if (scan.redirect || scan.subst) return false;
 	if (scan.segments.length === 0) return false;
-	return scan.segments.every((segment) => isReadOnlySegment(segment));
+	return scan.segments.every((segment) => isReadOnlySegment(segment, cwd));
 }
 
 /**
