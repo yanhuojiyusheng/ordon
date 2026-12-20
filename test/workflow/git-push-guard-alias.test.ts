@@ -442,6 +442,10 @@ it("tracks git config alias writes across command segments", () => {
 		"git config Alias.P push && git P",
 		'git config alias.p "$CMD" && git p',
 		"git config alias.p '!git push' && bash -c 'git p'",
+		"git config set alias.pp '!git push' && git pp",
+		"git config set --local alias.pp push && git pp origin main",
+		"git config set --all alias.pp '!git push' && git pp",
+		"git config set --value=any alias.pp '!git push' && git pp",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
@@ -457,10 +461,27 @@ it("allows non-push, unused, and unset git config aliases", () => {
 		"git config --list alias.p '!git push' && git p",
 		"git config alias.p push",
 		'git config alias.p "$CMD"',
+		"git config set alias.s status && git s",
+		"git config set alias.pp '!git push' && git config unset alias.pp && git pp",
+		"git config get alias.pp",
+		"git config list",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
 	}
+});
+
+it("fails closed for git config subcommands that can rewrite aliases", () => {
+	for (const command of [
+		"git config edit && git status",
+		"git config rename-section alias other && git pp",
+		"git config rename-section other alias && git pp",
+		"git config remove-section alias && git pp",
+		"git config rename-section user $SECTION && git status",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	expect(containsGitPushCommand("git config remove-section user && git status")).toBe(false);
 });
 
 it("handles dangerous persisted config before later git invocations", () => {

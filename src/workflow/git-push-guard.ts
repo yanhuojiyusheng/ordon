@@ -1020,7 +1020,7 @@ function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): 
 }
 
 const DYNAMIC_GIT_ALIAS_VALUE = `${QUOTED_VAR_MARK}dynamic`;
-const GIT_CONFIG_VALUE_OPTIONS = new Set(["-f", "--file", "--type", "--default", "--comment", "--blob"]);
+const GIT_CONFIG_VALUE_OPTIONS = new Set(["-f", "--file", "--type", "--default", "--comment", "--blob", "--value"]);
 const GIT_CONFIG_READ_FLAGS = new Set([
 	"--get",
 	"--get-all",
@@ -1033,37 +1033,119 @@ const GIT_CONFIG_READ_FLAGS = new Set([
 ]);
 const GIT_CONFIG_DELETE_FLAGS = new Set(["--unset", "--unset-all"]);
 
+function gitConfigSubcommandValues(args: readonly string[], start: number): string[] {
+	const values: string[] = [];
+	let endOpts = false;
+	for (let i = start; i < args.length; i++) {
+		const clean = stripVarMarks(args[i]!);
+		if (!endOpts && clean === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && clean.startsWith("-") && clean !== "-") {
+			if (GIT_CONFIG_VALUE_OPTIONS.has(clean) || /^-(?:f)./.test(clean)) i += 1;
+			continue;
+		}
+		values.push(args[i]!);
+	}
+	return values;
+}
+
+function isAliasSectionName(section: string): boolean {
+	return /^alias(?:\.|$)/i.test(section.trim());
+}
+
 /**
  * Track `git config alias.<name> <value>` writes/deletes for later segments in the same command. Persistent
  * include paths and executable config values the guard cannot resolve mark subsequent git invocations unsafe.
  */
 function applyGitConfigCommand(args: readonly string[], aliasState: GitAliasState, commandDepth: number): void {
 	let mode: "read" | "write" | "delete" = "write";
+	let subcommand: string | undefined;
+	let partialDelete = false;
 	let i = 0;
-	for (; i < args.length; i++) {
-		const cleanToken = stripVarMarks(args[i]!);
-		if (cleanToken === "--") {
-			i += 1;
-			break;
+	for (;;) {
+		for (; i < args.length; i++) {
+			const cleanToken = stripVarMarks(args[i]!);
+			if (cleanToken === "--") {
+				i += 1;
+				break;
+			}
+			if (!cleanToken.startsWith("-") || cleanToken === "-") break;
+			const valueOption = cleanToken === "--value" || cleanToken.startsWith("--value=");
+			if (valueOption && mode === "delete") partialDelete = true;
+			if (
+				GIT_CONFIG_VALUE_OPTIONS.has(cleanToken) ||
+				/^-(?:f)./.test(cleanToken) ||
+				/^--(?:file|type|default|comment|blob|value)=/.test(cleanToken)
+			) {
+				if (GIT_CONFIG_VALUE_OPTIONS.has(cleanToken)) i += 1;
+				continue;
+			}
+			if (GIT_CONFIG_READ_FLAGS.has(cleanToken)) {
+				mode = "read";
+				continue;
+			}
+			if (GIT_CONFIG_DELETE_FLAGS.has(cleanToken)) {
+				if (mode !== "read") mode = "delete";
+			}
 		}
-		if (!cleanToken.startsWith("-") || cleanToken === "-") break;
-		if (
-			GIT_CONFIG_VALUE_OPTIONS.has(cleanToken) ||
-			/^-(?:f)./.test(cleanToken) ||
-			/^--(?:file|type|default|comment|blob)=/.test(cleanToken)
-		) {
-			if (GIT_CONFIG_VALUE_OPTIONS.has(cleanToken)) i += 1;
-			continue;
+		if (i >= args.length) break;
+		if (mode === "write" && subcommand === undefined) {
+			const token = args[i]!;
+			if (!isDynamicToken(token) && !isDynamicGitPayloadToken(token)) {
+				const clean = stripVarMarks(token).trim().toLowerCase();
+				if (clean === "get" || clean === "list") {
+					mode = "read";
+					break;
+				}
+				if (clean === "set" || clean === "unset") {
+					mode = clean === "unset" ? "delete" : "write";
+					subcommand = clean;
+					i += 1;
+					continue;
+				}
+				if (clean === "edit") {
+					aliasState.unresolvedConfig = true;
+					return;
+				}
+				if (clean === "rename-section" || clean === "remove-section") {
+					const values = gitConfigSubcommandValues(args, i + 1);
+					if (
+						values.some(
+							(value) =>
+								isDynamicToken(value) ||
+								isDynamicGitPayloadToken(value) ||
+								isAliasSectionName(stripVarMarks(value)),
+						)
+					) {
+						aliasState.unresolvedConfig = true;
+					}
+					return;
+				}
+			}
 		}
-		if (GIT_CONFIG_READ_FLAGS.has(cleanToken)) {
-			mode = "read";
-			continue;
-		}
-		if (GIT_CONFIG_DELETE_FLAGS.has(cleanToken)) {
-			if (mode !== "read") mode = "delete";
-		}
+		break;
 	}
 	if (mode === "read") return;
+	if (partialDelete) {
+		aliasState.unresolvedConfig = true;
+		return;
+	}
+	if (mode === "delete" && subcommand === "unset") {
+		for (let j = i; j < args.length; j++) {
+			const token = args[j]!;
+			if (isDynamicToken(token) || isDynamicGitPayloadToken(token)) {
+				aliasState.unresolvedConfig = true;
+				return;
+			}
+			const key = stripVarMarks(token).trim();
+			const aliasMatch = /^alias\.([A-Za-z][A-Za-z0-9-]*)$/i.exec(key);
+			if (aliasMatch) aliasState.aliases.delete(aliasMatch[1]!.toLowerCase());
+			else if (isIncludeConfigKey(key)) aliasState.unresolvedConfig = true;
+		}
+		return;
+	}
 	const keyToken = args[i];
 	if (keyToken === undefined) return;
 	if (isDynamicToken(keyToken) || isDynamicGitPayloadToken(keyToken)) {
