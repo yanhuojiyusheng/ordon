@@ -574,7 +574,90 @@ function isTrustedEmbeddedPayload(payload: string, depth: number): boolean {
 	return isTrustworthyVerificationCommandAtDepth(trimmed, depth + 1);
 }
 
+/** Filter options whose following value may legitimately look like a flag (e.g. `vitest run -t --help`). */
+const VERIFICATION_FILTER_VALUE_OPTIONS = new Set([
+	"-t",
+	"--testNamePattern",
+	"--test-name-pattern",
+	"-k",
+	"-g",
+	"--grep",
+	"--filter",
+	"--testPathPattern",
+]);
+
+/** Vitest options that take a separate value before its subcommand. */
+const VITEST_VALUE_OPTIONS = new Set([
+	"-c",
+	"--config",
+	"-r",
+	"--root",
+	"--dir",
+	"--workspace",
+	"--project",
+	"--environment",
+	"--mode",
+	"--reporter",
+	"--outputFile",
+	"--include",
+	"--exclude",
+	"--testTimeout",
+	"--hookTimeout",
+	"--teardownTimeout",
+	"--pool",
+	"--maxWorkers",
+	"--minWorkers",
+	"--bail",
+	"--retry",
+	"--shard",
+]);
+
+/** True when a shell word is an explicit no-op/self-description flag rather than verification work. */
+function isNoOpVerificationFlag(token: string): boolean {
+	if (token === "-h" || token === "-V") return true;
+	const eq = token.indexOf("=");
+	const name = (eq >= 0 ? token.slice(0, eq) : token).toLowerCase();
+	return (
+		name === "--help" ||
+		name === "--version" ||
+		name === "--list" ||
+		name === "--listtests" ||
+		name === "--collect-only"
+	);
+}
+
+/** Reject help/version/list-only invocations that can never be a meaningful verification PASS. */
+function hasNoOpVerificationWords(words: readonly VerificationShellWord[]): boolean {
+	const tokens = words.map((word) => word.value);
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i]!;
+		if (VERIFICATION_FILTER_VALUE_OPTIONS.has(token)) {
+			i += 1;
+			continue;
+		}
+		if (isNoOpVerificationFlag(token)) return true;
+		if (token === "-list" || token.startsWith("-list=")) return true;
+		if (commandBasename(token, { stripExe: true }) !== "vitest") continue;
+		let j = i + 1;
+		while (j < tokens.length) {
+			const next = tokens[j]!;
+			if (next === "--") {
+				j += 1;
+				break;
+			}
+			if (!next.startsWith("-") || next === "-") break;
+			const eq = next.indexOf("=");
+			const name = eq >= 0 ? next.slice(0, eq) : next;
+			j += 1;
+			if (eq < 0 && VITEST_VALUE_OPTIONS.has(name)) j += 1;
+		}
+		if (tokens[j] === "list") return true;
+	}
+	return false;
+}
+
 function isTrustedCommandWords(words: readonly VerificationShellWord[], depth: number): boolean {
+	if (hasNoOpVerificationWords(words)) return false;
 	const resolved = resolveVerificationHead(words, depth);
 	if (!resolved) return true;
 	if ("checked" in resolved) return resolved.checked;

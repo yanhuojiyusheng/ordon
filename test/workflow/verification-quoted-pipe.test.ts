@@ -42,6 +42,42 @@ it("trusts verification filters whose shell operators stay inside quotes or esca
 	}
 });
 
+it("rejects no-op help, version, and list-only commands while keeping real verification runs", () => {
+	for (const command of [
+		"pnpm test --help",
+		"pnpm test --version",
+		"pnpm unit --help",
+		"pnpm exec tsc --version",
+		"pnpm exec vitest --version",
+		"pnpm exec vitest list",
+		"pytest --collect-only",
+		"jest --listTests",
+		"cargo test -- --list",
+		"go test -list",
+		"pnpm --version",
+		"pnpm test -h",
+		"pnpm test -V",
+		"pnpm test --list",
+		"bash -c 'pnpm test --help'",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `must not trust: ${command}`).toBe(false);
+	}
+	for (const command of [
+		"pnpm test",
+		"pnpm check",
+		"pnpm exec tsc --noEmit",
+		'pnpm exec vitest run -t "help"',
+		'pnpm exec vitest run -t "help text"',
+		'pnpm exec vitest run -t "foo|bar"',
+		"pnpm exec vitest run -t --help",
+		"pnpm exec vitest run --testNamePattern=--help",
+		"pnpm test 2>&1",
+		"pnpm test --run",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `must stay trustworthy: ${command}`).toBe(true);
+	}
+});
+
 it("rejects unclosed quotes, unquoted operators, redirects, and real command substitutions", () => {
 	for (const command of [
 		'pnpm vitest run -t "foo|bar',
