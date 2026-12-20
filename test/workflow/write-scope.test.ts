@@ -194,7 +194,8 @@ describe("writeScope rack tool guard (A2)", () => {
 		expect(blocked?.block).toBe(true);
 		expect(blocked?.reason).toContain("src/workflow/runtime.ts");
 		expect(blocked?.reason).toContain('report({ kind: "blocker"');
-		expect(blocked?.reason).toContain("update_task");
+		expect(blocked?.reason).toContain("update_wf");
+		expect(blocked?.reason, "writeScope hint must not reference removed tools").not.toMatch(/\b(?:create_task|finish_task|update_task)\b/);
 	});
 });
 

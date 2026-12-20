@@ -584,7 +584,7 @@ export async function executeMemberWorktree(
 	if (event.action === "create") {
 		return {
 			ok: false,
-			text: 'Refused: managers use worktree({ action: "init" }) for the department main branch and create_task for isolated worker checkouts.',
+			text: 'Refused: managers use worktree({ action: "init" }) for the department main branch and create_wf for isolated worker checkouts.',
 		};
 	}
 	const dept = sender.department;

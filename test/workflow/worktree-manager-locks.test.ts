@@ -90,6 +90,13 @@ it("worktree: the manager worktree tool supports this department's init/merge/sy
 			return replies.map((r) => r.text).join("\n");
 		};
 
+		const deniedManagerCreate = await sendWt("m_core", { action: "create" });
+		expect(deniedManagerCreate).toContain("Refused: managers use worktree({ action: \"init\" })");
+		expect(deniedManagerCreate).toContain("create_wf for isolated worker checkouts");
+		expect(deniedManagerCreate, "manager worktree refusal must not reference removed tools").not.toMatch(
+			/\b(?:create_task|finish_task|update_task)\b/,
+		);
+
 		const listed = await sendWt("m_core", { action: "list" });
 		expect(listed.includes("t-core-empty") && listed.includes("t-core-dirty"), `a department list should see this department's entries: ${listed}`).toBeTruthy();
 		expect(!listed.includes("t-docs-1") && !listed.includes("t-direct-1") && !listed.includes("t-unknown-1"), `a department list must not leak other departments'/boss-direct/unknown entries: ${listed}`).toBeTruthy();

@@ -1144,9 +1144,9 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		if (mergeReady.length >= 2) {
 			const sample = mergeReady
 				.slice(0, 5)
-				.map((r) => (r.hasWorktree ? `{ taskId: "${r.taskId}", merge: true }` : `{ taskId: "${r.taskId}" }`))
+				.map((r) => (r.hasWorktree ? `{ wfId: "${r.taskId}", merge: true }` : `{ wfId: "${r.taskId}" }`))
 				.join(", ");
-			lines.push(`  -> finish_task({ items: [${sample}${mergeReady.length > 5 ? ", ..." : ""}] })`);
+			lines.push(`  -> finish_wf({ items: [${sample}${mergeReady.length > 5 ? ", ..." : ""}] })`);
 		}
 	}
 	if (rework.length > 0) {

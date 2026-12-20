@@ -3126,7 +3126,7 @@ export function formatWriteScopeBlockReason(relPath: string, writeScope: readonl
 	return (
 		`Write blocked: \`${relPath}\` is outside this task's declared \`writeScope\` (${preview}). ` +
 		`Only files matching \`writeScope\` (plus temporary notes under \`.pi/steward/tmp/\`) may be edited for this task. ` +
-		`If editing \`${relPath}\` is genuinely required, call \`report({ kind: "blocker", ... })\` explaining why so your superior can expand \`writeScope\` via \`update_task\`.`
+		`If editing \`${relPath}\` is genuinely required, call \`report({ kind: "blocker", ... })\` explaining why so your superior can expand \`writeScope\` via \`update_wf\`.`
 	);
 }
 

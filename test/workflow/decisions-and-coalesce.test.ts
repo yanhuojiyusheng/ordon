@@ -458,7 +458,8 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 	expect(mgrText).toContain("MERGE READY (2)");
 	expect(mgrText).toContain("t-eng-1");
 	expect(mgrText).toContain("t-eng-2");
-	expect(mgrText).toContain('finish_task({ items: [{ taskId: "t-eng-1", merge: true }, { taskId: "t-eng-2", merge: true }] })');
+	expect(mgrText).toContain('finish_wf({ items: [{ wfId: "t-eng-1", merge: true }, { wfId: "t-eng-2", merge: true }] })');
+	expect(mgrText, "manager decision hints must not reference removed tools").not.toMatch(/\b(?:create_task|finish_task|update_task)\b/);
 	expect(mgrText).not.toContain("t-boss-1");
 });
 
@@ -586,6 +587,7 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 	expect(mgrText).toContain("t-ok-1");
 	expect(mgrText).toContain("t-ok-2");
 	expect(mgrText).toContain("t-sub");
-	expect(mgrText).not.toContain('{ taskId: "t-conflict"');
-	expect(mgrText).toContain('finish_task({ items: [{ taskId: "t-ok-1", merge: true }, { taskId: "t-ok-2", merge: true }, { taskId: "t-sub", merge: true }] })');
+	expect(mgrText).not.toContain('{ wfId: "t-conflict"');
+	expect(mgrText).toContain('finish_wf({ items: [{ wfId: "t-ok-1", merge: true }, { wfId: "t-ok-2", merge: true }, { wfId: "t-sub", merge: true }] })');
+	expect(mgrText, "conflict decision hints must not reference removed tools").not.toMatch(/\b(?:create_task|finish_task|update_task)\b/);
 });
