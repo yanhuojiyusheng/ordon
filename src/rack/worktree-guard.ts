@@ -2391,6 +2391,18 @@ function tokensMutateForeignFiles(
 			)
 		);
 	}
+	if (cmd === "find") {
+		return findMutatesForeignPath(rest, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+	}
+	if (cmd === "sort") {
+		return parseSortOutputTargets(rest).some((target) =>
+			isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+		);
+	}
+	if (cmd === "zip") {
+		const archive = parseZipArchiveTarget(rest);
+		return archive !== undefined && isForeignRepoPath(archive, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+	}
 	if (cmd === "unzip") {
 		const parsed = parseUnzipArgs(rest);
 		return (
@@ -2630,6 +2642,178 @@ function parseUnzipArgs(rest: string[]): { listOnly: boolean; dirTargets: string
 	return { listOnly: readOnly, dirTargets };
 }
 
+const FIND_WRITE_ACTIONS = new Set([
+	"-delete",
+	"-exec",
+	"-execdir",
+	"-ok",
+	"-okdir",
+	"-fprint",
+	"-fprint0",
+	"-fprintf",
+	"-fls",
+]);
+
+/** Parse find's leading paths and write actions enough to catch mutations aimed at foreign repositories. */
+function findMutatesForeignPath(
+	rest: string[],
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot?: string,
+	ownWorktreesDir?: string,
+): boolean {
+	let i = 0;
+	while (i < rest.length) {
+		const arg = rest[i]!;
+		if (arg === "--") {
+			i += 1;
+			break;
+		}
+		if (arg === "-H" || arg === "-L" || arg === "-P") {
+			i += 1;
+			continue;
+		}
+		if (arg === "-D") {
+			i += 2;
+			continue;
+		}
+		if (arg.startsWith("-O")) {
+			i += 1;
+			continue;
+		}
+		break;
+	}
+	const searchPaths: string[] = [];
+	while (i < rest.length) {
+		const arg = rest[i]!;
+		if (!arg) {
+			i += 1;
+			continue;
+		}
+		if (arg === "!" || arg === "(" || arg === ")" || arg === "," || arg.startsWith("-")) break;
+		searchPaths.push(arg);
+		i += 1;
+	}
+	let hasWriteAction = false;
+	const outputTargets: string[] = [];
+	const execPayloads: string[][] = [];
+	for (; i < rest.length; i += 1) {
+		const arg = rest[i]!;
+		if (!FIND_WRITE_ACTIONS.has(arg)) continue;
+		hasWriteAction = true;
+		if (arg === "-fprint" || arg === "-fprint0" || arg === "-fls") {
+			if (i + 1 < rest.length) outputTargets.push(rest[++i]!);
+			continue;
+		}
+		if (arg === "-fprintf") {
+			if (i + 1 < rest.length) outputTargets.push(rest[++i]!);
+			if (i + 1 < rest.length) i += 1;
+			continue;
+		}
+		let end = i + 1;
+		while (end < rest.length && rest[end] !== ";" && !(rest[end] === "+" && rest[end - 1] === "{}")) end += 1;
+		execPayloads.push(rest.slice(i + 1, end));
+		i = end;
+	}
+	if (!hasWriteAction) return false;
+	const foreign = (path: string | undefined) =>
+		isForeignRepoPath(path, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+	if (searchPaths.some(foreign) || outputTargets.some(foreign)) return true;
+	return execPayloads.some((payload) => payload.some(foreign));
+}
+
+const SORT_SHORT_OPTS_WITH_ARG = new Set(["k", "t", "T", "S"]);
+const SORT_LONG_OPTS_WITH_ARG = new Set([
+	"--key",
+	"--field-separator",
+	"--temporary-directory",
+	"--buffer-size",
+	"--compress-program",
+	"--files0-from",
+	"--random-source",
+	"--parallel",
+	"--batch-size",
+	"--sort",
+]);
+
+/** Parse sort options enough to find `-o`/`--output` targets without mistaking other option arguments for them. */
+function parseSortOutputTargets(rest: string[]): string[] {
+	const targets: string[] = [];
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i += 1) {
+		const arg = rest[i]!;
+		if (!arg || endOpts) continue;
+		if (arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			const outputOpt = matchLongDirOption(arg, "--output", 4);
+			if (outputOpt.matched) {
+				if (outputOpt.takesNext) {
+					if (i + 1 < rest.length) targets.push(rest[++i]!);
+				} else if (outputOpt.value !== undefined) {
+					targets.push(outputOpt.value);
+				}
+				continue;
+			}
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (eq < 0 && SORT_LONG_OPTS_WITH_ARG.has(name) && i + 1 < rest.length) i += 1;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j += 1) {
+			const opt = arg[j]!;
+			if (opt === "o") {
+				const attached = arg.slice(j + 1);
+				if (attached) targets.push(attached.startsWith("=") ? attached.slice(1) : attached);
+				else if (i + 1 < rest.length) targets.push(rest[++i]!);
+				break;
+			}
+			if (SORT_SHORT_OPTS_WITH_ARG.has(opt)) {
+				if (j === arg.length - 1 && i + 1 < rest.length) i += 1;
+				break;
+			}
+		}
+	}
+	return targets;
+}
+
+const ZIP_SHORT_OPTS_WITH_ARG = new Set(["b", "n", "t", "x", "i", "P"]);
+
+/** Parse zip options enough to locate the output archive operand. */
+function parseZipArchiveTarget(rest: string[]): string | undefined {
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i += 1) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("--")) continue;
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			let consumesNext = false;
+			for (let j = 1; j < arg.length; j += 1) {
+				const opt = arg[j]!;
+				if (opt === "t" && arg[j + 1] === "t") {
+					consumesNext = j + 2 === arg.length;
+					break;
+				}
+				if (ZIP_SHORT_OPTS_WITH_ARG.has(opt)) {
+					consumesNext = j === arg.length - 1;
+					break;
+				}
+			}
+			if (consumesNext && i + 1 < rest.length) i += 1;
+			continue;
+		}
+		return arg;
+	}
+	return undefined;
+}
+
 const AWK_SHORT_OPTS_WITH_ARG = new Set(["F", "v", "f", "e", "i", "l", "W"]);
 const AWK_LONG_OPTS_WITH_ARG = new Set([
 	"--field-separator",
@@ -2699,11 +2883,12 @@ function parseAwkArgs(rest: string[]): { inPlace: boolean; operands: string[]; p
 }
 
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
+	if (cmd === "sort") return parseSortOutputTargets(rest).length === 0;
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") return !parseSedPerlArgs("sed", rest).inPlace;
 	if (cmd === "tar") return parseTarArgs(rest).listOnly;
 	if (cmd === "unzip") return parseUnzipArgs(rest).listOnly;
-	if (cmd === "find") return !rest.some((a) => a === "-delete" || a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir");
+	if (cmd === "find") return !rest.some((a) => FIND_WRITE_ACTIONS.has(a));
 	return false;
 }
 
