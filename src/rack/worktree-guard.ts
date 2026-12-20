@@ -816,6 +816,15 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 		if (ch === "$") {
 			const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 			if (end >= 0) {
+				const expansion = segment.slice(i, end + 1);
+				// Unquoted `${IFS}` / `$IFS` expands to whitespace and splits words in a real shell (`git${IFS}stash` runs
+				// `git stash`), so it is a word separator here instead of folding into the surrounding word. Single-quoted
+				// text stays literal (handled in the quote === 1 branch above); double-quoted text does not field-split.
+				if (expansion === "${IFS}" || expansion === "$IFS") {
+					finishWord();
+					i = end;
+					continue;
+				}
 				unquotedExpansion = true;
 				i = end;
 				continue;
@@ -1188,12 +1197,17 @@ function launcherTrailingTokens(cmd: string, rest: string[]): string[] | undefin
 }
 
 function launcherShellPayload(cmd: string, rest: string[]): string | undefined {
-	// `npx -c "…"` / `npx --call "…"`.
+	// `npx -c "…"` / `npx --call "…"` (also the attached `-c=…` / `--call=…` spellings).
 	const candidates = NPX_LIKE_BINARIES.has(cmd) ? rest : launchRestOf(cmd, rest);
 	if (!candidates) return undefined;
-	for (let i = 0; i < candidates.length - 1; i++) {
+	for (let i = 0; i < candidates.length; i++) {
 		const flag = candidates[i]!;
-		if (flag === "-c" || flag === "--call") return candidates[i + 1];
+		if (flag === "-c" || flag === "--call") {
+			if (i + 1 < candidates.length) return candidates[i + 1];
+			continue;
+		}
+		if (flag.startsWith("-c=")) return flag.slice("-c=".length);
+		if (flag.startsWith("--call=")) return flag.slice("--call=".length);
 	}
 	return undefined;
 }
@@ -2374,7 +2388,12 @@ export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth
 	if (!command || depth > 4) return false;
 	// Same reasoning as the install check: `l'n'` / `l\n` spell `ln`, and `node_'modules'` spells the protected target, so the
 	// cheap substring pre-gate would answer false before tokenization could merge the fragments.
-	return inspectShellCommand(command, depth, tokensLinkWorktreeNodeModules);
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw) => {
+		if (tokensLinkWorktreeNodeModules(cmd, rest)) return true;
+		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest) =>
+			tokensLinkWorktreeNodeModules(inner, innerRest),
+		);
+	});
 }
 
 /** Whether the target path of `write`/`edit` falls inside the isolated worktree's `node_modules` tree (temporary `/tmp` directories are allowed). */
