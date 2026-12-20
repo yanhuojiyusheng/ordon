@@ -688,7 +688,16 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		if (ch === ";" || ch === "\n" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "{" || ch === "}") {
+		if (ch === ";" || ch === "\n" || ch === "&" || ch === "|" || ch === "(" || ch === ")") {
+			if (current.trim()) segments.push(current.trim());
+			current = "";
+			atWordStart = true;
+			continue;
+		}
+
+		// `{`/`}` are shell reserved words only as standalone tokens or at a word start followed by whitespace/separator.
+		// Word-internal braces (`xargs -I{} echo {}`, `find . -exec echo {} \;`, `{a,b}`) stay inside their word.
+		if ((ch === "{" || ch === "}") && atWordStart && (next === undefined || /[\s;|&()]/.test(next))) {
 			if (current.trim()) segments.push(current.trim());
 			current = "";
 			atWordStart = true;
@@ -1259,6 +1268,9 @@ function xargsStdinUnknown(tokens: string[]): boolean {
 			continue;
 		}
 		if (opt.startsWith("-") && opt.length > 1) {
+			// Attached value forms (`-I{}`, `-n1`, `--replace={}`) carry their own value and must not swallow the next word.
+			if (opt.startsWith("--") && opt.includes("=")) continue;
+			if (opt.length > 2 && !opt.startsWith("--") && WRAPPER_OPTS_WITH_VALUE.xargs?.has(opt.slice(0, 2))) continue;
 			i += WRAPPER_OPTS_WITH_VALUE.xargs?.has(opt) ? 1 : 0;
 			continue;
 		}
