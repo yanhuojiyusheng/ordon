@@ -1,0 +1,230 @@
+/**
+ * Normalize the live workflow ledger (`workflows.json`) and archived records (`workflow-history.jsonl`) into the
+ * view-only `ViewWorkflow` shape consumed by the `k` pane Workflows graph. Pure: reads nothing from disk.
+ *
+ * - executor ids become codenames; `run` nodes show `$ first command`; cross-workflow upstream refs become
+ *   `external` nodes so their edges still have both endpoints;
+ * - every free-text field passes through M13 `redactCommandSecrets` again (defence in depth);
+ * - ordering: live running → blocked → awaiting settlement (newest first within each), then archived newest first.
+ */
+
+import type { Team } from "../../team/types.js";
+import type { WriteScopeEntry } from "../../workflow/brief.js";
+import type {
+	GraphArchivedTopology,
+	GraphRoundNodeSummary,
+	GraphWorkflowHistoryRecord,
+	GraphWorkflowRecord,
+} from "../../workflow/graph-model.js";
+import { redactCommandSecrets } from "../../workflow/report.js";
+import type { ViewTaskItem, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
+
+/** Raw workflow inputs handed over by the runtime adapter. */
+export interface RawWorkflows {
+	live: readonly GraphWorkflowRecord[];
+	history: readonly GraphWorkflowHistoryRecord[];
+}
+
+/** Archived workflows kept in the view (newest first). */
+export const WF_HISTORY_LIMIT = 30;
+
+const LIVE_RANK: Record<string, number> = { running: 0, blocked: 1, awaiting_settlement: 2 };
+
+const flat = (text: string | undefined): string | undefined => {
+	if (!text) return undefined;
+	const clean = redactCommandSecrets(text).replace(/\s+/g, " ").trim();
+	return clean || undefined;
+};
+
+function scopeText(entry: WriteScopeEntry): string {
+	if (typeof entry === "string") return entry;
+	return entry.file ?? entry.dir ?? entry.path ?? "";
+}
+
+function runLabel(run: readonly string[] | undefined): string {
+	const first = flat(run?.[0]) ?? "";
+	const more = (run?.length ?? 0) > 1 ? ` (+${(run?.length ?? 1) - 1})` : "";
+	return `$ ${first}${more}`;
+}
+
+interface Labeler {
+	codename(id: string | undefined): string | undefined;
+	role(id: string | undefined): string | undefined;
+}
+
+function makeLabeler(team: Pick<Team, "members">): Labeler {
+	return {
+		codename: (id) => (id ? (id === "boss" ? "boss" : team.members[id]?.codename || id) : undefined),
+		role: (id) => (id && id !== "boss" ? team.members[id]?.role : undefined),
+	};
+}
+
+function withExternalNodes(nodes: ViewWfNode[], edges: ViewWfEdge[]): ViewWfNode[] {
+	const known = new Set(nodes.map((n) => n.id));
+	const extra: ViewWfNode[] = [];
+	for (const e of edges) {
+		if (known.has(e.from)) continue;
+		known.add(e.from);
+		extra.push({ id: e.from, kind: "external", state: "external", label: e.from, activations: 0 });
+	}
+	return [...extra, ...nodes];
+}
+
+function liveWorkflow(wf: GraphWorkflowRecord, L: Labeler, startedAt: ReadonlyMap<string, number>): ViewWorkflow {
+	const entry = new Set(wf.entryNodes);
+	const output = new Set(wf.outputNodes);
+	const edgeById = new Map(wf.edges.map((e) => [e.id, e]));
+	const edges: ViewWfEdge[] = wf.edges.map((e) => ({
+		from: e.from,
+		to: e.to,
+		when: e.when,
+		back: e.back,
+		...(e.max !== undefined ? { max: e.max } : {}),
+		...(e.ref ? { ref: flat(e.ref) } : {}),
+		token: wf.edgeStates[e.id]?.token ?? "none",
+		runs: wf.edgeStates[e.id]?.runs ?? 0,
+	}));
+	const nodes: ViewWfNode[] = [];
+	for (const id of wf.nodeOrder) {
+		const n = wf.nodes[id];
+		if (!n) continue;
+		const executor = n.assignedMember ?? n.target;
+		const started = n.taskId ? startedAt.get(n.taskId) : undefined;
+		const via = n.enteredVia ? edgeById.get(n.enteredVia)?.from : undefined;
+		const scope = n.writeScope?.map(scopeText).filter(Boolean);
+		nodes.push({
+			id,
+			kind: n.kind,
+			state: n.state,
+			label: n.kind === "run" ? runLabel(n.run) : (L.codename(executor) ?? "?"),
+			...(n.target ? { target: n.target, targetLabel: L.codename(executor) } : {}),
+			...(L.role(executor) ? { role: L.role(executor) } : {}),
+			...(flat(n.title) ? { title: flat(n.title) } : {}),
+			...(flat(n.goal) ? { goal: flat(n.goal) } : {}),
+			...(n.readOnly ? { readOnly: true } : {}),
+			...(n.run?.length ? { run: n.run.map((c) => redactCommandSecrets(c)) } : {}),
+			...(scope?.length ? { writeScope: scope } : {}),
+			...(n.verdict ? { verdict: n.verdict } : {}),
+			activations: n.activations,
+			...(n.taskId ? { taskId: n.taskId } : {}),
+			...(flat(n.outputSummary) ? { outputSummary: flat(n.outputSummary) } : {}),
+			...(flat(n.blockReason) ? { blockReason: flat(n.blockReason) } : {}),
+			...(via ? { enteredVia: via } : {}),
+			...(started !== undefined && n.state === "running" ? { startedAt: started } : {}),
+			updatedAt: n.updatedAt,
+			...(entry.has(id) ? { isEntry: true } : {}),
+			...(output.has(id) ? { isOutput: true } : {}),
+		});
+	}
+	return {
+		id: wf.id,
+		...(flat(wf.name) ? { name: flat(wf.name) } : {}),
+		owner: wf.owner,
+		ownerLabel: L.codename(wf.owner) ?? wf.owner,
+		ownerDepartment: wf.ownerDepartment,
+		status: wf.status,
+		live: true,
+		round: wf.round,
+		reworkCount: wf.reworkCount,
+		contributors: wf.contributors.map((c) => L.codename(c) ?? c),
+		...(wf.worktreeId ? { worktreeId: wf.worktreeId } : {}),
+		nodes: withExternalNodes(nodes, edges),
+		edges,
+		hasTopology: true,
+		createdAt: wf.createdAt,
+		updatedAt: wf.updatedAt,
+	};
+}
+
+function archivedWorkflow(rec: GraphWorkflowHistoryRecord, L: Labeler): ViewWorkflow {
+	const topo: GraphArchivedTopology | undefined = rec.topology;
+	const entry = new Set(topo?.entryNodes ?? []);
+	const output = new Set(topo?.outputNodes ?? []);
+	const edges: ViewWfEdge[] = (topo?.edges ?? []).map((e) => ({
+		from: e.from,
+		to: e.to,
+		when: e.when,
+		back: e.back,
+		...(e.max !== undefined ? { max: e.max } : {}),
+		...(e.ref ? { ref: flat(e.ref) } : {}),
+		token: e.token ?? "none",
+		runs: e.runs ?? 0,
+	}));
+	const nodes: ViewWfNode[] = rec.nodeSummary.map((n: GraphRoundNodeSummary) => {
+		const desc = topo?.nodes[n.id];
+		const executor = n.assignedMember ?? desc?.target;
+		return {
+			id: n.id,
+			kind: n.kind,
+			state: n.state,
+			label: n.kind === "run" ? runLabel(desc?.run) : (L.codename(executor) ?? "?"),
+			...(desc?.target ? { target: desc.target, targetLabel: L.codename(executor) } : {}),
+			...(L.role(executor) ? { role: L.role(executor) } : {}),
+			...(flat(desc?.title) ? { title: flat(desc?.title) } : {}),
+			...(desc?.readOnly ? { readOnly: true } : {}),
+			...(desc?.run?.length ? { run: desc.run.map((c) => redactCommandSecrets(c)) } : {}),
+			...(n.verdict ? { verdict: n.verdict } : {}),
+			activations: n.activations,
+			...(n.taskId ? { taskId: n.taskId } : {}),
+			...(flat(n.outputSummary) ? { outputSummary: flat(n.outputSummary) } : {}),
+			...(entry.has(n.id) ? { isEntry: true } : {}),
+			...(output.has(n.id) ? { isOutput: true } : {}),
+		};
+	});
+	return {
+		id: rec.id,
+		...(flat(rec.name) ? { name: flat(rec.name) } : {}),
+		owner: rec.owner,
+		ownerLabel: L.codename(rec.owner) ?? rec.owner,
+		ownerDepartment: rec.ownerDepartment,
+		status: rec.status,
+		live: false,
+		round: rec.round,
+		reworkCount: rec.reworkCount,
+		contributors: rec.contributors.map((c) => L.codename(c) ?? c),
+		...(rec.worktreeId ? { worktreeId: rec.worktreeId } : {}),
+		nodes: withExternalNodes(nodes, edges),
+		edges,
+		hasTopology: Boolean(topo),
+		createdAt: rec.createdAt,
+		updatedAt: rec.finishedAt,
+		...(flat(rec.reason) ? { reason: flat(rec.reason) } : {}),
+	};
+}
+
+/** Build the ordered `ViewSnapshot.workflows` list. */
+export function buildViewWorkflows(
+	raw: RawWorkflows,
+	team: Pick<Team, "members">,
+	tasks: readonly Pick<ViewTaskItem, "taskId" | "startedAt" | "createdAt">[],
+): ViewWorkflow[] {
+	const L = makeLabeler(team);
+	const startedAt = new Map<string, number>();
+	for (const t of tasks) startedAt.set(t.taskId, t.startedAt ?? t.createdAt);
+	const live = raw.live
+		.map((wf) => liveWorkflow(wf, L, startedAt))
+		.sort((a, b) => (LIVE_RANK[a.status] ?? 3) - (LIVE_RANK[b.status] ?? 3) || b.updatedAt - a.updatedAt);
+	const liveIds = new Set(live.map((w) => w.id));
+	const seen = new Set<string>();
+	const archived: ViewWorkflow[] = [];
+	for (let i = raw.history.length - 1; i >= 0 && archived.length < WF_HISTORY_LIMIT; i -= 1) {
+		const rec = raw.history[i]!;
+		if (liveIds.has(rec.id) || seen.has(rec.id)) continue;
+		seen.add(rec.id);
+		archived.push(archivedWorkflow(rec, L));
+	}
+	archived.sort((a, b) => b.updatedAt - a.updatedAt);
+	return [...live, ...archived];
+}
+
+/** Nodes that count towards progress (external upstream refs excluded). */
+export function wfProgress(wf: Pick<ViewWorkflow, "nodes">): { done: number; total: number } {
+	let done = 0;
+	let total = 0;
+	for (const n of wf.nodes) {
+		if (n.kind === "external") continue;
+		total += 1;
+		if (n.state !== "waiting" && n.state !== "running" && n.state !== "blocked") done += 1;
+	}
+	return { done, total };
+}

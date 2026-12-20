@@ -1,0 +1,438 @@
+/**
+ * Body of the `k` pane `[5] Workflows` tab: workflow list (left rail on wide terminals, one-row selector on
+ * narrow ones), header, the graph viewport (auto-follows the selected node, overflow arrows on the edges),
+ * the node inspector and the legend. Returns the geometry it drew so the controller can hit-test clicks and
+ * navigate with the same density/layout.
+ */
+
+import { visibleWidth } from "@earendil-works/pi-tui";
+import type { Canvas, CellStyle } from "./canvas.js";
+import { formatClock, formatDuration } from "./messages.js";
+import type { ViewPalette } from "./palette.js";
+import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
+import type { Rect, ViewWfNode, ViewWorkflow } from "./types.js";
+import { drawWorkflowGraph, wfNodeVisual, wfStateWord } from "./wf-draw.js";
+import { layoutWorkflowGraph, type WfDensity, type WfGraphLayout, wfStateIcon } from "./wf-layout.js";
+import { wfProgress } from "./wf-snapshot.js";
+
+export type WfFocus = "list" | "graph";
+
+export interface WfPaneState {
+	cursor: number;
+	focus: WfFocus;
+	nodeId?: string;
+	/** Manual density override (`z`); undefined = automatic by available space. */
+	density?: WfDensity;
+}
+
+export interface WfPaneGeometry {
+	wfIndex: number;
+	density: WfDensity;
+	/** List rows that map to a workflow index (for click hit-testing). */
+	listRows: Array<{ y: number; x: number; w: number; index: number }>;
+	viewport?: Rect;
+	offset: { x: number; y: number };
+	layout?: WfGraphLayout;
+}
+
+const WIDE_MIN = 104;
+/** Narrower than this (terminal < 60 columns), fall back to a compact text topology unless the user forced a graph density. */
+const TEXT_FALLBACK_MAX = 53;
+
+export function wfStatusIcon(status: ViewWorkflow["status"], ascii: boolean): string {
+	switch (status) {
+		case "running":
+			return ascii ? "*" : "●";
+		case "awaiting_settlement":
+			return ascii ? "~" : "◐";
+		case "blocked":
+			return ascii ? "x" : "✗";
+		case "completed":
+			return ascii ? "v" : "✓";
+		default:
+			return ascii ? "-" : "⊘";
+	}
+}
+
+export function wfStatusStyle(status: ViewWorkflow["status"], palette: ViewPalette, extra: Omit<CellStyle, "fg"> = {}): CellStyle {
+	switch (status) {
+		case "running":
+			return palette.style("accent", { bold: true, ...extra });
+		case "awaiting_settlement":
+			return palette.style("warning", { bold: true, ...extra });
+		case "blocked":
+			return palette.style("error", { bold: true, ...extra });
+		case "completed":
+			return palette.style("success", extra);
+		default:
+			return palette.style("dim", extra);
+	}
+}
+
+/** Default node to focus/inspect: first blocked, then running, then the first real node. */
+export function defaultWfNode(wf: Pick<ViewWorkflow, "nodes">): string | undefined {
+	const real = wf.nodes.filter((n) => n.kind !== "external");
+	return (
+		real.find((n) => n.state === "blocked")?.id ??
+		real.find((n) => n.state === "running")?.id ??
+		real[0]?.id ??
+		wf.nodes[0]?.id
+	);
+}
+
+function progressBar(done: number, total: number, width: number, ascii: boolean): string {
+	if (total <= 0) return "";
+	const filled = Math.round((done / total) * width);
+	return (ascii ? "#" : "▰").repeat(filled) + (ascii ? "-" : "▱").repeat(Math.max(0, width - filled));
+}
+
+interface PaneOpts {
+	palette: ViewPalette;
+	lang: StewardLanguage;
+	now: number;
+	motion: boolean;
+	state: WfPaneState;
+}
+
+/** Resolve the density actually used for a graph viewport of the given size. */
+export function resolveWfDensity(override: WfDensity | undefined, viewW: number, viewH: number): WfDensity {
+	if (override) return override;
+	return viewW < 64 || viewH < 6 ? "pill" : "card";
+}
+
+export function drawWorkflowsPane(canvas: Canvas, workflows: readonly ViewWorkflow[], area: Rect, opts: PaneOpts): WfPaneGeometry {
+	const { palette, lang, state } = opts;
+	const ascii = palette.ascii;
+	const geometry: WfPaneGeometry = { wfIndex: 0, density: "card", listRows: [], offset: { x: 0, y: 0 } };
+	if (workflows.length === 0 || area.w < 8 || area.h < 1) {
+		canvas.drawText(area.x, area.y, pickLang(lang, TXT.wf.empty), palette.style("dim"), area.w, true, ascii);
+		return geometry;
+	}
+	const index = Math.max(0, Math.min(state.cursor, workflows.length - 1));
+	geometry.wfIndex = index;
+	const wf = workflows[index]!;
+
+	// ---- List / selector ----
+	let right: Rect;
+	if (area.w >= WIDE_MIN && area.h >= 6) {
+		const listW = Math.max(22, Math.min(28, Math.floor(area.w * 0.21)));
+		drawList(canvas, workflows, index, { x: area.x, y: area.y, w: listW, h: area.h }, opts, geometry);
+		canvas.drawVLine(area.x + listW, area.y, area.h, ascii ? "|" : "│", palette.style("borderMuted"));
+		right = { x: area.x + listW + 2, y: area.y, w: area.w - listW - 2, h: area.h };
+	} else {
+		drawSelector(canvas, workflows, index, { x: area.x, y: area.y, w: area.w, h: 1 }, opts, geometry);
+		right = { x: area.x, y: area.y + 1, w: area.w, h: area.h - 1 };
+	}
+	if (right.h < 2 || right.w < 8) return geometry;
+
+	// ---- Header ----
+	let y = right.y;
+	const maxY = right.y + right.h - 1;
+	drawHeader(canvas, wf, { x: right.x, y, w: right.w, h: 1 }, opts, 1);
+	y += 1;
+	if (right.h >= 12 && y <= maxY) {
+		drawHeader(canvas, wf, { x: right.x, y, w: right.w, h: 1 }, opts, 2);
+		y += 1;
+	}
+	const showLegend = right.h >= 10 && area.w > TEXT_FALLBACK_MAX;
+	const showInspector = right.h >= 15 && area.w > TEXT_FALLBACK_MAX;
+	let bottom = maxY;
+	if (showLegend) bottom -= 1;
+	if (showInspector) bottom -= 4;
+	if (right.h >= 14 && area.w > TEXT_FALLBACK_MAX) y += 1; // breathing room under the header
+	if (!wf.hasTopology && y <= bottom) {
+		canvas.drawText(right.x, y, pickLang(lang, TXT.wf.noTopology), palette.style("dim", { italic: true }), right.w, true, ascii);
+		y += 1;
+	}
+
+	// ---- Graph viewport (or text topology fallback on < 60-col terminals) ----
+	const selectedNode = state.nodeId && wf.nodes.some((n) => n.id === state.nodeId) ? state.nodeId : defaultWfNode(wf);
+	const vpH = Math.max(0, bottom - y + 1);
+	if (vpH >= 1) {
+		if (area.w <= TEXT_FALLBACK_MAX && !state.density) {
+			const layout = layoutWorkflowGraph(wf, "pill");
+			drawTextTopology(canvas, wf, layout, { x: right.x, y, w: right.w, h: vpH }, selectedNode, opts);
+			geometry.density = "pill";
+			geometry.layout = layout;
+		} else {
+			let density = resolveWfDensity(state.density, right.w, vpH);
+			let layout = layoutWorkflowGraph(wf, density);
+			// Auto-fit: if card mode overflows a medium viewport substantially and pill fits better, drop to pill automatically.
+			if (!state.density && density === "card" && layout.width > Math.floor(right.w * 1.25)) {
+				const pillLayout = layoutWorkflowGraph(wf, "pill");
+				if (pillLayout.width < layout.width) {
+					density = "pill";
+					layout = pillLayout;
+				}
+			}
+			// Only inset the viewport for `◀` / `▶` indicators when the graph actually overflows horizontally.
+			const panX = layout.width > right.w;
+			const vp: Rect = {
+				x: panX ? right.x + 1 : right.x,
+				y,
+				w: Math.max(1, panX ? right.w - 2 : right.w),
+				h: vpH,
+			};
+			const focusBox = selectedNode ? layout.boxes.get(selectedNode) : undefined;
+			const follow = (size: number, view: number, start: number, len: number): number => {
+				if (size <= view) return 0;
+				const want = Math.floor(start + len / 2 - view / 2);
+				return Math.max(0, Math.min(size - view, want));
+			};
+			const topPad = layout.height < vp.h ? Math.min(2, Math.floor((vp.h - layout.height) / 2)) : 0;
+			const offset = {
+				x: focusBox ? follow(layout.width, vp.w, focusBox.x, focusBox.w) : 0,
+				y: layout.height < vp.h ? -topPad : focusBox ? follow(layout.height, vp.h, focusBox.y, focusBox.h) : 0,
+			};
+			drawWorkflowGraph(canvas, wf, layout, vp, offset, {
+				palette,
+				lang,
+				now: opts.now,
+				motion: opts.motion,
+				...(state.focus === "graph" && selectedNode ? { selectedId: selectedNode } : {}),
+			});
+			const more = palette.style("accent", { bold: true });
+			const graphMidY = vp.y + topPad + Math.floor(Math.min(layout.height, vp.h) / 2);
+			if (panX && offset.x > 0) canvas.setCell(right.x, graphMidY, palette.icons.arrow.left, more);
+			if (panX && offset.x + vp.w < layout.width) canvas.setCell(right.x + right.w - 1, graphMidY, palette.icons.arrow.right, more);
+			if (offset.y > 0) canvas.setCell(right.x + right.w - 1, vp.y, palette.icons.arrow.up, more);
+			if (offset.y + vp.h < layout.height) canvas.setCell(right.x + right.w - 1, vp.y + vp.h - 1, palette.icons.arrow.down, more);
+			geometry.density = density;
+			geometry.viewport = vp;
+			geometry.offset = offset;
+			geometry.layout = layout;
+		}
+	}
+
+	// ---- Inspector + legend ----
+	let iy = bottom + 1;
+	if (showInspector) {
+		canvas.drawHLine(right.x, iy, right.w, ascii ? "-" : "─", palette.style("borderMuted"));
+		iy += 1;
+		const node = wf.nodes.find((n) => n.id === selectedNode);
+		const lines = inspectorLines(wf, node, opts);
+		for (let i = 0; i < 3; i += 1) {
+			const line = lines[i];
+			if (line) drawSegments(canvas, right.x, iy + i, right.w, line, ascii);
+		}
+		iy += 3;
+	}
+	if (showLegend) {
+		canvas.drawText(right.x, iy, pickLang(lang, ascii ? TXT.wf.legendAscii : TXT.wf.legend), palette.style("dim"), right.w, true, ascii);
+	}
+	return geometry;
+}
+
+type Segment = [text: string, style: CellStyle];
+
+function drawSegments(canvas: Canvas, x: number, y: number, w: number, segs: readonly Segment[], ascii: boolean): void {
+	let cx = x;
+	const maxX = x + w;
+	for (const [text, style] of segs) {
+		if (cx >= maxX) break;
+		cx += canvas.drawText(cx, y, text, style, maxX - cx, true, ascii);
+	}
+}
+
+function drawList(canvas: Canvas, workflows: readonly ViewWorkflow[], index: number, rect: Rect, opts: PaneOpts, geo: WfPaneGeometry): void {
+	const { palette, lang, state } = opts;
+	const ascii = palette.ascii;
+	type Row = { kind: "section"; text: string } | { kind: "wf"; index: number; line: 1 | 2 };
+	const rows: Row[] = [];
+	const liveCount = workflows.filter((w) => w.live).length;
+	workflows.forEach((wf, i) => {
+		if (i === 0 && wf.live) rows.push({ kind: "section", text: `${pickLang(lang, TXT.wf.sectionLive)} ${liveCount}` });
+		if (!wf.live && (i === 0 || workflows[i - 1]!.live)) {
+			if (i > 0) rows.push({ kind: "section", text: "" });
+			rows.push({ kind: "section", text: `${pickLang(lang, TXT.wf.sectionArchived)} ${workflows.length - liveCount}` });
+		}
+		rows.push({ kind: "wf", index: i, line: 1 }, { kind: "wf", index: i, line: 2 });
+	});
+	const first = rows.findIndex((r) => r.kind === "wf" && r.index === index);
+	let start = 0;
+	if (rows.length > rect.h) {
+		start = Math.max(0, Math.min(rows.length - rect.h, first - Math.floor(rect.h / 2) + 1));
+	}
+	for (let i = 0; i < rect.h && start + i < rows.length; i += 1) {
+		const row = rows[start + i]!;
+		const y = rect.y + i;
+		if (row.kind === "section") {
+			if (row.text) canvas.drawText(rect.x, y, row.text, palette.style("muted", { bold: true }), rect.w, true, ascii);
+			continue;
+		}
+		const wf = workflows[row.index]!;
+		const selected = row.index === index;
+		geo.listRows.push({ y, x: rect.x, w: rect.w, index: row.index });
+		if (row.line === 1) {
+			const segs: Segment[] = [
+				[selected ? (ascii ? ">" : "▸") : " ", palette.style("accent", { bold: true })],
+				[`${wfStatusIcon(wf.status, ascii)} `, wfStatusStyle(wf.status, palette)],
+				[
+					wf.id,
+					selected
+						? palette.style("text", { bold: true, ...(state.focus === "list" ? { inverse: true } : {}) })
+						: palette.style("text"),
+				],
+				[wf.name ? ` ${wf.name}` : "", palette.style(selected ? "text" : "muted")],
+			];
+			drawSegments(canvas, rect.x, y, rect.w, segs, ascii);
+		} else {
+			const { done, total } = wfProgress(wf);
+			const tail = wf.live
+				? `${pickLang(lang, TXT.wfStatusShort[wf.status])}${wf.round > 1 ? ` · r${wf.round}` : ""}`
+				: formatClock(wf.updatedAt);
+			const segs: Segment[] = [
+				["  ", palette.style("dim")],
+				[`${progressBar(done, total, 6, ascii)} `, wfStatusStyle(wf.status, palette, { dim: !wf.live })],
+				[`${done}/${total} · ${tail}`, palette.style("dim")],
+			];
+			drawSegments(canvas, rect.x, y, rect.w, segs, ascii);
+		}
+	}
+}
+
+function drawSelector(canvas: Canvas, workflows: readonly ViewWorkflow[], index: number, rect: Rect, opts: PaneOpts, geo: WfPaneGeometry): void {
+	const { palette } = opts;
+	const ascii = palette.ascii;
+	const wf = workflows[index]!;
+	const segs: Segment[] = [
+		[`${palette.icons.arrow.left} ${index + 1}/${workflows.length} `, palette.style("accent", { bold: true })],
+		[`${wfStatusIcon(wf.status, ascii)} `, wfStatusStyle(wf.status, palette)],
+		[wf.id, palette.style("text", { bold: true, ...(opts.state.focus === "list" ? { inverse: true } : {}) })],
+		[wf.name ? ` ${wf.name}` : "", palette.style("muted")],
+		[` ${palette.icons.arrow.right}`, palette.style("accent", { bold: true })],
+	];
+	drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
+	geo.listRows.push({ y: rect.y, x: rect.x, w: rect.w, index });
+}
+
+function drawHeader(canvas: Canvas, wf: ViewWorkflow, rect: Rect, opts: PaneOpts, line: 1 | 2): void {
+	const { palette, lang, now, state } = opts;
+	const ascii = palette.ascii;
+	const sep: Segment = ["  ", palette.style("dim")];
+	const segs: Segment[] = [];
+	if (line === 1) {
+		segs.push([wf.id, palette.style("text", { bold: true })]);
+		if (wf.name) segs.push([` · ${wf.name}`, palette.style("text")]);
+		segs.push(sep, [`${wfStatusIcon(wf.status, ascii)} ${pickLang(lang, TXT.wfStatus[wf.status])}`, wfStatusStyle(wf.status, palette)]);
+		if (wf.round > 1) segs.push(sep, [fill(lang, TXT.wf.round, { round: wf.round, rework: wf.reworkCount }), palette.style("warning")]);
+		if (wf.worktreeId) segs.push(sep, [`${ascii ? "wt:" : "⎇ "}${wf.worktreeId}`, palette.style("mdLink")]);
+		const clock = wf.live ? formatDuration(now - wf.createdAt) : `${formatDuration(wf.updatedAt - wf.createdAt)} · ${formatClock(wf.updatedAt)}`;
+		segs.push(sep, [`${ascii ? "t " : "⏱ "}${clock}`, palette.style("muted")]);
+		const hint = pickLang(lang, state.focus === "graph" ? TXT.wf.hintGraph : TXT.wf.hintList);
+		const used = segs.reduce((s, [t]) => s + visibleWidth(t), 0);
+		drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
+		if (used + visibleWidth(hint) + 3 <= rect.w) {
+			canvas.drawText(rect.x + rect.w - visibleWidth(hint), rect.y, hint, palette.style("dim"), visibleWidth(hint), false, ascii);
+		}
+		return;
+	}
+	const { done, total } = wfProgress(wf);
+	segs.push([wf.ownerLabel, palette.style(wf.owner === "boss" ? "warning" : "text", { bold: true })]);
+	if (wf.ownerDepartment) segs.push([` (${wf.ownerDepartment})`, palette.style("muted")]);
+	segs.push(sep, [fill(lang, TXT.wf.nodes, { done, total }), palette.style("text")]);
+	segs.push([` ${progressBar(done, total, Math.min(12, Math.max(4, total)), ascii)}`, wfStatusStyle(wf.status, palette)]);
+	if (wf.contributors.length) segs.push(sep, [fill(lang, TXT.wf.writers, { list: wf.contributors.join(", ") }), palette.style("muted")]);
+	if (wf.reason) segs.push(sep, [`${pickLang(lang, TXT.wf.labelReason)}: ${wf.reason}`, palette.style("dim")]);
+	drawSegments(canvas, rect.x, rect.y, rect.w, segs, ascii);
+}
+
+function inspectorLines(wf: ViewWorkflow, node: ViewWfNode | undefined, opts: PaneOpts): Segment[][] {
+	const { palette, lang } = opts;
+	const ascii = palette.ascii;
+	if (!node) return [];
+	const vis = wfNodeVisual(node);
+	const dot = [" · ", palette.style("dim")] as Segment;
+	const head: Segment[] = [
+		[`${ascii ? ">" : "▸"} `, palette.style("accent", { bold: true })],
+		[`${wfStateIcon(node.state, ascii)} ${node.id}`, palette.style(vis.color, { bold: true })],
+		dot,
+		[wfStateWord(node, lang), palette.style(vis.color)],
+		dot,
+		[node.kind === "external" ? pickLang(lang, TXT.wfState.external) : node.kind, palette.style("muted")],
+	];
+	if (node.kind === "agent") {
+		const scope = node.readOnly
+			? pickLang(lang, TXT.wf.readOnly)
+			: `${ascii ? "w" : "✎"} ${node.writeScope?.join(", ") || pickLang(lang, TXT.wf.write)}`;
+		head.push(dot, [scope, palette.style(node.readOnly ? "dim" : "warning")]);
+		head.push(dot, [`${node.label}${node.role ? ` (${node.role})` : ""}`, palette.style("text", { bold: true })]);
+	}
+	if (node.taskId) head.push(dot, [node.taskId, palette.style("dim")]);
+	if (node.activations > 1) head.push(dot, [`${ascii ? "x" : "×"}${node.activations}`, palette.style("warning")]);
+	if (node.enteredVia) head.push(dot, [fill(lang, TXT.wf.via, { from: node.enteredVia }), palette.style("warning")]);
+
+	const second: Segment[] = [];
+	if (node.kind === "run" && node.run?.length) {
+		second.push([`  ${pickLang(lang, TXT.wf.labelRun)}  `, palette.style("muted", { bold: true })], [node.run.join(" ; "), palette.style("text")]);
+	} else if (node.goal || node.title) {
+		second.push([`  ${pickLang(lang, TXT.wf.labelGoal)}  `, palette.style("muted", { bold: true })], [node.goal ?? node.title ?? "", palette.style("text")]);
+	} else if (node.kind === "external") {
+		second.push(["  ", palette.style("dim")], [node.label, palette.style("muted")]);
+	}
+
+	const third: Segment[] = [];
+	if (node.blockReason) {
+		third.push([`  ${pickLang(lang, TXT.wf.labelBlocked)}  `, palette.style("error", { bold: true })], [node.blockReason, palette.style("error")]);
+	} else if (node.outputSummary) {
+		third.push([`  ${pickLang(lang, TXT.wf.labelOut)}  `, palette.style("muted", { bold: true })], [node.outputSummary, palette.style("muted")]);
+	} else if (!wf.live && wf.reason) {
+		third.push([`  ${pickLang(lang, TXT.wf.labelReason)}  `, palette.style("muted", { bold: true })], [wf.reason, palette.style("dim")]);
+	}
+	return [head, second, third];
+}
+
+/** Compact text-topology fallback matching `graph-render.ts` for ultra-narrow terminals (< 60 columns). */
+function drawTextTopology(
+	canvas: Canvas,
+	wf: ViewWorkflow,
+	layout: WfGraphLayout,
+	rect: Rect,
+	selectedNode: string | undefined,
+	opts: PaneOpts,
+): void {
+	const { palette, state } = opts;
+	const ascii = palette.ascii;
+	const byId = new Map(wf.nodes.map((n) => [n.id, n]));
+	const order = layout.layers.flat();
+	const lines: Array<{ nodeId: string; segs: Segment[] }> = [];
+	for (const id of order) {
+		const n = byId.get(id);
+		if (!n) continue;
+		const vis = wfNodeVisual(n);
+		const sel = state.focus === "graph" && id === selectedNode;
+		lines.push({
+			nodeId: id,
+			segs: [
+				[sel ? (ascii ? "> " : "▸ ") : "  ", palette.style("accent", { bold: true })],
+				[`${wfStateIcon(n.state, ascii)} `, palette.style(vis.color, { bold: vis.bold })],
+				[n.id, palette.style(vis.color, { bold: true, ...(sel ? { inverse: true } : {}) })],
+				[`  ${n.label}${n.activations > 1 ? ` ${ascii ? "x" : "×"}${n.activations}` : ""}`, palette.style("muted")],
+			],
+		});
+		const outs = wf.edges.filter((e) => e.from === id);
+		outs.forEach((e, idx) => {
+			const branch = idx === outs.length - 1 ? (ascii ? "`-" : "└─") : ascii ? "|-" : "├─";
+			const when = e.when === "always" ? "" : e.when;
+			const arrow = e.back ? (ascii ? "@" : "↺") : ascii ? "->" : "→";
+			const bound = e.max !== undefined ? ` ${e.runs}/${e.max}` : "";
+			lines.push({
+				nodeId: id,
+				segs: [[`    ${branch}${when}${arrow} ${e.to}${bound}`, palette.style(e.when === "fail" ? "error" : e.when === "pass" ? "success" : "dim")]],
+			});
+		});
+	}
+	const focusLine = selectedNode ? Math.max(0, lines.findIndex((l) => l.nodeId === selectedNode)) : 0;
+	const start = lines.length > rect.h ? Math.max(0, Math.min(lines.length - rect.h, focusLine - Math.floor(rect.h / 2))) : 0;
+	for (let i = 0; i < rect.h && start + i < lines.length; i += 1) {
+		drawSegments(canvas, rect.x, rect.y + i, rect.w, lines[start + i]!.segs, ascii);
+	}
+}
+
+/** Step task bound to the selected (or default) node of the selected workflow. */
+export function workflowSelectedTaskId(workflows: readonly ViewWorkflow[], state: WfPaneState | undefined): string | undefined {
+	if (!state || workflows.length === 0) return undefined;
+	const wf = workflows[Math.max(0, Math.min(state.cursor, workflows.length - 1))]!;
+	const nodeId = state.nodeId && wf.nodes.some((n) => n.id === state.nodeId) ? state.nodeId : defaultWfNode(wf);
+	return wf.nodes.find((n) => n.id === nodeId)?.taskId;
+}

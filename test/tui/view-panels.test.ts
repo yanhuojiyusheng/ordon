@@ -549,7 +549,7 @@ it("view/task-and-wait-trees: k panel four tabs (in-flight tree / recursive wait
 	expect(histView.includes("[在途]") && histView.includes("Cache refactor") && histView.includes("Metrics collection"), `history tree should highlight open parent/root tasks with [in flight]: \n${histView}`).toBeTruthy();
 });
 
-it("view/task-panel-tabs: all four task tabs including [4] History stay visible at every supported width from compact 60 columns up", () => {
+it("view/task-panel-tabs: all five task tabs including [5] Workflows stay visible at every supported width from compact 60 columns up", () => {
 	const team = dev<Team>({
 		version: 1,
 		createdAt: "",
@@ -627,20 +627,48 @@ it("view/task-panel-tabs: all four task tabs including [4] History stay visible 
 		return nth(lines, layout.deptArea.y + 1) ?? "";
 	};
 	const historyLabel = { en: "[4] History", zh: "[4] 历史" } as const;
+	const workflowsLabel = { en: "[5] Flows", zh: "[5] 工作流" } as const;
 	for (let w = 60; w <= 130; w += 1) {
 		for (const lang of ["en", "zh"] as const) {
 			const line = tabBar(w, lang);
 			expect(line.includes("…"), `w=${w} ${lang} tab bar must never truncate a tab: ${JSON.stringify(line)}`).toBeFalsy();
-			const order = ["[1]", "[2]", "[3]", "[4]"].map((prefix) => line.indexOf(prefix));
-			expect(order.every((idx) => idx >= 0) && order.every((idx, i) => i === 0 || idx > order[i - 1]!), `w=${w} ${lang} all four tabs must render in order: ${JSON.stringify(line)}`).toBeTruthy();
+			const order = ["[1]", "[2]", "[3]", "[4]", "[5]"].map((prefix) => line.indexOf(prefix));
+			expect(order.every((idx) => idx >= 0) && order.every((idx, i) => i === 0 || idx > order[i - 1]!), `w=${w} ${lang} all five tabs must render in order: ${JSON.stringify(line)}`).toBeTruthy();
 			expect(line.includes(historyLabel[lang]), `w=${w} ${lang} [4] History tab must be readable: ${JSON.stringify(line)}`).toBeTruthy();
+			expect(
+				line.includes(workflowsLabel[lang]) || line.includes("[5] Workflows"),
+				`w=${w} ${lang} [5] Workflows tab must be readable: ${JSON.stringify(line)}`,
+			).toBeTruthy();
 		}
 	}
-	// Wide panes keep the full padded labels with counts; compact 60-column panes use short labels with counts.
+	// Wide panes keep the full padded labels with counts; mid widths use short labels with counts; compact 60-col panes drop counts so all five stay intact.
 	const wideEn = tabBar(130, "en");
-	expect(wideEn.includes(" [1] Tasks (1) ") && wideEn.includes(" [2] Waiting (0) ") && wideEn.includes(" [3] Plans (0) ") && wideEn.includes(" [4] History (1) "), `wide tab bar should keep full labels: ${JSON.stringify(wideEn)}`).toBeTruthy();
+	expect(
+		wideEn.includes(" [1] Tasks (1) ") &&
+			wideEn.includes(" [2] Waiting (0) ") &&
+			wideEn.includes(" [3] Plans (0) ") &&
+			wideEn.includes(" [4] History (1) ") &&
+			wideEn.includes(" [5] Workflows (0) "),
+		`wide tab bar should keep full labels: ${JSON.stringify(wideEn)}`,
+	).toBeTruthy();
+	const midEn = tabBar(70, "en");
+	expect(
+		midEn.includes("[1] Tasks 1") &&
+			midEn.includes("[2] Wait 0") &&
+			midEn.includes("[3] Plans 0") &&
+			midEn.includes("[4] History 1") &&
+			midEn.includes("[5] Flows 0"),
+		`mid-width tab bar should use short labels with counts: ${JSON.stringify(midEn)}`,
+	).toBeTruthy();
 	const compactEn = tabBar(60, "en");
-	expect(compactEn.includes("[1] Tasks 1") && compactEn.includes("[2] Wait 0") && compactEn.includes("[3] Plans 0") && compactEn.includes("[4] History 1"), `compact tab bar should use short labels with counts: ${JSON.stringify(compactEn)}`).toBeTruthy();
+	expect(
+		compactEn.includes("[1] Tasks") &&
+			compactEn.includes("[2] Wait") &&
+			compactEn.includes("[3] Plans") &&
+			compactEn.includes("[4] History") &&
+			compactEn.includes("[5] Flows"),
+		`compact 60-col tab bar should keep all five short labels without truncation: ${JSON.stringify(compactEn)}`,
+	).toBeTruthy();
 });
 
 it("view/scroll-clip: viewport clipping with smooth scroll, partial-card visibility, routing and click boundary protection", () => {

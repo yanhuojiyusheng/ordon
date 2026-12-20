@@ -20,6 +20,8 @@ import { helpOverlayGeometry, planItemsOf, renderViewLines } from "./render.js";
 import { routeMessage } from "./route.js";
 import { buildViewSnapshot, type SnapshotSource } from "./snapshot.js";
 import { buildHistoryTaskTreeRows, buildInflightTaskTreeRows, buildWaitingTreeRows, roleTasksOf } from "./task-tree.js";
+import { layoutWorkflowGraph, wfNavigate } from "./wf-layout.js";
+import { defaultWfNode, type WfPaneGeometry, type WfPaneState, workflowSelectedTaskId } from "./wf-pane.js";
 import { fill, pickLang, type StewardLanguage, TXT } from "./text.js";
 import { DeliverableContentCache, DetailTranscriptCache } from "./transcript.js";
 import type {
@@ -208,6 +210,10 @@ export class StewardViewComponent implements Component {
 	private tasksCursor = 0;
 	private tasksDetailOpen = false;
 	private tasksDetailScroll = 0;
+	/** `[5] Workflows` tab state: list cursor, list/graph focus, selected node and the `z` density override. */
+	private readonly wfState: WfPaneState = { cursor: 0, focus: "list" };
+	/** Geometry the Workflows tab drew last frame (navigation density/layout and click hit-testing). */
+	private readonly wfOut: { geometry?: WfPaneGeometry } = {};
 	/** Scroll bound written back during rendering; key handlers use it to clamp detail scrolling back into range. */
 	private readonly scrollLimits = { detail: 0, tasksDetail: 0, detailTask: 0 };
 	private lastLayout: ViewLayout | undefined;
@@ -413,6 +419,7 @@ export class StewardViewComponent implements Component {
 				}
 			}
 		}
+		this.wfOut.geometry = undefined;
 		const lines = renderViewLines(snapshot, layout, palette, {
 			now,
 			selectedId: this.feed.prefs.selectedId,
@@ -430,6 +437,9 @@ export class StewardViewComponent implements Component {
 			tasksCursor: this.tasksCursor,
 			tasksDetailOpen: this.tasksDetailOpen,
 			tasksDetailScroll: this.tasksDetailScroll,
+			wf: this.wfState,
+			wfOut: this.wfOut,
+			motion: cfg?.motion !== "off",
 			filter: this.feed.prefs.filter,
 			timelineMode: effectiveTimelineMode,
 			timelineCursor: this.feed.prefs.timelineCursor,
@@ -447,6 +457,8 @@ export class StewardViewComponent implements Component {
 		const hasActiveMember = snapshot.departments.some(
 			(d) => d.runningCount > 0 || d.alertCount > 0 || d.members.some((m) => m.state === "waiting"),
 		);
+		// The Workflows tab ticks while any live workflow is shown: running clocks, breathing cards and the flow dot.
+		const liveWorkflowsVisible = this.tasksOpen && this.tasksTab === "workflows" && (snapshot.workflows ?? []).some((w) => w.live);
 		const needsLoop =
 			this.animator.hasActive ||
 			arrows.length > 0 ||
@@ -456,9 +468,16 @@ export class StewardViewComponent implements Component {
 			snapshot.boss.state === "waiting" ||
 			snapshot.recalls.length > 0 ||
 			(this.tasksOpen && (this.tasksTab === "inflight" || this.tasksTab === "waiting" || this.tasksTab === "plans") && snapshot.tasks.length > 0) ||
+			liveWorkflowsVisible ||
 			(Boolean(this.detailId) && (this.detailMode === "tasks" || this.detailMode === "task_detail") && snapshot.tasks.length > 0);
 		if (needsLoop && !this.disposed && !this.timer) {
-			const delay = this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running" ? ANIM_FRAME_MS : 250;
+			const flowing = liveWorkflowsVisible && cfg?.motion !== "off" && !this.tasksDetailOpen;
+			const delay =
+				this.animator.hasActive || arrows.length > 0 || snapshot.boss.state === "running"
+					? ANIM_FRAME_MS
+					: flowing
+						? ANIM_FRAME_MS * 2
+						: 250;
 			this.timer = setTimeout(() => {
 				this.timer = undefined;
 				if (!this.disposed) this.tui.requestRender();
@@ -512,11 +531,31 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 
+		if (data === "w" || data === "W") {
+			if (this.tasksOpen && this.tasksTab === "workflows" && !this.tasksDetailOpen) {
+				this.tasksOpen = false;
+			} else {
+				this.tasksOpen = true;
+				this.tasksTab = "workflows";
+				this.tasksDetailOpen = false;
+				this.tasksDetailScroll = 0;
+				this.resetDetail();
+			}
+			this.tui.requestRender();
+			return;
+		}
+
 		if (matchesKey(data, "escape") || data === "q" || data === "Q") {
 			if (this.tasksOpen) {
 				if (this.tasksDetailOpen) {
 					this.tasksDetailOpen = false;
 					this.tasksDetailScroll = 0;
+					this.tui.requestRender();
+					return;
+				}
+				// Graph focus inside the Workflows tab: Esc steps back to the workflow list first.
+				if (matchesKey(data, "escape") && this.tasksTab === "workflows" && this.wfState.focus === "graph") {
+					this.wfState.focus = "list";
 					this.tui.requestRender();
 					return;
 				}
@@ -693,6 +732,11 @@ export class StewardViewComponent implements Component {
 				if (this.tasksOpen) {
 					if (this.tasksDetailOpen) {
 						this.tasksDetailScroll = Math.max(0, this.tasksDetailScroll + delta);
+					} else if (this.tasksTab === "workflows") {
+						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
+						const next = Math.max(0, Math.min(maxIdx, this.wfState.cursor + (delta > 0 ? 1 : -1)));
+						if (next !== this.wfState.cursor) this.wfState.nodeId = undefined;
+						this.wfState.cursor = next;
 					} else {
 						const maxIdx = Math.max(0, this.currentTasksCount() - 1);
 						this.tasksCursor = Math.max(0, Math.min(maxIdx, this.tasksCursor + (delta > 0 ? 1 : -1)));
@@ -728,6 +772,8 @@ export class StewardViewComponent implements Component {
 					this.tasksOpen = false;
 					this.tasksDetailOpen = false;
 					this.tasksDetailScroll = 0;
+				} else if (this.tasksTab === "workflows") {
+					this.handleWorkflowsClick(event);
 				}
 				this.tui.requestRender();
 				return { handled: true };
@@ -795,6 +841,11 @@ export class StewardViewComponent implements Component {
 			if (rows.length === 0) return undefined;
 			const row = rows[Math.max(0, Math.min(this.tasksCursor, rows.length - 1))];
 			return row?.inflight ?? row?.history;
+		}
+		if (this.tasksTab === "workflows") {
+			const taskId = workflowSelectedTaskId(snapshot.workflows ?? [], this.wfState);
+			if (!taskId) return undefined;
+			return snapshot.tasks.find((t) => t.taskId === taskId) ?? snapshot.taskHistory.find((t) => t.taskId === taskId);
 		}
 		return undefined;
 	}
@@ -916,6 +967,7 @@ export class StewardViewComponent implements Component {
 		if (this.tasksTab === "plans") {
 			return planItemsOf(this.lastSnapshot, this.bridge.getViewConfig()?.language ?? "en").length;
 		}
+		if (this.tasksTab === "workflows") return (this.lastSnapshot.workflows ?? []).length;
 		return buildHistoryTaskTreeRows(this.lastSnapshot).length;
 	}
 
@@ -954,7 +1006,9 @@ export class StewardViewComponent implements Component {
 			return;
 		}
 
-		const tabOrder: TasksTab[] = ["inflight", "waiting", "plans", "history"];
+		if (this.tasksTab === "workflows" && this.handleWorkflowsInput(data)) return;
+
+		const tabOrder: TasksTab[] = ["inflight", "waiting", "plans", "history", "workflows"];
 		if (matchesKey(data, "tab") || matchesKey(data, "right")) {
 			const idx = tabOrder.indexOf(this.tasksTab);
 			this.tasksTab = tabOrder[(idx + 1) % tabOrder.length]!;
@@ -993,6 +1047,12 @@ export class StewardViewComponent implements Component {
 			this.tui.requestRender();
 			return;
 		}
+		if (data === "5") {
+			this.tasksTab = "workflows";
+			this.tasksCursor = 0;
+			this.tui.requestRender();
+			return;
+		}
 		const count = this.currentTasksCount();
 		const maxIdx = Math.max(0, count - 1);
 		// The cursor may go out of range after the list shrinks live: converge to the last visible row first so ↑/PageUp start from the current highlight without an extra key press.
@@ -1021,6 +1081,102 @@ export class StewardViewComponent implements Component {
 			this.tasksDetailOpen = true;
 			this.tasksDetailScroll = 0;
 			this.tui.requestRender();
+		}
+	}
+
+	/**
+	 * Workflows tab keys (list/graph focus). Returns false for keys that should fall through to the generic
+	 * tab handling (Tab, digits, and ←/→ while the list has focus).
+	 */
+	private handleWorkflowsInput(data: string): boolean {
+		const workflows = this.lastSnapshot?.workflows ?? [];
+		const st = this.wfState;
+		const maxIdx = Math.max(0, workflows.length - 1);
+		st.cursor = Math.min(st.cursor, maxIdx);
+		const wf = workflows[st.cursor];
+		if (data === "z" || data === "Z") {
+			const current = this.wfOut.geometry?.density ?? st.density ?? "card";
+			st.density = current === "card" ? "pill" : "card";
+			this.tui.requestRender();
+			return true;
+		}
+		if (st.focus === "list") {
+			let next = st.cursor;
+			if (matchesKey(data, "up")) next = st.cursor - 1;
+			else if (matchesKey(data, "down")) next = st.cursor + 1;
+			else if (matchesKey(data, "pageUp")) next = st.cursor - 5;
+			else if (matchesKey(data, "pageDown")) next = st.cursor + 5;
+			else if (matchesKey(data, "home") || data === "g") next = 0;
+			else if (matchesKey(data, "end") || data === "G") next = maxIdx;
+			else if ((matchesKey(data, "enter") || matchesKey(data, "return")) && wf) {
+				st.focus = "graph";
+				st.nodeId = defaultWfNode(wf);
+				this.tui.requestRender();
+				return true;
+			} else return false;
+			next = Math.max(0, Math.min(maxIdx, next));
+			if (next !== st.cursor) {
+				st.cursor = next;
+				st.nodeId = undefined;
+			}
+			this.tui.requestRender();
+			return true;
+		}
+		if (!wf) {
+			st.focus = "list";
+			return false;
+		}
+		const dir = matchesKey(data, "left")
+			? "left"
+			: matchesKey(data, "right")
+				? "right"
+				: matchesKey(data, "up")
+					? "up"
+					: matchesKey(data, "down")
+						? "down"
+						: undefined;
+		if (dir) {
+			const layout = this.wfOut.geometry?.layout ?? layoutWorkflowGraph(wf, this.wfOut.geometry?.density ?? st.density ?? "card");
+			const current = st.nodeId && wf.nodes.some((n) => n.id === st.nodeId) ? st.nodeId : defaultWfNode(wf);
+			st.nodeId = wfNavigate(layout, current, dir) ?? current;
+			this.tui.requestRender();
+			return true;
+		}
+		if (matchesKey(data, "enter") || matchesKey(data, "return")) {
+			this.tasksDetailOpen = true;
+			this.tasksDetailScroll = 0;
+			this.tui.requestRender();
+			return true;
+		}
+		return false;
+	}
+
+	/** Mouse inside the Workflows tab: click a list row to select it, a node to focus it; double-click opens its task. */
+	private handleWorkflowsClick(event: TuiMouseEvent): void {
+		const geo = this.wfOut.geometry;
+		if (!geo || this.tasksDetailOpen) return;
+		const row = geo.listRows.find((r) => r.y === event.y && event.x >= r.x && event.x < r.x + r.w);
+		if (row) {
+			if (row.index !== this.wfState.cursor) this.wfState.nodeId = undefined;
+			this.wfState.cursor = row.index;
+			this.wfState.focus = "list";
+			return;
+		}
+		const vp = geo.viewport;
+		if (!vp || !geo.layout) return;
+		if (event.x < vp.x || event.x >= vp.x + vp.w || event.y < vp.y || event.y >= vp.y + vp.h) return;
+		const gx = event.x - vp.x + geo.offset.x;
+		const gy = event.y - vp.y + geo.offset.y;
+		for (const box of geo.layout.boxes.values()) {
+			if (gx >= box.x && gx < box.x + box.w && gy >= box.y && gy < box.y + box.h) {
+				this.wfState.focus = "graph";
+				this.wfState.nodeId = box.id;
+				if ((event.clickCount ?? 1) >= 2) {
+					this.tasksDetailOpen = true;
+					this.tasksDetailScroll = 0;
+				}
+				return;
+			}
 		}
 	}
 

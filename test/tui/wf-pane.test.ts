@@ -1,0 +1,310 @@
+/** End-to-end interaction & rendering tests for the `k` pane `[5] Workflows` tab (`wf-pane.ts` + `view.ts`). */
+
+import { stripTerminalSequences, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { describe, expect, it } from "vitest";
+import {
+	buildViewSnapshot,
+	computeLayout,
+	createPalette,
+	renderViewLines,
+	StewardViewComponent,
+	ViewFeed,
+	type SnapshotSource,
+	type ViewHostBridge,
+} from "../../src/tui/view/index.js";
+import { fill, TXT } from "../../src/tui/view/text.js";
+import type { WfPaneGeometry, WfPaneState } from "../../src/tui/view/wf-pane.js";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.js";
+import { archivedTopologyOf } from "../../src/workflow/graph-model.js";
+import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type TUI } from "./_view-helpers.js";
+import { sampleWorkflow } from "./_wf-fixtures.js";
+
+const NOW = 1_700_000_900_000;
+
+interface WfInternals {
+	tasksOpen: boolean;
+	tasksTab: string;
+	tasksDetailOpen: boolean;
+	wfState: WfPaneState;
+	wfOut: { geometry?: WfPaneGeometry };
+}
+
+function makeRawWorkflows(): { live: GraphWorkflowRecord[]; history: GraphWorkflowHistoryRecord[] } {
+	const live: GraphWorkflowRecord = {
+		version: 3,
+		id: "wf-alpha",
+		name: "cache-refactor",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 2,
+		reworkCount: 1,
+		contributors: ["m1"],
+		worktreeId: "wf-alpha",
+		entryNodes: ["plan"],
+		outputNodes: ["review"],
+		status: "running",
+		nodes: {
+			plan: { id: "plan", kind: "agent", state: "done", pipe: "summary", target: "m1", title: "Plan", activations: 1, taskId: "t-plan", updatedAt: NOW - 300_000 },
+			impl: {
+				id: "impl",
+				kind: "agent",
+				state: "running",
+				pipe: "summary",
+				target: "m2",
+				goal: "Rewrite LRU cache",
+				writeScope: ["src/cache/**"],
+				activations: 2,
+				taskId: "t-impl",
+				enteredVia: "e3",
+				updatedAt: NOW - 60_000,
+			},
+			test: { id: "test", kind: "run", state: "waiting", pipe: "summary", run: ["pnpm check"], activations: 0, updatedAt: NOW - 60_000 },
+			review: { id: "review", kind: "agent", state: "waiting", pipe: "summary", target: "m3", readOnly: true, activations: 0, updatedAt: NOW - 60_000 },
+		},
+		nodeOrder: ["plan", "impl", "test", "review"],
+		edges: [
+			{ id: "e1", from: "plan", to: "impl", when: "always", back: false },
+			{ id: "e2", from: "impl", to: "test", when: "always", back: false },
+			{ id: "e3", from: "review", to: "impl", when: "fail", max: 3, back: true },
+			{ id: "e4", from: "test", to: "review", when: "pass", back: false },
+		],
+		edgeStates: {
+			e1: { token: "fired", runs: 1 },
+			e2: { token: "none", runs: 1 },
+			e3: { token: "fired", runs: 1 },
+			e4: { token: "none", runs: 0 },
+		},
+		edgeSeq: 4,
+		activitySeq: 0,
+		createdAt: NOW - 600_000,
+		roundStartedAt: NOW - 60_000,
+		updatedAt: NOW - 10_000,
+	};
+	const archivedWithTopo: GraphWorkflowHistoryRecord = {
+		version: 3,
+		id: "wf-done",
+		name: "audit-pass",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		status: "completed",
+		nodeCount: 4,
+		edgeCount: 4,
+		createdAt: NOW - 900_000,
+		finishedAt: NOW - 700_000,
+		nodeSummary: [
+			{ id: "plan", kind: "agent", state: "done", assignedMember: "m1", activations: 1 },
+			{ id: "impl", kind: "agent", state: "done", assignedMember: "m2", activations: 1 },
+			{ id: "test", kind: "run", state: "passed", activations: 1 },
+			{ id: "review", kind: "agent", state: "passed", assignedMember: "m3", verdict: "pass", activations: 1 },
+		],
+		topology: archivedTopologyOf(live),
+	};
+	const archivedLegacy: GraphWorkflowHistoryRecord = {
+		version: 3,
+		id: "wf-legacy",
+		name: "old-run",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		status: "cancelled",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: NOW - 1_000_000,
+		finishedAt: NOW - 950_000,
+		reason: "replaced by wf-alpha",
+		nodeSummary: [{ id: "step", kind: "agent", state: "cancelled", assignedMember: "m1", activations: 1 }],
+	};
+	return { live: [live], history: [archivedLegacy, archivedWithTopo] };
+}
+
+function makeComponent(opts: { empty?: boolean; lang?: "en" | "zh"; ascii?: boolean; rows?: number } = {}) {
+	const team = makeTeamFixture(2, 2);
+	const feed = new ViewFeed();
+	const raw = opts.empty ? { live: [], history: [] } : makeRawWorkflows();
+	const source: SnapshotSource = {
+		...makeSnapshotSource(team, {
+			pendingTasks: new Map([["t-impl", { target: "m2", text: "Rewrite LRU cache with segmented buckets", assigner: "boss" }]]),
+		}),
+		workflows: () => raw,
+	};
+	let renders = 0;
+	let closed = false;
+	const tui = dev<TUI>({
+		terminal: { rows: opts.rows ?? 36, columns: 130 },
+		requestRender: () => {
+			renders += 1;
+		},
+	});
+	const bridge: ViewHostBridge = {
+		getCtx: () => undefined,
+		getSource: () => source,
+		isInMode: () => true,
+		getBossUsage: () => ({ cost: 0.12, tokens: 3200 }),
+		getViewConfig: () => ({ motion: "off", ascii: Boolean(opts.ascii), language: opts.lang ?? "en" }),
+	};
+	const comp = new StewardViewComponent(tui, fakeTheme(), feed, bridge, [], () => {
+		closed = true;
+	});
+	const plain = (w = 130) => comp.render(w).map((l) => stripTerminalSequences(l)).join("\n");
+	return { comp, internals: peek<WfInternals>(comp), plain, isClosed: () => closed, renders: () => renders };
+}
+
+describe("k pane [5] Workflows tab", () => {
+	it("opens via `w` (and toggles off), or via `k` + `5`, and cycles through all 5 tabs", () => {
+		const { comp, internals, plain } = makeComponent();
+		comp.render(130);
+		comp.handleInput("w");
+		expect(internals.tasksOpen).toBe(true);
+		expect(internals.tasksTab).toBe("workflows");
+		const screen = plain(130);
+		expect(screen).toContain("Workflows · 1 live · 2 archived");
+		expect(screen).toContain("wf-alpha");
+		expect(screen).toContain("Rewrite LRU cache");
+		expect(screen).toContain("↺ 1/3");
+
+		// Pressing `w` again from the workflows tab closes the pane.
+		comp.handleInput("w");
+		expect(internals.tasksOpen).toBe(false);
+
+		// `k` opens the pane, `5` jumps straight to workflows, `Tab` wraps back to inflight.
+		comp.handleInput("k");
+		comp.handleInput("5");
+		expect(internals.tasksTab).toBe("workflows");
+		comp.handleInput("\t");
+		expect(internals.tasksTab).toBe("inflight");
+		comp.dispose();
+	});
+
+	it("navigates list → graph → bound task detail and steps back cleanly on Esc", () => {
+		const { comp, internals, plain } = makeComponent();
+		comp.handleInput("w");
+		plain(130);
+
+		// Down moves to wf-done, then legacy wf-legacy (shows no-topology banner), then back up to wf-alpha.
+		comp.handleInput("\x1b[B"); // down
+		expect(internals.wfState.cursor).toBe(1);
+		comp.handleInput("\x1b[B"); // down to wf-legacy
+		expect(plain(130)).toContain("topology not archived");
+		comp.handleInput("g"); // home → back to wf-alpha
+		expect(internals.wfState.cursor).toBe(0);
+		plain(130);
+
+		// Enter enters graph focus (default node = running `impl`).
+		comp.handleInput("\r");
+		expect(internals.wfState.focus).toBe("graph");
+		expect(internals.wfState.nodeId).toBe("impl");
+		expect(plain(130)).toContain("Esc list");
+
+		// Spatial arrow navigation moves right to `test`, then back left to `impl`.
+		comp.handleInput("\x1b[C"); // right
+		expect(internals.wfState.nodeId).toBe("test");
+		expect(plain(130)).toContain("pnpm check");
+		comp.handleInput("\x1b[D"); // left
+		expect(internals.wfState.nodeId).toBe("impl");
+
+		// `z` toggles card ↔ pill density.
+		expect(internals.wfOut.geometry?.density).toBe("card");
+		comp.handleInput("z");
+		expect(internals.wfState.density).toBe("pill");
+		expect(plain(130)).toContain("[●impl ×2]");
+		comp.handleInput("z");
+		expect(internals.wfState.density).toBe("card");
+
+		// Enter on `impl` opens the existing task detail page for `t-impl`.
+		comp.handleInput("\r");
+		expect(internals.tasksDetailOpen).toBe(true);
+		expect(plain(130)).toContain("Rewrite LRU cache with segmented buckets");
+
+		// Esc steps back: detail → graph → list → main view (without closing the view).
+		comp.handleInput("\x1b");
+		expect(internals.tasksDetailOpen).toBe(false);
+		expect(internals.wfState.focus).toBe("graph");
+		comp.handleInput("\x1b");
+		expect(internals.wfState.focus).toBe("list");
+		expect(internals.tasksOpen).toBe(true);
+		comp.handleInput("\x1b");
+		expect(internals.tasksOpen).toBe(false);
+		comp.dispose();
+	});
+
+	it("supports mouse click on list rows, node cards, double-click to open task, and wheel scroll", () => {
+		const { comp, internals, plain } = makeComponent();
+		comp.handleInput("w");
+		plain(130);
+		const geo = internals.wfOut.geometry!;
+		expect(geo.listRows.length).toBeGreaterThan(0);
+
+		// Click the second workflow row in the left list.
+		const row1 = geo.listRows.find((r) => r.index === 1)!;
+		comp.handleMouse(dev<TuiMouseEvent>({ type: "click", button: "left", x: row1.x + 1, y: row1.y, clickCount: 1 }));
+		expect(internals.wfState.cursor).toBe(1);
+
+		// Wheel up moves back to workflow 0.
+		comp.handleMouse(dev<TuiMouseEvent>({ type: "wheel", wheelDelta: -1, x: row1.x + 1, y: row1.y }));
+		expect(internals.wfState.cursor).toBe(0);
+		plain(130);
+
+		// Click the `impl` card to focus it, double-click to open its task detail.
+		const geo0 = internals.wfOut.geometry!;
+		const implBox = geo0.layout!.boxes.get("impl")!;
+		const cx = geo0.viewport!.x + implBox.x - geo0.offset.x + 2;
+		const cy = geo0.viewport!.y + implBox.y - geo0.offset.y + 1;
+		comp.handleMouse(dev<TuiMouseEvent>({ type: "click", button: "left", x: cx, y: cy, clickCount: 1 }));
+		expect(internals.wfState.focus).toBe("graph");
+		expect(internals.wfState.nodeId).toBe("impl");
+
+		comp.handleMouse(dev<TuiMouseEvent>({ type: "click", button: "left", x: cx, y: cy, clickCount: 2 }));
+		expect(internals.tasksDetailOpen).toBe(true);
+		comp.dispose();
+	});
+
+	it("renders empty state, Chinese UI, ASCII mode, and <60-col text topology fallback without overflowing width", () => {
+		const empty = makeComponent({ empty: true });
+		empty.comp.handleInput("w");
+		expect(empty.plain(120)).toContain("No workflows yet");
+		empty.comp.dispose();
+
+		const zh = makeComponent({ lang: "zh" });
+		zh.comp.handleInput("w");
+		const zhScreen = zh.plain(130);
+		expect(zhScreen).toContain(fill("zh", TXT.wf.paneTitle, { live: 1, archived: 2 }).trim());
+		expect(zhScreen).toContain(fill("zh", TXT.wf.round, { round: 2, rework: 1 }));
+		zh.comp.dispose();
+
+		const asc = makeComponent({ ascii: true });
+		asc.comp.handleInput("w");
+		const ascScreen = asc.plain(120);
+		expect(ascScreen).toContain("@ 1/3");
+		expect(ascScreen).toContain("wt:wf-alpha");
+		expect(ascScreen).not.toMatch(/[╭╮╰╯┏┓┗┛┌┐└┘─│━┃┄┆╌╎▰▱●○✓✗⊘↺✎⎇⏱▸▶▲⇥]/);
+		asc.comp.dispose();
+
+		// Narrow (< 60 columns) falls back to the compact text topology.
+		const team = makeTeamFixture(1, 2);
+		const snap = buildViewSnapshot(makeSnapshotSource(team), new ViewFeed(), { inMode: true, bossCost: 0, bossTokens: 0, now: NOW });
+		snap.workflows = [sampleWorkflow()];
+		const layout = computeLayout(snap, 54, 22, { page: 0, scrollY: 0, timelineMode: "hidden" });
+		const lines = renderViewLines(snap, layout, createPalette(fakeTheme(), false, "en"), {
+			now: NOW,
+			selectedId: undefined,
+			detailId: undefined,
+			detailScroll: 0,
+			showHelp: false,
+			tasksOpen: true,
+			tasksTab: "workflows",
+			tasksCursor: 0,
+			tasksDetailOpen: false,
+			wf: { cursor: 0, focus: "graph", nodeId: "impl" },
+			filter: "all",
+			timelineMode: "hidden",
+			timelineCursor: 0,
+			arrows: [],
+		}).map((l) => stripTerminalSequences(l));
+		expect(lines.join("\n")).toContain("└─pass→ review");
+	});
+});

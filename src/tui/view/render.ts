@@ -45,6 +45,7 @@ import type {
 	ViewTaskHistoryItem,
 	ViewTaskItem,
 } from "./types.js";
+import { drawWorkflowsPane, type WfPaneGeometry, type WfPaneState, workflowSelectedTaskId } from "./wf-pane.js";
 
 export interface RenderState {
 	now: number;
@@ -69,6 +70,12 @@ export interface RenderState {
 	tasksCursor?: number;
 	tasksDetailOpen?: boolean;
 	tasksDetailScroll?: number;
+	/** `[5] Workflows` tab state (list cursor, focus, selected node, density override). */
+	wf?: WfPaneState;
+	/** Written back by the Workflows tab: geometry drawn this frame (click hit-testing, navigation density). */
+	wfOut?: { geometry?: WfPaneGeometry };
+	/** Motion switch (config `view.motion`): drives the workflow flow dot and running-card breathing. */
+	motion?: boolean;
 	filter: ViewFilter;
 	timelineMode: TimelineMode;
 	timelineCursor: number;
@@ -2057,6 +2064,7 @@ function drawTasksPane(
 	const waitingRows = buildWaitingTreeRows(snapshot, lang);
 	const planItems = planItemsOf(snapshot, lang);
 	const historyRows = buildHistoryTaskTreeRows(snapshot, lang);
+	const workflows = snapshot.workflows ?? [];
 	const listLen =
 		tab === "inflight"
 			? inflightRows.length
@@ -2064,18 +2072,23 @@ function drawTasksPane(
 				? waitingRows.length
 				: tab === "plans"
 					? planItems.length
-					: historyRows.length;
+					: tab === "workflows"
+						? workflows.length
+						: historyRows.length;
 	const cursor = listLen > 0 ? Math.max(0, Math.min(state.tasksCursor ?? 0, listLen - 1)) : 0;
 	const detailOpen = Boolean(state.tasksDetailOpen) && listLen > 0;
+	const liveWfCount = workflows.filter((w) => w.live).length;
 
 	const title = detailOpen
 		? pickLang(lang, tab === "waiting" ? TXT.tasks.waitingDetail : TXT.tasks.detail)
-		: fill(lang, TXT.tasks.paneTitle, {
-				n: snapshot.tasks.length,
-				m: waitingRows.length,
-				p: planItems.length,
-				h: snapshot.taskHistory.length,
-			});
+		: tab === "workflows"
+			? fill(lang, TXT.wf.paneTitle, { live: liveWfCount, archived: workflows.length - liveWfCount })
+			: fill(lang, TXT.tasks.paneTitle, {
+					n: snapshot.tasks.length,
+					m: waitingRows.length,
+					p: planItems.length,
+					h: snapshot.taskHistory.length,
+				});
 	const rightTitle = pickLang(lang, detailOpen ? TXT.tasks.backToList : TXT.tasks.closePane);
 
 	canvas.drawBox(area.x, area.y, area.w, area.h, palette.style("accent", { bold: true }), {
@@ -2184,9 +2197,18 @@ function drawTasksPane(
 
 		const treeRow: TaskTreeRow | undefined =
 			tab === "inflight" ? inflightRows[cursor] : tab === "history" ? historyRows[cursor] : undefined;
-		const liveItem: ViewTaskItem | undefined =
+		let liveItem: ViewTaskItem | undefined =
 			tab === "plans" ? planItems[cursor] : treeRow?.inflight;
-		const histItem: ViewTaskHistoryItem | undefined = treeRow?.history;
+		let histItem: ViewTaskHistoryItem | undefined = treeRow?.history;
+		if (tab === "workflows") {
+			const taskId = workflowSelectedTaskId(workflows, state.wf);
+			liveItem = taskId ? snapshot.tasks.find((t) => t.taskId === taskId) : undefined;
+			histItem = taskId && !liveItem ? snapshot.taskHistory.find((t) => t.taskId === taskId) : undefined;
+			if (!liveItem && !histItem) {
+				canvas.drawText(innerX, curY, pickLang(lang, TXT.wf.noTask), palette.style("dim"), innerW, true, palette.ascii);
+				return;
+			}
+		}
 		const selected = liveItem ?? histItem;
 		if (!selected) return;
 
@@ -2237,6 +2259,12 @@ function drawTasksPane(
 			full: fill(lang, TXT.tasks.tabHistory, { n: snapshot.taskHistory.length }),
 			short: pickLang(lang, TXT.tasks.tabShortHistory),
 		},
+		{
+			key: "workflows",
+			n: workflows.length,
+			full: fill(lang, TXT.tasks.tabWorkflows, { n: workflows.length }),
+			short: pickLang(lang, TXT.tasks.tabShortWorkflows),
+		},
 	];
 	const labelsWidth = (labels: readonly string[]): number =>
 		labels.reduce((sum, label) => sum + visibleWidth(label), 0) + Math.max(0, labels.length - 1);
@@ -2244,6 +2272,7 @@ function drawTasksPane(
 		tabDefs.map((d) => d.full),
 		tabDefs.map((d) => `${d.short} ${d.n}`),
 		tabDefs.map((d) => d.short),
+		tabDefs.map((_d, i) => `[${i + 1}]`),
 	];
 	const chosenLabels = labelVariants.find((labels) => labelsWidth(labels) <= innerW) ?? labelVariants[labelVariants.length - 1]!;
 	const tabs: Array<[TasksTab, string]> = tabDefs.map((d, i) => [d.key, chosenLabels[i]!]);
@@ -2273,6 +2302,18 @@ function drawTasksPane(
 
 	const listRows = Math.max(0, maxY - curY + 1);
 	if (listRows <= 0) return;
+
+	if (tab === "workflows") {
+		const geometry = drawWorkflowsPane(canvas, workflows, { x: innerX, y: curY, w: innerW, h: listRows }, {
+			palette,
+			lang,
+			now: state.now,
+			motion: state.motion ?? true,
+			state: state.wf ?? { cursor: 0, focus: "list" },
+		});
+		if (state.wfOut) state.wfOut.geometry = geometry;
+		return;
+	}
 
 	if (listLen === 0) {
 		const emptyMsg = pickLang(
@@ -2521,9 +2562,29 @@ function drawBottomBar(
 	const K = (key: keyof typeof TXT.keys) => pickLang(lang, TXT.keys[key]);
 	let hints: Hint[];
 	if (state.tasksOpen) {
-		hints = state.tasksDetailOpen
-			? [["Esc/q", K("backToList"), 0], ["↑↓", K("scroll"), 4]]
-			: [["Esc/k", K("backToMain"), 0], ["Tab/←→", K("switchTab"), 4], ["↑↓", K("select"), 4], ["Enter", K("details"), 4], ["q", K("close"), 2]];
+		if (state.tasksDetailOpen) {
+			hints = [["Esc/q", K("backToList"), 0], ["↑↓", K("scroll"), 4]];
+		} else if (state.tasksTab === "workflows") {
+			hints =
+				state.wf?.focus === "graph"
+					? [
+							["Esc", K("wfBackList"), 0],
+							["←→↑↓", K("wfMoveNode"), 4],
+							["Enter", K("wfNodeTask"), 4],
+							["z", K("wfDensity"), 3],
+							["q", K("close"), 2],
+						]
+					: [
+							["Esc/k", K("backToMain"), 0],
+							["Tab/←→", K("switchTab"), 4],
+							["↑↓", K("select"), 4],
+							["Enter", K("wfEnterGraph"), 4],
+							["z", K("wfDensity"), 3],
+							["q", K("close"), 2],
+						];
+		} else {
+			hints = [["Esc/k", K("backToMain"), 0], ["Tab/←→", K("switchTab"), 4], ["↑↓", K("select"), 4], ["Enter", K("details"), 4], ["q", K("close"), 2]];
+		}
 	} else if (state.detailId) {
 		const mode: DetailMode = state.detailMode ?? "log";
 		if (mode === "task_detail") {
@@ -2639,7 +2700,7 @@ function helpRows(lang: StewardLanguage = "en"): Array<[string, string]> {
 		["Tab / Shift+Tab", pickLang(lang, T.select)],
 		["Enter", pickLang(lang, T.enter)],
 		["k", pickLang(lang, T.tasks)],
-		["p", pickLang(lang, T.plans)],
+		["p / w", pickLang(lang, T.plans)],
 		["t", pickLang(lang, T.timeline)],
 		["f", pickLang(lang, T.filter)],
 		["r", pickLang(lang, T.replay)],

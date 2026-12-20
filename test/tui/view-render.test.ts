@@ -987,5 +987,5 @@ it("view/tasks-panel: tab sub-hints are judged whole against the real width (kee
 	expect(renderAt(exact).includes(hint), `exact fit (${exact} columns) must keep the sub-hint：\n${renderAt(exact)}`).toBeTruthy();
 	const short = renderAt(exact - 1);
 	expect(short.includes(hint), `1 column short (${exact - 1} columns) must drop the whole sub-hint：\n${short}`).toBeFalsy();
-	expect(short.includes("1-4 switch"), `dropping must not leave any partial fragment：\n${short}`).toBeFalsy();
+	expect(short.includes("1-5 ·"), `dropping must not leave any partial fragment：\n${short}`).toBeFalsy();
 });

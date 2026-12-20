@@ -177,7 +177,7 @@ export const TXT = {
 			zh: " 任务与等待树 · 在途 {n} · 等待 {m} · 计划 {p} · 历史 {h} ",
 		},
 		backToList: { en: " Esc back to list ", zh: " Esc 返回列表 " },
-		closePane: { en: " k/p/Esc close ", zh: " k/p/Esc 关闭 " },
+		closePane: { en: " k/p/w/Esc close ", zh: " k/p/w/Esc 关闭 " },
 		nodeStatus: { en: "{head} · status: {note}", zh: "{head} · 状态：{note}" },
 		relatedTask: { en: "Related task: {id}{title} ({from} {arrow} {to})", zh: "关联工单：{id}{title}（{from} {arrow} {to}）" },
 		noLinkedTask: {
@@ -214,7 +214,9 @@ export const TXT = {
 		tabShortWaiting: { en: "[2] Wait", zh: "[2] 等待" },
 		tabShortPlans: { en: "[3] Plans", zh: "[3] 计划" },
 		tabShortHistory: { en: "[4] History", zh: "[4] 历史" },
-		subHint: { en: "  Tab/←→/1-4 switch · ↑↓ move · Enter details", zh: "  Tab/←→/1-4 切换 · ↑↓ 移动 · Enter 详情" },
+		tabWorkflows: { en: " [5] Workflows ({n}) ", zh: " [5] 工作流 ({n}) " },
+		tabShortWorkflows: { en: "[5] Flows", zh: "[5] 工作流" },
+		subHint: { en: "  Tab/←→/1-5 · ↑↓ move · Enter", zh: "  Tab/←→/1-5 切换 · ↑↓ 移动 · Enter 详情" },
 		emptyInflight: {
 			en: "No in-flight or review-pending tasks · tasks assigned to boss show up here as a live parent/child tree",
 			zh: "当前没有在途或待验收任务 · 对 boss 派活后会在此按父子树形实时展示",
@@ -319,6 +321,11 @@ export const TXT = {
 		replay: { en: "replay", zh: "重放" },
 		paging: { en: "page", zh: "翻页" },
 		help: { en: "help", zh: "帮助" },
+		wfEnterGraph: { en: "graph", zh: "进入图" },
+		wfBackList: { en: "list", zh: "回列表" },
+		wfMoveNode: { en: "node", zh: "选节点" },
+		wfNodeTask: { en: "task", zh: "任务详情" },
+		wfDensity: { en: "density", zh: "密度" },
 	},
 	help: {
 		title: { en: " /steward view shortcuts ", zh: " /steward view 快捷键 " },
@@ -329,8 +336,14 @@ export const TXT = {
 		scroll: { en: "Vertical scroll (expanded timeline / move selection in the task pane)", zh: "纵向滚动（展开时间线 / 任务面板时移动选中项）" },
 		select: { en: "Cycle selection between boss and members; only their links light up", zh: "在 boss 与各成员间切换选中，只高亮与他相关的线" },
 		enter: { en: "Open the detail page of the selected node or task", zh: "打开选中者或选中任务的详情页" },
-		tasks: { en: "Tasks & wait tree: 1 tasks / 2 waiting / 3 plans / 4 history", zh: "任务与等待树：1 任务树 / 2 等待树 / 3 计划 / 4 历史树" },
-		plans: { en: "Jump to the plan tab (three-state step tree)", zh: "直达执行计划页签（三态步骤树）" },
+		tasks: {
+			en: "Task pane: 1 tasks / 2 waiting / 3 plans / 4 history / 5 workflows",
+			zh: "任务面板：1 任务 / 2 等待 / 3 计划 / 4 历史 / 5 工作流",
+		},
+		plans: {
+			en: "Jump to [3] Plans (step tree) or [5] Workflows (pipeline graph)",
+			zh: "直达 [3] 计划（步骤树）或 [5] 工作流（流水线图）",
+		},
 		timeline: {
 			en: "Timeline: 2 rows → half → hidden (detail: role tasks)",
 			zh: "时间线：2 行/半屏/隐藏（详情页切换角色任务）",

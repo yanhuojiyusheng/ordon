@@ -1,0 +1,226 @@
+/** Normalization of live + archived workflows (`src/tui/view/wf-snapshot.ts`) and stat-cached disk reads. */
+
+import { describe, expect, it } from "vitest";
+import { buildViewWorkflows, WF_HISTORY_LIMIT, wfProgress } from "../../src/tui/view/wf-snapshot.js";
+import {
+	archivedTopologyOf,
+	type GraphWorkflowHistoryRecord,
+	type GraphWorkflowRecord,
+} from "../../src/workflow/graph-model.js";
+import { appendWorkflowHistory, createWorkflowViewReader, mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
+import { freshProject } from "../helpers/fixture.js";
+
+const TEAM = {
+	members: {
+		w1: { name: "w1", codename: "Ada", role: "worker" as const, department: "eng", generation: 1, hiredAt: "", sessionFile: "" },
+		r1: { name: "r1", codename: "Lin", role: "reviewer" as const, department: "qa", generation: 1, hiredAt: "", sessionFile: "" },
+	},
+};
+
+function makeLive(id: string, patch: Partial<GraphWorkflowRecord> = {}): GraphWorkflowRecord {
+	const now = 1_700_000_000_000;
+	return {
+		version: 3,
+		id,
+		name: "cache refactor",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 2,
+		reworkCount: 1,
+		contributors: ["w1"],
+		worktreeId: id,
+		entryNodes: ["impl"],
+		outputNodes: ["review"],
+		status: "running",
+		nodes: {
+			impl: {
+				id: "impl",
+				kind: "agent",
+				state: "running",
+				pipe: "summary",
+				target: "pool-dev",
+				assignedMember: "w1",
+				goal: "Use token=ghp_1234567890abcdef1234567890abcdef1234 carefully",
+				writeScope: [{ dir: "src/cache" }],
+				taskId: "t-impl",
+				activations: 2,
+				enteredVia: "e3",
+				updatedAt: now + 50,
+			},
+			test: {
+				id: "test",
+				kind: "run",
+				state: "waiting",
+				pipe: "summary",
+				run: ["pnpm unit", "pnpm check"],
+				activations: 0,
+				updatedAt: now,
+			},
+			review: {
+				id: "review",
+				kind: "agent",
+				state: "waiting",
+				pipe: "summary",
+				target: "r1",
+				readOnly: true,
+				activations: 0,
+				updatedAt: now,
+			},
+		},
+		nodeOrder: ["impl", "test", "review"],
+		edges: [
+			{ id: "e0", from: "wf-upstream", to: "impl", when: "pass", back: false },
+			{ id: "e1", from: "impl", to: "test", when: "always", back: false },
+			{ id: "e2", from: "test", to: "review", when: "pass", back: false },
+			{ id: "e3", from: "review", to: "impl", when: "fail", max: 3, back: true },
+		],
+		edgeStates: {
+			e0: { token: "fired", runs: 1 },
+			e1: { token: "none", runs: 1 },
+			e2: { token: "none", runs: 0 },
+			e3: { token: "fired", runs: 1 },
+		},
+		edgeSeq: 4,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now + 50,
+		...patch,
+	};
+}
+
+describe("buildViewWorkflows", () => {
+	it("resolves codenames, adds external upstream nodes, binds startedAt, redacts secrets, and sorts live before archived", () => {
+		const running = makeLive("wf-run", { status: "running", updatedAt: 100 });
+		const blocked = makeLive("wf-blk", { status: "blocked", updatedAt: 300 });
+		const settle = makeLive("wf-set", { status: "awaiting_settlement", updatedAt: 200 });
+		const archivedWithTopo: GraphWorkflowHistoryRecord = {
+			version: 3,
+			id: "wf-old-topo",
+			name: "with topo",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: ["w1"],
+			status: "completed",
+			nodeCount: 3,
+			edgeCount: 4,
+			createdAt: 10,
+			finishedAt: 500,
+			nodeSummary: [
+				{ id: "impl", kind: "agent", state: "done", assignedMember: "w1", taskId: "t-old", activations: 1 },
+				{ id: "test", kind: "run", state: "passed", activations: 1 },
+				{ id: "review", kind: "agent", state: "passed", assignedMember: "r1", verdict: "pass", activations: 1 },
+			],
+			topology: archivedTopologyOf(running),
+		};
+		const archivedLegacy: GraphWorkflowHistoryRecord = {
+			version: 3,
+			id: "wf-old-legacy",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			status: "cancelled",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: 10,
+			finishedAt: 400,
+			reason: "superseded",
+			nodeSummary: [{ id: "step", kind: "agent", state: "cancelled", assignedMember: "r1", activations: 1 }],
+		};
+
+		const list = buildViewWorkflows(
+			{ live: [settle, blocked, running], history: [archivedLegacy, archivedWithTopo] },
+			TEAM,
+			[{ taskId: "t-impl", startedAt: 1_700_000_000_010, createdAt: 1_700_000_000_000 }],
+		);
+		expect(list.map((w) => w.id)).toEqual(["wf-run", "wf-blk", "wf-set", "wf-old-topo", "wf-old-legacy"]);
+
+		const live = list[0]!;
+		expect(live.contributors).toEqual(["Ada"]);
+		// External upstream ref is synthesized as an `external` node so its edge has both endpoints.
+		expect(live.nodes[0]).toMatchObject({ id: "wf-upstream", kind: "external", state: "external" });
+		const impl = live.nodes.find((n) => n.id === "impl")!;
+		expect(impl.label).toBe("Ada");
+		expect(impl.role).toBe("worker");
+		expect(impl.writeScope).toEqual(["src/cache"]);
+		expect(impl.startedAt).toBe(1_700_000_000_010);
+		expect(impl.enteredVia).toBe("review");
+		expect(impl.goal).not.toContain("ghp_1234567890abcdef");
+		expect(live.nodes.find((n) => n.id === "test")?.label).toBe("$ pnpm unit (+1)");
+		expect(wfProgress(live)).toEqual({ done: 0, total: 3 }); // external node excluded
+
+		const withTopo = list[3]!;
+		expect(withTopo.live).toBe(false);
+		expect(withTopo.hasTopology).toBe(true);
+		expect(withTopo.edges).toHaveLength(4);
+		expect(wfProgress(withTopo)).toEqual({ done: 3, total: 3 });
+
+		const legacy = list[4]!;
+		expect(legacy.hasTopology).toBe(false);
+		expect(legacy.edges).toEqual([]);
+		expect(legacy.reason).toBe("superseded");
+	});
+
+	it("caps archived workflows at WF_HISTORY_LIMIT keeping the newest", () => {
+		const history: GraphWorkflowHistoryRecord[] = [];
+		for (let i = 0; i < WF_HISTORY_LIMIT + 10; i += 1) {
+			history.push({
+				version: 3,
+				id: `wf-${i}`,
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				contributors: [],
+				status: "completed",
+				nodeCount: 1,
+				edgeCount: 0,
+				createdAt: i,
+				finishedAt: 1_000 + i,
+				nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1 }],
+			});
+		}
+		const list = buildViewWorkflows({ live: [], history }, TEAM, []);
+		expect(list).toHaveLength(WF_HISTORY_LIMIT);
+		expect(list[0]?.id).toBe(`wf-${WF_HISTORY_LIMIT + 9}`);
+	});
+
+	it("createWorkflowViewReader caches unchanged files by stat and picks up disk writes", () => {
+		const { paths } = freshProject("wf-view-reader");
+		const read = createWorkflowViewReader(paths);
+		expect(read()).toEqual({ live: [], history: [] });
+
+		const liveWf = makeLive("wf-live-1");
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			ledger.workflows[liveWf.id] = liveWf;
+			markDirty();
+		});
+		const first = read();
+		expect(first.live.map((w) => w.id)).toEqual(["wf-live-1"]);
+		// Second call with unchanged files returns the cached array reference.
+		const second = read();
+		expect(second.live).toBe(first.live);
+
+		appendWorkflowHistory(paths, {
+			version: 3,
+			id: "wf-hist-1",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			status: "completed",
+			nodeCount: 1,
+			edgeCount: 0,
+			createdAt: 1,
+			finishedAt: 2,
+			nodeSummary: [],
+		});
+		const third = read();
+		expect(third.history.map((h) => h.id)).toEqual(["wf-hist-1"]);
+	});
+});

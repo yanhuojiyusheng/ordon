@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { createWorkflowViewReader } from "../workflow/graph-store.js";
 import {
 	agentFile,
 	bossBufferFile,
@@ -1153,6 +1154,17 @@ export default function (pi: ExtensionAPI) {
 		bossWakingTimer.unref();
 	};
 
+	// One stat-cached reader per team ledger path: `getSource()` rebuilds the source every frame, the cache must outlive it.
+	const workflowReaders = new Map<string, ReturnType<typeof createWorkflowViewReader>>();
+	const workflowReaderOf = (rt: StewardRuntime) => {
+		let reader = workflowReaders.get(rt.paths.workflows);
+		if (!reader) {
+			reader = createWorkflowViewReader(rt.paths);
+			workflowReaders.set(rt.paths.workflows, reader);
+		}
+		return reader;
+	};
+
 	const snapshotSourceOf = (rt: StewardRuntime): SnapshotSource => ({
 		cwd: rt.cwd,
 		teamRoot: rt.paths.root,
@@ -1171,6 +1183,7 @@ export default function (pi: ExtensionAPI) {
 		pendingTasks: () => rt.pendingTaskSummaries(),
 		inFlightTasks: (worktreeBranches) => rt.inFlightTasks(worktreeBranches),
 		taskHistory: () => rt.taskHistory(),
+		workflows: () => workflowReaderOf(rt)(),
 		waitingTargets: () => rt.waitingTargetsMap(),
 		resolveMemberModel: (member) => rt.resolvedModelOf(member),
 		memberSessionPath: (name) => {

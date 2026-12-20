@@ -13,6 +13,7 @@ import type {
 	ViewTaskHistoryItem,
 	ViewTaskItem,
 } from "./types.js";
+import { buildViewWorkflows, type RawWorkflows } from "./wf-snapshot.js";
 
 /** Narrow interface for reading the visualization snapshot from the runtime (so unit tests can build a stub directly). */
 export interface SnapshotSource {
@@ -31,6 +32,8 @@ export interface SnapshotSource {
 	pendingTasks(): Map<string, { target: string; text: string; assigner?: string }>;
 	inFlightTasks?(worktreeBranches: ReadonlyMap<string, string>): ViewTaskItem[];
 	taskHistory?(): ViewTaskHistoryItem[];
+	/** Live workflow ledger + archived workflow records (the adapter caches by file mtime). */
+	workflows?(): RawWorkflows;
 	waitingTargets?(): Map<string, string[]>;
 	resolveMemberModel?(member: Member): { model?: string; thinkingLevel?: string };
 	memberSessionPath?(name: string): string | undefined;
@@ -329,6 +332,8 @@ export function buildViewSnapshot(
 				};
 			});
 	const taskHistory: ViewTaskHistoryItem[] = source.taskHistory?.() ?? [];
+	const rawWorkflows = source.workflows?.();
+	const workflows = rawWorkflows ? buildViewWorkflows(rawWorkflows, team, tasks) : [];
 
 	const bossPlan = planByTarget.get("boss");
 	const bossWithExtras = {
@@ -354,6 +359,7 @@ export function buildViewSnapshot(
 		assignLinks,
 		tasks,
 		taskHistory,
+		workflows,
 		unreadWhileClosed: feed.unreadWhileClosed,
 	};
 }

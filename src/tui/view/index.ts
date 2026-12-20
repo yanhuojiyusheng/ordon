@@ -90,6 +90,38 @@ export type {
 	ViewSnapshot,
 	ViewTaskHistoryItem,
 	ViewTaskItem,
+	ViewWfEdge,
+	ViewWfNode,
+	ViewWfNodeState,
+	ViewWorkflow,
 	VizEvent,
 } from "./types.js";
+export { drawWorkflowGraph, routeCells, wfClock, wfEdgeStyle, wfNodeVisual, wfStateWord, type WfDrawOptions, type WfNodeVisual } from "./wf-draw.js";
+export {
+	layoutWorkflowGraph,
+	WF_CARD_H,
+	WF_CARD_MAX_W,
+	WF_CARD_MIN_W,
+	WF_EXIT_TAIL_W,
+	wfNavigate,
+	wfPillText,
+	wfStateIcon,
+	type WfDensity,
+	type WfEdgeRoute,
+	type WfGraphLayout,
+	type WfNodeBox,
+	type WfPoint,
+} from "./wf-layout.js";
+export {
+	defaultWfNode,
+	drawWorkflowsPane,
+	resolveWfDensity,
+	wfStatusIcon,
+	wfStatusStyle,
+	workflowSelectedTaskId,
+	type WfFocus,
+	type WfPaneGeometry,
+	type WfPaneState,
+} from "./wf-pane.js";
+export { buildViewWorkflows, WF_HISTORY_LIMIT, wfProgress, type RawWorkflows } from "./wf-snapshot.js";
 export { emptyScreen, StewardViewComponent, StewardViewController, type ViewHostBridge } from "./view.js";

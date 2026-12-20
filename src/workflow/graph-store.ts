@@ -426,3 +426,38 @@ export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">
 		return [];
 	}
 }
+
+/**
+ * Read-only, stat-cached reader of the live ledger and the archive for display surfaces (`/steward view`):
+ * each file is re-parsed only when its `mtimeMs`/`size` changes, so a 20fps render loop never re-reads unchanged JSON.
+ * Corrupt ledgers degrade to an empty list (non-strict read); never writes.
+ */
+export function createWorkflowViewReader(
+	paths: Pick<StewardPaths, "workflows" | "workflowHistory">,
+): () => { live: GraphWorkflowRecord[]; history: GraphWorkflowHistoryRecord[] } {
+	const stamp = (file: string): string => {
+		try {
+			const st = statSync(file);
+			return `${st.mtimeMs}:${st.size}`;
+		} catch {
+			return "missing";
+		}
+	};
+	let liveStamp = "";
+	let historyStamp = "";
+	let live: GraphWorkflowRecord[] = [];
+	let history: GraphWorkflowHistoryRecord[] = [];
+	return () => {
+		const ls = stamp(paths.workflows);
+		if (ls !== liveStamp) {
+			liveStamp = ls;
+			live = ls === "missing" ? [] : Object.values(readWorkflowLedger(paths).workflows);
+		}
+		const hs = stamp(paths.workflowHistory);
+		if (hs !== historyStamp) {
+			historyStamp = hs;
+			history = hs === "missing" ? [] : readWorkflowHistory(paths);
+		}
+		return { live, history };
+	};
+}

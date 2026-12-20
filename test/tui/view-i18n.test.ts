@@ -172,14 +172,15 @@ function textOf(lang: "en" | "zh" | undefined, state: Partial<RenderState> = {},
 }
 
 /** Human-visible tab bar: every label is asserted verbatim on its own, so a one-letter edit turns the suite red. */
-it("view/i18n: exact en tab-bar titles (4 tabs + sub-hint + panel title)", () => {
+it("view/i18n: exact en tab-bar titles (5 tabs + sub-hint + panel title)", () => {
 	expect(textOf(undefined, TASKS_INFLIGHT).includes(" [1] Tasks (1) "), "en tab 1 should read exactly ` [1] Tasks (n) `").toBeTruthy();
 	expect(textOf(undefined, TASKS_WAITING).includes(" [2] Waiting (1) "), "en tab 2 should read exactly ` [2] Waiting (n) `").toBeTruthy();
 	expect(textOf(undefined, TASKS_PLANS).includes(" [3] Plans (0) "), "en tab 3 should read exactly ` [3] Plans (n) `").toBeTruthy();
 	expect(textOf(undefined, TASKS_HISTORY, HISTORY_EXTRA).includes(" [4] History (1) "), "en tab 4 should read exactly ` [4] History (n) `").toBeTruthy();
+	expect(textOf(undefined, TASKS_INFLIGHT).includes(" [5] Workflows (0) "), "en tab 5 should read exactly ` [5] Workflows (n) `").toBeTruthy();
 	expect(
-		textOf(undefined, TASKS_INFLIGHT).includes("  Tab/←→/1-4 switch · ↑↓ move · Enter details"),
-		"en tab-bar sub-hint must be verbatim `  Tab/←→/1-4 switch · ↑↓ move · Enter details`",
+		textOf(undefined, TASKS_INFLIGHT).includes("  Tab/←→/1-5 · ↑↓ move · Enter"),
+		"en tab-bar sub-hint must be verbatim `  Tab/←→/1-5 · ↑↓ move · Enter`",
 	).toBeTruthy();
 	expect(
 		textOf(undefined, TASKS_HISTORY, HISTORY_EXTRA).includes(" Tasks & wait tree · in-flight 1 · waiting 1 · plans 0 · history 1 "),

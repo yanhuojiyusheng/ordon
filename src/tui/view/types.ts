@@ -83,7 +83,7 @@ export type VizEvent =
 export type ViewFilter = "all" | "no-system" | "work" | "selected";
 export type TimelineMode = "compact" | "expanded" | "hidden";
 export type SizeMode = "wide" | "standard" | "compact" | "list";
-export type TasksTab = "inflight" | "waiting" | "plans" | "history";
+export type TasksTab = "inflight" | "waiting" | "plans" | "history" | "workflows";
 export type DetailMode = "log" | "tasks" | "task_detail";
 export type ViewTaskItem = InFlightTaskRecord;
 export type ViewTaskHistoryItem = TaskHistoryRecord;
@@ -268,6 +268,8 @@ export interface ViewSnapshot {
 	tasks: ViewTaskItem[];
 	/** Historical closed or stopped task records (newest first, persisted locally). */
 	taskHistory: ViewTaskHistoryItem[];
+	/** Live workflows first (running → blocked → awaiting settlement), then archived ones newest first. */
+	workflows?: ViewWorkflow[];
 	unreadWhileClosed: number;
 }
 
