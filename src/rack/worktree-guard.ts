@@ -935,6 +935,8 @@ function inspectShellCommand(
 			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
 			if (SHELL_BINARIES.has(cmd) && depth < 4) {
 				const parsed = parseShellArgs(rest, cmd);
+				// `pwsh -EncodedCommand` (and its abbreviations) carries an opaque payload; fail closed.
+				if (parsed.encodedCommand) return true;
 				if (parsed.commandString) {
 					const { word: payload } = parsed.commandString;
 					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the

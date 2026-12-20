@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 
 import {
+	checkWorktreeToolCall,
+	containsCrossWorktreeWriteCommand,
 	containsGitStashCommand,
 	containsRawGitWorktreeMutateCommand,
 	containsWorktreeDepInstallCommand,
@@ -230,6 +232,51 @@ it("worktree-guard: pwsh `-Command -` reads an unknown stdin payload and must fa
 	for (const command of ["pwsh -Command 'git status'", "pwsh -c 'pnpm test'", "pwsh -NoProfile -Command 'git status'"]) {
 		expect(containsGitStashCommand(command), `literal pwsh command must not misblock stash: ${command}`).toBe(false);
 		expect(containsWorktreeDepInstallCommand(command), `literal pwsh command must not misblock install: ${command}`).toBe(false);
+	}
+});
+
+it("worktree-guard: pwsh -EncodedCommand and abbreviations fail closed for every guard", () => {
+	const encodedCommands = [
+		"pwsh -EncodedCommand Z2l0IHN0YXNo",
+		"pwsh -enc Z2l0IHN0YXNo",
+		"pwsh -ec Z2l0IHN0YXNo",
+		"pwsh -e Z2l0IHN0YXNo",
+		"pwsh -ENCODEDCOMMAND Z2l0IHN0YXNo",
+		"pwsh -EncodedCommand:Z2l0IHN0YXNo",
+		"powershell -NoProfile -enc Z2l0IHN0YXNo",
+	];
+	for (const command of encodedCommands) {
+		expect(containsGitStashCommand(command), `encoded stash must block: ${command}`).toBe(true);
+		expect(containsWorktreeDepInstallCommand(command), `encoded dep install must block: ${command}`).toBe(true);
+		expect(containsCrossWorktreeWriteCommand(command, process.cwd()), `encoded cross-wt write must block: ${command}`).toBe(
+			true,
+		);
+		expect(containsRawGitWorktreeMutateCommand(command, process.cwd()), `encoded raw git worktree must block: ${command}`).toBe(
+			true,
+		);
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command } },
+				process.cwd(),
+				{ isolated: true, repoRoot: process.cwd(), role: "worker" },
+			),
+			`checkWorktreeToolCall must block encoded command: ${command}`,
+		).toBeDefined();
+	}
+	for (const command of [
+		"pwsh -ExecutionPolicy Bypass -File script.ps1",
+		"powershell -ExecutionPolicy Bypass -File script.ps1",
+		"pwsh -Command 'git status'",
+		"pwsh -NoProfile -Command 'pnpm test'",
+	]) {
+		expect(containsGitStashCommand(command), `safe pwsh command must not block stash: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `safe pwsh command must not block install: ${command}`).toBe(false);
+		expect(containsCrossWorktreeWriteCommand(command, process.cwd()), `safe pwsh command must not block cross-wt: ${command}`).toBe(
+			false,
+		);
+		expect(containsRawGitWorktreeMutateCommand(command, process.cwd()), `safe pwsh command must not block raw git worktree: ${command}`).toBe(
+			false,
+		);
 	}
 });
 
