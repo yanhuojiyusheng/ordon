@@ -3142,7 +3142,8 @@ function tokensMutateForeignFiles(
 				continue;
 			}
 			if (!endOpts && arg.startsWith("-") && arg !== "-") {
-				if (arg === "-f" || arg === "--prefix") {
+				const prefixMatch = matchLongOptionPrefix(arg, "--prefix", 4);
+				if (arg === "-f" || (prefixMatch.matched && prefixMatch.takesNext)) {
 					const next = rest[i + 1];
 					if (next === undefined) continue;
 					const resolved = resolveWordText(raw?.[i + 1], next, ctx);
@@ -3151,10 +3152,10 @@ function tokensMutateForeignFiles(
 					i += 1;
 					continue;
 				}
-				if (arg.startsWith("--prefix=") || (arg.startsWith("-f") && arg.length > 2)) {
+				if ((prefixMatch.matched && !prefixMatch.takesNext) || (arg.startsWith("-f") && arg.length > 2)) {
 					const resolved = resolveWordText(raw?.[i], arg, ctx);
 					if (resolved === undefined) return true;
-					const target = arg.startsWith("--prefix=") ? resolved.slice("--prefix=".length) : resolved.slice(2);
+					const target = prefixMatch.matched ? resolved.slice(arg.indexOf("=") + 1) : resolved.slice(2);
 					if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 					continue;
 				}
@@ -3308,7 +3309,8 @@ function tokensMutateForeignFiles(
 					continue;
 				}
 				if (arg.startsWith("--suffix=")) continue;
-				if (arg === "-p" || arg === "--tmpdir") {
+				const tmpdirMatch = matchLongOptionPrefix(arg, "--tmpdir", 4);
+				if (arg === "-p" || (tmpdirMatch.matched && tmpdirMatch.takesNext)) {
 					const next = rest[i + 1];
 					if (next !== undefined) {
 						const resolved = resolveWordText(raw?.[i + 1], next, ctx);
@@ -3318,12 +3320,12 @@ function tokensMutateForeignFiles(
 					}
 					continue;
 				}
-				if (arg.startsWith("--tmpdir=")) {
+				if (tmpdirMatch.matched && !tmpdirMatch.takesNext) {
 					const resolved = resolveWordText(raw?.[i], arg, ctx);
 					if (resolved === undefined) return true;
 					if (
 						isForeignRepoPath(
-							resolved.slice("--tmpdir=".length),
+							resolved.slice(arg.indexOf("=") + 1),
 							currentCwd,
 							baseCwd,
 							repoRoot,
@@ -4039,9 +4041,38 @@ interface ParsedCommandArgs {
 	positionals: ResolvedOptionTarget[];
 }
 
+const UNIQ_LONG_OPTION_PREFIX_MIN = new Map<string, number>([
+	["--skip-fields", 8],
+	["--skip-chars", 8],
+	["--check-chars", 4],
+]);
+const ICONV_LONG_OPTION_PREFIX_MIN = new Map<string, number>([
+	["--from-code", 3],
+	["--to-code", 3],
+	["--output", 3],
+]);
+const SHUF_LONG_OPTION_PREFIX_MIN = new Map<string, number>([
+	["--input-range", 3],
+	["--head-count", 5],
+	["--output", 3],
+	["--random-source", 11],
+]);
+const TREE_LONG_OPTION_PREFIX_MIN = new Map<string, number>([["--output", 3]]);
+
+function resolveLongOptionPrefix(
+	name: string,
+	prefixMinimums: ReadonlyMap<string, number>,
+): string | undefined {
+	for (const [canonical, minPrefixLength] of prefixMinimums) {
+		if (matchLongOptionPrefixName(name, canonical, minPrefixLength)) return canonical;
+	}
+	return undefined;
+}
+
 const UNIQ_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["f", "s", "w"]),
 	longValueOpts: new Set(["--skip-fields", "--skip-chars", "--check-chars"]),
+	resolveLongOption: (name) => resolveLongOptionPrefix(name, UNIQ_LONG_OPTION_PREFIX_MIN),
 };
 const XXD_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["c", "g", "l", "n", "o", "R", "s"]),
@@ -4049,14 +4080,17 @@ const XXD_OPTION_SPEC: CommandOptionSpec = {
 const ICONV_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["f", "t", "o"]),
 	longValueOpts: new Set(["--from-code", "--to-code", "--output"]),
+	resolveLongOption: (name) => resolveLongOptionPrefix(name, ICONV_LONG_OPTION_PREFIX_MIN),
 };
 const SHUF_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["i", "n", "o"]),
 	longValueOpts: new Set(["--input-range", "--head-count", "--output", "--random-source"]),
+	resolveLongOption: (name) => resolveLongOptionPrefix(name, SHUF_LONG_OPTION_PREFIX_MIN),
 };
 const TREE_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["o", "P", "I", "L", "H", "T"]),
 	longValueOpts: new Set(["--output"]),
+	resolveLongOption: (name) => resolveLongOptionPrefix(name, TREE_LONG_OPTION_PREFIX_MIN),
 };
 const GPG_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["o", "r", "u", "z", "R"]),

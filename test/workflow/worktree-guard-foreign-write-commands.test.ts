@@ -934,3 +934,57 @@ describe("worktree-guard: git long-option abbreviation and separate-git-dir guar
 		}
 	});
 });
+
+describe("worktree-guard: GNU getopt_long prefixes for iconv/shuf/uniq/csplit/mktemp/tree", () => {
+	it("blocks abbreviated foreign outputs and avoids false positives", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`iconv --out="${repo}/out.txt" local.txt`,
+			`iconv --outp="${repo}/out.txt" local.txt`,
+			`iconv --out "${repo}/out.txt" local.txt`,
+			`shuf --out="${repo}/out.txt" local.txt`,
+			`shuf --outp="${repo}/out.txt" local.txt`,
+			`shuf --out "${repo}/out.txt" local.txt`,
+			`uniq --skip-f 1 local.txt "${repo}/out.txt"`,
+			`uniq --skip-c 1 local.txt "${repo}/out.txt"`,
+			`uniq --ch 2 local.txt "${repo}/out.txt"`,
+			`csplit c.txt '/--/' --pre="${repo}/part-"`,
+			`csplit c.txt '/--/' --pre "${repo}/part-"`,
+			`mktemp --tmpd="${repo}"`,
+			`mktemp --tmp="${repo}"`,
+			`tree --o="${repo}/out.html"`,
+			`tree --ou="${repo}/out.html"`,
+			`tree --out="${repo}/out.html"`,
+			`cd "${repo}" && tree --out=out.html`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected GNU prefix foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`uniq --skip-f 1 "${repo}/src/a.ts" local.txt`,
+			`uniq --skip-c 1 "${repo}/src/a.ts" local.txt`,
+			`uniq --ch 2 "${repo}/src/a.ts" local.txt`,
+			`cd "${repo}" && uniq --skip-f 1 local.txt`,
+			`iconv --out local.txt -f UTF-8 "${repo}/src/a.ts"`,
+			`iconv --out=local.txt -f UTF-8 "${repo}/src/a.ts"`,
+			`shuf --out local.txt "${repo}/src/a.ts"`,
+			`shuf --out=local.txt "${repo}/src/a.ts"`,
+			`csplit local.txt '/--/' --pre=part-`,
+			`csplit local.txt '/--/' --pre part-`,
+			`mktemp --tmpd=/tmp`,
+			`tree --out=local.html`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local/read-only GNU prefix command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
