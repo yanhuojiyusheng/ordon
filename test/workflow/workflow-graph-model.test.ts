@@ -121,6 +121,43 @@ describe("v3 edge parser & connected component compiler", () => {
 		).toThrow(/"owner" cannot appear in output/);
 	});
 
+	it("rejects prototype-polluting node ids and edge endpoints with clear validation errors", () => {
+		for (const reservedId of ["__proto__", "constructor", "prototype"]) {
+			let error: unknown;
+			try {
+				compileWorkflowComponents({ nodes: { [reservedId]: { run: ["echo ok"] } } }, compileOpts());
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeInstanceOf(Error);
+			const message = (error as Error).message;
+			expect(message).toMatch(new RegExp(`Invalid node id "${reservedId}"`));
+			expect(message).toMatch(/reserved/);
+			expect(message).not.toMatch(/Duplicate node id|TypeError/);
+		}
+
+		for (const edges of ["a -> __proto__", { from: "a", to: "__proto__" }, "a -> constructor", "prototype -> a"] as const) {
+			let error: unknown;
+			try {
+				compileWorkflowComponents({ nodes: { a: { run: ["echo ok"] } }, edges: [edges] }, compileOpts());
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBeInstanceOf(Error);
+			const message = (error as Error).message;
+			expect(message).toMatch(/Invalid node id/);
+			expect(message).toMatch(/reserved/);
+			expect(message).not.toMatch(/Duplicate node id|TypeError/);
+		}
+
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { a: { run: ["echo ok"] } }, output: ["__proto__"] },
+				compileOpts(),
+			),
+		).toThrow(/Invalid node id "__proto__".*reserved/);
+	});
+
 	it("splits disjoint connected components into independent pipelines in declaration order", () => {
 		const comps = compileWorkflowComponents(
 			{

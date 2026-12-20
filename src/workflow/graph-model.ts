@@ -24,6 +24,7 @@ import { parseWriteScopeShorthand, type WriteScopeEntry } from "./brief.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 
 export const FORBIDDEN_OWNER_ENDPOINT = "owner";
+const RESERVED_NODE_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
 export const GRAPH_NODE_KINDS = ["agent", "run"] as const;
 export type GraphNodeKind = (typeof GRAPH_NODE_KINDS)[number];
@@ -472,8 +473,13 @@ function suggest(name: string, candidates: readonly string[]): string {
 	return best && bestDist <= 2 ? ` Did you mean "${best}"?` : "";
 }
 
-function validateNodeId(id: string): string {
+export function validateNodeId(id: string): string {
 	const clean = id.trim();
+	if (RESERVED_NODE_IDS.has(clean)) {
+		throw new Error(
+			`Invalid node id "${id}": "${clean}" is a reserved JavaScript prototype property name and cannot be used in workflow definitions.`,
+		);
+	}
 	if (clean === FORBIDDEN_OWNER_ENDPOINT) {
 		throw new Error(
 			`"${FORBIDDEN_OWNER_ENDPOINT}" is forbidden in workflow definitions; workflows start at entry nodes and return to you automatically.`,
@@ -980,7 +986,7 @@ export function compileWorkflowComponents(
 	if (entries.length === 0) {
 		throw new Error("Workflow requires at least one node.");
 	}
-	const nodes: Record<string, GraphNodeRecord> = {};
+	const nodes: Record<string, GraphNodeRecord> = Object.create(null);
 	const nodeOrder: string[] = [];
 	for (const [rawId, def] of entries) {
 		const id = validateNodeId(rawId);
@@ -998,6 +1004,7 @@ export function compileWorkflowComponents(
 			if (outId === FORBIDDEN_OWNER_ENDPOINT) {
 				throw new Error(`"${FORBIDDEN_OWNER_ENDPOINT}" cannot appear in output; list actual node id(s).`);
 			}
+			validateNodeId(outId);
 			if (!nodes[outId]) {
 				throw new Error(`Unknown output node "${outId}".${suggest(outId, nodeOrder)}`);
 			}
@@ -1022,26 +1029,28 @@ export function compileWorkflowComponents(
 				`Edge "${label}": "${FORBIDDEN_OWNER_ENDPOINT}" is forbidden in edges — workflows start at entry nodes and return automatically at exit nodes.`,
 			);
 		}
-		if (!nodes[p.to]) {
-			throw new Error(`Edge "${label}" references unknown target "${p.to}".${suggest(p.to, nodeOrder)}`);
+		const fromId = validateNodeId(p.from);
+		const toId = validateNodeId(p.to);
+		if (!nodes[toId]) {
+			throw new Error(`Edge "${label}" references unknown target "${toId}".${suggest(toId, nodeOrder)}`);
 		}
-		const fromNode = nodes[p.from];
-		if (!fromNode && !ctx.resolveExternalWf?.(p.from)) {
-			throw new Error(`Edge "${label}" references unknown source "${p.from}".${suggest(p.from, nodeOrder)}`);
+		const fromNode = nodes[fromId];
+		if (!fromNode && !ctx.resolveExternalWf?.(fromId)) {
+			throw new Error(`Edge "${label}" references unknown source "${fromId}".${suggest(fromId, nodeOrder)}`);
 		}
 		const whenRaw = p.when ?? defaultWhen(fromNode);
 		if (!OUTCOME_SET.has(whenRaw)) {
 			throw new Error(`Edge "${label}": "${whenRaw}" is not valid; use always | pass | fail.`);
 		}
 		const when = whenRaw as GraphEdgeOutcome;
-		const key = `${p.from}|${p.to}|${when}`;
+		const key = `${fromId}|${toId}|${when}`;
 		if (seenKey.has(key)) continue;
 		seenKey.add(key);
 		seq += 1;
 		allEdges.push({
 			id: `e${seq}`,
-			from: p.from,
-			to: p.to,
+			from: fromId,
+			to: toId,
 			when,
 			...(p.max !== undefined ? { max: p.max } : {}),
 			...(p.pipe ? { pipe: p.pipe } : {}),

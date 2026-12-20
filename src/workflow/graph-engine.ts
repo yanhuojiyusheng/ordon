@@ -48,6 +48,7 @@ import { type DeliverableVerdict, resolveReviewVerdict } from "./deliverable.js"
 import {
 	compileWorkflowComponents,
 	edgeMatchesOutcome,
+	validateNodeId,
 	type CompiledComponent,
 	type GraphEdge,
 	type GraphEdgeState,
@@ -1735,9 +1736,15 @@ function canonicalizeNodes(
 	nodes: Record<string, GraphNodeInput>,
 	overrideManager = false,
 ): { ok: true; nodes: Record<string, GraphNodeInput>; readOnlyTargets: Set<string> } | { ok: false; message: string } {
-	const out: Record<string, GraphNodeInput> = {};
+	const out: Record<string, GraphNodeInput> = Object.create(null);
 	const readOnlyTargets = new Set<string>();
-	for (const [id, def] of Object.entries(nodes)) {
+	for (const [rawId, def] of Object.entries(nodes)) {
+		let id: string;
+		try {
+			id = validateNodeId(rawId);
+		} catch (error) {
+			return { ok: false, message: (error as Error).message };
+		}
 		const cloned = { ...def };
 		if (cloned.target) {
 			const resolved = resolveTargetInScope(team, actor, ownerDepartment, cloned.target, overrideManager);
@@ -1819,6 +1826,10 @@ export async function createWfForHost(
 
 	let req: ReturnType<typeof normalizeCreateWfRequest>;
 	try {
+		const rawNodes = (rawParams as { nodes?: unknown }).nodes;
+		if (rawNodes && typeof rawNodes === "object" && !Array.isArray(rawNodes)) {
+			for (const id of Object.keys(rawNodes)) validateNodeId(id);
+		}
 		req = normalizeCreateWfRequest(rawParams, { allowBossRoot: actor === "boss" });
 	} catch (error) {
 		return { ok: false, message: `Refused: ${(error as Error).message}` };
