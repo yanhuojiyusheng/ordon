@@ -413,6 +413,18 @@ export interface StewardConfig {
 		/** Force plain ASCII symbols for terminals with incomplete fonts. */
 		ascii?: boolean;
 	};
+	/** Optional process-level rack child config (applied when spawning or respawning rack child processes). */
+	rack?: RackConfig;
+}
+
+/** Process-level rack child configuration (mechanism-only, never bound to a specific domain tool). */
+export interface RackConfig {
+	/**
+	 * Environment variables injected into rack child processes (`string` sets, `null` unsets an inherited or
+	 * upper-layer variable). Protected kernel invariants (`PI_STEWARD_IN_RACK`, `PI_STEWARD_HOST_SDK`) cannot be
+	 * overridden. Takes effect for newly spawned or respawned rack processes.
+	 */
+	env?: Record<string, string | null>;
 }
 
 /** Context compaction strategy for member sessions (does not affect the foreground boss). */

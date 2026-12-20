@@ -92,6 +92,8 @@ export interface HostOptions {
 	readonlySandbox?: boolean;
 	/** Context compaction config for member sessions (whether to load billion-context and the Pi native compaction cap). */
 	memberCompaction?: MemberCompactionSpec;
+	/** User-configured environment overrides injected into newly spawned rack child processes (`null` unsets). */
+	rackEnv?: Record<string, string | null>;
 	/** Non-fatal state warnings (e.g. a member's old isolation directory became invalid and was fallen back from), forwarded by the host to the foreground. */
 	onWarning?: (message: string) => void;
 	/**
@@ -403,11 +405,14 @@ export function resolveHostCodingAgentEntry(
  * but a single rack process hosts `rackSize` (6 by default) members; when `PI_CODEMODE_MAX_WORKERS` is not explicitly configured,
  * automatically pass through `max(2, rackSize)` so concurrent slow scripts in one rack do not starve each other.
  */
+const RACK_SPAWN_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const PROTECTED_SPAWN_ENV_KEYS = new Set(["PI_STEWARD_IN_RACK", "PI_STEWARD_HOST_SDK"]);
+
 export function rackSpawnEnv(
 	rackSize: number,
 	baseEnv: NodeJS.ProcessEnv = process.env,
 	entryScript: string | undefined = process.argv[1],
-	options: { allowBili?: boolean } = {},
+	options: { allowBili?: boolean; rackEnv?: Record<string, string | null> } = {},
 ): NodeJS.ProcessEnv {
 	const existing = baseEnv.PI_CODEMODE_MAX_WORKERS;
 	const parsed = existing !== undefined ? Number(existing) : Number.NaN;
@@ -436,20 +441,30 @@ export function rackSpawnEnv(
 	const env: NodeJS.ProcessEnv = {
 		...baseEnv,
 		PI_CODEMODE_MAX_WORKERS: String(workers),
-		// Prevent the rack child from recursively loading pi-steward itself when it loads user global extensions.
-		PI_STEWARD_IN_RACK: "1",
 		// Headless rack children have no TTY: disable interactive git editors and credential prompts so commands like
 		// `git rebase --continue` never launch vim/nano and hang until the idle timeout (command-local env prefixes still override).
 		GIT_EDITOR: "true",
 		GIT_SEQUENCE_EDITOR: "true",
 		GIT_TERMINAL_PROMPT: "0",
-		// Forward the host `pi` process's SDK entry so member racks stay version-aligned with Boss.
-		...(hostSdk ? { PI_STEWARD_HOST_SDK: hostSdk } : {}),
 		// Fallback for Node 24+ native fetch when HTTP(S)_PROXY is set (complementing Pi's configureHttpDispatcher in rack.ts).
 		...(enableNodeEnvProxy ? { NODE_USE_ENV_PROXY: "1" } : {}),
 		// Undici's EnvHttpProxyAgent does not expand Clash-style `127.*` wildcards; ensure explicit loopback entries bypass the proxy.
 		...(normalizedNoProxy !== undefined ? { NO_PROXY: normalizedNoProxy, no_proxy: normalizedNoProxy } : {}),
 	};
+	if (options.rackEnv) {
+		for (const [key, value] of Object.entries(options.rackEnv)) {
+			if (!RACK_SPAWN_ENV_KEY_RE.test(key) || PROTECTED_SPAWN_ENV_KEYS.has(key)) continue;
+			if (value === null) {
+				delete env[key];
+			} else if (typeof value === "string" && !value.includes("\0")) {
+				env[key] = value;
+			}
+		}
+	}
+	// Protected kernel invariants are enforced AFTER user `rack.env` overrides:
+	// prevent the rack child from recursively loading pi-steward itself and keep the host SDK entry version-aligned.
+	env.PI_STEWARD_IN_RACK = "1";
+	if (hostSdk) env.PI_STEWARD_HOST_SDK = hostSdk;
 	if (options.allowBili === false) {
 		// Isolate non-bili racks (e.g. explorer or memberCompaction.bili=false) at the OS-process boundary:
 		// strip inherited bili proxy/rewrite env vars from the Boss process and arm bili's native kill switches
@@ -685,17 +700,23 @@ export class RackProcess {
 	readonly allowBili: boolean;
 	/** Context compaction config for member sessions. */
 	private memberCompaction: MemberCompactionSpec | undefined;
+	/** User-configured rack environment overrides (takes effect on the next spawn/respawn). */
+	private rackEnv: Record<string, string | null> | undefined;
 
 	/** Hot-update runtime session-level config (delivered to the rack child process on the next spawn/rebind frame). */
 	updateRuntimeSettings(next: {
 		codemode?: boolean;
 		readonlySandbox?: boolean;
 		memberCompaction?: MemberCompactionSpec;
+		rackEnv?: Record<string, string | null>;
 	}): void {
 		if (typeof next.codemode === "boolean") this.codemode = next.codemode;
 		if (typeof next.readonlySandbox === "boolean") this.readonlySandbox = next.readonlySandbox;
 		if (next.memberCompaction !== undefined) {
 			this.memberCompaction = this.allowBili ? { ...next.memberCompaction } : { ...next.memberCompaction, bili: false };
+		}
+		if ("rackEnv" in next) {
+			this.rackEnv = next.rackEnv ? { ...next.rackEnv } : undefined;
 		}
 	}
 
@@ -710,7 +731,7 @@ export class RackProcess {
 		codemode = true,
 		stewardRoot?: string,
 		readonlySandbox = true,
-		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean } = {},
+		options: { execPath?: string; entry?: string; rackSize?: number; memberCompaction?: MemberCompactionSpec; sessionsDir?: string; allowBili?: boolean; rackEnv?: Record<string, string | null> } = {},
 	) {
 		this.name = name;
 		this.cwd = cwd;
@@ -725,6 +746,7 @@ export class RackProcess {
 		this.memberCompaction = this.allowBili
 			? options.memberCompaction
 			: { ...options.memberCompaction, bili: false };
+		this.rackEnv = options.rackEnv ? { ...options.rackEnv } : undefined;
 	}
 
 	onEvent(listener: (session: string, event: RackEvent) => void): void {
@@ -874,7 +896,10 @@ export class RackProcess {
 		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: rackSpawnEnv(this.rackSize, process.env, process.argv[1], { allowBili: this.allowBili }),
+			env: rackSpawnEnv(this.rackSize, process.env, process.argv[1], {
+				allowBili: this.allowBili,
+				...(this.rackEnv ? { rackEnv: this.rackEnv } : {}),
+			}),
 			// On POSIX make each rack its own process-group leader, so a stuck rack can be reaped as a whole tree by negative PID,
 			// preventing a wedged grandchild bash inside a worktree from becoming an orphan that keeps occupying the directory or a lock.
 			...(process.platform !== "win32" ? { detached: true } : {}),
@@ -2129,6 +2154,7 @@ export class RackPool implements Host {
 					: { ...this.options.memberCompaction, bili: false },
 				sessionsDir: this.options.sessionsDir,
 				allowBili,
+				...(this.options.rackEnv ? { rackEnv: this.options.rackEnv } : {}),
 			},
 		);
 		rack.onMemberRpc((session, request) => {
@@ -3068,6 +3094,7 @@ export class RackPool implements Host {
 		codemode?: boolean;
 		readonlySandbox?: boolean;
 		memberCompaction?: MemberCompactionSpec;
+		rackEnv?: Record<string, string | null>;
 	}): void {
 		if (typeof next.rackSize === "number" && Number.isFinite(next.rackSize) && next.rackSize >= 1) {
 			this.options.rackSize = Math.floor(next.rackSize);
@@ -3075,6 +3102,9 @@ export class RackPool implements Host {
 		if (typeof next.codemode === "boolean") this.options.codemode = next.codemode;
 		if (typeof next.readonlySandbox === "boolean") this.options.readonlySandbox = next.readonlySandbox;
 		if (next.memberCompaction !== undefined) this.options.memberCompaction = { ...next.memberCompaction };
+		if ("rackEnv" in next) {
+			this.options.rackEnv = next.rackEnv ? { ...next.rackEnv } : undefined;
+		}
 		for (const rack of this.racks.values()) {
 			rack.updateRuntimeSettings(next);
 		}

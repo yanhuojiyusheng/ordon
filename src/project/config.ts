@@ -6,6 +6,7 @@ import {
 	type AcceptancePolicyConfig,
 	type BossDelivery,
 	type MemberRole,
+	type RackConfig,
 	type StewardConfig,
 	type StewardLanguage,
 	type ThinkingLevel,
@@ -24,6 +25,34 @@ import { globalConfigPath, type StewardPaths } from "./paths.js";
 
 const MEMBER_ROLES: readonly MemberRole[] = ["manager", "worker", "reviewer", "explorer"];
 const MANAGER_LEVEL_RE = /^[1-9]\d*$/;
+const RACK_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_RACK_ENV_ENTRIES = 64;
+const MAX_RACK_ENV_VALUE_CHARS = 4_096;
+
+/** Kernel-owned environment variables that `rack.env` can never override or unset. */
+export const PROTECTED_RACK_ENV_KEYS: ReadonlySet<string> = new Set([
+	"PI_STEWARD_IN_RACK",
+	"PI_STEWARD_HOST_SDK",
+]);
+
+function isValidRackEnvValue(value: unknown): value is string | null {
+	if (value === null) return true;
+	return typeof value === "string" && value.length <= MAX_RACK_ENV_VALUE_CHARS && !value.includes("\0");
+}
+
+function normalizeRackEnvMap(raw: unknown): Record<string, string | null> | undefined {
+	if (!isRecord(raw)) return undefined;
+	const out: Record<string, string | null> = {};
+	let count = 0;
+	for (const [key, value] of Object.entries(raw)) {
+		if (count >= MAX_RACK_ENV_ENTRIES) break;
+		if (!RACK_ENV_KEY_RE.test(key) || PROTECTED_RACK_ENV_KEYS.has(key)) continue;
+		if (!isValidRackEnvValue(value)) continue;
+		out[key] = value;
+		count += 1;
+	}
+	return count > 0 ? out : undefined;
+}
 
 /** Thrown when config reading fails; the message carries the offending path for easier diagnosis. */
 export class ConfigError extends Error {
@@ -161,6 +190,28 @@ export function mergeRawConfigs(
 			}
 		}
 		merged.acceptance = combinedAcc;
+	}
+	if (isRecord(globalRaw.rack) || isRecord(projectRaw.rack)) {
+		const baseRack = isRecord(globalRaw.rack) ? globalRaw.rack : {};
+		const overRack = isRecord(projectRaw.rack) ? projectRaw.rack : {};
+		const baseEnv = isRecord(baseRack.env) ? baseRack.env : undefined;
+		const overEnv = isRecord(overRack.env) ? overRack.env : undefined;
+		const combinedRack: Record<string, unknown> = { ...baseRack, ...overRack };
+		if (baseEnv || overEnv) {
+			const combinedEnv: Record<string, unknown> = { ...(baseEnv ?? {}) };
+			if (overEnv) {
+				for (const [key, value] of Object.entries(overEnv)) {
+					if (!RACK_ENV_KEY_RE.test(key) || PROTECTED_RACK_ENV_KEYS.has(key)) continue;
+					if (isValidRackEnvValue(value)) {
+						// Keep explicit `null` sentinel: clears both upper-layer overrides and inherited host env vars in `rackSpawnEnv`.
+						combinedEnv[key] = value;
+					}
+					// Illegal values do not override a valid entry from the previous layer.
+				}
+			}
+			combinedRack.env = combinedEnv;
+		}
+		merged.rack = combinedRack;
 	}
 	return merged;
 }
@@ -343,6 +394,17 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		};
 	};
 
+	const pickRack = (): RackConfig | undefined => {
+		const rawRack = isRecord(raw.rack) ? raw.rack : undefined;
+		const baseEnv = normalizeRackEnvMap(base.rack?.env);
+		if (!rawRack) return baseEnv ? { env: baseEnv } : undefined;
+		const nextEnv = normalizeRackEnvMap(rawRack.env);
+		const combined = nextEnv ? { ...(baseEnv ?? {}), ...nextEnv } : baseEnv;
+		if (!combined) return undefined;
+		const bounded = normalizeRackEnvMap(combined);
+		return bounded ? { env: bounded } : undefined;
+	};
+
 	const roleModels = pickRoleModels();
 	const roleThinking = pickRoleThinking();
 	const managerModels = pickManagerModels();
@@ -352,6 +414,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
 	const acceptance = pickAcceptance();
+	const rack = pickRack();
 
 	return {
 		language: raw.language === "zh" || raw.language === "en" ? raw.language : base.language,
@@ -387,6 +450,7 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		...(roleSkills ? { roleSkills } : {}),
 		...(managerSkills ? { managerSkills } : {}),
 		...(view ? { view } : {}),
+		...(rack ? { rack } : {}),
 	};
 }
 
@@ -515,6 +579,9 @@ export interface ConfigPatch {
 	view?: {
 		motion?: "on" | "off";
 		ascii?: boolean;
+	};
+	rack?: {
+		env?: Record<string, string | null>;
 	};
 	roleModels?: Partial<Record<MemberRole, string | null>>;
 	roleThinking?: Partial<Record<MemberRole, ThinkingLevel | null>>;
@@ -662,6 +729,23 @@ function applyConfigPatch(
 		if (patch.view.motion === "on" || patch.view.motion === "off") prevView.motion = patch.view.motion;
 		if (typeof patch.view.ascii === "boolean") prevView.ascii = patch.view.ascii;
 		next.view = prevView;
+	}
+
+	if (patch.rack?.env) {
+		const prevRack = isRecord(existing.rack) ? { ...existing.rack } : {};
+		const prevEnv = isRecord(prevRack.env) ? { ...prevRack.env } : {};
+		for (const [key, value] of Object.entries(patch.rack.env)) {
+			if (!RACK_ENV_KEY_RE.test(key) || PROTECTED_RACK_ENV_KEYS.has(key)) continue;
+			if (value === null) {
+				prevEnv[key] = null;
+			} else if (isValidRackEnvValue(value)) {
+				prevEnv[key] = value;
+			}
+		}
+		if (Object.keys(prevEnv).length === 0) delete prevRack.env;
+		else prevRack.env = prevEnv;
+		if (Object.keys(prevRack).length === 0) delete next.rack;
+		else next.rack = prevRack;
 	}
 
 	for (const mapKey of ["roleModels", "roleThinking"] as const) {

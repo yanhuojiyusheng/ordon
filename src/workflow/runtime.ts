@@ -427,6 +427,7 @@ export class StewardRuntime {
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
+			...(this.config.rack?.env ? { rackEnv: this.config.rack.env } : {}),
 			onWarning: (message) => this.options.onWarning?.(message),
 			// A repaired sessions link must restore dispatch in the same process: the pool re-asks the roster right before it starts a marked member.
 			refreshMemberAvailability: (member) => this.revalidateMemberSessionAvailability(member),
@@ -1856,12 +1857,15 @@ export class StewardRuntime {
 		else delete this.config.managerSkills;
 		if (next.view) this.config.view = { ...next.view };
 		else delete this.config.view;
+		if (next.rack?.env) this.config.rack = { env: { ...next.rack.env } };
+		else delete this.config.rack;
 
 		this.pool.updateRuntimeSettings?.({
 			rackSize: this.config.rackSize,
 			codemode: this.config.codemode,
 			readonlySandbox: this.config.readonlySandbox,
 			memberCompaction: this.config.memberCompaction,
+			rackEnv: this.config.rack?.env,
 		});
 
 		const codemodeChanged = this.config.codemode !== prevCodemode;
