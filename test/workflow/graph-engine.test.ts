@@ -353,3 +353,48 @@ describe("update_wf mirror guard", () => {
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });
+
+describe("finish_wf step taskId guard", () => {
+	it("rejects a workflow write step taskId instead of silently dropping merge", async () => {
+		const h = makeHarness("steward-finish-wf-step-write-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const stepTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+
+		const res = await h.rt.finishWf("boss", { wfId: stepTaskId, merge: true });
+		expect(res.ok).toBe(false);
+		expect(res.results[0]!.ok).toBe(false);
+		expect(res.results[0]!.message).toContain("step task");
+		expect(res.results[0]!.message).toContain(wfId);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.state).toBe("running");
+
+		const batch = await h.rt.finishWf("boss", { items: [{ wfId: stepTaskId, merge: true }] });
+		expect(batch.ok).toBe(false);
+		expect(batch.results[0]!.ok).toBe(false);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.state).toBe("running");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("rejects a workflow eval step taskId instead of bypassing the verdict gate", async () => {
+		const h = makeHarness("steward-finish-wf-step-eval-", [{ name: "r1", codename: "Chen", role: "reviewer" }]);
+		const created = await h.rt.createWf("boss", { target: "r1", goal: "Review a.ts" });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("r1");
+		const stepTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+
+		const res = await h.rt.finishWf("boss", { wfId: stepTaskId });
+		expect(res.ok).toBe(false);
+		expect(res.results[0]!.ok).toBe(false);
+		expect(res.results[0]!.message).toContain("step task");
+		expect(res.results[0]!.message).toContain(wfId);
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.status).toBe("running");
+		expect(wf.nodes.step!.state).toBe("running");
+
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+});

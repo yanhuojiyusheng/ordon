@@ -2312,6 +2312,15 @@ export async function finishWfForHost(
 
 		// Not in workflows.json -> check Boss root (or direct task row) in tasks.json
 		const row = host.assignedTasks.get(entry.wfId);
+		if (row?.workflowId) {
+			results.push({
+				wfId: entry.wfId,
+				ok: false,
+				outcome,
+				message: `Refused: "${entry.wfId}" is a step task of workflow "${row.workflowId}". Call finish_wf({ wfId: "${row.workflowId}", ... }) to settle the workflow instead.`,
+			});
+			continue;
+		}
 		if (row && row.target === "boss") {
 			const openWfs = Object.values(readWorkflowLedger(host.paths).workflows).filter(
 				(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
