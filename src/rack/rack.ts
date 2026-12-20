@@ -1632,6 +1632,9 @@ function releaseDistillParked(entry: SessionEntry, started: boolean): void {
 		for (const text of says) {
 			entry.session.sessionManager.appendCustomMessageEntry("steward-receipt", [{ type: "text", text }], true, { from: "steward" });
 		}
+		if (says.length > 0) {
+			entry.session.agent.state.messages = entry.session.sessionManager.buildSessionContext().messages as typeof entry.session.agent.state.messages;
+		}
 	}
 	// Deliveries are parked only while `distilling` is set, which implies the distillation took `busy`.
 	if (!started) return;
