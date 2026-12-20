@@ -1888,7 +1888,59 @@ const CROSS_WT_FOREIGN_CWD_SAFE_HEADS = new Set([
 
 const CROSS_WT_INPLACE_MUTATORS = new Set(["rm", "rmdir", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "shred", "tee"]);
 const CROSS_WT_COPY_MUTATORS = new Set(["cp", "install", "rsync", "ln"]);
-const CROSS_WT_TARGET_DIR_OPTS = new Set(["-t", "--target-directory"]);
+
+interface DirOptionMatch {
+	matched: boolean;
+	value?: string;
+	takesNext?: boolean;
+}
+
+function matchShortDirOption(arg: string, flag: "t" | "d"): DirOptionMatch {
+	if (arg === `-${flag}`) return { matched: true, takesNext: true };
+	if (!arg.startsWith(`-${flag}`)) return { matched: false };
+	const raw = arg.slice(2);
+	return { matched: true, value: raw.startsWith("=") ? raw.slice(1) : raw };
+}
+
+function matchLongDirOption(arg: string, canonical: string, minPrefixLength: number): DirOptionMatch {
+	if (!arg.startsWith("--")) return { matched: false };
+	const eq = arg.indexOf("=");
+	const name = eq >= 0 ? arg.slice(0, eq) : arg;
+	// GNU getopt accepts unambiguous prefixes; minPrefixLength excludes ambiguous ones (`--d` for patch).
+	if (name.length < minPrefixLength || !canonical.startsWith(name)) return { matched: false };
+	return eq >= 0 ? { matched: true, value: arg.slice(eq + 1) } : { matched: true, takesNext: true };
+}
+
+function checkDirOption(
+	cmd: "copy" | "patch",
+	arg: string,
+	nextArg: string | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot?: string,
+	ownWorktreesDir?: string,
+): { matched: boolean; consumedNext: boolean; foreign: boolean } {
+	const short = matchShortDirOption(arg, cmd === "copy" ? "t" : "d");
+	const opt = short.matched
+		? short
+		: cmd === "copy"
+			? matchLongDirOption(arg, "--target-directory", 3) // `--t` is unambiguous for cp/mv/install/ln
+			: matchLongDirOption(arg, "--directory", 4); // `--di` disambiguates from patch `--dry-run`
+	if (!opt.matched) return { matched: false, consumedNext: false, foreign: false };
+	if (opt.takesNext) {
+		const consumedNext = nextArg !== undefined;
+		return {
+			matched: true,
+			consumedNext,
+			foreign: consumedNext && isForeignRepoPath(nextArg, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+		};
+	}
+	return {
+		matched: true,
+		consumedNext: false,
+		foreign: opt.value !== undefined && isForeignRepoPath(opt.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+	};
+}
 
 function isForeignRepoPath(
 	rawPath: string | undefined,
@@ -2157,14 +2209,13 @@ function tokensMutateForeignFiles(
 				endOpts = true;
 				continue;
 			}
-			if (!endOpts && CROSS_WT_TARGET_DIR_OPTS.has(arg) && i + 1 < rest.length) {
-				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
-				i += 1;
-				continue;
-			}
-			if (!endOpts && arg.startsWith("--target-directory=")) {
-				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
-				continue;
+			if (!endOpts) {
+				const dirOpt = checkDirOption("copy", arg, rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+				if (dirOpt.matched) {
+					if (dirOpt.foreign) return true;
+					if (dirOpt.consumedNext) i += 1;
+					continue;
+				}
 			}
 			if (!endOpts && arg.startsWith("-")) continue;
 			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
@@ -2180,14 +2231,13 @@ function tokensMutateForeignFiles(
 				endOpts = true;
 				continue;
 			}
-			if (!endOpts && CROSS_WT_TARGET_DIR_OPTS.has(arg) && i + 1 < rest.length) {
-				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
-				i += 1;
-				continue;
-			}
-			if (!endOpts && arg.startsWith("--target-directory=")) {
-				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
-				continue;
+			if (!endOpts) {
+				const dirOpt = checkDirOption("copy", arg, rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+				if (dirOpt.matched) {
+					if (dirOpt.foreign) return true;
+					if (dirOpt.consumedNext) i += 1;
+					continue;
+				}
 			}
 			if (!endOpts && arg.startsWith("-")) continue;
 			operands.push(arg);
@@ -2200,14 +2250,18 @@ function tokensMutateForeignFiles(
 		return inPlace && operands.some((arg) => isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	}
 	if (cmd === "patch") {
+		let endOpts = false;
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
-			if ((arg === "-d" || arg === "--directory") && i + 1 < rest.length) {
-				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
-				i += 1;
-			} else if (arg.startsWith("--directory=")) {
-				if (isForeignRepoPath(arg.slice("--directory=".length), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
 			}
+			if (endOpts) continue;
+			const dirOpt = checkDirOption("patch", arg, rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+			if (!dirOpt.matched) continue;
+			if (dirOpt.foreign) return true;
+			if (dirOpt.consumedNext) i += 1;
 		}
 	}
 	return false;
