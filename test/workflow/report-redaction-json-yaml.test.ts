@@ -271,6 +271,8 @@ describe("redactCommandSecrets URL/DSN, query signature and redis-cli credential
 			"redis-cli --tls -p 6379 --scan",
 			"redis-cli --pass",
 			"redis-cli -a --tls",
+			"redis-cli -a --help\nnext line",
+			"redis-cli --pass --tls; echo ok",
 			"redis-cli -a --raw",
 			"redis-cli -a --stat",
 			"redis-cli -a -p 6379",
