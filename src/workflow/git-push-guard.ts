@@ -772,16 +772,26 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 }
 
 /**
- * Whether a `--config-env` value (`<name>=<envvar>`) could define a git alias. Git reads the value from
- * the environment, which the guard cannot resolve, and a dynamic expansion can change the config key, so
- * both alias keys and any dynamic spec fail closed.
+ * Whether a `--config-env` value (`<name>=<envvar>`) could define a git alias or include external config.
+ * Git reads the value from the environment, which the guard cannot resolve, and a dynamic expansion can
+ * change the config key, so alias/include keys and any dynamic spec fail closed.
  */
 function configEnvMayDefineAlias(value: string | undefined): boolean {
 	if (value === undefined) return false;
 	if (hasAnyVarMark(value)) return true;
 	const eq = value.indexOf("=");
 	const key = eq >= 0 ? value.slice(0, eq) : value;
-	return /^alias\./i.test(key);
+	return /^alias\./i.test(key) || isIncludeConfigKey(key);
+}
+
+/** External config includes can inject arbitrary aliases, so any include path assignment fails closed. */
+function isIncludeConfigKey(key: string): boolean {
+	return /^include\.path$/i.test(key) || /^includeIf\..*\.path$/i.test(key);
+}
+
+function isIncludeConfigArg(arg: string): boolean {
+	const eq = arg.indexOf("=");
+	return eq > 0 && isIncludeConfigKey(arg.slice(0, eq).trim());
 }
 
 interface GitEnvAssignment {
@@ -795,7 +805,8 @@ interface ParsedEnvAssignment extends GitEnvAssignment {
 	name: string;
 }
 
-const GIT_CONFIG_ENV_RE = /^(?:GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/;
+const GIT_CONFIG_ENV_RE =
+	/^(?:GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/;
 
 function isDynamicToken(token: string): boolean {
 	return (
@@ -897,6 +908,7 @@ function gitEnvMayDefineAlias(env: GitEnvConfig): boolean {
 	const keys = new Map<number, GitEnvAssignment>();
 	for (const [name, assignment] of env) {
 		if (assignment.dynamic) return true;
+		if (name === "GIT_CONFIG_GLOBAL" || name === "GIT_CONFIG_SYSTEM") return true;
 		if (name === "GIT_CONFIG_COUNT") {
 			count = assignment;
 		} else if (name === "GIT_CONFIG_PARAMETERS") {
@@ -989,7 +1001,10 @@ function gitTokensRunPush(
 				}
 				// Double-quoted non-`-c` option values (`git -C "$DIR" status`, `git --git-dir="$DIR" status`,
 				// `git --work-tree="${DIR}" log`) cannot word-split or define git aliases, so consume them safely.
-			} else if (name === "-c" && value !== undefined) recordInlineGitAlias(aliases, value);
+			} else if (name === "-c" && value !== undefined) {
+				if (isIncludeConfigArg(value)) return true;
+				recordInlineGitAlias(aliases, value);
+			}
 			i += eq >= 0 ? 1 : 2;
 			continue;
 		}
@@ -1003,7 +1018,9 @@ function gitTokensRunPush(
 						else return true;
 					} else return true;
 				} else {
-					recordInlineGitAlias(aliases, cleanToken.slice(2));
+					const configArg = cleanToken.slice(2);
+					if (isIncludeConfigArg(configArg)) return true;
+					recordInlineGitAlias(aliases, configArg);
 				}
 			}
 			i += 1;
@@ -1731,7 +1748,7 @@ function commandContainsGitPush(input: string, depth = 0, inheritedGitEnv?: GitE
 		}
 		const segment = segments[index]!;
 		if (
-			/(?:^|\s)GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)=\S*/.test(segment) &&
+			/(?:^|\s)GIT_CONFIG_(?:COUNT|PARAMETERS|GLOBAL|SYSTEM|KEY_\d+|VALUE_\d+)=\S*/.test(segment) &&
 			segment.includes(SUBSTITUTION_PLACEHOLDER)
 		) {
 			return true;

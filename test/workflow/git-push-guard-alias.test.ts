@@ -206,6 +206,47 @@ it("guard allows inherited GIT_CONFIG_* unrelated config and cleared aliases", (
 	}
 });
 
+it("guard blocks external git config env and include directives", () => {
+	const commands = [
+		"GIT_CONFIG_GLOBAL=/tmp/evil git p",
+		"env GIT_CONFIG_GLOBAL=/tmp/evil git p",
+		"export GIT_CONFIG_GLOBAL=/tmp/evil; git p",
+		"declare -x GIT_CONFIG_GLOBAL=/tmp/evil; git p",
+		"typeset -x GIT_CONFIG_GLOBAL=/tmp/evil; git status",
+		"local GIT_CONFIG_GLOBAL=/tmp/evil; git p",
+		"GIT_CONFIG_GLOBAL=/tmp/evil\ngit p",
+		"GIT_CONFIG_SYSTEM=/tmp/evil git p",
+		"env GIT_CONFIG_SYSTEM=/tmp/evil git status",
+		"export GIT_CONFIG_SYSTEM=/tmp/evil; git p",
+		"declare -x GIT_CONFIG_SYSTEM=/tmp/evil; git p",
+		"typeset -x GIT_CONFIG_SYSTEM=/tmp/evil; git status",
+		"local GIT_CONFIG_SYSTEM=/tmp/evil; git p",
+		"GIT_CONFIG_SYSTEM=/tmp/evil; git p",
+		"git -c include.path=/tmp/evil status",
+		"git -cinclude.path=/tmp/evil status",
+		"git -c includeIf.gitdir:/repo/.path=/tmp/evil status",
+		"git -c includeif.gitdir:/repo/.path=/tmp/evil status",
+		"git --config-env=include.path=INCLUDED status",
+		"git --config-env=includeIf.gitdir:/repo/.path=INCLUDED status",
+		"git --config-env includeif.gitdir:/repo/.path=INCLUDED p",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard allows ordinary git commands without external config injection", () => {
+	const commands = [
+		"git status",
+		"git -c core.pager=cat status",
+		"git --config-env=core.pager=PAGER status",
+		"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guarded call sites reject inline alias git push bypasses", () => {
 	for (const check of [
 		"git -c alias.p=push p",
