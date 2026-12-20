@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -42,16 +42,37 @@ function restoreEnv(key: string, value: string | undefined): void {
 
 describe("git redirect environment isolation", () => {
 	it("sanitizedGitEnv strips every repository redirect variable and merges extra", () => {
-		const base: NodeJS.ProcessEnv = { PATH: "/bin", KEEP: "1", GIT_EDITOR: "base" };
+		const base: NodeJS.ProcessEnv = {
+			PATH: "/bin",
+			KEEP: "1",
+			GIT_EDITOR: "base",
+			GIT_CONFIG_KEY_0: "core.hooksPath",
+			GIT_CONFIG_VALUE_0: "/tmp/hooks",
+			GIT_CONFIG_KEY_12: "core.worktree",
+			GIT_CONFIG_VALUE_12: "/tmp/worktree",
+		};
 		for (const key of GIT_REDIRECT_ENV_KEYS) base[key] = `/tmp/${key}`;
 
 		const env = sanitizedGitEnv(base, { GIT_EDITOR: "true", EXTRA: "2" });
 		for (const key of GIT_REDIRECT_ENV_KEYS) expect(env[key], `${key} must be stripped`).toBeUndefined();
+		expect(env.GIT_CONFIG_COUNT, "GIT_CONFIG_COUNT must be stripped").toBeUndefined();
+		expect(env.GIT_CONFIG_KEY_0, "GIT_CONFIG_KEY_0 must be stripped").toBeUndefined();
+		expect(env.GIT_CONFIG_VALUE_0, "GIT_CONFIG_VALUE_0 must be stripped").toBeUndefined();
+		expect(env.GIT_CONFIG_KEY_12, "GIT_CONFIG_KEY_12 must be stripped").toBeUndefined();
+		expect(env.GIT_CONFIG_VALUE_12, "GIT_CONFIG_VALUE_12 must be stripped").toBeUndefined();
 		expect(env.KEEP).toBe("1");
 		expect(env.GIT_EDITOR).toBe("true");
 		expect(env.EXTRA).toBe("2");
 		expect(base.GIT_DIR, "the base object must not be mutated").toBe("/tmp/GIT_DIR");
 		expect(sanitizedGitEnv({ GIT_DIR: "/old" }, { GIT_DIR: "/explicit" }).GIT_DIR).toBe("/explicit");
+		const explicitConfig = sanitizedGitEnv(base, {
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: "core.worktree",
+			GIT_CONFIG_VALUE_0: "/explicit",
+		});
+		expect(explicitConfig.GIT_CONFIG_COUNT).toBe("1");
+		expect(explicitConfig.GIT_CONFIG_KEY_0).toBe("core.worktree");
+		expect(explicitConfig.GIT_CONFIG_VALUE_0).toBe("/explicit");
 	});
 
 	it("rackSpawnEnv strips inherited git redirect variables while keeping git editor guards", () => {
@@ -118,5 +139,42 @@ describe("git redirect environment isolation", () => {
 			restoreEnv("GIT_WORK_TREE", saved.GIT_WORK_TREE);
 			restoreEnv("GIT_INDEX_FILE", saved.GIT_INDEX_FILE);
 		}
+	});
+
+	it("sanitizedGitEnv prevents injected GIT_CONFIG_COUNT core.hooksPath from running during git commit", () => {
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-git-config-env-")));
+		const repo = join(root, "repo");
+		initRepo(repo, [{ "seed.ts": "export const seed = 1;\n" }]);
+		const hooksDir = join(root, "hooks");
+		const marker = join(root, "hook-ran");
+		mkdirSync(hooksDir, { recursive: true });
+		const hook = join(hooksDir, "pre-commit");
+		writeFileSync(hook, `#!/bin/sh\ntouch '${marker}'\n`);
+		chmodSync(hook, 0o755);
+
+		const injectedEnv: NodeJS.ProcessEnv = {
+			...process.env,
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: "core.hooksPath",
+			GIT_CONFIG_VALUE_0: hooksDir,
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@example.com",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.com",
+		};
+
+		// Positive control: without sanitization the injected core.hooksPath really runs the hook.
+		writeFileSync(join(repo, "seed.ts"), "export const seed = 2;\n");
+		execFileSync("git", ["add", "-A"], { cwd: repo, env: injectedEnv });
+		execFileSync("git", ["commit", "-q", "-m", "control"], { cwd: repo, env: injectedEnv });
+		expect(existsSync(marker), "setup: injected core.hooksPath must run the hook without sanitization").toBe(true);
+		rmSync(marker, { force: true });
+
+		// Sanitized env strips GIT_CONFIG_COUNT/KEY/VALUE, so the injected hook must not run.
+		writeFileSync(join(repo, "seed.ts"), "export const seed = 3;\n");
+		const sanitizedEnv = sanitizedGitEnv(injectedEnv);
+		execFileSync("git", ["add", "-A"], { cwd: repo, env: sanitizedEnv });
+		execFileSync("git", ["commit", "-q", "-m", "sanitized"], { cwd: repo, env: sanitizedEnv });
+		expect(existsSync(marker), "sanitized git commit must not execute an injected core.hooksPath hook").toBe(false);
 	});
 });

@@ -15,11 +15,15 @@ export const GIT_REDIRECT_ENV_KEYS = [
 	"GIT_CONFIG_PARAMETERS",
 	"GIT_CONFIG_GLOBAL",
 	"GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_COUNT",
 ] as const;
 
 export function sanitizedGitEnv(base: NodeJS.ProcessEnv = process.env, extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...base };
 	for (const key of GIT_REDIRECT_ENV_KEYS) delete env[key];
+	for (const key of Object.keys(env)) {
+		if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)) delete env[key];
+	}
 	if (extra) Object.assign(env, extra);
 	return env;
 }
