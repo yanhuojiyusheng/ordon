@@ -2394,7 +2394,11 @@ function parseSedPerlArgs(cmd: "sed" | "perl", rest: string[]): { inPlace: boole
 			continue;
 		}
 		if (arg.startsWith("--")) {
-			if (arg === "--in-place" || arg.startsWith("--in-place=")) inPlace = true;
+			const sedInPlace =
+				arg === "--in-place" ||
+				arg.startsWith("--in-place=") ||
+				(cmd === "sed" && matchLongDirOption(arg, "--in-place", 4).matched);
+			if (sedInPlace) inPlace = true;
 			else if (cmd === "sed" && SED_LONG_OPTS_WITH_ARG.has(arg) && i + 1 < rest.length) i += 1;
 			continue;
 		}
