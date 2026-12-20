@@ -622,3 +622,44 @@ describe("worktree-guard: git init targets", () => {
 		}
 	});
 });
+
+describe("worktree-guard: git path options", () => {
+	it("blocks foreign git config/credential-store/checkout-index targets and allows read-only or local cases", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`git config --file "${repo}/cfg" user.name pwned`,
+			`git config --file="${repo}/cfg" user.name pwned`,
+			`git config -f "${repo}/cfg" user.name pwned`,
+			`git config -f"${repo}/cfg" user.name pwned`,
+			`git credential-store --file="${repo}/cred" store`,
+			`git credential-store --file "${repo}/cred" erase`,
+			`git checkout-index --prefix="${repo}/src/" -a`,
+			`git checkout-index --prefix "${repo}/src/" -a`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected foreign git path option block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`git config --file "${repo}/cfg" --get user.name`,
+			`git config --file "${repo}/cfg" --list`,
+			`git config --file "${repo}/cfg" -l`,
+			`git config --file local.cfg user.name ok`,
+			`git config -f local.cfg user.name ok`,
+			`git credential-store --file="${repo}/cred" get`,
+			`git checkout-index --prefix=out/ -a`,
+			`git checkout-index --prefix out/ -a`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected read-only/local git path option allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

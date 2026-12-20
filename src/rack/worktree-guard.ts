@@ -2829,6 +2829,53 @@ function tokensMutateForeignGit(
 				return true;
 		}
 	}
+	if (loweredSub === "config") {
+		const config = parseGitConfigArgs(subArgs, subRaw, ctx);
+		if (
+			!config.readOnly &&
+			gitPathOptionTargetsHitForeign(
+				config.fileTargets,
+				gitCwd,
+				unresolvedTargetDir,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			)
+		)
+			return true;
+	}
+	if (loweredSub === "credential-store") {
+		const credentialStore = parseGitCredentialStoreArgs(subArgs, subRaw, ctx);
+		if (
+			credentialStore.action?.toLowerCase() !== "get" &&
+			gitPathOptionTargetsHitForeign(
+				credentialStore.fileTargets,
+				gitCwd,
+				unresolvedTargetDir,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			)
+		)
+			return true;
+	}
+	if (loweredSub === "checkout-index") {
+		const prefixTargets = parseGitCheckoutIndexPrefixTargets(subArgs, subRaw, ctx);
+		if (
+			gitPathOptionTargetsHitForeign(
+				prefixTargets,
+				gitCwd,
+				unresolvedTargetDir,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			)
+		)
+			return true;
+	}
 	if (sub?.toLowerCase() === "clone") {
 		const cloneTarget = parseGitCloneTargetDirectory(subArgs, subRaw, ctx);
 		if (cloneTarget?.unresolved) return true;
@@ -3822,6 +3869,184 @@ function simpleOutputOptionTargets(
 		}
 	}
 	return targets;
+}
+
+const GIT_CONFIG_READ_ACTIONS = new Set([
+	"--get",
+	"--get-all",
+	"--get-regexp",
+	"--get-urlmatch",
+	"--get-color",
+	"--get-colorbool",
+	"--list",
+	"-l",
+]);
+const GIT_CONFIG_WRITE_ACTIONS = new Set([
+	"--add",
+	"--unset",
+	"--unset-all",
+	"--replace-all",
+	"--rename-section",
+	"--remove-section",
+	"--edit",
+	"-e",
+]);
+const GIT_CONFIG_OPTIONS_WITH_VALUE = new Set(["--blob", "--type", "--default", "--comment"]);
+
+function parseGitConfigArgs(
+	args: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): { fileTargets: ResolvedOptionTarget[]; readOnly: boolean } {
+	const fileTargets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	let positionals = 0;
+	let hasReadAction = false;
+	let hasWriteAction = false;
+	let malformed = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			if (arg === "-f" || arg === "--file") {
+				const next = args[i + 1];
+				if (next !== undefined) {
+					fileTargets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+					i += 1;
+				} else {
+					fileTargets.push({ unresolved: true });
+					malformed = true;
+				}
+				continue;
+			}
+			if (arg.startsWith("--file=")) {
+				fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--file=".length));
+				continue;
+			}
+			if (arg.startsWith("-f") && arg.length > 2) {
+				fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, 2));
+				continue;
+			}
+			if (GIT_CONFIG_READ_ACTIONS.has(arg)) {
+				hasReadAction = true;
+				continue;
+			}
+			if (GIT_CONFIG_WRITE_ACTIONS.has(arg)) {
+				hasWriteAction = true;
+				continue;
+			}
+			if (GIT_CONFIG_OPTIONS_WITH_VALUE.has(arg)) {
+				i += 1;
+				continue;
+			}
+			continue;
+		}
+		positionals += 1;
+	}
+	return {
+		fileTargets,
+		readOnly: !hasWriteAction && !malformed && (hasReadAction || positionals <= 1),
+	};
+}
+
+function parseGitCredentialStoreArgs(
+	args: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): { fileTargets: ResolvedOptionTarget[]; action?: string } {
+	const fileTargets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	let action: string | undefined;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			if (arg === "-f" || arg === "--file") {
+				const next = args[i + 1];
+				if (next !== undefined) {
+					fileTargets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+					i += 1;
+				} else {
+					fileTargets.push({ unresolved: true });
+				}
+				continue;
+			}
+			if (arg.startsWith("--file=")) {
+				fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--file=".length));
+				continue;
+			}
+			if (arg.startsWith("-f") && arg.length > 2) {
+				fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, 2));
+				continue;
+			}
+			continue;
+		}
+		if (action === undefined) action = arg;
+	}
+	return { fileTargets, action };
+}
+
+function parseGitCheckoutIndexPrefixTargets(
+	args: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const targets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			if (arg === "--prefix") {
+				const next = args[i + 1];
+				if (next !== undefined) {
+					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+					i += 1;
+				} else {
+					targets.push({ unresolved: true });
+				}
+				continue;
+			}
+			if (arg.startsWith("--prefix=")) {
+				targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--prefix=".length));
+				continue;
+			}
+			continue;
+		}
+	}
+	return targets;
+}
+
+function gitPathOptionTargetsHitForeign(
+	targets: readonly ResolvedOptionTarget[],
+	gitCwd: string,
+	unresolvedTargetDir: boolean,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+): boolean {
+	if (targets.length === 0) return false;
+	if (unresolvedTargetDir || gitCwd === CWD_UNKNOWN) return true;
+	for (const target of targets) {
+		if (target.unresolved) return true;
+		if (target.value === undefined) continue;
+		const resolved = isAbsolute(target.value)
+			? target.value
+			: resolve(gitCwd, target.value);
+		if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir))
+			return true;
+	}
+	return false;
 }
 
 function gitOutputOptionTargets(
