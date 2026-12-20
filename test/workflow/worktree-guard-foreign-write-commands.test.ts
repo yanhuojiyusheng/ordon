@@ -663,3 +663,68 @@ describe("worktree-guard: git path options", () => {
 		}
 	});
 });
+
+describe("worktree-guard: non-git output file options", () => {
+	it("blocks tree/openssl/gpg/mktemp/scp foreign outputs and allows read-only or local cases", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`tree -o "${repo}/out.html"`,
+			`tree -o"${repo}/out.html"`,
+			`tree --output "${repo}/out.html"`,
+			`tree --output="${repo}/out.html"`,
+			`cd "${repo}" && tree -o out.html`,
+			`openssl genrsa -out "${repo}/key.pem" 2048`,
+			`openssl genrsa -out="${repo}/key.pem" 2048`,
+			`cd "${repo}" && openssl genrsa -out key.pem 2048`,
+			`gpg -o "${repo}/out.gpg" file`,
+			`gpg --output "${repo}/out.gpg" file`,
+			`gpg --output="${repo}/out.gpg" file`,
+			`gpg2 -o "${repo}/out.gpg" file`,
+			`gpg2 --output="${repo}/out.gpg" file`,
+			`mktemp -p "${repo}"`,
+			`mktemp --tmpdir "${repo}"`,
+			`mktemp --tmpdir="${repo}"`,
+			`mktemp "${repo}/tmp.XXXXXX"`,
+			`cd "${repo}" && mktemp tmp.XXXXXX`,
+			`scp /tmp/a "${repo}/out.txt"`,
+			`scp -r /tmp/a "${repo}/outdir"`,
+			`scp -P 22 /tmp/a "${repo}/out.txt"`,
+			`scp user@host:/path "${repo}/out"`,
+			`cd "${repo}" && scp /tmp/a out.txt`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected foreign output option block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`tree "${repo}"`,
+			"tree",
+			`cd "${repo}" && tree`,
+			"openssl version",
+			`openssl dgst -sha256 "${repo}/src/a.ts"`,
+			"openssl genrsa -out key.pem 2048",
+			"gpg --list-keys",
+			"gpg2 --verify sig file",
+			"gpg -o out.gpg file",
+			"mktemp",
+			"mktemp -t foo.XXXXXX",
+			"mktemp -p /tmp",
+			"mktemp --tmpdir=/tmp",
+			"mktemp local.XXXXXX",
+			"scp /tmp/a out.txt",
+			"scp -P 22 /tmp/a out.txt",
+			"scp a user@host:/path",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe/local output command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

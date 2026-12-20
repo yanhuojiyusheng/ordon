@@ -2384,7 +2384,7 @@ const CROSS_WT_GIT_CONFIG_MUTATE_RE = /^--(?:add|unset|unset-all|replace-all|ren
 
 const CROSS_WT_FOREIGN_CWD_SAFE_HEADS = new Set([
 	"cat", "head", "tail", "wc", "rg", "grep", "ag", "fd", "diff", "comm", "cmp",
-	"ls", "stat", "du", "df", "sort", "jq", "pwd", "file", "which", "type", "tree",
+	"ls", "stat", "du", "df", "sort", "jq", "pwd", "file", "which", "type",
 	"cut", "tr", "rev", "xxd", "od", "nl", "basename", "dirname", "realpath",
 	"readlink", "column", "date", "echo", "printf", "test", "[", "true", "false",
 	"more", "less", "md5sum", "sha1sum", "sha256sum",
@@ -3150,6 +3150,115 @@ function tokensMutateForeignFiles(
 		}
 		return false;
 	}
+	if (cmd === "tree" || cmd === "gpg" || cmd === "gpg2") {
+		for (const target of simpleOutputOptionTargets(rest, raw, ctx)) {
+			if (target.unresolved) return true;
+			if (
+				target.value !== undefined &&
+				isForeignRepoPath(target.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+			)
+				return true;
+		}
+		return false;
+	}
+	if (cmd === "openssl") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts) continue;
+			if (arg === "-out") {
+				const next = rest[i + 1];
+				if (next !== undefined) {
+					const resolved = resolveWordText(raw?.[i + 1], next, ctx);
+					if (resolved === undefined) return true;
+					if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+					i += 1;
+				}
+				continue;
+			}
+			if (arg.startsWith("-out=")) {
+				const resolved = resolveWordText(raw?.[i], arg, ctx);
+				if (resolved === undefined) return true;
+				if (
+					isForeignRepoPath(
+						resolved.slice("-out=".length),
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)
+				)
+					return true;
+			}
+		}
+		return false;
+	}
+	if (cmd === "mktemp") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				if (arg === "-t" || arg === "--suffix") {
+					if (rest[i + 1] !== undefined) i += 1;
+					continue;
+				}
+				if (arg.startsWith("--suffix=")) continue;
+				if (arg === "-p" || arg === "--tmpdir") {
+					const next = rest[i + 1];
+					if (next !== undefined) {
+						const resolved = resolveWordText(raw?.[i + 1], next, ctx);
+						if (resolved === undefined) return true;
+						if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+						i += 1;
+					}
+					continue;
+				}
+				if (arg.startsWith("--tmpdir=")) {
+					const resolved = resolveWordText(raw?.[i], arg, ctx);
+					if (resolved === undefined) return true;
+					if (
+						isForeignRepoPath(
+							resolved.slice("--tmpdir=".length),
+							currentCwd,
+							baseCwd,
+							repoRoot,
+							ownWorktreesDir,
+						)
+					)
+						return true;
+					continue;
+				}
+				if (arg.startsWith("-p") && arg.length > 2) {
+					const resolved = resolveWordText(raw?.[i], arg, ctx);
+					if (resolved === undefined) return true;
+					if (
+						isForeignRepoPath(
+							resolved.slice(2),
+							currentCwd,
+							baseCwd,
+							repoRoot,
+							ownWorktreesDir,
+						)
+					)
+						return true;
+					continue;
+				}
+				continue;
+			}
+			const resolved = resolveWordText(raw?.[i], arg, ctx);
+			if (resolved === undefined) return true;
+			if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+		return false;
+	}
 	if (CROSS_WT_COMPRESSION_COMMANDS.has(cmd)) {
 		if (compressorIsReadOnly(cmd, rest)) return false;
 		let endOpts = false;
@@ -3425,6 +3534,11 @@ function tokensMutateForeignFiles(
 		return false;
 	}
 	const resolvedRest = resolveRestForParser(rest, raw, ctx);
+	if (cmd === "scp") {
+		const destination = scpDestinationPath(resolvedRest);
+		if (destination === undefined || isScpRemotePath(destination)) return false;
+		return isForeignRepoPath(destination, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+	}
 	if (cmd === "tar") {
 		const parsed = parseTarArgs(resolvedRest);
 		if (parsed.listOnly) return false;
@@ -3836,6 +3950,38 @@ function secondPositionalOutputTarget(
 		if (positionals === 2) return resolveOptionTarget(raw?.[i], arg, ctx, 0);
 	}
 	return undefined;
+}
+
+const SCP_SHORT_OPTS_WITH_VALUE = new Set(["c", "D", "F", "i", "J", "l", "o", "P", "S"]);
+
+function scpDestinationPath(rest: string[]): string | undefined {
+	const positionals: string[] = [];
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			for (let j = 1; j < arg.length; j++) {
+				if (!SCP_SHORT_OPTS_WITH_VALUE.has(arg[j]!)) continue;
+				if (j === arg.length - 1) i += 1;
+				break;
+			}
+			continue;
+		}
+		positionals.push(arg);
+	}
+	return positionals.length >= 2 ? positionals[positionals.length - 1] : undefined;
+}
+
+function isScpRemotePath(path: string): boolean {
+	if (/^[A-Za-z]:[\\/]/.test(path)) return false;
+	const colon = path.indexOf(":");
+	if (colon <= 0) return false;
+	const host = path.slice(0, colon);
+	return !host.includes("/") && !host.includes("\\");
 }
 
 function simpleOutputOptionTargets(
@@ -5223,6 +5369,7 @@ function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 		return simpleOutputOptionTargets(rest, undefined, undefined).length === 0;
 	}
 	if (CROSS_WT_COMPRESSION_COMMANDS.has(cmd)) return compressorIsReadOnly(cmd, rest);
+	if (cmd === "tree") return simpleOutputOptionTargets(rest, undefined, undefined).length === 0;
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") {
 		const parsed = parseSedPerlArgs("sed", rest);
