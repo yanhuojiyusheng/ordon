@@ -115,6 +115,8 @@ export interface CapacityReviewVerdict {
 
 export interface CapacityTaskView {
 	taskId: string;
+	/** Originating workflow id when this row is a workflow step task. */
+	workflowId?: string;
 	target: string;
 	assigner: string;
 	assignerDepartment?: string;
@@ -1577,6 +1579,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 
 interface DecisionRow {
 	taskId: string;
+	workflowId?: string;
 	target: string;
 	hasWorktree: boolean;
 	line: string;
@@ -1750,6 +1753,7 @@ function collectDecisionsView(
 			const line = `  ${cols.join("  ")}`;
 			mergeReady.push({
 				taskId: task.taskId,
+				...(task.workflowId ? { workflowId: task.workflowId } : {}),
 				target: task.target,
 				hasWorktree: Boolean(task.hasWorktree),
 				line,
@@ -1778,6 +1782,19 @@ function collectDecisionsView(
 	].join("\n");
 
 	return { mergeReady, rework, needsDecision, inProgress, signature };
+}
+
+function formatMergeReadyFinishItems(rows: readonly DecisionRow[]): string {
+	const workflows = new Map<string, boolean>();
+	for (const row of rows) {
+		const wfId = row.workflowId?.trim() || row.taskId;
+		workflows.set(wfId, (workflows.get(wfId) ?? false) || row.hasWorktree);
+	}
+	const entries = [...workflows.entries()].slice(0, 5);
+	const sample = entries
+		.map(([wfId, hasWorktree]) => (hasWorktree ? `{ wfId: "${wfId}", merge: true }` : `{ wfId: "${wfId}" }`))
+		.join(", ");
+	return `${sample}${workflows.size > 5 ? ", ..." : ""}`;
 }
 
 function renderDecisionsBlock(
@@ -1825,12 +1842,7 @@ function renderDecisionsBlock(
 		lines.push(`MERGE READY (${view.mergeReady.length})`);
 		for (const row of shownMerge) lines.push(row.line);
 		if (view.mergeReady.length >= 2) {
-			const sampleItems = view.mergeReady
-				.slice(0, 5)
-				.map((r) => (r.hasWorktree ? `{ wfId: "${r.taskId}", merge: true }` : `{ wfId: "${r.taskId}" }`))
-				.join(", ");
-			const suffix = view.mergeReady.length > 5 ? ", ..." : "";
-			lines.push(`  -> finish_wf({ items: [${sampleItems}${suffix}] })`);
+			lines.push(`  -> finish_wf({ items: [${formatMergeReadyFinishItems(view.mergeReady)}] })`);
 		}
 	}
 	if (shownRework.length > 0) {

@@ -43,6 +43,8 @@ export interface DiskTaskRecord {
 	title?: string;
 	parentTaskId?: string;
 	rootTaskId?: string;
+	/** Originating workflow id when this row is a workflow step task. */
+	workflowId?: string;
 	reviewOf?: string;
 	reviewOfVersion?: number;
 	followUpOf?: string;
@@ -991,9 +993,24 @@ function readDiskTeamMemberSessionFiles(stewardRoot: string): Record<string, { s
 	return members;
 }
 
+function formatDiskMergeReadyFinishItems(
+	rows: readonly { taskId: string; workflowId?: string; hasWorktree: boolean }[],
+): string {
+	const workflows = new Map<string, boolean>();
+	for (const row of rows) {
+		const wfId = row.workflowId?.trim() || row.taskId;
+		workflows.set(wfId, (workflows.get(wfId) ?? false) || row.hasWorktree);
+	}
+	const entries = [...workflows.entries()].slice(0, 5);
+	const sample = entries
+		.map(([wfId, hasWorktree]) => (hasWorktree ? `{ wfId: "${wfId}", merge: true }` : `{ wfId: "${wfId}" }`))
+		.join(", ");
+	return `${sample}${workflows.size > 5 ? ", ..." : ""}`;
+}
+
 function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskTaskRecord[]): string {
 	const members = readDiskTeamMemberSessionFiles(stewardRoot);
-	const mergeReady: Array<{ taskId: string; hasWorktree: boolean; line: string; createdAt: number }> = [];
+	const mergeReady: Array<{ taskId: string; workflowId?: string; hasWorktree: boolean; line: string; createdAt: number }> = [];
 	const rework: Array<{ line: string; createdAt: number }> = [];
 	const needsDecision: Array<{ line: string; priority: number; createdAt: number }> = [];
 	let activeCount = 0;
@@ -1113,6 +1130,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 			else if (hasWorktree) badges.push("[wt]");
 			mergeReady.push({
 				taskId,
+				...(typeof rec.workflowId === "string" && rec.workflowId.trim() ? { workflowId: rec.workflowId.trim() } : {}),
 				hasWorktree,
 				line: `  ${[taskId, target, ...(label ? [label] : []), badges.join(" ")].join("  ")}`,
 				createdAt,
@@ -1142,11 +1160,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		lines.push(`MERGE READY (${mergeReady.length})`);
 		for (const row of mergeReady) lines.push(row.line);
 		if (mergeReady.length >= 2) {
-			const sample = mergeReady
-				.slice(0, 5)
-				.map((r) => (r.hasWorktree ? `{ wfId: "${r.taskId}", merge: true }` : `{ wfId: "${r.taskId}" }`))
-				.join(", ");
-			lines.push(`  -> finish_wf({ items: [${sample}${mergeReady.length > 5 ? ", ..." : ""}] })`);
+			lines.push(`  -> finish_wf({ items: [${formatDiskMergeReadyFinishItems(mergeReady)}] })`);
 		}
 	}
 	if (rework.length > 0) {

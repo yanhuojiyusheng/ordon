@@ -469,6 +469,93 @@ it('get_task({ section: "decisions" }) works for both Boss runtime and Manager d
 	expect(mgrText).not.toContain("t-boss-1");
 });
 
+it("[DECISIONS] uses workflowId for step-task finish_wf hints and dedupes multiple steps of one workflow", () => {
+	const dir = freshDir("steward-decisions-workflow-id");
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-decisions-workflow-id",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, paths, [
+		{ name: "hai", codename: "Hai", role: "worker", department: "" },
+		{ name: "mu", codename: "Mu", role: "worker", department: "" },
+	]);
+	saveTeam(paths, rt.team);
+	rt.reload();
+
+	const now = Date.now();
+	const tasks: CapacityTaskView[] = [
+		{
+			taskId: "t-step-1",
+			workflowId: "wf-1",
+			target: "hai",
+			assigner: "boss",
+			state: "pending_review",
+			title: "step one",
+			hasWorktree: true,
+			createdAt: now - 5_000,
+		},
+		{
+			taskId: "t-step-2",
+			workflowId: "wf-1",
+			target: "mu",
+			assigner: "boss",
+			state: "pending_review",
+			title: "step two",
+			hasWorktree: true,
+			createdAt: now - 4_000,
+		},
+		{
+			taskId: "t-step-3",
+			workflowId: "wf-2",
+			target: "hai",
+			assigner: "boss",
+			state: "pending_review",
+			title: "step three",
+			hasWorktree: true,
+			createdAt: now - 3_000,
+		},
+	];
+	const foreground = formatDecisionsQueue({ owner: "boss", team: rt.team, tasks, now }, { includeCapacity: false });
+	const expectedHint =
+		'finish_wf({ items: [{ wfId: "wf-1", merge: true }, { wfId: "wf-2", merge: true }] })';
+	expect(foreground).toContain(expectedHint);
+	expect(foreground).not.toContain('wfId: "t-step-');
+	expect((foreground.match(/wfId: "wf-1"/g) ?? []).length).toBe(1);
+
+	const store = new TaskStore(paths);
+	store.mutate((map, markDirty) => {
+		for (const task of tasks) {
+			map.set(task.taskId, {
+				taskId: task.taskId,
+				...(task.workflowId ? { workflowId: task.workflowId } : {}),
+				target: task.target,
+				assigner: task.assigner,
+				assignerLabel: "boss",
+				title: task.title,
+				text: task.title ?? task.taskId,
+				state: "pending_review",
+				worktreeBranch: `steward/${task.taskId}`,
+				deliverableVersion: 1,
+				createdAt: task.createdAt,
+			});
+		}
+		markDirty();
+	});
+	const disk = readMemberTasksFromDisk(paths.root, "boss", "manager", undefined, 1, "decisions");
+	expect(disk).toContain(expectedHint);
+	expect(disk).not.toContain('wfId: "t-step-');
+	expect((disk.match(/wfId: "wf-1"/g) ?? []).length).toBe(1);
+
+	const runtimeDecisions = rt.getTaskText({ section: "decisions" });
+	expect(runtimeDecisions).toContain(expectedHint);
+	expect(runtimeDecisions).not.toContain('wfId: "t-step-');
+	expect((runtimeDecisions.match(/wfId: "wf-1"/g) ?? []).length).toBe(1);
+});
+
 it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides completed reviews from the reviewing gate', () => {
 	const dir = freshDir("steward-decisions-disk-conflict");
 	const paths = stewardPaths(dir);

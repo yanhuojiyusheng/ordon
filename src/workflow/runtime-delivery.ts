@@ -610,6 +610,7 @@ export class DeliveryController {
 				candidateProgressTimes.length > 0 ? Math.max(...candidateProgressTimes) : undefined;
 			tasks.push({
 				taskId: rec.taskId,
+				...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 				target: rec.target,
 				assigner: rec.assigner,
 				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
