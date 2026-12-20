@@ -111,29 +111,31 @@
 
 | Key / action | Effect |
 | --- | --- |
-| `Esc` / `q` | Close the view. On the member detail page or task detail page both go back one level; on the task panel `Esc` closes the panel back to the main view while `q` closes the whole view |
-| `←` / `→` | Page departments (in the task panel, cycle the four tabs: Tasks / Waiting / Plans / History task and wait trees) |
-| `↑` / `↓` / `PgUp` / `PgDn` | Vertical scrolling (moves the selection when the timeline or the task panel is expanded) |
+| `Esc` / `q` | Close the view. On the member detail page or task detail page both go back one level; on the task panel `Esc` steps back from the Workflows graph to the workflow list and then closes the panel back to the main view, while `q` closes the whole view |
+| `←` / `→` | Page departments (in the task panel, cycle the five tabs: Tasks / Waiting / Plans / History / Workflows; inside the Workflows graph, move across layers) |
+| `↑` / `↓` / `PgUp` / `PgDn` | Vertical scrolling (moves the selection when the timeline or the task panel is expanded; inside the Workflows graph, move within a layer) |
 | `Tab` / `Shift+Tab` | Cycle the selection through boss and all members, clearing it after a full round (in the task panel, switch tabs) |
-| `Enter` | Open the detail page of the selected member (in the task panel, open the selected task's detail page) |
-| `k` | Open or close the task panel (`1` Tasks task tree / `2` Waiting wait tree / `3` Plans plan / `4` History history tree) |
-| `1`～`4` | Jump straight to the matching tab inside the task panel: Tasks task tree / Waiting wait tree / Plans plan / History history tree |
+| `Enter` | Open the detail page of the selected member (in the task panel, open the selected task's detail page; in Workflows, enter graph focus and then open the selected node's bound task detail) |
+| `k` | Open or close the task panel (`1` Tasks task tree / `2` Waiting wait tree / `3` Plans plan / `4` History history tree / `5` Workflows pipeline graph) |
+| `1`～`5` | Jump straight to the matching tab inside the task panel: Tasks task tree / Waiting wait tree / Plans plan / History history tree / Workflows pipeline graph |
 | `p` | Jump to or collapse the `[3] Plans` plan tab (the boss' and every member's tri-state step tree live) |
+| `w` | Jump to or collapse the `[5] Workflows` pipeline graph tab (live `workflows.json` + archived `workflow-history.jsonl` rendered as a layered directed graph) |
+| `z` | Inside `[5] Workflows`: toggle node density between 3-row cards and 1-row pills |
 | `t` | Main view: timeline height (`2 rows → half screen → hidden`); inside a Boss/member detail page: toggle that role's task list (one task card at a time; `Enter` opens full task & deliverable details) |
 | `f` | Filter: all → without system → assign/receipt (including talk/close/report) → selected only |
 | `r` | Replay the latest message and its arrival bubble (when the timeline is expanded, replay the selected one) |
 | `e` | In the Boss/member detail page: toggle full expansion vs. folding of long tool call arguments & tool results (`g`/`G` or `Home`/`End` jump to top/bottom) |
 | `h` | Open or close the help overlay (any key closes it) |
-| Mouse wheel / left button | Wheel scrolls the current view/list/detail; a click selects a card, a double click opens the member detail page |
+| Mouse wheel / left button | Wheel scrolls the current view/list/detail; a click selects a card (or a workflow row/node in `[5] Workflows`), a double click opens the member or bound task detail page |
 
 ## Size adaptation
 
 | Terminal | Mode |
 | --- | --- |
-| ≥ 120×36 | Wide: boss output 6 lines, member card output 3 lines, sparklines shown |
-| ≥ 80×24 | Standard: boss output 4 lines, member cards 5 rows tall |
-| ≥ 60×18 | Compact: member cards 2 rows, only the bus backbone arrows are drawn; the task panel tab bar uses short labels so all four tabs stay visible |
-| smaller | List: one person per line, no arrows, messages become a blinking `◀ from boss` at the line end |
+| ≥ 120×36 | Wide: boss output 6 lines, member card output 3 lines, sparklines shown; `[5] Workflows` shows left workflow list + right graph, inspector and legend |
+| ≥ 80×24 | Standard: boss output 4 lines, member cards 5 rows tall; `[5] Workflows` collapses the list to a single-row selector and auto-fits card/pill density |
+| ≥ 60×18 | Compact: member cards 2 rows, only the bus backbone arrows are drawn; the task panel tab bar uses short labels so all five tabs stay visible; `[5] Workflows` uses compact pill density |
+| smaller | List: one person per line, no arrows, messages become a blinking `◀ from boss` at the line end; `[5] Workflows` falls back to a compact text topology |
 
 ## Configuration
 
@@ -159,7 +161,8 @@ The code lives in `src/tui/view/` (`canvas.ts` and `palette.ts` are shared with 
 | `snapshot.ts` | Collects the data the view needs from runtime and feed (pure functions) |
 | `layout.ts` | Computes columns, cards, corridors and paging from the snapshot and terminal size (pure functions) |
 | `feed.ts` | In-memory and streaming data source: boss live output, message ring buffer (500), bubbles, activity, and `timeline.jsonl` persistence/replay |
-| `render.ts` | Draws the snapshot, frame, bus label, the four-tab task panel, detail pages and help onto the canvas |
+| `render.ts` | Draws the snapshot, frame, bus label, the five-tab task panel, detail pages and help onto the canvas |
+| `wf-snapshot.ts` / `wf-layout.ts` / `wf-draw.ts` / `wf-pane.ts` | Normalizes live + archived workflows (M13 redacted), computes the deterministic layered Sugiyama-lite graph layout (with bottom-attached loop lanes), rasterizes edges via a 4-direction line mask and draws cards/pills, inspector, legend and the `< 60`-col text fallback |
 | `paths.ts` | Draws message flight animations (preview dots, comet trail, directional heads, arrival arrows), border ports and crossings |
 | `route.ts` / `animator.ts` | Orthogonal routing and the arrow timeline |
 | `view.ts` / `index.ts` | The full-screen component, keyboard and mouse handling, timers, collapse/restore and public exports |

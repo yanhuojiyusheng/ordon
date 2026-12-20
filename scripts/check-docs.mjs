@@ -961,9 +961,9 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 // The view-doc gate only checks the existing key table and the README plan entry: it avoids banning ordinary phrases
 // like "dispatch relationship / wait relationship" across the whole file, and it does not bind the doc check to
 // production-code syntax details.
-check("view: the four task-panel tabs in the key table match the README plan entry", () => {
+check("view: the five task-panel tabs in the key table match the README plan entry", () => {
 	const viewDoc = read("docs/VIEW.md");
-	const tabs = ["Tasks", "Waiting", "Plans", "History"];
+	const tabs = ["Tasks", "Waiting", "Plans", "History", "Workflows"];
 	const rows = viewDoc.split("\n").filter((line) => line.trimStart().startsWith("| `"));
 	const row = (key) => rows.find((line) => line.trimStart().startsWith(`| \`${key}\` |`));
 	const violations = [];
@@ -974,20 +974,22 @@ check("view: the four task-panel tabs in the key table match the README plan ent
 			const cell = `\`${i + 1}\` ${tabs[i]}`;
 			if (!kRow.includes(cell)) violations.push(`the k row misses ${cell}`);
 		}
-	const allRow = row("1`～`4");
-	if (!allRow) violations.push("missing the `1`～`4` direct tab-jump row");
-	else for (const tab of tabs) if (!allRow.includes(tab)) violations.push(`the 1～4 row misses ${tab}`);
+	const allRow = row("1`～`5");
+	if (!allRow) violations.push("missing the `1`～`5` direct tab-jump row");
+	else for (const tab of tabs) if (!allRow.includes(tab)) violations.push(`the 1～5 row misses ${tab}`);
 	const arrowsRow = row("←` / `→");
 	if (!arrowsRow) violations.push("missing the `←` / `→` row");
 	else {
-		if (!/four tabs|四页签/.test(arrowsRow)) violations.push("the ←/→ row does not cover the four tabs");
+		if (!/five tabs|五页签/.test(arrowsRow)) violations.push("the ←/→ row does not cover the five tabs");
 		for (const tab of tabs) if (!arrowsRow.includes(tab)) violations.push(`the ←/→ row misses ${tab}`);
 	}
 	const pRow = row("p");
 	if (!pRow || !/\[3\] (?:计划|Plans?)/.test(pRow)) violations.push("the p row does not point at [3] Plans");
+	const wRow = row("w");
+	if (!wRow || !/\[5\] (?:工作流|Workflows?)/.test(wRow)) violations.push("the w row does not point at [5] Workflows");
 	if (rows.some((line) => line.trimStart().startsWith("| `空格` |")))
 		violations.push("the key table must not still list the removed space-key relationship lines");
-	assert(violations.length === 0, `docs/VIEW.md key table does not match the four-tab contract: ${violations.join("; ")}`);
+	assert(violations.length === 0, `docs/VIEW.md key table does not match the five-tab contract: ${violations.join("; ")}`);
 
 	const planLines = readme
 		.split("\n")
