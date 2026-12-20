@@ -262,6 +262,57 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		}
 	});
 
+	it("redacts npm auth tokens, scoped container login passwords, htpasswd batch passwords, and PGPASS", () => {
+		for (const [input, expected] of [
+			["npm config set //registry.npmjs.org/:_authToken npmSecret42", "npm config set //registry.npmjs.org/:_authToken [REDACTED]"],
+			["npm config set //registry.npmjs.org/:_authToken=npmSecret42", "npm config set //registry.npmjs.org/:_authToken=[REDACTED]"],
+			['npm config set //registry.npmjs.org/:_authToken "npmSecret42"', "npm config set //registry.npmjs.org/:_authToken [REDACTED]"],
+			["npm config set authToken npmSecret42", "npm config set authToken [REDACTED]"],
+			["npm config set //registry.npmjs.org/:_authToken = npmSecret42", "npm config set //registry.npmjs.org/:_authToken = [REDACTED]"],
+			["docker login -u alice -p dockerSecret42 registry.example.com", "docker login -u alice -p [REDACTED] registry.example.com"],
+			["docker login -u alice --password dockerSecret42 registry.example.com", "docker login -u alice --password=[REDACTED] registry.example.com"],
+			["docker login -u alice --password=dockerSecret42 registry.example.com", "docker login -u alice --password=[REDACTED] registry.example.com"],
+			["docker login -u alice -pdockerSecret42 registry.example.com", "docker login -u alice -p[REDACTED] registry.example.com"],
+			["podman login -u alice -p dockerSecret42 registry.example.com", "podman login -u alice -p [REDACTED] registry.example.com"],
+			["nerdctl login -u alice -p dockerSecret42 registry.example.com", "nerdctl login -u alice -p [REDACTED] registry.example.com"],
+			["helm registry login -u alice -p dockerSecret42 registry.example.com", "helm registry login -u alice -p [REDACTED] registry.example.com"],
+			["htpasswd -b /etc/nginx/.htpasswd alice htSecret42", "htpasswd -b /etc/nginx/.htpasswd alice [REDACTED]"],
+			["htpasswd -B .htpasswd bob htSecret42", "htpasswd -B .htpasswd bob [REDACTED]"],
+			["htpasswd -cb file user htSecret42", "htpasswd -cb file user [REDACTED]"],
+			["htpasswd -b -c file user htSecret42", "htpasswd -b -c file user [REDACTED]"],
+			["PGPASS = pgSecret42", "PGPASS = [REDACTED]"],
+			["PGPASS=pgSecret42", "PGPASS=[REDACTED]"],
+			["pgpass: pgSecret42", "pgpass: [REDACTED]"],
+			["pgpass=pgSecret42", "pgpass=[REDACTED]"],
+			["export PGPASS=pgSecret42", "export PGPASS=[REDACTED]"],
+			['{"PGPASS":"pgSecret42"}', '{"PGPASS":"[REDACTED]"}'],
+		] as const) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).toBe(expected);
+			expect(redacted, input).not.toContain("Secret42");
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+		}
+		for (const safe of [
+			"npm config set registry https://registry.npmjs.org/",
+			"npm config get //registry.npmjs.org/:_authToken",
+			"docker run -p 8080:8080 image",
+			"docker run --name login -p 8080:8080 image",
+			"docker login -u alice -p --username bob registry.example.com",
+			"htpasswd -c file user",
+			"htpasswd -n file user",
+			"htpasswd -b file user",
+			"verdict: pass",
+			"passed=true",
+			"bypass=1",
+			"tokenizer",
+			"secretary",
+			"password_count: 3",
+			"publicKey",
+		]) {
+			expect(redactCommandSecrets(safe), safe).toBe(safe);
+		}
+	});
+
 	it("stays linear on long unbroken and malformed-brace lines", () => {
 		const huge = `${'a'.repeat(40_000)}: 1`;
 		const started = performance.now();

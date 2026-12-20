@@ -54,7 +54,7 @@ const TIMEOUT_DETAIL_MAX = 240;
 const WORKTREE_PNPM_ENV_PREFIX_RE =
 	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
 const SECRET_ASSIGN_RE =
-	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 /** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */
 const CODE_ASSIGN_NON_SECRET_RE =
 	/^(?:true|false|null|undefined|void|this|super|new|await|async|function|class|typeof|keyof|readonly|return|throw|NaN|Infinity|string|number|boolean|unknown|any|never|object|symbol|bigint)[,;)\]}]*$/;
@@ -177,6 +177,15 @@ const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b|\s--cookie)(?:[ \t]*=[ \t]*|[
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
 const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
+/** `npm config set //registry.npmjs.org/:_authToken <token>` (space- or equals-separated auth token key). */
+const NPM_AUTH_TOKEN_CONFIG_RE =
+	/(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:_?auth[-_]?token))([ \t]*=[ \t]*|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+/** `docker/podman/nerdctl/helm login -p/--password <password>`: scoped to login commands, never `docker run -p`. */
+const CONTAINER_LOGIN_PASSWORD_RE =
+	/(\b(?:(?:docker|podman|nerdctl)\b(?:[ \t]+-[^\s]+)*[ \t]+login\b|helm\b(?:[ \t]+-[^\s]+)*[ \t]+(?:registry[ \t]+)?login\b)[^;&|\n]*?(?:[ \t]--password(?:[ \t]*=[ \t]*|[ \t]+(?!-))|[ \t]-p(?:[ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s=-]))))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+/** `htpasswd -b/-B <file> <user> <password>`: only batch modes carry a password argument; `-c/-n` without `-b/-B` stay untouched. */
+const HTPASSWD_BATCH_RE =
+	/(\bhtpasswd\b(?:[ \t]+-[A-Za-z]+)*?[ \t]+-[A-Za-z]*[bB][A-Za-z]*(?:[ \t]+-[A-Za-z]+)*[ \t]+[^\s"';|&]+[ \t]+[^\s"';|&]+)([ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
 /** Known redis-cli option tokens that may follow `-a`/`--pass` without being a password (including `--opt=value` spellings). */
 const REDIS_CLI_KNOWN_OPTION = String.raw`(?:-(?:4|6|a|c|d|e|h|i|n|p|r|s|u|v|V|x|X)|--(?:askpass|bigkeys|cacert|cacertdir|cert|client|cluster|command|csv|db|debug|eval|functions|help|hotkeys|info|insecure|interval|json|key|keystats|latency|latency-dist|latency-history|ldb|lru-test|memkeys|no-auth-warning|no-raw|output|pass|pattern|pipe|quoted-input|quoted-output|raw|rdb|repeat|replica|resp2|resp3|scan|slave|sni|stat|threads|tls|uri|url|user|verbose|version))(?:=[^\s"';|&]*)?(?=$|[\s=;|&])`;
 /** `redis-cli -a<password>` / `-a <password>`: scoped to redis-cli so unrelated `-a` flags stay readable; dash-leading passwords are masked unless they are known options. */
@@ -231,8 +240,8 @@ function credentialKeySegments(key: string): string[] {
 		.map((segment) => segment.toLowerCase());
 }
 
-/** Common concatenated all-caps environment credential names (`PGPASSWORD`, `SSHPASS`, `REDISCLI_AUTH`, `MYSQL_PWD`). */
-const KNOWN_CREDENTIAL_ENV_KEYS = new Set(["pgpassword", "sshpass", "rediscliauth", "mysqlpwd"]);
+/** Common concatenated all-caps environment credential names (`PGPASSWORD`, `PGPASS`, `SSHPASS`, `REDISCLI_AUTH`, `MYSQL_PWD`). */
+const KNOWN_CREDENTIAL_ENV_KEYS = new Set(["pgpassword", "pgpass", "sshpass", "rediscliauth", "mysqlpwd"]);
 
 /** Match credential key names by whole word segments (camelCase / snake_case / kebab-case) instead of substrings. */
 function isCredentialKeyName(key: string, includeHeaders = true): boolean {
@@ -657,7 +666,10 @@ export function redactCommandSecrets(text: string): string {
 		.replace(INLINE_TOKEN_HEADER_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_AUTH_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value));
 	return redactColonSecrets(withHeaders)
+		.replace(NPM_AUTH_TOKEN_CONFIG_RE, "$1$2$3[REDACTED]")
 		.replace(CURL_COOKIE_RE, redactCurlCookieValue)
+		.replace(CONTAINER_LOGIN_PASSWORD_RE, "$1[REDACTED]")
+		.replace(HTPASSWD_BATCH_RE, "$1$2[REDACTED]")
 		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
 		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]")
