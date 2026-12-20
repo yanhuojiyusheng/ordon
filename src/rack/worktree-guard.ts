@@ -1148,7 +1148,7 @@ function inspectShellCommand(
 			// Resolve static shell assignments (`DIR=/repo; cd "$DIR"`) so foreign paths stay trackable; anything else
 			// (unresolved variables, globs, command substitutions, `cd -`, bare `popd`) is tracked as unknown and fails closed.
 			if (cmd === "popd") {
-				cwd = dirStack.length > 0 ? dirStack.pop()! : CWD_UNKNOWN;
+				cwd = rest.length === 0 && dirStack.length > 0 ? dirStack.pop()! : CWD_UNKNOWN;
 				continue;
 			}
 			if (cmd === "cd" || cmd === "pushd") {

@@ -120,6 +120,35 @@ describe("worktree-guard: unknown cd/pushd cwd fails closed", () => {
 	});
 });
 
+describe("worktree-guard: popd with arguments fails closed", () => {
+	it("blocks popd options after pushd, while allowing bare popd recovery and read-only commands", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`pushd "${repo}" && popd -n && echo pwned > README.md`,
+			`pushd "${repo}" && popd +1 && touch PWNED`,
+			`pushd "${repo}" && popd -- -1 && touch PWNED`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected popd-with-args write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`pushd "${repo}" && popd && touch local.ts`,
+			`pushd "${repo}" && popd -n && ls`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected bare popd recovery/read-only command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: variable-expanded cross-worktree writes", () => {
 	it("blocks resolved/unresolved variable paths and nested positional writes without breaking own-worktree variables", () => {
 		const { repo, ownWt } = createWorktreeFixture();
