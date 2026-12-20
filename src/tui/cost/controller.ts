@@ -10,7 +10,8 @@ import {
 import { pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { errorScreenLines, summarizeTuiError } from "../fault.js";
 import { createPalette, type ViewThemeLike } from "../view/palette.js";
-import type { ViewConfig } from "../view/types.js";
+import { DeliverableContentCache } from "../view/transcript.js";
+import type { TaskDeliverableView, ViewConfig } from "../view/types.js";
 import { buildCostSnapshot, COST_TABS, nextSortKey, sortCostAgents, tabIndexForDigit, turnRecordKey } from "./model.js";
 import { bi, renderCostView } from "./render.js";
 import type { CostAgentRow, CostSnapshot, CostSnapshotInput, CostTab, CostViewState } from "./types.js";
@@ -26,6 +27,10 @@ export interface CostHostBridge {
 	getViewConfig(): ViewConfig | undefined;
 	/** Active UI language (read every frame so a hot switch take effect immediately); defaults to `en` rendering. */
 	getLanguage?(): StewardLanguage;
+	/** Optional project root for displaying relative deliverable/report paths in Goal task detail modals. */
+	getProjectRoot?(): string | undefined;
+	/** Optional active team state root (`.pi/steward/teams/<name>`) for artifact path containment. */
+	getTeamRoot?(): string | undefined;
 	subscribe?(onChange: () => void): () => void;
 }
 
@@ -175,6 +180,7 @@ export class CostOverlayComponent implements Component {
 	private snapshot: CostSnapshot | undefined;
 	private sortedAgents: CostAgentRow[] = [];
 	private loadError: unknown;
+	private readonly deliverableCache = new DeliverableContentCache();
 	private readonly state: CostViewState;
 
 	constructor(
@@ -223,6 +229,7 @@ export class CostOverlayComponent implements Component {
 		this.disposed = true;
 		if (this.timer) clearTimeout(this.timer);
 		this.timer = undefined;
+		this.deliverableCache.clear();
 		this.unsub?.();
 	}
 
@@ -305,7 +312,18 @@ export class CostOverlayComponent implements Component {
 		}
 		const cfg = this.bridge.getViewConfig();
 		const palette = createPalette(this.theme, Boolean(cfg?.ascii));
-		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents, this.lang);
+		let goalDeliverable: TaskDeliverableView | undefined;
+		if (this.state.detailKind === "goal" && this.state.detailId) {
+			const target = snapshot.goalRows.find((r) => r.taskId === this.state.detailId);
+			if (target) {
+				goalDeliverable = this.deliverableCache.read(
+					target,
+					this.bridge.getProjectRoot?.(),
+					this.bridge.getTeamRoot?.(),
+				);
+			}
+		}
+		return renderCostView(snapshot, this.state, width, height, palette, this.sortedAgents, this.lang, goalDeliverable);
 	}
 
 	private pruneMissingDetail(snapshot: CostSnapshot): void {

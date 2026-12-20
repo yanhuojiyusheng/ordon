@@ -2268,3 +2268,93 @@ it("cost view: team efficiency tab, token-first ranking and plain activity repor
 	expect(plainZh).toContain("团队效能：");
 	expect(plainZh).toContain("下属利用率（2 人）");
 });
+
+it("cost view: goal task detail modal auto-wraps long lines and displays full task text and full deliverable result without truncation", () => {
+	const longBodyLines = Array.from({ length: 16 }, (_, i) =>
+		`Paragraph #${i + 1}: verify end-to-end cache invalidation across isolated worktree merges and confirm zero dropped findings in downstream audit step ${i + 1}.`,
+	);
+	const longDeliverableLines = [
+		"# Deliverable: t-goal-wrap (v2)",
+		"",
+		"## Summary",
+		"Fixed the lock contention bug and verified every single edge case across all 16 regression suites with zero regressions remaining at the tail marker END_OF_DELIVERABLE_LINE.",
+		"",
+		"## Verification",
+		...Array.from({ length: 14 }, (_, i) => `- check-${i + 1}: passed (tail-marker-${i + 1})`),
+	];
+
+	const snap = buildCostSnapshot({
+		members: [],
+		metrics: [],
+		traces: [],
+		taskHistory: [
+			{
+				version: 1,
+				taskId: "t-goal-wrap",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "Lin",
+				department: "",
+				title: "Fix lock contention",
+				text: longBodyLines.join("\n"),
+				outcome: "done",
+				createdAt: 1_000,
+				finishedAt: 5_000,
+				durationMs: 4_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+				reportPath: "/tmp/nonexistent-report.md",
+				deliverablePath: "/tmp/nonexistent-deliverable.v2.md",
+				deliverableVersion: 2,
+				summary: "Short fallback summary",
+			},
+		],
+	});
+
+	expect(snap.goalRows[0]?.deliverablePath).toBe("/tmp/nonexistent-deliverable.v2.md");
+	expect(snap.goalRows[0]?.deliverableVersion).toBe(2);
+
+	const palette = createPalette(fakeTheme("dark"), false);
+	const deliverable = {
+		path: "/tmp/nonexistent-deliverable.v2.md",
+		displayPath: ".pi/steward/teams/default/members/worker-Lin-w1/deliverables/t-goal-wrap.v2.md",
+		version: 2,
+		versions: [1, 2],
+		isDeliverable: true,
+		lines: longDeliverableLines,
+	};
+
+	// Narrow width (72 cols) + tall height so we can check wrapping on page 0 and scroll all the way to the bottom.
+	const stateTop: CostViewState = {
+		tab: "goals",
+		sortKey: "total",
+		cursor: 0,
+		scroll: 0,
+		detailKind: "goal",
+		detailId: "t-goal-wrap",
+		detailScroll: 0,
+		showHelp: false,
+	};
+	const topRendered = renderCostView(snap, stateTop, 72, 24, palette, undefined, "zh", deliverable);
+	expect(topRendered.length).toBe(24);
+	for (const l of topRendered) expect(visibleWidth(l)).toBe(72);
+	const maxScroll = stateTop.detailScrollLimit ?? 0;
+	expect(maxScroll, "wrapped full goal text + deliverable must exceed one viewport and be scrollable").toBeGreaterThan(20);
+
+	// Walk through the scrolled modal and verify zero truncated lines: both line #16 of Task text and the final deliverable line appear in full.
+	const collected: string[] = [];
+	for (let offset = 0; offset <= maxScroll; offset += 12) {
+		const s: CostViewState = { ...stateTop, detailScroll: offset };
+		collected.push(stripTerminalSequences(renderCostView(snap, s, 72, 24, palette, undefined, "zh", deliverable).join("\n")));
+	}
+	const sBottom: CostViewState = { ...stateTop, detailScroll: maxScroll };
+	collected.push(stripTerminalSequences(renderCostView(snap, sBottom, 72, 24, palette, undefined, "zh", deliverable).join("\n")));
+	const fullText = collected.join("\n");
+
+	expect(fullText).toContain("Paragraph #16:");
+	expect(fullText).toContain("step 16.");
+	expect(fullText).toContain("交付成果 v2 [v1,v2]");
+	expect(fullText).toContain("END_OF_DELIVERABLE_LINE");
+	expect(fullText).toContain("tail-marker-14");
+});

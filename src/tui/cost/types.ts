@@ -76,6 +76,9 @@ export interface CostGoalRow {
 	treeCost: number;
 	summary?: string;
 	text?: string;
+	deliverablePath?: string;
+	deliverableVersion?: number;
+	reportPath?: string;
 }
 
 export interface CostSnapshotInput {

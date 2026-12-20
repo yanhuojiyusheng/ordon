@@ -414,6 +414,9 @@ interface GoalDraftNode {
 	intervals: Array<[number, number]>;
 	summary?: string;
 	text?: string;
+	deliverablePath?: string;
+	deliverableVersion?: number;
+	reportPath?: string;
 }
 
 function makeCostTreePrefixes(ancestorsHasNext: readonly boolean[], isLast: boolean): { unicode: string; ascii: string } {
@@ -498,6 +501,9 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			}
 			prev.summary = h.summary;
 			prev.text = h.text;
+			if (h.deliverablePath) prev.deliverablePath = h.deliverablePath;
+			if (h.deliverableVersion !== undefined) prev.deliverableVersion = h.deliverableVersion;
+			if (h.reportPath) prev.reportPath = h.reportPath;
 		} else {
 			nodes.set(h.taskId, {
 				taskId: h.taskId,
@@ -517,6 +523,9 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 				intervals: h.finishedAt > h.createdAt ? [[h.createdAt, h.finishedAt]] : [],
 				summary: h.summary,
 				text: h.text,
+				...(h.deliverablePath ? { deliverablePath: h.deliverablePath } : {}),
+				...(h.deliverableVersion !== undefined ? { deliverableVersion: h.deliverableVersion } : {}),
+				...(h.reportPath ? { reportPath: h.reportPath } : {}),
 			});
 		}
 	}
@@ -549,6 +558,9 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			prev.activityAt = Math.max(prev.activityAt, start);
 			if (end > start) prev.intervals.push([start, end]);
 			prev.text = t.text;
+			if (t.deliverablePath) prev.deliverablePath = t.deliverablePath;
+			if (t.deliverableVersion !== undefined) prev.deliverableVersion = t.deliverableVersion;
+			if (t.reportPath) prev.reportPath = t.reportPath;
 		} else {
 			nodes.set(t.taskId, {
 				taskId: t.taskId,
@@ -567,6 +579,9 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 				ownCost: 0,
 				intervals: end > start ? [[start, end]] : [],
 				text: t.text,
+				...(t.deliverablePath ? { deliverablePath: t.deliverablePath } : {}),
+				...(t.deliverableVersion !== undefined ? { deliverableVersion: t.deliverableVersion } : {}),
+				...(t.reportPath ? { reportPath: t.reportPath } : {}),
 			});
 		}
 	}
@@ -695,6 +710,9 @@ export function buildCostGoalRows(input: Pick<CostSnapshotInput, "metrics" | "ta
 			treeCost: r.cost,
 			...(node.summary ? { summary: node.summary } : {}),
 			...(node.text ? { text: node.text } : {}),
+			...(node.deliverablePath ? { deliverablePath: node.deliverablePath } : {}),
+			...(node.deliverableVersion !== undefined ? { deliverableVersion: node.deliverableVersion } : {}),
+			...(node.reportPath ? { reportPath: node.reportPath } : {}),
 		});
 		const kids = childrenMap.get(node.taskId) ?? [];
 		kids.forEach((child, idx) => {

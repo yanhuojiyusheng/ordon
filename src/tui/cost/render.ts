@@ -2,10 +2,13 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { type BilingualText, pickLang, type StewardLanguage } from "../../i18n/index.js";
 import { roleLabel } from "../../rack/rack-protocol.js";
 import { cacheHitRate, formatDuration } from "../../workflow/metrics.js";
+import { redactCommandSecrets } from "../../workflow/report.js";
 import type { TokenTraceRecord } from "../../workflow/token-trace.js";
 import { Canvas, type CellStyle } from "../view/canvas.js";
 import { formatClock } from "../view/messages.js";
 import type { ViewPalette } from "../view/palette.js";
+import { wrapLogLineDetailed } from "../view/render.js";
+import type { TaskDeliverableView } from "../view/types.js";
 import { COST_TABS, sortKeyLabel, turnRecordKey } from "./model.js";
 import { renderDiagTab } from "./render-diag.js";
 import {
@@ -949,7 +952,11 @@ function renderGoalsTab(
 	}
 }
 
-function buildGoalDetailLines(row: CostGoalRow, lang: StewardLanguage): string[] {
+function buildGoalDetailLines(
+	row: CostGoalRow,
+	lang: StewardLanguage,
+	deliverable?: TaskDeliverableView,
+): string[] {
 	const wallMs = row.treeWallMs ?? 0;
 	const workMs = (row.treeStaffWorkMs ?? 0) > 0 ? row.treeStaffWorkMs! : row.treeDurationMs;
 	const speedup = wallMs > 0 && workMs > 0 ? workMs / wallMs : undefined;
@@ -996,12 +1003,62 @@ function buildGoalDetailLines(row: CostGoalRow, lang: StewardLanguage): string[]
 		),
 	];
 	if (row.text?.trim()) {
-		lines.push("", pickLang(lang, bi("Task text:", "任务正文:")), ...row.text.trim().split(/\r?\n/).slice(0, 12).map((l) => `  ${l}`));
+		const rawBody = redactCommandSecrets(row.text.trim());
+		lines.push("", pickLang(lang, bi("Task text:", "任务正文:")), ...rawBody.split(/\r?\n/).map((l) => `  ${l}`));
 	}
-	if (row.summary?.trim()) {
-		lines.push("", pickLang(lang, bi("Completion summary:", "结单摘要:")), ...row.summary.trim().split(/\r?\n/).slice(0, 8).map((l) => `  ${l}`));
+	if (deliverable && deliverable.lines.length > 0) {
+		const versionTag =
+			deliverable.isDeliverable && deliverable.version !== undefined
+				? deliverable.versions && deliverable.versions.length > 1
+					? ` v${deliverable.version} [v${deliverable.versions.join(",v")}]`
+					: ` v${deliverable.version}`
+				: "";
+		const sectionHead = deliverable.isDeliverable
+			? pickLang(
+					lang,
+					bi(
+						`Deliverable${versionTag} (${deliverable.displayPath}):`,
+						`交付成果${versionTag}（${deliverable.displayPath}）:`,
+					),
+				)
+			: pickLang(
+					lang,
+					bi(`Delivery report (${deliverable.displayPath}):`, `交付报告（${deliverable.displayPath}）:`),
+				);
+		lines.push("", sectionHead, ...deliverable.lines.map((l) => `  ${l}`));
+	} else if (row.summary?.trim()) {
+		const rawSummary = redactCommandSecrets(row.summary.trim());
+		lines.push("", pickLang(lang, bi("Completion summary:", "结单摘要:")), ...rawSummary.split(/\r?\n/).map((l) => `  ${l}`));
 	}
 	return lines;
+}
+
+const MODAL_WRAP_LINE_CAP = 500;
+
+function wrapModalLines(lines: readonly string[], innerW: number): string[] {
+	if (innerW <= 0) return [];
+	const out: string[] = [];
+	for (const raw of lines) {
+		if (!raw) {
+			out.push("");
+			continue;
+		}
+		if (visibleWidth(raw) <= innerW) {
+			out.push(raw);
+			continue;
+		}
+		// Preserve leading whitespace indent (up to 6 cols) on wrapped continuation lines so body sections stay aligned.
+		const indentMatch = /^( +)/.exec(raw);
+		const rawIndent = indentMatch?.[1] ?? "";
+		const indent = rawIndent.length > 0 && rawIndent.length < Math.min(8, innerW - 4) ? rawIndent : "";
+		const body = indent ? raw.slice(indent.length) : raw;
+		const bodyW = Math.max(1, innerW - indent.length);
+		const wrapped = wrapLogLineDetailed(body, bodyW, MODAL_WRAP_LINE_CAP, false).lines;
+		for (const part of wrapped) {
+			out.push(`${indent}${part}`);
+		}
+	}
+	return out;
 }
 
 function renderModalLines(
@@ -1013,7 +1070,9 @@ function renderModalLines(
 	palette: ViewPalette,
 ): { offset: number; max: number } {
 	const mw = Math.max(8, Math.min(canvas.width - 4, 128));
-	const mh = Math.max(8, Math.min(canvas.height - 2, lines.length + 4));
+	const innerW = Math.max(1, mw - 4);
+	const wrappedLines = wrapModalLines(lines, innerW);
+	const mh = Math.max(8, Math.min(canvas.height - 2, wrappedLines.length + 4));
 	const mx = Math.max(0, Math.floor((canvas.width - mw) / 2));
 	const my = Math.max(0, Math.floor((canvas.height - mh) / 2));
 	canvas.drawBox(mx, my, mw, mh, palette.style("accent", { bold: true }), {
@@ -1025,13 +1084,12 @@ function renderModalLines(
 		fill: true,
 		ascii: palette.ascii,
 	});
-	const innerW = mw - 4;
 	const innerH = mh - 2;
-	const maxOffset = Math.max(0, lines.length - innerH);
+	const maxOffset = Math.max(0, wrappedLines.length - innerH);
 	const clamped = Math.max(0, Math.min(scroll, maxOffset));
-	for (let i = 0; i < innerH && clamped + i < lines.length; i++) {
-		const text = lines[clamped + i]!;
-		canvas.drawText(mx + 2, my + 1 + i, text, palette.style("text"), innerW, true, palette.ascii);
+	for (let i = 0; i < innerH && clamped + i < wrappedLines.length; i++) {
+		const text = wrappedLines[clamped + i]!;
+		canvas.drawText(mx + 2, my + 1 + i, text, palette.style("text"), innerW, false, palette.ascii);
 	}
 	// Return the clamped offset and its cap so callers can write back to state: the input side clamps to the cap and rendering keeps no copy.
 	return { offset: clamped, max: maxOffset };
@@ -1045,6 +1103,7 @@ export function renderCostView(
 	palette: ViewPalette,
 	sortedAgents: readonly CostAgentRow[] = snapshot.agents,
 	lang: StewardLanguage = "en",
+	goalDeliverable?: TaskDeliverableView,
 ): string[] {
 	const w = Math.max(20, Math.floor(width));
 	const h = Math.max(10, Math.floor(height));
@@ -1119,7 +1178,7 @@ export function renderCostView(
 				canvas,
 				pickLang(lang, bi(`Goal task detail · ${target.title}`, `目标任务详情 · ${target.title}`)),
 				backHint,
-				buildGoalDetailLines(target, lang),
+				buildGoalDetailLines(target, lang, goalDeliverable),
 				state.detailScroll,
 				palette,
 			);

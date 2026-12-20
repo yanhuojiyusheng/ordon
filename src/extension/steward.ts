@@ -1244,6 +1244,8 @@ export default function (pi: ExtensionAPI) {
 				getViewConfig: () =>
 					({ ...runtime?.config.view, language: runtime?.config.language ?? "en" }) as ViewConfig,
 				getLanguage: () => runtime?.config.language ?? "en",
+				getProjectRoot: () => runtime?.cwd,
+				getTeamRoot: () => runtime?.paths.root,
 				subscribe: (onChange) => viewFeed.onUpdate(onChange),
 			};
 			costController = new CostOverlayController(bridge);
