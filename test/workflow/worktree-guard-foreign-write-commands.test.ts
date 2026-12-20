@@ -450,6 +450,137 @@ describe("worktree-guard: sed/curl/wget/git clone/apply cross-worktree writes", 
 	});
 });
 
+describe("worktree-guard: curl/wget additional output options", () => {
+	it("blocks curl output-dir/header/cookie/trace/debug files and allows local or read-only commands", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`curl --output-dir "${repo}" -O https://x`,
+			`curl --output-dir="${repo}" -O https://x`,
+			`curl --output-dir "${repo}/dir" -O https://x`,
+			`curl --dump-header "${repo}/hdr" https://x`,
+			`curl --dump-header="${repo}/hdr" https://x`,
+			`curl -D "${repo}/hdr" https://x`,
+			`curl -D"${repo}/hdr" https://x`,
+			`curl -sD "${repo}/hdr" https://x`,
+			`curl -sD"${repo}/hdr" https://x`,
+			`curl --cookie-jar "${repo}/cookies" https://x`,
+			`curl --cookie-jar="${repo}/cookies" https://x`,
+			`curl -c "${repo}/cookies" https://x`,
+			`curl -c"${repo}/cookies" https://x`,
+			`curl -sc "${repo}/cookies" https://x`,
+			`curl -sc"${repo}/cookies" https://x`,
+			`curl --trace "${repo}/trace" https://x`,
+			`curl --trace="${repo}/trace" https://x`,
+			`curl --trace-ascii "${repo}/trace" https://x`,
+			`curl --trace-ascii="${repo}/trace" https://x`,
+			`curl --libcurl "${repo}/lib.c" https://x`,
+			`curl --libcurl="${repo}/lib.c" https://x`,
+			`curl --stderr "${repo}/stderr" https://x`,
+			`curl --stderr="${repo}/stderr" https://x`,
+			`curl --etag-save "${repo}/etag" https://x`,
+			`curl --etag-save="${repo}/etag" https://x`,
+			`curl --hsts "${repo}/hsts" https://x`,
+			`curl --hsts="${repo}/hsts" https://x`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected cross-worktree curl write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"curl --silent --show-error https://x",
+			"curl --output-dir outdir -O https://x",
+			"curl --output-dir=outdir -O https://x",
+			"curl --output-dir outdir https://x",
+			"curl --dump-header out.hdr https://x",
+			"curl --dump-header=out.hdr https://x",
+			"curl -D out.hdr https://x",
+			"curl -Dout.hdr https://x",
+			"curl -sD out.hdr https://x",
+			"curl -sDout.hdr https://x",
+			"curl --cookie-jar out.cookies https://x",
+			"curl --cookie-jar=out.cookies https://x",
+			"curl -c out.cookies https://x",
+			"curl -cout.cookies https://x",
+			"curl -sc out.cookies https://x",
+			"curl -scout.cookies https://x",
+			"curl --trace out.trace https://x",
+			"curl --trace-ascii=out.trace https://x",
+			"curl --libcurl out.c https://x",
+			"curl --stderr=out.err https://x",
+			"curl --etag-save out.etag https://x",
+			"curl --hsts=out.hsts https://x",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local/read-only curl command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+
+	it("blocks wget log-file options including abbreviations and clusters while allowing local forms", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`wget -o "${repo}/log" https://x`,
+			`wget -o"${repo}/log" https://x`,
+			`wget -qo "${repo}/log" https://x`,
+			`wget -qo"${repo}/log" https://x`,
+			`wget --output-file "${repo}/log" https://x`,
+			`wget --output-file="${repo}/log" https://x`,
+			`wget --output-f "${repo}/log" https://x`,
+			`wget --output-fi="${repo}/log" https://x`,
+			`wget -a "${repo}/log" https://x`,
+			`wget -a"${repo}/log" https://x`,
+			`wget -qa "${repo}/log" https://x`,
+			`wget -qa"${repo}/log" https://x`,
+			`wget --append-output "${repo}/log" https://x`,
+			`wget --append-output="${repo}/log" https://x`,
+			`wget --append-o "${repo}/log" https://x`,
+			`wget --ap="${repo}/log" https://x`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected cross-worktree wget log write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"wget --quiet https://x",
+			"wget -o out.log https://x",
+			"wget -oout.log https://x",
+			"wget -qo out.log https://x",
+			"wget -qoout.log https://x",
+			"wget --output-file out.log https://x",
+			"wget --output-file=out.log https://x",
+			"wget --output-f out.log https://x",
+			"wget -a out.log https://x",
+			"wget -aout.log https://x",
+			"wget -qa out.log https://x",
+			"wget -qaout.log https://x",
+			"wget --append-output out.log https://x",
+			"wget --append-output=out.log https://x",
+			"wget --append-o out.log https://x",
+			"wget --ap out.log https://x",
+			"wget -O out.html https://x",
+			"wget --output-document out.html https://x",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local/read-only wget command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: in-place/compression commands and xargs hidden mutators", () => {
 	it("blocks foreign in-place/compression writes and xargs hidden mutators while allowing local/read-only modes", () => {
 		const { repo, ownWt } = createWorktreeFixture();

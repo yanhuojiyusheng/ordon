@@ -4702,6 +4702,18 @@ function gitBundleCreateTarget(
 const CURL_SHORT_OPTS_WITH_ARG = new Set([
 	"A", "b", "c", "C", "d", "D", "e", "E", "F", "H", "K", "m", "P", "Q", "r", "t", "T", "u", "U", "w", "x", "X", "y", "Y", "z",
 ]);
+const CURL_LONG_OUTPUT_OPTIONS = new Set([
+	"--output",
+	"--output-dir",
+	"--dump-header",
+	"--cookie-jar",
+	"--trace",
+	"--trace-ascii",
+	"--libcurl",
+	"--stderr",
+	"--etag-save",
+	"--hsts",
+]);
 
 function curlOutputTargets(
 	rest: string[],
@@ -4712,24 +4724,27 @@ function curlOutputTargets(
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (arg === "--") break;
-		if (arg === "--output") {
-			const next = rest[i + 1];
-			if (next !== undefined) {
-				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
-				i += 1;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (CURL_LONG_OUTPUT_OPTIONS.has(name)) {
+				if (eq >= 0) {
+					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, eq + 1));
+				} else {
+					const next = rest[i + 1];
+					if (next !== undefined) {
+						targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+						i += 1;
+					}
+				}
 			}
 			continue;
 		}
-		if (arg.startsWith("--output=")) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output=".length));
-			continue;
-		}
-		if (arg.startsWith("--")) continue;
 		if (!arg.startsWith("-") || arg === "-") continue;
 		const chars = arg.slice(1);
 		for (let j = 0; j < chars.length; j++) {
 			const ch = chars[j]!;
-			if (ch === "o") {
+			if (ch === "o" || ch === "D" || ch === "c") {
 				const attached = chars.slice(j + 1);
 				if (attached) {
 					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, j + 2));
@@ -4748,6 +4763,12 @@ function curlOutputTargets(
 const WGET_SHORT_OPTS_WITH_ARG = new Set([
 	"a", "e", "i", "o", "t", "T", "w", "Q", "U", "l", "A", "R", "D", "I", "X", "B",
 ]);
+const WGET_LONG_OUTPUT_OPTIONS: readonly { canonical: string; minPrefixLength: number }[] = [
+	{ canonical: "--output-document", minPrefixLength: 10 },
+	{ canonical: "--output-file", minPrefixLength: 10 },
+	{ canonical: "--directory-prefix", minPrefixLength: 4 },
+	{ canonical: "--append-output", minPrefixLength: 4 },
+];
 
 function wgetOutputTargets(
 	rest: string[],
@@ -4758,27 +4779,30 @@ function wgetOutputTargets(
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (arg === "--") break;
-		const outputDocument = matchLongOptionPrefix(arg, "--output-document", 10);
-		const directoryPrefix = matchLongOptionPrefix(arg, "--directory-prefix", 4);
-		const wgetOption = outputDocument.matched ? outputDocument : directoryPrefix;
-		if (wgetOption.matched) {
-			if (wgetOption.takesNext) {
-				const next = rest[i + 1];
-				if (next !== undefined) {
-					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
-					i += 1;
+		if (arg.startsWith("--")) {
+			let wgetOption: DirOptionMatch = { matched: false };
+			for (const option of WGET_LONG_OUTPUT_OPTIONS) {
+				wgetOption = matchLongOptionPrefix(arg, option.canonical, option.minPrefixLength);
+				if (wgetOption.matched) break;
+			}
+			if (wgetOption.matched) {
+				if (wgetOption.takesNext) {
+					const next = rest[i + 1];
+					if (next !== undefined) {
+						targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+						i += 1;
+					}
+				} else if (wgetOption.value !== undefined) {
+					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
 				}
-			} else if (wgetOption.value !== undefined) {
-				targets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
 			}
 			continue;
 		}
-		if (arg.startsWith("--")) continue;
 		if (!arg.startsWith("-") || arg === "-") continue;
 		const chars = arg.slice(1);
 		for (let j = 0; j < chars.length; j++) {
 			const ch = chars[j]!;
-			if (ch === "O" || ch === "P") {
+			if (ch === "O" || ch === "P" || ch === "o" || ch === "a") {
 				const attached = chars.slice(j + 1);
 				if (attached) {
 					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, j + 2));
