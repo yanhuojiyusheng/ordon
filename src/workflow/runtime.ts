@@ -16,7 +16,7 @@ import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, depa
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
-import { checkWorktreeToolCall } from "../rack/worktree-guard.js";
+import { checkWorktreeToolCall, guardReadOnlyTaskBashCall, worktreeTaskIdFromCwd } from "../rack/worktree-guard.js";
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
@@ -3132,7 +3132,7 @@ export class StewardRuntime {
 		if (this.isPaused) {
 			return { ok: false, text: "The team is paused; call resume (or /steward resume) before starting a background task." };
 		}
-		const command = params.command?.trim() ?? "";
+		let command = params.command?.trim() ?? "";
 		if (!command) {
 			return { ok: false, text: "Refused: bg_task start requires a non-empty command." };
 		}
@@ -3207,15 +3207,53 @@ export class StewardRuntime {
 				}
 			}
 			// `bg_task` runs host-side in `targetDir`, bypassing the member's `tool_call` guard. Apply the same
-			// isolation guard before spawning so a non-boss member cannot write the main repo root or another worktree.
+			// isolation, read-only and delivered-frozen guards before spawning so a non-boss member cannot bypass
+			// the session-level write restrictions enforced for interactive tool calls.
 			const ownWorktreesDir = memberWorktreesDir(this.paths, member!.name, member!.generation ?? 1, member!.sessionFile);
-			const blocked = checkWorktreeToolCall(
-				{ toolName: "bash", input: { command } },
-				targetDir,
-				{ isolated: true, repoRoot: this.cwd, role: member!.role, ownWorktreesDir },
+			const activeReadOnly = this.assignedTasksOf(member!.name).some(
+				(row) =>
+					row.state === "active" &&
+					row.readOnly === true &&
+					row.waitingDependency !== true &&
+					(row.generation === undefined || row.generation === (member!.generation ?? 1)),
 			);
+			const boundTask = boundTaskId ? this.assignedTasks.get(boundTaskId) : undefined;
+			const readOnlyTask = activeReadOnly || boundTask?.readOnly === true || dirLabel === "root (read-only)";
+			const taskWorktreeId = boundTaskId ?? worktreeTaskIdFromCwd(targetDir);
+			const frozenWorktreeIds = new Set<string>();
+			if (taskWorktreeId) frozenWorktreeIds.add(taskWorktreeId);
+			if (boundTask?.worktreeId) frozenWorktreeIds.add(boundTask.worktreeId);
+			const deliveredFrozen = Array.from(this.assignedTasks.values()).some(
+				(row) =>
+					(row.taskId === taskWorktreeId ||
+						(row.worktreeId !== undefined && frozenWorktreeIds.has(row.worktreeId))) &&
+					(row.state === "pending_review" ||
+						(row.reportedDone === true && row.state !== "active" && row.state !== "queued")),
+			);
+			const guardRecord: { toolName: string; input: Record<string, unknown> } = { toolName: "bash", input: { command } };
+			const blocked = checkWorktreeToolCall(guardRecord, targetDir, {
+				isolated: true,
+				repoRoot: this.cwd,
+				role: member!.role,
+				ownWorktreesDir,
+				readOnlyTask,
+				deliveredFrozen,
+				taskWorktreeId,
+				worktreePath: targetDir,
+			});
 			if (blocked) {
 				return { ok: false, text: blocked.reason };
+			}
+			if (readOnlyTask) {
+				const readOnlyBlocked = guardReadOnlyTaskBashCall(guardRecord, targetDir, {
+					isolated: true,
+					enableReadonlySandbox: false,
+					repoRoot: this.cwd,
+				});
+				if (readOnlyBlocked) {
+					return { ok: false, text: readOnlyBlocked.reason };
+				}
+				if (typeof guardRecord.input.command === "string") command = guardRecord.input.command;
 			}
 		}
 

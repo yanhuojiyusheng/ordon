@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { draftToolGate } from "../../src/extension/steward.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { reportFile, stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { createBgTaskTool } from "../../src/tools/boss/bg-task.ts";
@@ -805,6 +805,122 @@ it("extractBgFailureItems collects deduplicated failing titles across runners, c
 		"FAIL docs-contract: mismatch with token=[REDACTED]",
 	]);
 	expect(parsedMulti.items.join("\n")).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+});
+
+it("manager bg_task blocks writes under an active readOnly task while read-only commands still pass", async () => {
+	const dir = freshGitRepo("bg-readonly-task");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-readonly-task",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+
+	hireMembers(rt.team, rt.paths, [{ name: "lead", codename: "Lin", role: "manager", department: "dev" }]);
+	saveTeam(rt.paths, rt.team);
+	const init = rt.ensureDepartmentWorktree("dev", { owner: "lead", assigner: "boss" });
+	expect(init.ok, init.message).toBe(true);
+	const deptWt = rt.departmentWorktreeOf("dev")!;
+
+	(rt as unknown as {
+		tasks: {
+			mutateAssignedTasks: (
+				mutate: (tasks: Map<string, Record<string, unknown>>, markDirty: () => void) => void,
+			) => unknown;
+		};
+	}).tasks.mutateAssignedTasks((tasks, markDirty) => {
+		tasks.set("t-readonly-bg", {
+			taskId: "t-readonly-bg",
+			target: "lead",
+			assigner: "boss",
+			assignerLabel: "boss",
+			text: "Goal: read-only audit",
+			state: "active",
+			reportPath: reportFile(rt.paths, "t-readonly-bg"),
+			readOnly: true,
+			createdAt: Date.now(),
+		});
+		markDirty();
+	});
+
+	const blocked = rt.runBgTask("lead", { action: "start", command: "echo PWNED > local.txt" }, 1);
+	expect(blocked.ok).toBe(false);
+	expect(blocked.text).toContain("read-only analysis ticket");
+	expect(existsSync(join(deptWt.path, "local.txt"))).toBe(false);
+
+	const allowed = rt.runBgTask("lead", { action: "start", command: "ls" }, 1);
+	expect(allowed.ok, allowed.text).toBe(true);
+	if (allowed.task?.id) {
+		await waitFor(() => rt.bgTasks.status("lead", allowed.task!.id).task?.status !== "running");
+	}
+});
+
+it("manager bg_task blocks writes in a delivered pending_review worktree while read-only commands still pass", async () => {
+	const dir = freshGitRepo("bg-frozen-wt");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-frozen-wt",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.releaseMemberDir = async () => {};
+	const boundDirs = new Map<string, string>();
+	rt.pool.setMemberDir = async (member, cwd) => {
+		if (cwd) boundDirs.set(member, cwd);
+	};
+	rt.pool.runTask = async (member) => {
+		const wtDir = boundDirs.get(member) ?? dir;
+		writeFileSync(join(wtDir, "feature.ts"), "export const feature = true;\n", "utf8");
+		return { status: "done", text: "done" };
+	};
+
+	hireMembers(rt.team, rt.paths, [
+		{ name: "lead", codename: "Lin", role: "manager", department: "dev" },
+		{ name: "w1", codename: "Ada", role: "worker", department: "dev" },
+	]);
+	saveTeam(rt.paths, rt.team);
+	const init = rt.ensureDepartmentWorktree("dev", { owner: "lead", assigner: "boss" });
+	expect(init.ok, init.message).toBe(true);
+
+	const task = await rt.createTask("w1", "Deliver feature", "lead", undefined, { isolate: true });
+	await rt.settlePending(5_000);
+	const wt = rt.worktreeOf(task.taskId);
+	expect(wt, "worker task worktree must exist").toBeTruthy();
+	const delivered = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-frozen-wt",
+		generation: 1,
+		taskId: task.taskId,
+		fields: { summary: "Done" },
+		body: "## Summary\n\nDone",
+		expectedVersion: 1,
+	});
+	expect(delivered.ok, delivered.text).toBe(true);
+
+	const frozen = rt.runBgTask(
+		"lead",
+		{ action: "start", taskId: task.taskId, command: "echo PWNED > frozen.txt" },
+		1,
+	);
+	expect(frozen.ok).toBe(false);
+	expect(frozen.text).toContain("frozen after your delivery");
+	expect(existsSync(join(wt!.path, "frozen.txt"))).toBe(false);
+
+	for (const command of ["ls", "git status"]) {
+		const allowed = rt.runBgTask("lead", { action: "start", taskId: task.taskId, command }, 1);
+		expect(allowed.ok, allowed.text).toBe(true);
+		if (allowed.task?.id) {
+			await waitFor(() => rt.bgTasks.status("lead", allowed.task!.id).task?.status !== "running");
+		}
+	}
 });
 
 it("failed bg_task completion receipt and status list all failing test titles even when earlier failures scroll past tail output", async () => {
