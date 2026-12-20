@@ -73,7 +73,8 @@ function redactNode(node: GraphNodeRecord): GraphNodeRecord {
 function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 	const nodes: Record<string, GraphNodeRecord> = {};
 	for (const [id, node] of Object.entries(wf.nodes)) nodes[id] = redactNode(node);
-	return { ...wf, ...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}), nodes };
+	const edges = wf.edges.map((edge) => (edge.ref ? { ...edge, ref: redactCommandSecrets(edge.ref) } : edge));
+	return { ...wf, ...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}), nodes, edges };
 }
 
 const finiteOr = (value: unknown, fallback: number): number =>

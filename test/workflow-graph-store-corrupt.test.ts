@@ -369,3 +369,59 @@ it("a member deliver event on a workflow task degrades instead of throwing on a 
 	expect(sha256(paths.workflows), "deliver must not overwrite the corrupt ledger").toBe(before);
 	expect(readFileSync(paths.workflows, "utf8")).toBe(corrupt);
 });
+
+it("redacts edge.ref credentials on durable ledger writes while keeping ordinary refs and other edge fields intact", () => {
+	const { paths } = freshProject("wf-edge-ref-redact");
+	const record = workflowRecord("wf-edge-ref");
+	const node = (id: string): GraphWorkflowRecord["nodes"][string] => ({
+		id,
+		kind: "run",
+		state: "waiting",
+		pipe: "summary",
+		activations: 0,
+		updatedAt: record.createdAt,
+	});
+	record.nodes = { n1: node("n1"), n2: node("n2") };
+	record.nodeOrder = ["n1", "n2"];
+	record.edges = [
+		{
+			id: "e1",
+			from: "n1",
+			to: "n2",
+			when: "always",
+			pipe: "full",
+			max: 2,
+			ref: "API_KEY=graph_ref_secret_9f8e7d",
+			back: false,
+		},
+		{ id: "e2", from: "n1", to: "n2", when: "pass", ref: "ordinary-ref/value", back: false },
+	];
+
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-edge-ref"] = record;
+		markDirty();
+	});
+
+	const raw = readFileSync(paths.workflows, "utf8");
+	expect(raw).not.toContain("graph_ref_secret_9f8e7d");
+	expect(raw).toContain("[REDACTED]");
+	const persisted = (JSON.parse(raw) as { workflows: Record<string, GraphWorkflowRecord> }).workflows["wf-edge-ref"];
+	expect(persisted?.edges[0]).toEqual({
+		id: "e1",
+		from: "n1",
+		to: "n2",
+		when: "always",
+		pipe: "full",
+		max: 2,
+		ref: "API_KEY=[REDACTED]",
+		back: false,
+	});
+	expect(persisted?.edges[1]).toEqual({
+		id: "e2",
+		from: "n1",
+		to: "n2",
+		when: "pass",
+		ref: "ordinary-ref/value",
+		back: false,
+	});
+});
