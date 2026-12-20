@@ -347,12 +347,17 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 	if (ext.liveWf) {
 		if (ext.liveWf.status === "running") return "none";
 		if (ext.liveWf.status === "cancelled") return "skipped";
-		const verdict = ext.liveWf.status === "blocked" ? "fail" : "pass";
+		const singleNode = ext.liveWf.nodeOrder.length === 1 ? ext.liveWf.nodes[ext.liveWf.nodeOrder[0]!] : undefined;
+		const verdict = ext.liveWf.status === "blocked" || singleNode?.verdict === "fail" ? "fail" : "pass";
 		return verdictMatches(e.when, verdict) ? "fired" : "skipped";
 	}
 	if (ext.histWf) {
 		if (ext.histWf.status !== "completed") return "skipped";
-		return verdictMatches(e.when, "pass") ? "fired" : "skipped";
+		const singleFailed =
+			ext.histWf.nodeCount === 1 &&
+			ext.histWf.nodeSummary.length === 1 &&
+			ext.histWf.nodeSummary[0]?.verdict === "fail";
+		return verdictMatches(e.when, singleFailed ? "fail" : "pass") ? "fired" : "skipped";
 	}
 	if (ext.liveTask) {
 		if (ext.liveTask.state === "pending_review" && ext.liveTask.reportedDone === true) {
@@ -502,7 +507,9 @@ function routeCompletion(
 		return;
 	}
 
-	if (matched.length === 0 && isVerdictNode(node) && node.verdict === "fail") {
+	const isStandaloneReadOnlyEval =
+		wf.nodeOrder.length === 1 && outs.length === 0 && node.kind === "agent" && node.readOnly === true && !wf.worktreeId;
+	if (matched.length === 0 && isVerdictNode(node) && node.verdict === "fail" && !isStandaloneReadOnlyEval) {
 		const reason = failReason ?? `"${node.id}" returned fail and no outgoing edge handles fail`;
 		node.state = "blocked";
 		node.blockReason = reason;
@@ -779,7 +786,9 @@ function formatCompletedOrSettlementCard(
 	const isSimpleSingle = wf.isSingleShortcut === true && wf.nodeOrder.length === 1 && wf.round === 1;
 	const heading = awaitingSettlement ? "[WF DONE]" : "[WF COMPLETED]";
 	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
-	const title = `${heading} ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag}`;
+	const singleNode = wf.nodeOrder.length === 1 ? wf.nodes[wf.nodeOrder[0]!] : undefined;
+	const verdictTag = !awaitingSettlement && singleNode?.verdict === "fail" ? " · verdict: fail" : "";
+	const title = `${heading} ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag}${verdictTag}`;
 	const lines: string[] = [title];
 	if (!isSimpleSingle) {
 		lines.push(renderGraph(host, wf));

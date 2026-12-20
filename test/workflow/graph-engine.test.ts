@@ -50,6 +50,7 @@ interface Harness {
 	paths: ReturnType<typeof stewardPaths>;
 	rt: StewardRuntime;
 	runPrompts: Array<{ member: string; prompt: string }>;
+	bossReceipts: string[];
 	deliverAs: (
 		memberName: string,
 		taskId: string,
@@ -75,11 +76,15 @@ function makeHarness(
 	saveTeam(paths, team);
 
 	const runPrompts: Array<{ member: string; prompt: string }> = [];
+	const bossReceipts: string[] = [];
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
 
 	const rt = new StewardRuntime({
 		cwd: dir,
-		deliverToBoss: () => true,
+		deliverToBoss: (text) => {
+			bossReceipts.push(text);
+			return true;
+		},
 		idleCoalesceMs: 0,
 		useConfigNotifyCoalesce: false,
 	});
@@ -136,7 +141,7 @@ function makeHarness(
 	const waitForMemberRunning = (memberName: string) =>
 		waitFor(() => gates.has(memberName), 10_000, `member ${memberName} running`);
 
-	return { dir, paths, rt, runPrompts, deliverAs, waitForMemberRunning };
+	return { dir, paths, rt, runPrompts, bossReceipts, deliverAs, waitForMemberRunning };
 }
 
 describe("graph-engine cross-workflow wake-up", () => {
@@ -193,10 +198,18 @@ describe("graph-engine cross-workflow wake-up", () => {
 	it("wakes downstream fail-edge workflow when upstream enters blocked, and does not re-dispatch after cancellation", async () => {
 		const h = makeHarness("steward-graph-wake-blocked-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
+			{ name: "w1", codename: "Ada", role: "worker" },
 			{ name: "w2", codename: "Bob", role: "worker" },
 		]);
 
-		const upstream = await h.rt.createWf("boss", { target: "r1", goal: "Review a.ts" });
+		// Multi-node graph whose verdict node only has a `(pass)` edge -> `fail` puts the workflow into `blocked`.
+		const upstream = await h.rt.createWf("boss", {
+			nodes: {
+				audit: { target: "r1", goal: "Review a.ts" },
+				follow: { target: "w1", goal: "Apply follow-up", writeScope: ["a.ts"] },
+			},
+			edges: ["audit -> follow (pass)"],
+		});
 		expect(upstream.ok, upstream.message).toBe(true);
 		const aId = upstream.wfId!;
 		await h.waitForMemberRunning("r1");
@@ -209,8 +222,8 @@ describe("graph-engine cross-workflow wake-up", () => {
 		const bId = downstream.wfId!;
 		expect(readWorkflowLedger(h.paths).workflows[bId]!.nodes.b!.state).toBe("waiting");
 
-		// Upstream read-only verdict node fails with no fail handler -> workflow becomes blocked.
-		const aTask = readWorkflowLedger(h.paths).workflows[aId]!.nodes.step!.taskId!;
+		// Upstream verdict node fails with no fail handler -> workflow becomes blocked.
+		const aTask = readWorkflowLedger(h.paths).workflows[aId]!.nodes.audit!.taskId!;
 		expect(h.deliverAs("r1", aTask, "Found problems", { verdict: "fail" }).ok).toBe(true);
 		await waitFor(
 			() => readWorkflowLedger(h.paths).workflows[aId]?.status === "blocked",
@@ -237,6 +250,47 @@ describe("graph-engine cross-workflow wake-up", () => {
 			10_000,
 			"downstream awaiting_settlement",
 		);
+	});
+
+	it("auto-completes standalone read-only workflows returning verdict fail and still wakes downstream fail-edges", async () => {
+		const h = makeHarness("steward-graph-standalone-fail-", [
+			{ name: "r1", codename: "Chen", role: "reviewer" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+
+		const upstream = await h.rt.createWf("boss", { target: "r1", goal: "Audit a.ts" });
+		expect(upstream.ok, upstream.message).toBe(true);
+		const aId = upstream.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		const downstream = await h.rt.createWf("boss", {
+			nodes: { fix: { target: "w2", goal: "Fix audit findings" } },
+			edges: [{ from: aId, to: "fix", when: "fail" }],
+		});
+		expect(downstream.ok, downstream.message).toBe(true);
+		const bId = downstream.wfId!;
+		expect(readWorkflowLedger(h.paths).workflows[bId]!.nodes.fix!.state).toBe("waiting");
+
+		const aTask = readWorkflowLedger(h.paths).workflows[aId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("r1", aTask, "Found 2 bugs in a.ts", { verdict: "fail" }).ok).toBe(true);
+
+		// Standalone read-only eval auto-completes and archives (0 finish_wf calls) instead of staying blocked.
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[aId], 10_000, "upstream auto-archived");
+		const archived = readWorkflowHistory(h.paths).find((r) => r.id === aId);
+		expect(archived?.status).toBe("completed");
+		expect(archived?.nodeSummary[0]?.verdict).toBe("fail");
+		expect(h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${aId}`) && r.includes("verdict: fail"))).toBe(true);
+
+		// Downstream fail-edge still fires when reading the archived failed verdict.
+		await h.waitForMemberRunning("w2");
+		const bTask = readWorkflowLedger(h.paths).workflows[bId]!.nodes.fix!.taskId!;
+		expect(h.deliverAs("w2", bTask, "Fixed bugs").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[bId]?.status === "awaiting_settlement",
+			10_000,
+			"downstream awaiting_settlement",
+		);
+		expect((await h.rt.finishWf("boss", { wfId: bId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });
 
