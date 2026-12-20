@@ -108,6 +108,16 @@ function splitGitNulPaths(raw: string | undefined): string[] {
 	return raw.split("\0").filter((entry) => entry.length > 0);
 }
 
+/**
+ * Matching keys for a repo-relative path that preserve literal backslashes and `:digits` suffixes.
+ * Git already reports POSIX paths, so only add a `/`-separated variant for scopes authored with
+ * Windows separators; callers keep the raw spelling for display and git invocations.
+ */
+function gitPathMatchKeys(raw: string): string[] {
+	const posix = raw.replace(/\\/g, "/");
+	return posix === raw ? [raw] : [raw, posix];
+}
+
 function hashFileContentInto(hash: ReturnType<typeof createHash>, absPath: string): void {
 	const fd = openSync(absPath, "r");
 	try {
@@ -685,27 +695,26 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 		const baseChangedRaw = runGitText(targetDir, [
 			"diff",
 			"--name-only",
+			"-z",
 			"--no-renames",
 			`${effectiveBaseSha}..${currentBaseSha}`,
 			"--",
 			...STATE_PATHSPECS,
 		]);
-		const baseChangedFiles = [
-			...new Set(
-				(baseChangedRaw ?? "")
-					.split(/\r?\n/)
-					.map((l) => normalizeScopePath(l))
-					.filter(Boolean),
-			),
-		].sort();
+		const baseChangedFiles = [...new Set(splitGitNulPaths(baseChangedRaw))].sort();
 
 		if (baseChangedFiles.length > 0) {
 			const taskTouched = new Set<string>();
 			let hasConcreteTouchedFiles = false;
+			const addTouched = (raw: string): void => {
+				for (const key of gitPathMatchKeys(raw)) taskTouched.add(key);
+				const norm = normalizeScopePath(raw);
+				if (norm) taskTouched.add(norm);
+			};
 			for (const f of options.taskFiles ?? []) {
 				const norm = normalizeScopePath(f);
 				if (norm) {
-					taskTouched.add(norm);
+					addTouched(f);
 					hasConcreteTouchedFiles = true;
 				}
 			}
@@ -714,24 +723,22 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 				const rawPath = writeScopeEntryPath(entry);
 				if (rawPath && !/[*?]/.test(rawPath)) {
 					const norm = normalizeScopePath(rawPath);
-					if (norm) taskTouched.add(norm);
+					if (norm) addTouched(rawPath);
 				}
 			}
 			if (worktreePath && existsSync(worktreePath)) {
 				const wtChangedRaw = runGitText(worktreePath, [
 					"diff",
 					"--name-only",
+					"-z",
 					"--no-renames",
 					effectiveBaseSha,
 					"--",
 					...STATE_PATHSPECS,
 				]);
-				for (const line of (wtChangedRaw ?? "").split(/\r?\n/)) {
-					const norm = normalizeScopePath(line);
-					if (norm) {
-						taskTouched.add(norm);
-						hasConcreteTouchedFiles = true;
-					}
+				for (const rel of splitGitNulPaths(wtChangedRaw)) {
+					addTouched(rel);
+					hasConcreteTouchedFiles = true;
 				}
 				const wtUntrackedRaw = runGitText(worktreePath, [
 					"ls-files",
@@ -742,7 +749,7 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 					...STATE_PATHSPECS,
 				]);
 				for (const rel of splitGitNulPaths(wtUntrackedRaw)) {
-					taskTouched.add(rel);
+					addTouched(rel);
 					hasConcreteTouchedFiles = true;
 				}
 			}
@@ -765,7 +772,7 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 			const scopeLiteralPaths = collectWriteScopeLiteralPaths(scopeList);
 			for (const baseFile of baseChangedFiles) {
 				const overlaps =
-					taskTouched.has(baseFile) ||
+					gitPathMatchKeys(baseFile).some((key) => taskTouched.has(key)) ||
 					(overlapScopeList.length > 0 && matchesWriteScope(baseFile, overlapScopeList)) ||
 					hasFileDirectoryAncestorCollision(splitPathSegments(baseFile), taskTouchedSegments, scopeLiteralPaths);
 				if (overlaps) {
@@ -1277,12 +1284,12 @@ export interface RunIntegrationCandidateResult {
 }
 
 function extractConflictFilesFromGitError(cwd: string, err: unknown): string[] {
+	const unmerged = runGitText(cwd, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+	const unmergedFiles = [...new Set(splitGitNulPaths(unmerged))];
+	// The NUL-delimited unmerged index is authoritative and preserves quoted/escaped/newline paths
+	// verbatim; only fall back to parsing human-readable git error text when no unmerged entries exist.
+	if (unmergedFiles.length > 0) return unmergedFiles.sort();
 	const files = new Set<string>();
-	const unmerged = runGitText(cwd, ["diff", "--name-only", "--diff-filter=U"]);
-	for (const line of (unmerged ?? "").split(/\r?\n/)) {
-		const norm = normalizeScopePath(line);
-		if (norm) files.add(norm);
-	}
 	const e = err as { stdout?: Buffer | string; stderr?: Buffer | string; message?: string };
 	const combined = [
 		typeof e.stdout === "string" ? e.stdout : Buffer.isBuffer(e.stdout) ? e.stdout.toString("utf8") : "",
