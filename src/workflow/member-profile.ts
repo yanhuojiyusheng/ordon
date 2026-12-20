@@ -370,11 +370,11 @@ function sanitizeExplorerStats(raw: unknown): MemberExplorerStats | undefined {
 			: 0;
 	const independentCount = pickInt("independentCount");
 	const confirmedFindingsCount = pickInt("confirmedFindingsCount");
-	const highPriorityFirstCount = Math.min(confirmedFindingsCount || Number.MAX_SAFE_INTEGER, pickInt("highPriorityFirstCount"));
+	const highPriorityFirstCount = Math.min(confirmedFindingsCount, pickInt("highPriorityFirstCount"));
 	const uniqueFindingsCount = pickInt("uniqueFindingsCount");
 	const crossConfirmedCount = pickInt("crossConfirmedCount");
 	const reproTotalCount = pickInt("reproTotalCount");
-	const reproVerifiedCount = Math.min(reproTotalCount || Number.MAX_SAFE_INTEGER, pickInt("reproVerifiedCount"));
+	const reproVerifiedCount = Math.min(reproTotalCount, pickInt("reproVerifiedCount"));
 	const adoptedCount = pickInt("adoptedCount");
 	const adoptedFollowUpIds = Array.isArray(obj.adoptedFollowUpIds)
 		? obj.adoptedFollowUpIds

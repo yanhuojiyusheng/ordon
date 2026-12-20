@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
@@ -471,6 +471,66 @@ it("extracts explorer findings from body without double-counting and backfills r
 	expect(view).toContain("reviewed: 1 · flagged issues: 1");
 	expect(view).toContain("independent runs: 1");
 	expect(view).toContain("confirmed findings: 2");
+});
+
+it("sanitizeExplorerStats clamps first-priority and repro counts when their denominators are zero", () => {
+	const dir = freshDir("steward-explorer-stats-clamp");
+	const paths = stewardPaths(dir);
+	const storage = profileStorageOf(paths);
+	mkdirSync(dirname(storage.profilesPath), { recursive: true });
+	writeFileSync(
+		storage.profilesPath,
+		JSON.stringify({
+			version: 1,
+			profiles: {
+				[profileKey("zero", 1)]: {
+					name: "zero",
+					generation: 1,
+					explorerStats: {
+						independentCount: 1,
+						confirmedFindingsCount: 0,
+						highPriorityFirstCount: 5,
+						uniqueFindingsCount: 1,
+						crossConfirmedCount: 0,
+						reproTotalCount: 0,
+						reproVerifiedCount: 3,
+						adoptedCount: 0,
+						resetCount: 0,
+					},
+				},
+				[profileKey("clamp", 1)]: {
+					name: "clamp",
+					generation: 1,
+					explorerStats: {
+						independentCount: 1,
+						confirmedFindingsCount: 2,
+						highPriorityFirstCount: 5,
+						uniqueFindingsCount: 2,
+						crossConfirmedCount: 0,
+						reproTotalCount: 2,
+						reproVerifiedCount: 5,
+						adoptedCount: 0,
+						resetCount: 0,
+					},
+				},
+			},
+		}),
+		"utf8",
+	);
+
+	const store = readMemberProfiles(storage.profilesPath);
+	expect(store.profiles[profileKey("zero", 1)]?.explorerStats).toMatchObject({
+		confirmedFindingsCount: 0,
+		highPriorityFirstCount: 0,
+		reproTotalCount: 0,
+		reproVerifiedCount: 0,
+	});
+	expect(store.profiles[profileKey("clamp", 1)]?.explorerStats).toMatchObject({
+		confirmedFindingsCount: 2,
+		highPriorityFirstCount: 2,
+		reproTotalCount: 2,
+		reproVerifiedCount: 2,
+	});
 });
 
 it("extractPathMentionsFromText captures repo-relative paths while ignoring URLs, absolute paths, and prose slashes", () => {
