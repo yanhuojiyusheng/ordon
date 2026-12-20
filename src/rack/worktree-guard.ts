@@ -280,6 +280,151 @@ const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 	watch: new Set(["-n", "--interval"]),
 };
 
+/** Short options (single-letter) of each wrapper that consume a value, derived from the table above. */
+const WRAPPER_SHORT_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = Object.fromEntries(
+	Object.entries(WRAPPER_OPTS_WITH_VALUE).map(([base, opts]) => [
+		base,
+		new Set(
+			[...opts]
+				.filter((opt) => opt.length === 2 && opt.startsWith("-") && !opt.startsWith("--"))
+				.map((opt) => opt[1]!),
+		),
+	]),
+);
+
+interface WrapperOptionInfo {
+	span: number;
+	chdir?: { value?: string; takesNext?: boolean };
+}
+
+/** Parse one wrapper option token, including combined short flags (`env -iC DIR`, `env -CDIR`) and `--chdir=DIR`. */
+function wrapperOptionInfo(base: string, opt: string): WrapperOptionInfo {
+	if (opt.startsWith("--")) {
+		if ((base === "env" || base === "sudo") && opt === "--chdir") return { span: 2, chdir: { takesNext: true } };
+		if ((base === "env" || base === "sudo") && opt.startsWith("--chdir=")) {
+			return { span: 1, chdir: { value: opt.slice("--chdir=".length) } };
+		}
+		return { span: WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1 };
+	}
+	if ((base === "env" || base === "sudo") && opt.startsWith("-") && opt.length > 1) {
+		const valueChars = WRAPPER_SHORT_OPTS_WITH_VALUE[base] ?? new Set<string>();
+		const chdirChar = base === "env" ? "C" : "D";
+		for (let i = 1; i < opt.length; i++) {
+			const ch = opt[i]!;
+			if (!valueChars.has(ch)) continue;
+			const attached = opt.slice(i + 1);
+			if (ch === chdirChar) {
+				if (attached) return { span: 1, chdir: { value: attached } };
+				return { span: 2, chdir: { takesNext: true } };
+			}
+			return { span: attached ? 1 : 2 };
+		}
+		return { span: 1 };
+	}
+	return { span: WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1 };
+}
+
+function rawOptionLooksLikeChdir(base: string, opt: string, word: ShellWord | undefined): boolean {
+	if (!word?.expanded || (base !== "env" && base !== "sudo")) return false;
+	if (opt === "--chdir" || opt.startsWith("--chdir=")) return true;
+	if (!opt.startsWith("-") || opt.startsWith("--")) return false;
+	return opt.includes(base === "env" ? "C" : "D");
+}
+
+function resolveWrapperCwdTarget(
+	current: string | undefined,
+	word: ShellWord | undefined,
+	fallback: string,
+	ctx: ShellVarContext,
+): string | undefined {
+	const target = resolveWordText(word, fallback, ctx);
+	if (
+		target === undefined ||
+		!target.trim() ||
+		target.startsWith("~") ||
+		/[$`*?]/.test(target) ||
+		target.includes("[")
+	) {
+		return undefined;
+	}
+	if (isAbsolute(target)) return target;
+	if (current === undefined || current === CWD_UNKNOWN) return undefined;
+	return resolve(current, target);
+}
+
+/** Resolve the cwd of the wrapped target command (`env -C DIR`, `sudo -D DIR`); never mutates the caller's cwd. */
+function resolveWrapperChdirCwd(
+	tokens: string[],
+	raw: readonly ShellWord[] | undefined,
+	baseCwd: string | undefined,
+	ctx: ShellVarContext,
+): string | undefined {
+	let current = baseCwd;
+	let idx = 0;
+	while (idx < tokens.length) {
+		const tok = tokens[idx]!;
+		if (!tok || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok) || tok === "!" || tok === "if" || tok === "then" || tok === "do" || tok === "else" || tok === "elif") {
+			idx++;
+			continue;
+		}
+		const base = commandBasename(tok);
+		if (!TRANSPARENT_WRAPPERS.has(base)) break;
+		idx++;
+		while (idx < tokens.length) {
+			const opt = tokens[idx]!;
+			if (opt === "--") {
+				idx++;
+				break;
+			}
+			if (!opt || opt.startsWith("-")) {
+				if (!opt) {
+					idx++;
+					continue;
+				}
+				const word = raw?.[idx];
+				const resolvedOpt = resolveWordText(word, opt, ctx);
+				if (resolvedOpt === undefined) {
+					if (rawOptionLooksLikeChdir(base, opt, word)) current = CWD_UNKNOWN;
+					idx++;
+					continue;
+				}
+				const info = wrapperOptionInfo(base, resolvedOpt);
+				if (info.chdir) {
+					if (info.chdir.takesNext) {
+						const valueToken = tokens[idx + 1];
+						if (valueToken === undefined) {
+							current = CWD_UNKNOWN;
+							idx++;
+							continue;
+						}
+						current = resolveWrapperCwdTarget(current, raw?.[idx + 1], valueToken, ctx) ?? CWD_UNKNOWN;
+						idx += 2;
+						continue;
+					}
+					current =
+						info.chdir.value !== undefined
+							? (resolveWrapperCwdTarget(current, undefined, info.chdir.value, ctx) ?? CWD_UNKNOWN)
+							: CWD_UNKNOWN;
+					idx++;
+					continue;
+				}
+				idx += info.span;
+				continue;
+			}
+			if (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(opt)) {
+				idx++;
+				continue;
+			}
+			if (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(opt)) {
+				idx++;
+				continue;
+			}
+			break;
+		}
+	}
+	return current;
+}
+
 const PNPM_BINARIES = new Set(["pnpm", "pnpm.exe", "pnpm.cmd", "pn", "pn.exe", "pn.cmd"]);
 const PNPM_MUTATE_SUBCOMMANDS = new Set([
 	"install",
@@ -827,7 +972,8 @@ function commandHeadIndex(
 				}
 				if (!opt || opt.startsWith("-")) {
 					if (!opt && wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
-					idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
+					const expandedOpt = Boolean(raw?.[idx]?.expanded && opt && opt.startsWith("-") && !opt.startsWith("--"));
+					idx += opt && !expandedOpt ? wrapperOptionInfo(base, opt).span : 1;
 					continue;
 				}
 				if (base === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(opt)) {
@@ -879,7 +1025,7 @@ function commandPrefixEnv(tokens: string[]): Map<string, string> | undefined {
 				break;
 			}
 			if (!opt || opt.startsWith("-")) {
-				idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
+				idx += opt ? wrapperOptionInfo(base, opt).span : 1;
 				continue;
 			}
 			const inner = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(opt);
@@ -1143,12 +1289,14 @@ function inspectShellCommand(
 			if (tokens.length === 0) continue;
 			// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
 			if (xargsStdinUnknown(tokens)) return true;
+			const commandCtx: ShellVarContext = { vars: shellVars, substitutions };
+			const commandCwd = resolveWrapperChdirCwd(tokens, words, cwd, commandCtx);
 			// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
 			// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
 			const headIdx = commandHeadIndex(tokens, true, words);
 			if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
-				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, cwd)) return true;
+				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd)) return true;
 			}
 			const headProbe = { expanded: false };
 			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
@@ -1229,7 +1377,7 @@ function inspectShellCommand(
 						);
 						payloadText = expandShellPositionals(payloadText, positionalArgs);
 					}
-					if (inspectShellCommand(payloadText, depth + 1, matcher, cwd)) return true;
+					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
 				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
@@ -1259,12 +1407,12 @@ function inspectShellCommand(
 					const payloadRaw = raw.slice(i + 1, end);
 					if (payloadRaw.length > 0) {
 						const payload = joinShellWords(payloadRaw);
-						if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
+						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd)) return true;
 					}
 					i = end;
 				}
 			}
-			if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw, segment, headProbe.expanded, { vars: shellVars, substitutions })) {
+			if (matcher(cmd, rest, commandPrefixEnv(tokens), commandCwd, raw, segment, headProbe.expanded, commandCtx)) {
 				return true;
 			}
 		}

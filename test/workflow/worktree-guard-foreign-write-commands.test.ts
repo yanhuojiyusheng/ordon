@@ -182,6 +182,59 @@ describe("worktree-guard: eval current-shell state changes", () => {
 	});
 });
 
+describe("worktree-guard: env/sudo chdir wrappers", () => {
+	it("tracks env -C/--chdir and sudo -D/--chdir as the per-command cwd", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`env -C "${repo}" touch PWNED`,
+			`env --chdir="${repo}" touch PWNED`,
+			`env --chdir "${repo}" git checkout -- README.md`,
+			`env -iC "${repo}" touch PWNED`,
+			`env -C"${repo}" touch PWNED`,
+			`env -C "${repo}" bash -c "touch PWNED"`,
+			`env --chdir=${repo} git reset --hard`,
+			`DIR="${repo}"; env -C "$DIR" touch PWNED`,
+			`env -C "$UNKNOWN" touch PWNED`,
+			`env -C$UNKNOWN touch PWNED`,
+			`env --chdir="$UNKNOWN" touch PWNED`,
+			`cd "${repo}" && env -C src touch PWNED`,
+			`sudo -D "${repo}" touch PWNED`,
+			`sudo --chdir="${repo}" touch PWNED`,
+			`sudo --chdir "${repo}" touch PWNED`,
+			`sudo -D"${repo}" touch PWNED`,
+			`sudo -iD "${repo}" touch PWNED`,
+			`sudo -D "$UNKNOWN" touch PWNED`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected env/sudo chdir write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`env -C "${repo}" ls`,
+			`env -C "${repo}" git status`,
+			`env -C src touch a.ts`,
+			`env --chdir="${repo}" ls`,
+			`env -iC "${repo}" ls`,
+			`env -C "${repo}" ls && touch local.ts`,
+			`env -C "$UNKNOWN" ls`,
+			`env -iC "$UNKNOWN" git status`,
+			`sudo -D "${repo}" ls`,
+			`sudo -D "$UNKNOWN" ls`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected env/sudo chdir read-only or own-worktree command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: variable-expanded cross-worktree writes", () => {
 	it("blocks resolved/unresolved variable paths and nested positional writes without breaking own-worktree variables", () => {
 		const { repo, ownWt } = createWorktreeFixture();
