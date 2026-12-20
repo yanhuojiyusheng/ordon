@@ -200,7 +200,6 @@ const FIRST_BATCH_ALLOWED_TOOLS = new Set([
 	"board",
 	"note",
 	"worktree",
-	"bg_task",
 	"compress",
 	"search_context",
 	"acp_status",
