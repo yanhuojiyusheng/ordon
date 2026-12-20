@@ -11,7 +11,7 @@ function bossTurn(
 		kind: "turn",
 		ts: 1_760_000_000_000 + turnIndex,
 		turnIndex,
-		agent: { name: "boss", codename: "前台", role: "boss", department: "" },
+		agent: { name: "boss", codename: "Boss", role: "boss", department: "" },
 		trigger: { kind: "user", from: "user" },
 		action: { stopReason: "toolUse", textChars: 0, thinkingChars: 0, toolCalls },
 		usage: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 200, total: 1200, cost: 0.05 },
@@ -44,7 +44,7 @@ it("token-trace: create_wf extracts safe dispatch metadata and records the boss-
 	);
 	expect(createWfEdge).toMatchObject({
 		from: "boss",
-		fromLabel: "前台",
+		fromLabel: "Boss",
 		to: "bai",
 		kind: "create_wf",
 		count: 1,
