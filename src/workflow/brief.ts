@@ -290,7 +290,7 @@ export interface WriteScopeOverlapHit {
 	incomingPattern: string;
 	otherPath: string;
 	source: "writeScope" | "touched";
-	relation: "conflict" | "disjoint_symbols";
+	relation: "conflict" | "directory_overlap" | "disjoint_symbols";
 	incomingSymbols?: string[];
 	otherSymbols?: string[];
 	sharedSymbols?: string[];
@@ -303,7 +303,7 @@ export interface WriteScopeOverlap {
 	department?: string;
 	state: string;
 	unmergedWorktree?: boolean;
-	severity: "conflict" | "disjoint_symbols";
+	severity: "conflict" | "directory_overlap" | "disjoint_symbols";
 	hits: WriteScopeOverlapHit[];
 }
 
@@ -939,6 +939,10 @@ export function findSymbolIntersections(aSymbols: readonly string[], bSymbols: r
 	return shared;
 }
 
+function isDirectoryParsedScope(parsed: ParsedWriteScope): boolean {
+	return parsed.kind === "dir" || (parsed.kind === "auto" && isDirectoryLikePattern(parsed.raw, parsed.path));
+}
+
 /** Detect overlaps between an incoming write task's explicit `writeScope` and all active/unmerged write scopes + real touched files across the repository. */
 export function findWriteScopeOverlaps(
 	incomingWriteScope: readonly WriteScopeEntry[] | undefined,
@@ -963,6 +967,7 @@ export function findWriteScopeOverlaps(
 		for (const candidate of incoming) {
 			const candParsed = parseWriteScopeEntry(candidate);
 			if (!candParsed) continue;
+			const candIsDir = isDirectoryParsedScope(candParsed);
 			for (const other of declared) {
 				const otherParsed = parseWriteScopeEntry(other);
 				if (!otherParsed) continue;
@@ -974,8 +979,13 @@ export function findWriteScopeOverlaps(
 						const sharedSymbols = bothHaveSymbols
 							? findSymbolIntersections(candParsed.symbols, otherParsed.symbols)
 							: [];
-						const relation: "conflict" | "disjoint_symbols" =
-							bothHaveSymbols && sharedSymbols.length === 0 ? "disjoint_symbols" : "conflict";
+						const bothDirectories = candIsDir && isDirectoryParsedScope(otherParsed);
+						const relation: WriteScopeOverlapHit["relation"] =
+							bothHaveSymbols && sharedSymbols.length === 0
+								? "disjoint_symbols"
+								: bothDirectories
+									? "directory_overlap"
+									: "conflict";
 						hits.push({
 							incomingPattern: candParsed.path,
 							otherPath: otherParsed.path,
@@ -997,7 +1007,9 @@ export function findWriteScopeOverlaps(
 							incomingPattern: candParsed.path,
 							otherPath: file,
 							source: "touched",
-							relation: "conflict",
+							// A broad directory scope hitting sibling touched files is a soft directory overlap; an exact
+							// file/glob match against a touched file remains a hard conflict.
+							relation: candIsDir ? "directory_overlap" : "conflict",
 							...(candParsed.symbols.length > 0 ? { incomingSymbols: candParsed.symbols } : {}),
 						});
 					}
@@ -1005,9 +1017,11 @@ export function findWriteScopeOverlaps(
 			}
 		}
 		if (hits.length > 0) {
-			const severity: "conflict" | "disjoint_symbols" = hits.every((h) => h.relation === "disjoint_symbols")
-				? "disjoint_symbols"
-				: "conflict";
+			const severity: WriteScopeOverlap["severity"] = hits.some((h) => h.relation === "conflict")
+				? "conflict"
+				: hits.every((h) => h.relation === "disjoint_symbols")
+					? "disjoint_symbols"
+					: "directory_overlap";
 			overlaps.push({
 				taskId: scope.taskId,
 				target: scope.target,

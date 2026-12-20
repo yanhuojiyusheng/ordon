@@ -19,6 +19,7 @@ import {
 	type ActiveWriteScope,
 	type TaskBrief,
 	type WriteScopeEntry,
+	type WriteScopeOverlap,
 } from "../brief.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "../inject.js";
 import {
@@ -295,6 +296,28 @@ export function collectWriteScopeOverlapWarningsForHost(
 	}
 	const warnings: string[] = [];
 	const parallelNotes: string[] = [];
+	// Directory-only overlaps (`writeScope: ["test/workflow/"]` shared across tasks, or a directory scope seeing
+	// sibling touched files) are folded per directory into one compact line so hard file/symbol conflicts stay loud.
+	const sharedDirEntries = new Map<string, { tasks: Set<string>; siblingFiles: Set<string> }>();
+	const formatDirLabel = (dir: string): string => (dir.endsWith("/") ? dir : `${dir}/`);
+	const foldDirectoryHits = (hits: readonly WriteScopeOverlap["hits"][number][]): string[] => {
+		const byDir = new Map<string, Set<string>>();
+		for (const hit of hits) {
+			const dirKey = formatDirLabel(hit.incomingPattern);
+			let files = byDir.get(dirKey);
+			if (!files) {
+				files = new Set<string>();
+				byDir.set(dirKey, files);
+			}
+			if (hit.source === "touched") files.add(hit.otherPath);
+		}
+		return [...byDir.entries()].map(([dir, files]) =>
+			files.size > 0
+				? `(+${files.size} sibling file${files.size === 1 ? "" : "s"} in ${dir})`
+				: `shared dir ${dir}`,
+		);
+	};
+
 	for (const overlap of findWriteScopeOverlaps(incoming, activeScopes, target, { excludeTaskId: options.excludeTaskId })) {
 		const ownerLabel = isOverlapMemberVisible(host, actor, overlap.target)
 			? `${overlap.codename}(${overlap.target})`
@@ -317,9 +340,26 @@ export function collectWriteScopeOverlapWarningsForHost(
 			parallelNotes.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`);
 			continue;
 		}
-		const orderedHits = [...overlap.hits].sort((a, b) =>
+		if (overlap.severity === "directory_overlap") {
+			for (const hit of overlap.hits) {
+				if (hit.relation !== "directory_overlap") continue;
+				const dirKey = formatDirLabel(hit.incomingPattern);
+				let bucket = sharedDirEntries.get(dirKey);
+				if (!bucket) {
+					bucket = { tasks: new Set<string>(), siblingFiles: new Set<string>() };
+					sharedDirEntries.set(dirKey, bucket);
+				}
+				bucket.tasks.add(`${overlap.taskId} (${ownerLabel} · ${stateLabel})`);
+				if (hit.source === "touched") bucket.siblingFiles.add(hit.otherPath);
+			}
+			continue;
+		}
+		const hardHits = overlap.hits.filter((h) => h.relation !== "directory_overlap");
+		const dirHits = overlap.hits.filter((h) => h.relation === "directory_overlap");
+		const orderedHits = [...hardHits].sort((a, b) =>
 			a.relation === b.relation ? 0 : a.relation === "conflict" ? -1 : 1,
 		);
+		const hardExtra = orderedHits.length > 6 ? ` (+${orderedHits.length - 6} more)` : "";
 		const hitSummary = orderedHits
 			.slice(0, 6)
 			.map((h) => {
@@ -339,7 +379,20 @@ export function collectWriteScopeOverlapWarningsForHost(
 				return pathPart;
 			})
 			.join(", ");
-		warnings.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${extraHits}`);
+		const dirSuffix = dirHits.length > 0 ? ` ${foldDirectoryHits(dirHits).join(", ")}` : "";
+		warnings.push(`${overlap.taskId} (${ownerLabel} · ${stateLabel}) -> ${hitSummary}${hardExtra}${dirSuffix}`);
+	}
+	for (const [dir, bucket] of sharedDirEntries) {
+		const taskList = [...bucket.tasks];
+		const taskLabel =
+			taskList.length <= 2
+				? taskList.join(", ")
+				: `${taskList.slice(0, 2).join(", ")} +${taskList.length - 2} more`;
+		const siblingNote =
+			bucket.siblingFiles.size > 0
+				? `; +${bucket.siblingFiles.size} sibling file${bucket.siblingFiles.size === 1 ? "" : "s"} in ${dir}`
+				: "";
+		warnings.push(`shared dir ${dir} (${taskLabel}${siblingNote})`);
 	}
 	return { warnings, parallelNotes };
 }

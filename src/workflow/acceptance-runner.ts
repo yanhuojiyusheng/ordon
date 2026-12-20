@@ -512,6 +512,7 @@ function isSegmentPrefix(prefix: readonly string[], full: readonly string[]): bo
 interface WriteScopeLiteralPath {
 	segments: string[];
 	hasGlob: boolean;
+	isDir: boolean;
 }
 
 function collectWriteScopeLiteralPaths(writeScope: readonly WriteScopeEntry[]): WriteScopeLiteralPath[] {
@@ -525,8 +526,8 @@ function collectWriteScopeLiteralPaths(writeScope: readonly WriteScopeEntry[]): 
 		const firstGlobIdx = segments.findIndex((seg) => /[*?[]/.test(seg));
 		out.push(
 			firstGlobIdx === -1
-				? { segments, hasGlob: false }
-				: { segments: segments.slice(0, firstGlobIdx), hasGlob: true },
+				? { segments, hasGlob: false, isDir: isDirectoryLikeWriteScopeEntry(entry) }
+				: { segments: segments.slice(0, firstGlobIdx), hasGlob: true, isDir: false },
 		);
 	}
 	return out;
@@ -543,9 +544,9 @@ function hasFileDirectoryAncestorCollision(
 		}
 	}
 	for (const scope of scopeLiterals) {
-		if (scope.hasGlob) {
-			// A glob pattern expects a directory tree rooted at its literal prefix; a base file occupying
-			// the prefix itself or one of its ancestors is a file<->directory collision.
+		if (scope.hasGlob || scope.isDir) {
+			// A directory/glob pattern expects a directory tree rooted at its literal prefix; a base file occupying
+			// the prefix itself or one of its ancestors is a file<->directory collision, while sibling files beneath it are not.
 			if (isSegmentPrefix(baseSegments, scope.segments)) return true;
 		} else if (isSegmentPrefix(baseSegments, scope.segments) || isSegmentPrefix(scope.segments, baseSegments)) {
 			return true;
@@ -644,9 +645,13 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 
 		if (baseChangedFiles.length > 0) {
 			const taskTouched = new Set<string>();
+			let hasConcreteTouchedFiles = false;
 			for (const f of options.taskFiles ?? []) {
 				const norm = normalizeScopePath(f);
-				if (norm) taskTouched.add(norm);
+				if (norm) {
+					taskTouched.add(norm);
+					hasConcreteTouchedFiles = true;
+				}
 			}
 			for (const entry of options.writeScope ?? []) {
 				if (isDirectoryLikeWriteScopeEntry(entry)) continue;
@@ -667,7 +672,10 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 				]);
 				for (const line of (wtChangedRaw ?? "").split(/\r?\n/)) {
 					const norm = normalizeScopePath(line);
-					if (norm) taskTouched.add(norm);
+					if (norm) {
+						taskTouched.add(norm);
+						hasConcreteTouchedFiles = true;
+					}
 				}
 				const wtUntrackedRaw = runGitText(worktreePath, [
 					"ls-files",
@@ -677,7 +685,10 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 					"--",
 					...STATE_PATHSPECS,
 				]);
-				for (const rel of splitGitNulPaths(wtUntrackedRaw)) taskTouched.add(rel);
+				for (const rel of splitGitNulPaths(wtUntrackedRaw)) {
+					taskTouched.add(rel);
+					hasConcreteTouchedFiles = true;
+				}
 			}
 
 			const taskDirs = new Set<string>();
@@ -687,19 +698,29 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 			}
 
 			const scopeList = options.writeScope ?? [];
+			// Once concrete files touched by the task are known (worktree diff/untracked or `taskFiles`), broad
+			// directory-like writeScope entries (`test/workflow/`, `{ dir: "docs" }`) classify untouched base siblings
+			// as `relatedModuleFiles` instead of drowning out real same-file conflicts. Before any file is touched,
+			// the declared directory scope remains the only overlap signal.
+			const exactScopeList = scopeList.filter((entry) => !isDirectoryLikeWriteScopeEntry(entry));
+			const broadDirScopeList = scopeList.filter((entry) => isDirectoryLikeWriteScopeEntry(entry));
+			const overlapScopeList = hasConcreteTouchedFiles ? exactScopeList : scopeList;
 			const taskTouchedSegments = [...taskTouched].map((f) => splitPathSegments(f));
 			const scopeLiteralPaths = collectWriteScopeLiteralPaths(scopeList);
 			for (const baseFile of baseChangedFiles) {
 				const overlaps =
 					taskTouched.has(baseFile) ||
-					(scopeList.length > 0 && matchesWriteScope(baseFile, scopeList)) ||
+					(overlapScopeList.length > 0 && matchesWriteScope(baseFile, overlapScopeList)) ||
 					hasFileDirectoryAncestorCollision(splitPathSegments(baseFile), taskTouchedSegments, scopeLiteralPaths);
 				if (overlaps) {
 					overlappingFiles.push(baseFile);
 					continue;
 				}
 				const dir = dirname(baseFile);
-				if (dir && dir !== "." && taskDirs.has(dir)) {
+				if (
+					(dir && dir !== "." && taskDirs.has(dir)) ||
+					(hasConcreteTouchedFiles && broadDirScopeList.length > 0 && matchesWriteScope(baseFile, broadDirScopeList))
+				) {
 					relatedModuleFiles.push(baseFile);
 				}
 			}

@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
+import type { Member, Team } from "../../src/team/types.ts";
 import {
 	findWriteScopeOverlaps,
 	matchesScopePattern,
 	scopePatternsOverlap,
 	type WriteScopeEntry,
 } from "../../src/workflow/brief.ts";
+import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
+import { collectWriteScopeOverlapWarningsForHost } from "../../src/workflow/tasks/dispatch.ts";
 
 function expectBothWays(a: WriteScopeEntry, b: WriteScopeEntry, expected: boolean): void {
 	expect(scopePatternsOverlap(a, b), `${JSON.stringify(a)} <-> ${JSON.stringify(b)}`).toBe(expected);
@@ -68,5 +71,101 @@ describe("scopePatternsOverlap: auto entries with file-like final segments", () 
 		expect(reverse[0]!.severity).toBe("conflict");
 		expect(reverse[0]!.hits[0]!.incomingPattern).toBe("docs/**/index.md");
 		expect(reverse[0]!.hits[0]!.otherPath).toBe("docs/release.beta");
+	});
+
+	it("classifies shared directory scopes and directory-vs-touched sibling files as directory_overlap instead of hard conflict", () => {
+		const active = [
+			{
+				taskId: "t-dir",
+				target: "w1",
+				codename: "Ada",
+				state: "active",
+				writeScope: ["test/workflow/"],
+				touchedFiles: ["test/workflow/foo.test.ts", "test/workflow/bar.test.ts"],
+			},
+		];
+		const dirOnly = findWriteScopeOverlaps(["test/workflow/"], active, "w2");
+		expect(dirOnly).toHaveLength(1);
+		expect(dirOnly[0]!.severity).toBe("directory_overlap");
+		expect(dirOnly[0]!.hits.every((h) => h.relation === "directory_overlap")).toBe(true);
+
+		// Mixing an exact touched file with a shared directory keeps overall severity as hard `conflict`.
+		const mixed = findWriteScopeOverlaps(["test/workflow/foo.test.ts", "test/workflow/"], active, "w2");
+		expect(mixed).toHaveLength(1);
+		expect(mixed[0]!.severity).toBe("conflict");
+		expect(mixed[0]!.hits.some((h) => h.relation === "conflict" && h.otherPath === "test/workflow/foo.test.ts")).toBe(
+			true,
+		);
+		expect(mixed[0]!.hits.some((h) => h.relation === "directory_overlap")).toBe(true);
+	});
+
+	it("folds directory-only warnings into one compact line per directory in dispatch overlap formatting", () => {
+		const makeMember = (name: string, codename: string): Member => ({
+			name,
+			codename,
+			role: "worker",
+			department: "",
+			hiredAt: "2026-01-01T00:00:00.000Z",
+			sessionFile: `/tmp/${name}.jsonl`,
+			generation: 1,
+		});
+		const team: Team = {
+			version: 1,
+			createdAt: "2026-01-01T00:00:00.000Z",
+			root: "/tmp/repo",
+			departments: [],
+			members: {
+				w1: makeMember("w1", "Ada"),
+				w2: makeMember("w2", "Lin"),
+				w3: makeMember("w3", "Kai"),
+			},
+		};
+		const tasks = new Map<string, AssignedTaskRecord>([
+			[
+				"t-1",
+				{
+					taskId: "t-1",
+					target: "w1",
+					assigner: "boss",
+					assignerLabel: "Boss",
+					text: "add foo test",
+					state: "pending_review",
+					reportPath: "/tmp/t-1.md",
+					createdAt: 1,
+					brief: { writeScope: ["test/workflow/"] },
+					deliverableTouchedFiles: ["test/workflow/foo.test.ts", "test/workflow/bar.test.ts"],
+				},
+			],
+			[
+				"t-2",
+				{
+					taskId: "t-2",
+					target: "w2",
+					assigner: "boss",
+					assignerLabel: "Boss",
+					text: "add baz test",
+					state: "active",
+					reportPath: "/tmp/t-2.md",
+					createdAt: 2,
+					brief: { writeScope: ["test/workflow/"] },
+				},
+			],
+		]);
+		const host = {
+			team,
+			assignedTasks: tasks,
+			pending: new Map(),
+			isWriteTask: () => true,
+			codenameOf: (id: string) => team.members[id]?.codename ?? id,
+			worktreeOf: (taskId: string) => (taskId === "t-1" ? { taskId, path: "/tmp/wt-1", branch: "steward/t-1" } : undefined),
+		} as unknown as RuntimeHost;
+
+		const { warnings, parallelNotes } = collectWriteScopeOverlapWarningsForHost(host, "boss", "w3", ["test/workflow/"]);
+		expect(parallelNotes).toEqual([]);
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("shared dir test/workflow/");
+		expect(warnings[0]).toContain("+2 sibling files in test/workflow/");
+		expect(warnings[0]).not.toContain("foo.test.ts");
+		expect(warnings[0]).not.toContain("bar.test.ts");
 	});
 });

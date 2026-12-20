@@ -733,11 +733,28 @@ export function formatIntegrationDriftBlock(report: IntegrationDriftReport | und
 	}
 	if (report.relatedModuleFiles.length > 0) {
 		lines.push("  Related module files changed on base:");
-		for (const f of report.relatedModuleFiles.slice(0, 6)) {
-			lines.push(`    ${f}`);
+		// Group sibling files by parent directory: a single file in a directory stays explicit (high signal), while
+		// multiple untouched sibling files in the same directory collapse into one compact count line.
+		const byDir = new Map<string, string[]>();
+		for (const f of report.relatedModuleFiles) {
+			const slash = f.lastIndexOf("/");
+			const dir = slash > 0 ? f.slice(0, slash) : ".";
+			const list = byDir.get(dir);
+			if (list) list.push(f);
+			else byDir.set(dir, [f]);
 		}
-		if (report.relatedModuleFiles.length > 6) {
-			lines.push(`    … (+${report.relatedModuleFiles.length - 6} more)`);
+		const formattedEntries = [...byDir.entries()].map(([dir, files]) =>
+			files.length === 1
+				? files[0]!
+				: dir === "."
+					? `(+${files.length} sibling files at root)`
+					: `${dir}/ (+${files.length} sibling files)`,
+		);
+		for (const entry of formattedEntries.slice(0, 6)) {
+			lines.push(`    ${entry}`);
+		}
+		if (formattedEntries.length > 6) {
+			lines.push(`    … (+${formattedEntries.length - 6} more)`);
 		}
 	}
 	if (report.affectedSymbols.length > 0) {

@@ -727,3 +727,43 @@ it("bare deliver receipt (without acceptance pipeline) surfaces [Integration Dri
 	expect(receipt).toContain("src/workflow/api.mjs");
 	expect(receipt).toContain("resolveTarget");
 });
+
+it("keeps directory-only writeScope sibling files out of overlappingFiles and folds multiple siblings per directory", () => {
+	const dir = freshGitRepo("steward-drift-dir-fold");
+	const baseC0 = gitIn(dir, "rev-parse", "HEAD");
+	const wtDir = join(dir, ".pi", "steward", "worktrees", "wt-dir");
+	gitIn(dir, "worktree", "add", "-b", "steward/task-dir", wtDir, baseC0);
+
+	// Worker adds its own file inside `test/workflow/` while declaring directory writeScope `test/workflow/`.
+	mkdirSync(join(wtDir, "test", "workflow"), { recursive: true });
+	writeFileSync(join(wtDir, "test", "workflow", "mine.test.ts"), "export const mine = 1;\n", "utf8");
+
+	// Meanwhile base lands three unrelated sibling test files in `test/workflow/` and one change in `src/workflow/api.mjs`.
+	mkdirSync(join(dir, "test", "workflow"), { recursive: true });
+	writeFileSync(join(dir, "test", "workflow", "other1.test.ts"), "export const a = 1;\n", "utf8");
+	writeFileSync(join(dir, "test", "workflow", "other2.test.ts"), "export const b = 2;\n", "utf8");
+	writeFileSync(join(dir, "test", "workflow", "other3.test.ts"), "export const c = 3;\n", "utf8");
+	gitIn(dir, "add", "test/workflow");
+	gitIn(dir, "commit", "-m", "add unrelated sibling tests");
+
+	const snap = captureWorktreeFingerprint(wtDir, dir, "master");
+	const report = computeIntegrationDrift({
+		worktreePath: wtDir,
+		targetDir: dir,
+		state: snap,
+		writeScope: ["test/workflow/"],
+	});
+	// Unrelated sibling files in a directory writeScope are relatedModuleFiles, NOT overlappingFiles.
+	expect(report.overlappingFiles).toEqual([]);
+	expect(report.relatedModuleFiles).toEqual([
+		"test/workflow/other1.test.ts",
+		"test/workflow/other2.test.ts",
+		"test/workflow/other3.test.ts",
+	]);
+
+	// Multiple siblings in the same directory collapse into one compact count line in the rendered block.
+	const block = formatIntegrationDriftBlock(report);
+	expect(block).toContain("test/workflow/ (+3 sibling files)");
+	expect(block).not.toContain("other1.test.ts");
+	expect(block).not.toContain("other2.test.ts");
+});
