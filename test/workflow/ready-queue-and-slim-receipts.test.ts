@@ -221,7 +221,7 @@ it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbou
 		assigner: "boss",
 		state: "active",
 		waitingDependency: true,
-		dependsOn: ["t-upstream"],
+		dependsOn: [{ taskId: "t-upstream", condition: "merged" }],
 		createdAt: now - (20 - idx) * 1_000,
 	}));
 	const waitingFooter = buildCapacityFooter({ owner: "boss", team, tasks: waitingTasks, now });

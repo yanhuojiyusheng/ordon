@@ -48,7 +48,6 @@ it("org-change transfer notices reference get_wf rather than the removed get_tas
 	runtime.pool.insert = async () => "";
 	runtime.pool.say = async (name, text) => {
 		said.push({ name, text });
-		return true;
 	};
 	runtime.pool.rebindRole = async () => true;
 	runtime.pool.setContext = async () => {};

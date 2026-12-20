@@ -141,7 +141,7 @@ it("clone-seed/redact: oversized compaction input, pending marker, and finalized
 		"sk-compaction-read-secret-1234567890",
 		"compaction-read-password-9876543210",
 		"sk-compaction-summary-secret-1234567890",
-	];
+	] as const;
 	const readBody = `export const big = "${"x".repeat(3_600)}";\nAPI_KEY=${rawSecrets[0]}\nDB_PASSWORD=${rawSecrets[1]}`;
 	const entries = sourceEntries(dir, readBody, "large config needs compaction");
 	const knowledge = extractCloneKnowledge(entries, meta, { inlineTokenLimit: 1_000, summaryInputTokenCap: 1_200 });

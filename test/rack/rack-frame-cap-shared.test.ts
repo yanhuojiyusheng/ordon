@@ -88,7 +88,8 @@ it("rack frame cap: host rejects an over-cap outbound frame without writing it, 
 		await pool.abort("w2").catch(() => undefined);
 		await pool.shutdownAndWait().catch(() => undefined);
 		if (pid !== undefined) {
-			expect(await until(() => !isProcessAlive(pid), 5_000), `the rack child ${pid} must not outlive the case`).toBe(true);
+			const childPid = pid;
+			expect(await until(() => !isProcessAlive(childPid), 5_000), `the rack child ${childPid} must not outlive the case`).toBe(true);
 		}
 		if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = savedAgentDir;

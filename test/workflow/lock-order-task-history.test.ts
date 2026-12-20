@@ -8,7 +8,7 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
-import { queuedTaskOf, runSnapshot, seedLedger, tasksInternals } from "./_ledger-fixture.ts";
+import { queuedTaskOf, runSnapshot, runtimeInternals, seedLedger, tasksInternals } from "./_ledger-fixture.ts";
 
 const probe = vi.hoisted(() => ({
 	onAppend: undefined as ((paths: { locks: string }) => void) | undefined,
@@ -74,7 +74,8 @@ it("lock order: standalone submission auto-close appends history after releasing
 	rt.start();
 	try {
 		const taskId = "t-lock-submit";
-		rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
+		const internals = runtimeInternals(rt);
+		internals.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			tasks.set(taskId, {
 				taskId,
 				target: "e1",
@@ -90,9 +91,10 @@ it("lock order: standalone submission auto-close appends history after releasing
 		});
 		const events = installProbe();
 		const sender = fixture.team.members["e1"]!;
-		(rt.delivery as unknown as { deliverReport: (m: typeof sender, e: unknown) => void }).deliverReport(sender, {
+		internals.delivery.deliverReport(sender, {
 			kind: "report",
 			generation: 1,
+			escalate: false,
 			reportKind: "done",
 			taskId,
 			text: "Conclusion: done",
@@ -141,7 +143,7 @@ it("lock order: live delivered-report auto-close appends history after releasing
 		acceptedAt: startedAt,
 		started: { at: startedAt },
 	});
-	tasksInternals(rt.tasks).settleDeliveredReport({
+	tasksInternals(runtimeInternals(rt).tasks).settleDeliveredReport({
 		taskId,
 		pending,
 		reportPath,
@@ -186,7 +188,7 @@ it("lock order: turn-end auto-close appends history after releasing state lock",
 		acceptedAt: startedAt,
 		started: { at: startedAt },
 	});
-	rt.tasks.settleTaskOutcome({
+	runtimeInternals(rt).tasks.settleTaskOutcome({
 		taskId,
 		pending,
 		reportPath,

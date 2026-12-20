@@ -539,6 +539,7 @@ it("[DECISIONS] uses workflowId for step-task finish_wf hints and dedupes multip
 				text: task.title ?? task.taskId,
 				state: "pending_review",
 				worktreeBranch: `steward/${task.taskId}`,
+				reportPath: "",
 				deliverableVersion: 1,
 				createdAt: task.createdAt,
 			});

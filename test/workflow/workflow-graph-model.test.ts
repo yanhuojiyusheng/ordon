@@ -378,10 +378,7 @@ describe("v3 edge parser & connected component compiler", () => {
 		).toThrow(/already forwards its normal outcome to "x"/);
 
 		const rendered = renderWorkflowGraph({
-			version: 3,
 			id: "wf-pass-exit",
-			owner: "boss",
-			ownerDepartment: "",
 			round: 1,
 			reworkCount: 0,
 			contributors: [],
@@ -392,11 +389,6 @@ describe("v3 edge parser & connected component compiler", () => {
 			nodeOrder: comp.nodeOrder,
 			edges: comp.edges,
 			edgeStates: Object.fromEntries(comp.edges.map((e) => [e.id, { token: "none" as const, runs: 0 }])),
-			edgeSeq: comp.edgeSeq,
-			activitySeq: 1,
-			createdAt: 1,
-			roundStartedAt: 2,
-			updatedAt: 3,
 		});
 		expect(rendered).not.toContain("──→ return");
 	});
