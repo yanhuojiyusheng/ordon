@@ -1700,10 +1700,10 @@ function tokensRunGitPush(
 				const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
 				if (isDashCFlag(token)) sawCommandFlag = true;
 				// A short option cluster takes a value when `o`/`O` appears anywhere in it (`-cO extglob`,
-				// `-Oc extglob`), while a `c` in the same cluster still selects command-string mode.
-				// Only lowercase letters plus an uppercase `O` belong to short clusters, so long
-				// single-dash options such as `-NoProfile` / `-Command` are not mistaken for value options.
-				const shortClusterTakesValue = /^[+-][a-z]*[oO][a-z]*$/.test(token);
+				// `-Oc extglob`, `-Eo pipefail`), while a `c` in the same cluster still selects
+				// command-string mode. This branch only runs for POSIX shells in SHELL_EXECUTABLES
+				// (sh/bash/zsh/dash/ksh/ash), never pwsh/powershell long options like `-NoProfile`.
+				const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(token);
 				if (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue) {
 					const value = token.includes("=") ? token : rest[k + 1];
 					if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
@@ -1752,7 +1752,7 @@ function tokensRunGitPush(
 				continue;
 			}
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-			const shortClusterTakesValue = /^[+-][a-z]*[oO][a-z]*$/.test(word);
+			const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word);
 			if (!afterDoubleDash && (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue)) {
 				const value = word.includes("=") ? word : rest[k + 1];
 				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {

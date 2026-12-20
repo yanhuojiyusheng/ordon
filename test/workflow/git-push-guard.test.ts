@@ -401,24 +401,30 @@ it("guard blocks shell +c command-string payloads alongside -c", () => {
 	}
 });
 
-it("guard does not treat long single-dash shell options as short value clusters", () => {
+it("guard treats uppercase flags in short clusters containing o/O as value-taking", () => {
 	for (const command of [
-		"bash -NoProfile -c 'git push origin main'",
-		"bash -Command -c 'git push origin main'",
-		"sh -NoProfile -c 'git -C . push origin main'",
-		"bash -NoProfile -Oc extglob 'git push origin main'",
+		"bash -Eo pipefail -c 'git push origin main'",
+		"bash -Ho pipefail -c 'git -C . push origin main'",
+		"bash -Bo pipefail -c 'git push origin main'",
+		"bash -OE extglob -c 'git push origin main'",
+		"zsh -Eo pipefail -c 'git push origin main'",
 		"bash -Oc extglob 'git push origin main'",
 		"bash -cO extglob 'git push origin main'",
 		"bash +Oc extglob 'git push origin main'",
 		"bash -lcO extglob 'git push origin main'",
 		"bash -clO extglob 'git push origin main'",
+		"bash -Eo pipefail -c 'git \"$1\"' _ push",
 	]) {
 		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
 	}
 	for (const command of [
-		"bash -NoProfile -c 'git status'",
-		"bash -Command -c 'git status'",
-		"bash -NoProfile -Oc extglob 'git status'",
+		"bash -Eo pipefail -c 'git status'",
+		"bash -Ho pipefail -c 'git status'",
+		"bash -Bo pipefail -c 'git status'",
+		"bash -OE extglob -c 'git status'",
+		"zsh -Eo pipefail -c 'git status'",
+		"bash -Eo pipefail run.sh",
+		"bash -Eo pipefail -c 'git \"$1\"' _ status",
 		"bash -lcO extglob 'echo git push'",
 	]) {
 		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
