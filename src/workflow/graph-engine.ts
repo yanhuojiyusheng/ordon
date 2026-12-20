@@ -435,6 +435,29 @@ function reenterLoop(
 	feedback: string,
 ): void {
 	const body = loopBody(wf, back.to, back.from);
+	// Adjacency excluding the outer loop header `back.to`, used to tell strictly inner cycles from the outer cycle itself.
+	const innerAdj = new Map<string, string[]>();
+	for (const e of wf.edges) {
+		if (e.from === back.to || e.to === back.to) continue;
+		const list = innerAdj.get(e.from) ?? [];
+		list.push(e.to);
+		innerAdj.set(e.from, list);
+	}
+	const reachesAvoidingHeader = (from: string, to: string): boolean => {
+		const seen = new Set<string>([from]);
+		const queue = [from];
+		while (queue.length > 0) {
+			const cur = queue.shift()!;
+			for (const next of innerAdj.get(cur) ?? []) {
+				if (next === to) return true;
+				if (!seen.has(next)) {
+					seen.add(next);
+					queue.push(next);
+				}
+			}
+		}
+		return from === to;
+	};
 	for (const id of body) {
 		const n = wf.nodes[id];
 		if (!n || id === back.to) continue;
@@ -452,8 +475,15 @@ function reenterLoop(
 		if (!e.back && body.has(e.from)) {
 			st.token = "none";
 		}
-		// Reset run counters ONLY on strictly inner cycles (neither endpoint is the outer loop header `back.to`).
-		if (body.has(e.from) && body.has(e.to) && e.from !== back.to && e.to !== back.to) {
+		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle when `back.to`
+		// is removed (so outer-loop bound edges, even when not adjacent to `back.to`, keep their count).
+		if (
+			body.has(e.from) &&
+			body.has(e.to) &&
+			e.from !== back.to &&
+			e.to !== back.to &&
+			reachesAvoidingHeader(e.to, e.from)
+		) {
 			st.runs = 0;
 		}
 	}

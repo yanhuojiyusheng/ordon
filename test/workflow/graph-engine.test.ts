@@ -605,3 +605,98 @@ describe("temporary member auto-release in unified wf-* pipelines", () => {
 		expect(loadTeam(h.paths).members.w1).toBeUndefined();
 	});
 });
+
+describe("loop re-entry preserves outer cycle bounds", () => {
+	it("blocks a 3-node cycle once b -> c (max=2) is exhausted instead of looping forever", async () => {
+		const h = makeHarness("steward-graph-loop-max3-", [
+			{ name: "r1", codename: "Ada", role: "reviewer" },
+			{ name: "r2", codename: "Bob", role: "reviewer" },
+			{ name: "r3", codename: "Cid", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				a: { target: "r1", goal: "Run a" },
+				b: { target: "r2", goal: "Run b" },
+				c: { target: "r3", goal: "Run c" },
+			},
+			// c has no pass exit, so c is the workflow output node; fail loops back to a.
+			edges: ["a -> b (pass)", "b -> c (pass, max=2)", "c -> a (fail)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+		const deliver = async (member: string, node: string, summary: string, verdict: DeliverableVerdict) => {
+			await h.waitForMemberRunning(member);
+			const taskId = wf()!.nodes[node]!.taskId!;
+			expect(h.deliverAs(member, taskId, summary, { verdict }).ok).toBe(true);
+		};
+
+		for (let round = 1; round <= 2; round++) {
+			await deliver("r1", "a", `a ${round}`, "pass");
+			await deliver("r2", "b", `b ${round}`, "pass");
+			await deliver("r3", "c", `c ${round}`, "fail");
+		}
+
+		// Third traversal: b -> c is at 2/2 and must block instead of resetting its counter on re-entry.
+		await deliver("r1", "a", "a 3", "pass");
+		await deliver("r2", "b", "b 3", "pass");
+		await waitFor(() => wf()?.status === "blocked", 10_000, "loop limit blocked");
+		expect(wf()!.nodes.b!.state).toBe("blocked");
+		expect(wf()!.nodes.b!.blockReason).toContain("loop limit reached on b -> c (2/2)");
+	});
+
+	it("resets inner cycle counters on outer re-entry while preserving a non-adjacent outer bound", async () => {
+		const h = makeHarness("steward-graph-loop-nested-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+			{ name: "w3", codename: "Cid", role: "worker" },
+			{ name: "w4", codename: "Dan", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				audit: { target: "w1", goal: "Audit" },
+				pre: { target: "w2", goal: "Prepare" },
+				fix: { target: "w3", goal: "Fix" },
+				check: { target: "w4", goal: "Check" },
+			},
+			edges: [
+				"audit -> pre",
+				"pre -> fix (max=2)",
+				"fix -> check",
+				"check -> fix (fail, max=2)",
+				"check -> audit (pass)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+		const deliver = async (member: string, node: string, summary: string, verdict?: DeliverableVerdict) => {
+			await h.waitForMemberRunning(member);
+			const taskId = wf()!.nodes[node]!.taskId!;
+			expect(h.deliverAs(member, taskId, summary, verdict ? { verdict } : undefined).ok).toBe(true);
+		};
+
+		// Outer round 1: exhaust the inner check -> fix (max=2) cycle, then pass check -> outer re-entry.
+		await deliver("w1", "audit", "audit 1");
+		await deliver("w2", "pre", "pre 1");
+		await deliver("w3", "fix", "fix 1");
+		await deliver("w4", "check", "check 1 fail", "fail");
+		await deliver("w3", "fix", "fix 2");
+		await deliver("w4", "check", "check 2 pass", "pass");
+
+		// Outer round 2: pre -> fix fires 2/2, and inner check -> fix must have been reset (works again).
+		await deliver("w1", "audit", "audit 2");
+		await deliver("w2", "pre", "pre 2");
+		await deliver("w3", "fix", "fix 3");
+		await deliver("w4", "check", "check 3 fail", "fail");
+		await deliver("w3", "fix", "fix 4");
+		await deliver("w4", "check", "check 4 pass", "pass");
+
+		// Outer round 3: pre -> fix is at 2/2 (never mistakenly reset) and must block.
+		await deliver("w1", "audit", "audit 3");
+		await deliver("w2", "pre", "pre 3");
+		await waitFor(() => wf()?.status === "blocked", 10_000, "outer loop limit blocked");
+		expect(wf()!.nodes.pre!.state).toBe("blocked");
+		expect(wf()!.nodes.pre!.blockReason).toContain("loop limit reached on pre -> fix (2/2)");
+	});
+});
