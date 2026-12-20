@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { MAX_PROTOCOL_FRAME_CHARS } from "../../src/rack/rack-protocol.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
-/** Mirror of the production cap in `src/rack/rack.ts`: the reader must refuse a single frame above this, with an explicit error. */
-const CAP = 1_000_000;
+/** Shared production cap (`src/rack/rack-protocol.ts`): the reader must refuse a single frame above this, with an explicit error. */
+const CAP = MAX_PROTOCOL_FRAME_CHARS;
 
 type RackChild = {
 	frames: unknown[];
@@ -159,14 +160,14 @@ it("rack stdin cap: a frame just under the cap (a legitimately large JSON comman
 	}
 });
 
-it("rack stdin cap: an 8 MiB no-newline frame is refused explicitly, bounded in memory, and the input direction closes", { timeout: 90_000 }, async () => {
+it("rack stdin cap: an over-cap no-newline frame is refused explicitly, bounded in memory, and the input direction closes", { timeout: 90_000 }, async () => {
 	// Three rounds: the bound must hold on a repeated run, not just on one lucky measurement.
 	const refusedAfter: number[] = [];
 	for (const round of [1, 2, 3]) {
 		const { child, close } = spawnRack(`no-newline-${round}`);
 		try {
 			await warm(child, String(round));
-			for (let sent = 0; sent < 8 * 1024 * 1024; sent += CHUNK) child.write("x".repeat(CHUNK));
+			for (let sent = 0; sent < CAP + 2 * CHUNK; sent += CHUNK) child.write("x".repeat(CHUNK));
 			expect(
 				await untilFrame(child, (frames) => frames.some((f) => (f as { type?: string }).type === "fatal")),
 				`round ${round}: the refusal must be reported as a fatal frame: ${JSON.stringify(child.frames.slice(-2))}`,
@@ -233,7 +234,7 @@ it("rack stdin cap: an overflow with an output pipe nobody reads still exits at 
 		await new Promise((resolve) => setTimeout(resolve, 200));
 
 		const started = Date.now();
-		for (let sent = 0; sent < 8 * 1024 * 1024; sent += CHUNK) child.write("x".repeat(CHUNK));
+		for (let sent = 0; sent < CAP + 2 * CHUNK; sent += CHUNK) child.write("x".repeat(CHUNK));
 		const exited = await Promise.race([child.exit, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 20_000))]);
 		expect(exited, "the bounded shutdown must end the process even when the fatal frame can never flush").toBeDefined();
 		expect(exited!.code, `a protocol overflow ends the rack non-zero: ${JSON.stringify(exited)}`).toBe(1);

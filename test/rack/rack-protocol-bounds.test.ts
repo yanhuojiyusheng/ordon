@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import * as hostModule from "../../src/rack/host.ts";
+import { MAX_PROTOCOL_FRAME_CHARS as SHARED_MAX_PROTOCOL_FRAME_CHARS } from "../../src/rack/rack-protocol.ts";
 import { trackTempDir } from "../helpers/fixture.ts";
 import { rackState } from "./_rack-internals.ts";
 
@@ -647,32 +648,17 @@ it("rack-protocol-bounds: the rack side rejects an over-limit frame itself (diag
 		const crashes: string[] = [];
 		rack.onCrash((reason) => crashes.push(reason));
 		const firstPid = rackState(rack).child?.pid;
-		const rackStdinCap = 1_000_000;
-		const rejected = await rack
-			.send(
-				{
-					type: "hello",
-					padding: "x".repeat(rackStdinCap + 1_024),
-				},
-				20_000,
-			)
-			.then(
-				() => null,
-				(error: Error) => error,
-			);
+		const rawStdin = rackState(rack).child?.stdin;
+		expect(rawStdin, "the rack child must expose its stdin pipe").toBeDefined();
+		// Write straight to the child's stdin: host dispatch pre-checks outbound frames now, so this exercises the rack-side guard itself.
+		rawStdin!.write(
+			`${JSON.stringify({ id: "raw-overflow", type: "hello", padding: "x".repeat(SHARED_MAX_PROTOCOL_FRAME_CHARS + 1_024) })}\n`,
+		);
+		expect(
+			await until(() => crashes.length > 0, 5_000),
+			"the rack's fatal frame must close the connection",
+		).toBe(true);
 		const elapsedMs = performance.now() - startedAt;
-		expect(
-			rejected,
-			"an over-limit frame must be rejected, not silently truncated",
-		).toBeInstanceOf(Error);
-		expect(
-			rejected?.message,
-			`the rack's fatal frame must name the cap: ${rejected?.message}`,
-		).toContain(String(rackStdinCap));
-		expect(
-			rejected?.message,
-			`the rack's fatal frame must say the frame was refused: ${rejected?.message}`,
-		).toContain("refusing");
 		expect(
 			elapsedMs,
 			`the end-to-end rejection must be quick (${Math.round(elapsedMs)}ms)`,
@@ -685,15 +671,15 @@ it("rack-protocol-bounds: the rack side rejects an over-limit frame itself (diag
 
 		// The connection really closes: the generation is stopped and reported once with the violation reason (no bare SIGKILL crash, no second
 		// `rack-exit` entry), and the foreground relaunches at the backoff, so the next RPC already runs on a fresh process.
-		expect(
-			await until(() => crashes.length > 0, 5_000),
-			"the closed connection must be reported as a crash",
-		).toBe(true);
 		expect(crashes.length, "exactly one crash for this generation").toBe(1);
 		expect(
 			crashes[0],
 			`the crash must carry the violation reason: ${crashes[0]}`,
-		).toContain(String(rackStdinCap));
+		).toContain(String(SHARED_MAX_PROTOCOL_FRAME_CHARS));
+		expect(
+			crashes[0],
+			`the crash must say the frame was refused: ${crashes[0]}`,
+		).toContain("refusing");
 		expect(
 			scope.entries("rack-exit").length,
 			"the intentional kill must not write a second exit log",

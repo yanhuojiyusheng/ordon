@@ -193,6 +193,7 @@ import {
 	computeExplorerDistillTimeoutMs,
 	computeExplorerSeedMaxChars,
 	CONTEXT_RESET_TYPE,
+	MAX_PROTOCOL_FRAME_CHARS,
 	memberLanguageOf,
 	memberWaitTimeoutMsOf,
 	memberRpcTimeoutReply,
@@ -2951,12 +2952,8 @@ async function handle(cmd: Record<string, unknown>): Promise<void> {
 }
 
 /**
- * Hard cap on one stdin frame. A truncation escape hatch is no substitute: a peer that never sends the newline used to grow this buffer without bound
- * (an 8 MiB no-newline frame held >1 MiB and raised no warning), so the reader refuses the direction instead of waiting forever. Every real frame is a
- * JSON command (the largest carrying an 8,000-char deliverable body), so 1 MiB is already far above legitimate traffic.
+ * Set once a frame exceeded the shared protocol cap: the input direction is dead, so no further chunk may grow the buffer or be parsed.
  */
-const STDIN_FRAME_MAX_CHARS = 1_000_000;
-/** Set once a frame exceeded the cap: the input direction is dead, so no further chunk may grow the buffer or be parsed. */
 let inputRejected = false;
 /**
  * Resolve once everything queued on stdout so far reached the OS pipe: `process.exit` would otherwise drop the fatal frame still
@@ -3020,9 +3017,9 @@ process.stdin.on("data", (chunk) => {
 	// The cap bounds ONE frame, never the bytes of a chunk: a chunk may legally carry a near-cap frame followed by more frames, and
 	// summing them used to refuse perfectly valid traffic. A chunk with no newline extends only the frame in progress, so that is the
 	// single case where the aggregate *is* one frame, and it is rejected before being appended.
-	if (!chunk.includes("\n") && buffer.length + chunk.length > STDIN_FRAME_MAX_CHARS) {
+	if (!chunk.includes("\n") && buffer.length + chunk.length > MAX_PROTOCOL_FRAME_CHARS) {
 		rejectInput(
-			`stdin frame exceeds ${STDIN_FRAME_MAX_CHARS} chars without a newline; refusing further input`,
+			`stdin frame exceeds ${MAX_PROTOCOL_FRAME_CHARS} chars without a newline; refusing further input`,
 			buffer.length + chunk.length,
 		);
 		return;
@@ -3034,8 +3031,8 @@ process.stdin.on("data", (chunk) => {
 		buffer = buffer.slice(index + 1);
 		// Judge the RAW frame before trimming: whitespace is bytes too, so padding a short command with spaces must not buy an
 		// over-cap frame a free pass. The chunk it happened to arrive in never decides this, only the frame itself.
-		if (raw.length > STDIN_FRAME_MAX_CHARS) {
-			rejectInput(`stdin frame exceeds ${STDIN_FRAME_MAX_CHARS} chars; refusing further input`, raw.length);
+		if (raw.length > MAX_PROTOCOL_FRAME_CHARS) {
+			rejectInput(`stdin frame exceeds ${MAX_PROTOCOL_FRAME_CHARS} chars; refusing further input`, raw.length);
 			return;
 		}
 		const line = raw.trim();
@@ -3053,9 +3050,9 @@ process.stdin.on("data", (chunk) => {
 		index = buffer.indexOf("\n");
 	}
 	// The leftover is the frame in progress: bound it here too, so a huge tail behind a legal line cannot accumulate either.
-	if (buffer.length > STDIN_FRAME_MAX_CHARS) {
+	if (buffer.length > MAX_PROTOCOL_FRAME_CHARS) {
 		rejectInput(
-			`stdin frame exceeds ${STDIN_FRAME_MAX_CHARS} chars without a newline; refusing further input`,
+			`stdin frame exceeds ${MAX_PROTOCOL_FRAME_CHARS} chars without a newline; refusing further input`,
 			buffer.length,
 		);
 	}

@@ -22,6 +22,16 @@ import type { WaitEventType, WaitMode } from "../workflow/wait-barrier.js";
 import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
 
 /**
+ * Hard cap on a **single** newline-delimited protocol frame, shared by the foreground host and the rack subprocess.
+ *
+ * Legitimate frames stay far below this (the largest realistic line is a few hundred KB, e.g. a 512KB tool result, and it must keep
+ * working). A peer past the cap is broken, and truncating the line is not a safe reaction: the rest of its bytes would be glued onto
+ * the next frame and every later message would be misparsed. So the frame is rejected as a protocol violation and the connection is
+ * closed instead (see `closeForProtocolViolation` on the host and `rejectInput` in the rack).
+ */
+export const MAX_PROTOCOL_FRAME_CHARS = 8 * 1024 * 1024;
+
+/**
  * Derive the member-side `.pi/steward` path from the spawn frame (the root `get_task` reads the ledger from).
  *
  * Prefer the `stewardRoot` the foreground explicitly sends; when missing, infer from the **layout shape** of `sessionFile` only,

@@ -12,6 +12,7 @@ import { type BilingualText, pickLang, type StewardLanguage } from "../i18n/inde
 import type { ThinkingLevel } from "./model-spec.js";
 import {
 	isRackEvent,
+	MAX_PROTOCOL_FRAME_CHARS,
 	memberLanguageOf,
 	type MemberCompactionSpec,
 	type MemberContextBlock,
@@ -21,7 +22,7 @@ import {
 	type RoleDistillSpec,
 } from "./rack-protocol.js";
 
-export { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets };
+export { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets, MAX_PROTOCOL_FRAME_CHARS };
 
 /** Communication handle between the foreground and one member. */
 export interface Host {
@@ -149,15 +150,6 @@ const NO_TYPESCRIPT_ERROR = "ERR_NO_TYPESCRIPT";
  */
 const NO_TYPESCRIPT_LINE = `Error [${NO_TYPESCRIPT_ERROR}]: Node.js is not compiled with TypeScript support`;
 
-/**
- * Hard cap on a **single** newline-delimited protocol frame, applied on both sides (`src/rack/rack.ts` keeps the same number).
- *
- * Legitimate frames stay far below this (the largest realistic line is a few hundred KB, e.g. a 512KB tool result, and it must keep
- * working). A peer past the cap is broken, and truncating the line is not a safe reaction: the rest of its bytes would be glued onto
- * the next frame and every later message would be misparsed. So the frame is rejected as a protocol violation and the connection is
- * closed instead (see `closeForProtocolViolation`).
- */
-export const MAX_PROTOCOL_FRAME_CHARS = 8 * 1024 * 1024;
 /** Characters of an offending frame kept in diagnostics: enough to identify the peer, never the whole multi-megabyte line. */
 const PROTOCOL_FRAME_DETAIL_CHARS = 400;
 /**
@@ -1445,6 +1437,14 @@ export class RackProcess {
 		onError: (error: Error) => void,
 		isLive: () => boolean,
 	): Error | undefined {
+		// Reject an over-cap outbound frame before it can enter the pipe: the rack would treat it as a protocol violation and close the
+		// whole connection (killing every member session it hosts), whereas refusing it here fails only the caller's request.
+		const frameChars = line.endsWith("\n") ? line.length - 1 : line.length;
+		if (frameChars > MAX_PROTOCOL_FRAME_CHARS) {
+			return new RackNotSentError(
+				`rack ${this.name}: outbound frame of ${frameChars} chars exceeds the ${MAX_PROTOCOL_FRAME_CHARS}-char limit, so it was not sent`,
+			);
+		}
 		if (this.stdinGate === undefined && this.stdinBacklog.length === 0) {
 			this.writeStdinLineNow(line, onError);
 			return undefined;
