@@ -749,9 +749,13 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 	const positional = args.slice(1);
 	const quotedAll = positional.map((arg) => joinShellTokens([arg])).join(" ");
 	const quotedStar = joinShellTokens([positional.join(" ")]);
-	// A backslash-escaped `$` and any `$` inside single quotes are shell-literal text, never positional parameters
-	// (single-quoted `git \$1`, double-quoted `git \$1`, or `bash -c "git '$1'"`).
-	const masked = maskSingleQuotedDollars(command).replace(/\\\$/g, LITERAL_ESCAPED_DOLLAR_MARK);
+	// An outer shell already stripped the backslash from `\$` in unquoted/double-quoted text, so that `$` reaches the
+	// nested `-c` shell unescaped and must expand positionals. Only a backslash that survives into the nested command
+	// string (outer single quotes `'git \$1'` or outer `"git \\\$1"`), and a `$` inside single quotes, stay literal.
+	const masked = maskSingleQuotedDollars(command.replaceAll(ESCAPED_DOLLAR_MARK, "$")).replace(
+		/\\\$/g,
+		LITERAL_ESCAPED_DOLLAR_MARK,
+	);
 	let expanded = masked
 		.replace(/"\$\{?@\}?"/g, () => quotedAll)
 		.replace(/"\$\{?\*\}?"/g, () => quotedStar)
@@ -766,9 +770,7 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 	});
 	return expanded
 		.replaceAll(SINGLE_QUOTED_DOLLAR_MARK, "$")
-		.replaceAll(LITERAL_ESCAPED_DOLLAR_MARK, "\\$")
-		.replace(/\u0001(?=\d)/g, "\\$")
-		.replaceAll(ESCAPED_DOLLAR_MARK, "$");
+		.replaceAll(LITERAL_ESCAPED_DOLLAR_MARK, "\\$");
 }
 
 /**
