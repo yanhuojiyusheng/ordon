@@ -14,7 +14,6 @@ import { freshProject } from "../helpers/fixture.ts";
 import {
 	breakLedgerWrite,
 	expectDefined,
-	observeDelivery,
 	runtimeInternals,
 	seedLedger,
 	stubPool,
@@ -196,109 +195,6 @@ it("recovery/reviewOf delivered report auto-closes review task and restores subj
 		const subjectAgain = expectDefined(readTaskLedger(fixture.paths).get(subjectId), "subject row must remain");
 		expect(subjectAgain.reviewVerdict?.at).toBe(verdictAt);
 		expect(readTaskHistory(fixture.paths).filter((row) => row.taskId === reviewId).length).toBe(1);
-	} finally {
-		rt.stop();
-	}
-});
-
-function reviewingAcceptance() {
-	const now = Date.now() - 2_000;
-	return {
-		acceptanceState: {
-			forVersion: 1,
-			stage: "reviewing" as const,
-			checks: [],
-			reviewDecision: "required" as const,
-			reviewTaskId: "t-review",
-			reviewer: "rev",
-			startedAt: now,
-			updatedAt: now,
-		},
-	};
-}
-
-it("recovery/reviewOf accepted review during acceptance settles subject to ready and emits card once", () => {
-	const { fixture, subjectId, reviewId } = seedLinkedReviewFixture(
-		"recovery-review-acceptance-accepted",
-		{ ...reviewingAcceptance(), deliverableVersion: 1 },
-		"## Summary\nAccepted: verified",
-	);
-	const rt = makeRuntime(fixture.dir, "sess-review-recovery");
-	stubPool(rt);
-	const observed = observeDelivery(rt);
-	try {
-		expect(rt.resumeTasks()).toBe(0);
-		const ledger = readTaskLedger(fixture.paths);
-		expect(ledger.get(reviewId), "review task must be auto-closed").toBeUndefined();
-		const subject = expectDefined(ledger.get(subjectId), "subject row must remain");
-		expect(subject.acceptanceState?.stage, "accepted review must finish acceptance as ready").toBe("ready");
-		expect(subject.reviewVerdict?.status).toBe("accepted");
-		const cards = observed.announced.filter((entry) => entry.text.includes("[ACCEPT]"));
-		expect(cards.length, "accepted subject must emit one acceptance card").toBe(1);
-		expect(cards[0]?.text).not.toContain("[ACCEPT BLOCKED]");
-		expect(cards[0]?.opts?.settlesTask).toBe(true);
-
-		// Restart again: the settled stage is not re-emitted.
-		expect(rt.resumeTasks()).toBe(0);
-		expect(observed.announced.filter((entry) => entry.text.includes("[ACCEPT]")).length).toBe(1);
-	} finally {
-		rt.stop();
-	}
-});
-
-it("recovery/reviewOf changes-required review during acceptance settles subject to blocked and emits blocked card", () => {
-	const { fixture, subjectId, reviewId } = seedLinkedReviewFixture(
-		"recovery-review-acceptance-blocked",
-		{ ...reviewingAcceptance(), deliverableVersion: 1 },
-	);
-	const rt = makeRuntime(fixture.dir, "sess-review-recovery");
-	stubPool(rt);
-	const observed = observeDelivery(rt);
-	try {
-		expect(rt.resumeTasks()).toBe(0);
-		const ledger = readTaskLedger(fixture.paths);
-		expect(ledger.get(reviewId), "review task must be auto-closed").toBeUndefined();
-		const subject = expectDefined(ledger.get(subjectId), "subject row must remain");
-		expect(subject.acceptanceState?.stage, "changes_required review must finish acceptance as blocked").toBe("blocked");
-		expect(subject.acceptanceState?.blockReason).toContain("changes_required by Yan");
-		const blockedCards = observed.announced.filter((entry) => entry.text.includes("[ACCEPT BLOCKED]"));
-		expect(blockedCards.length, "blocked subject must emit one acceptance blocked card").toBe(1);
-		const blockedOpts = blockedCards[0]?.opts as { eventType?: string } | undefined;
-		expect(blockedOpts?.eventType, "blocked card must be a blocker event").toBe("blocker");
-	} finally {
-		rt.stop();
-	}
-});
-
-it("recovery/stranded acceptance reviewing with review row gone settles and emits card", () => {
-	const verdict = {
-		status: "accepted" as const,
-		reviewer: "rev",
-		reviewerLabel: "Yan",
-		reviewTaskId: "t-review",
-		forVersion: 1,
-		summary: "verified",
-		at: 1234,
-	};
-	const { fixture, subjectId } = seedLinkedReviewFixture(
-		"recovery-acceptance-orphan",
-		{
-			...reviewingAcceptance(),
-			deliverableVersion: 1,
-			reviewVerdict: verdict,
-			reviewFinishedAt: 1234,
-		},
-		"## Summary\nAccepted: verified",
-		{ includeReviewRow: false },
-	);
-	const rt = makeRuntime(fixture.dir, "sess-review-recovery");
-	stubPool(rt);
-	const observed = observeDelivery(rt);
-	try {
-		expect(rt.resumeTasks()).toBe(0);
-		const subject = expectDefined(readTaskLedger(fixture.paths).get(subjectId), "subject row must remain");
-		expect(subject.acceptanceState?.stage).toBe("ready");
-		expect(observed.announced.some((entry) => entry.text.includes("[ACCEPT]"))).toBe(true);
 	} finally {
 		rt.stop();
 	}

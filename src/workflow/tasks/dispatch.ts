@@ -3,10 +3,9 @@ import { dirname } from "node:path";
 import { assertSafeName, MemberPathEscapeError, reportFile, sessionFile, taskBodyFile } from "../../project/paths.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { parseContextModeStrict, type ContextMode } from "../../rack/rack-protocol.js";
-import { authorize, checkBossDirectCommandGate, isSuperiorOf, locate, verifyActorGeneration } from "../../team/authz.js";
+import { authorize, checkBossDirectCommandGate, isSuperiorOf, verifyActorGeneration } from "../../team/authz.js";
 import { actingSuperiorOfDepartment } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
-import { normalizeTaskAcceptanceStrict, type TaskAcceptanceSpec } from "../acceptance.js";
 import {
 	extractTaskGoal,
 	findWriteScopeOverlaps,
@@ -66,7 +65,6 @@ export interface DispatchInsertOptions {
 	followUpOf?: string;
 	findingRef?: string;
 	dependsOn?: TaskDependency[];
-	acceptance?: TaskAcceptanceSpec;
 	isolate?: boolean;
 	readOnly?: boolean;
 	independent?: boolean;
@@ -581,25 +579,6 @@ export function rollbackRegistrationForHost(
 	}
 }
 
-/** Pre-insert subject acceptance snapshot undone when the linked review-task insertion is rolled back. */
-export interface ReviewPreLinkRollback {
-	subjectTaskId: string;
-	stage: "verifying" | "waiting_reviewer";
-	reviewer?: string;
-	updatedAt: number;
-	reviewStartedAt?: number;
-	reviewFinishedAt?: number;
-}
-
-/**
- * Rollback when a whole dispatch fails: pending / the tasks.json snapshot / the oversized-body file / the ledger row.
- *
- * The ledger row is deleted only when it is **still exactly this registration** (`active`/`queued` and not `reportedDone`): a record the member already
- * legitimately submitted, or that another path advanced to `pending_review`, must not be erased because of one failed wrap-up.
- * The queue and `concurrentTasks` are not touched at all — every failure point sits before `queueTask` really enqueues, and dropping the queue tail here would
- * take the member's existing tail with it.
- */
-
 export function rollbackInsertForHost(
 	host: RuntimeHost,
 	mutateAssignedTasks: MutateAssignedTasksFn,
@@ -607,7 +586,6 @@ export function rollbackInsertForHost(
 	pending: QueuedTask,
 	taskFilePath: string | undefined,
 	assignedWritten: boolean,
-	reviewPreLink?: ReviewPreLinkRollback,
 ): void {
 	releaseQueueSlotForHost(host, taskId, pending);
 	if (taskFilePath) {
@@ -621,24 +599,6 @@ export function rollbackInsertForHost(
 	const removeRow = (tasks: Map<string, AssignedTaskRecord>, markDirty: () => void) => {
 		const rec = tasks.get(taskId);
 		if (!rec || rec.reportedDone || rec.state === "pending_review") return;
-		if (rec.reviewOf && reviewPreLink && rec.reviewOf.trim() === reviewPreLink.subjectTaskId) {
-			// Undo the dispatch-time review pre-link with the exact pre-insert snapshot so the subject never gets stranded on a phantom review.
-			const subject = tasks.get(reviewPreLink.subjectTaskId);
-			const st = subject?.acceptanceState;
-			if (subject && st && st.stage === "reviewing" && st.reviewTaskId === taskId) {
-				const restored = { ...st };
-				delete restored.reviewTaskId;
-				if (reviewPreLink.reviewer !== undefined) restored.reviewer = reviewPreLink.reviewer;
-				else delete restored.reviewer;
-				restored.stage = reviewPreLink.stage;
-				restored.updatedAt = reviewPreLink.updatedAt;
-				subject.acceptanceState = restored;
-				if (reviewPreLink.reviewStartedAt !== undefined) subject.reviewStartedAt = reviewPreLink.reviewStartedAt;
-				else delete subject.reviewStartedAt;
-				if (reviewPreLink.reviewFinishedAt !== undefined) subject.reviewFinishedAt = reviewPreLink.reviewFinishedAt;
-				else delete subject.reviewFinishedAt;
-			}
-		}
 		tasks.delete(taskId);
 		markDirty();
 	};
@@ -734,15 +694,11 @@ export async function insertTaskForHost(
 		throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 	}
 	const normalizedDeps = normalizeTaskDependenciesStrict(opts.dependsOn ?? opts.brief?.dependsOn);
-	const normalizedAcceptance = normalizeTaskAcceptanceStrict(opts.acceptance ?? opts.brief?.acceptance);
 	const checkedContextMode = parseContextModeStrict(opts.contextMode);
 	if (!checkedContextMode.ok) {
 		throw new Error(checkedContextMode.message);
 	}
 	const explicitContextMode = checkedContextMode.mode;
-	if (opts.reviewOf && normalizedAcceptance) {
-		throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
-	}
 	// Persisted from the same source as the displayed body: a local update only changes this one field and no longer reverse-parses the body.
 	const storedBrief = toStoredBrief(opts.brief);
 	const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
@@ -752,9 +708,6 @@ export async function insertTaskForHost(
 	if (isSelfBoss) {
 		if (normalizedDeps?.length) {
 			throw new Error("create_task cannot set dependsOn when creating a boss root task.");
-		}
-		if (normalizedAcceptance) {
-			throw new Error("create_task cannot set acceptance when creating a boss root task.");
 		}
 		if (opts.assigner && opts.assigner !== "boss") {
 			throw new Error("Refused: tasks cannot be created for boss; use report to brief a superior");
@@ -826,25 +779,6 @@ export async function insertTaskForHost(
 		const known = Object.keys(host.team.members).join(", ") || "(none)";
 		throw new Error(`unknown member "${target}"; team: ${known}`);
 	}
-	if (normalizedAcceptance?.reviewer) {
-		const locatedReviewer = locate(host.team, normalizedAcceptance.reviewer);
-		if (!locatedReviewer) {
-			const known = Object.keys(host.team.members).join(", ") || "(none)";
-			throw new Error(`unknown acceptance.reviewer "${normalizedAcceptance.reviewer}"; team: ${known}`);
-		}
-		if (locatedReviewer.name === target) {
-			throw new Error(`Refused: acceptance.reviewer "${locatedReviewer.name}" cannot be the same member as task target "${target}" (no self-review).`);
-		}
-		const reviewerScope = authorize(host.team, {
-			from: opts.assigner ?? "boss",
-			action: "create_task",
-			target: locatedReviewer.name,
-		});
-		if (!reviewerScope.ok) {
-			throw new Error(reviewerScope.reason ?? `Refused: acceptance.reviewer "${locatedReviewer.name}" is outside your dispatch scope.`);
-		}
-		normalizedAcceptance.reviewer = locatedReviewer.name;
-	}
 	host.assertOpen(target);
 	if (host.isPaused) {
 		throw new Error("The team is paused; call resume (or /steward resume) before dispatching tasks.");
@@ -893,7 +827,6 @@ export async function insertTaskForHost(
 	let taskFile: string | undefined;
 	let taskFilePath: string | undefined;
 	let assignedWritten = false;
-	let reviewPreLink: ReviewPreLinkRollback | undefined;
 	let waitingDependency = false;
 	let unmetDependencies: TaskDependency[] | undefined;
 	let resolvedLineage: { parentTaskId?: string; rootTaskId: string } = { rootTaskId: taskId };
@@ -940,31 +873,6 @@ export async function insertTaskForHost(
 				}
 				if (liveSubject.state !== "pending_review") {
 					throw new Error(`Refused: reviewOf task "${opts.reviewOf}" is now ${liveSubject.state} (no longer pending_review).`);
-				}
-				// Pre-link the linked review task in the same ledger transaction as its insertion: the review may already
-				// settle before `create_task` resolves (fast or failed reviewer turn), and that early settlement must match
-				// its subject instead of being dropped while `stage` is still `verifying`/`waiting_reviewer`.
-				const liveAcceptance = liveSubject.acceptanceState;
-				if (
-					liveAcceptance &&
-					(liveAcceptance.stage === "verifying" || liveAcceptance.stage === "waiting_reviewer") &&
-					liveAcceptance.forVersion === (liveSubject.deliverableVersion ?? 1)
-				) {
-					reviewPreLink = {
-						subjectTaskId: liveSubject.taskId,
-						stage: liveAcceptance.stage,
-						...(liveAcceptance.reviewer !== undefined ? { reviewer: liveAcceptance.reviewer } : {}),
-						updatedAt: liveAcceptance.updatedAt,
-						...(liveSubject.reviewStartedAt !== undefined ? { reviewStartedAt: liveSubject.reviewStartedAt } : {}),
-						...(liveSubject.reviewFinishedAt !== undefined ? { reviewFinishedAt: liveSubject.reviewFinishedAt } : {}),
-					};
-					liveSubject.acceptanceState = {
-						...liveAcceptance,
-						stage: "reviewing",
-						reviewTaskId: taskId,
-						reviewer: target,
-						updatedAt: Date.now(),
-					};
 				}
 				liveSubject.reviewStartedAt = Date.now();
 				delete liveSubject.reviewFinishedAt;
@@ -1036,7 +944,6 @@ export async function insertTaskForHost(
 				...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
 				...(waitingDependency ? { waitingDependency: true } : {}),
 				...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
-				...(normalizedAcceptance ? { acceptance: normalizedAcceptance } : {}),
 				text,
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
@@ -1061,7 +968,7 @@ export async function insertTaskForHost(
 			}
 		}
 	} catch (error) {
-		rollbackInsertForHost(host, hooks.mutateAssignedTasks, taskId, pendingTask, taskFilePath, assignedWritten, reviewPreLink);
+		rollbackInsertForHost(host, hooks.mutateAssignedTasks, taskId, pendingTask, taskFilePath, assignedWritten);
 		throw error;
 	}
 
@@ -1088,7 +995,7 @@ export async function insertTaskForHost(
 		try {
 			queued = hooks.queueTask(taskId, pendingTask, reportPath);
 		} catch (error) {
-			rollbackInsertForHost(host, hooks.mutateAssignedTasks, taskId, pendingTask, taskFilePath, true, reviewPreLink);
+			rollbackInsertForHost(host, hooks.mutateAssignedTasks, taskId, pendingTask, taskFilePath, true);
 			throw error;
 		}
 		void queued.catch(() => {});
@@ -1212,7 +1119,7 @@ export async function insertTaskForHost(
 		await host.syncMemberContext(target, true);
 	} catch (error) {
 		// Context push failure = this dispatch was not delivered; the ledger/pending/tasks.json/body must all be rolled back together.
-		rollbackInsertForHost(host, hooks.mutateAssignedTasks, taskId, pendingTask, taskFilePath, assignedWritten, reviewPreLink);
+		rollbackInsertForHost(host, hooks.mutateAssignedTasks, taskId, pendingTask, taskFilePath, assignedWritten);
 		throw error;
 	}
 	if (!host.pending.has(taskId) || pendingTask.cancellation.signal.aborted) {

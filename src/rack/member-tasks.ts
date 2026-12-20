@@ -10,13 +10,6 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import {
-	compactAcceptanceEvidence,
-	normalizeAcceptanceStateLenient,
-	normalizeTaskAcceptanceLenient,
-	type TaskAcceptanceSpec,
-	type TaskAcceptanceState,
-} from "../workflow/acceptance.ts";
 import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
 import {
 	aggregateDepartmentModules,
@@ -55,8 +48,6 @@ export interface DiskTaskRecord {
 	dependsOn?: TaskDependency[];
 	waitingDependency?: boolean;
 	dependencyBlock?: TaskDependencyBlock;
-	acceptance?: TaskAcceptanceSpec;
-	acceptanceState?: TaskAcceptanceState;
 	reviewVerdict?: {
 		status?: string;
 		reviewer?: string;
@@ -804,17 +795,6 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 					: typeof rec.reworkCount === "number" && rec.reworkCount >= 1
 						? `r${Math.floor(rec.reworkCount)}`
 						: undefined;
-			const parsedAcc = normalizeAcceptanceStateLenient(rec.acceptanceState);
-			const liveAcc =
-				parsedAcc && (rec.deliverableVersion === undefined || parsedAcc.forVersion === rec.deliverableVersion)
-					? parsedAcc
-					: undefined;
-			if (liveAcc?.stage === "verifying" || liveAcc?.stage === "waiting_reviewer") {
-				const stageNote = liveAcc.stage === "verifying" ? "verifying checks" : "waiting reviewer";
-				const cols = [taskId, target, ...(label ? [label] : []), ...(versionTag ? [versionTag] : []), stageNote];
-				reviewing.push({ line: `  ${cols.join("  ")}`, createdAt });
-				continue;
-			}
 			const activeReviews = activeReviewsBySubject.get(taskId);
 			if (activeReviews && activeReviews.length > 0) {
 				const reviewerTag = activeReviews
@@ -863,18 +843,6 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 				blocked.push({ line: `  ${cols.join("  ")}`, priority: 2, createdAt });
 				continue;
 			}
-			if (liveAcc?.stage === "blocked") {
-				const reason = cleanDiskReadyLine(liveAcc.blockReason, 60) ?? "acceptance blocked";
-				const cols = [
-					taskId,
-					target,
-					...(label ? [label] : []),
-					...(versionTag ? [versionTag] : []),
-					`acceptance blocked: ${reason}`,
-				];
-				blocked.push({ line: `  ${cols.join("  ")}`, priority: 1, createdAt });
-				continue;
-			}
 
 			let modeTag: string;
 			if (
@@ -900,13 +868,8 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 					? `Review passed (${liveVerdict.reviewer!.trim()})`
 					: liveVerdict?.status === "reviewed"
 						? `Reviewed (${liveVerdict.reviewer!.trim()})`
-						: liveAcc?.stage === "ready" && liveAcc.reviewDecision === "exempt"
-							? `Review exempt (${liveAcc.exemptReason ?? "policy"})`
-							: liveAcc?.stage === "ready" && liveAcc.reviewDecision === "skipped"
-								? "No review required"
-								: undefined;
+						: undefined;
 			const evidence =
-				cleanDiskReadyLine(compactAcceptanceEvidence(liveAcc), 52) ??
 				cleanDiskReadyLine(rec.deliverableVerifySummary, 52) ??
 				compactDiskReadySnippet(rec.lastReportText, 52);
 			const cols = [
@@ -975,7 +938,6 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 	const rework: Array<{ line: string; createdAt: number }> = [];
 	const needsDecision: Array<{ line: string; priority: number; createdAt: number }> = [];
 	let activeCount = 0;
-	let verifyingCount = 0;
 	let reviewingCount = 0;
 	let waitingDepCount = 0;
 
@@ -1041,11 +1003,6 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 			continue;
 		}
 
-		const liveAcc = normalizeAcceptanceStateLenient(rec.acceptanceState);
-		const matchingAcc =
-			liveAcc && (rec.deliverableVersion === undefined || liveAcc.forVersion === rec.deliverableVersion)
-				? liveAcc
-				: undefined;
 		const liveVerdict =
 			rec.reviewVerdict &&
 			typeof rec.reviewVerdict.status === "string" &&
@@ -1075,30 +1032,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 				});
 				continue;
 			}
-			if (matchingAcc?.stage === "blocked") {
-				const reason = cleanDiskReadyLine(matchingAcc.blockReason, 56) ?? "acceptance blocked";
-				const isEscalation =
-					Boolean(matchingAcc.autoReworkEscalationReason) ||
-					matchingAcc.integrationStatus === "conflict" ||
-					/no reviewer available|pinned reviewer|reviewer failed|no verdict/i.test(reason);
-				const detail = matchingAcc.autoReworkEscalationReason
-					? `${reason} (${cleanDiskReadyLine(matchingAcc.autoReworkEscalationReason, 44) ?? "escalated"})`
-					: reason;
-				const line = `  ${[taskId, target, ...(label ? [label] : []), detail].join("  ")}`;
-				if (isEscalation) needsDecision.push({ line, priority: 1, createdAt });
-				else rework.push({ line, createdAt });
-				continue;
-			}
-			if (matchingAcc?.stage === "verifying") {
-				verifyingCount += 1;
-				continue;
-			}
-			if (
-				matchingAcc?.stage === "waiting_reviewer" ||
-				matchingAcc?.stage === "reviewing" ||
-				activeReviewSubjects.has(taskId)
-			) {
-				if (!activeReviewSubjects.has(taskId)) reviewingCount += 1;
+			if (activeReviewSubjects.has(taskId)) {
 				continue;
 			}
 			if (liveVerdict?.status === "changes_required" || liveVerdict?.status === "gaps_found") {
@@ -1112,16 +1046,8 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 			}
 
 			const badges: string[] = [];
-			if (matchingAcc?.checks.length && matchingAcc.checks.every((c) => c.ok)) badges.push("✓ checks");
-			if (matchingAcc?.integrationStatus === "passed") badges.push("✓ integration");
-			if (
-				(matchingAcc?.reviewDecision === "required" && matchingAcc.stage === "ready") ||
-				liveVerdict?.status === "accepted" ||
-				liveVerdict?.status === "reviewed"
-			) {
+			if (liveVerdict?.status === "accepted" || liveVerdict?.status === "reviewed") {
 				badges.push("✓ review");
-			} else if (matchingAcc?.reviewDecision === "exempt") {
-				badges.push(`exempt (${matchingAcc.exemptReason ?? "policy"})`);
 			}
 			const hasWorktree = Boolean(rec.worktreeBranch);
 			if (badges.length === 0) badges.push(hasWorktree ? "[wt]" : "[no-wt]");
@@ -1137,10 +1063,9 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		if (rec.state === "active" || rec.state === "queued") activeCount += 1;
 	}
 
-	const inProgTotal = activeCount + verifyingCount + reviewingCount + waitingDepCount;
+	const inProgTotal = activeCount + reviewingCount + waitingDepCount;
 	const ipParts: string[] = [];
 	if (activeCount > 0) ipParts.push(`${activeCount} active`);
-	if (verifyingCount > 0) ipParts.push(`${verifyingCount} verifying`);
 	if (reviewingCount > 0) ipParts.push(`${reviewingCount} reviewing`);
 	if (waitingDepCount > 0) ipParts.push(`${waitingDepCount} waiting-dep`);
 
@@ -1510,30 +1435,6 @@ export function readMemberTasksFromDisk(
 								found.reviewVerdict.forVersion === found.deliverableVersion)
 						? `\nReview verdict: ${found.reviewVerdict.status} by ${found.reviewVerdict.reviewerLabel ?? found.reviewVerdict.reviewer}(${found.reviewVerdict.reviewer})${found.reviewVerdict.forVersion ? ` on v${found.reviewVerdict.forVersion}` : ""}${found.reviewVerdict.summary ? ` — ${found.reviewVerdict.summary}` : ""}${found.reviewVerdict.reportPath ? ` (${found.reviewVerdict.reportPath})` : ""}`
 						: "";
-			const parsedFoundAccState = normalizeAcceptanceStateLenient(found.acceptanceState);
-			const parsedFoundAccSpec = normalizeTaskAcceptanceLenient(found.acceptance);
-			const acceptanceLine =
-				parsedFoundAccState &&
-				(found.deliverableVersion === undefined || parsedFoundAccState.forVersion === found.deliverableVersion)
-					? (() => {
-							const ev = compactAcceptanceEvidence(parsedFoundAccState);
-							const detailParts = [
-								parsedFoundAccState.stage,
-								...(ev ? [ev] : []),
-								...(parsedFoundAccState.reviewer ? [`reviewer=${parsedFoundAccState.reviewer}`] : []),
-								...(parsedFoundAccState.blockReason ? [`blocked: ${parsedFoundAccState.blockReason}`] : []),
-							];
-							return `\nAcceptance: ${detailParts.join(" · ")}`;
-						})()
-					: parsedFoundAccSpec
-						? `\nAcceptance policy: ${[
-								parsedFoundAccSpec.checks?.length ? `${parsedFoundAccSpec.checks.length} check(s)` : undefined,
-								parsedFoundAccSpec.review ? `review=${parsedFoundAccSpec.review}` : undefined,
-								parsedFoundAccSpec.reviewer ? `reviewer=${parsedFoundAccSpec.reviewer}` : undefined,
-							]
-								.filter(Boolean)
-								.join(", ")}`
-						: "";
 			const timelineParts: string[] = [];
 			const nowTs = Date.now();
 			const fmtTsAge = (ms: number | undefined): string | undefined =>
@@ -1602,12 +1503,9 @@ export function readMemberTasksFromDisk(
 						// Best-effort read.
 					}
 				}
-				const reqChecks = parsedFoundAccSpec?.checks;
-				if (entries.length === 0 && (!reqChecks || reqChecks.length === 0)) return "";
+				if (entries.length === 0) return "";
 				const rendered = formatVerificationBlock({
 					entries,
-					...(parsedFoundAccState?.contentFingerprint ? { liveFingerprint: parsedFoundAccState.contentFingerprint } : {}),
-					...(reqChecks?.length ? { requiredChecks: reqChecks } : {}),
 				});
 				return rendered ? `\n\n${rendered}` : "";
 			})();
@@ -1616,7 +1514,7 @@ export function readMemberTasksFromDisk(
 					? `\nFollow-up of: ${found.followUpOf.trim()}${typeof found.findingRef === "string" && found.findingRef.trim() ? ` (${found.findingRef.trim()})` : ""}`
 					: "";
 			return withDiagnostics(
-				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}${verificationPart}`,
+				`[TASK ${found.taskId}]${titleLine}\nStatus: ${found.waitingDependency ? (foundDepBlock ? "blocked (dependency)" : "waiting_dependency") : (found.state ?? "active")}\nAssigner: ${found.assignerLabel ?? found.assigner ?? "boss"}${targetLine}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${timelineLine}${wt}${deliverableLine}\n\n${found.text ?? ""}${reworkPart}${taskNotesPart}${planPart}${verificationPart}`,
 			);
 		}
 

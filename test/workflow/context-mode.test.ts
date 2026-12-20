@@ -13,7 +13,6 @@ import {
 } from "../../src/rack/rack-protocol.js";
 import { saveTeam } from "../../src/team/team.js";
 import type { Team } from "../../src/team/types.js";
-import { formatAcceptanceCard } from "../../src/workflow/acceptance.js";
 import {
 	CLONE_SEED_TYPE,
 	distillSessionFileForContextMode,
@@ -369,30 +368,6 @@ it("profile views display live session context telemetry and soft hints fire onl
 			incomingModules: ["tui"],
 		}),
 	).toBeUndefined();
-
-	// [ACCEPT BLOCKED] card appends soft fresh-rework hint when reworkCount >= 2.
-	const blockedCard = formatAcceptanceCard({
-		taskId: "t-9",
-		title: "Stuck patch",
-		target: "hai",
-		targetLabel: "Hai",
-		version: 3,
-		hasWorktree: true,
-		state: {
-			forVersion: 3,
-			stage: "blocked",
-			checks: [],
-			reviewDecision: "required",
-			startedAt: Date.now() - 5000,
-			updatedAt: Date.now(),
-			blockReason: "changes_required",
-			autoReworkCount: 2,
-		},
-		driftText: "none",
-		reworkCount: 2,
-	});
-	expect(blockedCard).toContain("[Context Hint]");
-	expect(blockedCard).toContain('contextMode: "fresh"');
 });
 
 it("E2E: rework_task(contextMode) keeps taskId & worktree, refuses on streaming turn, and create_task queues context resets cleanly", async () => {

@@ -6,9 +6,9 @@
  */
 
 import { expect, it } from "vitest";
-import { normalizeTaskAcceptanceStrict } from "../../src/workflow/acceptance.ts";
 import { validateBgTaskCommand } from "../../src/workflow/bg-tasks.ts";
 import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
+import { compileWorkflowGraph } from "../../src/workflow/graph-model.ts";
 import { isTrustworthyVerificationCommand } from "../../src/workflow/verification.ts";
 
 it("guard blocks inline aliases that expand to git push", () => {
@@ -95,9 +95,10 @@ it("guarded call sites reject inline alias git push bypasses", () => {
 		"git -c alias.p='!git push' p",
 		"git -c alias.a='!git' a push",
 	]) {
-		expect(() => normalizeTaskAcceptanceStrict({ checks: [check] }), `strict check must refuse: ${check}`).toThrow(
-			/cannot run git push/,
-		);
+		expect(
+			() => compileWorkflowGraph({ nodes: { g: { run: [check] } } }, { now: 1 }),
+			`workflow run must refuse: ${check}`,
+		).toThrow(/git push/);
 		const result = validateBgTaskCommand(check);
 		expect(result.ok, `bg_task must refuse: ${check}`).toBe(false);
 		expect(isTrustworthyVerificationCommand(check), `verification must not trust: ${check}`).toBe(false);

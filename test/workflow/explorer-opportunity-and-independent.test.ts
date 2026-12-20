@@ -131,9 +131,6 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 				rt.createTask("qing", "Validate", undefined, undefined, { independent: true, followUpOf: "t-other" }),
 			).rejects.toThrow(/cannot combine independent: true with reviewOf or followUpOf/i);
 			await expect(
-				rt.createTask("qing", "Validate", undefined, undefined, { independent: true, acceptance: { review: "required" } }),
-			).rejects.toThrow(/cannot combine independent: true with acceptance/i);
-			await expect(
 				rt.createTask("qing", "Validate", undefined, undefined, { independent: true, contextMode: "continue" }),
 			).rejects.toThrow(/independent: true with contextMode: "continue"/i);
 

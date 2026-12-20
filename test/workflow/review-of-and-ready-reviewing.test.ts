@@ -288,7 +288,6 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	const workerRes = await rt.createTask("w1", "Update app.ts to v2", undefined, undefined, {
 		title: "Bump app version",
 		isolate: true,
-		acceptance: { review: "optional" },
 	});
 	const workerTaskId = workerRes.taskId;
 
@@ -510,7 +509,6 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 		const res = await rt.createTask("w1", `Update app for ${suffix}`, undefined, undefined, {
 			title: `Bump ${suffix}`,
 			isolate: true,
-			acceptance: { review: "optional" },
 		});
 		const id = res.taskId;
 		await waitFor(() => rt.assignedTasksOf("w1").some((t) => t.taskId === id && t.state === "pending_review"));
@@ -578,70 +576,6 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 	expect(rt.assignedTasksOf("w1").some((t) => t.taskId === subject3)).toBe(false);
 	expect(rt.assignedTasksOf("chen").some((t) => t.taskId === rev3)).toBe(false);
 	expect(capturedReviewPrompts.length).toBeGreaterThanOrEqual(3);
-});
-
-it("Explicit cancellation of an auto acceptance review clears the subject's acceptanceState and releases boss wait", async () => {
-	const dir = freshGitRepo("acceptance-review-cancel");
-	const rt = trackRuntime(
-		new StewardRuntime({
-			cwd: dir,
-			sessionId: "sess-acc-review-cancel",
-			idleCoalesceMs: 0,
-			deliverToBoss: () => true,
-		}),
-	);
-	rt.pool.say = async () => {};
-	rt.pool.insert = async () => "";
-	rt.pool.releaseMemberDir = async () => {};
-	const boundDirs = new Map<string, string>();
-	rt.pool.setMemberDir = async (member, cwd) => {
-		if (cwd) boundDirs.set(member, cwd);
-	};
-	hireMembers(rt.team, rt.paths, [
-		{ name: "w1", codename: "Bai", role: "worker", department: "" },
-		{ name: "chen", codename: "Chen", role: "reviewer", department: "" },
-	]);
-	saveTeam(rt.paths, rt.team);
-	rt.reload();
-	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done"; text: string }>>>();
-	rt.pool.runTask = async (member) => {
-		const gate = deferred<{ status: "done"; text: string }>();
-		gates.set(member, gate);
-		return await gate.promise;
-	};
-	rt.start();
-	const task = await rt.createTask("w1", "Implement feature", undefined, undefined, {
-		isolate: true,
-		acceptance: { review: "required" },
-	});
-	await waitFor(() => gates.has("w1"));
-	writeFileSync(join(boundDirs.get("w1")!, "app.ts"), "export const v = 3;\n", "utf8");
-	const fields = { summary: "Implemented version 3" };
-	await rt.handleMemberRpc("w1", {
-		kind: "deliver",
-		requestId: "del-acc-cancel",
-		generation: 1,
-		taskId: task.taskId,
-		fields,
-		body: renderDeliverableBody(fields),
-	});
-	gates.get("w1")!.resolve({ status: "done", text: "worker delivered" });
-	await waitFor(() => {
-		const acc = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState;
-		return acc?.stage === "reviewing" && Boolean(acc.reviewTaskId) && gates.has("chen");
-	});
-	const reviewTaskId = readTaskLedger(rt.paths).get(task.taskId)?.acceptanceState?.reviewTaskId!;
-	expect(rt.getTaskText({ taskId: task.taskId })).toContain("Acceptance: reviewing");
-	expect(rt.checkBossWait({ tasks: [task.taskId], mode: "all" }).allowed).toBe(true);
-	const cancelP = rt.finishTask("boss", reviewTaskId, { outcome: "cancelled" });
-	gates.get("chen")!.resolve({ status: "done", text: "review stopped" });
-	const cancelRes = await cancelP;
-	expect(cancelRes.ok, cancelRes.message).toBe(true);
-	const after = readTaskLedger(rt.paths);
-	expect(after.get(task.taskId)?.state).toBe("pending_review");
-	expect(after.get(task.taskId)?.acceptanceState).toBeUndefined();
-	expect(rt.getTaskText({ taskId: task.taskId })).not.toContain("Acceptance:");
-	expect(rt.checkBossWait({ tasks: [task.taskId], mode: "all" }).allowed).toBe(false);
 });
 
 it("finish_task(merge: true) rechecks active linked reviews before merging after the wrap-up wait", async () => {
@@ -867,7 +801,6 @@ it("Busy reviewer concurrent reviewOf: deliver auto-closes the review task, arch
 	const subjectRes = await rt.createTask("w1", "Update app.ts to v2", undefined, undefined, {
 		title: "Bump app version",
 		isolate: true,
-		acceptance: { review: "optional" },
 	});
 	const subjectId = subjectRes.taskId;
 	await waitFor(() => rt.assignedTasksOf("w1").some((t) => t.taskId === subjectId && t.state === "pending_review"));

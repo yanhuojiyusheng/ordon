@@ -35,15 +35,15 @@ it("command: /steward settings set strips a matching whole-value quote wrapper b
 		expect((disk().roleModels as Record<string, string>).worker, "config.json must not keep wrapper quotes").toBe("anthropic/claude-sonnet-4-5");
 
 		// Quoted value split across tokens by parseStewardCommand's whitespace split.
-		await runStewardCommand('settings set acceptance.exemptGlobs "docs/**, *.md"', deps);
-		expect(runtime.config.acceptance.exemptGlobs, "the rejoined quoted glob list must parse cleanly").toEqual(["docs/**", "*.md"]);
-		expect((disk().acceptance as Record<string, unknown>).exemptGlobs, "persisted globs must have no stray quotes").toEqual(["docs/**", "*.md"]);
+		await runStewardCommand('settings set roleSkills.worker "skill-a, skill-b"', deps);
+		expect(runtime.config.roleSkills?.worker, "the rejoined quoted skill list must parse cleanly").toEqual(["skill-a", "skill-b"]);
+		expect((disk().roleSkills as Record<string, unknown>).worker, "persisted skills must have no stray quotes").toEqual(["skill-a", "skill-b"]);
 
 		// Bare values and inner-quote/array forms keep the existing parser behavior.
 		await runStewardCommand("settings set maxTeamSize 42", deps);
 		expect(runtime.config.maxTeamSize, "bare numeric values stay unchanged").toBe(42);
-		await runStewardCommand('settings set acceptance.exemptGlobs ["docs/**","*.md"]', deps);
-		expect((disk().acceptance as Record<string, unknown>).exemptGlobs, "non-wrapper values stay untouched by the quote stripper").toEqual(['["docs/**"', '"*.md"]']);
+		await runStewardCommand('settings set roleSkills.worker ["skill-a","skill-b"]', deps);
+		expect((disk().roleSkills as Record<string, unknown>).worker, "non-wrapper values stay untouched by the quote stripper").toEqual(['["skill-a"', '"skill-b"]']);
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });

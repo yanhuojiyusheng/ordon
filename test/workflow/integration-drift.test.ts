@@ -5,15 +5,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
-import {
-	formatAcceptanceCard,
-	formatIntegrationDriftBlock,
-	normalizeTaskAcceptanceLenient,
-	normalizeTaskAcceptanceStrict,
-	resolveEffectiveIntegrationMode,
-	shouldRunAcceptancePipeline,
-	type AcceptancePolicyConfig,
-} from "../../src/workflow/acceptance.js";
+import { formatIntegrationDriftBlock } from "../../src/workflow/acceptance.js";
 import {
 	AcceptanceRunner,
 	captureWorktreeFingerprint,
@@ -22,7 +14,6 @@ import {
 } from "../../src/workflow/acceptance-runner.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import { readTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -96,47 +87,7 @@ function listIntegrationTmpDirs(dir: string): string[] {
 	return readdirSync(tmpRoot).filter((name) => name.startsWith("integration-"));
 }
 
-it("pure acceptance integration helpers: normalization, defaults, and structured card formatting", () => {
-	expect(
-		normalizeTaskAcceptanceStrict({
-			checks: ["node -e 1"],
-			integration: "on-overlap",
-		}),
-	).toEqual({
-		checks: ["node -e 1"],
-		integration: "on-overlap",
-	});
-	expect(normalizeTaskAcceptanceStrict({ integration: "always" })).toEqual({ integration: "always" });
-	expect(() => normalizeTaskAcceptanceStrict({ integration: "invalid" })).toThrow(/acceptance\.integration must be one of/);
-	expect(normalizeTaskAcceptanceLenient({ integration: "never" })).toEqual({ integration: "never" });
-	expect(normalizeTaskAcceptanceLenient({ integration: "bad" })).toBeUndefined();
-
-	expect(resolveEffectiveIntegrationMode({ checks: ["echo ok"] }, { hasIsolatedWorktree: true })).toBe("on-overlap");
-	expect(resolveEffectiveIntegrationMode({ checks: ["echo ok"] }, { hasIsolatedWorktree: false })).toBe("never");
-	expect(resolveEffectiveIntegrationMode({ checks: ["echo ok"], integration: "never" }, { hasIsolatedWorktree: true })).toBe(
-		"never",
-	);
-	expect(resolveEffectiveIntegrationMode({ integration: "always" }, { hasIsolatedWorktree: true })).toBe("always");
-
-	const defaultPolicy: AcceptancePolicyConfig = {
-		defaultReview: "optional",
-		exemptDocsOnly: true,
-		exemptMaxLines: 20,
-		exemptMaxFiles: 2,
-	};
-	expect(
-		shouldRunAcceptancePipeline({ integration: "on-overlap" }, defaultPolicy, {
-			hasWorktree: true,
-			isAutoCloseTask: false,
-		}),
-	).toBe(true);
-	expect(
-		shouldRunAcceptancePipeline({ integration: "never" }, defaultPolicy, {
-			hasWorktree: true,
-			isAutoCloseTask: false,
-		}),
-	).toBe(false);
-
+it("formatIntegrationDriftBlock returns empty string when there is no drift", () => {
 	expect(
 		formatIntegrationDriftBlock({
 			summary: "none",
@@ -149,57 +100,6 @@ it("pure acceptance integration helpers: normalization, defaults, and structured
 			verificationNotes: [],
 		}),
 	).toBe("");
-
-	const card = formatAcceptanceCard({
-		taskId: "t-drift",
-		title: "Update caller",
-		target: "hai",
-		targetLabel: "hai",
-		version: 1,
-		hasWorktree: true,
-		diffStat: { files: 1, added: 5, deleted: 2 },
-		state: {
-			forVersion: 1,
-			stage: "blocked",
-			checks: [{ command: "node src/workflow/caller.mjs", ok: true, exitCode: 0, durationMs: 20 }],
-			reviewDecision: "skipped",
-			integrationStatus: "failed",
-			integrationBaseSha: "abcdef1234567890",
-			integrationChecks: [
-				{
-					command: "node src/workflow/caller.mjs",
-					ok: false,
-					exitCode: 1,
-					durationMs: 25,
-					errorSnippet: "Error: invalid object signature",
-					logPath: ".pi/steward/teams/default/logs/acceptance/t-drift-v1-integration-check1.log",
-				},
-			],
-			blockReason: "integration check failed: node src/workflow/caller.mjs",
-			startedAt: 1,
-			updatedAt: 2,
-		},
-		driftText: "+2 commits on master (1 related module file)",
-		driftReport: {
-			summary: "+2 commits on master (1 related module file)",
-			baseBranch: "master",
-			aheadCommits: 2,
-			diverged: false,
-			worktreeModifiedAfterDeliver: false,
-			overlappingFiles: [],
-			relatedModuleFiles: ["src/workflow/api.mjs"],
-			affectedSymbols: ["resolveTarget"],
-			verificationNotes: ["Worker checks passed on old base", "Integrated checks failed on abcdef12"],
-		},
-	});
-	expect(card).toContain("[ACCEPT BLOCKED] t-drift");
-	expect(card).toContain("Integration");
-	expect(card).toContain("FAIL");
-	expect(card).toContain("[Integration Drift]");
-	expect(card).toContain("Base advanced: 2 commits on master");
-	expect(card).toContain("src/workflow/api.mjs");
-	expect(card).toContain("resolveTarget");
-	expect(card).toContain("Error: invalid object signature");
 });
 
 it("Layer 1: detects pre-deliver base commits via merge-base, overlapping files, related modules, and affected symbols", () => {
@@ -453,20 +353,16 @@ function createTestRuntime(
 	return { rt, bossMessages, gates, boundDirs };
 }
 
-it("Layer 2 E2E: catches silent semantic integration drift after clean git merge and cleans up ephemeral worktree", async () => {
+it("Layer 2: catches silent semantic integration drift after clean git merge and cleans up ephemeral worktree", async () => {
 	const dir = freshGitRepo("steward-drift-semantic");
 	const paths = stewardPaths(dir);
-	const { rt, bossMessages, gates, boundDirs } = createTestRuntime(dir, "boss-drift-semantic", [
+	const runner = new AcceptanceRunner();
+	const { rt, gates, boundDirs } = createTestRuntime(dir, "boss-drift-semantic", [
 		{ name: "hai", codename: "Hai", role: "worker" },
 	]);
 
 	const task = await rt.createTask("hai", "Update caller to pass task-42", undefined, undefined, {
 		isolate: true,
-		acceptance: {
-			checks: ["node src/workflow/caller.mjs"],
-			review: "none",
-			integration: "on-overlap",
-		},
 	});
 	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
 	const wtDir = boundDirs.get("hai")!;
@@ -489,48 +385,40 @@ it("Layer 2 E2E: catches silent semantic integration drift after clean git merge
 	const masterHeadBefore = gitIn(dir, "rev-parse", "HEAD");
 	const wtContentBefore = readFileSync(join(wtDir, "src", "workflow", "caller.mjs"), "utf8");
 
-	// worktree show also surfaces [Integration Drift] before acceptance!
+	// worktree show also surfaces [Integration Drift]!
 	const showRes = rt.inspectWorktree(task.taskId, { detail: "summary" });
 	expect(showRes.ok).toBe(true);
 	expect(showRes.message).toContain("[Integration Drift]");
 	expect(showRes.message).toContain("src/workflow/api.mjs");
 	expect(showRes.message).toContain("resolveTarget");
 
-	// Worker B delivers.
-	await rt.handleMemberRpc("hai", {
-		kind: "deliver",
-		requestId: "del-sem-1",
-		generation: 1,
+	// Trial-merge candidate check catches the semantic breakage without mutating master or the worker worktree.
+	const cand = await runIntegrationCandidateChecks({
+		paths,
 		taskId: task.taskId,
-		fields: { summary: "Updated caller for task-42" },
-		body: renderDeliverableBody({ summary: "Updated caller for task-42" }),
+		version: 1,
+		owner: "boss",
+		worktreePath: wtDir,
+		targetDir: dir,
+		baseBranch: "master",
+		checks: ["node src/workflow/caller.mjs"],
+		runner,
 	});
-	gates.get("hai")!.resolve({ status: "done", text: "done" });
-
-	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]")), 8_000, "semantic [ACCEPT BLOCKED]");
-	const card = bossMessages.find((m) => m.includes("[ACCEPT BLOCKED]"))!;
-	expect(card).toContain("Integration");
-	expect(card).toContain("FAIL");
-	expect(card).toContain("[Integration Drift]");
-	expect(card).toContain("src/workflow/api.mjs");
-	expect(card).toContain("resolveTarget");
-	expect(card).toContain("expected object signature");
-
-	const ledgerRec = readTaskLedger(paths).get(task.taskId);
-	expect(ledgerRec?.acceptanceState?.stage).toBe("blocked");
-	expect(ledgerRec?.acceptanceState?.checks.every((c) => c.ok)).toBe(true);
-	expect(ledgerRec?.acceptanceState?.integrationStatus).toBe("failed");
-	expect(ledgerRec?.acceptanceState?.integrationBaseSha).toBe(masterHeadBefore);
-	expect(ledgerRec?.acceptanceState?.integrationChecks?.[0]?.ok).toBe(false);
+	expect(cand.aborted).toBe(false);
+	expect(cand.status).toBe("failed");
+	expect(cand.baseSha).toBe(masterHeadBefore);
+	expect(cand.results[0]?.ok).toBe(false);
+	expect(cand.results[0]?.errorSnippet).toContain("expected object signature");
 
 	// Main repo and worker worktree were never mutated, and temp integration worktree is completely cleaned up.
 	expect(gitIn(dir, "rev-parse", "HEAD")).toBe(masterHeadBefore);
 	expect(gitIn(dir, "status", "--porcelain", "--", ":(exclude).pi")).toBe("");
 	expect(readFileSync(join(wtDir, "src", "workflow", "caller.mjs"), "utf8")).toBe(wtContentBefore);
 	expect(listIntegrationTmpDirs(dir)).toEqual([]);
+	gates.get("hai")!.resolve({ status: "done", text: "done" });
 });
 
-it("Layer 2 E2E: skips candidate checks on unrelated drift, passes compatible overlapping drift, and blocks merge conflicts", async () => {
+it("Layer 2: passes compatible overlapping drift and blocks merge conflicts", async () => {
 	const dir = freshGitRepo("steward-drift-matrix");
 	const paths = stewardPaths(dir);
 	const runner = new AcceptanceRunner();
@@ -604,86 +492,6 @@ it("Layer 2 E2E: skips candidate checks on unrelated drift, passes compatible ov
 	expect(conflictRes.status).toBe("conflict");
 	expect(conflictRes.conflictFiles).toContain("src/workflow/api.mjs");
 	expect(listIntegrationTmpDirs(dir)).toEqual([]);
-
-	// 3. E2E runtime check: non-overlapping drift (README.md only) skips candidate checks (`not_needed`),
-	//    and `integration: "never"` skips candidate checks even on overlapping drift while surfacing `[Integration Drift]`.
-	const { rt, bossMessages, gates, boundDirs } = createTestRuntime(dir, "boss-drift-matrix", [
-		{ name: "hai", codename: "Hai", role: "worker" },
-		{ name: "mu", codename: "Mu", role: "worker" },
-	]);
-
-	const tNoOverlap = await rt.createTask("hai", "Edit caller with unrelated base drift", undefined, undefined, {
-		isolate: true,
-		acceptance: {
-			checks: ["node -e 'process.exit(0)'"],
-			review: "none",
-			integration: "on-overlap",
-		},
-	});
-	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
-	writeFileSync(
-		join(boundDirs.get("hai")!, "src", "workflow", "caller.mjs"),
-		'import { resolveTarget } from "./api.mjs";\nresolveTarget("a", "b");\n',
-		"utf8",
-	);
-	// Unrelated commit on README.md only
-	writeFileSync(join(dir, "README.md"), "# Demo\nUnrelated note.\n", "utf8");
-	gitIn(dir, "add", "README.md");
-	gitIn(dir, "commit", "-m", "docs: unrelated readme update");
-
-	await rt.handleMemberRpc("hai", {
-		kind: "deliver",
-		requestId: "del-no-overlap",
-		generation: 1,
-		taskId: tNoOverlap.taskId,
-		fields: { summary: "Caller cleanup" },
-		body: renderDeliverableBody({ summary: "Caller cleanup" }),
-	});
-	gates.get("hai")!.resolve({ status: "done", text: "done" });
-
-	await waitUntil(() => bossMessages.some((m) => m.includes(tNoOverlap.taskId)), 8_000, "no-overlap [ACCEPT]");
-	expect(readTaskLedger(paths).get(tNoOverlap.taskId)?.acceptanceState?.integrationStatus).toBe("not_needed");
-
-	// Now test `integration: "never"` with real overlapping drift: must NOT run candidate check, MUST show `[Integration Drift]`.
-	const tNever = await rt.createTask("mu", "Edit caller with integration never", undefined, undefined, {
-		isolate: true,
-		acceptance: {
-			checks: ["node -e 'process.exit(0)'"],
-			review: "none",
-			integration: "never",
-		},
-	});
-	await waitUntil(() => gates.has("mu"), 5_000, "mu start");
-	writeFileSync(
-		join(boundDirs.get("mu")!, "src", "workflow", "caller.mjs"),
-		'import { resolveTarget } from "./api.mjs";\nresolveTarget("mu", "1");\n',
-		"utf8",
-	);
-	writeFileSync(
-		join(dir, "src", "workflow", "api.mjs"),
-		'export function resolveTarget({ host, taskId }) {\n\treturn `${host}:${taskId}`;\n}\n',
-		"utf8",
-	);
-	gitIn(dir, "add", "src/workflow/api.mjs");
-	gitIn(dir, "commit", "-m", "breaking api change");
-
-	await rt.handleMemberRpc("mu", {
-		kind: "deliver",
-		requestId: "del-never",
-		generation: 1,
-		taskId: tNever.taskId,
-		fields: { summary: "Updated caller" },
-		body: renderDeliverableBody({ summary: "Updated caller" }),
-	});
-	gates.get("mu")!.resolve({ status: "done", text: "done" });
-
-	await waitUntil(() => bossMessages.some((m) => m.includes(tNever.taskId)), 8_000, "never [ACCEPT]");
-	const neverCard = bossMessages.find((m) => m.includes(tNever.taskId))!;
-	expect(neverCard).toContain("[ACCEPT]");
-	expect(neverCard).toContain("[Integration Drift]");
-	expect(neverCard).toContain("src/workflow/api.mjs");
-	expect(neverCard).toContain("resolveTarget");
-	expect(readTaskLedger(paths).get(tNever.taskId)?.acceptanceState?.integrationStatus).toBeUndefined();
 });
 
 it("bare deliver receipt (without acceptance pipeline) surfaces [Integration Drift] on overlapping base changes", async () => {

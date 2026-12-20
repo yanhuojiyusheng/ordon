@@ -5,10 +5,8 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
-import { computeIntegrationDrift } from "../../src/workflow/acceptance-runner.js";
-import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
+import { AcceptanceRunner, computeIntegrationDrift, runIntegrationCandidateChecks } from "../../src/workflow/acceptance-runner.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import { readTaskLedger } from "../../src/workflow/task-store.js";
 
 const tmpDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -222,19 +220,16 @@ it("detects writeScope path and glob literal collisions in both directions", () 
 	expect(reverse.overlappingFiles).toEqual(["docs/probe.txt"]);
 });
 
-it("triggers the default on-overlap integration check for a file-directory drift collision", async () => {
+it("reports conflict on file-directory drift collision during integration candidate checks", async () => {
 	const dir = freshGitRepo("steward-drift-fd-e2e");
 	const paths = stewardPaths(dir);
-	const { rt, bossMessages, gates, boundDirs } = createTestRuntime(dir, "boss-drift-fd-e2e", [
+	const runner = new AcceptanceRunner();
+	const { rt, gates, boundDirs } = createTestRuntime(dir, "boss-drift-fd-e2e", [
 		{ name: "hai", codename: "Hai", role: "worker" },
 	]);
 
 	const task = await rt.createTask("hai", "Add docs probe", undefined, undefined, {
 		isolate: true,
-		acceptance: {
-			checks: ["test -f docs/probe.txt"],
-			review: "none",
-		},
 	});
 	await waitUntil(() => gates.has("hai"), 5_000, "hai start");
 	const wtDir = boundDirs.get("hai")!;
@@ -242,18 +237,19 @@ it("triggers the default on-overlap integration check for a file-directory drift
 	writeFileSync(join(wtDir, "docs", "probe.txt"), "worker probe\n", "utf8");
 	commitFile(dir, "docs", "base file\n");
 
-	await rt.handleMemberRpc("hai", {
-		kind: "deliver",
-		requestId: "del-fd-e2e",
-		generation: 1,
+	const res = await runIntegrationCandidateChecks({
+		paths,
 		taskId: task.taskId,
-		fields: { summary: "Added docs probe" },
-		body: renderDeliverableBody({ summary: "Added docs probe" }),
+		version: 1,
+		owner: "boss",
+		worktreePath: wtDir,
+		targetDir: dir,
+		baseBranch: "master",
+		checks: ["test -f docs/probe.txt"],
+		runner,
 	});
+	expect(res.aborted).toBe(false);
+	expect(res.status).toBe("conflict");
+	expect(res.conflictFiles).toContain("docs/probe.txt");
 	gates.get("hai")!.resolve({ status: "done", text: "done" });
-
-	await waitUntil(() => bossMessages.some((m) => m.includes("[ACCEPT BLOCKED]")), 8_000, "filesystem [ACCEPT BLOCKED]");
-	const state = readTaskLedger(paths).get(task.taskId)?.acceptanceState;
-	expect(state?.integrationStatus).toBe("conflict");
-	expect(state?.integrationConflictFiles).toContain("docs/probe.txt");
 });

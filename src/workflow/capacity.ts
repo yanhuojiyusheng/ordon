@@ -9,7 +9,6 @@
 import { actingSuperiorOfDepartment, childDepartments } from "../team/department.js";
 import { poolsInScope } from "../team/pool.js";
 import type { Department, Member, Team } from "../team/types.js";
-import { compactAcceptanceEvidence, type TaskAcceptanceState } from "./acceptance.js";
 import { extractTaskGoal } from "./brief.js";
 import type { ReviewVerdictStatus } from "./deliverable.js";
 import { formatDuration } from "./metrics.js";
@@ -138,8 +137,6 @@ export interface CapacityTaskView {
 	waitingPool?: boolean;
 	/** Non-empty block metadata when an upstream dependency failed, was cancelled/stopped, or dropped unmerged. */
 	dependencyBlock?: TaskDependencyBlock;
-	/** Live post-delivery acceptance pipeline status for the latest delivered version. */
-	acceptanceState?: TaskAcceptanceState;
 	/** `true` when this `pending_review` task is currently undergoing downstream workflow gate/eval or waiting for wave convergence. */
 	workflowManagedInFlight?: boolean;
 	reportedDone?: boolean;
@@ -742,15 +739,13 @@ function progressSilenceMs(task: CapacityTaskView, now: number): number | undefi
 
 /**
  * Determine the exact moment a `pending_review` task became ready for superior acceptance:
- * `max(deliveredAt, reviewFinishedAt, acceptanceState.updatedAt when stage === "ready")`.
+ * `max(deliveredAt, reviewFinishedAt)`.
  * Falls back to `startedAt ?? createdAt` (`explicit: false`) only for legacy records lacking phase timestamps.
  */
 function acceptWaitAnchorOf(task: CapacityTaskView): { anchor: number; explicit: boolean } {
-	const acc = liveAcceptanceStateOf(task);
 	const candidates = [
 		task.deliveredAt,
 		task.reviewFinishedAt,
-		acc?.stage === "ready" ? acc.updatedAt : undefined,
 	].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
 	if (candidates.length > 0) {
 		return { anchor: Math.max(...candidates), explicit: true };
@@ -997,11 +992,8 @@ function isAwaitingAcceptanceTask(
 	activeReviewsBySubject: ReadonlyMap<string, CapacityTaskView[]>,
 ): boolean {
 	const hasActiveReview = (activeReviewsBySubject.get(task.taskId)?.length ?? 0) > 0;
-	const acc = liveAcceptanceStateOf(task);
-	const inAcceptancePipeline =
-		acc?.stage === "verifying" || acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing";
-	const isHardBlocked = Boolean(task.worktreeConflict?.trim()) || isFailedPendingReview(task) || acc?.stage === "blocked";
-	return !((hasActiveReview || inAcceptancePipeline || task.workflowManagedInFlight === true) && !isHardBlocked);
+	const isHardBlocked = Boolean(task.worktreeConflict?.trim()) || isFailedPendingReview(task);
+	return !((hasActiveReview || task.workflowManagedInFlight === true) && !isHardBlocked);
 }
 
 function isFailedPendingReview(task: CapacityTaskView): boolean {
@@ -1051,14 +1043,6 @@ function liveReviewVerdictOf(task: CapacityTaskView): CapacityReviewVerdict | un
 
 function isBlockingReviewVerdict(verdict: CapacityReviewVerdict | undefined): boolean {
 	return verdict?.status === "changes_required" || verdict?.status === "gaps_found";
-}
-
-/** Return the subject task's acceptance pipeline state only when it still matches the current deliverable version. */
-function liveAcceptanceStateOf(task: CapacityTaskView): TaskAcceptanceState | undefined {
-	const st = task.acceptanceState;
-	if (!st) return undefined;
-	if (task.deliverableVersion !== undefined && st.forVersion !== task.deliverableVersion) return undefined;
-	return st;
 }
 
 function formatActiveReviewersTag(reviews: readonly CapacityTaskView[], now: number): string {
@@ -1170,27 +1154,6 @@ function collectReadyQueueRows(
 					: (task.reworkCount ?? 0) >= 1
 						? `r${task.reworkCount}`
 						: undefined;
-			const acc = liveAcceptanceStateOf(task);
-			if (acc?.stage === "verifying" || acc?.stage === "waiting_reviewer") {
-				const stageNote = acc.stage === "verifying" ? "verifying checks" : "waiting reviewer";
-				const cols = [
-					task.taskId,
-					task.target,
-					...(label ? [label] : []),
-					...(versionTag ? [versionTag] : []),
-					stageNote,
-				];
-				const line = `  ${cols.join("  ")}`;
-				reviewing.push({
-					taskId: task.taskId,
-					bucket: "reviewing",
-					line,
-					fingerprint: `${task.taskId}|${task.target}|${label ?? ""}|${versionTag ?? ""}|${acc.stage}`,
-					priority: 0,
-					createdAt: task.createdAt,
-				});
-				continue;
-			}
 			const activeReviews = activeReviewsBySubject.get(task.taskId);
 			if (activeReviews && activeReviews.length > 0) {
 				const cols = [
@@ -1242,26 +1205,6 @@ function collectReadyQueueRows(
 				});
 				continue;
 			}
-			if (acc?.stage === "blocked") {
-				const reason = cleanReadyLine(acc.blockReason, 60) ?? "acceptance blocked";
-				const cols = [
-					task.taskId,
-					task.target,
-					...(label ? [label] : []),
-					...(versionTag ? [versionTag] : []),
-					`acceptance blocked: ${reason}`,
-				];
-				const line = `  ${cols.join("  ")}`;
-				blocked.push({
-					taskId: task.taskId,
-					bucket: "blocked",
-					line,
-					fingerprint: line,
-					priority: 1,
-					createdAt: task.createdAt,
-				});
-				continue;
-			}
 
 			const modeTag = formatDiffStatTag(task, team);
 			const verdictTag =
@@ -1269,13 +1212,8 @@ function collectReadyQueueRows(
 					? `Review passed (${verdict.reviewer})`
 					: verdict?.status === "reviewed"
 						? `Reviewed (${verdict.reviewer})`
-						: acc?.stage === "ready" && acc.reviewDecision === "exempt"
-							? `Review exempt (${acc.exemptReason ?? "policy"})`
-							: acc?.stage === "ready" && acc.reviewDecision === "skipped"
-								? "No review required"
-								: undefined;
+						: undefined;
 			const evidence =
-				cleanReadyLine(compactAcceptanceEvidence(acc), 52) ??
 				cleanReadyLine(task.deliverableVerifySummary, 52) ??
 				(options.includeReportSnippet ? compactReadySnippet(task.lastReportText, 52) : undefined);
 			const cols = [
@@ -1708,7 +1646,6 @@ function collectDecisionsView(
 
 		const conflict = cleanReadyLine(task.worktreeConflict, 36);
 		const isFailedPending = isFailedPendingReview(task);
-		const acc = liveAcceptanceStateOf(task);
 		const verdict = liveReviewVerdictOf(task);
 		const activeReviews = activeReviewsBySubject.get(task.taskId) ?? [];
 
@@ -1774,36 +1711,7 @@ function collectDecisionsView(
 		}
 
 		if (task.state === "pending_review") {
-			if (acc?.stage === "blocked") {
-				const reason = cleanReadyLine(acc.blockReason, 56) ?? "acceptance blocked";
-				const isEscalation =
-					Boolean(acc.autoReworkEscalationReason) ||
-					acc.integrationStatus === "conflict" ||
-					/no reviewer available|pinned reviewer|reviewer failed|no verdict/i.test(reason);
-				const detail = acc.autoReworkEscalationReason
-					? `${reason} (${cleanReadyLine(acc.autoReworkEscalationReason, 44) ?? "escalated"})`
-					: reason;
-				const cols = [task.taskId, task.target, ...(label ? [label] : []), detail];
-				const line = `  ${cols.join("  ")}`;
-				const row: DecisionRow = {
-					taskId: task.taskId,
-					target: task.target,
-					hasWorktree: Boolean(task.hasWorktree),
-					line,
-					fingerprint: line,
-					priority: isEscalation ? 1 : 2,
-					createdAt: task.createdAt,
-				};
-				if (isEscalation) needsDecision.push(row);
-				else rework.push(row);
-				continue;
-			}
-			if (acc?.stage === "verifying") {
-				inProgress.verifying += 1;
-				continue;
-			}
-			if (acc?.stage === "waiting_reviewer" || acc?.stage === "reviewing" || activeReviews.length > 0) {
-				if (activeReviews.length === 0) inProgress.reviewing += 1;
+			if (activeReviews.length > 0) {
 				continue;
 			}
 			if (isBlockingReviewVerdict(verdict)) {
@@ -1825,16 +1733,8 @@ function collectDecisionsView(
 
 			// Otherwise ready for merge / settlement!
 			const badges: string[] = [];
-			if (acc?.checks.length && acc.checks.every((c) => c.ok)) badges.push("✓ checks");
-			if (acc?.integrationStatus === "passed") badges.push("✓ integration");
-			if (
-				(acc?.reviewDecision === "required" && acc.stage === "ready") ||
-				verdict?.status === "accepted" ||
-				verdict?.status === "reviewed"
-			) {
+			if (verdict?.status === "accepted" || verdict?.status === "reviewed") {
 				badges.push("✓ review");
-			} else if (acc?.reviewDecision === "exempt") {
-				badges.push(`exempt (${acc.exemptReason ?? "policy"})`);
 			}
 			if (badges.length === 0) {
 				badges.push(formatDiffStatTag(task, team));
@@ -2113,7 +2013,6 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			if (t.worktreeConflict?.trim()) return false;
 			if (isFailedPendingReview(t)) return false;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(t))) return false;
-			if (liveAcceptanceStateOf(t)?.stage === "blocked") return false;
 			if (!isAcceptWaitEligible(t, now)) return false;
 			if (!alertTracker) return true;
 			const edgeKey = acceptEdgeKeyOf(owner, t);
@@ -2559,7 +2458,6 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 			if (!isAwaitingAcceptanceTask(task, activeReviewsBySubject)) continue;
 			if (isFailedPendingReview(task)) continue;
 			if (isBlockingReviewVerdict(liveReviewVerdictOf(task))) continue;
-			if (liveAcceptanceStateOf(task)?.stage === "blocked") continue;
 		}
 		const tracked =
 			task.state === "pending_review" ? true : (task.state === "active" || task.state === "queued") && task.reportedDone !== true;

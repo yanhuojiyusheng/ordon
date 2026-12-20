@@ -1036,8 +1036,6 @@ export async function reworkTaskForHost(
 				delete rec.deliverableDecision;
 				captureAdoptedVerdict(rec);
 				delete rec.reviewVerdict;
-				delete rec.acceptanceState;
-				if (!options?.automated) delete rec.autoRework;
 				delete rec.deliveredAt;
 				delete rec.mergedAt;
 				delete rec.droppedUnmergedAt;
@@ -1127,8 +1125,6 @@ export async function reworkTaskForHost(
 				delete rec.deliverableDecision;
 				captureAdoptedVerdict(rec);
 				delete rec.reviewVerdict;
-				delete rec.acceptanceState;
-				if (!options?.automated) delete rec.autoRework;
 				delete rec.deliveredAt;
 				delete rec.mergedAt;
 				delete rec.droppedUnmergedAt;
@@ -1233,7 +1229,6 @@ export async function reworkTaskForHost(
 			// A stale marker after a reopened round is harmless; the ledger deletion of mergedAt is authoritative.
 		}
 	}
-	host.cancelAcceptanceForTask(taskId);
 	if (adoptedReviewVerdict && !host.closing) {
 		try {
 			recordReviewerFindingAdopted(profileStorageOf(host.paths), adoptedReviewVerdict);

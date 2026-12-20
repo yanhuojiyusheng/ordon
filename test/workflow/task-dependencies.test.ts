@@ -215,7 +215,6 @@ it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off pos
 		title: "Fix profile store",
 		isolate: true,
 		writeScope: ["src/store.ts"],
-		acceptance: { review: "optional" },
 	});
 	const idA = resA.taskId;
 	const resB = await rt.createTask("le", "Use ProfileStoreError in src/cli.ts", undefined, undefined, {
@@ -223,7 +222,6 @@ it("Boss E2E batch DAG: A -> B (merged) -> C (delivered) cuts B worktree off pos
 		isolate: true,
 		writeScope: ["src/store.ts", "src/cli.ts"],
 		dependsOn: [{ taskId: idA, condition: "merged" }],
-		acceptance: { review: "optional" },
 	});
 	const idB = resB.taskId;
 	const resC = await rt.createTask("chen", "Independently review CLI handling of ProfileStoreError", undefined, undefined, {

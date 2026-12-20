@@ -778,9 +778,6 @@ it("pool waiting path validates and derives reviewOf/followUpOf and normalizes a
 		/cannot review their own task/i,
 	);
 	await expect(
-		rt.createTask("fixers", "Bad acceptance", "boss", undefined, { acceptance: { checks: ["   "] } }),
-	).rejects.toThrow(/acceptance\.checks\[0\]/i);
-	await expect(
 		rt.createTask("fixers", "Bad context mode", "boss", undefined, { contextMode: "bogus" as never }),
 	).rejects.toThrow(/Invalid contextMode/i);
 
@@ -799,14 +796,12 @@ it("pool waiting path validates and derives reviewOf/followUpOf and normalizes a
 	expect(rec.text).toContain("Lead deliver summary with Accepted / Changes Required / Gaps Found.");
 	expect(rec.brief?.files?.some((f) => f.includes(`${subject.taskId}.v1.md`))).toBe(true);
 
-	// acceptance and contextMode are strictly normalized before the row is persisted.
+	// contextMode is strictly normalized before the row is persisted.
 	const normalized = await rt.createTask("fixers", "Normalized queued", "boss", undefined, {
-		acceptance: { checks: ["  pnpm test  ", "pnpm test"] },
 		contextMode: " FRESH " as never,
 	});
 	expect(normalized.waitingPool).toBe(true);
 	rec = readTaskLedger(paths).get(normalized.taskId)!;
-	expect(rec.acceptance?.checks).toEqual(["pnpm test"]);
 	expect(rec.contextMode).toBe("fresh");
 	expect(rec.dispatchSpec?.contextMode).toBe("fresh");
 
@@ -831,7 +826,7 @@ it("pool waiting path validates and derives reviewOf/followUpOf and normalizes a
 	for (const resolve of gates.values()) resolve();
 });
 
-it("waitingPool reviewOf pre-links subject acceptanceState, clears on cancel, and preserves verdict on claim/deliver", async () => {
+it("waitingPool reviewOf claims and delivers review verdict onto the subject task", async () => {
 	const dir = initGitRepo("steward-pool-review-link-");
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
@@ -840,7 +835,6 @@ it("waitingPool reviewOf pre-links subject acceptanceState, clears on cancel, an
 		{ name: "w1", codename: "W1", role: "worker", department: "" },
 		{ name: "w2", codename: "W2", role: "worker", department: "" },
 		{ name: "author", codename: "Author", role: "worker", department: "" },
-		{ name: "rv", codename: "RV", role: "reviewer", department: "" },
 	]);
 	saveTeam(paths, team);
 
@@ -889,71 +883,29 @@ it("waitingPool reviewOf pre-links subject acceptanceState, clears on cancel, an
 		expect(await waitUntil(() => readTaskLedger(paths).get(taskId)?.state === "pending_review")).toBe(true);
 	};
 
-	// Keep the only reviewer busy so a required-review delivery parks in waiting_reviewer.
-	const holdReviewer = await rt.createTask("rv", "Hold reviewer", "boss", undefined, { readOnly: true });
-	expect(await waitUntil(() => gates.has(`rv:${holdReviewer.taskId}`))).toBe(true);
-
-	const createDeliveredSubject = async (member: string, goal: string, requestId: string) => {
-		const subject = await rt.createTask(member, goal, "boss", undefined, {
-			readOnly: true,
-			files: ["app.ts"],
-			acceptance: { review: "required" },
-		});
-		await deliverPending(member, subject.taskId, requestId);
-		expect(
-			await waitUntil(() => readTaskLedger(paths).get(subject.taskId)?.acceptanceState?.stage === "waiting_reviewer"),
-		).toBe(true);
-		return subject;
-	};
-
-	const subjectA = await createDeliveredSubject("author", "Review link cancel target", "del-subj-a");
+	const subjectB = await rt.createTask("author", "Review link deliver target", "boss", undefined, {
+		readOnly: true,
+		files: ["app.ts"],
+	});
+	await deliverPending("author", subjectB.taskId, "del-subj-b");
 
 	// Occupy both fixers so a reviewOf dispatch enters the waiting pool.
 	const busy1 = await rt.createTask("fixers", "Busy 1", "boss", undefined, { readOnly: true });
 	const busy2 = await rt.createTask("fixers", "Busy 2", "boss", undefined, { readOnly: true });
-	expect(busy1.waitingPool).toBeUndefined();
-	expect(busy2.waitingPool).toBeUndefined();
 	expect(
 		await waitUntil(
 			() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`),
 		),
 	).toBe(true);
 
-	const reviewA = await rt.createTask("fixers", "", "boss", undefined, { reviewOf: subjectA.taskId });
-	expect(reviewA.waitingPool).toBe(true);
-	let subjectRec = readTaskLedger(paths).get(subjectA.taskId)!;
-	expect(subjectRec.acceptanceState).toMatchObject({ stage: "reviewing", reviewTaskId: reviewA.taskId });
-	expect(subjectRec.acceptanceState?.reviewer).toBeUndefined();
-	expect(subjectRec.reviewStartedAt).toBeGreaterThan(0);
-
-	// Enqueue-time pre-link must be cleaned up when the queued review is cancelled before claiming.
-	const cancelledReview = await rt.finishTask("boss", reviewA.taskId, { outcome: "cancelled" });
-	expect(cancelledReview.ok, cancelledReview.message).toBe(true);
-	expect(readTaskLedger(paths).get(subjectA.taskId)?.acceptanceState).toBeUndefined();
-
-	// Claimed review updates reviewer and delivers a verdict through the pre-linked acceptance state.
-	const subjectB = await createDeliveredSubject("author", "Review link deliver target", "del-subj-b");
 	const reviewB = await rt.createTask("fixers", "", "boss", undefined, { reviewOf: subjectB.taskId });
 	expect(reviewB.waitingPool).toBe(true);
-	const queuedForB = [...readTaskLedger(paths).values()].filter((r) => r.reviewOf === subjectB.taskId);
-	expect(queuedForB.map((r) => r.taskId)).toEqual([reviewB.taskId]);
-	subjectRec = readTaskLedger(paths).get(subjectB.taskId)!;
-	expect(subjectRec.acceptanceState).toMatchObject({ stage: "reviewing", reviewTaskId: reviewB.taskId });
-	expect(subjectRec.acceptanceState?.reviewer).toBeUndefined();
 
-	// Free one fixer; the queued review claims and records the actual reviewer on the subject.
+	// Free one fixer; the queued review claims and delivers a verdict onto the subject.
 	await deliverPending(busy1.target, busy1.taskId, "del-busy1");
 	expect(await waitUntil(() => readTaskLedger(paths).get(reviewB.taskId)?.waitingPool !== true)).toBe(true);
-	const claimedReview = readTaskLedger(paths).get(reviewB.taskId)!;
-	const claimedTarget = claimedReview.target;
-	expect(claimedTarget).toBe(busy1.target);
+	const claimedTarget = readTaskLedger(paths).get(reviewB.taskId)!.target;
 	expect(await waitUntil(() => gates.has(`${claimedTarget}:${reviewB.taskId}`))).toBe(true);
-	subjectRec = readTaskLedger(paths).get(subjectB.taskId)!;
-	expect(subjectRec.acceptanceState).toMatchObject({
-		stage: "reviewing",
-		reviewTaskId: reviewB.taskId,
-		reviewer: claimedTarget,
-	});
 
 	const delReview = await rt.handleMemberRpc(claimedTarget, {
 		kind: "deliver",
@@ -966,13 +918,8 @@ it("waitingPool reviewOf pre-links subject acceptanceState, clears on cancel, an
 	});
 	expect(delReview.ok, delReview.text).toBe(true);
 	gates.get(`${claimedTarget}:${reviewB.taskId}`)?.();
-	expect(await waitUntil(() => readTaskLedger(paths).get(subjectB.taskId)?.acceptanceState?.stage === "ready")).toBe(true);
+	expect(await waitUntil(() => readTaskLedger(paths).get(subjectB.taskId)?.reviewVerdict?.status === "accepted")).toBe(true);
 	const settled = readTaskLedger(paths).get(subjectB.taskId)!;
-	expect(settled.acceptanceState).toMatchObject({
-		stage: "ready",
-		reviewTaskId: reviewB.taskId,
-		reviewer: claimedTarget,
-	});
 	expect(settled.reviewVerdict).toMatchObject({ status: "accepted", reviewTaskId: reviewB.taskId });
 
 	holdNewTurns = false;

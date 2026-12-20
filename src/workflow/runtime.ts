@@ -53,18 +53,11 @@ import {
 } from "../team/types.js";
 import type { VizEvent } from "../tui/view/types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
-import type { TaskAcceptanceState } from "./acceptance.js";
 import {
-	drainWaitingAcceptanceReviewersForHost,
-	hasActiveAcceptanceForOwnerForHost,
+	AcceptanceRunner,
+	computeWorktreeContentFingerprint,
 	observeMemberVerificationForHost,
-	onLinkedReviewSettledForAcceptanceForHost,
-	recoverInterruptedAcceptanceForHost,
-	startAcceptancePipelineForHost,
-	type AcceptancePipelineHooks,
-	type StartAcceptancePipelineOptions,
-} from "./acceptance-pipeline.js";
-import { AcceptanceRunner, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+} from "./acceptance-runner.js";
 import {
 	BgTaskManager,
 	captureBgGitSnapshot,
@@ -125,7 +118,6 @@ import { NOTE_STOPPED, StatusTracker } from "./status.js";
 import { readTaskHistory, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
-import { isTaskInAcceptancePipeline } from "./delivery/wait-barriers.js";
 import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
 import { isDepartmentWorktree, pendingGitState, resolveMergeTarget, type WorktreeMergeStrategy, type WorktreeRecord, type WorktreeShowOptions } from "./worktree.js";
 import { WorktreeCoordinator } from "./worktree-coordinator.js";
@@ -295,7 +287,6 @@ export class StewardRuntime {
 	readonly tracker: StatusTracker;
 	readonly bgTasks: BgTaskManager;
 	private readonly acceptanceRunner = new AcceptanceRunner();
-	private readonly dispatchingAcceptanceReviews = new Set<string>();
 	private readonly host: RuntimeHost;
 	team: Team;
 	/** /** Most recent approval record, used by the panel and logs. */
@@ -664,11 +655,6 @@ export class StewardRuntime {
 			onWorkflowTaskSettled: (taskId, outcome, opts) => rt.onWorkflowTaskSettled(taskId, outcome, opts),
 			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
-			startAcceptancePipeline: (options) => rt.startAcceptancePipeline(options),
-			onLinkedReviewSettledForAcceptance: (options) => rt.onLinkedReviewSettledForAcceptance(options),
-			drainWaitingAcceptanceReviewers: () => rt.drainWaitingAcceptanceReviewers(),
-			cancelAcceptanceForTask: (taskId) => rt.acceptanceRunner.cancel(taskId),
-			hasActiveAcceptanceForOwner: (owner) => rt.hasActiveAcceptanceForOwner(owner),
 		};
 	}
 
@@ -976,8 +962,6 @@ export class StewardRuntime {
 		this.scheduleTempCleanup();
 		// A restart may find durable temporary-release holds whose bg_task/worktree blocker is already gone; retry once after wiring is complete.
 		void this.retryDeferredTemporaryReleases();
-		// Resume acceptance checks/reviewer dispatch interrupted by a shutdown or crash.
-		this.recoverInterruptedAcceptance();
 	}
 
 	private clearTempCleanupTimers(): void {
@@ -1076,7 +1060,6 @@ export class StewardRuntime {
 		// // The quit branch still drops it for now; that is left to a later scope.
 		this.cancelTasks();
 		this.acceptanceRunner.cancelAll();
-		this.dispatchingAcceptanceReviews.clear();
 		this.bgTasks.cancelAll("runtime stopped");
 		this.clearTempCleanupTimers();
 		this.tracker.stop();
@@ -1407,7 +1390,6 @@ export class StewardRuntime {
 			const resetIdle = this.clearIdleInterruptedMembers();
 			if (resetIdle > 0) this.options.onChange?.();
 			await this.retryDeferredTemporaryReleases();
-			this.recoverInterruptedAcceptance();
 			return {
 				ok: true,
 				resumedTasks: 0,
@@ -1564,8 +1546,6 @@ export class StewardRuntime {
 
 		// Retry deferred temporary releases only after paused tasks/members above have been restored, so the retry cannot release a member that still owns resumed work.
 		await this.retryDeferredTemporaryReleases();
-		// Resume acceptance checks/reviewer dispatch interrupted by the pause.
-		this.recoverInterruptedAcceptance();
 
 		const resumedMembers = [...resumedMemberSet];
 		const who = resumedMembers.map((name) => `${sanitizeCellText(this.codenameOf(name))}(${sanitizeCellText(name)})`).join(", ");
@@ -3435,39 +3415,6 @@ export class StewardRuntime {
 
 	// // ---- Task lifecycle and the execution engine (delegated to TaskController) ----
 
-	private acceptancePipelineHooks(): AcceptancePipelineHooks {
-		return {
-			acceptanceRunner: this.acceptanceRunner,
-			dispatchingAcceptanceReviews: this.dispatchingAcceptanceReviews,
-			finishingTasks: this.tasks.finishingTasks,
-			resolveWorktreeDepartment: (record) => this.resolveWorktreeDepartment(record),
-			hasQueuedTasksForMember: (name) => this.taskQueues.has(name),
-			createReviewTask: (reviewerName, owner, subjectTaskId, context) =>
-				this.createTask(
-					reviewerName,
-					"",
-					owner === "boss" ? undefined : owner,
-					undefined,
-					{
-						reviewOf: subjectTaskId,
-						...(context ? { context } : {}),
-					},
-				),
-			reworkTask: (from, taskId, text, options) => this.reworkTask(from, taskId, text, undefined, undefined, options),
-			announceToBoss: (text, urgent, meta) => this.delivery.announceToBoss(text, urgent, meta),
-			deliverReceipt: (route, text, meta) => this.delivery.deliverReceipt(route, text, meta),
-			onChange: () => this.options.onChange?.(),
-		};
-	}
-
-	private hasActiveAcceptanceForOwner(owner: string): boolean {
-		return hasActiveAcceptanceForOwnerForHost(this.host, this.acceptancePipelineHooks(), owner);
-	}
-
-	private startAcceptancePipeline(options: StartAcceptancePipelineOptions): void {
-		startAcceptancePipelineForHost(this.host, this.acceptancePipelineHooks(), options);
-	}
-
 	/** @internal Also used by white-box verification-reuse tests. */
 	private observeMemberVerification(
 		member: string,
@@ -3475,28 +3422,6 @@ export class StewardRuntime {
 		event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
 	): void {
 		observeMemberVerificationForHost(this.host, member, active, event);
-	}
-
-	private onLinkedReviewSettledForAcceptance(options: {
-		subjectTaskId: string;
-		reviewTaskId: string;
-		reviewer: string;
-		reviewerLabel: string;
-		verdictStatus: "accepted" | "changes_required" | "reviewed" | "gaps_found" | "failed" | "no_verdict";
-		reviewSummary?: string;
-		reviewBody?: string;
-		reportPath?: string;
-		skipAutoRework?: boolean;
-	}): { cardText?: string; state?: TaskAcceptanceState; autoReworked?: boolean } | undefined {
-		return onLinkedReviewSettledForAcceptanceForHost(this.host, this.acceptancePipelineHooks(), options);
-	}
-
-	private drainWaitingAcceptanceReviewers(): void {
-		drainWaitingAcceptanceReviewersForHost(this.host, this.acceptancePipelineHooks());
-	}
-
-	private recoverInterruptedAcceptance(): void {
-		recoverInterruptedAcceptanceForHost(this.host, this.acceptancePipelineHooks());
 	}
 
 	private poolSchedulerHooks(): PoolSchedulerHooks {
@@ -3969,13 +3894,6 @@ export class StewardRuntime {
 		const pendingApp = this.pendingApproval();
 		if (pendingApp) {
 			activeNodes.add("__approval__");
-		}
-		for (const owner of waiters) {
-			for (const rec of this.assignedTasks.values()) {
-				if (isTaskInAcceptancePipeline(this.host, owner, rec.taskId)) {
-					activeNodes.add(`__accept__:${rec.taskId}`);
-				}
-			}
 		}
 		const ownerBgIds = new Map<string, string[]>();
 		for (const owner of waiters) {
@@ -4507,16 +4425,13 @@ export class StewardRuntime {
 		const wt = this.worktreeOf(taskId);
 		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return result;
 		const ledger = readTaskVerification(this.paths, taskId);
-		const rec = this.assignedTasks.get(taskId);
-		const requiredChecks = rec?.acceptance?.checks;
-		if (ledger.entries.length === 0 && (!requiredChecks || requiredChecks.length === 0)) {
+		if (ledger.entries.length === 0) {
 			return result;
 		}
 		const liveFp = computeWorktreeContentFingerprint(wt.path);
 		const block = formatVerificationBlock({
 			entries: ledger.entries,
 			...(liveFp ? { liveFingerprint: liveFp } : {}),
-			...(requiredChecks?.length ? { requiredChecks } : {}),
 		});
 		if (!block) return result;
 		return {
@@ -5604,10 +5519,6 @@ export class StewardRuntime {
 					targets.add(`__bg__:${owner}:${id}`);
 					continue;
 				}
-				if (isTaskInAcceptancePipeline(this.host, owner, id)) {
-					targets.add(`__accept__:${id}`);
-					continue;
-				}
 				const target = this.pending.get(id)?.target ?? this.assignedTasks.get(id)?.target;
 				if (target && (target === "boss" || this.team.members[target])) targets.add(target);
 			}
@@ -5625,9 +5536,6 @@ export class StewardRuntime {
 		const includeApproval = !hasEventFilter || events!.has("approval");
 		if (includeMembers) {
 			for (const target of this.waitTargetsOf(owner)) targets.add(target);
-			for (const rec of this.assignedTasks.values()) {
-				if (isTaskInAcceptancePipeline(this.host, owner, rec.taskId)) targets.add(`__accept__:${rec.taskId}`);
-			}
 		}
 		if (includeBg) {
 			for (const bgId of bgIds) targets.add(`__bg__:${owner}:${bgId}`);

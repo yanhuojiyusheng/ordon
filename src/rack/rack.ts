@@ -524,7 +524,7 @@ function createMemberContextExtension(
 	sessionCwd: string,
 	projectRoot?: string,
 	role?: string,
-	listOwnOpenTasks?: () => Array<{ taskId: string; state?: string; plan?: TaskPlanSnapshot; acceptanceChecks?: string[] }>,
+	listOwnOpenTasks?: () => Array<{ taskId: string; state?: string; plan?: TaskPlanSnapshot }>,
 ) {
 	return (pi: ExtensionAPI): void => {
 		const trace = traceFor(name, generation);
@@ -590,18 +590,7 @@ function createMemberContextExtension(
 							? inputObj.cmd
 							: "";
 				if (rawCmd && isTrustworthyVerificationCommand(rawCmd)) {
-					let declaredChecks: string[] | undefined;
-					if (listOwnOpenTasks) {
-						try {
-							const checks = listOwnOpenTasks()
-								.filter((t) => t.state === undefined || t.state === "active" || t.state === "queued")
-								.flatMap((t) => t.acceptanceChecks ?? []);
-							if (checks.length > 0) declaredChecks = checks;
-						} catch {
-							// Best-effort check lookup.
-						}
-					}
-					if (isRecognizedVerificationCommand(rawCmd, declaredChecks)) {
+					if (isRecognizedVerificationCommand(rawCmd)) {
 						pendingBashVerifications.set(event.toolCallId, { command: rawCmd, startedAt: Date.now() });
 					}
 				}
@@ -1848,9 +1837,6 @@ async function openMemberSession(
 						? { deliverableVersion: r.deliverableVersion }
 						: {}),
 					...(plan ? { plan } : {}),
-					...(Array.isArray(r.acceptance?.checks) && r.acceptance.checks.length > 0
-						? { acceptanceChecks: r.acceptance.checks }
-						: {}),
 				},
 			];
 		});

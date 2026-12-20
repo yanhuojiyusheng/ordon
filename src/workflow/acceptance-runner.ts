@@ -21,15 +21,20 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
-import type { AcceptanceCheckResult, IntegrationDriftReport, TaskAcceptanceState } from "./acceptance.js";
+import type { Member } from "../team/types.js";
+import type { AcceptanceCheckResult, IntegrationDriftReport } from "./acceptance.js";
 import { extractBgCheckSummary } from "./bg-tasks.js";
 import { matchesWriteScope, normalizeScopePath, type WriteScopeEntry, writeScopeEntryPath } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import type { RuntimeHost } from "./runtime-types.js";
 import {
 	findReusableVerificationPass,
+	isTrustworthyVerificationCommand,
+	type VerificationSource,
 	type WorktreeVerificationEntry,
 } from "./verification.js";
-import { projectWorktreeNodeModules } from "./worktree.js";
+import { recordTaskVerification } from "./verification-store.js";
+import { isDepartmentWorktree, projectWorktreeNodeModules, type WorktreeRecord } from "./worktree.js";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 10 * 60_000;
 const GIT_EXEC_TIMEOUT_MS = 10_000;
@@ -472,22 +477,21 @@ export function captureWorktreeFingerprint(
 	};
 }
 
+export interface IntegrationDriftBaseline {
+	contentFingerprint?: string;
+	baseHeadSha?: string;
+	baseBranch?: string;
+	checks?: AcceptanceCheckResult[];
+	integrationStatus?: "not_needed" | "passed" | "conflict" | "failed";
+	integrationBaseSha?: string;
+	integrationConflictFiles?: string[];
+}
+
 export interface ComputeIntegrationDriftOptions {
 	worktreePath?: string;
 	targetDir: string;
-	state?: Partial<
-		Pick<
-			TaskAcceptanceState,
-			| "contentFingerprint"
-			| "baseHeadSha"
-			| "baseBranch"
-			| "checks"
-			| "integrationStatus"
-			| "integrationBaseSha"
-			| "integrationConflictFiles"
-		>
-	>;
-	/** Explicit base branch fallback (e.g. `worktree.base` when no acceptanceState exists yet). */
+	state?: IntegrationDriftBaseline;
+	/** Explicit base branch fallback (e.g. `worktree.base`). */
 	baseBranch?: string;
 	/** Known files touched by this task (e.g. `deliverableTouchedFiles`). */
 	taskFiles?: readonly string[];
@@ -832,18 +836,7 @@ export function computeIntegrationDrift(options: ComputeIntegrationDriftOptions)
 export function computeWorktreeDrift(
 	worktreePath: string | undefined,
 	targetDir: string,
-	state: Partial<
-		Pick<
-			TaskAcceptanceState,
-			| "contentFingerprint"
-			| "baseHeadSha"
-			| "baseBranch"
-			| "checks"
-			| "integrationStatus"
-			| "integrationBaseSha"
-			| "integrationConflictFiles"
-		>
-	>,
+	state: IntegrationDriftBaseline,
 ): string {
 	return computeIntegrationDrift({ worktreePath, targetDir, state }).summary;
 }
@@ -1494,4 +1487,101 @@ export async function runIntegrationCandidateChecks(
 			// Best effort.
 		}
 	}
+}
+
+export interface TaskDeliveryWorktree {
+	/** Directory actually holding the delivered content (isolated worktree, department manager worktree, or cwd). */
+	root: string;
+	/** Backing worktree record when one exists (isolated worktree or the manager's department main-branch worktree). */
+	record?: WorktreeRecord;
+	/** True only for an isolated worktree (the branch settled with `merge: true`). */
+	isolated: boolean;
+	/** Repository/base directory used for base-branch drift checks. */
+	targetDir: string;
+	baseBranch?: string;
+}
+
+/**
+ * Resolve the directory where a task or workflow's delivered content really lives. Department managers have no
+ * isolated per-task worktree; their delivery is the department main-branch worktree, so checks, verification
+ * fingerprints, and drift comparisons use that worktree instead of the root cwd.
+ */
+export function resolveTaskDeliveryWorktree(
+	host: RuntimeHost,
+	taskId: string,
+	member?: string,
+): TaskDeliveryWorktree {
+	const wt = host.worktreeOf(taskId);
+	if (wt && !isDepartmentWorktree(wt)) {
+		const deptName = host.resolveWorktreeDepartment(wt);
+		const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
+		const targetDir = deptWt && existsSync(deptWt.path) ? deptWt.path : host.cwd;
+		const root = existsSync(wt.path) ? wt.path : targetDir;
+		return {
+			root,
+			record: wt,
+			isolated: true,
+			targetDir,
+			...(wt.base ? { baseBranch: wt.base } : {}),
+		};
+	}
+	const target = member ?? host.assignedTasks.get(taskId)?.target;
+	const home = target ? host.homeWorktreeOf(target) : undefined;
+	if (home && existsSync(home.path)) {
+		return {
+			root: home.path,
+			record: home,
+			isolated: false,
+			targetDir: host.cwd,
+			...(home.base ? { baseBranch: home.base } : {}),
+		};
+	}
+	return { root: host.cwd, isolated: false, targetDir: host.cwd };
+}
+
+/** Record a trustworthy verification command observed from a member's bash execution onto the worktree verification cache. */
+export function observeMemberVerificationForHost(
+	host: RuntimeHost,
+	member: string,
+	active: Member,
+	event: { command: string; cwd: string; ok: boolean; durationMs: number; outputTail?: string },
+): void {
+	if (host.closing || host.stopped) return;
+	if (!isTrustworthyVerificationCommand(event.command)) return;
+	const trackedTaskId = host.tracker.get(member)?.taskId;
+	let rec = trackedTaskId ? host.assignedTasks.get(trackedTaskId) : undefined;
+	if (!rec || rec.target !== member) {
+		const activeOwn = host.assignedTasksOf(member).filter(
+			(r) => !r.waitingDependency && (r.state === "active" || r.state === "queued"),
+		);
+		if (activeOwn.length === 1) rec = activeOwn[0];
+	}
+	if (!rec) return;
+	const targetTaskId = rec.workflowId ?? rec.reviewOf ?? rec.taskId;
+	const source: VerificationSource =
+		rec.reviewOf || active.role === "reviewer" ? "reviewer" : "worker";
+	const targetRec = rec.reviewOf ? host.assignedTasks.get(rec.reviewOf) : rec;
+	const baseRoot = resolveTaskDeliveryWorktree(host, targetTaskId, targetRec?.target ?? active.name).root;
+	const canonicalBase = resolve(baseRoot);
+	const canonicalCwd = resolve(event.cwd || baseRoot);
+	if (!isPathWithinRoot(canonicalBase, canonicalCwd)) {
+		return;
+	}
+	const relCwd = canonicalCwd === canonicalBase ? "." : relative(canonicalBase, canonicalCwd).replace(/\\/g, "/");
+	const fingerprint = computeWorktreeContentFingerprint(canonicalBase);
+	if (!fingerprint) return;
+	const exitCode = event.ok ? 0 : 1;
+	const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
+	recordTaskVerification(host.paths, targetTaskId, {
+		command: event.command,
+		relCwd,
+		fingerprint,
+		ok: event.ok,
+		exitCode,
+		durationMs: event.durationMs,
+		source,
+		actor: member,
+		...(summary.length > 0 ? { summary } : {}),
+		at: Date.now(),
+	});
 }

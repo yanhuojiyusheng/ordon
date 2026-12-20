@@ -1,5 +1,4 @@
 import type { ContextMode } from "../rack/rack-protocol.js";
-import type { TaskAcceptanceSpec } from "./acceptance.js";
 import type { TaskDependency } from "./task-deps.js";
 
 /** Maximum characters of a short task title (used by task trees, waiting trees, stats and member/superior hints). */
@@ -217,8 +216,6 @@ export interface TaskBrief {
 	closeSource?: boolean;
 	/** Explicit upstream execution dependencies (`delivered` / `accepted` / `merged`) that must be satisfied before dispatching this task. */
 	dependsOn?: TaskDependency[];
-	/** Optional post-delivery acceptance pipeline (automated checks + review policy / pinned reviewer). */
-	acceptance?: TaskAcceptanceSpec;
 	/** Entry files, file:line or worktree paths (read-only reference pointers; never triggers write-overlap warnings). */
 	files?: string[];
 	/** Declared expected write scope (strings, `{ file, symbols? }`, `{ dir }`, or `{ path, symbols? }`). Used for write-overlap warnings and member edit enforcement. */

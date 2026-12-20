@@ -5,9 +5,9 @@
  */
 
 import { expect, it } from "vitest";
-import { normalizeTaskAcceptanceLenient, normalizeTaskAcceptanceStrict } from "../../src/workflow/acceptance.ts";
 import { validateBgTaskCommand } from "../../src/workflow/bg-tasks.ts";
 import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
+import { compileWorkflowGraph } from "../../src/workflow/graph-model.ts";
 import { isTrustworthyVerificationCommand } from "../../src/workflow/verification.ts";
 
 it("guard blocks git global options with values, no-value options, and their combinations", () => {
@@ -989,28 +989,14 @@ it("acceptance strict normalization rejects git push bypasses and accepts ordina
 		"find . -exec git push origin main \\;",
 	];
 	for (const check of bypasses) {
-		expect(() => normalizeTaskAcceptanceStrict({ checks: [check] }), `strict check must refuse: ${check}`).toThrow(
-			/cannot run git push/,
-		);
+		expect(
+			() => compileWorkflowGraph({ nodes: { g: { run: [check] } } }, { now: 1 }),
+			`workflow run must refuse: ${check}`,
+		).toThrow(/git push/);
 	}
-	const ok = normalizeTaskAcceptanceStrict({ checks: ["git -C . status", "pnpm test"] });
-	expect(ok?.checks).toEqual(["git -C . status", "pnpm test"]);
-});
-
-it("acceptance lenient normalization drops bypassing checks when reading persisted tasks", () => {
-	const spec = normalizeTaskAcceptanceLenient({
-		checks: [
-			"git -c k=v push",
-			"git status",
-			"/usr/bin/git push origin main",
-			"timeout 10 git push origin main",
-			"watch -n1 git push origin main",
-			"cat <(git push origin main)",
-			"find . -exec git push origin main \\;",
-			"git -c core.quotepath=false diff",
-		],
-	});
-	expect(spec?.checks).toEqual(["git status", "git -c core.quotepath=false diff"]);
+	expect(() =>
+		compileWorkflowGraph({ nodes: { g: { run: ["git -C . status", "pnpm test"] } } }, { now: 1 }),
+	).not.toThrow();
 });
 
 it("verification trust classification refuses bypassing commands but keeps clean verification commands", () => {

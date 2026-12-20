@@ -44,7 +44,6 @@ import {
 	type TaskHistoryRecord,
 } from "../task-history.js";
 import { lockTaskSession, readTasks } from "../task-journal.js";
-import { bumpTaskStateRevision } from "../task-store.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection } from "../task-plan.js";
 import { isUserDirectDispatch } from "../user-origin.js";
 import { summarizeDuplicateVerifications } from "../scheduling-cost.js";
@@ -1187,17 +1186,6 @@ async function finishTaskLocked(
 				return undefined;
 			}
 			const closedPlan = outcome === "done" ? autoCompleteFinalPlanStep(live.plan, finishedAt) : live.plan;
-			if (outcome === "cancelled" && live.reviewOf) {
-				const subject = tasks.get(live.reviewOf.trim());
-				if (
-					subject?.acceptanceState &&
-					(subject.acceptanceState.reviewTaskId === cleanId ||
-						(subject.acceptanceState.stage === "reviewing" && !subject.acceptanceState.reviewTaskId))
-				) {
-					delete subject.acceptanceState;
-					bumpTaskStateRevision(subject);
-				}
-			}
 			const snap: AssignedTaskRecord = {
 				...effectiveLive,
 				...(closedPlan ? { plan: closedPlan } : {}),
@@ -1355,9 +1343,6 @@ async function finishTaskLocked(
 	}
 
 	const finalRec = removedRecord;
-	// Cancel the acceptance pipeline only once the settlement really wins the ledger: cancelling before the refusal
-	// prechecks kills the running checks while keeping the row in `verifying` forever.
-	host.cancelAcceptanceForTask(cleanId);
 	host.evictStaleNotificationsForTask(cleanId);
 	if (finalRec.assignerDepartment) {
 		try {
@@ -1895,7 +1880,6 @@ async function finishTaskLocked(
 	const depNote = depParts.length > 0 ? `\n[dependencies] ${depParts.join("; ")}.` : "";
 	if (!host.closing) {
 		host.onWorkflowTaskSettled(cleanId, outcome, { merged: factWorktreeMerged });
-		host.drainWaitingAcceptanceReviewers();
 		const settledPool = record?.pool ?? host.team.members[target]?.pool;
 		if (settledPool) {
 			host.drainPoolQueue(settledPool);

@@ -19,7 +19,6 @@ import {
 import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../team/team.js";
 import { isPoolRole, type MemberPool, type PoolRole, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
-import { normalizeTaskAcceptanceStrict } from "../acceptance.js";
 import { extractTaskGoal, makeStoredBrief, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
@@ -575,16 +574,12 @@ export function enqueueWaitingPoolTaskForHost(
 	const assigner = input.assigner ?? "boss";
 	const assignerMember = assigner !== "boss" ? host.team.members[assigner] : undefined;
 	const assignerDepartment = assignerMember ? departmentOf(assignerMember) : "";
-	const normalizedAcceptance = normalizeTaskAcceptanceStrict(input.brief?.acceptance);
 	const checkedContextMode = parseContextModeStrict(input.brief?.contextMode);
 	if (!checkedContextMode.ok) {
 		throw new Error(checkedContextMode.message);
 	}
 	const normalizedContextMode = checkedContextMode.mode;
 	const reviewOf = input.brief?.reviewOf?.trim() || undefined;
-	if (reviewOf && normalizedAcceptance) {
-		throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
-	}
 	const storedBrief = makeStoredBrief(input.text, input.brief);
 	const normalizedDeps = normalizeTaskDependenciesStrict(input.brief?.dependsOn);
 	const historyLookup: DependencyHistoryMap | undefined =
@@ -616,7 +611,6 @@ export function enqueueWaitingPoolTaskForHost(
 		...(input.reviewOfVersion !== undefined ? { reviewOfVersion: input.reviewOfVersion } : {}),
 		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
 		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
-		...(normalizedAcceptance ? { acceptance: normalizedAcceptance } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
 		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
 		...(storedBrief ? { brief: storedBrief } : {}),
@@ -663,21 +657,6 @@ export function enqueueWaitingPoolTaskForHost(
 				}
 				if (liveSubject.state !== "pending_review") {
 					throw new Error(`Refused: reviewOf task "${reviewOf}" is now ${liveSubject.state} (no longer pending_review).`);
-				}
-				// Pre-link the queued review exactly like normal dispatch insertion so acceptance settlement sees
-				// `reviewing` immediately and the acceptance pipeline cannot auto-dispatch a duplicate reviewer.
-				const liveAcceptance = liveSubject.acceptanceState;
-				if (
-					liveAcceptance &&
-					(liveAcceptance.stage === "verifying" || liveAcceptance.stage === "waiting_reviewer") &&
-					liveAcceptance.forVersion === (liveSubject.deliverableVersion ?? 1)
-				) {
-					liveSubject.acceptanceState = {
-						...liveAcceptance,
-						stage: "reviewing",
-						reviewTaskId: taskId,
-						updatedAt: Date.now(),
-					};
 				}
 				liveSubject.reviewStartedAt = Date.now();
 				delete liveSubject.reviewFinishedAt;
@@ -863,30 +842,6 @@ export function drainPoolQueueForHost(
 					live.reportPath = claimedReportPath;
 					live.state = "active";
 					live.generation = pendingTask.generation;
-					const reviewSubjectId = live.reviewOf?.trim();
-					if (reviewSubjectId) {
-						const subject = tasks.get(reviewSubjectId);
-						const st = subject?.acceptanceState;
-						if (subject && st && subject.state === "pending_review" && st.forVersion === (subject.deliverableVersion ?? 1)) {
-							if (st.stage === "reviewing" && st.reviewTaskId === live.taskId) {
-								subject.acceptanceState = { ...st, reviewer: memberName, updatedAt: Date.now() };
-							} else if (
-								(st.stage === "verifying" || st.stage === "waiting_reviewer") &&
-								!st.reviewTaskId
-							) {
-								// Heal a legacy queued row enqueued before enqueue-time pre-linking existed.
-								subject.acceptanceState = {
-									...st,
-									stage: "reviewing",
-									reviewTaskId: live.taskId,
-									reviewer: memberName,
-									updatedAt: Date.now(),
-								};
-								subject.reviewStartedAt = Date.now();
-								delete subject.reviewFinishedAt;
-							}
-						}
-					}
 					if (sessionId) {
 						live.run = {
 							sessionId,

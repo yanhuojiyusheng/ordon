@@ -1,7 +1,6 @@
 import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "../rack/model-spec.ts";
-import type { AcceptancePolicyConfig } from "../workflow/acceptance.js";
 
-export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel, type AcceptancePolicyConfig };
+export { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel };
 
 /**
  * Sender labels the ledger reads as "the user dispatched this directly" (`src/workflow/user-origin.ts`): `assigner === "user"`
@@ -404,8 +403,6 @@ export interface StewardConfig {
 	cloneInlineTokenLimit: number;
 	/** Context compaction config for member sessions (whether to load the user's installed billion-context extension and the Pi native compaction trigger cap). */
 	memberCompaction: MemberCompactionConfig;
-	/** Default post-delivery acceptance & review-exemption policy (overridable per task via `create_task({ acceptance })`). */
-	acceptance: AcceptancePolicyConfig;
 	/** Optional config for the `/steward view` visualization. */
 	view?: {
 		/** Motion switch: with `off` arrows do not fly — the whole line appears and disappears after 1 second. */
@@ -472,12 +469,5 @@ export const DEFAULT_CONFIG: StewardConfig = {
 	memberCompaction: {
 		bili: true,
 		triggerRatio: 0.7,
-	},
-	acceptance: {
-		defaultReview: "optional",
-		exemptDocsOnly: true,
-		exemptMaxLines: 20,
-		exemptMaxFiles: 2,
-		defaultAutoReworkMaxRounds: 2,
 	},
 };

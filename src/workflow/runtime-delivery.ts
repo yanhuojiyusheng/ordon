@@ -630,7 +630,6 @@ export class DeliveryController {
 				...(rec.pool ? { pool: rec.pool } : {}),
 				...(rec.waitingPool ? { waitingPool: true } : {}),
 				...(rec.dependencyBlock ? { dependencyBlock: rec.dependencyBlock } : {}),
-				...(rec.acceptanceState ? { acceptanceState: rec.acceptanceState } : {}),
 				...(workflowManagedInFlight ? { workflowManagedInFlight: true } : {}),
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.reworkCount !== undefined ? { reworkCount: rec.reworkCount } : {}),

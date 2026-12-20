@@ -1,9 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, relative } from "node:path";
-import { departmentBy, actingSuperiorOfDepartment } from "../../team/department.js";
 import { reportFile } from "../../project/paths.js";
-import { formatAcceptanceCard, type TaskAcceptanceState } from "../acceptance.js";
-import { computeIntegrationDrift } from "../acceptance-runner.js";
 import { applyReviewVerdictToSubject } from "../delivery/submission.js";
 import { parseReviewVerdict } from "../deliverable.js";
 import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.js";
@@ -26,7 +23,6 @@ import {
 import { readTaskLedger, type WorktreeClaim } from "../task-store.js";
 import type { UsageSnapshot } from "../task-usage.js";
 import { summarizeTaskProfileMetrics } from "./query.js";
-import { isDepartmentWorktree } from "../worktree.js";
 import { RowVanished, type MutateAssignedTasksFn } from "./shared.js";
 
 /** A Linux zombie process (Z/X) has finished running yet `kill(pid, 0)` still returns 0, so it is judged as exited. */
@@ -211,184 +207,6 @@ function recordAutoClosedRecovery(host: RuntimeHost, closed: AssignedTaskRecord,
 	}
 }
 
-/**
- * Recovery parity for a linked review that closed while the subject sat in the acceptance pipeline: settle the subject
- * through the same shared entry point the live submission path uses (stage reviewing -> ready/blocked), then emit the
- * returned acceptance card to the acceptance owner.
- */
-function settleRecoveredAcceptanceReview(
-	host: RuntimeHost,
-	rec: AssignedTaskRecord,
-	verdictSource: string,
-	reportPath: string,
-): void {
-	const subjectId = rec.reviewOf;
-	if (!subjectId) return;
-	const ledger = readTaskLedger(host.paths);
-	const subject = ledger.get(subjectId);
-	const st = subject?.acceptanceState;
-	if (!subject || subject.state !== "pending_review" || !st) return;
-	if (subject.deliverableVersion && st.forVersion !== subject.deliverableVersion) return;
-	if (st.stage !== "reviewing") return;
-	if (st.reviewTaskId && st.reviewTaskId !== rec.taskId) return;
-	const verdict = subject.reviewVerdict?.reviewTaskId === rec.taskId ? subject.reviewVerdict : undefined;
-	const reviewer = st.reviewer ?? verdict?.reviewer ?? rec.target;
-	const settled = host.onLinkedReviewSettledForAcceptance({
-		subjectTaskId: subjectId,
-		reviewTaskId: rec.taskId,
-		reviewer,
-		reviewerLabel: host.codenameOf(reviewer),
-		verdictStatus: verdict?.status ?? parseReviewVerdict(verdictSource),
-		...(verdict?.summary ?? verdictSource ? { reviewSummary: verdict?.summary ?? verdictSource } : {}),
-		...(verdictSource ? { reviewBody: verdictSource } : {}),
-		reportPath: verdict?.reportPath ?? relative(host.paths.projectRoot, reportPath),
-		skipAutoRework: true,
-	});
-	if (settled?.autoReworked) return;
-	if (!settled?.cardText) {
-		const liveLedger = readTaskLedger(host.paths);
-		const liveSubject = liveLedger.get(subjectId);
-		const liveState = liveSubject?.acceptanceState;
-		// When the linked-review settlement only mutates acceptanceState (older blocked path), still emit the card so the
-		// owner is not left without a decision notice after restart. Live path/he's interrupted-acceptance patch passes
-		// cardText through onLinkedReviewSettledForAcceptance, in which case that authoritative text is used above.
-		if (!liveSubject || !liveState || liveState.stage !== "blocked") return;
-		emitRecoveredAcceptanceCard(
-			host,
-			subjectId,
-			buildRecoveredAcceptanceCard(host, liveSubject, liveState),
-			reviewer,
-		);
-		return;
-	}
-	emitRecoveredAcceptanceCard(host, subjectId, settled.cardText, reviewer);
-}
-
-function buildRecoveredAcceptanceCard(
-	host: RuntimeHost,
-	rec: AssignedTaskRecord,
-	state: TaskAcceptanceState,
-): string {
-	const wt = host.worktreeOf(rec.taskId);
-	const hasWorktree = Boolean(wt && !isDepartmentWorktree(wt));
-	let targetDir = host.cwd;
-	if (wt && !isDepartmentWorktree(wt)) {
-		const deptName = host.resolveWorktreeDepartment(wt);
-		const deptWt = deptName ? host.departmentWorktreeOf(deptName) : undefined;
-		if (deptWt && existsSync(deptWt.path)) targetDir = deptWt.path;
-	}
-	const driftReport = computeIntegrationDrift({
-		worktreePath: hasWorktree ? wt?.path : undefined,
-		targetDir,
-		state,
-		...(hasWorktree && wt?.base ? { baseBranch: wt.base } : {}),
-		...(rec.deliverableTouchedFiles ? { taskFiles: rec.deliverableTouchedFiles } : {}),
-		...(rec.brief?.writeScope ? { writeScope: rec.brief.writeScope } : {}),
-	});
-	return formatAcceptanceCard({
-		taskId: rec.taskId,
-		...(rec.title ? { title: rec.title } : {}),
-		target: rec.target,
-		targetLabel: host.codenameOf(rec.target),
-		version: state.forVersion,
-		hasWorktree,
-		...(rec.deliverableDiffStat ? { diffStat: rec.deliverableDiffStat } : {}),
-		...(rec.deliverableDecision ? { decision: rec.deliverableDecision } : {}),
-		state,
-		driftText: driftReport.summary,
-		driftReport,
-		...(rec.deliverablePath ? { deliverableRelPath: relative(host.cwd, rec.deliverablePath) } : {}),
-		...(state.reviewer ? { reviewerLabel: host.codenameOf(state.reviewer) } : {}),
-	});
-}
-
-function emitRecoveredAcceptanceCard(host: RuntimeHost, subjectId: string, cardText: string, reviewer: string): void {
-	const liveLedger = readTaskLedger(host.paths);
-	const liveSubject = liveLedger.get(subjectId);
-	const liveState = liveSubject?.acceptanceState;
-	if (!liveSubject || !liveState) return;
-	const isBlocked = liveState.stage === "blocked";
-	const guard = {
-		category: "deliver" as const,
-		taskId: liveSubject.taskId,
-		...(liveSubject.stateRevision !== undefined ? { taskRevision: liveSubject.stateRevision } : {}),
-		...(liveSubject.deliverableVersion !== undefined ? { deliverableVersion: liveSubject.deliverableVersion } : {}),
-		reworkCount: liveSubject.reworkCount ?? 0,
-		emittedAt: Date.now(),
-	};
-	const owner = resolveRecoveredAcceptanceOwner(host, liveSubject);
-	if (owner === "boss") {
-		host.announceToBoss(cardText, true, {
-			taskId: liveSubject.taskId,
-			settlesTask: true,
-			deferrable: !isBlocked,
-			eventType: isBlocked ? "blocker" : "delivery",
-			guard,
-		});
-	} else {
-		host.deliverReceipt(owner, cardText, {
-			from: host.codenameOf(reviewer),
-			taskId: liveSubject.taskId,
-			...(liveSubject.assignerDepartment ? { department: liveSubject.assignerDepartment } : {}),
-			urgent: true,
-			settlesTask: true,
-			deferrable: !isBlocked,
-			eventType: isBlocked ? "blocker" : "delivery",
-			guard,
-		});
-	}
-}
-
-function resolveRecoveredAcceptanceOwner(host: RuntimeHost, rec: AssignedTaskRecord): string {
-	if (!rec.assigner || rec.assigner === "boss" || rec.assigner === "user") return "boss";
-	if (rec.assignerDepartment) {
-		const deptRec = departmentBy(host.team, rec.assignerDepartment);
-		if (deptRec) {
-			if (deptRec.manager && host.team.members[deptRec.manager] && !host.stoppingMembers.has(deptRec.manager)) {
-				return deptRec.manager;
-			}
-			return actingSuperiorOfDepartment(host.team, rec.assignerDepartment) || "boss";
-		}
-	}
-	const mgr = host.team.members[rec.assigner];
-	if (mgr && !host.stoppingMembers.has(mgr.name)) return mgr.name;
-	return "boss";
-}
-
-/**
- * Any subject still in `acceptanceState.stage === "reviewing"` whose linked review row is already gone but whose
- * verdict was recorded (crash between review-row auto-close/ledger commit and acceptance settlement, including the
- * standalone report path that deletes the row before `onLinkedReviewSettledForAcceptance`). Idempotent: settling
- * moves the stage away from `reviewing`.
- */
-function settleStrandedAcceptanceReviews(host: RuntimeHost): void {
-	let ledger: Map<string, AssignedTaskRecord>;
-	try {
-		ledger = readTaskLedger(host.paths);
-	} catch {
-		return;
-	}
-	for (const subject of [...ledger.values()]) {
-		const st = subject.acceptanceState;
-		if (subject.state !== "pending_review" || !st || st.stage !== "reviewing" || !st.reviewTaskId) continue;
-		if (subject.deliverableVersion && st.forVersion !== subject.deliverableVersion) continue;
-		if (ledger.has(st.reviewTaskId)) continue;
-		const verdict = subject.reviewVerdict;
-		if (!verdict || verdict.reviewTaskId !== st.reviewTaskId) continue;
-		const reviewer = st.reviewer ?? verdict.reviewer;
-		const settled = host.onLinkedReviewSettledForAcceptance({
-			subjectTaskId: subject.taskId,
-			reviewTaskId: st.reviewTaskId,
-			reviewer,
-			reviewerLabel: host.codenameOf(reviewer),
-			verdictStatus: verdict.status,
-			...(verdict.summary ? { reviewSummary: verdict.summary } : {}),
-			...(verdict.reportPath ? { reportPath: verdict.reportPath } : {}),
-		});
-		if (settled?.cardText) emitRecoveredAcceptanceCard(host, subject.taskId, settled.cardText, reviewer);
-	}
-}
-
 /** Crash window where the report was published but the ledger still holds an old run: advance pending_review and clear the run when "this session already reported + the report is newer than this round's start"; explorer/reviewOf tasks auto-close with the same history/profile/review-verdict effects as normal settlement. */
 function reconcilePublishedRuns(
 	host: RuntimeHost,
@@ -488,7 +306,7 @@ function reconcilePublishedRuns(
 		);
 		if (mutation.applied && closedSnapshots.length > 0) {
 			host.reconcileDependentTasks();
-			for (const { rec: closed, reportPath } of closedSnapshots) {
+			for (const { rec: closed } of closedSnapshots) {
 				void host.syncMemberContext(closed.target, false).catch(() => {});
 				const release = host.releaseTemporaryAfterTask(closed.target, {
 					actor: closed.assigner ?? "boss",
@@ -503,13 +321,6 @@ function reconcilePublishedRuns(
 						.catch(() => undefined);
 				} else {
 					void release.catch(() => {});
-				}
-				if (closed.reviewOf) {
-					try {
-						settleRecoveredAcceptanceReview(host, closed, closed.lastReportText ?? "", reportPath);
-					} catch (error) {
-						host.onWarning(`Recovered acceptance settlement failed for review ${closed.taskId}: ${(error as Error).message}`);
-					}
 				}
 			}
 			host.onChange();
@@ -564,9 +375,6 @@ function resumeTasksInner(
 	// The report was published before the ledger but the process was killed before clearing the run: a report newer than this round's start counts as settled,
 	// so the leftover run is cleared and pending_review advanced, otherwise the worktree credential stays held after completion.
 	reconcilePublishedRuns(host, hooks, interrupted);
-	// Crash between review-row close and acceptance settlement (or after a standalone auto-close deleted the row):
-	// settle any subject still sitting in acceptance `reviewing` with a recorded verdict whose review row is gone.
-	settleStrandedAcceptanceReviews(host);
 	const { sessionId } = host.options;
 	if (interrupted ? !interrupted.length : !sessionId || !readTasks(host.paths).some((t) => t.sessionId === sessionId)) {
 		return 0;

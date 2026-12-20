@@ -12,7 +12,6 @@ import { parseContextModeStrict } from "../../rack/rack-protocol.js";
 import { locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf } from "../../team/department.js";
 import { resolvePoolInScope } from "../../team/pool.js";
-import { normalizeTaskAcceptanceStrict } from "../acceptance.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { enqueueWaitingPoolTaskForHost, pickBestIdlePoolMember, type PoolSchedulerHooks } from "./pool-scheduler.js";
 import { formatVerificationBlock } from "../verification.js";
@@ -94,20 +93,14 @@ export async function createTaskForHost(
 	if (brief?.readOnly && hasWriteScopeEntries(brief.writeScope)) {
 		throw new Error("create_task cannot set both readOnly: true and writeScope (a read-only task cannot edit repository files; omit writeScope or drop readOnly).");
 	}
-	const normalizedAcceptance = normalizeTaskAcceptanceStrict(brief?.acceptance);
 	const checkedContextMode = parseContextModeStrict(brief?.contextMode);
 	if (!checkedContextMode.ok) {
 		throw new Error(checkedContextMode.message);
 	}
-	if (reviewOfId && normalizedAcceptance) {
-		throw new Error("create_task cannot combine reviewOf with acceptance (review tasks auto-close on deliver).");
-	}
 	let effectiveBrief: TaskBrief | undefined;
 	if (brief) {
 		effectiveBrief = { ...brief };
-		delete effectiveBrief.acceptance;
 		delete effectiveBrief.contextMode;
-		if (normalizedAcceptance) effectiveBrief.acceptance = normalizedAcceptance;
 		if (checkedContextMode.mode) effectiveBrief.contextMode = checkedContextMode.mode;
 	}
 	hooks.reload();
@@ -140,9 +133,6 @@ export async function createTaskForHost(
 		}
 		if (hasWriteScopeEntries(brief?.writeScope)) {
 			throw new Error("create_task with independent: true is always read-only and cannot set writeScope.");
-		}
-		if (brief?.acceptance) {
-			throw new Error("create_task cannot combine independent: true with acceptance (explorer tasks auto-close on deliver).");
 		}
 		if (brief?.contextMode === "continue") {
 			throw new Error(
@@ -354,7 +344,6 @@ export async function createTaskForHost(
 				? formatVerificationBlock({
 						entries: cachedVerification.entries,
 						liveFingerprint: liveReviewFp,
-						requiredChecks: subject.acceptance?.checks,
 						validOnly: true,
 					})
 				: "";
@@ -589,7 +578,6 @@ export async function createTaskForHost(
 		...(followUpOfId ? { followUpOf: followUpOfId } : {}),
 		...(findingRef ? { findingRef } : {}),
 		...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
-		...(effectiveBrief?.acceptance ? { acceptance: effectiveBrief.acceptance } : {}),
 		...(effectiveBrief?.isolate ? { isolate: true } : {}),
 		...(effectiveBrief?.readOnly ? { readOnly: true } : {}),
 		...(effectiveBrief?.independent ? { independent: true } : {}),

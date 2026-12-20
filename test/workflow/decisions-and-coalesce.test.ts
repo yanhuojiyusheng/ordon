@@ -218,14 +218,13 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 			hasWorktree: true,
 			deliverableVersion: 1,
 			createdAt: now - 10_000,
-			acceptanceState: {
-				forVersion: 1,
-				stage: "ready",
-				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
-				reviewDecision: "required",
+			reviewVerdict: {
+				status: "accepted",
 				reviewer: "yu",
-				startedAt: now - 5_000,
-				updatedAt: now - 1_000,
+				reviewerLabel: "Yu",
+				reviewTaskId: "t-rev-01",
+				forVersion: 1,
+				at: now - 1_000,
 			},
 		},
 		{
@@ -237,15 +236,6 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 			hasWorktree: true,
 			deliverableVersion: 1,
 			createdAt: now - 9_000,
-			acceptanceState: {
-				forVersion: 1,
-				stage: "ready",
-				checks: [{ command: "pnpm vitest", ok: true, durationMs: 100 }],
-				reviewDecision: "exempt",
-				exemptReason: "docs-only",
-				startedAt: now - 4_000,
-				updatedAt: now - 1_000,
-			},
 		},
 		{
 			taskId: "t-03",
@@ -256,35 +246,26 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 			hasWorktree: true,
 			deliverableVersion: 1,
 			createdAt: now - 8_000,
-			acceptanceState: {
+			reviewVerdict: {
+				status: "changes_required",
+				reviewer: "yu",
+				reviewerLabel: "Yu",
+				reviewTaskId: "t-rev-03",
 				forVersion: 1,
-				stage: "blocked",
-				checks: [{ command: "vitest", ok: false, durationMs: 50 }],
-				reviewDecision: "optional",
-				blockReason: "check failed: vitest",
-				startedAt: now - 3_000,
-				updatedAt: now - 1_000,
+				summary: "check failed: vitest",
+				at: now - 1_000,
 			},
 		},
 		{
 			taskId: "t-04",
 			target: "bai",
 			assigner: "boss",
-			state: "pending_review",
+			state: "active",
 			title: "expand writeScope",
 			hasWorktree: true,
 			deliverableVersion: 1,
 			createdAt: now - 7_000,
-			acceptanceState: {
-				forVersion: 1,
-				stage: "blocked",
-				checks: [],
-				reviewDecision: "required",
-				blockReason: "changes_required by Yu: needs arch call",
-				autoReworkEscalationReason: "reviewer escalated to superior (architecture decision)",
-				startedAt: now - 2_000,
-				updatedAt: now - 1_000,
-			},
+			lastBlockerText: "needs arch call",
 		},
 		{
 			taskId: "t-05",
@@ -313,11 +294,11 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 	});
 	expect(fullView).toContain("[DECISIONS]");
 	expect(fullView).toContain("MERGE READY (2)");
-	expect(fullView).toContain("t-01  hai  verification cache  ✓ checks ✓ review [wt]");
-	expect(fullView).toContain("t-02  mu  explorer budget  ✓ checks exempt (docs-only) [wt]");
+	expect(fullView).toContain("t-01  hai  verification cache  ✓ review [wt]");
+	expect(fullView).toContain("t-02  mu  explorer budget  [wt]");
 	expect(fullView).toContain('finish_task({ items: [{ taskId: "t-01", merge: true }, { taskId: "t-02", merge: true }] })');
 	expect(fullView).toContain("REWORK (1)");
-	expect(fullView).toContain("t-03  le  acceptance recovery  check failed: vitest");
+	expect(fullView).toContain("t-03  le  acceptance recovery  changes_required: check failed: vitest");
 	expect(fullView).toContain("NEEDS DECISION (1)");
 	expect(fullView).toContain("t-04  bai  expand writeScope");
 	expect(fullView).toContain("IN PROGRESS  3 (1 active · 1 reviewing · 1 bg)");
@@ -516,15 +497,6 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			reportPath: join(paths.root, "t-ok-1.md"),
 			deliverableVersion: 1,
 			createdAt: now - 4_000,
-			acceptanceState: {
-				forVersion: 1,
-				stage: "ready",
-				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
-				reviewDecision: "exempt",
-				exemptReason: "docs-only",
-				startedAt: now - 3_000,
-				updatedAt: now - 2_000,
-			},
 		});
 		map.set("t-ok-2", {
 			taskId: "t-ok-2",
@@ -539,15 +511,6 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			reportPath: join(paths.root, "t-ok-2.md"),
 			deliverableVersion: 1,
 			createdAt: now - 3_500,
-			acceptanceState: {
-				forVersion: 1,
-				stage: "ready",
-				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
-				reviewDecision: "exempt",
-				exemptReason: "docs-only",
-				startedAt: now - 3_000,
-				updatedAt: now - 2_000,
-			},
 		});
 		map.set("t-conflict", {
 			taskId: "t-conflict",
@@ -576,15 +539,6 @@ it('disk [DECISIONS] puts worktree conflicts in NEEDS DECISION and hides complet
 			reportPath: join(paths.root, "t-sub.md"),
 			deliverableVersion: 1,
 			createdAt: now - 2_500,
-			acceptanceState: {
-				forVersion: 1,
-				stage: "ready",
-				checks: [{ command: "pnpm check", ok: true, durationMs: 100 }],
-				reviewDecision: "required",
-				reviewer: "yu",
-				startedAt: now - 2_000,
-				updatedAt: now - 1_000,
-			},
 			reviewVerdict: {
 				status: "accepted",
 				reviewer: "yu",

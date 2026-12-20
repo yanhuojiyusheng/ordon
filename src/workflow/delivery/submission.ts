@@ -11,9 +11,8 @@ import { upOf } from "../../prompts/roles.js";
 import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { departmentBy, parentOf } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
-import { formatIntegrationDriftBlock, shouldRunAcceptancePipeline, type TaskAcceptanceSpec } from "../acceptance.js";
-import { resolveTaskDeliveryWorktree } from "../acceptance-pipeline.js";
-import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "../acceptance-runner.js";
+import { formatIntegrationDriftBlock } from "../acceptance.js";
+import { computeIntegrationDrift, computeWorktreeContentFingerprint, resolveTaskDeliveryWorktree } from "../acceptance-runner.js";
 import { findOutOfScopePaths, formatWriteScopeEntry } from "../brief.js";
 import {
 	DELIVERABLE_INLINE_MAX_CHARS,
@@ -128,7 +127,6 @@ type DoneRegistration =
 				reworkCount?: number;
 				reviewOf?: string;
 				reviewVerdictStatus?: ReviewVerdictStatus;
-				acceptance?: TaskAcceptanceSpec;
 				workflowId?: string;
 				workflowNodeId?: string;
 				workflowNodeKind?: "work" | "gate" | "eval";
@@ -647,7 +645,6 @@ export function deliverReportForHost(
 				}
 				if (
 					rec.firstCheckPassed === undefined &&
-					!rec.acceptance?.checks?.length &&
 					(committed?.version ?? rec.deliverableVersion ?? 1) === 1 &&
 					preDeliverCachedVerify !== undefined
 				) {
@@ -754,7 +751,6 @@ export function deliverReportForHost(
 						...(rec.findingRef ? { findingRef: rec.findingRef } : {}),
 						...(rec.independent ? { independent: true } : {}),
 						...(linkedReviewVerdict ? { reviewVerdictStatus: linkedReviewVerdict } : {}),
-						...(rec.acceptance ? { acceptance: rec.acceptance } : {}),
 						...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 						...(rec.workflowNodeId ? { workflowNodeId: rec.workflowNodeId } : {}),
 						...(rec.workflowNodeKind ? { workflowNodeKind: rec.workflowNodeKind } : {}),
@@ -1385,73 +1381,6 @@ export function deliverReportForHost(
 		}
 	}
 
-	// Configurable post-delivery acceptance pipeline: when enabled for this delivered task,
-	// suppress the premature intermediate `[deliver vN]` wake and run checks + optional/auto review
-	// asynchronously so the superior wakes once with a single `[ACCEPT]` (or `[ACCEPT BLOCKED]`) card.
-	if (
-		settled &&
-		!isAutoCloseDone &&
-		!escalate &&
-		!registeredRecord?.workflowId &&
-		event.taskId &&
-		shouldRunAcceptancePipeline(registeredRecord?.acceptance, host.config.acceptance, {
-			hasWorktree: hasIsolatedTaskWorktree,
-			isAutoCloseTask: isAutoCloseDone,
-			isManagerTask: sender.role === "manager",
-		})
-	) {
-		markReceiptDone();
-		const pipelineOwner = shouldGoBoss ? "boss" : (routeTarget || "boss");
-		host.emitViz({
-			kind: "message",
-			from: sender.name,
-			fromLabel: from,
-			to: pipelineOwner,
-			toLabel: pipelineOwner === "boss" ? "boss" : host.codenameOf(pipelineOwner),
-			messageKind: "report",
-			taskId: event.taskId,
-			department: dept || undefined,
-			summary: `v${deliverableVersion ?? 1} entered acceptance pipeline`,
-		});
-		host.startAcceptancePipeline({
-			taskId: event.taskId,
-			version: deliverableVersion ?? 1,
-			routeTarget: pipelineOwner,
-			target: sender.name,
-			targetLabel: from,
-			...(dept ? { department: dept } : {}),
-			hasWorktree: hasIsolatedTaskWorktree,
-			...(isolatedWt?.path ? { worktreePath: isolatedWt.path } : {}),
-			...(isolatedWt?.branch ? { worktreeBranch: isolatedWt.branch } : {}),
-			...(cachedDeliverDiff?.stat ? { diffStat: cachedDeliverDiff.stat } : {}),
-			...(cachedDeliverDiff?.touchedFiles ? { touchedFiles: cachedDeliverDiff.touchedFiles } : {}),
-			...(deliverablePath ? { deliverableRelPath: relative(host.paths.projectRoot, deliverablePath) } : {}),
-			...(registeredRecord?.acceptance ? { spec: registeredRecord.acceptance } : {}),
-		});
-		return;
-	}
-
-	// When a linked `reviewOf` task completes for a subject task managed by the acceptance pipeline,
-	// update the subject's `acceptanceState` and replace the verbose review receipt with the crisp `[ACCEPT]` card on approval
-	// (or suppress waking the superior altogether when automated rework is dispatched directly to the worker).
-	const acceptanceReviewSettlement =
-		isLinkedReviewDone && linkedReviewOf && event.taskId
-			? host.onLinkedReviewSettledForAcceptance({
-					subjectTaskId: linkedReviewOf,
-					reviewTaskId: event.taskId,
-					reviewer: sender.name,
-					reviewerLabel: from,
-					verdictStatus: linkedVerdict ?? "reviewed",
-					...(deliverable?.fields?.summary ? { reviewSummary: deliverable.fields.summary } : {}),
-					...(deliverable?.body ? { reviewBody: deliverable.body } : event.text ? { reviewBody: event.text } : {}),
-					...(deliverablePath ? { reportPath: relative(host.paths.projectRoot, deliverablePath) } : {}),
-				})
-			: undefined;
-	if (acceptanceReviewSettlement?.autoReworked) {
-		markReceiptDone();
-		return;
-	}
-	const acceptanceCardText = acceptanceReviewSettlement?.cardText;
 	const liveTaskForGuard = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
 	const reportGuard: NotificationGuard = isDone
 		? settled && !isAutoCloseDone && event.taskId
@@ -1509,26 +1438,9 @@ export function deliverReportForHost(
 			host.noteAwaitingReply(sender.name, "boss");
 		}
 		const reportEventType: WaitEventType = isDone ? "delivery" : isProgress ? "progress" : "blocker";
-		const bossPayload = acceptanceCardText ?? `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
-		const bossBarrier = host.waitBarriers.get("boss");
-		const bossTaskIdForBarrier =
-			acceptanceCardText && linkedReviewOf && bossBarrier?.remaining.has(linkedReviewOf)
-				? linkedReviewOf
-				: event.taskId;
-		const bossSubjectRec = acceptanceCardText && linkedReviewOf ? host.assignedTasks.get(linkedReviewOf) : undefined;
-		const bossGuard: NotificationGuard =
-			acceptanceCardText && linkedReviewOf
-				? {
-						category: "deliver",
-						taskId: linkedReviewOf,
-						...(bossSubjectRec?.stateRevision !== undefined ? { taskRevision: bossSubjectRec.stateRevision } : {}),
-						...(bossSubjectRec?.deliverableVersion !== undefined ? { deliverableVersion: bossSubjectRec.deliverableVersion } : {}),
-						reworkCount: bossSubjectRec?.reworkCount ?? 0,
-						emittedAt: Date.now(),
-					}
-				: reportGuard;
+		const bossPayload = `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
 		const routed = hooks.announceToBoss(bossPayload, urgent, {
-			...(bossTaskIdForBarrier ? { taskId: bossTaskIdForBarrier } : {}),
+			...(event.taskId ? { taskId: event.taskId } : {}),
 			// Only a completion receipt that "really belongs to this task" and whose registration persisted settles the barrier; unregistered ones are delivered in the old mode and the latch stays.
 			settlesTask: settled,
 			// A completion receipt is a settling kind and may wait for collection and merge without breaking the caller's current turn;
@@ -1537,7 +1449,7 @@ export function deliverReportForHost(
 			eventType: reportEventType,
 			// The buffered copy carries its own marker version, so only a real routing settles it.
 			...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
-			guard: bossGuard,
+			guard: reportGuard,
 		});
 		// A barrier-buffered receipt only lives in memory: it counts as routed only once `announceToBoss` really handed it over (or flushed the batch).
 		if (routed) markReceiptDone();
@@ -1597,19 +1509,7 @@ export function deliverReportForHost(
 		: isProgress
 			? `[progress from ${from}]${taskTag} (stage progress for ${recipientLabel} · still running)`
 			: `[reply from ${from}]${taskTag} (reported to ${recipientLabel})`;
-	const fullText = acceptanceCardText ?? `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
-	const mgrSubjectRec = acceptanceCardText && linkedReviewOf ? host.assignedTasks.get(linkedReviewOf) : undefined;
-	const effectiveMgrGuard: NotificationGuard =
-		acceptanceCardText && linkedReviewOf
-			? {
-					category: "deliver",
-					taskId: linkedReviewOf,
-					...(mgrSubjectRec?.stateRevision !== undefined ? { taskRevision: mgrSubjectRec.stateRevision } : {}),
-					...(mgrSubjectRec?.deliverableVersion !== undefined ? { deliverableVersion: mgrSubjectRec.deliverableVersion } : {}),
-					reworkCount: mgrSubjectRec?.reworkCount ?? 0,
-					emittedAt: Date.now(),
-				}
-			: reportGuard;
+	const fullText = `${header}\n${deliveredBody}${worktreeDiffBlock}${doneHint}${unregisteredNote}`;
 	const item = {
 		kind: "report" as const,
 		from,
@@ -1618,7 +1518,7 @@ export function deliverReportForHost(
 		text: fullText,
 		// Version-scoped settlement: a batched receipt must not clear a marker that a newer submission set in the meantime.
 		...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
-		guard: effectiveMgrGuard,
+		guard: reportGuard,
 	};
 	if (!isProgress && !isDone) {
 		host.noteAwaitingReply(sender.name, recipient?.name ?? "boss");
@@ -1645,10 +1545,7 @@ export function deliverReportForHost(
 		}
 		const intercepted = urgent || isDone || recipientHasEventFilter
 			? host.waitBarriers.intercept(recipient.name, {
-					taskId:
-						acceptanceCardText && linkedReviewOf && recipientBarrier?.remaining.has(linkedReviewOf)
-							? linkedReviewOf
-							: event.taskId,
+					taskId: event.taskId,
 					from,
 					department: targetDept,
 					text: fullText,
@@ -1659,7 +1556,7 @@ export function deliverReportForHost(
 					deferrable: isDone && !escalate,
 					eventType: reportEventType,
 					...(deliverableVersion !== undefined ? { receiptVersion: deliverableVersion } : {}),
-					guard: effectiveMgrGuard,
+					guard: reportGuard,
 				})
 			: undefined;
 		if (intercepted?.action === "buffered") {

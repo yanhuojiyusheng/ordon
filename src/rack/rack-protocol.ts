@@ -9,11 +9,6 @@ import type { MemberCost, MemberUsage, PoolRole, Role, ThinkingLevel } from "../
 import type { PoolHireMemberInput } from "../tools/pool-schema.js";
 import type { WorkflowEdgeInput, WorkflowNodeInput } from "../tools/workflow-schema.js";
 import type { DeliverableFields } from "../workflow/deliverable.js";
-import type {
-	AcceptanceIntegrationMode,
-	AcceptanceReviewMode,
-	TaskAcceptanceSpec,
-} from "../workflow/acceptance.js";
 import type { DismissedFinding, WriteScopeEntry } from "../workflow/brief.js";
 import type { TaskDependency } from "../workflow/task-deps.js";
 import type { PlanStep } from "../workflow/task-plan.js";
@@ -141,33 +136,19 @@ export function checkMemberWait(input: {
 		state?: string;
 		waitingDependency?: boolean;
 		deliverableVersion?: number;
-		acceptanceState?: { forVersion?: number; stage?: string };
 	}>;
 }): { allowed: true } | { allowed: false; reason: string } {
 	const isManager = input.role === "manager";
-	const inAcceptancePipeline = (t: {
-		state?: string;
-		deliverableVersion?: number;
-		acceptanceState?: { forVersion?: number; stage?: string };
-	}): boolean => {
-		if (t.state !== "pending_review" || !t.acceptanceState) return false;
-		if (t.deliverableVersion !== undefined && t.acceptanceState.forVersion !== t.deliverableVersion) return false;
-		return (
-			t.acceptanceState.stage === "verifying" ||
-			t.acceptanceState.stage === "waiting_reviewer" ||
-			t.acceptanceState.stage === "reviewing"
-		);
-	};
 	const outgoingActive = isManager
 		? input.delegatedTasks.filter(
 				(t) =>
 					Boolean(t.taskId) &&
 					!t.waitingDependency &&
-					(t.state === "active" || t.state === "queued" || inAcceptancePipeline(t)),
+					(t.state === "active" || t.state === "queued"),
 			)
 		: [];
 	const outgoingReview = isManager
-		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review" && !inAcceptancePipeline(t))
+		? input.delegatedTasks.filter((t) => Boolean(t.taskId) && t.state === "pending_review")
 		: [];
 	const runningBgSet = input.runningBgTaskIds;
 	const hasRunningBg = Boolean(input.hasRunningBgTasks || (runningBgSet && runningBgSet.size > 0));
@@ -429,12 +410,6 @@ export interface DelegateTaskItem {
 	closeSource?: boolean;
 	keepSourceOpen?: boolean;
 	dependsOn?: TaskDependency[];
-	acceptance?: TaskAcceptanceSpec;
-	checks?: string[];
-	review?: AcceptanceReviewMode;
-	reviewer?: string;
-	autoRework?: false | number;
-	integration?: AcceptanceIntegrationMode;
 	applyDefaults?: boolean;
 	goal?: string;
 	files?: string[];
@@ -559,12 +534,6 @@ export type RackEvent =
 			closeSource?: boolean;
 			keepSourceOpen?: boolean;
 			dependsOn?: TaskDependency[];
-			acceptance?: TaskAcceptanceSpec;
-			checks?: string[];
-			review?: AcceptanceReviewMode;
-			reviewer?: string;
-			autoRework?: false | number;
-			integration?: AcceptanceIntegrationMode;
 			applyDefaults?: boolean;
 			goal?: string;
 			files?: string[];

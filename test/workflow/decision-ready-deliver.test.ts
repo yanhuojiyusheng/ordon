@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { createDeliverTool } from "../../src/tools/member/deliver.ts";
-import { formatAcceptanceCard } from "../../src/workflow/acceptance.ts";
 import {
 	extractDeliverableDecisionBrief,
 	formatDeliverableReceiptBody,
@@ -119,78 +118,6 @@ it("createDeliverTool forwards structured rootCause, verification array, risks[]
 	expect(capturedFields?.verificationItems?.[0]?.reproducedBeforeFix).toBe(true);
 	expect(capturedFields?.noKnownRisks).toBe(true);
 	expect(capturedFields?.remainingIssues).toContain("Follow-up doc note");
-});
-
-it("formatAcceptanceCard surfaces root cause, fix, categorized diff, repro signal, checks, review, drift, risks, and follow-ups at a glance", () => {
-	const card = formatAcceptanceCard({
-		taskId: "t-123",
-		title: "Fix usage loss on archive",
-		target: "chen",
-		targetLabel: "Chen",
-		version: 2,
-		hasWorktree: true,
-		diffStat: {
-			files: 3,
-			added: 79,
-			deleted: 2,
-			byCategory: [
-				{ category: "source", files: 1, added: 43, deleted: 1 },
-				{ category: "tests", files: 1, added: 35, deleted: 0 },
-				{ category: "docs", files: 1, added: 1, deleted: 1 },
-			],
-		},
-		decision: {
-			summary: "Settle task usage before auto-archive and keep shared turn totals.",
-			rootCause: "Auto-archive deleted task row before usage bucket settled.",
-			verification: [
-				{ name: "Concurrent usage regression", result: "passed", reproducedBeforeFix: true },
-			],
-			noKnownRisks: true,
-			remainingIssues: ["Add invariant note to docs/DESIGN.md"],
-		},
-		state: {
-			forVersion: 2,
-			stage: "ready",
-			checks: [
-				{
-					command: "pnpm typecheck",
-					ok: true,
-					exitCode: 0,
-					durationMs: 900,
-					summary: [{ name: "TypeScript", status: "PASS" }],
-				},
-			],
-			reviewDecision: "required",
-			reviewer: "yu",
-			startedAt: 1,
-			updatedAt: 2,
-		},
-		driftText: "none",
-		reviewerLabel: "Yu",
-		deliverableRelPath: ".pi/steward/teams/default/members/chen/deliverables/t-123.v2.md",
-	});
-
-	expect(card).toContain("[ACCEPT] t-123 · Fix usage loss on archive (Chen · v2)");
-	expect(card).toContain("Root cause");
-	expect(card).toContain("Auto-archive deleted task row before usage bucket settled.");
-	expect(card).toContain("Fix");
-	expect(card).toContain("Settle task usage before auto-archive");
-	expect(card).toContain("3 files +79/-2");
-	expect(card).toContain("Source  1 file   +43/-1");
-	expect(card).toContain("Tests   1 file   +35/-0");
-	expect(card).toContain("Docs    1 file   +1/-1");
-	expect(card).toContain("Repro");
-	expect(card).toContain("reproduced before fix (Concurrent usage regression)");
-	expect(card).toContain("Verify");
-	expect(card).toContain("TypeScript");
-	expect(card).toContain("approved by Yu");
-	expect(card).toContain("Drift");
-	expect(card).toContain("Risks");
-	expect(card).toContain("None known");
-	expect(card).toContain("Follow-up");
-	expect(card).toContain("Add invariant note to docs/DESIGN.md");
-	expect(card).toContain("Ready to merge");
-	expect(card).toContain('finish_task({ taskId: "t-123", merge: true })');
 });
 
 it("formatDeliverWorktreeDiffDetailed populates byCategory stats and tasks.json round-trips deliverableDecision + byCategory", () => {

@@ -49,7 +49,6 @@ export const STRIP_TYPES_MODULES = [
 	"src/tools/pool-schema.ts",
 	"src/tools/wait.ts",
 	"src/tools/workflow-schema.ts",
-	"src/workflow/acceptance.ts",
 	"src/workflow/board-edit.ts",
 	"src/workflow/brief.ts",
 	"src/workflow/clone-seed.ts",

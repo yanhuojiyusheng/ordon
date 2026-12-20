@@ -265,7 +265,6 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 			followUpOf: revTaskId,
 			findingRef: "#1",
 			isolate: true,
-			acceptance: { review: "optional" },
 		});
 		const fix2Res = await rt.createTask("yan", "Fix finding #2: surface friendly CLI reset error", undefined, undefined, {
 			title: "Fix CLI reset error",
@@ -273,7 +272,6 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 			findingRef: "#2",
 			closeSource: true,
 			isolate: true,
-			acceptance: { review: "optional" },
 		});
 		expect(fix2Res.sourceClosed).toBe(true);
 		const fix1Id = fix1Res.taskId;

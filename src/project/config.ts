@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import {
 	DEFAULT_CONFIG,
 	isThinkingLevel,
-	type AcceptancePolicyConfig,
 	type BossDelivery,
 	type MemberRole,
 	type RackConfig,
@@ -11,13 +10,6 @@ import {
 	type StewardLanguage,
 	type ThinkingLevel,
 } from "../team/types.js";
-import {
-	DEFAULT_AUTO_REWORK_MAX_ROUNDS,
-	isAcceptanceReviewMode,
-	MAX_ACCEPTANCE_EXEMPT_GLOBS,
-	MAX_AUTO_REWORK_ROUNDS,
-	type AcceptanceReviewMode,
-} from "../workflow/acceptance.js";
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
@@ -177,20 +169,6 @@ export function mergeRawConfigs(
 		}
 		merged.memberCompaction = combinedMc;
 	}
-	if (isRecord(globalRaw.acceptance) || isRecord(projectRaw.acceptance)) {
-		const baseAcc = isRecord(globalRaw.acceptance) ? globalRaw.acceptance : {};
-		const overAcc = isRecord(projectRaw.acceptance) ? projectRaw.acceptance : {};
-		const combinedAcc: Record<string, unknown> = { ...baseAcc };
-		for (const [field, value] of Object.entries(overAcc)) {
-			if (field === "exemptGlobs" && value === null) {
-				// Keep the null sentinel: pickAcceptance treats an explicit null as clearing the upper layer's exemption.
-				combinedAcc.exemptGlobs = null;
-			} else if (value !== undefined) {
-				combinedAcc[field] = value;
-			}
-		}
-		merged.acceptance = combinedAcc;
-	}
 	if (isRecord(globalRaw.rack) || isRecord(projectRaw.rack)) {
 		const baseRack = isRecord(globalRaw.rack) ? globalRaw.rack : {};
 		const overRack = isRecord(projectRaw.rack) ? projectRaw.rack : {};
@@ -346,54 +324,6 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		};
 	};
 
-	const pickAcceptance = (): AcceptancePolicyConfig => {
-		const rawAcc = isRecord(raw.acceptance) ? raw.acceptance : undefined;
-		const fallback = base.acceptance ?? DEFAULT_CONFIG.acceptance;
-		if (!rawAcc) {
-			return {
-				...fallback,
-				...(fallback.exemptGlobs?.length ? { exemptGlobs: [...fallback.exemptGlobs] } : {}),
-			};
-		}
-		const defaultReview = isAcceptanceReviewMode(rawAcc.defaultReview) ? rawAcc.defaultReview : fallback.defaultReview;
-		const exemptDocsOnly = typeof rawAcc.exemptDocsOnly === "boolean" ? rawAcc.exemptDocsOnly : fallback.exemptDocsOnly;
-		const exemptMaxLines =
-			typeof rawAcc.exemptMaxLines === "number" && Number.isFinite(rawAcc.exemptMaxLines) && rawAcc.exemptMaxLines >= 0
-				? Math.floor(rawAcc.exemptMaxLines)
-				: fallback.exemptMaxLines;
-		const exemptMaxFiles =
-			typeof rawAcc.exemptMaxFiles === "number" && Number.isFinite(rawAcc.exemptMaxFiles) && rawAcc.exemptMaxFiles >= 0
-				? Math.floor(rawAcc.exemptMaxFiles)
-				: fallback.exemptMaxFiles;
-		let exemptGlobs = fallback.exemptGlobs ? [...fallback.exemptGlobs] : undefined;
-		if (rawAcc.exemptGlobs === null) {
-			exemptGlobs = undefined;
-		} else if (Array.isArray(rawAcc.exemptGlobs)) {
-			const cleaned = [
-				...new Set(
-					rawAcc.exemptGlobs
-						.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-						.map((item) => item.trim()),
-				),
-			].slice(0, MAX_ACCEPTANCE_EXEMPT_GLOBS);
-			exemptGlobs = cleaned.length > 0 ? cleaned : undefined;
-		}
-		const defaultAutoReworkMaxRounds =
-			typeof rawAcc.defaultAutoReworkMaxRounds === "number" &&
-			Number.isFinite(rawAcc.defaultAutoReworkMaxRounds) &&
-			rawAcc.defaultAutoReworkMaxRounds >= 0
-				? Math.min(MAX_AUTO_REWORK_ROUNDS, Math.floor(rawAcc.defaultAutoReworkMaxRounds))
-				: (fallback.defaultAutoReworkMaxRounds ?? DEFAULT_AUTO_REWORK_MAX_ROUNDS);
-		return {
-			defaultReview,
-			exemptDocsOnly,
-			exemptMaxLines,
-			exemptMaxFiles,
-			defaultAutoReworkMaxRounds,
-			...(exemptGlobs?.length ? { exemptGlobs } : {}),
-		};
-	};
-
 	const pickRack = (): RackConfig | undefined => {
 		const rawRack = isRecord(raw.rack) ? raw.rack : undefined;
 		const baseEnv = normalizeRackEnvMap(base.rack?.env);
@@ -413,7 +343,6 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 	const managerSkills = pickManagerSkills();
 	const view = pickView();
 	const memberCompaction = pickMemberCompaction();
-	const acceptance = pickAcceptance();
 	const rack = pickRack();
 
 	return {
@@ -442,7 +371,6 @@ export function pickConfig(raw: unknown, path: string, base: StewardConfig = DEF
 		readonlySandbox: typeof raw.readonlySandbox === "boolean" ? raw.readonlySandbox : base.readonlySandbox,
 		cloneInlineTokenLimit: pickNumber("cloneInlineTokenLimit", 1_000, true),
 		memberCompaction,
-		acceptance,
 		...(roleModels ? { roleModels } : {}),
 		...(roleThinking ? { roleThinking } : {}),
 		...(managerModels ? { managerModels } : {}),
@@ -568,14 +496,6 @@ export interface ConfigPatch {
 		triggerRatio?: number;
 		maxTokens?: number | null;
 	};
-	acceptance?: {
-		defaultReview?: AcceptanceReviewMode;
-		exemptDocsOnly?: boolean;
-		exemptMaxLines?: number;
-		exemptMaxFiles?: number;
-		exemptGlobs?: string[] | null;
-		defaultAutoReworkMaxRounds?: number;
-	};
 	view?: {
 		motion?: "on" | "off";
 		ascii?: boolean;
@@ -684,44 +604,6 @@ function applyConfigPatch(
 			prevMc.maxTokens = Math.floor(patch.memberCompaction.maxTokens);
 		}
 		next.memberCompaction = prevMc;
-	}
-
-	if (patch.acceptance) {
-		const prevAcc = isRecord(existing.acceptance) ? { ...existing.acceptance } : {};
-		if (isAcceptanceReviewMode(patch.acceptance.defaultReview)) prevAcc.defaultReview = patch.acceptance.defaultReview;
-		if (typeof patch.acceptance.exemptDocsOnly === "boolean") prevAcc.exemptDocsOnly = patch.acceptance.exemptDocsOnly;
-		if (typeof patch.acceptance.exemptMaxLines === "number" && Number.isFinite(patch.acceptance.exemptMaxLines) && patch.acceptance.exemptMaxLines >= 0) {
-			prevAcc.exemptMaxLines = Math.floor(patch.acceptance.exemptMaxLines);
-		}
-		if (typeof patch.acceptance.exemptMaxFiles === "number" && Number.isFinite(patch.acceptance.exemptMaxFiles) && patch.acceptance.exemptMaxFiles >= 0) {
-			prevAcc.exemptMaxFiles = Math.floor(patch.acceptance.exemptMaxFiles);
-		}
-		if (patch.acceptance.exemptGlobs === null) {
-			if (clearWithNull) prevAcc.exemptGlobs = null;
-			else delete prevAcc.exemptGlobs;
-		} else if (Array.isArray(patch.acceptance.exemptGlobs)) {
-			const cleaned = [
-				...new Set(
-					patch.acceptance.exemptGlobs
-						.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-						.map((item) => item.trim()),
-				),
-			].slice(0, MAX_ACCEPTANCE_EXEMPT_GLOBS);
-			if (cleaned.length > 0) prevAcc.exemptGlobs = cleaned;
-			else if (clearWithNull) prevAcc.exemptGlobs = null;
-			else delete prevAcc.exemptGlobs;
-		}
-		if (
-			typeof patch.acceptance.defaultAutoReworkMaxRounds === "number" &&
-			Number.isFinite(patch.acceptance.defaultAutoReworkMaxRounds) &&
-			patch.acceptance.defaultAutoReworkMaxRounds >= 0
-		) {
-			prevAcc.defaultAutoReworkMaxRounds = Math.min(
-				MAX_AUTO_REWORK_ROUNDS,
-				Math.floor(patch.acceptance.defaultAutoReworkMaxRounds),
-			);
-		}
-		next.acceptance = prevAcc;
 	}
 
 	if (patch.view) {

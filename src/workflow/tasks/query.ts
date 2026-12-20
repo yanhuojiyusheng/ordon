@@ -10,7 +10,6 @@ import { sessionFile } from "../../project/paths.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, departmentOf, isDescendantDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
-import { compactAcceptanceEvidence } from "../acceptance.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { extractTaskGoal, REWORK_SECTION_MARKER, type DismissedFinding } from "../brief.js";
 import { bossVisibleMembers } from "../inject.js";
@@ -249,8 +248,6 @@ export function formatFollowUpTrackingBlock(
 			if (rec.reviewVerdict?.status === "accepted") badge = "pending_review · Review passed";
 			else if (rec.reviewVerdict?.status === "changes_required") badge = "pending_review · Changes Required";
 			else if (rec.reviewVerdict?.status === "gaps_found") badge = "pending_review · Gaps Found";
-			else if (rec.acceptanceState?.stage === "ready") badge = "pending_review · verified ✓";
-			else if (rec.acceptanceState?.stage === "blocked") badge = "pending_review · BLOCKED";
 		}
 		const titlePart = rec.title ? ` (${rec.title})` : "";
 		lines.push(`- ${refLabel}-> ${rec.taskId} (${owner})${titlePart} · ${badge}`);
@@ -382,26 +379,6 @@ export function getTaskTextForHost(
 				: rec.reviewVerdict && (!rec.reviewVerdict.forVersion || !rec.deliverableVersion || rec.reviewVerdict.forVersion === rec.deliverableVersion)
 					? `\nReview verdict: ${rec.reviewVerdict.status} by ${rec.reviewVerdict.reviewerLabel}(${rec.reviewVerdict.reviewer})${rec.reviewVerdict.forVersion ? ` on v${rec.reviewVerdict.forVersion}` : ""}${rec.reviewVerdict.summary ? ` — ${rec.reviewVerdict.summary}` : ""}${rec.reviewVerdict.reportPath ? ` (${rec.reviewVerdict.reportPath})` : ""}`
 					: "";
-			const acceptanceLine = rec.acceptanceState && (!rec.deliverableVersion || rec.acceptanceState.forVersion === rec.deliverableVersion)
-				? (() => {
-						const ev = compactAcceptanceEvidence(rec.acceptanceState);
-						const detailParts = [
-							rec.acceptanceState.stage,
-							...(ev ? [ev] : []),
-							...(rec.acceptanceState.reviewer ? [`reviewer=${rec.acceptanceState.reviewer}`] : []),
-							...(rec.acceptanceState.blockReason ? [`blocked: ${rec.acceptanceState.blockReason}`] : []),
-						];
-						return `\nAcceptance: ${detailParts.join(" · ")}`;
-					})()
-				: rec.acceptance
-					? `\nAcceptance policy: ${[
-							rec.acceptance.checks?.length ? `${rec.acceptance.checks.length} check(s)` : undefined,
-							rec.acceptance.review ? `review=${rec.acceptance.review}` : undefined,
-							rec.acceptance.reviewer ? `reviewer=${rec.acceptance.reviewer}` : undefined,
-						]
-							.filter(Boolean)
-							.join(", ")}`
-					: "";
 			const timelineParts: string[] = [];
 			const effectiveStartedAt = rec.startedAt ?? rec.run?.started?.at;
 			if (effectiveStartedAt) timelineParts.push(`started ${formatDuration(Math.max(0, now - effectiveStartedAt))} ago`);
@@ -439,14 +416,13 @@ export function getTaskTextForHost(
 			const verLedger = readTaskVerification(host.paths, rec.taskId);
 			const verWt = host.worktreeOf(rec.taskId);
 			const verBlockText =
-				verLedger.entries.length > 0 || (rec.acceptance?.checks?.length ?? 0) > 0
+				verLedger.entries.length > 0
 					? formatVerificationBlock({
 							entries: verLedger.entries,
 							liveFingerprint:
 								verWt && existsSync(verWt.path)
 									? computeWorktreeContentFingerprint(verWt.path)
-									: rec.acceptanceState?.contentFingerprint,
-							requiredChecks: rec.acceptance?.checks,
+									: undefined,
 							now,
 						})
 					: "";
@@ -454,7 +430,7 @@ export function getTaskTextForHost(
 			const trackingBlock = formatFollowUpTrackingBlock(host, rec.taskId, rec.dismissedFindings);
 			const last = rec.lastReportText ? `\n\n[LAST REPORT]\n${rec.lastReportText}` : "";
 			const ownerLabel = rec.target === "boss" ? "boss" : host.codenameOf(rec.target);
-			return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${acceptanceLine}${timelineLine}${liveLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${trackingBlock}${last}`;
+			return `[TASK ${rec.taskId}]${titleLine}\nStatus: ${statusLabel}\nOwner: ${ownerLabel}\nAssigner: ${rec.assignerLabel}${parentLine}${reviewOfLine}${followUpOfLine}${depsLine}${reviewStatusLine}${timelineLine}${liveLine}${wt}${deliverableLine}\nReport: ${rec.reportPath}\n\n${rec.text}${reworkBlock}${taskNotesBlock}${planBlock}${verificationBlock}${trackingBlock}${last}`;
 		}
 		const pending = host.pending.get(cleanId);
 		if (pending) {

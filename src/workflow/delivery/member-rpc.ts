@@ -4,7 +4,6 @@ import { authorize, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import { resolvePoolInScope } from "../../team/pool.js";
 import type { Member, Role } from "../../team/types.js";
-import type { AcceptanceIntegrationMode, AcceptanceReviewMode, TaskAcceptanceSpec } from "../acceptance.js";
 import { resolveCreateTaskDefaults } from "../../tools/create-task-schema.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
 import { hasWriteScopeEntries, type DismissedFinding, type WriteScopeEntry } from "../brief.js";
@@ -1252,12 +1251,6 @@ async function delegateSingleTask(
 		closeSource?: boolean;
 		keepSourceOpen?: boolean;
 		dependsOn?: TaskDependency[];
-		acceptance?: TaskAcceptanceSpec;
-		checks?: string[];
-		review?: AcceptanceReviewMode;
-		reviewer?: string;
-		autoRework?: false | number;
-		integration?: AcceptanceIntegrationMode;
 		applyDefaults?: boolean;
 		goal?: string;
 		files?: string[];
@@ -1295,7 +1288,6 @@ async function delegateSingleTask(
 	let effectiveIsolate = item.isolate === true ? true : undefined;
 	let effectiveReadOnly = item.readOnly === true ? true : undefined;
 	const effectiveVerify = item.verify;
-	const effectiveAcceptance = item.acceptance;
 
 	if (item.applyDefaults) {
 		try {
@@ -1329,7 +1321,7 @@ async function delegateSingleTask(
 		}
 	}
 
-	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || effectiveAcceptance || item.files || item.writeScope || item.context || item.boundaries || effectiveVerify || effectiveIsolate || effectiveReadOnly || item.independent || item.contextMode
+	const brief = item.title || item.parentTaskId || reviewOf || followUpOf || findingRef || closeSource || dependsOn || item.files || item.writeScope || item.context || item.boundaries || effectiveVerify || effectiveIsolate || effectiveReadOnly || item.independent || item.contextMode
 		? {
 			...(item.title !== undefined ? { title: item.title } : {}),
 			...(item.parentTaskId?.trim() ? { parentTaskId: item.parentTaskId.trim() } : {}),
@@ -1338,7 +1330,6 @@ async function delegateSingleTask(
 			...(findingRef ? { findingRef } : {}),
 			...(closeSource && !item.applyDefaults ? { closeSource: true } : {}),
 			...(dependsOn ? { dependsOn } : {}),
-			...(effectiveAcceptance ? { acceptance: effectiveAcceptance } : {}),
 			files: item.files,
 			...(item.writeScope !== undefined ? { writeScope: item.writeScope } : {}),
 			context: item.context,

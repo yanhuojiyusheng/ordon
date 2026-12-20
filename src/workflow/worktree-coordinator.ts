@@ -1345,7 +1345,6 @@ export class WorktreeCoordinator {
 				const drift = computeIntegrationDrift({
 					worktreePath: record.path,
 					targetDir: driftTargetDir,
-					...(ledgerRec?.acceptanceState ? { state: ledgerRec.acceptanceState } : {}),
 					...(record.base ? { baseBranch: record.base } : {}),
 					...(ledgerRec?.deliverableTouchedFiles ? { taskFiles: ledgerRec.deliverableTouchedFiles } : {}),
 					...(ledgerRec?.brief?.writeScope ? { writeScope: ledgerRec.brief.writeScope } : {}),

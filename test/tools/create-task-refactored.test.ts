@@ -14,7 +14,6 @@ import {
 } from "../../src/tools/create-task-schema.js";
 import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.js";
 import { createMemberUpdateTaskTool } from "../../src/tools/member/update-task.js";
-import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 
 const cleanupDirs: string[] = [];
@@ -69,15 +68,6 @@ function setupGitRuntime(prefix: string, staff: Array<{ name: string; codename: 
 	);
 	saveTeam(stewardPaths(dir), rt.team);
 	return { dir, rt, bossAnnouncements };
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 5_000, label = "condition"): Promise<void> {
-	const start = Date.now();
-	while (Date.now() - start < timeoutMs) {
-		if (pred()) return;
-		await new Promise((r) => setTimeout(r, 25));
-	}
-	throw new Error(`Timed out waiting for ${label}`);
 }
 
 describe("create_task shorthand parsers", () => {
@@ -153,98 +143,6 @@ describe("create_task shorthand parsers", () => {
 });
 
 describe("create_task runtime behavior after refactor", () => {
-	it("auto-degrades review: auto to ready when no reviewer is hired, while review: required still blocks", async () => {
-		const { dir, rt, bossAnnouncements } = setupGitRuntime("auto-review-no-reviewer", [
-			{ name: "w1", codename: "Ada", role: "worker" },
-		]);
-		const boundDirs = new Map<string, string>();
-		rt.pool.setMemberDir = async (name, nextDir) => {
-			if (nextDir) boundDirs.set(name, nextDir);
-			else boundDirs.delete(name);
-		};
-		let releaseTurn!: () => void;
-		let turnStarted!: () => void;
-		let startedP = new Promise<void>((r) => {
-			turnStarted = r;
-		});
-		const arm = () => {
-			startedP = new Promise<void>((r) => {
-				turnStarted = r;
-			});
-		};
-		rt.pool.runTask = async (member) => {
-			const wtDir = boundDirs.get(member) ?? dir;
-			writeFileSync(join(wtDir, "src/app.ts"), "export const v = 2;\nexport const extra = 1;\n".repeat(40), "utf8");
-			turnStarted();
-			await new Promise<void>((r) => {
-				releaseTurn = r;
-			});
-			return { status: "done", text: "done" };
-		};
-		rt.start();
-
-		// 1) Internal acceptance review: "auto" with no reviewer in team -> degrades gracefully to ready!
-		arm();
-		const resAuto = await rt.createTask("w1", "Implement feature with auto acceptance", undefined, undefined, {
-			isolate: true,
-			acceptance: { review: "auto" },
-		});
-		const autoTaskId = resAuto.taskId;
-		await startedP;
-		expect(rt.worktreeOf(autoTaskId)).toBeTruthy();
-
-		const fields = { summary: "Implemented feature" };
-		const delRes = await rt.handleMemberRpc("w1", {
-			kind: "deliver",
-			requestId: "del-1",
-			generation: 1,
-			taskId: autoTaskId,
-			fields,
-			body: renderDeliverableBody(fields),
-		});
-		expect(delRes.ok).toBe(true);
-		releaseTurn();
-
-		await waitUntil(
-			() => rt.assignedTasks.get(autoTaskId)?.acceptanceState?.stage === "ready",
-			5_000,
-			"auto review graceful degradation",
-		);
-		const autoState = rt.assignedTasks.get(autoTaskId)!.acceptanceState!;
-		expect(autoState.reviewDecision).toBe("exempt");
-		expect(autoState.exemptReason).toContain("no reviewer hired");
-		expect(bossAnnouncements.some((t) => t.includes("[ACCEPT]") && t.includes(autoTaskId))).toBe(true);
-
-		await rt.finishTask("boss", autoTaskId, { outcome: "cancelled" });
-		await rt.settlePending(3_000);
-
-		// 2) Internal acceptance review: "required" with no reviewer -> still blocks with [ACCEPT BLOCKED].
-		arm();
-		const resReq = await rt.createTask("w1", "Strict reviewed change", undefined, undefined, {
-			isolate: true,
-			acceptance: { review: "required" },
-		});
-		const reqTaskId = resReq.taskId;
-		await startedP;
-		const delRes2 = await rt.handleMemberRpc("w1", {
-			kind: "deliver",
-			requestId: "del-2",
-			generation: 1,
-			taskId: reqTaskId,
-			fields,
-			body: renderDeliverableBody(fields),
-		});
-		expect(delRes2.ok).toBe(true);
-		releaseTurn();
-
-		await waitUntil(
-			() => rt.assignedTasks.get(reqTaskId)?.acceptanceState?.stage === "blocked",
-			5_000,
-			"explicit review required block",
-		);
-		expect(rt.assignedTasks.get(reqTaskId)!.acceptanceState!.blockReason).toContain("no reviewer available");
-	});
-
 	it("rewrites relative .pi/steward/... files to main-repo absolute paths on isolated tasks", async () => {
 		const { dir, rt } = setupGitRuntime("isolated-steward-paths", [
 			{ name: "w1", codename: "Ada", role: "worker" },

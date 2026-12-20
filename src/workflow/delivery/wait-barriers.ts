@@ -60,19 +60,6 @@ function isAutoRunnableDependentTask(
 }
 
 /**
- * True when `taskId` is currently making automated progress inside the post-delivery acceptance pipeline
- * (`verifying` checks, `waiting_reviewer`, or `reviewing` via an auto-dispatched reviewer).
- */
-export function isTaskInAcceptancePipeline(host: RuntimeHost, owner: string, taskId: string): boolean {
-	const rec = host.assignedTasks.get(taskId);
-	if (!rec || rec.state !== "pending_review" || !rec.acceptanceState) return false;
-	if (rec.deliverableVersion && rec.acceptanceState.forVersion !== rec.deliverableVersion) return false;
-	const stage = rec.acceptanceState.stage;
-	if (stage !== "verifying" && stage !== "waiting_reviewer" && stage !== "reviewing") return false;
-	return owner === "boss" ? rec.assigner === "boss" || rec.assigner === "user" : rec.assigner === owner;
-}
-
-/**
  * Check whether the boss has anything in flight worth waiting for (in-flight tasks, running `bg_task`s, running/waiting members, pending hire approvals, or a talk sent in this turn).
  * Forbids wait when nothing matching is pending, avoiding an empty timer and useless wake-up loops.
  */
@@ -107,8 +94,7 @@ export function checkBossWaitForHost(
 		requestedTasks?.some(
 			(id) =>
 				waitBarrierOwnedBy("boss", host.pending.get(id)) ||
-				isAutoRunnableDependentTask(host, "boss", id) ||
-				isTaskInAcceptancePipeline(host, "boss", id),
+				isAutoRunnableDependentTask(host, "boss", id),
 		),
 	);
 	const hasOwnRunningBg = Boolean(requestedBgTasks?.some((id) => ownRunningBgIds.has(id)));
@@ -152,7 +138,6 @@ export function checkBossWaitForHost(
 	const hasRunningBg = ownRunningBgIds.size > 0;
 	const hasActiveMember = host.tracker.all().some((s) => s.state === "running" || s.state === "waiting");
 	const hasPendingApproval = Boolean(host.pendingApproval());
-	const hasActiveAcceptance = host.hasActiveAcceptanceForOwner("boss");
 	const hasActiveWorkflow = host.hasActiveWorkflowForOwner?.("boss") === true;
 	const hasWaitingPoolTask = [...host.assignedTasks.values()].some(
 		(rec) => rec.waitingPool === true && (rec.assigner === "boss" || rec.assigner === "user"),
@@ -161,7 +146,6 @@ export function checkBossWaitForHost(
 		host.pending.size > 0 ||
 		awaitingReply ||
 		hasActiveMember ||
-		hasActiveAcceptance ||
 		hasActiveWorkflow ||
 		hasWaitingPoolTask;
 
@@ -198,7 +182,6 @@ export function checkBossWaitForHost(
 		hasRunningBg ||
 		hasActiveMember ||
 		hasPendingApproval ||
-		hasActiveAcceptance ||
 		hasActiveWorkflow ||
 		hasWaitingPoolTask
 	) {
@@ -240,19 +223,12 @@ export function armWaitBarrierForHost(
 	// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight member tasks and running bg_tasks owned by the caller.
 	const ownedByOwner = (id: string) =>
 		waitBarrierOwnedBy(owner, host.pending.get(id)) ||
-		isAutoRunnableDependentTask(host, owner, id) ||
-		isTaskInAcceptancePipeline(host, owner, id);
+		isAutoRunnableDependentTask(host, owner, id);
 	const ownBgIds = new Set(host.runningBgTaskIdsOf(owner));
 	const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
-	const acceptanceOnlyTaskIds: string[] = [];
-	if (!hasExplicitTargets) {
-		for (const rec of host.assignedTasks.values()) {
-			if (isTaskInAcceptancePipeline(host, owner, rec.taskId)) acceptanceOnlyTaskIds.push(rec.taskId);
-		}
-	}
 	const activeTaskIds = hasExplicitTargets
 		? (requestedTasks ?? []).filter(ownedByOwner)
-		: [...new Set([...[...host.pending.keys()].filter(ownedByOwner), ...acceptanceOnlyTaskIds])];
+		: [...host.pending.keys()].filter(ownedByOwner);
 	const activeBgIds = hasExplicitTargets
 		? (requestedBgTasks ?? []).filter((id) => ownBgIds.has(id))
 		: [...ownBgIds];
@@ -296,7 +272,6 @@ export function releaseWaitBarrierForHost(
 				if (ownRunningBg.has(id)) return true;
 				const rec = host.assignedTasks.get(id);
 				if (rec) {
-					if (isTaskInAcceptancePipeline(host, owner, id)) return true;
 					return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
 				}
 				return host.pending.has(id);

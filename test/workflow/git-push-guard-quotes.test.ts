@@ -5,9 +5,9 @@
  */
 
 import { expect, it } from "vitest";
-import { normalizeTaskAcceptanceStrict } from "../../src/workflow/acceptance.ts";
 import { validateBgTaskCommand } from "../../src/workflow/bg-tasks.ts";
 import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
+import { compileWorkflowGraph } from "../../src/workflow/graph-model.ts";
 import { isTrustworthyVerificationCommand } from "../../src/workflow/verification.ts";
 
 it("guard blocks ANSI-C and locale quoted git command names and push subcommands", () => {
@@ -85,9 +85,10 @@ it("guard does not flag ANSI-C or locale quoted words that are not git push comm
 
 it("guarded call sites reject ANSI-C and locale quoted git push bypasses", () => {
 	for (const check of ["git $'push' origin main", '$"git" push origin main', "bash -c \"git \\$'push'\""]) {
-		expect(() => normalizeTaskAcceptanceStrict({ checks: [check] }), `strict check must refuse: ${check}`).toThrow(
-			/cannot run git push/,
-		);
+		expect(
+			() => compileWorkflowGraph({ nodes: { g: { run: [check] } } }, { now: 1 }),
+			`workflow run must refuse: ${check}`,
+		).toThrow(/git push/);
 		const result = validateBgTaskCommand(check);
 		expect(result.ok, `bg_task must refuse: ${check}`).toBe(false);
 		expect(isTrustworthyVerificationCommand(check), `verification must not trust: ${check}`).toBe(false);

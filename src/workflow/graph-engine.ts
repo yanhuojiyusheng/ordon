@@ -29,8 +29,12 @@ import { findMember } from "../team/team.js";
 import type { Member, Team } from "../team/types.js";
 import type { WorkflowToolParams } from "../tools/workflow-schema.js";
 import type { AcceptanceCheckResult } from "./acceptance.js";
-import { resolveTaskDeliveryWorktree } from "./acceptance-pipeline.js";
-import { type AcceptanceRunner, computeIntegrationDrift, runIntegrationCandidateChecks } from "./acceptance-runner.js";
+import {
+	type AcceptanceRunner,
+	computeIntegrationDrift,
+	resolveTaskDeliveryWorktree,
+	runIntegrationCandidateChecks,
+} from "./acceptance-runner.js";
 import type { WriteScopeEntry } from "./brief.js";
 import { type DeliverableVerdict, resolveReviewVerdict } from "./deliverable.js";
 import {
