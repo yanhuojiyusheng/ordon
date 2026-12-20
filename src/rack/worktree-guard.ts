@@ -2585,6 +2585,21 @@ function matchRsyncPathOption(arg: string): DirOptionMatch {
 	return { matched: false };
 }
 
+function matchRsyncRshOption(arg: string): DirOptionMatch {
+	if (arg.startsWith("--")) return matchLongOptionPrefix(arg, "--rsh", 5);
+	if (!arg.startsWith("-") || arg === "-") return { matched: false };
+	for (let i = 1; i < arg.length; i++) {
+		const opt = arg[i]!;
+		if (opt === "e") {
+			const raw = arg.slice(i + 1);
+			if (!raw) return { matched: true, takesNext: true };
+			return { matched: true, value: raw.startsWith("=") ? raw.slice(1) : raw };
+		}
+		if (RSYNC_SHORT_OPTIONS_WITH_ARG.has(opt)) return { matched: false };
+	}
+	return { matched: false };
+}
+
 function isForeignRepoPath(
 	rawPath: string | undefined,
 	currentCwd: string,
@@ -2600,9 +2615,59 @@ function isForeignRepoPath(
 	return isWorktreeOutOfBoundsWritePath(resolved, baseCwd, true, repoRoot, ownWorktreesDir);
 }
 
+function gitSubcommandHasCommandExecutionOption(sub: string, args: string[]): boolean {
+	const lower = sub.toLowerCase();
+	let endOpts = false;
+	for (const arg of args) {
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) break;
+		if (lower === "grep") {
+			if (arg.startsWith("--")) {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (matchLongOptionPrefixName(name, "--open-files-in-pager", 4)) return true;
+			} else if (arg.startsWith("-") && arg !== "-" && /^-[A-Za-z]*O/.test(arg)) {
+				return true;
+			}
+			continue;
+		}
+		if (lower === "log" || lower === "show" || lower === "diff") {
+			if (!arg.startsWith("--")) continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (
+				matchLongOptionPrefixName(name, "--ext-diff", 5) ||
+				matchLongOptionPrefixName(name, "--textconv", 7)
+			) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+function gitHasExternalDiffConfig(rest: string[], subIdx: number): boolean {
+	for (let i = 0; i < subIdx; i++) {
+		const arg = rest[i]!;
+		let pair: string | undefined;
+		if (arg === "-c") pair = rest[i + 1];
+		else if (arg.startsWith("-c") && arg.length > 2) pair = arg.slice(2);
+		if (!pair) continue;
+		const eq = pair.indexOf("=");
+		const key = (eq >= 0 ? pair.slice(0, eq) : pair).trim().toLowerCase();
+		if (key === "diff.external" || /^diff\..+\.textconv$/.test(key)) return true;
+	}
+	return false;
+}
+
 function isReadOnlyGitAction(sub: string | undefined, args: string[]): boolean {
 	if (!sub) return true;
 	const lower = sub.toLowerCase();
+	if (gitSubcommandHasCommandExecutionOption(lower, args)) return false;
 	if (CROSS_WT_GIT_READONLY_SUBCOMMANDS.has(lower)) return true;
 	if (lower === "worktree") {
 		const action = args.find((a) => a && !a.startsWith("-"));
@@ -2827,6 +2892,12 @@ function tokensMutateForeignGit(
 		return true;
 	const subRaw = raw?.slice(subIdx + 1);
 	const loweredSub = sub?.toLowerCase();
+	if (loweredSub && gitSubcommandHasCommandExecutionOption(loweredSub, subArgs)) return true;
+	if (
+		(loweredSub === "log" || loweredSub === "show" || loweredSub === "diff") &&
+		gitHasExternalDiffConfig(rest, subIdx)
+	)
+		return true;
 	if (loweredSub === "archive" || loweredSub === "diff" || loweredSub === "show" || loweredSub === "log" || loweredSub === "format-patch") {
 		const outputTargets = gitOutputOptionTargets(loweredSub, subArgs, subRaw, ctx);
 		if (outputTargets.length > 0) {
@@ -3124,6 +3195,60 @@ function resolveRestForParser(
 	);
 }
 
+function commandProgramIsForeignOrMutates(
+	program: string | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+	depth: number,
+): boolean {
+	if (program === undefined) return true;
+	const trimmed = program.trim();
+	if (!trimmed || trimmed === UNRESOLVED_PATH || trimmed.includes(UNRESOLVED_PATH)) return true;
+	if (
+		containsCrossWorktreeWriteCommandWithContext(
+			trimmed,
+			baseCwd,
+			repoRoot,
+			depth + 1,
+			ownWorktreesDir,
+			undefined,
+			undefined,
+			currentCwd,
+		)
+	)
+		return true;
+	for (const rawToken of (tokenizeSegment(trimmed)[0] ?? []).map((word) => word.text)) {
+		if (!rawToken) continue;
+		let token = rawToken;
+		const eq = token.indexOf("=");
+		if (eq > 0 && (token.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(token))) {
+			token = token.slice(eq + 1);
+		}
+		if (!token || token === UNRESOLVED_PATH || token.includes(UNRESOLVED_PATH)) return true;
+		if (
+			(token.includes("/") || token.includes("\\")) &&
+			isForeignRepoPath(token, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+		)
+			return true;
+	}
+	return false;
+}
+
+function hasUnresolvedOptionWord(
+	rest: readonly string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): boolean {
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg || !arg.startsWith("-") || arg === "-" || arg === "--") continue;
+		if (resolveWordText(raw?.[i], arg, ctx) === undefined) return true;
+	}
+	return false;
+}
+
 function tokensMutateForeignFiles(
 	cmd: string,
 	rest: string[],
@@ -3224,6 +3349,17 @@ function tokensMutateForeignFiles(
 			if (resolved === undefined) return true;
 			fileSeen = true;
 			if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+		return false;
+	}
+	if (cmd === "less" || cmd === "more") {
+		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
+		for (const target of parseLessMoreLogTargets(resolveRestForParser(rest, raw, ctx))) {
+			if (
+				target === UNRESOLVED_PATH ||
+				isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+			)
+				return true;
 		}
 		return false;
 	}
@@ -3550,6 +3686,39 @@ function tokensMutateForeignFiles(
 				if (matchLongOptionPrefix(resolvedArg, "--remove-source-files", 7).matched) {
 					rsyncRemoveSourceFiles = true;
 				}
+				const rsyncRshOpt = matchRsyncRshOption(resolvedArg);
+				if (rsyncRshOpt.matched) {
+					if (rsyncRshOpt.takesNext) {
+						const nextArg = rest[i + 1];
+						if (nextArg === undefined) return true;
+						const nextResolved = resolveWordText(raw?.[i + 1], nextArg, ctx);
+						if (
+							nextResolved === undefined ||
+							commandProgramIsForeignOrMutates(
+								nextResolved,
+								currentCwd,
+								baseCwd,
+								repoRoot,
+								ownWorktreesDir,
+								depth,
+							)
+						)
+							return true;
+						i += 1;
+					} else if (
+						rsyncRshOpt.value !== undefined &&
+						commandProgramIsForeignOrMutates(
+							rsyncRshOpt.value,
+							currentCwd,
+							baseCwd,
+							repoRoot,
+							ownWorktreesDir,
+							depth,
+						)
+					)
+						return true;
+					continue;
+				}
 				const rsyncPathOpt = matchRsyncPathOption(resolvedArg);
 				if (rsyncPathOpt.matched) {
 					if (rsyncPathOpt.takesNext) {
@@ -3755,7 +3924,21 @@ function tokensMutateForeignFiles(
 		return isForeignRepoPath(destination, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
 	}
 	if (cmd === "tar") {
+		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
 		const parsed = parseTarArgs(resolvedRest);
+		for (const program of parsed.commandPrograms) {
+			if (
+				commandProgramIsForeignOrMutates(
+					program,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+					depth,
+				)
+			)
+				return true;
+		}
 		if (parsed.listOnly) return false;
 		if (
 			parsed.dirTargets.some((dir) =>
@@ -3789,11 +3972,46 @@ function tokensMutateForeignFiles(
 		);
 	}
 	if (cmd === "sort") {
-		return parseSortOutputTargets(resolvedRest).some((target) =>
-			isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
+		if (
+			parseSortOutputTargets(resolvedRest).some((target) =>
+				isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+			)
+		)
+			return true;
+		const danger = parseSortDangerTargets(resolvedRest);
+		if (
+			danger.tempTargets.some((target) =>
+				isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+			)
+		)
+			return true;
+		return danger.compressPrograms.some((program) =>
+			commandProgramIsForeignOrMutates(
+				program,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+				depth,
+			),
 		);
 	}
 	if (cmd === "zip") {
+		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
+		for (const program of parseZipUnzipCommands(resolvedRest)) {
+			if (
+				commandProgramIsForeignOrMutates(
+					program,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+					depth,
+				)
+			)
+				return true;
+		}
 		const archive = parseZipArchiveTarget(resolvedRest);
 		return (
 			archive !== undefined &&
@@ -5096,12 +5314,14 @@ function parseTarArgs(rest: string[]): {
 	archiveWriteMode: boolean;
 	dirTargets: string[];
 	fileTargets: string[];
+	commandPrograms: string[];
 } {
 	let list = false;
 	let writeMode = false;
 	let archiveWriteMode = false;
 	const dirTargets: string[] = [];
 	const fileTargets: string[] = [];
+	const commandPrograms: string[] = [];
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (!arg) continue;
@@ -5144,6 +5364,24 @@ function parseTarArgs(rest: string[]): {
 				}
 				continue;
 			}
+			const toCommandOpt = matchLongOptionPrefix(arg, "--to-command", 6);
+			if (toCommandOpt.matched) {
+				if (toCommandOpt.takesNext) {
+					commandPrograms.push(i + 1 < rest.length ? rest[++i]! : UNRESOLVED_PATH);
+				} else if (toCommandOpt.value !== undefined) {
+					commandPrograms.push(toCommandOpt.value);
+				}
+				continue;
+			}
+			const useCompressOpt = matchLongOptionPrefix(arg, "--use-compress-program", 5);
+			if (useCompressOpt.matched) {
+				if (useCompressOpt.takesNext) {
+					commandPrograms.push(i + 1 < rest.length ? rest[++i]! : UNRESOLVED_PATH);
+				} else if (useCompressOpt.value !== undefined) {
+					commandPrograms.push(useCompressOpt.value);
+				}
+				continue;
+			}
 			if (eq < 0 && TAR_LONG_OPTS_WITH_ARG.has(name) && i + 1 < rest.length) i++;
 			continue;
 		}
@@ -5172,6 +5410,16 @@ function parseTarArgs(rest: string[]): {
 				else if (i + 1 < rest.length) fileTargets.push(rest[++i]!);
 				break;
 			}
+			if (opt === "I") {
+				if (oldStyle) {
+					commandPrograms.push(i + 1 < rest.length ? rest[++i]! : UNRESOLVED_PATH);
+					continue;
+				}
+				const attached = arg.slice(j + 1);
+				if (attached) commandPrograms.push(attached.startsWith("=") ? attached.slice(1) : attached);
+				else commandPrograms.push(i + 1 < rest.length ? rest[++i]! : UNRESOLVED_PATH);
+				break;
+			}
 			if (opt === "t") list = true;
 			else if (opt === "x") writeMode = true;
 			else if (opt === "c" || opt === "r" || opt === "u" || opt === "A") {
@@ -5188,7 +5436,7 @@ function parseTarArgs(rest: string[]): {
 			}
 		}
 	}
-	return { listOnly: list && !writeMode, archiveWriteMode, dirTargets, fileTargets };
+	return { listOnly: list && !writeMode, archiveWriteMode, dirTargets, fileTargets, commandPrograms };
 }
 
 /** Parse unzip options enough to know whether `-d` extracts into a directory or the invocation is a read-only listing/test. */
@@ -5323,6 +5571,58 @@ const SORT_LONG_OPTS_WITH_ARG = new Set([
 ]);
 
 /** Parse sort options enough to find `-o`/`--output` targets without mistaking other option arguments for them. */
+function parseSortDangerTargets(rest: string[]): { tempTargets: string[]; compressPrograms: string[] } {
+	const tempTargets: string[] = [];
+	const compressPrograms: string[] = [];
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i += 1) {
+		const arg = rest[i]!;
+		if (!arg || endOpts) continue;
+		if (arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			const tempOpt = matchLongOptionPrefix(arg, "--temporary-directory", 4);
+			if (tempOpt.matched) {
+				if (tempOpt.takesNext) {
+					if (i + 1 < rest.length) tempTargets.push(rest[++i]!);
+					else tempTargets.push(UNRESOLVED_PATH);
+				} else if (tempOpt.value !== undefined) tempTargets.push(tempOpt.value);
+				continue;
+			}
+			const compressOpt = matchLongOptionPrefix(arg, "--compress-program", 6);
+			if (compressOpt.matched) {
+				if (compressOpt.takesNext) {
+					if (i + 1 < rest.length) compressPrograms.push(rest[++i]!);
+					else compressPrograms.push(UNRESOLVED_PATH);
+				} else if (compressOpt.value !== undefined) compressPrograms.push(compressOpt.value);
+				continue;
+			}
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (eq < 0 && SORT_LONG_OPTS_WITH_ARG.has(name) && i + 1 < rest.length) i += 1;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j += 1) {
+			const opt = arg[j]!;
+			if (opt === "T") {
+				const attached = arg.slice(j + 1);
+				if (attached) tempTargets.push(attached.startsWith("=") ? attached.slice(1) : attached);
+				else if (i + 1 < rest.length) tempTargets.push(rest[++i]!);
+				else tempTargets.push(UNRESOLVED_PATH);
+				break;
+			}
+			if (SORT_SHORT_OPTS_WITH_ARG.has(opt)) {
+				if (j === arg.length - 1 && i + 1 < rest.length) i += 1;
+				break;
+			}
+		}
+	}
+	return { tempTargets, compressPrograms };
+}
+
 function parseSortOutputTargets(rest: string[]): string[] {
 	const targets: string[] = [];
 	let endOpts = false;
@@ -5378,12 +5678,17 @@ function parseZipArchiveTarget(rest: string[]): string | undefined {
 			endOpts = true;
 			continue;
 		}
-		if (!endOpts && arg.startsWith("--")) continue;
+		if (!endOpts && arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (matchLongOptionPrefixName(name, "--unzip-command", 5) && eq < 0 && i + 1 < rest.length) i += 1;
+			continue;
+		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
 			let consumesNext = false;
 			for (let j = 1; j < arg.length; j += 1) {
 				const opt = arg[j]!;
-				if (opt === "t" && arg[j + 1] === "t") {
+				if ((opt === "T" || opt === "t") && arg[j + 1] === opt) {
 					consumesNext = j + 2 === arg.length;
 					break;
 				}
@@ -5398,6 +5703,88 @@ function parseZipArchiveTarget(rest: string[]): string | undefined {
 		return arg;
 	}
 	return undefined;
+}
+
+/** Parse zip `-TT`/`--unzip-command` testing commands. */
+function parseZipUnzipCommands(rest: string[]): string[] {
+	const commands: string[] = [];
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (matchLongOptionPrefixName(name, "--unzip-command", 5)) {
+				if (eq >= 0) commands.push(arg.slice(eq + 1));
+				else if (i + 1 < rest.length) commands.push(rest[++i]!);
+				else commands.push(UNRESOLVED_PATH);
+			}
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "T" && arg[j + 1] === "T") {
+				const attached = arg.slice(j + 2);
+				if (attached) commands.push(attached.startsWith("=") ? attached.slice(1) : attached);
+				else if (i + 1 < rest.length) commands.push(rest[++i]!);
+				else commands.push(UNRESOLVED_PATH);
+				break;
+			}
+			if (ZIP_SHORT_OPTS_WITH_ARG.has(opt)) {
+				if (j === arg.length - 1 && i + 1 < rest.length) i += 1;
+				break;
+			}
+		}
+	}
+	return commands;
+}
+
+/** Parse less/more log-file write targets (`-o`, `-O`, `--log-file`, `--LOG-FILE`, including case-insensitive prefixes). */
+function parseLessMoreLogTargets(rest: string[]): string[] {
+	const targets: string[] = [];
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = (eq >= 0 ? arg.slice(0, eq) : arg).toLowerCase();
+			if (name.length >= 5 && "--log-file".startsWith(name)) {
+				if (eq >= 0) targets.push(arg.slice(eq + 1));
+				else if (i + 1 < rest.length) targets.push(rest[++i]!);
+				else targets.push(UNRESOLVED_PATH);
+			}
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "o" || opt === "O") {
+				const attached = arg.slice(j + 1);
+				if (attached) targets.push(attached.startsWith("=") ? attached.slice(1) : attached);
+				else if (i + 1 < rest.length) targets.push(rest[++i]!);
+				else targets.push(UNRESOLVED_PATH);
+				break;
+			}
+			if ("bhjkpPtTxyz".includes(opt)) {
+				if (j === arg.length - 1 && i + 1 < rest.length) i += 1;
+				break;
+			}
+		}
+	}
+	return targets;
 }
 
 const AWK_COMMANDS = new Set(["awk", "gawk", "mawk", "nawk"]);
@@ -5891,7 +6278,15 @@ function awkProgramMutatesForeignPath(
 }
 
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
-	if (cmd === "sort") return parseSortOutputTargets(rest).length === 0;
+	if (cmd === "less" || cmd === "more") return parseLessMoreLogTargets(rest).length === 0;
+	if (cmd === "sort") {
+		const danger = parseSortDangerTargets(rest);
+		return (
+			parseSortOutputTargets(rest).length === 0 &&
+			danger.tempTargets.length === 0 &&
+			danger.compressPrograms.length === 0
+		);
+	}
 	if (cmd === "uniq" || cmd === "xxd") {
 		return (
 			secondPositionalOutputTarget(
@@ -5924,7 +6319,10 @@ function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 			parsed.scripts.every((script) => sedScriptWriteTargets(script.text).length === 0)
 		);
 	}
-	if (cmd === "tar") return parseTarArgs(rest).listOnly;
+	if (cmd === "tar") {
+		const parsed = parseTarArgs(rest);
+		return parsed.listOnly && parsed.commandPrograms.length === 0;
+	}
 	if (cmd === "unzip") return parseUnzipArgs(rest).listOnly;
 	if (cmd === "find") return !rest.some((a) => FIND_WRITE_ACTIONS.has(a));
 	return false;

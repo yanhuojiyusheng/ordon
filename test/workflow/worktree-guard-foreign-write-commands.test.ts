@@ -1280,3 +1280,104 @@ describe("worktree-guard: rsync mutation operands and path options", () => {
 		}
 	});
 });
+
+describe("worktree-guard: command execution, temp-dir, and log-file options", () => {
+	it("blocks foreign sort/git/tar/rsync/zip/less writes and allows safe invocations", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`sort -T "${repo}/tmp" in.txt`,
+			`sort -T"${repo}/tmp" in.txt`,
+			`sort --temporary-directory="${repo}/tmp" in.txt`,
+			`sort --temp "${repo}/tmp" in.txt`,
+			`sort --compress-program="touch ${repo}/x" in.txt`,
+			`sort --comp="${repo}/evil.sh" in.txt`,
+			`sort --compress-program='touch ${repo}/x' in.txt`,
+			`sort --compress-program='sh ${repo}/evil.sh' in.txt`,
+			'sort --compress-program="$UNKNOWN" in.txt',
+			'sort --compress-program=$UNKNOWN in.txt',
+			`git -C "${repo}" grep -O"touch ${repo}/x" pattern`,
+			`git -C "${repo}" grep --open-files-in-pager="touch ${repo}/x" pattern`,
+			`git -C "${repo}" grep --open-files-in-page=cat pattern`,
+			`git -C "${repo}" log --ext-diff`,
+			`git -C "${repo}" log --ext-d`,
+			`git -C "${repo}" show --textconv`,
+			`git -C "${repo}" show --textc`,
+			`git -C "${repo}" diff --ext-diff`,
+			`git -C "${repo}" -c diff.external="touch ${repo}/x" diff`,
+			`git -C "${repo}" -c diff.foo.textconv="touch ${repo}/x" show`,
+			`git grep --open-files-in-pager=cat pattern`,
+			`git log --ext-diff`,
+			`tar -xf local.tar --to-command="touch ${repo}/x"`,
+			`tar -xf local.tar --to-c="sh ${repo}/evil.sh"`,
+			`tar --use-comp="${repo}/evil.sh" -cf out.tar src`,
+			`tar --use-compress-program="touch ${repo}/x" -cf out.tar src`,
+			`tar -cf out.tar -I "touch ${repo}/x" src`,
+			'tar -xf local.tar --to-command="$UNKNOWN"',
+			`rsync -a -e "touch ${repo}/x" src/ host:/dst`,
+			`rsync -a --rsh="sh ${repo}/evil.sh" src/ host:/dst`,
+			`rsync -a --rsh="${repo}/evil.sh" src/ host:/dst`,
+			`rsync -a --rsh "touch ${repo}/x" src/ host:/dst`,
+			'rsync -a -e "$UNKNOWN" src/ host:/dst',
+			`zip -TT "touch ${repo}/x" out.zip file`,
+			`zip -TT"touch ${repo}/x" out.zip file`,
+			`zip --unzip-command="touch ${repo}/x" out.zip file`,
+			`zip --unzip-command "sh ${repo}/evil.sh" out.zip file`,
+			`zip -TT true "${repo}/out.zip" file`,
+			'zip --unzip-command="$UNKNOWN" out.zip file',
+			`less -o "${repo}/log" file`,
+			`less -O"${repo}/log" file`,
+			`less --log-file="${repo}/log" file`,
+			`less --log-f "${repo}/log" file`,
+			`less --LOG-FI="${repo}/log" file`,
+			`more -o "${repo}/log" file`,
+			`more --log-file "${repo}/log" file`,
+			'less -o "$UNKNOWN" file',
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected E20-05 foreign-write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`sort -T tmp in.txt`,
+			`sort --temporary-directory=tmp in.txt`,
+			`sort --compress-program='gzip -c' in.txt`,
+			`sort --compress-program=gzip in.txt`,
+			`git -C "${repo}" grep pattern`,
+			`git -C "${repo}" log --oneline`,
+			`git -C "${repo}" log --oneline --no-ext-diff`,
+			`git -C "${repo}" diff --no-ext-diff`,
+			`git -C "${repo}" grep -o pattern`,
+			`git log --oneline`,
+			`git log --text`,
+			`tar -cf out.tar src`,
+			`tar --use-compress-program=gzip -cf out.tar src`,
+			`tar --to-command=cat -xf local.tar`,
+			`tar --to-command='gzip -c' -xf local.tar`,
+			`rsync -a -e ssh src/ host:/dst`,
+			`rsync -a --rsh 'ssh -p 22' src/ host:/dst`,
+			`rsync -a --rsh=ssh src/ host:/dst`,
+			`rsync -a -e 'gzip -c' src/ host:/dst`,
+			`zip -TT true out.zip file`,
+			`zip --unzip-command true out.zip file`,
+			`zip --unzip-command='gzip -c' out.zip file`,
+			`zip -j out.zip /tmp/in.txt`,
+			`less file`,
+			`less -o out.log file`,
+			`less --log-file=out.log file`,
+			`less --log-f out.log file`,
+			`less --LOG-F out.log file`,
+			`more file`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected E20-05 safe command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
