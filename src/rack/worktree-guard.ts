@@ -2194,21 +2194,7 @@ function tokensMutateForeignFiles(
 		return Boolean(dest && isForeignRepoPath(dest, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	}
 	if (cmd === "sed" || cmd === "perl") {
-		let inPlace = false;
-		const operands: string[] = [];
-		for (let i = 0; i < rest.length; i++) {
-			const arg = rest[i]!;
-			if (arg === "-i" || arg.startsWith("-i") || arg === "--in-place" || arg.startsWith("--in-place=")) {
-				inPlace = true;
-				continue;
-			}
-			if ((arg === "-e" || arg === "-f") && i + 1 < rest.length) {
-				i += 1;
-				continue;
-			}
-			if (arg.startsWith("-")) continue;
-			operands.push(arg);
-		}
+		const { inPlace, operands } = parseSedPerlArgs(cmd, rest);
 		return inPlace && operands.some((arg) => isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	}
 	if (cmd === "patch") {
@@ -2225,9 +2211,60 @@ function tokensMutateForeignFiles(
 	return false;
 }
 
+const SED_SHORT_OPTS_WITH_ARG = new Set(["e", "f", "l"]);
+const PERL_SHORT_OPTS_WITH_ARG = new Set(["e", "E", "F", "I", "M", "m"]);
+const SED_LONG_OPTS_WITH_ARG = new Set(["--expression", "--file", "--line-length"]);
+
+/** Parse sed/perl options enough to detect in-place edits without misreading option arguments as flags. */
+function parseSedPerlArgs(cmd: "sed" | "perl", rest: string[]): { inPlace: boolean; operands: string[] } {
+	let inPlace = false;
+	let endOpts = false;
+	const operands: string[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (endOpts) {
+			operands.push(arg);
+			continue;
+		}
+		if (arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			if (arg === "--in-place" || arg.startsWith("--in-place=")) inPlace = true;
+			else if (cmd === "sed" && SED_LONG_OPTS_WITH_ARG.has(arg) && i + 1 < rest.length) i += 1;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") {
+			// GNU sed permutes options after the script, while Perl stops option parsing at the first operand.
+			if (cmd === "perl") endOpts = true;
+			operands.push(arg);
+			continue;
+		}
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "i") {
+				inPlace = true;
+				// -i may carry an attached backup suffix (e.g. -i.bak or -pi.bak); the rest of the token is not options.
+				break;
+			}
+			const takesArg = cmd === "sed" ? SED_SHORT_OPTS_WITH_ARG.has(opt) : PERL_SHORT_OPTS_WITH_ARG.has(opt);
+			if (takesArg) {
+				if (j === arg.length - 1) i += 1;
+				break;
+			}
+			// These Perl options take only an attached optional argument; the remainder of the cluster is not flags.
+			if (cmd === "perl" && (opt === "x" || opt === "l" || opt === "0" || opt === "C" || opt === "d" || opt === "D" || opt === "V")) {
+				break;
+			}
+		}
+	}
+	return { inPlace, operands };
+}
+
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
-	if (cmd === "sed") return !rest.some((a) => a === "-i" || a.startsWith("-i") || a === "--in-place" || a.startsWith("--in-place="));
+	if (cmd === "sed") return !parseSedPerlArgs("sed", rest).inPlace;
 	if (cmd === "find") return !rest.some((a) => a === "-delete" || a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir");
 	return false;
 }
