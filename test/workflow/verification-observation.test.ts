@@ -39,7 +39,7 @@ it("workflow node verification is recorded under the step taskId and cleared wit
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Ada", role: "worker", department: "" }]);
 	saveTeam(paths, team);
 
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string; error?: string }) => void>();
@@ -55,7 +55,7 @@ it("workflow node verification is recorded under the step taskId and cleared wit
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
 	rt.pool.setMemberDir = async (member, targetDir) => {
-		boundDirs.set(member, targetDir);
+		if (targetDir !== undefined) boundDirs.set(member, targetDir);
 	};
 	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
 	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });

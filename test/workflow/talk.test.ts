@@ -9,7 +9,6 @@ import { buildSampleTeam, rtOf, type TestRuntime } from "./_task-model-fixture.t
 function seedPendingReview(rt: TestRuntime, record: Partial<AssignedTaskRecord> & { taskId: string }): void {
 	rt.tasks.mutateAssignedTasks((tasks, markDirty) => {
 		tasks.set(record.taskId, {
-			taskId: record.taskId,
 			target: "w1",
 			assigner: "boss",
 			assignerLabel: "boss",
