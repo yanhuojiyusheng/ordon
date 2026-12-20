@@ -271,3 +271,35 @@ describe("worktree-guard: variable-expanded cross-worktree writes", () => {
 		}
 	});
 });
+
+describe("worktree-guard: expanded command heads", () => {
+	it("blocks foreign writes behind expanded command heads while allowing safe reads and own-worktree commands", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`$(which git) -C "${repo}" reset --hard`,
+			`$(echo touch) "${repo}/x"`,
+			`TOUCH=touch; $TOUCH "${repo}/y"`,
+			`\`echo rm\` -f "${repo}/README.md"`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected expanded-head foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`$(echo ls)`,
+			`$(echo echo) hi`,
+			`TOUCH=touch; $TOUCH local.txt`,
+			`$HOME/bin/rg pattern src/`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected expanded-head safe command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

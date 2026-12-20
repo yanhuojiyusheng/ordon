@@ -750,6 +750,13 @@ interface ShellWord {
 	redirectOperator?: boolean;
 }
 
+interface ExpandedHeadInfo {
+	word: ShellWord;
+	fallback: string;
+	args: string[];
+	rawArgs: readonly ShellWord[];
+}
+
 function tokenizeSegment(segment: string): ShellWord[][] {
 	const words: ShellWord[] = [];
 	const folded: ShellWord[] = [];
@@ -938,10 +945,22 @@ function commandHeadIndex(
 	tokens: string[],
 	stopAtEnv: boolean,
 	raw?: readonly ShellWord[],
-	probe?: { expanded: boolean },
+	probe?: { expanded: boolean; expandedHead?: ExpandedHeadInfo },
 ): number {
 	const wordHasExpandedBasename = (word: ShellWord | undefined): boolean =>
 		Boolean(word && (word.basenameExpanded ?? word.expanded));
+	const recordExpandedHead = (idx: number): void => {
+		if (!probe) return;
+		probe.expanded = true;
+		if (!probe.expandedHead && raw?.[idx]) {
+			probe.expandedHead = {
+				word: raw[idx]!,
+				fallback: tokens[idx] ?? "",
+				args: tokens.slice(idx + 1),
+				rawArgs: raw.slice(idx + 1),
+			};
+		}
+	};
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
@@ -949,7 +968,7 @@ function commandHeadIndex(
 		if (!tok || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
 			// An unquoted expansion that folded to an empty command-head slot (`$BIN stash`) may be any binary, so
 			// the following words must still be checked for dangerous subcommands.
-			if (!tok && wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
+			if (!tok && wordHasExpandedBasename(raw?.[idx])) recordExpandedHead(idx);
 			idx++;
 			continue;
 		}
@@ -961,7 +980,7 @@ function commandHeadIndex(
 		const base = commandBasename(tok);
 		if (stopAtEnv && base === "env") return idx;
 		if (TRANSPARENT_WRAPPERS.has(base)) {
-			if (wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
+			if (wordHasExpandedBasename(raw?.[idx])) recordExpandedHead(idx);
 			idx++;
 			// Skip the wrapper command's own options (plus timeout's duration argument).
 			while (idx < tokens.length) {
@@ -988,7 +1007,7 @@ function commandHeadIndex(
 			}
 			continue;
 		}
-		if (wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
+		if (wordHasExpandedBasename(raw?.[idx])) recordExpandedHead(idx);
 		break;
 	}
 	return idx;
@@ -1265,6 +1284,7 @@ function inspectShellCommand(
 		segment?: string,
 		headExpanded?: boolean,
 		ctx?: ShellVarContext,
+		expandedHead?: ExpandedHeadInfo,
 	) => boolean,
 	baseCwd?: string,
 	sharedState?: ShellInspectState,
@@ -1298,7 +1318,7 @@ function inspectShellCommand(
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
 				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd)) return true;
 			}
-			const headProbe = { expanded: false };
+			const headProbe: { expanded: boolean; expandedHead?: ExpandedHeadInfo } = { expanded: false };
 			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
 			if (!unwrapped) continue;
 			const { cmd, rest } = unwrapped;
@@ -1412,7 +1432,7 @@ function inspectShellCommand(
 					i = end;
 				}
 			}
-			if (matcher(cmd, rest, commandPrefixEnv(tokens), commandCwd, raw, segment, headProbe.expanded, commandCtx)) {
+			if (matcher(cmd, rest, commandPrefixEnv(tokens), commandCwd, raw, segment, headProbe.expanded, commandCtx, headProbe.expandedHead)) {
 				return true;
 			}
 		}
@@ -3679,6 +3699,34 @@ export function containsCrossWorktreeWriteCommand(
 	return containsCrossWorktreeWriteCommandWithContext(command, baseCwd, repoRoot, depth, ownWorktreesDir);
 }
 
+function hasForeignRepoPathArgument(
+	args: readonly string[],
+	rawArgs: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i] ?? "";
+		const resolved = resolveWordText(rawArgs?.[i], arg, ctx) ?? UNRESOLVED_PATH;
+		if (!resolved) continue;
+		if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		const candidates: string[] = [];
+		if (resolved.startsWith("-C") && resolved.length > 2) candidates.push(resolved.slice(2));
+		if (resolved.startsWith("-")) {
+			const eq = resolved.indexOf("=");
+			if (eq >= 0) candidates.push(resolved.slice(eq + 1));
+		}
+		if (resolved.length > 2 && /^-[A-Za-z]/.test(resolved)) candidates.push(resolved.slice(2));
+		for (const candidate of candidates) {
+			if (isForeignRepoPath(candidate, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+	}
+	return false;
+}
+
 function containsCrossWorktreeWriteCommandWithContext(
 	command: string,
 	baseCwd: string,
@@ -3694,13 +3742,50 @@ function containsCrossWorktreeWriteCommandWithContext(
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, raw, segment, _headExpanded, ctx) => {
+		(cmd, rest, env, cwd, raw, segment, headExpanded, ctx, expandedHead) => {
 			const segmentEnv = mergePrefixEnv(initialEnv, env);
 			const effectiveCwd = cwd ?? baseCwd;
+			let effectiveCmd = cmd;
+			let effectiveRest = rest;
+			let effectiveRaw = raw;
+			if (headExpanded && expandedHead) {
+				const resolvedHead = ctx ? resolveWordText(expandedHead.word, expandedHead.fallback, ctx) : undefined;
+				if (resolvedHead && resolvedHead.trim()) {
+					effectiveCmd = commandBasename(resolvedHead);
+					effectiveRest = expandedHead.args;
+					effectiveRaw = expandedHead.rawArgs;
+				} else if (
+					hasForeignRepoPathArgument(
+						expandedHead.args,
+						expandedHead.rawArgs,
+						ctx,
+						effectiveCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)
+				) {
+					return true;
+				}
+			} else if (
+				headExpanded &&
+				hasForeignRepoPathArgument(
+					[cmd, ...rest],
+					raw,
+					ctx,
+					effectiveCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			) {
+				return true;
+			}
 			if (effectiveCwd === CWD_UNKNOWN) {
-				if (hasUnknownCwdWriteRedirect(segment, rest, raw, ctx)) return true;
-				if (cmd === "git" || cmd === "git.exe") return !isReadOnlyGitCommandForUnknownCwd(rest, raw, ctx);
-				return !isForeignCwdReadOnlyCmd(cmd, rest);
+				if (hasUnknownCwdWriteRedirect(segment, effectiveRest, effectiveRaw, ctx)) return true;
+				if (effectiveCmd === "git" || effectiveCmd === "git.exe")
+					return !isReadOnlyGitCommandForUnknownCwd(effectiveRest, effectiveRaw, ctx);
+				return !isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest);
 			}
 			const detect = (
 				innerCmd: string,
@@ -3745,7 +3830,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 				);
 			};
 			if (
-				detect(cmd, rest, raw, undefined, effectiveCwd, segment, undefined, ctx)
+				detect(effectiveCmd, effectiveRest, effectiveRaw, undefined, effectiveCwd, segment, undefined, ctx)
 			)
 				return true;
 			if (
@@ -3759,14 +3844,14 @@ function containsCrossWorktreeWriteCommandWithContext(
 				)
 			) {
 				if (
-					cmd !== "git" &&
-					cmd !== "git.exe" &&
-					!isForeignCwdReadOnlyCmd(cmd, rest)
+					effectiveCmd !== "git" &&
+					effectiveCmd !== "git.exe" &&
+					!isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest)
 				)
 					return true;
 			}
-			if (isForeignCwdReadOnlyCmd(cmd, rest)) return false;
-			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, detect);
+			if (isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest)) return false;
+			return scanLauncherWordStarts(effectiveCmd, effectiveRest, effectiveRaw, cwd, depth, detect);
 		},
 		initialCwd ?? baseCwd,
 	);
