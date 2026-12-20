@@ -158,6 +158,14 @@ it("worktree-guard: pwsh/powershell use dedicated option parsing for prefixes an
 		"pwsh -settings /tmp/s.json -c git stash",
 		"pwsh -CustomPipeName pipe1 -Command 'git stash'",
 		"pwsh -cus pipe1 -c git stash",
+		"powershell -Version 2.0 -Command 'git stash'",
+		"powershell -version 2.0 -command 'git stash'",
+		"powershell -ver 2.0 -Command 'git stash'",
+		"powershell -v 2.0 -Command 'git stash'",
+		"powershell -PSConsoleFile x.psc1 -Command 'git stash'",
+		"powershell -psconsolefile x.psc1 -command 'git stash'",
+		"powershell -psc x.psc1 -Command 'git stash'",
+		"powershell -ps x.psc1 -Command 'git stash'",
 	];
 	for (const command of stashCommands) {
 		expect(containsGitStashCommand(command), `stash must block: ${command}`).toBe(true);
@@ -177,6 +185,8 @@ it("worktree-guard: pwsh/powershell use dedicated option parsing for prefixes an
 		"pwsh -WindowStyle Hidden -WorkingDirectory /tmp -Command 'git status'",
 		"pwsh -File script.ps1",
 		"pwsh -NoProfile",
+		"powershell -Version 2.0 -Command 'git status'",
+		"powershell -PSConsoleFile x.psc1 -Command 'git status'",
 	]) {
 		expect(containsGitStashCommand(command), `must not misblock stash: ${command}`).toBe(false);
 		expect(containsWorktreeDepInstallCommand(command), `must not misblock install: ${command}`).toBe(false);
@@ -189,11 +199,55 @@ it("worktree-guard: zsh --emulate value and POSIX long single-dash options are p
 	expect(containsWorktreeDepInstallCommand("zsh --emulate sh -c 'pnpm install'"), "zsh --emulate install must block").toBe(
 		true,
 	);
-	// PowerShell-style long single-dash options are not POSIX short clusters: no false command-flag classification.
-	expect(containsGitStashCommand("bash -NoProfile -c 'git status'"), "long single-dash option must not block status").toBe(false);
-	expect(containsGitStashCommand("bash -ExecutionPolicy Bypass -c 'git stash'"), "long single-dash option is not a POSIX cluster").toBe(
-		false,
-	);
-	// Real uppercase POSIX short flags still combine with `c` (`-C` noclobber).
-	expect(containsGitStashCommand("bash -Cc 'git stash'"), "uppercase short flag cluster with -c must block").toBe(true);
+	// Real uppercase POSIX short flags still combine with `c` (`-C` noclobber, `-Ec`/`-Bc`/`-Hc`/`-Pc`/`-Tc`).
+	for (const command of [
+		"bash -Cc 'git stash'",
+		"bash -Ec 'git stash'",
+		"bash -Bc 'git stash'",
+		"bash -Hc 'git stash'",
+		"bash -Pc 'git stash'",
+		"bash -Tc 'git stash'",
+		"zsh -Ec 'git stash'",
+		"zsh -Pc 'git stash'",
+	]) {
+		expect(containsGitStashCommand(command), `uppercase short flag cluster with -c must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash -Cc 'git status'",
+		"bash -Ec 'git status'",
+		"bash -Bc 'echo ok'",
+		"bash -Hc 'git status'",
+		"bash -Pc 'pnpm test'",
+		"bash -Tc 'git status'",
+		"zsh -Ec 'git status'",
+	]) {
+		expect(containsGitStashCommand(command), `uppercase short flag cluster with -c stays allowed: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `uppercase short flag cluster with -c stays allowed: ${command}`).toBe(false);
+	}
+	// Uppercase short clusters containing `o`/`O` consume their following value option word.
+	for (const command of [
+		"bash -Eo pipefail -c 'git stash'",
+		"bash -Ho pipefail -c 'git stash'",
+		"bash -Bo pipefail -c 'git stash'",
+		"bash -OE extglob -c 'git stash'",
+		"zsh -Eo pipefail -c 'git stash'",
+		"zsh -OE extglob -c 'git stash'",
+	]) {
+		expect(containsGitStashCommand(command), `uppercase value cluster must block stash: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash -Eo pipefail -c 'git status'",
+		"bash -Ho pipefail -c 'echo ok'",
+		"bash -Bo pipefail -c 'pnpm test'",
+		"bash -OE extglob -c 'git status'",
+		"zsh -Eo pipefail -c 'git status'",
+		"zsh -OE extglob -c 'echo ok'",
+	]) {
+		expect(containsGitStashCommand(command), `uppercase value cluster stays allowed: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `uppercase value cluster stays allowed: ${command}`).toBe(false);
+	}
+	// `-Ec` (and similar uppercase clusters) inside a `-c` payload keeps sleep detection working.
+	expect(isPureSleepCommand("bash -Ec 'sleep 30'"), "uppercase `-Ec` sleep payload must be detected").toBe(true);
+	expect(isPureSleepCommand("bash -Eo pipefail -c 'sleep 30'"), "uppercase `-Eo` cluster sleep payload must be detected").toBe(true);
+	expect(isPureSleepCommand("bash -Ec 'echo ok'"), "uppercase `-Ec` non-sleep payload stays allowed").toBe(false);
 });

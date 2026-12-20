@@ -264,11 +264,11 @@ const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
 
 /**
- * Short-option cluster that hands a shell its payload (`-c`, `+c`, combined forms such as `-lc`/`-cl`/`+lc`/`+Oc`): the next
- * word is a command line, not an operand. Only lowercase short-option letters plus the short `-O`/`-C` option letters are
- * accepted, so long single-dash options such as `-NoProfile`/`-Command` are never mistaken for a command-flag cluster.
+ * Short-option cluster that hands a shell its payload (`-c`, `+c`, combined forms such as `-lc`/`-cl`/`+lc`/`-Ec`/`-Tc`):
+ * the next word is a command line, not an operand. Any ASCII letter may appear in a POSIX short-option cluster;
+ * PowerShell's long single-dash options (`-NoProfile`/`-Command`) are routed to `parsePwshArgs` instead.
  */
-const SHELL_COMMAND_FLAG = /^[+-][a-zCO]*c[a-zCO]*$/;
+const SHELL_COMMAND_FLAG = /^[+-][A-Za-z]*c[A-Za-z]*$/;
 
 /** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`, `zsh --emulate sh`); the value is not a script. */
 const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt", "--emulate"]);
@@ -325,7 +325,7 @@ function isPwshFlagOption(name: string): boolean {
 	);
 }
 
-/** PowerShell value-taking options (`-ExecutionPolicy`/`-ex`/`-ep`, `-WindowStyle`/`-w`, …), case-insensitive prefixes/aliases. */
+/** PowerShell value-taking options (`-ExecutionPolicy`/`-ex`/`-ep`, `-WindowStyle`/`-w`, `-Version`/`-v`, `-PSConsoleFile`/`-ps`, …), case-insensitive prefixes/aliases. */
 function isPwshValueOption(name: string): boolean {
 	return (
 		name === "ep" ||
@@ -342,7 +342,11 @@ function isPwshValueOption(name: string): boolean {
 		(name.length >= 2 && "outputformat".startsWith(name)) ||
 		(name.length >= 3 && "settingsfile".startsWith(name)) ||
 		name === "cus" ||
-		(name.length >= 4 && "custompipename".startsWith(name))
+		(name.length >= 4 && "custompipename".startsWith(name)) ||
+		// No other PowerShell option starts with `v`, so `-v`/`-ver`/… uniquely prefix `version`.
+		(name.length >= 1 && "version".startsWith(name)) ||
+		// `-ps`/`-psc`/… prefix `psconsolefile`; the bare `-p` stays unmatched to avoid ambiguous short prefixes.
+		(name.length >= 2 && "psconsolefile".startsWith(name))
 	);
 }
 
@@ -421,8 +425,8 @@ function parseShellArgs(rest: string[], shellCmd = "", raw?: readonly ShellWord[
 			if (SHELL_COMMAND_FLAG.test(word)) sawCommandFlag = true;
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
 			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`, `--emulate sh`): the value is not an operand (nor a `-c` flag).
-			// A POSIX short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`).
-			const shortClusterTakesValue = /^[+-][a-z]*[oO][a-z]*$/.test(word);
+			// A POSIX short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`, `-Eo pipefail`).
+			const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word);
 			if (SHELL_OPTS_WITH_VALUE.has(optionName) || shortClusterTakesValue) {
 				if (!word.includes("=")) i++;
 			}
