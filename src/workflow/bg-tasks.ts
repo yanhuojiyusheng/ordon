@@ -39,7 +39,11 @@ export const BG_TASK_MAX_TAIL_LINES = 200;
 /** Tail excerpt included inline on failed/timed-out completion receipts. */
 export const BG_TASK_FAILURE_TAIL_LINES = 25;
 export const BG_TASK_FAILURE_TAIL_MAX_CHARS = 1800;
+/** Maximum failing test/check titles listed inline on failed/timed-out `bg_task` receipts and `status` output. */
+export const BG_TASK_MAX_FAILURE_ITEMS = 10;
 
+const BG_TASK_MAX_TRACKED_FAILURES = 100;
+const BG_TASK_FAILURE_ITEM_MAX_CHARS = 160;
 const ROLLING_MEMORY_LINES = 400;
 const ROLLING_SUMMARY_MAX_CHARS = 64 * 1024;
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
@@ -143,6 +147,7 @@ interface InternalBgTask extends BgTaskView {
 	partialStderr: string;
 	tailLines: string[];
 	summaryBuffer: string;
+	failures: BgFailureCollector;
 	settled: boolean;
 	cancelledReason?: string;
 }
@@ -380,6 +385,140 @@ export function extractBgCheckSummary(rawOutput: string, exitCode: number | null
 	}
 
 	return entries;
+}
+
+/**
+ * Match a single redacted output line against standard multi-runner failure headers
+ * (Vitest/Jest `FAIL ...`, Jest `● ...`, Pytest `FAILED ...`, Go `--- FAIL: ...`,
+ * Cargo `test ... FAILED`, Node `--test` `✖ ...`, TypeScript `error TS...`, `check:docs` `FAIL ...`).
+ */
+function matchBgFailureLine(safeRawLine: string): { text: string; detail: boolean } | undefined {
+	const clean = stripAnsi(safeRawLine).trim();
+	if (!clean) return undefined;
+
+	const failMatch = /^FAIL\s+(.+)$/.exec(clean);
+	if (failMatch) {
+		const body = failMatch[1]!.trim();
+		if (!body || /^\(\d+/.test(body) || /^[-─⎯=]+$/.test(body)) return undefined;
+		const normalized = body.replace(/\s+/g, " ");
+		const detail = normalized.includes(" > ") || normalized.includes(" [ ") || normalized.includes(": ");
+		return { text: clipText(`FAIL ${normalized}`, BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail };
+	}
+
+	const jestBullet = /^●\s+(.+)$/.exec(clean);
+	if (jestBullet) {
+		const body = jestBullet[1]!.trim().replace(/\s+/g, " ");
+		if (!body) return undefined;
+		return { text: clipText(`● ${body}`, BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail: true };
+	}
+
+	const pytestFail = /^FAILED\s+(\S+)(?:\s+-\s+(.*))?$/.exec(clean);
+	if (pytestFail) {
+		const head = pytestFail[1]!;
+		if (/^\(\d+/.test(head)) return undefined;
+		const reason = pytestFail[2]?.trim();
+		const combined = (reason ? `FAILED ${head} - ${reason}` : `FAILED ${head}`).replace(/\s+/g, " ");
+		return { text: clipText(combined, BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail: true };
+	}
+
+	const goFail = /^---\s+FAIL:\s+(.+?)(?:\s+\([^)]*\))?$/.exec(clean);
+	if (goFail) {
+		const body = goFail[1]!.trim().replace(/\s+/g, " ");
+		if (!body) return undefined;
+		return { text: clipText(`FAIL ${body}`, BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail: true };
+	}
+
+	const cargoFail = /^test\s+(\S+)\s+\.\.\.\s+FAILED$/.exec(clean);
+	if (cargoFail) {
+		return { text: clipText(`FAIL ${cargoFail[1]!}`, BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail: true };
+	}
+
+	const nodeFail = /^✖\s+(.+?)(?:\s+\([^)]*\))?$/.exec(clean);
+	if (nodeFail) {
+		const body = nodeFail[1]!.trim().replace(/\s+/g, " ");
+		if (!body || /^failing tests:?$/i.test(body) || /^\d+\s+failed\b/i.test(body)) return undefined;
+		return { text: clipText(`FAIL ${body}`, BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail: true };
+	}
+
+	const tsFail = /^(\S+(?:\(\d+,\d+\)|:\d+:\d+)(?:\s*-\s*|\s*:\s*)error TS\d+:.+)$/.exec(clean);
+	if (tsFail) {
+		return { text: clipText(tsFail[1]!.replace(/\s+/g, " "), BG_TASK_FAILURE_ITEM_MAX_CHARS, "…"), detail: true };
+	}
+
+	return undefined;
+}
+
+class BgFailureCollector {
+	private readonly detailItems: string[] = [];
+	private readonly detailSeen = new Set<string>();
+	private detailOverflow = 0;
+	private readonly coarseItems: string[] = [];
+	private readonly coarseSeen = new Set<string>();
+	private coarseOverflow = 0;
+
+	ingest(safeLine: string): void {
+		const hit = matchBgFailureLine(safeLine);
+		if (!hit) return;
+		if (hit.detail) {
+			if (this.detailSeen.has(hit.text)) return;
+			this.detailSeen.add(hit.text);
+			if (this.detailItems.length < BG_TASK_MAX_TRACKED_FAILURES) {
+				this.detailItems.push(hit.text);
+			} else {
+				this.detailOverflow += 1;
+			}
+			return;
+		}
+		if (this.coarseSeen.has(hit.text)) return;
+		this.coarseSeen.add(hit.text);
+		if (this.coarseItems.length < BG_TASK_MAX_TRACKED_FAILURES) {
+			this.coarseItems.push(hit.text);
+		} else {
+			this.coarseOverflow += 1;
+		}
+	}
+
+	snapshot(limit = BG_TASK_MAX_FAILURE_ITEMS): { items: string[]; total: number } {
+		const bounded = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : BG_TASK_MAX_FAILURE_ITEMS;
+		if (this.detailItems.length > 0) {
+			return {
+				items: this.detailItems.slice(0, bounded),
+				total: this.detailItems.length + this.detailOverflow,
+			};
+		}
+		return {
+			items: this.coarseItems.slice(0, bounded),
+			total: this.coarseItems.length + this.coarseOverflow,
+		};
+	}
+}
+
+/**
+ * Extract deduplicated failing test/check titles across standard runners (Vitest, Jest, Pytest, Go,
+ * Cargo, Node test runner, TypeScript, `check:docs`), returning up to `limit` items plus total count.
+ */
+export function extractBgFailureItems(
+	rawOutput: string,
+	limit = BG_TASK_MAX_FAILURE_ITEMS,
+): { items: string[]; total: number } {
+	const collector = new BgFailureCollector();
+	for (const line of rawOutput.split(/\r?\n/)) {
+		collector.ingest(redactCommandSecrets(line));
+	}
+	return collector.snapshot(limit);
+}
+
+function formatFailureItemsLines(collected: { items: string[]; total: number }): string[] {
+	if (collected.items.length === 0) return [];
+	const lines = [`[failures (${collected.total})]`];
+	for (const item of collected.items) {
+		lines.push(`- ${item}`);
+	}
+	const hidden = collected.total - collected.items.length;
+	if (hidden > 0) {
+		lines.push(`- … +${hidden} more (see full log)`);
+	}
+	return lines;
 }
 
 function formatSummaryTable(entries: readonly BgTaskSummaryEntry[]): string[] {
@@ -712,6 +851,7 @@ export class BgTaskManager {
 			partialStderr: "",
 			tailLines: [],
 			summaryBuffer: "",
+			failures: new BgFailureCollector(),
 			settled: false,
 		};
 
@@ -791,6 +931,7 @@ export class BgTaskManager {
 
 	private recordOutputLine(task: InternalBgTask, rawLine: string): void {
 		const safeLine = redactCommandSecrets(rawLine);
+		task.failures.ingest(safeLine);
 		task.tailLines.push(safeLine);
 		if (task.tailLines.length > ROLLING_MEMORY_LINES) {
 			task.tailLines.splice(0, task.tailLines.length - ROLLING_MEMORY_LINES);
@@ -913,6 +1054,14 @@ export class BgTaskManager {
 			lines.push(...formatSummaryTable(summaryEntries));
 		}
 
+		if (task.status !== "passed") {
+			const failureLines = formatFailureItemsLines(task.failures.snapshot(BG_TASK_MAX_FAILURE_ITEMS));
+			if (failureLines.length > 0) {
+				lines.push("");
+				lines.push(...failureLines);
+			}
+		}
+
 		const commitLines = formatCommitVerificationLines(view);
 		if (commitLines.length > 0) {
 			lines.push("");
@@ -1022,6 +1171,14 @@ export class BgTaskManager {
 		if (summaryEntries.length > 0) {
 			lines.push("");
 			lines.push(...formatSummaryTable(summaryEntries));
+		}
+
+		if (task.status === "failed" || task.status === "timed_out") {
+			const failureLines = formatFailureItemsLines(task.failures.snapshot(BG_TASK_MAX_FAILURE_ITEMS));
+			if (failureLines.length > 0) {
+				lines.push("");
+				lines.push(...failureLines);
+			}
 		}
 
 		const commitLines = formatCommitVerificationLines(view, live);

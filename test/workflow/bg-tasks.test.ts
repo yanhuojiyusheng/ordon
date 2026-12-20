@@ -13,8 +13,10 @@ import { createMemberBgTaskTool } from "../../src/tools/member/bg-task.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import {
 	BG_TASK_MAX_CONCURRENT_PER_OWNER,
+	BG_TASK_MAX_FAILURE_ITEMS,
 	BgTaskManager,
 	extractBgCheckSummary,
+	extractBgFailureItems,
 	validateBgTaskCommand,
 } from "../../src/workflow/bg-tasks.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -572,5 +574,90 @@ it("independent BgTaskManager instances sharing a team logsDir never truncate ea
 	} finally {
 		m1.cancelAll("test cleanup");
 		m2.cancelAll("test cleanup");
+	}
+});
+
+it("extractBgFailureItems collects deduplicated failing titles across runners, caps at 10, and redacts secrets", () => {
+	const vitestColored = Array.from({ length: 12 }, (_, idx) =>
+		`\x1b[31m FAIL \x1b[39m test/workflow/case-${idx + 1}.test.ts > suite > fails item ${idx + 1}`,
+	);
+	vitestColored.push(" FAIL  test/workflow/case-1.test.ts > suite > fails item 1"); // duplicate
+	vitestColored.push(" FAIL  test/workflow/case-1.test.ts"); // coarse file banner suppressed by detail items
+	const parsedVitest = extractBgFailureItems(vitestColored.join("\n"));
+	expect(parsedVitest.total).toBe(12);
+	expect(parsedVitest.items).toHaveLength(BG_TASK_MAX_FAILURE_ITEMS);
+	expect(parsedVitest.items[0]).toBe("FAIL test/workflow/case-1.test.ts > suite > fails item 1");
+	expect(parsedVitest.items[9]).toBe("FAIL test/workflow/case-10.test.ts > suite > fails item 10");
+
+	const multiRunner = [
+		"FAIL src/auth.test.ts",
+		"  ● Auth > rejects expired token",
+		"FAILED tests/test_auth.py::test_login - AssertionError: bad status",
+		"--- FAIL: TestAuthLogin (0.01s)",
+		"FAIL\tgithub.com/org/pkg\t0.012s",
+		"test auth::tests::rejects_expired ... FAILED",
+		"src/app.ts(14,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+		"FAIL  docs-contract: mismatch with token=ghp_1234567890abcdef1234567890abcdef1234",
+	].join("\n");
+	const parsedMulti = extractBgFailureItems(multiRunner);
+	expect(parsedMulti.items).toEqual([
+		"● Auth > rejects expired token",
+		"FAILED tests/test_auth.py::test_login - AssertionError: bad status",
+		"FAIL TestAuthLogin",
+		"FAIL auth::tests::rejects_expired",
+		"src/app.ts(14,5): error TS2322: Type 'string' is not assignable to type 'number'.",
+		"FAIL docs-contract: mismatch with token=[REDACTED]",
+	]);
+	expect(parsedMulti.items.join("\n")).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+});
+
+it("failed bg_task completion receipt and status list all failing test titles even when earlier failures scroll past tail output", async () => {
+	const dir = freshGitRepo("bg-failure-titles");
+	const paths = stewardPaths(dir);
+	const receipts: string[] = [];
+	const manager = new BgTaskManager(paths, (event) => receipts.push(event.receiptText));
+
+	// Emit 5 Vitest-style failures with 30 lines of stack noise after each so failures #1..#4 scroll past the 25-line tail.
+	const script = [
+		"for (let i = 1; i <= 5; i++) {",
+		'  console.log(" FAIL  test/workflow/mod-" + i + ".test.ts > suite " + i + " > fails case " + i);',
+		'  for (let j = 0; j < 30; j++) console.log("    at stackFrame" + i + "_" + j + " (src/file.ts:" + j + ":1)");',
+		"}",
+		'console.log("Tests  5 failed | 100 passed (105)");',
+		"process.exit(1);",
+	].join(" ");
+	const started = manager.start({
+		owner: "boss",
+		command: `node -e '${script}'`,
+		label: "vitest multi-fail",
+		dir,
+		dirLabel: ".",
+	});
+	const passRes = manager.start({
+		owner: "boss",
+		command: 'node -e "console.log(\' FAIL  test/fixture.test.ts > literal log in passing test\')"',
+		label: "pass with fail text",
+		dir,
+		dirLabel: ".",
+	});
+	try {
+		expect(started.ok, started.text).toBe(true);
+		expect(passRes.ok, passRes.text).toBe(true);
+		await waitFor(() => receipts.length === 2);
+
+		const failReceipt = receipts.find((r) => r.includes("[BG TASK FAILED]"))!;
+		expect(failReceipt).toContain("[failures (5)]");
+		for (let i = 1; i <= 5; i += 1) {
+			expect(failReceipt).toContain(`- FAIL test/workflow/mod-${i}.test.ts > suite ${i} > fails case ${i}`);
+		}
+		const statusText = manager.status("boss", started.task!.id).text;
+		expect(statusText).toContain("[failures (5)]");
+		expect(statusText).toContain("- FAIL test/workflow/mod-1.test.ts > suite 1 > fails case 1");
+
+		// Passing tasks never render a `[failures]` section even if stdout contains `FAIL ...` text.
+		const passReceipt = receipts.find((r) => r.includes("[BG TASK COMPLETE]"))!;
+		expect(passReceipt).not.toContain("[failures");
+	} finally {
+		manager.cancelAll("test cleanup");
 	}
 });
