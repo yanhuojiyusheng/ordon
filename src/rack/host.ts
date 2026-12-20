@@ -1757,25 +1757,28 @@ export class RackProcess {
 		this.clearRespawnTimer();
 		this.failAll(`rack ${this.name} is closed`);
 		const child = this.child;
-		if (child?.pid && child.exitCode === null && child.signalCode === null) {
-			await new Promise<void>((resolve, reject) => {
-				const onExit = () => {
-					clearTimeout(force);
-					clearTimeout(deadline);
-					resolve();
-				};
-				const force = setTimeout(() => this.killChildTree(child), 2_000);
-				const deadline = setTimeout(() => {
-					child.off("exit", onExit);
-					reject(new Error(hintExitUnconfirmed(this.name, this.lang)));
-				}, 4_000);
-				child.once("exit", onExit);
-				if (child.stdin && !child.stdin.writableEnded) child.stdin.end('{"type":"shutdown"}\n');
-			});
+		try {
+			if (child?.pid && child.exitCode === null && child.signalCode === null) {
+				await new Promise<void>((resolve, reject) => {
+					const onExit = () => {
+						clearTimeout(force);
+						clearTimeout(deadline);
+						resolve();
+					};
+					const force = setTimeout(() => this.killChildTree(child), 2_000);
+					const deadline = setTimeout(() => {
+						child.off("exit", onExit);
+						reject(new Error(hintExitUnconfirmed(this.name, this.lang)));
+					}, 4_000);
+					child.once("exit", onExit);
+					if (child.stdin && !child.stdin.writableEnded) child.stdin.end('{"type":"shutdown"}\n');
+				});
+			}
+		} finally {
+			this.child = undefined;
+			this.resetStdinBacklog();
+			this.resetRpcOwners();
 		}
-		this.child = undefined;
-		this.resetStdinBacklog();
-		this.resetRpcOwners();
 	}
 }
 
