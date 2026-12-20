@@ -2764,6 +2764,51 @@ function tokensMutateForeignGit(
 	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs))
 		return true;
 	const subRaw = raw?.slice(subIdx + 1);
+	const loweredSub = sub?.toLowerCase();
+	if (loweredSub === "archive" || loweredSub === "diff" || loweredSub === "show" || loweredSub === "log" || loweredSub === "format-patch") {
+		const outputTargets = gitOutputOptionTargets(loweredSub, subArgs, subRaw, ctx);
+		if (outputTargets.length > 0) {
+			if (unresolvedTargetDir || gitCwd === CWD_UNKNOWN) return true;
+			for (const target of outputTargets) {
+				if (target.unresolved) return true;
+				if (target.value === undefined) continue;
+				const resolvedTarget = isAbsolute(target.value)
+					? target.value
+					: resolve(gitCwd, target.value);
+				if (
+					isForeignRepoPath(
+						resolvedTarget,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)
+				)
+					return true;
+			}
+			if (isForeignRepoPath(gitCwd, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+	}
+	if (loweredSub === "bundle") {
+		const bundleTarget = gitBundleCreateTarget(subArgs, subRaw, ctx);
+		if (bundleTarget?.unresolved) return true;
+		if (bundleTarget?.value !== undefined) {
+			if (unresolvedTargetDir || gitCwd === CWD_UNKNOWN) return true;
+			const resolvedTarget = isAbsolute(bundleTarget.value)
+				? bundleTarget.value
+				: resolve(gitCwd, bundleTarget.value);
+			if (
+				isForeignRepoPath(
+					resolvedTarget,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
+		}
+	}
 	if (sub?.toLowerCase() === "clone") {
 		const cloneTarget = parseGitCloneTargetDirectory(subArgs, subRaw, ctx);
 		if (cloneTarget?.unresolved) return true;
@@ -2976,6 +3021,31 @@ function tokensMutateForeignFiles(
 			)
 		)
 			return true;
+	}
+	if (cmd === "uniq" || cmd === "xxd") {
+		const output = secondPositionalOutputTarget(
+			rest,
+			raw,
+			ctx,
+			cmd === "uniq" ? UNIQ_OPTIONS_WITH_VALUE : XXD_OPTIONS_WITH_VALUE,
+		);
+		if (!output) return false;
+		if (output.unresolved) return true;
+		return (
+			output.value !== undefined &&
+			isForeignRepoPath(output.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+		);
+	}
+	if (cmd === "iconv" || cmd === "shuf") {
+		for (const target of simpleOutputOptionTargets(rest, raw, ctx)) {
+			if (target.unresolved) return true;
+			if (
+				target.value !== undefined &&
+				isForeignRepoPath(target.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+			)
+				return true;
+		}
+		return false;
 	}
 	if (cmd === "csplit") {
 		let endOpts = false;
@@ -3672,6 +3742,153 @@ function resolveOptionTarget(
 	const resolved = resolveWordText(rawWord, fallback, ctx);
 	if (resolved === undefined) return { unresolved: true };
 	return { unresolved: false, value: resolved.slice(prefixLength) };
+}
+
+const UNIQ_OPTIONS_WITH_VALUE = new Set(["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"]);
+const XXD_OPTIONS_WITH_VALUE = new Set(["-c", "-g", "-l", "-n", "-o", "-R", "-s"]);
+
+function secondPositionalOutputTarget(
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	optionsWithValue: ReadonlySet<string>,
+): ResolvedOptionTarget | undefined {
+	let endOpts = false;
+	let positionals = 0;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			if (optionsWithValue.has(arg)) i += 1;
+			continue;
+		}
+		positionals += 1;
+		if (positionals === 2) return resolveOptionTarget(raw?.[i], arg, ctx, 0);
+	}
+	return undefined;
+}
+
+function simpleOutputOptionTargets(
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const targets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg === "-o" || arg === "--output") {
+			const next = rest[i + 1];
+			if (next !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+				i += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("--output=")) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output=".length));
+			continue;
+		}
+		if (arg.startsWith("-o") && arg.length > 2) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, 2));
+		}
+	}
+	return targets;
+}
+
+function gitOutputOptionTargets(
+	sub: string | undefined,
+	args: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const lower = sub?.toLowerCase();
+	if (
+		lower !== "archive" &&
+		lower !== "diff" &&
+		lower !== "show" &&
+		lower !== "log" &&
+		lower !== "format-patch"
+	) {
+		return [];
+	}
+	const targets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg === "--output" || (lower !== "archive" && arg === "--output-directory")) {
+			const next = args[i + 1];
+			if (next !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+				i += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("--output=")) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output=".length));
+			continue;
+		}
+		if (lower !== "archive" && arg.startsWith("--output-directory=")) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output-directory=".length));
+			continue;
+		}
+		if (arg === "-o") {
+			const next = args[i + 1];
+			if (next !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+				i += 1;
+			}
+			continue;
+		}
+		if (arg.startsWith("-o") && arg.length > 2) {
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, 2));
+		}
+	}
+	return targets;
+}
+
+function gitBundleCreateTarget(
+	args: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget | undefined {
+	let actionIdx = -1;
+	let endOpts = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-")) continue;
+		actionIdx = i;
+		break;
+	}
+	if (actionIdx < 0 || args[actionIdx]!.toLowerCase() !== "create") return undefined;
+	endOpts = false;
+	for (let i = actionIdx + 1; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-")) continue;
+		return resolveOptionTarget(raw?.[i], arg, ctx, 0);
+	}
+	return undefined;
 }
 
 const CURL_SHORT_OPTS_WITH_ARG = new Set([
@@ -4696,6 +4913,19 @@ function awkProgramMutatesForeignPath(
 
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 	if (cmd === "sort") return parseSortOutputTargets(rest).length === 0;
+	if (cmd === "uniq" || cmd === "xxd") {
+		return (
+			secondPositionalOutputTarget(
+				rest,
+				undefined,
+				undefined,
+				cmd === "uniq" ? UNIQ_OPTIONS_WITH_VALUE : XXD_OPTIONS_WITH_VALUE,
+			) === undefined
+		);
+	}
+	if (cmd === "iconv" || cmd === "shuf") {
+		return simpleOutputOptionTargets(rest, undefined, undefined).length === 0;
+	}
 	if (CROSS_WT_COMPRESSION_COMMANDS.has(cmd)) return compressorIsReadOnly(cmd, rest);
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") {
@@ -4744,7 +4974,9 @@ function isReadOnlyGitCommandForUnknownCwd(
 	if (subIdx < 0) return true;
 	const sub = resolveWordText(raw?.[subIdx], rest[subIdx]!, ctx);
 	if (sub === undefined) return false;
-	return isReadOnlyGitAction(sub, rest.slice(subIdx + 1));
+	const subArgs = rest.slice(subIdx + 1);
+	if (gitOutputOptionTargets(sub, subArgs, raw?.slice(subIdx + 1), ctx).length > 0) return false;
+	return isReadOnlyGitAction(sub, subArgs);
 }
 
 /**

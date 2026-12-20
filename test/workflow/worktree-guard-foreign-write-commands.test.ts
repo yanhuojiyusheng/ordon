@@ -526,3 +526,70 @@ describe("worktree-guard: in-place/compression commands and xargs hidden mutator
 		}
 	});
 });
+
+describe("worktree-guard: output operands/options and git output files", () => {
+	it("blocks foreign output destinations while allowing read-only foreign inputs and local outputs", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`uniq "${repo}/src/a.ts" "${repo}/out.txt"`,
+			`xxd "${repo}/src/a.ts" "${repo}/out.hex"`,
+			`iconv -o "${repo}/out.txt" local.txt`,
+			`iconv --output "${repo}/out.txt" local.txt`,
+			`iconv --output="${repo}/out.txt" local.txt`,
+			`shuf -o "${repo}/out.txt" local.txt`,
+			`shuf --output "${repo}/out.txt" local.txt`,
+			`shuf --output="${repo}/out.txt" local.txt`,
+			`git archive -o "${repo}/out.tar" HEAD`,
+			`git archive --output "${repo}/out.tar" HEAD`,
+			`git archive --output="${repo}/out.tar" HEAD`,
+			`git diff --output="${repo}/out.diff"`,
+			`git diff --output "${repo}/out.diff"`,
+			`git diff -o "${repo}/out.diff"`,
+			`git -C "${repo}" diff --output=out.diff`,
+			`git show --output="${repo}/out.txt" HEAD`,
+			`git log --output="${repo}/out.txt"`,
+			`git format-patch --output-directory "${repo}/patches" HEAD`,
+			`git format-patch --output-directory="${repo}/patches" HEAD`,
+			`git -C "${repo}" archive -o out.tar HEAD`,
+			`git bundle create "${repo}/out.bundle" HEAD`,
+			`git -C "${repo}" bundle create out.bundle HEAD`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected foreign output block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`uniq "${repo}/src/a.ts"`,
+			`uniq -c "${repo}/src/a.ts"`,
+			`xxd "${repo}/src/a.ts"`,
+			`xxd -l 16 "${repo}/src/a.ts"`,
+			`iconv -f utf8 "${repo}/src/a.ts"`,
+			`shuf "${repo}/src/a.ts"`,
+			`uniq local.txt out.txt`,
+			`xxd local.txt out.hex`,
+			`iconv -o out.txt local.txt`,
+			`iconv --output out.txt local.txt`,
+			`shuf -o out.txt local.txt`,
+			`shuf --output=out.txt local.txt`,
+			`git archive -o out.tar HEAD`,
+			`git diff --output=out.diff`,
+			`git diff --output out.diff`,
+			`git show --output=out.txt HEAD`,
+			`git log --output=out.txt`,
+			`git format-patch --output-directory=patches HEAD`,
+			`git format-patch -o patches HEAD`,
+			`git bundle create out.bundle HEAD`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe/local command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
