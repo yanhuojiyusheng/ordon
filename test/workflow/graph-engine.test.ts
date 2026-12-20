@@ -62,7 +62,7 @@ interface Harness {
 
 function makeHarness(
 	prefix: string,
-	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
+	members: Array<{ name: string; codename: string; role: "worker" | "reviewer"; temporary?: boolean }>,
 ): Harness {
 	const dir = initGitRepo(prefix);
 	const paths = stewardPaths(dir);
@@ -71,7 +71,13 @@ function makeHarness(
 	hireMembers(
 		team,
 		paths,
-		members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: "" })),
+		members.map((m) => ({
+			name: m.name,
+			codename: m.codename,
+			role: m.role,
+			department: "",
+			...(m.temporary ? { temporary: true } : {}),
+		})),
 	);
 	saveTeam(paths, team);
 
@@ -486,5 +492,116 @@ describe("finish_wf step taskId guard", () => {
 		expect(readPendingWorktreeMergeMarker(h.paths, wfId)).toBeUndefined();
 		expect(readTaskVerification(h.paths, wfId).entries).toEqual([]);
 		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("completed");
+	});
+});
+
+describe("temporary member auto-release in unified wf-* pipelines", () => {
+	it("auto-releases a standalone temporary reviewer once its read-only workflow completes and its turn ends", async () => {
+		const h = makeHarness("steward-wf-temp-ro-", [
+			{ name: "r1", codename: "Chen", role: "reviewer", temporary: true },
+		]);
+		const created = await h.rt.createWf("boss", { target: "r1", goal: "Audit a.ts" });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		const stepTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("r1", stepTaskId, "Audit complete", { verdict: "pass" }).ok).toBe(true);
+		await h.rt.settlePending(5_000);
+		await waitFor(() => !loadTeam(h.paths).members.r1, 10_000, "temporary reviewer auto-released");
+
+		const disk = loadTeam(h.paths);
+		expect(disk.members.r1).toBeUndefined();
+		expect((disk.recalls ?? []).some((e) => e.member.name === "r1")).toBe(false);
+		expect(disk.archived?.r1).toBeGreaterThan(0);
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("completed");
+	});
+
+	it("keeps temporary participants alive through multi-step pipelines and awaiting_settlement, then auto-releases them on finish_wf(done)", async () => {
+		const h = makeHarness("steward-wf-temp-multi-", [
+			{ name: "w1", codename: "Ada", role: "worker", temporary: true },
+			{ name: "r1", codename: "Chen", role: "reviewer", temporary: true },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Update a.ts", writeScope: ["a.ts"] },
+				audit: { target: "r1", goal: "Review update" },
+			},
+			edges: ["fix -> audit"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		writeFileSync(join(wt.path, "a.ts"), "export const a = 7;\n", "utf8");
+		const fixTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!;
+		expect(h.deliverAs("w1", fixTaskId, "Updated a.ts").ok).toBe(true);
+
+		// w1's turn ended, but wf is still running (waiting on audit) -> w1 must stay alive.
+		await h.waitForMemberRunning("r1");
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(loadTeam(h.paths).members.w1).toBeDefined();
+
+		const auditTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.audit!.taskId!;
+		expect(h.deliverAs("r1", auditTaskId, "Looks good", { verdict: "pass" }).ok).toBe(true);
+		await h.rt.settlePending(5_000);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"awaiting settlement",
+		);
+		// Workflow is still awaiting_settlement (holding worktree) -> neither w1 nor r1 may be released yet.
+		expect(loadTeam(h.paths).members.w1).toBeDefined();
+		expect(loadTeam(h.paths).members.r1).toBeDefined();
+
+		const merged = await h.rt.finishWf("boss", { wfId, merge: true });
+		expect(merged.ok, merged.message).toBe(true);
+		expect(merged.message).toContain("[temp released]");
+		const disk = loadTeam(h.paths);
+		expect(disk.members.w1).toBeUndefined();
+		expect(disk.members.r1).toBeUndefined();
+	});
+
+	it("does not release a temporary member while another sibling workflow still references them", async () => {
+		const h = makeHarness("steward-wf-temp-sibling-", [
+			{ name: "w1", codename: "Ada", role: "worker", temporary: true },
+		]);
+		const wf1 = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		const wf2 = await h.rt.createWf("boss", { target: "w1", goal: "Edit b.ts", writeScope: ["b.ts"] });
+		expect(wf1.ok, wf1.message).toBe(true);
+		expect(wf2.ok, wf2.message).toBe(true);
+		const id1 = wf1.wfId!;
+		const id2 = wf2.wfId!;
+
+		await h.waitForMemberRunning("w1");
+		const t1 = readWorkflowLedger(h.paths).workflows[id1]!.nodes.step!.taskId!;
+		writeFileSync(join(h.rt.worktreeOf(id1)!.path, "a.ts"), "export const a = 11;\n", "utf8");
+		expect(h.deliverAs("w1", t1, "Done a.ts").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[id1]?.status === "awaiting_settlement",
+			10_000,
+			"wf1 awaiting settlement",
+		);
+
+		const fin1 = await h.rt.finishWf("boss", { wfId: id1, merge: true });
+		expect(fin1.ok, fin1.message).toBe(true);
+		// wf2 is still active -> w1 must remain hired.
+		expect(loadTeam(h.paths).members.w1).toBeDefined();
+
+		await h.waitForMemberRunning("w1");
+		const t2 = readWorkflowLedger(h.paths).workflows[id2]!.nodes.step!.taskId!;
+		writeFileSync(join(h.rt.worktreeOf(id2)!.path, "b.ts"), "export const b = 22;\n", "utf8");
+		expect(h.deliverAs("w1", t2, "Done b.ts").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[id2]?.status === "awaiting_settlement",
+			10_000,
+			"wf2 awaiting settlement",
+		);
+
+		const fin2 = await h.rt.finishWf("boss", { wfId: id2, merge: true });
+		expect(fin2.ok, fin2.message).toBe(true);
+		expect(fin2.message).toContain("[temp released]");
+		expect(loadTeam(h.paths).members.w1).toBeUndefined();
 	});
 });

@@ -20,6 +20,7 @@ import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../tea
 import { isPoolRole, type MemberPool, type PoolRole, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { extractTaskGoal, makeStoredBrief, type TaskBrief, type WriteScopeEntry } from "../brief.js";
+import { readWorkflowLedger } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import { buildDependencyHistoryMap, notifyDependencyBlockedForHost, type DependencyBlockedNotice } from "./dependencies.js";
@@ -926,6 +927,18 @@ export async function sweepTemporaryPoolsForHost(
 		if (hasWorktree) continue;
 		const hasBg = pool.members.some((m) => host.runningBgTasksOf(m).length > 0);
 		if (hasBg) continue;
+		const poolInLiveWorkflow = (wfList: ReturnType<typeof readWorkflowLedger>["workflows"]): boolean =>
+			Object.values(wfList).some((wf) => {
+				if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") return false;
+				if (memberSet.has(wf.owner)) return true;
+				if (wf.contributors.some((c) => memberSet.has(c))) return true;
+				return Object.values(wf.nodes).some(
+					(n) =>
+						(n.assignedMember && memberSet.has(n.assignedMember)) ||
+						(n.kind === "agent" && n.target && (n.target === pool.name || memberSet.has(n.target))),
+				);
+			});
+		if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows)) continue;
 
 		let membersToRelease: string[] = [];
 		let dissolvedNow = false;
@@ -937,6 +950,7 @@ export async function sweepTemporaryPoolsForHost(
 			if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
 			const liveMemberSet = new Set(livePool.members);
 			if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) return;
+			if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows)) return;
 			membersToRelease = livePool.members.filter((m) => Boolean(disk.members[m]));
 			dissolvePoolRecord(disk, livePool.name);
 			alignPools(disk);

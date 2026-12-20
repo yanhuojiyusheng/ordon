@@ -1700,7 +1700,9 @@ export async function executeTaskBodyForHost(
 		}
 	}
 	if (active() && !pending.settledByFinish) {
-		const wasLinkedReviewTask = Boolean(host.assignedTasks.get(taskId)?.reviewOf);
+		const preSettleRow = host.assignedTasks.get(taskId);
+		const wasLinkedReviewTask = Boolean(preSettleRow?.reviewOf);
+		const wasWorkflowStepTask = Boolean(preSettleRow?.workflowId);
 		settleTaskOutcomeForHost(host, hooks, {
 			taskId,
 			pending,
@@ -1717,7 +1719,7 @@ export async function executeTaskBodyForHost(
 			retries,
 		});
 		const wasAutoClosedMemberTask =
-			(memberRole === "explorer" || wasLinkedReviewTask) &&
+			(memberRole === "explorer" || wasLinkedReviewTask || wasWorkflowStepTask) &&
 			!host.assignedTasks.has(taskId);
 		if (
 			wasAutoClosedMemberTask &&

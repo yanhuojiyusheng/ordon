@@ -22,7 +22,7 @@ import { appendCrashLog } from "../project/crash-log.js";
 import type { ContextMode } from "../rack/rack-protocol.js";
 import { authorize, checkBossDirectCommandGate, locate } from "../team/authz.js";
 import { departmentBy } from "../team/department.js";
-import { resolvePoolInScope } from "../team/pool.js";
+import { poolBy, resolvePoolInScope } from "../team/pool.js";
 import { findMember } from "../team/team.js";
 import type { Member, Team } from "../team/types.js";
 import {
@@ -929,6 +929,64 @@ function archiveWorkflow(
 	}
 }
 
+function workflowParticipantMembers(host: RuntimeHost, wf: GraphWorkflowRecord): string[] {
+	const team = host.reload();
+	const names = new Set<string>();
+	const add = (candidate: string | undefined): void => {
+		if (!candidate || candidate === "boss") return;
+		if (team.members[candidate]) names.add(candidate);
+	};
+	for (const c of wf.contributors) add(c);
+	for (const n of Object.values(wf.nodes)) {
+		add(n.assignedMember);
+		if (n.kind === "agent") add(n.target);
+	}
+	return [...names];
+}
+
+function workflowParticipantPools(host: RuntimeHost, wf: GraphWorkflowRecord): string[] {
+	const team = host.reload();
+	const pools = new Set<string>();
+	for (const n of Object.values(wf.nodes)) {
+		if (n.kind === "agent" && n.target && poolBy(team, n.target)) pools.add(n.target);
+		if (n.assignedMember) {
+			const memberPool = team.members[n.assignedMember]?.pool;
+			if (memberPool && poolBy(team, memberPool)) pools.add(memberPool);
+		}
+	}
+	return [...pools];
+}
+
+function clearAutoReleasePendingForWorkflow(host: RuntimeHost, wf: GraphWorkflowRecord): void {
+	for (const memberName of workflowParticipantMembers(host, wf)) {
+		host.clearAutoReleasePending(memberName);
+	}
+}
+
+async function releaseTemporaryParticipantsForWorkflow(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	actor: string,
+): Promise<string[]> {
+	if (host.stopped || host.closing || host.isPaused) return [];
+	const notes: string[] = [];
+	const seenNotes = new Set<string>();
+	const pools = workflowParticipantPools(host, wf);
+	for (const memberName of workflowParticipantMembers(host, wf)) {
+		const res = await host
+			.releaseTemporaryAfterTask(memberName, { actor, triggeredByTaskId: wf.id })
+			.catch(() => ({ released: false as const, note: undefined }));
+		if (res.note && !seenNotes.has(res.note)) {
+			seenNotes.add(res.note);
+			notes.push(res.note);
+		}
+	}
+	for (const poolName of pools) {
+		await host.onPoolTaskSettled(poolName).catch(() => {});
+	}
+	return notes;
+}
+
 // ---------------------------------------------------------------------------
 // Effect execution (outside the lock)
 // ---------------------------------------------------------------------------
@@ -1283,6 +1341,14 @@ async function executeEffects(
 	if (settled.triggerWfId) {
 		await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
 	}
+	if (settled.completedSnapshot) {
+		const tempNotes = await releaseTemporaryParticipantsForWorkflow(
+			host,
+			settled.completedSnapshot,
+			settled.completedSnapshot.owner,
+		);
+		if (options.inline && tempNotes.length > 0) inlineNotes.push(...tempNotes);
+	}
 	hooks.onChange();
 	return { notes: inlineNotes, warnings, parallelNotes };
 }
@@ -1293,7 +1359,7 @@ function settleQuiescence(
 	wfId: string,
 	freshBlocked: Array<{ nodeId: string; reason: string }>,
 	options: { inline?: boolean },
-): { inlineNote?: string; triggerWfId?: string } {
+): { inlineNote?: string; triggerWfId?: string; completedSnapshot?: GraphWorkflowRecord } {
 	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ledger.workflows[wfId];
 		if (!wf || wf.status !== "running") return undefined;
@@ -1351,9 +1417,9 @@ function settleQuiescence(
 	// kind === "completed" (auto-archived pure read-only / no-worktree workflow)
 	const card = formatCompletedOrSettlementCard(host, out.snapshot, false);
 	archiveWorkflow(host, out.snapshot, "completed");
-	if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
+	if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
 	notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: false, eventType: "delivery" });
-	return { triggerWfId: out.snapshot.id };
+	return { triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
 }
 
 // ---------------------------------------------------------------------------
@@ -1847,6 +1913,8 @@ export async function createWfForHost(
 			return { ok: true as const, round: wf.round };
 		});
 		if (!nextRoundResult.ok) return { ok: false, message: `Refused: ${nextRoundResult.message}` };
+		const nextRoundSnap = readWorkflowLedger(host.paths).workflows[req.wfId];
+		if (nextRoundSnap) clearAutoReleasePendingForWorkflow(host, nextRoundSnap);
 
 		const fxOut = await executeEffects(host, hooks, req.wfId, fx, { inline: true });
 		const snap = readWorkflowLedger(host.paths).workflows[req.wfId];
@@ -1903,6 +1971,7 @@ export async function createWfForHost(
 			advanceInLock(ctx, wf, fx, true);
 			markDirty();
 		});
+		clearAutoReleasePendingForWorkflow(host, wf);
 		const fxOut = await executeEffects(host, hooks, wfId, fx, { inline: true });
 		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
 		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
@@ -2235,11 +2304,19 @@ export async function finishWfForHost(
 				}
 				if (archivedSnapshot) archiveWorkflow(host, archivedSnapshot, "cancelled", { reason });
 				await triggerDownstreamWorkflows(host, hooks, entry.wfId);
+				const sweepNotes =
+					!host.stopped && !host.closing && !host.isPaused
+						? await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[])
+						: [];
+				for (const poolName of workflowParticipantPools(host, archivedSnapshot ?? wf)) {
+					await host.onPoolTaskSettled(poolName).catch(() => {});
+				}
+				const tempSuffix = sweepNotes.length > 0 ? `\n${sweepNotes.join("\n")}` : "";
 				results.push({
 					wfId: entry.wfId,
 					ok: true,
 					outcome: "cancelled",
-					message: `Cancelled workflow ${entry.wfId}${dropNote}.`,
+					message: `Cancelled workflow ${entry.wfId}${dropNote}.${tempSuffix}`,
 				});
 				continue;
 			}
@@ -2317,12 +2394,14 @@ export async function finishWfForHost(
 				});
 			}
 			await triggerDownstreamWorkflows(host, hooks, entry.wfId);
+			const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, archivedSnapshot ?? wf, actor);
+			const tempSuffix = tempNotes.length > 0 ? `\n${tempNotes.join("\n")}` : "";
 			results.push({
 				wfId: entry.wfId,
 				ok: true,
 				outcome: "done",
 				...(merged ? { merged: true } : {}),
-				message: `Settled workflow ${entry.wfId}${wf.round > 1 ? ` (round #${wf.round})` : ""}${mergeNote}.`,
+				message: `Settled workflow ${entry.wfId}${wf.round > 1 ? ` (round #${wf.round})` : ""}${mergeNote}.${tempSuffix}`,
 			});
 			continue;
 		}

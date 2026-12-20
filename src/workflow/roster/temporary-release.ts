@@ -6,6 +6,7 @@ import {
 	departmentOf,
 	membersOf,
 } from "../../team/department.js";
+import { poolBy } from "../../team/pool.js";
 import {
 	dissolveDepartment,
 	fireMembers,
@@ -13,6 +14,8 @@ import {
 	removeDepartmentBoard,
 } from "../../team/team.js";
 import type { Department, Member, Team } from "../../team/types.js";
+import type { GraphWorkflowRecord } from "../graph-model.js";
+import { readWorkflowLedger } from "../graph-store.js";
 import { clearDepartmentHandover } from "../handover.js";
 import type { StoppedAssigned, StoppedTargetIdentity } from "../runtime-roster.js";
 import type { RuntimeHost } from "../runtime-types.js";
@@ -210,6 +213,42 @@ function openTasksForTargets(
 	return [...found.values()];
 }
 
+function workflowExecutesMember(wf: GraphWorkflowRecord, memberName: string): boolean {
+	if (wf.contributors.includes(memberName)) return true;
+	for (const node of Object.values(wf.nodes)) {
+		if (node.assignedMember === memberName) return true;
+		if (node.kind === "agent" && node.target === memberName) return true;
+	}
+	return false;
+}
+
+function workflowReferencesAnyMember(wf: GraphWorkflowRecord, memberNames: ReadonlySet<string>): boolean {
+	if (memberNames.has(wf.owner)) return true;
+	for (const c of wf.contributors) {
+		if (memberNames.has(c)) return true;
+	}
+	for (const node of Object.values(wf.nodes)) {
+		if (node.assignedMember && memberNames.has(node.assignedMember)) return true;
+		if (node.kind === "agent" && node.target && memberNames.has(node.target)) return true;
+	}
+	return false;
+}
+
+function openWorkflowsForTargets(
+	host: RuntimeHost,
+	memberNames: ReadonlySet<string>,
+	ignoreWfId?: string,
+): GraphWorkflowRecord[] {
+	const workflows = readWorkflowLedger(host.paths).workflows;
+	const found: GraphWorkflowRecord[] = [];
+	for (const wf of Object.values(workflows)) {
+		if (ignoreWfId && wf.id === ignoreWfId) continue;
+		if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") continue;
+		if (workflowReferencesAnyMember(wf, memberNames)) found.push(wf);
+	}
+	return found;
+}
+
 /**
  * Automatically release a standalone temporary member (`member.temporary === true` and not inside a temporary department)
  * once all of their assigned tasks are settled and no unmerged worktrees or running `bg_task`s remain.
@@ -235,9 +274,16 @@ export async function autoReleaseTemporaryMemberForHost(
 			// Staff inside a temporary department follow the department lifecycle, not individual release.
 			return { released: false };
 		}
+		if (member.pool && poolBy(host.team, member.pool)?.temporary) {
+			// Members inside a temporary pool follow the pool's drain-and-dissolve lifecycle, not individual release.
+			return { released: false };
+		}
 		const gen = member.generation ?? 1;
-		const openTasks = openTasksForTargets(host, new Set([name]), new Map([[name, gen]]), options.triggeredByTaskId);
+		const memberSet = new Set([name]);
+		const openTasks = openTasksForTargets(host, memberSet, new Map([[name, gen]]), options.triggeredByTaskId);
 		if (openTasks.length > 0) return { released: false };
+		const openWorkflows = openWorkflowsForTargets(host, memberSet, options.triggeredByTaskId);
+		if (openWorkflows.length > 0) return { released: false };
 
 		if (host.hasRunningBgTasks(name)) {
 			setMemberAutoReleasePending(host, hooks, name, true);
@@ -317,6 +363,14 @@ export async function autoReleaseTemporaryMemberForHost(
 					if (rec.target !== name) continue;
 					if (rec.generation !== undefined && rec.generation !== gen) continue;
 					throw new Error(`temporary member ${name} received a new task (${rec.taskId}); auto-release skipped`);
+				}
+				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {
+					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
+						continue;
+					}
+					if (workflowReferencesAnyMember(liveWf, memberSet)) {
+						throw new Error(`temporary member ${name} is still part of workflow (${liveWf.id}); auto-release skipped`);
+					}
 				}
 				fired = fireMembers(disk, host.paths, [name]);
 				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
@@ -406,6 +460,23 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				released: false,
 				deferred: true,
 				note: `[temp hold] Temporary department "${deptName}" still has ${openTasks.length} open subordinate task(s) (${taskList}${openTasks.length > 5 ? "…" : ""}); auto-dissolve deferred until settled.`,
+			};
+		}
+
+		const openWorkflows = openWorkflowsForTargets(host, memberNameSet, options.triggeredByTaskId);
+		if (openWorkflows.length > 0) {
+			const managerStillBusy = Boolean(
+				rootDept.manager && openWorkflows.some((wf) => workflowExecutesMember(wf, rootDept.manager)),
+			);
+			if (managerStillBusy) {
+				return { released: false };
+			}
+			setDepartmentAutoReleasePending(host, hooks, deptName, true);
+			const wfList = openWorkflows.slice(0, 5).map((wf) => `${wf.id}(${wf.status})`).join(", ");
+			return {
+				released: false,
+				deferred: true,
+				note: `[temp hold] Temporary department "${deptName}" still has ${openWorkflows.length} open workflow(s) (${wfList}${openWorkflows.length > 5 ? "…" : ""}); auto-dissolve deferred until settled.`,
 			};
 		}
 
@@ -586,6 +657,14 @@ export async function autoDissolveTemporaryDepartmentForHost(
 					const expectedGen = memberGenerations.get(rec.target) ?? 1;
 					if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
 					throw new Error(`temporary department "${deptName}" has new open task ${rec.taskId}; auto-dissolve skipped`);
+				}
+				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {
+					if (liveWf.status !== "running" && liveWf.status !== "awaiting_settlement" && liveWf.status !== "blocked") {
+						continue;
+					}
+					if (workflowReferencesAnyMember(liveWf, memberNameSet)) {
+						throw new Error(`temporary department "${deptName}" still has open workflow ${liveWf.id}; auto-dissolve skipped`);
+					}
 				}
 				fired = fireMembers(disk, host.paths, memberNames);
 				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
