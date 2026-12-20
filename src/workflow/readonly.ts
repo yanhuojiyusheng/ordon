@@ -327,6 +327,47 @@ function isDateSetArgument(token: string): boolean {
 	return false;
 }
 
+/* `date` long options that consume a separate value, with GNU unique-prefix minimums (`--d` is ambiguous with `--debug`; `--re` with `--resolution`). */
+const DATE_VALUE_LONG_OPTIONS: readonly (readonly [string, number])[] = [
+	["--date", 4],
+	["--file", 3],
+	["--reference", 5],
+	["--rfc-3339", 7],
+];
+
+function isDateValueLongOption(token: string): boolean {
+	const name = token.split("=")[0] ?? token;
+	return DATE_VALUE_LONG_OPTIONS.some(
+		([canonical, minPrefixLength]) => name.length >= minPrefixLength && canonical.startsWith(name),
+	);
+}
+
+/* Whether a `date` invocation can set the clock: `-s`/`--set`, or any non-format positional date operand (`date MMDDhhmm[[CC]YY][.ss]`). */
+function hasDateWriteArgument(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i]!;
+		if (isDateSetArgument(token)) return true;
+		if (token.startsWith("-") && token !== "-") {
+			if (token.startsWith("--")) {
+				if (!token.includes("=") && isDateValueLongOption(token)) i += 1;
+				continue;
+			}
+			const body = token.slice(1);
+			for (let pos = 0; pos < body.length; pos++) {
+				const ch = body[pos]!;
+				if (ch === "d" || ch === "f" || ch === "r") {
+					if (pos === body.length - 1) i += 1;
+					break;
+				}
+				if (ch === "I") break;
+			}
+			continue;
+		}
+		if (!token.startsWith("+")) return true;
+	}
+	return false;
+}
+
 /* getopt_long accepts any unique prefix of a long option (`--o` for `--output`, `--com` for `--compress-program` …), with or without an `=value`,
  * so a spelling test must go through a prefix set instead of comparing the full name. `--` alone or a token shorter than `--x` is not a long option. */
 function isLongOptionSpelling(token: string, names: readonly string[]): boolean {
@@ -567,13 +608,13 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	if (cmd === "rg" && args.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w.startsWith("--pre-glob=") || w === "--hostname-bin" || w.startsWith("--hostname-bin="))) return false;
 	if (cmd === "sort" && args.some((w) => hasShortFlag(w, "o") || hasShortFlag(w, "T")
 		|| isLongOptionSpelling(w, SORT_WRITE_OPTIONS))) return false;
-	if (cmd === "tree" && args.some((w) => hasShortFlag(w, "o") || w === "--output" || w.startsWith("--output="))) return false;
+	if (cmd === "tree" && args.some((w) => hasShortFlag(w, "o") || isLongOptionSpelling(w, ["--output"]))) return false;
 	if (cmd === "file" && args.some((w) => hasShortFlag(w, "C") || isLongOptionSpelling(w, FILE_COMPILE_OPTIONS))) return false;
  // Generic "write output to a file" switches: `--output`, `--out` and the like are dangerous across tools.
-	if (args.some((w) => /^--(?:output|out)(?:=|$)/.test(w))) return false;
+	if (args.some((w) => isLongOptionSpelling(w, ["--output"]))) return false;
 	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || w === "--inplace" || w === "--in-place")) return false;
- // `date -s` / `--set` changes the host clock; `date -Iseconds` and other read-only forms stay allowed.
-	if (cmd === "date" && args.some(isDateSetArgument)) return false;
+ // `date -s` / `--set` changes the host clock, and a non-format positional sets it (`date MMDDhhmm[[CC]YY][.ss]`); read-only forms stay allowed.
+	if (cmd === "date" && hasDateWriteArgument(args)) return false;
  // `--in-place` / `--inplace` write files in place across tools and stay globally blocked;
  // the short flag `-i` is blocked only for in-place rewrite tools (`yq`; `sed`/`perl`/`python` are already blocked outright), which keeps `grep -i` / `rg -i` / `git grep -i` working.
 	if (args.some((w) => w === "--in-place" || w === "--inplace" || w.startsWith("--in-place=") || w.startsWith("--inplace="))) return false;
@@ -585,7 +626,7 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	if (cmd === "tsc" && !isTscNoEmitCheck(args, cwd)) return false;
  // Switches hidden in arguments that "execute an external command / write a file" are blocked in the allowlist tier too (the sandbox tier needs no such check):
 	// `git grep -O<cmd>` / `git grep --open-files-in-pager`、`less -o` / `--log-file`。
-	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || w.startsWith("--log-file") || w === "--LOG-FILE")) return false;
+	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || isLongOptionSpelling(w, ["--log-file", "--LOG-FILE"]))) return false;
 	if ((cmd === "less" || cmd === "more") && args.some((w) => hasShortFlag(w, "o"))) return false;
 	if (cmd === "git") {
 		let idx = 0;

@@ -54,3 +54,51 @@ it("keeps repository tsc --noEmit commands allowed", () => {
 	expect(isReadOnlyCommand("tsc --noEmit")).toBe(true);
 	expect(isReadOnlyCommand("tsc -p tsconfig.test.json --noEmit")).toBe(true);
 });
+
+it("rejects GNU long-option prefix spellings that write output files", () => {
+	for (const command of [
+		"tree --o=/x",
+		"tree --ou=/x",
+		"tree --outp=/x",
+		"tree --outpu=/x",
+		"tree --output=/x",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+	expect(isReadOnlyCommand("tree")).toBe(true);
+	expect(isReadOnlyCommand("tree -L 2")).toBe(true);
+});
+
+it("rejects date positional clock-setting arguments while allowing read-only date forms", () => {
+	for (const command of [
+		"date 010100002000",
+		"date -u 010100002000",
+		"date +%s 010100002000",
+		"date -d 2024-01-01 010100002000",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+	for (const command of [
+		"date",
+		"date -u",
+		"date +%Y-%m-%d",
+		"date -d \"2024-01-01\" +%s",
+		"date -u +%s",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(true);
+	}
+});
+
+it("rejects less/more long-option prefixes that log output", () => {
+	for (const command of [
+		"less --log-f=/tmp/x f",
+		"less --log-fi=/tmp/x f",
+		"less --log-fil=/tmp/x f",
+		"less --LOG-F=/tmp/x f",
+		"more --log-f=/tmp/x f",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+	expect(isReadOnlyCommand("less README.md")).toBe(true);
+	expect(isReadOnlyCommand("more README.md")).toBe(true);
+});
