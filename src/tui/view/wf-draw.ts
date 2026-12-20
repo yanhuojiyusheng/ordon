@@ -271,7 +271,7 @@ export function drawWorkflowGraph(
 				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", color);
 			}
 			const title = ` ${wfStateIcon(node.state, ascii)} ${node.id} `;
-			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 3, true, ascii);
+			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 2, true, ascii);
 			// Middle row: executor / command + write marker.
 			const marker = node.kind === "agent" ? (node.readOnly ? "ro" : ascii ? "w" : "✎") : "";
 			const innerW = box.w - 4;

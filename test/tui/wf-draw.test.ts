@@ -6,10 +6,24 @@ import { createPalette } from "../../src/tui/view/palette.js";
 import { drawWorkflowGraph, routeCells, wfClock } from "../../src/tui/view/wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity } from "../../src/tui/view/wf-layout.js";
 import { fakeTheme } from "./_view-helpers.js";
-import { sampleWorkflow } from "./_wf-fixtures.js";
+import { sampleWorkflow, wfNode } from "./_wf-fixtures.js";
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+$/, "");
 const NOW = 1_700_000_900_000;
+
+function drawSingleCard(id: string) {
+	const wf = sampleWorkflow({ nodes: [wfNode(id, { state: "done", label: "x" })], edges: [] });
+	const layout = layoutWorkflowGraph(wf, "card");
+	const canvas = new Canvas(layout.width + 2, layout.height + 2);
+	const palette = createPalette(fakeTheme(), false, "en");
+	drawWorkflowGraph(canvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+		palette,
+		lang: "en",
+		now: NOW,
+		motion: false,
+	});
+	return { lines: canvas.toLines().map(strip), layout };
+}
 
 function draw(density: WfDensity, ascii = false, motion = false) {
 	const wf = sampleWorkflow({
@@ -46,6 +60,19 @@ describe("workflow graph drawing", () => {
 		expect(text).toContain("▸│ xiaozhou"); // entry marker left of layer-0 entry node
 		expect(text).toMatch(/ro ├─╮/); // fork joint on the source border
 		expect(text).toMatch(/├─▶│ laoxu/); // fan-in joins into one arrow
+	});
+
+	it("renders full node ids at 7 and 9 columns and with wide CJK glyphs without ellipsis", () => {
+		for (const [id, expectedW] of [
+			["abcdefg", 13],
+			["implement", 15],
+			["审查节点", 14],
+		] as const) {
+			const { lines, layout } = drawSingleCard(id);
+			expect(layout.boxes.get(id)!.w).toBe(expectedW);
+			expect(lines.join("\n")).toContain(`╭ ✓ ${id} ╮`);
+			expect(lines.join("\n")).not.toContain("…");
+		}
 	});
 
 	it("renders a one-row pill density", () => {
