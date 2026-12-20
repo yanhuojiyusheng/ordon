@@ -19,7 +19,9 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { appendCrashLog } from "../project/crash-log.js";
+import { memberWorktreesDir } from "../project/paths.js";
 import type { ContextMode } from "../rack/rack-protocol.js";
+import { containsCrossWorktreeWriteCommand } from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, locate } from "../team/authz.js";
 import { departmentBy } from "../team/department.js";
 import { poolBy, resolvePoolInScope } from "../team/pool.js";
@@ -74,6 +76,7 @@ import {
 	readWorkflowHistory,
 	readWorkflowLedger,
 } from "./graph-store.js";
+import { isReadOnlyCommand } from "./readonly.js";
 import { clipText, makeTaskId, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type {
@@ -91,6 +94,7 @@ import {
 	hasChanges,
 	isDepartmentWorktree,
 	type WorktreeMergeStrategy,
+	worktreePath,
 } from "./worktree.js";
 
 const MAX_UPSTREAM_SUMMARY_CHARS = 400;
@@ -749,6 +753,71 @@ function buildWorkflowWorktreeSubjectBlock(
 	return lines.join("\n");
 }
 
+function workflowOwnerOwnWorktreesDir(host: RuntimeHost, owner: string): string | undefined {
+	if (owner === "boss") return undefined;
+	try {
+		const member = findMember(host.reload(), owner);
+		if (!member) return undefined;
+		return memberWorktreesDir(host.paths, member.name, member.generation, member.sessionFile);
+	} catch {
+		return undefined;
+	}
+}
+
+function workflowRunGuardBaseCwd(
+	host: RuntimeHost,
+	wfId: string,
+	ownerDepartment: string,
+	existing?: GraphWorkflowRecord,
+): string {
+	if (existing) {
+		const target = resolveWorkflowRunTarget(host, existing);
+		if (target.isolated || target.cwd !== host.cwd) return target.cwd;
+	}
+	if (ownerDepartment) {
+		const deptWt = host.departmentWorktreeOf(ownerDepartment);
+		if (deptWt && existsSync(deptWt.path)) return deptWt.path;
+	}
+	return worktreePath(host.cwd, wfId, host.paths.teamName);
+}
+
+function firstCrossWorktreeRunCommand(
+	host: RuntimeHost,
+	owner: string,
+	baseCwd: string,
+	commands: readonly string[],
+): string | undefined {
+	if (owner === "boss") return undefined;
+	const ownWorktreesDir = workflowOwnerOwnWorktreesDir(host, owner);
+	for (const command of commands) {
+		if (containsCrossWorktreeWriteCommand(command, baseCwd, host.cwd, 0, ownWorktreesDir)) return command;
+	}
+	return undefined;
+}
+
+function validateNonBossRunNodes(
+	host: RuntimeHost,
+	owner: string,
+	ownerDepartment: string,
+	wfId: string,
+	nodes: Record<string, GraphNodeRecord>,
+	existing?: GraphWorkflowRecord,
+): { ok: true } | { ok: false; message: string } {
+	if (owner === "boss") return { ok: true };
+	const baseCwd = workflowRunGuardBaseCwd(host, wfId, ownerDepartment, existing);
+	for (const node of Object.values(nodes)) {
+		if (node.kind !== "run" || !node.run?.length) continue;
+		const bad = firstCrossWorktreeRunCommand(host, owner, baseCwd, node.run);
+		if (bad) {
+			return {
+				ok: false,
+				message: `Refused: run node "${node.id}" attempts a cross-worktree write (main repository root or another worktree) from a non-boss workflow: ${clipText(redactCommandSecrets(bad), 120, "…")}`,
+			};
+		}
+	}
+	return { ok: true };
+}
+
 function resolveWorkflowRunTarget(host: RuntimeHost, wf: GraphWorkflowRecord): {
 	cwd: string;
 	targetDir: string;
@@ -1251,13 +1320,70 @@ async function dispatchAgent(
 }
 
 function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, nodeId: string): void {
-	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	let wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 	const node = wf ? ownNode(wf, nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return;
 	const activation = node.activations;
-	const target = resolveWorkflowRunTarget(host, wf);
+	let target = resolveWorkflowRunTarget(host, wf);
 	const key = runKey(wf.id, node.id);
 	const commands = node.run ?? [];
+
+	if (wf.owner !== "boss") {
+		const allReadOnly =
+			commands.length > 0 && commands.every((command) => isReadOnlyCommand(command, target.cwd));
+		if (!target.isolated && target.cwd === host.cwd && !allReadOnly) {
+			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
+			const preBad = firstCrossWorktreeRunCommand(host, wf.owner, prospectiveCwd, commands);
+			if (preBad) {
+				markNodeBlocked(
+					host,
+					wf.id,
+					node.id,
+					`Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad), 160, "…")}`,
+				);
+				return;
+			}
+			const ensured = host.ensureWorkflowWorktree(wf.id, {
+				owner: wf.owner,
+				ownerDepartment: wf.ownerDepartment,
+				assigner: wf.owner,
+			});
+			if (!ensured.ok) {
+				markNodeBlocked(
+					host,
+					wf.id,
+					node.id,
+					`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`,
+				);
+				return;
+			}
+			if (ensured.warning) host.onWarning(ensured.warning);
+			mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+				const live = ownWorkflow(ledger, wf!.id);
+				if (live && live.worktreeId !== wf!.id) {
+					live.worktreeId = wf!.id;
+					live.updatedAt = Date.now();
+					markDirty();
+				}
+			});
+			wf = ownWorkflow(readWorkflowLedger(host.paths), wf.id) ?? wf;
+			target = resolveWorkflowRunTarget(host, wf);
+			if (!target.isolated && target.cwd === host.cwd) {
+				markNodeBlocked(host, wf.id, node.id, `failed to resolve isolated worktree for run node "${node.id}"`);
+				return;
+			}
+		}
+		const bad = firstCrossWorktreeRunCommand(host, wf.owner, target.cwd, commands);
+		if (bad) {
+			markNodeBlocked(
+				host,
+				wf.id,
+				node.id,
+				`Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad), 160, "…")}`,
+			);
+			return;
+		}
+	}
 
 	void (async () => {
 		const run = await hooks.acceptanceRunner.runChecks({
@@ -1976,6 +2102,15 @@ export async function createWfForHost(
 				message: `Refused: workflow "${req.wfId}" has status "${existing.status}" and cannot start a rework round.`,
 			};
 		}
+		const guard = validateNonBossRunNodes(
+			host,
+			existing.owner,
+			existing.ownerDepartment,
+			existing.id,
+			component.nodes,
+			existing,
+		);
+		if (!guard.ok) return { ok: false, message: guard.message };
 
 		const ctx: EngineCtx = { host, wfHistoryMap, taskHistoryMap, now };
 		const fx = newEffects();
@@ -2041,6 +2176,18 @@ export async function createWfForHost(
 		}
 	}
 
+	const componentWfIds = components.map(() => makeWorkflowId());
+	for (let i = 0; i < components.length; i += 1) {
+		const guard = validateNonBossRunNodes(
+			host,
+			scope.owner,
+			scope.ownerDepartment,
+			componentWfIds[i]!,
+			components[i]!.nodes,
+		);
+		if (!guard.ok) return { ok: false, message: guard.message };
+	}
+
 	const createdIds: string[] = [];
 	const renderedParts: string[] = [];
 	const allWarnings: string[] = [];
@@ -2049,7 +2196,7 @@ export async function createWfForHost(
 
 	for (let i = 0; i < components.length; i += 1) {
 		const comp = components[i]!;
-		const wfId = makeWorkflowId();
+		const wfId = componentWfIds[i]!;
 		const compName = req.name
 			? clipText(
 					redactCommandSecrets(components.length > 1 ? `${req.name} (${i + 1}/${components.length})` : req.name),

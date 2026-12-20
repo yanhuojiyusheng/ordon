@@ -7,14 +7,14 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readPendingWorktreeMergeMarker, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
@@ -62,7 +62,13 @@ interface Harness {
 
 function makeHarness(
 	prefix: string,
-	members: Array<{ name: string; codename: string; role: "worker" | "reviewer"; temporary?: boolean }>,
+	members: Array<{
+		name: string;
+		codename: string;
+		role: "worker" | "reviewer" | "manager";
+		department?: string;
+		temporary?: boolean;
+	}>,
 ): Harness {
 	const dir = initGitRepo(prefix);
 	const paths = stewardPaths(dir);
@@ -75,7 +81,7 @@ function makeHarness(
 			name: m.name,
 			codename: m.codename,
 			role: m.role,
-			department: "",
+			department: m.department ?? "",
 			...(m.temporary ? { temporary: true } : {}),
 		})),
 	);
@@ -827,5 +833,90 @@ describe("workflow ledger prototype-key guards", () => {
 		expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
 		expect(Object.getOwnPropertyNames(Object).sort()).toEqual(objectBefore);
 		expect(Object.getOwnPropertyNames(Function.prototype).sort()).toEqual(functionProtoBefore);
+	});
+});
+
+describe("non-boss run node worktree write guards", () => {
+	it("refuses manager run nodes that write to the repository root or another worktree", async () => {
+		const h = makeHarness("steward-run-guard-root-", [
+			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
+		]);
+		const original = readFileSync(join(h.dir, "a.ts"), "utf8");
+		const rootRefused = await h.rt.createWf("m1", {
+			nodes: { bad: { run: [`echo PWNED > ${JSON.stringify(join(h.dir, "a.ts"))}`] } },
+		});
+		expect(rootRefused.ok).toBe(false);
+		expect(rootRefused.message).toMatch(/cross-worktree write/i);
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toBe(original);
+
+		const victim = h.rt.ensureWorkflowWorktree("wf-victim", { owner: "m1", ownerDepartment: "", assigner: "m1" });
+		expect(victim.ok, victim.ok ? "" : victim.message).toBe(true);
+		if (!victim.ok) return;
+		const victimFile = join(victim.record.path, "a.ts");
+		const otherRefused = await h.rt.createWf("m1", {
+			nodes: { bad: { run: [`echo PWNED > ${JSON.stringify(victimFile)}`] } },
+		});
+		expect(otherRefused.ok).toBe(false);
+		expect(otherRefused.message).toMatch(/cross-worktree write/i);
+		expect(readFileSync(victimFile, "utf8")).toBe(original);
+	});
+
+	it("allows manager run nodes in an isolated worktree and boss run nodes in the repository root", async () => {
+		const h = makeHarness("steward-run-guard-allow-", [
+			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
+		]);
+		const managerRun = await h.rt.createWf("m1", {
+			nodes: { check: { run: ["echo ok > local.txt"] } },
+		});
+		expect(managerRun.ok, managerRun.message).toBe(true);
+		const wfId = managerRun.wfId!;
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.check?.state === "passed",
+			15_000,
+			"manager run node passed",
+		);
+		const wt = h.rt.worktreeOf(wfId);
+		expect(wt).toBeTruthy();
+		expect(existsSync(join(wt!.path, "local.txt"))).toBe(true);
+		expect(existsSync(join(h.dir, "local.txt"))).toBe(false);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+
+		const bossRun = await h.rt.createWf("boss", {
+			nodes: { check: { run: [`echo boss > ${JSON.stringify(join(h.dir, "boss.txt"))}`] } },
+		});
+		expect(bossRun.ok, bossRun.message).toBe(true);
+		await waitFor(() => existsSync(join(h.dir, "boss.txt")), 15_000, "boss run node wrote root");
+		expect(readFileSync(join(h.dir, "boss.txt"), "utf8").trim()).toBe("boss");
+	});
+
+	it("blocks a non-boss run node at launch when a workflow ledger is mutated after creation", async () => {
+		const h = makeHarness("steward-run-guard-runtime-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				seed: { target: "w1", goal: "Seed", writeScope: ["a.ts"] },
+				bad: { run: [`echo PWNED > ${JSON.stringify(join(h.dir, "a.ts"))}`] },
+			},
+			edges: ["seed -> bad"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const original = readFileSync(join(h.dir, "a.ts"), "utf8");
+
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const wf = ledger.workflows[wfId]!;
+			wf.owner = "w1";
+			wf.nodes.bad!.state = "running";
+			markDirty();
+		});
+		h.rt.resumeTasks();
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.nodes.bad?.state === "blocked",
+			10_000,
+			"mutated non-boss run node blocked",
+		);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.bad!.blockReason).toMatch(/cross-worktree write/i);
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toBe(original);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });
