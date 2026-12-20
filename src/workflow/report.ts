@@ -160,10 +160,18 @@ const CLI_USER_SECRET_RE = /(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:\
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
 const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
-/** `redis-cli -a<password>` / `-a <password>`: scoped to redis-cli so unrelated `-a` flags stay readable. */
-const REDIS_CLI_SHORT_PASSWORD_RE = /(\bredis-cli\b[^;&|\n]*?[ \t]-a(?:=[ \t]*|[ \t]+(?=[^\s-])|(?=[^\s=-])))(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|[^\s"';|&]+)/g;
-/** `redis-cli --pass <password>` / `--pass=<password>`: scoped to redis-cli and distinct from `--password`. */
-const REDIS_CLI_LONG_PASSWORD_RE = /(\bredis-cli\b[^;&|\n]*?[ \t]--pass(?:=[ \t]*|[ \t]+(?=[^\s-])))(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|[^\s"';|&]+)/g;
+/** Known redis-cli option tokens that may follow `-a`/`--pass` without being a password (including `--opt=value` spellings). */
+const REDIS_CLI_KNOWN_OPTION = String.raw`(?:-(?:4|6|a|c|d|e|h|i|n|p|r|s|u|v|V|x|X)|--(?:askpass|bigkeys|cacert|cacertdir|cert|client|cluster|command|csv|db|debug|eval|functions|help|hotkeys|info|insecure|interval|json|key|keystats|latency|latency-dist|latency-history|ldb|lru-test|memkeys|no-auth-warning|no-raw|output|pass|pattern|pipe|quoted-input|quoted-output|raw|rdb|repeat|replica|resp2|resp3|scan|slave|sni|stat|threads|tls|uri|url|user|verbose|version))(?:=[^\s"';|&]*)?(?=$|[\t =])`;
+/** `redis-cli -a<password>` / `-a <password>`: scoped to redis-cli so unrelated `-a` flags stay readable; dash-leading passwords are masked unless they are known options. */
+const REDIS_CLI_SHORT_PASSWORD_RE = new RegExp(
+	String.raw`(\bredis-cli\b[^;&|\n]*?[ \t]-a(?:=[ \t]*|[ \t]+(?!${REDIS_CLI_KNOWN_OPTION})|(?!${REDIS_CLI_KNOWN_OPTION})(?=[^\s=])))(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|[^\s"';|&]+)`,
+	"g",
+);
+/** `redis-cli --pass <password>` / `--pass=<password>`: scoped to redis-cli and distinct from `--password`; dash-leading passwords are masked unless they are known options. */
+const REDIS_CLI_LONG_PASSWORD_RE = new RegExp(
+	String.raw`(\bredis-cli\b[^;&|\n]*?[ \t]--pass(?:=[ \t]*|[ \t]+(?!${REDIS_CLI_KNOWN_OPTION})))(?:'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|[^\s"';|&]+)`,
+	"g",
+);
 
 /** Replace an inline header value while preserving its quotes and trailing sentence punctuation (`,`, `)`, `.` …). */
 function redactInlineHeaderValue(prefix: string, value: string): string {
