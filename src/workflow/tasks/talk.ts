@@ -114,18 +114,22 @@ export async function sendTalkForHost(
 	// The delivery style is decided on a fresh roster: the team snapshot from before the lock may already show another manager as incumbent.
 	const superior = isSuperiorOf(host.reload(), from, target);
 	const pendingReviewIds: string[] = [];
+	const recordPendingReviewId = (record: AssignedTaskRecord) => {
+		const id = record.workflowId ?? record.taskId;
+		if (!pendingReviewIds.includes(id)) pendingReviewIds.push(id);
+	};
 	if (superior) {
 		if (explicitTaskId) {
 			const linked = host.assignedTasks.get(explicitTaskId);
 			if (linked && linked.target === target.name && linked.state === "pending_review") {
-				pendingReviewIds.push(linked.taskId);
+				recordPendingReviewId(linked);
 			}
 		} else {
 			const targetTasks = hooks.assignedTasksOf(target.name);
 			const hasActiveOrQueued = targetTasks.some((r) => r.state === "active" || r.state === "queued");
 			if (!hasActiveOrQueued) {
 				for (const r of targetTasks) {
-					if (r.state === "pending_review") pendingReviewIds.push(r.taskId);
+					if (r.state === "pending_review") recordPendingReviewId(r);
 				}
 			}
 		}
