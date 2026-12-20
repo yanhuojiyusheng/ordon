@@ -463,6 +463,7 @@ describe("finish_wf step taskId guard", () => {
 		const wt = h.rt.worktreeOf(wfId)!;
 		writeFileSync(join(wt.path, "a.ts"), "export const a = 42;\n", "utf8");
 		recordTaskVerification(h.paths, wfId, {
+			at: Date.now(),
 			command: "pnpm unit",
 			relCwd: ".",
 			fingerprint: "fp-1",
