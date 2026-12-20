@@ -718,6 +718,8 @@ export function loopBody(wf: Pick<GraphWorkflowRecord, "edges">, start: string, 
  * Enforce static serial-write safety inside a single connected component:
  * every pair of write nodes `(u, v)` must either be ordered in the forward DAG (`u ->* v` or `v ->* u`)
  * or mutually exclusive via opposite `pass`/`fail` guards of a common ancestor verdict node.
+ * A forward order alone is not enough across a loop re-entry: a back-edge can re-activate a write
+ * node inside its loop body while a downstream write outside that body is still running.
  */
 function assertSerialWritesInComponent(
 	nodeOrder: readonly string[],
@@ -788,18 +790,33 @@ function assertSerialWritesInComponent(
 		return set.has(to);
 	};
 
+	const oppositeGuard = (guard: string): string | undefined => {
+		const idx = guard.lastIndexOf(":");
+		if (idx < 0) return undefined;
+		const node = guard.slice(0, idx);
+		const verdict = guard.slice(idx + 1);
+		if (verdict === "pass") return `${node}:fail`;
+		if (verdict === "fail") return `${node}:pass`;
+		return undefined;
+	};
+
 	const areMutuallyExclusive = (u: string, v: string): boolean => {
 		const gu = mustGuards.get(u) ?? new Set<string>();
 		const gv = mustGuards.get(v) ?? new Set<string>();
 		for (const guard of gu) {
-			const idx = guard.lastIndexOf(":");
-			if (idx < 0) continue;
-			const node = guard.slice(0, idx);
-			const verdict = guard.slice(idx + 1);
-			const opposite = verdict === "pass" ? `${node}:fail` : `${node}:pass`;
-			if (gv.has(opposite)) return true;
+			const opposite = oppositeGuard(guard);
+			if (opposite && gv.has(opposite)) return true;
 		}
 		return false;
+	};
+
+	const throwConcurrent = (u: string, v: string, loop?: { from: string; to: string }): never => {
+		const loopNote = loop
+			? ` Loop re-entry on "${loop.from} -> ${loop.to}" can re-activate "${u}" while "${v}" is still running.`
+			: "";
+		throw new Error(
+			`Concurrent write nodes "${u}" and "${v}" cannot share one pipeline worktree.${loopNote} Serialize them with an edge ("${u} -> ${v}"), place them on opposite pass/fail branches, or split them into disconnected pipelines (or separate create_wf calls) so each gets its own isolated worktree.`,
+		);
 	};
 
 	for (let i = 0; i < writeIds.length; i += 1) {
@@ -807,9 +824,33 @@ function assertSerialWritesInComponent(
 		for (let j = i + 1; j < writeIds.length; j += 1) {
 			const v = writeIds[j]!;
 			if (reaches(u, v) || reaches(v, u) || areMutuallyExclusive(u, v)) continue;
-			throw new Error(
-				`Concurrent write nodes "${u}" and "${v}" cannot share one pipeline worktree. Serialize them with an edge ("${u} -> ${v}"), place them on opposite pass/fail branches, or split them into disconnected pipelines (or separate create_wf calls) so each gets its own isolated worktree.`,
-			);
+			throwConcurrent(u, v);
+		}
+	}
+
+	// A forward edge `u ->* v` only proves serialization on a single pass. When a back-edge
+	// re-activates the loop body, a write inside the body can run again while a downstream
+	// write outside the body is still in flight; only proven mutual exclusion makes that safe.
+	for (const back of internalEdges) {
+		if (!back.back) continue;
+		const body = loopBody({ edges: [...internalEdges] }, back.to, back.from);
+		const bodyWrites = writeIds.filter((id) => body.has(id));
+		if (bodyWrites.length === 0) continue;
+		const reentryGuard =
+			isVerdictNode(nodes[back.from]) && (back.when === "pass" || back.when === "fail")
+				? `${back.from}:${back.when}`
+				: undefined;
+		const reentryOpposite = reentryGuard ? oppositeGuard(reentryGuard) : undefined;
+		for (const u of bodyWrites) {
+			for (const v of writeIds) {
+				if (body.has(v)) continue;
+				if (!reaches(u, v) && !reaches(back.to, v)) continue;
+				if (areMutuallyExclusive(u, v)) continue;
+				// Re-entry happens only on the back-edge outcome; a downstream write guarded by the opposite
+				// verdict outcome (e.g. `r -> v (pass)` when `r -> u (fail)` re-enters) cannot overlap.
+				if (reentryOpposite && (mustGuards.get(v) ?? new Set<string>()).has(reentryOpposite)) continue;
+				throwConcurrent(u, v, { from: back.from, to: back.to });
+			}
 		}
 	}
 }

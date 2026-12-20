@@ -279,6 +279,38 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(excl).toHaveLength(1);
 	});
 
+	it("rejects a loop re-entry that can reactivate a write while a downstream write outside the loop body is still running", () => {
+		// u -> r and u -> v fire concurrently; when r fails, re-enterLoop(r -> u) reactivates u
+		// while v (outside loopBody(u, r)) is not cancelled/reset.
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						u: { target: "w1", goal: "edit a" },
+						v: { target: "w2", goal: "edit b" },
+						r: { run: ["exit 1"] },
+					},
+					edges: ["u -> r", "u -> v", "r -> u (fail, max=3)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/Concurrent write nodes "u" and "v"/);
+
+		// Legal serial loop: v only runs on r pass, while r fail re-enters u.
+		const legal = compileWorkflowComponents(
+			{
+				nodes: {
+					u: { target: "w1", goal: "edit a" },
+					r: { run: ["test -f ok"] },
+					v: { target: "w2", goal: "edit b" },
+				},
+				edges: ["u -> r", "r -> u (fail, max=3)", "r -> v (pass)"],
+			},
+			compileOpts(),
+		);
+		expect(legal).toHaveLength(1);
+	});
+
 	it("rejects git push in run nodes, readOnly+writeScope conflicts, and invalid explicit output", () => {
 		expect(() =>
 			compileWorkflowComponents({ nodes: { push: { run: ["git push origin master"] } } }, compileOpts()),
