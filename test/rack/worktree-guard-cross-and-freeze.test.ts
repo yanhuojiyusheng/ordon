@@ -95,6 +95,11 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`perl -pie 's/base/hack/' "${deptWt}/README.md"`,
 			`perl -Mstrict -pi -e 's/base/hack/' "${deptWt}/README.md"`,
 			`cd "${repo}" && sed -ni 's/base/hack/p' README.md`,
+			`git -c alias.bb='!git -C "${repo}" reset --hard' bb`,
+			`git -c alias.bb='!touch "${repo}/src/index.ts"' bb`,
+			`git -c alias.bb='!git -C "${deptWt}" checkout -- README.md' bb`,
+			`git -C "${repo}" -c alias.bb='!touch src/index.ts' bb`,
+			`git -c alias.a='bb' -c alias.bb='!touch "${repo}/src/index.ts"' a`,
 			`patch -d "${deptWt}" -p1`,
 			`echo hack > "${deptWt}/README.md"`,
 			`echo hack>"${repo}/README.md"`,
@@ -156,6 +161,10 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`perl -e 'print "i"' "${deptWt}/README.md"`,
 			`cd "${repo}" && sed -n '1p' README.md`,
 			`cd "${repo}" && sed -e 's/i/j/' README.md`,
+			`git -c alias.st='!git status' st`,
+			`git -c alias.bb='!git -C "${ownWt}" status' bb`,
+			`git -c alias.bb='!git status' bb`,
+			`git -c alias.bb='!git -C "${deptWt}" status' bb`,
 			`echo note > "${repo}/.pi/steward/tmp/note.md"`,
 			`echo scratch > "${outsideScratch}"`,
 		];
@@ -171,6 +180,14 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			);
 			expect(res, `expected checkWorktreeToolCall to pass: ${command}`).toBeUndefined();
 		}
+	});
+
+	it("resolves configured repository aliases before checking foreign targets", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		execFileSync("git", ["-C", repo, "config", "alias.bb", `!git -C "${repo}" reset --hard`], { stdio: "pipe" });
+		execFileSync("git", ["-C", repo, "config", "alias.st", "!git status"], { stdio: "pipe" });
+		expect(containsCrossWorktreeWriteCommand("git bb", ownWt, repo)).toBe(true);
+		expect(containsCrossWorktreeWriteCommand("git st", ownWt, repo)).toBe(false);
 	});
 
 	it("blocks raw git worktree mutations wrapped in unknown launchers outside isolation", () => {

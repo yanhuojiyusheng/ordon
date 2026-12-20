@@ -1424,10 +1424,8 @@ function stripGitConfigComment(line: string): string {
 /** Decode the value part of one git config entry (`"!git stash"` → `!git stash`). */
 function decodeGitConfigValue(raw: string): string {
 	const trimmed = raw.trim();
-	if (!(trimmed.startsWith('"') && trimmed.endsWith('"')) || trimmed.length < 2) return trimmed;
-	return trimmed
-		.slice(1, -1)
-		.replace(/\\(\"|\\|n|t)/g, (_match, esc: string) => (esc === "n" ? "\n" : esc === "t" ? "\t" : esc));
+	const body = trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2 ? trimmed.slice(1, -1) : trimmed;
+	return body.replace(/\\(\"|\\|n|t)/g, (_match, esc: string) => (esc === "n" ? "\n" : esc === "t" ? "\t" : esc));
 }
 
 /** Merge the `alias.*` entries of one git config file (higher-precedence files are read later and overwrite). */
@@ -2039,6 +2037,10 @@ function tokensMutateForeignGit(
 	baseCwd: string,
 	repoRoot?: string,
 	ownWorktreesDir?: string,
+	raw?: readonly ShellWord[],
+	inherited?: InheritedGitConfig,
+	hops = 0,
+	depth = 0,
 ): boolean {
 	if (cmd !== "git" && cmd !== "git.exe") return false;
 	let gitCwd = currentCwd;
@@ -2048,18 +2050,11 @@ function tokensMutateForeignGit(
 	const envGitDir = env?.get("GIT_DIR");
 	if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(currentCwd, envGitDir));
 
-	let subIdx = rest.length;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (!arg) continue;
-		if (arg === "--") {
-			subIdx = i + 1;
-			break;
-		}
-		if (!arg.startsWith("-")) {
-			subIdx = i;
-			break;
-		}
+		if (arg === "--") break;
+		if (!arg.startsWith("-")) break;
 		if (arg === "-C" && i + 1 < rest.length) {
 			const nextDir = rest[i + 1]!;
 			gitCwd = isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
@@ -2087,8 +2082,60 @@ function tokensMutateForeignGit(
 		}
 	}
 	targetDirs.push(gitCwd);
-	const sub = rest[subIdx];
-	const subArgs = rest.slice(subIdx + 1);
+	const subIdx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
+	const sub = subIdx >= 0 ? rest[subIdx] : undefined;
+	const subArgs = subIdx >= 0 ? rest.slice(subIdx + 1) : [];
+	// A subcommand folded from an expansion cannot be trusted as a builtin: it could resolve to a foreign-writing alias.
+	if (subIdx >= 0 && raw?.[subIdx]?.expanded) return true;
+	// Git aliases (`-c alias.x=...`, configured aliases) can hide foreign mutations behind a non-builtin subcommand.
+	if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {
+		const overrides = gitConfigOverrides(rest, env, raw, inherited);
+		const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, currentCwd), overrides, env);
+		if (alias !== undefined) {
+			if ("unknown" in alias) return true;
+			const value = alias.value.trim();
+			if (!value) return false;
+			const nested: InheritedGitConfig = {
+				values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+				unresolvedAliases: overrides.unresolvedAliases,
+				configUnknown: overrides.configUnknown,
+			};
+			// `!command` aliases run through the shell; inspect the payload as a fresh shell command with the same alias table.
+			if (value.startsWith("!")) {
+				const payload = [value.slice(1).trim(), ...subArgs].filter(Boolean).join(" ");
+				return containsCrossWorktreeWriteCommandWithContext(
+					payload,
+					baseCwd,
+					repoRoot,
+					depth + 1,
+					ownWorktreesDir,
+					nested,
+					env,
+					gitCwd,
+					hops + 1,
+				);
+			}
+			// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion.
+			if (stripGitConfigComment(value) !== value) return false;
+			const expanded = tokenizeSegment(value)[0] ?? [];
+			const words = expanded.map((word) => word.text);
+			const head = words[0];
+			if (!head) return false;
+			return tokensMutateForeignGit(
+				"git",
+				[...rest.slice(0, subIdx), head, ...words.slice(1), ...subArgs],
+				env,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+				undefined,
+				nested,
+				hops + 1,
+				depth,
+			);
+		}
+	}
 	// Inside an isolated worktree, `git worktree <add|remove|move|prune|lock|unlock|repair>` mutates repo-wide worktree state across siblings even without `-C`.
 	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs)) return true;
 	const targetsForeign = targetDirs.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
@@ -2348,23 +2395,52 @@ export function containsCrossWorktreeWriteCommand(
 	depth = 0,
 	ownWorktreesDir?: string,
 ): boolean {
+	return containsCrossWorktreeWriteCommandWithContext(command, baseCwd, repoRoot, depth, ownWorktreesDir);
+}
+
+function containsCrossWorktreeWriteCommandWithContext(
+	command: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	depth: number,
+	ownWorktreesDir: string | undefined,
+	inherited?: InheritedGitConfig,
+	initialEnv?: Map<string, string>,
+	initialCwd?: string,
+	initialHops = 0,
+): boolean {
 	if (!command || depth > 4) return false;
 	return inspectShellCommand(
 		command,
 		depth,
 		(cmd, rest, env, cwd, raw, segment) => {
+			const segmentEnv = mergePrefixEnv(initialEnv, env);
 			const effectiveCwd = cwd ?? baseCwd;
 			const detect = (
 				innerCmd: string,
 				innerRest: string[],
-				_innerRaw?: readonly ShellWord[],
+				innerRaw?: readonly ShellWord[],
 				innerEnv?: Map<string, string>,
 				innerCwd?: string,
 				innerSegment?: string,
 			): boolean => {
 				const targetCwd = innerCwd ?? effectiveCwd;
-				const targetEnv = innerEnv ?? env;
-				if (tokensMutateForeignGit(innerCmd, innerRest, targetEnv, targetCwd, baseCwd, repoRoot, ownWorktreesDir)) {
+				const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
+				if (
+					tokensMutateForeignGit(
+						innerCmd,
+						innerRest,
+						targetEnv,
+						targetCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+						innerRaw,
+						inherited,
+						initialHops,
+						depth,
+					)
+				) {
 					return true;
 				}
 				return tokensMutateForeignFiles(
@@ -2377,14 +2453,14 @@ export function containsCrossWorktreeWriteCommand(
 					ownWorktreesDir,
 				);
 			};
-			if (detect(cmd, rest, raw, env, effectiveCwd, segment)) return true;
+			if (detect(cmd, rest, raw, undefined, effectiveCwd, segment)) return true;
 			if (effectiveCwd !== CWD_UNKNOWN && isForeignRepoPath(effectiveCwd, baseCwd, baseCwd, repoRoot, ownWorktreesDir)) {
 				if (cmd !== "git" && cmd !== "git.exe" && !isForeignCwdReadOnlyCmd(cmd, rest)) return true;
 			}
 			if (isForeignCwdReadOnlyCmd(cmd, rest)) return false;
 			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, detect);
 		},
-		baseCwd,
+		initialCwd ?? baseCwd,
 	);
 }
 
