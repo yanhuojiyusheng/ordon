@@ -100,10 +100,19 @@ it("view/messages: summary redaction/truncation, filtering and formatting", () =
 });
 
 it("formatTokens rounds the 999.5k boundary into M instead of emitting 1000k", () => {
+	expect(formatTokens(850)).toBe("850");
 	expect(formatTokens(999_499)).toBe("999k");
 	expect(formatTokens(999_500)).toBe("1.0M");
 	expect(formatTokens(999_999)).toBe("1.0M");
 	expect(formatTokens(1_000_000)).toBe("1.0M");
+});
+
+it("formatTokens promotes rounded B/T boundaries and handles non-finite or negative values", () => {
+	expect(formatTokens(999_950_000)).toBe("1.0B");
+	expect(formatTokens(1e12)).toBe("1.0T");
+	expect(formatTokens(Number.NaN)).toBe("0");
+	expect(formatTokens(Number.POSITIVE_INFINITY)).toBe("0");
+	expect(formatTokens(-5)).toBe("0");
 });
 
 it("view/layout: direct staff left, manager on top, vacancy placeholder, paging and four size tiers", () => {
