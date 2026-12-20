@@ -671,7 +671,7 @@ export function writeNoteFile(filePath: string, content: string): void {
 	mkdirSync(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 	replaceFileAtomic(tmp, filePath, (tmpPath) => {
-		writeFileSync(tmpPath, normalizeNoteLineEndings(content), "utf8");
+		writeFileSync(tmpPath, normalizeNoteLineEndings(redactCommandSecrets(content)), "utf8");
 	});
 }
 
@@ -846,9 +846,11 @@ export function prependBoundedNoteEntries(
  * same `paths.locks`, so both write paths share the lock from `notesLockName(filePath)`.
  */
 export function prependBoundedNote(filePath: string, entry: string, maxChars = MAX_NOTES_CHARS, locksDir?: string): void {
+	// Redact before clipping/measuring so a secret replacement cannot change the length after the cap was enforced.
+	const safeEntry = redactCommandSecrets(entry);
 	const write = (): void => {
 		const existing = existsSync(filePath) ? parseNoteEntries(readFileSync(filePath, "utf8")) : [];
-		const result = prependBoundedNoteEntries(existing, entry, maxChars);
+		const result = prependBoundedNoteEntries(existing, safeEntry, maxChars);
 		writeNoteFile(filePath, result.text);
 	};
 	if (locksDir) withPathLock({ locks: locksDir }, notesLockName(filePath), write);

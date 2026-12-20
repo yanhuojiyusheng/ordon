@@ -643,3 +643,101 @@ it("notes injection truncation: task notes + project notes cap at 800 chars with
 	expect(updated.scope, "prepending a fresh task note must invalidate scope").not.toBe(base.scope);
 	expect(updated.taskScopeEntries?.["t-1"], "prepending a task note must update taskScopeEntries").not.toBe(base.taskScopeEntries?.["t-1"]);
 });
+
+it("M13: note helpers, boss/member notes, and task rec.notes redact credentials before disk and measure after redaction", async () => {
+	const { writeNoteFile, prependBoundedNote } = __load0;
+	const { notesFile } = __load2;
+	const dir = mkdtempSync(join(tmpdir(), "steward-notes-redact-"));
+	try {
+		const paths = stewardPaths(dir);
+		const team = loadTeam(paths);
+		hireStaff(team, paths, [
+			{ name: "m1", codename: "Mia", role: "manager", department: "eng" },
+			{ name: "w1", codename: "Alex", role: "worker", department: "eng" },
+		]);
+		saveTeam(paths, team);
+
+		const rawSecret = String.fromCharCode(115, 107, 45, 110, 111, 116, 101, 115);
+		const rawPass = String.fromCharCode(112, 119, 45, 110, 111, 116, 101, 115);
+		const secret = `API_KEY=${rawSecret}`;
+		const url = `https://alice:${rawPass}@example.com/repo`;
+		const rawMarkers = [rawSecret, rawPass];
+		const assertRedacted = (text: string, label: string) => {
+			expect(!rawMarkers.some((marker) => text.includes(marker)), `${label} leaked plaintext credentials: ${text}`).toBeTruthy();
+			expect(text.includes("[REDACTED]"), `${label} must contain [REDACTED]: ${text}`).toBeTruthy();
+		};
+
+		const direct = join(dir, "direct-notes.md");
+		writeNoteFile(direct, `${secret} ${url}`);
+		assertRedacted(readFileSync(direct, "utf8"), "writeNoteFile");
+		const prepended = join(dir, "prepend-notes.md");
+		prependBoundedNote(prepended, `${secret} ${url}`, 400);
+		assertRedacted(readFileSync(prepended, "utf8"), "prependBoundedNote");
+
+		// Redaction must happen before the length cap: a long URL credential clipped before its closing `@` would escape URL_CRED_RE and leak its password.
+		const cappedFile = join(dir, "cap-notes.md");
+		prependBoundedNote(cappedFile, `https://alice:${"p".repeat(100)}@example.com/repo`, 50);
+		const capped = readFileSync(cappedFile, "utf8");
+		expect(capped.length <= 50, `capped note must stay within 50 chars, actual ${capped.length}: ${capped}`).toBeTruthy();
+		expect(!capped.includes("pppp") && capped.includes("[REDACTED]"), `redaction must precede clipping: ${capped}`).toBeTruthy();
+
+		const replies: MemberMessage[] = [];
+		const rt = new StewardRuntime({
+			cwd: dir,
+			requestHireApproval: async () => true,
+			deliverToBoss: () => {},
+			onChange: () => {},
+		});
+		let releaseRun: (() => void) | undefined;
+		const runGate = new Promise<void>((resolve) => {
+			releaseRun = resolve;
+		});
+		rt.pool.runTask = async () => {
+			await runGate;
+			return { status: "done", text: "done" };
+		};
+		rt.pool.insert = async (name, text) => {
+			replies.push({ name, text });
+			return "";
+		};
+		rt.start();
+		try {
+			const noteFile = notesFile(paths, "w1");
+			rt.writeNotes("w1", `boss replace ${secret} ${url}`);
+			assertRedacted(readFileSync(noteFile, "utf8"), "boss writeNotes replace");
+			rt.prependNotes("w1", `boss prepend ${secret} ${url}`, "boss");
+			assertRedacted(readFileSync(noteFile, "utf8"), "boss prependNotes");
+			for (const handler of rt.pool.eventHandlers) {
+				handler("m1", { kind: "note", requestId: "note-redact-project", generation: 1, target: "w1", text: `member project ${secret} ${url}` });
+			}
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			assertRedacted(readFileSync(noteFile, "utf8"), "member project note");
+
+			const created = await rt.createTask("w1", "Handle notes", undefined, undefined, { title: "Notes" });
+			rt.writeNotes("w1", `boss task replace ${secret} ${url}`, created.taskId);
+			assertRedacted(readFileSync(paths.tasks, "utf8"), "boss task writeNotes replace");
+			rt.prependNotes("w1", `boss task prepend ${secret} ${url}`, "boss", created.taskId);
+			assertRedacted(readFileSync(paths.tasks, "utf8"), "boss task prependNotes");
+			for (const handler of rt.pool.eventHandlers) {
+				handler("m1", {
+					kind: "note",
+					requestId: "note-redact-task",
+					generation: 1,
+					target: "w1",
+					text: `member task ${secret} ${url}`,
+					taskId: created.taskId,
+				});
+			}
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			assertRedacted(readFileSync(paths.tasks, "utf8"), "member task note");
+			const stored = rt.assignedTasksOf("w1").find((task) => task.taskId === created.taskId);
+			expect((stored?.notes?.length ?? 0) > 0, "task rec.notes must be populated").toBeTruthy();
+			assertRedacted((stored?.notes ?? []).join("\n"), "task rec.notes");
+		} finally {
+			releaseRun?.();
+			rt.stop();
+		}
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});

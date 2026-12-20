@@ -4750,6 +4750,7 @@ export class StewardRuntime {
 	): void {
 		const cleanTaskId = taskId.trim();
 		if (!cleanTaskId) throw new Error("taskId cannot be empty");
+		const safeText = redactCommandSecrets(text);
 		this.tasks.mutateAssignedTasks((tasks, markDirty) => {
 			const rec = tasks.get(cleanTaskId);
 			if (!rec) {
@@ -4759,11 +4760,12 @@ export class StewardRuntime {
 				throw new Error(`Task ${cleanTaskId} belongs to ${rec.target}, not ${targetName} (target must match the task owner)`);
 			}
 			if (mode === "replace") {
-				const parsed = parseNoteEntries(text);
-				rec.notes = parsed.length > 0 ? parsed : [text];
+				const parsed = parseNoteEntries(safeText);
+				rec.notes = parsed.length > 0 ? parsed : [safeText];
 			} else {
-				const entry = authorLabel ? `[${authorLabel}] ${text}` : text;
-				const result = prependBoundedNoteEntries(rec.notes ?? [], entry, MAX_NOTES_CHARS);
+				const entry = authorLabel ? `[${authorLabel}] ${safeText}` : safeText;
+				const existing = (rec.notes ?? []).map((item) => redactCommandSecrets(item));
+				const result = prependBoundedNoteEntries(existing, entry, MAX_NOTES_CHARS);
 				rec.notes = result.entries;
 			}
 			markDirty();
@@ -4773,21 +4775,22 @@ export class StewardRuntime {
 	writeNotes(name: string, content: string, taskId?: string): string {
 		this.reload();
 		if (!hasVisibleText(content)) throw new Error("note content cannot be empty");
-		if (content.length > MAX_NOTES_CHARS) {
-			throw new Error(`note content exceeds the ${MAX_NOTES_CHARS}-character cap (${content.length} chars); condense it before replacing`);
+		const safeContent = redactCommandSecrets(content);
+		if (safeContent.length > MAX_NOTES_CHARS) {
+			throw new Error(`note content exceeds the ${MAX_NOTES_CHARS}-character cap (${safeContent.length} chars); condense it before replacing`);
 		}
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
 		const cleanTaskId = taskId?.trim() || undefined;
 		let dest: string;
 		if (cleanTaskId) {
-			this.saveTaskNote(resolved, cleanTaskId, content, "replace");
+			this.saveTaskNote(resolved, cleanTaskId, safeContent, "replace");
 			dest = `task:${cleanTaskId}`;
 		} else {
 			const memberRec = this.team.members[resolved];
 			dest = notesFile(this.paths, resolved, memberRec?.generation ?? 1, memberRec?.sessionFile);
 			// // Atomic write + path lock: shares the same lock as prependBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
-			withPathLock({ locks: this.paths.locks }, notesLockName(dest), () => writeNoteFile(dest, content));
+			withPathLock({ locks: this.paths.locks }, notesLockName(dest), () => writeNoteFile(dest, safeContent));
 		}
 		void this.syncMemberContext(resolved, true).catch(() => {});
 		this.emitViz({
