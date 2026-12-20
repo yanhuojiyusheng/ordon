@@ -3,7 +3,7 @@ import { Text } from "@earendil-works/pi-tui";
 import type { PlanEntry } from "../../extension/plan-entry.js";
 import { pickLang } from "../../i18n/index.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
-import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 import { bossFinishWfParametersSchema } from "../wf-schema.js";
 
 type FinishWfDetails = {
@@ -58,17 +58,14 @@ export function createFinishWfTool(
 				...(res.ok ? {} : { isError: true }),
 			};
 		},
-		renderCall(args, theme) {
-			const count = args.items?.length ?? args.wfIds?.length ?? (args.wfId ? 1 : 0);
-			const label = args.wfId ?? (count > 0 ? `${count} wf(s)` : "");
-			const tag = args.outcome === "cancelled" ? "cancel" : args.merge ? "merge" : "done";
-			return new Text(theme.fg("toolTitle", theme.bold(`finish_wf ${tag}${label ? ` ${label}` : ""}`)), 0, 0);
-		},
-		renderResult(result, _opts, theme) {
+		renderResult(result, { expanded }, theme, { outputPad }) {
+			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+			if (expanded) {
+				return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			}
 			const d = result.details;
-			const first = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const head = first.split("\n")[0] ?? "";
-			const ok = d?.ok !== false;
+			const head = text.split("\n")[0] ?? "";
+			const ok = d?.ok !== false && !result.isError;
 			const badge = ok
 				? theme.fg(
 						"success",
@@ -78,7 +75,7 @@ export function createFinishWfTool(
 						}),
 					)
 				: theme.fg("error", pickLang(cardLang(), { zh: "✗ 工作流收尾失败", en: "✗ finish_wf failed" }));
-			return new Text(cardJoin([badge, theme.fg("dim", head)]), 0, 0);
+			return new Text(head ? `${badge} · ${theme.fg("dim", head)}` : badge, outputPad, 0);
 		},
 	};
 }

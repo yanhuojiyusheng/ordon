@@ -6,6 +6,7 @@ import { createFinishWfTool } from "../../src/tools/boss/finish-wf.js";
 import { createFireTool } from "../../src/tools/boss/fire.js";
 import { createHireTool } from "../../src/tools/boss/hire.js";
 import { createPlanTool } from "../../src/tools/boss/plan.js";
+import { createPoolTool } from "../../src/tools/boss/pool.js";
 import { createTalkTool } from "../../src/tools/boss/talk.js";
 import { createUpdateWfTool } from "../../src/tools/boss/update-wf.js";
 import { createMemberPlanTool } from "../../src/tools/member/plan.js";
@@ -168,5 +169,30 @@ it("bilingual cards: fire has no Chinese label (only echoes model text); neither
 		const out = render(fire, textResult(undefined));
 		expect(out.includes("model-side receipt"), `${lang}: fire card should echo the model text: ${out}`).toBeTruthy();
 		expect(out, `${lang}: fire card must not invent a Chinese label: ${out}`).not.toMatch(/[\u4e00-\u9fff]/);
+	}
+});
+
+it("workflow and pool tools let Pi render real call arguments and expand full multi-line results", () => {
+	const tools = [
+		createCreateWfTool(getRuntime),
+		createFinishWfTool(getRuntime),
+		createUpdateWfTool(getRuntime),
+		createPoolTool(getRuntime),
+	];
+	const multiLine = {
+		isError: false,
+		content: [{ type: "text", text: "First summary line\nSecond detail line\nThird graph line" }],
+		details: { ok: true, wfId: "wf-1", outcome: "done" },
+	};
+	setCardLang("zh");
+	for (const tool of tools) {
+		expect(tool.renderCall, `${tool.name} must not override Pi's default argument renderer`).toBeUndefined();
+		const collapsed = render(stubbed(tool), multiLine, false);
+		expect(collapsed).toContain("First summary line");
+		expect(collapsed).not.toContain("Third graph line");
+		const expanded = render(stubbed(tool), multiLine, true);
+		expect(expanded).toContain("First summary line");
+		expect(expanded).toContain("Second detail line");
+		expect(expanded).toContain("Third graph line");
 	}
 });

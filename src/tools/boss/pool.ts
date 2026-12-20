@@ -2,7 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
-import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 import { poolParametersSchema, type PoolToolParams } from "../pool-schema.js";
 
 type PoolToolDetails = {
@@ -39,21 +39,18 @@ export function createPoolTool(
 				...(res.ok ? {} : { isError: true }),
 			};
 		},
-		renderCall(args, theme) {
-			const act = args.action ?? "list";
-			const namePart = args.name ? ` ${args.name}` : "";
-			const rolePart = args.role ? ` (${args.role})` : "";
-			return new Text(theme.fg("toolTitle", theme.bold(`pool ${act}${namePart}${rolePart}`)), 0, 0);
-		},
-		renderResult(result, _opts, theme) {
+		renderResult(result, { expanded }, theme, { outputPad }) {
+			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+			if (expanded) {
+				return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			}
 			const d = result.details;
-			const first = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const head = first.split("\n")[0] ?? "";
-			const ok = d?.ok !== false;
+			const head = text.split("\n")[0] ?? "";
+			const ok = d?.ok !== false && !result.isError;
 			const badge = ok
 				? theme.fg("success", pickLang(cardLang(), { zh: "✓ 人员池已更新", en: "✓ Pool updated" }))
 				: theme.fg("error", pickLang(cardLang(), { zh: "✗ 人员池操作失败", en: "✗ Pool action failed" }));
-			return new Text(cardJoin([badge, theme.fg("dim", head)]), 0, 0);
+			return new Text(head ? `${badge} · ${theme.fg("dim", head)}` : badge, outputPad, 0);
 		},
 	};
 }

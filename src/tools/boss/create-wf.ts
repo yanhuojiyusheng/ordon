@@ -2,7 +2,7 @@ import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding
 import { Text } from "@earendil-works/pi-tui";
 import { pickLang } from "../../i18n/index.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
-import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
+import { cardLang, setCardLang } from "../card-lang.js";
 import { bossCreateWfParametersSchema, type BossCreateWfParams } from "../wf-schema.js";
 
 const SELF_TARGETS = new Set(["boss", "self", "me"]);
@@ -68,27 +68,18 @@ export function createCreateWfTool(
 				...(res.ok ? {} : { isError: true }),
 			};
 		},
-		renderCall(args, theme) {
-			const tag = args.wfId
-				? `rework ${args.wfId}`
-				: args.items?.length
-					? `${args.items.length} items`
-					: args.nodes
-						? `${Object.keys(args.nodes).length} nodes`
-						: args.target
-							? args.target
-							: "";
-			return new Text(theme.fg("toolTitle", theme.bold(`create_wf${tag ? ` ${tag}` : ""}`)), 0, 0);
-		},
-		renderResult(result, _opts, theme) {
+		renderResult(result, { expanded }, theme, { outputPad }) {
+			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
+			if (expanded) {
+				return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			}
 			const d = result.details;
-			const first = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const head = first.split("\n")[0] ?? "";
-			const ok = d?.ok !== false;
+			const head = text.split("\n")[0] ?? "";
+			const ok = d?.ok !== false && !result.isError;
 			const badge = ok
 				? theme.fg("success", pickLang(cardLang(), { zh: "✓ 工作流已创建", en: "✓ Workflow launched" }))
 				: theme.fg("error", pickLang(cardLang(), { zh: "✗ 创建工作流失败", en: "✗ create_wf failed" }));
-			return new Text(cardJoin([badge, theme.fg("dim", head)]), 0, 0);
+			return new Text(head ? `${badge} · ${theme.fg("dim", head)}` : badge, outputPad, 0);
 		},
 	};
 }
