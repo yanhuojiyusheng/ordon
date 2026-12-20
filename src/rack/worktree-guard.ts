@@ -264,29 +264,28 @@ const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
 
 /**
- * Short-option cluster that hands a shell its payload (`-c`, `+c`, and combined forms such as `-lc`/`-cl`/`+lc`/`+Oc`): the next
- * word is a command line, not an operand. Long options (`--noprofile`) never match because of the leading sign.
+ * Short-option cluster that hands a shell its payload (`-c`, `+c`, combined forms such as `-lc`/`-cl`/`+lc`/`+Oc`): the next
+ * word is a command line, not an operand. Only lowercase short-option letters plus the short `-O`/`-C` option letters are
+ * accepted, so long single-dash options such as `-NoProfile`/`-Command` are never mistaken for a command-flag cluster.
  */
-const SHELL_COMMAND_FLAG = /^[+-][A-Za-z]*c[A-Za-z]*$/;
+const SHELL_COMMAND_FLAG = /^[+-][a-zCO]*c[a-zCO]*$/;
 
-/** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`); the value is not a script. */
-const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt"]);
+/** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`, `zsh --emulate sh`); the value is not a script. */
+const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt", "--emulate"]);
 const PWSH_BINARIES = new Set(["pwsh", "pwsh.exe", "powershell", "powershell.exe"]);
 
 interface ShellArgParse {
 	sawCommandFlag: boolean;
-	commandString?: { word: string; index: number };
+	commandString?: { word: string; index: number; expanded?: boolean };
 	scriptOperand: boolean;
 	stdinSource: boolean;
 }
 
-/**
- * Parse the arguments of a shell invocation (`bash -o pipefail -c -- '…'`): redirections are filtered out, then options are
- * scanned up to the first operand. `-c` / short clusters select command-string mode, value-taking options consume their value,
- * and `--` ends option parsing; the first non-option operand is the command string (or a script path without `-c`).
- */
-function parseShellArgs(rest: string[], shellCmd = ""): ShellArgParse {
-	const pwshShell = PWSH_BINARIES.has(shellCmd.toLowerCase());
+/** Filter redirection words out of a shell argument list while recording stdin-sourced scripts. */
+function collectShellArgWords(rest: string[]): {
+	args: Array<{ word: string; index: number }>;
+	stdinSource: boolean;
+} {
 	const args: Array<{ word: string; index: number }> = [];
 	let redirectTarget = false;
 	let stdinSource = false;
@@ -308,6 +307,102 @@ function parseShellArgs(rest: string[], shellCmd = ""): ShellArgParse {
 		}
 		args.push({ word, index: i });
 	}
+	return { args, stdinSource };
+}
+
+/** PowerShell `-Command` (case-insensitive prefix `-c`..`-command`). */
+function isPwshCommandOption(name: string): boolean {
+	return name.length >= 1 && "command".startsWith(name);
+}
+
+/** PowerShell valueless switches (case-insensitive prefixes: `-nop`..`-noprofile`, `-noe`..`-noexit`, `-nol`..`-nologo`, `-noni`..`-noninteractive`). */
+function isPwshFlagOption(name: string): boolean {
+	return (
+		(name.length >= 3 && "noprofile".startsWith(name)) ||
+		(name.length >= 3 && "noexit".startsWith(name)) ||
+		(name.length >= 3 && "nologo".startsWith(name)) ||
+		(name.length >= 4 && "noninteractive".startsWith(name))
+	);
+}
+
+/** PowerShell value-taking options (`-ExecutionPolicy`/`-ex`/`-ep`, `-WindowStyle`/`-w`, …), case-insensitive prefixes/aliases. */
+function isPwshValueOption(name: string): boolean {
+	return (
+		name === "ep" ||
+		(name.length >= 2 && "executionpolicy".startsWith(name)) ||
+		name === "w" ||
+		(name.length >= 2 && "windowstyle".startsWith(name)) ||
+		name === "wd" ||
+		(name.length >= 2 && "workingdirectory".startsWith(name)) ||
+		(name.length >= 6 && "configurationname".startsWith(name)) ||
+		name === "if" ||
+		(name.length >= 3 && "inputformat".startsWith(name)) ||
+		name === "o" ||
+		name === "of" ||
+		(name.length >= 2 && "outputformat".startsWith(name)) ||
+		(name.length >= 3 && "settingsfile".startsWith(name)) ||
+		name === "cus" ||
+		(name.length >= 4 && "custompipename".startsWith(name))
+	);
+}
+
+/**
+ * Dedicated PowerShell argument parser: PowerShell options are case-insensitive prefixes (not POSIX short clusters), and
+ * `-Command`/`-c` consumes every remaining word joined by spaces as the command text.
+ */
+function parsePwshArgs(rest: string[], raw?: readonly ShellWord[]): ShellArgParse {
+	const { args, stdinSource } = collectShellArgWords(rest);
+	let scriptOperand = false;
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const { word, index } = args[i]!;
+		if (!word) continue;
+		if (!optionsDone && word === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && word.startsWith("-") && word.length > 1) {
+			const body = word.slice(1);
+			const colon = body.indexOf(":");
+			const option = (colon >= 0 ? body.slice(0, colon) : body).toLowerCase();
+			const attached = colon >= 0 ? body.slice(colon + 1) : undefined;
+			if (isPwshCommandOption(option)) {
+				const payloadArgs = args.slice(i + 1);
+				const parts = attached !== undefined ? [attached, ...payloadArgs.map((arg) => arg.word)] : payloadArgs.map((arg) => arg.word);
+				const payload = parts.filter((part) => part.length > 0).join(" ");
+				const firstIndex = attached !== undefined ? index : (payloadArgs[0]?.index ?? index);
+				const expanded =
+					(raw?.[index]?.expanded ?? false) || payloadArgs.some((arg) => raw?.[arg.index]?.expanded ?? false);
+				return {
+					sawCommandFlag: true,
+					commandString: { word: payload, index: firstIndex, expanded },
+					scriptOperand,
+					stdinSource,
+				};
+			}
+			if (isPwshFlagOption(option)) continue;
+			if (isPwshValueOption(option)) {
+				if (attached === undefined) i++;
+				continue;
+			}
+			continue;
+		}
+		optionsDone = true;
+		scriptOperand = true;
+		break;
+	}
+	return { sawCommandFlag: false, scriptOperand, stdinSource };
+}
+
+/**
+ * Parse the arguments of a POSIX shell invocation (`bash -o pipefail -c -- '…'`): redirections are filtered out, then options
+ * are scanned up to the first operand. `-c` / short clusters select command-string mode, value-taking options consume their
+ * value, and `--` ends option parsing; the first non-option operand is the command string (or a script path without `-c`).
+ * PowerShell/powershell is routed to `parsePwshArgs` instead.
+ */
+function parseShellArgs(rest: string[], shellCmd = "", raw?: readonly ShellWord[]): ShellArgParse {
+	if (PWSH_BINARIES.has(shellCmd.toLowerCase())) return parsePwshArgs(rest, raw);
+	const { args, stdinSource } = collectShellArgWords(rest);
 	let sawCommandFlag = false;
 	let scriptOperand = false;
 	let optionsDone = false;
@@ -323,14 +418,11 @@ function parseShellArgs(rest: string[], shellCmd = ""): ShellArgParse {
 			continue;
 		}
 		if (!optionsDone && (word.startsWith("-") || word.startsWith("+")) && word.length > 1) {
-			if (SHELL_COMMAND_FLAG.test(word) || word.toLowerCase() === "-command") sawCommandFlag = true;
+			if (SHELL_COMMAND_FLAG.test(word)) sawCommandFlag = true;
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`): the value is not an operand (nor a `-c` flag).
+			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`, `--emulate sh`): the value is not an operand (nor a `-c` flag).
 			// A POSIX short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`).
-			// PowerShell long option names such as `-NoProfile`/`-Command` are single options, not clusters: only short
-			// clusters (length ≤ 5) may consume the following token on pwsh/powershell.
-			const shortClusterTakesValue =
-				/^[+-][a-zA-Z]*[oO][a-zA-Z]*$/.test(word) && (!pwshShell || word.length <= 5);
+			const shortClusterTakesValue = /^[+-][a-z]*[oO][a-z]*$/.test(word);
 			if (SHELL_OPTS_WITH_VALUE.has(optionName) || shortClusterTakesValue) {
 				if (!word.includes("=")) i++;
 			}
@@ -1147,13 +1239,13 @@ function inspectShellCommand(
 			}
 			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
 			if (SHELL_BINARIES.has(cmd) && depth < 4) {
-				const { sawCommandFlag, commandString, scriptOperand, stdinSource } = parseShellArgs(rest, cmd);
+				const { sawCommandFlag, commandString, scriptOperand, stdinSource } = parseShellArgs(rest, cmd, raw);
 				if (commandString) {
-					const { word: payload, index } = commandString;
+					const { word: payload, index, expanded } = commandString;
 					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
 					// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
 					const payloadWord = raw?.[index];
-					if (payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
+					if (expanded || payloadWord?.expanded || payload.includes("$(") || payload.includes("`")) return true;
 					if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands

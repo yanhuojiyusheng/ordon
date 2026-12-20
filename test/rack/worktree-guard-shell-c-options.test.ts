@@ -119,3 +119,81 @@ it("worktree-guard: shell option parsing after `-c` does not misreport safe comm
 	expect(isPureSleepCommand("bash -c -x 'echo ok'"), "a non-sleep payload is not pure sleep").toBe(false);
 	expect(isPureSleepCommand("bash +e -c 'echo ok'"), "a non-sleep `+` option payload is not pure sleep").toBe(false);
 });
+
+it("worktree-guard: pwsh/powershell use dedicated option parsing for prefixes and value options", () => {
+	const stashCommands = [
+		"pwsh -c git stash",
+		"pwsh -c 'git stash'",
+		"pwsh -co git stash",
+		"pwsh -com git stash",
+		"pwsh -Command 'git stash'",
+		"pwsh -command 'git stash pop'",
+		"pwsh -COMMAND 'git stash'",
+		"pwsh.exe -C git stash",
+		"powershell -NoProfile -Command 'git stash'",
+		"powershell.exe -NoExit -c git stash",
+		// Case-insensitive valueless switch prefixes.
+		"pwsh -nop -Command 'git stash'",
+		"pwsh -nopro -c git stash",
+		"pwsh -noe -Command 'git stash'",
+		"pwsh -nol -Command 'git stash'",
+		"pwsh -noni -Command 'git stash'",
+		// Value-taking options consume their value before the command payload.
+		"pwsh -ExecutionPolicy Bypass -Command 'git stash'",
+		"pwsh -ex Bypass -c git stash",
+		"pwsh -ep Bypass -c git stash",
+		"pwsh -WindowStyle Hidden -Command 'git stash'",
+		"pwsh -w Hidden -Command 'git stash'",
+		"pwsh -WorkingDirectory /tmp -Command 'git stash'",
+		"pwsh -wd /tmp -c git stash",
+		"pwsh -ConfigurationName Test -Command 'git stash'",
+		"pwsh -config Test -c git stash",
+		"pwsh -InputFormat Text -Command 'git stash'",
+		"pwsh -inp Text -c git stash",
+		"pwsh -if Text -c git stash",
+		"pwsh -OutputFormat Text -Command 'git stash'",
+		"pwsh -o Text -c git stash",
+		"pwsh -of Text -c git stash",
+		"pwsh -SettingsFile /tmp/s.json -Command 'git stash'",
+		"pwsh -settings /tmp/s.json -c git stash",
+		"pwsh -CustomPipeName pipe1 -Command 'git stash'",
+		"pwsh -cus pipe1 -c git stash",
+	];
+	for (const command of stashCommands) {
+		expect(containsGitStashCommand(command), `stash must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"pwsh -c pnpm install",
+		"pwsh -NoProfile -WindowStyle Hidden -Command 'pnpm install'",
+		"powershell -WD /tmp -Command 'pnpm install'",
+	]) {
+		expect(containsWorktreeDepInstallCommand(command), `dep install must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"pwsh -c 'git status'",
+		"pwsh -NoProfile -Command 'git status'",
+		"pwsh -NoProfile -ExecutionPolicy Bypass -Command 'pnpm test'",
+		"pwsh -nop -nol -Command 'git status'",
+		"pwsh -WindowStyle Hidden -WorkingDirectory /tmp -Command 'git status'",
+		"pwsh -File script.ps1",
+		"pwsh -NoProfile",
+	]) {
+		expect(containsGitStashCommand(command), `must not misblock stash: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `must not misblock install: ${command}`).toBe(false);
+	}
+});
+
+it("worktree-guard: zsh --emulate value and POSIX long single-dash options are parsed correctly", () => {
+	expect(containsGitStashCommand("zsh --emulate sh -c 'git stash'"), "zsh --emulate sh -c stash must block").toBe(true);
+	expect(containsGitStashCommand("zsh --emulate sh -c 'git status'"), "zsh --emulate sh -c status stays allowed").toBe(false);
+	expect(containsWorktreeDepInstallCommand("zsh --emulate sh -c 'pnpm install'"), "zsh --emulate install must block").toBe(
+		true,
+	);
+	// PowerShell-style long single-dash options are not POSIX short clusters: no false command-flag classification.
+	expect(containsGitStashCommand("bash -NoProfile -c 'git status'"), "long single-dash option must not block status").toBe(false);
+	expect(containsGitStashCommand("bash -ExecutionPolicy Bypass -c 'git stash'"), "long single-dash option is not a POSIX cluster").toBe(
+		false,
+	);
+	// Real uppercase POSIX short flags still combine with `c` (`-C` noclobber).
+	expect(containsGitStashCommand("bash -Cc 'git stash'"), "uppercase short flag cluster with -c must block").toBe(true);
+});
