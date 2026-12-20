@@ -80,3 +80,40 @@ describe("worktree-guard: find/sort/zip cross-worktree writes", () => {
 		}
 	});
 });
+
+describe("worktree-guard: variable-expanded cross-worktree writes", () => {
+	it("blocks resolved/unresolved variable paths and nested positional writes without breaking own-worktree variables", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`X="${repo}/HACKED.txt"; touch "$X"`,
+			`X="${repo}/HACKED.txt"; touch $X`,
+			`X="${repo}/HACKED.txt"; rm -f $X`,
+			`X="${repo}/HACKED.txt"; cp README.md $X`,
+			`X="${repo}/HACKED.txt"; git -C $X reset --hard`,
+			`bash -c "touch \\$1" _ "${repo}/HACKED.txt"`,
+			`bash -c 'touch "$1"' _ "${repo}/HACKED.txt"`,
+			`X="${repo}/HACKED.txt"; bash -c "touch \\$1" _ "$X"`,
+			`touch "$UNKNOWN_VAR"`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected cross-worktree variable write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`OUT="dist/app.js"; cp src/a.ts "$OUT"`,
+			`TMP=$(mktemp); echo x > "$TMP"`,
+			`X="src/a.ts"; touch "$X"`,
+			`X="out.txt"; cp src/a.ts "$X"`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected own-worktree variable write allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

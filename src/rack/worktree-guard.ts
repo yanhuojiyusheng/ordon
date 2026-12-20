@@ -445,8 +445,8 @@ function splitShellSegments(command: string): SplitResult {
 				inner += c;
 				j++;
 			}
-			if (inner.trim()) substitutions.push(inner);
-			current += "${_}"; // Preserve the substitution as an unknown word for option parsing.
+			substitutions.push(inner);
+			current += "${__STEWARD_SUB_" + (substitutions.length - 1) + "__}"; // Preserve the substitution as an unknown word for option parsing.
 			i = j;
 			atWordStart = false;
 			continue;
@@ -487,8 +487,8 @@ function splitShellSegments(command: string): SplitResult {
 				inner += c;
 				j++;
 			}
-			if (inner.trim()) substitutions.push(inner);
-			current += "${_}"; // Preserve the substitution as an unknown word for option parsing.
+			substitutions.push(inner);
+			current += "${__STEWARD_SUB_" + (substitutions.length - 1) + "__}"; // Preserve the substitution as an unknown word for option parsing.
 			i = j;
 			atWordStart = false;
 			continue;
@@ -588,12 +588,21 @@ function splitShellSegments(command: string): SplitResult {
 	return { segments, substitutions };
 }
 
+interface ShellExpansion {
+	raw: string;
+	offset: number;
+}
+
 /** One shell word: its folded text, plus whether an unexpanded `$var`/`$(…)`/backtick was dropped while folding it. */
 interface ShellWord {
 	text: string;
 	expanded: boolean;
 	/** True when an expansion touched the command basename itself (not only a directory prefix before `/`, like `$HOME/bin/rg`). */
 	basenameExpanded?: boolean;
+	/** Raw expansion expressions in source order, with the offset in `text` where each was dropped. */
+	expansions?: ShellExpansion[];
+	/** True when this word is an actual unquoted output/input redirection operator token. */
+	redirectOperator?: boolean;
 }
 
 function tokenizeSegment(segment: string): ShellWord[][] {
@@ -604,6 +613,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 	let unquotedExpansion = false;
 	let basenameExpanded = false;
 	let quote = 0;
+	let expansions: ShellExpansion[] = [];
 
 	const finishWord = () => {
 		// `expanded` marks a word whose literal text is shorter than what the shell would run: `alias.z=$(echo stash)` folds to
@@ -613,6 +623,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 				text: cur,
 				expanded: unquotedExpansion,
 				basenameExpanded: basenameExpanded || (!hasToken && unquotedExpansion),
+				expansions: expansions.length > 0 ? [...expansions] : undefined,
 			});
 		}
 		if (hasToken) folded.push({ text: cur, expanded: false, basenameExpanded: false });
@@ -620,6 +631,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 		hasToken = false;
 		unquotedExpansion = false;
 		basenameExpanded = false;
+		expansions = [];
 	};
 
 	for (let i = 0; i < segment.length; i++) {
@@ -638,6 +650,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			if (ch === "$") {
 				const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 				if (end >= 0) {
+					expansions.push({ raw: segment.slice(i, end + 1), offset: cur.length });
 					unquotedExpansion = true;
 					basenameExpanded = true;
 					i = end;
@@ -687,6 +700,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			}
 			const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 			if (end >= 0) {
+				expansions.push({ raw: segment.slice(i, end + 1), offset: cur.length });
 				unquotedExpansion = true;
 				basenameExpanded = true;
 				i = end;
@@ -731,8 +745,9 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			hasToken = false;
 			unquotedExpansion = false;
 			basenameExpanded = false;
-			words.push({ text: op, expanded: false, basenameExpanded: false });
-			folded.push({ text: op, expanded: false, basenameExpanded: false });
+			expansions = [];
+			words.push({ text: op, expanded: false, basenameExpanded: false, redirectOperator: true });
+			folded.push({ text: op, expanded: false, basenameExpanded: false, redirectOperator: true });
 			i = opEnd;
 			continue;
 		}
@@ -918,6 +933,150 @@ function joinShellWords(words: readonly ShellWord[]): string {
 /** Sentinel cwd: a `cd` target the guard cannot statically resolve (shell expansion), so alias sources are unknown. */
 const CWD_UNKNOWN = "\u0000unknown-cwd";
 
+interface ShellVarContext {
+	vars: ReadonlyMap<string, string>;
+	substitutions: readonly string[];
+}
+
+const UNRESOLVED_PATH = "/__steward_unresolved_path__";
+
+function resolveExpansionValue(raw: string, ctx: ShellVarContext): string | undefined {
+	const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(raw);
+	if (sub) {
+		const inner = ctx.substitutions[Number(sub[1])];
+		if (inner === undefined) return undefined;
+		// `TMP=$(mktemp)` is a common legitimate scratch-file pattern; resolve it to an out-of-repo temp path.
+		if (/^\s*mktemp(?:\s+(?:-{1,2}[A-Za-z0-9_=-]+))*\s*$/.test(inner)) return "/tmp/__steward_mktemp__";
+		return undefined;
+	}
+	const variable = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/.exec(raw);
+	if (variable) {
+		const name = variable[1] ?? variable[2]!;
+		return ctx.vars.get(name);
+	}
+	return undefined;
+}
+
+function resolveShellWord(word: ShellWord | undefined, ctx: ShellVarContext | undefined): string | undefined {
+	if (!word) return undefined;
+	if (!word.expanded) return word.text;
+	if (!ctx || !word.expansions || word.expansions.length === 0) return undefined;
+	let out = "";
+	let pos = 0;
+	for (const expansion of word.expansions) {
+		if (expansion.offset < pos || expansion.offset > word.text.length) return undefined;
+		out += word.text.slice(pos, expansion.offset);
+		const value = resolveExpansionValue(expansion.raw, ctx);
+		if (value === undefined) return undefined;
+		out += value;
+		pos = expansion.offset;
+	}
+	out += word.text.slice(pos);
+	return out;
+}
+
+function resolveWordText(word: ShellWord | undefined, fallback: string, ctx: ShellVarContext | undefined): string | undefined {
+	if (!word?.expanded) return fallback;
+	return resolveShellWord(word, ctx);
+}
+
+/** Record simple `X=...` shell assignments so later segments can resolve `$X` paths. */
+function updateShellVarsFromSegment(words: readonly ShellWord[], vars: Map<string, string>, substitutions: readonly string[]): void {
+	if (words.length === 0) return;
+	let start = 0;
+	const first = words[0]!.text;
+	if (first === "export" || first === "declare" || first === "local" || first === "typeset") start = 1;
+	if (start >= words.length) return;
+	for (let i = start; i < words.length; i++) {
+		if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!.text)) return;
+	}
+	const ctx: ShellVarContext = { vars, substitutions };
+	for (let i = start; i < words.length; i++) {
+		const word = words[i]!;
+		const match = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(word.text);
+		if (!match) continue;
+		const value = resolveShellWord(word, ctx);
+		if (value === undefined) vars.delete(match[1]!);
+		else vars.set(match[1]!, value.slice(match[0].length));
+	}
+}
+
+/** Expand POSIX positional parameters in a nested `sh -c` payload, respecting the payload's own quoting. */
+function expandShellPositionals(command: string, positionalArgs: readonly (string | undefined)[]): string {
+	let out = "";
+	let quote = 0;
+	const unresolved = "$__STEWARD_UNRESOLVED__";
+	const positional = (n: number): string => {
+		if (n >= positionalArgs.length) return "";
+		return positionalArgs[n] ?? unresolved;
+	};
+	const allPositionals = (): string =>
+		positionalArgs
+			.slice(1)
+			.map((value) => value ?? unresolved)
+			.join(" ");
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i]!;
+		const next = command[i + 1];
+		if (quote === 1) {
+			out += ch;
+			if (ch === "'") quote = 0;
+			continue;
+		}
+		if (ch === "\\" && next !== undefined) {
+			out += ch + next;
+			i++;
+			continue;
+		}
+		if (ch === "'" && quote !== 2) {
+			quote = 1;
+			out += ch;
+			continue;
+		}
+		if (ch === '"') {
+			quote = quote === 2 ? 0 : 2;
+			out += ch;
+			continue;
+		}
+		if (ch === "$") {
+			let replacement: string | undefined;
+			let consumed = 0;
+			if (next !== undefined && /[0-9]/.test(next)) {
+				replacement = positional(Number(next));
+				consumed = 1;
+			} else if (next === "@" || next === "*") {
+				replacement = allPositionals();
+				consumed = 1;
+			} else if (next === "#") {
+				replacement = String(Math.max(0, positionalArgs.length - 1));
+				consumed = 1;
+			} else if (next === "{") {
+				const end = command.indexOf("}", i + 2);
+				if (end >= 0) {
+					const inner = command.slice(i + 2, end);
+					if (/^[0-9]+$/.test(inner)) {
+						replacement = positional(Number(inner));
+						consumed = end - i;
+					} else if (inner === "@" || inner === "*") {
+						replacement = allPositionals();
+						consumed = end - i;
+					} else if (inner === "#") {
+						replacement = String(Math.max(0, positionalArgs.length - 1));
+						consumed = end - i;
+					}
+				}
+			}
+			if (replacement !== undefined) {
+				out += replacement;
+				i += consumed;
+				continue;
+			}
+		}
+		out += ch;
+	}
+	return out;
+}
+
 function inspectShellCommand(
 	command: string,
 	depth: number,
@@ -929,14 +1088,18 @@ function inspectShellCommand(
 		raw?: readonly ShellWord[],
 		segment?: string,
 		headExpanded?: boolean,
+		ctx?: ShellVarContext,
 	) => boolean,
 	baseCwd?: string,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
+	const shellVars = new Map<string, string>();
 	let cwd = baseCwd;
 	for (const segment of segments) {
-		for (const rawWords of tokenizeSegment(segment)) {
+		const variants = tokenizeSegment(segment);
+		updateShellVarsFromSegment(variants[0] ?? [], shellVars, substitutions);
+		for (const rawWords of variants) {
 			const words = rawWords;
 			const tokens = words.map((word) => word.text);
 			if (tokens.length === 0) continue;
@@ -977,7 +1140,14 @@ function inspectShellCommand(
 					const payloadParts = parsed.commandParts ?? [parsed.commandString];
 					const expanded = payloadParts.some((part) => raw?.[part.index]?.expanded ?? false);
 					if (expanded || payload.includes("$(") || payload.includes("`")) return true;
-					if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
+					let payloadText = payload;
+					if (!parsed.commandParts) {
+						const positionalArgs = parsed.commandArgs.map((arg) =>
+							resolveWordText(raw?.[arg.index], arg.word, { vars: shellVars, substitutions }),
+						);
+						payloadText = expandShellPositionals(payloadText, positionalArgs);
+					}
+					if (inspectShellCommand(payloadText, depth + 1, matcher, cwd)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
 				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
@@ -1012,7 +1182,9 @@ function inspectShellCommand(
 					i = end;
 				}
 			}
-			if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw, segment, headProbe.expanded)) return true;
+			if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw, segment, headProbe.expanded, { vars: shellVars, substitutions })) {
+				return true;
+			}
 		}
 	}
 	for (const sub of substitutions) {
@@ -2029,6 +2201,7 @@ function isForeignRepoPath(
 ): boolean {
 	if (!rawPath || rawPath === CWD_UNKNOWN) return false;
 	const trimmed = rawPath.trim();
+	if (trimmed === UNRESOLVED_PATH) return true;
 	if (!trimmed || trimmed === "/dev/null" || /^\/dev\/fd\/\d+$/.test(trimmed)) return false;
 	const resolved = isAbsolute(trimmed) ? trimmed : resolve(currentCwd, trimmed);
 	return isWorktreeOutOfBoundsWritePath(resolved, baseCwd, true, repoRoot, ownWorktreesDir);
@@ -2110,39 +2283,75 @@ function tokensMutateForeignGit(
 	inherited?: InheritedGitConfig,
 	hops = 0,
 	depth = 0,
+	ctx?: ShellVarContext,
 ): boolean {
 	if (cmd !== "git" && cmd !== "git.exe") return false;
 	let gitCwd = currentCwd;
+	let unresolvedTargetDir = false;
 	const targetDirs: string[] = [];
 	const envWorkTree = env?.get("GIT_WORK_TREE");
-	if (envWorkTree) targetDirs.push(isAbsolute(envWorkTree) ? envWorkTree : resolve(currentCwd, envWorkTree));
+	if (envWorkTree)
+		targetDirs.push(
+			isAbsolute(envWorkTree) ? envWorkTree : resolve(currentCwd, envWorkTree),
+		);
 	const envGitDir = env?.get("GIT_DIR");
-	if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(currentCwd, envGitDir));
+	if (envGitDir)
+		targetDirs.push(
+			isAbsolute(envGitDir) ? envGitDir : resolve(currentCwd, envGitDir),
+		);
 
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
-		if (!arg) continue;
+		const rawWord = raw?.[i];
+		if (!arg) {
+			if (rawWord?.expanded) unresolvedTargetDir = true;
+			continue;
+		}
 		if (arg === "--") break;
 		if (!arg.startsWith("-")) break;
-		if (arg === "-C" && i + 1 < rest.length) {
-			const nextDir = rest[i + 1]!;
-			gitCwd = isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+		const resolvedArg = resolveWordText(rawWord, arg, ctx);
+		if (rawWord?.expanded && resolvedArg === undefined) {
+			if (
+				arg.startsWith("-C") ||
+				arg.startsWith("--work-tree") ||
+				arg.startsWith("--git-dir")
+			) {
+				unresolvedTargetDir = true;
+				continue;
+			}
+		}
+		const effectiveArg = resolvedArg ?? arg;
+		if (arg === "-C" && !rawWord?.expanded && i + 1 < rest.length) {
+			const nextDir = resolveWordText(raw?.[i + 1], rest[i + 1]!, ctx);
+			if (nextDir === undefined) unresolvedTargetDir = true;
+			else gitCwd = isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
 			i += 1;
 			continue;
 		}
-		if (arg.startsWith("-C") && arg.length > 2) {
-			const nextDir = arg.slice(2);
+		if (effectiveArg.startsWith("-C") && effectiveArg.length > 2) {
+			const nextDir = effectiveArg.slice(2);
 			gitCwd = isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
 			continue;
 		}
-		if ((arg === "--work-tree" || arg === "--git-dir") && i + 1 < rest.length) {
-			const nextDir = rest[i + 1]!;
-			targetDirs.push(isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+		if (
+			(arg === "--work-tree" || arg === "--git-dir") &&
+			!rawWord?.expanded &&
+			i + 1 < rest.length
+		) {
+			const nextDir = resolveWordText(raw?.[i + 1], rest[i + 1]!, ctx);
+			if (nextDir === undefined) unresolvedTargetDir = true;
+			else
+				targetDirs.push(
+					isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir),
+				);
 			i += 1;
 			continue;
 		}
-		if (arg.startsWith("--work-tree=") || arg.startsWith("--git-dir=")) {
-			const nextDir = arg.slice(arg.indexOf("=") + 1);
+		if (
+			effectiveArg.startsWith("--work-tree=") ||
+			effectiveArg.startsWith("--git-dir=")
+		) {
+			const nextDir = effectiveArg.slice(effectiveArg.indexOf("=") + 1);
 			targetDirs.push(isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
 			continue;
 		}
@@ -2157,21 +2366,35 @@ function tokensMutateForeignGit(
 	// A subcommand folded from an expansion cannot be trusted as a builtin: it could resolve to a foreign-writing alias.
 	if (subIdx >= 0 && raw?.[subIdx]?.expanded) return true;
 	// Git aliases (`-c alias.x=...`, configured aliases) can hide foreign mutations behind a non-builtin subcommand.
-	if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {
+	if (
+		sub &&
+		!GIT_BUILTIN_SUBCOMMANDS.has(sub) &&
+		!sub.includes("/") &&
+		hops < ALIAS_MAX_HOPS
+	) {
 		const overrides = gitConfigOverrides(rest, env, raw, inherited);
-		const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, currentCwd), overrides, env);
+		const alias = gitAliasLookup(
+			sub,
+			gitAliasScope(rest, subIdx, currentCwd),
+			overrides,
+			env,
+		);
 		if (alias !== undefined) {
 			if ("unknown" in alias) return true;
 			const value = alias.value.trim();
 			if (!value) return false;
 			const nested: InheritedGitConfig = {
-				values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+				values: new Map(
+					[...overrides.values].filter(([key]) => key.startsWith("alias.")),
+				),
 				unresolvedAliases: overrides.unresolvedAliases,
 				configUnknown: overrides.configUnknown,
 			};
 			// `!command` aliases run through the shell; inspect the payload as a fresh shell command with the same alias table.
 			if (value.startsWith("!")) {
-				const payload = [value.slice(1).trim(), ...subArgs].filter(Boolean).join(" ");
+				const payload = [value.slice(1).trim(), ...subArgs]
+					.filter(Boolean)
+					.join(" ");
 				return containsCrossWorktreeWriteCommandWithContext(
 					payload,
 					baseCwd,
@@ -2202,12 +2425,18 @@ function tokensMutateForeignGit(
 				nested,
 				hops + 1,
 				depth,
+				ctx,
 			);
 		}
 	}
 	// Inside an isolated worktree, `git worktree <add|remove|move|prune|lock|unlock|repair>` mutates repo-wide worktree state across siblings even without `-C`.
-	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs)) return true;
-	const targetsForeign = targetDirs.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
+	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs))
+		return true;
+	const targetsForeign =
+		unresolvedTargetDir ||
+		targetDirs.some((dir) =>
+			isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+		);
 	if (!targetsForeign) return false;
 	return !isReadOnlyGitAction(sub, subArgs);
 }
@@ -2302,6 +2531,42 @@ function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 	return targets;
 }
 
+function isOutputRedirectOperator(token: string): boolean {
+	return /^(?:\d+|&)?(?:>>|>\|?)$/.test(token);
+}
+
+function tokenOutputRedirectTargets(
+	rest: readonly string[],
+	raw?: readonly ShellWord[],
+): Array<{ arg: string; word?: ShellWord }> {
+	const targets: Array<{ arg: string; word?: ShellWord }> = [];
+	for (let i = 0; i < rest.length; i++) {
+		const isRedirect = raw?.[i]
+			? raw[i]!.redirectOperator === true
+			: isOutputRedirectOperator(rest[i]!);
+		if (!isRedirect) continue;
+		const target = rest[i + 1];
+		if (target === undefined) continue;
+		if (target.startsWith("&")) {
+			i += 1;
+			continue;
+		}
+		targets.push({ arg: target, word: raw?.[i + 1] });
+		i += 1;
+	}
+	return targets;
+}
+
+function resolveRestForParser(
+	rest: readonly string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): string[] {
+	return rest.map(
+		(arg, index) => resolveWordText(raw?.[index], arg, ctx) ?? UNRESOLVED_PATH,
+	);
+}
+
 function tokensMutateForeignFiles(
 	cmd: string,
 	rest: string[],
@@ -2310,21 +2575,58 @@ function tokensMutateForeignFiles(
 	repoRoot?: string,
 	segment?: string,
 	ownWorktreesDir?: string,
+	raw?: readonly ShellWord[],
+	ctx?: ShellVarContext,
 ): boolean {
 	if (segment) {
 		for (const target of extractUnquotedOutputRedirectTargets(segment)) {
-			if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+			if (
+				isForeignRepoPath(
+					target,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
 		}
+	}
+	for (const target of tokenOutputRedirectTargets(rest, raw)) {
+		const resolved = resolveWordText(target.word, target.arg, ctx);
+		if (resolved === undefined) return true;
+		if (
+			isForeignRepoPath(
+				resolved,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			)
+		)
+			return true;
 	}
 	if (CROSS_WT_INPLACE_MUTATORS.has(cmd)) {
 		let endOpts = false;
-		for (const arg of rest) {
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
 			if (!endOpts && arg === "--") {
 				endOpts = true;
 				continue;
 			}
 			if (!endOpts && arg.startsWith("-")) continue;
-			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+			const resolved = resolveWordText(raw?.[i], arg, ctx);
+			if (resolved === undefined) return true;
+			if (
+				isForeignRepoPath(
+					resolved,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
 		}
 		return false;
 	}
@@ -2336,46 +2638,128 @@ function tokensMutateForeignFiles(
 				endOpts = true;
 				continue;
 			}
+			const resolvedArg = resolveWordText(raw?.[i], arg, ctx);
+			if (resolvedArg === undefined) return true;
 			if (!endOpts) {
-				const dirOpt = checkDirOption("copy", arg, rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+				const nextArg = rest[i + 1];
+				const nextResolved =
+					nextArg === undefined
+						? undefined
+						: resolveWordText(raw?.[i + 1], nextArg, ctx);
+				const dirOpt = checkDirOption(
+					"copy",
+					resolvedArg,
+					nextResolved ?? nextArg,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				);
 				if (dirOpt.matched) {
+					if (
+						dirOpt.consumedNext &&
+						nextArg !== undefined &&
+						nextResolved === undefined
+					)
+						return true;
 					if (dirOpt.foreign) return true;
 					if (dirOpt.consumedNext) i += 1;
 					continue;
 				}
 			}
-			if (!endOpts && arg.startsWith("-")) continue;
-			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+			if (!endOpts && resolvedArg.startsWith("-")) continue;
+			if (
+				isForeignRepoPath(
+					resolvedArg,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
 		}
 		return false;
 	}
 	if (CROSS_WT_COPY_MUTATORS.has(cmd)) {
 		let endOpts = false;
-		const operands: string[] = [];
+		const operands: Array<{ text: string; unresolved: boolean }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
 			if (!endOpts && arg === "--") {
 				endOpts = true;
 				continue;
 			}
+			const resolvedArg = resolveWordText(raw?.[i], arg, ctx);
+			if (resolvedArg === undefined) {
+				if (arg.startsWith("-")) return true;
+				operands.push({ text: UNRESOLVED_PATH, unresolved: true });
+				continue;
+			}
 			// `rsync` has no `-t`/`--target-directory` (its `-t` is `--times`, and `-m/-o/-g` are valueless switches).
 			if (!endOpts && cmd !== "rsync") {
-				const dirOpt = checkDirOption("copy", arg, rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+				const nextArg = rest[i + 1];
+				const nextResolved =
+					nextArg === undefined
+						? undefined
+						: resolveWordText(raw?.[i + 1], nextArg, ctx);
+				const dirOpt = checkDirOption(
+					"copy",
+					resolvedArg,
+					nextResolved ?? nextArg,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				);
 				if (dirOpt.matched) {
+					if (
+						dirOpt.consumedNext &&
+						nextArg !== undefined &&
+						nextResolved === undefined
+					)
+						return true;
 					if (dirOpt.foreign) return true;
 					if (dirOpt.consumedNext) i += 1;
 					continue;
 				}
 			}
-			if (!endOpts && arg.startsWith("-")) continue;
-			operands.push(arg);
+			if (!endOpts && resolvedArg.startsWith("-")) continue;
+			operands.push({ text: resolvedArg, unresolved: false });
 		}
 		const dest = operands.at(-1);
-		return Boolean(dest && isForeignRepoPath(dest, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
+		return Boolean(
+			dest &&
+				(dest.unresolved ||
+					isForeignRepoPath(
+						dest.text,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)),
+		);
 	}
 	if (cmd === "sed" || cmd === "perl") {
-		const { inPlace, operands } = parseSedPerlArgs(cmd, rest);
-		return inPlace && operands.some((arg) => isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
+		const parsed = parseSedPerlArgs(cmd, rest);
+		if (!parsed.inPlace) return false;
+		for (let k = 0; k < parsed.operandIndices.length; k++) {
+			const idx = parsed.operandIndices[k]!;
+			if (!parsed.programProvided && k === 0) continue;
+			const resolved = resolveWordText(raw?.[idx], rest[idx]!, ctx);
+			if (resolved === undefined) return true;
+			if (
+				isForeignRepoPath(
+					resolved,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
+		}
+		return false;
 	}
 	if (cmd === "patch") {
 		let endOpts = false;
@@ -2386,57 +2770,121 @@ function tokensMutateForeignFiles(
 				continue;
 			}
 			if (endOpts) continue;
-			const dirOpt = checkDirOption("patch", arg, rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+			const resolvedArg = resolveWordText(raw?.[i], arg, ctx);
+			if (resolvedArg === undefined) {
+				if (arg.startsWith("-")) return true;
+				continue;
+			}
+			const nextArg = rest[i + 1];
+			const nextResolved =
+				nextArg === undefined
+					? undefined
+					: resolveWordText(raw?.[i + 1], nextArg, ctx);
+			const dirOpt = checkDirOption(
+				"patch",
+				resolvedArg,
+				nextResolved ?? nextArg,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			);
 			if (!dirOpt.matched) continue;
+			if (
+				dirOpt.consumedNext &&
+				nextArg !== undefined &&
+				nextResolved === undefined
+			)
+				return true;
 			if (dirOpt.foreign) return true;
 			if (dirOpt.consumedNext) i += 1;
 		}
 		return false;
 	}
+	const resolvedRest = resolveRestForParser(rest, raw, ctx);
 	if (cmd === "tar") {
-		const parsed = parseTarArgs(rest);
+		const parsed = parseTarArgs(resolvedRest);
 		if (parsed.listOnly) return false;
-		if (parsed.dirTargets.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir))) {
+		if (
+			parsed.dirTargets.some((dir) =>
+				isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+			)
+		) {
 			return true;
 		}
 		return (
 			parsed.archiveWriteMode &&
 			parsed.fileTargets.some(
-				(file) => file !== "-" && isForeignRepoPath(file, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+				(file) =>
+					file !== "-" &&
+					isForeignRepoPath(
+						file,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					),
 			)
 		);
 	}
 	if (cmd === "find") {
-		return findMutatesForeignPath(rest, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+		return findMutatesForeignPath(
+			resolvedRest,
+			currentCwd,
+			baseCwd,
+			repoRoot,
+			ownWorktreesDir,
+		);
 	}
 	if (cmd === "sort") {
-		return parseSortOutputTargets(rest).some((target) =>
+		return parseSortOutputTargets(resolvedRest).some((target) =>
 			isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
 		);
 	}
 	if (cmd === "zip") {
-		const archive = parseZipArchiveTarget(rest);
-		return archive !== undefined && isForeignRepoPath(archive, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+		const archive = parseZipArchiveTarget(resolvedRest);
+		return (
+			archive !== undefined &&
+			isForeignRepoPath(archive, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+		);
 	}
 	if (cmd === "unzip") {
-		const parsed = parseUnzipArgs(rest);
+		const parsed = parseUnzipArgs(resolvedRest);
 		return (
 			!parsed.listOnly &&
-			parsed.dirTargets.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir))
+			parsed.dirTargets.some((dir) =>
+				isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+			)
 		);
 	}
 	if (cmd === "dd") {
-		for (const arg of rest) {
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
 			if (!arg.startsWith("of=")) continue;
-			if (isForeignRepoPath(arg.slice(3), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+			const resolved = resolveWordText(raw?.[i], arg, ctx);
+			if (resolved === undefined) return true;
+			if (
+				isForeignRepoPath(
+					resolved.slice(3),
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
 		}
 		return false;
 	}
 	if (cmd === "awk" || cmd === "gawk") {
-		const parsed = parseAwkArgs(rest);
+		const parsed = parseAwkArgs(resolvedRest);
 		if (!parsed.inPlace) return false;
-		const files = parsed.programProvided ? parsed.operands : parsed.operands.slice(1);
-		return files.some((file) => isForeignRepoPath(file, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
+		const files = parsed.programProvided
+			? parsed.operands
+			: parsed.operands.slice(1);
+		return files.some((file) =>
+			isForeignRepoPath(file, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+		);
 	}
 	return false;
 }
@@ -2446,14 +2894,25 @@ const PERL_SHORT_OPTS_WITH_ARG = new Set(["e", "E", "F", "I", "M", "m"]);
 const SED_LONG_OPTS_WITH_ARG = new Set(["--expression", "--file", "--line-length"]);
 
 /** Parse sed/perl options enough to detect in-place edits without misreading option arguments as flags. */
-function parseSedPerlArgs(cmd: "sed" | "perl", rest: string[]): { inPlace: boolean; operands: string[] } {
+function parseSedPerlArgs(
+	cmd: "sed" | "perl",
+	rest: string[],
+): {
+	inPlace: boolean;
+	operands: string[];
+	operandIndices: number[];
+	programProvided: boolean;
+} {
 	let inPlace = false;
+	let programProvided = false;
 	let endOpts = false;
 	const operands: string[] = [];
+	const operandIndices: number[] = [];
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (endOpts) {
 			operands.push(arg);
+			operandIndices.push(i);
 			continue;
 		}
 		if (arg === "--") {
@@ -2466,13 +2925,29 @@ function parseSedPerlArgs(cmd: "sed" | "perl", rest: string[]): { inPlace: boole
 				arg.startsWith("--in-place=") ||
 				(cmd === "sed" && matchLongDirOption(arg, "--in-place", 3).matched);
 			if (sedInPlace) inPlace = true;
-			else if (cmd === "sed" && SED_LONG_OPTS_WITH_ARG.has(arg) && i + 1 < rest.length) i += 1;
+			if (
+				cmd === "sed" &&
+				(arg === "--expression" ||
+					arg.startsWith("--expression=") ||
+					arg === "--file" ||
+					arg.startsWith("--file="))
+			) {
+				programProvided = true;
+			}
+			if (
+				!sedInPlace &&
+				cmd === "sed" &&
+				SED_LONG_OPTS_WITH_ARG.has(arg) &&
+				i + 1 < rest.length
+			)
+				i += 1;
 			continue;
 		}
 		if (!arg.startsWith("-") || arg === "-") {
 			// GNU sed permutes options after the script, while Perl stops option parsing at the first operand.
 			if (cmd === "perl") endOpts = true;
 			operands.push(arg);
+			operandIndices.push(i);
 			continue;
 		}
 		for (let j = 1; j < arg.length; j++) {
@@ -2482,18 +2957,32 @@ function parseSedPerlArgs(cmd: "sed" | "perl", rest: string[]): { inPlace: boole
 				// -i may carry an attached backup suffix (e.g. -i.bak or -pi.bak); the rest of the token is not options.
 				break;
 			}
-			const takesArg = cmd === "sed" ? SED_SHORT_OPTS_WITH_ARG.has(opt) : PERL_SHORT_OPTS_WITH_ARG.has(opt);
+			const takesArg =
+				cmd === "sed"
+					? SED_SHORT_OPTS_WITH_ARG.has(opt)
+					: PERL_SHORT_OPTS_WITH_ARG.has(opt);
 			if (takesArg) {
+				if (opt === "e" || opt === "E" || (cmd === "sed" && opt === "f"))
+					programProvided = true;
 				if (j === arg.length - 1) i += 1;
 				break;
 			}
 			// These Perl options take only an attached optional argument; the remainder of the cluster is not flags.
-			if (cmd === "perl" && (opt === "x" || opt === "l" || opt === "0" || opt === "C" || opt === "d" || opt === "D" || opt === "V")) {
+			if (
+				cmd === "perl" &&
+				(opt === "x" ||
+					opt === "l" ||
+					opt === "0" ||
+					opt === "C" ||
+					opt === "d" ||
+					opt === "D" ||
+					opt === "V")
+			) {
 				break;
 			}
 		}
 	}
-	return { inPlace, operands };
+	return { inPlace, operands, operandIndices, programProvided };
 }
 
 const TAR_SHORT_OPTS_WITH_ARG = new Set(["f", "T", "X", "b", "H", "L", "N", "K", "V", "g", "I"]);
@@ -2937,7 +3426,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, raw, segment) => {
+		(cmd, rest, env, cwd, raw, segment, _headExpanded, ctx) => {
 			const segmentEnv = mergePrefixEnv(initialEnv, env);
 			const effectiveCwd = cwd ?? baseCwd;
 			const detect = (
@@ -2947,6 +3436,8 @@ function containsCrossWorktreeWriteCommandWithContext(
 				innerEnv?: Map<string, string>,
 				innerCwd?: string,
 				innerSegment?: string,
+				_innerHeadExpanded?: boolean,
+				innerCtx?: ShellVarContext,
 			): boolean => {
 				const targetCwd = innerCwd ?? effectiveCwd;
 				const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
@@ -2963,6 +3454,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 						inherited,
 						initialHops,
 						depth,
+						innerCtx,
 					)
 				) {
 					return true;
@@ -2975,11 +3467,30 @@ function containsCrossWorktreeWriteCommandWithContext(
 					repoRoot,
 					innerSegment ?? segment,
 					ownWorktreesDir,
+					innerRaw,
+					innerCtx,
 				);
 			};
-			if (detect(cmd, rest, raw, undefined, effectiveCwd, segment)) return true;
-			if (effectiveCwd !== CWD_UNKNOWN && isForeignRepoPath(effectiveCwd, baseCwd, baseCwd, repoRoot, ownWorktreesDir)) {
-				if (cmd !== "git" && cmd !== "git.exe" && !isForeignCwdReadOnlyCmd(cmd, rest)) return true;
+			if (
+				detect(cmd, rest, raw, undefined, effectiveCwd, segment, undefined, ctx)
+			)
+				return true;
+			if (
+				effectiveCwd !== CWD_UNKNOWN &&
+				isForeignRepoPath(
+					effectiveCwd,
+					baseCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			) {
+				if (
+					cmd !== "git" &&
+					cmd !== "git.exe" &&
+					!isForeignCwdReadOnlyCmd(cmd, rest)
+				)
+					return true;
 			}
 			if (isForeignCwdReadOnlyCmd(cmd, rest)) return false;
 			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, detect);
