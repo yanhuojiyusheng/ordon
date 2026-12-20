@@ -799,3 +799,33 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 		await waitFor(() => wf()?.status === "awaiting_settlement", 10_000, "workflow awaiting settlement");
 	});
 });
+
+describe("workflow ledger prototype-key guards", () => {
+	it("returns clean not-found results for prototype-named wfIds without polluting Object.prototype", async () => {
+		const h = makeHarness("steward-workflow-proto-guard-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
+		const objectBefore = Object.getOwnPropertyNames(Object).sort();
+		const functionProtoBefore = Object.getOwnPropertyNames(Function.prototype).sort();
+
+		for (const wfId of ["__proto__", "constructor", "toString", "valueOf"]) {
+			expect(() => h.rt.getWfText("boss", { wfId }), wfId).not.toThrow();
+			expect(h.rt.getWfText("boss", { wfId }), wfId).toMatch(/Workflow not found:/);
+
+			const finished = await h.rt.finishWf("boss", { wfId, outcome: "cancelled" });
+			expect(finished.ok, wfId).toBe(false);
+			expect(finished.message, wfId).toMatch(/Workflow not found:/);
+
+			const updated = await h.rt.updateWf("boss", { wfId, title: "Should not update" });
+			expect(updated.ok, wfId).toBe(false);
+			expect(updated.message, wfId).toMatch(/Workflow not found:/);
+
+			const reworked = await h.rt.createWf("boss", { wfId, target: "w1", goal: "Should not start" });
+			expect(reworked.ok, wfId).toBe(false);
+			expect(reworked.message, wfId).toMatch(/not found/);
+		}
+
+		expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
+		expect(Object.getOwnPropertyNames(Object).sort()).toEqual(objectBefore);
+		expect(Object.getOwnPropertyNames(Function.prototype).sort()).toEqual(functionProtoBefore);
+	});
+});

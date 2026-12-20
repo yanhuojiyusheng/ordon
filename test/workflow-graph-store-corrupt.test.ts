@@ -476,3 +476,102 @@ it("redacts edge.ref credentials on durable ledger writes while keeping ordinary
 		back: false,
 	});
 });
+
+it("uses null-prototype workflow maps that still serialize to JSON", () => {
+	const { paths } = freshProject("wf-null-proto-maps");
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows["wf-1"] = workflowRecord("wf-1");
+		markDirty();
+	});
+	const ledger = readWorkflowLedger(paths);
+	expect(Object.getPrototypeOf(ledger.workflows)).toBeNull();
+	const wf = ledger.workflows["wf-1"]!;
+	expect(Object.getPrototypeOf(wf.nodes)).toBeNull();
+	expect(Object.getPrototypeOf(wf.edgeStates)).toBeNull();
+	expect(JSON.parse(JSON.stringify(ledger))).toMatchObject({ version: 3, workflows: { "wf-1": { id: "wf-1" } } });
+});
+
+it("rejects prototype-dangerous workflow/node/edge keys in workflows.json without polluting prototypes", () => {
+	const protoBefore = Object.getOwnPropertyNames(Object.prototype).sort();
+	const cases: Array<[string, () => string]> = [
+		[
+			"workflow key __proto__",
+			() => {
+				const workflows = Object.create(null) as Record<string, unknown>;
+				workflows["__proto__"] = workflowRecord("__proto__");
+				return JSON.stringify({ version: 3, workflows });
+			},
+		],
+		[
+			"node key __proto__",
+			() => {
+				const record = workflowRecord("wf-1");
+				Object.defineProperty(record.nodes, "__proto__", {
+					value: { id: "__proto__", kind: "agent" },
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				});
+				return JSON.stringify({ version: 3, workflows: { "wf-1": record } });
+			},
+		],
+		[
+			"edge id constructor",
+			() => {
+				const record = workflowRecord("wf-1");
+				record.nodes.n1 = { id: "n1", kind: "agent" } as GraphWorkflowRecord["nodes"][string];
+				record.edges = [{ id: "constructor", from: "n1", to: "n1", when: "always", back: false }];
+				return JSON.stringify({ version: 3, workflows: { "wf-1": record } });
+			},
+		],
+		[
+			"edgeStates key __proto__",
+			() => {
+				const record = workflowRecord("wf-1");
+				Object.defineProperty(record.edgeStates, "__proto__", {
+					value: { token: "none", runs: 0 },
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				});
+				return JSON.stringify({ version: 3, workflows: { "wf-1": record } });
+			},
+		],
+	];
+
+	for (const [tag, makeBytes] of cases) {
+		const { paths } = freshProject(`wf-unsafe-${tag.replace(/\W+/g, "-")}`);
+		writeFileSync(paths.workflows, makeBytes());
+		expectDegradedCorruptRead(paths, /reserved JavaScript prototype property name/, tag);
+	}
+	expect(Object.getOwnPropertyNames(Object.prototype).sort()).toEqual(protoBefore);
+});
+
+it("rejects archived topology containing prototype-dangerous node keys", () => {
+	const { paths } = freshProject("wf-history-proto-node");
+	const nodes = {} as Record<string, unknown>;
+	Object.defineProperty(nodes, "__proto__", {
+		value: {},
+		enumerable: true,
+		configurable: true,
+		writable: true,
+	});
+	const entry = {
+		version: 3,
+		id: "wf-h",
+		owner: "boss",
+		ownerDepartment: "",
+		status: "completed",
+		round: 1,
+		reworkCount: 0,
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: 1,
+		finishedAt: 2,
+		contributors: [],
+		nodeSummary: [],
+		topology: { entryNodes: ["__proto__"], outputNodes: [], nodes, edges: [] },
+	};
+	writeFileSync(paths.workflowHistory, `${JSON.stringify(entry)}\n`);
+	expect(readWorkflowHistory(paths)).toEqual([]);
+});

@@ -70,6 +70,7 @@ import { renderWorkflowGraph } from "./graph-render.js";
 import {
 	appendWorkflowHistory,
 	mutateWorkflowLedger,
+	ownWorkflow,
 	readWorkflowHistory,
 	readWorkflowLedger,
 } from "./graph-store.js";
@@ -229,8 +230,15 @@ export function makeWorkflowId(): string {
 
 const runKey = (wfId: string, nodeId: string): string => `wf:${wfId}:${nodeId}`;
 
+const ownRecordValue = <T>(record: Record<string, T>, key: string): T | undefined =>
+	Object.hasOwn(record, key) ? record[key] : undefined;
+const ownNode = (wf: GraphWorkflowRecord, nodeId: string): GraphNodeRecord | undefined =>
+	ownRecordValue(wf.nodes, nodeId);
+const ownEdgeStateOf = (wf: GraphWorkflowRecord, edgeId: string): GraphEdgeState | undefined =>
+	ownRecordValue(wf.edgeStates, edgeId);
+
 function edgeState(wf: GraphWorkflowRecord, e: GraphEdge): GraphEdgeState {
-	let st = wf.edgeStates[e.id];
+	let st = ownEdgeStateOf(wf, e.id);
 	if (!st) {
 		st = { token: "none", runs: 0 };
 		wf.edgeStates[e.id] = st;
@@ -240,7 +248,7 @@ function edgeState(wf: GraphWorkflowRecord, e: GraphEdge): GraphEdgeState {
 
 function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSummary[] {
 	return wf.nodeOrder
-		.map((id) => wf.nodes[id])
+		.map((id) => ownNode(wf, id))
 		.filter((n): n is GraphNodeRecord => Boolean(n))
 		.map((n) => ({
 			id: n.id,
@@ -328,7 +336,7 @@ function lookupExternalSource(
 	liveTask?: AssignedTaskRecord;
 	histTask?: TaskHistoryRecord;
 } {
-	const liveWf = readWorkflowLedger(host.paths).workflows[sourceId];
+	const liveWf = ownWorkflow(readWorkflowLedger(host.paths), sourceId);
 	if (liveWf) return { liveWf };
 	const histWf = wfHistoryMap.get(sourceId);
 	if (histWf) return { histWf };
@@ -350,7 +358,8 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 	if (ext.liveWf) {
 		if (ext.liveWf.status === "running") return "none";
 		if (ext.liveWf.status === "cancelled") return "skipped";
-		const singleNode = ext.liveWf.nodeOrder.length === 1 ? ext.liveWf.nodes[ext.liveWf.nodeOrder[0]!] : undefined;
+		const singleNode =
+			ext.liveWf.nodeOrder.length === 1 ? ownNode(ext.liveWf, ext.liveWf.nodeOrder[0]!) : undefined;
 		const verdict = ext.liveWf.status === "blocked" || singleNode?.verdict === "fail" ? "fail" : "pass";
 		return verdictMatches(e.when, verdict) ? "fired" : "skipped";
 	}
@@ -376,11 +385,11 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 }
 
 function hasPendingExternal(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
-	const liveLedger = readWorkflowLedger(host.paths).workflows;
+	const liveLedger = readWorkflowLedger(host.paths);
 	return wf.edges.some((e) => {
-		if (wf.nodes[e.from]) return false;
-		if ((wf.edgeStates[e.id]?.token ?? "none") !== "none") return false;
-		const extWf = liveLedger[e.from];
+		if (ownNode(wf, e.from)) return false;
+		if ((ownEdgeStateOf(wf, e.id)?.token ?? "none") !== "none") return false;
+		const extWf = ownWorkflow(liveLedger, e.from);
 		if (extWf && extWf.status === "running") return true;
 		return host.pending.has(e.from) || host.assignedTasks.has(e.from);
 	});
@@ -461,7 +470,7 @@ function reenterLoop(
 		return from === to;
 	};
 	for (const id of body) {
-		const n = wf.nodes[id];
+		const n = ownNode(wf, id);
 		if (!n || id === back.to) continue;
 		if (n.state === "running" && n.kind === "run") {
 			fx.abortRuns.push(id);
@@ -495,7 +504,7 @@ function reenterLoop(
 			st.runs = 0;
 		}
 	}
-	const target = wf.nodes[back.to];
+	const target = ownNode(wf, back.to);
 	if (!target) return;
 	if (target.state === "running" && target.kind === "run") {
 		fx.abortRuns.push(target.id);
@@ -584,7 +593,7 @@ function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects, act
 	let dirty = false;
 	if (activateEntries) {
 		for (const id of wf.entryNodes) {
-			const node = wf.nodes[id];
+			const node = ownNode(wf, id);
 			if (!node || node.state !== "waiting") continue;
 			if (activateNode(ctx, wf, node, fx)) dirty = true;
 		}
@@ -593,7 +602,7 @@ function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects, act
 	while (changed) {
 		changed = false;
 		for (const e of wf.edges) {
-			if (wf.nodes[e.from]) continue;
+			if (ownNode(wf, e.from)) continue;
 			const st = edgeState(wf, e);
 			if (st.token !== "none") continue;
 			const token = evaluateExternalEdge(ctx, e);
@@ -604,7 +613,7 @@ function advanceInLock(ctx: EngineCtx, wf: GraphWorkflowRecord, fx: Effects, act
 			dirty = true;
 		}
 		for (const id of wf.nodeOrder) {
-			const node = wf.nodes[id];
+			const node = ownNode(wf, id);
 			if (!node || node.state !== "waiting") continue;
 			const fwdIn = wf.edges.filter((e) => e.to === id && !e.back);
 			if (fwdIn.length === 0) continue;
@@ -648,7 +657,7 @@ function buildUpstreamPipeBlock(
 	const incoming = wf.edges.filter(
 		(e) =>
 			e.to === node.id &&
-			wf.edgeStates[e.id]?.token === "fired" &&
+			ownEdgeStateOf(wf, e.id)?.token === "fired" &&
 			(!e.back || e.id === node.enteredVia),
 	);
 	const entries: string[] = [];
@@ -660,7 +669,7 @@ function buildUpstreamPipeBlock(
 		if (seen.has(key)) continue;
 		seen.add(key);
 
-		const up = wf.nodes[edge.from];
+		const up = ownNode(wf, edge.from);
 		let label = edge.from;
 		let verdictText = "";
 		let summaryText = "";
@@ -675,7 +684,9 @@ function buildUpstreamPipeBlock(
 			const ext = lookupExternalSource(host, edge.from, wfHistoryMap, taskHistoryMap);
 			if (ext.liveWf) {
 				label = `${ext.liveWf.id}${ext.liveWf.name ? ` (${ext.liveWf.name})` : ""}`;
-				const lastOut = ext.liveWf.outputNodes.map((nid) => ext.liveWf!.nodes[nid]).find((n) => n?.outputSummary || n?.outputPath);
+				const lastOut = ext.liveWf.outputNodes
+					.map((nid) => ownNode(ext.liveWf!, nid))
+					.find((n) => n?.outputSummary || n?.outputPath);
 				summaryText = lastOut?.outputSummary ?? "";
 				absPath = resolveAbsPath(host, lastOut?.outputPath);
 			} else if (ext.histWf) {
@@ -728,7 +739,7 @@ function buildWorkflowWorktreeSubjectBlock(
 	// Attach latest write node's deliverable as read-only reference if present.
 	const lastWrite = [...wf.nodeOrder]
 		.reverse()
-		.map((id) => wf.nodes[id])
+		.map((id) => ownNode(wf, id))
 		.find((n) => n && isWriteNode(n) && n.outputPath);
 	const deliv = resolveAbsPath(host, lastWrite?.outputPath);
 	if (deliv) {
@@ -828,7 +839,7 @@ function formatCompletedOrSettlementCard(
 	const isSimpleSingle = wf.isSingleShortcut === true && wf.nodeOrder.length === 1 && wf.round === 1;
 	const heading = awaitingSettlement ? "[WF DONE]" : "[WF COMPLETED]";
 	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
-	const singleNode = wf.nodeOrder.length === 1 ? wf.nodes[wf.nodeOrder[0]!] : undefined;
+	const singleNode = wf.nodeOrder.length === 1 ? ownNode(wf, wf.nodeOrder[0]!) : undefined;
 	const verdictTag = !awaitingSettlement && singleNode?.verdict === "fail" ? " · verdict: fail" : "";
 	const title = `${heading} ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag}${verdictTag}`;
 	const lines: string[] = [title];
@@ -843,13 +854,13 @@ function formatCompletedOrSettlementCard(
 	if (wtLine) lines.push(wtLine);
 
 	const outputNodes = wf.outputNodes
-		.map((id) => wf.nodes[id])
+		.map((id) => ownNode(wf, id))
 		.filter((n): n is GraphNodeRecord => Boolean(n && n.state !== "skipped" && n.state !== "waiting"));
 	const shownNodes =
 		outputNodes.length > 0
 			? outputNodes
 			: wf.nodeOrder
-					.map((id) => wf.nodes[id])
+					.map((id) => ownNode(wf, id))
 					.filter((n): n is GraphNodeRecord => Boolean(n && (n.outputSummary || n.outputPath)));
 
 	for (const n of shownNodes.slice(0, 6)) {
@@ -958,7 +969,7 @@ function archiveWorkflow(
 	};
 	appendWorkflowHistory(host.paths, record);
 	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		if (ledger.workflows[wf.id]) {
+		if (ownWorkflow(ledger, wf.id)) {
 			delete ledger.workflows[wf.id];
 			markDirty();
 		}
@@ -1042,8 +1053,8 @@ function markNodeBlocked(
 	clearPreallocatedTaskId?: string,
 ): boolean {
 	return mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const wf = ledger.workflows[wfId];
-		const node = wf?.nodes[nodeId];
+		const wf = ownWorkflow(ledger, wfId);
+		const node = wf ? ownNode(wf, nodeId) : undefined;
 		if (!wf || wf.status !== "running" || !node || isTerminalNodeState(node.state)) return false;
 		if (clearPreallocatedTaskId && node.taskId === clearPreallocatedTaskId) {
 			delete node.taskId;
@@ -1090,7 +1101,7 @@ async function cancelLoopReentryTask(
 	taskId: string,
 ): Promise<void> {
 	if (!isTaskLive(host, taskId)) return;
-	const wf = readWorkflowLedger(host.paths).workflows[wfId];
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 	if (!wf) return;
 	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
 	try {
@@ -1116,8 +1127,8 @@ async function dispatchAgent(
 	warnings?: string[];
 	parallelNotes?: string[];
 }> {
-	const wf = readWorkflowLedger(host.paths).workflows[wfId];
-	const node = wf?.nodes[item.nodeId];
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	const node = wf ? ownNode(wf, item.nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return {};
 
 	// Allocate (or reuse) the team-level pipeline worktree when dispatching a write node in a git repo.
@@ -1138,7 +1149,7 @@ async function dispatchAgent(
 			if (ensured.warning) host.onWarning(ensured.warning);
 			if (wf.worktreeId !== wf.id) {
 				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-					const live = ledger.workflows[wf.id];
+					const live = ownWorkflow(ledger, wf.id);
 					if (live && live.worktreeId !== wf.id) {
 						live.worktreeId = wf.id;
 						live.updatedAt = Date.now();
@@ -1159,8 +1170,8 @@ async function dispatchAgent(
 
 	const preallocatedTaskId = makeTaskId();
 	const preBound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const liveWf = ledger.workflows[wfId];
-		const cur = liveWf?.nodes[node.id];
+		const liveWf = ownWorkflow(ledger, wfId);
+		const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
 		if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
 		cur.taskId = preallocatedTaskId;
 		cur.updatedAt = Date.now();
@@ -1175,7 +1186,7 @@ async function dispatchAgent(
 		const parts: string[] = [];
 		if (pipe) parts.push(pipe);
 		if (item.feedback) parts.push(`[LOOP FEEDBACK]\n${item.feedback}`);
-		const refreshedWf = readWorkflowLedger(host.paths).workflows[wfId] ?? wf;
+		const refreshedWf = ownWorkflow(readWorkflowLedger(host.paths), wfId) ?? wf;
 		if (node.readOnly) {
 			for (const c of refreshedWf.contributors) {
 				if (!excludeTargets.includes(c)) excludeTargets.push(c);
@@ -1207,8 +1218,8 @@ async function dispatchAgent(
 			...(excludeTargets.length ? { excludeTargets } : {}),
 		});
 		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const liveWf = ledger.workflows[wfId];
-			const cur = liveWf?.nodes[node.id];
+			const liveWf = ownWorkflow(ledger, wfId);
+			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
 			if (
 				!liveWf ||
 				liveWf.status !== "running" ||
@@ -1240,8 +1251,8 @@ async function dispatchAgent(
 }
 
 function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, nodeId: string): void {
-	const wf = readWorkflowLedger(host.paths).workflows[wfId];
-	const node = wf?.nodes[nodeId];
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+	const node = wf ? ownNode(wf, nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return;
 	const activation = node.activations;
 	const target = resolveWorkflowRunTarget(host, wf);
@@ -1333,8 +1344,8 @@ async function applyRunOutcome(
 	};
 	const fx = newEffects();
 	const applied = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const wf = ledger.workflows[wfId];
-		const node = wf?.nodes[nodeId];
+		const wf = ownWorkflow(ledger, wfId);
+		const node = wf ? ownNode(wf, nodeId) : undefined;
 		if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.activations !== activation) {
 			return false;
 		}
@@ -1356,7 +1367,7 @@ async function triggerDownstreamWorkflows(
 ): Promise<void> {
 	const ledger = readWorkflowLedger(host.paths);
 	const dependents = Object.values(ledger.workflows)
-		.filter((wf) => wf.status === "running" && wf.edges.some((e) => e.from === sourceWfId && !wf.nodes[e.from]))
+		.filter((wf) => wf.status === "running" && wf.edges.some((e) => e.from === sourceWfId && !ownNode(wf, e.from)))
 		.map((wf) => wf.id);
 	if (dependents.length === 0) return;
 	const ctx: EngineCtx = {
@@ -1368,7 +1379,7 @@ async function triggerDownstreamWorkflows(
 	for (const depId of dependents) {
 		const fx = newEffects();
 		const changed = mutateWorkflowLedger(host.paths, (next, markDirty) => {
-			const wf = next.workflows[depId];
+			const wf = ownWorkflow(next, depId);
 			if (!wf || wf.status !== "running") return false;
 			if (!advanceInLock(ctx, wf, fx)) return false;
 			markDirty();
@@ -1431,7 +1442,7 @@ function settleQuiescence(
 	options: { inline?: boolean },
 ): { inlineNote?: string; triggerWfId?: string; completedSnapshot?: GraphWorkflowRecord } {
 	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const wf = ledger.workflows[wfId];
+		const wf = ownWorkflow(ledger, wfId);
 		if (!wf || wf.status !== "running") return undefined;
 		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) return undefined;
 
@@ -1506,8 +1517,8 @@ export function onWorkflowTaskDeliveredForHost(
 	input: WorkflowDeliveryInput,
 ): WorkflowDeliveryOutcome {
 	const summaryLine = clipText(redactCommandSecrets(input.summary || input.body), MAX_UPSTREAM_SUMMARY_CHARS, "…");
-	const before = readWorkflowLedger(host.paths).workflows[input.workflowId];
-	const nodeBefore = before?.nodes[input.workflowNodeId];
+	const before = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
+	const nodeBefore = before ? ownNode(before, input.workflowNodeId) : undefined;
 	if (
 		!before ||
 		!nodeBefore ||
@@ -1526,8 +1537,8 @@ export function onWorkflowTaskDeliveredForHost(
 	};
 	const fx = newEffects();
 	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const wf = ledger.workflows[input.workflowId];
-		const node = wf?.nodes[input.workflowNodeId];
+		const wf = ownWorkflow(ledger, input.workflowId);
+		const node = wf ? ownNode(wf, input.workflowNodeId) : undefined;
 		if (
 			!wf ||
 			!node ||
@@ -1597,15 +1608,15 @@ export function onWorkflowTaskFailedForHost(
 		senderName?: string;
 	},
 ): boolean {
-	const wf = readWorkflowLedger(host.paths).workflows[input.workflowId];
-	const node = wf?.nodes[input.workflowNodeId];
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), input.workflowId);
+	const node = wf ? ownNode(wf, input.workflowNodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.taskId !== input.taskId) {
 		return false;
 	}
 	const fx = newEffects();
 	const blocked = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const liveWf = ledger.workflows[input.workflowId];
-		const cur = liveWf?.nodes[input.workflowNodeId];
+		const liveWf = ownWorkflow(ledger, input.workflowId);
+		const cur = liveWf ? ownNode(liveWf, input.workflowNodeId) : undefined;
 		if (!liveWf || !cur || liveWf.status !== "running" || cur.state !== "running" || cur.taskId !== input.taskId) {
 			return false;
 		}
@@ -1647,7 +1658,7 @@ export function onWorkflowTaskSettledForHost(
 			(wf) =>
 				wf.status === "running" &&
 				(Object.values(wf.nodes).some((n) => n.taskId === taskId) ||
-					wf.edges.some((e) => e.from === taskId && !wf.nodes[e.from])),
+					wf.edges.some((e) => e.from === taskId && !ownNode(wf, e.from))),
 		)
 		.map((wf) => wf.id);
 	if (affected.length === 0) return;
@@ -1661,7 +1672,7 @@ export function onWorkflowTaskSettledForHost(
 	for (const id of affected) {
 		const fx = newEffects();
 		const changed = mutateWorkflowLedger(host.paths, (next, markDirty) => {
-			const wf = next.workflows[id];
+			const wf = ownWorkflow(next, id);
 			if (!wf || wf.status !== "running") return false;
 			let dirty = false;
 			for (const node of Object.values(wf.nodes)) {
@@ -1784,7 +1795,7 @@ function makeFreshWorkflowRecord(
 		now: number;
 	},
 ): GraphWorkflowRecord {
-	const edgeStates: Record<string, GraphEdgeState> = {};
+	const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
 	for (const e of component.edges) edgeStates[e.id] = { token: "none", runs: 0 };
 	return {
 		version: 3,
@@ -1939,7 +1950,7 @@ export async function createWfForHost(
 			};
 		}
 		const component = components[0]!;
-		const existing = readWorkflowLedger(host.paths).workflows[req.wfId];
+		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		if (!existing) {
 			const archived = wfHistoryMap.get(req.wfId);
 			if (archived) {
@@ -1969,7 +1980,7 @@ export async function createWfForHost(
 		const ctx: EngineCtx = { host, wfHistoryMap, taskHistoryMap, now };
 		const fx = newEffects();
 		const nextRoundResult = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const wf = ledger.workflows[req.wfId!];
+			const wf = ownWorkflow(ledger, req.wfId!);
 			if (!wf || (wf.status !== "awaiting_settlement" && wf.status !== "blocked")) {
 				return { ok: false as const, message: `Workflow "${req.wfId}" changed state concurrently; refresh with get_wf.` };
 			}
@@ -1987,7 +1998,9 @@ export async function createWfForHost(
 			wf.nodes = component.nodes;
 			wf.nodeOrder = component.nodeOrder;
 			wf.edges = component.edges;
-			wf.edgeStates = Object.fromEntries(component.edges.map((e) => [e.id, { token: "none" as const, runs: 0 }]));
+			const edgeStates = Object.create(null) as Record<string, GraphEdgeState>;
+			for (const edge of component.edges) edgeStates[edge.id] = { token: "none", runs: 0 };
+			wf.edgeStates = edgeStates;
 			wf.edgeSeq = component.edgeSeq;
 			wf.entryNodes = [...component.entryNodes];
 			wf.outputNodes = [...component.outputNodes];
@@ -2000,11 +2013,11 @@ export async function createWfForHost(
 			return { ok: true as const, round: wf.round };
 		});
 		if (!nextRoundResult.ok) return { ok: false, message: `Refused: ${nextRoundResult.message}` };
-		const nextRoundSnap = readWorkflowLedger(host.paths).workflows[req.wfId];
+		const nextRoundSnap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		if (nextRoundSnap) clearAutoReleasePendingForWorkflow(host, nextRoundSnap);
 
 		const fxOut = await executeEffects(host, hooks, req.wfId, fx, { inline: true });
-		const snap = readWorkflowLedger(host.paths).workflows[req.wfId];
+		const snap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
 		const body = snap ? renderGraph(host, snap, req.isSingleShortcut === true) : `Workflow ${req.wfId} completed immediately.`;
 		return {
@@ -2062,10 +2075,11 @@ export async function createWfForHost(
 		const fxOut = await executeEffects(host, hooks, wfId, fx, { inline: true });
 		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
 		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
-		const snap = readWorkflowLedger(host.paths).workflows[wfId];
+		const snap = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 		createdIds.push(wfId);
 		if (req.isSingleShortcut && components.length === 1) {
-			const only = (snap ?? wf).nodes[(snap ?? wf).nodeOrder[0]!]!;
+			const onlyRecord = snap ?? wf;
+			const only = ownNode(onlyRecord, onlyRecord.nodeOrder[0]!)!;
 			const who = only.assignedMember ? host.codenameOf(only.assignedMember) : (only.target ?? "?");
 			renderedParts.push(
 				[
@@ -2152,7 +2166,7 @@ export async function updateWfForHost(
 	}
 
 	// 2) Live workflow in workflows.json
-	const wf = readWorkflowLedger(host.paths).workflows[cleanId];
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), cleanId);
 	if (!wf) {
 		return { ok: false, status: "error", message: `${WF_NOT_FOUND_PREFIX} "${cleanId}".` };
 	}
@@ -2168,11 +2182,11 @@ export async function updateWfForHost(
 	}
 
 	const runningAgents = wf.nodeOrder
-		.map((id) => wf.nodes[id])
+		.map((id) => ownNode(wf, id))
 		.filter((n): n is GraphNodeRecord => Boolean(n && n.kind === "agent" && n.state === "running" && n.taskId));
 	const explicitNodeId = params.nodeId?.trim() || undefined;
 	const targetNode = explicitNodeId
-		? wf.nodes[explicitNodeId]
+		? ownNode(wf, explicitNodeId)
 		: runningAgents.length === 1
 			? runningAgents[0]
 			: undefined;
@@ -2214,9 +2228,9 @@ export async function updateWfForHost(
 
 	// Mirror updated fields onto the workflow node record, unless the node settled or was rebuilt during the await.
 	const mirrored = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		const liveWf = ledger.workflows[cleanId];
+		const liveWf = ownWorkflow(ledger, cleanId);
 		if (!liveWf || liveWf.status !== "running") return false;
-		const cur = liveWf.nodes[targetNode.id];
+		const cur = ownNode(liveWf, targetNode.id);
 		if (!cur || cur.state !== "running" || cur.taskId !== targetTaskId) return false;
 		if (params.title !== undefined) {
 			if (params.title.trim()) cur.title = params.title.trim();
@@ -2345,7 +2359,7 @@ export async function finishWfForHost(
 
 	for (const entry of entries) {
 		host.reloadAssignedTasks();
-		const wf = readWorkflowLedger(host.paths).workflows[entry.wfId];
+		const wf = ownWorkflow(readWorkflowLedger(host.paths), entry.wfId);
 
 		if (wf) {
 			if (wf.owner !== scope.owner && actor !== "boss") {
@@ -2363,7 +2377,7 @@ export async function finishWfForHost(
 				const tasksToCancel: string[] = [];
 				const runsToAbort: string[] = [];
 				const archivedSnapshot = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-					const live = ledger.workflows[entry.wfId];
+					const live = ownWorkflow(ledger, entry.wfId);
 					if (!live) return undefined;
 					for (const n of Object.values(live.nodes)) {
 						if (n.kind === "run" && n.state === "running") runsToAbort.push(n.id);
@@ -2426,7 +2440,7 @@ export async function finishWfForHost(
 
 			if (hasLiveWt && wt) {
 				if (entry.merge === true) {
-					const firstWrite = wf.nodeOrder.map((id) => wf.nodes[id]).find((n) => n && isWriteNode(n));
+					const firstWrite = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => n && isWriteNode(n));
 					const derivedTitle = deriveTaskTitle(wf.name ?? firstWrite?.title, firstWrite?.goal ?? wf.id);
 					const commitMsg =
 						entry.message ??
@@ -2466,7 +2480,7 @@ export async function finishWfForHost(
 			}
 
 			const archivedSnapshot = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-				const live = ledger.workflows[entry.wfId];
+				const live = ownWorkflow(ledger, entry.wfId);
 				if (!live) return undefined;
 				live.status = "completed";
 				live.updatedAt = Date.now();
@@ -2599,7 +2613,7 @@ export function getWfTextForHost(
 	const ledger = readWorkflowLedger(host.paths);
 
 	if (wfId) {
-		const wf = ledger.workflows[wfId];
+		const wf = ownWorkflow(ledger, wfId);
 		if (wf) {
 			const isOwner = actor === "boss" || wf.owner === actor;
 			const isParticipant = Object.values(wf.nodes).some(
@@ -2618,7 +2632,7 @@ export function getWfTextForHost(
 			const wtLine = formatWorktreeSummaryLine(host, wf);
 			if (wtLine) lines.push(wtLine);
 			for (const id of wf.nodeOrder) {
-				const n = wf.nodes[id]!;
+				const n = ownNode(wf, id)!;
 				if (!n.outputSummary && !n.outputPath && !n.blockReason) continue;
 				const relPath = n.outputPath
 					? ` (${isAbsolute(n.outputPath) ? relative(host.paths.projectRoot, n.outputPath) : n.outputPath})`

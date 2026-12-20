@@ -6,7 +6,7 @@ import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
-import { readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
 import { computeIntegrationDrift } from "./acceptance-runner.js";
 import {
@@ -748,7 +748,7 @@ export class WorktreeCoordinator {
 		// Shared pipeline worktrees (`wf-*`) remain claimed while any node in the owning workflow is actively running.
 		try {
 			const wfLedger = readWorkflowLedger(this.paths);
-			const wf = wfLedger.workflows[taskId];
+			const wf = ownWorkflow(wfLedger, taskId);
 			if (wf && Object.values(wf.nodes).some((n) => n.state === "running")) {
 				return {
 					en: `workflow ${wf.id} still has running step(s) using this worktree. Wait for it to return or cancel it via finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) first.`,
@@ -931,8 +931,8 @@ export class WorktreeCoordinator {
 				const ledgerRow = readTaskLedger(this.paths).get(taskId);
 				let delivered = Boolean(ledgerRow && (ledgerRow.state === "pending_review" || ledgerRow.reportedDone === true));
 				if (!delivered) {
-					try {
-						const wf = readWorkflowLedger(this.paths).workflows[taskId];
+						try {
+						const wf = ownWorkflow(readWorkflowLedger(this.paths), taskId);
 						if (wf && wf.status === "awaiting_settlement" && !Object.values(wf.nodes).some((n) => n.state === "running")) {
 							delivered = true;
 						}

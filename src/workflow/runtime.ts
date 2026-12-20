@@ -32,7 +32,7 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
-import { readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
 import {
 	createWfForHost,
 	finishWfForHost,
@@ -4399,7 +4399,7 @@ export class StewardRuntime {
 			}
 		}
 		try {
-			const wf = readWorkflowLedger(this.paths).workflows[taskId];
+			const wf = ownWorkflow(readWorkflowLedger(this.paths), taskId);
 			if (wf && wf.status !== "running") {
 				const seen = new Set<string>();
 				for (const node of Object.values(wf.nodes)) {
@@ -4533,7 +4533,7 @@ export class StewardRuntime {
 			ids.push(id);
 		};
 		try {
-			const wf = readWorkflowLedger(this.paths).workflows[wfId];
+			const wf = ownWorkflow(readWorkflowLedger(this.paths), wfId);
 			if (!wf) return ids;
 			for (const node of Object.values(wf.nodes)) {
 				add(node.taskId);

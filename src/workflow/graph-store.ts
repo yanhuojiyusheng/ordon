@@ -34,8 +34,22 @@ const VALID_KINDS = new Set<string>(GRAPH_NODE_KINDS);
 const VALID_STATES = new Set<string>(GRAPH_NODE_STATES);
 const VALID_STATUSES = new Set<string>(GRAPH_WORKFLOW_STATUSES);
 const VALID_OUTCOMES = new Set<string>(GRAPH_EDGE_OUTCOMES);
+const PROTOTYPE_UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
-const emptyLedger = (): GraphWorkflowLedger => ({ version: 3, workflows: {} });
+const isPrototypeUnsafeKey = (key: string): boolean => PROTOTYPE_UNSAFE_KEYS.has(key);
+const ownEntry = <T>(record: Record<string, T>, key: string): T | undefined =>
+	Object.hasOwn(record, key) ? record[key] : undefined;
+const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
+
+const emptyLedger = (): GraphWorkflowLedger => ({ version: 3, workflows: emptyRecord<GraphWorkflowRecord>() });
+
+/** Read a workflow by caller-supplied id without ever resolving `Object.prototype` properties. */
+export function ownWorkflow(
+	ledger: Pick<GraphWorkflowLedger, "workflows">,
+	wfId: string,
+): GraphWorkflowRecord | undefined {
+	return Object.hasOwn(ledger.workflows, wfId) ? ledger.workflows[wfId] : undefined;
+}
 
 /**
  * Thrown when `workflows.json` **exists but cannot be read** (0 bytes, broken JSON, invalid structure).
@@ -85,8 +99,9 @@ function redactRoundArchive(archive: GraphRoundArchive): GraphRoundArchive {
 }
 
 function redactTopology(topology: GraphArchivedTopology): GraphArchivedTopology {
-	const nodes: Record<string, GraphArchivedNode> = {};
+	const nodes = emptyRecord<GraphArchivedNode>();
 	for (const [id, node] of Object.entries(topology.nodes)) {
+		if (isPrototypeUnsafeKey(id)) continue;
 		nodes[id] = {
 			...node,
 			...(node.title ? { title: redactCommandSecrets(node.title) } : {}),
@@ -101,15 +116,24 @@ function redactTopology(topology: GraphArchivedTopology): GraphArchivedTopology 
 }
 
 function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
-	const nodes: Record<string, GraphNodeRecord> = {};
-	for (const [id, node] of Object.entries(wf.nodes)) nodes[id] = redactNode(node);
+	const nodes = emptyRecord<GraphNodeRecord>();
+	for (const [id, node] of Object.entries(wf.nodes)) {
+		if (isPrototypeUnsafeKey(id)) continue;
+		nodes[id] = redactNode(node);
+	}
 	const edges = wf.edges.map((edge) => (edge.ref ? { ...edge, ref: redactCommandSecrets(edge.ref) } : edge));
+	const edgeStates = emptyRecord<GraphEdgeState>();
+	for (const [id, st] of Object.entries(wf.edgeStates ?? {})) {
+		if (isPrototypeUnsafeKey(id)) continue;
+		edgeStates[id] = { token: st.token, runs: st.runs };
+	}
 	return {
 		...wf,
 		...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}),
 		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory.map(redactRoundArchive) } : {}),
 		nodes,
 		edges,
+		edgeStates,
 	};
 }
 
@@ -123,6 +147,12 @@ function sanitizeEdge(raw: unknown, wfKey: string, filePath: string): GraphEdge 
 	const e = raw as Partial<GraphEdge>;
 	if (typeof e.id !== "string" || typeof e.from !== "string" || typeof e.to !== "string" || typeof e.when !== "string") {
 		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has an edge missing id/from/to/when`);
+	}
+	if (isPrototypeUnsafeKey(e.id)) {
+		throw new WorkflowLedgerCorruptError(
+			filePath,
+			`workflow "${wfKey}" edge "${e.id}" uses a reserved JavaScript prototype property name`,
+		);
 	}
 	if (!VALID_OUTCOMES.has(e.when)) {
 		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" edge "${e.id}" has invalid when: ${e.when}`);
@@ -159,8 +189,17 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 	}
 
 	const now = Date.now();
-	const nodes: Record<string, GraphNodeRecord> = {};
+	const nodes = emptyRecord<GraphNodeRecord>();
 	for (const [nodeId, rawNode] of Object.entries(rec.nodes)) {
+		if (isPrototypeUnsafeKey(nodeId)) {
+			throw new WorkflowLedgerCorruptError(
+				filePath,
+				`workflow "${wfKey}" node "${nodeId}" uses a reserved JavaScript prototype property name`,
+			);
+		}
+		if (!Object.hasOwn(rec.nodes, nodeId)) {
+			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" node "${nodeId}" is not an own property`);
+		}
 		if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
 			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" node "${nodeId}" is not an object`);
 		}
@@ -180,20 +219,31 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 		};
 	}
 	const nodeOrder = Array.isArray(rec.nodeOrder)
-		? rec.nodeOrder.filter((nid): nid is string => typeof nid === "string" && Boolean(nodes[nid]))
+		? rec.nodeOrder.filter((nid): nid is string => typeof nid === "string" && Boolean(ownEntry(nodes, nid)))
 		: [];
 	for (const nid of Object.keys(nodes)) if (!nodeOrder.includes(nid)) nodeOrder.push(nid);
 
 	const edges = rec.edges.map((rawEdge) => sanitizeEdge(rawEdge, wfKey, filePath));
 	for (const e of edges) {
-		if (!nodes[e.to]) {
+		if (!ownEntry(nodes, e.to)) {
 			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" edge "${e.id}" targets unknown node "${e.to}"`);
 		}
 	}
-	const edgeStates: Record<string, GraphEdgeState> = {};
-	const rawStates = rec.edgeStates && typeof rec.edgeStates === "object" ? rec.edgeStates : {};
+	const edgeStates = emptyRecord<GraphEdgeState>();
+	const rawStates =
+		rec.edgeStates && typeof rec.edgeStates === "object" && !Array.isArray(rec.edgeStates)
+			? (rec.edgeStates as Record<string, unknown>)
+			: {};
+	for (const key of Object.keys(rawStates)) {
+		if (isPrototypeUnsafeKey(key)) {
+			throw new WorkflowLedgerCorruptError(
+				filePath,
+				`workflow "${wfKey}" edgeStates key "${key}" uses a reserved JavaScript prototype property name`,
+			);
+		}
+	}
 	for (const e of edges) {
-		const st = (rawStates as Record<string, Partial<GraphEdgeState>>)[e.id];
+		const st = ownEntry(rawStates as Record<string, Partial<GraphEdgeState>>, e.id);
 		edgeStates[e.id] = {
 			token: st?.token === "fired" || st?.token === "skipped" ? st.token : "none",
 			runs: finiteOr(st?.runs, 0),
@@ -203,10 +253,10 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 	const round = Math.max(1, Math.floor(finiteOr(rec.round, 1)));
 	const reworkCount = Math.max(0, Math.floor(finiteOr(rec.reworkCount, round - 1)));
 	const entryNodes = Array.isArray(rec.entryNodes)
-		? rec.entryNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(nodes[nid]))
+		? rec.entryNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(ownEntry(nodes, nid)))
 		: [];
 	const outputNodes = Array.isArray(rec.outputNodes)
-		? rec.outputNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(nodes[nid]))
+		? rec.outputNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(ownEntry(nodes, nid)))
 		: [];
 	const contributors = Array.isArray(rec.contributors)
 		? [...new Set(rec.contributors.filter((c): c is string => typeof c === "string" && c.trim().length > 0))]
@@ -262,6 +312,12 @@ function sanitizeLoadedLedger(raw: unknown, filePath: string): GraphWorkflowLedg
 	// Legacy v1/v2 ledgers predate the unified v3 pipeline model and cannot be resumed safely; drop on load.
 	if (obj.version === 1 || obj.version === 2) return ledger;
 	for (const [id, item] of Object.entries(obj.workflows as Record<string, unknown>)) {
+		if (!Object.hasOwn(obj.workflows, id) || isPrototypeUnsafeKey(id)) {
+			throw new WorkflowLedgerCorruptError(
+				filePath,
+				`workflows key "${id}" uses a reserved JavaScript prototype property name`,
+			);
+		}
 		if (
 			item &&
 			typeof item === "object" &&
@@ -377,7 +433,10 @@ export function mutateWorkflowLedger<T>(
 		});
 		if (dirty) {
 			const clean = emptyLedger();
-			for (const [id, wf] of Object.entries(ledger.workflows)) clean.workflows[id] = redactWorkflow(wf);
+			for (const [id, wf] of Object.entries(ledger.workflows)) {
+				if (isPrototypeUnsafeKey(id)) continue;
+				clean.workflows[id] = redactWorkflow(wf);
+			}
 			writeJsonAtomic(paths.workflows, clean);
 		}
 	});
@@ -450,7 +509,8 @@ function isValidArchivedTopology(raw: unknown): boolean {
 	if (!Array.isArray(raw.entryNodes) || !raw.entryNodes.every((n) => typeof n === "string")) return false;
 	if (!Array.isArray(raw.outputNodes) || !raw.outputNodes.every((n) => typeof n === "string")) return false;
 	if (!isPlainObject(raw.nodes)) return false;
-	for (const node of Object.values(raw.nodes)) {
+	for (const [nodeId, node] of Object.entries(raw.nodes)) {
+		if (!Object.hasOwn(raw.nodes, nodeId) || isPrototypeUnsafeKey(nodeId)) return false;
 		if (!isPlainObject(node)) return false;
 		if (node.target !== undefined && typeof node.target !== "string") return false;
 		if (node.title !== undefined && typeof node.title !== "string") return false;
