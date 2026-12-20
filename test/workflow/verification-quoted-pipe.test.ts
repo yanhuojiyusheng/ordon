@@ -157,6 +157,37 @@ it("rejects quoted embedded payloads that hide untrusted verification syntax", (
 	}
 });
 
+it("recursively validates env split-string payloads", () => {
+	for (const command of [
+		`env -S 'sh -c "false || true"'`,
+		`env -S'sh -c "false || true"'`,
+		`env --split-string 'sh -c "false || true"'`,
+		`env --split-string='sh -c "false || true"'`,
+		"env -iS 'pnpm test || true'",
+		`nohup env -S 'sh -c "false || true"'`,
+		`timeout 30 env -S 'sh -c "false || true"'`,
+		'env -S "$CMD"',
+		'env --split-string="$CMD"',
+		"env SKIP_TESTS=1 pnpm test",
+		"env FOO=1 SKIP_TESTS=1 pnpm test",
+		"env -S",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `split-string payload must be rejected: ${command}`).toBe(false);
+	}
+	for (const command of [
+		"env -S 'pnpm test'",
+		"env -S'pnpm test'",
+		"env --split-string 'pnpm test'",
+		"env --split-string='pnpm test'",
+		"env -iS 'pnpm test'",
+		"nohup env -S 'pnpm test'",
+		"env FOO=1 pnpm test",
+		`env -S 'bash -c "pnpm test"'`,
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `clean split-string command must pass: ${command}`).toBe(true);
+	}
+});
+
 it("finds the real payload across combined and repeated interpreter flags", () => {
 	for (const command of [
 		'node -pe "process.exit(0)"',

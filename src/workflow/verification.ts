@@ -62,9 +62,24 @@ const VERIFICATION_SOURCE_SET = new Set<string>(["worker", "reviewer", "host", "
 const UNTRUSTWORTHY_BUILTIN_RE = /\bset\s+\+e\b|\bexit\s+0\b/i;
 
 /**
- * Env-var prefix overrides that could weaken or bypass test/lint checks (e.g. `SKIP_TESTS=1 pnpm test`).
+ * Env-var prefix overrides naming skip/option/config/path controls that could weaken or bypass test/lint checks
+ * (e.g. `SKIP_TESTS=1 pnpm test`, `NODE_OPTIONS=--inspect pnpm test`), while benign assignments like
+ * `env FOO=1 pnpm test` remain trustworthy.
  */
-const ENV_OVERRIDE_PREFIX_RE = /^(?:env\s+)?[A-Z_][A-Z0-9_]*=[^\s]+\s+/;
+const ENV_OVERRIDE_NAME_RE =
+	/SKIP|IGNORE|DISABLE|BYPASS|NO_?|FAKE|MOCK|FORCE|FAIL|PASS|OPTIONS?|CONFIG|FLAGS?|OPTS?|PATH|NODE_|NPM_|PNPM_|YARN_|PYTHON|PIP_|LD_|DYLD_|CI_?/i;
+
+/** True when one or more leading assignment prefixes use a test/lint override variable. */
+function hasEnvOverridePrefix(command: string): boolean {
+	let rest = command;
+	while (true) {
+		rest = rest.replace(/^env\s+/, "");
+		const match = /^([A-Z_][A-Z0-9_]*)=(?:"[^"]*"|'[^']*'|[^\s]+)\s+/.exec(rest);
+		if (!match) return false;
+		if (ENV_OVERRIDE_NAME_RE.test(match[1]!)) return true;
+		rest = rest.slice(match[0].length);
+	}
+}
 
 /**
  * Common read-only build/typecheck/lint/test commands captured automatically even when a task
@@ -315,10 +330,28 @@ const WRAPPER_VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
 	builtin: new Set(),
 };
 
+type VerificationHeadResolution =
+	| { head: VerificationShellWord; rest: VerificationShellWord[] }
+	| { checked: boolean };
+
+/** Validate an `env -S/--split-string` payload together with any trailing argv passed to `env`. */
+function checkEnvSplitString(
+	payload: VerificationShellWord | undefined,
+	trailing: readonly VerificationShellWord[],
+	depth: number,
+): boolean {
+	if (!payload || payload.dynamic) return false;
+	if (trailing.some((word) => word.dynamic)) return false;
+	const combined = [payload.value, ...trailing.map((word) => word.value)].join(" ");
+	if (!combined.trim()) return false;
+	return isTrustedEmbeddedPayload(combined, depth);
+}
+
 /** Skip leading wrapper commands (env/sudo/timeout/command/…) to find the real command head. */
 function resolveVerificationHead(
 	words: readonly VerificationShellWord[],
-): { head: VerificationShellWord; rest: VerificationShellWord[] } | undefined {
+	depth: number,
+): VerificationHeadResolution | undefined {
 	let index = 0;
 	while (index < words.length) {
 		const word = words[index]!;
@@ -337,7 +370,47 @@ function resolveVerificationHead(
 				index += 1;
 				continue;
 			}
+			if (token.value.startsWith("--")) {
+				const eq = token.value.indexOf("=");
+				const name = eq >= 0 ? token.value.slice(0, eq) : token.value;
+				if (base === "env" && name === "--split-string") {
+					const payload = eq >= 0 ? { value: token.value.slice(eq + 1), dynamic: token.dynamic } : words[index + 1];
+					return { checked: checkEnvSplitString(payload, words.slice(index + (eq >= 0 ? 1 : 2)), depth) };
+				}
+				index += 1;
+				if (eq < 0 && valueOptions.has(name) && index < words.length) index += 1;
+				continue;
+			}
 			if (token.value.startsWith("-") && token.value.length > 1) {
+				const body = token.value.slice(1);
+				if (base === "env") {
+					let consumesNext = false;
+					for (let j = 0; j < body.length; j += 1) {
+						const flag = body[j]!;
+						if (flag === "S") {
+							let suffix = body.slice(j + 1);
+							const hasEquals = suffix.startsWith("=");
+							if (hasEquals) suffix = suffix.slice(1);
+							if (hasEquals || suffix.length > 0) {
+								return {
+									checked: checkEnvSplitString(
+										{ value: suffix, dynamic: token.dynamic },
+										words.slice(index + 1),
+										depth,
+									),
+								};
+							}
+							return {
+								checked: checkEnvSplitString(words[index + 1], words.slice(index + 2), depth),
+							};
+						}
+						if ((flag === "u" || flag === "C") && j === body.length - 1) consumesNext = true;
+						if (flag === "u" || flag === "C") break;
+					}
+					index += 1;
+					if (consumesNext && index < words.length) index += 1;
+					continue;
+				}
 				index += 1;
 				if (!token.value.includes("=") && valueOptions.has(token.value) && index < words.length) index += 1;
 				continue;
@@ -502,8 +575,9 @@ function isTrustedEmbeddedPayload(payload: string, depth: number): boolean {
 }
 
 function isTrustedCommandWords(words: readonly VerificationShellWord[], depth: number): boolean {
-	const resolved = resolveVerificationHead(words);
+	const resolved = resolveVerificationHead(words, depth);
 	if (!resolved) return true;
+	if ("checked" in resolved) return resolved.checked;
 	const { head, rest } = resolved;
 	if (head.dynamic) return false;
 	const base = commandBasename(head.value, { stripExe: true });
@@ -552,7 +626,7 @@ function isTrustworthyVerificationCommandAtDepth(raw: string, depth: number): bo
 	if (containsGitPushCommand(trimmed)) return false;
 	if (UNTRUSTWORTHY_BUILTIN_RE.test(trimmed)) return false;
 	if (hasUntrustworthyShellSyntax(trimmed)) return false;
-	if (ENV_OVERRIDE_PREFIX_RE.test(trimmed)) return false;
+	if (hasEnvOverridePrefix(trimmed)) return false;
 	const words = splitVerificationShellWords(trimmed);
 	if (!words || words.length === 0) return false;
 	return isTrustedCommandWords(words, depth);
