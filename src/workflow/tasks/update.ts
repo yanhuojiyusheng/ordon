@@ -28,7 +28,7 @@ import {
 	validatePlanAction,
 	type TaskPlanSnapshot,
 } from "../task-plan.js";
-import { bumpTaskStateRevision } from "../task-store.js";
+import { bumpTaskStateRevision, redactTaskBriefText, redactTaskText } from "../task-store.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
 export interface UpdateTaskHooks {
@@ -75,7 +75,8 @@ export async function updateTaskForHost(
 	if (!hasAnyField) {
 		return { ok: false, status: "blocked", message: "update_wf needs at least one field to change (title / goal / files / writeScope / context / boundaries / verify)" };
 	}
-	if (patch.goal !== undefined && !hasVisibleText(patch.goal)) {
+	const safePatch = redactTaskBriefText(patch);
+	if (safePatch.goal !== undefined && !hasVisibleText(safePatch.goal)) {
 		return { ok: false, status: "blocked", message: "update_wf goal cannot be empty" };
 	}
 
@@ -151,24 +152,24 @@ export async function updateTaskForHost(
 				throw new Error(refusedMessage);
 			}
 			prevState = rec.state;
-			if (patch.writeScope !== undefined) {
+			if (safePatch.writeScope !== undefined) {
 				try {
-					normalizeWriteScopeStrict(patch.writeScope);
+					normalizeWriteScopeStrict(safePatch.writeScope);
 				} catch (err) {
 					refusedMessage = (err as Error).message;
 					throw new Error(refusedMessage);
 				}
 			}
-			if (rec.readOnly && hasWriteScopeEntries(patch.writeScope)) {
+			if (rec.readOnly && hasWriteScopeEntries(safePatch.writeScope)) {
 				refusedMessage = "update_wf cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
 				throw new Error(refusedMessage);
 			}
-			const merged = mergeTaskBrief(rec.text, patch, rec.brief);
-			nextText = merged.text;
+			const merged = mergeTaskBrief(rec.text, safePatch, rec.brief);
+			nextText = redactTaskText(merged.text);
 			nextFiles = merged.files;
 			nextWriteScope = merged.writeScope;
 			const overlapCheck =
-				rec.target !== "boss" && patch.writeScope !== undefined
+				rec.target !== "boss" && safePatch.writeScope !== undefined
 					? hooks.collectWriteScopeOverlapWarnings(actor, rec.target, nextWriteScope, {
 							excludeTaskId: cleanId,
 							readOnly: rec.readOnly,
@@ -178,30 +179,30 @@ export async function updateTaskForHost(
 					: { warnings: [], parallelNotes: [] };
 			warnings = overlapCheck.warnings;
 			parallelNotes = overlapCheck.parallelNotes;
-			if (patch.title !== undefined) {
-				const nextTitle = normalizeTaskTitle(patch.title);
+			if (safePatch.title !== undefined) {
+				const nextTitle = normalizeTaskTitle(safePatch.title);
 				if (nextTitle) rec.title = nextTitle;
 				else delete rec.title;
 			}
 			rec.text = nextText;
-			rec.brief = merged.brief;
+			rec.brief = merged.brief ? redactTaskBriefText(merged.brief) : merged.brief;
 			// When `patch.files` is not passed, the files in the body may also come from the contract the other side just wrote,
 			// so only the body is synced here and `run.files` is never touched (or deleted) on the way.
-			if (rec.run && patch.files !== undefined) {
+			if (rec.run && safePatch.files !== undefined) {
 				if (nextFiles.length > 0) rec.run.files = nextFiles;
 				else delete rec.run.files;
 			}
-			if (rec.run && patch.writeScope !== undefined) {
+			if (rec.run && safePatch.writeScope !== undefined) {
 				if (nextWriteScope.length > 0) rec.run.writeScope = nextWriteScope;
 				else delete rec.run.writeScope;
 			}
 			if (rec.waitingDependency || rec.waitingPool) {
 				const nextSpec: TaskDispatchSpec = { ...(rec.dispatchSpec ?? {}) };
-				if (patch.files !== undefined) {
+				if (safePatch.files !== undefined) {
 					if (nextFiles.length > 0) nextSpec.files = nextFiles;
 					else delete nextSpec.files;
 				}
-				if (patch.writeScope !== undefined) {
+				if (safePatch.writeScope !== undefined) {
 					if (nextWriteScope.length > 0) nextSpec.writeScope = nextWriteScope;
 					else delete nextSpec.writeScope;
 				}
@@ -247,11 +248,11 @@ export async function updateTaskForHost(
 	const pendingJob = host.pending.get(cleanId);
 	if (pendingJob) {
 		pendingJob.text = nextText;
-		if (patch.files !== undefined) {
+		if (safePatch.files !== undefined) {
 			if (nextFiles.length > 0) pendingJob.files = nextFiles;
 			else delete pendingJob.files;
 		}
-		if (patch.writeScope !== undefined) {
+		if (safePatch.writeScope !== undefined) {
 			if (nextWriteScope.length > 0) pendingJob.writeScope = nextWriteScope;
 			else delete pendingJob.writeScope;
 		}
@@ -295,7 +296,7 @@ export async function updateTaskForHost(
 			message: `Task ${cleanId} of ${codename} (waiting on dependencies) updated; the revised contract will take effect automatically once its dependencies are satisfied.${warnNote}`,
 		};
 	}
-	if (patch.writeScope !== undefined && prevState === "active") {
+	if (safePatch.writeScope !== undefined && prevState === "active") {
 		await host.pool.setMemberWriteScope?.(record.target, nextWriteScope.length > 0 ? nextWriteScope : undefined).catch(() => {});
 	}
 	void host.syncMemberContext(record.target, true).catch(() => {});

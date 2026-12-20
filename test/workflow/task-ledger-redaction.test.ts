@@ -1,0 +1,134 @@
+import { existsSync, readFileSync } from "node:fs";
+import { expect, it } from "vitest";
+import { taskBodyFile } from "../../src/project/paths.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readTaskLedger, type UnifiedTaskRecord, writeTaskLedger } from "../../src/workflow/task-store.ts";
+import { freshProject } from "../helpers/fixture.ts";
+import { buildTeam, runtimeInternals, stubPool } from "./_ledger-fixture.ts";
+
+const SECRET = "8f3k2m9q";
+
+it("task-ledger-redaction: create/update redacts task contract secrets from tasks.json and oversized task bodies (boss root + member)", async () => {
+	const fixture = freshProject("ledger-redaction");
+	buildTeam(fixture);
+	const rt = runtimeInternals(
+		new StewardRuntime({
+			cwd: fixture.dir,
+			sessionId: "sess-ledger-redaction",
+			deliverToBoss: () => {},
+		}),
+	);
+	stubPool(rt);
+	try {
+		const root = await rt.createTask("boss", `GITHUB_TOKEN=${SECRET} xyz\n${"root body ".repeat(180)}`, "boss", undefined, {
+			title: `Root GITHUB_TOKEN=${SECRET} leak`,
+			context: `root context GITHUB_TOKEN=${SECRET} xyz`,
+			verify: `GITHUB_TOKEN=${SECRET} pnpm check`,
+			boundaries: [`never echo GITHUB_TOKEN=${SECRET}`, "keep paths"],
+			files: ["src/token=root/file.ts"],
+			writeScope: ["src/token=root/"],
+		});
+		const rootBodyPath = taskBodyFile(fixture.paths, root.taskId);
+		expect(existsSync(rootBodyPath)).toBe(true);
+		const rootLedgerRaw = readFileSync(fixture.paths.tasks, "utf8");
+		const rootBody = readFileSync(rootBodyPath, "utf8");
+		expect(rootLedgerRaw).not.toContain(SECRET);
+		expect(rootBody).not.toContain(SECRET);
+		expect(rootLedgerRaw).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(rootBody).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(rootBody).toContain("src/token=root/file.ts");
+		expect(rootBody).toContain("src/token=root");
+		const rootRecord = readTaskLedger(fixture.paths).get(root.taskId);
+		expect(rootRecord?.title).toContain("Root GITHUB_TOKEN=[");
+		expect(rootRecord?.title).not.toContain(SECRET);
+		expect(rootRecord?.brief?.goal).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(rootRecord?.brief?.context).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(rootRecord?.brief?.verify).toContain("GITHUB_TOKEN=[REDACTED]");
+		expect(rootRecord?.brief?.boundaries).toEqual(["never echo GITHUB_TOKEN=[REDACTED]", "keep paths"]);
+		expect(rootRecord?.brief?.files).toEqual(["src/token=root/file.ts"]);
+		expect(rootRecord?.brief?.writeScope?.join(" ")).toContain("src/token=root");
+
+		const created = await rt.createTask("w1", `GITHUB_TOKEN=${SECRET} xyz\n${"member body ".repeat(140)}`, "boss", undefined, {
+			title: `Member GITHUB_TOKEN=${SECRET} leak`,
+			context: `member context GITHUB_TOKEN=${SECRET} xyz`,
+			verify: `GITHUB_TOKEN=${SECRET} pnpm test`,
+			boundaries: `member boundary GITHUB_TOKEN=${SECRET}`,
+			files: ["src/token=member/file.ts"],
+			writeScope: ["src/token=member/"],
+		});
+		const memberBodyPath = taskBodyFile(fixture.paths, created.taskId);
+		expect(existsSync(memberBodyPath)).toBe(true);
+		expect(readFileSync(fixture.paths.tasks, "utf8")).not.toContain(SECRET);
+		expect(readFileSync(memberBodyPath, "utf8")).not.toContain(SECRET);
+
+		const updated = await rt.updateTask("boss", created.taskId, {
+			title: `Updated GITHUB_TOKEN=${SECRET} leak`,
+			goal: `updated goal GITHUB_TOKEN=${SECRET} xyz`,
+			context: `updated context GITHUB_TOKEN=${SECRET} xyz ${"more ".repeat(300)}`,
+			verify: `GITHUB_TOKEN=${SECRET} pnpm test`,
+			boundaries: [`updated boundary GITHUB_TOKEN=${SECRET}`],
+			files: ["src/token=updated/file.ts"],
+			writeScope: ["src/token=updated/"],
+		});
+		expect(updated.ok).toBe(true);
+		const updatedBodyPath = taskBodyFile(fixture.paths, created.taskId);
+		expect(existsSync(updatedBodyPath)).toBe(true);
+		const updatedLedgerRaw = readFileSync(fixture.paths.tasks, "utf8");
+		const updatedBody = readFileSync(updatedBodyPath, "utf8");
+		expect(updatedLedgerRaw).not.toContain(SECRET);
+		expect(updatedBody).not.toContain(SECRET);
+		expect(updatedLedgerRaw).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(updatedBody).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(updatedBody).toContain("src/token=updated/file.ts");
+		expect(updatedBody).toContain("src/token=updated");
+		const updatedRecord = readTaskLedger(fixture.paths).get(created.taskId);
+		expect(updatedRecord?.title).toContain("Updated GITHUB_TOKE");
+		expect(updatedRecord?.title).not.toContain(SECRET);
+		expect(updatedRecord?.brief?.goal).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(updatedRecord?.brief?.context).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+		expect(updatedRecord?.brief?.verify).toContain("GITHUB_TOKEN=[REDACTED]");
+		expect(updatedRecord?.brief?.boundaries).toEqual(["updated boundary GITHUB_TOKEN=[REDACTED]"]);
+		expect(updatedRecord?.brief?.files).toEqual(["src/token=updated/file.ts"]);
+		expect(updatedRecord?.brief?.writeScope?.join(" ")).toContain("src/token=updated");
+		expect(rt.pending.get(created.taskId)?.text ?? "").not.toContain(SECRET);
+	} finally {
+		await rt.stopAndWait();
+		rt.stop();
+	}
+});
+
+it("task-ledger-redaction: writeTaskLedger fallback redacts free text and notes while preserving structural paths", () => {
+	const fixture = freshProject("ledger-redaction-fallback");
+	const record = {
+		taskId: "t-redact-fallback",
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		state: "active",
+		text: `GITHUB_TOKEN=${SECRET} xyz`,
+		title: `GITHUB_TOKEN=${SECRET} xyz`,
+		brief: {
+			goal: `GITHUB_TOKEN=${SECRET} xyz`,
+			context: `context GITHUB_TOKEN=${SECRET} xyz`,
+			verify: `GITHUB_TOKEN=${SECRET} pnpm test`,
+			boundaries: [`GITHUB_TOKEN=${SECRET} xyz`],
+			files: ["src/token=fallback/file.ts"],
+			writeScope: ["src/token=fallback/"],
+		},
+		notes: [`note GITHUB_TOKEN=${SECRET} xyz`],
+		taskFile: taskBodyFile(fixture.paths, "t-redact-fallback"),
+		reportPath: `${fixture.dir}/t-redact-fallback.report.md`,
+		createdAt: 1,
+	} as unknown as UnifiedTaskRecord;
+	writeTaskLedger(fixture.paths, new Map([[record.taskId, record]]));
+	const raw = readFileSync(fixture.paths.tasks, "utf8");
+	expect(raw).not.toContain(SECRET);
+	expect(raw).toContain("GITHUB_TOKEN=[REDACTED] xyz");
+	const stored = readTaskLedger(fixture.paths).get(record.taskId);
+	expect(stored?.taskId).toBe("t-redact-fallback");
+	expect(stored?.taskFile).toBe(taskBodyFile(fixture.paths, "t-redact-fallback"));
+	expect(stored?.reportPath).toBe(`${fixture.dir}/t-redact-fallback.report.md`);
+	expect(stored?.brief?.files).toEqual(["src/token=fallback/file.ts"]);
+	expect(stored?.brief?.writeScope?.join(" ")).toContain("src/token=fallback");
+	expect(stored?.notes).toEqual(["note GITHUB_TOKEN=[REDACTED] xyz"]);
+});

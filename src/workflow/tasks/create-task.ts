@@ -20,6 +20,7 @@ import { extractFollowUpReportExcerpt, extractTaskGoal, formatTaskBrief, hasWrit
 import { clipText, redactCommandSecrets } from "../report.js";
 import { hasVisibleText, type RuntimeHost, type TalkResult } from "../runtime-types.js";
 import { readTaskHistoryAll } from "../task-history.js";
+import { redactTaskBriefText, redactTaskText } from "../task-store.js";
 import { isDepartmentWorktree } from "../worktree.js";
 import type { DispatchInsertOptions } from "./dispatch.js";
 
@@ -482,6 +483,10 @@ export async function createTaskForHost(
 			}
 		}
 	}
+
+	// Redact free-text contract fields before any persistence (including the waiting-pool queue), leaving files/writeScope paths untouched.
+	effectiveText = redactTaskText(effectiveText);
+	if (effectiveBrief) effectiveBrief = redactTaskBriefText(effectiveBrief);
 
 	if (matchedPool) {
 		const excludeTargets: string[] = [...(workflowMeta?.excludeTargets ?? [])];

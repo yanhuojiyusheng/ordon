@@ -30,7 +30,7 @@ import {
 	readMemberProfiles,
 	recordManagerDepartmentOutcome,
 } from "../member-profile.js";
-import { makeTaskId } from "../report.js";
+import { makeTaskId, redactCommandSecrets } from "../report.js";
 import {
 	messageFrom,
 	type AssignedTaskRecord,
@@ -50,7 +50,7 @@ import {
 } from "../task-deps.js";
 import { readTaskHistoryAll } from "../task-history.js";
 import { clearTaskRun, isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "../task-journal.js";
-import { toRunSnapshot } from "../task-store.js";
+import { redactTaskBriefText, redactTaskText, toRunSnapshot } from "../task-store.js";
 import { isDepartmentWorktree, isScratchWorktree } from "../worktree.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
@@ -413,7 +413,7 @@ export function newPendingTaskForHost(
 	const cleanWriteScope = normalizeWriteScopeList(writeScope);
 	return {
 		target,
-		text,
+		text: redactTaskText(text),
 		assigner,
 		assignerGeneration: member?.generation,
 		assignerDepartment: member?.department,
@@ -521,7 +521,7 @@ export function registerTaskForHost(
 						assignerLabel,
 						...(assignerMember?.department !== undefined ? { assignerDepartment: assignerMember.department } : {}),
 						...(assignerMember?.generation !== undefined ? { assignerGeneration: assignerMember.generation } : {}),
-						text: pending.text,
+						text: redactTaskText(pending.text),
 						state: "active",
 						reportPath: reportFile(
 							host.paths,
@@ -688,6 +688,7 @@ export async function insertTaskForHost(
 ): Promise<TalkResult> {
 	host.reload();
 	if (!text.trim()) throw new Error("task body cannot be empty");
+	const safeText = redactTaskText(text);
 	if (opts.readOnly && opts.isolate) {
 		throw new Error("create_wf cannot set both readOnly: true and isolate: true (a read-only analysis task gets no isolated worktree; pick one).");
 	}
@@ -702,8 +703,10 @@ export async function insertTaskForHost(
 	}
 	const explicitContextMode = checkedContextMode.mode;
 	// Persisted from the same source as the displayed body: a local update only changes this one field and no longer reverse-parses the body.
-	const storedBrief = toStoredBrief(opts.brief);
-	const normTitle = normalizeTaskTitle(opts.title ?? opts.brief?.title);
+	const safeBrief = opts.brief ? redactTaskBriefText(opts.brief) : undefined;
+	const storedBrief = toStoredBrief(safeBrief);
+	const rawTitle = opts.title ?? safeBrief?.title;
+	const normTitle = normalizeTaskTitle(rawTitle === undefined ? undefined : redactCommandSecrets(rawTitle));
 	const explicitParentId = (opts.parentTaskId ?? opts.brief?.parentTaskId)?.trim() || undefined;
 	const trimmedTarget = targetRaw.trim();
 	const isSelfBoss = ["boss", "self", "me"].includes(trimmedTarget.toLowerCase());
@@ -720,11 +723,11 @@ export async function insertTaskForHost(
 			throw new Error(`Task ${taskId} already exists`);
 		}
 		let taskFile: string | undefined;
-		if (text.length > MEMBER_TASK_MAX_CHARS) {
+		if (safeText.length > MEMBER_TASK_MAX_CHARS) {
 			try {
 				const bodyPath = taskBodyFile(host.paths, taskId);
 				mkdirSync(dirname(bodyPath), { recursive: true });
-				writeFileSync(bodyPath, text, "utf8");
+				writeFileSync(bodyPath, safeText, "utf8");
 				taskFile = bodyPath;
 			} catch {
 				// A failed persist does not block ticket creation.
@@ -739,7 +742,7 @@ export async function insertTaskForHost(
 				assignerLabel: "user",
 				...(normTitle ? { title: normTitle } : {}),
 				rootTaskId: taskId,
-				text,
+				text: safeText,
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
 				...(opts.independent ? { independent: true } : {}),
@@ -751,7 +754,7 @@ export async function insertTaskForHost(
 			});
 			markDirty();
 		}, { strict: true });
-		const pureGoal = extractTaskGoal(text);
+		const pureGoal = extractTaskGoal(safeText);
 		host.planState.task = pureGoal;
 		host.planState.finished = false;
 		host.emitViz({
@@ -792,7 +795,7 @@ export async function insertTaskForHost(
 		throw new Error(`Task ${taskId} already exists`);
 	}
 	if (targetMember?.role === "reviewer") {
-		assertNoUnfrozenWorktreeReview(host, hooks.reloadAssignedTasks, text, opts.parentTaskId);
+		assertNoUnfrozenWorktreeReview(host, hooks.reloadAssignedTasks, safeText, opts.parentTaskId);
 	}
 	hooks.reloadAssignedTasks();
 	const overlapActor = opts.assigner ?? "boss";
@@ -815,7 +818,7 @@ export async function insertTaskForHost(
 	const pendingTask = newPendingTaskForHost(
 		host,
 		target,
-		text,
+		safeText,
 		opts.assigner,
 		opts.sender,
 		opts.isolate,
@@ -905,11 +908,11 @@ export async function insertTaskForHost(
 				explicitParentId,
 				tasks,
 			);
-			if (text.length > MEMBER_TASK_MAX_CHARS) {
+			if (safeText.length > MEMBER_TASK_MAX_CHARS) {
 				try {
 					taskFilePath = taskBodyFile(host.paths, taskId);
 					mkdirSync(dirname(taskFilePath), { recursive: true });
-					writeFileSync(taskFilePath, text, "utf8");
+					writeFileSync(taskFilePath, safeText, "utf8");
 					taskFile = taskFilePath;
 				} catch {
 					// A failed persist does not block dispatch.
@@ -951,7 +954,7 @@ export async function insertTaskForHost(
 				...(normalizedDeps ? { dependsOn: normalizedDeps } : {}),
 				...(waitingDependency ? { waitingDependency: true } : {}),
 				...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
-				text,
+				text: safeText,
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
 				...(opts.independent ? { independent: true } : {}),
@@ -992,7 +995,7 @@ export async function insertTaskForHost(
 			toLabel: host.codenameOf(target),
 			messageKind: isUserDirect ? "user" : "assign",
 			taskId,
-			summary: text,
+			summary: safeText,
 		});
 
 	// The member is busy (non-write task): fall back to independent queueing. `queueTask`'s side effects all happen after enqueue, so when it throws synchronously
@@ -1107,7 +1110,7 @@ export async function insertTaskForHost(
 			toLabel: host.codenameOf(target),
 			messageKind: "assign",
 			taskId,
-			summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? extractTaskGoal(text)}`,
+			summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? extractTaskGoal(safeText)}`,
 		});
 		host.onChange();
 		return talkResult;

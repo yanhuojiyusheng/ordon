@@ -21,6 +21,7 @@ import {
 	type ReviewVerdictStatus,
 } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
+import { redactCommandSecrets } from "./report.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import {
 	normalizeDependencyBlockLenient,
@@ -1332,6 +1333,163 @@ export function readTaskLedger(paths: StewardPaths, options: LegacyLedgerFaultSi
 	return readTaskLedgerState(paths, options).tasks;
 }
 
+/** Redact free-text contract fields while leaving structural/path fields (`files`/`writeScope`/ids) untouched. */
+export function redactTaskBriefText<T extends object>(brief: T): T {
+	const record = brief as Record<string, unknown>;
+	let changed = false;
+	const next: Record<string, unknown> = { ...record };
+	const redactKey = (key: string): void => {
+		const value = record[key];
+		if (typeof value !== "string") return;
+		const redacted = redactCommandSecrets(value);
+		if (redacted !== value) {
+			next[key] = redacted;
+			changed = true;
+		}
+	};
+	for (const key of ["title", "goal", "context", "verify"]) redactKey(key);
+	const boundaries = record.boundaries;
+	if (typeof boundaries === "string") {
+		const redacted = redactCommandSecrets(boundaries);
+		if (redacted !== boundaries) {
+			next.boundaries = redacted;
+			changed = true;
+		}
+	} else if (Array.isArray(boundaries)) {
+		let listChanged = false;
+		const redactedList = boundaries.map((item) => {
+			if (typeof item !== "string") return item;
+			const redacted = redactCommandSecrets(item);
+			if (redacted !== item) listChanged = true;
+			return redacted;
+		});
+		if (listChanged) {
+			next.boundaries = redactedList;
+			changed = true;
+		}
+	}
+	return (changed ? next : record) as T;
+}
+
+const TASK_BODY_FIELD_RE = /^- (files|writeScope|context|boundaries|verify):/;
+/** Redact free-text task body lines while preserving the `files`/`writeScope` contract lines verbatim. */
+export function redactTaskText(text: string): string {
+	const lines = text.split("\n");
+	let field: "files" | "writeScope" | "context" | "boundaries" | "verify" | undefined;
+	let inContract = false;
+	let changed = false;
+	const out: string[] = [];
+	for (const line of lines) {
+		const match = TASK_BODY_FIELD_RE.exec(line);
+		if (match) {
+			field = match[1] as "files" | "writeScope" | "context" | "boundaries" | "verify";
+			inContract = true;
+		}
+		if (inContract && (field === "files" || field === "writeScope")) {
+			out.push(line);
+			continue;
+		}
+		const redacted = redactCommandSecrets(line);
+		if (redacted !== line) changed = true;
+		out.push(redacted);
+	}
+	return changed ? out.join("\n") : text;
+}
+
+function redactTaskRecordForDisk(rec: UnifiedTaskRecord): UnifiedTaskRecord {
+	let next: UnifiedTaskRecord | undefined;
+	const writable = (): UnifiedTaskRecord => {
+		next ??= { ...rec };
+		return next;
+	};
+	const redactTop = (key: "text" | "title" | "lastReportText" | "lastReworkText" | "lastBlockerText" | "deliverableVerifySummary"): void => {
+		const value = rec[key];
+		if (typeof value !== "string") return;
+		const redacted = key === "text" ? redactTaskText(value) : redactCommandSecrets(value);
+		if (redacted !== value) writable()[key] = redacted;
+	};
+	for (const key of ["text", "title", "lastReportText", "lastReworkText", "lastBlockerText", "deliverableVerifySummary"] as const) {
+		redactTop(key);
+	}
+	if (rec.brief) {
+		const brief = redactTaskBriefText(rec.brief);
+		if (brief !== rec.brief) writable().brief = brief;
+	}
+	const originalNotes = rec.notes;
+	if (originalNotes) {
+		const notes = originalNotes.map((note) => redactCommandSecrets(note));
+		if (notes.some((note, i) => note !== originalNotes[i])) writable().notes = notes;
+	}
+	if (rec.deliverableDecision) {
+		const d = rec.deliverableDecision;
+		const decision: DeliverableDecisionBrief = {
+			...d,
+			summary: redactCommandSecrets(d.summary),
+			...(d.rootCause !== undefined ? { rootCause: redactCommandSecrets(d.rootCause) } : {}),
+			...(d.changes !== undefined ? { changes: redactCommandSecrets(d.changes) } : {}),
+			...(d.verificationSummary !== undefined ? { verificationSummary: redactCommandSecrets(d.verificationSummary) } : {}),
+			...(d.verification
+				? {
+						verification: d.verification.map((item) => ({
+							...item,
+							name: redactCommandSecrets(item.name),
+							...(item.detail !== undefined ? { detail: redactCommandSecrets(item.detail) } : {}),
+						})),
+					}
+				: {}),
+			...(d.risks ? { risks: d.risks.map((risk) => redactCommandSecrets(risk)) } : {}),
+			...(d.remainingIssues ? { remainingIssues: d.remainingIssues.map((issue) => redactCommandSecrets(issue)) } : {}),
+		};
+		if (JSON.stringify(decision) !== JSON.stringify(d)) writable().deliverableDecision = decision;
+	}
+	if (rec.reviewVerdict?.summary !== undefined) {
+		const summary = redactCommandSecrets(rec.reviewVerdict.summary);
+		if (summary !== rec.reviewVerdict.summary) writable().reviewVerdict = { ...rec.reviewVerdict, summary };
+	}
+	if (rec.dismissedFindings?.length) {
+		let changed = false;
+		const findings = rec.dismissedFindings.map((finding) => {
+			const reason = redactCommandSecrets(finding.reason);
+			if (reason !== finding.reason) {
+				changed = true;
+				return { ...finding, reason };
+			}
+			return finding;
+		});
+		if (changed) writable().dismissedFindings = findings;
+	}
+	if (rec.plan) {
+		const note = rec.plan.note === undefined ? undefined : redactCommandSecrets(rec.plan.note);
+		let changed = note !== undefined && note !== rec.plan.note;
+		const steps = rec.plan.steps.map((step) => {
+			const title = redactCommandSecrets(step.title);
+			if (title !== step.title) {
+				changed = true;
+				return { ...step, title };
+			}
+			return step;
+		});
+		if (changed) {
+			writable().plan = {
+				...rec.plan,
+				...(note !== undefined ? { note } : {}),
+				steps,
+			};
+		}
+	}
+	if (rec.run?.reworkPrompt !== undefined) {
+		const reworkPrompt = redactCommandSecrets(rec.run.reworkPrompt);
+		if (reworkPrompt !== rec.run.reworkPrompt) writable().run = { ...rec.run, reworkPrompt };
+	}
+	if (rec.dependencyBlock) {
+		const reason = redactCommandSecrets(rec.dependencyBlock.reason);
+		if (reason !== rec.dependencyBlock.reason) {
+			writable().dependencyBlock = { ...rec.dependencyBlock, reason };
+		}
+	}
+	return next ?? rec;
+}
+
 /**
  * Atomically writes the unified task ledger to `tasks.json` (v2, including the migrated list), and cleans up the legacy `assigned-tasks.json` only after
  * **confirming the legacy package was parsed successfully and every record has been migrated**.
@@ -1370,7 +1528,7 @@ export function writeTaskLedger(
  // An unreadable legacy package leaves the list as-is rather than writing forged evidence.
 	writeJsonAtomic(paths.tasks, {
 		version: 2,
-		tasks: [...tasks.values()],
+		tasks: [...tasks.values()].map(redactTaskRecordForDisk),
 		...(evidence.size > 0 ? { legacyMigrated: [...evidence].sort() } : {}),
 		...(unverified.size > 0 ? { legacyUnverified: [...unverified].sort() } : {}),
 	});
