@@ -92,7 +92,7 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
  * equals form is exempt (`--password=-x` is still a value). A leading `-` is a necessary condition, so prose about tokens
  * is not hit accidentally; non-sensitive option names such as `--region cn-north-1` do not match the keywords and are kept.
  */
-const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
+const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
 const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*("[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
 const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+("[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
 const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
@@ -178,6 +178,16 @@ const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b|\s--cookie)(?:[ \t]*=[ \t]*|[
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
 const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
+/** `zip -P <password>` / `unzip -P <password>`: scoped to zip/unzip so `scp -P 22` stays readable. */
+const ZIP_PASSWORD_RE = /(\b(?:zip|unzip)\b[^;&|\n]*?[ \t]-P(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `7z a -p<password>` / `7za` / `7zr`: scoped to the 7z clients on the same line. */
+const SEVEN_ZIP_PASSWORD_RE = /(\b(?:7z|7za|7zr)\b[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `ssh-keygen -N <passphrase>` / `-N<passphrase>`: scoped to ssh-keygen on the same line. */
+const SSH_KEYGEN_PASSPHRASE_RE = /(\bssh-keygen\b[^;&|\n]*?[ \t]-N(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `openssl -passin/-passout pass:<password>`: only inline `pass:` values; `file:`/`env:` sources stay readable. */
+const OPENSSL_PASS_SECRET_RE = /([ \t](?:-passin|-passout)(?:[ \t]*=[ \t]*|[ \t]+)pass:)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `curl --pass <password>` / `--pass=<password>`: scoped to curl on the same line. */
+const CURL_PASS_SECRET_RE = /(\bcurl\b[^;&|\n]*?[ \t]--pass(?:[ \t]*=[ \t]*|[ \t]+))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `npm config set //registry.npmjs.org/:_authToken <token>` / `:_auth <b64>` (space- or equals-separated auth key). */
 const NPM_AUTH_TOKEN_CONFIG_RE =
 	/(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:(?<![A-Za-z0-9])auth|_?auth[-_]?token|_auth))([ \t]*=[ \t]*|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
@@ -258,7 +268,7 @@ function isCredentialKeyName(key: string, includeHeaders = true): boolean {
 	const segments = credentialKeySegments(key);
 	for (let i = 0; i < segments.length; i += 1) {
 		const segment = segments[i]!;
-		if (/^(?:passwords?|passwds?|pass|secrets?|tokens?|credentials?)$/.test(segment)) return true;
+		if (/^(?:passphrases?|passwords?|passwds?|pass|secrets?|tokens?|credentials?)$/.test(segment)) return true;
 		if (
 			/^(?:api|access|private|secret)keys?$/.test(segment) ||
 			/^sessionids?$/.test(segment) ||
@@ -686,6 +696,21 @@ export function redactCommandSecrets(text: string): string {
 		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
 		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]")
+		.replace(ZIP_PASSWORD_RE, "$1[REDACTED]")
+		.replace(SEVEN_ZIP_PASSWORD_RE, "$1[REDACTED]")
+		.replace(SSH_KEYGEN_PASSPHRASE_RE, "$1[REDACTED]")
+		.replace(OPENSSL_PASS_SECRET_RE, (match: string, prefix: string, offset: number, source: string) => {
+			const segmentStart =
+				Math.max(
+					source.lastIndexOf("\n", offset - 1),
+					source.lastIndexOf(";", offset - 1),
+					source.lastIndexOf("&", offset - 1),
+					source.lastIndexOf("|", offset - 1),
+				) + 1;
+			if (!/\bopenssl\b/.test(source.slice(segmentStart, offset))) return match;
+			return `${prefix}[REDACTED]`;
+		})
+		.replace(CURL_PASS_SECRET_RE, "$1[REDACTED]")
 		.replace(REDIS_CLI_SHORT_PASSWORD_RE, "$1[REDACTED]")
 		.replace(REDIS_CLI_LONG_PASSWORD_RE, "$1[REDACTED]");
 }

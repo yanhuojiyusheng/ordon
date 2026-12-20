@@ -585,3 +585,52 @@ describe("redactCommandSecrets URL/DSN, query signature and redis-cli credential
 		expect(redactedDiff).toContain("[REDACTED]");
 	});
 });
+
+describe("redactCommandSecrets CLI passphrase credentials", () => {
+	const marker = "[REDACTED]";
+	function expectCliRedaction(input: string, expected: string, secret: string): void {
+		const redacted = redactCommandSecrets(input);
+		expect(redacted, `secret must be masked in: ${input}`).not.toContain(secret);
+		expect(redacted, `unexpected redaction for: ${input}`).toBe(expected);
+		expect(redactCommandSecrets(redacted), `redaction must be idempotent: ${input}`).toBe(redacted);
+	}
+
+	it("masks gpg --passphrase values and leaves verification commands intact", () => {
+		const secret = "gpgPass42";
+		expectCliRedaction(`gpg --passphrase ${secret} -c file`, `gpg --passphrase=${marker} -c file`, secret);
+		expectCliRedaction(`gpg --passphrase=${secret} -c file`, `gpg --passphrase=${marker} -c file`, secret);
+		expectCliRedaction(`gpg --batch --passphrase '${secret}' --symmetric file`, `gpg --batch --passphrase=${marker} --symmetric file`, secret);
+		expect(redactCommandSecrets("gpg --verify sig file")).toBe("gpg --verify sig file");
+	});
+
+	it("masks scoped CLI passphrase flags for zip, 7z, ssh-keygen and curl while leaving unrelated commands intact", () => {
+		const secret = "cliPass42";
+		expectCliRedaction(`zip -P ${secret} out.zip file.txt`, `zip -P ${marker} out.zip file.txt`, secret);
+		expectCliRedaction(`zip -r -P ${secret} out.zip dir`, `zip -r -P ${marker} out.zip dir`, secret);
+		expectCliRedaction(`unzip -P ${secret} archive.zip`, `unzip -P ${marker} archive.zip`, secret);
+		expectCliRedaction(`7z a -p${secret} out.7z f`, `7z a -p${marker} out.7z f`, secret);
+		expectCliRedaction(`7za a -p${secret} out.7z f`, `7za a -p${marker} out.7z f`, secret);
+		expectCliRedaction(`7zr a -p${secret} out.7z f`, `7zr a -p${marker} out.7z f`, secret);
+		expectCliRedaction(`ssh-keygen -N ${secret} -f key`, `ssh-keygen -N ${marker} -f key`, secret);
+		expectCliRedaction(`ssh-keygen -N${secret} -f key`, `ssh-keygen -N${marker} -f key`, secret);
+		expectCliRedaction(`curl --pass ${secret} https://example.com`, `curl --pass ${marker} https://example.com`, secret);
+		expectCliRedaction(`curl --pass=${secret} https://example.com`, `curl --pass=${marker} https://example.com`, secret);
+		for (const safe of ["scp -P 22 a host:/b", "zip -r out.zip dir"]) {
+			expect(redactCommandSecrets(safe)).toBe(safe);
+		}
+	});
+
+	it("masks openssl passin/passout pass: secrets while preserving file: and env: sources", () => {
+		const secret = "opensslPass42";
+		expectCliRedaction(`openssl req -passin pass:${secret} -key key.pem`, `openssl req -passin pass:${marker} -key key.pem`, secret);
+		expectCliRedaction(`openssl pkcs12 -passout pass:${secret} -out out.p12`, `openssl pkcs12 -passout pass:${marker} -out out.p12`, secret);
+		expectCliRedaction(
+			`openssl pkcs12 -passin pass:${secret} -passout pass:${secret} -out out.p12`,
+			`openssl pkcs12 -passin pass:${marker} -passout pass:${marker} -out out.p12`,
+			secret,
+		);
+		for (const safe of ["openssl req -passin file:/tmp/p", "openssl req -passin env:MY_PASS"]) {
+			expect(redactCommandSecrets(safe)).toBe(safe);
+		}
+	});
+});
