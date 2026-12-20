@@ -1029,6 +1029,10 @@ export function prependBoundedNote(filePath: string, entry: string, maxChars = M
 	else write();
 }
 
+function escapeStewardClosingTag(text: string, tag: "steward-board" | "steward-notes"): string {
+	return text.replace(new RegExp(`</${tag}>`, "gi"), `<\\/${tag}>`);
+}
+
 /**
  * Put handover notes in front of the task (report M11).
  *
@@ -1038,14 +1042,14 @@ export function prependBoundedNote(filePath: string, entry: string, maxChars = M
 export function withNotes(notes: string | undefined, task: string): string {
 	const trimmed = notes?.trim();
 	if (!trimmed) return task;
-	return `<steward-notes>\n${trimmed}\n</steward-notes>\n\n${task}`;
+	return `<steward-notes>\n${escapeStewardClosingTag(trimmed, "steward-notes")}\n</steward-notes>\n\n${task}`;
 }
 
 /** The board is visible to the whole team; its latest content is read on every dispatch. */
 export function withBoard(board: string, task: string): string {
 	const trimmed = board.trim();
 	if (!trimmed) return task;
-	return `<steward-board>\n${trimmed}\n</steward-board>\n\n${task}`;
+	return `<steward-board>\n${escapeStewardClosingTag(trimmed, "steward-board")}\n</steward-board>\n\n${task}`;
 }
 
 /** Shared facts of recent completed tasks, attached automatically on dispatch to cut duplicate discovery and manual retelling. */
