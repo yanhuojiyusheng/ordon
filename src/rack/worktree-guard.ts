@@ -324,7 +324,8 @@ function parseShellArgs(rest: string[]): ShellArgParse {
 			if (SHELL_COMMAND_FLAG.test(word) || word.toLowerCase() === "-command") sawCommandFlag = true;
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
 			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`): the value is not an operand (nor a `-c` flag).
-			const shortClusterTakesValue = /^[+-][a-zA-Z]*[oO]$/.test(word);
+			// A short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`).
+			const shortClusterTakesValue = /^[+-][a-zA-Z]*[oO][a-zA-Z]*$/.test(word);
 			if (SHELL_OPTS_WITH_VALUE.has(optionName) || shortClusterTakesValue) {
 				if (!word.includes("=")) i++;
 			}

@@ -27,6 +27,10 @@ it("worktree-guard: `-c` payload is found past `--`, options and option values f
 		"bash +o pipefail -c 'git stash'",
 		"sh +e -c 'git stash'",
 		"bash +x +e -c -- 'git stash pop'",
+		// `o`/`O` inside a combined short-option cluster still consumes the following option value.
+		"bash -Oc extglob 'git stash'",
+		"bash -oc pipefail 'git stash'",
+		"bash +Oc extglob -c 'git stash'",
 	];
 	for (const command of stashCommands) {
 		expect(containsGitStashCommand(command), `stash must block: ${command}`).toBe(true);
@@ -37,6 +41,9 @@ it("worktree-guard: `-c` payload is found past `--`, options and option values f
 		"bash -c -- 'npm install'",
 		"sh -c -o pipefail 'yarn add left-pad'",
 		"bash +O extglob -c 'pnpm install'",
+		"bash +Oc extglob -c 'pnpm install'",
+		"bash -Oc extglob 'pnpm install'",
+		"bash -oc pipefail 'pnpm install'",
 	];
 	for (const command of installCommands) {
 		expect(containsWorktreeDepInstallCommand(command), `dep install must block: ${command}`).toBe(true);
@@ -78,6 +85,9 @@ it("worktree-guard: shell option parsing after `-c` does not misreport safe comm
 		"sh +e -c 'git status'",
 		// `--` ends option parsing, so `+e`/`-c` are operands here.
 		"bash -- +e -c 'git stash'",
+		"bash -Oc extglob 'echo ok'",
+		"bash -oc pipefail 'git status'",
+		"bash +Oc extglob -c 'echo ok'",
 	];
 	for (const command of safeStash) {
 		expect(containsGitStashCommand(command), `must not misblock stash: ${command}`).toBe(false);
