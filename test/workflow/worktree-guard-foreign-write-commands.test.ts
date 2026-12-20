@@ -1182,3 +1182,34 @@ describe("worktree-guard: patch output and reject-file targets", () => {
 		}
 	});
 });
+
+describe("worktree-guard: install directory operands", () => {
+	it("checks every positional directory operand in install -d/--directory mode", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`install -d "${repo}/newdir" /tmp/ok`,
+			`install --directory "${repo}/newdir" /tmp/ok`,
+			`install -dm 755 "${repo}/newdir" localdir`,
+			`install --dir "${repo}/newdir" localdir`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected install directory foreign operand block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`install -d local1 local2`,
+			`install "${repo}/src/a.ts" local.ts`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local install allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

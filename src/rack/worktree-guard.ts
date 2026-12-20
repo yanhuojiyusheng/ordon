@@ -2544,6 +2544,18 @@ function checkDirOption(
 	};
 }
 
+function isInstallDirectoryOption(arg: string): boolean {
+	if (!arg.startsWith("-") || arg === "-" || arg === "--") return false;
+	if (arg.startsWith("--")) return matchLongOptionPrefix(arg, "--directory", 3).matched;
+	const optionsWithArg = SHORT_OPTIONS_WITH_ARG.copy;
+	for (let i = 1; i < arg.length; i++) {
+		const opt = arg[i]!;
+		if (opt === "d") return true;
+		if (optionsWithArg.has(opt)) return false;
+	}
+	return false;
+}
+
 function isForeignRepoPath(
 	rawPath: string | undefined,
 	currentCwd: string,
@@ -3487,6 +3499,7 @@ function tokensMutateForeignFiles(
 	}
 	if (CROSS_WT_COPY_MUTATORS.has(cmd)) {
 		let endOpts = false;
+		let installDirectoryMode = false;
 		const operands: Array<{ text: string; unresolved: boolean }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -3499,6 +3512,9 @@ function tokensMutateForeignFiles(
 				if (arg.startsWith("-")) return true;
 				operands.push({ text: UNRESOLVED_PATH, unresolved: true });
 				continue;
+			}
+			if (!endOpts && cmd === "install" && isInstallDirectoryOption(resolvedArg)) {
+				installDirectoryMode = true;
 			}
 			// `rsync` has no `-t`/`--target-directory` (its `-t` is `--times`, and `-m/-o/-g` are valueless switches).
 			if (!endOpts && cmd !== "rsync") {
@@ -3532,6 +3548,19 @@ function tokensMutateForeignFiles(
 			operands.push({ text: resolvedArg, unresolved: false });
 		}
 		const dest = operands.at(-1);
+		if (cmd === "install" && installDirectoryMode) {
+			return operands.some(
+				(operand) =>
+					operand.unresolved ||
+					isForeignRepoPath(
+						operand.text,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					),
+			);
+		}
 		return Boolean(
 			dest &&
 				(dest.unresolved ||
