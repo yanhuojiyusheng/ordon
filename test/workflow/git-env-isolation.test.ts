@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -176,5 +176,56 @@ describe("git redirect environment isolation", () => {
 		execFileSync("git", ["add", "-A"], { cwd: repo, env: sanitizedEnv });
 		execFileSync("git", ["commit", "-q", "-m", "sanitized"], { cwd: repo, env: sanitizedEnv });
 		expect(existsSync(marker), "sanitized git commit must not execute an injected core.hooksPath hook").toBe(false);
+	});
+
+	it("BgTaskManager.start sanitizes inherited GIT_* redirect and config env vars for spawned commands", async () => {
+		const root = trackTempDir(mkdtempSync(join(tmpdir(), "steward-bg-git-env-")));
+		const repoA = join(root, "repo-a");
+		const repoB = join(root, "repo-b");
+		initRepo(repoA, [{ "a.ts": "export const a = 1;\n" }]);
+		initRepo(repoB, [{ "b.ts": "export const b = 1;\n" }]);
+		const { BgTaskManager } = await import("../../src/workflow/bg-tasks.ts");
+		const { stewardPaths } = await import("../../src/project/paths.ts");
+
+		const saved = {
+			GIT_DIR: process.env.GIT_DIR,
+			GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+			GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT,
+			GIT_CONFIG_KEY_0: process.env.GIT_CONFIG_KEY_0,
+			GIT_CONFIG_VALUE_0: process.env.GIT_CONFIG_VALUE_0,
+		};
+		let doneResolve!: (ev: { task: { status: string; logFile: string } }) => void;
+		const done = new Promise<{ task: { status: string; logFile: string } }>((r) => {
+			doneResolve = r;
+		});
+		const mgr = new BgTaskManager(stewardPaths(repoB), (ev) => doneResolve(ev));
+		try {
+			process.env.GIT_DIR = join(repoA, ".git");
+			process.env.GIT_WORK_TREE = repoA;
+			process.env.GIT_CONFIG_COUNT = "1";
+			process.env.GIT_CONFIG_KEY_0 = "core.hooksPath";
+			process.env.GIT_CONFIG_VALUE_0 = join(root, "hooks");
+
+			const started = mgr.start({
+				owner: "boss",
+				command: "git rev-parse --show-toplevel && echo COUNT=${GIT_CONFIG_COUNT:-unset}",
+				dir: repoB,
+				dirLabel: "repo-b",
+			});
+			expect(started.ok, started.text).toBe(true);
+			const completed = await done;
+			expect(completed.task.status).toBe("passed");
+			const log = readFileSync(completed.task.logFile, "utf8");
+			expect(log).toContain(realpathSync(repoB));
+			expect(log).not.toContain(realpathSync(repoA));
+			expect(log).toContain("COUNT=unset");
+		} finally {
+			mgr.cancelAll("test cleanup");
+			restoreEnv("GIT_DIR", saved.GIT_DIR);
+			restoreEnv("GIT_WORK_TREE", saved.GIT_WORK_TREE);
+			restoreEnv("GIT_CONFIG_COUNT", saved.GIT_CONFIG_COUNT);
+			restoreEnv("GIT_CONFIG_KEY_0", saved.GIT_CONFIG_KEY_0);
+			restoreEnv("GIT_CONFIG_VALUE_0", saved.GIT_CONFIG_VALUE_0);
+		}
 	});
 });

@@ -801,12 +801,11 @@ export class BgTaskManager {
 				cwd: input.dir,
 				detached: process.platform !== "win32",
 				stdio: ["ignore", "pipe", "pipe"],
-				env: {
-					...process.env,
+				env: sanitizedGitEnv(process.env, {
 					GIT_EDITOR: "true",
 					GIT_SEQUENCE_EDITOR: "true",
 					GIT_TERMINAL_PROMPT: "0",
-				},
+				}),
 			});
 		} catch (error) {
 			if (logFd !== undefined) {
