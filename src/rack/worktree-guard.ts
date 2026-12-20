@@ -1001,17 +1001,28 @@ function inspectShellCommand(
  * `python -c …`, `find -exec`, `make`, `package.json` scripts, `ssh host '…'` fed by variables. No static word analysis can
  * see those, so merge-time invariants (a saved main-worktree snapshot and a stash-count check) are the real backstop.
  */
+type LauncherDetect = (
+	cmd: string,
+	rest: string[],
+	raw?: readonly ShellWord[],
+	env?: Map<string, string>,
+	cwd?: string,
+	segment?: string,
+	headExpanded?: boolean,
+) => boolean;
+
 function scanLauncherWordStarts(
 	cmd: string,
 	rest: string[],
 	raw: readonly ShellWord[] | undefined,
 	cwd: string | undefined,
 	depth: number,
-	detect: (cmd: string, rest: string[], raw?: readonly ShellWord[]) => boolean,
+	detect: LauncherDetect,
 ): boolean {
 	// A quoted payload handed to a launcher as a shell command (`npx -c 'git stash'`) is text, not a command word.
 	const asShellCommand = (text: string): boolean =>
-		depth < 4 && inspectShellCommand(text, depth + 1, (_c, r, _e, _w, rr) => detect(_c, r, rr), cwd);
+		depth < 4 &&
+		inspectShellCommand(text, depth + 1, (c, r, e, w, rr, seg, he) => detect(c, r, rr, e, w, seg, he), cwd);
 	const launcherPayload = launcherShellPayload(cmd, rest);
 	if (launcherPayload !== undefined && asShellCommand(launcherPayload)) return true;
 	// Everything after `--` is the command line the launcher runs (`npm exec -- git stash`), tokens included.
@@ -2341,14 +2352,37 @@ export function containsCrossWorktreeWriteCommand(
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, _raw, segment) => {
+		(cmd, rest, env, cwd, raw, segment) => {
 			const effectiveCwd = cwd ?? baseCwd;
-			if (tokensMutateForeignGit(cmd, rest, env, effectiveCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
-			if (tokensMutateForeignFiles(cmd, rest, effectiveCwd, baseCwd, repoRoot, segment, ownWorktreesDir)) return true;
+			const detect = (
+				innerCmd: string,
+				innerRest: string[],
+				_innerRaw?: readonly ShellWord[],
+				innerEnv?: Map<string, string>,
+				innerCwd?: string,
+				innerSegment?: string,
+			): boolean => {
+				const targetCwd = innerCwd ?? effectiveCwd;
+				const targetEnv = innerEnv ?? env;
+				if (tokensMutateForeignGit(innerCmd, innerRest, targetEnv, targetCwd, baseCwd, repoRoot, ownWorktreesDir)) {
+					return true;
+				}
+				return tokensMutateForeignFiles(
+					innerCmd,
+					innerRest,
+					targetCwd,
+					baseCwd,
+					repoRoot,
+					innerSegment ?? segment,
+					ownWorktreesDir,
+				);
+			};
+			if (detect(cmd, rest, raw, env, effectiveCwd, segment)) return true;
 			if (effectiveCwd !== CWD_UNKNOWN && isForeignRepoPath(effectiveCwd, baseCwd, baseCwd, repoRoot, ownWorktreesDir)) {
 				if (cmd !== "git" && cmd !== "git.exe" && !isForeignCwdReadOnlyCmd(cmd, rest)) return true;
 			}
-			return false;
+			if (isForeignCwdReadOnlyCmd(cmd, rest)) return false;
+			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, detect);
 		},
 		baseCwd,
 	);
@@ -2595,67 +2629,91 @@ export function containsRawGitWorktreeMutateCommand(
 			.replace(/\/+$/, "");
 		return projectRoots.some((root) => abs === root || abs.startsWith(`${root}/`));
 	};
+	const detectsRawWorktreeMutation = (
+		cmd: string,
+		rest: string[],
+		env: Map<string, string> | undefined,
+		cwd: string | undefined,
+		headExpanded: boolean,
+	): boolean => {
+		if (headExpanded) {
+			const words = [cmd, ...rest];
+			const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
+			if (wtIdx >= 0) {
+				const wtArgs = words.slice(wtIdx + 1);
+				if (!isReadOnlyGitAction("worktree", wtArgs) && isInProjectRepo(cwd ?? baseCwd)) return true;
+			}
+			return false;
+		}
+		if (cmd !== "git" && cmd !== "git.exe") return false;
+		let gitCwd = cwd ?? baseCwd;
+		const targetDirs: string[] = [];
+		const envWorkTree = env?.get("GIT_WORK_TREE");
+		if (envWorkTree) targetDirs.push(isAbsolute(envWorkTree) ? envWorkTree : resolve(gitCwd, envWorkTree));
+		const envGitDir = env?.get("GIT_DIR");
+		if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(gitCwd, envGitDir));
+		let subIdx = rest.length;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (arg === "--") {
+				subIdx = i + 1;
+				break;
+			}
+			if (!arg.startsWith("-")) {
+				subIdx = i;
+				break;
+			}
+			if (arg === "-C" && i + 1 < rest.length) {
+				const nextDir = rest[i + 1]!;
+				gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+				i += 1;
+				continue;
+			}
+			if (arg.startsWith("-C") && arg.length > 2) {
+				const nextDir = arg.slice(2);
+				gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+				continue;
+			}
+			if ((arg === "--work-tree" || arg === "--git-dir") && i + 1 < rest.length) {
+				const nextDir = rest[i + 1]!;
+				targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+				i += 1;
+				continue;
+			}
+			if (arg.startsWith("--work-tree=") || arg.startsWith("--git-dir=")) {
+				const nextDir = arg.slice(arg.indexOf("=") + 1);
+				targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+				continue;
+			}
+			if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) i += 1;
+		}
+		targetDirs.push(gitCwd);
+		const sub = rest[subIdx];
+		const subArgs = rest.slice(subIdx + 1);
+		if (sub?.toLowerCase() !== "worktree" || isReadOnlyGitAction(sub, subArgs)) return false;
+		return targetDirs.some((dir) => isInProjectRepo(dir));
+	};
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, _raw, _segment, headExpanded) => {
-			if (headExpanded) {
-				const words = [cmd, ...rest];
-				const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
-				if (wtIdx >= 0) {
-					const wtArgs = words.slice(wtIdx + 1);
-					if (!isReadOnlyGitAction("worktree", wtArgs) && isInProjectRepo(cwd ?? baseCwd)) return true;
-				}
-				return false;
-			}
-			if (cmd !== "git" && cmd !== "git.exe") return false;
-			let gitCwd = cwd ?? baseCwd;
-			const targetDirs: string[] = [];
-			const envWorkTree = env?.get("GIT_WORK_TREE");
-			if (envWorkTree) targetDirs.push(isAbsolute(envWorkTree) ? envWorkTree : resolve(gitCwd, envWorkTree));
-			const envGitDir = env?.get("GIT_DIR");
-			if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(gitCwd, envGitDir));
-			let subIdx = rest.length;
-			for (let i = 0; i < rest.length; i++) {
-				const arg = rest[i]!;
-				if (!arg) continue;
-				if (arg === "--") {
-					subIdx = i + 1;
-					break;
-				}
-				if (!arg.startsWith("-")) {
-					subIdx = i;
-					break;
-				}
-				if (arg === "-C" && i + 1 < rest.length) {
-					const nextDir = rest[i + 1]!;
-					gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
-					i += 1;
-					continue;
-				}
-				if (arg.startsWith("-C") && arg.length > 2) {
-					const nextDir = arg.slice(2);
-					gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
-					continue;
-				}
-				if ((arg === "--work-tree" || arg === "--git-dir") && i + 1 < rest.length) {
-					const nextDir = rest[i + 1]!;
-					targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
-					i += 1;
-					continue;
-				}
-				if (arg.startsWith("--work-tree=") || arg.startsWith("--git-dir=")) {
-					const nextDir = arg.slice(arg.indexOf("=") + 1);
-					targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
-					continue;
-				}
-				if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) i += 1;
-			}
-			targetDirs.push(gitCwd);
-			const sub = rest[subIdx];
-			const subArgs = rest.slice(subIdx + 1);
-			if (sub?.toLowerCase() !== "worktree" || isReadOnlyGitAction(sub, subArgs)) return false;
-			return targetDirs.some((dir) => isInProjectRepo(dir));
+		(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
+			if (detectsRawWorktreeMutation(cmd, rest, env, cwd, Boolean(headExpanded))) return true;
+			return scanLauncherWordStarts(
+				cmd,
+				rest,
+				raw,
+				cwd,
+				depth,
+				(inner, innerRest, _innerRaw, innerEnv, innerCwd, _innerSegment, innerHeadExpanded) =>
+					detectsRawWorktreeMutation(
+						inner,
+						innerRest,
+						innerEnv ?? env,
+						innerCwd ?? cwd,
+						Boolean(innerHeadExpanded),
+					),
+			);
 		},
 		baseCwd,
 	);

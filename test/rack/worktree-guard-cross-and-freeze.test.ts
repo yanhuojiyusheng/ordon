@@ -9,6 +9,7 @@ import {
 	formatDeliveredFrozenBlockReason,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 	WORKTREE_DELIVERED_FROZEN_BLOCK_REASON,
+	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
 	worktreeTaskIdFromCwd,
 } from "../../src/rack/worktree-guard.ts";
 
@@ -62,6 +63,14 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`git -C "${siblingWt}" reset --hard HEAD`,
 			`git worktree remove "${deptWt}"`,
 			`git worktree prune`,
+			`flock /tmp/l git -C "${repo}" reset --hard`,
+			`setsid git -C "${repo}" reset --hard`,
+			`script -qc 'git -C "${repo}" reset --hard' /dev/null`,
+			`taskset -c 0 git -C "${repo}" reset --hard`,
+			`flock /tmp/l touch "${repo}/src/index.ts"`,
+			`script -qc 'touch "${repo}/src/index.ts"' /dev/null`,
+			`flock /tmp/l git worktree prune`,
+			`setsid git worktree prune`,
 			`rm -f "${deptWt}/README.md"`,
 			`cp README.md "${repo}/README.md"`,
 			`mv README.md "${siblingWt}/README.md"`,
@@ -127,6 +136,12 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`git reset --hard HEAD`,
 			`git commit --allow-empty -m local-ok`,
 			`echo ok > ./local.txt`,
+			`flock /tmp/l git -C "${ownWt}" reset --hard`,
+			`setsid touch "${ownWt}/local.txt"`,
+			`script -qc 'touch "${ownWt}/local.txt"' /dev/null`,
+			`taskset -c 0 git status`,
+			`script -qc 'git status' /dev/null`,
+			`flock /tmp/l git worktree list`,
 			`sed -i 's/base/local/' README.md`,
 			`cp -t"${ownWt}" README.md`,
 			`mv --target-dir="${ownWt}" README.md`,
@@ -155,6 +170,40 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 				{ isolated: true, repoRoot: repo, role: "worker" },
 			);
 			expect(res, `expected checkWorktreeToolCall to pass: ${command}`).toBeUndefined();
+		}
+	});
+
+	it("blocks raw git worktree mutations wrapped in unknown launchers outside isolation", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		for (const command of [
+			`flock /tmp/l git worktree prune`,
+			`setsid git worktree prune`,
+			`script -qc 'git worktree prune' /dev/null`,
+			`taskset -c 0 git worktree prune`,
+		]) {
+			const res = checkWorktreeToolCall(
+				{ toolName: "bash", input: { command } },
+				ownWt,
+				{ isolated: false, repoRoot: repo, role: "worker" },
+			);
+			expect(res, `expected non-isolated raw git worktree mutation to block: ${command}`).toEqual({
+				block: true,
+				reason: WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
+			});
+		}
+		for (const command of [
+			`flock /tmp/l git worktree list`,
+			`flock /tmp/l git -C "${ownWt}" reset --hard`,
+			`script -qc 'git status' /dev/null`,
+		]) {
+			expect(
+				checkWorktreeToolCall(
+					{ toolName: "bash", input: { command } },
+					ownWt,
+					{ isolated: false, repoRoot: repo, role: "worker" },
+				),
+				`expected non-isolated safe command to pass: ${command}`,
+			).toBeUndefined();
 		}
 	});
 });
