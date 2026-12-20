@@ -54,7 +54,7 @@ const TIMEOUT_DETAIL_MAX = 240;
 const WORKTREE_PNPM_ENV_PREFIX_RE =
 	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
 const SECRET_ASSIGN_RE =
-	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*)\s*=(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*)\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 /** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */
 const CODE_ASSIGN_NON_SECRET_RE =
 	/^(?:true|false|null|undefined|void|this|super|new|await|async|function|class|typeof|keyof|readonly|return|throw|NaN|Infinity|string|number|boolean|unknown|any|never|object|symbol|bigint)[,;)\]}]*$/;
@@ -74,7 +74,7 @@ const PARSER_TOKEN_IDENT_RE =
  * `keyboard`, `author`, `publicKey`) stay untouched.
  */
 /** Candidate `key:` prefixes; keys may be wrapped in plain or backslash-escaped quotes (`"token":`, `\"token\":`). */
-const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])((?:\\?["'])?[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*:[ \t]*)/g;
+const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])((?:\\?["'])?[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*:(?![ \t]*=)[ \t]*)/g;
 const MAX_COLON_BRACE_CHARS = 512;
 /** Numeric / formatted token counters (e.g. `128000`, `12,345`, `12.5k / 200k`, `12345 (cached 4000)`). */
 const COLON_NUMERIC_VALUE_RE =
@@ -238,7 +238,7 @@ function isCredentialKeyName(key: string, includeHeaders = true): boolean {
 	const segments = credentialKeySegments(key);
 	for (let i = 0; i < segments.length; i += 1) {
 		const segment = segments[i]!;
-		if (/^(?:passwords?|passwds?|secrets?|tokens?|credentials?)$/.test(segment)) return true;
+		if (/^(?:passwords?|passwds?|pass|secrets?|tokens?|credentials?)$/.test(segment)) return true;
 		if (
 			/^(?:api|access|private|secret)keys?$/.test(segment) ||
 			/^sessionids?$/.test(segment) ||
@@ -260,6 +260,16 @@ function isStatisticalSecretKey(key: string): boolean {
 	if (!segments.some((segment) => /^secrets?$/.test(segment))) return false;
 	if (segments.includes("secrets") && segments.length === 1) return true;
 	return segments.some((segment) => /^(?:count|total|num|number|max|min)$/.test(segment));
+}
+
+/** Credential-shaped numeric counters such as `password_count`, `pass_count`, `token_count` or `secretCount` are statistics, not secrets. */
+function isStatisticalCredentialKey(key: string): boolean {
+	if (isStatisticalTokenKey(key) || isStatisticalSecretKey(key)) return true;
+	const segments = credentialKeySegments(key);
+	if (!segments.some((segment) => /^(?:passwords?|passwds?|pass)$/.test(segment))) return false;
+	return segments.some((segment) =>
+		/^(?:count|total|num|number|max|min|limit|length|size|usage|rate|price|cost)$/.test(segment),
+	);
 }
 
 /** Token-usage counters such as `maxTokens`, `total_tokens`, or `bossTokens` are statistics, not credentials. */
@@ -318,7 +328,7 @@ function redactSecretAssignment(
 	source: string,
 ): string {
 	if (!isCredentialKeyName(key)) return match;
-	if (isStatisticalSecretKey(key) && isNumericColonValue(value)) return match;
+	if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) return match;
 	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
 	if (quote) {
 		const inner = value.slice(1, -1);
@@ -541,6 +551,22 @@ function redactColonSecrets(text: string): string {
 			prefix.startsWith('\\"') ||
 			prefix.startsWith("\\'");
 		const valueStart = match.index + match[0].length;
+		const mangledQuoted = /^\[REDACTED\][ \t]+("[^"\n]*"|'[^'\n]*')/.exec(text.slice(valueStart));
+		if (mangledQuoted) {
+			const quoted = mangledQuoted[1]!;
+			const quotedStart = valueStart + mangledQuoted[0].length - quoted.length;
+			const quotedEnd = parseColonQuotedValue(text, quotedStart, quoted[0] as '"' | "'");
+			if (quotedEnd !== undefined) {
+				const next = text.slice(quotedStart, quotedEnd);
+				const masked = maskColonSecretValue(next);
+				if (masked !== next) {
+					out += text.slice(cursor, quotedStart) + masked;
+					cursor = quotedEnd;
+					re.lastIndex = quotedEnd;
+					continue;
+				}
+			}
+		}
 		const isQuoted = isColonValueQuoted(text, valueStart);
 		// Only unquoted line-start YAML scalars may span spaces to EOL (`password_two: value with spaces secret`);
 		// inline prose and structured JSON/object literals stop at whitespace so surrounding text is never swallowed.
@@ -549,7 +575,7 @@ function redactColonSecrets(text: string): string {
 		if (valueEnd === undefined) continue;
 		const value = text.slice(valueStart, valueEnd);
 		const trimmed = value.replace(/[ \t]+$/, "");
-		if ((isStatisticalTokenKey(key) || isStatisticalSecretKey(key)) && isNumericColonValue(value)) continue;
+		if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) continue;
 		if (!isQuoted && COLON_NON_SECRET_LITERAL_RE.test(trimmed)) continue;
 		if (!isQuoted && !quotedKey && isCodeColonExpression(key, trimmed)) continue;
 		if (!isQuoted && !lineStart && !structured && !looksLikeInlineColonSecret(trimmed)) continue;
@@ -576,11 +602,11 @@ export function redactCommandSecrets(text: string): string {
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
 		.replace(SECRET_ASSIGN_RE, redactSecretAssignment)
 		.replace(FLAG_SECRET_EQ_RE, (match: string, ws: string, flag: string, value: string) => {
-			if (!isCredentialKeyName(flag) || (isStatisticalSecretKey(flag) && isNumericColonValue(value))) return match;
+			if (!isCredentialKeyName(flag) || (isStatisticalCredentialKey(flag) && isNumericColonValue(value))) return match;
 			return `${ws}${flag}=[REDACTED]`;
 		})
 		.replace(FLAG_SECRET_SPACE_RE, (match: string, ws: string, flag: string, value: string) => {
-			if (!isCredentialKeyName(flag) || (isStatisticalSecretKey(flag) && isNumericColonValue(value))) return match;
+			if (!isCredentialKeyName(flag) || (isStatisticalCredentialKey(flag) && isNumericColonValue(value))) return match;
 			return `${ws}${flag}=[REDACTED]`;
 		})
 		.replace(BEARER_RE, "$1 [REDACTED]")

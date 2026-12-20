@@ -156,6 +156,59 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		);
 	});
 
+	it("redacts := assignments and pass credential keys without over-redacting ordinary pass words", () => {
+		for (const [input, expected] of [
+			['password := "mysecret"', "password := [REDACTED]"],
+			['api_key := "sk-123"', "api_key := [REDACTED]"],
+			['secret := "abc"', "secret := [REDACTED]"],
+			['token := "tok123"', "token := [REDACTED]"],
+			["password :[REDACTED] \"mysecret\"", 'password :[REDACTED] "[REDACTED]"'],
+			["api_key :[REDACTED] \"sk-123\"", 'api_key :[REDACTED] "[REDACTED]"'],
+		] as const) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).toBe(expected);
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+		}
+		for (const input of [
+			"DB_PASS=s3cr3t",
+			"db_pass: s3cr3t",
+			'{"dbPass":"s3cr3t"}',
+			"smtp_pass=xyz",
+			"pg_pass=xyz",
+			"user_pass=xyz",
+			"root_pass=xyz",
+			"admin_pass=xyz",
+			"auth_pass=xyz",
+			"redis_pass=xyz",
+			"pass: hunter2",
+		]) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).not.toContain("s3cr3t");
+			expect(redacted, input).not.toContain("xyz");
+			expect(redacted, input).not.toContain("hunter2");
+			expect(redacted, input).toContain("[REDACTED]");
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+		}
+		for (const input of [
+			"verdict: pass",
+			"status: pass",
+			"test: pass",
+			"passed=true",
+			"passing=true",
+			"bypass=1",
+			"compass=north",
+			"passage=text",
+			"passive=true",
+			"passenger=bob",
+			"password_count: 3",
+			"password_count: [REDACTED]",
+			"pass_count: 3",
+			'key := "secret"',
+		]) {
+			expect(redactCommandSecrets(input), input).toBe(input);
+		}
+	});
+
 	it("stays linear on long unbroken and malformed-brace lines", () => {
 		const huge = `${'a'.repeat(40_000)}: 1`;
 		const started = performance.now();
