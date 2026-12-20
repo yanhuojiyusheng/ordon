@@ -3,74 +3,50 @@ import { Type } from "typebox";
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory, type WorktreeMergeItem } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
+const showDetailSchema = Type.Optional(
+	Type.Enum(["summary", "full"], {
+		description: "show: summary=file counts (batch default), full=paginated diff (single default)",
+	}),
+);
 const showFilesSchema = Type.Optional(
 	Type.Array(Type.String({ minLength: 1 }), {
 		minItems: 1,
-		description: "Optional, show only (single taskId): repo-relative file paths (or directory prefixes) to drill down into directly",
+		description: "show (single): repo-relative file/dir filters",
 	}),
 );
 const showIncludeSchema = Type.Optional(
 	Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
 		minItems: 1,
-		description: "Optional, show only: filter by file categories (\"source\" | \"tests\" | \"config\" | \"docs\" | \"other\"); default shows all in priority order source -> tests -> config -> docs -> other",
+		description: "show: category filter (default: all, priority-ordered)",
 	}),
 );
 const showOffsetSchema = Type.Optional(
 	Type.Integer({
 		minimum: 0,
-		description: "Optional, show only (single taskId, detail=\"full\"): 0-indexed diff line offset for pagination (default 0)",
+		description: "show (single, full): 0-indexed diff line offset (default 0)",
 	}),
 );
 const showLimitSchema = Type.Optional(
 	Type.Integer({
 		minimum: 1,
 		maximum: 500,
-		description: "Optional, show only (single taskId, detail=\"full\"): max diff lines per page (default 200, max 500)",
+		description: "show (single, full): diff lines per page (default 200)",
 	}),
 );
 
 const managerMergeItemSchema = Type.Object({
-	taskId: Type.String({ minLength: 1, description: "Target subordinate task or sub-department main branch taskId" }),
-	keepWorktree: Type.Optional(
-		Type.Boolean({
-			description: "Optional (sub-department main-branch worktrees): incremental merge keeping the sub-department worktree open (mutually exclusive with finish: true)",
-		}),
-	),
-	commit: Type.Optional(
-		Type.String({
-			description: "Optional (sub-department main-branch worktrees, implies keepWorktree: true): promote a specific ancestor commit SHA (mutually exclusive with finish: true)",
-		}),
-	),
+	taskId: Type.String({ minLength: 1 }),
+	keepWorktree: Type.Optional(Type.Boolean()),
+	commit: Type.Optional(Type.String()),
 });
 
 const managerParameters = Type.Object({
-	action: Type.Union(
-		[
-			Type.Literal("list"),
-			Type.Literal("show"),
-			Type.Literal("init"),
-			Type.Literal("merge"),
-			Type.Literal("sync"),
-			Type.Literal("drop"),
-			Type.Literal("prune"),
-		],
-		{
-			description:
-				"list lists the worktrees of this department and its direct sub-departments; show shows diffs (supports batch taskIds + detail=\"summary\"|\"full\"); init creates this department's main branch and worktree on demand; merge merges subordinate or direct sub-department branches into this department's main branch (supports batch items/taskIds + finish=true); sync merges the superior's latest baseline into this department's main branch (conflicts stay in this department's worktree for you to resolve); drop cleans up invalid or scratch worktrees (supports batch taskIds); prune bulk-cleans invalid and closed-task scratch worktrees of this department",
-		},
-	),
-	taskId: Type.Optional(Type.String({ description: "Target task, experimental scratch, or sub-department main branch taskId (for single show / merge / drop; leave empty for init / sync; mutually exclusive with taskIds and items)" })),
-	taskIds: Type.Optional(
-		Type.Array(Type.String(), {
-			minItems: 1,
-			description: "Optional batch target taskIds for show / merge / drop (mutually exclusive with taskId and items; show defaults to detail=\"summary\" in batch mode)",
-		}),
-	),
-	detail: Type.Optional(
-		Type.Enum(["summary", "full"], {
-			description: "Optional, show only: \"summary\" returns category-grouped file counts (SOURCE/TESTS/CONFIG/DOCS/OTHER) without patch lines (default for batch taskIds); \"full\" adds priority-ordered paginated diff lines (default for single taskId)",
-		}),
-	),
+	action: Type.Enum(["list", "show", "init", "merge", "sync", "drop", "prune"], {
+		description: "list=dept worktrees, show=diffs, init=create dept worktree, merge=into dept branch, sync=pull superior baseline, drop=remove invalid/scratch, prune=clean stale",
+	}),
+	taskId: Type.Optional(Type.String({ description: "Single target id (show/merge/drop)" })),
+	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/merge/drop)" })),
+	detail: showDetailSchema,
 	files: showFilesSchema,
 	include: showIncludeSchema,
 	offset: showOffsetSchema,
@@ -78,72 +54,39 @@ const managerParameters = Type.Object({
 	items: Type.Optional(
 		Type.Array(managerMergeItemSchema, {
 			minItems: 1,
-			description: "Optional, merge only: batch merge entries (mutually exclusive with taskId and taskIds); merged serially, skipping remaining entries if a real Git conflict occurs in your department worktree",
+			description: "merge: batch entries with per-item keepWorktree/commit",
 		}),
 	),
-	finish: Type.Optional(
-		Type.Boolean({
-			description: "Optional, merge only: when true, atomically close each merged subordinate task (outcome=\"done\") right after merging cleanly (cannot be combined with keepWorktree or commit)",
-		}),
-	),
+	finish: Type.Optional(Type.Boolean({ description: "merge: also close each merged subordinate task (outcome=done)" })),
 	keepWorktree: Type.Optional(
 		Type.Boolean({
-			description: "Optional, merge only (sub-department main-branch worktrees): set true for a non-destructive incremental merge of committed sub-department history into your department main branch while keeping the sub-department worktree, its resident manager, and its open child worktrees intact",
+			description: "merge (sub-dept): incremental merge keeping sub-department worktree open",
 		}),
 	),
 	commit: Type.Optional(
 		Type.String({
-			description: "Optional, merge only (sub-department main-branch worktrees, implies keepWorktree: true): promote a specific verified ancestor commit SHA from the sub-department branch into your department main branch without disrupting active work",
+			description: "merge (sub-dept, implies keepWorktree): promote specific ancestor SHA",
 		}),
 	),
 });
 
 const workerParameters = Type.Object({
-	action: Type.Union(
-		[
-			Type.Literal("list"),
-			Type.Literal("show"),
-			Type.Literal("create"),
-			Type.Literal("drop"),
-		],
-		{
-			description:
-				"list lists your own task worktree and personal experimental scratch worktrees; show shows diff/status of your own worktree(s) (supports batch taskIds + detail=\"summary\"|\"full\"); create creates a disposable experimental scratch worktree inside your own member folder (members/<you>/worktrees/scratch-<taskId>-<tag>, max 2 per active write task, never via raw bash `git worktree`); drop deletes ONLY your own experimental scratch worktree(s) (supports batch taskIds; task worktrees created by your superior cannot be dropped by you)",
-		},
-	),
+	action: Type.Enum(["list", "show", "create", "drop"], {
+		description: "list=your worktrees, show=diffs, create=scratch worktree in own folder (max 2/task), drop=delete own scratch worktree",
+	}),
 	taskId: Type.Optional(
 		Type.String({
-			description:
-				"Target worktree id (for single show / drop, mutually exclusive with taskIds; optional for create — auto-binds when you hold a single active write task)",
+			description: "Target worktree id (show/drop; create auto-binds single active write task)",
 		}),
 	),
-	taskIds: Type.Optional(
-		Type.Array(Type.String(), {
-			minItems: 1,
-			description: "Optional batch target worktree ids for show / drop (mutually exclusive with taskId; show defaults to detail=\"summary\" in batch mode)",
-		}),
-	),
-	detail: Type.Optional(
-		Type.Enum(["summary", "full"], {
-			description: "Optional, show only: \"summary\" returns category-grouped file counts (SOURCE/TESTS/CONFIG/DOCS/OTHER) without patch lines (default for batch taskIds); \"full\" adds priority-ordered paginated diff lines (default for single taskId)",
-		}),
-	),
+	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop)" })),
+	detail: showDetailSchema,
 	files: showFilesSchema,
 	include: showIncludeSchema,
 	offset: showOffsetSchema,
 	limit: showLimitSchema,
-	tag: Type.Optional(
-		Type.String({
-			description:
-				"Optional short lowercase label for create (e.g. 'alt-fix' or 'repro'; defaults to exp1/exp2)",
-		}),
-	),
-	from: Type.Optional(
-		Type.String({
-			description:
-				"Optional starting git ref or commit SHA for create (defaults to your current task worktree HEAD, or repo HEAD when not isolated)",
-		}),
-	),
+	tag: Type.Optional(Type.String({ description: "create: short lowercase label (default exp1/exp2)" })),
+	from: Type.Optional(Type.String({ description: "create: starting git ref or SHA (default current HEAD)" })),
 });
 
 function cleanTaskIds(raw: readonly string[]): string[] {
@@ -170,11 +113,10 @@ export function createMemberWorktreeTool(
 			label: "Worktree",
 			exposure: "model-only",
 			executionMode: "sequential",
-			description:
-				"Tool for managing this department's main branch and isolated git worktrees: create the department main branch on demand (init), inspect layered diffs grouped by SOURCE/TESTS/CONFIG/DOCS/OTHER (show, supports batch taskIds, detail=\"summary\"|\"full\", files, include, offset, limit), merge subordinate or sub-department branches into the department main branch (merge, supports batch items/taskIds + finish=true), line up the superior baseline and resolve conflicts yourself (sync), and clean up invalid or experimental scratch isolation dirs (drop / prune). Never merge this department's main branch into the superior main branch yourself — the final merge happens when the superior accepts.",
-			promptSnippet: "Manage this department's main branch and subordinate isolated worktrees (init/list/show with detail/files/include/offset/limit/merge/sync/drop/prune; supports batch taskIds/items + finish=true).",
+			description: "Manage this department's main branch and subordinate isolated git worktrees (never merge into the superior branch yourself).",
+			promptSnippet: "Manage department and subordinate worktrees (init/list/show/merge/sync/drop/prune).",
 			promptGuidelines: [
-				"Once acceptance criteria are met, merge into the department main branch with merge (or batch items + finish: true), and use sync to line up the superior branch on a baseline conflict; never drop valid unmerged changes.",
+				"Merge accepted work into the department branch with merge (or batch items + finish: true), and use sync to pull the superior baseline; never drop valid unmerged changes.",
 			],
 			parameters: managerParameters,
 			async execute(_id, params) {
@@ -262,11 +204,10 @@ export function createMemberWorktreeTool(
 		label: "Worktree",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Self-service git worktree tool for your own workspace: list your task worktree and personal experimental scratch worktrees (list), inspect their layered diff/status grouped by SOURCE/TESTS/CONFIG/DOCS/OTHER (show, supports batch taskIds, detail=\"summary\"|\"full\", files, include, offset, limit), create a disposable experimental scratch worktree strictly inside your own member folder (create, max 2 per active write task), and delete your own experimental scratch worktrees when finished (drop, supports batch taskIds). Never run raw `git worktree` in bash; task worktrees created by your superior cannot be dropped by you, and any leftover experimental scratch worktrees are auto-reclaimed when the task settles or closes.",
-		promptSnippet: "Inspect layered worktree diffs (detail/files/include/offset/limit + batch taskIds) or create/drop personal experimental scratch worktrees in your own member folder (list/show/create/drop).",
+		description: "Inspect your own worktrees or manage personal scratch worktrees in your member folder (never run raw `git worktree` in bash).",
+		promptSnippet: "Inspect your worktrees or create/drop personal scratch worktrees (list/show/create/drop).",
 		promptGuidelines: [
-			"Use worktree({ action: \"create\" }) only when you genuinely need a separate experimental checkout (e.g. comparing approaches or clean replay); drop it with worktree({ action: \"drop\", taskId }) when done, and keep final deliverables in your main task worktree.",
+			"Use create only when you need a separate experimental checkout; drop it when done and keep final deliverables in your main task worktree.",
 		],
 		parameters: workerParameters,
 		async execute(_id, params) {

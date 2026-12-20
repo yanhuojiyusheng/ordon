@@ -5,127 +5,88 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pendingGitState } from "../../workflow/worktree.js";
 
 const mergeItemSchema = Type.Object({
-	taskId: Type.String({ minLength: 1, description: "Target task id to merge" }),
-	message: Type.Optional(
-		Type.String({
-			description: 'Optional custom merge commit message for this item on the root main branch (e.g. "fix(lock): ..."; defaults to the task title)',
-		}),
-	),
-	strategy: Type.Optional(
-		Type.Enum(["squash", "no-ff"], {
-			description: "Optional merge strategy override for this item (root defaults to squash; nested department targets are fixed to no-ff)",
-		}),
-	),
-	keepWorktree: Type.Optional(
-		Type.Boolean({
-			description: "Optional (department main-branch worktrees only): incremental merge keeping the department worktree open (mutually exclusive with finish: true)",
-		}),
-	),
-	commit: Type.Optional(
-		Type.String({
-			description: "Optional (department main-branch worktrees only, implies keepWorktree: true): promote a specific ancestor commit SHA (mutually exclusive with finish: true)",
-		}),
-	),
+	taskId: Type.String({ minLength: 1 }),
+	message: Type.Optional(Type.String()),
+	strategy: Type.Optional(Type.Enum(["squash", "no-ff"])),
+	keepWorktree: Type.Optional(Type.Boolean()),
+	commit: Type.Optional(Type.String()),
 });
 
 const parameters = Type.Object({
-	action: Type.Union([
-		Type.Literal("list"),
-		Type.Literal("show"),
-		Type.Literal("merge"),
-		Type.Literal("drop"),
-		Type.Literal("prune"),
-	], {
-		description: "list shows the list; show shows diffs (supports batch taskIds + detail=\"summary\"|\"full\"); merge merges back into the local base branch (supports batch items/taskIds + finish=true, never pushes); drop discards changes and cleans up (supports batch taskIds); prune safely cleans up invalid/empty/merged worktrees and merged orphan branches",
+	action: Type.Enum(["list", "show", "merge", "drop", "prune"], {
+		description: "list=active worktrees, show=diffs, merge=merge into local base branch, drop=discard, prune=clean stale/merged",
 	}),
-	taskId: Type.Optional(Type.String({ description: "Target task id for single show / merge / drop (mutually exclusive with taskIds and items)" })),
-	taskIds: Type.Optional(
-		Type.Array(Type.String(), {
-			minItems: 1,
-			description: "Optional batch target task ids for show / merge / drop (mutually exclusive with taskId and items; show defaults to detail=\"summary\" in batch mode)",
-		}),
-	),
+	taskId: Type.Optional(Type.String({ description: "Single target id (show/merge/drop)" })),
+	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/merge/drop)" })),
 	detail: Type.Optional(
 		Type.Enum(["summary", "full"], {
-			description: "Optional, show only: \"summary\" returns category-grouped file counts (SOURCE/TESTS/CONFIG/DOCS/OTHER) without patch lines (default for batch taskIds); \"full\" adds priority-ordered paginated diff lines (default for single taskId)",
+			description: "show: summary=file counts (batch default), full=paginated diff (single default)",
 		}),
 	),
 	files: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
-			description: "Optional, show only (single taskId): repo-relative file paths (or directory prefixes) to drill down into directly",
+			description: "show (single): repo-relative file/dir filters",
 		}),
 	),
 	include: Type.Optional(
 		Type.Array(Type.Enum([...WORKTREE_FILE_CATEGORIES]), {
 			minItems: 1,
-			description: "Optional, show only: filter by file categories (\"source\" | \"tests\" | \"config\" | \"docs\" | \"other\"); default shows all in priority order source -> tests -> config -> docs -> other",
+			description: "show: category filter (default: all, priority-ordered)",
 		}),
 	),
 	offset: Type.Optional(
 		Type.Integer({
 			minimum: 0,
-			description: "Optional, show only (single taskId, detail=\"full\"): 0-indexed diff line offset for pagination (default 0)",
+			description: "show (single, full): 0-indexed diff line offset (default 0)",
 		}),
 	),
 	limit: Type.Optional(
 		Type.Integer({
 			minimum: 1,
 			maximum: 500,
-			description: "Optional, show only (single taskId, detail=\"full\"): max diff lines per page (default 200, max 500)",
+			description: "show (single, full): diff lines per page (default 200)",
 		}),
 	),
 	items: Type.Optional(
 		Type.Array(mergeItemSchema, {
 			minItems: 1,
-			description: "Optional, merge only: batch merge entries with per-item commit message / strategy / keepWorktree / commit (mutually exclusive with taskId and taskIds). Merged serially; on a real Git conflict the failed task and conflict scene stay intact and remaining items targeting the conflicted directory are skipped cleanly.",
+			description: "merge: batch entries with per-item message/strategy/keepWorktree/commit",
 		}),
 	),
-	finish: Type.Optional(
-		Type.Boolean({
-			description: "Optional, merge only: when true, atomically close each merged task (outcome=\"done\") right after its worktree merges cleanly; if a merge fails, that task stays open (cannot be combined with keepWorktree or commit)",
-		}),
-	),
+	finish: Type.Optional(Type.Boolean({ description: "merge: also close each merged task (outcome=done)" })),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
-			description: "Optional, merge only: merging into the root main branch defaults to squash (compressed into 1 clean single-parent linear commit); merging into a nested department main branch is fixed to no-ff to preserve the baseline. Pass no-ff explicitly to keep topology on the root branch; passing squash for a nested target is rejected before any Git change. In batch mode serves as default for items that omit strategy.",
+			description: "merge: root defaults to squash, nested dept is no-ff (batch default)",
 		}),
 	),
 	message: Type.Optional(
 		Type.String({
-			description: "Optional, merge only: custom merge commit message for the root main branch (e.g. \"fix(lock): ...\"; defaults to the task title when omitted; for per-item messages in a batch, use items[].message)",
+			description: "merge: custom root commit message (defaults to task title)",
 		}),
 	),
 	keepWorktree: Type.Optional(
 		Type.Boolean({
-			description: "Optional, merge only (department main-branch worktrees): set true for a non-destructive incremental merge of committed department history into the base branch while keeping the department worktree, active resident manager, and open child worktrees intact (Land-and-Split)",
+			description: "merge (dept): incremental merge keeping department worktree open",
 		}),
 	),
 	commit: Type.Optional(
 		Type.String({
-			description: "Optional, merge only (department main-branch worktrees, implies keepWorktree: true): promote a specific verified ancestor commit SHA on the department branch into the base branch without merging newer WIP commits or disrupting active residents/child worktrees",
+			description: "merge (dept, implies keepWorktree): promote specific ancestor SHA",
 		}),
 	),
-	force: Type.Optional(
-		Type.Boolean({
-			description: "Optional, drop only: set true to allow force-discarding a worktree that still holds uncommitted changes or unmerged commits (default false, safely blocking valid work)",
-		}),
-	),
+	force: Type.Optional(Type.Boolean({ description: "drop: force-discard unmerged changes (default false)" })),
 	includeSquashed: Type.Optional(
 		Type.Boolean({
-			description: "Optional, prune only: set true to also clean up orphan temporary branches whose non-empty net changes git cherry confirms were already squash-merged into HEAD (default false)",
+			description: "prune: include orphan branches verified squash-merged via git cherry",
 		}),
 	),
 	allTeams: Type.Optional(
 		Type.Boolean({
-			description: "Optional, prune only: set true to scan every steward team branch prefix (still skipping worktrees checked out by any active task and unmerged branches; default false covers only the current and retired teams)",
+			description: "prune: scan all team branch prefixes (default: current + retired)",
 		}),
 	),
-	dryRun: Type.Optional(
-		Type.Boolean({
-			description: "Optional, prune only: set true to only preview the worktrees/branches that would be pruned or kept, without deleting anything",
-		}),
-	),
+	dryRun: Type.Optional(Type.Boolean({ description: "prune: preview without deleting" })),
 });
 
 interface BossMergeEntry {
@@ -211,9 +172,8 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 		label: "Worktree",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Controlled management of isolated git worktrees for parallel-write tasks and top-level department main branches: list shows the list, show provides layered review views grouped by SOURCE/TESTS/CONFIG/DOCS/OTHER (supports batch taskIds, detail=\"summary\"|\"full\", files, include, offset, limit), merge merges back into the local base branch and cleans up (supports batch items/taskIds with per-item message and finish=true to merge + close atomically; root defaults to squash, nested departments to no-ff, never git push), drop discards changes (supports batch taskIds), prune safely cleans invalid worktrees and merged orphan branches.",
-		promptSnippet: "View layered diffs (detail/files/include/offset/limit + batch taskIds), merge (batch items/taskIds + finish=true, root squash / dept no-ff), drop, or prune isolated git worktrees.",
+		description: "Manage isolated git worktrees for parallel tasks and department branches (local-only, never git push).",
+		promptSnippet: "Inspect, merge, drop, or prune isolated git worktrees (list/show/merge/drop/prune).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
