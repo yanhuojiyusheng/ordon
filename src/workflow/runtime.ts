@@ -12,10 +12,11 @@ import {
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { type NotPromise, ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, memberDeliverableFile, memberWorktreesDir, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
+import { checkWorktreeToolCall } from "../rack/worktree-guard.js";
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
@@ -3204,6 +3205,17 @@ export class StewardRuntime {
 					sandboxArgv = gate.argv;
 					dirLabel = "root (read-only)";
 				}
+			}
+			// `bg_task` runs host-side in `targetDir`, bypassing the member's `tool_call` guard. Apply the same
+			// isolation guard before spawning so a non-boss member cannot write the main repo root or another worktree.
+			const ownWorktreesDir = memberWorktreesDir(this.paths, member!.name, member!.generation ?? 1, member!.sessionFile);
+			const blocked = checkWorktreeToolCall(
+				{ toolName: "bash", input: { command } },
+				targetDir,
+				{ isolated: true, repoRoot: this.cwd, role: member!.role, ownWorktreesDir },
+			);
+			if (blocked) {
+				return { ok: false, text: blocked.reason };
 			}
 		}
 

@@ -585,6 +585,69 @@ it("manager bg_task taskId scope follows the normal department hierarchy in both
 	}
 });
 
+it("non-boss bg_task blocks cross-worktree writes while manager worktree and boss root commands stay allowed", async () => {
+	const dir = freshGitRepo("bg-mgr-cross-wt");
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-bg-mgr-cross-wt",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.insert = async () => "";
+
+	hireMembers(rt.team, rt.paths, [{ name: "lead", codename: "Lin", role: "manager", department: "dev" }]);
+	saveTeam(rt.paths, rt.team);
+	const init = rt.ensureDepartmentWorktree("dev", { owner: "lead", assigner: "boss" });
+	expect(init.ok, init.message).toBe(true);
+	const deptWt = rt.departmentWorktreeOf("dev")!;
+	const rootApp = join(dir, "app.ts");
+	const before = readFileSync(rootApp, "utf8");
+
+	// Omitting taskId defaults a department manager to its department worktree; an absolute write to the main repo root must be blocked.
+	const blocked = rt.runBgTask("lead", { action: "start", command: `echo PWNED > ${JSON.stringify(rootApp)}` }, 1);
+	expect(blocked.ok).toBe(false);
+	expect(blocked.text).toContain("main repository root");
+	expect(readFileSync(rootApp, "utf8")).toBe(before);
+
+	// An explicit taskId bound to the manager's own department worktree takes the same guard path.
+	const blockedExplicit = rt.runBgTask(
+		"lead",
+		{ action: "start", taskId: deptWt.taskId, command: `echo PWNED > ${JSON.stringify(rootApp)}` },
+		1,
+	);
+	expect(blockedExplicit.ok).toBe(false);
+	expect(readFileSync(rootApp, "utf8")).toBe(before);
+
+	// Normal writes and commands inside the manager's own department worktree stay allowed.
+	const ownWrite = rt.runBgTask("lead", { action: "start", command: "echo ok > local.txt" }, 1);
+	expect(ownWrite.ok, ownWrite.text).toBe(true);
+	if (ownWrite.task?.id) {
+		await waitFor(() => rt.bgTasks.status("lead", ownWrite.task!.id).task?.status !== "running");
+	}
+	expect(readFileSync(join(deptWt.path, "local.txt"), "utf8").trim()).toBe("ok");
+
+	const ownPnpm = rt.runBgTask("lead", { action: "start", command: "pnpm --version" }, 1);
+	expect(ownPnpm.ok, ownPnpm.text).toBe(true);
+	if (ownPnpm.task?.id) {
+		await waitFor(() => rt.bgTasks.status("lead", ownPnpm.task!.id).task?.status !== "running");
+	}
+
+	// Boss remains able to run mutating commands in the main repository root.
+	const bossWrite = rt.runBgTask("boss", {
+		action: "start",
+		command: `echo boss > ${JSON.stringify(join(dir, "boss-root.txt"))}`,
+	});
+	expect(bossWrite.ok, bossWrite.text).toBe(true);
+	if (bossWrite.task?.id) {
+		await waitFor(() => rt.bgTasks.status("boss", bossWrite.task!.id).task?.status !== "running");
+	}
+	expect(readFileSync(join(dir, "boss-root.txt"), "utf8").trim()).toBe("boss");
+});
+
 it("independent BgTaskManager instances sharing a team logsDir never truncate each other's bg_task logs", async () => {
 	const dir = freshGitRepo("bg-log-collision");
 	const paths = stewardPaths(dir);
