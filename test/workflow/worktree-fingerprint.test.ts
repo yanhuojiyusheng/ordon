@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.js";
+import { findReusableVerificationPass } from "../../src/workflow/verification.js";
 import { trackTempDir } from "../helpers/fixture.js";
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -70,4 +71,50 @@ it("worktree fingerprint hashes untracked files beyond the former shared 1 MiB b
 	expect(afterLargeEdit, "content changes past the first 1 MiB of a large untracked file must change the fingerprint").not.toBe(
 		afterSecondFileEdit,
 	);
+});
+
+it("worktree fingerprint streams staged and unstaged tracked diffs larger than the execFileSync buffer and never reuses a stale PASS", () => {
+	const dir = freshGitRepo("wt-fp-large-tracked-diff");
+	const trackedPath = join(dir, "tracked.txt");
+	const largeSize = 9 * 1024 * 1024;
+	const largeA = Buffer.alloc(largeSize, 0x61);
+	const largeB = Buffer.alloc(largeSize, 0x61);
+	largeB[largeSize - 1] = 0x62;
+
+	// Two different unstaged >8MB diffs with the same ` M` status line used to collapse to one fingerprint.
+	writeFileSync(trackedPath, largeA);
+	const unstagedA = computeWorktreeContentFingerprint(dir);
+	expect(unstagedA, "a >8MB unstaged diff must produce a defined fingerprint").toBeTruthy();
+
+	writeFileSync(trackedPath, largeB);
+	const unstagedB = computeWorktreeContentFingerprint(dir);
+	expect(unstagedB, "a second >8MB unstaged diff must produce a defined fingerprint").toBeTruthy();
+	expect(unstagedB, "different >8MB unstaged diffs must not collapse to the same fingerprint").not.toBe(unstagedA);
+
+	const stalePass = {
+		command: "pnpm exec tsc --noEmit",
+		normalizedCommand: "pnpm exec tsc --noEmit",
+		relCwd: ".",
+		fingerprint: unstagedA!,
+		ok: true,
+		exitCode: 0,
+		durationMs: 10,
+		source: "worker" as const,
+		at: 1,
+	};
+	expect(
+		findReusableVerificationPass([stalePass], "pnpm exec tsc --noEmit", unstagedB),
+		"a PASS recorded for a different >8MB unstaged diff must not be reused",
+	).toBeUndefined();
+
+	// The same >8MB diffs only in the index must also be distinguished.
+	gitIn(dir, "add", "tracked.txt");
+	const stagedB = computeWorktreeContentFingerprint(dir);
+	expect(stagedB, "a >8MB staged diff must produce a defined fingerprint").toBeTruthy();
+
+	writeFileSync(trackedPath, largeA);
+	gitIn(dir, "add", "tracked.txt");
+	const stagedA = computeWorktreeContentFingerprint(dir);
+	expect(stagedA, "a second >8MB staged diff must produce a defined fingerprint").toBeTruthy();
+	expect(stagedA, "different >8MB staged diffs must not collapse to the same fingerprint").not.toBe(stagedB);
 });

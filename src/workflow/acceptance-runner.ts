@@ -3,7 +3,7 @@
  * and live base-branch Drift computation for the configurable acceptance pipeline.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
 	closeSync,
@@ -11,6 +11,7 @@ import {
 	existsSync,
 	lstatSync,
 	mkdirSync,
+	mkdtempSync,
 	openSync,
 	readFileSync,
 	readSync,
@@ -19,6 +20,7 @@ import {
 	symlinkSync,
 	writeSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
@@ -121,6 +123,49 @@ function hashFileContentInto(hash: ReturnType<typeof createHash>, absPath: strin
 }
 
 /**
+ * Run git with stdout redirected straight to a temp file, then stream that file into `hash` in fixed-size chunks.
+ * Unlike `execFileSync` with a pipe, this never applies `maxBuffer` to the captured output and preserves exact
+ * failure status, so a large diff cannot silently fold into an empty string.
+ */
+function hashGitOutputInto(cwd: string, args: string[], hash: ReturnType<typeof createHash>): boolean {
+	let tempDir: string | undefined;
+	let outFd: number | undefined;
+	try {
+		tempDir = mkdtempSync(join(tmpdir(), "steward-git-hash-"));
+		const outPath = join(tempDir, "output");
+		outFd = openSync(outPath, "w");
+		const result = spawnSync("git", ["-c", "core.quotePath=false", ...args], {
+			cwd,
+			timeout: GIT_EXEC_TIMEOUT_MS,
+			stdio: ["ignore", outFd, "ignore"],
+			env: sanitizedGitEnv(),
+		});
+		closeSync(outFd);
+		outFd = undefined;
+		if (result.error || result.status !== 0 || result.signal) return false;
+		hashFileContentInto(hash, outPath);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		if (outFd !== undefined) {
+			try {
+				closeSync(outFd);
+			} catch {
+				// Ignore close failure while unwinding.
+			}
+		}
+		if (tempDir !== undefined) {
+			try {
+				rmSync(tempDir, { recursive: true, force: true });
+			} catch {
+				// Ignore temp cleanup failure.
+			}
+		}
+	}
+}
+
+/**
  * Compute a deterministic SHA-256 fingerprint for a worktree binding:
  * 1) HEAD SHA
  * 2) Staged diff (`git diff --cached`), unstaged diff (`git diff`), and `git status --porcelain=v1`
@@ -133,16 +178,19 @@ export function computeWorktreeContentFingerprint(worktreePath: string): string 
 	const head = runGitText(worktreePath, ["rev-parse", "HEAD"])?.trim();
 	if (!head) return undefined;
 	const status = runGitText(worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...STATE_PATHSPECS]);
-	const stagedDiff = runGitText(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS]);
-	const unstagedDiff = runGitText(worktreePath, ["diff", "--", ...STATE_PATHSPECS]);
+	if (status === undefined) return undefined;
 	const untrackedRaw = runGitText(worktreePath, ["ls-files", "--others", "--exclude-standard", "-z", "--", ...STATE_PATHSPECS]);
+	if (untrackedRaw === undefined) return undefined;
 
 	const hash = createHash("sha256");
 	hash.update(`ENV:${process.version}:${process.platform}:${process.arch}\n`);
 	hash.update(`HEAD:${head}\n`);
-	hash.update(`STATUS:${status ?? ""}\n`);
-	hash.update(`STAGED:${stagedDiff ?? ""}\n`);
-	hash.update(`UNSTAGED:${unstagedDiff ?? ""}\n`);
+	hash.update(`STATUS:${status}\n`);
+	hash.update("STAGED:");
+	if (!hashGitOutputInto(worktreePath, ["diff", "--cached", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	hash.update("\nUNSTAGED:");
+	if (!hashGitOutputInto(worktreePath, ["diff", "--", ...STATE_PATHSPECS], hash)) return undefined;
+	hash.update("\n");
 
 	const canonicalRoot = resolve(worktreePath);
 	for (const lockName of LOCKFILE_CANDIDATES) {
