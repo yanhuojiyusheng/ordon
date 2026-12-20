@@ -147,11 +147,6 @@ export async function updateTaskForHost(
 				refusedMessage = liveVerdict.reason ?? "update_wf refused";
 				throw new Error(refusedMessage);
 			}
-			if (rec.state === "pending_review") {
-				refusedMessage = `Refused: task ${cleanId} is already awaiting settlement (pending_review); start a rework round via create_wf({ wfId: "${rec.workflowId ?? cleanId}", ... }) instead of update_wf.`;
-				throw new Error(refusedMessage);
-			}
-			prevState = rec.state;
 			if (safePatch.writeScope !== undefined) {
 				try {
 					normalizeWriteScopeStrict(safePatch.writeScope);
@@ -164,6 +159,11 @@ export async function updateTaskForHost(
 				refusedMessage = "update_wf cannot set writeScope on a readOnly: true task (a read-only task cannot edit repository files).";
 				throw new Error(refusedMessage);
 			}
+			if (rec.state === "pending_review") {
+				refusedMessage = `Refused: task ${cleanId} is already awaiting settlement (pending_review); start a rework round via create_wf({ wfId: "${rec.workflowId ?? cleanId}", ... }) instead of update_wf.`;
+				throw new Error(refusedMessage);
+			}
+			prevState = rec.state;
 			const merged = mergeTaskBrief(rec.text, safePatch, rec.brief);
 			nextText = redactTaskText(merged.text);
 			nextFiles = merged.files;
