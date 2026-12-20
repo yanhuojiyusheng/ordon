@@ -82,7 +82,7 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 	delivery: "0dc01f226811f3271ffdd4e8773f7511eb6238034e1a049312d06b7c91f93d3f",
 	view: "068c477550946a7012da6c2aac781b77edfb8ed71f89ac0d3d2fb162c1cef7ac",
 	plan: "90b4350dad60e8cbc9b71533ae946b05fe554c17ab386827b065cd6ffc4b520d",
-	profile: "65188bb961f626741f7c7bdd7aceac284c184c6af2d59ae5b05823e33651429a",
+	profile: "9061f912ea140aa02f0f28d3a29d5a88cdf998c0c696d008cc35e4272ecf6cae",
 	cost: "188c7ebc2e07627ed49ccbd6515eb9e748e4fa5abbb148764c8899b81640f35c",
 	worktree: "6e7970cac5974a4e0c5fb9185f61cba5949386496e1e4f694575a916430991a0",
 	logs: "f98c52ae1180a06951bb543b78fc13320bebdbe4daa855d422c03fac1655952a",
@@ -111,6 +111,14 @@ describe("command-help: bilingual help", () => {
 			const actual = helpOf(name, "zh");
 			const sha = createHash("sha256").update(actual).digest("hex");
 			expect(sha, `zh details changed (${name}):\n${actual}`).toBe(ZH_GOLDEN_SHA[name]);
+		}
+	});
+
+	it("profile help points at get_wf rather than the removed get_task in both languages", () => {
+		for (const lang of ["en", "zh"] as const) {
+			const text = helpOf("profile", lang);
+			expect(text.includes('get_wf({ section: "profiles" })'), `${lang} profile help must point at get_wf: ${text}`).toBeTruthy();
+			expect(!text.includes("get_task"), `${lang} profile help must not mention get_task: ${text}`).toBeTruthy();
 		}
 	});
 

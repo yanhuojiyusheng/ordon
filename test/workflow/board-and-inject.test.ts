@@ -274,6 +274,18 @@ it("inject: rendered state blocks use current workflow tool names only", () => {
 	expect(boss!.state.includes("create_wf"), `boss state block must point at create_wf: ${boss!.state}`).toBeTruthy();
 });
 
+it("runtime: firstBatchBlock points at create_wf, not the removed create_task", () => {
+	const { dir } = freshProject("empty-team-first-batch");
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		const text = runtime.firstBatchBlock() ?? "";
+		expect(text.includes('create_wf({ target: "boss", goal: "..." })'), `firstBatchBlock must point at create_wf: ${text}`).toBeTruthy();
+		expect(!text.includes("create_task"), `firstBatchBlock must not mention create_task: ${text}`).toBeTruthy();
+	} finally {
+		runtime.stop();
+	}
+});
+
 it("inject: an existing team has no draft lock at all, and both the no-root-task and root-task cases give accurate guidance", () => {
 	const team: Team = {
 		version: 1,

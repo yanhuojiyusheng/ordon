@@ -127,7 +127,14 @@ it("task-deps pure helpers: normalizes, detects cycles, topologically orders bat
 		{ key: "store" },
 	]);
 	expect(planned.order).toEqual([2, 1, 0]);
-	expect(() => planBatchDependencyOrder([{ key: "a" }, { key: "a" }])).toThrow(/duplicate key/);
+	let duplicateKeyMessage = "";
+	try {
+		planBatchDependencyOrder([{ key: "a" }, { key: "a" }]);
+	} catch (error) {
+		duplicateKeyMessage = (error as Error).message;
+	}
+	expect(duplicateKeyMessage, "duplicate batch keys should fail with the create_wf tool name").toContain("create_wf batch has duplicate key");
+	expect(duplicateKeyMessage, "the duplicate-key error must not mention the removed create_task tool").not.toContain("create_task");
 	expect(() =>
 		planBatchDependencyOrder([
 			{ key: "a", dependsOn: [{ taskId: "b", condition: "merged" }] },

@@ -1129,7 +1129,7 @@ export class RosterController {
 			const affected = [deptManager, previous].filter((name): name is string => Boolean(name));
 			const transferNoticeForNew =
 				transferredToNew.length > 0
-					? `, and has taken over ${transferredToNew.length} open task(s) of this department (${transferredToNew.join(", ")}); use get_task to view them and own acceptance/rework/closure`
+					? `, and has taken over ${transferredToNew.length} open task(s) of this department (${transferredToNew.join(", ")}); use get_wf to view them and own acceptance/rework/closure`
 					: "";
 			const { warnings, rebindFailed } = await this.syncRestructuredMembers(
 				affected,
@@ -1447,7 +1447,7 @@ export class RosterController {
 			wtTasks.length > 0
 				? `(${wtTasks.join(", ")} of them are isolated worktrees opened before the move; use worktree show to inspect and own acceptance/rework/closure, while the final merge stays with the original baseline owner)`
 				: "";
-		return `, and has taken over ${transferred.length} open task(s) from the moved-in members (${items.join(", ")}); use get_task to view them and own acceptance/rework/closure${wtHint}`;
+		return `, and has taken over ${transferred.length} open task(s) from the moved-in members (${items.join(", ")}); use get_wf to view them and own acceptance/rework/closure${wtHint}`;
 	}
 
 	private handoverSummary(department: string, delivered: number): string {

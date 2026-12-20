@@ -384,8 +384,8 @@ const HELP_ENTRIES = {
 				"仅记录可核验的客观事实：基于真实修改/审查路径归并的熟悉模块、已完成任务数、首次验收通过数、返工次数与最近完成工作（不做主观打分）。",
 			),
 			h(
-				"Models have read-only access via `get_task({ section: \"profiles\" })`; resetting or clearing profiles is restricted to this CLI command and preserves `task-history.jsonl` and cost metrics.",
-				"模型侧仅可通过 `get_task({ section: \"profiles\" })` 只读查看；清除/重置仅限用户在此 CLI 执行，且不会删除 `task-history.jsonl` 或成本账单。",
+				"Models have read-only access via `get_wf({ section: \"profiles\" })`; resetting or clearing profiles is restricted to this CLI command and preserves `task-history.jsonl` and cost metrics.",
+				"模型侧仅可通过 `get_wf({ section: \"profiles\" })` 只读查看；清除/重置仅限用户在此 CLI 执行，且不会删除 `task-history.jsonl` 或成本账单。",
 			),
 		],
 		examples: [

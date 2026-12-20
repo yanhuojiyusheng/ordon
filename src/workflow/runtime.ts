@@ -3294,7 +3294,7 @@ export class StewardRuntime {
 			return {
 				ok: true,
 				text: cleanTaskId
-					? `Note recorded on task ${cleanTaskId} for ${target.name} (shown first in [NOTES]; auto-cleaned on finish_task).`
+					? `Note recorded on task ${cleanTaskId} for ${target.name} (shown first in [NOTES]; auto-cleaned on finish_wf).`
 					: `Note recorded; it will be carried along in [NOTES] for ${target.name}.`,
 				details: { target: target.name, path: destPath, ...(cleanTaskId ? { taskId: cleanTaskId } : {}) },
 			};
@@ -5303,7 +5303,7 @@ export class StewardRuntime {
 		if (Object.keys(this.team.members).length > 0) return undefined;
 		const request = this.pendingApproval();
 		if (request) return firstBatchNotice();
-		return 'The team is still empty: create a task with create_task({ target: "boss", goal: "..." }), then recruit your initial team via hire (hires within maxTeamSize join directly); edit files or dispatch work to members only after members have joined.';
+		return 'The team is still empty: create a workflow with create_wf({ target: "boss", goal: "..." }), then recruit your initial team via hire (hires within maxTeamSize join directly); edit files or dispatch work to members only after members have joined.';
 	}
 
 	blockedFromEditing(): string | undefined {

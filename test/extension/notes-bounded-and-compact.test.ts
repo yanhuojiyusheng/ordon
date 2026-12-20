@@ -522,6 +522,7 @@ it("notes two-tier lifecycle: task notes render ahead of project notes as number
 			};
 			const mgrOk = await emitNote("m1", "w1", "manager task tip", created.taskId);
 			expect(mgrOk.includes("Note recorded on task"), `same-dept manager task note must succeed: ${mgrOk}`).toBeTruthy();
+			expect(mgrOk.includes("finish_wf") && !mgrOk.includes("finish_task"), `task note receipt must reference finish_wf, not finish_task: ${mgrOk}`).toBeTruthy();
 			const crossDeptDenied = await emitNote("m2", "w1", "unauthorized tip", created.taskId);
 			expect(!crossDeptDenied.includes("Note recorded"), `cross-dept manager task note must be denied: ${crossDeptDenied}`).toBeTruthy();
 

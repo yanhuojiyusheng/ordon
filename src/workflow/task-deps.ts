@@ -194,7 +194,7 @@ export function planBatchDependencyOrder<T extends BatchDependencyItemLike>(
 		const rawKey = item.key?.trim();
 		if (!rawKey) continue;
 		if (keyToIndex.has(rawKey)) {
-			throw new Error(`create_task batch has duplicate key "${rawKey}"; every batch key must be unique.`);
+			throw new Error(`create_wf batch has duplicate key "${rawKey}"; every batch key must be unique.`);
 		}
 		keyToIndex.set(rawKey, index);
 	}
