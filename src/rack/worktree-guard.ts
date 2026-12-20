@@ -2809,6 +2809,26 @@ function tokensMutateForeignGit(
 				return true;
 		}
 	}
+	if (loweredSub === "init") {
+		if (unresolvedTargetDir || gitCwd === CWD_UNKNOWN) return true;
+		for (const target of gitInitTargetDirectories(subArgs, subRaw, ctx)) {
+			if (target.unresolved) return true;
+			if (target.value === undefined) continue;
+			const dir = isAbsolute(target.value)
+				? target.value
+				: resolve(gitCwd, target.value);
+			if (
+				isForeignRepoPath(
+					dir,
+					currentCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				)
+			)
+				return true;
+		}
+	}
 	if (sub?.toLowerCase() === "clone") {
 		const cloneTarget = parseGitCloneTargetDirectory(subArgs, subRaw, ctx);
 		if (cloneTarget?.unresolved) return true;
@@ -3855,6 +3875,57 @@ function gitOutputOptionTargets(
 		}
 		if (arg.startsWith("-o") && arg.length > 2) {
 			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, 2));
+		}
+	}
+	return targets;
+}
+
+const GIT_INIT_OPTIONS_WITH_VALUE = new Set([
+	"--template",
+	"--separate-git-dir",
+	"--object-format",
+	"--ref-format",
+	"--initial-branch",
+	"-b",
+]);
+
+function gitInitTargetDirectories(
+	args: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): ResolvedOptionTarget[] {
+	const targets: ResolvedOptionTarget[] = [];
+	let endOpts = false;
+	let directorySeen = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			if (arg === "--separate-git-dir") {
+				const next = args[i + 1];
+				if (next !== undefined) {
+					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+					i += 1;
+				} else {
+					targets.push({ unresolved: true });
+				}
+				continue;
+			}
+			if (arg.startsWith("--separate-git-dir=")) {
+				targets.push(
+					resolveOptionTarget(raw?.[i], arg, ctx, "--separate-git-dir=".length),
+				);
+				continue;
+			}
+			if (GIT_INIT_OPTIONS_WITH_VALUE.has(arg)) i += 1;
+			continue;
+		}
+		if (!directorySeen) {
+			directorySeen = true;
+			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, 0));
 		}
 	}
 	return targets;

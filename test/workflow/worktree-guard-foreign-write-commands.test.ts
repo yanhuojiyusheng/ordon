@@ -593,3 +593,32 @@ describe("worktree-guard: output operands/options and git output files", () => {
 		}
 	});
 });
+
+describe("worktree-guard: git init targets", () => {
+	it("blocks foreign init directories/separate git dirs while allowing local init", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`git init "${repo}/newdir"`,
+			`git init -- "${repo}/newdir"`,
+			`git init --separate-git-dir "${repo}/gd" "${repo}/newdir2"`,
+			`git init --separate-git-dir="${repo}/gd" sub`,
+			`git -C "${repo}" init sub`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected foreign git init block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [`git init sub`, `git init -- sub`, `git init`];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local git init allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
