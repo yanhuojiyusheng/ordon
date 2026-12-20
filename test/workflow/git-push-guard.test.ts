@@ -593,6 +593,50 @@ it("guard fails closed on pwsh/powershell -Command - / -c - stdin payloads", () 
 	}
 });
 
+it("guard fails closed on pwsh/powershell -EncodedCommand and its prefix abbreviations", () => {
+	const encoded = Buffer.from("git push origin main", "utf16le").toString("base64");
+	for (const command of [
+		`pwsh -EncodedCommand ${encoded}`,
+		`pwsh -encodedcommand ${encoded}`,
+		`pwsh -ENCODEDCOMMAND ${encoded}`,
+		`powershell -EncodedCommand ${encoded}`,
+		`powershell.exe -enc ${encoded}`,
+		`pwsh.exe -ec ${encoded}`,
+		`pwsh -e ${encoded}`,
+		`pwsh -E ${encoded}`,
+		`pwsh -en ${encoded}`,
+		`pwsh -enco ${encoded}`,
+		`pwsh -encoded ${encoded}`,
+		`pwsh "-EncodedCommand" ${encoded}`,
+		`pwsh -NoProfile -NonInteractive -EncodedCommand ${encoded}`,
+		`pwsh -NoProfile -NonInteractive -enc ${encoded}`,
+		`pwsh -ExecutionPolicy Bypass -EncodedCommand ${encoded}`,
+		`pwsh -EncodedCommand:${encoded}`,
+		`pwsh -enc:${encoded}`,
+		`pwsh -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -e:${encoded}`,
+		`/usr/bin/pwsh -EncodedCommand ${encoded}`,
+		`echo hi; pwsh -EncodedCommand ${encoded}`,
+		`env pwsh -EncodedCommand ${encoded}`,
+		`bash -c 'pwsh -EncodedCommand ${encoded}'`,
+		`pwsh -EncodedCommand ${encoded} -Command 'git status'`,
+		// Invalid/missing base64 payloads still fail closed.
+		"pwsh -EncodedCommand",
+		"pwsh -EncodedCommand 'not base64!!!'",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"pwsh -ExecutionPolicy Bypass -File script.ps1",
+		"pwsh -ex Bypass -File script.ps1",
+		"pwsh -ep Bypass -File script.ps1",
+		"powershell -executionpolicy RemoteSigned -File build.ps1",
+		"pwsh -NoProfile -NonInteractive -File script.ps1",
+		"pwsh -ExecutionPolicy Bypass -Command 'git status'",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guard blocks glued npx/npm exec -c= shell payloads while accepting safe forms", () => {
 	const commands = [
 		"npx -c='git push origin main'",

@@ -271,6 +271,15 @@ export function isPwshFileOption(option: string): boolean {
 	return option.length >= 1 && "file".startsWith(option);
 }
 
+/**
+ * PowerShell `-EncodedCommand` (case-insensitive prefix `-e`..`-encodedcommand`, plus the `-ec`
+ * alias). Its value is an opaque UTF-16LE base64 payload that static guards cannot safely audit, so
+ * callers must fail closed. Prefixes of `-ExecutionPolicy` (`-ex`, `-ep`, ...) do not match.
+ */
+export function isPwshEncodedCommandOption(option: string): boolean {
+	return option === "ec" || (option.length >= 1 && "encodedcommand".startsWith(option));
+}
+
 /** PowerShell valueless switches (case-insensitive prefixes: `-nop`..`-noprofile`, `-noe`..`-noexit`, `-nol`..`-nologo`, `-noni`..`-noninteractive`). */
 export function isPwshFlagOption(option: string): boolean {
 	return (
@@ -501,6 +510,8 @@ export interface ShellArgParse {
 	stdinMode: boolean;
 	/** True when PowerShell `-File` matched explicitly. */
 	isFileFlag?: boolean;
+	/** True when PowerShell `-EncodedCommand` (or a prefix abbreviation) supplied an opaque encoded payload. */
+	encodedCommand?: boolean;
 }
 
 function identityWord(word: string): string {
@@ -544,7 +555,8 @@ export function collectShellArgWords(
 /**
  * Dedicated PowerShell argument parser: PowerShell options are case-insensitive prefixes (not
  * POSIX short clusters), `-Command`/`-c` joins every remaining word as the command text (while
- * `-Command -` reads stdin), and `-File`/`-f` names a script file (or `-` for stdin).
+ * `-Command -` reads stdin), `-EncodedCommand`/`-e` reports an opaque encoded payload, and
+ * `-File`/`-f` names a script file (or `-` for stdin).
  */
 export function parsePwshArgs(rest: readonly string[], options?: ShellArgParseOptions): ShellArgParse {
 	const normalize = options?.normalizeWord ?? identityWord;
@@ -595,6 +607,17 @@ export function parsePwshArgs(rest: readonly string[], options?: ShellArgParseOp
 					stdinSource,
 					stdinMode: false,
 					commandParts,
+				};
+			}
+			if (isPwshEncodedCommandOption(option)) {
+				return {
+					sawCommandFlag: false,
+					commandArgs: [],
+					optionValues: [],
+					scriptOperand: false,
+					stdinSource,
+					stdinMode: false,
+					encodedCommand: true,
 				};
 			}
 			if (isPwshFileOption(option)) {

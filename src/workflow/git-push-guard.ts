@@ -19,7 +19,8 @@
  * - leading env assignments and wrapper prefixes (`KEY=VAL`, `env`, `env -u FOO`, `command -p`,
  *   `exec`, `nohup`, `sudo ...`, `time`, `timeout`, `nice`, `setsid`, `stdbuf`, `ionice`, `xargs`,
  *   `chrt`, `taskset`, `watch`), `find -exec`/`-execdir`/`-ok`/`-okdir`, compound commands separated
- *   by `;` `&&` `||` `|` `&` newline, nested shell `-c` strings, and command/process substitutions
+ *   by `;` `&&` `||` `|` `&` newline, nested shell `-c` strings, PowerShell
+ *   `-EncodedCommand`/`-e` opaque payloads (fail-closed), and command/process substitutions
  *   (`$(...)` including nesting, backticks, `<( )`, `>( )`) outside single quotes — single-quoted
  *   substitutions do not expand in POSIX shells.
  *
@@ -480,6 +481,8 @@ function hasUnknownOrProcSub(word: string | undefined): boolean {
  */
 function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: number): boolean {
 	const parsed = parsePwshArgs(rest, { normalizeWord: stripVarMarks });
+	// `-EncodedCommand` (and its abbreviations) carries an opaque UTF-16LE base64 script; fail closed.
+	if (parsed.encodedCommand) return true;
 	if (parsed.isFileFlag) {
 		if (hasUnknownOrProcSub(parsed.scriptWord?.word)) return true;
 		return !parsed.scriptOperand && (parsed.stdinSource || pipedIn);
