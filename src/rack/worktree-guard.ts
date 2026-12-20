@@ -2496,10 +2496,16 @@ function parseTarArgs(rest: string[]): { listOnly: boolean; dirTargets: string[]
 			if (eq < 0 && TAR_LONG_OPTS_WITH_ARG.has(name) && i + 1 < rest.length) i++;
 			continue;
 		}
-		if (!arg.startsWith("-") || arg === "-") continue;
-		for (let j = 1; j < arg.length; j++) {
+		// GNU tar old option style: a leading dashless first word is an option cluster (`tar xCf dir archive`).
+		const oldStyle = i === 0 && !arg.startsWith("-") && arg !== "-";
+		if (!oldStyle && (!arg.startsWith("-") || arg === "-")) continue;
+		for (let j = oldStyle ? 0 : 1; j < arg.length; j++) {
 			const opt = arg[j]!;
 			if (opt === "C") {
+				if (oldStyle) {
+					if (i + 1 < rest.length) dirTargets.push(rest[++i]!);
+					continue;
+				}
 				const attached = arg.slice(j + 1);
 				if (attached) dirTargets.push(attached.startsWith("=") ? attached.slice(1) : attached);
 				else if (i + 1 < rest.length) dirTargets.push(rest[++i]!);
@@ -2508,6 +2514,10 @@ function parseTarArgs(rest: string[]): { listOnly: boolean; dirTargets: string[]
 			if (opt === "t") list = true;
 			else if (opt === "x" || opt === "c" || opt === "r" || opt === "u" || opt === "A") writeMode = true;
 			if (TAR_SHORT_OPTS_WITH_ARG.has(opt)) {
+				if (oldStyle) {
+					if (i + 1 < rest.length) i++;
+					continue;
+				}
 				if (j === arg.length - 1 && i + 1 < rest.length) i++;
 				break;
 			}
