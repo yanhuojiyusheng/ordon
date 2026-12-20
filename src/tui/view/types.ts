@@ -277,3 +277,80 @@ export interface Rect {
 	w: number;
 	h: number;
 }
+
+/** Node state of a view workflow node (mirrors `GraphNodeState`, plus `external` for cross-workflow upstream refs). */
+export type ViewWfNodeState =
+	| "waiting"
+	| "running"
+	| "passed"
+	| "failed"
+	| "done"
+	| "skipped"
+	| "blocked"
+	| "cancelled"
+	| "external";
+
+/** One normalized, M13-redacted workflow node for the `k` pane Workflows graph. */
+export interface ViewWfNode {
+	id: string;
+	kind: "agent" | "run" | "external";
+	state: ViewWfNodeState;
+	/** Short middle-row label: executor codename (agent), `$ first command` (run), or upstream wf id (external). */
+	label: string;
+	target?: string;
+	targetLabel?: string;
+	role?: string;
+	title?: string;
+	goal?: string;
+	readOnly?: boolean;
+	run?: string[];
+	writeScope?: string[];
+	verdict?: "pass" | "fail";
+	activations: number;
+	taskId?: string;
+	outputSummary?: string;
+	blockReason?: string;
+	/** Id of the source node whose loop edge triggered the current activation. */
+	enteredVia?: string;
+	/** Epoch ms when the bound in-flight step task started (live running nodes only). */
+	startedAt?: number;
+	updatedAt?: number;
+	isEntry?: boolean;
+	isOutput?: boolean;
+}
+
+/** One workflow edge for the view (`token`/`runs` reflect the live or archived edge counters). */
+export interface ViewWfEdge {
+	from: string;
+	to: string;
+	when: "always" | "pass" | "fail";
+	back: boolean;
+	max?: number;
+	ref?: string;
+	token: "none" | "fired" | "skipped";
+	runs: number;
+}
+
+/** Normalized live or archived workflow shown in the `k` pane Workflows tab. */
+export interface ViewWorkflow {
+	id: string;
+	name?: string;
+	owner: string;
+	ownerLabel: string;
+	ownerDepartment: string;
+	status: "running" | "awaiting_settlement" | "blocked" | "completed" | "cancelled";
+	live: boolean;
+	round: number;
+	reworkCount: number;
+	/** Codenames of members who executed write steps. */
+	contributors: string[];
+	worktreeId?: string;
+	nodes: ViewWfNode[];
+	edges: ViewWfEdge[];
+	/** False for archived records written before topology archiving existed (nodes only, no edges). */
+	hasTopology: boolean;
+	createdAt: number;
+	/** Last update (live) or finish time (archived). */
+	updatedAt: number;
+	reason?: string;
+}

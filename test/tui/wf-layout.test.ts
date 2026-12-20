@@ -1,0 +1,107 @@
+/** Deterministic layered layout of the `k` pane Workflows graph (`src/tui/view/wf-layout.ts`). */
+
+import { describe, expect, it } from "vitest";
+import { layoutWorkflowGraph, WF_CARD_H, WF_CARD_MIN_W, wfNavigate } from "../../src/tui/view/wf-layout.js";
+import { sampleWorkflow, wfEdge, wfNode } from "./_wf-fixtures.js";
+
+const rectsOverlap = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) =>
+	a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+
+describe("workflow graph layout", () => {
+	it("ranks nodes left → right by longest forward path and ignores back edges", () => {
+		const layout = layoutWorkflowGraph(sampleWorkflow(), "card");
+		expect(layout.layers).toEqual([["scan-a", "scan-b"], ["plan"], ["impl"], ["test"], ["review"]]);
+		const xs = ["scan-a", "plan", "impl", "test", "review"].map((id) => layout.boxes.get(id)!.x);
+		expect([...xs].sort((a, b) => a - b)).toEqual(xs);
+		expect(layout.cardW).toBeGreaterThanOrEqual(WF_CARD_MIN_W);
+		for (const box of layout.boxes.values()) expect(box.h).toBe(WF_CARD_H);
+	});
+
+	it("centres a fan-in node between its predecessors and never overlaps cards", () => {
+		const layout = layoutWorkflowGraph(sampleWorkflow(), "card");
+		const a = layout.boxes.get("scan-a")!;
+		const b = layout.boxes.get("scan-b")!;
+		const plan = layout.boxes.get("plan")!;
+		expect(plan.portY).toBe(Math.round((a.portY + b.portY) / 2));
+		const boxes = [...layout.boxes.values()];
+		for (let i = 0; i < boxes.length; i += 1) {
+			for (let j = i + 1; j < boxes.length; j += 1) expect(rectsOverlap(boxes[i]!, boxes[j]!)).toBe(false);
+		}
+	});
+
+	it("routes forward edges orthogonally into the target's left port and never through a card", () => {
+		const layout = layoutWorkflowGraph(sampleWorkflow(), "card");
+		for (const route of layout.routes) {
+			for (let i = 1; i < route.points.length; i += 1) {
+				const p = route.points[i - 1]!;
+				const q = route.points[i]!;
+				expect(p.x === q.x || p.y === q.y).toBe(true);
+				// Every cell of the segment stays outside every card.
+				const x0 = Math.min(p.x, q.x);
+				const y0 = Math.min(p.y, q.y);
+				const seg = { x: x0, y: y0, w: Math.abs(p.x - q.x) + 1, h: Math.abs(p.y - q.y) + 1 };
+				for (const box of layout.boxes.values()) expect(rectsOverlap(seg, box)).toBe(false);
+			}
+			if (!route.back) {
+				const edge = sampleWorkflow().edges[route.edge]!;
+				const target = layout.boxes.get(edge.to)!;
+				expect(route.arrow).toEqual({ x: target.x - 1, y: target.portY, dir: "right" });
+			}
+		}
+	});
+
+	it("sends loop edges through a lane under the graph and labels pass/fail edges", () => {
+		const wf = sampleWorkflow();
+		const layout = layoutWorkflowGraph(wf, "card");
+		const loop = layout.routes.find((r) => r.back)!;
+		const bottom = Math.max(...[...layout.boxes.values()].map((b) => b.y + b.h));
+		expect(loop.loopLabel?.y).toBe(bottom);
+		expect(layout.height).toBe(bottom + 1);
+		const impl = layout.boxes.get("impl")!;
+		expect(loop.arrow).toEqual({ x: impl.x - 1, y: impl.y + impl.h - 1, dir: "right" });
+		expect(loop.label).toBeDefined();
+		const passRoute = layout.routes.find((r) => wf.edges[r.edge]!.when === "pass")!;
+		expect(passRoute.label).toEqual({ x: passRoute.arrow.x - 1, y: passRoute.arrow.y });
+		expect(layout.routes.find((r) => wf.edges[r.edge]!.when === "always")!.label).toBeUndefined();
+	});
+
+	it("inserts waypoints for long edges so they bypass intermediate layers", () => {
+		const wf = sampleWorkflow({
+			nodes: [wfNode("a"), wfNode("b"), wfNode("c"), wfNode("d")],
+			edges: [wfEdge("a", "b"), wfEdge("b", "c"), wfEdge("c", "d"), wfEdge("a", "d")],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		expect(layout.layers).toEqual([["a"], ["b"], ["c"], ["d"]]);
+		const skip = layout.routes.find((r) => wf.edges[r.edge]!.from === "a" && wf.edges[r.edge]!.to === "d")!;
+		const d = layout.boxes.get("d")!;
+		expect(skip.arrow.x).toBe(d.x - 1);
+		// The skip edge must not share the main chain's row (it detours through its own slot).
+		expect(skip.points.some((p) => p.y !== layout.boxes.get("a")!.portY)).toBe(true);
+	});
+
+	it("is deterministic and supports the compact pill density", () => {
+		const a = layoutWorkflowGraph(sampleWorkflow(), "pill");
+		const b = layoutWorkflowGraph(sampleWorkflow(), "pill");
+		expect(JSON.stringify([...a.boxes.entries()])).toBe(JSON.stringify([...b.boxes.entries()]));
+		expect(JSON.stringify(a.routes)).toBe(JSON.stringify(b.routes));
+		for (const box of a.boxes.values()) expect(box.h).toBe(1);
+		expect(a.width).toBeLessThan(layoutWorkflowGraph(sampleWorkflow(), "card").width);
+	});
+
+	it("lays out isolated nodes and archived records without edges", () => {
+		const layout = layoutWorkflowGraph(sampleWorkflow({ edges: [], hasTopology: false }), "card");
+		expect(layout.layers).toEqual([["scan-a", "scan-b", "plan", "impl", "test", "review"]]);
+		expect(layout.routes).toEqual([]);
+	});
+
+	it("navigates spatially across layers and within a layer", () => {
+		const layout = layoutWorkflowGraph(sampleWorkflow(), "card");
+		expect(wfNavigate(layout, undefined, "right")).toBe("scan-a");
+		expect(wfNavigate(layout, "scan-a", "down")).toBe("scan-b");
+		expect(wfNavigate(layout, "scan-b", "down")).toBe("scan-b");
+		expect(wfNavigate(layout, "scan-b", "right")).toBe("plan");
+		expect(wfNavigate(layout, "plan", "right")).toBe("impl");
+		expect(wfNavigate(layout, "review", "right")).toBe("review");
+		expect(wfNavigate(layout, "impl", "left")).toBe("plan");
+	});
+});
