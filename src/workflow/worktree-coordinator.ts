@@ -929,7 +929,17 @@ export class WorktreeCoordinator {
 			}
 			if (!incremental && action === "merge" && !isDepartmentWorktree(record)) {
 				const ledgerRow = readTaskLedger(this.paths).get(taskId);
-				const delivered = Boolean(ledgerRow && (ledgerRow.state === "pending_review" || ledgerRow.reportedDone === true));
+				let delivered = Boolean(ledgerRow && (ledgerRow.state === "pending_review" || ledgerRow.reportedDone === true));
+				if (!delivered) {
+					try {
+						const wf = readWorkflowLedger(this.paths).workflows[taskId];
+						if (wf && wf.status === "awaiting_settlement" && !Object.values(wf.nodes).some((n) => n.state === "running")) {
+							delivered = true;
+						}
+					} catch {
+						// Best-effort workflow state check.
+					}
+				}
 				if (!delivered) {
 					const activeHolders = activeHoldersOf(record.path);
 					if (activeHolders.length > 0) {

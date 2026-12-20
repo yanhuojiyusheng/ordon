@@ -32,6 +32,7 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
+import { readWorkflowLedger } from "./graph-store.js";
 import {
 	createWfForHost,
 	finishWfForHost,
@@ -4389,27 +4390,48 @@ export class StewardRuntime {
 			abortOnConflict?: boolean;
 		} = {},
 	): Promise<{ ok: boolean; cleanupIncomplete?: boolean; conflictAborted?: boolean; message: string; messageZh?: string }> {
+		const waitPromises: Promise<unknown>[] = [];
 		const inFlight = this.taskPromises.get(taskId);
 		if (inFlight) {
 			const row = readTaskLedger(this.paths).get(taskId);
 			if (row && (row.reportedDone === true || row.state === "pending_review")) {
-				// The member already called `report(done)` and notified the superior, while its turn is still finishing its
-				// closing sentence and releasing the worktree lock (`releaseWorktree` + `settleDeliveredReport`). Wait briefly
-				// for that wrap-up to land so an immediate `worktree(merge)` / `worktree(drop)` succeeds in one shot.
-				const waitMs = typeof options.wrapUpWaitMs === "number" && options.wrapUpWaitMs >= 0 ? options.wrapUpWaitMs : 15_000;
-				if (waitMs > 0) {
-					let timer: ReturnType<typeof setTimeout> | undefined;
-					try {
-						await Promise.race([
-							inFlight.catch(() => {}),
-							new Promise<void>((resolve) => {
-								timer = setTimeout(resolve, waitMs);
-								timer.unref?.();
-							}),
-						]);
-					} finally {
-						if (timer) clearTimeout(timer);
+				waitPromises.push(inFlight.catch(() => {}));
+			}
+		}
+		try {
+			const wf = readWorkflowLedger(this.paths).workflows[taskId];
+			if (wf && wf.status !== "running") {
+				const seen = new Set<string>();
+				for (const node of Object.values(wf.nodes)) {
+					const stepIds = [node.taskId, ...(node.historyTaskIds ?? [])];
+					for (const stepId of stepIds) {
+						if (!stepId || seen.has(stepId)) continue;
+						seen.add(stepId);
+						const stepPromise = this.taskPromises.get(stepId);
+						if (stepPromise) waitPromises.push(stepPromise.catch(() => {}));
 					}
+				}
+			}
+		} catch {
+			// Best-effort workflow step wrap-up wait.
+		}
+		if (waitPromises.length > 0) {
+			// The member already called `deliver` (or the workflow cancelled/blocked) while its turn is still finishing its
+			// closing sentence and releasing the worktree lock (`releaseWorktree`). Wait briefly so an immediate
+			// `finish_wf({ merge: true })` or `worktree(merge|drop)` succeeds in one shot.
+			const waitMs = typeof options.wrapUpWaitMs === "number" && options.wrapUpWaitMs >= 0 ? options.wrapUpWaitMs : 15_000;
+			if (waitMs > 0) {
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				try {
+					await Promise.race([
+						Promise.all(waitPromises),
+						new Promise<void>((resolve) => {
+							timer = setTimeout(resolve, waitMs);
+							timer.unref?.();
+						}),
+					]);
+				} finally {
+					if (timer) clearTimeout(timer);
 				}
 			}
 		}
