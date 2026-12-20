@@ -35,7 +35,7 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 /** Hand-rolled Pi API / ctx / runtime internals only loosen structural types; no assertion or case title changes. */
 type Handler = (...args: unknown[]) => unknown;
 type ExtensionApiStub = Record<string, unknown>;
-type HookCtx = { cwd: string; hasUI: boolean; ui: Record<string, unknown>; sessionManager: Record<string, unknown> };
+type HookCtx = { cwd: string; hasUI: boolean; mode?: string; ui: Record<string, unknown>; sessionManager: Record<string, unknown> };
 const asExtension = (api: ExtensionApiStub): Parameters<typeof __load4.default>[0] =>
 	api as unknown as Parameters<typeof __load4.default>[0];
 const hookOf = (handlers: Map<string, Handler>, name: string): Handler => handlers.get(name) ?? (() => undefined);
@@ -619,13 +619,16 @@ it("P1 regression: while a focusable member owns the input box, a bare \"continu
 		const ctx = {
 			cwd: dir,
 			hasUI: true,
+			mode: "tui",
 			ui: {
 				notify: () => {},
 				setStatus: () => {},
 				setWidget: () => {},
 				setFooter: () => {},
+				getEditorComponent: () => undefined,
 				setEditorComponent: () => {},
 				setTitle: () => {},
+				theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 			},
 			sessionManager: {
 				getSessionId: () => "sess-focus-continue",
@@ -716,13 +719,16 @@ it("P1 regression: while the team is globally paused a focused member never swal
 		const ctxOf = (sessionId: string): HookCtx & { cwd: string } => ({
 			cwd: dir,
 			hasUI: true,
+			mode: "tui",
 			ui: {
 				notify: () => {},
 				setStatus: () => {},
 				setWidget: () => {},
 				setFooter: () => {},
+				getEditorComponent: () => undefined,
 				setEditorComponent: () => {},
 				setTitle: () => {},
+				theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 			},
 			sessionManager: {
 				getSessionId: () => sessionId,
@@ -925,13 +931,16 @@ it("P1 regression: a focused member fired by another foreground is not offered a
 		const ctx = {
 			cwd: dir,
 			hasUI: true,
+			mode: "tui",
 			ui: {
 				notify: () => {},
 				setStatus: () => {},
 				setWidget: () => {},
 				setFooter: () => {},
+				getEditorComponent: () => undefined,
 				setEditorComponent: () => {},
 				setTitle: () => {},
+				theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 			},
 			sessionManager: {
 				getSessionId: () => "sess-fired-focus",

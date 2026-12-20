@@ -28,6 +28,7 @@ it("real extension hooks: bare /steward clearing the task immediately re-anchors
 	const ctx = asCtx({
 		cwd: dir,
 		hasUI: false,
+		mode: "tui",
 		ui: {
 			confirm: async () => true,
 			notify: () => {},
@@ -35,6 +36,7 @@ it("real extension hooks: bare /steward clearing the task immediately re-anchors
 			setStatus: () => {},
 			setWidget: () => {},
 			setFooter: () => {},
+			getEditorComponent: () => undefined,
 			setEditorComponent: () => {},
 			theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 		},

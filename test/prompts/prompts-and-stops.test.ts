@@ -444,13 +444,16 @@ it("prompts: /steward injects staffing guidance once per roster when dispatching
 	const ctx = {
 		cwd: dir,
 		hasUI: false,
+		mode: "tui",
 		ui: {
 			notify: () => {},
 			setStatus: () => {},
 			setWidget: () => {},
 			setFooter: () => {},
+			getEditorComponent: () => undefined,
 			setEditorComponent: () => {},
 			setTitle: () => {},
+			theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 		},
 		sessionManager: {
 			getSessionId: () => "sess-staffing",

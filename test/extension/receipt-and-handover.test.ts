@@ -1074,7 +1074,12 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 		reason,
 		cwd: dir,
 		hasUI: true,
+		mode: "tui",
 		ui: {
+			getEditorComponent: () => undefined,
+			setEditorComponent: (component: unknown) => {
+				if (typeof component !== "function") throw new TypeError("setEditorComponent is not a function");
+			},
 			notify: (text: string, level: string) => {
 					notices.push({ text, level });
 				},
@@ -1127,7 +1132,7 @@ it("stopAndWait: a stop failure on session switch/team switch/close must leave a
 		expect(dev<string>(closeBlock).includes("Close reason: shutdown") && dev<string>(closeBlock).includes("session: sess-stop-b"), `the close warning must carry the reason and session: ${closeBlock}`).toBeTruthy();
 
 		// ---- 3b) detach itself throws (a UI cleanup exception): it must stay inside the guard, the old instance must still stop, and the recovery must not be cut ----
-		// The test stub's ctx.ui has no setEditorComponent: after attach, detachRuntime's ui.exit always throws.
+		// The test stub's ctx.ui throws when restoring the previous editor: after attach, detachRuntime's ui.exit always throws.
 		rejectStop = false;
 		await H(h, "cmd:steward")("attach", ctxFor("sess-stop-b"));
 		const beforeDetachThrow = warningBlocks().length;
@@ -1215,12 +1220,17 @@ it("detach error: a throwing UI cleanup must still release the old instance and 
 		return { handlers, pi };
 	};
 	const notices: Array<{ text: string; level?: string }> = [];
-	// The stub deliberately lacks setEditorComponent: attach enters the mode and ui.exit throws while restoring the editor.
+	// The stub's setEditorComponent installs the factory but throws when restoring the previous editor: attach enters the mode and ui.exit throws.
 	const ctxFor = (sessionId: string) => ({
 		reason: "startup",
 		cwd: dir,
 		hasUI: true,
+		mode: "tui",
 		ui: {
+			getEditorComponent: () => undefined,
+			setEditorComponent: (component: unknown) => {
+				if (typeof component !== "function") throw new TypeError("setEditorComponent is not a function");
+			},
 			notify: (text: string, level: string) => {
 					notices.push({ text, level });
 				},

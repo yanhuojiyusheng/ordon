@@ -57,7 +57,7 @@ type ToolLike = {
 };
 /** The hand-built Pi API / ctx / runtime only widen structural types, changing no assertion and no case title. */
 type ExtensionApiStub = Record<string, unknown>;
-type HookCtx = { cwd: string; hasUI: boolean; ui: Record<string, unknown>; sessionManager: Record<string, unknown> };
+type HookCtx = { cwd: string; hasUI: boolean; mode?: string; ui: Record<string, unknown>; sessionManager: Record<string, unknown> };
 type Renderable = { renderResult: (...args: unknown[]) => { render(width: number): string[] } };
 const renderer = (tool: unknown): Renderable => tool as unknown as Renderable;
 const asExtension = (api: ExtensionApiStub): Parameters<typeof __load1.default>[0] =>
@@ -600,12 +600,14 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	const ctx: HookCtx = {
 		cwd: dir,
 		hasUI: false,
+		mode: "tui",
 		ui: {
 			confirm: async () => true,
 			notify: () => {},
 			setStatus: () => {},
 			setWidget: () => {},
 			setFooter: () => {},
+			getEditorComponent: () => undefined,
 			setEditorComponent: () => {},
 			theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 			input: async () => undefined,

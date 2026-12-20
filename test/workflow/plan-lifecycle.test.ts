@@ -372,6 +372,7 @@ it("real extension hooks: with two root tasks a plan without taskId follows [TAS
 	const ctx = {
 		cwd: dir,
 		hasUI: false,
+		mode: "tui",
 		ui: {
 			inMode: true,
 			confirm: async () => true,
@@ -380,6 +381,7 @@ it("real extension hooks: with two root tasks a plan without taskId follows [TAS
 			setStatus: () => {},
 			setWidget: () => {},
 			setFooter: () => {},
+			getEditorComponent: () => undefined,
 			setEditorComponent: () => {},
 			theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t },
 		},
