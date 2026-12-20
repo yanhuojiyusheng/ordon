@@ -7,8 +7,9 @@
  *    through inter-layer gutters and never cross a node card;
  * 3. reduce crossings with alternating barycenter sweeps (ties keep declaration order);
  * 4. place nodes vertically at the mean port row of their neighbours with a minimum pitch (push-down only);
- * 5. assign every vertical run a channel column inside its gutter (interval colouring, gutters widen on demand)
- *    and route loop (`back`) edges through dedicated lanes underneath the graph.
+ * 5. size each layer tightly to its own cards, colour per-gutter vertical channels, and route loop (`back`)
+ *    edges underneath the spanned layers (attaching cleanly to the bottom border when an endpoint is the
+ *    bottom-most node in its layer, falling back to side gutters otherwise).
  *
  * The same input always yields the same output, so the graph never jitters between frames.
  */
@@ -38,6 +39,8 @@ export interface WfEdgeRoute {
 	/** Index into `wf.edges`. */
 	edge: number;
 	back: boolean;
+	/** Direction the edge leaves the source node border (`down` for bottom-attached back edges). */
+	startDir: "right" | "down";
 	/** Orthogonal polyline; consecutive points share x or y. */
 	points: WfPoint[];
 	/** Arrow head cell and its glyph direction. */
@@ -56,18 +59,19 @@ export interface WfGraphLayout {
 	routes: WfEdgeRoute[];
 	/** Real node ids per layer, sorted top → bottom (drives keyboard navigation). */
 	layers: string[][];
-	/** Uniform card width used in card density (0 in pill density). */
+	/** Widest card width used in card density (0 in pill density). */
 	cardW: number;
 }
 
 export const WF_CARD_H = 3;
-export const WF_CARD_MIN_W = 14;
+export const WF_CARD_MIN_W = 13;
 export const WF_CARD_MAX_W = 20;
 const CARD_PITCH = WF_CARD_H + 1;
 const PILL_PITCH = 2;
-/** Columns kept free in each gutter: 1 after the source exit and 2 before the arrow (`─▶`). */
+/** Columns kept free in a gutter with vertical channels: 1 after the source exit. */
 const GUTTER_PAD_LEFT = 1;
-const GUTTER_PAD_RIGHT = 2;
+/** Width of the `─▶⇥` exit tail drawn right of terminal output cards in the last layer. */
+export const WF_EXIT_TAIL_W = 3;
 const SWEEPS = 4;
 
 /** Glyph shown for a node's state in titles, pills and the list (Unicode; ASCII handled by the drawer). */
@@ -91,7 +95,7 @@ export function wfStateIcon(state: ViewWfNode["state"], ascii = false): string {
 	}
 }
 
-/** Pill text for a node (`✓plan ×2⇥`). */
+/** Pill text for a node (`[✓plan ×2⇥]`). */
 export function wfPillText(node: ViewWfNode, ascii = false): string {
 	const icon = wfStateIcon(node.state, ascii);
 	const name = node.kind === "run" ? `$${node.id}` : node.kind === "external" ? node.label : node.id;
@@ -100,11 +104,12 @@ export function wfPillText(node: ViewWfNode, ascii = false): string {
 	return `[${icon}${name}${times}${exit}]`;
 }
 
-/** Natural card width for a node (clamped later to the shared card width). */
+/** Tight natural card width for one node (per-layer clamping keeps columns aligned without bloating the whole graph). */
 function naturalCardWidth(node: ViewWfNode): number {
-	const title = visibleWidth(node.id) + 6; // `╭ ● id ─╮`
-	const label = visibleWidth(node.label) + 7; // `│ label  ✎ │`
-	return Math.max(title, label);
+	const markerW = node.kind === "agent" ? (node.readOnly ? 2 : 1) : 0;
+	const title = visibleWidth(node.id) + 6; // `╭ ● id ╮`
+	const middle = visibleWidth(node.label) + 4 + (markerW > 0 ? markerW + 1 : 0); // `│ label ro │`
+	return Math.max(WF_CARD_MIN_W, Math.min(WF_CARD_MAX_W, Math.max(title, middle)));
 }
 
 interface LNode {
@@ -167,11 +172,6 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 		}
 	}
 
-	// Node sizes.
-	const cardW =
-		density === "card"
-			? Math.max(WF_CARD_MIN_W, Math.min(WF_CARD_MAX_W, Math.max(0, ...wf.nodes.map(naturalCardWidth))))
-			: 0;
 	const nodeH = density === "card" ? WF_CARD_H : 1;
 	const pitch = density === "card" ? CARD_PITCH : PILL_PITCH;
 	const portOffset = density === "card" ? 1 : 0;
@@ -183,7 +183,7 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 			id,
 			real: true,
 			layer: rank.get(id) ?? 0,
-			w: density === "card" ? cardW : visibleWidth(wfPillText(n)),
+			w: density === "card" ? naturalCardWidth(n) : visibleWidth(wfPillText(n)),
 			h: nodeH,
 			y: 0,
 			order: 0,
@@ -193,10 +193,12 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 
 	// 2. Dummy waypoints for long forward edges.
 	const segments: Segment[] = [];
+	const hasForwardOut = new Set<string>();
 	for (const { e, i } of forward) {
 		const a = lnodes.get(e.from)!;
 		const b = lnodes.get(e.to)!;
 		if (b.layer <= a.layer) continue;
+		hasForwardOut.add(e.from);
 		let prev = e.from;
 		for (let l = a.layer + 1; l < b.layer; l += 1) {
 			const did = `\u0000d${i}:${l}`;
@@ -254,16 +256,29 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 			floor = n.y + pitch;
 		}
 	};
-	for (const layer of layers) layer.forEach((n, i) => {
-		n.y = i * pitch;
-	});
+	for (const layer of layers) {
+		layer.forEach((n, i) => {
+			n.y = i * pitch;
+		});
+	}
 	for (let l = 1; l <= maxLayer; l += 1) place(layers[l]!, preds, false);
 	for (let l = maxLayer - 1; l >= 0; l -= 1) place(layers[l]!, succs, true);
 	for (let l = 1; l <= maxLayer; l += 1) place(layers[l]!, preds, false);
-	const minY = Math.min(...[...lnodes.values()].map((n) => n.y));
+	const minY = lnodes.size > 0 ? Math.min(...[...lnodes.values()].map((n) => n.y)) : 0;
 	for (const n of lnodes.values()) n.y -= minY;
 
-	// 5a. Channel demand per gutter. Gutter g sits left of layer g (g = 0 is the left margin, used by loop entries only).
+	// Uniform card width within each layer keeps stacked cards neatly aligned while narrow layers stay tight.
+	const colW = layers.map((layer) => {
+		const realW = layer.filter((n) => n.real).map((n) => n.w);
+		return Math.max(density === "card" ? WF_CARD_MIN_W : 1, ...realW);
+	});
+	if (density === "card") {
+		for (const n of lnodes.values()) {
+			if (n.real) n.w = colW[n.layer]!;
+		}
+	}
+
+	// 5a. Channel demand per gutter + loop lane allocation.
 	interface Run {
 		gutter: number;
 		group: string;
@@ -274,10 +289,12 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const runs: Run[] = [];
 	const segRun = new Map<Segment, Run>();
 	const fanOut = new Map<string, number>();
+	const gutterHasLabel = new Array<boolean>(maxLayer + 2).fill(false);
 	for (const s of segments) fanOut.set(s.from, (fanOut.get(s.from) ?? 0) + 1);
 	for (const s of segments) {
 		const a = lnodes.get(s.from)!;
 		const b = lnodes.get(s.to)!;
+		if (s.last && wf.edges[s.edge]!.when !== "always") gutterHasLabel[b.layer] = true;
 		if (port(a) === port(b)) continue;
 		const group = (fanOut.get(s.from) ?? 0) > 1 ? `out:${s.from}` : `in:${s.to}`;
 		const gutter = b.layer;
@@ -291,23 +308,57 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 		}
 		segRun.set(s, run);
 	}
-	// Loop edges: one vertical run right of the source and one left of the target.
+
+	// Loop edges: prefer attaching directly to the bottom border when an endpoint is the bottom-most node in its layer.
 	const backRow = (n: LNode): number => (density === "card" ? n.y + n.h - 1 : n.y);
-	const graphBottom = Math.max(0, ...[...lnodes.values()].map((n) => n.y + n.h));
+	const isBottomMost = (n: LNode): boolean => n.order === layers[n.layer]!.length - 1;
+	const layerBottom = layers.map((layer) => Math.max(0, ...layer.map((n) => n.y + n.h)));
+	const graphBottom = Math.max(0, ...layerBottom);
+	const bottomPorts = new Map<string, Array<{ edge: number; kind: "out" | "in" }>>();
 	const backSorted = [...back].sort((p, q) => {
-		const span = (x: { e: ViewWfEdge }) => lnodes.get(x.e.from)!.layer - lnodes.get(x.e.to)!.layer;
+		const span = (x: { e: ViewWfEdge }) => Math.abs(lnodes.get(x.e.from)!.layer - lnodes.get(x.e.to)!.layer);
 		return span(p) - span(q) || p.i - q.i;
 	});
-	const backRuns = new Map<number, { out: Run; in: Run; lane: number }>();
-	backSorted.forEach(({ e, i }, laneIdx) => {
+	interface BackPlan {
+		aBottom: boolean;
+		bBottom: boolean;
+		out?: Run;
+		in?: Run;
+		lane: number;
+	}
+	const backPlans = new Map<number, BackPlan>();
+	const laneSpans = new Map<number, Array<[number, number]>>();
+	for (const { e, i } of backSorted) {
 		const a = lnodes.get(e.from)!;
 		const b = lnodes.get(e.to)!;
-		const lane = graphBottom + laneIdx;
-		const out: Run = { gutter: a.layer + 1, group: `bo:${i}`, lo: backRow(a), hi: lane, channel: 0 };
-		const inn: Run = { gutter: b.layer, group: `bi:${i}`, lo: backRow(b), hi: lane, channel: 0 };
-		runs.push(out, inn);
-		backRuns.set(i, { out, in: inn, lane });
-	});
+		const aPorts = bottomPorts.get(a.id) ?? [];
+		const bPorts = bottomPorts.get(b.id) ?? [];
+		const aBottom = isBottomMost(a) && aPorts.length < 2;
+		const bBottom = isBottomMost(b) && bPorts.length < 2;
+		if (aBottom) bottomPorts.set(a.id, [...aPorts, { edge: i, kind: "out" }]);
+		if (bBottom) bottomPorts.set(b.id, [...bPorts, { edge: i, kind: "in" }]);
+
+		const lMin = Math.min(a.layer, b.layer);
+		const lMax = Math.max(a.layer, b.layer);
+		let spanBottom = 0;
+		for (let l = lMin; l <= lMax; l += 1) spanBottom = Math.max(spanBottom, layerBottom[l] ?? 0);
+		// Leave at least one row below bottom-attached endpoints for `▲` and `╎✗`.
+		let lane = Math.max(spanBottom, aBottom ? a.y + a.h + 1 : backRow(a) + 1, bBottom ? b.y + b.h + 1 : backRow(b) + 1);
+		while ((laneSpans.get(lane) ?? []).some(([lo, hi]) => !(lMax < lo || lMin > hi))) lane += 1;
+		laneSpans.set(lane, [...(laneSpans.get(lane) ?? []), [lMin, lMax]]);
+
+		let outRun: Run | undefined;
+		let inRun: Run | undefined;
+		if (!aBottom) {
+			outRun = { gutter: a.layer + 1, group: `bo:${i}`, lo: backRow(a), hi: lane, channel: 0 };
+			runs.push(outRun);
+		}
+		if (!bBottom) {
+			inRun = { gutter: b.layer, group: `bi:${i}`, lo: backRow(b), hi: lane, channel: 0 };
+			runs.push(inRun);
+		}
+		backPlans.set(i, { aBottom, bBottom, ...(outRun ? { out: outRun } : {}), ...(inRun ? { in: inRun } : {}), lane });
+	}
 
 	// 5b. Interval colouring per gutter (forward runs first so trunks hug the source side).
 	const gutterCount = maxLayer + 2;
@@ -331,11 +382,15 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	}
 
 	// 5c. Horizontal positions.
-	const colW = layers.map((layer) => Math.max(1, ...layer.filter((n) => n.real).map((n) => n.w), density === "card" ? cardW : 1));
+	const hasLeftEntry = (layers[0] ?? []).some((n) => n.real && byId.get(n.id)?.isEntry);
+	const hasRightExitTail =
+		density === "card" &&
+		(layers[maxLayer] ?? []).some((n) => n.real && byId.get(n.id)?.isOutput && !hasForwardOut.has(n.id));
 	const gutterW = channelsPerGutter.map((c, g) => {
-		if (g === 0) return c > 0 ? c + GUTTER_PAD_RIGHT : 0;
-		if (g === gutterCount - 1) return c > 0 ? c + GUTTER_PAD_LEFT + 1 : 0;
-		return Math.max(density === "card" ? 5 : 4, c + GUTTER_PAD_LEFT + GUTTER_PAD_RIGHT);
+		if (g === 0) return Math.max(hasLeftEntry ? 1 : 0, c > 0 ? c + 2 : 0);
+		if (g === gutterCount - 1) return Math.max(hasRightExitTail ? WF_EXIT_TAIL_W : 0, c > 0 ? c + GUTTER_PAD_LEFT + 1 : 0);
+		if (c === 0) return 3; // straight `──▶` or `─✓▶`
+		return GUTTER_PAD_LEFT + c + (gutterHasLabel[g] ? 3 : 2); // `─╮` + channel(s) + (`─✓▶` or `─▶`)
 	});
 	const layerX: number[] = [];
 	let cursor = gutterW[0]!;
@@ -345,21 +400,26 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	}
 	const width = cursor;
 	const gutterX0 = (g: number): number => (g === 0 ? 0 : layerX[g - 1]! + colW[g - 1]!);
-	// Forward channels count from the left edge of the gutter; loop-entry channels in the left margin count from the right.
 	const channelX = (r: Run): number => {
-		if (r.gutter === 0) return gutterW[0]! - GUTTER_PAD_RIGHT - 1 - r.channel;
+		if (r.gutter === 0) return gutterW[0]! - 3 - r.channel;
 		return gutterX0(r.gutter) + GUTTER_PAD_LEFT + r.channel;
 	};
 
 	const boxes = new Map<string, WfNodeBox>();
 	for (const n of lnodes.values()) {
 		if (!n.real) continue;
-		// Centre narrower pills inside their layer column so trunks stay aligned.
-		const x = layerX[n.layer]!;
-		boxes.set(n.id, { id: n.id, x, y: n.y, w: n.w, h: n.h, layer: n.layer, portY: n.y + portOffset });
+		boxes.set(n.id, { id: n.id, x: layerX[n.layer]!, y: n.y, w: n.w, h: n.h, layer: n.layer, portY: n.y + portOffset });
 	}
 	const rightOf = (n: LNode): number => (n.real ? layerX[n.layer]! + n.w : layerX[n.layer]! + colW[n.layer]!);
 	const leftOf = (n: LNode): number => layerX[n.layer]!;
+	const bottomPortX = (n: LNode, edgeIdx: number): number => {
+		const list = bottomPorts.get(n.id) ?? [];
+		const pos = list.findIndex((p) => p.edge === edgeIdx);
+		const x0 = layerX[n.layer]!;
+		if (list.length <= 1 || n.w < 6) return x0 + Math.floor(n.w / 2);
+		// Two bottom ports on the same node: place the first on the left third and the second on the right third.
+		return pos === 0 ? x0 + Math.max(1, Math.floor(n.w / 3)) : x0 + Math.min(n.w - 2, Math.floor((n.w * 2) / 3));
+	};
 
 	// 5d. Routes.
 	const routes: WfEdgeRoute[] = [];
@@ -386,56 +446,73 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 				push({ x: cx, y: sy });
 				push({ x: cx, y: ty });
 			}
-			// Dummy waypoints pass straight through their (empty) layer column.
 			push({ x: s.last ? leftOf(b) - 1 : leftOf(b), y: ty });
 			if (!s.last) push({ x: rightOf(b), y: ty });
 		}
 		const end = pts[pts.length - 1]!;
-		const route: WfEdgeRoute = { edge: i, back: false, points: pts, arrow: { x: end.x, y: end.y, dir: "right" } };
+		const route: WfEdgeRoute = {
+			edge: i,
+			back: false,
+			startDir: "right",
+			points: pts,
+			arrow: { x: end.x, y: end.y, dir: "right" },
+		};
 		if (e.when !== "always") route.label = { x: end.x - 1, y: end.y };
 		routes.push(route);
 	}
 	for (const { e, i } of back) {
-		const br = backRuns.get(i);
-		if (!br) continue;
+		const plan = backPlans.get(i);
+		if (!plan) continue;
 		const a = lnodes.get(e.from)!;
 		const b = lnodes.get(e.to)!;
-		const sx = rightOf(a);
-		const sy = backRow(a);
-		const ox = channelX(br.out);
-		const ix = channelX(br.in);
-		const ty = backRow(b);
-		const ax = leftOf(b) - 1;
-		const points: WfPoint[] = [
-			{ x: sx, y: sy },
-			{ x: ox, y: sy },
-			{ x: ox, y: br.lane },
-			{ x: ix, y: br.lane },
-			{ x: ix, y: ty },
-			{ x: ax, y: ty },
-		];
+		const sx = plan.aBottom ? bottomPortX(a, i) : rightOf(a);
+		const sy = plan.aBottom ? a.y + a.h : backRow(a);
+		const ox = plan.aBottom ? sx : channelX(plan.out!);
+		const ix = plan.bBottom ? bottomPortX(b, i) : channelX(plan.in!);
+		const ty = plan.bBottom ? b.y + b.h : backRow(b);
+		const ax = plan.bBottom ? ix : leftOf(b) - 1;
+		const points: WfPoint[] = [{ x: sx, y: sy }];
+		if (!plan.aBottom) points.push({ x: ox, y: sy });
+		points.push({ x: ox, y: plan.lane }, { x: ix, y: plan.lane }, { x: ix, y: ty });
+		if (!plan.bBottom) points.push({ x: ax, y: ty });
+
+		const label =
+			e.when !== "always"
+				? plan.aBottom
+					? { x: sx + 1, y: sy }
+					: ox > sx
+						? { x: sx, y: sy }
+						: undefined
+				: undefined;
 		routes.push({
 			edge: i,
 			back: true,
+			startDir: plan.aBottom ? "down" : "right",
 			points,
-			arrow: { x: ax, y: ty, dir: "right" },
-			...(e.when !== "always" && ox > sx ? { label: { x: sx, y: sy } } : {}),
-			loopLabel: { x: Math.floor((ox + ix) / 2), y: br.lane },
+			arrow: { x: ax, y: ty, dir: plan.bBottom ? "up" : "right" },
+			...(label ? { label } : {}),
+			loopLabel: { x: Math.floor((ox + ix) / 2), y: plan.lane },
 		});
 	}
 
-	const height = graphBottom + back.length;
+	const maxLaneY = Math.max(-1, ...[...backPlans.values()].map((p) => p.lane));
+	const height = Math.max(graphBottom, maxLaneY + 1);
 	const navLayers = layers.map((layer) =>
 		layer
 			.filter((n) => n.real)
 			.sort((a, b) => a.y - b.y)
 			.map((n) => n.id),
 	);
+	const cardW = density === "card" ? Math.max(0, ...colW) : 0;
 	return { density, width, height, boxes, routes, layers: navLayers, cardW };
 }
 
 /** Spatial keyboard navigation over the laid-out graph. Returns the next selected node id. */
-export function wfNavigate(layout: WfGraphLayout, current: string | undefined, dir: "left" | "right" | "up" | "down"): string | undefined {
+export function wfNavigate(
+	layout: WfGraphLayout,
+	current: string | undefined,
+	dir: "left" | "right" | "up" | "down",
+): string | undefined {
 	const all = layout.layers.flat();
 	if (all.length === 0) return undefined;
 	const cur = current ? layout.boxes.get(current) : undefined;

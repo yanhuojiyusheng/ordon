@@ -29,19 +29,23 @@ function draw(density: WfDensity, ascii = false, motion = false) {
 }
 
 describe("workflow graph drawing", () => {
-	it("draws state-coded cards, outcome labels, joints and the loop lane", () => {
+	it("draws state-coded cards, outcome labels, joints, entry/exit markers and the bottom loop lane", () => {
 		const { lines } = draw("card");
 		const text = lines.join("\n");
 		expect(text).toContain("╭ ✓ scan-a");
 		expect(text).toContain("┏ ● impl"); // running → heavy border
 		expect(text).toContain("┌ ○ test"); // run node → square corners
+		expect(text).toContain("╭ ○ review"); // waiting agent node keeps rounded corners
 		expect(text).toContain("$ pnpm check");
 		expect(text).toContain("04:12 ×2"); // running clock + activations
 		expect(text).toContain("✓▶"); // pass edge label right before the arrow
 		expect(text).toContain("↺ 1/3"); // loop counter on the lane
-		expect(text).toContain("⇥"); // exit marker on the output node
+		expect(text).toContain("▲"); // upward loop entry arrow under impl
+		expect(text).toContain("╎✗"); // fail label under review
+		expect(text).toContain("─▶⇥"); // external exit tail on terminal output node
+		expect(text).toContain("▸│ xiaozhou"); // entry marker left of layer-0 entry node
 		expect(text).toMatch(/ro ├─╮/); // fork joint on the source border
-		expect(text).toMatch(/├──▶│ laoxu/); // fan-in joins into one arrow
+		expect(text).toMatch(/├─▶│ laoxu/); // fan-in joins into one arrow
 	});
 
 	it("renders a one-row pill density", () => {
@@ -49,8 +53,9 @@ describe("workflow graph drawing", () => {
 		const text = lines.join("\n");
 		expect(text).toContain("├─▶[✓plan]");
 		expect(text).toContain("[●impl ×2]");
-		expect(text).toContain("[○$test]──✓▶[○review⇥]");
+		expect(text).toContain("[○$test]─✓▶[○review⇥]");
 		expect(text).toContain("↺ 1/3");
+		expect(text).toContain("▲");
 	});
 
 	it("stays pure ASCII when the view runs in ascii mode", () => {

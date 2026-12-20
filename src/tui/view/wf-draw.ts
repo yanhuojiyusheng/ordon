@@ -190,6 +190,7 @@ export function drawWorkflowGraph(
 	const ox = viewport.x - offset.x;
 	const oy = viewport.y - offset.y;
 	const nodeById = new Map(wf.nodes.map((n) => [n.id, n]));
+	const hasForwardOut = new Set(wf.edges.filter((e) => !e.back).map((e) => e.from));
 
 	canvas.withClip(viewport, () => {
 		// 1. Line mask.
@@ -217,7 +218,12 @@ export function drawWorkflowGraph(
 			const cells = routeCells(route);
 			for (let i = 0; i < cells.length; i += 1) {
 				const c = cells[i]!;
-				const prev = i === 0 ? { x: c.x - 1, y: c.y } : cells[i - 1]!;
+				const prev =
+					i === 0
+						? route.startDir === "down"
+							? { x: c.x, y: c.y - 1 }
+							: { x: c.x - 1, y: c.y }
+						: cells[i - 1]!;
 				const next = i === cells.length - 1 ? route.arrow : cells[i + 1]!;
 				let bits = 0;
 				for (const nb of [prev, next]) {
@@ -248,11 +254,22 @@ export function drawWorkflowGraph(
 				bold: vis.bold || selected,
 				...(vis.dim || breathe ? { dim: true } : {}),
 			});
+			// Subtle entry marker left of layer-0 entry nodes when the cell is unoccupied.
+			if (node.isEntry && box.layer === 0 && box.x >= 1 && !grid.has(key(box.x - 1, box.portY))) {
+				canvas.setCell(x - 1, oy + box.portY, ascii ? ">" : "▸", palette.style("dim"));
+			}
 			if (layout.density === "pill") {
 				canvas.drawText(x, y, wfPillText(node, ascii), selected ? { ...color, inverse: true } : color, box.w, true, ascii);
 				continue;
 			}
 			canvas.drawBox(x, y, box.w, box.h, color, { kind: vis.border, fill: true, ascii });
+			// Keep rounded corners on dashed agent/external cards so `agent` (rounded) vs `run` (square) holds in every state.
+			if (!ascii && vis.border === "dashed" && node.kind !== "run") {
+				canvas.setCell(x, y, "╭", color);
+				canvas.setCell(x + box.w - 1, y, "╮", color);
+				canvas.setCell(x, y + box.h - 1, "╰", color);
+				canvas.setCell(x + box.w - 1, y + box.h - 1, "╯", color);
+			}
 			const title = ` ${wfStateIcon(node.state, ascii)} ${node.id} `;
 			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 3, true, ascii);
 			// Middle row: executor / command + write marker.
@@ -265,12 +282,29 @@ export function drawWorkflowGraph(
 				const ms = node.readOnly ? palette.style("dim") : palette.style("warning", { bold: true });
 				canvas.drawText(x + box.w - 2 - marker.length, y + 1, marker, ms, marker.length, false, ascii);
 			}
-			// Bottom border: state word · ×N · elapsed, plus the exit marker.
+			// Bottom border: state word / clock · ×N; terminal output nodes draw an external `─▶⇥` tail when room is free.
 			let status = node.state === "running" && node.startedAt ? wfClock(opts.now - node.startedAt) : wfStateWord(node, lang);
 			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
-			const exitMark = node.isOutput ? (ascii ? "#" : "⇥") : "";
-			canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, box.w - (exitMark ? 4 : 3), true, ascii);
-			if (exitMark) canvas.setCell(x + box.w - 2, y + box.h - 1, exitMark, palette.style("success", { bold: true }));
+			const tailFree =
+				Boolean(node.isOutput) &&
+				!hasForwardOut.has(node.id) &&
+				box.x + box.w + 3 <= layout.width &&
+				!grid.has(key(box.x + box.w, box.portY)) &&
+				!grid.has(key(box.x + box.w + 1, box.portY)) &&
+				!grid.has(key(box.x + box.w + 2, box.portY));
+			const inlineExit = Boolean(node.isOutput) && !tailFree;
+			canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, box.w - (inlineExit ? 4 : 3), true, ascii);
+			if (inlineExit) canvas.setCell(x + box.w - 2, y + box.h - 1, ascii ? "#" : "⇥", palette.style("success", { bold: true }));
+			if (tailFree) {
+				const finished = node.state === "passed" || node.state === "done";
+				const tailStyle = finished ? palette.style("success", { bold: true }) : palette.style("muted");
+				const rj = canvas.getChar(x + box.w - 1, y + 1);
+				const rightJoint = ascii ? "+" : rj === "┃" ? "┣" : rj === "│" || rj === "┆" ? "├" : undefined;
+				if (rightJoint) canvas.setCell(x + box.w - 1, y + 1, rightJoint, color);
+				canvas.setCell(x + box.w, y + 1, ascii ? "-" : "─", tailStyle);
+				canvas.setCell(x + box.w + 1, y + 1, palette.icons.arrow.right, tailStyle);
+				canvas.setCell(x + box.w + 2, y + 1, ascii ? "#" : "⇥", palette.style("success", { bold: finished }));
+			}
 		}
 
 		// 3. Joints on source borders, arrow heads, labels, flow dots.
@@ -280,11 +314,19 @@ export function drawWorkflowGraph(
 			const src = layout.boxes.get(edge.from);
 			const start = route.points[0]!;
 			if (src && layout.density === "card") {
-				const jx = ox + start.x - 1;
-				const jy = oy + start.y;
-				const cur = canvas.getChar(jx, jy);
-				const joint = ascii ? "+" : cur === "┃" ? "┣" : cur === "╯" || cur === "┘" || cur === "┛" ? "┴" : cur === "│" || cur === "┆" ? "├" : undefined;
-				if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
+				if (route.startDir === "down") {
+					const jx = ox + start.x;
+					const jy = oy + start.y - 1;
+					const cur = canvas.getChar(jx, jy);
+					const joint = ascii ? "+" : cur === "━" ? "┳" : cur === "─" || cur === "┄" ? "┬" : undefined;
+					if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
+				} else {
+					const jx = ox + start.x - 1;
+					const jy = oy + start.y;
+					const cur = canvas.getChar(jx, jy);
+					const joint = ascii ? "+" : cur === "┃" ? "┣" : cur === "╯" || cur === "┘" || cur === "┛" ? "┴" : cur === "│" || cur === "┆" ? "├" : undefined;
+					if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
+				}
 			}
 			const head = route.arrow.dir === "up" ? palette.icons.arrow.up : palette.icons.arrow.right;
 			canvas.setCell(ox + route.arrow.x, oy + route.arrow.y, head, style);
@@ -293,10 +335,16 @@ export function drawWorkflowGraph(
 				canvas.setCell(ox + route.label.x, oy + route.label.y, glyph, style);
 			}
 			if (route.loopLabel) {
-				const bound = edge.max !== undefined ? `${edge.runs}/${edge.max}` : `×${edge.runs}`;
-				const text = ` ${ascii ? "@" : "↺"} ${bound} `;
-				const lx = ox + route.loopLabel.x - Math.floor(text.length / 2);
-				canvas.drawText(lx, oy + route.loopLabel.y, text, style, text.length, false, ascii);
+				const bound = edge.max !== undefined ? `${edge.runs}/${edge.max}` : `${ascii ? "x" : "×"}${edge.runs}`;
+				const lanePts = route.points.filter((p) => p.y === route.loopLabel!.y);
+				const span = lanePts.length >= 2 ? Math.abs(lanePts[0]!.x - lanePts[lanePts.length - 1]!.x) - 1 : 99;
+				const full = ` ${ascii ? "@" : "↺"} ${bound} `;
+				const tight = `${ascii ? "@" : "↺"}${bound}`;
+				const text = full.length <= span ? full : tight.length <= span ? tight : "";
+				if (text) {
+					const lx = ox + route.loopLabel.x - Math.floor(text.length / 2);
+					canvas.drawText(lx, oy + route.loopLabel.y, text, style, text.length, false, ascii);
+				}
 			}
 			const target = nodeById.get(edge.to);
 			if (opts.motion && !route.back && edge.token === "fired" && target?.state === "running") {

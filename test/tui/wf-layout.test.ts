@@ -50,19 +50,43 @@ describe("workflow graph layout", () => {
 		}
 	});
 
-	it("sends loop edges through a lane under the graph and labels pass/fail edges", () => {
+	it("attaches loop edges to bottom borders under the spanned layers and labels pass/fail edges", () => {
 		const wf = sampleWorkflow();
 		const layout = layoutWorkflowGraph(wf, "card");
 		const loop = layout.routes.find((r) => r.back)!;
-		const bottom = Math.max(...[...layout.boxes.values()].map((b) => b.y + b.h));
-		expect(loop.loopLabel?.y).toBe(bottom);
-		expect(layout.height).toBe(bottom + 1);
 		const impl = layout.boxes.get("impl")!;
-		expect(loop.arrow).toEqual({ x: impl.x - 1, y: impl.y + impl.h - 1, dir: "right" });
-		expect(loop.label).toBeDefined();
+		const review = layout.boxes.get("review")!;
+		// Both impl and review are bottom-most in their layers, so the loop drops under them and points up into impl.
+		expect(loop.startDir).toBe("down");
+		expect(loop.arrow).toEqual({ x: impl.x + Math.floor(impl.w / 2), y: impl.y + impl.h, dir: "up" });
+		expect(loop.loopLabel?.y).toBe(impl.y + impl.h + 1);
+		expect(loop.label).toEqual({ x: review.x + Math.floor(review.w / 2) + 1, y: review.y + review.h });
 		const passRoute = layout.routes.find((r) => wf.edges[r.edge]!.when === "pass")!;
 		expect(passRoute.label).toEqual({ x: passRoute.arrow.x - 1, y: passRoute.arrow.y });
 		expect(layout.routes.find((r) => wf.edges[r.edge]!.when === "always")!.label).toBeUndefined();
+	});
+
+	it("falls back to side gutters when a loop endpoint has another node beneath it in the same layer", () => {
+		const wf = sampleWorkflow({
+			nodes: [wfNode("a1"), wfNode("a2"), wfNode("b1"), wfNode("b2")],
+			edges: [
+				wfEdge("a1", "b1"),
+				wfEdge("a2", "b2"),
+				wfEdge("b1", "a1", { when: "fail", back: true, max: 2 }),
+			],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		const loop = layout.routes.find((r) => r.back)!;
+		const a1 = layout.boxes.get("a1")!;
+		expect(loop.startDir).toBe("right");
+		expect(loop.arrow).toEqual({ x: a1.x - 1, y: a1.y + a1.h - 1, dir: "right" });
+		// Verify the side-routed loop still avoids every card.
+		for (let i = 1; i < loop.points.length; i += 1) {
+			const p = loop.points[i - 1]!;
+			const q = loop.points[i]!;
+			const seg = { x: Math.min(p.x, q.x), y: Math.min(p.y, q.y), w: Math.abs(p.x - q.x) + 1, h: Math.abs(p.y - q.y) + 1 };
+			for (const box of layout.boxes.values()) expect(rectsOverlap(seg, box)).toBe(false);
+		}
 	});
 
 	it("inserts waypoints for long edges so they bypass intermediate layers", () => {
