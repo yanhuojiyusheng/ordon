@@ -164,7 +164,7 @@ export function createDeliverTool(
 			const closureNote =
 				role === "explorer"
 					? "Your explorer task will auto-close; end this turn now."
-					: "Awaiting superior acceptance, after which finish_task closes it (the related plan is archived automatically; if no other task is in flight, end this turn now).";
+					: "Awaiting superior acceptance, after which finish_wf closes it (the related plan is archived automatically; if no other task is in flight, end this turn now).";
 
 			// Real rack run: the host is the only authority on persistence and on the version sequence.
 			// The member is told "Delivered vN" only after the deliverable file **and** the ledger pointer are both committed, and `vN` is the host's authoritative number.
@@ -185,7 +185,7 @@ export function createDeliverTool(
 							content: [
 								{
 									type: "text" as const,
-									text: `${reply.text}\n\nFor deliver specifically: this deliverable for task ${taskId} may already be persisted. Check its current version/state (get_task) before resubmitting; if you do resubmit the identical body, the host recognizes it and returns the original version instead of writing a second one.`,
+									text: `${reply.text}\n\nFor deliver specifically: this deliverable for task ${taskId} may already be persisted. Check its current version/state (get_wf) before resubmitting; if you do resubmit the identical body, the host recognizes it and returns the original version instead of writing a second one.`,
 								},
 							],
 							details: { status: "unknown" as const, ok: false as const, requestId },
@@ -207,7 +207,7 @@ export function createDeliverTool(
 						? ` Note: the host's authoritative version is v${version}, not v${expectedVersion} (your ledger view was stale); the stored file carries v${version}.`
 						: "";
 				const replayNote = reply.details?.replayed
-					? " Note: this exact body was already committed as the current deliverable, so it was recognized as a retry of an ambiguous earlier submission and nothing was rewritten; check get_task before sending a new version."
+					? " Note: this exact body was already committed as the current deliverable, so it was recognized as a retry of an ambiguous earlier submission and nothing was rewritten; check get_wf before sending a new version."
 					: "";
 				const deliveryMode = inline
 					? "shown inline in the superior's receipt"
@@ -255,7 +255,7 @@ export function createDeliverTool(
 				content: [
 					{
 						type: "text",
-						text: `Submitted for task ${taskId} (${checked.bodyChars} chars, ${deliveryMode}). No version can be recorded on this path (no host callback), so treat the result as unconfirmed and check the task state with get_task before resubmitting. ${closureNote}`,
+						text: `Submitted for task ${taskId} (${checked.bodyChars} chars, ${deliveryMode}). No version can be recorded on this path (no host callback), so treat the result as unconfirmed and check the task state with get_wf before resubmitting. ${closureNote}`,
 					},
 				],
 				details: {

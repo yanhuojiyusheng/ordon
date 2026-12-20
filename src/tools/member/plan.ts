@@ -200,7 +200,7 @@ export function createMemberPlanTool(
 							content: [
 								{
 									type: "text" as const,
-									text: `${reply.text}\n\nFor plan specifically: this update for task ${targetTaskId} may already have been applied. Check the current plan (get_task) before retrying; do not resend an advance blindly.`,
+									text: `${reply.text}\n\nFor plan specifically: this update for task ${targetTaskId} may already have been applied. Check the current plan (get_wf) before retrying; do not resend an advance blindly.`,
 								},
 							],
 							details: { status: "unknown" as const, ok: false as const, requestId },

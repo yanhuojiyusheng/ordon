@@ -47,6 +47,12 @@ it("pending_review v1 retry keeps expectedVersion at the committed version and n
 		expectedVersion: 1,
 	});
 	expect(result.details).toMatchObject({ status: "delivered", taskId: "t-1", version: 1, replayed: true });
+	const resultText = textOf(result);
+	expect(resultText).toContain("check get_wf before sending a new version");
+	expect(resultText).toContain("finish_wf closes it");
+	expect(resultText, "replay guidance must not reference removed tools").not.toMatch(
+		/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/,
+	);
 });
 
 it("a real rework still requires reworkResponse and sends expectedVersion 2", async () => {

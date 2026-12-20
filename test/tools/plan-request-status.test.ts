@@ -36,6 +36,10 @@ it("plan keeps status=unknown and requestId when the host RPC outcome is unknown
 	expect(String(result.details.requestId)).toMatch(/^plan-/);
 	expect(textOf(result), "the reply text is preserved").toContain("outcome is unknown");
 	expect(textOf(result), "and the model is told to verify before retrying an advance").toContain("may already have been applied");
+	expect(textOf(result)).toContain("Check the current plan (get_wf) before retrying");
+	expect(textOf(result), "plan recovery hints must not reference removed tools").not.toMatch(
+		/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/,
+	);
 });
 
 it("plan preserves not-sent text and requestId as an explicit error", async () => {

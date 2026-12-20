@@ -575,6 +575,10 @@ it("deliver tool: an aborted in-flight RPC reads as outcome-unknown (check state
 	expect(abortedText).toContain("outcome is unknown");
 	expect(abortedText).toContain("Check the task state first instead of retrying directly");
 	expect(abortedText).toContain("the host recognizes it and returns the original version");
+	expect(abortedText).toContain("Check its current version/state (get_wf) before resubmitting");
+	expect(abortedText, "recovery hints must not reference removed tools").not.toMatch(
+		/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/,
+	);
 	expect(delivered, "the delivered callback must not fire when the outcome is unknown").toHaveLength(0);
 
 	const notSent = await tool.execute("c2", { summary: "verdict" }, undefined, undefined, TOOL_CTX);
@@ -615,6 +619,11 @@ it("deliver: the real member_rpc deliver seals the closing turn through the seal
 	if (!deliver) throw new Error("the worker must expose deliver");
 	const committed = await deliver.execute("d-seal", { taskId: "t-seal", summary: "sealed" }, undefined, undefined, TOOL_CTX);
 	expect(committed.details, toolText(committed)).toMatchObject({ status: "delivered", taskId: "t-seal", version: 1 });
+	const committedText = toolText(committed);
+	expect(committedText).toContain("finish_wf closes it");
+	expect(committedText, "closure guidance must not reference removed tools").not.toMatch(
+		/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/,
+	);
 	expect(seals, "a committed deliver must seal the closing turn").toEqual(["t-seal"]);
 
 	// A refusal persisted nothing, so the turn stays open (the member may refresh the ledger and deliver again).
@@ -668,6 +677,12 @@ it("deliver: returns terminate=true only when onDelivered seals the sole remaini
 	);
 	const legacyRes = await legacyDeliver.execute("d-term-3", { taskId: "t-leg", summary: "submitted" }, undefined, undefined, TOOL_CTX);
 	expect((legacyRes as { terminate?: boolean }).terminate, "legacy emit path also terminates when sealed").toBe(true);
+	const legacyText = toolText(legacyRes);
+	expect(legacyText).toContain("check the task state with get_wf before resubmitting");
+	expect(legacyText).toContain("finish_wf closes it");
+	expect(legacyText, "legacy submission guidance must not reference removed tools").not.toMatch(
+		/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/,
+	);
 
 	const failDeliver = createDeliverTool(
 		1,
