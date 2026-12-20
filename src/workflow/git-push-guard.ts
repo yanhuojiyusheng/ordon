@@ -53,8 +53,18 @@ const LITERAL_ESCAPED_DOLLAR_MARK = "\u0003";
 const PROCESS_SUBSTITUTION_MARK = "\u0004";
 /** Internal marker for an unknown word supplied by `xargs` stdin or an `-I` placeholder. */
 const XARGS_UNKNOWN_MARK = "\u0005";
-/** Internal prefix marking a token that contains an unquoted (or double-quoted) variable expansion. */
+/** Internal prefix marking a token that contains an unquoted variable expansion (may undergo IFS word splitting). */
 const UNQUOTED_VAR_MARK = "\u0006";
+/** Internal prefix marking a token that contains only double-quoted variable expansion(s) (cannot word-split). */
+const QUOTED_VAR_MARK = "\u0007";
+
+function hasAnyVarMark(token: string): boolean {
+	return token.includes(UNQUOTED_VAR_MARK) || token.includes(QUOTED_VAR_MARK);
+}
+
+function stripVarMarks(token: string): string {
+	return token.replaceAll(UNQUOTED_VAR_MARK, "").replaceAll(QUOTED_VAR_MARK, "");
+}
 
 /** git global options that consume a following value (or an attached `=`/glued short-option value). */
 const GIT_GLOBAL_VALUE_OPTIONS = new Set([
@@ -443,14 +453,17 @@ function tokenizeSegment(segment: string): string[] {
 	const tokens: string[] = [];
 	let current = "";
 	let inToken = false;
-	let tokenHasVar = false;
+	let tokenHasUnquotedVar = false;
+	let tokenHasQuotedVar = false;
 	let quote = 0;
 	const flushToken = (): void => {
 		if (!inToken) return;
-		tokens.push(tokenHasVar ? `${UNQUOTED_VAR_MARK}${current}` : current);
+		const prefix = tokenHasUnquotedVar ? UNQUOTED_VAR_MARK : tokenHasQuotedVar ? QUOTED_VAR_MARK : "";
+		tokens.push(prefix ? `${prefix}${current}` : current);
 		current = "";
 		inToken = false;
-		tokenHasVar = false;
+		tokenHasUnquotedVar = false;
+		tokenHasQuotedVar = false;
 	};
 	for (let i = 0; i < segment.length; i++) {
 		const ch = segment[i]!;
@@ -475,7 +488,7 @@ function tokenizeSegment(segment: string): string[] {
 			}
 			if (ch === '"') quote = 0;
 			else {
-				if (ch === "$" && isVariableExpansionStart(segment, i)) tokenHasVar = true;
+				if (ch === "$" && isVariableExpansionStart(segment, i)) tokenHasQuotedVar = true;
 				current += ch;
 			}
 			continue;
@@ -503,7 +516,7 @@ function tokenizeSegment(segment: string): string[] {
 				i = ifsEnd;
 				continue;
 			}
-			if (isVariableExpansionStart(segment, i)) tokenHasVar = true;
+			if (isVariableExpansionStart(segment, i)) tokenHasUnquotedVar = true;
 		}
 		if (ch === "\\") {
 			if (next === undefined) break;
@@ -536,7 +549,8 @@ function tokenizeSegment(segment: string): string[] {
 				tokens.push(current + op);
 				current = "";
 				inToken = false;
-				tokenHasVar = false;
+				tokenHasUnquotedVar = false;
+				tokenHasQuotedVar = false;
 			} else {
 				flushToken();
 				tokens.push(op);
@@ -583,6 +597,16 @@ function isPwshCommandOption(option: string): boolean {
 	return option.length >= 1 && "command".startsWith(option);
 }
 
+/** PowerShell valueless switches (case-insensitive prefixes: `-nop`..`-noprofile`, `-noe`..`-noexit`, `-nol`..`-nologo`, `-noni`..`-noninteractive`). */
+function isPwshFlagOption(option: string): boolean {
+	return (
+		(option.length >= 3 && "noprofile".startsWith(option)) ||
+		(option.length >= 3 && "noexit".startsWith(option)) ||
+		(option.length >= 3 && "nologo".startsWith(option)) ||
+		(option.length >= 4 && "noninteractive".startsWith(option))
+	);
+}
+
 /** PowerShell value-taking options (`-ExecutionPolicy`, `-WindowStyle`, `-WorkingDirectory`, ...), case-insensitive prefixes. */
 function isPwshValueOption(option: string): boolean {
 	return (
@@ -597,7 +621,7 @@ function isPwshValueOption(option: string): boolean {
 		(option.length >= 3 && "inputformat".startsWith(option)) ||
 		option === "o" ||
 		option === "of" ||
-		(option.length >= 3 && "outputformat".startsWith(option)) ||
+		(option.length >= 2 && "outputformat".startsWith(option)) ||
 		(option.length >= 3 && "settingsfile".startsWith(option)) ||
 		option === "cus" ||
 		(option.length >= 4 && "custompipename".startsWith(option)) ||
@@ -607,26 +631,70 @@ function isPwshValueOption(option: string): boolean {
 }
 
 /**
- * Whether `pwsh`/`powershell` reads its command payload from stdin (`-Command -` / `-c -`), hiding any payload from
- * static inspection; such invocations fail closed.
+ * Inspect a `pwsh`/`powershell` invocation: strip redirections, parse PowerShell options (including `-Command:<payload>`
+ * and `-Command -` stdin mode), inspect command payloads recursively, and fail closed when reading stdin.
  */
-function pwshReadsCommandFromStdin(rest: readonly string[]): boolean {
-	for (let i = 0; i < rest.length; i++) {
-		const word = rest[i]!;
-		if (word === "--") return false;
-		if (!word.startsWith("-") || word === "-") return false;
-		const body = word.slice(1);
-		const colon = body.indexOf(":");
-		const option = (colon >= 0 ? body.slice(0, colon) : body).toLowerCase();
-		const attached = colon >= 0 ? body.slice(colon + 1) : undefined;
-		if (isPwshCommandOption(option)) {
-			if (attached !== undefined) return attached.trim() === "-";
-			return rest[i + 1] === "-";
+function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: number): boolean {
+	const args: string[] = [];
+	let redirectTarget = false;
+	let stdinSource = false;
+	for (const word of rest) {
+		if (redirectTarget) {
+			redirectTarget = false;
+			continue;
 		}
-		if (option.length >= 1 && "file".startsWith(option)) return false;
-		if (isPwshValueOption(option) && attached === undefined) i += 1;
+		if (STDIN_SCRIPT_PATHS.test(word)) {
+			stdinSource = true;
+			continue;
+		}
+		if (/^\d*[<>]/.test(word)) {
+			if (word.includes("<")) stdinSource = true;
+			redirectTarget = /^\d*[<>]+$/.test(word);
+			continue;
+		}
+		args.push(word);
 	}
-	return false;
+	let scriptOperand = false;
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const word = args[i]!;
+		if (!word) continue;
+		if (!optionsDone && word === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && word.startsWith("-") && word.length > 1) {
+			const body = stripVarMarks(word).slice(1);
+			const colon = body.indexOf(":");
+			const option = (colon >= 0 ? body.slice(0, colon) : body).toLowerCase();
+			const attached = colon >= 0 ? body.slice(colon + 1) : undefined;
+			if (isPwshCommandOption(option)) {
+				const tail = args.slice(i + 1);
+				const parts = attached !== undefined ? [attached, ...tail] : tail;
+				if (parts.some((p) => p.includes(XARGS_UNKNOWN_MARK) || p.includes(PROCESS_SUBSTITUTION_MARK))) return true;
+				const payload = parts.map(stripVarMarks).filter((part) => part.length > 0).join(" ");
+				if (payload.trim() === "-") return true;
+				if (!payload) return false;
+				return commandContainsGitPush(payload, depth + 1);
+			}
+			if (option.length >= 1 && "file".startsWith(option)) {
+				const fileArg = attached ?? args[i + 1];
+				if (fileArg && (fileArg.includes(XARGS_UNKNOWN_MARK) || fileArg.includes(PROCESS_SUBSTITUTION_MARK))) return true;
+				return false;
+			}
+			if (isPwshFlagOption(option)) continue;
+			if (isPwshValueOption(option)) {
+				if (attached === undefined) i += 1;
+				continue;
+			}
+			continue;
+		}
+		optionsDone = true;
+		if (word.includes(XARGS_UNKNOWN_MARK) || word.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+		scriptOperand = true;
+		break;
+	}
+	return !scriptOperand && (stdinSource || pipedIn);
 }
 
 /** Whether a token looks like the `-c`/`+c` flag or a combined short flag containing `c` (e.g. `-lc`, `+lc`). */
@@ -642,7 +710,7 @@ function isShellStdinFlag(token: string): boolean {
 /** Quote shell tokens so re-scanning them yields the same simple-command words. */
 function joinShellTokens(tokens: readonly string[]): string {
 	return tokens
-		.map((token) => token.replaceAll(UNQUOTED_VAR_MARK, ""))
+		.map((token) => stripVarMarks(token))
 		.map((token) => `'${token.replace(/'/g, "'\\''")}'`)
 		.join(" ");
 }
@@ -899,41 +967,65 @@ function gitTokensRunPush(
 	let i = 0;
 	while (i < tokens.length) {
 		const token = tokens[i]!;
+		// Unquoted variable expansion in global option / subcommand position may word-split into `push`.
 		if (token.includes(UNQUOTED_VAR_MARK)) return true;
-		if (token === "--") {
+		const hasQuotedVar = token.includes(QUOTED_VAR_MARK);
+		const cleanToken = hasQuotedVar ? stripVarMarks(token) : token;
+		if (cleanToken === "--") {
 			i += 1;
 			break;
 		}
-		if (!token.startsWith("-") || token === "-") break;
-		const eq = token.indexOf("=");
-		const name = eq >= 0 ? token.slice(0, eq) : token;
+		if (!cleanToken.startsWith("-") || cleanToken === "-") break;
+		const eq = cleanToken.indexOf("=");
+		const name = eq >= 0 ? cleanToken.slice(0, eq) : cleanToken;
 		if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
-			const value = eq >= 0 ? token.slice(eq + 1) : tokens[i + 1];
-			if (value !== undefined && value.includes(UNQUOTED_VAR_MARK)) {
-				const unmarked = value.replaceAll(UNQUOTED_VAR_MARK, "");
-				// An expanded value could split into extra words; only an inline alias body carries its own text for the
-				// normal alias analysis below (otherwise fail closed).
-				if (name === "-c" && /^alias\.[A-Za-z][A-Za-z0-9-]*=/i.test(unmarked)) {
-					const outsideSingleQuotes = unmarked.replace(/'[^']*'/g, "");
-					if (!/[\$`]/.test(outsideSingleQuotes)) recordInlineGitAlias(aliases, unmarked);
-					else return true;
-				} else return true;
+			// A quoted variable inside the flag name itself (e.g. `git "$GLOBAL"`) never matches GIT_GLOBAL_VALUE_OPTIONS.
+			const value = eq >= 0 ? (hasQuotedVar ? `${QUOTED_VAR_MARK}${cleanToken.slice(eq + 1)}` : cleanToken.slice(eq + 1)) : tokens[i + 1];
+			if (value !== undefined && hasAnyVarMark(value)) {
+				const unmarked = stripVarMarks(value);
+				const unquoted = value.includes(UNQUOTED_VAR_MARK);
+				if (name === "-c") {
+					// `-c` values can define aliases; keep only inline alias definitions whose body has no `$`/backtick outside single quotes.
+					if (/^alias\.[A-Za-z][A-Za-z0-9-]*=/i.test(unmarked)) {
+						const outsideSingleQuotes = unmarked.replace(/'[^']*'/g, "");
+						if (!/[\$`]/.test(outsideSingleQuotes)) recordInlineGitAlias(aliases, unmarked);
+						else return true;
+					} else return true;
+				} else if (unquoted) {
+					// Unquoted option values (`git -C $DIR status`) can word-split into a subcommand; fail closed.
+					return true;
+				}
+				// Double-quoted non-`-c` option values (`git -C "$DIR" status`, `git --git-dir="$DIR" status`,
+				// `git --work-tree="${DIR}" log`) cannot word-split or define git aliases, so consume them safely.
 			} else if (name === "-c" && value !== undefined) recordInlineGitAlias(aliases, value);
 			i += eq >= 0 ? 1 : 2;
 			continue;
 		}
-		if (GIT_GLOBAL_ATTACHED_PREFIXES.some((prefix) => token.startsWith(prefix) && token.length > prefix.length)) {
-			if (token.startsWith("-c")) recordInlineGitAlias(aliases, token.slice(2));
+		if (GIT_GLOBAL_ATTACHED_PREFIXES.some((prefix) => cleanToken.startsWith(prefix) && cleanToken.length > prefix.length)) {
+			if (cleanToken.startsWith("-c")) {
+				if (hasQuotedVar) {
+					const unmarked = cleanToken.slice(2);
+					if (/^alias\.[A-Za-z][A-Za-z0-9-]*=/i.test(unmarked)) {
+						const outsideSingleQuotes = unmarked.replace(/'[^']*'/g, "");
+						if (!/[\$`]/.test(outsideSingleQuotes)) recordInlineGitAlias(aliases, unmarked);
+						else return true;
+					} else return true;
+				} else {
+					recordInlineGitAlias(aliases, cleanToken.slice(2));
+				}
+			}
 			i += 1;
 			continue;
 		}
+		// Any other flag token containing a quoted variable (`git "$GLOBAL" status`) could resolve to `-c ...` or a subcommand.
+		if (hasQuotedVar) return true;
 		// Every other global option is a no-value flag (`--no-pager`, `--bare`, `-p`, ...); skip it alone.
 		i += 1;
 	}
 	const subcommand = tokens[i];
 	if (subcommand === undefined) return false;
 	if (
-		subcommand.includes(UNQUOTED_VAR_MARK) ||
+		hasAnyVarMark(subcommand) ||
 		subcommand.includes(XARGS_UNKNOWN_MARK) ||
 		subcommand.includes(PROCESS_SUBSTITUTION_MARK)
 	) {
@@ -972,7 +1064,7 @@ function splitRedirectGlueTokens(rawTokens: readonly string[]): string[] {
 			continue;
 		}
 		const base = commandBasename(glue[1]);
-		if (!isShellExecutable(glue[1]) && base !== "git" && !WRAPPER_NAMES.has(base)) {
+		if (!isShellExecutable(glue[1]) && !isPwshExecutable(glue[1]) && base !== "git" && !WRAPPER_NAMES.has(base)) {
 			out.push(token);
 			continue;
 		}
@@ -1254,7 +1346,7 @@ function knownLauncherRunsGitPush(base: string, rest: readonly string[], depth: 
 
 /** Whether an argument token could itself be a command head worth re-testing from its word start. */
 function isPotentialInnerHead(word: string): boolean {
-	if (word.startsWith(UNQUOTED_VAR_MARK)) return true;
+	if (hasAnyVarMark(word)) return true;
 	const base = commandBasename(word);
 	return (
 		base === "git" ||
@@ -1755,16 +1847,20 @@ function tokensRunGitPush(
 		break;
 	}
 
-	const commandWord = tokens[i];
-	if (commandWord === undefined) return false;
-	if (commandWord.startsWith(UNQUOTED_VAR_MARK)) {
-		// An unquoted variable in command-head position could expand to `git`; fail closed only when
-		// the trailing words look like a git invocation (`$BIN push`, `$BIN -C . push`) so ordinary
-		// commands like `$BIN --version` stay allowed.
+	const rawCommandWord = tokens[i];
+	if (rawCommandWord === undefined) return false;
+	const commandWord = stripVarMarks(rawCommandWord);
+	if (
+		rawCommandWord.includes(UNQUOTED_VAR_MARK) ||
+		(rawCommandWord.includes(QUOTED_VAR_MARK) && commandBasename(commandWord).includes("$"))
+	) {
+		// An unquoted variable or variable basename in command-head position could expand to `git`; fail closed only
+		// when the trailing words look like a git invocation (`$BIN push`, `"$BIN" -C . push`) so ordinary commands
+		// like `$BIN --version` or `"$HOME/bin/rg" push` stay allowed.
 		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
 	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-	if (isPwshExecutable(commandWord) && pwshReadsCommandFromStdin(tokens.slice(i + 1))) return true;
+	if (isPwshExecutable(commandWord)) return pwshRunsGitPush(tokens.slice(i + 1), pipedIn, depth);
 	if (isShellExecutable(commandWord)) {
 		const rest = tokens.slice(i + 1);
 		// `-c` is a flag, not a value option: the command string is the first non-option operand after
