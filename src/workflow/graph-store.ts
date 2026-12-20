@@ -406,6 +406,98 @@ export function appendWorkflowHistory(
 	});
 }
 
+const VALID_HISTORY_STATUSES = new Set<string>(["completed", "cancelled"]);
+const VALID_ROUND_STATUSES = new Set<string>(["awaiting_settlement", "blocked", "completed", "cancelled"]);
+const VALID_EDGE_TOKENS = new Set<string>(["none", "fired", "skipped"]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function isValidHistoryNodeSummary(raw: unknown): boolean {
+	if (!isPlainObject(raw)) return false;
+	if (typeof raw.id !== "string" || !raw.id.trim()) return false;
+	if (typeof raw.kind !== "string" || !VALID_KINDS.has(raw.kind)) return false;
+	if (typeof raw.state !== "string" || !VALID_STATES.has(raw.state)) return false;
+	if (!isFiniteNumber(raw.activations)) return false;
+	if (raw.assignedMember !== undefined && typeof raw.assignedMember !== "string") return false;
+	if (raw.taskId !== undefined && typeof raw.taskId !== "string") return false;
+	if (
+		raw.historyTaskIds !== undefined &&
+		(!Array.isArray(raw.historyTaskIds) || !raw.historyTaskIds.every((id) => typeof id === "string"))
+	) {
+		return false;
+	}
+	if (raw.verdict !== undefined && raw.verdict !== "pass" && raw.verdict !== "fail") return false;
+	if (raw.outputSummary !== undefined && typeof raw.outputSummary !== "string") return false;
+	if (raw.outputPath !== undefined && typeof raw.outputPath !== "string") return false;
+	return true;
+}
+
+function isValidRoundArchive(raw: unknown): boolean {
+	if (!isPlainObject(raw)) return false;
+	if (!isFiniteNumber(raw.round) || !isFiniteNumber(raw.startedAt) || !isFiniteNumber(raw.endedAt)) return false;
+	if (typeof raw.status !== "string" || !VALID_ROUND_STATUSES.has(raw.status)) return false;
+	return Array.isArray(raw.nodeSummary) && raw.nodeSummary.every(isValidHistoryNodeSummary);
+}
+
+function isValidArchivedTopology(raw: unknown): boolean {
+	if (!isPlainObject(raw)) return false;
+	if (!Array.isArray(raw.entryNodes) || !raw.entryNodes.every((n) => typeof n === "string")) return false;
+	if (!Array.isArray(raw.outputNodes) || !raw.outputNodes.every((n) => typeof n === "string")) return false;
+	if (!isPlainObject(raw.nodes)) return false;
+	for (const node of Object.values(raw.nodes)) {
+		if (!isPlainObject(node)) return false;
+		if (node.target !== undefined && typeof node.target !== "string") return false;
+		if (node.title !== undefined && typeof node.title !== "string") return false;
+		if (node.readOnly !== undefined && typeof node.readOnly !== "boolean") return false;
+		if (node.run !== undefined && (!Array.isArray(node.run) || !node.run.every((c) => typeof c === "string"))) return false;
+	}
+	if (!Array.isArray(raw.edges)) return false;
+	for (const edge of raw.edges) {
+		if (!isPlainObject(edge)) return false;
+		if (typeof edge.from !== "string" || typeof edge.to !== "string") return false;
+		if (typeof edge.when !== "string" || !VALID_OUTCOMES.has(edge.when)) return false;
+		if (typeof edge.back !== "boolean") return false;
+		if (edge.max !== undefined && !isFiniteNumber(edge.max)) return false;
+		if (edge.ref !== undefined && typeof edge.ref !== "string") return false;
+		if (edge.token !== undefined && (typeof edge.token !== "string" || !VALID_EDGE_TOKENS.has(edge.token))) return false;
+		if (edge.runs !== undefined && !isFiniteNumber(edge.runs)) return false;
+	}
+	return true;
+}
+
+function isWorkflowHistoryRecord(raw: unknown): raw is GraphWorkflowHistoryRecord {
+	if (!isPlainObject(raw)) return false;
+	if (raw.version !== 3) return false;
+	if (typeof raw.id !== "string" || !raw.id.trim()) return false;
+	if (typeof raw.owner !== "string" || !raw.owner.trim()) return false;
+	if (typeof raw.ownerDepartment !== "string") return false;
+	if (typeof raw.status !== "string" || !VALID_HISTORY_STATUSES.has(raw.status)) return false;
+	for (const key of ["round", "reworkCount", "nodeCount", "edgeCount", "createdAt", "finishedAt"] as const) {
+		if (!isFiniteNumber(raw[key])) return false;
+	}
+	if (!Array.isArray(raw.contributors) || !raw.contributors.every((c) => typeof c === "string")) return false;
+	if (!Array.isArray(raw.nodeSummary) || !raw.nodeSummary.every(isValidHistoryNodeSummary)) return false;
+	if (raw.name !== undefined && typeof raw.name !== "string") return false;
+	if (raw.parentWfId !== undefined && typeof raw.parentWfId !== "string") return false;
+	if (raw.worktreeId !== undefined && typeof raw.worktreeId !== "string") return false;
+	if (raw.reason !== undefined && typeof raw.reason !== "string") return false;
+	if (raw.mergedAt !== undefined && !isFiniteNumber(raw.mergedAt)) return false;
+	if (
+		raw.roundsHistory !== undefined &&
+		(!Array.isArray(raw.roundsHistory) || !raw.roundsHistory.every(isValidRoundArchive))
+	) {
+		return false;
+	}
+	if (raw.topology !== undefined && !isValidArchivedTopology(raw.topology)) return false;
+	return true;
+}
+
 export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">): GraphWorkflowHistoryRecord[] {
 	if (!existsSync(paths.workflowHistory)) return [];
 	try {
@@ -415,8 +507,8 @@ export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">
 			const trimmed = line.trim();
 			if (!trimmed) continue;
 			try {
-				const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
-				if (parsed && typeof parsed.id === "string" && parsed.version === 3) out.push(parsed);
+				const parsed: unknown = JSON.parse(trimmed);
+				if (isWorkflowHistoryRecord(parsed)) out.push(parsed);
 			} catch {
 				// Ignore corrupt JSONL lines.
 			}

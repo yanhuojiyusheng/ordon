@@ -14,6 +14,7 @@ import type { StewardPaths } from "../src/project/paths.ts";
 import type { GraphWorkflowRecord } from "../src/workflow/graph-model.ts";
 import {
 	mutateWorkflowLedger,
+	readWorkflowHistory,
 	readWorkflowLedger,
 	workflowLedgerReadFault,
 	WorkflowLedgerCorruptError,
@@ -373,6 +374,51 @@ it("a member deliver event on a workflow task degrades instead of throwing on a 
 	expect(warnCalls, "deliver must still warn about the corrupt ledger").toBe(1);
 	expect(sha256(paths.workflows), "deliver must not overwrite the corrupt ledger").toBe(before);
 	expect(readFileSync(paths.workflows, "utf8")).toBe(corrupt);
+});
+
+it("skips malformed workflow-history records instead of accepting partial JSON rows", () => {
+	const { paths } = freshProject("wf-history-corrupt");
+	const base = (id: string): Record<string, unknown> => ({
+		version: 3,
+		id,
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		status: "completed",
+		nodeCount: 1,
+		edgeCount: 0,
+		createdAt: 1,
+		finishedAt: 2,
+		nodeSummary: [{ id: "step", kind: "agent", state: "done", activations: 1 }],
+	});
+	const without = (id: string, key: string): Record<string, unknown> => {
+		const rec = base(id);
+		delete rec[key];
+		return rec;
+	};
+	const lines = [
+		JSON.stringify(base("wf-valid-1")),
+		JSON.stringify({ version: 3, id: "wf-missing-node-summary", status: "completed" }),
+		JSON.stringify({ ...base("wf-node-summary-not-array"), nodeSummary: { id: "step" } }),
+		JSON.stringify({ ...base("wf-invalid-node-summary"), nodeSummary: [{ id: "step", kind: "bogus", state: "done", activations: 1 }] }),
+		JSON.stringify(without("wf-missing-status", "status")),
+		JSON.stringify({ ...base("wf-invalid-status"), status: "running" }),
+		JSON.stringify(without("wf-missing-owner", "owner")),
+		JSON.stringify({ ...base("wf-owner-wrong-type"), owner: 42 }),
+		JSON.stringify(without("wf-missing-timestamps", "finishedAt")),
+		JSON.stringify({ ...base("wf-invalid-topology"), topology: { entryNodes: [], edges: [] } }),
+		"{broken json",
+		JSON.stringify({ ...base("wf-valid-2"), reason: "legacy record without topology" }),
+	];
+	writeFileSync(paths.workflowHistory, `${lines.join("\n")}\n`);
+
+	const records = readWorkflowHistory(paths);
+	expect(records.map((r) => r.id)).toEqual(["wf-valid-1", "wf-valid-2"]);
+	expect(records[0]?.nodeSummary[0]).toMatchObject({ id: "step", kind: "agent", state: "done", activations: 1 });
+	expect(records[1]?.reason).toBe("legacy record without topology");
+	expect(records[1]?.topology).toBeUndefined();
 });
 
 it("redacts edge.ref credentials on durable ledger writes while keeping ordinary refs and other edge fields intact", () => {
