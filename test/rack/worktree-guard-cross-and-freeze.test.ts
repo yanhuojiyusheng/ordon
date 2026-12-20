@@ -422,4 +422,34 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 		expect(explicit?.reason).toContain("taskId=t-own");
 		expect(explicit?.reason).toContain(`worktree=${ownWt}`);
 	});
+
+	it("handles rsync -t/-m/-o/-g without false positives, blocks tar -f/--file archive writes to foreign paths, and catches gawk inplace.awk", () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-wt-guard-audit-"));
+		const repo = join(root, "repo");
+		const ownWt = join(repo, ".pi", "steward", "teams", "default", "worktrees", "wf-1");
+		mkdirSync(join(repo, "src"), { recursive: true });
+		mkdirSync(ownWt, { recursive: true });
+		try {
+			// rsync -t means --times (not cp's --target-directory): reading from foreign repo into own worktree must be allowed.
+			expect(containsCrossWorktreeWriteCommand(`rsync -rt ${repo}/src ./local`, ownWt, repo)).toBe(false);
+			expect(containsCrossWorktreeWriteCommand(`rsync -avt ${repo}/src ./local`, ownWt, repo)).toBe(false);
+			expect(containsCrossWorktreeWriteCommand(`rsync -t ./local ${repo}/src`, ownWt, repo)).toBe(true);
+			expect(containsCrossWorktreeWriteCommand(`rsync -avt ./local ${repo}/src`, ownWt, repo)).toBe(true);
+
+			// tar archive-creation modes (-c/-r/-u/-A/--create/--append/--update/--delete) write to -f/--file.
+			expect(containsCrossWorktreeWriteCommand(`tar -cf ${repo}/out.tar .`, ownWt, repo)).toBe(true);
+			expect(containsCrossWorktreeWriteCommand(`tar cf ${repo}/out.tar .`, ownWt, repo)).toBe(true);
+			expect(containsCrossWorktreeWriteCommand(`tar --create --file=${repo}/out.tar .`, ownWt, repo)).toBe(true);
+			expect(containsCrossWorktreeWriteCommand(`tar -cf - .`, ownWt, repo)).toBe(false);
+			expect(containsCrossWorktreeWriteCommand(`tar -xf ${repo}/in.tar`, ownWt, repo)).toBe(false);
+			expect(containsCrossWorktreeWriteCommand(`tar -tf ${repo}/in.tar`, ownWt, repo)).toBe(false);
+
+			// gawk -i / --include also accepts inplace.awk and path forms.
+			expect(containsCrossWorktreeWriteCommand(`gawk -i inplace.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(true);
+			expect(containsCrossWorktreeWriteCommand(`gawk --in=/usr/share/awk/inplace.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(true);
+			expect(containsCrossWorktreeWriteCommand(`gawk -i other.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
