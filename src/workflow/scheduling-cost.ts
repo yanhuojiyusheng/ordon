@@ -135,7 +135,7 @@ export interface SchedulingCostInput {
 
 const ACCEPT_MERGE_WORKTREE_ACTIONS = new Set(["merge", "drop", "sync"]);
 const REVIEW_WORKTREE_ACTIONS = new Set(["show", "list"]);
-const PLANNING_TOOLS = new Set(["plan", "update_task", "hire", "fire", "dept", "pool", "workflow", "board", "note", "bg_task"]);
+const PLANNING_TOOLS = new Set(["plan", "update_wf", "update_task", "hire", "fire", "dept", "pool", "workflow", "board", "note", "bg_task"]);
 const EXPLORE_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "powershell"]);
 const DISPATCH_TOOLS = new Set(["talk", "pause", "resume"]);
 const CONTEXT_ONLY_TOOLS = new Set(["wait", "compress", "absorb", "decompress", "search_context", "acp_status", "acp_cache", "acp_rule", "acp_retire", "acp_rewrite"]);
@@ -221,7 +221,7 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	// passive re-anchored turn) counts as a status-injection wake.
 	const isStatusAlertWake = trigger.kind === "receipt" && trigger.from === "tail_alert";
 	const onlyPassiveTools =
-		calls.length === 0 || calls.every((tc) => CONTEXT_ONLY_TOOLS.has(tc.name) || tc.name === "get_task");
+		calls.length === 0 || calls.every((tc) => CONTEXT_ONLY_TOOLS.has(tc.name) || tc.name === "get_wf" || tc.name === "get_task");
 	if (
 		isStatusAlertWake ||
 		(rec.cache?.stewardReanchored === true && onlyPassiveTools && trigger.kind !== "user")
@@ -232,8 +232,8 @@ export function classifyBossTurnCategory(rec: TokenTraceRecord): BossSchedulingC
 	// 6. Reading delivery reports, receipts & task status
 	const hasReportRead =
 		isReportLikeWake ||
-		calls.some((tc) => tc.name === "get_task") ||
-		(trigger.kind === "tool_result" && trigger.from === "get_task");
+		calls.some((tc) => tc.name === "get_wf" || tc.name === "get_task") ||
+		(trigger.kind === "tool_result" && (trigger.from === "get_wf" || trigger.from === "get_task"));
 	if (hasReportRead) return "read_reports";
 
 	// 7. Wait & wake-up cycles

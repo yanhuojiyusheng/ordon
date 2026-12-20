@@ -781,6 +781,82 @@ describe("analyzeSchedulingCost: 8 Boss categories and all 7 KPIs", () => {
 		expect(result.kpis.totalVerifyDurationMs).toBe(5000 + 4500 + 4800);
 	});
 
+	it("classifies current get_wf/update_wf names and keeps legacy get_task/update_task compatibility", () => {
+		const getWf = makeTurn({
+			trigger: { kind: "user", from: "user", inboundChars: 40 },
+			action: { toolCalls: [{ name: "get_wf", argsChars: 40 }] },
+		});
+		const getTask = makeTurn({
+			trigger: { kind: "user", from: "user", inboundChars: 40 },
+			action: { toolCalls: [{ name: "get_task", argsChars: 40 }] },
+		});
+		const getWfTrigger = makeTurn({
+			trigger: { kind: "tool_result", from: "get_wf" },
+			action: { toolCalls: [] },
+		});
+		expect(classifyBossTurnCategory(getWf)).toBe("read_reports");
+		expect(classifyBossTurnCategory(getWfTrigger)).toBe("read_reports");
+		expect(classifyBossTurnCategory(getTask)).toBe("read_reports");
+
+		const reanchoredGetWf = makeTurn({
+			trigger: { kind: "receipt", from: "system" },
+			cache: { stewardReanchored: true },
+			action: { toolCalls: [{ name: "get_wf", argsChars: 40 }] },
+		});
+		const reanchoredGetTask = makeTurn({
+			trigger: { kind: "receipt", from: "system" },
+			cache: { stewardReanchored: true },
+			action: { toolCalls: [{ name: "get_task", argsChars: 40 }] },
+		});
+		expect(classifyBossTurnCategory(reanchoredGetWf)).toBe("status_injection");
+		expect(classifyBossTurnCategory(reanchoredGetTask)).toBe("status_injection");
+
+		const updateWf = makeTurn({
+			trigger: { kind: "tool_result", from: "update_wf" },
+			action: { toolCalls: [{ name: "update_wf", argsChars: 80 }] },
+		});
+		const updateTask = makeTurn({
+			trigger: { kind: "tool_result", from: "update_task" },
+			action: { toolCalls: [{ name: "update_task", argsChars: 80 }] },
+		});
+		expect(classifyBossTurnCategory(updateWf)).toBe("planning");
+		expect(classifyBossTurnCategory(updateTask)).toBe("planning");
+
+		// Existing create_wf/finish_wf branches remain mutually exclusive after adding update_wf.
+		expect(
+			classifyBossTurnCategory(
+				makeTurn({
+					trigger: { kind: "user", from: "user" },
+					action: { toolCalls: [{ name: "create_wf", argsChars: 80, subAction: "boss" }] },
+				}),
+			),
+		).toBe("planning");
+		expect(
+			classifyBossTurnCategory(
+				makeTurn({
+					trigger: { kind: "user", from: "user" },
+					action: { toolCalls: [{ name: "create_wf", argsChars: 80, subAction: "rework" }] },
+				}),
+			),
+		).toBe("diff_review");
+		expect(
+			classifyBossTurnCategory(
+				makeTurn({
+					trigger: { kind: "user", from: "user" },
+					action: { toolCalls: [{ name: "create_wf", argsChars: 80, subAction: "staff" }] },
+				}),
+			),
+		).toBe("dispatch");
+		expect(
+			classifyBossTurnCategory(
+				makeTurn({
+					trigger: { kind: "tool_result", from: "finish_wf" },
+					action: { toolCalls: [{ name: "finish_wf", argsChars: 80 }] },
+				}),
+			),
+		).toBe("accept_merge");
+	});
+
 	it("counts closed tasks from durable history outcome even when metrics status is shadowed", () => {
 		const historyRecord = (
 			taskId: string,
