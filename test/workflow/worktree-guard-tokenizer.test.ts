@@ -122,13 +122,36 @@ it("worktree guard tokenizer: ordinary commands and quoted prose still pass with
 	}
 });
 
-it("worktree guard tokenizer: heredoc bodies are conservatively treated as commands (no heredoc parsing)", () => {
-	// Deliberately conservative: the guard does not parse heredoc bodies, so a line that looks like a protected command is
-	// blocked even when bash would only feed it to `cat`. Keep this documented instead of silently allowing heredoc smuggling.
-	expect(containsGitStashCommand("cat <<'EOF'\ngit stash\nEOF"), "a stash-looking heredoc body stays blocked by design").toBe(true);
-	expect(containsWorktreeDepInstallCommand("cat <<EOF\npnpm install\nEOF"), "an install-looking heredoc body stays blocked by design").toBe(true);
-	expect(containsWorktreeNodeModulesSymlinkCommand("cat <<EOF\nl'n' -s /repo/node_modules node_modules\nEOF"), "a symlink-looking heredoc body stays blocked by design").toBe(true);
-	expect(containsGitStashCommand("cat <<'EOF'\npnpm check\nEOF"), "a harmless heredoc body is not false-blocked").toBe(false);
+it("worktree guard tokenizer: skips heredoc bodies while preserving unquoted substitutions and stdin-shell fail-closed", () => {
+	// Quoted heredoc bodies are literal data (zero expansion), so probe scripts mentioning protected commands stay allowed.
+	expect(containsGitStashCommand("cat <<'EOF'\ngit stash\nEOF"), "quoted heredoc body is data, not a command").toBe(false);
+	expect(containsGitStashCommand('cat <<"EOF"\ngit stash\nEOF'), "double-quoted heredoc delimiter skips body").toBe(false);
+	expect(containsGitStashCommand("cat <<\\EOF\ngit stash\nEOF"), "escaped heredoc delimiter skips body").toBe(false);
+	expect(containsGitStashCommand("cat <<-'EOF'\n\tgit stash\n\tEOF"), "tab-stripped quoted heredoc skips body").toBe(false);
+	expect(containsWorktreeDepInstallCommand("cat <<EOF\npnpm install\nEOF"), "unquoted heredoc plain line is data").toBe(false);
+	expect(
+		containsWorktreeNodeModulesSymlinkCommand("cat <<'EOF'\nln -s /repo/node_modules node_modules\nEOF"),
+		"quoted heredoc symlink text is data",
+	).toBe(false);
+	expect(containsGitStashCommand("cat <<'EOF' # trailing comment\ngit stash\nEOF"), "trailing comment after heredoc opener still consumes body").toBe(false);
+	expect(containsGitStashCommand("cat <<'EOF'\n$(git stash)\nEOF"), "quoted heredoc does not expand substitutions").toBe(false);
+
+	// Unquoted heredoc bodies still expand `$(...)` and backticks, even inside single/double quotes.
+	expect(containsGitStashCommand("cat <<EOF\n$(git stash)\nEOF"), "unquoted heredoc $() substitution stays blocked").toBe(true);
+	expect(containsGitStashCommand("cat <<EOF\n'$(git stash)'\nEOF"), "quotes inside unquoted heredoc do not suppress $()").toBe(true);
+	expect(containsWorktreeDepInstallCommand("cat <<EOF\n`pnpm install`\nEOF"), "unquoted heredoc backtick substitution stays blocked").toBe(true);
+	expect(containsGitStashCommand("cat <<-EOF\n\t$(git stash)\n\tEOF"), "tab-stripped unquoted heredoc substitution stays blocked").toBe(true);
+	expect(containsGitStashCommand("cat <<EOF\n\\$(git stash)\nEOF"), "escaped \\$() in unquoted heredoc stays allowed").toBe(false);
+
+	// Commands after the heredoc or on the same opener line are still inspected.
+	expect(containsGitStashCommand("cat <<'EOF'\nok\nEOF\ngit stash"), "command after heredoc stays blocked").toBe(true);
+	expect(containsGitStashCommand("cat <<'EOF' && git stash\nok\nEOF"), "command chained on heredoc opener line stays blocked").toBe(true);
+
+	// Shells reading stdin via heredoc (including `<<-` with space or glue) continue to fail closed.
+	expect(containsGitStashCommand("sh <<'EOF'\ngit stash\nEOF"), "stdin-fed sh heredoc fails closed").toBe(true);
+	expect(containsGitStashCommand("sh <<- EOF\n\tgit stash\n\tEOF"), "stdin-fed sh <<- EOF heredoc fails closed").toBe(true);
+	expect(containsGitStashCommand("bash<<-EOF\n\tgit stash\n\tEOF"), "stdin-fed glued bash<<-EOF fails closed").toBe(true);
+	expect(containsGitStashCommand("cat <<'EOF' | sh\ngit stash\nEOF"), "heredoc piped into sh fails closed").toBe(true);
 });
 
 it("worktree guard tokenizer: bash locale strings `$\"…\"` no longer split protected command fragments", () => {

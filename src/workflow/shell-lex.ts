@@ -456,21 +456,22 @@ export function decodeAnsiCEscapes(content: string, options?: { truncateAtC?: bo
 	return out;
 }
 
-/** Scan a contiguous run of `<`/`>` redirect characters starting at `start` and return the inclusive end index. */
+/** Scan a contiguous run of `<`/`>` redirect characters (or `<<-`) starting at `start` and return the inclusive end index. */
 export function redirectOperatorEnd(text: string, start: number): number {
+	if (text[start] === "<" && text[start + 1] === "<" && text[start + 2] === "-") return start + 2;
 	let end = start;
 	while (end + 1 < text.length && (text[end + 1] === "<" || text[end + 1] === ">")) end += 1;
 	return end;
 }
 
-/** Split redirection glue (`bash<<<'cmd'`, `bash<f`) off selected command heads into separate tokens. */
+/** Split redirection glue (`bash<<<'cmd'`, `bash<f`, `sh<<-EOF`) off selected command heads into separate tokens. */
 export function splitRedirectGlueTokens(
 	rawTokens: readonly string[],
 	shouldSplitHead: (head: string) => boolean,
 ): string[] {
 	const out: string[] = [];
 	for (const token of rawTokens) {
-		const glue = /^([^\s<>]+)(\d*[<>]+)([^]*)$/.exec(token);
+		const glue = /^([^\s<>]+)(\d*(?:<<-|[<>]+))([^]*)$/.exec(token);
 		if (glue === null || !glue[1] || !glue[2] || !shouldSplitHead(glue[1])) {
 			out.push(token);
 			continue;
@@ -542,9 +543,9 @@ export function collectShellArgWords(
 			continue;
 		}
 		if (/^\d*[<>]/.test(clean)) {
-			// Input redirections (`<`, `<<<`, `0<`, `<>`) supply stdin; pure output redirections (`2>/dev/null`) do not.
+			// Input redirections (`<`, `<<<`, `0<`, `<>`, `<<-`) supply stdin; pure output redirections (`2>/dev/null`) do not.
 			if (clean.includes("<")) stdinSource = true;
-			redirectTarget = /^\d*[<>]+$/.test(clean);
+			redirectTarget = /^\d*(?:[<>]+|<<-)$/.test(clean);
 			continue;
 		}
 		args.push({ word, index: i });
@@ -813,4 +814,203 @@ export function extractLauncherShellPayload(candidates: readonly string[] | unde
 		if (flag.startsWith("-c=")) return flag.slice("-c=".length);
 	}
 	return undefined;
+}
+
+/** Parsed POSIX heredoc redirection specification (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.). */
+export interface HeredocSpec {
+	delimiter: string;
+	/** True when any part of the delimiter word was quoted or backslash-escaped (disables body expansion). */
+	quoted: boolean;
+	/** True for `<<-` (strips leading ASCII tab characters when matching the closing delimiter). */
+	stripTabs: boolean;
+}
+
+/**
+ * Parse a POSIX heredoc operator starting at `start` (where `input[start] === "<"` and `input[start + 1] === "<"`).
+ * Returns `undefined` for here-strings (`<<<`) or when no delimiter word follows.
+ * `end` is the index immediately after the delimiter word.
+ */
+export function parseHeredocOperator(input: string, start: number): { spec: HeredocSpec; end: number } | undefined {
+	if (input[start] !== "<" || input[start + 1] !== "<" || input[start + 2] === "<") return undefined;
+	let i = start + 2;
+	let stripTabs = false;
+	if (input[i] === "-") {
+		stripTabs = true;
+		i++;
+	}
+	while (i < input.length && (input[i] === " " || input[i] === "\t")) i++;
+	if (i >= input.length || input[i] === "#") return undefined;
+
+	let delimiter = "";
+	let quoted = false;
+	let sawWordChar = false;
+	while (i < input.length) {
+		const ch = input[i]!;
+		if (
+			ch === " " ||
+			ch === "\t" ||
+			ch === "\r" ||
+			ch === "\n" ||
+			ch === ";" ||
+			ch === "&" ||
+			ch === "|" ||
+			ch === "(" ||
+			ch === ")" ||
+			ch === "<" ||
+			ch === ">"
+		) {
+			break;
+		}
+		sawWordChar = true;
+		if (ch === "$" && input[i + 1] === "'") {
+			quoted = true;
+			const closeIdx = findAnsiCQuoteEnd(input, i + 1);
+			const rawInner = closeIdx < input.length ? input.slice(i + 2, closeIdx) : input.slice(i + 2);
+			delimiter += decodeAnsiCEscapes(rawInner);
+			i = closeIdx < input.length ? closeIdx + 1 : input.length;
+			continue;
+		}
+		if (ch === "'") {
+			quoted = true;
+			i++;
+			while (i < input.length && input[i] !== "'") {
+				delimiter += input[i]!;
+				i++;
+			}
+			if (i < input.length && input[i] === "'") i++;
+			continue;
+		}
+		if (ch === '"') {
+			quoted = true;
+			i++;
+			while (i < input.length && input[i] !== '"') {
+				if (input[i] === "\\" && i + 1 < input.length) {
+					const next = input[i + 1]!;
+					if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n") {
+						if (next !== "\n") delimiter += next;
+						i += 2;
+						continue;
+					}
+				}
+				delimiter += input[i]!;
+				i++;
+			}
+			if (i < input.length && input[i] === '"') i++;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < input.length) {
+			quoted = true;
+			const next = input[i + 1]!;
+			if (next !== "\n") delimiter += next;
+			i += 2;
+			continue;
+		}
+		delimiter += ch;
+		i++;
+	}
+	if (!sawWordChar) return undefined;
+	return { spec: { delimiter, quoted, stripTabs }, end: i };
+}
+
+/**
+ * Consume a single heredoc body starting at `start` (the first character after the newline that triggered the heredoc).
+ * Returns the raw body text and `end` (the index immediately after the closing delimiter line's `\n`, or `input.length`).
+ */
+export function consumeHeredocBody(input: string, start: number, spec: HeredocSpec): { body: string; end: number } {
+	let pos = start;
+	let body = "";
+	while (pos < input.length) {
+		const nl = input.indexOf("\n", pos);
+		const lineEnd = nl === -1 ? input.length : nl;
+		const nextPos = nl === -1 ? input.length : nl + 1;
+		const rawLine = input.slice(pos, lineEnd);
+		const lineNoCr = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		const compare = spec.stripTabs ? lineNoCr.replace(/^\t+/, "") : lineNoCr;
+		if (compare === spec.delimiter) {
+			return { body, end: nextPos };
+		}
+		body += input.slice(pos, nextPos);
+		pos = nextPos;
+	}
+	return { body, end: input.length };
+}
+
+/**
+ * Extract live command substitutions (`$(...)` and backticks) from an UNQUOTED heredoc body.
+ * Per POSIX, single and double quotes are NOT special inside an unquoted heredoc body — only `\$`,
+ * `` \` ``, `\\`, and `\<newline>` escape expansion. Inside a `$(...)` substitution itself, normal
+ * POSIX quote nesting applies.
+ */
+export function extractUnquotedHeredocSubstitutions(body: string): string[] {
+	const substitutions: string[] = [];
+	for (let i = 0; i < body.length; i++) {
+		const ch = body[i]!;
+		const next = body[i + 1];
+		if (ch === "\\" && (next === "$" || next === "`" || next === "\\" || next === "\n")) {
+			i++;
+			continue;
+		}
+		if (ch === "$" && next === "(") {
+			let depth = 1;
+			let j = i + 2;
+			let inner = "";
+			let subQuote = 0;
+			while (j < body.length && depth > 0) {
+				const c = body[j]!;
+				if (subQuote === 1) {
+					inner += c;
+					if (c === "'") subQuote = 0;
+					j++;
+					continue;
+				}
+				if (c === "\\" && j + 1 < body.length) {
+					inner += c + body[j + 1]!;
+					j += 2;
+					continue;
+				}
+				if (subQuote === 2) {
+					inner += c;
+					if (c === '"') subQuote = 0;
+					j++;
+					continue;
+				}
+				if (c === "'") subQuote = 1;
+				else if (c === '"') subQuote = 2;
+				else if (c === "(") depth++;
+				else if (c === ")") {
+					depth--;
+					if (depth === 0) break;
+				}
+				inner += c;
+				j++;
+			}
+			if (inner.trim()) substitutions.push(inner);
+			i = j;
+			continue;
+		}
+		if (ch === "`") {
+			let j = i + 1;
+			let inner = "";
+			while (j < body.length) {
+				const c = body[j]!;
+				if (c === "\\" && j + 1 < body.length) {
+					const escaped = body[j + 1]!;
+					if (escaped === "$" || escaped === "`" || escaped === "\\") {
+						inner += escaped;
+					} else if (escaped !== "\n") {
+						inner += c + escaped;
+					}
+					j += 2;
+					continue;
+				}
+				if (c === "`") break;
+				inner += c;
+				j++;
+			}
+			if (inner.trim()) substitutions.push(inner);
+			i = j;
+			continue;
+		}
+	}
+	return substitutions;
 }

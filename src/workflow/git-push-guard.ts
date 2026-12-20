@@ -31,10 +31,13 @@
 import {
 	COREPACK_OPTS_WITH_VALUE,
 	commandBasename as rawCommandBasename,
+	consumeHeredocBody,
 	decodeAnsiCEscapes,
 	extractLauncherShellPayload,
+	extractUnquotedHeredocSubstitutions,
 	findAnsiCQuoteEnd,
 	firstPositionalIndex,
+	type HeredocSpec,
 	ifsExpansionEnd,
 	isPosixShellExecutable,
 	isPwshExecutable,
@@ -45,6 +48,7 @@ import {
 	PACKAGE_MANAGER_NAMES,
 	PASSIVE_HEADS,
 	POSIX_SHELL_BINARIES,
+	parseHeredocOperator,
 	parsePosixShellArgs,
 	parsePwshArgs,
 	redirectOperatorEnd,
@@ -225,6 +229,7 @@ function scanShell(input: string): {
 	const segments: string[] = [];
 	const pipedSegments: boolean[] = [];
 	const substitutions: Array<{ body: string; process: boolean }> = [];
+	const pendingHeredocs: HeredocSpec[] = [];
 	let current = "";
 	let nextPiped = false;
 	let atWordStart = true;
@@ -308,6 +313,18 @@ function scanShell(input: string): {
 			i = found.end - 1;
 			continue;
 		}
+		if (quote === 0 && ch === "<" && next === "<" && input[i + 2] !== "<") {
+			// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.; excludes `<<<` here-strings).
+			// Keep the operator and delimiter inside `current` so stdin-shell checks (`sh <<'EOF'`) still fail closed.
+			const parsed = parseHeredocOperator(input, i);
+			if (parsed) {
+				current += input.slice(i, parsed.end);
+				pendingHeredocs.push(parsed.spec);
+				atWordStart = false;
+				i = parsed.end - 1;
+				continue;
+			}
+		}
 		if (quote === 0 && SEGMENT_SEPARATORS.has(ch)) {
 			segments.push(current);
 			pipedSegments.push(nextPiped);
@@ -327,6 +344,19 @@ function scanShell(input: string): {
 				nextPiped = true;
 			} else {
 				nextPiped = false;
+			}
+			if (ch === "\n" && pendingHeredocs.length > 0) {
+				let bodyPos = i + 1;
+				for (const spec of pendingHeredocs.splice(0)) {
+					const consumed = consumeHeredocBody(input, bodyPos, spec);
+					if (!spec.quoted) {
+						for (const sub of extractUnquotedHeredocSubstitutions(consumed.body)) {
+							substitutions.push({ body: sub, process: false });
+						}
+					}
+					bodyPos = consumed.end;
+				}
+				i = bodyPos - 1;
 			}
 			continue;
 		}

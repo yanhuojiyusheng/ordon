@@ -1083,3 +1083,33 @@ it("bg_task command validation rejects git push bypasses and accepts normal back
 		expect(result.ok, `must allow: ${command}`).toBe(true);
 	}
 });
+
+it("guard skips heredoc bodies as data while scanning unquoted substitutions and failing closed on stdin shells", () => {
+	for (const command of [
+		"cat <<'EOF'\ngit push origin main\nEOF",
+		'cat <<"EOF"\ngit push origin main\nEOF',
+		"cat <<\\EOF\ngit push origin main\nEOF",
+		"cat <<-'EOF'\n\tgit push origin main\n\tEOF",
+		"cat <<'EOF' # comment\n$(git push origin main)\nEOF",
+		"cat <<EOF\ngit push origin main\n\\$(git push origin main)\nEOF",
+		"cat <<'A' <<'B'\ngit push\nA\ngit push\nB",
+	]) {
+		expect(containsGitPushCommand(command), `heredoc data must not false-block: ${command}`).toBe(false);
+	}
+	for (const command of [
+		"cat <<EOF\n$(git push origin main)\nEOF",
+		"cat <<EOF\n'$(git push origin main)'\nEOF",
+		"cat <<EOF\n`git push origin main`\nEOF",
+		"cat <<-EOF\n\t$(git push origin main)\n\tEOF",
+		"cat <<'EOF'\nhello\nEOF\ngit push origin main",
+		"cat <<'EOF' && git push origin main\nhello\nEOF",
+		"sh <<'EOF'\ngit push origin main\nEOF",
+		"bash <<- EOF\n\tgit push origin main\n\tEOF",
+		"sh<<-EOF\n\tgit push origin main\n\tEOF",
+		"pwsh -Command - <<'EOF'\ngit push origin main\nEOF",
+		"cat <<'EOF' | sh\ngit push origin main\nEOF",
+		"cat <<'EOF' |\nhello\nEOF\nsh",
+	]) {
+		expect(containsGitPushCommand(command), `heredoc substitution or stdin-shell must block: ${command}`).toBe(true);
+	}
+});

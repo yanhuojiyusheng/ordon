@@ -292,6 +292,58 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			).toBeUndefined();
 		}
 	});
+
+	it("allows quoted heredoc probe scripts mentioning guarded commands while blocking foreign redirects and unquoted substitutions", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const allowedHeredoc = [
+			`cat > "${repo}/.pi/steward/tmp/probe.ts" <<'EOF'`,
+			`// test fixture strings that look like shell commands`,
+			`const cmds = [`,
+			`  "ln -s ${repo}/node_modules node_modules",`,
+			`  "git worktree add /tmp/x",`,
+			`  "pnpm install",`,
+			`  "rm -rf ${repo}/README.md",`,
+			`];`,
+			`EOF`,
+		].join("\n");
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: allowedHeredoc } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker" },
+			),
+		).toBeUndefined();
+
+		// Redirecting the heredoc itself to a foreign repository file stays blocked.
+		const foreignRedirect = `cat > "${repo}/evil.ts" <<'EOF'\nconsole.log("hi");\nEOF`;
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: foreignRedirect } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker" },
+			)?.block,
+		).toBe(true);
+
+		// Unquoted heredoc command substitution targeting a foreign path stays blocked.
+		const unquotedSub = `cat > local.txt <<EOF\n$(rm -f "${repo}/README.md")\nEOF`;
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: unquotedSub } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker" },
+			)?.block,
+		).toBe(true);
+
+		// Shell reading its script from a heredoc still fails closed.
+		const stdinShell = `bash <<'EOF'\nrm -f "${repo}/README.md"\nEOF`;
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: stdinShell } },
+				ownWt,
+				{ isolated: true, repoRoot: repo, role: "worker" },
+			)?.block,
+		).toBe(true);
+	});
 });
 
 describe("worktree-guard: post-deliver task worktree freeze", () => {

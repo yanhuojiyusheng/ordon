@@ -17,10 +17,13 @@ import {
 	braceExpansionEnd,
 	COREPACK_OPTS_WITH_VALUE,
 	commandBasename,
+	consumeHeredocBody,
 	decodeAnsiCEscapes,
 	extractLauncherShellPayload,
+	extractUnquotedHeredocSubstitutions,
 	findAnsiCQuoteEnd,
 	firstPositionalIndex as findFirstPositionalIndex,
+	type HeredocSpec,
 	ifsExpansionEnd,
 	LAUNCH_SUBCOMMANDS,
 	LAUNCHER_OPTS_WITH_VALUE,
@@ -28,6 +31,7 @@ import {
 	PACKAGE_MANAGER_NAMES,
 	PASSIVE_HEADS,
 	PNPM_OPTS_WITH_VALUE,
+	parseHeredocOperator,
 	parseShellArgs,
 	redirectOperatorEnd,
 	SHELL_BINARIES,
@@ -387,12 +391,16 @@ interface SplitResult {
 	substitutions: string[];
 }
 
-/** Split a shell command into segments with quote awareness, skipping `#` comments outside quotes and collecting nested scripts inside `$()` and backticks. */
+/**
+ * Split a shell command into segments with quote and heredoc awareness, skipping `#` comments
+ * outside quotes and collecting nested scripts inside `$()` and backticks (including unquoted
+ * heredoc bodies). Quoted heredoc bodies are skipped as literal data; the `<<...` redirection
+ * stays in the command segment so stdin-fed shells (`sh <<'EOF'`) continue to fail closed.
+ */
 function splitShellSegments(command: string): SplitResult {
-	// Heredoc bodies are deliberately NOT parsed: each body line is treated as a potential command, so text that looks like
-	// `git stash` / `pnpm install` / a node_modules symlink inside a heredoc is conservatively blocked (see the tokenizer tests).
 	const segments: string[] = [];
 	const substitutions: string[] = [];
+	const pendingHeredocs: HeredocSpec[] = [];
 	let current = "";
 	let quote = 0; // 0 = outside, 1 = single quote, 2 = double quote
 	let atWordStart = true;
@@ -522,19 +530,44 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		// `#` at a word start outside quotes comments out the rest of the line.
+		// `#` at a word start outside quotes comments out through (not including) the newline, so trailing comments
+		// on a heredoc opener line (`cat <<'EOF' # comment`) still trigger heredoc body consumption at `\n`.
 		if (ch === "#" && atWordStart) {
-			while (i < command.length && command[i] !== "\n") i++;
-			if (current.trim()) segments.push(current.trim());
-			current = "";
-			atWordStart = true;
+			const lineEnd = command.indexOf("\n", i);
+			i = lineEnd === -1 ? command.length : lineEnd - 1;
 			continue;
+		}
+
+		// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.; excludes `<<<` here-strings).
+		// Keep the operator and delimiter inside `current` so stdin-shell checks (`sh <<'EOF'`) still fail closed.
+		if (ch === "<" && next === "<" && command[i + 2] !== "<") {
+			const parsed = parseHeredocOperator(command, i);
+			if (parsed) {
+				current += command.slice(i, parsed.end);
+				pendingHeredocs.push(parsed.spec);
+				atWordStart = false;
+				i = parsed.end - 1;
+				continue;
+			}
 		}
 
 		if (ch === ";" || ch === "\n" || ch === "&" || ch === "|" || ch === "(" || ch === ")") {
 			if (current.trim()) segments.push(current.trim());
 			current = "";
 			atWordStart = true;
+			if (ch === "\n" && pendingHeredocs.length > 0) {
+				let bodyPos = i + 1;
+				for (const spec of pendingHeredocs.splice(0)) {
+					const consumed = consumeHeredocBody(command, bodyPos, spec);
+					if (!spec.quoted) {
+						for (const sub of extractUnquotedHeredocSubstitutions(consumed.body)) {
+							substitutions.push(sub);
+						}
+					}
+					bodyPos = consumed.end;
+				}
+				i = bodyPos - 1;
+			}
 			continue;
 		}
 
