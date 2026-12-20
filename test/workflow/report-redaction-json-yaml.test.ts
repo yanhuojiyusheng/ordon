@@ -313,6 +313,55 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		}
 	});
 
+	it("redacts AWS credential config, npm _auth, curl proxy/user variants, and structured JSON auth without false positives", () => {
+		const MASK = "[REDACTED]";
+		const positives: Array<[string, string]> = [
+			["aws configure set aws_secret_access_key awsSecret42", `aws configure set aws_secret_access_key ${MASK}`],
+			["aws configure set default.aws_secret_access_key awsSecret42", `aws configure set default.aws_secret_access_key ${MASK}`],
+			["default.aws_secret_access_key awsSecret42", `default.aws_secret_access_key ${MASK}`],
+			["aws_secret_access_key awsSecret42", `aws_secret_access_key ${MASK}`],
+			["aws configure set aws_access_key_id awsSecret42", `aws configure set aws_access_key_id ${MASK}`],
+			["aws configure set aws_session_token awsSecret42", `aws configure set aws_session_token ${MASK}`],
+			['aws configure set aws_secret_access_key "awsSecret42"', `aws configure set aws_secret_access_key ${MASK}`],
+			["npm config set //registry.npmjs.org/:_auth awsSecret42", `npm config set //registry.npmjs.org/:_auth ${MASK}`],
+			["npm config set //registry.npmjs.org/:_auth=awsSecret42", `npm config set //registry.npmjs.org/:_auth=${MASK}`],
+			['npm config set //registry.npmjs.org/:_auth "awsSecret42"', `npm config set //registry.npmjs.org/:_auth ${MASK}`],
+			["npm config set _auth awsSecret42", `npm config set _auth ${MASK}`],
+			["npm config set auth awsSecret42", `npm config set auth ${MASK}`],
+			["curl -uadmin:awsSecret42 https://example.com", `curl -u${MASK} https://example.com`],
+			["curl -U user:awsSecret42 https://example.com", `curl -U ${MASK} https://example.com`],
+			["curl -Uuser:awsSecret42 https://example.com", `curl -U${MASK} https://example.com`],
+			["curl --proxy-user user:awsSecret42 https://example.com", `curl --proxy-user ${MASK} https://example.com`],
+			["curl --proxy-user=user:awsSecret42 https://example.com", `curl --proxy-user=${MASK} https://example.com`],
+			['{"auth":"awsSecret42","note":"keep"}', `{"auth":"${MASK}","note":"keep"}`],
+			['{"auth": "awsSecret42", "author": "alice", "authEnabled": true}', `{"auth": "${MASK}", "author": "alice", "authEnabled": true}`],
+			['DOCKER_AUTH_CONFIG=\'{"auth":"awsSecret42"}\'', `DOCKER_AUTH_CONFIG='{"auth":"${MASK}"}'`],
+			[String.raw`{\"auth\":\"awsSecret42\"}`, String.raw`{\"auth\":\"${MASK}\"}`],
+		];
+		for (const [input, expected] of positives) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).toBe(expected);
+			expect(redacted, input).not.toContain("awsSecret42");
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+		}
+		for (const safe of [
+			"aws configure set region us-east-1",
+			"aws configure get aws_secret_access_key",
+			"aws configure get aws_secret_access_key --profile prod",
+			"the aws_secret_access_key is configured",
+			"npm config get //registry.npmjs.org/:_auth",
+			"npm config set oauth enabled",
+			"npm config set myauth enabled",
+			"curl --user-agent test https://example.com",
+			"curl -sS https://example.com",
+			"Auth: required",
+			'"Auth: required"',
+			'{"author":"alice","authEnabled":true,"authMode":"none","authentication":"ok"}',
+		]) {
+			expect(redactCommandSecrets(safe), safe).toBe(safe);
+		}
+	});
+
 	it("stays linear on long unbroken and malformed-brace lines", () => {
 		const huge = `${'a'.repeat(40_000)}: 1`;
 		const started = performance.now();

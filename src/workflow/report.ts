@@ -170,16 +170,20 @@ const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+)
  * Scoped to the client on the same line so docker's user:group (`docker run -u app:staff`) is never mistaken for a credential;
  * the value may be bare or quoted, because `curl -u 'user:pass'` is a normal shell spelling.
  */
-const CLI_USER_SECRET_RE = /(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:\s-u|\s--user)(?:=|[ \t]+))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+const CLI_USER_SECRET_RE =
+	/(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:[ \t]+(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|[ \t]+(?:-u|-U)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable. */
 const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b|\s--cookie)(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
 /** `sshpass -p<password>` / `sshpass -p <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
 const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
-/** `npm config set //registry.npmjs.org/:_authToken <token>` (space- or equals-separated auth token key). */
+/** `npm config set //registry.npmjs.org/:_authToken <token>` / `:_auth <b64>` (space- or equals-separated auth key). */
 const NPM_AUTH_TOKEN_CONFIG_RE =
-	/(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:_?auth[-_]?token))([ \t]*=[ \t]*|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+	/(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:(?<![A-Za-z0-9])auth|_?auth[-_]?token|_auth))([ \t]*=[ \t]*|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+/** Space-separated AWS credential config keys (`aws configure set aws_secret_access_key <v>`, `default.aws_secret_access_key <v>`). */
+const AWS_CREDENTIAL_CONFIG_RE =
+	/((?:^|[\s"'`])((?:[A-Za-z0-9_-]+\.)*aws_(?:secret_access_key|access_key_id|session_token))\b(?:[ \t]*=[ \t]*|[ \t]+(?!-)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
 /** `docker/podman/nerdctl/helm login -p/--password <password>`: scoped to login commands, never `docker run -p`. */
 const CONTAINER_LOGIN_PASSWORD_RE =
 	/(\b(?:(?:docker|podman|nerdctl)\b(?:[ \t]+-[^\s]+)*[ \t]+login\b|helm\b(?:[ \t]+-[^\s]+)*[ \t]+(?:registry[ \t]+)?login\b)[^;&|\n]*?(?:[ \t]--password(?:[ \t]*=[ \t]*|[ \t]+(?!-))|[ \t]-p(?:[ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s=-]))))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
@@ -526,17 +530,21 @@ function parseColonValueEnd(text: string, start: number, allowSpaces: boolean): 
 	return i;
 }
 
+/** True when a colon prefix carries a closed quoted key (`"auth":`, `\"auth\":`) rather than an opening quote in prose. */
+function hasQuotedColonKey(prefix: string): boolean {
+	const colon = prefix.indexOf(":");
+	const key = prefix.slice(0, colon).trim();
+	return key.length >= 2 && /^(?:\\?["']).*(?:\\?["'])$/.test(key);
+}
+
 /** Classify where a colon key sits: line-start YAML (`^[ \t]*key:`), structured JSON/object (`"key":`, `{key:`, `, key:`), or inline prose. */
 function classifyColonContext(text: string, prefixStart: number, prefix: string): { lineStart: boolean; structured: boolean } {
 	let prev = prefixStart - 1;
 	while (prev >= 0 && (text[prev] === " " || text[prev] === "\t")) prev -= 1;
 	const lineStart = prev < 0 || text[prev] === "\n" || text[prev] === "\r";
-	const quotedKey =
-		prefix.startsWith('"') ||
-		prefix.startsWith("'") ||
-		prefix.startsWith('\\"') ||
-		prefix.startsWith("\\'");
-	const structured = quotedKey || (!lineStart && (text[prev] === "{" || text[prev] === ","));
+	const quotedKey = hasQuotedColonKey(prefix);
+	const startsWithQuote = /^(?:\\?["'])/.test(prefix);
+	const structured = quotedKey || (!startsWithQuote && !lineStart && (text[prev] === "{" || text[prev] === ","));
 	return { lineStart, structured };
 }
 
@@ -563,13 +571,10 @@ function redactColonSecrets(text: string): string {
 			.trim()
 			.replace(/^\\?["']/, "")
 			.replace(/\\?["']$/, "");
-		if (!isCredentialKeyName(key, false)) continue;
 		const { lineStart, structured } = classifyColonContext(text, match.index, prefix);
-		const quotedKey =
-			prefix.startsWith('"') ||
-			prefix.startsWith("'") ||
-			prefix.startsWith('\\"') ||
-			prefix.startsWith("\\'");
+		const quotedKey = hasQuotedColonKey(prefix);
+		const isStructuredAuth = key.toLowerCase() === "auth" && (quotedKey || structured);
+		if (!isCredentialKeyName(key, false) && !isStructuredAuth) continue;
 		const valueStart = match.index + match[0].length;
 		const mangledQuoted = /^\[REDACTED\][ \t]+("[^"\n]*"|'[^'\n]*')/.exec(text.slice(valueStart));
 		if (mangledQuoted) {
@@ -667,6 +672,14 @@ export function redactCommandSecrets(text: string): string {
 		.replace(INLINE_AUTH_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value));
 	return redactColonSecrets(withHeaders)
 		.replace(NPM_AUTH_TOKEN_CONFIG_RE, "$1$2$3[REDACTED]")
+		.replace(AWS_CREDENTIAL_CONFIG_RE, (match: string, prefix: string, key: string, _value: string, offset: number, source: string) => {
+			const inAwsConfigureSet = /\baws\b[^;&|\n]*?\bconfigure\b[^;&|\n]*?\bset\b[^;&|\n]*$/i.test(
+				source.slice(Math.max(0, offset - 160), offset),
+			);
+			const lineStart = source.lastIndexOf("\n", offset - 1) + 1;
+			const atLineStart = source.slice(lineStart, offset).trim() === "";
+			return key.includes(".") || inAwsConfigureSet || atLineStart ? `${prefix}[REDACTED]` : match;
+		})
 		.replace(CURL_COOKIE_RE, redactCurlCookieValue)
 		.replace(CONTAINER_LOGIN_PASSWORD_RE, "$1[REDACTED]")
 		.replace(HTPASSWD_BATCH_RE, "$1$2[REDACTED]")
