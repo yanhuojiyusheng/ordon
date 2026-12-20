@@ -1902,13 +1902,31 @@ interface DirOptionMatch {
 	matched: boolean;
 	value?: string;
 	takesNext?: boolean;
+	skipsNext?: boolean;
 }
 
-function matchShortDirOption(arg: string, flag: "t" | "d"): DirOptionMatch {
-	if (arg === `-${flag}`) return { matched: true, takesNext: true };
-	if (!arg.startsWith(`-${flag}`)) return { matched: false };
-	const raw = arg.slice(2);
-	return { matched: true, value: raw.startsWith("=") ? raw.slice(1) : raw };
+const SHORT_OPTIONS_WITH_ARG: Record<"copy" | "patch", ReadonlySet<string>> = {
+	copy: new Set(["S", "m", "o", "g", "t"]),
+	patch: new Set(["d", "p", "i", "o", "r", "B", "Y", "z", "F", "V", "g", "D", "x"]),
+};
+
+function matchShortDirOption(arg: string, cmd: "copy" | "patch"): DirOptionMatch {
+	if (!arg.startsWith("-") || arg.startsWith("--") || arg === "-") return { matched: false };
+	const flag = cmd === "copy" ? "t" : "d";
+	const optionsWithArg = SHORT_OPTIONS_WITH_ARG[cmd];
+	for (let i = 1; i < arg.length; i++) {
+		const opt = arg[i]!;
+		if (opt === flag) {
+			const raw = arg.slice(i + 1);
+			if (!raw) return { matched: true, takesNext: true };
+			return { matched: true, value: raw.startsWith("=") ? raw.slice(1) : raw };
+		}
+		if (optionsWithArg.has(opt)) {
+			// The rest of the cluster is this option's value; only a trailing option consumes the next argv.
+			return i === arg.length - 1 ? { matched: true, skipsNext: true } : { matched: true };
+		}
+	}
+	return { matched: false };
 }
 
 function matchLongDirOption(arg: string, canonical: string, minPrefixLength: number): DirOptionMatch {
@@ -1929,13 +1947,16 @@ function checkDirOption(
 	repoRoot?: string,
 	ownWorktreesDir?: string,
 ): { matched: boolean; consumedNext: boolean; foreign: boolean } {
-	const short = matchShortDirOption(arg, cmd === "copy" ? "t" : "d");
+	const short = matchShortDirOption(arg, cmd);
 	const opt = short.matched
 		? short
 		: cmd === "copy"
 			? matchLongDirOption(arg, "--target-directory", 3) // `--t` is unambiguous for cp/mv/install/ln
 			: matchLongDirOption(arg, "--directory", 4); // `--di` disambiguates from patch `--dry-run`
 	if (!opt.matched) return { matched: false, consumedNext: false, foreign: false };
+	if (opt.skipsNext) {
+		return { matched: true, consumedNext: nextArg !== undefined, foreign: false };
+	}
 	if (opt.takesNext) {
 		const consumedNext = nextArg !== undefined;
 		return {
