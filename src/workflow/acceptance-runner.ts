@@ -893,6 +893,8 @@ export function computeWorktreeDrift(
 	return computeIntegrationDrift({ worktreePath, targetDir, state }).summary;
 }
 
+const STDIO_CLOSE_GRACE_MS = 300;
+
 function killProcessGroup(pid: number | undefined): void {
 	if (!pid || pid <= 0) return;
 	try {
@@ -1104,6 +1106,9 @@ export class AcceptanceRunner {
 			let outputBuffer = "";
 			let timedOut = false;
 			let settled = false;
+			let exitCode: number | null = null;
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
 			const child = spawn("bash", ["-lc", command], {
 				cwd,
@@ -1152,10 +1157,32 @@ export class AcceptanceRunner {
 			child.stdout?.on("data", appendChunk);
 			child.stderr?.on("data", appendChunk);
 
-			const finalize = (exitCode: number | null, spawnErr?: Error): void => {
+			const destroyChildStreams = (): void => {
+				for (const stream of [child.stdout, child.stderr]) {
+					if (!stream || stream.destroyed) continue;
+					try {
+						stream.destroy();
+					} catch {
+						// Ignore stream cleanup failure.
+					}
+				}
+			};
+
+			const clearTimers = (): void => {
+				if (timer) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+				if (closeFallbackTimer) {
+					clearTimeout(closeFallbackTimer);
+					closeFallbackTimer = undefined;
+				}
+			};
+
+			const finalize = (code: number | null, spawnErr?: Error): void => {
 				if (settled) return;
 				settled = true;
-				clearTimeout(timer);
+				clearTimers();
 				run.controller.signal.removeEventListener("abort", onAbort);
 				if (run.activePid === child.pid) run.activePid = undefined;
 				if (spawnErr) {
@@ -1163,36 +1190,64 @@ export class AcceptanceRunner {
 				}
 				closeLog();
 				const durationMs = Math.max(0, Date.now() - startedAt);
-				const ok = !timedOut && !spawnErr && !run.controller.signal.aborted && exitCode === 0;
-				const summary = extractBgCheckSummary(`${command}\n${outputBuffer}`, exitCode);
+				const ok = !timedOut && !spawnErr && !run.controller.signal.aborted && code === 0;
+				const summary = extractBgCheckSummary(`${command}\n${outputBuffer}`, code);
 				resolveResult({
 					command: redactCommandSecrets(command),
 					ok,
-					exitCode,
+					exitCode: code,
 					durationMs,
 					...(summary.length > 0 ? { summary } : {}),
-					...(!ok ? { errorSnippet: extractErrorSnippet(outputBuffer, exitCode, timedOut) } : {}),
+					...(!ok ? { errorSnippet: extractErrorSnippet(outputBuffer, code, timedOut) } : {}),
 					...(existsSync(logAbsPath) ? { logPath: logRelPath } : {}),
 				});
 			};
 
-			const onAbort = (): void => {
-				killProcessGroup(child.pid);
-				finalize(null);
+			// `close` waits for stdio EOF, which an escaped descendant can hold forever. Give it a short grace period
+			// after timeout/cancel/exit, then destroy the pipes and settle deterministically.
+			const scheduleCloseFallback = (getCode: () => number | null): void => {
+				if (settled || closeFallbackTimer) return;
+				closeFallbackTimer = setTimeout(() => {
+					closeFallbackTimer = undefined;
+					if (settled) return;
+					destroyChildStreams();
+					finalize(getCode());
+				}, STDIO_CLOSE_GRACE_MS);
+				closeFallbackTimer.unref();
 			};
-			if (run.controller.signal.aborted) {
-				onAbort();
-				return;
-			}
-			run.controller.signal.addEventListener("abort", onAbort, { once: true });
 
-			const timer = setTimeout(() => {
+			const onAbort = (): void => {
+				if (timer) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+				killProcessGroup(child.pid);
+				scheduleCloseFallback(() => null);
+			};
+
+			timer = setTimeout(() => {
+				if (settled) return;
 				timedOut = true;
 				killProcessGroup(child.pid);
+				scheduleCloseFallback(() => null);
 			}, timeoutMs);
 			timer.unref();
 
+			if (run.controller.signal.aborted) {
+				onAbort();
+			} else {
+				run.controller.signal.addEventListener("abort", onAbort, { once: true });
+			}
+
 			child.on("error", (err) => finalize(null, err));
+			child.on("exit", (code) => {
+				exitCode = code;
+				if (timer) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+				scheduleCloseFallback(() => exitCode);
+			});
 			child.on("close", (code) => finalize(code));
 		});
 	}
