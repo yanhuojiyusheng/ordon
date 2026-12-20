@@ -860,3 +860,77 @@ describe("worktree-guard: GNU long-option prefix abbreviations", () => {
 		}
 	});
 });
+
+describe("worktree-guard: git long-option abbreviation and separate-git-dir guards", () => {
+	it("blocks abbreviated foreign paths and clone separate git dirs while allowing local forms", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`git clone --dep 1 "${ownWt}" "${repo}/cloned"`,
+			`git clone --dep=1 "${ownWt}" "${repo}/cloned"`,
+			`git clone --dep 1 "${ownWt}" c2 --separate-git-dir="${repo}/sepclone.git"`,
+			`git clone --separate-gi="${repo}/sep.git" "${ownWt}" c2`,
+			`git clone "${ownWt}" c2 --separate-gi "${repo}/sepclone.git"`,
+			`git clone "${ownWt}" c2 --sep="${repo}/sepclone.git"`,
+			`git init --separate-gi="${repo}/sepin.git" x`,
+			`git init --sep "${repo}/sepin.git" x`,
+			`git init --temp local-tpl "${repo}/newdir"`,
+			`git init --object-f sha1 "${repo}/newdir"`,
+			`git init --ref-f sha1 "${repo}/newdir"`,
+			`git init --initial-b main "${repo}/newdir"`,
+			`git checkout-index --pre="${repo}/ci/" src/a.ts`,
+			`git checkout-index --pre "${repo}/ci/" src/a.ts`,
+			`git config --fil="${repo}/cfg" user.name pwned`,
+			`git config --fil "${repo}/cfg" user.name pwned`,
+			`git credential-store --fil="${repo}/cred" store`,
+			`git credential-store --f "${repo}/cred" erase`,
+			`git apply --dir="${repo}" patch.diff`,
+			`git apply --dir "${repo}" patch.diff`,
+			`git diff --out="${repo}/out.diff"`,
+			`git diff --out "${repo}/out.diff"`,
+			`git diff --output-d="${repo}/out"`,
+			`git show --out="${repo}/out.txt" HEAD`,
+			`git log --out="${repo}/log.txt"`,
+			`git format-patch --output-d="${repo}/patches" HEAD`,
+			`git archive --out="${repo}/out.tar" HEAD`,
+			`git archive --out "${repo}/out.tar" HEAD`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected abbreviated foreign git path block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`git clone --dep 1 "${ownWt}" c2`,
+			`git clone "${ownWt}" c2 --separate-gi=local-sep.git`,
+			`git clone "${ownWt}" c2 --sep local-sep.git`,
+			`git init --separate-gi=local-sep.git sub`,
+			`git init --temp local-tpl sub`,
+			`git init --object-f sha1 sub`,
+			`git init --initial-b main sub`,
+			`git checkout-index --pre=out/ -a`,
+			`git checkout-index --pre local-out/ -a`,
+			`git config --fil="${repo}/cfg" --get user.name`,
+			`git config --fil local.cfg user.name ok`,
+			`git credential-store --fil="${repo}/cred" get`,
+			`git credential-store --f local.cred store`,
+			`git apply --dir=src patch.diff`,
+			`git apply --dir src patch.diff`,
+			`git diff --out=out.diff`,
+			`git format-patch --output-d=patches HEAD`,
+			`git archive --out=out.tar HEAD`,
+			`git archive --prefix=foo HEAD`,
+			`git log --oneline`,
+			`git diff --stat`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local/read-only abbreviated git path command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

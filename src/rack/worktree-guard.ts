@@ -2881,7 +2881,8 @@ function tokensMutateForeignGit(
 			return true;
 	}
 	if (sub?.toLowerCase() === "clone") {
-		const cloneTarget = parseGitCloneTargetDirectory(subArgs, subRaw, ctx);
+		const cloneTargets = parseGitCloneTargets(subArgs, subRaw, ctx);
+		const cloneTarget = cloneTargets.directory;
 		if (cloneTarget?.unresolved) return true;
 		if (cloneTarget?.value !== undefined) {
 			const target = isAbsolute(cloneTarget.value)
@@ -2898,6 +2899,18 @@ function tokensMutateForeignGit(
 			)
 				return true;
 		}
+		if (
+			gitPathOptionTargetsHitForeign(
+				cloneTargets.separateGitDirs,
+				gitCwd,
+				unresolvedTargetDir,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			)
+		)
+			return true;
 	}
 	if (sub?.toLowerCase() === "apply") {
 		for (const target of gitApplyDirectoryTargets(subArgs, subRaw, ctx)) {
@@ -4344,7 +4357,7 @@ function parseGitConfigArgs(
 			continue;
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
-			if (arg === "-f" || arg === "--file") {
+			if (arg === "-f") {
 				const next = args[i + 1];
 				if (next !== undefined) {
 					fileTargets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
@@ -4355,8 +4368,20 @@ function parseGitConfigArgs(
 				}
 				continue;
 			}
-			if (arg.startsWith("--file=")) {
-				fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--file=".length));
+			const fileOption = matchLongOptionPrefix(arg, "--file", 5);
+			if (fileOption.matched) {
+				if (fileOption.takesNext) {
+					const next = args[i + 1];
+					if (next !== undefined) {
+						fileTargets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+						i += 1;
+					} else {
+						fileTargets.push({ unresolved: true });
+						malformed = true;
+					}
+				} else if (fileOption.value !== undefined) {
+					fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
+				}
 				continue;
 			}
 			if (arg.startsWith("-f") && arg.length > 2) {
@@ -4400,7 +4425,7 @@ function parseGitCredentialStoreArgs(
 			continue;
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
-			if (arg === "-f" || arg === "--file") {
+			if (arg === "-f") {
 				const next = args[i + 1];
 				if (next !== undefined) {
 					fileTargets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
@@ -4410,8 +4435,19 @@ function parseGitCredentialStoreArgs(
 				}
 				continue;
 			}
-			if (arg.startsWith("--file=")) {
-				fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--file=".length));
+			const fileOption = matchLongOptionPrefix(arg, "--file", 3);
+			if (fileOption.matched) {
+				if (fileOption.takesNext) {
+					const next = args[i + 1];
+					if (next !== undefined) {
+						fileTargets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+						i += 1;
+					} else {
+						fileTargets.push({ unresolved: true });
+					}
+				} else if (fileOption.value !== undefined) {
+					fileTargets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
+				}
 				continue;
 			}
 			if (arg.startsWith("-f") && arg.length > 2) {
@@ -4439,18 +4475,19 @@ function parseGitCheckoutIndexPrefixTargets(
 			continue;
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
-			if (arg === "--prefix") {
-				const next = args[i + 1];
-				if (next !== undefined) {
-					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
-					i += 1;
-				} else {
-					targets.push({ unresolved: true });
+			const prefixOption = matchLongOptionPrefix(arg, "--prefix", 4);
+			if (prefixOption.matched) {
+				if (prefixOption.takesNext) {
+					const next = args[i + 1];
+					if (next !== undefined) {
+						targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+						i += 1;
+					} else {
+						targets.push({ unresolved: true });
+					}
+				} else if (prefixOption.value !== undefined) {
+					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
 				}
-				continue;
-			}
-			if (arg.startsWith("--prefix=")) {
-				targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--prefix=".length));
 				continue;
 			}
 			continue;
@@ -4507,20 +4544,20 @@ function gitOutputOptionTargets(
 			continue;
 		}
 		if (endOpts) continue;
-		if (arg === "--output" || (lower !== "archive" && arg === "--output-directory")) {
-			const next = args[i + 1];
-			if (next !== undefined) {
-				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
-				i += 1;
+		let outputOption: DirOptionMatch = matchLongOptionPrefix(arg, "--output", 5);
+		if (!outputOption.matched && lower !== "archive") {
+			outputOption = matchLongOptionPrefix(arg, "--output-directory", 5);
+		}
+		if (outputOption.matched) {
+			if (outputOption.takesNext) {
+				const next = args[i + 1];
+				if (next !== undefined) {
+					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+					i += 1;
+				}
+			} else if (outputOption.value !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
 			}
-			continue;
-		}
-		if (arg.startsWith("--output=")) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output=".length));
-			continue;
-		}
-		if (lower !== "archive" && arg.startsWith("--output-directory=")) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output-directory=".length));
 			continue;
 		}
 		if (arg === "-o") {
@@ -4538,13 +4575,12 @@ function gitOutputOptionTargets(
 	return targets;
 }
 
-const GIT_INIT_OPTIONS_WITH_VALUE = new Set([
-	"--template",
-	"--separate-git-dir",
-	"--object-format",
-	"--ref-format",
-	"--initial-branch",
-	"-b",
+const GIT_INIT_LONG_OPTIONS_WITH_VALUE = new Map<string, number>([
+	["--template", 3],
+	["--separate-git-dir", 4],
+	["--object-format", 3],
+	["--ref-format", 3],
+	["--initial-branch", 3],
 ]);
 
 function gitInitTargetDirectories(
@@ -4562,23 +4598,32 @@ function gitInitTargetDirectories(
 			continue;
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
-			if (arg === "--separate-git-dir") {
-				const next = args[i + 1];
-				if (next !== undefined) {
-					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+			if (arg === "-b") {
+				i += 1;
+				continue;
+			}
+			for (const [canonical, minPrefixLength] of GIT_INIT_LONG_OPTIONS_WITH_VALUE) {
+				const option = matchLongOptionPrefix(arg, canonical, minPrefixLength);
+				if (!option.matched) continue;
+				if (canonical === "--separate-git-dir") {
+					if (option.takesNext) {
+						const next = args[i + 1];
+						if (next !== undefined) {
+							targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+							i += 1;
+						} else {
+							targets.push({ unresolved: true });
+						}
+					} else if (option.value !== undefined) {
+						targets.push(
+							resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1),
+						);
+					}
+				} else if (option.takesNext) {
 					i += 1;
-				} else {
-					targets.push({ unresolved: true });
 				}
-				continue;
+				break;
 			}
-			if (arg.startsWith("--separate-git-dir=")) {
-				targets.push(
-					resolveOptionTarget(raw?.[i], arg, ctx, "--separate-git-dir=".length),
-				);
-				continue;
-			}
-			if (GIT_INIT_OPTIONS_WITH_VALUE.has(arg)) i += 1;
 			continue;
 		}
 		if (!directorySeen) {
@@ -4716,32 +4761,35 @@ function wgetOutputTargets(
 }
 
 const GIT_CLONE_SHORT_OPTS_WITH_VALUE = new Set(["b", "c", "j", "o", "u"]);
-const GIT_CLONE_LONG_OPTS_WITH_VALUE = new Set([
-	"--branch",
-	"--bundle-uri",
-	"--config",
-	"--depth",
-	"--filter",
-	"--jobs",
-	"--origin",
-	"--reference",
-	"--reference-if-able",
-	"--revision",
-	"--separate-git-dir",
-	"--server-option",
-	"--shallow-exclude",
-	"--shallow-since",
-	"--template",
-	"--upload-pack",
+const GIT_CLONE_LONG_OPTIONS_WITH_VALUE = new Map<string, number>([
+	["--branch", 4],
+	["--bundle-uri", 4],
+	["--config", 4],
+	["--depth", 4],
+	["--filter", 4],
+	["--jobs", 3],
+	["--origin", 3],
+	["--reference", 7],
+	["--reference-if-able", 11],
+	["--ref-format", 6],
+	["--revision", 5],
+	["--separate-git-dir", 5],
+	["--server-option", 5],
+	["--shallow-exclude", 11],
+	["--shallow-since", 12],
+	["--template", 4],
+	["--upload-pack", 3],
 ]);
 
-function parseGitCloneTargetDirectory(
+function parseGitCloneTargets(
 	args: string[],
 	rawArgs: readonly ShellWord[] | undefined,
 	ctx: ShellVarContext | undefined,
-): ResolvedOptionTarget | undefined {
+): { directory?: ResolvedOptionTarget; separateGitDirs: ResolvedOptionTarget[] } {
 	let endOpts = false;
 	let positionals = 0;
+	let directory: ResolvedOptionTarget | undefined;
+	const separateGitDirs: ResolvedOptionTarget[] = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!;
 		if (!endOpts && arg === "--") {
@@ -4750,8 +4798,28 @@ function parseGitCloneTargetDirectory(
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
 			if (arg.startsWith("--")) {
-				if (arg.includes("=")) continue;
-				if (GIT_CLONE_LONG_OPTS_WITH_VALUE.has(arg)) i += 1;
+				for (const [canonical, minPrefixLength] of GIT_CLONE_LONG_OPTIONS_WITH_VALUE) {
+					const option = matchLongOptionPrefix(arg, canonical, minPrefixLength);
+					if (!option.matched) continue;
+					if (canonical === "--separate-git-dir") {
+						if (option.takesNext) {
+							const next = args[i + 1];
+							if (next !== undefined) {
+								separateGitDirs.push(resolveOptionTarget(rawArgs?.[i + 1], next, ctx, 0));
+								i += 1;
+							} else {
+								separateGitDirs.push({ unresolved: true });
+							}
+						} else if (option.value !== undefined) {
+							separateGitDirs.push(
+								resolveOptionTarget(rawArgs?.[i], arg, ctx, arg.indexOf("=") + 1),
+							);
+						}
+					} else if (option.takesNext) {
+						i += 1;
+					}
+					break;
+				}
 				continue;
 			}
 			const chars = arg.slice(1);
@@ -4766,12 +4834,13 @@ function parseGitCloneTargetDirectory(
 		positionals += 1;
 		if (positionals === 2) {
 			const resolved = resolveWordText(rawArgs?.[i], arg, ctx);
-			return resolved === undefined
-				? { unresolved: true }
-				: { unresolved: false, value: resolved };
+			directory =
+				resolved === undefined
+					? { unresolved: true }
+					: { unresolved: false, value: resolved };
 		}
 	}
-	return undefined;
+	return { directory, separateGitDirs };
 }
 
 const GIT_APPLY_OPTS_WITH_VALUE = new Set([
@@ -4797,16 +4866,17 @@ function gitApplyDirectoryTargets(
 			continue;
 		}
 		if (endOpts) continue;
-		if (arg === "--directory") {
-			const next = args[i + 1];
-			if (next !== undefined) {
-				targets.push(resolveOptionTarget(rawArgs?.[i + 1], next, ctx, 0));
-				i += 1;
+		const directoryOption = matchLongOptionPrefix(arg, "--directory", 4);
+		if (directoryOption.matched) {
+			if (directoryOption.takesNext) {
+				const next = args[i + 1];
+				if (next !== undefined) {
+					targets.push(resolveOptionTarget(rawArgs?.[i + 1], next, ctx, 0));
+					i += 1;
+				}
+			} else if (directoryOption.value !== undefined) {
+				targets.push(resolveOptionTarget(rawArgs?.[i], arg, ctx, arg.indexOf("=") + 1));
 			}
-			continue;
-		}
-		if (arg.startsWith("--directory=")) {
-			targets.push(resolveOptionTarget(rawArgs?.[i], arg, ctx, "--directory=".length));
 			continue;
 		}
 		if (GIT_APPLY_OPTS_WITH_VALUE.has(arg)) {
