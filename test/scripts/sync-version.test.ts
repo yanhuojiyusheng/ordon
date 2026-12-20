@@ -70,6 +70,15 @@ describe("single-source version management", () => {
 		const secondSync = runSync(["--root", dir]);
 		expect(secondSync.ok).toBe(true);
 		expect(secondSync.output).toContain("already synced");
+
+		const shownSynced = runSync(["--show", "--root", dir]);
+		expect(shownSynced.ok).toBe(true);
+		expect(shownSynced.output.trim()).toBe("v1.2.3-rc.1 (package.json, README.md, README.zh-CN.md in sync)");
+
+		writeFileSync(join(dir, "README.md"), "# pi-steward\n\nStatus: **v0.7.0** — drifted.\n", "utf8");
+		const shownDrifted = runSync(["--show", "--root", dir]);
+		expect(shownDrifted.ok).toBe(true);
+		expect(shownDrifted.output.trim()).toContain("v1.2.3-rc.1 (package.json; drift: README.md=v0.7.0");
 	});
 
 	it("fails closed when a README is missing its status version marker or package.json has an invalid version", () => {

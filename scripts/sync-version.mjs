@@ -59,22 +59,33 @@ function isDirectExecution() {
 
 if (isDirectExecution()) {
 	const args = process.argv.slice(2);
+	const show = args.includes("--show") || args.includes("-s") || args.includes("show");
 	const check = args.includes("--check");
 	const rootIdx = args.indexOf("--root");
 	const rootDir = rootIdx >= 0 && args[rootIdx + 1] ? resolve(args[rootIdx + 1]) : DEFAULT_ROOT;
-	const result = syncVersion({ root: rootDir, check });
-	if (check && result.drifted.length > 0) {
-		for (const item of result.drifted) {
-			console.error(
-				`version drift in ${item.file}: found v${item.actual}, expected v${item.expected} (run "pnpm version:sync")`,
-			);
+	if (show) {
+		const result = syncVersion({ root: rootDir, check: true });
+		if (result.drifted.length > 0) {
+			const drift = result.drifted.map((item) => `${item.file}=v${item.actual}`).join(", ");
+			console.log(`v${result.version} (package.json; drift: ${drift} — run "pnpm version:sync")`);
+		} else {
+			console.log(`v${result.version} (package.json, ${README_VERSION_FILES.join(", ")} in sync)`);
 		}
-		process.exitCode = 1;
-	} else if (check) {
-		console.log(`version:sync --check ok (v${result.version})`);
-	} else if (result.updated.length > 0) {
-		console.log(`synced v${result.version} -> ${result.updated.join(", ")}`);
 	} else {
-		console.log(`version already synced (v${result.version})`);
+		const result = syncVersion({ root: rootDir, check });
+		if (check && result.drifted.length > 0) {
+			for (const item of result.drifted) {
+				console.error(
+					`version drift in ${item.file}: found v${item.actual}, expected v${item.expected} (run "pnpm version:sync")`,
+				);
+			}
+			process.exitCode = 1;
+		} else if (check) {
+			console.log(`version:sync --check ok (v${result.version})`);
+		} else if (result.updated.length > 0) {
+			console.log(`synced v${result.version} -> ${result.updated.join(", ")}`);
+		} else {
+			console.log(`version already synced (v${result.version})`);
+		}
 	}
 }
