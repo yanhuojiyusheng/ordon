@@ -2035,14 +2035,16 @@ export async function updateWfForHost(
 		if (blocked) return { ok: false, status: "blocked", message: blocked };
 	}
 
-	const res = await hooks.updateTask(actor, targetNode.taskId, patch);
+	const targetTaskId = targetNode.taskId;
+	const res = await hooks.updateTask(actor, targetTaskId, patch);
 	if (!res.ok) return { ok: false, status: res.status ?? "error", message: res.message };
 
-	// Mirror updated fields onto the workflow node record.
-	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+	// Mirror updated fields onto the workflow node record, unless the node settled or was rebuilt during the await.
+	const mirrored = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const liveWf = ledger.workflows[cleanId];
-		const cur = liveWf?.nodes[targetNode.id];
-		if (!liveWf || !cur) return;
+		if (!liveWf || liveWf.status !== "running") return false;
+		const cur = liveWf.nodes[targetNode.id];
+		if (!cur || cur.state !== "running" || cur.taskId !== targetTaskId) return false;
 		if (params.title !== undefined) {
 			if (params.title.trim()) cur.title = params.title.trim();
 			else delete cur.title;
@@ -2057,13 +2059,24 @@ export async function updateWfForHost(
 		cur.updatedAt = Date.now();
 		liveWf.updatedAt = cur.updatedAt;
 		markDirty();
+		return true;
 	});
+	if (!mirrored) {
+		return {
+			ok: false,
+			status: "blocked",
+			wfId: cleanId,
+			nodeId: targetNode.id,
+			taskId: targetTaskId,
+			message: `Refused to mirror the update onto workflow "${cleanId}" node "${targetNode.id}": the workflow or node changed state while the task was being updated.`,
+		};
+	}
 
 	return {
 		ok: true,
 		wfId: cleanId,
 		nodeId: targetNode.id,
-		taskId: targetNode.taskId,
+		taskId: targetTaskId,
 		target: res.target,
 		codename: res.codename,
 		...(res.warnings ? { warnings: res.warnings } : {}),

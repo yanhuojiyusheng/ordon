@@ -10,7 +10,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
@@ -235,5 +235,121 @@ describe("graph-engine cross-workflow wake-up", () => {
 			10_000,
 			"downstream awaiting_settlement",
 		);
+	});
+});
+
+describe("update_wf mirror guard", () => {
+	it("does not overwrite a rebuilt round node when the node is replaced during updateTask", async () => {
+		const h = makeHarness("steward-update-wf-race-round-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Round 1 goal", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const task1 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+
+		const origUpdateTask = h.rt.updateTask.bind(h.rt);
+		const spy = vi.spyOn(h.rt, "updateTask").mockImplementation(async (actor, taskId, patch, generation) => {
+			const res = await origUpdateTask(actor, taskId, patch, generation);
+			if (taskId === task1) {
+				expect(
+					h.deliverAs("w1", task1, "Round 1 done", {
+						onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n"),
+					}).ok,
+				).toBe(true);
+				await waitFor(
+					() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+					10_000,
+					"round 1 awaiting_settlement",
+				);
+				const round2 = await h.rt.createWf("boss", {
+					wfId,
+					target: "w1",
+					goal: "Fresh round 2 goal",
+					writeScope: ["b.ts"],
+				});
+				expect(round2.ok, round2.message).toBe(true);
+				await h.waitForMemberRunning("w1");
+			}
+			return res;
+		});
+
+		let upd;
+		try {
+			upd = await h.rt.updateWf("boss", {
+				wfId,
+				title: "Stale title",
+				goal: "Stale goal",
+				files: ["a.ts"],
+				context: "Stale context",
+			});
+		} finally {
+			spy.mockRestore();
+		}
+
+		expect(upd.ok).toBe(false);
+		expect(upd.status).toBe("blocked");
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.round).toBe(2);
+		const node = wf.nodes.step!;
+		expect(node.taskId).not.toBe(task1);
+		expect(node.state).toBe("running");
+		expect(node.goal).toBe("Fresh round 2 goal");
+		expect(node.title).toBeUndefined();
+		expect(node.files).not.toEqual(["a.ts"]);
+		expect(node.context).toBeUndefined();
+		expect(node.writeScope).toEqual(["b.ts"]);
+	});
+
+	it("does not overwrite a settled node when it settles during updateTask", async () => {
+		const h = makeHarness("steward-update-wf-race-settle-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Round 1 goal", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const task1 = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+
+		const origUpdateTask = h.rt.updateTask.bind(h.rt);
+		const spy = vi.spyOn(h.rt, "updateTask").mockImplementation(async (actor, taskId, patch, generation) => {
+			const res = await origUpdateTask(actor, taskId, patch, generation);
+			if (taskId === task1) {
+				expect(
+					h.deliverAs("w1", task1, "Round 1 done", {
+						onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n"),
+					}).ok,
+				).toBe(true);
+				await waitFor(
+					() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+					10_000,
+					"round 1 awaiting_settlement",
+				);
+			}
+			return res;
+		});
+
+		let upd;
+		try {
+			upd = await h.rt.updateWf("boss", {
+				wfId,
+				title: "Stale title",
+				goal: "Stale goal",
+				files: ["a.ts"],
+				context: "Stale context",
+			});
+		} finally {
+			spy.mockRestore();
+		}
+
+		expect(upd.ok).toBe(false);
+		expect(upd.status).toBe("blocked");
+		const wf = readWorkflowLedger(h.paths).workflows[wfId]!;
+		expect(wf.status).toBe("awaiting_settlement");
+		const node = wf.nodes.step!;
+		expect(node.state).toBe("done");
+		expect(node.goal).toBe("Round 1 goal");
+		expect(node.title).toBeUndefined();
+		expect(node.context).toBeUndefined();
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });
