@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, it } from "vitest";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
 import { draftToolGate } from "../../src/extension/steward.ts";
 import { checkMemberWait } from "../../src/rack/rack-protocol.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
@@ -47,6 +47,48 @@ async function waitFor(predicate: () => boolean, timeoutMs = 6_000): Promise<voi
 		await new Promise((r) => setTimeout(r, 25));
 	}
 	throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+async function waitForReal(predicate: () => boolean, timeoutMs = 3_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((r) => setImmediate(r));
+	}
+	throw new Error(`waitForReal timed out after ${timeoutMs}ms`);
+}
+
+function escapedSleepCommand(pidFile: string): string {
+	return `setsid bash -c 'echo $$ > ${JSON.stringify(pidFile)}; exec sleep 20'`;
+}
+
+function killRecordedProcess(pidFile: string): void {
+	try {
+		const pid = Number(readFileSync(pidFile, "utf8").trim());
+		if (Number.isInteger(pid) && pid > 0) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// Already exited.
+			}
+		}
+	} catch {
+		// PID file not written / already cleaned up.
+	}
+}
+
+function logFdStillOpen(logFile: string): boolean {
+	if (process.platform !== "linux" || !existsSync("/proc/self/fd")) return false;
+	const expected = resolve(logFile);
+	for (const entry of readdirSync("/proc/self/fd")) {
+		try {
+			const target = readlinkSync(join("/proc/self/fd", entry));
+			if (target === expected) return true;
+		} catch {
+			// FD may have closed between readdir and readlink.
+		}
+	}
+	return false;
 }
 
 it("bg_task helpers: validates guardrails and extracts generic multi-runner check summaries", () => {
@@ -574,6 +616,97 @@ it("independent BgTaskManager instances sharing a team logsDir never truncate ea
 	} finally {
 		m1.cancelAll("test cleanup");
 		m2.cancelAll("test cleanup");
+	}
+});
+
+it("bg_task settles and releases the log fd when an escaped descendant keeps stdio open after shell exit", async () => {
+	const dir = freshGitRepo("bg-escape-normal");
+	const paths = stewardPaths(dir);
+	const completed: string[] = [];
+	const manager = new BgTaskManager(paths, (event) => completed.push(event.task.id));
+	const pidFile = join(dir, "escaped.pid");
+	const startedAt = Date.now();
+	const res = manager.start({
+		owner: "boss",
+		command: `${escapedSleepCommand(pidFile)} &`,
+		dir,
+		dirLabel: ".",
+	});
+	try {
+		expect(res.ok, res.text).toBe(true);
+		const id = res.task!.id;
+		const logFile = res.task!.logFile;
+		await waitFor(() => manager.status("boss", id).task?.status !== "running", 3_000);
+		expect(Date.now() - startedAt).toBeLessThan(3_000);
+		expect(manager.status("boss", id).task?.status).toBe("passed");
+		expect(completed).toEqual([id]);
+		expect(logFdStillOpen(logFile)).toBe(false);
+	} finally {
+		manager.cancelAll("test cleanup");
+		killRecordedProcess(pidFile);
+	}
+});
+
+it("bg_task timeout settles and releases the log fd despite an escaped descendant holding stdio open", async () => {
+	const dir = freshGitRepo("bg-escape-timeout");
+	const paths = stewardPaths(dir);
+	const receipts: string[] = [];
+	const manager = new BgTaskManager(paths, (event) => receipts.push(event.receiptText));
+	const pidFile = join(dir, "escaped.pid");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const startedAt = Date.now();
+		const res = manager.start({
+			owner: "boss",
+			command: `${escapedSleepCommand(pidFile)} & sleep 20`,
+			dir,
+			dirLabel: ".",
+			timeoutSeconds: 10,
+		});
+		expect(res.ok, res.text).toBe(true);
+		const id = res.task!.id;
+		const logFile = res.task!.logFile;
+		await waitForReal(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+		await vi.advanceTimersByTimeAsync(10_000);
+		await vi.advanceTimersByTimeAsync(500);
+		expect(Date.now() - startedAt).toBeLessThan(3_000);
+		expect(manager.status("boss", id).task?.status).toBe("timed_out");
+		expect(receipts.join("\n")).toContain("[BG TASK TIMED OUT]");
+		expect(logFdStillOpen(logFile)).toBe(false);
+	} finally {
+		vi.useRealTimers();
+		manager.cancelAll("test cleanup");
+		killRecordedProcess(pidFile);
+	}
+});
+
+it("bg_task cancel settles and releases the log fd despite an escaped descendant holding stdio open", async () => {
+	const dir = freshGitRepo("bg-escape-cancel");
+	const paths = stewardPaths(dir);
+	const receipts: string[] = [];
+	const manager = new BgTaskManager(paths, (event) => receipts.push(event.receiptText));
+	const pidFile = join(dir, "escaped.pid");
+	const res = manager.start({
+		owner: "boss",
+		command: `${escapedSleepCommand(pidFile)} & sleep 20`,
+		dir,
+		dirLabel: ".",
+	});
+	try {
+		expect(res.ok, res.text).toBe(true);
+		const id = res.task!.id;
+		const logFile = res.task!.logFile;
+		await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0, 2_000);
+		const cancelledAt = Date.now();
+		manager.cancel("boss", id, "test escape cancel");
+		await waitFor(() => Boolean(manager.status("boss", id).task?.finishedAt), 3_000);
+		expect(Date.now() - cancelledAt).toBeLessThan(3_000);
+		expect(manager.status("boss", id).task?.status).toBe("cancelled");
+		expect(receipts).toEqual([]);
+		expect(logFdStillOpen(logFile)).toBe(false);
+	} finally {
+		manager.cancelAll("test cleanup");
+		killRecordedProcess(pidFile);
 	}
 });
 

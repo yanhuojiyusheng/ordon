@@ -43,6 +43,7 @@ export const BG_TASK_FAILURE_TAIL_MAX_CHARS = 1800;
 /** Maximum failing test/check titles listed inline on failed/timed-out `bg_task` receipts and `status` output. */
 export const BG_TASK_MAX_FAILURE_ITEMS = 10;
 
+const BG_TASK_STDIO_CLOSE_GRACE_MS = 300;
 const BG_TASK_MAX_TRACKED_FAILURES = 100;
 const BG_TASK_FAILURE_ITEM_MAX_CHARS = 160;
 const ROLLING_MEMORY_LINES = 400;
@@ -142,6 +143,9 @@ interface InternalBgTask extends BgTaskView {
 	pid?: number;
 	timeoutTimer?: ReturnType<typeof setTimeout>;
 	killFallbackTimer?: ReturnType<typeof setTimeout>;
+	closeFallbackTimer?: ReturnType<typeof setTimeout>;
+	observedExitCode?: number | null;
+	observedExitSignal?: NodeJS.Signals | null;
 	logFd?: number;
 	logBytes: number;
 	partialStdout: string;
@@ -871,19 +875,29 @@ export class BgTaskManager {
 		child.stderr?.on("data", (chunk: Buffer) => ingestChunk("stderr", chunk));
 
 		child.on("error", (err) => {
+			if (task.settled) return;
 			this.recordOutputLine(task, `[spawn error] ${err.message}`);
 			this.finishTask(task, null, null, "failed");
 		});
 
+		child.on("exit", (code, signal) => {
+			if (task.settled) return;
+			task.observedExitCode = code;
+			task.observedExitSignal = signal;
+			if (task.timeoutTimer) {
+				clearTimeout(task.timeoutTimer);
+				task.timeoutTimer = undefined;
+			}
+			// `close` waits for stdio EOF, which an escaped descendant can hold forever. Give it a short grace period
+			// after exit, then destroy the pipes and settle deterministically.
+			this.scheduleCloseFallback(task);
+		});
+
 		child.on("close", (code, signal) => {
-			if (task.partialStdout) {
-				this.recordOutputLine(task, task.partialStdout);
-				task.partialStdout = "";
-			}
-			if (task.partialStderr) {
-				this.recordOutputLine(task, task.partialStderr);
-				task.partialStderr = "";
-			}
+			if (task.settled) return;
+			task.observedExitCode = code;
+			task.observedExitSignal = signal;
+			this.flushPartialOutput(task);
 			const nextStatus: BgTaskStatus =
 				task.status === "cancelled" || task.status === "timed_out"
 					? task.status
@@ -902,6 +916,7 @@ export class BgTaskManager {
 				if (!task.settled) forceKillProcessGroup(task.pid, task.child);
 			}, 2_000);
 			task.killFallbackTimer.unref();
+			this.scheduleCloseFallback(task);
 		}, timeoutSec * 1_000);
 		task.timeoutTimer.unref();
 
@@ -926,6 +941,47 @@ export class BgTaskManager {
 			task: toView(task),
 			runningIds: this.runningIdsOf(input.owner),
 		};
+	}
+
+	private flushPartialOutput(task: InternalBgTask): void {
+		if (task.partialStdout) {
+			this.recordOutputLine(task, task.partialStdout);
+			task.partialStdout = "";
+		}
+		if (task.partialStderr) {
+			this.recordOutputLine(task, task.partialStderr);
+			task.partialStderr = "";
+		}
+	}
+
+	private scheduleCloseFallback(task: InternalBgTask): void {
+		if (task.settled || task.closeFallbackTimer) return;
+		task.closeFallbackTimer = setTimeout(() => {
+			task.closeFallbackTimer = undefined;
+			if (task.settled) return;
+			try {
+				task.child?.stdout?.destroy();
+			} catch {
+				// Ignore stream cleanup failure.
+			}
+			try {
+				task.child?.stderr?.destroy();
+			} catch {
+				// Ignore stream cleanup failure.
+			}
+			if (task.settled) return;
+			this.flushPartialOutput(task);
+			const code = task.observedExitCode ?? null;
+			const signal = task.observedExitSignal ?? null;
+			const nextStatus: BgTaskStatus =
+				task.status === "cancelled" || task.status === "timed_out"
+					? task.status
+					: code === 0
+						? "passed"
+						: "failed";
+			this.finishTask(task, code, signal, nextStatus);
+		}, BG_TASK_STDIO_CLOSE_GRACE_MS);
+		task.closeFallbackTimer.unref();
 	}
 
 	private recordOutputLine(task: InternalBgTask, rawLine: string): void {
@@ -977,6 +1033,10 @@ export class BgTaskManager {
 		if (task.killFallbackTimer) {
 			clearTimeout(task.killFallbackTimer);
 			task.killFallbackTimer = undefined;
+		}
+		if (task.closeFallbackTimer) {
+			clearTimeout(task.closeFallbackTimer);
+			task.closeFallbackTimer = undefined;
 		}
 		const wasAlreadyCancelled = task.status === "cancelled";
 		task.status = wasAlreadyCancelled ? "cancelled" : finalStatus;
@@ -1271,5 +1331,6 @@ export class BgTaskManager {
 			if (!task.settled) forceKillProcessGroup(pid, child);
 		}, 2_000);
 		task.killFallbackTimer.unref();
+		this.scheduleCloseFallback(task);
 	}
 }
