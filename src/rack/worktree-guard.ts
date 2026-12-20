@@ -2339,11 +2339,27 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
-	const abs = (isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw)).replace(/\\/g, "/");
+	const resolvedTarget = isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw);
+	const abs = resolvedTarget.replace(/\\/g, "/");
 	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
-	const cwdModules = `${normCwd}/node_modules`;
-	if (isolated && (abs === cwdModules || abs.startsWith(`${cwdModules}/`))) return true;
-	return /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)\/node_modules(?:\/|$)/.test(abs);
+	const canonicalAbs = canonicalExistingPath(resolvedTarget).replace(/\\/g, "/");
+	const canonicalCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+	const canonicalModules = canonicalExistingPath(join(canonicalCwd, "node_modules")).replace(/\\/g, "/").replace(/\/+$/, "");
+	const isInside = (path: string, root: string): boolean => path === root || path.startsWith(`${root}/`);
+	if (isolated) {
+		const cwdModules = `${normCwd}/node_modules`;
+		if (isInside(abs, cwdModules) || isInside(canonicalAbs, canonicalModules)) return true;
+		// A symlinked package inside node_modules can resolve past node_modules; inspect existing ancestors so the lexical alias
+		// (alias -> node_modules) is still recognized even when a deeper package symlink points into the main repo.
+		let probe = dirname(resolvedTarget);
+		while (probe !== dirname(probe)) {
+			if (isInside(canonicalExistingPath(probe).replace(/\\/g, "/").replace(/\/+$/, ""), canonicalModules)) return true;
+			if (probe === normCwd) break;
+			probe = dirname(probe);
+		}
+	}
+	const worktreeNodeModules = /(?:^|\/)\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)\/node_modules(?:\/|$)/;
+	return worktreeNodeModules.test(abs) || worktreeNodeModules.test(canonicalAbs);
 }
 
 /**
