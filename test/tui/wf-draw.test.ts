@@ -1,0 +1,99 @@
+/** Canvas drawing of the `k` pane Workflows graph (`src/tui/view/wf-draw.ts`). */
+
+import { describe, expect, it } from "vitest";
+import { Canvas } from "../../src/tui/view/canvas.js";
+import { createPalette } from "../../src/tui/view/palette.js";
+import { drawWorkflowGraph, routeCells, wfClock } from "../../src/tui/view/wf-draw.js";
+import { layoutWorkflowGraph, type WfDensity } from "../../src/tui/view/wf-layout.js";
+import { fakeTheme } from "./_view-helpers.js";
+import { sampleWorkflow } from "./_wf-fixtures.js";
+
+const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+$/, "");
+const NOW = 1_700_000_900_000;
+
+function draw(density: WfDensity, ascii = false, motion = false) {
+	const wf = sampleWorkflow({
+		nodes: sampleWorkflow().nodes.map((n) => (n.id === "impl" ? { ...n, startedAt: NOW - 252_000 } : n)),
+	});
+	const layout = layoutWorkflowGraph(wf, density);
+	const canvas = new Canvas(layout.width + 2, layout.height + 2);
+	const palette = createPalette(fakeTheme(), ascii, "en");
+	drawWorkflowGraph(canvas, wf, layout, { x: 1, y: 1, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+		palette,
+		lang: "en",
+		now: NOW,
+		motion,
+		selectedId: "impl",
+	});
+	return { lines: canvas.toLines().map(strip), raw: canvas.toLines(), layout, wf };
+}
+
+describe("workflow graph drawing", () => {
+	it("draws state-coded cards, outcome labels, joints and the loop lane", () => {
+		const { lines } = draw("card");
+		const text = lines.join("\n");
+		expect(text).toContain("╭ ✓ scan-a");
+		expect(text).toContain("┏ ● impl"); // running → heavy border
+		expect(text).toContain("┌ ○ test"); // run node → square corners
+		expect(text).toContain("$ pnpm check");
+		expect(text).toContain("04:12 ×2"); // running clock + activations
+		expect(text).toContain("✓▶"); // pass edge label right before the arrow
+		expect(text).toContain("↺ 1/3"); // loop counter on the lane
+		expect(text).toContain("⇥"); // exit marker on the output node
+		expect(text).toMatch(/ro ├─╮/); // fork joint on the source border
+		expect(text).toMatch(/├──▶│ laoxu/); // fan-in joins into one arrow
+	});
+
+	it("renders a one-row pill density", () => {
+		const { lines } = draw("pill");
+		const text = lines.join("\n");
+		expect(text).toContain("├─▶[✓plan]");
+		expect(text).toContain("[●impl ×2]");
+		expect(text).toContain("[○$test]──✓▶[○review⇥]");
+		expect(text).toContain("↺ 1/3");
+	});
+
+	it("stays pure ASCII when the view runs in ascii mode", () => {
+		for (const density of ["card", "pill"] as const) {
+			const { lines } = draw(density, true);
+			for (const line of lines) expect(line).toMatch(/^[\x20-\x7e]*$/);
+		}
+	});
+
+	it("highlights the selected node title and animates a flow dot only with motion on", () => {
+		const still = draw("card");
+		expect(still.raw.join("\n")).toContain("\x1b[7m"); // inverse title on the selected node
+		expect(still.lines.join("\n")).not.toContain("•");
+		const moving = draw("card", false, true);
+		expect(moving.lines.join("\n")).toContain("•");
+	});
+
+	it("clips to the viewport and honours the pan offset", () => {
+		const wf = sampleWorkflow();
+		const layout = layoutWorkflowGraph(wf, "card");
+		const canvas = new Canvas(30, 6);
+		const palette = createPalette(fakeTheme(), false, "en");
+		drawWorkflowGraph(canvas, wf, layout, { x: 2, y: 1, w: 20, h: 4 }, { x: layout.boxes.get("impl")!.x, y: 0 }, {
+			palette,
+			lang: "en",
+			now: NOW,
+			motion: false,
+		});
+		const lines = canvas.toLines().map(strip);
+		expect(lines[0]).toBe("");
+		expect(lines[5]).toBe("");
+		for (const line of lines) expect(line.length).toBeLessThanOrEqual(22);
+		expect(lines.join("\n")).toContain("impl");
+	});
+
+	it("walks route cells from the source exit up to (not including) the arrow", () => {
+		const { layout } = draw("card");
+		for (const route of layout.routes) {
+			const cells = routeCells(route);
+			expect(cells[0]).toEqual(route.points[0]);
+			expect(cells.some((c) => c.x === route.arrow.x && c.y === route.arrow.y)).toBe(false);
+		}
+		expect(wfClock(252_000)).toBe("04:12");
+		expect(wfClock(3_725_000)).toBe("1:02:05");
+	});
+});

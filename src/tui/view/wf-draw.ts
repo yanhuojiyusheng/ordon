@@ -1,0 +1,311 @@
+/**
+ * Canvas drawing for the `k` pane Workflows graph: rasterizes `wf-layout.ts` routes through a
+ * 4-direction line mask (so forks and joins become `├ ┤ ┬ ┴ ┼` automatically), then draws node cards
+ * or pills, arrow heads, outcome labels, loop counters and the optional flow dot on top.
+ *
+ * Everything goes through `Canvas` clipping; nothing here writes raw ANSI.
+ */
+
+import type { Canvas, CellStyle } from "./canvas.js";
+import type { ViewPalette } from "./palette.js";
+import { type StewardLanguage, pickLang, TXT } from "./text.js";
+import type { Rect, ViewWfEdge, ViewWfNode, ViewWorkflow } from "./types.js";
+import { type WfEdgeRoute, type WfGraphLayout, wfPillText, wfStateIcon } from "./wf-layout.js";
+
+const N = 1;
+const E = 2;
+const S = 4;
+const W = 8;
+
+type LinePattern = "solid" | "dashed" | "dotted";
+
+const UNICODE_MASK: Record<number, string> = {
+	[N]: "│",
+	[S]: "│",
+	[N | S]: "│",
+	[E]: "─",
+	[W]: "─",
+	[E | W]: "─",
+	[E | S]: "╭",
+	[W | S]: "╮",
+	[N | E]: "╰",
+	[N | W]: "╯",
+	[N | E | S]: "├",
+	[N | W | S]: "┤",
+	[E | W | S]: "┬",
+	[N | E | W]: "┴",
+	[N | E | S | W]: "┼",
+};
+
+function maskGlyph(mask: number, pattern: LinePattern, ascii: boolean): string {
+	const horizontal = (mask & (N | S)) === 0;
+	const vertical = (mask & (E | W)) === 0;
+	if (ascii) {
+		if (horizontal) return pattern === "solid" ? "-" : ".";
+		if (vertical) return pattern === "solid" ? "|" : ":";
+		return "+";
+	}
+	if (horizontal && pattern !== "solid") return pattern === "dashed" ? "╌" : "┈";
+	if (vertical && pattern !== "solid") return pattern === "dashed" ? "╎" : "┊";
+	return UNICODE_MASK[mask] ?? "┼";
+}
+
+/** Visual priority so a fired path is never hidden under an idle one at a shared cell. */
+function edgeRank(edge: ViewWfEdge): number {
+	if (edge.token === "fired") return 3;
+	if (edge.token === "none") return 2;
+	return 1;
+}
+
+export function wfEdgeStyle(edge: ViewWfEdge, palette: ViewPalette): CellStyle {
+	if (edge.token === "skipped") return palette.style("dim");
+	const fired = edge.token === "fired";
+	if (edge.when === "pass") return palette.style("success", fired ? { bold: true } : { dim: true });
+	if (edge.when === "fail") return palette.style("error", fired ? { bold: true } : { dim: true });
+	if (edge.back) return palette.style("warning", fired ? { bold: true } : { dim: true });
+	return fired ? palette.style("text") : palette.style("borderMuted");
+}
+
+function edgePattern(edge: ViewWfEdge): LinePattern {
+	if (edge.token === "skipped") return "dotted";
+	return edge.when === "fail" || edge.back ? "dashed" : "solid";
+}
+
+export interface WfNodeVisual {
+	color: string;
+	bold: boolean;
+	dim: boolean;
+	border: "rounded" | "single" | "heavy" | "dashed";
+}
+
+export function wfNodeVisual(node: ViewWfNode): WfNodeVisual {
+	const base = node.kind === "run" ? "single" : "rounded";
+	switch (node.state) {
+		case "running":
+			return { color: "accent", bold: true, dim: false, border: "heavy" };
+		case "passed":
+		case "done":
+			return { color: node.verdict === "fail" ? "error" : "success", bold: false, dim: false, border: base };
+		case "failed":
+			return { color: "error", bold: false, dim: false, border: base };
+		case "blocked":
+			return { color: "error", bold: true, dim: false, border: "heavy" };
+		case "skipped":
+		case "cancelled":
+			return { color: "dim", bold: false, dim: true, border: "dashed" };
+		case "external":
+			return { color: "muted", bold: false, dim: false, border: "dashed" };
+		default:
+			return { color: "muted", bold: false, dim: false, border: "dashed" };
+	}
+}
+
+export function wfStateWord(node: ViewWfNode, lang: StewardLanguage): string {
+	const T = TXT.wfState;
+	switch (node.state) {
+		case "running":
+			return pickLang(lang, T.running);
+		case "passed":
+			return pickLang(lang, T.passed);
+		case "failed":
+			return pickLang(lang, T.failed);
+		case "done":
+			return pickLang(lang, node.verdict === "fail" ? T.failed : node.verdict === "pass" ? T.passed : T.done);
+		case "blocked":
+			return pickLang(lang, T.blocked);
+		case "skipped":
+			return pickLang(lang, T.skipped);
+		case "cancelled":
+			return pickLang(lang, T.cancelled);
+		case "external":
+			return pickLang(lang, T.external);
+		default:
+			return pickLang(lang, T.waiting);
+	}
+}
+
+/** `mm:ss` / `h:mm:ss` clock used on running cards. */
+export function wfClock(ms: number): string {
+	const total = Math.max(0, Math.floor(ms / 1000));
+	const h = Math.floor(total / 3600);
+	const m = Math.floor((total % 3600) / 60);
+	const s = total % 60;
+	const mm = String(m).padStart(2, "0");
+	const ss = String(s).padStart(2, "0");
+	return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export interface WfDrawOptions {
+	palette: ViewPalette;
+	lang: StewardLanguage;
+	now: number;
+	/** Flow dot + running-card breathing (config `view.motion`). */
+	motion: boolean;
+	selectedId?: string;
+}
+
+interface LineCell {
+	mask: number;
+	rank: number;
+	style: CellStyle;
+	pattern: LinePattern;
+}
+
+/** Ordered cells along a route (start → arrow, arrow excluded). */
+export function routeCells(route: WfEdgeRoute): Array<{ x: number; y: number }> {
+	const cells: Array<{ x: number; y: number }> = [];
+	const pts = route.points;
+	for (let i = 0; i < pts.length - 1; i += 1) {
+		const p = pts[i]!;
+		const q = pts[i + 1]!;
+		const dx = Math.sign(q.x - p.x);
+		const dy = Math.sign(q.y - p.y);
+		let x = p.x;
+		let y = p.y;
+		if (i === 0) cells.push({ x, y });
+		while (x !== q.x || y !== q.y) {
+			x += dx;
+			y += dy;
+			cells.push({ x, y });
+		}
+	}
+	const last = cells[cells.length - 1];
+	if (last && last.x === route.arrow.x && last.y === route.arrow.y) cells.pop();
+	return cells;
+}
+
+/**
+ * Draw the whole graph with its origin at `(viewport.x - offsetX, viewport.y - offsetY)`, clipped to `viewport`.
+ */
+export function drawWorkflowGraph(
+	canvas: Canvas,
+	wf: Pick<ViewWorkflow, "nodes" | "edges">,
+	layout: WfGraphLayout,
+	viewport: Rect,
+	offset: { x: number; y: number },
+	opts: WfDrawOptions,
+): void {
+	const { palette, lang } = opts;
+	const ascii = palette.ascii;
+	const ox = viewport.x - offset.x;
+	const oy = viewport.y - offset.y;
+	const nodeById = new Map(wf.nodes.map((n) => [n.id, n]));
+
+	canvas.withClip(viewport, () => {
+		// 1. Line mask.
+		const grid = new Map<number, LineCell>();
+		const key = (x: number, y: number) => y * 100_000 + x;
+		const touch = (x: number, y: number, bits: number, edge: ViewWfEdge, style: CellStyle) => {
+			const k = key(x, y);
+			const rank = edgeRank(edge);
+			const cur = grid.get(k);
+			if (!cur) {
+				grid.set(k, { mask: bits, rank, style, pattern: edgePattern(edge) });
+				return;
+			}
+			cur.mask |= bits;
+			if (rank > cur.rank) {
+				cur.rank = rank;
+				cur.style = style;
+				cur.pattern = edgePattern(edge);
+			}
+		};
+		const ordered = [...layout.routes].sort((a, b) => edgeRank(wf.edges[a.edge]!) - edgeRank(wf.edges[b.edge]!));
+		for (const route of ordered) {
+			const edge = wf.edges[route.edge]!;
+			const style = wfEdgeStyle(edge, palette);
+			const cells = routeCells(route);
+			for (let i = 0; i < cells.length; i += 1) {
+				const c = cells[i]!;
+				const prev = i === 0 ? { x: c.x - 1, y: c.y } : cells[i - 1]!;
+				const next = i === cells.length - 1 ? route.arrow : cells[i + 1]!;
+				let bits = 0;
+				for (const nb of [prev, next]) {
+					if (nb.x < c.x) bits |= W;
+					else if (nb.x > c.x) bits |= E;
+					else if (nb.y < c.y) bits |= N;
+					else if (nb.y > c.y) bits |= S;
+				}
+				touch(c.x, c.y, bits, edge, style);
+			}
+		}
+		for (const [k, cell] of grid) {
+			const y = Math.floor(k / 100_000);
+			const x = k - y * 100_000;
+			canvas.setCell(ox + x, oy + y, maskGlyph(cell.mask, cell.pattern, ascii), cell.style);
+		}
+
+		// 2. Nodes.
+		for (const node of wf.nodes) {
+			const box = layout.boxes.get(node.id);
+			if (!box) continue;
+			const x = ox + box.x;
+			const y = oy + box.y;
+			const vis = wfNodeVisual(node);
+			const selected = node.id === opts.selectedId;
+			const breathe = opts.motion && node.state === "running" && Math.floor(opts.now / 600) % 2 === 1;
+			const color: CellStyle = palette.style(vis.color, {
+				bold: vis.bold || selected,
+				...(vis.dim || breathe ? { dim: true } : {}),
+			});
+			if (layout.density === "pill") {
+				canvas.drawText(x, y, wfPillText(node, ascii), selected ? { ...color, inverse: true } : color, box.w, true, ascii);
+				continue;
+			}
+			canvas.drawBox(x, y, box.w, box.h, color, { kind: vis.border, fill: true, ascii });
+			const title = ` ${wfStateIcon(node.state, ascii)} ${node.id} `;
+			canvas.drawText(x + 1, y, title, selected ? { ...color, inverse: true, bold: true } : color, box.w - 3, true, ascii);
+			// Middle row: executor / command + write marker.
+			const marker = node.kind === "agent" ? (node.readOnly ? "ro" : ascii ? "w" : "✎") : "";
+			const innerW = box.w - 4;
+			const labelW = Math.max(1, innerW - (marker ? marker.length + 1 : 0));
+			const labelStyle = node.state === "skipped" || node.state === "cancelled" ? palette.style("dim") : palette.style("text");
+			canvas.drawText(x + 2, y + 1, node.label, labelStyle, labelW, true, ascii);
+			if (marker) {
+				const ms = node.readOnly ? palette.style("dim") : palette.style("warning", { bold: true });
+				canvas.drawText(x + box.w - 2 - marker.length, y + 1, marker, ms, marker.length, false, ascii);
+			}
+			// Bottom border: state word · ×N · elapsed, plus the exit marker.
+			let status = node.state === "running" && node.startedAt ? wfClock(opts.now - node.startedAt) : wfStateWord(node, lang);
+			if (node.activations > 1) status += ` ${ascii ? "x" : "×"}${node.activations}`;
+			const exitMark = node.isOutput ? (ascii ? "#" : "⇥") : "";
+			canvas.drawText(x + 1, y + box.h - 1, ` ${status} `, color, box.w - (exitMark ? 4 : 3), true, ascii);
+			if (exitMark) canvas.setCell(x + box.w - 2, y + box.h - 1, exitMark, palette.style("success", { bold: true }));
+		}
+
+		// 3. Joints on source borders, arrow heads, labels, flow dots.
+		for (const route of layout.routes) {
+			const edge = wf.edges[route.edge]!;
+			const style = wfEdgeStyle(edge, palette);
+			const src = layout.boxes.get(edge.from);
+			const start = route.points[0]!;
+			if (src && layout.density === "card") {
+				const jx = ox + start.x - 1;
+				const jy = oy + start.y;
+				const cur = canvas.getChar(jx, jy);
+				const joint = ascii ? "+" : cur === "┃" ? "┣" : cur === "╯" || cur === "┘" || cur === "┛" ? "┴" : cur === "│" || cur === "┆" ? "├" : undefined;
+				if (joint) canvas.setCell(jx, jy, joint, canvas.getStyle(jx, jy));
+			}
+			const head = route.arrow.dir === "up" ? palette.icons.arrow.up : palette.icons.arrow.right;
+			canvas.setCell(ox + route.arrow.x, oy + route.arrow.y, head, style);
+			if (route.label && edge.when !== "always") {
+				const glyph = edge.when === "pass" ? (ascii ? "v" : "✓") : ascii ? "x" : "✗";
+				canvas.setCell(ox + route.label.x, oy + route.label.y, glyph, style);
+			}
+			if (route.loopLabel) {
+				const bound = edge.max !== undefined ? `${edge.runs}/${edge.max}` : `×${edge.runs}`;
+				const text = ` ${ascii ? "@" : "↺"} ${bound} `;
+				const lx = ox + route.loopLabel.x - Math.floor(text.length / 2);
+				canvas.drawText(lx, oy + route.loopLabel.y, text, style, text.length, false, ascii);
+			}
+			const target = nodeById.get(edge.to);
+			if (opts.motion && !route.back && edge.token === "fired" && target?.state === "running") {
+				const cells = routeCells(route);
+				if (cells.length > 1) {
+					const c = cells[Math.floor(opts.now / 90) % cells.length]!;
+					canvas.setCell(ox + c.x, oy + c.y, ascii ? "o" : "•", palette.style("accent", { bold: true }));
+				}
+			}
+		}
+	});
+}
