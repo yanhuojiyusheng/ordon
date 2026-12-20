@@ -115,6 +115,47 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		}
 	});
 
+	it("masks camelCase, snake_case and kebab-case credential keys without over-redacting ordinary words or counters", () => {
+		for (const raw of [
+			'{"secretKey":"abc"}',
+			'{"passwordHash":"abc"}',
+			'{"apiSecret":"abc"}',
+			'{"secret":"abc"}',
+			'{"accessKey":"abc"}',
+			'{"authToken":"abc"}',
+			'{"clientSecret":"abc"}',
+			'{"privateKey":"abc"}',
+			'{"secret_key":"abc"}',
+			'{"api-key":"abc"}',
+			'{"sessionId":"abc"}',
+		]) {
+			const expected = raw.replace('"abc"', '"[REDACTED]"');
+			const redacted = redactCommandSecrets(raw);
+			expect(redacted, raw).toBe(expected);
+			expect(redactCommandSecrets(redacted), `idempotent: ${raw}`).toBe(redacted);
+		}
+		for (const raw of ['{"apiSecret":"[REDACTED]"}', '{"secret":"[REDACTED]"}', '{"accessKey":"[REDACTED]"}']) {
+			expect(redactCommandSecrets(raw), raw).toBe(raw);
+		}
+		for (const raw of [
+			'{"tokenizer":"gpt4"}',
+			'{"author":"alice"}',
+			'{"secretary":"bob"}',
+			'{"keyboard":"qwerty"}',
+			'{"publicKey":"abc"}',
+			'{"secrets":3}',
+			'{"secretCount": 3}',
+		]) {
+			expect(redactCommandSecrets(raw), raw).toBe(raw);
+		}
+		const ordinaryAssignments =
+			"tokenizer=abc secretary=bob author=alice keyboard=qwerty publicKey=abc secrets=3 --tokenizer=abc --secretary bob --author alice --public-key abc";
+		expect(redactCommandSecrets(ordinaryAssignments)).toBe(ordinaryAssignments);
+		expect(redactCommandSecrets("secretKey=abc passwordHash=abc apiSecret=abc --secret-key abc --password-hash=abc")).toBe(
+			"secretKey=[REDACTED] passwordHash=[REDACTED] apiSecret=[REDACTED] --secret-key=[REDACTED] --password-hash=[REDACTED]",
+		);
+	});
+
 	it("stays linear on long unbroken and malformed-brace lines", () => {
 		const huge = `${'a'.repeat(40_000)}: 1`;
 		const started = performance.now();

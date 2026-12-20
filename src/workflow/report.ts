@@ -68,9 +68,11 @@ const CODE_PLAIN_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*[,;)\]}]*$/;
 /** Lexer/parser state identifiers (`inToken`, `nextToken`, `rawToken`, …) whose unquoted code assignments are not secrets. */
 const PARSER_TOKEN_IDENT_RE =
 	/^(?:in|is|has|next|prev|cur|current|first|last|raw|clean|peek|read|scan|parse|flush|shell|word)Tokens?$/;
-/** Colon-form credential keys (`password`, `api_key`, `access_tokens`, …). */
-const COLON_SECRET_KEYWORD_RE =
-	/(?:PASSWORDS?|PASSWDS?|SECRETS?|TOKENS?|API[_-]?KEYS?|ACCESS[_-]?KEYS?|CREDENTIALS?|SESSION[_-]?IDS?|PRIVATE[_-]?KEYS?)(?![A-Za-z0-9])/i;
+/**
+ * Credential keys are matched by whole word segments rather than substrings, so camelCase / snake_case / kebab-case
+ * spellings (`secretKey`, `passwordHash`, `api-secret`, …) match while ordinary words (`tokenizer`, `secretary`,
+ * `keyboard`, `author`, `publicKey`) stay untouched.
+ */
 /** Candidate `key:` prefixes; keys may be wrapped in plain or backslash-escaped quotes (`"token":`, `\"token\":`). */
 const COLON_PREFIX_RE = /(?<![A-Za-z0-9_.-])((?:\\?["'])?[A-Za-z0-9_.-]*(?:\\?["'])?[ \t]*:[ \t]*)/g;
 const MAX_COLON_BRACE_CHARS = 512;
@@ -91,8 +93,8 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
  * is not hit accidentally; non-sensitive option names such as `--region cn-north-1` do not match the keywords and are kept.
  */
 const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
-const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*(?:"[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
-const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+(?:"[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
+const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*("[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
+const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+("[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
 const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
 /**
  * Credentials in schemeful URLs/DSNs (`scheme://user:pass@host`, `scheme://:pass@host`, `scheme://token@host`).
@@ -217,6 +219,49 @@ function maskColonSecretValue(value: string): string {
 	return `[REDACTED]${trailing}`;
 }
 
+/** Split a credential key into lowercase word segments across separators and camelCase boundaries. */
+function credentialKeySegments(key: string): string[] {
+	return key
+		.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+		.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+		.split(/[^A-Za-z0-9]+/)
+		.filter(Boolean)
+		.map((segment) => segment.toLowerCase());
+}
+
+/** Match credential key names by whole word segments (camelCase / snake_case / kebab-case) instead of substrings. */
+function isCredentialKeyName(key: string, includeHeaders = true): boolean {
+	if (includeHeaders) {
+		const exact = key.replace(/^--?/, "").toLowerCase();
+		if (/^(?:auth|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)$/.test(exact)) return true;
+	}
+	const segments = credentialKeySegments(key);
+	for (let i = 0; i < segments.length; i += 1) {
+		const segment = segments[i]!;
+		if (/^(?:passwords?|passwds?|secrets?|tokens?|credentials?)$/.test(segment)) return true;
+		if (
+			/^(?:api|access|private|secret)keys?$/.test(segment) ||
+			/^sessionids?$/.test(segment) ||
+			/^(?:password|passwd)(?:hash|hashvalue)?$/.test(segment) ||
+			/^(?:auth|client|refresh|access|api|bearer|csrf)secrets?$/.test(segment) ||
+			/^(?:auth|client|refresh|access|api|bearer|csrf)tokens?$/.test(segment)
+		) return true;
+		const next = segments[i + 1];
+		if (!next) continue;
+		if (segment === "session" && /^ids?$/.test(next)) return true;
+		if (/^(?:api|access|private)$/.test(segment) && /^keys?$/.test(next)) return true;
+	}
+	return false;
+}
+
+/** Plural `secrets` / `secretCount` numeric fields are statistics, not credential values. */
+function isStatisticalSecretKey(key: string): boolean {
+	const segments = credentialKeySegments(key);
+	if (!segments.some((segment) => /^secrets?$/.test(segment))) return false;
+	if (segments.includes("secrets") && segments.length === 1) return true;
+	return segments.some((segment) => /^(?:count|total|num|number|max|min)$/.test(segment));
+}
+
 /** Token-usage counters such as `maxTokens`, `total_tokens`, or `bossTokens` are statistics, not credentials. */
 function isStatisticalTokenKey(key: string): boolean {
 	if (/^tokens$/i.test(key)) return true;
@@ -226,7 +271,18 @@ function isStatisticalTokenKey(key: string): boolean {
 	if (/(?:max|min|total|input|output|prompt|completion|cached|reasoning|num|number|count)[a-z0-9_-]*tokens?(?:[_-][a-z0-9]+)*$/i.test(key)) {
 		return true;
 	}
-	return /^tokens?[_-](?:count|limit|budget|window|size|length|max|min|total|usage|rate|price|cost|per)/i.test(key);
+	if (/^tokens?[_-](?:count|limit|budget|window|size|length|max|min|total|usage|rate|price|cost|per)/i.test(key)) return true;
+	const segments = credentialKeySegments(key);
+	const tokenIndex = segments.findIndex((segment) => /^tokens?$/.test(segment));
+	if (tokenIndex < 0) return false;
+	const before = segments.slice(0, tokenIndex);
+	if (before.some((segment) => /^(?:access|auth|api|refresh|bearer|id|csrf|session|secret|private)$/.test(segment))) return false;
+	const qualifiers = [...before, ...segments.slice(tokenIndex + 1)];
+	return qualifiers.some((segment) =>
+		/^(?:max|min|total|input|output|prompt|completion|cached|reasoning|num|number|count|limit|budget|window|size|length|usage|rate|price|cost|per)$/.test(
+			segment,
+		),
+	);
 }
 
 /** Decide whether an unquoted `key = value` match is clearly source-code syntax rather than a bare secret assignment. */
@@ -261,6 +317,8 @@ function redactSecretAssignment(
 	offset: number,
 	source: string,
 ): string {
+	if (!isCredentialKeyName(key)) return match;
+	if (isStatisticalSecretKey(key) && isNumericColonValue(value)) return match;
 	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
 	if (quote) {
 		const inner = value.slice(1, -1);
@@ -475,7 +533,7 @@ function redactColonSecrets(text: string): string {
 			.trim()
 			.replace(/^\\?["']/, "")
 			.replace(/\\?["']$/, "");
-		if (!COLON_SECRET_KEYWORD_RE.test(key)) continue;
+		if (!isCredentialKeyName(key, false)) continue;
 		const { lineStart, structured } = classifyColonContext(text, match.index, prefix);
 		const quotedKey =
 			prefix.startsWith('"') ||
@@ -491,7 +549,7 @@ function redactColonSecrets(text: string): string {
 		if (valueEnd === undefined) continue;
 		const value = text.slice(valueStart, valueEnd);
 		const trimmed = value.replace(/[ \t]+$/, "");
-		if (isStatisticalTokenKey(key) && isNumericColonValue(value)) continue;
+		if ((isStatisticalTokenKey(key) || isStatisticalSecretKey(key)) && isNumericColonValue(value)) continue;
 		if (!isQuoted && COLON_NON_SECRET_LITERAL_RE.test(trimmed)) continue;
 		if (!isQuoted && !quotedKey && isCodeColonExpression(key, trimmed)) continue;
 		if (!isQuoted && !lineStart && !structured && !looksLikeInlineColonSecret(trimmed)) continue;
@@ -517,8 +575,14 @@ export function redactCommandSecrets(text: string): string {
 		})
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
 		.replace(SECRET_ASSIGN_RE, redactSecretAssignment)
-		.replace(FLAG_SECRET_EQ_RE, "$1$2=[REDACTED]")
-		.replace(FLAG_SECRET_SPACE_RE, "$1$2=[REDACTED]")
+		.replace(FLAG_SECRET_EQ_RE, (match: string, ws: string, flag: string, value: string) => {
+			if (!isCredentialKeyName(flag) || (isStatisticalSecretKey(flag) && isNumericColonValue(value))) return match;
+			return `${ws}${flag}=[REDACTED]`;
+		})
+		.replace(FLAG_SECRET_SPACE_RE, (match: string, ws: string, flag: string, value: string) => {
+			if (!isCredentialKeyName(flag) || (isStatisticalSecretKey(flag) && isNumericColonValue(value))) return match;
+			return `${ws}${flag}=[REDACTED]`;
+		})
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
 		.replace(URL_CRED_RE, (match: string, prefix: string, _scheme: string, _password: string | undefined, token: string | undefined) =>
