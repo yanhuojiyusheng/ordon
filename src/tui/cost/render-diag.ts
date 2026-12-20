@@ -301,7 +301,7 @@ export function renderDiagTab(
 			const missPart = pickLang(lang, bi(`miss ${fmtTok(ev.missedTokens)}`, `未命中 ${fmtTok(ev.missedTokens)}`));
 			const idlePart =
 				ev.idleMs !== undefined && ev.idleMs >= 1000
-					? pickLang(lang, bi(`  idle ${Math.round(ev.idleMs / 1000)}s`, `  间隔 ${Math.round(ev.idleMs / 1000)}s`))
+					? pickLang(lang, bi(`  idle ${formatDuration(ev.idleMs)}`, `  间隔 ${formatDuration(ev.idleMs)}`))
 					: "";
 			const trig = formatTriggerKey(ev.triggerKey, lookup, lang);
 			lines.push({

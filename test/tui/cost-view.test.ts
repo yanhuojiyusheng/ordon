@@ -2358,3 +2358,24 @@ it("cost view: goal task detail modal auto-wraps long lines and displays full ta
 	expect(fullText).toContain("END_OF_DELIVERABLE_LINE");
 	expect(fullText).toContain("tail-marker-14");
 });
+
+it("cost view: diag idle duration does not round 59_600ms up to 60s", () => {
+	const input = makeRichSnapshotInput();
+	const traces = (input.traces ?? []).map((trace) =>
+		trace.agent?.name === "r1" && trace.cache ? { ...trace, cache: { ...trace.cache, idleMs: 59_600 } } : trace,
+	);
+	const snap = buildCostSnapshot({ ...input, traces });
+	const state: CostViewState = {
+		tab: "diag",
+		sortKey: "cost",
+		cursor: 0,
+		scroll: 0,
+		detailScroll: 0,
+		showHelp: false,
+	};
+	const text = stripTerminalSequences(
+		renderCostView(snap, state, 120, 40, createPalette(fakeTheme("dark"), false), undefined, "en").join("\n"),
+	);
+	expect(text.includes("idle 59.6s"), `diag should format idleMs=59_600 as 59.6s, actual:\n${text}`).toBeTruthy();
+	expect(text.includes("idle 60s"), "diag must not render the 60s boundary artifact").toBeFalsy();
+});
