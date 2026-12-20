@@ -1077,6 +1077,30 @@ function expandShellPositionals(command: string, positionalArgs: readonly (strin
 	return out;
 }
 
+function resolveCdTarget(
+	cmd: "cd" | "pushd",
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext,
+): string | undefined {
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i] ?? "";
+		if (!endOpts) {
+			if (arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (arg === "-L" || arg === "-P" || arg === "-e") continue;
+			if (arg.startsWith("-") || (cmd === "pushd" && /^\+\d+$/.test(arg))) return undefined;
+		}
+		const resolved = resolveWordText(raw?.[i], arg, ctx);
+		if (resolved === undefined || !resolved.trim()) return undefined;
+		return resolved;
+	}
+	return undefined;
+}
+
 function inspectShellCommand(
 	command: string,
 	depth: number,
@@ -1095,6 +1119,7 @@ function inspectShellCommand(
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
 	const shellVars = new Map<string, string>();
+	const dirStack: string[] = [];
 	let cwd = baseCwd;
 	for (const segment of segments) {
 		const variants = tokenizeSegment(segment);
@@ -1120,12 +1145,26 @@ function inspectShellCommand(
 			const raw = words.slice(words.length - rest.length);
 
 			// A leading `cd <dir>` moves the rest of the command: alias lookup has to follow it (`cd B && git q`).
+			// Resolve static shell assignments (`DIR=/repo; cd "$DIR"`) so foreign paths stay trackable; anything else
+			// (unresolved variables, globs, command substitutions, `cd -`, bare `popd`) is tracked as unknown and fails closed.
+			if (cmd === "popd") {
+				cwd = dirStack.length > 0 ? dirStack.pop()! : CWD_UNKNOWN;
+				continue;
+			}
 			if (cmd === "cd" || cmd === "pushd") {
-				const target = rest.find((arg) => arg && !arg.startsWith("-"));
-				cwd =
-					target === undefined || /[$`*?]/.test(target) || target === "~" || target.startsWith("~")
-						? CWD_UNKNOWN
-						: resolve(cwd ?? process.cwd(), target);
+				const target = resolveCdTarget(cmd, rest, raw, { vars: shellVars, substitutions });
+				let nextCwd = CWD_UNKNOWN;
+				if (
+					target !== undefined &&
+					!target.startsWith("~") &&
+					!/[$`*?]/.test(target) &&
+					!target.includes("[")
+				) {
+					if (isAbsolute(target)) nextCwd = target;
+					else if (cwd !== undefined && cwd !== CWD_UNKNOWN) nextCwd = resolve(cwd, target);
+				}
+				if (cmd === "pushd") dirStack.push(cwd ?? CWD_UNKNOWN);
+				cwd = nextCwd;
 				continue;
 			}
 			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
@@ -3396,6 +3435,42 @@ function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 	return false;
 }
 
+function isHarmlessOutputRedirectTarget(target: string | undefined): boolean {
+	const trimmed = target?.trim();
+	if (!trimmed) return false;
+	return trimmed === "/dev/null" || /^\/dev\/fd\/\d+$/.test(trimmed);
+}
+
+function hasUnknownCwdWriteRedirect(
+	segment: string | undefined,
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): boolean {
+	if (segment) {
+		for (const target of extractUnquotedOutputRedirectTargets(segment)) {
+			if (!isHarmlessOutputRedirectTarget(target)) return true;
+		}
+	}
+	for (const target of tokenOutputRedirectTargets(rest, raw)) {
+		const resolved = resolveWordText(target.word, target.arg, ctx);
+		if (resolved === undefined || !isHarmlessOutputRedirectTarget(resolved)) return true;
+	}
+	return false;
+}
+
+function isReadOnlyGitCommandForUnknownCwd(
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+): boolean {
+	const subIdx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
+	if (subIdx < 0) return true;
+	const sub = resolveWordText(raw?.[subIdx], rest[subIdx]!, ctx);
+	if (sub === undefined) return false;
+	return isReadOnlyGitAction(sub, rest.slice(subIdx + 1));
+}
+
 /**
  * Check whether a shell command executed from inside an isolated worktree attempts a mutating git or filesystem operation
  * against the main repository root or another worktree (e.g. `departments/<dept>/worktree` or a sibling member worktree).
@@ -3429,6 +3504,11 @@ function containsCrossWorktreeWriteCommandWithContext(
 		(cmd, rest, env, cwd, raw, segment, _headExpanded, ctx) => {
 			const segmentEnv = mergePrefixEnv(initialEnv, env);
 			const effectiveCwd = cwd ?? baseCwd;
+			if (effectiveCwd === CWD_UNKNOWN) {
+				if (hasUnknownCwdWriteRedirect(segment, rest, raw, ctx)) return true;
+				if (cmd === "git" || cmd === "git.exe") return !isReadOnlyGitCommandForUnknownCwd(rest, raw, ctx);
+				return !isForeignCwdReadOnlyCmd(cmd, rest);
+			}
 			const detect = (
 				innerCmd: string,
 				innerRest: string[],

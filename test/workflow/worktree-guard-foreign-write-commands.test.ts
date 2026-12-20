@@ -81,6 +81,45 @@ describe("worktree-guard: find/sort/zip cross-worktree writes", () => {
 	});
 });
 
+describe("worktree-guard: unknown cd/pushd cwd fails closed", () => {
+	it("blocks unresolved cd/pushd targets and resolves static assignments, while allowing read-only commands", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`DIR="${repo}"; cd "$DIR" && touch foo`,
+			`DIR="${repo}"; cd "$DIR" && echo x > a`,
+			`cd $UNKNOWN && touch foo`,
+			`cd $(echo "${repo}") && rm -f x`,
+			`pushd $UNKNOWN && echo x > a`,
+			`cd "${repo}"/src* && touch x`,
+			`cd $UNKNOWN && git reset --hard`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected unknown-cwd write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`cd $UNKNOWN && ls`,
+			`cd $UNKNOWN && ls 2>/dev/null`,
+			`cd $UNKNOWN && git status`,
+			`cd $UNKNOWN && cat README.md`,
+			`DIR="${repo}"; cd "$DIR" && ls`,
+			`cd src && touch a.ts`,
+			`DIR=src; cd "$DIR" && touch b.ts`,
+			`pushd src && touch c.ts`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected unknown-cwd read/own-worktree command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: variable-expanded cross-worktree writes", () => {
 	it("blocks resolved/unresolved variable paths and nested positional writes without breaking own-worktree variables", () => {
 		const { repo, ownWt } = createWorktreeFixture();
