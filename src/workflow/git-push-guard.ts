@@ -735,6 +735,14 @@ function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): 
 const MAX_GIT_ALIAS_DEPTH = 8;
 
 /**
+ * Maximum nested command-string / substitution depth inspected before failing closed. Every nesting
+ * level re-scans its body, so bounding depth keeps the scan linear in input size for adversarial
+ * nesting (`$($($(...)))`, nested `-c` strings) and prevents call-stack exhaustion; real commands
+ * nest only a few levels deep (`$($(...))`, wrappers), and anything deeper conservatively blocks.
+ */
+const MAX_COMMAND_NESTING_DEPTH = 64;
+
+/**
  * Check the tokens after a `git` command word, parsing global options and resolving inline
  * `-c alias.<name>=<value>` aliases (shell `!` aliases and nested git alias expansions).
  */
@@ -743,6 +751,7 @@ function gitTokensRunPush(
 	inheritedAliases: ReadonlyMap<string, string>,
 	activeAliases: ReadonlySet<string>,
 	depth: number,
+	commandDepth: number,
 ): boolean {
 	const aliases = new Map(inheritedAliases);
 	let i = 0;
@@ -784,14 +793,17 @@ function gitTokensRunPush(
 		// git runs shell aliases as `sh -c '<body> "$@"' '<body>' <args...>`: the body sees the body as `$0` and every
 		// trailing argument as `$1...` in addition to git appending all trailing arguments to the body command line.
 		const expandedBody = expandShellPositionals(body, [body, ...trailing]);
-		return commandContainsGitPush(trailing.length > 0 ? `${expandedBody} ${joinShellTokens(trailing)}` : expandedBody);
+		return commandContainsGitPush(
+			trailing.length > 0 ? `${expandedBody} ${joinShellTokens(trailing)}` : expandedBody,
+			commandDepth + 1,
+		);
 	}
 	if (activeAliases.has(aliasName) || depth >= MAX_GIT_ALIAS_DEPTH) return false;
 	const expanded = tokenizeSegment(aliasValue);
 	if (expanded.length === 0) return false;
 	const nextActive = new Set(activeAliases);
 	nextActive.add(aliasName);
-	return gitTokensRunPush([...expanded, ...tokens.slice(i + 1)], aliases, nextActive, depth + 1);
+	return gitTokensRunPush([...expanded, ...tokens.slice(i + 1)], aliases, nextActive, depth + 1, commandDepth);
 }
 
 /** Split redirection glue (`bash<<<'git push'`, `bash<f`) off a known command head into separate tokens. */
@@ -835,7 +847,8 @@ const WRAPPER_NAMES = new Set([
 ]);
 
 /** Check one simple-command token list for a `git push` invocation. */
-function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boolean {
+function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean, depth: number): boolean {
+	if (depth > MAX_COMMAND_NESTING_DEPTH) return true;
 	const tokens = splitRedirectGlueTokens(rawTokens);
 	let i = 0;
 
@@ -866,13 +879,13 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 				}
 				if (opt === "-S" || opt === "--split-string") {
 					// `env -S "git push"` runs the value as a command string; trailing argv words are appended.
-					return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2));
+					return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2), depth);
 				}
 				if (opt.startsWith("--split-string=")) {
-					return envSplitPayloadRunsPush(opt.slice("--split-string=".length), tokens.slice(i + 1));
+					return envSplitPayloadRunsPush(opt.slice("--split-string=".length), tokens.slice(i + 1), depth);
 				}
 				if (opt.startsWith("-S") && opt.length > 2) {
-					return envSplitPayloadRunsPush(opt.slice(2), tokens.slice(i + 1));
+					return envSplitPayloadRunsPush(opt.slice(2), tokens.slice(i + 1), depth);
 				}
 				if (ENV_VALUE_OPTIONS.has(opt)) {
 					i += 2;
@@ -891,9 +904,9 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 						if (flag === "S") {
 							const attached = opt.slice(j + 1);
 							if (attached.length > 0) {
-								return envSplitPayloadRunsPush(attached, tokens.slice(i + 1));
+								return envSplitPayloadRunsPush(attached, tokens.slice(i + 1), depth);
 							}
-							return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2));
+							return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2), depth);
 						}
 						if (flag === "u" || flag === "C") {
 							advance = j + 1 < opt.length ? 1 : 2;
@@ -974,7 +987,7 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 		}
 		if (wrapper === "eval") {
 			if (tokens.slice(i + 1).some((arg) => arg.includes(XARGS_UNKNOWN_MARK))) return true;
-			return commandContainsGitPush(tokens.slice(i + 1).join(" "));
+			return commandContainsGitPush(tokens.slice(i + 1).join(" "), depth + 1);
 		}
 		if (wrapper === "time") {
 			i += 1;
@@ -1194,7 +1207,7 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 				inner = [...inner, XARGS_UNKNOWN_MARK];
 			}
 			if (inner.length === 0) return false;
-			return tokensRunGitPush(inner, false);
+			return tokensRunGitPush(inner, false, depth + 1);
 		}
 		if (wrapper === "chrt") {
 			i += 1;
@@ -1281,7 +1294,7 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 				break;
 			}
 			// `watch` hands its remaining arguments to a shell.
-			return i < tokens.length && commandContainsGitPush(tokens.slice(i).join(" "));
+			return i < tokens.length && commandContainsGitPush(tokens.slice(i).join(" "), depth + 1);
 		}
 		if (commandBasename(token) === "find") {
 			for (let k = i + 1; k < tokens.length; k++) {
@@ -1289,7 +1302,7 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 				if (t !== "-exec" && t !== "-execdir" && t !== "-ok" && t !== "-okdir") continue;
 				let end = k + 1;
 				while (end < tokens.length && tokens[end] !== ";" && tokens[end] !== "+") end += 1;
-				if (commandContainsGitPush(joinShellTokens(tokens.slice(k + 1, end)))) return true;
+				if (commandContainsGitPush(joinShellTokens(tokens.slice(k + 1, end)), depth + 1)) return true;
 				k = end;
 			}
 			return false;
@@ -1313,7 +1326,7 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 				const nested = tokens[k + 1];
 				if (nested === undefined) return false;
 				if (nested.includes(XARGS_UNKNOWN_MARK) || nested.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-				return commandContainsGitPush(expandShellPositionals(nested, tokens.slice(k + 2)));
+				return commandContainsGitPush(expandShellPositionals(nested, tokens.slice(k + 2)), depth + 1);
 			}
 			const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
 			if (SHELL_VALUE_OPTIONS.has(optionName)) {
@@ -1381,25 +1394,30 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean): boole
 		return false;
 	}
 	if (commandBasename(commandWord) !== "git") return false;
-	return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0);
+	return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
 }
 
 /** `env -S` splits its payload into a command and appends trailing argv words; inspect the combined command. */
-function envSplitPayloadRunsPush(payload: string | undefined, trailing: readonly string[]): boolean {
+function envSplitPayloadRunsPush(
+	payload: string | undefined,
+	trailing: readonly string[],
+	depth: number,
+): boolean {
 	if (payload === undefined) return false;
 	const commandText = trailing.length > 0 ? `${payload} ${joinShellTokens(trailing)}` : payload;
-	return commandContainsGitPush(commandText);
+	return commandContainsGitPush(commandText, depth + 1);
 }
 
 /** Recursive core: scan substitutions and compound segments of an already-normalized command string. */
-function commandContainsGitPush(input: string): boolean {
+function commandContainsGitPush(input: string, depth = 0): boolean {
+	if (depth > MAX_COMMAND_NESTING_DEPTH) return true;
 	const { segments, pipedSegments, substitutions } = scanShell(input);
 	for (const substitution of substitutions) {
-		if (commandContainsGitPush(substitution.body)) return true;
+		if (commandContainsGitPush(substitution.body, depth + 1)) return true;
 	}
 	const restored = restoreSubstitutionPlaceholders(segments, substitutions);
 	for (let index = 0; index < restored.length; index++) {
-		if (tokensRunGitPush(tokenizeSegment(restored[index]!), pipedSegments[index] === true)) return true;
+		if (tokensRunGitPush(tokenizeSegment(restored[index]!), pipedSegments[index] === true, depth)) return true;
 	}
 	return false;
 }
@@ -1411,5 +1429,5 @@ function commandContainsGitPush(input: string): boolean {
  */
 export function containsGitPushCommand(command: string): boolean {
 	if (typeof command !== "string" || !command.trim()) return false;
-	return commandContainsGitPush(coalesceWindowsGitPaths(command));
+	return commandContainsGitPush(coalesceWindowsGitPaths(command), 0);
 }
