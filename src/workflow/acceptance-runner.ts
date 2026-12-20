@@ -20,6 +20,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
 import type { Member } from "../team/types.js";
 import type { AcceptanceCheckResult, IntegrationDriftReport } from "./acceptance.js";
@@ -92,6 +93,7 @@ function runGitText(cwd: string, args: string[], maxBuffer = 8 * 1024 * 1024): s
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			maxBuffer,
 			stdio: ["ignore", "pipe", "ignore"],
+			env: sanitizedGitEnv(),
 		});
 	} catch {
 		return undefined;
@@ -204,6 +206,7 @@ function runGitBuffer(cwd: string, args: string[], maxBuffer = 16 * 1024 * 1024)
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			maxBuffer,
 			stdio: ["ignore", "pipe", "ignore"],
+			env: sanitizedGitEnv(),
 		});
 	} catch {
 		return undefined;
@@ -216,6 +219,7 @@ function isGitAncestor(cwd: string, ancestorSha: string, descendantSha: string):
 			cwd,
 			timeout: GIT_EXEC_TIMEOUT_MS,
 			stdio: ["ignore", "ignore", "ignore"],
+			env: sanitizedGitEnv(),
 		});
 		return true;
 	} catch {
@@ -1057,13 +1061,12 @@ export class AcceptanceRunner {
 				cwd,
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],
-				env: {
-					...process.env,
+				env: sanitizedGitEnv(process.env, {
 					GIT_EDITOR: "true",
 					GIT_SEQUENCE_EDITOR: "true",
 					GIT_TERMINAL_PROMPT: "0",
 					CI: process.env.CI ?? "1",
-				},
+				}),
 			});
 			run.activePid = child.pid;
 
@@ -1260,14 +1263,13 @@ export async function runIntegrationCandidateChecks(
 	mkdirSync(tmpRoot, { recursive: true });
 	const tmpDir = join(tmpRoot, `integration-${safeFileSegment(options.taskId)}-${randomBytes(4).toString("hex")}`);
 
-	const gitEnv = {
-		...process.env,
+	const gitEnv = sanitizedGitEnv(process.env, {
 		GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "steward",
 		GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "steward@local",
 		GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "steward",
 		GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "steward@local",
 		GIT_TERMINAL_PROMPT: "0",
-	};
+	});
 
 	try {
 		execFileSync("git", ["worktree", "add", "--detach", tmpDir, currentBaseSha], {
@@ -1464,6 +1466,7 @@ export async function runIntegrationCandidateChecks(
 				cwd: options.targetDir,
 				timeout: GIT_EXEC_TIMEOUT_MS * 2,
 				stdio: ["ignore", "ignore", "ignore"],
+				env: gitEnv,
 			});
 		} catch {
 			try {
@@ -1476,6 +1479,7 @@ export async function runIntegrationCandidateChecks(
 					cwd: options.targetDir,
 					timeout: GIT_EXEC_TIMEOUT_MS,
 					stdio: ["ignore", "ignore", "ignore"],
+					env: gitEnv,
 				});
 			} catch {
 				// Best effort.

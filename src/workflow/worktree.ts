@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import {
 	DEFAULT_TEAM,
 	LEGACY_STEWARD_DIR,
@@ -191,7 +192,11 @@ export function git(cwd: string, args: string[], allowFail = true): GitOutcome {
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
 			// Merge/commit may write the index: do not let the editor or env vars like GIT_DIR drag it off course.
-			env: { ...process.env, GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
+			env: sanitizedGitEnv(process.env, {
+				GIT_EDITOR: "true",
+				GIT_SEQUENCE_EDITOR: "true",
+				GIT_TERMINAL_PROMPT: "0",
+			}),
 		});
 		return { ok: true, stdout: stripFinalNewline(stdout), stderr: "" };
 	} catch (error) {

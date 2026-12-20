@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { appendCrashLog, DEFAULT_MAX_DETAIL_CHARS, extractErrorHeadline } from "../project/crash-log.js";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import { describeToolForTimeout, formatTimeoutDiagnostic, redactCommandSecrets } from "../workflow/report.js";
 import { distillSessionFileForContextMode, resetSessionFileFresh } from "../workflow/clone-seed.js";
 import type { WriteScopeEntry } from "../workflow/brief.js";
@@ -438,8 +439,7 @@ export function rackSpawnEnv(
 				return parts.join(",");
 			})()
 		: undefined;
-	const env: NodeJS.ProcessEnv = {
-		...baseEnv,
+	const env: NodeJS.ProcessEnv = sanitizedGitEnv(baseEnv, {
 		PI_CODEMODE_MAX_WORKERS: String(workers),
 		// Headless rack children have no TTY: disable interactive git editors and credential prompts so commands like
 		// `git rebase --continue` never launch vim/nano and hang until the idle timeout (command-local env prefixes still override).
@@ -450,7 +450,7 @@ export function rackSpawnEnv(
 		...(enableNodeEnvProxy ? { NODE_USE_ENV_PROXY: "1" } : {}),
 		// Undici's EnvHttpProxyAgent does not expand Clash-style `127.*` wildcards; ensure explicit loopback entries bypass the proxy.
 		...(normalizedNoProxy !== undefined ? { NO_PROXY: normalizedNoProxy, no_proxy: normalizedNoProxy } : {}),
-	};
+	});
 	if (options.rackEnv) {
 		for (const [key, value] of Object.entries(options.rackEnv)) {
 			if (!RACK_SPAWN_ENV_KEY_RE.test(key) || PROTECTED_SPAWN_ENV_KEYS.has(key)) continue;

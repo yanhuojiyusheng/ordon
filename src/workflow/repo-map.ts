@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
 
 const IGNORED_DIRS = new Set([
@@ -217,6 +218,7 @@ function collectGitFiles(root: string, maxDepth: number, maxFiles: number): stri
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "ignore"],
 			timeout: 2_000,
+			env: sanitizedGitEnv(),
 		});
 		const filtered = stdout
 			.split("\0")

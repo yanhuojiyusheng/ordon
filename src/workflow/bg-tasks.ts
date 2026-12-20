@@ -10,6 +10,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
 import {
 	containsWorktreeNodeModulesSymlinkCommand,
@@ -201,12 +202,11 @@ function gitQuick(dir: string, args: string[]): { ok: boolean; stdout: string } 
 			stdio: ["ignore", "pipe", "pipe"],
 			timeout: 2_000,
 			maxBuffer: 256 * 1024,
-			env: {
-				...process.env,
+			env: sanitizedGitEnv(process.env, {
 				GIT_EDITOR: "true",
 				GIT_SEQUENCE_EDITOR: "true",
 				GIT_TERMINAL_PROMPT: "0",
-			},
+			}),
 		});
 		return { ok: true, stdout: stdout.replace(/\r?\n$/, "") };
 	} catch {

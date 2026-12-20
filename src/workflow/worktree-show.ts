@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
 import { basename, isAbsolute, join } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "../project/paths.js";
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { clipText, redactCommandSecrets } from "./report.js";
@@ -58,7 +59,11 @@ function gitBounded(
 			cwd,
 			encoding: "utf8",
 			stdio: ["ignore", "pipe", "pipe"],
-			env: { ...process.env, GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_TERMINAL_PROMPT: "0" },
+			env: sanitizedGitEnv(process.env, {
+				GIT_EDITOR: "true",
+				GIT_SEQUENCE_EDITOR: "true",
+				GIT_TERMINAL_PROMPT: "0",
+			}),
 			timeout: options.timeoutMs ?? 2_000,
 			maxBuffer: options.maxBuffer ?? 256 * 1024,
 		});
