@@ -224,6 +224,71 @@ export interface GraphWorkflowHistoryRecord {
 	reason?: string;
 	nodeSummary: GraphRoundNodeSummary[];
 	roundsHistory?: GraphRoundArchive[];
+	/** Display-only static topology of the final round (absent on records archived before it was introduced). */
+	topology?: GraphArchivedTopology;
+}
+
+/** Static per-node descriptor kept in archived topology (display-only; M13 redacted on write). */
+export interface GraphArchivedNode {
+	target?: string;
+	title?: string;
+	readOnly?: boolean;
+	run?: string[];
+}
+
+/** Archived edge with its final token/run counters (display-only). */
+export interface GraphArchivedEdge {
+	from: string;
+	to: string;
+	when: GraphEdgeOutcome;
+	back: boolean;
+	max?: number;
+	ref?: string;
+	token?: GraphEdgeToken;
+	runs?: number;
+}
+
+/** Static topology snapshot appended to workflow history so archived workflows can still be drawn as graphs. */
+export interface GraphArchivedTopology {
+	entryNodes: string[];
+	outputNodes: string[];
+	nodes: Record<string, GraphArchivedNode>;
+	edges: GraphArchivedEdge[];
+}
+
+/** Build the display-only archived topology of a workflow's current round (pure; callers redact on write). */
+export function archivedTopologyOf(
+	wf: Pick<GraphWorkflowRecord, "entryNodes" | "outputNodes" | "nodes" | "nodeOrder" | "edges" | "edgeStates">,
+): GraphArchivedTopology {
+	const nodes: Record<string, GraphArchivedNode> = {};
+	for (const id of wf.nodeOrder) {
+		const n = wf.nodes[id];
+		if (!n) continue;
+		nodes[id] = {
+			...(n.target ? { target: n.target } : {}),
+			...(n.title ? { title: n.title } : {}),
+			...(n.readOnly ? { readOnly: true } : {}),
+			...(n.run?.length ? { run: [...n.run] } : {}),
+		};
+	}
+	return {
+		entryNodes: [...wf.entryNodes],
+		outputNodes: [...wf.outputNodes],
+		nodes,
+		edges: wf.edges.map((e) => {
+			const st = wf.edgeStates[e.id];
+			return {
+				from: e.from,
+				to: e.to,
+				when: e.when,
+				back: e.back,
+				...(e.max !== undefined ? { max: e.max } : {}),
+				...(e.ref ? { ref: e.ref } : {}),
+				...(st && st.token !== "none" ? { token: st.token } : {}),
+				...(st?.runs ? { runs: st.runs } : {}),
+			};
+		}),
+	};
 }
 
 // ---------------------------------------------------------------------------

@@ -18,6 +18,8 @@ import {
 	GRAPH_NODE_STATES,
 	GRAPH_WORKFLOW_STATUSES,
 	type GraphEdge,
+	type GraphArchivedNode,
+	type GraphArchivedTopology,
 	type GraphEdgeOutcome,
 	type GraphEdgeState,
 	type GraphNodeRecord,
@@ -79,6 +81,22 @@ function redactRoundArchive(archive: GraphRoundArchive): GraphRoundArchive {
 			...n,
 			...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
 		})),
+	};
+}
+
+function redactTopology(topology: GraphArchivedTopology): GraphArchivedTopology {
+	const nodes: Record<string, GraphArchivedNode> = {};
+	for (const [id, node] of Object.entries(topology.nodes)) {
+		nodes[id] = {
+			...node,
+			...(node.title ? { title: redactCommandSecrets(node.title) } : {}),
+			...(node.run ? { run: node.run.map((c) => redactCommandSecrets(c)) } : {}),
+		};
+	}
+	return {
+		...topology,
+		nodes,
+		edges: topology.edges.map((e) => (e.ref ? { ...e, ref: redactCommandSecrets(e.ref) } : e)),
 	};
 }
 
@@ -380,6 +398,7 @@ export function appendWorkflowHistory(
 			...(n.outputSummary ? { outputSummary: redactCommandSecrets(n.outputSummary) } : {}),
 		})),
 		...(record.roundsHistory?.length ? { roundsHistory: record.roundsHistory.map(redactRoundArchive) } : {}),
+		...(record.topology ? { topology: redactTopology(record.topology) } : {}),
 	};
 	withStateLock(paths, () => {
 		mkdirSync(dirname(paths.workflowHistory), { recursive: true });

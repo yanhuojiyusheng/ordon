@@ -58,6 +58,7 @@ import {
 	type GraphRoundNodeSummary,
 	type GraphWorkflowHistoryRecord,
 	type GraphWorkflowRecord,
+	archivedTopologyOf,
 	isTerminalNodeState,
 	isVerdictNode,
 	isWorkflowQuiescent,
@@ -912,6 +913,7 @@ function archiveWorkflow(
 		...(options.reason ? { reason: options.reason } : {}),
 		nodeSummary: summarizeRoundNodes(wf),
 		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory } : {}),
+		topology: archivedTopologyOf(wf),
 	};
 	appendWorkflowHistory(host.paths, record);
 	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
