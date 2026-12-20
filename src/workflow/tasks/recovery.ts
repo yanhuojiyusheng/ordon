@@ -303,14 +303,11 @@ function reconcilePublishedRuns(
 				}
 				return changed;
 			},
-			{
-				afterWrite: (applied) => {
-					if (!applied || closedSnapshots.length === 0 || host.closing) return;
-					for (const { rec: closed, reportPath } of closedSnapshots) recordAutoClosedRecovery(host, closed, reportPath);
-				},
-			},
 		);
 		if (mutation.applied && closedSnapshots.length > 0) {
+			if (!host.closing) {
+				for (const { rec: closed, reportPath } of closedSnapshots) recordAutoClosedRecovery(host, closed, reportPath);
+			}
 			host.reconcileDependentTasks();
 			for (const { rec: closed } of closedSnapshots) {
 				void host.syncMemberContext(closed.target, false).catch(() => {});

@@ -412,6 +412,7 @@ export function deliverReportForHost(
 					startedAt?: number;
 			  }
 			| undefined;
+		let autoClosedHistory: Parameters<typeof appendTaskHistory>[1] | undefined;
 		const mutation = host.mutateAssignedTasks(
 			(tasks, markDirty): DoneRegistration => {
 				const rec = tasks.get(doneTaskId);
@@ -812,50 +813,46 @@ export function deliverReportForHost(
 							// Report file write failure must not block archiving or delivery.
 						}
 					}
-					try {
-						appendTaskHistory(host.paths, {
-							version: 1,
-							taskId: doneTaskId,
-							assigner: closedAutoSnapshot.assigner,
-							assignerLabel: closedAutoSnapshot.assignerLabel,
-							target: sender.name,
-							targetLabel: from,
-							targetRole: sender.role,
-							targetGeneration: senderGen,
-							department: sender.department ?? closedAutoSnapshot.assignerDepartment ?? "",
-							...(closedAutoSnapshot.assignerDepartment ? { assignerDepartment: closedAutoSnapshot.assignerDepartment } : {}),
-							...(closedAutoSnapshot.title ? { title: closedAutoSnapshot.title } : {}),
-							...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
-							...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),
-							...(closedAutoSnapshot.reviewOf ? { reviewOf: closedAutoSnapshot.reviewOf } : {}),
-							...(closedAutoSnapshot.followUpOf ? { followUpOf: closedAutoSnapshot.followUpOf } : {}),
-							...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
-							...(closedAutoSnapshot.independent ? { independent: true } : {}),
-							text: closedAutoSnapshot.text,
-							outcome: "done",
-							createdAt: closedAutoSnapshot.createdAt,
-							...(closedAutoSnapshot.startedAt !== undefined ? { startedAt: closedAutoSnapshot.startedAt } : {}),
-							deliveredAt: now,
-							acceptedAt: now,
-							finishedAt: now,
-							durationMs: Math.max(0, now - closedAutoSnapshot.createdAt),
-							closedBy: sender.name,
-							closedByLabel: from,
-							reportPath,
-							...(closedAutoSnapshot.deliverableVersion !== undefined
-								? { deliverableVersion: closedAutoSnapshot.deliverableVersion }
-								: {}),
-							...(closedAutoSnapshot.deliverablePath
-								? { deliverablePath: closedAutoSnapshot.deliverablePath }
-								: {}),
-							reworkCount: closedAutoSnapshot.reworkCount,
-							...(closedAutoSnapshot.touchedFiles?.length ? { touchedFiles: closedAutoSnapshot.touchedFiles } : {}),
-							...(closedAutoSnapshot.plan ? { plan: closedAutoSnapshot.plan } : {}),
-							summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
-						});
-					} catch {
-						// Best-effort history append.
-					}
+					autoClosedHistory = {
+						version: 1,
+						taskId: doneTaskId,
+						assigner: closedAutoSnapshot.assigner,
+						assignerLabel: closedAutoSnapshot.assignerLabel,
+						target: sender.name,
+						targetLabel: from,
+						targetRole: sender.role,
+						targetGeneration: senderGen,
+						department: sender.department ?? closedAutoSnapshot.assignerDepartment ?? "",
+						...(closedAutoSnapshot.assignerDepartment ? { assignerDepartment: closedAutoSnapshot.assignerDepartment } : {}),
+						...(closedAutoSnapshot.title ? { title: closedAutoSnapshot.title } : {}),
+						...(closedAutoSnapshot.parentTaskId ? { parentTaskId: closedAutoSnapshot.parentTaskId } : {}),
+						...(closedAutoSnapshot.rootTaskId ? { rootTaskId: closedAutoSnapshot.rootTaskId } : {}),
+						...(closedAutoSnapshot.reviewOf ? { reviewOf: closedAutoSnapshot.reviewOf } : {}),
+						...(closedAutoSnapshot.followUpOf ? { followUpOf: closedAutoSnapshot.followUpOf } : {}),
+						...(closedAutoSnapshot.findingRef ? { findingRef: closedAutoSnapshot.findingRef } : {}),
+						...(closedAutoSnapshot.independent ? { independent: true } : {}),
+						text: closedAutoSnapshot.text,
+						outcome: "done",
+						createdAt: closedAutoSnapshot.createdAt,
+						...(closedAutoSnapshot.startedAt !== undefined ? { startedAt: closedAutoSnapshot.startedAt } : {}),
+						deliveredAt: now,
+						acceptedAt: now,
+						finishedAt: now,
+						durationMs: Math.max(0, now - closedAutoSnapshot.createdAt),
+						closedBy: sender.name,
+						closedByLabel: from,
+						reportPath,
+						...(closedAutoSnapshot.deliverableVersion !== undefined
+							? { deliverableVersion: closedAutoSnapshot.deliverableVersion }
+							: {}),
+						...(closedAutoSnapshot.deliverablePath
+							? { deliverablePath: closedAutoSnapshot.deliverablePath }
+							: {}),
+						reworkCount: closedAutoSnapshot.reworkCount,
+						...(closedAutoSnapshot.touchedFiles?.length ? { touchedFiles: closedAutoSnapshot.touchedFiles } : {}),
+						...(closedAutoSnapshot.plan ? { plan: closedAutoSnapshot.plan } : {}),
+						summary: summarizeReceipt(event.text, undefined, doneTaskId, basename(reportPath)),
+					};
 					// A concurrent auto-closed ticket (e.g. a review riding a busy member's shared turn) has no dedicated
 					// turn-end settlement path: consume its usage bucket here so its share is booked exactly once and no
 					// leftover `reported` bucket survives after the shared turn settles.
@@ -982,6 +979,13 @@ export function deliverReportForHost(
 				},
 			},
 		);
+		if (mutation.applied && autoClosedHistory && !host.closing) {
+			try {
+				appendTaskHistory(host.paths, autoClosedHistory);
+			} catch {
+				// Best-effort history append.
+			}
+		}
 		if (mutation.applied && !host.closing) {
 			host.reconcileDependentTasks(doneTaskId);
 			if (sender.pool) host.drainPoolQueue(sender.pool);

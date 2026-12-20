@@ -501,6 +501,7 @@ export function settleDeliveredReportForHost(
 	let wroteMetricDone = false;
 	const explorerAutoClose = host.team.members[target]?.role === "explorer";
 	let autoClosedSnapshot: AssignedTaskRecord | undefined;
+	let autoClosedHistory: Parameters<typeof appendTaskHistory>[1] | undefined;
 	const mutation = hooks.mutateAssignedTasks(
 		(tasks, markDirty) => {
 			const rec = tasks.get(taskId);
@@ -659,48 +660,44 @@ export function settleDeliveredReportForHost(
 					const closedGen = closed.generation ?? host.team.members[target]?.generation ?? 1;
 					const closedReworkCount = closed.reworkCount ?? 0;
 					const closedTouched = closed.deliverableTouchedFiles?.length ? closed.deliverableTouchedFiles : undefined;
-					try {
-						appendTaskHistory(host.paths, {
-							version: 1,
-							taskId,
-							assigner: closed.assigner,
-							assignerLabel: closed.assignerLabel,
-							target,
-							targetLabel: host.codenameOf(target),
-							...(host.team.members[target]?.role ? { targetRole: host.team.members[target]!.role } : {}),
-							targetGeneration: closedGen,
-							department: host.team.members[target]?.department ?? closed.assignerDepartment ?? "",
-							...(closed.assignerDepartment ? { assignerDepartment: closed.assignerDepartment } : {}),
-							...(closed.title ? { title: closed.title } : {}),
-							...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
-							...(closed.rootTaskId ? { rootTaskId: closed.rootTaskId } : {}),
-							...(closed.reviewOf ? { reviewOf: closed.reviewOf } : {}),
-							...(closed.followUpOf ? { followUpOf: closed.followUpOf } : {}),
-							...(closed.findingRef ? { findingRef: closed.findingRef } : {}),
-							...(closed.independent ? { independent: true } : {}),
-							text: closed.text,
-							outcome: "done",
-							createdAt: closed.createdAt,
-							...(closed.startedAt !== undefined ? { startedAt: closed.startedAt } : {}),
-							...(closed.deliveredAt !== undefined ? { deliveredAt: closed.deliveredAt } : {}),
-							...(closed.reviewStartedAt !== undefined ? { reviewStartedAt: closed.reviewStartedAt } : {}),
-							...(closed.reviewFinishedAt !== undefined ? { reviewFinishedAt: closed.reviewFinishedAt } : {}),
-							acceptedAt: finishedAt,
-							finishedAt,
-							durationMs: Math.max(0, finishedAt - closed.createdAt),
-							closedBy: target,
-							closedByLabel: host.codenameOf(target),
-							reportPath: closedReportPath,
-							...(closed.deliverableVersion !== undefined ? { deliverableVersion: closed.deliverableVersion } : {}),
-							...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
-							reworkCount: closedReworkCount,
-							...(closedTouched ? { touchedFiles: closedTouched } : {}),
-							...(closed.plan ? { plan: closed.plan } : {}),
-							summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closedReportPath)),
-						});
-					} catch {
-						// Best-effort history append.
-					}
+					autoClosedHistory = {
+						version: 1,
+						taskId,
+						assigner: closed.assigner,
+						assignerLabel: closed.assignerLabel,
+						target,
+						targetLabel: host.codenameOf(target),
+						...(host.team.members[target]?.role ? { targetRole: host.team.members[target]!.role } : {}),
+						targetGeneration: closedGen,
+						department: host.team.members[target]?.department ?? closed.assignerDepartment ?? "",
+						...(closed.assignerDepartment ? { assignerDepartment: closed.assignerDepartment } : {}),
+						...(closed.title ? { title: closed.title } : {}),
+						...(closed.parentTaskId ? { parentTaskId: closed.parentTaskId } : {}),
+						...(closed.rootTaskId ? { rootTaskId: closed.rootTaskId } : {}),
+						...(closed.reviewOf ? { reviewOf: closed.reviewOf } : {}),
+						...(closed.followUpOf ? { followUpOf: closed.followUpOf } : {}),
+						...(closed.findingRef ? { findingRef: closed.findingRef } : {}),
+						...(closed.independent ? { independent: true } : {}),
+						text: closed.text,
+						outcome: "done",
+						createdAt: closed.createdAt,
+						...(closed.startedAt !== undefined ? { startedAt: closed.startedAt } : {}),
+						...(closed.deliveredAt !== undefined ? { deliveredAt: closed.deliveredAt } : {}),
+						...(closed.reviewStartedAt !== undefined ? { reviewStartedAt: closed.reviewStartedAt } : {}),
+						...(closed.reviewFinishedAt !== undefined ? { reviewFinishedAt: closed.reviewFinishedAt } : {}),
+						acceptedAt: finishedAt,
+						finishedAt,
+						durationMs: Math.max(0, finishedAt - closed.createdAt),
+						closedBy: target,
+						closedByLabel: host.codenameOf(target),
+						reportPath: closedReportPath,
+						...(closed.deliverableVersion !== undefined ? { deliverableVersion: closed.deliverableVersion } : {}),
+						...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
+						reworkCount: closedReworkCount,
+						...(closedTouched ? { touchedFiles: closedTouched } : {}),
+						...(closed.plan ? { plan: closed.plan } : {}),
+						summary: summarizeReceipt(closed.lastReportText ?? "", undefined, taskId, basename(closedReportPath)),
+					};
 					try {
 						const closedRole = host.team.members[target]?.role;
 						const closedFallbackDur = Math.max(0, finishedAt - (closed.startedAt ?? closed.createdAt));
@@ -735,6 +732,13 @@ export function settleDeliveredReportForHost(
 			},
 		},
 	);
+	if (mutation.applied && autoClosedHistory && !host.closing) {
+		try {
+			appendTaskHistory(host.paths, autoClosedHistory);
+		} catch {
+			// Best-effort history append.
+		}
+	}
 	if (!mutation.applied) {
 		try {
 			unlinkSync(activeTmp);
@@ -943,6 +947,7 @@ export function settleTaskOutcomeForHost(
 		return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, keptActiveOnApiError, refused: undefined };
 	};
 	let reportError: string | undefined;
+	let autoClosedHistory: Parameters<typeof appendTaskHistory>[1] | undefined;
 	const mutation = hooks.mutateAssignedTasks(applyOutcome, {
 		onUnpersisted: () => {},
 		afterWrite: (res) => {
@@ -1029,55 +1034,51 @@ export function settleTaskOutcomeForHost(
 				const autoClosedGen = res.record.generation ?? host.team.members[target]?.generation ?? 1;
 				const autoClosedReworks = res.record.reworkCount ?? 0;
 				const autoClosedTouched = res.record.deliverableTouchedFiles?.length ? res.record.deliverableTouchedFiles : undefined;
-				try {
-					appendTaskHistory(host.paths, {
-						version: 1,
+				autoClosedHistory = {
+					version: 1,
+					taskId,
+					assigner: res.record.assigner,
+					assignerLabel: res.record.assignerLabel,
+					target,
+					targetLabel: host.codenameOf(target),
+					...(host.team.members[target]?.role ? { targetRole: host.team.members[target]!.role } : {}),
+					targetGeneration: autoClosedGen,
+					department: host.team.members[target]?.department ?? res.record.assignerDepartment ?? "",
+					...(res.record.assignerDepartment ? { assignerDepartment: res.record.assignerDepartment } : {}),
+					...(res.record.title ? { title: res.record.title } : {}),
+					...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
+					...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
+					...(res.record.reviewOf ? { reviewOf: res.record.reviewOf } : {}),
+					...(res.record.followUpOf ? { followUpOf: res.record.followUpOf } : {}),
+					...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
+					...(res.record.independent ? { independent: true } : {}),
+					text: res.record.text,
+					outcome: error && !res.reported ? "cancelled" : "done",
+					createdAt: res.record.createdAt,
+					finishedAt,
+					durationMs: Math.max(0, finishedAt - res.record.createdAt),
+					closedBy: target,
+					closedByLabel: host.codenameOf(target),
+					reportPath:
+						hasCurrentDeliverable
+							? res.record.deliverablePath!
+							: fallbackRoundReportPath,
+					...(res.record.deliverableVersion !== undefined ? { deliverableVersion: res.record.deliverableVersion } : {}),
+					...(res.record.deliverablePath ? { deliverablePath: res.record.deliverablePath } : {}),
+					reworkCount: autoClosedReworks,
+					...(autoClosedTouched ? { touchedFiles: autoClosedTouched } : {}),
+					...(res.record.plan ? { plan: res.record.plan } : {}),
+					summary: summarizeReceipt(
+						res.text,
+						undefined,
 						taskId,
-						assigner: res.record.assigner,
-						assignerLabel: res.record.assignerLabel,
-						target,
-						targetLabel: host.codenameOf(target),
-						...(host.team.members[target]?.role ? { targetRole: host.team.members[target]!.role } : {}),
-						targetGeneration: autoClosedGen,
-						department: host.team.members[target]?.department ?? res.record.assignerDepartment ?? "",
-						...(res.record.assignerDepartment ? { assignerDepartment: res.record.assignerDepartment } : {}),
-						...(res.record.title ? { title: res.record.title } : {}),
-						...(res.record.parentTaskId ? { parentTaskId: res.record.parentTaskId } : {}),
-						...(res.record.rootTaskId ? { rootTaskId: res.record.rootTaskId } : {}),
-						...(res.record.reviewOf ? { reviewOf: res.record.reviewOf } : {}),
-						...(res.record.followUpOf ? { followUpOf: res.record.followUpOf } : {}),
-						...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
-						...(res.record.independent ? { independent: true } : {}),
-						text: res.record.text,
-						outcome: error && !res.reported ? "cancelled" : "done",
-						createdAt: res.record.createdAt,
-						finishedAt,
-						durationMs: Math.max(0, finishedAt - res.record.createdAt),
-						closedBy: target,
-						closedByLabel: host.codenameOf(target),
-						reportPath:
+						basename(
 							hasCurrentDeliverable
 								? res.record.deliverablePath!
 								: fallbackRoundReportPath,
-						...(res.record.deliverableVersion !== undefined ? { deliverableVersion: res.record.deliverableVersion } : {}),
-						...(res.record.deliverablePath ? { deliverablePath: res.record.deliverablePath } : {}),
-						reworkCount: autoClosedReworks,
-						...(autoClosedTouched ? { touchedFiles: autoClosedTouched } : {}),
-						...(res.record.plan ? { plan: res.record.plan } : {}),
-						summary: summarizeReceipt(
-							res.text,
-							undefined,
-							taskId,
-							basename(
-								hasCurrentDeliverable
-									? res.record.deliverablePath!
-									: fallbackRoundReportPath,
-							),
 						),
-					});
-				} catch {
-					// Best-effort history append.
-				}
+					),
+				};
 				try {
 					const autoRole = host.team.members[target]?.role ?? input.memberRole;
 					const autoFallbackDur = Math.max(0, finishedAt - (res.record.startedAt ?? res.record.createdAt));
@@ -1157,6 +1158,13 @@ export function settleTaskOutcomeForHost(
 			}
 		},
 	});
+	if (mutation.applied && autoClosedHistory && !host.closing) {
+		try {
+			appendTaskHistory(host.paths, autoClosedHistory);
+		} catch {
+			// Best-effort history append.
+		}
+	}
 	if (!mutation.applied) {
 		host.onWarning(
 			`Task ${taskId} ledger not persisted (reason=${mutation.reason}); this delivery is not settled and the official report was not written; the member session output stays in its original session file (${host.pool.sessionOf(target) ?? sessionFile(host.paths, target, pending.generation, memberSessionFile)}).`,
