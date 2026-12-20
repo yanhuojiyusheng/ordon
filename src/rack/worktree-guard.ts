@@ -1389,10 +1389,12 @@ function gitConfigOverrides(
 		if (!arg.startsWith("-") || arg === "-") break;
 		const configEnv = arg === "--config-env" || arg.startsWith("--config-env=");
 		const inline = configEnv ? /^--config-env=(.+)$/.exec(arg)?.[1] : undefined;
-		const pair = arg === "-c" || arg === "--config-env" ? rest[i + 1] : inline;
+		// `git -calias.x=...` attaches the config pair to `-c` without a separate word.
+		const attachedC = !configEnv && arg.startsWith("-c") && arg.length > 2 ? arg.slice(2) : undefined;
+		const pair = arg === "-c" || arg === "--config-env" ? rest[i + 1] : (inline ?? attachedC);
 		if (pair !== undefined && pair !== arg) {
 			// A word the tokenizer had to fold (`git -c "alias.z=$(echo stash)" z`) is only a prefix in the text it returns.
-			const pairIdx = inline === undefined ? i + 1 : i;
+			const pairIdx = inline === undefined && attachedC === undefined ? i + 1 : i;
 			const marked = raw?.[i]?.expanded === true || (pair !== arg && raw?.[pairIdx]?.expanded === true);
 			const eq = pair.indexOf("=");
 			if (eq > 0) {
@@ -1400,8 +1402,12 @@ function gitConfigOverrides(
 				const rawValue = pair.slice(eq + 1);
 				// `--config-env` names an environment variable instead of carrying the value: resolve it when we can.
 				const resolved = configEnv ? (env?.get(rawValue.trim()) ?? process.env[rawValue.trim()]) : rawValue;
+				const isIncludePath = key === "include.path" || (key.startsWith("includeif.") && key.endsWith(".path"));
 				// An empty value has no legitimate use for `alias.*`/`config.*`, and a value the shell may still expand is unknown.
-				if (
+				if (isIncludePath) {
+					// Included config files can define or override aliases the guard does not read.
+					configUnknown = true;
+				} else if (
 					key.startsWith("alias.") &&
 					(resolved === undefined || marked || resolved.trim() === "" || !isLiteralConfigValue(resolved))
 				) {
@@ -1461,10 +1467,14 @@ function decodeGitConfigValue(raw: string): string {
 	return body.replace(/\\(\"|\\|n|t)/g, (_match, esc: string) => (esc === "n" ? "\n" : esc === "t" ? "\t" : esc));
 }
 
-/** Merge the `alias.*` entries of one git config file (higher-precedence files are read later and overwrite). */
-function collectGitAliases(text: string, into: Map<string, string>): void {
+/**
+ * Merge the `alias.*` entries of one git config file (higher-precedence files are read later and overwrite).
+ * Returns true when the file has an `include.path`/`includeIf.*.path` directive the alias reader does not follow.
+ */
+function collectGitAliases(text: string, into: Map<string, string>): boolean {
 	let section = "";
 	let pending = "";
+	let hasInclude = false;
 	for (const rawLine of text.split(/\r?\n/)) {
 		const line = pending + rawLine;
 		const continued = line.trimEnd().endsWith("\\") && !line.trimEnd().endsWith("\\\\");
@@ -1475,6 +1485,7 @@ function collectGitAliases(text: string, into: Map<string, string>): void {
 		const header = /^[\s\t]*\[\s*([A-Za-z0-9.\-]+)/.exec(trimmed);
 		if (header) {
 			section = header[1]!.toLowerCase();
+			if (section === "include" || section === "includeif") hasInclude = true;
 			continue;
 		}
 		if (section !== "alias") continue;
@@ -1482,6 +1493,7 @@ function collectGitAliases(text: string, into: Map<string, string>): void {
 		if (eq <= 0) continue;
 		into.set(trimmed.slice(0, eq).trim().toLowerCase(), decodeGitConfigValue(trimmed.slice(eq + 1)));
 	}
+	return hasInclude;
 }
 
 /** Paths of the git config chain (system < global < local < worktree), lowest precedence first. */
@@ -1558,13 +1570,16 @@ function gitAliasLookup(
 	// An alias supplied through `--config-env` with an unset variable cannot be resolved statically: treat it as a possible stash alias.
 	if (overrides.unresolvedAliases.has(key)) return { unknown: true };
 	const aliases = new Map<string, string>();
+	let hasInclude = false;
 	for (const path of [...gitConfigPaths(scope.cwd, env), ...scope.files]) {
 		try {
-			collectGitAliases(readFileSync(path, "utf8"), aliases);
+			if (collectGitAliases(readFileSync(path, "utf8"), aliases)) hasInclude = true;
 		} catch {
 			// Missing or unreadable config files simply contribute no aliases.
 		}
 	}
+	// An include directive can define or override any alias from a file the guard does not read: fail closed.
+	if (hasInclude) return { unknown: true };
 	const configured = aliases.get(name.toLowerCase());
 	if (configured !== undefined) return { value: configured };
 	// A `cd` target or config source the guard cannot mirror may still define this alias: fail closed instead of guessing.
@@ -3214,13 +3229,68 @@ export function containsRawGitWorktreeMutateCommand(
 			.replace(/\/+$/, "");
 		return projectRoots.some((root) => abs === root || abs.startsWith(`${root}/`));
 	};
-	const detectsRawWorktreeMutation = (
+	function scanRawShell(
+		shellCommand: string,
+		scanDepth: number,
+		startCwd: string,
+		inherited?: InheritedGitConfig,
+		initialEnv?: Map<string, string>,
+		initialHops = 0,
+	): boolean {
+		if (!shellCommand || scanDepth > 4) return false;
+		return inspectShellCommand(
+			shellCommand,
+			scanDepth,
+			(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
+				const segmentEnv = mergePrefixEnv(initialEnv, env);
+				const effectiveCwd = cwd ?? startCwd;
+				const detect = (
+					innerCmd: string,
+					innerRest: string[],
+					innerRaw?: readonly ShellWord[],
+					innerEnv?: Map<string, string>,
+					innerCwd?: string,
+					innerHeadExpanded?: boolean,
+				): boolean => {
+					const targetCwd = innerCwd ?? effectiveCwd;
+					const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
+					return detectsRawWorktreeMutation(
+						innerCmd,
+						innerRest,
+						targetEnv,
+						targetCwd,
+						Boolean(innerHeadExpanded),
+						innerRaw,
+						inherited,
+						initialHops,
+						scanDepth,
+					);
+				};
+				if (detect(cmd, rest, raw, undefined, effectiveCwd, Boolean(headExpanded))) return true;
+				return scanLauncherWordStarts(
+					cmd,
+					rest,
+					raw,
+					cwd,
+					scanDepth,
+					(inner, innerRest, innerRaw, innerEnv, innerCwd, _innerSegment, innerHeadExpanded) =>
+						detect(inner, innerRest, innerRaw, innerEnv, innerCwd, innerHeadExpanded),
+				);
+			},
+			startCwd,
+		);
+	}
+	function detectsRawWorktreeMutation(
 		cmd: string,
 		rest: string[],
 		env: Map<string, string> | undefined,
 		cwd: string | undefined,
 		headExpanded: boolean,
-	): boolean => {
+		raw?: readonly ShellWord[],
+		inherited?: InheritedGitConfig,
+		hops = 0,
+		scanDepth = depth,
+	): boolean {
 		if (headExpanded) {
 			const words = [cmd, ...rest];
 			const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
@@ -3228,7 +3298,7 @@ export function containsRawGitWorktreeMutateCommand(
 				const wtArgs = words.slice(wtIdx + 1);
 				if (!isReadOnlyGitAction("worktree", wtArgs) && isInProjectRepo(cwd ?? baseCwd)) return true;
 			}
-			return false;
+			if (cmd !== "git" && cmd !== "git.exe") return false;
 		}
 		if (cmd !== "git" && cmd !== "git.exe") return false;
 		let gitCwd = cwd ?? baseCwd;
@@ -3276,32 +3346,51 @@ export function containsRawGitWorktreeMutateCommand(
 		targetDirs.push(gitCwd);
 		const sub = rest[subIdx];
 		const subArgs = rest.slice(subIdx + 1);
+		const targetsProject = targetDirs.some((dir) => isInProjectRepo(dir));
+		// A subcommand folded from an expansion cannot be trusted as a builtin: it could resolve to a worktree mutation alias.
+		if (subIdx < rest.length && raw?.[subIdx]?.expanded === true) return targetsProject;
+		// Resolve git aliases (`-c alias.x=...`, persisted config, `--config-env`, chained aliases) before the direct `worktree` check.
+		if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {
+			const overrides = gitConfigOverrides(rest, env, raw, inherited);
+			const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, cwd ?? baseCwd), overrides, env);
+			if (alias !== undefined) {
+				if ("unknown" in alias) return true;
+				const value = alias.value.trim();
+				if (value) {
+					const nested: InheritedGitConfig = {
+						values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+						unresolvedAliases: overrides.unresolvedAliases,
+						configUnknown: overrides.configUnknown,
+					};
+					// `!command` aliases run through the shell and can invoke git recursively.
+					if (value.startsWith("!")) {
+						const payload = [value.slice(1).trim(), ...subArgs].filter(Boolean).join(" ");
+						return scanRawShell(payload, scanDepth + 1, gitCwd, nested, env, hops + 1);
+					}
+					// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion.
+					if (stripGitConfigComment(value) !== value) return false;
+					const expanded = tokenizeSegment(value)[0] ?? [];
+					const words = expanded.map((word) => word.text);
+					const head = words[0];
+					if (!head) return false;
+					return detectsRawWorktreeMutation(
+						"git",
+						[...rest.slice(0, subIdx), head, ...words.slice(1), ...subArgs],
+						env,
+						cwd,
+						false,
+						undefined,
+						nested,
+						hops + 1,
+						scanDepth,
+					);
+				}
+			}
+		}
 		if (sub?.toLowerCase() !== "worktree" || isReadOnlyGitAction(sub, subArgs)) return false;
-		return targetDirs.some((dir) => isInProjectRepo(dir));
-	};
-	return inspectShellCommand(
-		command,
-		depth,
-		(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
-			if (detectsRawWorktreeMutation(cmd, rest, env, cwd, Boolean(headExpanded))) return true;
-			return scanLauncherWordStarts(
-				cmd,
-				rest,
-				raw,
-				cwd,
-				depth,
-				(inner, innerRest, _innerRaw, innerEnv, innerCwd, _innerSegment, innerHeadExpanded) =>
-					detectsRawWorktreeMutation(
-						inner,
-						innerRest,
-						innerEnv ?? env,
-						innerCwd ?? cwd,
-						Boolean(innerHeadExpanded),
-					),
-			);
-		},
-		baseCwd,
-	);
+		return targetsProject;
+	}
+	return scanRawShell(command, depth, baseCwd);
 }
 
 /** Format an actionable block message when a member tries to `write`/`edit` a repository file outside the task's declared `writeScope`. */
