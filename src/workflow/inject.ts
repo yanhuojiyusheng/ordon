@@ -3,7 +3,7 @@
  *
  * Design principles:
  * 1. **Uniform `[SECTION]` segments**: only bracketed headers split the block, never XML tags - fewer tokens and a consistent look.
- * 2. **Bounded cursor + fetch on demand**: plan steps and member tasks expand only Current + Next, everything else is folded with a `get_task()` / `board()` hint.
+ * 2. **Bounded cursor + fetch on demand**: plan steps and member tasks expand only Current + Next, everything else is folded with a `get_wf()` / `board()` hint.
  * 3. **One block, one position, frozen for a run** (see `retention.ts`); only coarse scope changes re-anchor, preserving the prompt cache.
  * 4. **Inject nothing when there is nothing to say**: not in the mode, no members and nothing to remind -> return undefined.
  */
@@ -47,9 +47,9 @@ export type StatePaths = Pick<StewardPaths, "root" | "projectRoot" | "board" | "
 export interface InjectInput {
 	spanConfig?: Pick<StewardConfig, "directSpanRemindThreshold" | "maxDepartmentDepth"> | undefined;
 	task?: string;
- /* Compatibility field: no longer rendered into `[TEAM]`; in-flight tasks are fetched on demand via `get_task()`. */
+ /* Compatibility field: no longer rendered into `[TEAM]`; in-flight tasks are fetched on demand via `get_wf()`. */
 	tasks?: Map<string, string>;
- /* Compatibility field: no longer rendered into `[TEAM]`; tasks awaiting review are fetched on demand via `get_task()`. */
+ /* Compatibility field: no longer rendered into `[TEAM]`; tasks awaiting review are fetched on demand via `get_wf()`. */
 	pendingReview?: ReadonlyMap<string, readonly string[]>;
 	team: Team;
  /* Compatibility field: live busy/idle state and tool state no longer enter the injected block or the scope, avoiding frequent re-anchoring that breaks the prefix cache. */
@@ -135,7 +135,7 @@ export const GOAL_MAX_CHARS = 300;
 export const BOARD_MAX_CHARS = 800;
 /* Own department board injection limit for a sitting manager (paired with the superior board up to BOARD_MAX_CHARS). */
 export const MANAGER_OWN_BOARD_MAX_CHARS = 400;
-/* Limit for the current task body in the member status block: when too long it is persisted to the current team's `tasks/<taskId>.md` with a `get_task` pointer. */
+/* Limit for the current task body in the member status block: when too long it is persisted to the current team's `tasks/<taskId>.md` with a `get_wf` pointer. */
 export const MEMBER_TASK_MAX_CHARS = 1200;
 /* Limit for personal notes in the member status block. */
 export const MEMBER_NOTES_MAX_CHARS = 800;
@@ -160,9 +160,9 @@ export interface MemberTaskEntry {
  /* File path of the direct parent task body (only provided when an over-long body was persisted, so members can read it on demand). */
 	parentTaskFile?: string;
 	text: string;
- /* Most recent rework_task demand (shown right after the Current task body so a compressed session does not forget it). */
+ /* Most recent rework demand (shown right after the Current task body so a compressed session does not forget it). */
 	lastReworkText?: string;
- /* Task-scoped handover notes (newest-first; rendered before project notes in [NOTES] and auto-cleaned when finish_task closes the task). */
+ /* Task-scoped handover notes (newest-first; rendered before project notes in [NOTES] and auto-cleaned when finish_wf closes the task). */
 	notes?: readonly string[];
 	taskFile?: string;
 	worktreeBranch?: string;
@@ -375,7 +375,7 @@ function directSpanHint(
  *
  * No live busy/idle (`running`/`waiting`/`idle`), current tool (`running bash`), in-flight tasks or summaries are included:
  * high-frequency live state inside a resident injected block re-anchors every round and breaks the GPT/OpenAI prefix cache; live progress is carried by
- * `create_task` / `report` messages in the conversation stream and by `get_task()` calls on demand.
+ * `create_wf` / `report` messages in the conversation stream and by `get_wf()` calls on demand.
  */
 function formatBossTeam(team: Team, { direct, secondTier, allVisible }: LeaderVisibility): string {
 	if (allVisible.length === 0) return "";
@@ -440,10 +440,10 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 	if (tasksFault) {
 		next.unshift(
 			staleSnapshot
-				? "Task ledger is corrupt and the latest tasks cannot be read: the task section below is the last successfully read snapshot (possibly stale). Do not treat it as idle, zero tasks or settled before the ledger is fixed; cross-check with get_task afterwards."
+				? "Task ledger is corrupt and the latest tasks cannot be read: the task section below is the last successfully read snapshot (possibly stale). Do not treat it as idle, zero tasks or settled before the ledger is fixed; cross-check with get_wf afterwards."
 				: ledgerLoadedOnce
-					? "Task ledger is corrupt and the task list cannot be confirmed: the last successful read saw an empty ledger, but new tasks may exist since. Do not treat it as idle, zero tasks or settled before the ledger is fixed; cross-check with get_task afterwards."
-					: "Task ledger is corrupt and no task can be read: do not claim idle or zero tasks; fix the task ledger (tasks.json under the task directory) first, then cross-check with get_task.",
+					? "Task ledger is corrupt and the task list cannot be confirmed: the last successful read saw an empty ledger, but new tasks may exist since. Do not treat it as idle, zero tasks or settled before the ledger is fixed; cross-check with get_wf afterwards."
+					: "Task ledger is corrupt and no task can be read: do not claim idle or zero tasks; fix the task ledger (tasks.json under the task directory) first, then cross-check with get_wf.",
 		);
 	}
 	if (members.length === 0) {
@@ -455,12 +455,12 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 			next.push("The first employment request was not approved; the team is still empty. Confirm the reason with the user, adjust the roster and call hire again; do not bypass approval to modify files.");
 		} else if (taskText || bossTasks.length > 0) {
 			next.push(
-				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): for a substantive request, first call create_task({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then call hire to recruit your initial team (hires within maxTeamSize join directly).",
+				"The team is currently empty (direct file edits and assigning work are blocked; bash runs in a read-only sandbox): for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (call plan when ≥3 steps), then call hire to recruit your initial team (hires within maxTeamSize join directly).",
 			);
 		}
 	} else if (!tasksFault && bossTasks.length === 0 && (taskText || (input.tasks?.size ?? 0) > 0)) {
 		next.push(
-			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_task({ target: \"boss\", goal: \"...\" }) to create the root task (use update_task when requirements change), then delegate down the direct chain with create_task and settle with finish_task once all child tasks are accepted and closed.",
+			"The team is ready but no root task exists yet: reply to chat directly; for a substantive request, first call create_wf({ target: \"boss\", goal: \"...\" }) to create the root task (use update_wf({ wfId, ... }) when requirements change), then delegate down the direct chain with create_wf and settle with finish_wf once all child tasks are accepted and closed.",
 		);
 	}
 	for (const stall of stalled) next.push(stall);
@@ -500,7 +500,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 
 	if (taskText && bossTasks.length === 0) {
 		const goal = truncateLines(taskText, GOAL_MAX_CHARS);
-		const goalHint = goal.truncated ? "\n… [truncated; full goal: get_task()]" : "";
+		const goalHint = goal.truncated ? "\n… [truncated; full goal: get_wf()]" : "";
 		lines.push(`[GOAL]\n${sanitizeSectionPayload(goal.text)}${goalHint}`);
 	}
 
@@ -529,7 +529,7 @@ export function buildStewardState(input: InjectInput): StewardState | undefined 
 		input.finished ? "finished" : "open",
 		rosterSig,
 		renderedSignature(board, BOARD_MAX_CHARS),
-  // [GOAL]'s truncation hint only points at `get_task()` without character counts: a pure length change is invisible in the block.
+  // [GOAL]'s truncation hint only points at `get_wf()` without character counts: a pure length change is invisible in the block.
 		bossTasks.length === 0 ? visibleBodySignature(taskText, GOAL_MAX_CHARS) : "",
 		bossTasks.map((t) => `${t.taskId}:${t.state}:${renderedTaskSignature(t, bossSlots)}`).join(","),
 	].join("|");
@@ -581,7 +581,7 @@ function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
 
 /**
  * Fingerprint of the fields of one task that are "really visible" in the block, in one-to-one correspondence with what `formatMemberTasks` renders:
- * - Current renders the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_task` pointer);
+ * - Current renders the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_wf` pointer);
  * - Next renders only the title or the first line of the goal (120 characters);
  * - the rest leave only a count/omission line - body, title, parent id and parent title do not appear at all.
  */
@@ -644,7 +644,7 @@ function taskBodyHintPath(
 	expected?: string,
 ): string | undefined {
  // Pure text call sites without `paths` keep the old behaviour (the ledger's raw value); with `paths`, only the current team's existing body is accepted,
- // and a missing one gets no read pointer at all (`get_task` still works, and `read` is never pointed at another team's body with the same id).
+ // and a missing one gets no read pointer at all (`get_wf` still works, and `read` is never pointed at another team's body with the same id).
 	if (!paths) return recorded;
 	return taskBodyHint(paths, taskId, expected);
 }
@@ -761,10 +761,10 @@ function formatMemberTasks(
 	if (fault) {
 		lines.push(
 			stale
-				? "Task ledger is corrupt and the latest tasks cannot be read: the following is the last successfully read snapshot (possibly stale); do not claim idle, zero tasks or settled based on it; cross-check with get_task after fixing the ledger."
+				? "Task ledger is corrupt and the latest tasks cannot be read: the following is the last successfully read snapshot (possibly stale); do not claim idle, zero tasks or settled based on it; cross-check with get_wf after fixing the ledger."
 				: loadedOnce
-					? "Task ledger is corrupt and the task list cannot be confirmed: the last successful read saw no tasks, but new tasks may exist since; do not claim idle, zero tasks or settled based on it; cross-check with get_task after fixing the ledger."
-					: "Task ledger is corrupt and no task can be read: do not claim idle or zero tasks; fix the task ledger first, then cross-check with get_task.",
+					? "Task ledger is corrupt and the task list cannot be confirmed: the last successful read saw no tasks, but new tasks may exist since; do not claim idle, zero tasks or settled based on it; cross-check with get_wf after fixing the ledger."
+					: "Task ledger is corrupt and no task can be read: do not claim idle or zero tasks; fix the task ledger first, then cross-check with get_wf.",
 		);
 		if (!stale) return lines.join("\n");
 	}
@@ -786,7 +786,7 @@ function formatMemberTasks(
 		if (body.truncated) {
 			const bodyPath = taskBodyHintPath(paths, current.taskId, current.taskFile, current.text);
 			const fileHint = bodyPath ? ` or read ${bodyPath}` : "";
-			lines.push(`  … [truncated, ${body.totalChars} chars total; full text: get_task({ taskId: "${current.taskId}" })${fileHint}]`);
+			lines.push(`  … [truncated, ${body.totalChars} chars total; full text: get_wf({ wfId: "${current.taskId}" })${fileHint}]`);
 		}
 		if (current.lastReworkText) {
 			const rw = truncateLines(current.lastReworkText, MEMBER_TASK_MAX_CHARS);
@@ -796,13 +796,13 @@ function formatMemberTasks(
 				.join("\n");
 			lines.push(`  [${REWORK_SECTION_MARKER}]\n${rwIndented}`);
 			if (rw.truncated) {
-				lines.push(`  … [truncated; full rework request: get_task({ taskId: "${current.taskId}" })]`);
+				lines.push(`  … [truncated; full rework request: get_wf({ wfId: "${current.taskId}" })]`);
 			}
 		}
 		if (current.parentTaskId) {
 			const parentTitle = current.parentTitle ? ` · ${sanitizeSectionPayload(current.parentTitle)}` : "";
 			const parentFile = current.parentTaskFile ? ` or read ${current.parentTaskFile}` : "";
-			lines.push(`  Parent task: ${current.parentTaskId}${parentTitle} (details: get_task({ taskId: "${current.parentTaskId}" })${parentFile})`);
+			lines.push(`  Parent task: ${current.parentTaskId}${parentTitle} (details: get_wf({ wfId: "${current.parentTaskId}" })${parentFile})`);
 		}
 	}
 
@@ -812,13 +812,13 @@ function formatMemberTasks(
 	}
 
 	if (review.length > 0) {
-		lines.push(`Pending review [pending_review]: ${review.map((t) => t.taskId).join(", ")} (awaiting finish_task)`);
+		lines.push(`Pending review [pending_review]: ${review.map((t) => t.taskId).join(", ")} (awaiting finish_wf)`);
 	}
 
 	if (restActionable.length > 0) {
-		lines.push(`${restActionable.length} other tasks omitted. Full list/details: get_task()`);
+		lines.push(`${restActionable.length} other tasks omitted. Full list/details: get_wf()`);
 	} else if (next || review.length > 0) {
-		lines.push("Full task list/details: get_task()");
+		lines.push("Full task list/details: get_wf()");
 	}
 
 	return lines.join("\n");
@@ -988,14 +988,14 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		if (cut.truncated) {
 			const notesPointer = notesHintPath(input.paths, member.name, member.generation ?? 1, member.sessionFile);
 			if (taskNoteSections.length > 0 && projectNotes) {
-				const pointer = notesPointer ? `get_task({ taskId }) / read ${notesPointer}` : "get_task({ taskId })";
+				const pointer = notesPointer ? `get_wf({ wfId }) / read ${notesPointer}` : "get_wf({ wfId })";
 				hint = `\n… [truncated; full notes: ${pointer}]`;
 			} else if (taskNoteSections.length === 1) {
-				hint = `\n… [truncated; full task notes: get_task({ taskId: "${actionableForNotes[0]!.taskId}" })]`;
+				hint = `\n… [truncated; full task notes: get_wf({ wfId: "${actionableForNotes[0]!.taskId}" })]`;
 			} else if (taskNoteSections.length > 1) {
-				hint = "\n… [truncated; full task notes: get_task({ taskId })]";
+				hint = "\n… [truncated; full task notes: get_wf({ wfId })]";
 			} else {
-				const pointer = notesPointer ? `read ${notesPointer}` : "get_task({ taskId })";
+				const pointer = notesPointer ? `read ${notesPointer}` : "get_wf({ wfId })";
 				hint = `\n… [truncated; full notes: ${pointer}]`;
 			}
 		}
@@ -1020,7 +1020,7 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
  // - strong-consistency scope: own role/department, personal handover notes, received board text (for leaf members: own level's board at BOARD_MAX_CHARS; for sitting managers: superior board at BOARD_MAX_CHARS) and actionable tasks (active/queued) changes enter scope;
  // - slow-changing lazyScope: peer roster ([TEAM]), parent task titles, a sitting manager's own department board (MANAGER_OWN_BOARD_MAX_CHARS, so self-edits never pierce own cache) and pending_review ids ride along plus the 33-round fallback;
  // - taskScopeBase / taskScopeEntries: only record the slot-independent contract fingerprint of the non-task baseline and active/queued tasks,
- // letting LiveContext recognize "report(done) / finish_task(done) pure convergence (no new task, no contract change, no cancellation)" and keep the cache without breaking the prefix;
+ // letting LiveContext recognize "report(done) / finish_wf(done) pure convergence (no new task, no contract change, no cancellation)" and keep the cache without breaking the prefix;
  // - [FACTS] and [PLAN] enter no scope (they refresh naturally on the next re-anchor/task switch, so one worker finishing does not blow the whole team's in-flight cache).
 	const slots = taskRenderSlots(tasks);
 	const actionableTasks = tasks.filter((t) => t.state === "active" || t.state === "queued");

@@ -357,7 +357,7 @@ export function reworkPromptReaches(
 ): boolean {
 	const inPrompt = prompt.includes(body);
 	const inLedger = Boolean(row?.lastReworkText?.includes(body));
-	return prompt.includes("get_task") && inPrompt !== inLedger;
+	return prompt.includes("get_wf") && inPrompt !== inLedger;
 }
 
 /** One task's shared fixture: w1 writes for this department, m_fix is its manager. */

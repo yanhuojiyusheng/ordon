@@ -150,7 +150,7 @@ it("task-model/state-paths: for a named team the board/notes/oversized-body poin
 			paths: namedPaths,
 			tasks: [entry("t-legacy", longGoal, ".pi/steward/tasks/t-legacy.md")],
 		}).state;
-		expect(legacyState.includes('get_task({ taskId: "t-legacy" })'), `a missing body should still get a get_task pointer: ${legacyState.slice(0, 300)}`).toBeTruthy();
+		expect(legacyState.includes('get_wf({ wfId: "t-legacy" })'), `a missing body should still get a get_wf pointer: ${legacyState.slice(0, 300)}`).toBeTruthy();
 		expect(!legacyState.includes(`read ${legacyAbs}`) && !legacyState.includes(`read ${defaultSameId}`), `a missing body must not produce any read pointer (especially not to the default team's same-id body): ${legacyState.slice(0, 300)}`).toBeTruthy();
 		expect(!legacyState.includes("read .pi/steward/tasks/t-legacy.md"), "the legacy relative path from the ledger must not be shown to the user verbatim").toBeTruthy();
 

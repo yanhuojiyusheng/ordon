@@ -218,7 +218,7 @@ it("task-model/r2-5-truncated-goal-get-task: when a new task's overlong goal is 
 		rt.setTask(longGoal);
 
 		const state = rt.stewardState()?.state ?? "";
-		expect(state.includes("full goal: get_task()") && !state.includes(tailMarker), `the overlong goal should be truncated in [GOAL] with a get_task() hint：\n${state}`).toBeTruthy();
+		expect(state.includes("full goal: get_wf()") && !state.includes(tailMarker), `the overlong goal should be truncated in [GOAL] with a get_wf() hint：\n${state}`).toBeTruthy();
 		const full = rt.getTaskText();
 		expect(full.includes("[GOAL]") && full.includes(tailMarker), `get_task() must return the full goal while no draft exists：\n${full}`).toBeTruthy();
 		const byGoalId = rt.getTaskText({ taskId: "goal" });

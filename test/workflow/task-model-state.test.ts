@@ -90,7 +90,7 @@ it("task-model/state: member [STEWARD ACTIVE] blocks are isolated by role visibi
 		// The pointer must be the real absolute path of **this team's** state dir: a project-root-relative
 		// `.pi/steward/...` is unreadable inside an isolated checkout and, under a named team, would point at another team.
 		const spilledHint = taskBodyFile(paths, res.taskId);
-		expect(w1ActiveCtx.includes(`get_task({ taskId: "${res.taskId}" })`) && w1ActiveCtx.includes(`read ${spilledHint}`), `the active state block should give get_task plus the absolute full-text path ${spilledHint}: ${w1ActiveCtx}`).toBeTruthy();
+		expect(w1ActiveCtx.includes(`get_wf({ wfId: "${res.taskId}" })`) && w1ActiveCtx.includes(`read ${spilledHint}`), `the active state block should give get_wf plus the absolute full-text path ${spilledHint}: ${w1ActiveCtx}`).toBeTruthy();
 		hold.resolve();
 		await runtime.settlePending(2000);
 		const w1ReviewCtx = runtime.memberContextOf("w1")!.state;

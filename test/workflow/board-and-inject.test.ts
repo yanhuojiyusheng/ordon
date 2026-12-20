@@ -244,8 +244,34 @@ it("inject: an empty team is prompted to create the root task and call hire for 
 	expect(block.includes("[GOAL]\nfix README"), `must have a plain [GOAL] section: ${block}`).toBeTruthy();
 	expect(!block.includes("<objective>"), "the XML <objective> tag is no longer used").toBeTruthy();
 	expect(block.includes("hire") && block.includes("initial team"), `an empty team must point at hire to recruit the initial team: ${block}`).toBeTruthy();
-	expect(block.includes("create_task"), `an empty team must mention creating the root task: ${block}`).toBeTruthy();
+	expect(block.includes("create_wf"), `an empty team must mention creating the root task: ${block}`).toBeTruthy();
 	expect(block.includes("[NOW]"), "must have a NOW section").toBeTruthy();
+});
+
+it("inject: rendered state blocks use current workflow tool names only", () => {
+	const team: Team = {
+		version: 1,
+		createdAt: "",
+		root: "/tmp",
+		departments: [],
+		members: {
+			w1: { name: "w1", codename: "Rusty", role: "worker", department: "", hiredAt: "", sessionFile: "", generation: 1 },
+		},
+	};
+	const boss = buildStewardState({ task: "fix README", team, statuses: [] });
+	const member = buildMemberState({
+		member: team.members.w1,
+		team,
+		board: "",
+		tasks: [{ taskId: "t-sub", assigner: "boss", assignerLabel: "boss", text: "change the interface", state: "active" }],
+	});
+	expect(boss && member, "precondition: both state blocks render").toBeTruthy();
+	for (const [label, state] of [["boss", boss!.state], ["member", member!.state]] as const) {
+		for (const legacy of ["create_task", "update_task", "finish_task", "get_task"]) {
+			expect(!state.includes(legacy), `${label} state block must not reference removed tool ${legacy}:\n${state}`).toBeTruthy();
+		}
+	}
+	expect(boss!.state.includes("create_wf"), `boss state block must point at create_wf: ${boss!.state}`).toBeTruthy();
 });
 
 it("inject: an existing team has no draft lock at all, and both the no-root-task and root-task cases give accurate guidance", () => {

@@ -1332,7 +1332,7 @@ it("injection cache: the fingerprint aligns item by item with what is actually r
 	// A line boundary crossing the cut: a full 300-character line is not truncated, but an extra line is dropped -> the visible body is identical and only the "truncated" hint line appears.
 	const goalUnder = goalState("g".repeat(300));
 	const goalOver = goalState(`${"g".repeat(300)}\nh`);
-	expect(goalOver!.state.replace("… [truncated; full goal: get_task()]\n", ""), "precondition: crossing the line only adds a 'truncated' hint line; the visible body is unchanged").toBe(goalUnder!.state);
+	expect(goalOver!.state.replace("… [truncated; full goal: get_wf()]\n", ""), "precondition: crossing the line only adds a 'truncated' hint line; the visible body is unchanged").toBe(goalUnder!.state);
 	expect(goalUnder!.lazyScope, "crossing the truncation line adds a 'truncated' hint line, so lazyScope must invalidate").not.toBe(goalOver!.lazyScope);
 
 	// 7) Member [NOTES]: the hint likewise says only "truncated"; invalidate across the cut and ignore only the total count on the same side.
