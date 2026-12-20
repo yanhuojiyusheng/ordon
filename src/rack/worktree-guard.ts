@@ -2321,6 +2321,34 @@ function tokensMutateForeignFiles(
 			if (dirOpt.foreign) return true;
 			if (dirOpt.consumedNext) i += 1;
 		}
+		return false;
+	}
+	if (cmd === "tar") {
+		const parsed = parseTarArgs(rest);
+		return (
+			!parsed.listOnly &&
+			parsed.dirTargets.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir))
+		);
+	}
+	if (cmd === "unzip") {
+		const parsed = parseUnzipArgs(rest);
+		return (
+			!parsed.listOnly &&
+			parsed.dirTargets.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir))
+		);
+	}
+	if (cmd === "dd") {
+		for (const arg of rest) {
+			if (!arg.startsWith("of=")) continue;
+			if (isForeignRepoPath(arg.slice(3), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+		return false;
+	}
+	if (cmd === "awk" || cmd === "gawk") {
+		const parsed = parseAwkArgs(rest);
+		if (!parsed.inPlace) return false;
+		const files = parsed.programProvided ? parsed.operands : parsed.operands.slice(1);
+		return files.some((file) => isForeignRepoPath(file, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	}
 	return false;
 }
@@ -2376,9 +2404,199 @@ function parseSedPerlArgs(cmd: "sed" | "perl", rest: string[]): { inPlace: boole
 	return { inPlace, operands };
 }
 
+const TAR_SHORT_OPTS_WITH_ARG = new Set(["f", "T", "X", "b", "H", "L", "N", "K", "V", "g", "I"]);
+const TAR_LONG_OPTS_WITH_ARG = new Set([
+	"--file",
+	"--files-from",
+	"--exclude",
+	"--exclude-from",
+	"--blocking-factor",
+	"--format",
+	"--tape-length",
+	"--newer",
+	"--newer-mtime",
+	"--starting-file",
+	"--label",
+	"--info-script",
+	"--new-volume-script",
+	"--use-compress-program",
+	"--transform",
+	"--xform",
+	"--owner",
+	"--group",
+	"--mode",
+	"--mtime",
+	"--sort",
+	"--strip-components",
+	"--suffix",
+	"--to-command",
+	"--pax-option",
+	"--warning",
+]);
+
+/** Parse tar options enough to know whether `-C`/`--directory` writes (extract/create/etc.) and where it points. */
+function parseTarArgs(rest: string[]): { listOnly: boolean; dirTargets: string[] } {
+	let list = false;
+	let writeMode = false;
+	const dirTargets: string[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (arg === "--") break;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (name === "--list") list = true;
+			else if (
+				name === "--extract" ||
+				name === "--get" ||
+				name === "--create" ||
+				name === "--append" ||
+				name === "--update" ||
+				name === "--concatenate" ||
+				name === "--catenate" ||
+				name === "--delete"
+			) {
+				writeMode = true;
+			}
+			const dirOpt = matchLongDirOption(arg, "--directory", 5);
+			if (dirOpt.matched) {
+				if (dirOpt.takesNext) {
+					if (i + 1 < rest.length) dirTargets.push(rest[++i]!);
+				} else if (dirOpt.value !== undefined) {
+					dirTargets.push(dirOpt.value);
+				}
+				continue;
+			}
+			if (eq < 0 && TAR_LONG_OPTS_WITH_ARG.has(name) && i + 1 < rest.length) i++;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "C") {
+				const attached = arg.slice(j + 1);
+				if (attached) dirTargets.push(attached.startsWith("=") ? attached.slice(1) : attached);
+				else if (i + 1 < rest.length) dirTargets.push(rest[++i]!);
+				break;
+			}
+			if (opt === "t") list = true;
+			else if (opt === "x" || opt === "c" || opt === "r" || opt === "u" || opt === "A") writeMode = true;
+			if (TAR_SHORT_OPTS_WITH_ARG.has(opt)) {
+				if (j === arg.length - 1 && i + 1 < rest.length) i++;
+				break;
+			}
+		}
+	}
+	return { listOnly: list && !writeMode, dirTargets };
+}
+
+/** Parse unzip options enough to know whether `-d` extracts into a directory or the invocation is a read-only listing/test. */
+function parseUnzipArgs(rest: string[]): { listOnly: boolean; dirTargets: string[] } {
+	let readOnly = false;
+	const dirTargets: string[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		if (arg.startsWith("--")) {
+			if (arg === "--list") readOnly = true;
+			continue;
+		}
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "l" || opt === "t" || opt === "p" || opt === "c" || opt === "v" || opt === "Z") {
+				readOnly = true;
+				continue;
+			}
+			if (opt === "d") {
+				const attached = arg.slice(j + 1);
+				let value: string | undefined;
+				if (attached) value = attached.startsWith("=") ? attached.slice(1) : attached;
+				else if (i + 1 < rest.length) value = rest[++i];
+				if (value !== undefined) dirTargets.push(value);
+				break;
+			}
+			if (opt === "P" || opt === "I") {
+				if (j === arg.length - 1 && i + 1 < rest.length) i++;
+				break;
+			}
+			if (opt === "x") break;
+		}
+	}
+	return { listOnly: readOnly, dirTargets };
+}
+
+const AWK_SHORT_OPTS_WITH_ARG = new Set(["F", "v", "f", "e", "i", "l", "W"]);
+const AWK_LONG_OPTS_WITH_ARG = new Set([
+	"--field-separator",
+	"--assign",
+	"--file",
+	"--source",
+	"--include",
+	"--load",
+]);
+
+/** Parse awk/gawk options enough to detect `-i inplace`/`--include=inplace` and its file operands. */
+function parseAwkArgs(rest: string[]): { inPlace: boolean; operands: string[]; programProvided: boolean } {
+	let inPlace = false;
+	let programProvided = false;
+	let endOpts = false;
+	const operands: string[] = [];
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (endOpts) {
+			operands.push(arg);
+			continue;
+		}
+		if (arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (name === "--include") {
+				let value: string | undefined;
+				if (eq >= 0) value = arg.slice(eq + 1);
+				else if (i + 1 < rest.length) value = rest[++i];
+				if (value === "inplace") inPlace = true;
+				continue;
+			}
+			if (name === "--file" || name === "--source") programProvided = true;
+			if (AWK_LONG_OPTS_WITH_ARG.has(name) && eq < 0 && i + 1 < rest.length) i++;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") {
+			operands.push(arg);
+			continue;
+		}
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "i") {
+				const attached = arg.slice(j + 1);
+				let value: string | undefined;
+				if (attached) value = attached.startsWith("=") ? attached.slice(1) : attached;
+				else if (i + 1 < rest.length) value = rest[++i];
+				if (value === "inplace") inPlace = true;
+				break;
+			}
+			if (opt === "f" || opt === "e") programProvided = true;
+			if (AWK_SHORT_OPTS_WITH_ARG.has(opt)) {
+				if (j === arg.length - 1 && i + 1 < rest.length) i++;
+				break;
+			}
+		}
+	}
+	return { inPlace, operands, programProvided };
+}
+
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") return !parseSedPerlArgs("sed", rest).inPlace;
+	if (cmd === "tar") return parseTarArgs(rest).listOnly;
+	if (cmd === "unzip") return parseUnzipArgs(rest).listOnly;
 	if (cmd === "find") return !rest.some((a) => a === "-delete" || a === "-exec" || a === "-execdir" || a === "-ok" || a === "-okdir");
 	return false;
 }
