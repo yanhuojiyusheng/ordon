@@ -157,6 +157,8 @@ export interface ProfileCompletionInput {
 	reworkCount: number;
 	touchedFiles?: readonly string[];
 	fallbackPaths?: readonly string[];
+	/** Optional deliverable/summary prose scanned for repo-relative path mentions when `touchedFiles` and `fallbackPaths` are empty. */
+	fallbackText?: string;
 	/** Objective task execution duration in ms (accumulated active duration from metrics, or phase fallback). */
 	durationMs?: number;
 	/** Objective total tokens consumed by this task (`usage.total`, consistent with `/steward cost`). */
@@ -258,6 +260,42 @@ export function extractModulesFromPaths(paths: readonly string[] | undefined): s
 		seen.add(key);
 		out.push(mod);
 		if (out.length >= 12) break;
+	}
+	return out;
+}
+
+const TEXT_PATH_CANDIDATE_RE =
+	/(?:^|[\s(`"'[，,、；;：:])((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+(?:\/)?)(?=$|[\s)`"'\]，,、；;：:#])/g;
+
+/**
+ * Extract repo-relative path mentions (e.g. `src/workflow/graph-engine.ts`, `docs/DESIGN.md`, `test/rack/`)
+ * from task prompts or review deliverables when structured `touchedFiles` and `brief.files` are absent.
+ * Filters out URLs, absolute paths, and prose slashes (`pass/fail`, `read/write`, `A/B`).
+ */
+export function extractPathMentionsFromText(text: string | undefined): string[] {
+	if (!text) return [];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const match of text.matchAll(TEXT_PATH_CANDIDATE_RE)) {
+		const raw = match[1];
+		if (!raw) continue;
+		const idx = (match.index ?? 0) + (match[0].length - raw.length);
+		// Skip URL paths (`https://example.com/...`) and absolute filesystem paths (`/home/...`).
+		if (idx > 0 && (text[idx - 1] === "/" || (idx >= 2 && text.slice(idx - 2, idx) === "//"))) continue;
+		const cleaned = stripLineLocator(raw.replace(/\.+$/, "")).replace(/^\.\//, "");
+		const segments = cleaned.split("/").filter((s) => s.length > 0 && s !== ".");
+		if (segments.length < 2 || segments.includes("..")) continue;
+		const first = segments[0]!;
+		const last = segments[segments.length - 1]!;
+		const firstLower = first.toLowerCase();
+		const knownRoot = CONTAINER_DIRS.has(firstLower) || firstLower === "docs" || firstLower === "scripts";
+		const hasFileExt = FILE_EXT_RE.test(last) && !first.includes(".");
+		if (!knownRoot && !hasFileExt) continue;
+		const key = cleaned.toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(cleaned);
+		if (out.length >= 24) break;
 	}
 	return out;
 }
@@ -694,7 +732,7 @@ function applyCompletionToStore(store: MemberProfilesStore, input: ProfileComple
 			? input.touchedFiles
 			: input.fallbackPaths && input.fallbackPaths.length > 0
 				? input.fallbackPaths
-				: [];
+				: extractPathMentionsFromText([input.title, input.text, input.fallbackText].filter(Boolean).join("\n"));
 	const modules = extractModulesFromPaths(sourcePaths);
 	for (const mod of modules) {
 		const prev = existing.modules[mod];
@@ -1028,6 +1066,7 @@ function backfillFromHistoryPaths(
 					reworkCount,
 					...(touchedFiles?.length ? { touchedFiles } : {}),
 					...(fallbackPaths?.length ? { fallbackPaths } : {}),
+					...(summaryText ? { fallbackText: summaryText } : {}),
 					...(durationMs !== undefined ? { durationMs } : {}),
 					...(tokens !== undefined ? { tokens } : {}),
 					...(isReview ? { isReview: true } : {}),

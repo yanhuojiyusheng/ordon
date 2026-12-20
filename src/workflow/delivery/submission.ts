@@ -966,6 +966,9 @@ export function deliverReportForHost(
 							reworkCount: closedAutoSnapshot.reworkCount,
 							touchedFiles: closedAutoSnapshot.touchedFiles,
 							fallbackPaths: closedAutoSnapshot.briefFiles,
+							...(deliverable?.fields.summary ?? event.text
+								? { fallbackText: deliverable?.fields.summary ?? event.text }
+								: {}),
 							...(durationMs !== undefined ? { durationMs } : {}),
 							...(metricTokens > 0 ? { tokens: metricTokens } : {}),
 							...(closedAutoSnapshot.firstCheckPassed !== undefined ? { firstCheckPassed: closedAutoSnapshot.firstCheckPassed } : {}),

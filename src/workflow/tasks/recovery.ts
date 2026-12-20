@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, relative } from "node:path";
 import { reportFile } from "../../project/paths.js";
 import { applyReviewVerdictToSubject } from "../delivery/submission.js";
-import { parseReviewVerdict } from "../deliverable.js";
+import { resolveReviewVerdict } from "../deliverable.js";
 import { profileStorageOf, recordMemberTaskCompletion } from "../member-profile.js";
 import { summarizeReceipt } from "../report.js";
 import {
@@ -197,10 +197,16 @@ function recordAutoClosedRecovery(host: RuntimeHost, closed: AssignedTaskRecord,
 			reworkCount: closedReworkCount,
 			touchedFiles: closedTouched,
 			fallbackPaths: closed.brief?.files,
+			...(closed.lastReportText ? { fallbackText: closed.lastReportText } : {}),
 			...(closedMetrics.durationMs !== undefined ? { durationMs: closedMetrics.durationMs } : {}),
 			...(closedMetrics.tokens !== undefined ? { tokens: closedMetrics.tokens } : {}),
 			...(closed.firstCheckPassed !== undefined ? { firstCheckPassed: closed.firstCheckPassed } : {}),
-			...(closedIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(closed.lastReportText ?? "") } : {}),
+			...(closedIsReview
+				? {
+						isReview: true,
+						reviewVerdict: resolveReviewVerdict(closed.lastReportText ?? "", closed.deliverableVerdict),
+					}
+				: {}),
 		});
 	} catch {
 		// Best-effort profile update.

@@ -12,7 +12,7 @@ import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { isSuperiorOf } from "../../team/authz.js";
 import type { Member, MemberCost, MemberUsage, Role } from "../../team/types.js";
 import { normalizeWriteScopeList } from "../brief.js";
-import { parseReviewVerdict } from "../deliverable.js";
+import { parseReviewVerdict, resolveReviewVerdict } from "../deliverable.js";
 import { buildSharedFact, recordFact } from "../facts.js";
 import type { TaskLifecycleState } from "../inject.js";
 import {
@@ -717,10 +717,16 @@ export function settleDeliveredReportForHost(
 							reworkCount: closedReworkCount,
 							touchedFiles: closedTouched,
 							fallbackPaths: closed.brief?.files,
+							...(closed.lastReportText ? { fallbackText: closed.lastReportText } : {}),
 							...(closedMetrics.durationMs !== undefined ? { durationMs: closedMetrics.durationMs } : {}),
 							...(closedMetrics.tokens !== undefined ? { tokens: closedMetrics.tokens } : {}),
 							...(closed.firstCheckPassed !== undefined ? { firstCheckPassed: closed.firstCheckPassed } : {}),
-							...(closedIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(closed.lastReportText ?? "") } : {}),
+							...(closedIsReview
+								? {
+										isReview: true,
+										reviewVerdict: resolveReviewVerdict(closed.lastReportText ?? "", closed.deliverableVerdict),
+									}
+								: {}),
 						});
 					} catch {
 						// Best-effort profile update.
@@ -869,7 +875,7 @@ export function settleTaskOutcomeForHost(
 								"…",
 							);
 							subjectRec.reviewVerdict = {
-								status: parseReviewVerdict(finalText),
+								status: resolveReviewVerdict(finalText, rec.deliverableVerdict),
 								reviewer: target,
 								reviewerLabel: host.codenameOf(target),
 								reviewerGeneration: host.team.members[target]?.generation ?? 1,
@@ -1130,10 +1136,19 @@ export function settleTaskOutcomeForHost(
 						reworkCount: autoClosedReworks,
 						touchedFiles: autoClosedTouched,
 						fallbackPaths: res.record.brief?.files,
+						...(res.text || res.record.lastReportText ? { fallbackText: res.text || res.record.lastReportText } : {}),
 						...(autoMetrics.durationMs !== undefined ? { durationMs: autoMetrics.durationMs } : {}),
 						...(autoMetrics.tokens !== undefined ? { tokens: autoMetrics.tokens } : {}),
 						...(res.record.firstCheckPassed !== undefined ? { firstCheckPassed: res.record.firstCheckPassed } : {}),
-						...(autoIsReview ? { isReview: true, reviewVerdict: parseReviewVerdict(res.text || res.record.lastReportText || "") } : {}),
+						...(autoIsReview
+							? {
+									isReview: true,
+									reviewVerdict: resolveReviewVerdict(
+										res.text || res.record.lastReportText || "",
+										res.record.deliverableVerdict,
+									),
+								}
+							: {}),
 						...(explorerFindings ? { explorerFindings } : {}),
 					});
 				} catch {

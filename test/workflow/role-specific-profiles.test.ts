@@ -5,8 +5,10 @@ import { afterEach, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
 import { renderDeliverableBody } from "../../src/workflow/deliverable.js";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import {
 	extractExplorerFindingsEvidence,
+	extractPathMentionsFromText,
 	formatMemberProfilesView,
 	profileKey,
 	profileStorageOf,
@@ -469,4 +471,84 @@ it("extracts explorer findings from body without double-counting and backfills r
 	expect(view).toContain("reviewed: 1 · flagged issues: 1");
 	expect(view).toContain("independent runs: 1");
 	expect(view).toContain("confirmed findings: 2");
+});
+
+it("extractPathMentionsFromText captures repo-relative paths while ignoring URLs, absolute paths, and prose slashes", () => {
+	const paths = extractPathMentionsFromText(
+		[
+			"Audit `src/workflow/graph-engine.ts:470-530` and src/rack/worktree-guard.ts plus docs/DESIGN.md and test/rack/.",
+			"Check pass/fail, read/write, A/B, v1/v2, https://example.com/a/b.ts, and /tmp/local/file.ts.",
+		].join("\n"),
+	);
+	expect(paths).toEqual([
+		"src/workflow/graph-engine.ts",
+		"src/rack/worktree-guard.ts",
+		"docs/DESIGN.md",
+		"test/rack/",
+	]);
+});
+
+it("reviewer workflow auto-close honors explicit deliverable verdict fail and populates reviewed modules from prompt/deliverable paths", async () => {
+	const dir = freshDir("steward-role-prof-explicit-verdict");
+	const paths = stewardPaths(dir);
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "boss-rev-verdict",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	runtimes.push(rt);
+	hireMembers(rt.team, paths, [{ name: "rev", codename: "Chen", role: "reviewer", department: "" }]);
+	saveTeam(paths, rt.team);
+	rt.reload();
+
+	const gates = new Map<string, ReturnType<typeof deferred<{ status: "done" | "failed"; text: string }>>>();
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async (member: string) => {
+		const gate = deferred<{ status: "done" | "failed"; text: string }>();
+		gates.set(member, gate);
+		return await gate.promise;
+	};
+
+	const created = await rt.createWf("boss", {
+		target: "rev",
+		goal: "Audit src/workflow/graph-engine.ts and src/rack/worktree-guard.ts for edge-case bugs",
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.wfId!;
+	await waitUntil(() => gates.has("rev"), 5_000, "rev running");
+	const stepTaskId = readWorkflowLedger(rt.paths).workflows[wfId]!.nodes.step!.taskId!;
+
+	// Neutral prose without English "Changes Required" keywords, paired with explicit structured `verdict: "fail"`.
+	const del = await rt.handleMemberRpc("rev", {
+		kind: "deliver",
+		requestId: "rev-del-1",
+		generation: 1,
+		taskId: stepTaskId,
+		expectedVersion: 1,
+		fields: {
+			summary: "Completed audit of 2 files and documented concrete defect locations.",
+			verdict: "fail",
+		},
+		body: "## Summary\n\nCompleted audit of 2 files and documented concrete defect locations.",
+	});
+	expect(del.ok, del.text).toBe(true);
+
+	gates.get("rev")!.resolve({
+		status: "done",
+		text: "Completed audit of 2 files and documented concrete defect locations.",
+	});
+	await rt.settlePending(5_000);
+	await waitUntil(() => !readWorkflowLedger(rt.paths).workflows[wfId], 5_000, "wf archived");
+
+	const store = readMemberProfiles(rt.paths.memberProfiles);
+	const prof = store.profiles[profileKey("rev", 1)];
+	expect(prof).toBeDefined();
+	expect(prof?.reviewStats).toMatchObject({ reviewedCount: 1, flaggedCount: 1 });
+	expect(prof?.recentTasks[0]?.reviewVerdict).toBe("changes_required");
+	expect(prof?.modules.workflow?.count).toBe(1);
+	expect(prof?.modules.rack?.count).toBe(1);
 });

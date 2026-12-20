@@ -12,7 +12,7 @@ import {
 	writeScopeEntryPath,
 	type DismissedFinding,
 } from "../brief.js";
-import { parseReviewVerdict } from "../deliverable.js";
+import { resolveReviewVerdict } from "../deliverable.js";
 import { buildSharedFact, markFactMerged, recordFact, removeFact } from "../facts.js";
 import { removeHandoverByTaskId } from "../handover.js";
 import {
@@ -1522,10 +1522,16 @@ async function finishTaskLocked(
 						reworkCount,
 						touchedFiles: completedTouchedFiles,
 						fallbackPaths: profileFallbackPaths.length > 0 ? profileFallbackPaths : undefined,
+						...(summaryText ?? finalReply ? { fallbackText: summaryText ?? finalReply } : {}),
 						...(profMetrics.durationMs !== undefined ? { durationMs: profMetrics.durationMs } : {}),
 						...(profMetrics.tokens !== undefined ? { tokens: profMetrics.tokens } : {}),
 						...(finalRec.firstCheckPassed !== undefined ? { firstCheckPassed: finalRec.firstCheckPassed } : {}),
-						...(isReview ? { isReview: true, reviewVerdict: parseReviewVerdict(summaryText ?? finalReply) } : {}),
+						...(isReview
+							? {
+									isReview: true,
+									reviewVerdict: resolveReviewVerdict(summaryText ?? finalReply, finalRec.deliverableVerdict),
+								}
+							: {}),
 					});
 					// Manager department leadership attribution: subordinate task resolved internally by a sitting manager.
 					if (actor !== "boss" && actor !== target) {
