@@ -28,7 +28,7 @@ import {
 	EXPLORER_RESET_TYPE,
 	EXPLORER_SEED_TYPE,
 } from "../rack/rack-protocol.ts";
-import { clipText } from "./report.ts";
+import { clipText, redactCommandSecrets } from "./report.ts";
 
 /** Message type of the inherited-knowledge seed written into a new member's JSONL. */
 export const CLONE_SEED_TYPE = "steward-clone-seed";
@@ -589,19 +589,20 @@ export function extractCloneKnowledge(
 	const rawConclusions: string[] = [];
 
 	const upsertRead = (record: CloneReadRecord): void => {
+		const safeRecord: CloneReadRecord = { ...record, label: redactCommandSecrets(record.label) };
 		for (let i = reads.length - 1; i >= 0; i -= 1) {
 			const existing = reads[i]!;
-			if (existing.key === record.key) {
+			if (existing.key === safeRecord.key) {
 				reads.splice(i, 1);
 				continue;
 			}
 			// A whole-file re-read supersedes this file's earlier chunked reads.
-			if (record.tool === "read" && record.isFullFile && record.pairPath && existing.tool === "read" && existing.pairPath === record.pairPath) {
+			if (safeRecord.tool === "read" && safeRecord.isFullFile && safeRecord.pairPath && existing.tool === "read" && existing.pairPath === safeRecord.pairPath) {
 				reads.splice(i, 1);
 			}
 		}
-		if (record.pairPath) mutatedPaths.delete(record.pairPath);
-		reads.push(record);
+		if (safeRecord.pairPath) mutatedPaths.delete(safeRecord.pairPath);
+		reads.push(safeRecord);
 	};
 
 	const invalidateReadsForPath = (pathInfo: NormalizedToolPath): void => {
@@ -611,7 +612,7 @@ export function extractCloneKnowledge(
 				reads.splice(i, 1);
 			}
 		}
-		mutatedPaths.set(pathInfo.pairKey, pathInfo.display);
+		mutatedPaths.set(pathInfo.pairKey, redactCommandSecrets(pathInfo.display));
 	};
 
 	for (const item of branch) {
@@ -619,14 +620,14 @@ export function extractCloneKnowledge(
 		if (!entry) continue;
 
 		if (entry.type === "compaction") {
-			const summary = typeof entry.summary === "string" ? scrubInjectedText(entry.summary) : "";
+			const summary = typeof entry.summary === "string" ? redactCommandSecrets(scrubInjectedText(entry.summary)) : "";
 			if (summary) priorSummary = summary.slice(0, MAX_PRIOR_SUMMARY_CHARS);
 			continue;
 		}
 
 		if (entry.type === "custom_message") {
 			if (entry.customType === CLONE_SEED_TYPE) {
-				const body = stripExistingSeedHeader(contentToPlainText(entry.content));
+				const body = redactCommandSecrets(stripExistingSeedHeader(contentToPlainText(entry.content)));
 				if (body) inheritedSeed = body.slice(0, MAX_INHERITED_SEED_CHARS);
 			}
 			continue;
@@ -648,7 +649,7 @@ export function extractCloneKnowledge(
 
 		if (role === "custom") {
 			if (message.customType === CLONE_SEED_TYPE) {
-				const body = stripExistingSeedHeader(contentToPlainText(message.content));
+				const body = redactCommandSecrets(stripExistingSeedHeader(contentToPlainText(message.content)));
 				if (body) inheritedSeed = body.slice(0, MAX_INHERITED_SEED_CHARS);
 			}
 			continue;
@@ -658,7 +659,7 @@ export function extractCloneKnowledge(
 			const content = message.content;
 			if (typeof content === "string") {
 				const clean = scrubInjectedText(content);
-				if (clean.length >= 20) rawConclusions.push(clean);
+				if (clean.length >= 20) rawConclusions.push(redactCommandSecrets(clean));
 				continue;
 			}
 			if (!Array.isArray(content)) continue;
@@ -669,7 +670,7 @@ export function extractCloneKnowledge(
 				if (block.type === "thinking") continue;
 				if (block.type === "text" && typeof block.text === "string") {
 					const clean = scrubInjectedText(block.text);
-					if (clean) textParts.push(clean);
+					if (clean) textParts.push(redactCommandSecrets(clean));
 					continue;
 				}
 				if (block.type === "toolCall" || block.type === "tool_use") {
@@ -707,7 +708,7 @@ export function extractCloneKnowledge(
 			pendingReads.delete(callId);
 			if (isError) continue;
 
-			const resultText = contentToPlainText(message.content).trim();
+			const resultText = redactCommandSecrets(contentToPlainText(message.content).trim());
 			if (!resultText) continue;
 			const desc = extractReadDescriptor(readCall.tool, readCall.args, readCall.base);
 			upsertRead({
@@ -750,7 +751,8 @@ export function extractCloneKnowledge(
 	const snapshotParts = { priorSummary, inheritedSeed, conclusions, mutatedPaths: mutatedList, reads };
 	// First compute the real total tokens with no cap, to decide whether the 50k threshold is exceeded.
 	const full = renderBoundedSnapshot(meta, snapshotParts, Number.MAX_SAFE_INTEGER / 8);
-	const estimatedTokens = estimateTextTokens(full.text);
+	const fullText = redactCommandSecrets(full.text);
+	const estimatedTokens = estimateTextTokens(fullText);
 
 	if (estimatedTokens <= inlineLimit) {
 		return {
@@ -761,7 +763,7 @@ export function extractCloneKnowledge(
 			conclusionCount: conclusions.length,
 			mutatedPaths: mutatedList,
 			overflowPaths: [],
-			seedText: full.text,
+			seedText: fullText,
 			compactionOverflowPaths: [],
 			inlineTokenLimit: inlineLimit,
 		};
@@ -778,8 +780,8 @@ export function extractCloneKnowledge(
 		conclusionCount: conclusions.length,
 		mutatedPaths: mutatedList,
 		overflowPaths: fallback.overflowPaths,
-		seedText: fallback.text,
-		compactionInputText: compactionInput.text,
+		seedText: redactCommandSecrets(fallback.text),
+		compactionInputText: redactCommandSecrets(compactionInput.text),
 		compactionOverflowPaths: compactionInput.overflowPaths,
 		inlineTokenLimit: inlineLimit,
 	};
@@ -792,16 +794,17 @@ export function buildCompactedCloneSeed(
 	overflowPaths: readonly string[] = [],
 	options?: { inlineTokenLimit?: number },
 ): string {
-	const cleaned = scrubInjectedText(summary);
+	const cleaned = redactCommandSecrets(scrubInjectedText(summary));
 	const baseText = [
 		buildSeedHeader(meta, true),
 		`## Inherited memory (Pi-compacted)\n${cleaned}`,
 	].join("\n\n");
-	if (overflowPaths.length === 0) return baseText;
+	if (overflowPaths.length === 0) return redactCommandSecrets(baseText);
 	const tokenLimit = Math.max(1_000, options?.inlineTokenLimit ?? meta.inlineTokenLimit ?? CLONE_INLINE_TOKEN_LIMIT);
 	const maxChars = Math.max(4_000, tokenLimit * 4);
-	const folded = renderFoldedPathsSection(overflowPaths, maxChars - baseText.length - 2, "not fed to compaction");
-	return folded ? `${baseText}\n\n${folded}` : baseText;
+	const safeOverflowPaths = overflowPaths.map((label) => redactCommandSecrets(String(label)));
+	const folded = renderFoldedPathsSection(safeOverflowPaths, maxChars - baseText.length - 2, "not fed to compaction");
+	return redactCommandSecrets(folded ? `${baseText}\n\n${folded}` : baseText);
 }
 
 function atomicWriteLines(filePath: string, lines: readonly string[]): void {
@@ -830,13 +833,14 @@ export function writeCloneSeedSessionFile(
 		...(parentSession ? { parentSession } : {}),
 	};
 	const seedId = shortEntryId();
+	const safeSeedText = redactCommandSecrets(knowledge.seedText);
 	const seedEntry = {
 		type: "custom_message",
 		id: seedId,
 		parentId: null,
 		timestamp: now,
 		customType: CLONE_SEED_TYPE,
-		content: knowledge.seedText,
+		content: safeSeedText,
 		display: true,
 		details: {
 			clonedFrom: meta.sourceName,
@@ -860,8 +864,8 @@ export function writeCloneSeedSessionFile(
 				meta: knowledge.inlineTokenLimit !== undefined ? { ...meta, inlineTokenLimit: knowledge.inlineTokenLimit } : meta,
 				...(parentSession ? { parentSession } : {}),
 				estimatedTokens: knowledge.estimatedTokens,
-				compactionInputText: knowledge.compactionInputText,
-				overflowPaths: knowledge.compactionOverflowPaths,
+				compactionInputText: redactCommandSecrets(knowledge.compactionInputText),
+				overflowPaths: knowledge.compactionOverflowPaths.map((label) => redactCommandSecrets(String(label))),
 			},
 		};
 		lines.push(JSON.stringify(pendingEntry));
@@ -915,7 +919,7 @@ export function distillRoleSwitchSessionFile(
 			parentId: null,
 			timestamp: now,
 			customType: CLONE_SEED_TYPE,
-			content: knowledge.seedText,
+			content: redactCommandSecrets(knowledge.seedText),
 			display: true,
 			details: {
 				roleSwitch: true,
@@ -939,8 +943,8 @@ export function distillRoleSwitchSessionFile(
 				data: {
 					meta: knowledge.inlineTokenLimit !== undefined ? { ...roleMeta, inlineTokenLimit: knowledge.inlineTokenLimit } : roleMeta,
 					estimatedTokens: knowledge.estimatedTokens,
-					compactionInputText: knowledge.compactionInputText,
-					overflowPaths: knowledge.compactionOverflowPaths,
+					compactionInputText: redactCommandSecrets(knowledge.compactionInputText),
+					overflowPaths: knowledge.compactionOverflowPaths.map((label) => redactCommandSecrets(String(label))),
 					preserveHistory: true,
 				},
 			};
@@ -1035,7 +1039,7 @@ export function distillSessionFileForContextMode(
 			parentId: null,
 			timestamp: now,
 			customType: CLONE_SEED_TYPE,
-			content: knowledge.seedText,
+			content: redactCommandSecrets(knowledge.seedText),
 			display: true,
 			details: {
 				contextDistill: true,
@@ -1060,8 +1064,8 @@ export function distillSessionFileForContextMode(
 				data: {
 					meta: knowledge.inlineTokenLimit !== undefined ? { ...distillMeta, inlineTokenLimit: knowledge.inlineTokenLimit } : distillMeta,
 					estimatedTokens: knowledge.estimatedTokens,
-					compactionInputText: knowledge.compactionInputText,
-					overflowPaths: knowledge.compactionOverflowPaths,
+					compactionInputText: redactCommandSecrets(knowledge.compactionInputText),
+					overflowPaths: knowledge.compactionOverflowPaths.map((label) => redactCommandSecrets(String(label))),
 					preserveHistory: true,
 				},
 			};
@@ -1090,7 +1094,8 @@ export function readPendingCloneCompaction(sessionFile: string | undefined): Pen
 		if (rec?.type !== "custom" || rec.customType !== CLONE_PENDING_COMPACT_TYPE) continue;
 		const data = asRecord(rec.data);
 		const meta = asRecord(data?.meta);
-		const compactionInputText = typeof data?.compactionInputText === "string" ? data.compactionInputText : "";
+		const rawCompactionInput = typeof data?.compactionInputText === "string" ? data.compactionInputText : "";
+		const compactionInputText = rawCompactionInput ? redactCommandSecrets(rawCompactionInput) : "";
 		if (!meta || !compactionInputText) return undefined;
 		return {
 			meta: {
@@ -1135,7 +1140,7 @@ export function finalizeCloneSeedSessionFile(
 	const oldSeed =
 		activeBranch.map(asRecord).find((rec) => rec?.type === "custom_message" && rec.customType === CLONE_SEED_TYPE) ??
 		existing.map(asRecord).find((rec) => rec?.type === "custom_message" && rec.customType === CLONE_SEED_TYPE);
-	const finalContent = seedText ?? (oldSeed ? contentToPlainText(oldSeed.content) : "");
+	const finalContent = redactCommandSecrets(seedText ?? (oldSeed ? contentToPlainText(oldSeed.content) : ""));
 	const now = new Date().toISOString();
 
 	if (options.preserveHistory) {
@@ -1279,7 +1284,7 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 	for (const msg of currentMessages) {
 		if (msg.role === "custom" && msg.customType === EXPLORER_SEED_TYPE) {
 			const raw = extractExplorerMessageText(msg.content);
-			if (raw) priorSeed = stripExplorerSeedHeader(raw);
+			if (raw) priorSeed = redactCommandSecrets(stripExplorerSeedHeader(raw));
 			continue;
 		}
 		if (msg.role === "assistant" || msg.role === "toolResult" || msg.role === "user") {
@@ -1342,7 +1347,7 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 				const text = extractExplorerMessageText(msg.content);
 				if (text) finalText = text;
 			}
-			distilled = stripExplorerSeedHeader(finalText);
+			distilled = redactCommandSecrets(stripExplorerSeedHeader(finalText));
 		}
 	} catch (error) {
 		distillError = (error as Error).message;
@@ -1356,8 +1361,9 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 	}
 
 	const fellBack = !distilled;
-	const rawSeed = distilled || priorSeed;
+	const rawSeed = redactCommandSecrets(distilled || priorSeed);
 	const finalSeed = rawSeed ? clipExplorerSeed(rawSeed, input.maxChars) : "";
+	const safeDistillError = distillError ? redactCommandSecrets(distillError) : undefined;
 
 	input.manager.resetLeaf();
 	if (finalSeed) {
@@ -1368,8 +1374,8 @@ export async function runExplorerDistillReset(input: ExplorerDistillResetInput):
 			{ explorerDistill: true, chars: finalSeed.length, fellBack },
 		);
 	} else {
-		input.manager.appendCustomEntry(EXPLORER_RESET_TYPE, { reason: distillError ?? "empty", fellBack });
+		input.manager.appendCustomEntry(EXPLORER_RESET_TYPE, { reason: safeDistillError ?? "empty", fellBack });
 	}
 	input.syncMessages(input.manager.buildSessionContext().messages);
-	return { ok: true, chars: finalSeed.length, fellBack, ...(distillError ? { reason: distillError } : {}) };
+	return { ok: true, chars: finalSeed.length, fellBack, ...(safeDistillError ? { reason: safeDistillError } : {}) };
 }
