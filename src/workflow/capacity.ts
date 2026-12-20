@@ -39,7 +39,7 @@ export const TAIL_RUNAWAY_HARD_MULTIPLIER = 2;
 /** Minimum wait-for-acceptance duration (10 minutes) since delivery/review completion before an untouched `pending_review` task triggers Trigger A. */
 export const TAIL_ACCEPT_WAIT_MS = 10 * 60_000;
 
-/** Minimum duration of the current rework round (5 minutes) before a `reworkCount >= 2` active task fires as a bottleneck (prevents 0-second alerts right after `rework_task`). */
+/** Minimum duration of the current rework round (5 minutes) before a `reworkCount >= 2` active task fires as a bottleneck (prevents 0-second alerts right after a rework round starts). */
 export const TAIL_REWORK_ROUND_MS = 5 * 60_000;
 
 /** Minimum duration of a linked `reviewOf` review task (12 minutes) before firing a review-bottleneck alert. */
@@ -72,7 +72,7 @@ export const TAIL_ALERT_WAKE_MAX_RETRIES = 3;
 /** Minimum idle-worker ratio (60%) required to flag an active straggler bottleneck. */
 export const TAIL_IDLE_RATIO_THRESHOLD = 0.6;
 
-/** Maximum rows shown inside the inline outbound `[READY]` footer before pointing the caller to `get_task({ section: "ready" })`. */
+/** Maximum rows shown inside the inline outbound `[READY]` footer before pointing the caller to `get_wf({ section: "ready" })`. */
 export const READY_FOOTER_MAX_ROWS = 8;
 
 const MAX_TRACKED_ALERTS = 128;
@@ -127,7 +127,7 @@ export interface CapacityTaskView {
 	reviewOfVersion?: number;
 	/** Latest review verdict written back onto this subject task. */
 	reviewVerdict?: CapacityReviewVerdict;
-	/** Explicit upstream execution dependencies declared via `create_task({ dependsOn })`. */
+	/** Explicit upstream execution dependencies declared via `create_wf` workflow edges. */
 	dependsOn?: readonly TaskDependency[];
 	/** `true` while this task has not been dispatched yet because upstream dependencies are unmet. */
 	waitingDependency?: boolean;
@@ -154,7 +154,7 @@ export interface CapacityTaskView {
 	stalledNote?: string;
 	createdAt: number;
 	startedAt?: number;
-	/** Start of the current execution/rework round (reset on `rework_task`). */
+	/** Start of the current execution/rework round (reset on a new rework round). */
 	roundStartedAt?: number;
 	/** Latest meaningful progress timestamp (combining `report(progress)`, `plan` updates, and live member token/tool events). */
 	lastProgressAt?: number;
@@ -1019,7 +1019,7 @@ function isAutoClosingReviewDelivered(task: CapacityTaskView): boolean {
 	);
 }
 
-/** Map each subject taskId to currently active/queued linked review tasks (`create_task({ reviewOf })`). */
+/** Map each subject taskId to currently active/queued linked review tasks in workflow graphs. */
 function buildActiveReviewsBySubject(taskList: readonly CapacityTaskView[]): Map<string, CapacityTaskView[]> {
 	const map = new Map<string, CapacityTaskView[]>();
 	for (const task of taskList) {
@@ -1259,7 +1259,7 @@ function renderWaitingDependencyBlock(
 	const omitted = waitingDeps.length - shown.length;
 	const lines = ["[WAITING DEPENDENCY]", ...shown.map((row) => row.line)];
 	if (omitted > 0) {
-		lines.push(`  … +${omitted} more (call get_task({ section: "ready" }))`);
+		lines.push(`  … +${omitted} more (call get_wf({ section: "ready" }))`);
 	}
 	return lines.join("\n");
 }
@@ -1328,7 +1328,7 @@ function renderReadyDeltaBlock(
 	const omitted = deltaLines.length - shown.length;
 	const out: string[] = [`[READY Δ] B:${rows.blocked.length} · A:${rows.accept.length} · R:${rows.reviewing.length}`, ...shown];
 	if (omitted > 0) {
-		out.push(`  … +${omitted} more (call get_task({ section: "ready" }))`);
+		out.push(`  … +${omitted} more (call get_wf({ section: "ready" }))`);
 	}
 	return out.join("\n");
 }
@@ -1370,7 +1370,7 @@ function renderReadyBlock(
 		if (shownAccept.length === 0 && rows.accept.length > 0) hiddenParts.push(`${rows.accept.length} awaiting acceptance`);
 		if (shownReviewing.length === 0 && rows.reviewing.length > 0) hiddenParts.push(`${rows.reviewing.length} under review`);
 		const hiddenNote = hiddenParts.length > 0 ? ` (${hiddenParts.join(", ")})` : "";
-		lines.push(`  … +${omitted} more${hiddenNote} (call get_task({ section: "ready" }))`);
+		lines.push(`  … +${omitted} more${hiddenNote} (call get_wf({ section: "ready" }))`);
 	}
 	return lines.join("\n");
 }
@@ -1827,10 +1827,10 @@ function renderDecisionsBlock(
 		if (view.mergeReady.length >= 2) {
 			const sampleItems = view.mergeReady
 				.slice(0, 5)
-				.map((r) => (r.hasWorktree ? `{ taskId: "${r.taskId}", merge: true }` : `{ taskId: "${r.taskId}" }`))
+				.map((r) => (r.hasWorktree ? `{ wfId: "${r.taskId}", merge: true }` : `{ wfId: "${r.taskId}" }`))
 				.join(", ");
 			const suffix = view.mergeReady.length > 5 ? ", ..." : "";
-			lines.push(`  -> finish_task({ items: [${sampleItems}${suffix}] })`);
+			lines.push(`  -> finish_wf({ items: [${sampleItems}${suffix}] })`);
 		}
 	}
 	if (shownRework.length > 0) {
@@ -1842,7 +1842,7 @@ function renderDecisionsBlock(
 		for (const row of shownDecision) lines.push(row.line);
 	}
 	if (omitted > 0) {
-		lines.push(`  … +${omitted} more (call get_task({ section: "decisions" }))`);
+		lines.push(`  … +${omitted} more (call get_wf({ section: "decisions" }))`);
 	}
 	if (inProgTotal > 0) {
 		const ipParts: string[] = [];
@@ -1858,7 +1858,7 @@ function renderDecisionsBlock(
 
 /**
  * Render the standalone on-demand `[DECISIONS]` batch decision queue (`MERGE READY` / `REWORK` / `NEEDS DECISION` / `IN PROGRESS`)
- * for `get_task({ section: "decisions" })` without mutating any tail-alert or delta tracker state.
+ * for `get_wf({ section: "decisions" })` without mutating any tail-alert or delta tracker state.
  */
 export function formatDecisionsQueue(
 	input: CapacityInput,
@@ -1887,7 +1887,7 @@ export function formatDecisionsQueue(
 
 /**
  * Render the standalone on-demand `[READY]` actionable queue (plus optional live `[Capacity]` summary)
- * for `get_task({ section: "ready" })` without mutating any tail-alert or delta tracker state.
+ * for `get_wf({ section: "ready" })` without mutating any tail-alert or delta tracker state.
  */
 export function formatReadyQueue(
 	input: CapacityInput,
@@ -2201,7 +2201,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 				} else if (worstReview.silenceMs !== undefined) {
 					reasonParts.push(`last progress ${formatDuration(worstReview.silenceMs)} ago`);
 				}
-				alertLine = `[Tail-alert] Review of ${worstReview.subjectId} by ${worstReview.review.target} (${worstReview.review.taskId}: ${reasonParts.join(", ")}) — check progress via get_task({ taskId: "${worstReview.review.taskId}" }) or reassign if stalled.`;
+				alertLine = `[Tail-alert] Review of ${worstReview.subjectId} by ${worstReview.review.target} (${worstReview.review.taskId}: ${reasonParts.join(", ")}) — check progress via get_wf({ wfId: "${worstReview.review.taskId}" }) or reassign if stalled.`;
 				if (alertTracker && ownerLease !== undefined && cdLease !== undefined) {
 					alertCommit = () => {
 						alertTracker.confirmCooldown(cdKey, cdLease, now);

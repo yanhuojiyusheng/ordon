@@ -296,12 +296,18 @@ it("[DECISIONS] groups MERGE READY, REWORK, NEEDS DECISION, and IN PROGRESS with
 	expect(fullView).toContain("MERGE READY (2)");
 	expect(fullView).toContain("t-01  hai  verification cache  ✓ review [wt]");
 	expect(fullView).toContain("t-02  mu  explorer budget  [wt]");
-	expect(fullView).toContain('finish_task({ items: [{ taskId: "t-01", merge: true }, { taskId: "t-02", merge: true }] })');
+	expect(fullView).toContain('finish_wf({ items: [{ wfId: "t-01", merge: true }, { wfId: "t-02", merge: true }] })');
+	expect(fullView).not.toMatch(/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/);
 	expect(fullView).toContain("REWORK (1)");
 	expect(fullView).toContain("t-03  le  acceptance recovery  changes_required: check failed: vitest");
 	expect(fullView).toContain("NEEDS DECISION (1)");
 	expect(fullView).toContain("t-04  bai  expand writeScope");
 	expect(fullView).toContain("IN PROGRESS  3 (1 active · 1 reviewing · 1 bg)");
+
+	const cappedDecisions = formatDecisionsQueue({ owner: "boss", team: rt.team, tasks, now }, { maxRows: 3 });
+	expect(cappedDecisions).toContain('… +1 more (call get_wf({ section: "decisions" }))');
+	expect(cappedDecisions).toContain('finish_wf({ items: [{ wfId: "t-01", merge: true }, { wfId: "t-02", merge: true }] })');
+	expect(cappedDecisions).not.toMatch(/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/);
 
 	// Plan A gating: single actionable item with mergedCount=1 omits [DECISIONS] from footer (no noise).
 	const tracker = new FooterDeltaTracker();

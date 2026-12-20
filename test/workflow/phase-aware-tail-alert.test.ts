@@ -245,6 +245,8 @@ it("phase-aware Trigger R and Trigger BG: alerts on long/silent reviews and sile
 		alertTracker: tracker,
 	});
 	expect(silentRevFooter).toContain("[Tail-alert] Review of t-sub by r1 (t-rev: reviewing 10m0s, no progress 8m0s)");
+	expect(silentRevFooter).toContain('— check progress via get_wf({ wfId: "t-rev" })');
+	expect(silentRevFooter).not.toMatch(/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/);
 
 	// Review running 12m even with recent activity -> Trigger R fires on fresh tracker
 	const longRevFooter = buildCapacityFooter({
@@ -261,6 +263,8 @@ it("phase-aware Trigger R and Trigger BG: alerts on long/silent reviews and sile
 		now,
 	});
 	expect(longRevFooter).toContain("[Tail-alert] Review of t-sub by r1 (t-rev: reviewing 12m0s, last progress 1m0s ago)");
+	expect(longRevFooter).toContain('— check progress via get_wf({ wfId: "t-rev" })');
+	expect(longRevFooter).not.toMatch(/\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/);
 
 	// Background verification command: active output -> NO alert; silent >= 5m -> Trigger BG fires!
 	expect(

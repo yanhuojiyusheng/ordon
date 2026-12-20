@@ -11,6 +11,7 @@ import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import {
 	appendCapacityFooter,
 	buildCapacityFooter,
+	FooterDeltaTracker,
 	formatReadyQueue,
 	READY_FOOTER_MAX_ROWS,
 	stripCapacityFooter,
@@ -206,10 +207,44 @@ it("[READY] renderer: separates BLOCKED vs ACCEPT deterministically, caps outbou
 			createdAt: now - (20 - idx) * 1_000,
 		})),
 	];
+	const legacyToolNames = /\b(?:get_task|finish_task|create_task|update_task|rework_task|dispatch_task)\b/;
 	const cappedFooter = buildCapacityFooter({ owner: "boss", team, tasks: manyTasks, now });
 	expect(cappedFooter).toContain("t-blk-1");
-	expect(cappedFooter).toContain(`… +${11 - READY_FOOTER_MAX_ROWS} more (call get_task({ section: "ready" }))`);
+	expect(cappedFooter).toContain(`… +${11 - READY_FOOTER_MAX_ROWS} more (call get_wf({ section: "ready" }))`);
+	expect(cappedFooter).not.toMatch(legacyToolNames);
 	expect(cappedFooter).not.toContain("t-acc-10");
+
+	// Omitted waiting-dependency rows point to get_wf too.
+	const waitingTasks: CapacityTaskView[] = Array.from({ length: READY_FOOTER_MAX_ROWS + 1 }, (_, idx) => ({
+		taskId: `t-wait-${idx + 1}`,
+		target: "bai",
+		assigner: "boss",
+		state: "active",
+		waitingDependency: true,
+		dependsOn: ["t-upstream"],
+		createdAt: now - (20 - idx) * 1_000,
+	}));
+	const waitingFooter = buildCapacityFooter({ owner: "boss", team, tasks: waitingTasks, now });
+	expect(waitingFooter).toContain('… +1 more (call get_wf({ section: "ready" }))');
+	expect(waitingFooter).not.toMatch(legacyToolNames);
+
+	// Capped [READY Δ] changes point to get_wf as well.
+	const deltaTracker = new FooterDeltaTracker();
+	buildCapacityFooter({ owner: "boss", team, tasks: [], now, deltaTracker });
+	const deltaTasks: CapacityTaskView[] = Array.from({ length: READY_FOOTER_MAX_ROWS + 1 }, (_, idx) => ({
+		taskId: `t-delta-${idx + 1}`,
+		target: "bai",
+		assigner: "boss",
+		state: "pending_review",
+		title: `delta ${idx + 1}`,
+		reportedDone: true,
+		deliverableVersion: 1,
+		createdAt: now - (20 - idx) * 1_000,
+	}));
+	const deltaFooter = buildCapacityFooter({ owner: "boss", team, tasks: deltaTasks, now: now + 1, deltaTracker });
+	expect(deltaFooter).toContain("[READY Δ]");
+	expect(deltaFooter).toContain('… +1 more (call get_wf({ section: "ready" }))');
+	expect(deltaFooter).not.toMatch(legacyToolNames);
 
 	const uncapped = formatReadyQueue({ owner: "boss", team, tasks: manyTasks, now });
 	expect(uncapped).toContain("t-blk-1");
