@@ -484,6 +484,22 @@ it("fails closed for git config subcommands that can rewrite aliases", () => {
 	expect(containsGitPushCommand("git config remove-section user && git status")).toBe(false);
 });
 
+it("supports dotted git alias names in -c and config aliases", () => {
+	for (const command of [
+		"git -c alias.my.alias=push my.alias origin HEAD",
+		"git config alias.'my.alias' '!git push'; git my.alias",
+		"git config set alias.a.b.c '!git push' && git a.b.c",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"git -c alias.my.status=status my.status",
+		"git config set alias.my.p '!git push' && git config unset alias.my.p && git my.p",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("handles dangerous persisted config before later git invocations", () => {
 	expect(containsGitPushCommand("git config --global include.path /tmp/evil && git status")).toBe(true);
 	expect(containsGitPushCommand("git config --global alias.p '!git push' && git p")).toBe(true);

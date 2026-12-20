@@ -1009,12 +1009,15 @@ function gitEnvMayRunGitPush(env: GitEnvConfig, commandDepth: number): boolean {
 	return gitEnvMayDefineAlias(env) || gitEnvMayRunExecutableCommand(env, commandDepth);
 }
 
+const GIT_ALIAS_KEY_RE = /^alias\.([A-Za-z0-9][A-Za-z0-9._-]*)$/i;
+const GIT_ALIAS_CONFIG_ARG_RE = /^alias\.[A-Za-z0-9][A-Za-z0-9._-]*=/i;
+
 /** Record an inline `git -c alias.<name>=<value>` config argument; the last assignment wins. */
 function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): void {
 	const eq = configArg.indexOf("=");
 	if (eq <= 0) return;
 	const key = configArg.slice(0, eq);
-	const match = /^alias\.([A-Za-z][A-Za-z0-9-]*)$/i.exec(key);
+	const match = GIT_ALIAS_KEY_RE.exec(key);
 	if (!match) return;
 	aliases.set(match[1]!.toLowerCase(), configArg.slice(eq + 1));
 }
@@ -1140,7 +1143,7 @@ function applyGitConfigCommand(args: readonly string[], aliasState: GitAliasStat
 				return;
 			}
 			const key = stripVarMarks(token).trim();
-			const aliasMatch = /^alias\.([A-Za-z][A-Za-z0-9-]*)$/i.exec(key);
+			const aliasMatch = GIT_ALIAS_KEY_RE.exec(key);
 			if (aliasMatch) aliasState.aliases.delete(aliasMatch[1]!.toLowerCase());
 			else if (isIncludeConfigKey(key)) aliasState.unresolvedConfig = true;
 		}
@@ -1153,7 +1156,7 @@ function applyGitConfigCommand(args: readonly string[], aliasState: GitAliasStat
 		return;
 	}
 	const key = stripVarMarks(keyToken).trim();
-	const aliasMatch = /^alias\.([A-Za-z][A-Za-z0-9-]*)$/i.exec(key);
+	const aliasMatch = GIT_ALIAS_KEY_RE.exec(key);
 	if (aliasMatch) {
 		const aliasName = aliasMatch[1]!.toLowerCase();
 		if (mode === "delete") {
@@ -1374,7 +1377,7 @@ function gitTokensRunPush(
 				const unquoted = value.includes(UNQUOTED_VAR_MARK);
 				if (name === "-c") {
 					// `-c` values can define aliases; keep only inline alias definitions whose body has no `$`/backtick outside single quotes.
-					if (/^alias\.[A-Za-z][A-Za-z0-9-]*=/i.test(unmarked)) {
+					if (GIT_ALIAS_CONFIG_ARG_RE.test(unmarked)) {
 						const outsideSingleQuotes = unmarked.replace(/'[^']*'/g, "");
 						if (!/[\$`]/.test(outsideSingleQuotes)) recordInlineGitAlias(aliases, unmarked);
 						else return true;
@@ -1397,7 +1400,7 @@ function gitTokensRunPush(
 			if (cleanToken.startsWith("-c")) {
 				if (hasQuotedVar) {
 					const unmarked = cleanToken.slice(2);
-					if (/^alias\.[A-Za-z][A-Za-z0-9-]*=/i.test(unmarked)) {
+					if (GIT_ALIAS_CONFIG_ARG_RE.test(unmarked)) {
 						const outsideSingleQuotes = unmarked.replace(/'[^']*'/g, "");
 						if (!/[\$`]/.test(outsideSingleQuotes)) recordInlineGitAlias(aliases, unmarked);
 						else return true;
