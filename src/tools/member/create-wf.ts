@@ -16,9 +16,8 @@ export function createMemberCreateWfTool(generation: number, emit: EmitMemberEve
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			'Create and launch one or more one-shot workflows within your department (or start rework round N+1 on an existing wfId). Shapes: single shortcut ({ target, goal, writeScope?, readOnly?, files?, options? }), parallel batch ({ items: [...] }), or multi-step graph ({ nodes, edges?, output? }). Never include "owner" in nodes/edges/output. Disjoint connected components run independently and return immediately. Write pipelines lazily allocate a shared worktree (wt/<wfId>) and pause in awaiting_settlement until finish_wf({ wfId, merge: true }), finish_wf({ wfId, outcome: "cancelled" }), or rework via create_wf({ wfId, ... }). Pure read-only pipelines auto-complete with zero finish_wf calls.',
-		promptSnippet:
-			"Create a single shortcut, parallel batch (items), multi-step graph (nodes + edges), or rework round N+1 on an existing wfId.",
+			'Launch department workflow(s) or rework an existing wfId (round N+1). Exclusive forms: (1) single: { target, goal, ... }; (2) parallel batch: { items: [...] }; (3) graph: { nodes, edges?, output? } (no "owner" nodes).',
+		promptSnippet: "Launch or rework department workflows: single, parallel items, or nodes+edges graph.",
 		parameters: memberCreateWfParametersSchema,
 		async execute(_id, params) {
 			try {

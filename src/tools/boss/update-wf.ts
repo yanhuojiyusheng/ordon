@@ -23,9 +23,8 @@ export function createUpdateWfTool(
 		label: "Update Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Amend the contract (goal, title, files, writeScope, context, boundaries, verify) of an in-flight running workflow node (or the Boss root workflow). Pushes updated writeScope to the live member immediately. Refuses workflows that have already returned (awaiting_settlement / blocked): start rework round N+1 via create_wf({ wfId, ... }) instead.",
-		promptSnippet: "Amend an in-flight running workflow node contract or Boss root workflow (refuses already-returned workflows).",
+		description: "Amend the contract of a running workflow node (or Boss root) in-flight; use create_wf({ wfId, ... }) for returned workflows.",
+		promptSnippet: "Amend a running workflow node contract or Boss root in-flight.",
 		parameters: bossUpdateWfParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

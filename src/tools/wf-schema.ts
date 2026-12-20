@@ -22,161 +22,153 @@ export { parseWriteScopeShorthand };
 export const writeScopeShorthandSchema = Type.Array(Type.String({ minLength: 1 }), {
 	description: 'Write scope: "src/dir/", "src/a.ts#fnA,fnB", "file:.gitignore", or globs',
 });
+const bareWriteScopeSchema = Type.Array(Type.String({ minLength: 1 }));
 
-const pipeSchema = Type.Union([Type.Literal("summary"), Type.Literal("full"), Type.Literal("none")], {
-	description: 'Upstream output piping: "summary" (default), "full", or "none"',
+const pipeSchema = Type.Enum(["summary", "full", "none"], {
+	description: 'Upstream output piping (default "summary")',
 });
+const barePipeSchema = Type.Enum(["summary", "full", "none"]);
 
-const contextModeSchema = Type.Union(
-	[Type.Literal("continue"), Type.Literal("fresh"), Type.Literal("distilled")],
-	{
-		description: 'Session context policy at idle boundary ("continue" | "fresh" | "distilled")',
-	},
-);
+const contextModeSchema = Type.Enum(["continue", "fresh", "distilled"], {
+	description: "Session context policy at idle boundary",
+});
+const bareContextModeSchema = Type.Enum(["continue", "fresh", "distilled"]);
 
+// Shared fields (target/goal/title/context/files/writeScope/readOnly/isolate/contextMode/independent)
+// are documented at top-level; only node-exclusive fields carry descriptions here.
 export const wfNodeInputSchema = Type.Object({
-	target: Type.Optional(
-		Type.String({ minLength: 1, description: "Agent node: member, department manager, or in-scope pool" }),
-	),
-	goal: Type.Optional(
-		Type.String({ minLength: 1, description: "Agent node: core objective (required except when independent: true)" }),
-	),
+	target: Type.Optional(Type.String({ minLength: 1 })),
+	goal: Type.Optional(Type.String({ minLength: 1 })),
 	run: Type.Optional(
 		Type.Array(Type.String({ minLength: 1 }), {
 			minItems: 1,
 			maxItems: MAX_RUN_COMMANDS,
-			description: "Run node: 0-token shell commands in the pipeline worktree (pass/fail; never git push)",
+			description: "0-token shell commands in pipeline worktree (pass/fail; no git push)",
 		}),
 	),
-	title: Type.Optional(Type.String({ description: "Agent: short title (<=20 chars)" })),
-	context: Type.Optional(Type.String({ description: "Agent: extra context not in [BOARD] or upstream pipe" })),
-	files: Type.Optional(Type.Array(Type.String(), { description: "Agent: read-only reference paths" })),
-	writeScope: Type.Optional(writeScopeShorthandSchema),
-	readOnly: Type.Optional(
-		Type.Boolean({ description: "Agent: read-only pass/fail evaluation (auto for reviewer/explorer/independent)" }),
-	),
-	isolate: Type.Optional(Type.Boolean({ description: "Agent: git worktree isolation (write nodes default true)" })),
-	contextMode: Type.Optional(contextModeSchema),
-	independent: Type.Optional(Type.Boolean({ description: "Agent: explorer-only clean-room read-only run (pipe none)" })),
+	title: Type.Optional(Type.String()),
+	context: Type.Optional(Type.String()),
+	files: Type.Optional(Type.Array(Type.String())),
+	writeScope: Type.Optional(bareWriteScopeSchema),
+	readOnly: Type.Optional(Type.Boolean()),
+	isolate: Type.Optional(Type.Boolean()),
+	contextMode: Type.Optional(bareContextModeSchema),
+	independent: Type.Optional(Type.Boolean()),
 	pipe: Type.Optional(pipeSchema),
 	integration: Type.Optional(
-		Type.Union([Type.Literal("on-overlap"), Type.Literal("always"), Type.Literal("never")], {
-			description: "Run: trial-merge check when the base branch advanced",
+		Type.Enum(["on-overlap", "always", "never"], {
+			description: "[run] Trial-merge check if base branch advanced",
 		}),
 	),
 });
 
 export const wfEdgeObjectSchema = Type.Object({
-	from: Type.String({ minLength: 1, description: "Source node id or external wfId (never 'owner')" }),
-	to: Type.String({ minLength: 1, description: "Target node id (never 'owner')" }),
+	from: Type.String({ minLength: 1 }),
+	to: Type.String({ minLength: 1 }),
 	when: Type.Optional(
-		Type.Union([Type.Literal("always"), Type.Literal("pass"), Type.Literal("fail")], {
-			description: 'Edge trigger: "always" | "pass" | "fail" (defaults to pass for verdict nodes, always for write nodes)',
+		Type.Enum(["always", "pass", "fail"], {
+			description: "Default: pass for verdict nodes, always for writers",
 		}),
 	),
 	max: Type.Optional(
 		Type.Integer({
 			minimum: 1,
 			maximum: MAX_LOOP_BOUND,
-			description: "Cycle bound (1..5): required on at least one edge of every cycle",
+			description: "Cycle bound",
 		}),
 	),
-	pipe: Type.Optional(pipeSchema),
-	ref: Type.Optional(Type.String({ minLength: 1, description: "Optional slice label within the source output" })),
+	pipe: Type.Optional(barePipeSchema),
+	ref: Type.Optional(Type.String({ minLength: 1, description: "Source output slice label" })),
 });
 
 export const wfEdgeInputSchema = Type.Union([
-	Type.String({
-		minLength: 1,
-		description: 'Arrow chain between node ids, e.g. "fix -> check -> verify", "audit -> fix (fail, max=2)"',
-	}),
+	Type.String({ minLength: 1 }),
 	wfEdgeObjectSchema,
 ]);
 
-const baseItemOptionsProps = {
-	title: Type.Optional(Type.String({ description: "Short title (<=20 chars; auto-derived from goal when omitted)" })),
-	context: Type.Optional(Type.String({ description: "Prerequisite facts not already in [BOARD] or session history" })),
-	parentWfId: Type.Optional(Type.String({ description: "Explicit parent wfId when multiple active parents exist" })),
-	independent: Type.Optional(Type.Boolean({ description: "Explorer-only clean-room run (forces readOnly & clean context)" })),
-	contextMode: Type.Optional(contextModeSchema),
-	isolate: Type.Optional(Type.Boolean({ description: "Override git worktree isolation (write workflows default to true)" })),
-};
+function makeItemOptionsProps(describe: boolean) {
+	const d = (description: string) => (describe ? { description } : {});
+	return {
+		title: Type.Optional(Type.String(d("Short title (<=20 chars)"))),
+		context: Type.Optional(Type.String(d("Extra facts not in [BOARD] or upstream pipe"))),
+		parentWfId: Type.Optional(Type.String()),
+		independent: Type.Optional(Type.Boolean(d("Explorer clean-room read-only run"))),
+		contextMode: Type.Optional(describe ? contextModeSchema : bareContextModeSchema),
+		isolate: Type.Optional(Type.Boolean(d("Git worktree isolation (write default: true)"))),
+	};
+}
 
-export const memberWfOptionsSchema = Type.Object(baseItemOptionsProps, {
-	description: "Optional overrides (title, context, parentWfId, isolate, contextMode, independent)",
+export const memberWfOptionsSchema = Type.Object(makeItemOptionsProps(true));
+const bareMemberWfOptionsSchema = Type.Object(makeItemOptionsProps(false));
+
+export const bossWfOptionsSchema = Type.Object({
+	...makeItemOptionsProps(true),
+	overrideManager: Type.Optional(Type.Boolean()),
+});
+const bareBossWfOptionsSchema = Type.Object({
+	...makeItemOptionsProps(false),
+	overrideManager: Type.Optional(Type.Boolean()),
 });
 
-export const bossWfOptionsSchema = Type.Object(
-	{
-		...baseItemOptionsProps,
-		overrideManager: Type.Optional(
-			Type.Boolean({ description: "Emergency bypass of a sitting manager's direct-chain gate" }),
-		),
-	},
-	{
-		description: "Optional overrides (title, context, parentWfId, isolate, contextMode, independent, overrideManager)",
-	},
-);
-
-function singleShortcutProps(mode: "boss" | "member") {
+function singleShortcutProps(mode: "boss" | "member", describe: boolean) {
+	const d = (description: string) => (describe ? { description } : {});
 	return {
 		goal: Type.Optional(
 			Type.String({
 				minLength: 1,
-				description: "Core objective and change points (optional only with options.independent: true)",
+				...d("Core objective (required unless options.independent=true)"),
 			}),
 		),
-		files: Type.Optional(Type.Array(Type.String(), { description: "Read-only reference pointers (paths or file:line)" })),
-		writeScope: Type.Optional(writeScopeShorthandSchema),
+		files: Type.Optional(Type.Array(Type.String(), d("Read-only reference paths or file:line"))),
+		writeScope: Type.Optional(describe ? writeScopeShorthandSchema : bareWriteScopeSchema),
 		readOnly: Type.Optional(
-			Type.Boolean({
-				description: "Read-only workflow (auto-true for independent, reviewer/explorer members, and reviewer pools)",
-			}),
+			Type.Boolean(d("Read-only evaluation (auto-true for reviewer/explorer/independent)")),
 		),
-		options: Type.Optional(mode === "boss" ? bossWfOptionsSchema : memberWfOptionsSchema),
+		options: Type.Optional(
+			mode === "boss"
+				? describe
+					? bossWfOptionsSchema
+					: bareBossWfOptionsSchema
+				: describe
+					? memberWfOptionsSchema
+					: bareMemberWfOptionsSchema,
+		),
 	};
 }
 
 export const bossWfItemSchema = Type.Object({
-	target: Type.String({
-		description: 'Recipient: member/department-manager name/codename, or in-scope pool name',
-	}),
-	...singleShortcutProps("boss"),
+	target: Type.String(),
+	...singleShortcutProps("boss", false),
 });
 
 export const memberWfItemSchema = Type.Object({
-	target: Type.String({
-		description: "Recipient: direct subordinate, sub-manager, peer member name/codename, or department pool name",
-	}),
-	...singleShortcutProps("member"),
+	target: Type.String(),
+	...singleShortcutProps("member", false),
 });
 
-const outputSchema = Type.Union([
-	Type.String({ minLength: 1 }),
-	Type.Array(Type.String({ minLength: 1 }), { minItems: 1 }),
-], {
-	description: "Optional explicit normal-exit node id(s); inferred automatically from unhandled pass/always outcomes when omitted",
-});
+const outputSchema = Type.Union(
+	[Type.String({ minLength: 1 }), Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })],
+	{ description: "[graph] Explicit exit node id(s) (auto-inferred when omitted)" },
+);
 
 const commonCreateWfProps = {
 	wfId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Optional existing returned/blocked wfId to start rework round N+1 on the same pipeline & worktree",
+			description: "Returned/blocked wfId to run rework round N+1 on its worktree",
 		}),
 	),
-	name: Type.Optional(Type.String({ minLength: 1, description: "Optional short label (<=48 chars)" })),
-	parentWfId: Type.Optional(Type.String({ minLength: 1, description: "Optional explicit parent wfId" })),
+	name: Type.Optional(Type.String({ minLength: 1, description: "Short label (<=48 chars)" })),
+	parentWfId: Type.Optional(Type.String({ minLength: 1, description: "Explicit parent wfId" })),
 	nodes: Type.Optional(
 		Type.Record(Type.String(), wfNodeInputSchema, {
-			description:
-				"[graph] Map of nodeId -> { target, goal } | { run: [...] }. Disjoint connected components run as independent pipelines.",
+			description: "[graph] Map of nodeId -> { target, goal, ... } | { run: [...] }",
 		}),
 	),
 	edges: Type.Optional(
 		Type.Array(wfEdgeInputSchema, {
 			description:
-				"[graph] Directed arrows between nodeIds (never include 'owner'). Every cycle requires max=N (1..5) on at least one edge.",
+				'[graph] Directed edges (no "owner"), e.g. "a -> b", "audit -> fix (fail, max=2)". Cycles need max (1..5).',
 		}),
 	),
 	output: Type.Optional(outputSchema),
@@ -186,18 +178,18 @@ export const bossCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
 	target: Type.Optional(
 		Type.String({
-			description: '[single] Recipient: "boss" for root objective, member/department-manager, or in-scope pool',
+			description: '[single] "boss" (root goal), member/dept-manager, or in-scope pool',
 		}),
 	),
-	...singleShortcutProps("boss"),
+	...singleShortcutProps("boss", true),
 	items: Type.Optional(
 		Type.Array(bossWfItemSchema, {
 			minItems: 1,
-			description: "[batch] Launch multiple independent parallel 1-node workflows (each returns immediately on completion)",
+			description: "[batch] Parallel independent 1-node workflows",
 		}),
 	),
 	overrideManager: Type.Optional(
-		Type.Boolean({ description: "Emergency bypass of a sitting manager's direct-chain gate" }),
+		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
 	),
 });
 
@@ -205,14 +197,14 @@ export const memberCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
 	target: Type.Optional(
 		Type.String({
-			description: "[single] Direct subordinate, sub-manager, peer member, or department pool",
+			description: "[single] Direct subordinate, sub-manager, peer, or dept pool",
 		}),
 	),
-	...singleShortcutProps("member"),
+	...singleShortcutProps("member", true),
 	items: Type.Optional(
 		Type.Array(memberWfItemSchema, {
 			minItems: 1,
-			description: "[batch] Launch multiple independent parallel 1-node workflows (each returns immediately on completion)",
+			description: "[batch] Parallel independent 1-node workflows",
 		}),
 	),
 });
@@ -235,107 +227,87 @@ const commonUpdateWfProps = {
 	nodeId: Type.Optional(
 		Type.String({
 			minLength: 1,
-			description: "Optional running node id within wfId (auto-binds when only one agent node is running)",
+			description: "Running node id (auto-binds when single agent node is running)",
 		}),
 	),
-	title: Type.Optional(Type.String({ description: "Updated short title <=20 chars (empty string clears)" })),
-	goal: Type.Optional(Type.String({ minLength: 1, description: "Updated core objective" })),
-	files: Type.Optional(Type.Array(Type.String(), { description: "Updated read-only reference pointers ([] clears)" })),
+	title: Type.Optional(Type.String({ description: "New title <=20 chars (empty clears)" })),
+	goal: Type.Optional(Type.String({ minLength: 1, description: "New core objective" })),
+	files: Type.Optional(Type.Array(Type.String(), { description: "New read-only paths ([] clears)" })),
 	writeScope: Type.Optional(writeScopeShorthandSchema),
-	context: Type.Optional(Type.String({ description: "Updated prerequisite facts (empty string clears)" })),
-	boundaries: Type.Optional(Type.Array(Type.String(), { description: "Updated boundary conditions ([] clears)" })),
-	verify: Type.Optional(Type.String({ description: "Updated verification command or criterion (empty string clears)" })),
+	context: Type.Optional(Type.String({ description: "New extra facts (empty clears)" })),
+	boundaries: Type.Optional(Type.Array(Type.String(), { description: "New boundary conditions ([] clears)" })),
+	verify: Type.Optional(Type.String({ description: "New verification criterion (empty clears)" })),
 };
 
 export const bossUpdateWfParametersSchema = Type.Object({
-	wfId: Type.String({
-		minLength: 1,
-		description:
-			"Running wfId (or Boss root wfId) to amend in-flight. Already-returned workflows must use create_wf({ wfId, ... }) instead.",
-	}),
+	wfId: Type.String({ minLength: 1, description: "Running wfId (or Boss root wfId)" }),
 	...commonUpdateWfProps,
 	overrideManager: Type.Optional(
-		Type.Boolean({ description: "Emergency bypass of a sitting manager's direct-chain gate" }),
+		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
 	),
 });
 
 export const memberUpdateWfParametersSchema = Type.Object({
-	wfId: Type.String({
-		minLength: 1,
-		description:
-			"Running wfId you own to amend in-flight. Already-returned workflows must use create_wf({ wfId, ... }) instead.",
-	}),
+	wfId: Type.String({ minLength: 1, description: "Running wfId you own" }),
 	...commonUpdateWfProps,
 });
 export type BossUpdateWfParams = Static<typeof bossUpdateWfParametersSchema>;
 export type MemberUpdateWfParams = Static<typeof memberUpdateWfParametersSchema>;
 
 const finishItemBossSchema = Type.Object({
-	wfId: Type.String({ minLength: 1, description: "Workflow id to settle or cancel" }),
-	summary: Type.Optional(Type.String({ description: "Optional per-item summary / cancellation reason" })),
-	merge: Type.Optional(Type.Boolean({ description: 'Per-item merge override (only with outcome="done")' })),
-	strategy: Type.Optional(Type.Enum(["squash", "no-ff"], { description: "Per-item merge strategy override" })),
-	message: Type.Optional(Type.String({ description: "Per-item custom commit message on root main branch merge" })),
+	wfId: Type.String({ minLength: 1 }),
+	summary: Type.Optional(Type.String()),
+	merge: Type.Optional(Type.Boolean()),
+	strategy: Type.Optional(Type.Enum(["squash", "no-ff"])),
+	message: Type.Optional(Type.String()),
 });
 
 const finishItemMemberSchema = Type.Object({
-	wfId: Type.String({ minLength: 1, description: "Workflow id to settle or cancel" }),
-	summary: Type.Optional(Type.String({ description: "Optional per-item summary / cancellation reason" })),
-	merge: Type.Optional(Type.Boolean({ description: 'Per-item merge override (only with outcome="done")' })),
+	wfId: Type.String({ minLength: 1 }),
+	summary: Type.Optional(Type.String()),
+	merge: Type.Optional(Type.Boolean()),
 });
 
 export const bossFinishWfParametersSchema = Type.Object({
-	wfId: Type.Optional(Type.String({ description: "Single workflow id (or Boss root wfId) to settle or cancel" })),
-	wfIds: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "Batch of workflow ids to settle or cancel (subordinate workflows settle before Boss root)",
-		}),
-	),
+	wfId: Type.Optional(Type.String({ description: "Single wfId (or Boss root wfId)" })),
+	wfIds: Type.Optional(Type.Array(Type.String(), { description: "Batch of wfIds (subordinates settle before Boss root)" })),
 	items: Type.Optional(
 		Type.Array(finishItemBossSchema, {
 			minItems: 1,
-			description: "Batch finish items with per-item commit message / strategy / summary / merge overrides",
+			description: "Batch entries with per-item summary/merge/strategy/message",
 		}),
 	),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: 'Close status: "done" (default: accept/merge) or "cancelled" (abort running steps and drop worktree)',
+			description: "done (default: accept/merge) or cancelled (abort and drop worktree)",
 		}),
 	),
-	summary: Type.Optional(Type.String({ description: 'Optional cancellation reason or closing summary' })),
-	merge: Type.Optional(
-		Type.Boolean({
-			description: 'With outcome="done": atomically merge each workflow worktree into the base branch and clean it up',
-		}),
-	),
+	summary: Type.Optional(Type.String({ description: "Closing summary or cancellation reason" })),
+	merge: Type.Optional(Type.Boolean({ description: "done: merge each worktree into base branch and clean up" })),
 	strategy: Type.Optional(
 		Type.Enum(["squash", "no-ff"], {
-			description: 'With merge=true: root main branch defaults to "squash" (1 linear commit); pass "no-ff" explicitly to keep merge topology',
+			description: "merge: root defaults to squash, nested dept is no-ff",
 		}),
 	),
-	message: Type.Optional(Type.String({ description: "With merge=true: custom commit message on root main branch" })),
+	message: Type.Optional(Type.String({ description: "merge: custom commit message on root branch" })),
 });
 
 export const memberFinishWfParametersSchema = Type.Object({
-	wfId: Type.Optional(Type.String({ description: "Single workflow id you own to settle or cancel" })),
-	wfIds: Type.Optional(Type.Array(Type.String(), { description: "Batch of workflow ids you own to settle or cancel" })),
+	wfId: Type.Optional(Type.String({ description: "Single wfId you own" })),
+	wfIds: Type.Optional(Type.Array(Type.String(), { description: "Batch of wfIds you own" })),
 	items: Type.Optional(
 		Type.Array(finishItemMemberSchema, {
 			minItems: 1,
-			description: "Batch finish items with per-item summary / merge overrides",
+			description: "Batch entries with per-item summary/merge",
 		}),
 	),
 	outcome: Type.Optional(
 		Type.Enum(["done", "cancelled"], {
-			description: 'Close status: "done" (default) or "cancelled" (abort running steps and drop worktree)',
+			description: "done (default) or cancelled (abort and drop worktree)",
 		}),
 	),
-	summary: Type.Optional(Type.String({ description: "Optional cancellation reason or closing summary" })),
-	merge: Type.Optional(
-		Type.Boolean({
-			description: 'With outcome="done": atomically merge each workflow worktree into your department main branch (--no-ff) and clean up',
-		}),
-	),
+	summary: Type.Optional(Type.String({ description: "Closing summary or cancellation reason" })),
+	merge: Type.Optional(Type.Boolean({ description: "done: merge each worktree into dept branch (--no-ff) and clean up" })),
 });
 
 export type BossFinishWfParams = Static<typeof bossFinishWfParametersSchema>;
@@ -344,33 +316,27 @@ export type MemberFinishWfParams = Static<typeof memberFinishWfParametersSchema>
 export const bossGetWfParametersSchema = Type.Object({
 	wfId: Type.Optional(
 		Type.String({
-			description: "Optional: inspect one workflow's topology, round/rework count, contributors, worktree diff, and step outputs (or a live step/root id)",
+			description: "Inspect one workflow's topology, rounds, contributors, worktree diff, and outputs",
 		}),
 	),
 	section: Type.Optional(
 		Type.Enum(["all", "plan", "assigned", "ready", "decisions", "profiles"], {
-			description:
-				'Optional without wfId: assigned (default: root + live workflows + busy/idle), ready ([READY] triage + [Capacity]), decisions (batchable [DECISIONS] queue), plan (team plan trees), profiles (objective member capability records), all',
+			description: "Without wfId: assigned (default), ready, decisions, plan, profiles, or all",
 		}),
 	),
-	member: Type.Optional(Type.String({ description: 'With section="profiles" (or alone): inspect one visible member profile' })),
-	module: Type.Optional(Type.String({ description: 'With section="profiles" (or alone): filter members familiar with this module' })),
+	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
+	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
 });
 
 export const memberGetWfParametersSchema = Type.Object({
-	wfId: Type.Optional(
-		Type.String({
-			description: "Optional: inspect one workflow you own, one of your active step assignments, or the direct parent of your assignment",
-		}),
-	),
+	wfId: Type.Optional(Type.String({ description: "Inspect one owned workflow, step assignment, or direct parent" })),
 	section: Type.Optional(
 		Type.Enum(["all", "ready", "decisions", "profiles"], {
-			description:
-				'Optional without wfId: all (default: your active assignments + owned workflows), ready (managers: [READY] triage), decisions (managers: [DECISIONS] batch queue), profiles (objective member profiles)',
+			description: "Without wfId: all (default), ready/decisions (managers), or profiles",
 		}),
 	),
-	member: Type.Optional(Type.String({ description: 'With section="profiles" (or alone): inspect one visible member profile' })),
-	module: Type.Optional(Type.String({ description: 'With section="profiles" (or alone): filter visible members familiar with this module' })),
+	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
+	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
 });
 
 export type BossGetWfParams = Static<typeof bossGetWfParametersSchema>;

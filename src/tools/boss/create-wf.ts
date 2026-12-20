@@ -36,9 +36,8 @@ export function createCreateWfTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			'Create and launch one or more one-shot workflows (or start rework round N+1 on an existing wfId). Four shapes: (1) boss root: { target: "boss", goal }; (2) single shortcut: { target, goal, writeScope?, readOnly?, files?, options? }; (3) parallel batch: { items: [{ target, goal, ... }, ...] }; (4) multi-step graph: { nodes: { id: { target, goal } | { run: [cmds] } }, edges?: ["a -> b", "audit -> fix (fail, max=2)"], output? }. Never include "owner" in nodes/edges/output—workflows enter at entry nodes and return to you automatically. Disjoint connected components run as independent pipelines and return immediately without waiting on siblings. Any write pipeline lazily allocates one shared worktree (wt/<wfId>) and pauses in awaiting_settlement until finish_wf({ wfId, merge: true }), finish_wf({ wfId, outcome: "cancelled" }), or rework via create_wf({ wfId, ... }). Pure read-only pipelines auto-complete with zero finish_wf calls.',
-		promptSnippet:
-			'Create boss root, single shortcut, parallel batch (items), multi-step graph (nodes + edges), or same-wfId rework round N+1.',
+			'Launch one-shot workflow(s) or rework an existing wfId (round N+1). Exclusive forms: (1) root: { target: "boss", goal }; (2) single: { target, goal, ... }; (3) parallel batch: { items: [...] }; (4) graph: { nodes, edges?, output? } (no "owner" nodes).',
+		promptSnippet: "Launch or rework workflows: boss root, single, parallel items, or nodes+edges graph.",
 		parameters: bossCreateWfParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

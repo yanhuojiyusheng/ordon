@@ -11,10 +11,8 @@ export function createGetWfTool(
 	return {
 		name: "get_wf",
 		label: "Get Workflow",
-		description:
-			'Inspect live workflows, team busy/idle state, and plan progress, or pass wfId to inspect one workflow\'s topology, round/rework count, contributors, worktree diff, and step outputs (inside codemode scripts call tools.getWf(...)). Returns assigned by default; pass section="ready" or section="decisions" for actionable merge/blocked queues, section="profiles" (with optional member/module filters) for objective member capability records, or section="plan" for team plan trees.',
-		promptSnippet:
-			'Inspect workflows, busy/idle state, and plan progress (assigned by default), section="ready"|"decisions"|"profiles"|"plan", or pass wfId for full details.',
+		description: "Inspect live workflows, queues, team plans, or member profiles (codemode: tools.getWf(...)).",
+		promptSnippet: "Inspect workflows, queues, plans, or member profiles.",
 		parameters: bossGetWfParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

@@ -13,10 +13,8 @@ export function createMemberGetWfTool(
 	return {
 		name: "get_wf",
 		label: "Get Workflow",
-		description:
-			'Inspect your active assignments and (for managers) owned workflows, pass section="ready" or section="decisions" (managers) for actionable merge/blocked queues, pass section="profiles" (with optional member/module filters) for objective member capability records, or pass wfId to inspect one workflow or step assignment (inside codemode scripts call tools.getWf(...)).',
-		promptSnippet:
-			'Inspect active assignments and owned workflows, section="ready"|"decisions"|"profiles", or fetch full details by wfId.',
+		description: "Inspect your assignments, owned workflows, queues, or visible member profiles (codemode: tools.getWf(...)).",
+		promptSnippet: "Inspect assignments, owned workflows, queues, or member profiles.",
 		parameters: memberGetWfParametersSchema,
 		async execute(_id, params) {
 			const wfId = params.wfId?.trim() || undefined;

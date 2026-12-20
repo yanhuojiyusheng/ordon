@@ -24,10 +24,8 @@ export function createFinishWfTool(
 		label: "Finish Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			'Settle or cancel one or more workflows (wfId, wfIds, or per-item items). With outcome="done" (default), pass merge: true to squash-merge (default on root main branch; pass strategy: "no-ff" to preserve merge topology) each workflow worktree and clean it up. With outcome="cancelled", aborts running steps/commands and discards the workflow worktree. Subordinate workflows settle before Boss root automatically; Boss root refuses to close while any workflow remains open.',
-		promptSnippet:
-			"Settle/merge returned write workflows (wfId, wfIds, or items with merge=true), cancel running/blocked workflows, or close Boss root.",
+		description: "Settle/merge returned workflows, cancel running/blocked workflows, or close Boss root.",
+		promptSnippet: "Settle/merge, cancel workflows, or close Boss root.",
 		parameters: bossFinishWfParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

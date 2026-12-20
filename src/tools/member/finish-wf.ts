@@ -15,9 +15,8 @@ export function createMemberFinishWfTool(generation: number, emit: EmitMemberEve
 		label: "Finish Workflow",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			'Settle or cancel one or more workflows you own (wfId, wfIds, or per-item items). With outcome="done" (default), pass merge: true to merge each workflow worktree into your department main branch (--no-ff) and clean it up. With outcome="cancelled", aborts running steps/commands and drops the worktree.',
-		promptSnippet: "Settle/merge or cancel one or more workflows you own (wfId, wfIds, or items with merge=true).",
+		description: "Settle/merge returned workflows into your department branch, or cancel workflows you own.",
+		promptSnippet: "Settle/merge or cancel workflows you own.",
 		parameters: memberFinishWfParametersSchema,
 		async execute(_id, params) {
 			if (params.items !== undefined && (params.wfId !== undefined || params.wfIds !== undefined)) {
