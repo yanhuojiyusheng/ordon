@@ -114,6 +114,46 @@ it("guard allows unrelated --config-env git invocations", () => {
 	}
 });
 
+it("guard blocks GIT_CONFIG_* environment aliases and dynamic config entries", () => {
+	const commands = [
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push' git p",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Alias.p GIT_CONFIG_VALUE_0='!git push' git p",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p",
+		"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push' git p",
+		"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=Alias.p GIT_CONFIG_VALUE_0='!git push' git p",
+		'GIT_CONFIG_PARAMETERS="\'alias.p=!git push\'" git p',
+		'GIT_CONFIG_PARAMETERS="\'Alias.p\'=\'!git push\'" git p',
+		'env GIT_CONFIG_PARAMETERS="\'alias.p=!git push\'" git p',
+		'GIT_CONFIG_PARAMETERS="$PARAMS" git p',
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$KEY GIT_CONFIG_VALUE_0='!git push' git p",
+		"GIT_CONFIG_COUNT=$COUNT GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push' git p",
+		'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0="$VAL" git p',
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=$PAGER git status",
+		"GIT_CONFIG_COUNT=1 git p",
+		"GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status",
+		"GIT_CONFIG_KEY_0=$(echo core.pager) GIT_CONFIG_PARAMETERS='core.pager=cat' git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard allows unrelated GIT_CONFIG_* environment entries and plain git status", () => {
+	const commands = [
+		"GIT_CONFIG_COUNT=0 git status",
+		"GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status",
+		"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status",
+		'GIT_CONFIG_PARAMETERS="\'core.pager\'=\'cat\'" git status',
+		'env GIT_CONFIG_PARAMETERS="\'core.pager\'=\'cat\'" git status',
+		"GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat GIT_CONFIG_KEY_1=user.name GIT_CONFIG_VALUE_1=test git status",
+		"git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guarded call sites reject inline alias git push bypasses", () => {
 	for (const check of [
 		"git -c alias.p=push p",
