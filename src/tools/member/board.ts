@@ -9,31 +9,11 @@ import {
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	content: Type.Optional(
-		Type.String({
-			description: `Full Markdown overwrite of your department board (≤ ${BOARD_WRITE_MAX_CHARS} chars; pass "" to clear). Mutually exclusive with prepend and oldText/newText.`,
-		}),
-	),
-	prepend: Type.Optional(
-		Type.String({
-			description: `Insert a short new entry at the top of your department board so the latest item is always visible first (total ≤ ${BOARD_WRITE_MAX_CHARS} chars). Mutually exclusive with content and oldText/newText.`,
-		}),
-	),
-	oldText: Type.Optional(
-		Type.String({
-			description: "Exact unique text in your current department board to replace or delete (must be paired with newText).",
-		}),
-	),
-	newText: Type.Optional(
-		Type.String({
-			description: 'Replacement text for oldText (pass "" to delete oldText; must be paired with oldText).',
-		}),
-	),
-	department: Type.Optional(
-		Type.String({
-			description: "Optional: read-only view of a direct sub-department board (omit or leave empty for your own board; whitespace-only is refused); cannot be combined with any write argument",
-		}),
-	),
+	content: Type.Optional(Type.String({ description: `Full Markdown overwrite (<= ${BOARD_WRITE_MAX_CHARS} chars; "" clears)` })),
+	prepend: Type.Optional(Type.String({ description: `Insert short entry at top (total <= ${BOARD_WRITE_MAX_CHARS} chars)` })),
+	oldText: Type.Optional(Type.String({ description: "Exact unique text to replace/delete (pair with newText)" })),
+	newText: Type.Optional(Type.String({ description: 'Replacement for oldText ("" deletes)' })),
+	department: Type.Optional(Type.String({ description: "Read-only view of a direct sub-department board" })),
 });
 
 export function createMemberBoardTool(
@@ -49,9 +29,8 @@ export function createMemberBoardTool(
 		label: "Board",
 		exposure: "model-only",
 		description:
-			`${deptLabelEn} board tool (hard cap ${BOARD_WRITE_MAX_CHARS} chars; department members and direct sub-department managers see the first ${BOARD_PREVIEW_CHARS} chars inline in [BOARD]). Keep only concise active goals, interface contracts, and hard boundaries—no commit lists, file dumps, or final delivery summaries (use deliver). With no write args, reads your department board (or pass department for a read-only direct sub-department board; whitespace-only department is refused). Write using one mode: content (full overwrite, "" clears), prepend (inserts newest entry at the top), or oldText + newText (targeted edit/delete).`,
-		promptSnippet:
-			`Read/write your concise department board (≤${BOARD_WRITE_MAX_CHARS} chars; content overwrite, prepend at top, or oldText/newText edit), or pass department to read a direct sub-department board.`,
+			`Read/write ${deptLabelEn} board (cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Keep only concise active goals, contracts, and boundaries. Omit write args to read.`,
+		promptSnippet: `Read/write your department board (<= ${BOARD_WRITE_MAX_CHARS} chars) or read a direct sub-department board.`,
 		parameters,
 		async execute(_id, params) {
 			const rawDepartment = params.department;

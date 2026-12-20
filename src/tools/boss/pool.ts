@@ -21,9 +21,8 @@ export function createPoolTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage homogeneous leaf-member pools (worker or reviewer only; no manager, no sub-departments) in the boss direct tier. Tasks dispatched to a pool via create_task or workflow automatically go to an idle member or wait in the pool's shared FIFO queue until any member frees up; once claimed, rework sticks to that member's worktree and context. Actions: create, add, remove, dissolve, list.",
-		promptSnippet:
-			"Create/manage homogeneous worker or reviewer pools with shared idle-claim queues (create/add/remove/dissolve/list).",
+			"Manage homogeneous worker/reviewer pools in the boss direct tier; workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
+		promptSnippet: "Manage homogeneous worker/reviewer pools (create/add/remove/dissolve/list).",
 		parameters: poolParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

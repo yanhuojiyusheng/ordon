@@ -10,36 +10,19 @@ type ReportDetails =
 const parameters = Type.Object({
 	text: Type.String({
 		minLength: 1,
-		description:
-			"Concise update or blocking issue (markdown; 1–2 sentences for progress milestones, or exact blocker details with what you need from your superior). Do NOT use report to submit finished tasks — use deliver instead.",
+		description: "Concise milestone update or blocker details (markdown; use deliver for finished work)",
 	}),
-	taskId: Type.Optional(
-		Type.String({
-			description: "Optional related task ID from your [TASKS] block (routes the report to that task's assigner).",
-		}),
-	),
+	taskId: Type.Optional(Type.String({ description: "Related task ID from [TASKS] (routes to its assigner)" })),
 	kind: Type.Enum(["progress", "blocker"], {
-		description:
-			'Required kind: "progress" for a mid-task milestone update (non-interrupting), or "blocker" for a blocking issue/anomaly needing superior involvement. To submit finished work for acceptance, call deliver instead.',
+		description: "progress=non-interrupting update, blocker=issue needing superior involvement",
 	}),
-	to: Type.Optional(
-		Type.Enum(["up", "boss"], {
-			description:
-				'Defaults to "up" (routed by taskId to the assigner or your direct superior); "boss" is only for reviewer/direct-member escalation, or for a sub-department manager / department member facing a critical problem (requires severity="critical" and reason).',
-		}),
-	),
+	to: Type.Optional(Type.Enum(["up", "boss"], { description: 'Default "up"; "boss" for escalation' })),
 	severity: Type.Optional(
 		Type.Enum(["normal", "critical"], {
-			description:
-				'Severity: defaults to "normal"; a sub-department manager or department member must set "critical" and fill in reason when escalating to boss.',
+			description: 'Default "normal"; department members/sub-managers must set "critical" + reason with to="boss"',
 		}),
 	),
-	reason: Type.Optional(
-		Type.String({
-			description:
-				'Escalation reason: required when a sub-department manager or department member passes to="boss" + severity="critical"; explain why the direct superior cannot handle it first.',
-		}),
-	),
+	reason: Type.Optional(Type.String({ description: 'Required when escalating to="boss" with severity="critical"' })),
 });
 
 function reportDocsFor(role: string | undefined, department: string | undefined, parentDepartment?: string): {

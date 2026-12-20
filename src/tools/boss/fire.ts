@@ -6,10 +6,7 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 import { setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
-	names: Type.Array(Type.String(), {
-		minItems: 1,
-		description: "Member names to suspend (fire); the whole batch takes effect at once",
-	}),
+	names: Type.Array(Type.String(), { minItems: 1, description: "Member names to suspend (fire)" }),
 });
 
 export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -18,8 +15,7 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Fire",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description:
-			"Suspend (fire) one or more members (pass all in names): stop them immediately and archive their state to .pi/steward/archive/; /steward recall can restore the original identity and session within 30 minutes; after that they leave automatically, and re-hiring under the same name starts a new generation session with a fresh session.",
+		description: "Suspend (fire) one or more members and archive their state (recallable via /steward recall for 30 min).",
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

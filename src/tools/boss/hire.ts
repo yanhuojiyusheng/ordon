@@ -8,109 +8,62 @@ import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
 import type { HireDepartmentExistingMove } from "../../rack/rack-protocol.js";
 import type { HireInput } from "../../workflow/runtime-types.js";
 
-const basePersonFields = {
-	name: Type.String({ description: "Stable id (letters, digits, and ._-), used as the roster and session file name" }),
-	codename: Type.Optional(Type.String({ description: "An easy-to-say natural human name, e.g. A-Yan / Xiao-Man / Lao-Chen; never a role title" })),
-	persona: Type.Optional(
-		Type.String({
-			description: "Optional: short personality, style, or expertise description for this member, written to .pi/steward/agents/<name>.md",
-		}),
-	),
-	cloneFrom: Type.Optional(
-		Type.String({
-			description:
-				'Optional: clone an existing session\'s read-only investigation and recent conclusions (pass "boss" / "self" or an existing member name/codename); the new member may switch roles, user messages, thinking, injected blocks, and management/non-read-only tool history are stripped entirely, and one Pi compaction with the new member model runs automatically when over 50k tokens',
-		}),
-	),
-	cloneFocus: Type.Optional(
-		Type.String({
-			description: "Optional: used with cloneFrom; focus hint for the Pi compaction triggered when over 50k tokens (≤300 chars)",
-		}),
-	),
-	temporary: Type.Optional(
-		Type.Boolean({
-			description:
-				"Optional: mark this member as temporary (exempt from permanent span reminders; standalone temporary members auto-release when their assigned tasks finish while keeping deliverables and history)",
-		}),
-	),
-};
+function makePersonFields(describe: boolean) {
+	const d = (description: string) => (describe ? { description } : {});
+	return {
+		name: Type.String(d("Stable ASCII id")),
+		codename: Type.Optional(Type.String(d("Natural human name (never a role title)"))),
+		persona: Type.Optional(Type.String(d("Short style/expertise note written to agents/<name>.md"))),
+		cloneFrom: Type.Optional(
+			Type.String(
+				d('Clone read-only context from "boss"/"self" or a seated member (auto-compacts >50k tokens)'),
+			),
+		),
+		cloneFocus: Type.Optional(Type.String(d("Compaction focus hint with cloneFrom (<=300 chars)"))),
+		temporary: Type.Optional(Type.Boolean(d("Auto-release when assigned tasks finish"))),
+	};
+}
 
-const staffRoleField = Type.Optional(
-	Type.Enum(["worker", "reviewer", "explorer"], {
-		description:
-			"Defaults to worker. Use worker for writing code and changing tests; patch-level code review on frozen worktrees, multi-round rework re-checks, and parallel module audit shards must use reviewer (continuity memory; avoids tripping write gates and empty isolation dirs); use explorer for fresh-eyes (newcomer-perspective) milestone/final acceptance, unknown-root-cause investigation, and cold-start recon—usually at most 1 per department (or boss-direct tier): it resets context per task keeping only a structural project map (zero prior conclusions), so queue tasks to it serially instead of hiring more",
-	}),
-);
+const barePersonFields = makePersonFields(false);
+const describedPersonFields = makePersonFields(true);
+
+const bareStaffRoleField = Type.Optional(Type.Enum(["worker", "reviewer", "explorer"]));
 
 const departmentSchema = Type.Object({
-	name: Type.String({
-		description: "A standing department name kept across tasks (e.g. R&D / QA / Frontend), or a focused task-force name when temporary: true; never a code directory or technical jargon such as core / runtime",
-	}),
-	parent: Type.Optional(
-		Type.String({
-			description: "Optional: parent department name (builds multi-level sub-departments directly; may be an existing department or one declared earlier in this batch; subject to maxDepartmentDepth; sub-departments under a temporary department must also set temporary: true)",
-		}),
-	),
-	temporary: Type.Optional(
-		Type.Boolean({
-			description:
-				"Optional: create a temporary task-force department (e.g. short-term audit or verification squad). All its members and sub-departments must be temporary (non-temporary hires are refused), it is exempt from permanent span reminders, and the whole temporary department auto-dissolves once its manager's task finishes while preserving deliverables, archives, and history",
-		}),
-	),
-	manager: Type.Optional(
-		Type.Object(basePersonFields, {
-			description: "Manager of this department (automatically set to role: manager; required for a new department, may be omitted when reinforcing an existing department)",
-		}),
-	),
+	name: Type.String({ description: "Use a standing functional department name (or task-force name when temporary: true)" }),
+	parent: Type.Optional(Type.String({ description: "Parent department name for sub-departments" })),
+	temporary: Type.Optional(Type.Boolean({ description: "Temporary task-force department (auto-dissolves on manager completion)" })),
+	manager: Type.Optional(Type.Object(barePersonFields, { description: "New manager (required for new department)" })),
 	members: Type.Optional(
-		Type.Array(
-			Type.Object({
-				...basePersonFields,
-				role: staffRoleField,
-			}),
-			{ description: "Optional: new ordinary members to hire under this department (worker/reviewer/explorer; put the manager in the manager field)" },
-		),
+		Type.Array(Type.Object({ ...barePersonFields, role: bareStaffRoleField }), {
+			description: "New staff under this department",
+		}),
 	),
 	existingMembers: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			description:
-				"Optional: existing seated member names or codenames to move into this department right after the hire succeeds (validated upfront before hiring).",
-		}),
+		Type.Array(Type.String({ minLength: 1 }), { description: "Seated members to move in after hiring" }),
 	),
 });
 
 const flatMemberSchema = Type.Object({
-	...basePersonFields,
+	...describedPersonFields,
 	role: Type.Optional(
 		Type.Enum(["manager", "worker", "reviewer", "explorer"], {
 			description:
-				"Defaults to worker. Use worker for writing code and changing tests; patch-level code review on frozen worktrees, multi-round rework re-checks, and parallel module audit shards must use reviewer (avoids tripping write gates and empty isolation dirs); use explorer for fresh-eyes milestone/final acceptance, unknown-root-cause investigation, and cold-start recon—usually at most 1 per department (or boss-direct tier), queuing tasks serially instead of hiring more; use manager for department coordination",
+				"Default worker. Code reviews/re-checks/audit shards must use reviewer; explorer resets context per task for fresh-eyes acceptance/recon (at most 1 per department, queue serially instead of hiring more).",
 		}),
 	),
-	department: Type.Optional(
-		Type.String({
-			description:
-				'A standing department name kept across tasks (e.g. R&D / QA / Frontend); never a code directory or technical jargon such as core / runtime. Leave empty = direct boss. To enter a department that does not exist yet, prefer the top-level departments parameter, or bring a member with role: "manager" in the same batch',
-		}),
-	),
-	parentDepartment: Type.Optional(
-		Type.String({
-			description: "Optional: used with department to name the parent of a new sub-department (prefer departments[].parent at the top level)",
-		}),
-	),
+	department: Type.Optional(Type.String({ description: "Standing department name (omit for boss-direct)" })),
+	parentDepartment: Type.Optional(Type.String({ description: "Parent of a new sub-department" })),
 });
 
 const parameters = Type.Object({
 	departments: Type.Optional(
 		Type.Array(departmentSchema, {
-			description:
-				"Recommended (multi-function / medium-to-large teams): recruit group by standing function department, building the department, appointing its manager, and assembling its members in one call; supports building sub-departments in the same batch via parent, and adding members to an existing department by omitting manager",
+			description: "Build or expand departments with manager and members in one call",
 		}),
 	),
 	members: Type.Optional(
-		Type.Array(flatMemberSchema, {
-			description: "Optional: recruit direct boss members (department left empty) or assign department flatly; can be mixed with departments in one batch",
-		}),
+		Type.Array(flatMemberSchema, { description: "Direct boss members or flat department hires" }),
 	),
 });
 
@@ -223,8 +176,8 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Batch-recruit team members. Builds standing function departments or temporary task-force departments (temporary: true) with manager and members in one departments call, or recruits direct boss members (standing or temporary: true) via members; the two can be mixed in one batch. Standalone temporary members auto-release when their assigned tasks finish; temporary departments cannot hire non-temporary staff and auto-dissolve when their manager's task finishes (deliverables and history are preserved). Staff to task difficulty and gaps, preferring the reuse of idle members that match. All hires within maxTeamSize (default 30, configurable via .pi/steward/config.json or /steward settings) join the roster directly with no approval needed; exceeding maxTeamSize is rejected.",
-		promptSnippet: "Batch-recruit direct members or departments (standing or temporary: true; supports cloneFrom cloning).",
+			"Batch-hire direct members and/or functional departments (standing or temporary: true; reuse matching idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.",
+		promptSnippet: "Batch-hire direct members or departments (standing or temporary: true; supports cloneFrom).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task

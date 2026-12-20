@@ -16,107 +16,49 @@ type DeliverDetails =
 	| { status: "unknown"; ok: false; requestId: string };
 
 const verificationItemSchema = Type.Object({
-	name: Type.String({
-		minLength: 1,
-		description: "Short check or regression test name.",
-	}),
-	result: Type.Union([Type.Literal("passed"), Type.Literal("failed"), Type.Literal("skipped")], {
-		description: "Outcome of this check.",
-	}),
-	reproducedBeforeFix: Type.Optional(
-		Type.Boolean({
-			description: "True when this test/probe failed before the fix and passed after.",
-		}),
-	),
-	detail: Type.Optional(
-		Type.String({
-			description: "Optional one-line note (e.g. count or scope).",
-		}),
-	),
+	name: Type.String({ minLength: 1 }),
+	result: Type.Enum(["passed", "failed", "skipped"]),
+	reproducedBeforeFix: Type.Optional(Type.Boolean({ description: "Failed before fix and passed after" })),
+	detail: Type.Optional(Type.String()),
 });
 
 const parameters = Type.Object({
-	taskId: Type.Optional(
-		Type.String({
-			description:
-				"Task ID from [TASKS]. Auto-binds when you hold exactly 1 open task; required when holding multiple open tasks.",
-		}),
-	),
-	summary: Type.String({
-		minLength: 1,
-		description:
-			"Required (1–3 concise sentences): core outcome or verdict. Conclusions first, zero process log.",
-	}),
-	verdict: Type.Optional(
-		Type.Union([Type.Literal("pass"), Type.Literal("fail")], {
-			description:
-				'Optional for evaluation/check/review tasks: explicit "pass" or "fail" verdict (drives automated workflow routing). Omit on ordinary implementation tasks.',
-		}),
-	),
-	rootCause: Type.Optional(
-		Type.String({
-			description:
-				"Optional (1–2 sentences): underlying cause when diagnosing a failure or issue. Omit when not applicable.",
-		}),
-	),
-	reworkResponse: Type.Optional(
-		Type.String({
-			description:
-				"Required on rework submissions (v2+) and when revising an already-delivered pending_review deliverable (including it requests the next version instead of an idempotent retry): point-by-point response to the previous rework feedback or the revisions made. Omit on v1.",
-		}),
-	),
-	changes: Type.Optional(
-		Type.String({
-			description:
-				"Optional: concise behavior change and modified files (`path:line`), or key code locations & evidence for read-only roles.",
-		}),
-	),
+	taskId: Type.Optional(Type.String({ description: "Task ID (auto-binds when holding 1 open task)" })),
+	summary: Type.String({ minLength: 1, description: "1-3 concise sentences: core outcome or verdict upfront" }),
+	verdict: Type.Optional(Type.Enum(["pass", "fail"], { description: "Explicit pass/fail for evaluation/review tasks" })),
+	rootCause: Type.Optional(Type.String({ description: "1-2 sentences on underlying cause (when diagnosing)" })),
+	reworkResponse: Type.Optional(Type.String({ description: "Required on v2+ rework: point-by-point response to feedback" })),
+	changes: Type.Optional(Type.String({ description: "Concise changes/locations (path:line) or inspected evidence" })),
 	verification: Type.Optional(
 		Type.Union([Type.Array(verificationItemSchema), Type.String()], {
-			description:
-				"Optional: preferred structured array `[{ name, result, reproducedBeforeFix?, detail? }]` (or one-line string summary) of checks actually run. No raw log dumps.",
+			description: "Checks actually run (structured array preferred; no raw log dumps)",
 		}),
 	),
 	risks: Type.Optional(
 		Type.Union([Type.Array(Type.String()), Type.String()], {
-			description:
-				"Optional: residual risks, blockers, or material findings (`string[]` or text). Pass `[]` to confirm no known risks.",
+			description: "Residual risks or concrete findings ([] confirms none)",
 		}),
 	),
 	remainingIssues: Type.Optional(
 		Type.Union([Type.Array(Type.String()), Type.String()], {
-			description:
-				"Optional: non-blocking follow-ups or out-of-scope items (`path:line`). Omit if none.",
+			description: "Non-blocking follow-ups (path:line)",
 		}),
 	),
-	approach: Type.Optional(
-		Type.String({
-			description:
-				"Optional: deeper design trade-offs or investigation steps (saved in the deliverable file; omitted from compact summary cards).",
-		}),
-	),
-	problem: Type.Optional(
-		Type.String({
-			description: "Legacy alias for `rootCause` (prefer `rootCause`).",
-		}),
-	),
+	approach: Type.Optional(Type.String({ description: "Deeper trade-offs/notes (persisted to file, omitted from summary cards)" })),
 });
 
 function deliverDocsFor(role: string | undefined): { description: string; promptSnippet: string } {
 	const base =
-		`Call it alone once verified. Formally submit a completed task as an immutable versioned deliverable (v1, v2, ...; rendered body hard cap ${DELIVERABLE_MAX_CHARS} chars; concise bullet points only — never paste raw logs, full git diffs, or restate the task). ` +
-		`Deliverables <= ${DELIVERABLE_INLINE_MAX_CHARS} chars are shown inline to your superior; longer ones are persisted to your deliverables folder and sent as a compact summary + file path (the host auto-attaches a git diff summary for isolated worktrees). ` +
-		`Only \`summary\` is always required (\`reworkResponse\` is required on v2+ rework); leave non-applicable optional fields empty. When this is your last open task, deliver terminates this turn immediately and freezes your worktree read-only until a new round or workflow settlement (final plan step auto-completes; no need to pair with plan).`;
+		`Call alone once verified to submit a versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars; <= ${DELIVERABLE_INLINE_MAX_CHARS} chars inline, longer saved as summary+path; no raw logs/diffs). ` +
+		`Only summary is always required (reworkResponse required on v2+). On your sole open task, terminates this turn and freezes your worktree read-only until a new round or settlement.`;
+	const snippet = `Call alone to submit versioned deliverable (<= ${DELIVERABLE_MAX_CHARS} chars); ends turn on sole task.`;
 	if (role === "reviewer" || role === "explorer") {
 		return {
-			description: `${base} State your clear verdict or conclusion upfront in \`summary\`; use \`changes\` for key inspected evidence and \`risks\` for concrete findings.`,
-			promptSnippet: `Call alone to submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars); terminates turn on sole task.`,
+			description: `${base} Put your verdict upfront in summary, inspected evidence in changes, and concrete findings in risks.`,
+			promptSnippet: snippet,
 		};
 	}
-	return {
-		description: base,
-		promptSnippet: `Call alone to submit formal versioned deliverable (v1/v2+, <= ${DELIVERABLE_MAX_CHARS} chars); terminates turn on sole task.`,
-	};
+	return { description: base, promptSnippet: snippet };
 }
 
 export function createDeliverTool(
@@ -202,7 +144,7 @@ export function createDeliverTool(
 				summary: params.summary,
 				verdict: params.verdict,
 				rootCause: params.rootCause,
-				problem: params.problem,
+				problem: (params as { problem?: string }).problem,
 				reworkResponse: params.reworkResponse,
 				approach: params.approach,
 				changes: params.changes,

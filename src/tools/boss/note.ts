@@ -3,21 +3,10 @@ import { Type } from "typebox";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "[required] Member name or codename" }),
-	text: Type.String({ minLength: 1, description: "[required] Concise tip or handover note body (markdown)" }),
-	taskId: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description:
-				"[optional] Open task ID belonging to target. When set, stores a task-scoped note shown first in [NOTES] (auto-cleaned when the task closes). Omit to store a persistent project-scoped note that stays across tasks.",
-		}),
-	),
-	mode: Type.Optional(
-		Type.Enum(["prepend", "replace"], {
-			description:
-				"[optional] Write mode: prepend (default — inserts at the top as numbered item 1., newest first, 4,000-char cap with oldest trimmed from the tail) or replace (overwrites all notes in the chosen scope; must be <= 4,000 chars)",
-		}),
-	),
+	target: Type.String({ minLength: 1, description: "Member name or codename" }),
+	text: Type.String({ minLength: 1, description: "Concise handover tip (markdown)" }),
+	taskId: Type.Optional(Type.String({ minLength: 1, description: "Open task ID for a task-scoped tip (omit for persistent project note)" })),
+	mode: Type.Optional(Type.Enum(["prepend", "replace"], { description: "prepend (default, newest-first, 4k cap) or replace" })),
 });
 
 export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -26,7 +15,7 @@ export function createNoteTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Note",
 		exposure: "model-only",
 		description:
-			"Leave a silent handover tip in a member's [NOTES] block (never wakes or interrupts the member, unlike talk; does not rewrite workflow contract fields, unlike update_wf). Pass taskId to attach a task-scoped tip to an open task (rendered first in [NOTES], auto-cleaned on close). Omit taskId for a persistent project-scoped note in members/<dir>/notes.md. Default mode=\"prepend\" inserts at the top as item 1. (4,000-char cap, oldest trimmed from the tail); mode=\"replace\" overwrites the chosen scope.",
+			"Leave a silent handover tip in a member's [NOTES] block without waking them (task-scoped with taskId, persistent otherwise; 4,000-char cap).",
 		parameters,
 		/**
 		 * Deliberately outside both `checkBossDirectCommandGate` and `authorize()`: `note` is boss-only (this tool is

@@ -11,32 +11,11 @@ import {
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
-	content: Type.Optional(
-		Type.String({
-			description: `Full Markdown overwrite of the root board (≤ ${BOARD_WRITE_MAX_CHARS} chars; pass "" to clear). Mutually exclusive with prepend and oldText/newText.`,
-		}),
-	),
-	prepend: Type.Optional(
-		Type.String({
-			description: `Insert a short new entry at the top of the root board so the latest item is always visible first (total ≤ ${BOARD_WRITE_MAX_CHARS} chars). Mutually exclusive with content and oldText/newText.`,
-		}),
-	),
-	oldText: Type.Optional(
-		Type.String({
-			description: "Exact unique text in the current root board to replace or delete (must be paired with newText).",
-		}),
-	),
-	newText: Type.Optional(
-		Type.String({
-			description: 'Replacement text for oldText (pass "" to delete oldText; must be paired with oldText).',
-		}),
-	),
-	department: Type.Optional(
-		Type.String({
-			description:
-				"Optional: read-only view of a direct top-level department board (or of a vacant sub-department under acting management); cannot be combined with any write argument",
-		}),
-	),
+	content: Type.Optional(Type.String({ description: `Full Markdown overwrite (<= ${BOARD_WRITE_MAX_CHARS} chars; "" clears)` })),
+	prepend: Type.Optional(Type.String({ description: `Insert short entry at top (total <= ${BOARD_WRITE_MAX_CHARS} chars)` })),
+	oldText: Type.Optional(Type.String({ description: "Exact unique text to replace/delete (pair with newText)" })),
+	newText: Type.Optional(Type.String({ description: 'Replacement for oldText ("" deletes)' })),
+	department: Type.Optional(Type.String({ description: "Read-only view of a direct department board" })),
 });
 
 export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -45,9 +24,8 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 		label: "Board",
 		exposure: "model-only",
 		description:
-			`Layered shared board tool (hard cap ${BOARD_WRITE_MAX_CHARS} chars; direct reports and top-level department managers see the first ${BOARD_PREVIEW_CHARS} chars inline in [BOARD]). Keep only concise active goals, contracts, and hard boundaries—no commit lists, file dumps, or final delivery summaries. With no write args, reads the root board (or pass department for a read-only direct department board). Write using one mode: content (full overwrite, "" clears), prepend (inserts newest entry at the top), or oldText + newText (targeted edit/delete).`,
-		promptSnippet:
-			`Read/write the concise root board (≤${BOARD_WRITE_MAX_CHARS} chars; content overwrite, prepend at top, or oldText/newText edit), or pass department to read a direct department board.`,
+			`Read/write the root shared board (cap ${BOARD_WRITE_MAX_CHARS} chars; first ${BOARD_PREVIEW_CHARS} chars shown inline in [BOARD]). Keep only concise active goals, contracts, and boundaries. Omit write args to read.`,
+		promptSnippet: `Read/write the root board (<= ${BOARD_WRITE_MAX_CHARS} chars) or read a direct department board.`,
 		parameters,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

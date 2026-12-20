@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	names: Type.Array(Type.String(), { minItems: 1, description: "Names of ordinary members of your department to suspend (fire)" }),
+	names: Type.Array(Type.String(), { minItems: 1, description: "Department member names to suspend (fire)" }),
 });
 
 export function createFireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -12,7 +12,7 @@ export function createFireTool(generation: number, emit: EmitMemberEvent, callHo
 		label: "Fire",
 		exposure: "model-only",
 		executionMode: "sequential",
-		description: "Suspend (fire) ordinary members of your department (by member name, several at once): stops them immediately and archives their workspace; boss can recall them within 30 minutes; re-hiring the same name opens a new generation session.",
+		description: "Suspend (fire) ordinary members of your department and archive their workspace (boss can recall within 30 min).",
 		parameters,
 		async execute(_id, params) {
 			const names = params.names.map((name) => name.trim()).filter(Boolean);

@@ -8,21 +8,13 @@ import { pickLang } from "../../i18n/index.js";
 import { cardLang, setCardLang } from "../card-lang.js";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "[required] Recipient (a team member's name or codename; \"boss\" is not allowed)" }),
+	target: Type.String({ minLength: 1, description: "Member name or codename" }),
 	text: Type.String({
 		minLength: 1,
-		description: `[required] Short message, in-flight correction, or blocking single-point clarification (≤ ${TALK_MAX_CHARS} chars; no code snippets or raw logs, no politeness receipts such as "got it"/"ok")`,
+		description: `Short message (<= ${TALK_MAX_CHARS} chars; no code/log dumps or politeness receipts)`,
 	}),
-	taskId: Type.Optional(
-		Type.String({
-			description: "[optional] taskId/wfId only as a context annotation (omit for general communication; pure talk never starts a new workflow round or re-attaches a worktree—use create_wf({ wfId, ... }) for rework)",
-		}),
-	),
-	overrideManager: Type.Optional(
-		Type.Boolean({
-			description: "[optional] Emergency bypass switch: by default you may not bypass the sitting manager to talk directly to a department's members or a sub-department; set true explicitly only when the manager is unreachable or for emergency damage control",
-		}),
-	),
+	taskId: Type.Optional(Type.String({ description: "Context annotation wfId/taskId (never starts rework)" })),
+	overrideManager: Type.Optional(Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" })),
 });
 
 type TalkDetails =
@@ -35,8 +27,8 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		label: "Talk",
 		exposure: "model-only",
 		description:
-			`Send a pure-communication message to a team member (in-flight correction, pre-acceptance fact-check, or blocking single-point clarification, ≤ ${TALK_MAX_CHARS} chars; never changes workflow/task state or re-attaches a worktree). Reach covers direct reports, sitting managers, direct sub-department managers, and sibling managers, subject to the direct-command gate. Use create_wf({ wfId, ... }) for rework rounds, get_wf for live progress, and create_wf to launch new work.`,
-		promptSnippet: `Send a direct report a pure-communication correction or fact-check (≤ ${TALK_MAX_CHARS} chars, no task-state changes).`,
+			`Send a short pure-communication message (<= ${TALK_MAX_CHARS} chars) to direct reports or managers; never changes workflow state (use create_wf for rework).`,
+		promptSnippet: `Send a pure-communication message (<= ${TALK_MAX_CHARS} chars, no state changes).`,
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) {

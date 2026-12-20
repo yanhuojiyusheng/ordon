@@ -4,16 +4,12 @@ import { TALK_MAX_CHARS, validateTalkText } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "Required: recipient (name, codename, or \"boss\" when allowed)" }),
+	target: Type.String({ minLength: 1, description: 'Recipient name, codename, or "boss" when allowed' }),
 	text: Type.String({
 		minLength: 1,
-		description: `Required: a short message, in-flight correction or blocking single-point clarification (within ${TALK_MAX_CHARS} characters; never paste code snippets or raw logs, and never send polite acknowledgements such as "got it" / "ok")`,
+		description: `Short message (<= ${TALK_MAX_CHARS} chars; no code/log dumps or politeness receipts)`,
 	}),
-	taskId: Type.Optional(
-		Type.String({
-			description: "Optional: taskId/wfId used only as a context annotation (omit it for general communication; pure talk never starts a new workflow round or reattaches a worktree—use create_wf({ wfId, ... }) for rework)",
-		}),
-	),
+	taskId: Type.Optional(Type.String({ description: "Context annotation wfId/taskId (never starts rework)" })),
 });
 
 function talkDocsFor(role: string | undefined, department: string | undefined): {

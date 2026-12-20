@@ -5,55 +5,30 @@ import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const hireManagerSchema = Type.Object(
 	{
-		name: Type.String({ description: "Stable ASCII id for the newly hired department manager" }),
-		codename: Type.Optional(Type.String({ description: "Natural human name for the manager (never a role title)" })),
-		persona: Type.Optional(Type.String({ description: "Optional short style/expertise note written to agents/<name>.md" })),
-		cloneFrom: Type.Optional(Type.String({ description: 'Optional: clone read-only research knowledge from "boss" or a seated member' })),
-		cloneFocus: Type.Optional(Type.String({ description: "Optional focus hint (≤300 chars) if cloneFrom triggers compaction" })),
-		temporary: Type.Optional(Type.Boolean({ description: "Optional: mark manager as temporary (auto-true when department temporary: true)" })),
+		name: Type.String({ description: "Stable ASCII id" }),
+		codename: Type.Optional(Type.String()),
+		persona: Type.Optional(Type.String()),
+		cloneFrom: Type.Optional(Type.String()),
+		cloneFocus: Type.Optional(Type.String()),
+		temporary: Type.Optional(Type.Boolean()),
 	},
-	{
-		description:
-			"Optional (create only; mutually exclusive with manager): hire a brand-new manager while creating the department and moving existing members in one atomic call.",
-	},
+	{ description: "create: hire a new manager atomically (alternative to manager)" },
 );
 
 const parameters = Type.Object({
-	action: Type.Union([Type.Literal("create"), Type.Literal("move"), Type.Literal("lead"), Type.Literal("dissolve")], {
+	action: Type.Enum(["create", "move", "lead", "dissolve"], {
 		description:
-			"create builds a department or sub-department (appoints an existing member via manager OR hires a new one via hireManager, optionally moving existing staff via members in one call); move moves members into a target department (or back to direct boss); lead replaces or fills a department manager; dissolve retires only an empty-shell department with no seated members, no sub-departments, and no unmerged changes (it never puts a live department on leave; that is the CLI-only /steward dept suspend, and on a department with no members the CLI dissolves it permanently without recall)",
+			"create=new dept/sub-dept, move=reassign members, lead=change manager, dissolve=empty-shell dept only (live leave is CLI-only /steward dept suspend)",
 	}),
-	name: Type.Optional(
-		Type.String({
-			description:
-				"New department name (required for create). Use a functional name (e.g. R&D Department / Quality Department / Frontend Department); never a code directory or technical jargon (e.g. Runtime / Worktree)",
-		}),
-	),
+	name: Type.Optional(Type.String({ description: "create: functional department name" })),
 	department: Type.Optional(
-		Type.String({
-			description: 'Target department name (required for move / lead / dissolve; for move, an empty string or "direct" (legacy Chinese alias also accepted) moves the member back to direct boss)',
-		}),
+		Type.String({ description: 'move/lead/dissolve: target department ("" or "direct" moves back to boss)' }),
 	),
-	parent: Type.Optional(
-		Type.String({
-			description: "Optional parent department name (create only; leave empty for a top-level department, or use an existing department name for its direct sub-department, subject to maxDepartmentDepth)",
-		}),
-	),
-	manager: Type.Optional(
-		Type.String({ description: "Existing seated member name or codename to appoint as manager (required for lead; for create, pass either manager or hireManager)" }),
-	),
+	parent: Type.Optional(Type.String({ description: "create: parent department for a sub-department" })),
+	manager: Type.Optional(Type.String({ description: "lead/create: seated member name or codename" })),
 	hireManager: Type.Optional(hireManagerSchema),
-	members: Type.Optional(
-		Type.Array(Type.String(), {
-			description: "Existing member names or codenames to move into this department (required for move; strongly recommended for create together with same-function direct members)",
-		}),
-	),
-	temporary: Type.Optional(
-		Type.Boolean({
-			description:
-				"Optional (create only): create a temporary task-force department (manager and all moved-in members must already be temporary; required under a temporary parent department; auto-dissolves when its manager's task finishes)",
-		}),
-	),
+	members: Type.Optional(Type.Array(Type.String(), { description: "move/create: existing member names or codenames" })),
+	temporary: Type.Optional(Type.Boolean({ description: "create: temporary task-force department" })),
 });
 
 export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRuntime): ToolDefinition<typeof parameters> {
@@ -63,8 +38,8 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Org-structure tool: create departments/sub-departments by function (create), reassign member affiliation (move), replace or fill a manager (lead), dissolve an empty-shell department (dissolve). Affected members' roles and roster blocks are rebound automatically without interrupting in-flight tasks; when a department is created or a member is moved into a department that has a sitting manager, your unfinished tasks for that member are handed over to that manager for closure.",
-		promptSnippet: "Create departments by function, move members, change managers, or dissolve empty-shell departments (create/move/lead/dissolve).",
+			"Manage departments by function (create/move/lead/dissolve); rebinds roles without interrupting in-flight tasks and hands over unfinished tasks to the sitting manager.",
+		promptSnippet: "Manage departments, member moves, managers, or empty-shell dissolution (create/move/lead/dissolve).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task

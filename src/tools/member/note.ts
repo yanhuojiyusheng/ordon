@@ -3,15 +3,9 @@ import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const parameters = Type.Object({
-	target: Type.String({ minLength: 1, description: "Required: member name or codename (a direct subordinate in this department, a manager of a direct sub-department, or a same-parent direct report / sibling manager)" }),
-	text: Type.String({ minLength: 1, description: "Required: concise tip or handover note body (markdown; prepended at the top as numbered item 1. with your signature, 4,000-char cap with oldest trimmed from the tail)" }),
-	taskId: Type.Optional(
-		Type.String({
-			minLength: 1,
-			description:
-				"Optional: open task ID belonging to target. When set, attaches a task-scoped note shown first in [NOTES] (auto-cleaned when the task closes). Omit for a persistent project-scoped note that stays across tasks.",
-		}),
-	),
+	target: Type.String({ minLength: 1, description: "Direct subordinate, sub-manager, or peer name/codename" }),
+	text: Type.String({ minLength: 1, description: "Concise handover tip (markdown)" }),
+	taskId: Type.Optional(Type.String({ minLength: 1, description: "Open task ID for a task-scoped tip (omit for persistent project note)" })),
 });
 
 export function createNoteTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -20,7 +14,7 @@ export function createNoteTool(generation: number, emit: EmitMemberEvent, callHo
 		label: "Note",
 		exposure: "model-only",
 		description:
-			"Prepend a silent handover tip (numbered 1. 2. 3., newest first, 4,000-char cap) to a direct subordinate in this department (including managers of direct sub-departments) or a peer member (same-parent direct reports and sibling managers) without waking or interrupting them. Pass taskId to attach a task-scoped tip shown first in [NOTES] and auto-cleaned when the task closes; omit taskId for a persistent project-scoped note.",
+			"Prepend a silent handover tip (4,000-char cap) to a direct subordinate or peer's [NOTES] block without waking them.",
 		parameters,
 		async execute(_id, params) {
 			const target = params.target.trim();
