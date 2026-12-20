@@ -449,3 +449,80 @@ describe("worktree-guard: sed/curl/wget/git clone/apply cross-worktree writes", 
 		}
 	});
 });
+
+describe("worktree-guard: in-place/compression commands and xargs hidden mutators", () => {
+	it("blocks foreign in-place/compression writes and xargs hidden mutators while allowing local/read-only modes", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`unlink "${repo}/src/a.ts"`,
+			`mkfifo "${repo}/pipe"`,
+			`mknod "${repo}/node" p`,
+			`fallocate -l 1M "${repo}/f"`,
+			`setfacl -m u:foo:rwx "${repo}/f"`,
+			`chattr +i "${repo}/f"`,
+			`split -l 1 "${repo}/f" out`,
+			`split -l 1 local.txt "${repo}/part-"`,
+			`csplit "${repo}/f" '/x/'`,
+			`csplit local.txt -f "${repo}/part-" '/x/'`,
+			`gzip "${repo}/f"`,
+			`gzip -d "${repo}/f.gz"`,
+			`gunzip "${repo}/f.gz"`,
+			`bzip2 "${repo}/f"`,
+			`bunzip2 "${repo}/f.bz2"`,
+			`xz "${repo}/f"`,
+			`unxz "${repo}/f.xz"`,
+			`zstd "${repo}/f"`,
+			`zstd -o "${repo}/f.zst" local.txt`,
+			`unzstd "${repo}/f.zst"`,
+			`compress "${repo}/f"`,
+			`uncompress "${repo}/f.Z"`,
+			`lz4 "${repo}/f"`,
+			`unlz4 "${repo}/f.lz4"`,
+			`printf '%s\\n' "${repo}/src/a.ts" | xargs rm`,
+			`printf '%s\\n' "${repo}/src/a.ts" | xargs -I{} gzip {}`,
+			`xargs -a list rm`,
+			`xargs --arg-file=list rm`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected foreign/hidden xargs write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`unlink local.txt`,
+			`mkfifo local.pipe`,
+			`fallocate -l 1M local.txt`,
+			`setfacl -m u:foo:rwx local.txt`,
+			`chattr +i local.txt`,
+			`split -l 1 local.txt part-`,
+			`csplit local.txt '/x/'`,
+			`csplit -f localpart local.txt '/x/'`,
+			`gzip local.txt`,
+			`bzip2 local.txt`,
+			`xz local.txt`,
+			`zstd local.txt`,
+			`compress local.txt`,
+			`lz4 local.txt`,
+			`gzip -d -c "${repo}/f.gz"`,
+			`gzip -t "${repo}/f.gz"`,
+			`gzip -l "${repo}/f.gz"`,
+			`zstd -t "${repo}/f.zst"`,
+			`xz -l "${repo}/f.xz"`,
+			`printf 'a.txt\\n' | xargs echo`,
+			`printf 'a.txt\\n' | xargs -I{} cat {}`,
+			`printf 'a.txt\\n' | xargs grep TODO`,
+			`xargs -a list.txt wc -l`,
+			`xargs -n1 echo`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe/local command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

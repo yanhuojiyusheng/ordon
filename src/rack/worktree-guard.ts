@@ -1304,6 +1304,7 @@ function inspectShellCommand(
 	) => boolean,
 	baseCwd?: string,
 	sharedState?: ShellInspectState,
+	strictXargs = false,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
@@ -1324,7 +1325,7 @@ function inspectShellCommand(
 			const tokens = words.map((word) => word.text);
 			if (tokens.length === 0) continue;
 			// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
-			if (xargsStdinUnknown(tokens)) return true;
+			if (xargsStdinUnknown(tokens, strictXargs)) return true;
 			const commandCtx: ShellVarContext = { vars: shellVars, substitutions };
 			const commandCwd = resolveWrapperChdirCwd(tokens, words, cwd, commandCtx);
 			// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
@@ -1332,7 +1333,7 @@ function inspectShellCommand(
 			const headIdx = commandHeadIndex(tokens, true, words);
 			if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
-				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd)) return true;
+				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
 			}
 			const headProbe: { expanded: boolean; expandedHead?: ExpandedHeadInfo } = { expanded: false };
 			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
@@ -1381,7 +1382,7 @@ function inspectShellCommand(
 							if (handledSubstitutions.has(idx)) continue;
 							handledSubstitutions.add(idx);
 							const inner = substitutions[idx];
-							if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd)) return true;
+							if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd, undefined, strictXargs)) return true;
 						}
 					} else {
 						parts.push(resolved);
@@ -1389,7 +1390,7 @@ function inspectShellCommand(
 				}
 				const payload = parts.join(" ");
 				shellState.cwd = unresolved ? CWD_UNKNOWN : cwd;
-				if (inspectShellCommand(payload, depth + 1, matcher, shellState.cwd, shellState)) return true;
+				if (inspectShellCommand(payload, depth + 1, matcher, shellState.cwd, shellState, strictXargs)) return true;
 				if (unresolved) shellState.cwd = CWD_UNKNOWN;
 				cwd = shellState.cwd;
 				continue;
@@ -1413,7 +1414,7 @@ function inspectShellCommand(
 						);
 						payloadText = expandShellPositionals(payloadText, positionalArgs);
 					}
-					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd)) return true;
+					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
 				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
@@ -1443,7 +1444,7 @@ function inspectShellCommand(
 					const payloadRaw = raw.slice(i + 1, end);
 					if (payloadRaw.length > 0) {
 						const payload = joinShellWords(payloadRaw);
-						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd)) return true;
+						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
 					}
 					i = end;
 				}
@@ -1455,7 +1456,7 @@ function inspectShellCommand(
 	}
 	for (let i = 0; i < substitutions.length; i++) {
 		if (handledSubstitutions.has(i)) continue;
-		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd)) return true;
+		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd, undefined, strictXargs)) return true;
 	}
 	shellState.cwd = cwd;
 	return false;
@@ -1491,11 +1492,12 @@ function scanLauncherWordStarts(
 	cwd: string | undefined,
 	depth: number,
 	detect: LauncherDetect,
+	strictXargs = false,
 ): boolean {
 	// A quoted payload handed to a launcher as a shell command (`npx -c 'git stash'`) is text, not a command word.
 	const asShellCommand = (text: string): boolean =>
 		depth < 4 &&
-		inspectShellCommand(text, depth + 1, (c, r, e, w, rr, seg, he) => detect(c, r, rr, e, w, seg, he), cwd);
+		inspectShellCommand(text, depth + 1, (c, r, e, w, rr, seg, he) => detect(c, r, rr, e, w, seg, he), cwd, undefined, strictXargs);
 	const launcherPayload = launcherShellPayload(cmd, rest);
 	if (launcherPayload !== undefined && asShellCommand(launcherPayload)) return true;
 	// Everything after `--` is the command line the launcher runs (`npm exec -- git stash`), tokens included.
@@ -1577,11 +1579,18 @@ function isKnownCommandHead(cmd: string): boolean {
 }
 
 /**
- * `xargs` without `-a/--arg-file` reads the words it appends from stdin (`printf stash | xargs git` becomes `git stash`),
- * so its command line is only known statically up to the inner head. When that head is guarded (`git`, a manager, a shell)
- * the missing words decide whether a stash/install happens: report it as unknown so the caller fails closed.
+ * `xargs` appends words from stdin or `-a/--arg-file` (e.g. `printf stash | xargs git` becomes `git stash`), so its
+ * command line is only known statically up to the inner head. Unless the inner head is explicitly read-only, the hidden
+ * words could turn it into a mutator/launcher/shell/git write: fail closed instead of allowlisting passive heads.
  */
-function xargsStdinUnknown(tokens: string[]): boolean {
+const XARGS_READ_ONLY_HEADS = new Set([
+	"echo", "printf", "cat", "head", "tail", "wc", "ls", "grep", "rg", "ag",
+	"diff", "comm", "cmp", "stat", "du", "file", "basename", "dirname", "realpath",
+	"readlink", "cut", "tr", "rev", "xxd", "od", "nl", "md5sum", "sha1sum", "sha256sum",
+	"pwd", "tree", "which", "type", "jq",
+]);
+
+function xargsStdinUnknown(tokens: string[], strict = true): boolean {
 	let idx = 0;
 	let sawXargs = false;
 	while (idx < tokens.length) {
@@ -1612,7 +1621,6 @@ function xargsStdinUnknown(tokens: string[]): boolean {
 	}
 	if (!sawXargs) return false;
 	// Walk xargs' own options: `-a FILE`/`--arg-file FILE` supplies the words instead of stdin.
-	let hasArgFile = false;
 	let inner = tokens.length;
 	for (let i = idx + 1; i < tokens.length; i++) {
 		const opt = tokens[i]!;
@@ -1621,14 +1629,10 @@ function xargsStdinUnknown(tokens: string[]): boolean {
 			break;
 		}
 		if (opt === "-a" || opt === "--arg-file") {
-			hasArgFile = true;
 			i++;
 			continue;
 		}
-		if (opt.startsWith("--arg-file=")) {
-			hasArgFile = true;
-			continue;
-		}
+		if (opt.startsWith("--arg-file=")) continue;
 		if (opt.startsWith("-") && opt.length > 1) {
 			// Attached value forms (`-I{}`, `-n1`, `--replace={}`) carry their own value and must not swallow the next word.
 			if (opt.startsWith("--") && opt.includes("=")) continue;
@@ -1639,14 +1643,17 @@ function xargsStdinUnknown(tokens: string[]): boolean {
 		inner = i;
 		break;
 	}
-	if (hasArgFile) return false;
 	if (inner >= tokens.length) {
 		// A truly bare `xargs` (no options or command) defaults to `echo`; stdin words are only its arguments, never a command head.
 		// Options without a visible command stay fail-closed because the option stream may be truncated by the tokenizer.
 		return tokens.length > idx + 1;
 	}
-	const innerBase = commandBasename(tokens[inner]!);
-	// Only a head that could turn those extra words into a guarded act needs the conservative answer; `xargs echo` stays allowed.
+	const innerBase = commandBasename(tokens[inner]!, { stripExe: true });
+	if (strict) {
+		// Only explicitly read-only inner commands may consume hidden words; mutators, launchers, shells, and git fail closed.
+		return !XARGS_READ_ONLY_HEADS.has(innerBase);
+	}
+	// Non-cross-worktree guards only need to fail closed for heads they actually guard (preserving their specific reasons).
 	return isKnownCommandHead(innerBase) && !PASSIVE_HEADS.has(innerBase);
 }
 
@@ -2383,8 +2390,64 @@ const CROSS_WT_FOREIGN_CWD_SAFE_HEADS = new Set([
 	"more", "less", "md5sum", "sha1sum", "sha256sum",
 ]);
 
-const CROSS_WT_INPLACE_MUTATORS = new Set(["rm", "rmdir", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "shred", "tee"]);
+const CROSS_WT_INPLACE_MUTATORS = new Set([
+	"rm", "rmdir", "touch", "mkdir", "chmod", "chown", "chgrp", "truncate", "shred", "tee",
+	"unlink", "mkfifo", "mknod", "fallocate", "setfacl", "chattr", "split",
+]);
 const CROSS_WT_COPY_MUTATORS = new Set(["cp", "install", "rsync", "ln"]);
+const CROSS_WT_COMPRESSION_COMMANDS = new Set([
+	"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress", "lz4", "unlz4",
+]);
+const COMPRESSOR_READONLY_SHORT: Record<string, ReadonlySet<string>> = {
+	gzip: new Set(["c", "t", "l"]),
+	gunzip: new Set(["c", "t", "l"]),
+	bzip2: new Set(["c", "t"]),
+	bunzip2: new Set(["c", "t"]),
+	xz: new Set(["c", "t", "l"]),
+	unxz: new Set(["c", "t", "l"]),
+	zstd: new Set(["c", "t", "l"]),
+	unzstd: new Set(["c", "t", "l"]),
+	compress: new Set(["c"]),
+	uncompress: new Set(["c"]),
+	lz4: new Set(["c", "t"]),
+	unlz4: new Set(["c", "t"]),
+};
+const COMPRESSOR_READONLY_LONG = new Set(["--stdout", "--to-stdout", "--test", "--list"]);
+const COMPRESSOR_SHORT_OPTS_WITH_VALUE = new Set(["S", "T", "M", "F", "C", "o", "D", "B", "b"]);
+const COMPRESSOR_LONG_OPTS_WITH_VALUE = new Set([
+	"--suffix", "--threads", "--memlimit", "--memlimit-compress", "--memlimit-decompress",
+	"--memlimit-mt-decompress", "--format", "--check", "--block-size", "--output", "--jobsize", "--overlap",
+]);
+
+function compressorIsReadOnly(cmd: string, rest: string[]): boolean {
+	const readOnlyShort = COMPRESSOR_READONLY_SHORT[cmd] ?? new Set(["c"]);
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (COMPRESSOR_READONLY_LONG.has(name)) return true;
+			if (eq < 0 && COMPRESSOR_LONG_OPTS_WITH_VALUE.has(name)) i += 1;
+			continue;
+		}
+		for (let j = 1; j < arg.length; j++) {
+			const ch = arg[j]!;
+			if (readOnlyShort.has(ch)) return true;
+			if (COMPRESSOR_SHORT_OPTS_WITH_VALUE.has(ch)) {
+				if (j === arg.length - 1) i += 1;
+				break;
+			}
+		}
+	}
+	return false;
+}
 
 interface DirOptionMatch {
 	matched: boolean;
@@ -2913,6 +2976,77 @@ function tokensMutateForeignFiles(
 			)
 		)
 			return true;
+	}
+	if (cmd === "csplit") {
+		let endOpts = false;
+		let fileSeen = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				if (arg === "-f" || arg === "--prefix") {
+					const next = rest[i + 1];
+					if (next === undefined) continue;
+					const resolved = resolveWordText(raw?.[i + 1], next, ctx);
+					if (resolved === undefined) return true;
+					if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+					i += 1;
+					continue;
+				}
+				if (arg.startsWith("--prefix=") || (arg.startsWith("-f") && arg.length > 2)) {
+					const resolved = resolveWordText(raw?.[i], arg, ctx);
+					if (resolved === undefined) return true;
+					const target = arg.startsWith("--prefix=") ? resolved.slice("--prefix=".length) : resolved.slice(2);
+					if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+					continue;
+				}
+				continue;
+			}
+			if (fileSeen) continue;
+			const resolved = resolveWordText(raw?.[i], arg, ctx);
+			if (resolved === undefined) return true;
+			fileSeen = true;
+			if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+		return false;
+	}
+	if (CROSS_WT_COMPRESSION_COMMANDS.has(cmd)) {
+		if (compressorIsReadOnly(cmd, rest)) return false;
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				if (arg === "-o" || arg === "--output") {
+					const next = rest[i + 1];
+					if (next !== undefined) {
+						const resolved = resolveWordText(raw?.[i + 1], next, ctx);
+						if (resolved === undefined) return true;
+						if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+						i += 1;
+					}
+					continue;
+				}
+				if (arg.startsWith("--output=") || (arg.startsWith("-o") && arg.length > 2)) {
+					const resolved = resolveWordText(raw?.[i], arg, ctx);
+					if (resolved === undefined) return true;
+					const target = arg.startsWith("--output=") ? resolved.slice("--output=".length) : resolved.slice(2);
+					if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+					continue;
+				}
+				continue;
+			}
+			const resolved = resolveWordText(raw?.[i], arg, ctx);
+			if (resolved === undefined) return true;
+			if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+		return false;
 	}
 	if (CROSS_WT_INPLACE_MUTATORS.has(cmd)) {
 		let endOpts = false;
@@ -4562,6 +4696,7 @@ function awkProgramMutatesForeignPath(
 
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 	if (cmd === "sort") return parseSortOutputTargets(rest).length === 0;
+	if (CROSS_WT_COMPRESSION_COMMANDS.has(cmd)) return compressorIsReadOnly(cmd, rest);
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") {
 		const parsed = parseSedPerlArgs("sed", rest);
@@ -4780,9 +4915,11 @@ function containsCrossWorktreeWriteCommandWithContext(
 					return true;
 			}
 			if (isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest)) return false;
-			return scanLauncherWordStarts(effectiveCmd, effectiveRest, effectiveRaw, cwd, depth, detect);
+			return scanLauncherWordStarts(effectiveCmd, effectiveRest, effectiveRaw, cwd, depth, detect, true);
 		},
 		initialCwd ?? baseCwd,
+		undefined,
+		true,
 	);
 }
 
