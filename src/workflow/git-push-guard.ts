@@ -807,6 +807,9 @@ const EXECUTABLE_GIT_CONFIG_KEYS = new Set([
 	"core.gitproxy",
 	"core.askpass",
 	"sequence.editor",
+	"uploadpack.packobjectshook",
+	"core.alternaterefscommand",
+	"gpg.program",
 ]);
 
 /** Git config keys whose values can execute an external command or shell. */
@@ -815,9 +818,13 @@ function isExecutableGitConfigKey(key: string): boolean {
 	if (EXECUTABLE_GIT_CONFIG_KEYS.has(normalized)) return true;
 	return (
 		/^pager\./.test(normalized) ||
+		/^tar\..+\.command$/.test(normalized) ||
+		/^merge\..+\.driver$/.test(normalized) ||
+		/^diff\..+\.textconv$/.test(normalized) ||
+		/^gpg\..+\.program$/.test(normalized) ||
 		/^difftool\..+\.cmd$/.test(normalized) ||
 		/^mergetool\..+\.cmd$/.test(normalized) ||
-		/^filter\..+\.(?:clean|smudge)$/.test(normalized) ||
+		/^filter\..+\.(?:clean|smudge|process)$/.test(normalized) ||
 		/^alias\./.test(normalized)
 	);
 }

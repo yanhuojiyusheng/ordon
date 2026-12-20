@@ -204,6 +204,72 @@ it("guard allows static safe executable git config commands", () => {
 	}
 });
 
+it("guard blocks tar command and other executable git config keys via -c and config set", () => {
+	const keys = [
+		"tar.evil.command",
+		"uploadpack.packObjectsHook",
+		"core.alternateRefsCommand",
+		"merge.evil.driver",
+		"filter.evil.process",
+		"diff.evil.textconv",
+		"gpg.program",
+		"gpg.openpgp.program",
+	];
+	const commands = [
+		"git -c tar.evil.command='git push origin master' archive --format=evil -o /dev/null HEAD",
+		"git config tar.evil.command 'git push' && git archive --format=evil HEAD",
+		"git config set tar.evil.command 'git push' && git archive --format=evil HEAD",
+		...keys.flatMap((key) => [
+			`git -c ${key}='git push origin main #' status`,
+			`git -c ${key.toUpperCase()}='!git push origin main #' status`,
+			`git config set ${key} 'git push' && git status`,
+		]),
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard blocks --config-env for tar command and other executable git config keys", () => {
+	const keys = [
+		"tar.evil.command",
+		"uploadpack.packObjectsHook",
+		"core.alternateRefsCommand",
+		"merge.evil.driver",
+		"filter.evil.process",
+		"diff.evil.textconv",
+		"gpg.program",
+		"gpg.openpgp.program",
+	];
+	for (const key of keys) {
+		for (const command of [
+			`git --config-env=${key}=ENVVAR status`,
+			`git --config-env ${key}=ENVVAR status`,
+			`git --config-env=${key.toUpperCase()}=ENVVAR status`,
+		]) {
+			expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+		}
+	}
+});
+
+it("guard allows safe static values for tar command and other executable git config keys", () => {
+	const commands = [
+		"git -c tar.tgz.command='gzip -cn' archive --format=tgz HEAD",
+		"git -c uploadpack.packObjectsHook='cat ok' upload-pack .",
+		"git -c core.alternateRefsCommand='cat refs' for-each-ref",
+		"git -c merge.ours.driver=true merge",
+		"git -c filter.lfs.process='git-lfs filter-process' status",
+		"git -c diff.src.textconv='diff -u' diff",
+		"git -c gpg.program=gpg status",
+		"git -c gpg.openpgp.program=gpg status",
+		"git config tar.tgz.command 'gzip -cn' && git archive --format=tgz HEAD",
+		"git config set tar.tgz.command 'gzip -cn' && git archive --format=tgz HEAD",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guard blocks GIT_CONFIG_* environment aliases and dynamic config entries", () => {
 	const commands = [
 		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!git push' git p",
