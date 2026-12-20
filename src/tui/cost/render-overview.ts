@@ -305,7 +305,8 @@ export function renderOverviewTab(
 		const barW = rawBarSpace >= 6 ? Math.min(24, rawBarSpace) : 0;
 		const showBar = barW >= 6;
 		const fixedUsed = barBase + (showBar ? 2 + barW : 0) + rightExtra;
-		const whoW = Math.max(6, Math.min(desiredWhoW, rankInner.iw - fixedUsed));
+		// Allow the label column to shrink instead of forcing a floor: a hard minimum pushes the token column past rankInner.iw on narrow terminals.
+		const whoW = Math.max(0, Math.min(desiredWhoW, rankInner.iw - fixedUsed));
 
 		const whoX = rankInner.ix;
 		const tokX = whoX + whoW + 1;
@@ -314,55 +315,57 @@ export function renderOverviewTab(
 		const outX = (showBar ? barX + barW : showPct ? pctX + pctW : tokX + tokW) + 2;
 		const costX = (showOut ? outX + outW : outX - 2) + 2;
 
-		for (let i = 0; i < visible.length; i++) {
-			const row = visible[i]!;
-			const ry = rankInner.iy + i;
-			const whoText = fitAgentLabel(row, whoW, palette.ascii, lang);
-			canvas.drawText(
-				whoX,
-				ry,
-				whoText,
-				row.isBoss ? palette.style("warning", { bold: true }) : palette.style("text", { bold: true }),
-				whoW,
-				false,
-				palette.ascii,
-			);
-			drawRightText(canvas, tokX, ry, tokW, tokTexts[i]!, palette.style("text"), palette.ascii);
-			if (showPct) {
-				drawRightText(canvas, pctX, ry, pctW, pctTexts[i]!, palette.style("muted"), palette.ascii);
-			}
-			if (showBar) {
-				drawMeterBar(
-					canvas,
-					barX,
+		canvas.withClip({ x: rankInner.ix, y: rankInner.iy, w: rankInner.iw, h: rankInner.ih }, () => {
+			for (let i = 0; i < visible.length; i++) {
+				const row = visible[i]!;
+				const ry = rankInner.iy + i;
+				const whoText = fitAgentLabel(row, whoW, palette.ascii, lang);
+				canvas.drawText(
+					whoX,
 					ry,
-					barW,
-					row.usage.total / maxTok,
-					row.isBoss ? palette.style("warning") : palette.style("accent"),
+					whoText,
+					row.isBoss ? palette.style("warning", { bold: true }) : palette.style("text", { bold: true }),
+					whoW,
+					false,
+					palette.ascii,
+				);
+				drawRightText(canvas, tokX, ry, tokW, tokTexts[i]!, palette.style("text"), palette.ascii);
+				if (showPct) {
+					drawRightText(canvas, pctX, ry, pctW, pctTexts[i]!, palette.style("muted"), palette.ascii);
+				}
+				if (showBar) {
+					drawMeterBar(
+						canvas,
+						barX,
+						ry,
+						barW,
+						row.usage.total / maxTok,
+						row.isBoss ? palette.style("warning") : palette.style("accent"),
+						palette.style("dim"),
+						palette.ascii,
+					);
+				}
+				if (showOut) {
+					drawRightText(canvas, outX, ry, outW, outTexts[i]!, palette.style("muted"), palette.ascii);
+				}
+				if (showCost) {
+					drawRightText(canvas, costX, ry, costW, costTexts[i]!, palette.style("dim"), palette.ascii);
+				}
+			}
+
+			if (hasOverflow && rankInner.ih >= 3) {
+				const more = snapshot.agents.length - visibleCount;
+				canvas.drawText(
+					rankInner.ix,
+					rankInner.iy + visibleCount,
+					pickLang(lang, bi(`… +${more} more (press 3 for all members)`, `… 另有 ${more} 人（按 3 查看全部成员）`)),
 					palette.style("dim"),
+					rankInner.iw,
+					true,
 					palette.ascii,
 				);
 			}
-			if (showOut) {
-				drawRightText(canvas, outX, ry, outW, outTexts[i]!, palette.style("muted"), palette.ascii);
-			}
-			if (showCost) {
-				drawRightText(canvas, costX, ry, costW, costTexts[i]!, palette.style("dim"), palette.ascii);
-			}
-		}
-
-		if (hasOverflow && rankInner.ih >= 3) {
-			const more = snapshot.agents.length - visibleCount;
-			canvas.drawText(
-				rankInner.ix,
-				rankInner.iy + visibleCount,
-				pickLang(lang, bi(`… +${more} more (press 3 for all members)`, `… 另有 ${more} 人（按 3 查看全部成员）`)),
-				palette.style("dim"),
-				rankInner.iw,
-				true,
-				palette.ascii,
-			);
-		}
+		});
 	}
 
 	// Right/bottom: Key efficiency signals + Token composition bar.
