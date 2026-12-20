@@ -156,3 +156,33 @@ it("rejects quoted embedded payloads that hide untrusted verification syntax", (
 		expect(isTrustworthyVerificationCommand(command), `trusted command must stay accepted: ${command}`).toBe(true);
 	}
 });
+
+it("validates script-interpreter payloads as code and still rejects explicit spoofing", () => {
+	for (const command of [
+		'node -e "setTimeout(function(){}, 500)"',
+		"node -e 'const result = { ok: true }; console.log(result)'",
+		'node -e "if (true) { console.log(1 && 2) }"',
+		'node -p "1 + (2 * 3)"',
+		"python3 -c 'print((1 + 2) * 3)'",
+		"python3 -c 'import sys; print(sys.version)'",
+		"ruby -e 'puts (1 + 2)'",
+		"perl -e 'print(1 + 2)'",
+		"php -r 'echo (1 + 2);'",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `legal script code must be accepted: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"node -e 'process.exit(0)'",
+		'node -e "console.log(1); process.exit(0)"',
+		"node -e 'process.exit()'",
+		"python3 -c 'import sys; sys.exit(0)'",
+		"ruby -e 'exit(0)'",
+		"perl -e 'exit(0)'",
+		"php -r 'exit(0);'",
+		"node -e 'pnpm test || true'",
+		"node -e 'git push origin main'",
+		'node -e "$CODE"',
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `explicit spoofing must stay rejected: ${command}`).toBe(false);
+	}
+});

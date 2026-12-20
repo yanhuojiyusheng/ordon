@@ -462,6 +462,19 @@ function hasDynamicShellExpansion(command: string): boolean {
 	return !words || words.some((word) => word.dynamic);
 }
 
+/** Explicit exit/swallow patterns that can mask a failing script-interpreter check. */
+const INTERPRETER_SPOOF_RE =
+	/\b(?:process|sys|os)\._?exit\s*\(\s*(?:0\s*)?\)|\bprocess\.exitCode\s*=\s*0\b|\bexit\s*!?\s*\(\s*(?:0\s*)?\)|(?:\|\||;)\s*(?:true\b|:)/i;
+
+/** Script-interpreter payloads are code, not shell syntax: only explicit spoofing/dynamic or push payloads are rejected. */
+function isTrustedInterpreterPayload(payload: string): boolean {
+	const trimmed = payload.trim();
+	if (!trimmed) return false;
+	if (containsGitPushCommand(trimmed)) return false;
+	if (INTERPRETER_SPOOF_RE.test(trimmed)) return false;
+	return true;
+}
+
 function isTrustedEmbeddedPayload(payload: string, depth: number): boolean {
 	if (depth >= MAX_EMBEDDED_PAYLOAD_DEPTH) return false;
 	const trimmed = payload.trim();
@@ -501,19 +514,19 @@ function isTrustedCommandWords(words: readonly VerificationShellWord[], depth: n
 	if (base === "deno" && rest[0]?.value === "eval") {
 		const payloadWord = rest.slice(1).find((word) => !word.value.startsWith("-"));
 		if (!payloadWord || payloadWord.dynamic) return false;
-		return isTrustedEmbeddedPayload(payloadWord.value, depth);
+		return isTrustedInterpreterPayload(payloadWord.value);
 	}
 	const interpreterSpec = interpreterPayloadSpec(base);
 	if (interpreterSpec) {
 		const payloadWord = findInterpreterPayload(rest, interpreterSpec);
 		if (payloadWord === "none") return true;
 		if (!payloadWord || payloadWord.dynamic) return false;
-		return isTrustedEmbeddedPayload(payloadWord.value, depth);
+		return isTrustedInterpreterPayload(payloadWord.value);
 	}
 	return true;
 }
 
-/** True when `command` or any embedded shell/eval/interpreter payload it runs is a trusted verification command. */
+/** True when `command` or any embedded shell/eval payload it runs is a trusted verification command, with script interpreters checked as code. */
 function isTrustworthyVerificationCommandAtDepth(raw: string, depth: number): boolean {
 	const trimmed = raw.trim();
 	if (!trimmed || trimmed.length > 500) return false;
