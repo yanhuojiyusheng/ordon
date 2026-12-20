@@ -264,10 +264,10 @@ const WRAPPER_OPTS_WITH_VALUE: Record<string, ReadonlySet<string>> = {
 const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
 
 /**
- * Short-option cluster that hands a shell its payload (`-c`, and combined forms such as `-lc`/`-cl`): the next word is a command
- * line, not an operand. Long options (`--noprofile`) never match because of the leading dash.
+ * Short-option cluster that hands a shell its payload (`-c`, `+c`, and combined forms such as `-lc`/`-cl`/`+lc`/`+Oc`): the next
+ * word is a command line, not an operand. Long options (`--noprofile`) never match because of the leading sign.
  */
-const SHELL_COMMAND_FLAG = /^-[a-zA-Z]*c[a-zA-Z]*$/;
+const SHELL_COMMAND_FLAG = /^[+-][A-Za-z]*c[A-Za-z]*$/;
 
 /** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`); the value is not a script. */
 const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt"]);
@@ -730,6 +730,25 @@ function braceExpansionEnd(text: string, start: number): number {
 	return braces === 0 ? j - 1 : -1;
 }
 
+/**
+ * End index of an unquoted `$IFS` / `${IFS}` / `${IFS%…}` expansion at `start`, or -1 when the expansion does not expand the
+ * default whitespace separator variable (so `${IFS_CHECK}` and `$IFS_CHECK` stay ordinary words).
+ */
+function ifsExpansionEnd(segment: string, start: number): number {
+	const next = segment[start + 1];
+	if (next === "{") {
+		const end = braceExpansionEnd(segment, start);
+		if (end < 0) return -1;
+		const inner = segment.slice(start + 2, end);
+		return /^IFS(?![A-Za-z0-9_])/.test(inner) ? end : -1;
+	}
+	if (segment.startsWith("IFS", start + 1)) {
+		const after = segment[start + 4];
+		if (after === undefined || !/[A-Za-z0-9_]/.test(after)) return start + 3;
+	}
+	return -1;
+}
+
 /** Index of the last character of a bare `$NAME` / `$9` / `$?` variable reference starting at `$`, or -1 if none. */
 function variableReferenceEnd(text: string, start: number): number {
 	const first = text[start + 1];
@@ -814,17 +833,18 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 		// Fold fragments (st${x}ash), retaining a standalone expansion as an empty word.
 		// Value-taking options consume the slot. At command and flag positions it may disappear.
 		if (ch === "$") {
+			// Unquoted `${IFS}` / `$IFS` (and simple slice forms like `${IFS%?}` / `${IFS:0:1}`) expands to whitespace and
+			// splits words in a real shell (`git${IFS}stash` runs `git stash`), so it is a word separator here instead of
+			// folding into the surrounding word. Single-quoted text stays literal (handled in the quote === 1 branch above);
+			// double-quoted text does not field-split. `${IFS_CHECK}` / `$IFS_CHECK` are ordinary variables and keep folding.
+			const ifsEnd = ifsExpansionEnd(segment, i);
+			if (ifsEnd >= 0) {
+				finishWord();
+				i = ifsEnd;
+				continue;
+			}
 			const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 			if (end >= 0) {
-				const expansion = segment.slice(i, end + 1);
-				// Unquoted `${IFS}` / `$IFS` expands to whitespace and splits words in a real shell (`git${IFS}stash` runs
-				// `git stash`), so it is a word separator here instead of folding into the surrounding word. Single-quoted
-				// text stays literal (handled in the quote === 1 branch above); double-quoted text does not field-split.
-				if (expansion === "${IFS}" || expansion === "$IFS") {
-					finishWord();
-					i = end;
-					continue;
-				}
 				unquotedExpansion = true;
 				i = end;
 				continue;

@@ -85,6 +85,11 @@ it("worktree-guard: unquoted `${IFS}` and `$IFS` split words for stash, dep-inst
 		"git$IFS\"stash\"",
 		"npx${IFS}-c${IFS}'git stash'",
 		"env${IFS}git${IFS}stash",
+		// `${IFS%…}` / `${IFS:0:…}` still expand to the whitespace separator and word-split.
+		"git${IFS%?}stash",
+		"git${IFS:0:1}stash",
+		"git${IFS%?}stash pop",
+		"bash -c 'git${IFS%?}stash'",
 	];
 	for (const command of stashCommands) {
 		expect(containsGitStashCommand(command), `stash must block: ${command}`).toBe(true);
@@ -96,6 +101,8 @@ it("worktree-guard: unquoted `${IFS}` and `$IFS` split words for stash, dep-inst
 		"pnpm$IFS'add'${IFS}left-pad",
 		"yarn${IFS}add${IFS}left-pad",
 		"npx${IFS}-c${IFS}'pnpm install'",
+		"pnpm${IFS%?}install",
+		"npm${IFS:0:1}install",
 	];
 	for (const command of installCommands) {
 		expect(containsWorktreeDepInstallCommand(command), `dep install must block: ${command}`).toBe(true);
@@ -106,6 +113,7 @@ it("worktree-guard: unquoted `${IFS}` and `$IFS` split words for stash, dep-inst
 		"ln$IFS'-s'$IFS'/repo/node_modules'$IFS'node_modules'",
 		"ln -s /repo/node_modules${IFS}node_modules",
 		"npx${IFS}-c${IFS}'ln -s /repo/node_modules node_modules'",
+		"ln${IFS%?}-s${IFS:0:1}/repo/node_modules${IFS%?}node_modules",
 	];
 	for (const command of symlinkCommands) {
 		expect(containsWorktreeNodeModulesSymlinkCommand(command), `symlink must block: ${command}`).toBe(true);
@@ -121,6 +129,14 @@ it("worktree-guard: unquoted `${IFS}` and `$IFS` split words for stash, dep-inst
 		"git status${IFS}--short",
 		"pnpm test",
 		"ln -s /tmp/build /tmp/out",
+		// Single-quoted slice forms stay literal too.
+		"'git${IFS%?}stash'",
+		"echo 'pnpm${IFS:0:1}install'",
+		// Variable names that merely start with `IFS` are ordinary words, not word separators.
+		"echo 'git${IFS_CHECK}stash'",
+		"echo git${IFS_CHECK}stash",
+		"echo git$IFS_CHECKstash",
+		"echo git$IFS%?stash",
 	];
 	for (const command of safeLiteral) {
 		expect(containsGitStashCommand(command), `stash safe control: ${command}`).toBe(false);
