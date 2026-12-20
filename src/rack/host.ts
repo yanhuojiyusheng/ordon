@@ -885,6 +885,8 @@ export class RackProcess {
 			throw new Error(hintCannotStart(this.name, this.environmentFailure, this.lang));
 		}
 		const entry = this.entryOverride ?? (source ? join(dir, "rack.ts") : join(dir, "rack.js"));
+		// A new generation starts with an empty inbound buffer: no partial frame left over from a dead process may be glued onto its first reply.
+		this.buffer = "";
 		const child = spawn(this.execPath, ["--experimental-strip-types", "--no-warnings", entry], {
 			cwd: this.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
@@ -904,9 +906,13 @@ export class RackProcess {
 		this.resetRpcOwners();
 		let stderrTail = "";
 		child.stdout?.setEncoding("utf8");
-		child.stdout?.on("data", (chunk: string) => this.ingest(chunk));
+		child.stdout?.on("data", (chunk: string) => {
+			if (this.child !== child) return;
+			this.ingest(chunk);
+		});
 		child.stderr?.setEncoding("utf8");
 		child.stderr?.on("data", (chunk: string) => {
+			if (this.child !== child) return;
 			if (process.env.PI_STEWARD_DEBUG) process.stderr.write(chunk);
 			stderrTail += chunk;
 			if (stderrTail.length > DEFAULT_MAX_DETAIL_CHARS) {
@@ -937,6 +943,7 @@ export class RackProcess {
 		const settle = (code: number | null, signal: NodeJS.Signals | null) => {
 			if (settled) return;
 			settled = true;
+			this.destroyChildStreams(child);
 			// Only the exit of "the current" process triggers cleanup; otherwise a freshly respawned process would be hit by mistake.
 			if (this.child !== child) return;
 			if (this.disposed) return;
@@ -1685,6 +1692,17 @@ export class RackProcess {
 		this.spawned.clear();
 	}
 
+	/** Safely close a child's stdout/stderr pipes so late buffered bytes from an old generation cannot reach the host. */
+	private destroyChildStreams(child: ChildProcess | undefined): void {
+		for (const stream of [child?.stdout, child?.stderr]) {
+			try {
+				stream?.destroy();
+			} catch {
+				// Ignore errors from pipes that are already closed or destroyed.
+			}
+		}
+	}
+
 	/** Force-kill the child process and its process group (on POSIX a negative PID reaps grandchildren, so no orphan bash lingers inside the worktree). */
 	private killChildTree(child: ChildProcess | undefined): void {
 		if (!child) return;
@@ -1714,6 +1732,7 @@ export class RackProcess {
 		this.resetRpcOwners();
 		this.failAll(`rack ${this.name} killed`);
 		this.killChildTree(child);
+		this.destroyChildStreams(child);
 	}
 
 	/**
@@ -1761,6 +1780,7 @@ export class RackProcess {
 					});
 
 		this.killChildTree(child);
+		this.destroyChildStreams(child);
 		this.fireCrash(reason, alive);
 		if (!this.disposed && !this.environmentFailure) {
 			void exited.then(() => {
@@ -1801,6 +1821,7 @@ export class RackProcess {
 			}
 		} finally {
 			this.child = undefined;
+			this.destroyChildStreams(child);
 			this.resetStdinBacklog();
 			this.resetRpcOwners();
 		}
