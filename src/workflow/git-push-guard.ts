@@ -43,10 +43,12 @@ const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d
 /** Shell control keywords that can precede the command word in a segment (`then git push`, `do ...`, `! git push`). */
 const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")"]);
 const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
-/** Internal marker for a backslash-escaped `$`: shell-literal text, never a positional expansion. */
+/** Internal marker for a backslash-escaped `$` already resolved by an outer shell: literal `$` for a nested command string. */
 const ESCAPED_DOLLAR_MARK = "\u0001";
 /** Internal marker for a `$` inside single quotes: shell-literal text that must never be expanded. */
 const SINGLE_QUOTED_DOLLAR_MARK = "\u0002";
+/** Internal marker for a literal backslash-escaped `$` carried in command text: keep the escape in a nested command string. */
+const LITERAL_ESCAPED_DOLLAR_MARK = "\u0003";
 /** Internal marker for a process substitution (`<(cmd)` / `>(cmd)`): it yields a stream, not command text. */
 const PROCESS_SUBSTITUTION_MARK = "\u0004";
 /** Internal marker for an unknown word supplied by `xargs` stdin or an `-I` placeholder. */
@@ -570,6 +572,63 @@ function isShellExecutable(word: string): boolean {
 	return SHELL_EXECUTABLES.has(commandBasename(word));
 }
 
+/** Whether a token is PowerShell (`pwsh`, `pwsh.exe`, `powershell`, `powershell.exe`, with optional path). */
+function isPwshExecutable(word: string): boolean {
+	const base = commandBasename(word);
+	return base === "pwsh" || base === "powershell";
+}
+
+/** PowerShell `-Command` (case-insensitive prefix `-c`..`-command`). */
+function isPwshCommandOption(option: string): boolean {
+	return option.length >= 1 && "command".startsWith(option);
+}
+
+/** PowerShell value-taking options (`-ExecutionPolicy`, `-WindowStyle`, `-WorkingDirectory`, ...), case-insensitive prefixes. */
+function isPwshValueOption(option: string): boolean {
+	return (
+		option === "ep" ||
+		(option.length >= 2 && "executionpolicy".startsWith(option)) ||
+		option === "w" ||
+		(option.length >= 2 && "windowstyle".startsWith(option)) ||
+		option === "wd" ||
+		(option.length >= 2 && "workingdirectory".startsWith(option)) ||
+		(option.length >= 6 && "configurationname".startsWith(option)) ||
+		option === "if" ||
+		(option.length >= 3 && "inputformat".startsWith(option)) ||
+		option === "o" ||
+		option === "of" ||
+		(option.length >= 3 && "outputformat".startsWith(option)) ||
+		(option.length >= 3 && "settingsfile".startsWith(option)) ||
+		option === "cus" ||
+		(option.length >= 4 && "custompipename".startsWith(option)) ||
+		(option.length >= 1 && "version".startsWith(option)) ||
+		(option.length >= 2 && "psconsolefile".startsWith(option))
+	);
+}
+
+/**
+ * Whether `pwsh`/`powershell` reads its command payload from stdin (`-Command -` / `-c -`), hiding any payload from
+ * static inspection; such invocations fail closed.
+ */
+function pwshReadsCommandFromStdin(rest: readonly string[]): boolean {
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i]!;
+		if (word === "--") return false;
+		if (!word.startsWith("-") || word === "-") return false;
+		const body = word.slice(1);
+		const colon = body.indexOf(":");
+		const option = (colon >= 0 ? body.slice(0, colon) : body).toLowerCase();
+		const attached = colon >= 0 ? body.slice(colon + 1) : undefined;
+		if (isPwshCommandOption(option)) {
+			if (attached !== undefined) return attached.trim() === "-";
+			return rest[i + 1] === "-";
+		}
+		if (option.length >= 1 && "file".startsWith(option)) return false;
+		if (isPwshValueOption(option) && attached === undefined) i += 1;
+	}
+	return false;
+}
+
 /** Whether a token looks like the `-c`/`+c` flag or a combined short flag containing `c` (e.g. `-lc`, `+lc`). */
 function isDashCFlag(token: string): boolean {
 	return /^[+-][A-Za-z]*c[A-Za-z]*$/.test(token);
@@ -784,7 +843,7 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 	const quotedStar = joinShellTokens([positional.join(" ")]);
 	// A backslash-escaped `$` and any `$` inside single quotes are shell-literal text, never positional parameters
 	// (single-quoted `git \$1`, double-quoted `git \$1`, or `bash -c "git '$1'"`).
-	const masked = maskSingleQuotedDollars(command).replace(/\\\$/g, ESCAPED_DOLLAR_MARK);
+	const masked = maskSingleQuotedDollars(command).replace(/\\\$/g, LITERAL_ESCAPED_DOLLAR_MARK);
 	let expanded = masked
 		.replace(/"\$\{?@\}?"/g, () => quotedAll)
 		.replace(/"\$\{?\*\}?"/g, () => quotedStar)
@@ -797,7 +856,11 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 		const index = Number.parseInt(digit, 10);
 		return index === 0 ? (args[0] ?? "") : (positional[index - 1] ?? "");
 	});
-	return expanded.replaceAll(SINGLE_QUOTED_DOLLAR_MARK, "$").replaceAll(ESCAPED_DOLLAR_MARK, "$");
+	return expanded
+		.replaceAll(SINGLE_QUOTED_DOLLAR_MARK, "$")
+		.replaceAll(LITERAL_ESCAPED_DOLLAR_MARK, "\\$")
+		.replace(/\u0001(?=\d)/g, "\\$")
+		.replaceAll(ESCAPED_DOLLAR_MARK, "$");
 }
 
 /** Record an inline `git -c alias.<name>=<value>` config argument; the last assignment wins. */
@@ -836,6 +899,7 @@ function gitTokensRunPush(
 	let i = 0;
 	while (i < tokens.length) {
 		const token = tokens[i]!;
+		if (token.includes(UNQUOTED_VAR_MARK)) return true;
 		if (token === "--") {
 			i += 1;
 			break;
@@ -844,10 +908,17 @@ function gitTokensRunPush(
 		const eq = token.indexOf("=");
 		const name = eq >= 0 ? token.slice(0, eq) : token;
 		if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
-			if (name === "-c") {
-				const configArg = eq >= 0 ? token.slice(eq + 1) : tokens[i + 1];
-				if (configArg !== undefined) recordInlineGitAlias(aliases, configArg);
-			}
+			const value = eq >= 0 ? token.slice(eq + 1) : tokens[i + 1];
+			if (value !== undefined && value.includes(UNQUOTED_VAR_MARK)) {
+				const unmarked = value.replaceAll(UNQUOTED_VAR_MARK, "");
+				// An expanded value could split into extra words; only an inline alias body carries its own text for the
+				// normal alias analysis below (otherwise fail closed).
+				if (name === "-c" && /^alias\.[A-Za-z][A-Za-z0-9-]*=/i.test(unmarked)) {
+					const outsideSingleQuotes = unmarked.replace(/'[^']*'/g, "");
+					if (!/[\$`]/.test(outsideSingleQuotes)) recordInlineGitAlias(aliases, unmarked);
+					else return true;
+				} else return true;
+			} else if (name === "-c" && value !== undefined) recordInlineGitAlias(aliases, value);
 			i += eq >= 0 ? 1 : 2;
 			continue;
 		}
@@ -861,7 +932,13 @@ function gitTokensRunPush(
 	}
 	const subcommand = tokens[i];
 	if (subcommand === undefined) return false;
-	if (subcommand.includes(XARGS_UNKNOWN_MARK) || subcommand.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+	if (
+		subcommand.includes(UNQUOTED_VAR_MARK) ||
+		subcommand.includes(XARGS_UNKNOWN_MARK) ||
+		subcommand.includes(PROCESS_SUBSTITUTION_MARK)
+	) {
+		return true;
+	}
 	if (subcommand.toLowerCase() === "push") return true;
 	const aliasName = subcommand.toLowerCase();
 	const aliasValue = aliases.get(aliasName);
@@ -1179,7 +1256,13 @@ function knownLauncherRunsGitPush(base: string, rest: readonly string[], depth: 
 function isPotentialInnerHead(word: string): boolean {
 	if (word.startsWith(UNQUOTED_VAR_MARK)) return true;
 	const base = commandBasename(word);
-	return base === "git" || isShellExecutable(word) || WRAPPER_NAMES.has(base) || isKnownLauncherHead(base);
+	return (
+		base === "git" ||
+		isShellExecutable(word) ||
+		isPwshExecutable(word) ||
+		WRAPPER_NAMES.has(base) ||
+		isKnownLauncherHead(base)
+	);
 }
 
 /**
@@ -1681,6 +1764,7 @@ function tokensRunGitPush(
 		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
 	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+	if (isPwshExecutable(commandWord) && pwshReadsCommandFromStdin(tokens.slice(i + 1))) return true;
 	if (isShellExecutable(commandWord)) {
 		const rest = tokens.slice(i + 1);
 		// `-c` is a flag, not a value option: the command string is the first non-option operand after

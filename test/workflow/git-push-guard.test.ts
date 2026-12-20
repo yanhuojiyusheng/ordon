@@ -484,6 +484,96 @@ it("guard blocks unquoted variable command heads with git push subcommands but a
 	}
 });
 
+it("guard fails closed on unquoted variable expansions in git subcommand and global option positions", () => {
+	for (const command of [
+		"git $SUBCMD",
+		"git $SUBCMD origin main",
+		"git ${SUBCMD} origin main",
+		'git "$SUBCMD" origin main',
+		"git -C . $X",
+		"git -C . ${X} push origin main",
+		"git --no-pager $X status",
+		"git $GLOBAL push origin main",
+		"git $GLOBAL status",
+		"git -C $DIR status",
+		'git -C "$DIR" status',
+		"git --git-dir $DIR status",
+		"git --git-dir=$DIR status",
+		"git -c $CFG status",
+		"git -c alias.foo=$V status",
+		"git --work-tree ${DIR} log",
+		"env git -C . $X",
+		"bash -c 'git -C . $X'",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"git log $BRANCH",
+		"git log ${BRANCH} --oneline",
+		'git diff "$REF"',
+		"git diff $BASE $REF",
+		"git show $COMMIT",
+		"git status $MY_BIN",
+		"git commit -m \"$MSG\"",
+		"git -C . log $BRANCH",
+		'git -C . diff "$REF"',
+		'git -c core.quotepath=false diff "$REF"',
+		"git pushx $BRANCH",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard fails closed on pwsh/powershell -Command - / -c - stdin payloads", () => {
+	for (const command of [
+		"pwsh -Command -",
+		"pwsh -command -",
+		"pwsh -c -",
+		"pwsh -C -",
+		"pwsh -co -",
+		"pwsh -com -",
+		"pwsh.exe -Command -",
+		"powershell -Command -",
+		"powershell.exe -c -",
+		"/usr/bin/pwsh -Command -",
+		"pwsh -NoProfile -Command -",
+		"pwsh -NoExit -NoLogo -NonInteractive -c -",
+		"pwsh -ExecutionPolicy Bypass -Command -",
+		"powershell -ExecutionPolicy Bypass -c -",
+		"pwsh -WindowStyle Hidden -Command -",
+		"pwsh -WorkingDirectory /tmp -Command -",
+		"pwsh -Version 7.4 -Command -",
+		"pwsh -PSConsoleFile x.psc1 -Command -",
+		"pwsh -Command:-",
+		"pwsh -Command '-'",
+		'pwsh -Command "-"',
+		"echo 'git push' | pwsh -Command -",
+		"pwsh -Command 'git push origin main'",
+		"printf 'git push' | powershell.exe -c -",
+		"env pwsh -Command -",
+		"sudo pwsh -Command -",
+		"bash -c 'pwsh -Command -'",
+		"flock /tmp/lock pwsh -Command -",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"pwsh -Command 'git status'",
+		"pwsh -Command 'echo git push'",
+		"pwsh -NoProfile -Command 'pnpm test'",
+		"powershell -ExecutionPolicy Bypass -Command 'pnpm test'",
+		"pwsh -Command -NotACommand",
+		"pwsh -c -NoProfile",
+		"pwsh -File script.ps1",
+		"pwsh -File script.ps1 -Command -",
+		"pwsh script.ps1 -Command -",
+		"pwsh -NoProfile",
+		"pwsh -WorkingDirectory /tmp -Command 'pnpm test'",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guard blocks glued npx/npm exec -c= shell payloads while accepting safe forms", () => {
 	const commands = [
 		"npx -c='git push origin main'",
