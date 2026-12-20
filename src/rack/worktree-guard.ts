@@ -938,6 +938,12 @@ interface ShellVarContext {
 	substitutions: readonly string[];
 }
 
+interface ShellInspectState {
+	cwd: string | undefined;
+	dirStack: string[];
+	vars: Map<string, string>;
+}
+
 const UNRESOLVED_PATH = "/__steward_unresolved_path__";
 
 function resolveExpansionValue(raw: string, ctx: ShellVarContext): string | undefined {
@@ -1115,12 +1121,19 @@ function inspectShellCommand(
 		ctx?: ShellVarContext,
 	) => boolean,
 	baseCwd?: string,
+	sharedState?: ShellInspectState,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
-	const shellVars = new Map<string, string>();
-	const dirStack: string[] = [];
-	let cwd = baseCwd;
+	const shellState: ShellInspectState = sharedState ?? {
+		cwd: baseCwd,
+		dirStack: [],
+		vars: new Map<string, string>(),
+	};
+	const shellVars = shellState.vars;
+	const dirStack = shellState.dirStack;
+	let cwd = shellState.cwd;
+	const handledSubstitutions = new Set<number>();
 	for (const segment of segments) {
 		const variants = tokenizeSegment(segment);
 		updateShellVarsFromSegment(variants[0] ?? [], shellVars, substitutions);
@@ -1165,6 +1178,36 @@ function inspectShellCommand(
 				}
 				if (cmd === "pushd") dirStack.push(cwd ?? CWD_UNKNOWN);
 				cwd = nextCwd;
+				continue;
+			}
+			if (cmd === "eval" && depth < 4) {
+				const ctx: ShellVarContext = { vars: shellVars, substitutions };
+				let unresolved = false;
+				const parts: string[] = [];
+				for (let i = 0; i < rest.length; i++) {
+					const word = raw?.[i];
+					const resolved = resolveWordText(word, rest[i] ?? "", ctx);
+					if (resolved === undefined) {
+						unresolved = true;
+						parts.push(rest[i] ?? "");
+						for (const expansion of word?.expansions ?? []) {
+							const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+							if (!sub) continue;
+							const idx = Number(sub[1]);
+							if (handledSubstitutions.has(idx)) continue;
+							handledSubstitutions.add(idx);
+							const inner = substitutions[idx];
+							if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd)) return true;
+						}
+					} else {
+						parts.push(resolved);
+					}
+				}
+				const payload = parts.join(" ");
+				shellState.cwd = unresolved ? CWD_UNKNOWN : cwd;
+				if (inspectShellCommand(payload, depth + 1, matcher, shellState.cwd, shellState)) return true;
+				if (unresolved) shellState.cwd = CWD_UNKNOWN;
+				cwd = shellState.cwd;
 				continue;
 			}
 			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
@@ -1226,9 +1269,11 @@ function inspectShellCommand(
 			}
 		}
 	}
-	for (const sub of substitutions) {
-		if (inspectShellCommand(sub, depth + 1, matcher, cwd)) return true;
+	for (let i = 0; i < substitutions.length; i++) {
+		if (handledSubstitutions.has(i)) continue;
+		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd)) return true;
 	}
+	shellState.cwd = cwd;
 	return false;
 }
 

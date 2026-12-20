@@ -149,6 +149,39 @@ describe("worktree-guard: popd with arguments fails closed", () => {
 	});
 });
 
+describe("worktree-guard: eval current-shell state changes", () => {
+	it("propagates cd/assignments from eval and fails closed on unresolved eval payloads", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`eval cd "${repo}"; touch PWNED`,
+			`eval cd "${repo}" && touch PWNED`,
+			`eval "cd \\"${repo}\\"" && touch PWNED`,
+			`eval "$UNKNOWN" && touch PWNED`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected eval write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`eval "echo hi"`,
+			`eval cd src && touch a.ts`,
+			`eval "$UNKNOWN" && ls`,
+			`eval "$(unknown)" && ls`,
+			`eval "OUT=dist/a.js"; cp src/a.ts "$OUT"`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe eval allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: variable-expanded cross-worktree writes", () => {
 	it("blocks resolved/unresolved variable paths and nested positional writes without breaking own-worktree variables", () => {
 		const { repo, ownWt } = createWorktreeFixture();
