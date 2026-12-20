@@ -12,6 +12,7 @@ import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { handleWorkflowActionForHost, onWorkflowTaskDeliveredForHost, type WorkflowEngineHooks } from "../../src/workflow/graph-engine.ts";
 import { compileWorkflowGraph } from "../../src/workflow/graph-model.ts";
 import { mutateWorkflowLedger, readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 
@@ -480,6 +481,60 @@ it("compiler refusals surface through the tool, diamond joins never deadlock, li
 	expect(history.some((h) => h.id === wfId && h.status === "cancelled")).toBe(true);
 	expect(history.some((h) => h.id === deptWf.workflowId && h.status === "cancelled")).toBe(true);
 	expect(existsSync(paths.workflowHistory)).toBe(true);
+});
+
+it("workflow create validates parentTaskId existence and ownership before storing the graph", async () => {
+	const dir = initGitRepo("steward-wf2-parent-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "lead", codename: "Lead", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "eng", manager: "lead" });
+	hireMembers(team, paths, [{ name: "dw1", codename: "DW1", role: "worker", department: "eng" }]);
+	saveTeam(paths, team);
+	const { rt } = createHarness(dir, []);
+
+	const leadParent = await rt.createTask("lead", "Workflow parent", "boss");
+	const otherParent = await rt.createTask("w1", "Other parent", "boss");
+	const workflowsBefore = Object.keys(readWorkflowLedger(paths).workflows).length;
+
+	const missing = await rt.handleWorkflowAction("lead", {
+		action: "create",
+		parentTaskId: "t-missing-parent",
+		nodes: { step: { target: "dw1", goal: "Do step" } },
+	});
+	expect(missing.ok).toBe(false);
+	expect(missing.message).toContain("Parent task not found: t-missing-parent");
+	expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(workflowsBefore);
+
+	const cross = await rt.handleWorkflowAction("lead", {
+		action: "create",
+		parentTaskId: otherParent.taskId,
+		nodes: { step: { target: "dw1", goal: "Do step" } },
+	});
+	expect(cross.ok).toBe(false);
+	expect(cross.message).toContain("is not one of your tasks");
+	expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(workflowsBefore);
+
+	const created = await rt.handleWorkflowAction("lead", {
+		action: "create",
+		parentTaskId: leadParent.taskId,
+		nodes: { step: { target: "dw1", goal: "Do step" } },
+	});
+	expect(created.ok, created.message).toBe(true);
+	const wfId = created.workflowId!;
+	expect(readWorkflowLedger(paths).workflows[wfId]?.parentTaskId).toBe(leadParent.taskId);
+	await waitFor(() => Boolean(readWorkflowLedger(paths).workflows[wfId]?.nodes.step?.taskId));
+	const nodeTaskId = readWorkflowLedger(paths).workflows[wfId]!.nodes.step!.taskId!;
+	const nodeTask = readTaskLedger(paths).get(nodeTaskId)!;
+	expect(nodeTask.parentTaskId).toBe(leadParent.taskId);
+	expect(nodeTask.rootTaskId).toBe(leadParent.rootTaskId ?? leadParent.taskId);
+
+	const cancelled = await rt.handleWorkflowAction("lead", { action: "cancel", workflowId: wfId });
+	expect(cancelled.ok).toBe(true);
 });
 
 it("a downstream write node holds until its upstream write node merges, then starts from the merged HEAD", async () => {

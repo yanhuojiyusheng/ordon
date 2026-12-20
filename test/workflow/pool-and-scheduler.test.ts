@@ -376,6 +376,83 @@ it("update_task refreshes waitingPool dispatchSpec so claim uses the latest cont
 	for (const resolve of gates.values()) resolve();
 });
 
+it("busy-pool enqueue validates parentTaskId existence and ownership before writing a waiting row", async () => {
+	const dir = initGitRepo("steward-pool-parent-lineage-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "w1", codename: "W1", role: "worker", department: "" },
+		{ name: "lead", codename: "Lead", role: "manager", department: "" },
+	]);
+	createDepartment(team, paths, { name: "eng", manager: "lead" });
+	hireMembers(team, paths, [
+		{ name: "dw1", codename: "DW1", role: "worker", department: "eng" },
+		{ name: "dw2", codename: "DW2", role: "worker", department: "eng" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => true, onWarning: () => {} });
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	const gates = new Map<string, () => void>();
+	rt.pool.runTask = async (member) => {
+		if (member === "lead") return { status: "done", text: "ok" };
+		const activeRow = [...readTaskLedger(paths).values()].find((r) => r.target === member && r.state === "active");
+		await new Promise<void>((resolve) => {
+			gates.set(`${member}:${activeRow?.taskId ?? "x"}`, resolve);
+		});
+		return { status: "done", text: "done" };
+	};
+	const pool = await rt.handlePoolAction("lead", {
+		action: "create",
+		name: "eng-fixers",
+		role: "worker",
+		members: ["dw1", "dw2"],
+	});
+	expect(pool.ok, pool.message).toBe(true);
+
+	const leadParent = await rt.createTask("lead", "Lead parent", "boss");
+	const otherParent = await rt.createTask("w1", "Other parent", "boss");
+	const busy1 = await rt.createTask("eng-fixers", "Busy 1", "lead");
+	const busy2 = await rt.createTask("eng-fixers", "Busy 2", "lead");
+	expect(
+		await waitUntil(() => gates.has(`${busy1.target}:${busy1.taskId}`) && gates.has(`${busy2.target}:${busy2.taskId}`)),
+	).toBe(true);
+
+	const rowsBefore = readTaskLedger(paths).size;
+	let missingErr = "";
+	try {
+		await rt.createTask("eng-fixers", "Missing parent", "lead", undefined, { parentTaskId: "t-missing-parent" });
+	} catch (error) {
+		missingErr = (error as Error).message;
+	}
+	expect(missingErr).toContain("Parent task not found: t-missing-parent");
+	expect(readTaskLedger(paths).size).toBe(rowsBefore);
+
+	let crossErr = "";
+	try {
+		await rt.createTask("eng-fixers", "Cross-owner parent", "lead", undefined, { parentTaskId: otherParent.taskId });
+	} catch (error) {
+		crossErr = (error as Error).message;
+	}
+	expect(crossErr).toContain("is not one of your tasks");
+	expect(readTaskLedger(paths).size).toBe(rowsBefore);
+
+	const queued = await rt.createTask("eng-fixers", "Valid child", "lead", undefined, {
+		parentTaskId: leadParent.taskId,
+	});
+	expect(queued.waitingPool).toBe(true);
+	const queuedRec = readTaskLedger(paths).get(queued.taskId)!;
+	expect(queuedRec.parentTaskId).toBe(leadParent.taskId);
+	expect(queuedRec.rootTaskId).toBe(leadParent.rootTaskId ?? leadParent.taskId);
+
+	for (const resolve of gates.values()) resolve();
+});
+
 it("pool remove refuses clearing the last member while waitingPool tasks remain", async () => {
 	const dir = initGitRepo("steward-pool-remove-wait-");
 	const paths = stewardPaths(dir);

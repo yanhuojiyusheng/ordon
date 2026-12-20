@@ -57,6 +57,7 @@ import { clipText, makeTaskId, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type { AssignedTaskRecord, FinishTaskResult, ReworkTaskResult, RuntimeHost, TalkResult } from "./runtime-types.js";
 import { readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
+import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { formatDeliverWorktreeDiffDetailed, isDepartmentWorktree, isScratchWorktree } from "./worktree.js";
 
 const MAX_UPSTREAM_SUMMARY_CHARS = 400;
@@ -1480,6 +1481,15 @@ export async function handleWorkflowActionForHost(
 			return fail(`Refused: ${(error as Error).message}`);
 		}
 		const wfId = makeWorkflowId();
+		const explicitParentTaskId = params.parentTaskId?.trim() || undefined;
+		if (explicitParentTaskId) {
+			try {
+				// Workflow creation only attaches an explicitly named parent; validate existence and ownership with the same rules as direct dispatch.
+				resolveTaskLineageForHost(host, wfId, actor, true, explicitParentTaskId, host.assignedTasks);
+			} catch (error) {
+				return fail(`Refused: ${(error as Error).message}`);
+			}
+		}
 		const name = params.name?.trim() ? clipText(redactCommandSecrets(params.name.trim()), MAX_WORKFLOW_NAME_CHARS, "…") : undefined;
 		const wf: GraphWorkflowRecord = {
 			version: 2,
@@ -1487,7 +1497,7 @@ export async function handleWorkflowActionForHost(
 			...(name ? { name } : {}),
 			owner: scope.owner,
 			ownerDepartment: scope.ownerDepartment,
-			...(params.parentTaskId?.trim() ? { parentTaskId: params.parentTaskId.trim() } : {}),
+			...(explicitParentTaskId ? { parentTaskId: explicitParentTaskId } : {}),
 			status: "active",
 			nodes: compiled.nodes,
 			nodeOrder: compiled.nodeOrder,

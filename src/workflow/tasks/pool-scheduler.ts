@@ -32,7 +32,7 @@ import {
 	type TaskDispatchSpec,
 } from "../task-deps.js";
 import { bumpTaskStateRevision, readTaskLedger } from "../task-store.js";
-import { validateTaskDependencyLinks, type DependencyHistoryMap } from "./dispatch.js";
+import { resolveTaskLineageForHost, validateTaskDependencyLinks, type DependencyHistoryMap } from "./dispatch.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
 export interface PoolActionResult {
@@ -600,10 +600,6 @@ export function enqueueWaitingPoolTaskForHost(
 		...(input.brief?.writeScope?.length ? { writeScope: [...input.brief.writeScope] } : {}),
 	};
 
-	const parentTaskId = input.brief?.parentTaskId?.trim() || undefined;
-	const parentRec = parentTaskId ? host.assignedTasks.get(parentTaskId) : undefined;
-	const rootTaskId = parentRec?.rootTaskId ?? parentRec?.taskId;
-
 	const record: AssignedTaskRecord = {
 		taskId,
 		target: `pool:${input.pool.name}`,
@@ -616,8 +612,6 @@ export function enqueueWaitingPoolTaskForHost(
 		...(assignerDepartment ? { assignerDepartment } : {}),
 		...(input.actorGeneration !== undefined ? { assignerGeneration: input.actorGeneration } : {}),
 		...(input.brief?.title !== undefined ? { title: input.brief.title } : {}),
-		...(parentTaskId ? { parentTaskId } : {}),
-		...(rootTaskId ? { rootTaskId } : {}),
 		...(reviewOf ? { reviewOf } : {}),
 		...(input.reviewOfVersion !== undefined ? { reviewOfVersion: input.reviewOfVersion } : {}),
 		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
@@ -640,6 +634,16 @@ export function enqueueWaitingPoolTaskForHost(
 	let queuePos = 1;
 	hooks.mutateAssignedTasks(
 		(tasks, markDirty) => {
+			const lineage = resolveTaskLineageForHost(
+				host,
+				taskId,
+				assigner,
+				input.sender === "user" && !input.assigner,
+				input.brief?.parentTaskId,
+				tasks,
+			);
+			if (lineage.parentTaskId) record.parentTaskId = lineage.parentTaskId;
+			record.rootTaskId = lineage.rootTaskId;
 			if (normalizedDeps && normalizedDeps.length > 0) {
 				validateTaskDependencyLinks({
 					taskId,
