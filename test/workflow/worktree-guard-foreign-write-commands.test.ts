@@ -1119,3 +1119,66 @@ describe("worktree-guard: GNU getopt_long prefixes for iconv/shuf/uniq/csplit/mk
 		}
 	});
 });
+
+describe("worktree-guard: patch output and reject-file targets", () => {
+	it("blocks foreign/unresolved -o/--output and -r/--reject-file paths while allowing local paths", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`patch -o "${repo}/out.txt" -p1`,
+			`patch --output "${repo}/out.txt" -p1`,
+			`patch --output="${repo}/out.txt" -p1`,
+			`patch --out "${repo}/out.txt" -p1`,
+			`patch --out="${repo}/out.txt" -p1`,
+			`patch -o"${repo}/out.txt" -p1`,
+			`patch -p0o "${repo}/out.txt" -p1`,
+			`patch -Np0o "${repo}/out.txt" -p1`,
+			`patch -p0o"${repo}/out.txt" -p1`,
+			`patch -r "${repo}/out.rej" -p1`,
+			`patch --reject-file "${repo}/out.rej" -p1`,
+			`patch --reject-file="${repo}/out.rej" -p1`,
+			`patch --rej "${repo}/out.rej" -p1`,
+			`patch --rej="${repo}/out.rej" -p1`,
+			`patch -r"${repo}/out.rej" -p1`,
+			`patch -p0r "${repo}/out.rej" -p1`,
+			`X="${repo}/out.txt"; patch -o "$X" -p1`,
+			`patch -o $UNKNOWN -p1`,
+			`patch --out=$UNKNOWN -p1`,
+			`patch -r "$UNKNOWN" -p1`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected patch foreign output block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`patch -o out.txt -p1`,
+			`patch --output out.txt -p1`,
+			`patch --output=out.txt -p1`,
+			`patch --out out.txt -p1`,
+			`patch --out=out.txt -p1`,
+			`patch -p0o out.txt -p1`,
+			`patch -p0oout.txt -p1`,
+			`patch -r out.rej -p1`,
+			`patch --reject-file out.rej -p1`,
+			`patch --reject-file=out.rej -p1`,
+			`patch --rej out.rej -p1`,
+			`patch --rej=out.rej -p1`,
+			`patch -p0r out.rej -p1`,
+			`patch -o out.txt -r out.rej -p1`,
+			`patch --reject-format=unified -o out.txt -p1`,
+			`patch -o "${ownWt}/out.txt" -p1`,
+			`patch -r "${ownWt}/out.rej" -p1`,
+			`patch -o /dev/null -p1`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local patch output allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

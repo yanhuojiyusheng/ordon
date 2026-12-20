@@ -2463,16 +2463,29 @@ const SHORT_OPTIONS_WITH_ARG: Record<"copy" | "patch", ReadonlySet<string>> = {
 
 function matchShortDirOption(arg: string, cmd: "copy" | "patch"): DirOptionMatch {
 	if (!arg.startsWith("-") || arg.startsWith("--") || arg === "-") return { matched: false };
-	const flag = cmd === "copy" ? "t" : "d";
+	const flags = cmd === "copy" ? new Set(["t"]) : new Set(["d", "o", "r"]);
 	const optionsWithArg = SHORT_OPTIONS_WITH_ARG[cmd];
 	for (let i = 1; i < arg.length; i++) {
 		const opt = arg[i]!;
-		if (opt === flag) {
+		if (flags.has(opt)) {
 			const raw = arg.slice(i + 1);
 			if (!raw) return { matched: true, takesNext: true };
 			return { matched: true, value: raw.startsWith("=") ? raw.slice(1) : raw };
 		}
 		if (optionsWithArg.has(opt)) {
+			if (cmd === "patch" && opt === "p") {
+				let j = i + 1;
+				while (j < arg.length && /\d/.test(arg[j]!)) j += 1;
+				if (j === i + 1) {
+					return j === arg.length ? { matched: true, skipsNext: true } : { matched: true };
+				}
+				if (j < arg.length && (arg[j] === "d" || arg[j] === "o" || arg[j] === "r")) {
+					// Treat a numeric strip count followed by a target short option (`-p0o FILE`) as separate options.
+					i = j - 1;
+					continue;
+				}
+				return { matched: true };
+			}
 			// The rest of the cluster is this option's value; only a trailing option consumes the next argv.
 			return i === arg.length - 1 ? { matched: true, skipsNext: true } : { matched: true };
 		}
@@ -2502,12 +2515,16 @@ function checkDirOption(
 	repoRoot?: string,
 	ownWorktreesDir?: string,
 ): { matched: boolean; consumedNext: boolean; foreign: boolean } {
-	const short = matchShortDirOption(arg, cmd);
-	const opt = short.matched
-		? short
-		: cmd === "copy"
-			? matchLongOptionPrefix(arg, "--target-directory", 3) // `--t` is unambiguous for cp/mv/install/ln
-			: matchLongOptionPrefix(arg, "--directory", 4); // `--di` disambiguates from patch `--dry-run`
+	let opt = matchShortDirOption(arg, cmd);
+	if (!opt.matched) {
+		if (cmd === "copy") {
+			opt = matchLongOptionPrefix(arg, "--target-directory", 3); // `--t` is unambiguous for cp/mv/install/ln
+		} else {
+			opt = matchLongOptionPrefix(arg, "--directory", 4); // `--di` disambiguates from patch `--dry-run`
+			if (!opt.matched) opt = matchLongOptionPrefix(arg, "--output", 3); // `--o` is unambiguous for patch
+			if (!opt.matched) opt = matchLongOptionPrefix(arg, "--reject-file", 5); // `--rej` disambiguates from --reject-format
+		}
+	}
 	if (!opt.matched) return { matched: false, consumedNext: false, foreign: false };
 	if (opt.skipsNext) {
 		return { matched: true, consumedNext: nextArg !== undefined, foreign: false };
