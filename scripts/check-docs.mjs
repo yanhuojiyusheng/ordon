@@ -352,7 +352,7 @@ check("H1: the role tool table in the docs matches ROLE_TOOLS (reviewer read-onl
 	);
 	for (const role of codeRoles) {
 		const line = roleLine(role);
-		assert(line.includes('"get_task"'), `ROLE_TOOLS.${role} must include get_task`);
+		assert(line.includes('"get_wf"'), `ROLE_TOOLS.${role} must include get_wf`);
 		assert(line.includes('"plan"'), `ROLE_TOOLS.${role} must include plan`);
 		// Bidirectional exactness: the doc row must list precisely the code set, so a stale extra tool
 		// (e.g. worktree on worker, board on reviewer) is caught as well as a missing one.
@@ -898,15 +898,16 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 		`${bossRules}\n${bossStaffing}`.toLowerCase().includes("standing department"),
 		"the boss prompt or the staffing guide must state that departments are standing departments",
 	);
-	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "the boss and manager prompts must state that rework uses rework_task");
-	assert(bossRules.includes("create_task") && managerRules.includes("create_task"), "the boss and manager prompts must state that dispatch uses create_task");
+	assert(bossRules.includes("create_wf") && managerRules.includes("create_wf"), "the boss and manager prompts must state that dispatch and rework use create_wf");
+	assert(bossRules.includes("finish_wf") && managerRules.includes("finish_wf"), "the boss and manager prompts must state that settlement uses finish_wf");
+	assert(!bossRules.includes("rework_task") && !managerRules.includes("rework_task"), "the boss and manager prompts must not keep the retired rework_task tool");
 	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts must no longer auto-inject steward-map");
 	const bossTalk = read("src/tools/boss/talk.ts");
 	const memberTalk = read("src/tools/member/talk.ts");
 	assert(bossTalk.includes("taskId:") && memberTalk.includes("taskId:"), "the boss and member talk tools must accept an optional taskId");
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "the boss and member talk tools must be marked model-only");
 	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "the talk tools must carry the draft gate and the length guard");
-	assert(read("src/tools/boss/get-task.ts").includes('params.section ?? "assigned"'), "boss get_task must default to assigned");
+	assert(read("src/tools/boss/get-wf.ts").includes('params.section ?? "assigned"'), "boss get_wf must default to assigned");
 	// Formal task delivery moved to the dedicated `deliver` tool (`DELIVERABLE_MAX_CHARS = 8_000`, `DELIVERABLE_INLINE_MAX_CHARS = 1_000`);
 	// `report` stays strictly for mid-task progress/blocker updates and refuses `kind="done"`.
 	const memberDeliver = read("src/tools/member/deliver.ts");
@@ -1092,6 +1093,7 @@ check("codemode: the exposure:model-only matrix is symmetric on both sides and t
 		"src/tools/boss/hire.ts",
 		"src/tools/boss/fire.ts",
 		"src/tools/boss/dept.ts",
+		"src/tools/boss/pool.ts",
 		"src/tools/boss/worktree.ts",
 		"src/tools/boss/bg-task.ts",
 		"src/tools/boss/board.ts",
@@ -1099,30 +1101,29 @@ check("codemode: the exposure:model-only matrix is symmetric on both sides and t
 		"src/tools/boss/plan.ts",
 		"src/tools/boss/pause.ts",
 		"src/tools/boss/resume.ts",
-		"src/tools/boss/create-task.ts",
-		"src/tools/boss/finish-task.ts",
-		"src/tools/boss/rework-task.ts",
-		"src/tools/boss/update-task.ts",
+		"src/tools/boss/create-wf.ts",
+		"src/tools/boss/update-wf.ts",
+		"src/tools/boss/finish-wf.ts",
 		"src/tools/boss/talk.ts",
 		"src/tools/member/hire.ts",
 		"src/tools/member/fire.ts",
 		"src/tools/member/dept.ts",
+		"src/tools/member/pool.ts",
 		"src/tools/member/worktree.ts",
 		"src/tools/member/bg-task.ts",
 		"src/tools/member/board.ts",
 		"src/tools/member/note.ts",
 		"src/tools/member/plan.ts",
-		"src/tools/member/create-task.ts",
-		"src/tools/member/finish-task.ts",
-		"src/tools/member/rework-task.ts",
-		"src/tools/member/update-task.ts",
+		"src/tools/member/create-wf.ts",
+		"src/tools/member/update-wf.ts",
+		"src/tools/member/finish-wf.ts",
 		"src/tools/member/talk.ts",
 		"src/tools/member/report.ts",
 	];
 	for (const file of modelOnlyFiles) {
 		assert(read(file).includes('exposure: "model-only"'), `${file} must declare exposure: "model-only"`);
 	}
-	for (const openFile of ["src/tools/boss/get-task.ts", "src/tools/member/get-task.ts"]) {
+	for (const openFile of ["src/tools/boss/get-wf.ts", "src/tools/member/get-wf.ts"]) {
 		assert(!read(openFile).includes('exposure: "model-only"'), `${openFile} is a pure read-only query tool and must stay open to codemode scripts`);
 	}
 	const hostSrc = read("src/rack/host.ts");
@@ -1130,24 +1131,23 @@ check("codemode: the exposure:model-only matrix is symmetric on both sides and t
 	assert(hostSrc.includes("PI_CODEMODE_MAX_WORKERS"), "src/rack/host.ts must pass PI_CODEMODE_MAX_WORKERS through according to rackSize");
 });
 
-// Tool-contract symmetry and anti-misuse guards: rework_task / report.kind / note / wait / boss plan.
-check("Tool contracts: standalone rework_task, required report.kind, note prepends by default with taskId, wait and boss plan aligned", () => {
+// Tool-contract symmetry and anti-misuse guards: unified wf-* tools / report.kind / note / wait / boss plan.
+check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required report.kind, note prepends by default with taskId, wait and boss plan aligned", () => {
 	const bossRules = read("src/prompts/boss.md");
 	const managerRules = read("src/prompts/manager.md");
-	assert(bossRules.includes("rework_task") && managerRules.includes("rework_task"), "the boss and manager rules must both require rework_task for rework");
-	assert(read("src/tools/boss/rework-task.ts").includes('name: "rework_task"'), "the boss side is missing the rework_task tool");
-	const memberReworkDesc = read("src/tools/member/rework-task.ts");
-	assert(memberReworkDesc.includes('name: "rework_task"'), "the member side is missing the rework_task tool");
-	// Members and the boss share runtime.reworkTask: both descriptions must state the same “idle → active immediately, busy → queued first” contract.
-	for (const [label, src] of [
-		["boss", read("src/tools/boss/rework-task.ts")],
-		["member", memberReworkDesc],
-	]) {
-		assert(src.includes("queued") && src.includes("active"), `${label} rework_task description must state the idle-active / busy-queued contract`);
-	}
+	assert(bossRules.includes("create_wf") && managerRules.includes("create_wf"), "the boss and manager rules must both use create_wf");
+	assert(read("src/tools/boss/create-wf.ts").includes('name: "create_wf"'), "the boss side is missing the create_wf tool");
+	assert(read("src/tools/member/create-wf.ts").includes('name: "create_wf"'), "the member side is missing the create_wf tool");
+	assert(read("src/tools/boss/update-wf.ts").includes('name: "update_wf"'), "the boss side is missing the update_wf tool");
+	assert(read("src/tools/member/update-wf.ts").includes('name: "update_wf"'), "the member side is missing the update_wf tool");
+	assert(read("src/tools/boss/finish-wf.ts").includes('name: "finish_wf"'), "the boss side is missing the finish_wf tool");
+	assert(read("src/tools/member/finish-wf.ts").includes('name: "finish_wf"'), "the member side is missing the finish_wf tool");
+	assert(read("src/tools/boss/get-wf.ts").includes('name: "get_wf"'), "the boss side is missing the get_wf tool");
+	assert(read("src/tools/member/get-wf.ts").includes('name: "get_wf"'), "the member side is missing the get_wf tool");
+	assert(!existsSync(join(root, "src/tools/boss/rework-task.ts")) && !existsSync(join(root, "src/tools/member/rework-task.ts")), "retired rework-task tools must remain absent");
 	assert(
-		/先落 \`queued\` 排队|lands as \`queued\` first/i.test(read("docs/TASK-MODEL.md")),
-		"the rework_task row in TASK-MODEL must state the queued contract",
+		read("docs/TASK-MODEL.md").includes("create_wf") && read("docs/TASK-MODEL.md").includes("finish_wf"),
+		"TASK-MODEL must document the unified create_wf and finish_wf primitives",
 	);
 	const reportSrc = read("src/tools/member/report.ts");
 	assert(/kind:\s*Type\.Enum\(\["progress",\s*"blocker"\]/.test(reportSrc), "report.ts kind must be a required Type.Enum([\"progress\", \"blocker\"]) (never Type.Optional)");
@@ -1175,12 +1175,12 @@ check("Tool contracts: standalone rework_task, required report.kind, note prepen
 check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift wording does not come back", () => {
 	assert(!read("src/workflow/readonly.ts").includes("计划确认"), "src/workflow/readonly.ts must not keep the old “计划确认” wording");
 	assert(!read("src/AGENTS.md").includes("计划确认"), "src/AGENTS.md must not keep the old “计划确认” wording");
-	const memberCreateTask = read("src/tools/member/create-task.ts");
+	const memberCreateWf = read("src/tools/member/create-wf.ts");
 	// The English side needs word boundaries: `includes("nag")` would also hit management/manager, which are perfectly legal.
-	assert(!memberCreateTask.includes("催办") && !/\bnag(?:ging)?\b/i.test(memberCreateTask), "src/tools/member/create-task.ts must not contain the “催办” wording that breaks the four prohibitions");
+	assert(!memberCreateWf.includes("催办") && !/\bnag(?:ging)?\b/i.test(memberCreateWf), "src/tools/member/create-wf.ts must not contain the “催办” wording that breaks the four prohibitions");
 	assert(
-		!memberCreateTask.includes("其他部门现任部长") && !memberCreateTask.includes("manager of another department"),
-		"src/tools/member/create-task.ts must describe tree-shaped department authority, not “the sitting manager of another department”",
+		!memberCreateWf.includes("其他部门现任部长") && !memberCreateWf.includes("manager of another department"),
+		"src/tools/member/create-wf.ts must describe tree-shaped department authority, not “the sitting manager of another department”",
 	);
 	const workerRules = read("src/prompts/worker.md");
 	assert(!workerRules.includes("pnpm unit") && !workerRules.includes("pnpm check"), "src/prompts/worker.md must not hardcode this repo's pnpm commands");
@@ -1200,9 +1200,9 @@ check("Anti-drift: rule lengths stay within the SSOT budget and cleaned-up drift
 	}
 });
 
-// This round's refactor contract gate: rework persistence, member sync RPC, the direct-command gate, empty-shell
+// This round's refactor contract gate: unified wf-* tools, member sync RPC, the direct-command gate, empty-shell
 // dissolution, the two-layer merge strategy and first-section preamble alignment.
-check("Anti-drift: rework persistence, member sync RPC, direct-command gate, empty-shell dissolution, two-layer squash merge and first-section preamble alignment all agree", () => {
+check("Anti-drift: unified wf primitives, member sync RPC, direct-command gate, empty-shell dissolution, two-layer squash merge and first-section preamble alignment all agree", () => {
 	const taskModel = read("docs/TASK-MODEL.md");
 	const toolsAgents = read("src/tools/AGENTS.md");
 	const protocol = read("src/rack/rack-protocol.ts");
@@ -1212,7 +1212,7 @@ check("Anti-drift: rework persistence, member sync RPC, direct-command gate, emp
 	const worktreeSrc = read("src/workflow/worktree.ts");
 
 	for (const [label, doc] of [["README.md", readme], ["docs/DESIGN.md", design], ["docs/TASK-MODEL.md", taskModel]]) {
-		assert(doc.includes("rework_task"), `${label} must document the standalone rework tool rework_task`);
+		assert(doc.includes("create_wf") && doc.includes("finish_wf"), `${label} must document the unified create_wf / finish_wf primitives`);
 		assert(doc.includes("member_rpc"), `${label} must document the member sync request-response channel member_rpc`);
 		assert(!/对 `pending_review` 工单打回会改写账本|打回 `pending_review` 工单会重激活账本|打回 `pending_review` 工单时在同一账本/.test(doc), `${label} must not attribute ledger reactivation of a pending_review send-back to the talk tool`);
 		assert(!/默认 `kind: "blocker"`/.test(doc), `${label} must not say report defaults to kind: "blocker" (it is required now)`);
@@ -1220,11 +1220,11 @@ check("Anti-drift: rework persistence, member sync RPC, direct-command gate, emp
 	assert(readme.includes("squash") && design.includes("squash"), "README and DESIGN must document the root main branch squash single-linear-commit default");
 	assert(readme.includes("dissolve") && design.includes("dissolve"), "README and DESIGN must document dept(dissolve) empty-shell department dissolution");
 	assert(
-		!toolsAgents.includes("`create_task`、`board`、`note` 对脚本开放") && !/create_task[^.\n]*open[^.\n]*codemode/i.test(toolsAgents),
-		"src/tools/AGENTS.md must not claim create_task/board/note are open to codemode scripts",
+		!toolsAgents.includes("`create_task`、`board`、`note` 对脚本开放") && !/create_(?:task|wf)[^.\n]*open[^.\n]*codemode/i.test(toolsAgents),
+		"src/tools/AGENTS.md must not claim create_wf/board/note are open to codemode scripts",
 	);
 
-	assert(protocol.includes("REWORK_MAX_CHARS = 2400"), "rack-protocol.ts must keep REWORK_MAX_CHARS = 2400");
+	assert(protocol.includes('kind: "create_wf"') && protocol.includes('kind: "finish_wf"'), "rack-protocol.ts must define create_wf / finish_wf member RPC payloads");
 	assert(protocol.includes('type: "member_rpc"') && protocol.includes('type: "member_rpc_reply"'), "rack-protocol.ts must define the member_rpc / member_rpc_reply sync frames");
 	assert(authz.includes("export function checkBossDirectCommandGate"), "authz.ts must export checkBossDirectCommandGate");
 	assert(roster.includes("dissolveEmptyDepartment("), "runtime-roster.ts must implement dissolveEmptyDepartment");

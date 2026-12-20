@@ -1,5 +1,5 @@
 [steward team staffing assessment guide]
-{{rosterSummary}} (see `[TEAM]` for staffing details; call `get_task()` for real-time busy/idle and in-flight tasks). Assess the existing team against this requirement's difficulty, role gaps, and parallel write boundaries:
+{{rosterSummary}} (see `[TEAM]` for staffing details; call `get_wf()` for real-time busy/idle and in-flight workflows). Assess the existing team against this requirement's difficulty, role gaps, and parallel write boundaries:
 
 - **Before hiring or dispatching**: If the current or planned permanent roster would give you 9+ direct reports, group shared functions under managers first, including independent reviewers.
 - **Reuse idle members first**: When a matching role exists, delegate to your direct echelon; do not hire duplicates.

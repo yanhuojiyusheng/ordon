@@ -11,7 +11,7 @@ The single place for the Boss and member roles' unique built-in Markdown prompt 
 
 ## Development Rules and Hard Constraints
 
-- **Character budgets and wording gates**: All 8 built-in templates are checked by `scripts/check-docs.mjs` for character caps and wording assertions (e.g. standing departments, the single-command `/tmp` lifecycle, and the `create_task`/`rework_task`/`plan`/`deliver`/`report` constraints); always run `pnpm check:docs` after changing prompts.
+- **Character budgets and wording gates**: All 8 built-in templates are checked by `scripts/check-docs.mjs` for character caps and wording assertions (e.g. standing departments, the single-command `/tmp` lifecycle, and the `create_wf`/`update_wf`/`finish_wf`/`plan`/`deliver`/`report` constraints); always run `pnpm check:docs` after changing prompts.
 - **Append only, never override, no reserved role names**: Team-level `.pi/steward/teams/<name>/agents/*.md` files are supplements only (the project-level `.pi/steward/agents/boss.md` stays a boss-only fallback) and must not override built-in hard rules; `writeMemberPersona` must not write personal persona files under the reserved role names `boss`/`manager`/`worker`/`reviewer`/`explorer`.
 - **Static/dynamic separation with rebind sync**: This directory owns only the low-frequency identity closure (role, department, `up`, `talkScope`); all dynamic state flows through the trailing `[STEWARD ACTIVE]` block in `workflow/inject.ts`. Whenever an organization change alters a member's `up` or `parentDepartment`, the caller must trigger a session `rebind`.
 - **Build artifact sync**: When compiling with `tsc --outDir`, copy every `*.md` template under this directory into the artifact's `prompts/` directory as well.
