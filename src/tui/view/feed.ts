@@ -3,6 +3,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { dirname, join } from "node:path";
 import { ProjectBusyError, tryFileLock, withFileLock } from "../../project/lock.js";
 import { replaceFileAtomic } from "../../project/atomic-file.js";
+import { logLockPath } from "../../project/paths.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
@@ -349,7 +350,7 @@ export class ViewFeed {
 			// Fold completed sidecar appends back before loading, whenever the lock is free right now (non-blocking: a concurrent
 			// compaction keeps them in the spool, where they are still loaded below and drained by the next locked writer).
 			try {
-				tryFileLock(`${filePath}.lock`, () => {
+				tryFileLock(logLockPath(filePath), () => {
 					drainPendingTimeline(filePath);
 					return true;
 				});
@@ -371,7 +372,7 @@ export class ViewFeed {
 			// If the lock is unavailable, skip this compaction: it neither blocks startup nor risks losing lines.
 			if (current.lineCount > MAX_MESSAGES) {
 				try {
-					tryFileLock(`${filePath}.lock`, () => {
+					tryFileLock(logLockPath(filePath), () => {
 						// Spooled appends are legal timeline lines: merge them before the fresh read so the trim decision and the
 						// retained window below see the complete latest content.
 						drainPendingTimeline(filePath);
@@ -709,7 +710,7 @@ export class ViewFeed {
 				let entered = false;
 				try {
 					withFileLock(
-						`${file}.lock`,
+						logLockPath(file),
 						() => {
 							entered = true;
 							drainPendingTimeline(file);

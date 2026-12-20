@@ -4,6 +4,8 @@ import { MessageAnimator, StewardViewComponent, ViewFeed, buildViewSnapshot, com
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { visibleWidth, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { freshProject } from "../helpers/fixture.js";
+import { acquireProjectLock, ProjectBusyError, withFileLock } from "../../src/project/lock.js";
+import { createTeamDir, deleteTeamState, logLockPath, wipeStewardState } from "../../src/project/paths.js";
 import { dev, nth, peek, type SnapshotSource, type TUI } from "./_view-helpers.js";
 
 /** runtime / feed private state: the test reads in-flight promises, the worktree singleton and the timeline binding directly. */
@@ -480,9 +482,9 @@ it("view/timeline-compact: startup compaction re-reads disk under the lock, skip
 		'  const { DatabaseSync } = await import("node:sqlite");',
 		'  const { appendFileSync, mkdirSync } = await import("node:fs");',
 		'  const { dirname } = await import("node:path");',
-		"  const [timeline, ...extra] = process.argv.slice(1);",
-		"  mkdirSync(dirname(`${timeline}.lock`), { recursive: true });",
-		'  const db = new DatabaseSync(`${timeline}.lock`, { timeout: 0 });',
+		"  const [timeline, lockPath, ...extra] = process.argv.slice(1);",
+		"  mkdirSync(dirname(lockPath), { recursive: true });",
+		'  const db = new DatabaseSync(lockPath, { timeout: 0 });',
 		'  db.exec("BEGIN EXCLUSIVE");',
 		"  for (const one of extra) appendFileSync(timeline, `${one}\\n`, \"utf8\");",
 		'  process.stdout.write("LOCKED\\n");',
@@ -492,9 +494,13 @@ it("view/timeline-compact: startup compaction re-reads disk under the lock, skip
 		'  process.on("SIGINT", bye);',
 		"})();",
 	].join("\n");
-	const holder = spawn(process.execPath, ["-e", holderScript, paths.timeline, ...[601, 602, 603, 604, 605].map(line)], {
-		stdio: ["ignore", "pipe", "inherit"],
-	});
+	const holder = spawn(
+		process.execPath,
+		["-e", holderScript, paths.timeline, logLockPath(paths.timeline), ...[601, 602, 603, 604, 605].map(line)],
+		{
+			stdio: ["ignore", "pipe", "inherit"],
+		},
+	);
 	const countLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
 	try {
 		await new Promise<void>((resolve, reject) => {
@@ -1033,10 +1039,11 @@ it("view/timeline-compact: 8 concurrent appenders and startup compaction share o
 
 it("view/timeline-compact: with an unusable lock path the push spools into the sidecar first and still persists (draining once the lock works again)", () => {
 	const { paths } = freshProject("view-timeline-lock-degraded");
+	const lockFile = logLockPath(paths.timeline);
 	// Turn the lock path into a directory: SQLite cannot open it (errcode is not 5/6) and withFileLock must throw,
 	// which forces pushMessage's degraded branch. It spools first now (#49): a compaction in *another* process may still be
 	// renaming the timeline, so a direct append is no longer the first choice.
-	mkdirSync(`${paths.timeline}.lock`, { recursive: true });
+	mkdirSync(lockFile, { recursive: true });
 	const pendingDir = `${paths.timeline}.pending`;
 	const feed = new ViewFeed();
 	feed.attachTimeline(paths.timeline);
@@ -1046,7 +1053,7 @@ it("view/timeline-compact: with an unusable lock path the push spools into the s
 	expect(spooled.some((name) => !name.endsWith(".tmp")), "a completed spool write leaves no temp file behind").toBeTruthy();
 	expect(readdirSync(pendingDir).filter((name) => name.endsWith(".tmp")).length, "the successful spool write must clean up its `.tmp` name").toBe(0);
 	expect(feed.allMessages().some((one) => one.id === pushed.id), "the message stays visible in memory").toBeTruthy();
-	expect(existsSync(`${paths.timeline}.lock`) && statSync(`${paths.timeline}.lock`).isDirectory(), "the placeholder directory must stay as-is, not rewritten or removed").toBeTruthy();
+	expect(existsSync(lockFile) && statSync(lockFile).isDirectory(), "the placeholder directory must stay as-is, not rewritten or removed").toBeTruthy();
 
 	// The spooled line is not lost: a fresh feed still sees it while the lock is unusable (recovery reads the sidecar).
 	const restarted = new ViewFeed();
@@ -1054,7 +1061,7 @@ it("view/timeline-compact: with an unusable lock path the push spools into the s
 	expect(restarted.allMessages().some((one) => one.id === pushed.id), "recovery must surface the spooled line even before a drain").toBeTruthy();
 
 	// Once the lock path is usable again, the next locked append drains the spool into the timeline in order.
-	rmSync(`${paths.timeline}.lock`, { recursive: true, force: true });
+	rmSync(lockFile, { recursive: true, force: true });
 	restarted.pushMessage(dev<Parameters<ViewFeed["pushMessage"]>[0]>({ from: "boss", to: "w1", kind: "assign", summary: "after the lock recovered", ts: 2 }));
 	const lines = readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
 	expect(lines.length, `the drained sidecar plus the new line must both persist, actual ${lines.length} rows`).toBe(2);
@@ -1083,7 +1090,7 @@ it("view/timeline-compact: a spool `.tmp` older than the staleness window is col
 
 it("view/timeline-compact: when the spool itself is unusable the degraded branch still falls back to the direct append (no line lost)", () => {
 	const { paths } = freshProject("view-timeline-degraded-direct");
-	mkdirSync(`${paths.timeline}.lock`, { recursive: true });
+	mkdirSync(logLockPath(paths.timeline), { recursive: true });
 	mkdirSync(dirname(paths.timeline), { recursive: true });
 	// The spool directory path is occupied by a regular file: `mkdirSync(pendingDir)` fails, so the spool cannot take the line.
 	writeFileSync(`${paths.timeline}.pending`, "not a directory", "utf8");
@@ -1118,7 +1125,7 @@ it("view/pipeline-append: pushMessage does not stall the TUI main thread while a
 		'  process.on("SIGINT", bye);',
 		"})();",
 	].join("\n");
-	const holder = spawn(process.execPath, ["-e", holderScript, `${paths.timeline}.lock`], { stdio: ["ignore", "pipe", "inherit"] });
+	const holder = spawn(process.execPath, ["-e", holderScript, logLockPath(paths.timeline)], { stdio: ["ignore", "pipe", "inherit"] });
 	const readLines = () => readFileSync(paths.timeline, "utf8").split(/\r?\n/).filter((one) => one.trim().length > 0);
 	const feed = new ViewFeed();
 	let pushedId = "";
@@ -1182,9 +1189,9 @@ it("view/timeline-compact: a push that times out on the lock spools its line and
 		'  const { DatabaseSync } = await import("node:sqlite");',
 		'  const fs = await import("node:fs");',
 		'  const { dirname } = await import("node:path");',
-		"  const [timeline, release] = process.argv.slice(1);",
-		"  fs.mkdirSync(dirname(`${timeline}.lock`), { recursive: true });",
-		'  const db = new DatabaseSync(`${timeline}.lock`, { timeout: 0 });',
+		"  const [timeline, lockPath, release] = process.argv.slice(1);",
+		"  fs.mkdirSync(dirname(lockPath), { recursive: true });",
+		'  const db = new DatabaseSync(lockPath, { timeout: 0 });',
 		'  db.exec("BEGIN EXCLUSIVE");',
 		'  process.stdout.write("LOCKED\\n");',
 		'  const lines = fs.readFileSync(timeline, "utf8").split(/\\r?\\n/).filter((one) => one.trim().length > 0);',
@@ -1200,7 +1207,7 @@ it("view/timeline-compact: a push that times out on the lock spools its line and
 		"  process.exit(0);",
 		"})();",
 	].join("\n");
-	const holder = spawn(process.execPath, ["-e", holderScript, paths.timeline, releasePath], { stdio: ["ignore", "pipe", "inherit"] });
+	const holder = spawn(process.execPath, ["-e", holderScript, paths.timeline, logLockPath(paths.timeline), releasePath], { stdio: ["ignore", "pipe", "inherit"] });
 	try {
 		await new Promise<void>((resolve, reject) => {
 			let out = "";
@@ -1262,4 +1269,40 @@ it("view/timeline-compact: a push that times out on the lock spools its line and
 		}
 		rmSync(releasePath, { force: true });
 	}
+});
+
+it("view/timeline-lock: holding the timeline lock across wipeStewardState keeps the lock file in place and exclusively held", () => {
+	const { dir, paths } = freshProject("view-timeline-lock-wipe");
+	const lockFile = logLockPath(paths.timeline);
+	expect(lockFile).toBe(join(dir, ".pi", "steward-locks", "teams", "default", "logs", "timeline.jsonl.lock"));
+	writeFileSync(paths.timeline, "", "utf8");
+	withFileLock(lockFile, () => {
+		wipeStewardState(dir);
+		expect(existsSync(paths.timeline), "wipe should remove the team timeline").toBe(false);
+		expect(existsSync(lockFile), "wipeStewardState must not unlink the permanent timeline lock").toBe(true);
+		expect(
+			() => acquireProjectLock(lockFile, "exclusive"),
+			"the timeline lock must stay exclusively held after wipeStewardState",
+		).toThrow(ProjectBusyError);
+	});
+	expect(() => acquireProjectLock(lockFile, "exclusive")()).not.toThrow();
+});
+
+it("view/timeline-lock: holding the timeline lock across deleteTeamState keeps the lock file in place and exclusively held", () => {
+	const { dir } = freshProject("view-timeline-lock-delete");
+	const teamPaths = createTeamDir(dir, "alpha");
+	const lockFile = logLockPath(teamPaths.timeline);
+	expect(lockFile).toBe(join(dir, ".pi", "steward-locks", "teams", "alpha", "logs", "timeline.jsonl.lock"));
+	mkdirSync(teamPaths.logs, { recursive: true });
+	writeFileSync(teamPaths.timeline, "", "utf8");
+	withFileLock(lockFile, () => {
+		deleteTeamState(dir, "alpha");
+		expect(existsSync(teamPaths.root), "deleteTeamState should remove the named team directory").toBe(false);
+		expect(existsSync(lockFile), "deleteTeamState must not unlink the permanent timeline lock").toBe(true);
+		expect(
+			() => acquireProjectLock(lockFile, "exclusive"),
+			"the timeline lock must stay exclusively held after deleteTeamState",
+		).toThrow(ProjectBusyError);
+	});
+	expect(() => acquireProjectLock(lockFile, "exclusive")()).not.toThrow();
 });

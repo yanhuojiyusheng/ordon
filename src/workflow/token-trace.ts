@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { tryFileLock, type NotPromise } from "../project/lock.js";
-import type { StewardPaths } from "../project/paths.js";
+import { logLockPath, type StewardPaths } from "../project/paths.js";
 import {
 	extractRawUsage,
 	type TokenTraceAction,
@@ -332,9 +332,9 @@ const traceLockSleepCell = new Int32Array(new SharedArrayBuffer(4));
 /** Monotonic clock for the lock budget: a clock rolled back or jumped cannot exhaust the budget early or extend it indefinitely. */
 const traceClockNow = (): number => performance.now();
 
-/** Short lock path next to the trace file: the lock key is the protected file's own absolute path, so projects sharing the same custom file still exclude each other. */
+/** Map a steward team trace file to the permanent lock tree; custom paths outside the state tree keep their sibling `.lock` keyed by absolute path. */
 function traceLockFile(file: string): string {
-	return `${resolve(file)}.lock`;
+	return logLockPath(file);
 }
 
 /**

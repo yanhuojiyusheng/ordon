@@ -365,6 +365,47 @@ export function legacyLogFile(paths: Pick<StewardPaths, "root">, filename: strin
 	return join(paths.root, filename);
 }
 
+const STEWARD_DIR_SEGMENTS = STEWARD_DIR.split("/");
+const TEAM_LOG_LOCK_FILES = new Set(["timeline.jsonl", "token-trace.jsonl"]);
+
+/** Map a per-team log file under `.pi/steward/` or legacy `.steward/` to its permanent lock under `.pi/steward-locks/`. */
+function stateLogLockPath(resolvedTarget: string): string | undefined {
+	const parts = resolvedTarget.split(sep);
+	const fileIdx = parts.length - 1;
+	if (fileIdx < 1 || !TEAM_LOG_LOCK_FILES.has(parts[fileIdx] ?? "")) return undefined;
+	const logsIdx = fileIdx - 1;
+	const teamIdx = logsIdx - 1;
+	const teamsIdx = teamIdx - 1;
+	if (teamsIdx < 1 || parts[logsIdx] !== "logs" || parts[teamsIdx] !== TEAMS_DIR) return undefined;
+	const teamName = parts[teamIdx] ?? "";
+	if (!teamName) return undefined;
+	const isStewardDirAt = (index: number): boolean =>
+		index >= 0 &&
+		index + STEWARD_DIR_SEGMENTS.length <= parts.length &&
+		STEWARD_DIR_SEGMENTS.every((segment, offset) => parts[index + offset] === segment);
+	let stateIdx: number;
+	if (teamsIdx >= STEWARD_DIR_SEGMENTS.length && isStewardDirAt(teamsIdx - STEWARD_DIR_SEGMENTS.length)) {
+		stateIdx = teamsIdx - STEWARD_DIR_SEGMENTS.length;
+	} else if (teamsIdx >= 1 && parts[teamsIdx - 1] === LEGACY_STEWARD_DIR) {
+		stateIdx = teamsIdx - 1;
+	} else {
+		return undefined;
+	}
+	const rootDir = parts.slice(0, stateIdx).join(sep) || sep;
+	return join(rootDir, STEWARD_LOCK_DIR, TEAMS_DIR, teamName, "logs", `${parts[fileIdx]}.lock`);
+}
+
+/**
+ * Lock file guarding a team log's read/write/compaction cycle. Logs inside `.pi/steward/teams/<name>/logs/` (and the
+ * legacy `.steward/` equivalent) map to the permanent `.pi/steward-locks/` tree, so `wipeStewardState` /
+ * `deleteTeamState` cannot unlink a lock file still held by a live writer. Custom paths outside the state tree keep
+ * the sibling `<path>.lock`.
+ */
+export function logLockPath(targetPath: string): string {
+	const resolvedTarget = resolve(targetPath);
+	return stateLogLockPath(resolvedTarget) ?? `${resolvedTarget}.lock`;
+}
+
 /** Walk up to the nearest git repository root (local filesystem `.git` probe only, zero subprocess cost). */
 export function findGitRoot(dir: string): string | undefined {
 	let current = resolve(dir);

@@ -17,7 +17,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import * as __load0 from "../../src/extension/retention.js";
 import * as __load1 from "../../src/extension/steward.js";
-import type { StewardPaths } from "../../src/project/paths.js";
+import { acquireProjectLock, ProjectBusyError, withFileLock } from "../../src/project/lock.js";
+import { createTeamDir, deleteTeamState, logLockPath, type StewardPaths, wipeStewardState } from "../../src/project/paths.js";
 import * as __load3 from "../../src/rack/model-cost.js";
 import * as __load4 from "../../src/rack/trace-extract.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -1652,8 +1653,8 @@ process.stdout.write(JSON.stringify({ ok: true }));
 
 it("token-trace: a long-held trace lock is abandoned within the default budget with the drop count visible, never blocking the main flow", async () => {
 	const { dir, paths } = freshProject("trace-lock-budget");
-	// The lock key is the protected file's own absolute path: two projects pointing at the same custom trace file exclude each other too.
-	const lockPath = `${paths.tokenTrace}.lock`;
+	// Team trace logs use the permanent lock tree; the holder and writer must agree on the same mapped lock file.
+	const lockPath = logLockPath(paths.tokenTrace);
 	const probes = [];
 	try {
 		// Normal write within budget: with the lock free the default budget (50ms) succeeds first try, so tightening the budget must not drop routine records.
@@ -1748,7 +1749,7 @@ it("token-trace: a busy lock yields a single-generation snapshot; reads only go 
 		`${[2, 3].map((ts) => JSON.stringify(traceRecord(ts))).join("\n")}\n`,
 		"utf8",
 	);
-	const lockPath = `${paths.tokenTrace}.lock`;
+	const lockPath = logLockPath(paths.tokenTrace);
 	const probes = [];
 	try {
 		const holder = spawnProbe(LOCK_HOLDER_PROBE, {
@@ -1784,6 +1785,53 @@ it("token-trace: a busy lock yields a single-generation snapshot; reads only go 
 		`an unwritable lock should read the whole segment lock-free [1,2,3], actual ts=${JSON.stringify(unlockable.map((r) => r.ts))}`,
 	).toBe("1,2,3");
 	rmSync(lockPath, { recursive: true, force: true });
+});
+
+it("token-trace: logLockPath maps team trace logs to .pi/steward-locks, including legacy paths, while custom paths keep siblings", () => {
+	const { dir, paths } = freshProject("trace-log-lock-path");
+	expect(logLockPath(paths.tokenTrace)).toBe(
+		join(dir, ".pi", "steward-locks", "teams", "default", "logs", "token-trace.jsonl.lock"),
+	);
+	const legacy = join(dir, ".steward", "teams", "alpha", "logs", "token-trace.jsonl");
+	expect(logLockPath(legacy)).toBe(
+		join(dir, ".pi", "steward-locks", "teams", "alpha", "logs", "token-trace.jsonl.lock"),
+	);
+	const custom = join(dir, "custom", "trace.jsonl");
+	expect(logLockPath(custom)).toBe(`${custom}.lock`);
+});
+
+it("token-trace: holding the trace lock across wipeStewardState keeps the lock file in place and exclusively held", () => {
+	const { dir, paths } = freshProject("trace-lock-wipe");
+	const lockPath = logLockPath(paths.tokenTrace);
+	writeFileSync(paths.tokenTrace, "", "utf8");
+	withFileLock(lockPath, () => {
+		wipeStewardState(dir);
+		expect(existsSync(paths.tokenTrace), "wipe should remove the team trace log").toBe(false);
+		expect(existsSync(lockPath), "wipeStewardState must not unlink the permanent trace lock").toBe(true);
+		expect(
+			() => acquireProjectLock(lockPath, "exclusive"),
+			"the trace lock must stay exclusively held after wipeStewardState",
+		).toThrow(ProjectBusyError);
+	});
+	expect(() => acquireProjectLock(lockPath, "exclusive")()).not.toThrow();
+});
+
+it("token-trace: holding the trace lock across deleteTeamState keeps the lock file in place and exclusively held", () => {
+	const { dir } = freshProject("trace-lock-delete");
+	const teamPaths = createTeamDir(dir, "alpha");
+	const lockPath = logLockPath(teamPaths.tokenTrace);
+	mkdirSync(teamPaths.logs, { recursive: true });
+	writeFileSync(teamPaths.tokenTrace, "", "utf8");
+	withFileLock(lockPath, () => {
+		deleteTeamState(dir, "alpha");
+		expect(existsSync(teamPaths.root), "deleteTeamState should remove the named team directory").toBe(false);
+		expect(existsSync(lockPath), "deleteTeamState must not unlink the permanent trace lock").toBe(true);
+		expect(
+			() => acquireProjectLock(lockPath, "exclusive"),
+			"the trace lock must stay exclusively held after deleteTeamState",
+		).toThrow(ProjectBusyError);
+	});
+	expect(() => acquireProjectLock(lockPath, "exclusive")()).not.toThrow();
 });
 
 /** Cold-read baseline: parse the ts sequence straight from the on-disk text, bypassing the module's parse cache entirely. */
