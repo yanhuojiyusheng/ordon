@@ -139,8 +139,9 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	const forward: Array<{ e: ViewWfEdge; i: number }> = [];
 	const back: Array<{ e: ViewWfEdge; i: number }> = [];
 	wf.edges.forEach((e, i) => {
-		if (!byId.has(e.from) || !byId.has(e.to) || e.from === e.to) return;
-		(e.back ? back : forward).push({ e, i });
+		if (!byId.has(e.from) || !byId.has(e.to)) return;
+		// A self-loop (`b -> b`) can never be a forward edge, even if the record omits `back`.
+		(e.back || e.from === e.to ? back : forward).push({ e, i });
 	});
 
 	// 1. Longest-path ranking (Kahn; any residual cycle among forward edges is broken by declaration order).
@@ -331,10 +332,12 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 	for (const { e, i } of backSorted) {
 		const a = lnodes.get(e.from)!;
 		const b = lnodes.get(e.to)!;
+		const selfLoop = a.id === b.id;
 		const aPorts = bottomPorts.get(a.id) ?? [];
 		const bPorts = bottomPorts.get(b.id) ?? [];
-		const aBottom = isBottomMost(a) && aPorts.length < 2;
-		const bBottom = isBottomMost(b) && bPorts.length < 2;
+		// Self-loops always route through the side gutters so the lane has room for its `↺` counter.
+		const aBottom = !selfLoop && isBottomMost(a) && aPorts.length < 2;
+		const bBottom = !selfLoop && isBottomMost(b) && bPorts.length < 2;
 		if (aBottom) bottomPorts.set(a.id, [...aPorts, { edge: i, kind: "out" }]);
 		if (bBottom) bottomPorts.set(b.id, [...bPorts, { edge: i, kind: "in" }]);
 

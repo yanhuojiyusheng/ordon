@@ -190,7 +190,7 @@ export function drawWorkflowGraph(
 	const ox = viewport.x - offset.x;
 	const oy = viewport.y - offset.y;
 	const nodeById = new Map(wf.nodes.map((n) => [n.id, n]));
-	const hasForwardOut = new Set(wf.edges.filter((e) => !e.back).map((e) => e.from));
+	const hasForwardOut = new Set(wf.edges.filter((e) => !e.back && e.from !== e.to).map((e) => e.from));
 
 	canvas.withClip(viewport, () => {
 		// 1. Line mask.

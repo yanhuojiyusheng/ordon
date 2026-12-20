@@ -112,6 +112,47 @@ describe("workflow graph layout", () => {
 		expect(a.width).toBeLessThan(layoutWorkflowGraph(sampleWorkflow(), "card").width);
 	});
 
+	it("keeps self-loop back edges (b -> b) as routed lanes in card and pill densities", () => {
+		const wf = sampleWorkflow({
+			nodes: [wfNode("b", { state: "failed", label: "builder" })],
+			edges: [wfEdge("b", "b", { when: "fail", back: true, max: 2, runs: 1 })],
+		});
+		for (const density of ["card", "pill"] as const) {
+			const layout = layoutWorkflowGraph(wf, density);
+			expect(layout.routes).toHaveLength(1);
+			const route = layout.routes[0]!;
+			expect(route.back).toBe(true);
+			expect(route.startDir).toBe("right");
+			expect(route.label).toBeDefined();
+			expect(route.loopLabel).toBeDefined();
+			// Every segment, arrow and label anchor stays inside the reported canvas.
+			const cells = [...route.points, route.arrow, ...(route.label ? [route.label] : []), ...(route.loopLabel ? [route.loopLabel] : [])];
+			for (const c of cells) {
+				expect(c.x).toBeGreaterThanOrEqual(0);
+				expect(c.x).toBeLessThan(layout.width);
+				expect(c.y).toBeGreaterThanOrEqual(0);
+				expect(c.y).toBeLessThan(layout.height);
+			}
+			// The loop route never crosses the node card.
+			for (let i = 1; i < route.points.length; i += 1) {
+				const p = route.points[i - 1]!;
+				const q = route.points[i]!;
+				const seg = { x: Math.min(p.x, q.x), y: Math.min(p.y, q.y), w: Math.abs(p.x - q.x) + 1, h: Math.abs(p.y - q.y) + 1 };
+				for (const box of layout.boxes.values()) expect(rectsOverlap(seg, box)).toBe(false);
+			}
+		}
+	});
+
+	it("treats a self-loop as a back edge even when the record omits back", () => {
+		const wf = sampleWorkflow({
+			nodes: [wfNode("b")],
+			edges: [wfEdge("b", "b", { when: "fail", max: 2 })],
+		});
+		const layout = layoutWorkflowGraph(wf, "card");
+		expect(layout.routes).toHaveLength(1);
+		expect(layout.routes[0]!.back).toBe(true);
+	});
+
 	it("lays out isolated nodes and archived records without edges", () => {
 		const layout = layoutWorkflowGraph(sampleWorkflow({ edges: [], hasTopology: false }), "card");
 		expect(layout.layers).toEqual([["scan-a", "scan-b", "plan", "impl", "test", "review"]]);

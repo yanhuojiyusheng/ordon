@@ -6,7 +6,7 @@ import { createPalette } from "../../src/tui/view/palette.js";
 import { drawWorkflowGraph, routeCells, wfClock } from "../../src/tui/view/wf-draw.js";
 import { layoutWorkflowGraph, type WfDensity } from "../../src/tui/view/wf-layout.js";
 import { fakeTheme } from "./_view-helpers.js";
-import { sampleWorkflow, wfNode } from "./_wf-fixtures.js";
+import { sampleWorkflow, wfEdge, wfNode } from "./_wf-fixtures.js";
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "").replace(/\s+$/, "");
 const NOW = 1_700_000_900_000;
@@ -72,6 +72,36 @@ describe("workflow graph drawing", () => {
 			expect(layout.boxes.get(id)!.w).toBe(expectedW);
 			expect(lines.join("\n")).toContain(`╭ ✓ ${id} ╮`);
 			expect(lines.join("\n")).not.toContain("…");
+		}
+	});
+
+	it("draws a self-loop (b -> b) with its loop counter and outcome label inside the canvas", () => {
+		for (const density of ["card", "pill"] as const) {
+			const wf = sampleWorkflow({
+				nodes: [wfNode("b", { state: "failed", label: "builder" })],
+				edges: [wfEdge("b", "b", { when: "fail", back: true, max: 2, runs: 1 })],
+			});
+			const layout = layoutWorkflowGraph(wf, density);
+			const route = layout.routes[0]!;
+			const canvas = new Canvas(layout.width, layout.height);
+			const palette = createPalette(fakeTheme(), false, "en");
+			drawWorkflowGraph(canvas, wf, layout, { x: 0, y: 0, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+			});
+			const text = canvas.toLines().map(strip).join("\n");
+			expect(text).toContain("↺ 1/2");
+			expect(canvas.getChar(route.label!.x, route.label!.y)).toBe("✗");
+			expect(canvas.getChar(route.arrow.x, route.arrow.y)).toBe("▶");
+			// Route cells and the loop label fit entirely within the canvas.
+			for (const c of routeCells(route)) {
+				expect(c.x).toBeGreaterThanOrEqual(0);
+				expect(c.x).toBeLessThan(layout.width);
+				expect(c.y).toBeGreaterThanOrEqual(0);
+				expect(c.y).toBeLessThan(layout.height);
+			}
 		}
 	});
 
