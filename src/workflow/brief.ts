@@ -308,7 +308,7 @@ export interface WriteScopeOverlap {
 }
 
 const GLOB_CHAR_RE = /[*?[]/;
-const STEWARD_TMP_PATH_RE = /(?:^|\/)\.(?:pi\/)?steward\/tmp(?:\/|$)/;
+const STEWARD_TMP_PATH_RE = /^\.(?:pi\/)?steward\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
 const FORMATTED_SYMBOLS_RE = /^(.*?)\s+\[symbols:\s*([^\]]+)\]\s*$/;
 
 interface ParsedWriteScope {
