@@ -34,8 +34,8 @@ const SUBSTITUTION_PLACEHOLDER = "__shell_substitution__";
 const SEGMENT_SEPARATORS = new Set([";", "&", "|", "\n"]);
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-/** Shell options that consume the next token as their value (`bash -o pipefail -c ...`, `bash --rcfile r -c ...`). */
-const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file", "--shopt"]);
+/** Shell options that consume the next token as their value (`bash -o pipefail -c ...`, `bash --rcfile r -c ...`, `zsh --emulate sh -c ...`). */
+const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file", "--shopt", "--emulate"]);
 
 /** Script operands that are stdin rather than a file (`bash /dev/stdin <<< …`, `sh /dev/fd/0`). */
 const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;

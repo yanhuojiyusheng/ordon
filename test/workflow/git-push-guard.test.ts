@@ -307,6 +307,8 @@ it("guard selects the shell -c command operand after --, flags, and value option
 		"bash -c -O extglob 'git push origin main'",
 		"bash -c --rcfile /tmp/r 'git push origin main'",
 		"bash -c --init-file=/tmp/r 'git push origin main'",
+		"zsh --emulate sh -c 'git push origin main'",
+		"zsh --emulate=sh -c 'git push origin main'",
 		"sh -c -- 'git -C . push origin main'",
 		"bash -c -l 'git \"$1\"' _ push",
 		// Missing command operand under -c fails closed.
@@ -327,6 +329,8 @@ it("guard selects the shell -c command operand after --, flags, and value option
 		"bash -c -o pipefail 'git status'",
 		"bash -c -O extglob 'git status'",
 		"bash -c --rcfile /tmp/r 'git status'",
+		"zsh --emulate sh -c 'git status'",
+		"zsh --emulate=sh -c 'git status'",
 		"bash -c -l 'git \"$1\"' _ status",
 		"bash -c -- 'echo \"$@\"' _ git push",
 	]) {
