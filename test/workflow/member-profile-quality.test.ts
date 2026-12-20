@@ -83,6 +83,15 @@ describe("member profile quality & efficiency math and formatting", () => {
 		expect(formatProfileTokens(850)).toBe("850");
 		expect(formatProfileTokens(18_400)).toBe("18.4k");
 		expect(formatProfileTokens(1_250_000)).toBe("1.25M");
+		expect(formatProfileTokens(999_949)).toBe("999.9k");
+		expect(formatProfileTokens(999_950)).toBe("1.00M");
+		expect(formatProfileTokens(999_999_999)).toBe("1.00B");
+		expect(formatProfileTokens(999_994_999_999)).toBe("999.99B");
+		expect(formatProfileTokens(999_995_000_000)).toBe("1.00T");
+		expect(formatProfileTokens(1_000_000_000_000)).toBe("1.00T");
+		expect(formatProfileTokens(Number.NaN)).toBe("0");
+		expect(formatProfileTokens(Number.POSITIVE_INFINITY)).toBe("0");
+		expect(formatProfileTokens(Number.NEGATIVE_INFINITY)).toBe("0");
 	});
 
 	it("renders role-aware quality/efficiency cards with sample-size protection in both EN and ZH", () => {

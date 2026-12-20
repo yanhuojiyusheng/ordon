@@ -63,6 +63,9 @@ it("fmtTok promotes rounded values instead of overflowing a tier width", () => {
 	expect(fmtTok(1_000_000)).toBe("1.00M");
 	expect(fmtTok(10_000_000)).toBe("10.0M");
 	expect(fmtTok(1_000_000_000)).toBe("1.00B");
+	expect(fmtTok(999_949_999_999)).toBe("999.95B");
+	for (const n of [999_950_000_000, 999_999_999_999]) expect(fmtTok(n)).toBe("1.00T");
+	expect(fmtTok(1_000_000_000_000)).toBe("1.00T");
 	expect(fmtTok(Number.NaN)).toBe("NaN");
 });
 

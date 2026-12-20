@@ -32,7 +32,7 @@ export function fmtUsd(cost: number): string {
 	return Number(cost.toFixed(4)) >= 0.01 ? `$${cost.toFixed(3)}` : `$${cost.toFixed(4)}`;
 }
 
-/** Unified token count formatting: exact integer under 10k, compact k/M/B above. */
+/** Unified token count formatting: exact integer under 10k, compact k/M/B/T above. */
 export function fmtTok(tokens: number): string {
 	const n = Math.max(0, Math.round(tokens));
 	if (Number.isNaN(n)) return String(n);
@@ -57,6 +57,7 @@ export function fmtTok(tokens: number): string {
 			? `${(Math.round(n / 10_000_000) / 100).toFixed(2)}B`
 			: `${(tenths / 10).toFixed(1)}M`;
 	}
+	if (n >= 999_950_000_000) return `${(Math.round(n / 10_000_000_000) / 100).toFixed(2)}T`;
 	return `${(Math.round(n / 10_000_000) / 100).toFixed(2)}B`;
 }
 

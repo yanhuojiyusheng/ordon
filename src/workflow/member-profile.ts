@@ -632,12 +632,20 @@ export function formatProfileDuration(ms: number): string {
 	return remMin > 0 ? `${hours}h${String(remMin).padStart(2, "0")}m` : `${hours}h`;
 }
 
-/** Compact human-readable token count (`850`, `18.4k`, `1.25M`), matching `/steward cost` `usage.total`. */
+/** Compact human-readable token count (`850`, `18.4k`, `1.25M`, `1.00B`, `1.00T`), matching `/steward cost` `usage.total`. */
 export function formatProfileTokens(tokens: number): string {
 	if (!Number.isFinite(tokens) || tokens <= 0) return "0";
-	if (tokens < 1_000) return String(Math.round(tokens));
-	if (tokens < 1_000_000) return `${(tokens / 1_000).toFixed(1)}k`;
-	return `${(tokens / 1_000_000).toFixed(2)}M`;
+	if (tokens < 1_000) {
+		const rounded = Math.round(tokens);
+		if (rounded < 1_000) return String(rounded);
+	}
+	const kTenths = Math.round(tokens / 100);
+	if (kTenths < 10_000) return `${(kTenths / 10).toFixed(1)}k`;
+	const mHundredths = Math.round(tokens / 10_000);
+	if (mHundredths < 100_000) return `${(mHundredths / 100).toFixed(2)}M`;
+	const bHundredths = Math.round(tokens / 10_000_000);
+	if (bHundredths < 100_000) return `${(bHundredths / 100).toFixed(2)}B`;
+	return `${(Math.round(tokens / 10_000_000_000) / 100).toFixed(2)}T`;
 }
 
 function isFlaggedVerdict(verdict: ReviewVerdictStatus | undefined): boolean {
