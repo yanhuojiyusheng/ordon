@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+import { containsGitStashCommand } from "../../src/rack/worktree-guard.ts";
+import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
+import {
+	braceExpansionEnd,
+	commandBasename,
+	decodeAnsiCEscapes,
+	extractLauncherShellPayload,
+	findAnsiCQuoteEnd,
+	firstPositionalIndex,
+	ifsExpansionEnd,
+	parsePosixShellArgs,
+	parsePwshArgs,
+	parseShellArgs,
+	PNPM_OPTS_WITH_VALUE,
+	splitRedirectGlueTokens,
+	variableReferenceEnd,
+} from "../../src/workflow/shell-lex.ts";
+
+describe("shell-lex shared primitives", () => {
+	it("parses POSIX shell options, value clusters, redirects, and trailing positional args", () => {
+		const parsed = parsePosixShellArgs(["2>", "/dev/null", "+Oc", "extglob", "-x", "--", "git $1", "_", "push"]);
+		expect(parsed.sawCommandFlag).toBe(true);
+		expect(parsed.commandString).toEqual({ word: "git $1", index: 6 });
+		expect(parsed.commandArgs).toEqual([
+			{ word: "_", index: 7 },
+			{ word: "push", index: 8 },
+		]);
+		expect(parsed.optionValues).toEqual([{ word: "extglob", index: 3 }]);
+		expect(parsed.stdinSource).toBe(false);
+
+		const stdinOnly = parsePosixShellArgs(["--emulate", "sh", "-s", "arg1"]);
+		expect(stdinOnly.sawCommandFlag).toBe(false);
+		expect(stdinOnly.scriptOperand).toBe(false);
+		expect(stdinOnly.stdinMode).toBe(true);
+		expect(stdinOnly.stdinSource).toBe(true);
+		expect(stdinOnly.optionValues).toEqual([{ word: "sh", index: 1 }]);
+
+		const info = parsePosixShellArgs(["-s", "--version"]);
+		expect(info.scriptOperand).toBe(true);
+		expect(info.stdinSource).toBe(false);
+	});
+
+	it("parses PowerShell prefixes, value options, -Command -, and -File -", () => {
+		const cmd = parsePwshArgs(["-NoP", "-ExecutionPolicy", "Bypass", "-Command", "git", "status"]);
+		expect(cmd.sawCommandFlag).toBe(true);
+		expect(cmd.commandString?.word).toBe("git status");
+		expect(cmd.stdinSource).toBe(false);
+
+		const cmdStdin = parsePwshArgs(["-NoProfile", "-c", "-"]);
+		expect(cmdStdin.sawCommandFlag).toBe(false);
+		expect(cmdStdin.stdinSource).toBe(true);
+
+		const fileStdin = parsePwshArgs(["-File:-"]);
+		expect(fileStdin.isFileFlag).toBe(true);
+		expect(fileStdin.scriptOperand).toBe(false);
+		expect(fileStdin.stdinSource).toBe(true);
+
+		const fileScript = parsePwshArgs(["-File:run.ps1"]);
+		expect(fileScript.isFileFlag).toBe(true);
+		expect(fileScript.scriptOperand).toBe(true);
+		expect(fileScript.stdinSource).toBe(false);
+
+		expect(parseShellArgs(["-c", "git status"], "pwsh.exe").commandString?.word).toBe("git status");
+	});
+
+	it("detects IFS, brace, variable, and ANSI-C boundaries consistently", () => {
+		expect(ifsExpansionEnd("git${IFS}push", 3)).toBe(8);
+		expect(ifsExpansionEnd("git${IFS%?}push", 3)).toBe(10);
+		expect(ifsExpansionEnd("git$IFS'push'", 3)).toBe(6);
+		expect(ifsExpansionEnd("git${IFS_CHECK}push", 3)).toBe(-1);
+		expect(ifsExpansionEnd("git$IFS_CHECK", 3)).toBe(-1);
+
+		expect(braceExpansionEnd("${a:-${b}}x", 0)).toBe(9);
+		expect(variableReferenceEnd("$FOO/bar", 0)).toBe(3);
+		expect(variableReferenceEnd("$?", 0)).toBe(1);
+
+		const ansi = "$'p\\x75sh\\''";
+		expect(findAnsiCQuoteEnd(ansi, 1)).toBe(ansi.length - 1);
+		expect(decodeAnsiCEscapes("p\\x75sh\\163")).toBe("pushs");
+		expect(decodeAnsiCEscapes("a\\cb", { truncateAtC: true })).toBe("a");
+		expect(decodeAnsiCEscapes("\\push")).toBe("\\push");
+	});
+
+	it("extracts basenames, launcher payloads, positional indices, and glued redirects", () => {
+		expect(commandBasename("/usr/bin/Git.exe")).toBe("git.exe");
+		expect(commandBasename("/usr/bin/Git.exe", { stripExe: true })).toBe("git");
+		expect(commandBasename("C:\\Program Files\\Git\\bin\\git.exe", { stripExe: true })).toBe("git");
+
+		expect(extractLauncherShellPayload(["-y", "-c", "git status"])).toBe("git status");
+		expect(extractLauncherShellPayload(["-c=git status"])).toBe("git status");
+		expect(extractLauncherShellPayload(["--call=git status"])).toBe("git status");
+
+		expect(firstPositionalIndex(["-C", "apps/web", "--filter", "pkg", "test"], PNPM_OPTS_WITH_VALUE)).toBe(4);
+		expect(firstPositionalIndex(["--", "-v"], PNPM_OPTS_WITH_VALUE)).toBe(1);
+
+		expect(splitRedirectGlueTokens(["bash<<<cmd", "echo>out"], (h) => h === "bash")).toEqual([
+			"bash",
+			"<<<",
+			"cmd",
+			"echo>out",
+		]);
+	});
+
+	it("keeps worktree-guard and git-push-guard aligned on shell redirects and pwsh -File -", () => {
+		expect(containsGitPushCommand("bash 2>/dev/null -c 'git push'")).toBe(true);
+		expect(containsGitStashCommand("bash 2>/dev/null -c 'git stash'")).toBe(true);
+		expect(containsGitPushCommand("pwsh -File -")).toBe(true);
+		expect(containsGitStashCommand("pwsh -File -")).toBe(true);
+		expect(containsGitPushCommand('bash "my script.sh" | tee log')).toBe(false);
+		expect(containsGitStashCommand('bash "my script.sh" | tee log')).toBe(false);
+	});
+});

@@ -27,6 +27,29 @@
  * `git commit -m "push"`, `echo "git push"`, `rg "git push"`, `KEY=VAL pnpm test`, etc.
  */
 
+import {
+	COREPACK_OPTS_WITH_VALUE,
+	commandBasename as rawCommandBasename,
+	decodeAnsiCEscapes,
+	extractLauncherShellPayload,
+	findAnsiCQuoteEnd,
+	firstPositionalIndex,
+	ifsExpansionEnd,
+	isPosixShellExecutable,
+	isPwshExecutable,
+	isVariableExpansionStart,
+	LAUNCH_SUBCOMMANDS,
+	LAUNCHER_OPTS_WITH_VALUE,
+	managerOptionsWithValue,
+	PACKAGE_MANAGER_NAMES,
+	PASSIVE_HEADS,
+	POSIX_SHELL_BINARIES,
+	parsePosixShellArgs,
+	parsePwshArgs,
+	redirectOperatorEnd,
+	splitRedirectGlueTokens as splitRedirectGlue,
+} from "./shell-lex.ts";
+
 /** Placeholder substituted for a command substitution inside the outer segment so its inner spaces never split the outer word. */
 const SUBSTITUTION_PLACEHOLDER = "__shell_substitution__";
 
@@ -34,15 +57,9 @@ const SUBSTITUTION_PLACEHOLDER = "__shell_substitution__";
 const SEGMENT_SEPARATORS = new Set([";", "&", "|", "\n"]);
 
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-/** Shell options that consume the next token as their value (`bash -o pipefail -c ...`, `bash --rcfile r -c ...`, `zsh --emulate sh -c ...`). */
-const SHELL_VALUE_OPTIONS = new Set(["-o", "+o", "-O", "+O", "--rcfile", "--init-file", "--shopt", "--emulate"]);
-
-/** Script operands that are stdin rather than a file (`bash /dev/stdin <<< …`, `sh /dev/fd/0`). */
-const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
 
 /** Shell control keywords that can precede the command word in a segment (`then git push`, `do ...`, `! git push`). */
 const SHELL_KEYWORDS = new Set(["then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "(", ")"]);
-const SHELL_EXECUTABLES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
 /** Internal marker for a backslash-escaped `$` already resolved by an outer shell: literal `$` for a nested command string. */
 const ESCAPED_DOLLAR_MARK = "\u0001";
 /** Internal marker for a `$` inside single quotes: shell-literal text that must never be expanded. */
@@ -135,89 +152,6 @@ function coalesceWindowsGitPaths(command: string): string {
 		/(?<!["'])[A-Za-z]:\\[^"'`;|&()<>\n]*?\\git(?:\.exe)?(?=[\s;|&)]|$)/gi,
 		(match) => `"${match}"`,
 	);
-}
-
-/** Given the index of the opening `'` of an ANSI-C string, return the index of its closing `'` (or `input.length` if unterminated). */
-function findAnsiCQuoteEnd(input: string, quoteIndex: number): number {
-	for (let i = quoteIndex + 1; i < input.length; i++) {
-		const ch = input[i]!;
-		if (ch === "\\") {
-			i += 1;
-			continue;
-		}
-		if (ch === "'") return i;
-	}
-	return input.length;
-}
-
-/**
- * Decode bash `$'…'` ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn` octal, `\n\t\r`, `\\`, `\'`,
- * ...) for guard matching; unknown escapes keep both bytes the way bash does. `echo -e` and `printf %b`
- * also truncate output at `\c`, which callers request with `truncateAtC`.
- */
-function decodeAnsiCEscapes(content: string, options?: { truncateAtC?: boolean }): string {
-	let out = "";
-	for (let i = 0; i < content.length; i++) {
-		const ch = content[i]!;
-		if (ch !== "\\") {
-			out += ch;
-			continue;
-		}
-		const next = content[i + 1];
-		if (next === undefined) {
-			out += "\\";
-			break;
-		}
-		const simple: Record<string, string> = {
-			a: "\x07",
-			b: "\b",
-			e: "\x1b",
-			E: "\x1b",
-			f: "\f",
-			n: "\n",
-			r: "\r",
-			t: "\t",
-			v: "\v",
-			"\\": "\\",
-			"'": "'",
-			'"': '"',
-			"?": "?",
-		};
-		if (next === "c" && options?.truncateAtC === true) break;
-		if (simple[next] !== undefined) {
-			out += simple[next];
-			i += 1;
-			continue;
-		}
-		if (next === "x" || next === "u" || next === "U") {
-			const max = next === "x" ? 2 : next === "u" ? 4 : 8;
-			const digits = content
-				.slice(i + 2)
-				.match(/^[0-9a-fA-F]+/)?.[0]
-				?.slice(0, max);
-			if (digits) {
-				const code = Number.parseInt(digits, 16);
-				if (code <= 0x10ffff) {
-					out += String.fromCodePoint(code);
-					i += 1 + digits.length;
-					continue;
-				}
-			}
-			out += "\\" + next;
-			i += 1;
-			continue;
-		}
-		if (/[0-7]/.test(next)) {
-			const digits = content.slice(i + 1).match(/^[0-7]+/)?.[0].slice(0, 3) ?? "";
-			out += String.fromCodePoint(Number.parseInt(digits, 8));
-			i += digits.length;
-			continue;
-		}
-		// Unknown escape: bash keeps both bytes literally.
-		out += "\\" + next;
-		i += 1;
-	}
-	return out;
 }
 
 /** Extract the balanced `$(...)` body starting right after `$(`; returns the inner text and the index just past `)`. */
@@ -403,48 +337,6 @@ function scanShell(input: string): {
 	return { segments, pipedSegments, substitutions };
 }
 
-/** Index of the closing `}` of a `${…}` expansion starting at `$`, or -1 when unterminated. */
-function braceExpansionEnd(text: string, start: number): number {
-	let braces = 1;
-	let j = start + 2;
-	while (j < text.length && braces > 0) {
-		const c = text[j]!;
-		if (c === "\\" && j + 1 < text.length) {
-			j += 2;
-			continue;
-		}
-		if (c === "{") braces++;
-		else if (c === "}") braces--;
-		j++;
-	}
-	return braces === 0 ? j - 1 : -1;
-}
-
-/**
- * End index of an unquoted `$IFS` / `${IFS}` / `${IFS%…}` expansion at `start`, or -1 when the expansion does not
- * expand the default whitespace separator variable (so `${IFS_CHECK}` and `$IFS_CHECK` stay ordinary words).
- */
-function ifsExpansionEnd(segment: string, start: number): number {
-	const next = segment[start + 1];
-	if (next === "{") {
-		const end = braceExpansionEnd(segment, start);
-		if (end < 0) return -1;
-		const inner = segment.slice(start + 2, end);
-		return /^IFS(?![A-Za-z0-9_])/.test(inner) ? end : -1;
-	}
-	if (segment.startsWith("IFS", start + 1)) {
-		const after = segment[start + 4];
-		if (after === undefined || !/[A-Za-z0-9_]/.test(after)) return start + 3;
-	}
-	return -1;
-}
-
-/** Whether `$` at `index` starts a shell parameter expansion (variable, positional, or `${…}`). */
-function isVariableExpansionStart(text: string, index: number): boolean {
-	const next = text[index + 1];
-	return next !== undefined && (next === "{" || next === "(" || /[A-Za-z0-9_@*#?$!-]/.test(next));
-}
-
 /**
  * POSIX-style word splitter aware of quotes and backslash escapes; an unterminated quote simply yields
  * the tokens collected so far (the prefix the shell would have parsed before the syntax error).
@@ -542,8 +434,7 @@ function tokenizeSegment(segment: string): string[] {
 		if (ch === "<" || ch === ">") {
 			// Split redirection operators out of glued words (`git push>/dev/null`, `2>>out`) so the
 			// command words before them stay intact; a leading fd digit stays glued to the operator.
-			let opEnd = i;
-			while (opEnd + 1 < segment.length && (segment[opEnd + 1] === "<" || segment[opEnd + 1] === ">")) opEnd++;
+			const opEnd = redirectOperatorEnd(segment, i);
 			const op = segment.slice(i, opEnd + 1);
 			if (inToken && /^\d+$/.test(current)) {
 				tokens.push(current + op);
@@ -576,135 +467,32 @@ function tokenizeSegment(segment: string): string[] {
 
 /** Basename of a command word (handling `/` and `\` separators), lowercased, with a trailing `.exe` stripped. */
 function commandBasename(word: string): string {
-	const parts = word.split(/[\\/]/).filter((part) => part.length > 0);
-	const base = (parts.at(-1) ?? word).toLowerCase();
-	return base.endsWith(".exe") ? base.slice(0, -4) : base;
+	return rawCommandBasename(word, { stripExe: true });
 }
 
-/** Whether a token is a shell executable (`sh`, `bash`, `/bin/bash`, ...). */
-function isShellExecutable(word: string): boolean {
-	return SHELL_EXECUTABLES.has(commandBasename(word));
-}
-
-/** Whether a token is PowerShell (`pwsh`, `pwsh.exe`, `powershell`, `powershell.exe`, with optional path). */
-function isPwshExecutable(word: string): boolean {
-	const base = commandBasename(word);
-	return base === "pwsh" || base === "powershell";
-}
-
-/** PowerShell `-Command` (case-insensitive prefix `-c`..`-command`). */
-function isPwshCommandOption(option: string): boolean {
-	return option.length >= 1 && "command".startsWith(option);
-}
-
-/** PowerShell valueless switches (case-insensitive prefixes: `-nop`..`-noprofile`, `-noe`..`-noexit`, `-nol`..`-nologo`, `-noni`..`-noninteractive`). */
-function isPwshFlagOption(option: string): boolean {
-	return (
-		(option.length >= 3 && "noprofile".startsWith(option)) ||
-		(option.length >= 3 && "noexit".startsWith(option)) ||
-		(option.length >= 3 && "nologo".startsWith(option)) ||
-		(option.length >= 4 && "noninteractive".startsWith(option))
-	);
-}
-
-/** PowerShell value-taking options (`-ExecutionPolicy`, `-WindowStyle`, `-WorkingDirectory`, ...), case-insensitive prefixes. */
-function isPwshValueOption(option: string): boolean {
-	return (
-		option === "ep" ||
-		(option.length >= 2 && "executionpolicy".startsWith(option)) ||
-		option === "w" ||
-		(option.length >= 2 && "windowstyle".startsWith(option)) ||
-		option === "wd" ||
-		(option.length >= 2 && "workingdirectory".startsWith(option)) ||
-		(option.length >= 6 && "configurationname".startsWith(option)) ||
-		option === "if" ||
-		(option.length >= 3 && "inputformat".startsWith(option)) ||
-		option === "o" ||
-		option === "of" ||
-		(option.length >= 2 && "outputformat".startsWith(option)) ||
-		(option.length >= 3 && "settingsfile".startsWith(option)) ||
-		option === "cus" ||
-		(option.length >= 4 && "custompipename".startsWith(option)) ||
-		(option.length >= 1 && "version".startsWith(option)) ||
-		(option.length >= 2 && "psconsolefile".startsWith(option))
-	);
+function hasUnknownOrProcSub(word: string | undefined): boolean {
+	return word !== undefined && (word.includes(XARGS_UNKNOWN_MARK) || word.includes(PROCESS_SUBSTITUTION_MARK));
 }
 
 /**
- * Inspect a `pwsh`/`powershell` invocation: strip redirections, parse PowerShell options (including `-Command:<payload>`
- * and `-Command -` stdin mode), inspect command payloads recursively, and fail closed when reading stdin.
+ * Inspect a `pwsh`/`powershell` invocation: delegate option/redirection parsing to the shared `parsePwshArgs`,
+ * inspect command payloads recursively, and fail closed on unknown markers or stdin-sourced scripts.
  */
 function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: number): boolean {
-	const args: string[] = [];
-	let redirectTarget = false;
-	let stdinSource = false;
-	for (const word of rest) {
-		if (redirectTarget) {
-			redirectTarget = false;
-			continue;
-		}
-		if (STDIN_SCRIPT_PATHS.test(word)) {
-			stdinSource = true;
-			continue;
-		}
-		if (/^\d*[<>]/.test(word)) {
-			if (word.includes("<")) stdinSource = true;
-			redirectTarget = /^\d*[<>]+$/.test(word);
-			continue;
-		}
-		args.push(word);
+	const parsed = parsePwshArgs(rest, { normalizeWord: stripVarMarks });
+	if (parsed.isFileFlag) {
+		if (hasUnknownOrProcSub(parsed.scriptWord?.word)) return true;
+		return !parsed.scriptOperand && (parsed.stdinSource || pipedIn);
 	}
-	let scriptOperand = false;
-	let optionsDone = false;
-	for (let i = 0; i < args.length; i++) {
-		const word = args[i]!;
-		if (!word) continue;
-		if (!optionsDone && word === "--") {
-			optionsDone = true;
-			continue;
-		}
-		if (!optionsDone && word.startsWith("-") && word.length > 1) {
-			const body = stripVarMarks(word).slice(1);
-			const colon = body.indexOf(":");
-			const option = (colon >= 0 ? body.slice(0, colon) : body).toLowerCase();
-			const attached = colon >= 0 ? body.slice(colon + 1) : undefined;
-			if (isPwshCommandOption(option)) {
-				const tail = args.slice(i + 1);
-				const parts = attached !== undefined ? [attached, ...tail] : tail;
-				if (parts.some((p) => p.includes(XARGS_UNKNOWN_MARK) || p.includes(PROCESS_SUBSTITUTION_MARK))) return true;
-				const payload = parts.map(stripVarMarks).filter((part) => part.length > 0).join(" ");
-				if (payload.trim() === "-") return true;
-				if (!payload) return false;
-				return commandContainsGitPush(payload, depth + 1);
-			}
-			if (option.length >= 1 && "file".startsWith(option)) {
-				const fileArg = attached ?? args[i + 1];
-				if (fileArg && (fileArg.includes(XARGS_UNKNOWN_MARK) || fileArg.includes(PROCESS_SUBSTITUTION_MARK))) return true;
-				return false;
-			}
-			if (isPwshFlagOption(option)) continue;
-			if (isPwshValueOption(option)) {
-				if (attached === undefined) i += 1;
-				continue;
-			}
-			continue;
-		}
-		optionsDone = true;
-		if (word.includes(XARGS_UNKNOWN_MARK) || word.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-		scriptOperand = true;
-		break;
+	if (parsed.sawCommandFlag) {
+		const parts = parsed.commandParts ?? (parsed.commandString ? [parsed.commandString] : []);
+		if (parts.some((part) => hasUnknownOrProcSub(part.word))) return true;
+		const payload = parsed.commandString?.word ?? "";
+		if (!payload) return false;
+		return commandContainsGitPush(payload, depth + 1);
 	}
-	return !scriptOperand && (stdinSource || pipedIn);
-}
-
-/** Whether a token looks like the `-c`/`+c` flag or a combined short flag containing `c` (e.g. `-lc`, `+lc`). */
-function isDashCFlag(token: string): boolean {
-	return /^[+-][A-Za-z]*c[A-Za-z]*$/.test(token);
-}
-
-/** Whether a shell option token selects stdin as the script source (`-s`, `--stdin`, or a short-flag cluster containing `s`). */
-function isShellStdinFlag(token: string): boolean {
-	return token === "--stdin" || /^-[A-Za-z]*s[A-Za-z]*$/.test(token);
+	if (hasUnknownOrProcSub(parsed.scriptWord?.word)) return true;
+	return !parsed.scriptOperand && (parsed.stdinSource || pipedIn);
 }
 
 /** Quote shell tokens so re-scanning them yields the same simple-command words. */
@@ -1056,22 +844,10 @@ function gitTokensRunPush(
 
 /** Split redirection glue (`bash<<<'git push'`, `bash<f`) off a known command head into separate tokens. */
 function splitRedirectGlueTokens(rawTokens: readonly string[]): string[] {
-	const out: string[] = [];
-	for (const token of rawTokens) {
-		const glue = /^([^\s<>]+)(\d*[<>]+)([^]*)$/.exec(token);
-		if (glue === null || !glue[1] || !glue[2]) {
-			out.push(token);
-			continue;
-		}
-		const base = commandBasename(glue[1]);
-		if (!isShellExecutable(glue[1]) && !isPwshExecutable(glue[1]) && base !== "git" && !WRAPPER_NAMES.has(base)) {
-			out.push(token);
-			continue;
-		}
-		out.push(glue[1], glue[2]);
-		if (glue[3]) out.push(glue[3]);
-	}
-	return out;
+	return splitRedirectGlue(rawTokens, (head) => {
+		const base = commandBasename(head);
+		return isPosixShellExecutable(head) || isPwshExecutable(head) || base === "git" || WRAPPER_NAMES.has(base);
+	});
 }
 
 const WRAPPER_NAMES = new Set([
@@ -1094,192 +870,17 @@ const WRAPPER_NAMES = new Set([
 	"find",
 ]);
 
-/**
- * Passive heads: commands that only read, filter or print their arguments and never execute another program from them.
- * Aligned with `worktree-guard.ts` so wrapped text (`flock /tmp/lock rg 'git push'`-style heads) does not cause false
- * positives, while any unlisted head is treated as a possible launcher by `scanUnknownLauncher`.
- */
-const PASSIVE_HEADS = new Set([
-	"echo",
-	"printf",
-	"cat",
-	"head",
-	"tail",
-	"wc",
-	"rg",
-	"grep",
-	"diff",
-	"ls",
-	"stat",
-	"du",
-	"df",
-	"sort",
-	"uniq",
-	"jq",
-	"pwd",
-	"file",
-	"which",
-	"type",
-	"tree",
-	"sed",
-	"rev",
-	"cut",
-	"tr",
-	"tee",
-	"xxd",
-	"od",
-	"nl",
-	"basename",
-	"dirname",
-	"realpath",
-	"readlink",
-	"column",
-	"date",
-	"cal",
-	"tac",
-	"join",
-	"paste",
-	"fold",
-	"fmt",
-	"comm",
-	"cmp",
-	"md5sum",
-	"sha1sum",
-	"sha256sum",
-	"more",
-	"less",
-	"zless",
-	"bzcat",
-	"zcat",
-	"mkdir",
-	"touch",
-	"rm",
-	"rmdir",
-	"cp",
-	"mv",
-	"chmod",
-	"chown",
-	"chgrp",
-	"test",
-	"[",
-	"cd",
-	"pushd",
-	"popd",
-	"sleep",
-	"true",
-	"false",
-	"mktemp",
-	"mkfifo",
-	"install",
-	"rsync",
-	"unset",
-	"export",
-	"ln",
-	"node",
-	"tsc",
-	"tsx",
-	"vitest",
-	"jest",
-	"mocha",
-	"biome",
-	"eslint",
-	"prettier",
-	"oxlint",
-	"find",
-	"fd",
-	"ag",
-	"ack",
-	"curl",
-	"wget",
-	"tar",
-	"gzip",
-	"gunzip",
-	"zip",
-	"unzip",
-	"python",
-	"python3",
-	"awk",
-	"gawk",
-	"mawk",
-	"patch",
-	"cargo",
-	"go",
-	"rustc",
-	"gcc",
-	"clang",
-]);
-
-/** Package managers and package-binary launchers (`npx`/`pnpx`/`bunx`/`corepack`/`<manager> dlx|exec`). */
-const PACKAGE_MANAGER_HEADS = new Set(["pnpm", "pn", "npm", "yarn", "bun"]);
+/** Package-binary launchers (`npx`/`pnpx`/`bunx`/`corepack`/`<manager> dlx|exec`). */
 const NPX_LIKE_HEADS = new Set(["npx", "pnpx", "bunx"]);
 const OTHER_LAUNCHER_HEADS = new Set(["corepack"]);
-const LAUNCHER_OPTIONS_WITH_VALUE = new Set(["-p", "--package", "--prefix", "-c", "--call"]);
-const LAUNCH_SUBCOMMANDS = new Set(["dlx", "exec", "x"]);
-const PNPM_OPTIONS_WITH_VALUE = new Set([
-	"-C",
-	"--dir",
-	"-F",
-	"--filter",
-	"--filter-prod",
-	"--test-pattern",
-	"--changed-files-ignore-pattern",
-	"--loglevel",
-	"--reporter",
-	"--store-dir",
-	"--virtual-store-dir",
-	"--modules-dir",
-	"--prefix",
-	"--config",
-]);
-const NPM_OPTIONS_WITH_VALUE = new Set([
-	"-C",
-	"--prefix",
-	"-w",
-	"--workspace",
-	"--loglevel",
-	"--registry",
-	"--cache",
-	"--userconfig",
-]);
-const YARN_OPTIONS_WITH_VALUE = new Set([
-	"--cwd",
-	"--modules-folder",
-	"--cache-folder",
-	"--preferred-cache-folder",
-]);
-const BUN_OPTIONS_WITH_VALUE = new Set(["--cwd", "-c", "--config"]);
-const COREPACK_OPTIONS_WITH_VALUE = new Set(["--cache", "--install-directory", "--bin"]);
-
-function managerOptionsWithValue(base: string): ReadonlySet<string> | undefined {
-	if (base === "pnpm" || base === "pn") return PNPM_OPTIONS_WITH_VALUE;
-	if (base === "npm") return NPM_OPTIONS_WITH_VALUE;
-	if (base === "yarn") return YARN_OPTIONS_WITH_VALUE;
-	if (base === "bun") return BUN_OPTIONS_WITH_VALUE;
-	return undefined;
-}
 
 function isKnownLauncherHead(base: string): boolean {
-	return PACKAGE_MANAGER_HEADS.has(base) || NPX_LIKE_HEADS.has(base) || OTHER_LAUNCHER_HEADS.has(base);
+	return PACKAGE_MANAGER_NAMES.has(base) || NPX_LIKE_HEADS.has(base) || OTHER_LAUNCHER_HEADS.has(base);
 }
 
 /** Heads already analysed by the precise branches plus passive text tools that never run their arguments. */
 function isKnownCommandHead(base: string): boolean {
-	return base === "git" || PASSIVE_HEADS.has(base) || SHELL_EXECUTABLES.has(base) || isKnownLauncherHead(base);
-}
-
-/** First positional argument, skipping options and the values they consume; `--` ends option parsing. */
-function firstPositionalIndex(rest: readonly string[], optionsWithValue: ReadonlySet<string>): number {
-	for (let i = 0; i < rest.length; i++) {
-		const token = rest[i]!;
-		if (token === "--") return i + 1 < rest.length ? i + 1 : -1;
-		if (optionsWithValue.has(token)) {
-			i += 1;
-			continue;
-		}
-		if (token.startsWith("-") && token.length > 1) continue;
-		return i;
-	}
-	return -1;
+	return base === "git" || PASSIVE_HEADS.has(base) || POSIX_SHELL_BINARIES.has(base) || isKnownLauncherHead(base);
 }
 
 /** Arguments after a manager's launching subcommand (`pnpm dlx`, `npm exec`, `yarn x`), if it is one. */
@@ -1300,33 +901,24 @@ function launcherPayloadCandidates(base: string, rest: readonly string[]): reado
 
 /** `npx -c 'git push'` / manager `exec -c '…'`: the payload is shell command text. */
 function launcherShellPayload(base: string, rest: readonly string[]): string | undefined {
-	const candidates = launcherPayloadCandidates(base, rest);
-	if (candidates === undefined) return undefined;
-	for (let i = 0; i < candidates.length; i++) {
-		const flag = candidates[i]!;
-		if (flag === "-c" || flag === "--call") return candidates[i + 1];
-		if (flag.startsWith("--call=")) return flag.slice("--call=".length);
-		// npm/nopt accepts the glued short form `-c=<payload>` (`npx -c='git push'` tokenizes as one `-c=git push` word).
-		if (flag.startsWith("-c=")) return flag.slice("-c=".length);
-	}
-	return undefined;
+	return extractLauncherShellPayload(launcherPayloadCandidates(base, rest));
 }
 
 /** Tokens of the binary a launcher actually forwards to, if any. */
 function launcherTargetRest(base: string, rest: readonly string[]): readonly string[] | undefined {
 	if (NPX_LIKE_HEADS.has(base)) {
-		const index = firstPositionalIndex(rest, LAUNCHER_OPTIONS_WITH_VALUE);
+		const index = firstPositionalIndex(rest, LAUNCHER_OPTS_WITH_VALUE);
 		return index >= 0 ? rest.slice(index) : undefined;
 	}
 	if (base === "corepack") {
-		const index = firstPositionalIndex(rest, COREPACK_OPTIONS_WITH_VALUE);
+		const index = firstPositionalIndex(rest, COREPACK_OPTS_WITH_VALUE);
 		return index >= 0 ? rest.slice(index) : undefined;
 	}
 	const launchRest = managerLaunchRest(base, rest);
 	if (launchRest === undefined) return undefined;
 	const separator = launchRest.indexOf("--");
 	const candidates = separator >= 0 ? launchRest.slice(separator + 1) : launchRest;
-	const index = firstPositionalIndex(candidates, LAUNCHER_OPTIONS_WITH_VALUE);
+	const index = firstPositionalIndex(candidates, LAUNCHER_OPTS_WITH_VALUE);
 	return index >= 0 ? candidates.slice(index) : undefined;
 }
 
@@ -1350,7 +942,7 @@ function isPotentialInnerHead(word: string): boolean {
 	const base = commandBasename(word);
 	return (
 		base === "git" ||
-		isShellExecutable(word) ||
+		isPosixShellExecutable(word) ||
 		isPwshExecutable(word) ||
 		WRAPPER_NAMES.has(base) ||
 		isKnownLauncherHead(base)
@@ -1861,99 +1453,17 @@ function tokensRunGitPush(
 	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 	if (isPwshExecutable(commandWord)) return pwshRunsGitPush(tokens.slice(i + 1), pipedIn, depth);
-	if (isShellExecutable(commandWord)) {
-		const rest = tokens.slice(i + 1);
-		// `-c` is a flag, not a value option: the command string is the first non-option operand after
-		// `--` and any other options. Value options (`--rcfile r`, `--init-file r`, `-O extglob`,
-		// `-o pipefail`) consume their argument first.
-		let sawCommandFlag = false;
-		let operandIndex = -1;
-		let afterShellDoubleDash = false;
-		for (let k = 0; k < rest.length; k++) {
-			const token = rest[k]!;
-			if (!afterShellDoubleDash && token === "--") {
-				afterShellDoubleDash = true;
-				continue;
-			}
-			if (!afterShellDoubleDash && (token === "--version" || token === "--help") && !sawCommandFlag) return false;
-			if (!afterShellDoubleDash) {
-				const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
-				if (isDashCFlag(token)) sawCommandFlag = true;
-				// A short option cluster takes a value when `o`/`O` appears anywhere in it (`-cO extglob`,
-				// `-Oc extglob`, `-Eo pipefail`), while a `c` in the same cluster still selects
-				// command-string mode. This branch only runs for POSIX shells in SHELL_EXECUTABLES
-				// (sh/bash/zsh/dash/ksh/ash), never pwsh/powershell long options like `-NoProfile`.
-				const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(token);
-				if (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue) {
-					const value = token.includes("=") ? token : rest[k + 1];
-					if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
-						return true;
-					}
-					if (!token.includes("=")) k += 1;
-					continue;
-				}
-				if (token.startsWith("-") || token.startsWith("+")) continue;
-			}
-			operandIndex = k;
-			break;
-		}
-		if (sawCommandFlag) {
+	if (isPosixShellExecutable(commandWord)) {
+		const parsed = parsePosixShellArgs(tokens.slice(i + 1), { normalizeWord: stripVarMarks });
+		if (parsed.optionValues.some((val) => hasUnknownOrProcSub(val.word))) return true;
+		if (parsed.sawCommandFlag) {
 			// Missing command operand or an unknown expansion fails closed instead of assuming safe.
-			if (operandIndex < 0) return true;
-			const nested = rest[operandIndex]!;
-			if (nested.includes(XARGS_UNKNOWN_MARK) || nested.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-			return commandContainsGitPush(expandShellPositionals(nested, rest.slice(operandIndex + 1)), depth + 1);
+			if (!parsed.commandString || hasUnknownOrProcSub(parsed.commandString.word)) return true;
+			const argWords = parsed.commandArgs.map((arg) => arg.word);
+			return commandContainsGitPush(expandShellPositionals(parsed.commandString.word, argWords), depth + 1);
 		}
-		// No `-c`: a shell reading its script from stdin/herestring/redirect/pipe/process substitution
-		// hides the payload from static inspection, so fail closed (aligned with worktree-guard).
-		let scriptOperand = false;
-		let redirectTarget = false;
-		let stdinSource = false;
-		let stdinMode = false;
-		let afterDoubleDash = false;
-		for (let k = 0; k < rest.length; k++) {
-			const word = rest[k]!;
-			if (scriptOperand) continue;
-			if (redirectTarget) {
-				redirectTarget = false;
-				continue;
-			}
-			if (STDIN_SCRIPT_PATHS.test(word)) {
-				stdinSource = true;
-				continue;
-			}
-			if (/^\d*[<>]/.test(word)) {
-				stdinSource = true;
-				redirectTarget = /^\d*[<>]+$/.test(word);
-				continue;
-			}
-			if (!afterDoubleDash && word === "--") {
-				afterDoubleDash = true;
-				continue;
-			}
-			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-			const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word);
-			if (!afterDoubleDash && (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue)) {
-				const value = word.includes("=") ? word : rest[k + 1];
-				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
-					return true;
-				}
-				if (!word.includes("=")) k += 1;
-				continue;
-			}
-			if (!afterDoubleDash && /^[-+]/.test(word)) {
-				if (isShellStdinFlag(word)) stdinMode = true;
-				continue;
-			}
-			// `-s`/`--stdin` makes every non-option word a positional argument, not a script file; keep the
-			// stdin fail-closed check armed instead of treating the first positional as a script operand.
-			if (!stdinMode) {
-				// Only the script-operand position itself is command text; trailing argv words are not.
-				if (word.includes(XARGS_UNKNOWN_MARK) || word.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-				scriptOperand = true;
-			}
-		}
-		if (!scriptOperand && (stdinSource || pipedIn || stdinMode)) {
+		if (hasUnknownOrProcSub(parsed.scriptWord?.word)) return true;
+		if (!parsed.scriptOperand && (parsed.stdinSource || pipedIn || parsed.stdinMode)) {
 			return true;
 		}
 		return false;

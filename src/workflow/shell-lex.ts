@@ -1,0 +1,793 @@
+/**
+ * Shared pure shell lexical and option-parsing primitives for guard modules (`worktree-guard.ts`
+ * and `git-push-guard.ts`).
+ *
+ * Zero external or `node:*` dependencies so both host modules and the `--experimental-strip-types`
+ * rack direct-run closure can import it directly. Guards keep their own predicate logic and
+ * variable-marking tokenizers while sharing a single source of truth for:
+ * - POSIX/PowerShell executable sets, redirection/stdin detection, and shell option parsing;
+ * - ANSI-C `$'…'` quote scanning & escape decoding;
+ * - `${…}`, `$VAR`, and unquoted `$IFS` / `${IFS…}` expansion boundary helpers;
+ * - passive-head and package-manager/launcher option tables.
+ */
+
+/** POSIX shell binary names (lowercased, without path or `.exe`). */
+export const POSIX_SHELL_BINARIES: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
+
+/** PowerShell binary names (lowercased, with and without `.exe`). */
+export const PWSH_BINARIES: ReadonlySet<string> = new Set(["pwsh", "pwsh.exe", "powershell", "powershell.exe"]);
+
+/** All supported shell executables (POSIX shells plus PowerShell). */
+export const SHELL_BINARIES: ReadonlySet<string> = new Set([...POSIX_SHELL_BINARIES, ...PWSH_BINARIES]);
+
+/**
+ * Script operands that read from stdin rather than a script file (`bash /dev/stdin <<< …`,
+ * `sh /dev/fd/0`, `sh /proc/self/fd/0`), hiding the executed payload from static inspection.
+ */
+export const STDIN_SCRIPT_PATHS = /^(?:\/dev\/stdin|\/dev\/fd\/\d+|\/proc\/self\/fd\/\d+)$/;
+
+/**
+ * Short-option cluster that hands a POSIX shell a command string (`-c`, `+c`, `-lc`, `-cl`, `+lc`,
+ * `-Ec`, `-Tc`, `-Oc`, etc.). PowerShell's single-dash long options (`-NoProfile`, `-Command`) are
+ * handled by `parsePwshArgs` instead.
+ */
+export const SHELL_COMMAND_FLAG = /^[+-][A-Za-z]*c[A-Za-z]*$/;
+
+/**
+ * POSIX shell options that consume the following word as a value (`bash -o pipefail`,
+ * `bash -O extglob`, `bash --rcfile r`, `zsh --emulate sh`); the consumed value is not an operand.
+ */
+export const SHELL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+	"-o",
+	"+o",
+	"-O",
+	"+O",
+	"--rcfile",
+	"--init-file",
+	"--shopt",
+	"--emulate",
+]);
+
+/**
+ * Passive heads: commands that only inspect, filter, format, or operate on paths/data and never
+ * execute another program from their positional arguments. Used by unknown-launcher scans to
+ * separate benign text/file commands from potential wrapper/launcher executables.
+ */
+export const PASSIVE_HEADS: ReadonlySet<string> = new Set([
+	"echo",
+	"printf",
+	"cat",
+	"head",
+	"tail",
+	"wc",
+	"wc.exe",
+	"rg",
+	"grep",
+	"diff",
+	"ls",
+	"stat",
+	"du",
+	"df",
+	"sort",
+	"uniq",
+	"jq",
+	"pwd",
+	"file",
+	"which",
+	"type",
+	"tree",
+	"sed",
+	"rev",
+	"cut",
+	"tr",
+	"tee",
+	"xxd",
+	"od",
+	"nl",
+	"basename",
+	"dirname",
+	"realpath",
+	"readlink",
+	"column",
+	"date",
+	"cal",
+	"tac",
+	"join",
+	"paste",
+	"fold",
+	"fmt",
+	"comm",
+	"cmp",
+	"md5sum",
+	"sha1sum",
+	"sha256sum",
+	"more",
+	"less",
+	"zless",
+	"bzcat",
+	"zcat",
+	"mkdir",
+	"touch",
+	"rm",
+	"rmdir",
+	"cp",
+	"mv",
+	"chmod",
+	"chown",
+	"chgrp",
+	"test",
+	"[",
+	"cd",
+	"pushd",
+	"popd",
+	"sleep",
+	"true",
+	"false",
+	"mktemp",
+	"mkfifo",
+	"install",
+	"rsync",
+	"unset",
+	"export",
+	"ln",
+	"node",
+	"tsc",
+	"tsx",
+	"vitest",
+	"jest",
+	"mocha",
+	"biome",
+	"eslint",
+	"prettier",
+	"oxlint",
+	"find",
+	"fd",
+	"ag",
+	"ack",
+	"curl",
+	"wget",
+	"tar",
+	"gzip",
+	"gunzip",
+	"zip",
+	"unzip",
+	"python",
+	"python3",
+	"awk",
+	"gawk",
+	"mawk",
+	"patch",
+	"cargo",
+	"go",
+	"rustc",
+	"gcc",
+	"clang",
+]);
+
+/** Canonical package manager names recognized by launcher forwarding (`corepack`, `npx`, `dlx`, etc.). */
+export const PACKAGE_MANAGER_NAMES: ReadonlySet<string> = new Set(["pnpm", "pn", "npm", "yarn", "bun"]);
+
+/** `<manager> <sub> <binary>` subcommands that forward execution to another binary (`pnpm dlx`, `npm exec`, `yarn x`). */
+export const LAUNCH_SUBCOMMANDS: ReadonlySet<string> = new Set(["dlx", "exec", "x"]);
+
+/** Launcher options that consume the following token (`npx -p pkg <bin>`, `npm exec --package pkg <bin>`). */
+export const LAUNCHER_OPTS_WITH_VALUE: ReadonlySet<string> = new Set(["-p", "--package", "--prefix", "-c", "--call"]);
+
+export const PNPM_OPTS_WITH_VALUE: ReadonlySet<string> = new Set([
+	"-C",
+	"--dir",
+	"-F",
+	"--filter",
+	"--filter-prod",
+	"--test-pattern",
+	"--changed-files-ignore-pattern",
+	"--loglevel",
+	"--reporter",
+	"--store-dir",
+	"--virtual-store-dir",
+	"--modules-dir",
+	"--prefix",
+	"--config",
+]);
+
+export const NPM_OPTS_WITH_VALUE: ReadonlySet<string> = new Set([
+	"-C",
+	"--prefix",
+	"-w",
+	"--workspace",
+	"--loglevel",
+	"--registry",
+	"--cache",
+	"--userconfig",
+]);
+
+export const YARN_OPTS_WITH_VALUE: ReadonlySet<string> = new Set([
+	"--cwd",
+	"--modules-folder",
+	"--cache-folder",
+	"--preferred-cache-folder",
+]);
+
+export const BUN_OPTS_WITH_VALUE: ReadonlySet<string> = new Set(["--cwd", "-c", "--config"]);
+
+export const COREPACK_OPTS_WITH_VALUE: ReadonlySet<string> = new Set(["--cache", "--install-directory", "--bin"]);
+
+/** Options-with-value table for a canonical package-manager name (`pnpm`/`pn`/`npm`/`yarn`/`bun`). */
+export function managerOptionsWithValue(base: string): ReadonlySet<string> | undefined {
+	if (base === "pnpm" || base === "pn") return PNPM_OPTS_WITH_VALUE;
+	if (base === "npm") return NPM_OPTS_WITH_VALUE;
+	if (base === "yarn") return YARN_OPTS_WITH_VALUE;
+	if (base === "bun") return BUN_OPTS_WITH_VALUE;
+	return undefined;
+}
+
+/**
+ * Extract the lowercased basename of a command word (handling `/` and `\` path separators).
+ * When `stripExe` is true, trailing `.exe` is stripped and trailing slashes are ignored (used by
+ * callers that compare canonical command names without `.exe` variants).
+ */
+export function commandBasename(word: string, options?: { stripExe?: boolean }): string {
+	if (options?.stripExe) {
+		const parts = word.split(/[\\/]/).filter((part) => part.length > 0);
+		const base = (parts.at(-1) ?? word).toLowerCase();
+		return base.endsWith(".exe") ? base.slice(0, -4) : base;
+	}
+	return (word.split(/[\\/]/).pop() ?? word).toLowerCase();
+}
+
+/** Whether a token names a POSIX shell executable (`sh`, `bash`, `/bin/bash`, etc.). */
+export function isPosixShellExecutable(word: string): boolean {
+	return POSIX_SHELL_BINARIES.has(commandBasename(word, { stripExe: true }));
+}
+
+/** Whether a token names PowerShell (`pwsh`, `pwsh.exe`, `powershell`, `powershell.exe`, with optional path). */
+export function isPwshExecutable(word: string): boolean {
+	const base = commandBasename(word, { stripExe: true });
+	return base === "pwsh" || base === "powershell";
+}
+
+/** Whether a token looks like a POSIX `-c`/`+c` command-string flag or short-flag cluster containing `c`. */
+export function isDashCFlag(token: string): boolean {
+	return SHELL_COMMAND_FLAG.test(token);
+}
+
+/** Whether a POSIX shell option selects stdin as the script source (`-s`, `--stdin`, or a short cluster containing `s`). */
+export function isShellStdinFlag(token: string): boolean {
+	return token === "--stdin" || /^-[A-Za-z]*s[A-Za-z]*$/.test(token);
+}
+
+/** Whether a POSIX short option cluster takes a following value (`-o`, `-O`, `-Oc`, `+Oc`, `-Eo`, etc.). */
+export function isShortClusterValueShellOption(token: string): boolean {
+	return /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(token);
+}
+
+/** PowerShell `-Command` (case-insensitive prefix `-c`..`-command`). */
+export function isPwshCommandOption(option: string): boolean {
+	return option.length >= 1 && "command".startsWith(option);
+}
+
+/** PowerShell `-File` (case-insensitive prefix `-f`..`-file`). */
+export function isPwshFileOption(option: string): boolean {
+	return option.length >= 1 && "file".startsWith(option);
+}
+
+/** PowerShell valueless switches (case-insensitive prefixes: `-nop`..`-noprofile`, `-noe`..`-noexit`, `-nol`..`-nologo`, `-noni`..`-noninteractive`). */
+export function isPwshFlagOption(option: string): boolean {
+	return (
+		(option.length >= 3 && "noprofile".startsWith(option)) ||
+		(option.length >= 3 && "noexit".startsWith(option)) ||
+		(option.length >= 3 && "nologo".startsWith(option)) ||
+		(option.length >= 4 && "noninteractive".startsWith(option))
+	);
+}
+
+/** PowerShell value-taking options (`-ExecutionPolicy`/`-ex`/`-ep`, `-WindowStyle`/`-w`, `-Version`/`-v`, `-PSConsoleFile`/`-ps`, etc.), case-insensitive prefixes/aliases. */
+export function isPwshValueOption(option: string): boolean {
+	return (
+		option === "ep" ||
+		(option.length >= 2 && "executionpolicy".startsWith(option)) ||
+		option === "w" ||
+		(option.length >= 2 && "windowstyle".startsWith(option)) ||
+		option === "wd" ||
+		(option.length >= 2 && "workingdirectory".startsWith(option)) ||
+		(option.length >= 6 && "configurationname".startsWith(option)) ||
+		option === "if" ||
+		(option.length >= 3 && "inputformat".startsWith(option)) ||
+		option === "o" ||
+		option === "of" ||
+		(option.length >= 2 && "outputformat".startsWith(option)) ||
+		(option.length >= 3 && "settingsfile".startsWith(option)) ||
+		option === "cus" ||
+		(option.length >= 4 && "custompipename".startsWith(option)) ||
+		// No other PowerShell option starts with `v`, so `-v`/`-ver`/… uniquely prefix `version`.
+		(option.length >= 1 && "version".startsWith(option)) ||
+		// `-ps`/`-psc`/… prefix `psconsolefile`; bare `-p` stays unmatched to avoid ambiguous short prefixes.
+		(option.length >= 2 && "psconsolefile".startsWith(option))
+	);
+}
+
+/** Index of the closing `}` of a `${…}` expansion starting at `$`, or -1 when unterminated. */
+export function braceExpansionEnd(text: string, start: number): number {
+	let braces = 1;
+	let j = start + 2;
+	while (j < text.length && braces > 0) {
+		const c = text[j]!;
+		if (c === "\\" && j + 1 < text.length) {
+			j += 2;
+			continue;
+		}
+		if (c === "{") braces++;
+		else if (c === "}") braces--;
+		j++;
+	}
+	return braces === 0 ? j - 1 : -1;
+}
+
+/** Index of the last character of a bare `$NAME` / `$9` / `$?` variable reference starting at `$`, or -1 if none. */
+export function variableReferenceEnd(text: string, start: number): number {
+	const first = text[start + 1];
+	if (first === undefined) return -1;
+	if (/[A-Za-z0-9_]/.test(first)) {
+		let j = start + 2;
+		while (j < text.length && /[A-Za-z0-9_]/.test(text[j]!)) j++;
+		return j - 1;
+	}
+	if ("@*#?$!-".includes(first)) return start + 1;
+	return -1;
+}
+
+/**
+ * End index of an unquoted `$IFS` / `${IFS}` / `${IFS%…}` expansion at `start`, or -1 when the
+ * expansion does not expand the default whitespace separator variable (so `${IFS_CHECK}` and
+ * `$IFS_CHECK` stay ordinary words).
+ */
+export function ifsExpansionEnd(segment: string, start: number): number {
+	const next = segment[start + 1];
+	if (next === "{") {
+		const end = braceExpansionEnd(segment, start);
+		if (end < 0) return -1;
+		const inner = segment.slice(start + 2, end);
+		return /^IFS(?![A-Za-z0-9_])/.test(inner) ? end : -1;
+	}
+	if (segment.startsWith("IFS", start + 1)) {
+		const after = segment[start + 4];
+		if (after === undefined || !/[A-Za-z0-9_]/.test(after)) return start + 3;
+	}
+	return -1;
+}
+
+/** Whether `$` at `index` starts a shell parameter or command expansion (`$VAR`, `$1`, `${…}`, `$(…)`). */
+export function isVariableExpansionStart(text: string, index: number): boolean {
+	const next = text[index + 1];
+	return next !== undefined && (next === "{" || next === "(" || /[A-Za-z0-9_@*#?$!-]/.test(next));
+}
+
+/** Given the index of the opening `'` of an ANSI-C string (`$'…'`), return the index of its closing `'` (or `input.length` if unterminated). */
+export function findAnsiCQuoteEnd(input: string, quoteIndex: number): number {
+	for (let i = quoteIndex + 1; i < input.length; i++) {
+		const ch = input[i]!;
+		if (ch === "\\") {
+			i += 1;
+			continue;
+		}
+		if (ch === "'") return i;
+	}
+	return input.length;
+}
+
+const ANSI_C_SIMPLE_ESCAPES: Record<string, string> = {
+	a: "\x07",
+	b: "\b",
+	e: "\x1b",
+	E: "\x1b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+	v: "\v",
+	"\\": "\\",
+	"'": "'",
+	'"': '"',
+	"?": "?",
+};
+
+/**
+ * Decode bash `$'…'` ANSI-C escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\nnn` octal, `\n\t\r`, `\\`, `\'`, …)
+ * for guard matching; unknown escapes keep both bytes the way bash does. `echo -e` and `printf %b`
+ * also truncate output at `\c`, which callers request with `truncateAtC: true`.
+ */
+export function decodeAnsiCEscapes(content: string, options?: { truncateAtC?: boolean }): string {
+	let out = "";
+	for (let i = 0; i < content.length; i++) {
+		const ch = content[i]!;
+		if (ch !== "\\") {
+			out += ch;
+			continue;
+		}
+		const next = content[i + 1];
+		if (next === undefined) {
+			out += "\\";
+			break;
+		}
+		if (next === "c" && options?.truncateAtC === true) break;
+		const simple = ANSI_C_SIMPLE_ESCAPES[next];
+		if (simple !== undefined) {
+			out += simple;
+			i += 1;
+			continue;
+		}
+		if (next === "x" || next === "u" || next === "U") {
+			const max = next === "x" ? 2 : next === "u" ? 4 : 8;
+			const digits = content
+				.slice(i + 2)
+				.match(/^[0-9a-fA-F]+/)?.[0]
+				?.slice(0, max);
+			if (digits) {
+				const code = Number.parseInt(digits, 16);
+				if (code <= 0x10ffff) {
+					out += String.fromCodePoint(code);
+					i += 1 + digits.length;
+					continue;
+				}
+			}
+			out += `\\${next}`;
+			i += 1;
+			continue;
+		}
+		if (/[0-7]/.test(next)) {
+			const digits = content.slice(i + 1).match(/^[0-7]+/)?.[0].slice(0, 3) ?? "";
+			out += String.fromCodePoint(Number.parseInt(digits, 8));
+			i += digits.length;
+			continue;
+		}
+		// Unknown escape: bash keeps both bytes literally.
+		out += `\\${next}`;
+		i += 1;
+	}
+	return out;
+}
+
+/** Scan a contiguous run of `<`/`>` redirect characters starting at `start` and return the inclusive end index. */
+export function redirectOperatorEnd(text: string, start: number): number {
+	let end = start;
+	while (end + 1 < text.length && (text[end + 1] === "<" || text[end + 1] === ">")) end += 1;
+	return end;
+}
+
+/** Split redirection glue (`bash<<<'cmd'`, `bash<f`) off selected command heads into separate tokens. */
+export function splitRedirectGlueTokens(
+	rawTokens: readonly string[],
+	shouldSplitHead: (head: string) => boolean,
+): string[] {
+	const out: string[] = [];
+	for (const token of rawTokens) {
+		const glue = /^([^\s<>]+)(\d*[<>]+)([^]*)$/.exec(token);
+		if (glue === null || !glue[1] || !glue[2] || !shouldSplitHead(glue[1])) {
+			out.push(token);
+			continue;
+		}
+		out.push(glue[1], glue[2]);
+		if (glue[3]) out.push(glue[3]);
+	}
+	return out;
+}
+
+export interface ShellArgWord {
+	word: string;
+	index: number;
+}
+
+export interface ShellArgParseOptions {
+	/** Optional normalizer applied before option matching (e.g. stripping internal var markers). */
+	normalizeWord?: (word: string) => string;
+}
+
+export interface ShellArgParse {
+	sawCommandFlag: boolean;
+	commandString?: ShellArgWord;
+	/** Non-redirection argument words following `commandString` (POSIX `$0 $1 ...`). */
+	commandArgs: ShellArgWord[];
+	/** Raw words that contributed to a PowerShell `-Command` payload (for expansion/marker checks). */
+	commandParts?: ShellArgWord[];
+	/** Non-redirection words consumed as values of value-taking shell options (`-o`, `--rcfile`, …). */
+	optionValues: ShellArgWord[];
+	/** First non-option script operand when not in `-c`/`-s` mode, or the PowerShell `-File` target. */
+	scriptWord?: ShellArgWord;
+	/** True when an explicit script operand (or `--version`/`--help`) prevents reading stdin. */
+	scriptOperand: boolean;
+	/** True when stdin is explicitly sourced (`-s`/`--stdin`, `/dev/stdin`, `<` redirect, or `pwsh -Command -`). */
+	stdinSource: boolean;
+	/** True when POSIX `-s` / `--stdin` flag was parsed. */
+	stdinMode: boolean;
+	/** True when PowerShell `-File` matched explicitly. */
+	isFileFlag?: boolean;
+}
+
+function identityWord(word: string): string {
+	return word;
+}
+
+/** Filter redirection words out of a shell argument list while recording stdin-sourced scripts. */
+export function collectShellArgWords(
+	rest: readonly string[],
+	options?: ShellArgParseOptions,
+): {
+	args: ShellArgWord[];
+	stdinSource: boolean;
+} {
+	const normalize = options?.normalizeWord ?? identityWord;
+	const args: ShellArgWord[] = [];
+	let redirectTarget = false;
+	let stdinSource = false;
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i]!;
+		const clean = normalize(word);
+		if (redirectTarget) {
+			redirectTarget = false;
+			continue;
+		}
+		if (STDIN_SCRIPT_PATHS.test(clean)) {
+			stdinSource = true;
+			continue;
+		}
+		if (/^\d*[<>]/.test(clean)) {
+			// Input redirections (`<`, `<<<`, `0<`, `<>`) supply stdin; pure output redirections (`2>/dev/null`) do not.
+			if (clean.includes("<")) stdinSource = true;
+			redirectTarget = /^\d*[<>]+$/.test(clean);
+			continue;
+		}
+		args.push({ word, index: i });
+	}
+	return { args, stdinSource };
+}
+
+/**
+ * Dedicated PowerShell argument parser: PowerShell options are case-insensitive prefixes (not
+ * POSIX short clusters), `-Command`/`-c` joins every remaining word as the command text (while
+ * `-Command -` reads stdin), and `-File`/`-f` names a script file (or `-` for stdin).
+ */
+export function parsePwshArgs(rest: readonly string[], options?: ShellArgParseOptions): ShellArgParse {
+	const normalize = options?.normalizeWord ?? identityWord;
+	const { args, stdinSource } = collectShellArgWords(rest, options);
+	let scriptOperand = false;
+	let scriptWord: ShellArgWord | undefined;
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		const clean = normalize(arg.word);
+		if (!clean) continue;
+		if (!optionsDone && clean === "--") {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && clean.startsWith("-") && clean.length > 1) {
+			const body = clean.slice(1);
+			const colon = body.indexOf(":");
+			const option = (colon >= 0 ? body.slice(0, colon) : body).toLowerCase();
+			const attached = colon >= 0 ? body.slice(colon + 1) : undefined;
+			if (isPwshCommandOption(option)) {
+				const tail = args.slice(i + 1);
+				const commandParts: ShellArgWord[] = attached !== undefined ? [arg, ...tail] : tail;
+				const payloadParts =
+					attached !== undefined
+						? [attached, ...tail.map((item) => normalize(item.word))]
+						: tail.map((item) => normalize(item.word));
+				const payload = payloadParts.filter((part) => part.length > 0).join(" ");
+				const firstIndex = attached !== undefined ? arg.index : (tail[0]?.index ?? arg.index);
+				// PowerShell documents `-Command -` / `-c -` as reading commands from stdin.
+				if (payload.trim() === "-") {
+					return {
+						sawCommandFlag: false,
+						commandArgs: [],
+						optionValues: [],
+						scriptOperand,
+						stdinSource: true,
+						stdinMode: false,
+						commandParts,
+					};
+				}
+				return {
+					sawCommandFlag: true,
+					commandString: { word: payload, index: firstIndex },
+					commandArgs: [],
+					optionValues: [],
+					scriptOperand,
+					stdinSource,
+					stdinMode: false,
+					commandParts,
+				};
+			}
+			if (isPwshFileOption(option)) {
+				const fileWord: ShellArgWord | undefined = attached !== undefined ? arg : args[i + 1];
+				const cleanFile = attached !== undefined ? attached : fileWord ? normalize(fileWord.word) : "";
+				if (cleanFile.trim() === "-") {
+					return {
+						sawCommandFlag: false,
+						commandArgs: [],
+						optionValues: [],
+						scriptOperand: false,
+						scriptWord: fileWord,
+						stdinSource: true,
+						stdinMode: false,
+						isFileFlag: true,
+					};
+				}
+				return {
+					sawCommandFlag: false,
+					commandArgs: [],
+					optionValues: [],
+					scriptOperand: Boolean(cleanFile),
+					scriptWord: fileWord,
+					stdinSource,
+					stdinMode: false,
+					isFileFlag: true,
+				};
+			}
+			if (isPwshFlagOption(option)) continue;
+			if (isPwshValueOption(option)) {
+				if (attached === undefined) i += 1;
+				continue;
+			}
+			continue;
+		}
+		optionsDone = true;
+		scriptOperand = true;
+		scriptWord = arg;
+		break;
+	}
+	return {
+		sawCommandFlag: false,
+		commandArgs: [],
+		optionValues: [],
+		scriptOperand,
+		scriptWord,
+		stdinSource,
+		stdinMode: false,
+	};
+}
+
+/**
+ * Parse the arguments of a POSIX shell invocation (`bash -o pipefail -c -- '…'`):
+ * - filters redirections and detects `/dev/stdin` / `<` stdin streams;
+ * - scans options up to `--`, `-`, or the first operand (`-c`/`+c` clusters arm command-string mode,
+ *   `-s`/`--stdin` arms stdin mode across positional args, `-o`/`-O`/`--rcfile`/`--emulate`/etc.
+ *   and short clusters containing `o`/`O` consume their value);
+ * - returns the command string and trailing `$0 $1 …` args when `-c` was seen, or the first script
+ *   operand otherwise.
+ */
+export function parsePosixShellArgs(rest: readonly string[], options?: ShellArgParseOptions): ShellArgParse {
+	const normalize = options?.normalizeWord ?? identityWord;
+	const { args, stdinSource } = collectShellArgWords(rest, options);
+	const optionValues: ShellArgWord[] = [];
+	let sawCommandFlag = false;
+	let scriptOperand = false;
+	let scriptWord: ShellArgWord | undefined;
+	let stdinMode = false;
+	let optionsDone = false;
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!;
+		const clean = normalize(arg.word);
+		if (!clean) {
+			// A word that folded to nothing (a stripped expansion) still occupies the command operand slot.
+			if (sawCommandFlag) {
+				return {
+					sawCommandFlag,
+					commandString: arg,
+					commandArgs: args.slice(i + 1),
+					optionValues,
+					scriptOperand,
+					stdinSource: stdinSource || stdinMode,
+					stdinMode,
+				};
+			}
+			continue;
+		}
+		if (!optionsDone && (clean === "--" || clean === "-")) {
+			optionsDone = true;
+			continue;
+		}
+		if (!optionsDone && (clean === "--version" || clean === "--help") && !sawCommandFlag) {
+			return {
+				sawCommandFlag: false,
+				commandArgs: [],
+				optionValues,
+				scriptOperand: true,
+				stdinSource: false,
+				stdinMode: false,
+			};
+		}
+		if (!optionsDone && (clean.startsWith("-") || clean.startsWith("+")) && clean.length > 1) {
+			if (isDashCFlag(clean)) sawCommandFlag = true;
+			if (isShellStdinFlag(clean)) stdinMode = true;
+			const eq = clean.indexOf("=");
+			const optionName = eq >= 0 ? clean.slice(0, eq) : clean;
+			if (SHELL_VALUE_OPTIONS.has(optionName) || isShortClusterValueShellOption(clean)) {
+				if (eq >= 0) {
+					optionValues.push(arg);
+				} else {
+					const val = args[i + 1];
+					if (val !== undefined) optionValues.push(val);
+					i += 1;
+				}
+			}
+			continue;
+		}
+		optionsDone = true;
+		if (sawCommandFlag) {
+			return {
+				sawCommandFlag,
+				commandString: arg,
+				commandArgs: args.slice(i + 1),
+				optionValues,
+				scriptOperand,
+				stdinSource: stdinSource || stdinMode,
+				stdinMode,
+			};
+		}
+		// `-s`/`--stdin` treats positional words as `$1...` arguments, never as a script path.
+		if (!stdinMode) {
+			scriptWord ??= arg;
+			scriptOperand = true;
+			break;
+		}
+	}
+	return {
+		sawCommandFlag,
+		commandArgs: [],
+		optionValues,
+		scriptOperand,
+		scriptWord,
+		stdinSource: stdinSource || stdinMode,
+		stdinMode,
+	};
+}
+
+/** Dispatch shell argument parsing to PowerShell or POSIX shell rules based on `shellCmd`. */
+export function parseShellArgs(
+	rest: readonly string[],
+	shellCmd = "",
+	options?: ShellArgParseOptions,
+): ShellArgParse {
+	if (isPwshExecutable(shellCmd)) return parsePwshArgs(rest, options);
+	return parsePosixShellArgs(rest, options);
+}
+
+/** First positional argument index, skipping options and values consumed by `optionsWithValue`; `--` ends option parsing. */
+export function firstPositionalIndex(
+	rest: readonly string[],
+	optionsWithValue: ReadonlySet<string>,
+	options?: {
+		skipEmpty?: boolean;
+		isUnknownSlot?: (index: number) => boolean;
+	},
+): number {
+	const skipEmpty = options?.skipEmpty === true;
+	const isUnknownSlot = options?.isUnknownSlot;
+	for (let i = 0; i < rest.length; i++) {
+		const token = rest[i]!;
+		if (!token && skipEmpty) {
+			if (isUnknownSlot?.(i)) return i;
+			continue;
+		}
+		if (token === "--") return i + 1 < rest.length ? i + 1 : -1;
+		if (optionsWithValue.has(token)) {
+			i += 1;
+			continue;
+		}
+		if (token.startsWith("-") && token.length > 1) continue;
+		return i;
+	}
+	return -1;
+}
+
+/** Extract the shell payload of a launcher `-c` / `--call` (or glued `-c=` / `--call=`) option, if present. */
+export function extractLauncherShellPayload(candidates: readonly string[] | undefined): string | undefined {
+	if (!candidates) return undefined;
+	for (let i = 0; i < candidates.length; i++) {
+		const flag = candidates[i]!;
+		if (flag === "-c" || flag === "--call") return candidates[i + 1];
+		if (flag.startsWith("--call=")) return flag.slice("--call=".length);
+		if (flag.startsWith("-c=")) return flag.slice("-c=".length);
+	}
+	return undefined;
+}
