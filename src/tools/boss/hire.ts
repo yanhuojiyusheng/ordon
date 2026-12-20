@@ -229,7 +229,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				isError: result.status === "error",
 			};
 		},
-		renderResult(result, { expanded }, theme, { outputPad }) {
+		renderResult(result, { expanded }, theme, { outputPad, isError }) {
 			const { details } = result;
 			if (!expanded && details?.status === "admitted") {
 				const names = cardJoin(details.members.map(({ name, codename }) => codename || name));
@@ -240,7 +240,7 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				return new Text(details.requestId ? `${label} · ${details.requestId}` : label, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
-			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			return new Text(isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	};
 }

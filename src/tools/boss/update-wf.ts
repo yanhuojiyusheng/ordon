@@ -52,14 +52,14 @@ export function createUpdateWfTool(
 				...(res.ok ? {} : { isError: true }),
 			};
 		},
-		renderResult(result, { expanded }, theme, { outputPad }) {
+		renderResult(result, { expanded }, theme, { outputPad, isError }) {
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
 			if (expanded) {
-				return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+				return new Text(isError ? theme.fg("error", text) : text, outputPad, 0);
 			}
 			const d = result.details;
 			const head = text.split("\n")[0] ?? "";
-			const ok = d?.ok !== false && !result.isError;
+			const ok = d?.ok !== false && !isError;
 			const badge = ok
 				? theme.fg("success", pickLang(cardLang(), { zh: "✓ 契约已更新", en: "✓ Workflow updated" }))
 				: theme.fg("error", pickLang(cardLang(), { zh: "✗ 更新失败", en: "✗ update_wf failed" }));

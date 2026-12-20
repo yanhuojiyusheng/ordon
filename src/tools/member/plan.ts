@@ -282,7 +282,7 @@ export function createMemberPlanTool(
 				},
 			};
 		},
-		renderResult(result, _opts, theme, { outputPad }) {
+		renderResult(result, _opts, theme, { outputPad, isError }) {
 			const { details } = result;
 			const lang = getLanguage ? getLanguage() : cardLang();
 			if (details?.status === "updated") {
@@ -305,7 +305,7 @@ export function createMemberPlanTool(
 				return new Text(lines.join("\n"), outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
-			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			return new Text(isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	});
 }

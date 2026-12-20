@@ -97,13 +97,13 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				};
 			}
 		},
-		renderResult(result, { expanded }, theme, { outputPad }) {
+		renderResult(result, { expanded }, theme, { outputPad, isError }) {
 			const { details } = result;
 			if (!expanded && details?.status === "sent") {
 				return new Text(`${theme.fg("accent", pickLang(cardLang(), { en: "Talk sent", zh: "已对话" }))} · ${details.codename}`, outputPad, 0);
 			}
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
-			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			return new Text(isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	};
 }

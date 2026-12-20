@@ -48,9 +48,9 @@ export function createFireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				...(result.ok ? {} : { isError: true }),
 			};
 		},
-		renderResult(result, _options, theme, { outputPad }) {
+		renderResult(result, _options, theme, { outputPad, isError }) {
 			const text = result.content.map((item) => (item.type === "text" ? item.text : "")).join("\n");
-			return new Text(result.isError ? theme.fg("error", text) : text, outputPad, 0);
+			return new Text(isError ? theme.fg("error", text) : text, outputPad, 0);
 		},
 	};
 }
