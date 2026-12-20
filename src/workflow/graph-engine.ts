@@ -1206,15 +1206,15 @@ async function applyRunOutcome(
 	if (applied) await executeEffects(host, hooks, wfId, fx);
 }
 
-/** Notify any other running workflows that depend on `completedWfId` as an external upstream edge source. */
+/** Notify any other running workflows that depend on `sourceWfId` as an external upstream edge source. */
 async function triggerDownstreamWorkflows(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
-	completedWfId: string,
+	sourceWfId: string,
 ): Promise<void> {
 	const ledger = readWorkflowLedger(host.paths);
 	const dependents = Object.values(ledger.workflows)
-		.filter((wf) => wf.status === "running" && wf.edges.some((e) => e.from === completedWfId && !wf.nodes[e.from]))
+		.filter((wf) => wf.status === "running" && wf.edges.some((e) => e.from === sourceWfId && !wf.nodes[e.from]))
 		.map((wf) => wf.id);
 	if (dependents.length === 0) return;
 	const ctx: EngineCtx = {
@@ -1263,8 +1263,8 @@ async function executeEffects(
 	}
 	const settled = settleQuiescence(host, hooks, wfId, blocked, options);
 	if (settled.inlineNote) inlineNotes.push(settled.inlineNote);
-	if (settled.completedId) {
-		await triggerDownstreamWorkflows(host, hooks, settled.completedId);
+	if (settled.triggerWfId) {
+		await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
 	}
 	hooks.onChange();
 	return { notes: inlineNotes, warnings, parallelNotes };
@@ -1276,7 +1276,7 @@ function settleQuiescence(
 	wfId: string,
 	freshBlocked: Array<{ nodeId: string; reason: string }>,
 	options: { inline?: boolean },
-): { inlineNote?: string; completedId?: string } {
+): { inlineNote?: string; triggerWfId?: string } {
 	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ledger.workflows[wfId];
 		if (!wf || wf.status !== "running") return undefined;
@@ -1319,24 +1319,24 @@ function settleQuiescence(
 
 	if (out.kind === "blocked") {
 		const card = formatBlockedCard(host, out.snapshot, out.blockedNode, out.reason);
-		if (options.inline) return { inlineNote: card };
+		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
 		notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: true, eventType: "blocker" });
-		return {};
+		return { triggerWfId: out.snapshot.id };
 	}
 
 	if (out.kind === "awaiting_settlement") {
 		const card = formatCompletedOrSettlementCard(host, out.snapshot, true);
-		if (options.inline) return { inlineNote: card };
+		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
 		notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: false, eventType: "delivery" });
-		return {};
+		return { triggerWfId: out.snapshot.id };
 	}
 
 	// kind === "completed" (auto-archived pure read-only / no-worktree workflow)
 	const card = formatCompletedOrSettlementCard(host, out.snapshot, false);
 	archiveWorkflow(host, out.snapshot, "completed");
-	if (options.inline) return { inlineNote: card, completedId: out.snapshot.id };
+	if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
 	notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: false, eventType: "delivery" });
-	return { completedId: out.snapshot.id };
+	return { triggerWfId: out.snapshot.id };
 }
 
 // ---------------------------------------------------------------------------

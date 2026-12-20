@@ -1,0 +1,239 @@
+/**
+ * Cross-workflow external edge wake-up regressions for the v3 workflow engine.
+ *
+ * A downstream workflow whose external upstream edge is pending must wake as soon as the upstream
+ * workflow settles into a terminal-ish state (`awaiting_settlement`, `blocked`, `completed`),
+ * not only when the upstream is explicitly finished.
+ */
+
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { stewardPaths } from "../../src/project/paths.ts";
+import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
+import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
+
+function git(cwd: string, args: string[]): string {
+	return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function initGitRepo(prefix: string): string {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), prefix)));
+	git(dir, ["init", "-b", "master"]);
+	git(dir, ["config", "user.email", "test@example.com"]);
+	git(dir, ["config", "user.name", "Test"]);
+	writeFileSync(join(dir, "a.ts"), "export const a = 1;\n", "utf8");
+	writeFileSync(join(dir, "b.ts"), "export const b = 1;\n", "utf8");
+	git(dir, ["add", "."]);
+	git(dir, ["commit", "-m", "init"]);
+	return dir;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000, label = "condition"): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (predicate()) return;
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	throw new Error(`Timed out waiting for: ${label}`);
+}
+
+interface Harness {
+	dir: string;
+	paths: ReturnType<typeof stewardPaths>;
+	rt: StewardRuntime;
+	runPrompts: Array<{ member: string; prompt: string }>;
+	deliverAs: (
+		memberName: string,
+		taskId: string,
+		summary: string,
+		opts?: { verdict?: DeliverableVerdict; onBeforeDeliver?: () => void },
+	) => { ok: boolean; text?: string; version?: number };
+	waitForMemberRunning: (memberName: string) => Promise<void>;
+}
+
+function makeHarness(
+	prefix: string,
+	members: Array<{ name: string; codename: string; role: "worker" | "reviewer" }>,
+): Harness {
+	const dir = initGitRepo(prefix);
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(
+		team,
+		paths,
+		members.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: "" })),
+	);
+	saveTeam(paths, team);
+
+	const runPrompts: Array<{ member: string; prompt: string }> = [];
+	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		idleCoalesceMs: 0,
+		useConfigNotifyCoalesce: false,
+	});
+	trackRuntime(rt);
+
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+	rt.pool.runTask = async (member: string, prompt: string) => {
+		runPrompts.push({ member, prompt });
+		return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+			gates.set(member, resolve);
+		});
+	};
+
+	const deliverAs: Harness["deliverAs"] = (memberName, taskId, summary, opts) => {
+		opts?.onBeforeDeliver?.();
+		const sender = rt.reload().members[memberName]!;
+		const nextVer = (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
+		const out = (
+			rt as unknown as {
+				delivery: {
+					deliverDeliverable: (
+						m: typeof sender,
+						ev: {
+							kind: "deliver";
+							generation: number;
+							taskId: string;
+							expectedVersion?: number;
+							fields: { summary: string; verdict?: DeliverableVerdict };
+						},
+					) => { ok: boolean; version?: number; text?: string };
+				};
+			}
+		).delivery.deliverDeliverable(sender, {
+			kind: "deliver",
+			generation: sender.generation ?? 1,
+			taskId,
+			expectedVersion: nextVer,
+			fields: { summary, ...(opts?.verdict ? { verdict: opts.verdict } : {}) },
+		});
+		if (out.ok) {
+			const done = gates.get(memberName);
+			if (done) {
+				gates.delete(memberName);
+				done({ status: "done", text: summary });
+			}
+		}
+		return out;
+	};
+
+	const waitForMemberRunning = (memberName: string) =>
+		waitFor(() => gates.has(memberName), 10_000, `member ${memberName} running`);
+
+	return { dir, paths, rt, runPrompts, deliverAs, waitForMemberRunning };
+}
+
+describe("graph-engine cross-workflow wake-up", () => {
+	it("wakes downstream workflow when upstream write pipeline enters awaiting_settlement", async () => {
+		const h = makeHarness("steward-graph-wake-settlement-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+
+		const upstream = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(upstream.ok, upstream.message).toBe(true);
+		const aId = upstream.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		// Downstream B is created while A is still running: its external edge is pending, so B waits.
+		const downstream = await h.rt.createWf("boss", {
+			nodes: { b: { target: "w2", goal: "Run after upstream" } },
+			edges: [{ from: aId, to: "b", when: "pass" }],
+		});
+		expect(downstream.ok, downstream.message).toBe(true);
+		const bId = downstream.wfId!;
+		expect(readWorkflowLedger(h.paths).workflows[bId]!.nodes.b!.state).toBe("waiting");
+		expect(h.runPrompts.filter((p) => p.member === "w2")).toHaveLength(0);
+
+		// Deliver A's write node -> A enters awaiting_settlement (without finish_wf).
+		const aTask = readWorkflowLedger(h.paths).workflows[aId]!.nodes.step!.taskId!;
+		const wtA = h.rt.worktreeOf(aId)!.path;
+		expect(
+			h.deliverAs("w1", aTask, "A wrote a.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wtA, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[aId]?.status === "awaiting_settlement",
+			10_000,
+			"upstream awaiting_settlement",
+		);
+
+		// B must wake and dispatch b without any finish_wf on A.
+		await h.waitForMemberRunning("w2");
+		const bTask = readWorkflowLedger(h.paths).workflows[bId]!.nodes.b!.taskId!;
+		expect(bTask).toBeTruthy();
+		expect(h.deliverAs("w2", bTask, "B done").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[bId]?.status === "awaiting_settlement",
+			10_000,
+			"downstream awaiting_settlement",
+		);
+
+		expect((await h.rt.finishWf("boss", { wfId: bId, outcome: "cancelled" })).ok).toBe(true);
+		expect((await h.rt.finishWf("boss", { wfId: aId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("wakes downstream fail-edge workflow when upstream enters blocked, and does not re-dispatch after cancellation", async () => {
+		const h = makeHarness("steward-graph-wake-blocked-", [
+			{ name: "r1", codename: "Chen", role: "reviewer" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+
+		const upstream = await h.rt.createWf("boss", { target: "r1", goal: "Review a.ts" });
+		expect(upstream.ok, upstream.message).toBe(true);
+		const aId = upstream.wfId!;
+		await h.waitForMemberRunning("r1");
+
+		const downstream = await h.rt.createWf("boss", {
+			nodes: { b: { target: "w2", goal: "Handle upstream failure" } },
+			edges: [{ from: aId, to: "b", when: "fail" }],
+		});
+		expect(downstream.ok, downstream.message).toBe(true);
+		const bId = downstream.wfId!;
+		expect(readWorkflowLedger(h.paths).workflows[bId]!.nodes.b!.state).toBe("waiting");
+
+		// Upstream read-only verdict node fails with no fail handler -> workflow becomes blocked.
+		const aTask = readWorkflowLedger(h.paths).workflows[aId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("r1", aTask, "Found problems", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[aId]?.status === "blocked",
+			10_000,
+			"upstream blocked",
+		);
+
+		// B's fail edge must fire immediately while A is blocked.
+		await h.waitForMemberRunning("w2");
+		const bTask = readWorkflowLedger(h.paths).workflows[bId]!.nodes.b!.taskId!;
+		const promptsBefore = h.runPrompts.filter((p) => p.member === "w2").length;
+
+		// Cancelling A afterwards must not re-dispatch B or revert its fired edge.
+		expect((await h.rt.finishWf("boss", { wfId: aId, outcome: "cancelled" })).ok).toBe(true);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(h.runPrompts.filter((p) => p.member === "w2")).toHaveLength(promptsBefore);
+		const bNode = readWorkflowLedger(h.paths).workflows[bId]!.nodes.b!;
+		expect(bNode.state).toBe("running");
+		expect(bNode.taskId).toBe(bTask);
+
+		expect(h.deliverAs("w2", bTask, "Handled").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[bId]?.status === "awaiting_settlement",
+			10_000,
+			"downstream awaiting_settlement",
+		);
+	});
+});
