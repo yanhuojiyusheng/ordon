@@ -846,8 +846,288 @@ const WRAPPER_NAMES = new Set([
 	"find",
 ]);
 
+/**
+ * Passive heads: commands that only read, filter or print their arguments and never execute another program from them.
+ * Aligned with `worktree-guard.ts` so wrapped text (`flock /tmp/lock rg 'git push'`-style heads) does not cause false
+ * positives, while any unlisted head is treated as a possible launcher by `scanUnknownLauncher`.
+ */
+const PASSIVE_HEADS = new Set([
+	"echo",
+	"printf",
+	"cat",
+	"head",
+	"tail",
+	"wc",
+	"rg",
+	"grep",
+	"diff",
+	"ls",
+	"stat",
+	"du",
+	"df",
+	"sort",
+	"uniq",
+	"jq",
+	"pwd",
+	"file",
+	"which",
+	"type",
+	"tree",
+	"sed",
+	"rev",
+	"cut",
+	"tr",
+	"tee",
+	"xxd",
+	"od",
+	"nl",
+	"basename",
+	"dirname",
+	"realpath",
+	"readlink",
+	"column",
+	"date",
+	"cal",
+	"tac",
+	"join",
+	"paste",
+	"fold",
+	"fmt",
+	"comm",
+	"cmp",
+	"md5sum",
+	"sha1sum",
+	"sha256sum",
+	"more",
+	"less",
+	"zless",
+	"bzcat",
+	"zcat",
+	"mkdir",
+	"touch",
+	"rm",
+	"rmdir",
+	"cp",
+	"mv",
+	"chmod",
+	"chown",
+	"chgrp",
+	"test",
+	"[",
+	"cd",
+	"pushd",
+	"popd",
+	"sleep",
+	"true",
+	"false",
+	"mktemp",
+	"mkfifo",
+	"install",
+	"rsync",
+	"unset",
+	"export",
+	"ln",
+	"node",
+	"tsc",
+	"tsx",
+	"vitest",
+	"jest",
+	"mocha",
+	"biome",
+	"eslint",
+	"prettier",
+	"oxlint",
+	"find",
+	"fd",
+	"ag",
+	"ack",
+	"curl",
+	"wget",
+	"tar",
+	"gzip",
+	"gunzip",
+	"zip",
+	"unzip",
+	"python",
+	"python3",
+	"awk",
+	"gawk",
+	"mawk",
+	"patch",
+	"cargo",
+	"go",
+	"rustc",
+	"gcc",
+	"clang",
+]);
+
+/** Package managers and package-binary launchers (`npx`/`pnpx`/`bunx`/`corepack`/`<manager> dlx|exec`). */
+const PACKAGE_MANAGER_HEADS = new Set(["pnpm", "pn", "npm", "yarn", "bun"]);
+const NPX_LIKE_HEADS = new Set(["npx", "pnpx", "bunx"]);
+const OTHER_LAUNCHER_HEADS = new Set(["corepack"]);
+const LAUNCHER_OPTIONS_WITH_VALUE = new Set(["-p", "--package", "--prefix", "-c", "--call"]);
+const LAUNCH_SUBCOMMANDS = new Set(["dlx", "exec", "x"]);
+const PNPM_OPTIONS_WITH_VALUE = new Set([
+	"-C",
+	"--dir",
+	"-F",
+	"--filter",
+	"--filter-prod",
+	"--test-pattern",
+	"--changed-files-ignore-pattern",
+	"--loglevel",
+	"--reporter",
+	"--store-dir",
+	"--virtual-store-dir",
+	"--modules-dir",
+	"--prefix",
+	"--config",
+]);
+const NPM_OPTIONS_WITH_VALUE = new Set([
+	"-C",
+	"--prefix",
+	"-w",
+	"--workspace",
+	"--loglevel",
+	"--registry",
+	"--cache",
+	"--userconfig",
+]);
+const YARN_OPTIONS_WITH_VALUE = new Set([
+	"--cwd",
+	"--modules-folder",
+	"--cache-folder",
+	"--preferred-cache-folder",
+]);
+const BUN_OPTIONS_WITH_VALUE = new Set(["--cwd", "-c", "--config"]);
+const COREPACK_OPTIONS_WITH_VALUE = new Set(["--cache", "--install-directory", "--bin"]);
+
+function managerOptionsWithValue(base: string): ReadonlySet<string> | undefined {
+	if (base === "pnpm" || base === "pn") return PNPM_OPTIONS_WITH_VALUE;
+	if (base === "npm") return NPM_OPTIONS_WITH_VALUE;
+	if (base === "yarn") return YARN_OPTIONS_WITH_VALUE;
+	if (base === "bun") return BUN_OPTIONS_WITH_VALUE;
+	return undefined;
+}
+
+function isKnownLauncherHead(base: string): boolean {
+	return PACKAGE_MANAGER_HEADS.has(base) || NPX_LIKE_HEADS.has(base) || OTHER_LAUNCHER_HEADS.has(base);
+}
+
+/** Heads already analysed by the precise branches plus passive text tools that never run their arguments. */
+function isKnownCommandHead(base: string): boolean {
+	return base === "git" || PASSIVE_HEADS.has(base) || SHELL_EXECUTABLES.has(base) || isKnownLauncherHead(base);
+}
+
+/** First positional argument, skipping options and the values they consume; `--` ends option parsing. */
+function firstPositionalIndex(rest: readonly string[], optionsWithValue: ReadonlySet<string>): number {
+	for (let i = 0; i < rest.length; i++) {
+		const token = rest[i]!;
+		if (token === "--") return i + 1 < rest.length ? i + 1 : -1;
+		if (optionsWithValue.has(token)) {
+			i += 1;
+			continue;
+		}
+		if (token.startsWith("-") && token.length > 1) continue;
+		return i;
+	}
+	return -1;
+}
+
+/** Arguments after a manager's launching subcommand (`pnpm dlx`, `npm exec`, `yarn x`), if it is one. */
+function managerLaunchRest(base: string, rest: readonly string[]): string[] | undefined {
+	const optionsWithValue = managerOptionsWithValue(base);
+	if (optionsWithValue === undefined) return undefined;
+	const subIndex = firstPositionalIndex(rest, optionsWithValue);
+	if (subIndex < 0) return undefined;
+	if (!LAUNCH_SUBCOMMANDS.has(rest[subIndex]!.toLowerCase())) return undefined;
+	return rest.slice(subIndex + 1);
+}
+
+/** Candidates that may carry a `-c`/`--call` shell payload for a launcher. */
+function launcherPayloadCandidates(base: string, rest: readonly string[]): readonly string[] | undefined {
+	if (NPX_LIKE_HEADS.has(base)) return rest;
+	return managerLaunchRest(base, rest);
+}
+
+/** `npx -c 'git push'` / manager `exec -c '…'`: the payload is shell command text. */
+function launcherShellPayload(base: string, rest: readonly string[]): string | undefined {
+	const candidates = launcherPayloadCandidates(base, rest);
+	if (candidates === undefined) return undefined;
+	for (let i = 0; i < candidates.length; i++) {
+		const flag = candidates[i]!;
+		if (flag === "-c" || flag === "--call") return candidates[i + 1];
+		if (flag.startsWith("--call=")) return flag.slice("--call=".length);
+	}
+	return undefined;
+}
+
+/** Tokens of the binary a launcher actually forwards to, if any. */
+function launcherTargetRest(base: string, rest: readonly string[]): readonly string[] | undefined {
+	if (NPX_LIKE_HEADS.has(base)) {
+		const index = firstPositionalIndex(rest, LAUNCHER_OPTIONS_WITH_VALUE);
+		return index >= 0 ? rest.slice(index) : undefined;
+	}
+	if (base === "corepack") {
+		const index = firstPositionalIndex(rest, COREPACK_OPTIONS_WITH_VALUE);
+		return index >= 0 ? rest.slice(index) : undefined;
+	}
+	const launchRest = managerLaunchRest(base, rest);
+	if (launchRest === undefined) return undefined;
+	const separator = launchRest.indexOf("--");
+	const candidates = separator >= 0 ? launchRest.slice(separator + 1) : launchRest;
+	const index = firstPositionalIndex(candidates, LAUNCHER_OPTIONS_WITH_VALUE);
+	return index >= 0 ? candidates.slice(index) : undefined;
+}
+
+/** Follow a known package launcher/manager to its shell payload or target binary and inspect it recursively. */
+function knownLauncherRunsGitPush(base: string, rest: readonly string[], depth: number): boolean {
+	const payload = launcherShellPayload(base, rest);
+	if (payload !== undefined) {
+		if (payload.includes(XARGS_UNKNOWN_MARK) || payload.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+		if (commandContainsGitPush(payload, depth + 1)) return true;
+	}
+	const target = launcherTargetRest(base, rest);
+	if (target === undefined || target.length === 0) return false;
+	const head = target[0]!;
+	if (head.includes(XARGS_UNKNOWN_MARK) || head.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+	return tokensRunGitPush(target, false, depth + 1, true);
+}
+
+/** Whether an argument token could itself be a command head worth re-testing from its word start. */
+function isPotentialInnerHead(word: string): boolean {
+	const base = commandBasename(word);
+	return base === "git" || isShellExecutable(word) || WRAPPER_NAMES.has(base) || isKnownLauncherHead(base);
+}
+
+/**
+ * R1-equivalent scan from `worktree-guard.ts`: an unknown head may run the command sitting in its arguments
+ * (`flock /tmp/l git push`, `script -qc 'git push' /dev/null`, `chroot /tmp git push`, `unshare -r git push`, ...).
+ * Every argument word start is re-tested as a command, and a quoted word carrying shell text is parsed recursively;
+ * nested unknown heads are not re-scanned here (their own arguments are visited by the outer loop), which keeps the scan
+ * linear while every recursion still passes through the shared `MAX_COMMAND_NESTING_DEPTH` guard.
+ */
+function scanUnknownLauncher(rest: readonly string[], depth: number): boolean {
+	for (let i = 0; i < rest.length; i++) {
+		const word = rest[i]!;
+		if (!word) continue;
+		if (/\s/.test(word)) {
+			if (commandContainsGitPush(word, depth + 1)) return true;
+			continue;
+		}
+		if (!isPotentialInnerHead(word)) continue;
+		if (tokensRunGitPush(rest.slice(i), false, depth + 1, false)) return true;
+	}
+	return false;
+}
+
 /** Check one simple-command token list for a `git push` invocation. */
-function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean, depth: number): boolean {
+function tokensRunGitPush(
+	rawTokens: readonly string[],
+	pipedIn: boolean,
+	depth: number,
+	allowUnknownLauncherScan = true,
+): boolean {
 	if (depth > MAX_COMMAND_NESTING_DEPTH) return true;
 	const tokens = splitRedirectGlueTokens(rawTokens);
 	let i = 0;
@@ -1315,30 +1595,44 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean, depth:
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 	if (isShellExecutable(commandWord)) {
 		const rest = tokens.slice(i + 1);
-		// A nested shell string (`bash -lc "git push"`) executes its argument as a command, with
-		// following tokens bound as positional parameters (`$0`, `$1`, `$@`). Value options
-		// (`--rcfile r`, `--init-file r`, `-O extglob`, `-o pipefail`) are skipped past their value.
-		for (let k = i + 1; k < tokens.length; k++) {
-			const token = tokens[k]!;
-			if (token === "--") break;
-			if (token === "--version" || token === "--help") return false;
-			if (isDashCFlag(token)) {
-				const nested = tokens[k + 1];
-				if (nested === undefined) return false;
-				if (nested.includes(XARGS_UNKNOWN_MARK) || nested.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-				return commandContainsGitPush(expandShellPositionals(nested, tokens.slice(k + 2)), depth + 1);
-			}
-			const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
-			if (SHELL_VALUE_OPTIONS.has(optionName)) {
-				const value = token.includes("=") ? token : tokens[k + 1];
-				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
-					return true;
-				}
-				if (!token.includes("=")) k += 1;
+		// `-c` is a flag, not a value option: the command string is the first non-option operand after
+		// `--` and any other options. Value options (`--rcfile r`, `--init-file r`, `-O extglob`,
+		// `-o pipefail`) consume their argument first.
+		let sawCommandFlag = false;
+		let operandIndex = -1;
+		let afterShellDoubleDash = false;
+		for (let k = 0; k < rest.length; k++) {
+			const token = rest[k]!;
+			if (!afterShellDoubleDash && token === "--") {
+				afterShellDoubleDash = true;
 				continue;
 			}
-			if (token.startsWith("-") || token.startsWith("+")) continue;
+			if (!afterShellDoubleDash && (token === "--version" || token === "--help") && !sawCommandFlag) return false;
+			if (!afterShellDoubleDash && isDashCFlag(token)) {
+				sawCommandFlag = true;
+				continue;
+			}
+			if (!afterShellDoubleDash) {
+				const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
+				if (SHELL_VALUE_OPTIONS.has(optionName)) {
+					const value = token.includes("=") ? token : rest[k + 1];
+					if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
+						return true;
+					}
+					if (!token.includes("=")) k += 1;
+					continue;
+				}
+				if (token.startsWith("-") || token.startsWith("+")) continue;
+			}
+			operandIndex = k;
 			break;
+		}
+		if (sawCommandFlag) {
+			// Missing command operand or an unknown expansion fails closed instead of assuming safe.
+			if (operandIndex < 0) return true;
+			const nested = rest[operandIndex]!;
+			if (nested.includes(XARGS_UNKNOWN_MARK) || nested.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+			return commandContainsGitPush(expandShellPositionals(nested, rest.slice(operandIndex + 1)), depth + 1);
 		}
 		// No `-c`: a shell reading its script from stdin/herestring/redirect/pipe/process substitution
 		// hides the payload from static inspection, so fail closed (aligned with worktree-guard).
@@ -1393,8 +1687,16 @@ function tokensRunGitPush(rawTokens: readonly string[], pipedIn: boolean, depth:
 		}
 		return false;
 	}
-	if (commandBasename(commandWord) !== "git") return false;
-	return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
+	const commandHead = commandBasename(commandWord);
+	if (commandHead === "git") {
+		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
+	}
+	if (isKnownLauncherHead(commandHead)) {
+		return knownLauncherRunsGitPush(commandHead, tokens.slice(i + 1), depth);
+	}
+	if (isKnownCommandHead(commandHead)) return false;
+	if (!allowUnknownLauncherScan) return false;
+	return scanUnknownLauncher(tokens.slice(i + 1), depth);
 }
 
 /** `env -S` splits its payload into a command and appends trailing argv words; inspect the combined command. */

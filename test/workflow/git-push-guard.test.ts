@@ -298,6 +298,117 @@ it("guard blocks command wrappers, find -exec, and process substitutions", () =>
 	}
 });
 
+it("guard selects the shell -c command operand after --, flags, and value options", () => {
+	const commands = [
+		"bash -c -- 'git push origin main'",
+		"bash -c -l 'git push origin main'",
+		"bash -c -e -u 'git push origin main'",
+		"bash -c -o pipefail 'git push origin main'",
+		"bash -c -O extglob 'git push origin main'",
+		"bash -c --rcfile /tmp/r 'git push origin main'",
+		"bash -c --init-file=/tmp/r 'git push origin main'",
+		"sh -c -- 'git -C . push origin main'",
+		"bash -c -l 'git \"$1\"' _ push",
+		// Missing command operand under -c fails closed.
+		"bash -c",
+		"bash -c --",
+		"bash -c -l",
+		"bash -c -o pipefail",
+		"bash -c --rcfile /tmp/r",
+		"sh -c -x",
+		"bash -c --version",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash -c -- 'git status'",
+		"bash -c -l 'git status'",
+		"bash -c -o pipefail 'git status'",
+		"bash -c -O extglob 'git status'",
+		"bash -c --rcfile /tmp/r 'git status'",
+		"bash -c -l 'git \"$1\"' _ status",
+		"bash -c -- 'echo \"$@\"' _ git push",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard scans unknown launcher word starts like worktree-guard (flock/script/chroot/unshare/npx)", () => {
+	const commands = [
+		"flock /tmp/lock git push origin main",
+		"flock -c /tmp/lock git push origin main",
+		"script -qc 'git push origin main' /dev/null",
+		"script -c 'git -C . push origin main' /dev/null",
+		"script -c git push",
+		"chroot /tmp git push origin main",
+		"unshare -r git push origin main",
+		"unshare --map-root-user git push origin main",
+		"nsenter -t 1 -m git push origin main",
+		"strace -f git push origin main",
+		"docker exec c git push origin main",
+		"flock /tmp/lock npx -c 'git push origin main'",
+		"flock /tmp/lock sh -c 'git push origin main'",
+		"flock /tmp/lock env -S 'git push origin main'",
+		"script -qc 'flock /tmp/lock git push origin main' /dev/null",
+		"npx -c 'git push origin main'",
+		"npx --call 'git push origin main'",
+		"npx --call='git push origin main'",
+		"npx -y git push origin main",
+		"npx -p pkg git push origin main",
+		"npx --yes --package=pkg git -C . push origin main",
+		"pnpx git push origin main",
+		"bunx git push origin main",
+		"corepack pnpm exec git push origin main",
+		"pnpm exec git push origin main",
+		"npm exec -- git push origin main",
+		"npm exec --package pkg -- git -C . push origin main",
+		"yarn dlx git push origin main",
+		"bun x git push origin main",
+		"sudo flock /tmp/lock git push origin main",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"flock /tmp/lock git status",
+		"script -qc 'git status' /dev/null",
+		"chroot /tmp git status",
+		"unshare -r git status",
+		"nsenter -t 1 -m git status",
+		"strace -f git status",
+		"docker exec c git status",
+		"npx -y git status",
+		"npx -c 'git status'",
+		"npx vitest run -t \"git push\"",
+		"pnpm test -- --grep 'git push'",
+		"pnpm exec git status",
+		"npm exec -- git status",
+		"yarn dlx git status",
+		"bun x git status",
+		"corepack pnpm exec git status",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard keeps the nesting depth cap and stays linear across launcher chains", () => {
+	const deepPush = `${'flock ' + 'npx '.repeat(4000)}git push origin main`;
+	const startedAt = Date.now();
+	expect(containsGitPushCommand(deepPush)).toBe(true);
+	expect(Date.now() - startedAt).toBeLessThan(500);
+
+	// Past the inspection cap an unresolved launcher chain fails closed instead of rescanning every level.
+	const deepSafe = `${'npx '.repeat(4000)}git status`;
+	const safeStartedAt = Date.now();
+	expect(containsGitPushCommand(deepSafe)).toBe(true);
+	expect(Date.now() - safeStartedAt).toBeLessThan(500);
+
+	// Ordinary nesting stays accurate in both directions.
+	expect(containsGitPushCommand("flock /tmp/lock npx -y pnpm exec git push origin main")).toBe(true);
+	expect(containsGitPushCommand("flock /tmp/lock npx -y pnpm exec git status")).toBe(false);
+});
+
 it("guard does not flag normal verification and inspection commands", () => {
 	const commands = [
 		"git status",
