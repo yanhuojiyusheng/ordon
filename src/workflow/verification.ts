@@ -612,18 +612,30 @@ const VITEST_VALUE_OPTIONS = new Set([
 	"--shard",
 ]);
 
+const NO_OP_VERIFICATION_FLAGS = new Set([
+	"--help",
+	"--version",
+	"--list",
+	"--listtests",
+	"--collect-only",
+	"--showconfig",
+	"--listfilesonly",
+	"--listfiles",
+	"--dry",
+	"--dry-run",
+	"--print-config",
+	"--show-settings",
+	"--show-files",
+]);
+
+const BIOME_NO_OP_SUBCOMMANDS = new Set(["rage", "explain", "version", "inspect"]);
+
 /** True when a shell word is an explicit no-op/self-description flag rather than verification work. */
 function isNoOpVerificationFlag(token: string): boolean {
 	if (token === "-h" || token === "-V") return true;
 	const eq = token.indexOf("=");
 	const name = (eq >= 0 ? token.slice(0, eq) : token).toLowerCase();
-	return (
-		name === "--help" ||
-		name === "--version" ||
-		name === "--list" ||
-		name === "--listtests" ||
-		name === "--collect-only"
-	);
+	return NO_OP_VERIFICATION_FLAGS.has(name);
 }
 
 /** Reject help/version/list-only invocations that can never be a meaningful verification PASS. */
@@ -637,7 +649,21 @@ function hasNoOpVerificationWords(words: readonly VerificationShellWord[]): bool
 		}
 		if (isNoOpVerificationFlag(token)) return true;
 		if (token === "-list" || token.startsWith("-list=")) return true;
-		if (commandBasename(token, { stripExe: true }) !== "vitest") continue;
+		const base = commandBasename(token, { stripExe: true });
+		if (base === "biome") {
+			let j = i + 1;
+			while (j < tokens.length) {
+				const next = tokens[j]!;
+				if (next === "--") {
+					j += 1;
+					break;
+				}
+				if (!next.startsWith("-") || next === "-") break;
+				j += 1;
+			}
+			if (BIOME_NO_OP_SUBCOMMANDS.has((tokens[j] ?? "").toLowerCase())) return true;
+		}
+		if (base !== "vitest") continue;
 		let j = i + 1;
 		while (j < tokens.length) {
 			const next = tokens[j]!;

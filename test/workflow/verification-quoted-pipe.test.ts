@@ -78,6 +78,39 @@ it("rejects no-op help, version, and list-only commands while keeping real verif
 	}
 });
 
+it("rejects no-check config/list/print-only flags and biome explain commands while keeping real checks", () => {
+	for (const command of [
+		"tsc --noEmit --showConfig",
+		"tsc --noEmit --listFilesOnly",
+		"tsc --noEmit --listFiles",
+		"tsc -b --dry",
+		"tsc -b --dry-run",
+		"eslint --print-config x",
+		"eslint --print-config=x",
+		"jest --showConfig",
+		"biome rage",
+		"pnpm exec biome explain noUnusedVariables",
+		"ruff check --show-settings",
+		"ruff check --show-files",
+		"tsc --noEmit --SHOWCONFIG",
+		"eslint --PRINT-CONFIG x",
+		"ruff check --show-settings=json",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `must not trust no-op command: ${command}`).toBe(false);
+	}
+	for (const command of [
+		"tsc --noEmit",
+		"eslint src/",
+		"biome lint src test scripts",
+		"ruff check .",
+		'vitest run -t "--showConfig"',
+		"vitest run --testNamePattern --showConfig",
+		"vitest run --testNamePattern=--showConfig",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `must stay trustworthy: ${command}`).toBe(true);
+	}
+});
+
 it("rejects unclosed quotes, unquoted operators, redirects, and real command substitutions", () => {
 	for (const command of [
 		'pnpm vitest run -t "foo|bar',
