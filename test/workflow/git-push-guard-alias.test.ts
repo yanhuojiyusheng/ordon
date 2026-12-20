@@ -87,6 +87,33 @@ it("guard allows inline aliases that do not expand to git push", () => {
 	}
 });
 
+it("guard blocks --config-env alias definitions and dynamic config-env keys", () => {
+	const commands = [
+		"FOO='!git push' git --config-env=alias.p=FOO p",
+		"FOO='!git push' git --config-env alias.p=FOO p",
+		"git --config-env=Alias.p=FOO p",
+		"git --config-env Alias.p=FOO p",
+		"git --config-env=alias.p=FOO status",
+		"git --config-env=$K p",
+		'git --config-env="$K" p',
+		'git --config-env=alias.p="$FOO" p',
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard allows unrelated --config-env git invocations", () => {
+	const commands = [
+		"git --config-env=core.pager=PAGER status",
+		"git --config-env core.pager=PAGER status",
+		"git --config-env=core.pager=PAGER git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guarded call sites reject inline alias git push bypasses", () => {
 	for (const check of [
 		"git -c alias.p=push p",

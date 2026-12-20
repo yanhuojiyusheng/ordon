@@ -752,6 +752,19 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 		.replaceAll(ESCAPED_DOLLAR_MARK, "$");
 }
 
+/**
+ * Whether a `--config-env` value (`<name>=<envvar>`) could define a git alias. Git reads the value from
+ * the environment, which the guard cannot resolve, and a dynamic expansion can change the config key, so
+ * both alias keys and any dynamic spec fail closed.
+ */
+function configEnvMayDefineAlias(value: string | undefined): boolean {
+	if (value === undefined) return false;
+	if (hasAnyVarMark(value)) return true;
+	const eq = value.indexOf("=");
+	const key = eq >= 0 ? value.slice(0, eq) : value;
+	return /^alias\./i.test(key);
+}
+
 /** Record an inline `git -c alias.<name>=<value>` config argument; the last assignment wins. */
 function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): void {
 	const eq = configArg.indexOf("=");
@@ -802,6 +815,7 @@ function gitTokensRunPush(
 		if (GIT_GLOBAL_VALUE_OPTIONS.has(name)) {
 			// A quoted variable inside the flag name itself (e.g. `git "$GLOBAL"`) never matches GIT_GLOBAL_VALUE_OPTIONS.
 			const value = eq >= 0 ? (hasQuotedVar ? `${QUOTED_VAR_MARK}${cleanToken.slice(eq + 1)}` : cleanToken.slice(eq + 1)) : tokens[i + 1];
+			if (name === "--config-env" && configEnvMayDefineAlias(value)) return true;
 			if (value !== undefined && hasAnyVarMark(value)) {
 				const unmarked = stripVarMarks(value);
 				const unquoted = value.includes(UNQUOTED_VAR_MARK);
