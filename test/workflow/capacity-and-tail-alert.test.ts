@@ -976,7 +976,7 @@ it("tail-alert scheduling: a delivered accept edge is excluded instead of resche
 	).toBe(t0);
 });
 
-it("tail-alert ownership: Trigger B and scheduler cover owned vacant-department legacy tasks for manager and boss", () => {
+it("tail-alert ownership: Trigger B covers direct-tier owned tasks while department-scoped tasks stay out of its direct idle count", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-tail-owned-vacant-"));
 	tmpDirs.push(dir);
 	const paths = stewardPaths(dir);
@@ -1010,26 +1010,39 @@ it("tail-alert ownership: Trigger B and scheduler cover owned vacant-department 
 		lastProgressAt: now - 20 * 60_000,
 	});
 
-	// Manager inherits a vacant sub-department's legacy task through acting coverage; Trigger B renders it and the
-	// scheduler uses the same cooldown key as Trigger C's department attribution.
-	const subTask = longActive("t-sub", "sub-w", "old-sub-lead", "dev-sub");
+	// Manager direct-tier task assigned by a fired lead in the manager's own department is covered by acting ownership;
+	// Trigger B renders it and the scheduler uses the direct-straggler cooldown key.
+	const directTask = longActive("t-direct", "dev-w1", "old-dev-lead", "dev");
 	const mgrTracker = new TailAlertTracker();
-	const mgrOut = planCapacityFooter({ owner: "dev-lead", team, tasks: [subTask], now, alertTracker: mgrTracker });
-	expect(mgrOut.footer).toContain("[Tail-alert] Long-tail bottleneck on t-sub");
+	const mgrOut = planCapacityFooter({ owner: "dev-lead", team, tasks: [directTask], now, alertTracker: mgrTracker });
+	expect(mgrOut.footer).toContain("[Tail-alert] Long-tail bottleneck on t-direct");
 	mgrOut.commit();
-	expect(nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [subTask], now: now + 1, alertTracker: mgrTracker })).toBe(
-		now + TAIL_ALERT_COOLDOWN_MS,
-	);
+	expect(
+		nextTailAlertDueAt({ owner: "dev-lead", team, tasks: [directTask], now: now + 1, alertTracker: mgrTracker }),
+	).toBe(now + TAIL_ALERT_COOLDOWN_MS);
 
-	// Boss inherits a vacant top-level department's legacy task the same way.
+	// A vacant sub-department's legacy task is department-scoped: Trigger B must not render it using direct idle workers.
+	const subTask = longActive("t-sub", "sub-w", "old-sub-lead", "dev-sub");
+	const subOut = planCapacityFooter({ owner: "dev-lead", team, tasks: [subTask], now });
+	expect(subOut.footer).not.toContain("Long-tail bottleneck on t-sub");
+	expect(subOut.footer).not.toContain("[Tail-alert]");
+
+	// Boss direct-tier task assigned by boss renders Trigger B normally.
+	const bossDirectTask = longActive("t-boss-direct", "boss-w1", "boss", "");
+	const bossDirectTracker = new TailAlertTracker();
+	const bossDirectOut = planCapacityFooter({ owner: "boss", team, tasks: [bossDirectTask], now, alertTracker: bossDirectTracker });
+	expect(bossDirectOut.footer).toContain("[Tail-alert] Long-tail bottleneck on t-boss-direct");
+	bossDirectOut.commit();
+	expect(
+		nextTailAlertDueAt({ owner: "boss", team, tasks: [bossDirectTask], now: now + 1, alertTracker: bossDirectTracker }),
+	).toBe(now + TAIL_ALERT_COOLDOWN_MS);
+
+	// Boss-owned vacant top-level department legacy task is department-scoped; Trigger C gets the render instead of Trigger B.
 	const legacyTask = longActive("t-legacy", "legacy-w", "old-lead", "legacy");
 	const bossTracker = new TailAlertTracker();
 	const bossOut = planCapacityFooter({ owner: "boss", team, tasks: [legacyTask], now, alertTracker: bossTracker });
-	expect(bossOut.footer).toContain("[Tail-alert] Long-tail bottleneck on t-legacy");
-	bossOut.commit();
-	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: [legacyTask], now: now + 1, alertTracker: bossTracker })).toBe(
-		now + TAIL_ALERT_COOLDOWN_MS,
-	);
+	expect(bossOut.footer).not.toContain("Long-tail bottleneck on t-legacy");
+	expect(bossOut.footer).toContain('[Tail-alert] Cross-department bottleneck in "legacy" (t-legacy:');
 });
 
 it("tail-alert scheduling: render-eligibility (ownership and Trigger C scope) matches rendered alerts", () => {

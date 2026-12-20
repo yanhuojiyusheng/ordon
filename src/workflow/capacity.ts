@@ -976,13 +976,18 @@ function taskScopeDeptOf(team: Team, task: CapacityTaskView): string {
 	return (member ? (member.department ?? "") : (task.assignerDepartment ?? "")).trim();
 }
 
+/** True when the task's scope department sits on the dispatcher's direct tier. */
+function isDirectTierScopeTask(team: Team, mgrDept: string, isBoss: boolean, task: CapacityTaskView): boolean {
+	const dept = taskScopeDeptOf(team, task);
+	return !dept || (!isBoss && dept === mgrDept);
+}
+
 /** The single cooldown/dedupe key shared by straggler rendering (Trigger B/C) and scheduling (`nextTailAlertDueAt`). */
 function stragglerAlertKeyOf(owner: string, mgrDept: string, isBoss: boolean, team: Team, task: CapacityTaskView): string {
 	if (task.reviewOf) return reviewStragglerKeyOf(owner, task.taskId);
 	const directKey = `${owner}\0direct-straggler\0${task.taskId}`;
+	if (isDirectTierScopeTask(team, mgrDept, isBoss, task)) return directKey;
 	const dept = taskScopeDeptOf(team, task);
-	if (!dept) return directKey;
-	if (!isBoss && dept === mgrDept) return directKey;
 	const deptName = directChildDeptRoot(team, isBoss, mgrDept, dept) ?? dept;
 	return deptStragglerKeyOf(owner, deptName, task.taskId);
 }
@@ -2069,6 +2074,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			const targetMember = team.members[t.target];
 			if (targetMember?.role === "manager") return false;
 			if (targetMember && classifyBucketRole(targetMember.role) !== "worker") return false;
+			if (!isDirectTierScopeTask(team, mgrDept, isBoss, t)) return false;
 			return isTaskOwnedByDispatcher(t, owner, mgrDept, team);
 		});
 		if (
