@@ -1213,3 +1213,70 @@ describe("worktree-guard: install directory operands", () => {
 		}
 	});
 });
+
+describe("worktree-guard: rsync mutation operands and path options", () => {
+	it("blocks remove-source-files sources and foreign rsync path options, while allowing local runs", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`rsync -a --remove-source-files "${repo}/src/" ./`,
+			`rsync -a --remove-s "${repo}/src/" ./`,
+			`rsync -a --remove-source-files -- "${repo}/src/" ./`,
+			`X="${repo}/src"; rsync -a --remove-source-files "$X" ./`,
+			`rsync -a --remove-source-files $UNKNOWN ./`,
+			`rsync -a --backup-dir="${repo}/bak" local/ dest/`,
+			`rsync -a --backup-dir "${repo}/bak" local/ dest/`,
+			`rsync -a --backup-d="${repo}/bak" local/ dest/`,
+			`X="${repo}/bak"; rsync -a --backup-dir "$X" local/ dest/`,
+			`rsync -a --backup-dir $UNKNOWN local/ dest/`,
+			`rsync -a --temp-dir="${repo}/tmp" local/ dest/`,
+			`rsync -a --temp-dir "${repo}/tmp" local/ dest/`,
+			`rsync -a -T "${repo}/tmp" local/ dest/`,
+			`rsync -a -T"${repo}/tmp" local/ dest/`,
+			`rsync -aT "${repo}/tmp" local/ dest/`,
+			`rsync -a -T="${repo}/tmp" local/ dest/`,
+			`rsync -a --temp-dir $UNKNOWN local/ dest/`,
+			`rsync -a -T $UNKNOWN local/ dest/`,
+			`rsync -a --partial-dir="${repo}/part" local/ dest/`,
+			`rsync -a --partial-dir "${repo}/part" local/ dest/`,
+			`rsync -a --partial-d="${repo}/part" local/ dest/`,
+			`rsync -a --partial-dir $UNKNOWN local/ dest/`,
+			`rsync -a --log-file="${repo}/log" local/ dest/`,
+			`rsync -a --log-file "${repo}/log" local/ dest/`,
+			`rsync -a --log-f="${repo}/log" local/ dest/`,
+			`rsync -a --log-file $UNKNOWN local/ dest/`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected foreign/unresolved rsync mutation block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`rsync -a "${repo}/src/" ./`,
+			`rsync -a --backup-dir=bak local/ dest/`,
+			`rsync -a --backup-dir bak local/ dest/`,
+			`rsync -a --backup local/ dest/`,
+			`rsync -a --partial local/ dest/`,
+			`rsync -a --temp-dir=tmp local/ dest/`,
+			`rsync -a --temp-dir tmp local/ dest/`,
+			`rsync -a -T tmp local/ dest/`,
+			`rsync -a -Ttmp local/ dest/`,
+			`rsync -a --partial-dir=part local/ dest/`,
+			`rsync -a --partial-dir part local/ dest/`,
+			`rsync -a --log-file=log local/ dest/`,
+			`rsync -a --log-file log local/ dest/`,
+			`rsync -a --log-file-format=%i local/ dest/`,
+			`rsync -a --remove-source-files local/ dest/`,
+			`rsync -a --remove-source-files --backup-dir=bak local/ dest/`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local rsync allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

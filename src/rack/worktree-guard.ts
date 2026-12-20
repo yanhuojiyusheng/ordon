@@ -2556,6 +2556,35 @@ function isInstallDirectoryOption(arg: string): boolean {
 	return false;
 }
 
+const RSYNC_PATH_LONG_OPTIONS: ReadonlyArray<{ canonical: string; minPrefixLength: number }> = [
+	{ canonical: "--backup-dir", minPrefixLength: 9 },
+	{ canonical: "--temp-dir", minPrefixLength: 6 },
+	{ canonical: "--partial-dir", minPrefixLength: 10 },
+	{ canonical: "--log-file", minPrefixLength: 7 },
+];
+const RSYNC_SHORT_OPTIONS_WITH_ARG = new Set(["e", "f", "B", "T", "M"]);
+
+function matchRsyncPathOption(arg: string): DirOptionMatch {
+	if (arg.startsWith("--")) {
+		for (const { canonical, minPrefixLength } of RSYNC_PATH_LONG_OPTIONS) {
+			const match = matchLongOptionPrefix(arg, canonical, minPrefixLength);
+			if (match.matched) return match;
+		}
+		return { matched: false };
+	}
+	if (!arg.startsWith("-") || arg === "-") return { matched: false };
+	for (let i = 1; i < arg.length; i++) {
+		const opt = arg[i]!;
+		if (opt === "T") {
+			const raw = arg.slice(i + 1);
+			if (!raw) return { matched: true, takesNext: true };
+			return { matched: true, value: raw.startsWith("=") ? raw.slice(1) : raw };
+		}
+		if (RSYNC_SHORT_OPTIONS_WITH_ARG.has(opt)) return { matched: false };
+	}
+	return { matched: false };
+}
+
 function isForeignRepoPath(
 	rawPath: string | undefined,
 	currentCwd: string,
@@ -3500,6 +3529,7 @@ function tokensMutateForeignFiles(
 	if (CROSS_WT_COPY_MUTATORS.has(cmd)) {
 		let endOpts = false;
 		let installDirectoryMode = false;
+		let rsyncRemoveSourceFiles = false;
 		const operands: Array<{ text: string; unresolved: boolean }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -3515,6 +3545,43 @@ function tokensMutateForeignFiles(
 			}
 			if (!endOpts && cmd === "install" && isInstallDirectoryOption(resolvedArg)) {
 				installDirectoryMode = true;
+			}
+			if (!endOpts && cmd === "rsync") {
+				if (matchLongOptionPrefix(resolvedArg, "--remove-source-files", 7).matched) {
+					rsyncRemoveSourceFiles = true;
+				}
+				const rsyncPathOpt = matchRsyncPathOption(resolvedArg);
+				if (rsyncPathOpt.matched) {
+					if (rsyncPathOpt.takesNext) {
+						const nextArg = rest[i + 1];
+						if (nextArg !== undefined) {
+							const nextResolved = resolveWordText(raw?.[i + 1], nextArg, ctx);
+							if (
+								nextResolved === undefined ||
+								isForeignRepoPath(
+									nextResolved,
+									currentCwd,
+									baseCwd,
+									repoRoot,
+									ownWorktreesDir,
+								)
+							)
+								return true;
+							i += 1;
+						}
+					} else if (
+						rsyncPathOpt.value !== undefined &&
+						isForeignRepoPath(
+							rsyncPathOpt.value,
+							currentCwd,
+							baseCwd,
+							repoRoot,
+							ownWorktreesDir,
+						)
+					)
+						return true;
+					continue;
+				}
 			}
 			// `rsync` has no `-t`/`--target-directory` (its `-t` is `--times`, and `-m/-o/-g` are valueless switches).
 			if (!endOpts && cmd !== "rsync") {
@@ -3548,7 +3615,10 @@ function tokensMutateForeignFiles(
 			operands.push({ text: resolvedArg, unresolved: false });
 		}
 		const dest = operands.at(-1);
-		if (cmd === "install" && installDirectoryMode) {
+		if (
+			(cmd === "install" && installDirectoryMode) ||
+			(cmd === "rsync" && rsyncRemoveSourceFiles)
+		) {
 			return operands.some(
 				(operand) =>
 					operand.unresolved ||
