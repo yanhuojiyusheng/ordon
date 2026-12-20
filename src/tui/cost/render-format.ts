@@ -23,9 +23,13 @@ export const BOSS_CODENAME = bi("front desk", "前台");
 export function fmtUsd(cost: number): string {
 	if (!Number.isFinite(cost) || cost <= 0) return "$0.00";
 	if (cost >= 100) return `$${cost.toFixed(1)}`;
-	if (cost >= 1) return `$${cost.toFixed(2)}`;
-	if (cost >= 0.01) return `$${cost.toFixed(3)}`;
-	return `$${cost.toFixed(4)}`;
+	if (cost >= 1) {
+		return Number(cost.toFixed(2)) >= 100 ? `$${cost.toFixed(1)}` : `$${cost.toFixed(2)}`;
+	}
+	if (cost >= 0.01) {
+		return Number(cost.toFixed(3)) >= 1 ? `$${cost.toFixed(2)}` : `$${cost.toFixed(3)}`;
+	}
+	return Number(cost.toFixed(4)) >= 0.01 ? `$${cost.toFixed(3)}` : `$${cost.toFixed(4)}`;
 }
 
 /** Unified token count formatting: exact integer under 10k, compact k/M/B above. */
@@ -64,7 +68,7 @@ export function fmtRate(rate: number | undefined): string {
 export function fmtRatePrecise(rate: number | undefined): string {
 	if (rate === undefined || !Number.isFinite(rate)) return "-";
 	const pct = Math.max(0, rate) * 100;
-	if (pct > 0 && pct < 10) return `${pct.toFixed(1)}%`;
+	if (pct > 0 && Number(pct.toFixed(1)) < 10) return `${pct.toFixed(1)}%`;
 	return `${Math.round(pct)}%`;
 }
 

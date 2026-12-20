@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { fmtTok } from "../../src/tui/cost/render-format.ts";
+import { fmtRatePrecise, fmtTok, fmtUsd } from "../../src/tui/cost/render-format.ts";
 import { renderBossSchedulingPlain } from "../../src/tui/cost/model.ts";
 import type { BossSchedulingCategoryKey, SchedulingEfficiencyKpis } from "../../src/workflow/scheduling-cost.ts";
 
@@ -64,6 +64,35 @@ it("fmtTok promotes rounded values instead of overflowing a tier width", () => {
 	expect(fmtTok(10_000_000)).toBe("10.0M");
 	expect(fmtTok(1_000_000_000)).toBe("1.00B");
 	expect(fmtTok(Number.NaN)).toBe("NaN");
+});
+
+it("fmtUsd promotes rounded values instead of overflowing a precision tier", () => {
+	expect(fmtUsd(0.00994)).toBe("$0.0099");
+	for (const cost of [0.00995, 0.00999]) expect(fmtUsd(cost)).toBe("$0.010");
+	expect(fmtUsd(0.01)).toBe("$0.010");
+
+	expect(fmtUsd(0.9994)).toBe("$0.999");
+	for (const cost of [0.9995, 0.9996, 0.9999]) expect(fmtUsd(cost)).toBe("$1.00");
+	expect(fmtUsd(1)).toBe("$1.00");
+
+	expect(fmtUsd(99.994)).toBe("$99.99");
+	for (const cost of [99.995, 99.996, 99.999]) expect(fmtUsd(cost)).toBe("$100.0");
+	expect(fmtUsd(100)).toBe("$100.0");
+
+	expect(fmtUsd(0)).toBe("$0.00");
+	expect(fmtUsd(-1)).toBe("$0.00");
+	expect(fmtUsd(Number.NaN)).toBe("$0.00");
+	expect(fmtUsd(Number.POSITIVE_INFINITY)).toBe("$0.00");
+});
+
+it("fmtRatePrecise promotes rounded values at the 10% boundary", () => {
+	expect(fmtRatePrecise(0.0994)).toBe("9.9%");
+	for (const rate of [0.0995, 0.0996, 0.0999]) expect(fmtRatePrecise(rate)).toBe("10%");
+	expect(fmtRatePrecise(0.1)).toBe("10%");
+	expect(fmtRatePrecise(0)).toBe("0%");
+	expect(fmtRatePrecise(-0.1)).toBe("0%");
+	expect(fmtRatePrecise(Number.NaN)).toBe("-");
+	expect(fmtRatePrecise(undefined)).toBe("-");
 });
 
 it("fmtCompactTok promotes rounded k values to M instead of showing 1000.0k", () => {
