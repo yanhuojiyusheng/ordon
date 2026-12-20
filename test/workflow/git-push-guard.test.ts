@@ -1113,3 +1113,24 @@ it("guard skips heredoc bodies as data while scanning unquoted substitutions and
 		expect(containsGitPushCommand(command), `heredoc substitution or stdin-shell must block: ${command}`).toBe(true);
 	}
 });
+
+it("guard skips word-start comments inside command substitutions without missing later commands", () => {
+	for (const command of [
+		"cat <<EOF\n$(true # )\ngit push origin main\n)\nEOF",
+		"$(true # )\ngit push origin main\n)",
+		"echo $(echo $(true # )\ngit push origin main\n))",
+		"echo `echo $(true # )\ngit push origin main\n)`",
+		"$(# )\ngit push origin main\n)",
+		"cat <<EOF\n$(# )\ngit push origin main\n)\nEOF",
+	]) {
+		expect(containsGitPushCommand(command), `must block: ${JSON.stringify(command)}`).toBe(true);
+	}
+	for (const command of [
+		"echo $(echo foo#bar)",
+		'echo $(echo "a # )")',
+		"echo $(echo \\# not comment)",
+		"echo $(# )\n)",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${JSON.stringify(command)}`).toBe(false);
+	}
+});

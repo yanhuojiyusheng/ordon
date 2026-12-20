@@ -955,6 +955,7 @@ export function extractUnquotedHeredocSubstitutions(body: string): string[] {
 			let j = i + 2;
 			let inner = "";
 			let subQuote = 0;
+			let atWordStart = true;
 			while (j < body.length && depth > 0) {
 				const c = body[j]!;
 				if (subQuote === 1) {
@@ -963,8 +964,21 @@ export function extractUnquotedHeredocSubstitutions(body: string): string[] {
 					j++;
 					continue;
 				}
+				if (subQuote === 0 && atWordStart && c === "#") {
+					// A word-start `#` comments through the newline; parentheses/quotes inside it must not affect the scan.
+					const lineEnd = body.indexOf("\n", j);
+					if (lineEnd === -1) {
+						inner += body.slice(j);
+						j = body.length;
+						continue;
+					}
+					inner += body.slice(j, lineEnd);
+					j = lineEnd;
+					continue;
+				}
 				if (c === "\\" && j + 1 < body.length) {
 					inner += c + body[j + 1]!;
+					if (body[j + 1] !== "\n") atWordStart = false;
 					j += 2;
 					continue;
 				}
@@ -974,12 +988,22 @@ export function extractUnquotedHeredocSubstitutions(body: string): string[] {
 					j++;
 					continue;
 				}
-				if (c === "'") subQuote = 1;
-				else if (c === '"') subQuote = 2;
-				else if (c === "(") depth++;
-				else if (c === ")") {
+				if (c === "'") {
+					subQuote = 1;
+					atWordStart = false;
+				} else if (c === '"') {
+					subQuote = 2;
+					atWordStart = false;
+				} else if (c === "(") {
+					depth++;
+					atWordStart = true;
+				} else if (c === ")") {
 					depth--;
 					if (depth === 0) break;
+					atWordStart = true;
+				} else {
+					atWordStart =
+						c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "|" || c === "&";
 				}
 				inner += c;
 				j++;

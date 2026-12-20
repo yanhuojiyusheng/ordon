@@ -6,6 +6,7 @@ import {
 	commandBasename,
 	decodeAnsiCEscapes,
 	extractLauncherShellPayload,
+	extractUnquotedHeredocSubstitutions,
 	findAnsiCQuoteEnd,
 	firstPositionalIndex,
 	ifsExpansionEnd,
@@ -109,5 +110,26 @@ describe("shell-lex shared primitives", () => {
 		expect(containsGitStashCommand("pwsh -File -")).toBe(true);
 		expect(containsGitPushCommand('bash "my script.sh" | tee log')).toBe(false);
 		expect(containsGitStashCommand('bash "my script.sh" | tee log')).toBe(false);
+	});
+});
+
+describe("shell comment handling inside command substitutions", () => {
+	it("extracts unquoted heredoc substitutions without truncating at comment parentheses", () => {
+		expect(extractUnquotedHeredocSubstitutions("$(true # )\ngit push\n)")).toEqual(["true # )\ngit push\n"]);
+		expect(extractUnquotedHeredocSubstitutions("$(# )\n)")).toEqual(["# )\n"]);
+		expect(extractUnquotedHeredocSubstitutions("$(echo foo#bar)")).toEqual(["echo foo#bar"]);
+		expect(extractUnquotedHeredocSubstitutions('$(echo "a # )")')).toEqual(['echo "a # )"']);
+		expect(extractUnquotedHeredocSubstitutions("$(echo \\# not comment)")).toEqual(["echo \\# not comment"]);
+		expect(extractUnquotedHeredocSubstitutions("$(echo $(true # )\ngit push\n))")).toEqual([
+			"echo $(true # )\ngit push\n)",
+		]);
+		expect(extractUnquotedHeredocSubstitutions("`echo $(true # )\ngit push\n)`")).toEqual([
+			"echo $(true # )\ngit push\n)",
+		]);
+	});
+
+	it("blocks heredoc command substitutions containing word-start comments in both guards", () => {
+		expect(containsGitPushCommand("cat <<EOF\n$(true # )\ngit push origin main\n)\nEOF")).toBe(true);
+		expect(containsGitStashCommand("cat <<EOF\n$(true # )\ngit stash\n)\nEOF")).toBe(true);
 	});
 });

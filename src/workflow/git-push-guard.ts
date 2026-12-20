@@ -163,6 +163,7 @@ function coalesceWindowsGitPaths(command: string): string {
 function extractParenSubstitution(input: string, from: number): { inner: string; end: number } {
 	let depth = 1;
 	let quote = 0;
+	let atWordStart = true;
 	for (let i = from; i < input.length; i++) {
 		const ch = input[i]!;
 		const next = input[i + 1];
@@ -170,7 +171,14 @@ function extractParenSubstitution(input: string, from: number): { inner: string;
 			if (ch === "'") quote = 0;
 			continue;
 		}
+		if (quote === 0 && atWordStart && ch === "#") {
+			// A word-start `#` comments through the newline; parentheses/quotes inside it must not affect the scan.
+			const lineEnd = input.indexOf("\n", i);
+			i = lineEnd === -1 ? input.length : lineEnd - 1;
+			continue;
+		}
 		if (ch === "\\" && next !== undefined) {
+			if (next !== "\n") atWordStart = false;
 			i++;
 			continue;
 		}
@@ -181,21 +189,32 @@ function extractParenSubstitution(input: string, from: number): { inner: string;
 		if (ch === "$" && next === "'") {
 			const end = findAnsiCQuoteEnd(input, i + 1);
 			i = end < input.length ? end : input.length - 1;
+			atWordStart = false;
 			continue;
 		}
 		if (ch === "'") {
 			quote = 1;
+			atWordStart = false;
 			continue;
 		}
 		if (ch === '"') {
 			quote = 2;
+			atWordStart = false;
 			continue;
 		}
-		if (ch === "(") depth += 1;
-		else if (ch === ")") {
+		if (ch === "(") {
+			depth += 1;
+			atWordStart = true;
+			continue;
+		}
+		if (ch === ")") {
 			depth -= 1;
 			if (depth === 0) return { inner: input.slice(from, i), end: i + 1 };
+			atWordStart = true;
+			continue;
 		}
+		atWordStart =
+			ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === ";" || ch === "|" || ch === "&";
 	}
 	return { inner: input.slice(from), end: input.length };
 }
