@@ -16,7 +16,11 @@ import {
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { PlanReminderTracker } from "../../src/workflow/task-plan.ts";
+import {
+	PLAN_REMINDER_SKIP_TOOLS,
+	PLAN_REMINDER_TURN_INTERVAL,
+	PlanReminderTracker,
+} from "../../src/workflow/task-plan.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -275,7 +279,7 @@ it("Layer 2 objective dashboard: emits factual [READY]/[Capacity] with zero [Nex
 
 	// 3) PlanReminderTracker still emits one-shot missing-plan reminder once >=3 subtasks exist under a planless root
 	const tracker = new PlanReminderTracker();
-	const ctEvent = { toolName: "create_task", isError: false, content: [{ type: "text", text: "Created task" }] };
+	const ctEvent = { toolName: "create_wf", isError: false, content: [{ type: "text", text: "Created task" }] };
 	expect(
 		tracker.maybeBuildMissingPlanReminder(ctEvent, () => ({ rootTaskId: "t-root-1", hasPlan: false, subtaskCount: 2 })),
 	).toBeUndefined();
@@ -291,5 +295,25 @@ it("Layer 2 objective dashboard: emits factual [READY]/[Capacity] with zero [Nex
 	// Same root is reminded at most once.
 	expect(
 		tracker.maybeBuildMissingPlanReminder(ctEvent, () => ({ rootTaskId: "t-root-1", hasPlan: false, subtaskCount: 4 })),
+	).toBeUndefined();
+
+	// 4) `finish_wf` results are exempt from stale-plan reminders (unlike the removed `finish_task` name)
+	expect(PLAN_REMINDER_SKIP_TOOLS.has("finish_wf")).toBe(true);
+	expect(PLAN_REMINDER_SKIP_TOOLS.has("finish_task")).toBe(false);
+	const skipTracker = new PlanReminderTracker();
+	for (let turn = 0; turn < PLAN_REMINDER_TURN_INTERVAL; turn += 1) {
+		skipTracker.onTurnStart();
+		skipTracker.onTurnEnd();
+	}
+	skipTracker.onTurnStart();
+	expect(
+		skipTracker.maybeBuildReminder(
+			{ toolName: "finish_wf", isError: false, content: [{ type: "text", text: "Closed workflow" }] },
+			() => ({
+				taskId: "t-root-1",
+				multiTask: false,
+				plan: { steps: [{ title: "Step 1", status: "in_progress" }], updatedAt: 1, revision: 1 },
+			}),
+		),
 	).toBeUndefined();
 });

@@ -43,7 +43,7 @@ export const PLAN_REMINDER_SKIP_TOOLS: ReadonlySet<string> = new Set([
 	"deliver",
 	"report",
 	"wait",
-	"finish_task",
+	"finish_wf",
 	"compress",
 ]);
 
@@ -599,7 +599,7 @@ export class PlanReminderTracker {
 		},
 		readRootState: () => { rootTaskId: string; hasPlan: boolean; subtaskCount: number } | undefined,
 	): string | undefined {
-		if (event.toolName !== "create_task" || event.parentToolCallId || event.isError) return undefined;
+		if (event.toolName !== "create_wf" || event.parentToolCallId || event.isError) return undefined;
 		if (this.planTouchedThisTurn || this.remindedThisTurn) return undefined;
 		if (!Array.isArray(event.content) || !event.content.some((c) => c.type === "text" && typeof c.text === "string")) {
 			return undefined;
