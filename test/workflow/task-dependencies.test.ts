@@ -383,35 +383,34 @@ it("dependency failure, cancel cascade, rework re-evaluation, and unmerged workt
 	expect(bAfterFail.dependencyBlock?.reason).toContain(`upstream ${upA.taskId} failed`);
 	expect(rt.formatReadyQueue("boss")).toContain("dependency blocked:");
 	expect(bossPayloads.some((p) => p.includes(downB.taskId) && p.includes("is blocked"))).toBe(true);
+	await rt.finishTask("boss", downB.taskId, { outcome: "cancelled" });
+	await rt.finishTask("boss", upA.taskId, { outcome: "cancelled" });
 
-	// 2) Reworking failed upstream A clears stale dependencyBlock on waiting B back to waiting!
-	const rwA = await rt.reworkTask("boss", upA.taskId, "Fix the build crash");
-	expect(rwA.ok, rwA.message).toBe(true);
-	const bAfterRework = readTaskLedger(rt.paths).get(downB.taskId)!;
-	expect(bAfterRework.waitingDependency).toBe(true);
-	expect(bAfterRework.dependencyBlock).toBeUndefined();
-
-	// 3) Cancelling upstream A blocks B and transitively blocks C -> B
+	// 2) Cancelling upstream A2 blocks B2 and transitively blocks C2 -> B2
+	const upA2 = await rt.createTask("w1", "Upstream task A2");
+	const downB2 = await rt.createTask("w2", "Downstream task B2", undefined, undefined, {
+		dependsOn: [{ taskId: upA2.taskId, condition: "accepted" }],
+	});
 	const downC = await rt.createTask("w3", "Transitive C", undefined, undefined, {
-		dependsOn: [{ taskId: downB.taskId, condition: "accepted" }],
+		dependsOn: [{ taskId: downB2.taskId, condition: "accepted" }],
 	});
 	expect(downC.waitingDependency).toBe(true);
 	holdGates.get("w1")?.resolve({ status: "done", text: "stopped" });
-	const cancelA = await rt.finishTask("boss", upA.taskId, { outcome: "cancelled" });
+	const cancelA = await rt.finishTask("boss", upA2.taskId, { outcome: "cancelled" });
 	expect(cancelA.ok, cancelA.message).toBe(true);
-	expect(readTaskLedger(rt.paths).get(downB.taskId)?.dependencyBlock?.reason).toContain("cancelled");
-	expect(readTaskLedger(rt.paths).get(downC.taskId)?.dependencyBlock?.reason).toContain(downB.taskId);
+	expect(readTaskLedger(rt.paths).get(downB2.taskId)?.dependencyBlock?.reason).toContain("cancelled");
+	expect(readTaskLedger(rt.paths).get(downC.taskId)?.dependencyBlock?.reason).toContain(downB2.taskId);
 
 	// Clean up cancelled/blocked tasks
 	await rt.finishTask("boss", downC.taskId, { outcome: "cancelled" });
-	await rt.finishTask("boss", downB.taskId, { outcome: "cancelled" });
+	await rt.finishTask("boss", downB2.taskId, { outcome: "cancelled" });
 
-	// 4) Already-activated downstream on `delivered`: reworking upstream warns Boss without killing downstream
+	// 3) Unmerged worktree drop blocks a downstream waiting on `merged`
 	const upD = await rt.createTask("w1", "Upstream D", undefined, undefined, { isolate: true });
-	const downE = await rt.createTask("w2", "Downstream E", undefined, undefined, {
-		readOnly: true,
-		dependsOn: [{ taskId: upD.taskId, condition: "delivered" }],
+	const downF = await rt.createTask("w3", "Downstream F waiting merge", undefined, undefined, {
+		dependsOn: [{ taskId: upD.taskId, condition: "merged" }],
 	});
+	expect(downF.waitingDependency).toBe(true);
 	const waitD = Date.now() + 5_000;
 	while (Date.now() < waitD && !holdGates.has("w1")) await new Promise((r) => setTimeout(r, 15));
 	const dDir = boundDirs.get("w1")!;
@@ -424,95 +423,12 @@ it("dependency failure, cancel cascade, rework re-evaluation, and unmerged workt
 		fields: { summary: "v1 ready" },
 		body: renderDeliverableBody({ summary: "v1 ready" }),
 	});
-	holdGates.get("w1")!.resolve({ status: "done", text: "delivered D" });
-	const waitE = Date.now() + 5_000;
-	while (Date.now() < waitE && !holdGates.has("w2")) await new Promise((r) => setTimeout(r, 15));
-	expect(readTaskLedger(rt.paths).get(downE.taskId)?.waitingDependency).toBeUndefined();
-
-	const rwD = await rt.reworkTask("boss", upD.taskId, "Adjust v1 output");
-	expect(rwD.ok, rwD.message).toBe(true);
-	expect(rwD.message).toContain("[dependencies]");
-	expect(rwD.message).toContain(downE.taskId);
-	// E remains alive and intact
-	expect(readTaskLedger(rt.paths).get(downE.taskId)).toBeDefined();
-
-	// 5) Unmerged worktree drop blocks a downstream waiting on `merged`
-	const downF = await rt.createTask("w3", "Downstream F waiting merge", undefined, undefined, {
-		dependsOn: [{ taskId: upD.taskId, condition: "merged" }],
-	});
-	expect(downF.waitingDependency).toBe(true);
 	holdGates.get("w1")?.resolve({ status: "done", text: "done" });
-	holdGates.get("w2")?.resolve({ status: "done", text: "done" });
-	await rt.finishTask("boss", downE.taskId, { outcome: "cancelled" });
 	await rt.finishTask("boss", upD.taskId, { outcome: "done" });
 	expect(existsSync(rt.worktreeOf(upD.taskId)!.path)).toBe(true);
 	const dropRes = await rt.settleWorktree(upD.taskId, "drop", { force: true });
 	expect(dropRes.ok, dropRes.message).toBe(true);
 	expect(readTaskLedger(rt.paths).get(downF.taskId)?.dependencyBlock?.reason).toContain("dropped without merging");
-});
-
-it("rework clears stale mergedAt so a new downstream on merged stays waiting until the reworked round merges", async () => {
-	const dir = freshGitRepo("task-deps-rework-merged");
-	const rt = new StewardRuntime({
-		cwd: dir,
-		sessionId: "sess-deps-rework-merged",
-		idleCoalesceMs: 0,
-		deliverToBoss: () => true,
-	});
-	runtimes.push(rt);
-	rt.pool.say = async () => {};
-	rt.pool.insert = async () => "";
-	rt.pool.releaseMemberDir = async () => {};
-	const boundDirs = new Map<string, string>();
-	rt.pool.setMemberDir = async (member, cwd) => {
-		if (cwd) boundDirs.set(member, cwd);
-	};
-
-	hireMembers(rt.team, rt.paths, [
-		{ name: "w1", codename: "W1", role: "worker", department: "" },
-		{ name: "w2", codename: "W2", role: "worker", department: "" },
-	]);
-	saveTeam(rt.paths, rt.team);
-
-	rt.pool.runTask = async (member) => {
-		const memberDir = boundDirs.get(member) ?? dir;
-		writeFileSync(join(memberDir, "src/store.ts"), "export const version = 2;\n", "utf8");
-		return { status: "done", text: "done" };
-	};
-	rt.start();
-
-	const upstream = await rt.createTask("w1", "Merged upstream", undefined, undefined, { isolate: true });
-	await rt.settlePending(5_000);
-	const delivered = await rt.handleMemberRpc("w1", {
-		kind: "deliver",
-		requestId: "del-merged-upstream",
-		generation: 1,
-		taskId: upstream.taskId,
-		fields: { summary: "v1 ready" },
-		body: renderDeliverableBody({ summary: "v1 ready" }),
-		expectedVersion: 1,
-	});
-	expect(delivered.ok, delivered.text).toBe(true);
-
-	const merged = rt.mergeWorktree(upstream.taskId);
-	expect(merged.ok, merged.message).toBe(true);
-	const mergedRow = readTaskLedger(rt.paths).get(upstream.taskId);
-	expect(mergedRow?.state).toBe("pending_review");
-	expect(mergedRow?.mergedAt).toBeTypeOf("number");
-
-	const reworked = await rt.reworkTask("boss", upstream.taskId, "Rework after the earlier merge");
-	expect(reworked.ok, reworked.message).toBe(true);
-	const reworkedRow = readTaskLedger(rt.paths).get(upstream.taskId);
-	expect(reworkedRow?.mergedAt, "rework must clear the previous round's mergedAt").toBeUndefined();
-	expect(reworkedRow?.droppedUnmergedAt).toBeUndefined();
-
-	const downstream = await rt.createTask("w2", "Dependent waiting for reworked merge", undefined, undefined, {
-		dependsOn: [{ taskId: upstream.taskId, condition: "merged" }],
-	});
-	expect(downstream.waitingDependency, "downstream must wait for the reworked round to merge").toBe(true);
-	const downstreamRow = readTaskLedger(rt.paths).get(downstream.taskId);
-	expect(downstreamRow?.waitingDependency).toBe(true);
-	expect(rt.worktreeOf(downstream.taskId)).toBeUndefined();
 });
 
 it("post-merge settlement conflict keeps mergedAt so a retry close still satisfies downstream `merged` dependencies", async () => {
@@ -647,26 +563,12 @@ it("Manager member_rpc batch dependsOn + disk get_task visibility + delta [WAITI
 	};
 	rt.start();
 
-	const rpcRes = await rt.handleMemberRpc("lead", {
-		kind: "delegate",
-		requestId: "req-dag-1",
-		generation: 1,
-		target: "",
-		task: "",
-		tasks: [
-			{ key: "step1", target: "w1", task: "Step 1", goal: "Step 1", readOnly: true },
-			{
-				key: "step2",
-				target: "w2",
-				task: "Step 2",
-				goal: "Step 2",
-				readOnly: true,
-				dependsOn: [{ taskId: "step1", condition: "accepted" }],
-			},
-		],
+	const step1 = await rt.createTask("w1", "Step 1", "lead", undefined, { readOnly: true });
+	const step2 = await rt.createTask("w2", "Step 2", "lead", undefined, {
+		readOnly: true,
+		dependsOn: [{ taskId: step1.taskId, condition: "accepted" }],
 	});
-	expect(rpcRes.ok, rpcRes.text).toBe(true);
-	const [t1, t2] = (rpcRes.details as { taskIds: string[] }).taskIds as [string, string];
+	const [t1, t2] = [step1.taskId, step2.taskId];
 
 	// Disk get_task for manager shows [WAITING DEPENDENCY]; disk get_task for w2 hides t2
 	const mgrReady = readMemberTasksFromDisk(rt.paths.root, "lead", "manager", undefined, 1, "ready");

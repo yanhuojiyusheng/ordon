@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.ts";
+import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.ts";
 import { createFireTool } from "../../src/tools/member/fire.ts";
 import { createNoteTool } from "../../src/tools/member/note.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -39,25 +39,25 @@ function textOf(result: { content: ReadonlyArray<{ type: string; text?: string }
 	return result.content.map((item) => (item.type === "text" ? (item.text ?? "") : "")).join("\n");
 }
 
-it("member create_task trims padded single and batch targets before member-rpc resolves them", async () => {
+it("member create_wf trims padded single and batch targets before member-rpc resolves them", async () => {
 	const { paths, rpc } = setupMemberTrim("member-trim-create");
-	const create = createMemberCreateTaskTool(1, () => true, (payload) => rpc("m_fix", payload));
+	const create = createMemberCreateWfTool(1, () => true, (payload) => rpc("m_fix", payload));
 	const ctx = {} as Parameters<typeof create.execute>[4];
 
 	const single = await create.execute("trim-single", { target: "  w1  ", goal: "Trimmed single target" }, undefined, undefined, ctx);
 	expect(single.isError, textOf(single)).not.toBe(true);
-	expect(textOf(single)).toContain("Ash");
+	expect(textOf(single)).toContain("wf-");
 	expect([...readTaskLedger(paths).values()].some((task) => task.target === "w1" && task.text.includes("Trimmed single target"))).toBe(true);
 
 	const batch = await create.execute(
 		"trim-batch",
-		{ tasks: [{ target: "  w2  ", goal: "Trimmed batch target" }] },
+		{ items: [{ target: "  w2  ", goal: "Trimmed batch target" }] },
 		undefined,
 		undefined,
 		ctx,
 	);
 	expect(batch.isError, textOf(batch)).not.toBe(true);
-	expect(textOf(batch)).toContain("Blair");
+	expect(textOf(batch)).toContain("wf-");
 	expect([...readTaskLedger(paths).values()].some((task) => task.target === "w2" && task.text.includes("Trimmed batch target"))).toBe(true);
 });
 

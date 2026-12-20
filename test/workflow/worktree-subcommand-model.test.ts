@@ -3,7 +3,7 @@ import * as __load0 from "../../src/extension/steward.ts";
 import { stewardPaths } from "../../src/project/paths.ts";
 import * as hostModule from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import * as __load3 from "../../src/tools/boss/create-task.ts";
+import * as __load3 from "../../src/tools/boss/create-wf.ts";
 import * as __load1 from "../../src/tools/boss/worktree.ts";
 import * as __load2 from "../../src/workflow/facts.ts";
 import * as wt from "../../src/workflow/worktree.ts";
@@ -357,7 +357,7 @@ it("worktree: talk with an explicit isolate=true skips the main-directory writer
 });
 
 it("dispatch warning: parallel write tasks declaring overlapping writeScope paths or parent/child directories return a non-blocking warning, while pure files pointers, same-member serial tasks, and read-only members do not", async () => {
-	const { createCreateTaskTool } = __load3;
+	const { createCreateWfTool } = __load3;
 	const dir = freshRepo("wt-file-overlap");
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
@@ -400,13 +400,13 @@ it("dispatch warning: parallel write tasks declaring overlapping writeScope path
 		expect(!reader.warnings?.length, "read-only members should not trigger the write-overlap warning").toBeTruthy();
 
 		// Another writing member w2 declares the parent dir src/workflow/ (overlapping w1's writeScope) -> a non-blocking warning comes back.
-		const createTaskTool = createCreateTaskTool(() => runtime);
-		const toolRes = await createTaskTool.execute("t-ov", {
+		const createWfTool = createCreateWfTool(() => runtime);
+		const toolRes = await createWfTool.execute("t-ov", {
 			target: "w2",
 			goal: "refactor the workflow directory",
 			writeScope: ["src/workflow/"],
 		}, undefined, undefined, toolCtx(dir));
-		expect(!toolRes.isError && detailOf(toolRes).status === "accepted", `the overlap warning should be a non-blocking acceptance: ${JSON.stringify(toolRes)}`).toBeTruthy();
+		expect(!toolRes.isError && detailOf(toolRes).ok === true, `the overlap warning should be a non-blocking acceptance: ${JSON.stringify(toolRes)}`).toBeTruthy();
 		expect(
 			(detailOf(toolRes).warnings as string[] | undefined)?.length === 2
 			&& contentText(toolRes).includes("Potential write overlap")

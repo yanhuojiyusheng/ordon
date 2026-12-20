@@ -12,65 +12,12 @@ import type { Member } from "../../src/team/types.ts";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import { replyToManagerForHost } from "../../src/workflow/delivery/member-rpc.ts";
 import { refreshRepoSkeleton, toRepoRelevantPath } from "../../src/workflow/repo-map.ts";
-import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
 import type { TaskDependency } from "../../src/workflow/task-deps.ts";
-import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import type { DependencyReconcileHooks } from "../../src/workflow/tasks/dependencies.ts";
 import { reconcileDependentTasksForHost } from "../../src/workflow/tasks/dependencies.ts";
 import { archiveFile, departmentArchiveFile, writeArchive, writeDepartmentArchive } from "../../src/workflow/suspend.ts";
-import { buildTeam, freshGitProject, runtimeInternals, seedLedger, stubPool } from "./_ledger-fixture.ts";
 import { freshRepo } from "./_worktree-fixture.ts";
-
-// ---------------------------------------------------------------- BUG-01
-
-it("BUG-01: a streaming-context-reset rework refusal leaves the ledger worktreeClaim untouched", async () => {
-	const fixture = freshGitProject("line1-bug01");
-	buildTeam(fixture);
-	const claim = {
-		path: "/tmp/steward-old-claim",
-		createdAt: 111,
-		ownerPid: 4242,
-		ownerInstanceId: "inst-before",
-	};
-	seedLedger(fixture.paths, [
-		{
-			taskId: "t-claim",
-			target: "w1",
-			assigner: "boss",
-			assignerLabel: "boss",
-			state: "pending_review",
-			reportedDone: true,
-			createdAt: 1,
-			worktreeClaim: claim,
-		},
-	]);
-	const rt = runtimeInternals(
-		new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-bug01", deliverToBoss: () => {} }),
-	);
-	stubPool(rt);
-	rt.tasks.reloadAssignedTasks();
-	rt.pending.set("t-claim", {
-		taskId: "t-claim",
-		target: "w1",
-		assigner: "boss",
-		text: "running round",
-		cancellation: new AbortController(),
-		generation: 1,
-		sender: "boss",
-		acceptedAt: 1,
-		started: { at: 2 },
-		dirReady: true,
-	});
-
-	const result = await rt.reworkTask("boss", "t-claim", "rework with a context reset", undefined, undefined, {
-		contextMode: "fresh",
-	});
-
-	expect(result.ok, JSON.stringify(result)).toBe(false);
-	expect(result.message).toContain('Cannot apply contextMode="fresh"');
-	expect(readTaskLedger(fixture.paths).get("t-claim")?.worktreeClaim).toEqual(claim);
-});
 
 // ---------------------------------------------------------------- BUG-09
 

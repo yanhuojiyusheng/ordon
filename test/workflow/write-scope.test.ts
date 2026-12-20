@@ -7,8 +7,8 @@ import { describe, expect, it } from "vitest";
 import { checkWorktreeToolCall } from "../../src/rack/worktree-guard.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.ts";
-import { createUpdateTaskTool } from "../../src/tools/boss/update-task.ts";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
+import { createUpdateWfTool } from "../../src/tools/boss/update-wf.ts";
 import {
 	findOutOfScopePaths,
 	formatTaskBrief,
@@ -19,6 +19,8 @@ import {
 	scopePatternsOverlap,
 	type WriteScopeEntry,
 } from "../../src/workflow/brief.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -266,7 +268,7 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			expect(rt.assignedTasks.get(t1.taskId)?.deliverableTouchedFiles).toContain("other.ts");
 
 			// 2) Boss dispatches w2 with writeScope ["other.ts"] -> warns about unmerged pending_review worktree t1!
-			const createTool = createCreateTaskTool(() => rt);
+			const createTool = createCreateWfTool(() => rt);
 			const resOverlap = await createTool.execute(
 				"c-1",
 				{ target: "w2", goal: "Touch other.ts too", writeScope: ["other.ts"] },
@@ -281,9 +283,9 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			expect(contentText(resOverlap)).toContain("other.ts");
 			await rt.settlePending(5_000);
 
-			// Clean up w2 task and merge t1 -> unmerged worktree disappears.
-			const w2TaskId = (resOverlap.details as { taskId?: string }).taskId!;
-			await rt.finishTask("boss", w2TaskId, { outcome: "cancelled" });
+			// Clean up w2 wf and merge t1 -> unmerged worktree disappears.
+			const w2WfId = (resOverlap.details as { wfId?: string }).wfId!;
+			await rt.finishWf("boss", { wfId: w2WfId, outcome: "cancelled" });
 			const merged = await rt.finishTask("boss", t1.taskId, { outcome: "done", merge: true });
 			expect(merged.ok).toBe(true);
 
@@ -355,10 +357,14 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 		};
 
 		try {
-			const t = await rt.createTask("w1", "Update only app.ts", "boss", undefined, {
-				isolate: true,
+			const wfRes = await rt.createWf("boss", {
+				target: "w1",
+				goal: "Update only app.ts",
 				writeScope: ["app.ts"],
 			});
+			expect(wfRes.ok, wfRes.message).toBe(true);
+			const wfId = wfRes.wfId!;
+			const stepTaskId = readWorkflowLedger(rt.paths).workflows[wfId]!.nodes.step!.taskId!;
 			await wtReady;
 
 			// Pool received initial writeScope on task launch.
@@ -369,7 +375,7 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 				kind: "deliver",
 				requestId: "req-out-of-scope",
 				generation: 1,
-				taskId: t.taskId,
+				taskId: stepTaskId,
 				fields: { summary: "Updated app and other", changes: "app.ts, other.ts" },
 				body: "## Summary\n\nUpdated app and other",
 				expectedVersion: 1,
@@ -377,16 +383,15 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			expect(refused.ok).toBe(false);
 			expect(refused.text).toContain("other.ts");
 			expect(refused.text).toContain("writeScope");
-			expect(refused.text).toContain("update_task");
 			// Ledger must remain active and unversioned (fail-closed).
-			expect(rt.assignedTasks.get(t.taskId)?.state).toBe("active");
-			expect(rt.assignedTasks.get(t.taskId)?.deliverableVersion).toBeUndefined();
+			expect(rt.assignedTasks.get(stepTaskId)?.state).toBe("active");
+			expect(rt.assignedTasks.get(stepTaskId)?.deliverableVersion).toBeUndefined();
 
-			// Boss expands writeScope live via update_task tool -> pushes updated scope to rack immediately!
-			const updateTool = createUpdateTaskTool(() => rt);
+			// Boss expands writeScope live via update_wf tool -> pushes updated scope to rack immediately!
+			const updateTool = createUpdateWfTool(() => rt);
 			const updRes = await updateTool.execute(
 				"u-1",
-				{ taskId: t.taskId, writeScope: ["app.ts", "other.ts"] },
+				{ wfId, writeScope: ["app.ts", "other.ts"] },
 				undefined,
 				undefined,
 				fakeToolCtx(dir),
@@ -394,27 +399,30 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			expect(updRes.isError).toBeFalsy();
 			expect(pushedScopes.at(-1)).toEqual({ member: "w1", scope: ["app.ts", "other.ts"] });
 
-			// Now deliver succeeds cleanly!
+			// Now deliver succeeds cleanly, workflow advances to awaiting_settlement, and step history records v1!
 			const accepted = await rt.handleMemberRpc("w1", {
 				kind: "deliver",
 				requestId: "req-in-scope",
 				generation: 1,
-				taskId: t.taskId,
+				taskId: stepTaskId,
 				fields: { summary: "Updated app and other after scope expansion", changes: "app.ts, other.ts" },
 				body: "## Summary\n\nUpdated app and other after scope expansion",
 				expectedVersion: 1,
 			});
-			expect(accepted.ok).toBe(true);
-			expect(rt.assignedTasks.get(t.taskId)?.state).toBe("pending_review");
-			expect(rt.assignedTasks.get(t.taskId)?.deliverableVersion).toBe(1);
-			expect(rt.assignedTasks.get(t.taskId)?.deliverableTouchedFiles?.sort()).toEqual(["app.ts", "other.ts"]);
+			expect(accepted.ok, accepted.text).toBe(true);
+			expect(readWorkflowLedger(rt.paths).workflows[wfId]?.status).toBe("awaiting_settlement");
+			releaseRun();
+			await rt.settlePending(5_000);
+			const hist = readTaskHistory(rt.paths).find((h) => h.taskId === stepTaskId);
+			expect(hist?.deliverableVersion).toBe(1);
+			expect(hist?.touchedFiles?.sort()).toEqual(["app.ts", "other.ts"]);
 		} finally {
 			releaseRun();
 			await rt.settlePending(5_000);
 		}
 	});
 
-	it("forwards writeScope through manager RPC create_task (single/batch) and update_task with overlap warnings", async () => {
+	it("forwards writeScope through manager RPC create_wf (batch) and update_wf with overlap warnings", async () => {
 		const { rt } = setupRuntime("ws-manager-rpc");
 		hireMembers(rt.team, rt.paths, [
 			{ name: "lead", codename: "Lead", role: "manager", department: "" },
@@ -439,25 +447,19 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 
 		try {
 			const batchReply = await rt.handleMemberRpc("lead", {
-				kind: "delegate",
+				kind: "create_wf",
 				requestId: "req-batch-ws",
 				generation: 1,
-				target: "",
-				task: "",
-				tasks: [
+				items: [
 					{
 						target: "w1",
-						task: "Edit approval logic",
 						goal: "Edit approval logic",
 						writeScope: ["src/team/approval.ts", "test/team/approval*.test.ts"],
-						isolate: true,
 					},
 					{
 						target: "w2",
-						task: "Edit approval edge tests",
 						goal: "Edit approval edge tests",
 						writeScope: ["test/team/approval-edge.test.ts"],
-						isolate: true,
 					},
 				],
 			});
@@ -465,16 +467,16 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			expect(batchReply.text).toContain("Potential write overlap");
 			expect(batchReply.text).toContain("test/team/approval-edge.test.ts <-> test/team/approval*.test.ts");
 
-			const taskIds = (batchReply.details as { taskIds?: string[] }).taskIds ?? [];
-			expect(taskIds.length).toBe(2);
-			const w2TaskId = taskIds[1]!;
+			const wfIds = (batchReply.details as { wfIds?: string[] }).wfIds ?? [];
+			expect(wfIds.length).toBe(2);
+			const w2WfId = wfIds[1]!;
 
-			// Manager expands w2's writeScope via update_task RPC to overlap w1's `src/team/approval.ts` -> returns overlap warning!
+			// Manager expands w2's writeScope via update_wf RPC to overlap w1's `src/team/approval.ts` -> returns overlap warning!
 			const updReply = await rt.handleMemberRpc("lead", {
-				kind: "update_task",
+				kind: "update_wf",
 				requestId: "req-upd-ws",
 				generation: 1,
-				taskId: w2TaskId,
+				wfId: w2WfId,
 				writeScope: ["src/team/approval.ts"],
 			});
 			expect(updReply.ok, updReply.text).toBe(true);

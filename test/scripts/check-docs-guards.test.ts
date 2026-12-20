@@ -444,8 +444,8 @@ describe("check:docs guards are fail-closed", () => {
 		).toEqual([...MEMBER_ROLES].filter((role) => role !== "worker").sort());
 		for (const [role, tools] of roles) {
 			expect(
-				tools.has("get_task") && tools.has("plan"),
-				`ROLE_TOOLS.${role} must keep get_task/plan`,
+				tools.has("get_wf") && tools.has("plan"),
+				`ROLE_TOOLS.${role} must keep get_wf/plan`,
 			).toBe(true);
 		}
 	});

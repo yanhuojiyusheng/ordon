@@ -14,13 +14,11 @@ import {
 	readMemberTasksFromDisk,
 } from "../../src/rack/member-tasks.ts";
 import { writeJsonAtomic } from "../../src/team/team.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
-import { createMemberGetTaskTool } from "../../src/tools/member/get-task.ts";
-import { readHandover } from "../../src/workflow/handover.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { readTaskMetrics } from "../../src/workflow/metrics.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { TASK_LEDGER_UNREADABLE_PREFIX } from "../../src/workflow/runtime-tasks.ts";
-import type { UpdateTaskEvent } from "../../src/workflow/runtime-types.ts";
 import * as journal from "../../src/workflow/task-journal.ts";
 import {
 	readTaskLedger,
@@ -29,13 +27,10 @@ import {
 	type UnifiedTaskRecord,
 } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
-import type { ObservedInsert } from "./_ledger-fixture.ts";
 import {
 	asError,
 	assertBothDiagnose,
-	breakLedgerWrite,
 	buildTeam,
-	doneOutcome,
 	expectDefined,
 	failureOfSync,
 	firstText,
@@ -55,304 +50,6 @@ import {
 
 // ---------------------------------------------------------------- F. Management-side receipts: sent only after a successful write, never silent on failure
 
-it('task-ledger-persist/F1-Management receipt: when ledger write fails, do not send "saved"; insert errors must not be silently swallowed, alert and record in department handover log; only on success does receipt carry new contract', async () => {
-	const fixture = freshProject("ledger-reply-order");
-	buildTeam(fixture);
-	const taskId = "t-20261207150000-reply-order";
-	seedLedger(fixture.paths, [
-		{
-			taskId,
-			target: "w1",
-			assigner: "m_fix",
-			assignerLabel: "m_fix",
-			text: "Original task: preserve receipt order",
-			state: "active",
-			reportPath: reportFile(fixture.paths, taskId),
-			createdAt: 1,
-		},
-	]);
-	const warnings: string[] = [];
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-reply-order",
-			deliverToBoss: () => {},
-			onWarning: (message) => warnings.push(message),
-		}),
-	);
-	stubPool(rt);
-	const inserts: ObservedInsert[] = [];
-	let goalAtInsert: string | undefined;
-	rt.pool.insert = async (name, text) => {
-		inserts.push({ name, text });
-		goalAtInsert = rt.assignedTasks.get(taskId)?.text;
-		return "";
-	};
-	try {
-		const manager = expectDefined(
-			rt.team.members.m_fix,
-			"Precondition: manager must exist",
-		);
-		const actor = { name: "m_fix", generation: manager.generation ?? 1 };
-		const event = (goal: string): UpdateTaskEvent => ({
-			kind: "update_task",
-			requestId: "req-update",
-			generation: actor.generation,
-			taskId,
-			goal,
-		});
-		// The old implementation sent a success receipt first and wrote to disk afterwards (or swallowed a write failure); here the ledger is really broken, so no receipt may claim it was saved.
-		const repair = breakLedgerWrite(fixture.paths);
-		await rt.delivery.handleMemberUpdateTask(
-			actor,
-			event("New target when persist fails"),
-		);
-		expect(
-			inserts.length,
-			`on write failure, a failure receipt should still be returned, actual ${inserts.length}`,
-		).toBe(1);
-		expect(
-			expectDefined(
-				inserts[0],
-				"Precondition: inserts[0] must exist",
-			).text.includes("Failed to update the task") &&
-				!expectDefined(
-					inserts[0],
-					"Precondition: inserts[0] must exist",
-				).text.includes("saved to the task ledger"),
-			`the write-failure receipt must say failure, not saved: ${expectDefined(inserts[0], "precondition: inserts[0] must exist").text}`,
-		).toBeTruthy();
-		expect(
-			readTaskLedger(fixture.paths)
-				.get(taskId)
-				?.text.includes("Original task: preserve receipt order"),
-			"Ledger body must not be modified when persist fails",
-		).toBeTruthy();
-		repair();
-		inserts.length = 0;
-		goalAtInsert = undefined;
-		await rt.delivery.handleMemberUpdateTask(
-			actor,
-			event("New target when persist succeeds"),
-		);
-		expect(
-			readTaskLedger(fixture.paths)
-				.get(taskId)
-				?.text.includes("New target when persist succeeds"),
-			"Success path must first write the new contract into the ledger",
-		).toBeTruthy();
-		const receipt = inserts.find((item) =>
-			item.text.includes("saved to the task ledger"),
-		);
-		expect(
-			receipt,
-			`Success receipt must be sent: ${JSON.stringify(inserts)}`,
-		).toBeTruthy();
-		expect(
-			firstText(
-				expectDefined(
-					goalAtInsert,
-					"The ledger body must already be acquired when the receipt is sent",
-				),
-			).includes("New target when persist succeeds"),
-			`When the receipt is sent, the ledger must already have the new contract (send after persisting): ${goalAtInsert}`,
-		).toBeTruthy();
-		// Insert failure: the old implementation's `.catch(() => {})` swallowed it with no persistence; now it must warn and hand it to the department handover book.
-		rt.pool.insert = async () => {
-			throw new Error("rack disconnected");
-		};
-		await rt.delivery.replyToManager(actor, "Receipt: task saved");
-		expect(
-			warnings.some(
-				(message) =>
-					message.includes("receipt delivery failed") &&
-					message.includes("rack disconnected"),
-			),
-			`insert throwing must leave a diagnosable warning: ${JSON.stringify(warnings)}`,
-		).toBeTruthy();
-		const handover = readHandover(fixture.paths, "Fix section");
-		expect(
-			handover.some(
-				(item) =>
-					item.kind === "receipt" &&
-					item.to === "m_fix" &&
-					item.text.includes("Receipt: task saved"),
-			),
-			`receipt of insert failure must be recorded in the department handover book: ${JSON.stringify(handover)}`,
-		).toBeTruthy();
-	} finally {
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
-it("task-ledger-persist/D15-Queued rework round submits before start: residual run must be cleared, report must be persisted, merge/drop allowed, restart does not rerun", async () => {
-	const fixture = freshGitProject("ledger-rework-residue");
-	buildTeam(fixture);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-rework-residue",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt);
-	const warnings: string[] = [];
-	rt.options.onWarning = (message) => warnings.push(message);
-	const inserts: ObservedInsert[] = [];
-	rt.pool.insert = async (name, text) => {
-		inserts.push({ name, text });
-		return "";
-	};
-	const prompts: Array<{ name: string; prompt: string }> = [];
-	let runs = 0;
-	const gate = Promise.withResolvers();
-	rt.pool.runTask = async (name, prompt, _timeout, signal) => {
-		runs += 1;
-		prompts.push({ name, prompt });
-		// The second round is "order B": it occupies the member and B's worktree, so A's rework can only queue.
-		if (runs === 2) {
-			await Promise.race([
-				gate.promise,
-				new Promise((resolve) => {
-					if (signal?.aborted) return resolve("aborted");
-					signal?.addEventListener("abort", () => resolve("aborted"), {
-						once: true,
-					});
-				}),
-			]);
-		}
-		return doneOutcome("Done");
-	};
-	try {
-		const aId = (
-			await rt.createTask("w1", "Task A: first round", undefined, undefined, {
-				isolate: true,
-			})
-		).taskId;
-		await rt.settlePending(8000);
-		const aRow = readTaskLedger(fixture.paths).get(aId);
-		const wtA = expectDefined(
-			rt.worktreeOf(aId),
-			"Precondition: wtA must exist",
-		);
-		expect(
-			aRow?.state === "pending_review" && wtA && existsSync(wtA.path),
-			`Precondition: A's first round must be pending review and keep worktree: ${JSON.stringify({ state: aRow?.state, wtA })}`,
-		).toBeTruthy();
-		const report1 = readFileSync(reportFile(fixture.paths, aId, "w1"));
-		await rt.createTask("w1", "Task B: occupy member", undefined, undefined, {
-			isolate: true,
-		});
-		for (let i = 0; i < 200 && runs < 2; i += 1)
-			await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(
-			runs,
-			`Precondition: B task must already be running (runs=${runs})`,
-		).toBe(2);
-		const rework = await rt.reworkTask(
-			"boss",
-			aId,
-			`Bounce back: ${aId} please continue revising`,
-		);
-		const queued = readTaskLedger(fixture.paths).get(aId);
-		expect(
-			rework.ok && rework.state === "queued" && queued?.state === "queued",
-			`Precondition: A's rework must be queued after B (queued): ${JSON.stringify({ rework, state: queued?.state })}`,
-		).toBeTruthy();
-		expect(
-			typeof queued?.run?.reworkPrompt === "string" &&
-				typeof queued.run.priorReportKey === "string",
-			`Precondition: queued rework run must carry body and report baseline: ${JSON.stringify(queued?.run)}`,
-		).toBeTruthy();
-		// Real shape: the rework round has not started yet and the member registers `done` in the ledger first (a live session replies first).
-		const member = expectDefined(
-			rt.team.members.w1,
-			"Precondition: member must exist",
-		);
-		rt.delivery.deliverReport(member, {
-			kind: "report",
-			generation: member.generation ?? 1,
-			reportKind: "done",
-			escalate: false,
-			taskId: aId,
-			text: "conclusion: delivery body of the rework round",
-		});
-		const delivered = readTaskLedger(fixture.paths).get(aId);
-		expect(
-			delivered?.state === "pending_review" &&
-				delivered.reportedDone === true &&
-				delivered.run !== undefined,
-			`Precondition: submit report registration must persist as pending_review+reportedDone with run residue: ${JSON.stringify(delivered)}`,
-		).toBeTruthy();
-		gate.resolve();
-		await rt.settlePending(12000);
-		const healed = readTaskLedger(fixture.paths).get(aId);
-		expect(
-			healed?.state === "pending_review" && healed.reportedDone === true,
-			`The awaiting-acceptance state must be preserved: ${JSON.stringify(healed)}`,
-		).toBeTruthy();
-		expect(
-			healed?.run,
-			`residual run after submit report must be cleared: ${JSON.stringify(healed?.run)}`,
-		).toBe(undefined);
-		expect(
-			!report1.equals(readFileSync(reportFile(fixture.paths, aId, "w1"))),
-			"The rework round's delivery must be persisted as a new report (the old code left the report in the round before rework)",
-		).toBeTruthy();
-		expect(
-			readFileSync(reportFile(fixture.paths, aId, "w1"), "utf8").includes(
-				"delivery body of the rework round",
-			),
-			"The new report body must be exactly the delivered content of this report(done)",
-		).toBeTruthy();
-		expect(
-			!journal.readTasks(fixture.paths).some((task) => task.taskId === aId),
-			`An awaiting-acceptance row must no longer be treated as in flight: ${JSON.stringify(journal.readTasks(fixture.paths).map((task) => task.taskId))}`,
-		).toBeTruthy();
-		expect(
-			runs,
-			`Rework round must not start another round due to leftover credentials (runs=${runs})`,
-		).toBe(2);
-		expect(
-			!warnings.some((message) => message.includes(aId)),
-			`The whole chain must not warn: ${JSON.stringify(warnings)}`,
-		).toBeTruthy();
-		const merged = rt.mergeWorktree(aId);
-		expect(
-			merged.ok,
-			`A task that has submitted its report and is awaiting acceptance must not block merge: ${merged.message}`,
-		).toBeTruthy();
-		expect(
-			aId !== undefined && !existsSync(wtA.path),
-			"worktree must be cleaned up after successful merge",
-		).toBeTruthy();
-	} finally {
-		gate.resolve();
-		await rt.stopAndWait();
-		rt.stop();
-	}
-	const rt2 = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-rework-residue",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt2);
-	try {
-		expect(
-			rt2.resumeTasks(),
-			"After restart, a pending-review line must not be rerun as in-flight",
-		).toBe(0);
-		expect(
-			rt2.pending.size,
-			`no pending must remain after restart: ${JSON.stringify([...rt2.pending.keys()])}`,
-		).toBe(0);
-	} finally {
-		await rt2.stopAndWait();
-		rt2.stop();
-	}
-});
 it("task-ledger-persist/D16-Legacy pending-review residual rows from old code: do not block merge/drop, do not enter readTasks, next ledger write self-heals and clears run, and queued/active credentials still protected", async () => {
 	const fixture = freshGitProject("ledger-residue-heal");
 	buildTeam(fixture);
@@ -531,10 +228,10 @@ it("task-ledger-persist/E14-0 byte ledger: startup warning + both sides get_task
 			sameBytes(ledgerBytes(fixture.paths), before),
 			"0-byte ledger must remain byte-for-byte unchanged (must not be rewritten by an empty in-memory ledger)",
 		).toBeTruthy();
-		const boss = createGetTaskTool(() => rt as unknown as StewardRuntime);
+		const boss = createGetWfTool(() => rt as unknown as StewardRuntime);
 		const bossRes = await boss.execute(
 			"zero-boss",
-			{ taskId: "t-missing" },
+			{ wfId: "t-missing" },
 			undefined,
 			undefined,
 			toolContext(),
@@ -555,8 +252,8 @@ it("task-ledger-persist/E14-0 byte ledger: startup warning + both sides get_task
 			(bossRes.details as { ok?: boolean } | undefined)?.ok,
 			"boss-side corrupted receipt details.ok must be false",
 		).toBe(false);
-		const member = createMemberGetTaskTool((taskId) =>
-			readMemberTasksFromDisk(fixture.paths.root, "w1", "worker", taskId),
+		const member = createMemberGetWfTool((wfId) =>
+			readMemberTasksFromDisk(fixture.paths.root, "w1", "worker", wfId),
 		);
 		const memberRes = await member.execute(
 			"zero-member",
@@ -1055,10 +752,10 @@ it("task-ledger-persist/F5-Legal compatibility: v1 old snapshot and old assigned
 			!warnings.some((message) => message.includes("Task ledger is corrupt")),
 			`Old package is valid, must not report corruption: ${JSON.stringify(warnings)}`,
 		).toBeTruthy();
-		const boss = createGetTaskTool(() => rt as unknown as StewardRuntime);
+		const boss = createGetWfTool(() => rt as unknown as StewardRuntime);
 		const bossRes = await boss.execute(
 			"legacy-boss",
-			{ taskId: "t-legacy-pkg" },
+			{ wfId: "t-legacy-pkg" },
 			undefined,
 			undefined,
 			toolContext(),

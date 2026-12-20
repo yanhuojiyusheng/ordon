@@ -6,9 +6,9 @@ import { expect, it } from "vitest";
 import { runStewardCommand } from "../../src/index.js";
 import { stewardPaths } from "../../src/project/paths.js";
 import * as memberTasks from "../../src/rack/member-tasks.js";
-import * as bossGetTask from "../../src/tools/boss/get-task.js";
+import * as bossGetWf from "../../src/tools/boss/get-wf.js";
 import * as bossFire from "../../src/tools/boss/fire.js";
-import * as memberGetTask from "../../src/tools/member/get-task.js";
+import * as memberGetWf from "../../src/tools/member/get-wf.js";
 import * as runtimeTasks from "../../src/workflow/runtime-tasks.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -124,43 +124,42 @@ it("M7b: a failed fire receipt carries isError, the success state does not", asy
 	expect(okRes.content[0]?.text, "the success copy must not change").toBe("w1 is on temporary leave");
 });
 
-// ---------------------------------------------------------------- error marking for get_task misses
-// The old code answered "task not found" / "no open task you can view" for a missing or someone else's taskId, with no isError:
-// the model took the failure as a success. Both read-only entries must mark a failure on a miss while hits and lists stay successful.
-it("M7d: a get_task miss carries isError, hits and list states do not", async () => {
-	const { createGetTaskTool } = bossGetTask;
-	const { createMemberGetTaskTool } = memberGetTask;
+// ---------------------------------------------------------------- error marking for get_wf misses
+// Both read-only entries must mark a failure on a miss while hits and lists stay successful.
+it("M7d: a get_wf miss carries isError, hits and list states do not", async () => {
+	const { createGetWfTool } = bossGetWf;
+	const { createMemberGetWfTool } = memberGetWf;
 	// The prefix reuses the constant exported from production, so copy drift invalidates the case and the tool together instead of silently slipping through.
 	const { TASK_NOT_FOUND_PREFIX } = runtimeTasks;
 	const { MEMBER_TASK_NOT_FOUND_PREFIX } = memberTasks;
-	const bossMiss = `${TASK_NOT_FOUND_PREFIX}t-missing`;
-	const memberMiss = `${MEMBER_TASK_NOT_FOUND_PREFIX}t-missing`;
-	const boss = createGetTaskTool(
+	const bossMiss = `${TASK_NOT_FOUND_PREFIX}wf-missing`;
+	const memberMiss = `${MEMBER_TASK_NOT_FOUND_PREFIX}wf-missing`;
+	const boss = createGetWfTool(
 		(() => ({
-			getTaskText: (options: { taskId?: string } = {}) =>
-				options.taskId === "t-live" ? "[TASK t-live]\nStatus: active" : bossMiss,
-		})) as unknown as Parameters<typeof createGetTaskTool>[0],
+			getWfText: (_actor: string, options: { wfId?: string } = {}) =>
+				options.wfId === "wf-live" ? "[WF wf-live]\nStatus: running" : bossMiss,
+		})) as unknown as Parameters<typeof createGetWfTool>[0],
 	) as unknown as Tool;
-	const member = createMemberGetTaskTool(
-		((taskId?: string) =>
-			taskId === undefined
+	const member = createMemberGetWfTool(
+		((wfId?: string) =>
+			wfId === undefined
 				? "[MY TASKS]\nNo open tasks you can view."
-				: taskId === "t-live"
-					? "[TASK t-live]\nStatus: queued"
-					: memberMiss) as unknown as Parameters<typeof createMemberGetTaskTool>[0],
+				: wfId === "wf-live"
+					? "[TASK wf-live]\nStatus: queued"
+					: memberMiss) as unknown as Parameters<typeof createMemberGetWfTool>[0],
 	) as unknown as Tool;
-	const bossMissing = await boss.execute("boss-miss", { taskId: "t-missing" }, undefined, undefined, {});
+	const bossMissing = await boss.execute("boss-miss", { wfId: "wf-missing" }, undefined, undefined, {});
 	expect(bossMissing.isError, `a boss miss must carry isError (old code: ${bossMissing.isError})`).toBe(true);
 	expect(bossMissing.details?.ok, "a boss miss must have details.ok === false").toBe(false);
 	expect(bossMissing.content[0]?.text, "the boss failure copy must not change").toBe(bossMiss);
-	const bossHit = await boss.execute("boss-hit", { taskId: "t-live" }, undefined, undefined, {});
+	const bossHit = await boss.execute("boss-hit", { wfId: "wf-live" }, undefined, undefined, {});
 	expect(!bossHit.isError && bossHit.details?.ok === true, `a boss hit must be a success, actual isError=${bossHit.isError}`).toBeTruthy();
-	const memberMissing = await member.execute("member-miss", { taskId: "t-missing" });
+	const memberMissing = await member.execute("member-miss", { wfId: "wf-missing" });
 	expect(memberMissing.isError, `a member miss must carry isError (old code: ${memberMissing.isError})`).toBe(true);
 	expect(memberMissing.details?.ok, "a member miss must have details.ok === false").toBe(false);
 	expect(memberMissing.content[0]?.text, "the member failure copy must not change").toBe(memberMiss);
-	const memberHit = await member.execute("member-hit", { taskId: "t-live" });
+	const memberHit = await member.execute("member-hit", { wfId: "wf-live" });
 	expect(!memberHit.isError && memberHit.details?.ok === true, `a member hit must be a success, actual isError=${memberHit.isError}`).toBeTruthy();
 	const memberList = await member.execute("member-list", {});
-	expect(!memberList.isError, `the list state without taskId must not carry isError, actual: ${memberList.isError}`).toBeTruthy();
+	expect(!memberList.isError, `the list state without wfId must not carry isError, actual: ${memberList.isError}`).toBeTruthy();
 });

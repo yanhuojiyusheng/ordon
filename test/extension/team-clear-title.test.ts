@@ -69,7 +69,7 @@ function mount(tag: string) {
 		await handlers.get("session_start")?.({ reason: "startup" }, ctx);
 	};
 	const getTaskText = async (): Promise<string> => {
-		const res = (await tools.get("get_task")?.execute("gt-1", {}, undefined, undefined, ctx)) as {
+		const res = (await tools.get("get_wf")?.execute("gt-1", {}, undefined, undefined, ctx)) as {
 			content: Array<{ text: string }>;
 		};
 		return res.content.map((part) => part.text).join("\n");

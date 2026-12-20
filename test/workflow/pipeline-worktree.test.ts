@@ -246,22 +246,30 @@ it("pruneWorktrees and dropWorktree respect step worktreeId claims and running w
 	// 2. Clear step row, register running workflow in workflows.json -> STILL protected!
 	writeTaskLedger(rt.paths, new Map());
 	mutateWorkflowLedger(rt.paths, (ledger, markDirty) => {
+		const now = Date.now();
 		ledger.workflows["wf-live1"] = {
-			version: 2,
+			version: 3,
 			id: "wf-live1",
 			owner: "boss",
 			ownerDepartment: "",
-			status: "active",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			worktreeId: "wf-live1",
+			entryNodes: ["fix"],
+			outputNodes: ["fix"],
+			status: "running",
 			nodes: {
-				fix: { id: "fix", kind: "agent", state: "running", pipe: "summary", target: "w1", goal: "edit", activations: 1, updatedAt: Date.now() },
+				fix: { id: "fix", kind: "agent", state: "running", pipe: "summary", target: "w1", goal: "edit", activations: 1, updatedAt: now },
 			},
 			nodeOrder: ["fix"],
 			edges: [],
 			edgeStates: {},
 			edgeSeq: 0,
 			activitySeq: 1,
-			createdAt: Date.now(),
-			updatedAt: Date.now(),
+			createdAt: now,
+			roundStartedAt: now,
+			updatedAt: now,
 		};
 		markDirty();
 	});

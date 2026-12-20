@@ -110,7 +110,7 @@ it("deliver receipt: auto-inlines git --stat and full redacted diff when <= 4 KB
 	expect(smallReceipt, "M13 redaction must mask secrets inside auto-inlined git diffs").not.toContain(
 		"ghp_1234567890abcdef1234567890abcdef1234",
 	);
-	expect(smallReceipt).toContain(`finish_task({ taskId: "${smallTask.taskId}", merge: true })`);
+	expect(smallReceipt).toContain(`finish_wf({ wfId: "${smallTask.taskId}", merge: true })`);
 
 	// 2) Large isolated patch (> 4 KB) -> receipt includes `--stat` + cap hint, NOT the raw diff fence.
 	const largeReply = await rt.handleMemberRpc("w2", {
@@ -142,7 +142,7 @@ it("deliver receipt: auto-inlines git --stat and full redacted diff when <= 4 KB
 	expect(roReply.ok, roReply.text).toBe(true);
 	const roReceipt = bossPayloads.at(-1) ?? "";
 	expect(roReceipt).not.toContain("[git diff");
-	expect(roReceipt).toContain(`finish_task({ taskId: "${readOnlyTask.taskId}" })`);
+	expect(roReceipt).toContain(`finish_wf({ wfId: "${readOnlyTask.taskId}" })`);
 
 	// 4) Zero-change worktree reports no working-tree changes cleanly.
 	const smallWt = rt.worktreeOf(smallTask.taskId)!;
@@ -760,10 +760,10 @@ it("finish_task({ merge: true }): manager merges subordinate worktree into depar
 	expect(subWt, "subordinate write task should have its own isolated worktree").toBeTruthy();
 
 	const rpcFinish = await rt.handleMemberRpc("m1", {
-		kind: "finish_task",
+		kind: "finish_wf",
 		requestId: "fin-m1-merge",
 		generation: 1,
-		taskId: subTask.taskId,
+		wfId: subTask.taskId,
 		outcome: "done",
 		merge: true,
 	});

@@ -1,11 +1,10 @@
 import { expect, it } from "vitest";
-import { buildSampleTeam, deferred, drainPending, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
+import { buildSampleTeam, deferred, rtOf, type TestRuntime } from "./_task-model-fixture.ts";
 import * as __load0 from "../../src/extension/plan-entry.ts";
 import * as __load1 from "../../src/project/lock.ts";
 import * as __load3 from "../../src/workflow/report.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import * as __load2 from "../../src/workflow/task-journal.ts";
 
 import { notesFile } from "../../src/project/paths.ts";
 import { existsSync, mkdtempSync, readFileSync, rmSync, } from "node:fs";
@@ -209,277 +208,6 @@ it("task-model/r2-3-finish-task-lock-conflict: on a project-lock conflict closin
 	}
 });
 
-it("task-model/r2-4-normal-rework-recovery: after an interrupted rework of a normal (non-isolated) task, both restart and /reload resume it and update the report", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-4-"));
-	try {
-		buildSampleTeam(dir);
-		const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-4", deliverToBoss: () => {} }));
-		const enteredRework = deferred<void>();
-		let round = 0;
-		rt1.pool.runTask = async (_name, _prompt, _timeout, signal) => {
-			round += 1;
-			if (round === 1) return { status: "done", text: "normal task draft body" };
-			enteredRework.resolve();
-			await new Promise<void>((resolve) => {
-				if (signal?.aborted) resolve();
-				else signal?.addEventListener("abort", () => resolve(), { once: true });
-			});
-			return { status: "failed", text: "", error: "interrupted" };
-		};
-
-		const t1 = await rt1.createTask("w1", "normal non-isolated task");
-		await rt1.settlePending(2000);
-		expect(readFileSync(t1.reportPath, "utf8").includes("normal task draft body"), "the first round should write the draft report").toBeTruthy();
-
-		const talked = await rt1.reworkTask("boss", t1.taskId, "please turn the draft into the final version");
-		expect(talked.ok, `the rework request should succeed：${talked.message}`).toBeTruthy();
-		await enteredRework.promise;
-		await rt1.stopAndWait();
-
-		// Reopen the same session: normal task rework must be recoverable and the final report overwritten
-		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-4", deliverToBoss: () => {} }));
-		const prompts: string[] = [];
-		rt2.pool.runTask = async (_name, prompt) => {
-			prompts.push(prompt);
-			return { status: "done", text: "normal task rework final body" };
-		};
-		expect(rt2.hasPausedTasks(), "after restart the interrupted normal-task rework should be detected").toBeTruthy();
-		const resumed = rt2.resumeTasks();
-		expect(resumed, `after restart 1 normal rework task should resume, actual ${resumed}`).toBe(1);
-		await rt2.settlePending(2000);
-
-		expect(prompts.length === 1 && prompts[0]!.includes("get_task") && !prompts[0]!.includes("please turn the draft into the final version"), `the resumed rework start prompt must point at the latest contract and not repeat the old instruction：${JSON.stringify(prompts)}`).toBeTruthy();
-		expect(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.lastReworkText?.includes("please turn the draft into the final version") === true ||
-				readFileSync(t1.reportPath, "utf8").includes("final version"), "the original rework instruction must still be in the ledger (readable via [TASKS]/get_task)").toBeTruthy();
-		const reportFinal = readFileSync(t1.reportPath, "utf8");
-		expect(reportFinal.includes("normal task rework final body"), `after the rework the report should be updated to the final version：\n${reportFinal}`).toBeTruthy();
-		expect(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state, "after recovery it should return to pending_review").toBe("pending_review");
-		await rt2.stopAndWait();
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("task-model/r2-5-multi-nonwrite-rework-busy: reworking several pending_review tasks at once while a non-writing member is busy requeues them all, each gets its trigger, and all return to pending_review", async () => {
-	const { readTasks } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-multi-"));
-	try {
-		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-5-multi", deliverToBoss: () => {} }));
-		const inserts: string[] = [];
-		let pendingAtInsert: string[] | null = null;
-		let storedAtInsert: string[] | null = null;
-		rt.pool.insert = async (_name, text) => {
-			inserts.push(text);
-			// At insert time (before the await returns), every reworked task must already be in pending and in the snapshot.
-			pendingAtInsert = rt.snapshotReloadTasks().map((item) => item.taskId);
-			storedAtInsert = readTasks(paths).map((item) => item.taskId);
-			return "";
-		};
-		rt.pool.say = async () => {};
-		rt.pool.abort = async () => {};
-		let round = 0;
-		const enteredRunning = deferred<void>();
-		const holdRunning = deferred<void>();
-		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
-			round += 1;
-			if (round <= 2) return { status: "done", text: `review draft ${round}` };
-			enteredRunning.resolve();
-			await holdRunning.promise;
-			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
-			return { status: "done", text: "third review complete" };
-		};
-
-		// r1 is a non-write (reviewer): build up two pending_review tasks first, then dispatch a third to keep the member busy.
-		const t1 = await rt.createTask("r1", "review module A");
-		await rt.settlePending(3000);
-		const t2 = await rt.createTask("r1", "review module B");
-		await rt.settlePending(3000);
-		const statesBefore = rt.assignedTasksOf("r1").map((r) => `${r.taskId}:${r.state}`).sort();
-		expect(t1.taskId, "the two tasks should have independent taskIds").not.toBe(t2.taskId);
-		expect(statesBefore.every((s) => s.endsWith(":pending_review")), `both should start in pending_review：${statesBefore}`).toBeTruthy();
-
-		const t3 = await rt.createTask("r1", "review module C");
-		await enteredRunning.promise;
-
-		// Explicitly reworkTask per task: the two pending_review tasks are reworked separately.
-		const rw1 = await rt.reworkTask("boss", t1.taskId, "first draft: add boundary tests and resubmit");
-		expect(rw1.ok, `reworking t1 should succeed：${rw1.message}`).toBeTruthy();
-		const rw2 = await rt.reworkTask("boss", t2.taskId, "second draft: add boundary tests and resubmit");
-		expect(rw2.ok, `reworking t2 should succeed：${rw2.message}`).toBeTruthy();
-
-		// 1) Every reworked task must enter pending, be persisted to tasks.json, and each receives a trigger message.
-		const reactivatedIds = [t1.taskId, t2.taskId];
-		const inMemory = rt.snapshotReloadTasks().filter((item) => reactivatedIds.includes(item.taskId));
-		expect(inMemory.length, `both reworked tasks should be in memory pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(2);
-		for (const item of inMemory) {
-			expect(item.reworkPrompt?.includes("boundary tests"), `task ${item.taskId}'s pending should carry reworkPrompt`).toBeTruthy();
-			expect(Boolean(item.priorReportKey), `task ${item.taskId}'s pending should carry priorReportKey to overwrite the original report`).toBeTruthy();
-		}
-		const storedAll = readTasks(paths).filter((item) => reactivatedIds.includes(item.taskId));
-		expect(storedAll.length, `tasks.json on disk should persist both rework tasks：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`).toBe(2);
-		for (const item of storedAll) {
-			expect(item.reworkPrompt?.includes("boundary tests") && Boolean(item.priorReportKey), `tasks.json entry ${item.taskId} should carry reworkPrompt and priorReportKey`).toBeTruthy();
-		}
-		expect(inserts.length, `both rework_task calls insert once each, actual ${inserts.length}: ${JSON.stringify(inserts)}`).toBe(2);
-		expect(inserts.every((text) => text.includes("boundary tests")), `the inserted trigger message should contain the rework text: ${JSON.stringify(inserts)}`).toBeTruthy();
-		// At the moment of insertion (before any async wake-up completes) both tasks must already be persisted and recoverable.
-		expect(pendingAtInsert !== null && reactivatedIds.every((id) => pendingAtInsert!.includes(id)), `when the second insert happens both reworks must already be in memory pending：${JSON.stringify(pendingAtInsert)}`).toBeTruthy();
-		expect(storedAtInsert !== null && reactivatedIds.every((id) => storedAtInsert!.includes(id)), `when the second insert happens both reworks must already be persisted in tasks.json：${JSON.stringify(storedAtInsert)}`).toBeTruthy();
-		expect(t3.taskId !== t1.taskId && t3.taskId !== t2.taskId, "the busy third task must not be wrongly reworked").toBeTruthy();
-
-		// 2) After the busy round ends both reworks return to pending_review, leaving no active orphan.
-		//    These two rode along: there is no attributable formal reply, so each continues one round after the turn ends; hence draining to the end.
-		holdRunning.resolve();
-		expect((await drainPending(rt)), `no pending work should remain after the rework continuation round：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(0);
-		const afterReview = rt.assignedTasksOf("r1");
-		for (const id of [t1.taskId, t2.taskId, t3.taskId]) {
-			const rec = afterReview.find((r) => r.taskId === id);
-			expect(rec?.state, `task ${id} should return to pending_review once done: ${JSON.stringify(afterReview.map((r) => `${r.taskId}:${r.state}`))}`).toBe("pending_review");
-		}
-		const leftover = rt.snapshotReloadTasks().map((item) => item.taskId);
-		expect(!leftover.includes(t1.taskId) && !leftover.includes(t2.taskId), `the reworks should leave the pending queue once done: ${JSON.stringify(leftover)}`).toBeTruthy();
-		rt.stop();
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("task-model/r2-5-multi-nonwrite-rework-insert-fails: when trigger insertion fails for several reworks at once on a busy non-writing member, both fall back to the serial queue, all run to completion and return to pending_review", async () => {
-	const { readTasks } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-insert-fail-"));
-	try {
-		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-5-insert-fail", deliverToBoss: () => {} }));
-		const inserts: string[] = [];
-		let pendingAtInsert: string[] | null = null;
-		let storedAtInsert: string[] | null = null;
-		rt.pool.insert = async (_name, text) => {
-			inserts.push(text);
-			pendingAtInsert = rt.snapshotReloadTasks().map((item) => item.taskId);
-			storedAtInsert = readTasks(paths).map((item) => item.taskId);
-			throw new Error("insert failed: member session closed");
-		};
-		rt.pool.say = async () => {};
-		rt.pool.abort = async () => {};
-		const reworks: string[] = [];
-		let round = 0;
-		const enteredRunning = deferred<void>();
-		const holdRunning = deferred<void>();
-		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
-			round += 1;
-			if (round <= 2) return { status: "done", text: `review draft ${round}` };
-			if (round === 3) {
-				enteredRunning.resolve();
-				await holdRunning.promise;
-				if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
-				return { status: "done", text: "third review complete" };
-			}
-			reworks.push(`rework round ${round}`);
-			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
-			return { status: "done", text: "boundary tests added" };
-		};
-
-		const t1 = await rt.createTask("r1", "review module A");
-		await rt.settlePending(3000);
-		const t2 = await rt.createTask("r1", "review module B");
-		await rt.settlePending(3000);
-		const t3 = await rt.createTask("r1", "review module C");
-		await enteredRunning.promise;
-
-		const rw1 = await rt.reworkTask("boss", t1.taskId, "draft 1: add boundary tests and resubmit");
-		expect(rw1.ok, `an insert failure must not fail reworkTask t1 as a whole：${rw1.message}`).toBeTruthy();
-		const rw2 = await rt.reworkTask("boss", t2.taskId, "draft 2: add boundary tests and resubmit");
-		expect(rw2.ok, `an insert failure must not fail reworkTask t2 as a whole：${rw2.message}`).toBeTruthy();
-		expect(inserts.length, `both rework_task calls try to insert once each, actual ${inserts.length}`).toBe(2);
-		// On insert failure the fallback is not "skip": both reworks stay in pending and the snapshot, waiting for the serial queue.
-		expect(pendingAtInsert !== null && [t1.taskId, t2.taskId].every((id) => pendingAtInsert!.includes(id)), `after the insert failure both reworks should still be in memory pending：${JSON.stringify(pendingAtInsert)}`).toBeTruthy();
-		expect(storedAtInsert !== null && [t1.taskId, t2.taskId].every((id) => storedAtInsert!.includes(id)), `after the insert failure both reworks should still be in tasks.json：${JSON.stringify(storedAtInsert)}`).toBeTruthy();
-
-		holdRunning.resolve();
-		expect((await drainPending(rt)), `no pending work should remain after the rework continuation round：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(0);
-		expect(reworks.length, `both reworks should run through the serial queue, actual ${reworks.length}: ${JSON.stringify(reworks)}`).toBe(2);
-		const after = rt.assignedTasksOf("r1");
-		for (const id of [t1.taskId, t2.taskId, t3.taskId]) {
-			const rec = after.find((r) => r.taskId === id);
-			expect(rec?.state, `task ${id} should return to pending_review once done: ${JSON.stringify(after.map((r) => `${r.taskId}:${r.state}`))}`).toBe("pending_review");
-		}
-		const leftover = rt.snapshotReloadTasks().map((item) => item.taskId);
-		expect(!leftover.includes(t1.taskId) && !leftover.includes(t2.taskId), `the reworks should leave the pending queue once done: ${JSON.stringify(leftover)}`).toBeTruthy();
-		rt.stop();
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("task-model/r2-5-multi-nonwrite-rework-cancel-during-insert: the rework cancelled during trigger insertion joins no parallel round and never runs, while the rest finish and return to pending_review", async () => {
-	const { readTasks } = __load2;
-	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-cancel-insert-"));
-	try {
-		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-r2-5-cancel-insert", deliverToBoss: () => {} }));
-		const inserts: string[] = [];
-		let cancelledId = "";
-		rt.pool.insert = async (_name, text) => {
-			inserts.push(text);
-			// Simulate the supervisor cancelling one of the reworks while the member handles the trigger message.
-			await rt.finishTask("boss", cancelledId, { outcome: "cancelled", summary: "cancelled during insert" });
-			return "";
-		};
-		rt.pool.say = async () => {};
-		rt.pool.abort = async () => {};
-		const reworks: string[] = [];
-		let round = 0;
-		const enteredRunning = deferred<void>();
-		const holdRunning = deferred<void>();
-		rt.pool.runTask = async (_name, _prompt, _timeout, signal) => {
-			round += 1;
-			if (round <= 2) return { status: "done", text: `review draft ${round}` };
-			if (round === 3) {
-				enteredRunning.resolve();
-				await holdRunning.promise;
-				if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
-				return { status: "done", text: "third review complete" };
-			}
-			reworks.push(`rework round ${round}`);
-			if (signal?.aborted) return { status: "failed", text: "", error: "cancelled" };
-			return { status: "done", text: "boundary tests added" };
-		};
-
-		const t1 = await rt.createTask("r1", "review module A");
-		await rt.settlePending(3000);
-		const t2 = await rt.createTask("r1", "review module B");
-		await rt.settlePending(3000);
-		const t3 = await rt.createTask("r1", "review module C");
-		await enteredRunning.promise;
-
-		cancelledId = t1.taskId;
-		const rw1 = await rt.reworkTask("boss", t1.taskId, "draft 1: add boundary tests and resubmit");
-		expect(!rw1.ok, `a rework cancelled during insert should fail explicitly：${JSON.stringify(rw1)}`).toBeTruthy();
-		const rw2 = await rt.reworkTask("boss", t2.taskId, "draft 2: add boundary tests and resubmit");
-		expect(rw2.ok, `the uncancelled rework t2 should succeed：${rw2.message}`).toBeTruthy();
-		// finish_task cancellation also inserts a notice for the member, so only the two rework-trigger messages are counted.
-		expect(inserts.filter((text) => text.includes("boundary tests")).length, `both reworks should insert once each, actual ${JSON.stringify(inserts)}`).toBe(2);
-		expect(!rt.snapshotReloadTasks().some((item) => item.taskId === cancelledId), `the cancelled rework should no longer stay in pending：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBeTruthy();
-		expect(!readTasks(paths).some((item) => item.taskId === cancelledId), `the cancelled rework should no longer stay in tasks.json：${JSON.stringify(readTasks(paths).map((i) => i.taskId))}`).toBeTruthy();
-
-		holdRunning.resolve();
-		expect((await drainPending(rt)), `no pending work should remain after the rework continuation round：${JSON.stringify(rt.snapshotReloadTasks().map((i) => i.taskId))}`).toBe(0);
-		// The uncancelled one first piggybacks on the current round (a successful insert puts it in concurrentTasks without starting a parallel round);
-		// But it has no formal reply of its own to attribute, so per F8 it continues one round after the main turn ends instead of reusing that turn's body.
-		expect(reworks.length, `the uncancelled rework should run one more round after the main round, actual ${reworks.length}: ${JSON.stringify(reworks)}`).toBe(1);
-		const after = rt.assignedTasksOf("r1");
-		expect(!after.some((r) => r.taskId === cancelledId), `the cancelled rework should not remain in the ledger：${JSON.stringify(after.map((r) => r.taskId))}`).toBeTruthy();
-		for (const id of [t2.taskId, t3.taskId]) {
-			const rec = after.find((r) => r.taskId === id);
-			expect(rec?.state, `task ${id} should return to pending_review once done: ${JSON.stringify(after.map((r) => `${r.taskId}:${r.state}`))}`).toBe("pending_review");
-		}
-		rt.stop();
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
 it("task-model/r2-5-truncated-goal-get-task: when a new task's overlong goal is truncated before a draft exists, get_task() should return the full goal text", () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-r2-5-"));
 	try {
@@ -589,16 +317,13 @@ it("task-model/empty-body: empty or whitespace-only bodies must not create tasks
 			expect(JSON.stringify(diskTaskIds()), `a blank body with a contract must not persist, actual ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
 		}
 
-		// 5b) The member delegation entry point (a manager's delegate event) rejects it too, creating no task and writing no ledger row.
-		const delegateReplies: string[] = [];
-		rt.pool.insert = async (_name, message) => {
-			delegateReplies.push(String(message ?? ""));
-			return "";
-		};
-		await rt.handleDelegate({ name: "m_fix", generation: 1 }, { kind: "delegate", requestId: "dlg-blank", generation: 1, task: "  ", target: "w1", ...blankBrief });
-		expect(ledgerCount(), `a delegated blank body must not enter the ledger, actual ${beforeBrief} -> ${ledgerCount()}`).toBe(beforeBrief);
-		expect(JSON.stringify(diskTaskIds()), `a delegated blank body must not persist, actual ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
-		expect(delegateReplies.some((text) => text.includes("task text cannot be empty")), `a delegated blank body should return a readable error, actual ${JSON.stringify(delegateReplies)}`).toBeTruthy();
+		// 5b) The member create_wf RPC rejects a blank goal too, creating no task and writing no ledger row.
+		const blankRpcRes = await (rt as unknown as {
+			handleMemberRpc(member: string, payload: unknown): Promise<{ ok: boolean; text: string }>;
+		}).handleMemberRpc("m_fix", { kind: "create_wf", requestId: "wf-blank", generation: 1, goal: "  ", target: "w1", files: blankBrief.files, options: { context: blankBrief.context, boundaries: blankBrief.boundaries, verify: blankBrief.verify } });
+		expect(ledgerCount(), `a blank create_wf must not enter the ledger, actual ${beforeBrief} -> ${ledgerCount()}`).toBe(beforeBrief);
+		expect(JSON.stringify(diskTaskIds()), `a blank create_wf must not persist, actual ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
+		expect(!blankRpcRes.ok && /goal|empty/i.test(blankRpcRes.text), `a blank create_wf should return a readable error, actual ${JSON.stringify(blankRpcRes)}`).toBeTruthy();
 
 		// 5c) Control: a legitimate body plus a contract — the contract must be assembled in full and the body kept as is.
 		const briefTask = await rt.createTask("w1", "fix createTask's empty-check order", undefined, undefined, blankBrief);

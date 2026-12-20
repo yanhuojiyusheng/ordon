@@ -71,6 +71,7 @@ it("a committed workflow delivery replay still notifies the hook once without du
 		summary: string,
 		expectedVersion?: number,
 		verdict?: DeliverableVerdict,
+		keepOpen = false,
 	) => {
 		const sender = rt.reload().members[memberName]!;
 		const version = expectedVersion ?? (rt.assignedTasks.get(taskId)?.deliverableVersion ?? 0) + 1;
@@ -96,16 +97,17 @@ it("a committed workflow delivery replay still notifies the hook once without du
 			expectedVersion: version,
 			fields: { summary, ...(verdict ? { verdict } : {}) },
 		});
-		const done = gates.get(memberName);
-		if (done) {
-			gates.delete(memberName);
-			done();
+		if (!keepOpen) {
+			const done = gates.get(memberName);
+			if (done) {
+				gates.delete(memberName);
+				done();
+			}
 		}
 		return out;
 	};
 
-	const created = await rt.handleWorkflowAction("boss", {
-		action: "create",
+	const created = await rt.createWf("boss", {
 		nodes: {
 			step: { target: "w1", goal: "Do the work" },
 			verify: { target: "r1", goal: "Verify the work", readOnly: true },
@@ -113,7 +115,7 @@ it("a committed workflow delivery replay still notifies the hook once without du
 		edges: ["step -> verify"],
 	});
 	expect(created.ok, created.message).toBe(true);
-	const wfId = created.workflowId!;
+	const wfId = created.wfId!;
 	const node = (id: string) => readWorkflowLedger(paths).workflows[wfId]?.nodes[id];
 
 	await waitFor(() => Boolean(node("step")?.taskId));
@@ -122,8 +124,9 @@ it("a committed workflow delivery replay still notifies the hook once without du
 
 	const realHook = rt.onWorkflowTaskDelivered.bind(rt);
 	const hookSpy = vi.spyOn(rt, "onWorkflowTaskDelivered").mockImplementation(() => ({ suppressDefaultReceipt: true }));
-	// First submission commits the deliverable, but simulate the old failure mode where the workflow hook never ran.
-	const first = deliverAs("w1", stepTaskId, "Work complete", 1);
+	// First submission commits the deliverable, but simulate the old failure mode where the workflow hook never ran
+	// (keep the worker turn open so the step row remains in tasks.json until replay).
+	const first = deliverAs("w1", stepTaskId, "Work complete", 1, undefined, true);
 	expect(first.ok, first.text).toBe(true);
 	expect(first.version).toBe(1);
 	expect(node("step")?.state).toBe("running");
@@ -132,14 +135,14 @@ it("a committed workflow delivery replay still notifies the hook once without du
 
 	// An identical stale retry is a replay: it must still reach the workflow hook and advance the node.
 	hookSpy.mockImplementation((input) => realHook(input));
-	const replay = deliverAs("w1", stepTaskId, "Work complete", 1);
+	const replay = deliverAs("w1", stepTaskId, "Work complete", 1, undefined, true);
 	expect(replay.ok, replay.text).toBe(true);
 	expect(replay).toMatchObject({ replayed: true, version: 1 });
 	expect(hookSpy).toHaveBeenCalledTimes(2);
 	await waitFor(() => Boolean(node("verify")?.taskId));
 	await waitFor(() => gates.has("r1"));
 	const verifyTaskId = node("verify")!.taskId!;
-	expect(node("step")?.state).toBe("pending_review");
+	expect(node("step")?.state).toBe("done");
 	expect(node("verify")?.state).toBe("running");
 
 	// Replaying again refreshes the output only: no second verify dispatch, no second version, no extra receipt.
@@ -147,7 +150,7 @@ it("a committed workflow delivery replay still notifies the hook once without du
 	expect(replayAgain.ok, replayAgain.text).toBe(true);
 	expect(replayAgain).toMatchObject({ replayed: true, version: 1 });
 	expect(hookSpy).toHaveBeenCalledTimes(3);
-	expect(node("step")?.state).toBe("pending_review");
+	expect(node("step")?.state).toBe("done");
 	expect(node("verify")?.taskId).toBe(verifyTaskId);
 	expect(
 		[...rt.assignedTasks.values()].filter((rec) => rec.workflowId === wfId && rec.workflowNodeId === "verify"),

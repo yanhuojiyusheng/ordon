@@ -35,8 +35,7 @@ import {
 	writeFileSync,
 	type LoggedEvent,
 } from "./_department-fixture.js";
-import { createReworkTaskTool } from "../../src/tools/boss/rework-task.js";
-import { createUpdateTaskTool } from "../../src/tools/boss/update-task.js";
+import { createUpdateWfTool } from "../../src/tools/boss/update-wf.js";
 
 /** Temp directory created by the case itself: even when an assertion throws midway it gets cleaned up in afterEach, so /tmp is not left for the next person. */
 const leftoverDirs: string[] = [];
@@ -122,7 +121,11 @@ it("Manager-vacancy proxy pass-through: upOf aligns with authz, the parent manag
 			const l1Tasks = readMemberTasksFromDisk(paths.root, "l1", "manager");
 			expect(l1Tasks.includes("t-orphan-cache"), `while cache is vacant the parent manager's get_task should show the leftover task: ${l1Tasks}`).toBeTruthy();
 
-// 2) During the vacancy w_leaf submits report(done): it lands in cache's handover book + a vacancy handover notice is synced to parent manager l1
+// 2) Parent manager l1 may directly update_task on an in-flight leftover order during the vacancy
+			const upd = await rt.updateTask("l1", "t-orphan-cache", { verify: "pnpm check" });
+			expect(upd.ok, `the acting superior should be able to update_task the leftover task: ${msgOf(upd)}`).toBeTruthy();
+
+// During the vacancy w_leaf submits report(done): it lands in cache's handover book + a vacancy handover notice is synced to parent manager l1
 			inserts.length = 0;
 			inner(rt).delivery.deliverReport(memberOf(loadTeam(paths), "w_leaf"), {
 				kind: "report",
@@ -134,9 +137,7 @@ it("Manager-vacancy proxy pass-through: upOf aligns with authz, the parent manag
 			expect(readHandover(paths, "cache").some((h) => h.taskId === "t-orphan-cache"), "The report should still be stored in the cache handover book").toBeTruthy();
 			expect(inserts.some((x) => x.who === "l1" && x.text.includes("vacant-department handover reminder") && x.text.includes("t-orphan-cache")), `the acting superior l1 should receive the vacant-department handover reminder: ${JSON.stringify(inserts)}`).toBeTruthy();
 
-// Parent manager l1 may directly update_task & finish_task on that leftover order on its behalf
-			const upd = await rt.updateTask("l1", "t-orphan-cache", { verify: "pnpm check" });
-			expect(upd.ok, `the acting superior should be able to update_task the leftover task: ${msgOf(upd)}`).toBeTruthy();
+// Parent manager l1 may directly finish_task on that leftover order on its behalf
 			const fin = await rt.finishTask("l1", "t-orphan-cache");
 			expect(fin.ok, `the acting superior should be able to finish_task the leftover task: ${msgOf(fin)}`).toBeTruthy();
 
@@ -978,8 +979,8 @@ it("dept(dissolve): only an empty-shell department with no members, no sub-depar
 	}
 });
 
-it("Boss direct-command gate and vacancy auto-expansion: block create_task/talk that bypass a sitting manager, support overrideManager and automatic takeover during manager vacancy", async () => {
-	const { createCreateTaskTool } = __load15;
+it("Boss direct-command gate and vacancy auto-expansion: block create_wf/update_wf/talk that bypass a sitting manager, support overrideManager and automatic takeover during manager vacancy", async () => {
+	const { createCreateWfTool } = __load15;
 	const { createTalkTool: createBossTalkTool } = __load16;
 	const { buildStewardState } = __load7;
 
@@ -1006,50 +1007,45 @@ it("Boss direct-command gate and vacancy auto-expansion: block create_task/talk 
 		inner(rt).pool.insert = async () => "";
 		inner(rt).pool.setContext = async () => {};
 		try {
-			const bossCreate = createCreateTaskTool(() => rt);
+			const bossCreate = createCreateWfTool(() => rt);
 			const bossTalk = createBossTalkTool(() => rt);
-			const bossUpdate = createUpdateTaskTool(() => rt);
-			const bossRework = createReworkTaskTool(() => rt);
+			const bossUpdate = createUpdateWfTool(() => rt);
 			const ctx = { cwd: dir };
 
-// 1) Direct members and the level-1 manager in office pass normally
+			// 1) Direct members and the level-1 manager in office pass normally
 			const rootRes = await runTool(bossCreate, "c-root", { target: "boss", goal: "coordinate the architecture fix" }, undefined, undefined, ctx);
-			expect(!rootRes.isError, `creating the root task should be allowed: ${JSON.stringify(rootRes)}`).toBeTruthy();
-			const rootTaskId = String(rootRes.details?.taskId ?? "");
-			expect(rootTaskId, `the root task should carry a taskId: ${JSON.stringify(rootRes)}`).toBeTruthy();
-			const rootUpdate = await runTool(bossUpdate, "u-root", { taskId: rootTaskId, goal: "amend the root goal" }, undefined, undefined, ctx);
-			expect(!rootUpdate.isError && rootUpdate.details?.status === "updated", `amending the boss's own root task must stay allowed: ${JSON.stringify(rootUpdate)}`).toBeTruthy();
+			expect(!rootRes.isError, `creating the root wf should be allowed: ${JSON.stringify(rootRes)}`).toBeTruthy();
+			const rootWfId = String(rootRes.details?.wfId ?? "");
+			expect(rootWfId, `the root wf should carry a wfId: ${JSON.stringify(rootRes)}`).toBeTruthy();
+			const rootUpdate = await runTool(bossUpdate, "u-root", { wfId: rootWfId, goal: "amend the root goal" }, undefined, undefined, ctx);
+			expect(!rootUpdate.isError && rootUpdate.details?.ok === true, `amending the boss's own root wf must stay allowed: ${JSON.stringify(rootUpdate)}`).toBeTruthy();
 			const dRes = await runTool(bossCreate, "c-direct", { target: "Dee", goal: "check one line of config" }, undefined, undefined, ctx);
-			expect(!dRes.isError && dRes.details?.status === "accepted", `dispatching to a department-less direct member should be allowed: ${JSON.stringify(dRes)}`).toBeTruthy();
+			expect(!dRes.isError && dRes.details?.ok === true, `dispatching to a department-less direct member should be allowed: ${JSON.stringify(dRes)}`).toBeTruthy();
 			const m1Res = await runTool(bossCreate, "c-m1", { target: "Joel", goal: "own the research refactor" }, undefined, undefined, ctx);
-			expect(!m1Res.isError && m1Res.details?.status === "accepted", `dispatching to a sitting first-level manager should be allowed: ${JSON.stringify(m1Res)}`).toBeTruthy();
+			expect(!m1Res.isError && m1Res.details?.ok === true, `dispatching to a sitting first-level manager should be allowed: ${JSON.stringify(m1Res)}`).toBeTruthy();
 
-// 2) Bypassing level-1 manager Lin Zhou to assign directly to R&D member Xiaolu or the level-2 sub-manager Chen Yu -> hard-blocked by default and pointed to Lin Zhou (m1)
+			// 2) Bypassing level-1 manager Joel to assign directly to Luna or sub-manager Chase -> hard-blocked by default and pointed to Joel(m1)
 			const blockW1 = await runTool(bossCreate, "c-w1", { target: "Luna", goal: "level-skipping dispatch" }, undefined, undefined, ctx);
-			expect(blockW1.isError && blockW1.details?.status === "blocked" && textOf(blockW1).includes("Joel(m1)"), `dispatching to a department employee bypassing the sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockW1)}`).toBeTruthy();
+			expect(blockW1.isError && textOf(blockW1).includes("Joel(m1)"), `dispatching to a department employee bypassing the sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockW1)}`).toBeTruthy();
 			const blockM2 = await runTool(bossCreate, "c-m2", { target: "Chase", goal: "level-skipping sub-department dispatch" }, undefined, undefined, ctx);
-			expect(blockM2.isError && blockM2.details?.status === "blocked" && textOf(blockM2).includes("Joel(m1)"), `dispatching to a second-level sub-manager while bypassing the first-level sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockM2)}`).toBeTruthy();
+			expect(blockM2.isError && textOf(blockM2).includes("Joel(m1)"), `dispatching to a second-level sub-manager while bypassing the first-level sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockM2)}`).toBeTruthy();
 			const blockTalkW1 = await runTool(bossTalk, "t-w1", { target: "Luna", text: "level-skipping conversation" }, undefined, undefined, ctx);
 			expect(blockTalkW1.isError && blockTalkW1.details?.status === "blocked" && textOf(blockTalkW1).includes("Joel(m1)"), `talking directly to a department employee bypassing the sitting manager must be blocked: ${JSON.stringify(blockTalkW1)}`).toBeTruthy();
 
-			// The same direct-command gate must cover contract edits and rework of a task owned by a manager's branch: the tool resolves the task owner from the ledger (the runtime's authorize() only checks the assigner and lets the boss through globally).
-			const grandchild = await rt.createTask("w1", "deep research work", "m1", undefined, { title: "deep", readOnly: true });
-			expect(grandchild.taskId, `the manager dispatch should yield a taskId: ${JSON.stringify(grandchild)}`).toBeTruthy();
-			const blockUpdate = await runTool(bossUpdate, "u-w1", { taskId: grandchild.taskId, goal: "boss edits the grandchild contract directly" }, undefined, undefined, ctx);
-			expect(blockUpdate.isError && blockUpdate.details?.status === "blocked" && textOf(blockUpdate).includes("Joel(m1)"), `amending a task past its sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockUpdate)}`).toBeTruthy();
-			const blockRework = await runTool(bossRework, "r-w1", { taskId: grandchild.taskId, text: "boss sends the grandchild back for rework directly" }, undefined, undefined, ctx);
-			expect(blockRework.isError && blockRework.details?.status === "blocked" && textOf(blockRework).includes("Joel(m1)"), `sending a task back for rework past its sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockRework)}`).toBeTruthy();
+			// Keep a running workflow under m1 so update_wf direct-command gate can be verified.
+			inner(rt).pool.runTask = async () => new Promise(() => {});
+			const grandchild = await rt.createWf("m1", { target: "w1", goal: "deep research work", readOnly: true });
+			expect(grandchild.wfId, `the manager dispatch should yield a wfId: ${JSON.stringify(grandchild)}`).toBeTruthy();
+			const blockUpdate = await runTool(bossUpdate, "u-w1", { wfId: grandchild.wfId, goal: "boss edits the grandchild contract directly" }, undefined, undefined, ctx);
+			expect(blockUpdate.isError && blockUpdate.details?.status === "blocked" && textOf(blockUpdate).includes("Joel(m1)"), `amending a workflow past its sitting manager must be blocked and point to Joel(m1): ${JSON.stringify(blockUpdate)}`).toBeTruthy();
 
-// 3) An explicit overrideManager: true allows emergency cross-level intervention
+			// 3) An explicit overrideManager: true allows emergency cross-level intervention
 			const overrideOk = await runTool(bossTalk, "t-override", { target: "Luna", text: "urgent stop-loss notice", overrideManager: true }, undefined, undefined, ctx);
 			expect(!overrideOk.isError && overrideOk.details?.status === "sent", `an explicit overrideManager:true should allow an urgent level-skip: ${JSON.stringify(overrideOk)}`).toBeTruthy();
-			const overrideUpdate = await runTool(bossUpdate, "u-override", { taskId: grandchild.taskId, goal: "urgent contract edit", overrideManager: true }, undefined, undefined, ctx);
-			expect(!overrideUpdate.isError && overrideUpdate.details?.status === "updated", `an explicit overrideManager:true should allow an urgent contract edit: ${JSON.stringify(overrideUpdate)}`).toBeTruthy();
-			const overrideRework = await runTool(bossRework, "r-override", { taskId: grandchild.taskId, text: "urgent rework demand", overrideManager: true }, undefined, undefined, ctx);
-			expect(!overrideRework.isError && overrideRework.details?.status === "reworked", `an explicit overrideManager:true should allow an urgent rework send-back: ${JSON.stringify(overrideRework)}`).toBeTruthy();
+			const overrideUpdate = await runTool(bossUpdate, "u-override", { wfId: grandchild.wfId, goal: "urgent contract edit", overrideManager: true }, undefined, undefined, ctx);
+			expect(!overrideUpdate.isError && overrideUpdate.details?.ok === true, `an explicit overrideManager:true should allow an urgent contract edit: ${JSON.stringify(overrideUpdate)}`).toBeTruthy();
 
-// 4) After level-1 manager Lin Zhou is transferred away leaving the R&D dept manager slot vacant: [TEAM] auto-expands the R&D members, and Boss may manage Xiaolu and Chen Yu without override, but still may not bypass the incumbent Chen Yu to manage Ayan directly
-			await rt.settlePending(3000);
+			// 4) After level-1 manager Joel is transferred away leaving the research dept manager slot vacant
 			await rt.moveMembers("", ["m1"]);
 			const vacantState = must(
 				must(
@@ -1065,32 +1061,25 @@ it("Boss direct-command gate and vacancy auto-expansion: block create_task/talk 
 			const actingW1 = await runTool(bossCreate, "c-vac-w1", { target: "Luna", goal: "vacancy-period direct dispatch" }, undefined, undefined, ctx);
 			const actingM2 = await runTool(bossCreate, "c-vac-m2", { target: "Chase", goal: "vacancy-period direct sub-manager dispatch" }, undefined, undefined, ctx);
 			expect(!actingW1.isError && !actingM2.isError, "While the first-level manager is vacant the Boss should automatically take over their direct staff and second-level sub-managers").toBeTruthy();
-			const vacantUpdate = await runTool(bossUpdate, "u-vac-w1", { taskId: grandchild.taskId, goal: "vacancy-period contract edit" }, undefined, undefined, ctx);
-			expect(!vacantUpdate.isError && vacantUpdate.details?.status === "updated", `while the manager post is vacant the Boss should edit the branch's task without override: ${JSON.stringify(vacantUpdate)}`).toBeTruthy();
-			const vacantRework = await runTool(bossRework, "r-vac-w1", { taskId: grandchild.taskId, text: "vacancy-period rework demand" }, undefined, undefined, ctx);
-			expect(!vacantRework.isError && vacantRework.details?.status === "reworked", `while the manager post is vacant the Boss should send the branch's task back without override: ${JSON.stringify(vacantRework)}`).toBeTruthy();
+			const vacantUpdate = await runTool(bossUpdate, "u-vac-w1", { wfId: grandchild.wfId, goal: "vacancy-period contract edit" }, undefined, undefined, ctx);
+			expect(!vacantUpdate.isError && vacantUpdate.details?.ok === true, `while the manager post is vacant the Boss should edit the branch's wf without override: ${JSON.stringify(vacantUpdate)}`).toBeTruthy();
 
 			const stillBlockedLeaf = await runTool(bossCreate, "c-vac-w2", { target: "Yan", goal: "dispatch past Chase" }, undefined, undefined, ctx);
 			expect(stillBlockedLeaf.isError && textOf(stillBlockedLeaf).includes("Chase(m2)"), `while the second-level sub-manager Chase still sits, the Boss still must not dispatch directly to Yan past Chase: ${JSON.stringify(stillBlockedLeaf)}`).toBeTruthy();
 
-			// 5) A task owned by a nested sub-department member is owned by the nearest sitting manager Chase(m2), not the outer vacant seat.
-			const nestedTask = await rt.createTask("w2", "nested branch work", "m2");
-			expect(nestedTask.taskId, `the nested-branch dispatch should yield a taskId: ${JSON.stringify(nestedTask)}`).toBeTruthy();
-			const nestedUpdate = await runTool(bossUpdate, "u-nested", { taskId: nestedTask.taskId, goal: "boss edits the nested contract directly" }, undefined, undefined, ctx);
-			expect(nestedUpdate.isError && nestedUpdate.details?.status === "blocked" && textOf(nestedUpdate).includes("Chase(m2)") && !textOf(nestedUpdate).includes("Joel(m1)"), `amending a nested-branch task must be blocked by its nearest manager Chase(m2), not the outer vacant seat: ${JSON.stringify(nestedUpdate)}`).toBeTruthy();
-			const nestedRework = await runTool(bossRework, "r-nested", { taskId: nestedTask.taskId, text: "boss sends the nested task back for rework directly" }, undefined, undefined, ctx);
-			expect(nestedRework.isError && nestedRework.details?.status === "blocked" && textOf(nestedRework).includes("Chase(m2)"), `sending a nested-branch task back for rework must name Chase(m2): ${JSON.stringify(nestedRework)}`).toBeTruthy();
-			const nestedOverride = await runTool(bossUpdate, "u-nested-override", { taskId: nestedTask.taskId, goal: "urgent nested contract edit", overrideManager: true }, undefined, undefined, ctx);
-			expect(!nestedOverride.isError && nestedOverride.details?.status === "updated", `an explicit overrideManager:true should allow a nested contract edit: ${JSON.stringify(nestedOverride)}`).toBeTruthy();
+			// 5) A workflow owned by a nested sub-department member is owned by the nearest sitting manager Chase(m2), not the outer vacant seat.
+			const nestedWf = await rt.createWf("m2", { target: "w2", goal: "nested branch work", readOnly: true });
+			expect(nestedWf.wfId, `the nested-branch dispatch should yield a wfId: ${JSON.stringify(nestedWf)}`).toBeTruthy();
+			const nestedUpdate = await runTool(bossUpdate, "u-nested", { wfId: nestedWf.wfId, goal: "boss edits the nested contract directly" }, undefined, undefined, ctx);
+			expect(nestedUpdate.isError && nestedUpdate.details?.status === "blocked" && textOf(nestedUpdate).includes("Chase(m2)") && !textOf(nestedUpdate).includes("Joel(m1)"), `amending a nested-branch wf must be blocked by its nearest manager Chase(m2), not the outer vacant seat: ${JSON.stringify(nestedUpdate)}`).toBeTruthy();
+			const nestedOverride = await runTool(bossUpdate, "u-nested-override", { wfId: nestedWf.wfId, goal: "urgent nested contract edit", overrideManager: true }, undefined, undefined, ctx);
+			expect(!nestedOverride.isError && nestedOverride.details?.ok === true, `an explicit overrideManager:true should allow a nested contract edit: ${JSON.stringify(nestedOverride)}`).toBeTruthy();
 
-			// 6) An owner with no department (direct report) stays a legitimate direct command for both tools.
-			const deptlessTask = await rt.createTask("direct1", "direct report work", "boss");
-			expect(deptlessTask.taskId, `the direct-report dispatch should yield a taskId: ${JSON.stringify(deptlessTask)}`).toBeTruthy();
-			const deptlessUpdate = await runTool(bossUpdate, "u-direct", { taskId: deptlessTask.taskId, goal: "direct contract edit" }, undefined, undefined, ctx);
-			expect(!deptlessUpdate.isError && deptlessUpdate.details?.status === "updated", `updating a department-less owner's task must not be gated: ${JSON.stringify(deptlessUpdate)}`).toBeTruthy();
-			const deptlessRework = await runTool(bossRework, "r-direct", { taskId: deptlessTask.taskId, text: "direct rework demand" }, undefined, undefined, ctx);
-			expect(!deptlessRework.isError && deptlessRework.details?.status === "reworked", `reworking a department-less owner's task must not be gated: ${JSON.stringify(deptlessRework)}`).toBeTruthy();
-			await rt.settlePending(3000);
+			// 6) An owner with no department (direct report) stays a legitimate direct command.
+			const deptlessWf = await rt.createWf("boss", { target: "direct1", goal: "direct report work", readOnly: true });
+			expect(deptlessWf.wfId, `the direct-report dispatch should yield a wfId: ${JSON.stringify(deptlessWf)}`).toBeTruthy();
+			const deptlessUpdate = await runTool(bossUpdate, "u-direct", { wfId: deptlessWf.wfId, goal: "direct contract edit" }, undefined, undefined, ctx);
+			expect(!deptlessUpdate.isError && deptlessUpdate.details?.ok === true, `updating a department-less owner's wf must not be gated: ${JSON.stringify(deptlessUpdate)}`).toBeTruthy();
 		} finally {
 			rt.stop();
 		}

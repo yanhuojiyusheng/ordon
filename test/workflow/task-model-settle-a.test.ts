@@ -19,7 +19,6 @@ import { join } from "node:path";
 it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pre-existing orphans are judged by a failed report plus no in-flight run and no valid journal, and a normal pending_review rework is unaffected by open pending entries", async () => {
 	const dir = initGitRepo("steward-g-unit-");
 	const { reportFile } = __load0;
-	const { readTasks, reportStatKey, updateTasks } = __load1;
 	const { readReportDigest: digest } = __load2;
 	const unique = () => `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 	const writeFailedReport = (path: string, error: string) => {
@@ -55,67 +54,17 @@ it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pr
 		hireMembers(team, paths, [{ name: "w1", codename: "Ash", role: "worker", department: "fix" }]);
 		saveTeam(paths, team);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-g-unit", deliverToBoss: () => {} }));
-		let runs = 0;
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		rt.pool.runTask = async () => {
-			runs += 1;
 			return { status: "done", text: "rework done" };
 		};
 		rt.start();
 
-		// 1 | Valid journal: another front desk registered an open rework with the same id (priorReportKey equals the current failed report's stat) => no redispatch.
-		{
-			const taskId = unique();
-			const path = reportFile(paths, taskId, "w1");
-			writeFailedReport(path, "rack rack-1 exited (code=null, signal=SIGKILL)");
-			seedOrphan(rt, taskId, path);
-			const priorKey = reportStatKey(path);
-			updateTasks(paths, (tasks) => [
-				...tasks,
-				{ sessionId: "other-fg", taskId, target: "w1", text: "write something", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\nplease rework", priorReportKey: priorKey },
-			]);
-			expect(digest(path).status, `the failure report fixture should read as failed: ${JSON.stringify(digest(path))}`).toBe("failed");
-			expect(readTasks(paths).some((t) => t.taskId === taskId), "the valid journal must be visible in readTasks (otherwise the predicate is unreachable)").toBeTruthy();
-			const before = runs;
-			const talk = await rt.reworkTask("boss", taskId, "please rework");
-			expect(talk.ok, `reworkTask should return ok: ${JSON.stringify(talk)}`).toBeTruthy();
-			// Scheduling is asynchronous: wait for a possibly in-flight rework to finish before asserting "really not redispatched".
-			await rt.settlePending(2000);
-			expect(runs, `an orphan with the same id and open journal must not be redispatched, runs ${before}→${runs}`).toBe(before);
-			const kept = rt.assignedTasksOf("w1").find((rec) => rec.taskId === taskId);
-			expect(kept?.state, `when not redispatched the ledger must stay active as-is, actual ${kept?.state}`).toBe("active");
-			updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
-			dropRecord(rt, taskId);
-		}
-
-		// 2 | Invalid journal: priorReportKey differs from the current stat (the rework already wrote a newer report) => readTasks cannot see it => treat it as an orphan without a journal and allow a redispatch.
-		{
-			const taskId = unique();
-			const path = reportFile(paths, taskId, "w1");
-			writeFailedReport(path, "rack rack-1 exited");
-			seedOrphan(rt, taskId, path);
-			updateTasks(paths, (tasks) => [
-				...tasks,
-				{ sessionId: "other-fg", taskId, target: "w1", text: "write something", sender: "boss", generation: 1, acceptedAt: Date.now(), reworkPrompt: "[talk from boss]\nplease rework", priorReportKey: "0:0:0" },
-			]);
-			expect(!readTasks(paths).some((t) => t.taskId === taskId), "an already settled old journal must not count as a valid snapshot").toBeTruthy();
-			const before = runs;
-			const talk = await rt.reworkTask("boss", taskId, "please rework");
-			expect(talk.ok, `reworkTask should return ok: ${JSON.stringify(talk)}`).toBeTruthy();
-			await rt.settlePending(5000);
-			expect(runs, `a failed orphan without a valid journal must be redispatched, runs ${before}→${runs}`).toBeGreaterThan(before);
-			const rec = rt.assignedTasksOf("w1").find((r) => r.taskId === taskId);
-			expect(rec?.state, `after redispatch completes it should return to pending_review, actual ${rec?.state}`).toBe("pending_review");
-			updateTasks(paths, (tasks) => tasks.filter((t) => t.taskId !== taskId));
-			dropRecord(rt, taskId);
-		}
-
-		// 3 | Terminal failure: a real failure (rack error) must advance the ledger to pending_review and persist a failed report.
+		// 1 | Terminal failure: a real failure (rack error) must advance the ledger to pending_review and persist a failed report.
 		{
 			const started = deferred<void>();
 			rt.pool.runTask = async () => {
-				runs += 1;
 				started.resolve();
 				return { status: "failed", text: "", error: "rack rack-1 exited" };
 			};
@@ -128,21 +77,19 @@ it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pr
 			dropRecord(rt, task.taskId);
 		}
 
-		// 3 | Ambiguity guard: with a real active task (with an isolated worktree) and a failed orphan present, a talk without taskId must demand naming instead of switching to the orphan.
+		// 2 | Ambiguity guard: with a real active task (with an isolated worktree) and a failed orphan present, a talk without taskId must never touch the orphan.
 		{
 			const started = deferred<void>();
 			const settle = deferred<{ status: "done"; text: string }>();
 			rt.pool.runTask = async () => {
-				runs += 1;
 				started.resolve();
 				return settle.promise;
 			};
 			const live = await rt.createTask("w1", "refactor a module in the isolated directory", undefined, undefined, { isolate: true });
 			await started.promise;
-			// The ambiguity criterion is propped up by "tasks with an isolated worktree" in scope: an active task without a worktree leaves scopeWts empty and the same case passes (a fake green).
 			const liveWorktree = rt.worktreeOf(live.taskId);
-			expect(liveWorktree !== undefined && existsSync(liveWorktree.path), `a truly active task must carry a real isolated worktree (otherwise scopeWts is empty and the ambiguity guard is unreachable): ${JSON.stringify(liveWorktree)}`).toBeTruthy();
-			expect(rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state, `the truly active task must still be in the ledger and active (ambiguity cannot rest on orphans), actual ${JSON.stringify(rt.assignedTasksOf("w1").map((r) => [r.taskId, r.state]))}`).toBe("active");
+			expect(liveWorktree !== undefined && existsSync(liveWorktree.path), `a truly active task must carry a real isolated worktree: ${JSON.stringify(liveWorktree)}`).toBeTruthy();
+			expect(rt.assignedTasksOf("w1").find((rec) => rec.taskId === live.taskId)?.state, `the truly active task must still be in the ledger and active`).toBe("active");
 			const orphanId = unique();
 			const orphanPath = reportFile(paths, orphanId, "w1");
 			writeFailedReport(orphanPath, "rack rack-1 exited");
@@ -156,31 +103,6 @@ it("task-model/g-unit: failed tasks enter pending_review and can be reworked; pr
 			expect(!rt.pending.has(orphanId), "pure talk must not secretly enqueue the orphan").toBeTruthy();
 			settle.resolve({ status: "done", text: "isolated task finished" });
 			await rt.settlePending(5000);
-		}
-
-		// 4 | Reworking an original pending_review (report(done) before the turn ended): the ledger must return to active with reportedDone=false.
-		{
-			const started = deferred<void>();
-			const settle = deferred<{ status: "done"; text: string }>();
-			rt.pool.runTask = async () => {
-				runs += 1;
-				started.resolve();
-				return settle.promise;
-			};
-			const task = await rt.createTask("w1", "independent verification delivery");
-			await started.promise;
-			rt.delivery.deliverReport(
-				rt.team.members.w1!,
-				{ kind: "report", generation: 1, reportKind: "done", escalate: false, taskId: task.taskId, text: "explicitly delivered body" },
-			);
-			const before = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
-			expect(before?.state === "pending_review" && before.reportedDone === true, `after report(done) it should be pending review: ${JSON.stringify(before)}`).toBeTruthy();
-			expect(rt.pending.has(task.taskId), "while the original round is unfinished it should still be in pending").toBeTruthy();
-			const talk = await rt.reworkTask("boss", task.taskId, "please rework");
-			expect(talk.ok, `reworkTask should return ok: ${JSON.stringify(talk)}`).toBeTruthy();
-			const after = rt.assignedTasksOf("w1").find((r) => r.taskId === task.taskId);
-			expect(after?.state === "active" && after.reportedDone === false, `after rework it must be active again with reportedDone cleared, actual ${JSON.stringify(after)}`).toBeTruthy();
-			settle.resolve({ status: "done", text: "delivery after rework" });
 		}
 
 		await rt.settlePending(5000);
@@ -576,45 +498,6 @@ it("task-model/p1-abort-settle: after report(done) → round aborted → recover
 			console.log(`[2 backfill] report=${existsSync(task.reportPath)} result=${JSON.stringify(resultSection(reportText(task)))}`);
 			expect(existsSync(task.reportPath), `the report must be backfilled after the rerun: ${task.reportPath}`).toBeTruthy();
 			expect(resultSection(reportText(task)).includes("default backfilled by the rerun"), "the backfilled report should be the delivery body from the rerun round").toBeTruthy();
-			rt.stop();
-		}
-
-		// ---- (3) real rework of the same ID: reworked then aborted, must not write a report for the new round nor push it to pending review ----
-		{
-			freshDir();
-			const rt = mkRuntime("sess-p1c");
-			startedRuntimes.push(rt);
-			const run = makeRuns(async (round) => {
-				if (round > 1) return true; // Rework round: do not submit, wait for abort
-				await deliverDone(rt, "Conclusion: first delivery");
-				return false;
-			});
-			rt.pool.runTask = run.runTask;
-			const task = await rt.createTask("w1", "write the migration script");
-			await run.waitEnter(1);
-			await run.exited(1);
-			// After the round returns `settleTaskOutcome` still has an async tail (write the report, then push the terminal state): wait for it to settle before reworking,
-			// otherwise the `active` written by the rework is overwritten back to `pending_review` by that round's tail.
-			await rt.settlePending(3000);
-			expect(rt.assignedTasks.get(task.taskId)?.state, "a normal first-round settle should enter pending review").toBe("pending_review");
-			const talk = await rt.reworkTask("boss", task.taskId, "report incomplete");
-			expect(talk.ok, `rework should succeed: ${JSON.stringify(talk)}`).toBeTruthy();
-			const reworked = rt.assignedTasks.get(task.taskId);
-			expect(reworked?.state === "active" && reworked.reportedDone === false, `after rework the ledger must return to active with reportedDone cleared: ${JSON.stringify(reworked)}`).toBeTruthy();
-			await run.waitEnter(2);
-			await rt.pauseWork("P1 pause - rework");
-			await run.exited(2);
-			console.log(`[3 after rework abort] state=${rt.assignedTasks.get(task.taskId)?.state} rd=${rt.assignedTasks.get(task.taskId)?.reportedDone} runs=${run.runs()}`);
-			expect(rt.assignedTasks.get(task.taskId)?.state, `a true same-id rework must not be pushed into pending review: ${JSON.stringify(rt.assignedTasks.get(task.taskId))}`).toBe("active");
-			const reworkRetry = makeRuns(async () => false);
-			rt.pool.runTask = reworkRetry.runTask;
-			const resumedRework = await rt.resumeWork();
-			// A rework that never submitted is written off as "settled" and its report gets written, so the resume path can never queue it again — this case first pins down "it was queued".
-			expect(resumedRework.resumedTasks, `a true same-id rework must be rescheduled (an undelivered task must not count as settled), actual ${JSON.stringify(resumedRework)}`).toBeGreaterThanOrEqual(1);
-			await reworkRetry.waitEnter(1);
-			await reworkRetry.exited(1);
-			console.log(`[3 rerun after recovery] runs=${run.runs() + reworkRetry.runs()}`);
-			expect(run.runs() + reworkRetry.runs(), `a true same-id rework must run another round, actual runTask count ${run.runs() + reworkRetry.runs()}`).toBeGreaterThanOrEqual(3);
 			rt.stop();
 		}
 

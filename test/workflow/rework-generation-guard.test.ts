@@ -38,27 +38,6 @@ function interposeFirstLedgerWrite(
 	}) as typeof store.mutate;
 }
 
-it("rework_task: a same-name rehire inside the ledger lock refuses the rework of the previous generation", async () => {
-	const fixture = freshGitProject("gen-rework");
-	buildTeam(fixture);
-	seedLedger(fixture.paths, [
-		{ taskId: "t-rew", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "pending_review", text: "first round" },
-	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-rework", deliverToBoss: () => {} }));
-	stubPool(rt);
-	rt.tasks.reloadAssignedTasks();
-
-	// The rehire lands in the window between the entry check and the ledger transaction (exactly the cross-process interleaving a real re-hire produces).
-	interposeFirstLedgerWrite(rt, () => rehireOnDisk(fixture.paths, "m_fix"));
-	const result = await rt.reworkTask("m_fix", "t-rew", "second round", undefined, 1);
-
-	expect(result.ok, `a stale generation must not activate a rework: ${JSON.stringify(result)}`).toBe(false);
-	expect(result.ok === false && result.message).toMatch(/previous generation/);
-	const row = readTaskLedger(fixture.paths).get("t-rew");
-	expect(row?.state, "the refused rework must leave the ledger row untouched").toBe("pending_review");
-	expect(row?.lastReworkText ?? "", "the refused rework must not write the new requirement").toBe("");
-});
-
 it("finish_task: a same-name rehire inside the settlement lock refuses the settlement of the previous generation", async () => {
 	const fixture = freshGitProject("gen-finish");
 	buildTeam(fixture);
@@ -137,52 +116,6 @@ it("update_task: a same-name rehire inside the ledger lock refuses the edit of t
 	expect(result.ok === false && result.message).toMatch(/previous generation/);
 	const row = readTaskLedger(fixture.paths).get("t-upd");
 	expect(row?.text, "the refused edit must leave the requirement untouched").toBe("original goal");
-});
-
-it("rework_task: the append-only rerun path refuses a rehire that lands after the entry reload", async () => {
-	const fixture = freshGitProject("gen-append");
-	buildTeam(fixture);
-	seedLedger(fixture.paths, [
-		{ taskId: "t-append", target: "w1", assigner: "m_fix", assignerDepartment: "Fix section", state: "active", text: "first round" },
-	]);
-	const rt = runtimeInternals(new StewardRuntime({ cwd: fixture.dir, sessionId: "sess-gen-append", deliverToBoss: () => {} }));
-	stubPool(rt);
-	rt.tasks.reloadAssignedTasks();
-	// A round is already running this ticket, so the rework only appends to the in-flight prompt and takes no ledger transaction (needsLedgerWrite === false).
-	const livePending: PendingEntry = {
-		taskId: "t-append",
-		target: "w1",
-		assigner: "m_fix",
-		text: "first round",
-		cancellation: new AbortController(),
-		generation: 1,
-		sender: "m_fix",
-		acceptedAt: Date.now() - 2_000,
-		started: { at: Date.now() - 1_000 },
-		dirReady: true,
-		reworkPrompt: "[rework from Lao Zhou]\nfirst round",
-	};
-	rt.pending.set("t-append", livePending);
-
-	// Stage the rehire after the entry reload: this path has no lock, so its guard is the roster read taken right before delivery.
-	const originalReload = rt.reload.bind(rt);
-	let reloads = 0;
-	rt.reload = (() => {
-		reloads += 1;
-		if (reloads === 2) rehireOnDisk(fixture.paths, "m_fix");
-		return originalReload();
-	}) as typeof rt.reload;
-	let result: Awaited<ReturnType<typeof rt.tasks.reworkTask>>;
-	try {
-		result = await rt.tasks.reworkTask("m_fix", "t-append", "second round", undefined, 1);
-	} finally {
-		rt.reload = originalReload;
-	}
-
-	expect(result.ok, `a stale generation must not append to a running round: ${JSON.stringify(result)}`).toBe(false);
-	expect(result.ok === false && result.message).toMatch(/previous generation/);
-	expect(result.ok === false && result.message).toMatch(/rework body was not sent/);
-	expect(rt.pending.get("t-append")?.reworkPrompt, "the refused rework must not append its body to the in-flight prompt").toBe("[rework from Lao Zhou]\nfirst round");
 });
 
 it("finish_task: a stage-1 stale-generation refusal echoes the refusal instead of 'retry later'", async () => {

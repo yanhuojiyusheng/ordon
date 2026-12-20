@@ -483,7 +483,7 @@ it("notes two-tier lifecycle: task notes render ahead of project notes as number
 			onChange: () => {},
 		});
 		let releaseRun: (() => void) | undefined;
-		let runGate = new Promise<void>((resolve) => {
+		const runGate = new Promise<void>((resolve) => {
 			releaseRun = resolve;
 		});
 		rt.pool.runTask = async () => {
@@ -553,18 +553,13 @@ it("notes two-tier lifecycle: task notes render ahead of project notes as number
 				`member get_task must show full numbered [TASK NOTES]:\n${memberDetail}`,
 			).toBeTruthy();
 
-			// Release first run to enter pending_review, then rework and verify task notes survive and reappear in [NOTES].
+			// Release first run to enter pending_review; task notes stay attached until settled.
 			releaseRun?.();
 			await new Promise((resolve) => setTimeout(resolve, 50));
-			runGate = new Promise<void>((resolve) => {
-				releaseRun = resolve;
-			});
-			const reworked = await rt.reworkTask("boss", created.taskId, "Fix edge case in tokenizer");
-			expect(reworked.ok, `reworkTask should succeed: ${JSON.stringify(reworked)}`).toBeTruthy();
-			const afterRework = rt.getTaskText({ taskId: created.taskId });
+			const afterReview = rt.getTaskText({ taskId: created.taskId });
 			expect(
-				afterRework.includes("[TASK NOTES]\n1. [Mia] manager task tip"),
-				`rework_task must preserve existing task notes:\n${afterRework}`,
+				afterReview.includes("[TASK NOTES]\n1. [Mia] manager task tip"),
+				`pending_review must preserve existing task notes:\n${afterReview}`,
 			).toBeTruthy();
 
 			// Mode "replace" on taskId replaces task notes cleanly.
@@ -576,8 +571,6 @@ it("notes two-tier lifecycle: task notes render ahead of project notes as number
 			).toBeTruthy();
 
 			// finish_task removes the task and auto-cleans task notes, while project notes stay intact.
-			releaseRun?.();
-			await new Promise((resolve) => setTimeout(resolve, 50));
 			const finished = await rt.finishTask("boss", created.taskId, { outcome: "done", summary: "accepted" });
 			expect(finished.ok, `finishTask should succeed: ${JSON.stringify(finished)}`).toBeTruthy();
 			const afterFinish = rt.memberContextOf("w1")!.state;

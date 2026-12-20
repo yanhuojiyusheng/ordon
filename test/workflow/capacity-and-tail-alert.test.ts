@@ -430,10 +430,14 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 		await rt.settlePending(3000);
 		bossPayloads.length = 0;
 
-		// Rework t1 once so the next deliverable triggers the Land-and-Split acceptance alert
-		const rw = await rt.reworkTask("boss", t1.taskId, "Tighten null check");
-		expect(rw.ok).toBe(true);
-		await rt.settlePending(3000);
+		// Mark t1 with reworkCount=1 so the next deliverable triggers the acceptance [Tail-alert]
+		(rt as unknown as { tasks: { mutateAssignedTasks: (fn: (m: Map<string, { reworkCount?: number }>, dirty: () => void) => void) => void } }).tasks.mutateAssignedTasks((m, dirty) => {
+			const row = m.get(t1.taskId);
+			if (row) {
+				row.reworkCount = 1;
+				dirty();
+			}
+		});
 
 		// Front-end temporarily refuses (`bossAccepting = false`) while w1 delivers and w2 sends progress
 		bossAccepting = false;
@@ -501,8 +505,8 @@ it("runtime delivery: appends a single fresh [Capacity] footer per coalesced flu
 	const managerMd = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
 	for (const promptText of [BOSS_PROMPT, managerMd]) {
 		expect(promptText).not.toContain("Land-and-Split");
-		expect(promptText).toContain("finish_task");
-		expect(promptText).toContain("rework_task");
+		expect(promptText).toContain("finish_wf");
+		expect(promptText).toContain("create_wf");
 	}
 });
 
@@ -1674,9 +1678,13 @@ it("runtime delivery: a refused boss delivery releases the alert lease so a late
 		rt.start();
 		const t1 = await rt.createTask("w1", "Fix lease edge");
 		await rt.settlePending(3000);
-		const rw = await rt.reworkTask("boss", t1.taskId, "Tighten lease");
-		expect(rw.ok).toBe(true);
-		await rt.settlePending(3000);
+		(rt as unknown as { tasks: { mutateAssignedTasks: (fn: (m: Map<string, { reworkCount?: number }>, dirty: () => void) => void) => void } }).tasks.mutateAssignedTasks((m, dirty) => {
+			const row = m.get(t1.taskId);
+			if (row) {
+				row.reworkCount = 1;
+				dirty();
+			}
+		});
 		bossPayloads.length = 0;
 
 		const loaded = loadTeam(paths);
@@ -1740,9 +1748,13 @@ it("runtime delivery: a failed manager insert and follow-up flush replay the han
 		rt.start();
 		const t1 = await rt.createTask("w1", "Fix handover alert", "dev-lead");
 		await rt.settlePending(3000);
-		const rw = await rt.reworkTask("dev-lead", t1.taskId, "Tighten handover alert");
-		expect(rw.ok).toBe(true);
-		await rt.settlePending(3000);
+		(rt as unknown as { tasks: { mutateAssignedTasks: (fn: (m: Map<string, { reworkCount?: number }>, dirty: () => void) => void) => void } }).tasks.mutateAssignedTasks((m, dirty) => {
+			const row = m.get(t1.taskId);
+			if (row) {
+				row.reworkCount = 1;
+				dirty();
+			}
+		});
 
 		// 1) Direct receipt path: the completion receipt cannot reach the idle manager and is replayed as a handover, which must
 		// carry the same decorated block (`[Capacity]` + the acceptance `[Tail-alert]`) instead of the raw payload.

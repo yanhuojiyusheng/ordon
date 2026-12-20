@@ -5,7 +5,7 @@
  * Shared fixtures live in `_ledger-fixture.ts`, cross-process probes in `_ledger-probes/*.probe.ts`.
  */
 
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, writeFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { reportFile } from "../../src/project/paths.ts";
 import {
@@ -20,346 +20,12 @@ import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger, TaskStore } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import {
-	appendLedger,
 	buildTeam,
-	doneOutcome,
-	fenceSyncMemberContext,
-	ledgerBytes,
-	liveRoundPending,
-	observeDelivery,
-	okResult,
 	runtimeInternals,
-	sameBytes,
 	seedLedger,
 	stubPool,
 } from "./_ledger-fixture.ts";
 
-it('task-ledger-persist/E33-Cross-await misdelivery (original round running + real cancel): during barrier another finishTask(cancelled) deletes row → zero delivery, ok:false "was not sent"', async () => {
-	const fixture = freshProject("ledger-cancel-live-round");
-	buildTeam(fixture);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-cancel-live-round",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt);
-	const observations = observeDelivery(rt);
-	const taskId = "t-20261204010000-cancel-live-round";
-	// The original turn is still running: the ledger says `pending_review` plus a started live run, and the in-memory pending entry is already `dirReady`.
-	// A rework goes through R3 → `decideDelivery` decides `join` (the body should have been steered into that turn); the delivery point sits after `await syncMemberContext`.
-	// The original turn runs in **another foreground** session (the real shape of "this foreground cannot abort it"),
-	// so `run.sessionId` must be that foreground's session for the other foreground's `finishTask(cancelled)` to go through.
-	const seededRun = {
-		sessionId: "sess-other-frontend-e33",
-		sender: "boss",
-		generation: 1,
-		acceptedAt: 1700000000000,
-		started: { at: 1700000001000 },
-		priorReportKey: "k-e33",
-	};
-	seedLedger(fixture.paths, [
-		{
-			taskId,
-			target: "w1",
-			assigner: "boss",
-			assignerLabel: "boss",
-			text: `Body for ${taskId}`,
-			state: "pending_review",
-			reportedDone: true,
-			reportPath: reportFile(fixture.paths, taskId),
-			createdAt: 1,
-			generation: 1,
-			run: JSON.parse(JSON.stringify(seededRun)),
-		},
-	]);
-	rt.tasks.reloadAssignedTasks();
-	const pendingEntry = liveRoundPending(taskId, undefined, {
-		generation: 1,
-		dirReady: true,
-		prompt: "[talk from boss]\nfirst rejection",
-	});
-	rt.pending.set(taskId, pendingEntry);
-	const other = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-other-frontend-e33",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(other);
-	const fence = fenceSyncMemberContext(rt);
-	try {
-		const text = `Bounce back: ${taskId} original turn still running, add a constraint`;
-		const talk = rt.reworkTask("boss", taskId, text);
-		await fence.entered;
-		// A real settle entry point (another foreground): cancellation deletes the ledger row first, while `plan.pending` is a fresh object built by this talk,
-		// so that `cancellation` is unreachable — only an authoritative re-read before delivery can see it.
-		const cancelled = await other.finishTask("boss", taskId, {
-			outcome: "cancelled",
-		});
-		expect(
-			cancelled.ok,
-			`Precondition: another host's cancel must succeed: ${JSON.stringify(cancelled)}`,
-		).toBeTruthy();
-		expect(
-			!readTaskLedger(fixture.paths).has(taskId),
-			"Precondition: cancellation must delete the ledger row first",
-		).toBeTruthy();
-		fence.release();
-		const result = await talk;
-		expect(
-			!result.ok,
-			`After cancel this talk must not report success: ${JSON.stringify(result)}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes(taskId),
-			`The failure message must include taskId: ${result.message}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes("was not sent"),
-			`The failure message must clearly state that it was not sent: ${result.message}`,
-		).toBeTruthy();
-		const talkInserts = observations.inserts.filter((item) =>
-			item.text?.includes("add a constraint"),
-		);
-		expect(
-			talkInserts.length,
-			`Must not deliver any if the ledger row is deleted: ${JSON.stringify(talkInserts.map((i) => i.name))}`,
-		).toBe(0);
-		expect(
-			observations.announced.length,
-			"After cancellation, must not send a registered receipt to boss",
-		).toBe(0);
-		expect(
-			!rt.concurrentTasks.has(taskId),
-			"Must not attach concurrentTasks after pre-delivery review fails",
-		).toBeTruthy();
-		expect(
-			!rt.taskPromises.has(taskId),
-			"Must not start a new round chain after pre-delivery review fails",
-		).toBeTruthy();
-		expect(
-			rt.pending.get(taskId),
-			"The pending entry of a live turn must not be replaced/removed",
-		).toBe(pendingEntry);
-		expect(
-			!readTaskLedger(fixture.paths).has(taskId),
-			"A finished line must not be revived in the ledger",
-		).toBeTruthy();
-	} finally {
-		fence.release();
-		await other.stopAndWait();
-		other.stop();
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
-it('task-ledger-persist/E34-Cross-await misdelivery (busy supervisor + real finish): during barrier another finishTask(done) deletes row → zero delivery, ok:false "was not sent"', async () => {
-	const fixture = freshProject("ledger-done-busy-supervisor");
-	buildTeam(fixture);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-done-busy-supervisor",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt);
-	const observations = observeDelivery(rt);
-	// The manager holds an in-flight queue => non-isolated rework takes the "insert one to drive that round" branch (concurrentTasks is attached only after the insert).
-	const headGate = Promise.withResolvers();
-	let runs = 0;
-	rt.pool.runTask = async () => {
-		runs += 1;
-		await headGate.promise;
-		return doneOutcome("Done");
-	};
-	const taskId = "t-20261204010000-done-busy-supervisor";
-	const other = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-other-frontend-e34",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(other);
-	const fence = fenceSyncMemberContext(rt);
-	try {
-		await rt.insert("m_fix", "The one that ran first", {
-			taskId: "t-20261204010000-head-e34",
-		});
-		expect(
-			rt.taskQueues.has("m_fix"),
-			"Precondition: the supervisor must have an in-flight queue",
-		).toBeTruthy();
-		appendLedger(fixture.paths, [
-			{
-				taskId,
-				target: "m_fix",
-				assigner: "boss",
-				assignerLabel: "boss",
-				text: `Body for ${taskId}`,
-				state: "pending_review",
-				reportedDone: true,
-				reportPath: reportFile(fixture.paths, taskId),
-				createdAt: 2,
-				generation: 1,
-			},
-		]);
-		rt.tasks.reloadAssignedTasks();
-		observations.inserts.length = 0;
-		const text = `Bounce back: ${taskId} add assertions`;
-		const talk = rt.reworkTask("boss", taskId, text);
-		await fence.entered;
-		// Another foreground settles directly: `done` does not abort the round, so the cancellation signal is unreliable on this path — only the pre-delivery re-read can catch it.
-		const finished = await other.finishTask("boss", taskId, {
-			outcome: "done",
-		});
-		expect(
-			finished.ok,
-			`Precondition: another host's finish must succeed: ${JSON.stringify(finished)}`,
-		).toBeTruthy();
-		expect(
-			!readTaskLedger(fixture.paths).has(taskId),
-			"Precondition: finish must delete the ledger row first",
-		).toBeTruthy();
-		fence.release();
-		const result = await talk;
-		expect(
-			!result.ok,
-			`After finishing, this talk must not report success: ${JSON.stringify(result)}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes(taskId),
-			`The failure message must include taskId: ${result.message}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes("was not sent"),
-			`The failure message must clearly state that it was not sent: ${result.message}`,
-		).toBeTruthy();
-		const talkInserts = observations.inserts.filter((item) =>
-			item.text?.includes("add an assertion"),
-		);
-		expect(
-			talkInserts.length,
-			`Must not deliver any if the ledger row is deleted: ${JSON.stringify(talkInserts.map((i) => i.name))}`,
-		).toBe(0);
-		expect(
-			!rt.concurrentTasks.has(taskId),
-			"Must not attach concurrentTasks after pre-delivery review fails",
-		).toBeTruthy();
-		expect(
-			!rt.pending.has(taskId),
-			"Must not re-attach pending after pre-delivery review fails",
-		).toBeTruthy();
-		expect(runs, `Rework must not start another round: runs=${runs}`).toBe(1);
-	} finally {
-		headGate.resolve();
-		fence.release();
-		await other.stopAndWait();
-		other.stop();
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
-it('task-ledger-persist/E35-Authoritative read failure before delivery: ledger corrupted during barrier → fail closed, zero delivery, ok:false "ledger read failed" "was not sent"', async () => {
-	const fixture = freshProject("ledger-predeliver-read-fail");
-	buildTeam(fixture);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-predeliver-read-fail",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt);
-	const observations = observeDelivery(rt);
-	const headGate = Promise.withResolvers();
-	rt.pool.runTask = async () => {
-		await headGate.promise;
-		return doneOutcome("Done");
-	};
-	const taskId = "t-20261204010000-predeliver-read-fail";
-	const fence = fenceSyncMemberContext(rt);
-	try {
-		await rt.insert("m_fix", "The one that ran first", {
-			taskId: "t-20261204010000-head-e35",
-		});
-		expect(
-			rt.taskQueues.has("m_fix"),
-			"Precondition: the supervisor must have an in-flight queue",
-		).toBeTruthy();
-		appendLedger(fixture.paths, [
-			{
-				taskId,
-				target: "m_fix",
-				assigner: "boss",
-				assignerLabel: "boss",
-				text: `Body for ${taskId}`,
-				state: "pending_review",
-				reportedDone: true,
-				reportPath: reportFile(fixture.paths, taskId),
-				createdAt: 2,
-				generation: 1,
-			},
-		]);
-		rt.tasks.reloadAssignedTasks();
-		observations.inserts.length = 0;
-		const talk = rt.reworkTask(
-			"boss",
-			taskId,
-			`Bounce back: ${taskId} add assertions`,
-		);
-		await fence.entered;
-		// The ledger is corrupted during the barrier: the snapshot taken at activation is stale, so this pre-delivery re-read must observe "cannot read" and fail closed.
-		const good = readFileSync(fixture.paths.tasks);
-		writeFileSync(fixture.paths.tasks, good.subarray(0, good.length - 40));
-		const broken = ledgerBytes(fixture.paths);
-		fence.release();
-		const result = await talk;
-		expect(
-			!result.ok,
-			`Must not report success if the authoritative row cannot be read: ${JSON.stringify(result)}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes(taskId),
-			`The failure message must include taskId: ${result.message}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes("ledger read failed"),
-			`The failure message must clearly state the read failure: ${result.message}`,
-		).toBeTruthy();
-		expect(
-			result.message.includes("was not sent"),
-			`The failure message must clearly state that it was not sent: ${result.message}`,
-		).toBeTruthy();
-		expect(
-			observations.inserts.filter((item) =>
-				item.text?.includes("add an assertion"),
-			).length,
-			`Must not deliver any on read failure: ${JSON.stringify(observations.inserts.map((i) => i.name))}`,
-		).toBe(0);
-		expect(
-			!rt.concurrentTasks.has(taskId),
-			"A read failure must not attach concurrentTasks",
-		).toBeTruthy();
-		expect(
-			!rt.pending.has(taskId),
-			"A read failure must not re-attach pending",
-		).toBeTruthy();
-		expect(
-			sameBytes(broken, ledgerBytes(fixture.paths)),
-			"A read failure must not alter the ledger bytes",
-		).toBeTruthy();
-	} finally {
-		headGate.resolve();
-		fence.release();
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
 // ---------------------------------------------------------------- E. contract-field merging and the brief boundary
 
 it("task-ledger-persist/E1-Contract merge: real format→merge round-trip preserves unchanged fields (multi-line context blank lines/indentation/[start continuation, paths with commas, boundaries, verify)", async () => {
@@ -531,23 +197,39 @@ it("task-ledger-persist/E2-Real entry: boss revises pending_review task dispatch
 				`Ordinary talk must not silently reactivate others' tasks: ${JSON.stringify(readTaskLedger(fixture.paths).get(id))}`,
 			).toBe("pending_review");
 		}
-		// The old implementation only accepted "the dispatcher itself is the sender of this talk", so when boss explicitly names a manager's order for revision, that order's ledger stayed pending_review,
-		// while the fallback branch flipped another awaiting-review order in the list to active (delivering the body to the wrong order).
-		const updated = await rt.updateTask("boss", managerTask.taskId, {
+		// On a pending_review order, updateTask refuses and points to create_wf rework without mutating any row.
+		const refusedPending = await rt.updateTask("boss", managerTask.taskId, {
+			goal: "Revised goal",
+		});
+		expect(
+			!refusedPending.ok && refusedPending.message.includes("create_wf"),
+			`updateTask must refuse pending_review and direct to create_wf: ${JSON.stringify(refusedPending)}`,
+		).toBeTruthy();
+		// When a minister-dispatched order is active in flight, boss may revise only that named order without affecting sibling pending-review orders.
+		let releaseActive!: () => void;
+		const activeHold = new Promise<void>((r) => {
+			releaseActive = r;
+		});
+		rt.pool.runTask = async () => {
+			await activeHold;
+			return { status: "done", text: "done" };
+		};
+		const activeMgrTask = await rt.createTask("w1", "active task Lao Zhou dispatched to w1", "m_fix");
+		const updated = await rt.updateTask("boss", activeMgrTask.taskId, {
 			goal: "Revised goal",
 		});
 		expect(
 			updated.ok,
-			`boss must be able to revise orders dispatched by the minister: ${JSON.stringify(updated)}`,
+			`boss must be able to revise active orders dispatched by the minister: ${JSON.stringify(updated)}`,
 		).toBeTruthy();
 		const ledger = readTaskLedger(fixture.paths);
 		expect(
-			ledger.get(managerTask.taskId)?.state,
-			`The named task must be reactivated to active: ${JSON.stringify(ledger.get(managerTask.taskId))}`,
+			ledger.get(activeMgrTask.taskId)?.state,
+			`The named task must stay active: ${JSON.stringify(ledger.get(activeMgrTask.taskId))}`,
 		).toBe("active");
 		expect(
-			ledger.get(managerTask.taskId)?.text.startsWith("Revised goal"),
-			`goal must be written to the target order: ${ledger.get(managerTask.taskId)?.text}`,
+			ledger.get(activeMgrTask.taskId)?.text.startsWith("Revised goal"),
+			`goal must be written to the target order: ${ledger.get(activeMgrTask.taskId)?.text}`,
 		).toBeTruthy();
 		expect(
 			ledger.get(managerTask2.taskId)?.state,
@@ -557,10 +239,8 @@ it("task-ledger-persist/E2-Real entry: boss revises pending_review task dispatch
 			ledger.get(managerTask2.taskId)?.text,
 			`Unrelated task body must not be rewritten: ${ledger.get(managerTask2.taskId)?.text}`,
 		).toBe("second task Lao Zhou dispatched to w1");
-		expect(
-			okResult(updated, "update_task must succeed").reactivated,
-			`receipt must state on successful reactivation: ${JSON.stringify(updated)}`,
-		).toBe(true);
+		releaseActive();
+		await rt.settlePending(3000);
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

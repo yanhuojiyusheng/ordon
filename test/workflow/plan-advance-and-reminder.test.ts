@@ -569,7 +569,7 @@ it("plan/explorer-autoclose & boss-hook: explorer deliver auto-closes final step
 	};
 	try {
 		await commandHandler!("start", ctx);
-		await tools.get("create_task")!.execute("c1", { target: "boss", goal: "Ship plan upgrade" }, undefined, undefined, ctx);
+		await tools.get("create_wf")!.execute("c1", { target: "boss", goal: "Ship plan upgrade" }, undefined, undefined, ctx);
 		await tools.get("plan")!.execute(
 			"c2",
 			{
@@ -603,7 +603,7 @@ it("plan/explorer-autoclose & boss-hook: explorer deliver auto-closes final step
 		const structured = { count: 42 };
 		const top = handlers.get("tool_result")?.(
 			{
-				toolName: "get_task",
+				toolName: "get_wf",
 				isError: false,
 				content: [{ type: "text", text: "task list" }],
 				structuredContent: structured,

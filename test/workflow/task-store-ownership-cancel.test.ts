@@ -25,7 +25,6 @@ import {
 	fenceSyncMemberContext,
 	freshGitProject,
 	holdLockElsewhere,
-	ledgerBytes,
 	looseQueuedTask,
 	memberOf,
 	observeDirs,
@@ -479,109 +478,6 @@ it("task-ledger-persist/E32-Reassigned by another before settlement lock acquisi
 		rt.stop();
 	}
 });
-it("task-ledger-persist/E24-Execution-time reassignment: before start discovers on-disk reassignment → do not run old body, do not write live, exactly one warning, no residue", async () => {
-	const fixture = freshGitProject("ledger-exec-reassign");
-	buildTeam(fixture);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-exec-reassign",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt);
-	const warnings: string[] = [];
-	rt.options.onWarning = (message) => warnings.push(message);
-	const observations = observeDirs(rt);
-	const reworkText = "[talk from boss]\nreject: please keep revising";
-	try {
-		const created = await rt.createTask(
-			"w1",
-			"Reassignment order during execution",
-			undefined,
-			undefined,
-			{ isolate: true },
-		);
-		const taskId = created.taskId;
-		await rt.settlePending(5000);
-		const reportBytes = readFileSync(reportFile(fixture.paths, taskId, "w1"));
-		observations.prompts.length = 0;
-		warnings.length = 0;
-		const fence = fenceSyncMemberContext(rt);
-		const talk = rt.reworkTask(
-			"boss",
-			taskId,
-			`Bounce back: ${taskId} please continue revising`,
-		);
-		await fence.entered;
-		// Execution-time window: another foreground reassigns this order to w2 inside the lock (and flips the state back to awaiting review).
-		const beforeText = readTaskLedger(fixture.paths).get(
-			taskId,
-		)?.lastReportText;
-		const ledger = readTaskLedger(fixture.paths);
-		const row = expectDefined(
-			ledger.get(taskId),
-			"Precondition: row must exist",
-		);
-		expectDefined(row, "Precondition: row must exist").target = "w2";
-		row.state = "pending_review";
-		writeTaskLedger(fixture.paths, ledger);
-		fence.release();
-		expect(
-			(await talk).ok,
-			"The ledger has not changed at the moment of delivery; this talk must succeed",
-		).toBeTruthy();
-		await rt.settlePending(8000);
-		const finalRow = readTaskLedger(fixture.paths).get(taskId);
-		expect(
-			finalRow?.target,
-			`On-disk ownership must remain w2 written by another instance: ${finalRow?.target}`,
-		).toBe("w2");
-		expect(
-			finalRow?.state,
-			`After revocation must not force the row back to active: ${JSON.stringify({ state: finalRow?.state, target: finalRow?.target })}`,
-		).toBe("pending_review");
-		expect(
-			finalRow?.lastReportText,
-			`After revocation must not write old receipt body: ${JSON.stringify({ before: beforeText, after: finalRow?.lastReportText })}`,
-		).toBe(beforeText);
-		expect(
-			observations.prompts.filter((item) => item.text?.includes(reworkText))
-				.length,
-			`Legacy members must never start this round: ${JSON.stringify(observations.prompts.map((item) => item.text?.slice(0, 20)))}`,
-		).toBe(0);
-		expect(
-			warnings.length,
-			`Must have exactly one warning (not executed/reassigned): ${JSON.stringify(warnings)}`,
-		).toBe(1);
-		expect(
-			expectDefined(
-				warnings[0],
-				"Precondition: warnings[0] must exist",
-			).includes(taskId) &&
-				expectDefined(
-					warnings[0],
-					"Precondition: warnings[0] must exist",
-				).includes("reassigned"),
-			`The warning must include the task id and reason: ${warnings[0]}`,
-		).toBeTruthy();
-		expect(
-			!rt.pending.has(taskId),
-			"This failed round must not re-attach pending",
-		).toBeTruthy();
-		expect(
-			!rt.taskPromises.has(taskId),
-			"This failed round must not re-attach taskPromises",
-		).toBeTruthy();
-		expect(
-			sameBytes(reportBytes, readFileSync(reportFile(fixture.paths, taskId, "w1"))),
-			"Must not write the old report after revocation",
-		).toBeTruthy();
-	} finally {
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
 it("task-ledger-persist/E24e-Normal cancellation (finishTask cancelled) must not raise ownership warning: both early/late skipped go through silent settle", async () => {
 	const fixture = freshGitProject("ledger-cancel-quiet");
 	buildTeam(fixture);
@@ -797,65 +693,6 @@ it("task-ledger-persist/E24b-Backward compatibility: normal createTask and resum
 			observations.prompts.length,
 			`Restore path must actually run one round: ${observations.prompts.length}`,
 		).toBe(1);
-	} finally {
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
-it('task-ledger-persist/E26-Rework authoritative read failure (ledger corrupted): fail closed — zero delivery, ok:false says "was not sent", ledger bytes unchanged', async () => {
-	const fixture = freshProject("ledger-authoritative-read-fail");
-	buildTeam(fixture);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-authoritative-read-fail",
-			deliverToBoss: () => {},
-		}),
-	);
-	stubPool(rt);
-	const observations = observeDirs(rt);
-	const taskId = "t-20261203130000-authoritative-read-fail";
-	try {
-		appendLedger(fixture.paths, [
-			{
-				taskId,
-				target: "m_fix",
-				assigner: "boss",
-				assignerLabel: "boss",
-				text: "Authoritative read failure order",
-				state: "pending_review",
-				reportPath: reportFile(fixture.paths, taskId),
-				createdAt: 5,
-				reportedDone: true,
-			},
-		]);
-		rt.tasks.reloadAssignedTasks();
-		// Truncate the ledger into broken JSON: `reloadAssignedTasks()` reuses the in-memory snapshot, so only an authoritative read notices.
-		const good = readFileSync(fixture.paths.tasks);
-		writeFileSync(fixture.paths.tasks, good.subarray(0, good.length - 40));
-		const broken = ledgerBytes(fixture.paths);
-		observations.inserts.length = 0;
-		const talk = await rt.reworkTask(
-			"boss",
-			taskId,
-			`Bounce back: ${taskId} please continue revising`,
-		);
-		expect(
-			!talk.ok,
-			`Ledger read failure must fail explicitly: ${JSON.stringify(talk)}`,
-		).toBeTruthy();
-		expect(
-			talk.message.includes("was not sent"),
-			`Message must say "was not sent": ${talk.message}`,
-		).toBeTruthy();
-		expect(
-			observations.inserts.length === 0 && observations.prompts.length === 0,
-			`Must not deliver if the authoritative row cannot be read: inserts=${observations.inserts.length} prompts=${observations.prompts.length}`,
-		).toBeTruthy();
-		expect(
-			sameBytes(broken, ledgerBytes(fixture.paths)),
-			"A read failure must not alter the ledger bytes",
-		).toBeTruthy();
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

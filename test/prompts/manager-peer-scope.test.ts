@@ -77,12 +77,12 @@ it("prompts: ordinary department member talkScope matches authorize() for sub-de
 	expect(memberPrompt).toContain("never talk boss directly otherwise");
 });
 
-it("prompts: manager.md and roles.ts document peer talk/create_task scope and direct-superior talk reach", () => {
+it("prompts: manager.md and roles.ts document peer talk/create_wf scope and direct-superior talk reach", () => {
 	const managerPrompt = readFileSync(join(process.cwd(), "src/prompts/manager.md"), "utf8");
 	expect(ROLE_PROMPTS.manager).toBe(managerPrompt.trimEnd());
 	expect(managerPrompt).toContain("**direct members, direct sub-managers, and peers**");
 	expect(managerPrompt).toContain("same-parent colleagues and sibling managers");
-	expect(managerPrompt).toContain("`create_task`/`talk` reach");
+	expect(managerPrompt).toContain("`create_wf`/`talk` reach");
 	expect(managerPrompt).toContain("`talk` also reaches your superior");
 	expect(managerPrompt).not.toContain("`create_task`, `update_task`, `rework_task`, and `talk` target only");
 

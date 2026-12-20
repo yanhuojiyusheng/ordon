@@ -155,7 +155,7 @@ it("deliver tool validation: auto-binds single task, allows omitting optional fi
 	openTasks = [{ taskId: "t-prev", state: "pending_review", deliverableVersion: 1 }];
 	const pendingHijack = await deliverTool.execute("d6", { summary: "Changes Required for another review" }, undefined, undefined, TOOL_CTX);
 	expect(pendingHijack.details).toEqual({ status: "error", ok: false });
-	expect(toolText(pendingHijack)).toContain("pending_review");
+	expect(toolText(pendingHijack)).toContain("awaiting settlement");
 	expect(toolText(pendingHijack)).toContain("t-prev");
 	expect(emitted.length).toBe(emittedBefore);
 
@@ -237,14 +237,6 @@ it("runtime deliver lifecycle: v1 inline receipt (<=1000 chars), rework attaches
 		const taskDetail = rt.getTaskText({ taskId: created.taskId });
 		expect(taskDetail).toContain("Deliverable: v1");
 		expect(taskDetail).toContain(`${created.taskId}.v1.md`);
-
-		// Rework automatically attaches Previous deliverable: v1 (...) in ledger [TASKS] / get_task
-		const rw = await rt.reworkTask("boss", created.taskId, "Also handle trailing backslash escape.");
-		expect(rw.ok).toBe(true);
-		await rt.settlePending(3000);
-		const afterReworkDetail = rt.getTaskText({ taskId: created.taskId });
-		expect(afterReworkDetail).toContain("Previous deliverable: v1 (");
-		expect(afterReworkDetail).toContain(`${created.taskId}.v1.md`);
 
 		// v2 (> 1,000 chars): persisted to .v2.md (v1 untouched!) and receipt shows compact summary + file path
 		bossReceipts.length = 0;
@@ -431,27 +423,7 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 			result: "Feature A implemented.",
 		});
 
-		// Round-2 rework that FAILS without calling deliver: must NOT touch v1.md, and must write failure report to `<taskId>.md`
-		bossReceipts.length = 0;
-		nextRunOutcome = { status: "failed", text: "", error: "compiler crashed in round 2" };
-		const rw = await rt.reworkTask("boss", t1.taskId, "Handle malformed input");
-		expect(rw.ok).toBe(true);
-		await rt.settlePending(3000);
-
-		const fallbackMd = reportFile(paths, t1.taskId, "w1", 1);
-		expect(readFileSync(v1Path, "utf8")).toBe(v1Content);
-		expect(existsSync(fallbackMd)).toBe(true);
-		expect(readFileSync(fallbackMd, "utf8")).toContain("compiler crashed in round 2");
-		const failReceipt = bossReceipts.at(-1) ?? "";
-		expect(failReceipt).toContain(`report ${t1.taskId}.md`);
-		expect(failReceipt).not.toContain(`${t1.taskId}.v1.md`);
-
-		// The merged rework contract clears the previous round's checklist once the rework lands: nothing stale may survive into the archive.
-		const landedReworkRow = readTaskLedger(paths).get(t1.taskId);
-		expect(landedReworkRow?.plan, `a landed rework must drop the previous-round plan: ${JSON.stringify(landedReworkRow?.plan)}`).toBeUndefined();
-		expect(rt.tracker.all().find((status) => status.name === "w1")?.planTotal, "the persisted plan counters must clear with the plan").toBeUndefined();
-
-		// Round two writes its own checklist; only that one may reach the archive below.
+		// Update plan for v2 delivery, deliver v2 cleanly, then finish_task: archives plan to task-history.jsonl and stores project-relative path in facts.json
 		const roundTwoPlan = rt.updatePlan("w1", {
 			taskId: t1.taskId,
 			steps: [
@@ -461,7 +433,6 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		});
 		expect(roundTwoPlan.ok, `the round-two checklist must be accepted: ${roundTwoPlan.message}`).toBe(true);
 
-		// Deliver v2 cleanly, then finish_task: archives plan to task-history.jsonl and stores project-relative path in facts.json
 		delivery.deliverDeliverable(w1, {
 			kind: "deliver",
 			generation: 1,
@@ -526,10 +497,6 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		const t3V1Path = memberDeliverableFile(paths, "w1", t3.taskId, 1, 1);
 		const t3V1Bytes = readFileSync(t3V1Path, "utf8");
 		expect(t3V1Bytes).toContain("Initial v1 payload.");
-
-		const rw3 = await rt.reworkTask("boss", t3.taskId, "Expand changes section beyond 1000 chars");
-		expect(rw3.ok).toBe(true);
-		await rt.settlePending(3000);
 
 		// Fail the v2 write with permissions (EACCES), not by occupying `v2`: an occupied version is now *skipped* for the next free version
 		// instead of surfacing as a failed write, so only a real persistence error may reach the fallback receipt.

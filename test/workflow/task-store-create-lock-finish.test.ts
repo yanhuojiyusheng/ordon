@@ -19,7 +19,6 @@ import {
 } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import {
-	assertTalkDelivered,
 	breakLedgerWrite,
 	buildTeam,
 	doneOutcome,
@@ -30,7 +29,6 @@ import {
 	ledgerBytes,
 	ledgerIds,
 	NO_RETRY,
-	observeDelivery,
 	runSnapshot,
 	runtimeInternals,
 	sameBytes,
@@ -465,133 +463,6 @@ it("task-ledger-persist/C2-Another frontend rejects during finish wait period an
 });
 // ---------------------------------------------------------------- D. real entry points: rework / receipts / roster
 
-it("task-ledger-persist/D1-Lock busy rework: sendTalk explicitly fails (no delivery/no enqueue/no disk change), after release rework truly persists and delivers", async () => {
-	const fixture = freshProject("ledger-rework-busy");
-	buildTeam(fixture);
-	const warnings: string[] = [];
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-rework-busy",
-			deliverToBoss: () => {},
-			onWarning: (message) => warnings.push(message),
-		}),
-	);
-	stubPool(rt);
-	const observations = observeDelivery(rt);
-	const prompts: string[] = [];
-	let runs = 0;
-	rt.pool.runTask = async (_name, prompt) => {
-		runs += 1;
-		prompts.push(prompt);
-		return doneOutcome("Done");
-	};
-	observations.prompts = prompts;
-	const taskId = "t-20261203120000-rework-busy";
-	try {
-		await rt.insert("w1", "Rework lock busy", { taskId });
-		await rt.settlePending(3000);
-		expect(
-			readTaskLedger(fixture.paths).get(taskId)?.state,
-			"Precondition: enter pending_review first",
-		).toBe("pending_review");
-		const runsBefore = runs;
-		const before = ledgerBytes(fixture.paths);
-		const lock = await holdLockElsewhere(fixture.paths);
-		expect(
-			lock.ok,
-			"Precondition: the child process must actually hold the project lock",
-		).toBeTruthy();
-		try {
-			// Real entry: a manager sends it back. The rework activation and the run snapshot must persist in one go; if they cannot, it must fail explicitly.
-			const talk = await rt.reworkTask(
-				"boss",
-				taskId,
-				"Rejected: please add tests",
-			);
-			expect(
-				!talk.ok,
-				`rework must explicitly fail when lock is busy (must not return success while only sending the message): ${JSON.stringify(talk)}`,
-			).toBeTruthy();
-			expect(
-				talk.message.includes(taskId),
-				`The failure message must include taskId: ${talk.message}`,
-			).toBeTruthy();
-			expect(
-				talk.message.includes("ledger was not persisted"),
-				`The failure message must clearly state that the ledger was not persisted: ${talk.message}`,
-			).toBeTruthy();
-			expect(
-				talk.message.includes("was not sent"),
-				`The failure message must clearly state that the message was not sent: ${talk.message}`,
-			).toBeTruthy();
-			expect(
-				!/reason=/.test(talk.message),
-				`must not throw an English reason code at the caller: ${talk.message}`,
-			).toBeTruthy();
-			expect(
-				observations.inserts.length,
-				`When not persisted, not a single message may be delivered: ${JSON.stringify(observations.inserts.map((i) => i.name))}`,
-			).toBe(0);
-			expect(
-				runs,
-				`When not persisted, must not start a rework round: runs ${runsBefore} → ${runs}`,
-			).toBe(runsBefore);
-			expect(
-				!rt.pending.has(taskId),
-				"Must not hold an in-memory pending when not persisted",
-			).toBeTruthy();
-			expect(
-				!rt.concurrentTasks.has(taskId),
-				"Must not occupy a concurrency slot when not persisted",
-			).toBeTruthy();
-			expect(
-				sameBytes(ledgerBytes(fixture.paths), before),
-				"Bytes on disk must remain untouched",
-			).toBeTruthy();
-			expect(
-				readTaskLedger(fixture.paths).get(taskId)?.state,
-				"Status on disk must not be advanced",
-			).toBe("pending_review");
-			expect(
-				rt.assignedTasks.get(taskId)?.state,
-				"Memory must be consistent with disk",
-			).toBe("pending_review");
-		} finally {
-			await lock.release();
-		}
-		// After the lock is released the same rework action really lands on disk, and only then may delivery happen.
-		const again = await rt.reworkTask(
-			"boss",
-			taskId,
-			"Rejected: please add tests (lock already released)",
-		);
-		expect(
-			again.ok,
-			`rejection must succeed after lock release: ${JSON.stringify(again)}`,
-		).toBeTruthy();
-		const ledged = readTaskLedger(fixture.paths).get(taskId);
-		expect(
-			ledged?.state,
-			`Rework must persist as active: ${JSON.stringify(ledged)}`,
-		).toBe("active");
-		expect(ledged?.reportedDone, "Rework must clear reportedDone").not.toBe(
-			true,
-		);
-		expect(
-			typeof ledged?.run?.priorReportKey,
-			`Rework run snapshot must include priorReportKey and be persisted: ${JSON.stringify(ledged?.run)}`,
-		).toBe("string");
-		expect(
-			ledged?.run?.reworkPrompt?.includes("lock already released"),
-			`Rework body must be persisted with the run snapshot: ${JSON.stringify(ledged?.run?.reworkPrompt)}`,
-		).toBe(true);
-		assertTalkDelivered(observations, "Rework after the lock is released");
-	} finally {
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
 it("task-ledger-persist/D2-Lock busy receipt: deliverReport persists without throwing, warning not persisted, disk bytes unchanged, persists after release", async () => {
 	const fixture = freshProject("ledger-report-busy");
 	buildTeam(fixture);

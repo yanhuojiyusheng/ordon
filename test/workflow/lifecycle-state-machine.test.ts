@@ -429,57 +429,7 @@ describe("Cross-module lifecycle composite scenarios", () => {
 		expect(ctrl.rt.formatReadyQueue("boss") ?? "").not.toContain(mgrTask.taskId);
 	});
 
-	it("Scenario 2: task -> plan -> deliver -> rework -> new plan -> duplicate identical rework preserves new plan", async () => {
-		const dir = freshGitRepo("scen2-rework-plan");
-		const ctrl = createControlledRuntime(dir);
-		expect((await ctrl.rt.hire([{ name: "bai", codename: "Bai", role: "worker" }])).ok).toBe(true);
-
-		const created = await ctrl.rt.createTask("bai", "Implement cache guard", "boss", undefined, { isolate: true });
-		const taskId = created.taskId;
-
-		// Round 1: write plan and deliver v1.
-		const p1 = await writePlanViaRpc(ctrl.rt, "bai", taskId, [
-			{ title: "Read source", status: "done" },
-			{ title: "Write patch and deliver", status: "in_progress" },
-		]);
-		expect(p1.ok, p1.text).toBe(true);
-		const del1 = await deliverTaskViaRpc(ctrl.rt, "bai", taskId, "Initial patch");
-		expect(del1.ok, del1.text).toBe(true);
-		// Final step auto-completed on deliver.
-		expect(ctrl.rt.assignedTasks.get(taskId)?.plan?.steps.every((s) => s.status === "done")).toBe(true);
-
-		// Rework #1: clears old round-1 plan and reopens task as active.
-		const reworkText = "Handle null cache entry in edge case";
-		const rw1 = await ctrl.rt.reworkTask("boss", taskId, reworkText);
-		expect(rw1.ok, rw1.message).toBe(true);
-		expect(ctrl.rt.assignedTasks.get(taskId)?.plan, "rework must clear stale round-1 plan").toBeUndefined();
-		expect(ctrl.rt.assignedTasks.get(taskId)?.state).toBe("active");
-
-		// Member writes a brand-new round-2 plan!
-		const round2Steps = [
-			{ title: "Reproduce null entry", status: "done" as const },
-			{ title: "Guard null path", status: "in_progress" as const },
-			{ title: "Add regression test", status: "pending" as const },
-		];
-		const p2 = await writePlanViaRpc(ctrl.rt, "bai", taskId, round2Steps);
-		expect(p2.ok, p2.text).toBe(true);
-		expect(ctrl.rt.assignedTasks.get(taskId)?.plan?.steps.map((s) => s.title)).toEqual(round2Steps.map((s) => s.title));
-
-		// Replay the EXACT SAME rework text (e.g. model retry / duplicate command) -> MUST preserve the round-2 plan!
-		const rwDup = await ctrl.rt.reworkTask("boss", taskId, reworkText);
-		expect(rwDup.ok, rwDup.message).toBe(true);
-		const preserved = ctrl.rt.assignedTasks.get(taskId)?.plan;
-		expect(preserved, "duplicate identical rework must NEVER delete the new round-2 plan").toBeDefined();
-		expect(preserved!.steps.map((s) => s.title)).toEqual(round2Steps.map((s) => s.title));
-		expect(preserved!.steps.map((s) => s.status)).toEqual(["done", "in_progress", "pending"]);
-
-		// Cold restart must also retain the exact round-2 plan.
-		await ctrl.restart();
-		const afterRestart = ctrl.rt.assignedTasks.get(taskId)?.plan;
-		expect(afterRestart?.steps.map((s) => s.title)).toEqual(round2Steps.map((s) => s.title));
-	});
-
-	it("Scenario 3: delivered & frozen worktree stays frozen across ordinary talk and only unfreezes on rework_task", async () => {
+	it("Scenario 3: delivered & frozen worktree stays frozen across ordinary talk and refuses scratch creation", async () => {
 		const dir = freshGitRepo("scen3-frozen-talk");
 		const ctrl = createControlledRuntime(dir, { holdTurns: true });
 		expect((await ctrl.rt.hire([{ name: "yan", codename: "Yan", role: "worker" }])).ok).toBe(true);
@@ -517,18 +467,6 @@ describe("Cross-module lifecycle composite scenarios", () => {
 		});
 		expect(scratchAttempt.ok, "frozen member must not create scratch worktree after talk").toBe(false);
 		expect(scratchAttempt.text).toMatch(/delivered|pending_review|awaiting review/i);
-
-		// Explicit rework_task MUST unfreeze the task back to active.
-		const rw = await ctrl.rt.reworkTask("boss", taskId, "Rename h to helperValue");
-		expect(rw.ok, rw.message).toBe(true);
-		expect(ctrl.rt.assignedTasks.get(taskId)?.state).toBe("active");
-		expect(ctrl.rt.assignedTasks.get(taskId)?.reportedDone).not.toBe(true);
-		const editAfterRework = checkWorktreeToolCall(
-			{ toolName: "edit", input: { path: "src/helper.ts" } },
-			wt!.path,
-			{ isolated: true, repoRoot: dir, role: "worker", deliveredFrozen: false },
-		);
-		expect(editAfterRework, "edit must be allowed once rework unfreezes the worktree").toBeUndefined();
 	});
 
 	it("Scenario 4: duplicate & concurrent finish_task(merge: true) never double-merges or double-counts history/profiles", async () => {
@@ -928,43 +866,6 @@ describe("Model-driven randomized cross-module state machine", () => {
 					const res = await sut.rt.sendTalk(task.owner, task.target, `Status ping on ${task.taskId}`, task.taskId);
 					expect(res.ok, res.message).toBe(true);
 					return `${task.owner}->${task.target}(${task.taskId})`;
-				},
-			},
-			{
-				name: "rework_task",
-				weight: 3,
-				canRun: (m) =>
-					!m.paused && [...m.tasks.values()].some((t) => t.state === "pending_review" && t.reworkCount < 2),
-				async run(m, sut, rng) {
-					const pending = [...m.tasks.values()].filter((t) => t.state === "pending_review" && t.reworkCount < 2);
-					const task = rng.pick(pending);
-					const note = `Fix round ${task.reworkCount + 1} issue on ${task.taskId}`;
-					const res = await sut.rt.reworkTask(task.owner, task.taskId, note);
-					expect(res.ok, res.message).toBe(true);
-					task.state = "active";
-					task.reworkCount += 1;
-					task.lastReworkText = note;
-					task.expectedPlanTitles = undefined;
-					return `${task.taskId}:rw#${task.reworkCount}`;
-				},
-			},
-			{
-				name: "rework_duplicate_preserves_plan",
-				weight: 3,
-				canRun: (m) =>
-					!m.paused &&
-					[...m.tasks.values()].some(
-						(t) => t.state === "active" && Boolean(t.lastReworkText) && Boolean(t.expectedPlanTitles?.length),
-					),
-				async run(m, sut, rng) {
-					const eligible = [...m.tasks.values()].filter(
-						(t) => t.state === "active" && Boolean(t.lastReworkText) && Boolean(t.expectedPlanTitles?.length),
-					);
-					const task = rng.pick(eligible);
-					const res = await sut.rt.reworkTask(task.owner, task.taskId, task.lastReworkText!);
-					expect(res.ok, res.message).toBe(true);
-					// Model expects `task.expectedPlanTitles` to stay INTACT!
-					return `${task.taskId}:dup-rw`;
 				},
 			},
 			{

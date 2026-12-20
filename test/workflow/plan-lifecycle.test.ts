@@ -29,7 +29,7 @@ import {
 
 /** The old `.mjs` domain drove the extension and tools with hand-written fake objects; only the structural types were relaxed during migration — assertions and case titles never are. */
 type Handler = (...args: unknown[]) => unknown;
-type ToolResult = { isError?: boolean; content: Array<{ text?: string }>; details?: { taskId?: string; target?: string } };
+type ToolResult = { isError?: boolean; content: Array<{ text?: string }>; details?: { taskId?: string; wfId?: string; target?: string; isBossRoot?: boolean } };
 type ToolLike = { name: string; parameters: { properties: Record<string, unknown> }; execute: (...args: unknown[]) => Promise<ToolResult> };
 const asApi = (api: object): ExtensionAPI => api as unknown as ExtensionAPI;
 const asCtx = (ctx: object): ExtensionContext => ctx as unknown as ExtensionContext;
@@ -59,7 +59,7 @@ it("M4: validate before writing — an invalid plan input never pollutes the led
 				{ title: "step two", status: "pending" },
 			],
 		});
-		expect(!noRoot.ok && /No active root task/.test(noRoot.message), `it must be rejected when there is no root task: ${JSON.stringify(noRoot)}`).toBeTruthy();
+		expect(!noRoot.ok && /No active root workflow/.test(noRoot.message), `it must be rejected when there is no root task: ${JSON.stringify(noRoot)}`).toBeTruthy();
 
 		const rootTask = await runtime.createTask("boss", "rebuild the plan system", undefined, undefined, {
 			files: ["src/workflow/task-plan.ts"],
@@ -237,7 +237,7 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 	};
 	install(asApi(fakePi));
 	expect(!handlers.has("tool:propose_plan") && !handlers.has("tool:finish"), "the propose_plan and finish tools are completely removed").toBeTruthy();
-	expect(handlers.has("tool:plan") && handlers.has("tool:update_task"), "the plan and update_task tools must be registered").toBeTruthy();
+	expect(handlers.has("tool:plan") && handlers.has("tool:update_wf"), "the plan and update_wf tools must be registered").toBeTruthy();
 
 	const dir = mkdtempSync(join(tmpdir(), "steward-ext-plan-"));
 	const paths = stewardPaths(dir);
@@ -263,14 +263,14 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
 		await hook(handlers, "cmd:steward")("start login refactor", ctx);
 
-		const createTaskTool = asTool(hook(handlers, "tool:create_task"));
+		const createWfTool = asTool(hook(handlers, "tool:create_wf"));
 		const planTool = asTool(hook(handlers, "tool:plan"));
-		const updateTaskTool = asTool(hook(handlers, "tool:update_task"));
-		const finishTaskTool = asTool(hook(handlers, "tool:finish_task"));
+		const updateWfTool = asTool(hook(handlers, "tool:update_wf"));
+		const finishWfTool = asTool(hook(handlers, "tool:finish_wf"));
 
-		const created = await createTaskTool.execute("c1", { target: "boss", goal: "complete login refactor v1", verify: "pnpm unit" }, undefined, undefined, ctx);
-		expect(!created.isError && created.details?.target === "boss", `the Boss-created root task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
-		const rootId = String(created.details?.taskId);
+		const created = await createWfTool.execute("c1", { target: "boss", goal: "complete login refactor v1", options: { verify: "pnpm unit" } }, undefined, undefined, ctx);
+		expect(!created.isError && created.details?.isBossRoot === true, `the Boss-created root workflow must succeed: ${JSON.stringify(created)}`).toBeTruthy();
+		const rootId = String(created.details?.wfId);
 
 		const planned = await planTool.execute("p1", {
 			note: "fix backend auth first",
@@ -282,8 +282,8 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 		}, undefined, undefined, ctx);
 		expect(!planned.isError && planned.content[0]?.text === "Plan updated", `the plan tool must return the zero-token constant receipt: ${JSON.stringify(planned)}`).toBeTruthy();
 
-		const patched = await updateTaskTool.execute("u1", { taskId: rootId, goal: "complete login refactor v2 (with SSO)" }, undefined, undefined, ctx);
-		expect(!patched.isError && /updated/.test(patched.content[0]?.text ?? ""), `update_task must amend the root task: ${JSON.stringify(patched)}`).toBeTruthy();
+		const patched = await updateWfTool.execute("u1", { wfId: rootId, goal: "complete login refactor v2 (with SSO)" }, undefined, undefined, ctx);
+		expect(!patched.isError && /updated/.test(patched.content[0]?.text ?? ""), `update_wf must amend the root workflow: ${JSON.stringify(patched)}`).toBeTruthy();
 
 		// Trigger a session reload: neither the root task nor the step tree is lost
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
@@ -292,8 +292,8 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 		await hook(handlers, "cmd:steward")("plan --plain", ctx);
 		expect(notes[0]?.includes("complete login refactor v2 (with SSO)") && notes[0]?.includes("1/3 steps · fix backend auth first"), `after reload the updated root task title and plan tree must be kept: \n${notes[0]}`).toBeTruthy();
 
-		const finished = await finishTaskTool.execute("f1", { taskId: rootId, outcome: "done" }, undefined, undefined, ctx);
-		expect(!finished.isError, `finish_task must be able to close its own root task: ${JSON.stringify(finished)}`).toBeTruthy();
+		const finished = await finishWfTool.execute("f1", { wfId: rootId, outcome: "done" }, undefined, undefined, ctx);
+		expect(!finished.isError, `finish_wf must be able to close its own root workflow: ${JSON.stringify(finished)}`).toBeTruthy();
 	} finally {
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);
 		rmSync(dir, { recursive: true, force: true });
@@ -401,21 +401,21 @@ it("real extension hooks: with two root tasks a plan without taskId follows [TAS
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
 		await hook(handlers, "cmd:steward")("start multi-root ordering", ctx);
-		const create = asTool(hook(handlers, "tool:create_task"));
+		const create = asTool(hook(handlers, "tool:create_wf"));
 		const plan = asTool(hook(handlers, "tool:plan"));
-		const finish = asTool(hook(handlers, "tool:finish_task"));
+		const finish = asTool(hook(handlers, "tool:finish_wf"));
 		const a = await create.execute("c1", { target: "boss", goal: "root task A: login refactor" }, undefined, undefined, ctx);
 		const b = await create.execute("c2", { target: "boss", goal: "root task B: export refactor" }, undefined, undefined, ctx);
-		const idA = a.details?.taskId ?? "";
-		const idB = b.details?.taskId ?? "";
-		expect(idA && idB && idA !== idB, `both root tasks must be created: ${JSON.stringify([a.details, b.details])}`).toBeTruthy();
+		const idA = String(a.details?.wfId ?? "");
+		const idB = String(b.details?.wfId ?? "");
+		expect(idA && idB && idA !== idB, `both root workflows must be created: ${JSON.stringify([a.details, b.details])}`).toBeTruthy();
 
 		const p1 = await plan.execute("p1", { steps: steps("A") }, undefined, undefined, ctx);
 		expect(!p1.isError && p1.details?.taskId === idA, `a plan without taskId must land on Current(A) inside the block: ${JSON.stringify(p1.details)}`).toBeTruthy();
 		const block1 = await liveBlock();
 		expect(block1.includes(`Current: ${idA}`) && block1.includes("A-locate") && !block1.includes("B-"), `the status block must show A as Current and carry only its steps: \n${block1}`).toBeTruthy();
 
-		const closed = await finish.execute("f1", { taskId: idA, outcome: "done" }, undefined, undefined, ctx);
+		const closed = await finish.execute("f1", { wfId: idA, outcome: "done" }, undefined, undefined, ctx);
 		expect(!closed.isError, `closing A must succeed: ${JSON.stringify(closed)}`).toBeTruthy();
 		const p2 = await plan.execute("p2", { steps: steps("B") }, undefined, undefined, ctx);
 		expect(!p2.isError && p2.details?.taskId === idB, `after closing A a plan without taskId must switch to B: ${JSON.stringify(p2.details)}`).toBeTruthy();
@@ -471,15 +471,15 @@ it("real extension hooks: create_task → reload → update_task changing only g
 	try {
 		await hook(handlers, "session_start")({ type: "session_start", reason: "startup" }, ctx);
 		await hook(handlers, "cmd:steward")("start contract integrity check", ctx);
-		const created = await asTool(hook(handlers, "tool:create_task")).execute(
+		const created = await asTool(hook(handlers, "tool:create_wf")).execute(
 			"c1",
 			{ target: "boss", goal: "migrate the export pipeline", files, options: { context } },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!created.isError, `create_task must succeed: ${JSON.stringify(created)}`).toBeTruthy();
-		const rootId = String(created.details?.taskId);
+		expect(!created.isError, `create_wf must succeed: ${JSON.stringify(created)}`).toBeTruthy();
+		const rootId = String(created.details?.wfId);
 		const createdRec = ledgerRecord(rootId);
 		expect(JSON.stringify(createdRec?.brief), `a new ticket must persist the structured contract (goal verbatim): ${JSON.stringify(createdRec?.brief)}`).toBe(JSON.stringify({ goal: "migrate the export pipeline", files, context }));
 
@@ -488,14 +488,14 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
 		expect(JSON.stringify(ledgerRecord(rootId)?.brief?.files), "a reload must not lose the structured contract").toBe(JSON.stringify(files));
 
-		const updated = await asTool(hook(handlers, "tool:update_task")).execute(
+		const updated = await asTool(hook(handlers, "tool:update_wf")).execute(
 			"u1",
-			{ taskId: rootId, goal: "migrate the export pipeline v2" },
+			{ wfId: rootId, goal: "migrate the export pipeline v2" },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!updated.isError && /updated/.test(updated.content[0]?.text ?? ""), `update_task must succeed: ${JSON.stringify(updated)}`).toBeTruthy();
+		expect(!updated.isError && /updated/.test(updated.content[0]?.text ?? ""), `update_wf must succeed: ${JSON.stringify(updated)}`).toBeTruthy();
 		const merged = ledgerRecord(rootId);
 		expect(merged.text.startsWith("migrate the export pipeline v2\n"), `changing only goal: \n${merged.text}`).toBeTruthy();
 		expect(JSON.stringify(merged.brief?.files), `file names containing \"comma+space\" must not be split: ${JSON.stringify(merged.brief?.files)}`).toBe(JSON.stringify(files));
@@ -509,27 +509,27 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		// goal carries its own newlines + a `- verify:`-style line and no optional entry at all: body parsing stops at the first line,
 		// so when context is changed locally the goal must be preserved wholesale (which is why goal is part of the structured contract).
 		const trickyGoal = "migrate the export pipeline (in two steps)\n- verify: check the export samples by hand";
-		const tricky = await asTool(hook(handlers, "tool:create_task")).execute(
+		const tricky = await asTool(hook(handlers, "tool:create_wf")).execute(
 			"c2",
 			{ target: "boss", goal: trickyGoal },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!tricky.isError, `a create_task without optional fields must also succeed: ${JSON.stringify(tricky)}`).toBeTruthy();
-		const trickyId = String(tricky.details?.taskId);
+		expect(!tricky.isError, `a create_wf without optional fields must also succeed: ${JSON.stringify(tricky)}`).toBeTruthy();
+		const trickyId = String(tricky.details?.wfId);
 		const trickyCreated = ledgerRecord(trickyId);
 		expect(trickyCreated?.brief?.goal, `a ticket without optional fields must still persist the goal verbatim: ${JSON.stringify(trickyCreated?.brief)}`).toBe(trickyGoal);
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown", reason: "reload" }, ctx);
 		await hook(handlers, "session_start")({ type: "session_start", reason: "reload" }, ctx);
-		const trickyUpdated = await asTool(hook(handlers, "tool:update_task")).execute(
+		const trickyUpdated = await asTool(hook(handlers, "tool:update_wf")).execute(
 			"u2",
-			{ taskId: trickyId, context: "add one background note" },
+			{ wfId: trickyId, context: "add one background note" },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(!trickyUpdated.isError, `update_task must succeed: ${JSON.stringify(trickyUpdated)}`).toBeTruthy();
+		expect(!trickyUpdated.isError, `update_wf must succeed: ${JSON.stringify(trickyUpdated)}`).toBeTruthy();
 		const trickyRec = ledgerRecord(trickyId);
 		expect(trickyRec.text.startsWith(`${trickyGoal}\n`), `changing only context must not truncate the goal newline or field-style lines: \n${trickyRec.text}`).toBeTruthy();
 		expect(trickyRec.brief?.goal === trickyGoal && trickyRec.brief?.context === "add one background note", "the contract must keep both the goal and the new field").toBeTruthy();
@@ -543,7 +543,7 @@ it("worker with several active plans: reactivation outside git is reachable, an 
 	const dir = mkdtempSync(join(tmpdir(), "steward-worker-plan-probe-"));
 	const paths = stewardPaths(dir);
 	const team = loadTeam(paths);
-	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "reviewer", department: "docs" }]);
 	saveTeam(paths, team);
 	const rt = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
 	rt.pool.insert = async () => "";
@@ -553,21 +553,18 @@ it("worker with several active plans: reactivation outside git is reachable, an 
 	let calls = 0;
 	rt.pool.runTask = async () => {
 		calls += 1;
-		if (calls === 1) return { status: "done", text: "done" };
-		entered.resolve();
+		if (calls === 1) entered.resolve();
 		await hold.promise;
 		return { status: "failed", text: "" };
 	};
 	try {
 		const b = await rt.createTask("w1", "task B");
-		await rt.settlePending(3000);
-		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === b.taskId)?.state, "B must await acceptance").toBe("pending_review");
-		const a = await rt.createTask("w1", "task A");
 		await entered.promise;
+		const a = await rt.createTask("w1", "task A");
 		const upd = await rt.updateTask("boss", b.taskId, { goal: "amend B" });
-		expect(upd.ok, `the update must succeed: ${JSON.stringify(upd)}`).toBeTruthy();
+		expect(upd.ok, `in-flight update on active task B must succeed: ${JSON.stringify(upd)}`).toBeTruthy();
 		const states = rt.assignedTasksOf("w1").filter((r) => r.taskId === a.taskId || r.taskId === b.taskId).map((r) => r.state);
-		expect(states.filter((state) => state === "active").length, `reactivation outside git must yield two active tasks: ${states.join(",")}`).toBe(2);
+		expect(states.filter((state) => state === "active").length, `concurrent non-writing tasks must yield two active tasks: ${states.join(",")}`).toBe(2);
 
 		const { createMemberPlanTool } = __load2;
 		const emitted: Array<{ taskId?: string }> = [];
@@ -578,7 +575,7 @@ it("worker with several active plans: reactivation outside git is reachable, an 
 				emitted.push(event as { taskId?: string });
 				return true;
 			},
-			"worker",
+			"reviewer",
 		));
 		expect("taskId" in tool.parameters.properties, "with several active tasks the plan tool must expose an optional taskId").toBeTruthy();
 

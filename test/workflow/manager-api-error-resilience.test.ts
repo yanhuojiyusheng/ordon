@@ -82,7 +82,8 @@ it("manager-api-error: manager coordination task stays active on cyber_policy / 
 
 			const receipt = bossReceipts.find((r) => r.includes(mgrTask.taskId)) ?? "";
 			expect(receipt).toContain("stayed active");
-			expect(receipt).toContain("without rework_task");
+			expect(receipt).toContain("resume Wade directly");
+			expect(receipt).toContain(`finish_wf({ wfId: "${mgrTask.taskId}", outcome: "cancelled" })`);
 
 			const failedMetrics = readTaskMetrics(paths).filter((m) => m.taskId === mgrTask.taskId);
 			expect(failedMetrics.length).toBe(1);

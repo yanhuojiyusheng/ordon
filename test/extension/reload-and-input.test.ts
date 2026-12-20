@@ -461,8 +461,8 @@ it("P1 regression: boss-buffer is only cleared after a successful delivery to av
 		};
 		notifies.length = 0;
 		await commands.get("steward")?.handler("team switch alpha", ctxBranch);
-		const alphaTasks = (await tools.get("get_task")?.execute("gt-1", {}, undefined, undefined, ctxBranch)) as { content: Array<{ text: string }> };
-		const alphaText = must(alphaTasks.content[0], "get_task should return the body").text;
+		const alphaTasks = (await tools.get("get_wf")?.execute("gt-1", {}, undefined, undefined, ctxBranch)) as { content: Array<{ text: string }> };
+		const alphaText = must(alphaTasks.content[0], "get_wf should return the body").text;
 		expect(alphaText.includes("Alpha team goal"), `after switchTeam the target team alpha's PlanEntry should be restored: ${alphaText}`).toBeTruthy();
 
 		await hookOf(handlers, "session_shutdown")({ reason: "exit" }, ctxBranch);

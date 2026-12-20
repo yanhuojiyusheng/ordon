@@ -307,16 +307,9 @@ it("E2E runtime attribution: Explorer independent acceptance + followUpOf adopti
 	expect(qingView).toContain("adopted: 1/2");
 	expect(qingView).toContain("reset cost:");
 
-	// 2) Manager dispatches, reworks, and resolves a subordinate task, and another subordinate escalates critically to boss.
+	// 2) Manager dispatches and resolves a subordinate task, and the subordinate escalates critically to boss.
 	const subTask = await rt.createTask("yan", "Build eng module", "mgr");
 	await waitUntil(() => gates.has("yan"), 5_000, "yan start");
-	gates.get("yan")!.resolve({ status: "done", text: "first draft" });
-	await waitUntil(() => rt.assignedTasks.get(subTask.taskId)?.state === "pending_review", 5_000, "yan pending_review");
-
-	gates.delete("yan");
-	const rw = await rt.reworkTask("mgr", subTask.taskId, "Please add boundary test");
-	expect(rw.ok).toBe(true);
-	await waitUntil(() => gates.has("yan"), 5_000, "yan rework start");
 	(rt as unknown as {
 		delivery: {
 			deliverReport: (
@@ -344,15 +337,14 @@ it("E2E runtime attribution: Explorer independent acceptance + followUpOf adopti
 		text: "Blocked by shared infra outage",
 	});
 	gates.get("yan")!.resolve({ status: "done", text: "fixed with tests" });
-	await waitUntil(() => rt.assignedTasks.get(subTask.taskId)?.state === "pending_review", 5_000, "yan pending_review 2");
+	await waitUntil(() => rt.assignedTasks.get(subTask.taskId)?.state === "pending_review", 5_000, "yan pending_review");
 	await rt.finishTask("mgr", subTask.taskId, { outcome: "done" });
 
 	const mgrView = rt.getTaskText({ section: "profiles", member: "mgr" });
 	expect(mgrView).toContain("department leadership:");
 	expect(mgrView).toContain("internal resolution: 1/2");
 	expect(mgrView).toContain("escalated to boss: 1");
-	expect(mgrView).toContain("internal reworks: 1");
-	expect(mgrView).toContain("boss ops saved: 3");
+	expect(mgrView).toContain("boss ops saved: 2");
 });
 
 it("extracts explorer findings from body without double-counting and backfills reviewer/explorer role stats", () => {

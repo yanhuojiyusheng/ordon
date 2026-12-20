@@ -169,14 +169,20 @@ it("task-model/authz: the full create_task / finish_task / talk permission matri
 	try {
 		const { team } = buildSampleTeam(dir);
 
-		// Role tool-set check: every role has talk and get_task, only manager has create_task / finish_task
+		// Role tool-set check: every role has talk and get_wf, only manager has create_wf / update_wf / finish_wf
 		for (const role of ["worker", "reviewer", "manager"] as const) {
 			expect(ROLE_TOOLS[role].includes("talk"), `${role} should have the talk tool`).toBeTruthy();
-			expect(ROLE_TOOLS[role].includes("get_task"), `${role} should have the get_task tool`).toBeTruthy();
+			expect(ROLE_TOOLS[role].includes("get_wf"), `${role} should have the get_wf tool`).toBeTruthy();
 		}
-		expect(ROLE_TOOLS.manager.includes("create_task") && ROLE_TOOLS.manager.includes("finish_task"), "a manager should have create_task and finish_task").toBeTruthy();
+		expect(
+			ROLE_TOOLS.manager.includes("create_wf") && ROLE_TOOLS.manager.includes("update_wf") && ROLE_TOOLS.manager.includes("finish_wf"),
+			"a manager should have create_wf, update_wf, and finish_wf",
+		).toBeTruthy();
 		for (const role of ["worker", "reviewer"] as const) {
-			expect(!ROLE_TOOLS[role].includes("create_task") && !ROLE_TOOLS[role].includes("finish_task"), `${role} must not have create_task / finish_task`).toBeTruthy();
+			expect(
+				!ROLE_TOOLS[role].includes("create_wf") && !ROLE_TOOLS[role].includes("update_wf") && !ROLE_TOOLS[role].includes("finish_wf"),
+				`${role} must not have create_wf / update_wf / finish_wf`,
+			).toBeTruthy();
 		}
 
 		// talk permission: boss -> everyone
@@ -272,12 +278,6 @@ it("task-model/tool-docs: role-specific talk/report descriptions and a worker\'s
 		expect(bossMsgs.some((m) => m.includes("data-corruption risk") && m.includes("manager unreachable and data may be lost")), `the boss should receive the critical escalation: ${JSON.stringify(bossMsgs)}`).toBeTruthy();
 		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("[cc") && m.text.includes("data-corruption risk")), `the department manager should receive the cc: ${JSON.stringify(memberMsgs)}`).toBeTruthy();
 
-		// The manager-side handleMemberReworkTask bridge passes taskId through: a non-existent taskId must be intercepted and answered to the manager
-		memberMsgs.length = 0;
-		handler("m_fix", { kind: "rework_task", requestId: "req-m-rework", generation: 1, taskId: "t-missing-mgr", text: "one more fix" });
-		await new Promise((resolve) => setImmediate(resolve));
-		expect(memberMsgs.some((m) => m.name === "m_fix" && m.text.includes("t-missing-mgr")), `a manager rework_task with a nonexistent taskId should pass through and be blocked: ${JSON.stringify(memberMsgs)}`).toBeTruthy();
-
 		// boss talk: blocked during the empty-team bootstrap, blocked for self-send, blocked when too long, blocked for a cancel signal, error on a delivery exception
 		const emptyDir = mkdtempSync(join(tmpdir(), "steward-talk-empty-"));
 		const emptyRt: TestRuntime = rtOf(new StewardRuntime({ cwd: emptyDir, deliverToBoss: () => {} }));
@@ -352,29 +352,30 @@ it("task-model/lifecycle: cross-department review↔fix collaboration, parallel 
 		const t1 = await runtime.createTask("m_rev", "review the theme-toggle issue and coordinate the fix");
 		await new Promise((resolve) => setImmediate(resolve));
 
-		// 2) Lao Chen cross-department create_task for the fix department manager Lao Zhou (R38)
+		// 2) Lao Chen cross-department create_wf for the fix department manager Lao Zhou (R38)
 		handler("m_rev", {
-			kind: "delegate",
-			requestId: "create_task-1",
+			kind: "create_wf",
+			requestId: "create_wf-1",
 			generation: 1,
 			target: "m_fix",
-			task: "fix the R38 palette cache not rebuilding",
+			goal: "fix the R38 palette cache not rebuilding",
 		});
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await new Promise((resolve) => setTimeout(resolve, 40));
 		const fixTasks = runtime.assignedTasksOf("m_fix");
 		expect(fixTasks.length === 1 && fixTasks[0]!.assigner === "m_rev", `the fix manager should receive the task dispatched by Reed: ${JSON.stringify(fixTasks)}`).toBeTruthy();
 		const t2Id = fixTasks[0]!.taskId;
+		const wf2Id = fixTasks[0]!.workflowId ?? t2Id;
 
-		// 3) AB-BA deadlock prevention: with Lao Zhou also running, Lao Zhou create_tasks back to the running Lao Chen
+		// 3) AB-BA deadlock prevention: with Lao Zhou also running, Lao Zhou create_wfs back to the running Lao Chen
 		// Non-writing roles activate in parallel, never wedged on the serial taskQueues!
 		handler("m_fix", {
-			kind: "delegate",
-			requestId: "create_task-2",
+			kind: "create_wf",
+			requestId: "create_wf-2",
 			generation: 1,
 			target: "m_rev",
-			task: "retest the R38 boundary cases",
+			goal: "retest the R38 boundary cases",
 		});
-		await new Promise((resolve) => setTimeout(resolve, 20));
+		await new Promise((resolve) => setTimeout(resolve, 40));
 		const revTasks = runtime.assignedTasksOf("m_rev");
 		expect(revTasks.length, `the review manager, a non-writing role, should activate both tasks at once instead of queueing, actual: ${revTasks.length}`).toBe(2);
 		expect(inserted.some((m) => m.name === "m_rev" && m.text.includes(`New task ${revTasks[1]!.taskId}`)), `a parallel new task should wake Reed immediately via insert: ${JSON.stringify(inserted)}`).toBeTruthy();
@@ -389,41 +390,23 @@ it("task-model/lifecycle: cross-department review↔fix collaboration, parallel 
 			text: "Conclusion: palette cache fixed\nVerification: pnpm unit passes",
 		});
 		await new Promise((resolve) => setImmediate(resolve));
-		expect(bossMsgs.length, `a submission on a task Reed dispatched must not disturb the boss directly: ${JSON.stringify(bossMsgs)}`).toBe(0);
-		expect(inserted.some((m) => m.name === "m_rev" && m.text.includes(`[report/done from Wade] (task ${t2Id})`) && m.text.includes(`finish_task({ taskId: "${t2Id}" })`)), `Reed should receive the submission report with a finish_task hint: ${JSON.stringify(inserted)}`).toBeTruthy();
-		expect(runtime.memberContextOf("m_fix")!.state.includes("pending_review"), "after submission Wade\'s state block should mark that task pending_review").toBeTruthy();
+		expect(bossMsgs.length, `a submission on a workflow Reed dispatched must not disturb the boss directly: ${JSON.stringify(bossMsgs)}`).toBe(0);
+		// Flush Reed's buffered follow-up receipt (deferred while Reed is running t1)
+		runtime.flushFollowUps("m_rev");
+		expect(
+			inserted.some((m) => m.name === "m_rev" && m.text.includes(wf2Id) && m.text.includes("palette cache fixed")),
+			`Reed should receive the workflow completion receipt for ${wf2Id}: ${JSON.stringify(inserted)}`,
+		).toBeTruthy();
 
-		// 5) Lao Chen first sends it back with rework_task (no settle, wakes Lao Zhou at once)
-		handler("m_rev", {
-			kind: "rework_task",
-			requestId: "rework-1",
-			generation: 1,
-			taskId: t2Id,
-			text: "add a dark-mode toggle assertion",
-		});
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(inserted.some((m) => m.name === "m_fix" && m.text.includes("[rework from Reed]") && m.text.includes("dark-mode toggle assertion")), `Reed\'s rework_task should reach Wade immediately: ${JSON.stringify(inserted)}`).toBeTruthy();
-		expect(runtime.assignedTasksOf("m_fix").some((t) => t.taskId === t2Id && t.state === "active"), "a rework_task rejection should keep the task and reactivate it as active").toBeTruthy();
-
-		// 6) Lao Chen confirms it and calls finish_task t2Id -> removed from Lao Zhou's state block and re-anchored to idle
-		handler("m_rev", {
-			kind: "finish_task",
-			requestId: "finish_task-1",
-			generation: 1,
-			taskId: t2Id,
-			outcome: "done",
-			summary: "R38 fix accepted",
-		});
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		expect(runtime.assignedTasksOf("m_fix").length, "after finish_task, Wade\'s ticket should be removed").toBe(0);
+		// 5) Lao Zhou's step turn ends -> step task auto-closes and state block falls back to idle
+		holdFix.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		expect(runtime.assignedTasksOf("m_fix").length, "after step auto-close, Wade's ticket should be removed").toBe(0);
 		expect(runtime.memberContextOf("m_fix")!.state.includes("No tasks for now; you may stay idle."), `after Wade closes, the state block should fall back to idle: ${runtime.memberContextOf("m_fix")!.state}`).toBeTruthy();
-		expect(said.some((m) => m.name === "m_fix" && m.text.includes(`Task ${t2Id}`) && m.text.includes("was settled by")), `Wade should receive a silent closure notice (pool.say without waking an idle turn): ${JSON.stringify(said)}`).toBeTruthy();
-		expect(!inserted.some((m) => m.name === "m_fix" && m.text.includes(`Task ${t2Id}`) && m.text.includes("was settled by")), `a done closure notice must not wake members via pool.insert: ${JSON.stringify(inserted)}`).toBeTruthy();
 
 		// Clean up the in-flight mock task
 		expect(t1.taskId, "t1 is valid").toBeTruthy();
 		holdRev.resolve();
-		holdFix.resolve();
 		await runtime.settlePending(2000);
 		runtime.stop();
 	} finally {
@@ -442,7 +425,7 @@ it("task-model/fallback: when a member ends its turn without report(done), the f
 
 		const task = await runtime.createTask("w1", "fix a small typo");
 		await runtime.settlePending(2000);
-		expect(bossMsgs.some((m) => m.includes(task.taskId) && m.includes("is not settled yet") && m.includes(`finish_task({ taskId: "${task.taskId}" })`)), `the fallback receipt should prompt the boss to call finish_task: ${JSON.stringify(bossMsgs)}`).toBeTruthy();
+		expect(bossMsgs.some((m) => m.includes(task.taskId) && m.includes("is not settled yet") && m.includes(`finish_wf({ wfId: "${task.taskId}" })`)), `the fallback receipt should prompt the boss to call finish_wf: ${JSON.stringify(bossMsgs)}`).toBeTruthy();
 		const activeTasks = runtime.assignedTasksOf("w1");
 		expect(activeTasks.length === 1 && activeTasks[0]!.state === "pending_review", "after the fallback the task should enter pending_review awaiting its superior").toBeTruthy();
 		const fin = await runtime.finishTask("boss", task.taskId, { outcome: "done" });

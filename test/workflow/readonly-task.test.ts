@@ -12,7 +12,7 @@ import {
 	READONLY_TASK_BASH_BLOCK_REASON,
 	READONLY_TASK_WRITE_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.js";
-import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.js";
+import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.js";
 import { isReadOnlyCommand, sandboxAvailable } from "../../src/workflow/readonly.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { readTaskLedger } from "../../src/workflow/task-store.js";
@@ -103,20 +103,20 @@ it("a sub-department manager dispatching a readOnly: true analysis task: no lazy
 			{ name: "w2", codename: "Bea", role: "worker", department: "Big Domain Squad" },
 		]);
 
-		// Verify the member tool create_task passes the readOnly: true event payload through correctly
+		// Verify the member tool create_wf passes the readOnly: true event payload through correctly
 		const emittedEvents: unknown[] = [];
-		const memberCreateTask = createMemberCreateTaskTool(1, (ev) => {
+		const memberCreateWf = createMemberCreateWfTool(1, (ev) => {
 			emittedEvents.push(ev);
 			return true;
 		});
-		await memberCreateTask.execute(
+		await memberCreateWf.execute(
 			"call-ro-1",
 			{ target: "w1", goal: "read-only research", readOnly: true },
 			undefined,
 			undefined,
 			TOOL_CTX,
 		);
-		expect(emittedEvents[0]).toMatchObject({ kind: "delegate", target: "w1", readOnly: true });
+		expect(emittedEvents[0]).toMatchObject({ kind: "create_wf", target: "w1", readOnly: true });
 
 		// Mutual exclusion: passing readOnly: true together with isolate: true must be rejected
 		await expect(

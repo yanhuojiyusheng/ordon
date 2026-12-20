@@ -43,7 +43,7 @@ import {
 	saveTeam,
 } from "../../src/team/team.ts";
 import type { Member, Team } from "../../src/team/types.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import type { TaskLifecycleState } from "../../src/workflow/inject.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import type { DeliveryController } from "../../src/workflow/runtime-delivery.ts";
@@ -1001,7 +1001,7 @@ export async function readLedgerOnBothSides(
 		onWarning: (message) => warnings.push(message),
 	});
 	stubPool(rt);
-	const bossRes = await createGetTaskTool(() => rt).execute(
+	const bossRes = await createGetWfTool(() => rt).execute(
 		"ledger-boss",
 		{},
 		undefined,
@@ -1156,7 +1156,7 @@ export async function openSnapshotFront(
 	const rt = runtimeInternals(raw);
 	trackRuntime(raw);
 	stubPool(raw);
-	const bossRes = await createGetTaskTool(() => raw).execute(
+	const bossRes = await createGetWfTool(() => raw).execute(
 		"snapshot-boss",
 		{},
 		undefined,

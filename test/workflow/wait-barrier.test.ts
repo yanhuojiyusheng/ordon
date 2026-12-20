@@ -1673,17 +1673,17 @@ it("urgent routing and the Boss delivery/wait state machine: urgent passes throu
 		};
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
-			// Create an in-flight member task via create_task, then call wait within the current turn
-			const createTaskTool = tools.get("create_task");
+			// Create an in-flight member workflow via create_wf, then call wait within the current turn
+			const createWfTool = tools.get("create_wf");
 			const waitTool = tools.get("wait");
 			// Trigger runtime lazy initialization and call wait (simulating a boss with a talk awaiting reply; use talk/report or verify directly that wait does not switch to waiting early)
 			expect(
-				waitTool && createTaskTool,
-				"the wait and create_task tools must be registered",
+				waitTool && createWfTool,
+				"the wait and create_wf tools must be registered",
 			).toBeTruthy();
 			// Make bossAwaitingReply = true via talk (no real rack needed; only verifying the state machine does not switch to waiting early)
-			const getTaskTool = tools.get("get_task")!;
-			await getTaskTool.execute!("gt1", {}, undefined, undefined, ctx);
+			const getWfTool = tools.get("get_wf")!;
+			await getWfTool.execute!("gt1", {}, undefined, undefined, ctx);
 			// Fire agent_settled directly (without bossWait it should set idle and raise no error)
 			await emitHook("agent_settled", { aborted: false });
 		} finally {
@@ -1787,7 +1787,7 @@ it("P0 regression: agent_settled does not go waiting early while the buffer hold
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
 			// Trigger runtime creation, mark bossAwaitingReply, then call wait to attach bossWait
-			await tools.get("get_task").execute("gt", {}, undefined, undefined, ctx);
+			await tools.get("get_wf").execute("gt", {}, undefined, undefined, ctx);
 			await emitHook("tool_execution_end", {
 				toolName: "talk",
 				isError: false,

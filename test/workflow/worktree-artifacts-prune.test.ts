@@ -631,30 +631,6 @@ it("worktree: execution claims (run / worktreeClaim) uniformly block merge/drop/
 		expect(mergedOrphan.ok, `after releasing the ownerless claim merge must be allowed: ${mergedOrphan.message}`).toBeTruthy();
 		expect(!existsSync(wtOrphanClaim.path), "after a successful merge the orphan directory should be finished off").toBeTruthy();
 
-		// 1b) Real entry: a rework_task without sessionId must write the dir claim (not merely flip active with no credential).
-		const wtReal = wt.createWorktree({ root: dir, taskId: "t-claim-real" });
-		seedCommit(wtReal);
-		const rptReal = __load1.reportFile(paths, "t-claim-real", "w1");
-		writeRows(row("t-claim-real", { state: "pending_review", reportPath: rptReal }));
-		mkdirSync(dirname(rptReal), { recursive: true });
-		writeFileSync(rptReal, "- status: done\n- member: w1\n");
-		const reworked = await runtime.reworkTask("boss", "t-claim-real", "continue fixing: add the evidence");
-		expect(reworked.ok, `a rework without sessionId should register for real: ${JSON.stringify(reworked)}`).toBeTruthy();
-		const realRec = readRow("t-claim-real");
-		expect(realRec?.state === "active" && realRec.run === undefined, `a rework without sessionId must not leave a run snapshot behind: ${JSON.stringify(realRec?.run)}`).toBeTruthy();
-		expect(realRec?.worktreeClaim?.path === wtReal.path && realRec.worktreeClaim.createdAt === wtReal.createdAt, `a rework without sessionId must write the directory claim: ${JSON.stringify(realRec?.worktreeClaim)}`).toBeTruthy();
-		const mergedReal = runtime.mergeWorktree("t-claim-real");
-		expect(!mergedReal.ok && mergedReal.message.includes("not finished yet"), `a claim registered through the real entrypoint must block merge: ${mergedReal.message}`).toBeTruthy();
-		const prunedReal = runtime.pruneWorktrees();
-		expect(!prunedReal.prunedIds.includes("t-claim-real") && existsSync(wtReal.path), `a claim registered through the real entrypoint must block prune: ${JSON.stringify(prunedReal)}`).toBeTruthy();
-		const realCleared = readRow("t-claim-real");
-		journal.clearTaskRun(realCleared);
-		realCleared.state = "pending_review";
-		writeRows(realCleared);
-		const droppedReal = runtime.discardWorktree("t-claim-real", { force: true });
-		expect(droppedReal.ok, `after clearing the claim an explicit force discard should be allowed: ${droppedReal.message}`).toBeTruthy();
-		expect(!existsSync(wtReal.path), "after a successful drop the directory should be gone").toBeTruthy();
-
 		// 2) The queued rows from 82e304c (run.reworkWorktree): the old predicate that only looked at state must neither let them through nor block cleanup forever.
 		const wtQueued = wt.createWorktree({ root: dir, taskId: "t-claim-queued" });
 		seedCommit(wtQueued);

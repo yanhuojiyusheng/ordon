@@ -365,43 +365,33 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 	expect(archivedRev1?.reviewOf).toBe(workerTaskId);
 	expect(archivedRev1?.outcome).toBe("done");
 
-	// Boss receipt points straight to rework_task on workerTaskId, and incremental READY Δ moves workerTaskId to BLOCKED
+	// Boss receipt points straight to create_wf on workerTaskId, and incremental READY Δ moves workerTaskId to BLOCKED
 	const crReceipt = bossPayloads.find((p) => p.includes(rev1TaskId))!;
 	expect(crReceipt).toContain(`review of ${workerTaskId} complete · Changes Required · auto-closed`);
-	expect(crReceipt).toContain(`rework_task({ taskId: "${workerTaskId}"`);
+	expect(crReceipt).toContain(`create_wf({ wfId: "${workerTaskId}"`);
 	expect(crReceipt).toContain("[READY Δ] B:1 · A:0 · R:0");
 	expect(crReceipt).toContain(`+ BLOCKED  ${workerTaskId}`);
 	expect(crReceipt).toContain("changes required by chen: export must be const v = 3");
 	expect(crReceipt).not.toContain("ACCEPT (");
 
-	// Rework workerTaskId -> clears stale verdict, worker submits v2
-	rt.pool.runTask = async (member, text) => {
-		if (member === "w1") {
-			const wtDir = boundDirs.get("w1") ?? dir;
-			writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
-			const fields = {
-				summary: "Updated app.ts to v3",
-				reworkResponse: "Changed v to 3 per Chen's review",
-				verification: "unit pass",
-			};
-			await rt.handleMemberRpc("w1", {
-				kind: "deliver",
-				requestId: "del-w1-v2",
-				generation: 1,
-				taskId: workerTaskId,
-				fields,
-				body: renderDeliverableBody(fields),
-			});
-			return { status: "done", text: "delivered v2" };
-		}
-		capturedReviewPrompts.push(text);
-		const gate = deferred<{ status: "done"; text: string }>();
-		reviewGates.push(gate);
-		return await gate.promise;
+	// Deliver v2 directly (simulating a revised submission) -> clears old v1 Changes Required verdict -> back in ACCEPT
+	const wtDir = boundDirs.get("w1") ?? dir;
+	writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
+	const v2Fields = {
+		summary: "Updated app.ts to v3",
+		reworkResponse: "Bumped version to 3 per review",
+		verification: "unit pass",
 	};
-	const rw = await rt.reworkTask("boss", workerTaskId, "Change v to 3");
-	expect(rw.ok).toBe(true);
-	await rt.settlePending(5_000);
+	const v2Del = await rt.handleMemberRpc("w1", {
+		kind: "deliver",
+		requestId: "del-w1-v2",
+		generation: 1,
+		taskId: workerTaskId,
+		expectedVersion: 2,
+		fields: v2Fields,
+		body: renderDeliverableBody(v2Fields),
+	});
+	expect(v2Del.ok, v2Del.text).toBe(true);
 
 	// After v2 delivery, old v1 Changes Required verdict is gone -> back in ACCEPT
 	const readyV2 = rt.formatReadyQueue("boss")!;
@@ -438,7 +428,7 @@ it("Boss create_task({ reviewOf }) E2E: validates, auto-enriches, tracks REVIEWI
 
 	const accReceipt = bossPayloads.find((p) => p.includes(rev2TaskId))!;
 	expect(accReceipt).toContain(`review of ${workerTaskId} complete · Accepted · auto-closed`);
-	expect(accReceipt).toContain(`finish_task({ taskId: "${workerTaskId}", merge: true })`);
+	expect(accReceipt).toContain(`finish_wf({ wfId: "${workerTaskId}", merge: true })`);
 	expect(rt.formatReadyQueue("boss")).toContain("ACCEPT (1)");
 	expect(rt.formatReadyQueue("boss")).toContain("Review passed (chen)");
 	expect(rt.formatCapacityFooter("boss")).not.toContain("[Hint] Idle reviewer capacity");
@@ -523,32 +513,21 @@ it("Active linked review protects the reviewed version: finish/rework refused, w
 		return id;
 	};
 
-	// Phase A: active review refuses both finish_task(done) and rework_task on the reviewed version.
+	// Phase A: active review refuses finish_task(done) on the reviewed version.
 	const subject1 = await makeSubject("a");
 	const rev1 = await makeReview(subject1, "tc-rev-a");
 	const finishRefused = await rt.finishTask("boss", subject1, { outcome: "done" });
 	expect(finishRefused.ok).toBe(false);
 	expect(finishRefused.message).toContain("Cannot mark task");
 	expect(finishRefused.message).toContain(rev1);
-	expect(finishRefused.message).toContain(`finish_task({ taskId: "${rev1}", outcome: "cancelled" })`);
-	const reworkRefused = await rt.reworkTask("boss", subject1, "Try reworking mid-review");
-	expect(reworkRefused.ok).toBe(false);
-	expect(reworkRefused.message).toContain("Cannot send task");
-	expect(reworkRefused.message).toContain(rev1);
 	expect(rt.assignedTasksOf("w1").find((t) => t.taskId === subject1)?.state).toBe("pending_review");
 	expect(rt.formatReadyQueue("boss")).toContain("REVIEWING (1)");
-	// Cancelling the review restores ACCEPT and makes the subject reworkable again (recovery path).
+	// Cancelling the review restores ACCEPT and lets the subject settle cleanly (recovery path).
 	const cancelRevP = rt.finishTask("boss", rev1, { outcome: "cancelled" });
 	reviewGates[0]!.resolve({ status: "done", text: "reviewer stopped" });
 	const cancelRev = await cancelRevP;
 	expect(cancelRev.ok).toBe(true);
 	expect(rt.formatReadyQueue("boss")).toContain("ACCEPT (1)");
-	w1Hold = deferred();
-	const reworked = await rt.reworkTask("boss", subject1, "Resume after review cancelled");
-	expect(reworked.ok).toBe(true);
-	w1Hold.resolve({ status: "done", text: "rework turn ended" });
-	w1Hold = undefined;
-	await rt.settlePending(5_000);
 	const cancelSubject1 = await rt.finishTask("boss", subject1, { outcome: "cancelled" });
 	expect(cancelSubject1.ok).toBe(true);
 
@@ -670,8 +649,12 @@ it("Manager create_task({ reviewOf }) over member_rpc: enforces scope, updates d
 	saveTeam(rt.paths, rt.team);
 
 	const revGate = deferred<{ status: "done"; text: string }>();
+	let revEntered = false;
 	rt.pool.runTask = async (member) => {
-		if (member === "temp-rev") return await revGate.promise;
+		if (member === "temp-rev") {
+			revEntered = true;
+			return await revGate.promise;
+		}
 		return { status: "done", text: "completed work" };
 	};
 
@@ -680,27 +663,14 @@ it("Manager create_task({ reviewOf }) over member_rpc: enforces scope, updates d
 	await rt.settlePending(5_000);
 
 	// Scope check: manager m1 cannot attach reviewOf to boss's unrelated task
-	const crossRefused = await rt.handleMemberRpc("m1", {
-		kind: "delegate",
-		requestId: "m-cross",
-		generation: 1,
-		target: "temp-rev",
-		task: "",
-		reviewOf: bossOtherTask.taskId,
-	});
-	expect(crossRefused.text).toContain("outside your management scope");
+	await expect(
+		rt.createTask("temp-rev", "", "m1", undefined, { reviewOf: bossOtherTask.taskId }),
+	).rejects.toThrow(/outside your management scope/i);
 
 	// Manager dispatches temporary reviewer via reviewOf (omitting goal)
-	const revRes = await rt.handleMemberRpc("m1", {
-		kind: "delegate",
-		requestId: "m-rev",
-		generation: 1,
-		target: "temp-rev",
-		task: "",
-		reviewOf: subTask.taskId,
-	});
-	expect(revRes.details).toMatchObject({ reviewOf: subTask.taskId });
-	const revTaskId = (revRes.details as unknown as { taskId: string }).taskId;
+	const revRes = await rt.createTask("temp-rev", "", "m1", undefined, { reviewOf: subTask.taskId });
+	const revTaskId = revRes.taskId;
+	await waitFor(() => revEntered);
 
 	// Member-side disk READY reader sees REVIEWING (1) while temp-rev is active
 	const diskReadyDuring = readMemberTasksFromDisk(rt.paths.root, "m1", "manager", undefined, 1, "ready");

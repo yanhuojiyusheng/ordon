@@ -594,12 +594,7 @@ it("E2E Option A reuse & invalidation: Worker bash pass skips redundant host acc
 	gates.get("yu")!.resolve({ status: "done", text: "ok" });
 	await waitUntil(() => readTaskLedger(rt.paths).get(reviewTaskId) === undefined, 5_000, "review auto-close");
 
-	// Now rework and modify a file WITHOUT re-running bash -> fingerprint changes -> cache INVALIDATES!
-	gates.delete("hai");
-	gates.delete("yu");
-	const rw = await rt.reworkTask("boss", task.taskId, "Bump to version 3");
-	expect(rw.ok, rw.message).toBe(true);
-	await waitUntil(() => gates.has("hai"), 5_000, "hai v2");
+	// Now modify a file WITHOUT re-running bash -> fingerprint changes -> cache INVALIDATES!
 	writeFileSync(join(wtDir, "src/store.ts"), "export const version = 3;\n", "utf8");
 
 	// Before delivering, `worktree show` already flags the old pass as STALE!
@@ -617,8 +612,6 @@ it("E2E Option A reuse & invalidation: Worker bash pass skips redundant host acc
 		body: renderDeliverableBody(del2Fields),
 	});
 	expect(del2.ok, del2.text).toBe(true);
-	gates.get("hai")!.resolve({ status: "done", text: "v2" });
-	await waitUntil(() => readTaskLedger(rt.paths).get(task.taskId)?.state === "pending_review", 5_000, "v2 pending_review");
 
 	const fin = await rt.finishTask("boss", task.taskId, { outcome: "done", merge: true });
 	expect(fin.ok, fin.message).toBe(true);

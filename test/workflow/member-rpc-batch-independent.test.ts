@@ -3,7 +3,8 @@ import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.ts";
+import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
@@ -46,7 +47,7 @@ function rpcCallerOf(rt: StewardRuntime): (member: string, payload: MemberRpcPay
 	}).handleMemberRpc.bind(rt);
 }
 
-it("member RPC batch create_task: accepts empty-goal independent: true explorer item and still rejects other empty-goal items", async () => {
+it("member RPC batch create_wf: accepts empty-goal independent: true explorer item and still rejects other empty-goal items", async () => {
 	const dir = initGitRepo("steward-member-batch-independent-");
 	const paths = stewardPaths(dir);
 	mkdirSync(paths.root, { recursive: true });
@@ -71,39 +72,41 @@ it("member RPC batch create_task: accepts empty-goal independent: true explorer 
 		await rt.createTask("m1", "Lead the engineering recovery wave");
 
 		const rpc = rpcCallerOf(rt);
-		const mgrCreate = createMemberCreateTaskTool(1, () => true, (payload) => rpc("m1", payload));
+		const mgrCreate = createMemberCreateWfTool(1, () => true, (payload) => rpc("m1", payload));
 		const ctx = {} as Parameters<typeof mgrCreate.execute>[4];
 
-		const batch = await mgrCreate.execute(
-			"m-ct-batch-independent",
+		// Empty-goal non-independent worker item must be rejected upfront by schema normalizer.
+		const bad = await mgrCreate.execute("m-cw-bad", { items: [{ target: "w1" }] }, undefined, undefined, ctx);
+		expect(bad.isError, textOf(bad)).toBe(true);
+		expect(textOf(bad)).toContain("goal");
+
+		// Empty-goal independent: true explorer item succeeds via create_wf batch!
+		const okRes = await mgrCreate.execute(
+			"m-cw-independent",
 			{
-				tasks: [
-					{ target: "qing", options: { independent: true } },
-					{ target: "w1" },
-				],
+				items: [{ target: "qing", options: { independent: true } }],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
-		const batchText = textOf(batch);
-		expect(batch.isError, batchText).toBe(true);
-		expect(batchText).toContain("Batch create_task: 1/2 succeeded, 1 failed");
-		expect(batchText).toContain("OK Qing · taskId=");
-		expect(batchText).toContain("FAILED w1 · create_task requires a non-empty goal (or reviewOf / options.independent: true).");
+		const okText = textOf(okRes);
+		expect(okRes.isError, okText).not.toBe(true);
+		const wfId = okText.match(/(wf-[a-z0-9-]+)/)?.[1];
+		expect(wfId, okText).toBeTruthy();
 
-		const taskId = batchText.match(/taskId=(t-[a-z0-9-]+)/)?.[1];
-		expect(taskId).toBeTruthy();
+		const stepTaskId = readWorkflowLedger(paths).workflows[wfId!]?.nodes.step?.taskId;
+		expect(stepTaskId).toBeTruthy();
 
-		let rec = readTaskLedger(paths).get(taskId!);
-		let hist = readTaskHistory(paths).find((h) => h.taskId === taskId);
+		let rec = readTaskLedger(paths).get(stepTaskId!);
+		let hist = readTaskHistory(paths).find((h) => h.taskId === stepTaskId);
 		for (let i = 0; i < 40 && !rec && !hist; i += 1) {
 			await new Promise((r) => setTimeout(r, 20));
-			rec = readTaskLedger(paths).get(taskId!);
-			hist = readTaskHistory(paths).find((h) => h.taskId === taskId);
+			rec = readTaskLedger(paths).get(stepTaskId!);
+			hist = readTaskHistory(paths).find((h) => h.taskId === stepTaskId);
 		}
 		const text = rec?.text ?? hist?.text ?? "";
-		expect(text).toContain("Independent fresh-eyes acceptance of Session recovery");
+		expect(text).toContain("[Independent acceptance mode — clean-room verification]");
 		expect(text).toContain(`Original requirement (root ${root.taskId}): Build reliable session recovery across restarts`);
 		expect(text).toContain("no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited");
 		if (rec) {

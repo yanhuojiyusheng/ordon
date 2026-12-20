@@ -226,32 +226,9 @@ it("task-model/p1-3-multi-worktree-rework-target: with multiple isolated tasks o
 		expect(talkInserts.length === 1 && observed.length === 2, "pure talk must not trigger a new rework round").toBeTruthy();
 		expect(rt.assignedTasksOf("w1").every((r) => r.state === "pending_review"), "after pure talk both pending_review tasks should stay pending_review").toBeTruthy();
 
-		// 2) Naming the second task id through reworkTask: only t2 is reactivated and runs inside wt2.
-		const rework = await rt.reworkTask("boss", t2.taskId, "please also write round3.txt");
-		expect(rework.ok, `rework targeting t2 should succeed: ${JSON.stringify(rework)}`).toBeTruthy();
-		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state, "t1 must not be wrongly activated").toBe("pending_review");
-		await rt.settlePending(3000);
-
-		expect(observed.length === 3 && observed[2]!.memberDir === wt2!.path, `rework must switch into wt2, actual: ${JSON.stringify(observed)}`).toBeTruthy();
-		expect(existsSync(join(wt2!.path, "round3.txt")), "the rework change must land in wt2").toBeTruthy();
-		expect(!existsSync(join(wt1!.path, "round3.txt")), "the rework change must never land in wt1").toBeTruthy();
-		expect(!existsSync(join(dir, "round3.txt")), "the rework change must never land in the main directory").toBeTruthy();
-
-		// 3) Verify that a talk with a mismatched taskId is blocked, that reworkTask refuses a nonexistent task, and that explicitly reworking t1 runs it in wt1.
+		// 2) Verify that a talk with a mismatched taskId is blocked.
 		const wrongTarget = await rt.sendTalk("boss", "w2", "quick side question", t1.taskId);
 		expect(!wrongTarget.ok && wrongTarget.message.includes("w1"), `an explicit taskId that does not match the target should be rejected: ${JSON.stringify(wrongTarget)}`).toBeTruthy();
-		const missingId = await rt.reworkTask("boss", "t-missing-999", "rework a nonexistent task");
-		expect(!missingId.ok && missingId.message.includes("t-missing-999"), `a nonexistent or already closed taskId should be rejected: ${JSON.stringify(missingId)}`).toBeTruthy();
-
-		const explicitRework = await rt.reworkTask("boss", t1.taskId, "also write round4.txt");
-		expect(explicitRework.ok, `explicit rework of t1 should succeed: ${JSON.stringify(explicitRework)}`).toBeTruthy();
-		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state, "when t1 is explicitly reworked t2 should stay pending_review").toBe("pending_review");
-		await rt.settlePending(3000);
-		expect(observed.length === 4 &&
-				observed[3]!.memberDir === wt1!.path &&
-				observed[3]!.prompt.includes(t1.taskId) &&
-				observed[3]!.prompt.includes("get_task"), `explicit-taskId rework must switch into wt1, and the start prompt must carry the taskId and a get_task hint: ${JSON.stringify(observed[3])}`).toBeTruthy();
-		expect(existsSync(join(wt1!.path, "round4.txt")) && !existsSync(join(wt2!.path, "round4.txt")), "explicit rework changes must land only in wt1").toBeTruthy();
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -307,115 +284,6 @@ it("task-model/p2-4-cancel-first-concurrent-reviewer: after cancelling the first
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("task-model/p2-5-rework-recovery-restart-and-reload: after an isolated rework is interrupted, both restart and /reload resume it in the original worktree", async () => {
-	// A) Persistent-session restart recovery
-	const dirRestart = initGitRepo("steward-p2-5-restart-");
-	try {
-		buildSampleTeam(dirRestart);
-		const rt1: TestRuntime = rtOf(new StewardRuntime({ cwd: dirRestart, sessionId: "sess-p2-5", deliverToBoss: () => {} }));
-		const enteredRework = deferred<void>();
-		let round = 0;
-		rt1.pool.runTask = async (name, _prompt, _timeout, signal) => {
-			round += 1;
-			const targetDir = rt1.pool.memberDir(name) ?? dirRestart;
-			if (round === 1) {
-				writeFileSync(join(targetDir, "r1.txt"), "v1\n", "utf8");
-				return { status: "done", text: "first round complete" };
-			}
-			enteredRework.resolve();
-			await new Promise<void>((resolve) => {
-				if (signal?.aborted) resolve();
-				else signal?.addEventListener("abort", () => resolve(), { once: true });
-			});
-			return { status: "failed", text: "", error: "interrupted" };
-		};
-
-		const t1 = await rt1.createTask("w1", "isolated task", undefined, undefined, { isolate: true });
-		await rt1.settlePending(3000);
-		const wt1 = rt1.worktreeOf(t1.taskId);
-		expect(wt1 && existsSync(t1.reportPath), "the first round should create a worktree and write a report").toBeTruthy();
-
-		const talked = await rt1.reworkTask("boss", t1.taskId, "please also write r2.txt");
-		expect(talked.ok, `the rework should start: ${talked.message}`).toBeTruthy();
-		await enteredRework.promise;
-		await rt1.stopAndWait();
-
-		// Reopen the same session: the unfinished rework must be recognized and restored to its original worktree.
-		const rt2: TestRuntime = rtOf(new StewardRuntime({ cwd: dirRestart, sessionId: "sess-p2-5", deliverToBoss: () => {} }));
-		const resumedDirs: Array<{ memberDir: string | undefined; prompt: string }> = [];
-		rt2.pool.runTask = async (name, prompt) => {
-			const memberDir = rt2.pool.memberDir(name);
-			resumedDirs.push({ memberDir, prompt });
-			writeFileSync(join(memberDir ?? dirRestart, "r2.txt"), "v2\n", "utf8");
-			return { status: "done", text: "rework complete after restart" };
-		};
-		expect(rt2.hasPausedTasks(), "after restart hasPausedTasks should detect the interrupted isolated rework").toBeTruthy();
-		const resumedCount = rt2.resumeTasks();
-		expect(resumedCount, `after restart 1 rework task should resume, actual ${resumedCount}`).toBe(1);
-		await rt2.settlePending(3000);
-
-		expect(resumedDirs.length === 1 && resumedDirs[0]!.memberDir === wt1!.path, `the resumed rework must run in the original worktree: ${JSON.stringify(resumedDirs)}`).toBeTruthy();
-		expect(existsSync(join(wt1!.path, "r2.txt")) && !existsSync(join(dirRestart, "r2.txt")), "rework changes should land only in wt1").toBeTruthy();
-		expect(rt2.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state, "after recovery it should return to pending_review").toBe("pending_review");
-		expect(rt2.mergeWorktree(t1.taskId).ok, "after the resumed rework completes the worktree should merge normally").toBeTruthy();
-		expect(existsSync(join(dirRestart, "r1.txt")) && existsSync(join(dirRestart, "r2.txt")), "after the merge the main directory should contain both the first-round and rework changes").toBeTruthy();
-		await rt2.stopAndWait();
-	} finally {
-		rmSync(dirRestart, { recursive: true, force: true });
-	}
-
-	// B) One-shot session /reload snapshot recovery (no sessionId)
-	const dirReload = initGitRepo("steward-p2-5-reload-");
-	try {
-		buildSampleTeam(dirReload);
-		const rt3: TestRuntime = rtOf(new StewardRuntime({ cwd: dirReload, deliverToBoss: () => {} }));
-		const enteredRework = deferred<void>();
-		let round = 0;
-		rt3.pool.runTask = async (name, _prompt, _timeout, signal) => {
-			round += 1;
-			const targetDir = rt3.pool.memberDir(name) ?? dirReload;
-			if (round === 1) {
-				writeFileSync(join(targetDir, "r1.txt"), "v1\n", "utf8");
-				return { status: "done", text: "first round complete" };
-			}
-			enteredRework.resolve();
-			await new Promise<void>((resolve) => {
-				if (signal?.aborted) resolve();
-				else signal?.addEventListener("abort", () => resolve(), { once: true });
-			});
-			return { status: "failed", text: "", error: "reloading" };
-		};
-
-		const t2 = await rt3.createTask("w1", "isolated reload task", undefined, undefined, { isolate: true });
-		await rt3.settlePending(3000);
-		const wt2 = rt3.worktreeOf(t2.taskId);
-		const talked = await rt3.reworkTask("boss", t2.taskId, "please also write reload.txt");
-		expect(talked.ok, `the rework should start: ${talked.message}`).toBeTruthy();
-		await enteredRework.promise;
-		const snapshot = rt3.snapshotReloadTasks();
-		expect(snapshot.some((item) => item.taskId === t2.taskId), `the reload snapshot should include the rework task: ${JSON.stringify(snapshot)}`).toBeTruthy();
-		await rt3.stopAndWait();
-
-		const rt4: TestRuntime = rtOf(new StewardRuntime({ cwd: dirReload, deliverToBoss: () => {} }));
-		const reloadDirs: Array<string | undefined> = [];
-		rt4.pool.runTask = async (name) => {
-			const memberDir = rt4.pool.memberDir(name);
-			reloadDirs.push(memberDir);
-			writeFileSync(join(memberDir ?? dirReload, "reload.txt"), "ok\n", "utf8");
-			return { status: "done", text: "rework complete after reload" };
-		};
-		const reloadedCount = rt4.resumeTasks(snapshot);
-		expect(reloadedCount, `/reload should resume 1 rework task, actual ${reloadedCount}`).toBe(1);
-		await rt4.settlePending(3000);
-
-		expect(reloadDirs.length === 1 && reloadDirs[0]! === wt2!.path, `the /reload-resumed rework must run in the original worktree: ${JSON.stringify(reloadDirs)}`).toBeTruthy();
-		expect(existsSync(join(wt2!.path, "reload.txt")) && !existsSync(join(dirReload, "reload.txt")), "/reload rework changes should land only in the original worktree").toBeTruthy();
-		await rt4.stopAndWait();
-	} finally {
-		rmSync(dirReload, { recursive: true, force: true });
 	}
 });
 
@@ -488,11 +356,12 @@ it("task-model/compact-state-and-get-task: compact pure-[SECTION] state blocks, 
 		expect(memberTaskDetail.includes(`[TASK ${t1.taskId}]`) && memberTaskDetail.includes("check the boundary condition")
 				&& memberTaskDetail.includes("- files: src/index.ts:12") && memberTaskDetail.includes("- verify: pnpm unit"), `the single get_task(t1) detail should still carry the full contract fields: \n${memberTaskDetail}`).toBeTruthy();
 
-		// 4b) update_task: revising a pending_review member task reactivates it to active automatically
-		const updatedT1 = await rt.updateTask("boss", t1.taskId, { goal: "add checks for the exception branch", verify: "pnpm check" });
-		expect(updatedT1.ok && updatedT1.reactivated === true, `update_task on a pending_review task should auto-reactivate it: ${JSON.stringify(updatedT1)}`).toBeTruthy();
-		await rt.settlePending(2000);
-		expect(rt.getTaskText({ taskId: t1.taskId }).includes("add checks for the exception branch"), "after update_task the detail should show the new goal").toBeTruthy();
+		// 4b) updateTask: refuses pending_review (directing to create_wf rework) and amends active tasks in place
+		const refusedT1 = await rt.updateTask("boss", t1.taskId, { goal: "add checks for the exception branch", verify: "pnpm check" });
+		expect(!refusedT1.ok && refusedT1.message.includes("create_wf"), `updateTask on pending_review must refuse and direct to create_wf: ${JSON.stringify(refusedT1)}`).toBeTruthy();
+		const updatedRoot = await rt.updateTask("boss", rootTask.taskId, { goal: "add checks for the exception branch", verify: "pnpm check" });
+		expect(updatedRoot.ok, `updateTask on an active task should succeed: ${JSON.stringify(updatedRoot)}`).toBeTruthy();
+		expect(rt.getTaskText({ taskId: rootTask.taskId }).includes("add checks for the exception branch"), "after updateTask the detail should show the new goal").toBeTruthy();
 
 		// 5) Lookup by name (codename): passing a Chinese name straight to writeNotes and fire works
 		const notePath = rt.writeNotes("Ash", "handover note content");

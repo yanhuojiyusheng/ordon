@@ -27,7 +27,6 @@ import type {
 	QueuedTask,
 	ReloadTask,
 	ReportEvent,
-	ReworkTaskResult,
 } from "../../src/workflow/runtime-types.ts";
 import type { WorktreeRecord, WorkingTreeSnapshot } from "../../src/workflow/worktree.ts";
 import { stewardPaths, type StewardPaths } from "../../src/project/paths.ts";
@@ -207,7 +206,6 @@ export interface TestTaskController {
 		options?: Omit<TaskStoreMutateOptions<T>, "closing">,
 	): TaskStoreMutation<T>;
 	queueTask(taskId: string, pending: QueuedTask, reportPath: string, options?: { requireExistingRow?: boolean }): Promise<void>;
-	reworkTask(from: string, taskId: string, text: string, signal?: AbortSignal): Promise<ReworkTaskResult>;
 	reloadAssignedTasks(force?: boolean): void;
 	newPendingTask(target: string, text: string, assigner?: string, sender?: string, isolate?: boolean, files?: string[]): QueuedTask;
 	settleTaskOutcome(input: SettleTaskOutcomeInput): void;

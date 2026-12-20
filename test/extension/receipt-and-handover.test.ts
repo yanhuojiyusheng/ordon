@@ -160,14 +160,26 @@ it("receipt routing: a manager-dispatched job's completion receipt lands in the 
 		toMember.push({ name, text });
 		return "";
 	};
-	// A manager dispatches work (handleDelegate attaches the dispatcher to createTask).
+	// A manager dispatches work via member_rpc create_wf (which attaches assigner m1 to createTask).
 	const sent: Array<{ target: string; assigner?: string }> = [];
-	const originalCreateTask = runtime.createTask.bind(runtime);
-	runtime.createTask = async (target: string, text: string, assigner: string, source: unknown, brief: unknown) => {
+	const originalCreateTask = runtime.createTask.bind(runtime) as (...args: unknown[]) => Promise<unknown>;
+	runtime.createTask = async (
+		target: string,
+		text: string,
+		assigner: string,
+		source: unknown,
+		brief: unknown,
+		actorGen?: unknown,
+		workflowMeta?: unknown,
+	) => {
 		sent.push({ target, assigner });
-		return originalCreateTask(target, text, assigner, source, brief);
+		return originalCreateTask(target, text, assigner, source, brief, actorGen, workflowMeta);
 	};
-	await dev<{ handleDelegate(who: unknown, payload: unknown): Promise<unknown> }>(runtime).handleDelegate({ name: "m1", generation: 1 }, { kind: "delegate", requestId: "create_task-7", target: "w1", task: "update README" });
+	const rpcRes = await dev<{ handleMemberRpc(member: string, payload: unknown): Promise<{ ok: boolean; text: string }> }>(runtime).handleMemberRpc(
+		"m1",
+		{ kind: "create_wf", requestId: "create_wf-7", generation: 1, target: "w1", goal: "update README" },
+	);
+	expect(rpcRes.ok, `manager create_wf should succeed: ${rpcRes.text}`).toBe(true);
 	expect(sent.length === 1 && idx(sent, 0).assigner === "m1", `manager dispatch should carry assigner m1: ${JSON.stringify(sent)}`).toBeTruthy();
 
 	const prompt = await underway.promise;
@@ -180,14 +192,22 @@ it("receipt routing: a manager-dispatched job's completion receipt lands in the 
 		runtime.tracker.tick(checkAt + 5_000);
 		const alerts = toMember.filter((r) => r.name === "m1" && r.text.includes("may be stuck") && r.text.includes(taskId));
 		expect(alerts.length, "when stuck, exactly one message should wake the dispatching manager").toBe(1);
+		await dev<{ handleMemberRpc(member: string, payload: unknown): Promise<{ ok: boolean; text: string }> }>(runtime).handleMemberRpc("w1", {
+			kind: "deliver",
+			requestId: "del-w1-7",
+			generation: 1,
+			taskId,
+			fields: { summary: "finished, one-line diff" },
+			body: "## Summary\n\nfinished, one-line diff",
+		});
 	} finally {
 		completion.resolve({ status: "done", text: "finished, one-line diff" });
 		await runtime.settlePending();
 	}
 	expect(toBoss.length, `manager-dispatched work must not report straight to the boss: ${JSON.stringify(toBoss)}`).toBe(0);
-	const receipt = toMember.find((r) => r.name === "m1" && r.text.startsWith("[reply from Alex]"));
-	expect(receipt, `the receipt should land in the manager session: ${JSON.stringify(toMember)}`).toBeTruthy();
-	expect(/summarize and report to boss/.test(dev<{ text: string }>(receipt).text), "the receipt header should remind the manager to summarize upward, not skip it").toBeTruthy();
+	const receipt = toMember.find((r) => r.name === "m1" && (r.text.includes("[WF DONE]") || r.text.includes("[WF COMPLETED]")));
+	expect(receipt, `the workflow completion receipt should land in the manager session: ${JSON.stringify(toMember)}`).toBeTruthy();
+	expect(dev<{ text: string }>(receipt).text, "the receipt should carry the worker's delivery summary").toContain("finished, one-line diff");
 	runtime.stop();
 	rmSync(dir, { recursive: true, force: true });
 });

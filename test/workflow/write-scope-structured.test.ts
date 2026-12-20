@@ -6,8 +6,8 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { checkWorktreeToolCall } from "../../src/rack/worktree-guard.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.ts";
-import { createUpdateTaskTool } from "../../src/tools/boss/update-task.ts";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
+import { createUpdateWfTool } from "../../src/tools/boss/update-wf.ts";
 import {
 	findOutOfScopePaths,
 	findWriteScopeOverlaps,
@@ -220,8 +220,8 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 			return { status: "done", text: "done" };
 		};
 
-		const createTool = createCreateTaskTool(() => rt);
-		const updateTool = createUpdateTaskTool(() => rt);
+		const createTool = createCreateWfTool(() => rt);
+		const updateTool = createUpdateWfTool(() => rt);
 		const ctx = fakeToolCtx(dir);
 
 		try {
@@ -275,12 +275,12 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 			expect(text3).toContain("[symbol: reworkTask]");
 			expect(text3).toContain("[Same-file parallel (disjoint symbols)]");
 
-			// update_task on w2 moving to a colliding symbol triggers [Potential write overlap].
-			const task2Id = (res2.details as { taskId: string }).taskId;
+			// update_wf on w2 moving to a colliding symbol triggers [Potential write overlap].
+			const wf2Id = (res2.details as { wfId: string }).wfId;
 			const upd = await updateTool.execute(
 				"u1",
 				{
-					taskId: task2Id,
+					wfId: wf2Id,
 					writeScope: ["runtime-tasks.ts#reworkTask"],
 				},
 				undefined,
@@ -306,7 +306,7 @@ describe("structured writeScope: runtime E2E with Boss tools and deliver gate", 
 				ctx,
 			);
 			expect(roErr.isError).toBe(true);
-			expect((roErr.content[0] as { text: string }).text).toMatch(/writeScope.*read-only/i);
+			expect((roErr.content[0] as { text: string }).text).toMatch(/read-only.*writeScope/i);
 		} finally {
 			release();
 			await rt.settlePending(5_000);

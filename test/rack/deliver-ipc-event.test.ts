@@ -347,11 +347,32 @@ it(
 		const agentDir = join(dir, "agent");
 		mkdirSync(agentDir, { recursive: true });
 		const toolResults: string[] = [];
+		let retryTaskId = "";
+		let phase: "initial" | "retry" | "done" = "initial";
 		const stub = await startStubModel(async (request, response) => {
 			const last = await lastMessage(request);
 			if (last.role === "tool") toolResults.push(last.text);
-			const submit = last.role !== "tool" && last.text.includes("SUBMIT-NOW");
-			if (submit)
+			if (last.role !== "tool" && phase === "retry") {
+				phase = "done";
+				sseReply(
+					response,
+					"deliver-ipc-unknown",
+					{
+						tool_calls: [
+							{
+								index: 0,
+								id: "deliver-ipc-unknown-retry-call",
+								type: "function",
+								function: {
+									name: "deliver",
+									arguments: JSON.stringify({ taskId: retryTaskId, summary: "revised ambiguous body" }),
+								},
+							},
+						],
+					},
+					"tool_calls",
+				);
+			} else if (last.role !== "tool" && phase === "initial" && last.text.includes("SUBMIT-NOW")) {
 				sseReply(
 					response,
 					"deliver-ipc-unknown",
@@ -361,13 +382,15 @@ it(
 								index: 0,
 								id: "deliver-ipc-unknown-call",
 								type: "function",
-								function: { name: "deliver", arguments: JSON.stringify({ summary: "ambiguous body", expectedVersion: 1 }) },
+								function: { name: "deliver", arguments: JSON.stringify({ summary: "ambiguous body" }) },
 							},
 						],
 					},
 					"tool_calls",
 				);
-			else sseReply(response, "deliver-ipc-unknown", { content: submit ? "" : "turn complete" }, "stop");
+			} else {
+				sseReply(response, "deliver-ipc-unknown", { content: "turn complete" }, "stop");
+			}
 		});
 		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 		const bossReceipts: string[] = [];
@@ -442,13 +465,14 @@ it(
 				/^[0-9a-f]{64}$/,
 			);
 
-			// A late retry from the *refreshed* view (the member re-syncs and sees v1 committed, so it targets v2) must stay fail-closed: a
-			// v2 without `reworkResponse` is refused, exactly like the "v3 from a stale old request" case the review reproduced — no version is
-			// written and no duplicate of the committed body is appended. A *stale-view* identical retry (same `expectedVersion`, digest match) is
-			// replayed instead; that half is covered by the restarted-host and withheld-reply cases, where the member's view really is stale.
-			const reworked = await rt.reworkTask("boss", created.taskId, "SUBMIT-NOW: hand in the deliverable again");
-			expect(reworked.ok, `the rework dispatch must reach the member: ${JSON.stringify(reworked)}`).toBe(true);
-			await rt.settlePending(60_000);
+			// A late retry from the *refreshed* view with a different body (no `reworkResponse`) must stay fail-closed at the host:
+			// no second version is allocated and no duplicate of the committed body is written. A *stale-view* identical retry
+			// (same `expectedVersion`, digest match) is replayed instead; that half is covered by the restarted-host and withheld-reply cases.
+			retryTaskId = created.taskId;
+			phase = "retry";
+			await rt.settlePending(20_000);
+			const followUp = await rt.sendTalk("boss", "w1", "RETRY-CHANGED: hand in a revised deliverable");
+			expect(followUp.ok, `the follow-up talk must reach the member: ${JSON.stringify(followUp)}`).toBe(true);
 			expect(
 				await until(() => toolResults.some((text) => text.includes("reworkResponse")), 20_000),
 				`a late retry must be refused, not silently re-versioned: ${JSON.stringify(toolResults.slice(-3))}`,

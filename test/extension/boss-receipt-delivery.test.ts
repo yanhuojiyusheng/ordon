@@ -4,7 +4,7 @@ import { expect, it } from "vitest";
 import * as __load7 from "../../src/extension/steward.ts";
 import * as __load6 from "../../src/project/config.ts";
 import * as __load8 from "../../src/project/paths.ts";
-import * as __load4 from "../../src/tools/boss/create-task.ts";
+import * as __load4 from "../../src/tools/boss/create-wf.ts";
 import * as __load0 from "../../src/tools/member/index.ts";
 import * as __load1 from "../../src/tools/member/report.ts";
 import * as __load2 from "../../src/workflow/brief.ts";
@@ -46,8 +46,8 @@ it("M11: a rejected delegation only replies \"submitted\"; management requests c
 	const { createMemberTools } = __load0;
 	const requests: RackEvent[] = [];
 	const inputs = {
-		create_task: { target: "w1", goal: "update the docs" },
-		finish_task: { taskId: "t-1" },
+		create_wf: { target: "w1", goal: "update the docs" },
+		finish_wf: { wfId: "wf-1" },
 		talk: { target: "w1", text: "add a note" },
 		hire: { members: [{ name: "w2" }] },
 		fire: { names: ["w1"] },
@@ -66,9 +66,9 @@ it("M11: a rejected delegation only replies \"submitted\"; management requests c
 		if (tool.name === "hire") {
 			expect(mustOwn(mustOwn(tool.parameters.properties, "members", "hire.members").items.properties, "role", "hire.members.role").enum?.join(), "a manager's hire only exposes staff roles").toBe("worker,reviewer,explorer");
 		}
-		if (tool.name === "create_task") {
+		if (tool.name === "create_wf") {
 			const text = toolText(result, tool.name);
-			expect(text.includes("Submitted to the front-end") && !text.includes("已派给"), "create_task may only confirm the request was submitted").toBeTruthy();
+			expect(text.includes("Submitted to the front-end") && !text.includes("已派给"), "create_wf may only confirm the request was submitted").toBeTruthy();
 		}
 	}
 	const { createReportTool } = __load1;
@@ -120,7 +120,7 @@ it("M11: notes really ride along with the next task (not just persisted)", async
 it("structured delegation: formatTaskBrief composes a compact key-value contract (no steward-map); boss/manager params align and pass through", async () => {
 	const { formatTaskBrief } = __load2;
 	const { buildSharedFact } = __load3;
-	const { createCreateTaskTool } = __load4;
+	const { createCreateWfTool } = __load4;
 	const { createMemberTools } = __load0;
 	const dir = mkdtempSync(join(tmpdir(), "steward-brief-"));
 	try {
@@ -149,17 +149,14 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		});
 		expect(fact.goal, `shared facts should extract only the bare goal, actual: ${fact.goal}`).toBe("add validation");
 
-		const bossCreate = createCreateTaskTool(() => {
+		const bossCreate = createCreateWfTool(() => {
 			throw new Error("unused");
 		});
 		const events: RackEvent[] = [];
-		const createTaskTool = firstTool(toolViews(createMemberTools(["create_task"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {})), "create_task");
-		const sharedKeys = "target,goal,files,writeScope,readOnly,options,tasks";
-		expect(Object.keys(bossCreate.parameters.properties).join(","), `boss create_task fields should match the compact schema: ${Object.keys(bossCreate.parameters.properties)}`).toBe(sharedKeys);
-		expect(Object.keys(createTaskTool.parameters.properties).join(","), `manager create_task fields should match the compact schema: ${Object.keys(createTaskTool.parameters.properties)}`).toBe(sharedKeys);
-		expect(bossCreate.parameters.properties.writeScope.type === "array" && mustOwn(createTaskTool.parameters.properties, "writeScope", "writeScope").type === "array", "writeScope should be a string array").toBeTruthy();
+		const createWfTool = firstTool(toolViews(createMemberTools(["create_wf"], 2, "manager", "core", (event) => { events.push(event); return true; }, () => {})), "create_wf");
+		expect(bossCreate.parameters.properties.writeScope.type === "array" && mustOwn(createWfTool.parameters.properties, "writeScope", "writeScope").type === "array", "writeScope should be a string array").toBeTruthy();
 
-		await createTaskTool.execute("c1", {
+		await createWfTool.execute("c1", {
 			target: "w1",
 			goal: "fix the API",
 			files: ["src/api.ts:1"],
@@ -169,18 +166,20 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 				context: "confirmed the parameter is a string",
 			},
 		}, undefined, undefined, TOOL_CTX);
-		const created = eventOfKind(events[0], "delegate", "manager create_task");
-		expect(created.title === "fix API validation" &&
+		const created = eventOfKind(events[0], "create_wf", "manager create_wf");
+		expect(
+			created.options?.title === "fix API validation" &&
 				created.goal === "fix the API" &&
 				created.files?.[0] === "src/api.ts:1" &&
-				created.writeScope?.[0] === "src/api.ts" &&
-				created.applyDefaults === true, "manager create_task should pass through compact atomic fields (including options.title, writeScope)").toBeTruthy();
-		await createTaskTool.execute("c2", {
+				created.writeScope?.[0] === "src/api.ts",
+			"manager create_wf should pass through compact atomic fields (including options.title, writeScope)",
+		).toBeTruthy();
+		await createWfTool.execute("c2", {
 			target: "w1",
-			goal: "explicit parent task pass-through",
-			options: { parentTaskId: "t-parent-1" },
+			goal: "explicit parent wf pass-through",
+			options: { parentWfId: "wf-parent-1" },
 		}, undefined, undefined, TOOL_CTX);
-		expect(eventOfKind(events[1], "delegate", "the second create_task").parentTaskId, "manager create_task should pass through options.parentTaskId").toBe("t-parent-1");
+		expect(eventOfKind(events[1], "create_wf", "the second create_wf").options?.parentWfId, "manager create_wf should pass through options.parentWfId").toBe("wf-parent-1");
 
 		const team = loadTeam(stewardPaths(dir));
 		hireStaff(team, stewardPaths(dir), [
@@ -197,7 +196,17 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 			return { status: "done", text: "ok" };
 		};
 		runtime.pool.insert = async () => "";
-		await internals(runtime).handleDelegate({ name: "m1", generation: 1 }, eventOfKind(events[0], "delegate", "the manager delegates"));
+		const rpcReply = await runtime.handleMemberRpc("m1", {
+			kind: "create_wf",
+			requestId: created.requestId,
+			generation: 1,
+			target: created.target,
+			goal: created.goal,
+			files: created.files,
+			writeScope: created.writeScope,
+			options: created.options,
+		});
+		expect(rpcReply.ok, rpcReply.text).toBe(true);
 		await runtime.settlePending(1000);
 		expect(sent[0]?.includes("New task "), `a manager delegation should send a compact trigger message: ${sent[0]}`).toBeTruthy();
 		expect(activeW1State.includes("- files: src/api.ts:1") && activeW1State.includes("- writeScope: src/api.ts") && !activeW1State.includes("<steward-map>"), `a manager delegation should deliver the compact contract to the worker state block: ${activeW1State}`).toBeTruthy();

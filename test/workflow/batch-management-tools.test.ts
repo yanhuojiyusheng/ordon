@@ -6,12 +6,13 @@ import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import type { MemberRpcPayload, MemberRpcReply } from "../../src/rack/rack-protocol.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.ts";
-import { createFinishTaskTool } from "../../src/tools/boss/finish-task.ts";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.ts";
+import { createFinishWfTool } from "../../src/tools/boss/finish-wf.ts";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.ts";
-import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.ts";
-import { createMemberFinishTaskTool } from "../../src/tools/member/finish-task.ts";
+import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.ts";
+import { createMemberFinishWfTool } from "../../src/tools/member/finish-wf.ts";
 import { createMemberWorktreeTool } from "../../src/tools/member/worktree.ts";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
 import { trackRuntime } from "../helpers/fixture.ts";
@@ -70,7 +71,7 @@ function rpcCallerOf(rt: StewardRuntime): (member: string, payload: MemberRpcPay
 	}).handleMemberRpc.bind(rt);
 }
 
-it("batch create_task (boss): dispatches multiple tasks serially, surfaces same-batch file overlaps, isolates per-item failures, and validates inputs", async () => {
+it("batch create_wf (boss): dispatches multiple workflows in parallel, isolates invalid combinations, and enforces direct-command gate", async () => {
 	const dir = freshGitRepo("batch-create-boss");
 	try {
 		const paths = stewardPaths(dir);
@@ -90,55 +91,43 @@ it("batch create_task (boss): dispatches multiple tasks serially, surfaces same-
 		stubIdlePool(rt);
 		await rt.createTask("boss", "Root batch goal", "boss", "user");
 
-		const tool = createCreateTaskTool(() => rt);
+		const tool = createCreateWfTool(() => rt);
 		const ctx = {} as Parameters<typeof tool.execute>[4];
 
-		// Input guardrails: mixing tasks + single fields or empty tasks must fail.
+		// Input guardrails: mixing items + single fields or empty items must fail.
 		const mixed = await tool.execute(
 			"ct-mix",
-			{ target: "bai", goal: "x", tasks: [{ target: "yan", goal: "y" }] },
+			{ target: "bai", goal: "x", items: [{ target: "yan", goal: "y" }] },
 			undefined,
 			undefined,
 			ctx,
 		);
 		expect(mixed.isError).toBe(true);
-		expect(textOf(mixed)).toContain("cannot combine tasks");
 
-		const empty = await tool.execute("ct-empty", { tasks: [] }, undefined, undefined, ctx);
+		const empty = await tool.execute("ct-empty", { items: [] }, undefined, undefined, ctx);
 		expect(empty.isError).toBe(true);
 
-		// Batch dispatch with same-batch file overlap warning AND a cross-level blocked item that must not block valid siblings.
-		const res = await tool.execute(
-			"ct-batch",
+		// Cross-level skip to eng-dev inside a batch is refused cleanly without mutating valid siblings.
+		const blocked = await tool.execute(
+			"ct-blocked",
 			{
-				tasks: [
+				items: [
 					{ target: "bai", goal: "Fix approval parser", files: ["a.ts"], readOnly: true },
 					{ target: "eng-dev", goal: "Skip-level forbidden task" },
-					{ target: "yan", goal: "Check a.ts callers", files: ["a.ts"], readOnly: true },
 				],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(res.isError, "partial batch failure must flag isError=true").toBe(true);
-		expect(res.details?.status).toBe("batch");
-		if (res.details?.status === "batch") {
-			expect(res.details.succeeded).toBe(2);
-			expect(res.details.failed).toBe(1);
-			expect(res.details.taskIds).toHaveLength(2);
-		}
-		const out = textOf(res);
-		expect(out).toContain("Batch create_task: 2/3 succeeded, 1 failed");
-		expect(out).toContain("[1] OK Bai");
-		expect(out).toContain("[2] FAILED eng-dev");
-		expect(out).toContain("[3] OK Yan");
+		expect(blocked.isError).toBe(true);
+		expect(textOf(blocked)).toContain("Ada(eng-lead)");
 
-		// Clean all-succeed batch must not set isError.
+		// Clean all-succeed batch launches 2 independent workflows with wfIds.
 		const okBatch = await tool.execute(
 			"ct-ok",
 			{
-				tasks: [
+				items: [
 					{ target: "bai", goal: "Second check", readOnly: true },
 					{ target: "eng-lead", goal: "Coordinate eng", readOnly: true },
 				],
@@ -147,8 +136,8 @@ it("batch create_task (boss): dispatches multiple tasks serially, surfaces same-
 			undefined,
 			ctx,
 		);
-		expect(okBatch.isError).not.toBe(true);
-		expect(textOf(okBatch)).toContain("Batch create_task: 2/2 succeeded");
+		expect(okBatch.isError, textOf(okBatch)).not.toBe(true);
+		expect(okBatch.details?.wfIds).toHaveLength(2);
 		await rt.settlePending();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -427,7 +416,7 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		await rt.settlePending();
 
 		const rpc = rpcCallerOf(rt);
-		const mgrCreate = createMemberCreateTaskTool(1, () => true, (payload) => rpc("m1", payload));
+		const mgrCreate = createMemberCreateWfTool(1, () => true, (payload) => rpc("m1", payload));
 		const mgrWt = createMemberWorktreeTool(1, "manager", () => true, (payload) => rpc("m1", payload));
 		const workerWt = createMemberWorktreeTool(1, "worker", () => true, (payload) => rpc("w1", payload));
 		const ctx = {} as Parameters<typeof mgrCreate.execute>[4];
@@ -436,34 +425,43 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		const initRes = await mgrWt.execute("m-init", { action: "init" }, undefined, undefined, ctx);
 		expect(initRes.isError).not.toBe(true);
 
-		// 2) Manager batch-dispatches w1 & w2 (+ one unauthorized cross-branch qa1 that fails cleanly without blocking siblings).
+		// 2) Manager batch-dispatches w1 & w2 (unauthorized cross-branch qa1 is refused upfront).
+		const badCross = await mgrCreate.execute(
+			"m-ct-cross",
+			{ items: [{ target: "qa1", goal: "Cross-branch forbidden" }] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(badCross.isError).toBe(true);
+
 		const batchDispatch = await mgrCreate.execute(
 			"m-ct-batch",
 			{
-				tasks: [
-					{ target: "w1", goal: "Edit a.ts in eng", isolate: true },
-					{ target: "qa1", goal: "Cross-branch forbidden" },
-					{ target: "w2", goal: "Edit b.ts in eng", isolate: true },
+				items: [
+					{ target: "w1", goal: "Edit a.ts in eng" },
+					{ target: "w2", goal: "Edit b.ts in eng" },
 				],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(batchDispatch.isError).toBe(true);
-		expect(textOf(batchDispatch)).toContain("Batch create_task: 2/3 succeeded, 1 failed");
+		expect(batchDispatch.isError, textOf(batchDispatch)).not.toBe(true);
 
-		const ledger = readTaskLedger(paths);
-		const w1Task = [...ledger.values()].find((t) => t.target === "w1")!;
-		const w2Task = [...ledger.values()].find((t) => t.target === "w2")!;
+		const wfs = Object.values(readWorkflowLedger(paths).workflows);
+		const wf1 = wfs.find((w) => w.nodes.step?.target === "w1")!;
+		const wf2 = wfs.find((w) => w.nodes.step?.target === "w2")!;
+		const w1Task = readTaskLedger(paths).get(wf1.nodes.step!.taskId!)!;
+		const w2Task = readTaskLedger(paths).get(wf2.nodes.step!.taskId!)!;
 		expect(w1Task && w2Task).toBeTruthy();
 
-		// Wait briefly for isolated worktrees to be created before worker edits / scratch creation.
-		for (let i = 0; i < 50 && (!rt.worktreeOf(w1Task.taskId) || !rt.worktreeOf(w2Task.taskId)); i += 1) {
+		// Wait briefly for pipeline worktrees to be created before worker edits / scratch creation.
+		for (let i = 0; i < 50 && (!rt.worktreeOf(wf1.id) || !rt.worktreeOf(wf2.id)); i += 1) {
 			await new Promise((r) => setTimeout(r, 10));
 		}
-		writeFileSync(join(rt.worktreeOf(w1Task.taskId)!.path, "a.ts"), "export const a = 11; // ENG_A\n", "utf8");
-		writeFileSync(join(rt.worktreeOf(w2Task.taskId)!.path, "b.ts"), "export const b = 22; // ENG_B\n", "utf8");
+		writeFileSync(join(rt.worktreeOf(wf1.id)!.path, "a.ts"), "export const a = 11; // ENG_A\n", "utf8");
+		writeFileSync(join(rt.worktreeOf(wf2.id)!.path, "b.ts"), "export const b = 22; // ENG_B\n", "utf8");
 
 		// 3) While w1Task is active, worker creates 2 personal scratch worktrees, batch-shows them in summary mode, and batch-drops both.
 		const sc1 = await workerWt.execute("w-sc1", { action: "create", tag: "exp1" }, undefined, undefined, ctx);
@@ -479,7 +477,7 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		expect(wDrop.isError, textOf(wDrop)).not.toBe(true);
 		expect(textOf(wDrop)).toContain("Batch worktree drop: 2/2 succeeded");
 
-		// 4) Workers deliver, settle their turns, manager batch-shows in summary mode, then batch-merges + finishes both into dept-* in one call.
+		// 4) Workers deliver, settle their turns, manager batch-shows in summary mode, then batch-merges via finish_wf into dept-*.
 		await rpc("w1", { kind: "deliver", requestId: "dw1", generation: 1, taskId: w1Task.taskId, fields: { summary: "eng a" }, body: "eng a" });
 		await rpc("w2", { kind: "deliver", requestId: "dw2", generation: 1, taskId: w2Task.taskId, fields: { summary: "eng b" }, body: "eng b" });
 		releaseWorkers?.();
@@ -487,7 +485,7 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 
 		const mShow = await mgrWt.execute(
 			"m-show-batch",
-			{ action: "show", taskIds: [w1Task.taskId, w2Task.taskId], detail: "summary" },
+			{ action: "show", taskIds: [wf1.id, wf2.id], detail: "summary" },
 			undefined,
 			undefined,
 			ctx,
@@ -497,23 +495,21 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		expect(textOf(mShow)).toContain("a.ts");
 		expect(textOf(mShow)).not.toContain("ENG_A");
 
-		const mMerge = await mgrWt.execute(
+		const mgrFinish = createMemberFinishWfTool(1, () => true, (payload) => rpc("m1", payload));
+		const mMerge = await mgrFinish.execute(
 			"m-merge-batch",
 			{
-				action: "merge",
-				items: [{ taskId: w1Task.taskId }, { taskId: w2Task.taskId }],
-				finish: true,
+				items: [{ wfId: wf1.id, merge: true }, { wfId: wf2.id, merge: true }],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(mMerge.isError).not.toBe(true);
-		expect(textOf(mMerge)).toContain("Batch worktree merge + finish: 2/2 succeeded");
-		expect(rt.worktreeOf(w1Task.taskId)).toBeUndefined();
-		expect(rt.worktreeOf(w2Task.taskId)).toBeUndefined();
-		expect(readTaskLedger(paths).has(w1Task.taskId)).toBe(false);
-		expect(readTaskLedger(paths).has(w2Task.taskId)).toBe(false);
+		expect(mMerge.isError, textOf(mMerge)).not.toBe(true);
+		expect(rt.worktreeOf(wf1.id)).toBeUndefined();
+		expect(rt.worktreeOf(wf2.id)).toBeUndefined();
+		expect(readWorkflowLedger(paths).workflows[wf1.id]).toBeUndefined();
+		expect(readWorkflowLedger(paths).workflows[wf2.id]).toBeUndefined();
 		const deptWt = rt.departmentWorktreeOf("eng")!;
 		expect(existsSync(join(deptWt.path, "a.ts"))).toBe(true);
 		expect(runGit(deptWt.path, ["show", "HEAD:a.ts"])).toContain("ENG_A");
@@ -558,13 +554,13 @@ it("batch finish_task items (boss & manager): supports per-item commit message/s
 		await rpc("yan", { kind: "deliver", requestId: "fi-d2", generation: 1, taskId: t2.taskId, fields: { summary: "b ready" }, body: "b ready" });
 		await rpc("rev", { kind: "deliver", requestId: "fi-dr", generation: 1, taskId: tRev.taskId, fields: { summary: "Accepted" }, body: "Accepted" });
 
-		const finishTool = createFinishTaskTool(() => rt);
+		const finishTool = createFinishWfTool(() => rt);
 		const ctx = {} as Parameters<typeof finishTool.execute>[4];
 
-		// Guardrails: mixing items + taskId or duplicate taskId in items must fail.
+		// Guardrails: mixing items + wfId or duplicate wfId in items must fail.
 		const mixed = await finishTool.execute(
 			"fi-mix",
-			{ taskId: t1.taskId, items: [{ taskId: t2.taskId }] },
+			{ wfId: t1.taskId, items: [{ wfId: t2.taskId }] },
 			undefined,
 			undefined,
 			ctx,
@@ -572,13 +568,13 @@ it("batch finish_task items (boss & manager): supports per-item commit message/s
 		expect(mixed.isError).toBe(true);
 		const dup = await finishTool.execute(
 			"fi-dup",
-			{ items: [{ taskId: t1.taskId }, { taskId: t1.taskId }] },
+			{ items: [{ wfId: t1.taskId }, { wfId: t1.taskId }] },
 			undefined,
 			undefined,
 			ctx,
 		);
 		expect(dup.isError).toBe(true);
-		expect(textOf(dup)).toContain("duplicate taskId");
+		expect(textOf(dup)).toContain("duplicate");
 
 		// Pass root FIRST in items to prove topological ordering still closes child tasks (with per-item custom commit messages) + non-worktree reviewer task BEFORE closing root!
 		const finRes = await finishTool.execute(
@@ -586,10 +582,10 @@ it("batch finish_task items (boss & manager): supports per-item commit message/s
 			{
 				merge: true,
 				items: [
-					{ taskId: root.taskId },
-					{ taskId: t1.taskId, message: "feat(a): set a to 777" },
-					{ taskId: tRev.taskId },
-					{ taskId: t2.taskId, message: "feat(b): set b to 888" },
+					{ wfId: root.taskId },
+					{ wfId: t1.taskId, message: "feat(a): set a to 777" },
+					{ wfId: tRev.taskId },
+					{ wfId: t2.taskId, message: "feat(b): set b to 888" },
 				],
 			},
 			undefined,
@@ -602,50 +598,53 @@ it("batch finish_task items (boss & manager): supports per-item commit message/s
 		expect(log).toContain("feat(b): set b to 888");
 		expect(readTaskLedger(paths).size).toBe(0);
 
-		// Manager RPC finish_task({ items }) with per-item merge + summary.
+		// Manager RPC finish_wf({ items }) with per-item merge + summary.
 		await rt.createTask("boss", "Eng wave", "boss", "user");
 		await rt.createTask("m1", "Run eng wave");
 		await rt.settlePending();
 		const mgrWt = createMemberWorktreeTool(1, "manager", () => true, (payload) => rpc("m1", payload));
-		const mgrCreate = createMemberCreateTaskTool(1, () => true, (payload) => rpc("m1", payload));
-		const mgrFinish = createMemberFinishTaskTool(1, () => true, (payload) => rpc("m1", payload));
+		const mgrCreate = createMemberCreateWfTool(1, () => true, (payload) => rpc("m1", payload));
+		const mgrFinish = createMemberFinishWfTool(1, () => true, (payload) => rpc("m1", payload));
 		await mgrWt.execute("m-fi-init", { action: "init" }, undefined, undefined, ctx);
+		let releaseEw1!: () => void;
+		const ew1Gate = new Promise<void>((resolve) => {
+			releaseEw1 = resolve;
+		});
+		(rt.pool as unknown as { runTask: (name: string) => Promise<{ status: "done"; text: string }> }).runTask = async (name) => {
+			if (name === "ew1") await ew1Gate;
+			return { status: "done", text: "done" };
+		};
 		await mgrCreate.execute(
 			"m-fi-ct",
 			{
-				tasks: [
-					{ target: "ew1", goal: "Update c.ts", isolate: true },
-					{ target: "ew2", goal: "Read-only check", readOnly: true },
-				],
+				items: [{ target: "ew1", goal: "Update c.ts" }],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
+		const ew1Wf = Object.values(readWorkflowLedger(paths).workflows).find((w) => w.nodes.step?.target === "ew1")!;
+		const ew1StepTaskId = ew1Wf.nodes.step!.taskId!;
+		for (let i = 0; i < 50 && !rt.worktreeOf(ew1Wf.id); i += 1) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		writeFileSync(join(rt.worktreeOf(ew1Wf.id)!.path, "c.ts"), "export const c = 999;\n", "utf8");
+		await rpc("ew1", { kind: "deliver", requestId: "ew1-d", generation: 1, taskId: ew1StepTaskId, fields: { summary: "c updated" }, body: "c updated" });
+		releaseEw1();
 		await rt.settlePending();
-		const ledger = readTaskLedger(paths);
-		const ew1Task = [...ledger.values()].find((t) => t.target === "ew1")!;
-		const ew2Task = [...ledger.values()].find((t) => t.target === "ew2")!;
-		writeFileSync(join(rt.worktreeOf(ew1Task.taskId)!.path, "c.ts"), "export const c = 999;\n", "utf8");
-		await rpc("ew1", { kind: "deliver", requestId: "ew1-d", generation: 1, taskId: ew1Task.taskId, fields: { summary: "c updated" }, body: "c updated" });
-		await rpc("ew2", { kind: "deliver", requestId: "ew2-d", generation: 1, taskId: ew2Task.taskId, fields: { summary: "checked" }, body: "checked" });
 
 		const mgrFinRes = await mgrFinish.execute(
 			"m-fi-done",
 			{
-				items: [
-					{ taskId: ew1Task.taskId, merge: true },
-					{ taskId: ew2Task.taskId, merge: false, summary: "verified" },
-				],
+				items: [{ wfId: ew1Wf.id, merge: true }],
 			},
 			undefined,
 			undefined,
 			ctx,
 		);
 		expect(mgrFinRes.isError, textOf(mgrFinRes)).not.toBe(true);
-		expect(rt.worktreeOf(ew1Task.taskId)).toBeUndefined();
-		expect(readTaskLedger(paths).has(ew1Task.taskId)).toBe(false);
-		expect(readTaskLedger(paths).has(ew2Task.taskId)).toBe(false);
+		expect(rt.worktreeOf(ew1Wf.id)).toBeUndefined();
+		expect(readWorkflowLedger(paths).workflows[ew1Wf.id]).toBeUndefined();
 		const deptWt = rt.departmentWorktreeOf("eng")!;
 		expect(runGit(deptWt.path, ["show", "HEAD:c.ts"])).toContain("999");
 	} finally {

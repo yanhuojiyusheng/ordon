@@ -13,7 +13,7 @@ import * as __load1 from "../../src/team/team.js";
 import { ensureDirs, fireMembers, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import * as __load4 from "../../src/team/types.js";
 import * as __load14 from "../../src/tools/boss/board.js";
-import * as __load15 from "../../src/tools/boss/create-task.js";
+import * as __load15 from "../../src/tools/boss/create-wf.js";
 import * as __load9 from "../../src/tools/boss/dept.js";
 import * as __load16 from "../../src/tools/boss/talk.js";
 import * as __load10 from "../../src/tools/member/index.js";

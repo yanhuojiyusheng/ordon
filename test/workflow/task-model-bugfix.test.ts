@@ -113,56 +113,6 @@ it("task-model/bug1-cancel-abort: finish_task(cancelled) immediately aborts the 
 	}
 });
 
-it("task-model/bug2-worktree-rework: an isolated task sent back for rework via talk switches back to its original worktree and never writes into the main directory", async () => {
-	const dir = initGitRepo("steward-bug2-wt-");
-	try {
-		buildSampleTeam(dir);
-		const runtime: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
-		const observedDirs: Array<{ round: number; memberDir: string | undefined; prompt: string }> = [];
-		const reworkDone = deferred<void>();
-		let round = 0;
-		runtime.pool.runTask = async (name, prompt) => {
-			round += 1;
-			const memberDir = runtime.pool.memberDir(name);
-			observedDirs.push({ round, memberDir, prompt });
-			const targetDir = memberDir ?? dir;
-			if (round === 1) {
-				writeFileSync(join(targetDir, "round1.txt"), "v1\n", "utf8");
-				return { status: "done", text: "first round done" };
-			}
-			writeFileSync(join(targetDir, "round2.txt"), "v2\n", "utf8");
-			reworkDone.resolve();
-			return { status: "done", text: "rework done" };
-		};
-
-		// First round runs isolated
-		const t1 = await runtime.createTask("w1", "isolated feature change", undefined, undefined, { isolate: true });
-		await runtime.settlePending(3000);
-		const wt = runtime.worktreeOf(t1.taskId);
-		expect(wt && observedDirs[0]?.memberDir === wt!.path, `the first round should run in the worktree: ${JSON.stringify(observedDirs)}`).toBeTruthy();
-		expect(runtime.pool.memberDir("w1"), "the main directory should be restored after the first round so the boss can inspect").toBe(undefined);
-		expect(existsSync(join(wt!.path, "round1.txt")) && !existsSync(join(dir, "round1.txt")), "first-round changes live only in the worktree").toBeTruthy();
-
-		// The supervisor explicitly reworks it through rework_task
-		const talked = await runtime.reworkTask("boss", t1.taskId, "please also write round2.txt");
-		expect(talked.ok, `rework_task should be accepted: ${talked.message}`).toBeTruthy();
-		await reworkDone.promise;
-		await runtime.settlePending(3000);
-
-		expect(observedDirs.length === 2 && observedDirs[1]?.memberDir === wt!.path, `rework must switch back to the original worktree, actual: ${JSON.stringify(observedDirs)}`).toBeTruthy();
-		expect(existsSync(join(wt!.path, "round2.txt")), "rework changes must land inside the original worktree").toBeTruthy();
-		expect(!existsSync(join(dir, "round2.txt")), "rework changes must never be written into the main directory").toBeTruthy();
-		expect(runtime.pool.memberDir("w1"), "the worktree lock should be released again after rework so it can be merged").toBe(undefined);
-
-		const merged = runtime.mergeWorktree(t1.taskId);
-		expect(merged.ok, `the worktree should merge normally after rework: ${merged.message}`).toBeTruthy();
-		expect(existsSync(join(dir, "round1.txt")) && existsSync(join(dir, "round2.txt")), "after merging the main directory should contain all first-round and rework changes").toBeTruthy();
-		runtime.stop();
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
 it("task-model/bug3-restart-pending-review: a task awaiting acceptance persists to disk and can still be closed via finish_task after reopening the same session", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "steward-bug3-restart-"));
 	try {

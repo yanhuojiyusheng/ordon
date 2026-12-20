@@ -63,14 +63,13 @@ function makeTurnTrace(input: {
 	};
 }
 
-it("cancelled-metrics/reworked-manager-round: cancelling an in-flight manager round after earlier failed rounds records its full usage as cancelled", async () => {
+it("cancelled-metrics/manager-round: cancelling an in-flight manager round records its full usage as cancelled", async () => {
 	const dir = initGitRepo("steward-cancel-reworked-mgr-");
 	try {
 		const { paths } = buildSampleTeam(dir);
 		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-cancel-mgr", deliverToBoss: () => {} }));
 		let usage: MemberUsage = { ...ZERO_USAGE };
 		let cost = 0;
-		let runCount = 0;
 		const r3Entered = deferred<void>();
 		const r3Release = deferred<void>();
 		stubPoolBasics(rt);
@@ -82,18 +81,7 @@ it("cancelled-metrics/reworked-manager-round: cancelling an in-flight manager ro
 			r3Release.resolve();
 		};
 		rt.pool.runTask = async (name, _prompt, _timeout, signal) => {
-			runCount += 1;
-			if (runCount === 1) {
-				usage = { input: 500_000, output: 30_000, cacheRead: 12_200_000, cacheWrite: 0, total: 12_730_000 };
-				cost = 1.52;
-				return { status: "failed", text: "", error: "provider error" };
-			}
-			if (runCount === 2) {
-				usage = { input: 1_200_000, output: 70_000, cacheRead: 28_890_000, cacheWrite: 0, total: 30_160_000 };
-				cost = 2.91;
-				return { status: "failed", text: "", error: "safety filter" };
-			}
-			// Round 3: long-running coordination round that stays waiting until boss cancels it.
+			// Long-running coordination round that stays waiting until boss cancels it.
 			usage = { input: 3_500_000, output: 150_000, cacheRead: 90_000_000, cacheWrite: 0, total: 93_650_000 };
 			cost = 7.4;
 			rt.tracker.observe(name, { kind: "waiting" });
@@ -109,32 +97,19 @@ it("cancelled-metrics/reworked-manager-round: cancelling an in-flight manager ro
 			title: "Fix coordination",
 			parentTaskId: rootTask.taskId,
 		});
-		await rt.settlePending(3000);
-
-		const rw1 = await rt.reworkTask("boss", mgrTask.taskId, "Resume after round 1 failure");
-		expect(rw1.ok, rw1.message).toBe(true);
-		await rt.settlePending(3000);
-
-		const rw2 = await rt.reworkTask("boss", mgrTask.taskId, "Resume after safety filter");
-		expect(rw2.ok, rw2.message).toBe(true);
 		await r3Entered.promise;
 
-		const cancelled = await rt.finishTask("boss", mgrTask.taskId, { outcome: "cancelled", summary: "stop remaining R3 work" });
+		const cancelled = await rt.finishTask("boss", mgrTask.taskId, { outcome: "cancelled", summary: "stop remaining work" });
 		expect(cancelled.ok, cancelled.message).toBe(true);
 
 		const rows = readTaskMetrics(paths).filter((row) => row.taskId === mgrTask.taskId);
-		expect(rows.length, `expected 3 rounds (failed, failed, cancelled): ${JSON.stringify(rows)}`).toBe(3);
-		expect(rows[0]?.status).toBe("failed");
+		expect(rows.length, `expected 1 cancelled round: ${JSON.stringify(rows)}`).toBe(1);
+		expect(rows[0]?.status).toBe("cancelled");
 		expect(rows[0]?.round).toBe(1);
-		expect(rows[1]?.status).toBe("failed");
-		expect(rows[1]?.round).toBe(2);
-		expect(rows[2]?.status).toBe("cancelled");
-		expect(rows[2]?.round).toBe(3);
-		expect(rows[2]?.rework).toBe(true);
-		expect(rows[2]?.usage.total).toBe(103_175_000 - 30_160_000);
-		expect(rows[2]?.cost).toBeCloseTo(8.07 - 2.91, 6);
-		expect(rows[2]?.parentTaskId).toBe(rootTask.taskId);
-		expect(rows[2]?.rootTaskId).toBe(rootTask.taskId);
+		expect(rows[0]?.usage.total).toBe(103_175_000);
+		expect(rows[0]?.cost).toBeCloseTo(8.07, 6);
+		expect(rows[0]?.parentTaskId).toBe(rootTask.taskId);
+		expect(rows[0]?.rootTaskId).toBe(rootTask.taskId);
 
 		const summary = summarizeTaskMetrics(rows);
 		expect(summary.totalTasks).toBe(1);
@@ -142,8 +117,8 @@ it("cancelled-metrics/reworked-manager-round: cancelling an in-flight manager ro
 		expect(summary.failedTasks).toBe(0);
 		expect(summary.cancelledTasks).toBe(1);
 		expect(summary.unknownTasks).toBe(0);
-		expect(summary.reworkRounds).toBe(2);
-		expect(summary.reworkedTasks).toBe(1);
+		expect(summary.reworkRounds).toBe(0);
+		expect(summary.reworkedTasks).toBe(0);
 		expect(summary.byRole[0]?.cancelled).toBe(1);
 		expect(summary.byRole[0]?.usage.total).toBe(103_175_000);
 		expect(summary.byRole[0]?.cost).toBeCloseTo(8.07, 6);

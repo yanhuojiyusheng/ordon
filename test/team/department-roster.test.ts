@@ -1301,7 +1301,13 @@ it("swapping a dept lead: the office's tasks are atomically transferred to the n
 			expect(ledger.get("t-sub-w1")?.assigner === "new_m" && ledger.get("t-sub-w1")?.assignerDepartment === "cache", "subordinate tasks should be transferred to the new manager new_m").toBeTruthy();
 			expect(ledger.get("t-sub-self")?.assigner === "l1" && ledger.get("t-sub-self")?.assignerDepartment === "eng", `the new manager's own pending task must not be transferred to itself and should go to parent manager l1: ${JSON.stringify(ledger.get("t-sub-self"))}`).toBeTruthy();
 
-// 2) w1 submits report(done): it must go to the new manager new_m, never to the demoted old_m
+// 2) Authz before delivery: old_m may not update; new_m may update_task on the active transferred task
+			const oldUpdate = await rt.updateTask("old_m", "t-sub-w1", { verify: "pnpm unit" });
+			expect(!oldUpdate.ok, "the demoted former manager must not amend transferred tasks anymore").toBeTruthy();
+			const newUpdate = await rt.updateTask("new_m", "t-sub-w1", { verify: "pnpm unit" });
+			expect(newUpdate.ok, `the new manager should be able to update_task on the active transferred task: ${msgOf(newUpdate)}`).toBeTruthy();
+
+// 3) w1 submits report(done): it must go to the new manager new_m, never to the demoted old_m
 			inserts.length = 0;
 			const w1 = memberOf(loadTeam(paths), "w1");
 			inner(rt).delivery.deliverReport(w1, {
@@ -1314,11 +1320,9 @@ it("swapping a dept lead: the office's tasks are atomically transferred to the n
 			expect(inserts.some((x) => x.who === "new_m" && x.text.includes("t-sub-w1")), `w1's submission should route to the new manager new_m: ${JSON.stringify(inserts)}`).toBeTruthy();
 			expect(!inserts.some((x) => x.who === "old_m"), `the demoted former manager old_m must not receive acceptance notices anymore: ${JSON.stringify(inserts)}`).toBeTruthy();
 
-// 3) Authz closure: old_m may not settle; new_m may directly update_task / finish_task to settle
+// 4) Authz closure: old_m may not settle; new_m may directly finish_task to settle
 			const oldFinish = await rt.finishTask("old_m", "t-sub-w1");
 			expect(!oldFinish.ok, "the demoted former manager must not close tasks anymore").toBeTruthy();
-			const newUpdate = await rt.updateTask("new_m", "t-sub-w1", { verify: "pnpm unit" });
-			expect(newUpdate.ok, `the new manager should be able to update_task on the transferred task: ${msgOf(newUpdate)}`).toBeTruthy();
 			const newFinish = await rt.finishTask("new_m", "t-sub-w1");
 			expect(newFinish.ok, `the new manager should be able to finish_task on the transferred task: ${msgOf(newFinish)}`).toBeTruthy();
 // Parent manager l1 may settle t-sub-self, which reverts to the superior

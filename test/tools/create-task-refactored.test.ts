@@ -6,14 +6,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import type { RackEvent } from "../../src/rack/rack-protocol.js";
 import { hireMembers, saveTeam } from "../../src/team/team.js";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.js";
-import { createUpdateTaskTool } from "../../src/tools/boss/update-task.js";
-import {
-	parseWriteScopeShorthand,
-	resolveCreateTaskDefaults,
-} from "../../src/tools/create-task-schema.js";
-import { createMemberCreateTaskTool } from "../../src/tools/member/create-task.js";
-import { createMemberUpdateTaskTool } from "../../src/tools/member/update-task.js";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.js";
+import { createUpdateWfTool } from "../../src/tools/boss/update-wf.js";
+import { parseWriteScopeShorthand } from "../../src/tools/wf-schema.js";
+import { createMemberCreateWfTool } from "../../src/tools/member/create-wf.js";
+import { createMemberUpdateWfTool } from "../../src/tools/member/update-wf.js";
+import { readWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 
 const cleanupDirs: string[] = [];
@@ -70,7 +68,7 @@ function setupGitRuntime(prefix: string, staff: Array<{ name: string; codename: 
 	return { dir, rt, bossAnnouncements };
 }
 
-describe("create_task shorthand parsers", () => {
+describe("wf shorthand parsers", () => {
 	it("parses writeScope trailing slash, #symbols, file:/dir: prefixes, and globs", () => {
 		expect(
 			parseWriteScopeShorthand([
@@ -97,53 +95,10 @@ describe("create_task shorthand parsers", () => {
 		expect(() => parseWriteScopeShorthand(["src/**/*.ts#fnA"])).toThrow(/glob.*cannot specify #symbols/i);
 		expect(() => parseWriteScopeShorthand(["src/dir/#fnA"])).toThrow(/directory.*cannot specify #symbols/i);
 	});
-
-	it("parses atomic create_task defaults for write, manager, boss root, and read-only role tasks", () => {
-		const regularWrite = resolveCreateTaskDefaults(
-			{ target: "w1", goal: "Fix bug" },
-			{ isBossRoot: false, targetRole: "worker" },
-		);
-		expect(regularWrite.isolate).toBe(true);
-		expect(regularWrite.readOnly).toBeUndefined();
-
-		const managerTask = resolveCreateTaskDefaults(
-			{ target: "m1", goal: "Coordinate backend module" },
-			{ isBossRoot: false, targetRole: "manager" },
-		);
-		expect(managerTask.isolate).toBeUndefined();
-		expect(managerTask.readOnly).toBeUndefined();
-
-		const optOutIsolate = resolveCreateTaskDefaults(
-			{ target: "w1", goal: "Quick tweak", isolate: false },
-			{ isBossRoot: false, targetRole: "worker" },
-		);
-		expect(optOutIsolate.isolate).toBeUndefined();
-
-		const bossRoot = resolveCreateTaskDefaults(
-			{ target: "boss", goal: "Ship feature" },
-			{ isBossRoot: true },
-		);
-		expect(bossRoot.isolate).toBeUndefined();
-		expect(bossRoot.readOnly).toBeUndefined();
-
-		const autoReadOnlyReviewer = resolveCreateTaskDefaults(
-			{ target: "rev", goal: "Audit module" },
-			{ isBossRoot: false, targetRole: "reviewer" },
-		);
-		expect(autoReadOnlyReviewer.readOnly).toBe(true);
-		expect(autoReadOnlyReviewer.isolate).toBeUndefined();
-
-		expect(() =>
-			resolveCreateTaskDefaults(
-				{ target: "rev", goal: "Edit file", writeScope: ["src/a.ts"] },
-				{ isBossRoot: false, targetRole: "reviewer" },
-			),
-		).toThrow(/writeScope.*read-only/i);
-	});
 });
 
-describe("create_task runtime behavior after refactor", () => {
-	it("rewrites relative .pi/steward/... files to main-repo absolute paths on isolated tasks", async () => {
+describe("create_wf & update_wf runtime behavior", () => {
+	it("rewrites relative .pi/steward/... files to main-repo absolute paths on isolated workflow tasks", async () => {
 		const { dir, rt } = setupGitRuntime("isolated-steward-paths", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
@@ -154,7 +109,7 @@ describe("create_task runtime behavior after refactor", () => {
 		};
 		rt.start();
 
-		const createTool = createCreateTaskTool(() => rt);
+		const createTool = createCreateWfTool(() => rt);
 		const res = await createTool.execute(
 			"c-files",
 			{
@@ -174,7 +129,7 @@ describe("create_task runtime behavior after refactor", () => {
 		expect(capturedState).toContain("src/app.ts:1");
 	});
 
-	it("respects options.keepSourceOpen on followUpOf and auto-closes only when omitted", async () => {
+	it("respects closeSource on internal followUpOf dispatch", async () => {
 		const { rt } = setupGitRuntime("followup-keep-open", [
 			{ name: "rev", codename: "Chen", role: "reviewer" },
 			{ name: "w1", codename: "Ada", role: "worker" },
@@ -195,12 +150,8 @@ describe("create_task runtime behavior after refactor", () => {
 		};
 		rt.start();
 
-		const createTool = createCreateTaskTool(() => rt);
-		const ctx = {} as never;
-		// Reviewer target is auto-readOnly even without passing readOnly: true.
-		const revRes = await createTool.execute("c-rev", { target: "rev", goal: "Audit app.ts" }, undefined, undefined, ctx);
-		expect(revRes.isError).toBeFalsy();
-		const revId = (revRes.details as { taskId: string }).taskId;
+		const revRes = await rt.createTask("rev", "Audit app.ts", "boss", undefined, { readOnly: true });
+		const revId = revRes.taskId;
 		expect(rt.assignedTasks.get(revId)?.readOnly).toBe(true);
 
 		await revStartedP;
@@ -235,15 +186,15 @@ describe("create_task runtime behavior after refactor", () => {
 		expect(rt.assignedTasks.has(revId)).toBe(false);
 	});
 
-	it("accepts writeScope shorthand on both boss and member update_task", async () => {
-		const { rt } = setupGitRuntime("update-task-shorthand", [
+	it("accepts writeScope shorthand on both boss and member create_wf / update_wf", async () => {
+		const { dir, rt } = setupGitRuntime("update-wf-shorthand", [
 			{ name: "w1", codename: "Ada", role: "worker" },
 		]);
 		rt.pool.runTask = async () => new Promise(() => {});
 		rt.start();
 
-		const createTool = createCreateTaskTool(() => rt);
-		const updateTool = createUpdateTaskTool(() => rt);
+		const createTool = createCreateWfTool(() => rt);
+		const updateTool = createUpdateWfTool(() => rt);
 		const created = await createTool.execute(
 			"c-upd",
 			{ target: "w1", goal: "Edit app", writeScope: ["src/app.ts"] },
@@ -251,41 +202,42 @@ describe("create_task runtime behavior after refactor", () => {
 			undefined,
 			{} as never,
 		);
-		const taskId = (created.details as { taskId: string }).taskId;
+		const wfId = (created.details as { wfId: string }).wfId;
+		const stepTaskId = readWorkflowLedger(stewardPaths(dir)).workflows[wfId]!.nodes.step!.taskId!;
 		const updated = await updateTool.execute(
 			"u-upd",
-			{ taskId, writeScope: ["src/team/", "src/app.ts#v"] },
+			{ wfId, writeScope: ["src/team/", "src/app.ts#v"] },
 			undefined,
 			undefined,
 			{} as never,
 		);
 		expect(updated.isError).toBeFalsy();
-		expect(rt.assignedTasks.get(taskId)?.brief?.writeScope).toEqual([
+		expect(rt.assignedTasks.get(stepTaskId)?.brief?.writeScope).toEqual([
 			{ dir: "src/team" },
 			{ path: "src/app.ts", symbols: ["v"] },
 		]);
 
 		const events: RackEvent[] = [];
-		const memberUpdate = createMemberUpdateTaskTool(1, (ev) => {
+		const memberUpdate = createMemberUpdateWfTool(1, (ev) => {
 			events.push(ev);
 			return true;
 		});
 		const memRes = await memberUpdate.execute(
 			"mu-1",
-			{ taskId, writeScope: ["file:.gitignore", "src/foo.ts#a,b"] },
+			{ wfId, writeScope: ["file:.gitignore", "src/foo.ts#a,b"] },
 			undefined,
 			undefined,
 			{} as never,
 		);
 		expect(memRes.isError).toBeFalsy();
 		const updateEv = events[0];
-		expect(updateEv?.kind).toBe("update_task");
-		if (updateEv?.kind === "update_task") {
-			expect(updateEv.writeScope).toEqual([{ file: ".gitignore" }, { path: "src/foo.ts", symbols: ["a", "b"] }]);
+		expect(updateEv?.kind).toBe("update_wf");
+		if (updateEv?.kind === "update_wf") {
+			expect(updateEv.writeScope).toEqual(["file:.gitignore", "src/foo.ts#a,b"]);
 		}
 
 		const memberCreateEvents: RackEvent[] = [];
-		const memberCreate = createMemberCreateTaskTool(1, (ev) => {
+		const memberCreate = createMemberCreateWfTool(1, (ev) => {
 			memberCreateEvents.push(ev);
 			return true;
 		});
@@ -302,12 +254,11 @@ describe("create_task runtime behavior after refactor", () => {
 			{} as never,
 		);
 		expect(mcRes.isError).toBeFalsy();
-		const delEv = memberCreateEvents[0];
-		expect(delEv?.kind).toBe("delegate");
-		if (delEv?.kind === "delegate") {
-			expect(delEv.applyDefaults).toBe(true);
-			expect(delEv.isolate).toBe(false);
-			expect(delEv.writeScope).toEqual([{ dir: "src/dir" }]);
+		const createEv = memberCreateEvents[0];
+		expect(createEv?.kind).toBe("create_wf");
+		if (createEv?.kind === "create_wf") {
+			expect(createEv.options?.isolate).toBe(false);
+			expect(createEv.writeScope).toEqual(["src/dir/"]);
 		}
 	});
 });

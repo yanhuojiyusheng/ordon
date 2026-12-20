@@ -280,7 +280,7 @@ it("steer merging: the steward turn_end hook flushes on normal turns and skips a
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
 			// Trigger runtime initialisation and enter the running state.
-			await mustGet(tools, "get_task", "the get_task tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
+			await mustGet(tools, "get_wf", "the get_wf tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
 			await emitHook("turn_start", { type: "turn_start", turnIndex: 0, timestamp: Date.now() });
 			// Simulate two urgent steers arriving mid-turn: injecting through the runtime is inconvenient here, so verify instead that the turn_end hook is registered and does not throw when aborted.
 			expect((handlers.get("turn_end")?.length ?? 0), "steward must register a turn_end hook to flush the steer buffer").toBeGreaterThanOrEqual(1);
@@ -574,7 +574,7 @@ it("steward boss hooks: agent_settled keeps boss running while Pi has pending me
 		};
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
-			await mustGet(tools, "get_task", "the get_task tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
+			await mustGet(tools, "get_wf", "the get_wf tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
 			// Settling while Pi still has pending messages must not regress into waiting or drop the queued turn.
 			pending = true;
 			await emitHook("agent_settled", { aborted: false });
@@ -636,7 +636,7 @@ it("steward deliverToBoss strips leading blank lines before pi.sendUserMessage s
 		};
 		try {
 			await emitHook("before_agent_start", { systemPrompt: "" });
-			await mustGet(tools, "get_task", "the get_task tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
+			await mustGet(tools, "get_wf", "the get_wf tool").execute("gt1", {}, undefined, undefined, ctx, undefined, undefined, TOOL_CTX);
 			const rt = captured.at(-1);
 			expect(rt, "tool execution should boot the runtime").toBeTruthy();
 			const deliverToBoss = (

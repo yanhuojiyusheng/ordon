@@ -64,7 +64,7 @@ it("prompts: boss built-in prompt focuses on team control; optional custom boss.
 	const paths = stewardPaths(dir);
 	const baseline = buildBossPrompt(paths);
 	expect(baseline, "without a custom boss.md it should return the unified BOSS_PROMPT directly, with no extra default persona section").toBe(BOSS_PROMPT);
-	expect(baseline.includes("create_task") && baseline.includes("update_task") && baseline.includes("`plan`"), "default boss prompt should contain the core control primitives").toBeTruthy();
+	expect(baseline.includes("create_wf") && baseline.includes("update_wf") && baseline.includes("`plan`"), "default boss prompt should contain the core control primitives").toBeTruthy();
 
 	mkdirSync(paths.agents, { recursive: true });
 	writeFileSync(join(paths.agents, "boss.md"), "Speak like an old sea captain: brief and decisive.", "utf8");
@@ -146,7 +146,7 @@ it("prompts: all roles and boss templates have no leftover placeholders; key del
 		const paths = stewardPaths(dir);
 		const boss = buildBossPrompt(paths);
 		expect(!/\{\{[^}]+\}\}/.test(boss), "boss prompt should contain no unexpanded placeholders").toBeTruthy();
-		for (const keyword of ["create_task", "update_task", "`plan`", "isolated worktrees", "wait()", "worktree", "rework_task", "finish_task"]) {
+		for (const keyword of ["create_wf", "update_wf", "`plan`", "wait()", "worktree", "finish_wf", "get_wf"]) {
 			expect(boss.includes(keyword), `boss control prompt should include key collaboration convention: ${keyword}`).toBeTruthy();
 		}
 
@@ -282,17 +282,17 @@ it("request ownership: conclusions for the same request id return to their respe
 		replies.push({ name, text });
 		return "";
 	}) as unknown as typeof runtime.pool.insert;
-	runtime.createTask = ((_target: string, _task: string, assigner: string) =>
-		Promise.resolve({ ok: true, taskId: `${assigner}-task` })) as unknown as typeof runtime.createTask;
+	runtime.createWf = ((actor: string) =>
+		Promise.resolve({ ok: true, wfId: `${actor}-wf`, message: `Created workflow ${actor}-wf` })) as unknown as typeof runtime.createWf;
 	try {
 		runtime.start();
 		const handler = runtime.pool.eventHandlers[0]!;
-		handler("m1", { kind: "delegate", requestId: "same-id", target: "m2", task: "first item", generation: 1 });
-		handler("m2", { kind: "delegate", requestId: "same-id", target: "m1", task: "second item", generation: 1 });
+		handler("m1", { kind: "create_wf", requestId: "same-id", target: "m2", goal: "first item", generation: 1 });
+		handler("m2", { kind: "create_wf", requestId: "same-id", target: "m1", goal: "second item", generation: 1 });
 		await new Promise((resolve) => setImmediate(resolve));
 		expect(replies.length, "each request should receive exactly one conclusion").toBe(2);
-		expect(replies.some(({ name, text }) => name === "m1" && text.includes("task m1-task")), "m1 should receive its own conclusion").toBeTruthy();
-		expect(replies.some(({ name, text }) => name === "m2" && text.includes("task m2-task")), "m2 should receive its own conclusion").toBeTruthy();
+		expect(replies.some(({ name, text }) => name === "m1" && text.includes("m1-wf")), "m1 should receive its own conclusion").toBeTruthy();
+		expect(replies.some(({ name, text }) => name === "m2" && text.includes("m2-wf")), "m2 should receive its own conclusion").toBeTruthy();
 	} finally {
 		runtime.stop();
 		rmSync(dir, { recursive: true, force: true });
@@ -688,7 +688,7 @@ it("staffing checks the projected span before hiring and groups independent revi
 		expect(off).not.toContain("Before hiring");
 		expect(off).toContain("standing departments");
 	}
-	expect(BOSS_PROMPT).toContain("standing departments by function");
+	expect(BOSS_PROMPT).toContain("standing functional departments");
 	for (const prompt of [BOSS_PROMPT, ROLE_PROMPTS.manager]) {
 		expect(prompt).not.toContain("Flat-first");
 		expect(prompt).not.toContain("Land-and-Split");
@@ -720,11 +720,11 @@ it("prompts & tools: audits go to reviewers and explorers stay capped at one per
 	}
 });
 
-it("prompts & docs: deliver freeze wording names rework_task/finish_task (never talk), and DESIGN lists profile/settings subcommands", () => {
+it("prompts & docs: deliver freeze wording names new round/settlement (never talk), and DESIGN lists profile/settings subcommands", () => {
 	const memberTemplate = readFileSync(join(process.cwd(), "src/prompts/member.md"), "utf8");
 	expect(memberTemplate).not.toMatch(/until `rework_task` or `talk`/);
-	expect(memberTemplate).toMatch(/freezes your worktree read-only[^.]*`rework_task`\/`finish_task`/);
-	expect(memberTemplate).toMatch(/\(not `talk`\)/);
+	expect(memberTemplate).toMatch(/freezes your worktree read-only[^.]*new round or settlement/);
+	expect(memberTemplate).toContain("does not move workflow/task state");
 
 	const design = readFileSync(join(process.cwd(), "docs/DESIGN.md"), "utf8");
 	const subcommands = design.split("\n").find((line) => line.includes("Subcommands:")) ?? "";

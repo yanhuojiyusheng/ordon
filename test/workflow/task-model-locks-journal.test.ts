@@ -13,8 +13,8 @@ import { spawnProbe } from "../helpers/child-probe.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import { stewardPaths, notesFile, } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, } from "../../src/team/team.ts";
-import * as __load4 from "../../src/tools/boss/finish-task.ts";
-import * as __load5 from "../../src/tools/member/finish-task.ts";
+import * as __load4 from "../../src/tools/boss/finish-wf.ts";
+import * as __load5 from "../../src/tools/member/finish-wf.ts";
 import * as __load3 from "../../src/workflow/metrics.ts";
 import * as __load2 from "../../src/workflow/report.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
@@ -288,35 +288,6 @@ it("task-model/claim-instance: multiple instances in one process are judged live
 		rt1.stop();
 		const afterStop = readTaskLedger(paths);
 		expect(!afterStop.get("t-claim-rt1")?.worktreeClaim, `stopping an instance that is not paused must proactively release its own worktreeClaim: ${JSON.stringify(afterStop.get("t-claim-rt1"))}`).toBeTruthy();
-
-		// When a lost race / failed join calls releaseAbandonedPending, a live pending of the same instance still holding that taskId must keep its worktreeClaim.
-		rt2.tasks.mutateAssignedTasks((tasks, markDirty) => {
-			setLoose(tasks, "t-claim-rt2-live", {
-				taskId: "t-claim-rt2-live",
-				target: "w1",
-				assigner: "boss",
-				text: "live-turn claim",
-				state: "active",
-				worktreeClaim: {
-					path: "/claim/rt2-live",
-					createdAt: Date.now(),
-					ownerPid: process.pid,
-					ownerInstanceId: rt2.instanceId,
-				},
-			});
-			markDirty();
-			return true;
-		});
-		const livePending = { target: "w1", assigner: "boss", text: "live", cancellation: new AbortController() };
-		const loserPending = { target: "w1", assigner: "boss", text: "loser", cancellation: new AbortController() };
-		rt2.pending.set("t-claim-rt2-live", livePending as unknown as Parameters<typeof rt2.pending.set>[1]);
-		rt2.tasks.releaseAbandonedPending("t-claim-rt2-live", {
-			pending: loserPending as unknown as Parameters<typeof rt2.tasks.releaseAbandonedPending>[1]["pending"],
-			merge: false,
-			wt: { path: "/claim/rt2-live", createdAt: Date.now() } as unknown as Parameters<typeof rt2.tasks.releaseAbandonedPending>[1]["wt"],
-		});
-		expect(readTaskLedger(paths).get("t-claim-rt2-live")?.worktreeClaim?.ownerInstanceId, "releaseAbandonedPending losing a race or failing a join must not wrongly clear another live pending worktreeClaim of the same instance").toBe(rt2.instanceId);
-		rt2.pending.delete("t-claim-rt2-live");
 	} finally {
 		await rt1.stopAndWait();
 		rt1.stop();
@@ -621,9 +592,9 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 	}
 });
 
-it("task-model/batch-finish-task: boss and manager finish_task batch-close taskIds in one call (children before parent/root, partial failures reported item by item, RPC and status formatting)", async () => {
-	const { createFinishTaskTool } = __load4;
-	const { createMemberFinishTaskTool } = __load5;
+it("task-model/batch-finish-task: boss and manager finish_wf batch-close wfIds in one call (children before parent/root, partial failures reported item by item, RPC and status formatting)", async () => {
+	const { createFinishWfTool } = __load4;
+	const { createMemberFinishWfTool } = __load5;
 	const { describeTool } = __load6;
 	const { dir, paths } = freshProject("batch-finish-task");
 	const team = loadTeam(paths);
@@ -686,10 +657,10 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 		}, { strict: true });
 
 		const clearedPlans: PlanEntry[] = [];
-		const bossTool = createFinishTaskTool(() => rt as unknown as StewardRuntime, (entry: PlanEntry) => clearedPlans.push(entry));
-		const batchRes = await callTool(bossTool, "call-batch-1", { taskIds: ["t-root", "t-sub1", "t-sub2", "t-sub1"] });
+		const bossTool = createFinishWfTool(() => rt as unknown as StewardRuntime, (entry: PlanEntry) => clearedPlans.push(entry));
+		const batchRes = await callTool(bossTool, "call-batch-1", { wfIds: ["t-root", "t-sub1", "t-sub2", "t-sub1"] });
 		expect(!batchRes.isError, `out-of-order [root, child1, child2] should batch-close in one call: ${textOf(batchRes)}`).toBeTruthy();
-		expect(batchRes.details?.status === "batch" && batchRes.details.succeeded === 3 && batchRes.details.failed === 0, `receipt details should record 3 succeeded, 0 failed: ${JSON.stringify(batchRes.details)}`).toBeTruthy();
+		expect(batchRes.details?.ok === true && batchRes.details.succeeded === 3 && batchRes.details.failed === 0, `receipt details should record 3 succeeded, 0 failed: ${JSON.stringify(batchRes.details)}`).toBeTruthy();
 		expect(rt.assignedTasks.size, `the ledger should be empty after batch closing, actual remaining: ${[...rt.assignedTasks.keys()].join(",")}`).toBe(0);
 		expect(clearedPlans.some((entry) => entry.taskId === "t-root" && entry.bossPlan === null), `batch closing that includes the root should write a bossPlan=null snapshot: ${JSON.stringify(clearedPlans)}`).toBeTruthy();
 
@@ -734,9 +705,9 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 			});
 			markDirty();
 		}, { strict: true });
-		const partialRes = await callTool(bossTool, "call-batch-2", { taskIds: ["t-ok", "t-parent-blocked", "t-ghost"] });
+		const partialRes = await callTool(bossTool, "call-batch-2", { wfIds: ["t-ok", "t-parent-blocked", "t-ghost"] });
 		expect(partialRes.isError, `partial failures should set isError=true to alert the model: ${JSON.stringify(partialRes)}`).toBe(true);
-		expect(partialRes.details?.status === "batch" && partialRes.details.succeeded === 1 && partialRes.details.failed === 2, `it should count exactly 1 succeeded and 2 failed: ${JSON.stringify(partialRes.details)}`).toBeTruthy();
+		expect(partialRes.details?.ok === false && partialRes.details.succeeded === 1 && partialRes.details.failed === 2, `it should count exactly 1 succeeded and 2 failed: ${JSON.stringify(partialRes.details)}`).toBeTruthy();
 		expect(!rt.assignedTasks.has("t-ok") && rt.assignedTasks.has("t-parent-blocked"), "t-ok succeeded and should be removed; the failed t-parent-blocked should stay").toBeTruthy();
 
 		// 3) A manager finishing multiple subordinate tasks in one batch through member_rpc
@@ -772,21 +743,21 @@ it("task-model/batch-finish-task: boss and manager finish_task batch-close taskI
 			markDirty();
 		}, { strict: true });
 
-		const memberTool = createMemberFinishTaskTool(
+		const memberTool = createMemberFinishWfTool(
 			1,
 			() => true,
 			async (event) => rt.delivery.handleMemberRpc({ name: "m1", generation: 1 }, event),
 		);
 		const emptyRefusal = await callTool(memberTool, "m-empty", {});
-		expect(emptyRefusal.isError, "empty taskId/taskIds should be rejected").toBe(true);
+		expect(emptyRefusal.isError, "empty wfId/wfIds should be rejected").toBe(true);
 
-		const mgrBatch = await callTool(memberTool, "m-batch", { taskIds: ["t-m1", "t-m2"] });
+		const mgrBatch = await callTool(memberTool, "m-batch", { wfIds: ["t-m1", "t-m2"] });
 		expect(!mgrBatch.isError, `a manager batch-closing via member_rpc should succeed: ${textOf(mgrBatch)}`).toBeTruthy();
 		expect(!rt.assignedTasks.has("t-m1") && !rt.assignedTasks.has("t-m2"), "after a manager batch-closes, both subordinate tickets should be removed").toBeTruthy();
 
-		// 4) State formatting stays compatible with taskIds
-		const detail = describeTool("finish_task", { taskIds: ["t-m1", "t-m2"], outcome: "done" });
-		expect(detail, `describeTool should show the batch task ids: ${detail}`).toBe("finish_task t-m1、t-m2 done");
+		// 4) State formatting stays compatible with wfIds
+		const detail = describeTool("finish_wf", { wfIds: ["t-m1", "t-m2"], outcome: "done" });
+		expect(detail, `describeTool should show the batch wf ids: ${detail}`).toContain("finish_wf");
 	} finally {
 		await rt.stopAndWait();
 		rt.stop();

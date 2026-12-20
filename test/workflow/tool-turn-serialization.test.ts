@@ -12,7 +12,7 @@ import { git } from "../../src/workflow/worktree.js";
 import { hireApproved } from "../helpers/team-factory.js";
 import { freshRepo, internals } from "./_worktree-fixture.js";
 
-it("execution-mode contract: stateful/mutex tools declare executionMode=sequential, while the pure dispatcher create_task keeps the default so batches stay parallel", () => {
+it("execution-mode contract: stateful/mutex tools (including create_wf/update_wf/finish_wf) declare executionMode=sequential, while read/chat tools stay concurrent", () => {
 	const bossTools = new Map<string, ToolDefinition>();
 	const fakePi = {
 		registerTool(tool: ToolDefinition) {
@@ -30,36 +30,35 @@ it("execution-mode contract: stateful/mutex tools declare executionMode=sequenti
 
 	const bossSequential = [
 		"worktree",
-		"finish_task",
+		"create_wf",
+		"update_wf",
+		"finish_wf",
 		"dept",
 		"hire",
 		"fire",
 		"pause",
 		"resume",
-		"rework_task",
-		"update_task",
 		"wait",
 	];
 	for (const name of bossSequential) {
 		expect(bossTools.get(name)?.executionMode, `Boss ${name} must declare executionMode: "sequential"`).toBe("sequential");
 	}
-	for (const name of ["create_task", "get_task", "board", "note", "plan", "talk"]) {
+	for (const name of ["get_wf", "board", "note", "plan", "talk"]) {
 		expect(bossTools.get(name)?.executionMode, `Boss ${name} keeps the default concurrent mode`).toBeUndefined();
 	}
 
 	const memberTools = createMemberTools(
 		[
 			"worktree",
-			"finish_task",
+			"create_wf",
+			"update_wf",
+			"finish_wf",
 			"dept",
 			"hire",
 			"fire",
-			"rework_task",
-			"update_task",
 			"report",
 			"wait",
-			"create_task",
-			"get_task",
+			"get_wf",
 			"board",
 			"note",
 			"plan",
@@ -72,10 +71,10 @@ it("execution-mode contract: stateful/mutex tools declare executionMode=sequenti
 		() => {},
 	);
 	const memberByName = new Map(memberTools.map((tool) => [tool.name, tool] as const));
-	for (const name of ["worktree", "finish_task", "dept", "hire", "fire", "rework_task", "update_task", "report", "wait"]) {
+	for (const name of ["worktree", "create_wf", "update_wf", "finish_wf", "dept", "hire", "fire", "report", "wait"]) {
 		expect(memberByName.get(name)?.executionMode, `Member ${name} must declare executionMode: "sequential"`).toBe("sequential");
 	}
-	for (const name of ["create_task", "get_task", "board", "note", "plan", "talk"]) {
+	for (const name of ["get_wf", "board", "note", "plan", "talk"]) {
 		expect(memberByName.get(name)?.executionMode, `Member ${name} keeps the default concurrent mode`).toBeUndefined();
 	}
 });

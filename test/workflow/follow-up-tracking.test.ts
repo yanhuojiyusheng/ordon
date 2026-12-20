@@ -6,9 +6,8 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { createDepartment } from "../../src/team/department.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.ts";
-import { createFinishTaskTool } from "../../src/tools/boss/finish-task.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
+import { createFinishWfTool } from "../../src/tools/boss/finish-wf.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import {
 	extractFollowUpReportExcerpt,
 	mergeDismissedFindings,
@@ -191,28 +190,18 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 			};
 		};
 
-		const createTool = createCreateTaskTool(() => rt);
-		const finishTool = createFinishTaskTool(() => rt);
-		const getTool = createGetTaskTool(() => rt);
+		const finishTool = createFinishWfTool(() => rt);
+		const getTool = createGetWfTool(() => rt);
 		const ctx = fakeToolCtx(dir);
 
 		// 1) Dispatch readOnly review task to hai.
 		armHeldTurn();
-		const revRes = await createTool.execute(
-			"c-rev",
-			{
-				target: "hai",
-				readOnly: true,
-				files: ["src/workflow/profile.ts", "src/workflow/cli.ts"],
-				goal: "Audit member profile storage and CLI reset",
-				options: { title: "Audit member profile" },
-			},
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(revRes.isError).toBeFalsy();
-		const revTaskId = (revRes.details as { taskId: string }).taskId;
+		const revRes = await rt.createTask("hai", "Audit member profile storage and CLI reset", "boss", undefined, {
+			readOnly: true,
+			files: ["src/workflow/profile.ts", "src/workflow/cli.ts"],
+			title: "Audit member profile",
+		});
+		const revTaskId = revRes.taskId;
 
 		// Reject followUpOf while source is still active!
 		await expect(
@@ -323,7 +312,7 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 
 		const fin1 = await finishTool.execute(
 			"f-fix-1",
-			{ taskId: fix1Id!, outcome: "done", merge: true },
+			{ wfId: fix1Id!, outcome: "done", merge: true },
 			undefined,
 			undefined,
 			ctx,
@@ -331,23 +320,16 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		expect(fin1.isError, contentText(fin1)).toBeFalsy();
 
 		// 3) Record dismissed finding #3 onto the already-closed review task (with M13 secret redaction)!
-		const dismissRes = await finishTool.execute(
-			"f-dismiss",
-			{
-				taskId: revTaskId,
-				dismissedFindings: [
-					{ ref: "#3", reason: "Intentional fallback for legacy path (token ghp_1234567890abcdef1234567890abcdef1234)" },
-				],
-			},
-			undefined,
-			undefined,
-			ctx,
-		);
-		expect(dismissRes.isError, contentText(dismissRes)).toBeFalsy();
-		expect(contentText(dismissRes)).toContain("Recorded 1 dismissed finding(s)");
+		const dismissRes = await rt.finishTask("boss", revTaskId, {
+			dismissedFindings: [
+				{ ref: "#3", reason: "Intentional fallback for legacy path (token ghp_1234567890abcdef1234567890abcdef1234)" },
+			],
+		});
+		expect(dismissRes.ok, dismissRes.message).toBe(true);
+		expect(dismissRes.message).toContain("Recorded 1 dismissed finding(s)");
 
-		// 4) get_task on closed review task renders full [FOLLOW-UP TRACKING] tree!
-		const revDetail = await getTool.execute("g-rev", { taskId: revTaskId }, undefined, undefined, ctx);
+		// 4) get_wf on closed review task renders full [FOLLOW-UP TRACKING] tree!
+		const revDetail = await getTool.execute("g-rev", { wfId: revTaskId }, undefined, undefined, ctx);
 		expect(revDetail.isError, contentText(revDetail)).toBeFalsy();
 		const revText = contentText(revDetail);
 		expect(revText).toContain("Status: closed (done)");
@@ -357,8 +339,8 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		expect(revText).toContain("#3 -> dismissed — Intentional fallback for legacy path");
 		expect(revText).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
 
-		// 5) get_task on fix2 shows bidirectional linkage!
-		const fix2Detail = await getTool.execute("g-fix2", { taskId: fix2Id! }, undefined, undefined, ctx);
+		// 5) get_wf on fix2 shows bidirectional linkage!
+		const fix2Detail = await getTool.execute("g-fix2", { wfId: fix2Id! }, undefined, undefined, ctx);
 		expect(fix2Detail.isError).toBeFalsy();
 		expect(contentText(fix2Detail)).toContain(`Follow-up of: ${revTaskId} (#2)`);
 	});
@@ -435,17 +417,9 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		expect(rt.assignedTasks.get(wtSrc.taskId)?.state).toBe("pending_review");
 
 		// Manager outside scope cannot followUpOf Boss's directw task!
-		const mgrDenied = await rt.handleMemberRpc("lead", {
-			kind: "delegate",
-			requestId: "mgr-fu-denied",
-			generation: 1,
-			target: "subw",
-			task: "Steal boss review",
-			goal: "Steal boss review",
-			followUpOf: wtSrc.taskId,
-		});
-		expect(mgrDenied.ok).toBe(false);
-		expect(mgrDenied.text).toMatch(/outside your management scope/i);
+		await expect(
+			rt.createTask("subw", "Steal boss review", "lead", undefined, { followUpOf: wtSrc.taskId }),
+		).rejects.toThrow(/outside your management scope/i);
 	});
 
 	it("keeps history assignerDepartment separate from target department for followUpOf and dismissed findings", async () => {
@@ -526,51 +500,49 @@ describe("followUpOf read-only review to batch fix conversion and tracking tree 
 		expect(rows.get("t-hist-legacy-boss")?.assignerDepartment).toBeUndefined();
 
 		rt.pool.runTask = async () => ({ status: "done", text: "done" });
-		const delegateFollowUp = (requestId: string, followUpOf: string) =>
-			rt.handleMemberRpc("lead", {
-				kind: "delegate",
-				requestId,
-				generation: 1,
-				target: "subw",
-				task: "Historical follow-up",
-				goal: "Historical follow-up",
-				followUpOf,
-			});
+		const delegateFollowUp = async (followUpOf: string): Promise<{ ok: boolean; text: string }> => {
+			try {
+				await rt.createTask("subw", "Historical follow-up", "lead", undefined, { followUpOf });
+				return { ok: true, text: "ok" };
+			} catch (err) {
+				return { ok: false, text: (err as Error).message };
+			}
+		};
 
 		// Legacy history without assignerDepartment must not authorize via the target department.
-		const legacyDenied = await delegateFollowUp("hist-fu-legacy", "t-hist-legacy-boss");
+		const legacyDenied = await delegateFollowUp("t-hist-legacy-boss");
 		expect(legacyDenied.ok).toBe(false);
 		expect(legacyDenied.text).toMatch(/outside your management scope/i);
 		// Explicit assignerDepartment outside lead scope is still denied even though target department is "sub".
-		const otherDenied = await delegateFollowUp("hist-fu-other", "t-hist-other-assigner-dept");
+		const otherDenied = await delegateFollowUp("t-hist-other-assigner-dept");
 		expect(otherDenied.ok).toBe(false);
 		expect(otherDenied.text).toMatch(/outside your management scope/i);
 
 		// Saved assignerDepartment drives same-department scope, while legacy assigner match keeps compatibility.
-		const savedAllowed = await delegateFollowUp("hist-fu-saved", "t-hist-saved-eng");
+		const savedAllowed = await delegateFollowUp("t-hist-saved-eng");
 		expect(savedAllowed.ok, savedAllowed.text).toBe(true);
 		await rt.settlePending(5_000);
-		const legacyLeadAllowed = await delegateFollowUp("hist-fu-legacy-lead", "t-hist-legacy-lead");
+		const legacyLeadAllowed = await delegateFollowUp("t-hist-legacy-lead");
 		expect(legacyLeadAllowed.ok, legacyLeadAllowed.text).toBe(true);
 		await rt.settlePending(5_000);
 
-		const delegateDependency = (requestId: string, taskId: string) =>
-			rt.handleMemberRpc("lead", {
-				kind: "delegate",
-				requestId,
-				generation: 1,
-				target: "subw2",
-				task: "Historical dependency",
-				goal: "Historical dependency",
-				dependsOn: [{ taskId, condition: "accepted" }],
-			});
-		const depLegacyDenied = await delegateDependency("hist-dep-legacy", "t-hist-legacy-boss");
+		const delegateDependency = async (taskId: string): Promise<{ ok: boolean; text: string }> => {
+			try {
+				await rt.createTask("subw2", "Historical dependency", "lead", undefined, {
+					dependsOn: [{ taskId, condition: "accepted" }],
+				});
+				return { ok: true, text: "ok" };
+			} catch (err) {
+				return { ok: false, text: (err as Error).message };
+			}
+		};
+		const depLegacyDenied = await delegateDependency("t-hist-legacy-boss");
 		expect(depLegacyDenied.ok).toBe(false);
 		expect(depLegacyDenied.text).toMatch(/outside your management scope/i);
-		const depOtherDenied = await delegateDependency("hist-dep-other", "t-hist-other-assigner-dept");
+		const depOtherDenied = await delegateDependency("t-hist-other-assigner-dept");
 		expect(depOtherDenied.ok).toBe(false);
 		expect(depOtherDenied.text).toMatch(/outside your management scope/i);
-		const depSavedAllowed = await delegateDependency("hist-dep-saved", "t-hist-saved-eng");
+		const depSavedAllowed = await delegateDependency("t-hist-saved-eng");
 		expect(depSavedAllowed.ok, depSavedAllowed.text).toBe(true);
 		await rt.settlePending(5_000);
 

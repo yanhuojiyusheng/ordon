@@ -1,7 +1,6 @@
 import { expect, it } from "vitest";
 import { createDeptTool } from "../../src/tools/boss/dept.js";
 import { createHireTool } from "../../src/tools/boss/hire.js";
-import { createReworkTaskTool } from "../../src/tools/boss/rework-task.js";
 import { createTalkTool } from "../../src/tools/boss/talk.js";
 import type { StewardRuntime } from "../../src/workflow/runtime.js";
 
@@ -47,10 +46,9 @@ it("dept answers an aborted signal with the shared cancelled result instead of t
 	expectCancelled(result, "dept");
 });
 
-it("talk / rework_task / hire / dept all abort into the same cancelled shape", async () => {
+it("talk / hire / dept all abort into the same cancelled shape", async () => {
 	const results = await Promise.all([
 		call(createTalkTool(getRuntime), { target: "m", text: "t" }, abortedSignal()),
-		call(createReworkTaskTool(getRuntime), { taskId: "t-1", text: "t" }, abortedSignal()),
 		call(createHireTool(getRuntime), { members: [{ name: "n", codename: "c", persona: "p" }] }, abortedSignal()),
 		call(createDeptTool(getRuntime), { action: "dissolve", department: "d" }, abortedSignal()),
 	]);
@@ -58,13 +56,12 @@ it("talk / rework_task / hire / dept all abort into the same cancelled shape", a
 		"blocked",
 		"blocked",
 		"blocked",
-		"blocked",
 	]);
-	expect(results.map((result) => result.isError), "every aborted Boss tool reports isError=true").toEqual([true, true, true, true]);
+	expect(results.map((result) => result.isError), "every aborted Boss tool reports isError=true").toEqual([true, true, true]);
 	expect(
 		results.map((result) => Object.keys(result.details).sort()),
 		"talk and dept expose exactly the shared {ok,status} keys; hire only adds its mandatory members field",
-	).toEqual([["ok", "status"], ["ok", "status"], ["members", "ok", "status"], ["ok", "status"]]);
+	).toEqual([["ok", "status"], ["members", "ok", "status"], ["ok", "status"]]);
 });
 
 it("the cancellation guard only fires on abort, not on a live signal", async () => {

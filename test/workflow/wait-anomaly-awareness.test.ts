@@ -233,7 +233,8 @@ it("formatStalledCard, findIdleStalledTargets, and get_task live [TEAM STATUS] d
 		expect(stalled.text).toContain("Last operation:\n  model request started");
 		expect(stalled.text).toContain("Runtime:\n  process alive\n  no tool running\n  model request open\n  no retry scheduled");
 		expect(stalled.text).toContain("Available actions:");
-		expect(stalled.text).toContain('rework_task({ taskId: "t-lin"');
+		expect(stalled.text).toContain('get_wf({ wfId: "t-lin" })');
+		expect(stalled.text).toContain('finish_wf({ wfId: "t-lin", outcome: "cancelled" })');
 
 		// 3) Standalone card formatter handles running tool + compacting states cleanly
 		const toolStallCard = formatStalledCard({

@@ -26,11 +26,16 @@ import { sha256 } from "./workflow/_ledger-fixture.ts";
 function workflowRecord(id: string): GraphWorkflowRecord {
 	const now = 1_700_000_000_000;
 	return {
-		version: 2,
+		version: 3,
 		id,
 		owner: "boss",
 		ownerDepartment: "",
-		status: "active",
+		round: 1,
+		reworkCount: 0,
+		contributors: [],
+		entryNodes: [],
+		outputNodes: [],
+		status: "running",
 		nodes: {},
 		nodeOrder: [],
 		edges: [],
@@ -38,6 +43,7 @@ function workflowRecord(id: string): GraphWorkflowRecord {
 		edgeSeq: 0,
 		activitySeq: 0,
 		createdAt: now,
+		roundStartedAt: now,
 		updatedAt: now,
 	};
 }
@@ -46,7 +52,7 @@ function expectDegradedCorruptRead(paths: StewardPaths, pattern: RegExp, label: 
 	const before = sha256(paths.workflows);
 	const warnings: string[] = [];
 	expect(readWorkflowLedger(paths, { onFault: (message) => warnings.push(message) }), label).toEqual({
-		version: 2,
+		version: 3,
 		workflows: {},
 	});
 	expect(warnings, label).toHaveLength(1);
@@ -62,7 +68,7 @@ function expectDegradedCorruptRead(paths: StewardPaths, pattern: RegExp, label: 
 
 it("returns an empty ledger only when workflows.json is absent, and a dirty mutation then persists", () => {
 	const { paths } = freshProject("wf-missing");
-	expect(readWorkflowLedger(paths)).toEqual({ version: 2, workflows: {} });
+	expect(readWorkflowLedger(paths)).toEqual({ version: 3, workflows: {} });
 
 	const result = mutateWorkflowLedger(paths, (ledger, markDirty) => {
 		ledger.workflows["wf-new"] = workflowRecord("wf-new");
@@ -75,7 +81,7 @@ it("returns an empty ledger only when workflows.json is absent, and a dirty muta
 
 it("degrades broken JSON on reads, refuses dirty mutations, and leaves the corrupt bytes untouched", () => {
 	const { paths } = freshProject("wf-broken-json");
-	const corrupt = '{"version":2,"workflows":{"wf-1":{"version":2,"id":"wf-1"';
+	const corrupt = '{"version":3,"workflows":{"wf-1":{"version":3,"id":"wf-1"';
 	writeFileSync(paths.workflows, corrupt);
 	const before = sha256(paths.workflows);
 
@@ -109,10 +115,10 @@ it("treats a 0-byte or whitespace-only existing file as corruption instead of an
 it("rejects invalid top-level structures without rewriting the file", () => {
 	const cases: Array<[string, string, RegExp]> = [
 		["array", "[]", /must be an object/],
-		["empty-object", "{}", /version must be 2/],
-		["wrong-version", JSON.stringify({ version: 3, workflows: {} }), /version must be 2/],
-		["workflows-array", JSON.stringify({ version: 2, workflows: [] }), /workflows must be an object/],
-		["workflows-missing", JSON.stringify({ version: 2 }), /workflows must be an object/],
+		["empty-object", "{}", /version must be 3/],
+		["wrong-version", JSON.stringify({ version: 4, workflows: {} }), /version must be 3/],
+		["workflows-array", JSON.stringify({ version: 3, workflows: [] }), /workflows must be an object/],
+		["workflows-missing", JSON.stringify({ version: 3 }), /workflows must be an object/],
 	];
 	for (const [tag, raw, pattern] of cases) {
 		const { paths } = freshProject(`wf-top-${tag}`);
@@ -126,33 +132,33 @@ it("rejects malformed workflow records, nodes, and edges without dropping them s
 		["non-object workflow", 42, /workflow "wf-1" is not an object/],
 		[
 			"missing owner",
-			{ version: 2, id: "wf-1", owner: "", nodes: {}, edges: [] },
+			{ version: 3, id: "wf-1", owner: "", nodes: {}, edges: [] },
 			/workflow "wf-1" is missing owner/,
 		],
 		[
 			"id mismatch",
-			{ version: 2, id: "wf-other", owner: "boss", nodes: {}, edges: [] },
+			{ version: 3, id: "wf-other", owner: "boss", nodes: {}, edges: [] },
 			/does not match its key/,
 		],
 		[
 			"invalid node kind",
-			{ version: 2, id: "wf-1", owner: "boss", nodes: { n1: { id: "n1", kind: "bogus" } }, edges: [] },
+			{ version: 3, id: "wf-1", owner: "boss", nodes: { n1: { id: "n1", kind: "bogus" } }, edges: [] },
 			/invalid kind: bogus/,
 		],
 		[
 			"node id mismatch",
-			{ version: 2, id: "wf-1", owner: "boss", nodes: { n1: { id: "other", kind: "agent" } }, edges: [] },
+			{ version: 3, id: "wf-1", owner: "boss", nodes: { n1: { id: "other", kind: "agent" } }, edges: [] },
 			/node "n1" has a missing or mismatched id/,
 		],
 		[
 			"edge missing fields",
-			{ version: 2, id: "wf-1", owner: "boss", nodes: {}, edges: [{ id: "e1" }] },
+			{ version: 3, id: "wf-1", owner: "boss", nodes: {}, edges: [{ id: "e1" }] },
 			/missing id\/from\/to\/when/,
 		],
 		[
 			"edge targets unknown node",
 			{
-				version: 2,
+				version: 3,
 				id: "wf-1",
 				owner: "boss",
 				nodes: {},
@@ -163,31 +169,31 @@ it("rejects malformed workflow records, nodes, and edges without dropping them s
 	];
 	for (const [tag, record, pattern] of cases) {
 		const { paths } = freshProject(`wf-bad-${tag.replace(/\W+/g, "-")}`);
-		const bytes = JSON.stringify({ version: 2, workflows: { "wf-1": record } });
+		const bytes = JSON.stringify({ version: 3, workflows: { "wf-1": record } });
 		writeFileSync(paths.workflows, bytes);
 		expectDegradedCorruptRead(paths, pattern, tag);
 		expect(readFileSync(paths.workflows, "utf8"), tag).toBe(bytes);
 	}
 });
 
-it("keeps dropping legacy version-1 ledgers and records on load", () => {
+it("keeps dropping legacy version-1 and version-2 ledgers and records on load", () => {
 	const legacyLedger = freshProject("wf-legacy-ledger");
 	writeFileSync(
 		legacyLedger.paths.workflows,
 		JSON.stringify({
-			version: 1,
-			workflows: { "wf-old": { version: 1, id: "wf-old", owner: "boss", nodes: {}, edges: [] } },
+			version: 2,
+			workflows: { "wf-old": { version: 2, id: "wf-old", owner: "boss", nodes: {}, edges: [] } },
 		}),
 	);
-	expect(readWorkflowLedger(legacyLedger.paths)).toEqual({ version: 2, workflows: {} });
+	expect(readWorkflowLedger(legacyLedger.paths)).toEqual({ version: 3, workflows: {} });
 
 	const legacyRecord = freshProject("wf-legacy-record");
 	writeFileSync(
 		legacyRecord.paths.workflows,
 		JSON.stringify({
-			version: 2,
+			version: 3,
 			workflows: {
-				"wf-old": { version: 1, id: "wf-old", owner: "boss", nodes: {}, edges: [] },
+				"wf-old": { version: 2, id: "wf-old", owner: "boss", nodes: {}, edges: [] },
 				"wf-1": workflowRecord("wf-1"),
 			},
 		}),
@@ -195,13 +201,13 @@ it("keeps dropping legacy version-1 ledgers and records on load", () => {
 	expect(Object.keys(readWorkflowLedger(legacyRecord.paths).workflows)).toEqual(["wf-1"]);
 });
 
-it("round-trips a valid v2 ledger and persists dirty mutations", () => {
+it("round-trips a valid v3 ledger and persists dirty mutations", () => {
 	const { paths } = freshProject("wf-valid");
 	writeFileSync(
 		paths.workflows,
-		JSON.stringify({ version: 2, workflows: { "wf-1": workflowRecord("wf-1") } }),
+		JSON.stringify({ version: 3, workflows: { "wf-1": workflowRecord("wf-1") } }),
 	);
-	expect(readWorkflowLedger(paths).workflows["wf-1"]).toMatchObject({ id: "wf-1", owner: "boss", status: "active" });
+	expect(readWorkflowLedger(paths).workflows["wf-1"]).toMatchObject({ id: "wf-1", owner: "boss", status: "running" });
 
 	mutateWorkflowLedger(paths, (ledger, markDirty) => {
 		ledger.workflows["wf-2"] = workflowRecord("wf-2");
@@ -217,7 +223,7 @@ it("reports a corrupt ledger once per distinct file state and clears the fault a
 	writeFileSync(paths.workflows, "{broken");
 	for (let i = 0; i < 2; i++) {
 		expect(readWorkflowLedger(paths, { onFault: (message) => warnings.push(message) })).toEqual({
-			version: 2,
+			version: 3,
 			workflows: {},
 		});
 	}
@@ -225,14 +231,14 @@ it("reports a corrupt ledger once per distinct file state and clears the fault a
 	expect(warnings[0]).toMatch(/JSON parse failed/);
 
 	// A different corrupt payload (new size/mtime) is a new incident and warns again.
-	writeFileSync(paths.workflows, '{"version":2,"workflows":');
+	writeFileSync(paths.workflows, '{"version":3,"workflows":');
 	expect(readWorkflowLedger(paths, { onFault: (message) => warnings.push(message) })).toEqual({
-		version: 2,
+		version: 3,
 		workflows: {},
 	});
 	expect(warnings).toHaveLength(2);
 
-	writeFileSync(paths.workflows, JSON.stringify({ version: 2, workflows: { "wf-1": workflowRecord("wf-1") } }));
+	writeFileSync(paths.workflows, JSON.stringify({ version: 3, workflows: { "wf-1": workflowRecord("wf-1") } }));
 	expect(readWorkflowLedger(paths).workflows["wf-1"]?.id).toBe("wf-1");
 	expect(workflowLedgerReadFault(paths)).toBeUndefined();
 });
@@ -242,7 +248,7 @@ it("warns through console.warn by default when a corrupt ledger is read without 
 	writeFileSync(paths.workflows, "{broken");
 	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 	try {
-		expect(readWorkflowLedger(paths)).toEqual({ version: 2, workflows: {} });
+		expect(readWorkflowLedger(paths)).toEqual({ version: 3, workflows: {} });
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(String(warn.mock.calls[0]?.[0])).toMatch(/\[pi-steward\] Workflow ledger is corrupt/);
 	} finally {
@@ -252,7 +258,7 @@ it("warns through console.warn by default when a corrupt ledger is read without 
 
 it("runtime.start() degrades on a corrupt workflows.json without throwing or overwriting the file", () => {
 	const { dir, paths } = freshProject("wf-runtime-start");
-	writeFileSync(paths.workflows, '{"version":2,"workflows":');
+	writeFileSync(paths.workflows, '{"version":3,"workflows":');
 	const before = sha256(paths.workflows);
 	const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
 	try {
@@ -299,13 +305,12 @@ it("a member deliver event on a workflow task degrades instead of throwing on a 
 			gates.set(member, () => resolve({ status: "done", text: "ok" }));
 		});
 
-	const created = await rt.handleWorkflowAction("boss", {
-		action: "create",
+	const created = await rt.createWf("boss", {
 		nodes: { step: { target: "w1", goal: "Do the work" } },
 		edges: [],
 	});
 	expect(created.ok, created.message).toBe(true);
-	const wfId = created.workflowId!;
+	const wfId = created.wfId!;
 	const deadline = Date.now() + 8_000;
 	while (Date.now() < deadline && !readWorkflowLedger(paths).workflows[wfId]?.nodes.step?.taskId) {
 		await new Promise((resolve) => setTimeout(resolve, 25));
@@ -319,7 +324,7 @@ it("a member deliver event on a workflow task degrades instead of throwing on a 
 	}
 	expect(gates.has("w1"), "workflow dispatch must reach the member run").toBe(true);
 
-	const corrupt = '{"version":2,"workflows":';
+	const corrupt = '{"version":3,"workflows":';
 	writeFileSync(paths.workflows, corrupt);
 	const before = sha256(paths.workflows);
 	const sender = rt.reload().members.w1!;

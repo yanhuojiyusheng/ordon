@@ -260,7 +260,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 		}
 	});
 
-	it("rejects independent: true combined with contextMode: continue on both create_task and rework_task", async () => {
+	it("rejects independent: true combined with contextMode: continue on create_wf and createTask", async () => {
 		const dir = initGitRepo("steward-independent-continue-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
@@ -268,26 +268,17 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 		saveTeam(paths, team);
 
 		const rt = rtOf(new StewardRuntime({ cwd: dir, deliverToBoss: () => {} }));
-		const gate = deferred<{
-			status: "done";
-			text: string;
-			usage: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
-			cost: number;
-		}>();
-		rt.pool.insert = async () => "";
-		rt.pool.say = async () => {};
-		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
-		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
-		rt.pool.runTask = async () => await gate.promise;
 		try {
-			const created = await rt.createTask("qing", "", undefined, undefined, { independent: true });
-			const rework = await rt.reworkTask("boss", created.taskId, "Re-run clean-room acceptance", undefined, undefined, {
-				contextMode: "continue",
+			await expect(
+				rt.createTask("qing", "", undefined, undefined, { independent: true, contextMode: "continue" }),
+			).rejects.toThrow(/independent/i);
+			const wfBad = await rt.createWf("boss", {
+				target: "qing",
+				options: { independent: true, contextMode: "continue" },
 			});
-			expect(rework.ok).toBe(false);
-			expect(rework.message).toMatch(/independent/i);
+			expect(wfBad.ok).toBe(false);
+			expect(wfBad.message).toMatch(/independent/i);
 		} finally {
-			gate.resolve({ status: "done", text: "done", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 });
 			await rt.stopAndWait();
 		}
 	});

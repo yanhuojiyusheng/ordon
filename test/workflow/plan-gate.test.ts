@@ -5,7 +5,7 @@ import * as __load2 from "../../src/rack/rack-protocol.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import type { Member } from "../../src/team/types.js";
 import type { StewardCommandDeps } from "../../src/extension/steward.js";
-import * as __load3 from "../../src/tools/boss/create-task.js";
+import * as __load3 from "../../src/tools/boss/create-wf.js";
 import { setCardLang } from "../../src/tools/card-lang.js";
 import * as __load0 from "../../src/workflow/readonly.js";
 import * as runtimeModule from "../../src/workflow/runtime.js";
@@ -644,11 +644,11 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	// 3. With an empty team, Boss creating a task via create_task(target="boss") and plan is zero-dialog self-driven, but write stays blocked until the first hires complete.
 	ctx.hasUI = true;
 	const paths = stewardPaths(dir);
-	const createTaskHook = toolOf(handlers, "tool:create_task");
+	const createWfHook = toolOf(handlers, "tool:create_wf");
 	const planHook = toolOf(handlers, "tool:plan");
-	expect(createTaskHook && planHook && !handlers.has("tool:propose_plan"), "the extension must register create_task and plan and no longer propose_plan").toBeTruthy();
-	const rootCreated = await createTaskHook.execute("root-1", { target: "boss", goal: "look at the repo and form a team" }, undefined, undefined, ctx);
-	expect(!rootCreated.isError && rootCreated.details?.target === "boss", `an empty team must let the Boss create its own root task: ${JSON.stringify(rootCreated)}`).toBeTruthy();
+	expect(createWfHook && planHook && !handlers.has("tool:propose_plan"), "the extension must register create_wf and plan and no longer propose_plan").toBeTruthy();
+	const rootCreated = await createWfHook.execute("root-1", { target: "boss", goal: "look at the repo and form a team" }, undefined, undefined, ctx);
+	expect(!rootCreated.isError && rootCreated.details?.isBossRoot === true, `an empty team must let the Boss create its own root workflow: ${JSON.stringify(rootCreated)}`).toBeTruthy();
 	const planned = await planHook.execute(
 		"p1",
 		{ steps: [{ title: "research the repo", status: "done" }, { title: "hire Alex", status: "in_progress" }] },
@@ -683,19 +683,17 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	setCardLang("zh");
 	const summary = renderer(hireTool).renderResult(hired, { expanded: false }, theme, renderContext).render(80).join("\n");
 	expect(summary.includes("已入册") && summary.includes("Alex"), `the hire summary must show the result and the members: ${summary}`).toBeTruthy();
-	const { createCreateTaskTool } = __load3;
+	const { createCreateWfTool } = __load3;
 	const fakeHost = {
 		config: { language: "zh" },
 		blockedByDraft: () => undefined,
 		codenameOf: () => "Alex",
-		createTask: async () => ({ taskId: "task-preview", target: "w1", reportPath: "reports/task-preview.md", reply: "" }),
+		createWf: async () => ({ ok: true, wfId: "wf-preview", wfIds: ["wf-preview"], message: "Workflow wf-preview launched (Alex)" }),
 	} as unknown as StewardRuntime;
-	const createTask = createCreateTaskTool(() => fakeHost);
-	const dispatched = await runTool(createTask, "t1", { target: "w1", goal: "look at the repo" }, ctx);
-	const collapsed = renderer(createTask).renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
-	const expanded = renderer(createTask).renderResult(dispatched, { expanded: true }, theme, renderContext).render(80).join("\n");
-	expect(collapsed.includes("Alex · task-preview") && !collapsed.includes("reports/"), "the dispatch summary must keep the member and the task number").toBeTruthy();
-	expect(expanded.includes("reports/task-preview.md"), "expanding the dispatch result must show the report path").toBeTruthy();
+	const createWf = createCreateWfTool(() => fakeHost);
+	const dispatched = await runTool(createWf, "t1", { target: "w1", goal: "look at the repo" }, ctx);
+	const collapsed = renderer(createWf).renderResult(dispatched, { expanded: false }, theme, renderContext).render(80).join("\n");
+	expect(collapsed.includes("工作流已创建") && collapsed.includes("wf-preview"), `the dispatch summary must keep the badge and wfId: ${collapsed}`).toBeTruthy();
 	const after = { type: "tool_call", toolName: "write", toolCallId: "c5", input: { path: "b.ts", content: "y" } };
 	expect(!(await toolCall(after))?.block, "write must no longer be blocked after the first batch is registered").toBeTruthy();
 	void beforePlanBranch;
@@ -717,8 +715,8 @@ it("gate: real-hook end to end — during the draft phase bash is rewritten into
 	const overCapBatch = Array.from({ length: 21 }, (_, i) => `w${i + 11}`).join(" ");
 	await hookOf(handlers, "cmd:steward")(`hire ${overCapBatch} --部门 docs`, ctx);
 	expect(opened === 0 && !loadTeam(paths).members.w11, "a batch exceeding maxTeamSize is hard-rejected with no popup").toBeTruthy();
-	const finishTaskTool = toolOf(handlers, "tool:finish_task");
-	expect(finishTaskTool && !handlers.has("tool:finish"), "the extension closes work through finish_task only and no longer registers a finish tool").toBeTruthy();
+	const finishWfTool = toolOf(handlers, "tool:finish_wf");
+	expect(finishWfTool && !handlers.has("tool:finish") && !handlers.has("tool:finish_task"), "the extension closes work through finish_wf only and no longer registers finish / finish_task").toBeTruthy();
 	hookOf(handlers, "session_shutdown")?.({ type: "session_shutdown" }, ctx);
 	rmSync(dir, { recursive: true, force: true });
 });
@@ -1339,7 +1337,7 @@ it("P1 regression: readonly.ts blocks ANSI-C quotes, braces, parameter expansion
 		expect(res?.block === true && res.reason.includes(thirdParty), `third-party / disk-writing tools must be blocked during bootstrap: ${thirdParty}: ${JSON.stringify(res)}`).toBeTruthy();
 		expect(!draftToolGate({ toolName: thirdParty, input: {} }, { blocked: undefined }), `third-party tools must pass after registration: ${thirdParty}`).toBeTruthy();
 	}
-	for (const allowedTool of ["read", "grep", "find", "ls", "codemode", "create_task", "plan", "hire", "get_task", "compress"]) {
+	for (const allowedTool of ["read", "grep", "find", "ls", "codemode", "create_wf", "plan", "hire", "get_wf", "compress"]) {
 		expect(!draftToolGate({ toolName: allowedTool, input: {} }, { blocked }), `the bootstrap allowlist must pass ${allowedTool}`).toBeTruthy();
 	}
 });

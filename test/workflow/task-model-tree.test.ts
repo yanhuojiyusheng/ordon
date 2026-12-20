@@ -24,16 +24,13 @@ afterEach(() => {
 });
 import type { StewardPaths } from "../../src/project/paths.ts";
 import type { AssignedTaskRecord, TalkResult } from "../../src/workflow/runtime-types.ts";
-import { assertRejects, buildSampleTeam, callTool, deferred, initGitRepo, rtOf, textOf, type LedgerTask, type TestRuntime } from "./_task-model-fixture.ts";
+import { assertRejects, buildSampleTeam, callTool, deferred, rtOf, type LedgerTask, type TestRuntime } from "./_task-model-fixture.ts";
 import { stewardPaths, createTeamDir, notesFile, taskBodyFile, taskBodyHint } from "../../src/project/paths.ts";
 import * as __load0 from "../../src/rack/member-tasks.ts";
-import * as __load7 from "../../src/team/authz.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam, writeBoard } from "../../src/team/team.ts";
 import * as __load8 from "../../src/tools/boss/note.ts";
 import * as __load11 from "../../src/tools/boss/plan.ts";
-import * as __load5 from "../../src/tools/boss/rework-task.ts";
 import * as __load9 from "../../src/tools/member/note.ts";
-import * as __load6 from "../../src/tools/member/rework-task.ts";
 import * as __load10 from "../../src/tools/wait.ts";
 import * as __load2 from "../../src/workflow/brief.ts";
 import * as injectModule from "../../src/workflow/inject.ts";
@@ -562,77 +559,6 @@ it("task-model/member-parent-visibility: the member block shows the task itself 
 		} finally {
 			rt.stop();
 		}
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-it("task-model/rework-task-decoupled: pure talk never wrongly reactivates a single pending_review; rework_task explicitly reworks and remounts the worktree", async () => {
-	const { createReworkTaskTool } = __load5;
-	const { createMemberReworkTaskTool } = __load6;
-	const { authorize } = __load7;
-
-	const dir = initGitRepo("steward-rework-decoupled-");
-	try {
-		buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-rework-decoupled", deliverToBoss: () => {} }));
-		const inserts: Array<{ name: string; text: string }> = [];
-		let runs = 0;
-		const observedDirs: Array<{ runs: number; dir: string | undefined; prompt: string }> = [];
-		rt.pool.insert = async (name, text) => {
-			inserts.push({ name, text });
-			return "";
-		};
-		rt.pool.say = async () => {};
-		rt.pool.runTask = async (name, prompt) => {
-			runs += 1;
-			observedDirs.push({ runs, dir: rt.pool.memberDir(name), prompt });
-			return { status: "done", text: `round ${runs} complete` };
-		};
-
-		// Permission check: only boss and the original dispatching manager may rework_task
-		expect(authorize(rt.team, { from: "boss", action: "rework_task", assigner: "m_fix" }).ok, "boss should be allowed to rework_task").toBeTruthy();
-		expect(authorize(rt.team, { from: "m_fix", action: "rework_task", assigner: "m_fix" }).ok, "the original assigning manager should be allowed to rework_task").toBeTruthy();
-		expect(!authorize(rt.team, { from: "m_rev", action: "rework_task", assigner: "m_fix" }).ok, "a non-assigning manager must not rework_task").toBeTruthy();
-		expect(!authorize(rt.team, { from: "w1", action: "rework_task", assigner: "w1" }).ok, "an ordinary member must not rework_task").toBeTruthy();
-
-		const bossRoot = await rt.createTask("boss", "top-level root task");
-		const t1 = await rt.createTask("w1", "fix the boundary branch", undefined, undefined, { isolate: true });
-		await rt.settlePending(3000);
-		const wt = rt.worktreeOf(t1.taskId);
-		expect(wt && rt.assignedTasksOf("w1")[0]?.state === "pending_review", "precondition: the isolated task should enter pending_review").toBeTruthy();
-
-		// 1) Ask a factual question with talk before review (with or without taskId): it must never flip pending_review to active, nor rerun, nor switch worktree.
-		const ask1 = await rt.sendTalk("boss", "w1", "which line exactly is the boundary condition you changed?");
-		const ask2 = await rt.sendTalk("boss", "w1", "also, has the cache-invalidation branch been tested?", t1.taskId);
-		expect(ask1.ok && ask2.ok, `pure talk should both succeed: ${JSON.stringify([ask1, ask2])}`).toBeTruthy();
-		expect(runs, `pure talk must not trigger a rework rerun, actual runs=${runs}`).toBe(1);
-		expect(rt.assignedTasksOf("w1")[0]?.state, "after pure talk the task must stay pending_review").toBe("pending_review");
-		expect(rt.pool.memberDir("w1"), "pure talk must not remount the isolated worktree").toBe(undefined);
-		expect(inserts.length === 2 && inserts[1]?.text.includes(`(task ${t1.taskId})`), "pure talk with a taskId only annotates context").toBeTruthy();
-
-		// 2) Boss tool and Member tool checks: the boss root task is refused; a normal task is explicitly reworked and switched back to its original worktree.
-		const bossTool = createReworkTaskTool(() => rt as unknown as StewardRuntime);
-		expect(bossTool.exposure, "boss rework_task must declare model-only").toBe("model-only");
-		const rootRefused = await callTool(bossTool, "rw-root", { taskId: bossRoot.taskId, text: "redo it" });
-		expect(rootRefused.isError && (textOf(rootRefused)).includes("is the boss root task"), `rework_task must not target the boss root task: ${JSON.stringify(rootRefused)}`).toBeTruthy();
-
-		// Programmatic createTask bypasses the create_task gate; this test exercises worktree re-attachment, so take the explicit emergency bypass and leave the default gate to the department gate tests.
-		const rwRes = await callTool(bossTool, "rw-1", { taskId: t1.taskId, text: "add empty-array boundary unit tests", overrideManager: true });
-		expect(!rwRes.isError && rwRes.details?.status === "reworked", `rework_task should rework successfully: ${JSON.stringify(rwRes)}`).toBeTruthy();
-		await rt.settlePending(3000);
-		expect(runs === 2 && observedDirs[1]?.dir === wt!.path, `rework_task must run back in the original worktree: ${JSON.stringify(observedDirs)}`).toBeTruthy();
-		expect(observedDirs[1]?.prompt.includes("get_task") && !observedDirs[1]?.prompt.includes("add empty-array boundary unit tests"), `the start prompt must point at the latest contract, not repost the old rework body: ${observedDirs[1]?.prompt}`).toBeTruthy();
-
-		// 3) The manager-side tool emits a rework_task event frame
-		const emitted: Array<{ kind: string; taskId?: string }> = [];
-		const mgrTool = createMemberReworkTaskTool(1, (ev: { kind: string; taskId?: string }) => { emitted.push(ev); return true; });
-		expect(mgrTool.exposure, "member rework_task must declare model-only").toBe("model-only");
-		const mgrRes = await callTool(mgrTool, "rw-m1", { taskId: t1.taskId, text: "complete the log assertions" });
-		expect(!mgrRes.isError && emitted.length === 1 && emitted[0]?.kind === "rework_task" && emitted[0]?.taskId === t1.taskId, `the manager tool should emit a rework_task frame: ${JSON.stringify(emitted)}`).toBeTruthy();
-
-		await rt.stopAndWait();
-		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

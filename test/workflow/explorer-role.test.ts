@@ -268,13 +268,6 @@ it("explorer/runtime: failed explorer task stays pending_review, keeps its conte
 		expect(order, "a failed explorer task must not wipe context after the round").toEqual(["pre-reset", "run-1"]);
 		const row = readTaskLedger(paths).get(d.taskId!);
 		expect(row?.state).toBe("pending_review");
-
-		// Rework continues the same investigation: its context must survive (no pre-task reset), then it auto-closes and resets.
-		const rework = await rt.reworkTask("boss", d.taskId!, "retry and dig into src/c.ts");
-		expect(rework.ok, JSON.stringify(rework)).toBe(true);
-		await drainPending(rt);
-		expect(order).toEqual(["pre-reset", "run-1", "run-2", "reset"]);
-		expect(readTaskLedger(paths).get(d.taskId!)).toBeUndefined();
 		rt.stop();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

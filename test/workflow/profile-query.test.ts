@@ -6,8 +6,8 @@ import type { ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
-import { createMemberGetTaskTool } from "../../src/tools/member/get-task.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { PROFILE_NOT_FOUND_PREFIX, profileKey } from "../../src/workflow/member-profile.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
@@ -70,7 +70,7 @@ function writeProfilesStore(root: string, records: Record<string, ReturnType<typ
 	writeFileSync(join(root, "member-profiles.json"), JSON.stringify({ version: 1, profiles: records }), "utf8");
 }
 
-describe("get_task profiles metadata and section consistency", () => {
+describe("get_wf profiles metadata and section consistency", () => {
 	it("reports section=profiles for module/member implicit profiles, including explicit section=ready, on both boss and member tools", async () => {
 		const { dir, rt } = setupRuntime("profile-query-section");
 		hireMembers(rt.team, rt.paths, [{ name: "bai", codename: "Bai", role: "worker", department: "" }]);
@@ -79,9 +79,9 @@ describe("get_task profiles metadata and section consistency", () => {
 			[profileKey("bai", 1)]: profileRecord("bai", 2, { workflow: { count: 2, lastAt: 2_000 } }),
 		});
 
-		const bossTool = createGetTaskTool(() => rt);
+		const bossTool = createGetWfTool(() => rt);
 		const bossCases: Array<{
-			params: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string };
+			params: { wfId?: string; section?: "all" | "plan" | "assigned" | "ready" | "profiles"; member?: string; module?: string };
 			section: string;
 			expectText: string;
 		}> = [
@@ -91,20 +91,20 @@ describe("get_task profiles metadata and section consistency", () => {
 			{ params: { section: "plan", member: "bai" }, section: "profiles", expectText: "[MEMBER PROFILES" },
 			{ params: { section: "ready" }, section: "ready", expectText: "[READY]" },
 			{ params: {}, section: "assigned", expectText: "" },
-			{ params: { taskId: "t-missing", module: "workflow" }, section: "assigned", expectText: "not found" },
+			{ params: { wfId: "wf-missing", module: "workflow" }, section: "assigned", expectText: "not found" },
 		];
 		for (const [index, c] of bossCases.entries()) {
 			const res = await bossTool.execute(`b-${index}`, c.params, undefined, undefined, fakeToolCtx(dir));
 			expect(res.details).toMatchObject({ section: c.section });
 			if (c.expectText) expect(contentText(res)).toContain(c.expectText);
-			if (c.params.taskId) expect(res.isError).toBe(true);
+			if (c.params.wfId) expect(res.isError).toBe(true);
 		}
 
-		const memberTool = createMemberGetTaskTool((taskId, section, filter) =>
-			readMemberTasksFromDisk(rt.paths.root, "bai", "worker", taskId, 1, section, filter),
+		const memberTool = createMemberGetWfTool((wfId, section, filter) =>
+			readMemberTasksFromDisk(rt.paths.root, "bai", "worker", wfId, 1, section, filter),
 		);
 		const memberCases: Array<{
-			params: { taskId?: string; section?: "all" | "ready" | "profiles"; member?: string; module?: string };
+			params: { wfId?: string; section?: "all" | "ready" | "profiles"; member?: string; module?: string };
 			section: string;
 			expectText: string;
 		}> = [
@@ -114,13 +114,13 @@ describe("get_task profiles metadata and section consistency", () => {
 			{ params: { member: "bai" }, section: "profiles", expectText: "[MEMBER PROFILES" },
 			{ params: { section: "ready", module: "workflow" }, section: "profiles", expectText: "[MEMBER PROFILES" },
 			{ params: { section: "ready", member: "bai" }, section: "profiles", expectText: "[MEMBER PROFILES" },
-			{ params: { taskId: "t-missing", module: "workflow" }, section: "all", expectText: "No unclosed tasks you can view" },
+			{ params: { wfId: "wf-missing", module: "workflow" }, section: "all", expectText: "No unclosed tasks you can view" },
 		];
 		for (const [index, c] of memberCases.entries()) {
 			const res = await memberTool.execute(`m-${index}`, c.params, undefined, undefined, fakeToolCtx(dir));
 			expect(res.details).toMatchObject({ section: c.section });
 			if (c.expectText) expect(contentText(res)).toContain(c.expectText);
-			if (c.params.taskId) expect(res.isError).toBe(true);
+			if (c.params.wfId) expect(res.isError).toBe(true);
 		}
 	});
 
@@ -142,8 +142,8 @@ describe("get_task profiles metadata and section consistency", () => {
 		expect(byModule).toContain("lead · manager");
 		expect(byModule).not.toContain("ghost");
 
-		const tool = createMemberGetTaskTool((taskId, section, filter) =>
-			readMemberTasksFromDisk(root, "lead", "manager", taskId, 1, section, filter),
+		const tool = createMemberGetWfTool((wfId, section, filter) =>
+			readMemberTasksFromDisk(root, "lead", "manager", wfId, 1, section, filter),
 		);
 		const selfRes = await tool.execute("f-1", { section: "profiles", member: "lead" }, undefined, undefined, fakeToolCtx(root));
 		expect(selfRes.isError).toBeFalsy();

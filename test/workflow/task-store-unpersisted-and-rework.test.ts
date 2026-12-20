@@ -1354,7 +1354,7 @@ it("task-ledger-persist/I6-Registration succeeded but reload snapshot lacks this
 			`when settled=true, no unregistered note may appear: ${text}`,
 		).toBeTruthy();
 		expect(
-			text.includes(`finish_task({ taskId: "${taskId}" })`),
+			text.includes(`finish_wf({ wfId: "${taskId}" })`),
 			`settled=true must have doneHint: ${text}`,
 		).toBeTruthy();
 		// The barrier closes on settled alone.

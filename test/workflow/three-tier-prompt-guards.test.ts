@@ -216,7 +216,9 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	for (const md of [bossMd, managerMd]) {
 		expect(md).toContain("bg_task");
 		expect(md).toContain("writeScope");
-		expect(md).toContain("rework_task");
+		expect(md).toContain("create_wf");
+		expect(md).toContain("finish_wf");
+		expect(md).not.toContain("rework_task");
 	}
 });
 

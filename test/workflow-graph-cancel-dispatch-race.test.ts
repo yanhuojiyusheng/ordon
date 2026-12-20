@@ -72,15 +72,14 @@ it("cancels the task created by an in-flight dispatch when its workflow was canc
 		return res;
 	}) as StewardRuntime["createTask"];
 
-	const creating = rt.handleWorkflowAction("boss", {
-		action: "create",
+	const creating = rt.createWf("boss", {
 		name: "cancel-race",
 		nodes: { work: { target: "w1", goal: "Race task" } },
 	});
 	await dispatchStarted;
 	const wfId = Object.keys(readWorkflowLedger(paths).workflows)[0]!;
 	expect(wfId).toBeTruthy();
-	const cancelled = await rt.handleWorkflowAction("boss", { action: "cancel", workflowId: wfId });
+	const cancelled = await rt.finishWf("boss", { wfId, outcome: "cancelled" });
 	expect(cancelled.ok).toBe(true);
 	expect(readWorkflowLedger(paths).workflows[wfId]).toBeUndefined();
 

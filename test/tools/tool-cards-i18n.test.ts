@@ -1,14 +1,13 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { expect, it } from "vitest";
 import { cardLang, setCardLang } from "../../src/tools/card-lang.js";
-import { createCreateTaskTool } from "../../src/tools/boss/create-task.js";
-import { createFinishTaskTool } from "../../src/tools/boss/finish-task.js";
+import { createCreateWfTool } from "../../src/tools/boss/create-wf.js";
+import { createFinishWfTool } from "../../src/tools/boss/finish-wf.js";
 import { createFireTool } from "../../src/tools/boss/fire.js";
 import { createHireTool } from "../../src/tools/boss/hire.js";
 import { createPlanTool } from "../../src/tools/boss/plan.js";
-import { createReworkTaskTool } from "../../src/tools/boss/rework-task.js";
 import { createTalkTool } from "../../src/tools/boss/talk.js";
-import { createUpdateTaskTool } from "../../src/tools/boss/update-task.js";
+import { createUpdateWfTool } from "../../src/tools/boss/update-wf.js";
 import { createMemberPlanTool } from "../../src/tools/member/plan.js";
 import type { StewardRuntime } from "../../src/workflow/runtime.js";
 
@@ -59,33 +58,31 @@ it("card language: execute writes config.language and render reads the cache (fa
 	expect(cardLang(), "falls back to en when unrefreshed").toBe("en");
 	setCardLang("zh");
 	expect(cardLang(), "zh is used after the execute refresh").toBe("zh");
-	// create_task's execute is the wiring sample for "runtime -> setCardLang": a fake runtime reporting zh makes the card render Chinese.
+	// create_wf's execute is the wiring sample for "runtime -> setCardLang": a fake runtime reporting zh makes the card render Chinese.
 	setCardLang("en");
-	const tool = stubbed(createCreateTaskTool(() => fakeRuntime));
+	const wfRuntime = {
+		config: { language: "zh" },
+		createWf: async () => ({ ok: true, wfId: "wf-1", message: "created" }),
+	} as unknown as StewardRuntime;
+	const tool = stubbed(createCreateWfTool(() => wfRuntime));
 	await tool.execute("call-1", { target: "boss", goal: "x" } as never, undefined, undefined, {
 		cwd: "/tmp",
 	} as never);
 	expect(cardLang(), "execute must refresh runtime.config.language into the card language").toBe("zh");
 });
 
-it("bilingual cards: create_task / plan(boss) / member plan", () => {
+it("bilingual cards: create_wf / plan(boss) / member plan", () => {
 	bothLangs(
-		stubbed(createCreateTaskTool(getRuntime)),
-		textResult({ status: "accepted", codename: "w1", taskId: "t-1" }),
-		"Task created",
-		"已建任务",
+		stubbed(createCreateWfTool(getRuntime)),
+		textResult({ ok: true, wfId: "wf-1" }),
+		"Workflow launched",
+		"工作流已创建",
 	);
 	bothLangs(
-		stubbed(createCreateTaskTool(getRuntime)),
-		textResult({ status: "batch", total: 2, succeeded: 2, failed: 0, taskIds: ["t-1", "t-2"], targets: ["Bai", "Yan"], results: [] }),
-		"Created 2 task(s)",
-		"已批量建任务 2 项",
-	);
-	bothLangs(
-		stubbed(createCreateTaskTool(getRuntime)),
-		textResult({ status: "batch", total: 2, succeeded: 1, failed: 1, taskIds: ["t-1"], targets: ["Bai"], results: [] }),
-		"Batch create_task: 1 succeeded / 1 failed",
-		"批量建任务：成功 1 / 失败 1",
+		stubbed(createCreateWfTool(getRuntime)),
+		textResult({ ok: false, status: "error" }),
+		"create_wf failed",
+		"创建工作流失败",
 	);
 	bothLangs(
 		stubbed(createPlanTool(getRuntime)),
@@ -108,54 +105,41 @@ it("bilingual cards: create_task / plan(boss) / member plan", () => {
 	expect(render(rackPlan, textResult({ status: "updated", taskId: "t-2", steps: [] }))).toContain("Plan cleared (t-2)");
 });
 
-it("bilingual cards: rework_task / talk / update_task", () => {
-	const rework = stubbed(createReworkTaskTool(getRuntime));
-	bothLangs(
-		rework,
-		textResult({ status: "reworked", state: "queued", codename: "w1", taskId: "t-1" }),
-		"Requeued for rework",
-		"已排队返工",
-	);
-	bothLangs(
-		rework,
-		textResult({ status: "reworked", state: "active", codename: "w1", taskId: "t-1" }),
-		"Sent back for rework",
-		"已打回返工",
-	);
+it("bilingual cards: talk / update_wf", () => {
 	bothLangs(stubbed(createTalkTool(getRuntime)), textResult({ status: "sent", codename: "w1" }), "Talk sent", "已对话");
 	bothLangs(
-		stubbed(createUpdateTaskTool(getRuntime)),
-		textResult({ status: "updated", codename: "w1", taskId: "t-1" }),
-		"Task updated",
-		"已改任务",
+		stubbed(createUpdateWfTool(getRuntime)),
+		textResult({ ok: true, wfId: "wf-1", codename: "w1" }),
+		"Workflow updated",
+		"契约已更新",
+	);
+	bothLangs(
+		stubbed(createUpdateWfTool(getRuntime)),
+		textResult({ ok: false, status: "error" }),
+		"update_wf failed",
+		"更新失败",
 	);
 });
 
-it("bilingual cards: finish_task single/batch (with list separator)", () => {
-	const finish = stubbed(createFinishTaskTool(getRuntime));
+it("bilingual cards: finish_wf done/cancelled/failed", () => {
+	const finish = stubbed(createFinishWfTool(getRuntime));
 	bothLangs(
 		finish,
-		textResult({ status: "finished", outcome: "done", codename: "w1", taskId: "t-1" }),
-		"Accepted & closed",
-		"已验收结单",
+		textResult({ ok: true, outcome: "done", wfIds: ["wf-1"], succeeded: 1, failed: 0 }),
+		"Workflow settled",
+		"工作流已收尾",
 	);
 	bothLangs(
 		finish,
-		textResult({ status: "finished", outcome: "cancelled", codename: "w1", taskId: "t-1" }),
-		"Task cancelled",
-		"已取消任务",
+		textResult({ ok: true, outcome: "cancelled", wfIds: ["wf-1"], succeeded: 1, failed: 0 }),
+		"Workflow cancelled",
+		"工作流已取消",
 	);
 	bothLangs(
 		finish,
-		textResult({ status: "batch", outcome: "done", failed: 0, succeeded: 2, taskIds: ["t-1", "t-2"] }),
-		"Accepted & closed 2 task(s) · t-1, t-2",
-		"已批量验收结单 2 项 · t-1、t-2",
-	);
-	bothLangs(
-		finish,
-		textResult({ status: "batch", outcome: "cancelled", failed: 1, succeeded: 2, taskIds: ["t-1"] }),
-		"Batch cancel: 2 succeeded / 1 failed",
-		"批量取消：成功 2 / 失败 1",
+		textResult({ ok: false, outcome: "done", wfIds: ["wf-1"], succeeded: 0, failed: 1 }),
+		"finish_wf failed",
+		"工作流收尾失败",
 	);
 });
 

@@ -916,53 +916,6 @@ it("task-ledger-persist/L2-reconcilePublishedRuns must not prematurely push unfi
 		rt.stop();
 	}
 });
-it('task-ledger-persist/L3-After update_task rework lands, ledger read corrupt: recognize TaskStore.readFault and report "ledger re-read failed"', async () => {
-	const fixture = freshProject("ledger-update-reload-fault");
-	buildTeam(fixture);
-	const taskId = "t-20261208010003-reload-fault";
-	seedLedger(fixture.paths, [
-		{
-			taskId,
-			target: "w1",
-			assigner: "boss",
-			assignerLabel: "boss",
-			text: "Pending acceptance old contract",
-			state: "pending_review",
-			reportPath: reportFile(fixture.paths, taskId),
-			createdAt: 1,
-			generation: 1,
-			reportedDone: true,
-		},
-	]);
-	const rt = runtimeInternals(
-		new StewardRuntime({
-			cwd: fixture.dir,
-			sessionId: "sess-update-fault",
-			deliverToBoss: () => {},
-			onWarning: () => {},
-		}),
-	);
-	stubPool(rt);
-	// Break tasks.json right after reworkTask has just settled, verifying updateTask is no longer fooled by the swallowing reloadAssignedTasks.
-	const origRework = rt.tasks.reworkTask.bind(rt.tasks);
-	rt.tasks.reworkTask = async (...args) => {
-		const res = await origRework(...args);
-		writeFileSync(fixture.paths.tasks, "{broken", "utf8");
-		return res;
-	};
-	try {
-		const updated = await rt.updateTask("boss", taskId, {
-			goal: "Revised contract",
-		});
-		expect(
-			updated.ok && updated.message.includes("ledger re-read failed"),
-			`Ledger corruption after rework must explicitly report ledger reread failure: ${JSON.stringify(updated)}`,
-		).toBeTruthy();
-	} finally {
-		await rt.stopAndWait();
-		rt.stop();
-	}
-});
 it("task-ledger-persist/L4-Member status block when ledger corrupt only marks ledger=corrupt, no stale queued/review counts", async () => {
 	const fixture = freshProject("member-state-corrupt-header");
 	buildTeam(fixture);

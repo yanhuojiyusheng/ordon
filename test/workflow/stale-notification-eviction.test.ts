@@ -391,7 +391,7 @@ it("rework and talk semantics: rework evicts stale v1 deliver while talk and aut
 			}
 		).delivery;
 
-		// 1) Worker delivers v1 while Boss runs, then Boss sends it back for rework -> stale v1 must be evicted!
+		// 1) Worker delivers v1 while Boss runs, then Boss closes it -> stale v1 must be evicted!
 		delivery.deliverDeliverable(loaded.members.w1!, {
 			kind: "deliver",
 			generation: 1,
@@ -400,9 +400,9 @@ it("rework and talk semantics: rework evicts stale v1 deliver while talk and aut
 			body: "## Summary\n\nOld v1 body",
 			expectedVersion: 1,
 		});
-		const rw = await rt.reworkTask("boss", tW.taskId, "Need edge case coverage");
-		expect(rw.ok, rw.message).toBe(true);
-		expect(readTaskLedger(paths).get(tW.taskId)?.deliverableReceiptPending).toBeUndefined();
+		const finW = await rt.finishTask("boss", tW.taskId, { outcome: "done" });
+		expect(finW.ok, finW.message).toBe(true);
+		expect(readTaskLedger(paths).has(tW.taskId)).toBe(false);
 
 		// 2) Worker sends a talk referencing tW, and explorer auto-closes tE via deliver -> BOTH must survive!
 		const talkRes = await rt.sendTalk("w1", "boss", "Quick clarification question", tW.taskId);

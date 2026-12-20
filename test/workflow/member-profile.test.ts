@@ -8,8 +8,8 @@ import { runStewardCommand } from "../../src/extension/steward.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { fireMembers, hireMembers, saveTeam } from "../../src/team/team.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
-import { createMemberGetTaskTool } from "../../src/tools/member/get-task.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import {
 	extractModuleFromPath,
 	extractModulesFromPaths,
@@ -145,7 +145,7 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		const fin1 = await rt.finishTask("boss", t1.taskId, { outcome: "done", merge: true });
 		expect(fin1.ok).toBe(true);
 
-		// 2) Reworked task touching `team` -> done=2, first-pass=1, reworks=1, modules: team(2), project(1).
+		// 2) Second task touching `team` with v2 delivery -> done=2, first-pass=2, reworks=0, modules: team(2), project(1).
 		const t2 = await rt.createTask("bai", "Harden approval token ghp_1234567890abcdef1234567890abcdef1234", "boss", undefined, {
 			isolate: true,
 		});
@@ -159,9 +159,6 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 			body: "## Summary\n\nFirst draft",
 			expectedVersion: 1,
 		});
-		const rw = await rt.reworkTask("boss", t2.taskId, "Handle edge case");
-		expect(rw.ok).toBe(true);
-		await rt.settlePending(5_000);
 		const del2b = await rt.handleMemberRpc("bai", {
 			kind: "deliver",
 			requestId: "p-del-2b",
@@ -191,8 +188,8 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		const store = readMemberProfiles(rt.paths.memberProfiles);
 		const baiProf = store.profiles[profileKey("bai", 1)];
 		expect(baiProf?.doneCount).toBe(2);
-		expect(baiProf?.firstPassCount).toBe(1);
-		expect(baiProf?.reworkCount).toBe(1);
+		expect(baiProf?.firstPassCount).toBe(2);
+		expect(baiProf?.reworkCount).toBe(0);
 		expect(baiProf?.modules.team?.count).toBe(2);
 		expect(baiProf?.modules.project?.count).toBe(1);
 		expect(baiProf?.modules.tui).toBeUndefined();
@@ -204,19 +201,19 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		expect(expProf?.firstPassCount).toBe(1);
 		expect(expProf?.modules.workflow?.count).toBe(1);
 
-		// Boss get_task({ section: "profiles" }) is read-only and returns formatted objective summary.
-		const bossGetTask = createGetTaskTool(() => rt);
-		expect(Object.keys(bossGetTask.parameters.properties)).not.toContain("reset");
-		const listRes = await bossGetTask.execute("g-1", { section: "profiles" }, undefined, undefined, fakeToolCtx(dir));
+		// Boss get_wf({ section: "profiles" }) is read-only and returns formatted objective summary.
+		const bossGetWf = createGetWfTool(() => rt);
+		expect(Object.keys(bossGetWf.parameters.properties)).not.toContain("reset");
+		const listRes = await bossGetWf.execute("g-1", { section: "profiles" }, undefined, undefined, fakeToolCtx(dir));
 		expect(listRes.isError).toBeFalsy();
 		const listText = contentText(listRes);
 		expect(listText).toContain("[MEMBER PROFILES]");
 		expect(listText).toContain("bai (Bai) · worker");
 		expect(listText).toContain("modules: team (2), project (1)");
-		expect(listText).toContain("done: 2 · first-pass: 1 · reworks: 1");
+		expect(listText).toContain("done: 2 · first-pass: 2 · reworks: 0");
 
 		// Module filter narrows to matching member.
-		const modRes = await bossGetTask.execute("g-2", { section: "profiles", module: "workflow" }, undefined, undefined, fakeToolCtx(dir));
+		const modRes = await bossGetWf.execute("g-2", { section: "profiles", module: "workflow" }, undefined, undefined, fakeToolCtx(dir));
 		expect(modRes.isError).toBeFalsy();
 		expect(contentText(modRes)).toContain("exp (Scout)");
 		expect(contentText(modRes)).not.toContain("bai (Bai)");
@@ -225,7 +222,7 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		fireMembers(rt.team, rt.paths, ["bai"]);
 		hireMembers(rt.team, rt.paths, [{ name: "bai", codename: "BaiNew", role: "worker", department: "" }]);
 		saveTeam(rt.paths, rt.team);
-		const gen2Res = await bossGetTask.execute("g-3", { section: "profiles", member: "bai" }, undefined, undefined, fakeToolCtx(dir));
+		const gen2Res = await bossGetWf.execute("g-3", { section: "profiles", member: "bai" }, undefined, undefined, fakeToolCtx(dir));
 		expect(gen2Res.isError).toBeFalsy();
 		expect(contentText(gen2Res)).toContain("no completed tasks recorded yet");
 	});
@@ -274,8 +271,8 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		expect(finSub.ok, finSub.message).toBe(true);
 
 		// Boss view: shows `lead` with aggregated `dept modules: tui (1), workflow (1)`, hides `subw`!
-		const bossGetTask = createGetTaskTool(() => rt);
-		const bossList = await bossGetTask.execute("b-1", { section: "profiles" }, undefined, undefined, fakeToolCtx(dir));
+		const bossGetWf = createGetWfTool(() => rt);
+		const bossList = await bossGetWf.execute("b-1", { section: "profiles" }, undefined, undefined, fakeToolCtx(dir));
 		expect(bossList.isError).toBeFalsy();
 		const bossText = contentText(bossList);
 		expect(bossText).toContain("lead (Lead) · manager [dept: eng]");
@@ -285,18 +282,18 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		expect(bossText).not.toContain("Yan");
 
 		// Boss filtering by module "workflow" matches the sitting manager via `dept modules`.
-		const bossMod = await bossGetTask.execute("b-2", { section: "profiles", module: "workflow" }, undefined, undefined, fakeToolCtx(dir));
+		const bossMod = await bossGetWf.execute("b-2", { section: "profiles", module: "workflow" }, undefined, undefined, fakeToolCtx(dir));
 		expect(bossMod.isError).toBeFalsy();
 		expect(contentText(bossMod)).toContain("lead (Lead)");
 
 		// Boss explicitly requesting hidden subordinate `subw` is blocked by direct-chain boundary.
-		const bossHidden = await bossGetTask.execute("b-3", { section: "profiles", member: "subw" }, undefined, undefined, fakeToolCtx(dir));
+		const bossHidden = await bossGetWf.execute("b-3", { section: "profiles", member: "subw" }, undefined, undefined, fakeToolCtx(dir));
 		expect(bossHidden.isError).toBe(true);
 		expect(contentText(bossHidden)).toContain("Direct-chain boundary");
 
-		// Manager `lead` via member get_task sees direct subordinate `subw` directly (disk read, zero RPC).
-		const mgrTool = createMemberGetTaskTool((taskId, section, filter) =>
-			readMemberTasksFromDisk(rt.paths.root, "lead", "manager", taskId, 1, section, filter),
+		// Manager `lead` via member get_wf sees direct subordinate `subw` directly (disk read, zero RPC).
+		const mgrTool = createMemberGetWfTool((wfId, section, filter) =>
+			readMemberTasksFromDisk(rt.paths.root, "lead", "manager", wfId, 1, section, filter),
 		);
 		const mgrList = await mgrTool.execute("m-1", { section: "profiles" }, undefined, undefined, fakeToolCtx(dir));
 		expect(mgrList.isError).toBeFalsy();
@@ -305,8 +302,8 @@ describe("member profiles lifecycle, visibility, and CLI reset", () => {
 		expect(contentText(mgrList)).not.toContain("directw");
 
 		// Ordinary worker can inspect self, but cannot inspect another member.
-		const workerTool = createMemberGetTaskTool((taskId, section, filter) =>
-			readMemberTasksFromDisk(rt.paths.root, "subw", "worker", taskId, 1, section, filter),
+		const workerTool = createMemberGetWfTool((wfId, section, filter) =>
+			readMemberTasksFromDisk(rt.paths.root, "subw", "worker", wfId, 1, section, filter),
 		);
 		const selfRes = await workerTool.execute("w-1", { section: "profiles" }, undefined, undefined, fakeToolCtx(dir));
 		expect(selfRes.isError).toBeFalsy();

@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { computeWorktreeContentFingerprint } from "../../src/workflow/acceptance-runner.ts";
 import { hireMembers, saveTeam } from "../../src/team/team.ts";
 import { ZERO_USAGE } from "../../src/team/types.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
 import {
 	computeMedian,
 	formatMemberProfilesView,
@@ -319,35 +319,27 @@ describe("member profile quality & efficiency runtime E2E", () => {
 		await runControlledReview(t1, "Accepted: clean patch", "r-1");
 		await rt.finishTask("boss", t1, { outcome: "done" });
 
-		// 2) Review 2: Changes Required -> Boss calls rework_task -> adopted=1!
-		const t2 = await runWorkerDelivery("Task 2", "d-2");
-		await runControlledReview(t2, "Changes Required: missing error handling", "r-2");
-		const rew = await rt.reworkTask("boss", t2, "Fix error handling per review");
-		expect(rew.ok, rew.message).toBe(true);
-		await rt.settlePending(5_000);
-		await rt.finishTask("boss", t2, { outcome: "done" });
-
-		// 3) Review 3: Gaps Found -> Boss ignores and finishes done -> adopted stays 1!
+		// 2) Review 2: Gaps Found -> Boss ignores and finishes done -> adopted stays 0!
 		const t3 = await runWorkerDelivery("Task 3", "d-3");
 		await runControlledReview(t3, "Gaps Found: minor doc gap", "r-3");
 		await rt.finishTask("boss", t3, { outcome: "done" });
 
-		// 4) Review 4: Changes Required -> Boss cancels subject task -> adopted=2!
+		// 3) Review 3: Changes Required -> Boss cancels subject task -> adopted=1!
 		const t4 = await runWorkerDelivery("Task 4", "d-4");
 		await runControlledReview(t4, "Changes Required: wrong architecture", "r-4");
 		await rt.finishTask("boss", t4, { outcome: "cancelled" });
 
 		const store = readMemberProfiles(rt.paths.memberProfiles);
 		const chen = store.profiles[profileKey("chen", 1)]!;
-		expect(chen.reviewStats?.reviewedCount).toBe(4);
-		expect(chen.reviewStats?.flaggedCount).toBe(3);
-		expect(chen.reviewStats?.adoptedCount).toBe(2);
+		expect(chen.reviewStats?.reviewedCount).toBe(3);
+		expect(chen.reviewStats?.flaggedCount).toBe(2);
+		expect(chen.reviewStats?.adoptedCount).toBe(1);
 
-		const getTask = createGetTaskTool(() => rt);
-		const detailRes = await getTask.execute("g-chen", { section: "profiles", member: "chen" }, undefined, undefined, fakeToolCtx(dir));
+		const getWf = createGetWfTool(() => rt);
+		const detailRes = await getWf.execute("g-chen", { section: "profiles", member: "chen" }, undefined, undefined, fakeToolCtx(dir));
 		expect(detailRes.isError).toBeFalsy();
 		const text = contentText(detailRes);
-		expect(text).toContain("reviewed: 4 · flagged issues: 3 · adopted: 2/3 (67%)");
+		expect(text).toContain("reviewed: 3 · flagged issues: 2 · adopted: 1/2");
 	});
 
 	it("records first-check pass rate from cached verification without counting unchecked tasks, and backfills metrics.jsonl on cold start", async () => {
@@ -422,7 +414,7 @@ describe("member profile quality & efficiency runtime E2E", () => {
 			return fp;
 		};
 
-		// Task A: v1 cached check FAILED -> reworked -> v2 -> finished done -> firstCheckPassed MUST stay false.
+		// Task A: v1 cached check FAILED -> v2 -> finished done -> firstCheckPassed MUST stay false.
 		runHeldTurn();
 		const tA = await rt.createTask("hai", "Task A", "boss", undefined, { isolate: true });
 		recordTaskVerification(rt.paths, tA.taskId, {
@@ -446,12 +438,6 @@ describe("member profile quality & efficiency runtime E2E", () => {
 			expectedVersion: 1,
 		});
 		expect(delA1.ok, delA1.text).toBe(true);
-		releaseTurn();
-		await rt.settlePending(5_000);
-
-		runHeldTurn();
-		const rewA = await rt.reworkTask("boss", tA.taskId, "Fix typecheck");
-		expect(rewA.ok, rewA.message).toBe(true);
 		recordTaskVerification(rt.paths, tA.taskId, {
 			command: "pnpm typecheck",
 			normalizedCommand: "pnpm typecheck",
@@ -525,15 +511,15 @@ describe("member profile quality & efficiency runtime E2E", () => {
 		const finalStore = readMemberProfiles(rt.paths.memberProfiles);
 		const hai = finalStore.profiles[profileKey("hai", 1)]!;
 		expect(hai.doneCount).toBe(3);
-		expect(hai.firstPassCount).toBe(2);
+		expect(hai.firstPassCount).toBe(3);
 		expect(hai.checkSampleCount).toBe(2);
 		expect(hai.firstCheckPassCount).toBe(1);
 
-		const getTask = createGetTaskTool(() => rt);
-		const haiDetail = await getTask.execute("g-hai", { section: "profiles", member: "hai" }, undefined, undefined, fakeToolCtx(dir));
+		const getWf = createGetWfTool(() => rt);
+		const haiDetail = await getWf.execute("g-hai", { section: "profiles", member: "hai" }, undefined, undefined, fakeToolCtx(dir));
 		expect(haiDetail.isError).toBeFalsy();
 		const haiText = contentText(haiDetail);
-		expect(haiText).toContain("first-pass: 67% (2/3)");
+		expect(haiText).toContain("first-pass: 100% (3/3)");
 		expect(haiText).toContain("first-check pass: 1/2");
 	});
 

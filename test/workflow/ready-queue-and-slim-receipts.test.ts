@@ -6,8 +6,8 @@ import { expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { createGetTaskTool } from "../../src/tools/boss/get-task.ts";
-import { createMemberGetTaskTool } from "../../src/tools/member/get-task.ts";
+import { createGetWfTool } from "../../src/tools/boss/get-wf.ts";
+import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import {
 	appendCapacityFooter,
 	buildCapacityFooter,
@@ -321,7 +321,7 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 	});
 	expect(delWt.ok, delWt.text).toBe(true);
 	const wtReceipt = bossPayloads.at(-1) ?? "";
-	expect(wtReceipt).toContain(`\n[next] finish_task({ taskId: "${wtTask.taskId}", merge: true }) | rework_task`);
+	expect(wtReceipt).toContain(`\n[next] finish_wf({ wfId: "${wtTask.taskId}", merge: true }) | create_wf({ wfId: "${wtTask.taskId}", ... })`);
 	expect(wtReceipt).not.toContain("The other side has submitted for acceptance");
 	expect(wtReceipt).toContain("[git diff");
 	// Delivered task itself is NOT self-echoed in `[READY Δ]`, and unchanged blocker from wake #1 is NOT repeated verbatim
@@ -352,12 +352,12 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 	});
 	expect(delRo.ok, delRo.text).toBe(true);
 	const roReceipt = bossPayloads.at(-1) ?? "";
-	expect(roReceipt).toContain(`\n[next] finish_task({ taskId: "${roTask.taskId}" }) | rework_task`);
-	expect(roReceipt).not.toContain(`finish_task({ taskId: "${roTask.taskId}", merge: true })`);
+	expect(roReceipt).toContain(`\n[next] finish_wf({ wfId: "${roTask.taskId}" }) | create_wf({ wfId: "${roTask.taskId}", ... })`);
+	expect(roReceipt).not.toContain(`finish_wf({ wfId: "${roTask.taskId}", merge: true })`);
 
-	// 4) Boss `get_task({ section: "ready" })` tool returns uncapped `[READY]` + `[Capacity]`
-	const getTaskTool = createGetTaskTool(() => rt);
-	const readyRes = await getTaskTool.execute("tc-1", { section: "ready" }, undefined, undefined, {} as never);
+	// 4) Boss `get_wf({ section: "ready" })` tool returns uncapped `[READY]` + `[Capacity]`
+	const getWfTool = createGetWfTool(() => rt);
+	const readyRes = await getWfTool.execute("tc-1", { section: "ready" }, undefined, undefined, {} as never);
 	const readyText = (readyRes.content[0] as { text: string }).text;
 	expect(readyRes.details).toMatchObject({ ok: true, section: "ready" });
 	expect(readyText).toContain("[READY]");
@@ -383,17 +383,9 @@ it("runtime E2E: caches diff stat & redacted verification on deliver, tracks/cle
 	expect(conflictReady).toContain(`${wtTask.taskId}  bai  parser fix  git conflict (MERGE_HEAD)`);
 	expect(conflictReady).toContain("ACCEPT (1)");
 
-	// 7) `rework_task` clears cached `deliverableDiffStat`, `deliverableVerifySummary`, and `lastBlockerText`
-	const rwRes = await rt.reworkTask("boss", wtTask.taskId, "Resolve conflict and add test.");
-	expect(rwRes.ok, rwRes.message).toBe(true);
-	const baiAfterRework = readTaskLedger(rt.paths).get(wtTask.taskId)!;
-	expect(baiAfterRework.deliverableDiffStat).toBeUndefined();
-	expect(baiAfterRework.deliverableVerifySummary).toBeUndefined();
-	expect(baiAfterRework.lastBlockerText).toBeUndefined();
-
-	// 8) Corrupt ledger fails closed on Boss `get_task({ section: "ready" })`
+	// 7) Corrupt ledger fails closed on Boss `get_wf({ section: "ready" })`
 	writeFileSync(rt.paths.tasks, "{not-json", "utf8");
-	const corruptRes = await getTaskTool.execute("tc-2", { section: "ready" }, undefined, undefined, {} as never);
+	const corruptRes = await getWfTool.execute("tc-2", { section: "ready" }, undefined, undefined, {} as never);
 	expect((corruptRes as { isError?: boolean }).isError).toBe(true);
 	releaseYan?.();
 });
@@ -545,9 +537,9 @@ it("manager get_task(section='ready'): reads BLOCKED (conflict/failed/blocker/st
 	const workerReady = readMemberTasksFromDisk(paths.root, "w1", "worker", undefined, 1, "ready");
 	expect(workerReady).toBe("[READY]\n(no tasks awaiting acceptance or blocked)");
 
-	// Member get_task tool forwards `section: "ready"` and sets `isError` on corrupt ledger
-	const tool = createMemberGetTaskTool((taskId, section) =>
-		readMemberTasksFromDisk(paths.root, "lead", "manager", taskId, 1, section),
+	// Member get_wf tool forwards `section: "ready"` and sets `isError` on corrupt ledger
+	const tool = createMemberGetWfTool((wfId, section) =>
+		readMemberTasksFromDisk(paths.root, "lead", "manager", wfId, 1, section),
 	);
 	return tool.execute("m-1", { section: "ready" }, undefined, undefined, {} as never).then(async (res) => {
 		expect(res.details).toMatchObject({ ok: true, section: "ready" });

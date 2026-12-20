@@ -263,13 +263,6 @@ it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] c
 	expect(readTaskLedger(paths).get(t4.taskId)?.waitingPool).toBeUndefined();
 	expect(readTaskLedger(paths).get(t4.taskId)?.target).toBe("w3");
 
-	// Rework affinity: reworking t2 sticks to t2Owner (never requeued back onto the pool!)
-	const rw = await rt.reworkTask("boss", t2.taskId, "Tighten edge case on Task 2");
-	expect(rw.ok, rw.message).toBe(true);
-	if (rw.ok) expect(rw.target).toBe(t2Owner);
-	expect(readTaskLedger(paths).get(t2.taskId)?.target).toBe(t2Owner);
-	expect(readTaskLedger(paths).get(t2.taskId)?.waitingPool).toBeUndefined();
-
 	// Release all gates for clean teardown
 	for (const resolve of gates.values()) resolve();
 });
@@ -1563,17 +1556,17 @@ it("sitting department manager manages department-scoped pool via member RPC wit
 	expect(created.isError).not.toBe(true);
 	expect(poolBy(loadTeam(paths), "be-pool")?.department).toBe("backend");
 
-	// Manager dispatches a task directly to "be-pool" via member_rpc delegate
+	// Manager dispatches a workflow directly to "be-pool" via member_rpc create_wf
 	const dispatched = await rt.handleMemberRpc("lead", {
-		kind: "delegate",
+		kind: "create_wf",
 		requestId: "del-be-pool",
 		generation: 1,
 		target: "be-pool",
-		task: "Inspect backend cache",
+		goal: "Inspect backend cache",
 		readOnly: true,
 	});
 	expect(dispatched.ok, dispatched.text).toBe(true);
-	expect(dispatched.details?.pool).toBe("be-pool");
+	expect(dispatched.details?.wfId).toBeTruthy();
 });
 
 it("finish_task(cancelled) on a waitingPool task settles without InvalidNameError on the pool target", async () => {

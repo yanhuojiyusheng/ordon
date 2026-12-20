@@ -138,15 +138,12 @@ it("task-model/finish-wait-dequeue-metrics: finish_task(done) during the first t
 			if (phase === "t1-initial") {
 				currentUsage = { input: 30_000, output: 3_000, cacheRead: 50_000, cacheWrite: 0, total: 83_000 };
 				currentCost = 0.05;
-				return { status: "done", text: "t1 first round done" };
-			}
-			if (phase === "t1-rework") {
-				// Simulate the member calling wait at the end of the t1 turn reopened by talk, so it suspends in the waiting state.
+				// Simulate the member calling wait during t1 so it suspends in the waiting state while t2 queues behind it.
 				rt.tracker.observe(name, { kind: "waiting" });
 				reworkWaiting.resolve();
 				await reworkHold.promise;
 				if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
-				return { status: "done", text: "t1 rework finished" };
+				return { status: "done", text: "t1 finished" };
 			}
 			// t2 dequeues normally: record the dispatch prompt it received and accumulate real tokens and cost.
 			t2Prompts.push(prompt);
@@ -156,17 +153,10 @@ it("task-model/finish-wait-dequeue-metrics: finish_task(done) during the first t
 			return { status: "done", text: "t2 coded and verified" };
 		};
 
-		// 1) t1's first turn completes in an isolated worktree and enters pending_review.
+		// 1) t1 enters isolated worktree and suspends in waiting; boss dispatches a new task t2 (it queues).
 		const t1 = await rt.createTask("w1", "fix the TUI view", undefined, undefined, { isolate: true });
-		await rt.settlePending(3000);
-		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t1.taskId)?.state, "t1 should enter pending_review").toBe("pending_review");
-
-		// 2) Boss reopens t1 with a talk carrying the taskId, w1 suspends into waiting; within 10 seconds boss dispatches a new task t2 (it queues).
-		phase = "t1-rework";
-		const talkRes = await rt.reworkTask("boss", t1.taskId, "export the patch path");
-		expect(talkRes.ok, `reworkTask should reopen t1: ${JSON.stringify(talkRes)}`).toBeTruthy();
 		await reworkWaiting.promise;
-		expect(rt.tracker.get("w1")?.state === "waiting" && rt.tracker.get("w1")?.taskId === t1.taskId, "w1 should be parked in t1\'s waiting state").toBeTruthy();
+		expect(rt.tracker.get("w1")?.state === "waiting" && rt.tracker.get("w1")?.taskId === t1.taskId, "w1 should be parked in t1's waiting state").toBeTruthy();
 
 		const t2 = await rt.createTask("w1", "fix the host.ts spawn failure", undefined, undefined, { isolate: true });
 		expect(rt.assignedTasksOf("w1").find((r) => r.taskId === t2.taskId)?.state, "t2 should queue behind t1 first").toBe("queued");
@@ -457,65 +447,6 @@ it("task-model/worker-queued-early-finish-and-report-metrics: a writer with a qu
 		rt.stop();
 	} finally {
 		rmSync(dir2, { recursive: true, force: true });
-	}
-});
-
-it("task-model/rework-early-finish-metrics: with metricStatus=done from the first round, sending it back for rework via talk and finishing early with finish_task(done) does not lose the second round's increment", async () => {
-	const { ZERO_USAGE } = __load3;
-	const { readTaskMetrics } = __load2;
-	const { summarizeTaskMetrics } = __load2;
-	const dir = initGitRepo("steward-rework-early-metrics-");
-	try {
-		const { paths } = buildSampleTeam(dir);
-		const rt: TestRuntime = rtOf(new StewardRuntime({ cwd: dir, sessionId: "sess-rework-metrics", deliverToBoss: () => {} }));
-		let usage = { ...ZERO_USAGE };
-		let cost = 0;
-		let phase = "r1";
-		const r2Waiting = deferred<void>();
-		const r2Release = deferred<void>();
-		rt.pool.setContext = async () => {};
-		rt.pool.setMemberDir = async () => {};
-		rt.pool.releaseMemberDir = async () => ({ confirmed: true });
-		rt.pool.insert = async () => "";
-		rt.pool.say = async () => {};
-		rt.pool.abort = async () => r2Release.resolve();
-		rt.usageOf = () => ({ usage: { ...usage }, cost });
-		rt.pool.runTask = async (name, _prompt, _timeout, signal) => {
-			if (phase === "r1") {
-				usage = { input: 10_000, output: 1_000, cacheRead: 39_000, cacheWrite: 0, total: 50_000 };
-				cost = 0.04;
-				return { status: "done", text: "first round done" };
-			}
-			usage = { input: 90_000, output: 9_000, cacheRead: 351_000, cacheWrite: 0, total: 450_000 };
-			cost = 0.34;
-			rt.tracker.observe(name, { kind: "waiting" });
-			r2Waiting.resolve();
-			await r2Release.promise;
-			if (signal?.aborted) return { status: "failed", text: "", error: "aborted" };
-			return { status: "done", text: "rework done" };
-		};
-		rt.start();
-
-		const t1 = await rt.createTask("w1", "rework metrics test");
-		await rt.settlePending(3000);
-		phase = "r2";
-		const talked = await rt.reworkTask("boss", t1.taskId, "add two more boundary checks");
-		expect(talked.ok, `reworkTask should reopen it: ${JSON.stringify(talked)}`).toBeTruthy();
-		await r2Waiting.promise;
-
-		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done", summary: "rework accepted" });
-		expect(fin.ok, `the early finish_task after rework should succeed: ${JSON.stringify(fin)}`).toBeTruthy();
-
-		const rows = readTaskMetrics(paths).filter((m) => m.taskId === t1.taskId);
-		const sum = summarizeTaskMetrics(rows);
-		expect(rows.length === 2 && rows[0]?.usage.total === 50_000 && rows[1]?.usage.total === 400_000, `the two rounds should record 50k and 400k: ${JSON.stringify(rows)}`).toBeTruthy();
-		expect(rows[0]?.round === 1 && rows[0]?.rework !== true, `initial round should be round=1 without rework flag: ${JSON.stringify(rows[0])}`).toBeTruthy();
-		expect(rows[1]?.round === 2 && rows[1]?.rework === true, `rework round should carry round=2 and rework=true: ${JSON.stringify(rows[1])}`).toBeTruthy();
-		expect(sum.totalTasks === 1 && sum.reworkRounds === 1 && sum.reworkedTasks === 1, `summary must report 1 unique task and 1 rework round: ${JSON.stringify(sum)}`).toBeTruthy();
-		expect(sum.byRole[0]?.usage.total, `the aggregated total should be 450k: ${JSON.stringify(sum)}`).toBe(450_000);
-		rt.stop();
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
 	}
 });
 

@@ -161,14 +161,16 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 		expect(toolsForRole(role).includes("codemode"), `${role} default tool set should include codemode`).toBeTruthy();
 		expect(toolsForRole(role).includes("plan"), `${role} default tool set should include plan`).toBeTruthy();
 	}
-	expect(toolsForRole("manager").includes("update_task"), "manager default tool set should include update_task").toBeTruthy();
-	expect(toolsForRole("manager").includes("rework_task"), "manager default tool set should include rework_task").toBeTruthy();
+	expect(toolsForRole("manager").includes("create_wf"), "manager default tool set should include create_wf").toBeTruthy();
+	expect(toolsForRole("manager").includes("update_wf"), "manager default tool set should include update_wf").toBeTruthy();
+	expect(toolsForRole("manager").includes("finish_wf"), "manager default tool set should include finish_wf").toBeTruthy();
 	expect(toolsForRole("manager").includes("bg_task"), "manager default tool set should include bg_task").toBeTruthy();
-	expect(!toolsForRole("worker").includes("update_task"), "worker must not hold update_task").toBeTruthy();
-	expect(!toolsForRole("worker").includes("rework_task"), "worker must not hold rework_task").toBeTruthy();
+	expect(!toolsForRole("worker").includes("create_wf"), "worker must not hold create_wf").toBeTruthy();
+	expect(!toolsForRole("worker").includes("update_wf"), "worker must not hold update_wf").toBeTruthy();
+	expect(!toolsForRole("worker").includes("finish_wf"), "worker must not hold finish_wf").toBeTruthy();
 	expect(!toolsForRole("worker").includes("bg_task"), "worker must not hold bg_task").toBeTruthy();
 
-	// Full two-sided exposure matrix: control flow / approval / org / destructive / state machine stay model-only, while the read-only get_task opens to scripts for batch queries.
+	// Full two-sided exposure matrix: control flow / approval / org / destructive / state machine stay model-only, while the read-only get_wf opens to scripts for batch queries.
 	type ToolShape = {
 	name: string;
 	description: string;
@@ -186,11 +188,11 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 		() => {},
 	);
 	const expectedBossModelOnly = new Set([
-		"wait", "pause", "resume", "hire", "fire", "dept", "pool", "workflow", "worktree", "bg_task",
-		"create_task", "board", "note",
-		"update_task", "rework_task", "finish_task", "plan", "talk",
+		"wait", "pause", "resume", "hire", "fire", "dept", "pool", "worktree", "bg_task",
+		"create_wf", "board", "note",
+		"update_wf", "finish_wf", "plan", "talk",
 	]);
-	const expectedBossOpen = new Set(["get_task"]);
+	const expectedBossOpen = new Set(["get_wf"]);
 	for (const [name, tool] of bossTools) {
 		if (expectedBossModelOnly.has(name)) {
 			expect(tool.exposure, `boss tool ${name} must be marked model-only`).toBe("model-only");
@@ -199,18 +201,18 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 			expect(tool.exposure, `boss tool ${name} should not be marked model-only`).not.toBe("model-only");
 		}
 	}
-	expect(bossTools.get("get_task")?.description.includes("tools.getTask"), "boss get_task description should mention the codemode camelCase name tools.getTask").toBeTruthy();
+	expect(bossTools.get("get_wf")?.description.includes("tools.getWf"), "boss get_wf description should mention the codemode camelCase name tools.getWf").toBeTruthy();
 	const bossPlanTool = bossTools.get("plan");
 	expect("taskId" in bossPlanTool!.parameters!.properties, "boss plan should expose an optional taskId for multi-root tasks").toBeTruthy();
 
 	const memberToolsList = createMemberTools(toolsForRole("manager"), 1, "manager", "docs", () => true, () => {});
 	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));
 	const expectedMemberModelOnly = new Set([
-		"wait", "hire", "fire", "dept", "pool", "workflow", "worktree", "bg_task",
-		"create_task", "board", "note",
-		"update_task", "rework_task", "finish_task", "plan", "talk", "deliver", "report",
+		"wait", "hire", "fire", "dept", "pool", "worktree", "bg_task",
+		"create_wf", "board", "note",
+		"update_wf", "finish_wf", "plan", "talk", "deliver", "report",
 	]);
-	const expectedMemberOpen = new Set(["get_task"]);
+	const expectedMemberOpen = new Set(["get_wf"]);
 	for (const [name, tool] of memberTools) {
 		if (expectedMemberModelOnly.has(name)) {
 			expect(tool?.exposure, `member tool ${name} must be marked model-only`).toBe("model-only");
@@ -219,7 +221,7 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 			expect(tool?.exposure, `member tool ${name} should not be marked model-only`).not.toBe("model-only");
 		}
 	}
-	expect(memberTools.get("get_task")?.description.includes("tools.getTask"), "member get_task description should mention the codemode camelCase name tools.getTask").toBeTruthy();
+	expect(memberTools.get("get_wf")?.description.includes("tools.getWf"), "member get_wf description should mention the codemode camelCase name tools.getWf").toBeTruthy();
 
 	const workerPlanTool = createMemberPlanTool(1, () => [], () => true, "worker");
 	expect(workerPlanTool.exposure, "member plan should be marked model-only").toBe("model-only");
