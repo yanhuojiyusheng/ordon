@@ -125,10 +125,15 @@ it("task-ledger-persist/E1-Contract merge: real format→merge round-trip preser
 		{ context: "add some background" },
 		noOptional,
 	);
+	const escapedTrickyGoal = trickyGoal.replace(/\n(?=- (?:files|writeScope|context|boundaries|verify):)/g, "\n\\");
 	expect(
-		trickyMerged.text.startsWith(`${trickyGoal}\n`),
+		trickyMerged.text.startsWith(`${escapedTrickyGoal}\n`),
 		`When only context changes goal must be fully preserved:\n${trickyMerged.text}`,
 	).toBeTruthy();
+	expect(
+		parseTaskBrief(trickyMerged.text).goal,
+		`The rendered goal must decode back to the original text: ${JSON.stringify(trickyMerged.text)}`,
+	).toBe(trickyGoal);
 	expect(
 		trickyMerged.brief.goal,
 		`The goal in the write-back contract must be unchanged: ${JSON.stringify(trickyMerged.brief.goal)}`,

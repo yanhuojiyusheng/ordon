@@ -9,6 +9,7 @@ import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { DEFAULT_CONFIG } from "../../src/team/types.js";
 import * as __load3 from "../../src/tools/member/index.js";
 import * as __load2 from "../../src/tools/member/plan.js";
+import { extractTaskGoal } from "../../src/workflow/brief.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
 import { freshProject } from "../helpers/fixture.js";
 
@@ -533,7 +534,9 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		);
 		expect(!trickyUpdated.isError, `update_wf must succeed: ${JSON.stringify(trickyUpdated)}`).toBeTruthy();
 		const trickyRec = ledgerRecord(trickyId);
-		expect(trickyRec.text.startsWith(`${trickyGoal}\n`), `changing only context must not truncate the goal newline or field-style lines: \n${trickyRec.text}`).toBeTruthy();
+		const escapedTrickyGoal = trickyGoal.replace(/\n(?=- (?:files|writeScope|context|boundaries|verify):)/g, "\n\\");
+		expect(trickyRec.text.startsWith(`${escapedTrickyGoal}\n`), `changing only context must not truncate the goal newline or field-style lines: \n${trickyRec.text}`).toBeTruthy();
+		expect(extractTaskGoal(trickyRec.text), `the rendered goal must decode back to the original text: ${JSON.stringify(trickyRec.text)}`).toBe(trickyGoal);
 		expect(trickyRec.brief?.goal === trickyGoal && trickyRec.brief?.context === "add one background note", "the contract must keep both the goal and the new field").toBeTruthy();
 	} finally {
 		await hook(handlers, "session_shutdown")({ type: "session_shutdown" }, ctx);

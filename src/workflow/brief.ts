@@ -1196,13 +1196,22 @@ function isEscapedBriefContinuation(line: string): boolean {
 	return isBriefMarkerLine(line.slice(start));
 }
 
+/** Inverse of `escapeBriefContinuationLines` for goal bodies: decode marker-shaped continuation lines only. */
+function decodeBriefContinuationLines(value: string): string {
+	return value
+		.split("\n")
+		.map((line, index) => (index > 0 && isEscapedBriefContinuation(line) ? line.slice(1) : line))
+		.join("\n");
+}
+
 /**
  * Assemble `goal` plus non-empty optional contract fields into a compact ticket body (no `<steward-map>` symbol table
- * appended anymore). With no effective optional field it returns `goal` verbatim, keeping the first/last bytes
- * compatible with existing behavior.
+ * appended anymore). Goal continuation lines that look like contract fields are escaped so parsing never truncates the
+ * goal; with no effective optional field only that escaping is applied, keeping ordinary goals byte-for-byte unchanged.
  */
 export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _root?: string): string {
-	if (!brief) return goal;
+	const formattedGoal = escapeBriefContinuationLines(goal);
+	if (!brief) return formattedGoal;
 	const files = (brief.files ?? []).map((f) => f.trim()).filter(Boolean);
 	const writeScope = normalizeWriteScopeList(brief.writeScope);
 	const context = brief.context?.trim();
@@ -1216,9 +1225,9 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 	if (context) meta.push(`- context: ${escapeBriefContinuationLines(context)}`);
 	if (boundaries.length > 0) meta.push(`- boundaries: ${escapeBriefContinuationLines(boundaries.join(" | "))}`);
 	if (verify) meta.push(`- verify: ${escapeBriefContinuationLines(verify)}`);
-	if (meta.length === 0) return goal;
+	if (meta.length === 0) return formattedGoal;
 
-	return `${goal.trimEnd()}\n${meta.join("\n")}`;
+	return `${formattedGoal.trimEnd()}\n${meta.join("\n")}`;
 }
 
 /**
@@ -1245,10 +1254,11 @@ const BRIEF_FIELD_HEAD_RE = /^- (files|writeScope|context|boundaries|verify):/;
  * It only locates the cut; field merging is `parseTaskBrief`'s job — field values may span lines.
  */
 function splitBriefTail(taskText: string): { goal: string; tail: string } {
+	const decodeGoal = (value: string): string => decodeBriefContinuationLines(value).trim();
 	const match = BRIEF_TAIL_START_RE.exec(taskText);
-	if (!match) return { goal: taskText.trim(), tail: "" };
-	const head = taskText.slice(0, match.index).trim();
-	return { goal: head || taskText.trim(), tail: taskText.slice(match.index + 1) };
+	if (!match) return { goal: decodeGoal(taskText), tail: "" };
+	const head = taskText.slice(0, match.index);
+	return { goal: head.trim() ? decodeGoal(head) : taskText.trim(), tail: taskText.slice(match.index + 1) };
 }
 
 /** Extract the pure `goal` section from the ticket body (stripping trailing contract fields and legacy contract blocks), for one-line list summaries. */
