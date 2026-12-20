@@ -667,7 +667,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 				check: { target: "w4", goal: "Check" },
 			},
 			edges: [
-				"audit -> pre",
+				"audit -> pre (fail)",
 				"pre -> fix (max=2)",
 				"fix -> check",
 				"check -> fix (fail, max=2)",
@@ -684,7 +684,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 		};
 
 		// Outer round 1: exhaust the inner check -> fix (max=2) cycle, then pass check -> outer re-entry.
-		await deliver("w1", "audit", "audit 1");
+		await deliver("w1", "audit", "audit 1", "fail");
 		await deliver("w2", "pre", "pre 1");
 		await deliver("w3", "fix", "fix 1");
 		await deliver("w4", "check", "check 1 fail", "fail");
@@ -692,7 +692,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 		await deliver("w4", "check", "check 2 pass", "pass");
 
 		// Outer round 2: pre -> fix fires 2/2, and inner check -> fix must have been reset (works again).
-		await deliver("w1", "audit", "audit 2");
+		await deliver("w1", "audit", "audit 2", "fail");
 		await deliver("w2", "pre", "pre 2");
 		await deliver("w3", "fix", "fix 3");
 		await deliver("w4", "check", "check 3 fail", "fail");
@@ -700,7 +700,7 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 		await deliver("w4", "check", "check 4 pass", "pass");
 
 		// Outer round 3: pre -> fix is at 2/2 (never mistakenly reset) and must block.
-		await deliver("w1", "audit", "audit 3");
+		await deliver("w1", "audit", "audit 3", "fail");
 		await deliver("w2", "pre", "pre 3");
 		await waitFor(() => wf()?.status === "blocked", 10_000, "outer loop limit blocked");
 		expect(wf()!.nodes.pre!.state).toBe("blocked");

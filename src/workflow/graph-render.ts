@@ -150,9 +150,10 @@ export function renderWorkflowGraph(
 		lines.push(`  ${nodeBadge(node)} ${id.padEnd(width)}  ${describeNode(node, isOut, options.describe?.(node))}`);
 		const outs = wf.edges.filter((e) => e.from === id);
 		const rows = outs.map((e) => edgeLine(e, wf));
-		if (isOut && isVerdictNode(node) && !outs.some((e) => e.when === "pass" || e.when === "always")) {
+		const hasNormalOut = outs.some((e) => e.when === "pass" || e.when === "always");
+		if (isOut && isVerdictNode(node) && !hasNormalOut) {
 			rows.push("─pass→ return");
-		} else if (isOut && !isVerdictNode(node) && !outs.some((e) => e.when === "always")) {
+		} else if (isOut && !isVerdictNode(node) && !hasNormalOut) {
 			rows.push("──→ return");
 		}
 		rows.forEach((row, i) => {

@@ -578,11 +578,8 @@ function defaultWhen(fromNode: GraphNodeRecord | undefined): GraphEdgeOutcome {
 	return isVerdictNode(fromNode) ? "pass" : "always";
 }
 
-function hasUnhandledNormalExit(node: GraphNodeRecord, outs: readonly GraphEdge[]): boolean {
-	if (isVerdictNode(node)) {
-		return !outs.some((e) => e.when === "pass" || e.when === "always");
-	}
-	return !outs.some((e) => e.when === "always");
+function hasUnhandledNormalExit(outs: readonly GraphEdge[]): boolean {
+	return !outs.some((e) => e.when === "pass" || e.when === "always");
 }
 
 function bfsReach(seeds: readonly string[], adj: ReadonlyMap<string, readonly string[]>): Set<string> {
@@ -918,10 +915,9 @@ function compileSingleComponent(
 	let outputNodes: string[];
 	if (explicitOutput && explicitOutput.length > 0) {
 		for (const outId of explicitOutput) {
-			const node = nodes[outId]!;
 			const outs = outsByNode.get(outId) ?? [];
-			if (!hasUnhandledNormalExit(node, outs)) {
-				const normalEdge = outs.find((e) => e.when === "always" || (isVerdictNode(node) && e.when === "pass"));
+			if (!hasUnhandledNormalExit(outs)) {
+				const normalEdge = outs.find((e) => e.when === "always" || e.when === "pass");
 				throw new Error(
 					`Output node "${outId}" already forwards its normal outcome to "${normalEdge?.to ?? "?"}"; remove that outgoing edge or specify the actual exit node in output.`,
 				);
@@ -929,7 +925,7 @@ function compileSingleComponent(
 		}
 		outputNodes = [...explicitOutput];
 	} else {
-		outputNodes = compNodeOrder.filter((id) => hasUnhandledNormalExit(nodes[id]!, outsByNode.get(id) ?? []));
+		outputNodes = compNodeOrder.filter((id) => hasUnhandledNormalExit(outsByNode.get(id) ?? []));
 	}
 	if (outputNodes.length === 0) {
 		throw new Error(

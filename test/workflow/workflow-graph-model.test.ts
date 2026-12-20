@@ -311,6 +311,59 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(legal).toHaveLength(1);
 	});
 
+	it("treats pass edges from non-verdict nodes as handled normal exits in output inference, validation, and rendering", () => {
+		const comps = compileWorkflowComponents(
+			{
+				nodes: {
+					w: { target: "w1", goal: "Write" },
+					x: { target: "r1", goal: "Review" },
+				},
+				edges: ["w -> x (pass)"],
+			},
+			compileOpts(),
+		);
+		expect(comps).toHaveLength(1);
+		const comp = comps[0]!;
+		expect(comp.outputNodes).toEqual(["x"]);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						w: { target: "w1", goal: "Write" },
+						x: { target: "r1", goal: "Review" },
+					},
+					edges: ["w -> x (pass)"],
+					output: ["w"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/already forwards its normal outcome to "x"/);
+
+		const rendered = renderWorkflowGraph({
+			version: 3,
+			id: "wf-pass-exit",
+			owner: "boss",
+			ownerDepartment: "",
+			round: 1,
+			reworkCount: 0,
+			contributors: [],
+			entryNodes: comp.entryNodes,
+			outputNodes: ["w"],
+			status: "running",
+			nodes: comp.nodes,
+			nodeOrder: comp.nodeOrder,
+			edges: comp.edges,
+			edgeStates: Object.fromEntries(comp.edges.map((e) => [e.id, { token: "none" as const, runs: 0 }])),
+			edgeSeq: comp.edgeSeq,
+			activitySeq: 1,
+			createdAt: 1,
+			roundStartedAt: 2,
+			updatedAt: 3,
+		});
+		expect(rendered).not.toContain("──→ return");
+	});
+
 	it("rejects git push in run nodes, readOnly+writeScope conflicts, and invalid explicit output", () => {
 		expect(() =>
 			compileWorkflowComponents({ nodes: { push: { run: ["git push origin master"] } } }, compileOpts()),
