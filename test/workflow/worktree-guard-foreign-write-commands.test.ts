@@ -351,3 +351,38 @@ describe("worktree-guard: expanded command heads", () => {
 		}
 	});
 });
+
+describe("worktree-guard: noclobber redirects", () => {
+	it("blocks foreign noclobber writes while preserving pipes and safe redirects", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`echo x >| "${repo}/src/index.ts"`,
+			`echo x >>| "${repo}/f"`,
+			`echo x &>| "${repo}/f"`,
+			`cat >| "${repo}/f"`,
+			`echo x 1>| "${repo}/f"`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected noclobber foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`echo x >| local.txt`,
+			`echo x | cat`,
+			`echo x || true`,
+			`echo x > local.txt | cat`,
+			`echo x || echo y`,
+			`echo x |& cat`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe pipe/noclobber command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

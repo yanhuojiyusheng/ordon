@@ -536,6 +536,14 @@ interface SplitResult {
 	substitutions: string[];
 }
 
+/** True when `|` at `index` is the noclobber suffix of an unescaped output redirect (`>|`, `>>|`, `&>|`, `1>|`), not a pipe. */
+function isNoclobberRedirectPipe(command: string, index: number): boolean {
+	if (command[index] !== "|" || index === 0 || command[index - 1] !== ">") return false;
+	let backslashes = 0;
+	for (let i = index - 2; i >= 0 && command[i] === "\\"; i--) backslashes += 1;
+	return backslashes % 2 === 0;
+}
+
 /**
  * Split a shell command into segments with quote and heredoc awareness, skipping `#` comments
  * outside quotes and collecting nested scripts inside `$()` and backticks (including unquoted
@@ -696,7 +704,14 @@ function splitShellSegments(command: string): SplitResult {
 			}
 		}
 
-		if (ch === ";" || ch === "\n" || ch === "&" || ch === "|" || ch === "(" || ch === ")") {
+		if (
+			ch === ";" ||
+			ch === "\n" ||
+			ch === "&" ||
+			(ch === "|" && !isNoclobberRedirectPipe(command, i)) ||
+			ch === "(" ||
+			ch === ")"
+		) {
 			if (current.trim()) segments.push(current.trim());
 			current = "";
 			atWordStart = true;
@@ -885,7 +900,8 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 		// digit run directly attached to the operator is its file descriptor (`2>/dev/null`); digits after a word
 		// (`echo hi2>out`) stay in that word. Quoted or escaped `>` never reaches this branch.
 		if (ch === "<" || ch === ">") {
-			const opEnd = redirectOperatorEnd(segment, i);
+			let opEnd = redirectOperatorEnd(segment, i);
+			if (ch === ">" && segment[opEnd + 1] === "|") opEnd += 1;
 			let op = "";
 			if (hasToken && !unquotedExpansion && /^\d+$/.test(cur)) {
 				op = cur;
@@ -2728,7 +2744,7 @@ function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 		// Skip process substitution `>(...)`.
 		if (next === "(") continue;
 		// Advance past `>>` or `>|`.
-		if (next === ">" || next === "|") i += 1;
+		while (segment[i + 1] === ">" || segment[i + 1] === "|") i += 1;
 		let j = i + 1;
 		while (j < segment.length && /\s/.test(segment[j]!)) j += 1;
 		// Ignore fd duplication (`2>&1`, `>&2`, `>&-`).
@@ -2784,7 +2800,7 @@ function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 }
 
 function isOutputRedirectOperator(token: string): boolean {
-	return /^(?:\d+|&)?(?:>>|>\|?)$/.test(token);
+	return /^(?:\d+|&)?(?:>>?\|?)$/.test(token);
 }
 
 function tokenOutputRedirectTargets(
