@@ -401,31 +401,41 @@ function parsePwshArgs(rest: string[], raw?: readonly ShellWord[]): ShellArgPars
 	return { sawCommandFlag: false, scriptOperand, stdinSource };
 }
 
+/** Whether a shell option token selects stdin as the script source (`-s`, `--stdin`, or a short-flag cluster containing `s`). */
+function isShellStdinFlag(word: string): boolean {
+	return word === "--stdin" || /^-[A-Za-z]*s[A-Za-z]*$/.test(word);
+}
+
 /**
  * Parse the arguments of a POSIX shell invocation (`bash -o pipefail -c -- '…'`): redirections are filtered out, then options
  * are scanned up to the first operand. `-c` / short clusters select command-string mode, value-taking options consume their
- * value, and `--` ends option parsing; the first non-option operand is the command string (or a script path without `-c`).
- * PowerShell/powershell is routed to `parsePwshArgs` instead.
+ * value, `-s`/`--stdin` keeps stdin mode armed across positional args, and `--` ends option parsing; the first non-option
+ * operand is the command string (or a script path without `-c`/`-s`). PowerShell/powershell is routed to `parsePwshArgs` instead.
  */
 function parseShellArgs(rest: string[], shellCmd = "", raw?: readonly ShellWord[]): ShellArgParse {
 	if (PWSH_BINARIES.has(shellCmd.toLowerCase())) return parsePwshArgs(rest, raw);
 	const { args, stdinSource } = collectShellArgWords(rest);
 	let sawCommandFlag = false;
 	let scriptOperand = false;
+	let stdinMode = false;
 	let optionsDone = false;
 	for (let i = 0; i < args.length; i++) {
 		const { word, index } = args[i]!;
 		if (!word) {
 			// A word that folded to nothing (a stripped substitution) still occupies an operand slot.
-			if (sawCommandFlag) return { sawCommandFlag, commandString: { word, index }, scriptOperand, stdinSource };
+			if (sawCommandFlag) return { sawCommandFlag, commandString: { word, index }, scriptOperand, stdinSource: stdinSource || stdinMode };
 			continue;
 		}
 		if (!optionsDone && word === "--") {
 			optionsDone = true;
 			continue;
 		}
+		if (!optionsDone && (word === "--version" || word === "--help") && !sawCommandFlag) {
+			return { sawCommandFlag: false, scriptOperand: true, stdinSource: false };
+		}
 		if (!optionsDone && (word.startsWith("-") || word.startsWith("+")) && word.length > 1) {
 			if (SHELL_COMMAND_FLAG.test(word)) sawCommandFlag = true;
+			if (isShellStdinFlag(word)) stdinMode = true;
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
 			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`, `--emulate sh`): the value is not an operand (nor a `-c` flag).
 			// A POSIX short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`, `-Eo pipefail`).
@@ -436,10 +446,11 @@ function parseShellArgs(rest: string[], shellCmd = "", raw?: readonly ShellWord[
 			continue;
 		}
 		optionsDone = true;
-		if (sawCommandFlag) return { sawCommandFlag, commandString: { word, index }, scriptOperand, stdinSource };
-		if (!/\s/.test(word)) scriptOperand = true;
+		if (sawCommandFlag) return { sawCommandFlag, commandString: { word, index }, scriptOperand, stdinSource: stdinSource || stdinMode };
+		// `-s`/`--stdin` treats positional words as `$1...` arguments, never as a script path; keep stdin fail-closed armed.
+		if (!stdinMode && !/\s/.test(word)) scriptOperand = true;
 	}
-	return { sawCommandFlag, scriptOperand, stdinSource };
+	return { sawCommandFlag, scriptOperand, stdinSource: stdinSource || stdinMode };
 }
 
 const PASSIVE_HEADS = new Set([	"echo", "printf", "cat", "head", "tail", "wc", "rg", "grep", "diff", "ls", "stat", "du", "df", "sort",
@@ -568,6 +579,12 @@ const PACKAGE_MANAGER_MUTATE_SUBCOMMANDS = new Set([
 	...NPM_MUTATE_SUBCOMMANDS,
 	...YARN_MUTATE_SUBCOMMANDS,
 	...BUN_MUTATE_SUBCOMMANDS,
+]);
+const ALL_PKG_MANAGER_OPTS_WITH_VALUE = new Set([
+	...PNPM_OPTS_WITH_VALUE,
+	...NPM_OPTS_WITH_VALUE,
+	...YARN_OPTS_WITH_VALUE,
+	...BUN_OPTS_WITH_VALUE,
 ]);
 
 const BUNX_BINARIES = new Set(["bunx", "bunx.exe", "bunx.cmd"]);
@@ -877,6 +894,8 @@ function variableReferenceEnd(text: string, start: number): number {
 interface ShellWord {
 	text: string;
 	expanded: boolean;
+	/** True when an expansion touched the command basename itself (not only a directory prefix before `/`, like `$HOME/bin/rg`). */
+	basenameExpanded?: boolean;
 }
 
 function tokenizeSegment(segment: string): ShellWord[][] {
@@ -885,16 +904,24 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 	let cur = "";
 	let hasToken = false;
 	let unquotedExpansion = false;
+	let basenameExpanded = false;
 	let quote = 0;
 
 	const finishWord = () => {
 		// `expanded` marks a word whose literal text is shorter than what the shell would run: `alias.z=$(echo stash)` folds to
 		// `alias.z=` and would otherwise look like an empty (harmless) value, so the alias parser must treat it as unknown.
-		if (hasToken || unquotedExpansion) words.push({ text: cur, expanded: unquotedExpansion });
-		if (hasToken) folded.push({ text: cur, expanded: false });
+		if (hasToken || unquotedExpansion) {
+			words.push({
+				text: cur,
+				expanded: unquotedExpansion,
+				basenameExpanded: basenameExpanded || (!hasToken && unquotedExpansion),
+			});
+		}
+		if (hasToken) folded.push({ text: cur, expanded: false, basenameExpanded: false });
 		cur = "";
 		hasToken = false;
 		unquotedExpansion = false;
+		basenameExpanded = false;
 	};
 
 	for (let i = 0; i < segment.length; i++) {
@@ -902,7 +929,10 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 		const next = segment[i + 1];
 		if (quote === 1) {
 			if (ch === "'") quote = 0;
-			else cur += ch;
+			else {
+				if (ch === "/" || ch === "\\") basenameExpanded = false;
+				cur += ch;
+			}
 			hasToken = true;
 			continue;
 		}
@@ -911,22 +941,26 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 				const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 				if (end >= 0) {
 					unquotedExpansion = true;
+					basenameExpanded = true;
 					i = end;
 					continue;
 				}
 			}
 			if (ch === "\\" && next !== undefined) {
+				if (next === "/" || next === "\\") basenameExpanded = false;
 				cur += next;
 				i++;
 			} else if (ch === '"') {
 				quote = 0;
 			} else {
+				if (ch === "/" || ch === "\\") basenameExpanded = false;
 				cur += ch;
 			}
 			hasToken = true;
 			continue;
 		}
 		if (ch === "\\" && next !== undefined) {
+			if (next === "/" || next === "\\") basenameExpanded = false;
 			cur += next;
 			i++;
 			hasToken = true;
@@ -956,6 +990,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			const end = next === "{" ? braceExpansionEnd(segment, i) : variableReferenceEnd(segment, i);
 			if (end >= 0) {
 				unquotedExpansion = true;
+				basenameExpanded = true;
 				i = end;
 				continue;
 			}
@@ -976,7 +1011,9 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 				j++;
 			}
 			if (j < segment.length) {
-				cur += decodeAnsiCEscapes(content);
+				const decoded = decodeAnsiCEscapes(content);
+				if (decoded.includes("/") || decoded.includes("\\")) basenameExpanded = false;
+				cur += decoded;
 				hasToken = true;
 				i = j;
 				continue;
@@ -1011,8 +1048,9 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			cur = "";
 			hasToken = false;
 			unquotedExpansion = false;
-			words.push({ text: op, expanded: false });
-			folded.push({ text: op, expanded: false });
+			basenameExpanded = false;
+			words.push({ text: op, expanded: false, basenameExpanded: false });
+			folded.push({ text: op, expanded: false, basenameExpanded: false });
 			i = j - 1;
 			continue;
 		}
@@ -1020,6 +1058,7 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			finishWord();
 			continue;
 		}
+		if (ch === "/" || ch === "\\") basenameExpanded = false;
 		cur += ch;
 		hasToken = true;
 	}
@@ -1063,6 +1102,8 @@ function commandHeadIndex(
 	raw?: readonly ShellWord[],
 	probe?: { expanded: boolean },
 ): number {
+	const wordHasExpandedBasename = (word: ShellWord | undefined): boolean =>
+		Boolean(word && (word.basenameExpanded ?? word.expanded));
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
@@ -1070,7 +1111,7 @@ function commandHeadIndex(
 		if (!tok || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
 			// An unquoted expansion that folded to an empty command-head slot (`$BIN stash`) may be any binary, so
 			// the following words must still be checked for dangerous subcommands.
-			if (!tok && raw?.[idx]?.expanded && probe) probe.expanded = true;
+			if (!tok && wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
 			idx++;
 			continue;
 		}
@@ -1082,7 +1123,7 @@ function commandHeadIndex(
 		const base = commandBasename(tok);
 		if (stopAtEnv && base === "env") return idx;
 		if (TRANSPARENT_WRAPPERS.has(base)) {
-			if (raw?.[idx]?.expanded && probe) probe.expanded = true;
+			if (wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
 			idx++;
 			// Skip the wrapper command's own options (plus timeout's duration argument).
 			while (idx < tokens.length) {
@@ -1092,7 +1133,7 @@ function commandHeadIndex(
 					break;
 				}
 				if (!opt || opt.startsWith("-")) {
-					if (!opt && raw?.[idx]?.expanded && probe) probe.expanded = true;
+					if (!opt && wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
 					idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
 					continue;
 				}
@@ -1108,7 +1149,7 @@ function commandHeadIndex(
 			}
 			continue;
 		}
-		if (raw?.[idx]?.expanded && probe) probe.expanded = true;
+		if (wordHasExpandedBasename(raw?.[idx]) && probe) probe.expanded = true;
 		break;
 	}
 	return idx;
@@ -1189,7 +1230,9 @@ function joinShellWords(words: readonly ShellWord[]): string {
 	return words
 		.map((word) => {
 			const quoted = `'${word.text.replace(/'/g, "'\\''")}'`;
-			return word.expanded ? `${quoted}$__STEWARD_EXPANDED__` : quoted;
+			if (word.basenameExpanded) return `${quoted}$__STEWARD_EXPANDED__`;
+			if (word.expanded) return `$__STEWARD_EXPANDED__${quoted}`;
+			return quoted;
 		})
 		.join(" ");
 }
@@ -2158,6 +2201,23 @@ export function containsGitStashCommand(command: string, depth = 0, cwd?: string
 	);
 }
 
+/** Check whether an unknown expanded binary (`$BIN install`, `$BIN -C dir add`) has a package-manager mutate word at subcommand position. */
+function expandedHeadLooksLikePkgInstall(cmd: string, rest: readonly string[]): boolean {
+	const words = [cmd, ...rest];
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i]!;
+		if (!word) continue;
+		if (word === "--") break;
+		if (ALL_PKG_MANAGER_OPTS_WITH_VALUE.has(word)) {
+			i += 1;
+			continue;
+		}
+		if (word.startsWith("-")) continue;
+		return PACKAGE_MANAGER_MUTATE_SUBCOMMANDS.has(word.toLowerCase());
+	}
+	return false;
+}
+
 /**
  * Check whether a shell command installs or rewrites dependencies through a package manager (allowing
  * `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). Launchers (`npx`, `bunx`, `corepack`, `<manager> dlx|exec`) are
@@ -2168,9 +2228,7 @@ export function containsWorktreeDepInstallCommand(command: string, depth = 0): b
 	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
 	// before the tokenizer (which merges those fragments) gets a chance to run.
 	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
-		if (headExpanded && [cmd, ...rest].some((word) => PACKAGE_MANAGER_MUTATE_SUBCOMMANDS.has(word.toLowerCase()))) {
-			return true;
-		}
+		if (headExpanded && expandedHeadLooksLikePkgInstall(cmd, rest)) return true;
 		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
 		if (tokensRunDynamicScript(cmd, rest)) return true;
 		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest, innerRaw) =>

@@ -118,6 +118,20 @@ it("worktree-guard: shell option parsing after `-c` does not misreport safe comm
 	expect(isPureSleepCommand("bash -c -x 'sleep 30 && git status'"), "a compound command is not pure sleep").toBe(false);
 	expect(isPureSleepCommand("bash -c -x 'echo ok'"), "a non-sleep payload is not pure sleep").toBe(false);
 	expect(isPureSleepCommand("bash +e -c 'echo ok'"), "a non-sleep `+` option payload is not pure sleep").toBe(false);
+
+	// `-s`/`--stdin` treats positional args as `$1...` rather than a script filename, so piped/stdin shells stay blocked.
+	for (const command of [
+		"echo 'git stash' | bash -s foo",
+		"echo 'git stash' | bash -s -- foo",
+		"printf 'git stash\\n' | sh -s x",
+		"bash -s foo <<< 'git stash'",
+		"echo 'git stash' | bash --stdin foo",
+		"echo 'git stash' | bash -es foo",
+	]) {
+		expect(containsGitStashCommand(command), `stdin -s with positional arg must block: ${command}`).toBe(true);
+	}
+	expect(containsGitStashCommand("bash script.sh -s foo")).toBe(false);
+	expect(containsGitStashCommand("bash -s --version")).toBe(false);
 });
 
 it("worktree-guard: pwsh/powershell use dedicated option parsing for prefixes and value options", () => {

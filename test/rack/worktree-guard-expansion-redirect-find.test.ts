@@ -118,6 +118,33 @@ it("worktree-guard: expanded command heads fail closed on dangerous subcommands 
 	expect(containsWorktreeDepInstallCommand("$BIN pnpm test")).toBe(false);
 	expect(containsRawGitWorktreeMutateCommand("$BIN git worktree list", process.cwd())).toBe(false);
 	expect(containsGitStashCommand("$BIN bash script.sh")).toBe(false);
+
+	// Variable directory prefixes with a literal binary basename must not trigger unknown-head fallbacks, and
+	// trailing single-letter args on an expanded binary must not be misread as package-manager subcommands.
+	for (const command of [
+		'"$HOME/bin/git" add file.ts',
+		'"$HOME/.local/bin/rg" a src/',
+		'"$HOME/.local/bin/rg" stash src/',
+		'"$HOME/.local/bin/rg" worktree src/',
+		'"$VENV/bin/python" script.py i',
+		'"$HOME/bin/rm" tmp.txt',
+		"$BIN script.py a",
+		"find . -exec \"$HOME/bin/git\" add {} \\;",
+	]) {
+		expect(containsGitStashCommand(command), `path-prefixed/trailing-arg stash must allow: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `path-prefixed/trailing-arg install must allow: ${command}`).toBe(
+			false,
+		);
+		expect(
+			containsRawGitWorktreeMutateCommand(command, process.cwd()),
+			`path-prefixed/trailing-arg worktree must allow: ${command}`,
+		).toBe(false);
+	}
+	// Real mutations through variable-prefixed real binaries or expanded subcommand position still block.
+	expect(containsGitStashCommand('"$HOME/bin/git" stash')).toBe(true);
+	expect(containsWorktreeDepInstallCommand('"$HOME/bin/pnpm" install')).toBe(true);
+	expect(containsWorktreeDepInstallCommand("$BIN install")).toBe(true);
+	expect(containsWorktreeDepInstallCommand("$BIN -C . add left-pad")).toBe(true);
 });
 
 /**
