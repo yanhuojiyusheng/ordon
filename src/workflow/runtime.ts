@@ -4503,12 +4503,17 @@ export class StewardRuntime {
 		const wt = this.worktreeOf(taskId);
 		if (!wt || isDepartmentWorktree(wt) || !existsSync(wt.path)) return result;
 		const ledger = readTaskVerification(this.paths, taskId);
-		if (ledger.entries.length === 0) {
+		const stepTaskIds = this.workflowStepTaskIdsForVerification(taskId);
+		const entries =
+			stepTaskIds.length > 0
+				? [...ledger.entries, ...stepTaskIds.flatMap((id) => readTaskVerification(this.paths, id).entries)]
+				: ledger.entries;
+		if (entries.length === 0) {
 			return result;
 		}
 		const liveFp = computeWorktreeContentFingerprint(wt.path);
 		const block = formatVerificationBlock({
-			entries: ledger.entries,
+			entries,
 			...(liveFp ? { liveFingerprint: liveFp } : {}),
 		});
 		if (!block) return result;
@@ -4517,6 +4522,33 @@ export class StewardRuntime {
 			message: `${result.message}\n\n${block}`,
 			...(result.messageZh ? { messageZh: `${result.messageZh}\n\n${block}` } : {}),
 		};
+	}
+
+	private workflowStepTaskIdsForVerification(wfId: string): string[] {
+		const ids: string[] = [];
+		const seen = new Set<string>();
+		const add = (id: string | undefined): void => {
+			if (!id || seen.has(id)) return;
+			seen.add(id);
+			ids.push(id);
+		};
+		try {
+			const wf = readWorkflowLedger(this.paths).workflows[wfId];
+			if (!wf) return ids;
+			for (const node of Object.values(wf.nodes)) {
+				add(node.taskId);
+				for (const id of node.historyTaskIds ?? []) add(id);
+			}
+			for (const round of wf.roundsHistory ?? []) {
+				for (const node of round.nodeSummary) {
+					add(node.taskId);
+					for (const id of node.historyTaskIds ?? []) add(id);
+				}
+			}
+		} catch {
+			// Best-effort: fall back to the worktree-id ledger.
+		}
+		return ids;
 	}
 
 	private defaultMergeCommitMessage(taskId: string, record: WorktreeRecord | undefined): string | undefined {

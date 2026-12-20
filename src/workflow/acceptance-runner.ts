@@ -1557,11 +1557,12 @@ export function observeMemberVerificationForHost(
 		if (activeOwn.length === 1) rec = activeOwn[0];
 	}
 	if (!rec) return;
-	const targetTaskId = rec.workflowId ?? rec.reviewOf ?? rec.taskId;
+	const worktreeTaskId = rec.workflowId ?? rec.reviewOf ?? rec.taskId;
+	const ledgerTaskId = rec.reviewOf ?? rec.taskId;
 	const source: VerificationSource =
 		rec.reviewOf || active.role === "reviewer" ? "reviewer" : "worker";
 	const targetRec = rec.reviewOf ? host.assignedTasks.get(rec.reviewOf) : rec;
-	const baseRoot = resolveTaskDeliveryWorktree(host, targetTaskId, targetRec?.target ?? active.name).root;
+	const baseRoot = resolveTaskDeliveryWorktree(host, worktreeTaskId, targetRec?.target ?? active.name).root;
 	const canonicalBase = resolve(baseRoot);
 	const canonicalCwd = resolve(event.cwd || baseRoot);
 	if (!isPathWithinRoot(canonicalBase, canonicalCwd)) {
@@ -1572,7 +1573,7 @@ export function observeMemberVerificationForHost(
 	if (!fingerprint) return;
 	const exitCode = event.ok ? 0 : 1;
 	const summary = extractBgCheckSummary(`${event.command}\n${event.outputTail ?? ""}`, exitCode);
-	recordTaskVerification(host.paths, targetTaskId, {
+	recordTaskVerification(host.paths, ledgerTaskId, {
 		command: event.command,
 		relCwd,
 		fingerprint,
