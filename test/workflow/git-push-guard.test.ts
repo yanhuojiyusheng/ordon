@@ -1254,3 +1254,21 @@ it("guard fails closed on dynamic git subcommand shell payloads", () => {
 		expect(containsGitPushCommand(command), `must fail closed on dynamic payload: ${command}`).toBe(true);
 	}
 });
+
+it("guard blocks git transport push commands send-pack and http-push", () => {
+	const commands = [
+		"git send-pack https://example.com/repo.git HEAD:main",
+		"git-send-pack https://example.com/repo.git HEAD:main",
+		"git http-push https://example.com/repo.git HEAD",
+		"git-http-push https://example.com/repo.git HEAD",
+		"git -c alias.s=send-pack s https://example.com/repo.git HEAD:main",
+		"bash -c 'git send-pack https://example.com/repo.git HEAD:main'",
+		"git-push https://example.com/repo.git HEAD:main",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block transport push: ${command}`).toBe(true);
+	}
+	for (const command of ["git status", "echo git send-pack"]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});

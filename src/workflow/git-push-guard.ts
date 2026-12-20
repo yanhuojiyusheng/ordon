@@ -1443,7 +1443,7 @@ function gitTokensRunPush(
 		return true;
 	}
 	const subcommandLower = subcommand.toLowerCase();
-	if (subcommandLower === "push") return true;
+	if (subcommandLower === "push" || subcommandLower === "send-pack" || subcommandLower === "http-push") return true;
 	if (subcommandLower === "config") {
 		applyGitConfigCommand(tokens.slice(i + 1), aliasState, commandDepth);
 		return false;
@@ -2131,6 +2131,7 @@ function tokensRunGitPush(
 		return false;
 	}
 	const commandHead = commandBasename(commandWord);
+	if (commandHead === "git-send-pack" || commandHead === "git-http-push" || commandHead === "git-push") return true;
 	if (commandHead === "git") {
 		if (aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) return true;
 		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
