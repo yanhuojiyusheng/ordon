@@ -54,7 +54,7 @@ const TIMEOUT_DETAIL_MAX = 240;
 const WORKTREE_PNPM_ENV_PREFIX_RE =
 	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
 const SECRET_ASSIGN_RE =
-	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*)\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 /** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */
 const CODE_ASSIGN_NON_SECRET_RE =
 	/^(?:true|false|null|undefined|void|this|super|new|await|async|function|class|typeof|keyof|readonly|return|throw|NaN|Infinity|string|number|boolean|unknown|any|never|object|symbol|bigint)[,;)\]}]*$/;
@@ -171,6 +171,8 @@ const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+)
  * the value may be bare or quoted, because `curl -u 'user:pass'` is a normal shell spelling.
  */
 const CLI_USER_SECRET_RE = /(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:\s-u|\s--user)(?:=|[ \t]+))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable. */
+const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b|\s--cookie)(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
 /** `sshpass -p<password>` / `sshpass -p <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
@@ -229,8 +231,13 @@ function credentialKeySegments(key: string): string[] {
 		.map((segment) => segment.toLowerCase());
 }
 
+/** Common concatenated all-caps environment credential names (`PGPASSWORD`, `SSHPASS`, `REDISCLI_AUTH`, `MYSQL_PWD`). */
+const KNOWN_CREDENTIAL_ENV_KEYS = new Set(["pgpassword", "sshpass", "rediscliauth", "mysqlpwd"]);
+
 /** Match credential key names by whole word segments (camelCase / snake_case / kebab-case) instead of substrings. */
 function isCredentialKeyName(key: string, includeHeaders = true): boolean {
+	const normalized = key.replace(/^--?/, "").replace(/[-_]/g, "").toLowerCase();
+	if (KNOWN_CREDENTIAL_ENV_KEYS.has(normalized)) return true;
 	if (includeHeaders) {
 		const exact = key.replace(/^--?/, "").toLowerCase();
 		if (/^(?:auth|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)$/.test(exact)) return true;
@@ -329,6 +336,10 @@ function redactSecretAssignment(
 ): string {
 	if (!isCredentialKeyName(key)) return match;
 	if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) return match;
+	if (key.toLowerCase() === "cookie") {
+		const inner = value.replace(/^["']|["']$/g, "");
+		if (!inner.includes("=")) return match;
+	}
 	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
 	if (quote) {
 		const inner = value.slice(1, -1);
@@ -590,6 +601,18 @@ function redactColonSecrets(text: string): string {
 	return cursor === 0 ? text : out + text.slice(cursor);
 }
 
+/** Mask cookie data (`name=value`) from a curl `-b`/`--cookie` value while leaving bare cookie-jar paths readable. */
+function redactCurlCookieValue(match: string, prefix: string, value: string): string {
+	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
+	const inner = quote && value.endsWith(quote) ? value.slice(1, -1) : value;
+	if (!inner.includes("=")) return match;
+	return `${prefix}${quote}[REDACTED]${quote}`;
+}
+
+function isCookieFlag(flag: string): boolean {
+	return flag.replace(/^--?/, "").toLowerCase() === "cookie";
+}
+
 /** Mask common secrets, tokens and URL credentials in command lines or argument summaries (ordinary paths and test env vars are kept). */
 export function redactCommandSecrets(text: string): string {
 	const withHeaders = text
@@ -603,10 +626,18 @@ export function redactCommandSecrets(text: string): string {
 		.replace(SECRET_ASSIGN_RE, redactSecretAssignment)
 		.replace(FLAG_SECRET_EQ_RE, (match: string, ws: string, flag: string, value: string) => {
 			if (!isCredentialKeyName(flag) || (isStatisticalCredentialKey(flag) && isNumericColonValue(value))) return match;
+			if (isCookieFlag(flag)) {
+				const inner = value.replace(/^["']|["']$/g, "");
+				if (!inner.includes("=")) return match;
+			}
 			return `${ws}${flag}=[REDACTED]`;
 		})
 		.replace(FLAG_SECRET_SPACE_RE, (match: string, ws: string, flag: string, value: string) => {
 			if (!isCredentialKeyName(flag) || (isStatisticalCredentialKey(flag) && isNumericColonValue(value))) return match;
+			if (isCookieFlag(flag)) {
+				const inner = value.replace(/^["']|["']$/g, "");
+				if (!inner.includes("=")) return match;
+			}
 			return `${ws}${flag}=[REDACTED]`;
 		})
 		.replace(BEARER_RE, "$1 [REDACTED]")
@@ -626,6 +657,7 @@ export function redactCommandSecrets(text: string): string {
 		.replace(INLINE_TOKEN_HEADER_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value))
 		.replace(INLINE_AUTH_CRED_RE, (_match, prefix: string, value: string) => redactInlineHeaderValue(prefix, value));
 	return redactColonSecrets(withHeaders)
+		.replace(CURL_COOKIE_RE, redactCurlCookieValue)
 		.replace(CLI_USER_SECRET_RE, "$1[REDACTED]")
 		.replace(SSHPASS_PASSWORD_RE, "$1[REDACTED]")
 		.replace(MYSQL_PASSWORD_RE, "$1[REDACTED]")

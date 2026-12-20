@@ -209,6 +209,59 @@ describe("redactCommandSecrets JSON/YAML colon credentials", () => {
 		}
 	});
 
+	it("redacts concatenated env credential names, kebab api-key assignments, and curl cookie payloads without over-redacting paths", () => {
+		for (const [input, expected] of [
+			["PGPASSWORD=secret", "PGPASSWORD=[REDACTED]"],
+			["pgpassword=secret", "pgpassword=[REDACTED]"],
+			["PGPASSWORD: secret", "PGPASSWORD: [REDACTED]"],
+			["export PGPASSWORD=secret", "export PGPASSWORD=[REDACTED]"],
+			['{"PGPASSWORD":"secret"}', '{"PGPASSWORD":"[REDACTED]"}'],
+			["SSHPASS=secret", "SSHPASS=[REDACTED]"],
+			["sshpass=secret", "sshpass=[REDACTED]"],
+			["SSHPASS: secret", "SSHPASS: [REDACTED]"],
+			["export SSHPASS=secret", "export SSHPASS=[REDACTED]"],
+			['{"SSHPASS":"secret"}', '{"SSHPASS":"[REDACTED]"}'],
+			["REDISCLI_AUTH=secret", "REDISCLI_AUTH=[REDACTED]"],
+			["rediscli_auth=secret", "rediscli_auth=[REDACTED]"],
+			["REDISCLI_AUTH: secret", "REDISCLI_AUTH: [REDACTED]"],
+			["export REDISCLI_AUTH=secret", "export REDISCLI_AUTH=[REDACTED]"],
+			['{"REDISCLI_AUTH":"secret"}', '{"REDISCLI_AUTH":"[REDACTED]"}'],
+			["MYSQL_PWD=secret", "MYSQL_PWD=[REDACTED]"],
+			["mysql-pwd=secret", "mysql-pwd=[REDACTED]"],
+			["MYSQL_PWD: secret", "MYSQL_PWD: [REDACTED]"],
+			["export MYSQL_PWD=secret", "export MYSQL_PWD=[REDACTED]"],
+			['{"MYSQL_PWD":"secret"}', '{"MYSQL_PWD":"[REDACTED]"}'],
+			["api-key=secret", "api-key=[REDACTED]"],
+			["export api-key=secret", "export api-key=[REDACTED]"],
+			["api-key: secret", "api-key: [REDACTED]"],
+			['{"api-key":"secret"}', '{"api-key":"[REDACTED]"}'],
+			['curl -b "session=secret" https://example.com', 'curl -b "[REDACTED]" https://example.com'],
+			["curl -b 'a=1; b=2' https://example.com", "curl -b '[REDACTED]' https://example.com"],
+			["curl --cookie session=secret https://example.com", "curl --cookie=[REDACTED] https://example.com"],
+			["curl --cookie=session=secret https://example.com", "curl --cookie=[REDACTED] https://example.com"],
+		] as const) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).toBe(expected);
+			expect(redacted, input).not.toContain("secret");
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+		}
+		for (const safe of [
+			"curl -b /path/to/cookies.txt https://example.com",
+			"curl --cookie /path/to/cookies.txt https://example.com",
+			"curl --cookie=/path/to/cookies.txt https://example.com",
+			"PWD=/home/user",
+			"verdict: pass",
+			"passed=true",
+			"bypass=1",
+			"tokenizer",
+			"secretary",
+			"password_count: 3",
+			"publicKey",
+		]) {
+			expect(redactCommandSecrets(safe), safe).toBe(safe);
+		}
+	});
+
 	it("stays linear on long unbroken and malformed-brace lines", () => {
 		const huge = `${'a'.repeat(40_000)}: 1`;
 		const started = performance.now();
