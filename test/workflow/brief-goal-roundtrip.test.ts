@@ -59,4 +59,34 @@ describe("goal continuation escaping", () => {
 		expect(parsed.brief.context).toBe("legacy context");
 		expect(extractTaskGoal(legacy)).toBe("Legacy goal first line\nlegacy second line");
 	});
+
+	it("round-trips legacy section markers with inner whitespace in goal continuation lines", () => {
+		const goal = [
+			"Goal first line",
+			"[ Task brief]",
+			"continuation after spaced marker",
+			"[ 派活契约]",
+			"And the tail",
+		].join("\n");
+		const brief = { files: ["src/a.ts"], context: "real context" };
+		const formatted = formatTaskBrief(goal, brief);
+
+		expect(formatted).toContain("\\[ Task brief]");
+		expect(formatted).toContain("\\[ 派活契约]");
+		expect(extractTaskGoal(formatted)).toBe(goal);
+		expect(parseTaskBrief(formatted).goal).toBe(goal);
+		expect(parseTaskBrief(formatted).brief).toEqual(brief);
+
+		const merged = mergeTaskBrief(formatted, { context: "updated context" });
+		expect(merged.brief.goal).toBe(goal);
+		expect(merged.brief.context).toBe("updated context");
+		expect(parseTaskBrief(merged.text).goal).toBe(goal);
+		expect(extractTaskGoal(merged.text)).toBe(goal);
+
+		for (const marker of ["[ Task brief]", "[ 派活契约]"]) {
+			const legacy = `Legacy goal\n${marker}\n- files: src/legacy.ts`;
+			expect(extractTaskGoal(legacy), marker).toBe("Legacy goal");
+			expect(parseTaskBrief(legacy).brief.files, marker).toEqual(["src/legacy.ts"]);
+		}
+	});
 });

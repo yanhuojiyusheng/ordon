@@ -1158,17 +1158,29 @@ function normalizeBoundaries(raw: unknown): string[] {
 	return raw.filter((item): item is string => typeof item === "string").map((item) => item.trim()).filter(Boolean);
 }
 
+/** Field-line start (such as `- files:` or `- writeScope:`). */
+const BRIEF_FIELD_HEAD_SOURCE = "- (files|writeScope|context|boundaries|verify):";
+const BRIEF_FIELD_HEAD_RE = new RegExp(`^${BRIEF_FIELD_HEAD_SOURCE}`);
+
+/** Legacy section markers, with the same bracket whitespace tolerance as `BRIEF_TAIL_START_RE`. */
+const BRIEF_LEGACY_SECTION_SOURCE = String.raw`\[\s*(?:派活契约|Task brief)\]|<steward-map>`;
+const BRIEF_LEGACY_SECTION_HEAD_RE = new RegExp(`^(?:${BRIEF_LEGACY_SECTION_SOURCE})`);
+
+/**
+ * Contract-section start markers: new-format field lines and old-format section markers (the Chinese contract marker /
+ * `[Task brief]` / `<steward-map>`). A leading newline is required, so line 0 always counts as body — the goal always
+ * keeps at least one line; otherwise `update_task` would eat the whole body as contract.
+ * Exported because the fact summary (`facts.ts` normalizeGoal) must cut the goal at exactly the same marker; a copied
+ * literal would drift as soon as this format changes.
+ */
+export const BRIEF_TAIL_START_RE = new RegExp(`\\n(?:${BRIEF_FIELD_HEAD_SOURCE}|${BRIEF_LEGACY_SECTION_SOURCE})`);
+
 /**
  * Lines that would start a new contract field (or legacy section) if left unescaped inside a multi-line field value.
  * Escaping only such continuation lines keeps the normal formatted body byte-for-byte unchanged.
  */
 function isBriefMarkerLine(line: string): boolean {
-	return (
-		BRIEF_FIELD_HEAD_RE.test(line) ||
-		line.startsWith("[派活契约]") ||
-		line.startsWith("[Task brief]") ||
-		line.startsWith("<steward-map>")
-	);
+	return BRIEF_FIELD_HEAD_RE.test(line) || BRIEF_LEGACY_SECTION_HEAD_RE.test(line);
 }
 
 /**
@@ -1231,22 +1243,10 @@ export function formatTaskBrief(goal: string, brief: TaskBrief | undefined, _roo
 }
 
 /**
- * Contract-section start markers: new-format field lines and old-format section markers (the Chinese contract marker /
- * `[Task brief]` / `<steward-map>`). A leading newline is required, so line 0 always counts as body — the goal always
- * keeps at least one line; otherwise `update_task` would eat the whole body as contract.
- * Exported because the fact summary (`facts.ts` normalizeGoal) must cut the goal at exactly the same marker; a copied
- * literal would drift as soon as this format changes.
- */
-export const BRIEF_TAIL_START_RE = /\n(?:- (?:files|writeScope|context|boundaries|verify):|\[\s*(?:派活契约|Task brief)\]|<steward-map>)/;
-
-/**
  * Rework-section marker: the injection block (`inject.ts`), `getTaskText` details (`runtime-tasks.ts`) and member-on-disk
  * reads (`rack/member-tasks.ts`) all share this literal, so changing one changes all three.
  */
 export const REWORK_SECTION_MARKER = "LATEST REWORK";
-
-/** Field-line start (such as `- files:` or `- writeScope:`). */
-const BRIEF_FIELD_HEAD_RE = /^- (files|writeScope|context|boundaries|verify):/;
 
 /**
  * Split the ticket body once: `goal` plus the contract section from the marker line to the end.
@@ -1348,7 +1348,7 @@ export function parseTaskBrief(taskText: string): { goal: string; brief: Omit<Ta
 			lines.push(line.slice(head[0].length).replace(/^ /, ""));
 			continue;
 		}
-		if (line.startsWith("[派活契约]") || line.startsWith("[Task brief]") || line.startsWith("<steward-map>")) {
+		if (BRIEF_LEGACY_SECTION_HEAD_RE.test(line)) {
 			// Legacy section marker: it continues no field, and the following old-style Chinese field names are out of parsing
 			// scope too (legacy-ledger compatibility only needs to not damage the body).
 			flush();
