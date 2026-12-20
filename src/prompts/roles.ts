@@ -5,6 +5,7 @@ import { writeTempFileKeepingMode } from "../team/team.js";
 import { ROLES, type Member, type Role, type Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
 import { readPromptTemplate } from "./template.js";
+import { redactCommandSecrets } from "../workflow/report.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
@@ -56,7 +57,8 @@ export function writeMemberPersona(paths: StewardPaths, name: string, persona: s
 	// Same-directory temp file + rename: readers (per-turn prompt assembly) never see a half-written file.
 	// The helper creates and owns the temp file exclusively; on rename failure only this run's file is removed; the old file's mode is preserved.
 	const tmp = `${file}.${process.pid}.tmp`;
-	replaceFileAtomic(tmp, file, (tmpPath) => writeTempFileKeepingMode(tmpPath, file, `${persona.trim()}\n`));
+	const safePersona = redactCommandSecrets(persona.trim());
+	replaceFileAtomic(tmp, file, (tmpPath) => writeTempFileKeepingMode(tmpPath, file, `${safePersona}\n`));
 	return file;
 }
 

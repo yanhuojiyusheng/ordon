@@ -6,6 +6,7 @@ import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { loadTeam, writeJsonAtomic } from "./team.js";
 import { isRole, isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
+import { redactCommandSecrets } from "../workflow/report.js";
 
 /** Status of an approval request. `pending` may stay open forever (no time limit); the other two are terminal. */
 export type ApprovalStatus = "pending" | "approved" | "rejected";
@@ -277,10 +278,25 @@ function notifyApprovalWarning(warnings: string[] | undefined, message: string):
  * (so the temporary file inherits a readable mode) and the result is checked afterwards, because a concurrent writer may have replaced the file in between.
  * A readable file keeps exactly its permissions; only owner bits are ever added, never group/other bits.
  */
+/** Copy the request with every free-text field passed through M13 redaction, without mutating the caller's object. */
+function redactApprovalRequest(request: HireRequest): HireRequest {
+	return {
+		...request,
+		reason: redactCommandSecrets(request.reason),
+		...(request.reasonZh !== undefined ? { reasonZh: redactCommandSecrets(request.reasonZh) } : {}),
+		...(request.note !== undefined ? { note: redactCommandSecrets(request.note) } : {}),
+		members: request.members.map((member) => ({
+			...member,
+			...(member.persona !== undefined ? { persona: redactCommandSecrets(member.persona) } : {}),
+			...(member.cloneFocus !== undefined ? { cloneFocus: redactCommandSecrets(member.cloneFocus) } : {}),
+		})),
+	};
+}
+
 export function saveApproval(paths: StewardPaths, request: HireRequest, warnings?: string[]): string {
 	const unreadableOriginal = !hasReadBits(paths.approval);
 	if (unreadableOriginal) chmodSyncIfPossible(paths.approval, { addOwnerReadWrite: true });
-	writeJsonAtomic(paths.approval, request);
+	writeJsonAtomic(paths.approval, redactApprovalRequest(request));
 	//  The write is only useful if it can be read back: a foreign owner / read-only mount leaves the stored bytes in place but unreadable, and every later
 	//  load treats an unreadable file as absent, so the request would silently never show up. Reading it back is the strongest check (mode bits alone cannot
 	//  tell whether this process is the owner); a refused chmod means it stays unreadable and must be reported with the path and the reason.
