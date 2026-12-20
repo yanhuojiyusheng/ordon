@@ -1140,3 +1140,117 @@ it("guard skips word-start comments inside command substitutions without missing
 		expect(containsGitPushCommand(command), `must not flag: ${JSON.stringify(command)}`).toBe(false);
 	}
 });
+
+it("guard blocks git subcommands that execute shell payloads", () => {
+	const submoduleBypasses = [
+		"git submodule foreach 'git push'",
+		"git submodule foreach git push",
+		"git submodule foreach 'git push origin main'",
+		"git submodule --recursive foreach 'git push'",
+		"git submodule --quiet foreach 'git push'",
+		"git -C . submodule foreach 'git push'",
+		"git submodule foreach --recursive 'git push'",
+		"git submodule foreach 'bash -c \"git push\"'",
+	];
+	for (const command of submoduleBypasses) {
+		expect(containsGitPushCommand(command), `must block submodule payload: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"git submodule status",
+		"git submodule update --init",
+		"git submodule foreach 'echo $name'",
+		"git submodule foreach echo hello",
+	]) {
+		expect(containsGitPushCommand(command), `must allow submodule command: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks git rebase -x/--exec shell payloads", () => {
+	const bypasses = [
+		"git rebase -x 'git push' main",
+		"git rebase -x'git push' main",
+		"git rebase --exec 'git push' main",
+		"git rebase --exec='git push' main",
+		"git rebase -x 'npm test' -x 'git push' main",
+		"git rebase --exec 'sh -c \"git push\"' main",
+	];
+	for (const command of bypasses) {
+		expect(containsGitPushCommand(command), `must block rebase payload: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"git rebase main",
+		"git rebase -x 'npm test' main",
+		"git rebase --exec 'pnpm test' main",
+		"git rebase -i main",
+	]) {
+		expect(containsGitPushCommand(command), `must allow rebase command: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks git bisect run shell payloads", () => {
+	const bypasses = [
+		"git bisect run git push",
+		"git bisect run 'git push'",
+		"git bisect run bash -c 'git push'",
+		"git bisect run sh -c \"git push origin main\"",
+		"git bisect run env FOO=1 git push",
+		"git bisect run npx git push",
+	];
+	for (const command of bypasses) {
+		expect(containsGitPushCommand(command), `must block bisect payload: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"git bisect status",
+		"git bisect start",
+		"git bisect run 'npm test'",
+		"git bisect run npm test",
+		"git bisect run pnpm test",
+	]) {
+		expect(containsGitPushCommand(command), `must allow bisect command: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks git filter-branch filter shell payloads", () => {
+	const flags = [
+		"--env-filter",
+		"--tree-filter",
+		"--index-filter",
+		"--parent-filter",
+		"--msg-filter",
+		"--commit-filter",
+		"--tag-name-filter",
+		"--subdirectory-filter",
+	];
+	for (const flag of flags) {
+		const separate = `git filter-branch ${flag} 'git push' HEAD~1..HEAD`;
+		const attached = `git filter-branch ${flag}='git push' HEAD~1..HEAD`;
+		expect(containsGitPushCommand(separate), `must block filter-branch: ${separate}`).toBe(true);
+		expect(containsGitPushCommand(attached), `must block filter-branch: ${attached}`).toBe(true);
+	}
+	for (const command of [
+		"git filter-branch --msg-filter cat HEAD~1..HEAD",
+		"git filter-branch --env-filter 'export X=1' HEAD~1..HEAD",
+		"git filter-branch --tree-filter 'npm test' HEAD~1..HEAD",
+		"git filter-branch --index-filter 'git rm --cached foo' HEAD~1..HEAD",
+	]) {
+		expect(containsGitPushCommand(command), `must allow filter-branch: ${command}`).toBe(false);
+	}
+});
+
+it("guard fails closed on dynamic git subcommand shell payloads", () => {
+	const commands = [
+		"git submodule foreach \"$CMD\"",
+		"git submodule foreach $CMD",
+		"git submodule foreach \"$(cat cmd)\"",
+		"git rebase -x \"$CMD\" main",
+		"git rebase -x $CMD main",
+		"git rebase --exec=\"$CMD\" main",
+		"git bisect run \"$CMD\"",
+		"git bisect run $CMD",
+		"git filter-branch --msg-filter \"$CMD\" HEAD~1..HEAD",
+		"git filter-branch --env-filter=$CMD HEAD~1..HEAD",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must fail closed on dynamic payload: ${command}`).toBe(true);
+	}
+});

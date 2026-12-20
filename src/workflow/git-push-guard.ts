@@ -1017,6 +1017,148 @@ function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): 
 /** Maximum recursive alias expansion depth before treating the alias as unusable (git rejects recursion). */
 const MAX_GIT_ALIAS_DEPTH = 8;
 
+/** Tokens that cannot be inspected statically inside a git subcommand shell payload: fail closed. */
+function isDynamicGitPayloadToken(token: string): boolean {
+	return (
+		isDynamicToken(token) ||
+		token.includes(ESCAPED_DOLLAR_MARK) ||
+		token.includes(SINGLE_QUOTED_DOLLAR_MARK) ||
+		token.includes(LITERAL_ESCAPED_DOLLAR_MARK)
+	);
+}
+
+/** `git submodule [options] foreach <command>` runs `<command>` in a shell; inspect its payload only. */
+function gitSubmoduleRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+	let i = 0;
+	while (i < args.length) {
+		const token = args[i]!;
+		if (isDynamicGitPayloadToken(token)) return true;
+		if (token === "--") {
+			i += 1;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+		if (GIT_SUBMODULE_OPTIONS_WITH_VALUE.has(token) && !token.includes("=")) i += 2;
+		else i += 1;
+	}
+	const subcommand = args[i];
+	if (subcommand === undefined) return false;
+	if (isDynamicGitPayloadToken(subcommand)) return true;
+	if (subcommand.toLowerCase() !== "foreach") return false;
+	i += 1;
+	while (i < args.length) {
+		const token = args[i]!;
+		if (isDynamicGitPayloadToken(token)) return true;
+		if (token === "--") {
+			i += 1;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+		i += 1;
+	}
+	const payload = args.slice(i);
+	if (payload.length === 0) return false;
+	if (payload.some(isDynamicGitPayloadToken)) return true;
+	return commandContainsGitPush(payload.join(" "), commandDepth + 1);
+}
+
+/** `git rebase -x/--exec <command>` runs the command in a shell for each commit. */
+function gitRebaseRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+	const checkPayload = (payload: string | undefined): boolean => {
+		if (payload === undefined) return false;
+		if (isDynamicGitPayloadToken(payload)) return true;
+		return commandContainsGitPush(payload, commandDepth + 1);
+	};
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i]!;
+		const cleanToken = stripVarMarks(token);
+		if (cleanToken === "-x" || cleanToken === "--exec") {
+			if (checkPayload(args[i + 1])) return true;
+			i += 1;
+			continue;
+		}
+		if (cleanToken.startsWith("-x") && cleanToken.length > 2) {
+			if (isDynamicGitPayloadToken(token)) return true;
+			if (checkPayload(cleanToken.slice(2))) return true;
+			continue;
+		}
+		if (cleanToken.startsWith("--exec=")) {
+			if (isDynamicGitPayloadToken(token)) return true;
+			if (checkPayload(cleanToken.slice("--exec=".length))) return true;
+		}
+	}
+	return false;
+}
+
+/** `git bisect run <cmd...>` launches the command; inspect it as a shell command / argv invocation. */
+function gitBisectRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+	let i = 0;
+	while (i < args.length) {
+		const token = args[i]!;
+		if (isDynamicGitPayloadToken(token)) return true;
+		if (token === "--") {
+			i += 1;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+		i += 1;
+	}
+	const subcommand = args[i];
+	if (subcommand === undefined) return false;
+	if (isDynamicGitPayloadToken(subcommand)) return true;
+	if (subcommand.toLowerCase() !== "run") return false;
+	const payload = args.slice(i + 1);
+	if (payload.length === 0) return false;
+	if (payload.some(isDynamicGitPayloadToken)) return true;
+	if (payload.length === 1) return commandContainsGitPush(payload[0]!, commandDepth + 1);
+	return tokensRunGitPush(payload, false, commandDepth + 1);
+}
+
+const FILTER_BRANCH_FILTER_FLAGS = new Set([
+	"--env-filter",
+	"--tree-filter",
+	"--index-filter",
+	"--parent-filter",
+	"--msg-filter",
+	"--commit-filter",
+	"--tag-name-filter",
+	"--subdirectory-filter",
+]);
+
+/** `git filter-branch --*-filter <cmd>` runs the filter command in a shell. */
+function gitFilterBranchRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+	const checkPayload = (payload: string | undefined): boolean => {
+		if (payload === undefined) return false;
+		if (isDynamicGitPayloadToken(payload)) return true;
+		return commandContainsGitPush(payload, commandDepth + 1);
+	};
+	for (let i = 0; i < args.length; i++) {
+		const token = args[i]!;
+		const cleanToken = stripVarMarks(token);
+		for (const flag of FILTER_BRANCH_FILTER_FLAGS) {
+			if (cleanToken === flag) {
+				if (checkPayload(args[i + 1])) return true;
+				i += 1;
+				break;
+			}
+			if (cleanToken.startsWith(`${flag}=`)) {
+				if (isDynamicGitPayloadToken(token)) return true;
+				if (checkPayload(cleanToken.slice(flag.length + 1))) return true;
+				break;
+			}
+		}
+	}
+	return false;
+}
+
+const GIT_SUBMODULE_OPTIONS_WITH_VALUE = new Set([
+	"--depth",
+	"--reference",
+	"--branch",
+	"--jobs",
+	"-j",
+]);
+
 /**
  * Maximum nested command-string / substitution depth inspected before failing closed. Every nesting
  * level re-scans its body, so bounding depth keeps the scan linear in input size for adversarial
@@ -1113,6 +1255,11 @@ function gitTokensRunPush(
 		return true;
 	}
 	if (subcommand.toLowerCase() === "push") return true;
+	const subcommandLower = subcommand.toLowerCase();
+	if (subcommandLower === "submodule") return gitSubmoduleRunsGitPush(tokens.slice(i + 1), commandDepth);
+	if (subcommandLower === "rebase") return gitRebaseRunsGitPush(tokens.slice(i + 1), commandDepth);
+	if (subcommandLower === "bisect") return gitBisectRunsGitPush(tokens.slice(i + 1), commandDepth);
+	if (subcommandLower === "filter-branch") return gitFilterBranchRunsGitPush(tokens.slice(i + 1), commandDepth);
 	const aliasName = subcommand.toLowerCase();
 	const aliasValue = aliases.get(aliasName);
 	if (aliasValue === undefined) return false;
