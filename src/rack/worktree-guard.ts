@@ -271,6 +271,7 @@ const SHELL_COMMAND_FLAG = /^[+-][A-Za-z]*c[A-Za-z]*$/;
 
 /** Shell options that consume the following word as a value (`bash -O extglob`, `bash --rcfile r`); the value is not a script. */
 const SHELL_OPTS_WITH_VALUE = new Set(["-o", "-O", "--rcfile", "--init-file", "--shopt"]);
+const PWSH_BINARIES = new Set(["pwsh", "pwsh.exe", "powershell", "powershell.exe"]);
 
 interface ShellArgParse {
 	sawCommandFlag: boolean;
@@ -284,7 +285,8 @@ interface ShellArgParse {
  * scanned up to the first operand. `-c` / short clusters select command-string mode, value-taking options consume their value,
  * and `--` ends option parsing; the first non-option operand is the command string (or a script path without `-c`).
  */
-function parseShellArgs(rest: string[]): ShellArgParse {
+function parseShellArgs(rest: string[], shellCmd = ""): ShellArgParse {
+	const pwshShell = PWSH_BINARIES.has(shellCmd.toLowerCase());
 	const args: Array<{ word: string; index: number }> = [];
 	let redirectTarget = false;
 	let stdinSource = false;
@@ -324,8 +326,11 @@ function parseShellArgs(rest: string[]): ShellArgParse {
 			if (SHELL_COMMAND_FLAG.test(word) || word.toLowerCase() === "-command") sawCommandFlag = true;
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
 			// Value-taking shell options (`-O extglob`, `+o pipefail`, `--rcfile r`): the value is not an operand (nor a `-c` flag).
-			// A short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`).
-			const shortClusterTakesValue = /^[+-][a-zA-Z]*[oO][a-zA-Z]*$/.test(word);
+			// A POSIX short option cluster takes a value when it contains `o`/`O` anywhere (`-O extglob`, `-Oc extglob`, `+Oc extglob`).
+			// PowerShell long option names such as `-NoProfile`/`-Command` are single options, not clusters: only short
+			// clusters (length ≤ 5) may consume the following token on pwsh/powershell.
+			const shortClusterTakesValue =
+				/^[+-][a-zA-Z]*[oO][a-zA-Z]*$/.test(word) && (!pwshShell || word.length <= 5);
 			if (SHELL_OPTS_WITH_VALUE.has(optionName) || shortClusterTakesValue) {
 				if (!word.includes("=")) i++;
 			}
@@ -354,7 +359,7 @@ const PASSIVE_HEADS = new Set([	"echo", "printf", "cat", "head", "tail", "wc", "
 	"python", "python3", "awk", "gawk", "mawk", "patch", "cargo", "go", "rustc", "gcc", "clang",
 ]);
 
-const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "powershell", "powershell.exe"]);
+const SHELL_BINARIES = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "pwsh", "pwsh.exe", "powershell", "powershell.exe"]);
 
 const PNPM_BINARIES = new Set(["pnpm", "pnpm.exe", "pnpm.cmd", "pn", "pn.exe", "pn.cmd"]);
 const PNPM_OPTS_WITH_VALUE = new Set([
@@ -459,6 +464,12 @@ const YARN_MUTATE_SUBCOMMANDS = new Set([
 const BUN_BINARIES = new Set(["bun", "bun.exe"]);
 const BUN_OPTS_WITH_VALUE = new Set(["--cwd", "-c", "--config"]);
 const BUN_MUTATE_SUBCOMMANDS = new Set(["install", "i", "add", "a", "remove", "rm", "update", "link", "unlink"]);
+const PACKAGE_MANAGER_MUTATE_SUBCOMMANDS = new Set([
+	...PNPM_MUTATE_SUBCOMMANDS,
+	...NPM_MUTATE_SUBCOMMANDS,
+	...YARN_MUTATE_SUBCOMMANDS,
+	...BUN_MUTATE_SUBCOMMANDS,
+]);
 
 const BUNX_BINARIES = new Set(["bunx", "bunx.exe", "bunx.cmd"]);
 
@@ -882,6 +893,30 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			hasToken = true;
 			continue;
 		}
+		// Unquoted `>`/`<` always split words and redirect operators (`git stash>/dev/null`, `bash<<<...`). A leading
+		// digit run directly attached to the operator is its file descriptor (`2>/dev/null`); digits after a word
+		// (`echo hi2>out`) stay in that word. Quoted or escaped `>` never reaches this branch.
+		if (ch === "<" || ch === ">") {
+			let op = "";
+			if (hasToken && !unquotedExpansion && /^\d+$/.test(cur)) {
+				op = cur;
+			} else {
+				finishWord();
+			}
+			let j = i + 1;
+			op += ch;
+			while (j < segment.length && (segment[j] === "<" || segment[j] === ">")) {
+				op += segment[j]!;
+				j++;
+			}
+			cur = "";
+			hasToken = false;
+			unquotedExpansion = false;
+			words.push({ text: op, expanded: false });
+			folded.push({ text: op, expanded: false });
+			i = j - 1;
+			continue;
+		}
 		if (/\s/.test(ch)) {
 			finishWord();
 			continue;
@@ -923,12 +958,20 @@ function commandBasename(token: string): string {
 }
 
 /** Index of the command head after skipping assignments/keywords/transparent wrappers; `stopAtEnv` keeps `env` as a head. */
-function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
+function commandHeadIndex(
+	tokens: string[],
+	stopAtEnv: boolean,
+	raw?: readonly ShellWord[],
+	probe?: { expanded: boolean },
+): number {
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
 		// Skip leading environment-variable assignments (e.g. `GIT_PAGER=cat git stash`).
 		if (!tok || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+			// An unquoted expansion that folded to an empty command-head slot (`$BIN stash`) may be any binary, so
+			// the following words must still be checked for dangerous subcommands.
+			if (!tok && raw?.[idx]?.expanded && probe) probe.expanded = true;
 			idx++;
 			continue;
 		}
@@ -940,6 +983,7 @@ function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 		const base = commandBasename(tok);
 		if (stopAtEnv && base === "env") return idx;
 		if (TRANSPARENT_WRAPPERS.has(base)) {
+			if (raw?.[idx]?.expanded && probe) probe.expanded = true;
 			idx++;
 			// Skip the wrapper command's own options (plus timeout's duration argument).
 			while (idx < tokens.length) {
@@ -949,6 +993,7 @@ function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 					break;
 				}
 				if (!opt || opt.startsWith("-")) {
+					if (!opt && raw?.[idx]?.expanded && probe) probe.expanded = true;
 					idx += WRAPPER_OPTS_WITH_VALUE[base]?.has(opt) ? 2 : 1;
 					continue;
 				}
@@ -964,6 +1009,7 @@ function commandHeadIndex(tokens: string[], stopAtEnv: boolean): number {
 			}
 			continue;
 		}
+		if (raw?.[idx]?.expanded && probe) probe.expanded = true;
 		break;
 	}
 	return idx;
@@ -1029,30 +1075,24 @@ function mergePrefixEnv(
 	return new Map([...outer, ...inner]);
 }
 
-function unwrapCommandTokens(tokens: string[]): { cmd: string; rest: string[] } | undefined {
-	const idx = commandHeadIndex(tokens, false);
+function unwrapCommandTokens(
+	tokens: string[],
+	raw?: readonly ShellWord[],
+	probe?: { expanded: boolean },
+): { cmd: string; rest: string[] } | undefined {
+	const idx = commandHeadIndex(tokens, false, raw, probe);
 	if (idx >= tokens.length) return undefined;
 	return { cmd: commandBasename(tokens[idx]!), rest: tokens.slice(idx + 1) };
 }
 
-/**
- * `bash<f` / `bash<<<'git stash'` glue the redirection operator onto the head word, so the tokenizer hands over one blob and
- * neither the shell branch nor the redirect scan ever sees an operator. Split the glue back apart when the prefix is a real
- * command head (a quoted `a<b` argument keeps its single word).
- */
-function splitRedirectGlue(words: ShellWord[]): ShellWord[] {
-	const out: ShellWord[] = [];
-	for (const word of words) {
-		const glue = /^([^\s<>]+)(\d*[<>]+)([^]*)$/.exec(word.text);
-		if (!glue?.[1] || !glue[2] || !isKnownCommandHead(glue[1])) {
-			out.push(word);
-			continue;
-		}
-		out.push({ text: glue[1], expanded: word.expanded });
-		out.push({ text: glue[2], expanded: false });
-		if (glue[3]) out.push({ text: glue[3], expanded: word.expanded });
-	}
-	return out;
+/** Join tokenized words back into shell text while preserving folded-expansion markers (`$BIN stash` inside find -exec). */
+function joinShellWords(words: readonly ShellWord[]): string {
+	return words
+		.map((word) => {
+			const quoted = `'${word.text.replace(/'/g, "'\\''")}'`;
+			return word.expanded ? `${quoted}$__STEWARD_EXPANDED__` : quoted;
+		})
+		.join(" ");
 }
 
 /** Sentinel cwd: a `cd` target the guard cannot statically resolve (shell expansion), so alias sources are unknown. */
@@ -1068,6 +1108,7 @@ function inspectShellCommand(
 		cwd: string | undefined,
 		raw?: readonly ShellWord[],
 		segment?: string,
+		headExpanded?: boolean,
 	) => boolean,
 	baseCwd?: string,
 ): boolean {
@@ -1076,19 +1117,20 @@ function inspectShellCommand(
 	let cwd = baseCwd;
 	for (const segment of segments) {
 		for (const rawWords of tokenizeSegment(segment)) {
-			const words = splitRedirectGlue(rawWords);
+			const words = rawWords;
 			const tokens = words.map((word) => word.text);
 			if (tokens.length === 0) continue;
 			// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
 			if (xargsStdinUnknown(tokens)) return true;
 			// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
 			// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
-			const headIdx = commandHeadIndex(tokens, true);
+			const headIdx = commandHeadIndex(tokens, true, words);
 			if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
 				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, cwd)) return true;
 			}
-			const unwrapped = unwrapCommandTokens(tokens);
+			const headProbe = { expanded: false };
+			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
 			if (!unwrapped) continue;
 			const { cmd, rest } = unwrapped;
 			// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
@@ -1105,7 +1147,7 @@ function inspectShellCommand(
 			}
 			// Recursively check `bash -c "..."` / `sh -lc '...'` / `pwsh -Command "..."`.
 			if (SHELL_BINARIES.has(cmd) && depth < 4) {
-				const { sawCommandFlag, commandString, scriptOperand, stdinSource } = parseShellArgs(rest);
+				const { sawCommandFlag, commandString, scriptOperand, stdinSource } = parseShellArgs(rest, cmd);
 				if (commandString) {
 					const { word: payload, index } = commandString;
 					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
@@ -1126,7 +1168,28 @@ function inspectShellCommand(
 				}
 				continue;
 			}
-			if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw, segment)) return true;
+			// `find -exec/-execdir/-ok/-okdir <cmd> … \;|+`: inspect the nested command line with the same matcher.
+			if (cmd === "find" && depth < 4) {
+				for (let i = 0; i < rest.length; i++) {
+					const arg = rest[i]!;
+					if (arg !== "-exec" && arg !== "-execdir" && arg !== "-ok" && arg !== "-okdir") continue;
+					let end = i + 1;
+					while (
+						end < rest.length &&
+						rest[end] !== ";" &&
+						!(rest[end] === "+" && rest[end - 1] === "{}")
+					) {
+						end++;
+					}
+					const payloadRaw = raw.slice(i + 1, end);
+					if (payloadRaw.length > 0) {
+						const payload = joinShellWords(payloadRaw);
+						if (inspectShellCommand(payload, depth + 1, matcher, cwd)) return true;
+					}
+					i = end;
+				}
+			}
+			if (matcher(cmd, rest, commandPrefixEnv(tokens), cwd, raw, segment, headProbe.expanded)) return true;
 		}
 	}
 	for (const sub of substitutions) {
@@ -1984,7 +2047,8 @@ export function containsGitStashCommand(command: string, depth = 0, cwd?: string
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, raw) => {
+		(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
+			if (headExpanded && [cmd, ...rest].some((word) => word === "stash")) return true;
 			if (tokensInvokeGitStash(cmd, rest, cwd, 0, env, raw)) return true;
 			if (tokensRunDynamicScript(cmd, rest)) return true;
 			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, (inner, innerRest, innerRaw) =>
@@ -2004,7 +2068,10 @@ export function containsWorktreeDepInstallCommand(command: string, depth = 0): b
 	if (!command || depth > 4) return false;
 	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
 	// before the tokenizer (which merges those fragments) gets a chance to run.
-	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw) => {
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
+		if (headExpanded && [cmd, ...rest].some((word) => PACKAGE_MANAGER_MUTATE_SUBCOMMANDS.has(word.toLowerCase()))) {
+			return true;
+		}
 		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
 		if (tokensRunDynamicScript(cmd, rest)) return true;
 		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest, innerRaw) =>
@@ -2408,7 +2475,16 @@ export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth
 	if (!command || depth > 4) return false;
 	// Same reasoning as the install check: `l'n'` / `l\n` spell `ln`, and `node_'modules'` spells the protected target, so the
 	// cheap substring pre-gate would answer false before tokenization could merge the fragments.
-	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw) => {
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
+		if (headExpanded) {
+			const words = [cmd, ...rest];
+			for (let i = 0; i < words.length; i++) {
+				const word = words[i]!;
+				if (LN_BINARIES.has(commandBasename(word)) && tokensLinkWorktreeNodeModules(commandBasename(word), words.slice(i + 1))) {
+					return true;
+				}
+			}
+		}
 		if (tokensLinkWorktreeNodeModules(cmd, rest)) return true;
 		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest) =>
 			tokensLinkWorktreeNodeModules(inner, innerRest),
@@ -2576,7 +2652,7 @@ export function isPureSleepCommand(command: string, depth = 0): boolean {
 	let sawSleep = false;
 	for (const segment of segments) {
 		for (const rawWords of tokenizeSegment(segment)) {
-			const words = splitRedirectGlue(rawWords);
+			const words = rawWords;
 			const tokens = words.map((word) => word.text);
 			if (tokens.length === 0) continue;
 			// Windows `timeout /t 30` (checked before `unwrapCommandTokens`, which treats POSIX `timeout <dur> <cmd>` as a launcher).
@@ -2598,7 +2674,7 @@ export function isPureSleepCommand(command: string, depth = 0): boolean {
 			}
 			if (PURE_SLEEP_NOOP_HEADS.has(cmd)) continue;
 			if (SHELL_BINARIES.has(cmd) && depth < 4) {
-				const inner = parseShellArgs(unwrapped.rest).commandString?.word;
+				const inner = parseShellArgs(unwrapped.rest, cmd).commandString?.word;
 				if (inner && isPureSleepCommand(inner, depth + 1)) {
 					sawSleep = true;
 					continue;
@@ -2637,7 +2713,16 @@ export function containsRawGitWorktreeMutateCommand(
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd) => {
+		(cmd, rest, env, cwd, _raw, _segment, headExpanded) => {
+			if (headExpanded) {
+				const words = [cmd, ...rest];
+				const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
+				if (wtIdx >= 0) {
+					const wtArgs = words.slice(wtIdx + 1);
+					if (!isReadOnlyGitAction("worktree", wtArgs) && isInProjectRepo(cwd ?? baseCwd)) return true;
+				}
+				return false;
+			}
 			if (cmd !== "git" && cmd !== "git.exe") return false;
 			let gitCwd = cwd ?? baseCwd;
 			const targetDirs: string[] = [];
