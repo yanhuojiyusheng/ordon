@@ -1371,28 +1371,17 @@ export function redactTaskBriefText<T extends object>(brief: T): T {
 	return (changed ? next : record) as T;
 }
 
-const TASK_BODY_FIELD_RE = /^- (files|writeScope|context|boundaries|verify):/;
-/** Redact free-text task body lines while preserving the `files`/`writeScope` contract lines verbatim. */
+const TASK_BODY_STRUCTURAL_LINE_RE = /^- (?:files|writeScope):/;
+/** Redact free-text task body lines while preserving only single `files`/`writeScope` contract lines verbatim. */
 export function redactTaskText(text: string): string {
 	const lines = text.split("\n");
-	let field: "files" | "writeScope" | "context" | "boundaries" | "verify" | undefined;
-	let inContract = false;
 	let changed = false;
-	const out: string[] = [];
-	for (const line of lines) {
-		const match = TASK_BODY_FIELD_RE.exec(line);
-		if (match) {
-			field = match[1] as "files" | "writeScope" | "context" | "boundaries" | "verify";
-			inContract = true;
-		}
-		if (inContract && (field === "files" || field === "writeScope")) {
-			out.push(line);
-			continue;
-		}
+	const out = lines.map((line) => {
+		if (TASK_BODY_STRUCTURAL_LINE_RE.test(line)) return line;
 		const redacted = redactCommandSecrets(line);
 		if (redacted !== line) changed = true;
-		out.push(redacted);
-	}
+		return redacted;
+	});
 	return changed ? out.join("\n") : text;
 }
 

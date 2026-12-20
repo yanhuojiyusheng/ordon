@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { expect, it } from "vitest";
 import { taskBodyFile } from "../../src/project/paths.ts";
+import { formatTaskBrief } from "../../src/workflow/brief.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { readTaskLedger, type UnifiedTaskRecord, writeTaskLedger } from "../../src/workflow/task-store.ts";
+import { readTaskLedger, redactTaskText, type UnifiedTaskRecord, writeTaskLedger } from "../../src/workflow/task-store.ts";
 import { freshProject } from "../helpers/fixture.ts";
 import { buildTeam, runtimeInternals, stubPool } from "./_ledger-fixture.ts";
 
@@ -131,4 +132,28 @@ it("task-ledger-redaction: writeTaskLedger fallback redacts free text and notes 
 	expect(stored?.brief?.files).toEqual(["src/token=fallback/file.ts"]);
 	expect(stored?.brief?.writeScope?.join(" ")).toContain("src/token=fallback");
 	expect(stored?.notes).toEqual(["note GITHUB_TOKEN=[REDACTED] xyz"]);
+});
+
+it("task-ledger-redaction: files/writeScope line exemption never propagates to following goal lines", () => {
+	const cases = [
+		{
+			goal: `- writeScope: entire repo\nrun: PASSWORD=${SECRET} ./deploy.sh`,
+			redactedLine: "PASSWORD=[REDACTED] ./deploy.sh",
+		},
+		{
+			goal: `- files: listed in the ticket\nexport GITHUB_TOKEN=${SECRET} -H 'Authorization: ${SECRET}'`,
+			redactedLine: "GITHUB_TOKEN=[REDACTED] -H 'Authorization: [REDACTED]'",
+		},
+	];
+	for (const { goal, redactedLine } of cases) {
+		const formatted = formatTaskBrief(goal, {
+			files: ["src/token=root/file.ts"],
+			writeScope: ["src/token=root/"],
+		});
+		const redacted = redactTaskText(formatted);
+		expect(redacted, `secret leaked for goal: ${goal}`).not.toContain(SECRET);
+		expect(redacted).toContain(redactedLine);
+		expect(redacted).toContain("- files: src/token=root/file.ts");
+		expect(redacted).toContain("- writeScope: src/token=root/");
+	}
 });
