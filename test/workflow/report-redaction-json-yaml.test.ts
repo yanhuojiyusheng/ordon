@@ -312,4 +312,29 @@ describe("redactCommandSecrets URL/DSN, query signature and redis-cli credential
 			expect(redactCommandSecrets(safe), `legitimate URL/docs text must not be redacted: ${safe}`).toBe(safe);
 		}
 	});
+
+	it("preserves TypeScript/JS source-code diff expressions while keeping hardcoded secrets redacted", () => {
+		const codeDiff = [
+			"+const nextToken = (start: number, limit: number) => {",
+			"+  let inToken = false;",
+			"+  inToken = true;",
+			"+  const token = tokens[i];",
+			"+  const cleanToken = stripMarks(rawToken);",
+			"+  if (token === undefined || inToken == false) return null;",
+			"+  return { bossTokens: usage.total, cachedTokens: 420, nextToken: getNext(i), password: input.password };",
+			"+};",
+		].join("\n");
+		expect(redactCommandSecrets(codeDiff)).toBe(codeDiff);
+
+		const leakedInDiff = [
+			`+const apiKey = "${SECRET}";`,
+			`+const password = 'my-secret-pass';`,
+			`+API_KEY=${SECRET}`,
+			`+{"access_tokens": "${SECRET}"}`,
+		].join("\n");
+		const redactedDiff = redactCommandSecrets(leakedInDiff);
+		expect(redactedDiff).not.toContain(SECRET);
+		expect(redactedDiff).not.toContain("my-secret-pass");
+		expect(redactedDiff).toContain("[REDACTED]");
+	});
 });

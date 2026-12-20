@@ -54,7 +54,20 @@ const TIMEOUT_DETAIL_MAX = 240;
 const WORKTREE_PNPM_ENV_PREFIX_RE =
 	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
 const SECRET_ASSIGN_RE =
-	/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION_?ID)[A-Za-z0-9_.-]*)\s*=(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
+/** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */
+const CODE_ASSIGN_NON_SECRET_RE =
+	/^(?:true|false|null|undefined|void|this|super|new|await|async|function|class|typeof|keyof|readonly|return|throw|NaN|Infinity|string|number|boolean|unknown|any|never|object|symbol|bigint)[,;)\]}]*$/;
+/** Code declaration keywords immediately preceding a variable assignment (`const nextToken = ...`, `let inToken = ...`). */
+const CODE_DECL_BEFORE_ASSIGN_RE = /\b(?:const|let|var|readonly|private|public|protected|static|return)\s+$/;
+/** Unquoted JS/TS expression shapes (calls, indexing, dot-property chains) on the RHS of code assignments. */
+const CODE_ASSIGN_EXPR_RE =
+	/^[A-Za-z_$][A-Za-z0-9_$]*(?:\??\.[A-Za-z_$][A-Za-z0-9_$]*|\([^)]*|\[\S*)+[,;)\]}]*$/;
+/** Unquoted plain identifier on the RHS of a code declaration (`const nextToken = rawToken;`). */
+const CODE_PLAIN_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*[,;)\]}]*$/;
+/** Lexer/parser state identifiers (`inToken`, `nextToken`, `rawToken`, …) whose unquoted code assignments are not secrets. */
+const PARSER_TOKEN_IDENT_RE =
+	/^(?:in|is|has|next|prev|cur|current|first|last|raw|clean|peek|read|scan|parse|flush|shell|word)Tokens?$/;
 /** Colon-form credential keys (`password`, `api_key`, `access_tokens`, …). */
 const COLON_SECRET_KEYWORD_RE =
 	/(?:PASSWORDS?|PASSWDS?|SECRETS?|TOKENS?|API[_-]?KEYS?|ACCESS[_-]?KEYS?|CREDENTIALS?|SESSION[_-]?IDS?|PRIVATE[_-]?KEYS?)(?![A-Za-z0-9])/i;
@@ -204,13 +217,78 @@ function maskColonSecretValue(value: string): string {
 	return `[REDACTED]${trailing}`;
 }
 
-/** Token-usage counters such as `maxTokens` / `total_tokens` are statistics, not credentials. */
+/** Token-usage counters such as `maxTokens`, `total_tokens`, or `bossTokens` are statistics, not credentials. */
 function isStatisticalTokenKey(key: string): boolean {
 	if (/^tokens$/i.test(key)) return true;
+	if (/(?:[a-z0-9_-]|^)(?:tokens)$/i.test(key) && !/(?:access|auth|api|refresh|bearer|id|csrf|session|secret|private)[_-]?tokens$/i.test(key)) {
+		return true;
+	}
 	if (/(?:max|min|total|input|output|prompt|completion|cached|reasoning|num|number|count)[a-z0-9_-]*tokens?(?:[_-][a-z0-9]+)*$/i.test(key)) {
 		return true;
 	}
 	return /^tokens?[_-](?:count|limit|budget|window|size|length|max|min|total|usage|rate|price|cost|per)/i.test(key);
+}
+
+/** Decide whether an unquoted `key = value` match is clearly source-code syntax rather than a bare secret assignment. */
+function isSourceCodeAssignment(text: string, matchIndex: number, key: string, value: string): boolean {
+	if (value === "[REDACTED]") return true;
+	if (CODE_ASSIGN_NON_SECRET_RE.test(value)) return true;
+	// Opening syntax delimiters (`(start,`, `[]`, `{}` — excluding `{{...}}` placeholders) are code, never bare shell secrets.
+	if (value.startsWith("(") || value.startsWith("[") || (value.startsWith("{") && !value.startsWith("{{"))) {
+		return true;
+	}
+	if (value.startsWith("{{")) return false;
+	const lineStart = text.lastIndexOf("\n", matchIndex - 1) + 1;
+	const before = text.slice(lineStart, matchIndex);
+	const hasCodeDecl = CODE_DECL_BEFORE_ASSIGN_RE.test(before);
+	const isCamelCodeKey = /[a-z]/.test(key) && /[A-Z]/.test(key);
+	const isMemberLhs = key.includes(".") && /[a-z]/.test(key);
+	if (CODE_ASSIGN_EXPR_RE.test(value) && (hasCodeDecl || isCamelCodeKey || isMemberLhs || value.includes("(") || value.includes("["))) {
+		return true;
+	}
+	if ((hasCodeDecl || isMemberLhs || PARSER_TOKEN_IDENT_RE.test(key)) && CODE_PLAIN_IDENT_RE.test(value)) {
+		return true;
+	}
+	return false;
+}
+
+/** Redact `key=value` secret assignments while preserving quoted empty values and obvious TS/JS code expressions in diffs. */
+function redactSecretAssignment(
+	match: string,
+	prefix: string,
+	key: string,
+	value: string,
+	offset: number,
+	source: string,
+): string {
+	const quote = value.startsWith('"') || value.startsWith("'") ? value[0] : "";
+	if (quote) {
+		const inner = value.slice(1, -1);
+		if (inner === "" || inner === "[REDACTED]") return match;
+		return `${prefix}[REDACTED]`;
+	}
+	if (isSourceCodeAssignment(source, offset, key, value)) return match;
+	return `${prefix}[REDACTED]`;
+}
+
+/** True when an unquoted colon value under an unquoted key is clearly a TS/JS source expression rather than a YAML credential. */
+function isCodeColonExpression(key: string, value: string): boolean {
+	if (!value || value.startsWith("{{") || value === "[REDACTED]") return false;
+	if (value.startsWith("(") || value.startsWith("[") || (value.startsWith("{") && !value.startsWith("{{"))) {
+		return true;
+	}
+	if (value.includes("=>") || value.includes("?.") || value.includes("??")) return true;
+	// Function call expression (`getToken(x)`, `Math.max(0, n)`).
+	if (/^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(value)) return true;
+	// Property access or plain identifier on a statistical/parser camelCase code key (`bossTokens: usage.total`, `nextToken: raw`).
+	if ((isStatisticalTokenKey(key) || PARSER_TOKEN_IDENT_RE.test(key)) && /^[A-Za-z_$][A-Za-z0-9_$.]*$/.test(value)) {
+		return true;
+	}
+	// Dotted property access on an unquoted code key (`token: rec.token`, `password: input.password`), excluding JWT-like 3-part tokens.
+	if (/^[A-Za-z_$][A-Za-z0-9_$]*\.[A-Za-z_$][A-Za-z0-9_$]*$/.test(value)) {
+		return true;
+	}
+	return false;
 }
 
 /** Numeric (optionally quoted, plain or backslash-escaped) values are statistics; string values under plural token keys stay redacted. */
@@ -399,6 +477,11 @@ function redactColonSecrets(text: string): string {
 			.replace(/\\?["']$/, "");
 		if (!COLON_SECRET_KEYWORD_RE.test(key)) continue;
 		const { lineStart, structured } = classifyColonContext(text, match.index, prefix);
+		const quotedKey =
+			prefix.startsWith('"') ||
+			prefix.startsWith("'") ||
+			prefix.startsWith('\\"') ||
+			prefix.startsWith("\\'");
 		const valueStart = match.index + match[0].length;
 		const isQuoted = isColonValueQuoted(text, valueStart);
 		// Only unquoted line-start YAML scalars may span spaces to EOL (`password_two: value with spaces secret`);
@@ -410,6 +493,7 @@ function redactColonSecrets(text: string): string {
 		const trimmed = value.replace(/[ \t]+$/, "");
 		if (isStatisticalTokenKey(key) && isNumericColonValue(value)) continue;
 		if (!isQuoted && COLON_NON_SECRET_LITERAL_RE.test(trimmed)) continue;
+		if (!isQuoted && !quotedKey && isCodeColonExpression(key, trimmed)) continue;
 		if (!isQuoted && !lineStart && !structured && !looksLikeInlineColonSecret(trimmed)) continue;
 		const trailingPunct = !isQuoted && !lineStart && !structured ? /[.,:;!?)]+$/.exec(trimmed)?.[0] ?? "" : "";
 		const maskedValue = trailingPunct
@@ -432,7 +516,7 @@ export function redactCommandSecrets(text: string): string {
 			return parsed ? `${prefix}${quote}${parsed[1]}[REDACTED]${quote}` : _match;
 		})
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
-		.replace(SECRET_ASSIGN_RE, "$1[REDACTED]")
+		.replace(SECRET_ASSIGN_RE, redactSecretAssignment)
 		.replace(FLAG_SECRET_EQ_RE, "$1$2=[REDACTED]")
 		.replace(FLAG_SECRET_SPACE_RE, "$1$2=[REDACTED]")
 		.replace(BEARER_RE, "$1 [REDACTED]")
