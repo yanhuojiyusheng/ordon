@@ -474,6 +474,11 @@ it("allows non-push, unused, and unset git config aliases", () => {
 it("fails closed for git config subcommands that can rewrite aliases", () => {
 	for (const command of [
 		"git config edit && git status",
+		"GIT_EDITOR=./ed.sh git config --edit && git p",
+		"git config -e && git p",
+		"git config --global --edit && git status",
+		"git config -ge && git p",
+		"git config -f /tmp/my.env --edit && git p",
 		"git config rename-section alias other && git pp",
 		"git config rename-section other alias && git pp",
 		"git config remove-section alias && git pp",
@@ -482,6 +487,7 @@ it("fails closed for git config subcommands that can rewrite aliases", () => {
 		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
 	}
 	expect(containsGitPushCommand("git config remove-section user && git status")).toBe(false);
+	expect(containsGitPushCommand("git config -f /tmp/my.env --get user.name")).toBe(false);
 });
 
 it("supports dotted git alias names in -c and config aliases", () => {

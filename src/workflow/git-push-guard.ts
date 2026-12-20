@@ -1024,6 +1024,15 @@ function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): 
 
 const DYNAMIC_GIT_ALIAS_VALUE = `${QUOTED_VAR_MARK}dynamic`;
 const GIT_CONFIG_VALUE_OPTIONS = new Set(["-f", "--file", "--type", "--default", "--comment", "--blob", "--value"]);
+
+function isGitConfigEditOption(token: string): boolean {
+	if (token === "--edit") return true;
+	if (!token.startsWith("-") || token.startsWith("--") || token === "-") return false;
+	const cluster = token.slice(1);
+	// `-f` takes a value (`-f file` or `-ffile`), so embedded `e` characters belong to that value, not an edit flag.
+	if (cluster.startsWith("f")) return false;
+	return cluster.includes("e");
+}
 const GIT_CONFIG_READ_FLAGS = new Set([
 	"--get",
 	"--get-all",
@@ -1084,6 +1093,10 @@ function applyGitConfigCommand(args: readonly string[], aliasState: GitAliasStat
 			) {
 				if (GIT_CONFIG_VALUE_OPTIONS.has(cleanToken)) i += 1;
 				continue;
+			}
+			if (isGitConfigEditOption(cleanToken)) {
+				aliasState.unresolvedConfig = true;
+				return;
 			}
 			if (GIT_CONFIG_READ_FLAGS.has(cleanToken)) {
 				mode = "read";
