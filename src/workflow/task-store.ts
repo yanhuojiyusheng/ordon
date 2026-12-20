@@ -1371,13 +1371,51 @@ export function redactTaskBriefText<T extends object>(brief: T): T {
 	return (changed ? next : record) as T;
 }
 
-const TASK_BODY_STRUCTURAL_LINE_RE = /^- (?:files|writeScope):/;
-/** Redact free-text task body lines while preserving only single `files`/`writeScope` contract lines verbatim. */
+const TASK_BODY_STRUCTURAL_LINE_RE = /^- (?:files|writeScope):[ \t]+(.+)$/;
+const TASK_BODY_CONTRACT_FIELD_RE = /^- (files|writeScope|context|boundaries|verify):/;
+const TASK_BODY_CONTRACT_FIELD_ORDER: Record<string, number> = {
+	files: 0,
+	writeScope: 1,
+	context: 2,
+	boundaries: 3,
+	verify: 4,
+};
+const TASK_BODY_STRUCTURAL_PATH_RE =
+	/^(?:dir:|file:)?[^\s,]+(?: \[symbols: [^\]]+\])?(?:, (?:dir:|file:)?[^\s,]+(?: \[symbols: [^\]]+\])?)*$/;
+const TASK_BODY_PATH_CREDENTIAL_ASSIGNMENT_RE =
+	/(^|[\s,])((?:dir:|file:)?[^\s,]*\/[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*=[^\s,]*[/.*][^\s,]*)/gi;
+
+function trailingContractBlockStart(lines: readonly string[]): number {
+	let maxFieldIndex = Number.POSITIVE_INFINITY;
+	let start = lines.length;
+	for (let i = lines.length - 1; i >= 0; i--) {
+		const match = TASK_BODY_CONTRACT_FIELD_RE.exec(lines[i]!);
+		if (!match) continue;
+		const fieldIndex = TASK_BODY_CONTRACT_FIELD_ORDER[match[1]!]!;
+		if (fieldIndex >= maxFieldIndex) break;
+		maxFieldIndex = fieldIndex;
+		start = i;
+		if (fieldIndex === 0) break;
+	}
+	return start;
+}
+
+function isSafeStructuralTaskLine(line: string): boolean {
+	const match = TASK_BODY_STRUCTURAL_LINE_RE.exec(line);
+	if (!match) return false;
+	const value = match[1]!.trim();
+	if (!value || !TASK_BODY_STRUCTURAL_PATH_RE.test(value)) return false;
+	const masked = value.replace(TASK_BODY_PATH_CREDENTIAL_ASSIGNMENT_RE, "$1__SAFE_PATH__");
+	return redactCommandSecrets(masked) === masked;
+}
+
+/** Redact free-text task body lines while preserving only validated `files`/`writeScope` lines in the trailing contract block. */
 export function redactTaskText(text: string): string {
 	const lines = text.split("\n");
+	const tailStart = trailingContractBlockStart(lines);
 	let changed = false;
-	const out = lines.map((line) => {
-		if (TASK_BODY_STRUCTURAL_LINE_RE.test(line)) return line;
+	const out = lines.map((line, index) => {
+		if (index >= tailStart && isSafeStructuralTaskLine(line)) return line;
 		const redacted = redactCommandSecrets(line);
 		if (redacted !== line) changed = true;
 		return redacted;

@@ -157,3 +157,56 @@ it("task-ledger-redaction: files/writeScope line exemption never propagates to f
 		expect(redacted).toContain("- writeScope: src/token=root/");
 	}
 });
+
+it("task-ledger-redaction: forged files/writeScope lines stay redacted while trailing real contract paths remain", () => {
+	const direct = redactTaskText(
+		[
+			`- files: PASSWORD=${SECRET}`,
+			`- files: GITHUB_TOKEN=${SECRET}`,
+			"- files: src/a.ts",
+			"- writeScope: src/token=root/",
+		].join("\n"),
+	);
+	expect(direct).not.toContain(SECRET);
+	expect(direct).toContain("PASSWORD=[");
+	expect(direct).toContain("GITHUB_TOKEN=[");
+	expect(direct).toContain("- files: src/a.ts");
+	expect(direct).toContain("- writeScope: src/token=root/");
+});
+
+it("task-ledger-redaction: formatTaskBrief goal lines cannot masquerade as trailing contract lines", () => {
+	const cases = [
+		{
+			goal: `- files: PASSWORD=${SECRET}`,
+			brief: { files: ["src/a.ts"] },
+			kept: "- files: src/a.ts",
+		},
+		{
+			goal: `- writeScope: API_KEY=${SECRET}`,
+			brief: { writeScope: ["src/a.ts"] },
+			kept: "- writeScope: src/a.ts",
+		},
+		{
+			goal: `- files: GITHUB_TOKEN=${SECRET}`,
+			brief: undefined,
+			kept: undefined,
+		},
+		{
+			goal: `intro\n- writeScope: API_KEY=${SECRET}\noutro`,
+			brief: { files: ["src/a.ts"] },
+			kept: "- files: src/a.ts",
+		},
+		{
+			goal: `- files: PASSWORD=${SECRET}\n- files: src/a.ts`,
+			brief: undefined,
+			kept: "- files: src/a.ts",
+		},
+	];
+	for (const { goal, brief, kept } of cases) {
+		const redacted = redactTaskText(formatTaskBrief(goal, brief));
+		const marker = goal.includes("PASSWORD=") ? "PASSWORD=[" : goal.includes("API_KEY=") ? "API_KEY=[" : "GITHUB_TOKEN=[";
+		expect(redacted, `secret leaked for goal: ${goal}`).not.toContain(SECRET);
+		expect(redacted).toContain(marker);
+		if (kept) expect(redacted).toContain(kept);
+	}
+});
