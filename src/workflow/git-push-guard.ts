@@ -544,9 +544,9 @@ function isShellExecutable(word: string): boolean {
 	return SHELL_EXECUTABLES.has(commandBasename(word));
 }
 
-/** Whether a token looks like the `-c` flag or a combined short flag containing `c` (e.g. `-lc`). */
+/** Whether a token looks like the `-c`/`+c` flag or a combined short flag containing `c` (e.g. `-lc`, `+lc`). */
 function isDashCFlag(token: string): boolean {
-	return /^-[A-Za-z]*c[A-Za-z]*$/.test(token);
+	return /^[+-][A-Za-z]*c[A-Za-z]*$/.test(token);
 }
 
 /** Whether a shell option token selects stdin as the script source (`-s`, `--stdin`, or a short-flag cluster containing `s`). */

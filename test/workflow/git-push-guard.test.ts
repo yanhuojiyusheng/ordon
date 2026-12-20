@@ -357,6 +357,46 @@ it("guard blocks shell short option clusters containing o/O alongside -c and con
 	}
 });
 
+it("guard blocks shell +c command-string payloads alongside -c", () => {
+	const commands = [
+		"bash +c 'git push origin main'",
+		"sh +c 'git push origin main'",
+		"bash +lc 'git push origin main'",
+		"bash +o pipefail +c 'git push origin main'",
+		"bash +O extglob +c 'git push origin main'",
+		"bash +cO extglob 'git push origin main'",
+		"bash +Oc extglob 'git push origin main'",
+		"bash +c 'git -C . push origin main'",
+		"bash +c 'git \"$1\"' _ push",
+		"bash +c 'git ${IFS}push origin main'",
+		// Missing command operand under +c fails closed.
+		"bash +c",
+		"bash +c --",
+		"bash +c -l",
+		"bash +c -o pipefail",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash +c 'echo ok'",
+		"sh +c 'echo ok'",
+		"bash +c -- 'git status'",
+		"bash +c -l 'git status'",
+		"bash +c -o pipefail 'git status'",
+		"bash +o pipefail +c 'git status'",
+		"bash +O extglob +c 'git status'",
+		"bash +cO extglob 'git status'",
+		"bash +Oc extglob 'git status'",
+		"bash +cO extglob 'echo git push'",
+		"bash +c 'git \"$1\"' _ status",
+		"bash +o pipefail run.sh",
+		"bash +O extglob run.sh",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guard blocks glued npx/npm exec -c= shell payloads while accepting safe forms", () => {
 	const commands = [
 		"npx -c='git push origin main'",
