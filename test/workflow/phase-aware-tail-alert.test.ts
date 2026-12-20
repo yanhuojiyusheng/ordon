@@ -12,9 +12,11 @@ import {
 	TAIL_BG_SILENT_MS,
 	TAIL_LONG_TASK_MS,
 	TAIL_NO_PROGRESS_MS,
+	TAIL_RECENT_PROGRESS_GRACE_MS,
 	TAIL_REVIEW_LONG_MS,
 	TAIL_REVIEW_NO_PROGRESS_MS,
 	TAIL_REWORK_ROUND_MS,
+	TAIL_RUNAWAY_HARD_MULTIPLIER,
 	TailAlertTracker,
 	type CapacityTaskView,
 } from "../../src/workflow/capacity.js";
@@ -418,4 +420,197 @@ it("runtime E2E: stamps phase timestamps across start, progress, deliver, review
 	expect(hist!.reviewFinishedAt).toBe(afterRev.reviewFinishedAt);
 	expect(hist!.acceptedAt).toBe(hist!.finishedAt);
 	expect(TAIL_LONG_TASK_MS).toBeGreaterThan(0);
+});
+
+it("Tail-alert suppresses soft nudges when progress was just emitted (<60s ago) yet keeps the 2x runaway hard cap", () => {
+	const { team } = buildTeamFixture("phase-recent-progress");
+	const now = 8_000_000;
+
+	// 1) Active worker at 16m with `last progress 2.0s ago` -> suppressed until grace expires
+	const fastActive: CapacityTaskView[] = [
+		{
+			taskId: "t-fast-active",
+			target: "w1",
+			assigner: "boss",
+			state: "active",
+			createdAt: now - 16 * 60_000,
+			startedAt: now - 16 * 60_000,
+			roundStartedAt: now - 16 * 60_000,
+			lastProgressAt: now - 2_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: fastActive, now })).not.toContain("[Tail-alert]");
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: fastActive, now })).toBe(
+		now - 2_000 + TAIL_RECENT_PROGRESS_GRACE_MS,
+	);
+
+	// 2) Rework #2 at 6m with `last progress 2.0s ago` -> suppressed; at 2x (10m) hard cap -> fires even with live progress
+	const fastRework: CapacityTaskView[] = [
+		{
+			taskId: "t-fast-rework",
+			target: "w1",
+			assigner: "boss",
+			state: "active",
+			reworkCount: 2,
+			createdAt: now - 30 * 60_000,
+			startedAt: now - 29 * 60_000,
+			roundStartedAt: now - 6 * 60_000,
+			lastProgressAt: now - 2_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: fastRework, now })).not.toContain("[Tail-alert]");
+	const runawayRework: CapacityTaskView[] = [
+		{
+			...fastRework[0]!,
+			roundStartedAt: now - TAIL_REWORK_ROUND_MS * TAIL_RUNAWAY_HARD_MULTIPLIER,
+			lastProgressAt: now - 2_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: runawayRework, now })).toContain(
+		"[Tail-alert] Long-tail bottleneck on t-fast-rework",
+	);
+
+	// 3) Runaway active task at 2x hard cap (30m) still alerts even if progress ticked 2s ago
+	const runawayActive: CapacityTaskView[] = [
+		{
+			...fastActive[0]!,
+			roundStartedAt: now - TAIL_LONG_TASK_MS * TAIL_RUNAWAY_HARD_MULTIPLIER,
+			lastProgressAt: now - 2_000,
+		},
+	];
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: runawayActive, now })).toBe(now);
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: runawayActive, now })).toContain(
+		"[Tail-alert] Long-tail bottleneck on t-fast-active",
+	);
+
+	// 4) Active review at 13m with `last progress 2.0s ago` -> suppressed until grace expires or 2x (24m) hard cap
+	const fastReview: CapacityTaskView[] = [
+		{
+			taskId: "t-sub",
+			target: "w1",
+			assigner: "boss",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			createdAt: now - 30 * 60_000,
+			deliveredAt: now - 14 * 60_000,
+			reviewStartedAt: now - 13 * 60_000,
+		},
+		{
+			taskId: "t-rev-fast",
+			target: "r1",
+			assigner: "boss",
+			reviewOf: "t-sub",
+			state: "active",
+			createdAt: now - 13 * 60_000,
+			startedAt: now - 13 * 60_000,
+			lastProgressAt: now - 2_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: fastReview, now })).not.toContain("[Tail-alert]");
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: fastReview, now })).toBe(
+		now - 2_000 + TAIL_RECENT_PROGRESS_GRACE_MS,
+	);
+	const runawayReview: CapacityTaskView[] = [
+		fastReview[0]!,
+		{
+			...fastReview[1]!,
+			startedAt: now - TAIL_REVIEW_LONG_MS * TAIL_RUNAWAY_HARD_MULTIPLIER,
+			lastProgressAt: now - 2_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: runawayReview, now })).toContain(
+		"[Tail-alert] Review of t-sub by r1 (t-rev-fast:",
+	);
+});
+
+it("Tail-alert ignores tasks legitimately queued behind an active task on the same member, while still catching orphaned queues", () => {
+	const { team } = buildTeamFixture("phase-queued-filter");
+	const now = 9_000_000;
+
+	// w1 has a healthy active task (3m, progress 2s ago) AND an old queued task (rework #2 queued 8m ago behind it)
+	const legitQueued: CapacityTaskView[] = [
+		{
+			taskId: "t-active-front",
+			target: "w1",
+			assigner: "boss",
+			state: "active",
+			createdAt: now - 3 * 60_000,
+			startedAt: now - 3 * 60_000,
+			roundStartedAt: now - 3 * 60_000,
+			lastProgressAt: now - 2_000,
+		},
+		{
+			taskId: "t-queued-behind",
+			target: "w1",
+			assigner: "boss",
+			state: "queued",
+			reworkCount: 2,
+			createdAt: now - 25 * 60_000,
+			roundStartedAt: now - 8 * 60_000,
+			lastProgressAt: now - 8 * 60_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: legitQueued, now })).not.toContain("[Tail-alert]");
+	// Next wake is governed only by `t-active-front` (3m -> 15m = +12m), never by `t-queued-behind` (already >5m).
+	expect(nextTailAlertDueAt({ owner: "boss", team, tasks: legitQueued, now })).toBe(
+		now - 2_000 + TAIL_NO_PROGRESS_MS,
+	);
+
+	// Queued review waiting behind r1's active review must not alert either
+	const queuedReview: CapacityTaskView[] = [
+		{
+			taskId: "t-sub-1",
+			target: "w1",
+			assigner: "boss",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			createdAt: now - 20 * 60_000,
+			deliveredAt: now - 4 * 60_000,
+		},
+		{
+			taskId: "t-sub-2",
+			target: "w2",
+			assigner: "boss",
+			state: "pending_review",
+			reportedDone: true,
+			deliverableVersion: 1,
+			createdAt: now - 20 * 60_000,
+			deliveredAt: now - 15 * 60_000,
+		},
+		{
+			taskId: "t-rev-active",
+			target: "r1",
+			assigner: "boss",
+			reviewOf: "t-sub-1",
+			state: "active",
+			createdAt: now - 3 * 60_000,
+			startedAt: now - 3 * 60_000,
+			lastProgressAt: now - 5_000,
+		},
+		{
+			taskId: "t-rev-queued",
+			target: "r1",
+			assigner: "boss",
+			reviewOf: "t-sub-2",
+			state: "queued",
+			createdAt: now - 15 * 60_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: queuedReview, now })).not.toContain("[Tail-alert]");
+
+	// Orphaned queued task (w1 has NO active task in front of it) still alerts past threshold
+	const orphanedQueued: CapacityTaskView[] = [
+		{
+			taskId: "t-queued-orphan",
+			target: "w1",
+			assigner: "boss",
+			state: "queued",
+			createdAt: now - 16 * 60_000,
+		},
+	];
+	expect(buildCapacityFooter({ owner: "boss", team, tasks: orphanedQueued, now })).toContain(
+		"[Tail-alert] Long-tail bottleneck on t-queued-orphan",
+	);
 });

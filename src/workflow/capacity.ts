@@ -26,6 +26,17 @@ export const TAIL_LONG_TASK_MS = 15 * 60_000;
 /** Silence window (10 minutes) without meaningful progress (`report(progress)`, `plan`, or live tool/token activity) before an active task triggers a stall/tail alert. */
 export const TAIL_NO_PROGRESS_MS = 10 * 60_000;
 
+/**
+ * Recent-progress grace window (60 seconds): when an active task or review emitted live progress within this window
+ * (e.g. `last progress 2.0s ago`), suppress the soft long-task nudge so an actively working member is not flagged as
+ * stalled. Silence triggers (`TAIL_NO_PROGRESS_MS`) and the hard runaway ceiling (`TAIL_RUNAWAY_HARD_MULTIPLIER` x
+ * soft threshold) still fire regardless.
+ */
+export const TAIL_RECENT_PROGRESS_GRACE_MS = 60_000;
+
+/** Hard runaway multiplier (`15m -> 30m`, rework `5m -> 10m`, review `12m -> 24m`) that alerts even with continuous live progress. */
+export const TAIL_RUNAWAY_HARD_MULTIPLIER = 2;
+
 /** Minimum wait-for-acceptance duration (10 minutes) since delivery/review completion before an untouched `pending_review` task triggers Trigger A. */
 export const TAIL_ACCEPT_WAIT_MS = 10 * 60_000;
 
@@ -569,10 +580,33 @@ interface DeptSummary {
 	totalStaff: number;
 }
 
+function collectActiveTargets(taskList: readonly CapacityTaskView[]): Set<string> {
+	const active = new Set<string>();
+	for (const task of taskList) {
+		if (task.state === "active" && task.reportedDone !== true && !task.waitingDependency && !task.waitingPool) {
+			active.add(task.target);
+		}
+	}
+	return active;
+}
+
+/**
+ * Whether `task` is legitimately waiting in a member's own FIFO queue behind an active task currently running on the
+ * same `target`. Queued follow-ups/reworks have not started yet and must not trigger `[Tail-alert]` straggler nudges
+ * while the active task in front of them is running.
+ */
+function isLegitimatelyQueuedBehindActive(
+	task: CapacityTaskView,
+	activeTargets: ReadonlySet<string>,
+): boolean {
+	return task.state === "queued" && activeTargets.has(task.target);
+}
+
 function summarizeChildDepartment(
 	team: Team,
 	dept: Department,
 	busyMembers: ReadonlySet<string>,
+	activeTargets: ReadonlySet<string>,
 	allTasks: readonly CapacityTaskView[],
 	isUnavailable?: (name: string) => boolean,
 ): DeptSummary {
@@ -620,7 +654,7 @@ function summarizeChildDepartment(
 		if (!inSubtree) continue;
 		if (t.state === "pending_review" || t.reportedDone === true) {
 			if (!isAutoClosingReviewDelivered(t)) pendingReviewCount += 1;
-		} else if (!isManagerTarget && !t.waitingDependency && !t.waitingPool) {
+		} else if (!isManagerTarget && !t.waitingDependency && !t.waitingPool && !isLegitimatelyQueuedBehindActive(t, activeTargets)) {
 			leafActiveTasks.push(t);
 		}
 	}
@@ -746,7 +780,13 @@ function formatAcceptWaitReason(task: CapacityTaskView, now: number): string {
 function isBottleneckTask(task: CapacityTaskView, now: number): boolean {
 	const silence = progressSilenceMs(task, now);
 	if (silence !== undefined && silence >= TAIL_NO_PROGRESS_MS) return true;
-	return roundAgeMs(task, now) >= roundThresholdMsOf(task);
+	const age = roundAgeMs(task, now);
+	const softThreshold = roundThresholdMsOf(task);
+	if (age < softThreshold) return false;
+	if (silence !== undefined && silence < TAIL_RECENT_PROGRESS_GRACE_MS) {
+		return age >= softThreshold * TAIL_RUNAWAY_HARD_MULTIPLIER;
+	}
+	return true;
 }
 
 /**
@@ -825,7 +865,15 @@ function evaluateReviewBottleneck(
 	const revStart = reviewTask.startedAt ?? subjectTask?.reviewStartedAt ?? reviewTask.createdAt;
 	const reviewMs = Math.max(0, now - revStart);
 	const silenceMs = progressSilenceMs(reviewTask, now);
-	const bottleneck = (silenceMs !== undefined && silenceMs >= TAIL_REVIEW_NO_PROGRESS_MS) || reviewMs >= TAIL_REVIEW_LONG_MS;
+	let bottleneck = false;
+	if (silenceMs !== undefined && silenceMs >= TAIL_REVIEW_NO_PROGRESS_MS) {
+		bottleneck = true;
+	} else if (reviewMs >= TAIL_REVIEW_LONG_MS) {
+		bottleneck =
+			silenceMs === undefined ||
+			silenceMs >= TAIL_RECENT_PROGRESS_GRACE_MS ||
+			reviewMs >= TAIL_REVIEW_LONG_MS * TAIL_RUNAWAY_HARD_MULTIPLIER;
+	}
 	return { bottleneck, reviewMs, ...(silenceMs !== undefined ? { silenceMs } : {}) };
 }
 
@@ -1388,6 +1436,7 @@ interface CapacitySummaryComputation {
 	isBoss: boolean;
 	mgrDept: string;
 	taskList: CapacityTaskView[];
+	activeTargets: Set<string>;
 	activeReviewsBySubject: Map<string, CapacityTaskView[]>;
 	directBuckets: RoleBuckets;
 	childSummaries: DeptSummary[];
@@ -1450,6 +1499,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 	if (!isBoss && !mgrDept) return undefined;
 
 	const taskList = normalizeCapacityTasks(input);
+	const activeTargets = collectActiveTargets(taskList);
 
 	const busyMembers = new Set<string>();
 	for (const t of taskList) {
@@ -1492,7 +1542,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		? team.departments.filter((d) => !(d.parent ?? "").trim())
 		: childDepartments(team, mgrDept);
 	const childSummaries = directChildDepts.map((d) =>
-		summarizeChildDepartment(team, d, busyMembers, taskList, isUnavailable),
+		summarizeChildDepartment(team, d, busyMembers, activeTargets, taskList, isUnavailable),
 	);
 
 	const directStaffTotal =
@@ -1569,6 +1619,7 @@ function computeCapacitySummary(input: CapacityInput): CapacitySummaryComputatio
 		isBoss,
 		mgrDept,
 		taskList,
+		activeTargets,
 		activeReviewsBySubject,
 		directBuckets,
 		childSummaries,
@@ -2013,6 +2064,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		isBoss,
 		mgrDept,
 		taskList,
+		activeTargets,
 		activeReviewsBySubject,
 		directBuckets,
 		childSummaries,
@@ -2112,6 +2164,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 		const directActiveWorkerTasks = taskList.filter((t) => {
 			if (t.target === owner || t.target === "boss" || t.waitingDependency === true || t.waitingPool === true) return false;
 			if ((t.state !== "active" && t.state !== "queued") || t.reportedDone === true) return false;
+			if (isLegitimatelyQueuedBehindActive(t, activeTargets)) return false;
 			// Review tasks belong to Trigger C/R so their alert key always stays `review-straggler`.
 			if (t.reviewOf) return false;
 			const targetMember = team.members[t.target];
@@ -2214,6 +2267,7 @@ export function planCapacityFooter(input: CapacityInput): { footer: string; comm
 			const subjectTask = taskById.get(subjectId);
 			for (const reviewTask of reviews) {
 				if (!isTaskOwnedByDispatcher(reviewTask, owner, mgrDept, team)) continue;
+				if (isLegitimatelyQueuedBehindActive(reviewTask, activeTargets)) continue;
 				const cdKey = reviewStragglerKeyOf(owner, reviewTask.taskId);
 				if (alertTracker && alertTracker.suppressionEndAt(cdKey, now) !== undefined) continue;
 				const evalRes = evaluateReviewBottleneck(reviewTask, subjectTask, now);
@@ -2471,8 +2525,20 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		if (earliestDue === undefined || at < earliestDue) earliestDue = at;
 	};
 	const normalizedTasks = normalizeCapacityTasks(input);
+	const activeTargets = collectActiveTargets(normalizedTasks);
 	const taskById = new Map(normalizedTasks.map((t) => [t.taskId, t]));
 	const activeReviewsBySubject = buildActiveReviewsBySubject(normalizedTasks);
+	const applyProgressGrace = (
+		softDue: number,
+		hardDue: number,
+		lastProgressAt: number | undefined,
+	): number => {
+		if (lastProgressAt === undefined || !Number.isFinite(lastProgressAt) || lastProgressAt <= 0) {
+			return softDue;
+		}
+		const graceEnd = lastProgressAt + TAIL_RECENT_PROGRESS_GRACE_MS;
+		return Math.min(Math.max(softDue, graceEnd), hardDue);
+	};
 	for (const task of normalizedTasks) {
 		if (task.target === owner || task.target === "boss" || task.waitingDependency === true || task.waitingPool === true) continue;
 		const targetMember = team.members[task.target];
@@ -2482,6 +2548,7 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 		// Trigger A renders a pending_review accept edge regardless of the deliverer's availability (acceptance is the
 		// owner's action and the deliverable already exists), so only the straggler paths skip paused/stopping targets.
 		if (task.state !== "pending_review" && isUnavailable?.(task.target)) continue;
+		if (task.state !== "pending_review" && isLegitimatelyQueuedBehindActive(task, activeTargets)) continue;
 		if (isAutoClosingReviewDelivered(task)) continue;
 		const owned = isTaskOwnedByDispatcher(task, owner, mgrDept, team);
 		const dept = taskScopeDeptOf(team, task);
@@ -2519,14 +2586,22 @@ export function nextTailAlertDueAt(input: CapacityInput): number | undefined {
 			// and therefore use the generic active-straggler thresholds below.
 			const subject = taskById.get(task.reviewOf);
 			const revStart = task.startedAt ?? subject?.reviewStartedAt ?? task.createdAt;
-			const revDurationDue = revStart + TAIL_REVIEW_LONG_MS;
+			const revSoftDue = revStart + TAIL_REVIEW_LONG_MS;
+			const revHardDue = revStart + TAIL_REVIEW_LONG_MS * TAIL_RUNAWAY_HARD_MULTIPLIER;
+			const revDurationDue = applyProgressGrace(revSoftDue, revHardDue, task.lastProgressAt);
 			const revSilenceDue =
 				task.lastProgressAt !== undefined && task.lastProgressAt > 0
 					? task.lastProgressAt + TAIL_REVIEW_NO_PROGRESS_MS
 					: Number.POSITIVE_INFINITY;
 			rawDue = Math.min(revDurationDue, revSilenceDue);
 		} else {
-			const roundDue = roundStartAtOf(task) + roundThresholdMsOf(task);
+			const roundStart = roundStartAtOf(task);
+			const softThreshold = roundThresholdMsOf(task);
+			const roundDue = applyProgressGrace(
+				roundStart + softThreshold,
+				roundStart + softThreshold * TAIL_RUNAWAY_HARD_MULTIPLIER,
+				task.lastProgressAt,
+			);
 			const progressDue =
 				task.lastProgressAt !== undefined && task.lastProgressAt > 0
 					? task.lastProgressAt + TAIL_NO_PROGRESS_MS
