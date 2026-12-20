@@ -193,6 +193,32 @@ it("worktree-guard: pwsh/powershell use dedicated option parsing for prefixes an
 	}
 });
 
+it("worktree-guard: pwsh `-Command -` reads an unknown stdin payload and must fail closed", () => {
+	const stdinCommands = [
+		"pwsh -Command -",
+		"pwsh -c -",
+		"pwsh -Command '-'",
+		"pwsh -Command:-",
+		"powershell -Command -",
+		"powershell -NoProfile -Command -",
+		"powershell.exe -c -",
+		"printf 'git stash' | pwsh -Command -",
+	];
+	for (const command of stdinCommands) {
+		expect(containsGitStashCommand(command), `stash must block unknown pwsh stdin: ${command}`).toBe(true);
+		expect(containsWorktreeDepInstallCommand(command), `dep install must block unknown pwsh stdin: ${command}`).toBe(true);
+		expect(containsWorktreeNodeModulesSymlinkCommand(command), `symlink must block unknown pwsh stdin: ${command}`).toBe(true);
+		expect(
+			containsRawGitWorktreeMutateCommand(command, process.cwd()),
+			`raw git worktree must block unknown pwsh stdin: ${command}`,
+		).toBe(true);
+	}
+	for (const command of ["pwsh -Command 'git status'", "pwsh -c 'pnpm test'", "pwsh -NoProfile -Command 'git status'"]) {
+		expect(containsGitStashCommand(command), `literal pwsh command must not misblock stash: ${command}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(command), `literal pwsh command must not misblock install: ${command}`).toBe(false);
+	}
+});
+
 it("worktree-guard: zsh --emulate value and POSIX long single-dash options are parsed correctly", () => {
 	expect(containsGitStashCommand("zsh --emulate sh -c 'git stash'"), "zsh --emulate sh -c stash must block").toBe(true);
 	expect(containsGitStashCommand("zsh --emulate sh -c 'git status'"), "zsh --emulate sh -c status stays allowed").toBe(false);

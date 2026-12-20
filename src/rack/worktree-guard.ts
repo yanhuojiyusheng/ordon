@@ -377,6 +377,9 @@ function parsePwshArgs(rest: string[], raw?: readonly ShellWord[]): ShellArgPars
 				const firstIndex = attached !== undefined ? index : (payloadArgs[0]?.index ?? index);
 				const expanded =
 					(raw?.[index]?.expanded ?? false) || payloadArgs.some((arg) => raw?.[arg.index]?.expanded ?? false);
+				// PowerShell documents `-Command -` / `-c -` as "read commands from standard input": the payload is a stream
+				// the guard cannot read statically, so drop the command flag and mark the stdin source as unknown.
+				if (payload === "-") return { sawCommandFlag: false, scriptOperand, stdinSource: true };
 				return {
 					sawCommandFlag: true,
 					commandString: { word: payload, index: firstIndex, expanded },
