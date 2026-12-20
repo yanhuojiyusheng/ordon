@@ -656,6 +656,32 @@ export function enqueueWaitingPoolTaskForHost(
 					hasLiveWorktree: (id) => Boolean(host.worktreeOf(id)),
 				});
 			}
+			if (reviewOf) {
+				const liveSubject = tasks.get(reviewOf);
+				if (!liveSubject) {
+					throw new Error(`Refused: reviewOf task "${reviewOf}" is no longer open.`);
+				}
+				if (liveSubject.state !== "pending_review") {
+					throw new Error(`Refused: reviewOf task "${reviewOf}" is now ${liveSubject.state} (no longer pending_review).`);
+				}
+				// Pre-link the queued review exactly like normal dispatch insertion so acceptance settlement sees
+				// `reviewing` immediately and the acceptance pipeline cannot auto-dispatch a duplicate reviewer.
+				const liveAcceptance = liveSubject.acceptanceState;
+				if (
+					liveAcceptance &&
+					(liveAcceptance.stage === "verifying" || liveAcceptance.stage === "waiting_reviewer") &&
+					liveAcceptance.forVersion === (liveSubject.deliverableVersion ?? 1)
+				) {
+					liveSubject.acceptanceState = {
+						...liveAcceptance,
+						stage: "reviewing",
+						reviewTaskId: taskId,
+						updatedAt: Date.now(),
+					};
+				}
+				liveSubject.reviewStartedAt = Date.now();
+				delete liveSubject.reviewFinishedAt;
+			}
 			queuePos = countWaitingPoolTasks(tasks, input.pool.name) + 1;
 			tasks.set(taskId, record);
 			markDirty();
@@ -837,6 +863,30 @@ export function drainPoolQueueForHost(
 					live.reportPath = claimedReportPath;
 					live.state = "active";
 					live.generation = pendingTask.generation;
+					const reviewSubjectId = live.reviewOf?.trim();
+					if (reviewSubjectId) {
+						const subject = tasks.get(reviewSubjectId);
+						const st = subject?.acceptanceState;
+						if (subject && st && subject.state === "pending_review" && st.forVersion === (subject.deliverableVersion ?? 1)) {
+							if (st.stage === "reviewing" && st.reviewTaskId === live.taskId) {
+								subject.acceptanceState = { ...st, reviewer: memberName, updatedAt: Date.now() };
+							} else if (
+								(st.stage === "verifying" || st.stage === "waiting_reviewer") &&
+								!st.reviewTaskId
+							) {
+								// Heal a legacy queued row enqueued before enqueue-time pre-linking existed.
+								subject.acceptanceState = {
+									...st,
+									stage: "reviewing",
+									reviewTaskId: live.taskId,
+									reviewer: memberName,
+									updatedAt: Date.now(),
+								};
+								subject.reviewStartedAt = Date.now();
+								delete subject.reviewFinishedAt;
+							}
+						}
+					}
 					if (sessionId) {
 						live.run = {
 							sessionId,
