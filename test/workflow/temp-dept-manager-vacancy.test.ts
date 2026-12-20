@@ -119,6 +119,8 @@ describe("Temporary department manager vacancy", () => {
 		expect(departmentBy(disk, "stale-squad")?.manager).toBe("");
 		expect(disk.members.st_staff?.autoReleasePending).toBe(true);
 
+		const wt = rt.ensureDepartmentWorktree("perm-dept", { owner: "anchor_mgr", assigner: "boss" });
+		expect(wt.ok, wt.message).toBe(true);
 		const bg = rt.runBgTask("anchor_mgr", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "hold" }, 1);
 		expect(bg.ok, bg.text).toBe(true);
 		const bgId = bg.task?.id;

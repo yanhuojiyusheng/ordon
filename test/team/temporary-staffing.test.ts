@@ -1050,11 +1050,22 @@ describe("Temporary members and temporary task-force departments", () => {
 			return { status: "done", text: "done" };
 		};
 
+		let bg: ReturnType<typeof rt.runBgTask> | undefined;
 		const anchorTask = await rt.createTask("perm_anchor", "Patch app.ts", "temp_fix", undefined, { isolate: true });
+		rt.pool.runTask = async (member) => {
+			if (member === "perm_anchor") {
+				const wtDir = boundDirs.get(member) ?? dir;
+				writeFileSync(join(wtDir, "app.ts"), "export const v = 3;\n", "utf8");
+				gitIn(wtDir, "add", "app.ts");
+				gitIn(wtDir, "commit", "-m", "anchor fix");
+				// Start the hold bg_task while anchorTask is still active (before delivery freezes its worktree).
+				bg = rt.runBgTask("temp_fix", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "hold", taskId: anchorTask.taskId }, 1);
+			}
+			return { status: "done", text: "done" };
+		};
 		const mgrTask = await rt.createTask("temp_fix", "Coordinate background work", "boss");
 		await rt.settlePending(5_000);
-		const bg = rt.runBgTask("temp_fix", { command: 'node -e "setTimeout(() => {}, 30000)"', label: "hold", taskId: anchorTask.taskId }, 1);
-		expect(bg.ok, bg.text).toBe(true);
+		expect(bg?.ok, bg?.text).toBe(true);
 		const fin = await rt.finishTask("boss", mgrTask.taskId, { outcome: "done" });
 		expect(fin.ok, fin.message).toBe(true);
 		expect(fin.message).toContain("[temp hold]");
