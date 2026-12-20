@@ -99,6 +99,13 @@ it("view/messages: summary redaction/truncation, filtering and formatting", () =
 	expect(formatDuration(125_000) === "02:05" && formatTokens(412_300) === "412k" && formatCost(1.234) === "$1.23", "formatting is correct").toBeTruthy();
 });
 
+it("formatTokens rounds the 999.5k boundary into M instead of emitting 1000k", () => {
+	expect(formatTokens(999_499)).toBe("999k");
+	expect(formatTokens(999_500)).toBe("1.0M");
+	expect(formatTokens(999_999)).toBe("1.0M");
+	expect(formatTokens(1_000_000)).toBe("1.0M");
+});
+
 it("view/layout: direct staff left, manager on top, vacancy placeholder, paging and four size tiers", () => {
 	expect(sizeModeFor(140, 40), "140x40 should be wide").toBe("wide");
 	expect(sizeModeFor(100, 28), "100x28 should be standard").toBe("standard");

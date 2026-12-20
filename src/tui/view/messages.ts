@@ -135,8 +135,9 @@ export function formatClock(ts: number, withSeconds = false): string {
 /** Format a token count (`850`, `412k`, `1.2M`). */
 export function formatTokens(tokens: number): string {
 	const n = Math.max(0, Math.floor(tokens));
-	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-	if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+	const k = Math.round(n / 1_000);
+	if (k >= 1_000) return `${(n / 1_000_000).toFixed(1)}M`;
+	if (n >= 1_000) return `${k}k`;
 	return String(n);
 }
 
