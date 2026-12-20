@@ -80,7 +80,7 @@ const ZH_GOLDEN_SHA: Record<string, string> = {
 	stop: "9a24c2e352a69294b06cb4ca436101c6b68230dae54094dd3ddfa6394d91a9c4",
 	compact: "6898211d8daf047a0356cc287e50cee9490c14864cbbd859a632b3b122e6574c",
 	delivery: "0dc01f226811f3271ffdd4e8773f7511eb6238034e1a049312d06b7c91f93d3f",
-	view: "3d449ef16db662d64d770199bc12572d650bb2cca81d6fd2885282292845d3e6",
+	view: "068c477550946a7012da6c2aac781b77edfb8ed71f89ac0d3d2fb162c1cef7ac",
 	plan: "90b4350dad60e8cbc9b71533ae946b05fe554c17ab386827b065cd6ffc4b520d",
 	profile: "65188bb961f626741f7c7bdd7aceac284c184c6af2d59ae5b05823e33651429a",
 	cost: "188c7ebc2e07627ed49ccbd6515eb9e748e4fa5abbb148764c8899b81640f35c",
@@ -143,6 +143,17 @@ describe("command-help: bilingual help", () => {
 	it("an unknown subcommand returns undefined in both languages", () => {
 		expect(formatSubcommandHelp("nope"), "unknown subcommand en").toBe(undefined);
 		expect(formatSubcommandHelp("nope", "zh"), "unknown subcommand zh").toBe(undefined);
+	});
+
+	it("view help documents the five-tab panel including the workflows tab", () => {
+		const en = resolveCommandHelp("help view", "en")?.text ?? "";
+		const zh = resolveCommandHelp("help view", "zh")?.text ?? "";
+		expect(en, "en view help must describe five tabs").toContain("five-tab");
+		expect(en, "en view help must list the 5th workflows tab").toContain("5 workflows");
+		expect(en, "en view help must not still claim four tabs").not.toMatch(/four-tab/i);
+		expect(zh, "zh view help must describe five tabs").toContain("五页签");
+		expect(zh, "zh view help must list the 5th workflows tab").toContain("5 工作流");
+		expect(zh, "zh view help must not still claim four tabs").not.toContain("四页签");
 	});
 
 	/**

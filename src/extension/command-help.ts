@@ -346,8 +346,8 @@ const HELP_ENTRIES = {
 		usage: [h("/steward view", "/steward view")],
 		details: [
 			h(
-				"Shows the full multi-level department tree, the live message flow and the `k` four-tab tree panel (1 task tree / 2 wait tree / 3 plan / 4 history tree).",
-				"展示完整多级部门树、实时消息流水，以及 `k` 四页签树形面板（1 任务树 / 2 等待树 / 3 计划 / 4 历史树）。",
+				"Shows the full multi-level department tree, the live message flow and the `k` five-tab panel (1 task tree / 2 wait tree / 3 plan / 4 history tree / 5 workflows).",
+				"展示完整多级部门树、实时消息流水，以及 `k` 五页签面板（1 任务树 / 2 等待树 / 3 计划 / 4 历史树 / 5 工作流）。",
 			),
 			h(
 				"Common shortcuts inside the view: `h` help, `k` task and wait trees, `p` execution plan, `q`/`Esc` close.",
