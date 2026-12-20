@@ -389,6 +389,42 @@ function scanShell(input: string): {
 	return { segments, pipedSegments, substitutions };
 }
 
+/** Index of the closing `}` of a `${…}` expansion starting at `$`, or -1 when unterminated. */
+function braceExpansionEnd(text: string, start: number): number {
+	let braces = 1;
+	let j = start + 2;
+	while (j < text.length && braces > 0) {
+		const c = text[j]!;
+		if (c === "\\" && j + 1 < text.length) {
+			j += 2;
+			continue;
+		}
+		if (c === "{") braces++;
+		else if (c === "}") braces--;
+		j++;
+	}
+	return braces === 0 ? j - 1 : -1;
+}
+
+/**
+ * End index of an unquoted `$IFS` / `${IFS}` / `${IFS%…}` expansion at `start`, or -1 when the expansion does not
+ * expand the default whitespace separator variable (so `${IFS_CHECK}` and `$IFS_CHECK` stay ordinary words).
+ */
+function ifsExpansionEnd(segment: string, start: number): number {
+	const next = segment[start + 1];
+	if (next === "{") {
+		const end = braceExpansionEnd(segment, start);
+		if (end < 0) return -1;
+		const inner = segment.slice(start + 2, end);
+		return /^IFS(?![A-Za-z0-9_])/.test(inner) ? end : -1;
+	}
+	if (segment.startsWith("IFS", start + 1)) {
+		const after = segment[start + 4];
+		if (after === undefined || !/[A-Za-z0-9_]/.test(after)) return start + 3;
+	}
+	return -1;
+}
+
 /**
  * POSIX-style word splitter aware of quotes and backslash escapes; an unterminated quote simply yields
  * the tokens collected so far (the prefix the shell would have parsed before the syntax error).
@@ -436,6 +472,20 @@ function tokenizeSegment(segment: string): string[] {
 			inToken = true;
 			i++;
 			continue;
+		}
+		if (ch === "$") {
+			const ifsEnd = ifsExpansionEnd(segment, i);
+			if (ifsEnd >= 0) {
+				// Unquoted `$IFS` / `${IFS}` (and its simple slice forms) expands to whitespace and undergoes word
+				// splitting, so it separates words exactly like a space (`git${IFS}push` runs `git push`).
+				if (inToken) {
+					tokens.push(current);
+					current = "";
+					inToken = false;
+				}
+				i = ifsEnd;
+				continue;
+			}
 		}
 		if (ch === "\\") {
 			if (next === undefined) break;
@@ -1058,6 +1108,8 @@ function launcherShellPayload(base: string, rest: readonly string[]): string | u
 		const flag = candidates[i]!;
 		if (flag === "-c" || flag === "--call") return candidates[i + 1];
 		if (flag.startsWith("--call=")) return flag.slice("--call=".length);
+		// npm/nopt accepts the glued short form `-c=<payload>` (`npx -c='git push'` tokenizes as one `-c=git push` word).
+		if (flag.startsWith("-c=")) return flag.slice("-c=".length);
 	}
 	return undefined;
 }
@@ -1608,13 +1660,13 @@ function tokensRunGitPush(
 				continue;
 			}
 			if (!afterShellDoubleDash && (token === "--version" || token === "--help") && !sawCommandFlag) return false;
-			if (!afterShellDoubleDash && isDashCFlag(token)) {
-				sawCommandFlag = true;
-				continue;
-			}
 			if (!afterShellDoubleDash) {
 				const optionName = token.includes("=") ? token.slice(0, token.indexOf("=")) : token;
-				if (SHELL_VALUE_OPTIONS.has(optionName)) {
+				if (isDashCFlag(token)) sawCommandFlag = true;
+				// A short option cluster takes a value when `o`/`O` appears anywhere in it (`-cO extglob`,
+				// `-Oc extglob`), while a `c` in the same cluster still selects command-string mode.
+				const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(token);
+				if (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue) {
 					const value = token.includes("=") ? token : rest[k + 1];
 					if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
 						return true;
@@ -1662,7 +1714,8 @@ function tokensRunGitPush(
 				continue;
 			}
 			const optionName = word.includes("=") ? word.slice(0, word.indexOf("=")) : word;
-			if (!afterDoubleDash && SHELL_VALUE_OPTIONS.has(optionName)) {
+			const shortClusterTakesValue = /^[+-][A-Za-z]*[oO][A-Za-z]*$/.test(word);
+			if (!afterDoubleDash && (SHELL_VALUE_OPTIONS.has(optionName) || shortClusterTakesValue)) {
 				const value = word.includes("=") ? word : rest[k + 1];
 				if (value !== undefined && (value.includes(XARGS_UNKNOWN_MARK) || value.includes(PROCESS_SUBSTITUTION_MARK))) {
 					return true;

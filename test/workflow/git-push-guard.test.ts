@@ -334,6 +334,99 @@ it("guard selects the shell -c command operand after --, flags, and value option
 	}
 });
 
+it("guard blocks shell short option clusters containing o/O alongside -c and consumes their value", () => {
+	const commands = [
+		"bash -cO extglob 'git push origin main'",
+		"bash -Oc extglob 'git push origin main'",
+		"sh -cO extglob 'git push origin main'",
+		"bash -cO extglob 'git -C . push origin main'",
+		"bash -Oc extglob 'git \"$1\"' _ push",
+		"bash -cO extglob 'git ${IFS}push origin main'",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"bash -cO extglob 'git status'",
+		"bash -Oc extglob 'git status'",
+		"bash -cO extglob 'git -C . status'",
+		"bash -Oc extglob 'echo git push'",
+		"bash -cO extglob 'git \"$1\"' _ status",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks glued npx/npm exec -c= shell payloads while accepting safe forms", () => {
+	const commands = [
+		"npx -c='git push origin main'",
+		'npx -c="git push origin main"',
+		"npx -c=git\\ push\\ origin\\ main",
+		"npx -y -c='git push origin main'",
+		"npx -p pkg -c='git -C . push origin main'",
+		"npm exec -c='git push origin main'",
+		'npm exec -c="git push origin main"',
+		"npm exec --package pkg -c='git -C . push origin main'",
+		"flock /tmp/lock npx -c='git push origin main'",
+		"env npx -c='git push origin main'",
+		"npx -c='git${IFS}push origin main'",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"npx -c='git status'",
+		'npx -c="git status"',
+		"npx -c=git\\ status",
+		"npx -y -c='git status'",
+		"npx -c='echo git push'",
+		"npm exec -c='git status'",
+		"npm exec --package pkg -c='git -C . status'",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard treats unquoted IFS expansions as word separators but keeps quoted literals intact", () => {
+	const commands = [
+		"git${IFS}push origin main",
+		"git${IFS}push",
+		"git$IFS push origin main",
+		"git$IFS'push' origin main",
+		"git${IFS}'push' origin main",
+		"git${IFS}push${IFS}origin${IFS}main",
+		"git${IFS%?}push origin main",
+		"git${IFS:0:1}push origin main",
+		"git${IFS}-c${IFS}k=v${IFS}push origin main",
+		"bash -c 'git${IFS}push origin main'",
+		'sh -c \'git$IFS"push" origin main\'',
+		'bash -c "git${IFS}push"',
+		"eval 'git${IFS}push origin main'",
+		"env git${IFS}push origin main",
+		"flock /tmp/lock git${IFS}push origin main",
+		"xargs -I{} sh -c 'git${IFS}push'",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"'git${IFS}push'",
+		"bash -c \"'git${IFS}push'\"",
+		'"git${IFS}push" origin main',
+		"git\\${IFS}push origin main",
+		"git${IFS}status",
+		"git${IFS}",
+		"echo 'git${IFS}push origin main'",
+		'echo "git${IFS}push"',
+		"echo${IFS}git${IFS}push",
+		"rg 'git${IFS}push' src/",
+		"git commit -m 'git${IFS}push'",
+		"bash -c 'git status' _ push",
+	]) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guard scans unknown launcher word starts like worktree-guard (flock/script/chroot/unshare/npx)", () => {
 	const commands = [
 		"flock /tmp/lock git push origin main",
