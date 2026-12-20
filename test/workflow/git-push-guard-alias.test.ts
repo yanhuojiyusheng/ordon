@@ -432,3 +432,39 @@ it("guarded call sites reject inline alias git push bypasses", () => {
 		expect(isTrustworthyVerificationCommand(check), `verification must not trust: ${check}`).toBe(false);
 	}
 });
+
+it("tracks git config alias writes across command segments", () => {
+	const commands = [
+		"git config alias.p '!git push' && git p",
+		"git config --local alias.p '!git push'; git p",
+		"git config alias.p push && git p origin main",
+		"git config -- alias.p '!git push' && git p",
+		"git config Alias.P push && git P",
+		'git config alias.p "$CMD" && git p',
+		"git config alias.p '!git push' && bash -c 'git p'",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("allows non-push, unused, and unset git config aliases", () => {
+	const commands = [
+		"git config alias.s status && git s",
+		"git config alias.p '!git push' && git config --unset alias.p && git p",
+		"git config alias.p '!git push' && git config --unset-all alias.p && git p",
+		"git config --get alias.p '!git push' && git p",
+		"git config --list alias.p '!git push' && git p",
+		"git config alias.p push",
+		'git config alias.p "$CMD"',
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("handles dangerous persisted config before later git invocations", () => {
+	expect(containsGitPushCommand("git config --global include.path /tmp/evil && git status")).toBe(true);
+	expect(containsGitPushCommand("git config --global alias.p '!git push' && git p")).toBe(true);
+	expect(containsGitPushCommand("git config --global alias.s status && git s")).toBe(false);
+});

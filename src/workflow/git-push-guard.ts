@@ -528,7 +528,7 @@ function hasUnknownOrProcSub(word: string | undefined): boolean {
  * Inspect a `pwsh`/`powershell` invocation: delegate option/redirection parsing to the shared `parsePwshArgs`,
  * inspect command payloads recursively, and fail closed on unknown markers or stdin-sourced scripts.
  */
-function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: number, inheritedGitEnv?: GitEnvConfig): boolean {
+function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: number, inheritedGitEnv?: GitEnvConfig, aliasState?: GitAliasState): boolean {
 	const parsed = parsePwshArgs(rest, { normalizeWord: stripVarMarks });
 	// `-EncodedCommand` (and its abbreviations) carries an opaque UTF-16LE base64 script; fail closed.
 	if (parsed.encodedCommand) return true;
@@ -541,7 +541,7 @@ function pwshRunsGitPush(rest: readonly string[], pipedIn: boolean, depth: numbe
 		if (parts.some((part) => hasUnknownOrProcSub(part.word))) return true;
 		const payload = parsed.commandString?.word ?? "";
 		if (!payload) return false;
-		return commandContainsGitPush(payload, depth + 1, inheritedGitEnv);
+		return commandContainsGitPush(payload, depth + 1, inheritedGitEnv, aliasState);
 	}
 	if (hasUnknownOrProcSub(parsed.scriptWord?.word)) return true;
 	return !parsed.scriptOperand && (parsed.stdinSource || pipedIn);
@@ -823,20 +823,20 @@ function isExecutableGitConfigKey(key: string): boolean {
 }
 
 /** Whether an inline `-c <key>=<value>` config can invoke `git push` through an executable command. */
-function inlineConfigValueRunsGitPush(configArg: string, commandDepth: number): boolean {
+function inlineConfigValueRunsGitPush(configArg: string, commandDepth: number, aliasState?: GitAliasState): boolean {
 	const eq = configArg.indexOf("=");
 	if (eq <= 0) return false;
 	const key = configArg.slice(0, eq).trim();
 	if (!isExecutableGitConfigKey(key) || /^alias\./i.test(key)) return false;
 	const value = configArg.slice(eq + 1);
-	return executableCommandValueRunsGitPush(value, commandDepth);
+	return executableCommandValueRunsGitPush(value, commandDepth, aliasState);
 }
 
 /** Execute-config values fail closed on expansion; otherwise recursively inspect the command body. */
-function executableCommandValueRunsGitPush(value: string, commandDepth: number): boolean {
+function executableCommandValueRunsGitPush(value: string, commandDepth: number, aliasState?: GitAliasState): boolean {
 	if (isDynamicToken(value) || value.includes("$") || value.includes("`")) return true;
 	const body = value.startsWith("!") ? value.slice(1) : value;
-	return commandContainsGitPush(body, commandDepth + 1);
+	return commandContainsGitPush(body, commandDepth + 1, undefined, aliasState);
 }
 
 interface GitEnvAssignment {
@@ -845,6 +845,11 @@ interface GitEnvAssignment {
 }
 
 type GitEnvConfig = Map<string, GitEnvAssignment>;
+
+interface GitAliasState {
+	aliases: Map<string, string>;
+	unresolvedConfig: boolean;
+}
 
 interface ParsedEnvAssignment extends GitEnvAssignment {
 	name: string;
@@ -1014,6 +1019,90 @@ function recordInlineGitAlias(aliases: Map<string, string>, configArg: string): 
 	aliases.set(match[1]!.toLowerCase(), configArg.slice(eq + 1));
 }
 
+const DYNAMIC_GIT_ALIAS_VALUE = `${QUOTED_VAR_MARK}dynamic`;
+const GIT_CONFIG_VALUE_OPTIONS = new Set(["-f", "--file", "--type", "--default", "--comment", "--blob"]);
+const GIT_CONFIG_READ_FLAGS = new Set([
+	"--get",
+	"--get-all",
+	"--get-regexp",
+	"--get-urlmatch",
+	"--get-color",
+	"--get-colorbool",
+	"--list",
+	"-l",
+]);
+const GIT_CONFIG_DELETE_FLAGS = new Set(["--unset", "--unset-all"]);
+
+/**
+ * Track `git config alias.<name> <value>` writes/deletes for later segments in the same command. Persistent
+ * include paths and executable config values the guard cannot resolve mark subsequent git invocations unsafe.
+ */
+function applyGitConfigCommand(args: readonly string[], aliasState: GitAliasState, commandDepth: number): void {
+	let mode: "read" | "write" | "delete" = "write";
+	let i = 0;
+	for (; i < args.length; i++) {
+		const cleanToken = stripVarMarks(args[i]!);
+		if (cleanToken === "--") {
+			i += 1;
+			break;
+		}
+		if (!cleanToken.startsWith("-") || cleanToken === "-") break;
+		if (
+			GIT_CONFIG_VALUE_OPTIONS.has(cleanToken) ||
+			/^-(?:f)./.test(cleanToken) ||
+			/^--(?:file|type|default|comment|blob)=/.test(cleanToken)
+		) {
+			if (GIT_CONFIG_VALUE_OPTIONS.has(cleanToken)) i += 1;
+			continue;
+		}
+		if (GIT_CONFIG_READ_FLAGS.has(cleanToken)) {
+			mode = "read";
+			continue;
+		}
+		if (GIT_CONFIG_DELETE_FLAGS.has(cleanToken)) {
+			if (mode !== "read") mode = "delete";
+		}
+	}
+	if (mode === "read") return;
+	const keyToken = args[i];
+	if (keyToken === undefined) return;
+	if (isDynamicToken(keyToken) || isDynamicGitPayloadToken(keyToken)) {
+		aliasState.unresolvedConfig = true;
+		return;
+	}
+	const key = stripVarMarks(keyToken).trim();
+	const aliasMatch = /^alias\.([A-Za-z][A-Za-z0-9-]*)$/i.exec(key);
+	if (aliasMatch) {
+		const aliasName = aliasMatch[1]!.toLowerCase();
+		if (mode === "delete") {
+			aliasState.aliases.delete(aliasName);
+			return;
+		}
+		const valueToken = args[i + 1];
+		if (valueToken === undefined) return;
+		if (isDynamicToken(valueToken) || isDynamicGitPayloadToken(valueToken)) {
+			aliasState.aliases.set(aliasName, DYNAMIC_GIT_ALIAS_VALUE);
+		} else {
+			aliasState.aliases.set(aliasName, stripVarMarks(valueToken));
+		}
+		return;
+	}
+	if (isIncludeConfigKey(key)) {
+		if (mode !== "delete") aliasState.unresolvedConfig = true;
+		return;
+	}
+	const valueToken = args[i + 1];
+	if (
+		valueToken !== undefined &&
+		isExecutableGitConfigKey(key) &&
+		(isDynamicToken(valueToken) ||
+			isDynamicGitPayloadToken(valueToken) ||
+			inlineConfigValueRunsGitPush(`${key}=${stripVarMarks(valueToken)}`, commandDepth, aliasState))
+	) {
+		aliasState.unresolvedConfig = true;
+	}
+}
+
 /** Maximum recursive alias expansion depth before treating the alias as unusable (git rejects recursion). */
 const MAX_GIT_ALIAS_DEPTH = 8;
 
@@ -1028,7 +1117,7 @@ function isDynamicGitPayloadToken(token: string): boolean {
 }
 
 /** `git submodule [options] foreach <command>` runs `<command>` in a shell; inspect its payload only. */
-function gitSubmoduleRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+function gitSubmoduleRunsGitPush(args: readonly string[], commandDepth: number, aliasState?: GitAliasState): boolean {
 	let i = 0;
 	while (i < args.length) {
 		const token = args[i]!;
@@ -1059,15 +1148,15 @@ function gitSubmoduleRunsGitPush(args: readonly string[], commandDepth: number):
 	const payload = args.slice(i);
 	if (payload.length === 0) return false;
 	if (payload.some(isDynamicGitPayloadToken)) return true;
-	return commandContainsGitPush(payload.join(" "), commandDepth + 1);
+	return commandContainsGitPush(payload.join(" "), commandDepth + 1, undefined, aliasState);
 }
 
 /** `git rebase -x/--exec <command>` runs the command in a shell for each commit. */
-function gitRebaseRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+function gitRebaseRunsGitPush(args: readonly string[], commandDepth: number, aliasState?: GitAliasState): boolean {
 	const checkPayload = (payload: string | undefined): boolean => {
 		if (payload === undefined) return false;
 		if (isDynamicGitPayloadToken(payload)) return true;
-		return commandContainsGitPush(payload, commandDepth + 1);
+		return commandContainsGitPush(payload, commandDepth + 1, undefined, aliasState);
 	};
 	for (let i = 0; i < args.length; i++) {
 		const token = args[i]!;
@@ -1091,7 +1180,7 @@ function gitRebaseRunsGitPush(args: readonly string[], commandDepth: number): bo
 }
 
 /** `git bisect run <cmd...>` launches the command; inspect it as a shell command / argv invocation. */
-function gitBisectRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+function gitBisectRunsGitPush(args: readonly string[], commandDepth: number, aliasState?: GitAliasState): boolean {
 	let i = 0;
 	while (i < args.length) {
 		const token = args[i]!;
@@ -1110,8 +1199,8 @@ function gitBisectRunsGitPush(args: readonly string[], commandDepth: number): bo
 	const payload = args.slice(i + 1);
 	if (payload.length === 0) return false;
 	if (payload.some(isDynamicGitPayloadToken)) return true;
-	if (payload.length === 1) return commandContainsGitPush(payload[0]!, commandDepth + 1);
-	return tokensRunGitPush(payload, false, commandDepth + 1);
+	if (payload.length === 1) return commandContainsGitPush(payload[0]!, commandDepth + 1, undefined, aliasState);
+	return tokensRunGitPush(payload, false, commandDepth + 1, true, undefined, aliasState);
 }
 
 const FILTER_BRANCH_FILTER_FLAGS = new Set([
@@ -1126,11 +1215,11 @@ const FILTER_BRANCH_FILTER_FLAGS = new Set([
 ]);
 
 /** `git filter-branch --*-filter <cmd>` runs the filter command in a shell. */
-function gitFilterBranchRunsGitPush(args: readonly string[], commandDepth: number): boolean {
+function gitFilterBranchRunsGitPush(args: readonly string[], commandDepth: number, aliasState?: GitAliasState): boolean {
 	const checkPayload = (payload: string | undefined): boolean => {
 		if (payload === undefined) return false;
 		if (isDynamicGitPayloadToken(payload)) return true;
-		return commandContainsGitPush(payload, commandDepth + 1);
+		return commandContainsGitPush(payload, commandDepth + 1, undefined, aliasState);
 	};
 	for (let i = 0; i < args.length; i++) {
 		const token = args[i]!;
@@ -1177,6 +1266,7 @@ function gitTokensRunPush(
 	activeAliases: ReadonlySet<string>,
 	depth: number,
 	commandDepth: number,
+	aliasState: GitAliasState,
 ): boolean {
 	const aliases = new Map(inheritedAliases);
 	let i = 0;
@@ -1215,7 +1305,7 @@ function gitTokensRunPush(
 				// `git --work-tree="${DIR}" log`) cannot word-split or define git aliases, so consume them safely.
 			} else if (name === "-c" && value !== undefined) {
 				if (isIncludeConfigArg(value)) return true;
-				if (inlineConfigValueRunsGitPush(value, commandDepth)) return true;
+				if (inlineConfigValueRunsGitPush(value, commandDepth, aliasState)) return true;
 				recordInlineGitAlias(aliases, value);
 			}
 			i += eq >= 0 ? 1 : 2;
@@ -1233,7 +1323,7 @@ function gitTokensRunPush(
 				} else {
 					const configArg = cleanToken.slice(2);
 					if (isIncludeConfigArg(configArg)) return true;
-					if (inlineConfigValueRunsGitPush(configArg, commandDepth)) return true;
+					if (inlineConfigValueRunsGitPush(configArg, commandDepth, aliasState)) return true;
 					recordInlineGitAlias(aliases, configArg);
 				}
 			}
@@ -1254,15 +1344,20 @@ function gitTokensRunPush(
 	) {
 		return true;
 	}
-	if (subcommand.toLowerCase() === "push") return true;
 	const subcommandLower = subcommand.toLowerCase();
-	if (subcommandLower === "submodule") return gitSubmoduleRunsGitPush(tokens.slice(i + 1), commandDepth);
-	if (subcommandLower === "rebase") return gitRebaseRunsGitPush(tokens.slice(i + 1), commandDepth);
-	if (subcommandLower === "bisect") return gitBisectRunsGitPush(tokens.slice(i + 1), commandDepth);
-	if (subcommandLower === "filter-branch") return gitFilterBranchRunsGitPush(tokens.slice(i + 1), commandDepth);
+	if (subcommandLower === "push") return true;
+	if (subcommandLower === "config") {
+		applyGitConfigCommand(tokens.slice(i + 1), aliasState, commandDepth);
+		return false;
+	}
+	if (subcommandLower === "submodule") return gitSubmoduleRunsGitPush(tokens.slice(i + 1), commandDepth, aliasState);
+	if (subcommandLower === "rebase") return gitRebaseRunsGitPush(tokens.slice(i + 1), commandDepth, aliasState);
+	if (subcommandLower === "bisect") return gitBisectRunsGitPush(tokens.slice(i + 1), commandDepth, aliasState);
+	if (subcommandLower === "filter-branch") return gitFilterBranchRunsGitPush(tokens.slice(i + 1), commandDepth, aliasState);
 	const aliasName = subcommand.toLowerCase();
 	const aliasValue = aliases.get(aliasName);
 	if (aliasValue === undefined) return false;
+	if (aliasValue === DYNAMIC_GIT_ALIAS_VALUE || isDynamicToken(aliasValue)) return true;
 	if (aliasValue.startsWith("!")) {
 		const body = aliasValue.slice(1);
 		const trailing = tokens.slice(i + 1);
@@ -1272,6 +1367,8 @@ function gitTokensRunPush(
 		return commandContainsGitPush(
 			trailing.length > 0 ? `${expandedBody} ${joinShellTokens(trailing)}` : expandedBody,
 			commandDepth + 1,
+			undefined,
+			aliasState,
 		);
 	}
 	if (activeAliases.has(aliasName) || depth >= MAX_GIT_ALIAS_DEPTH) return false;
@@ -1279,7 +1376,7 @@ function gitTokensRunPush(
 	if (expanded.length === 0) return false;
 	const nextActive = new Set(activeAliases);
 	nextActive.add(aliasName);
-	return gitTokensRunPush([...expanded, ...tokens.slice(i + 1)], aliases, nextActive, depth + 1, commandDepth);
+	return gitTokensRunPush([...expanded, ...tokens.slice(i + 1)], aliases, nextActive, depth + 1, commandDepth, aliasState);
 }
 
 /** Split redirection glue (`bash<<<'git push'`, `bash<f`) off a known command head into separate tokens. */
@@ -1368,17 +1465,18 @@ function knownLauncherRunsGitPush(
 	rest: readonly string[],
 	depth: number,
 	gitEnv: GitEnvConfig,
+	aliasState: GitAliasState,
 ): boolean {
 	const payload = launcherShellPayload(base, rest);
 	if (payload !== undefined) {
 		if (payload.includes(XARGS_UNKNOWN_MARK) || payload.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-		if (commandContainsGitPush(payload, depth + 1, gitEnv)) return true;
+		if (commandContainsGitPush(payload, depth + 1, gitEnv, aliasState)) return true;
 	}
 	const target = launcherTargetRest(base, rest);
 	if (target === undefined || target.length === 0) return false;
 	const head = target[0]!;
 	if (head.includes(XARGS_UNKNOWN_MARK) || head.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-	return tokensRunGitPush(target, false, depth + 1, true, gitEnv);
+	return tokensRunGitPush(target, false, depth + 1, true, gitEnv, aliasState);
 }
 
 /** Whether an argument token could itself be a command head worth re-testing from its word start. */
@@ -1401,16 +1499,21 @@ function isPotentialInnerHead(word: string): boolean {
  * nested unknown heads are not re-scanned here (their own arguments are visited by the outer loop), which keeps the scan
  * linear while every recursion still passes through the shared `MAX_COMMAND_NESTING_DEPTH` guard.
  */
-function scanUnknownLauncher(rest: readonly string[], depth: number, gitEnv: GitEnvConfig): boolean {
+function scanUnknownLauncher(
+	rest: readonly string[],
+	depth: number,
+	gitEnv: GitEnvConfig,
+	aliasState: GitAliasState,
+): boolean {
 	for (let i = 0; i < rest.length; i++) {
 		const word = rest[i]!;
 		if (!word) continue;
 		if (/\s/.test(word)) {
-			if (commandContainsGitPush(word, depth + 1, gitEnv)) return true;
+			if (commandContainsGitPush(word, depth + 1, gitEnv, aliasState)) return true;
 			continue;
 		}
 		if (!isPotentialInnerHead(word)) continue;
-		if (tokensRunGitPush(rest.slice(i), false, depth + 1, false, gitEnv)) return true;
+		if (tokensRunGitPush(rest.slice(i), false, depth + 1, false, gitEnv, aliasState)) return true;
 	}
 	return false;
 }
@@ -1422,6 +1525,7 @@ function tokensRunGitPush(
 	depth: number,
 	allowUnknownLauncherScan = true,
 	inheritedGitEnv: GitEnvConfig = new Map(),
+	aliasState: GitAliasState = { aliases: new Map(), unresolvedConfig: false },
 ): boolean {
 	if (depth > MAX_COMMAND_NESTING_DEPTH) return true;
 	const tokens = splitRedirectGlueTokens(rawTokens);
@@ -1461,13 +1565,13 @@ function tokensRunGitPush(
 				}
 				if (opt === "-S" || opt === "--split-string") {
 					// `env -S "git push"` runs the value as a command string; trailing argv words are appended.
-					return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2), depth, gitEnv);
+					return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2), depth, gitEnv, aliasState);
 				}
 				if (opt.startsWith("--split-string=")) {
-					return envSplitPayloadRunsPush(opt.slice("--split-string=".length), tokens.slice(i + 1), depth, gitEnv);
+					return envSplitPayloadRunsPush(opt.slice("--split-string=".length), tokens.slice(i + 1), depth, gitEnv, aliasState);
 				}
 				if (opt.startsWith("-S") && opt.length > 2) {
-					return envSplitPayloadRunsPush(opt.slice(2), tokens.slice(i + 1), depth, gitEnv);
+					return envSplitPayloadRunsPush(opt.slice(2), tokens.slice(i + 1), depth, gitEnv, aliasState);
 				}
 				if (opt === "-u" || opt === "--unset") {
 					const name = tokens[i + 1];
@@ -1492,9 +1596,9 @@ function tokensRunGitPush(
 						if (flag === "S") {
 							const attached = opt.slice(j + 1);
 							if (attached.length > 0) {
-								return envSplitPayloadRunsPush(attached, tokens.slice(i + 1), depth, gitEnv);
+								return envSplitPayloadRunsPush(attached, tokens.slice(i + 1), depth, gitEnv, aliasState);
 							}
-							return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2), depth, gitEnv);
+							return envSplitPayloadRunsPush(tokens[i + 1], tokens.slice(i + 2), depth, gitEnv, aliasState);
 						}
 						if (flag === "u" || flag === "C") {
 							advance = j + 1 < opt.length ? 1 : 2;
@@ -1575,7 +1679,7 @@ function tokensRunGitPush(
 		}
 		if (wrapper === "eval") {
 			if (tokens.slice(i + 1).some((arg) => arg.includes(XARGS_UNKNOWN_MARK))) return true;
-			return commandContainsGitPush(tokens.slice(i + 1).join(" "), depth + 1, gitEnv);
+			return commandContainsGitPush(tokens.slice(i + 1).join(" "), depth + 1, gitEnv, aliasState);
 		}
 		if (wrapper === "time") {
 			i += 1;
@@ -1795,7 +1899,7 @@ function tokensRunGitPush(
 				inner = [...inner, XARGS_UNKNOWN_MARK];
 			}
 			if (inner.length === 0) return false;
-			return tokensRunGitPush(inner, false, depth + 1, true, gitEnv);
+			return tokensRunGitPush(inner, false, depth + 1, true, gitEnv, aliasState);
 		}
 		if (wrapper === "chrt") {
 			i += 1;
@@ -1882,7 +1986,7 @@ function tokensRunGitPush(
 				break;
 			}
 			// `watch` hands its remaining arguments to a shell.
-			return i < tokens.length && commandContainsGitPush(tokens.slice(i).join(" "), depth + 1, gitEnv);
+			return i < tokens.length && commandContainsGitPush(tokens.slice(i).join(" "), depth + 1, gitEnv, aliasState);
 		}
 		if (commandBasename(token) === "find") {
 			for (let k = i + 1; k < tokens.length; k++) {
@@ -1890,7 +1994,7 @@ function tokensRunGitPush(
 				if (t !== "-exec" && t !== "-execdir" && t !== "-ok" && t !== "-okdir") continue;
 				let end = k + 1;
 				while (end < tokens.length && tokens[end] !== ";" && tokens[end] !== "+") end += 1;
-				if (commandContainsGitPush(joinShellTokens(tokens.slice(k + 1, end)), depth + 1, gitEnv)) return true;
+				if (commandContainsGitPush(joinShellTokens(tokens.slice(k + 1, end)), depth + 1, gitEnv, aliasState)) return true;
 				k = end;
 			}
 			return false;
@@ -1908,11 +2012,11 @@ function tokensRunGitPush(
 		// An unquoted variable or variable basename in command-head position could expand to `git`; fail closed only
 		// when the trailing words look like a git invocation (`$BIN push`, `"$BIN" -C . push`) so ordinary commands
 		// like `$BIN --version` or `"$HOME/bin/rg" push` stay allowed.
-		if (gitEnvMayRunGitPush(gitEnv, depth)) return true;
-		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
+		if (aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) return true;
+		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
 	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
-	if (isPwshExecutable(commandWord)) return pwshRunsGitPush(tokens.slice(i + 1), pipedIn, depth, gitEnv);
+	if (isPwshExecutable(commandWord)) return pwshRunsGitPush(tokens.slice(i + 1), pipedIn, depth, gitEnv, aliasState);
 	if (isPosixShellExecutable(commandWord)) {
 		const parsed = parsePosixShellArgs(tokens.slice(i + 1), { normalizeWord: stripVarMarks });
 		if (parsed.optionValues.some((val) => hasUnknownOrProcSub(val.word))) return true;
@@ -1920,7 +2024,7 @@ function tokensRunGitPush(
 			// Missing command operand or an unknown expansion fails closed instead of assuming safe.
 			if (!parsed.commandString || hasUnknownOrProcSub(parsed.commandString.word)) return true;
 			const argWords = parsed.commandArgs.map((arg) => arg.word);
-			return commandContainsGitPush(expandShellPositionals(parsed.commandString.word, argWords), depth + 1, gitEnv);
+			return commandContainsGitPush(expandShellPositionals(parsed.commandString.word, argWords), depth + 1, gitEnv, aliasState);
 		}
 		if (hasUnknownOrProcSub(parsed.scriptWord?.word)) return true;
 		if (!parsed.scriptOperand && (parsed.stdinSource || pipedIn || parsed.stdinMode)) {
@@ -1930,15 +2034,15 @@ function tokensRunGitPush(
 	}
 	const commandHead = commandBasename(commandWord);
 	if (commandHead === "git") {
-		if (gitEnvMayRunGitPush(gitEnv, depth)) return true;
-		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
+		if (aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) return true;
+		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
 	}
 	if (isKnownLauncherHead(commandHead)) {
-		return knownLauncherRunsGitPush(commandHead, tokens.slice(i + 1), depth, gitEnv);
+		return knownLauncherRunsGitPush(commandHead, tokens.slice(i + 1), depth, gitEnv, aliasState);
 	}
 	if (isKnownCommandHead(commandHead)) return false;
 	if (!allowUnknownLauncherScan) return false;
-	return scanUnknownLauncher(tokens.slice(i + 1), depth, gitEnv);
+	return scanUnknownLauncher(tokens.slice(i + 1), depth, gitEnv, aliasState);
 }
 
 /** `env -S` splits its payload into a command and appends trailing argv words; inspect the combined command. */
@@ -1947,21 +2051,23 @@ function envSplitPayloadRunsPush(
 	trailing: readonly string[],
 	depth: number,
 	inheritedGitEnv: GitEnvConfig,
+	aliasState?: GitAliasState,
 ): boolean {
 	if (payload === undefined) return false;
 	const commandText = trailing.length > 0 ? `${payload} ${joinShellTokens(trailing)}` : payload;
-	return commandContainsGitPush(commandText, depth + 1, inheritedGitEnv);
+	return commandContainsGitPush(commandText, depth + 1, inheritedGitEnv, aliasState);
 }
 
 /** Recursive core: scan substitutions and compound segments of an already-normalized command string. */
-function commandContainsGitPush(input: string, depth = 0, inheritedGitEnv?: GitEnvConfig): boolean {
+function commandContainsGitPush(input: string, depth = 0, inheritedGitEnv?: GitEnvConfig, aliasState?: GitAliasState): boolean {
 	if (depth > MAX_COMMAND_NESTING_DEPTH) return true;
 	const { segments, pipedSegments, substitutions } = scanShell(input);
 	const segmentEnv: GitEnvConfig = new Map(inheritedGitEnv);
+	const state: GitAliasState = aliasState ?? { aliases: new Map(), unresolvedConfig: false };
 	const restored = restoreSubstitutionPlaceholders(segments, substitutions);
 	for (let index = 0; index < restored.length; index++) {
 		for (const substitution of substitutions) {
-			if (substitution.segmentIndex === index && commandContainsGitPush(substitution.body, depth + 1, segmentEnv)) {
+			if (substitution.segmentIndex === index && commandContainsGitPush(substitution.body, depth + 1, segmentEnv, state)) {
 				return true;
 			}
 		}
@@ -1974,7 +2080,7 @@ function commandContainsGitPush(input: string, depth = 0, inheritedGitEnv?: GitE
 		}
 		const tokens = tokenizeSegment(restored[index]!);
 		if (applyInheritedGitEnvSegment(tokens, segmentEnv)) continue;
-		if (tokensRunGitPush(tokens, pipedSegments[index] === true, depth, true, segmentEnv)) return true;
+		if (tokensRunGitPush(tokens, pipedSegments[index] === true, depth, true, segmentEnv, state)) return true;
 	}
 	return false;
 }
