@@ -81,6 +81,54 @@ describe("worktree-guard: find/sort/zip cross-worktree writes", () => {
 	});
 });
 
+describe("worktree-guard: awk output redirection and system()", () => {
+	it("blocks cross-worktree awk redirects, pipes, getline commands, and system() calls", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`awk 'BEGIN{print "x" > "${repo}/pwn"}'`,
+			`awk 'BEGIN{print "x" >> "${repo}/pwn"}'`,
+			`awk -v f="${repo}/pwn" 'BEGIN{print "x" > f}'`,
+			`awk -v f="${repo}/pwn" 'BEGIN{print "x" >> f}'`,
+			`awk -v f="${repo}/pwn" 'BEGIN{printf "%s", "x" > f}'`,
+			`gawk 'BEGIN{system("touch ${repo}/pwn")}'`,
+			`mawk 'BEGIN{print "x" > "${repo}/pwn"}'`,
+			`nawk 'BEGIN{print "x" > "${repo}/pwn"}'`,
+			`awk 'BEGIN{system("touch ${repo}/pwn")}'`,
+			`awk 'BEGIN{print system("touch ${repo}/pwn") > "out.txt"}'`,
+			`awk 'BEGIN{print "x",\n "y" > "${repo}/pwn"}'`,
+			`awk 'BEGIN{print "x" | "tee ${repo}/pwn"}'`,
+			`awk 'BEGIN{"touch ${repo}/pwn" | getline}'`,
+			`awk 'BEGIN{system("touch " ARGV[1])}'`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected awk cross-worktree write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`awk '{print $1}' "${repo}/README.md"`,
+			"awk 'NF > 0 {print}' src/a.ts",
+			"awk -F: '{if ($3 > 100) print $1}' src/a.ts",
+			`awk 'BEGIN{print "x" > "out.txt"}'`,
+			`awk -v f="out.txt" 'BEGIN{print "x" > f}'`,
+			`awk 'BEGIN{print "x > y"}'`,
+			`awk 'BEGIN{print "x" | "sort"}'`,
+			`awk 'BEGIN{system("echo ok > out.txt")}'`,
+			`awk 'BEGIN{ # print "x" > "${repo}/pwn"\n }'`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected read-only/own-worktree awk allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: unknown cd/pushd cwd fails closed", () => {
 	it("blocks unresolved cd/pushd targets and resolves static assignments, while allowing read-only commands", () => {
 		const { repo, ownWt } = createWorktreeFixture();

@@ -2829,6 +2829,7 @@ function tokensMutateForeignFiles(
 	ownWorktreesDir?: string,
 	raw?: readonly ShellWord[],
 	ctx?: ShellVarContext,
+	depth = 0,
 ): boolean {
 	if (segment) {
 		for (const target of extractUnquotedOutputRedirectTargets(segment)) {
@@ -3128,8 +3129,19 @@ function tokensMutateForeignFiles(
 		}
 		return false;
 	}
-	if (cmd === "awk" || cmd === "gawk") {
+	if (AWK_COMMANDS.has(cmd)) {
 		const parsed = parseAwkArgs(resolvedRest);
+		if (
+			awkProgramMutatesForeignPath(
+				parsed,
+				currentCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+				depth,
+			)
+		)
+			return true;
 		if (!parsed.inPlace) return false;
 		const files = parsed.programProvided
 			? parsed.operands
@@ -3570,6 +3582,7 @@ function parseZipArchiveTarget(rest: string[]): string | undefined {
 	return undefined;
 }
 
+const AWK_COMMANDS = new Set(["awk", "gawk", "mawk", "nawk"]);
 const AWK_SHORT_OPTS_WITH_ARG = new Set(["F", "v", "f", "e", "i", "l", "W"]);
 const AWK_LONG_OPTS_WITH_ARG = new Set([
 	"--field-separator",
@@ -3580,16 +3593,80 @@ const AWK_LONG_OPTS_WITH_ARG = new Set([
 	"--load",
 ]);
 
+interface ParsedAwkArgs {
+	inPlace: boolean;
+	operands: string[];
+	programProvided: boolean;
+	programs: string[];
+	vars: Map<string, string>;
+}
+
 function isAwkInplaceLibrary(value: string | undefined): boolean {
 	return Boolean(value && /(?:^|[\\/])inplace(?:\.awk)?$/i.test(value));
 }
 
-/** Parse awk/gawk options enough to detect `-i inplace`/`--include=inplace` (including `.awk` / path forms) and its file operands. */
-function parseAwkArgs(rest: string[]): { inPlace: boolean; operands: string[]; programProvided: boolean } {
+function decodeAwkEscapes(value: string): string {
+	let out = "";
+	for (let i = 0; i < value.length; i++) {
+		const ch = value[i]!;
+		if (ch !== "\\" || i + 1 >= value.length) {
+			out += ch;
+			continue;
+		}
+		const next = value[++i]!;
+		const simple: Record<string, string> = {
+			a: "\x07",
+			b: "\b",
+			f: "\f",
+			n: "\n",
+			r: "\r",
+			t: "\t",
+			v: "\v",
+			"\\": "\\",
+			'"': '"',
+		};
+		if (next in simple) {
+			out += simple[next]!;
+			continue;
+		}
+		if (next === "x") {
+			const hex = /^[0-9a-fA-F]{1,2}/.exec(value.slice(i + 1))?.[0];
+			if (hex) {
+				out += String.fromCharCode(Number.parseInt(hex, 16));
+				i += hex.length;
+				continue;
+			}
+		}
+		if (/[0-7]/.test(next)) {
+			const octal = /^[0-7]{1,3}/.exec(value.slice(i))?.[0];
+			if (octal) {
+				out += String.fromCharCode(Number.parseInt(octal, 8));
+				i += octal.length - 1;
+				continue;
+			}
+		}
+		out += next;
+	}
+	return out;
+}
+
+function recordAwkVar(vars: Map<string, string>, assignment: string): void {
+	const eq = assignment.indexOf("=");
+	if (eq <= 0) return;
+	const name = assignment.slice(0, eq);
+	if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return;
+	vars.set(name, decodeAwkEscapes(assignment.slice(eq + 1)));
+}
+
+/** Parse awk options, source programs, `-v` assignments, and file operands. */
+function parseAwkArgs(rest: string[]): ParsedAwkArgs {
 	let inPlace = false;
 	let programProvided = false;
+	let fileProgramProvided = false;
 	let endOpts = false;
 	const operands: string[] = [];
+	const sourcePrograms: string[] = [];
+	const vars = new Map<string, string>();
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (endOpts) {
@@ -3611,6 +3688,23 @@ function parseAwkArgs(rest: string[]): { inPlace: boolean; operands: string[]; p
 				continue;
 			}
 			if (name === "--file" || name === "--source") programProvided = true;
+			if (name === "--file") fileProgramProvided = true;
+			const attachedValue = eq >= 0 ? arg.slice(eq + 1) : undefined;
+			const takeValue = () => {
+				if (attachedValue !== undefined) return attachedValue;
+				if (i + 1 < rest.length) return rest[++i];
+				return undefined;
+			};
+			if (name === "--source") {
+				const value = takeValue();
+				if (value !== undefined) sourcePrograms.push(value);
+				continue;
+			}
+			if (name === "--assign") {
+				const value = takeValue();
+				if (value !== undefined) recordAwkVar(vars, value);
+				continue;
+			}
 			if (AWK_LONG_OPTS_WITH_ARG.has(name) && eq < 0 && i + 1 < rest.length) i++;
 			continue;
 		}
@@ -3620,22 +3714,362 @@ function parseAwkArgs(rest: string[]): { inPlace: boolean; operands: string[]; p
 		}
 		for (let j = 1; j < arg.length; j++) {
 			const opt = arg[j]!;
+			const attached = arg.slice(j + 1);
+			const takeValue = () => {
+				if (attached) return attached.startsWith("=") ? attached.slice(1) : attached;
+				if (i + 1 < rest.length) return rest[++i];
+				return undefined;
+			};
 			if (opt === "i") {
-				const attached = arg.slice(j + 1);
-				let value: string | undefined;
-				if (attached) value = attached.startsWith("=") ? attached.slice(1) : attached;
-				else if (i + 1 < rest.length) value = rest[++i];
+				const value = takeValue();
 				if (isAwkInplaceLibrary(value)) inPlace = true;
 				break;
 			}
-			if (opt === "f" || opt === "e") programProvided = true;
+			if (opt === "v") {
+				const value = takeValue();
+				if (value !== undefined) recordAwkVar(vars, value);
+				break;
+			}
+			if (opt === "e") {
+				programProvided = true;
+				const value = takeValue();
+				if (value !== undefined) sourcePrograms.push(value);
+				break;
+			}
+			if (opt === "f") {
+				programProvided = true;
+				fileProgramProvided = true;
+				if (!attached && i + 1 < rest.length) i++;
+				break;
+			}
 			if (AWK_SHORT_OPTS_WITH_ARG.has(opt)) {
 				if (j === arg.length - 1 && i + 1 < rest.length) i++;
 				break;
 			}
 		}
 	}
-	return { inPlace, operands, programProvided };
+	const programs = [...sourcePrograms];
+	if (!fileProgramProvided && sourcePrograms.length === 0 && operands.length > 0) {
+		programs.push(operands[0]!);
+	}
+	return { inPlace, operands, programProvided, programs, vars };
+}
+
+type AwkToken =
+	| { type: "string"; value: string }
+	| { type: "word"; value: string }
+	| { type: "punct"; value: string }
+	| { type: "regex" };
+
+function isAwkOperandToken(token: AwkToken | undefined): boolean {
+	if (!token) return false;
+	if (token.type === "string" || token.type === "word" || token.type === "regex") return true;
+	return token.type === "punct" && (token.value === ")" || token.value === "]" || token.value === "++" || token.value === "--");
+}
+
+function tokenizeAwkProgram(program: string): AwkToken[] {
+	const tokens: AwkToken[] = [];
+	let canStartRegex = true;
+	let i = 0;
+	while (i < program.length) {
+		const ch = program[i]!;
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			i++;
+			continue;
+		}
+		if (ch === "\n") {
+			tokens.push({ type: "punct", value: "\n" });
+			canStartRegex = true;
+			i++;
+			continue;
+		}
+		if (ch === "#") {
+			while (i < program.length && program[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === '"') {
+			let j = i + 1;
+			let escaped = false;
+			while (j < program.length) {
+				if (!escaped && program[j] === '"') break;
+				if (!escaped && program[j] === "\\") escaped = true;
+				else escaped = false;
+				j++;
+			}
+			const raw = program.slice(i + 1, j);
+			tokens.push({ type: "string", value: decodeAwkEscapes(raw) });
+			canStartRegex = false;
+			i = j < program.length ? j + 1 : j;
+			continue;
+		}
+		if (ch === "/" && canStartRegex) {
+			let j = i + 1;
+			let escaped = false;
+			let inClass = false;
+			while (j < program.length) {
+				const c = program[j]!;
+				if (!escaped && c === "\\") {
+					escaped = true;
+					j++;
+					continue;
+				}
+				if (!escaped && c === "[") inClass = true;
+				else if (!escaped && c === "]") inClass = false;
+				else if (!escaped && !inClass && c === "/") break;
+				escaped = false;
+				j++;
+			}
+			if (j < program.length) {
+				tokens.push({ type: "regex" });
+				canStartRegex = false;
+				i = j + 1;
+				continue;
+			}
+		}
+		if (/[A-Za-z_]/.test(ch)) {
+			let j = i + 1;
+			while (j < program.length && /[A-Za-z0-9_]/.test(program[j]!)) j++;
+			const value = program.slice(i, j);
+			tokens.push({ type: "word", value });
+			canStartRegex = ["print", "printf", "getline", "return", "exit", "delete"].includes(value);
+			i = j;
+			continue;
+		}
+		if (/[0-9]/.test(ch)) {
+			let j = i + 1;
+			while (j < program.length && /[0-9.eE+-]/.test(program[j]!)) j++;
+			tokens.push({ type: "word", value: program.slice(i, j) });
+			canStartRegex = false;
+			i = j;
+			continue;
+		}
+		const two = program.slice(i, i + 2);
+		if (
+			[">>", ">=", "<=", "==", "!=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "^=", "!~"].includes(
+				two,
+			)
+		) {
+			tokens.push({ type: "punct", value: two });
+			canStartRegex = !["++", "--"].includes(two);
+			i += 2;
+			continue;
+		}
+		tokens.push({ type: "punct", value: ch });
+		canStartRegex = !isAwkOperandToken(tokens.at(-1));
+		if (ch === "/" || ch === "~") canStartRegex = true;
+		i++;
+	}
+	return tokens;
+}
+
+function collectAwkAssignedVars(tokens: readonly AwkToken[]): Set<string> {
+	const assigned = new Set<string>();
+	const assignmentOps = new Set(["=", "+=", "-=", "*=", "/=", "%=", "^="]);
+	for (let i = 0; i < tokens.length - 1; i++) {
+		const token = tokens[i]!;
+		const next = tokens[i + 1]!;
+		if (token.type === "word" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.value)) {
+			if (next.type === "punct" && assignmentOps.has(next.value)) assigned.add(token.value);
+			if (token.value === "getline" && next.type === "word" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(next.value)) {
+				assigned.add(next.value);
+			}
+		}
+	}
+	return assigned;
+}
+
+function evaluateAwkExpression(
+	tokens: readonly AwkToken[],
+	vars: ReadonlyMap<string, string>,
+	assigned: ReadonlySet<string>,
+): string | undefined {
+	let i = 0;
+	const parseConcat = (stopAtParen: boolean): string | undefined => {
+		let out = "";
+		let parts = 0;
+		while (i < tokens.length) {
+			const token = tokens[i]!;
+			if (token.type === "punct" && token.value === "(") {
+				i++;
+				const inner = parseConcat(true);
+				const closing = tokens[i];
+				if (inner === undefined || closing?.type !== "punct" || closing.value !== ")") return undefined;
+				i++;
+				out += inner;
+				parts++;
+				continue;
+			}
+			if (stopAtParen && token.type === "punct" && token.value === ")") break;
+			if (token.type === "string") {
+				out += token.value;
+				parts++;
+				i++;
+				continue;
+			}
+			if (token.type === "word" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.value)) {
+				if (assigned.has(token.value) || !vars.has(token.value)) return undefined;
+				out += vars.get(token.value)!;
+				parts++;
+				i++;
+				continue;
+			}
+			return undefined;
+		}
+		return parts > 0 ? out : undefined;
+	};
+	const value = parseConcat(false);
+	return i === tokens.length ? value : undefined;
+}
+
+function awkCommandMutatesForeignPath(
+	command: string,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+	depth: number,
+): boolean {
+	if (command === UNRESOLVED_PATH) return true;
+	return containsCrossWorktreeWriteCommandWithContext(
+		command,
+		baseCwd,
+		repoRoot,
+		depth + 1,
+		ownWorktreesDir,
+		undefined,
+		undefined,
+		currentCwd,
+	);
+}
+
+function awkProgramMutatesForeignPath(
+	parsed: ParsedAwkArgs,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+	depth: number,
+): boolean {
+	for (const program of parsed.programs) {
+		if (program === UNRESOLVED_PATH) return true;
+		const tokens = tokenizeAwkProgram(program);
+		const assigned = collectAwkAssignedVars(tokens);
+		const foreignPath = (target: string) =>
+			isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+		const commandWrites = (command: string) =>
+			awkCommandMutatesForeignPath(command, currentCwd, baseCwd, repoRoot, ownWorktreesDir, depth);
+		const isTerminator = (token: AwkToken) =>
+			token.type === "punct" && (token.value === ";" || token.value === "\n" || token.value === "}");
+		const newlineContinuesStatement = (index: number): boolean => {
+			for (let k = index - 1; k >= 0; k--) {
+				const previous = tokens[k]!;
+				if (previous.type === "punct" && previous.value === "\n") continue;
+				return (
+					previous.type === "punct" &&
+					[",", "+", "-", "*", "/", "%", "^", "=", "==", "!=", "<", "<=", ">=", "&&", "||", "?", ":"].includes(
+						previous.value,
+					)
+				);
+			}
+			return false;
+		};
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i]!;
+			if (token.type === "word" && token.value === "system") {
+				const openParen = tokens[i + 1];
+				if (openParen?.type !== "punct" || openParen.value !== "(") continue;
+				let parens = 1;
+				let end = i + 2;
+				while (end < tokens.length && parens > 0) {
+					const inner = tokens[end]!;
+					if (inner.type === "punct" && inner.value === "(") parens++;
+					else if (inner.type === "punct" && inner.value === ")") parens--;
+					if (parens > 0) end++;
+				}
+				if (parens > 0) return true;
+				const command = evaluateAwkExpression(tokens.slice(i + 2, end), parsed.vars, assigned);
+				if (command === undefined || commandWrites(command)) return true;
+				i = end;
+				continue;
+			}
+			if (token.type === "word" && token.value === "getline") {
+				const pipeIdx = i - 1;
+				const pipeToken = pipeIdx >= 0 ? tokens[pipeIdx] : undefined;
+				if (pipeToken?.type !== "punct" || pipeToken.value !== "|") continue;
+				let start = pipeIdx;
+				let parens = 0;
+				while (start > 0) {
+					const prev = tokens[start - 1]!;
+					if (prev.type === "punct" && prev.value === ")") {
+						parens++;
+						start--;
+						continue;
+					}
+					if (prev.type === "punct" && prev.value === "(" && parens > 0) {
+						parens--;
+						start--;
+						continue;
+					}
+					if (parens > 0) {
+						start--;
+						continue;
+					}
+					if (prev.type === "string" || prev.type === "word") {
+						start--;
+						continue;
+					}
+					break;
+				}
+				const command = evaluateAwkExpression(tokens.slice(start, pipeIdx), parsed.vars, assigned);
+				if (command === undefined || commandWrites(command)) return true;
+				continue;
+			}
+			if (token.type !== "word" || (token.value !== "print" && token.value !== "printf")) continue;
+			let parens = 0;
+			let brackets = 0;
+			let redirect = -1;
+			let redirectOp = "";
+			let stop = i + 1;
+			for (; stop < tokens.length; stop++) {
+				const current = tokens[stop]!;
+				if (current.type === "punct") {
+					if (current.value === "(") parens++;
+					else if (current.value === ")" && parens > 0) parens--;
+					else if (current.value === "[") brackets++;
+					else if (current.value === "]" && brackets > 0) brackets--;
+				}
+				if (parens !== 0 || brackets !== 0) continue;
+				if (current.type === "punct" && current.value === "\n" && newlineContinuesStatement(stop)) continue;
+				if (isTerminator(current)) break;
+				if (current.type === "punct" && (current.value === ">" || current.value === ">>" || current.value === "|")) {
+					redirect = stop;
+					redirectOp = current.value;
+					break;
+				}
+			}
+			if (redirect < 0) continue;
+			let targetEnd = redirect + 1;
+			let targetParens = 0;
+			for (; targetEnd < tokens.length; targetEnd++) {
+				const current = tokens[targetEnd]!;
+				if (current.type === "punct") {
+					if (current.value === "(") targetParens++;
+					else if (current.value === ")" && targetParens > 0) targetParens--;
+				}
+				if (targetParens !== 0) continue;
+				if (isTerminator(current)) break;
+				if (current.type === "punct" && (current.value === ">" || current.value === ">>" || current.value === "|")) break;
+			}
+			const target = evaluateAwkExpression(tokens.slice(redirect + 1, targetEnd), parsed.vars, assigned);
+			if (target === undefined) return true;
+			if (redirectOp === "|") {
+				if (commandWrites(target)) return true;
+			} else if (foreignPath(target)) {
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
@@ -3827,6 +4261,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 					ownWorktreesDir,
 					innerRaw,
 					innerCtx,
+					depth,
 				);
 			};
 			if (
