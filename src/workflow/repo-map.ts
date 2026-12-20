@@ -209,7 +209,7 @@ function sortFilesBreadthFirst(files: string[]): string[] {
 	});
 }
 
-function collectGitFiles(root: string, maxDepth: number, maxFiles: number): string[] | undefined {
+function collectGitFiles(root: string, maxDepth: number, maxFiles?: number): string[] | undefined {
 	try {
 		// -z uses NUL separators and disables core.quotepath's C escaping, giving native byte paths;
 		// so do not trim or replace backslashes: leading spaces and `\` inside file names are both legal POSIX name characters.
@@ -223,7 +223,8 @@ function collectGitFiles(root: string, maxDepth: number, maxFiles: number): stri
 		const filtered = stdout
 			.split("\0")
 			.filter((rel) => rel && !isIgnoredRelPath(rel, maxDepth));
-		return sortFilesBreadthFirst(filtered).slice(0, maxFiles);
+		const sorted = sortFilesBreadthFirst(filtered);
+		return maxFiles === undefined ? sorted : sorted.slice(0, maxFiles);
 	} catch {
 		return undefined;
 	}
@@ -233,12 +234,12 @@ function collectFiles(
 	root: string,
 	startDir: string,
 	maxDepth: number,
-	maxFiles: number,
+	maxFiles: number | undefined,
 	out: string[],
 ): void {
 	// Non-git directories fall back to filesystem BFS, so a single deep directory cannot exhaust the maxFiles quota early.
 	const queue: Array<{ dir: string; depth: number }> = [{ dir: startDir, depth: 0 }];
-	while (queue.length > 0 && out.length < maxFiles) {
+	while (queue.length > 0 && (maxFiles === undefined || out.length < maxFiles)) {
 		const current = queue.shift()!;
 		if (current.depth > maxDepth) continue;
 		let entries;
@@ -267,7 +268,7 @@ function collectFiles(
 			}
 		}
 		for (const rel of [...codeFiles, ...docFiles]) {
-			if (out.length >= maxFiles) break;
+			if (maxFiles !== undefined && out.length >= maxFiles) break;
 			out.push(rel);
 		}
 	}
@@ -290,6 +291,7 @@ interface RepoSkeletonSnapshot {
 interface RepoMapCache {
 	root: string;
 	files: Set<string>;
+	allFiles: Set<string>;
 	symbols: Map<string, string[]>;
 	builtAt: number;
 }
@@ -297,7 +299,7 @@ interface RepoMapCache {
 /** Last written skeleton per `map.md` target, so a write/edit that cannot change the map skips the full rebuild. */
 const repoMapCache = new Map<string, RepoMapCache>();
 
-function collectSkeletonFiles(root: string, maxDepth: number, maxFiles: number): string[] {
+function collectSkeletonFiles(root: string, maxDepth: number, maxFiles?: number): string[] {
 	const gitFiles = collectGitFiles(root, maxDepth, maxFiles);
 	if (gitFiles) return gitFiles;
 	const collected: string[] = [];
@@ -357,11 +359,12 @@ export function buildRepoSkeleton(
 /** Write the global repository skeleton to the state root `map.md` (default team `.pi/steward/`, named team `teams/<name>/`); degrade silently to undefined on failure. `root` lets nested departments refresh against the actual merged directory. */
 export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot): string | undefined {
 	try {
-		const files = collectSkeletonFiles(root, DEFAULT_MAX_DEPTH, DEFAULT_MAX_FILES);
-		if (files.length === 0) {
+		const allFiles = collectSkeletonFiles(root, DEFAULT_MAX_DEPTH);
+		if (allFiles.length === 0) {
 			repoMapCache.delete(join(paths.root, "map.md"));
 			return undefined;
 		}
+		const files = allFiles.slice(0, DEFAULT_MAX_FILES);
 		const snapshot = compileSkeleton(root, files, DEFAULT_MAX_CHARS);
 		const skeleton = snapshot.text;
 		mkdirSync(paths.root, { recursive: true });
@@ -388,7 +391,13 @@ export function writeRepoSkeleton(paths: StewardPaths, root = paths.projectRoot)
 			}
 			throw error;
 		}
-		repoMapCache.set(target, { root, files: new Set(files), symbols: snapshot.symbols, builtAt: Date.now() });
+		repoMapCache.set(target, {
+			root,
+			files: new Set(files),
+			allFiles: new Set(allFiles),
+			symbols: snapshot.symbols,
+			builtAt: Date.now(),
+		});
 		return target;
 	} catch {
 		return undefined;
@@ -424,21 +433,22 @@ export function refreshRepoSkeleton(
 	if (cached && cached.root === root) {
 		if (rel !== undefined) {
 			const file = join(root, rel);
-			if (!cached.files.has(rel)) {
+			if (!cached.allFiles.has(rel)) {
 				// The tool_call hook runs before the write: a not-yet-created path is deferred to the post-write refresh.
 				if (!existsSync(file)) return undefined;
 				return writeRepoSkeleton(paths, root);
 			}
-			const content = readTextBounded(file);
-			const symbols = content === undefined ? undefined : skeletonSymbols(rel, content);
-			const previous = cached.symbols.get(rel) ?? [];
-			if (symbols !== undefined) {
-				if (symbols.length !== previous.length || symbols.some((label, i) => label !== previous[i])) {
-					return writeRepoSkeleton(paths, root);
-				}
-			} else if (!existsSync(file)) {
+			if (!existsSync(file)) {
 				// Only a real deletion is structural: an oversized or unreadable file still exists and is subject to the throttle.
 				return writeRepoSkeleton(paths, root);
+			}
+			if (cached.files.has(rel)) {
+				const content = readTextBounded(file);
+				const symbols = content === undefined ? undefined : skeletonSymbols(rel, content);
+				const previous = cached.symbols.get(rel) ?? [];
+				if (symbols !== undefined && (symbols.length !== previous.length || symbols.some((label, i) => label !== previous[i]))) {
+					return writeRepoSkeleton(paths, root);
+				}
 			}
 		}
 		if (now - cached.builtAt < throttleMs) return undefined;

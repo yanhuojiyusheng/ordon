@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -51,5 +52,40 @@ describe("repo-map throttle", () => {
 		).toBe(target);
 		expect(statSync(target as string).ino, "the deletion rebuild must rewrite map.md").not.toBe(inodeAfterRebuild);
 		expect(readFileSync(target as string, "utf8"), "the deleted file must disappear from the map").not.toContain("oversized.ts");
+	});
+
+	it("throttles content edits for files ranked past the 200-file render cap while still rebuilding on additions", () => {
+		const { dir, paths } = freshProject("repo-map-rank-205");
+		execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+		for (let i = 0; i < 204; i++) {
+			writeFileSync(join(dir, `file-${String(i).padStart(3, "0")}.ts`), `export function fn${i}() {}\n`, "utf8");
+		}
+		const zzz = join(dir, "zzz.ts");
+		writeFileSync(zzz, "export function zzz() { return 1; }\n", "utf8");
+
+		const target = writeRepoSkeleton(paths, dir);
+		expect(target, "the first build must write map.md").toBeTruthy();
+		expect(readFileSync(target as string, "utf8"), "zzz.ts must rank past the render cap").not.toContain("zzz.ts");
+		const builtAt = Date.now();
+		const inodeBeforeEdits = statSync(target as string).ino;
+
+		writeFileSync(zzz, "export function zzz() { return 2; }\n", "utf8");
+		expect(
+			refreshRepoSkeleton(paths, dir, { hintPath: zzz, now: builtAt + 10 }),
+			"a content edit to an unrendered ranked file must stay throttled",
+		).toBeUndefined();
+		writeFileSync(zzz, "export function zzz() { return 3; }\n", "utf8");
+		expect(
+			refreshRepoSkeleton(paths, dir, { hintPath: zzz, now: builtAt + 20 }),
+			"a second content edit inside the throttle window must also be skipped",
+		).toBeUndefined();
+		expect(statSync(target as string).ino, "throttled edits must not rewrite map.md").toBe(inodeBeforeEdits);
+
+		const added = join(dir, "zzzz.ts");
+		writeFileSync(added, "export function zzzz() {}\n", "utf8");
+		expect(
+			refreshRepoSkeleton(paths, dir, { hintPath: added, now: builtAt + 30 }),
+			"a new file must still trigger an immediate rebuild inside the throttle window",
+		).toBe(target);
 	});
 });
