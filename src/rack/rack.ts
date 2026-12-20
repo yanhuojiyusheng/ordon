@@ -733,11 +733,11 @@ function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolea
 function isTaskWorktreeDeliveredFrozen(
 	name: string,
 	taskWorktreeId: string | undefined,
-	listOwnOpenTasks: () => Array<{ taskId: string; state?: string; reportedDone?: boolean }>,
+	listOwnOpenTasks: () => Array<{ taskId: string; worktreeId?: string; state?: string; reportedDone?: boolean }>,
 ): boolean {
 	if (!taskWorktreeId) return false;
 	try {
-		const row = listOwnOpenTasks().find((item) => item.taskId === taskWorktreeId);
+		const row = listOwnOpenTasks().find((item) => item.taskId === taskWorktreeId || item.worktreeId === taskWorktreeId);
 		if (row) {
 			if (row.state === "pending_review" || (row.reportedDone === true && row.state !== "active" && row.state !== "queued")) {
 				return true;
@@ -760,7 +760,8 @@ function createWorktreeGuardExtension(
 	role: string,
 	projectRoot: string | undefined,
 	enableReadonlySandbox: boolean,
-	listOwnOpenTasks: () => Array<{ taskId: string; state?: string; reportedDone?: boolean }>,
+	listOwnOpenTasks: () => Array<{ taskId: string; worktreeId?: string; state?: string; reportedDone?: boolean }>,
+	ownWorktreesDir?: string,
 ) {
 	return (pi: ExtensionAPI): void => {
 		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot);
@@ -775,7 +776,17 @@ function createWorktreeGuardExtension(
 				record,
 				cwd,
 				isolated
-					? { isolated: true, role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope, taskWorktreeId, worktreePath: cwd }
+					? {
+							isolated: true,
+							role,
+							repoRoot: projectRoot,
+							readOnlyTask,
+							deliveredFrozen,
+							writeScope,
+							taskWorktreeId,
+							worktreePath: cwd,
+							...(ownWorktreesDir ? { ownWorktreesDir } : {}),
+						}
 					: { role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope },
 			);
 			if (blocked) return blocked;
@@ -1830,6 +1841,7 @@ async function openMemberSession(
 			return [
 				{
 					taskId: r.taskId,
+					...(typeof r.worktreeId === "string" && r.worktreeId.trim() ? { worktreeId: r.worktreeId.trim() } : {}),
 					...(r.state ? { state: r.state } : {}),
 					...(r.reportedDone === true ? { reportedDone: true } : {}),
 					...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
@@ -1841,10 +1853,14 @@ async function openMemberSession(
 			];
 		});
 	};
+	const ownWorktreesDir =
+		sessionFile && /(?:^|[\\/])members[\\/][^\\/]+[\\/]session\.jsonl$/i.test(sessionFile)
+			? join(dirname(sessionFile), "worktrees")
+			: undefined;
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd, projectRoot, role, listOwnOpenTasks),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks),
+		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks, ownWorktreesDir),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
 	const allowedSkills = isValidSkillList(cmd.skills) ? normalizeSkillNames(cmd.skills) : [];
@@ -1921,14 +1937,19 @@ async function openMemberSession(
 					entry.awaitingReply = true;
 				} else if (event.kind === "deliver") {
 					entry.awaitingReply = false;
-					if (event.taskId && worktreeTaskIdFromCwd(entry.cwd) === event.taskId) {
-						memberDeliveredFrozenTasks.set(name, event.taskId);
-					}
-					let openTasks: Array<{ taskId: string; state?: string }> = [];
+					let openTasks: Array<{ taskId: string; worktreeId?: string; state?: string }> = [];
 					try {
 						openTasks = listOwnOpenTasks();
 					} catch {
 						openTasks = [];
+					}
+					const cwdWtId = worktreeTaskIdFromCwd(entry.cwd);
+					if (
+						event.taskId &&
+						cwdWtId &&
+						(cwdWtId === event.taskId || openTasks.some((t) => t.taskId === event.taskId && t.worktreeId === cwdWtId))
+					) {
+						memberDeliveredFrozenTasks.set(name, cwdWtId);
 					}
 					if (
 						shouldDeferAndSealDoneReport({
@@ -1946,14 +1967,19 @@ async function openMemberSession(
 					if (event.reportKind === "blocker") entry.awaitingReply = true;
 					else if (event.reportKind === "done") {
 						entry.awaitingReply = false;
-						if (event.taskId && worktreeTaskIdFromCwd(entry.cwd) === event.taskId) {
-							memberDeliveredFrozenTasks.set(name, event.taskId);
-						}
-						let openTasks: Array<{ taskId: string; state?: string }> = [];
+						let openTasks: Array<{ taskId: string; worktreeId?: string; state?: string }> = [];
 						try {
 							openTasks = listOwnOpenTasks();
 						} catch {
 							openTasks = [];
+						}
+						const cwdWtId = worktreeTaskIdFromCwd(entry.cwd);
+						if (
+							event.taskId &&
+							cwdWtId &&
+							(cwdWtId === event.taskId || openTasks.some((t) => t.taskId === event.taskId && t.worktreeId === cwdWtId))
+						) {
+							memberDeliveredFrozenTasks.set(name, cwdWtId);
 						}
 						if (
 							shouldDeferAndSealDoneReport({
@@ -2036,14 +2062,19 @@ async function openMemberSession(
 			// that event does — with the same sole-task condition: sealing unconditionally would hard-block every tool call of a second queued task.
 			const entry = sessions.get(name);
 			if (!entry) return false;
-			if (taskId && worktreeTaskIdFromCwd(entry.cwd) === taskId) {
-				memberDeliveredFrozenTasks.set(name, taskId);
-			}
-			let openTasks: Array<{ taskId: string; state?: string }> = [];
+			let openTasks: Array<{ taskId: string; worktreeId?: string; state?: string }> = [];
 			try {
 				openTasks = listOwnOpenTasks();
 			} catch {
 				openTasks = [];
+			}
+			const cwdWtId = worktreeTaskIdFromCwd(entry.cwd);
+			if (
+				taskId &&
+				cwdWtId &&
+				(cwdWtId === taskId || openTasks.some((t) => t.taskId === taskId && t.worktreeId === cwdWtId))
+			) {
+				memberDeliveredFrozenTasks.set(name, cwdWtId);
 			}
 			return sealDeliveredTurn(entry, generation, taskId, { busy: entry.busy, openTasks });
 		},

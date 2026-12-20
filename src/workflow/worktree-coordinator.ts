@@ -6,6 +6,7 @@ import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
+import { readWorkflowLedger } from "./graph-store.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
 import { computeIntegrationDrift } from "./acceptance-runner.js";
 import {
@@ -288,6 +289,144 @@ export class WorktreeCoordinator {
 				reasonZh: `已在临时 worktree 里隔离：${record.path}（分支 ${record.branch}）`,
 				...(warning ? { warning } : {}),
 			};
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
+	/**
+	 * Ensure the team-level pipeline worktree (`<state>/worktrees/<wfId>`, branch `steward/<wfId>`, no `owner` field) exists.
+	 * Idempotent: if already created for an earlier step or round on the same `wfId`, refreshes its `node_modules` projection and reuses it.
+	 */
+	ensureWorkflowWorktree(
+		wfId: string,
+		options: { team: Team; owner: string; ownerDepartment?: string; assigner?: string },
+	): { ok: true; record: WorktreeRecord; created: boolean; warning?: string } | { ok: false; message: string; messageZh?: string } {
+		const repo = probeRepo(this.cwd);
+		if (repo.state !== "repo") {
+			return {
+				ok: false,
+				...msg(
+					repo.state === "unknown"
+						? `cannot verify git repository state (${repo.detail}); cannot allocate pipeline worktree for ${wfId}`
+						: `not inside a git repository; cannot allocate pipeline worktree for ${wfId}`,
+					repo.state === "unknown"
+						? `无法确认 git 仓库状态（${repo.detail}），不能为 ${wfId} 分配流水线工作树`
+						: `当前不在 git 仓库中，无法为 ${wfId} 分配流水线工作树`,
+				),
+			};
+		}
+		const existing = this.worktreeOf(wfId);
+		if (existing) {
+			if (!existsSync(existing.path)) {
+				return {
+					ok: false,
+					...msg(
+						`pipeline worktree for ${wfId} is missing on disk: ${existing.path}`,
+						`流水线 ${wfId} 的工作树目录已失联：${existing.path}`,
+					),
+				};
+			}
+			projectWorktreeNodeModules(repo.root, existing.path);
+			return { ok: true, record: existing, created: false };
+		}
+		const ownerDept = options.ownerDepartment?.trim() ?? "";
+		let deptBase: WorktreeRecord | undefined;
+		if (ownerDept) {
+			deptBase = this.departmentWorktreeOf(ownerDept);
+			const deptLead = departmentBy(options.team, ownerDept)?.manager;
+			if ((!deptBase || !existsSync(deptBase.path)) && options.owner !== "boss" && options.owner === deptLead) {
+				const ensured = this.ensureDepartmentWorktree(ownerDept, options.team, { owner: deptLead });
+				if (!ensured.ok) {
+					return { ok: false, message: ensured.message, ...(ensured.messageZh ? { messageZh: ensured.messageZh } : {}) };
+				}
+				deptBase = ensured.record;
+			} else if (deptBase && !existsSync(deptBase.path)) {
+				return {
+					ok: false,
+					...msg(
+						`the "${ownerDept}" department worktree directory is unreachable (${deptBase.path}); refusing to silently fall back to the root branch for workflow ${wfId}.`,
+						`部门「${ownerDept}」主分支工作树目录已失联（${deptBase.path}），拒绝静默回退根主分支切出流水线 ${wfId}。`,
+					),
+				};
+			}
+		}
+		const useDeptBase = Boolean(deptBase && existsSync(deptBase.path));
+		const warnings: string[] = [];
+		const baseDir = useDeptBase && deptBase ? deptBase.path : repo.root;
+		const where = useDeptBase && deptBase ? `department main-branch worktree (${deptBase.branch})` : "main directory";
+		const dirty = dirtyProjectFiles(baseDir, 5);
+		if (dirty.ok && dirty.files.length > 0) {
+			const total = dirty.files.length + dirty.more;
+			const preview = dirty.files.join(", ") + (dirty.more > 0 ? ` and ${total} files in total` : "");
+			warnings.push(
+				`Note: ${where} has uncommitted changes (${preview}); workflow ${wfId}'s worktree is cut from HEAD and does not include them.`,
+			);
+		}
+		const brokenPnpm = findBrokenNodeModulesSymlinks(`${repo.root}/node_modules`, 1, { includeTopLevel: false, includeBin: false });
+		if (brokenPnpm.total > 0) {
+			const sample = brokenPnpm.samples[0];
+			const sampleHint = sample ? ` (e.g. ${sample.path} -> ${sample.target})` : "";
+			warnings.unshift(
+				`[Action Required] Main repo node_modules/.pnpm contains ${brokenPnpm.total} dangling symlink(s)${sampleHint}, so workflow ${wfId}'s worktree was created WITHOUT projected dependencies. Run \`pnpm install --frozen-lockfile\` in the main repo before dispatching more worktrees.`,
+			);
+		}
+		try {
+			const record = createWorktree({
+				root: this.cwd,
+				taskId: wfId,
+				teamName: this.paths.teamName,
+				allowDirty: true,
+				department: ownerDept,
+				assigner: options.assigner ?? options.owner,
+				...(useDeptBase && deptBase ? { baseDir: deptBase.path, parentTaskId: deptBase.taskId } : {}),
+			});
+			return {
+				ok: true,
+				record,
+				created: true,
+				...(warnings.length > 0 ? { warning: warnings.join("\n") } : {}),
+			};
+		} catch (error) {
+			if (error instanceof WorktreeError) {
+				return { ok: false, message: error.message, ...(error.messageZh ? { messageZh: error.messageZh } : {}) };
+			}
+			const errMsg = error instanceof Error ? error.message : String(error);
+			return { ok: false, message: errMsg };
+		}
+	}
+
+	/**
+	 * Bind a member to an existing shared pipeline worktree, acquiring its shared worktree lock so concurrent
+	 * `prune`/`merge`/`drop` cannot remove it while this member step is executing.
+	 */
+	bindSharedWorktree(
+		worktreeId: string,
+		target: string,
+		record: WorktreeRecord,
+	): { record: WorktreeRecord; lockFile: string } {
+		const previous = this.boundWorktrees.get(target);
+		const lockRoot = record.stateRoot ?? this.cwd;
+		const lockFile = worktreeLockFile(lockRoot, worktreeId, this.paths.teamName);
+		const release = acquireWorktreeLock(lockFile, "shared");
+		try {
+			if (!existsSync(record.path)) {
+				throw new WorktreeError(
+					`the pipeline worktree is gone: ${record.path}`,
+					`流水线 worktree 已不存在：${record.path}`,
+				);
+			}
+			projectWorktreeNodeModules(record.root, record.path);
+			if (previous && previous.dir !== record.path) {
+				const olderDisplaced = this.displacedBindings.get(target);
+				if (olderDisplaced && olderDisplaced.release !== previous.release) this.orphanedLocks.add(olderDisplaced.release);
+				this.displacedBindings.set(target, previous);
+			} else if (previous && previous.release !== release) {
+				this.releaseOnce(previous);
+			}
+			this.boundWorktrees.set(target, { release, dir: record.path });
+			return { record, lockFile };
 		} catch (error) {
 			release();
 			throw error;
@@ -584,23 +723,42 @@ export class WorktreeCoordinator {
 	 * either leaves a residual `run` behind (e.g. `report(done)` arriving before the rework round starts); treating it as a credential would refuse acceptance forever.
 	 */
 	private executionClaimRefusal(taskId: string): BilingualMessage | undefined {
-		const row = readTaskLedger(this.paths).get(taskId);
-		if (!row) return undefined;
-		if (isDeliveredAwaitingReview(this.paths, row)) return undefined;
-		if (!row.run && !row.worktreeClaim) return undefined;
-		const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
-		// The delivery registration is on disk (pending review / reportedDone) while the run remains: `settleDeliveredReport`'s wrap-up (renaming the report, detaching the run)
-		// may be under way in another front-end or about to happen. This is not "still executing" but a publication window that ends momentarily, so the wording must be retryable.
-		if (row.reportedDone === true || row.state === "pending_review") {
+		const ledger = readTaskLedger(this.paths);
+		const directRow = ledger.get(taskId);
+		const candidateRows = directRow
+			? [directRow]
+			: [...ledger.values()].filter((r) => r.worktreeId === taskId);
+		for (const row of candidateRows) {
+			if (isDeliveredAwaitingReview(this.paths, row)) continue;
+			if (!row.run && !row.worktreeClaim) continue;
+			const where = row.run?.reworkWorktree?.path ?? row.run?.started?.worktree?.path ?? row.worktreeClaim?.path;
+			// The delivery registration is on disk (pending review / reportedDone) while the run remains: `settleDeliveredReport`'s wrap-up (renaming the report, detaching the run)
+			// may be under way in another front-end or about to happen. This is not "still executing" but a publication window that ends momentarily, so the wording must be retryable.
+			if (row.reportedDone === true || row.state === "pending_review") {
+				return {
+					en: `the delivery report for task ${row.taskId} is being published${where ? ` (the execution claim still holds ${where})` : ""}; this window usually ends instantly. Retry the review/clean-up shortly; if it persists, check with worktree show and the task state whether the report and the submission actually landed.`,
+					zh: `任务 ${row.taskId} 的交付报告正在发布${where ? `（执行凭据仍占用 ${where}）` : ""}，该窗口通常瞬间结束。请稍后重试验收/清理；若持续存在，先用 worktree show 与任务状态核对报告与交卷是否已落盘。`,
+				};
+			}
 			return {
-				en: `the delivery report for task ${taskId} is being published${where ? ` (the execution claim still holds ${where})` : ""}; this window usually ends instantly. Retry the review/clean-up shortly; if it persists, check with worktree show and the task state whether the report and the submission actually landed.`,
-				zh: `任务 ${taskId} 的交付报告正在发布${where ? `（执行凭据仍占用 ${where}）` : ""}，该窗口通常瞬间结束。请稍后重试验收/清理；若持续存在，先用 worktree show 与任务状态核对报告与交卷是否已落盘。`,
+				en: `task ${row.taskId} is not finished yet${where ? ` (the execution claim still holds ${where})` : ""}. Resume the original session to continue the task, or stop it first.`,
+				zh: `任务 ${row.taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`,
 			};
 		}
-		return {
-			en: `task ${taskId} is not finished yet${where ? ` (the execution claim still holds ${where})` : ""}. Resume the original session to continue the task, or stop it first.`,
-			zh: `任务 ${taskId} 还未完成${where ? `（执行凭据仍占用 ${where}）` : ""}。请恢复原会话继续任务，或先停止该任务。`,
-		};
+		// Shared pipeline worktrees (`wf-*`) remain claimed while any node in the owning workflow is actively running.
+		try {
+			const wfLedger = readWorkflowLedger(this.paths);
+			const wf = wfLedger.workflows[taskId];
+			if (wf && Object.values(wf.nodes).some((n) => n.state === "running")) {
+				return {
+					en: `workflow ${wf.id} still has running step(s) using this worktree. Wait for it to return or cancel it via finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) first.`,
+					zh: `流水线 ${wf.id} 仍有正在运行的步骤占用此工作树。请等待其返回，或先用 finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) 取消。`,
+				};
+			}
+		} catch {
+			// Best-effort workflow check: never mask unrelated worktree operations on unreadable workflow ledger.
+		}
+		return undefined;
 	}
 
 	private discardValidityRefusal(record: WorktreeRecord): BilingualMessage | undefined {
@@ -2017,6 +2175,23 @@ export class WorktreeCoordinator {
 		const dryRun = options.dryRun === true;
 		const inFlightIds = new Set(readTasks(this.paths).map((task) => task.taskId));
 		const openTaskLedger = readTaskLedger(this.paths);
+		for (const row of openTaskLedger.values()) {
+			if (row.worktreeId && row.state !== "pending_review" && !row.reportedDone) {
+				inFlightIds.add(row.worktreeId);
+			}
+		}
+		try {
+			const wfLedger = readWorkflowLedger(this.paths);
+			for (const wf of Object.values(wfLedger.workflows)) {
+				if (wf.status !== "completed" && wf.status !== "cancelled") {
+					if (Object.values(wf.nodes).some((n) => n.state === "running")) {
+						inFlightIds.add(wf.id);
+					}
+				}
+			}
+		} catch {
+			// Best-effort workflow liveness check.
+		}
 		const isActiveScratchParent = (ownerTaskId: string | undefined): boolean => {
 			if (!ownerTaskId) return false;
 			if (inFlightIds.has(ownerTaskId)) return true;

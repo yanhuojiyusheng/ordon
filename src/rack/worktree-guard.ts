@@ -115,12 +115,17 @@ const OWN_MEMBER_WORKTREE_RE = /^(.*\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/mem
 
 /**
  * Whether `abs` (canonicalized) falls inside a personal experimental scratch worktree (`members/<ownDir>/worktrees/scratch-*`)
- * belonging to the same member whose active isolated worktree is `normCwd`.
+ * belonging to the same member whose active isolated worktree is `normCwd` (or whose own `members/<ownDir>/worktrees` directory
+ * was supplied explicitly when working inside a shared team-level workflow worktree `<state>/worktrees/<wfId>`).
  */
-function isOwnScratchWorktreePath(abs: string, normCwd: string): boolean {
+function isOwnScratchWorktreePath(abs: string, normCwd: string, explicitOwnWorktreesDir?: string): boolean {
 	const match = OWN_MEMBER_WORKTREE_RE.exec(normCwd);
-	if (!match) return false;
-	const ownWorktreesDir = match[1]!;
+	const ownWorktreesDir = match
+		? match[1]!
+		: explicitOwnWorktreesDir?.trim()
+			? canonicalExistingPath(explicitOwnWorktreesDir.trim()).replace(/\\/g, "/").replace(/\/+$/, "")
+			: undefined;
+	if (!ownWorktreesDir) return false;
 	if (!abs.startsWith(`${ownWorktreesDir}/`)) return false;
 	const rel = abs.slice(ownWorktreesDir.length + 1);
 	const firstSeg = rel.split("/")[0] ?? "";
@@ -1883,12 +1888,18 @@ const CROSS_WT_INPLACE_MUTATORS = new Set(["rm", "rmdir", "touch", "mkdir", "chm
 const CROSS_WT_COPY_MUTATORS = new Set(["cp", "install", "rsync", "ln"]);
 const CROSS_WT_TARGET_DIR_OPTS = new Set(["-t", "--target-directory"]);
 
-function isForeignRepoPath(rawPath: string | undefined, currentCwd: string, baseCwd: string, repoRoot?: string): boolean {
+function isForeignRepoPath(
+	rawPath: string | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot?: string,
+	ownWorktreesDir?: string,
+): boolean {
 	if (!rawPath || rawPath === CWD_UNKNOWN) return false;
 	const trimmed = rawPath.trim();
 	if (!trimmed || trimmed === "/dev/null" || /^\/dev\/fd\/\d+$/.test(trimmed)) return false;
 	const resolved = isAbsolute(trimmed) ? trimmed : resolve(currentCwd, trimmed);
-	return isWorktreeOutOfBoundsWritePath(resolved, baseCwd, true, repoRoot);
+	return isWorktreeOutOfBoundsWritePath(resolved, baseCwd, true, repoRoot, ownWorktreesDir);
 }
 
 function isReadOnlyGitAction(sub: string | undefined, args: string[]): boolean {
@@ -1962,6 +1973,7 @@ function tokensMutateForeignGit(
 	currentCwd: string,
 	baseCwd: string,
 	repoRoot?: string,
+	ownWorktreesDir?: string,
 ): boolean {
 	if (cmd !== "git" && cmd !== "git.exe") return false;
 	let gitCwd = currentCwd;
@@ -2014,7 +2026,7 @@ function tokensMutateForeignGit(
 	const subArgs = rest.slice(subIdx + 1);
 	// Inside an isolated worktree, `git worktree <add|remove|move|prune|lock|unlock|repair>` mutates repo-wide worktree state across siblings even without `-C`.
 	if (sub?.toLowerCase() === "worktree" && !isReadOnlyGitAction(sub, subArgs)) return true;
-	const targetsForeign = targetDirs.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot));
+	const targetsForeign = targetDirs.some((dir) => isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	if (!targetsForeign) return false;
 	return !isReadOnlyGitAction(sub, subArgs);
 }
@@ -2116,10 +2128,11 @@ function tokensMutateForeignFiles(
 	baseCwd: string,
 	repoRoot?: string,
 	segment?: string,
+	ownWorktreesDir?: string,
 ): boolean {
 	if (segment) {
 		for (const target of extractUnquotedOutputRedirectTargets(segment)) {
-			if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot)) return true;
+			if (isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 		}
 	}
 	if (CROSS_WT_INPLACE_MUTATORS.has(cmd)) {
@@ -2130,7 +2143,7 @@ function tokensMutateForeignFiles(
 				continue;
 			}
 			if (!endOpts && arg.startsWith("-")) continue;
-			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot)) return true;
+			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 		}
 		return false;
 	}
@@ -2143,16 +2156,16 @@ function tokensMutateForeignFiles(
 				continue;
 			}
 			if (!endOpts && CROSS_WT_TARGET_DIR_OPTS.has(arg) && i + 1 < rest.length) {
-				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot)) return true;
+				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 				i += 1;
 				continue;
 			}
 			if (!endOpts && arg.startsWith("--target-directory=")) {
-				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot)) return true;
+				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 				continue;
 			}
 			if (!endOpts && arg.startsWith("-")) continue;
-			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot)) return true;
+			if (isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 		}
 		return false;
 	}
@@ -2166,19 +2179,19 @@ function tokensMutateForeignFiles(
 				continue;
 			}
 			if (!endOpts && CROSS_WT_TARGET_DIR_OPTS.has(arg) && i + 1 < rest.length) {
-				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot)) return true;
+				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 				i += 1;
 				continue;
 			}
 			if (!endOpts && arg.startsWith("--target-directory=")) {
-				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot)) return true;
+				if (isForeignRepoPath(arg.slice("--target-directory=".length), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 				continue;
 			}
 			if (!endOpts && arg.startsWith("-")) continue;
 			operands.push(arg);
 		}
 		const dest = operands.at(-1);
-		return Boolean(dest && isForeignRepoPath(dest, currentCwd, baseCwd, repoRoot));
+		return Boolean(dest && isForeignRepoPath(dest, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	}
 	if (cmd === "sed" || cmd === "perl") {
 		let inPlace = false;
@@ -2196,16 +2209,16 @@ function tokensMutateForeignFiles(
 			if (arg.startsWith("-")) continue;
 			operands.push(arg);
 		}
-		return inPlace && operands.some((arg) => isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot));
+		return inPlace && operands.some((arg) => isForeignRepoPath(arg, currentCwd, baseCwd, repoRoot, ownWorktreesDir));
 	}
 	if (cmd === "patch") {
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
 			if ((arg === "-d" || arg === "--directory") && i + 1 < rest.length) {
-				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot)) return true;
+				if (isForeignRepoPath(rest[i + 1], currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 				i += 1;
 			} else if (arg.startsWith("--directory=")) {
-				if (isForeignRepoPath(arg.slice("--directory=".length), currentCwd, baseCwd, repoRoot)) return true;
+				if (isForeignRepoPath(arg.slice("--directory=".length), currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 			}
 		}
 	}
@@ -2229,6 +2242,7 @@ export function containsCrossWorktreeWriteCommand(
 	baseCwd: string,
 	repoRoot?: string,
 	depth = 0,
+	ownWorktreesDir?: string,
 ): boolean {
 	if (!command || depth > 4) return false;
 	return inspectShellCommand(
@@ -2236,9 +2250,9 @@ export function containsCrossWorktreeWriteCommand(
 		depth,
 		(cmd, rest, env, cwd, _raw, segment) => {
 			const effectiveCwd = cwd ?? baseCwd;
-			if (tokensMutateForeignGit(cmd, rest, env, effectiveCwd, baseCwd, repoRoot)) return true;
-			if (tokensMutateForeignFiles(cmd, rest, effectiveCwd, baseCwd, repoRoot, segment)) return true;
-			if (effectiveCwd !== CWD_UNKNOWN && isForeignRepoPath(effectiveCwd, baseCwd, baseCwd, repoRoot)) {
+			if (tokensMutateForeignGit(cmd, rest, env, effectiveCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+			if (tokensMutateForeignFiles(cmd, rest, effectiveCwd, baseCwd, repoRoot, segment, ownWorktreesDir)) return true;
+			if (effectiveCwd !== CWD_UNKNOWN && isForeignRepoPath(effectiveCwd, baseCwd, baseCwd, repoRoot, ownWorktreesDir)) {
 				if (cmd !== "git" && cmd !== "git.exe" && !isForeignCwdReadOnlyCmd(cmd, rest)) return true;
 			}
 			return false;
@@ -2317,6 +2331,7 @@ export function isWorktreeOutOfBoundsWritePath(
 	cwd: string,
 	isolated = false,
 	repoRoot?: string,
+	ownWorktreesDir?: string,
 ): boolean {
 	if (!isolated && !isIsolatedWorktreeDir(cwd)) return false;
 	const trimmed = rawPath.trim();
@@ -2330,7 +2345,7 @@ export function isWorktreeOutOfBoundsWritePath(
 		.replace(/\/+$/, "");
 	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
 	if (abs === normCwd || abs.startsWith(`${normCwd}/`)) return false;
-	if (isOwnScratchWorktreePath(abs, normCwd)) return false;
+	if (isOwnScratchWorktreePath(abs, normCwd, ownWorktreesDir)) return false;
 	// `repoRoot` can be narrower than the git repository (a monorepo sub-package root), so the containment root is the union of
 	// the root inferred from the `.git` pointer and the project root: a path inside either of them leaves the worktree.
 	const rawRoots = [resolveWorktreeMainRoot(cwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined];
@@ -2576,6 +2591,7 @@ export function findWriteScopeViolationPath(
 	cwd: string,
 	writeScope: readonly WriteScopeEntry[],
 	repoRoot?: string,
+	ownWorktreesDir?: string,
 ): string | undefined {
 	if (writeScope.length === 0) return undefined;
 	const trimmed = rawPath.trim();
@@ -2589,7 +2605,7 @@ export function findWriteScopeViolationPath(
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
 	const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
-	if (isOwnScratchWorktreePath(abs, normCwd)) return undefined;
+	if (isOwnScratchWorktreePath(abs, normCwd, ownWorktreesDir)) return undefined;
 	if (abs === normCwd) return ".";
 	if (abs.startsWith(`${normCwd}/`)) {
 		const rel = abs.slice(normCwd.length + 1);
@@ -2624,7 +2640,7 @@ export function findWriteScopeViolationPath(
 export function checkWorktreeToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly WriteScopeEntry[]; taskWorktreeId?: string; worktreePath?: string } = {},
+	options: { isolated?: boolean; repoRoot?: string; role?: string; readOnlyTask?: boolean; deliveredFrozen?: boolean; writeScope?: readonly WriteScopeEntry[]; taskWorktreeId?: string; worktreePath?: string; ownWorktreesDir?: string } = {},
 ): { block: true; reason: string } | undefined {
 	const args = record.input ?? record.args;
 	const isolated = options.isolated ?? isIsolatedWorktreeDir(cwd);
@@ -2678,14 +2694,14 @@ export function checkWorktreeToolCall(
 		if (rawPath && isWorktreeNodeModulesWritePath(rawPath, cwd, isolated)) {
 			return { block: true, reason: WORKTREE_NODE_MODULES_WRITE_BLOCK_REASON };
 		}
-		if (rawPath && isWorktreeOutOfBoundsWritePath(rawPath, cwd, isolated, options.repoRoot)) {
+		if (rawPath && isWorktreeOutOfBoundsWritePath(rawPath, cwd, isolated, options.repoRoot, options.ownWorktreesDir)) {
 			return { block: true, reason: WORKTREE_OUTSIDE_WRITE_BLOCK_REASON };
 		}
 		if (options.role === "manager" && !isolated && rawPath && isManagerRootRepoWritePath(rawPath, cwd, options.repoRoot)) {
 			return { block: true, reason: MANAGER_ROOT_WRITE_BLOCK_REASON };
 		}
 		if (rawPath && options.writeScope && options.writeScope.length > 0) {
-			const violated = findWriteScopeViolationPath(rawPath, cwd, options.writeScope, options.repoRoot);
+			const violated = findWriteScopeViolationPath(rawPath, cwd, options.writeScope, options.repoRoot, options.ownWorktreesDir);
 			if (violated) {
 				return { block: true, reason: formatWriteScopeBlockReason(violated, options.writeScope) };
 			}
@@ -2711,7 +2727,7 @@ export function checkWorktreeToolCall(
 	if (!targetsWorktree) return undefined;
 	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
 	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
-	if (isolated && containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot)) {
+	if (isolated && containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot, 0, options.ownWorktreesDir)) {
 		return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
 	}
 	return undefined;

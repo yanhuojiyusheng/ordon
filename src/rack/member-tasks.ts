@@ -64,6 +64,7 @@ export interface DiskTaskRecord {
 	notes?: unknown;
 	taskFile?: string;
 	worktreeBranch?: string;
+	worktreeId?: string;
 	reportPath?: string;
 	reportedDone?: boolean;
 	reworkCount?: number;

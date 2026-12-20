@@ -19,6 +19,7 @@ import { acquireProjectLock, ProjectBusyError, WORKTREE_LOCK_REGISTRY_FILE, with
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { shellJoin } from "./readonly.js";
+import { redactCommandSecrets } from "./report.js";
 
 export { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory };
 
@@ -2017,6 +2018,64 @@ export function hasChanges(record: WorktreeRecord): boolean {
 	if (status.stdout) return true;
 	const head = git(record.path, ["rev-parse", "--verify", "HEAD"]);
 	return Boolean(record.baseCommit && head.ok && head.stdout !== record.baseCommit);
+}
+
+/** Return the current HEAD commit SHA of a git worktree directory, or `undefined` on error/unborn branch. */
+export function headCommitOf(dir: string): string | undefined {
+	if (!dir || !existsSync(dir)) return undefined;
+	const head = git(dir, ["rev-parse", "--verify", "HEAD"]);
+	const sha = head.ok ? head.stdout.trim() : "";
+	return sha || undefined;
+}
+
+/**
+ * Create a local checkpoint commit on a pipeline-owned shared worktree (`steward/<wfId>`),
+ * staging only `PROJECT_PATHS` (never `.pi/steward/` state directories).
+ *
+ * Used when a write step calls `deliver` so downstream write steps validate their `writeScope`
+ * incrementally from `step.worktreeStartCommit` while `finish_wf({ merge: true })` still squashes
+ * the whole branch cleanly into one commit on the target branch.
+ */
+export function checkpointWorktreeCommit(
+	worktreePath: string,
+	message: string,
+): { ok: true; committed: boolean; head?: string } | { ok: false; reason: string; reasonZh: string } {
+	if (!worktreePath || !existsSync(worktreePath)) {
+		return {
+			ok: false,
+			reason: `worktree directory does not exist: ${worktreePath}`,
+			reasonZh: `工作树目录不存在：${worktreePath}`,
+		};
+	}
+	const status = git(worktreePath, ["status", "--porcelain", "--", ...PROJECT_PATHS]);
+	if (!status.ok) {
+		return {
+			ok: false,
+			reason: status.stderr || "cannot read worktree status",
+			reasonZh: status.stderr || "读不到 worktree 状态",
+		};
+	}
+	if (!status.stdout.trim()) {
+		return { ok: true, committed: false, head: headCommitOf(worktreePath) };
+	}
+	const added = git(worktreePath, ["add", "-A", "--", ...PROJECT_PATHS]);
+	if (!added.ok) {
+		return {
+			ok: false,
+			reason: `git add failed: ${added.stderr}`,
+			reasonZh: `git add 失败：${added.stderr}`,
+		};
+	}
+	const cleanMsg = redactCommandSecrets(message).replace(/[\r\n]+/g, " ").trim() || "steward: checkpoint";
+	const committed = git(worktreePath, ["commit", "--only", "-m", cleanMsg, "--", ...PROJECT_PATHS]);
+	if (!committed.ok) {
+		return {
+			ok: false,
+			reason: `checkpoint commit failed: ${committed.stderr || committed.stdout}`,
+			reasonZh: `检查点提交失败：${committed.stderr || committed.stdout}`,
+		};
+	}
+	return { ok: true, committed: true, head: headCommitOf(worktreePath) };
 }
 
 /**

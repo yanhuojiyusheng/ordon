@@ -551,6 +551,15 @@ export interface RuntimeHost {
 		department: string,
 		options?: { owner?: string; assigner?: string },
 	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string };
+	ensureWorkflowWorktree(
+		wfId: string,
+		options: { owner: string; ownerDepartment?: string; assigner?: string },
+	): ReturnType<WorktreeCoordinator["ensureWorkflowWorktree"]>;
+	bindSharedWorktree(
+		worktreeId: string,
+		target: string,
+		record: WorktreeRecord,
+	): ReturnType<WorktreeCoordinator["bindSharedWorktree"]>;
 	mergeWorktree(
 		taskId: string,
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; message?: string; abortOnConflict?: boolean },

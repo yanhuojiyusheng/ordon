@@ -147,6 +147,10 @@ export interface UnifiedTaskRecord {
 	taskFile?: string;
 	state: TaskLifecycleState;
 	worktreeBranch?: string;
+	/** Shared pipeline worktree id (`wf-*`) when a workflow step executes inside its owning workflow's worktree rather than a per-task worktree. */
+	worktreeId?: string;
+	/** Git HEAD commit SHA captured when this step started writing in a shared pipeline worktree (used for incremental `writeScope` verification). */
+	worktreeStartCommit?: string;
  /* Read-only analysis work-order marker: no worktree, no main write lock, and a read-only guard during execution (only `.pi/steward/tmp/` is writable). */
 	readOnly?: boolean;
 	/** Clean-room independent acceptance marker (explorer only; forces `readOnly: true` and inherits only the root task's unbiased requirement & acceptance criteria). */
@@ -984,6 +988,16 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				else delete rec.dismissedFindings;
 				if (typeof entry.firstCheckPassed === "boolean") rec.firstCheckPassed = entry.firstCheckPassed;
 				else delete rec.firstCheckPassed;
+				if (typeof entry.worktreeId === "string" && entry.worktreeId.trim()) {
+					rec.worktreeId = entry.worktreeId.trim();
+				} else {
+					delete rec.worktreeId;
+				}
+				if (typeof entry.worktreeStartCommit === "string" && entry.worktreeStartCommit.trim()) {
+					rec.worktreeStartCommit = entry.worktreeStartCommit.trim();
+				} else {
+					delete rec.worktreeStartCommit;
+				}
 				const normPhaseTs = (val: unknown): number | undefined =>
 					typeof val === "number" && Number.isFinite(val) && val > 0 ? Math.floor(val) : undefined;
 				for (const field of [

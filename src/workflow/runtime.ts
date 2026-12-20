@@ -599,6 +599,8 @@ export class StewardRuntime {
 			withReusedWorktree: <T>(taskId: string, expected: WorktreeRecord, run: () => T & NotPromise<T>) => rt.withReusedWorktree<T>(taskId, expected, run),
 			departmentWorktreeOf: (department) => rt.departmentWorktreeOf(department),
 			ensureDepartmentWorktree: (department, options) => rt.ensureDepartmentWorktree(department, options),
+			ensureWorkflowWorktree: (wfId, options) => rt.ensureWorkflowWorktree(wfId, options),
+			bindSharedWorktree: (worktreeId, target, record) => rt.bindSharedWorktree(worktreeId, target, record),
 			mergeWorktree: (taskId, options) => rt.mergeWorktree(taskId, options),
 			syncWorktree: (taskId, options) => rt.syncWorktree(taskId, options),
 			readDepartmentBoard: (department) => rt.readDepartmentBoard(department),
@@ -4263,6 +4265,21 @@ export class StewardRuntime {
 		options?: { owner?: string; assigner?: string },
 	): { ok: true; record: WorktreeRecord; created: boolean; message: string } | { ok: false; message: string } {
 		return this.worktrees.ensureDepartmentWorktree(department, this.team, options);
+	}
+
+	ensureWorkflowWorktree(
+		wfId: string,
+		options: { owner: string; ownerDepartment?: string; assigner?: string },
+	): ReturnType<WorktreeCoordinator["ensureWorkflowWorktree"]> {
+		return this.worktrees.ensureWorkflowWorktree(wfId, { ...options, team: this.team });
+	}
+
+	bindSharedWorktree(
+		worktreeId: string,
+		target: string,
+		record: WorktreeRecord,
+	): ReturnType<WorktreeCoordinator["bindSharedWorktree"]> {
+		return this.worktrees.bindSharedWorktree(worktreeId, target, record);
 	}
 
 	syncWorktree(taskId: string, options?: { fromBranch?: string }): { ok: boolean; alreadyUpToDate?: boolean; message: string; messageZh?: string } {
