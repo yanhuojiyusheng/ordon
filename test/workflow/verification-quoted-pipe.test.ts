@@ -157,6 +157,29 @@ it("rejects quoted embedded payloads that hide untrusted verification syntax", (
 	}
 });
 
+it("finds the real payload across combined and repeated interpreter flags", () => {
+	for (const command of [
+		'node -pe "process.exit(0)"',
+		'node -ep "process.exit(0)"',
+		'node -p -e "process.exit(0)"',
+		'node --print --eval "process.exit(0)"',
+		'node --eval --print "process.exit(0)"',
+		'node -pe "$CODE"',
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `combined flags must still inspect payload: ${command}`).toBe(false);
+	}
+	for (const command of [
+		'node -pe "1 + 2"',
+		'node -ep "1 + 2"',
+		'node -p -e "1 + 2"',
+		'node --print --eval "1 + 2"',
+		'node --eval --print "1 + 2"',
+		'node -p "1 + 2"',
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `combined flags with clean payload must pass: ${command}`).toBe(true);
+	}
+});
+
 it("validates script-interpreter payloads as code and still rejects explicit spoofing", () => {
 	for (const command of [
 		'node -e "setTimeout(function(){}, 500)"',

@@ -418,18 +418,22 @@ function findInterpreterPayload(
 	rest: readonly VerificationShellWord[],
 	spec: EmbeddedPayloadSpec,
 ): VerificationShellWord | "none" | undefined {
+	let sawPayloadFlag = false;
 	let i = 0;
 	while (i < rest.length) {
 		const word = rest[i]!;
+		if (word.dynamic) return undefined;
 		const value = word.value;
-		if (value === "--") return "none";
-		if (spec.stopFlags?.has(value)) return "none";
+		if (value === "--") return sawPayloadFlag ? undefined : "none";
+		if (spec.stopFlags?.has(value)) return sawPayloadFlag ? undefined : "none";
 		if (value.startsWith("--")) {
 			const eq = value.indexOf("=");
 			const name = eq >= 0 ? value.slice(0, eq) : value;
 			if (spec.longFlags.includes(name)) {
 				if (eq >= 0) return { value: value.slice(eq + 1), dynamic: word.dynamic };
-				return rest[i + 1] ?? undefined;
+				sawPayloadFlag = true;
+				i += 1;
+				continue;
 			}
 			i += 1;
 			if (eq < 0 && spec.valueOptions.has(name) && i < rest.length) i += 1;
@@ -437,24 +441,39 @@ function findInterpreterPayload(
 		}
 		if (value.startsWith("-") && value.length > 1) {
 			const body = value.slice(1);
+			let consumeNext = false;
 			for (let j = 0; j < body.length; j += 1) {
 				const flag = body[j]!;
 				if (spec.shortFlags.includes(flag)) {
-					const attached = body.slice(j + 1).replace(/^=/, "");
-					if (attached.length > 0) return { value: attached, dynamic: word.dynamic };
-					return rest[i + 1] ?? undefined;
+					sawPayloadFlag = true;
+					const suffix = body.slice(j + 1);
+					if (suffix.startsWith("=")) return { value: suffix.slice(1), dynamic: word.dynamic };
+					if (suffix.length === 0) break;
+					// A pure cluster of payload flags (`-pe`, `-ep`) still takes its payload from the next argument.
+					if ([...suffix].every((ch) => spec.shortFlags.includes(ch))) break;
+					if (spec.shortFlags.length > 1 && spec.shortFlags.includes(suffix[0]!)) {
+						const eq = suffix.indexOf("=");
+						if (eq > 0 && [...suffix.slice(0, eq)].every((ch) => spec.shortFlags.includes(ch))) {
+							return { value: suffix.slice(eq + 1), dynamic: word.dynamic };
+						}
+						// Ambiguous cluster/attached payload: fail closed.
+						return undefined;
+					}
+					return { value: suffix, dynamic: word.dynamic };
 				}
 				if (spec.valueOptions.has(`-${flag}`)) {
-					if (j === body.length - 1) i += 1;
+					if (j === body.length - 1) consumeNext = true;
 					break;
 				}
 			}
 			i += 1;
+			if (consumeNext && i < rest.length) i += 1;
 			continue;
 		}
+		if (sawPayloadFlag) return word;
 		return "none";
 	}
-	return "none";
+	return sawPayloadFlag ? undefined : "none";
 }
 
 function hasDynamicShellExpansion(command: string): boolean {
