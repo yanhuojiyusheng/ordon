@@ -1103,7 +1103,8 @@ export function listChangedFiles(dir: string, baseRef?: string): string[] {
 	const found = new Set<string>();
 	// Always `-z`: without NUL git octal-escapes a non-ASCII name such as `naïve.ts` into `"\\344\\270\\255..."` with quotes,
 	// and splitting by line then trimming also eats the leading/trailing spaces of ` leading.js `.
-	const diff = git(dir, ["diff", "--name-only", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
+	// `--no-renames` keeps both sides of a rename visible so writeScope cannot be bypassed by `git mv outside.ts inside.ts`.
+	const diff = git(dir, ["diff", "--name-only", "--no-renames", "-z", ...(baseRef ? [baseRef] : ["HEAD"]), "--", ...PROJECT_PATHS]);
 	if (diff.ok && diff.stdout) {
 		for (const file of splitNul(diff.stdout)) found.add(file);
 	}
@@ -1170,7 +1171,7 @@ export function diffWorkingTreeSnapshot(dir: string, before: WorkingTreeSnapshot
 	const changed = new Set<string>();
 	const afterHead = git(dir, ["rev-parse", "HEAD"]);
 	if (before.head && afterHead.ok && afterHead.stdout && before.head !== afterHead.stdout) {
-		const committed = git(dir, ["diff", "--name-only", "-z", before.head, afterHead.stdout, "--", ...PROJECT_PATHS]);
+		const committed = git(dir, ["diff", "--name-only", "--no-renames", "-z", before.head, afterHead.stdout, "--", ...PROJECT_PATHS]);
 		if (committed.ok && committed.stdout) {
 			for (const file of splitNul(committed.stdout)) changed.add(file);
 		}

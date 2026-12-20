@@ -10,6 +10,7 @@ import { execFileSync, } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { findOutOfScopePaths } from "../../src/workflow/brief.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 
 it("worktree: a non-git repo / a single writer falls back to the main directory, only parallel writes get isolation", () => {
@@ -426,6 +427,42 @@ it("worktree: Chinese file names and names with leading/trailing spaces survive 
 		wt.git(record.path, ["commit", "-q", "-m", "delivery"], false);
 		const committed = wt.listChangedFiles(record.path, baseCommitOf(record, "record baseline"));
 		for (const file of expected) expect(committed.includes(file), `the committed receipt should preserve ${JSON.stringify(file)} verbatim: ${JSON.stringify(committed)}`).toBeTruthy();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("worktree: git mv reports both source and destination paths so writeScope cannot be bypassed by rename", () => {
+	const dir = freshRepo("wt-rename-scope");
+	try {
+		mkdirSync(join(dir, "a"), { recursive: true });
+		writeFileSync(join(dir, "a", "secret.ts"), "export const secret = 1;\n");
+		wt.git(dir, ["add", "-A"], false);
+		wt.git(dir, ["commit", "-q", "-m", "rename fixture"], false);
+
+		const record = wt.createWorktree({ root: dir, taskId: "t-rename-scope" });
+		mkdirSync(join(record.path, "b"), { recursive: true });
+		wt.git(record.path, ["mv", "a/secret.ts", "b/mine.ts"], false);
+
+		const listed = wt.listChangedFiles(record.path);
+		expect(listed.includes("a/secret.ts"), `git mv must report the removed source path: ${JSON.stringify(listed)}`).toBeTruthy();
+		expect(listed.includes("b/mine.ts"), `git mv must report the added destination path: ${JSON.stringify(listed)}`).toBeTruthy();
+
+		const outOfScope = findOutOfScopePaths(listed, ["b/mine.ts"]);
+		expect(outOfScope.includes("a/secret.ts"), `writeScope validation must reject the out-of-scope source path: ${JSON.stringify(outOfScope)}`).toBeTruthy();
+		expect(!outOfScope.includes("b/mine.ts"), `the in-scope destination path must pass: ${JSON.stringify(outOfScope)}`).toBeTruthy();
+
+		wt.git(record.path, ["commit", "-q", "-m", "rename"], false);
+		const committed = wt.listChangedFiles(record.path, baseCommitOf(record, "record baseline"));
+		expect(committed.includes("a/secret.ts") && committed.includes("b/mine.ts"), `committed git mv must also report both paths: ${JSON.stringify(committed)}`).toBeTruthy();
+
+		const before = wt.snapshotWorkingTree(dir);
+		if (!before) throw new Error("snapshotWorkingTree should succeed in the fixture repo");
+		mkdirSync(join(dir, "b"), { recursive: true });
+		wt.git(dir, ["mv", "a/secret.ts", "b/mine.ts"], false);
+		wt.git(dir, ["commit", "-q", "-m", "main rename"], false);
+		const snapshotChanged = wt.diffWorkingTreeSnapshot(dir, before);
+		expect(snapshotChanged.includes("a/secret.ts") && snapshotChanged.includes("b/mine.ts"), `committed main-directory git mv must also report both paths: ${JSON.stringify(snapshotChanged)}`).toBeTruthy();
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
