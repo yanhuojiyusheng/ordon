@@ -802,3 +802,61 @@ describe("worktree-guard: short-option clusters and implicit foreign outputs", (
 		}
 	});
 });
+
+describe("worktree-guard: GNU long-option prefix abbreviations", () => {
+	it("blocks sort/tar/wget/gpg foreign writes through unambiguous GNU long-option prefixes", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`sort --o "${repo}/src/a.ts" in.txt`,
+			`sort --o="${repo}/src/a.ts" in.txt`,
+			`cd "${repo}" && sort --o out.txt`,
+			`tar --cr -f "${repo}/evil.tar" .`,
+			`tar --cre --file "${repo}/evil.tar" .`,
+			`tar --ap -f "${repo}/evil.tar" .`,
+			`tar --upd -f "${repo}/evil.tar" .`,
+			`tar --cat -f "${repo}/evil.tar" .`,
+			`tar --conc -f "${repo}/evil.tar" .`,
+			`tar --cr -f local.tar --di "${repo}" .`,
+			`tar --file="${repo}/evil.tar" --append .`,
+			`wget --output-d="${repo}/src/a.ts" https://example.com`,
+			`wget --output-do=${repo}/src/a.ts https://example.com`,
+			`wget --directory-p="${repo}" https://example.com`,
+			`wget --di="${repo}" https://example.com`,
+			`gpg --out="${repo}/src/a.ts" --symmetric x`,
+			`gpg --ou "${repo}/src/a.ts" --symmetric x`,
+			`gpg --det "${repo}/doc.txt"`,
+			`gpg --sym "${repo}/doc.txt"`,
+			`gpg --cl "${repo}/doc.txt"`,
+			`gpg2 --out="${repo}/src/a.ts" --encrypt -r bob x`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected GNU prefix foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"sort --o out.ts in.txt",
+			"sort --output out.ts in.txt",
+			"tar --check-device -cf local.tar .",
+			"tar --cr -f local.tar .",
+			"tar --cr --di local .",
+			`tar --check-device -tf local.tar`,
+			"wget --output-d=out.html https://example.com",
+			"wget --di=local https://example.com",
+			"gpg --out=out.gpg --symmetric x",
+			`gpg --det -o out.sig "${repo}/doc.txt"`,
+			"gpg --verify sig file",
+			"gpg --list-keys",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected local/read-only GNU prefix command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

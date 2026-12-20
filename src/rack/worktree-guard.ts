@@ -2480,12 +2480,16 @@ function matchShortDirOption(arg: string, cmd: "copy" | "patch"): DirOptionMatch
 	return { matched: false };
 }
 
-function matchLongDirOption(arg: string, canonical: string, minPrefixLength: number): DirOptionMatch {
+function matchLongOptionPrefixName(name: string, canonical: string, minPrefixLength: number): boolean {
+	// GNU getopt accepts unambiguous prefixes; minPrefixLength excludes ambiguous ones (`--d` for patch).
+	return name.length >= minPrefixLength && canonical.startsWith(name);
+}
+
+function matchLongOptionPrefix(arg: string, canonical: string, minPrefixLength: number): DirOptionMatch {
 	if (!arg.startsWith("--")) return { matched: false };
 	const eq = arg.indexOf("=");
 	const name = eq >= 0 ? arg.slice(0, eq) : arg;
-	// GNU getopt accepts unambiguous prefixes; minPrefixLength excludes ambiguous ones (`--d` for patch).
-	if (name.length < minPrefixLength || !canonical.startsWith(name)) return { matched: false };
+	if (!matchLongOptionPrefixName(name, canonical, minPrefixLength)) return { matched: false };
 	return eq >= 0 ? { matched: true, value: arg.slice(eq + 1) } : { matched: true, takesNext: true };
 }
 
@@ -2502,8 +2506,8 @@ function checkDirOption(
 	const opt = short.matched
 		? short
 		: cmd === "copy"
-			? matchLongDirOption(arg, "--target-directory", 3) // `--t` is unambiguous for cp/mv/install/ln
-			: matchLongDirOption(arg, "--directory", 4); // `--di` disambiguates from patch `--dry-run`
+			? matchLongOptionPrefix(arg, "--target-directory", 3) // `--t` is unambiguous for cp/mv/install/ln
+			: matchLongOptionPrefix(arg, "--directory", 4); // `--di` disambiguates from patch `--dry-run`
 	if (!opt.matched) return { matched: false, consumedNext: false, foreign: false };
 	if (opt.skipsNext) {
 		return { matched: true, consumedNext: nextArg !== undefined, foreign: false };
@@ -3759,7 +3763,7 @@ function parseSedPerlArgs(
 			const sedInPlace =
 				arg === "--in-place" ||
 				arg.startsWith("--in-place=") ||
-				(cmd === "sed" && matchLongDirOption(arg, "--in-place", 3).matched);
+				(cmd === "sed" && matchLongOptionPrefix(arg, "--in-place", 3).matched);
 			if (sedInPlace) inPlace = true;
 			if (cmd === "sed" && arg === "--expression") {
 				programProvided = true;
@@ -4008,6 +4012,7 @@ function resolveOptionTarget(
 interface CommandOptionSpec {
 	shortValueChars: ReadonlySet<string>;
 	longValueOpts?: ReadonlySet<string>;
+	resolveLongOption?: (name: string) => string | undefined;
 }
 
 interface ParsedOptionOccurrence {
@@ -4080,6 +4085,7 @@ const GPG_OPTION_SPEC: CommandOptionSpec = {
 		"--default-recipient",
 		"--trust-model",
 	]),
+	resolveLongOption: resolveGpgLongOption,
 };
 const YQ_OPTION_SPEC: CommandOptionSpec = {
 	shortValueChars: new Set(["B", "I", "l", "o", "p"]),
@@ -4102,6 +4108,58 @@ const GPG_IMPLICIT_OUTPUT_LONG_FLAGS = new Set([
 	"--encrypt",
 	"--symmetric",
 ]);
+const GPG_LONG_OPTION_PREFIX_MIN = new Map<string, number>([
+	["--output", 4],
+	["--options", 5],
+	["--log-file", 7],
+	["--default-key", 13],
+	["--encrypt-to", 12],
+	["--group", 4],
+	["--recipient", 11],
+	["--recipient-file", 12],
+	["--hidden-recipient", 18],
+	["--hidden-recipient-file", 19],
+	["--local-user", 7],
+	["--sender", 7],
+	["--homedir", 5],
+	["--keyring", 6],
+	["--secret-keyring", 5],
+	["--trustdb-name", 8],
+	["--keyserver", 11],
+	["--keyserver-options", 12],
+	["--passphrase", 12],
+	["--passphrase-file", 15],
+	["--passphrase-fd", 15],
+	["--pinentry-mode", 4],
+	["--status-fd", 11],
+	["--comment", 7],
+	["--compress-algo", 12],
+	["--compress-level", 12],
+	["--cipher-algo", 4],
+	["--digest-algo", 5],
+	["--cert-digest-algo", 8],
+	["--s2k-cipher-algo", 8],
+	["--s2k-digest-algo", 7],
+	["--s2k-mode", 7],
+	["--s2k-count", 8],
+	["--set-filename", 11],
+	["--default-recipient", 19],
+	["--trust-model", 8],
+	["--detach-sign", 5],
+	["--sign", 6],
+	["--clearsign", 4],
+	["--clear-sign", 4],
+	["--encrypt", 9],
+	["--symmetric", 4],
+]);
+
+function resolveGpgLongOption(name: string): string | undefined {
+	for (const [canonical, minPrefixLength] of GPG_LONG_OPTION_PREFIX_MIN) {
+		if (matchLongOptionPrefixName(name, canonical, minPrefixLength)) return canonical;
+	}
+	return undefined;
+}
+
 const OPENSSL_WRITE_FILE_OPTIONS = new Set(["-out", "-keyout", "-CAserial"]);
 
 function parseCommandArgs(
@@ -4122,29 +4180,30 @@ function parseCommandArgs(
 		if (!endOpts && arg.startsWith("--") && arg.length > 2) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			const canonicalName = spec.resolveLongOption?.(name) ?? name;
 			if (eq >= 0) {
 				options.push({
 					kind: "long",
-					name,
+					name: canonicalName,
 					value: resolveOptionTarget(raw?.[i], arg, ctx, eq + 1),
 				});
 				continue;
 			}
-			if (spec.longValueOpts?.has(name)) {
+			if (spec.longValueOpts?.has(canonicalName)) {
 				const next = rest[i + 1];
 				if (next !== undefined) {
 					options.push({
 						kind: "long",
-						name,
+						name: canonicalName,
 						value: resolveOptionTarget(raw?.[i + 1], next, ctx, 0),
 					});
 					i += 1;
 				} else {
-					options.push({ kind: "long", name });
+					options.push({ kind: "long", name: canonicalName });
 				}
 				continue;
 			}
-			options.push({ kind: "long", name });
+			options.push({ kind: "long", name: canonicalName });
 			continue;
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
@@ -4620,20 +4679,19 @@ function wgetOutputTargets(
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (arg === "--") break;
-		if (arg === "--output-document" || arg === "--directory-prefix") {
-			const next = rest[i + 1];
-			if (next !== undefined) {
-				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
-				i += 1;
+		const outputDocument = matchLongOptionPrefix(arg, "--output-document", 10);
+		const directoryPrefix = matchLongOptionPrefix(arg, "--directory-prefix", 4);
+		const wgetOption = outputDocument.matched ? outputDocument : directoryPrefix;
+		if (wgetOption.matched) {
+			if (wgetOption.takesNext) {
+				const next = rest[i + 1];
+				if (next !== undefined) {
+					targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
+					i += 1;
+				}
+			} else if (wgetOption.value !== undefined) {
+				targets.push(resolveOptionTarget(raw?.[i], arg, ctx, arg.indexOf("=") + 1));
 			}
-			continue;
-		}
-		if (arg.startsWith("--output-document=")) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output-document=".length));
-			continue;
-		}
-		if (arg.startsWith("--directory-prefix=")) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--directory-prefix=".length));
 			continue;
 		}
 		if (arg.startsWith("--")) continue;
@@ -4807,21 +4865,24 @@ function parseTarArgs(rest: string[]): {
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
-			if (name === "--list") list = true;
-			else if (name === "--extract" || name === "--get") {
+			if (matchLongOptionPrefix(arg, "--list", 6).matched) list = true;
+			else if (
+				matchLongOptionPrefix(arg, "--extract", 5).matched ||
+				matchLongOptionPrefix(arg, "--get", 4).matched
+			) {
 				writeMode = true;
 			} else if (
-				name === "--create" ||
-				name === "--append" ||
-				name === "--update" ||
-				name === "--concatenate" ||
-				name === "--catenate" ||
-				name === "--delete"
+				matchLongOptionPrefix(arg, "--create", 4).matched ||
+				matchLongOptionPrefix(arg, "--append", 4).matched ||
+				matchLongOptionPrefix(arg, "--update", 4).matched ||
+				matchLongOptionPrefix(arg, "--concatenate", 6).matched ||
+				matchLongOptionPrefix(arg, "--catenate", 4).matched ||
+				matchLongOptionPrefix(arg, "--delete", 6).matched
 			) {
 				writeMode = true;
 				archiveWriteMode = true;
 			}
-			const dirOpt = matchLongDirOption(arg, "--directory", 5);
+			const dirOpt = matchLongOptionPrefix(arg, "--directory", 4);
 			if (dirOpt.matched) {
 				if (dirOpt.takesNext) {
 					if (i + 1 < rest.length) dirTargets.push(rest[++i]!);
@@ -4830,9 +4891,13 @@ function parseTarArgs(rest: string[]): {
 				}
 				continue;
 			}
-			if (name === "--file") {
-				if (eq >= 0) fileTargets.push(arg.slice(eq + 1));
-				else if (i + 1 < rest.length) fileTargets.push(rest[++i]!);
+			const fileOpt = matchLongOptionPrefix(arg, "--file", 4);
+			if (fileOpt.matched) {
+				if (fileOpt.takesNext) {
+					if (i + 1 < rest.length) fileTargets.push(rest[++i]!);
+				} else if (fileOpt.value !== undefined) {
+					fileTargets.push(fileOpt.value);
+				}
 				continue;
 			}
 			if (eq < 0 && TAR_LONG_OPTS_WITH_ARG.has(name) && i + 1 < rest.length) i++;
@@ -5025,7 +5090,7 @@ function parseSortOutputTargets(rest: string[]): string[] {
 			continue;
 		}
 		if (arg.startsWith("--")) {
-			const outputOpt = matchLongDirOption(arg, "--output", 4);
+			const outputOpt = matchLongOptionPrefix(arg, "--output", 3);
 			if (outputOpt.matched) {
 				if (outputOpt.takesNext) {
 					if (i + 1 < rest.length) targets.push(rest[++i]!);
@@ -5189,7 +5254,7 @@ function parseAwkArgs(rest: string[]): ParsedAwkArgs {
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
-			const includeOpt = matchLongDirOption(arg, "--include", 3);
+			const includeOpt = matchLongOptionPrefix(arg, "--include", 3);
 			if (includeOpt.matched) {
 				let value: string | undefined = includeOpt.value;
 				if (includeOpt.takesNext && i + 1 < rest.length) value = rest[++i];
