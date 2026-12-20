@@ -906,7 +906,17 @@ it("cache optimization: entering boss mode syncs codemode and injects it via a s
 		},
 	};
 	const fakeRuntime = { focus: undefined, tracker: { get: () => undefined } };
-	const ui = new StewardUI(fakePi as unknown as ConstructorParameters<typeof StewardUI>[0], fakeRuntime as unknown as ConstructorParameters<typeof StewardUI>[1], () => undefined, ((inMode: boolean) => {
+	const fakeCtx = {
+		mode: "tui",
+		ui: {
+			getEditorComponent: () => undefined,
+			setEditorComponent: () => {},
+			setWidget: () => {},
+			notify: () => {},
+			theme: {},
+		},
+	};
+	const ui = new StewardUI(fakePi as unknown as ConstructorParameters<typeof StewardUI>[0], fakeRuntime as unknown as ConstructorParameters<typeof StewardUI>[1], (() => fakeCtx) as unknown as ConstructorParameters<typeof StewardUI>[2], ((inMode: boolean) => {
 		if (inMode && !activeTools.includes("codemode")) fakePi.setActiveTools([...activeTools, "codemode"]);
 		if (!inMode && activeTools.includes("codemode")) fakePi.setActiveTools(activeTools.filter((n) => n !== "codemode"));
 	}) as unknown as ConstructorParameters<typeof StewardUI>[3]);

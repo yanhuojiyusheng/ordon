@@ -176,9 +176,9 @@ export class StewardUI {
 	/** Enter steward mode. When `task` is non-empty it is also sent to boss as the first instruction. */
 	enter(task?: string): void {
 		if (!this.active) {
+			if (!this.apply()) return;
 			this.active = true;
 			this.onModeChange?.(true);
-			this.apply();
 		}
 		this.refresh();
 		if (task) this.pi.sendUserMessage(messageFrom("user", task));
@@ -277,9 +277,9 @@ export class StewardUI {
 	/** Re-attach the panel (after exiting: `/steward attach`, or `--set-mode`). */
 	attach(): void {
 		if (!this.active) {
+			if (!this.apply()) return;
 			this.active = true;
 			this.onModeChange?.(true);
-			this.apply();
 		}
 		this.refresh();
 	}
@@ -308,12 +308,12 @@ export class StewardUI {
 		}, wait);
 	}
 
-	private apply(): void {
+	private apply(): boolean {
 		const ctx = this.getCtx();
-		if (!ctx) return;
+		if (!ctx) return false;
 		if (ctx.mode !== "tui") {
 			ctx.ui.notify(pickLang(langOf(this.runtime), TEXT.needTui), "warning");
-			return;
+			return false;
 		}
 
 		this.previousEditor = ctx.ui.getEditorComponent();
@@ -349,6 +349,7 @@ export class StewardUI {
 			},
 			{ placement: "aboveEditor" },
 		);
+		return true;
 	}
 }
 
