@@ -618,8 +618,8 @@ it("notes injection truncation: task notes + project notes cap at 800 chars with
 		],
 	});
 	expect(
-		base.state.includes("Task notes (t-1):") && base.state.includes("get_task({ taskId }) / read "),
-		`truncated combined [NOTES] must point to both get_task and read:\n${base.state}`,
+		base.state.includes("Task notes (t-1):") && base.state.includes("get_wf({ wfId }) / read "),
+		`truncated combined [NOTES] must point to both get_wf and read:\n${base.state}`,
 	).toBeTruthy();
 
 	// Prepending a fresh task note changes the head inside the 800-char window and invalidates scope.
