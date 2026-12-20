@@ -14,8 +14,10 @@ import { describe, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
-import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
+import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
+import { readPendingWorktreeMergeMarker } from "../../src/workflow/task-history.ts";
+import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -396,5 +398,38 @@ describe("finish_wf step taskId guard", () => {
 		expect(wf.nodes.step!.state).toBe("running");
 
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("clears pending-worktree-merges markers and workflow verification ledger when finish_wf merges and archives", async () => {
+		const h = makeHarness("steward-finish-wf-cleanup-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		writeFileSync(join(wt.path, "a.ts"), "export const a = 42;\n", "utf8");
+		recordTaskVerification(h.paths, wfId, {
+			command: "pnpm unit",
+			relCwd: ".",
+			fingerprint: "fp-1",
+			ok: true,
+			exitCode: 0,
+			durationMs: 10,
+			source: "worker",
+			actor: "w1",
+		});
+		const stepTaskId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("w1", stepTaskId, "Updated a.ts").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"awaiting settlement",
+		);
+
+		const merged = await h.rt.finishWf("boss", { wfId, merge: true });
+		expect(merged.ok, merged.message).toBe(true);
+		expect(readPendingWorktreeMergeMarker(h.paths, wfId)).toBeUndefined();
+		expect(readTaskVerification(h.paths, wfId).entries).toEqual([]);
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("completed");
 	});
 });

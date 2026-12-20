@@ -80,8 +80,9 @@ import type {
 	TalkResult,
 	UpdateTaskResult,
 } from "./runtime-types.js";
-import { readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
+import { clearPendingWorktreeMergeMarker, readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
+import { clearTaskVerification } from "./verification-store.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
 	hasChanges,
@@ -910,6 +911,13 @@ function archiveWorkflow(
 			markDirty();
 		}
 	});
+	// Clean up per-workflow merge/verification artifacts once the workflow is durably archived.
+	clearPendingWorktreeMergeMarker(host.paths, wf.id);
+	clearTaskVerification(host.paths, wf.id);
+	if (wf.worktreeId && wf.worktreeId !== wf.id) {
+		clearPendingWorktreeMergeMarker(host.paths, wf.worktreeId);
+		clearTaskVerification(host.paths, wf.worktreeId);
+	}
 }
 
 // ---------------------------------------------------------------------------
