@@ -3303,6 +3303,7 @@ function tokensMutateForeignFiles(
 			isForeignRepoPath(output.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
 		);
 	}
+	if (cmd === "printf") return printfAssignsDangerousVar(rest, raw, ctx);
 	if (cmd === "iconv" || cmd === "shuf") {
 		const spec = cmd === "iconv" ? ICONV_OPTION_SPEC : SHUF_OPTION_SPEC;
 		for (const target of simpleOutputOptionTargets(rest, raw, ctx, spec)) {
@@ -6277,7 +6278,57 @@ function awkProgramMutatesForeignPath(
 	return false;
 }
 
-function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
+function printfVarNameLooksDangerous(
+	rawWord: ShellWord | undefined,
+	fallback: string,
+	ctx: ShellVarContext | undefined,
+): boolean {
+	if (rawWord?.expanded || (rawWord?.expansions?.length ?? 0) > 0) return true;
+	const resolved = resolveWordText(rawWord, fallback, ctx);
+	if (resolved === undefined) return true;
+	for (const candidate of [fallback, rawWord?.text ?? "", resolved]) {
+		if (!candidate) continue;
+		if (candidate.includes(UNRESOLVED_PATH)) return true;
+		if (candidate.includes("[") || candidate.includes("$") || candidate.includes("`")) return true;
+		if (candidate.startsWith("GIT_")) return true;
+	}
+	return false;
+}
+
+/** `printf -v 'a[$(...)]'` evaluates variable-name subscripts as arithmetic; refuse `-v` with risky names. */
+function printfAssignsDangerousVar(
+	rest: readonly string[],
+	raw?: readonly ShellWord[],
+	ctx?: ShellVarContext,
+): boolean {
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-" || arg.startsWith("--")) continue;
+		const vIndex = arg.indexOf("v", 1);
+		if (vIndex < 0) continue;
+		if (raw?.[i]?.expanded || (raw?.[i]?.expansions?.length ?? 0) > 0) return true;
+		const attached = arg.slice(vIndex + 1);
+		if (attached.length > 0) {
+			if (printfVarNameLooksDangerous(raw?.[i], attached, ctx)) return true;
+			continue;
+		}
+		const next = rest[i + 1];
+		if (next !== undefined) {
+			if (printfVarNameLooksDangerous(raw?.[i + 1], next, ctx)) return true;
+			i += 1;
+		}
+	}
+	return false;
+}
+
+function isForeignCwdReadOnlyCmd(
+	cmd: string,
+	rest: string[],
+	raw?: readonly ShellWord[],
+	ctx?: ShellVarContext,
+): boolean {
+	if (cmd === "printf") return !printfAssignsDangerousVar(rest, raw, ctx);
 	if (cmd === "less" || cmd === "more") return parseLessMoreLogTargets(rest).length === 0;
 	if (cmd === "sort") {
 		const danger = parseSortDangerTargets(rest);
@@ -6467,7 +6518,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 				if (hasUnknownCwdWriteRedirect(segment, effectiveRest, effectiveRaw, ctx)) return true;
 				if (effectiveCmd === "git" || effectiveCmd === "git.exe")
 					return !isReadOnlyGitCommandForUnknownCwd(effectiveRest, effectiveRaw, ctx);
-				return !isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest);
+				return !isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest, effectiveRaw, ctx);
 			}
 			const detect = (
 				innerCmd: string,
@@ -6529,11 +6580,11 @@ function containsCrossWorktreeWriteCommandWithContext(
 				if (
 					effectiveCmd !== "git" &&
 					effectiveCmd !== "git.exe" &&
-					!isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest)
+					!isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest, effectiveRaw, ctx)
 				)
 					return true;
 			}
-			if (isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest)) return false;
+			if (isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest, effectiveRaw, ctx)) return false;
 			return scanLauncherWordStarts(effectiveCmd, effectiveRest, effectiveRaw, cwd, depth, detect, true);
 		},
 		initialCwd ?? baseCwd,

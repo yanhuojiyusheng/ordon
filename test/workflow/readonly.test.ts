@@ -102,3 +102,23 @@ it("rejects less/more long-option prefixes that log output", () => {
 	expect(isReadOnlyCommand("less README.md")).toBe(true);
 	expect(isReadOnlyCommand("more README.md")).toBe(true);
 });
+
+it("rejects printf -v variable assignments while allowing plain printf", () => {
+	for (const command of [
+		"printf -v 'a[$(touch /tmp/steward-pwn)]' x",
+		"printf -v 'a[$(git push origin main)]' x",
+		"printf -va'[$(git push)]' x",
+		'printf -v "a[`git push`]" x',
+		"printf -v GIT_CONFIG_COUNT 1",
+		"printf -vout '%s' hi",
+		"printf -x -v 'a[$(echo hi)]' x",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+	for (const command of [
+		"printf '%s\\n' hello",
+		"printf '%s\\n' 'a[$(echo hi)]'",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(true);
+	}
+});

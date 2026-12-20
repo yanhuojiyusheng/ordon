@@ -1272,3 +1272,24 @@ it("guard blocks git transport push commands send-pack and http-push", () => {
 		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
 	}
 });
+
+it("guard blocks dangerous printf -v variable names and GIT_* assignments", () => {
+	for (const command of [
+		"printf -v 'a[$(touch /tmp/steward-pwn)]' x",
+		"printf -v 'a[$(git push origin main)]' x",
+		"printf -va'[$(git push)]' x",
+		'printf -v "a[`git push`]" x',
+		"printf -v GIT_CONFIG_COUNT 1",
+		"printf -v GIT_SSH_COMMAND 'touch /tmp/x' x",
+		'printf -v "a[$VAR]" x',
+	]) {
+		expect(containsGitPushCommand(command), `must block printf: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"printf '%s\\n' hello",
+		"printf -v out '%s' hello",
+		"printf '%s\\n' 'a[$(echo hi)]'",
+	]) {
+		expect(containsGitPushCommand(command), `must allow printf: ${command}`).toBe(false);
+	}
+});

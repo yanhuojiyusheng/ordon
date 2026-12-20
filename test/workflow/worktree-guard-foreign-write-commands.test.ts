@@ -1381,3 +1381,36 @@ describe("worktree-guard: command execution, temp-dir, and log-file options", ()
 		}
 	});
 });
+
+describe("worktree-guard: printf -v arithmetic-subscript bypass", () => {
+	it("blocks printf -v with risky variable names while allowing plain printf", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`printf -v 'a[$(touch "${repo}/pwn")]' x`,
+			"printf -v 'a[$(git push origin main)]' x",
+			"printf -va'[$(git push)]' x",
+			'printf -v "a[`git push`]" x',
+			"printf -v GIT_CONFIG_COUNT 1",
+			`cd "${repo}" && printf -v 'a[$(touch pwn)]' x`,
+			"cd $UNKNOWN && printf -v 'a[$(touch pwn)]' x",
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected printf cross-worktree write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+		const allowed = [
+			"printf '%s\\n' hello",
+			"printf -v out '%s' hello",
+			"printf '%s\\n' 'a[$(echo hi)]'",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe printf allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

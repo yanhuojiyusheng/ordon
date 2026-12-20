@@ -304,6 +304,16 @@ function hasShortFlag(token: string, flagChar: string): boolean {
 	return token.startsWith("-") && !token.startsWith("--") && token.length >= 2 && token.slice(1).includes(flagChar);
 }
 
+/* `printf -v 'a[$(...)]'` evaluates array subscripts as arithmetic, so every short-option spelling of `-v` before `--` is refused. */
+function printfUsesVarOption(args: readonly string[]): boolean {
+	for (const arg of args) {
+		if (arg === "--") break;
+		if (arg.startsWith("--") || arg === "-") continue;
+		if (hasShortFlag(arg, "v")) return true;
+	}
+	return false;
+}
+
 /* The canonical `sort` long options that write files or run programs. */
 const SORT_WRITE_OPTIONS = ["--output", "--compress-program", "--temporary-directory"];
 
@@ -596,6 +606,7 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
  // Letting `sed` / `awk` through would mean letting through arbitrary file writes and command execution (`sed w out`, `sed 1e cmd`,
  // `awk system()`): audits broke through this gate with exactly those three, so the whole category is refused.
 	if (cmd === "sed" || cmd === "awk") return false;
+	if (cmd === "printf" && printfUsesVarOption(args)) return false;
  // These "query tools" all have switches that can execute commands or write files, so each is named and closed (all arguments are already unquoted/unescaped):
 	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`
  // - `fd`: `-x` / `-X` (including attached short clusters) / `--exec` / `--exec-batch`

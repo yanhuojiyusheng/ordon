@@ -887,6 +887,38 @@ function isDynamicToken(token: string): boolean {
 	);
 }
 
+/** `printf -v 'a[$(...)]'` treats the variable-name subscript as shell arithmetic; any dynamic or subscript spelling fails closed. */
+function printfVarNameLooksDangerous(rawToken: string): boolean {
+	if (isDynamicToken(rawToken) || /[\u0001-\u0003]/.test(rawToken)) return true;
+	const name = stripVarMarks(rawToken);
+	if (/[\[\$`]/.test(name)) return true;
+	return name.startsWith("GIT_");
+}
+
+/** Inspect `printf` short options before `--` for `-v` / `-vNAME`; `GIT_*` assignments and dynamic/subscript names block. */
+function printfAssignsDangerousGitVar(args: readonly string[]): boolean {
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i]!;
+		const token = stripVarMarks(raw);
+		if (token === "--") break;
+		if (!token.startsWith("-") || token === "-" || token.startsWith("--")) continue;
+		const vIndex = token.indexOf("v", 1);
+		if (vIndex < 0) continue;
+		if (isDynamicToken(raw) || /[\u0001-\u0003]/.test(raw)) return true;
+		const attached = token.slice(vIndex + 1);
+		if (attached.length > 0) {
+			if (printfVarNameLooksDangerous(raw) || printfVarNameLooksDangerous(attached)) return true;
+			continue;
+		}
+		const next = args[i + 1];
+		if (next !== undefined) {
+			if (printfVarNameLooksDangerous(next)) return true;
+			i += 1;
+		}
+	}
+	return false;
+}
+
 function parseEnvAssignment(token: string): ParsedEnvAssignment | undefined {
 	const match = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(stripVarMarks(token));
 	if (!match) return undefined;
@@ -2138,6 +2170,7 @@ function tokensRunGitPush(
 		return false;
 	}
 	const commandHead = commandBasename(commandWord);
+	if (commandHead === "printf") return printfAssignsDangerousGitVar(tokens.slice(i + 1));
 	if (commandHead === "git-send-pack" || commandHead === "git-http-push" || commandHead === "git-push") return true;
 	if (commandHead === "git") {
 		if (aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) return true;
