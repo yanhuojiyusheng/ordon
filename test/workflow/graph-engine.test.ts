@@ -16,7 +16,7 @@ import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import { readPendingWorktreeMergeMarker } from "../../src/workflow/task-history.ts";
+import { readPendingWorktreeMergeMarker, readTaskHistory } from "../../src/workflow/task-history.ts";
 import { readTaskVerification, recordTaskVerification } from "../../src/workflow/verification-store.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -101,10 +101,17 @@ function makeHarness(
 	rt.pool.setMemberDir = async () => {};
 	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
 	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
-	rt.pool.runTask = async (member: string, prompt: string) => {
+	rt.pool.runTask = async (member: string, prompt: string, _timeoutMs?: number, signal?: AbortSignal) => {
 		runPrompts.push({ member, prompt });
 		return await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
-			gates.set(member, resolve);
+			const gate = (outcome: { status: "done" | "failed"; text: string }) => {
+				if (gates.get(member) === gate) gates.delete(member);
+				resolve(outcome);
+			};
+			gates.set(member, gate);
+			const onAbort = () => gate({ status: "failed", text: "aborted" });
+			if (signal?.aborted) onAbort();
+			else signal?.addEventListener("abort", onAbort, { once: true });
 		});
 	};
 
@@ -698,5 +705,97 @@ describe("loop re-entry preserves outer cycle bounds", () => {
 		await waitFor(() => wf()?.status === "blocked", 10_000, "outer loop limit blocked");
 		expect(wf()!.nodes.pre!.state).toBe("blocked");
 		expect(wf()!.nodes.pre!.blockReason).toContain("loop limit reached on pre -> fix (2/2)");
+	});
+
+	it("cancels in-flight loop-body agent tasks on re-entry and ignores stale callbacks", async () => {
+		const h = makeHarness("steward-graph-loop-reentry-cancel-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+			{ name: "r1", codename: "Cid", role: "reviewer" },
+			{ name: "r2", codename: "Dan", role: "reviewer" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				a: { target: "w1", goal: "Write a.ts", writeScope: ["a.ts"] },
+				x: { target: "w2", goal: "Write b.ts", writeScope: ["b.ts"] },
+				y: { target: "r1", goal: "Review inner loop" },
+				v: { target: "r2", goal: "Review outer loop" },
+			},
+			edges: ["a -> x", "x -> y", "x -> v", "y -> x (fail, max=5)", "v -> a (fail, max=5)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+		const w2Runs = () => h.runPrompts.filter((p) => p.member === "w2").length;
+
+		await h.waitForMemberRunning("w1");
+		const aTask1 = wf()!.nodes.a!.taskId!;
+		expect(h.deliverAs("w1", aTask1, "a1 done").ok).toBe(true);
+		await h.waitForMemberRunning("w2");
+		const xTask1 = wf()!.nodes.x!.taskId!;
+		// Delivering x activates both reviewers at once.
+		expect(h.deliverAs("w2", xTask1, "x1 done").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+
+		// Inner y -> x (fail) re-enters the inner loop: second x task starts while v is still running.
+		const yTask1 = wf()!.nodes.y!.taskId!;
+		expect(h.deliverAs("r1", yTask1, "y1 fail", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => w2Runs() === 2 && Boolean(wf()?.nodes.x?.taskId), 10_000, "second x task running");
+		const xTask2 = wf()!.nodes.x!.taskId!;
+		expect(xTask2).not.toBe(xTask1);
+
+		// Outer v -> a (fail) re-enters the outer loop while x's second task is still running.
+		const vTask1 = wf()!.nodes.v!.taskId!;
+		expect(h.deliverAs("r2", vTask1, "v1 fail", { verdict: "fail" }).ok).toBe(true);
+		await waitFor(() => h.runPrompts.filter((p) => p.member === "w1").length === 2, 10_000, "second a task running");
+
+		// Old x task was cancelled before the new a task dispatched, and its node binding is cleared.
+		const staleHistory = readTaskHistory(h.paths, 1000).find((r) => r.taskId === xTask2);
+		expect(staleHistory?.outcome).toBe("cancelled");
+		expect(h.rt.assignedTasks.has(xTask2)).toBe(false);
+		const xWaiting = wf()!.nodes.x!;
+		expect(xWaiting.state).toBe("waiting");
+		expect(xWaiting.taskId).toBeUndefined();
+		expect(xWaiting.historyTaskIds).toContain(xTask2);
+		expect(w2Runs()).toBe(2);
+
+		// Late deliver/settled callbacks from the cancelled task must not mutate or advance the reset node.
+		const summaryBefore = xWaiting.outputSummary;
+		const w2 = h.rt.reload().members.w2!;
+		const staleDeliver = h.rt.onWorkflowTaskDelivered({
+			taskId: xTask2,
+			workflowId: wfId,
+			workflowNodeId: "x",
+			sender: w2,
+			senderLabel: "Bob",
+			deliverableVersion: 1,
+			summary: "stale x2 deliver",
+			body: "stale x2 deliver",
+			explicitVerdict: "pass",
+		});
+		expect(staleDeliver.suppressDefaultReceipt).toBe(false);
+		h.rt.onWorkflowTaskSettled(xTask2, "done");
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		expect(wf()!.nodes.x!.state).toBe("waiting");
+		expect(wf()!.nodes.x!.taskId).toBeUndefined();
+		expect(wf()!.nodes.x!.outputSummary).toBe(summaryBefore);
+		expect(w2Runs()).toBe(2);
+
+		// New a task finishes after re-entry and re-dispatches x exactly once with a fresh task.
+		const aTask2 = wf()!.nodes.a!.taskId!;
+		expect(h.deliverAs("w1", aTask2, "a2 done").ok).toBe(true);
+		await waitFor(() => w2Runs() === 3 && wf()?.nodes.x?.state === "running", 10_000, "third x task running");
+		const xTask3 = wf()!.nodes.x!.taskId!;
+		expect(xTask3).not.toBe(xTask2);
+		expect(wf()!.nodes.x!.historyTaskIds).toContain(xTask2);
+
+		// The fresh x task advances normally after re-entry.
+		expect(h.deliverAs("w2", xTask3, "x3 done").ok).toBe(true);
+		await h.waitForMemberRunning("r1");
+		await h.waitForMemberRunning("r2");
+		expect(h.deliverAs("r1", wf()!.nodes.y!.taskId!, "y2 pass", { verdict: "pass" }).ok).toBe(true);
+		expect(h.deliverAs("r2", wf()!.nodes.v!.taskId!, "v2 pass", { verdict: "pass" }).ok).toBe(true);
+		await waitFor(() => wf()?.status === "awaiting_settlement", 10_000, "workflow awaiting settlement");
 	});
 });

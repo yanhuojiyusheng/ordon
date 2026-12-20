@@ -209,10 +209,11 @@ interface Effects {
 	dispatch: Array<{ nodeId: string; feedback?: string }>;
 	runs: string[];
 	abortRuns: string[];
+	cancelTasks: Array<{ nodeId: string; taskId: string }>;
 	blocked: Array<{ nodeId: string; reason: string }>;
 }
 
-const newEffects = (): Effects => ({ dispatch: [], runs: [], abortRuns: [], blocked: [] });
+const newEffects = (): Effects => ({ dispatch: [], runs: [], abortRuns: [], cancelTasks: [], blocked: [] });
 
 interface EngineCtx {
 	host: RuntimeHost;
@@ -464,6 +465,12 @@ function reenterLoop(
 		if (n.state === "running" && n.kind === "run") {
 			fx.abortRuns.push(id);
 		}
+		if (n.kind === "agent" && n.taskId) {
+			if (n.state === "running") fx.cancelTasks.push({ nodeId: n.id, taskId: n.taskId });
+			n.historyTaskIds = [...(n.historyTaskIds ?? []), n.taskId];
+			delete n.taskId;
+			delete n.assignedMember;
+		}
 		n.state = "waiting";
 		clearRoundOutcome(n);
 		n.updatedAt = ctx.now;
@@ -491,6 +498,9 @@ function reenterLoop(
 	if (!target) return;
 	if (target.state === "running" && target.kind === "run") {
 		fx.abortRuns.push(target.id);
+	}
+	if (target.state === "running" && target.kind === "agent" && target.taskId) {
+		fx.cancelTasks.push({ nodeId: target.id, taskId: target.taskId });
 	}
 	target.state = "waiting";
 	target.enteredVia = back.id;
@@ -1071,6 +1081,30 @@ async function cancelStrandedDispatchTask(
 	}
 }
 
+async function cancelLoopReentryTask(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wfId: string,
+	nodeId: string,
+	taskId: string,
+): Promise<void> {
+	if (!isTaskLive(host, taskId)) return;
+	const wf = readWorkflowLedger(host.paths).workflows[wfId];
+	if (!wf) return;
+	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
+	try {
+		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", { summary });
+		if (res.ok) return;
+	} catch (error) {
+		appendCrashLog({
+			source: "workflow-loop-reentry",
+			cwd: host.cwd,
+			summary: `workflow ${wf.id} node "${nodeId}": failed to cancel in-flight loop-body task ${taskId}`,
+			error,
+		});
+	}
+}
+
 async function dispatchAgent(
 	host: RuntimeHost,
 	hooks: WorkflowEngineHooks,
@@ -1351,6 +1385,9 @@ async function executeEffects(
 	options: { inline?: boolean } = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[] }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
+	for (const item of fx.cancelTasks) {
+		await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId);
+	}
 	for (const id of fx.runs) launchRun(host, hooks, wfId, id);
 	const blocked = [...fx.blocked];
 	const warnings: string[] = [];
@@ -1475,6 +1512,7 @@ export function onWorkflowTaskDeliveredForHost(
 		!nodeBefore ||
 		before.status !== "running" ||
 		nodeBefore.kind !== "agent" ||
+		nodeBefore.historyTaskIds?.includes(input.taskId) ||
 		(nodeBefore.taskId !== undefined && nodeBefore.taskId !== input.taskId)
 	) {
 		return { suppressDefaultReceipt: false };
@@ -1489,7 +1527,13 @@ export function onWorkflowTaskDeliveredForHost(
 	const routed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ledger.workflows[input.workflowId];
 		const node = wf?.nodes[input.workflowNodeId];
-		if (!wf || !node || wf.status !== "running" || (node.taskId !== undefined && node.taskId !== input.taskId)) {
+		if (
+			!wf ||
+			!node ||
+			wf.status !== "running" ||
+			node.historyTaskIds?.includes(input.taskId) ||
+			(node.taskId !== undefined && node.taskId !== input.taskId)
+		) {
 			return "ignore" as const;
 		}
 		node.taskId ??= input.taskId;
