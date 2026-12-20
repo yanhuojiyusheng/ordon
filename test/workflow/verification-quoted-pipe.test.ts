@@ -106,3 +106,53 @@ it("records, reuses, and renders quoted-pipe verification passes", () => {
 	expect(block).toContain("PASS");
 	expect(block).not.toContain("NOT RUN");
 });
+
+it("rejects quoted embedded payloads that hide untrusted verification syntax", () => {
+	for (const command of [
+		"bash -c 'pnpm test || true'",
+		'bash -c "pnpm test || true"',
+		"sh -c 'vitest run || echo ok'",
+		"eval 'pnpm test || true'",
+		"pwsh -Command 'pnpm test; exit 0'",
+		"bash -lc 'pnpm test && true'",
+		"bash -c 'pnpm test' || true",
+		'bash -c "$CMD"',
+		"bash -c '$CMD'",
+		"eval '$CMD'",
+		"node -e 'pnpm test || true'",
+		"node --eval 'pnpm test || true'",
+		"node -p 'pnpm test; exit 0'",
+		'node -e "$CODE"',
+		"python -c 'pnpm test || true'",
+		"python3 -c 'pnpm test; exit 0'",
+		'python3 -c "$CODE"',
+		"ruby -e 'pnpm test || true'",
+		"perl -e 'pnpm test || true'",
+		"php -r 'pnpm test || true'",
+		"pwsh -EncodedCommand AAAA",
+		"pwsh -Command -",
+		"env bash -c 'pnpm test || true'",
+		"sudo -u root bash -c 'pnpm test || true'",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `embedded payload must be rejected: ${command}`).toBe(false);
+	}
+	for (const command of [
+		"pnpm test",
+		"pnpm check",
+		"pnpm exec vitest run test/a.test.ts",
+		'pnpm exec vitest run -t "foo || bar"',
+		"bash -c 'pnpm test'",
+		'bash -c "pnpm test"',
+		"bash -lc 'pnpm vitest run -t \"foo || bar\"'",
+		"eval 'pnpm test'",
+		"pwsh -Command 'pnpm test'",
+		"node -e 'pnpm test'",
+		"python3 -c 'pnpm test'",
+		"python3 -m pytest",
+		"ruby -e 'pnpm test'",
+		"env bash -c 'pnpm test'",
+		"timeout 30 bash -c 'pnpm test'",
+	]) {
+		expect(isTrustworthyVerificationCommand(command), `trusted command must stay accepted: ${command}`).toBe(true);
+	}
+});

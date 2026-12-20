@@ -8,6 +8,16 @@
 
 import type { AcceptanceCheckSummaryEntry } from "./acceptance.ts";
 import { containsGitPushCommand } from "./git-push-guard.ts";
+import {
+	commandBasename,
+	decodeAnsiCEscapes,
+	findAnsiCQuoteEnd,
+	isPosixShellExecutable,
+	isPwshExecutable,
+	isVariableExpansionStart,
+	parsePosixShellArgs,
+	parsePwshArgs,
+} from "./shell-lex.ts";
 
 export type VerificationSource = "worker" | "reviewer" | "host" | "bg";
 
@@ -158,19 +168,372 @@ function hasUntrustworthyShellSyntax(command: string): boolean {
 	return quote !== 0;
 }
 
-/**
- * True when `command` is a clean single verification command whose exit code cannot be trivially spoofed
- * (no unquoted `|| true`, `;`, `&&`, pipes/background operators, subshells, file redirects, or `git push`;
- * literal quoted filter operators such as `vitest run -t "foo|bar"` stay trustworthy).
- */
-export function isTrustworthyVerificationCommand(raw: string): boolean {
+interface VerificationShellWord {
+	value: string;
+	dynamic: boolean;
+}
+
+const MAX_EMBEDDED_PAYLOAD_DEPTH = 8;
+
+/** Split a single simple command into shell words, removing quotes and flagging dynamic expansions. */
+function splitVerificationShellWords(command: string): VerificationShellWord[] | undefined {
+	const words: VerificationShellWord[] = [];
+	let i = 0;
+	while (i < command.length) {
+		while (i < command.length && /\s/.test(command[i]!)) i += 1;
+		if (i >= command.length) break;
+		let value = "";
+		let dynamic = false;
+		let started = false;
+		while (i < command.length && !/\s/.test(command[i]!)) {
+			const ch = command[i]!;
+			if (ch === "'") {
+				started = true;
+				i += 1;
+				while (i < command.length && command[i] !== "'") {
+					value += command[i]!;
+					i += 1;
+				}
+				if (i >= command.length) return undefined;
+				i += 1;
+				continue;
+			}
+			if (ch === "$" && command[i + 1] === "'") {
+				started = true;
+				const quoteIndex = i + 1;
+				const end = findAnsiCQuoteEnd(command, quoteIndex);
+				if (end >= command.length) return undefined;
+				value += decodeAnsiCEscapes(command.slice(quoteIndex + 1, end));
+				i = end + 1;
+				continue;
+			}
+			if (ch === '"') {
+				started = true;
+				i += 1;
+				while (i < command.length && command[i] !== '"') {
+					const inner = command[i]!;
+					if (inner === "\\") {
+						const next = command[i + 1];
+						if (next === undefined) return undefined;
+						if (next === "\n") {
+							i += 2;
+							continue;
+						}
+						if (next === '"' || next === "\\" || next === "$" || next === "`") {
+							value += next;
+							i += 2;
+							continue;
+						}
+						value += inner;
+						i += 1;
+						continue;
+					}
+					if ((inner === "$" && isVariableExpansionStart(command, i)) || inner === "`") dynamic = true;
+					value += inner;
+					i += 1;
+				}
+				if (i >= command.length) return undefined;
+				i += 1;
+				continue;
+			}
+			if (ch === "\\") {
+				started = true;
+				const next = command[i + 1];
+				if (next === undefined) return undefined;
+				if (next === "\n") {
+					i += 2;
+					continue;
+				}
+				value += next;
+				i += 2;
+				continue;
+			}
+			if ((ch === "$" && isVariableExpansionStart(command, i)) || ch === "`") dynamic = true;
+			value += ch;
+			started = true;
+			i += 1;
+		}
+		if (started) words.push({ value, dynamic });
+	}
+	return words;
+}
+
+const WRAPPER_VALUE_OPTIONS: Record<string, ReadonlySet<string>> = {
+	env: new Set(["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]),
+	sudo: new Set([
+		"-u",
+		"--user",
+		"-g",
+		"--group",
+		"-C",
+		"--close-from",
+		"-h",
+		"--host",
+		"-p",
+		"--prompt",
+		"-r",
+		"--role",
+		"-t",
+		"--type",
+		"-U",
+		"--other-user",
+		"-T",
+		"--command-timeout",
+		"-D",
+		"--chdir",
+		"-R",
+		"--chroot",
+	]),
+	timeout: new Set(["-s", "--signal", "-k", "--kill-after"]),
+	nice: new Set(["-n", "--adjustment"]),
+	stdbuf: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]),
+	ionice: new Set(["-c", "--class", "-n", "--classdata"]),
+	xargs: new Set([
+		"-a",
+		"--arg-file",
+		"-d",
+		"--delimiter",
+		"-E",
+		"--eof",
+		"-I",
+		"--replace",
+		"-L",
+		"--max-lines",
+		"-n",
+		"--max-args",
+		"-P",
+		"--max-procs",
+		"-s",
+		"--max-chars",
+		"--process-slot-var",
+	]),
+	exec: new Set(["-a"]),
+	command: new Set(),
+	time: new Set(),
+	nohup: new Set(),
+	setsid: new Set(),
+	builtin: new Set(),
+};
+
+/** Skip leading wrapper commands (env/sudo/timeout/command/…) to find the real command head. */
+function resolveVerificationHead(
+	words: readonly VerificationShellWord[],
+): { head: VerificationShellWord; rest: VerificationShellWord[] } | undefined {
+	let index = 0;
+	while (index < words.length) {
+		const word = words[index]!;
+		if (word.dynamic) break;
+		const base = commandBasename(word.value, { stripExe: true });
+		const valueOptions = WRAPPER_VALUE_OPTIONS[base];
+		if (!valueOptions) break;
+		index += 1;
+		while (index < words.length) {
+			const token = words[index]!;
+			if (token.value === "--") {
+				index += 1;
+				break;
+			}
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token.value)) {
+				index += 1;
+				continue;
+			}
+			if (token.value.startsWith("-") && token.value.length > 1) {
+				index += 1;
+				if (!token.value.includes("=") && valueOptions.has(token.value) && index < words.length) index += 1;
+				continue;
+			}
+			break;
+		}
+		if (base === "timeout" && index < words.length) index += 1;
+	}
+	if (index >= words.length) return undefined;
+	return { head: words[index]!, rest: words.slice(index + 1) };
+}
+
+interface EmbeddedPayloadSpec {
+	shortFlags: string;
+	longFlags: readonly string[];
+	valueOptions: ReadonlySet<string>;
+	stopFlags?: ReadonlySet<string>;
+}
+
+const NODE_VALUE_OPTIONS = new Set([
+	"-r",
+	"--require",
+	"--import",
+	"--loader",
+	"--experimental-loader",
+	"--conditions",
+	"-C",
+	"--input-type",
+	"--title",
+	"--env-file",
+	"--env-file-if-exists",
+	"--inspect-port",
+	"--max-old-space-size",
+	"--max-semi-space-size",
+	"--stack-size",
+	"--diagnostic-dir",
+	"--redirect-warnings",
+	"--trace-event-categories",
+	"--trace-event-file-pattern",
+	"--icu-data-dir",
+	"--openssl-config",
+	"--watch-path",
+	"--test-reporter",
+	"--test-reporter-destination",
+	"--test-name-pattern",
+	"--test-skip-pattern",
+	"--disable-warning",
+	"--allow-fs-read",
+	"--allow-fs-write",
+]);
+const PYTHON_VALUE_OPTIONS = new Set(["-W", "-X", "-Q"]);
+const PYTHON_STOP_FLAGS = new Set(["-m"]);
+const SCRIPTING_VALUE_OPTIONS = new Set(["-I", "-r", "-C", "-F", "-K", "-T", "-W", "-x"]);
+const PHP_VALUE_OPTIONS = new Set(["-c", "-d", "-f", "-z"]);
+const LUA_VALUE_OPTIONS = new Set(["-l"]);
+
+function interpreterPayloadSpec(base: string): EmbeddedPayloadSpec | undefined {
+	if (base === "node" || base === "nodejs" || base === "bun") {
+		return { shortFlags: "ep", longFlags: ["--eval", "--print"], valueOptions: NODE_VALUE_OPTIONS };
+	}
+	if (/^python(?:\d+(?:\.\d+)*)?$/.test(base)) {
+		return { shortFlags: "c", longFlags: [], valueOptions: PYTHON_VALUE_OPTIONS, stopFlags: PYTHON_STOP_FLAGS };
+	}
+	if (base === "ruby" || base === "perl") {
+		return {
+			shortFlags: base === "perl" ? "eE" : "e",
+			longFlags: ["--eval"],
+			valueOptions: SCRIPTING_VALUE_OPTIONS,
+		};
+	}
+	if (base === "php") return { shortFlags: "r", longFlags: ["--run"], valueOptions: PHP_VALUE_OPTIONS };
+	if (base === "lua") return { shortFlags: "e", longFlags: [], valueOptions: LUA_VALUE_OPTIONS };
+	return undefined;
+}
+
+/** Find an interpreter's inline code argument (`node -e`, `python -c`, `ruby -e`, …), or `"none"` when absent. */
+function findInterpreterPayload(
+	rest: readonly VerificationShellWord[],
+	spec: EmbeddedPayloadSpec,
+): VerificationShellWord | "none" | undefined {
+	let i = 0;
+	while (i < rest.length) {
+		const word = rest[i]!;
+		const value = word.value;
+		if (value === "--") return "none";
+		if (spec.stopFlags?.has(value)) return "none";
+		if (value.startsWith("--")) {
+			const eq = value.indexOf("=");
+			const name = eq >= 0 ? value.slice(0, eq) : value;
+			if (spec.longFlags.includes(name)) {
+				if (eq >= 0) return { value: value.slice(eq + 1), dynamic: word.dynamic };
+				return rest[i + 1] ?? undefined;
+			}
+			i += 1;
+			if (eq < 0 && spec.valueOptions.has(name) && i < rest.length) i += 1;
+			continue;
+		}
+		if (value.startsWith("-") && value.length > 1) {
+			const body = value.slice(1);
+			for (let j = 0; j < body.length; j += 1) {
+				const flag = body[j]!;
+				if (spec.shortFlags.includes(flag)) {
+					const attached = body.slice(j + 1).replace(/^=/, "");
+					if (attached.length > 0) return { value: attached, dynamic: word.dynamic };
+					return rest[i + 1] ?? undefined;
+				}
+				if (spec.valueOptions.has(`-${flag}`)) {
+					if (j === body.length - 1) i += 1;
+					break;
+				}
+			}
+			i += 1;
+			continue;
+		}
+		return "none";
+	}
+	return "none";
+}
+
+function hasDynamicShellExpansion(command: string): boolean {
+	const words = splitVerificationShellWords(command);
+	return !words || words.some((word) => word.dynamic);
+}
+
+function isTrustedEmbeddedPayload(payload: string, depth: number): boolean {
+	if (depth >= MAX_EMBEDDED_PAYLOAD_DEPTH) return false;
+	const trimmed = payload.trim();
+	if (!trimmed || hasDynamicShellExpansion(trimmed)) return false;
+	return isTrustworthyVerificationCommandAtDepth(trimmed, depth + 1);
+}
+
+function isTrustedCommandWords(words: readonly VerificationShellWord[], depth: number): boolean {
+	const resolved = resolveVerificationHead(words);
+	if (!resolved) return true;
+	const { head, rest } = resolved;
+	if (head.dynamic) return false;
+	const base = commandBasename(head.value, { stripExe: true });
+	if (isPosixShellExecutable(head.value)) {
+		const parsed = parsePosixShellArgs(rest.map((word) => word.value));
+		if (!parsed.sawCommandFlag) return true;
+		if (!parsed.commandString) return false;
+		const payloadWord = rest[parsed.commandString.index];
+		if (!payloadWord || payloadWord.dynamic) return false;
+		return isTrustedEmbeddedPayload(payloadWord.value, depth);
+	}
+	if (base === "eval") {
+		if (rest.length === 0 || rest.some((word) => word.dynamic)) return false;
+		return isTrustedEmbeddedPayload(rest.map((word) => word.value).join(" "), depth);
+	}
+	if (isPwshExecutable(head.value)) {
+		const parsed = parsePwshArgs(rest.map((word) => word.value));
+		if (parsed.encodedCommand || parsed.stdinSource) return false;
+		if (!parsed.sawCommandFlag) return true;
+		if (!parsed.commandString) return false;
+		const parts = parsed.commandParts ?? [];
+		if (parts.some((part) => rest[part.index]?.dynamic) || (!parts.length && rest[parsed.commandString.index]?.dynamic)) {
+			return false;
+		}
+		return isTrustedEmbeddedPayload(parsed.commandString.word, depth);
+	}
+	if (base === "deno" && rest[0]?.value === "eval") {
+		const payloadWord = rest.slice(1).find((word) => !word.value.startsWith("-"));
+		if (!payloadWord || payloadWord.dynamic) return false;
+		return isTrustedEmbeddedPayload(payloadWord.value, depth);
+	}
+	const interpreterSpec = interpreterPayloadSpec(base);
+	if (interpreterSpec) {
+		const payloadWord = findInterpreterPayload(rest, interpreterSpec);
+		if (payloadWord === "none") return true;
+		if (!payloadWord || payloadWord.dynamic) return false;
+		return isTrustedEmbeddedPayload(payloadWord.value, depth);
+	}
+	return true;
+}
+
+/** True when `command` or any embedded shell/eval/interpreter payload it runs is a trusted verification command. */
+function isTrustworthyVerificationCommandAtDepth(raw: string, depth: number): boolean {
 	const trimmed = raw.trim();
 	if (!trimmed || trimmed.length > 500) return false;
 	if (containsGitPushCommand(trimmed)) return false;
 	if (UNTRUSTWORTHY_BUILTIN_RE.test(trimmed)) return false;
 	if (hasUntrustworthyShellSyntax(trimmed)) return false;
 	if (ENV_OVERRIDE_PREFIX_RE.test(trimmed)) return false;
-	return true;
+	const words = splitVerificationShellWords(trimmed);
+	if (!words || words.length === 0) return false;
+	return isTrustedCommandWords(words, depth);
+}
+
+/**
+ * True when `command` is a clean single verification command whose exit code cannot be trivially spoofed
+ * (no unquoted `|| true`, `;`, `&&`, pipes/background operators, subshells, file redirects, or `git push`;
+ * literal quoted filter operators such as `vitest run -t "foo|bar"` stay trustworthy). Embedded command
+ * payloads (`bash -c`, `eval`, PowerShell `-Command`, `node -e`, `python -c`, …) are recursively checked.
+ */
+export function isTrustworthyVerificationCommand(raw: string): boolean {
+	return isTrustworthyVerificationCommandAtDepth(raw, 0);
 }
 
 /**
