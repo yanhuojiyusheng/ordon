@@ -772,16 +772,16 @@ function expandShellPositionals(command: string, args: readonly string[]): strin
 }
 
 /**
- * Whether a `--config-env` value (`<name>=<envvar>`) could define a git alias or include external config.
- * Git reads the value from the environment, which the guard cannot resolve, and a dynamic expansion can
- * change the config key, so alias/include keys and any dynamic spec fail closed.
+ * Whether a `--config-env` value (`<name>=<envvar>`) could define a git alias, include external config,
+ * or configure an executable command. Git reads the value from the environment, which the guard cannot
+ * resolve, and a dynamic expansion can change the config key, so these keys and any dynamic spec fail closed.
  */
 function configEnvMayDefineAlias(value: string | undefined): boolean {
 	if (value === undefined) return false;
-	if (hasAnyVarMark(value)) return true;
+	if (isDynamicToken(value)) return true;
 	const eq = value.indexOf("=");
-	const key = eq >= 0 ? value.slice(0, eq) : value;
-	return /^alias\./i.test(key) || isIncludeConfigKey(key);
+	const key = (eq >= 0 ? value.slice(0, eq) : value).trim();
+	return isIncludeConfigKey(key) || isExecutableGitConfigKey(key);
 }
 
 /** External config includes can inject arbitrary aliases, so any include path assignment fails closed. */
@@ -792,6 +792,44 @@ function isIncludeConfigKey(key: string): boolean {
 function isIncludeConfigArg(arg: string): boolean {
 	const eq = arg.indexOf("=");
 	return eq > 0 && isIncludeConfigKey(arg.slice(0, eq).trim());
+}
+
+const EXECUTABLE_GIT_CONFIG_KEYS = new Set([
+	"core.fsmonitor",
+	"diff.external",
+	"core.sshcommand",
+	"credential.helper",
+	"core.editor",
+	"core.pager",
+	"core.hooksPath".toLowerCase(),
+	"core.gitproxy",
+	"core.askpass",
+	"sequence.editor",
+]);
+
+/** Git config keys whose values can execute an external command or shell. */
+function isExecutableGitConfigKey(key: string): boolean {
+	const normalized = key.trim().toLowerCase();
+	if (EXECUTABLE_GIT_CONFIG_KEYS.has(normalized)) return true;
+	return (
+		/^pager\./.test(normalized) ||
+		/^difftool\..+\.cmd$/.test(normalized) ||
+		/^mergetool\..+\.cmd$/.test(normalized) ||
+		/^filter\..+\.(?:clean|smudge)$/.test(normalized) ||
+		/^alias\./.test(normalized)
+	);
+}
+
+/** Whether an inline `-c <key>=<value>` config can invoke `git push` through an executable command. */
+function inlineConfigValueRunsGitPush(configArg: string, commandDepth: number): boolean {
+	const eq = configArg.indexOf("=");
+	if (eq <= 0) return false;
+	const key = configArg.slice(0, eq).trim();
+	if (!isExecutableGitConfigKey(key) || /^alias\./i.test(key)) return false;
+	const value = configArg.slice(eq + 1);
+	if (isDynamicToken(value) || value.includes("$") || value.includes("`")) return true;
+	const body = value.startsWith("!") ? value.slice(1) : value;
+	return commandContainsGitPush(body, commandDepth + 1);
 }
 
 interface GitEnvAssignment {
@@ -1003,6 +1041,7 @@ function gitTokensRunPush(
 				// `git --work-tree="${DIR}" log`) cannot word-split or define git aliases, so consume them safely.
 			} else if (name === "-c" && value !== undefined) {
 				if (isIncludeConfigArg(value)) return true;
+				if (inlineConfigValueRunsGitPush(value, commandDepth)) return true;
 				recordInlineGitAlias(aliases, value);
 			}
 			i += eq >= 0 ? 1 : 2;
@@ -1020,6 +1059,7 @@ function gitTokensRunPush(
 				} else {
 					const configArg = cleanToken.slice(2);
 					if (isIncludeConfigArg(configArg)) return true;
+					if (inlineConfigValueRunsGitPush(configArg, commandDepth)) return true;
 					recordInlineGitAlias(aliases, configArg);
 				}
 			}

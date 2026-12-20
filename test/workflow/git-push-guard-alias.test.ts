@@ -105,9 +105,99 @@ it("guard blocks --config-env alias definitions and dynamic config-env keys", ()
 
 it("guard allows unrelated --config-env git invocations", () => {
 	const commands = [
-		"git --config-env=core.pager=PAGER status",
-		"git --config-env core.pager=PAGER status",
-		"git --config-env=core.pager=PAGER git status",
+		"git --config-env=user.name=USER status",
+		"git --config-env user.name=USER status",
+		"git --config-env=user.name=USER git status",
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
+it("guard blocks executable git config keys via -c", () => {
+	const keys = [
+		"core.fsmonitor",
+		"diff.external",
+		"core.sshCommand",
+		"credential.helper",
+		"core.editor",
+		"core.pager",
+		"core.hooksPath",
+		"core.gitProxy",
+		"core.askPass",
+		"sequence.editor",
+		"pager.less",
+		"difftool.vim.cmd",
+		"mergetool.vim.cmd",
+		"filter.lfs.clean",
+		"filter.lfs.smudge",
+	];
+	const commands = [
+		"git -c core.fsmonitor='git push origin main #' status",
+		"git -c diff.external='git push origin main #' diff",
+		"git -c core.sshCommand='git push origin main #' fetch",
+		"git -c credential.helper='!git push origin main #' credential fill",
+		"git -c credential.helper='git push origin main #' credential fill",
+		"git -c core.editor='git push origin main #' commit",
+		"git -c core.pager='git push origin main' log",
+		"git -c Core.Pager='git push origin main' log",
+		"git -c CORE.FSMONITOR='git push origin main #' status",
+		"git -c core.pager=$PAGER status",
+		'git -c core.pager="$PAGER" status',
+		"git -c core.pager='$PAGER' status",
+		...keys.flatMap((key) => [
+			`git -c ${key}='git push origin main #' status`,
+			`git -c${key}='!git push origin main #' status`,
+		]),
+	];
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard blocks executable git config keys via --config-env", () => {
+	const keys = [
+		"core.fsmonitor",
+		"diff.external",
+		"core.sshCommand",
+		"credential.helper",
+		"core.editor",
+		"core.pager",
+		"core.hooksPath",
+		"core.gitProxy",
+		"core.askPass",
+		"sequence.editor",
+		"pager.less",
+		"difftool.vim.cmd",
+		"mergetool.vim.cmd",
+		"filter.lfs.clean",
+		"filter.lfs.smudge",
+		"alias.p",
+	];
+	for (const key of keys) {
+		for (const command of [
+			`git --config-env=${key}=ENVVAR status`,
+			`git --config-env ${key}=ENVVAR status`,
+			`git --config-env=${key.toUpperCase()}=ENVVAR status`,
+		]) {
+			expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+		}
+	}
+});
+
+it("guard allows static safe executable git config commands", () => {
+	const commands = [
+		"git -c core.pager=cat status",
+		"git -c core.fsmonitor=false status",
+		"git -c Core.Pager=cat status",
+		"git -c core.editor=vim commit -m test",
+		"git -c core.sshCommand='ssh -o BatchMode=yes host' fetch",
+		"git -c diff.external=/usr/bin/diff diff",
+		"git -c credential.helper=cache status",
+		"git -c pager.less=less log",
+		"git -c filter.lfs.clean='git-lfs clean' status",
+		"git -c core.pager='git status' log",
+		"git --config-env=user.name=USER status",
 	];
 	for (const command of commands) {
 		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
@@ -239,7 +329,7 @@ it("guard allows ordinary git commands without external config injection", () =>
 	const commands = [
 		"git status",
 		"git -c core.pager=cat status",
-		"git --config-env=core.pager=PAGER status",
+		"git --config-env=user.name=USER status",
 		"env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=cat git status",
 	];
 	for (const command of commands) {
