@@ -466,6 +466,9 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	}
 
 	const independent = input.independent === true;
+	if (independent && input.contextMode === "continue") {
+		throw new Error(`Agent node "${id}": independent: true cannot be combined with contextMode: "continue".`);
+	}
 	if (!goal && !independent) throw new Error(`Agent node "${id}" requires goal (unless independent: true).`);
 	if (input.integration !== undefined) throw new Error(`Agent node "${id}" cannot set integration (run nodes only).`);
 	const readOnly =

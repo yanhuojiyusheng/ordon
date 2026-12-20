@@ -101,6 +101,8 @@ export interface CreateWfResult {
 	wfIds?: string[];
 	round?: number;
 	isBossRoot?: boolean;
+	warnings?: string[];
+	parallelNotes?: string[];
 	message: string;
 }
 
@@ -277,7 +279,7 @@ function resolveTargetInScope(
 	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
 	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
 	if (pool) return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer", role: pool.role };
-	const member = findMember(team, trimmed);
+	const member = locate(team, trimmed);
 	if (!member) {
 		const known = Object.keys(team.members).join(", ") || "(none)";
 		return {
@@ -967,10 +969,14 @@ async function dispatchAgent(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	item: Effects["dispatch"][number],
-): Promise<{ nodeId: string; reason: string } | undefined> {
+): Promise<{
+	failure?: { nodeId: string; reason: string };
+	warnings?: string[];
+	parallelNotes?: string[];
+}> {
 	const wf = readWorkflowLedger(host.paths).workflows[wfId];
 	const node = wf?.nodes[item.nodeId];
-	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return undefined;
+	if (!wf || !node || wf.status !== "running" || node.state !== "running" || node.kind !== "agent") return {};
 
 	// Allocate (or reuse) the team-level pipeline worktree when dispatching a write node in a git repo.
 	let assignedWorktreeId = wf.worktreeId;
@@ -1001,7 +1007,7 @@ async function dispatchAgent(
 		} else if (!ensured.message.includes("not inside a git repository")) {
 			// Real worktree allocation failure (dirty/unreachable dept branch, etc.) -> fail-closed!
 			const reason = `failed to allocate pipeline worktree for "${node.id}": ${ensured.message}`;
-			return markNodeBlocked(host, wfId, node.id, reason) ? { nodeId: node.id, reason } : undefined;
+			return markNodeBlocked(host, wfId, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
 		}
 	}
 
@@ -1019,7 +1025,7 @@ async function dispatchAgent(
 		markDirty();
 		return true;
 	});
-	if (!preBound) return undefined;
+	if (!preBound) return {};
 
 	try {
 		const files = [...(node.files ?? [])];
@@ -1081,10 +1087,13 @@ async function dispatchAgent(
 		if (!bound) {
 			await cancelStrandedDispatchTask(host, hooks, wf, node.id, res.taskId);
 		}
-		return undefined;
+		return {
+			...(res.warnings?.length ? { warnings: res.warnings } : {}),
+			...(res.parallelNotes?.length ? { parallelNotes: res.parallelNotes } : {}),
+		};
 	} catch (error) {
 		const reason = `failed to dispatch node "${node.id}": ${(error as Error).message}`;
-		return markNodeBlocked(host, wfId, node.id, reason, preallocatedTaskId) ? { nodeId: node.id, reason } : undefined;
+		return markNodeBlocked(host, wfId, node.id, reason, preallocatedTaskId) ? { failure: { nodeId: node.id, reason } } : {};
 	}
 }
 
@@ -1233,22 +1242,32 @@ async function executeEffects(
 	wfId: string,
 	fx: Effects,
 	options: { inline?: boolean } = {},
-): Promise<string[]> {
+): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[] }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
 	for (const id of fx.runs) launchRun(host, hooks, wfId, id);
 	const blocked = [...fx.blocked];
+	const warnings: string[] = [];
+	const parallelNotes: string[] = [];
 	for (const item of fx.dispatch) {
-		const failure = await dispatchAgent(host, hooks, wfId, item);
-		if (failure) blocked.push(failure);
+		const dispatched = await dispatchAgent(host, hooks, wfId, item);
+		if (dispatched.failure) blocked.push(dispatched.failure);
+		if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
+		if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
 	}
 	const inlineNotes: string[] = [];
+	if (warnings.length > 0) {
+		inlineNotes.push(`[Potential write overlap]\n${warnings.map((w) => `- ${w}`).join("\n")}`);
+	}
+	if (parallelNotes.length > 0) {
+		inlineNotes.push(`[Same-file parallel (disjoint symbols)]\n${parallelNotes.map((n) => `- ${n}`).join("\n")}`);
+	}
 	const settled = settleQuiescence(host, hooks, wfId, blocked, options);
 	if (settled.inlineNote) inlineNotes.push(settled.inlineNote);
 	if (settled.completedId) {
 		await triggerDownstreamWorkflows(host, hooks, settled.completedId);
 	}
 	hooks.onChange();
-	return inlineNotes;
+	return { notes: inlineNotes, warnings, parallelNotes };
 }
 
 function settleQuiescence(
@@ -1812,7 +1831,7 @@ export async function createWfForHost(
 		});
 		if (!nextRoundResult.ok) return { ok: false, message: `Refused: ${nextRoundResult.message}` };
 
-		const notes = await executeEffects(host, hooks, req.wfId, fx, { inline: true });
+		const fxOut = await executeEffects(host, hooks, req.wfId, fx, { inline: true });
 		const snap = readWorkflowLedger(host.paths).workflows[req.wfId];
 		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
 		const body = snap ? renderGraph(host, snap, req.isSingleShortcut === true) : `Workflow ${req.wfId} completed immediately.`;
@@ -1821,7 +1840,9 @@ export async function createWfForHost(
 			wfId: req.wfId,
 			wfIds: [req.wfId],
 			round: nextRoundResult.round,
-			message: [header, body, ...notes].filter(Boolean).join("\n"),
+			...(fxOut.warnings.length ? { warnings: fxOut.warnings } : {}),
+			...(fxOut.parallelNotes.length ? { parallelNotes: fxOut.parallelNotes } : {}),
+			message: [header, body, ...fxOut.notes].filter(Boolean).join("\n"),
 		};
 	}
 
@@ -1837,6 +1858,8 @@ export async function createWfForHost(
 
 	const createdIds: string[] = [];
 	const renderedParts: string[] = [];
+	const allWarnings: string[] = [];
+	const allParallelNotes: string[] = [];
 	const ctx: EngineCtx = { host, wfHistoryMap, taskHistoryMap, now };
 
 	for (let i = 0; i < components.length; i += 1) {
@@ -1863,7 +1886,9 @@ export async function createWfForHost(
 			advanceInLock(ctx, wf, fx, true);
 			markDirty();
 		});
-		const notes = await executeEffects(host, hooks, wfId, fx, { inline: true });
+		const fxOut = await executeEffects(host, hooks, wfId, fx, { inline: true });
+		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
+		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
 		const snap = readWorkflowLedger(host.paths).workflows[wfId];
 		createdIds.push(wfId);
 		if (req.isSingleShortcut && components.length === 1) {
@@ -1872,7 +1897,7 @@ export async function createWfForHost(
 			renderedParts.push(
 				[
 					`Created ${wfId} -> ${who}${only.readOnly ? " (read-only)" : ""}${snap?.worktreeId ? ` [wt:${snap.worktreeId}]` : ""}.`,
-					...notes,
+					...fxOut.notes,
 				]
 					.filter(Boolean)
 					.join("\n"),
@@ -1881,7 +1906,7 @@ export async function createWfForHost(
 			renderedParts.push(
 				[
 					snap ? renderGraph(host, snap) : `[${wfId}] completed immediately`,
-					...notes,
+					...fxOut.notes,
 				]
 					.filter(Boolean)
 					.join("\n"),
@@ -1894,6 +1919,8 @@ export async function createWfForHost(
 		wfId: createdIds[0],
 		wfIds: createdIds,
 		round: 1,
+		...(allWarnings.length ? { warnings: allWarnings } : {}),
+		...(allParallelNotes.length ? { parallelNotes: allParallelNotes } : {}),
 		message:
 			createdIds.length === 1
 				? renderedParts[0]!
@@ -2445,6 +2472,9 @@ export function getWfTextForHost(
 	const running = visibleWfs.filter((w) => w.status === "running");
 
 	if (section === "decisions" || section === "ready") {
+		const baseReady = hooks.getTaskText({ section });
+		if (baseReady.startsWith("Task ledger unreadable")) return baseReady;
+		if (visibleWfs.length === 0) return baseReady;
 		const lines: string[] = [section === "decisions" ? "[DECISIONS]" : "[READY]"];
 		if (awaiting.length > 0) {
 			lines.push(`MERGE READY (${awaiting.length})`);
@@ -2470,16 +2500,15 @@ export function getWfTextForHost(
 		if (running.length > 0) {
 			lines.push(`IN PROGRESS (${running.length}): ${running.map((w) => w.id).join(", ")}`);
 		}
-		if (awaiting.length === 0 && blocked.length === 0 && running.length === 0) {
-			lines.push("(no open workflows awaiting settlement or blocked)");
-		}
-		return lines.join("\n");
+		const capIdx = baseReady.indexOf("\n[Capacity]");
+		const capTail = capIdx >= 0 ? baseReady.slice(capIdx) : "";
+		return `${lines.join("\n")}${capTail}`;
 	}
 
 	const wfSection =
 		visibleWfs.length > 0
 			? `[WORKFLOWS (${visibleWfs.length})]\n${visibleWfs.map((wf) => renderGraph(host, wf, wf.isSingleShortcut === true)).join("\n\n")}`
 			: "";
-	const baseView = hooks.getTaskText({ section: section ?? "assigned" });
+	const baseView = hooks.getTaskText(section ? { section } : {});
 	return [wfSection, baseView].filter(Boolean).join("\n\n");
 }

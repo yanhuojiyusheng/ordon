@@ -13,6 +13,8 @@ type CreateWfDetails = {
 	wfIds?: string[];
 	round?: number;
 	isBossRoot?: boolean;
+	warnings?: string[];
+	parallelNotes?: string[];
 	status?: "blocked" | "error";
 };
 
@@ -60,6 +62,8 @@ export function createCreateWfTool(
 					...(res.wfIds ? { wfIds: res.wfIds } : {}),
 					...(res.round !== undefined ? { round: res.round } : {}),
 					...(res.isBossRoot ? { isBossRoot: true } : {}),
+					...(res.warnings?.length ? { warnings: res.warnings } : {}),
+					...(res.parallelNotes?.length ? { parallelNotes: res.parallelNotes } : {}),
 					...(!res.ok ? { status: "error" as const } : {}),
 				},
 				...(res.ok ? {} : { isError: true }),

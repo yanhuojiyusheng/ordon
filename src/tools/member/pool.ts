@@ -16,7 +16,7 @@ export function createMemberPoolTool(generation: number, emit: EmitMemberEvent, 
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage homogeneous leaf-member pools (worker or reviewer only; no manager, no sub-departments) inside your own department. Tasks dispatched to a pool via create_task or workflow automatically claim an idle member or wait in the pool's shared FIFO queue until any member frees up; once claimed, rework sticks to that member's worktree and context. Actions: create, add, remove, dissolve, list.",
+			"Manage homogeneous leaf-member pools (worker or reviewer only; no manager, no sub-departments) inside your own department. Workflows dispatched to a pool via create_wf automatically claim an idle member or wait in the pool's shared FIFO queue until any member frees up. Actions: create, add, remove, dissolve, list.",
 		promptSnippet:
 			"Create/manage homogeneous worker or reviewer pools inside your department (create/add/remove/dissolve/list).",
 		parameters: poolParametersSchema,
