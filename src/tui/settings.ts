@@ -2443,24 +2443,24 @@ export function parseSettingCliAssignment(
 		case "memberCompaction.triggerRatio":
 		case "triggerRatio": {
 			const lower = val.toLowerCase();
+			const invalid = () => ({
+				ok: false as const,
+				message: pickLang(lang, {
+					en: "memberCompaction.triggerRatio must be 0 (off) or 0.1–0.99 (e.g. 70%)",
+					zh: "memberCompaction.triggerRatio 必须为 0（关闭）或 0.1～0.99（也可写如 70%）",
+				}),
+			});
 			let num: number;
 			if (lower === "off" || lower === "none" || lower === "0") {
 				num = 0;
 			} else if (lower.endsWith("%")) {
-				num = Number(lower.slice(0, -1)) / 100;
+				const percent = lower.slice(0, -1).trim();
+				if (!/^\d+(\.\d+)?$/.test(percent)) return invalid();
+				num = Number(percent) / 100;
 			} else {
 				num = Number(lower);
 			}
-			if (!Number.isFinite(num) || (num !== 0 && (num < 0.1 || num > 0.99))) {
-				return {
-					ok: false,
-					message:
-						pickLang(lang, {
-							en: "memberCompaction.triggerRatio must be 0 (off) or 0.1–0.99 (e.g. 70%)",
-							zh: "memberCompaction.triggerRatio 必须为 0（关闭）或 0.1～0.99（也可写如 70%）",
-						}),
-				};
-			}
+			if (!Number.isFinite(num) || (num !== 0 && (num < 0.1 || num > 0.99))) return invalid();
 			return {
 				ok: true,
 				patch: { memberCompaction: { triggerRatio: num } },
