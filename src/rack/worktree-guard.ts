@@ -3094,7 +3094,7 @@ function tokensMutateForeignFiles(
 			rest,
 			raw,
 			ctx,
-			cmd === "uniq" ? UNIQ_OPTIONS_WITH_VALUE : XXD_OPTIONS_WITH_VALUE,
+			cmd === "uniq" ? UNIQ_OPTION_SPEC : XXD_OPTION_SPEC,
 		);
 		if (!output) return false;
 		if (output.unresolved) return true;
@@ -3104,7 +3104,8 @@ function tokensMutateForeignFiles(
 		);
 	}
 	if (cmd === "iconv" || cmd === "shuf") {
-		for (const target of simpleOutputOptionTargets(rest, raw, ctx)) {
+		const spec = cmd === "iconv" ? ICONV_OPTION_SPEC : SHUF_OPTION_SPEC;
+		for (const target of simpleOutputOptionTargets(rest, raw, ctx, spec)) {
 			if (target.unresolved) return true;
 			if (
 				target.value !== undefined &&
@@ -3150,8 +3151,8 @@ function tokensMutateForeignFiles(
 		}
 		return false;
 	}
-	if (cmd === "tree" || cmd === "gpg" || cmd === "gpg2") {
-		for (const target of simpleOutputOptionTargets(rest, raw, ctx)) {
+	if (cmd === "tree") {
+		for (const target of simpleOutputOptionTargets(rest, raw, ctx, TREE_OPTION_SPEC)) {
 			if (target.unresolved) return true;
 			if (
 				target.value !== undefined &&
@@ -3161,8 +3162,42 @@ function tokensMutateForeignFiles(
 		}
 		return false;
 	}
+	if (cmd === "gpg" || cmd === "gpg2") {
+		const parsed = parseCommandArgs(rest, raw, ctx, GPG_OPTION_SPEC);
+		let hasExplicitOutput = false;
+		for (const option of parsed.options) {
+			const isOutput =
+				(option.kind === "short" && option.name === "o") ||
+				(option.kind === "long" && option.name === "--output");
+			if (!isOutput) continue;
+			hasExplicitOutput = true;
+			if (!option.value) continue;
+			if (option.value.unresolved) return true;
+			if (
+				option.value.value !== undefined &&
+				isForeignRepoPath(option.value.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+			)
+				return true;
+		}
+		if (hasExplicitOutput) return false;
+		const implicitOutput = parsed.options.some((option) =>
+			option.kind === "short"
+				? GPG_IMPLICIT_OUTPUT_SHORT_FLAGS.has(option.name)
+				: GPG_IMPLICIT_OUTPUT_LONG_FLAGS.has(option.name),
+		);
+		if (!implicitOutput) return false;
+		for (const input of parsed.positionals) {
+			if (input.unresolved) return true;
+			if (input.value === undefined || input.value === "-") continue;
+			if (isForeignRepoPath(input.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+		}
+		return false;
+	}
 	if (cmd === "openssl") {
 		let endOpts = false;
+		let createSerial = false;
+		let serialOptionSeen = false;
+		let caTarget: ResolvedOptionTarget | undefined;
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
 			if (!endOpts && arg === "--") {
@@ -3170,29 +3205,74 @@ function tokensMutateForeignFiles(
 				continue;
 			}
 			if (endOpts) continue;
-			if (arg === "-out") {
+			let matchedWriteOption = false;
+			for (const option of OPENSSL_WRITE_FILE_OPTIONS) {
+				if (arg === option) {
+					matchedWriteOption = true;
+					if (option === "-CAserial") serialOptionSeen = true;
+					const next = rest[i + 1];
+					if (next !== undefined) {
+						const target = resolveOptionTarget(raw?.[i + 1], next, ctx, 0);
+						if (target.unresolved) return true;
+						if (
+							target.value !== undefined &&
+							isForeignRepoPath(target.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+						)
+							return true;
+						i += 1;
+					}
+					break;
+				}
+				if (arg.startsWith(`${option}=`)) {
+					matchedWriteOption = true;
+					if (option === "-CAserial") serialOptionSeen = true;
+					const target = resolveOptionTarget(raw?.[i], arg, ctx, option.length + 1);
+					if (target.unresolved) return true;
+					if (
+						target.value !== undefined &&
+						isForeignRepoPath(target.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+					)
+						return true;
+					break;
+				}
+			}
+			if (matchedWriteOption) continue;
+			if (arg === "-CA") {
 				const next = rest[i + 1];
 				if (next !== undefined) {
-					const resolved = resolveWordText(raw?.[i + 1], next, ctx);
-					if (resolved === undefined) return true;
-					if (isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
+					caTarget = resolveOptionTarget(raw?.[i + 1], next, ctx, 0);
 					i += 1;
 				}
 				continue;
 			}
-			if (arg.startsWith("-out=")) {
-				const resolved = resolveWordText(raw?.[i], arg, ctx);
-				if (resolved === undefined) return true;
-				if (
-					isForeignRepoPath(
-						resolved.slice("-out=".length),
-						currentCwd,
-						baseCwd,
-						repoRoot,
-						ownWorktreesDir,
-					)
-				)
-					return true;
+			if (arg.startsWith("-CA=")) {
+				caTarget = resolveOptionTarget(raw?.[i], arg, ctx, "-CA=".length);
+				continue;
+			}
+			if (arg === "-CAcreateserial") createSerial = true;
+		}
+		if (createSerial && !serialOptionSeen && caTarget) {
+			if (caTarget.unresolved) return true;
+			if (
+				caTarget.value !== undefined &&
+				isForeignRepoPath(caTarget.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+			)
+				return true;
+		}
+		return false;
+	}
+	if (cmd === "yq") {
+		const parsed = parseCommandArgs(rest, raw, ctx, YQ_OPTION_SPEC);
+		const inPlace = parsed.options.some(
+			(option) =>
+				(option.kind === "short" && option.name === "i") ||
+				(option.kind === "long" && (option.name === "--inplace" || option.name === "--in-place")),
+		);
+		if (!inPlace) return false;
+		for (const file of parsed.positionals.slice(1)) {
+			if (file.unresolved) return true;
+			if (file.value !== undefined && isForeignRepoPath(file.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) {
+				return true;
 			}
 		}
 		return false;
@@ -3925,31 +4005,193 @@ function resolveOptionTarget(
 	return { unresolved: false, value: resolved.slice(prefixLength) };
 }
 
-const UNIQ_OPTIONS_WITH_VALUE = new Set(["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"]);
-const XXD_OPTIONS_WITH_VALUE = new Set(["-c", "-g", "-l", "-n", "-o", "-R", "-s"]);
+interface CommandOptionSpec {
+	shortValueChars: ReadonlySet<string>;
+	longValueOpts?: ReadonlySet<string>;
+}
 
-function secondPositionalOutputTarget(
-	rest: string[],
+interface ParsedOptionOccurrence {
+	kind: "short" | "long";
+	name: string;
+	value?: ResolvedOptionTarget;
+}
+
+interface ParsedCommandArgs {
+	options: ParsedOptionOccurrence[];
+	positionals: ResolvedOptionTarget[];
+}
+
+const UNIQ_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["f", "s", "w"]),
+	longValueOpts: new Set(["--skip-fields", "--skip-chars", "--check-chars"]),
+};
+const XXD_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["c", "g", "l", "n", "o", "R", "s"]),
+};
+const ICONV_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["f", "t", "o"]),
+	longValueOpts: new Set(["--from-code", "--to-code", "--output"]),
+};
+const SHUF_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["i", "n", "o"]),
+	longValueOpts: new Set(["--input-range", "--head-count", "--output", "--random-source"]),
+};
+const TREE_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["o", "P", "I", "L", "H", "T"]),
+	longValueOpts: new Set(["--output"]),
+};
+const GPG_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["o", "r", "u", "z", "R"]),
+	longValueOpts: new Set([
+		"--output",
+		"--options",
+		"--log-file",
+		"--default-key",
+		"--encrypt-to",
+		"--group",
+		"--recipient",
+		"--recipient-file",
+		"--hidden-recipient",
+		"--hidden-recipient-file",
+		"--local-user",
+		"--sender",
+		"--homedir",
+		"--keyring",
+		"--secret-keyring",
+		"--trustdb-name",
+		"--keyserver",
+		"--keyserver-options",
+		"--passphrase",
+		"--passphrase-file",
+		"--passphrase-fd",
+		"--pinentry-mode",
+		"--status-fd",
+		"--comment",
+		"--compress-algo",
+		"--compress-level",
+		"--cipher-algo",
+		"--digest-algo",
+		"--cert-digest-algo",
+		"--s2k-cipher-algo",
+		"--s2k-digest-algo",
+		"--s2k-mode",
+		"--s2k-count",
+		"--set-filename",
+		"--default-recipient",
+		"--trust-model",
+	]),
+};
+const YQ_OPTION_SPEC: CommandOptionSpec = {
+	shortValueChars: new Set(["B", "I", "l", "o", "p"]),
+	longValueOpts: new Set([
+		"--buffer-size",
+		"--indent",
+		"--line-length",
+		"--output-format",
+		"--input-format",
+		"--split-exp",
+		"--csv-separator",
+	]),
+};
+const GPG_IMPLICIT_OUTPUT_SHORT_FLAGS = new Set(["b", "s", "e", "c"]);
+const GPG_IMPLICIT_OUTPUT_LONG_FLAGS = new Set([
+	"--detach-sign",
+	"--sign",
+	"--clearsign",
+	"--clear-sign",
+	"--encrypt",
+	"--symmetric",
+]);
+const OPENSSL_WRITE_FILE_OPTIONS = new Set(["-out", "-keyout", "-CAserial"]);
+
+function parseCommandArgs(
+	rest: readonly string[],
 	raw: readonly ShellWord[] | undefined,
 	ctx: ShellVarContext | undefined,
-	optionsWithValue: ReadonlySet<string>,
-): ResolvedOptionTarget | undefined {
+	spec: CommandOptionSpec,
+): ParsedCommandArgs {
+	const options: ParsedOptionOccurrence[] = [];
+	const positionals: ResolvedOptionTarget[] = [];
 	let endOpts = false;
-	let positionals = 0;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (!endOpts && arg === "--") {
 			endOpts = true;
 			continue;
 		}
-		if (!endOpts && arg.startsWith("-") && arg !== "-") {
-			if (optionsWithValue.has(arg)) i += 1;
+		if (!endOpts && arg.startsWith("--") && arg.length > 2) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (eq >= 0) {
+				options.push({
+					kind: "long",
+					name,
+					value: resolveOptionTarget(raw?.[i], arg, ctx, eq + 1),
+				});
+				continue;
+			}
+			if (spec.longValueOpts?.has(name)) {
+				const next = rest[i + 1];
+				if (next !== undefined) {
+					options.push({
+						kind: "long",
+						name,
+						value: resolveOptionTarget(raw?.[i + 1], next, ctx, 0),
+					});
+					i += 1;
+				} else {
+					options.push({ kind: "long", name });
+				}
+				continue;
+			}
+			options.push({ kind: "long", name });
 			continue;
 		}
-		positionals += 1;
-		if (positionals === 2) return resolveOptionTarget(raw?.[i], arg, ctx, 0);
+		if (!endOpts && arg.startsWith("-") && arg !== "-") {
+			let consumedNext = false;
+			for (let pos = 1; pos < arg.length; pos++) {
+				const ch = arg[pos]!;
+				if (!spec.shortValueChars.has(ch)) {
+					options.push({ kind: "short", name: ch });
+					continue;
+				}
+				const attached = arg.slice(pos + 1);
+				if (attached.length > 0) {
+					options.push({
+						kind: "short",
+						name: ch,
+						value: resolveOptionTarget(raw?.[i], arg, ctx, pos + 1),
+					});
+				} else {
+					const next = rest[i + 1];
+					if (next !== undefined) {
+						options.push({
+							kind: "short",
+							name: ch,
+							value: resolveOptionTarget(raw?.[i + 1], next, ctx, 0),
+						});
+						consumedNext = true;
+					} else {
+						options.push({ kind: "short", name: ch });
+					}
+				}
+				break;
+			}
+			if (consumedNext) i += 1;
+			continue;
+		}
+		positionals.push(resolveOptionTarget(raw?.[i], arg, ctx, 0));
 	}
-	return undefined;
+	return { options, positionals };
+}
+
+function secondPositionalOutputTarget(
+	rest: readonly string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	spec: CommandOptionSpec,
+): ResolvedOptionTarget | undefined {
+	return parseCommandArgs(rest, raw, ctx, spec).positionals[1];
 }
 
 const SCP_SHORT_OPTS_WITH_VALUE = new Set(["c", "D", "F", "i", "J", "l", "o", "P", "S"]);
@@ -3985,33 +4227,19 @@ function isScpRemotePath(path: string): boolean {
 }
 
 function simpleOutputOptionTargets(
-	rest: string[],
+	rest: readonly string[],
 	raw: readonly ShellWord[] | undefined,
 	ctx: ShellVarContext | undefined,
+	spec: CommandOptionSpec,
 ): ResolvedOptionTarget[] {
 	const targets: ResolvedOptionTarget[] = [];
-	let endOpts = false;
-	for (let i = 0; i < rest.length; i++) {
-		const arg = rest[i]!;
-		if (!endOpts && arg === "--") {
-			endOpts = true;
-			continue;
-		}
-		if (endOpts) continue;
-		if (arg === "-o" || arg === "--output") {
-			const next = rest[i + 1];
-			if (next !== undefined) {
-				targets.push(resolveOptionTarget(raw?.[i + 1], next, ctx, 0));
-				i += 1;
-			}
-			continue;
-		}
-		if (arg.startsWith("--output=")) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, "--output=".length));
-			continue;
-		}
-		if (arg.startsWith("-o") && arg.length > 2) {
-			targets.push(resolveOptionTarget(raw?.[i], arg, ctx, 2));
+	for (const option of parseCommandArgs(rest, raw, ctx, spec).options) {
+		if (!option.value) continue;
+		if (
+			(option.kind === "short" && option.name === "o") ||
+			(option.kind === "long" && option.name === "--output")
+		) {
+			targets.push(option.value);
 		}
 	}
 	return targets;
@@ -5361,15 +5589,24 @@ function isForeignCwdReadOnlyCmd(cmd: string, rest: string[]): boolean {
 				rest,
 				undefined,
 				undefined,
-				cmd === "uniq" ? UNIQ_OPTIONS_WITH_VALUE : XXD_OPTIONS_WITH_VALUE,
+				cmd === "uniq" ? UNIQ_OPTION_SPEC : XXD_OPTION_SPEC,
 			) === undefined
 		);
 	}
 	if (cmd === "iconv" || cmd === "shuf") {
-		return simpleOutputOptionTargets(rest, undefined, undefined).length === 0;
+		return (
+			simpleOutputOptionTargets(
+				rest,
+				undefined,
+				undefined,
+				cmd === "iconv" ? ICONV_OPTION_SPEC : SHUF_OPTION_SPEC,
+			).length === 0
+		);
 	}
 	if (CROSS_WT_COMPRESSION_COMMANDS.has(cmd)) return compressorIsReadOnly(cmd, rest);
-	if (cmd === "tree") return simpleOutputOptionTargets(rest, undefined, undefined).length === 0;
+	if (cmd === "tree") {
+		return simpleOutputOptionTargets(rest, undefined, undefined, TREE_OPTION_SPEC).length === 0;
+	}
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") {
 		const parsed = parseSedPerlArgs("sed", rest);

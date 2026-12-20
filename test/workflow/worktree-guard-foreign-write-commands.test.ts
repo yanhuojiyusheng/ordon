@@ -728,3 +728,77 @@ describe("worktree-guard: non-git output file options", () => {
 		}
 	});
 });
+
+describe("worktree-guard: short-option clusters and implicit foreign outputs", () => {
+	it("blocks clustered output options, openssl/gpg implicit writes, and yq inplace writes", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`gpg -ao "${repo}/out.gpg" doc.txt`,
+			`gpg -ao"${repo}/out.gpg" doc.txt`,
+			`gpg2 -ao "${repo}/out.gpg" doc.txt`,
+			`tree -ao "${repo}/out.html"`,
+			`tree -ao"${repo}/out.html"`,
+			`shuf -ro "${repo}/out.txt" in.txt`,
+			`shuf -ro"${repo}/out.txt" in.txt`,
+			`iconv -co "${repo}/out.txt" -f utf8 in.txt`,
+			`iconv -co"${repo}/out.txt" -f utf8 in.txt`,
+			`uniq -cf 2 local.txt "${repo}/out.txt"`,
+			`xxd -ul 16 local.txt "${repo}/out.txt"`,
+			`openssl req -keyout "${repo}/k.pem"`,
+			`openssl req -keyout="${repo}/k.pem"`,
+			`openssl x509 -CAserial "${repo}/srl"`,
+			`openssl x509 -CAserial="${repo}/srl"`,
+			`openssl x509 -CA "${repo}/ca.pem" -CAcreateserial`,
+			`openssl x509 -CA="${repo}/ca.pem" -CAcreateserial`,
+			`gpg -b "${repo}/doc.txt"`,
+			`gpg --detach-sign "${repo}/doc.txt"`,
+			`gpg -s "${repo}/doc.txt"`,
+			`gpg --sign "${repo}/doc.txt"`,
+			`gpg --clearsign "${repo}/doc.txt"`,
+			`gpg --clear-sign "${repo}/doc.txt"`,
+			`gpg -e "${repo}/doc.txt"`,
+			`gpg --encrypt -r bob "${repo}/doc.txt"`,
+			`gpg -c "${repo}/doc.txt"`,
+			`gpg --symmetric "${repo}/doc.txt"`,
+			`gpg2 -b "${repo}/doc.txt"`,
+			`gpg -ab "${repo}/doc.txt"`,
+			`yq -i '.a = 1' "${repo}/a.yaml"`,
+			`yq --inplace '.a = 1' "${repo}/a.yaml"`,
+			`yq -iP '.a = 1' "${repo}/a.yaml"`,
+			`cd "${repo}" && yq -i '.a = 1' a.yaml`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected clustered/derived foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"gpg -ao out.gpg doc.txt",
+			`gpg -b -o out.sig "${repo}/doc.txt"`,
+			`gpg -ab -o out.asc "${repo}/doc.txt"`,
+			`gpg --verify sig "${repo}/doc.txt"`,
+			"gpg -b local.txt",
+			"tree -ao out.html",
+			`tree -a "${repo}"`,
+			"shuf -ro out.txt in.txt",
+			"iconv -co out.txt -f utf8 in.txt",
+			"uniq -cf 2 local.txt out.txt",
+			"xxd -ul 16 local.txt out.bin",
+			"openssl req -keyout key.pem -out local.csr",
+			`openssl x509 -CA "${repo}/ca.pem" -CAserial local.srl`,
+			`yq '.foo' "${repo}/a.yaml"`,
+			"yq -i '.a = 1' local.yaml",
+			"yq -iP '.a = 1' local.yaml",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected clustered/local or read-only command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
