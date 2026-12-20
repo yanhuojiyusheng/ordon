@@ -5,6 +5,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import { LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR } from "../project/paths.js";
 import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rack-protocol.js";
+import { normalizeLiteralPath } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import {
 	currentBranch,
@@ -138,7 +139,7 @@ function buildDiffCategoryStats(
 export interface DeliverWorktreeDiffResult {
 	text: string;
 	stat?: DeliverWorktreeDiffStat;
-	/** Repo-relative modified/untracked file paths relative to worktree baseline (normalized with `/`). */
+	/** Repo-relative modified/untracked file paths relative to worktree baseline (leading `./` stripped; other characters kept literal). */
 	touchedFiles?: string[];
 }
 
@@ -165,7 +166,7 @@ function summarizeWorktreeDiffStat(
 			if (parts.length < 3) continue;
 			const addedRaw = parts[0] ?? "";
 			const deletedRaw = parts[1] ?? "";
-			const filePath = parts.slice(2).join("\t").replace(/\\/g, "/").replace(/^\.\//, "");
+			const filePath = normalizeLiteralPath(parts.slice(2).join("\t"));
 			if (!filePath || seen.has(filePath)) continue;
 			seen.add(filePath);
 			if (addedRaw === "-" || deletedRaw === "-") {
@@ -181,7 +182,7 @@ function summarizeWorktreeDiffStat(
 		}
 	}
 	for (const rawFilePath of untracked) {
-		const filePath = rawFilePath.replace(/\\/g, "/").replace(/^\.\//, "");
+		const filePath = normalizeLiteralPath(rawFilePath);
 		if (!filePath || seen.has(filePath)) continue;
 		seen.add(filePath);
 		const info = inspectUntrackedFileStats(dir, rawFilePath);
@@ -330,8 +331,8 @@ export function formatDeliverWorktreeDiffDetailed(
 		const touchedFiles = inventory.error
 			? fallbackSummary?.touchedFiles
 			: [...new Set([
-					...inventory.files.map((f) => f.path.replace(/\\/g, "/").replace(/^\.\//, "")),
-					...untracked.map((f) => f.replace(/\\/g, "/").replace(/^\.\//, "")),
+					...inventory.files.map((f) => normalizeLiteralPath(f.path)),
+					...untracked.map((f) => normalizeLiteralPath(f)),
 				].filter(Boolean))];
 		return {
 			text: `${header}\n${bodyParts.join("\n")}\n(full diff exceeds ${maxInlineBytes} B inline cap; inspect with ${drillHint} or assign a reviewer)`,

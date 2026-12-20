@@ -656,6 +656,15 @@ export function normalizeScopePath(raw: string): string {
 		.replace(/\/+$/, "");
 }
 
+/**
+ * Normalize an actual repo-relative file path reported by git/disk without reinterpreting filename characters:
+ * strips only leading `./` segments. Never rewrites POSIX backslashes to `/` and never strips `:digits` or
+ * `#Ldigits` suffixes (a file may literally be named `foo.ts:12`), unlike `normalizeScopePath` for model-declared patterns.
+ */
+export function normalizeLiteralPath(raw: string): string {
+	return raw.replace(/^(?:\.\/)+/, "");
+}
+
 function hasGlobChars(pattern: string): boolean {
 	return GLOB_CHAR_RE.test(pattern);
 }
@@ -890,7 +899,7 @@ function segListsIntersect(segsA: readonly string[], segsB: readonly string[]): 
 
 /** Whether a concrete repo-relative file path matches one `writeScope` entry (string, `{ file }`, `{ dir }`, `{ path, symbols? }`, or glob). */
 export function matchesScopePattern(filePathRaw: string, patternRaw: WriteScopeEntry): boolean {
-	const file = normalizeScopePath(filePathRaw);
+	const file = normalizeLiteralPath(filePathRaw);
 	const parsed = parseWriteScopeEntry(patternRaw);
 	if (!file || !parsed) return false;
 	const pat = parsed.path;
@@ -924,7 +933,7 @@ export function matchesScopePattern(filePathRaw: string, patternRaw: WriteScopeE
 
 /** Whether a concrete repo-relative file path is covered by at least one entry in `writeScope` (or sits under `.pi/steward/tmp/`). */
 export function matchesWriteScope(filePathRaw: string, writeScope: readonly WriteScopeEntry[]): boolean {
-	const file = normalizeScopePath(filePathRaw);
+	const file = normalizeLiteralPath(filePathRaw);
 	if (!file) return false;
 	if (STEWARD_TMP_PATH_RE.test(file)) return true;
 	return writeScope.some((pattern) => matchesScopePattern(file, pattern));
@@ -936,7 +945,7 @@ export function findOutOfScopePaths(touchedFiles: readonly string[], writeScope:
 	const out: string[] = [];
 	const seen = new Set<string>();
 	for (const raw of touchedFiles) {
-		const norm = normalizeScopePath(raw);
+		const norm = normalizeLiteralPath(raw);
 		if (!norm || seen.has(norm)) continue;
 		if (!matchesWriteScope(norm, writeScope)) {
 			seen.add(norm);

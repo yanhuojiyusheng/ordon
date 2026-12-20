@@ -21,6 +21,7 @@ import {
 } from "../../src/workflow/brief.ts";
 import { readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { formatDeliverWorktreeDiffDetailed } from "../../src/workflow/worktree-show.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -88,6 +89,21 @@ describe("writeScope glob engine and brief contract", () => {
 		expect(findOutOfScopePaths(["src/team/approval.ts", "src/team/other.ts", ".pi/steward/tmp/note.md"], ["src/team/approval.ts"])).toEqual([
 			"src/team/other.ts",
 		]);
+	});
+
+	it("treats actual file paths literally so backslashes and :line/#L suffixes cannot bypass writeScope", () => {
+		expect(matchesWriteScope("src/a\\b.ts", ["src/a/*"])).toBe(false);
+		expect(matchesWriteScope("src/foo.ts:12", ["src/foo.ts"])).toBe(false);
+		expect(matchesWriteScope("src/foo.ts#L10", ["src/foo.ts"])).toBe(false);
+		expect(findOutOfScopePaths(["src/a\\b.ts", "src/foo.ts:12", "src/foo.ts#L10", "./src/foo.ts"], ["src/foo.ts"])).toEqual([
+			"src/a\\b.ts",
+			"src/foo.ts:12",
+			"src/foo.ts#L10",
+		]);
+		// Declared patterns still normalize Windows separators and :line/#L suffixes.
+		expect(matchesWriteScope("src/a/b.ts", ["src\\a\\b.ts"])).toBe(true);
+		expect(matchesScopePattern("src/team/approval.ts", "src/team/approval.ts:42-80")).toBe(true);
+		expect(matchesScopePattern("src/team/approval.ts", "src/team/approval.ts#L42")).toBe(true);
 	});
 
 	it("computes glob-vs-glob and path-vs-glob overlaps without false positives", () => {
@@ -488,4 +504,29 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 			await rt.settlePending(5_000);
 		}
 	});
+});
+
+it.runIf(process.platform !== "win32")("worktree-show touchedFiles keeps literal backslashes in real POSIX filenames", () => {
+	const dir = freshGitRepo("wt-literal-backslash");
+	const baseCommit = gitIn(dir, "rev-parse", "HEAD");
+	gitIn(dir, "branch", "base", baseCommit);
+	mkdirSync(join(dir, "src"), { recursive: true });
+	writeFileSync(join(dir, "src", "a\\b.ts"), "export const v = 1;\n", "utf8");
+	gitIn(dir, "add", "-A");
+	gitIn(dir, "commit", "-m", "add backslash file");
+	writeFileSync(join(dir, "src", "c\\d.ts"), "export const v = 2;\n", "utf8");
+
+	const diff = formatDeliverWorktreeDiffDetailed({
+		taskId: "t-wt-literal",
+		root: dir,
+		branch: "master",
+		base: "base",
+		baseCommit,
+		path: dir,
+		owner: "tester",
+		createdAt: Date.now(),
+	});
+	expect(diff?.touchedFiles).toEqual(expect.arrayContaining(["src/a\\b.ts", "src/c\\d.ts"]));
+	expect(diff?.touchedFiles).not.toContain("src/a/b.ts");
+	expect(diff?.touchedFiles).not.toContain("src/c/d.ts");
 });
