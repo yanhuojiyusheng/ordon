@@ -146,6 +146,10 @@ export async function updateTaskForHost(
 				refusedMessage = liveVerdict.reason ?? "update_task refused";
 				throw new Error(refusedMessage);
 			}
+			if (rec.state === "pending_review") {
+				refusedMessage = `Refused: task ${cleanId} is already awaiting settlement (pending_review); start a rework round via create_wf({ wfId: "${rec.workflowId ?? cleanId}", ... }) instead of update_wf.`;
+				throw new Error(refusedMessage);
+			}
 			prevState = rec.state;
 			if (patch.writeScope !== undefined) {
 				try {
@@ -289,13 +293,6 @@ export async function updateTaskForHost(
 			state: liveUpdated.state,
 			...(warnings.length ? { warnings } : {}),
 			message: `Task ${cleanId} of ${codename} (waiting on dependencies) updated; the revised contract will take effect automatically once its dependencies are satisfied.${warnNote}`,
-		};
-	}
-	if (prevState === "pending_review") {
-		return {
-			ok: false,
-			status: "blocked",
-			message: `Refused: task ${cleanId} is already awaiting settlement (pending_review); start a rework round via create_wf({ wfId: "${record.workflowId ?? cleanId}", ... }) instead of update_wf.`,
 		};
 	}
 	if (patch.writeScope !== undefined && prevState === "active") {
