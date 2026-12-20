@@ -827,6 +827,11 @@ function inlineConfigValueRunsGitPush(configArg: string, commandDepth: number): 
 	const key = configArg.slice(0, eq).trim();
 	if (!isExecutableGitConfigKey(key) || /^alias\./i.test(key)) return false;
 	const value = configArg.slice(eq + 1);
+	return executableCommandValueRunsGitPush(value, commandDepth);
+}
+
+/** Execute-config values fail closed on expansion; otherwise recursively inspect the command body. */
+function executableCommandValueRunsGitPush(value: string, commandDepth: number): boolean {
 	if (isDynamicToken(value) || value.includes("$") || value.includes("`")) return true;
 	const body = value.startsWith("!") ? value.slice(1) : value;
 	return commandContainsGitPush(body, commandDepth + 1);
@@ -845,6 +850,18 @@ interface ParsedEnvAssignment extends GitEnvAssignment {
 
 const GIT_CONFIG_ENV_RE =
 	/^(?:GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/;
+const EXECUTABLE_GIT_ENV_VARS = new Set([
+	"GIT_SSH_COMMAND",
+	"GIT_EXTERNAL_DIFF",
+	"GIT_PAGER",
+	"GIT_EDITOR",
+	"GIT_ASKPASS",
+	"GIT_SEQUENCE_EDITOR",
+]);
+
+function isTrackedGitEnvName(name: string): boolean {
+	return GIT_CONFIG_ENV_RE.test(name) || EXECUTABLE_GIT_ENV_VARS.has(name);
+}
 
 function isDynamicToken(token: string): boolean {
 	return (
@@ -863,7 +880,7 @@ function parseEnvAssignment(token: string): ParsedEnvAssignment | undefined {
 }
 
 function recordGitEnvAssignment(env: GitEnvConfig, assignment: ParsedEnvAssignment): void {
-	if (GIT_CONFIG_ENV_RE.test(assignment.name)) {
+	if (isTrackedGitEnvName(assignment.name)) {
 		env.set(assignment.name, { value: assignment.value, dynamic: assignment.dynamic });
 	}
 }
@@ -928,7 +945,7 @@ function applyInheritedGitEnvSegment(tokens: readonly string[], env: GitEnvConfi
 		for (const arg of args) {
 			if (arg === "--" || (arg.startsWith("-") && arg.length > 1) || isDynamicToken(arg)) continue;
 			const name = stripVarMarks(arg);
-			if (GIT_CONFIG_ENV_RE.test(name)) env.delete(name);
+			if (isTrackedGitEnvName(name)) env.delete(name);
 		}
 		return true;
 	}
@@ -970,6 +987,19 @@ function gitEnvMayDefineAlias(env: GitEnvConfig): boolean {
 		if (key === undefined || /^alias\./i.test(key.value)) return true;
 	}
 	return false;
+}
+
+/** Whether executable `GIT_*` values in the effective environment can run `git push`. */
+function gitEnvMayRunExecutableCommand(env: GitEnvConfig, commandDepth: number): boolean {
+	for (const [name, assignment] of env) {
+		if (!EXECUTABLE_GIT_ENV_VARS.has(name)) continue;
+		if (assignment.dynamic || executableCommandValueRunsGitPush(assignment.value, commandDepth)) return true;
+	}
+	return false;
+}
+
+function gitEnvMayRunGitPush(env: GitEnvConfig, commandDepth: number): boolean {
+	return gitEnvMayDefineAlias(env) || gitEnvMayRunExecutableCommand(env, commandDepth);
 }
 
 /** Record an inline `git -c alias.<name>=<value>` config argument; the last assignment wins. */
@@ -1729,7 +1759,7 @@ function tokensRunGitPush(
 		// An unquoted variable or variable basename in command-head position could expand to `git`; fail closed only
 		// when the trailing words look like a git invocation (`$BIN push`, `"$BIN" -C . push`) so ordinary commands
 		// like `$BIN --version` or `"$HOME/bin/rg" push` stay allowed.
-		if (gitEnvMayDefineAlias(gitEnv)) return true;
+		if (gitEnvMayRunGitPush(gitEnv, depth)) return true;
 		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
 	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
@@ -1751,7 +1781,7 @@ function tokensRunGitPush(
 	}
 	const commandHead = commandBasename(commandWord);
 	if (commandHead === "git") {
-		if (gitEnvMayDefineAlias(gitEnv)) return true;
+		if (gitEnvMayRunGitPush(gitEnv, depth)) return true;
 		return gitTokensRunPush(tokens.slice(i + 1), new Map(), new Set(), 0, depth);
 	}
 	if (isKnownLauncherHead(commandHead)) {

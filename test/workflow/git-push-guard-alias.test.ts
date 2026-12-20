@@ -337,6 +337,84 @@ it("guard allows ordinary git commands without external config injection", () =>
 	}
 });
 
+it("guard blocks executable git environment variables that run git push", () => {
+	const names = [
+		"GIT_SSH_COMMAND",
+		"GIT_EXTERNAL_DIFF",
+		"GIT_PAGER",
+		"GIT_EDITOR",
+		"GIT_ASKPASS",
+		"GIT_SEQUENCE_EDITOR",
+	];
+	const commands = [
+		"GIT_SSH_COMMAND='git push origin main #' git fetch",
+		"GIT_EXTERNAL_DIFF='git push origin main' git diff",
+		"GIT_PAGER='git push origin main' git log",
+		"GIT_EDITOR='git push origin main' git commit -m test",
+		"GIT_ASKPASS='git push origin main' git fetch",
+		"GIT_SEQUENCE_EDITOR='git push origin main' git rebase -i HEAD",
+		"GIT_PAGER='git -C . push origin main' git log",
+		"GIT_EDITOR='!git push origin main' git commit -m test",
+		"export GIT_PAGER='git push origin main'; unset -f GIT_PAGER; git log",
+	];
+	for (const name of names) {
+		commands.push(
+			`${name}='git push origin main #' git status`,
+			`env ${name}='git push origin main #' git status`,
+			`export ${name}='git push origin main #'; git status`,
+			`declare -x ${name}='git push origin main #'; git status`,
+			`typeset -x ${name}='git push origin main #'; git status`,
+			`local ${name}='git push origin main #'; git status`,
+			`${name}='git push origin main #'\ngit status`,
+			`${name}=$CMD git status`,
+			`env ${name}="$CMD" git status`,
+		);
+	}
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+});
+
+it("guard allows static safe executable git environment variables and clears them with unset", () => {
+	const names = [
+		"GIT_SSH_COMMAND",
+		"GIT_EXTERNAL_DIFF",
+		"GIT_PAGER",
+		"GIT_EDITOR",
+		"GIT_ASKPASS",
+		"GIT_SEQUENCE_EDITOR",
+	];
+	const commands = [
+		"GIT_SSH_COMMAND='ssh -o BatchMode=yes' git fetch",
+		"GIT_EXTERNAL_DIFF=diff git diff",
+		"GIT_PAGER=cat git log",
+		"GIT_EDITOR=vim git commit -m test",
+		"GIT_ASKPASS=/usr/bin/ssh-askpass git fetch",
+		"GIT_SEQUENCE_EDITOR=vim git rebase -i HEAD",
+		"env GIT_PAGER=cat git log",
+		"export GIT_EDITOR=vim; git commit -m test",
+		"declare -x GIT_PAGER=cat; git log",
+		"typeset -x GIT_PAGER=cat; git log",
+		"local GIT_PAGER=cat; git log",
+		"GIT_PAGER=cat\ngit log",
+		"GIT_PAGER='less -R' git log",
+		"GIT_EXTERNAL_DIFF='diff -u' git diff",
+		"GIT_PAGER='git status' git log",
+		"GIT_PAGER= git log",
+		"GIT_PAGER='git push origin main' env -u GIT_PAGER git log",
+		"export GIT_PAGER='git push origin main'; env -u GIT_PAGER git log",
+	];
+	for (const name of names) {
+		commands.push(
+			`export ${name}='git push origin main'; unset ${name}; git status`,
+			`${name}='git push origin main'; unset ${name}; git status`,
+		);
+	}
+	for (const command of commands) {
+		expect(containsGitPushCommand(command), `must not flag: ${command}`).toBe(false);
+	}
+});
+
 it("guarded call sites reject inline alias git push bypasses", () => {
 	for (const check of [
 		"git -c alias.p=push p",
