@@ -105,6 +105,47 @@ describe("workflow graph drawing", () => {
 		}
 	});
 
+	it("draws distinct outcome labels for pass and fail self-loops on the same node", () => {
+		for (const density of ["card", "pill"] as const) {
+			const wf = sampleWorkflow({
+				nodes: [wfNode("a", { state: "failed", label: "builder" })],
+				edges: [
+					wfEdge("a", "a", { when: "pass", back: true, max: 1, runs: 1 }),
+					wfEdge("a", "a", { when: "fail", back: true, max: 2, runs: 1 }),
+				],
+			});
+			const layout = layoutWorkflowGraph(wf, density);
+			const passRoute = layout.routes.find((r) => wf.edges[r.edge]!.when === "pass")!;
+			const failRoute = layout.routes.find((r) => wf.edges[r.edge]!.when === "fail")!;
+			expect(passRoute.label).toBeDefined();
+			expect(failRoute.label).toBeDefined();
+			expect(passRoute.label).not.toEqual(failRoute.label);
+			const box = layout.boxes.get("a")!;
+			for (const route of [passRoute, failRoute]) {
+				const label = route.label!;
+				expect(label.x).toBeGreaterThanOrEqual(0);
+				expect(label.x).toBeLessThan(layout.width);
+				expect(label.y).toBeGreaterThanOrEqual(0);
+				expect(label.y).toBeLessThan(layout.height);
+				expect(label.x >= box.x + box.w || label.x < box.x || label.y < box.y || label.y >= box.y + box.h).toBe(true);
+			}
+
+			const canvas = new Canvas(layout.width, layout.height);
+			const palette = createPalette(fakeTheme(), false, "en");
+			drawWorkflowGraph(canvas, wf, layout, { x: 0, y: 0, w: layout.width, h: layout.height }, { x: 0, y: 0 }, {
+				palette,
+				lang: "en",
+				now: NOW,
+				motion: false,
+			});
+			const text = canvas.toLines().map(strip).join("\n");
+			expect(text).toContain("✓");
+			expect(text).toContain("✗");
+			expect(canvas.getChar(passRoute.label!.x, passRoute.label!.y)).toBe("✓");
+			expect(canvas.getChar(failRoute.label!.x, failRoute.label!.y)).toBe("✗");
+		}
+	});
+
 	it("renders a one-row pill density", () => {
 		const { lines } = draw("pill");
 		const text = lines.join("\n");

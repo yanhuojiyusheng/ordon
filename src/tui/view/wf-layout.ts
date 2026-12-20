@@ -484,7 +484,7 @@ export function layoutWorkflowGraph(wf: Pick<ViewWorkflow, "nodes" | "edges">, d
 				? plan.aBottom
 					? { x: sx + 1, y: sy }
 					: ox > sx
-						? { x: sx, y: sy }
+						? { x: ox, y: sy } // Own channel column so back edges sharing a source port never share a label cell.
 						: undefined
 				: undefined;
 		routes.push({
