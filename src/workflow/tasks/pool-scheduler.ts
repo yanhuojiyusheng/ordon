@@ -20,6 +20,7 @@ import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../tea
 import { isPoolRole, type MemberPool, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
+import type { GraphWorkflowRecord } from "../graph-model.js";
 import { readWorkflowLedger } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
@@ -59,6 +60,53 @@ export interface PoolSchedulerHooks {
 	fireMembers(names: string[], options?: { actor?: string; archive?: boolean }): Promise<{ ok: boolean; message: string }>;
 	syncMemberContext(member: string, force?: boolean): Promise<void>;
 	onChange(): void;
+}
+
+function workflowParticipants(wf: GraphWorkflowRecord): Set<string> {
+	const participants = new Set<string>();
+	for (const name of wf.contributors) {
+		if (name) participants.add(name);
+	}
+	for (const node of Object.values(wf.nodes)) {
+		if (node.assignedMember) participants.add(node.assignedMember);
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.assignedMember) participants.add(ns.assignedMember);
+		}
+	}
+	return participants;
+}
+
+/**
+ * Default context mode when a `worker` pool member claims a workflow step without an explicit `contextMode`:
+ * - Brand-new `wfId` Round 1 first activation defaults to `"distilled"`, cutting off unrelated prior task history
+ *   while preserving verified project knowledge.
+ * - Same-`wfId` inner loop re-entry (`node.activations > 1`) and `create_wf({ wfId })` rework rounds (`wf.round > 1`)
+ *   keep `"continue"` affinity for the claiming member (while a different member stepping into a workflow for the first
+ *   time still distills away their unrelated prior history).
+ * - Explicit `contextMode`, non-worker pools (`reviewer` / `explorer`), and non-workflow tasks keep their original mode.
+ */
+export function resolveDefaultWorkerPoolContextMode(
+	host: RuntimeHost,
+	pool: Pick<MemberPool, "role">,
+	memberName: string,
+	explicitContextMode: ContextMode | undefined,
+	workflowId: string | undefined,
+	workflowNodeId?: string,
+): ContextMode | undefined {
+	if (explicitContextMode !== undefined) return explicitContextMode;
+	if (pool.role !== "worker" || !workflowId) return undefined;
+	const wf = readWorkflowLedger(host.paths).workflows[workflowId];
+	if (!wf) return "distilled";
+	const participants = workflowParticipants(wf);
+	if (participants.has(memberName)) return "continue";
+	const isReworkOrLoop =
+		wf.round > 1 ||
+		(wf.roundsHistory?.length ?? 0) > 0 ||
+		(workflowNodeId ? (wf.nodes[workflowNodeId]?.activations ?? 1) > 1 : false);
+	if (isReworkOrLoop && participants.size === 0) return "continue";
+	return "distilled";
 }
 
 /** Check whether a pool member is genuinely idle and eligible to claim the next queued pool task. */
@@ -787,7 +835,15 @@ export function drainPoolQueueForHost(
 			spec?.readOnly ?? row.readOnly,
 			spec?.writeScope ?? row.brief?.writeScope,
 		);
-		const effectiveContextMode: ContextMode | undefined = spec?.contextMode ?? row.contextMode;
+		const explicitContextMode: ContextMode | undefined = spec?.contextMode ?? row.contextMode;
+		const effectiveContextMode = resolveDefaultWorkerPoolContextMode(
+			host,
+			pool,
+			memberName,
+			explicitContextMode,
+			row.workflowId,
+			row.workflowNodeId,
+		);
 		if (effectiveContextMode) pendingTask.contextMode = effectiveContextMode;
 		if (row.worktreeId) pendingTask.worktreeId = row.worktreeId;
 
@@ -812,6 +868,7 @@ export function drainPoolQueueForHost(
 					live.reportPath = claimedReportPath;
 					live.state = "active";
 					live.generation = pendingTask.generation;
+					if (effectiveContextMode) live.contextMode = effectiveContextMode;
 					if (sessionId) {
 						live.run = {
 							sessionId,

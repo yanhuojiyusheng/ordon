@@ -13,7 +13,12 @@ import { locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf } from "../../team/department.js";
 import { resolvePoolInScope } from "../../team/pool.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
-import { enqueueWaitingPoolTaskForHost, pickBestIdlePoolMember, type PoolSchedulerHooks } from "./pool-scheduler.js";
+import {
+	enqueueWaitingPoolTaskForHost,
+	pickBestIdlePoolMember,
+	resolveDefaultWorkerPoolContextMode,
+	type PoolSchedulerHooks,
+} from "./pool-scheduler.js";
 import { formatVerificationBlock } from "../verification.js";
 import { readTaskVerification } from "../verification-store.js";
 import {
@@ -523,6 +528,17 @@ export async function createTaskForHost(
 		if (idleMember) {
 			resolved = idleMember;
 			claimedFromPool = matchedPool.name;
+			const defaultedContextMode = resolveDefaultWorkerPoolContextMode(
+				host,
+				matchedPool,
+				idleMember,
+				effectiveBrief?.contextMode,
+				workflowMeta?.workflowId,
+				workflowMeta?.workflowNodeId,
+			);
+			if (defaultedContextMode && !effectiveBrief?.contextMode) {
+				effectiveBrief = { ...effectiveBrief, contextMode: defaultedContextMode };
+			}
 		} else {
 			if (reviewOfId) {
 				const subj = host.assignedTasks.get(reviewOfId);
