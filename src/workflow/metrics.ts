@@ -933,6 +933,7 @@ export function renderCostReport(input: {
 	// fold those members' task usage into the total so the same report's "total" never misses departed members.
 	const knownMembers = new Set(input.members.map((row) => row.name).filter((name): name is string => Boolean(name)));
 	if (input.boss) knownMembers.add("boss");
+	let foldedDeparted = 0;
 	if (lines.length > 0) {
 		const seen = new Set<string>();
 		for (const record of input.metrics) {
@@ -940,6 +941,7 @@ export function renderCostReport(input: {
 			const key = metricRecordKey(record);
 			if (seen.has(key)) continue;
 			seen.add(key);
+			foldedDeparted += 1;
 			addToTotal(record.usage, record.usage.total, record.cost);
 		}
 	}
@@ -948,7 +950,9 @@ export function renderCostReport(input: {
 	const summary = summarizeTaskMetrics(input.metrics);
 	if (lines.length === 0 && summary.totalTasks === 0) return [];
 
-	if (lines.length > 1 || input.boss) {
+	// Print the Total row whenever it aggregates more than the single visible row: multiple rows, boss, or folded departed members
+	// (a lone member row with no boss and no departed usage stays as-is without a redundant total).
+	if (lines.length > 1 || input.boss || foldedDeparted > 0) {
 		lines.push(
 			`${t("Total", "合计").padEnd(18)} ${totalUsage.total} tok  $${totalCost.toFixed(4)}  ${formatCacheRate(totalUsage)}`,
 		);

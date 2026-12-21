@@ -219,6 +219,55 @@ it("metrics: the total includes historical task cost of members who left", async
 	expect(total.includes("3650 tok") && total.includes("$0.0550"), `the total must include a departed member's historical cost: ${JSON.stringify(lines)}`).toBeTruthy();
 });
 
+it("metrics: a single on-duty member without a boss still renders the Total row when departed members' usage is folded in", async () => {
+	const { renderCostReport } = __load10;
+	const base: TaskMetricRecord = {
+		version: 1,
+		taskId: "t-base",
+		member: "w1",
+		codename: "Rusty",
+		role: "worker",
+		department: "docs",
+		status: "done",
+		startedAt: 1000,
+		finishedAt: 3000,
+		durationMs: 2000,
+		usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+		cost: 0.015,
+		worktree: false,
+		retries: 0,
+	};
+	const departed: TaskMetricRecord = {
+		...base,
+		taskId: "t-departed",
+		member: "w9",
+		codename: "Nine",
+		department: "",
+		usage: { input: 100, output: 50, cacheRead: 200, cacheWrite: 0, total: 350 },
+		cost: 0.01,
+	};
+	const members = [{
+		who: "Rusty(w1)",
+		name: "w1",
+		role: "worker" as const,
+		cost: 0.015,
+		tokens: 1100,
+		usage: { input: 200, output: 100, cacheRead: 800, cacheWrite: 0, total: 1100 },
+	}];
+	const lines = renderCostReport({
+		members,
+		metrics: [{ ...base, taskId: "t-current" }, departed],
+	});
+	const total = lines.find((line) => line.includes("Total")) ?? "";
+	expect(total.includes("1450 tok") && total.includes("$0.0250"), `a lone member row must not hide folded departed usage: ${JSON.stringify(lines)}`).toBeTruthy();
+
+	// Explicit expectation: a lone member row with no boss and no departed metrics keeps the existing compact output (no Total row),
+	// and its single row already carries the whole usage.
+	const lone = renderCostReport({ members, metrics: [{ ...base, taskId: "t-current" }] });
+	expect(lone.some((line) => line.includes("Total")), `a lone row without departed usage keeps the compact output: ${JSON.stringify(lone)}`).toBe(false);
+	expect(lone[0]?.includes("1100 tok") && lone[0]?.includes("$0.0150"), `the lone row keeps its usage: ${JSON.stringify(lone)}`).toBeTruthy();
+});
+
 it("usage: alternating foreground sessions sync only their own deltas, and revisiting or reloading an old session never double-counts", async () => {
 	const { StewardRuntime, freshProject } = __ctx;
 	const { readFileSync, writeFileSync, rmSync } = await import("node:fs");
