@@ -407,6 +407,7 @@ export function deliverReportForHost(
 					reportPath?: string;
 					deliverableVersion?: number;
 					deliverablePath?: string;
+					deliverableVerdict?: DeliverableVerdict;
 					reworkCount: number;
 					briefFiles?: string[];
 					touchedFiles?: string[];
@@ -758,6 +759,7 @@ export function deliverReportForHost(
 						reportPath: rec.reportPath,
 						deliverableVersion: rec.deliverableVersion,
 						deliverablePath: rec.deliverablePath,
+						...(rec.deliverableVerdict ? { deliverableVerdict: rec.deliverableVerdict } : {}),
 						reworkCount: rec.reworkCount ?? 0,
 						...(rec.brief?.files?.length ? { briefFiles: rec.brief.files } : {}),
 						...(rec.deliverableTouchedFiles?.length ? { touchedFiles: rec.deliverableTouchedFiles } : {}),
@@ -869,6 +871,9 @@ export function deliverReportForHost(
 							: {}),
 						...(closedAutoSnapshot.deliverablePath
 							? { deliverablePath: closedAutoSnapshot.deliverablePath }
+							: {}),
+						...(closedAutoSnapshot.deliverableVerdict
+							? { deliverableVerdict: closedAutoSnapshot.deliverableVerdict }
 							: {}),
 						reworkCount: closedAutoSnapshot.reworkCount,
 						...(closedAutoSnapshot.touchedFiles?.length ? { touchedFiles: closedAutoSnapshot.touchedFiles } : {}),

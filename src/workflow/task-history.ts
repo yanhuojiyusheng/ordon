@@ -13,6 +13,7 @@ import {
 	type DismissedFinding,
 	type TaskContract,
 } from "./brief.js";
+import { normalizeDeliverableVerdict, type DeliverableVerdict } from "./deliverable.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { normalizeTaskDependenciesLenient, type TaskDependency } from "./task-deps.js";
 import { readTaskLedger, redactTaskBriefText } from "./task-store.js";
@@ -78,6 +79,8 @@ export interface TaskHistoryRecord {
 	reportPath?: string;
 	deliverableVersion?: number;
 	deliverablePath?: string;
+	/** Explicit structured verdict (`"pass"` | `"fail"`) from `deliver({ verdict })`, kept so conditional edges on a closed task route like a live one. */
+	deliverableVerdict?: DeliverableVerdict;
 	reworkCount?: number;
 	/** Aggregated verification stats captured before the task closed and its ledger was cleared. */
 	totalVerifyRuns?: number;
@@ -328,6 +331,9 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 				? { deliverableVersion: Math.floor(raw.deliverableVersion) }
 				: {}),
 			...(typeof raw.deliverablePath === "string" && raw.deliverablePath ? { deliverablePath: raw.deliverablePath } : {}),
+			...(normalizeDeliverableVerdict(raw.deliverableVerdict)
+				? { deliverableVerdict: normalizeDeliverableVerdict(raw.deliverableVerdict) }
+				: {}),
 			...(typeof raw.reworkCount === "number" && Number.isFinite(raw.reworkCount) && raw.reworkCount >= 0
 				? { reworkCount: Math.floor(raw.reworkCount) }
 				: {}),
@@ -504,6 +510,9 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 			? { deliverableVersion: Math.floor(record.deliverableVersion) }
 			: {}),
 		...(record.deliverablePath ? { deliverablePath: record.deliverablePath } : {}),
+		...(normalizeDeliverableVerdict(record.deliverableVerdict)
+			? { deliverableVerdict: normalizeDeliverableVerdict(record.deliverableVerdict) }
+			: {}),
 		...(typeof record.reworkCount === "number" && Number.isFinite(record.reworkCount) && record.reworkCount >= 0
 			? { reworkCount: Math.floor(record.reworkCount) }
 			: {}),

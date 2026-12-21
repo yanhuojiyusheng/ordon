@@ -399,7 +399,7 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 	}
 	if (ext.histTask) {
 		if (ext.histTask.outcome !== "done") return "skipped";
-		return verdictMatches(e.when, undefined) ? "fired" : "skipped";
+		return verdictMatches(e.when, ext.histTask.deliverableVerdict) ? "fired" : "skipped";
 	}
 	return "skipped";
 }

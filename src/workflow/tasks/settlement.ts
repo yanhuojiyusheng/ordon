@@ -1463,6 +1463,7 @@ async function finishTaskLocked(
 				...(settledReportPath ? { reportPath: settledReportPath } : {}),
 				...(finalRec.deliverableVersion !== undefined ? { deliverableVersion: finalRec.deliverableVersion } : {}),
 				...(finalRec.deliverablePath ? { deliverablePath: finalRec.deliverablePath } : {}),
+				...(finalRec.deliverableVerdict ? { deliverableVerdict: finalRec.deliverableVerdict } : {}),
 				reworkCount,
 				...(verificationStats.totalVerifyRuns > 0 ? verificationStats : {}),
 				...(completedTouchedFiles ? { touchedFiles: completedTouchedFiles } : {}),
