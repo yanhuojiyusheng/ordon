@@ -377,14 +377,20 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 	let nextRunOutcome: { status: "done" | "failed"; text: string; error?: string } = { status: "done", text: "ok" };
 	rt.pool.say = async () => {};
 	rt.pool.insert = async () => "";
-	rt.pool.runTask = async () => nextRunOutcome;
+	// Hold the first member turn open so t1 stays active while its plan is attached; the plan is frozen once the
+	// turn ends and the task drops to pending_review.
+	let holdTurns = true;
+	const turnReleases: Array<() => void> = [];
+	rt.pool.runTask = async () => {
+		if (holdTurns) await new Promise<void>((resolve) => turnReleases.push(resolve));
+		return nextRunOutcome;
+	};
 
 	try {
 		rt.start();
 		const t1 = await rt.createTask("w1", "Build feature A");
-		await rt.settlePending(3000);
 
-		// Attach a plan to t1 before delivering
+		// Attach a plan to t1 while the task is still active (the held turn has not ended yet).
 		const planRes = rt.updatePlan("w1", {
 			taskId: t1.taskId,
 			steps: [
@@ -392,7 +398,12 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 				{ title: "Verify edge cases", status: "done" },
 			],
 		});
-		expect(planRes.ok).toBe(true);
+		expect(planRes.ok, `an active task's checklist must be accepted: ${planRes.message}`).toBe(true);
+
+		// Release the held turn: it finishes without a report, dropping t1 to pending_review.
+		holdTurns = false;
+		for (const release of turnReleases.splice(0)) release();
+		await rt.settlePending(3000);
 
 		const w1 = loadTeam(paths).members.w1!;
 		const delivery = (rt as unknown as { delivery: { deliverDeliverable: (m: typeof w1, e: RackEvent) => void } }).delivery;
@@ -423,7 +434,8 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 			result: "Feature A implemented.",
 		});
 
-		// Update plan for v2 delivery, deliver v2 cleanly, then finish_task: archives plan to task-history.jsonl and stores project-relative path in facts.json
+		// The delivered plan is frozen while pending_review: a round-two rewrite is refused with the gentle archived
+		// receipt and never touches the archived plan; deliver v2 still works through the reworkResponse path.
 		const roundTwoPlan = rt.updatePlan("w1", {
 			taskId: t1.taskId,
 			steps: [
@@ -431,7 +443,12 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 				{ title: "Re-run the suite", status: "in_progress" },
 			],
 		});
-		expect(roundTwoPlan.ok, `the round-two checklist must be accepted: ${roundTwoPlan.message}`).toBe(true);
+		expect(roundTwoPlan.ok, `a pending_review plan rewrite must stay gentle: ${roundTwoPlan.message}`).toBe(true);
+		expect(roundTwoPlan.message, "the frozen plan answers with the archived receipt").toBe("Plan already archived on deliver");
+		expect(readTaskLedger(paths).get(t1.taskId)?.plan?.steps.map((step) => step.title), "the archived plan must stay unchanged").toEqual([
+			"Inspect module",
+			"Verify edge cases",
+		]);
 
 		delivery.deliverDeliverable(w1, {
 			kind: "deliver",
@@ -450,12 +467,12 @@ it("deliver edge invariants: archives plan, records project-relative fact path, 
 		const fin = await rt.finishTask("boss", t1.taskId, { outcome: "done" });
 		expect(fin.ok).toBe(true);
 		const hist = readTaskHistory(paths).find((h) => h.taskId === t1.taskId);
-		// The archive must carry round two's checklist: the landed rework already dropped round one's.
-		expect(hist?.plan?.steps.map((step) => step.title), `the archived plan must be the round-two checklist: ${JSON.stringify(hist?.plan)}`).toEqual([
-			"Guard malformed input",
-			"Re-run the suite",
+		// The archive carries the delivered checklist; the refused round-two rewrite must never leak into task-history.
+		expect(hist?.plan?.steps.map((step) => step.title), `the archived plan must be the delivered checklist: ${JSON.stringify(hist?.plan)}`).toEqual([
+			"Inspect module",
+			"Verify edge cases",
 		]);
-		expect(hist?.plan?.steps.map((step) => step.title), "a cleared round-one step must never be archived").not.toContain("Inspect module");
+		expect(JSON.stringify(hist?.plan), "a refused pending_review rewrite must never be archived").not.toContain("Guard malformed input");
 		const fact = readFacts(paths).find((f) => f.taskId === t1.taskId);
 		expect(fact?.report).toBe(`.pi/steward/teams/default/members/worker-Lin-w1/deliverables/${t1.taskId}.v2.md`);
 

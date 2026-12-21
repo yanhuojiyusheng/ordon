@@ -199,40 +199,27 @@ function executeMemberPlan(host: RuntimeHost, actor: MemberIdentity, event: Plan
 	host.reloadAssignedTasks();
 	const ownTasks = host.assignedTasksOf(actor.name);
 	const ownOpen = ownTasks.filter((rec) => rec.state === "active" || rec.state === "queued");
-	const isAdvanceOrClose =
-		(event.advance !== undefined && event.advance !== false) ||
-		(Array.isArray(event.steps) &&
-			(event.steps.length === 0 || event.steps.every((s) => s.status === "done")));
+	const archivedReply = (taskId: string, plan: { note?: string; steps: unknown[] } | undefined): MemberRpcReply & { stale?: boolean } => ({
+		ok: true,
+		text: "Plan already archived on deliver",
+		details: {
+			planStatus: "archived",
+			taskId,
+			...(plan ? { note: plan.note, steps: plan.steps } : { steps: [] }),
+		},
+	});
 	const explicitId = event.taskId?.trim() || undefined;
 	if (explicitId) {
 		const openHit = ownOpen.find((rec) => rec.taskId === explicitId);
 		if (!openHit) {
+			// Any action on a delivered (pending_review) task is refused with the gentle archived receipt: its plan was
+			// archived into the deliverable and stays frozen until a rework reactivates the task.
 			const pendingHit = ownTasks.find((rec) => rec.taskId === explicitId && rec.state === "pending_review");
-			if (isAdvanceOrClose && pendingHit) {
-				return {
-					ok: true,
-					text: "Plan already archived on deliver",
-					details: {
-						planStatus: "archived",
-						taskId: explicitId,
-						...(pendingHit.plan ? { note: pendingHit.plan.note, steps: pendingHit.plan.steps } : { steps: [] }),
-					},
-				};
-			}
+			if (pendingHit) return archivedReply(explicitId, pendingHit.plan);
 		}
 	} else if (ownOpen.length === 0) {
 		const pendingHit = ownTasks.find((rec) => rec.state === "pending_review");
-		if (isAdvanceOrClose && pendingHit) {
-			return {
-				ok: true,
-				text: "Plan already archived on deliver",
-				details: {
-					planStatus: "archived",
-					taskId: pendingHit.taskId,
-					...(pendingHit.plan ? { note: pendingHit.plan.note, steps: pendingHit.plan.steps } : { steps: [] }),
-				},
-			};
-		}
+		if (pendingHit) return archivedReply(pendingHit.taskId, pendingHit.plan);
 	}
 	const payload: Record<string, unknown> = {
 		...(explicitId ? { taskId: explicitId } : {}),

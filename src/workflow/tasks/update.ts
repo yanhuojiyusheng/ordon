@@ -359,9 +359,19 @@ export function updatePlanForHost(
 	if (!checked.ok) return { ok: false, message: checked.message };
 
 	hooks.reloadAssignedTasks();
-	const ownOpen = hooks.assignedTasksOf(actor).filter(
+	const ownAll = hooks.assignedTasksOf(actor);
+	const ownOpen = ownAll.filter(
 		(rec) => rec.state === "active" || rec.state === "queued",
 	);
+	// A delivered task's plan is archived into the deliverable: the member's plan must stay frozen until a rework
+	// reactivates the task, so any plan write against `pending_review` (partial steps, clear, advance) is refused
+	// before touching the ledger — no plan/revision/lastProgressAt change, no task-history entry.
+	const archivedOnDeliver = (taskId: string, plan: TaskPlanSnapshot | undefined): UpdatePlanResult => ({
+		ok: true,
+		taskId,
+		plan: plan ? structuredClone(plan) : undefined,
+		message: "Plan already archived on deliver",
+	});
 	let targetTaskId = checked.taskId;
 	if (targetTaskId) {
 		const exact = host.assignedTasks.get(targetTaskId);
@@ -371,10 +381,15 @@ export function updatePlanForHost(
 		if (exact.target !== actor) {
 			return { ok: false, message: `Task ${targetTaskId} is not yours, so you cannot write a plan for it` };
 		}
+		if (exact.state === "pending_review") {
+			return archivedOnDeliver(targetTaskId, exact.plan);
+		}
 	} else {
 		const activeOwn = ownOpen.filter((rec) => rec.state === "active");
 		const candidates = activeOwn.length > 0 ? activeOwn : ownOpen;
 		if (candidates.length === 0) {
+			const pendingOwn = ownAll.find((rec) => rec.state === "pending_review");
+			if (pendingOwn) return archivedOnDeliver(pendingOwn.taskId, pendingOwn.plan);
 			return {
 				ok: false,
 				message:
