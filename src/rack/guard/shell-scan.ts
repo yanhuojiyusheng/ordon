@@ -1956,11 +1956,13 @@ function scanLauncherWordStartsAt(
 		);
 	const launcherPayload = launcherShellPayload(cmd, rest);
 	if (launcherPayload !== undefined && asShellCommand(launcherPayload)) return true;
-	// Everything after `--` is the command line the launcher runs (`npm exec -- git stash`), tokens included.
+	// Everything after `--` (when `--` precedes any target binary) is the command line the launcher runs (`npm exec -- git stash`).
+	// Quote tokens via `joinShellWords` instead of `.join(" ")` so quoted arguments to passive tools are never re-split as shell code.
 	const trailing = launcherTrailingTokens(cmd, rest);
 	if (trailing && trailing.length > 0) {
 		if (detect(commandBasename(trailing[0]!), trailing.slice(1))) return true;
-		if (asShellCommand(trailing.join(" "))) return true;
+		const quotedTrailing = joinShellWords(trailing.map((text) => ({ text, expanded: false })));
+		if (asShellCommand(quotedTrailing)) return true;
 	}
 	// A launcher forwards to another binary (`pnpm exec git stash`, `npx pnpm install`, `pnpm -- git stash`): the command
 	// that really runs is the target, so it goes through the same detection instead of stopping at the manager head.
@@ -2055,7 +2057,23 @@ function launchRestOf(cmd: string, rest: string[]): string[] | undefined {
 function launcherTrailingTokens(cmd: string, rest: string[]): string[] | undefined {
 	const launchRest = launchRestOf(cmd, rest);
 	if (!launchRest) return undefined;
-	const separator = launchRest.indexOf("--");
+	// Only treat `--` as the launcher's own option terminator when no positional target binary has appeared yet:
+	// in `pnpm exec vitest run -- -t "git stash"`, `--` belongs to `vitest`, not to `pnpm exec`.
+	let separator = -1;
+	for (let i = 0; i < launchRest.length; i++) {
+		const token = launchRest[i]!;
+		if (!token) continue;
+		if (token === "--") {
+			separator = i;
+			break;
+		}
+		if (LAUNCHER_OPTS_WITH_VALUE.has(token)) {
+			i += 1;
+			continue;
+		}
+		if (token.startsWith("-") && token.length > 1) continue;
+		return undefined;
+	}
 	if (separator < 0) return undefined;
 	const tail = launchRest.slice(separator + 1).filter(Boolean);
 	return tail.length > 0 ? tail : undefined;

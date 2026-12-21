@@ -143,6 +143,11 @@ describe("worktree-guard: pnpm exec/-- launcher targets are inspected recursivel
 		const commands = [
 			"pnpm exec tsc --noEmit",
 			"pnpm exec vitest run test/workflow",
+			'pnpm exec vitest run -- -t "git stash"',
+			'pnpm exec vitest run -- -t "yarn"',
+			'pnpm exec rg -- "git stash" src/',
+			'npm exec -- echo "git stash"',
+			'npm exec -- vitest run -- -t "git stash"',
 			"pnpm exec git status",
 			"pnpm -- git status",
 			"pnpm -- echo hi",
