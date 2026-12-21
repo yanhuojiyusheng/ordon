@@ -2915,16 +2915,121 @@ function gitSubcommandHasCommandExecutionOption(sub: string, args: string[]): bo
 	return false;
 }
 
-function gitHasExternalDiffConfig(rest: string[], subIdx: number): boolean {
+const EXECUTABLE_GIT_CONFIG_KEYS = new Set([
+	"core.fsmonitor",
+	"diff.external",
+	"core.sshcommand",
+	"credential.helper",
+	"core.editor",
+	"core.pager",
+	"core.hooksPath".toLowerCase(),
+	"core.gitproxy",
+	"core.askpass",
+	"sequence.editor",
+	"uploadpack.packobjectshook",
+	"core.alternaterefscommand",
+	"gpg.program",
+]);
+
+/** Git config keys whose values can execute an external command or shell. */
+function isExecutableGitConfigKey(key: string): boolean {
+	const normalized = key.trim().toLowerCase();
+	if (EXECUTABLE_GIT_CONFIG_KEYS.has(normalized)) return true;
+	return (
+		/^pager\./.test(normalized) ||
+		/^tar\..+\.command$/.test(normalized) ||
+		/^merge\..+\.driver$/.test(normalized) ||
+		/^diff\..+\.textconv$/.test(normalized) ||
+		/^gpg\..+\.program$/.test(normalized) ||
+		/^difftool\..+\.cmd$/.test(normalized) ||
+		/^mergetool\..+\.cmd$/.test(normalized) ||
+		/^filter\..+\.(?:clean|smudge|process)$/.test(normalized)
+	);
+}
+
+/** Whether a shell expansion touched the config key rather than only its value. */
+function gitConfigPairHasDynamicKey(
+	rawWord: ShellWord | undefined,
+	pairStart: number,
+	eq: number,
+): boolean {
+	if (!rawWord?.expanded) return false;
+	if (!rawWord.expansions || rawWord.expansions.length === 0) return true;
+	return rawWord.expansions.some((expansion) => expansion.offset <= pairStart + eq);
+}
+
+/** Check `-c` and `--config-env` overrides for executable config commands that can write outside the worktree. */
+function gitExecutableConfigMutatesForeign(
+	rest: string[],
+	subIdx: number,
+	raw: readonly ShellWord[] | undefined,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	gitCwd: string,
+	ownWorktreesDir: string | undefined,
+	depth: number,
+	env?: Map<string, string>,
+	inherited?: InheritedGitConfig,
+): boolean {
 	for (let i = 0; i < subIdx; i++) {
 		const arg = rest[i]!;
+		if (!arg) continue;
 		let pair: string | undefined;
-		if (arg === "-c") pair = rest[i + 1];
-		else if (arg.startsWith("-c") && arg.length > 2) pair = arg.slice(2);
-		if (!pair) continue;
+		let rawWord: ShellWord | undefined;
+		let pairStart = 0;
+		let configEnv = false;
+		if (arg === "-c" || arg === "--config-env") {
+			pair = rest[i + 1];
+			rawWord = raw?.[i + 1];
+			configEnv = arg === "--config-env";
+			i += 1;
+		} else if (arg.startsWith("-c") && arg.length > 2) {
+			pair = arg.slice(2);
+			rawWord = raw?.[i];
+			pairStart = 2;
+		} else if (arg.startsWith("--config-env=")) {
+			pair = arg.slice("--config-env=".length);
+			rawWord = raw?.[i];
+			pairStart = "--config-env=".length;
+			configEnv = true;
+		} else {
+			if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) i += 1;
+			continue;
+		}
+		if (pair === undefined) {
+			if (rawWord?.expanded) return true;
+			continue;
+		}
+		const marked = rawWord?.expanded === true || (rawWord?.expansions?.length ?? 0) > 0;
 		const eq = pair.indexOf("=");
-		const key = (eq >= 0 ? pair.slice(0, eq) : pair).trim().toLowerCase();
-		if (key === "diff.external" || /^diff\..+\.textconv$/.test(key)) return true;
+		if (eq <= 0) {
+			if (marked) return true;
+			continue;
+		}
+		const key = pair.slice(0, eq).trim().toLowerCase();
+		if (!isExecutableGitConfigKey(key)) {
+			if (marked && gitConfigPairHasDynamicKey(rawWord, pairStart, eq)) return true;
+			continue;
+		}
+		if (configEnv) return true;
+		if (marked || gitConfigPairHasDynamicKey(rawWord, pairStart, eq)) return true;
+		const value = pair.slice(eq + 1);
+		if (!isLiteralConfigValue(value)) return true;
+		const body = value.startsWith("!") ? value.slice(1) : value;
+		if (
+			containsCrossWorktreeWriteCommandWithContext(
+				body,
+				baseCwd,
+				repoRoot,
+				depth + 1,
+				ownWorktreesDir,
+				inherited,
+				env,
+				gitCwd,
+			)
+		) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -3119,6 +3224,22 @@ function tokensMutateForeignGit(
 	const subIdx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
 	const sub = subIdx >= 0 ? rest[subIdx] : undefined;
 	const subArgs = subIdx >= 0 ? rest.slice(subIdx + 1) : [];
+	if (
+		subIdx >= 0 &&
+		gitExecutableConfigMutatesForeign(
+			rest,
+			subIdx,
+			raw,
+			baseCwd,
+			repoRoot,
+			gitCwd,
+			ownWorktreesDir,
+			depth,
+			env,
+			inherited,
+		)
+	)
+		return true;
 	// A subcommand folded from an expansion cannot be trusted as a builtin: it could resolve to a foreign-writing alias.
 	if (subIdx >= 0 && raw?.[subIdx]?.expanded) return true;
 	// Git aliases (`-c alias.x=...`, configured aliases) can hide foreign mutations behind a non-builtin subcommand.
@@ -3191,11 +3312,6 @@ function tokensMutateForeignGit(
 	const subRaw = raw?.slice(subIdx + 1);
 	const loweredSub = sub?.toLowerCase();
 	if (loweredSub && gitSubcommandHasCommandExecutionOption(loweredSub, subArgs)) return true;
-	if (
-		(loweredSub === "log" || loweredSub === "show" || loweredSub === "diff") &&
-		gitHasExternalDiffConfig(rest, subIdx)
-	)
-		return true;
 	if (loweredSub === "archive" || loweredSub === "diff" || loweredSub === "show" || loweredSub === "log" || loweredSub === "format-patch") {
 		const outputTargets = gitOutputOptionTargets(loweredSub, subArgs, subRaw, ctx);
 		if (outputTargets.length > 0) {
@@ -6894,8 +7010,24 @@ function containsCrossWorktreeWriteCommandWithContext(
 			}
 			if (effectiveCwd === CWD_UNKNOWN) {
 				if (hasUnknownCwdWriteRedirect(segment, effectiveRest, effectiveRaw, ctx)) return true;
-				if (effectiveCmd === "git" || effectiveCmd === "git.exe")
+				if (effectiveCmd === "git" || effectiveCmd === "git.exe") {
+					const unknownSubIdx = firstPositionalIndex(effectiveRest, GIT_GLOBAL_OPTS_WITH_VALUE, effectiveRaw);
+					if (
+						unknownSubIdx >= 0 &&
+						gitExecutableConfigMutatesForeign(
+							effectiveRest,
+							unknownSubIdx,
+							effectiveRaw,
+							baseCwd,
+							repoRoot,
+							CWD_UNKNOWN,
+							ownWorktreesDir,
+							depth,
+						)
+					)
+						return true;
 					return !isReadOnlyGitCommandForUnknownCwd(effectiveRest, effectiveRaw, ctx);
+				}
 				return !isForeignCwdReadOnlyCmd(effectiveCmd, effectiveRest, effectiveRaw, ctx);
 			}
 			const detect = (

@@ -1390,6 +1390,72 @@ describe("worktree-guard: command execution, temp-dir, and log-file options", ()
 	});
 });
 
+describe("worktree-guard: executable git config overrides", () => {
+	it("blocks foreign-writing -c values and --config-env executable keys while allowing safe literals", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const payload = `sh -c "touch ${repo}/src/a.ts"`;
+		const blocked = [
+			`git -c core.fsmonitor='sh -c "touch ${repo}/src/a.ts"' status`,
+			`git -c core.pager='sh -c "touch ${repo}/src/a.ts"' log`,
+			`git -c core.sshCommand='sh -c "touch ${repo}/src/a.ts"' fetch`,
+			`git -c filter.x.clean='touch ${repo}/src/a.ts' status`,
+			`git -c tar.x.command='touch ${repo}/src/a.ts' archive HEAD`,
+			`git --config-env=core.fsmonitor=FSM status`,
+			`git --config-env core.fsmonitor=FSM status`,
+			`git -ccore.editor='touch ${repo}/src/a.ts' status`,
+			`git -c core.pager='!${payload}' log`,
+			`git -c core.pager="$UNKNOWN" log`,
+			`git -c credential.helper='touch ${repo}/src/a.ts' status`,
+			`git -c core.gitProxy='touch ${repo}/src/a.ts' fetch`,
+			`git -c core.askPass='touch ${repo}/src/a.ts' status`,
+			`git -c sequence.editor='touch ${repo}/src/a.ts' rebase -i HEAD`,
+			`git -c uploadpack.packObjectsHook='touch ${repo}/src/a.ts' upload-pack .`,
+			`git -c core.alternateRefsCommand='touch ${repo}/src/a.ts' status`,
+			`git -c gpg.program='touch ${repo}/src/a.ts' tag -s`,
+			`git -c gpg.x.program='touch ${repo}/src/a.ts' tag -s`,
+			`git -c pager.log='touch ${repo}/src/a.ts' log`,
+			`git -c merge.ours.driver='touch ${repo}/src/a.ts' status`,
+			`git -c diff.x.textconv='touch ${repo}/src/a.ts' show`,
+			`git -c difftool.x.cmd='touch ${repo}/src/a.ts' difftool`,
+			`git -c mergetool.x.cmd='touch ${repo}/src/a.ts' mergetool`,
+			`git -c filter.x.smudge='touch ${repo}/src/a.ts' checkout`,
+			`git -c filter.x.process='touch ${repo}/src/a.ts' checkout`,
+			`cd $UNKNOWN && git -c core.pager='touch ${repo}/src/a.ts' log`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected executable git config block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+			expect(
+				containsCrossWorktreeWriteCommand(command, ownWt, repo),
+				`expected containsCrossWorktreeWriteCommand block: ${command}`,
+			).toBe(true);
+		}
+
+		const allowed = [
+			"git -c core.fsmonitor=false status",
+			"git -c core.pager=cat log",
+			"git -c merge.ours.driver=true status",
+			"git -c core.pager='!cat' log",
+			"git -c credential.helper=store status",
+			`git -C "${repo}" -c core.pager=cat log`,
+			`cd $UNKNOWN && git -c core.pager=cat log`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe executable git config allowed: ${command}`,
+			).toBeUndefined();
+			expect(
+				containsCrossWorktreeWriteCommand(command, ownWt, repo),
+				`expected safe executable git config not flagged: ${command}`,
+			).toBe(false);
+		}
+	});
+});
+
 describe("worktree-guard: printf -v arithmetic-subscript bypass", () => {
 	it("blocks printf -v with risky variable names while allowing plain printf", () => {
 		const { repo, ownWt } = createWorktreeFixture();
