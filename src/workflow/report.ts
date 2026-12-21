@@ -96,6 +96,8 @@ const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API[-_]?KEY|PRIVAT
 const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*("[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
 const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+("[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
 const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
+/** HashiCorp Vault service/batch/recovery tokens (`hvs.`, `hvb.`, `hvr.`). */
+const VAULT_TOKEN_RE = /\b(?:hvs|hvb|hvr)\.[A-Za-z0-9_-]{4,}\b/g;
 /**
  * Credentials in schemeful URLs/DSNs (`scheme://user:pass@host`, `scheme://:pass@host`, `scheme://token@host`).
  * The scheme is matched generically so database/message/protocol DSNs (mysql, mongodb+srv, redis, amqps, mssql, …) are
@@ -186,11 +188,17 @@ const SEVEN_ZIP_PASSWORD_RE = /(\b(?:7z|7za|7zr)\b[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'
 const SSH_KEYGEN_PASSPHRASE_RE = /(\bssh-keygen\b[^;&|\n]*?[ \t]-[A-Za-z]*N(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `openssl -passin/-passout pass:<password>`: only inline `pass:` values; `file:`/`env:` sources stay readable. */
 const OPENSSL_PASS_SECRET_RE = /([ \t](?:-passin|-passout)(?:[ \t]*=[ \t]*|[ \t]+)pass:)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `openssl enc -k <passphrase>` / `-k<passphrase>` / clustered `-ek <passphrase>`: scoped to `openssl enc` in the same command segment; `-kfile` stays untouched. */
+const OPENSSL_ENC_K_PASSPHRASE_RE =
+	/(\bopenssl\b[ \t]+enc\b(?:[^;&|\n]*?[ \t](?!-kfile\b))-[edpPvaAz]*k)([ \t]*=[ \t]*|[ \t]+(?!-)|(?=[^\s"';|&=-]))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `curl --pass <password>` / `--pass=<password>`: scoped to curl on the same line. */
 const CURL_PASS_SECRET_RE = /(\bcurl\b[^;&|\n]*?[ \t]--pass(?:[ \t]*=[ \t]*|[ \t]+))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `npm config set //registry.npmjs.org/:_authToken <token>` / `:_auth <b64>` (space- or equals-separated auth key). */
 const NPM_AUTH_TOKEN_CONFIG_RE =
 	/(\bnpm\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b(?:[ \t]+-[^\s]+)*[ \t]+)([^\s"';|&]*(?:(?<![A-Za-z0-9])auth|_?auth[-_]?token|_auth))([ \t]*=[ \t]*|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+/** `pulumi config set --secret <key> <value>` (or `--secret=<key> <value>`): mask only the value argument, keeping the key readable. */
+const PULUMI_CONFIG_SECRET_RE =
+	/(\bpulumi\b[^;&|\n]*?\bconfig\b[^;&|\n]*?\bset\b[^;&|\n]*?[ \t]--secret(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)([ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
 /** Space-separated AWS credential config keys (`aws configure set aws_secret_access_key <v>`, `default.aws_secret_access_key <v>`). */
 const AWS_CREDENTIAL_CONFIG_RE =
 	/((?:^|[\s"'`])((?:[A-Za-z0-9_-]+\.)*aws_(?:secret_access_key|access_key_id|session_token))\b(?:[ \t]*=[ \t]*|[ \t]+(?!-)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
@@ -348,6 +356,23 @@ function isSourceCodeAssignment(text: string, matchIndex: number, key: string, v
 	return false;
 }
 
+/** True when `offset` falls inside a `pulumi config set` command segment. */
+function isPulumiConfigSetSegment(source: string, offset: number): boolean {
+	const segmentStart =
+		Math.max(
+			source.lastIndexOf("\n", offset - 1),
+			source.lastIndexOf(";", offset - 1),
+			source.lastIndexOf("&", offset - 1),
+			source.lastIndexOf("|", offset - 1),
+		) + 1;
+	return /\bpulumi\b[^;&|\n]*\bconfig\b[^;&|\n]*\bset\b/i.test(source.slice(segmentStart, offset));
+}
+
+/** `--secret` is a boolean flag in `pulumi config set`; its following token is the config key, not the secret value. */
+function isPulumiConfigSetSecretFlag(source: string, offset: number, flag: string): boolean {
+	return flag.toLowerCase() === "--secret" && isPulumiConfigSetSegment(source, offset);
+}
+
 /** Redact `key=value` secret assignments while preserving quoted empty values and obvious TS/JS code expressions in diffs. */
 function redactSecretAssignment(
 	match: string,
@@ -357,6 +382,7 @@ function redactSecretAssignment(
 	offset: number,
 	source: string,
 ): string {
+	if (key.toLowerCase() === "secret" && source.slice(Math.max(0, offset - 2), offset) === "--" && isPulumiConfigSetSegment(source, offset)) return match;
 	if (!isCredentialKeyName(key)) return match;
 	if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) return match;
 	if (key.toLowerCase() === "cookie") {
@@ -648,7 +674,9 @@ export function redactCommandSecrets(text: string): string {
 		})
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
 		.replace(SECRET_ASSIGN_RE, redactSecretAssignment)
-		.replace(FLAG_SECRET_EQ_RE, (match: string, ws: string, flag: string, value: string) => {
+		.replace(PULUMI_CONFIG_SECRET_RE, "$1$2$3[REDACTED]")
+		.replace(FLAG_SECRET_EQ_RE, (match: string, ws: string, flag: string, value: string, offset: number, source: string) => {
+			if (isPulumiConfigSetSecretFlag(source, offset, flag)) return match;
 			if (!isCredentialKeyName(flag) || (isStatisticalCredentialKey(flag) && isNumericColonValue(value))) return match;
 			if (isCookieFlag(flag)) {
 				const inner = value.replace(/^["']|["']$/g, "");
@@ -656,7 +684,8 @@ export function redactCommandSecrets(text: string): string {
 			}
 			return `${ws}${flag}=[REDACTED]`;
 		})
-		.replace(FLAG_SECRET_SPACE_RE, (match: string, ws: string, flag: string, value: string) => {
+		.replace(FLAG_SECRET_SPACE_RE, (match: string, ws: string, flag: string, value: string, offset: number, source: string) => {
+			if (isPulumiConfigSetSecretFlag(source, offset, flag)) return match;
 			if (!isCredentialKeyName(flag) || (isStatisticalCredentialKey(flag) && isNumericColonValue(value))) return match;
 			if (isCookieFlag(flag)) {
 				const inner = value.replace(/^["']|["']$/g, "");
@@ -666,6 +695,7 @@ export function redactCommandSecrets(text: string): string {
 		})
 		.replace(BEARER_RE, "$1 [REDACTED]")
 		.replace(KNOWN_TOKEN_RE, "[REDACTED]")
+		.replace(VAULT_TOKEN_RE, "[REDACTED]")
 		.replace(URL_CRED_RE, (match: string, prefix: string, _scheme: string, _password: string | undefined, token: string | undefined) =>
 			// Keep the conventional `git@` SSH username intact; every other single-token authority is treated as a token.
 			token !== undefined && /^git$/i.test(token) ? match : `${prefix}[REDACTED]@`,
@@ -710,6 +740,7 @@ export function redactCommandSecrets(text: string): string {
 			if (!/\bopenssl\b/.test(source.slice(segmentStart, offset))) return match;
 			return `${prefix}[REDACTED]`;
 		})
+		.replace(OPENSSL_ENC_K_PASSPHRASE_RE, "$1$2[REDACTED]")
 		.replace(CURL_PASS_SECRET_RE, "$1[REDACTED]")
 		.replace(REDIS_CLI_SHORT_PASSWORD_RE, "$1[REDACTED]")
 		.replace(REDIS_CLI_LONG_PASSWORD_RE, "$1[REDACTED]");

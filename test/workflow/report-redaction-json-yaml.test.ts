@@ -652,3 +652,43 @@ describe("redactCommandSecrets CLI passphrase credentials", () => {
 		}
 	});
 });
+
+describe("redactCommandSecrets openssl -k, Vault tokens and Pulumi --secret values", () => {
+	const marker = "[REDACTED]";
+	it("masks openssl enc passphrases, Vault tokens and Pulumi secret values idempotently while leaving negative forms intact", () => {
+		const cases: Array<[string, string]> = [
+			["openssl enc -aes-256-cbc -k myPassphrase42 -in a -out b", `openssl enc -aes-256-cbc -k ${marker} -in a -out b`],
+			["openssl enc -aes-256-cbc -kmyPassphrase42 -in a -out b", `openssl enc -aes-256-cbc -k${marker} -in a -out b`],
+			["openssl enc -aes-256-cbc -ek myPassphrase42 -in a -out b", `openssl enc -aes-256-cbc -ek ${marker} -in a -out b`],
+			["openssl enc -aes-256-cbc -ekmyPassphrase42 -in a -out b", `openssl enc -aes-256-cbc -ek${marker} -in a -out b`],
+			["echo ok && openssl enc -aes-256-cbc -k 'myPassphrase42' -in a -out b", `echo ok && openssl enc -aes-256-cbc -k ${marker} -in a -out b`],
+			["vault login hvs.vaultServiceToken123", `vault login ${marker}`],
+			["vault login hvb.batchToken123", `vault login ${marker}`],
+			["vault login hvr.recoveryToken123", `vault login ${marker}`],
+			["pulumi config set --secret dbPassword myPulumiSecret", `pulumi config set --secret dbPassword ${marker}`],
+			["pulumi config set --secret=dbPassword myPulumiSecret", `pulumi config set --secret=dbPassword ${marker}`],
+			["pulumi config set --secret dbPassword 'my secret value'", `pulumi config set --secret dbPassword ${marker}`],
+		];
+		for (const [input, expected] of cases) {
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, input).toBe(expected);
+			expect(redacted, input).not.toContain("myPassphrase42");
+			expect(redacted, input).not.toContain("vaultServiceToken123");
+			expect(redacted, input).not.toContain("batchToken123");
+			expect(redacted, input).not.toContain("recoveryToken123");
+			expect(redacted, input).not.toContain("myPulumiSecret");
+			expect(redacted, input).not.toContain("my secret value");
+			expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+		}
+		for (const safe of [
+			"curl -k https://example.com",
+			"openssl x509 -in a.pem -text",
+			"openssl enc -in a -out b",
+			"openssl enc -kfile /tmp/pass -in a -out b",
+			"openssl req -new -key key.pem",
+			"pulumi config get db:password",
+		]) {
+			expect(redactCommandSecrets(safe), safe).toBe(safe);
+		}
+	});
+});
