@@ -67,7 +67,7 @@ describe("direct-hire probe compatibility", () => {
 		expect(output).toContain(
 			"drive layer: a stale approval dialog is recorded but judged not-admitted (negative control)",
 		);
-		expect(output).toMatch(/69\/69 checks passed/);
+		expect(output).toMatch(/70\/70 checks passed/);
 	});
 
 	it("both tmux probe offline self-tests pass with the direct-hire criteria", () => {
