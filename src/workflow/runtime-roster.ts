@@ -1,4 +1,5 @@
 import { withStateLock } from "../project/lock.js";
+import { reportFile } from "../project/paths.js";
 import { upOf } from "../prompts/roles.js";
 import {
 	roleLabel,
@@ -1430,6 +1431,19 @@ export class RosterController {
 				) {
 					rec.target = newManagerName;
 					rec.generation = newMgrGen;
+					rec.reportPath = reportFile(this.host.paths, rec.taskId, newManagerName, newMgrGen, newMgr.sessionFile);
+					// The previous owner's deliverable pointers/files belong to the old member directory; reset them so the new
+					// manager starts a clean delivery history under the recomputed reportPath instead of pointing at the predecessor's file.
+					delete rec.deliverablePath;
+					delete rec.deliverableVersion;
+					delete rec.deliverableDigest;
+					delete rec.deliverableFileHash;
+					delete rec.deliverableReceiptPending;
+					delete rec.deliverableDiffStat;
+					delete rec.deliverableTouchedFiles;
+					delete rec.deliverableVerifySummary;
+					delete rec.deliverableDecision;
+					delete rec.deliverableVerdict;
 					transferredToNew.push(rec.taskId);
 					markDirty();
 					continue;
