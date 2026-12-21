@@ -2634,3 +2634,83 @@ describe("worktree-guard: tool directory options and cpio extraction targets", (
 		}
 	});
 });
+
+describe("worktree-guard: E30 cpio targets, nested tool cwd, and PWD forms", () => {
+	it("blocks cpio pass-through/create targets and nested tool directory options", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const otherWt = `${repo}/.pi/steward/teams/default/members/w2/worktrees/t-other`;
+		const blocked = [
+			`cpio -pdm "${repo}" < /tmp/list`,
+			`cpio -pd "${repo}"`,
+			`cpio --pass-through "${repo}"`,
+			`cpio -pdm "${otherWt}"`,
+			`cpio -pdm -- "${repo}"`,
+			`cpio -pdm "$UNKNOWN"`,
+			`cpio -o -F "${repo}/out.cpio" < /tmp/list`,
+			`cpio -o -F"${repo}/out.cpio" < /tmp/list`,
+			`cpio -o -F="${repo}/out.cpio" < /tmp/list`,
+			`cpio -o --file "${repo}/out.cpio" < /tmp/list`,
+			`cpio -o --file="${repo}/out.cpio" < /tmp/list`,
+			`cpio -o -O "${repo}/out.cpio" < /tmp/list`,
+			`cpio -o -O"${repo}/out.cpio" < /tmp/list`,
+			`cpio -o -F "$UNKNOWN" < /tmp/list`,
+			`npx -c 'make -C "${repo}" clean'`,
+			`npx -c 'sh -c "make -C ${repo} clean"'`,
+			`npx -c 'pnpm -C "${repo}" run build'`,
+			`setsid make -C "${repo}" clean`,
+			`setsid -w make -C "${repo}" clean`,
+			`setsid sh -c 'make -C "${repo}" clean'`,
+			`script -qec 'make -C "${repo}" clean' /dev/null`,
+			`parallel -j2 make -C "${repo}" clean ::: a`,
+			`make -C"$UNKNOWN" clean`,
+			`make -C "$DIR" clean`,
+			`make -C "$PWD/../wtB" clean`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected E30 foreign-write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+	});
+
+	it("allows own-worktree cpio targets and PWD forms", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const allowed = [
+			`cpio -pdm "${ownWt}" < /tmp/list`,
+			`cpio -pd "${ownWt}"`,
+			`cpio --pass-through "${ownWt}"`,
+			`cpio -pdm -- "${ownWt}"`,
+			`cpio -o -F "${ownWt}/out.cpio" < /tmp/list`,
+			`cpio -o -F"${ownWt}/out.cpio" < /tmp/list`,
+			`cpio -o --file "${ownWt}/out.cpio" < /tmp/list`,
+			`cpio -o --file="${ownWt}/out.cpio" < /tmp/list`,
+			`cpio -o -O "${ownWt}/out.cpio"`,
+			`cpio -o > out.cpio`,
+			`cpio -o`,
+			`cpio -o -F "$PWD/out.cpio"`,
+			`make -C "$PWD" clean`,
+			'make -C "${PWD}" clean',
+			`make -C"$PWD" clean`,
+			`make --directory="$PWD" clean`,
+			`make -C "$PWD/sub" clean`,
+			`pnpm -C "$PWD" test`,
+			`npm --prefix "$PWD" test`,
+			`yarn --cwd "$PWD" build`,
+			`cargo build --manifest-path "$PWD/Cargo.toml"`,
+			`cmake -S . -B "$PWD/build"`,
+			`ninja -C "$PWD/build"`,
+			`cpio -idmv -D "$PWD/tmp" < /tmp/x`,
+			`make -C "$(pwd)" clean`,
+			'make -C `pwd` clean',
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected E30 own-worktree or PWD command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

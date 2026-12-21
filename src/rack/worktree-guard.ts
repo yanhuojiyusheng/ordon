@@ -5787,10 +5787,29 @@ function tokensMutateForeignFiles(
 		);
 	}
 	if (cmd === "cpio") {
-		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
-		const parsed = parseCpioArgs(resolvedRest);
-		if (parsed.missingDirValue) return true;
-		if (parsed.listOnly || (parsed.createMode && !parsed.extractMode && !parsed.passThrough)) return false;
+		const cpioRest = rest.map((arg, index) =>
+			resolveToolDirectoryWordValue(raw?.[index], arg, ctx, currentCwd) ?? UNRESOLVED_PATH,
+		);
+		if (
+			rest.some(
+				(arg, index) =>
+					arg && arg.startsWith("-") && arg !== "-" && arg !== "--" && cpioRest[index] === UNRESOLVED_PATH,
+			)
+		)
+			return true;
+		const parsed = parseCpioArgs(cpioRest);
+		if (parsed.missingOptionValue) return true;
+		if (parsed.listOnly) return false;
+		if (parsed.createMode && !parsed.extractMode && !parsed.passThrough) {
+			return parsed.archiveTargets.some((target) =>
+				isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+			);
+		}
+		if (parsed.passThrough) {
+			return [...parsed.positionalTargets, ...parsed.dirTargets].some((dir) =>
+				isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+			);
+		}
 		return parsed.dirTargets.some((dir) =>
 			isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
 		);
@@ -7307,53 +7326,79 @@ interface ParsedCpioArgs {
 	extractMode: boolean;
 	passThrough: boolean;
 	dirTargets: string[];
-	missingDirValue: boolean;
+	archiveTargets: string[];
+	positionalTargets: string[];
+	missingOptionValue: boolean;
 }
 
-/** Parse cpio modes and `--directory`/`-D` targets enough to catch extraction/pass-through writes to foreign directories. */
+/** Parse cpio modes, directory targets, output archive targets, and pass-through destination operands. */
 function parseCpioArgs(rest: readonly string[]): ParsedCpioArgs {
 	let listOnly = false;
 	let createMode = false;
 	let extractMode = false;
 	let passThrough = false;
-	let missingDirValue = false;
+	let missingOptionValue = false;
 	const dirTargets: string[] = [];
+	const archiveTargets: string[] = [];
+	const positionalTargets: string[] = [];
 	let endOpts = false;
-	const addDirTarget = (value: string | undefined): void => {
-		if (value === undefined || value === "") {
-			missingDirValue = true;
-			return;
-		}
-		dirTargets.push(value);
-	};
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
 		if (!arg) continue;
+		// Shell redirect operators and their target are not cpio positional operands.
+		if (/^\d*(?:<|>)/.test(arg)) {
+			i += 1;
+			continue;
+		}
 		if (!endOpts && arg === "--") {
 			endOpts = true;
 			continue;
 		}
-		if (endOpts) continue;
+		if (endOpts) {
+			positionalTargets.push(arg);
+			continue;
+		}
+		const addValueTarget = (targets: string[], attached: string): void => {
+			let value = attached;
+			if (value) {
+				if (value.startsWith("=")) value = value.slice(1);
+				if (value) targets.push(value);
+				else missingOptionValue = true;
+				return;
+			}
+			const next = rest[i + 1];
+			if (next === undefined || next.startsWith("-")) {
+				missingOptionValue = true;
+				return;
+			}
+			targets.push(next);
+			i += 1;
+		};
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
 			if (matchLongOptionPrefixName(name, "--directory", 4)) {
-				if (eq >= 0) addDirTarget(arg.slice(eq + 1));
-				else {
-					const next = rest[i + 1];
-					if (next === undefined || next.startsWith("-")) missingDirValue = true;
-					else {
-						dirTargets.push(next);
-						i += 1;
-					}
-				}
+				if (eq >= 0) {
+					const value = arg.slice(eq + 1);
+					if (value) dirTargets.push(value);
+					else missingOptionValue = true;
+				} else addValueTarget(dirTargets, "");
+			} else if (matchLongOptionPrefixName(name, "--file", 4)) {
+				if (eq >= 0) {
+					const value = arg.slice(eq + 1);
+					if (value) archiveTargets.push(value);
+					else missingOptionValue = true;
+				} else addValueTarget(archiveTargets, "");
 			} else if (matchLongOptionPrefixName(name, "--list", 4)) listOnly = true;
 			else if (matchLongOptionPrefixName(name, "--create", 4)) createMode = true;
 			else if (matchLongOptionPrefixName(name, "--extract", 4)) extractMode = true;
 			else if (matchLongOptionPrefixName(name, "--pass-through", 4)) passThrough = true;
 			continue;
 		}
-		if (!arg.startsWith("-") || arg === "-") continue;
+		if (!arg.startsWith("-") || arg === "-") {
+			positionalTargets.push(arg);
+			continue;
+		}
 		for (let j = 1; j < arg.length; j++) {
 			const opt = arg[j]!;
 			if (opt === "i") extractMode = true;
@@ -7361,16 +7406,10 @@ function parseCpioArgs(rest: readonly string[]): ParsedCpioArgs {
 			else if (opt === "p") passThrough = true;
 			else if (opt === "t") listOnly = true;
 			else if (opt === "D") {
-				const attached = arg.slice(j + 1);
-				if (attached) addDirTarget(attached.startsWith("=") ? attached.slice(1) : attached);
-				else {
-					const next = rest[i + 1];
-					if (next === undefined || next.startsWith("-")) missingDirValue = true;
-					else {
-						dirTargets.push(next);
-						i += 1;
-					}
-				}
+				addValueTarget(dirTargets, arg.slice(j + 1));
+				break;
+			} else if (opt === "F" || opt === "O") {
+				addValueTarget(archiveTargets, arg.slice(j + 1));
 				break;
 			} else if (CPIO_SHORT_OPTIONS_WITH_VALUE.has(opt)) {
 				if (j === arg.length - 1) i += 1;
@@ -7378,7 +7417,16 @@ function parseCpioArgs(rest: readonly string[]): ParsedCpioArgs {
 			}
 		}
 	}
-	return { listOnly, createMode, extractMode, passThrough, dirTargets, missingDirValue };
+	return {
+		listOnly,
+		createMode,
+		extractMode,
+		passThrough,
+		dirTargets,
+		archiveTargets,
+		positionalTargets,
+		missingOptionValue,
+	};
 }
 
 const FD_DANGEROUS_LONG_OPTIONS = ["--exec", "--exec-batch"] as const;
@@ -8474,6 +8522,45 @@ function rawTokenCouldBeToolDirectoryOption(arg: string, spec: ToolDirectoryOpti
 	return matchToolShortDirectoryOption(arg, spec).matched;
 }
 
+function resolveToolDirectoryWordValue(
+	word: ShellWord | undefined,
+	fallback: string,
+	ctx: ShellVarContext | undefined,
+	currentCwd: string,
+): string | undefined {
+	if (!word?.expanded) return fallback;
+	if (!ctx || !word.expansions || word.expansions.length === 0) return undefined;
+	let out = "";
+	let pos = 0;
+	for (const expansion of word.expansions) {
+		if (expansion.offset < pos || expansion.offset > word.text.length) return undefined;
+		out += word.text.slice(pos, expansion.offset);
+		const value = resolveExpansionValue(expansion.raw, ctx);
+		if (value !== undefined) {
+			out += value;
+			pos = expansion.offset;
+			continue;
+		}
+		if (/^\$(?:\{PWD\}|PWD)$/.test(expansion.raw)) {
+			out += currentCwd;
+			pos = expansion.offset;
+			continue;
+		}
+		const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+		if (sub) {
+			const inner = ctx.substitutions[Number(sub[1])];
+			if (inner !== undefined && /^\s*pwd(?:\s+-[LP])*\s*$/.test(inner)) {
+				out += currentCwd;
+				pos = expansion.offset;
+				continue;
+			}
+		}
+		return undefined;
+	}
+	out += word.text.slice(pos);
+	return out;
+}
+
 function resolveToolDirectoryEffectiveCwd(
 	cmd: string,
 	rest: readonly string[],
@@ -8506,7 +8593,7 @@ function resolveToolDirectoryEffectiveCwd(
 	let endOpts = false;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
-		const resolvedArg = arg ? resolveWordText(raw?.[i], arg, ctx) : undefined;
+		const resolvedArg = arg ? resolveToolDirectoryWordValue(raw?.[i], arg, ctx, currentCwd) : undefined;
 		if (!resolvedArg) {
 			if (arg && raw?.[i]?.expanded && rawTokenCouldBeToolDirectoryOption(arg, spec)) return CWD_UNKNOWN;
 			continue;
@@ -8530,7 +8617,7 @@ function resolveToolDirectoryEffectiveCwd(
 			}
 			const next = rest[i + 1];
 			if (next === undefined || next.startsWith("-")) return CWD_UNKNOWN;
-			const resolvedValue = resolveWordText(raw?.[i + 1], next, ctx);
+			const resolvedValue = resolveToolDirectoryWordValue(raw?.[i + 1], next, ctx, currentCwd);
 			i += 1;
 			if (resolvedValue === undefined) return CWD_UNKNOWN;
 			effective = applyValue(resolvedValue, option.kind);
@@ -8550,7 +8637,7 @@ function resolveToolDirectoryEffectiveCwd(
 		}
 		const next = rest[i + 1];
 		if (next === undefined || next.startsWith("-")) return CWD_UNKNOWN;
-		const resolvedValue = resolveWordText(raw?.[i + 1], next, ctx);
+		const resolvedValue = resolveToolDirectoryWordValue(raw?.[i + 1], next, ctx, currentCwd);
 		i += 1;
 		if (resolvedValue === undefined) return CWD_UNKNOWN;
 		effective = applyValue(resolvedValue, shortOption.kind);
@@ -8669,7 +8756,7 @@ function isForeignCwdReadOnlyCmd(
 	if (cmd === "unzip") return parseUnzipArgs(rest).listOnly;
 	if (cmd === "cpio") {
 		const parsed = parseCpioArgs(rest);
-		if (parsed.missingDirValue) return false;
+		if (parsed.missingOptionValue) return false;
 		return parsed.listOnly || (parsed.createMode && !parsed.extractMode && !parsed.passThrough);
 	}
 	if (cmd === "find") return !rest.some((a) => FIND_WRITE_ACTIONS.has(a));
@@ -8854,7 +8941,41 @@ function containsCrossWorktreeWriteCommandWithContext(
 				_innerHeadExpanded?: boolean,
 				innerCtx?: ShellVarContext,
 			): boolean => {
-				const targetCwd = innerCwd ?? effectiveCwd;
+				let targetCwd = innerCwd ?? effectiveCwd;
+				const toolDirectoryCwd = resolveToolDirectoryEffectiveCwd(
+					innerCmd,
+					innerRest,
+					innerRaw,
+					innerCtx,
+					targetCwd,
+					baseCwd,
+					repoRoot,
+					ownWorktreesDir,
+				);
+				if (toolDirectoryCwd !== undefined) targetCwd = toolDirectoryCwd;
+				if (targetCwd === CWD_UNKNOWN) {
+					const effectiveSegment = innerSegment ?? segment;
+					if (hasUnknownCwdWriteRedirect(effectiveSegment, innerRest, innerRaw, innerCtx)) return true;
+					if (innerCmd === "git" || innerCmd === "git.exe") {
+						const unknownSubIdx = firstPositionalIndex(innerRest, GIT_GLOBAL_OPTS_WITH_VALUE, innerRaw);
+						if (
+							unknownSubIdx >= 0 &&
+							gitExecutableConfigMutatesForeign(
+								innerRest,
+								unknownSubIdx,
+								innerRaw,
+								baseCwd,
+								repoRoot,
+								CWD_UNKNOWN,
+								ownWorktreesDir,
+								depth,
+							)
+						)
+							return true;
+						return !isReadOnlyGitCommandForUnknownCwd(innerRest, innerRaw, innerCtx);
+					}
+					return !isForeignCwdReadOnlyCmd(innerCmd, innerRest, innerRaw, innerCtx);
+				}
 				const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
 				if (
 					tokensMutateForeignGit(
