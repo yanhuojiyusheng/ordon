@@ -111,6 +111,7 @@ it("parseReviewVerdict downgrades failure-leading lines that report the issue is
 	expect(parseReviewVerdict("Failed to reproduce on master; fix is correct")).toBe("reviewed");
 	expect(parseReviewVerdict("Failed: regression check; all checks pass")).toBe("reviewed");
 	expect(parseReviewVerdict("Failing test resolved")).toBe("reviewed");
+	expect(parseReviewVerdict("Failing tests fixed")).toBe("reviewed");
 	expect(parseReviewVerdict("\u5931\u8d25\u5df2\u4fee\u590d")).toBe("reviewed");
 	expect(parseReviewVerdict("\u5931\u8d25\u5df2\u89e3\u51b3")).toBe("reviewed");
 	expect(parseReviewVerdict("\u5931\u8d25\u7528\u4f8b\u5df2\u901a\u8fc7")).toBe("reviewed");
@@ -128,6 +129,24 @@ it("parseReviewVerdict keeps partial, questioned, and still-failing lines as cha
 	expect(parseReviewVerdict("Failing test fixed? No, still broken")).toBe("changes_required");
 	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u5df2\u4fee\u590d? \u5426")).toBe("changes_required");
 	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u90e8\u5206\u4fee\u590d\uff0c\u4ecd\u5931\u8d25")).toBe("changes_required");
+});
+
+it("parseReviewVerdict keeps negated, questioned, and residual failure lines as changes_required", () => {
+	expect(parseReviewVerdict("Failed: cannot be resolved by this patch")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: can't be resolved")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: unable to be fixed")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: all checks pass? No")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: all tests passed? No")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: passed all checks? No")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: fix looks correct? No")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: fix is correct? No")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: 2 failing assertions in a test that was fixed earlier")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: 2 failed tests in a suite that was fixed earlier")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: 2 failing tests in a suite that was fixed earlier")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u65e0\u6cd5\u4fee\u590d")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u4e0d\u80fd\u89e3\u51b3")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u65e0\u6cd5\u901a\u8fc7")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u5df2\u901a\u8fc7? \u5426")).toBe("changes_required");
 });
 
 it("parseReviewVerdict keeps Chinese verdict keywords and does not misclassify ordinary prose", () => {

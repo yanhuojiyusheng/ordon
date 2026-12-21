@@ -105,14 +105,22 @@ function candidateVerdictText(rawLine: string): string {
 const FAILURE_VERDICT_PREFIX_RE = /^(?:fail(?:ed|ing|ure)?(?![A-Za-z0-9])|失败)/i;
 /** Negated, partial, questioned, or still-failing recovery phrasing that must not count as "already fixed/passing". */
 const NEGATED_RECOVERY_RE =
-	/\b(?:not|never|isn't|wasn't|hasn't|haven't|didn't|has not|have not|did not)\b[^;,.!?]*(?:fixed|resolved|pass(?:ed)?)\b|(?:未|尚未|没有|未能)(?:全部|均|都)?(?:修复|解决|通过)|\b(?:partially|partly|half)[\s_-]+(?:fixed|resolved)\b|部分(?:已)?(?:修复|解决)|(?:fixed|resolved|已(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)\s*[?？]\s*(?:no|not|nope|false|否|没有|未|不)|\bstill\s+(?:broken|failing|fails?|missing|present|unresolved|unfixed)\b|仍(?:然)?(?:失败|有|存在|需|未|不)/i;
+	/\b(?:not|never|isn't|wasn't|hasn't|haven't|didn't|has not|have not|did not)\b[^;,.!?]*(?:fixed|resolved|pass(?:ed)?)\b|(?:cannot|can['’]t|unable to|not able to|未能|无法)[^;,.!?]*(?:be\s+)?(?:fixed|resolved|pass(?:ed)?)\b|(?:未|尚未|没有|未能)(?:全部|均|都)?(?:修复|解决|通过)|(?:无法|不能)(?:修复|解决|通过)|\b(?:partially|partly|half)[\s_-]+(?:fixed|resolved)\b|部分(?:已)?(?:修复|解决)|(?:fixed|resolved|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)|已(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)\s*[?？]\s*(?:no|not|nope|false|否|没有|未|不)|\bstill\s+(?:broken|failing|fails?|missing|present|unresolved|unfixed)\b|仍(?:然)?(?:失败|有|存在|需|未|不)/i;
 /** Positive recovery phrasing on a failure-leading line (already fixed/resolved/passing). */
 const RESOLVED_FAILURE_RE =
 	/(?:\b(?:fixed|resolved)\b|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?\b|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)\b|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)\b|(?:已|全部已|均已|都已)(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)/i;
+/** Residual failure nouns that keep a failure-leading line unresolved unless directly fixed/resolved. */
+const RESIDUAL_FAILURE_NOUN_RE =
+	/\b(?:failing|failed)\s+(?:assertions?|tests?|checks?|cases?)\b(?!\s*(?:all\s+)?(?:(?:was|were|is|are|has\s+been|have\s+been)\s+)?(?:all\s+)?(?:fixed|resolved|pass(?:ed)?)\b)/i;
 
 /** Whether a failure-leading candidate line actually reports that the failure has been fixed or now passes. */
 function isResolvedFailureLine(candidate: string): boolean {
-	return FAILURE_VERDICT_PREFIX_RE.test(candidate) && !NEGATED_RECOVERY_RE.test(candidate) && RESOLVED_FAILURE_RE.test(candidate);
+	return (
+		FAILURE_VERDICT_PREFIX_RE.test(candidate) &&
+		!NEGATED_RECOVERY_RE.test(candidate) &&
+		!RESIDUAL_FAILURE_NOUN_RE.test(candidate) &&
+		RESOLVED_FAILURE_RE.test(candidate)
+	);
 }
 
 /** Classify a stripped candidate line into a canonical verdict, or `null` when it has no leading verdict keyword. */
