@@ -121,6 +121,10 @@ export interface InFlightTaskRecord {
 	reportedDone?: boolean;
 	lastReportText?: string;
 	plan?: TaskPlanSnapshot;
+	/** Pool name when dispatched to a homogeneous `MemberPool`. */
+	poolName?: string;
+	/** True when this task is currently waiting in a pool's FIFO queue for an idle member. */
+	waitingPool?: boolean;
 }
 
 /* Synchronous sleep on the main thread (Node allows `Atomics.wait` on a SharedArrayBuffer). */

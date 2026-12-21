@@ -5647,6 +5647,8 @@ export class StewardRuntime {
 				...(rec.reportedDone ? { reportedDone: true } : {}),
 				...(rec.lastReportText ? { lastReportText: rec.lastReportText } : {}),
 				...(rec.plan ? { plan: rec.plan } : {}),
+				...(rec.pool ? { poolName: rec.pool } : {}),
+				...(rec.waitingPool ? { waitingPool: true } : {}),
 			});
 		}
 		for (const [taskId, job] of this.pending) {

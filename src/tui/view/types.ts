@@ -1,4 +1,4 @@
-import type { MemberState, MemberUsage, Role } from "../../team/types.js";
+import type { MemberState, MemberUsage, PoolRole, Role } from "../../team/types.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
 import type { TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { StewardLanguage } from "./text.js";
@@ -205,13 +205,21 @@ export interface MemberView {
 	activity: number[];
 	/** True when this member is temporary. */
 	temporary?: boolean;
+	/** Owning homogeneous pool name when this member belongs to a `MemberPool`. */
+	pool?: string;
 }
 
 export interface DepartmentView {
-	/** An empty string means direct to boss. */
+	/** An empty string means direct to boss; `"pool:<name>"` denotes a homogeneous `MemberPool` column. */
 	name: string;
 	label: string;
-	/** Parent department name (empty for top-level departments and direct members). */
+	/** `"pool"` for homogeneous managerless `MemberPool` columns (defaults to `"department"`). */
+	kind?: "department" | "pool";
+	/** Homogeneous leaf role of this pool (`"worker"` | `"reviewer"` | `"explorer"`). */
+	poolRole?: PoolRole | string;
+	/** Tasks currently waiting in this pool's FIFO queue. */
+	queuedCount?: number;
+	/** Parent department name (empty for top-level departments, boss-direct pools, and direct members). */
 	parent?: string;
 	/** Department depth (0 = direct, 1 = top-level department, 2 = sub-department…). */
 	depth?: number;

@@ -21,6 +21,7 @@ const DEPT_HUES = [205, 160, 295, 70, 250, 115, 25, 340] as const;
 export interface ViewIcons {
 	boss: string;
 	manager: string;
+	pool: string;
 	system: string;
 	worktree: string;
 	tool: string;
@@ -33,6 +34,7 @@ export interface ViewIcons {
 const UNICODE_ICONS: ViewIcons = {
 	boss: "👑",
 	manager: "★",
+	pool: "⊞",
 	system: "⚙",
 	worktree: "🌿",
 	tool: "🔧",
@@ -45,6 +47,7 @@ const UNICODE_ICONS: ViewIcons = {
 const ASCII_ICONS: ViewIcons = {
 	boss: "B",
 	manager: "*",
+	pool: "[P]",
 	system: "#",
 	worktree: "wt",
 	tool: ">",

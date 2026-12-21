@@ -372,7 +372,7 @@ export function computeLayout(
 		const edgeX = side === "left" ? deptArea.x : deptArea.x + deptArea.w - 1;
 		const edgeY = deptArea.y + Math.min(2, Math.max(0, deptArea.h - 1));
 		const edgeRect: Rect = { x: edgeX, y: edgeY, w: 1, h: 1 };
-		if (dept.name) {
+		if (dept.name && dept.kind !== "pool") {
 			anchors.set(`dept:${dept.name}`, {
 				id: `dept:${dept.name}`,
 				label: fill(lang, TXT.node.inbox, { dept: dept.label }),

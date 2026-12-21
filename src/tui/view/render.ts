@@ -590,19 +590,43 @@ function drawDepartments(
 	}
 
 	const hDash = palette.ascii ? "-" : "┄";
+	const poolRoleLetterOf = (role: string | undefined): string => {
+		if (role === "worker") return "W";
+		if (role === "reviewer") return "R";
+		if (role === "explorer") return "E";
+		return "";
+	};
 	for (const col of layout.columns) {
+		const isPool = col.dept.kind === "pool";
 		const deptStyle = palette.deptStyle(col.dept.name, allDeptNames, { bold: true });
 		const depth = col.dept.depth ?? (col.dept.name ? 1 : 0);
 		const treePrefix = depth > 1 ? (palette.ascii ? "+- " : "└─ ") : "";
 		const parentSuffix = col.dept.parent
 			? (palette.ascii ? ` <-${col.dept.parent}` : ` ↖${col.dept.parent}`)
 			: "";
-		const tempBadge = col.dept.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : "";
-		const parts = [
-			`${treePrefix}${col.dept.label}${tempBadge}${parentSuffix} ${fill(lang, TXT.unit.people, { n: col.dept.members.length })}`,
-		];
-		if (col.dept.runningCount > 0) parts.push(`${palette.ascii ? "*" : "●"}${col.dept.runningCount}`);
-		if (col.dept.alertCount > 0) parts.push(`${palette.ascii ? "!" : "⚠"}${col.dept.alertCount}`);
+		let parts: string[];
+		if (isPool) {
+			const roleLetter = poolRoleLetterOf(col.dept.poolRole);
+			const tempWord = col.dept.temporary ? pickLang(lang, { en: "temp", zh: "临时" }) : "";
+			const tagBits = [roleLetter, tempWord].filter(Boolean);
+			const tag = tagBits.length > 0 ? ` [${tagBits.join("·")}]` : "";
+			const countText =
+				col.dept.runningCount > 0
+					? `${palette.ascii ? "*" : "●"}${col.dept.runningCount}/${col.dept.members.length}`
+					: String(col.dept.members.length);
+			parts = [`${treePrefix}${palette.icons.pool} ${col.dept.label}${tag}${parentSuffix} ${countText}`];
+			if (col.dept.alertCount > 0) parts.push(`${palette.ascii ? "!" : "⚠"}${col.dept.alertCount}`);
+			if (col.dept.queuedCount && col.dept.queuedCount > 0) {
+				parts.push(fill(lang, TXT.dept.poolQueued, { n: col.dept.queuedCount }));
+			}
+		} else {
+			const tempBadge = col.dept.temporary ? pickLang(lang, { en: " [temp]", zh: " [临时]" }) : "";
+			parts = [
+				`${treePrefix}${col.dept.label}${tempBadge}${parentSuffix} ${fill(lang, TXT.unit.people, { n: col.dept.members.length })}`,
+			];
+			if (col.dept.runningCount > 0) parts.push(`${palette.ascii ? "*" : "●"}${col.dept.runningCount}`);
+			if (col.dept.alertCount > 0) parts.push(`${palette.ascii ? "!" : "⚠"}${col.dept.alertCount}`);
+		}
 		const header = ` ${parts.join(" ")} `;
 		canvas.drawHLine(col.x, col.headerY, col.w, hDash, palette.deptStyle(col.dept.name, allDeptNames, { dim: true }));
 		canvas.drawText(col.x + 1, col.headerY, header, deptStyle, Math.max(1, col.w - 2), true, palette.ascii);
@@ -622,6 +646,20 @@ function drawDepartments(
 	canvas.withClip(
 		{ x: 1, y: cardsTop, w: Math.max(0, layout.width - 2), h: cardsClipH },
 		() => {
+			for (const col of layout.columns) {
+				if (col.dept.kind === "pool" && col.dept.members.length === 0 && cardsClipH > 0) {
+					const emptyText = pickLang(lang, TXT.dept.emptyPool);
+					canvas.drawText(
+						col.x + 1,
+						cardsTop,
+						emptyText,
+						palette.style("dim"),
+						Math.max(1, col.w - 2),
+						true,
+						palette.ascii,
+					);
+				}
+			}
 			for (const card of layout.cards) {
 				if (card.isVacancy) {
 					drawVacancyCard(canvas, card, palette, allDeptNames, lang);
@@ -715,7 +753,8 @@ function drawMemberCard(
 	const selected = state.selectedId === member.name;
 	const glow = glowingIds.has(member.name);
 	const flash = flashingIds.has(member.name);
-	const deptBorder = palette.deptStyle(member.department, allDeptNames);
+	const colorKey = card.deptName;
+	const deptBorder = palette.deptStyle(colorKey, allDeptNames);
 	const bubble = snapshot.bubbles[member.name];
 	const activeBubble = bubble && bubble.expiresAt > state.now ? bubble : undefined;
 	const bubbleVis = activeBubble ? palette.messageVisual(activeBubble.msg.kind, activeBubble.msg.ok) : undefined;
@@ -772,7 +811,7 @@ function drawMemberCard(
 		borderStyle = stVis.borderOverride;
 		if (stVis.dashed) borderKind = "dashed";
 	} else if (member.state === "idle") {
-		borderStyle = palette.deptStyle(member.department, allDeptNames, { dim: true });
+		borderStyle = palette.deptStyle(colorKey, allDeptNames, { dim: true });
 	}
 
 	if (bubbleVis) {
@@ -892,7 +931,7 @@ function drawListMode(
 		canvas.drawText(layout.deptArea.x, layout.deptArea.y, pickLang(lang, TXT.dept.emptyMembers), palette.style("muted"), layout.deptArea.w, true, palette.ascii);
 		return;
 	}
-	const pathByDept = new Map(snapshot.departments.map((d) => [d.name, d.pathLabel || d.label]));
+	const deptByName = new Map(snapshot.departments.map((d) => [d.name, d]));
 	for (const card of layout.cards) {
 		const member = card.member;
 		if (!member) continue;
@@ -900,9 +939,13 @@ function drawListMode(
 		const stVis = palette.stateVisual(member.state);
 		const selected = state.selectedId === member.name;
 		const icon = pickStateIcon(member.state, stVis.icon, stVis.altIcon, state.now);
-		const deptTag = member.department
-			? `[${pathByDept.get(member.department) ?? member.department}]`
-			: pickLang(lang, TXT.dept.directTag);
+		const colorKey = member.pool ? `pool:${member.pool}` : member.department;
+		const deptRec = deptByName.get(colorKey);
+		const deptTag = member.pool
+			? `[${member.department ? `${member.department}/` : ""}${palette.icons.pool} ${member.pool}]`
+			: member.department
+				? `[${deptRec?.pathLabel || deptRec?.label || member.department}]`
+				: pickLang(lang, TXT.dept.directTag);
 		const bubble = snapshot.bubbles[member.name];
 
 		let rightStr = "";
@@ -918,7 +961,7 @@ function drawListMode(
 		const tempTag = member.temporary ? pickLang(lang, { en: "[temp] ", zh: "[临时] " }) : "";
 		const prefix = `${selected ? ">" : " "}${icon} ${tempTag}${member.codename}·${roleLabel(member.role, lang)} ${deptTag} ${member.currentTool ?? latestMemberLine(member) ?? stVis.label}`;
 		const leftStyle = selected
-			? palette.deptStyle(member.department, allDeptNames, { bold: true, inverse: true })
+			? palette.deptStyle(colorKey, allDeptNames, { bold: true, inverse: true })
 			: stVis.style;
 		canvas.drawText(x, y, prefix, leftStyle, leftW, true, palette.ascii);
 		if (rightW > 0) {
@@ -1019,10 +1062,13 @@ function drawDetailPane(
 	const member = isBoss
 		? undefined
 		: snapshot.departments.flatMap((d) => d.members).find((m) => m.name === state.detailId);
+	const memberColorKey = member?.pool ? `pool:${member.pool}` : (member?.department ?? "");
 	const memberDeptView = member
-		? snapshot.departments.find((d) => d.name === member.department)
+		? snapshot.departments.find((d) => d.name === memberColorKey)
 		: undefined;
-	const memberDeptLabel = memberDeptView?.pathLabel || member?.department || pickLang(lang, TXT.dept.directBoss);
+	const memberDeptLabel = member?.pool
+		? `${member.department ? `${member.department} · ` : ""}${palette.icons.pool} ${member.pool}`
+		: memberDeptView?.pathLabel || member?.department || pickLang(lang, TXT.dept.directBoss);
 	const whoLabel = isBoss
 		? `${palette.icons.boss} BOSS`
 		: member
@@ -1050,7 +1096,7 @@ function drawDetailPane(
 				: pickLang(lang, TXT.detail.back);
 	const borderStyle = isBoss
 		? palette.style("warning", { bold: true })
-		: palette.deptStyle(member?.department ?? "", allDeptNames, { bold: true });
+		: palette.deptStyle(memberColorKey, allDeptNames, { bold: true });
 
 	canvas.drawBox(area.x, area.y, area.w, area.h, borderStyle, {
 		kind: "rounded",

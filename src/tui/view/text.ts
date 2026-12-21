@@ -101,6 +101,8 @@ export const TXT = {
 		directBoss: { en: "Boss direct", zh: "直属 boss" },
 		directTag: { en: "[Direct]", zh: "[直属]" },
 		worktree: { en: "worktree", zh: "隔离" },
+		emptyPool: { en: "(empty pool)", zh: "(空池)" },
+		poolQueued: { en: "Q:{n}", zh: "排{n}" },
 	},
 	member: {
 		waitingOn: { en: " waiting on {who}", zh: " 等 {who}" },

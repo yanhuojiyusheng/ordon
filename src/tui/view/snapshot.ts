@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { departmentTreeOrder } from "../../team/department.js";
-import type { Member, MemberStatus, Team } from "../../team/types.js";
+import type { Member, MemberPool, MemberStatus, Team } from "../../team/types.js";
 import { planCounts, type TaskPlanSnapshot } from "../../workflow/task-plan.js";
 import type { ViewFeed } from "./feed.js";
 import { type StewardLanguage, fill, pickLang, TXT } from "./text.js";
@@ -216,18 +216,83 @@ export function buildViewSnapshot(
 			...(memberPlan ? { plan: memberPlan } : {}),
 			...(planTotal && planTotal > 0 ? { planDone: planDone ?? 0, planTotal } : {}),
 			...(member.temporary ? { temporary: true } : {}),
+			...(member.pool ? { pool: member.pool } : {}),
 			activity: feed.activityOf(member.name, now),
 		};
 	};
 
 	const allMembers = Object.values(team.members);
+	const memberViewsByName = new Map<string, MemberView>();
+	for (const member of allMembers) {
+		memberViewsByName.set(member.name, memberViewOf(member));
+	}
+
+	const pools = team.pools ?? [];
+	const poolQueuedByName = new Map<string, number>();
+	for (const item of rawInFlight ?? []) {
+		if (item.waitingPool && item.poolName) {
+			poolQueuedByName.set(item.poolName, (poolQueuedByName.get(item.poolName) ?? 0) + 1);
+		}
+	}
+
+	// Group pool members in each pool's declared `pool.members` order (plus defensive fallback on `member.pool`),
+	// keeping them together in their own pool column instead of interleaving them with standalone department/direct members.
+	const inPoolMembers = new Set<string>();
+	const membersByPool = new Map<string, MemberView[]>();
+	const poolsByDept = new Map<string, MemberPool[]>();
+	for (const pool of pools) {
+		const list: MemberView[] = [];
+		for (const memberName of pool.members) {
+			if (inPoolMembers.has(memberName)) continue;
+			const mv = memberViewsByName.get(memberName);
+			if (!mv) continue;
+			inPoolMembers.add(memberName);
+			list.push(mv.pool === pool.name ? mv : { ...mv, pool: pool.name });
+		}
+		for (const member of allMembers) {
+			if (member.pool === pool.name && !inPoolMembers.has(member.name)) {
+				const mv = memberViewsByName.get(member.name);
+				if (!mv) continue;
+				inPoolMembers.add(member.name);
+				list.push(mv);
+			}
+		}
+		membersByPool.set(pool.name, list);
+		const deptKey = pool.department ?? "";
+		const deptPools = poolsByDept.get(deptKey) ?? [];
+		deptPools.push(pool);
+		poolsByDept.set(deptKey, deptPools);
+	}
+
 	const byDept = new Map<string, MemberView[]>();
 	for (const member of allMembers) {
+		if (inPoolMembers.has(member.name)) continue;
 		const dept = member.department ?? "";
 		const list = byDept.get(dept) ?? [];
-		list.push(memberViewOf(member));
+		list.push(memberViewsByName.get(member.name)!);
 		byDept.set(dept, list);
 	}
+
+	const pushPoolsForDept = (deptName: string, parentDepth: number, parentPath?: string): void => {
+		const deptPools = poolsByDept.get(deptName);
+		if (!deptPools?.length) return;
+		for (const pool of deptPools) {
+			const poolMembers = membersByPool.get(pool.name) ?? [];
+			const queuedCount = poolQueuedByName.get(pool.name) ?? 0;
+			const pathLabel = parentPath ? `${parentPath}/${pool.name}` : pool.name;
+			departments.push(
+				makeDepartmentView(`pool:${pool.name}`, pool.name, undefined, false, 0, poolMembers, {
+					kind: "pool",
+					poolRole: pool.role,
+					...(queuedCount > 0 ? { queuedCount } : {}),
+					...(deptName ? { parent: deptName } : {}),
+					depth: parentDepth + 1,
+					pathLabel,
+					...(pool.temporary ? { temporary: true } : {}),
+				}),
+			);
+		}
+	};
 
 	const departments: DepartmentView[] = [];
 	const directMembers = byDept.get("") ?? [];
@@ -235,6 +300,7 @@ export function buildViewSnapshot(
 		const directLabel = pickLang(lang, TXT.dept.directBoss);
 		departments.push(makeDepartmentView("", directLabel, undefined, false, 0, directMembers, { depth: 0, pathLabel: directLabel }));
 	}
+	pushPoolsForDept("", 0);
 
 	const seen = new Set<string>([""]);
 	for (const { dept, depth, path } of departmentTreeOrder(team)) {
@@ -260,14 +326,21 @@ export function buildViewSnapshot(
 				},
 			),
 		);
+		pushPoolsForDept(dept.name, depth, pathLabel);
 	}
-	// Tolerance: departments still on the roster but missing from team.departments are added as their own column so nobody is lost.
+	// Tolerance: departments still on the roster (or owning pools) but missing from team.departments are added so nobody is lost.
 	for (const [deptName, members] of byDept) {
 		if (seen.has(deptName) || members.length === 0) continue;
 		seen.add(deptName);
 		departments.push(
 			makeDepartmentView(deptName, deptName, undefined, true, handovers.get(deptName) ?? 0, members, { depth: 1, pathLabel: deptName }),
 		);
+		pushPoolsForDept(deptName, 1, deptName);
+	}
+	for (const [deptName] of poolsByDept) {
+		if (seen.has(deptName)) continue;
+		seen.add(deptName);
+		pushPoolsForDept(deptName, 1, deptName);
 	}
 
 	let totalCost = ctx.bossCost;
@@ -378,7 +451,15 @@ function makeDepartmentView(
 	vacancy: boolean,
 	handoverCount: number,
 	members: MemberView[],
-	tree?: { parent?: string; depth?: number; pathLabel?: string; temporary?: boolean },
+	tree?: {
+		kind?: "department" | "pool";
+		poolRole?: MemberPool["role"];
+		queuedCount?: number;
+		parent?: string;
+		depth?: number;
+		pathLabel?: string;
+		temporary?: boolean;
+	},
 ): DepartmentView {
 	let runningCount = 0;
 	let alertCount = 0;
@@ -389,6 +470,9 @@ function makeDepartmentView(
 	return {
 		name,
 		label,
+		...(tree?.kind ? { kind: tree.kind } : {}),
+		...(tree?.poolRole ? { poolRole: tree.poolRole } : {}),
+		...(tree?.queuedCount ? { queuedCount: tree.queuedCount } : {}),
 		...(tree?.parent ? { parent: tree.parent } : {}),
 		...(tree?.depth !== undefined ? { depth: tree.depth } : {}),
 		...(tree?.pathLabel ? { pathLabel: tree.pathLabel } : {}),
