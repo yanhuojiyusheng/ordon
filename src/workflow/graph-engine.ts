@@ -2919,7 +2919,17 @@ export async function finishWfForHost(
 						});
 						continue;
 					}
-					await host.settleWorktree(wf.worktreeId!, "drop", { force: true });
+					const dropped = await host.settleWorktree(wf.worktreeId!, "drop", { force: true });
+					if (!dropped.ok) {
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: entryOutcome,
+							message: `Refused: could not clean up worktree for workflow "${entry.wfId}"; the workflow and worktree are kept (stays awaiting_settlement): ${dropped.message}. Retry finish_wf after the blocking condition clears, or pass outcome: "cancelled" to discard.`,
+							...(dropped.messageZh ? { messageZh: dropped.messageZh } : {}),
+						});
+						continue;
+					}
 				}
 			}
 
