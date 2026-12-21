@@ -322,7 +322,6 @@ export function siblingManagersOf(team: Team, member: Member): Member[] {
 		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 /**
  * A temporary department loses its manager: the department stays vacant for now, and its remaining temporary staff
  * carry the manager-departure marker so the release gate dissolves the department once their work settles.
@@ -337,6 +336,7 @@ export function markTemporaryDepartmentManagerDeparture(team: Team, dept: Depart
 	}
 }
 
+/** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
 	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
 	// (validateHireMembers ignores both existing and incoming `temporary === true` explorers).
@@ -490,6 +490,12 @@ export function createDepartment(
 	input: { name: string; manager: string; parent?: string; maxDepth?: number; temporary?: boolean },
 ): Department {
 	const name = assertDepartmentName(input.name);
+	if (team.pools?.some((pool) => pool.name === name)) {
+		throw new TeamError(
+			`department name "${name}" collides with existing pool "${name}"; choose another name or dissolve the pool first`,
+			paths.team,
+		);
+	}
 	if (departmentBy(team, name)) throw new TeamError(`department already exists: ${name}`, paths.team);
 	const rawParent = (input.parent ?? "").trim();
 	let parent: string | undefined;
@@ -675,6 +681,13 @@ export function checkDepartments(
 				}
 			}
 			continue;
+		}
+
+		if (team.pools?.some((pool) => pool.name === dept)) {
+			return {
+				ok: false,
+				reason: `department name "${dept}" collides with existing pool "${dept}"; choose another name or dissolve the pool first`,
+			};
 		}
 
 		if (rawParent) {

@@ -903,6 +903,15 @@ export function hireMember(
 	// Own-key presence: on a table that lost its null prototype an inherited key (`constructor`, `toString`, …) would read as an
 	// existing member even though nobody hired that name.
 	if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
+	// A batch member opening a brand-new department must not take an existing pool's name (pools and departments share one
+	// dispatch-target namespace); reject before any roster mutation so a refused hire leaves no half-applied member behind.
+	const requestedDept = (input.department ?? "").trim();
+	if (requestedDept && !departmentBy(team, requestedDept) && team.pools?.some((pool) => pool.name === requestedDept)) {
+		throw new TeamError(
+			`department name "${requestedDept}" collides with existing pool "${requestedDept}"; choose another name or dissolve the pool first`,
+			paths.team,
+		);
+	}
 	const generation = (team.retired?.[name] ?? 0) + 1;
 	const model = input.model?.trim();
 	const codename = assertCodename(input.codename, name);
@@ -1485,6 +1494,13 @@ export function dissolveDepartment(team: Team, name: string, now = Date.now()): 
 
 /** Clear the dissolve marker when creating a department or rebuilding one on recall. */
 export function reviveDepartment(team: Team, name: string): void {
+	// Rebuilding a department under a name an existing pool already owns would break the department/pool name exclusivity.
+	if (!departmentBy(team, name) && team.pools?.some((pool) => pool.name === name)) {
+		throw new TeamError(
+			`department name "${name}" collides with existing pool "${name}"; choose another name or dissolve the pool first`,
+			"",
+		);
+	}
 	if (!team.dissolvedDep) return;
 	delete team.dissolvedDep[name];
 	if (Object.keys(team.dissolvedDep).length === 0) team.dissolvedDep = undefined;
