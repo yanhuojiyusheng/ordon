@@ -81,8 +81,11 @@ export function saveDepartmentBoardSnapshot(
 	mkdirSync(paths.archive, { recursive: true });
 	const file = departmentBoardSnapshotFile(paths, department);
 	const tmp = `${file}.${process.pid}.tmp`;
+	// Boards are persisted state: like writeDepartmentBoard/writeDepartmentArchive, the snapshot must go through M13 redaction
+	// so credentials from legacy or hand-edited boards never land unredacted in the archive JSON.
+	const redacted = redactCommandSecrets(content);
 	replaceFileAtomic(tmp, file, (tmpPath) => {
-		writeFileSync(tmpPath, JSON.stringify({ department: department.trim(), content, deadline }), "utf8");
+		writeFileSync(tmpPath, JSON.stringify({ department: department.trim(), content: redacted, deadline }), "utf8");
 	});
 	return file;
 }
@@ -116,7 +119,9 @@ export function takeDepartmentBoardSnapshot(
 		if (parsed.department !== name || typeof parsed.content !== "string" || typeof parsed.deadline !== "number") {
 			return undefined;
 		}
-		return parsed.deadline >= now ? parsed.content : undefined;
+		// Redact on read too: a snapshot written by an older version may still carry an unredacted legacy board, and restoring it
+		// must not reintroduce the credential into the live board (or into member contexts).
+		return parsed.deadline >= now ? redactCommandSecrets(parsed.content) : undefined;
 	} catch {
 		return undefined;
 	}
