@@ -2156,7 +2156,16 @@ export async function createWfForHost(
 	}
 
 	// 2) Graph mode (covers 1-node shortcut, parallel disconnected nodes/subgraphs, multi-step pipelines, and same-wfId rework round N+1!)
-	const canon = canonicalizeNodes(team, actor, scope.ownerDepartment, req.nodes, req.overrideManager === true);
+	// A rework round on an existing workflow resolves targets (notably department pools) in that workflow's own
+	// department scope: boss reworks have the root scope (""), so an eng pool would otherwise be unresolvable.
+	const reworkExisting = req.wfId ? ownWorkflow(readWorkflowLedger(host.paths), req.wfId) : undefined;
+	const canon = canonicalizeNodes(
+		team,
+		actor,
+		reworkExisting ? reworkExisting.ownerDepartment : scope.ownerDepartment,
+		req.nodes,
+		req.overrideManager === true,
+	);
 	if (!canon.ok) return { ok: false, message: `Refused: ${canon.message}` };
 
 	const now = Date.now();
