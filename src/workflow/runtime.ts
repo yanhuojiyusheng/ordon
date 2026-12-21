@@ -100,7 +100,7 @@ import { normalizeUsage, readTaskMetrics, usageDelta, type CostReportRow, type T
 import { appendTokenTrace, readTokenTrace, type TokenTraceRecord } from "./token-trace.js";
 import { PlanState } from "./plan-state.js";
 import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
-import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
+import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
 import { redactCommandSecrets, type SnapshotMemory } from "./report.js";
@@ -3631,6 +3631,11 @@ export class StewardRuntime {
 		return this.tasks.updatePlan(actor, rawInput);
 	}
 
+	/**
+	 * Syncs the member's plan counters to the status tracker (does not bump `revision`, so the status block is never re-anchored).
+	 * `treeLines` is only a signal that a real plan write just landed on the task the counters come from: the appended
+	 * tree is rendered here from that same plan, so the counters and the focus-log tree can never describe two different tasks.
+	 */
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void {
 		const activeTask =
 			this.assignedTasksOf(memberName).find((rec) => rec.state === "active" && rec.plan?.steps.length) ??
@@ -3640,11 +3645,12 @@ export class StewardRuntime {
 			return;
 		}
 		const counts = planCounts(activeTask.plan);
+		const appended = treeLines && treeLines.length > 0 ? renderPlanTreeLines(activeTask.plan) : undefined;
 		this.tracker.setPlan(memberName, {
 			done: counts.done,
 			total: counts.total,
 			...(counts.current ? { current: counts.current } : {}),
-			...(treeLines ? { treeLines } : {}),
+			...(appended && appended.length > 0 ? { treeLines: appended } : {}),
 		});
 	}
 

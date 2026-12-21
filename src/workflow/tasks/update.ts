@@ -416,6 +416,9 @@ export function updatePlanForHost(
 	}
 
 	const resolvedId = targetTaskId;
+	// Whether this call really changed the ledger (an idempotent `plan` write returns `changed=false`): only a real
+	// write may append a step tree to the member's focus log.
+	let planChanged = false;
 	const mutation = hooks.mutateAssignedTasks(
 		(tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot; receipt?: string; archived?: boolean } => {
 			const rec = tasks.get(resolvedId);
@@ -435,6 +438,7 @@ export function updatePlanForHost(
 					rec.plan = advanced.plan;
 					rec.lastProgressAt = advanced.plan.updatedAt;
 					stampPlanEpoch(rec);
+					planChanged = true;
 					markDirty();
 				}
 				return { ok: true, plan: advanced.plan, receipt: advanced.receipt };
@@ -442,6 +446,7 @@ export function updatePlanForHost(
 			if (checked.steps.length === 0) {
 				if (rec.plan) {
 					delete rec.plan;
+					planChanged = true;
 					markDirty();
 				}
 				return { ok: true, plan: undefined, receipt: formatPlanReceipt(undefined, resolvedId) };
@@ -465,6 +470,7 @@ export function updatePlanForHost(
 			rec.plan = nextPlan;
 			rec.lastProgressAt = nextPlan.updatedAt;
 			stampPlanEpoch(rec);
+			planChanged = true;
 			markDirty();
 			return { ok: true, plan: nextPlan, receipt: formatPlanReceipt(nextPlan, resolvedId) };
 		},
@@ -484,7 +490,18 @@ export function updatePlanForHost(
 	const savedPlan = mutation.value.plan ? structuredClone(mutation.value.plan) : undefined;
 
 	if (actor !== "boss") {
-		host.refreshMemberPlanStatus(actor, savedPlan ? renderPlanTreeLines(savedPlan) : undefined);
+		// `refreshMemberPlanStatus` computes the counters from the first active (else queued) task holding a plan; the
+		// focus-log step tree is only appended when this write landed on that very task, and an idempotent (no-op) plan
+		// write never appends anything (`savedPlan` alone used to append a tree even when `changed=false`).
+		const own = hooks.assignedTasksOf(actor);
+		const countersTask =
+			own.find((rec) => rec.state === "active" && rec.plan?.steps.length) ??
+			own.find((rec) => rec.state === "queued" && rec.plan?.steps.length);
+		const treeLines =
+			planChanged && savedPlan && countersTask?.plan && countersTask.taskId === resolvedId
+				? renderPlanTreeLines(countersTask.plan)
+				: undefined;
+		host.refreshMemberPlanStatus(actor, treeLines);
 		// Strictly zero re-anchors: only update the host cache block for later compaction/restart; reanchor=false never triggers a LiveContext re-anchor.
 		void host.syncMemberContext(actor, false).catch(() => {});
 	} else {
