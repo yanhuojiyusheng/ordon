@@ -250,3 +250,41 @@ it("host and rack drop malformed optional string fields consistently across v2/v
 	expect(() => readTasks(v2.paths)).not.toThrow();
 	expect(() => updateTasks(v2.paths, (tasks) => tasks)).not.toThrow();
 });
+
+it("legacy assigned-tasks sanitizes non-string notes items and malformed reviewVerdict fields before redaction on write", () => {
+	const { paths } = freshProject("legacy-notes-verdict-redact");
+	writeFileSync(
+		paths.assignedTasks,
+		JSON.stringify({
+			version: 1,
+			tasks: [
+				{
+					taskId: "t-leg-1",
+					target: "w1",
+					state: "active",
+					text: "legacy body",
+					notes: [123, null, "   ", "keep this note"],
+					reviewVerdict: {
+						status: "reviewed",
+						reviewer: "r1",
+						reviewTaskId: "t-r1",
+						at: 1_700_000_000_000,
+						summary: 456,
+						reportPath: 789,
+					},
+				},
+			],
+		}),
+		"utf8",
+	);
+	expect(() => updateTasks(paths, (tasks) => tasks)).not.toThrow();
+	const migrated = readTaskLedger(paths).get("t-leg-1");
+	expect(migrated?.notes).toEqual(["keep this note"]);
+	expect(migrated?.reviewVerdict).toMatchObject({
+		status: "reviewed",
+		reviewer: "r1",
+		reviewTaskId: "t-r1",
+	});
+	expect(migrated?.reviewVerdict?.summary).toBeUndefined();
+	expect(migrated?.reviewVerdict?.reportPath).toBeUndefined();
+});

@@ -412,6 +412,42 @@ export interface TaskLedgerWriteOptions extends LegacyLedgerFaultSink {
 	legacyUnverified?: readonly string[];
 }
 
+function sanitizeReviewVerdict(raw: unknown): TaskReviewVerdict | undefined {
+	if (!isRecord(raw)) return undefined;
+	const validStatus =
+		raw.status === "accepted" ||
+		raw.status === "changes_required" ||
+		raw.status === "gaps_found" ||
+		raw.status === "reviewed";
+	if (
+		!validStatus ||
+		typeof raw.reviewer !== "string" ||
+		!raw.reviewer.trim() ||
+		typeof raw.reviewTaskId !== "string" ||
+		!raw.reviewTaskId.trim() ||
+		typeof raw.at !== "number" ||
+		!Number.isFinite(raw.at) ||
+		raw.at <= 0
+	) {
+		return undefined;
+	}
+	return {
+		status: raw.status as ReviewVerdictStatus,
+		reviewer: raw.reviewer.trim(),
+		reviewerLabel: typeof raw.reviewerLabel === "string" && raw.reviewerLabel.trim() ? raw.reviewerLabel.trim() : raw.reviewer.trim(),
+		...(typeof raw.reviewerGeneration === "number" && Number.isFinite(raw.reviewerGeneration) && raw.reviewerGeneration >= 1
+			? { reviewerGeneration: Math.floor(raw.reviewerGeneration) }
+			: {}),
+		reviewTaskId: raw.reviewTaskId.trim(),
+		...(typeof raw.forVersion === "number" && Number.isFinite(raw.forVersion) && raw.forVersion >= 1
+			? { forVersion: Math.floor(raw.forVersion) }
+			: {}),
+		...(typeof raw.summary === "string" && raw.summary.trim() ? { summary: raw.summary.trim() } : {}),
+		...(typeof raw.reportPath === "string" && raw.reportPath.trim() ? { reportPath: raw.reportPath.trim() } : {}),
+		at: Math.floor(raw.at),
+	};
+}
+
 /**
  * Parses the legacy package read-only: no migration and no deletion.
  *
@@ -551,13 +587,16 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 		} else {
 			delete legacyRecord.lastBlockerAt;
 		}
-		if (
-			legacyRecord.reviewVerdict !== undefined &&
-			(typeof legacyRecord.reviewVerdict !== "object" || legacyRecord.reviewVerdict === null || Array.isArray(legacyRecord.reviewVerdict))
-		) {
-			delete legacyRecord.reviewVerdict;
+		const cleanVerdict = sanitizeReviewVerdict(legacyRecord.reviewVerdict);
+		if (cleanVerdict) legacyRecord.reviewVerdict = cleanVerdict;
+		else delete legacyRecord.reviewVerdict;
+		if (Array.isArray(legacyRecord.notes)) {
+			const cleanNotes = legacyRecord.notes.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+			if (cleanNotes.length > 0) legacyRecord.notes = cleanNotes;
+			else delete legacyRecord.notes;
+		} else {
+			delete legacyRecord.notes;
 		}
-		if (legacyRecord.notes !== undefined && !Array.isArray(legacyRecord.notes)) delete legacyRecord.notes;
 		records.push(record);
 	}
 	return { status: "parsed", records, invalid, fingerprint };
@@ -1097,44 +1136,9 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				} else {
 					delete rec.reviewOfVersion;
 				}
-				if (isRecord(entry.reviewVerdict)) {
-					const rv = entry.reviewVerdict;
-					const validStatus =
-						rv.status === "accepted" ||
-						rv.status === "changes_required" ||
-						rv.status === "gaps_found" ||
-						rv.status === "reviewed";
-					if (
-						validStatus &&
-						typeof rv.reviewer === "string" &&
-						rv.reviewer.trim() &&
-						typeof rv.reviewTaskId === "string" &&
-						rv.reviewTaskId.trim() &&
-						typeof rv.at === "number" &&
-						Number.isFinite(rv.at) &&
-						rv.at > 0
-					) {
-						rec.reviewVerdict = {
-							status: rv.status as ReviewVerdictStatus,
-							reviewer: rv.reviewer.trim(),
-							reviewerLabel: typeof rv.reviewerLabel === "string" && rv.reviewerLabel.trim() ? rv.reviewerLabel.trim() : rv.reviewer.trim(),
-							...(typeof rv.reviewerGeneration === "number" && Number.isFinite(rv.reviewerGeneration) && rv.reviewerGeneration >= 1
-								? { reviewerGeneration: Math.floor(rv.reviewerGeneration) }
-								: {}),
-							reviewTaskId: rv.reviewTaskId.trim(),
-							...(typeof rv.forVersion === "number" && Number.isFinite(rv.forVersion) && rv.forVersion >= 1
-								? { forVersion: Math.floor(rv.forVersion) }
-								: {}),
-							...(typeof rv.summary === "string" && rv.summary.trim() ? { summary: rv.summary.trim() } : {}),
-							...(typeof rv.reportPath === "string" && rv.reportPath.trim() ? { reportPath: rv.reportPath.trim() } : {}),
-							at: Math.floor(rv.at),
-						};
-					} else {
-						delete rec.reviewVerdict;
-					}
-				} else {
-					delete rec.reviewVerdict;
-				}
+				const cleanVerdict = sanitizeReviewVerdict(entry.reviewVerdict);
+				if (cleanVerdict) rec.reviewVerdict = cleanVerdict;
+				else delete rec.reviewVerdict;
 				if (typeof entry.followUpOf === "string" && entry.followUpOf.trim()) {
 					rec.followUpOf = entry.followUpOf.trim();
 				} else {
