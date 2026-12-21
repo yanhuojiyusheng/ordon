@@ -1,5 +1,6 @@
 import { validateTalkText } from "../../rack/rack-protocol.js";
 import { authorize, isSuperiorOf, locate } from "../../team/authz.js";
+import { redactCommandSecrets } from "../report.js";
 import type { AssignedTaskRecord, RuntimeHost, SendTalkResult } from "../runtime-types.js";
 import type { MutateAssignedTasksFn } from "./shared.js";
 
@@ -54,7 +55,9 @@ export async function sendTalkForHost(
 	host.reload();
 	const checkedText = validateTalkText(text);
 	if (!checkedText.ok) return { ok: false, status: "blocked", message: checkedText.message };
-	const cleanText = checkedText.text;
+	// M13 redaction red line: talk text reaches the recipient session, boss-buffer.json, handover.json and
+	// deferred-followups, so redact at the source (length validation above still judges the caller's original text).
+	const cleanText = redactCommandSecrets(checkedText.text);
 	const explicitTaskId = taskIdRaw?.trim() || undefined;
 	const verdict = authorize(host.team, { from, action: "talk", target: targetRaw });
 	if (!verdict.ok) return { ok: false, status: "blocked", message: verdict.reason ?? "talk refused" };
