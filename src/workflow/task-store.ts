@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
 import { assertSafeName, legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
 import { isContextMode, WORKTREE_FILE_CATEGORIES, type ContextMode, type WorktreeFileCategory } from "../rack/rack-protocol.js";
@@ -24,6 +24,7 @@ import {
 } from "./deliverable.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { redactCommandSecrets } from "./report.js";
+import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 import { reportStatKey, type PendingTask, type StoredTask, type TaskStart } from "./task-journal.js";
 import {
 	normalizeDependencyBlockLenient,
@@ -455,13 +456,18 @@ function sanitizeReviewVerdict(raw: unknown): TaskReviewVerdict | undefined {
  * only "structure cannot be parsed at all" (0 bytes, broken JSON, top level not an object, version not 1, `tasks` not an array) makes it `broken`.
  */
 export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
-	if (!existsSync(paths.assignedTasks)) return { status: "absent" };
-	let bytes: Buffer;
-	try {
-		bytes = readFileSync(paths.assignedTasks);
-	} catch (error) {
-		return { status: "broken", reason: `file read failed: ${(error as Error).message}`, fingerprint: "" };
+	const read = readRegularFileDetailedSync(paths.assignedTasks);
+	if (!read.ok && read.reason === "missing") return { status: "absent" };
+	if (!read.ok) {
+		const reason =
+			read.reason === "error"
+				? `file read failed: ${(read.error as Error).message}`
+				: read.reason === "fifo"
+					? "file is not a regular file (FIFO)"
+					: `file is not a regular file (${read.detail})`;
+		return { status: "broken", reason, fingerprint: "" };
 	}
+	const bytes = read.bytes;
 	const raw = bytes.toString("utf8");
  // The fingerprint is always "the bytes actually read this time": the write side relies on it to confirm the file on disk is still the same one before deleting the legacy package.
  // It must be byte-level (not a decoded string): a different byte sequence of invalid UTF-8 may decode to the same string, and a string fingerprint would defeat the gate.
@@ -621,17 +627,12 @@ function settledTaskIds(paths: StewardPaths): Set<string> {
 	const legacy = legacyLogFile(paths, "task-history.jsonl");
 	const files = legacy === paths.taskHistory ? [paths.taskHistory] : [legacy, paths.taskHistory];
 	for (const file of files) {
-		let content: string;
-		try {
-			content = readFileSync(file, "utf8");
-		} catch {
-   // A missing/unreadable history file does not affect the main migration path: with no evidence a row is treated as "never migrated".
-			continue;
-		}
+		const content = readRegularFileSync(file);
+		if (content === undefined) continue;
   // A leading BOM (left by external editors or Windows tools) makes `JSON.parse` fail on the whole line, losing the only terminal evidence there is,
   // and the already-closed orphan comes straight back. Only the very first character of the file is stripped; not one byte of the other lines may change.
-		if (content.charCodeAt(0) === 0xfeff) content = content.slice(1);
-		for (const line of content.split("\n")) {
+		const text = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+		for (const line of text.split("\n")) {
 			if (!line.trim()) continue;
 			try {
 				const row = JSON.parse(line) as { taskId?: unknown; outcome?: unknown };
@@ -650,7 +651,9 @@ function settledTaskIds(paths: StewardPaths): Set<string> {
 /* Re-reads the migrated list from the v2 header on disk (used by the write side to back-fill a missing credential; returns empty when unreadable/broken, without affecting the main path). */
 function readMigratedHeader(paths: StewardPaths): string[] {
 	try {
-		const raw = JSON.parse(readFileSync(paths.tasks, "utf8")) as { legacyMigrated?: unknown };
+		const text = readRegularFileSync(paths.tasks);
+		if (text === undefined) return [];
+		const raw = JSON.parse(text) as { legacyMigrated?: unknown };
 		if (!isRecord(raw) || !Array.isArray(raw.legacyMigrated)) return [];
 		return raw.legacyMigrated
 			.filter((taskId): taskId is string => typeof taskId === "string" && taskId.trim().length > 0)
@@ -663,7 +666,9 @@ function readMigratedHeader(paths: StewardPaths): string[] {
 /* Re-reads the credential-less orphan list from the v2 header on disk (used by the write side to back-fill a missing credential; returns empty when unreadable/broken). */
 function readUnverifiedHeader(paths: StewardPaths): string[] {
 	try {
-		const raw = JSON.parse(readFileSync(paths.tasks, "utf8")) as { legacyUnverified?: unknown };
+		const text = readRegularFileSync(paths.tasks);
+		if (text === undefined) return [];
+		const raw = JSON.parse(text) as { legacyUnverified?: unknown };
 		if (!isRecord(raw) || !Array.isArray(raw.legacyUnverified)) return [];
 		return raw.legacyUnverified
 			.filter((taskId): taskId is string => typeof taskId === "string" && taskId.trim().length > 0)
@@ -756,15 +761,13 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 	let tasksVersion: 0 | 1 | 2 = 0;
 
 	let rawTasks: { version?: number; tasks?: unknown[]; legacyMigrated?: unknown[]; legacyUnverified?: unknown[] } | undefined;
-	let rawText: string | undefined;
-	try {
-		rawText = readFileSync(paths.tasks, "utf8");
-	} catch (error) {
-  // Only "file absent" is a legal empty ledger; any other read failure (permissions, EISDIR...) is user data corruption.
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-			throw new TaskLedgerCorruptError(paths.tasks, `file read failed: ${(error as Error).message}`);
-		}
+	const read = readRegularFileDetailedSync(paths.tasks);
+	// A missing file or a FIFO placeholder is an empty ledger; a directory/other special file or IO failure stays corruption.
+	if (!read.ok && read.reason !== "missing" && read.reason !== "fifo") {
+		const detail = read.reason === "error" ? (read.error as Error).message : `not a regular file (${read.detail})`;
+		throw new TaskLedgerCorruptError(paths.tasks, `file read failed: ${detail}`);
 	}
+	const rawText = read.ok ? read.text : undefined;
 	if (rawText !== undefined) {
 		if (rawText.trim().length === 0) {
 			throw new TaskLedgerCorruptError(paths.tasks, "file exists but is 0 bytes; nothing to parse");
@@ -1803,7 +1806,9 @@ export function writeTaskLedger(
  // Second gate: the legacy package bytes must still be the ones seen at read time. A package appended to, replaced or emptied after the read is always kept (v2 was already written first, so this change is not lost).
 	let fingerprint: string;
 	try {
-		fingerprint = createHash("sha256").update(readFileSync(paths.assignedTasks)).digest("hex");
+		const read = readRegularFileDetailedSync(paths.assignedTasks);
+		if (!read.ok) return;
+		fingerprint = createHash("sha256").update(read.bytes).digest("hex");
 	} catch {
 		return;
 	}

@@ -7,11 +7,12 @@
  * predate the unified `wf-*` pipeline model and are dropped cleanly on load.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { withStateLock, type NotPromise } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 import {
 	GRAPH_EDGE_OUTCOMES,
 	isValidHistoryNodeSummary,
@@ -222,13 +223,16 @@ function reportReadFault(filePath: string, error: WorkflowLedgerCorruptError, on
 }
 
 function readLedgerUnlocked(filePath: string): GraphWorkflowLedger {
-	let text: string;
-	try {
-		text = readFileSync(filePath, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return emptyLedger();
-		throw new WorkflowLedgerCorruptError(filePath, `file read failed: ${(error as Error).message}`);
+	const read = readRegularFileDetailedSync(filePath);
+	if (!read.ok) {
+		// Missing files and FIFO placeholders both degrade to an empty ledger without blocking.
+		if (read.reason === "missing" || read.reason === "fifo") return emptyLedger();
+		if (read.reason === "error") {
+			throw new WorkflowLedgerCorruptError(filePath, `file read failed: ${(read.error as Error).message}`);
+		}
+		throw new WorkflowLedgerCorruptError(filePath, `file is not a regular file (${read.detail})`);
 	}
+	const text = read.text;
 	if (text.trim().length === 0) {
 		throw new WorkflowLedgerCorruptError(filePath, "file exists but is 0 bytes; nothing to parse");
 	}
@@ -423,9 +427,9 @@ function isWorkflowHistoryRecord(raw: unknown): raw is GraphWorkflowHistoryRecor
 }
 
 export function readWorkflowHistory(paths: Pick<StewardPaths, "workflowHistory">): GraphWorkflowHistoryRecord[] {
-	if (!existsSync(paths.workflowHistory)) return [];
+	const raw = readRegularFileSync(paths.workflowHistory);
+	if (raw === undefined) return [];
 	try {
-		const raw = readFileSync(paths.workflowHistory, "utf8");
 		const out: GraphWorkflowHistoryRecord[] = [];
 		for (const line of raw.split(/\r?\n/)) {
 			const trimmed = line.trim();

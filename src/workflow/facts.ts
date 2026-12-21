@@ -1,9 +1,10 @@
-import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import { withStateLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { BRIEF_TAIL_START_RE } from "./brief.js";
 import { clipText, redactCommandSecrets, summarizeReceipt } from "./report.js";
+import { readRegularFileDetailedSync } from "./safe-read-file.js";
 
 /** Shared fact of a single completed task, automatically provided as reference to members doing parallel or later work. */
 export interface SharedFact {
@@ -135,15 +136,15 @@ function sanitizeStoredFact(value: unknown): SharedFact | undefined {
 	};
 }
 
-/** Read the recorded shared facts; only a missing file (ENOENT) returns empty, while corruption or other read errors throw. */
+/** Read the recorded shared facts; a missing file or a FIFO placeholder returns empty, while corruption or other read errors throw. */
 export function readFacts(paths: StewardPaths): SharedFact[] {
-	let text: string;
-	try {
-		text = readFileSync(paths.facts, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
+	const read = readRegularFileDetailedSync(paths.facts);
+	if (!read.ok) {
+		if (read.reason === "missing" || read.reason === "fifo") return [];
+		if (read.reason === "error") throw read.error;
+		throw new Error(`shared facts is not a regular file (${read.detail}): ${paths.facts}`);
 	}
+	const text = read.text;
 	let raw: { version?: number; facts?: unknown };
 	try {
 		raw = JSON.parse(text) as { version?: number; facts?: unknown };

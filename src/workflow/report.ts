@@ -1,9 +1,57 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { withPathLock } from "../project/lock.ts";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import type { TaskOutcome, TimeoutDiagnostic } from "../rack/host.ts";
+
+/**
+ * Outcome of a non-blocking state-file read (`readRegularFileDetailedSync`).
+ *
+ * `missing` and `fifo` are safe "degrade to empty" placeholders; `not-regular` is a directory or other special file
+ * that callers with fail-closed contracts must treat as an error; `error` carries any other open/read failure.
+ */
+export type RegularFileReadResult =
+	| { ok: true; text: string; bytes: Buffer }
+	| { ok: false; reason: "missing" }
+	| { ok: false; reason: "fifo" }
+	| { ok: false; reason: "not-regular"; detail: string }
+	| { ok: false; reason: "error"; error: unknown };
+
+/**
+ * Read a state file without ever blocking on a FIFO or special file.
+ *
+ * `readFileSync(path)` blocks synchronously forever when the path is occupied by a FIFO with no writer (hanging the
+ * whole foreground event loop), and `existsSync` + `readFileSync` leaves a TOCTOU window. Opening with `O_NONBLOCK`
+ * returns immediately for a FIFO, and `fstat` on the same descriptor type-checks the inode that is actually read.
+ */
+export function readRegularFileDetailedSync(filePath: string): RegularFileReadResult {
+	let fd: number | undefined;
+	try {
+		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		const stats = fstatSync(fd);
+		if (!stats.isFile()) {
+			if (stats.isFIFO()) return { ok: false, reason: "fifo" };
+			return { ok: false, reason: "not-regular", detail: stats.isDirectory() ? "directory" : "special file" };
+		}
+		const bytes = readFileSync(fd);
+		return { ok: true, text: bytes.toString("utf8"), bytes };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT") return { ok: false, reason: "missing" };
+		// Some platforms reject opening a directory at open time instead of handing back an fd for fstat.
+		if (code === "EISDIR") return { ok: false, reason: "not-regular", detail: "directory" };
+		return { ok: false, reason: "error", error };
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/** Convenience wrapper: the file's text only when it is a readable regular file; `undefined` for missing/FIFO/other failures. */
+export function readRegularFileSync(filePath: string): string | undefined {
+	const result = readRegularFileDetailedSync(filePath);
+	return result.ok ? result.text : undefined;
+}
 
 /** Generate a unique task ID. */
 export function makeTaskId(): string {
@@ -1091,7 +1139,8 @@ export function prependBoundedNote(filePath: string, entry: string, maxChars = M
 	// Redact before clipping/measuring so a secret replacement cannot change the length after the cap was enforced.
 	const safeEntry = redactCommandSecrets(entry);
 	const write = (): void => {
-		const existing = existsSync(filePath) ? parseNoteEntries(readFileSync(filePath, "utf8")) : [];
+		const text = readRegularFileSync(filePath);
+		const existing = text === undefined ? [] : parseNoteEntries(text);
 		const result = prependBoundedNoteEntries(existing, safeEntry, maxChars);
 		writeNoteFile(filePath, result.text);
 	};

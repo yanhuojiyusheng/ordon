@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import { assertSafeName } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { writeJsonAtomic } from "../team/team.js";
+import { readRegularFileDetailedSync } from "./safe-read-file.js";
 import type { NotificationGuard } from "./wait-barrier.js";
 
 /**
@@ -77,15 +78,21 @@ function normalizeDepartmentKey(department: string): string {
 /** Read the handover book; only ENOENT returns an empty book, while corruption or read failure throws, so a later write-back cannot silently wipe undelivered receipts. */
 export function loadHandover(paths: StewardPaths): HandoverBook {
 	const file = handoverFile(paths);
-	let text: string;
-	try {
-		text = readFileSync(file, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+	const read = readRegularFileDetailedSync(file);
+	if (!read.ok) {
+		// A missing file or a FIFO placeholder reads as an empty book without blocking; a directory/other special file stays an error.
+		if (read.reason === "missing" || read.reason === "fifo") {
 			return { version: 1, departments: Object.create(null) as Record<string, DepartmentInbox> };
 		}
-		throw error;
+		if (read.reason === "error") {
+			if ((read.error as NodeJS.ErrnoException).code === "ENOENT") {
+				return { version: 1, departments: Object.create(null) as Record<string, DepartmentInbox> };
+			}
+			throw read.error;
+		}
+		throw new Error(`handover book is not a regular file (${read.detail}): ${file}`);
 	}
+	const text = read.text;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);

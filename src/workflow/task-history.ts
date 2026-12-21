@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
@@ -13,6 +13,7 @@ import {
 	type DismissedFinding,
 	type TaskContract,
 } from "./brief.js";
+import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 import { normalizeDeliverableVerdict, type DeliverableVerdict } from "./deliverable.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { normalizeTaskDependenciesLenient, type TaskDependency } from "./task-deps.js";
@@ -602,12 +603,8 @@ export function patchTaskHistoryWorktreeStatus(
 				const legacyFile = legacyLogFile(paths, "task-history.jsonl");
 				const historyFiles = legacyFile !== paths.taskHistory ? [legacyFile, paths.taskHistory] : [paths.taskHistory];
 				for (const historyFile of historyFiles) {
-					let raw: string;
-					try {
-						raw = readFileSync(historyFile, "utf8");
-					} catch {
-						continue;
-					}
+					const raw = readRegularFileSync(historyFile);
+					if (raw === undefined) continue;
 					const lines = raw.split("\n").filter((l) => l.trim().length > 0);
 					let changed = false;
 					const nextLines = lines.map((line) => {
@@ -683,7 +680,9 @@ function pendingWorktreeMergeMarkerFile(paths: Pick<StewardPaths, "taskHistory">
 
 function readPendingWorktreeMergeMarkers(paths: Pick<StewardPaths, "taskHistory">): PendingWorktreeMergeMarker[] {
 	try {
-		const raw = JSON.parse(readFileSync(pendingWorktreeMergeMarkerFile(paths), "utf8")) as {
+		const text = readRegularFileSync(pendingWorktreeMergeMarkerFile(paths));
+		if (text === undefined) return [];
+		const raw = JSON.parse(text) as {
 			version?: unknown;
 			markers?: unknown;
 		};
@@ -871,7 +870,8 @@ export function replaceTaskHistoryAtomic(targetPath: string, content: string): v
 
 /* Performs the actual trim (the caller already holds both the task-history lock and the state lock). */
 function compactTaskHistoryLocked(paths: StewardPaths): void {
-	const content = readFileSync(paths.taskHistory, "utf8");
+	const content = readRegularFileSync(paths.taskHistory);
+	if (content === undefined) return;
 	const lines = content.split(/\r?\n/).filter((line) => line.trim().length > 0);
 	if (lines.length <= COMPACT_THRESHOLD_LINES) return;
 	const kept: TaskHistoryRecord[] = [];
@@ -906,6 +906,13 @@ function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] 
 		return [];
 	}
 	const fingerprint = `${before.ino}:${before.mtimeMs}:${before.ctimeMs}:${before.size}`;
+	if (!before.isFile()) {
+		forgetHistoryFile(cacheKey);
+		// A FIFO placeholder reads as empty history without blocking (like a missing file); a directory/special file is a read failure.
+		if (before.isFIFO()) return [];
+		if (strict) throw new Error(`task history path is not a regular file: ${cacheKey}`);
+		return [];
+	}
 	const cached = historyFileCache.get(cacheKey);
 	if (cached && cached.key === fingerprint) {
 		historyCacheCounters.hits += 1;
@@ -919,12 +926,17 @@ function readHistoryFile(filePath: string, strict = false): TaskHistoryRecord[] 
 		return [];
 	}
 	let buffer: Buffer;
-	try {
-		buffer = readFileSync(cacheKey);
-	} catch (error) {
-		if (strict) throw error;
+	const read = readRegularFileDetailedSync(cacheKey);
+	if (!read.ok) {
+		if (read.reason === "fifo" || read.reason === "missing") return [];
+		if (read.reason === "error") {
+			if (strict) throw read.error;
+			return [];
+		}
+		if (strict) throw new Error(`task history path is not a regular file (${read.detail}): ${cacheKey}`);
 		return [];
 	}
+	buffer = read.bytes;
 	const records = parseHistoryText(buffer.toString("utf8"));
 	// Re-stat after reading: the entry is only stored when the file did not change in between and the size matches the bytes read,
 	// so a parse result from a window in which compaction/replacement happened can never be attached to a newer signature.

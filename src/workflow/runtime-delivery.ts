@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { ProjectBusyError, withStateLock } from "../project/lock.js";
 import { RackNotSentError } from "../rack/host.js";
@@ -27,6 +27,7 @@ import {
 import { departmentOfVacated, loadHandover, push as pushHandover } from "./handover.js";
 import { isWorkflowQuiescent } from "./graph-model.js";
 import { readWorkflowLedger } from "./graph-store.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 import {
 	IDLE_COALESCE_MAX_MS,
 	isNotificationStillValid,
@@ -810,7 +811,9 @@ export class DeliveryController {
 	 */
 	private routedReceipts(): Set<string> {
 		try {
-			const parsed = JSON.parse(readFileSync(this.receiptRoutesFile(), "utf8")) as {
+			const text = readRegularFileSync(this.receiptRoutesFile());
+			if (text === undefined) return new Set();
+			const parsed = JSON.parse(text) as {
 				routes?: { taskId?: string; version?: number }[];
 			};
 			return new Set(
@@ -879,9 +882,11 @@ export class DeliveryController {
 		if (deferred.length === 0) return;
 		try {
 			withStateLock(this.host.paths, () => {
-				const parsed = existsSync(this.deferredFollowUpsFile())
-					? (JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as { entries?: { owner?: string; item?: QueuedFollowUp }[] })
-					: undefined;
+				const text = readRegularFileSync(this.deferredFollowUpsFile());
+				const parsed =
+					text === undefined
+						? undefined
+						: (JSON.parse(text) as { entries?: { owner?: string; item?: QueuedFollowUp }[] });
 				const previous = (parsed?.entries ?? []).flatMap((entry) =>
 					typeof entry.owner === "string" && entry.item && typeof entry.item.text === "string"
 						? [{ owner: entry.owner, item: entry.item }]
@@ -902,8 +907,9 @@ export class DeliveryController {
 			// Read and remove under the same state lock as `parkDeferred`: otherwise a concurrent park could be deleted
 			// before it is read (lost message) or land between read and delete and disappear without ever being routed.
 			entries = withStateLock(this.host.paths, () => {
-				if (!existsSync(this.deferredFollowUpsFile())) return [];
-				const parsed = JSON.parse(readFileSync(this.deferredFollowUpsFile(), "utf8")) as {
+				const text = readRegularFileSync(this.deferredFollowUpsFile());
+				if (text === undefined) return [];
+				const parsed = JSON.parse(text) as {
 					entries?: { owner?: string; item?: QueuedFollowUp }[];
 				};
 				const parsedEntries = (parsed?.entries ?? []).flatMap((entry) =>

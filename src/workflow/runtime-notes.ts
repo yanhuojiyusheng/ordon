@@ -6,7 +6,6 @@
  * seated-member fail-closed validation.
  */
 
-import { existsSync, readFileSync } from "node:fs";
 import { withPathLock } from "../project/lock.js";
 import { assertSafeName, notesFile, type StewardPaths } from "../project/paths.js";
 import type { MemberRpcReply } from "../rack/rack-protocol.js";
@@ -14,6 +13,7 @@ import { authorize, locate } from "../team/authz.js";
 import { actingSuperiorOfDepartment, isSameOrDirectChildDepartment } from "../team/department.js";
 import type { Team } from "../team/types.js";
 import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 import {
 	MAX_NOTES_CHARS,
 	notesLockName,
@@ -229,8 +229,7 @@ export function readNotesForHost(host: Pick<RuntimeNotesHost, "paths" | "team">,
 	const memberRec = host.team.members[name];
 	try {
 		const path = notesFile(host.paths, name, memberRec?.generation ?? 1, memberRec?.sessionFile);
-		if (!existsSync(path)) return undefined;
-		return readFileSync(path, "utf8");
+		return readRegularFileSync(path);
 	} catch {
 		return undefined;
 	}

@@ -6,6 +6,7 @@ import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-fi
 import { alignDepartments, departmentBy, departmentOf } from "./department.js";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
 import { redactCommandSecrets } from "../workflow/report.js";
+import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.js";
 import { isPoolRole, type MemberPool } from "./types.js";
 import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
 
@@ -545,20 +546,25 @@ function parseTeam(raw: unknown, path: string, warnings: string[]): Team {
  * yet it really is "which project this roster belongs to", and a wrong value left behind only ambushes future readers.
  */
 export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
-	let text: string;
-	try {
-		text = readFileSync(paths.team, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-			const empty = emptyTeam(paths.projectRoot);
-			// A `/steward team clear` removes `team.json` but leaves a project-level version stamp: the empty roster continues
-			// from that watermark, so a session still holding the pre-wipe snapshot is *older* and `saveTeam()` merging it loses
-			// to the empty roster instead of writing the wiped members back (t-20261211064047).
-			empty.revision = rosterStampRevision(paths.projectRoot, paths.teamName);
-			return empty;
-		}
-		throw new TeamError(`cannot read team.json: ${(error as Error).message}`, paths.team);
+	const read = readRegularFileDetailedSync(paths.team);
+	if (!read.ok && read.reason === "missing") {
+		const empty = emptyTeam(paths.projectRoot);
+		// A `/steward team clear` removes `team.json` but leaves a project-level version stamp: the empty roster continues
+		// from that watermark, so a session still holding the pre-wipe snapshot is *older* and `saveTeam()` merging it loses
+		// to the empty roster instead of writing the wiped members back (t-20261211064047).
+		empty.revision = rosterStampRevision(paths.projectRoot, paths.teamName);
+		return empty;
 	}
+	if (!read.ok) {
+		const detail =
+			read.reason === "error"
+				? (read.error as Error).message
+				: read.reason === "fifo"
+					? "not a regular file (FIFO)"
+					: `not a regular file (${read.detail})`;
+		throw new TeamError(`cannot read team.json: ${detail}`, paths.team);
+	}
+	const text = read.text;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);
@@ -1534,8 +1540,10 @@ export function getStatus(paths: StewardPaths, name: string, generation = 1, rec
 		if (error instanceof MemberPathEscapeError) return undefined;
 		throw error;
 	}
+	const text = readRegularFileSync(path);
+	if (text === undefined) return undefined;
 	try {
-		return JSON.parse(readFileSync(path, "utf8")) as MemberStatus;
+		return JSON.parse(text) as MemberStatus;
 	} catch {
 		return undefined;
 	}

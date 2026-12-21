@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { type NotPromise, ProjectBusyError } from "../project/lock.js";
 import { reportFile, reportFileIfInside, type StewardPaths } from "../project/paths.js";
@@ -7,6 +7,7 @@ import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
 import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
 import { computeIntegrationDrift } from "./acceptance-runner.js";
 import {
@@ -1404,9 +1405,9 @@ export class WorktreeCoordinator {
 			taskRec?.reportPath ??
 			reportFileIfInside(this.paths, record.taskId, record.owner, record.ownerGeneration ?? 1, ownerSession) ??
 			reportFile(this.paths, record.taskId);
-		if (existsSync(rpt)) {
+		const raw = readRegularFileSync(rpt);
+		if (raw !== undefined) {
 			try {
-				const raw = readFileSync(rpt, "utf8");
 				const match =
 					/^- member:\s*(\S+)/m.exec(raw) ??
 					/^- Author:\s*(?:.+?\()?\b([a-zA-Z0-9_-]+)(?:,\s*[a-z]+|\s*\([a-z]+\))\)?$/m.exec(raw);

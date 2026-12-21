@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ActivityRosterEntry } from "./activity.js";
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import {
 	loadConfigForHost,
@@ -147,6 +147,7 @@ import {
 } from "./runtime-types.js";
 import { NOTE_STOPPED, StatusTracker } from "./status.js";
 import { readTaskHistory, type InFlightTaskRecord, type TaskHistoryRecord } from "./task-history.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 import { isTaskReportSettled, lockTaskSession, readTasks, type StoredTask } from "./task-journal.js";
 import { readTaskLedger, TaskStore, type UnifiedTaskRecord } from "./task-store.js";
 import { detectWaitStalls, WaitBarrierManager, type BarrierEntry, type NotificationGuard, type WaitEventType, type WaitMode, type WaitRequest } from "./wait-barrier.js";
@@ -253,9 +254,12 @@ export function sweepStaleBossOwnerBuffers(
 		if (!st.isFile() || st.isSymbolicLink()) return false;
 		if (now - st.mtimeMs < maxAgeMs) return false;
 		try {
-			const parsed = JSON.parse(readFileSync(file, "utf8")) as { updatedAt?: unknown };
-			if (typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && now - parsed.updatedAt < maxAgeMs) {
-				return false;
+			const text = readRegularFileSync(file);
+			if (text !== undefined) {
+				const parsed = JSON.parse(text) as { updatedAt?: unknown };
+				if (typeof parsed?.updatedAt === "number" && Number.isFinite(parsed.updatedAt) && now - parsed.updatedAt < maxAgeMs) {
+					return false;
+				}
 			}
 		} catch {
 			// // Corrupted and mtime past the threshold: cleanup by mtime is allowed.
@@ -2451,12 +2455,7 @@ export class StewardRuntime {
 	}
 
 	private readOptionalPauseFile(path: string): string | undefined {
-		try {
-			return readFileSync(path, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
-			return undefined;
-		}
+		return readRegularFileSync(path);
 	}
 
 	/** /** Atomically persist the team's current pause state (keeping the pause and the talk-only member list across /reload and restarts), holding the state lock throughout so concurrent writes cannot overwrite it. */
@@ -2563,7 +2562,8 @@ export class StewardRuntime {
 		});
 		let foreign: { tasks: ReloadTask[]; talkMembers: { name: string; by?: string }[] } = { tasks: [], talkMembers: [] };
 		try {
-			const raw = JSON.parse(readFileSync(pauseStateFile(this.paths), "utf8")) as { version?: unknown; tasks?: unknown; talkMembers?: unknown };
+			const text = readRegularFileSync(pauseStateFile(this.paths));
+			const raw = text === undefined ? undefined : (JSON.parse(text) as { version?: unknown; tasks?: unknown; talkMembers?: unknown });
 			if (raw?.version === 1) {
 				const other = (task: ReloadTask & { by?: string }): boolean =>
 					typeof task?.taskId === "string" && typeof task?.target === "string" && Boolean(this.team.members[task.target]) && task.by !== this.options.sessionId;
@@ -2619,8 +2619,18 @@ export class StewardRuntime {
 			this.pausedTalkOwners.clear();
 			return;
 		}
+		const pauseText = readRegularFileSync(file);
+		if (pauseText === undefined) {
+			// A FIFO placeholder (or vanished file) reads as "nothing paused" without blocking.
+			this.paused = false;
+			this.pausedReason = undefined;
+			this.pausedTasks = [];
+			this.pausedTalkMembers = [];
+			this.pausedTalkOwners.clear();
+			return;
+		}
 		try {
-			const raw = JSON.parse(readFileSync(file, "utf8")) as {
+			const raw = JSON.parse(pauseText) as {
 				version?: number;
 				paused?: unknown;
 				reason?: unknown;
@@ -2760,9 +2770,10 @@ export class StewardRuntime {
 		if (items.length === 0) return 0;
 		return withStateLock(this.paths, () => {
 			let existing: QueuedFollowUp[] = [];
-			if (existsSync(file)) {
+			const text = readRegularFileSync(file);
+			if (text !== undefined) {
 				try {
-					const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+					const parsed = JSON.parse(text) as { version?: number; items?: QueuedFollowUp[] };
 					if (parsed?.version === 1 && Array.isArray(parsed.items)) {
 						existing = parsed.items.filter((i) => i && typeof i.text === "string" && i.text.trim().length > 0);
 					}
@@ -2829,11 +2840,11 @@ export class StewardRuntime {
 
 	/** /** Read one boss buffer file (missing/corrupted returns empty), fill in old entries that lack `persistedId` and write it back. */
 	private readBossBufferFile(file: string): QueuedFollowUp[] {
-		if (!existsSync(file)) return [];
 		try {
 			return withStateLock(this.paths, () => {
-				if (!existsSync(file)) return [] as QueuedFollowUp[];
-				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+				const text = readRegularFileSync(file);
+				if (text === undefined) return [] as QueuedFollowUp[];
+				const parsed = JSON.parse(text) as { version?: number; items?: QueuedFollowUp[] };
 				if (parsed?.version !== 1 || !Array.isArray(parsed.items) || parsed.items.length === 0) {
 					return [] as QueuedFollowUp[];
 				}
@@ -2875,11 +2886,11 @@ export class StewardRuntime {
 
 	/** /** Remove delivered entries by `persistedId` from one buffer file; an emptied file is deleted, concurrently appended undelivered entries are kept. */
 	private prunePersistedBossBuffer(file: string, ackIds: ReadonlySet<string>): void {
-		if (!existsSync(file)) return;
 		try {
 			withStateLock(this.paths, () => {
-				if (!existsSync(file)) return;
-				const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: number; items?: QueuedFollowUp[] };
+				const text = readRegularFileSync(file);
+				if (text === undefined) return;
+				const parsed = JSON.parse(text) as { version?: number; items?: QueuedFollowUp[] };
 				if (parsed?.version !== 1 || !Array.isArray(parsed.items)) {
 					rmSync(file, { force: true });
 					return;
