@@ -64,6 +64,21 @@ export function describeForeignDeliveries(items: readonly { taskId: string; vers
 		.join(", ");
 }
 
+/**
+ * Notify the pool a settled task's member belongs to: a temporary pool records its durable auto-dissolve hold
+ * (`autoReleasePending`) and immediately runs the dissolve sweep. Without this, an auto-closed read-only
+ * explorer/reviewer pool task settles (pending/ledger row removed) while no further sweep is ever triggered, so the
+ * pool stays pending true and its members remain on the roster forever. Call only after the task row and pending job
+ * are really gone, otherwise the sweep legitimately skips on its own open-task guard.
+ */
+function settleMemberPoolAfterTask(host: RuntimeHost, target: string): void {
+	if (host.stopped || host.closing) return;
+	const poolName = host.reload().members[target]?.pool;
+	if (!poolName) return;
+	host.drainPoolQueue(poolName);
+	void host.onPoolTaskSettled(poolName).catch(() => {});
+}
+
 const UPSTREAM_API_OR_POLICY_ERROR_RE =
 	/\b(?:cyber_policy|content_filter|policy_violation|safety\s+filter|flagged\s+for\s+possible|refused\s+this\s+request|content\s+management\s+policy|server_error|rate_limit(?:_exceeded)?|overloaded_error|service_unavailable|bad_gateway|gateway_timeout|internal_server_error)\b|\bapi\s+error\s*\((?:400|408|429|5\d\d)\)|\bhttp\s+(?:400|408|429|500|502|503|504|529)\b/i;
 
@@ -760,6 +775,8 @@ export function settleDeliveredReportForHost(
 		void host
 			.releaseTemporaryAfterTask(target, { actor: pending.assigner ?? "boss", triggeredByTaskId: taskId })
 			.catch(() => {});
+		// The task row (and pending job) are gone now: let its pool record/re-check a deferred auto-dissolve.
+		settleMemberPoolAfterTask(host, target);
 	}
 	host.onChange();
 }
@@ -1774,6 +1791,10 @@ export async function executeTaskBodyForHost(
 				}
 			}
 		}
+		// The task has really settled (row removed, pending job deleted inside settleTaskOutcomeForHost): tell the
+		// member's pool so a temporary explorer/reviewer pool can mark its hold and auto-dissolve now that the
+		// workflow archive and the task row are both settled.
+		settleMemberPoolAfterTask(host, target);
 	} else if (
 		!pending.settledByFinish &&
 		cancellation.signal.aborted &&

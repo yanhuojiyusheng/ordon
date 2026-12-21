@@ -1015,7 +1015,12 @@ export function deliverReportForHost(
 		}
 		if (mutation.applied && !host.closing) {
 			host.reconcileDependentTasks(doneTaskId);
-			if (sender.pool) host.drainPoolQueue(sender.pool);
+			if (sender.pool) {
+				host.drainPoolQueue(sender.pool);
+				// A delivered/auto-closed pool task must also let its pool mark the deferred auto-dissolve hold and sweep
+				// (the pool dissolve itself waits until the task row and pending job are really gone).
+				void host.onPoolTaskSettled(sender.pool).catch(() => {});
+			}
 		}
 		if (mutation.applied && standaloneAutoClosedTask && !host.closing) {
 			void host
@@ -1255,6 +1260,10 @@ export function deliverReportForHost(
 					}
 				}
 			}
+			// The concurrent pending job (if any) is deleted above: re-run the pool sweep so a temporary pool whose
+			// last task was auto-closed on delivery dissolves instead of staying autoReleasePending forever.
+			const deliveredPool = sender.pool ?? host.reload().members[sender.name]?.pool;
+			if (deliveredPool) void host.onPoolTaskSettled(deliveredPool).catch(() => {});
 			// A submission entering pending_review is the member's own pure task convergence and forces no re-anchor:
 			// the member context tail already carries this turn's report(done) tool result; a forced re-anchor would shatter the 50k~96k prefix cache on the closing turn or the immediately following wait/board.
 			void host.syncMemberContext(sender.name, false).catch(() => {});
