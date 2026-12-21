@@ -516,6 +516,10 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
 
 # fallback text: the only line in the window while a member has not spoken yet. It is not "member output",
 # so judging "the window has content" with it is a tautology (that is exactly how the audit rejected it).
+# production `TEXT.thinking` (`src/tui/ui.ts:52`): en `… thinking (no output yet)`, zh the frozen Chinese `TEXT.thinking.zh` copy.
+FALLBACK_LINES = ("正在思考（还没有输出）", "thinking (no output yet)")
+# scroll counter above the window body (`src/tui/ui.ts:827-828`): en `↑ N lines · <text>`, zh the frozen Chinese `↑ N … · <text>` form.
+SCROLL_HINT_RE = re.compile(r"^↑ \d+ (?:行|lines)(?: · )?")
 # upper bound for the first hire batch to enter the roster directly (includes boss research and the hire write).
 HIRE_ENROLL_TIMEOUT = 120
 # poll interval while waiting for the direct roster enlistment.
@@ -526,8 +530,6 @@ REMOVED_PLAN_DIALOG = "编制计划 · 待确认"
 ESC_IDLE_TIMEOUT = 10
 # upper bound for the mode to disappear after each esc press (includes the 16ms renderTimer throttle margin).
 ESC_EXIT_TIMEOUT = 4
-
-FALLBACK_LINE = "正在思考（还没有输出）"
 
 
 def display_width(text: str) -> int:
@@ -721,12 +723,12 @@ def window_content(rows: list[str] | None) -> list[str]:
     out: list[str] = []
     for row in rows or []:
         body = row.strip().strip("┃│")
-        if not body or FALLBACK_LINE in body:
+        if not body or any(fallback in body for fallback in FALLBACK_LINES):
             continue
         # tri-state step rows (`✓ / ● / ○ step`) belong to the plan, not member output.
         if re.match(r"^[✓●○] ", body):
             continue
-        body = re.sub(r"^↑ \d+ 行 · ", "", body)
+        body = SCROLL_HINT_RE.sub("", body)
         body = re.sub(r"^[▸$] ", "", body)
         if body.strip():
             out.append(body.strip())
