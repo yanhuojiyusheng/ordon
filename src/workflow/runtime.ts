@@ -1247,7 +1247,9 @@ export class StewardRuntime {
 		}
 
 		const talkOnlyMembers = [...workingMembers].filter((name) => !taskTargets.has(name));
-		const cleanReason = reason?.trim() || undefined;
+		// * The pause reason is user/model-supplied text that reaches pause.json and the injected state block, so M13 redaction applies before it is kept anywhere.
+		const trimmedReason = reason?.trim();
+		const cleanReason = trimmedReason ? redactCommandSecrets(trimmedReason) : undefined;
 		this.paused = true;
 		this.pausedReason = cleanReason;
 		this.acceptanceRunner.cancelAll();
@@ -2507,7 +2509,7 @@ export class StewardRuntime {
 				writeJsonAtomic(file, {
 					version: 1,
 					paused: this.paused,
-					...(this.pausedReason ? { reason: this.pausedReason } : {}),
+					...(this.pausedReason ? { reason: redactCommandSecrets(this.pausedReason) } : {}),
 					tasks: merged.tasks,
 					// * Preserve the owner tag each entry already carries: a legacy untagged talk member must stay untagged, and an entry written by another foreground keeps its own `by` instead of being re-labelled as ours.
 					talkMembers: merged.talkMembers,
@@ -2675,7 +2677,9 @@ export class StewardRuntime {
 			// * the whole team paused, while a pause written by any foreground still must. Entries from other foregrounds load exactly like our own, so a
 			// * fresh instance can resume everything the file lists. An explicit `paused: false` with empty live entries also clears stale in-memory state.
 			this.paused = raw.paused === true;
-			this.pausedReason = typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.trim() : undefined;
+			// * Redact on read as well: a pause.json written by an older build (or another foreground) may still carry a raw secret, and its reason is injected into context verbatim.
+			const rawReason = typeof raw.reason === "string" ? raw.reason.trim() : "";
+			this.pausedReason = rawReason ? redactCommandSecrets(rawReason) : undefined;
 			this.pausedTasks = tasks;
 			this.pausedTalkMembers = talkMembers;
 			this.pausedTalkOwners.clear();
