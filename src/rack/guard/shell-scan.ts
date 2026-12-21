@@ -2164,6 +2164,13 @@ function xargsStdinUnknown(tokens: string[], strict = true): boolean {
 	return isKnownCommandHead(innerBase) && !PASSIVE_HEADS.has(innerBase) && !isScriptAnalyzedHead(innerBase);
 }
 
+/** Literal values nopt/yarn/bun accept after a boolean or `--no-*` option (`npm --json false install`). */
+const BOOLEAN_OPTION_LITERALS = new Set(["true", "false", "always", "never", "auto", "on", "off", "yes", "no"]);
+
+function isBooleanOptionLiteral(token: string | undefined): boolean {
+	return token !== undefined && BOOLEAN_OPTION_LITERALS.has(token.toLowerCase());
+}
+
 export function firstPositionalSubcommand(
 	rest: string[],
 	optsWithValue: ReadonlySet<string>,
@@ -2172,6 +2179,7 @@ export function firstPositionalSubcommand(
 ): { sub?: string; flags: string[]; unknown?: boolean } {
 	const flags: string[] = [];
 	let i = 0;
+	let endOfOptions = false;
 	while (i < rest.length) {
 		const arg = rest[i]!;
 		if (!arg) {
@@ -2180,8 +2188,15 @@ export function firstPositionalSubcommand(
 			i++;
 			continue;
 		}
-		if (arg === "--") return { flags };
-		if (!arg.startsWith("-")) return { sub: arg, flags };
+		if (!endOfOptions && arg === "--") {
+			// `--` ends option parsing but not the command line: the next word is still the subcommand slot
+			// (`npm -- install`, `bun -- install` perform an install).
+			flags.push(arg);
+			endOfOptions = true;
+			i += 1;
+			continue;
+		}
+		if (endOfOptions || !arg.startsWith("-")) return { sub: arg, flags };
 		flags.push(arg);
 		if (optsWithValue.has(arg)) {
 			i += 2;
@@ -2193,23 +2208,23 @@ export function firstPositionalSubcommand(
 				i += 1;
 				continue;
 			}
-			// `--no-<flag>` negations never take a value.
-			if (arg.startsWith("--no-")) {
-				i += 1;
-				continue;
-			}
-			// pnpm's `--config.<key>` takes a value in both `=` and space forms.
-			if (arg.startsWith("--config.")) {
-				i += 2;
-				continue;
-			}
-			if (boolOpts?.has(arg)) {
-				i += 1;
+			// pnpm's `--config.<key>` only carries its value in `=` form; a bare `--config.foo` may take the next
+			// token (`pnpm --config.foo install`), so the subcommand slot cannot be resolved statically: fail closed.
+			if (arg.startsWith("--config.")) return { flags, unknown: true };
+			// `--no-<flag>` negations and known boolean options take no separate value, except when the next token is
+			// a literal boolean (`npm --no-audit false install`, `npm --json false install`), which the parser consumes.
+			if (arg.startsWith("--no-") || boolOpts?.has(arg)) {
+				i += isBooleanOptionLiteral(rest[i + 1]) ? 2 : 1;
 				continue;
 			}
 			// An unknown long option may consume the next token as its value (`pnpm --network-concurrency 4 install`),
 			// so the subcommand slot cannot be resolved statically: fail closed instead of reading the value as the subcommand.
 			return { flags, unknown: true };
+		}
+		// A known short boolean option consumes a literal boolean value too (`npm -j false install`).
+		if (boolOpts?.has(arg)) {
+			i += isBooleanOptionLiteral(rest[i + 1]) ? 2 : 1;
+			continue;
 		}
 		// Short option cluster (`-rF pkg`): a trailing known value-taking short option consumes the next token.
 		if (arg.length > 2 && !optsWithValue.has(arg.slice(0, 2)) && optsWithValue.has(`-${arg.slice(-1)}`)) {

@@ -291,9 +291,9 @@ export const BUN_OPTS_WITH_VALUE: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Pre-subcommand boolean options of each package manager: they never consume the following token, so a known boolean
- * can be skipped without ambiguity. Unknown long options fail closed in `firstPositionalSubcommand` instead of
- * letting their (possibly space-separated) value masquerade as the subcommand.
+ * Pre-subcommand boolean options of each package manager. They take no separate value unless the next token is a literal
+ * boolean (`npm --json false install`), which `firstPositionalSubcommand` consumes too. Unknown long options fail closed
+ * there instead of letting their (possibly space-separated) value masquerade as the subcommand.
  */
 export const PNPM_BOOL_OPTS: ReadonlySet<string> = new Set([
 	"-h",
