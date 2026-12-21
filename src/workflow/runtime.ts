@@ -35,6 +35,7 @@ import type {
 } from "../tools/wf-schema.js";
 import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
 import {
+	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
 	finishWfForHost,
 	getWfTextForHost,
@@ -672,6 +673,7 @@ export class StewardRuntime {
 			onWorkflowTaskFailed: (input) => rt.onWorkflowTaskFailed(input),
 			onWorkflowTaskSettled: (taskId, outcome) => rt.onWorkflowTaskSettled(taskId, outcome),
 			hasActiveWorkflowForOwner: (owner, workflowId) => rt.hasActiveWorkflowForOwner(owner, workflowId),
+			activeWorkflowIdsForOwner: (owner) => rt.activeWorkflowIdsForOwner(owner),
 			reconcileDependentTasks: (triggerTaskId) => rt.tasks.reconcileDependentTasks(triggerTaskId),
 		};
 	}
@@ -3601,6 +3603,10 @@ export class StewardRuntime {
 
 	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean {
 		return hasActiveWorkflowForOwnerForHost(this.host, owner, workflowId);
+	}
+
+	activeWorkflowIdsForOwner(owner: string): string[] {
+		return activeWorkflowIdsForOwnerForHost(this.host, owner);
 	}
 
 	async createTask(

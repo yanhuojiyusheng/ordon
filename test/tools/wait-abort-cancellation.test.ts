@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
-import { createWaitTool } from "../../src/tools/wait.ts";
+import { createWaitTool, type WaitRequest } from "../../src/tools/wait.ts";
+import { bossFinishWfParametersSchema, memberFinishWfParametersSchema } from "../../src/tools/wf-schema.ts";
 
 /**
  * Regression for BUG-21: `wait` called `signal?.throwIfAborted()`, so a user abort surfaced as a bare `AbortError`
@@ -41,4 +42,50 @@ it("wait reaches the normal path on a non-aborted signal", async () => {
 	expect(result.isError).not.toBe(true);
 	expect(requests).toHaveLength(1);
 	expect(result.details).toMatchObject({ skipped: true });
+});
+
+it("wait exposes unified targets schema, prefix-routes bg-* vs wf-*/t-*, and silently merges legacy fields", async () => {
+	const received: WaitRequest[] = [];
+	const tool = createWaitTool("boss", (request) => {
+		received.push(request);
+		return undefined;
+	});
+	const props = Object.keys((tool.parameters as { properties: Record<string, unknown> }).properties);
+	expect(props.sort()).toEqual(["events", "idleTimeoutMs", "mode", "targets"]);
+	expect(props).not.toContain("tasks");
+	expect(props).not.toContain("bgTasks");
+	expect(props).not.toContain("wfId");
+
+	const exec = tool as unknown as Executable;
+	await exec.execute("w3", { targets: ["wf-1", "bg-2", "wf-3", "bg-2", "  "], mode: "all" }, liveSignal(), undefined, TOOL_CTX);
+	expect(received[0]).toMatchObject({
+		tasks: ["wf-1", "wf-3"],
+		bgTasks: ["bg-2"],
+		mode: "all",
+	});
+
+	// Legacy undeclared tasks / bgTasks / wfId / workflowId still merge cleanly without throwing.
+	await exec.execute(
+		"w4",
+		{ tasks: ["t-1"], bgTasks: ["bg-9"], wfId: "wf-7", workflowId: "wf-8", mode: "any" },
+		liveSignal(),
+		undefined,
+		TOOL_CTX,
+	);
+	expect(received[1]).toMatchObject({
+		tasks: ["t-1", "wf-7", "wf-8"],
+		bgTasks: ["bg-9"],
+		mode: "any",
+	});
+});
+
+it("finish_wf schemas expose only wfId and items (no redundant wfIds)", () => {
+	const bossProps = Object.keys((bossFinishWfParametersSchema as { properties: Record<string, unknown> }).properties);
+	const memberProps = Object.keys((memberFinishWfParametersSchema as { properties: Record<string, unknown> }).properties);
+	expect(bossProps).toContain("wfId");
+	expect(bossProps).toContain("items");
+	expect(bossProps).not.toContain("wfIds");
+	expect(memberProps).toContain("wfId");
+	expect(memberProps).toContain("items");
+	expect(memberProps).not.toContain("wfIds");
 });

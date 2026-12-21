@@ -208,11 +208,10 @@ const finishItemMemberSchema = Type.Object({
 
 export const bossFinishWfParametersSchema = Type.Object({
 	wfId: Type.Optional(Type.String({ description: "Single wfId (or Boss root wfId)" })),
-	wfIds: Type.Optional(Type.Array(Type.String(), { description: "Batch of wfIds (subordinates settle before Boss root)" })),
 	items: Type.Optional(
 		Type.Array(finishItemBossSchema, {
 			minItems: 1,
-			description: "Batch entries with per-item summary/merge/strategy/message",
+			description: "Batch entries with per-item summary/merge/strategy/message (subordinates settle before Boss root)",
 		}),
 	),
 	outcome: Type.Optional(
@@ -232,7 +231,6 @@ export const bossFinishWfParametersSchema = Type.Object({
 
 export const memberFinishWfParametersSchema = Type.Object({
 	wfId: Type.Optional(Type.String({ description: "Single wfId you own" })),
-	wfIds: Type.Optional(Type.Array(Type.String(), { description: "Batch of wfIds you own" })),
 	items: Type.Optional(
 		Type.Array(finishItemMemberSchema, {
 			minItems: 1,
@@ -303,7 +301,7 @@ const FORBIDDEN_CREATE_WF_KEYS: Readonly<Record<string, string>> = {
 	tasks: 'Use "nodes" ({ id: { target, goal, ... } }) instead of legacy "tasks".',
 	parentTaskId: 'Use "parentWfId" instead of "parentTaskId".',
 	taskId: 'Use "wfId" instead of "taskId".',
-	taskIds: 'Use "wfIds" instead of "taskIds".',
+	taskIds: 'Use "nodes" in create_wf (or "items" in finish_wf) instead of "taskIds".',
 };
 
 const TOP_SINGLE_ONLY_KEYS = [

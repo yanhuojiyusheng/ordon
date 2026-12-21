@@ -218,13 +218,19 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		case "wait": {
 			const mode = pick("mode");
-			const tasks = pickArray("tasks")
-				.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
-				.map((v) => v.trim());
+			const targets = [
+				...new Set([
+					...pickArray("targets"),
+					...pickArray("tasks"),
+					...pickArray("bgTasks"),
+				]
+					.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
+					.map((v) => v.trim())),
+			];
 			const seconds = pickNum("seconds");
 			const parts = [
 				mode,
-				tasks.length > 0 ? `[${tasks.join(",")}]` : undefined,
+				targets.length > 0 ? `[${targets.join(",")}]` : undefined,
 				seconds !== undefined ? `${seconds}s` : undefined,
 			].filter(Boolean);
 			if (parts.length > 0) detail = parts.join(" ");

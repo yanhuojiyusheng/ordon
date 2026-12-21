@@ -688,6 +688,8 @@ export interface RuntimeHost {
 	onWorkflowTaskSettled(taskId: string, outcome: "done" | "cancelled"): void;
 	/** Whether `owner` (`"boss"` or sitting manager) currently has any active in-flight workflow node (including running gates or waitingPool tasks). */
 	hasActiveWorkflowForOwner(owner: string, workflowId?: string): boolean;
+	/** Active (`status === "running"`) workflow ids currently owned by `owner`. */
+	activeWorkflowIdsForOwner?(owner: string): string[];
 	/** Re-evaluate tasks waiting on `dependsOn` after an upstream deliver/merge/finish/rework/fail/drop transition. */
 	reconcileDependentTasks(triggerTaskId?: string): {
 		activated: Array<{ taskId: string; target: string; codename: string }>;

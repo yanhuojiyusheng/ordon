@@ -24,26 +24,12 @@ export interface WaitStartOutcome {
 
 function makeWaitParameters(role: "boss" | "member") {
 	return Type.Object({
-		tasks: Type.Optional(
-			Type.Array(Type.String(), {
+		targets: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
 				description:
 					role === "boss"
-						? 'Task/workflow ids to watch (converges all when mode="all")'
-						: 'Subordinate task/workflow ids to watch (only applies to managers; converges all when mode="all")',
-			}),
-		),
-		bgTasks: Type.Optional(
-			Type.Array(Type.String(), {
-				description:
-					role === "boss"
-						? 'Running bg_task ids (e.g. ["bg-2"]) to watch alongside tasks'
-						: 'Running bg_task ids to watch (only applies to managers)',
-			}),
-		),
-		wfId: Type.Optional(
-			Type.String({
-				minLength: 1,
-				description: "Active wfId to wait on until it returns or blocks",
+						? 'Active wfId / bg_task ids to watch (e.g. ["wf-1", "bg-1"]); omit to watch all your in-flight work (converges all when mode="all")'
+						: 'Subordinate wfId / bg_task ids to watch (only applies to managers; e.g. ["wf-1", "bg-1"]); omit to watch all in-flight work (converges all when mode="all")',
 			}),
 		),
 		events: Type.Optional(
@@ -93,24 +79,55 @@ export function createWaitTool(
 					isError: true,
 				};
 			}
-			const tasks = params.tasks?.map((id) => id.trim()).filter(Boolean);
-			const bgTasks = params.bgTasks?.map((id) => id.trim()).filter(Boolean);
-			const legacyWorkflowId = (params as { workflowId?: string }).workflowId;
-			const workflowId = params.wfId?.trim() || legacyWorkflowId?.trim() || undefined;
+			const legacy = params as {
+				tasks?: unknown;
+				bgTasks?: unknown;
+				wfId?: unknown;
+				workflowId?: unknown;
+			};
+			const collectStrings = (value: unknown): string[] => {
+				if (typeof value === "string") {
+					const trimmed = value.trim();
+					return trimmed ? [trimmed] : [];
+				}
+				if (Array.isArray(value)) {
+					return value
+						.filter((item): item is string => typeof item === "string")
+						.map((item) => item.trim())
+						.filter(Boolean);
+				}
+				return [];
+			};
+			// Prefix-based auto-routing: `bg-*` goes to bgTasks, everything else (`wf-*` / `t-*`) goes to tasks.
+			// Silently merges any undeclared legacy `tasks` / `bgTasks` / `wfId` / `workflowId` keys for zero-break migration.
+			const allTargets = [
+				...new Set([
+					...collectStrings(params.targets),
+					...collectStrings(legacy.tasks),
+					...collectStrings(legacy.bgTasks),
+					...collectStrings(legacy.wfId),
+					...collectStrings(legacy.workflowId),
+				]),
+			];
+			const bgTasks = allTargets.filter((id) => id.startsWith("bg-"));
+			const tasks = allTargets.filter((id) => !id.startsWith("bg-"));
 			const validEvents = params.events?.filter((ev): ev is WaitEventType =>
 				(WAIT_EVENT_TYPES as readonly string[]).includes(ev),
 			);
 			const events = validEvents?.length ? [...new Set(validEvents)] : undefined;
-			const mode = resolveWaitMode({ tasks, bgTasks, mode: params.mode });
+			const mode = resolveWaitMode({
+				...(tasks.length ? { tasks } : {}),
+				...(bgTasks.length ? { bgTasks } : {}),
+				mode: params.mode,
+			});
 			const seconds = resolveWaitSeconds(getDefaultTimeoutMs?.(ctx));
 			const idleTimeoutMs = resolveWaitIdleTimeoutMs({ events, idleTimeoutMs: params.idleTimeoutMs });
 			const fallbackLabel = formatWaitFallbackWindow(seconds);
 			const idleNote = idleTimeoutMs ? ` · idle stall wakeup: ${formatWaitFallbackWindow(idleTimeoutMs / 1_000)}` : "";
 			const request: WaitRequest = {
 				seconds,
-				...(tasks?.length ? { tasks } : {}),
-				...(bgTasks?.length ? { bgTasks } : {}),
-				...(workflowId ? { workflowId } : {}),
+				...(tasks.length ? { tasks } : {}),
+				...(bgTasks.length ? { bgTasks } : {}),
 				...(events?.length ? { events } : {}),
 				...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
 				mode,
@@ -134,6 +151,7 @@ export function createWaitTool(
 					details: {
 						mode: "all",
 						tracking: outcome.tracking,
+						...(allTargets.length ? { targets: allTargets } : {}),
 						...(events?.length ? { events } : {}),
 						...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
 						seconds,
@@ -155,8 +173,9 @@ export function createWaitTool(
 				details: {
 					mode,
 					seconds,
-					...(tasks?.length ? { tasks } : {}),
-					...(bgTasks?.length ? { bgTasks } : {}),
+					...(allTargets.length ? { targets: allTargets } : {}),
+					...(tasks.length ? { tasks } : {}),
+					...(bgTasks.length ? { bgTasks } : {}),
 					...(events?.length ? { events } : {}),
 					...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
 				},

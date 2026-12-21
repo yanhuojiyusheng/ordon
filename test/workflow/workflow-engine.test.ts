@@ -594,7 +594,7 @@ describe("unified v3 workflow engine E2E", () => {
 			"both ready",
 		);
 
-		const batchFin = await h.rt.finishWf("boss", { wfIds: [wf1!, wf2!], merge: true });
+		const batchFin = await h.rt.finishWf("boss", { items: [{ wfId: wf1! }, { wfId: wf2! }], merge: true });
 		expect(batchFin.ok).toBe(false);
 		expect(batchFin.succeeded).toBe(1);
 		expect(batchFin.failed).toBe(1);
@@ -604,5 +604,72 @@ describe("unified v3 workflow engine E2E", () => {
 		// Clean up conflicting wf1 and close Boss root cleanly
 		expect((await h.rt.finishWf("boss", { wfId: wf1!, outcome: "cancelled" })).ok).toBe(true);
 		expect((await h.rt.finishWf("boss", { wfId: rootId })).ok).toBe(true);
+	});
+
+	it("wait mode=all barrier converges wf-* workflows (explicit targets and bare omitted targets) and formats wf-* in-flight progress", async () => {
+		const h = makeHarness("steward-v3-wait-wf-barrier-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+
+		const root = await h.rt.createWf("boss", { target: "boss", goal: "Root objective" });
+		const rootId = root.wfId!;
+		const batch = await h.rt.createWf("boss", {
+			nodes: {
+				a: { target: "w1", goal: "Read-only probe A", readOnly: true },
+				b: { target: "w2", goal: "Read-only probe B", readOnly: true },
+			},
+		});
+		expect(batch.ok, batch.message).toBe(true);
+		const [wf1, wf2] = batch.wfIds!;
+		await h.waitForMemberRunning("w1");
+		await h.waitForMemberRunning("w2");
+
+		// 1) Bare wait({ mode: "all" }) tracks active wf-* ids (not internal step task ids)
+		const bareArmed = h.rt.armWaitBarrier("boss", { mode: "all" });
+		expect(bareArmed.armed).toBe(true);
+		expect(bareArmed.tracking.sort()).toEqual([wf1!, wf2!].sort());
+
+		// Re-arm with explicit wf-* targets (matching wait({ targets: [wf1, wf2], mode: "all" }))
+		h.rt.releaseWaitBarrier("boss", "interrupted", false);
+		expect(h.rt.checkBossWait({ tasks: [wf1!, wf2!], mode: "all" }).allowed).toBe(true);
+		const armed = h.rt.armWaitBarrier("boss", { tasks: [wf1!, wf2!], mode: "all" });
+		expect(armed.armed).toBe(true);
+		expect(armed.tracking).toEqual([wf1!, wf2!]);
+
+		// In-flight progress surfaces the active workflow steps
+		const progress = h.rt.formatActiveProgress("boss");
+		expect(progress).toContain("w2");
+
+		const beforeCount = h.bossMessages.length;
+		const t1 = readWorkflowLedger(h.paths).workflows[wf1!]!.nodes.a!.taskId!;
+		const t2 = readWorkflowLedger(h.paths).workflows[wf2!]!.nodes.b!.taskId!;
+
+		// First workflow finishes -> buffered, boss is NOT woken early
+		h.deliverAs("w1", t1, "Probe A done");
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[wf1!], 5_000, "wf1 auto-completed");
+		expect(h.bossMessages.length).toBe(beforeCount);
+
+		// Already-finished wf1 is refused by checkBossWait with a workflow-specific hint
+		const finishedCheck = h.rt.checkBossWait({ tasks: [wf1!], mode: "any" });
+		expect(finishedCheck.allowed).toBe(false);
+		if (!finishedCheck.allowed) expect(finishedCheck.reason).toContain(`Workflow "${wf1!}"`);
+
+		// Second workflow finishes -> barrier releases ONE merged batch receipt containing both wf1 and wf2
+		h.deliverAs("w2", t2, "Probe B done");
+		await waitFor(
+			() =>
+				!readWorkflowLedger(h.paths).workflows[wf2!] &&
+				h.bossMessages.length > beforeCount &&
+				[...h.rt.assignedTasks.values()].filter((r) => r.target !== "boss").length === 0,
+			5_000,
+			"wf2 auto-completed, step tasks closed, and barrier flushed to boss",
+		);
+		const wakeText = h.bossMessages.slice(beforeCount).join("\n");
+		expect(wakeText).toContain(wf1!);
+		expect(wakeText).toContain(wf2!);
+
+		const closeRoot = await h.rt.finishWf("boss", { wfId: rootId });
+		expect(closeRoot.ok, closeRoot.message).toBe(true);
 	});
 });

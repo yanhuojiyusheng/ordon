@@ -2,6 +2,7 @@ import { upOf } from "../../prompts/roles.js";
 import { waitBarrierOwnedBy } from "../../rack/rack-protocol.js";
 import type { MemberStatus } from "../../team/types.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
+import { readWorkflowLedger } from "../graph-store.js";
 import { push as pushHandover } from "../handover.js";
 import { formatDuration } from "../metrics.js";
 import { clipText } from "../report.js";
@@ -129,6 +130,15 @@ export function checkBossWaitForHost(
 						'The given background task(s) are no longer running; no need to wait. Check bg_task({ action: "status" }), keep going, or end this turn.',
 				};
 			}
+			if (requestedTasks?.length && !requestedBgTasks?.length && requestedTasks.every((id) => id.startsWith("wf-"))) {
+				const single = requestedTasks.length === 1 ? requestedTasks[0]! : undefined;
+				return {
+					allowed: false,
+					reason: single
+						? `Workflow "${single}" has no nodes currently in flight; inspect via get_wf({ wfId: "${single}" }), settle via finish_wf, start a rework round via create_wf({ wfId: "${single}", ... }), or end this turn.`
+						: "The given workflows have no nodes currently in flight; inspect via get_wf, settle via finish_wf, start a rework round via create_wf, or end this turn.",
+				};
+			}
 			return {
 				allowed: false,
 				reason: "The given tasks have all ended or are not in flight; no need to wait. Accept/settle them, keep going, or end this turn.",
@@ -221,19 +231,27 @@ export function armWaitBarrierForHost(
 		const entry = host.waitBarriers.arm(owner, [], { mode: "any", events: requestedEvents });
 		return { armed: Boolean(entry), tracking: [] };
 	}
-	// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight member tasks and running bg_tasks owned by the caller.
+	// Explicit targets and the no-targets fallback use the same ownership rule: only aggregate in-flight workflows, standalone member tasks, and running bg_tasks owned by the caller.
 	const ownedByOwner = (id: string) =>
 		waitBarrierOwnedBy(owner, host.pending.get(id)) ||
-		isAutoRunnableDependentTask(host, owner, id);
+		isAutoRunnableDependentTask(host, owner, id) ||
+		host.hasActiveWorkflowForOwner?.(owner, id) === true;
 	const ownBgIds = new Set(host.runningBgTaskIdsOf(owner));
 	const hasExplicitTargets = Boolean(requestedTasks?.length || requestedBgTasks?.length);
 	const activeTaskIds = hasExplicitTargets
 		? (requestedTasks ?? []).filter(ownedByOwner)
-		: [...host.pending.keys()].filter(ownedByOwner);
+		: [
+				...(host.activeWorkflowIdsForOwner?.(owner) ?? []),
+				...[...host.pending.keys()].filter(
+					(id) =>
+						(waitBarrierOwnedBy(owner, host.pending.get(id)) || isAutoRunnableDependentTask(host, owner, id)) &&
+						!host.assignedTasks.get(id)?.workflowId,
+				),
+			];
 	const activeBgIds = hasExplicitTargets
 		? (requestedBgTasks ?? []).filter((id) => ownBgIds.has(id))
 		: [...ownBgIds];
-	const combinedIds = [...activeTaskIds, ...activeBgIds];
+	const combinedIds = [...new Set([...activeTaskIds, ...activeBgIds])];
 	if (combinedIds.length === 0) return { armed: false, skipped: true, tracking: [] };
 	const entry = host.waitBarriers.arm(owner, combinedIds, {
 		mode: "all",
@@ -271,6 +289,7 @@ export function releaseWaitBarrierForHost(
 	const liveRemaining = ledgerReadable
 		? released.remaining.filter((id) => {
 				if (ownRunningBg.has(id)) return true;
+				if (host.hasActiveWorkflowForOwner?.(owner, id) === true) return true;
 				const rec = host.assignedTasks.get(id);
 				if (rec) {
 					return (rec.state === "active" || rec.state === "queued") && rec.reportedDone !== true;
@@ -319,12 +338,14 @@ export function formatActiveProgressForHost(
 	const ledgerReadable = host.taskStore.readFault === undefined;
 	const now = Date.now();
 	const lines: string[] = [];
+	const coveredWfIds = new Set<string>();
 	for (const [taskId, task] of host.pending) {
-		if (onlyTaskIds && !onlyTaskIds.has(taskId)) continue;
+		const rec = host.assignedTasks.get(taskId);
+		if (onlyTaskIds && !onlyTaskIds.has(taskId) && !(rec?.workflowId && onlyTaskIds.has(rec.workflowId))) continue;
 		const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 		if (!belongs) continue;
-		const rec = host.assignedTasks.get(taskId);
 		if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
+		if (rec?.workflowId) coveredWfIds.add(rec.workflowId);
 		const status = host.tracker.get(task.target);
 		const who = `${host.codenameOf(task.target)}(${task.target})`;
 		const baseState = status?.state ?? "queued";
@@ -359,6 +380,22 @@ export function formatActiveProgressForHost(
 		const preview = clipText((status?.preview?.text ?? status?.lastText ?? "").replace(/\s+/g, " ").trim(), 60, "");
 		const tail = preview ? ` · latest: ${preview}` : "";
 		lines.push(`- ${who} · ${taskId} · ${state} · elapsed ${elapsed}${activityAge}${planPart}${retryPart}${tool}${tail}`);
+	}
+	const activeWfIds = host.activeWorkflowIdsForOwner?.(owner) ?? [];
+	if (activeWfIds.length > 0) {
+		const ledger = readWorkflowLedger(host.paths);
+		for (const wfId of activeWfIds) {
+			if (coveredWfIds.has(wfId)) continue;
+			if (onlyTaskIds && !onlyTaskIds.has(wfId)) continue;
+			const wf = ledger.workflows[wfId];
+			if (!wf || wf.status !== "running") continue;
+			const runningNodes = Object.values(wf.nodes)
+				.filter((n) => n.state === "running")
+				.map((n) => `${n.id}(${n.kind})`);
+			const label = wf.name ? ` (${clipText(wf.name, 40, "…")})` : "";
+			const detail = runningNodes.length > 0 ? runningNodes.join(", ") : "waiting";
+			lines.push(`- workflow ${wf.id}${label} · running (${detail})`);
+		}
 	}
 	for (const bg of host.runningBgTasksOf(owner)) {
 		if (onlyTaskIds && !onlyTaskIds.has(bg.id)) continue;
@@ -643,10 +680,10 @@ export function findIdleStalledTargetsForHost(
 	const stalled: StalledTargetDiagnostic[] = [];
 
 	for (const [taskId, task] of host.pending) {
-		if (filterSet && !filterSet.has(taskId)) continue;
+		const rec = host.assignedTasks.get(taskId);
+		if (filterSet && !filterSet.has(taskId) && !(rec?.workflowId && filterSet.has(rec.workflowId))) continue;
 		const belongs = owner === "boss" ? !task.assigner || task.assigner === "boss" : task.assigner === owner;
 		if (!belongs) continue;
-		const rec = host.assignedTasks.get(taskId);
 		if (ledgerReadable && (!rec || rec.state === "pending_review" || rec.reportedDone === true)) continue;
 		if (seenMembers.has(task.target)) continue;
 		const status = host.tracker.get(task.target);

@@ -592,7 +592,7 @@ it("task-model/pause-resume-parallel-metrics: four parallel review tickets of a 
 	}
 });
 
-it("task-model/batch-finish-task: boss and manager finish_wf batch-close wfIds in one call (children before parent/root, partial failures reported item by item, RPC and status formatting)", async () => {
+it("task-model/batch-finish-task: boss and manager finish_wf batch-close items in one call (children before parent/root, partial failures reported item by item, legacy wfIds rejected, RPC and status formatting)", async () => {
 	const { createFinishWfTool } = __load4;
 	const { createMemberFinishWfTool } = __load5;
 	const { describeTool } = __load6;
@@ -658,7 +658,14 @@ it("task-model/batch-finish-task: boss and manager finish_wf batch-close wfIds i
 
 		const clearedPlans: PlanEntry[] = [];
 		const bossTool = createFinishWfTool(() => rt as unknown as StewardRuntime, (entry: PlanEntry) => clearedPlans.push(entry));
-		const batchRes = await callTool(bossTool, "call-batch-1", { wfIds: ["t-root", "t-sub1", "t-sub2", "t-sub1"] });
+		// 1) One boss batch finish via items: put root task t-root first so it must topologically sort, finishing sub-tasks before the root task; legacy wfIds is rejected fail-closed.
+		const legacyBossRefusal = await callTool(bossTool, "call-legacy-wfids", { wfIds: ["t-root", "t-sub1"] });
+		expect(legacyBossRefusal.isError, `legacy wfIds must be refused fail-closed: ${textOf(legacyBossRefusal)}`).toBe(true);
+		expect(textOf(legacyBossRefusal)).toContain('"wfIds" is removed');
+
+		const batchRes = await callTool(bossTool, "call-batch-1", {
+			items: [{ wfId: "t-root" }, { wfId: "t-sub1" }, { wfId: "t-sub2" }],
+		});
 		expect(!batchRes.isError, `out-of-order [root, child1, child2] should batch-close in one call: ${textOf(batchRes)}`).toBeTruthy();
 		expect(batchRes.details?.ok === true && batchRes.details.succeeded === 3 && batchRes.details.failed === 0, `receipt details should record 3 succeeded, 0 failed: ${JSON.stringify(batchRes.details)}`).toBeTruthy();
 		expect(rt.assignedTasks.size, `the ledger should be empty after batch closing, actual remaining: ${[...rt.assignedTasks.keys()].join(",")}`).toBe(0);
@@ -705,7 +712,9 @@ it("task-model/batch-finish-task: boss and manager finish_wf batch-close wfIds i
 			});
 			markDirty();
 		}, { strict: true });
-		const partialRes = await callTool(bossTool, "call-batch-2", { wfIds: ["t-ok", "t-parent-blocked", "t-ghost"] });
+		const partialRes = await callTool(bossTool, "call-batch-2", {
+			items: [{ wfId: "t-ok" }, { wfId: "t-parent-blocked" }, { wfId: "t-ghost" }],
+		});
 		expect(partialRes.isError, `partial failures should set isError=true to alert the model: ${JSON.stringify(partialRes)}`).toBe(true);
 		expect(partialRes.details?.ok === false && partialRes.details.succeeded === 1 && partialRes.details.failed === 2, `it should count exactly 1 succeeded and 2 failed: ${JSON.stringify(partialRes.details)}`).toBeTruthy();
 		expect(!rt.assignedTasks.has("t-ok") && rt.assignedTasks.has("t-parent-blocked"), "t-ok succeeded and should be removed; the failed t-parent-blocked should stay").toBeTruthy();
@@ -749,14 +758,20 @@ it("task-model/batch-finish-task: boss and manager finish_wf batch-close wfIds i
 			async (event) => rt.delivery.handleMemberRpc({ name: "m1", generation: 1 }, event),
 		);
 		const emptyRefusal = await callTool(memberTool, "m-empty", {});
-		expect(emptyRefusal.isError, "empty wfId/wfIds should be rejected").toBe(true);
+		expect(emptyRefusal.isError, "empty wfId/items should be rejected").toBe(true);
 
-		const mgrBatch = await callTool(memberTool, "m-batch", { wfIds: ["t-m1", "t-m2"] });
+		const legacyMgrRefusal = await callTool(memberTool, "m-legacy-wfids", { wfIds: ["t-m1", "t-m2"] });
+		expect(legacyMgrRefusal.isError, `manager legacy wfIds must be refused fail-closed: ${textOf(legacyMgrRefusal)}`).toBe(true);
+		expect(textOf(legacyMgrRefusal)).toContain('"wfIds"');
+
+		const mgrBatch = await callTool(memberTool, "m-batch", {
+			items: [{ wfId: "t-m1" }, { wfId: "t-m2" }],
+		});
 		expect(!mgrBatch.isError, `a manager batch-closing via member_rpc should succeed: ${textOf(mgrBatch)}`).toBeTruthy();
 		expect(!rt.assignedTasks.has("t-m1") && !rt.assignedTasks.has("t-m2"), "after a manager batch-closes, both subordinate tickets should be removed").toBeTruthy();
 
-		// 4) State formatting stays compatible with wfIds
-		const detail = describeTool("finish_wf", { wfIds: ["t-m1", "t-m2"], outcome: "done" });
+		// 4) State formatting stays compatible with items
+		const detail = describeTool("finish_wf", { items: [{ wfId: "t-m1" }, { wfId: "t-m2" }], outcome: "done" });
 		expect(detail, `describeTool should show the batch wf ids: ${detail}`).toContain("finish_wf");
 	} finally {
 		await rt.stopAndWait();

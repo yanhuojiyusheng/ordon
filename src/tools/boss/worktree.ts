@@ -106,7 +106,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					content: [
 						{
 							type: "text",
-							text: 'Refused: worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / wfIds / items, merge: true }) to merge and settle workflows.',
+							text: 'Refused: worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / items, merge: true }) to merge and settle workflows.',
 						},
 					],
 					details: { ok: false, action: params.action },
@@ -260,7 +260,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 						content: [
 							{
 								type: "text",
-								text: "Refused: worktree merge only accepts a single taskId (for standing dept-* branches); use finish_wf({ wfIds / items, merge: true }) to batch-merge workflows.",
+								text: "Refused: worktree merge only accepts a single taskId (for standing dept-* branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 							},
 						],
 						details: { ok: false, action: "merge" },

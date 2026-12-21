@@ -700,7 +700,7 @@ export async function executeMemberWorktree(
 	if (rawEvent.finish !== undefined || rawEvent.items !== undefined) {
 		return {
 			ok: false,
-			text: 'Refused: worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / wfIds / items, merge: true }) to merge and settle workflows.',
+			text: 'Refused: worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / items, merge: true }) to merge and settle workflows.',
 		};
 	}
 	if (event.taskId !== undefined && event.taskIds !== undefined) {
@@ -778,7 +778,7 @@ export async function executeMemberWorktree(
 		if (event.taskIds !== undefined) {
 			return {
 				ok: false,
-				text: "Refused: worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ wfIds / items, merge: true }) to batch-merge workflows.",
+				text: "Refused: worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 			};
 		}
 		const taskId = event.taskId?.trim();

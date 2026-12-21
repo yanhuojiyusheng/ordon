@@ -1902,6 +1902,17 @@ export function onWorkflowTaskSettledForHost(
 	});
 }
 
+/** Return active (`status === "running"`) workflow ids currently owned by `owner`. */
+export function activeWorkflowIdsForOwnerForHost(host: RuntimeHost, owner: string): string[] {
+	const ledger = readWorkflowLedger(host.paths);
+	const ids: string[] = [];
+	for (const wf of Object.values(ledger.workflows)) {
+		if (wf.status !== "running" || wf.owner !== owner) continue;
+		if (!isWorkflowQuiescent(wf) || hasPendingExternal(host, wf)) ids.push(wf.id);
+	}
+	return ids;
+}
+
 /** Whether `owner` has any workflow currently executing (`status === "running"`). */
 export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: string, wfId?: string): boolean {
 	const ledger = readWorkflowLedger(host.paths);
@@ -2472,14 +2483,25 @@ export async function finishWfForHost(
 	}
 	host.reloadAssignedTasks();
 
-	if (params.items !== undefined && (params.wfId !== undefined || params.wfIds !== undefined)) {
+	if ((params as Record<string, unknown>).wfIds !== undefined) {
 		return {
 			ok: false,
 			outcome,
 			results: [],
 			succeeded: 0,
 			failed: 1,
-			message: "finish_wf cannot combine items with wfId or wfIds; pick one.",
+			message: 'Refused: "wfIds" is removed; use items: [{ wfId: "..." }, ...] (with optional top-level merge/outcome).',
+		};
+	}
+
+	if (params.items !== undefined && params.wfId !== undefined) {
+		return {
+			ok: false,
+			outcome,
+			results: [],
+			succeeded: 0,
+			failed: 1,
+			message: "finish_wf cannot combine wfId and items; pick one.",
 		};
 	}
 
@@ -2514,10 +2536,8 @@ export async function finishWfForHost(
 			});
 		}
 	} else {
-		for (const raw of [...(params.wfId ? [params.wfId] : []), ...(params.wfIds ?? [])]) {
-			const clean = String(raw ?? "").trim();
-			if (!clean || seen.has(clean)) continue;
-			seen.add(clean);
+		const clean = String(params.wfId ?? "").trim();
+		if (clean) {
 			entries.push({
 				wfId: clean,
 				summary: params.summary?.trim() || undefined,
@@ -2529,10 +2549,10 @@ export async function finishWfForHost(
 	}
 
 	if (entries.length === 0) {
-		return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: "finish_wf requires wfId, wfIds, or items." };
+		return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: "finish_wf requires wfId or items." };
 	}
 
-	// Always settle subordinate workflows before Boss root so batch calls like `finish_wf({ wfIds: [root, sub1, sub2] })` work cleanly.
+	// Always settle subordinate workflows before Boss root so batch calls like `finish_wf({ items: [{ wfId: root }, { wfId: sub1 }, { wfId: sub2 }] })` work cleanly.
 	entries.sort((a, b) => {
 		const aRoot = host.assignedTasks.get(a.wfId)?.target === "boss" ? 1 : 0;
 		const bRoot = host.assignedTasks.get(b.wfId)?.target === "boss" ? 1 : 0;

@@ -316,6 +316,14 @@ export function extractAssistantAction(message: unknown): TokenTraceAction {
 						const taskId = shortMetaString(argsObj.wfId ?? argsObj.taskId);
 						if (taskId && (name === "deliver" || name === "report" || name === "finish_wf" || name === "update_wf" || name === "create_wf" || name === "finish_task" || name === "rework_task" || name === "talk")) {
 							entry.taskId = taskId;
+						} else if (name === "finish_wf" && Array.isArray(argsObj.items)) {
+							const ids = (argsObj.items as unknown[])
+								.map((item) => {
+									const rec = asRecord(item);
+									return typeof rec?.wfId === "string" ? rec.wfId.trim() : "";
+								})
+								.filter(Boolean);
+							if (ids.length > 0) entry.taskId = shortMetaString(ids.join(","));
 						} else if ((name === "finish_wf" && Array.isArray(argsObj.wfIds)) || (name === "finish_task" && Array.isArray(argsObj.taskIds))) {
 							const rawIds = name === "finish_wf" ? argsObj.wfIds : argsObj.taskIds;
 							const ids = (rawIds as unknown[]).filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());

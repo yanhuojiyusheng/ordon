@@ -19,13 +19,16 @@ export function createMemberFinishWfTool(generation: number, emit: EmitMemberEve
 		promptSnippet: "Settle/merge or cancel workflows you own.",
 		parameters: memberFinishWfParametersSchema,
 		async execute(_id, params) {
-			if (params.items !== undefined && (params.wfId !== undefined || params.wfIds !== undefined)) {
-				return refused("finish_wf cannot combine items with wfId or wfIds; pick one.");
+			if ((params as Record<string, unknown>).wfIds !== undefined) {
+				return refused('finish_wf no longer accepts "wfIds"; use items: [{ wfId: "..." }, ...] (with optional top-level merge/outcome).');
 			}
-			const hasIds = Boolean(params.wfId?.trim() || params.wfIds?.some((s) => s.trim()) || params.items?.length);
-			if (!hasIds) return refused("finish_wf requires wfId, wfIds, or items.");
+			if (params.items !== undefined && params.wfId !== undefined) {
+				return refused("finish_wf cannot combine wfId and items; pick one.");
+			}
+			const hasIds = Boolean(params.wfId?.trim() || params.items?.length);
+			if (!hasIds) return refused("finish_wf requires wfId or items.");
 			const requestId = nextRequestId("finish_wf");
-			const targetLabel = params.wfId?.trim() || `${params.items?.length ?? params.wfIds?.length ?? 1} wf(s)`;
+			const targetLabel = params.wfId?.trim() || `${params.items?.length ?? 1} wf(s)`;
 			return dispatchMemberRequest(
 				{
 					kind: "finish_wf",

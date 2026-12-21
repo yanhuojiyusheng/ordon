@@ -570,13 +570,13 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 	const { createWaitTool } = __load10;
 	const { createPlanTool: createBossPlanTool } = __load11;
 
-	// 1) wait tool parameter description: the Boss side must not claim tasks is "manager-only"
+	// 1) wait tool parameter description: the Boss side must not claim targets is "manager-only"
 	const bossWait = createWaitTool("boss", () => undefined);
 	const memberWait = createWaitTool("member", () => undefined);
-	const bossTasksDesc = (bossWait.parameters.properties.tasks as { description?: string }).description ?? "";
-	const memberTasksDesc = (memberWait.parameters.properties.tasks as { description?: string }).description ?? "";
-	expect(!/only applies to managers/.test(bossTasksDesc) && bossTasksDesc.includes('mode="all"'), `the boss wait tasks description should be accurate: ${bossTasksDesc}`).toBeTruthy();
-	expect(/only applies to managers/.test(memberTasksDesc) && memberTasksDesc.includes('mode="all"'), `the member wait tasks description should be accurate: ${memberTasksDesc}`).toBeTruthy();
+	const bossTargetsDesc = (bossWait.parameters.properties.targets as { description?: string }).description ?? "";
+	const memberTargetsDesc = (memberWait.parameters.properties.targets as { description?: string }).description ?? "";
+	expect(!/only applies to managers/.test(bossTargetsDesc) && bossTargetsDesc.includes('mode="all"'), `the boss wait targets description should be accurate: ${bossTargetsDesc}`).toBeTruthy();
+	expect(/only applies to managers/.test(memberTargetsDesc) && memberTargetsDesc.includes('mode="all"'), `the member wait targets description should be accurate: ${memberTargetsDesc}`).toBeTruthy();
 
 	// 2) note tool: core parameters are target/text/taskId on both sides, Boss prepends numbered tips by default instead of overwriting, and only replace overwrites the chosen scope
 	const dir = mkdtempSync(join(tmpdir(), "steward-contracts-sym-"));

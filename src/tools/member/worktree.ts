@@ -114,7 +114,7 @@ export function createMemberWorktreeTool(
 				const rawParams = params as Record<string, unknown>;
 				if (rawParams.finish !== undefined || rawParams.items !== undefined) {
 					return refused(
-						'worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / wfIds / items, merge: true }) to merge and settle workflows.',
+						'worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / items, merge: true }) to merge and settle workflows.',
 					);
 				}
 				if (
@@ -128,7 +128,7 @@ export function createMemberWorktreeTool(
 				}
 				if (action === "merge" && params.taskIds !== undefined) {
 					return refused(
-						"worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ wfIds / items, merge: true }) to batch-merge workflows.",
+						"worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 					);
 				}
 				const taskId = params.taskId?.trim();

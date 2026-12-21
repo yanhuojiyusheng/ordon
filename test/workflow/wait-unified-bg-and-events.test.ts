@@ -489,7 +489,7 @@ it("createWaitTool passes bgTasks and deduplicated events into startWait and for
 
 	const resAll = await tool.execute(
 		"tc-1",
-		{ tasks: ["t-1"], bgTasks: ["bg-2"], mode: "all" },
+		{ targets: ["t-1", "bg-2"], mode: "all" },
 		undefined,
 		undefined,
 		{} as never,
