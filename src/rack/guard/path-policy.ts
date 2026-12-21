@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import {
 	dirname,
@@ -68,28 +68,61 @@ export function normalizeToolInputPath(rawPath: string): string {
 	return normalized;
 }
 
-export function canonicalExistingPath(target: string): string {
-	const abs = resolve(target);
-	try {
-		return realpathSync(abs);
-	} catch {
-		// When the target file and its multi-level parents do not exist yet, walk upward to the nearest existing ancestor and realpathSync it,
-		// then append the missing relative segments, so deep new directories under symlinked roots (e.g. macOS /tmp, /var/folders) cannot bypass the prefix guard.
-		const missing: string[] = [];
-		let current = abs;
-		while (true) {
+const MAX_SYMLINK_HOPS = 40;
+
+/**
+ * Symlink-aware canonicalization of an absolute path that also resolves *dangling* symlinks.
+ *
+ * `realpathSync` throws ENOENT as soon as one component is a symlink whose target does not exist yet, and the old
+ * nearest-existing-ancestor fallback then kept the literal spelling — so a dangling link inside a worktree pointing at
+ * `../../../../src/newfile.ts` looked like a harmless in-worktree path while a later `write` through it creates the file
+ * at the link target in the main repo. Walking the components one by one resolves every link (existing or dangling)
+ * relative to its own parent directory, which is exactly where the kernel places the file.
+ */
+function resolveSymlinkAwarePath(abs: string): string {
+	const normalized = abs.replace(/\\/g, "/");
+	const drive = /^([A-Za-z]:)(\/|$)/.exec(normalized);
+	const root = drive ? `${drive[1]}/` : "/";
+	const queue = (drive ? normalized.slice(root.length) : normalized.replace(/^\/+/, "")).split("/").filter(Boolean);
+	let current = root;
+	let hops = 0;
+	while (queue.length > 0) {
+		const segment = queue.shift();
+		if (segment === undefined) break;
+		if (segment === ".") continue;
+		if (segment === "..") {
 			const parent = dirname(current);
-			if (parent === current) return abs;
-			missing.unshift(current.slice(parent.length).replace(/^[\\/]+/, ""));
-			current = parent;
-			try {
-				const resolvedAncestor = realpathSync(current);
-				return missing.length > 0 ? join(resolvedAncestor, ...missing) : resolvedAncestor;
-			} catch {
-				// Keep walking up to the nearest existing ancestor.
-			}
+			current = parent === current ? current : parent;
+			continue;
 		}
+		const next = current.endsWith("/") ? `${current}${segment}` : `${current}/${segment}`;
+		let linkTarget: string | undefined;
+		try {
+			if (lstatSync(next).isSymbolicLink()) linkTarget = readlinkSync(next);
+		} catch {
+			// Nonexistent or unreadable component: keep it literally (nothing below it can exist yet).
+		}
+		if (linkTarget === undefined) {
+			current = next;
+			continue;
+		}
+		hops += 1;
+		if (hops > MAX_SYMLINK_HOPS) return current === "/" ? "/" : next;
+		const target = isAbsolute(linkTarget) ? linkTarget : resolve(current, linkTarget);
+		const targetNormalized = target.replace(/\\/g, "/");
+		const targetDrive = /^([A-Za-z]:)(\/|$)/.exec(targetNormalized);
+		const targetRoot = targetDrive ? `${targetDrive[1]}/` : "/";
+		const targetQueue = (targetDrive ? targetNormalized.slice(targetRoot.length) : targetNormalized.replace(/^\/+/, ""))
+			.split("/")
+			.filter(Boolean);
+		queue.unshift(...targetQueue);
+		current = targetRoot;
 	}
+	return current;
+}
+
+export function canonicalExistingPath(target: string): string {
+	return resolveSymlinkAwarePath(resolve(target));
 }
 
 /** Prefer deriving the real main repository root from the `.git` file pointer (tolerating a start from a subdirectory), falling back to the path regex when unreadable. */

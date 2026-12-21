@@ -96,6 +96,42 @@ function isCopyTargetDirectoryOption(arg: string): boolean {
 	return false;
 }
 
+/** Inline value of a `cp`/`ln`/`install` target-directory option (`--target-directory=DIR`, `-tDIR`), if written inline. */
+function copyTargetDirectoryInlineValue(arg: string): string | undefined {
+	if (arg.startsWith("--")) {
+		const eq = arg.indexOf("=");
+		return eq >= 0 ? arg.slice(eq + 1) : undefined;
+	}
+	if (!arg.startsWith("-") || arg === "-") return undefined;
+	for (let i = 1; i < arg.length; i++) {
+		const ch = arg[i]!;
+		if (ch === "t") return arg.slice(i + 1) || undefined;
+		if (SHORT_OPTIONS_WITH_ARG.copy.has(ch)) return undefined;
+	}
+	return undefined;
+}
+
+/** Whether an `ln` argument list asks for a *symbolic* link (`-s` in any cluster, `--symbolic`). */
+function lnCreatesSymbolicLink(args: readonly string[]): boolean {
+	for (const arg of args) {
+		if (arg === "--") break;
+		if (!arg.startsWith("-") || arg === "-") continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (matchLongOptionPrefixName(name, "--symbolic", 5)) return true;
+			continue;
+		}
+		for (let i = 1; i < arg.length; i++) {
+			const ch = arg[i]!;
+			if (ch === "s") return true;
+			// `-t DIR` / `-S SUFFIX` take a value: the rest of the cluster is not flags.
+			if (ch === "t" || ch === "S") break;
+		}
+	}
+	return false;
+}
+
 const CROSS_WT_COMPRESSION_COMMANDS = new Set([
 	"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress", "lz4", "unlz4",
 	"lzma", "unlzma", "pigz", "pbzip2", "brotli", "lzop", "7z", "7za", "7zr", "rar", "unrar", "lzip", "lrzip", "zopfli", "plzip",
@@ -2332,6 +2368,7 @@ function tokensMutateForeignFiles(
 		let rsyncRemoveSourceFiles = false;
 		let targetDirectoryUsed = false;
 		let linkMode = cmd === "ln";
+		let lnLinkDir: string | undefined;
 		const operands: Array<{ text: string; unresolved: boolean }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -2445,7 +2482,14 @@ function tokensMutateForeignFiles(
 					)
 						return true;
 					if (dirOpt.foreign) return true;
-					if (isCopyTargetDirectoryOption(resolvedArg)) targetDirectoryUsed = true;
+					if (isCopyTargetDirectoryOption(resolvedArg)) {
+						targetDirectoryUsed = true;
+						if (cmd === "ln") {
+							lnLinkDir = dirOpt.consumedNext
+								? nextResolved
+								: copyTargetDirectoryInlineValue(resolvedArg);
+						}
+					}
 					if (dirOpt.consumedNext) i += 1;
 					continue;
 				}
