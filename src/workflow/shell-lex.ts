@@ -201,7 +201,6 @@ export const PNPM_OPTS_WITH_VALUE: ReadonlySet<string> = new Set([
 	"--depth",
 	"--registry",
 	"--save-prefix",
-	"--save-workspace-protocol",
 	"--script-shell",
 	"--package-import-method",
 	"--hoist-pattern",
@@ -277,6 +276,8 @@ export const BUN_OPTS_WITH_VALUE: ReadonlySet<string> = new Set([
 	"--cwd",
 	"-c",
 	"--config",
+	"-r",
+	"--preload",
 	"--filter",
 	"-F",
 	"--registry",
@@ -356,6 +357,7 @@ export const PNPM_BOOL_OPTS: ReadonlySet<string> = new Set([
 	"--progress",
 	"--no-progress",
 	"--prefer-workspace-packages",
+	"--save-workspace-protocol",
 ]);
 
 export const NPM_BOOL_OPTS: ReadonlySet<string> = new Set([
@@ -393,6 +395,7 @@ export const NPM_BOOL_OPTS: ReadonlySet<string> = new Set([
 	"--all",
 	"-l",
 	"--long",
+	"-p",
 	"-j",
 	"--json",
 	"-n",

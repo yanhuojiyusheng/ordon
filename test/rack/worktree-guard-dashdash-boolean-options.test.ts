@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { containsWorktreeDepInstallCommand } from "../../src/rack/guard/git-mutate-guard.ts";
+import { containsGitStashCommand, containsWorktreeDepInstallCommand } from "../../src/rack/guard/git-mutate-guard.ts";
 import { checkWorktreeToolCall, WORKTREE_DEP_INSTALL_BLOCK_REASON } from "../../src/rack/worktree-guard.ts";
 
 const fixtures: string[] = [];
@@ -51,6 +51,13 @@ describe("worktree guard: `--`, boolean option values and bare --config.<key> ca
 			"npm --color never add left-pad",
 			"npm -j false install",
 			"npm -s false install",
+			"npm -p false install",
+			"npm -sj false install",
+			"pnpm -rFfooF install",
+			"pnpm -rF . exec pnpm install",
+			"npm --json false exec -- npm install",
+			"npm --no-audit false exec -- npm install",
+			"bun -r ./noop.js install",
 			"yarn --no-lockfile false install",
 			"pnpm --config.foo install",
 			"pnpm --config.foo add left-pad",
@@ -62,6 +69,13 @@ describe("worktree guard: `--`, boolean option values and bare --config.<key> ca
 				containsWorktreeDepInstallCommand(command),
 				`expected dependency-install block: ${command}`,
 			).toBe(true);
+		}
+		for (const stashCmd of [
+			"npm --json false exec -- git stash",
+			"npm --color always exec -- git stash",
+			"pnpm -rF . exec git stash",
+		]) {
+			expect(containsGitStashCommand(stashCmd), `expected launcher git stash block: ${stashCmd}`).toBe(true);
 		}
 	});
 

@@ -4,6 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
 	AWK_COMMAND_NAMES,
 	braceExpansionEnd,
+	BUN_BOOL_OPTS,
 	BUN_OPTS_WITH_VALUE,
 	commandBasename,
 	consumeHeredocBody,
@@ -17,15 +18,18 @@ import {
 	ifsExpansionEnd,
 	LAUNCH_SUBCOMMANDS,
 	LAUNCHER_OPTS_WITH_VALUE,
+	NPM_BOOL_OPTS,
 	NPM_OPTS_WITH_VALUE,
 	PACKAGE_MANAGER_NAMES,
 	parseHeredocOperator,
 	parseShellArgs,
 	PASSIVE_HEADS,
+	PNPM_BOOL_OPTS,
 	PNPM_OPTS_WITH_VALUE,
 	redirectOperatorEnd,
 	SHELL_BINARIES,
 	variableReferenceEnd,
+	YARN_BOOL_OPTS,
 	YARN_OPTS_WITH_VALUE,
 } from "../../workflow/shell-lex.ts";
 import { GIT_WORKTREE_GITDIR_RE } from "./reasons.ts";
@@ -2007,8 +2011,9 @@ function scanLauncherWordStartsAt(
 			// binary, so they fail closed. A lone expanded manager subcommand slot (`pnpm ${FLAGS}`) stays with the precise
 			// matchers, which keep their own policy (`tokensInvokePkgInstall` fails closed; the stash guard allows it).
 			const managerOpts = managerOptsOf(cmd);
-			if (managerOpts && PNPM_BINARIES.has(canonicalPackageBinary(cmd)) && managerSawEndOfOptions(rest, managerOpts)) return true;
-			const subIdx = managerOpts ? firstPositionalIndex(rest, managerOpts, raw) : -1;
+			const managerBoolOpts = managerBoolOptsOf(cmd);
+			if (managerOpts && PNPM_BINARIES.has(canonicalPackageBinary(cmd)) && managerSawEndOfOptions(rest, managerOpts, managerBoolOpts)) return true;
+			const subIdx = managerOpts ? managerSubcommandIndex(rest, managerOpts, raw, managerBoolOpts) : -1;
 			const expandedSubcommand = subIdx >= 0 && raw?.[subIdx]?.expanded === true;
 			if (!expandedSubcommand || rest.slice(subIdx + 1).some((token) => token !== "")) return true;
 		}
@@ -2050,28 +2055,42 @@ function scanLauncherWordStartsAt(
  * Whether a manager's pre-subcommand option region contains an end-of-options `--` (`pnpm -- git stash`).
  * A `--` after the subcommand (`pnpm run test -- --watch`) separates script arguments instead and returns false.
  */
-function managerSawEndOfOptions(rest: string[], optsWithValue: ReadonlySet<string>): boolean {
-	for (let i = 0; i < rest.length; i++) {
-		const token = rest[i]!;
-		if (!token) continue;
-		if (token === "--") return i + 1 < rest.length;
-		if (optsWithValue.has(token)) {
-			i += 1;
-			continue;
-		}
-		if (token.startsWith("-") && token.length > 1) continue;
-		return false;
-	}
-	return false;
+function managerSawEndOfOptions(
+	rest: string[],
+	optsWithValue: ReadonlySet<string>,
+	boolOpts?: ReadonlySet<string>,
+): boolean {
+	return scanManagerSubcommand(rest, optsWithValue, undefined, boolOpts).sawEndOfOptions === true;
 }
 
 /** Options table of a package manager, used to find its subcommand (`npm exec …`). */
 function managerOptsOf(cmd: string): ReadonlySet<string> | undefined {
-	if (PNPM_BINARIES.has(cmd)) return PNPM_OPTS_WITH_VALUE;
-	if (NPM_BINARIES.has(cmd)) return NPM_OPTS_WITH_VALUE;
-	if (YARN_BINARIES.has(cmd)) return YARN_OPTS_WITH_VALUE;
-	if (BUN_BINARIES.has(cmd)) return BUN_OPTS_WITH_VALUE;
+	const bin = canonicalPackageBinary(cmd);
+	if (PNPM_BINARIES.has(cmd) || PNPM_BINARIES.has(bin)) return PNPM_OPTS_WITH_VALUE;
+	if (NPM_BINARIES.has(cmd) || NPM_BINARIES.has(bin)) return NPM_OPTS_WITH_VALUE;
+	if (YARN_BINARIES.has(cmd) || YARN_BINARIES.has(bin)) return YARN_OPTS_WITH_VALUE;
+	if (BUN_BINARIES.has(cmd) || BUN_BINARIES.has(bin)) return BUN_OPTS_WITH_VALUE;
 	return undefined;
+}
+
+function managerBoolOptsOf(cmd: string): ReadonlySet<string> | undefined {
+	const bin = canonicalPackageBinary(cmd);
+	if (PNPM_BINARIES.has(cmd) || PNPM_BINARIES.has(bin)) return PNPM_BOOL_OPTS;
+	if (NPM_BINARIES.has(cmd) || NPM_BINARIES.has(bin)) return NPM_BOOL_OPTS;
+	if (YARN_BINARIES.has(cmd) || YARN_BINARIES.has(bin)) return YARN_BOOL_OPTS;
+	if (BUN_BINARIES.has(cmd) || BUN_BINARIES.has(bin)) return BUN_BOOL_OPTS;
+	return undefined;
+}
+
+function managerSubcommandIndex(
+	rest: string[],
+	optsWithValue: ReadonlySet<string>,
+	raw?: readonly ShellWord[],
+	boolOpts?: ReadonlySet<string>,
+): number {
+	const parsed = scanManagerSubcommand(rest, optsWithValue, raw, boolOpts);
+	if (parsed.subIndex !== undefined) return parsed.subIndex;
+	return firstPositionalIndex(rest, optsWithValue, raw);
 }
 
 /**
@@ -2081,7 +2100,8 @@ function managerOptsOf(cmd: string): ReadonlySet<string> | undefined {
 function launchRestOf(cmd: string, rest: string[]): string[] | undefined {
 	const managerOpts = managerOptsOf(cmd);
 	if (!managerOpts) return undefined;
-	const subIdx = firstPositionalIndex(rest, managerOpts);
+	const parsed = scanManagerSubcommand(rest, managerOpts, undefined, managerBoolOptsOf(cmd));
+	const subIdx = parsed.subIndex ?? firstPositionalIndex(rest, managerOpts);
 	if (subIdx < 0) return undefined;
 	if (!LAUNCH_SUBCOMMANDS.has(rest[subIdx]!.toLowerCase())) return undefined;
 	return rest.slice(subIdx + 1);
@@ -2223,12 +2243,12 @@ function isBooleanOptionLiteral(token: string | undefined): boolean {
 	return token !== undefined && BOOLEAN_OPTION_LITERALS.has(token.toLowerCase());
 }
 
-export function firstPositionalSubcommand(
+function scanManagerSubcommand(
 	rest: string[],
 	optsWithValue: ReadonlySet<string>,
 	raw?: readonly ShellWord[],
 	boolOpts?: ReadonlySet<string>,
-): { sub?: string; flags: string[]; unknown?: boolean } {
+): { sub?: string; subIndex?: number; flags: string[]; unknown?: boolean; sawEndOfOptions?: boolean } {
 	const flags: string[] = [];
 	let i = 0;
 	let endOfOptions = false;
@@ -2236,7 +2256,7 @@ export function firstPositionalSubcommand(
 		const arg = rest[i]!;
 		if (!arg) {
 			// The subcommand slot holds a folded expansion: it may be `add`/`install`, so the caller has to fail closed.
-			if (raw?.[i]?.expanded) return { flags, unknown: true };
+			if (raw?.[i]?.expanded) return { flags, unknown: true, ...(endOfOptions ? { sawEndOfOptions: true } : {}) };
 			i++;
 			continue;
 		}
@@ -2248,7 +2268,9 @@ export function firstPositionalSubcommand(
 			i += 1;
 			continue;
 		}
-		if (endOfOptions || !arg.startsWith("-")) return { sub: arg, flags };
+		if (endOfOptions || !arg.startsWith("-")) {
+			return { sub: arg, subIndex: i, flags, ...(endOfOptions ? { sawEndOfOptions: true } : {}) };
+		}
 		flags.push(arg);
 		if (optsWithValue.has(arg)) {
 			i += 2;
@@ -2273,19 +2295,48 @@ export function firstPositionalSubcommand(
 			// so the subcommand slot cannot be resolved statically: fail closed instead of reading the value as the subcommand.
 			return { flags, unknown: true };
 		}
-		// A known short boolean option consumes a literal boolean value too (`npm -j false install`).
-		if (boolOpts?.has(arg)) {
-			i += isBooleanOptionLiteral(rest[i + 1]) ? 2 : 1;
-			continue;
-		}
-		// Short option cluster (`-rF pkg`): a trailing known value-taking short option consumes the next token.
-		if (arg.length > 2 && !optsWithValue.has(arg.slice(0, 2)) && optsWithValue.has(`-${arg.slice(-1)}`)) {
-			i += 2;
+		// Short option or short option cluster (`-j`, `-sj`, `-rF pkg`, `-rFfooF`): walk character by character so a
+		// value-taking short flag in the middle of a cluster attaches the remainder instead of consuming the next token,
+		// a trailing boolean flag consumes an explicit boolean literal (`npm -sj false install`), and an unknown short
+		// flag fails closed when `boolOpts` is known (`bun -Z val install`).
+		if (arg.length >= 2) {
+			let step = 1;
+			for (let k = 1; k < arg.length; k++) {
+				const flag = `-${arg[k]!}`;
+				if (optsWithValue.has(flag)) {
+					if (k === arg.length - 1) step = 2;
+					// Otherwise characters after `k` are the attached value for `flag`; stop scanning this cluster.
+					break;
+				}
+				if (boolOpts) {
+					if (!boolOpts.has(flag)) {
+						return { flags, unknown: true };
+					}
+					if (k === arg.length - 1 && isBooleanOptionLiteral(rest[i + 1])) {
+						step = 2;
+					}
+				}
+			}
+			i += step;
 			continue;
 		}
 		i += 1;
 	}
-	return { flags };
+	return { flags, ...(endOfOptions ? { sawEndOfOptions: true } : {}) };
+}
+
+export function firstPositionalSubcommand(
+	rest: string[],
+	optsWithValue: ReadonlySet<string>,
+	raw?: readonly ShellWord[],
+	boolOpts?: ReadonlySet<string>,
+): { sub?: string; flags: string[]; unknown?: boolean } {
+	const parsed = scanManagerSubcommand(rest, optsWithValue, raw, boolOpts);
+	return {
+		...(parsed.sub !== undefined ? { sub: parsed.sub } : {}),
+		flags: parsed.flags,
+		...(parsed.unknown ? { unknown: true } : {}),
+	};
 }
 
 /** Longest git alias chain and launcher chain we follow before giving up (a self-referencing alias must not spin). */
@@ -2810,15 +2861,17 @@ export function resolveLauncherTarget(
 		return PACKAGE_MANAGER_NAMES.has(name) ? { cmd: name, rest: rest.slice(idx + 1) } : undefined;
 	}
 	const manager = canonicalPackageBinary(cmd);
-	const opts = manager === "pnpm" || manager === "pn" ? PNPM_OPTS_WITH_VALUE : manager === "npm" ? NPM_OPTS_WITH_VALUE : manager === "yarn" ? YARN_OPTS_WITH_VALUE : manager === "bun" ? BUN_OPTS_WITH_VALUE : undefined;
+	const opts = managerOptsOf(cmd);
+	const boolOpts = managerBoolOptsOf(cmd);
 	if (!opts) return undefined;
-	const subIdx = firstPositionalIndex(rest, opts, raw);
-	if (subIdx < 0) return undefined;
+	const parsed = scanManagerSubcommand(rest, opts, raw, boolOpts);
+	const subIdx = parsed.subIndex ?? firstPositionalIndex(rest, opts, raw);
+	if (subIdx < 0) return parsed.unknown ? "unknown" : undefined;
 	if (raw?.[subIdx]?.expanded) return "unknown";
 	const sub = rest[subIdx]!.toLowerCase();
 	// `pnpm -- <cmd>` ends option parsing and execs the following binary (`pnpm -- git stash` runs `git stash`); it wins
 	// over any manager subcommand spelling because pnpm runs the post-`--` word through `exec` as-is.
-	if (PNPM_BINARIES.has(manager) && managerSawEndOfOptions(rest, opts)) {
+	if (PNPM_BINARIES.has(manager) && (parsed.sawEndOfOptions === true || managerSawEndOfOptions(rest, opts, boolOpts))) {
 		return { cmd: canonicalPackageBinary(rest[subIdx]!), rest: rest.slice(subIdx + 1) };
 	}
 	// `npm x` is the documented alias of `npm exec`; pnpm/yarn/bun only carry dlx/exec.
