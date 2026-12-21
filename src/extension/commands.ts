@@ -358,8 +358,27 @@ export function parseHireArgs(
 			i = rid.next - 1;
 			continue;
 		}
-		const [name, codename] = arg.split(":");
-		if (!name) continue;
+		const colon = arg.indexOf(":");
+		const name = colon >= 0 ? arg.slice(0, colon) : arg;
+		const codename = colon >= 0 ? arg.slice(colon + 1) : "";
+		if (!name) {
+			throw new HireArgsError(
+				tr(
+					lang,
+					`Member name before ":" cannot be empty: "${arg}"`,
+					`冒号前面的成员名不能为空：「${arg}」`,
+				),
+			);
+		}
+		if (colon >= 0 && codename.includes(":")) {
+			throw new HireArgsError(
+				tr(
+					lang,
+					`Member argument "${arg}" has more than one ":"; use the form name or name:codename`,
+					`成员参数「${arg}」包含多个冒号；请使用 name 或 name:codename 形式`,
+				),
+			);
+		}
 		out.push({ name, codename: codename || undefined, role: "worker" });
 	}
 	return out.map((entry) => ({ ...entry, department }));

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runStewardCommand } from "../../src/index.js";
+import { parseHireArgs } from "../../src/extension/commands.js";
 import { createTeamDir, stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs } from "../../src/team/team.js";
 import type { CommandDeps } from "./helpers/make-command-deps.js";
@@ -82,6 +83,68 @@ it("/steward team create|use|delete|clear reject extra arguments instead of sile
 		(deps.runtime.config as { language?: string }).language = "zh";
 		await runStewardCommand("team delete alpha extra", deps);
 		expect(notes.at(-1)?.text.includes("「extra」") && notes.at(-1)?.text.includes("--force"), `zh rejection must name the token and accepted flags: ${notes.at(-1)?.text}`).toBeTruthy();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("/steward hire rejects extra colons and empty member names instead of silently truncating", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-hire-colon-"));
+	try {
+		const paths = stewardPaths(dir, "default");
+		ensureDirs(paths);
+		writeFileSync(paths.team, JSON.stringify({ members: {} }), "utf8");
+		const notes: Array<{ text: string; level?: string }> = [];
+		const hired: unknown[][] = [];
+		const deps = {
+			runtime: {
+				config: { bossDelivery: "auto", language: "en" },
+				paths,
+				hire: async (inputs: unknown[]) => {
+					hired.push(inputs);
+					return { ok: true, message: "hired" };
+				},
+			},
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: {
+				cwd: dir,
+				ui: { notify: (text: string, level?: string) => notes.push({ text, level }), confirm: async () => true },
+			},
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+		} as unknown as CommandDeps;
+
+		// Extra colon must be rejected, never truncated to w1:Rock.
+		await runStewardCommand("hire w1:Rock:Extra", deps);
+		expect(hired.length, "an extra colon must not reach runtime.hire").toBe(0);
+		expect(
+			notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes("w1:Rock:Extra"),
+			`the extra-colon error must name the rejected argument: ${JSON.stringify(notes.at(-1))}`,
+		).toBe(true);
+
+		// Empty name before the colon must be rejected, not silently skipped.
+		await runStewardCommand("hire :x", deps);
+		expect(hired.length, "an empty member name must not reach runtime.hire").toBe(0);
+		expect(
+			notes.at(-1)?.level === "warning" && notes.at(-1)?.text.includes(":x"),
+			`the empty-name error must name the rejected argument: ${JSON.stringify(notes.at(-1))}`,
+		).toBe(true);
+
+		// Valid name:codename still reaches runtime.hire intact.
+		await runStewardCommand("hire w1:Rock", deps);
+		expect(hired.length).toBe(1);
+		expect(JSON.stringify(hired[0])).toContain('"name":"w1"');
+		expect(JSON.stringify(hired[0])).toContain('"codename":"Rock"');
+
+		// zh copy keeps the rejected token as well.
+		(deps.runtime.config as { language?: string }).language = "zh";
+		await runStewardCommand("hire :x", deps);
+		expect(notes.at(-1)?.text.includes("「:x」"), `zh empty-name error must name the token: ${JSON.stringify(notes.at(-1))}`).toBe(true);
+
+		// Direct parser behavior.
+		expect(() => parseHireArgs(["w1:Rock:Extra"], "en")).toThrow(/more than one/);
+		expect(() => parseHireArgs([":x"], "en")).toThrow(/cannot be empty/);
+		expect(parseHireArgs(["w1:Rock"], "en")).toEqual([{ name: "w1", codename: "Rock", role: "worker", department: "" }]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
