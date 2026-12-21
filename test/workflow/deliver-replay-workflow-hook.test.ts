@@ -124,6 +124,10 @@ it("a committed workflow delivery replay still notifies the hook once without du
 
 	const realHook = rt.onWorkflowTaskDelivered.bind(rt);
 	const hookSpy = vi.spyOn(rt, "onWorkflowTaskDelivered").mockImplementation(() => ({ suppressDefaultReceipt: true }));
+	// The submission path also fires the settled wake (for workflows using a step task as an external upstream edge);
+	// silence it during the simulated "hook never ran" first submission and restore the real implementation before replay.
+	const realSettled = rt.onWorkflowTaskSettled.bind(rt);
+	const settledSpy = vi.spyOn(rt, "onWorkflowTaskSettled").mockImplementation(() => {});
 	// First submission commits the deliverable, but simulate the old failure mode where the workflow hook never ran
 	// (keep the worker turn open so the step row remains in tasks.json until replay).
 	const first = deliverAs("w1", stepTaskId, "Work complete", 1, undefined, true);
@@ -135,6 +139,7 @@ it("a committed workflow delivery replay still notifies the hook once without du
 
 	// An identical stale retry is a replay: it must still reach the workflow hook and advance the node.
 	hookSpy.mockImplementation((input) => realHook(input));
+	settledSpy.mockImplementation((taskId, outcome) => realSettled(taskId, outcome));
 	const replay = deliverAs("w1", stepTaskId, "Work complete", 1, undefined, true);
 	expect(replay.ok, replay.text).toBe(true);
 	expect(replay).toMatchObject({ replayed: true, version: 1 });
