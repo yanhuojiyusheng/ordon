@@ -1305,6 +1305,36 @@ function resolveWordText(word: ShellWord | undefined, fallback: string, ctx: She
 	return resolveShellWord(word, ctx);
 }
 
+/** Like `resolveWordText`, but statically evaluates simple echo/printf command substitutions for `eval` payloads. */
+function resolveEvalWordText(
+	word: ShellWord | undefined,
+	fallback: string,
+	ctx: ShellVarContext | undefined,
+): string | undefined {
+	if (!word?.expanded) return fallback;
+	if (!ctx || !word.expansions || word.expansions.length === 0) return undefined;
+	let out = "";
+	let pos = 0;
+	for (const expansion of word.expansions) {
+		if (expansion.offset < pos || expansion.offset > word.text.length) return undefined;
+		out += word.text.slice(pos, expansion.offset);
+		pos = expansion.offset;
+		const value = resolveExpansionValue(expansion.raw, ctx);
+		if (value !== undefined) {
+			out += value;
+			continue;
+		}
+		const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+		if (!sub) return undefined;
+		const inner = ctx.substitutions[Number(sub[1])];
+		const inferred = inner !== undefined ? inferSimpleCommandSubstitutionOutput(inner) : undefined;
+		if (inferred === undefined) return undefined;
+		out += inferred;
+	}
+	out += word.text.slice(pos);
+	return out;
+}
+
 /** Rejoin a nested shell payload, restoring folded expansions so the recursive tokenizer sees their real source text. */
 function nestedShellPayload(tokens: string[], words: readonly ShellWord[], start: number): string {
 	return tokens
@@ -1328,6 +1358,300 @@ function restoreShellWordExpansions(word: ShellWord | undefined, fallback: strin
 	}
 	out += word.text.slice(pos);
 	return out;
+}
+
+/** Decode shell-style backslash escapes for static echo/printf output inference. */
+function decodeShellEscapes(input: string, octalMode: "echo" | "printf", stopOnC: boolean): string {
+	let out = "";
+	for (let i = 0; i < input.length; i++) {
+		const ch = input[i]!;
+		if (ch !== "\\" || i + 1 >= input.length) {
+			out += ch;
+			continue;
+		}
+		const next = input[i + 1]!;
+		i++;
+		switch (next) {
+			case "a":
+				out += "\x07";
+				break;
+			case "b":
+				out += "\b";
+				break;
+			case "c":
+				if (stopOnC) return out;
+				out += "\\c";
+				break;
+			case "e":
+			case "E":
+				out += "\x1b";
+				break;
+			case "f":
+				out += "\f";
+				break;
+			case "n":
+				out += "\n";
+				break;
+			case "r":
+				out += "\r";
+				break;
+			case "t":
+				out += "\t";
+				break;
+			case "v":
+				out += "\v";
+				break;
+			case "\\":
+				out += "\\";
+				break;
+			case "x": {
+				let hex = "";
+				while (hex.length < 2 && i + 1 < input.length && /[0-9a-fA-F]/.test(input[i + 1]!)) {
+					i++;
+					hex += input[i]!;
+				}
+				out += hex.length > 0 ? String.fromCharCode(Number.parseInt(hex, 16)) : "\\x";
+				break;
+			}
+			case "u":
+			case "U": {
+				const maxDigits = next === "u" ? 4 : 8;
+				let hex = "";
+				while (hex.length < maxDigits && i + 1 < input.length && /[0-9a-fA-F]/.test(input[i + 1]!)) {
+					i++;
+					hex += input[i]!;
+				}
+				if (hex.length === 0) {
+					out += `\\${next}`;
+				} else {
+					const code = Number.parseInt(hex, 16);
+					try {
+						out += String.fromCodePoint(code);
+					} catch {
+						out += `\\${next}${hex}`;
+					}
+				}
+				break;
+			}
+			default: {
+				if (/[0-7]/.test(next)) {
+					let digits = next;
+					const maxDigits = octalMode === "echo" && next === "0" ? 4 : 3;
+					while (digits.length < maxDigits && i + 1 < input.length && /[0-7]/.test(input[i + 1]!)) {
+						i++;
+						digits += input[i]!;
+					}
+					out += String.fromCharCode(Number.parseInt(digits, 8) & 0xff);
+				} else {
+					out += `\\${next}`;
+				}
+			}
+		}
+	}
+	return out;
+}
+
+function shellQuoteForInference(value: string): string {
+	return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function padPrintfValue(value: string, width: number | undefined, left: boolean, zero: boolean): string {
+	if (width === undefined || width <= value.length) return value;
+	const padding = (zero && !left ? "0" : " ").repeat(width - value.length);
+	return left ? value + " ".repeat(width - value.length) : padding + value;
+}
+
+/** Format a static bash `printf` invocation; unknown conversions keep the argument text so downstream checks stay conservative. */
+function formatPrintfOutput(format: string, args: readonly string[]): string {
+	const decodedFormat = decodeShellEscapes(format, "printf", false);
+	let output = "";
+	let argIndex = 0;
+	let cycles = 0;
+	do {
+		const startArgIndex = argIndex;
+		let cycleOutput = "";
+		let i = 0;
+		const nextArg = (): string => {
+			if (argIndex < args.length) return args[argIndex++]!;
+			argIndex++;
+			return "";
+		};
+		while (i < decodedFormat.length) {
+			const ch = decodedFormat[i]!;
+			if (ch !== "%") {
+				cycleOutput += ch;
+				i++;
+				continue;
+			}
+			if (decodedFormat[i + 1] === "%") {
+				cycleOutput += "%";
+				i += 2;
+				continue;
+			}
+			i++;
+			let flags = "";
+			while (i < decodedFormat.length && "-+ #0'".includes(decodedFormat[i]!)) {
+				flags += decodedFormat[i]!;
+				i++;
+			}
+			let width: number | undefined;
+			if (decodedFormat[i] === "*") {
+				width = Math.trunc(Number(nextArg()) || 0);
+				i++;
+			} else {
+				let digits = "";
+				while (i < decodedFormat.length && /[0-9]/.test(decodedFormat[i]!)) {
+					digits += decodedFormat[i]!;
+					i++;
+				}
+				if (digits) width = Number(digits);
+			}
+			let precision: number | undefined;
+			if (decodedFormat[i] === ".") {
+				i++;
+				if (decodedFormat[i] === "*") {
+					precision = Math.trunc(Number(nextArg()) || 0);
+					i++;
+				} else {
+					let digits = "";
+					while (i < decodedFormat.length && /[0-9]/.test(decodedFormat[i]!)) {
+						digits += decodedFormat[i]!;
+						i++;
+					}
+					precision = digits ? Number(digits) : 0;
+				}
+			}
+			while (i < decodedFormat.length && "hlLjzt".includes(decodedFormat[i]!)) i++;
+			const spec = decodedFormat[i];
+			if (spec === undefined) {
+				cycleOutput += `%${flags}`;
+				break;
+			}
+			i++;
+			const rawArg = nextArg();
+			let value = rawArg;
+			switch (spec) {
+				case "s":
+					if (precision !== undefined) value = value.slice(0, precision);
+					break;
+				case "b":
+					value = decodeShellEscapes(rawArg, "echo", true);
+					break;
+				case "q":
+					value = shellQuoteForInference(rawArg);
+					break;
+				case "c":
+					value = rawArg.slice(0, 1);
+					break;
+				case "d":
+				case "i": {
+					const n = Number.parseFloat(rawArg);
+					value = String(Number.isFinite(n) ? Math.trunc(n) : 0);
+					break;
+				}
+				case "u": {
+					const n = Number.parseFloat(rawArg);
+					value = String(Number.isFinite(n) ? Math.trunc(n) >>> 0 : 0);
+					break;
+				}
+				case "o": {
+					const n = Number.parseFloat(rawArg);
+					value = (Number.isFinite(n) ? Math.trunc(n) : 0).toString(8);
+					break;
+				}
+				case "x":
+				case "X": {
+					const n = Number.parseFloat(rawArg);
+					const hex = (Number.isFinite(n) ? Math.trunc(n) : 0).toString(16);
+					value = spec === "X" ? hex.toUpperCase() : hex;
+					break;
+				}
+				case "f":
+				case "F":
+				case "e":
+				case "E":
+				case "g":
+				case "G":
+				case "a":
+				case "A": {
+					const n = Number.parseFloat(rawArg);
+					const num = Number.isFinite(n) ? n : 0;
+					value = spec === "f" || spec === "F" ? num.toFixed(precision ?? 6) : String(num);
+					break;
+				}
+				default:
+					value = rawArg;
+					break;
+			}
+			const zero = flags.includes("0") && spec !== "s" && spec !== "b" && spec !== "q";
+			cycleOutput += padPrintfValue(value, width, flags.includes("-"), zero);
+		}
+		output += cycleOutput;
+		cycles++;
+		if (argIndex === startArgIndex && argIndex < args.length) break;
+	} while (argIndex < args.length && cycles < 16);
+	return output;
+}
+
+/** Infer output for a simple static command substitution (`echo`/`printf`) inside `eval`. */
+function inferSimpleCommandSubstitutionOutput(command: string, depth = 0): string | undefined {
+	if (depth > 3) return undefined;
+	const { segments, substitutions } = splitShellSegments(command);
+	if (segments.length !== 1) return undefined;
+	const variants = tokenizeSegment(segments[0]!);
+	if (variants.length === 0) return undefined;
+	const rawWords = variants[0] ?? [];
+	if (rawWords.length === 0) return undefined;
+	const words: string[] = [];
+	for (const word of rawWords) {
+		if (!word.expanded) {
+			words.push(word.text);
+			continue;
+		}
+		if (!word.expansions || word.expansions.length === 0) return undefined;
+		let out = "";
+		let pos = 0;
+		for (const expansion of word.expansions) {
+			if (expansion.offset < pos || expansion.offset > word.text.length) return undefined;
+			out += word.text.slice(pos, expansion.offset);
+			pos = expansion.offset;
+			const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+			if (!sub) return undefined;
+			const inner = substitutions[Number(sub[1])];
+			const inferred = inner !== undefined ? inferSimpleCommandSubstitutionOutput(inner, depth + 1) : undefined;
+			if (inferred === undefined) return undefined;
+			out += inferred;
+		}
+		out += word.text.slice(pos);
+		words.push(out);
+	}
+	const head = commandBasename(words[0]!);
+	if (head === "echo") {
+		const args = words.slice(1);
+		let noNewline = false;
+		let interpretEscapes = false;
+		while (args.length > 0 && /^-[neE]+$/.test(args[0]!)) {
+			const flags = args.shift()!;
+			for (const flag of flags.slice(1)) {
+				if (flag === "n") noNewline = true;
+				else if (flag === "e") interpretEscapes = true;
+				else if (flag === "E") interpretEscapes = false;
+			}
+		}
+		const text = args
+			.map((arg) => (interpretEscapes ? decodeShellEscapes(arg, "echo", true) : arg))
+			.join(" ");
+		return noNewline ? text : `${text}\n`;
+	}
+	if (head === "printf") {
+		let idx = 1;
+		if (words[idx] === "--") idx++;
+		if (words[idx] === "-v" || words[idx]?.startsWith("-v")) return "";
+		const format = words[idx];
+		if (format === undefined) return undefined;
+		return formatPrintfOutput(format, words.slice(idx + 1));
+	}
+	return undefined;
 }
 
 /** True when a shell segment's command head is entirely produced at run time (unknown binary). */
@@ -1626,19 +1950,19 @@ function inspectShellCommand(
 				const parts: string[] = [];
 				for (let i = 0; i < rest.length; i++) {
 					const word = raw?.[i];
-					const resolved = resolveWordText(word, rest[i] ?? "", ctx);
+					for (const expansion of word?.expansions ?? []) {
+						const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
+						if (!sub) continue;
+						const idx = Number(sub[1]);
+						if (handledSubstitutions.has(idx)) continue;
+						handledSubstitutions.add(idx);
+						const inner = substitutions[idx];
+						if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd, undefined, strictXargs)) return true;
+					}
+					const resolved = resolveEvalWordText(word, rest[i] ?? "", ctx);
 					if (resolved === undefined) {
 						unresolved = true;
 						parts.push(rest[i] ?? "");
-						for (const expansion of word?.expansions ?? []) {
-							const sub = /^\$\{__STEWARD_SUB_(\d+)__\}$/.exec(expansion.raw);
-							if (!sub) continue;
-							const idx = Number(sub[1]);
-							if (handledSubstitutions.has(idx)) continue;
-							handledSubstitutions.add(idx);
-							const inner = substitutions[idx];
-							if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd, undefined, strictXargs)) return true;
-						}
 					} else {
 						parts.push(resolved);
 					}

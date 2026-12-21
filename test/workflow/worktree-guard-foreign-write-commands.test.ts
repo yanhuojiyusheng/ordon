@@ -214,6 +214,9 @@ describe("worktree-guard: eval current-shell state changes", () => {
 			`eval cd "${repo}" && touch PWNED`,
 			`eval "cd \\"${repo}\\"" && touch PWNED`,
 			`eval "$UNKNOWN" && touch PWNED`,
+			`eval $(echo touch "${repo}/src/a.ts")`,
+			`eval "$(echo rm -f "${repo}/src/a.ts")"`,
+			`eval $(printf 'touch %s' "${repo}/src/a.ts")`,
 		];
 		for (const command of blocked) {
 			expect(
@@ -227,6 +230,7 @@ describe("worktree-guard: eval current-shell state changes", () => {
 			`eval cd src && touch a.ts`,
 			`eval "$UNKNOWN" && ls`,
 			`eval "$(unknown)" && ls`,
+			`eval "$(echo ls)"`,
 			`eval "OUT=dist/a.js"; cp src/a.ts "$OUT"`,
 		];
 		for (const command of allowed) {
