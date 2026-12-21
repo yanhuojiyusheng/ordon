@@ -4210,6 +4210,8 @@ const BIOME_OPTS_WITH_VALUE = new Set([
 	"--reporter-file",
 	"--config-path",
 	"--config-file",
+	"--log-file",
+	"--log-path",
 	"--reason",
 	"--log-level",
 	"--log-kind",
@@ -4372,7 +4374,7 @@ function devToolMutatesForeignPath(
 				const eq = arg.indexOf("=");
 				const name = eq >= 0 ? arg.slice(0, eq) : arg;
 				if (BIOME_WRITE_FLAGS.has(name)) writeMode = true;
-				if (name === "--reporter-file") {
+				if (name === "--reporter-file" || name === "--log-file" || name === "--log-path") {
 					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
 					if (value.consumed) i += 1;
 					if (isForeign(value.resolved)) return true;
