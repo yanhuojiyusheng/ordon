@@ -98,7 +98,9 @@ import { clearTaskVerification, readTaskVerification } from "./verification-stor
 import { formatVerificationBlock } from "./verification.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
+	ignoredArtifacts,
 	isDepartmentWorktree,
+	shouldKeepWorktree,
 	type WorktreeMergeStrategy,
 	worktreeChangeState,
 	worktreePath,
@@ -2799,6 +2801,23 @@ export async function finishWfForHost(
 							ok: false,
 							outcome: entryOutcome,
 							message: `Refused: cannot verify whether workflow "${entry.wfId}" has unmerged changes in worktree ${wt.branch} (git status/HEAD probe failed); the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+						});
+						continue;
+					}
+					// Ignored deliverables are invisible to `git status --porcelain` and never enter a commit: dropping
+					// the worktree here would silently delete them. Keep the scene and direct the operator to merge/cancel.
+					const ignored = ignoredArtifacts(wt.path);
+					if (shouldKeepWorktree(ignored)) {
+						const listed = ignored.ok
+							? ignored.files.length > 0
+								? ` (${ignored.files.slice(0, 5).join(", ")}${ignored.more > 0 ? ` +${ignored.more} more` : ""})`
+								: ""
+							: " (ignored deliverables could not be verified)";
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: entryOutcome,
+							message: `Refused: workflow "${entry.wfId}" has ignored deliverables that never entered a commit${listed} in worktree ${wt.branch}; the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
 						});
 						continue;
 					}
