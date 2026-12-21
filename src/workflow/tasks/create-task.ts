@@ -30,6 +30,7 @@ export interface CreateTaskWorkflowMeta {
 	workflowId: string;
 	workflowNodeId: string;
 	workflowNodeKind: "work" | "eval";
+	requireVerdict?: boolean;
 	excludeTargets?: string[];
 }
 
@@ -531,6 +532,7 @@ export async function createTaskForHost(
 							workflowId: workflowMeta.workflowId,
 							workflowNodeId: workflowMeta.workflowNodeId,
 							workflowNodeKind: workflowMeta.workflowNodeKind,
+							...(workflowMeta.requireVerdict ? { requireVerdict: true } : {}),
 						}
 					: {}),
 			});
@@ -598,6 +600,7 @@ export async function createTaskForHost(
 					workflowId: workflowMeta.workflowId,
 					workflowNodeId: workflowMeta.workflowNodeId,
 					workflowNodeKind: workflowMeta.workflowNodeKind,
+					...(workflowMeta.requireVerdict ? { requireVerdict: true } : {}),
 				}
 			: {}),
 		...(actorGeneration !== undefined ? { actorGeneration } : {}),

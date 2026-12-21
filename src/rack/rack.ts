@@ -1846,6 +1846,7 @@ async function openMemberSession(
 					...(typeof r.worktreeId === "string" && r.worktreeId.trim() ? { worktreeId: r.worktreeId.trim() } : {}),
 					...(r.state ? { state: r.state } : {}),
 					...(r.reportedDone === true ? { reportedDone: true } : {}),
+					...(r.requireVerdict === true ? { requireVerdict: true } : {}),
 					...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
 					...(typeof r.deliverableVersion === "number" && Number.isFinite(r.deliverableVersion)
 						? { deliverableVersion: r.deliverableVersion }

@@ -431,10 +431,11 @@ export function extractDeliverableDecisionBrief(raw: DeliverableInput): Delivera
  */
 export function validateDeliverable(
 	raw: DeliverableInput,
-	options: { version?: number; requireReworkResponse?: boolean; maxChars?: number; inlineMaxChars?: number } = {},
+	options: { version?: number; requireReworkResponse?: boolean; requireVerdict?: boolean; maxChars?: number; inlineMaxChars?: number } = {},
 ): DeliverableValidationResult {
 	const version = Math.max(1, Math.floor(options.version ?? 1));
 	const needsReworkResponse = options.requireReworkResponse ?? version >= 2;
+	const needsVerdict = options.requireVerdict === true;
 	const maxChars = options.maxChars ?? DELIVERABLE_MAX_CHARS;
 	const inlineMaxChars = options.inlineMaxChars ?? DELIVERABLE_INLINE_MAX_CHARS;
 	const fields = normalizeDeliverableFields(raw);
@@ -443,6 +444,12 @@ export function validateDeliverable(
 		return {
 			ok: false,
 			error: 'deliver `verdict` must be "pass" or "fail" (omit when not applicable).',
+		};
+	}
+	if (needsVerdict && fields.verdict === undefined) {
+		return {
+			ok: false,
+			error: 'This evaluation/verdict task requires an explicit `verdict` ("pass" or "fail") in deliver to drive workflow routing.',
 		};
 	}
 	if (!hasVisibleContent(fields.summary)) {

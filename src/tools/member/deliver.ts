@@ -155,6 +155,7 @@ export function createDeliverTool(
 			const checked = validateDeliverable(rawFields, {
 				version: expectedVersion,
 				requireReworkResponse,
+				requireVerdict: matchedTask?.requireVerdict === true,
 			});
 			if (!checked.ok) {
 				return refused(checked.error);

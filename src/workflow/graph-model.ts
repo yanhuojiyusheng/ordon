@@ -576,6 +576,26 @@ export function isVerdictNode(node: Pick<GraphNodeRecord, "kind" | "readOnly"> |
 	return Boolean(node && (node.kind === "run" || (node.kind === "agent" && node.readOnly === true)));
 }
 
+/**
+ * True when an agent workflow node drives conditional (`pass`/`fail`) routing or gates a multi-node/worktree workflow
+ * as a read-only evaluation step, and therefore MUST deliver an explicit structured `verdict: "pass" | "fail"`.
+ * Standalone single-node read-only tasks without outgoing edges or a worktree (e.g. research/investigation) do not
+ * require a pass/fail verdict.
+ */
+export function nodeRequiresExplicitVerdict(
+	wf: Pick<GraphWorkflowRecord, "nodeOrder" | "edges" | "worktreeId">,
+	node: Pick<GraphNodeRecord, "id" | "kind" | "readOnly"> | undefined,
+): boolean {
+	if (!node || node.kind !== "agent") return false;
+	const outs = wf.edges.filter((e) => e.from === node.id);
+	if (outs.some((e) => e.when === "pass" || e.when === "fail")) return true;
+	if (node.readOnly === true) {
+		const isStandaloneReadOnly = wf.nodeOrder.length === 1 && outs.length === 0 && !wf.worktreeId;
+		return !isStandaloneReadOnly;
+	}
+	return false;
+}
+
 export function isWriteNode(node: Pick<GraphNodeRecord, "kind" | "readOnly"> | undefined): boolean {
 	return Boolean(node && node.kind === "agent" && node.readOnly !== true);
 }
@@ -1135,7 +1155,7 @@ export function edgeMatchesOutcome(
 	node: Pick<GraphNodeRecord, "kind" | "verdict">,
 ): boolean {
 	if (edge.when === "always") return true;
-	if (edge.when === "pass") return node.verdict !== "fail";
+	if (edge.when === "pass") return node.verdict === "pass";
 	if (edge.when === "fail") return node.verdict === "fail";
 	return false;
 }

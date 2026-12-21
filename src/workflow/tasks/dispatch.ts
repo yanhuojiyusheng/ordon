@@ -82,6 +82,8 @@ export interface DispatchInsertOptions {
 	workflowNodeId?: string;
 	/** Optional node kind (`"work"` | `"gate"` | `"eval"`) within `workflowId`. */
 	workflowNodeKind?: "work" | "gate" | "eval";
+	/** True when this task drives conditional/gate workflow routing and requires an explicit `deliver({ verdict })`. */
+	requireVerdict?: boolean;
 	/** Caller session generation (member RPC): re-checked against the roster read inside the ledger write. */
 	actorGeneration?: number;
 }
@@ -944,6 +946,7 @@ export async function insertTaskForHost(
 				...(opts.workflowId ? { workflowId: opts.workflowId } : {}),
 				...(opts.workflowNodeId ? { workflowNodeId: opts.workflowNodeId } : {}),
 				...(opts.workflowNodeKind ? { workflowNodeKind: opts.workflowNodeKind } : {}),
+				...(opts.requireVerdict ? { requireVerdict: true } : {}),
 				...(opts.worktreeId ? { worktreeId: opts.worktreeId } : {}),
 				...(opts.worktreeId && host.worktreeOf(opts.worktreeId)?.branch
 					? { worktreeBranch: host.worktreeOf(opts.worktreeId)!.branch }

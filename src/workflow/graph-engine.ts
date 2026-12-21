@@ -46,10 +46,11 @@ import {
 	runIntegrationCandidateChecks,
 } from "./acceptance-runner.js";
 import { deriveTaskTitle, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
-import { type DeliverableVerdict, resolveReviewVerdict } from "./deliverable.js";
+import type { DeliverableVerdict } from "./deliverable.js";
 import {
 	compileWorkflowComponents,
 	edgeMatchesOutcome,
+	nodeRequiresExplicitVerdict,
 	validateNodeId,
 	type CompiledComponent,
 	type GraphEdge,
@@ -173,6 +174,7 @@ export interface WorkflowEngineHooks {
 		workflowId: string;
 		workflowNodeId: string;
 		workflowNodeKind: "work" | "eval";
+		requireVerdict?: boolean;
 		excludeTargets?: string[];
 	}): Promise<TalkResult>;
 	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
@@ -1264,7 +1266,8 @@ async function dispatchAgent(
 			if (subjectBlock) parts.push(subjectBlock);
 		}
 		if (node.context) parts.push(node.context);
-		const goal = node.readOnly
+		const requireVerdict = nodeRequiresExplicitVerdict(refreshedWf, node);
+		const goal = requireVerdict
 			? `${node.goal ?? ""}\n\nFinish with deliver({ verdict: "pass" | "fail" }) and concise evidence.`.trim()
 			: (node.goal ?? "");
 		const res = await hooks.dispatchWorkflowTask({
@@ -1284,6 +1287,7 @@ async function dispatchAgent(
 			workflowId: wf.id,
 			workflowNodeId: node.id,
 			workflowNodeKind: node.readOnly ? "eval" : "work",
+			...(requireVerdict ? { requireVerdict: true } : {}),
 			...(excludeTargets.length ? { excludeTargets } : {}),
 		});
 		const bound = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
@@ -1686,20 +1690,29 @@ export function onWorkflowTaskDeliveredForHost(
 		markDirty();
 		if (node.state !== "running") return "refreshed" as const;
 		let failReason: string | undefined;
-		if (node.readOnly) {
-			const status = resolveReviewVerdict(input.body || input.summary, input.explicitVerdict);
-			const passed =
-				input.explicitVerdict !== undefined
-					? input.explicitVerdict === "pass"
-					: status !== "changes_required" && status !== "gaps_found";
-			node.verdict = passed ? "pass" : "fail";
+		const needsVerdict = nodeRequiresExplicitVerdict(wf, node);
+		if (needsVerdict) {
+			if (input.explicitVerdict === undefined) {
+				const reason = `Node "${node.id}" drives conditional/gate workflow routing and completed without an explicit deliver({ verdict: "pass" | "fail" }).`;
+				node.state = "blocked";
+				node.blockReason = reason;
+				fx.blocked.push({ nodeId: node.id, reason });
+				advanceInLock(ctx, wf, fx);
+				return "routed" as const;
+			}
+			const passed = input.explicitVerdict === "pass";
+			node.verdict = input.explicitVerdict;
 			node.state = passed ? "passed" : "failed";
 			if (!passed) {
 				failReason = `Evaluation by ${input.senderLabel} returned fail: ${clipText(redactCommandSecrets(input.summary || input.body), 420, "…")}`;
 			}
 		} else {
-			if (input.explicitVerdict) node.verdict = input.explicitVerdict;
-			node.state = "done";
+			if (input.explicitVerdict) {
+				node.verdict = input.explicitVerdict;
+				node.state = node.readOnly ? (input.explicitVerdict === "pass" ? "passed" : "failed") : "done";
+			} else {
+				node.state = "done";
+			}
 		}
 		routeCompletion(ctx, wf, node, fx, failReason);
 		advanceInLock(ctx, wf, fx);
@@ -1809,10 +1822,18 @@ export function onWorkflowTaskSettledForHost(
 					skipOutgoing(wf, node.id);
 					dirty = true;
 				} else if (outcome === "done" && node.state === "running") {
-					// Step auto-closed without a separate deliver RPC (e.g. read-only explorer/reviewer text-only turn).
-					if (node.readOnly) {
-						node.verdict ??= "pass";
-						node.state = node.verdict === "fail" ? "failed" : "passed";
+					// Step settled without a separate deliver RPC: fail closed on verdict nodes instead of silently assuming pass.
+					if (nodeRequiresExplicitVerdict(wf, node) && node.verdict === undefined) {
+						const reason = `Node "${node.id}" drives conditional/gate workflow routing and settled without an explicit deliver({ verdict: "pass" | "fail" }).`;
+						node.state = "blocked";
+						node.blockReason = reason;
+						node.updatedAt = ctx.now;
+						fx.blocked.push({ nodeId: node.id, reason });
+						dirty = true;
+						continue;
+					}
+					if (node.verdict) {
+						node.state = node.readOnly ? (node.verdict === "fail" ? "failed" : "passed") : "done";
 					} else {
 						node.state = "done";
 					}

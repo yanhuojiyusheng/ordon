@@ -569,6 +569,7 @@ export function enqueueWaitingPoolTaskForHost(
 		workflowId?: string;
 		workflowNodeId?: string;
 		workflowNodeKind?: "work" | "gate" | "eval";
+		requireVerdict?: boolean;
 	},
 ): TalkResult {
 	const taskId = assertSafeName(input.taskId ?? makeTaskId(), "task id");
@@ -626,6 +627,7 @@ export function enqueueWaitingPoolTaskForHost(
 		...(input.workflowId ? { workflowId: input.workflowId } : {}),
 		...(input.workflowNodeId ? { workflowNodeId: input.workflowNodeId } : {}),
 		...(input.workflowNodeKind ? { workflowNodeKind: input.workflowNodeKind } : {}),
+		...(input.requireVerdict ? { requireVerdict: true } : {}),
 	};
 
 	let queuePos = 1;

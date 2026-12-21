@@ -34,6 +34,8 @@ import {
 	type DeliverableVerdict,
 	type ReviewVerdictStatus,
 } from "../deliverable.js";
+import { nodeRequiresExplicitVerdict } from "../graph-model.js";
+import { ownWorkflow, readWorkflowLedger } from "../graph-store.js";
 import type { NotificationGuard, QueuedFollowUp } from "../followup-batch.js";
 import {
 	extractExplorerFindingsEvidence,
@@ -563,12 +565,24 @@ export function deliverReportForHost(
 						// A rework submission is decided by the **commit history** (or an already-reported `pending_review` row), never by the allocated number:
 						// a leftover file from an interrupted attempt can push a first-ever submission to v2, which must not be mistaken for a second round that owes a `reworkResponse`,
 						// while a task already reported done into `pending_review` must not be overwritten without an explicit `reworkResponse`.
+						let requireVerdict = rec.requireVerdict === true;
+						if (!requireVerdict && rec.workflowId && rec.workflowNodeId) {
+							const liveWf = ownWorkflow(readWorkflowLedger(host.paths), rec.workflowId);
+							const liveNode =
+								liveWf && Object.prototype.hasOwnProperty.call(liveWf.nodes, rec.workflowNodeId)
+									? liveWf.nodes[rec.workflowNodeId]
+									: undefined;
+							if (liveWf && liveNode && nodeRequiresExplicitVerdict(liveWf, liveNode)) {
+								requireVerdict = true;
+							}
+						}
 						const recheck = validateDeliverable(deliverable.fields, {
 							version: delVersion,
 							requireReworkResponse:
 								committedVersion >= 1 ||
 								(rec.reworkCount ?? 0) > 0 ||
 								(rec.state === "pending_review" && rec.reportedDone === true),
+							requireVerdict,
 						});
 						if (!recheck.ok) {
 							const staleExpected = deliverable.expectedVersion !== undefined && deliverable.expectedVersion !== delVersion;

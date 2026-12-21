@@ -73,6 +73,7 @@ export interface MemberActiveTaskRef {
 	taskId: string;
 	state?: string;
 	reportedDone?: boolean;
+	requireVerdict?: boolean;
 	reworkCount?: number;
 	deliverableVersion?: number;
 	plan?: TaskPlanSnapshot;
