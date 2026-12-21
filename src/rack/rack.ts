@@ -185,6 +185,7 @@ import {
 } from "./member-tasks.ts";
 import {
 	BILI_TOOL_NAMES,
+	boundToolStartArgs,
 	checkMemberWait,
 	checkPostDoneToolCall,
 	checkReadOnlyRoleToolCall,
@@ -216,6 +217,7 @@ import {
 	normalizeMemberCompaction,
 	resolveStewardRoot,
 	sliceInflightAnswers,
+	summarizeToolStartArgs,
 	type SlicedPromptAnswer,
 	waitBarrierBgTasks,
 	waitBarrierTasks,
@@ -791,7 +793,27 @@ function getSharedModelRuntime(agentDir: string): Promise<ModelRuntimeType> {
 function send(message: unknown): boolean {
 	if (inputClosed) return false;
 	try {
-		const handedOver = rawStdoutWrite(`${JSON.stringify(message)}\n`);
+		let line = JSON.stringify(message);
+		if (line.length > MAX_PROTOCOL_FRAME_CHARS) {
+			// Defensive fallback: a `tool_start` frame must never be written past the host's single-frame cap (that would be
+			// classified as a protocol violation and kill this rack, taking every other member session down with it).
+			const record = message as { type?: unknown; event?: Record<string, unknown> } | undefined;
+			if (record?.type === "event" && record.event?.kind === "tool_start") {
+				line = JSON.stringify({
+					...(record as Record<string, unknown>),
+					event: { ...record.event, args: summarizeToolStartArgs(record.event.args) },
+				});
+				if (line.length > MAX_PROTOCOL_FRAME_CHARS) {
+					const compactEvent: Record<string, unknown> = {
+						...record.event,
+						tool: typeof record.event.tool === "string" ? record.event.tool.slice(0, 64) : "?",
+					};
+					delete compactEvent.args;
+					line = JSON.stringify({ ...(record as Record<string, unknown>), event: compactEvent });
+				}
+			}
+		}
+		const handedOver = rawStdoutWrite(`${line}\n`);
 		return handedOver || !(process.stdout.destroyed || process.stdout.writableEnded);
 	} catch {
 		return false;
@@ -1023,7 +1045,7 @@ function forwardEvent(name: string, event: unknown, generation = 1): void {
 		send({
 			type: "event",
 			name,
-			event: stamp({ kind: "tool_start", tool: String(record.toolName ?? "?"), args: record.args }),
+			event: stamp({ kind: "tool_start", tool: String(record.toolName ?? "?"), args: boundToolStartArgs(record.args) }),
 		});
 		return;
 	}

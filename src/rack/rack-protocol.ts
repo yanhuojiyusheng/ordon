@@ -31,6 +31,204 @@ import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from
 export const MAX_PROTOCOL_FRAME_CHARS = 8 * 1024 * 1024;
 
 /**
+ * Serialized-size budget for the `args` payload of an outbound `tool_start` event.
+ *
+ * The foreground only derives a short human summary from `args` (`describeToolForTimeout` / `describeTool`), so forwarding a
+ * multi-megabyte `write.content` verbatim buys nothing and used to push a single legitimate frame past
+ * `MAX_PROTOCOL_FRAME_CHARS`: the host then treated it as a protocol violation and killed the whole rack process, losing every
+ * other member session hosted there. Bounding `args` far below the frame cap keeps such tool calls harmless while preserving
+ * the readable summary fields (path, command, pattern, …).
+ */
+export const MAX_TOOL_START_ARGS_CHARS = 16 * 1024;
+const TOOL_START_ARGS_MAX_STRING_CHARS = 1024;
+const TOOL_START_ARGS_MAX_KEYS = 32;
+const TOOL_START_ARGS_MAX_ITEMS = 32;
+const TOOL_START_ARGS_MAX_DEPTH = 4;
+const TOOL_START_ARGS_MAX_KEY_CHARS = 128;
+const TOOL_START_ARGS_SUMMARY_MAX_STRING_CHARS = 256;
+/** Argument keys the foreground uses to render a readable tool summary; kept when the payload degrades to a compact summary. */
+const TOOL_START_ARGS_SUMMARY_KEYS = [
+	"command",
+	"cmd",
+	"path",
+	"file",
+	"file_path",
+	"filePath",
+	"pattern",
+	"query",
+	"glob",
+	"code",
+	"wfId",
+	"nodeId",
+	"target",
+	"name",
+	"goal",
+	"context",
+	"taskId",
+	"task",
+	"text",
+	"summary",
+	"action",
+	"mode",
+	"outcome",
+	"url",
+	"section",
+	"verify",
+] as const;
+
+function clipToolStartString(value: string, maxChars: number): string {
+	if (value.length <= maxChars) return value;
+	return `${value.slice(0, maxChars)}…[truncated ${value.length - maxChars} chars]`;
+}
+
+interface ToolStartSanitizeState {
+	changed: boolean;
+}
+
+function sanitizeToolStartValue(
+	value: unknown,
+	depth: number,
+	seen: WeakSet<object>,
+	state: ToolStartSanitizeState,
+): unknown {
+	if (typeof value === "string") {
+		if (value.length <= TOOL_START_ARGS_MAX_STRING_CHARS) return value;
+		state.changed = true;
+		return clipToolStartString(value, TOOL_START_ARGS_MAX_STRING_CHARS);
+	}
+	if (value === null || typeof value === "boolean") return value;
+	if (typeof value === "number") {
+		if (Number.isFinite(value)) return value;
+		state.changed = true;
+		return String(value);
+	}
+	if (typeof value === "bigint") {
+		state.changed = true;
+		return clipToolStartString(value.toString(), TOOL_START_ARGS_MAX_STRING_CHARS);
+	}
+	if (typeof value !== "object") {
+		if (typeof value === "undefined") return undefined;
+		state.changed = true;
+		return clipToolStartString(String(value), TOOL_START_ARGS_MAX_STRING_CHARS);
+	}
+	if (value instanceof Date) return value;
+	if (seen.has(value)) {
+		state.changed = true;
+		return "[Circular]";
+	}
+	if (depth >= TOOL_START_ARGS_MAX_DEPTH) {
+		state.changed = true;
+		return "[Truncated: depth limit]";
+	}
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) {
+			const out: unknown[] = [];
+			const limit = Math.min(value.length, TOOL_START_ARGS_MAX_ITEMS);
+			for (let index = 0; index < limit; index += 1) {
+				const item = sanitizeToolStartValue(value[index], depth + 1, seen, state);
+				out.push(item === undefined ? null : item);
+			}
+			if (value.length > limit) {
+				state.changed = true;
+				out.push(`…[truncated ${value.length - limit} items]`);
+			}
+			return out;
+		}
+		let keys: string[];
+		try {
+			keys = Object.keys(value as Record<string, unknown>);
+		} catch {
+			state.changed = true;
+			return "[Unserializable]";
+		}
+		const truncatedKeys = keys.length > TOOL_START_ARGS_MAX_KEYS;
+		if (truncatedKeys) {
+			state.changed = true;
+			keys = keys.slice(0, TOOL_START_ARGS_MAX_KEYS);
+		}
+		const out: Record<string, unknown> = {};
+		for (const key of keys) {
+			let safeKey = key;
+			if (key.length > TOOL_START_ARGS_MAX_KEY_CHARS) {
+				safeKey = `${key.slice(0, TOOL_START_ARGS_MAX_KEY_CHARS)}…`;
+				state.changed = true;
+			}
+			let property: unknown;
+			try {
+				property = (value as Record<string, unknown>)[key];
+			} catch {
+				state.changed = true;
+				property = "[Unreadable]";
+			}
+			const sanitized = sanitizeToolStartValue(property, depth + 1, seen, state);
+			if (sanitized !== undefined) out[safeKey] = sanitized;
+		}
+		if (truncatedKeys) out["…truncated keys"] = true;
+		return out;
+	} finally {
+		seen.delete(value);
+	}
+}
+
+function serializedToolStartChars(value: unknown): number {
+	try {
+		const text = JSON.stringify(value);
+		return typeof text === "string" ? text.length : 0;
+	} catch {
+		return Number.POSITIVE_INFINITY;
+	}
+}
+
+/** Compact readable summary used when a full tool argument payload cannot fit its budget. */
+export function summarizeToolStartArgs(args: unknown): unknown {
+	const summary: Record<string, unknown> = {};
+	if (args && typeof args === "object" && !Array.isArray(args)) {
+		for (const key of TOOL_START_ARGS_SUMMARY_KEYS) {
+			let value: unknown;
+			try {
+				value = (args as Record<string, unknown>)[key];
+			} catch {
+				continue;
+			}
+			if (typeof value === "string" && value.trim()) {
+				summary[key] = clipToolStartString(value.trim(), TOOL_START_ARGS_SUMMARY_MAX_STRING_CHARS);
+			} else if (typeof value === "number" && Number.isFinite(value)) {
+				summary[key] = value;
+			} else if (typeof value === "boolean") {
+				summary[key] = value;
+			}
+		}
+	} else if (typeof args === "string" && args.trim()) {
+		summary.text = clipToolStartString(args.trim(), TOOL_START_ARGS_SUMMARY_MAX_STRING_CHARS);
+	} else if (Array.isArray(args)) {
+		summary.summary = `[array ${args.length} items]`;
+	} else if (args !== undefined && args !== null) {
+		summary.summary = `[${typeof args}]`;
+	}
+	summary.truncated = true;
+	return summary;
+}
+
+/**
+ * Bound a `tool_start` event's `args` so its serialized frame always stays far below `MAX_PROTOCOL_FRAME_CHARS`.
+ *
+ * Normal small tool arguments are returned untouched (same reference, no rewriting). Large strings, long arrays, wide objects,
+ * deep nesting and circular references are sanitized; if the sanitized payload still exceeds the budget it degrades to a
+ * compact summary that keeps the readable fields the foreground uses for its tool description.
+ */
+export function boundToolStartArgs(args: unknown): unknown {
+	if (args === undefined) return undefined;
+	const state: ToolStartSanitizeState = { changed: false };
+	const sanitized = sanitizeToolStartValue(args, 0, new WeakSet<object>(), state);
+	if (!state.changed && serializedToolStartChars(sanitized) <= MAX_TOOL_START_ARGS_CHARS) return args;
+	if (serializedToolStartChars(sanitized) <= MAX_TOOL_START_ARGS_CHARS) return sanitized;
+	const summary = summarizeToolStartArgs(args);
+	if (serializedToolStartChars(summary) <= MAX_TOOL_START_ARGS_CHARS) return summary;
+	return { truncated: true };
+}
+
+/**
  * Derive the member-side `.pi/steward` path from the spawn frame (the root `get_task` reads the ledger from).
  *
  * Prefer the `stewardRoot` the foreground explicitly sends; when missing, infer from the **layout shape** of `sessionFile` only,
