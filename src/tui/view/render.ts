@@ -959,7 +959,7 @@ function drawListMode(
 		const leftW = Math.max(1, w - rightW);
 
 		const tempTag = member.temporary ? pickLang(lang, { en: "[temp] ", zh: "[临时] " }) : "";
-		const prefix = `${selected ? ">" : " "}${icon} ${tempTag}${member.codename}·${roleLabel(member.role, lang)} ${deptTag} ${member.currentTool ?? latestMemberLine(member) ?? stVis.label}`;
+		const prefix = `${selected ? ">" : " "}${icon} ${tempTag}${member.codename}·${roleLabel(member.role, lang)} ${deptTag} ${member.currentTool || latestMemberLine(member) || stVis.label}`;
 		const leftStyle = selected
 			? palette.deptStyle(colorKey, allDeptNames, { bold: true, inverse: true })
 			: stVis.style;
