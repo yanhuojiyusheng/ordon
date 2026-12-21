@@ -85,12 +85,11 @@ export function describeTool(tool: string, args: unknown): string {
 			const name = pick("name");
 			const body = pick("goal");
 			const nodes = a.nodes && typeof a.nodes === "object" ? Object.keys(a.nodes as Record<string, unknown>).length : 0;
-			const items = Array.isArray(a.items) ? a.items.length : 0;
 			detail = [
 				wfId ? `rework ${wfId}` : undefined,
 				target ? `→ ${target}` : undefined,
 				name,
-				items > 0 ? `${items} items` : nodes > 0 ? `${nodes} nodes` : undefined,
+				nodes > 0 ? `${nodes} nodes` : undefined,
 				body,
 			]
 				.filter(Boolean)

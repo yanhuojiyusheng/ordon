@@ -345,15 +345,16 @@ describe("unified v3 workflow engine E2E", () => {
 		expect(h.bossMessages.some((m) => m.includes(`[WF COMPLETED] ${wfId}`))).toBe(true);
 	});
 
-	it("splits disjoint components and parallel items into independent pipelines that return immediately", async () => {
+	it("splits disjoint components into independent pipelines with component-level single shortcuts, distinct names, and immediate return", async () => {
 		const h = makeHarness("steward-v3-disjoint-", [
 			{ name: "r1", codename: "Chen", role: "reviewer" },
 			{ name: "r2", codename: "Lin", role: "reviewer" },
 		]);
 
 		const created = await h.rt.createWf("boss", {
+			name: "Wave",
 			nodes: {
-				fast: { target: "r1", goal: "Quick read-only check" },
+				fast: { target: "r1", goal: "Quick read-only check", title: "Fast probe" },
 				slow: { target: "r2", goal: "Slow read-only check" },
 			},
 			edges: [],
@@ -362,9 +363,19 @@ describe("unified v3 workflow engine E2E", () => {
 		expect(created.wfIds).toHaveLength(2);
 		const [fastWfId, slowWfId] = created.wfIds!;
 
+		// Isolated 1-node agent components automatically inherit isSingleShortcut and distinct derived names!
+		const fastRec = readWorkflowLedger(h.paths).workflows[fastWfId!]!;
+		const slowRec = readWorkflowLedger(h.paths).workflows[slowWfId!]!;
+		expect(fastRec.isSingleShortcut).toBe(true);
+		expect(slowRec.isSingleShortcut).toBe(true);
+		expect(fastRec.name).toBe("Wave · Fast probe");
+		expect(slowRec.name).toBe("Wave · slow");
+		expect(created.message).toContain(`- Created ${fastWfId}`);
+		expect(created.message).toContain(`- Created ${slowWfId}`);
+
 		await h.waitForMemberRunning("r1");
 		await h.waitForMemberRunning("r2");
-		const fastTaskId = readWorkflowLedger(h.paths).workflows[fastWfId!]!.nodes.fast!.taskId!;
+		const fastTaskId = fastRec.nodes.fast!.taskId!;
 		h.deliverAs("r1", fastTaskId, "Fast done", { verdict: "pass" });
 
 		// Fast workflow completes and notifies Boss immediately while slow is STILL running!
@@ -476,6 +487,17 @@ describe("unified v3 workflow engine E2E", () => {
 		expect(updAfter.ok).toBe(false);
 		expect(updAfter.message).toContain(`create_wf({ wfId: "${wfId}"`);
 
+		// Multi-component graph on rework wfId -> refused!
+		const multiRework = await h.rt.createWf("boss", {
+			wfId,
+			nodes: {
+				a: { target: "w1", goal: "Rework A" },
+				b: { target: "w1", goal: "Rework B" },
+			},
+		});
+		expect(multiRework.ok).toBe(false);
+		expect(multiRework.message).toContain("single connected pipeline");
+
 		// Start round 2 on the SAME wfId -> reuses exact same wt/<wfId> with round 1's changes intact!
 		const r2 = await h.rt.createWf("boss", {
 			wfId,
@@ -539,12 +561,12 @@ describe("unified v3 workflow engine E2E", () => {
 		const cancelSub = await h.rt.finishWf("boss", { wfId: failWfId, outcome: "cancelled" });
 		expect(cancelSub.ok, cancelSub.message).toBe(true);
 
-		// Batch merge conflict rollback isolation: create two workflows touching different vs conflicting lines
+		// Batch merge conflict rollback isolation: create two disconnected workflows touching different vs conflicting lines
 		const batch = await h.rt.createWf("boss", {
-			items: [
-				{ target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
-				{ target: "w2", goal: "Edit b.ts", writeScope: ["b.ts"] },
-			],
+			nodes: {
+				a: { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] },
+				b: { target: "w2", goal: "Edit b.ts", writeScope: ["b.ts"] },
+			},
 		});
 		expect(batch.ok, batch.message).toBe(true);
 		const [wf1, wf2] = batch.wfIds!;
@@ -558,10 +580,10 @@ describe("unified v3 workflow engine E2E", () => {
 		git(h.dir, ["add", "a.ts"]);
 		git(h.dir, ["commit", "-m", "master conflict"]);
 
-		h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[wf1!]!.nodes.step!.taskId!, "Conflicting edit", {
+		h.deliverAs("w1", readWorkflowLedger(h.paths).workflows[wf1!]!.nodes.a!.taskId!, "Conflicting edit", {
 			onBeforeDeliver: () => writeFileSync(join(wt1, "a.ts"), "export const a = 888; // wt1\n"),
 		});
-		h.deliverAs("w2", readWorkflowLedger(h.paths).workflows[wf2!]!.nodes.step!.taskId!, "Clean edit", {
+		h.deliverAs("w2", readWorkflowLedger(h.paths).workflows[wf2!]!.nodes.b!.taskId!, "Clean edit", {
 			onBeforeDeliver: () => writeFileSync(join(wt2, "b.ts"), "export const b = 333;\n"),
 		});
 		await waitFor(

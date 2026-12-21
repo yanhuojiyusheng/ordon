@@ -2,7 +2,7 @@
  * Unified v3 Workflow Execution Engine (`create_wf`, `update_wf`, `finish_wf`, `get_wf`).
  *
  * Every unit of delegated work is a one-shot directed pipeline (`wf-*`) owned by Boss or a sitting Manager:
- * - Single shortcut (`target + goal`), flat parallel batch (`items`), and multi-step graphs (`nodes + edges`)
+ * - Single-node shortcuts (`{ target, goal, ... }`) and multi-step/parallel graphs (`{ nodes, edges?, output? }`)
  *   all execute on this single engine.
  * - Disjoint connected components compile into independent `wf-*` pipelines that return immediately without
  *   waiting on slower siblings.
@@ -2061,49 +2061,7 @@ export async function createWfForHost(
 		return { ok: false, message: "The team is paused; call resume (or /steward resume) before creating workflows." };
 	}
 
-	// 2) Parallel 1-node batch (`create_wf({ items: [...] })`)
-	if (req.mode === "batch") {
-		const createdIds: string[] = [];
-		const lines: string[] = [];
-		const errors: string[] = [];
-		for (let i = 0; i < req.items.length; i += 1) {
-			const item = req.items[i]!;
-			const sub = await createWfForHost(host, hooks, actor, {
-				target: item.target,
-				...(item.goal ? { goal: item.goal } : {}),
-				...(item.files ? { files: item.files } : {}),
-				...(item.writeScope ? { writeScope: item.writeScope } : {}),
-				...(item.readOnly ? { readOnly: true } : {}),
-				...(item.parentWfId ?? req.parentWfId ? { parentWfId: item.parentWfId ?? req.parentWfId } : {}),
-				options: {
-					...(item.title ? { title: item.title } : {}),
-					...(item.context ? { context: item.context } : {}),
-					...(item.isolate !== undefined ? { isolate: item.isolate } : {}),
-					...(item.contextMode ? { contextMode: item.contextMode } : {}),
-					...(item.independent ? { independent: true } : {}),
-					...(item.overrideManager ? { overrideManager: true } : {}),
-				},
-			});
-			if (sub.ok && sub.wfId) {
-				createdIds.push(sub.wfId);
-				lines.push(`- ${sub.wfId}: ${sub.message}`);
-			} else {
-				errors.push(`items[${i}] (${item.target}): ${sub.message}`);
-			}
-		}
-		if (createdIds.length === 0) {
-			return { ok: false, message: `Batch create_wf failed:\n${errors.join("\n")}` };
-		}
-		const errBlock = errors.length > 0 ? `\nFailed (${errors.length}):\n${errors.map((e) => `- ${e}`).join("\n")}` : "";
-		return {
-			ok: errors.length === 0,
-			wfId: createdIds[0],
-			wfIds: createdIds,
-			message: `Launched ${createdIds.length} independent workflow(s):\n${lines.join("\n")}${errBlock}`,
-		};
-	}
-
-	// 3) Graph mode (covers single shortcut, multi-step graph, disconnected components, and same-wfId rework round N+1!)
+	// 2) Graph mode (covers 1-node shortcut, parallel disconnected nodes/subgraphs, multi-step pipelines, and same-wfId rework round N+1!)
 	const canon = canonicalizeNodes(team, actor, scope.ownerDepartment, req.nodes, req.overrideManager === true);
 	if (!canon.ok) return { ok: false, message: `Refused: ${canon.message}` };
 
@@ -2129,15 +2087,19 @@ export async function createWfForHost(
 		return { ok: false, message: `Refused: ${(error as Error).message}` };
 	}
 
-	// 3a) Rework round N+1 on an existing wfId!
+	// 2a) Rework round N+1 on an existing wfId!
 	if (req.wfId) {
 		if (components.length !== 1) {
 			return {
 				ok: false,
-				message: `Refused: rework on existing wfId "${req.wfId}" must be a single connected pipeline (got ${components.length} disconnected components).`,
+				message: `Refused: rework on existing wfId "${req.wfId}" must be a single connected pipeline bound to its worktree (got ${components.length} disconnected components); omit wfId to launch new parallel workflows.`,
 			};
 		}
 		const component = components[0]!;
+		const compIsSingle =
+			component.nodeOrder.length === 1 &&
+			component.edges.length === 0 &&
+			component.nodes[component.nodeOrder[0]!]?.kind === "agent";
 		const existing = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		if (!existing) {
 			const archived = wfHistoryMap.get(req.wfId);
@@ -2201,7 +2163,7 @@ export async function createWfForHost(
 			wf.edgeSeq = component.edgeSeq;
 			wf.entryNodes = [...component.entryNodes];
 			wf.outputNodes = [...component.outputNodes];
-			wf.isSingleShortcut = req.isSingleShortcut === true;
+			wf.isSingleShortcut = compIsSingle;
 			wf.status = "running";
 			wf.roundStartedAt = now;
 			wf.updatedAt = now;
@@ -2216,7 +2178,7 @@ export async function createWfForHost(
 		const fxOut = await executeEffects(host, hooks, req.wfId, fx, { inline: true });
 		const snap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
-		const body = snap ? renderGraph(host, snap, req.isSingleShortcut === true) : `Workflow ${req.wfId} completed immediately.`;
+		const body = snap ? renderGraph(host, snap, compIsSingle) : `Workflow ${req.wfId} completed immediately.`;
 		return {
 			ok: true,
 			wfId: req.wfId,
@@ -2254,24 +2216,34 @@ export async function createWfForHost(
 	const renderedParts: string[] = [];
 	const allWarnings: string[] = [];
 	const allParallelNotes: string[] = [];
+	let allSingleReceipts = true;
 	const ctx: EngineCtx = { host, wfHistoryMap, taskHistoryMap, now };
 
 	for (let i = 0; i < components.length; i += 1) {
 		const comp = components[i]!;
 		const wfId = componentWfIds[i]!;
-		const compName = req.name
-			? clipText(
-					redactCommandSecrets(components.length > 1 ? `${req.name} (${i + 1}/${components.length})` : req.name),
-					MAX_WORKFLOW_NAME_CHARS,
-					"…",
-				)
+		const compIsSingle =
+			comp.nodeOrder.length === 1 &&
+			comp.edges.length === 0 &&
+			comp.nodes[comp.nodeOrder[0]!]?.kind === "agent";
+		const entryId = comp.entryNodes[0] ?? comp.nodeOrder[0];
+		const entryTitle = entryId ? comp.nodes[entryId]?.title?.trim() || undefined : undefined;
+		let rawCompName: string | undefined;
+		if (components.length === 1) {
+			rawCompName = req.name ?? entryTitle;
+		} else {
+			const label = entryTitle ?? entryId;
+			rawCompName = req.name && label ? `${req.name} · ${label}` : (req.name ?? label);
+		}
+		const compName = rawCompName
+			? clipText(redactCommandSecrets(rawCompName), MAX_WORKFLOW_NAME_CHARS, "…")
 			: undefined;
 		const wf = makeFreshWorkflowRecord(wfId, comp, {
 			...(compName ? { name: compName } : {}),
 			owner: scope.owner,
 			ownerDepartment: scope.ownerDepartment,
 			...(explicitParentWfId ? { parentWfId: explicitParentWfId } : {}),
-			isSingleShortcut: req.isSingleShortcut === true && components.length === 1,
+			isSingleShortcut: compIsSingle,
 			now,
 		});
 		const fx = newEffects();
@@ -2286,19 +2258,21 @@ export async function createWfForHost(
 		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
 		const snap = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 		createdIds.push(wfId);
-		if (req.isSingleShortcut && components.length === 1) {
+		if (compIsSingle) {
 			const onlyRecord = snap ?? wf;
 			const only = ownNode(onlyRecord, onlyRecord.nodeOrder[0]!)!;
 			const who = only.assignedMember ? host.codenameOf(only.assignedMember) : (only.target ?? "?");
+			const labelPart = components.length > 1 && onlyRecord.name ? ` (${onlyRecord.name})` : "";
 			renderedParts.push(
 				[
-					`Created ${wfId} -> ${who}${only.readOnly ? " (read-only)" : ""}${snap?.worktreeId ? ` [wt:${snap.worktreeId}]` : ""}.`,
+					`Created ${wfId}${labelPart} -> ${who}${only.readOnly ? " (read-only)" : ""}${snap?.worktreeId ? ` [wt:${snap.worktreeId}]` : ""}.`,
 					...fxOut.notes,
 				]
 					.filter(Boolean)
 					.join("\n"),
 			);
 		} else {
+			allSingleReceipts = false;
 			renderedParts.push(
 				[
 					snap ? renderGraph(host, snap) : `[${wfId}] completed immediately`,
@@ -2320,7 +2294,9 @@ export async function createWfForHost(
 		message:
 			createdIds.length === 1
 				? renderedParts[0]!
-				: `Created ${createdIds.length} independent workflow pipeline(s) (${createdIds.join(", ")}):\n\n${renderedParts.join("\n\n")}`,
+				: allSingleReceipts
+					? `Created ${createdIds.length} independent workflow pipeline(s) (${createdIds.join(", ")}):\n${renderedParts.map((p) => `- ${p}`).join("\n")}`
+					: `Created ${createdIds.length} independent workflow pipeline(s) (${createdIds.join(", ")}):\n\n${renderedParts.join("\n\n")}`,
 	};
 }
 

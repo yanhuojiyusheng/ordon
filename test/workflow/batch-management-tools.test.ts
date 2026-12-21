@@ -94,27 +94,27 @@ it("batch create_wf (boss): dispatches multiple workflows in parallel, isolates 
 		const tool = createCreateWfTool(() => rt);
 		const ctx = {} as Parameters<typeof tool.execute>[4];
 
-		// Input guardrails: mixing items + single fields or empty items must fail.
+		// Input guardrails: mixing single fields + nodes or empty nodes must fail.
 		const mixed = await tool.execute(
 			"ct-mix",
-			{ target: "bai", goal: "x", items: [{ target: "yan", goal: "y" }] },
+			{ target: "bai", goal: "x", nodes: { y: { target: "yan", goal: "y" } } },
 			undefined,
 			undefined,
 			ctx,
 		);
 		expect(mixed.isError).toBe(true);
 
-		const empty = await tool.execute("ct-empty", { items: [] }, undefined, undefined, ctx);
+		const empty = await tool.execute("ct-empty", { nodes: {} }, undefined, undefined, ctx);
 		expect(empty.isError).toBe(true);
 
-		// Cross-level skip to eng-dev inside a batch is refused cleanly without mutating valid siblings.
+		// Cross-level skip to eng-dev inside a multi-node graph is refused cleanly without mutating valid siblings.
 		const blocked = await tool.execute(
 			"ct-blocked",
 			{
-				items: [
-					{ target: "bai", goal: "Fix approval parser", files: ["a.ts"], readOnly: true },
-					{ target: "eng-dev", goal: "Skip-level forbidden task" },
-				],
+				nodes: {
+					a: { target: "bai", goal: "Fix approval parser", files: ["a.ts"], readOnly: true },
+					b: { target: "eng-dev", goal: "Skip-level forbidden task" },
+				},
 			},
 			undefined,
 			undefined,
@@ -123,14 +123,14 @@ it("batch create_wf (boss): dispatches multiple workflows in parallel, isolates 
 		expect(blocked.isError).toBe(true);
 		expect(textOf(blocked)).toContain("Ada(eng-lead)");
 
-		// Clean all-succeed batch launches 2 independent workflows with wfIds.
+		// Clean disconnected nodes launch 2 independent workflows with wfIds.
 		const okBatch = await tool.execute(
 			"ct-ok",
 			{
-				items: [
-					{ target: "bai", goal: "Second check", readOnly: true },
-					{ target: "eng-lead", goal: "Coordinate eng", readOnly: true },
-				],
+				nodes: {
+					check: { target: "bai", goal: "Second check", readOnly: true },
+					coord: { target: "eng-lead", goal: "Coordinate eng", readOnly: true },
+				},
 			},
 			undefined,
 			undefined,
@@ -425,10 +425,10 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		const initRes = await mgrWt.execute("m-init", { action: "init" }, undefined, undefined, ctx);
 		expect(initRes.isError).not.toBe(true);
 
-		// 2) Manager batch-dispatches w1 & w2 (unauthorized cross-branch qa1 is refused upfront).
+		// 2) Manager parallel-dispatches w1 & w2 via disconnected nodes (unauthorized cross-branch qa1 is refused upfront).
 		const badCross = await mgrCreate.execute(
 			"m-ct-cross",
-			{ items: [{ target: "qa1", goal: "Cross-branch forbidden" }] },
+			{ nodes: { cross: { target: "qa1", goal: "Cross-branch forbidden" } } },
 			undefined,
 			undefined,
 			ctx,
@@ -438,10 +438,10 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		const batchDispatch = await mgrCreate.execute(
 			"m-ct-batch",
 			{
-				items: [
-					{ target: "w1", goal: "Edit a.ts in eng" },
-					{ target: "w2", goal: "Edit b.ts in eng" },
-				],
+				nodes: {
+					a: { target: "w1", goal: "Edit a.ts in eng" },
+					b: { target: "w2", goal: "Edit b.ts in eng" },
+				},
 			},
 			undefined,
 			undefined,
@@ -450,10 +450,10 @@ it("batch tools (manager & worker RPC): manager batch create_task, batch worktre
 		expect(batchDispatch.isError, textOf(batchDispatch)).not.toBe(true);
 
 		const wfs = Object.values(readWorkflowLedger(paths).workflows);
-		const wf1 = wfs.find((w) => w.nodes.step?.target === "w1")!;
-		const wf2 = wfs.find((w) => w.nodes.step?.target === "w2")!;
-		const w1Task = readTaskLedger(paths).get(wf1.nodes.step!.taskId!)!;
-		const w2Task = readTaskLedger(paths).get(wf2.nodes.step!.taskId!)!;
+		const wf1 = wfs.find((w) => w.nodes.a?.target === "w1")!;
+		const wf2 = wfs.find((w) => w.nodes.b?.target === "w2")!;
+		const w1Task = readTaskLedger(paths).get(wf1.nodes.a!.taskId!)!;
+		const w2Task = readTaskLedger(paths).get(wf2.nodes.b!.taskId!)!;
 		expect(w1Task && w2Task).toBeTruthy();
 
 		// Wait briefly for pipeline worktrees to be created before worker edits / scratch creation.
@@ -617,7 +617,8 @@ it("batch finish_task items (boss & manager): supports per-item commit message/s
 		await mgrCreate.execute(
 			"m-fi-ct",
 			{
-				items: [{ target: "ew1", goal: "Update c.ts" }],
+				target: "ew1",
+				goal: "Update c.ts",
 			},
 			undefined,
 			undefined,

@@ -159,27 +159,25 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 		await createWfTool.execute("c1", {
 			target: "w1",
 			goal: "fix the API",
+			title: "fix API validation",
+			context: "confirmed the parameter is a string",
 			files: ["src/api.ts:1"],
 			writeScope: ["src/api.ts"],
-			options: {
-				title: "fix API validation",
-				context: "confirmed the parameter is a string",
-			},
 		}, undefined, undefined, TOOL_CTX);
 		const created = eventOfKind(events[0], "create_wf", "manager create_wf");
 		expect(
-			created.options?.title === "fix API validation" &&
+			created.title === "fix API validation" &&
 				created.goal === "fix the API" &&
 				created.files?.[0] === "src/api.ts:1" &&
 				created.writeScope?.[0] === "src/api.ts",
-			"manager create_wf should pass through compact atomic fields (including options.title, writeScope)",
+			"manager create_wf should pass through compact atomic fields (including title, writeScope)",
 		).toBeTruthy();
 		await createWfTool.execute("c2", {
 			target: "w1",
 			goal: "explicit parent wf pass-through",
-			options: { parentWfId: "wf-parent-1" },
+			parentWfId: "wf-parent-1",
 		}, undefined, undefined, TOOL_CTX);
-		expect(eventOfKind(events[1], "create_wf", "the second create_wf").options?.parentWfId, "manager create_wf should pass through options.parentWfId").toBe("wf-parent-1");
+		expect(eventOfKind(events[1], "create_wf", "the second create_wf").parentWfId, "manager create_wf should pass through parentWfId").toBe("wf-parent-1");
 
 		const team = loadTeam(stewardPaths(dir));
 		hireStaff(team, stewardPaths(dir), [
@@ -202,9 +200,10 @@ it("structured delegation: formatTaskBrief composes a compact key-value contract
 			generation: 1,
 			target: created.target,
 			goal: created.goal,
+			title: created.title,
+			context: created.context,
 			files: created.files,
 			writeScope: created.writeScope,
-			options: created.options,
 		});
 		expect(rpcReply.ok, rpcReply.text).toBe(true);
 		await runtime.settlePending(1000);

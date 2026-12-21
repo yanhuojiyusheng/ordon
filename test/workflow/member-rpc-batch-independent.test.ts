@@ -75,16 +75,16 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 		const mgrCreate = createMemberCreateWfTool(1, () => true, (payload) => rpc("m1", payload));
 		const ctx = {} as Parameters<typeof mgrCreate.execute>[4];
 
-		// Empty-goal non-independent worker item must be rejected upfront by schema normalizer.
-		const bad = await mgrCreate.execute("m-cw-bad", { items: [{ target: "w1" }] }, undefined, undefined, ctx);
+		// Empty-goal non-independent worker node must be rejected upfront by schema/graph compiler.
+		const bad = await mgrCreate.execute("m-cw-bad", { nodes: { work: { target: "w1" } } }, undefined, undefined, ctx);
 		expect(bad.isError, textOf(bad)).toBe(true);
 		expect(textOf(bad)).toContain("goal");
 
-		// Empty-goal independent: true explorer item succeeds via create_wf batch!
+		// Empty-goal independent: true explorer node succeeds via create_wf({ nodes })!
 		const okRes = await mgrCreate.execute(
 			"m-cw-independent",
 			{
-				items: [{ target: "qing", options: { independent: true } }],
+				nodes: { probe: { target: "qing", independent: true } },
 			},
 			undefined,
 			undefined,
@@ -95,7 +95,7 @@ it("member RPC batch create_wf: accepts empty-goal independent: true explorer it
 		const wfId = okText.match(/(wf-[a-z0-9-]+)/)?.[1];
 		expect(wfId, okText).toBeTruthy();
 
-		const stepTaskId = readWorkflowLedger(paths).workflows[wfId!]?.nodes.step?.taskId;
+		const stepTaskId = readWorkflowLedger(paths).workflows[wfId!]?.nodes.probe?.taskId;
 		expect(stepTaskId).toBeTruthy();
 
 		let rec = readTaskLedger(paths).get(stepTaskId!);

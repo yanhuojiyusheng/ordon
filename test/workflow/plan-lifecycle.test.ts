@@ -269,7 +269,7 @@ it("real extension hooks: after Boss create_task + plan + update_task + reload t
 		const updateWfTool = asTool(hook(handlers, "tool:update_wf"));
 		const finishWfTool = asTool(hook(handlers, "tool:finish_wf"));
 
-		const created = await createWfTool.execute("c1", { target: "boss", goal: "complete login refactor v1", options: { verify: "pnpm unit" } }, undefined, undefined, ctx);
+		const created = await createWfTool.execute("c1", { target: "boss", goal: "complete login refactor v1", context: "verify via pnpm unit" }, undefined, undefined, ctx);
 		expect(!created.isError && created.details?.isBossRoot === true, `the Boss-created root workflow must succeed: ${JSON.stringify(created)}`).toBeTruthy();
 		const rootId = String(created.details?.wfId);
 
@@ -476,7 +476,7 @@ it("real extension hooks: create_task → reload → update_task changing only g
 		await hook(handlers, "cmd:steward")("start contract integrity check", ctx);
 		const created = await asTool(hook(handlers, "tool:create_wf")).execute(
 			"c1",
-			{ target: "boss", goal: "migrate the export pipeline", files, options: { context } },
+			{ target: "boss", goal: "migrate the export pipeline", files, context },
 			undefined,
 			undefined,
 			ctx,

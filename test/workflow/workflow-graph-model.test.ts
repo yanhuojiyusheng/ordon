@@ -21,9 +21,11 @@ const compileOpts = () => ({
 	isReadOnlyTarget: (t: string) => READ_ONLY_TARGETS.has(t),
 });
 
-describe("v3 workflow schema & forbidden parameter guards", () => {
-	it("rejects all retired legacy keys and forbidden owner fields fail-closed", () => {
+describe("v3.1 workflow schema & forbidden parameter guards", () => {
+	it("rejects all retired legacy keys (including items & options) and forbidden owner/boss fields fail-closed", () => {
 		const forbiddenTop = [
+			"items",
+			"options",
 			"acceptance",
 			"reviewOf",
 			"dependsOn",
@@ -45,6 +47,8 @@ describe("v3 workflow schema & forbidden parameter guards", () => {
 				new RegExp(`Invalid create_wf parameter "${key}"`),
 			);
 		}
+		expect(() => assertNoForbiddenCreateWfParams({ items: [{ target: "w1", goal: "x" }] })).toThrow(/nodes/);
+		expect(() => assertNoForbiddenCreateWfParams({ options: { title: "x" } })).toThrow(/removed/);
 		expect(() =>
 			assertNoForbiddenCreateWfParams({ nodes: { owner: { target: "w1", goal: "x" } } }),
 		).toThrow(/Node id "owner" is forbidden/);
@@ -52,37 +56,92 @@ describe("v3 workflow schema & forbidden parameter guards", () => {
 			assertNoForbiddenCreateWfParams({ nodes: { gate: { owner: true } } }),
 		).toThrow(/\{ owner: true \} checkpoints are removed/);
 		expect(() =>
-			assertNoForbiddenCreateWfParams({ items: [{ target: "w1", goal: "x", reviewOf: "t-1" }] }),
-		).toThrow(/items\[0\]\.reviewOf/);
+			assertNoForbiddenCreateWfParams({ nodes: { a: { target: "w1", goal: "x", options: { title: "x" } } } }),
+		).toThrow(/nodes\.a\.options/);
 	});
 
-	it("normalizes boss root, single shortcut, parallel items batch, and graph requests", () => {
+	it("normalizes boss root (with title/name fallback), flat single shortcut, and graph requests, and enforces strict mutual exclusion", () => {
 		const root = normalizeCreateWfRequest(
-			{ target: "boss", goal: "Ship v3", options: { title: "v3" } },
+			{ target: "boss", goal: "Ship v3.1", title: "v3.1", context: "flat params" },
 			{ allowBossRoot: true },
 		);
-		expect(root).toEqual({ mode: "boss_root", goal: "Ship v3", title: "v3" });
+		expect(root).toEqual({ mode: "boss_root", goal: "Ship v3.1", title: "v3.1", context: "flat params" });
+
+		// Top-level `name` falls back to boss root title when `title` is omitted.
+		const rootWithName = normalizeCreateWfRequest(
+			{ target: "boss", goal: "Ship v3.1", name: "Contract v3.1" },
+			{ allowBossRoot: true },
+		);
+		expect(rootWithName).toEqual({ mode: "boss_root", goal: "Ship v3.1", title: "Contract v3.1" });
 
 		expect(() =>
 			normalizeCreateWfRequest({ target: "boss", goal: "nope" }, { allowBossRoot: false }),
 		).toThrow(/cannot create a boss root/);
 
+		// Boss root rejects worker-only fields and parentWfId.
+		expect(() =>
+			normalizeCreateWfRequest({ target: "boss", goal: "x", parentWfId: "wf-1" }, { allowBossRoot: true }),
+		).toThrow(/only accepts goal, title \(or name\), files, and context/);
+		expect(() =>
+			normalizeCreateWfRequest({ target: "boss", goal: "x", contextMode: "fresh" }, { allowBossRoot: true }),
+		).toThrow(/only accepts goal, title \(or name\), files, and context/);
+
+		// Flat single-node shortcut
 		const single = normalizeCreateWfRequest(
-			{ target: "w1", goal: "Fix parser", writeScope: ["src/a.ts#foo,bar", "test/"] },
+			{
+				target: "w1",
+				goal: "Fix parser",
+				title: "Parser",
+				context: "repro in parser.test.ts",
+				writeScope: ["src/a.ts#foo,bar", "test/"],
+				contextMode: "fresh",
+			},
 			{ allowBossRoot: true },
 		);
 		expect(single.mode).toBe("graph");
 		if (single.mode === "graph") {
 			expect(single.isSingleShortcut).toBe(true);
+			expect(single.name).toBe("Parser");
 			expect(Object.keys(single.nodes)).toEqual(["step"]);
+			expect(single.nodes.step?.context).toBe("repro in parser.test.ts");
+			expect(single.nodes.step?.contextMode).toBe("fresh");
 		}
 
-		const batch = normalizeCreateWfRequest(
-			{ items: [{ target: "w1", goal: "A" }, { target: "r1", goal: "B" }] },
+		// Graph workspace with disconnected nodes
+		const graph = normalizeCreateWfRequest(
+			{ nodes: { a: { target: "w1", goal: "A" }, b: { target: "r1", goal: "B" } } },
 			{ allowBossRoot: true },
 		);
-		expect(batch.mode).toBe("batch");
-		if (batch.mode === "batch") expect(batch.items).toHaveLength(2);
+		expect(graph.mode).toBe("graph");
+		if (graph.mode === "graph") expect(Object.keys(graph.nodes)).toEqual(["a", "b"]);
+
+		// Mutual exclusion: nodes + ANY top-level single-node field must fail closed (never silently dropped).
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ nodes: { a: { target: "w1", goal: "A" } }, title: "stray" },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot combine nodes with top-level single-node field\(s\) \(title\)/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ nodes: { a: { target: "w1", goal: "A" } }, context: "stray", isolate: false },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot combine nodes with top-level single-node field\(s\) \(context, isolate\)/);
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ target: "w1", goal: "A", edges: ["a -> b"] },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/cannot combine single target shortcut with edges or output/);
+
+		// Targeting "boss" inside `nodes` gives a clear top-level root hint (both in normalizer and graph compiler).
+		expect(() =>
+			normalizeCreateWfRequest({ nodes: { root: { target: "boss", goal: "Nope" } } }, { allowBossRoot: true }),
+		).toThrow(/only valid as a top-level root objective/);
+		expect(() =>
+			compileWorkflowComponents({ nodes: { root: { target: "boss", goal: "Nope" } } }, compileOpts()),
+		).toThrow(/only valid as a top-level root objective/);
 
 		expect(parseWriteScopeShorthand(["src/dir/", "src/a.ts#fnA,fnB", "file:.gitignore", "dir:.github"])).toEqual([
 			{ dir: "src/dir" },

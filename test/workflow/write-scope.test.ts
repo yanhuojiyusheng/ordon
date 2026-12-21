@@ -467,18 +467,18 @@ describe("writeScope runtime enforcement, overlap detection, and deliver gate", 
 				kind: "create_wf",
 				requestId: "req-batch-ws",
 				generation: 1,
-				items: [
-					{
+				nodes: {
+					a: {
 						target: "w1",
 						goal: "Edit approval logic",
 						writeScope: ["src/team/approval.ts", "test/team/approval*.test.ts"],
 					},
-					{
+					b: {
 						target: "w2",
 						goal: "Edit approval edge tests",
 						writeScope: ["test/team/approval-edge.test.ts"],
 					},
-				],
+				},
 			});
 			expect(batchReply.ok, batchReply.text).toBe(true);
 			expect(batchReply.text).toContain("Potential write overlap");

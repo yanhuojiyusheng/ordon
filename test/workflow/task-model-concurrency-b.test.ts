@@ -320,7 +320,7 @@ it("task-model/empty-body: empty or whitespace-only bodies must not create tasks
 		// 5b) The member create_wf RPC rejects a blank goal too, creating no task and writing no ledger row.
 		const blankRpcRes = await (rt as unknown as {
 			handleMemberRpc(member: string, payload: unknown): Promise<{ ok: boolean; text: string }>;
-		}).handleMemberRpc("m_fix", { kind: "create_wf", requestId: "wf-blank", generation: 1, goal: "  ", target: "w1", files: blankBrief.files, options: { context: blankBrief.context, boundaries: blankBrief.boundaries, verify: blankBrief.verify } });
+		}).handleMemberRpc("m_fix", { kind: "create_wf", requestId: "wf-blank", generation: 1, goal: "  ", target: "w1", files: blankBrief.files, context: blankBrief.context });
 		expect(ledgerCount(), `a blank create_wf must not enter the ledger, actual ${beforeBrief} -> ${ledgerCount()}`).toBe(beforeBrief);
 		expect(JSON.stringify(diskTaskIds()), `a blank create_wf must not persist, actual ${JSON.stringify(diskTaskIds())}`).toBe(JSON.stringify(idsBefore));
 		expect(!blankRpcRes.ok && /goal|empty/i.test(blankRpcRes.text), `a blank create_wf should return a readable error, actual ${JSON.stringify(blankRpcRes)}`).toBeTruthy();

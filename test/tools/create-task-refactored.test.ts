@@ -247,7 +247,7 @@ describe("create_wf & update_wf runtime behavior", () => {
 				target: "w1",
 				goal: "Parallel fix",
 				writeScope: ["src/dir/"],
-				options: { isolate: false },
+				isolate: false,
 			},
 			undefined,
 			undefined,
@@ -257,7 +257,7 @@ describe("create_wf & update_wf runtime behavior", () => {
 		const createEv = memberCreateEvents[0];
 		expect(createEv?.kind).toBe("create_wf");
 		if (createEv?.kind === "create_wf") {
-			expect(createEv.options?.isolate).toBe(false);
+			expect(createEv.isolate).toBe(false);
 			expect(createEv.writeScope).toEqual(["src/dir/"]);
 		}
 	});

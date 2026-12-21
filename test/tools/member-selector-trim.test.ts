@@ -39,7 +39,7 @@ function textOf(result: { content: ReadonlyArray<{ type: string; text?: string }
 	return result.content.map((item) => (item.type === "text" ? (item.text ?? "") : "")).join("\n");
 }
 
-it("member create_wf trims padded single and batch targets before member-rpc resolves them", async () => {
+it("member create_wf trims padded single and graph node targets before member-rpc resolves them", async () => {
 	const { paths, rpc } = setupMemberTrim("member-trim-create");
 	const create = createMemberCreateWfTool(1, () => true, (payload) => rpc("m_fix", payload));
 	const ctx = {} as Parameters<typeof create.execute>[4];
@@ -49,16 +49,16 @@ it("member create_wf trims padded single and batch targets before member-rpc res
 	expect(textOf(single)).toContain("wf-");
 	expect([...readTaskLedger(paths).values()].some((task) => task.target === "w1" && task.text.includes("Trimmed single target"))).toBe(true);
 
-	const batch = await create.execute(
-		"trim-batch",
-		{ items: [{ target: "  w2  ", goal: "Trimmed batch target" }] },
+	const graph = await create.execute(
+		"trim-graph",
+		{ nodes: { t1: { target: "  w2  ", goal: "Trimmed graph target" } } },
 		undefined,
 		undefined,
 		ctx,
 	);
-	expect(batch.isError, textOf(batch)).not.toBe(true);
-	expect(textOf(batch)).toContain("wf-");
-	expect([...readTaskLedger(paths).values()].some((task) => task.target === "w2" && task.text.includes("Trimmed batch target"))).toBe(true);
+	expect(graph.isError, textOf(graph)).not.toBe(true);
+	expect(textOf(graph)).toContain("wf-");
+	expect([...readTaskLedger(paths).values()].some((task) => task.target === "w2" && task.text.includes("Trimmed graph target"))).toBe(true);
 });
 
 it("member fire trims padded names, drops blank entries, and resolves the remaining names", async () => {

@@ -190,6 +190,7 @@ export async function createTaskForHost(
 					taskId: live.taskId,
 					title: live.title,
 					goal: liveGoal,
+					context: liveContract.context?.trim() ?? "",
 					verify: liveContract.verify?.trim() ?? "",
 					boundaries: liveBounds,
 					parentTaskId: live.parentTaskId,
@@ -210,6 +211,7 @@ export async function createTaskForHost(
 				taskId: hist.taskId,
 				title: hist.title,
 				goal: (resolveTaskGoal(hist) || (hist.title ?? "").trim()).replace(/\s+/g, " "),
+				context: histContract?.context?.trim() ?? "",
 				verify: histContract?.verify?.trim() ?? "",
 				boundaries: histBounds,
 				parentTaskId: hist.parentTaskId,
@@ -257,25 +259,20 @@ export async function createTaskForHost(
 					? `Original requirement (root ${rootNode.taskId}): ${clipText(rootNode.goal, 1_200)}`
 					: `Original requirement (root ${rootNode.taskId}): (not recorded)`,
 			);
-			headerLines.push(
-				`Acceptance criteria: ${rootNode.verify ? clipText(rootNode.verify, 400) : "(not recorded on the root task)"}`,
-			);
-			headerLines.push(`Constraints: ${rootNode.boundaries ? clipText(rootNode.boundaries, 400) : "(not recorded on the root task)"}`);
+			if (rootNode.context) headerLines.push(`Root context: ${clipText(rootNode.context, 400)}`);
+			if (rootNode.verify) headerLines.push(`Acceptance criteria: ${clipText(rootNode.verify, 400)}`);
+			if (rootNode.boundaries) headerLines.push(`Constraints: ${clipText(rootNode.boundaries, 400)}`);
 		} else if (unresolvedRootId) {
 			headerLines.push(
 				`Original requirement (root ${unresolvedRootId}): (unavailable — root task not found in the open ledger or task history)`,
 			);
-			headerLines.push("Acceptance criteria: (not recorded on the root task)");
-			headerLines.push("Constraints: (not recorded on the root task)");
 		} else {
 			headerLines.push("Original requirement: (not recorded — no root requirement task could be resolved)");
-			headerLines.push("Acceptance criteria: (not recorded on the root task)");
-			headerLines.push("Constraints: (not recorded on the root task)");
 		}
 		headerLines.push(
 			rootNode
 				? "Verify live code and behavior fresh from scratch against the requirement above; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited."
-				: "Verify live code and behavior fresh from scratch and report any missing root requirement, acceptance criteria, or constraints above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
+				: "Verify live code and behavior fresh from scratch and report any missing root requirement above explicitly; no prior review verdicts, fix suggestions, [BOARD], or [FACTS] are inherited.",
 		);
 		const mergedContext = [headerLines.join("\n"), brief?.context?.trim() ?? ""].filter(Boolean).join("\n\n");
 		effectiveBrief = {

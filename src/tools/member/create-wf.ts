@@ -16,8 +16,9 @@ export function createMemberCreateWfTool(generation: number, emit: EmitMemberEve
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			'Launch department workflow(s) or rework an existing wfId (round N+1). Exclusive forms: (1) single: { target, goal, ... }; (2) parallel batch: { items: [...] }; (3) graph: { nodes, edges?, output? } (no "owner" nodes).',
-		promptSnippet: "Launch or rework department workflows: single, parallel items, or nodes+edges graph.",
+			'Launch department workflow(s) or rework an existing wfId (round N+1). Two exclusive forms: (1) 1-node shortcut { target, goal, ... } (direct report/sub-manager/peer/pool); (2) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes). Every disconnected node or subgraph in nodes launches an independent parallel workflow (own wfId & lazy wt/<wfId>, returning as soon as done); chain known 0-token run checks, read-only evals, and fail->fix loops (max=1..5) with edges so hops run with 0 wake-ups.',
+		promptSnippet:
+			"Launch or rework department workflows: 1-node shortcut { target, goal } or { nodes, edges } graph (disconnected subgraphs run in parallel).",
 		parameters: memberCreateWfParametersSchema,
 		async execute(_id, params) {
 			try {
@@ -30,7 +31,6 @@ export function createMemberCreateWfTool(generation: number, emit: EmitMemberEve
 				params.wfId?.trim() ||
 				params.name?.trim() ||
 				params.target?.trim() ||
-				(params.items?.length ? `${params.items.length} items` : undefined) ||
 				(params.nodes ? `${Object.keys(params.nodes).length} nodes` : "workflow");
 			return dispatchMemberRequest(
 				{

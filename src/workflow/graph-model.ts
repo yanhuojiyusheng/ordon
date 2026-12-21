@@ -517,6 +517,11 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	}
 	const hasRun = input.run !== undefined;
 	const target = input.target?.trim() || undefined;
+	if (target && ["boss", "self", "me"].includes(target.toLowerCase())) {
+		throw new Error(
+			`Node "${id}": Target "boss" is only valid as a top-level root objective: create_wf({ target: "boss", goal }); never include "boss" inside nodes.`,
+		);
+	}
 	const kinds = [hasRun, Boolean(target)].filter(Boolean).length;
 	if (kinds === 0) {
 		throw new Error(`Node "${id}" needs exactly one of: target (agent) or run (commands).`);
@@ -838,7 +843,7 @@ function assertSerialWritesInComponent(
 			? ` Loop re-entry on "${loop.from} -> ${loop.to}" can re-activate "${u}" while "${v}" is still running.`
 			: "";
 		throw new Error(
-			`Concurrent write nodes "${u}" and "${v}" cannot share one pipeline worktree.${loopNote} Serialize them with an edge ("${u} -> ${v}"), place them on opposite pass/fail branches, or split them into disconnected pipelines (or separate create_wf calls) so each gets its own isolated worktree.`,
+			`Concurrent write nodes "${u}" and "${v}" cannot share one pipeline worktree.${loopNote} Either add an edge ("${u} -> ${v}") to serialize them on the shared worktree, place them on opposite pass/fail branches, or remove connecting edges so they become disconnected subgraphs in the same create_wf call (each gets its own independent worktree).`,
 		);
 	};
 

@@ -240,8 +240,7 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			const viaChildText = await textOfTask(viaChild.taskId);
 			expect(viaChildText).toContain("[Independent acceptance mode — clean-room verification]");
 			expect(viaChildText).toContain("Original requirement (root t-hist-root): Build reliable session recovery across restarts");
-			expect(viaChildText).toContain("Acceptance criteria: (not recorded on the root task)");
-			expect(viaChildText).toContain("Constraints: (not recorded on the root task)");
+			expect(viaChildText).not.toContain("(not recorded on the root task)");
 			expect(viaChildText).not.toContain(`Original requirement (root ${child.taskId})`);
 			expect(viaChildText).not.toContain("Child: fix bug X in src/a.ts");
 
@@ -252,8 +251,22 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			});
 			const viaHistoryParentText = await textOfTask(viaHistoryParent.taskId);
 			expect(viaHistoryParentText).toContain("Original requirement (root t-hist-root): Build reliable session recovery across restarts");
-			expect(viaHistoryParentText).toContain("Acceptance criteria: (not recorded on the root task)");
-			expect(viaHistoryParentText).toContain("Constraints: (not recorded on the root task)");
+			expect(viaHistoryParentText).not.toContain("(not recorded on the root task)");
+
+			// Root with explicit context/verify/boundaries surfaces them cleanly in the clean-room header.
+			const richRoot = await rt.createTask("boss", "Harden auth tokens", "boss", "user", {
+				context: "Focus on refresh rotation only",
+				verify: "pnpm vitest run test/auth.test.ts",
+				boundaries: "Do not change OAuth client IDs",
+			});
+			const viaRichRoot = await rt.createTask("qing", "", undefined, undefined, {
+				independent: true,
+				parentTaskId: richRoot.taskId,
+			});
+			const richText = await textOfTask(viaRichRoot.taskId);
+			expect(richText).toContain("Root context: Focus on refresh rotation only");
+			expect(richText).toContain("Acceptance criteria: pnpm vitest run test/auth.test.ts");
+			expect(richText).toContain("Constraints: Do not change OAuth client IDs");
 		} finally {
 			baiGate.resolve({ status: "done", text: "done", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 });
 			await rt.stopAndWait();
@@ -274,7 +287,8 @@ describe("create_task({ independent: true }) clean-room acceptance mode", () => 
 			).rejects.toThrow(/independent/i);
 			const wfBad = await rt.createWf("boss", {
 				target: "qing",
-				options: { independent: true, contextMode: "continue" },
+				independent: true,
+				contextMode: "continue",
 			});
 			expect(wfBad.ok).toBe(false);
 			expect(wfBad.message).toMatch(/independent/i);
