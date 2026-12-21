@@ -195,15 +195,14 @@ export function isSafeScratchDest(rawPath: string): boolean {
 	const cleaned = normalizeToolInputPath(rawPath).trim().replace(/\\/g, "/").replace(/\/+$/, "");
 	if (!cleaned) return false;
 	if (cleaned.split("/").includes("..")) return false;
+	// Only real temporary directories are external scratch. `$TMPDIR/...` / `${TMPDIR}/...` are NOT expanded by Pi's
+	// `write`/`edit` (they resolve as literal worktree-relative directories), so treating them as safelisted scratch
+	// let a member write anywhere through a planted `$TMPDIR` symlink.
 	return (
 		cleaned === "/tmp" ||
 		cleaned.startsWith("/tmp/") ||
 		cleaned === "/var/tmp" ||
-		cleaned.startsWith("/var/tmp/") ||
-		cleaned === "$TMPDIR" ||
-		cleaned.startsWith("$TMPDIR/") ||
-		cleaned === "${TMPDIR}" ||
-		cleaned.startsWith("${TMPDIR}/")
+		cleaned.startsWith("/var/tmp/")
 	);
 }
 
@@ -212,7 +211,6 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
 	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
 	const resolvedTarget = isAbsolute(normalizedRaw) ? resolve(normalizedRaw) : resolve(cwd, normalizedRaw);
 	const abs = resolvedTarget.replace(/\\/g, "/");
 	const normCwd = resolve(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
@@ -241,7 +239,6 @@ export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, iso
  *
  * Allowed:
  * - inside the current isolation worktree directory (`node_modules/**` is separately blocked by `isWorktreeNodeModulesWritePath`);
- * - `/tmp`, `/var/tmp`, `$TMPDIR` temporary directories;
  * - team state directories under the main repo's `.pi/steward/**` (or `.steward/**`) that are not `worktrees/` (e.g. the shared `patches/` archive).
  */
 export function isWorktreeOutOfBoundsWritePath(
@@ -255,9 +252,8 @@ export function isWorktreeOutOfBoundsWritePath(
 	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	// Pass only the unexpanded `$TMPDIR` temporary-directory expression directly; real paths (including `/tmp`) must first be checked against the current repo's `mainRoot`,
-	// so a project living under `/tmp/...` cannot bypass the whole escape guard (paths outside the repo under `/tmp/...` are naturally allowed by the `mainRoot` check below).
-	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
+	// `$TMPDIR/...` is a literal worktree-relative path for Pi's `write`/`edit` (no env expansion), so it gets the same
+	// canonical containment check as any other relative path (a "."-pointing `$TMPDIR` symlink would otherwise be a bypass).
 	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");
@@ -364,9 +360,6 @@ export function findWriteScopeViolationPath(
 	if (!trimmed) return undefined;
 	if (isReadOnlyTaskAllowedWritePath(trimmed, cwd, repoRoot)) return undefined;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
-	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) {
-		return undefined;
-	}
 	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
 		.replace(/\\/g, "/")
 		.replace(/\/+$/, "");

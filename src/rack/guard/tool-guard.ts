@@ -95,22 +95,20 @@ export function checkWorktreeToolCall(
 			let allowExternalScratch = false;
 			if (!allowReadOnlyTmp && rawPath && isSafeScratchDest(rawPath)) {
 				const normalizedRaw = normalizeToolInputPath(rawPath).trim().replace(/\\/g, "/");
-				if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) {
-					allowExternalScratch = true;
-				} else {
-					const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
-						.replace(/\\/g, "/")
-						.replace(/\/+$/, "");
-					const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
-					const roots = [resolveWorktreeMainRoot(cwd), options.repoRoot ? canonicalExistingPath(options.repoRoot.trim()) : undefined]
-						.filter((root): root is string => Boolean(root && root.trim()))
-						.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""));
-					const insideRepoOrWorktree =
-						abs === normCwd ||
-						abs.startsWith(`${normCwd}/`) ||
-						roots.some((root) => abs === root || abs.startsWith(`${root}/`));
-					allowExternalScratch = !insideRepoOrWorktree;
-				}
+				// No literal `$TMPDIR`/`${TMPDIR}` shortcut: Pi's `write`/`edit` never expand environment variables, so such a
+				// path is an ordinary worktree-relative one (and a planted `$TMPDIR` symlink can point it into the main repo).
+				const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
+					.replace(/\\/g, "/")
+					.replace(/\/+$/, "");
+				const normCwd = canonicalExistingPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+				const roots = [resolveWorktreeMainRoot(cwd), options.repoRoot ? canonicalExistingPath(options.repoRoot.trim()) : undefined]
+					.filter((root): root is string => Boolean(root && root.trim()))
+					.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""));
+				const insideRepoOrWorktree =
+					abs === normCwd ||
+					abs.startsWith(`${normCwd}/`) ||
+					roots.some((root) => abs === root || abs.startsWith(`${root}/`));
+				allowExternalScratch = !insideRepoOrWorktree;
 			}
 			if (!allowReadOnlyTmp && !allowExternalScratch) {
 				return { block: true, reason: frozenReason };
