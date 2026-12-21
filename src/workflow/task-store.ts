@@ -350,6 +350,25 @@ function liftLegacyJournal(task: StoredTask): Omit<UnifiedTaskRecord, "reportPat
 	};
 }
 
+/** Pool pseudo-target prefix (`pool:<name>`): addresses the queue, not a member (mirrors `isPoolTarget`). */
+const POOL_TARGET_PREFIX_RE = /^pool:/i;
+
+/**
+ * Valid task `target` forms: the boss root, a safe member name, or a `pool:<safe name>` pseudo-target (queued pool rows).
+ * Anything else (`"../evil"`, `"a b"`, `"pool:../evil"`) would either escape the members root or crash `reportFile`
+ * with a raw `InvalidNameError` later in settlement/readTasks.
+ */
+function isValidLedgerTarget(target: string): boolean {
+	if (target === "boss") return true;
+	const pool = POOL_TARGET_PREFIX_RE.test(target) ? target.replace(POOL_TARGET_PREFIX_RE, "") : undefined;
+	try {
+		assertSafeName(pool !== undefined ? pool : target, pool !== undefined ? "pool name" : "member name");
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Read result of the legacy package `assigned-tasks.json` (`{version:1,tasks:[{taskId,target,…}]}`).
  *
@@ -668,6 +687,15 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				}
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
+				}
+				const rawTarget = entry.target.trim();
+				if (!isValidLedgerTarget(rawTarget)) {
+					// Fail closed like a missing target: an unsafe target would later crash settlement's `reportFile` with a
+					// raw InvalidNameError, leaving the row permanently unclosable.
+					throw new TaskLedgerCorruptError(
+						paths.tasks,
+						`record #${index + 1} (taskId=${taskId}) has invalid target ${JSON.stringify(rawTarget)}: expected "boss", a safe member name, or "pool:<safe name>"`,
+					);
 				}
     // state is the hard basis for scheduling, lists and closeout: an explicitly illegal value (manual edit, old-version residue) makes this task
     // "disappear" from every view at once while `finish_task` cannot close it - a permanent zombie - so the whole read fails exactly like a missing taskId/target.
@@ -1104,6 +1132,15 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
+				const rawTarget = entry.target.trim();
+				if (!isValidLedgerTarget(rawTarget)) {
+					// Lenient v1 migration contract: an unsafe target (which used to make reportFile throw a raw
+					// InvalidNameError and abort the whole snapshot read) skips only this row with a diagnostic.
+					snapshotInvalid.push(
+						`record #${index + 1} (taskId=${taskId}) has invalid target ${JSON.stringify(rawTarget)}: expected "boss", a safe member name, or "pool:<safe name>"`,
+					);
+					continue;
+				}
 				const state = entry.state === undefined ? "active" : entry.state;
 				if (typeof state !== "string" || !state.trim() || !isTaskLedgerState(state)) {
 					snapshotInvalid.push(
@@ -1118,7 +1155,9 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 					// The report path is resolved per row (and only here) so one escaped member directory cannot take the snapshot read down.
 					// Read/write distinction: this is the *read* side (v1 snapshot load), so an escape skips the row with one
 					// diagnostic; the v2 write path keeps calling `reportFile` strictly and still refuses an escaped member.
-					liftedReportPath = reportFile(paths, taskId, lifted.target, lifted.generation);
+					liftedReportPath = POOL_TARGET_PREFIX_RE.test(lifted.target)
+						? reportFile(paths, taskId)
+						: reportFile(paths, taskId, lifted.target, lifted.generation);
 				} catch (error) {
 					if (error instanceof MemberPathEscapeError || error instanceof SessionFileEscapeError) {
 						snapshotInvalid.push(`record #${index + 1} (taskId=${taskId}) ${error.message}`);
