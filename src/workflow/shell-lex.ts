@@ -1402,6 +1402,36 @@ export function scriptPayloadMayBeDynamic(text: string): boolean {
 	);
 }
 
+/** GNU sed long options (getopt_long also accepts any unambiguous prefix of these names). */
+const SED_LONG_OPTIONS = [
+	"--binary",
+	"--debug",
+	"--expression",
+	"--file",
+	"--follow-symlinks",
+	"--help",
+	"--in-place",
+	"--line-length",
+	"--null-data",
+	"--posix",
+	"--quiet",
+	"--regexp-extended",
+	"--sandbox",
+	"--separate",
+	"--silent",
+	"--unbuffered",
+	"--version",
+	"--zero-terminated",
+];
+
+/** Resolve a GNU sed long option name, accepting unique getopt_long prefixes like `--expr` or `--fil`. */
+function resolveSedLongOption(name: string): string | undefined {
+	const exact = SED_LONG_OPTIONS.find((option) => option === name);
+	if (exact) return exact;
+	const matches = SED_LONG_OPTIONS.filter((option) => option.startsWith(name));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** Parse `sed` options/operands and analyze every statically known script. */
 export function analyzeSedCommand(rest: readonly string[]): ScriptExecutionAnalysis {
 	const { args } = collectShellArgWords(rest);
@@ -1419,17 +1449,22 @@ export function analyzeSedCommand(rest: readonly string[]): ScriptExecutionAnaly
 			const eq = raw.indexOf("=");
 			const name = eq >= 0 ? raw.slice(0, eq) : raw;
 			const attached = eq >= 0 ? raw.slice(eq + 1) : undefined;
-			if (name === "--expression") {
+			const option = resolveSedLongOption(name);
+			if (option === "--expression") {
 				const value = attached ?? args[++i]?.word;
 				if (value === undefined) dynamic = true;
 				else scripts.push(value);
 				sawScript = true;
-			} else if (name === "--file") {
+			} else if (option === "--file") {
 				if (attached === undefined) i++;
 				dynamic = true;
 				sawScript = true;
-			} else if (name === "--line-length") {
+			} else if (option === "--line-length") {
 				if (attached === undefined) i++;
+			} else if (option === undefined) {
+				// Unknown or ambiguous long option: its argument shape is unknown, so fail closed.
+				dynamic = true;
+				sawScript = true;
 			}
 			continue;
 		}
@@ -1466,8 +1501,8 @@ export function analyzeSedCommand(rest: readonly string[]): ScriptExecutionAnaly
 			sawScript = true;
 		}
 	}
-	if (!sawScript) return { dynamic: false, payloads: [] };
 	if (dynamic) return { dynamic: true, payloads: [] };
+	if (!sawScript) return { dynamic: false, payloads: [] };
 	const out: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
 	for (const script of scripts) {
 		const analysis = analyzeSedScript(script);
@@ -1717,6 +1752,17 @@ function resolveAwkLongOption(name: string): string | undefined {
 	return matches.length === 1 ? matches[0] : undefined;
 }
 
+/** Option names accepted after gawk's `-W` (old-style alias for long options, including `-W source=`/`-W exec=`); getopt_long also accepts unique prefixes here. */
+const AWK_W_OPTIONS = [...AWK_LONG_OPTIONS.map((option) => option.slice(2)), "compat", "gen-po", "usage"];
+
+/** Resolve a gawk `-W` option name, accepting unique prefixes like `-W so=`/`-W pos`; ambiguous or unknown names stay unresolved (fail closed). */
+function resolveAwkWOption(name: string): string | undefined {
+	const exact = AWK_W_OPTIONS.find((option) => option === name);
+	if (exact) return exact;
+	const matches = AWK_W_OPTIONS.filter((option) => option.startsWith(name));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** Parse `awk` options/operands and analyze every statically known program. */
 export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnalysis {
 	const { args } = collectShellArgWords(rest);
@@ -1766,7 +1812,33 @@ export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnaly
 					sawProgram = true;
 					break;
 				}
-				if (flag === "v" || flag === "F" || flag === "W") {
+				if (flag === "W") {
+					const attached = raw.slice(j + 1);
+					const value = attached.length > 0 ? attached : args[++i]?.word;
+					if (value === undefined) {
+						dynamic = true;
+						sawProgram = true;
+						break;
+					}
+					const eq = value.indexOf("=");
+					const key = eq >= 0 ? value.slice(0, eq) : value;
+					const argValue = eq >= 0 ? value.slice(eq + 1) : undefined;
+					const option = resolveAwkWOption(key);
+					if (option === "source") {
+						if (argValue === undefined) dynamic = true;
+						else programs.push(argValue);
+						sawProgram = true;
+					} else if (option === "exec" || option === "file" || option === "include" || option === "load") {
+						dynamic = true;
+						sawProgram = true;
+					} else if (option === undefined) {
+						// Unknown or ambiguous `-W` option: it may load or run code we cannot inspect, so fail closed.
+						dynamic = true;
+						sawProgram = true;
+					}
+					break;
+				}
+				if (flag === "v" || flag === "F") {
 					if (raw.slice(j + 1).length === 0) i++;
 					break;
 				}
@@ -1784,8 +1856,8 @@ export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnaly
 			sawProgram = true;
 		}
 	}
-	if (!sawProgram) return { dynamic: false, payloads: [] };
 	if (dynamic) return { dynamic: true, payloads: [] };
+	if (!sawProgram) return { dynamic: false, payloads: [] };
 	const out: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
 	for (const program of programs) {
 		const analysis = analyzeAwkProgram(program);
