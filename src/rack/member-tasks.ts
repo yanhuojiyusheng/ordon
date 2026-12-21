@@ -10,7 +10,7 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { deriveTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
+import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph } from "../workflow/graph-render.ts";
 import {
@@ -123,6 +123,99 @@ const isDiskLedgerState = (state: unknown): state is (typeof DISK_LEDGER_STATES)
 	typeof state === "string" && DISK_LEDGER_STATES.some((valid) => valid === state);
 
 /**
+ * Safe-name/target rules mirrored from the foreground `src/project/paths.ts` (`NAME_RE` / `assertSafeName`) and
+ * `src/workflow/task-store.ts` (`isValidLedgerTarget`). The rack module runs in the strip-types direct-run closure and
+ * cannot value-import those `.js`-suffixed modules, so the rules live here and are pinned to the host by drift tests.
+ */
+const DISK_SAFE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const DISK_POOL_TARGET_PREFIX_RE = /^pool:/i;
+
+function isSafeDiskName(name: string): boolean {
+	return DISK_SAFE_NAME_RE.test(name);
+}
+
+function isValidDiskTarget(target: string): boolean {
+	if (target === "boss") return true;
+	const pool = DISK_POOL_TARGET_PREFIX_RE.test(target) ? target.replace(DISK_POOL_TARGET_PREFIX_RE, "") : undefined;
+	return isSafeDiskName(pool !== undefined ? pool : target);
+}
+
+/** Drop malformed optional fields at the rack read boundary, mirroring the host v2 sanitizer. */
+function sanitizeDiskOptionalFields(record: DiskTaskRecord): DiskTaskRecord {
+	const out = { ...record };
+	for (const key of [
+		"reportPath",
+		"lastReportText",
+		"taskFile",
+		"worktreeBranch",
+		"assignerLabel",
+		"assigner",
+		"assignerDepartment",
+		"reviewOf",
+		"title",
+		"parentTaskId",
+		"rootTaskId",
+		"workflowId",
+		"followUpOf",
+		"findingRef",
+		"goal",
+		"lastReworkText",
+		"worktreeId",
+		"deliverablePath",
+		"deliverableVerifySummary",
+		"lastBlockerText",
+	] as const) {
+		if (Object.hasOwn(out, key) && typeof out[key] !== "string") delete out[key];
+	}
+	// Trim/normalize the optional strings whose host v2 reader trims and drops blank values.
+	for (const key of [
+		"parentTaskId",
+		"rootTaskId",
+		"workflowId",
+		"followUpOf",
+		"findingRef",
+		"goal",
+		"lastReworkText",
+		"worktreeId",
+		"deliverablePath",
+		"deliverableVerifySummary",
+		"lastBlockerText",
+	] as const) {
+		const value = out[key];
+		if (typeof value !== "string") continue;
+		const trimmed = value.trim();
+		if (trimmed) out[key] = trimmed;
+		else delete out[key];
+	}
+	const normalizedTitle = normalizeTaskTitle(out.title);
+	if (normalizedTitle) out.title = normalizedTitle;
+	else delete out.title;
+	if (typeof out.reviewOf === "string") out.reviewOf = out.reviewOf.trim();
+	if (typeof out.assigner === "string") out.assigner = out.assigner.trim();
+	if (typeof out.assignerDepartment === "string") out.assignerDepartment = out.assignerDepartment.trim();
+	for (const key of ["reworkCount", "deliverableVersion"] as const) {
+		const value = out[key];
+		if (typeof value === "number" && Number.isFinite(value) && value >= 1) out[key] = Math.floor(value);
+		else delete out[key];
+	}
+	if (typeof out.reviewOfVersion === "number" && Number.isFinite(out.reviewOfVersion) && out.reviewOfVersion >= 0) {
+		out.reviewOfVersion = Math.floor(out.reviewOfVersion);
+	} else {
+		delete out.reviewOfVersion;
+	}
+	if (typeof out.lastBlockerAt === "number" && Number.isFinite(out.lastBlockerAt) && out.lastBlockerAt > 0) {
+		out.lastBlockerAt = Math.floor(out.lastBlockerAt);
+	} else {
+		delete out.lastBlockerAt;
+	}
+	if (out.reviewVerdict !== undefined && (typeof out.reviewVerdict !== "object" || out.reviewVerdict === null || Array.isArray(out.reviewVerdict))) {
+		delete out.reviewVerdict;
+	}
+	if (out.notes !== undefined && !Array.isArray(out.notes)) delete out.notes;
+	return out;
+}
+
+/**
  * Ledger read result. Judging is by **file role**, never by version branch:
  *
  * - main ledger `tasks.json` is strict: bad JSON / unknown version / non-array `tasks` / a record missing `taskId`·`target` / an illegal `state` value
@@ -188,10 +281,22 @@ function readStrictTaskLedger(path: string):
 		const rec = entry as DiskTaskRecord;
 		const taskId = typeof rec.taskId === "string" ? rec.taskId.trim() : "";
 		if (!taskId) return { ok: false, path, reason: `${where} is missing taskId` };
+		if (!isSafeDiskName(taskId)) {
+			const detail = `${where} (taskId=${JSON.stringify(taskId)}) has invalid taskId: invalid task id: ${JSON.stringify(taskId)} (allowed: A-Z a-z 0-9 . _ -)`;
+			if (version === 2) return { ok: false, path, reason: detail };
+			snapshotInvalid.push(detail);
+			continue;
+		}
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
 			return { ok: false, path, reason: `${where} (taskId=${taskId}) is missing target` };
 		}
 		const target = rec.target.trim();
+		if (!isValidDiskTarget(target)) {
+			const detail = `${where} (taskId=${taskId}) has invalid target ${JSON.stringify(target)}: expected "boss", a safe member name, or "pool:<safe name>"`;
+			if (version === 2) return { ok: false, path, reason: detail };
+			snapshotInvalid.push(detail);
+			continue;
+		}
 		// Legacy snapshots and leftover migrated rows naturally have no state: normalize to `active`, or the status block and lists would hide the whole record.
 		// An illegal value written by v1 is a manual edit or migration leftover: migration compatibility skips only that row plus one diagnostic (same policy as the foreground v1 branch);
 		// v2 is the single source of truth, so one illegal row breaks the whole file — dropping a row lets the next write erase it forever.
@@ -212,7 +317,7 @@ function readStrictTaskLedger(path: string):
 			};
 		}
 		seenTaskIds.add(taskId);
-		const normalized: DiskTaskRecord = { ...rec, taskId, target, state };
+		const normalized: DiskTaskRecord = sanitizeDiskOptionalFields({ ...rec, taskId, target, state });
 		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
 		tasks.push(normalized);
 	}
@@ -255,11 +360,21 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 			invalid.push(`${where} is missing taskId`);
 			continue;
 		}
+		if (!isSafeDiskName(taskId)) {
+			invalid.push(`${where} (taskId=${JSON.stringify(taskId)}) has invalid taskId: invalid task id: ${JSON.stringify(taskId)} (allowed: A-Z a-z 0-9 . _ -)`);
+			continue;
+		}
 		if (typeof rec.target !== "string" || !rec.target.trim()) {
 			invalid.push(`${where} (taskId=${taskId}) is missing target`);
 			continue;
 		}
 		const target = rec.target.trim();
+		if (!isValidDiskTarget(target)) {
+			invalid.push(
+				`${where} (taskId=${taskId}) has invalid target ${JSON.stringify(target)}: expected "boss", a safe member name, or "pool:<safe name>"`,
+			);
+			continue;
+		}
 		// Legacy package rows naturally have no state: normalize to active; an explicitly broken value invalidates only that row, not the whole package.
 		const state = rec.state === undefined ? "active" : rec.state;
 		if (typeof state !== "string" || !state.trim() || !isDiskLedgerState(state)) {
@@ -272,7 +387,7 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 			continue;
 		}
 		seenTaskIds.add(taskId);
-		const normalized: DiskTaskRecord = { ...rec, taskId, target, state };
+		const normalized: DiskTaskRecord = sanitizeDiskOptionalFields({ ...rec, taskId, target, state });
 		if (typeof rec.assigner === "string") normalized.assigner = rec.assigner.trim();
 		records.push(normalized);
 	}
@@ -326,7 +441,7 @@ function legacyUnmergedMessage(path: string, invalid: readonly string[]): string
 
 /** Rows skipped by the v1 snapshot migration for compatibility (the same sentence as `snapshotUnmergedMessage` in the foreground `task-store.ts`). */
 function snapshotUnmergedMessage(path: string, invalid: readonly string[]): string {
-	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an invalid state (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${path}`;
+	return `legacy snapshot tasks.json (v1) has ${invalid.length} record(s) with an unusable legacy entry (${invalid.join("; ")}); migration compatibility skips those rows and loads the rest, and they will no longer be included when written as v2: ${path}`;
 }
 
 /**

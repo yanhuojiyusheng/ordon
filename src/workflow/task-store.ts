@@ -453,8 +453,21 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 			invalid.push(`record #${index + 1} is missing taskId`);
 			continue;
 		}
+		try {
+			assertSafeName(taskId, "task id");
+		} catch (error) {
+			invalid.push(`record #${index + 1} (taskId=${JSON.stringify(taskId)}) has invalid taskId: ${(error as Error).message}`);
+			continue;
+		}
 		if (typeof entry.target !== "string" || !entry.target.trim()) {
 			invalid.push(`record #${index + 1} (taskId=${taskId}) is missing target`);
+			continue;
+		}
+		const rawTarget = entry.target.trim();
+		if (!isValidLedgerTarget(rawTarget)) {
+			invalid.push(
+				`record #${index + 1} (taskId=${taskId}) has invalid target ${JSON.stringify(rawTarget)}: expected "boss", a safe member name, or "pool:<safe name>"`,
+			);
 			continue;
 		}
   // The legacy package naturally allows a missing `state` (normalised to active during migration); an explicitly broken value is legal to reject for that one entry and goes into invalid rather than failing the whole package.
@@ -468,10 +481,83 @@ export function readLegacyAssigned(paths: StewardPaths): LegacyAssignedRead {
 			continue;
 		}
 		seen.add(taskId);
-		const record = { ...(entry as unknown as LegacyAssignedRecord), taskId, target: entry.target.trim() };
+		const record = { ...(entry as unknown as LegacyAssignedRecord), taskId, target: rawTarget };
 		if (typeof entry.assigner === "string") record.assigner = entry.assigner.trim();
+		else delete (record as Partial<LegacyAssignedRecord>).assigner;
 		if (typeof entry.assignerDepartment === "string") record.assignerDepartment = entry.assignerDepartment.trim();
 		else delete record.assignerDepartment;
+		// Drop malformed optional fields at the legacy read boundary too, so one bad legacy row cannot carry a
+		// non-string reportPath/lastReportText into the merged map and crash readTasks/updateTasks before the next write.
+		for (const key of [
+			"reportPath",
+			"lastReportText",
+			"taskFile",
+			"worktreeBranch",
+			"assignerLabel",
+			"reviewOf",
+			"title",
+			"parentTaskId",
+			"rootTaskId",
+			"workflowId",
+			"followUpOf",
+			"findingRef",
+			"goal",
+			"lastReworkText",
+			"worktreeId",
+			"deliverablePath",
+			"deliverableVerifySummary",
+			"lastBlockerText",
+		] as const) {
+			if (Object.hasOwn(record, key) && typeof (record as Record<string, unknown>)[key] !== "string") {
+				delete (record as Record<string, unknown>)[key];
+			}
+		}
+		const legacyRecord = record as LegacyAssignedRecord & Record<string, unknown>;
+		for (const key of [
+			"parentTaskId",
+			"rootTaskId",
+			"workflowId",
+			"followUpOf",
+			"findingRef",
+			"goal",
+			"lastReworkText",
+			"worktreeId",
+			"deliverablePath",
+			"deliverableVerifySummary",
+			"lastBlockerText",
+		] as const) {
+			const value = legacyRecord[key];
+			if (typeof value !== "string") continue;
+			const trimmed = value.trim();
+			if (trimmed) legacyRecord[key] = trimmed;
+			else delete legacyRecord[key];
+		}
+		const normalizedTitle = normalizeTaskTitle(legacyRecord.title);
+		if (normalizedTitle) legacyRecord.title = normalizedTitle;
+		else delete legacyRecord.title;
+		if (typeof legacyRecord.reviewOf === "string") legacyRecord.reviewOf = legacyRecord.reviewOf.trim();
+		for (const key of ["reworkCount", "deliverableVersion"] as const) {
+			const value = legacyRecord[key];
+			if (typeof value === "number" && Number.isFinite(value) && value >= 1) legacyRecord[key] = Math.floor(value);
+			else delete legacyRecord[key];
+		}
+		if (typeof legacyRecord.reviewOfVersion === "number" && Number.isFinite(legacyRecord.reviewOfVersion) && legacyRecord.reviewOfVersion >= 0) {
+			legacyRecord.reviewOfVersion = Math.floor(legacyRecord.reviewOfVersion);
+		} else {
+			delete legacyRecord.reviewOfVersion;
+		}
+		if (typeof legacyRecord.lastBlockerAt === "number" && Number.isFinite(legacyRecord.lastBlockerAt) && legacyRecord.lastBlockerAt > 0) {
+			legacyRecord.lastBlockerAt = Math.floor(legacyRecord.lastBlockerAt);
+		} else {
+			delete legacyRecord.lastBlockerAt;
+		}
+		if (
+			legacyRecord.reviewVerdict !== undefined &&
+			(typeof legacyRecord.reviewVerdict !== "object" || legacyRecord.reviewVerdict === null || Array.isArray(legacyRecord.reviewVerdict))
+		) {
+			delete legacyRecord.reviewVerdict;
+		}
+		if (legacyRecord.notes !== undefined && !Array.isArray(legacyRecord.notes)) delete legacyRecord.notes;
 		records.push(record);
 	}
 	return { status: "parsed", records, invalid, fingerprint };
