@@ -66,22 +66,28 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 	};
 }
 
-export const wfNodeInputSchema = Type.Object({
-	...makeAgentStepProps(false),
-	run: Type.Optional(
-		Type.Array(Type.String({ minLength: 1 }), {
-			minItems: 1,
-			maxItems: MAX_RUN_COMMANDS,
-			description: "0-token shell commands in pipeline worktree (pass/fail; no git push)",
-		}),
-	),
-	integration: Type.Optional(
-		Type.Enum(["on-overlap", "always", "never"], {
-			description: "[run] Trial-merge check if base branch advanced",
-		}),
-	),
-	pipe: Type.Optional(pipeSchema),
-});
+export const wfNodeInputSchema = Type.Object(
+	{
+		...makeAgentStepProps(false),
+		run: Type.Optional(
+			Type.Array(Type.String({ minLength: 1 }), {
+				minItems: 1,
+				maxItems: MAX_RUN_COMMANDS,
+				description: "0-token shell commands in pipeline worktree (pass/fail; no git push)",
+			}),
+		),
+		integration: Type.Optional(
+			Type.Enum(["on-overlap", "always", "never"], {
+				description: "[run] Trial-merge check if base branch advanced",
+			}),
+		),
+		pipe: Type.Optional(pipeSchema),
+	},
+	{
+		description:
+			"Either an Agent step ({ target, goal, writeScope?, files?, context?, readOnly?, independent?, pipe?, ... } — identical to top-level fields) OR a host 0-token shell gate ({ run: [...], integration? }).",
+	},
+);
 
 export const wfEdgeObjectSchema = Type.Object({
 	from: Type.String({ minLength: 1 }),
@@ -103,7 +109,10 @@ export const wfEdgeObjectSchema = Type.Object({
 });
 
 export const wfEdgeInputSchema = Type.Union([
-	Type.String({ minLength: 1 }),
+	Type.String({
+		minLength: 1,
+		description: 'Edge DSL: "a -> b -> c", "gate -> work (fail, max=2)", "audit#F1 -> fix (fail, pipe=full)", "<upstreamWfId> -> join"',
+	}),
 	wfEdgeObjectSchema,
 ]);
 

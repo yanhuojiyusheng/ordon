@@ -222,6 +222,9 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 		expect(md).toContain("writeScope");
 		expect(md).toContain("create_wf");
 		expect(md).toContain("finish_wf");
+		expect(md).toContain("auto-resets");
+		expect(md).toContain("independent: true");
+		expect(md).toContain("{ run }");
 		expect(md).not.toContain("rework_task");
 	}
 });

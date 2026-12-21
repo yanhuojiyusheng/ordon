@@ -16,7 +16,7 @@ export function createMemberCreateWfTool(generation: number, emit: EmitMemberEve
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			'Launch department workflow(s) or rework an existing wfId (round N+1). Two exclusive forms: (1) 1-node shortcut { target, goal, ... } (direct report/sub-manager/peer/pool); (2) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes). Every disconnected node or subgraph in nodes launches an independent parallel workflow (own wfId & lazy wt/<wfId>, returning as soon as done); chain known 0-token run checks, read-only evals, and fail->fix loops (max=1..5) with edges so hops run with 0 wake-ups.',
+			'Launch department workflow(s) or rework an existing wfId (round N+1). Two exclusive forms: (1) 1-node shortcut { target, goal, ... } (direct report/sub-manager/peer/pool); (2) graph workspace { nodes, edges?, output? } (no "owner"/"boss" nodes). Every disconnected node or subgraph in nodes launches an independent parallel workflow (own wfId & lazy wt/<wfId>, returning as soon as done); chain host 0-token { run } checks, read-only evals, and fail->fix loops (max=1..5) with edges so hops auto-retry with 0 wake-ups. Example write + 0-token host gate loop: { nodes: { work: { target: "w1", goal: "...", writeScope: ["path/a"] }, gate: { run: ["..."] } }, edges: ["work -> gate", "gate -> work (fail, max=2)"] }. Clean-room explorer acceptance (strips [BOARD]/[FACTS], resets context, inherits parent goal): { target: "<explorer|explorer-pool>", independent: true }.',
 		promptSnippet:
 			"Launch or rework department workflows: 1-node shortcut { target, goal } or { nodes, edges } graph (disconnected subgraphs run in parallel).",
 		parameters: memberCreateWfParametersSchema,
