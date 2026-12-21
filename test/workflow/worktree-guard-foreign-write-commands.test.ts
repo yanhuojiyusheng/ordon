@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	checkWorktreeToolCall,
+	containsCrossWorktreeWriteCommand,
 	containsGitStashCommand,
 	containsWorktreeDepInstallCommand,
 	containsWorktreeNodeModulesSymlinkCommand,
@@ -1492,6 +1493,42 @@ describe("worktree-guard: bash array-subscript arithmetic bypass", () => {
 				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
 				`expected safe builtin allowed: ${command}`,
 			).toBeUndefined();
+		}
+	});
+});
+
+describe("worktree-guard: watch shell payload recursion", () => {
+	it("inspects quoted watch payloads instead of basename-truncating them", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const commands = [
+			`watch -n 0.2 'rm -f ${repo}/src/a.ts'`,
+			`watch 'git -C ${repo} stash'`,
+			`watch 'cp ${ownWt}/src/a.ts ${repo}/src/a.ts'`,
+			`watch 'sed -i s/a/b/ ${repo}/src/a.ts'`,
+			`watch 'ln -s /tmp/x ${ownWt}/node_modules'`,
+		];
+		for (const command of commands) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options)?.block,
+				`expected watch payload to be blocked: ${command}`,
+			).toBe(true);
+		}
+		expect(containsCrossWorktreeWriteCommand(commands[0]!, ownWt, repo)).toBe(true);
+		expect(containsGitStashCommand(commands[1]!, 0, ownWt)).toBe(true);
+		expect(containsCrossWorktreeWriteCommand(commands[2]!, ownWt, repo)).toBe(true);
+		expect(containsCrossWorktreeWriteCommand(commands[3]!, ownWt, repo)).toBe(true);
+		expect(containsWorktreeNodeModulesSymlinkCommand(commands[4]!)).toBe(true);
+
+		for (const command of [`watch -n 1 'ls'`, `watch 'git status'`]) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected read-only watch payload allowed: ${command}`,
+			).toBeUndefined();
+			expect(containsCrossWorktreeWriteCommand(command, ownWt, repo)).toBe(false);
+			expect(containsGitStashCommand(command, 0, ownWt)).toBe(false);
+			expect(containsWorktreeDepInstallCommand(command)).toBe(false);
+			expect(containsWorktreeNodeModulesSymlinkCommand(command)).toBe(false);
 		}
 	});
 });

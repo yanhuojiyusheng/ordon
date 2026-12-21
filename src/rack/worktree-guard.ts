@@ -772,6 +772,15 @@ interface ExpandedHeadInfo {
 	rawArgs: readonly ShellWord[];
 }
 
+interface CommandHeadProbe {
+	expanded: boolean;
+	expandedHead?: ExpandedHeadInfo;
+	/** A transparent wrapper was skipped before the command head. */
+	sawWrapper?: boolean;
+	/** Index of the first argument after a `watch` wrapper's options; `watch` hands it to a shell. */
+	watchPayloadStart?: number;
+}
+
 function tokenizeSegment(segment: string): ShellWord[][] {
 	const words: ShellWord[] = [];
 	const folded: ShellWord[] = [];
@@ -961,7 +970,7 @@ function commandHeadIndex(
 	tokens: string[],
 	stopAtEnv: boolean,
 	raw?: readonly ShellWord[],
-	probe?: { expanded: boolean; expandedHead?: ExpandedHeadInfo },
+	probe?: CommandHeadProbe,
 ): number {
 	const wordHasExpandedBasename = (word: ShellWord | undefined): boolean =>
 		Boolean(word && (word.basenameExpanded ?? word.expanded));
@@ -996,6 +1005,7 @@ function commandHeadIndex(
 		const base = commandBasename(tok);
 		if (stopAtEnv && base === "env") return idx;
 		if (TRANSPARENT_WRAPPERS.has(base)) {
+			if (probe) probe.sawWrapper = true;
 			if (wordHasExpandedBasename(raw?.[idx])) recordExpandedHead(idx);
 			idx++;
 			// Skip the wrapper command's own options (plus timeout's duration argument).
@@ -1021,6 +1031,7 @@ function commandHeadIndex(
 				}
 				break;
 			}
+			if (base === "watch" && probe && probe.watchPayloadStart === undefined) probe.watchPayloadStart = idx;
 			continue;
 		}
 		if (wordHasExpandedBasename(raw?.[idx])) recordExpandedHead(idx);
@@ -1092,11 +1103,11 @@ function mergePrefixEnv(
 function unwrapCommandTokens(
 	tokens: string[],
 	raw?: readonly ShellWord[],
-	probe?: { expanded: boolean },
-): { cmd: string; rest: string[] } | undefined {
+	probe?: CommandHeadProbe,
+): { cmd: string; rest: string[]; headIndex: number } | undefined {
 	const idx = commandHeadIndex(tokens, false, raw, probe);
 	if (idx >= tokens.length) return undefined;
-	return { cmd: commandBasename(tokens[idx]!), rest: tokens.slice(idx + 1) };
+	return { cmd: commandBasename(tokens[idx]!), rest: tokens.slice(idx + 1), headIndex: idx };
 }
 
 /** Join tokenized words back into shell text while preserving folded-expansion markers (`$BIN stash` inside find -exec). */
@@ -1165,6 +1176,17 @@ function resolveShellWord(word: ShellWord | undefined, ctx: ShellVarContext | un
 function resolveWordText(word: ShellWord | undefined, fallback: string, ctx: ShellVarContext | undefined): string | undefined {
 	if (!word?.expanded) return fallback;
 	return resolveShellWord(word, ctx);
+}
+
+/** Rejoin a nested shell payload, restoring folded expansions so the recursive tokenizer sees their real source text. */
+function nestedShellPayload(tokens: string[], words: readonly ShellWord[], start: number): string {
+	return tokens
+		.slice(start)
+		.map((token, offset) => {
+			const word = words[start + offset];
+			return word?.expanded ? restoreShellWordExpansions(word, token) : token;
+		})
+		.join(" ");
 }
 
 /** Restore raw expansion markers (`${__STEWARD_SUB_N__}` / `$VAR`) so a nested payload can be inspected again. */
@@ -1363,12 +1385,31 @@ function inspectShellCommand(
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
 				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
 			}
-			const headProbe: { expanded: boolean; expandedHead?: ExpandedHeadInfo } = { expanded: false };
+			const headProbe: CommandHeadProbe = { expanded: false };
 			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
 			if (!unwrapped) continue;
-			const { cmd, rest } = unwrapped;
+			const { cmd, rest, headIndex } = unwrapped;
 			// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
 			const raw = words.slice(words.length - rest.length);
+
+			// `watch [options] <command...>` joins the remaining words and runs them through a shell, so the whole payload
+			// is shell text: never basename-truncate it (`watch 'rm -f /repo/src/a.ts'` would collapse to `a.ts`).
+			if (headProbe.watchPayloadStart !== undefined) {
+				if (depth < 4) {
+					const payload = nestedShellPayload(tokens, words, headProbe.watchPayloadStart);
+					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+				}
+				continue;
+			}
+			// A wrapper payload containing whitespace is also shell text (or a quoted command line); recursing keeps its
+			// full path/subcommand instead of feeding the whole string to `commandBasename`.
+			if (headProbe.sawWrapper && /\s/.test(tokens[headIndex] ?? "")) {
+				if (depth < 4) {
+					const payload = nestedShellPayload(tokens, words, headIndex);
+					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+				}
+				continue;
+			}
 
 			// A leading `cd <dir>` moves the rest of the command: alias lookup has to follow it (`cd B && git q`).
 			// Resolve static shell assignments (`DIR=/repo; cd "$DIR"`) so foreign paths stay trackable; anything else
