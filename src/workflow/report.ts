@@ -306,7 +306,7 @@ function isCredentialKeyName(key: string, includeHeaders = true): boolean {
 	if (hasExemptMetadataSuffix(segments)) return false;
 	if (includeHeaders) {
 		const exact = key.replace(/^--?/, "").toLowerCase();
-		if (/^(?:auth|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)$/.test(exact)) return true;
+		if (/^(?:x[_-]?)?auth$|^(?:authorization|proxy[_-]?authorization|(?:x[_-]?)?cookie|set[_-]?cookie)$/.test(exact)) return true;
 	}
 	for (let i = 0; i < segments.length; i += 1) {
 		const segment = segments[i]!;
@@ -705,8 +705,11 @@ export function redactCommandSecrets(text: string): string {
 		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
 			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
 			const inner = quote ? arg.slice(1, -1) : arg;
-			const parsed = /^((?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*:\s*)(.*)$/i.exec(inner);
-			return parsed ? `${prefix}${quote}${parsed[1]}[REDACTED]${quote}` : _match;
+			// Any credential-shaped header (`X-Api-Token`, `X-Token`, `X-Auth`, …) is masked regardless of value shape; the
+			// old hardcoded narrow header list let short all-letter tokens through while `Content-Type`/`Accept` stay readable.
+			const parsed = /^([^:\r\n]+?)(\s*:\s*)(.*)$/.exec(inner);
+			if (!parsed || !isCredentialKeyName(parsed[1]!.trim())) return _match;
+			return `${prefix}${quote}${parsed[1]!}${parsed[2] ?? ""}[REDACTED]${quote}`;
 		})
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
 		.replace(SECRET_ASSIGN_RE, redactSecretAssignment)
