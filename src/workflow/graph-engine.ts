@@ -1308,6 +1308,27 @@ async function releaseTemporaryParticipantsForWorkflow(
 	return notes;
 }
 
+/**
+ * Shared close-out for every successful terminal archive (`finish_wf` done/cancel, terminal-leftover retry and
+ * startup/resume reconciliation): wake downstream workflows bound to the settled workflow, release its temporary
+ * participants (the release guard keeps any member still referenced by another open workflow, and passes this
+ * workflow id so its already-removed ledger row never counts as an open reference), then sweep deferred holds.
+ */
+async function finishArchivedWorkflowCloseout(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wf: GraphWorkflowRecord,
+	actor: string,
+): Promise<string[]> {
+	await triggerDownstreamWorkflows(host, hooks, wf.id);
+	const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, wf, actor);
+	const sweepNotes =
+		!host.stopped && !host.closing && !host.isPaused
+			? await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[])
+			: [];
+	return [...new Set([...tempNotes, ...sweepNotes])];
+}
+
 // ---------------------------------------------------------------------------
 // Effect execution (outside the lock)
 // ---------------------------------------------------------------------------
@@ -2289,11 +2310,11 @@ function reconcileTerminalWorkflowForHost(
 		host.onWarning(`workflow ${wf.id} is ${status} but its archive could not be completed: ${archived.message}; it stays in the ledger for a later retry`);
 		return false;
 	}
-	void triggerDownstreamWorkflows(host, hooks, wf.id).catch((error) => {
+	void finishArchivedWorkflowCloseout(host, hooks, wf, "boss").catch((error) => {
 		appendCrashLog({
 			source: "workflow-reconcile",
 			cwd: host.cwd,
-			summary: `workflow archive reconciliation downstream wake failed for ${wf.id}: ${(error as Error).message}`,
+			summary: `workflow archive reconciliation close-out failed for ${wf.id}: ${(error as Error).message}`,
 			error,
 		});
 	});
@@ -2975,15 +2996,23 @@ export async function finishWfForHost(
 					reason: terminalArchiveReasonOf(wf),
 					finishedAt: wf.updatedAt,
 				});
+				if (!archivedNow.ok) {
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: entryOutcome,
+						message: `Workflow "${entry.wfId}" is ${wf.status} but archiving failed: ${archivedNow.message}. It stays in the ledger for a later retry.`,
+					});
+					continue;
+				}
+				const releaseNotes = await finishArchivedWorkflowCloseout(host, hooks, wf, actor);
+				const tempSuffix = releaseNotes.length > 0 ? `\n${releaseNotes.join("\n")}` : "";
 				results.push({
 					wfId: entry.wfId,
-					ok: archivedNow.ok,
+					ok: true,
 					outcome: entryOutcome,
-					message: archivedNow.ok
-						? `Workflow "${entry.wfId}" was already ${wf.status} and is now archived (no finish_wf needed).`
-						: `Workflow "${entry.wfId}" is ${wf.status} but archiving failed: ${archivedNow.message}. It stays in the ledger for a later retry.`,
+					message: `Workflow "${entry.wfId}" was already ${wf.status} and is now archived (no finish_wf needed).${tempSuffix}`,
 				});
-				if (archivedNow.ok) await triggerDownstreamWorkflows(host, hooks, entry.wfId);
 				continue;
 			}
 
@@ -3095,19 +3124,7 @@ export async function finishWfForHost(
 						continue;
 					}
 				}
-				await triggerDownstreamWorkflows(host, hooks, entry.wfId);
-				// Cancelling a workflow must release its temporary participants (standalone members and temporary departments) exactly like
-				// the done path and the auto-cancel path do: while the workflow was open their release was deferred without a hold marker,
-				// so only this explicit release pass (after the workflow left the ledger) can settle them.
-				const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, archivedSnapshot ?? wf, actor);
-				const sweepNotes =
-					!host.stopped && !host.closing && !host.isPaused
-						? await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[])
-						: [];
-				for (const poolName of workflowParticipantPools(host, archivedSnapshot ?? wf)) {
-					await host.onPoolTaskSettled(poolName).catch(() => {});
-				}
-				const releaseNotes = [...new Set([...tempNotes, ...sweepNotes])];
+				const releaseNotes = await finishArchivedWorkflowCloseout(host, hooks, archivedSnapshot ?? wf, actor);
 				const tempSuffix = releaseNotes.length > 0 ? `\n${releaseNotes.join("\n")}` : "";
 				results.push({
 					wfId: entry.wfId,
@@ -3256,9 +3273,8 @@ export async function finishWfForHost(
 					continue;
 				}
 			}
-			await triggerDownstreamWorkflows(host, hooks, entry.wfId);
-			const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, archivedSnapshot ?? wf, actor);
-			const tempSuffix = tempNotes.length > 0 ? `\n${tempNotes.join("\n")}` : "";
+			const releaseNotes = await finishArchivedWorkflowCloseout(host, hooks, archivedSnapshot ?? wf, actor);
+			const tempSuffix = releaseNotes.length > 0 ? `\n${releaseNotes.join("\n")}` : "";
 			results.push({
 				wfId: entry.wfId,
 				ok: true,
