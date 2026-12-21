@@ -45,11 +45,11 @@ export const MAX_PROTOCOL_FRAME_CHARS = 8 * 1024 * 1024;
  * It only affects human-visible text (e.g. model fallback warnings); an unreadable config counts as English and is not treated as an error.
  */
 export function memberLanguageOf(stewardRoot: string): StewardLanguage {
-	const candidates = [
-		join(stewardRoot, "config.json"),
-		join(stewardRoot, "..", "..", "config.json"),
-		globalConfigCandidate(),
-	];
+	// Only a `teams/<name>` root sits two levels below the project `.pi/steward`; a project-level root must never climb
+	// into the repo root and read a stray `<repo>/config.json` as steward config.
+	const projectConfig =
+		basename(dirname(stewardRoot)) === "teams" ? join(stewardRoot, "..", "..", "config.json") : undefined;
+	const candidates = [join(stewardRoot, "config.json"), projectConfig, globalConfigCandidate()];
 	for (const candidate of candidates) {
 		if (!candidate) continue;
 		try {

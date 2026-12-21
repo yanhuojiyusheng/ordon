@@ -1770,6 +1770,29 @@ it("member model-degradation warnings echo the on-disk config language: a zh tea
 	}
 });
 
+it("memberLanguageOf reads the project-level config only for a teams/<name> steward root", () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-lang-root-layout-"));
+	trackTempDir(dir);
+	const projectRoot = join(dir, ".pi", "steward");
+	const teamRoot = join(projectRoot, "teams", "default");
+	mkdirSync(teamRoot, { recursive: true });
+	// A stray <repo>/config.json (a plain repo config) must never be read as the project steward config.
+	writeFileSync(join(dir, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
+	const savedGlobal = process.env.PI_STEWARD_GLOBAL_CONFIG;
+	try {
+		process.env.PI_STEWARD_GLOBAL_CONFIG = "none";
+		expect(memberLanguageOf(projectRoot), "a project-level steward root ignores <repo>/config.json").toBe("en");
+		expect(memberLanguageOf(teamRoot), "a teams/<name> root ignores <repo>/config.json too").toBe("en");
+		// The project's own .pi/steward/config.json still applies to both layouts.
+		writeFileSync(join(projectRoot, "config.json"), JSON.stringify({ language: "zh" }), "utf8");
+		expect(memberLanguageOf(projectRoot), "the project steward config itself is read").toBe("zh");
+		expect(memberLanguageOf(teamRoot), "a teams/<name> root reads the project-level config two levels up").toBe("zh");
+	} finally {
+		if (savedGlobal === undefined) delete process.env.PI_STEWARD_GLOBAL_CONFIG;
+		else process.env.PI_STEWARD_GLOBAL_CONFIG = savedGlobal;
+	}
+});
+
 it("tool_update heartbeat: accepted by protocol, refreshes idle watchdog without tripping no-settle, and keeps StatusTracker fresh without bumping revision", async () => {
 	// 1) Protocol IPC boundary accepts lightweight `tool_update`
 	expect(isRackEvent({ kind: "tool_update", tool: "bash", generation: 1 })).toBe(true);
