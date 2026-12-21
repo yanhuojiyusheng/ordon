@@ -123,15 +123,13 @@ function renderChrome(
 			: snapshot.hasTraces
 				? pickLang(lang, bi(`${snapshot.traceSummary.totals.records} trace records`, `流水 ${snapshot.traceSummary.totals.records} 条`))
 				: pickLang(lang, bi("no trace records", "无 trace 流水"));
-		canvas.drawText(
-			w - visibleWidth(rightMark) - 1,
-			1,
-			rightMark,
-			palette.style("dim"),
-			Math.max(0, w - tx - 1),
-			true,
-			palette.ascii,
-		);
+		const markW = visibleWidth(rightMark);
+		// Only draw the mark when it truly fits after the tabs: right-aligning a wider mark would start left of `tx`
+		// and overwrite the last tab label. `avail` leaves one blank gap column between the tabs and the mark.
+		const avail = w - tx - 1;
+		if (markW > 0 && markW <= avail) {
+			canvas.drawText(w - markW - 1, 1, rightMark, palette.style("dim"), avail, true, palette.ascii);
+		}
 	}
 
 	// Row 2: separator
