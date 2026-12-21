@@ -11,17 +11,23 @@ import {
 	type GlobalConfigNotice,
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
-import { type NotPromise, ProjectBusyError, withPathLock, withStateLock } from "../project/lock.js";
-import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, notesFile, pauseStateFile, memberDeliverableFile, memberWorktreesDir, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { type NotPromise, ProjectBusyError, withStateLock } from "../project/lock.js";
+import { bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
-import { authorizeShellCommand, deriveExecutionPolicy } from "../rack/worktree-guard.js";
+import { runBgTaskForHost, type BgTaskExecHost } from "./bg-task-exec.js";
+import {
+	executeMemberNoteForHost,
+	prependNotesForHost,
+	readNotesForHost,
+	writeNotesForHost,
+	type RuntimeNotesHost,
+} from "./runtime-notes.js";
 import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } from "../rack/model-spec.js";
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
-import { authorize, locate } from "../team/authz.js";
-import { actingSuperiorOfDepartment, alignDepartments, departmentBy, departmentOf, departmentTreeOrder, isSameOrDirectChildDepartment, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
 	BossCreateWfParams,
@@ -33,7 +39,7 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
-import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
 import {
 	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
@@ -78,7 +84,6 @@ import {
 } from "./acceptance-runner.js";
 import {
 	BgTaskManager,
-	captureBgGitSnapshot,
 	extractBgCheckSummary,
 	type BgTaskActionResult,
 	type BgTaskCompletionEvent,
@@ -97,7 +102,7 @@ import { aggregatePreCrashTraceUsage, TaskUsageTracker } from "./task-usage.js";
 import { planCounts, type TaskPlanSnapshot } from "./task-plan.js";
 import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } from "./readonly.js";
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
-import { MAX_NOTES_CHARS, notesLockName, parseNoteEntries, prependBoundedNote, prependBoundedNoteEntries, redactCommandSecrets, writeNoteFile, type SnapshotMemory } from "./report.js";
+import { redactCommandSecrets, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
@@ -3047,211 +3052,54 @@ export class StewardRuntime {
 		return notes;
 	}
 
+	private bgTaskExecHost(): BgTaskExecHost {
+		return {
+			cwd: this.cwd,
+			paths: this.paths,
+			team: this.team,
+			assignedTasks: this.assignedTasks,
+			closing: this.closing,
+			stopped: this.stopped,
+			isPaused: this.isPaused,
+			sandboxed: this.sandboxed,
+			bgTasks: this.bgTasks,
+			waitBarriers: this.waitBarriers,
+			reload: () => this.reload(),
+			reloadAssignedTasks: () => this.tasks.reloadAssignedTasks(),
+			worktreeOf: (id) => this.worktrees.worktreeOf(id),
+			departmentWorktreeOf: (dept) => this.worktrees.departmentWorktreeOf(dept),
+			resolveWorktreeDepartment: (wt) => this.resolveWorktreeDepartment(wt),
+			blockedFromEditing: () => this.blockedFromEditing(),
+			shellGate: (cmd, sandboxed) => this.shellGate(cmd, sandboxed),
+			noteAcknowledgedBgTask: (id) => this.noteAcknowledgedBgTask(id),
+			deliverBarrierRelease: (entry, triggerId) => this.delivery.deliverBarrierRelease(entry, triggerId),
+			onChange: () => this.options.onChange?.(),
+			checkWaitStalls: (skipOwners) => this.checkWaitStalls(skipOwners),
+			retryDeferredTemporaryReleases: (owner) => this.retryDeferredTemporaryReleases(owner),
+		};
+	}
+
+	private notesHost(): RuntimeNotesHost {
+		return {
+			paths: this.paths,
+			team: this.team,
+			assignedTasks: this.assignedTasks,
+			reload: () => this.reload(),
+			reloadAssignedTasks: () => this.tasks.reloadAssignedTasks(),
+			mutateAssignedTasks: (mutate, options) => this.tasks.mutateAssignedTasks(mutate, options),
+			codenameOf: (name) => this.codenameOf(name),
+			syncMemberContext: (member, force) => this.syncMemberContext(member, force),
+			emitViz: (event) => this.emitViz(event),
+		};
+	}
+
 	/**
 	 * Execute a managed asynchronous background command (`bg_task`) for Boss or a sitting Manager.
 	 * Enforces role authorization, directory isolation, empty-team / root-repo read-only sandboxing,
 	 * concurrency caps, Git commit-drift tracking, and process-group lifecycle cleanup.
 	 */
 	runBgTask(owner: string, params: BgTaskRequestParams, actorGeneration?: number): BgTaskActionResult {
-		if (this.closing || this.stopped) {
-			return { ok: false, text: "steward is shut down" };
-		}
-		this.reload();
-		const isBoss = owner === "boss";
-		let member: Member | undefined;
-		if (!isBoss) {
-			member = this.team.members[owner];
-			if (!member) {
-				return { ok: false, text: `Refused: unknown member "${owner}".` };
-			}
-			if (actorGeneration !== undefined && (member.generation ?? 1) !== actorGeneration) {
-				return { ok: false, text: "Member session has expired or its generation is stale." };
-			}
-			if (member.role !== "manager") {
-				return { ok: false, text: "Refused: bg_task is only available to boss and department managers." };
-			}
-		}
-
-		const action = params.action ?? (params.command?.trim() ? "start" : "list");
-		if (action === "list") {
-			return this.bgTasks.list(owner);
-		}
-		if (action === "status") {
-			if (!params.id?.trim()) {
-				return { ok: false, text: "Refused: bg_task status requires id (call bg_task({ action: \"list\" }) to see ids)." };
-			}
-			const res = this.bgTasks.status(owner, params.id, params.tailLines);
-			if (res.ok && res.task && res.task.status !== "running") {
-				this.noteAcknowledgedBgTask(res.task.id);
-			}
-			return res;
-		}
-		if (action === "cancel") {
-			if (!params.id?.trim()) {
-				return { ok: false, text: "Refused: bg_task cancel requires id." };
-			}
-			const targetId = params.id.trim();
-			const res = this.bgTasks.cancel(owner, targetId);
-			if (res.ok) {
-				this.noteAcknowledgedBgTask(targetId);
-				const wokenOwners = new Set<string>();
-				for (const entry of this.waitBarriers.settle(new Set([targetId]), "cancelled")) {
-					wokenOwners.add(entry.owner);
-					this.delivery.deliverBarrierRelease(entry, targetId);
-				}
-				this.options.onChange?.();
-				this.checkWaitStalls(wokenOwners);
-				// Cancelled tasks never emit onComplete, so retry any temporary release they were holding.
-				void this.retryDeferredTemporaryReleases(owner);
-			}
-			return res;
-		}
-
-		if (this.isPaused) {
-			return { ok: false, text: "The team is paused; call resume (or /steward resume) before starting a background task." };
-		}
-		let command = params.command?.trim() ?? "";
-		if (!command) {
-			return { ok: false, text: "Refused: bg_task start requires a non-empty command." };
-		}
-
-		let targetDir = this.cwd;
-		let dirLabel = "root";
-		let boundTaskId: string | undefined;
-		let sandboxArgv: string[] | undefined;
-
-		const resolveBgWorktree = (ref: string) => {
-			const direct = this.worktrees.worktreeOf(ref);
-			if (direct) return direct;
-			const wf = ownWorkflow(readWorkflowLedger(this.paths), ref);
-			if (wf?.worktreeId) {
-				const byWf = this.worktrees.worktreeOf(wf.worktreeId);
-				if (byWf) return byWf;
-			}
-			this.tasks.reloadAssignedTasks();
-			const rec = this.assignedTasks.get(ref);
-			const linkedId = rec?.worktreeId ?? rec?.workflowId;
-			if (linkedId) {
-				const byStep = this.worktrees.worktreeOf(linkedId);
-				if (byStep) return byStep;
-			}
-			return undefined;
-		};
-
-		const cleanRef = params.wfId?.trim() || params.taskId?.trim();
-		if (isBoss) {
-			if (cleanRef) {
-				const wt = resolveBgWorktree(cleanRef);
-				if (!wt || !existsSync(wt.path)) {
-					return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
-				}
-				targetDir = wt.path;
-				dirLabel = isDepartmentWorktree(wt)
-					? `dept:${wt.department ?? cleanRef}`
-					: wt.taskId.startsWith("wf-")
-						? `wf:${wt.taskId}`
-						: `task:${wt.taskId}`;
-				boundTaskId = wt.taskId;
-			}
-			const blocked = this.blockedFromEditing();
-			if (blocked) {
-				const gate = this.shellGate(command, this.sandboxed);
-				if (!gate.allow) {
-					return { ok: false, text: blocked };
-				}
-				sandboxArgv = gate.argv;
-				if (dirLabel === "root") dirLabel = "root (read-only)";
-			}
-		} else {
-			const mgr = member!;
-			const mgrDept = (mgr.department ?? "").trim();
-			if (cleanRef) {
-				const wt = resolveBgWorktree(cleanRef);
-				if (!wt || !existsSync(wt.path)) {
-					return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
-				}
-				const wtDept = this.resolveWorktreeDepartment(wt) ?? "";
-				// Scope follows the existing worktree list/prune semantics (runtime-delivery.ts:3595): a manager covers its own
-				// department and direct sub-departments (`wtDept` is same-or-direct-child of `mgrDept`), never a parent or sibling
-				// department (upward access is only possible through an acting-superior vacancy below).
-				const inDeptScope = Boolean(
-					mgrDept &&
-						wtDept &&
-						(wtDept === mgrDept ||
-							isSameOrDirectChildDepartment(this.team, wtDept, mgrDept) ||
-							actingSuperiorOfDepartment(this.team, wtDept) === mgr.name),
-				);
-				const authorized = wt.assigner === mgr.name || wt.owner === mgr.name || inDeptScope;
-				if (!authorized) {
-					return { ok: false, text: `Refused: worktree "${cleanRef}" is outside your department's scope.` };
-				}
-				targetDir = wt.path;
-				dirLabel = isDepartmentWorktree(wt)
-					? `dept:${wtDept || mgrDept}`
-					: wt.taskId.startsWith("wf-")
-						? `wf:${wt.taskId}`
-						: `task:${wt.taskId}`;
-				boundTaskId = wt.taskId;
-			} else {
-				const deptWt = mgrDept ? this.worktrees.departmentWorktreeOf(mgrDept) : undefined;
-				if (deptWt && existsSync(deptWt.path)) {
-					targetDir = deptWt.path;
-					dirLabel = `dept:${mgrDept}`;
-					boundTaskId = deptWt.taskId;
-				} else if (captureBgGitSnapshot(this.cwd).isGit) {
-					const gate = this.shellGate(command, this.sandboxed);
-					if (!gate.allow) {
-						return {
-							ok: false,
-							text: "Refused: your department has no active worktree yet, so running potentially mutating commands in the root repository is blocked. Call worktree({ action: \"init\" }) first, or run a read-only command.",
-						};
-					}
-					sandboxArgv = gate.argv;
-					dirLabel = "root (read-only)";
-				}
-			}
-			// `bg_task` runs host-side in `targetDir`, bypassing the member's `tool_call` guard. Route through the
-			// shared execution policy chokepoint so isolation, read-only, and delivered-frozen invariants are derived
-			// atomically from the live task ledger identically to Rack `tool_call`.
-			const ownWorktreesDir = memberWorktreesDir(this.paths, member!.name, member!.generation ?? 1, member!.sessionFile);
-			const policy = deriveExecutionPolicy({
-				actor: { kind: "member", name: member!.name, role: member!.role, generation: member!.generation ?? 1 },
-				cwd: targetDir,
-				repoRoot: this.cwd,
-				hasWorktreeLock: true,
-				...(boundTaskId ? { boundTaskId } : {}),
-				ownWorktreesDir,
-				openTasks: [...this.assignedTasks.values()],
-				forceReadOnlyRoot: dirLabel === "root (read-only)",
-				enableReadonlySandbox: false,
-				enableWorktreeSandbox: this.sandboxed,
-			});
-			const auth = authorizeShellCommand(policy, command, { applyEnvPrefix: policy.readOnlyTask });
-			if (!auth.allow) {
-				return { ok: false, text: auth.reason };
-			}
-			command = auth.command;
-			if (!sandboxArgv && auth.sandboxArgv) {
-				sandboxArgv = auth.sandboxArgv;
-			}
-		}
-
-		const startFingerprint = boundTaskId ? computeWorktreeContentFingerprint(targetDir) : undefined;
-		const started = this.bgTasks.start({
-			owner,
-			...(member?.department ? { ownerDepartment: member.department } : {}),
-			...(member ? { ownerGeneration: member.generation ?? 1 } : {}),
-			command,
-			...(params.label?.trim() ? { label: params.label.trim() } : {}),
-			dir: targetDir,
-			dirLabel,
-			...(boundTaskId ? { taskId: boundTaskId } : {}),
-			...(startFingerprint ? { startFingerprint } : {}),
-			...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
-			...(sandboxArgv ? { sandboxArgv } : {}),
-		});
-		if (started.ok) this.options.onChange?.();
-		return started;
+		return runBgTaskForHost(this.bgTaskExecHost(), owner, params, actorGeneration);
 	}
 
 	deliverReceipt(
@@ -3274,67 +3122,7 @@ export class StewardRuntime {
 	}
 
 	private executeMemberNote(actor: MemberIdentity, event: NoteEvent): MemberRpcReply {
-		const sender = this.reload().members[actor.name];
-		if (!sender || sender.name === "boss" || (sender.generation ?? 1) !== actor.generation) {
-			return { ok: false, text: "Member session has expired or its generation is stale" };
-		}
-		const verdict = authorize(this.team, { from: actor.name, action: "note", target: event.target });
-		const target = verdict.ok ? locate(this.team, event.target) : undefined;
-		if (!target) {
-			return { ok: false, text: verdict.reason ?? "note refused" };
-		}
-		if (typeof event.text !== "string") {
-			return { ok: false, text: "note content must be a string" };
-		}
-		if (!hasVisibleText(event.text)) {
-			// // A note that is pure whitespace or only zero-width characters would persist as a single signature line, recording nothing yet replying "noted";
-			// // the test and wording are the same as writeNotes().
-			return { ok: false, text: "note content cannot be empty" };
-		}
-		const rawScopeId = event.wfId !== undefined ? event.wfId : event.taskId;
-		if (rawScopeId !== undefined && typeof rawScopeId !== "string") {
-			return { ok: false, text: "wfId must be a string" };
-		}
-		const cleanScopeId = rawScopeId?.trim() || undefined;
-		try {
-			let destPath: string;
-			let scopedKind: "wf" | "task" | undefined;
-			let resolvedScopeId = cleanScopeId;
-			if (cleanScopeId) {
-				const saved = this.saveScopedNote(target.name, cleanScopeId, event.text, "prepend", sender.codename, sender.name);
-				scopedKind = saved.kind;
-				resolvedScopeId = saved.id;
-				destPath = `${saved.kind}:${saved.id}`;
-			} else {
-				// // Shares the notesLockName path lock with writeNotes: a member's note event and boss's whole-file overwrite cannot eat each other.
-				destPath = notesFile(this.paths, target.name, target.generation ?? 1, target.sessionFile);
-				prependBoundedNote(
-					destPath,
-					`[${sender.codename}] ${event.text}`,
-					MAX_NOTES_CHARS,
-					this.paths.locks,
-				);
-			}
-			void this.syncMemberContext(target.name, true).catch(() => {});
-			this.emitViz({
-				kind: "message",
-				from: sender.name,
-				fromLabel: sender.codename,
-				to: target.name,
-				toLabel: target.codename,
-				messageKind: "note",
-				summary: event.text,
-			});
-			return {
-				ok: true,
-				text: resolvedScopeId
-					? `Note recorded on ${scopedKind === "wf" ? "workflow" : "task"} ${resolvedScopeId} for ${target.name} (shown first in [NOTES]; auto-cleaned on finish_wf).`
-					: `Note recorded; it will be carried along in [NOTES] for ${target.name}.`,
-				details: { target: target.name, path: destPath, ...(resolvedScopeId ? { wfId: resolvedScopeId, taskId: resolvedScopeId } : {}) },
-			};
-		} catch (error) {
-			return { ok: false, text: `Cannot save the note: ${(error as Error).message}` };
-		}
+		return executeMemberNoteForHost(this.notesHost(), actor, event);
 	}
 
 	async handleMemberRpc(member: string, request: MemberRpcPayload): Promise<MemberRpcReply> {
@@ -4769,190 +4557,20 @@ export class StewardRuntime {
 		return member?.codename?.trim() || name;
 	}
 
-	private saveWorkflowNote(
-		targetName: string,
-		wfId: string,
-		text: string,
-		mode: "prepend" | "replace",
-		authorLabel?: string,
-		actor?: string,
-	): { kind: "wf"; id: string } {
-		const cleanWfId = wfId.trim();
-		if (!cleanWfId) throw new Error("wfId cannot be empty");
-		if (!this.team.members[targetName]) {
-			throw new Error(`Unknown or off-duty member "${targetName}" (workflow notes can only target seated team members)`);
-		}
-		const safeText = redactCommandSecrets(text);
-		mutateWorkflowLedger(this.paths, (ledger, markDirty) => {
-			const wf = ownWorkflow(ledger, cleanWfId);
-			if (!wf) {
-				throw new Error(`Workflow ${cleanWfId} not found or already archived (omit wfId for a persistent project note)`);
-			}
-			if (actor && actor !== "boss") {
-				const actorMember = this.team.members[actor];
-				const actorDept = (actorMember?.department ?? "").trim();
-				const wfDept = (wf.ownerDepartment ?? "").trim();
-				const inDeptScope = Boolean(
-					actorDept &&
-						wfDept &&
-						(wfDept === actorDept ||
-							isSameOrDirectChildDepartment(this.team, wfDept, actorDept) ||
-							actingSuperiorOfDepartment(this.team, wfDept) === actor),
-				);
-				if (wf.owner !== actor && !inDeptScope) {
-					throw new Error(`Workflow ${cleanWfId} is outside your department's scope`);
-				}
-			}
-			const notesMap: Record<string, string[]> = wf.notes ?? Object.create(null);
-			if (mode === "replace") {
-				const parsed = parseNoteEntries(safeText);
-				notesMap[targetName] = parsed.length > 0 ? parsed : [safeText];
-			} else {
-				const entry = authorLabel ? `[${authorLabel}] ${safeText}` : safeText;
-				const existing = (Object.hasOwn(notesMap, targetName) ? notesMap[targetName]! : []).map((item) =>
-					redactCommandSecrets(item),
-				);
-				const result = prependBoundedNoteEntries(existing, entry, MAX_NOTES_CHARS);
-				notesMap[targetName] = result.entries;
-			}
-			wf.notes = notesMap;
-			wf.updatedAt = Date.now();
-			markDirty();
-		});
-		return { kind: "wf", id: cleanWfId };
-	}
-
-	private saveScopedNote(
-		targetName: string,
-		scopeId: string,
-		text: string,
-		mode: "prepend" | "replace",
-		authorLabel?: string,
-		actor?: string,
-	): { kind: "wf" | "task"; id: string } {
-		const cleanId = scopeId.trim();
-		if (!cleanId) throw new Error("wfId cannot be empty");
-		const wfLedger = readWorkflowLedger(this.paths);
-		if (ownWorkflow(wfLedger, cleanId)) {
-			return this.saveWorkflowNote(targetName, cleanId, text, mode, authorLabel, actor);
-		}
-		this.tasks.reloadAssignedTasks();
-		const stepRec = this.assignedTasks.get(cleanId);
-		if (stepRec?.workflowId && ownWorkflow(wfLedger, stepRec.workflowId)) {
-			if (stepRec.target !== targetName) {
-				throw new Error(`Task ${cleanId} belongs to ${stepRec.target}, not ${targetName} (target must match the task owner)`);
-			}
-			return this.saveWorkflowNote(targetName, stepRec.workflowId, text, mode, authorLabel, actor);
-		}
-		const safeText = redactCommandSecrets(text);
-		this.tasks.mutateAssignedTasks((tasks, markDirty) => {
-			const rec = tasks.get(cleanId);
-			if (!rec) {
-				throw new Error(`Workflow/task ${cleanId} not found or already closed (omit wfId for a persistent project note)`);
-			}
-			if (rec.target !== targetName) {
-				throw new Error(`Task ${cleanId} belongs to ${rec.target}, not ${targetName} (target must match the task owner)`);
-			}
-			if (mode === "replace") {
-				const parsed = parseNoteEntries(safeText);
-				rec.notes = parsed.length > 0 ? parsed : [safeText];
-			} else {
-				const entry = authorLabel ? `[${authorLabel}] ${safeText}` : safeText;
-				const existing = (rec.notes ?? []).map((item) => redactCommandSecrets(item));
-				const result = prependBoundedNoteEntries(existing, entry, MAX_NOTES_CHARS);
-				rec.notes = result.entries;
-			}
-			markDirty();
-		});
-		return { kind: "task", id: cleanId };
-	}
-
 	writeNotes(name: string, content: string, wfId?: string): string {
-		this.reload();
-		if (!hasVisibleText(content)) throw new Error("note content cannot be empty");
-		const safeContent = redactCommandSecrets(content);
-		if (safeContent.length > MAX_NOTES_CHARS) {
-			throw new Error(`note content exceeds the ${MAX_NOTES_CHARS}-character cap (${safeContent.length} chars); condense it before replacing`);
-		}
-		const resolved = locate(this.team, name)?.name ?? name;
-		assertSafeName(resolved, "member name");
-		const cleanScopeId = wfId?.trim() || undefined;
-		let dest: string;
-		if (cleanScopeId) {
-			const saved = this.saveScopedNote(resolved, cleanScopeId, safeContent, "replace");
-			dest = `${saved.kind}:${saved.id}`;
-		} else {
-			const memberRec = this.team.members[resolved];
-			if (!memberRec) {
-				throw new Error(`Unknown or off-duty member "${resolved}" (persistent notes can only target seated team members)`);
-			}
-			dest = notesFile(this.paths, resolved, memberRec.generation ?? 1, memberRec.sessionFile);
-			// // Atomic write + path lock: shares the same lock as prependBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
-			withPathLock({ locks: this.paths.locks }, notesLockName(dest), () => writeNoteFile(dest, safeContent));
-		}
-		void this.syncMemberContext(resolved, true).catch(() => {});
-		this.emitViz({
-			kind: "message",
-			from: "boss",
-			fromLabel: "boss",
-			to: resolved,
-			toLabel: this.codenameOf(resolved),
-			messageKind: "note",
-			summary: content,
-		});
-		return dest;
+		return writeNotesForHost(this.notesHost(), name, content, wfId);
 	}
 
-	/** /** Prepend a numbered handover note (`1. ...`, newest first, bounded to 4,000 chars) to a member's project notes or a live workflow/task's notes. */
+	/** Prepend a numbered handover note (`1. ...`, newest first, bounded to 4,000 chars) to a member's project notes or a live workflow/task's notes. */
 	prependNotes(name: string, text: string, authorLabel = "boss", wfId?: string): string {
-		this.reload();
-		if (!hasVisibleText(text)) throw new Error("note content cannot be empty");
-		const resolved = locate(this.team, name)?.name ?? name;
-		assertSafeName(resolved, "member name");
-		const cleanScopeId = wfId?.trim() || undefined;
-		let dest: string;
-		if (cleanScopeId) {
-			const saved = this.saveScopedNote(resolved, cleanScopeId, text, "prepend", authorLabel);
-			dest = `${saved.kind}:${saved.id}`;
-		} else {
-			const memberRec = this.team.members[resolved];
-			if (!memberRec) {
-				throw new Error(`Unknown or off-duty member "${resolved}" (persistent notes can only target seated team members)`);
-			}
-			dest = notesFile(this.paths, resolved, memberRec.generation ?? 1, memberRec.sessionFile);
-			prependBoundedNote(
-				dest,
-				`[${authorLabel}] ${text}`,
-				MAX_NOTES_CHARS,
-				this.paths.locks,
-			);
-		}
-		void this.syncMemberContext(resolved, true).catch(() => {});
-		this.emitViz({
-			kind: "message",
-			from: authorLabel === "boss" ? "boss" : authorLabel,
-			fromLabel: authorLabel,
-			to: resolved,
-			toLabel: this.codenameOf(resolved),
-			messageKind: "note",
-			summary: text,
-		});
-		return dest;
+		return prependNotesForHost(this.notesHost(), name, text, authorLabel, wfId);
 	}
 
 	/**
-	 *  * Read handover notes (optional context). A missing file or a read failure (permissions, corruption, a directory in its place) all return `undefined`:
-	 *  * notes are only optional hints and must never bring down status-block generation or dispatch because of one failed read; the next refresh reads again, so recovery is automatic once the file is repaired. An unsafe member path (escaping the members root) degrades the same way instead of aborting the turn.
+	 * Read handover notes (optional context). A missing file or a read failure returns `undefined`.
 	 */
 	readNotes(name: string): string | undefined {
-		const memberRec = this.team.members[name];
-		try {
-			const path = notesFile(this.paths, name, memberRec?.generation ?? 1, memberRec?.sessionFile);
-			if (!existsSync(path)) return undefined;
-			return readFileSync(path, "utf8");
-		} catch {
-			return undefined;
-		}
+		return readNotesForHost(this, name);
 	}
 
 	// // ---- Usage and metrics ----

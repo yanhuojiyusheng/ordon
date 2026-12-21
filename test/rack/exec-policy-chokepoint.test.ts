@@ -72,7 +72,7 @@ describe("Single Security Chokepoint (exec-policy)", () => {
 	it("keeps Rack tool_call, Host bg_task, and Workflow run nodes routed solely through deriveExecutionPolicy + authorize*", () => {
 		const chokepointCallers = [
 			"src/rack/rack.ts",
-			"src/workflow/runtime.ts",
+			"src/workflow/bg-task-exec.ts",
 			"src/workflow/graph-engine.ts",
 		];
 		const forbiddenDirectCalls = [
@@ -87,6 +87,10 @@ describe("Single Security Chokepoint (exec-policy)", () => {
 			for (const re of forbiddenDirectCalls) {
 				expect(re.test(src), `${file} must not bypass exec-policy chokepoint with ${re}`).toBe(false);
 			}
+		}
+		const runtimeSrc = readFileSync("src/workflow/runtime.ts", "utf8");
+		for (const re of forbiddenDirectCalls) {
+			expect(re.test(runtimeSrc), `src/workflow/runtime.ts must not bypass exec-policy chokepoint with ${re}`).toBe(false);
 		}
 	});
 });
