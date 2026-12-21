@@ -2507,8 +2507,11 @@ export class RackPool implements Host {
 				// A `release-dir` 15s timeout means background tools in that rack are completely wedged and ignore abort:
 				// hard-kill the wedged rack to release the OS checkout lock at once, and the other running members in it self-heal by rerunning with crash:true.
 				if (/\btimeout on release-dir\b/i.test(msg)) {
-					await rack.reportCrashBeforeDeath(rack.name);
+					// Clear the directory registration BEFORE the hard kill: `reportCrashBeforeDeath()` lets the rack respawn as soon as the
+					// old child exits and replay pending-recovery spawn frames, so forgetting afterwards would let that replay start the
+					// member back in the released worktree (and re-acquire its checkout lock).
 					forget();
+					await rack.reportCrashBeforeDeath(rack.name);
 					return { confirmed: true };
 				}
 				return { confirmed: false, reason: msg };
