@@ -1125,6 +1125,7 @@ export interface RunIntegrationCandidateOptions {
 	checks: readonly string[];
 	runner: AcceptanceRunner;
 	timeoutMs?: number;
+	sandboxWrap?: (command: string, cwd: string) => string[] | undefined;
 }
 
 export interface RunIntegrationCandidateResult {
@@ -1400,6 +1401,7 @@ export async function runIntegrationCandidateChecks(
 			checks: options.checks,
 			logTag: "integration",
 			...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+			...(options.sandboxWrap ? { sandboxWrap: options.sandboxWrap } : {}),
 		});
 		if (run.aborted) {
 			return {

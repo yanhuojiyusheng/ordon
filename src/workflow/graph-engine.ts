@@ -1519,6 +1519,7 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 					...(target.baseBranch ? { baseBranch: target.baseBranch } : {}),
 					checks: commands,
 					runner: hooks.acceptanceRunner,
+					...(nonBossSandboxWrap ? { sandboxWrap: nonBossSandboxWrap } : {}),
 				});
 				if (integ.aborted) return;
 				if (integ.status !== "passed") {
