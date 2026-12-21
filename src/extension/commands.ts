@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import {
 	configLockPath,
 	resolveConfigScopePath,
@@ -1783,13 +1784,14 @@ export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLan
 }
 
 function workflowOwnershipBlockReason(runtime: StewardCommandDeps["runtime"], taskId: string): string | undefined {
-	// StewardCommandDeps narrows runtime.paths (no workflows field); prefer the real full paths when present and fall back to rebuilding them from root/teamName.
+	// StewardCommandDeps narrows runtime.paths (no workflows field); prefer the real full paths when present and fall back
+	// to joining `workflows.json` under the team state root `raw.root` (never pass `raw.root` as projectRoot to stewardPaths).
 	const raw = runtime.paths as (StewardCommandDeps["runtime"]["paths"] & { workflows?: string }) | undefined;
 	const paths: { workflows: string } | undefined =
 		typeof raw?.workflows === "string"
 			? { workflows: raw.workflows }
 			: raw?.root
-				? stewardPaths(raw.root, raw.teamName)
+				? { workflows: join(raw.root, "workflows.json") }
 				: undefined;
 	return workflowWorktreeOwnershipBlockReason(paths, taskId);
 }

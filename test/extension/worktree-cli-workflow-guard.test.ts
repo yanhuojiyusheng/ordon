@@ -147,3 +147,24 @@ it("/steward worktree drop --all refuses when an active/unsettled workflow workt
 	expect(plain.batchSettles.length, "settleAllWorktrees path preserved").toBe(1);
 	expect(plain.batchDiscards.length).toBe(0);
 });
+
+it("/steward worktree guard still resolves workflows.json when runtime.paths is narrowed (no workflows field)", async () => {
+	const { dir, paths } = freshProject("cli-wf-guard-narrowed-paths");
+	seedWorkflows(paths, { "wf-narrow": workflowRecord("wf-narrow", "awaiting_settlement") });
+	const { deps, notes, confirms, settles } = makeDeps(dir, [{ taskId: "wf-narrow" }]);
+	// Narrow runtime.paths to the StewardCommandDeps surface (team state root only, without `.workflows`).
+	deps.runtime.paths = {
+		config: paths.config,
+		plan: paths.plan,
+		planDraft: paths.planDraft,
+		root: paths.root,
+		teamName: paths.teamName,
+	};
+	await runStewardCommand("worktree drop wf-narrow", deps);
+	expect(confirms.length).toBe(0);
+	expect(settles.length).toBe(0);
+	expect(
+		notes.some((n) => n.level === "warning" && n.text.includes("wf-narrow") && n.text.includes("finish_wf")),
+		`narrowed paths fallback must still resolve ${paths.workflows}: ${JSON.stringify(notes)}`,
+	).toBe(true);
+});
