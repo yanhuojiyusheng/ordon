@@ -303,6 +303,9 @@ export function clearStoppedLedgerForHost(
 		// Settle unsettled buckets before deleting them: the ledger row disappears right after, so only now can this round's usage reach metrics.
 		settleMetricOnStop(host, rec);
 		host.usageTracker.cancelTask(rec.target, gen, rec.taskId, host.usageOf(rec.target));
+		// A stopped/fired member's workflow step task row is gone: tell the workflow engine so the node is cancelled and a
+		// quiescent workflow settles/archives as cancelled (dropping its worktree) instead of staying "running" forever.
+		if (!host.closing) host.onWorkflowTaskSettled(rec.taskId, "cancelled");
 	}
 	return removed;
 }
