@@ -1399,9 +1399,14 @@ export function settleTaskOutcomeForHost(
 	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
 		hooks.reconcileDependentTasks(taskId);
 	}
-	if (!host.closing && autoClosed && !workflowStepUndelivered) {
-		// Auto-closed rows are gone from the ledger: wake any running workflow that references this task id as an
-		// external upstream edge (a delivered workflow step behaves exactly like an auto-closed direct task).
+	if (!host.closing && autoClosed) {
+		// Wake external edges for every auto-closed task, including a failed/undelivered step whose history row
+		// (already persisted above) has outcome "cancelled". Passing the "done" hint is deliberate: the external edge
+		// outcome is judged from the persisted history by `evaluateExternalEdge` (a cancelled row skips the edge), while
+		// the `cancelled` hint would rewrite the owning workflow's node (already marked `blocked` with the real failure
+		// reason by `onWorkflowTaskFailed`) into `cancelled`, losing that reason and force-archiving the workflow as
+		// cancelled while parallel branches are still in flight. With "done", that node is left untouched (only
+		// `running` nodes are touched) and the downstream workflow still converges.
 		host.onWorkflowTaskSettled(taskId, "done");
 	}
 }
