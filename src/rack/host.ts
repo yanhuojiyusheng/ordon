@@ -1072,6 +1072,11 @@ export class RackProcess {
 		this.dropping.set(name, pending);
 	}
 
+	/** Drop a stale `waitDropping` registration once the caller already awaited and verified it (a later retry must not re-consume an old failure). */
+	clearDropping(name: string): void {
+		this.dropping.delete(name);
+	}
+
 	/**
 	 * Record which generation this is (both spawn and cwd frames carry it).
 	 *
@@ -1121,7 +1126,7 @@ export class RackProcess {
 		if (dropping) {
 			// Remove the registration before recursing: the recursion looks up `spawning` again, and leaving it would make two promises await each other.
 			this.dropping.delete(name);
-			const next = dropping.catch(() => undefined).then(() => {
+			const next = dropping.catch(() => undefined).then((disposed) => {
 				// Detach itself from `spawning` before the recursive call, or it would receive the very promise it is waiting on.
 				this.detachSpawn(name, next);
 				// A crash during the drop clears `spawning` synchronously and the crash replay may have already registered a fresh spawn:
@@ -1129,6 +1134,13 @@ export class RackProcess {
 				// another `sessionFile`). `next` was just detached, so this can never be a self-wait.
 				const current = this.spawning.get(name);
 				if (current) return current;
+				// A pool-recorded drop that explicitly failed (a timed-out dispose for a new generation) must never fall through to
+				// `#spawnNow` and let the old `spawned` entry resolve as if it were the newcomer's session.
+				if (disposed === false) {
+					throw new Error(
+						`rack ${this.name}: the old session for ${name} could not be disposed, so the same session file would be written by two processes; refusing to spawn a second writer`,
+					);
+				}
 				return this.#spawnNow(name);
 			});
 			this.spawning.set(name, next);
@@ -1955,6 +1967,8 @@ export class RackPool implements Host {
 	private generations = new Map<string, number>();
 	/** Member → rack that failed to dispose its old session (the old process may still write that session file: never start a second writer). */
 	private readonly unverifiedDrops = new Map<string, string>();
+	/** Member → in-flight generation-change dispose (registered synchronously by `bindGeneration`, cleared once it settles). */
+	private readonly pendingDrops = new Map<string, { rack: string; promise: Promise<boolean> }>();
 
 	/** Member → task-level working directory (the worktree of a parallel write task). */
 	private memberDirs = new Map<string, MemberDirectory>();
@@ -2284,23 +2298,10 @@ export class RackPool implements Host {
 	}
 
 	private async ensureBoundMember(member: string): Promise<RackProcess> {
-		// Fail closed on a previously unverified dispose: a timed-out `dispose` leaves the old process possibly still owning this session file,
-		// and a second writer would double-write it (parent-chain fork). Retry the dispose here and only bind once it provably landed (or the
-		// old process is gone with its rack record).
-		const stuckRackName = this.unverifiedDrops.get(member);
-		if (stuckRackName) {
-			const stuck = this.racks.get(stuckRackName);
-			if (stuck?.isUp) {
-				if (!(await stuck.dropSession(member))) {
-					throw new Error(
-						`rack ${stuckRackName}: the old session for ${member} could not be disposed, so the same session file would be written by two processes; refusing to spawn a second writer`,
-					);
-				}
-				this.unverifiedDrops.delete(member);
-			} else {
-				this.unverifiedDrops.delete(member);
-			}
-		}
+		// Fail closed on an unverified/new-generation dispose: a timed-out `dispose` leaves the old process possibly still owning this session file,
+		// and a second writer would double-write it (parent-chain fork). Wait for an in-flight drop and retry an unverified one; only bind once
+		// the dispose provably landed (or the old process is gone with its rack record).
+		await this.verifyDroppedSessions(member);
 		let rack = this.rackFor(member);
 		const wantBili = this.memberAllowsBili(member);
 		let readiness: { rebind: boolean; migrate: boolean } | undefined;
@@ -2434,6 +2435,9 @@ export class RackPool implements Host {
 		// Only a real fresh spawn consumes the pending distillation; a deferred rebind on an already-spawned session must keep it pending.
 		const spawnedBefore = rack.hasMember(member);
 		await rack.spawnMember(member);
+		// Re-check after the spawn: a same-name rehire whose dispose began while `spawnMember` was waiting/in flight must never leave an
+		// unverified drop treating the old session as the newcomer's; fail closed instead.
+		await this.verifyDroppedSessions(member);
 		if (!spawnedBefore && this.pendingRoleDistill.has(member)) {
 			this.pendingRoleDistill.delete(member);
 			rack.setPendingRoleDistill(member, undefined);
@@ -2650,6 +2654,54 @@ export class RackPool implements Host {
 	}
 
 	/**
+	 * Fail closed unless every generation-change dispose for `member` has provably landed.
+	 * A `bindGeneration` registers its in-flight dispose synchronously in `pendingDrops` and marks `unverifiedDrops`; awaiting it here
+	 * prevents an `ensureMember` racing the dispose from binding the new generation onto the never-disposed old session. A failed drop
+	 * stays recorded (`unverifiedDrops`) and is retried on the next ensure, exactly like a failed migration dispose.
+	 */
+	private async verifyDroppedSessions(member: string): Promise<void> {
+		for (let round = 0; round < 8; round += 1) {
+			const pending = this.pendingDrops.get(member);
+			if (pending) {
+				const disposed = await pending.promise.catch(() => false);
+				// A newer generation bump replaced this pending drop while it was settling: keep waiting for the latest one.
+				const currentPending = this.pendingDrops.get(member);
+				if (currentPending !== undefined && currentPending !== pending) continue;
+				if (currentPending === pending) this.pendingDrops.delete(member);
+				if (!disposed) {
+					this.unverifiedDrops.set(member, pending.rack);
+					throw new Error(
+						`rack ${pending.rack}: the old session for ${member} could not be disposed, so the same session file would be written by two processes; refusing to spawn a second writer`,
+					);
+				}
+				if (this.unverifiedDrops.get(member) === pending.rack) this.unverifiedDrops.delete(member);
+				this.racks.get(pending.rack)?.clearDropping(member);
+				continue;
+			}
+			const stuckRackName = this.unverifiedDrops.get(member);
+			if (!stuckRackName) return;
+			const stuck = this.racks.get(stuckRackName);
+			if (!stuck?.isUp) {
+				this.unverifiedDrops.delete(member);
+				return;
+			}
+			if (!(await stuck.dropSession(member))) {
+				throw new Error(
+					`rack ${stuckRackName}: the old session for ${member} could not be disposed, so the same session file would be written by two processes; refusing to spawn a second writer`,
+				);
+			}
+			// A newer generation bump landed while the retry was in flight: let the loop await/verify that newer drop instead.
+			if (this.pendingDrops.has(member) || this.unverifiedDrops.get(member) !== stuckRackName) continue;
+			this.unverifiedDrops.delete(member);
+			stuck.clearDropping(member);
+			return;
+		}
+		throw new Error(
+			`rack pool: generation-change disposals for ${member} kept being superseded before settling; refusing to spawn a second writer`,
+		);
+	}
+
+	/**
 	 * Record a member's generation (report H3).
 	 *
 	 * A different generation means "a new person under the same name": the rack must dispose the old session first,
@@ -2664,15 +2716,33 @@ export class RackPool implements Host {
 			const rack = rackName ? this.racks.get(rackName) : undefined;
 			rack?.rememberGeneration(member, generation);
 			if (rack) {
-				// Let the rack-side spawn wait for dispose to land (spawn of the same name happens inside the rack). A timed-out dispose is recorded so the
-				// next `ensureBoundMember` retries it and refuses to spawn until it lands (otherwise two processes may write the same session file).
-				rack.waitDropping(
-					member,
-					rack.dropSession(member).then((disposed) => {
-						if (disposed) this.unverifiedDrops.delete(member);
-						else this.unverifiedDrops.set(member, rack.name);
-					}),
+				// Synchronous fail-closed guard: from the instant the generation changes until `dispose` provably lands, an `ensureMember`
+				// racing this drop must wait for it and refuse to spawn instead of binding the newcomer onto the old session.
+				this.unverifiedDrops.set(member, rack.name);
+				const entry: { rack: string; promise: Promise<boolean> } = { rack: rack.name, promise: Promise.resolve(false) };
+				const guarded = rack.dropSession(member).then(
+					(disposed) => {
+						if (this.pendingDrops.get(member) === entry) {
+							this.pendingDrops.delete(member);
+							if (disposed) {
+								if (this.unverifiedDrops.get(member) === rack.name) this.unverifiedDrops.delete(member);
+							} else {
+								this.unverifiedDrops.set(member, rack.name);
+							}
+						}
+						return disposed;
+					},
+					() => {
+						if (this.pendingDrops.get(member) === entry) {
+							this.pendingDrops.delete(member);
+							this.unverifiedDrops.set(member, rack.name);
+						}
+						return false;
+					},
 				);
+				entry.promise = guarded;
+				this.pendingDrops.set(member, entry);
+				rack.waitDropping(member, guarded);
 			}
 		}
 	}
