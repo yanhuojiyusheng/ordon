@@ -1927,10 +1927,33 @@ export function scanLauncherWordStarts(
 	detect: LauncherDetect,
 	strictXargs = false,
 ): boolean {
+	return scanLauncherWordStartsAt(cmd, rest, raw, cwd, depth, detect, strictXargs, 0);
+}
+
+function scanLauncherWordStartsAt(
+	cmd: string,
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	cwd: string | undefined,
+	depth: number,
+	detect: LauncherDetect,
+	strictXargs: boolean,
+	hops: number,
+): boolean {
 	// A quoted payload handed to a launcher as a shell command (`npx -c 'git stash'`) is text, not a command word.
+	// Launchers inside that payload (`npx -c 'pnpm exec git stash'`) are resolved by the same word-start scan.
 	const asShellCommand = (text: string): boolean =>
 		depth < 4 &&
-		inspectShellCommand(text, depth + 1, (c, r, e, w, rr, seg, he) => detect(c, r, rr, e, w, seg, he), cwd, undefined, strictXargs);
+		inspectShellCommand(
+			text,
+			depth + 1,
+			(c, r, e, w, rr, seg, he) =>
+				detect(c, r, rr, e, w, seg, he) ||
+				scanLauncherWordStartsAt(c, r, rr, w, depth + 1, detect, strictXargs, 0),
+			cwd,
+			undefined,
+			strictXargs,
+		);
 	const launcherPayload = launcherShellPayload(cmd, rest);
 	if (launcherPayload !== undefined && asShellCommand(launcherPayload)) return true;
 	// Everything after `--` is the command line the launcher runs (`npm exec -- git stash`), tokens included.
@@ -1938,6 +1961,37 @@ export function scanLauncherWordStarts(
 	if (trailing && trailing.length > 0) {
 		if (detect(commandBasename(trailing[0]!), trailing.slice(1))) return true;
 		if (asShellCommand(trailing.join(" "))) return true;
+	}
+	// A launcher forwards to another binary (`pnpm exec git stash`, `npx pnpm install`, `pnpm -- git stash`): the command
+	// that really runs is the target, so it goes through the same detection instead of stopping at the manager head.
+	if (hops < LAUNCHER_MAX_HOPS) {
+		const launched = resolveLauncherTarget(cmd, rest, raw);
+		if (launched === "unknown") {
+			// `pnpm -- $CMD` / `pnpm exec $CMD` / `npx $CMD` launch an expansion-built target that may be any guarded
+			// binary, so they fail closed. A lone expanded manager subcommand slot (`pnpm ${FLAGS}`) stays with the precise
+			// matchers, which keep their own policy (`tokensInvokePkgInstall` fails closed; the stash guard allows it).
+			const managerOpts = managerOptsOf(cmd);
+			if (managerOpts && PNPM_BINARIES.has(canonicalPackageBinary(cmd)) && managerSawEndOfOptions(rest, managerOpts)) return true;
+			const subIdx = managerOpts ? firstPositionalIndex(rest, managerOpts, raw) : -1;
+			const expandedSubcommand = subIdx >= 0 && raw?.[subIdx]?.expanded === true;
+			if (!expandedSubcommand || rest.slice(subIdx + 1).some((token) => token !== "")) return true;
+		}
+		if (launched && launched !== "unknown") {
+			const targetCmd = commandBasename(launched.cmd);
+			const targetRaw = raw?.slice(rest.length - launched.rest.length);
+			if (detect(targetCmd, launched.rest, targetRaw)) return true;
+			// Shell targets keep their `-c` / `-EncodedCommand` payload analysis (`pnpm exec bash -c 'git stash'`).
+			if (SHELL_BINARIES.has(targetCmd)) {
+				const words: ShellWord[] = [
+					{ text: targetCmd, expanded: false },
+					...(targetRaw ?? launched.rest.map((text) => ({ text, expanded: false }))),
+				];
+				if (asShellCommand(joinShellWords(words))) return true;
+			}
+			if (scanLauncherWordStartsAt(targetCmd, launched.rest, targetRaw, cwd, depth, detect, strictXargs, hops + 1)) {
+				return true;
+			}
+		}
 	}
 	if (isKnownCommandHead(cmd)) return false;
 	// `watch 'git stash'` folds the quoted command into the head itself, so the head can be a whole command line.
@@ -1956,6 +2010,25 @@ export function scanLauncherWordStarts(
  * `npx -c "…"` / `--call "…"` hands a shell command to the launcher instead of naming a binary, so the payload runs through
  * a real shell (`npx -c 'git stash'` stashes). Return the payload text so the caller can inspect it as shell input.
  */
+/**
+ * Whether a manager's pre-subcommand option region contains an end-of-options `--` (`pnpm -- git stash`).
+ * A `--` after the subcommand (`pnpm run test -- --watch`) separates script arguments instead and returns false.
+ */
+function managerSawEndOfOptions(rest: string[], optsWithValue: ReadonlySet<string>): boolean {
+	for (let i = 0; i < rest.length; i++) {
+		const token = rest[i]!;
+		if (!token) continue;
+		if (token === "--") return i + 1 < rest.length;
+		if (optsWithValue.has(token)) {
+			i += 1;
+			continue;
+		}
+		if (token.startsWith("-") && token.length > 1) continue;
+		return false;
+	}
+	return false;
+}
+
 /** Options table of a package manager, used to find its subcommand (`npm exec …`). */
 function managerOptsOf(cmd: string): ReadonlySet<string> | undefined {
 	if (PNPM_BINARIES.has(cmd)) return PNPM_OPTS_WITH_VALUE;
@@ -2666,6 +2739,11 @@ export function resolveLauncherTarget(
 	if (subIdx < 0) return undefined;
 	if (raw?.[subIdx]?.expanded) return "unknown";
 	const sub = rest[subIdx]!.toLowerCase();
+	// `pnpm -- <cmd>` ends option parsing and execs the following binary (`pnpm -- git stash` runs `git stash`); it wins
+	// over any manager subcommand spelling because pnpm runs the post-`--` word through `exec` as-is.
+	if (PNPM_BINARIES.has(manager) && managerSawEndOfOptions(rest, opts)) {
+		return { cmd: canonicalPackageBinary(rest[subIdx]!), rest: rest.slice(subIdx + 1) };
+	}
 	// `npm x` is the documented alias of `npm exec`; pnpm/yarn/bun only carry dlx/exec.
 	if (!LAUNCH_SUBCOMMANDS.has(sub) || (sub === "x" && manager !== "npm" && manager !== "bun" && manager !== "pnpm")) return undefined;
 	const launchRest = rest.slice(subIdx + 1);
