@@ -5,10 +5,10 @@ import { DEFAULT_CONFIG } from "../../team/types.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { pickLang } from "../../i18n/index.js";
 import { cardJoin, cardLang, setCardLang } from "../card-lang.js";
-import type { HireDepartmentExistingMove } from "../../rack/rack-protocol.js";
+import type { HireDepartmentExistingMove, HirePoolAttachment } from "../../rack/rack-protocol.js";
 import type { HireInput } from "../../workflow/runtime-types.js";
 
-function makePersonFields(describe: boolean) {
+function makeBaseIdentityFields(describe: boolean) {
 	const d = (description: string) => (describe ? { description } : {});
 	return {
 		name: Type.String(d("Stable ASCII id")),
@@ -20,10 +20,18 @@ function makePersonFields(describe: boolean) {
 			),
 		),
 		cloneFocus: Type.Optional(Type.String(d("Compaction focus hint with cloneFrom (<=300 chars)"))),
+	};
+}
+
+function makePersonFields(describe: boolean) {
+	const d = (description: string) => (describe ? { description } : {});
+	return {
+		...makeBaseIdentityFields(describe),
 		temporary: Type.Optional(Type.Boolean(d("Auto-release when assigned tasks finish"))),
 	};
 }
 
+const barePoolPersonFields = makeBaseIdentityFields(false);
 const barePersonFields = makePersonFields(false);
 const describedPersonFields = makePersonFields(true);
 
@@ -44,26 +52,52 @@ const departmentSchema = Type.Object({
 	),
 });
 
+const poolSchema = Type.Object({
+	name: Type.String({ minLength: 1, description: "Pool name (1-32 ASCII chars; boss direct tier)" }),
+	role: Type.Optional(
+		Type.Enum(["worker", "reviewer", "explorer"], {
+			description: "Homogeneous leaf role (required when creating a new pool)",
+		}),
+	),
+	temporary: Type.Optional(
+		Type.Boolean({ description: "Temporary pool that auto-releases once drained (inherited by hired members)" }),
+	),
+	members: Type.Optional(
+		Type.Array(Type.Object(barePoolPersonFields), {
+			description: "New members to hire directly into this pool (inherits pool role and temporary)",
+		}),
+	),
+	existingMembers: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			description: "Seated in-scope members to attach alongside newly hired members",
+		}),
+	),
+});
+
 const flatMemberSchema = Type.Object({
 	...describedPersonFields,
 	role: Type.Optional(
 		Type.Enum(["manager", "worker", "reviewer", "explorer"], {
 			description:
-				"Default worker. Code reviews/re-checks/audit shards must use reviewer; explorer resets context per task for fresh-eyes acceptance/recon (at most 1 per department, queue serially instead of hiring more).",
+				"Default worker. Code reviews/re-checks/audit shards must use reviewer; explorer resets context per task for fresh-eyes acceptance/recon (at most 1 per department for standing explorers, queue serially instead of hiring more; temporary explorers may scale in pools).",
 		}),
 	),
-	department: Type.Optional(Type.String({ description: "Standing department name (omit for boss-direct)" })),
-	parentDepartment: Type.Optional(Type.String({ description: "Parent of a new sub-department" })),
+	department: Type.Optional(Type.String({ description: "Existing department name (omit for boss-direct; use departments[] to create sub-departments)" })),
 });
 
 const parameters = Type.Object({
 	departments: Type.Optional(
 		Type.Array(departmentSchema, {
-			description: "Build or expand departments with manager and members in one call",
+			description: "Build or expand departments/sub-departments with manager, new staff, and optional existingMembers in one call",
+		}),
+	),
+	pools: Type.Optional(
+		Type.Array(poolSchema, {
+			description: "Create or expand homogeneous worker/reviewer/explorer pools (standing or temporary: true) in one call",
 		}),
 	),
 	members: Type.Optional(
-		Type.Array(flatMemberSchema, { description: "Direct boss members or flat department hires" }),
+		Type.Array(flatMemberSchema, { description: "Direct boss members or flat hires into an existing department" }),
 	),
 });
 
@@ -71,9 +105,12 @@ type HireParams = Static<typeof parameters>;
 
 function flattenBossHireParams(
 	params: HireParams,
-): { ok: true; inputs: HireInput[]; existingMoves: HireDepartmentExistingMove[] } | { ok: false; message: string } {
+):
+	| { ok: true; inputs: HireInput[]; existingMoves: HireDepartmentExistingMove[]; poolAttachments: HirePoolAttachment[] }
+	| { ok: false; message: string } {
 	const inputs: HireInput[] = [];
 	const existingMoves: HireDepartmentExistingMove[] = [];
+	const poolAttachments: HirePoolAttachment[] = [];
 	for (const dept of params.departments ?? []) {
 		const deptName = dept.name.trim();
 		if (!deptName) {
@@ -134,14 +171,54 @@ function flattenBossHireParams(
 			});
 		}
 	}
+	for (const pool of params.pools ?? []) {
+		const poolName = pool.name.trim();
+		if (!poolName) {
+			return { ok: false, message: "each pools entry must carry a non-empty pool name" };
+		}
+		const staff = pool.members ?? [];
+		const existing = (pool.existingMembers ?? []).map((m) => m.trim()).filter(Boolean);
+		if (staff.length === 0 && existing.length === 0) {
+			return { ok: false, message: `pool "${poolName}" needs at least one of members or existingMembers` };
+		}
+		const hiredMembers: string[] = [];
+		for (const m of staff) {
+			const cleanName = m.name.trim();
+			if (!cleanName) {
+				return { ok: false, message: `pool "${poolName}" member name cannot be empty` };
+			}
+			hiredMembers.push(cleanName);
+			inputs.push({
+				name: cleanName,
+				codename: m.codename,
+				role: pool.role ?? "worker",
+				persona: m.persona,
+				cloneFrom: m.cloneFrom,
+				cloneFocus: m.cloneFocus,
+				...(pool.temporary !== undefined ? { temporary: pool.temporary } : {}),
+			});
+		}
+		poolAttachments.push({
+			name: poolName,
+			...(pool.role ? { role: pool.role } : {}),
+			...(pool.temporary !== undefined ? { temporary: pool.temporary } : {}),
+			hiredMembers,
+			...(existing.length > 0 ? { existingMembers: existing } : {}),
+		});
+	}
 	for (const m of params.members ?? []) {
-		const parentDept = m.parentDepartment?.trim() || undefined;
+		if ((m as Record<string, unknown>).parentDepartment !== undefined) {
+			return {
+				ok: false,
+				message:
+					'Refused: members[].parentDepartment is removed; create sub-departments via hire({ departments: [{ name, parent, manager, members }] }).',
+			};
+		}
 		inputs.push({
 			name: m.name,
 			codename: m.codename,
 			role: m.role ?? "worker",
 			department: m.department,
-			...(parentDept ? { parentDepartment: parentDept } : {}),
 			persona: m.persona,
 			cloneFrom: m.cloneFrom,
 			cloneFocus: m.cloneFocus,
@@ -149,12 +226,18 @@ function flattenBossHireParams(
 		});
 	}
 	if (inputs.length === 0) {
+		if (poolAttachments.length > 0 && existingMoves.length === 0) {
+			return {
+				ok: false,
+				message: 'hire requires at least one new member to hire (to create or update a pool using only seated members, use pool({ action: "create" | "add", ... }))',
+			};
+		}
 		if (existingMoves.length > 0) {
 			return { ok: false, message: 'hire requires at least one new member to hire (to only move existing members, use dept({ action: "move" }))' };
 		}
-		return { ok: false, message: "hire requires at least one member in departments or members" };
+		return { ok: false, message: "hire requires at least one member in departments, pools, or members" };
 	}
-	return { ok: true, inputs, existingMoves };
+	return { ok: true, inputs, existingMoves, poolAttachments };
 }
 
 type HireDetails = {
@@ -176,8 +259,8 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Batch-hire direct members and/or functional departments (standing or temporary: true; reuse matching idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.",
-		promptSnippet: "Batch-hire direct members or departments (standing or temporary: true; supports cloneFrom).",
+			"Single recruiting tool: batch-hire direct members, functional departments/sub-departments, and/or homogeneous pools (standing or temporary: true; reuse matching idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.",
+		promptSnippet: "Batch-hire direct members, departments, or homogeneous pools (standing or temporary: true; supports cloneFrom).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task
@@ -195,16 +278,26 @@ export function createHireTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			if (!flattened.ok) {
 				return { content: [{ type: "text", text: flattened.message }], details: { ok: false, status: "error", members: [] }, isError: true };
 			}
+			const needsAttach = flattened.existingMoves.length > 0 || flattened.poolAttachments.length > 0;
 			const result =
-				flattened.existingMoves.length > 0 && typeof runtime.hireWithExistingMoves === "function"
-					? await runtime.hireWithExistingMoves(flattened.inputs, flattened.existingMoves)
+				needsAttach && typeof runtime.hireWithExistingMoves === "function"
+					? await runtime.hireWithExistingMoves(
+							flattened.inputs,
+							flattened.existingMoves,
+							undefined,
+							undefined,
+							flattened.poolAttachments,
+						)
 					: await runtime.hire(flattened.inputs);
 
 			let text = result.message;
 			const canCreateDept = (runtime.config?.maxDepartmentDepth ?? 1) >= 1;
 			const remindThreshold =
 				runtime.config?.directSpanRemindThreshold ?? DEFAULT_CONFIG.directSpanRemindThreshold;
-			const hiredPermanentDirect = flattened.inputs.some((m) => !m.department?.trim() && m.temporary !== true);
+			const pooledNames = new Set(flattened.poolAttachments.flatMap((p) => p.hiredMembers));
+			const hiredPermanentDirect = flattened.inputs.some(
+				(m) => !m.department?.trim() && m.temporary !== true && !pooledNames.has(m.name.trim()),
+			);
 			if (result.ok && result.status === "admitted" && canCreateDept && hiredPermanentDirect && remindThreshold > 0) {
 				const directMembers = runtime.permanentDirectMembers?.() ?? runtime.directMembers?.() ?? [];
 				if (directMembers.length >= remindThreshold) {

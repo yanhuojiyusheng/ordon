@@ -3,7 +3,7 @@ import type { StewardPaths } from "../project/paths.js";
 import type { RackPool } from "../rack/host.js";
 import type {
 	HireDepartmentExistingMove,
-	HireManagerInput,
+	HirePoolAttachment,
 	MemberContextBlock,
 	RackEvent,
 	RoleDistillSpec,
@@ -407,6 +407,7 @@ export interface RuntimeHost {
 		existingMoves: readonly HireDepartmentExistingMove[],
 		applicant?: { name: string; generation: number; department: string },
 		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+		poolAttachments?: readonly HirePoolAttachment[],
 	): Promise<HireResult>;
 	fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }>;
 	createDepartment(
@@ -414,26 +415,6 @@ export interface RuntimeHost {
 		manager: string,
 		options?: { parent?: string; members?: string[]; actor?: string; temporary?: boolean },
 	): Promise<{ ok: boolean; message: string; messageZh?: string; department?: string }>;
-	createDepartmentWithHiredManager(
-		name: string,
-		hireManager: HireManagerInput,
-		options?: {
-			parent?: string;
-			members?: string[];
-			actor?: string;
-			actorGeneration?: number;
-			temporary?: boolean;
-			nonBlockingApproval?: boolean;
-		},
-	): Promise<{
-		ok: boolean;
-		status?: HireResult["status"];
-		requestId?: string;
-		department?: string;
-		manager?: string;
-		moved?: string[];
-		message: string;
-	}>;
 	moveMembers(
 		department: string,
 		members: string[],

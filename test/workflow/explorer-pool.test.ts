@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
-import { createPoolTool } from "../../src/tools/boss/pool.ts";
+import { createHireTool } from "../../src/tools/boss/hire.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskLedger } from "../../src/workflow/task-store.ts";
@@ -79,17 +79,20 @@ describe("explorer homogeneous member pools", () => {
 			return { status: "done", text: "done" };
 		};
 
-		const poolTool = createPoolTool(() => rt);
-		const createdPool = await poolTool.execute(
-			"p1",
+		const hireTool = createHireTool(() => rt);
+		const createdPool = await hireTool.execute(
+			"h1",
 			{
-				action: "create",
-				name: "probes",
-				role: "explorer",
-				temporary: true,
-				hire: [
-					{ name: "exp1", codename: "Exp1" },
-					{ name: "exp2", codename: "Exp2" },
+				pools: [
+					{
+						name: "probes",
+						role: "explorer",
+						temporary: true,
+						members: [
+							{ name: "exp1", codename: "Exp1" },
+							{ name: "exp2", codename: "Exp2" },
+						],
+					},
 				],
 			},
 			undefined,

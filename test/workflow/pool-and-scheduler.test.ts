@@ -7,7 +7,9 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { createDepartment } from "../../src/team/department.ts";
 import { alignPools, poolBy } from "../../src/team/pool.ts";
 import { ensureDirs, hireMembers, loadTeam, mergeTeam, saveTeam } from "../../src/team/team.ts";
+import { createHireTool } from "../../src/tools/boss/hire.ts";
 import { createPoolTool } from "../../src/tools/boss/pool.ts";
+import { createHireTool as createMemberHireTool } from "../../src/tools/member/hire.ts";
 import { createMemberPoolTool } from "../../src/tools/member/pool.ts";
 import { buildCapacityFooter } from "../../src/workflow/capacity.ts";
 import type { AssignedTaskRecord, RuntimeHost } from "../../src/workflow/runtime-types.ts";
@@ -92,21 +94,49 @@ it("pool homogeneity & preflight validation: rejects managers/explorers, cross-r
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 
 	const poolTool = createPoolTool(() => rt);
+	const hireTool = createHireTool(() => rt);
 	const exec = (params: Parameters<typeof poolTool.execute>[1]) =>
 		poolTool.execute("p", params, undefined, undefined, {} as never);
+	const execHire = (params: Parameters<typeof hireTool.execute>[1]) =>
+		hireTool.execute("h", params, undefined, undefined, {} as never);
+
+	// 0) pool tool rejects legacy `hire` parameter fail-closed (directing to hire({ pools }))
+	const legacyPoolHire = await poolTool.execute(
+		"p-legacy",
+		{
+			action: "create",
+			name: "fixers",
+			role: "worker",
+			hire: [{ name: "x1", model: "evil-model", thinkingLevel: "xhigh" }],
+		} as unknown as Parameters<typeof poolTool.execute>[1],
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(legacyPoolHire.isError).toBe(true);
+	expect(JSON.stringify(legacyPoolHire.content)).toContain("hire({ pools:");
+
+	// 0b) pool and hire schemas omit model & thinkingLevel completely (zero cost-control leak)
+	const poolSchemaJson = JSON.stringify(poolTool.parameters);
+	const hireSchemaJson = JSON.stringify(hireTool.parameters);
+	expect(poolSchemaJson.includes('"model"') || poolSchemaJson.includes('"thinkingLevel"') || poolSchemaJson.includes('"hire"')).toBe(false);
+	expect(hireSchemaJson.includes('"model"') || hireSchemaJson.includes('"thinkingLevel"')).toBe(false);
 
 	// 1) Cross-role rejected BEFORE hiring new member (zero orphan hires!)
-	const crossRole = await exec({
-		action: "create",
-		name: "fixers",
-		role: "worker",
-		members: ["w1", "r1"],
-		hire: [{ name: "orphan1", codename: "Orphan1" }],
+	const crossRole = await execHire({
+		pools: [
+			{
+				name: "fixers",
+				role: "worker",
+				existingMembers: ["w1", "r1"],
+				members: [{ name: "orphan1", codename: "Orphan1" }],
+			},
+		],
 	});
 	expect(crossRole.isError).toBe(true);
 	expect(loadTeam(paths).members.orphan1).toBeUndefined();
 
-	// 2) Explorer rejected
+	// 2) Explorer rejected in a worker pool
 	const expErr = await exec({ action: "create", name: "exp-pool", role: "worker", members: ["e1"] });
 	expect(expErr.isError).toBe(true);
 
@@ -124,31 +154,88 @@ it("pool homogeneity & preflight validation: rejects managers/explorers, cross-r
 	const memberCollide = await exec({ action: "create", name: "w1", role: "worker", members: ["w1"] });
 	expect(memberCollide.isError).toBe(true);
 
-	// 6) Temporary pool refuses permanent member
-	const tempMismatch = await exec({
-		action: "create",
-		name: "tmp-fixers",
-		role: "worker",
-		temporary: true,
-		members: ["w1"],
-		hire: [{ name: "orphan2", codename: "Orphan2" }],
+	// 6) Temporary pool refuses permanent member BEFORE hiring new member (zero orphan hires!)
+	const tempMismatch = await execHire({
+		pools: [
+			{
+				name: "tmp-fixers",
+				role: "worker",
+				temporary: true,
+				existingMembers: ["w1"],
+				members: [{ name: "orphan2", codename: "Orphan2" }],
+			},
+		],
 	});
 	expect(tempMismatch.isError).toBe(true);
 	expect(loadTeam(paths).members.orphan2).toBeUndefined();
 
-	// 7) Valid create with existing + newly hired member succeeds
-	const ok = await exec({
-		action: "create",
-		name: "fixers",
-		role: "worker",
-		members: ["w1"],
-		hire: [{ name: "w2", codename: "W2" }],
+	// 7) Valid hire({ pools }) with existing + newly hired member succeeds atomically, and subsequent hire({ pools }) expands existing pool inheriting role!
+	const ok = await execHire({
+		pools: [
+			{
+				name: "fixers",
+				role: "worker",
+				existingMembers: ["w1"],
+				members: [{ name: "w2", codename: "W2" }],
+			},
+		],
 	});
-	expect(ok.isError).not.toBe(true);
-	const after = loadTeam(paths);
+	expect(ok.isError, JSON.stringify(ok.content)).not.toBe(true);
+	let after = loadTeam(paths);
 	expect(poolBy(after, "fixers")?.members).toEqual(["w1", "w2"]);
 	expect(after.members.w1?.pool).toBe("fixers");
 	expect(after.members.w2?.pool).toBe("fixers");
+
+	// Expand existing pool without repeating role -> inherits worker role cleanly!
+	const expanded = await execHire({
+		pools: [{ name: "fixers", members: [{ name: "w3", codename: "W3" }] }],
+	});
+	expect(expanded.isError, JSON.stringify(expanded.content)).not.toBe(true);
+	after = loadTeam(paths);
+	expect(poolBy(after, "fixers")?.members).toEqual(["w1", "w2", "w3"]);
+	expect(after.members.w3?.pool).toBe("fixers");
+
+	// Manager RPC: hire({ pools }) creates a department-scoped temporary pool atomically, and member pool tool rejects legacy `hire`.
+	const leadActor = { name: "lead", generation: 1 };
+	const mgrHire = createMemberHireTool(1, () => false, (req) =>
+		(rt as unknown as { handleMemberRpc(m: string, p: unknown): Promise<{ ok: boolean; text: string }> }).handleMemberRpc(leadActor.name, req),
+	);
+	const mgrPool = createMemberPoolTool(1, () => false, (req) =>
+		(rt as unknown as { handleMemberRpc(m: string, p: unknown): Promise<{ ok: boolean; text: string }> }).handleMemberRpc(leadActor.name, req),
+	);
+	const mgrLegacy = await mgrPool.execute(
+		"mp-legacy",
+		{ action: "create", name: "eng-burst", role: "worker", hire: [{ name: "ew9" }] } as never,
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(mgrLegacy.isError).toBe(true);
+	expect(JSON.stringify(mgrLegacy.content)).toContain("hire({ pools:");
+
+	const mgrCreated = await mgrHire.execute(
+		"mh-pool",
+		{
+			pools: [
+				{
+					name: "eng-burst",
+					role: "worker",
+					temporary: true,
+					members: [{ name: "eb1", codename: "EB1" }],
+				},
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(mgrCreated.isError, JSON.stringify(mgrCreated.content)).not.toBe(true);
+	after = loadTeam(paths);
+	expect(poolBy(after, "eng-burst")?.department).toBe("eng");
+	expect(poolBy(after, "eng-burst")?.temporary).toBe(true);
+	expect(poolBy(after, "eng-burst")?.members).toEqual(["eb1"]);
+	expect(after.members.eb1?.pool).toBe("eng-burst");
+	expect(after.members.eb1?.temporary).toBe(true);
 });
 
 it("pool shared FIFO queue, idle-claim scheduling, rework affinity, [Capacity] chip, and pool add auto-claim", async () => {
@@ -934,14 +1021,24 @@ it("temporary pool auto-dissolves once all tasks settle and tombstone prevents s
 	rt.pool.releaseMemberDir = async () => {};
 	rt.pool.runTask = async () => ({ status: "done", text: "done" });
 
-	const created = await rt.handlePoolAction("boss", {
-		action: "create",
-		name: "burst",
-		role: "worker",
-		temporary: true,
-		hire: [{ name: "tw1", codename: "TW1" }],
-	});
-	expect(created.ok, created.message).toBe(true);
+	const hireTool = createHireTool(() => rt);
+	const created = await hireTool.execute(
+		"h-burst",
+		{
+			pools: [
+				{
+					name: "burst",
+					role: "worker",
+					temporary: true,
+					members: [{ name: "tw1", codename: "TW1" }],
+				},
+			],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(created.isError, JSON.stringify(created.content)).not.toBe(true);
 	const staleSnapshot = loadTeam(paths);
 	expect(poolBy(staleSnapshot, "burst")?.temporary).toBe(true);
 

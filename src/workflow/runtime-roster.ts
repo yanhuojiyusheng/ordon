@@ -1,8 +1,9 @@
+import { withStateLock } from "../project/lock.js";
 import { upOf } from "../prompts/roles.js";
 import {
 	roleLabel,
 	type HireDepartmentExistingMove,
-	type HireManagerInput,
+	type HirePoolAttachment,
 	type RoleDistillSpec,
 } from "../rack/rack-protocol.js";
 import type { HireApplicant, HireRequest } from "../team/approval.js";
@@ -24,7 +25,15 @@ import {
 	moveMemberToDirect,
 	parentOf,
 } from "../team/department.js";
-import type { Member, Team } from "../team/types.js";
+import {
+	alignPools,
+	poolBy,
+	resolvePoolInScope,
+	validateMemberForPool,
+	validateNewPoolName,
+} from "../team/pool.js";
+import { loadTeam, revivePool, saveTeamNow } from "../team/team.js";
+import { isPoolRole, type Member, type MemberPool, type PoolRole, type Team } from "../team/types.js";
 import { isUserDirectDispatch } from "./user-origin.js";
 import {
 	acknowledgeHandover,
@@ -313,7 +322,9 @@ export class RosterController {
 					}
 					const resolvedManager = locate(disk, manager);
 					if (!resolvedManager) {
-						throw new Error(`No member "${manager}": creating a department requires naming an active manager first`);
+						throw new Error(
+							`No member "${manager}": dept only organizes seated members; to hire a new manager into a new department, use hire({ departments: [{ name: "${name.trim()}", manager: { name: "${manager.trim()}" }, existingMembers: [...] }] })`,
+						);
 					}
 					if (actor !== "boss") {
 						if (resolvedManager.name === actor) throw new Error("You cannot appoint yourself as a sub-department manager");
@@ -327,7 +338,11 @@ export class RosterController {
 						const token = raw.trim();
 						if (!token) continue;
 						const m = locate(disk, token);
-						if (!m) throw new Error(`No member "${token}"`);
+						if (!m) {
+							throw new Error(
+								`No member "${token}": dept only organizes seated members; to hire new members into a department, use hire({ departments: [{ name: "${name.trim()}", ... }] })`,
+							);
+						}
 						if (m.name === "boss" || m.role === "boss") throw new Error("boss cannot be moved into a department");
 						if (seenExtra.has(m.name)) continue;
 						if (actor !== "boss") {
@@ -636,177 +651,17 @@ export class RosterController {
 	}
 
 	/**
-	 * Atomically validate, hire a new manager into a new department, and batch-move existing members into it
-	 * in one `dept({ action: "create", hireManager, members })` call (works identically for Boss and sitting Managers).
-	 */
-	async createDepartmentWithHiredManager(
-		name: string,
-		hireManager: HireManagerInput,
-		options: {
-			parent?: string;
-			members?: string[];
-			actor?: string;
-			actorGeneration?: number;
-			temporary?: boolean;
-			nonBlockingApproval?: boolean;
-		} = {},
-	): Promise<{
-		ok: boolean;
-		status?: HireResult["status"];
-		requestId?: string;
-		department?: string;
-		manager?: string;
-		moved?: string[];
-		message: string;
-	}> {
-		const deptName = name.trim();
-		const actor = options.actor ?? "boss";
-		const members = (options.members ?? []).map((m) => m.trim()).filter(Boolean);
-		if (!deptName) return { ok: false, message: "dept create requires a non-empty department name" };
-		if (!hireManager.name?.trim()) return { ok: false, message: "dept create hireManager requires a non-empty name" };
-
-		const disk = this.host.reload();
-		let effectiveParent = options.parent?.trim() || undefined;
-		let applicant: { name: string; generation: number; department: string } | undefined;
-		if (actor !== "boss") {
-			const actorMember = disk.members[actor];
-			const actorDept = actorMember ? departmentOf(actorMember) : "";
-			if (!actorMember || !actorDept) {
-				return { ok: false, message: "Cannot find your department; cannot create a sub-department" };
-			}
-			effectiveParent = effectiveParent || actorDept;
-			applicant = { name: actor, generation: options.actorGeneration ?? actorMember.generation ?? 1, department: actorDept };
-		}
-
-		const parentObj = effectiveParent ? departmentBy(disk, effectiveParent) : undefined;
-		const parentTemporary = Boolean(
-			parentObj &&
-				(parentObj.temporary === true ||
-					departmentAncestors(disk, parentObj.name).some((ancestor) => ancestor.temporary === true)),
-		);
-		if (parentTemporary && options.temporary === false) {
-			return {
-				ok: false,
-				message: `Sub-department "${deptName}" under temporary parent "${effectiveParent}" must also be temporary`,
-			};
-		}
-		if (options.temporary === false && hireManager.temporary === true) {
-			return {
-				ok: false,
-				message: `Standing department "${deptName}" cannot hire temporary manager "${hireManager.name}"`,
-			};
-		}
-		const effectiveTemporary =
-			options.temporary === true ||
-			parentTemporary ||
-			(options.temporary !== false && hireManager.temporary === true);
-		if (effectiveTemporary && hireManager.temporary === false) {
-			return {
-				ok: false,
-				message: `Temporary department "${deptName}" cannot hire non-temporary manager "${hireManager.name}"`,
-			};
-		}
-
-		const preflight = this.validateExistingDepartmentMoves(
-			[
-				{
-					department: deptName,
-					...(effectiveParent ? { parent: effectiveParent } : {}),
-					...(effectiveTemporary
-						? { temporary: true }
-						: options.temporary !== undefined
-							? { temporary: options.temporary }
-							: {}),
-					members,
-					creatingDept: true,
-				},
-			],
-			actor,
-		);
-		if (!preflight.ok) return { ok: false, message: preflight.message };
-
-		const hireRes = await this.host.hire(
-			[
-				{
-					name: hireManager.name.trim(),
-					...(hireManager.codename !== undefined ? { codename: hireManager.codename } : {}),
-					...(hireManager.persona !== undefined ? { persona: hireManager.persona } : {}),
-					...(hireManager.cloneFrom !== undefined ? { cloneFrom: hireManager.cloneFrom } : {}),
-					...(hireManager.cloneFocus !== undefined ? { cloneFocus: hireManager.cloneFocus } : {}),
-					role: "manager",
-					department: deptName,
-					...(effectiveParent ? { parentDepartment: effectiveParent } : {}),
-					...(effectiveTemporary
-						? { temporary: true, departmentTemporary: true }
-						: hireManager.temporary !== undefined
-							? { temporary: hireManager.temporary }
-							: {}),
-				},
-			],
-			applicant,
-			options.nonBlockingApproval ? { nonBlockingApproval: true } : undefined,
-		);
-
-		if (hireRes.status === "pending") {
-			const deferredNote =
-				members.length > 0
-					? ` Existing members (${members.join(", ")}) were validated and not moved yet; move them with dept({ action: "move" }) after approval.`
-					: "";
-			return {
-				ok: false,
-				status: "pending",
-				requestId: hireRes.requestId,
-				department: deptName,
-				message: `${hireRes.message}${deferredNote}`,
-			};
-		}
-		if (!hireRes.ok) {
-			return { ok: false, status: hireRes.status, department: deptName, message: hireRes.message };
-		}
-
-		const hiredMgr = hireRes.members[0];
-		const mgrName = hiredMgr?.name ?? hireManager.name.trim();
-		if (members.length === 0) {
-			return {
-				ok: true,
-				status: hireRes.status,
-				department: deptName,
-				manager: mgrName,
-				moved: [],
-				message: hireRes.message,
-			};
-		}
-
-		const moveRes = await this.moveMembers(deptName, members, { actor });
-		if (!moveRes.ok) {
-			return {
-				ok: false,
-				status: "error",
-				department: deptName,
-				manager: mgrName,
-				moved: moveRes.moved ?? [],
-				message: `${hireRes.message}\nERROR: Failed to move existing members into "${deptName}": ${moveRes.message}`,
-			};
-		}
-		return {
-			ok: true,
-			status: hireRes.status,
-			department: deptName,
-			manager: mgrName,
-			moved: moveRes.moved ?? [],
-			message: `${hireRes.message}\n${moveRes.message}`,
-		};
-	}
-
-	/**
 	 * Run a `hire(...)` batch followed immediately by moving pre-validated `existingMembers` into their
-	 * target departments (used by `hire({ departments: [{ ..., existingMembers }] })` for Boss and Managers).
+	 * target departments (`hire({ departments: [{ ..., existingMembers }] })`) and/or creating/expanding
+	 * same-tier homogeneous pools (`hire({ pools: [{ name, role, temporary?, members, existingMembers? }] })`).
+	 * All department moves and pool attachments are preflight-validated BEFORE hiring commits (zero orphan hires).
 	 */
 	async hireWithExistingMoves(
 		inputs: HireInput[],
 		existingMoves: readonly HireDepartmentExistingMove[],
 		applicant?: { name: string; generation: number; department: string },
 		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+		poolAttachments: readonly HirePoolAttachment[] = [],
 	): Promise<HireResult> {
 		const cleanedMoves = existingMoves
 			.map((m) => ({
@@ -818,11 +673,216 @@ export class RosterController {
 			.filter((m) => m.department && m.members.length > 0);
 
 		const actor = applicant?.name ?? "boss";
+		const scopeDept = applicant?.department ?? "";
+		const effectiveInputs = inputs.map((inp) => ({ ...inp }));
+
+		type PlannedPoolSpec = {
+			name: string;
+			role: PoolRole;
+			temporary: boolean;
+			isNew: boolean;
+			hiredMembers: string[];
+			existingMembers: string[];
+		};
+		const plannedPools: PlannedPoolSpec[] = [];
+		const pooledHiredNames = new Set<string>();
+
+		if (poolAttachments.length > 0) {
+			const disk = this.host.reload();
+			const poolAuth = authorize(disk, { from: actor, action: "pool", department: scopeDept || undefined });
+			if (!poolAuth.ok) {
+				return { ok: false, status: "error", members: [], message: poolAuth.reason ?? "Refused: pool action unauthorized." };
+			}
+			const deptObj = scopeDept ? departmentBy(disk, scopeDept) : undefined;
+			const inTempDept = Boolean(
+				deptObj &&
+					(deptObj.temporary === true ||
+						departmentAncestors(disk, deptObj.name).some((anc) => anc.temporary === true)),
+			);
+			const movedExistingSet = new Set<string>();
+			for (const mv of cleanedMoves) {
+				for (const raw of mv.members) {
+					const found = locate(disk, raw);
+					if (found) movedExistingSet.add(found.name);
+				}
+			}
+			const batchHireNames = new Set(effectiveInputs.map((i) => i.name.trim()).filter(Boolean));
+			const batchDeptNames = new Set(effectiveInputs.map((i) => i.department?.trim()).filter(Boolean));
+			const seenPools = new Set<string>();
+			const assignedPoolMembers = new Set<string>();
+
+			for (const rawPool of poolAttachments) {
+				const rawName = rawPool.name.trim();
+				if (!rawName) {
+					return { ok: false, status: "error", members: [], message: "pool entry requires a non-empty name." };
+				}
+				const existingPool = resolvePoolInScope(disk, rawName, scopeDept);
+				const anywhere = existingPool ?? poolBy(disk, rawName);
+				if (!existingPool && anywhere) {
+					const where = anywhere.department ? `department "${anywhere.department}"` : "boss direct tier";
+					return {
+						ok: false,
+						status: "error",
+						members: [],
+						message: `Refused: pool "${anywhere.name}" belongs to ${where}, outside your tier.`,
+					};
+				}
+
+				let poolName: string;
+				let role: PoolRole;
+				let temporary: boolean;
+				const isNew = !existingPool;
+
+				if (existingPool) {
+					poolName = existingPool.name;
+					if (rawPool.role !== undefined && rawPool.role !== existingPool.role) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: pool "${poolName}" has role "${existingPool.role}" and cannot hire role "${rawPool.role}".`,
+						};
+					}
+					if (rawPool.temporary !== undefined && rawPool.temporary !== Boolean(existingPool.temporary)) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: pool "${poolName}" is ${existingPool.temporary ? "temporary" : "standing"}; temporary setting cannot conflict.`,
+						};
+					}
+					role = existingPool.role;
+					temporary = Boolean(existingPool.temporary);
+				} else {
+					const nameCheck = validateNewPoolName(disk, rawName);
+					if (!nameCheck.ok) {
+						return { ok: false, status: "error", members: [], message: nameCheck.reason };
+					}
+					poolName = nameCheck.name;
+					if (batchHireNames.has(poolName) || batchDeptNames.has(poolName)) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: pool name "${poolName}" collides with a member or department in the same hire batch.`,
+						};
+					}
+					if (!isPoolRole(rawPool.role)) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `pool "${poolName}" does not exist yet; specify role: "worker", "reviewer", or "explorer".`,
+						};
+					}
+					if (inTempDept && rawPool.temporary === false) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: temporary department "${scopeDept}" only allows temporary pools (set temporary: true or omit it).`,
+						};
+					}
+					role = rawPool.role;
+					temporary = rawPool.temporary === true || inTempDept;
+				}
+
+				if (seenPools.has(poolName)) {
+					return {
+						ok: false,
+						status: "error",
+						members: [],
+						message: `Refused: duplicate pool "${poolName}" in the same hire batch.`,
+					};
+				}
+				seenPools.add(poolName);
+
+				const resolvedExisting: string[] = [];
+				for (const ref of [...new Set((rawPool.existingMembers ?? []).map((m) => m.trim()).filter(Boolean))]) {
+					const found = locate(disk, ref);
+					if (!found) {
+						return { ok: false, status: "error", members: [], message: `Refused: unknown member "${ref}" for pool "${poolName}".` };
+					}
+					if (movedExistingSet.has(found.name)) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: member "${found.codename}(${found.name})" cannot be moved to another department and added to pool "${poolName}" in the same batch.`,
+						};
+					}
+					const check = validateMemberForPool(found, { poolName, role, department: scopeDept, temporary });
+					if (!check.ok) {
+						return { ok: false, status: "error", members: [], message: check.reason };
+					}
+					if (assignedPoolMembers.has(found.name)) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: member "${found.codename}(${found.name})" cannot be assigned to multiple pools in the same batch.`,
+						};
+					}
+					assignedPoolMembers.add(found.name);
+					resolvedExisting.push(found.name);
+				}
+
+				const hiredMembers: string[] = [];
+				for (const rawMemberName of [...new Set(rawPool.hiredMembers.map((m) => m.trim()).filter(Boolean))]) {
+					if (rawMemberName === poolName) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: hired member name "${rawMemberName}" cannot equal pool name "${poolName}".`,
+						};
+					}
+					if (assignedPoolMembers.has(rawMemberName)) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: member "${rawMemberName}" cannot be assigned to multiple pools in the same batch.`,
+						};
+					}
+					const inputMatch = effectiveInputs.find((i) => i.name.trim() === rawMemberName);
+					if (!inputMatch) {
+						return {
+							ok: false,
+							status: "error",
+							members: [],
+							message: `Refused: pool "${poolName}" references unhired member "${rawMemberName}".`,
+						};
+					}
+					// Inherit authoritative role, department, and temporary flag from the target pool before hiring commits.
+					inputMatch.role = role;
+					if (scopeDept) inputMatch.department = scopeDept;
+					else delete inputMatch.department;
+					if (temporary) inputMatch.temporary = true;
+					else delete inputMatch.temporary;
+
+					assignedPoolMembers.add(rawMemberName);
+					pooledHiredNames.add(rawMemberName);
+					hiredMembers.push(rawMemberName);
+				}
+
+				if (hiredMembers.length === 0 && resolvedExisting.length === 0) {
+					return {
+						ok: false,
+						status: "error",
+						members: [],
+						message: `pool "${poolName}" requires at least one member.`,
+					};
+				}
+				plannedPools.push({ name: poolName, role, temporary, isNew, hiredMembers, existingMembers: resolvedExisting });
+			}
+		}
+
 		if (cleanedMoves.length > 0) {
 			const planned = new Map<string, { parent?: string; temporary?: boolean; explorers?: string[] }>();
 			const explicitTemporary = new Map<string, boolean | undefined>();
 			const temporaryManagers = new Set<string>();
-			for (const inp of inputs) {
+			for (const inp of effectiveInputs) {
 				const d = inp.department?.trim();
 				if (!d) continue;
 				const prev = planned.get(d);
@@ -831,7 +891,7 @@ export class RosterController {
 				}
 				if (inp.role === "manager" && inp.temporary === true) temporaryManagers.add(d);
 				const explorers = prev?.explorers ? [...prev.explorers] : [];
-				if (inp.role === "explorer") explorers.push(inp.name);
+				if (inp.role === "explorer" && inp.temporary !== true) explorers.push(inp.name);
 				planned.set(d, {
 					parent: prev?.parent ?? inp.parentDepartment?.trim() ?? (applicant?.department || undefined),
 					explorers,
@@ -849,19 +909,32 @@ export class RosterController {
 			}
 		}
 
-		const hireRes = await this.host.hire(inputs, applicant, options);
-		if (!hireRes.ok || hireRes.status !== "admitted" || cleanedMoves.length === 0) {
-			if (hireRes.status === "pending" && cleanedMoves.length > 0) {
-				const pendingList = cleanedMoves.map((m) => `${m.department}: ${m.members.join(", ")}`).join("; ");
-				return {
-					...hireRes,
-					message: `${hireRes.message} Existing members (${pendingList}) were validated and will need dept({ action: "move" }) after approval.`,
-				};
+		const hasUnpooledPermanentDirect = effectiveInputs.some(
+			(i) => !i.department?.trim() && i.temporary !== true && !pooledHiredNames.has(i.name.trim()),
+		);
+		const hireOpts =
+			plannedPools.length > 0 && !hasUnpooledPermanentDirect && options?.notifyDirectSpan === undefined
+				? { ...options, notifyDirectSpan: false }
+				: options;
+
+		const hireRes = await this.host.hire(effectiveInputs, applicant, hireOpts);
+		if (!hireRes.ok || hireRes.status !== "admitted" || (cleanedMoves.length === 0 && plannedPools.length === 0)) {
+			if (hireRes.status === "pending" && (cleanedMoves.length > 0 || plannedPools.length > 0)) {
+				const notes: string[] = [];
+				if (cleanedMoves.length > 0) {
+					const pendingList = cleanedMoves.map((m) => `${m.department}: ${m.members.join(", ")}`).join("; ");
+					notes.push(`Existing members (${pendingList}) were validated and will need dept({ action: "move" }) after approval.`);
+				}
+				if (plannedPools.length > 0) {
+					const poolList = plannedPools.map((p) => p.name).join(", ");
+					notes.push(`Pools (${poolList}) were validated and will need pool({ action: "create" | "add" }) after approval.`);
+				}
+				return { ...hireRes, message: `${hireRes.message} ${notes.join(" ")}` };
 			}
 			return hireRes;
 		}
 
-		const moveMessages: string[] = [];
+		const extraMessages: string[] = [];
 		const appliedMoves: string[] = [];
 		for (const mv of cleanedMoves) {
 			const moveRes = await this.moveMembers(mv.department, mv.members, { actor });
@@ -874,10 +947,112 @@ export class RosterController {
 					message: `${hireRes.message}\nERROR: Failed to move existing members into "${mv.department}": ${moveRes.message}${appliedNote}`,
 				};
 			}
-			moveMessages.push(moveRes.message);
+			extraMessages.push(moveRes.message);
 			appliedMoves.push(`${mv.department}: ${mv.members.join(", ")}`);
 		}
-		const extra = moveMessages.join("\n");
+
+		if (plannedPools.length > 0) {
+			const hiredLookup = new Map(hireRes.members.map((m) => [m.name.toLowerCase(), m.name]));
+			let persistErr: string | undefined;
+			const createdOrUpdated: Array<{ name: string; isNew: boolean; role: PoolRole; temporary: boolean; members: string[] }> = [];
+			withStateLock(this.host.paths, () => {
+				const disk = loadTeam(this.host.paths);
+				for (const spec of plannedPools) {
+					const resolvedHired = spec.hiredMembers.map((n) => hiredLookup.get(n.toLowerCase()) ?? n);
+					const combined = [...new Set([...spec.existingMembers, ...resolvedHired])];
+					if (spec.isNew) {
+						const recheck = validateNewPoolName(disk, spec.name);
+						if (!recheck.ok) {
+							persistErr = recheck.reason;
+							return;
+						}
+						for (const mName of combined) {
+							const liveM = disk.members[mName];
+							if (!liveM) {
+								persistErr = `Member "${mName}" is no longer on the roster.`;
+								return;
+							}
+							const mc = validateMemberForPool(liveM, {
+								poolName: spec.name,
+								role: spec.role,
+								department: scopeDept,
+								temporary: spec.temporary,
+							});
+							if (!mc.ok) {
+								persistErr = mc.reason;
+								return;
+							}
+						}
+						revivePool(disk, spec.name);
+						const poolRec: MemberPool = {
+							name: spec.name,
+							role: spec.role,
+							department: scopeDept,
+							members: combined,
+							...(spec.temporary ? { temporary: true } : {}),
+							createdAt: new Date().toISOString(),
+						};
+						disk.pools = [...(disk.pools ?? []), poolRec];
+						createdOrUpdated.push({ name: spec.name, isNew: true, role: spec.role, temporary: spec.temporary, members: combined });
+					} else {
+						const livePool = resolvePoolInScope(disk, spec.name, scopeDept);
+						if (!livePool) {
+							persistErr = `Pool "${spec.name}" no longer exists.`;
+							return;
+						}
+						const added: string[] = [];
+						for (const mName of combined) {
+							const liveM = disk.members[mName];
+							if (!liveM) {
+								persistErr = `Member "${mName}" is no longer on the roster.`;
+								return;
+							}
+							const mc = validateMemberForPool(liveM, {
+								poolName: livePool.name,
+								role: livePool.role,
+								department: livePool.department,
+								temporary: livePool.temporary,
+							});
+							if (!mc.ok) {
+								persistErr = mc.reason;
+								return;
+							}
+							if (!livePool.members.includes(mName)) {
+								livePool.members.push(mName);
+								added.push(mName);
+							}
+						}
+						createdOrUpdated.push({ name: livePool.name, isNew: false, role: livePool.role, temporary: Boolean(livePool.temporary), members: added });
+					}
+				}
+				alignPools(disk);
+				saveTeamNow(this.host.paths, disk);
+			});
+			if (persistErr) {
+				return {
+					...hireRes,
+					ok: false,
+					status: "error",
+					message: `${hireRes.message}\nERROR: Failed to persist pool attachment(s): ${persistErr}`,
+				};
+			}
+			this.host.reload();
+			this.host.onChange();
+			for (const entry of createdOrUpdated) {
+				const list = entry.members.map((m) => `${this.host.codenameOf(m)}(${m})`).join(", ");
+				if (entry.isNew) {
+					extraMessages.push(
+						`Created ${entry.temporary ? "temporary " : ""}${entry.role} pool "${entry.name}" (${entry.members.length} member(s): ${list}). Dispatch tasks directly with target: "${entry.name}".`,
+					);
+				} else {
+					const drained = this.host.drainPoolQueue(entry.name);
+					const drainNote = drained.claimed.length > 0 ? ` Auto-claimed ${drained.claimed.length} queued task(s).` : "";
+					extraMessages.push(`Added ${entry.members.length} member(s) to pool "${entry.name}" (${list}).${drainNote}`);
+				}
+			}
+		}
+
+		const extra = extraMessages.join("\n");
 		return {
 			...hireRes,
 			message: extra ? `${hireRes.message}\n${extra}` : hireRes.message,

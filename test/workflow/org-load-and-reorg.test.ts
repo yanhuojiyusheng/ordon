@@ -11,9 +11,9 @@ import { initGitRepo, rtOf } from "./_task-model-fixture.ts";
 
 const TOOL_CTX = {} as ExtensionToolContext;
 
-describe("atomic bulk reorganization: dept(create, hireManager) and hire(departments[].existingMembers)", () => {
-	it("Boss dept({ action: 'create', hireManager, members }) hires manager + moves existing staff atomically, and fails upfront without orphan hires", async () => {
-		const dir = initGitRepo("steward-dept-hiremgr-boss-");
+describe("single recruiting choke point: hire(departments[].existingMembers) and seated-only dept(create)", () => {
+	it("Boss dept refuses legacy hireManager and unseated managers (redirecting to hire), and boss hire rejects flat members[].parentDepartment", async () => {
+		const dir = initGitRepo("steward-dept-seated-only-boss-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -27,71 +27,61 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 		rt.pool.insert = async () => "";
 		rt.pool.say = async () => {};
 		const deptTool = createBossDeptTool(() => rawRt);
+		const hireTool = createBossHireTool(() => rawRt);
 
 		try {
-			// Mutually exclusive manager + hireManager -> refused
-			const bothErr = await deptTool.execute(
+			// Legacy hireManager on dept -> hard-refused with direct redirect to hire({ departments })
+			const legacyErr = await deptTool.execute(
 				"d0",
-				{ action: "create", name: "Quality", manager: "chen", hireManager: { name: "jia" } },
+				{ action: "create", name: "Quality", hireManager: { name: "jia" }, members: ["chen"] } as never,
 				undefined,
 				undefined,
 				TOOL_CTX,
 			);
-			expect(bothErr.isError).toBe(true);
+			expect(legacyErr.isError).toBe(true);
+			expect(JSON.stringify(legacyErr.content)).toContain("hire({ departments:");
+			expect(loadTeam(paths).members.jia).toBeUndefined();
 
-			// Bad member in members[] -> fails upfront BEFORE hiring jia (zero orphan manager)
-			const badMove = await deptTool.execute(
+			// Unseated manager name on dept -> hard-refused with redirect to hire({ departments })
+			const unseatedErr = await deptTool.execute(
 				"d1",
+				{ action: "create", name: "Quality", manager: "jia", members: ["chen"] },
+				undefined,
+				undefined,
+				TOOL_CTX,
+			);
+			expect(unseatedErr.isError).toBe(true);
+			expect(JSON.stringify(unseatedErr.content)).toContain("hire({ departments:");
+
+			// Flat members[].parentDepartment is removed from boss/hire.ts
+			const flatParentErr = await hireTool.execute(
+				"h-flat-parent",
 				{
-					action: "create",
-					name: "Quality",
-					hireManager: { name: "jia", codename: "Jia" },
-					members: ["chen", "ghost"],
+					members: [
+						{ name: "subm", role: "manager", department: "Sub", parentDepartment: "Quality" } as never,
+					],
 				},
 				undefined,
 				undefined,
 				TOOL_CTX,
 			);
-			expect(badMove.isError).toBe(true);
-			expect(loadTeam(paths).members.jia).toBeUndefined();
+			expect(flatParentErr.isError).toBe(true);
+			expect(JSON.stringify(flatParentErr.content)).toContain("departments:");
+			expect(loadTeam(paths).members.subm).toBeUndefined();
 
-			// Temporary department with non-temporary existing member -> fails upfront BEFORE hiring jia
-			const tempMismatch = await deptTool.execute(
+			// Valid dept create with seated manager still works cleanly
+			const okDept = await deptTool.execute(
 				"d2",
-				{
-					action: "create",
-					name: "TempQA",
-					temporary: true,
-					hireManager: { name: "jia", codename: "Jia" },
-					members: ["chen"],
-				},
+				{ action: "create", name: "Quality", manager: "chen", members: ["qing"] },
 				undefined,
 				undefined,
 				TOOL_CTX,
 			);
-			expect(tempMismatch.isError).toBe(true);
-			expect(loadTeam(paths).members.jia).toBeUndefined();
-
-			// Valid atomic create: hires jia as manager and moves chen + qing in one call
-			const okRes = await deptTool.execute(
-				"d3",
-				{
-					action: "create",
-					name: "Quality",
-					hireManager: { name: "jia", codename: "Jia" },
-					members: ["chen", "qing"],
-				},
-				undefined,
-				undefined,
-				TOOL_CTX,
-			);
-			expect(okRes.isError).not.toBe(true);
+			expect(okDept.isError).not.toBe(true);
 			const after = loadTeam(paths);
-			expect(after.members.jia?.role).toBe("manager");
-			expect(after.members.jia?.department).toBe("Quality");
+			expect(after.members.chen?.role).toBe("manager");
 			expect(after.members.chen?.department).toBe("Quality");
 			expect(after.members.qing?.department).toBe("Quality");
-			expect(after.departments.find((d) => d.name === "Quality")?.manager).toBe("jia");
 		} finally {
 			await rt.stopAndWait();
 		}
@@ -161,7 +151,7 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 		}
 	});
 
-	it("Sitting manager supports both dept(create, hireManager, members) and hire(departments[].existingMembers) via member RPC", async () => {
+	it("Sitting manager refuses legacy dept.hireManager and creates sub-departments with existingMembers via hire({ departments })", async () => {
 		const dir = initGitRepo("steward-mgr-reorg-rpc-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
@@ -195,14 +185,34 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 		);
 
 		try {
-			// Out-of-scope member rejected upfront without hiring submgr1
-			const outOfScope = await memberDept.execute(
-				"md1",
+			// Legacy hireManager on member dept -> refused with redirect to hire({ departments })
+			const legacyMgr = await memberDept.execute(
+				"md0",
 				{
 					action: "create",
 					name: "Backend",
 					hireManager: { name: "submgr1", codename: "Sub1" },
-					members: ["outsider"],
+					members: ["w1"],
+				} as never,
+				undefined,
+				undefined,
+				TOOL_CTX,
+			);
+			expect(legacyMgr.isError).toBe(true);
+			expect(JSON.stringify(legacyMgr.content)).toContain("hire({ departments:");
+			expect(loadTeam(paths).members.submgr1).toBeUndefined();
+
+			// Out-of-scope existingMember in hire({ departments }) rejected upfront without hiring submgr1
+			const outOfScope = await memberHire.execute(
+				"mh0",
+				{
+					departments: [
+						{
+							name: "Backend",
+							manager: { name: "submgr1", codename: "Sub1" },
+							existingMembers: ["outsider"],
+						},
+					],
 				},
 				undefined,
 				undefined,
@@ -211,31 +221,16 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 			expect(outOfScope.isError).toBe(true);
 			expect(loadTeam(paths).members.submgr1).toBeUndefined();
 
-			// Manager dept(create, hireManager, members) succeeds
-			const created = await memberDept.execute(
-				"md2",
-				{
-					action: "create",
-					name: "Backend",
-					hireManager: { name: "submgr1", codename: "Sub1" },
-					members: ["w1"],
-				},
-				undefined,
-				undefined,
-				TOOL_CTX,
-			);
-			expect(created.isError).not.toBe(true);
-			const afterDept = loadTeam(paths);
-			expect(afterDept.members.submgr1?.role).toBe("manager");
-			expect(afterDept.members.submgr1?.department).toBe("Backend");
-			expect(afterDept.members.w1?.department).toBe("Backend");
-			expect(afterDept.departments.find((d) => d.name === "Backend")?.parent).toBe("eng");
-
-			// Manager hire(departments[].existingMembers) creates another sub-department and moves w2
+			// Manager hire(departments[].existingMembers) creates Backend and moves w1 + Frontend and moves w2
 			const hired = await memberHire.execute(
 				"mh1",
 				{
 					departments: [
+						{
+							name: "Backend",
+							manager: { name: "submgr1", codename: "Sub1" },
+							existingMembers: ["w1"],
+						},
 						{
 							name: "Frontend",
 							manager: { name: "submgr2", codename: "Sub2" },
@@ -249,6 +244,9 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 			);
 			expect(hired.isError).not.toBe(true);
 			const afterHire = loadTeam(paths);
+			expect(afterHire.members.submgr1?.department).toBe("Backend");
+			expect(afterHire.members.w1?.department).toBe("Backend");
+			expect(afterHire.departments.find((d) => d.name === "Backend")?.parent).toBe("eng");
 			expect(afterHire.members.submgr2?.department).toBe("Frontend");
 			expect(afterHire.members.w2?.department).toBe("Frontend");
 			expect(afterHire.departments.find((d) => d.name === "Frontend")?.parent).toBe("eng");
@@ -257,8 +255,8 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 		}
 	});
 
-	it("dept(create, hireManager) preflights implicit temporary departments and explorer uniqueness without orphan writes", async () => {
-		const dir = initGitRepo("steward-dept-hiremgr-preflight-");
+	it("hire(departments[].existingMembers) preflights implicit temporary departments and explorer uniqueness without orphan writes", async () => {
+		const dir = initGitRepo("steward-hire-dept-preflight-");
 		const paths = stewardPaths(dir);
 		const team = loadTeam(paths);
 		hireMembers(team, paths, [
@@ -276,10 +274,9 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 
 		try {
 			// A temporary manager makes a fresh department implicitly temporary: a standing moved-in member must be refused before hiring.
-			const tempMgr = await rawRt.createDepartmentWithHiredManager(
-				"TempQA",
-				{ name: "jia", codename: "Jia", temporary: true },
-				{ members: ["chen"] },
+			const tempMgr = await rawRt.hireWithExistingMoves(
+				[{ name: "jia", codename: "Jia", role: "manager", department: "TempQA", temporary: true }],
+				[{ department: "TempQA", members: ["chen"] }],
 			);
 			expect(tempMgr.ok).toBe(false);
 			let after = loadTeam(paths);
@@ -288,10 +285,9 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 			expect(after.members.chen?.department).toBe("");
 
 			// Two explorers moved into one new department fail upfront before the manager hire commits.
-			const dupExplorer = await rawRt.createDepartmentWithHiredManager(
-				"Quality",
-				{ name: "jia", codename: "Jia" },
-				{ members: ["qing", "nova"] },
+			const dupExplorer = await rawRt.hireWithExistingMoves(
+				[{ name: "jia", codename: "Jia", role: "manager", department: "Quality" }],
+				[{ department: "Quality", members: ["qing", "nova"] }],
 			);
 			expect(dupExplorer.ok).toBe(false);
 			expect(dupExplorer.message).toMatch(/explorer/i);
@@ -442,15 +438,6 @@ describe("atomic bulk reorganization: dept(create, hireManager) and hire(departm
 			expect(bulk.ok).toBe(false);
 			expect(bulk.status).toBe("error");
 			expect(bulk.message).toMatch(/Failed to move existing members/);
-
-			const created = await rawRt.createDepartmentWithHiredManager(
-				"Quality2",
-				{ name: "jia2", codename: "Jia2" },
-				{ members: ["chen"] },
-			);
-			expect(created.ok).toBe(false);
-			expect(created.status).toBe("error");
-			expect(created.message).toMatch(/Failed to move existing members/);
 		} finally {
 			roster.moveMembers = originalMove;
 			await rt.stopAndWait();

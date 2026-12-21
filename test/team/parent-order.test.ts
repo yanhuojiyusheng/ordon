@@ -31,12 +31,12 @@ function setup(tag: string) {
 	internal.pool.say = async () => true;
 	internal.pool.setContext = async () => {};
 	trackRuntime(rt);
-	return { paths, bossHire: createHireTool(() => rt) };
+	return { paths, rt, bossHire: createHireTool(() => rt) };
 }
 
 it("hire batch: a new sub-department's manager-only parentDepartment works regardless of member order", async () => {
 	for (const order of ["manager-first", "worker-first"] as const) {
-		const { paths, bossHire } = setup(`parent-order-${order}`);
+		const { paths, rt, bossHire } = setup(`parent-order-${order}`);
 		const rootRes = await bossHire.execute(
 			`root-${order}`,
 			{ departments: [{ name: "research", manager: { name: "rd_lead", codename: "Joel" } }] },
@@ -55,8 +55,8 @@ it("hire batch: a new sub-department's manager-only parentDepartment works regar
 		};
 		const worker = { name: "fe_w1", codename: "Luna", role: "worker" as const, department: "frontend" };
 		const members = order === "manager-first" ? [manager, worker] : [worker, manager];
-		const res = await bossHire.execute(`sub-${order}`, { members }, undefined, undefined, dummyCtx);
-		expect(res.isError, `${order}: ${textOf(res)}`).toBeFalsy();
+		const res = await rt.hire(members);
+		expect(res.ok, `${order}: ${res.message}`).toBe(true);
 
 		const team = loadTeam(paths);
 		expect(departmentBy(team, "frontend")?.parent, order).toBe("research");
@@ -67,7 +67,7 @@ it("hire batch: a new sub-department's manager-only parentDepartment works regar
 
 it("hire batch: conflicting parentDepartment values for the same new sub-department are still rejected in either order", async () => {
 	for (const order of ["manager-first", "worker-first"] as const) {
-		const { paths, bossHire } = setup(`parent-conflict-${order}`);
+		const { paths, rt, bossHire } = setup(`parent-conflict-${order}`);
 		const rootsRes = await bossHire.execute(
 			`roots-${order}`,
 			{
@@ -97,9 +97,9 @@ it("hire batch: conflicting parentDepartment values for the same new sub-departm
 			parentDepartment: "quality",
 		};
 		const members = order === "manager-first" ? [manager, worker] : [worker, manager];
-		const res = await bossHire.execute(`conflict-${order}`, { members }, undefined, undefined, dummyCtx);
-		expect(res.isError, order).toBe(true);
-		expect(textOf(res), order).toContain("differs within the same batch");
+		const res = await rt.hire(members);
+		expect(res.ok, order).toBe(false);
+		expect(res.message, order).toContain("differs within the same batch");
 		expect(departmentBy(loadTeam(paths), "frontend"), order).toBeUndefined();
 	}
 });

@@ -6,7 +6,6 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, PoolRole, Role, ThinkingLevel } from "../team/types.js";
-import type { PoolHireMemberInput } from "../tools/pool-schema.js";
 import type {
 	MemberCreateWfParams,
 	MemberFinishWfParams,
@@ -407,22 +406,23 @@ export interface RackReply {
 	error?: string;
 }
 
-/** New-hire manager spec accepted by `dept({ action: "create", hireManager, members })` to hire a manager and group existing staff in one call. */
-export interface HireManagerInput {
-	name: string;
-	codename?: string;
-	persona?: string;
-	cloneFrom?: string;
-	cloneFocus?: string;
-	temporary?: boolean;
-}
-
 /** Existing seated members to move into a department right after a `hire({ departments })` batch completes. */
 export interface HireDepartmentExistingMove {
 	department: string;
 	parent?: string;
 	temporary?: boolean;
 	members: string[];
+}
+
+/** Pool creation/expansion attachment carried alongside a `hire({ pools })` batch (caller's own tier). */
+export interface HirePoolAttachment {
+	name: string;
+	role?: PoolRole;
+	temporary?: boolean;
+	/** Canonical names of newly hired members in this batch that belong to this pool. */
+	hiredMembers: string[];
+	/** Optional seated in-scope member names/codenames to attach alongside newly hired members. */
+	existingMembers?: string[];
 }
 
 /** One task contract inside a batched manager `create_task` (`delegate`) RPC payload. */
@@ -563,6 +563,8 @@ export type RackEvent =
 			}>;
 			/** Existing seated members to move into newly created or reinforced departments right after `hire` succeeds. */
 			existingMoves?: HireDepartmentExistingMove[];
+			/** Same-tier pool creations/expansions to bind right after `hire` succeeds. */
+			poolAttachments?: HirePoolAttachment[];
 			fire?: string[];
 	  }
 	/** Handover note a manager leaves for a member (omit taskId for a persistent project note; pass taskId for a task-scoped note auto-cleaned on finish_task). */
@@ -596,7 +598,7 @@ export type RackEvent =
 			newText?: string;
 			department?: string;
 	  }
-	/** A manager adjusting its own department and direct sub-departments within its own authority (creating a sub-department, transferring members, appointing/removing a sub-department manager, dissolving an empty shell sub-department). */
+	/** A manager adjusting its own department and direct sub-departments within its own authority (seated members only: create/move/lead/dissolve). */
 	| {
 			kind: "dept";
 			requestId: string;
@@ -605,11 +607,10 @@ export type RackEvent =
 			name?: string;
 			department?: string;
 			manager?: string;
-			hireManager?: HireManagerInput;
 			members?: string[];
 			temporary?: boolean;
 	  }
-	/** A manager managing homogeneous worker/reviewer pools inside its own department. */
+	/** A manager managing homogeneous worker/reviewer/explorer pools inside its own department (seated members only; use hire({ pools }) to hire into a pool). */
 	| {
 			kind: "pool";
 			requestId: string;
@@ -618,7 +619,6 @@ export type RackEvent =
 			name?: string;
 			role?: PoolRole;
 			members?: string[];
-			hire?: PoolHireMemberInput[];
 			temporary?: boolean;
 			releaseMembers?: boolean;
 	  }

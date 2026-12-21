@@ -576,6 +576,13 @@ it("model-side hire tools omit model and thinkingLevel from schemas and ignore r
 						members: [{ name: "w1", codename: "Sam", role: "worker", model: "openai/gpt-5", thinkingLevel: "xhigh" } as never],
 					},
 				],
+				pools: [
+					{
+						name: "auditors",
+						role: "reviewer",
+						members: [{ name: "r1", codename: "Lin", model: "openai/gpt-5", thinkingLevel: "xhigh" } as never],
+					},
+				],
 			},
 			undefined,
 			undefined,
@@ -595,7 +602,7 @@ it("model-side hire tools omit model and thinkingLevel from schemas and ignore r
 		expect(memberRes.isError, textOf(memberRes)).toBeFalsy();
 
 		const team = loadTeam(paths);
-		for (const name of ["m1", "w1", "w2"]) {
+		for (const name of ["m1", "w1", "r1", "w2"]) {
 			expect(team.members[name]?.model, `${name} must not receive a model override from model-side hire`).toBeUndefined();
 			expect(team.members[name]?.thinkingLevel, `${name} must not receive a thinkingLevel override from model-side hire`).toBeUndefined();
 		}

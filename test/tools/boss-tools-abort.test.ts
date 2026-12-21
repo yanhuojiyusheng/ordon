@@ -67,10 +67,10 @@ it("talk / hire / dept all abort into the same cancelled shape", async () => {
 it("the cancellation guard only fires on abort, not on a live signal", async () => {
 	const hire = await call(createHireTool(getRuntime), { members: [], departments: [] }, liveSignal());
 	expect(hire.content.map((part) => part.text).join("\n"), "a live signal must reach the normal validation path").toBe(
-		"hire requires at least one member in departments or members",
+		"hire requires at least one member in departments, pools, or members",
 	);
 	const dept = await call(createDeptTool(getRuntime), { action: "create" }, liveSignal());
-	expect(dept.content.map((part) => part.text).join("\n"), "a live signal must reach the normal validation path").toBe(
-		"dept create requires a department name and either an existing manager or hireManager.",
+	expect(dept.content.map((part) => part.text).join("\n"), "a live signal must reach the normal validation path").toContain(
+		"dept create requires a department name and a seated manager",
 	);
 });

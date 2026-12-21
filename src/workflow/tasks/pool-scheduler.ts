@@ -17,14 +17,14 @@ import {
 	validateNewPoolName,
 } from "../../team/pool.js";
 import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../team/team.js";
-import { isPoolRole, type MemberPool, type PoolRole, type Team } from "../../team/types.js";
+import { isPoolRole, type MemberPool, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
 import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { readWorkflowLedger } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
 import { buildDependencyHistoryMap, notifyDependencyBlockedForHost, type DependencyBlockedNotice } from "./dependencies.js";
-import type { AssignedTaskRecord, HireResult, QueuedTask, RuntimeHost, TalkResult } from "../runtime-types.js";
+import type { AssignedTaskRecord, QueuedTask, RuntimeHost, TalkResult } from "../runtime-types.js";
 import {
 	evaluateTaskDependencies,
 	normalizeTaskDependenciesStrict,
@@ -56,21 +56,6 @@ export interface PoolSchedulerHooks {
 		writeScope?: WriteScopeEntry[],
 	): QueuedTask;
 	queueTask(taskId: string, pending: QueuedTask, reportPath?: string): Promise<void>;
-	hireBatch(
-		specs: Array<{
-			name: string;
-			codename?: string;
-			role: PoolRole;
-			department?: string;
-			persona?: string;
-			model?: string;
-			thinkingLevel?: import("../../rack/model-spec.js").ThinkingLevel;
-			cloneFrom?: string;
-			cloneFocus?: string;
-			temporary?: boolean;
-		}>,
-		options?: { actor?: string; actorGeneration?: number },
-	): Promise<HireResult>;
 	fireMembers(names: string[], options?: { actor?: string; archive?: boolean }): Promise<{ ok: boolean; message: string }>;
 	syncMemberContext(member: string, force?: boolean): Promise<void>;
 	onChange(): void;
@@ -192,8 +177,15 @@ export async function handlePoolActionForHost(
 	hooks: PoolSchedulerHooks,
 	actor: string,
 	params: PoolToolParams,
-	options: { actorGeneration?: number } = {},
+	_options: { actorGeneration?: number } = {},
 ): Promise<PoolActionResult> {
+	if ((params as Record<string, unknown>).hire !== undefined) {
+		return {
+			ok: false,
+			message:
+				'Refused: pool only manages seated members and no longer accepts "hire"; use hire({ pools: [{ name, role, temporary?, members: [...], existingMembers?: [...] }] }) to hire and bind a pool atomically.',
+		};
+	}
 	const team0 = host.reload();
 	hooks.reloadAssignedTasks();
 	const scopeRes = callerScopeDepartment(team0, actor);
@@ -251,53 +243,29 @@ export async function handlePoolActionForHost(
 		}
 		const temporary = params.temporary === true || inTempDept;
 
-		// Preflight ALL existing member specs BEFORE hiring anyone (zero orphan hires on failure).
+		// Validate ALL existing member specs (pool only attaches seated members; new hires go through hire({ pools })).
 		const existingRefs = [...new Set((params.members ?? []).map((m) => m.trim()).filter(Boolean))];
 		const resolvedExisting: string[] = [];
 		for (const ref of existingRefs) {
 			const found = locate(team0, ref);
 			if (!found) {
-				return { ok: false, message: `Refused: unknown member "${ref}".` };
+				return {
+					ok: false,
+					message: `Refused: unknown member "${ref}". pool only attaches seated members; to hire new members into pool "${poolName}", use hire({ pools: [{ name: "${poolName}", role: "${role}", members: [...] }] }).`,
+				};
 			}
 			const check = validateMemberForPool(found, { poolName, role, department: scopeDept, temporary });
 			if (!check.ok) return { ok: false, message: check.reason };
 			if (!resolvedExisting.includes(found.name)) resolvedExisting.push(found.name);
 		}
-
-		const hireSpecs = (params.hire ?? []).map((h) => ({
-			name: h.name.trim(),
-			...(h.codename?.trim() ? { codename: h.codename.trim() } : {}),
-			role,
-			...(scopeDept ? { department: scopeDept } : {}),
-			...(h.persona?.trim() ? { persona: h.persona.trim() } : {}),
-			...(h.model?.trim() ? { model: h.model.trim() } : {}),
-			...(h.thinkingLevel ? { thinkingLevel: h.thinkingLevel } : {}),
-			...(h.cloneFrom?.trim() ? { cloneFrom: h.cloneFrom.trim() } : {}),
-			...(h.cloneFocus?.trim() ? { cloneFocus: h.cloneFocus.trim() } : {}),
-			...(temporary ? { temporary: true } : {}),
-		}));
-		if (resolvedExisting.length === 0 && hireSpecs.length === 0) {
+		if (resolvedExisting.length === 0) {
 			return {
 				ok: false,
-				message: `pool create "${poolName}" requires at least one member in members[] or hire[].`,
+				message: `pool create "${poolName}" requires at least one seated member in members[] (to hire and create a pool in one call, use hire({ pools: [{ name: "${poolName}", role: "${role}", temporary: ${temporary}, members: [...] }] })).`,
 			};
 		}
-		for (const spec of hireSpecs) {
-			if (spec.name === poolName) {
-				return { ok: false, message: `Refused: hired member name "${spec.name}" cannot equal pool name "${poolName}".` };
-			}
-		}
 
-		const hiredNames: string[] = [];
-		if (hireSpecs.length > 0) {
-			const hireRes = await hooks.hireBatch(hireSpecs, { actor, actorGeneration: options.actorGeneration });
-			if (!hireRes.ok || hireRes.status !== "admitted") {
-				return { ok: false, message: hireRes.message || `pool create "${poolName}" hire failed.` };
-			}
-			for (const m of hireRes.members) hiredNames.push(m.name);
-		}
-
-		const allMembers = [...new Set([...resolvedExisting, ...hiredNames])];
+		const allMembers = [...new Set(resolvedExisting)];
 		let createdPool: MemberPool | undefined;
 		let persistErr: string | undefined;
 		withStateLock(host.paths, () => {
@@ -361,7 +329,12 @@ export async function handlePoolActionForHost(
 		const resolvedExisting: string[] = [];
 		for (const ref of existingRefs) {
 			const found = locate(team0, ref);
-			if (!found) return { ok: false, message: `Refused: unknown member "${ref}".` };
+			if (!found) {
+				return {
+					ok: false,
+					message: `Refused: unknown member "${ref}". pool only attaches seated members; to hire new members into pool "${existingPool.name}", use hire({ pools: [{ name: "${existingPool.name}", members: [...] }] }).`,
+				};
+			}
 			const check = validateMemberForPool(found, {
 				poolName: existingPool.name,
 				role: existingPool.role,
@@ -371,32 +344,14 @@ export async function handlePoolActionForHost(
 			if (!check.ok) return { ok: false, message: check.reason };
 			if (!resolvedExisting.includes(found.name)) resolvedExisting.push(found.name);
 		}
-		const hireSpecs = (params.hire ?? []).map((h) => ({
-			name: h.name.trim(),
-			...(h.codename?.trim() ? { codename: h.codename.trim() } : {}),
-			role: existingPool.role,
-			...(existingPool.department ? { department: existingPool.department } : {}),
-			...(h.persona?.trim() ? { persona: h.persona.trim() } : {}),
-			...(h.model?.trim() ? { model: h.model.trim() } : {}),
-			...(h.thinkingLevel ? { thinkingLevel: h.thinkingLevel } : {}),
-			...(h.cloneFrom?.trim() ? { cloneFrom: h.cloneFrom.trim() } : {}),
-			...(h.cloneFocus?.trim() ? { cloneFocus: h.cloneFocus.trim() } : {}),
-			...(existingPool.temporary ? { temporary: true } : {}),
-		}));
-		if (resolvedExisting.length === 0 && hireSpecs.length === 0) {
-			return { ok: false, message: `pool add "${existingPool.name}" requires members[] and/or hire[].` };
+		if (resolvedExisting.length === 0) {
+			return {
+				ok: false,
+				message: `pool add "${existingPool.name}" requires seated members[] (to hire new members into it, use hire({ pools: [{ name: "${existingPool.name}", members: [...] }] })).`,
+			};
 		}
 
-		const hiredNames: string[] = [];
-		if (hireSpecs.length > 0) {
-			const hireRes = await hooks.hireBatch(hireSpecs, { actor, actorGeneration: options.actorGeneration });
-			if (!hireRes.ok || hireRes.status !== "admitted") {
-				return { ok: false, message: hireRes.message || `pool add "${existingPool.name}" hire failed.` };
-			}
-			for (const m of hireRes.members) hiredNames.push(m.name);
-		}
-
-		const toAdd = [...new Set([...resolvedExisting, ...hiredNames])];
+		const toAdd = [...new Set(resolvedExisting)];
 		const addedMembers: string[] = [];
 		let persistErr: string | undefined;
 		withStateLock(host.paths, () => {

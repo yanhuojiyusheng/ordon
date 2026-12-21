@@ -2,27 +2,14 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
-const hireManagerSchema = Type.Object(
-	{
-		name: Type.String({ description: "Stable ASCII id" }),
-		codename: Type.Optional(Type.String()),
-		persona: Type.Optional(Type.String()),
-		cloneFrom: Type.Optional(Type.String()),
-		cloneFocus: Type.Optional(Type.String()),
-		temporary: Type.Optional(Type.Boolean()),
-	},
-	{ description: "create: hire a new sub-manager atomically (alternative to manager)" },
-);
-
 const parameters = Type.Object({
 	action: Type.Enum(["create", "move", "lead", "dissolve"], {
 		description:
-			"create=new direct sub-dept, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only (live leave is CLI-only /steward dept suspend)",
+			"create=new direct sub-dept from seated members, move=reassign non-managers, lead=change sub-manager, dissolve=empty-shell sub-dept only (live leave is CLI-only /steward dept suspend)",
 	}),
 	name: Type.Optional(Type.String({ description: "create: functional sub-department name (<=24 chars)" })),
 	department: Type.Optional(Type.String({ description: "move/lead/dissolve: your department or direct sub-department" })),
-	manager: Type.Optional(Type.String({ description: "lead/create: existing member name or codename" })),
-	hireManager: Type.Optional(hireManagerSchema),
+	manager: Type.Optional(Type.String({ description: "lead/create: seated member name or codename" })),
 	members: Type.Optional(Type.Array(Type.String(), { description: "move/create: existing non-manager member names or codenames" })),
 	temporary: Type.Optional(Type.Boolean({ description: "create: temporary task-force sub-department" })),
 });
@@ -34,23 +21,25 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage direct sub-departments (create/move/lead/dissolve); refreshes reporting chains automatically and hands over unfinished tasks to the sub-manager.",
-		promptSnippet: "Manage direct sub-departments, moves, sub-managers, or empty-shell dissolution (create/move/lead/dissolve).",
+			"Organize seated members into direct sub-departments (create/move/lead/dissolve; to hire a new sub-manager/staff, use hire({ departments })). Refreshes reporting chains automatically.",
+		promptSnippet:
+			"Organize seated members into direct sub-departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
 		parameters,
 		async execute(_id, params) {
+			if ((params as Record<string, unknown>).hireManager !== undefined) {
+				return refused(
+					'dept only operates on seated members and no longer accepts "hireManager"; use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] }) to create a sub-department with a new manager.',
+				);
+			}
 			const action = params.action;
 			const name = params.name?.trim();
 			const department = params.department?.trim();
 			const manager = params.manager?.trim();
-			const hireManager = params.hireManager;
 			const members = params.members?.map((m) => m.trim()).filter(Boolean);
-			if (action === "create") {
-				if (manager && hireManager) {
-					return refused("dept create accepts either manager (existing member) or hireManager (new hire), not both");
-				}
-				if (!(name || department) || (!manager && !hireManager?.name?.trim())) {
-					return refused("dept create requires a sub-department name and either manager or hireManager");
-				}
+			if (action === "create" && (!(name || department) || !manager)) {
+				return refused(
+					"dept create requires a sub-department name and a seated manager (to hire a new sub-manager, use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] }))",
+				);
 			}
 			if (action === "move" && (!(department || name) || !members?.length)) {
 				return refused("dept move requires the target department and the members list");
@@ -72,7 +61,6 @@ export function createMemberDeptTool(generation: number, emit: EmitMemberEvent, 
 					...(name ? { name } : {}),
 					...(department ? { department } : {}),
 					...(manager ? { manager } : {}),
-					...(hireManager ? { hireManager } : {}),
 					...(members?.length ? { members } : {}),
 					...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
 				},

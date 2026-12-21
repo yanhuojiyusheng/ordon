@@ -21,12 +21,24 @@ export function createPoolTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage homogeneous worker/reviewer/explorer pools in the boss direct tier; workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
-		promptSnippet: "Manage homogeneous worker/reviewer/explorer pools (create/add/remove/dissolve/list).",
+			"Manage homogeneous worker/reviewer/explorer pools of seated members in the boss direct tier (create/add/remove/dissolve/list; to hire new members into a pool, use hire({ pools })). Workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
+		promptSnippet: "Manage seated homogeneous pools (create/add/remove/dissolve/list; use hire({ pools }) to hire).",
 		parameters: poolParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
+			if ((params as Record<string, unknown>).hire !== undefined) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: 'Refused: pool only manages seated members and no longer accepts "hire"; use hire({ pools: [{ name, role, temporary?, members: [...], existingMembers?: [...] }] }) to hire and bind a pool atomically.',
+						},
+					],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
 			const res = await runtime.handlePoolAction("boss", params);
 			return {
 				content: [{ type: "text", text: res.message }],

@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import type { HireDepartmentExistingMove, RackEvent } from "../../rack/rack-protocol.ts";
+import type { HireDepartmentExistingMove, HirePoolAttachment, RackEvent } from "../../rack/rack-protocol.ts";
 import {
 	dispatchMemberRequest,
 	nextRequestId,
@@ -10,7 +10,7 @@ import {
 	type MemberRequestDetails,
 } from "./request.ts";
 
-function makePersonFields(describe: boolean) {
+function makeBaseIdentityFields(describe: boolean) {
 	const d = (description: string) => (describe ? { description } : {});
 	return {
 		name: Type.String(d("Stable ASCII id")),
@@ -22,10 +22,18 @@ function makePersonFields(describe: boolean) {
 			),
 		),
 		cloneFocus: Type.Optional(Type.String(d("Compaction focus hint with cloneFrom (<=300 chars)"))),
+	};
+}
+
+function makePersonFields(describe: boolean) {
+	const d = (description: string) => (describe ? { description } : {});
+	return {
+		...makeBaseIdentityFields(describe),
 		temporary: Type.Optional(Type.Boolean(d("Auto-release when assigned tasks finish"))),
 	};
 }
 
+const barePoolPersonFields = makeBaseIdentityFields(false);
 const barePersonFields = makePersonFields(false);
 const describedPersonFields = makePersonFields(true);
 
@@ -39,7 +47,7 @@ const staffSchema = Type.Object({
 	role: Type.Optional(
 		Type.Enum(["worker", "reviewer", "explorer"], {
 			description:
-				"Default worker. Code reviews/re-checks/audit shards must use reviewer; explorer resets context per task for fresh-eyes acceptance/recon (at most 1 per department, queue serially instead of hiring more).",
+				"Default worker. Code reviews/re-checks/audit shards must use reviewer; explorer resets context per task for fresh-eyes acceptance/recon (at most 1 per department for standing explorers, queue serially instead of hiring more; temporary explorers may scale in pools).",
 		}),
 	),
 });
@@ -54,9 +62,36 @@ const subDepartmentSchema = Type.Object({
 	),
 });
 
+const poolSchema = Type.Object({
+	name: Type.String({ minLength: 1, description: "Pool name (1-32 ASCII chars; inside your department)" }),
+	role: Type.Optional(
+		Type.Enum(["worker", "reviewer", "explorer"], {
+			description: "Homogeneous leaf role (required when creating a new pool)",
+		}),
+	),
+	temporary: Type.Optional(
+		Type.Boolean({ description: "Temporary pool that auto-releases once drained (inherited by hired members)" }),
+	),
+	members: Type.Optional(
+		Type.Array(Type.Object(barePoolPersonFields), {
+			description: "New members to hire directly into this pool (inherits pool role and temporary)",
+		}),
+	),
+	existingMembers: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			description: "Seated department members to attach alongside newly hired members",
+		}),
+	),
+});
+
 const parameters = Type.Object({
 	departments: Type.Optional(
 		Type.Array(subDepartmentSchema, { description: "Create or extend direct sub-departments in one call" }),
+	),
+	pools: Type.Optional(
+		Type.Array(poolSchema, {
+			description: "Create or expand homogeneous worker/reviewer/explorer pools inside your department in one call",
+		}),
 	),
 	members: Type.Optional(Type.Array(staffSchema, { description: "Direct department staff to hire" })),
 });
@@ -66,9 +101,12 @@ type DelegateHireItem = NonNullable<Extract<RackEvent, { kind: "delegate" }>["hi
 
 function flattenMemberHireParams(
 	params: MemberHireParams,
-): { ok: true; hire: DelegateHireItem[]; existingMoves: HireDepartmentExistingMove[] } | { ok: false; message: string } {
+):
+	| { ok: true; hire: DelegateHireItem[]; existingMoves: HireDepartmentExistingMove[]; poolAttachments: HirePoolAttachment[] }
+	| { ok: false; message: string } {
 	const hire: DelegateHireItem[] = [];
 	const existingMoves: HireDepartmentExistingMove[] = [];
+	const poolAttachments: HirePoolAttachment[] = [];
 	for (const dept of params.departments ?? []) {
 		const deptName = dept.name.trim();
 		if (!deptName) {
@@ -125,6 +163,41 @@ function flattenMemberHireParams(
 			});
 		}
 	}
+	for (const pool of params.pools ?? []) {
+		const poolName = pool.name.trim();
+		if (!poolName) {
+			return { ok: false, message: "each pools entry must carry a non-empty pool name" };
+		}
+		const staff = pool.members ?? [];
+		const existing = (pool.existingMembers ?? []).map((m) => m.trim()).filter(Boolean);
+		if (staff.length === 0 && existing.length === 0) {
+			return { ok: false, message: `pool "${poolName}" needs at least one of members or existingMembers` };
+		}
+		const hiredMembers: string[] = [];
+		for (const m of staff) {
+			const cleanName = m.name.trim();
+			if (!cleanName) {
+				return { ok: false, message: `pool "${poolName}" member name cannot be empty` };
+			}
+			hiredMembers.push(cleanName);
+			hire.push({
+				name: cleanName,
+				...(m.codename !== undefined ? { codename: m.codename } : {}),
+				...(m.persona !== undefined ? { persona: m.persona } : {}),
+				...(m.cloneFrom !== undefined ? { cloneFrom: m.cloneFrom } : {}),
+				...(m.cloneFocus !== undefined ? { cloneFocus: m.cloneFocus } : {}),
+				...(pool.temporary !== undefined ? { temporary: pool.temporary } : {}),
+				role: pool.role ?? "worker",
+			});
+		}
+		poolAttachments.push({
+			name: poolName,
+			...(pool.role ? { role: pool.role } : {}),
+			...(pool.temporary !== undefined ? { temporary: pool.temporary } : {}),
+			hiredMembers,
+			...(existing.length > 0 ? { existingMembers: existing } : {}),
+		});
+	}
 	for (const m of params.members ?? []) {
 		hire.push({
 			name: m.name,
@@ -137,12 +210,18 @@ function flattenMemberHireParams(
 		});
 	}
 	if (hire.length === 0) {
+		if (poolAttachments.length > 0 && existingMoves.length === 0) {
+			return {
+				ok: false,
+				message: 'hire requires at least one new member to hire (to create or update a pool using only seated members, use pool({ action: "create" | "add", ... }))',
+			};
+		}
 		if (existingMoves.length > 0) {
 			return { ok: false, message: 'hire requires at least one new member to hire (to only move existing members, use dept({ action: "move" }))' };
 		}
-		return { ok: false, message: "hire requires at least one member in departments or members" };
+		return { ok: false, message: "hire requires at least one member in departments, pools, or members" };
 	}
-	return { ok: true, hire, existingMoves };
+	return { ok: true, hire, existingMoves, poolAttachments };
 }
 
 export function createHireTool(generation: number, emit: EmitMemberEvent, callHost?: CallHostRpc) {
@@ -152,8 +231,8 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Batch-hire department staff and/or direct sub-departments (standing or temporary: true; reuse idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.",
-		promptSnippet: "Batch-hire department staff or direct sub-departments (standing or temporary: true; supports cloneFrom).",
+			"Single recruiting tool: batch-hire department staff, direct sub-departments, and/or homogeneous department pools (standing or temporary: true; reuse idle members first). All hires within maxTeamSize (default 30, via .pi/steward/config.json) join directly with no approval needed.",
+		promptSnippet: "Batch-hire department staff, direct sub-departments, or homogeneous pools (standing or temporary: true; supports cloneFrom).",
 		parameters,
 		async execute(_id, params) {
 			const flattened = flattenMemberHireParams(params);
@@ -168,6 +247,7 @@ export function createHireTool(generation: number, emit: EmitMemberEvent, callHo
 					task: "",
 					hire: flattened.hire,
 					...(flattened.existingMoves.length > 0 ? { existingMoves: flattened.existingMoves } : {}),
+					...(flattened.poolAttachments.length > 0 ? { poolAttachments: flattened.poolAttachments } : {}),
 				},
 				emit,
 				callHost,

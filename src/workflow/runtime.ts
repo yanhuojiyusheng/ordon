@@ -559,12 +559,10 @@ export class StewardRuntime {
 			onWarning: (msg) => { rt.options.onWarning?.(msg); },
 
 			hire: (inputs, applicant, options) => rt.hire(inputs, applicant, options),
-			hireWithExistingMoves: (inputs, existingMoves, applicant, options) =>
-				rt.hireWithExistingMoves(inputs, existingMoves, applicant, options),
+			hireWithExistingMoves: (inputs, existingMoves, applicant, options, poolAttachments) =>
+				rt.hireWithExistingMoves(inputs, existingMoves, applicant, options, poolAttachments),
 			fire: (names, actor) => rt.fire(names, actor),
 			createDepartment: (name, manager, options) => rt.createDepartment(name, manager, options),
-			createDepartmentWithHiredManager: (name, hireManager, options) =>
-				rt.createDepartmentWithHiredManager(name, hireManager, options),
 			moveMembers: (department, members, options) => rt.moveMembers(department, members, options),
 			appointManager: (department, manager, options) => rt.appointManager(department, manager, options),
 			dissolveEmptyDepartment: (department, options) => rt.dissolveEmptyDepartment(department, options),
@@ -2094,36 +2092,14 @@ export class StewardRuntime {
 		return this.roster.createDepartment(name, manager, options);
 	}
 
-	createDepartmentWithHiredManager(
-		name: string,
-		hireManager: import("../rack/rack-protocol.js").HireManagerInput,
-		options?: {
-			parent?: string;
-			members?: string[];
-			actor?: string;
-			actorGeneration?: number;
-			temporary?: boolean;
-			nonBlockingApproval?: boolean;
-		},
-	): Promise<{
-		ok: boolean;
-		status?: HireResult["status"];
-		requestId?: string;
-		department?: string;
-		manager?: string;
-		moved?: string[];
-		message: string;
-	}> {
-		return this.roster.createDepartmentWithHiredManager(name, hireManager, options);
-	}
-
 	hireWithExistingMoves(
 		inputs: HireInput[],
 		existingMoves: readonly import("../rack/rack-protocol.js").HireDepartmentExistingMove[],
 		applicant?: { name: string; generation: number; department: string },
 		options?: { notifyDirectSpan?: boolean; nonBlockingApproval?: boolean },
+		poolAttachments?: readonly import("../rack/rack-protocol.js").HirePoolAttachment[],
 	): Promise<HireResult> {
-		return this.roster.hireWithExistingMoves(inputs, existingMoves, applicant, options);
+		return this.roster.hireWithExistingMoves(inputs, existingMoves, applicant, options, poolAttachments);
 	}
 
 	moveMembers(
@@ -3482,23 +3458,6 @@ export class StewardRuntime {
 				this.tasks.newPendingTask(target, text, assigner, sender, isolate, files, readOnly, writeScope),
 			queueTask: (taskId, pending, reportPath) =>
 				this.tasks.queueTask(taskId, pending as QueuedTask, reportPath ?? ""),
-			hireBatch: async (specs, opts) => {
-				const actor = opts?.actor ?? "boss";
-				if (actor === "boss") {
-					return this.hire(specs, undefined, { notifyDirectSpan: false });
-				}
-				const actorMember = this.team.members[actor];
-				const dept = actorMember ? departmentOf(actorMember) : "";
-				return this.hire(
-					specs.map((s) => ({ ...s, department: s.department ?? dept })),
-					{
-						name: actor,
-						generation: opts?.actorGeneration ?? actorMember?.generation ?? 1,
-						department: dept,
-					},
-					{ notifyDirectSpan: false },
-				);
-			},
 			fireMembers: async (names, opts) => {
 				const res = await this.fire(names, opts?.actor ?? "boss");
 				return { ok: res.ok, message: res.message };

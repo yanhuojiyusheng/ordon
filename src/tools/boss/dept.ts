@@ -3,22 +3,10 @@ import { Type } from "typebox";
 import { parentOf } from "../../team/department.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
-const hireManagerSchema = Type.Object(
-	{
-		name: Type.String({ description: "Stable ASCII id" }),
-		codename: Type.Optional(Type.String()),
-		persona: Type.Optional(Type.String()),
-		cloneFrom: Type.Optional(Type.String()),
-		cloneFocus: Type.Optional(Type.String()),
-		temporary: Type.Optional(Type.Boolean()),
-	},
-	{ description: "create: hire a new manager atomically (alternative to manager)" },
-);
-
 const parameters = Type.Object({
 	action: Type.Enum(["create", "move", "lead", "dissolve"], {
 		description:
-			"create=new dept/sub-dept, move=reassign members, lead=change manager, dissolve=empty-shell dept only (live leave is CLI-only /steward dept suspend)",
+			"create=new dept/sub-dept from seated members, move=reassign members, lead=change manager, dissolve=empty-shell dept only (live leave is CLI-only /steward dept suspend)",
 	}),
 	name: Type.Optional(Type.String({ description: "create: functional department name" })),
 	department: Type.Optional(
@@ -26,7 +14,6 @@ const parameters = Type.Object({
 	),
 	parent: Type.Optional(Type.String({ description: "create: parent department for a sub-department" })),
 	manager: Type.Optional(Type.String({ description: "lead/create: seated member name or codename" })),
-	hireManager: Type.Optional(hireManagerSchema),
 	members: Type.Optional(Type.Array(Type.String(), { description: "move/create: existing member names or codenames" })),
 	temporary: Type.Optional(Type.Boolean({ description: "create: temporary task-force department" })),
 });
@@ -38,8 +25,8 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage departments by function (create/move/lead/dissolve); rebinds roles without interrupting in-flight tasks and hands over unfinished tasks to the sitting manager.",
-		promptSnippet: "Manage departments, member moves, managers, or empty-shell dissolution (create/move/lead/dissolve).",
+			"Organize seated members into departments by function (create/move/lead/dissolve; to hire a new manager/staff into a new department, use hire({ departments })). Rebinds roles without interrupting in-flight tasks.",
+		promptSnippet: "Organize seated members into departments (create/move/lead/dissolve; use hire({ departments }) to hire).",
 		parameters,
 		async execute(_id, params, signal, _onUpdate, ctx) {
 			// A user abort is a normal outcome, not a crash: return the same clean cancelled result as talk / rework_task
@@ -47,49 +34,41 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			if (signal?.aborted) {
 				return { content: [{ type: "text", text: "dept cancelled." }], details: { ok: false, status: "blocked" }, isError: true };
 			}
+			if ((params as Record<string, unknown>).hireManager !== undefined) {
+				return {
+					content: [
+						{
+							type: "text",
+							text: 'Refused: dept only operates on seated members and no longer accepts "hireManager"; use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] }) to create a department with a new manager.',
+						},
+					],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
 			const runtime = getRuntime(ctx);
 
 			if (params.action === "create") {
 				const deptName = (params.name ?? params.department ?? "").trim();
 				const manager = (params.manager ?? "").trim();
-				const hireManager = params.hireManager;
-				if (manager && hireManager) {
+				if (!deptName || !manager) {
 					return {
-						content: [{ type: "text", text: "dept create accepts either manager (existing member) or hireManager (new hire), not both." }],
-						details: { ok: false, action: "create" },
-						isError: true,
-					};
-				}
-				if (!deptName || (!manager && !hireManager?.name?.trim())) {
-					return {
-						content: [{ type: "text", text: "dept create requires a department name and either an existing manager or hireManager." }],
+						content: [
+							{
+								type: "text",
+								text: "dept create requires a department name and a seated manager (to hire a new manager into a new department, use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] })).",
+							},
+						],
 						details: { ok: false, action: "create" },
 						isError: true,
 					};
 				}
 				const members = params.members?.length ? params.members : undefined;
-				let result: { ok: boolean; status?: string; requestId?: string; department?: string; manager?: string; message: string };
-				if (hireManager) {
-					const blocked = runtime.hireBlock?.();
-					if (blocked) {
-						return {
-							content: [{ type: "text", text: blocked }],
-							details: { ok: false, action: "create", status: "blocked" },
-							isError: true,
-						};
-					}
-					result = await runtime.createDepartmentWithHiredManager(deptName, hireManager, {
-						...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
-						...(members ? { members } : {}),
-						...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
-					});
-				} else {
-					result = await runtime.createDepartment(deptName, manager, {
-						...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
-						...(members ? { members } : {}),
-						...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
-					});
-				}
+				const result = await runtime.createDepartment(deptName, manager, {
+					...(params.parent?.trim() ? { parent: params.parent.trim() } : {}),
+					...(members ? { members } : {}),
+					...(params.temporary !== undefined ? { temporary: params.temporary } : {}),
+				});
 				if (!result.ok) {
 					return {
 						content: [{ type: "text", text: result.message }],
@@ -97,14 +76,12 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 							ok: false,
 							action: "create",
 							department: result.department,
-							...(result.status ? { status: result.status } : {}),
-							...(result.requestId ? { requestId: result.requestId } : {}),
 						},
 						isError: true,
 					};
 				}
 
-				const effectiveManager = result.manager ?? manager;
+				const effectiveManager = manager;
 				const createdDept = result.department ?? deptName;
 				const parentDept = params.parent?.trim() || (runtime.team ? parentOf(runtime.team, createdDept) : undefined);
 				const followUps = parentDept

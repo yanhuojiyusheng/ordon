@@ -899,7 +899,6 @@ async function executeMemberDept(
 	host: RuntimeHost,
 	actor: MemberIdentity,
 	event: DeptEvent,
-	options?: { fromRpc?: boolean },
 ): Promise<MemberRpcReply & { stale?: boolean }> {
 	const team = host.reload();
 	const sender = team.members[actor.name];
@@ -910,39 +909,19 @@ async function executeMemberDept(
 	if (!verdict.ok) {
 		return { ok: false, text: verdict.reason ?? "dept refused" };
 	}
+	if ((event as Record<string, unknown>).hireManager !== undefined) {
+		return {
+			ok: false,
+			text: 'Refused: dept only operates on seated members and no longer accepts "hireManager"; use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] }) to create a sub-department with a new manager.',
+		};
+	}
 	if (event.action === "create") {
 		const deptName = (event.name ?? event.department ?? "").trim();
 		const manager = (event.manager ?? "").trim();
-		if (manager && event.hireManager) {
-			return { ok: false, text: "dept create accepts either manager (existing member) or hireManager (new hire), not both" };
-		}
-		if (!deptName || (!manager && !event.hireManager?.name?.trim())) {
-			return { ok: false, text: "dept create requires a child department name (name) and either manager or hireManager" };
-		}
-		if (event.hireManager) {
-			const result = await host.createDepartmentWithHiredManager(deptName, event.hireManager, {
-				parent: sender.department,
-				members: event.members,
-				actor: actor.name,
-				actorGeneration: actor.generation,
-				...(event.temporary !== undefined ? { temporary: event.temporary } : {}),
-				...(options?.fromRpc ? { nonBlockingApproval: true } : {}),
-			});
-			if (result.status === "pending") {
-				return {
-					ok: false,
-					text: result.message,
-					details: {
-						status: "pending",
-						...(result.department ? { department: result.department } : {}),
-						...(result.requestId ? { approvalId: result.requestId } : {}),
-					},
-				};
-			}
+		if (!deptName || !manager) {
 			return {
-				ok: result.ok,
-				text: result.message,
-				...(result.department ? { details: { department: result.department, ...(result.moved ? { moved: result.moved } : {}) } } : {}),
+				ok: false,
+				text: "dept create requires a child department name (name) and a seated manager (to hire a new sub-manager, use hire({ departments: [{ name, manager: {...}, existingMembers: [...] }] }))",
 			};
 		}
 		const result = await host.createDepartment(deptName, manager, {
@@ -1026,12 +1005,13 @@ export async function executeDelegateForHost(
 			};
 		});
 		const result =
-			event.existingMoves?.length
+			event.existingMoves?.length || event.poolAttachments?.length
 				? await host.hireWithExistingMoves(
 						hireInputs,
-						event.existingMoves,
+						event.existingMoves ?? [],
 						{ ...actor, department },
 						options?.fromRpc ? { nonBlockingApproval: true } : undefined,
+						event.poolAttachments,
 					)
 				: await host.hire(
 						hireInputs,
@@ -1132,10 +1112,17 @@ export async function handleMemberRpcForHost(
 				return reply;
 			}
 			case "dept": {
-				const { stale: _s, ...reply } = await executeMemberDept(host, actor, request, { fromRpc: true });
+				const { stale: _s, ...reply } = await executeMemberDept(host, actor, request);
 				return reply;
 			}
 			case "pool": {
+				const rawPoolReq = request as Record<string, unknown>;
+				if (rawPoolReq.hire !== undefined) {
+					return {
+						ok: false,
+						text: 'Refused: pool only manages seated members and no longer accepts "hire"; use hire({ pools: [{ name, role, temporary?, members: [...], existingMembers?: [...] }] }) to hire and bind a pool atomically.',
+					};
+				}
 				const res = await host.handlePoolAction(
 					actor.name,
 					{
@@ -1143,7 +1130,6 @@ export async function handleMemberRpcForHost(
 						...(request.name ? { name: request.name } : {}),
 						...(request.role ? { role: request.role } : {}),
 						...(request.members ? { members: request.members } : {}),
-						...(request.hire ? { hire: request.hire } : {}),
 						...(request.temporary !== undefined ? { temporary: request.temporary } : {}),
 						...(request.releaseMembers !== undefined ? { releaseMembers: request.releaseMembers } : {}),
 					},
