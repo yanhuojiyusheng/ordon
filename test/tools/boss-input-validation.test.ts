@@ -5,6 +5,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Value } from "typebox/value";
 import { expect, it } from "vitest";
 import { createBoardTool } from "../../src/tools/boss/board.js";
+import { createDeptTool } from "../../src/tools/boss/dept.js";
 import { createFireTool } from "../../src/tools/boss/fire.js";
 import { assertSafeName, InvalidNameError } from "../../src/project/paths.js";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
@@ -157,6 +158,47 @@ it('board with department:"" keeps the documented root-board read/write behavior
 	expect(write.isError, "department \"\" must not block a root-board write").toBeUndefined();
 	expect(write.details.path, "the write reports the root board path").toBeTypeOf("string");
 	expect(runtime.readBoard(), "the root board received the write").toContain("root note from empty department");
+});
+
+it("dept move with a whitespace-only or missing department refuses and leaves the roster untouched", async () => {
+	const { dir, paths, team } = freshProject("dept-move-blank");
+	hireMembers(team, paths, [
+		{ name: "m1", codename: "Ming", role: "manager", department: "ops" },
+		{ name: "w1", codename: "Yan", role: "worker", department: "ops", manager: "m1" },
+	]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	trackRuntime(runtime);
+	const dept = createDeptTool(() => runtime);
+	const before = snapshot(dir);
+	const rejected = [
+		{ action: "move", department: "   ", members: ["m1"] },
+		{ action: "move", department: " \t ", members: ["w1"] },
+		{ action: "move", name: "   ", members: ["w1"] },
+		{ action: "move", members: ["w1"] },
+	];
+	for (const params of rejected) {
+		const result = await call(dept, params);
+		expect(result.isError, `blank or missing department must be refused: ${JSON.stringify(params)}`).toBe(true);
+		expect(result.details.ok).toBe(false);
+		expect(text(result), "the refusal explains what dept move needs").toContain("dept move");
+	}
+	const after = loadTeam(paths);
+	expect(after.members.m1?.role, "the manager must not be demoted to worker").toBe("manager");
+	expect(after.members.m1?.department, "the manager must stay in ops").toBe("ops");
+	expect(after.members.w1?.department, "the worker must stay in ops").toBe("ops");
+	expect(after.departments.find((d) => d.name === "ops")?.manager, "the manager seat must stay filled").toBe("m1");
+	expect(snapshot(dir), "refused moves write no state file").toEqual(before);
+
+	// Explicit "" and "direct" keep their documented contract: move back to boss direct.
+	const backEmpty = await call(dept, { action: "move", department: "", members: ["w1"] });
+	expect(backEmpty.isError, text(backEmpty)).toBeFalsy();
+	expect(loadTeam(paths).members.w1?.department, 'department "" moves w1 back to boss direct').toBe("");
+	const backDirect = await call(dept, { action: "move", department: "direct", members: ["m1"] });
+	expect(backDirect.isError, text(backDirect)).toBeFalsy();
+	const afterDirect = loadTeam(paths);
+	expect(afterDirect.members.m1?.department, '"direct" moves m1 back to boss direct').toBe("");
+	expect(afterDirect.members.m1?.role, "existing contract: a manager moved back to direct is demoted to worker").toBe("worker");
 });
 
 it("assertSafeName throws the tagged InvalidNameError type", () => {

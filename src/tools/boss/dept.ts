@@ -97,12 +97,40 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 			}
 
 			if (params.action === "move") {
-				const target = (params.department ?? params.name ?? "").trim();
 				const members = params.members ?? [];
 				if (members.length === 0) {
 					return {
 						content: [{ type: "text", text: "dept move requires the members list to move." }],
 						details: { ok: false, action: "move" },
+						isError: true,
+					};
+				}
+				// `""` / `"direct"` / `"直属"` are explicit "back to boss direct" spellings, but a missing or
+				// whitespace-only department is an input mistake: trimming it to `""` and forwarding would silently pull
+				// members out of their department (and demote a moved manager), so refuse before touching the roster.
+				const rawTarget = params.department ?? params.name;
+				if (rawTarget === undefined) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: 'dept move requires a target department: pass department (use "" or "direct" to move members back to boss direct).',
+							},
+						],
+						details: { ok: false, action: "move" },
+						isError: true,
+					};
+				}
+				const target = rawTarget.trim();
+				if (rawTarget !== "" && !target) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Refused: dept move department ${JSON.stringify(rawTarget)} is blank after trimming; pass a department name, or "" / "direct" to move members back to boss direct`,
+							},
+						],
+						details: { ok: false, action: "move", department: rawTarget },
 						isError: true,
 					};
 				}
