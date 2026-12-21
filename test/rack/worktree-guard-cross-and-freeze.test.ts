@@ -132,6 +132,8 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`awk -iinplace '{print}' "${repo}/README.md"`,
 			`gawk --include inplace '{print}' "${deptWt}/README.md"`,
 			`gawk --include=inplace '{print}' "${deptWt}/README.md"`,
+			`gawk --include othermod '{print}' "${deptWt}/README.md"`,
+			`gawk --inc othermod '{print}' "${deptWt}/README.md"`,
 			`gawk --inc inplace '{print}' "${repo}/README.md"`,
 			`gawk --incl inplace '{print}' "${deptWt}/README.md"`,
 			`gawk --inc=inplace '{print}' "${repo}/README.md"`,
@@ -228,8 +230,6 @@ describe("worktree-guard: cross-worktree bash mutation protection", () => {
 			`unzip -d "${ownWt}/foo" /tmp/a.zip`,
 			`dd if=/dev/zero of="${ownWt}/out.bin"`,
 			`awk -i inplace '{print}' "${ownWt}/README.md"`,
-			`gawk --include othermod '{print}' "${deptWt}/README.md"`,
-			`gawk --inc othermod '{print}' "${deptWt}/README.md"`,
 			`awk -v x="${repo}/foo" '{print}' "${ownWt}/README.md"`,
 			`awk '{print}' "${deptWt}/README.md"`,
 			`cd "${repo}" && tar -tf /tmp/a.tar`,
@@ -496,10 +496,10 @@ describe("worktree-guard: post-deliver task worktree freeze", () => {
 			expect(containsCrossWorktreeWriteCommand(`tar -xf ${repo}/in.tar`, ownWt, repo)).toBe(false);
 			expect(containsCrossWorktreeWriteCommand(`tar -tf ${repo}/in.tar`, ownWt, repo)).toBe(false);
 
-			// gawk -i / --include also accepts inplace.awk and path forms.
+			// gawk -i / --include also accepts inplace.awk and path forms; non-inplace libraries fail closed.
 			expect(containsCrossWorktreeWriteCommand(`gawk -i inplace.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(true);
 			expect(containsCrossWorktreeWriteCommand(`gawk --in=/usr/share/awk/inplace.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(true);
-			expect(containsCrossWorktreeWriteCommand(`gawk -i other.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(false);
+			expect(containsCrossWorktreeWriteCommand(`gawk -i other.awk '{print}' ${repo}/src/a.ts`, ownWt, repo)).toBe(true);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

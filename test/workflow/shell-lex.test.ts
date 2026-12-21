@@ -135,6 +135,56 @@ describe("shell-lex shared primitives", () => {
 		});
 		expect(analyzeDynamicScriptCommand("git", ["status"])).toBeUndefined();
 	});
+
+	it("fails closed on gawk file/library loading options and @include/@load directives", () => {
+		for (const rest of [
+			["-E", "program.awk"],
+			["-Eprogram.awk"],
+			["--exec", "program.awk"],
+			["--exec=program.awk"],
+			["--ex=program.awk"],
+			["-f", "program.awk"],
+			["-i", "lib.awk", "BEGIN{print 1}"],
+			["-i=lib.awk", "BEGIN{print 1}"],
+			["--include", "lib.awk", "BEGIN{print 1}"],
+			["--include=lib.awk", "BEGIN{print 1}"],
+			["--inc=lib.awk", "BEGIN{print 1}"],
+			["-l", "lib.awk", "BEGIN{print 1}"],
+			["--load", "lib.awk", "BEGIN{print 1}"],
+			["--lo=lib.awk", "BEGIN{print 1}"],
+		]) {
+			expect(analyzeAwkCommand(rest), rest.join(" ")).toEqual({ dynamic: true, payloads: [] });
+		}
+		for (const program of [
+			'@include "/tmp/e.awk"',
+			'@ include "/tmp/e.awk"',
+			'@load "readfile"',
+			'@ load "readfile"',
+			'@namespace "x"\n@include "/tmp/e.awk"',
+			'@namespace "x"\n@load "readfile"',
+		]) {
+			expect(analyzeAwkCommand([program]), program).toEqual({ dynamic: true, payloads: [] });
+		}
+		expect(analyzeAwkCommand(['@namespace "x"\nBEGIN{print 1}'])).toEqual({ dynamic: false, payloads: [] });
+		expect(analyzeAwkCommand(["BEGIN{print 1}"])).toEqual({ dynamic: false, payloads: [] });
+		for (const command of [
+			"gawk -E /tmp/e.awk",
+			"gawk --exec=/tmp/e.awk",
+			"gawk -i /tmp/lib.awk 'BEGIN{system(\"git stash\")}' /dev/null",
+			"gawk --include /tmp/lib.awk 'BEGIN{system(\"git stash\")}' /dev/null",
+			"gawk -i /tmp/lib.awk 'BEGIN{system(\"pnpm install\")}' /dev/null",
+			"gawk -i inplace 'BEGIN{system(\"git stash\")}' /repo/a.ts",
+			'gawk \'@include "/tmp/e.awk"\'',
+			'gawk \'@ include "/tmp/e.awk"\'',
+			'gawk \'@load "readfile"\'',
+			'gawk \'@ load "readfile"\'',
+		]) {
+			expect(containsGitPushCommand(command), command).toBe(true);
+			expect(containsGitStashCommand(command), command).toBe(true);
+		}
+		expect(containsGitPushCommand("gawk -v x=1 'BEGIN{print 1}'")).toBe(false);
+		expect(containsGitStashCommand("awk '{print $1}' file")).toBe(false);
+	});
 });
 
 describe("shell comment handling inside command substitutions", () => {

@@ -848,6 +848,49 @@ it("worktree guard tokenizer: awk scripts that execute shell commands fail close
 	expect(containsGitStashCommand("sed -n 'git stash' file"), "static sed script text stays allowed").toBe(false);
 });
 
+it("worktree guard tokenizer: awk file/library loading options and directives fail closed", () => {
+	for (const cmd of [
+		"gawk -E script.awk",
+		"gawk -Escript.awk",
+		"gawk --exec=script.awk",
+		"gawk --ex script.awk",
+		"gawk -i lib.awk 'BEGIN{}'",
+		"gawk --include lib.awk 'BEGIN{}'",
+		"gawk -i /tmp/lib.awk 'BEGIN{system(\"git stash\")}' /dev/null",
+		"gawk --include /tmp/lib.awk 'BEGIN{system(\"git stash\")}' /dev/null",
+		"gawk -i /tmp/lib.awk 'BEGIN{system(\"pnpm install\")}' /dev/null",
+		"gawk --inc=lib.awk 'BEGIN{}'",
+		"gawk -l lib.awk 'BEGIN{}'",
+		"gawk --load lib.awk 'BEGIN{}'",
+		"gawk --lo=lib.awk 'BEGIN{}'",
+		'gawk \'@include "/tmp/e.awk"\'',
+		'gawk \'@ include "/tmp/e.awk"\'',
+		'gawk \'@load "readfile"\'',
+		'gawk \'@ load "readfile"\'',
+		'gawk \'@namespace "x"\n@include "/tmp/e.awk"\'',
+		'gawk \'@namespace "x"\n@load "readfile"\'',
+	]) {
+		expect(containsGitStashCommand(cmd), `awk loading option must fail closed: ${cmd}`).toBe(true);
+		expect(containsWorktreeDepInstallCommand(cmd), `awk loading option must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of [
+		"gawk -v x=1 'BEGIN{print 1}'",
+		"awk 'BEGIN{print 1}'",
+		"awk '{print $1}' f",
+		"awk -F: '{print $1}' /etc/passwd",
+		"gawk -i inplace '{print $1}' ownfile",
+		"gawk --include inplace '{print $1}' ownfile",
+		'gawk \'@namespace "x"\nBEGIN{print 1}\'',
+	]) {
+		expect(containsGitStashCommand(cmd), `safe awk stays allowed: ${cmd}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(cmd), `safe awk stays allowed: ${cmd}`).toBe(false);
+	}
+	expect(containsGitStashCommand(`gawk -i inplace 'BEGIN{system("git stash")}' /repo/a.ts`)).toBe(true);
+	expect(containsWorktreeDepInstallCommand(`gawk -i inplace 'BEGIN{system("pnpm install")}' /repo/a.ts`)).toBe(true);
+	expect(containsGitStashCommand(`gawk -i /tmp/lib.awk 'BEGIN{system("git stash")}' /dev/null`)).toBe(true);
+	expect(containsWorktreeDepInstallCommand(`gawk -i /tmp/lib.awk 'BEGIN{system("pnpm install")}' /dev/null`)).toBe(true);
+});
+
 it("worktree guard tokenizer: value-taking shell options and glued redirections keep the stdin form unknown", () => {
 	// `bash -O extglob` / `bash --rcfile r`: the option value must not be mistaken for a script operand, so the redirection
 	// still stands for stdin.

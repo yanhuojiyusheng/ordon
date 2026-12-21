@@ -138,6 +138,57 @@ describe("worktree-guard: awk output redirection and system()", () => {
 			).toBeUndefined();
 		}
 	});
+
+	it("blocks gawk file/library loading options and @include/@load directives", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`gawk -E script.awk "${repo}/README.md"`,
+			`gawk -Escript.awk "${repo}/README.md"`,
+			`gawk --exec=script.awk "${repo}/README.md"`,
+			`gawk --ex script.awk "${repo}/README.md"`,
+			`gawk -f script.awk "${repo}/README.md"`,
+			`gawk -i /tmp/lib.awk 'BEGIN{system("git stash")}' /dev/null`,
+			`gawk --include /tmp/lib.awk 'BEGIN{system("git stash")}' /dev/null`,
+			`gawk -i /tmp/lib.awk 'BEGIN{system("pnpm install")}' /dev/null`,
+			`gawk --include /tmp/lib.awk 'BEGIN{system("pnpm install")}' /dev/null`,
+			`gawk -i inplace 'BEGIN{system("git stash")}' "${repo}/README.md"`,
+			`gawk -i other.awk '{print $1}' "${repo}/README.md"`,
+			`gawk --include other.awk '{print $1}' "${repo}/README.md"`,
+			`gawk -i inplace '{print}' "${repo}/README.md"`,
+			`gawk --include inplace '{print}' "${repo}/README.md"`,
+			`gawk --inc=inplace '{print}' "${repo}/README.md"`,
+			"gawk -l lib.awk 'BEGIN{}'",
+			"gawk --load lib.awk 'BEGIN{}'",
+			"gawk --lo=lib.awk 'BEGIN{}'",
+			'gawk \'@include "/tmp/e.awk"\'',
+			'gawk \'@ include "/tmp/e.awk"\'',
+			'gawk \'@load "readfile"\'',
+			'gawk \'@ load "readfile"\'',
+			'gawk \'@namespace "x"\n@include "/tmp/e.awk"\'',
+			'gawk \'@namespace "x"\n@load "readfile"\'',
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected awk loading option/directive block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+		const allowed = [
+			`gawk -v x=1 '{print $1}' "${repo}/README.md"`,
+			"awk 'BEGIN{print 1}'",
+			`awk '{print $1}' "${repo}/README.md"`,
+			`gawk -i inplace '{print $1}' "${ownWt}/README.md"`,
+			`gawk --include inplace '{print $1}' "${ownWt}/README.md"`,
+			'gawk \'@namespace "x"\nBEGIN{print 1}\'',
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe awk allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
 });
 
 describe("worktree-guard: unknown cd/pushd cwd fails closed", () => {

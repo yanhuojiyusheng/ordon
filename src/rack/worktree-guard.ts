@@ -6717,7 +6717,7 @@ function parseLessMoreLogTargets(rest: string[]): string[] {
 }
 
 const AWK_COMMANDS = new Set(["awk", "gawk", "mawk", "nawk"]);
-const AWK_SHORT_OPTS_WITH_ARG = new Set(["F", "v", "f", "e", "i", "l", "W"]);
+const AWK_SHORT_OPTS_WITH_ARG = new Set(["F", "v", "f", "e", "E", "i", "l", "W"]);
 const AWK_LONG_OPTS_WITH_ARG = new Set([
 	"--field-separator",
 	"--assign",
@@ -6725,7 +6725,47 @@ const AWK_LONG_OPTS_WITH_ARG = new Set([
 	"--source",
 	"--include",
 	"--load",
+	"--exec",
 ]);
+const AWK_LONG_OPTIONS = [
+	"--assign",
+	"--bignum",
+	"--characters-as-bytes",
+	"--copyright",
+	"--csv",
+	"--debug",
+	"--dump-variables",
+	"--exec",
+	"--field-separator",
+	"--file",
+	"--gen-pot",
+	"--help",
+	"--include",
+	"--lint",
+	"--lint-old",
+	"--load",
+	"--no-optimize",
+	"--non-decimal-data",
+	"--optimize",
+	"--posix",
+	"--pretty-print",
+	"--profile",
+	"--re-interval",
+	"--sandbox",
+	"--source",
+	"--trace",
+	"--traditional",
+	"--use-lc-numeric",
+	"--version",
+];
+
+function resolveAwkLongOption(name: string): string | undefined {
+	if (name === "--") return undefined;
+	const exact = AWK_LONG_OPTIONS.find((option) => option === name);
+	if (exact) return exact;
+	const matches = AWK_LONG_OPTIONS.filter((option) => option.startsWith(name));
+	return matches.length === 1 ? matches[0] : undefined;
+}
 
 interface ParsedAwkArgs {
 	inPlace: boolean;
@@ -6815,32 +6855,37 @@ function parseAwkArgs(rest: string[]): ParsedAwkArgs {
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
-			const includeOpt = matchLongOptionPrefix(arg, "--include", 3);
-			if (includeOpt.matched) {
-				let value: string | undefined = includeOpt.value;
-				if (includeOpt.takesNext && i + 1 < rest.length) value = rest[++i];
-				if (isAwkInplaceLibrary(value)) inPlace = true;
-				continue;
-			}
-			if (name === "--file" || name === "--source") programProvided = true;
-			if (name === "--file") fileProgramProvided = true;
+			const option = resolveAwkLongOption(name);
+			if (!option) continue;
 			const attachedValue = eq >= 0 ? arg.slice(eq + 1) : undefined;
 			const takeValue = () => {
 				if (attachedValue !== undefined) return attachedValue;
 				if (i + 1 < rest.length) return rest[++i];
 				return undefined;
 			};
-			if (name === "--source") {
+			if (option === "--source") {
+				programProvided = true;
 				const value = takeValue();
 				if (value !== undefined) sourcePrograms.push(value);
 				continue;
 			}
-			if (name === "--assign") {
+			if (option === "--file" || option === "--exec" || option === "--include" || option === "--load") {
+				const value = takeValue();
+				if (option === "--include") {
+					if (isAwkInplaceLibrary(value)) inPlace = true;
+					else fileProgramProvided = true;
+				} else {
+					programProvided = true;
+					fileProgramProvided = true;
+				}
+				continue;
+			}
+			if (option === "--assign") {
 				const value = takeValue();
 				if (value !== undefined) recordAwkVar(vars, value);
 				continue;
 			}
-			if (AWK_LONG_OPTS_WITH_ARG.has(name) && eq < 0 && i + 1 < rest.length) i++;
+			if (AWK_LONG_OPTS_WITH_ARG.has(option) && eq < 0 && i + 1 < rest.length) i++;
 			continue;
 		}
 		if (!arg.startsWith("-") || arg === "-") {
@@ -6858,6 +6903,13 @@ function parseAwkArgs(rest: string[]): ParsedAwkArgs {
 			if (opt === "i") {
 				const value = takeValue();
 				if (isAwkInplaceLibrary(value)) inPlace = true;
+				else fileProgramProvided = true;
+				break;
+			}
+			if (opt === "l") {
+				programProvided = true;
+				fileProgramProvided = true;
+				takeValue();
 				break;
 			}
 			if (opt === "v") {
@@ -6871,7 +6923,7 @@ function parseAwkArgs(rest: string[]): ParsedAwkArgs {
 				if (value !== undefined) sourcePrograms.push(value);
 				break;
 			}
-			if (opt === "f") {
+			if (opt === "f" || opt === "E") {
 				programProvided = true;
 				fileProgramProvided = true;
 				if (!attached && i + 1 < rest.length) i++;
@@ -7085,9 +7137,22 @@ function awkProgramMutatesForeignPath(
 	ownWorktreesDir: string | undefined,
 	depth: number,
 ): boolean {
+	if (parsed.programFromFile) return true;
 	for (const program of parsed.programs) {
 		if (program === UNRESOLVED_PATH) return true;
 		const tokens = tokenizeAwkProgram(program);
+		for (let i = 0; i + 1 < tokens.length; i++) {
+			const at = tokens[i]!;
+			const directive = tokens[i + 1]!;
+			if (
+				at.type === "punct" &&
+				at.value === "@" &&
+				directive.type === "word" &&
+				(directive.value === "include" || directive.value === "load")
+			) {
+				return true;
+			}
+		}
 		const assigned = collectAwkAssignedVars(tokens);
 		const foreignPath = (target: string) =>
 			isForeignRepoPath(target, currentCwd, baseCwd, repoRoot, ownWorktreesDir);

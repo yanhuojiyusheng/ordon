@@ -1337,6 +1337,46 @@ function analyzeSedScript(script: string): ScriptExecutionAnalysis {
 	return result;
 }
 
+const AWK_LONG_OPTIONS = [
+	"--assign",
+	"--bignum",
+	"--characters-as-bytes",
+	"--copyright",
+	"--csv",
+	"--debug",
+	"--dump-variables",
+	"--exec",
+	"--field-separator",
+	"--file",
+	"--gen-pot",
+	"--help",
+	"--include",
+	"--lint",
+	"--lint-old",
+	"--load",
+	"--no-optimize",
+	"--non-decimal-data",
+	"--optimize",
+	"--posix",
+	"--pretty-print",
+	"--profile",
+	"--re-interval",
+	"--sandbox",
+	"--source",
+	"--trace",
+	"--traditional",
+	"--use-lc-numeric",
+	"--version",
+];
+
+function resolveAwkLongOption(name: string): string | undefined {
+	if (name === "--") return undefined;
+	const exact = AWK_LONG_OPTIONS.find((option) => option === name);
+	if (exact) return exact;
+	const matches = AWK_LONG_OPTIONS.filter((option) => option.startsWith(name));
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** Parse `awk` options/operands and analyze every statically known program. */
 export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnalysis {
 	const { args } = collectShellArgWords(rest);
@@ -1354,20 +1394,18 @@ export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnaly
 			const eq = raw.indexOf("=");
 			const name = eq >= 0 ? raw.slice(0, eq) : raw;
 			const attached = eq >= 0 ? raw.slice(eq + 1) : undefined;
-			if (name === "--source") {
+			const option = resolveAwkLongOption(name);
+			if (option === "--source") {
 				const value = attached ?? args[++i]?.word;
 				if (value === undefined) dynamic = true;
 				else programs.push(value);
 				sawProgram = true;
-			} else if (name === "--file") {
+			} else if (option === "--assign" || option === "--field-separator") {
+				if (attached === undefined) i++;
+			} else if (option === "--file" || option === "--exec" || option === "--include" || option === "--load") {
 				if (attached === undefined) i++;
 				dynamic = true;
 				sawProgram = true;
-			} else if (name === "--assign" || name === "--field-separator") {
-				if (attached === undefined) i++;
-			} else if (name === "--include" || name === "--load") {
-				if (attached === undefined) i++;
-				dynamic = true;
 			}
 			continue;
 		}
@@ -1382,7 +1420,7 @@ export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnaly
 					sawProgram = true;
 					break;
 				}
-				if (flag === "f") {
+				if (flag === "f" || flag === "E") {
 					if (raw.slice(j + 1).length === 0) i++;
 					dynamic = true;
 					sawProgram = true;
@@ -1509,6 +1547,21 @@ function analyzeAwkProgram(program: string): ScriptExecutionAnalysis {
 
 	while (i < n) {
 		const ch = program[i]!;
+		if (ch === "@") {
+			let j = i + 1;
+			while (j < n && (program[j] === " " || program[j] === "\t")) j++;
+			let k = j;
+			while (k < n && /[A-Za-z0-9_]/.test(program[k]!)) k++;
+			const directive = program.slice(j, k);
+			if (directive === "include" || directive === "load") {
+				result.dynamic = true;
+				return result;
+			}
+			i = k > j ? k : i + 1;
+			lastSignificant = "operand";
+			lastString = undefined;
+			continue;
+		}
 		if (ch === "#") {
 			while (i < n && program[i] !== "\n") i++;
 			continue;
