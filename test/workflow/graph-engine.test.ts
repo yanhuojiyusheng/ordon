@@ -1252,3 +1252,66 @@ describe("finish_wf per-item outcome", () => {
 		);
 	});
 });
+
+describe("loop re-entry preserves bounds on edges shared by overlapping cycles", () => {
+	it("blocks on a max edge shared with an overlapping cycle instead of resetting its count", async () => {
+		const h = makeHarness("steward-graph-loop-overlap-max-", [
+			{ name: "r1", codename: "A1", role: "worker" },
+			{ name: "r2", codename: "A2", role: "worker" },
+			{ name: "r3", codename: "A3", role: "worker" },
+			{ name: "r4", codename: "A4", role: "worker" },
+			{ name: "r5", codename: "A5", role: "worker" },
+			{ name: "r6", codename: "A6", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				h: { target: "r1", goal: "Run h" },
+				x: { target: "r2", goal: "Run x" },
+				y: { target: "r3", goal: "Run y" },
+				z: { target: "r4", goal: "Run z" },
+				w: { target: "r5", goal: "Run w" },
+				e: { target: "r6", goal: "Run e" },
+			},
+			// Two overlapping cycles share y -> z (max=2): h -> x -> y -> z -> h and y -> z -> w -> y.
+			edges: [
+				"h -> x",
+				"x -> y",
+				"y -> z (max=2)",
+				"z -> h (fail)",
+				"z -> w (pass)",
+				"w -> y (fail)",
+				"w -> e (pass)",
+			],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+		const deliver = async (member: string, node: string, verdict?: DeliverableVerdict) => {
+			await h.waitForMemberRunning(member);
+			const taskId = wf()!.nodes[node]!.taskId!;
+			expect(h.deliverAs(member, taskId, `${node} done`, verdict ? { verdict } : undefined).ok).toBe(true);
+		};
+
+		for (let round = 1; round <= 2; round++) {
+			await deliver("r1", "h");
+			await deliver("r2", "x");
+			await deliver("r3", "y");
+			await deliver("r4", "z", "fail");
+		}
+		// Each z -> h re-entry re-entered the outer cycle; the shared y -> z bound must keep counting.
+		const yz = wf()!.edges.find((e) => e.from === "y" && e.to === "z")!;
+		const zh = wf()!.edges.find((e) => e.from === "z" && e.to === "h")!;
+		expect(wf()!.edgeStates[yz.id]?.runs, "the shared max edge must keep its count across outer re-entries").toBe(2);
+		expect(wf()!.edgeStates[zh.id]?.runs, "the outer back-edge fired exactly twice").toBe(2);
+
+		// Third traversal: y -> z is exhausted and must block instead of resetting and looping forever.
+		await deliver("r1", "h");
+		await deliver("r2", "x");
+		await deliver("r3", "y");
+		await waitFor(() => wf()?.status === "blocked", 10_000, "overlapping loop bound blocked");
+		expect(wf()!.nodes.y!.state).toBe("blocked");
+		expect(wf()!.nodes.y!.blockReason).toContain("loop limit reached on y -> z (2/2)");
+		expect(wf()!.nodes.h!.activations, "the outer header must not be re-activated past the shared bound").toBe(3);
+		expect(wf()!.nodes.z!.activations, "z must have run only twice").toBe(2);
+	});
+});

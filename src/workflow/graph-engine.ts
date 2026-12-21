@@ -522,20 +522,34 @@ function reenterLoop(
 		if (resetSet.has(id) || outerOwned.has(id)) continue;
 		resetSet.add(id);
 	}
-	// Adjacency excluding the outer loop header `back.to`, used to tell strictly inner cycles from the outer cycle itself.
+	// Adjacency restricted to the loop body and excluding the header `back.to`: an edge whose return path stays
+	// inside this region belongs to a cycle strictly inside the current loop.
 	const innerAdj = new Map<string, string[]>();
+	// Full internal adjacency, used to detect edges that also lie on a cycle closed through the header.
+	const graphAdj = new Map<string, string[]>();
 	for (const e of wf.edges) {
+		const all = graphAdj.get(e.from) ?? [];
+		all.push(e.to);
+		graphAdj.set(e.from, all);
 		if (e.from === back.to || e.to === back.to) continue;
+		if (!body.has(e.from) || !body.has(e.to)) continue;
 		const list = innerAdj.get(e.from) ?? [];
 		list.push(e.to);
 		innerAdj.set(e.from, list);
 	}
-	const reachesAvoidingHeader = (from: string, to: string): boolean => {
+	const reachable = (
+		adj: Map<string, string[]>,
+		from: string,
+		to: string,
+		blocked?: ReadonlySet<string>,
+	): boolean => {
+		if (from === to) return true;
 		const seen = new Set<string>([from]);
 		const queue = [from];
 		while (queue.length > 0) {
 			const cur = queue.shift()!;
-			for (const next of innerAdj.get(cur) ?? []) {
+			for (const next of adj.get(cur) ?? []) {
+				if (blocked?.has(next)) continue;
 				if (next === to) return true;
 				if (!seen.has(next)) {
 					seen.add(next);
@@ -543,7 +557,17 @@ function reenterLoop(
 				}
 			}
 		}
-		return from === to;
+		return false;
+	};
+	// True when `e` also lies on a cycle closed through the header `back.to`: an overlapping loop that shares
+	// this edge with the re-entered outer cycle (e.g. `y -> z` on both `h -> x -> y -> z -> h` and
+	// `y -> z -> w -> y`). Such a shared edge must keep its `runs` counter because its bound spans the outer
+	// loop too; resetting it on outer re-entry would let the outer cycle run without bound. Conservative: it
+	// requires both a path from `e.to` back to the header avoiding `e.from` and a path from the header to
+	// `e.from` avoiding `e.to` (a cycle through the header needs internally vertex-disjoint such paths).
+	const liesOnHeaderCycle = (e: GraphEdge): boolean => {
+		if (!reachable(graphAdj, e.to, back.to, new Set([e.from]))) return false;
+		return reachable(graphAdj, back.to, e.from, new Set([e.to]));
 	};
 	for (const id of resetSet) {
 		const n = ownNode(wf, id);
@@ -568,14 +592,16 @@ function reenterLoop(
 		if (!e.back && resetSet.has(e.from)) {
 			st.token = "none";
 		}
-		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle when `back.to`
-		// is removed (so outer-loop bound edges, even when not adjacent to `back.to`, keep their count).
+		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle inside the body
+		// with `back.to` removed (so outer-loop bound edges, even when not adjacent to `back.to`, keep their
+		// count), and must not also lie on a cycle through the header (overlapping loops sharing the edge).
 		if (
 			body.has(e.from) &&
 			body.has(e.to) &&
 			e.from !== back.to &&
 			e.to !== back.to &&
-			reachesAvoidingHeader(e.to, e.from)
+			reachable(innerAdj, e.to, e.from) &&
+			!liesOnHeaderCycle(e)
 		) {
 			st.runs = 0;
 		}
