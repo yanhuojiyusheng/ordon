@@ -1560,10 +1560,13 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 	const commands = node.run ?? [];
 
 	// A write pipeline executes its run nodes inside the workflow's own pipeline worktree (never the repository root or
-	// the department main-branch worktree). `executeEffects` allocates first for normal effects; this covers resume,
-	// which calls launchRun directly.
-	if (workflowNeedsPipelineWorktree(host, wf) && wf.worktreeId !== wf.id) {
-		if (wf.owner !== "boss") {
+	// the department main-branch worktree). This check must run on every launch — including workflows whose worktree was
+	// already allocated once (`wf.worktreeId === wf.id`) — because the directory can vanish while the ledger record/index
+	// survives; a missing or unusable worktree fails closed instead of falling back to the main repository/department
+	// directory.
+	const needsPipelineWorktree = workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id;
+	if (needsPipelineWorktree) {
+		if (wf.owner !== "boss" && wf.worktreeId !== wf.id) {
 			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
 			const preBad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, prospectiveCwd, commands);
 			if (preBad) {
@@ -1589,28 +1592,25 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 			return;
 		}
 		if (ensured.nonGit) {
-			// Non-boss write pipelines have always required isolation; boss pipelines keep the legacy root fallback
-			// that `dispatchAgent` also uses outside a git repository.
-			if (wf.owner !== "boss") {
-				markNodeBlocked(
-					host,
-					wf.id,
-					node.id,
-					`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`,
-				);
-				return;
-			}
-		} else {
-			if (ensured.warning) host.onWarning(ensured.warning);
-			wf = ensured.wf;
-			node = ownNode(wf, nodeId) ?? node;
-			if (wf.owner !== "boss" && !resolveWorkflowRunTarget(host, wf).isolated) {
-				markNodeBlocked(host, wf.id, node.id, `failed to resolve isolated worktree for run node "${node.id}"`);
-				return;
-			}
+			// Without a git repository there is no isolated pipeline worktree: block every run node (any owner) rather
+			// than executing it in the main repository root.
+			markNodeBlocked(
+				host,
+				wf.id,
+				node.id,
+				`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`,
+			);
+			return;
 		}
+		if (ensured.warning) host.onWarning(ensured.warning);
+		wf = ensured.wf;
+		node = ownNode(wf, nodeId) ?? node;
 	}
 	const target = resolveWorkflowRunTarget(host, wf);
+	if (needsPipelineWorktree && !target.isolated) {
+		markNodeBlocked(host, wf.id, node.id, `failed to resolve isolated worktree for run node "${node.id}"`);
+		return;
+	}
 	if (wf.owner !== "boss") {
 		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
 		if (bad) {
@@ -1824,7 +1824,7 @@ async function executeEffects(
 			const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 			if (wf && wf.status === "running") {
 				const needsWorktreeNow =
-					(fx.runs.length > 0 && workflowNeedsPipelineWorktree(host, wf)) ||
+					(fx.runs.length > 0 && (workflowNeedsPipelineWorktree(host, wf) || wf.worktreeId === wf.id)) ||
 					fx.dispatch.some((item) => {
 						const node = ownNode(wf, item.nodeId);
 						return Boolean(node && nodeUsesPipelineWorktree(host, node));
