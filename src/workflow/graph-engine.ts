@@ -1961,8 +1961,10 @@ export function onWorkflowTaskFailedForHost(
 }
 
 /**
- * Called by `settlement.ts` when a direct/legacy task closes (`done` | `cancelled`): propagates cancellation
- * to any running workflow node bound to `taskId` and wakes workflows referencing `taskId` as an upstream edge.
+ * Called by `settlement.ts` when a direct/legacy task closes (`done` | `cancelled`), and by
+ * `submission.ts` when a direct task is delivered (`done`): propagates cancellation to any running
+ * workflow node bound to `taskId`, and wakes workflows referencing `taskId` as an upstream edge.
+ * Because edge tokens are resolved once, calling it again on the later `finish_task` is idempotent.
  */
 export function onWorkflowTaskSettledForHost(
 	host: RuntimeHost,

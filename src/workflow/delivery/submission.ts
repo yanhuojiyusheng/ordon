@@ -1069,6 +1069,12 @@ export function deliverReportForHost(
 					return;
 				}
 			}
+			// Same crash-recovery guarantee for a direct task: an interrupted run may have committed the
+			// deliverable before waking workflows that reference it as an external upstream edge. Resolved
+			// edge tokens make repeated replays a no-op.
+			if (!replayedWorkflowId && !host.closing) {
+				host.onWorkflowTaskSettled(doneTaskId, "done");
+			}
 			if (replayedReceiptPending) {
 				// The ledger says the version is committed, but the superior's receipt was never routed (the process exited between the commit and
 				// the notification). This replay is the only remaining delivery chance: send the receipt once and only then clear the marker, so a
@@ -1461,6 +1467,14 @@ export function deliverReportForHost(
 			markReceiptDone();
 			return;
 		}
+	}
+	// Direct (non-workflow) task delivery: a running workflow may reference this task id as an external
+	// upstream edge. Notify the engine now (record is already `pending_review` + `reportedDone` with its
+	// verdict) so the downstream node advances at deliver time instead of staying stagnant until
+	// finish_task; with no workflow referencing the task this is a read-only scan and a no-op, and an
+	// already-resolved edge token keeps later finish_task calls idempotent.
+	if (settled && !escalate && !host.closing && event.taskId && !registeredRecord?.workflowId) {
+		host.onWorkflowTaskSettled(event.taskId, "done");
 	}
 
 	const liveTaskForGuard = event.taskId ? host.assignedTasks.get(event.taskId) : undefined;
