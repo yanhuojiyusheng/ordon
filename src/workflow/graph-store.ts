@@ -14,13 +14,11 @@ import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import {
 	GRAPH_EDGE_OUTCOMES,
-	GRAPH_NODE_KINDS,
-	GRAPH_NODE_STATES,
-	GRAPH_WORKFLOW_STATUSES,
-	type GraphEdge,
+	isValidHistoryNodeSummary,
+	isValidRoundArchive,
+	sanitizeStoredWorkflow,
 	type GraphArchivedNode,
 	type GraphArchivedTopology,
-	type GraphEdgeOutcome,
 	type GraphEdgeState,
 	type GraphNodeRecord,
 	type GraphRoundArchive,
@@ -30,15 +28,10 @@ import {
 } from "./graph-model.js";
 import { redactCommandSecrets } from "./report.js";
 
-const VALID_KINDS = new Set<string>(GRAPH_NODE_KINDS);
-const VALID_STATES = new Set<string>(GRAPH_NODE_STATES);
-const VALID_STATUSES = new Set<string>(GRAPH_WORKFLOW_STATUSES);
 const VALID_OUTCOMES = new Set<string>(GRAPH_EDGE_OUTCOMES);
 const PROTOTYPE_UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const isPrototypeUnsafeKey = (key: string): boolean => PROTOTYPE_UNSAFE_KEYS.has(key);
-const ownEntry = <T>(record: Record<string, T>, key: string): T | undefined =>
-	Object.hasOwn(record, key) ? record[key] : undefined;
 const emptyRecord = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 const emptyLedger = (): GraphWorkflowLedger => ({ version: 3, workflows: emptyRecord<GraphWorkflowRecord>() });
@@ -156,185 +149,10 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 	return out;
 }
 
-const finiteOr = (value: unknown, fallback: number): number =>
-	typeof value === "number" && Number.isFinite(value) ? value : fallback;
-
-function sanitizeEdge(raw: unknown, wfKey: string, filePath: string): GraphEdge {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has an edge that is not an object`);
-	}
-	const e = raw as Partial<GraphEdge>;
-	if (typeof e.id !== "string" || typeof e.from !== "string" || typeof e.to !== "string" || typeof e.when !== "string") {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has an edge missing id/from/to/when`);
-	}
-	if (isPrototypeUnsafeKey(e.id)) {
-		throw new WorkflowLedgerCorruptError(
-			filePath,
-			`workflow "${wfKey}" edge "${e.id}" uses a reserved JavaScript prototype property name`,
-		);
-	}
-	if (!VALID_OUTCOMES.has(e.when)) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" edge "${e.id}" has invalid when: ${e.when}`);
-	}
-	return {
-		...(e as GraphEdge),
-		when: e.when as GraphEdgeOutcome,
-		back: e.back === true,
-	};
-}
-
 function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphWorkflowRecord {
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" is not an object`);
-	}
-	const rec = raw as Partial<GraphWorkflowRecord> & { version?: unknown };
-	if (rec.version !== 3) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid version: ${String(rec.version)}`);
-	}
-	if (typeof rec.id !== "string" || !rec.id.trim()) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" is missing id`);
-	}
-	if (rec.id !== wfKey) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has id "${rec.id}" that does not match its key`);
-	}
-	if (typeof rec.owner !== "string" || !rec.owner.trim()) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" is missing owner`);
-	}
-	if (!rec.nodes || typeof rec.nodes !== "object" || Array.isArray(rec.nodes)) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid nodes`);
-	}
-	if (!Array.isArray(rec.edges)) {
-		throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid edges`);
-	}
-
-	const now = Date.now();
-	const nodes = emptyRecord<GraphNodeRecord>();
-	for (const [nodeId, rawNode] of Object.entries(rec.nodes)) {
-		if (isPrototypeUnsafeKey(nodeId)) {
-			throw new WorkflowLedgerCorruptError(
-				filePath,
-				`workflow "${wfKey}" node "${nodeId}" uses a reserved JavaScript prototype property name`,
-			);
-		}
-		if (!Object.hasOwn(rec.nodes, nodeId)) {
-			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" node "${nodeId}" is not an own property`);
-		}
-		if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
-			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" node "${nodeId}" is not an object`);
-		}
-		const n = rawNode as Partial<GraphNodeRecord>;
-		if (typeof n.id !== "string" || n.id !== nodeId) {
-			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" node "${nodeId}" has a missing or mismatched id`);
-		}
-		if (typeof n.kind !== "string" || !VALID_KINDS.has(n.kind)) {
-			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" node "${nodeId}" has invalid kind: ${String(n.kind)}`);
-		}
-		nodes[nodeId] = {
-			...(n as GraphNodeRecord),
-			state: typeof n.state === "string" && VALID_STATES.has(n.state) ? n.state : "waiting",
-			pipe: n.pipe === "full" || n.pipe === "none" ? n.pipe : "summary",
-			activations: finiteOr(n.activations, 0),
-			updatedAt: finiteOr(n.updatedAt, now),
-		};
-	}
-	const nodeOrder = Array.isArray(rec.nodeOrder)
-		? rec.nodeOrder.filter((nid): nid is string => typeof nid === "string" && Boolean(ownEntry(nodes, nid)))
-		: [];
-	for (const nid of Object.keys(nodes)) if (!nodeOrder.includes(nid)) nodeOrder.push(nid);
-
-	const edges = rec.edges.map((rawEdge) => sanitizeEdge(rawEdge, wfKey, filePath));
-	for (const e of edges) {
-		if (!ownEntry(nodes, e.to)) {
-			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" edge "${e.id}" targets unknown node "${e.to}"`);
-		}
-	}
-	const edgeStates = emptyRecord<GraphEdgeState>();
-	const rawStates =
-		rec.edgeStates && typeof rec.edgeStates === "object" && !Array.isArray(rec.edgeStates)
-			? (rec.edgeStates as Record<string, unknown>)
-			: {};
-	for (const key of Object.keys(rawStates)) {
-		if (isPrototypeUnsafeKey(key)) {
-			throw new WorkflowLedgerCorruptError(
-				filePath,
-				`workflow "${wfKey}" edgeStates key "${key}" uses a reserved JavaScript prototype property name`,
-			);
-		}
-	}
-	for (const e of edges) {
-		const st = ownEntry(rawStates as Record<string, Partial<GraphEdgeState>>, e.id);
-		edgeStates[e.id] = {
-			token: st?.token === "fired" || st?.token === "skipped" ? st.token : "none",
-			runs: finiteOr(st?.runs, 0),
-		};
-	}
-
-	const round = Math.max(1, Math.floor(finiteOr(rec.round, 1)));
-	const reworkCount = Math.max(0, Math.floor(finiteOr(rec.reworkCount, round - 1)));
-	const entryNodes = Array.isArray(rec.entryNodes)
-		? rec.entryNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(ownEntry(nodes, nid)))
-		: [];
-	const outputNodes = Array.isArray(rec.outputNodes)
-		? rec.outputNodes.filter((nid): nid is string => typeof nid === "string" && Boolean(ownEntry(nodes, nid)))
-		: [];
-	const contributors = Array.isArray(rec.contributors)
-		? [...new Set(rec.contributors.filter((c): c is string => typeof c === "string" && c.trim().length > 0))]
-		: [];
-	let notes: Record<string, string[]> | undefined;
-	if (rec.notes !== undefined) {
-		if (!rec.notes || typeof rec.notes !== "object" || Array.isArray(rec.notes)) {
-			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid notes`);
-		}
-		const cleanNotes = emptyRecord<string[]>();
-		let hasNotes = false;
-		for (const [memberName, rawEntries] of Object.entries(rec.notes as Record<string, unknown>)) {
-			if (!Object.hasOwn(rec.notes, memberName) || isPrototypeUnsafeKey(memberName)) {
-				throw new WorkflowLedgerCorruptError(
-					filePath,
-					`workflow "${wfKey}" notes key "${memberName}" uses a reserved JavaScript prototype property name`,
-				);
-			}
-			if (!Array.isArray(rawEntries)) continue;
-			const cleanEntries = rawEntries.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
-			if (cleanEntries.length > 0) {
-				cleanNotes[memberName] = cleanEntries;
-				hasNotes = true;
-			}
-		}
-		if (hasNotes) notes = cleanNotes;
-	}
-	const createdAt = finiteOr(rec.createdAt, now);
-
-	return {
-		version: 3,
-		id: rec.id,
-		...(typeof rec.name === "string" && rec.name.trim() ? { name: rec.name } : {}),
-		owner: rec.owner,
-		ownerDepartment: typeof rec.ownerDepartment === "string" ? rec.ownerDepartment : "",
-		...(typeof rec.parentWfId === "string" && rec.parentWfId.trim() ? { parentWfId: rec.parentWfId } : {}),
-		round,
-		reworkCount,
-		...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
-		...(notes ? { notes } : {}),
-		contributors,
-		entryNodes,
-		outputNodes,
-		...(rec.isSingleShortcut === true ? { isSingleShortcut: true } : {}),
-		status: typeof rec.status === "string" && VALID_STATUSES.has(rec.status) ? rec.status : "running",
-		nodes,
-		nodeOrder,
-		edges,
-		edgeStates,
-		edgeSeq: finiteOr(rec.edgeSeq, edges.length),
-		activitySeq: finiteOr(rec.activitySeq, 0),
-		...(typeof rec.notifiedSeq === "number" && Number.isFinite(rec.notifiedSeq) ? { notifiedSeq: rec.notifiedSeq } : {}),
-		...(Array.isArray(rec.roundsHistory) && rec.roundsHistory.length > 0
-			? { roundsHistory: rec.roundsHistory as GraphRoundArchive[] }
-			: {}),
-		createdAt,
-		roundStartedAt: finiteOr(rec.roundStartedAt, createdAt),
-		updatedAt: finiteOr(rec.updatedAt, now),
-	};
+	const result = sanitizeStoredWorkflow(raw, wfKey);
+	if (!result.ok) throw new WorkflowLedgerCorruptError(filePath, result.reason);
+	return result.workflow;
 }
 
 function sanitizeLoadedLedger(raw: unknown, filePath: string): GraphWorkflowLedger {
@@ -540,7 +358,6 @@ export function appendWorkflowHistory(
 }
 
 const VALID_HISTORY_STATUSES = new Set<string>(["completed", "cancelled"]);
-const VALID_ROUND_STATUSES = new Set<string>(["awaiting_settlement", "blocked", "completed", "cancelled"]);
 const VALID_EDGE_TOKENS = new Set<string>(["none", "fired", "skipped"]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -549,33 +366,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function isFiniteNumber(value: unknown): value is number {
 	return typeof value === "number" && Number.isFinite(value);
-}
-
-function isValidHistoryNodeSummary(raw: unknown): boolean {
-	if (!isPlainObject(raw)) return false;
-	if (typeof raw.id !== "string" || !raw.id.trim()) return false;
-	if (typeof raw.kind !== "string" || !VALID_KINDS.has(raw.kind)) return false;
-	if (typeof raw.state !== "string" || !VALID_STATES.has(raw.state)) return false;
-	if (!isFiniteNumber(raw.activations)) return false;
-	if (raw.assignedMember !== undefined && typeof raw.assignedMember !== "string") return false;
-	if (raw.taskId !== undefined && typeof raw.taskId !== "string") return false;
-	if (
-		raw.historyTaskIds !== undefined &&
-		(!Array.isArray(raw.historyTaskIds) || !raw.historyTaskIds.every((id) => typeof id === "string"))
-	) {
-		return false;
-	}
-	if (raw.verdict !== undefined && raw.verdict !== "pass" && raw.verdict !== "fail") return false;
-	if (raw.outputSummary !== undefined && typeof raw.outputSummary !== "string") return false;
-	if (raw.outputPath !== undefined && typeof raw.outputPath !== "string") return false;
-	return true;
-}
-
-function isValidRoundArchive(raw: unknown): boolean {
-	if (!isPlainObject(raw)) return false;
-	if (!isFiniteNumber(raw.round) || !isFiniteNumber(raw.startedAt) || !isFiniteNumber(raw.endedAt)) return false;
-	if (typeof raw.status !== "string" || !VALID_ROUND_STATUSES.has(raw.status)) return false;
-	return Array.isArray(raw.nodeSummary) && raw.nodeSummary.every(isValidHistoryNodeSummary);
 }
 
 function isValidArchivedTopology(raw: unknown): boolean {

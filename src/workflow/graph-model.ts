@@ -1185,3 +1185,374 @@ export function edgeMatchesOutcome(
 export function isWorkflowQuiescent(wf: Pick<GraphWorkflowRecord, "nodes">): boolean {
 	return !Object.values(wf.nodes).some((n) => n.state === "running");
 }
+
+// ---------------------------------------------------------------------------
+// Stored ledger sanitization (shared by graph-store and rack readDiskWorkflows)
+// ---------------------------------------------------------------------------
+
+const STORED_VALID_KINDS = new Set<string>(GRAPH_NODE_KINDS);
+const STORED_VALID_STATES = new Set<string>(GRAPH_NODE_STATES);
+const STORED_VALID_OUTCOMES = new Set<string>(GRAPH_EDGE_OUTCOMES);
+const STORED_VALID_STATUSES = new Set<string>(GRAPH_WORKFLOW_STATUSES);
+const STORED_VALID_PIPES = new Set<string>(GRAPH_PIPE_MODES);
+const STORED_VALID_CONTEXT_MODES = new Set<string>(["continue", "fresh", "distilled"]);
+const STORED_VALID_INTEGRATIONS = new Set<string>(["never", "on-overlap", "always"]);
+const STORED_VALID_ROUND_STATUSES = new Set<string>(["awaiting_settlement", "blocked", "completed", "cancelled"]);
+
+function storedIsPlainObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function storedFiniteOr(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function storedPrototypeUnsafe(key: string): boolean {
+	return key === "__proto__" || key === "constructor" || key === "prototype";
+}
+
+export function isValidHistoryNodeSummary(raw: unknown): boolean {
+	if (!storedIsPlainObject(raw)) return false;
+	if (typeof raw.id !== "string" || !raw.id.trim()) return false;
+	if (typeof raw.kind !== "string" || !STORED_VALID_KINDS.has(raw.kind)) return false;
+	if (typeof raw.state !== "string" || !STORED_VALID_STATES.has(raw.state)) return false;
+	if (typeof raw.activations !== "number" || !Number.isFinite(raw.activations)) return false;
+	if (raw.assignedMember !== undefined && typeof raw.assignedMember !== "string") return false;
+	if (raw.taskId !== undefined && typeof raw.taskId !== "string") return false;
+	if (
+		raw.historyTaskIds !== undefined &&
+		(!Array.isArray(raw.historyTaskIds) || !raw.historyTaskIds.every((id) => typeof id === "string"))
+	) {
+		return false;
+	}
+	if (raw.verdict !== undefined && raw.verdict !== "pass" && raw.verdict !== "fail") return false;
+	if (raw.outputSummary !== undefined && typeof raw.outputSummary !== "string") return false;
+	if (raw.outputPath !== undefined && typeof raw.outputPath !== "string") return false;
+	return true;
+}
+
+export function isValidRoundArchive(raw: unknown): boolean {
+	if (!storedIsPlainObject(raw)) return false;
+	if (
+		typeof raw.round !== "number" ||
+		!Number.isFinite(raw.round) ||
+		typeof raw.startedAt !== "number" ||
+		!Number.isFinite(raw.startedAt) ||
+		typeof raw.endedAt !== "number" ||
+		!Number.isFinite(raw.endedAt)
+	) {
+		return false;
+	}
+	if (typeof raw.status !== "string" || !STORED_VALID_ROUND_STATUSES.has(raw.status)) return false;
+	return Array.isArray(raw.nodeSummary) && raw.nodeSummary.every(isValidHistoryNodeSummary);
+}
+
+function sanitizeStoredWriteScope(raw: unknown): WriteScopeEntry[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const out: WriteScopeEntry[] = [];
+	for (const entry of raw) {
+		if (typeof entry === "string") {
+			if (entry.trim()) out.push(entry);
+			continue;
+		}
+		if (!storedIsPlainObject(entry)) continue;
+		const spec: { file?: string; dir?: string; path?: string; symbols?: string[] } = {};
+		if (typeof entry.file === "string" && entry.file.trim()) spec.file = entry.file;
+		if (typeof entry.dir === "string" && entry.dir.trim()) spec.dir = entry.dir;
+		if (typeof entry.path === "string" && entry.path.trim()) spec.path = entry.path;
+		if (Array.isArray(entry.symbols)) {
+			const symbols = entry.symbols.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+			if (symbols.length > 0) spec.symbols = symbols;
+		}
+		if (spec.file !== undefined || spec.dir !== undefined || spec.path !== undefined) out.push(spec);
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function sanitizeStoredGateResults(raw: unknown): AcceptanceCheckResult[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const out: AcceptanceCheckResult[] = [];
+	for (const item of raw) {
+		if (!storedIsPlainObject(item)) continue;
+		if (typeof item.command !== "string" || typeof item.ok !== "boolean" || typeof item.durationMs !== "number" || !Number.isFinite(item.durationMs)) {
+			continue;
+		}
+		const result: AcceptanceCheckResult = {
+			command: item.command,
+			ok: item.ok,
+			durationMs: item.durationMs,
+		};
+		if (item.exitCode === null || (typeof item.exitCode === "number" && Number.isFinite(item.exitCode))) {
+			result.exitCode = item.exitCode;
+		}
+		if (Array.isArray(item.summary)) {
+			const summary = item.summary
+				.filter((entry): entry is { name: string; status: string } =>
+					storedIsPlainObject(entry) && typeof entry.name === "string" && typeof entry.status === "string",
+				)
+				.map((entry) => ({ name: entry.name, status: entry.status }));
+			if (summary.length > 0) result.summary = summary;
+		}
+		if (typeof item.errorSnippet === "string") result.errorSnippet = item.errorSnippet;
+		if (typeof item.logPath === "string") result.logPath = item.logPath;
+		if (typeof item.cached === "boolean") result.cached = item.cached;
+		if (item.cachedFrom === "worker" || item.cachedFrom === "reviewer" || item.cachedFrom === "host" || item.cachedFrom === "bg") {
+			result.cachedFrom = item.cachedFrom;
+		}
+		if (typeof item.cachedAt === "number" && Number.isFinite(item.cachedAt)) result.cachedAt = item.cachedAt;
+		out.push(result);
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function sanitizeStoredNode(
+	rawNode: unknown,
+	nodeId: string,
+	wfKey: string,
+	now: number,
+): { ok: true; node: GraphNodeRecord } | { ok: false; reason: string } {
+	if (!storedIsPlainObject(rawNode)) {
+		return { ok: false, reason: `workflow "${wfKey}" node "${nodeId}" is not an object` };
+	}
+	const n = rawNode as Partial<GraphNodeRecord>;
+	if (typeof n.id !== "string" || n.id !== nodeId) {
+		return { ok: false, reason: `workflow "${wfKey}" node "${nodeId}" has a missing or mismatched id` };
+	}
+	if (typeof n.kind !== "string" || !STORED_VALID_KINDS.has(n.kind)) {
+		return { ok: false, reason: `workflow "${wfKey}" node "${nodeId}" has invalid kind: ${String(n.kind)}` };
+	}
+	const node: GraphNodeRecord = {
+		id: nodeId,
+		kind: n.kind as GraphNodeKind,
+		state: typeof n.state === "string" && STORED_VALID_STATES.has(n.state) ? (n.state as GraphNodeState) : "waiting",
+		pipe: n.pipe === "full" || n.pipe === "none" ? n.pipe : "summary",
+		activations: storedFiniteOr(n.activations, 0),
+		updatedAt: storedFiniteOr(n.updatedAt, now),
+	};
+	for (const key of [
+		"target",
+		"goal",
+		"title",
+		"context",
+		"taskId",
+		"assignedMember",
+		"outputSummary",
+		"outputPath",
+		"blockReason",
+		"enteredVia",
+	] as const) {
+		if (typeof n[key] === "string") node[key] = n[key];
+	}
+	const stringList = (value: unknown): string[] | undefined => {
+		if (!Array.isArray(value)) return undefined;
+		const list = value.filter((item): item is string => typeof item === "string");
+		return list.length > 0 ? list : undefined;
+	};
+	const files = stringList(n.files);
+	if (files) node.files = files;
+	const historyTaskIds = stringList(n.historyTaskIds);
+	if (historyTaskIds) node.historyTaskIds = historyTaskIds;
+	const run = stringList(n.run);
+	if (run) node.run = run;
+	const writeScope = sanitizeStoredWriteScope(n.writeScope);
+	if (writeScope) node.writeScope = writeScope;
+	for (const key of ["readOnly", "isolate", "independent"] as const) {
+		if (typeof n[key] === "boolean") node[key] = n[key];
+	}
+	if (typeof n.contextMode === "string" && STORED_VALID_CONTEXT_MODES.has(n.contextMode)) {
+		node.contextMode = n.contextMode as ContextMode;
+	}
+	if (typeof n.integration === "string" && STORED_VALID_INTEGRATIONS.has(n.integration)) {
+		node.integration = n.integration as AcceptanceIntegrationMode;
+	}
+	if (typeof n.evaluatedVersion === "number" && Number.isFinite(n.evaluatedVersion) && n.evaluatedVersion >= 0) {
+		node.evaluatedVersion = Math.floor(n.evaluatedVersion);
+	}
+	if (n.verdict === "pass" || n.verdict === "fail") node.verdict = n.verdict;
+	const gateResults = sanitizeStoredGateResults(n.gateResults);
+	if (gateResults) node.gateResults = gateResults;
+	return { ok: true, node };
+}
+
+function sanitizeStoredEdge(raw: unknown, wfKey: string): { ok: true; edge: GraphEdge } | { ok: false; reason: string } {
+	if (!storedIsPlainObject(raw)) {
+		return { ok: false, reason: `workflow "${wfKey}" has an edge that is not an object` };
+	}
+	const e = raw as Partial<GraphEdge>;
+	if (typeof e.id !== "string" || typeof e.from !== "string" || typeof e.to !== "string" || typeof e.when !== "string") {
+		return { ok: false, reason: `workflow "${wfKey}" has an edge missing id/from/to/when` };
+	}
+	if (storedPrototypeUnsafe(e.id)) {
+		return { ok: false, reason: `workflow "${wfKey}" edge "${e.id}" uses a reserved JavaScript prototype property name` };
+	}
+	if (!STORED_VALID_OUTCOMES.has(e.when)) {
+		return { ok: false, reason: `workflow "${wfKey}" edge "${e.id}" has invalid when: ${e.when}` };
+	}
+	const edge: GraphEdge = {
+		id: e.id,
+		from: e.from,
+		to: e.to,
+		when: e.when as GraphEdgeOutcome,
+		back: e.back === true,
+	};
+	if (typeof e.max === "number" && Number.isFinite(e.max)) edge.max = e.max;
+	if (typeof e.pipe === "string" && STORED_VALID_PIPES.has(e.pipe)) edge.pipe = e.pipe as GraphPipeMode;
+	if (typeof e.ref === "string") edge.ref = e.ref;
+	return { ok: true, edge };
+}
+
+/**
+ * Validate and normalize one stored v3 workflow record from `workflows.json`.
+ * Shared by the host ledger reader and the member-side rack reader; returns a reason instead of throwing
+ * so callers can decide between `WorkflowLedgerCorruptError` and best-effort skipping.
+ */
+export function sanitizeStoredWorkflow(
+	raw: unknown,
+	wfKey: string,
+): { ok: true; workflow: GraphWorkflowRecord } | { ok: false; reason: string } {
+	if (!storedIsPlainObject(raw)) {
+		return { ok: false, reason: `workflow "${wfKey}" is not an object` };
+	}
+	const rec = raw as Partial<GraphWorkflowRecord> & { version?: unknown };
+	if (rec.version !== 3) {
+		return { ok: false, reason: `workflow "${wfKey}" has invalid version: ${String(rec.version)}` };
+	}
+	if (typeof rec.id !== "string" || !rec.id.trim()) {
+		return { ok: false, reason: `workflow "${wfKey}" is missing id` };
+	}
+	if (rec.id !== wfKey) {
+		return { ok: false, reason: `workflow "${wfKey}" has id "${rec.id}" that does not match its key` };
+	}
+	if (typeof rec.owner !== "string" || !rec.owner.trim()) {
+		return { ok: false, reason: `workflow "${wfKey}" is missing owner` };
+	}
+	if (!rec.nodes || typeof rec.nodes !== "object" || Array.isArray(rec.nodes)) {
+		return { ok: false, reason: `workflow "${wfKey}" has invalid nodes` };
+	}
+	if (!Array.isArray(rec.edges)) {
+		return { ok: false, reason: `workflow "${wfKey}" has invalid edges` };
+	}
+	const now = Date.now();
+	const nodes: Record<string, GraphNodeRecord> = Object.create(null) as Record<string, GraphNodeRecord>;
+	for (const [nodeId, rawNode] of Object.entries(rec.nodes)) {
+		if (storedPrototypeUnsafe(nodeId)) {
+			return {
+				ok: false,
+				reason: `workflow "${wfKey}" node "${nodeId}" uses a reserved JavaScript prototype property name`,
+			};
+		}
+		if (!Object.hasOwn(rec.nodes, nodeId)) {
+			return { ok: false, reason: `workflow "${wfKey}" node "${nodeId}" is not an own property` };
+		}
+		const sanitizedNode = sanitizeStoredNode(rawNode, nodeId, wfKey, now);
+		if (!sanitizedNode.ok) return sanitizedNode;
+		nodes[nodeId] = sanitizedNode.node;
+	}
+	const nodeOrder = Array.isArray(rec.nodeOrder)
+		? rec.nodeOrder.filter((nid): nid is string => typeof nid === "string" && Boolean(Object.hasOwn(nodes, nid)))
+		: [];
+	for (const nid of Object.keys(nodes)) if (!nodeOrder.includes(nid)) nodeOrder.push(nid);
+
+	const edges: GraphEdge[] = [];
+	for (const rawEdge of rec.edges) {
+		const sanitizedEdge = sanitizeStoredEdge(rawEdge, wfKey);
+		if (!sanitizedEdge.ok) return sanitizedEdge;
+		if (!Object.hasOwn(nodes, sanitizedEdge.edge.to)) {
+			return { ok: false, reason: `workflow "${wfKey}" edge "${sanitizedEdge.edge.id}" targets unknown node "${sanitizedEdge.edge.to}"` };
+		}
+		edges.push(sanitizedEdge.edge);
+	}
+	const edgeStates: Record<string, GraphEdgeState> = Object.create(null) as Record<string, GraphEdgeState>;
+	const rawStates = rec.edgeStates && typeof rec.edgeStates === "object" && !Array.isArray(rec.edgeStates)
+		? (rec.edgeStates as Record<string, unknown>)
+		: {};
+	for (const key of Object.keys(rawStates)) {
+		if (storedPrototypeUnsafe(key)) {
+			return {
+				ok: false,
+				reason: `workflow "${wfKey}" edgeStates key "${key}" uses a reserved JavaScript prototype property name`,
+			};
+		}
+	}
+	for (const e of edges) {
+		const st = Object.hasOwn(rawStates, e.id) ? (rawStates[e.id] as Partial<GraphEdgeState> | undefined) : undefined;
+		edgeStates[e.id] = {
+			token: st?.token === "fired" || st?.token === "skipped" ? st.token : "none",
+			runs: storedFiniteOr(st?.runs, 0),
+		};
+	}
+
+	const round = Math.max(1, Math.floor(storedFiniteOr(rec.round, 1)));
+	const reworkCount = Math.max(0, Math.floor(storedFiniteOr(rec.reworkCount, round - 1)));
+	const entryNodes = Array.isArray(rec.entryNodes)
+		? rec.entryNodes.filter((nid): nid is string => typeof nid === "string" && Object.hasOwn(nodes, nid))
+		: [];
+	const outputNodes = Array.isArray(rec.outputNodes)
+		? rec.outputNodes.filter((nid): nid is string => typeof nid === "string" && Object.hasOwn(nodes, nid))
+		: [];
+	const contributors = Array.isArray(rec.contributors)
+		? [...new Set(rec.contributors.filter((c): c is string => typeof c === "string" && c.trim().length > 0))]
+		: [];
+	let notes: Record<string, string[]> | undefined;
+	if (rec.notes !== undefined) {
+		if (!storedIsPlainObject(rec.notes)) {
+			return { ok: false, reason: `workflow "${wfKey}" has invalid notes` };
+		}
+		const cleanNotes = Object.create(null) as Record<string, string[]>;
+		let hasNotes = false;
+		for (const [memberName, rawEntries] of Object.entries(rec.notes)) {
+			if (!Object.hasOwn(rec.notes, memberName) || storedPrototypeUnsafe(memberName)) {
+				return {
+					ok: false,
+					reason: `workflow "${wfKey}" notes key "${memberName}" uses a reserved JavaScript prototype property name`,
+				};
+			}
+			if (!Array.isArray(rawEntries)) continue;
+			const cleanEntries = rawEntries.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+			if (cleanEntries.length > 0) {
+				cleanNotes[memberName] = cleanEntries;
+				hasNotes = true;
+			}
+		}
+		if (hasNotes) notes = cleanNotes;
+	}
+	const roundsHistory: GraphRoundArchive[] = [];
+	if (Array.isArray(rec.roundsHistory)) {
+		for (const rawArchive of rec.roundsHistory) {
+			if (isValidRoundArchive(rawArchive)) roundsHistory.push(rawArchive as GraphRoundArchive);
+		}
+	}
+	const createdAt = storedFiniteOr(rec.createdAt, now);
+
+	return {
+		ok: true,
+		workflow: {
+			version: 3,
+			id: rec.id,
+			...(typeof rec.name === "string" && rec.name.trim() ? { name: rec.name } : {}),
+			owner: rec.owner,
+			ownerDepartment: typeof rec.ownerDepartment === "string" ? rec.ownerDepartment : "",
+			...(typeof rec.parentWfId === "string" && rec.parentWfId.trim() ? { parentWfId: rec.parentWfId } : {}),
+			round,
+			reworkCount,
+			...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
+			...(notes ? { notes } : {}),
+			contributors,
+			entryNodes,
+			outputNodes,
+			...(rec.isSingleShortcut === true ? { isSingleShortcut: true } : {}),
+			status: typeof rec.status === "string" && STORED_VALID_STATUSES.has(rec.status) ? rec.status : "running",
+			nodes,
+			nodeOrder,
+			edges,
+			edgeStates,
+			edgeSeq: storedFiniteOr(rec.edgeSeq, edges.length),
+			activitySeq: storedFiniteOr(rec.activitySeq, 0),
+			...(typeof rec.notifiedSeq === "number" && Number.isFinite(rec.notifiedSeq) ? { notifiedSeq: rec.notifiedSeq } : {}),
+			...(roundsHistory.length > 0 ? { roundsHistory } : {}),
+			createdAt,
+			roundStartedAt: storedFiniteOr(rec.roundStartedAt, createdAt),
+			updatedAt: storedFiniteOr(rec.updatedAt, now),
+		},
+	};
+}

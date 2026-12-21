@@ -11,7 +11,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
-import type { GraphWorkflowRecord } from "../workflow/graph-model.ts";
+import { sanitizeStoredWorkflow, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph } from "../workflow/graph-render.ts";
 import {
 	aggregateDepartmentModules,
@@ -563,9 +563,18 @@ export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWork
 	const file = join(stewardRoot, "workflows.json");
 	if (!existsSync(file)) return {};
 	try {
-		const raw = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown; workflows?: unknown };
-		if (!raw || raw.version !== 3 || !raw.workflows || typeof raw.workflows !== "object") return {};
-		return raw.workflows as Record<string, GraphWorkflowRecord>;
+		const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const obj = raw as { version?: unknown; workflows?: unknown };
+		if (obj.version !== 3 || !obj.workflows || typeof obj.workflows !== "object" || Array.isArray(obj.workflows)) return {};
+		const workflows = obj.workflows as Record<string, unknown>;
+		const out = Object.create(null) as Record<string, GraphWorkflowRecord>;
+		for (const [id, item] of Object.entries(workflows)) {
+			if (!Object.hasOwn(workflows, id) || id === "__proto__" || id === "constructor" || id === "prototype") continue;
+			const sanitized = sanitizeStoredWorkflow(item, id);
+			if (sanitized.ok) out[id] = sanitized.workflow;
+		}
+		return out;
 	} catch {
 		return {};
 	}
