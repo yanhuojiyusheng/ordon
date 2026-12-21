@@ -1151,6 +1151,13 @@ export async function recallForHost(
 			beforeBindings = hooks.teamBindingMap(disk);
 			const ordered = [...wanted].sort((a, b) => Number(b.member.role === "manager") - Number(a.member.role === "manager"));
 			for (const entry of ordered) {
+				// Legacy temporary-department recall snapshots may omit the member's `temporary` flag (the recall entry
+				// carries `departmentTemporary: true` instead): normalize them so whole-department recall still restores
+				// into a recreated temporary department while direct recall of a non-temporary snapshot stays refused.
+				const dept = entry.member.department ? departmentBy(disk, entry.member.department) : undefined;
+				if (options.department && dept?.temporary && entry.departmentTemporary === true && entry.member.temporary !== true) {
+					entry.member = { ...entry.member, temporary: true };
+				}
 				restored.push(restoreMember(disk, entry));
 			}
 			// A manual recall revives the member/department explicitly: a stale hold marker from before the leave must not purge it on the next sweep.
