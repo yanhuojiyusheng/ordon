@@ -11,6 +11,7 @@
  */
 import type { WriteScopeEntry } from "../../workflow/brief.ts";
 import {
+	rewriteReadOnlyBashToolCall,
 	rewriteWorktreeSandboxBashToolCall,
 	sandboxAvailable,
 	sandboxCommand,
@@ -252,6 +253,7 @@ export function applyNonInteractiveShellGuard(
  * Enforces the exact canonical order:
  *   1) hard worktree / frozen / writeScope / cross-worktree / git-mutate checks;
  *   2) read-only task or read-only role bash sandboxing / allowlist fallback (which appends worktree env prefix afterwards);
+ *   2b) delivered-frozen (`readonly_sandbox` mode) bash sandboxing with the same kernel read-only `bwrap` wrapper as `authorizeShellCommand`;
  *   3) normal worktree sandbox + pnpm/PATH env prefix injection;
  *   4) non-interactive env + read-only stdin EOF + default hard timeout hardening.
  */
@@ -316,7 +318,15 @@ export function authorizeExecutionToolCall(
 			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
 			return undefined;
 		}
-		if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && record.toolName === "bash") {
+		if ((policy.deliveredFrozen || policy.mode === "readonly_sandbox") && record.toolName === "bash") {
+			// Delivered-frozen worktrees get the same kernel read-only sandbox as host-side shell execution:
+			// the static read-only allowlist alone lets member-controlled scripts (`pnpm test` -> package.json) write files.
+			rewriteReadOnlyBashToolCall(record, policy.cwd, {
+				enabled: policy.enableReadonlySandbox,
+				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
+				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+			});
+		} else if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && record.toolName === "bash") {
 			rewriteWorktreeSandboxBashToolCall(record, policy.cwd, {
 				enabled: true,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
