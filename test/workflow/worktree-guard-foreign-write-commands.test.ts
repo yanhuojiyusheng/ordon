@@ -1821,3 +1821,72 @@ describe("worktree-guard: >& file redirects", () => {
 		}
 	});
 });
+
+describe("worktree-guard: fast-export/fast-import and tool output options", () => {
+	it("blocks foreign output targets and allows safe/local forms", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+
+		const blocked = [
+			`git fast-export --output="${repo}/x" HEAD`,
+			`git fast-export --output "${repo}/x" HEAD`,
+			`git fast-export --export-marks="${repo}/x" HEAD`,
+			`git fast-export --exp="${repo}/x" HEAD`,
+			`git fast-export --exp "${repo}/x" HEAD`,
+			`git fast-import --export-marks="${repo}/x"`,
+			`git fast-import --export-marks "${repo}/x"`,
+			`git fast-import --export-pack-edges="${repo}/x"`,
+			`git fast-import --export-p "${repo}/x"`,
+			`git fast-import --exp="${repo}/x"`,
+			`wget --save-cookies="${repo}/x" http://x`,
+			`wget --save-c "${repo}/x" http://x`,
+			`wget --warc-file="${repo}/x" http://x`,
+			`wget --warc-f "${repo}/x" http://x`,
+			`curl --alt-svc "${repo}/x" http://x`,
+			`curl --alt-svc="${repo}/x" http://x`,
+			`curl --alt-s "${repo}/x" http://x`,
+			`openssl rand -writerand "${repo}/x"`,
+			`openssl rand -writerand="${repo}/x"`,
+			`openssl rand --writerand "${repo}/x"`,
+			`openssl rand --writerand="${repo}/x"`,
+			`gpg --log-file "${repo}/x" -e file`,
+			`gpg --log-file="${repo}/x" -e file`,
+			`gpg --log-f "${repo}/x" -e file`,
+			"yq -s .x f.yaml",
+			"yq --split-exp .x f.yaml",
+			"yq -s.x f.yaml",
+			"yq -is .x f.yaml",
+			"yq --sp .x f.yaml",
+			"yq --split .x f.yaml",
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected output-option foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"wget -O - http://x",
+			"curl -s http://x",
+			"openssl rand -hex 16",
+			"yq '.x' f.yaml",
+			`yq '.x' "${repo}/a.yaml"`,
+			"git fast-export HEAD",
+			"git fast-export --stdout HEAD",
+			"git fast-export --output=out.txt HEAD",
+			"git fast-import --export-marks=local.marks",
+			"wget --save-cookies=local.cookies http://x",
+			"wget --warc-file=local.warc http://x",
+			"curl --alt-svc=local.svc http://x",
+			"openssl rand -writerand local.rand",
+			"gpg --log-file local.log -e local.txt",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe/local output-option command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

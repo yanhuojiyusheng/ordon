@@ -3609,7 +3609,15 @@ function tokensMutateForeignGit(
 	const subRaw = raw?.slice(subIdx + 1);
 	const loweredSub = sub?.toLowerCase();
 	if (loweredSub && gitSubcommandHasCommandExecutionOption(loweredSub, subArgs)) return true;
-	if (loweredSub === "archive" || loweredSub === "diff" || loweredSub === "show" || loweredSub === "log" || loweredSub === "format-patch") {
+	if (
+		loweredSub === "archive" ||
+		loweredSub === "diff" ||
+		loweredSub === "show" ||
+		loweredSub === "log" ||
+		loweredSub === "format-patch" ||
+		loweredSub === "fast-export" ||
+		loweredSub === "fast-import"
+	) {
 		const outputTargets = gitOutputOptionTargets(loweredSub, subArgs, subRaw, ctx);
 		if (outputTargets.length > 0) {
 			if (unresolvedTargetDir || gitCwd === CWD_UNKNOWN) return true;
@@ -4137,6 +4145,16 @@ function tokensMutateForeignFiles(
 		const parsed = parseCommandArgs(rest, raw, ctx, GPG_OPTION_SPEC);
 		let hasExplicitOutput = false;
 		for (const option of parsed.options) {
+			if (option.kind === "long" && option.name === "--log-file") {
+				if (!option.value) continue;
+				if (option.value.unresolved) return true;
+				if (
+					option.value.value !== undefined &&
+					isForeignRepoPath(option.value.value, currentCwd, baseCwd, repoRoot, ownWorktreesDir)
+				)
+					return true;
+				continue;
+			}
 			const isOutput =
 				(option.kind === "short" && option.name === "o") ||
 				(option.kind === "long" && option.name === "--output");
@@ -4234,6 +4252,13 @@ function tokensMutateForeignFiles(
 	}
 	if (cmd === "yq") {
 		const parsed = parseCommandArgs(rest, raw, ctx, YQ_OPTION_SPEC);
+		const splitOutput = parsed.options.some(
+			(option) =>
+				(option.kind === "short" && option.name === "s") ||
+				(option.kind === "long" && option.name === "--split-exp"),
+		);
+		// Split output filenames come from the YAML document/expression, so the write target cannot be proven local.
+		if (splitOutput) return true;
 		const inPlace = parsed.options.some(
 			(option) =>
 				(option.kind === "short" && option.name === "i") ||
@@ -5266,8 +5291,17 @@ const GPG_OPTION_SPEC: CommandOptionSpec = {
 	]),
 	resolveLongOption: resolveGpgLongOption,
 };
+const YQ_LONG_OPTION_PREFIX_MIN = new Map<string, number>([
+	["--buffer-size", 4],
+	["--indent", 5],
+	["--line-length", 4],
+	["--output-format", 4],
+	["--input-format", 8],
+	["--split-exp", 4],
+	["--csv-separator", 4],
+]);
 const YQ_OPTION_SPEC: CommandOptionSpec = {
-	shortValueChars: new Set(["B", "I", "l", "o", "p"]),
+	shortValueChars: new Set(["B", "I", "l", "o", "p", "s"]),
 	longValueOpts: new Set([
 		"--buffer-size",
 		"--indent",
@@ -5277,6 +5311,7 @@ const YQ_OPTION_SPEC: CommandOptionSpec = {
 		"--split-exp",
 		"--csv-separator",
 	]),
+	resolveLongOption: (name) => resolveLongOptionPrefix(name, YQ_LONG_OPTION_PREFIX_MIN),
 };
 const GPG_IMPLICIT_OUTPUT_SHORT_FLAGS = new Set(["b", "s", "e", "c"]);
 const GPG_IMPLICIT_OUTPUT_LONG_FLAGS = new Set([
@@ -5339,7 +5374,7 @@ function resolveGpgLongOption(name: string): string | undefined {
 	return undefined;
 }
 
-const OPENSSL_WRITE_FILE_OPTIONS = new Set(["-out", "-keyout", "-CAserial"]);
+const OPENSSL_WRITE_FILE_OPTIONS = new Set(["-out", "-keyout", "-CAserial", "-writerand", "--writerand"]);
 
 function parseCommandArgs(
 	rest: readonly string[],
@@ -5697,7 +5732,9 @@ function gitOutputOptionTargets(
 		lower !== "diff" &&
 		lower !== "show" &&
 		lower !== "log" &&
-		lower !== "format-patch"
+		lower !== "format-patch" &&
+		lower !== "fast-export" &&
+		lower !== "fast-import"
 	) {
 		return [];
 	}
@@ -5713,6 +5750,12 @@ function gitOutputOptionTargets(
 		let outputOption: DirOptionMatch = matchLongOptionPrefix(arg, "--output", 5);
 		if (!outputOption.matched && lower !== "archive") {
 			outputOption = matchLongOptionPrefix(arg, "--output-directory", 5);
+		}
+		if (!outputOption.matched && (lower === "fast-export" || lower === "fast-import")) {
+			outputOption = matchLongOptionPrefix(arg, "--export-marks", 5);
+			if (!outputOption.matched) {
+				outputOption = matchLongOptionPrefix(arg, "--export-pack-edges", 5);
+			}
 		}
 		if (outputOption.matched) {
 			if (outputOption.takesNext) {
@@ -5845,6 +5888,7 @@ const CURL_LONG_OUTPUT_OPTIONS = new Set([
 	"--stderr",
 	"--etag-save",
 	"--hsts",
+	"--alt-svc",
 ]);
 
 function curlOutputTargets(
@@ -5859,7 +5903,7 @@ function curlOutputTargets(
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
-			if (CURL_LONG_OUTPUT_OPTIONS.has(name)) {
+			if (CURL_LONG_OUTPUT_OPTIONS.has(name) || matchLongOptionPrefix(arg, "--alt-svc", 5).matched) {
 				if (eq >= 0) {
 					targets.push(resolveOptionTarget(raw?.[i], arg, ctx, eq + 1));
 				} else {
@@ -5900,6 +5944,8 @@ const WGET_LONG_OUTPUT_OPTIONS: readonly { canonical: string; minPrefixLength: n
 	{ canonical: "--output-file", minPrefixLength: 10 },
 	{ canonical: "--directory-prefix", minPrefixLength: 4 },
 	{ canonical: "--append-output", minPrefixLength: 4 },
+	{ canonical: "--save-cookies", minPrefixLength: 8 },
+	{ canonical: "--warc-file", minPrefixLength: 8 },
 ];
 
 function wgetOutputTargets(
