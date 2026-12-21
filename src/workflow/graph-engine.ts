@@ -1125,7 +1125,6 @@ function formatCancelledCard(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
 	reason: string,
-	warning?: string,
 ): string {
 	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
 	const isSimpleSingle = wf.isSingleShortcut === true && wf.nodeOrder.length === 1 && wf.round === 1;
@@ -1135,7 +1134,6 @@ function formatCancelledCard(
 		lines.push(`Writers: ${wf.contributors.map((m) => `${host.codenameOf(m)}(${m})`).join(", ")}`);
 	}
 	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
-	if (warning) lines.push(`Warning: ${clipText(redactCommandSecrets(warning), 300, "…")}`);
 	lines.push("[next] create_wf(...) (archived; omit wfId to start a new workflow)");
 	return lines.join("\n");
 }
@@ -1809,16 +1807,36 @@ async function executeEffects(
 	if (settled.cancelledSnapshot) {
 		const cancelled = settled.cancelledSnapshot;
 		const reason = settled.cancelledReason ?? "workflow cancelled";
-		let dropWarning = "";
 		if (cancelled.worktreeId && host.worktreeOf(cancelled.worktreeId)) {
 			const dropped = await host.settleWorktree(cancelled.worktreeId, "drop", { force: true });
 			if (!dropped.ok) {
-				dropWarning = dropped.message;
-				host.onWarning(`workflow ${cancelled.id} was cancelled but its worktree cleanup failed: ${dropWarning}`);
+				// Fail closed: a cancelled workflow whose worktree could not be cleaned up must not be archived (archiving
+				// removes it from the ledger and releases its worktree ownership guard, stranding the uncleaned worktree).
+				// Put it back to awaiting_settlement with its worktree record intact so the cancel can be retried.
+				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+					const live = ownWorkflow(ledger, cancelled.id);
+					if (!live) return;
+					live.status = "awaiting_settlement";
+					live.updatedAt = Date.now();
+					markDirty();
+				});
+				const warning = `workflow ${cancelled.id} was cancelled but its worktree cleanup failed: ${dropped.message}`;
+				host.onWarning(warning);
+				warnings.push(warning);
+				const card = [
+					`[WF CANCEL INCOMPLETE] ${cancelled.id}${cancelled.name ? ` · ${cancelled.name}` : ""}`,
+					`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`,
+					`Worktree cleanup failed: ${clipText(redactCommandSecrets(dropped.message), 300, "…")}`,
+					`The workflow stays awaiting_settlement with its worktree record; retry finish_wf({ wfId: "${cancelled.id}", outcome: "cancelled" }) after the blocking condition clears.`,
+				].join("\n");
+				if (options.inline) inlineNotes.push(card);
+				else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
+				hooks.onChange();
+				return { notes: inlineNotes, warnings, parallelNotes };
 			}
 		}
 		archiveWorkflow(host, cancelled, "cancelled", { reason });
-		const card = formatCancelledCard(host, cancelled, reason, dropWarning || undefined);
+		const card = formatCancelledCard(host, cancelled, reason);
 		if (options.inline) inlineNotes.push(card);
 		else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
 		await triggerDownstreamWorkflows(host, hooks, cancelled.id);
@@ -2923,10 +2941,28 @@ export async function finishWfForHost(
 					continue;
 				}
 				for (const nid of runsToAbort) hooks.acceptanceRunner.cancel(runKey(entry.wfId, nid));
-				let dropNote = "";
 				if (wf.worktreeId && host.worktreeOf(wf.worktreeId)) {
 					const dropped = await host.settleWorktree(wf.worktreeId, "drop", { force: true });
-					if (!dropped.ok) dropNote = ` (worktree cleanup warning: ${dropped.message})`;
+					if (!dropped.ok) {
+						// Fail closed: archiving a cancelled workflow releases its worktree ownership guard and strands the
+						// uncleaned worktree. Keep the workflow in the ledger as awaiting_settlement with its worktree record
+						// so the operator can retry the cancel once the blocking condition clears.
+						mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+							const live = ownWorkflow(ledger, entry.wfId);
+							if (!live) return;
+							live.status = "awaiting_settlement";
+							live.updatedAt = Date.now();
+							markDirty();
+						});
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: "cancelled",
+							message: `Cancel incomplete for ${entry.wfId}: could not clean up its worktree; the workflow and worktree are kept (stays awaiting_settlement): ${dropped.message}. Retry finish_wf after the blocking condition clears.`,
+							...(dropped.messageZh ? { messageZh: dropped.messageZh } : {}),
+						});
+						continue;
+					}
 				}
 				if (archivedSnapshot) archiveWorkflow(host, archivedSnapshot, "cancelled", { reason });
 				await triggerDownstreamWorkflows(host, hooks, entry.wfId);
@@ -2947,7 +2983,7 @@ export async function finishWfForHost(
 					wfId: entry.wfId,
 					ok: true,
 					outcome: "cancelled",
-					message: `Cancelled workflow ${entry.wfId}${dropNote}.${tempSuffix}`,
+					message: `Cancelled workflow ${entry.wfId}.${tempSuffix}`,
 				});
 				continue;
 			}
