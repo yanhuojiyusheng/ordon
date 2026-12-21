@@ -539,8 +539,9 @@ export class DeliveryController {
 				persisted.push(entry);
 			}
 		}
-		// Only a receipt that really landed in the durable handover book counts as routed; one without a department (or whose write fell back to boss)
-		// keeps its marker, so a restart still recovers the notice instead of silently dropping it.
+		// Only a receipt that really landed in a durable sink counts as routed: the handover book, or a durable boss fallback
+		// (boss queue/file or a live insert). One whose boss fallback was only parked in memory (no department, closing/stopped,
+		// or buffered) keeps its marker, so a restart still recovers the notice instead of silently dropping it.
 		this.markReceiptsDoneFor(persisted);
 	}
 

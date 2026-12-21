@@ -1751,7 +1751,8 @@ export function deliverReportForHost(
 		);
 		return;
 	}
-	// No deliverable recipient: only a receipt that really landed in the durable handover book counts as routed. When the write falls back to boss
-	// (closing, or no department) the marker stays set, so a restart still recovers the notice.
+	// No deliverable recipient: only a receipt that really landed in a durable sink counts as routed — the department handover book
+	// or a durable boss fallback (boss queue/file or a live insert). When the boss fallback was only parked in memory, or the host is
+	// closing/stopped, the marker stays set, so a restart still recovers the notice.
 	if (host.queueHandover(targetDept, item)) markReceiptDone();
 }
