@@ -293,7 +293,11 @@ export function createMemberPlanTool(
 				}
 				const counts = planCounts({ steps: details.steps });
 				const notePart = details.note ? ` · ${theme.fg("muted", details.note)}` : "";
-				const lines = [`${theme.fg("accent", `${counts.done}/${counts.total} steps`)}${notePart}`];
+				const progress = pickLang(lang, {
+					en: `${counts.done}/${counts.total} steps`,
+					zh: `${counts.done}/${counts.total} 步`,
+				});
+				const lines = [`${theme.fg("accent", progress)}${notePart}`];
 				details.steps.forEach((step, idx) => {
 					const branch = theme.fg("dim", idx === 0 ? "└ " : "  ");
 					const row =

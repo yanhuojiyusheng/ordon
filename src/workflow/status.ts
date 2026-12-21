@@ -6,6 +6,7 @@ import type { RackEvent } from "../rack/rack-protocol.js";
 import { assertSafeName, memberSessionFile, MemberPathEscapeError, statusFile, type StewardPaths } from "../project/paths.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import type { StewardLanguage } from "../i18n/index.js";
 import type { MemberState, MemberStatus, StewardConfig } from "../team/types.js";
 
 /**
@@ -31,7 +32,8 @@ const FOCUS_LINE_MAX = 2_000;
  * If the panel showed only the tool name, a user switching over would see `running · bash` and learn nothing -
  * what they really want to know is what it is actually running.
  */
-export function describeTool(tool: string, args: unknown): string {
+export function describeTool(tool: string, args: unknown, lang: StewardLanguage = "zh"): string {
+	const listSep = lang === "zh" ? "、" : ", ";
 	const a = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
 	const pick = (...keys: string[]): string | undefined => {
 		for (const key of keys) {
@@ -184,7 +186,7 @@ export function describeTool(tool: string, args: unknown): string {
 			const single = pick("taskId");
 			const batch = pickArray("taskIds").filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
 			const ids = [...new Set([...(single ? [single] : []), ...batch])];
-			const taskLabel = ids.length > 0 ? ids.join("、") : undefined;
+			const taskLabel = ids.length > 0 ? ids.join(listSep) : undefined;
 			const outcome = a.outcome === "cancelled" ? "cancelled" : a.outcome === "done" ? "done" : undefined;
 			const summary = pick("summary");
 			detail = [taskLabel, outcome, summary].filter(Boolean).join(" ") || undefined;
@@ -201,14 +203,14 @@ export function describeTool(tool: string, args: unknown): string {
 					return codename || name || undefined;
 				})
 				.filter((v): v is string => Boolean(v));
-			if (members.length > 0) detail = members.join("、");
+			if (members.length > 0) detail = members.join(listSep);
 			break;
 		}
 		case "fire": {
 			const names = pickArray("names")
 				.filter((v): v is string => typeof v === "string" && Boolean(v.trim()))
 				.map((v) => v.trim());
-			if (names.length > 0) detail = names.join("、");
+			if (names.length > 0) detail = names.join(listSep);
 			break;
 		}
 		case "recall": {
@@ -1558,7 +1560,7 @@ export class StatusTracker {
     // persisting and injection keep only the tool name (see the toolNameOnly comment: arguments may hold secrets).
 				const tool = String(event.tool ?? "?");
 				const safeToolName = toolNameOnly(tool);
-				status.currentTool = redactCommandSecrets(describeTool(tool, event.args));
+				status.currentTool = redactCommandSecrets(describeTool(tool, event.args, this.config.language));
 				status.currentToolName = safeToolName;
 				delete status.retry;
 				status.activityPhase = "working";

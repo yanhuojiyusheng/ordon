@@ -103,7 +103,11 @@ export function createPlanTool(
 				}
 				const counts = planCounts(plan);
 				const notePart = plan.note ? ` · ${theme.fg("muted", plan.note)}` : "";
-				const lines = [`${theme.fg("accent", `${counts.done}/${counts.total} steps`)}${notePart}`];
+				const progress = pickLang(cardLang(), {
+					en: `${counts.done}/${counts.total} steps`,
+					zh: `${counts.done}/${counts.total} 步`,
+				});
+				const lines = [`${theme.fg("accent", progress)}${notePart}`];
 				plan.steps.forEach((step, idx) => {
 					const branch = theme.fg("dim", idx === 0 ? "└ " : "  ");
 					const row =

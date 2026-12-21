@@ -106,6 +106,25 @@ it("bilingual cards: create_wf / plan(boss) / member plan", () => {
 	expect(render(rackPlan, textResult({ status: "updated", taskId: "t-2", steps: [] }))).toContain("Plan cleared (t-2)");
 });
 
+it("bilingual cards: plan progress counts follow the card language for boss and member", () => {
+	const steps = [
+		{ title: "audit", status: "done" },
+		{ title: "fix", status: "in_progress" },
+	];
+	bothLangs(
+		stubbed(createPlanTool(getRuntime)),
+		textResult({ status: "updated", taskId: "t-1", plan: { steps } }),
+		"1/2 steps",
+		"1/2 步",
+	);
+	bothLangs(
+		stubbed(createMemberPlanTool(1, () => [], () => true)),
+		textResult({ status: "updated", taskId: "t-1", steps }),
+		"1/2 steps",
+		"1/2 步",
+	);
+});
+
 it("bilingual cards: talk / update_wf", () => {
 	bothLangs(stubbed(createTalkTool(getRuntime)), textResult({ status: "sent", codename: "w1" }), "Talk sent", "已对话");
 	bothLangs(
