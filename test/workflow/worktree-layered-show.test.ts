@@ -145,7 +145,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 		const bossTool = createWorktreeTool(() => rt);
 
 		// 1) detail="summary": grouped SOURCE -> TESTS -> CONFIG -> DOCS -> OTHER without patch hunks
-		const summaryRes = await bossTool.execute("s1", { action: "show", taskId: t1.taskId, detail: "summary" }, undefined, undefined, TOOL_CTX);
+		const summaryRes = await bossTool.execute("s1", { action: "show", id: t1.taskId, detail: "summary" }, undefined, undefined, TOOL_CTX);
 		expect(summaryRes.isError).toBe(false);
 		const summaryText = textOf(summaryRes);
 		expect(summaryText).toContain("6 file(s)");
@@ -165,7 +165,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 		expect(summaryText.indexOf("DOCS (2)")).toBeLessThan(summaryText.indexOf("OTHER (1)"));
 
 		// 2) Default full show: source diff appears FIRST, README long line is clipped (never starving source), and secrets are M13-redacted
-		const fullRes = await bossTool.execute("s2", { action: "show", taskId: t1.taskId }, undefined, undefined, TOOL_CTX);
+		const fullRes = await bossTool.execute("s2", { action: "show", id: t1.taskId }, undefined, undefined, TOOL_CTX);
 		expect(fullRes.isError).toBe(false);
 		const fullText = textOf(fullRes);
 		const srcDiffIdx = fullText.indexOf("diff --git a/src/workflow/status.ts");
@@ -184,7 +184,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 		// 3) Drill-down by explicit `files`: only README.md returned with extended single-line allowance, and untouched paths flagged
 		const fileRes = await bossTool.execute(
 			"s3",
-			{ action: "show", taskId: t1.taskId, files: ["README.md", "src/workflow/runtime.ts"] },
+			{ action: "show", id: t1.taskId, files: ["README.md", "src/workflow/runtime.ts"] },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -201,7 +201,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 		// 4) Filter by `include: ["source"]` + line pagination `offset`/`limit`
 		const page1 = await bossTool.execute(
 			"s4",
-			{ action: "show", taskId: t1.taskId, include: ["source"], offset: 0, limit: 15 },
+			{ action: "show", id: t1.taskId, include: ["source"], offset: 0, limit: 15 },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -216,7 +216,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 
 		const page2 = await bossTool.execute(
 			"s5",
-			{ action: "show", taskId: t1.taskId, include: ["source"], offset: 15, limit: 50 },
+			{ action: "show", id: t1.taskId, include: ["source"], offset: 15, limit: 50 },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -228,7 +228,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 
 		const pastEnd = await bossTool.execute(
 			"s6",
-			{ action: "show", taskId: t1.taskId, include: ["source"], offset: 9999, limit: 20 },
+			{ action: "show", id: t1.taskId, include: ["source"], offset: 9999, limit: 20 },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -239,7 +239,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 		// 5) Batch show supports `include` while rejecting `files`/`offset`/`limit`, and rejects `summary` + `offset`/`limit`
 		const batchSource = await bossTool.execute(
 			"s7",
-			{ action: "show", taskIds: [t1.taskId, t2.taskId], include: ["source"] },
+			{ action: "show", ids: [t1.taskId, t2.taskId], include: ["source"] },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -252,17 +252,17 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 
 		const badBatch = await bossTool.execute(
 			"s8",
-			{ action: "show", taskIds: [t1.taskId, t2.taskId], files: ["README.md"] },
+			{ action: "show", ids: [t1.taskId, t2.taskId], files: ["README.md"] },
 			undefined,
 			undefined,
 			TOOL_CTX,
 		);
 		expect(badBatch.isError).toBe(true);
-		expect(textOf(badBatch)).toContain("only supported with single taskId");
+		expect(textOf(badBatch)).toContain("only supported with single id");
 
 		const badSummaryPage = await bossTool.execute(
 			"s9",
-			{ action: "show", taskId: t1.taskId, detail: "summary", offset: 0, limit: 50 },
+			{ action: "show", id: t1.taskId, detail: "summary", offset: 0, limit: 50 },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -272,7 +272,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 
 		const badNonShow = await bossTool.execute(
 			"s10",
-			{ action: "merge", taskId: t1.taskId, include: ["source"] },
+			{ action: "merge", id: t1.taskId, include: ["source"] },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -285,7 +285,7 @@ it("worktree show (boss): orders source before docs, clips huge README lines wit
 		expect(deliverPreview).toBeDefined();
 		expect(deliverPreview).toContain("SOURCE (1)");
 		expect(deliverPreview).toContain("DOCS (2)");
-		expect(deliverPreview).toContain(`worktree({ action: "show", taskId: "${t1.taskId}", include: ["source"] })`);
+		expect(deliverPreview).toContain(`worktree({ action: "show", id: "${t1.taskId}", include: ["source"] })`);
 	} finally {
 		await rt.stopAndWait();
 	}
@@ -327,7 +327,7 @@ it("worktree show (manager & worker RPC): supports layered files/include/offset/
 		// Manager drills into source only via RPC
 		const mgrRes = await mgrTool.execute(
 			"m1",
-			{ action: "show", taskId: t1.taskId, include: ["source"], offset: 0, limit: 50 },
+			{ action: "show", id: t1.taskId, include: ["source"], offset: 0, limit: 50 },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -341,7 +341,7 @@ it("worktree show (manager & worker RPC): supports layered files/include/offset/
 		// Worker drills into a single file via RPC
 		const workerRes = await workerTool.execute(
 			"w1",
-			{ action: "show", taskId: t1.taskId, files: ["README.md"] },
+			{ action: "show", id: t1.taskId, files: ["README.md"] },
 			undefined,
 			undefined,
 			TOOL_CTX,
@@ -354,7 +354,7 @@ it("worktree show (manager & worker RPC): supports layered files/include/offset/
 		// Worker tool rejects files on non-show action
 		const workerRefused = await workerTool.execute(
 			"w2",
-			{ action: "drop", taskId: t1.taskId, files: ["README.md"] },
+			{ action: "drop", id: t1.taskId, files: ["README.md"] },
 			undefined,
 			undefined,
 			TOOL_CTX,

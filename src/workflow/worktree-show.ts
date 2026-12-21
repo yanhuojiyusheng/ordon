@@ -307,8 +307,8 @@ export function formatDeliverWorktreeDiffDetailed(
 		const grouped = formatGroupedInventoryLines(inventory.files, "en");
 		const hasSource = inventory.files.some((f) => f.category === "source");
 		const drillHint = hasSource
-			? `worktree({ action: "show", taskId: "${record.taskId}", include: ["source"] })`
-			: `worktree({ action: "show", taskId: "${record.taskId}", detail: "summary" })`;
+			? `worktree({ action: "show", id: "${record.taskId}", include: ["source"] })`
+			: `worktree({ action: "show", id: "${record.taskId}", detail: "summary" })`;
 		const bodyParts = grouped.length > 0
 			? [
 					`${inventory.files.length} file(s) · +${inventory.totalAdded} -${inventory.totalDeleted}`,
@@ -1020,7 +1020,7 @@ export function renderWorktreeReview(
 		}
 		const omittedNote = omittedParts.length > 0 ? `; ${omittedParts.join("; ")}` : "";
 		const hintArgs: string[] = ['action: "show"'];
-		if (options.taskId) hintArgs.push(`taskId: ${JSON.stringify(options.taskId)}`);
+		if (options.taskId) hintArgs.push(`id: ${JSON.stringify(options.taskId)}`);
 		if (explicitFiles) hintArgs.push(`files: ${JSON.stringify(explicitFiles)}`);
 		if (includeSet) hintArgs.push(`include: ${JSON.stringify(categoryOrder)}`);
 		hintArgs.push(`offset: ${end}`, `limit: ${limit}`);

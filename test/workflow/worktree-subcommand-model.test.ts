@@ -72,26 +72,26 @@ it("worktree: boss worktree tools support list/show/merge/drop with the draft ga
 		// During the empty-team first-build period, list / show may be read for consultation while merge / drop are stopped by the gate
 		const listDraft = await tool.execute("1", { action: "list" }, undefined, undefined, ctx);
 			expect(!listDraft.isError && contentText(listDraft).includes("t-wt-merge") && contentText(listDraft).includes("t-wt-drop"), "list should enumerate worktrees awaiting acceptance").toBeTruthy();
-		const showDraft = await tool.execute("2", { action: "show", taskId: "t-wt-merge" }, undefined, undefined, ctx);
+		const showDraft = await tool.execute("2", { action: "show", id: "t-wt-merge" }, undefined, undefined, ctx);
 			expect(!showDraft.isError && contentText(showDraft).includes("feature.txt"), "show should display the diff").toBeTruthy();
-		const blockedMerge = await tool.execute("3", { action: "merge", taskId: "t-wt-merge" }, undefined, undefined, ctx);
+		const blockedMerge = await tool.execute("3", { action: "merge", id: "t-wt-merge" }, undefined, undefined, ctx);
 			expect(blockedMerge.isError && detailOf(blockedMerge).blocked === true, "merge should be blocked during the empty-team bootstrap").toBeTruthy();
-		const blockedDrop = await tool.execute("4", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
+		const blockedDrop = await tool.execute("4", { action: "drop", id: "t-wt-drop" }, undefined, undefined, ctx);
 			expect(blockedDrop.isError && detailOf(blockedDrop).blocked === true, "drop should be blocked during the empty-team bootstrap").toBeTruthy();
 
 		// Once the first batch of members is on the roster boss may accept with merge and drop directly
 			const hired = await hireApproved(runtime, [{ name: "w1", codename: "Abe", role: "worker", department: "" }]);
 			expect(hired.ok, `registration should succeed: ${hired.message}`).toBeTruthy();
 
-		const merged = await tool.execute("5", { action: "merge", taskId: "t-wt-merge" }, undefined, undefined, ctx);
+		const merged = await tool.execute("5", { action: "merge", id: "t-wt-merge" }, undefined, undefined, ctx);
 			expect(!merged.isError && detailOf(merged).ok === true, `after confirmation merge should succeed: ${contentText(merged)}`).toBeTruthy();
 			expect(readFileSync(join(dir, "feature.txt"), "utf8").trim(), "after merge the change should land in the main-directory baseline").toBe("ready to merge");
 			expect(!existsSync(recMerge.path), "after merge the isolated directory should be cleaned up").toBeTruthy();
 
-		const safeBlockedDrop = await tool.execute("6a", { action: "drop", taskId: "t-wt-drop" }, undefined, undefined, ctx);
+		const safeBlockedDrop = await tool.execute("6a", { action: "drop", id: "t-wt-drop" }, undefined, undefined, ctx);
 			expect(safeBlockedDrop.isError && detailOf(safeBlockedDrop).ok === false && existsSync(recDrop.path), `a default drop must not delete uncommitted changes by accident: ${contentText(safeBlockedDrop)}`).toBeTruthy();
 
-		const dropped = await tool.execute("6", { action: "drop", taskId: "t-wt-drop", force: true }, undefined, undefined, ctx);
+		const dropped = await tool.execute("6", { action: "drop", id: "t-wt-drop", force: true }, undefined, undefined, ctx);
 			expect(!dropped.isError && detailOf(dropped).ok === true, `after confirming with force: true the drop should succeed: ${contentText(dropped)}`).toBeTruthy();
 			expect(!existsSync(join(dir, "scratch.txt")) && !existsSync(recDrop.path), "after drop both the change and the isolated directory should be cleared").toBeTruthy();
 

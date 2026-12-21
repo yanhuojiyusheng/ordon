@@ -506,7 +506,7 @@ it("layered merge strategy: an internal department main branch uses a three-way 
 			const bossWtTool = createWorktreeTool(() => rt);
 			const bossMerged = await bossWtTool.execute(
 				"b-merge-dept",
-				{ action: "merge", taskId: deptWt.taskId, message: "feat(core): deliver modules A and B" },
+				{ action: "merge", id: deptWt.taskId, message: "feat(core): deliver modules A and B" },
 				undefined,
 				undefined,
 				toolCtx(dir),
@@ -524,7 +524,7 @@ it("layered merge strategy: an internal department main branch uses a three-way 
 			writeFileSync(join(noFfWt.path, "noff.txt"), "keep branch topology\n", "utf8");
 			const noFfRes = await bossWtTool.execute(
 				"b-merge-noff",
-				{ action: "merge", taskId: "t-explicit-noff", strategy: "no-ff" },
+				{ action: "merge", id: "t-explicit-noff", strategy: "no-ff" },
 				undefined,
 				undefined,
 				toolCtx(dir),
@@ -651,7 +651,7 @@ it("layered merge strategy: with both department levels resident and idle an exp
 			const bossTool = createWorktreeTool(() => rt);
 			const rejected = await bossTool.execute(
 				"b-nested-squash-idle",
-				{ action: "merge", taskId: child.record.taskId, strategy: "squash" },
+				{ action: "merge", id: child.record.taskId, strategy: "squash" },
 				undefined,
 				undefined,
 				toolCtx(dir),
@@ -664,7 +664,7 @@ it("layered merge strategy: with both department levels resident and idle an exp
 			// An explicit no-ff still merges into the parent department main branch as usual (nested merges are always three-way)
 			const merged = await bossTool.execute(
 				"b-nested-noff-idle",
-				{ action: "merge", taskId: child.record.taskId, strategy: "no-ff" },
+				{ action: "merge", id: child.record.taskId, strategy: "no-ff" },
 				undefined,
 				undefined,
 				toolCtx(dir),
@@ -675,7 +675,7 @@ it("layered merge strategy: with both department levels resident and idle an exp
 
 			// The root main branch still defaults to one squashed linear commit
 			const rootBefore = wt.git(dir, ["rev-parse", "HEAD"]).stdout.trim();
-			const rootMerged = await bossTool.execute("b-root-default-squash", { action: "merge", taskId: parent.taskId }, undefined, undefined, toolCtx(dir));
+			const rootMerged = await bossTool.execute("b-root-default-squash", { action: "merge", id: parent.taskId }, undefined, undefined, toolCtx(dir));
 			expect(!rootMerged.isError, `the root default squash should succeed: ${contentText(rootMerged)}`).toBeTruthy();
 			const rootParents = wt.git(dir, ["rev-list", "--parents", "-n", "1", "HEAD"]).stdout.trim().split(/\s+/);
 			expect(rootParents.length === 2 && rootParents[1] === rootBefore, `the root default squash must keep a single-parent linear commit: ${rootParents.join(",")}`).toBeTruthy();

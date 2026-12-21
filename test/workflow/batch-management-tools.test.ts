@@ -176,7 +176,7 @@ it("batch worktree show (boss): batch defaults to summary without full diff hunk
 		// Batch show defaults to summary: includes branch + --stat filename, excludes raw patch hunk content.
 		const sumRes = await tool.execute(
 			"wt-show-sum",
-			{ action: "show", taskIds: [t1.taskId, t2.taskId, "t-missing"] },
+			{ action: "show", ids: [t1.taskId, t2.taskId, "t-missing"] },
 			undefined,
 			undefined,
 			ctx,
@@ -193,7 +193,7 @@ it("batch worktree show (boss): batch defaults to summary without full diff hunk
 		// Explicit detail: "full" includes patch hunks for both worktrees.
 		const fullRes = await tool.execute(
 			"wt-show-full",
-			{ action: "show", taskIds: [t1.taskId, t2.taskId], detail: "full" },
+			{ action: "show", ids: [t1.taskId, t2.taskId], detail: "full" },
 			undefined,
 			undefined,
 			ctx,
@@ -204,11 +204,11 @@ it("batch worktree show (boss): batch defaults to summary without full diff hunk
 		expect(fullText).toContain("UNIQUE_PATCH_MARKER_B");
 
 		// Single show still defaults to full, and honors explicit detail="summary".
-		const singleFull = await tool.execute("wt-s-full", { action: "show", taskId: t1.taskId }, undefined, undefined, ctx);
+		const singleFull = await tool.execute("wt-s-full", { action: "show", id: t1.taskId }, undefined, undefined, ctx);
 		expect(textOf(singleFull)).toContain("UNIQUE_PATCH_MARKER_A");
 		const singleSum = await tool.execute(
 			"wt-s-sum",
-			{ action: "show", taskId: t1.taskId, detail: "summary" },
+			{ action: "show", id: t1.taskId, detail: "summary" },
 			undefined,
 			undefined,
 			ctx,
@@ -291,7 +291,7 @@ it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items
 
 		const batchBossMerge = await bossWt.execute(
 			"wt-batch-merge",
-			{ action: "merge", taskIds: ["dept-a", "dept-b"] },
+			{ action: "merge", ids: ["dept-a", "dept-b"] },
 			undefined,
 			undefined,
 			ctx,
@@ -337,23 +337,23 @@ it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items
 		await rt.settlePending();
 
 		// Boss worktree(merge) & worktree(drop) on awaiting_settlement bossWfId must refuse and redirect to finish_wf.
-		const blockedBossMerge = await bossWt.execute("wt-b-merge", { action: "merge", taskId: bossWfId }, undefined, undefined, ctx);
+		const blockedBossMerge = await bossWt.execute("wt-b-merge", { action: "merge", id: bossWfId }, undefined, undefined, ctx);
 		expect(blockedBossMerge.isError).toBe(true);
 		expect(textOf(blockedBossMerge)).toContain(`finish_wf({ wfId: "${bossWfId}", merge: true })`);
 		expect(textOf(blockedBossMerge)).toContain(`finish_wf({ wfId: "${bossWfId}", outcome: "cancelled" })`);
 
-		const blockedBossDrop = await bossWt.execute("wt-b-drop", { action: "drop", taskId: bossWfId, force: true }, undefined, undefined, ctx);
+		const blockedBossDrop = await bossWt.execute("wt-b-drop", { action: "drop", id: bossWfId, force: true }, undefined, undefined, ctx);
 		expect(blockedBossDrop.isError).toBe(true);
 		expect(textOf(blockedBossDrop)).toContain(`finish_wf({ wfId: "${bossWfId}", outcome: "cancelled" })`);
 		expect(rt.worktreeOf(bossWfId), "refused worktree(drop) must leave wt intact").toBeDefined();
 		expect(readWorkflowLedger(paths).workflows[bossWfId], "refused worktree(drop) must leave wf intact").toBeDefined();
 
 		// Manager worktree(merge) & worktree(drop) on mgrWfId must also refuse and redirect to finish_wf.
-		const blockedMgrMerge = await mgrWt.execute("wt-m-merge", { action: "merge", taskId: mgrWfId }, undefined, undefined, ctx);
+		const blockedMgrMerge = await mgrWt.execute("wt-m-merge", { action: "merge", id: mgrWfId }, undefined, undefined, ctx);
 		expect(blockedMgrMerge.isError).toBe(true);
 		expect(textOf(blockedMgrMerge)).toContain(`finish_wf({ wfId: "${mgrWfId}", merge: true })`);
 
-		const blockedMgrDrop = await mgrWt.execute("wt-m-drop", { action: "drop", taskId: mgrWfId }, undefined, undefined, ctx);
+		const blockedMgrDrop = await mgrWt.execute("wt-m-drop", { action: "drop", id: mgrWfId }, undefined, undefined, ctx);
 		expect(blockedMgrDrop.isError).toBe(true);
 		expect(textOf(blockedMgrDrop)).toContain(`finish_wf({ wfId: "${mgrWfId}", outcome: "cancelled" })`);
 		expect(rt.worktreeOf(mgrWfId)).toBeDefined();
@@ -364,7 +364,7 @@ it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items
 		await rt.settlePending();
 		const mixedDrop = await bossWt.execute(
 			"wt-mixed-drop",
-			{ action: "drop", taskIds: [bossWfId, tNonWf1.taskId, tNonWf2.taskId], force: true },
+			{ action: "drop", ids: [bossWfId, tNonWf1.taskId, tNonWf2.taskId], force: true },
 			undefined,
 			undefined,
 			ctx,
@@ -393,7 +393,7 @@ it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items
 		const deptWt = rt.departmentWorktreeOf("eng")!;
 		const deptMerge = await bossWt.execute(
 			"wt-dept-merge",
-			{ action: "merge", taskId: deptWt.taskId, message: "feat(eng): merge dept branch" },
+			{ action: "merge", id: deptWt.taskId, message: "feat(eng): merge dept branch" },
 			undefined,
 			undefined,
 			ctx,

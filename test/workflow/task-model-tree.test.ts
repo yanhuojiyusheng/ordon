@@ -602,20 +602,20 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 		expect(!n3.isError, `boss note replace should succeed: ${JSON.stringify(n3)}`).toBeTruthy();
 		expect(rt.readNotes("w1"), `mode=replace should overwrite the whole note: ${rt.readNotes("w1")}`).toBe("brand-new overwritten body");
 
-		// 3) boss plan supports an explicit taskId to keep separate plans for several root tasks
+		// 3) boss plan supports an explicit wfId to keep separate plans for several root workflows (while member plan keeps taskId)
 		const bossPlan = createBossPlanTool(() => rt as unknown as StewardRuntime);
-		expect("taskId" in bossPlan.parameters.properties, "boss plan parameters must include taskId").toBeTruthy();
+		expect("wfId" in bossPlan.parameters.properties && !("taskId" in bossPlan.parameters.properties), "boss plan parameters must use wfId instead of taskId").toBeTruthy();
 		const r1 = await rt.createTask("boss", "root task A");
 		const r2 = await rt.createTask("boss", "root task B");
 		const p1 = await callTool(bossPlan, "p1", {
-				taskId: r1.taskId,
+				wfId: r1.taskId,
 				steps: [
 					{ title: "do A step one", status: "in_progress" },
 					{ title: "do A step two", status: "pending" },
 				],
 			});
 		const p2 = await callTool(bossPlan, "p2", {
-				taskId: r2.taskId,
+				wfId: r2.taskId,
 				steps: [
 					{ title: "do B step one", status: "done" },
 					{ title: "do B step two", status: "in_progress" },

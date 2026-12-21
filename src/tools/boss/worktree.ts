@@ -9,8 +9,8 @@ const parameters = Type.Object({
 		description:
 			"list=active worktrees, show=diffs, merge=merge standing dept-* branch into base (use finish_wf for wf-*), drop=discard orphan/non-workflow worktree, prune=clean stale/merged",
 	}),
-	taskId: Type.Optional(Type.String({ description: "Single target id (show/merge/drop)" })),
-	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
 	detail: Type.Optional(
 		Type.Enum(["summary", "full"], {
 			description: "show: summary=file counts (batch default), full=paginated diff (single default)",
@@ -172,9 +172,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				};
 			}
 
-			if (params.taskId !== undefined && params.taskIds !== undefined) {
+			const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
+			const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
+			const singleParam = params.id !== undefined ? params.id : legacySingle;
+			const batchParam = params.ids !== undefined ? params.ids : legacyBatch;
+
+			if (singleParam !== undefined && batchParam !== undefined) {
 				return {
-					content: [{ type: "text", text: "Refused: worktree cannot combine taskId and taskIds in the same call; pick one." }],
+					content: [{ type: "text", text: "Refused: worktree cannot combine id and ids in the same call; pick one." }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
@@ -182,18 +187,18 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 
 			if (params.action === "show") {
 				const include = params.include as WorktreeFileCategory[] | undefined;
-				if (params.taskIds !== undefined) {
+				if (batchParam !== undefined) {
 					if (params.files !== undefined || params.offset !== undefined || params.limit !== undefined) {
 						return {
-							content: [{ type: "text", text: "Refused: files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include." }],
+							content: [{ type: "text", text: "Refused: files, offset, and limit are only supported with single id (not batch ids); batch show supports detail and include." }],
 							details: { ok: false, action: "show" },
 							isError: true,
 						};
 					}
-					const ids = dedupeTaskIds(params.taskIds);
+					const ids = dedupeTaskIds(batchParam);
 					if (ids.length === 0) {
 						return {
-							content: [{ type: "text", text: "worktree show taskIds must contain at least one non-empty taskId." }],
+							content: [{ type: "text", text: "worktree show ids must contain at least one non-empty id." }],
 							details: { ok: false, action: "show" },
 							isError: true,
 						};
@@ -216,15 +221,15 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					const header = `Batch worktree show: ${succeeded}/${results.length} ok${failed > 0 ? `, ${failed} failed` : ""} (detail=${detail})`;
 					return {
 						content: [{ type: "text", text: `${header}\n\n${sections.join("\n\n")}` }],
-						details: { ok: failed === 0, action: "show", detail, taskIds: ids, succeeded, failed, results },
+						details: { ok: failed === 0, action: "show", detail, ids, taskIds: ids, succeeded, failed, results },
 						isError: failed > 0,
 					};
 				}
 
-				const taskId = params.taskId?.trim();
+				const taskId = singleParam?.trim();
 				if (!taskId) {
 					return {
-						content: [{ type: "text", text: 'worktree show requires taskId or taskIds (use action: "list" to see them first)' }],
+						content: [{ type: "text", text: 'worktree show requires id or ids (use action: "list" to see them first)' }],
 						details: { ok: false, action: "show" },
 						isError: true,
 					};
@@ -240,7 +245,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				const text = detail === "full" && result.diff ? `${result.message}\n\n${result.diff}` : result.message;
 				return {
 					content: [{ type: "text", text }],
-					details: { ok: result.ok, action: "show", taskId, detail },
+					details: { ok: result.ok, action: "show", id: taskId, taskId, detail },
 					isError: !result.ok,
 				};
 			}
@@ -249,28 +254,28 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			if (blocked) {
 				return {
 					content: [{ type: "text", text: blocked }],
-					details: { ok: false, blocked: true, action: params.action, ...(params.taskId ? { taskId: params.taskId.trim() } : {}) },
+					details: { ok: false, blocked: true, action: params.action, ...(singleParam ? { id: singleParam.trim(), taskId: singleParam.trim() } : {}) },
 					isError: true,
 				};
 			}
 
 			if (params.action === "merge") {
-				if (params.taskIds !== undefined) {
+				if (batchParam !== undefined) {
 					return {
 						content: [
 							{
 								type: "text",
-								text: "Refused: worktree merge only accepts a single taskId (for standing dept-* branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
+								text: "Refused: worktree merge only accepts a single id (for standing dept-* branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 							},
 						],
 						details: { ok: false, action: "merge" },
 						isError: true,
 					};
 				}
-				const taskId = params.taskId?.trim();
+				const taskId = singleParam?.trim();
 				if (!taskId) {
 					return {
-						content: [{ type: "text", text: 'worktree merge requires taskId (use action: "list" to see standing dept-* branches; use finish_wf for wf-* pipelines)' }],
+						content: [{ type: "text", text: 'worktree merge requires id (use action: "list" to see standing dept-* branches; use finish_wf for wf-* pipelines)' }],
 						details: { ok: false, action: "merge" },
 						isError: true,
 					};
@@ -279,7 +284,7 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				if (wfOwned) {
 					return {
 						content: [{ type: "text", text: wfOwned }],
-						details: { ok: false, action: "merge", taskId },
+						details: { ok: false, action: "merge", id: taskId, taskId },
 						isError: true,
 					};
 				}
@@ -293,17 +298,17 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				});
 				return {
 					content: [{ type: "text", text: result.message }],
-					details: { ok: result.ok, action: "merge", taskId },
+					details: { ok: result.ok, action: "merge", id: taskId, taskId },
 					isError: !result.ok,
 				};
 			}
 
 			// action === "drop"
-			if (params.taskIds !== undefined) {
-				const ids = dedupeTaskIds(params.taskIds);
+			if (batchParam !== undefined) {
+				const ids = dedupeTaskIds(batchParam);
 				if (ids.length === 0) {
 					return {
-						content: [{ type: "text", text: "worktree drop taskIds must contain at least one non-empty taskId." }],
+						content: [{ type: "text", text: "worktree drop ids must contain at least one non-empty id." }],
 						details: { ok: false, action: "drop" },
 						isError: true,
 					};
@@ -326,15 +331,15 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 				];
 				return {
 					content: [{ type: "text", text: lines.join("\n") }],
-					details: { ok: failed === 0, action: "drop", taskIds: ids, succeeded, failed, results },
+					details: { ok: failed === 0, action: "drop", ids, taskIds: ids, succeeded, failed, results },
 					isError: failed > 0,
 				};
 			}
 
-			const taskId = params.taskId?.trim();
+			const taskId = singleParam?.trim();
 			if (!taskId) {
 				return {
-					content: [{ type: "text", text: 'worktree drop requires taskId or taskIds (use action: "list" to see them first)' }],
+					content: [{ type: "text", text: 'worktree drop requires id or ids (use action: "list" to see them first)' }],
 					details: { ok: false, action: "drop" },
 					isError: true,
 				};
@@ -343,14 +348,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			if (wfOwned) {
 				return {
 					content: [{ type: "text", text: wfOwned }],
-					details: { ok: false, action: "drop", taskId },
+					details: { ok: false, action: "drop", id: taskId, taskId },
 					isError: true,
 				};
 			}
 			const result = await runtime.settleWorktree(taskId, "drop", { force: params.force === true });
 			return {
 				content: [{ type: "text", text: result.message }],
-				details: { ok: result.ok, action: "drop", taskId },
+				details: { ok: result.ok, action: "drop", id: taskId, taskId },
 				isError: !result.ok,
 			};
 		},

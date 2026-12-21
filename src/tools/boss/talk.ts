@@ -13,7 +13,7 @@ const parameters = Type.Object({
 		minLength: 1,
 		description: `Short message (<= ${TALK_MAX_CHARS} chars; no code/log dumps or politeness receipts)`,
 	}),
-	taskId: Type.Optional(Type.String({ description: "Context annotation wfId/taskId (never starts rework)" })),
+	wfId: Type.Optional(Type.String({ description: "Context annotation wfId (never starts rework)" })),
 	overrideManager: Type.Optional(Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" })),
 });
 
@@ -76,7 +76,9 @@ export function createTalkTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 				}
 			}
 			try {
-				const result = await runtime.sendTalk("boss", target, checked.text, params.taskId, signal);
+				const legacyTaskId = (params as { taskId?: string }).taskId;
+				const refId = params.wfId?.trim() || legacyTaskId?.trim() || undefined;
+				const result = await runtime.sendTalk("boss", target, checked.text, refId, signal);
 				if (!result.ok) {
 					return {
 						content: [{ type: "text", text: result.message }],

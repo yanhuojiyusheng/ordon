@@ -39,8 +39,8 @@ const managerParameters = Type.Object({
 		description:
 			"list=dept worktrees, show=diffs, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull superior baseline, drop=remove scratch/orphan, prune=clean stale",
 	}),
-	taskId: Type.Optional(Type.String({ description: "Single target id (show/merge/drop)" })),
-	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
+	id: Type.Optional(Type.String({ description: "Single target id: wf-*, dept-*, or scratch-* (show/merge/drop)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
 	detail: showDetailSchema,
 	files: showFilesSchema,
 	include: showIncludeSchema,
@@ -62,12 +62,12 @@ const workerParameters = Type.Object({
 	action: Type.Enum(["list", "show", "create", "drop"], {
 		description: "list=your worktrees, show=diffs, create=scratch worktree in own folder (max 2/task), drop=delete own scratch worktree",
 	}),
-	taskId: Type.Optional(
+	id: Type.Optional(
 		Type.String({
-			description: "Target worktree id (show/drop; create auto-binds single active write task)",
+			description: "Target worktree id: wf-* or scratch-* (show/drop; create auto-binds single active write task)",
 		}),
 	),
-	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop)" })),
+	ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop)" })),
 	detail: showDetailSchema,
 	files: showFilesSchema,
 	include: showIncludeSchema,
@@ -123,27 +123,31 @@ export function createMemberWorktreeTool(
 				) {
 					return refused('worktree files, include, offset, and limit are only supported with action: "show".');
 				}
-				if (params.taskId !== undefined && params.taskIds !== undefined) {
-					return refused("worktree cannot combine taskId and taskIds in the same call; pick one.");
+				const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
+				const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
+				const singleParam = params.id !== undefined ? params.id : legacySingle;
+				const batchParam = params.ids !== undefined ? params.ids : legacyBatch;
+				if (singleParam !== undefined && batchParam !== undefined) {
+					return refused("worktree cannot combine id and ids in the same call; pick one.");
 				}
-				if (action === "merge" && params.taskIds !== undefined) {
+				if (action === "merge" && batchParam !== undefined) {
 					return refused(
-						"worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
+						"worktree merge only accepts a single id (for sub-department branches); use finish_wf({ items, merge: true }) to batch-merge workflows.",
 					);
 				}
-				const taskId = params.taskId?.trim();
-				const taskIds = params.taskIds !== undefined ? cleanTaskIds(params.taskIds) : undefined;
+				const taskId = singleParam?.trim();
+				const taskIds = batchParam !== undefined ? cleanTaskIds(batchParam) : undefined;
 				if (taskIds !== undefined && taskIds.length === 0) {
-					return refused(`worktree ${action} taskIds must contain at least one non-empty taskId.`);
+					return refused(`worktree ${action} ids must contain at least one non-empty id.`);
 				}
 				if (action === "merge" && !taskId) {
-					return refused('worktree merge requires taskId (for sub-department branches; use finish_wf for wf-* pipelines)');
+					return refused('worktree merge requires id (for sub-department branches; use finish_wf for wf-* pipelines)');
 				}
 				if ((action === "show" || action === "drop") && !taskId && !taskIds) {
-					return refused(`worktree ${action} requires taskId or taskIds (use action: "list" to see the list of this department first)`);
+					return refused(`worktree ${action} requires id or ids (use action: "list" to see the list of this department first)`);
 				}
 				if (action === "show" && taskIds && (params.files !== undefined || params.offset !== undefined || params.limit !== undefined)) {
-					return refused("worktree show files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include.");
+					return refused("worktree show files, offset, and limit are only supported with single id (not batch ids); batch show supports detail and include.");
 				}
 				const showInclude = params.include as WorktreeFileCategory[] | undefined;
 				const requestId = nextRequestId("worktree");
@@ -192,8 +196,13 @@ export function createMemberWorktreeTool(
 		parameters: workerParameters,
 		async execute(_id, params) {
 			const action = params.action;
-			if (params.taskId !== undefined && params.taskIds !== undefined) {
-				return refused("worktree cannot combine taskId and taskIds in the same call; pick one.");
+			const rawParams = params as Record<string, unknown>;
+			const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
+			const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
+			const singleParam = params.id !== undefined ? params.id : legacySingle;
+			const batchParam = params.ids !== undefined ? params.ids : legacyBatch;
+			if (singleParam !== undefined && batchParam !== undefined) {
+				return refused("worktree cannot combine id and ids in the same call; pick one.");
 			}
 			if (
 				action !== "show" &&
@@ -201,18 +210,18 @@ export function createMemberWorktreeTool(
 			) {
 				return refused('worktree files, include, offset, and limit are only supported with action: "show".');
 			}
-			const taskId = params.taskId?.trim();
-			const taskIds = params.taskIds !== undefined ? cleanTaskIds(params.taskIds) : undefined;
+			const taskId = singleParam?.trim();
+			const taskIds = batchParam !== undefined ? cleanTaskIds(batchParam) : undefined;
 			const tag = params.tag?.trim();
 			const from = params.from?.trim();
 			if (taskIds !== undefined && taskIds.length === 0) {
-				return refused(`worktree ${action} taskIds must contain at least one non-empty taskId.`);
+				return refused(`worktree ${action} ids must contain at least one non-empty id.`);
 			}
 			if ((action === "show" || action === "drop") && !taskId && !taskIds) {
-				return refused(`worktree ${action} requires taskId or taskIds (use action: "list" to see your worktrees first)`);
+				return refused(`worktree ${action} requires id or ids (use action: "list" to see your worktrees first)`);
 			}
 			if (action === "show" && taskIds && (params.files !== undefined || params.offset !== undefined || params.limit !== undefined)) {
-				return refused("worktree show files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include.");
+				return refused("worktree show files, offset, and limit are only supported with single id (not batch ids); batch show supports detail and include.");
 			}
 			const showInclude = params.include as WorktreeFileCategory[] | undefined;
 			const requestId = nextRequestId("worktree");

@@ -904,7 +904,7 @@ check("Consistency: standing departments and the status-bar UI agree across READ
 	assert(!read("src/workflow/brief.ts").includes("</steward-map>") && !read("src/workflow/brief.ts").includes("extractFileOutlines"), "brief.ts must no longer auto-inject steward-map");
 	const bossTalk = read("src/tools/boss/talk.ts");
 	const memberTalk = read("src/tools/member/talk.ts");
-	assert(bossTalk.includes("taskId:") && memberTalk.includes("taskId:"), "the boss and member talk tools must accept an optional taskId");
+	assert(bossTalk.includes("wfId:") && memberTalk.includes("wfId:"), "the boss and member talk tools must accept an optional wfId");
 	assert(bossTalk.includes('exposure: "model-only"') && memberTalk.includes('exposure: "model-only"'), "the boss and member talk tools must be marked model-only");
 	assert(bossTalk.includes("blockedByDraft") && bossTalk.includes("TALK_MAX_CHARS") && memberTalk.includes("TALK_MAX_CHARS"), "the talk tools must carry the draft gate and the length guard");
 	assert(read("src/tools/boss/get-wf.ts").includes('params.section ?? "assigned"'), "boss get_wf must default to assigned");
@@ -1170,7 +1170,7 @@ check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required re
 	const waitSrc = read("src/tools/wait.ts");
 	assert(waitSrc.includes('role === "boss"') && waitSrc.includes('mode="all"'), "wait.ts must explain the tasks / mode=\"all\" relationship correctly for boss and member");
 	const bossPlan = read("src/tools/boss/plan.ts");
-	assert(/\btaskId:\s*Type\.Optional/.test(bossPlan), "boss/plan.ts must accept an optional taskId parameter");
+	assert(/\bwfId:\s*Type\.Optional/.test(bossPlan), "boss/plan.ts must accept an optional wfId parameter");
 });
 
 // Rule word-budget and historical-drift wording regression gate: prompts must not bloat again or bring retired wording back.

@@ -203,7 +203,11 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	}
 	expect(bossTools.get("get_wf")?.description.includes("tools.getWf"), "boss get_wf description should mention the codemode camelCase name tools.getWf").toBeTruthy();
 	const bossPlanTool = bossTools.get("plan");
-	expect("taskId" in bossPlanTool!.parameters!.properties, "boss plan should expose an optional taskId for multi-root tasks").toBeTruthy();
+	expect("wfId" in bossPlanTool!.parameters!.properties && !("taskId" in bossPlanTool!.parameters!.properties), "boss plan should expose an optional wfId for multi-root workflows").toBeTruthy();
+	expect("id" in bossTools.get("worktree")!.parameters!.properties && "ids" in bossTools.get("worktree")!.parameters!.properties && !("taskId" in bossTools.get("worktree")!.parameters!.properties), "boss worktree should expose id/ids instead of taskId/taskIds").toBeTruthy();
+	expect("wfId" in bossTools.get("talk")!.parameters!.properties && !("taskId" in bossTools.get("talk")!.parameters!.properties), "boss talk should expose wfId instead of taskId").toBeTruthy();
+	expect("wfId" in bossTools.get("note")!.parameters!.properties && !("taskId" in bossTools.get("note")!.parameters!.properties), "boss note should expose wfId instead of taskId").toBeTruthy();
+	expect("wfId" in bossTools.get("bg_task")!.parameters!.properties && !("taskId" in bossTools.get("bg_task")!.parameters!.properties), "boss bg_task should expose wfId instead of taskId").toBeTruthy();
 
 	const memberToolsList = createMemberTools(toolsForRole("manager"), 1, "manager", "docs", () => true, () => {});
 	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));

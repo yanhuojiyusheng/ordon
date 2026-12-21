@@ -174,9 +174,9 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		case "talk": {
 			const target = pick("target");
-			const taskId = pick("taskId");
+			const refId = pick("wfId", "taskId");
 			const body = pick("text", "task");
-			const head = [target ? `→ ${target}` : undefined, taskId ? `(${taskId})` : undefined].filter(Boolean).join(" ");
+			const head = [target ? `→ ${target}` : undefined, refId ? `(${refId})` : undefined].filter(Boolean).join(" ");
 			detail = [head || undefined, body].filter(Boolean).join(": ") || undefined;
 			break;
 		}
@@ -238,9 +238,9 @@ export function describeTool(tool: string, args: unknown): string {
 		}
 		case "worktree": {
 			const action = pick("action");
-			const taskId = pick("taskId");
+			const targetId = pick("id", "taskId");
 			const tag = pick("tag");
-			detail = [action, taskId, tag ? `#${tag}` : undefined].filter(Boolean).join(" ") || undefined;
+			detail = [action, targetId, tag ? `#${tag}` : undefined].filter(Boolean).join(" ") || undefined;
 			break;
 		}
 		case "board": {

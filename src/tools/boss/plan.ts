@@ -32,7 +32,7 @@ const parameters = Type.Object({
 			description: "One-line reason when restructuring or noting a key fact (no newlines)",
 		}),
 	),
-	taskId: Type.Optional(Type.String({ description: "Target root taskId when several roots are active" })),
+	wfId: Type.Optional(Type.String({ description: "Target root wfId when several roots are active" })),
 	steps: Type.Optional(
 		Type.Array(stepSchema, {
 			maxItems: PLAN_MAX_STEPS,
@@ -65,7 +65,14 @@ export function createPlanTool(
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);
 			setCardLang(runtime.config?.language);
-			const result = runtime.updatePlan("boss", params);
+			const legacyTaskId = (params as { taskId?: string }).taskId;
+			const targetId = params.wfId?.trim() || legacyTaskId?.trim() || undefined;
+			const result = runtime.updatePlan("boss", {
+				...(params.note !== undefined ? { note: params.note } : {}),
+				...(targetId ? { taskId: targetId } : {}),
+				...(params.steps !== undefined ? { steps: params.steps } : {}),
+				...(params.advance !== undefined ? { advance: params.advance } : {}),
+			});
 			if (!result.ok) {
 				return {
 					content: [{ type: "text", text: result.message }],

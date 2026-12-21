@@ -9,7 +9,7 @@ const parameters = Type.Object({
 		minLength: 1,
 		description: `Short message (<= ${TALK_MAX_CHARS} chars; no code/log dumps or politeness receipts)`,
 	}),
-	taskId: Type.Optional(Type.String({ description: "Context annotation wfId/taskId (never starts rework)" })),
+	wfId: Type.Optional(Type.String({ description: "Context annotation wfId/taskId (never starts rework)" })),
 });
 
 function talkDocsFor(role: string | undefined, department: string | undefined): {
@@ -62,7 +62,8 @@ export function createTalkTool(
 			const checked = validateTalkText(params.text);
 			if (!checked.ok) return refused(checked.message);
 			const text = checked.text;
-			const taskId = params.taskId?.trim() || undefined;
+			const legacyTaskId = (params as { taskId?: string }).taskId;
+			const refId = params.wfId?.trim() || legacyTaskId?.trim() || undefined;
 			const requestId = nextRequestId("talk");
 			return dispatchMemberRequest(
 				{
@@ -71,7 +72,7 @@ export function createTalkTool(
 					generation,
 					target,
 					text,
-					...(taskId ? { taskId } : {}),
+					...(refId ? { taskId: refId } : {}),
 				},
 				emit,
 				callHost,

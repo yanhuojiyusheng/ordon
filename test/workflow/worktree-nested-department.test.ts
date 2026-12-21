@@ -277,7 +277,7 @@ it("manager write permission and directory guard: owns write/edit, hard-blocks r
 
 			writeFileSync(join(deptWt.path, "hotfix.txt"), "mgr fix\n", "utf8");
 			const bossWtTool = createWorktreeTool(() => rt);
-			const merged = await bossWtTool.execute("boss-merge", { action: "merge", taskId: deptWt.taskId }, undefined, undefined, TOOL_CTX);
+			const merged = await bossWtTool.execute("boss-merge", { action: "merge", id: deptWt.taskId }, undefined, undefined, TOOL_CTX);
 			expect(!merged.isError, `before boss merges the department main branch it should release the manager binding and merge successfully: ${contentText(merged)}`).toBeTruthy();
 			expect(dirOps.some((d) => d.op === "release" && d.member === "m1" && d.expectedDir === deptWt.path), "boss should release m1's directory occupancy before merging").toBeTruthy();
 			expect(readFileSync(join(dir, "hotfix.txt"), "utf8").trim(), "the department worktree change should reach the root main branch").toBe("mgr fix");
@@ -393,9 +393,9 @@ it("worktree safe teardown entry: preflight precedes releasing resident members,
 			writeFileSync(join(iso.record.path, "child.txt"), "child\n", "utf8");
 			updateTasks(paths, () => [{ sessionId: "s", taskId: "t-child", target: "w1", text: "write the child feature", sender: "m1", generation: 1, acceptedAt: Date.now() }]);
 			dirOps.length = 0;
-			const inflight = await boss({ action: "merge", taskId: "t-child" });
+			const inflight = await boss({ action: "merge", id: "t-child" });
 			expect(inflight.isError && contentText(inflight).includes("not finished yet"), `an in-flight task should be refused: ${contentText(inflight)}`).toBeTruthy();
-			const inflightDrop = await boss({ action: "drop", taskId: "t-child" });
+			const inflightDrop = await boss({ action: "drop", id: "t-child" });
 			expect(inflightDrop.isError && contentText(inflightDrop).includes("not finished yet"), "dropping an in-flight task should be refused").toBeTruthy();
 			expect(dirOps.length === 0 && internals(rt).worktrees.isBound("w1"), `an in-flight worker's directory may not be released before the refusal: ${JSON.stringify(dirOps)}`).toBeTruthy();
 			updateTasks(paths, () => []);
@@ -403,7 +403,7 @@ it("worktree safe teardown entry: preflight precedes releasing resident members,
 
 			// 2) A subordinate dependency makes failure certain: refuse before releasing the manager
 			dirOps.length = 0;
-			const mergeDept = await boss({ action: "merge", taskId: deptWt.taskId });
+			const mergeDept = await boss({ action: "merge", id: deptWt.taskId });
 			expect(mergeDept.isError && contentText(mergeDept).includes("dependent worktree"), `the merge should be refused because of a dependent child: ${contentText(mergeDept)}`).toBeTruthy();
 			expect(!dirOps.some((d) => d.op === "release") && internals(rt).worktrees.isBound("m1"), `a failed preflight must not release the manager: ${JSON.stringify(dirOps)}`).toBeTruthy();
 
@@ -414,7 +414,7 @@ it("worktree safe teardown entry: preflight precedes releasing resident members,
 			// 4) Merge failure (the root main dir has uncommitted changes): the already released manager should be rebound into the department worktree automatically
 			writeFileSync(join(dir, "README.md"), "dirty\n", "utf8");
 			dirOps.length = 0;
-			const failedMerge = await boss({ action: "merge", taskId: deptWt.taskId });
+			const failedMerge = await boss({ action: "merge", id: deptWt.taskId });
 			expect(failedMerge.isError && contentText(failedMerge).includes("uncommitted changes"), `a dirty root directory should make the merge fail: ${contentText(failedMerge)}`).toBeTruthy();
 			expect(dirOps.some((d) => d.op === "release" && d.member === "m1") &&
 					dirOps.some((d) => d.op === "set" && d.member === "m1" && d.targetDir === deptWt.path) &&
@@ -422,7 +422,7 @@ it("worktree safe teardown entry: preflight precedes releasing resident members,
 
 			// 5) Merge succeeds after the cleanup: the department main branch is cleaned and the manager no longer resides there
 			writeFileSync(join(dir, "README.md"), "hello\n", "utf8");
-			const finalMerge = await boss({ action: "merge", taskId: deptWt.taskId });
+			const finalMerge = await boss({ action: "merge", id: deptWt.taskId });
 			expect(!finalMerge.isError && readFileSync(join(dir, "child.txt"), "utf8").trim() === "child", `after the cleanup it should merge level by level into the root main branch: ${contentText(finalMerge)}`).toBeTruthy();
 			expect(!rt.departmentWorktreeOf("研发部") && !internals(rt).worktrees.isBound("m1"), "after a successful merge the department main branch should be cleaned up and the manager no longer resident").toBeTruthy();
 		} finally {
