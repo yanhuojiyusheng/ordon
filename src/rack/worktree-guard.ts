@@ -4044,6 +4044,8 @@ function tokensMutateForeignFiles(
 			)
 		);
 	}
+	if (cmd === "fd") return hasFdExecOption(resolvedRest);
+	if (cmd === "rg") return hasRgCommandExecutionOption(resolvedRest);
 	if (cmd === "find") {
 		return findMutatesForeignPath(
 			resolvedRest,
@@ -5558,6 +5560,30 @@ function parseUnzipArgs(rest: string[]): { listOnly: boolean; dirTargets: string
 	return { listOnly: readOnly, dirTargets };
 }
 
+const FD_DANGEROUS_LONG_OPTIONS = ["--exec", "--exec-batch"] as const;
+const RG_DANGEROUS_LONG_OPTIONS = ["--pre", "--pre-glob", "--hostname-bin"] as const;
+
+/** `fd -x/-X`/`--exec*` run arbitrary commands, so any spelling (including attached short clusters and GNU long-option prefixes) is unsafe. */
+function hasFdExecOption(args: readonly string[]): boolean {
+	return args.some((arg) => {
+		if (!arg.startsWith("-") || arg === "-") return false;
+		if (arg.startsWith("--")) {
+			const name = arg.split("=")[0] ?? arg;
+			return name.length >= 4 && FD_DANGEROUS_LONG_OPTIONS.some((option) => option.startsWith(name));
+		}
+		return arg.slice(1).includes("x") || arg.slice(1).includes("X");
+	});
+}
+
+/** `rg --pre*`/`--hostname-bin*` execute an external command (including `=value` and GNU long-option prefixes). */
+function hasRgCommandExecutionOption(args: readonly string[]): boolean {
+	return args.some((arg) => {
+		if (!arg.startsWith("--")) return false;
+		const name = arg.split("=")[0] ?? arg;
+		return name.length >= 4 && RG_DANGEROUS_LONG_OPTIONS.some((option) => option.startsWith(name));
+	});
+}
+
 const FIND_WRITE_ACTIONS = new Set([
 	"-delete",
 	"-exec",
@@ -6493,6 +6519,8 @@ function isForeignCwdReadOnlyCmd(
 	if (cmd === "tree") {
 		return simpleOutputOptionTargets(rest, undefined, undefined, TREE_OPTION_SPEC).length === 0;
 	}
+	if (cmd === "fd" && hasFdExecOption(rest)) return false;
+	if (cmd === "rg" && hasRgCommandExecutionOption(rest)) return false;
 	if (CROSS_WT_FOREIGN_CWD_SAFE_HEADS.has(cmd)) return true;
 	if (cmd === "sed") {
 		const parsed = parseSedPerlArgs("sed", rest);

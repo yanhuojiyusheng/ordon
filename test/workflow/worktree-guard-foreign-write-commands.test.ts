@@ -1576,3 +1576,61 @@ describe("worktree-guard: shell -c payload command substitutions", () => {
 		}
 	});
 });
+
+describe("worktree-guard: fd/rg command-execution options", () => {
+	it("blocks fd exec and rg pre/hostname-bin spellings while keeping read-only forms allowed", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`cd "${repo}" && fd . -x rm`,
+			`cd "${repo}" && fd . -X rm`,
+			`fd -t f . "${repo}" -x rm`,
+			`fd -t f . "${repo}" -tx rm`,
+			`fd -t f . "${repo}" -xrm`,
+			`fd -t f . "${repo}" --exec rm`,
+			`fd -t f . "${repo}" --exec=rm`,
+			`fd -t f . "${repo}" --exec-batch rm`,
+			`fd -t f . "${repo}" --exec-batch=rm`,
+			`fd -t f . "${repo}" --exe rm`,
+			`fd -t f . "${repo}" --exec-b rm`,
+			`cd "${repo}" && fd --exec-batch rm`,
+			"fd --exec-batch rm",
+			`rg --pre rm foo "${repo}/src/a.ts"`,
+			`rg --pre=rm foo "${repo}/src/a.ts"`,
+			`rg --pre-glob '*.ts' foo "${repo}/src"`,
+			`rg --pre-glob=*.ts foo "${repo}/src"`,
+			`rg --pre-g '*.ts' foo "${repo}/src"`,
+			`rg --hostname-bin 'rm a.ts' foo "${repo}/src"`,
+			`rg --hostname-bin='rm a.ts' foo "${repo}/src"`,
+			`rg --hostname-b 'rm a.ts' foo "${repo}/src"`,
+			`cd "${repo}" && rg --hostname-bin 'rm a.ts' foo`,
+			"rg --hostname-bin 'rm a.ts' foo",
+			"cd $UNKNOWN && fd . -x rm",
+			"cd $UNKNOWN && rg --pre rm foo",
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected fd/rg execution option block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`fd -t f . "${repo}"`,
+			`fd --exclude '*.ts' . "${repo}"`,
+			`fd --exact-depth 1 . "${repo}"`,
+			`cd "${repo}" && fd`,
+			`cd "${repo}" && fd -t f .`,
+			`rg foo "${repo}/src"`,
+			`rg --pretty foo "${repo}/src"`,
+			`cd "${repo}" && rg foo`,
+			`cd "${repo}" && rg --glob '*.ts' foo`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected read-only fd/rg command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
