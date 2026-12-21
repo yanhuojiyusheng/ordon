@@ -32,7 +32,18 @@ const BILI_TOOL_NAMES = new Set([
 ]);
 const BILI_FOLD_TOOLS = new Set(["compress", "absorb", "acp_retire", "acp_rewrite"]);
 const ACP_MARKER_RE = /^(?:📦|🫧|🗄\uFE0F?|✂\uFE0F?)[ \t]?\[ACP\](?!.*FAILED)/mu;
-const SAFE_META_TOOLS = new Set(["talk", "create_task", "note", "report", "finish_task"]);
+const SAFE_META_TOOLS = new Set([
+	"talk",
+	"create_wf",
+	"update_wf",
+	"finish_wf",
+	"create_task",
+	"rework_task",
+	"note",
+	"deliver",
+	"report",
+	"finish_task",
+]);
 
 const PROMPT_DROP_MIN_PEAK = 8_000;
 const PROMPT_DROP_MIN_DELTA = 4_000;
@@ -214,12 +225,40 @@ function extractAction(message) {
 					const argsObj = asObj(rawArgs);
 					if (argsObj) {
 						const target = shortMeta(argsObj.target);
-						if (target && (name === "talk" || name === "create_task" || name === "note")) {
+						if (target && (name === "talk" || name === "create_wf" || name === "create_task" || name === "note")) {
 							entry.target = target;
 						}
-						const taskId = shortMeta(argsObj.taskId);
-						if (taskId && (name === "report" || name === "finish_task" || name === "talk")) {
+						// v3 workflows pass `wfId` while v1 tasks pass `taskId`; accept either like the live extractor.
+						const taskId = shortMeta(argsObj.wfId ?? argsObj.taskId);
+						if (
+							taskId &&
+							(name === "deliver" ||
+								name === "report" ||
+								name === "finish_wf" ||
+								name === "update_wf" ||
+								name === "create_wf" ||
+								name === "finish_task" ||
+								name === "rework_task" ||
+								name === "talk")
+						) {
 							entry.taskId = taskId;
+						} else if (name === "finish_wf" && Array.isArray(argsObj.items)) {
+							const ids = argsObj.items
+								.map((item) => {
+									const rec = asObj(item);
+									return rec && typeof rec.wfId === "string" ? rec.wfId.trim() : "";
+								})
+								.filter(Boolean);
+							if (ids.length > 0) entry.taskId = shortMeta(ids.join(","));
+						} else if (
+							(name === "finish_wf" && Array.isArray(argsObj.wfIds)) ||
+							(name === "finish_task" && Array.isArray(argsObj.taskIds))
+						) {
+							const rawIds = name === "finish_wf" ? argsObj.wfIds : argsObj.taskIds;
+							const ids = rawIds
+								.filter((v) => typeof v === "string" && v.trim().length > 0)
+								.map((v) => v.trim());
+							if (ids.length > 0) entry.taskId = shortMeta(ids.join(","));
 						}
 						if (name === "report") {
 							const rk = shortMeta(argsObj.kind, 24);
@@ -1026,7 +1065,7 @@ function summarize(records, topN = 10, meta = {}) {
 
 				let edgeTarget;
 				let edgeKind = tc.name;
-				if ((tc.name === "talk" || tc.name === "create_task" || tc.name === "note") && tc.target) {
+				if ((tc.name === "talk" || tc.name === "create_wf" || tc.name === "create_task" || tc.name === "note") && tc.target) {
 					edgeTarget = tc.target;
 				} else if (tc.name === "deliver") {
 					edgeTarget = r.agent.department && r.agent.role !== "manager" ? "dept-up" : "boss";
