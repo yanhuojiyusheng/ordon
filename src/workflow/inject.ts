@@ -585,20 +585,20 @@ function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
 
 /**
  * Fingerprint of the fields of one task that are "really visible" in the block, in one-to-one correspondence with what `formatMemberTasks` renders:
- * - Current renders the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_wf` pointer);
- * - Next renders only the title or the first line of the goal (120 characters);
- * - the rest leave only a count/omission line - body, title, parent id and parent title do not appear at all.
+ * - Current renders `from=<assignerLabel>`, the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_wf` pointer);
+ * - Next renders `from=<assignerLabel>` plus the title or the first line of the goal (120 characters);
+ * - the rest leave only a count/omission line - body, title, parent id, assigner label and parent title do not appear at all.
  */
 function renderedTaskSignature(
 	t: MemberTaskEntry,
 	slots: ReturnType<typeof taskRenderSlots>,
 ): string {
 	if (t === slots.current) {
-		return `${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${visibleBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
+		return `${t.assignerLabel}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${visibleBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
 	}
 	if (t === slots.next) {
 		const summary = t.title ? t.title : oneLine(resolveTaskGoal(t), NEXT_TASK_LINE_MAX);
-		return shortHash(sanitizeSectionPayload(summary));
+		return shortHash(sanitizeSectionPayload(`from=${t.assignerLabel}|${summary}`));
 	}
 	return "";
 }
@@ -1051,8 +1051,12 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 	].join("|");
 	const taskScopeEntries: Record<string, string> = {};
 	for (const t of actionableTasks) {
+		// `assignerLabel` rides on every actionable task (Current/Next render `from=<assignerLabel>`): a manager hand-over
+		// rewrites it and must break the pure-task-drain fingerprint so the frozen block re-anchors; keeping it slot-independent
+		// also preserves the drain exception when a sibling task promotes from the omitted list into the Next/Current slot.
 		taskScopeEntries[t.taskId] = [
 			t.state,
+			t.assignerLabel,
 			shortHash(t.text),
 			shortHash(t.lastReworkText ?? ""),
 			shortHash(t.notes?.join("\n") ?? ""),
