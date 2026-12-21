@@ -8,6 +8,7 @@ import {
 	formatBoardWriteNote,
 	hasBoardWriteArgs,
 } from "../../workflow/board-edit.js";
+import { withBoardLock } from "../../team/team.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 
 const parameters = Type.Object({
@@ -88,15 +89,20 @@ export function createBoardTool(getRuntime: (ctx: ExtensionContext) => StewardRu
 			}
 			// Root board writes land under `.pi/steward/` (not repository source) and `boss.md` instructs Boss to seed
 			// goals/boundaries on the root board right after `create_task({ target: "boss" })`, even before first `hire`.
-			const applied = applyBoardMutation(runtime.readBoard(), params);
-			if (!applied.ok) {
+			// The read-modify-write runs inside one cross-process board lock so two concurrent prepends never lose an entry.
+			const outcome = withBoardLock(runtime.paths, () => {
+				const applied = applyBoardMutation(runtime.readBoard(), params);
+				if (!applied.ok) return { ok: false as const, applied };
+				return { ok: true as const, applied, path: runtime.writeBoard(applied.next) };
+			});
+			if (!outcome.ok) {
 				return {
-					content: [{ type: "text", text: applied.message }],
+					content: [{ type: "text", text: outcome.applied.message }],
 					details: { ok: false },
 					isError: true,
 				};
 			}
-			const path = runtime.writeBoard(applied.next);
+			const { applied, path } = outcome;
 			return {
 				content: [{ type: "text", text: `Wrote ${path} ${formatBoardWriteNote(applied.next.length)}` }],
 				details: { path, mode: applied.mode, length: applied.next.length },

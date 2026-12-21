@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import type { MemberRpcPayload, MemberRpcReply } from "../../rack/rack-protocol.js";
 import { authorize, locate } from "../../team/authz.js";
+import { withBoardLock } from "../../team/team.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
@@ -295,11 +296,16 @@ function executeMemberBoard(
 		return { ok: false, text: verdict.reason ?? "board refused" };
 	}
 	if (isWrite) {
-		const applied = applyBoardMutation(host.readDepartmentBoard(targetDept), event);
-		if (!applied.ok) {
-			return { ok: false, text: applied.message };
+		// Read, mutate and write under one cross-process board lock so interleaved prepends/edits never overwrite each other.
+		const outcome = withBoardLock(host.paths, () => {
+			const applied = applyBoardMutation(host.readDepartmentBoard(targetDept), event);
+			if (!applied.ok) return { ok: false as const, applied };
+			return { ok: true as const, applied, path: host.writeDepartmentBoard(targetDept, applied.next) };
+		});
+		if (!outcome.ok) {
+			return { ok: false, text: outcome.applied.message };
 		}
-		const path = host.writeDepartmentBoard(targetDept, applied.next);
+		const { applied, path } = outcome;
 		return {
 			ok: true,
 			text: `Updated the "${targetDept}" department board (${path}) ${formatBoardWriteNote(applied.next.length)}; members of this department and direct sub-department managers were notified.`,

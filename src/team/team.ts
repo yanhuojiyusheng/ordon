@@ -1,7 +1,7 @@
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
-import { withStateLock } from "../project/lock.js";
+import { type NotPromise, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture } from "./department.js";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
@@ -1728,6 +1728,14 @@ function renderBoardRead(result: BoardReadResult): string {
 	return result.warning ? result.warning : result.text;
 }
 
+/** Cross-process lock file serializing every layered board read-modify-write transaction (root board and all department boards). */
+export const BOARD_LOCK_FILE = "boards.sqlite";
+
+/** Run a synchronous board read-modify-write transaction under the cross-process board lock (re-entrant for nested board writes). */
+export function withBoardLock<T>(paths: Pick<StewardPaths, "locks">, run: () => T & NotPromise<T>): T {
+	return withPathLock<unknown>(paths, BOARD_LOCK_FILE, () => run()) as T;
+}
+
 /** Read the shared blackboard; an empty string when it is missing or the path is taken by a FIFO/dangling symlink. */
 export function readBoard(paths: StewardPaths): string {
 	return renderBoardRead(readTextIfRegularFile(boardFile(paths)));
@@ -1738,7 +1746,9 @@ export function writeBoard(paths: StewardPaths, content: string): string {
 	const file = boardFile(paths);
 	// Same-directory temporary file + rename: the injected block reads the blackboard every turn, and a truncating write would hand readers half a file.
 	// Boards are a persisted state file: every write goes through M13 redaction so credentials never hit disk.
-	writeTextAtomic(file, redactCommandSecrets(content));
+	withBoardLock(paths, () => {
+		writeTextAtomic(file, redactCommandSecrets(content));
+	});
 	return file;
 }
 
@@ -1755,9 +1765,11 @@ export function readDepartmentBoard(paths: Pick<StewardPaths, "boards">, departm
 }
 
 /** Atomically write a department board (used by that department's manager). */
-export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards">, department: string, content: string): string {
+export function writeDepartmentBoard(paths: Pick<StewardPaths, "boards" | "locks">, department: string, content: string): string {
 	const file = departmentBoardFile(paths, department);
-	writeTextAtomic(file, redactCommandSecrets(content));
+	withBoardLock(paths, () => {
+		writeTextAtomic(file, redactCommandSecrets(content));
+	});
 	return file;
 }
 
