@@ -585,16 +585,16 @@ function taskRenderSlots(tasks: readonly MemberTaskEntry[]): {
 
 /**
  * Fingerprint of the fields of one task that are "really visible" in the block, in one-to-one correspondence with what `formatMemberTasks` renders:
- * - Current renders `from=<assignerLabel>`, the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_wf` pointer);
- * - Next renders `from=<assignerLabel>` plus the title or the first line of the goal (120 characters);
- * - the rest leave only a count/omission line - body, title, parent id, assigner label and parent title do not appear at all.
+ * - Current renders `from=<assignerLabel>`, `worktree=<worktreeBranch>`, the title, the parent task id, the body (the truncation hint carries "N characters total") and the latest rework demand (whose hint carries no count, only "truncated" + a `get_wf` pointer);
+ * - Next renders `from=<assignerLabel>` plus the title or the first line of the goal (120 characters) - no worktree branch;
+ * - the rest leave only a count/omission line - body, title, parent id, assigner label, worktree branch and parent title do not appear at all.
  */
 function renderedTaskSignature(
 	t: MemberTaskEntry,
 	slots: ReturnType<typeof taskRenderSlots>,
 ): string {
 	if (t === slots.current) {
-		return `${t.assignerLabel}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${visibleBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
+		return `${t.assignerLabel}:${t.worktreeBranch ?? ""}:${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${visibleBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
 	}
 	if (t === slots.next) {
 		const summary = t.title ? t.title : oneLine(resolveTaskGoal(t), NEXT_TASK_LINE_MAX);
