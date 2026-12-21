@@ -742,6 +742,9 @@ export class StewardRuntime {
 		this.tracker.hydrate();
 		this.tracker.start();
 		if (expireRecalls(this.team).length > 0) this.save();
+		// Expired department recalls archive their members above; drop the matching handover inboxes now (and heal any
+		// crash window where the roster was persisted but the inbox cleanup was not).
+		this.roster.cleanupOrphanedHandovers();
 		for (const member of Object.values(this.team.members)) {
 			this.wire(member);
 			this.refreshMemberPlanStatus(member.name);

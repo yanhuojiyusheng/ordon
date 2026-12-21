@@ -38,6 +38,8 @@ import { isUserDirectDispatch } from "./user-origin.js";
 import {
 	acknowledgeHandover,
 	backlog as handoverBacklog,
+	clearDepartmentHandover,
+	clearOrphanedDepartmentHandovers,
 	departmentOfVacated,
 	loadHandover,
 	push as pushHandover,
@@ -292,6 +294,7 @@ export class RosterController {
 			let deptParent: string | undefined;
 			let deptTemporary = false;
 			const movedNames: string[] = [];
+			let revivedDissolvedDepartment = false;
 			const vacatedDepartments: Array<{ department: string; manager: string }> = [];
 			const transferredToNew: Array<{
 				taskId: string;
@@ -359,6 +362,7 @@ export class RosterController {
 					if (managerOldDept && managerOldDept.manager === resolvedManager.name) {
 						vacatedDepartments.push({ department: managerOldDept.name, manager: resolvedManager.name });
 					}
+					revivedDissolvedDepartment = Boolean(disk.dissolvedDep && Object.hasOwn(disk.dissolvedDep, name.trim()));
 					const dept = createDepartmentEntry(disk, paths, {
 						name,
 						manager: resolvedManager.name,
@@ -397,6 +401,14 @@ export class RosterController {
 			// Department created and persisted: migrate the usage buckets of the new manager and moved members that are still running (or reported and awaiting settlement) to the new department, so metrics.jsonl does not record the old affiliation.
 			for (const affectedName of affected) {
 				this.host.usageTracker.reassignDepartment(affectedName, this.host.team.members[affectedName]?.department ?? "");
+			}
+			// A same-name department rebuilt over a dissolved one must never inherit the old department's handover inbox.
+			if (revivedDissolvedDepartment) {
+				try {
+					clearDepartmentHandover(paths, deptName);
+				} catch {
+					// Best-effort cleanup; the periodic/startup orphan sweep retries it.
+				}
 			}
 			// Buffered receipts of the old assigner corresponding to the transferred tasks go into the new department's handover book; old wait barriers are settled so they do not idle forever on handed-over tasks.
 			const drainedTransferred = this.drainTransferredFollowUpsAndBarriers(deptName, transferredToNew, actor);
@@ -1996,7 +2008,23 @@ export class RosterController {
 		message: string;
 		messageZh?: string;
 	}> {
-		return recallForHost(this.host, this.recallHooks(), target, options);
+		return recallForHost(this.host, this.recallHooks(), target, options).then((result) => {
+			// A recall attempt may archive overdue department recalls; clean their stale handover inboxes right away.
+			this.cleanupOrphanedHandovers();
+			return result;
+		});
+	}
+
+	/** Remove handover inboxes whose dissolved department's recall window has passed and that no live department/recall references. */
+	cleanupOrphanedHandovers(): string[] {
+		try {
+			const removed = clearOrphanedDepartmentHandovers(this.host.paths);
+			if (removed.length > 0) this.host.onChange();
+			return removed;
+		} catch (error) {
+			this.host.onWarning(`failed to clean archived department handover inboxes: ${(error as Error).message}`);
+			return [];
+		}
 	}
 
 	private temporaryReleaseHooks(): TemporaryReleaseHooks {

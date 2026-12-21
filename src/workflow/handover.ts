@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { StewardPaths } from "../project/paths.js";
 import { assertSafeName } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
-import { writeJsonAtomic } from "../team/team.js";
+import { loadTeam, writeJsonAtomic } from "../team/team.js";
 import { readRegularFileDetailedSync } from "./safe-read-file.js";
 import type { NotificationGuard } from "./wait-barrier.js";
 
@@ -266,6 +266,43 @@ export function clearDepartmentHandover(paths: StewardPaths, department: string)
 		if (!Object.hasOwn(book.departments, cleanDept)) return;
 		delete book.departments[cleanDept];
 		save(paths, book);
+	});
+}
+
+/**
+ * Drop handover inboxes of departments that can never be delivered again: the name is marked dissolved in the fresh
+ * roster, no live department holds it, and no live recall snapshot still references it (a department on temporary leave
+ * keeps its inbox for the recall window, so a recall can still hand those messages to the returning manager).
+ *
+ * Roster and handover book are read under the same state lock, so a concurrent department create/recall is serialized
+ * against the sweep, and re-running it after a crash between expiry persistence and cleanup converges (idempotent).
+ */
+export function clearOrphanedDepartmentHandovers(paths: StewardPaths): string[] {
+	return withStateLock(paths, () => {
+		const team = loadTeam(paths);
+		const book = loadHandover(paths);
+		const liveDepartments = new Set(team.departments.map((dept) => normalizeDepartmentKey(dept.name)));
+		const recalledDepartments = new Set(
+			(team.recalls ?? [])
+				.map((entry) => normalizeDepartmentKey(entry.member.department ?? ""))
+				.filter((name) => name.length > 0),
+		);
+		const dissolved = new Set(
+			Object.keys(team.dissolvedDep ?? {})
+				.map((name) => normalizeDepartmentKey(name))
+				.filter((name) => name.length > 0),
+		);
+		const removed: string[] = [];
+		for (const key of Object.keys(book.departments)) {
+			const department = normalizeDepartmentKey(key);
+			if (!department) continue;
+			if (liveDepartments.has(department) || recalledDepartments.has(department)) continue;
+			if (!dissolved.has(department)) continue;
+			delete book.departments[key];
+			removed.push(department);
+		}
+		if (removed.length > 0) save(paths, book);
+		return removed;
 	});
 }
 
