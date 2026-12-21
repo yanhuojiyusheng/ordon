@@ -697,6 +697,11 @@ describe("unified v3 workflow engine E2E", () => {
 		const wtPath = h.rt.worktreeOf(wfId)!.path;
 
 		// 1) Write workflow-scoped note with wfId while running (including a secret that must be M13-redacted)
+		//    Typo/off-duty target must fail closed instead of silently writing an unread key into wf.notes.
+		expect(() => h.rt.prependNotes("typo-ghost", "should fail", "boss", wfId)).toThrow(/Unknown or off-duty member/);
+		expect(() => h.rt.writeNotes("typo-ghost", "should fail", wfId)).toThrow(/Unknown or off-duty member/);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]?.notes?.["typo-ghost"]).toBeUndefined();
+
 		const dest1 = h.rt.prependNotes("w1", "Keep API backwards-compatible token=ghp_1234567890abcdef1234567890abcdef1234", "boss", wfId);
 		expect(dest1).toBe(`wf:${wfId}`);
 		const ctxRound1 = h.rt.memberContextOf("w1")!.state;

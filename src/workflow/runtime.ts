@@ -4779,6 +4779,9 @@ export class StewardRuntime {
 	): { kind: "wf"; id: string } {
 		const cleanWfId = wfId.trim();
 		if (!cleanWfId) throw new Error("wfId cannot be empty");
+		if (!this.team.members[targetName]) {
+			throw new Error(`Unknown or off-duty member "${targetName}" (workflow notes can only target seated team members)`);
+		}
 		const safeText = redactCommandSecrets(text);
 		mutateWorkflowLedger(this.paths, (ledger, markDirty) => {
 			const wf = ownWorkflow(ledger, cleanWfId);
