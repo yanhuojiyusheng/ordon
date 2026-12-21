@@ -30,7 +30,6 @@ const READ_ONLY_COMMANDS = new Set([
 	"grep", "rg", "ag", "fd", "find", "which", "whereis", "type",
 	"git",
 	"echo", "printf", "date", "whoami", "uname", "printenv",
-	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
 	"pnpm", "npm", "yarn", "tsc", "jq", "yq",
 ]);
 

@@ -145,11 +145,12 @@ it("blocks bash array-subscript arithmetic builtins that can execute single-quot
 		"[[ -f src/a.ts ]]",
 		"read -r line",
 		"export FOO=bar",
+		"export LD_PRELOAD=/evil.so",
 		"local x=1",
 		"unset FOO",
 		"let i=i+1",
 	]) {
-		expect(isReadOnlyCommand(command), `must allow safe builtin: ${command}`).toBe(true);
+		expect(isReadOnlyCommand(command), `mutating/shell builtins must stay outside READ_ONLY_COMMANDS: ${command}`).toBe(false);
 	}
 	for (const command of [
 		"let 'a[$(id>/tmp/steward-pwn)]'",
