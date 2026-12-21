@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
-import { clipText, redactCommandSecrets } from "./report.ts";
+import { clipText, readRegularFileDetailedSync, readRegularFileSync, redactCommandSecrets } from "./report.ts";
 
 /** Hard character cap on the rendered Markdown body of a deliverable (excluding framework metadata header). */
 export const DELIVERABLE_MAX_CHARS = 8_000;
@@ -533,13 +533,11 @@ export function renderDeliverableDocument(fields: DeliverableFields, meta: Deliv
  * a bare path pointer: the boss must not have to open a file to learn what was submitted. Secrets are re-redacted on read, and an unreadable file
  * yields `undefined` so the caller can say so honestly rather than pretend the body survived. */
 export function readDeliverableDocumentBody(filePath: string, maxChars = 4_000): string | undefined {
-	try {
-		const safe = redactCommandSecrets(readFileSync(filePath, "utf8")).trim();
-		if (!safe) return undefined;
-		return safe.length <= maxChars ? safe : `${clipText(safe, maxChars)}\n(full text: the committed deliverable file)`;
-	} catch {
-		return undefined;
-	}
+	const raw = readRegularFileSync(filePath);
+	if (raw === undefined) return undefined;
+	const safe = redactCommandSecrets(raw).trim();
+	if (!safe) return undefined;
+	return safe.length <= maxChars ? safe : `${clipText(safe, maxChars)}\n(full text: the committed deliverable file)`;
 }
 
 /** Escape regex metacharacters in a taskId when matching `<taskId>.v<N>.md`. */
@@ -585,21 +583,17 @@ export function deliverableDigest(fields: DeliverableFields, body: string): stri
 
 /** SHA-256 of the whole persisted document: detects a file rewritten in place, which keeps the embedded digest line intact. */
 export function deliverableFileHash(filePath: string): string | undefined {
-	try {
-		return createHash("sha256").update(readFileSync(filePath)).digest("hex");
-	} catch {
-		return undefined;
-	}
+	const result = readRegularFileDetailedSync(filePath);
+	if (!result.ok) return undefined;
+	return createHash("sha256").update(result.bytes).digest("hex");
 }
 
 /** The content digest embedded in a deliverable document (`- Digest: <hex>`); files written by earlier steward versions carry none. */
 export function deliverableFileDigest(filePath: string): string | undefined {
-	try {
-		const match = /^- Digest: ([0-9a-f]{64})$/m.exec(readFileSync(filePath, "utf8"));
-		return match?.[1];
-	} catch {
-		return undefined;
-	}
+	const text = readRegularFileSync(filePath);
+	if (text === undefined) return undefined;
+	const match = /^- Digest: ([0-9a-f]{64})$/m.exec(text);
+	return match?.[1];
 }
 
 export type DeliverableFileCheck = { ok: true; digest?: string; fileHash?: string } | { ok: false; reason: string };

@@ -19,7 +19,7 @@
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { posix } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import {
@@ -28,7 +28,7 @@ import {
 	EXPLORER_RESET_TYPE,
 	EXPLORER_SEED_TYPE,
 } from "../rack/rack-protocol.ts";
-import { clipText, redactCommandSecrets } from "./report.ts";
+import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.ts";
 
 /** Message type of the inherited-knowledge seed written into a new member's JSONL. */
 export const CLONE_SEED_TYPE = "steward-clone-seed";
@@ -143,13 +143,9 @@ export function scrubInjectedText(raw: string): string {
 
 /** Read all parseable entries from an on-disk JSONL; missing files and bad lines are tolerated and skipped. */
 export function parseSessionJsonlEntries(filePath: string): unknown[] {
-	if (!filePath || !existsSync(filePath)) return [];
-	let raw: string;
-	try {
-		raw = readFileSync(filePath, "utf8");
-	} catch {
-		return [];
-	}
+	if (!filePath) return [];
+	const raw = readRegularFileSync(filePath);
+	if (raw === undefined) return [];
 	const entries: unknown[] = [];
 	for (const line of raw.split(/\r?\n/)) {
 		const trimmed = line.trim();
@@ -897,8 +893,8 @@ export function distillRoleSwitchSessionFile(
 	meta: CloneSeedMeta,
 	options?: { inlineTokenLimit?: number; summaryInputTokenCap?: number },
 ): ExtractedCloneKnowledge | undefined {
-	if (!sessionFile || !existsSync(sessionFile)) return undefined;
-	const raw = readFileSync(sessionFile, "utf8");
+	const raw = sessionFile ? readRegularFileSync(sessionFile) : undefined;
+	if (raw === undefined) return undefined;
 	const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 	const entries = parseSessionJsonlEntries(sessionFile);
 	const nonHeaders = entries.filter((entry) => asRecord(entry)?.type !== "session");
@@ -975,8 +971,8 @@ export function distillRoleSwitchSessionFile(
  * conversation history from the active branch while preserving 100% of historical billing/usage entries.
  */
 export function resetSessionFileFresh(sessionFile: string, reason?: string): { reset: boolean } {
-	if (!sessionFile || !existsSync(sessionFile)) return { reset: false };
-	const raw = readFileSync(sessionFile, "utf8");
+	const raw = sessionFile ? readRegularFileSync(sessionFile) : undefined;
+	if (raw === undefined) return { reset: false };
 	const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 	const entries = parseSessionJsonlEntries(sessionFile);
 	const nonHeaders = entries.filter((entry) => asRecord(entry)?.type !== "session");
@@ -1012,8 +1008,8 @@ export function distillSessionFileForContextMode(
 	meta: CloneSeedMeta,
 	options?: { inlineTokenLimit?: number; summaryInputTokenCap?: number; reason?: string },
 ): ExtractedCloneKnowledge | undefined {
-	if (!sessionFile || !existsSync(sessionFile)) return undefined;
-	const raw = readFileSync(sessionFile, "utf8");
+	const raw = sessionFile ? readRegularFileSync(sessionFile) : undefined;
+	if (raw === undefined) return undefined;
 	const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 	const entries = parseSessionJsonlEntries(sessionFile);
 	const nonHeaders = entries.filter((entry) => asRecord(entry)?.type !== "session");
@@ -1160,7 +1156,7 @@ export function finalizeCloneSeedSessionFile(
 	const now = new Date().toISOString();
 
 	if (options.preserveHistory) {
-		const raw = existsSync(sessionFile) ? readFileSync(sessionFile, "utf8") : "";
+		const raw = readRegularFileSync(sessionFile) ?? "";
 		const existingLines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 		const seedEntry = {
 			type: "custom_message",

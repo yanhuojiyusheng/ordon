@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertSafeName, type StewardPaths } from "../project/paths.js";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import type { Member } from "../team/types.js";
 import { clipText, redactCommandSecrets } from "./report.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 
 /**
  * Archive of suspensions (dismissal / department dissolution).
@@ -103,12 +104,8 @@ export function takeDepartmentBoardSnapshot(
 	const name = department.trim();
 	if (!name) return undefined;
 	const file = departmentBoardSnapshotFile(paths, name);
-	let raw: string;
-	try {
-		raw = readFileSync(file, "utf8");
-	} catch {
-		return undefined;
-	}
+	const raw = readRegularFileSync(file);
+	if (raw === undefined) return undefined;
 	try {
 		rmSync(file, { force: true });
 	} catch {
@@ -146,24 +143,22 @@ export function removeDepartmentBoardSnapshot(paths: Pick<StewardPaths, "archive
  * (the archive is meant to be read by people).
  */
 export function readReportDigest(path: string): { status?: string; result?: string } {
-	try {
-		// Redact the whole report before extracting and clipping the digest window: a quoted credential whose closing
-		// quote lies past the 400-char budget would otherwise be skipped by the quoted-value parser and leak a
-		// plaintext prefix into the archive.
-		const text = redactCommandSecrets(readFileSync(path, "utf8"));
-		const status = /^- status: (.+)$/m.exec(text)?.[1]?.trim();
-		const result = /## Result\n([\s\S]{0,400})/.exec(text)?.[1]?.trim();
-		if (status || result) {
-			return { ...(status ? { status } : {}), ...(result ? { result } : {}) };
-		}
-		if (/^# Deliverable:\s+/m.test(text)) {
-			const summary = /## Summary\r?\n+([\s\S]{0,400})/.exec(text)?.[1]?.split(/\r?\n## /)[0]?.trim();
-			return { status: "done", ...(summary ? { result: summary } : {}) };
-		}
-		return {};
-	} catch {
-		return {};
+	const raw = readRegularFileSync(path);
+	if (raw === undefined) return {};
+	// Redact the whole report before extracting and clipping the digest window: a quoted credential whose closing
+	// quote lies past the 400-char budget would otherwise be skipped by the quoted-value parser and leak a
+	// plaintext prefix into the archive.
+	const text = redactCommandSecrets(raw);
+	const status = /^- status: (.+)$/m.exec(text)?.[1]?.trim();
+	const result = /## Result\n([\s\S]{0,400})/.exec(text)?.[1]?.trim();
+	if (status || result) {
+		return { ...(status ? { status } : {}), ...(result ? { result } : {}) };
 	}
+	if (/^# Deliverable:\s+/m.test(text)) {
+		const summary = /## Summary\r?\n+([\s\S]{0,400})/.exec(text)?.[1]?.split(/\r?\n## /)[0]?.trim();
+		return { status: "done", ...(summary ? { result: summary } : {}) };
+	}
+	return {};
 }
 
 /** Render one message as a markdown section. */

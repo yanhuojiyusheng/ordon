@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, unlinkSync } from "node:fs";
+import { rmSync, unlinkSync } from "node:fs";
 import { taskBodyFile } from "../../project/paths.js";
 import { authorize, isSuperiorOf, verifyActorGeneration } from "../../team/authz.js";
 import { writeTextAtomic } from "../../team/team.js";
@@ -12,7 +12,7 @@ import {
 	type TaskPatchInput,
 	type WriteScopeEntry,
 } from "../brief.js";
-import { redactCommandSecrets } from "../report.js";
+import { readRegularFileSync, redactCommandSecrets } from "../report.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "../inject.js";
 import {
 	hasVisibleText,
@@ -224,7 +224,7 @@ export async function updateTaskForHost(
 			if (nextText.length > MEMBER_TASK_MAX_CHARS) {
 				// The ledger is authoritative: keep the old body in memory first, then atomically replace the body and record the rollback; if the ledger write fails,
 				// restore inside the same lock, so a reader never sees "new body + old ledger".
-				const previous = existsSync(taskFilePath) ? readFileSync(taskFilePath, "utf8") : undefined;
+				const previous = readRegularFileSync(taskFilePath);
 				writeTextAtomic(taskFilePath, nextText);
 				bodyRollback = { path: taskFilePath, previous };
 				// The ledger stores absolute paths: even in an isolated checkout a member can only open this team's state directory with absolute paths.

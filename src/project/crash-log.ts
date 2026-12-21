@@ -6,10 +6,10 @@
  * `--experimental-strip-types`; `tsc` rewrites the specifiers to `.js` via `rewriteRelativeImportExtensions`.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { clipText, redactCommandSecrets, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
+import { clipText, readRegularFileSync, redactCommandSecrets, trimHighSurrogateTail, trimLowSurrogateHead } from "../workflow/report.ts";
 import { pickLang, type StewardLanguage } from "../i18n/index.ts";
 import { tryFileLock } from "./lock.ts";
 
@@ -236,16 +236,11 @@ export function readCrashLogTail(
 ): { path: string | undefined; text: string } {
 	const file = pathOverride ?? globalCrashLogPath();
 	if (!file) return { path: undefined, text: "" };
-	if (!existsSync(file)) return { path: file, text: "" };
-	try {
-		const raw = readFileSync(file, "utf8").trimEnd();
-		if (!raw) return { path: file, text: "" };
-		const lines = raw.split(/\r?\n/);
-		const tail = lines.slice(-Math.max(1, maxLines)).join("\n");
-		return { path: file, text: tail };
-	} catch {
-		return { path: file, text: "" };
-	}
+	const raw = readRegularFileSync(file)?.trimEnd();
+	if (!raw) return { path: file, text: "" };
+	const lines = raw.split(/\r?\n/);
+	const tail = lines.slice(-Math.max(1, maxLines)).join("\n");
+	return { path: file, text: tail };
 }
 
 /** Clear the crash log (including the rotated backup `.1`). */

@@ -1,8 +1,8 @@
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { agentFile, projectStewardRoot, type StewardPaths } from "../project/paths.js";
 import { directReportsOf, membersOf } from "../team/department.js";
 import { DEFAULT_CONFIG, type Team } from "../team/types.js";
+import { readRegularFileSync } from "../workflow/safe-read-file.js";
 import { readPromptTemplate } from "./template.js";
 
 /** Built-in boss system prompt (focused on team control and delivery gating; always injected by code). */
@@ -22,14 +22,11 @@ export const BOSS_CUSTOM_TEMPLATE = [
 ].join("\n");
 
 function readCustomPromptFile(filePath: string): string | undefined {
-	try {
-		const content = readFileSync(filePath, "utf8").trim();
-		return content || undefined;
-	} catch {
-		// A directory, unreadable file or concurrent rewrite makes the addendum unusable: ignore it.
-		// buildBossPrompt runs on every before_agent_start turn, so it must not throw just because the addendum cannot be read.
-		return undefined;
-	}
+	// A directory, unreadable file, FIFO placeholder or concurrent rewrite makes the addendum unusable: ignore it.
+	// buildBossPrompt runs on every before_agent_start turn, so it must not throw or block just because the addendum cannot be read.
+	const content = readRegularFileSync(filePath);
+	if (!content) return undefined;
+	return content.trim() || undefined;
 }
 
 function readBossCustomPrompt(paths?: StewardPaths): string | undefined {

@@ -8,7 +8,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, realpathSync, writeSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { sanitizedGitEnv } from "../project/git-env.ts";
 import type { StewardPaths } from "../project/paths.js";
@@ -20,7 +20,7 @@ import {
 } from "../rack/worktree-guard.js";
 import { containsGitPushCommand } from "./git-push-guard.ts";
 import { formatDuration } from "./metrics.js";
-import { clipText, redactCommandSecrets } from "./report.js";
+import { clipText, readRegularFileSync, redactCommandSecrets } from "./report.js";
 
 /** Maximum concurrent running `bg_task`s allowed per owner (`boss` or one sitting manager). */
 export const BG_TASK_MAX_CONCURRENT_PER_OWNER = 2;
@@ -1248,11 +1248,10 @@ export class BgTaskManager {
 
 		let tail = task.tailLines.slice(-tailLimit).join("\n").trim();
 		if (!tail && existsSync(task.logFile)) {
-			try {
-				const raw = readFileSync(task.logFile, "utf8").split(/\r?\n/);
+			const text = readRegularFileSync(task.logFile);
+			if (text !== undefined) {
+				const raw = text.split(/\r?\n/);
 				tail = redactCommandSecrets(raw.slice(-tailLimit).join("\n")).trim();
-			} catch {
-				// Best-effort log fallback.
 			}
 		}
 		if (tail) {

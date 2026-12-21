@@ -16,7 +16,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { appendCrashLog } from "../project/crash-log.js";
 import { memberWorktreesDir } from "../project/paths.js";
@@ -82,7 +82,7 @@ import {
 	readWorkflowLedger,
 } from "./graph-store.js";
 import { isReadOnlyCommand, sandboxAvailable, worktreeSandboxCommand } from "./readonly.js";
-import { clipText, formatNumberedNotes, makeTaskId, redactCommandSecrets } from "./report.js";
+import { clipText, formatNumberedNotes, makeTaskId, readRegularFileSync, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type {
 	AssignedTaskRecord,
@@ -839,13 +839,11 @@ function buildUpstreamPipeBlock(
 		const refTag = edge.ref ? ` · ref #${edge.ref}` : "";
 		const loopTag = edge.back ? " · loop feedback" : "";
 		const lines = [`- ${label}${verdictText}${refTag}${loopTag}`];
-		if (mode === "full" && absPath && existsSync(absPath)) {
-			try {
-				const raw = redactCommandSecrets(readFileSync(absPath, "utf8").trim());
-				if (raw) lines.push(`  output:\n${clipText(raw, MAX_UPSTREAM_FULL_CHARS, "\n… [truncated]")}`);
-			} catch {
-				if (summaryText) lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
-			}
+		if (mode === "full" && absPath) {
+			const text = readRegularFileSync(absPath);
+			const raw = text === undefined ? undefined : redactCommandSecrets(text.trim());
+			if (raw) lines.push(`  output:\n${clipText(raw, MAX_UPSTREAM_FULL_CHARS, "\n… [truncated]")}`);
+			else if (summaryText) lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
 		} else if (summaryText) {
 			lines.push(`  summary: ${clipText(redactCommandSecrets(summaryText), MAX_UPSTREAM_SUMMARY_CHARS, "…")}`);
 		}
