@@ -132,13 +132,15 @@ export function createMemberPlanTool(
 			if (targetTaskId) {
 				const found = ownOpen.find((t) => t.taskId === targetTaskId);
 				if (!found) {
+					// A delivered (pending_review) ticket's plan is archived: any write attempt — partial steps included — gets the
+					// same gentle archived receipt the host returns instead of a hard "no unfinished task" error.
+					const pendingHit = allOwn.some((t) => t.taskId === targetTaskId && t.state === "pending_review");
 					// Members habitually re-tick or advance right after deliver: when that taskId truly belongs to the
 					// member's own pending-review ticket (or was just submitted in this session), return a gentle
 					// idempotent no-error receipt so isError does not provoke extra recovery turns.
 					const isOwnReportedDone =
-						allOwn.some((t) => t.taskId === targetTaskId && t.state === "pending_review") ||
-						wasRecentlyReportedDone?.(targetTaskId) === true;
-					if (isClosingOrAdvancing && isOwnReportedDone) {
+						pendingHit || wasRecentlyReportedDone?.(targetTaskId) === true;
+					if (pendingHit || (isClosingOrAdvancing && isOwnReportedDone)) {
 						return {
 							content: [{ type: "text", text: "Plan already archived on deliver" }],
 							details: {
@@ -155,10 +157,9 @@ export function createMemberPlanTool(
 				const active = ownOpen.filter((t) => (t.state ?? "active") === "active");
 				const candidates = active.length > 0 ? active : ownOpen;
 				if (candidates.length === 0) {
-					const hasOwnReportedDone =
-						allOwn.some((t) => t.state === "pending_review") ||
-						wasRecentlyReportedDone?.() === true;
-					if (isClosingOrAdvancing && hasOwnReportedDone) {
+					const pendingHit = allOwn.some((t) => t.state === "pending_review");
+					const hasOwnReportedDone = pendingHit || wasRecentlyReportedDone?.() === true;
+					if (pendingHit || (isClosingOrAdvancing && hasOwnReportedDone)) {
 						return {
 							content: [{ type: "text", text: "Plan already archived on deliver" }],
 							details: {
