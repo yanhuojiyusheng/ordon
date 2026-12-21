@@ -2313,27 +2313,53 @@ function drawTasksPane(
 			short: pickLang(lang, TXT.tasks.tabShortWorkflows),
 		},
 	];
-	const labelsWidth = (labels: readonly string[]): number =>
-		labels.reduce((sum, label) => sum + visibleWidth(label), 0) + Math.max(0, labels.length - 1);
-	const labelVariants = [
-		tabDefs.map((d) => d.full),
-		tabDefs.map((d) => `${d.short} ${d.n}`),
-		tabDefs.map((d) => d.short),
-		tabDefs.map((_d, i) => `[${i + 1}]`),
+	const labelsWidth = (labels: readonly string[], gap: number): number =>
+		labels.reduce((sum, label) => sum + visibleWidth(label), 0) + Math.max(0, labels.length - 1) * gap;
+	// Progressively compact tab labels: full → short+n → short → [n] → [1][2][3][4][5] (15 cols) → 1 2 3 4 5 (9 cols).
+	const labelVariants: Array<{ labels: string[]; gap: number }> = [
+		{ labels: tabDefs.map((d) => d.full), gap: 1 },
+		{ labels: tabDefs.map((d) => `${d.short} ${d.n}`), gap: 1 },
+		{ labels: tabDefs.map((d) => d.short), gap: 1 },
+		{ labels: tabDefs.map((_d, i) => `[${i + 1}]`), gap: 1 },
+		{ labels: tabDefs.map((_d, i) => `[${i + 1}]`), gap: 0 },
+		{ labels: tabDefs.map((_d, i) => `${i + 1}`), gap: 1 },
 	];
-	const chosenLabels = labelVariants.find((labels) => labelsWidth(labels) <= innerW) ?? labelVariants[labelVariants.length - 1]!;
-	const tabs: Array<[TasksTab, string]> = tabDefs.map((d, i) => [d.key, chosenLabels[i]!]);
+	const chosenVariant =
+		labelVariants.find((variant) => labelsWidth(variant.labels, variant.gap) <= innerW) ??
+		labelVariants[labelVariants.length - 1]!;
+	const chosenLabels = chosenVariant.labels;
+	const tabGap = chosenVariant.gap;
+	// When even the most compact variant does not fit, window the tabs around the active one so the active tab
+	// stays visible instead of being clipped or dropped.
+	const activeTabIdx = Math.max(0, tabDefs.findIndex((d) => d.key === tab));
+	let firstTab = 0;
+	let lastTab = chosenLabels.length - 1;
+	if (labelsWidth(chosenLabels, tabGap) > innerW) {
+		firstTab = activeTabIdx;
+		lastTab = activeTabIdx;
+		let used = visibleWidth(chosenLabels[activeTabIdx]!);
+		while (firstTab > 0 && used + tabGap + visibleWidth(chosenLabels[firstTab - 1]!) <= innerW) {
+			firstTab -= 1;
+			used += tabGap + visibleWidth(chosenLabels[firstTab]!);
+		}
+		while (lastTab + 1 < chosenLabels.length && used + tabGap + visibleWidth(chosenLabels[lastTab + 1]!) <= innerW) {
+			lastTab += 1;
+			used += tabGap + visibleWidth(chosenLabels[lastTab]!);
+		}
+	}
 	let tabX = innerX;
 	const maxTabX = innerX + innerW;
 	const tabStyleOf = (target: TasksTab) =>
 		tab === target ? palette.style("accent", { bold: true, inverse: true }) : palette.style("muted");
-	for (let i = 0; i < tabs.length; i += 1) {
-		const [tKey, tLabel] = tabs[i]!;
-		if (i > 0) {
-			if (tabX + 1 >= maxTabX) break;
-			tabX += 1;
-		}
-		tabX += canvas.drawText(tabX, curY, tLabel, tabStyleOf(tKey), Math.max(0, maxTabX - tabX), true, palette.ascii);
+	for (let i = firstTab; i <= lastTab; i += 1) {
+		const tKey = tabDefs[i]!.key;
+		const tLabel = chosenLabels[i]!;
+		const labelWidth = visibleWidth(tLabel);
+		const nextX = tabX + (i > firstTab ? tabGap : 0);
+		// Never partially draw a tab: draw it only when the full label fits inside the pane.
+		if (nextX + labelWidth > maxTabX) break;
+		tabX = nextX;
+		tabX += canvas.drawText(tabX, curY, tLabel, tabStyleOf(tKey), labelWidth, false, palette.ascii);
 	}
 	// Re-measure the sub-hint by its actual label width: draw it only when the whole string fits (exactly filling the width is kept), so no width ever leaves a half-truncated hint fragment.
 	const subHint = pickLang(lang, TXT.tasks.subHint);
