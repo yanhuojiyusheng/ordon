@@ -123,6 +123,17 @@ describe("boss rework of a department-pool workflow", () => {
 		h.failTurn("w1", "simulated crash");
 		await waitFor(() => wf()?.status === "blocked", 10_000, "pool workflow blocked");
 
+		// Without overrideManager, Boss must NOT silently bypass the sitting department manager to dispatch to engpool.
+		const blockedSkip = await h.rt.createWf("boss", {
+			wfId,
+			nodes: { a: { target: "engpool", goal: "Skip-level rework without override", writeScope: ["a.ts"] } },
+		});
+		expect(blockedSkip.ok, "boss rework targeting a seated department's pool without overrideManager must fail closed").toBe(false);
+		expect(blockedSkip.message).toMatch(/Refused to skip levels/i);
+		expect(blockedSkip.message).toContain("engpool");
+		expect(blockedSkip.message).toContain("overrideManager: true");
+		expect(wf()?.status).toBe("blocked");
+
 		// Boss rework must resolve `engpool` in the workflow's department scope (eng), not the boss root scope ("").
 		const rework = await h.rt.createWf("boss", {
 			wfId,

@@ -26,7 +26,7 @@ import {
 	deriveExecutionPolicy,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
-import { authorize, checkBossDirectCommandGate, locate } from "../team/authz.js";
+import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate } from "../team/authz.js";
 import { departmentBy } from "../team/department.js";
 import { poolBy, resolvePoolInScope } from "../team/pool.js";
 import { findMember } from "../team/team.js";
@@ -304,7 +304,13 @@ function resolveTargetInScope(
 	const trimmed = rawTarget.trim();
 	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
 	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
-	if (pool) return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer" || pool.role === "explorer", role: pool.role };
+	if (pool) {
+		if (actor === "boss") {
+			const gateReason = checkBossDirectPoolGate(team, pool, "create_wf", overrideManager);
+			if (gateReason) return { ok: false, message: gateReason };
+		}
+		return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer" || pool.role === "explorer", role: pool.role };
+	}
 	const member = locate(team, trimmed);
 	if (!member) {
 		const known = Object.keys(team.members).join(", ") || "(none)";
