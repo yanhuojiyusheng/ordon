@@ -698,24 +698,29 @@ def usage_line_index(lines: list[str]) -> int | None:
 
 
 def panel_window(text: str) -> list[str] | None:
-    """Extract the panel focus window rows: below the header row, above the separator.
+    """Extract the panel focus window rows: below the header row, above the status bar.
 
     None means there is no focus window on screen (no member switched to, or the mode never entered).
-    This range only is used because the editor focus hint line itself is also `┃▸ talking to …`,
-    a global `┃▸` search would hit it and let "the window has no output" pass.
+    The status bar is recognized by its content (`├─ steward · talking to …`, `src/tui/ui.ts:714`), never by a run of
+    `─`: its filler width varies with the terminal width (`fill >= 1` at `src/tui/ui.ts:739-740`, as low as 15 columns
+    on a 120-column screen) and a body row may itself carry a long dash run. The row shape check (`│` body rows) matches
+    `scripts/probe_screen.py:38-47`, so an old `┃` frame is never mistaken for a window.
     """
-    lines = text.splitlines()
+    lines = [ANSI_RE.sub("", line) for line in text.splitlines()]
     start = next((i for i, line in enumerate(lines) if FOCUS_HEAD.match(line)), None)
     if start is None:
         return None
-    end = next((i for i in range(start + 1, len(lines)) if "─" * 20 in lines[i]), None)
+    end = next((i for i in range(start + 1, len(lines)) if STATUS_BAR_LINE.match(lines[i])), None)
     if end is None:
         return None
-    out = []
-    for i in range(start + 1, end):
-        # the focus block starts with a `│ ` bar, followed by `▸ ` or a two-space indent.
-        out.append(lines[i].strip().strip("┃│").rstrip())
-    return out
+    rows: list[str] = []
+    for line in lines[start + 1 : end]:
+        # every row of the focus block starts with the gutter bar (`│ `, or a trimmed `│` for padding rows).
+        body = line.lstrip()
+        if not body.startswith("│"):
+            return None
+        rows.append(body[1:].lstrip().rstrip())
+    return rows
 
 
 def window_content(rows: list[str] | None) -> list[str]:
