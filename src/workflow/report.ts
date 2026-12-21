@@ -178,15 +178,17 @@ const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+|
  * Credential options of the real HTTP clients (`curl -u user:pass`, `curl --user user:pass`, `curl --user=user:pass`).
  *
  * Scoped to the client on the same line so docker's user:group (`docker run -u app:staff`) is never mistaken for a credential;
- * the value may be bare or quoted, because `curl -u 'user:pass'` is a normal shell spelling.
+ * the value may be bare or quoted, because `curl -u 'user:pass'` is a normal shell spelling. getopt short options accept
+ * clustered boolean flags before the value-taking option (`curl -su user:pass`, `curl -sSu user:pass`, `curl -sualice:secret`).
  */
 const CLI_USER_SECRET_RE =
-	/(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:[ \t]+(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|[ \t]+(?:-u|-U)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+	/(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:[ \t]+(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|[ \t]+(?:-u|-U|-[A-Za-z]+?[uU])(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /**
  * `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable.
- * getopt short options accept an attached value (`-b'session=…'`, `-bsession=…`), matching the `--cookie` forms.
+ * getopt short options accept an attached value (`-b'session=…'`, `-bsession=…`) and clustered boolean flags
+ * before the cookie option (`-sb 'sid=…'`, `-vsb sid=…`), matching the `--cookie` forms.
  */
-const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|\s--cookie(?:[ \t]*=[ \t]*|[ \t]+)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s(?:-b|-[A-Za-z]+?b)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|\s--cookie(?:[ \t]*=[ \t]*|[ \t]+)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
 /** `sshpass -p<password>` / `sshpass -vp <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-[A-Za-z]*p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
