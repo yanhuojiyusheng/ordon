@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
-import { alignDepartments, departmentOf } from "./department.js";
+import { alignDepartments, departmentBy, departmentOf } from "./department.js";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { isPoolRole, type MemberPool } from "./types.js";
@@ -1377,6 +1377,29 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	const recalledDepartment = departmentOf(entry.member);
 	const finalDepartment =
 		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
+	// Temporary-department membership rules must hold on the recall path too: hiring (checkDepartments) and both move paths
+	// (moveInto / moveMemberToDirect) refuse a non-temporary member in a temporary department and a temporary manager in a
+	// standing one, but the recall snapshot predates the department being dissolved and recreated under the same name.
+	const finalDept = finalDepartment ? departmentBy(team, finalDepartment) : undefined;
+	if (finalDept?.temporary && entry.member.temporary !== true) {
+		throw new TeamError(
+			`temporary department "${finalDept.name}" cannot accept non-temporary member "${entry.member.codename}" (${entry.name}), so ${entry.name} cannot be recalled: wait until the department is dissolved or make the member temporary`,
+			"",
+		);
+	}
+	// A manager snapshot keeps the manager seat only when the seat is vacant or already theirs (otherwise the restore below demotes it to worker).
+	if (
+		finalDept &&
+		!finalDept.temporary &&
+		entry.member.temporary === true &&
+		entry.member.role === "manager" &&
+		(!finalDept.manager || finalDept.manager === entry.name)
+	) {
+		throw new TeamError(
+			`standing department "${finalDept.name}" cannot have temporary member "${entry.member.codename}" (${entry.name}) as manager, so ${entry.name} cannot be recalled: appoint a standing manager first or wait until the department is dissolved`,
+			"",
+		);
+	}
 	// Temporary explorers are exempt from the uniqueness rule, exactly as on the hiring path (validateHireMembers ignores both
 	// existing and incoming `temporary === true` explorers): a temporary explorer neither blocks a recall nor is blocked by one.
 	if (entry.member.role === "explorer" && entry.member.temporary !== true) {

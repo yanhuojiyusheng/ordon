@@ -6,6 +6,7 @@ import { stewardPaths } from "../../src/project/paths.js";
 import { createDepartment } from "../../src/team/department.js";
 import {
 	addRecall,
+	dissolveDepartment,
 	ensureDirs,
 	fireMembers,
 	hireMembers,
@@ -83,6 +84,86 @@ it("recall: non-temporary explorer uniqueness still holds", () => {
 		/boss direct tier already has explorer "d2"/,
 	);
 	expect(!team.members.e1 && !team.members.d1, "refused recalls must not write the old explorers back").toBe(true);
+});
+
+it("recall: a non-temporary member cannot be restored into a temporary department recreated under the same name", () => {
+	const { paths, team } = freshTeam("steward-recall-temp-dept-");
+	hireMembers(team, paths, [
+		{ name: "lead", codename: "Lin", role: "worker", department: "ops" },
+		{ name: "w1", codename: "Wren", role: "worker", department: "ops" },
+	]);
+	const w1 = team.members.w1!;
+	fireMembers(team, paths, ["lead", "w1"]);
+	const w1Entry = addRecall(team, w1, "fire");
+	dissolveDepartment(team, "ops");
+	// A temporary task force reuses the old department name: the recall snapshot predates it and has no temporary marker.
+	hireMembers(team, paths, [
+		{ name: "tlead", codename: "Tess", role: "manager", department: "ops", temporary: true, departmentTemporary: true },
+	]);
+
+	expect(
+		() => restoreMember(team, w1Entry),
+		"a temporary department only accepts temporary members, so a non-temporary recall snapshot must be refused",
+	).toThrow(TeamError);
+	expect(() => restoreMember(team, w1Entry)).toThrow(/temporary department "ops" cannot accept non-temporary member "Wren" \(w1\)/);
+	expect(team.members.w1, "the refused recall must not write the non-temporary member back").toBeUndefined();
+});
+
+it("recall: a non-temporary manager cannot be restored into a temporary department either", () => {
+	const { paths, team } = freshTeam("steward-recall-temp-dept-mgr-");
+	hireMembers(team, paths, [{ name: "m1", codename: "Milo", role: "manager", department: "ops" }]);
+	const m1 = team.members.m1!;
+	fireMembers(team, paths, ["m1"]);
+	const m1Entry = addRecall(team, m1, "fire");
+	dissolveDepartment(team, "ops");
+	hireMembers(team, paths, [
+		{ name: "tlead", codename: "Tess", role: "manager", department: "ops", temporary: true, departmentTemporary: true },
+	]);
+
+	expect(() => restoreMember(team, m1Entry), "a non-temporary manager snapshot must not land in a temporary department").toThrow(
+		/temporary department "ops" cannot accept non-temporary member "Milo" \(m1\)/,
+	);
+	expect(team.members.m1, "the refused recall must not write the manager back").toBeUndefined();
+});
+
+it("recall: temporary members still restore into a temporary department, and standing departments are unaffected", () => {
+	const { paths, team } = freshTeam("steward-recall-temp-allowed-");
+	hireMembers(team, paths, [
+		{ name: "slead", codename: "Sage", role: "manager", department: "squad", temporary: true, departmentTemporary: true },
+		{ name: "ts1", codename: "Tara", role: "worker", department: "squad", temporary: true },
+		{ name: "dlead", codename: "Drew", role: "manager", department: "dev" },
+		{ name: "pw1", codename: "Pia", role: "worker", department: "dev" },
+	]);
+	const ts1 = team.members.ts1!;
+	const pw1 = team.members.pw1!;
+	fireMembers(team, paths, ["ts1", "pw1"]);
+	const ts1Entry = addRecall(team, ts1, "fire");
+	const pw1Entry = addRecall(team, pw1, "fire");
+
+	const restoredTemp = restoreMember(team, ts1Entry);
+	expect(restoredTemp.temporary, "a temporary member stays temporary").toBe(true);
+	expect(restoredTemp.department, "a temporary member restores into the temporary department").toBe("squad");
+	const restoredPerm = restoreMember(team, pw1Entry);
+	expect(restoredPerm.department, "a standing department restore is unaffected").toBe("dev");
+	expect(restoredPerm.temporary, "a non-temporary member keeps no temporary marker").toBeUndefined();
+});
+
+it("recall: a temporary manager cannot be restored as manager of a standing department", () => {
+	const { paths, team } = freshTeam("steward-recall-temp-mgr-standing-");
+	hireMembers(team, paths, [
+		{ name: "tm", codename: "Toby", role: "manager", department: "squad", temporary: true, departmentTemporary: true },
+	]);
+	const tm = team.members.tm!;
+	fireMembers(team, paths, ["tm"]);
+	const tmEntry = addRecall(team, tm, "fire");
+	dissolveDepartment(team, "squad");
+	// The name is now a standing department with a vacant manager seat, so the recall would seat a temporary manager there.
+	hireMembers(team, paths, [{ name: "sw1", codename: "Sara", role: "worker", department: "squad" }]);
+
+	expect(() => restoreMember(team, tmEntry)).toThrow(
+		/standing department "squad" cannot have temporary member "Toby" \(tm\) as manager/,
+	);
+	expect(team.members.tm, "the refused recall must not write the temporary manager back").toBeUndefined();
 });
 
 it("recall: a temporary explorer on duty neither blocks a permanent explorer's recall nor is blocked by one", () => {
