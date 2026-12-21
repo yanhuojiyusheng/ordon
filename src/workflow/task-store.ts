@@ -1435,8 +1435,34 @@ function isSafeStructuralTaskLine(line: string): boolean {
 	if (!match) return false;
 	const value = match[1]!.trim();
 	if (!value || !TASK_BODY_STRUCTURAL_PATH_RE.test(value)) return false;
-	const masked = value.replace(TASK_BODY_PATH_CREDENTIAL_ASSIGNMENT_RE, "$1__SAFE_PATH__");
+	const masked = value.replace(TASK_BODY_PATH_CREDENTIAL_ASSIGNMENT_RE, (matched, lead: string, token: string) =>
+		isSafePathCredentialAssignment(token) ? `${lead}__SAFE_PATH__` : matched,
+	);
 	return redactCommandSecrets(masked) === masked;
+}
+
+/**
+ * True only when a credential-looking `path/KEY=value` token is a genuine relative path assignment
+ * (`src/token=root/file.ts`, `src/token=root/`), never a secret value that merely contains `/`, `.` or `*`.
+ */
+function isSafePathCredentialAssignment(token: string): boolean {
+	const eq = token.indexOf("=");
+	if (eq <= 0) return false;
+	const keyPart = token.slice(0, eq);
+	const value = token.slice(eq + 1);
+	if (!keyPart || !value) return false;
+	if (!value.includes("/")) return false;
+	if (value.includes("://") || value.includes("@")) return false;
+	// Dotted-token form (JWT/secret-like dot segments without a path shape) is never exempt.
+	if (/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/.test(value)) return false;
+	if (value.startsWith("/") || value.startsWith("~") || value.startsWith(".")) return false;
+	if (!/^[A-Za-z0-9._~+-]+(?:\/[A-Za-z0-9._~+-]*)*$/.test(value)) return false;
+	const segments = value.replace(/\/+$/, "").split("/");
+	if (segments.some((segment) => !segment || segment === "." || segment === "..")) return false;
+	// Only the final segment may carry an extension dot; dotted directory tokens look like secret values, not paths.
+	if (segments.slice(0, -1).some((segment) => segment.includes("."))) return false;
+	if (segments[segments.length - 1]!.split(".").length > 2) return false;
+	return true;
 }
 
 /** Redact free-text task body lines while preserving only validated `files`/`writeScope` lines in the trailing contract block. */

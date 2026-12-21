@@ -210,3 +210,48 @@ it("task-ledger-redaction: formatTaskBrief goal lines cannot masquerade as trail
 		if (kept) expect(redacted).toContain(kept);
 	}
 });
+
+it("task-ledger-redaction: credential assignments with dotted or slash secret values are redacted in files/writeScope lines", () => {
+	const secretValues = [
+		"Abc.def/ghi*jkl",
+		"pA3.x/y*z",
+		"token.abc/def.ghi",
+		"https://user:pass@host/x",
+	];
+	const lines = secretValues.flatMap((value) => [
+		`- files: dir/API_KEY=${value}`,
+		`- files: dir/PASSWORD=${value}`,
+		`- writeScope: dir/PASSWORD=${value}`,
+	]);
+	for (const line of lines) {
+		const redacted = redactTaskText(line);
+		expect(redacted, `credential assignment line leaked: ${line}`).not.toBe(line);
+		expect(redacted).toContain("[");
+		for (const value of secretValues) {
+			expect(redacted, `secret value leaked from line ${line}: ${value}`).not.toContain(value);
+		}
+	}
+	const redacted = redactTaskText(["- files: src/token=root/file.ts", "- writeScope: src/token=root/"].join("\n"));
+	expect(redacted, "legitimate path assignments must stay readable").toContain("- files: src/token=root/file.ts");
+	expect(redacted).toContain("- writeScope: src/token=root/");
+
+	// writeTaskLedger must not persist these credential assignments raw in tasks.json.
+	const fixture = freshProject("ledger-redaction-dotted-secret");
+	const secret = secretValues[0]!;
+	const record = {
+		taskId: "t-redact-dotted",
+		target: "w1",
+		assigner: "boss",
+		assignerLabel: "boss",
+		state: "active",
+		text: `- files: dir/API_KEY=${secret}\n- files: src/token=root/file.ts`,
+		taskFile: taskBodyFile(fixture.paths, "t-redact-dotted"),
+		reportPath: `${fixture.dir}/t-redact-dotted.report.md`,
+		createdAt: 1,
+	} as unknown as UnifiedTaskRecord;
+	writeTaskLedger(fixture.paths, new Map([[record.taskId, record]]));
+	const raw = readFileSync(fixture.paths.tasks, "utf8");
+	expect(raw, "tasks.json must not contain the credential value").not.toContain(secret);
+	expect(raw).toContain("- files: dir/API_KEY=[");
+	expect(raw).toContain("- files: src/token=root/file.ts");
+});
