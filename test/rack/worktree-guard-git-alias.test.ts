@@ -513,4 +513,26 @@ it("worktree guard: same-command `git config alias.*` writes are modeled as an a
 	expect(containsGitStashCommand("git config alias.log stash && git log", 0, dir), "builtin log wins over the alias").toBe(false);
 	expect(containsWorktreeDepInstallCommand('git config alias.i "!pnpm check" && git i')).toBe(false);
 	expect(containsRawGitWorktreeMutateCommand('git config alias.ws "worktree list" && git ws', dir, dir)).toBe(false);
+	// Read-only `git config --get` must not be misrecorded as writing an alias.
+	expect(containsGitStashCommand("git config --get alias.q stash && git q", 0, dir)).toBe(false);
+
+	// Folded-expansion variants must not clear unresolvedAliases when an expansion sits in the value slot with a trailing value-pattern.
+	expect(containsGitStashCommand("V=stash; git config alias.q $V status && git q", 0, dir)).toBe(true);
+	expect(containsWorktreeDepInstallCommand("V=!pnpm; git config alias.i $V status && git i install")).toBe(true);
+	expect(containsRawGitWorktreeMutateCommand("V=worktree; git config alias.w $V status && git w add ../out", dir, dir)).toBe(true);
+
+	// Command substitutions run before following segments, so same-command alias writes inside $(...) must apply in order.
+	expect(containsGitStashCommand("echo $(git config alias.q stash) && git q", 0, dir)).toBe(true);
+	expect(containsWorktreeDepInstallCommand('echo $(git config alias.i "!pnpm install") && git i')).toBe(true);
+
+	// Launcher-wrapped git aliases and launcher shell payloads must preserve gitAliasOverlay and check dep-install git aliases.
+	expect(containsGitStashCommand('pnpm exec bash -c "git config alias.q stash && git q"', 0, dir)).toBe(true);
+	expect(containsGitStashCommand('npx -c "git config alias.q stash && git q"', 0, dir)).toBe(true);
+	expect(
+		containsRawGitWorktreeMutateCommand("pnpm exec bash -c \"git config alias.w 'worktree add' && git w ../out\"", dir, dir),
+	).toBe(true);
+	expect(containsWorktreeDepInstallCommand('pnpm exec git -c "alias.i=!pnpm install" i')).toBe(true);
+	expect(containsWorktreeDepInstallCommand('pnpm -- git -c "alias.i=!pnpm install" i')).toBe(true);
+	expect(containsWorktreeDepInstallCommand('git config alias.i "!pnpm install" && pnpm exec git i')).toBe(true);
+	expect(containsWorktreeDepInstallCommand('flock /tmp/l git -c "alias.i=!pnpm install" i')).toBe(true);
 });

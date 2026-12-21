@@ -1719,11 +1719,37 @@ export function inspectShellCommand(
 	let cwd = shellState.cwd;
 	const handledSubstitutions = new Set<number>();
 	for (const segment of segments) {
+		// Command substitutions in this segment execute before the segment's command and before any following segment
+		// (e.g. `echo $(git config alias.q stash) && git q`). Inspect them now so same-command alias writes land in order.
+		if (depth < 4 && substitutions.length > 0 && segment.includes("__STEWARD_SUB_")) {
+			const subRe = /\$\{__STEWARD_SUB_(\d+)__\}/g;
+			for (const match of segment.matchAll(subRe)) {
+				const subIdx = Number(match[1]);
+				if (handledSubstitutions.has(subIdx)) continue;
+				handledSubstitutions.add(subIdx);
+				const inner = substitutions[subIdx];
+				if (
+					inner !== undefined &&
+					inspectShellCommand(
+						inner,
+						depth + 1,
+						matcher,
+						cwd,
+						undefined,
+						strictXargs,
+						shellState.executableGitEnv,
+						shellState.gitAliasOverlay,
+					)
+				) {
+					return true;
+				}
+			}
+		}
 		const variants = tokenizeSegment(segment);
 		updateShellVarsFromSegment(variants[0] ?? [], shellVars, substitutions);
 		applyExecutableGitEnvSegment(variants[0] ?? [], shellState.executableGitEnv);
-		for (const rawWords of variants) {
-			const words = rawWords;
+		for (let variantIndex = 0; variantIndex < variants.length; variantIndex++) {
+			const words = variants[variantIndex]!;
 			const tokens = words.map((word) => word.text);
 			if (tokens.length === 0) continue;
 			// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
@@ -1744,9 +1770,12 @@ export function inspectShellCommand(
 			const { cmd, rest, headIndex } = unwrapped;
 			// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
 			const raw = words.slice(words.length - rest.length);
-			// Model same-command-line `git config alias.<name> <value>` / `--unset alias.<name>` writes so later
-			// segments of this command line resolve the alias exactly as if the config write had already landed.
-			recordGitConfigAliasWrite(cmd, rest, commandEnv, raw, shellState.gitAliasOverlay);
+			// Model same-command-line `git config alias.<name> <value>` / `--unset alias.<name>` writes only on the primary
+			// tokenization (`variants[0]`) so folded-expansion variants (`variants[1]`) cannot shift a harmless value-pattern
+			// into `pos[1]` and erase `unresolvedAliases`.
+			if (variantIndex === 0) {
+				recordGitConfigAliasWrite(cmd, rest, commandEnv, raw, shellState.gitAliasOverlay);
+			}
 
 			// `watch [options] <command...>` joins the remaining words and runs them through a shell, so the whole payload
 			// is shell text: never basename-truncate it (`watch 'rm -f /repo/src/a.ts'` would collapse to `a.ts`).
@@ -1916,6 +1945,7 @@ type LauncherDetect = (
 	cwd?: string,
 	segment?: string,
 	headExpanded?: boolean,
+	ctx?: ShellVarContext,
 ) => boolean;
 
 export function scanLauncherWordStarts(
@@ -1926,8 +1956,9 @@ export function scanLauncherWordStarts(
 	depth: number,
 	detect: LauncherDetect,
 	strictXargs = false,
+	overlay?: GitAliasOverlay,
 ): boolean {
-	return scanLauncherWordStartsAt(cmd, rest, raw, cwd, depth, detect, strictXargs, 0);
+	return scanLauncherWordStartsAt(cmd, rest, raw, cwd, depth, detect, strictXargs, 0, overlay);
 }
 
 function scanLauncherWordStartsAt(
@@ -1939,6 +1970,7 @@ function scanLauncherWordStartsAt(
 	detect: LauncherDetect,
 	strictXargs: boolean,
 	hops: number,
+	overlay?: GitAliasOverlay,
 ): boolean {
 	// A quoted payload handed to a launcher as a shell command (`npx -c 'git stash'`) is text, not a command word.
 	// Launchers inside that payload (`npx -c 'pnpm exec git stash'`) are resolved by the same word-start scan.
@@ -1947,12 +1979,14 @@ function scanLauncherWordStartsAt(
 		inspectShellCommand(
 			text,
 			depth + 1,
-			(c, r, e, w, rr, seg, he) =>
-				detect(c, r, rr, e, w, seg, he) ||
-				scanLauncherWordStartsAt(c, r, rr, w, depth + 1, detect, strictXargs, 0),
+			(c, r, e, w, rr, seg, he, innerCtx) =>
+				detect(c, r, rr, e, w, seg, he, innerCtx) ||
+				scanLauncherWordStartsAt(c, r, rr, w, depth + 1, detect, strictXargs, 0, innerCtx?.gitAliasOverlay ?? overlay),
 			cwd,
 			undefined,
 			strictXargs,
+			undefined,
+			overlay,
 		);
 	const launcherPayload = launcherShellPayload(cmd, rest);
 	if (launcherPayload !== undefined && asShellCommand(launcherPayload)) return true;
@@ -1990,7 +2024,7 @@ function scanLauncherWordStartsAt(
 				];
 				if (asShellCommand(joinShellWords(words))) return true;
 			}
-			if (scanLauncherWordStartsAt(targetCmd, launched.rest, targetRaw, cwd, depth, detect, strictXargs, hops + 1)) {
+			if (scanLauncherWordStartsAt(targetCmd, launched.rest, targetRaw, cwd, depth, detect, strictXargs, hops + 1, overlay)) {
 				return true;
 			}
 		}
@@ -2641,6 +2675,16 @@ export function recordGitConfigAliasWrite(
 			break;
 		}
 		if (arg.startsWith("-") && arg !== "-") {
+			if (
+				arg === "--get" ||
+				arg === "--get-all" ||
+				arg === "--get-regexp" ||
+				arg === "--get-urlmatch" ||
+				arg === "--list" ||
+				arg === "-l"
+			) {
+				return;
+			}
 			if (arg === "--unset" || arg === "--unset-all") unset = true;
 			else if (arg === "--edit" || arg === "-e" || arg === "--rename-section" || arg === "--remove-section") structuralWrite = true;
 			if (GIT_CONFIG_OPTS_WITH_VALUE.has(arg)) i++;

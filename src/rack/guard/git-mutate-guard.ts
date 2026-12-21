@@ -135,6 +135,7 @@ function tokensInvokeGitStash(
 	};
 	// `!command` aliases run through the shell (`alias.x=!git stash`); plain aliases are git command lines (`alias.x=stash -m`).
 	if (value.startsWith("!")) {
+		const aliasCwd = gitAliasScope(rest, idx, cwd).cwd;
 		const payload = [value.slice(1).trim(), ...trailing].filter(Boolean).join(" ");
 		return inspectShellCommand(
 			payload,
@@ -143,14 +144,14 @@ function tokensInvokeGitStash(
 				tokensInvokeGitStash(
 					inner,
 					innerRest,
-					innerCwd ?? cwd,
+					innerCwd ?? aliasCwd,
 					hops + 1,
 					mergePrefixEnv(env, innerEnv),
 					innerRaw,
 					nested,
 					mergeGitAliasOverlays(overlay, innerCtx?.gitAliasOverlay),
 				),
-			cwd,
+			aliasCwd,
 			undefined,
 			false,
 			undefined,
@@ -181,7 +182,7 @@ function tokensInvokePkgInstall(cmd: string, rest: string[], hops = 0, raw?: rea
 		const launched = resolveLauncherTarget(cmd, rest, raw);
 		// An expansion-built launcher target or manager subcommand cannot be resolved: treat it as a possible `install`.
 		if (launched === "unknown") return true;
-		if (launched) return tokensInvokePkgInstall(launched.cmd, launched.rest, hops + 1);
+		if (launched) return tokensInvokePkgInstall(launched.cmd, launched.rest, hops + 1, raw?.slice(rest.length - launched.rest.length));
 	}
 	const bin = canonicalPackageBinary(cmd);
 	if (PNPM_BINARIES.has(cmd) || PNPM_BINARIES.has(bin)) {
@@ -289,8 +290,25 @@ function containsGitStashInternal(command: string, depth: number, cwd?: string, 
 				)
 			)
 				return true;
-			return scanLauncherWordStarts(cmd, rest, raw, segmentCwd, depth, (inner, innerRest, innerRaw) =>
-				tokensInvokeGitStash(inner, innerRest, segmentCwd, 0, env, innerRaw, undefined, activeOverlay),
+			return scanLauncherWordStarts(
+				cmd,
+				rest,
+				raw,
+				segmentCwd,
+				depth,
+				(inner, innerRest, innerRaw, innerEnv, innerCwd, _innerSegment, _innerHeadExpanded, innerCtx) =>
+					tokensInvokeGitStash(
+						inner,
+						innerRest,
+						innerCwd ?? segmentCwd,
+						0,
+						mergePrefixEnv(env, innerEnv),
+						innerRaw,
+						undefined,
+						mergeGitAliasOverlays(activeOverlay, innerCtx?.gitAliasOverlay),
+					),
+				false,
+				activeOverlay,
 			);
 		},
 		cwd,
@@ -350,8 +368,9 @@ function tokensInvokeGitDepInstall(
 	};
 	const trailing = rest.slice(idx + 1);
 	if (value.startsWith("!")) {
+		const aliasCwd = gitAliasScope(rest, idx, cwd).cwd;
 		const payload = [value.slice(1).trim(), ...trailing].filter(Boolean).join(" ");
-		return containsWorktreeDepInstallInternal(payload, depth + 1, cwd, nested, overlay);
+		return containsWorktreeDepInstallInternal(payload, depth + 1, aliasCwd, nested, overlay);
 	}
 	if (stripGitConfigComment(value) !== value) return false;
 	const expanded = tokenizeSegment(value)[0] ?? [];
@@ -407,8 +426,26 @@ function containsWorktreeDepInstallInternal(
 				)
 			)
 				return true;
-			return scanLauncherWordStarts(cmd, rest, raw, activeCwd, depth, (inner, innerRest, innerRaw) =>
-				tokensInvokePkgInstall(inner, innerRest, 0, innerRaw),
+			return scanLauncherWordStarts(
+				cmd,
+				rest,
+				raw,
+				activeCwd,
+				depth,
+				(inner, innerRest, innerRaw, innerEnv, innerCwd, _innerSegment, _innerHeadExpanded, innerCtx) =>
+					tokensInvokePkgInstall(inner, innerRest, 0, innerRaw) ||
+					tokensInvokeGitDepInstall(
+						inner,
+						innerRest,
+						innerCwd ?? activeCwd,
+						mergePrefixEnv(env, innerEnv),
+						innerRaw,
+						inherited,
+						mergeGitAliasOverlays(activeOverlay, innerCtx?.gitAliasOverlay),
+						depth,
+					),
+				false,
+				activeOverlay,
 			);
 		},
 		cwd,
@@ -544,6 +581,7 @@ export function containsRawGitWorktreeMutateCommand(
 					innerEnv?: Map<string, string>,
 					innerCwd?: string,
 					innerHeadExpanded?: boolean,
+					innerOverlay?: GitAliasOverlay,
 				): boolean => {
 					const targetCwd = innerCwd ?? effectiveCwd;
 					const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
@@ -557,7 +595,7 @@ export function containsRawGitWorktreeMutateCommand(
 						inherited,
 						initialHops,
 						scanDepth,
-						activeOverlay,
+						mergeGitAliasOverlays(activeOverlay, innerOverlay),
 					);
 				};
 				if (detect(cmd, rest, raw, undefined, effectiveCwd, Boolean(headExpanded))) return true;
@@ -567,8 +605,10 @@ export function containsRawGitWorktreeMutateCommand(
 					raw,
 					cwd,
 					scanDepth,
-					(inner, innerRest, innerRaw, innerEnv, innerCwd, _innerSegment, innerHeadExpanded) =>
-						detect(inner, innerRest, innerRaw, innerEnv, innerCwd, innerHeadExpanded),
+					(inner, innerRest, innerRaw, innerEnv, innerCwd, _innerSegment, innerHeadExpanded, innerCtx) =>
+						detect(inner, innerRest, innerRaw, innerEnv, innerCwd, innerHeadExpanded, innerCtx?.gitAliasOverlay),
+					false,
+					activeOverlay,
 				);
 			},
 			startCwd,

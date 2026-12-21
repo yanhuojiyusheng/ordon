@@ -607,6 +607,7 @@ function tokensMutateForeignGit(
 			gitAliasScope(rest, subIdx, currentCwd),
 			overrides,
 			env,
+			ctx?.gitAliasOverlay,
 		);
 		if (alias !== undefined) {
 			if ("unknown" in alias) return true;
