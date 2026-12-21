@@ -1420,6 +1420,39 @@ describe("worktree-guard: printf -v arithmetic-subscript bypass", () => {
 	});
 });
 
+describe("worktree-guard: less/more +! shell escapes", () => {
+	it("blocks less/more +! startup commands and script wrappers while allowing safe reads", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`less '+!touch ${repo}/pwn_less' src/a.ts`,
+			`more '+!touch ${repo}/pwn' src/a.ts`,
+			`script -qec "less '+!touch ${repo}/pwn_less' src/a.ts" /dev/null`,
+			`less +!touch ${repo}/pwn_less src/a.ts`,
+			`more '+|touch ${repo}/pwn' src/a.ts`,
+			`less '+s ${repo}/pwn_less' src/a.ts`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected less/more +! block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+		const allowed = [
+			`less README.md`,
+			`less +100 README.md`,
+			`less +G README.md`,
+			`more README.md`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe less/more read allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
 describe("worktree-guard: bash array-subscript arithmetic bypass", () => {
 	it("blocks dangerous array-subscript builtins while allowing safe builtins", () => {
 		const { repo, ownWt } = createWorktreeFixture();

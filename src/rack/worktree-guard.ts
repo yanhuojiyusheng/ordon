@@ -3357,6 +3357,7 @@ function tokensMutateForeignFiles(
 		return false;
 	}
 	if (cmd === "less" || cmd === "more") {
+		if (lessMoreUsesUnsafePlusArgument(rest)) return true;
 		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
 		for (const target of parseLessMoreLogTargets(resolveRestForParser(rest, raw, ctx))) {
 			if (
@@ -5750,6 +5751,20 @@ function parseZipUnzipCommands(rest: string[]): string[] {
 	return commands;
 }
 
+/** `less`/`more` `+command` startup arguments can execute shell escapes (`+!cmd`, `+|cmd`) or save files (`+s file`); only plain line numbers and `+G` are safe before `--`. */
+function lessMoreUsesUnsafePlusArgument(rest: readonly string[]): boolean {
+	let endOpts = false;
+	for (const arg of rest) {
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg.startsWith("+") && !/^\+(?:[0-9]+|G)$/.test(arg)) return true;
+	}
+	return false;
+}
+
 /** Parse less/more log-file write targets (`-o`, `-O`, `--log-file`, `--LOG-FILE`, including case-insensitive prefixes). */
 function parseLessMoreLogTargets(rest: string[]): string[] {
 	const targets: string[] = [];
@@ -6366,7 +6381,9 @@ function isForeignCwdReadOnlyCmd(
 ): boolean {
 	if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return false;
 	if (cmd === "printf") return !printfAssignsDangerousVar(rest, raw, ctx);
-	if (cmd === "less" || cmd === "more") return parseLessMoreLogTargets(rest).length === 0;
+	if (cmd === "less" || cmd === "more") {
+		return !lessMoreUsesUnsafePlusArgument(rest) && parseLessMoreLogTargets(rest).length === 0;
+	}
 	if (cmd === "sort") {
 		const danger = parseSortDangerTargets(rest);
 		return (

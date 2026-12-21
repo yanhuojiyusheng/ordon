@@ -305,6 +305,20 @@ function hasShortFlag(token: string, flagChar: string): boolean {
 	return token.startsWith("-") && !token.startsWith("--") && token.length >= 2 && token.slice(1).includes(flagChar);
 }
 
+/* `less`/`more` `+command` startup arguments can execute shell escapes (`+!cmd`, `+|cmd`) or save files (`+s file`); only plain line numbers and `+G` are safe before `--`. */
+function lessMoreUsesUnsafePlusArgument(args: readonly string[]): boolean {
+	let endOpts = false;
+	for (const arg of args) {
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg.startsWith("+") && !/^\+(?:[0-9]+|G)$/.test(arg)) return true;
+	}
+	return false;
+}
+
 /* `printf -v 'a[$(...)]'` evaluates array subscripts as arithmetic, so every short-option spelling of `-v` before `--` is refused. */
 function printfUsesVarOption(args: readonly string[]): boolean {
 	for (const arg of args) {
@@ -654,7 +668,7 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
  // Switches hidden in arguments that "execute an external command / write a file" are blocked in the allowlist tier too (the sandbox tier needs no such check):
 	// `git grep -O<cmd>` / `git grep --open-files-in-pager`、`less -o` / `--log-file`。
 	if (args.some((w) => hasShortFlag(w, "O") || w.startsWith("--open-files-in-pager") || isLongOptionSpelling(w, ["--log-file", "--LOG-FILE"]))) return false;
-	if ((cmd === "less" || cmd === "more") && args.some((w) => hasShortFlag(w, "o"))) return false;
+	if ((cmd === "less" || cmd === "more") && (args.some((w) => hasShortFlag(w, "o")) || lessMoreUsesUnsafePlusArgument(args))) return false;
 	if (cmd === "git") {
 		let idx = 0;
 		while (idx < args.length && args[idx]!.startsWith("-")) {

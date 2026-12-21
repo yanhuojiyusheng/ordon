@@ -103,6 +103,23 @@ it("rejects less/more long-option prefixes that log output", () => {
 	expect(isReadOnlyCommand("more README.md")).toBe(true);
 });
 
+it("rejects less/more +! shell escapes while allowing safe startup commands", () => {
+	for (const command of [
+		"less '+!touch /tmp/steward-pwn_less' src/a.ts",
+		"more '+!touch /tmp/steward-pwn' src/a.ts",
+		`script -qec "less '+!touch /tmp/steward-pwn_less' src/a.ts" /dev/null`,
+		"less +!touch /tmp/steward-pwn src/a.ts",
+		"less '+|touch /tmp/steward-pwn' src/a.ts",
+		"less '+s /tmp/steward-pwn' src/a.ts",
+		"more '+/needle' src/a.ts",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+	for (const command of ["less README.md", "less +100 README.md", "less +G README.md", "more README.md"]) {
+		expect(isReadOnlyCommand(command), command).toBe(true);
+	}
+});
+
 it("rejects printf -v variable assignments while allowing plain printf", () => {
 	for (const command of [
 		"printf -v 'a[$(touch /tmp/steward-pwn)]' x",
