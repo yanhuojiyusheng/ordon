@@ -4411,6 +4411,7 @@ function devToolMutatesForeignPath(
 	}
 
 	if (cmd === "vitest" || cmd === "jest") {
+		const isVitest = cmd === "vitest";
 		let updateMode = false;
 		let endOpts = false;
 		const operandIndices: number[] = [];
@@ -4428,11 +4429,36 @@ function devToolMutatesForeignPath(
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
 			if (!arg.startsWith("--") && arg.slice(1).includes("u")) updateMode = true;
-			if (name === "--update") {
+			if (name === "--update" || name === "--updateSnapshot") {
 				updateMode = eq >= 0 ? arg.slice(eq + 1).toLowerCase() !== "false" : true;
 				continue;
 			}
-			if (name === "--root" || name === "--attachmentsDir" || name === "--attachments-dir") {
+			if (isVitest) {
+				if (arg === "-r") {
+					const next = rest[i + 1];
+					if (next === undefined || next.startsWith("-")) continue;
+					const resolved = resolveWordText(raw?.[i + 1], next, ctx);
+					i += 1;
+					if (isForeign(resolved)) return true;
+					continue;
+				}
+				if (name === "-r") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+				if (arg.startsWith("-r") && !arg.startsWith("--") && arg.length > 2) {
+					if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+					continue;
+				}
+				if (name === "--dir" || name === "--root" || name === "--attachmentsDir" || name === "--attachments-dir") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+			} else if (name === "--rootDir" || name === "--cacheDirectory") {
 				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
 				if (value.consumed) i += 1;
 				if (isForeign(value.resolved)) return true;
