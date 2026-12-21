@@ -11,7 +11,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { parseContextModeStrict } from "../../rack/rack-protocol.js";
 import { locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf } from "../../team/department.js";
-import { resolvePoolInScope } from "../../team/pool.js";
+import { resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import {
 	enqueueWaitingPoolTaskForHost,
@@ -125,7 +125,16 @@ export async function createTaskForHost(
 	hooks.reloadAssignedTasks();
 	const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(hooks.getTeam().members[assigner]!) : "";
 	const matchedPool = resolvePoolInScope(hooks.getTeam(), target, callerScopeDept);
-	let resolved = locate(hooks.getTeam(), target)?.name ?? target;
+	const locatedMember = locate(hooks.getTeam(), target);
+	// Member ids/codenames and pool names share one target namespace. New hires and pools are mutually exclusive, but a roster
+	// written before that rule (or edited by hand) can hold both: a bare target must fail closed instead of silently letting
+	// the pool shadow the same-named member.
+	if (matchedPool && locatedMember && !stripPoolPrefix(target).explicitPrefix) {
+		throw new Error(
+			`Refused: target "${target}" matches both member ${locatedMember.codename}(${locatedMember.name}) and pool "${matchedPool.name}"; use "pool:${matchedPool.name}" to target the pool or rename one of them.`,
+		);
+	}
+	let resolved = locatedMember?.name ?? target;
 	let claimedFromPool: string | undefined;
 	if (matchedPool) {
 		if (hooks.isPaused()) {

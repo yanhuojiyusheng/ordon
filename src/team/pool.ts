@@ -40,6 +40,16 @@ export function resolvePoolInScope(team: Team, rawTarget: string, scopeDepartmen
 	return pool.department.trim() === scopeDepartment.trim() ? pool : undefined;
 }
 
+/**
+ * Find a pool whose name collides with `label` (trimmed, case-insensitive): member ids/codenames and pool names share
+ * one lookup namespace, so a dispatch target must never match both a member and a pool.
+ */
+export function poolNameCollision(team: Team, label: string): MemberPool | undefined {
+	const lowered = label.trim().toLowerCase();
+	if (!lowered) return undefined;
+	return team.pools?.find((p) => p.name.trim().toLowerCase() === lowered);
+}
+
 /** Validate a new pool name against syntax rules, reserved keywords, existing members, departments, and pools. */
 export function validateNewPoolName(team: Team, rawName: string): { ok: true; name: string } | { ok: false; reason: string } {
 	const name = rawName.trim();
@@ -60,8 +70,9 @@ export function validateNewPoolName(team: Team, rawName: string): { ok: true; na
 	if (team.departments.some((d) => d.name === name)) {
 		return { ok: false, reason: `Pool name "${name}" collides with existing department "${name}".` };
 	}
-	if (team.members[name]) {
-		return { ok: false, reason: `Pool name "${name}" collides with existing member "${name}".` };
+	const memberIdHolder = Object.keys(team.members).find((id) => id.trim().toLowerCase() === lowered);
+	if (memberIdHolder) {
+		return { ok: false, reason: `Pool name "${name}" collides with existing member "${memberIdHolder}".` };
 	}
 	for (const m of Object.values(team.members)) {
 		if (m.codename.trim().toLowerCase() === lowered) {

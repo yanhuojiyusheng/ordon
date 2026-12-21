@@ -4,7 +4,7 @@ import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boa
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
 import { alignDepartments, departmentOf } from "./department.js";
-import { alignPools, POOL_NAME_RE } from "./pool.js";
+import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { isPoolRole, type MemberPool } from "./types.js";
 import { isRole, isStaffRole, ROLES, isThinkingLevel, maxUsage, THINKING_LEVELS, USER_ORIGIN_LABELS, type Department, type Member, type MemberStatus, type MemberUsage, type RecallEntry, type Role, type Team, type ThinkingLevel } from "./types.js";
@@ -910,6 +910,22 @@ export function hireMember(
 	if (codeOwner && codeOwner !== name) {
 		throw new TeamError(`codename "${codename}" is taken by ${codeOwner}, pick another`, paths.team);
 	}
+	// Pool names and member ids/codenames share one dispatch-target namespace: a target matching both a member and a pool
+	// would be ambiguous (the pool claims it first), so hiring either identifier of an existing pool is refused.
+	const poolClash = poolNameCollision(team, name);
+	if (poolClash) {
+		throw new TeamError(
+			`member id "${name}" collides with pool "${poolClash.name}", pick another id (member ids and pool names share one dispatch-target namespace)`,
+			paths.team,
+		);
+	}
+	const codePoolClash = poolNameCollision(team, codename);
+	if (codePoolClash) {
+		throw new TeamError(
+			`codename "${codename}" collides with pool "${codePoolClash.name}", pick another codename (member codenames and pool names share one dispatch-target namespace)`,
+			paths.team,
+		);
+	}
 	if (Object.hasOwn(team.members, codename)) {
 		throw new TeamError(`codename "${codename}" is the id of on-duty member ${codename}, pick another`, paths.team);
 	}
@@ -1119,6 +1135,15 @@ export function validateHireMembers(
 		}
 		if (Object.hasOwn(team.members, name)) throw new TeamError(`member already exists: ${name}`, paths.team);
 		if (names.has(name)) throw new TeamError(`duplicate name in batch: ${name}`, paths.team);
+		// Pool names and member ids/codenames share one dispatch-target namespace (create_wf resolves a target against both),
+		// so a new id must not equal an existing pool name either.
+		const namePoolClash = poolNameCollision(team, name);
+		if (namePoolClash) {
+			throw new TeamError(
+				`member id "${name}" collides with pool "${namePoolClash.name}", pick another id (member ids and pool names share one dispatch-target namespace)`,
+				paths.team,
+			);
+		}
 		// Name and codename share one lookup namespace (locate tries name first, then codename), so a new id must not shadow an existing codename either.
 		const activeCodenameHolder = findCodename(team, name);
 		if (activeCodenameHolder) {
@@ -1150,6 +1175,13 @@ export function validateHireMembers(
 		const code = assertCodename(input.codename, name);
 		const clash = findCodename(team, code) ?? codes.get(code);
 		if (clash) throw new TeamError(`codename "${code}" is taken by ${clash}, pick another`, paths.team);
+		const codePoolClash = poolNameCollision(team, code);
+		if (codePoolClash) {
+			throw new TeamError(
+				`codename "${code}" collides with pool "${codePoolClash.name}", pick another codename (member codenames and pool names share one dispatch-target namespace)`,
+				paths.team,
+			);
+		}
 		if (Object.hasOwn(team.members, code)) {
 			throw new TeamError(`codename "${code}" is the id of on-duty member ${code}, pick another`, paths.team);
 		}
@@ -1319,6 +1351,22 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	if (Object.hasOwn(team.members, entry.member.codename) && entry.member.codename !== entry.name) {
 		throw new TeamError(
 			`codename "${entry.member.codename}" is the id of on-duty member ${entry.member.codename}, so ${entry.name} cannot be recalled: suspend them first or wait until they leave`,
+			"",
+		);
+	}
+	// Pool names share the dispatch-target namespace with member ids/codenames: a pool created while this member was away
+	// would shadow the recalled member on every bare dispatch target.
+	const namePoolClash = poolNameCollision(team, entry.name);
+	if (namePoolClash) {
+		throw new TeamError(
+			`member id "${entry.name}" collides with pool "${namePoolClash.name}", so ${entry.name} cannot be recalled: rename or dissolve the pool first`,
+			"",
+		);
+	}
+	const codePoolClash = poolNameCollision(team, entry.member.codename);
+	if (codePoolClash) {
+		throw new TeamError(
+			`codename "${entry.member.codename}" collides with pool "${codePoolClash.name}", so ${entry.name} cannot be recalled: rename or dissolve the pool first`,
 			"",
 		);
 	}
