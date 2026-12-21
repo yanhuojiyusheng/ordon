@@ -12,7 +12,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const TRACE_CACHE_TTL_MS = 300_000;
 const DISABLE_VALUES = new Set(["", "0", "false", "off", "none", "no"]);
@@ -420,6 +420,34 @@ function classifyTurnCompression(message, action, promptTokens, prevPromptTokens
 	return { kind: "none", ...(postFoldTurn ? detailFields : {}), ...postFlag };
 }
 
+const TEAM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/**
+ * Validate a team name with the same rules as `src/project/paths.ts` (`normalizeTeamName`), rejecting path
+ * separators, dot segments and traversal instead of letting `join(teams, name)` escape the project state tree.
+ */
+function normalizeTeamNameForScript(name) {
+	const trimmed = (name ?? "").trim();
+	if (!trimmed || trimmed === "default") return "default";
+	if (trimmed === "." || trimmed === ".." || !TEAM_NAME_RE.test(trimmed)) {
+		throw new Error(
+			`Invalid team name: ${JSON.stringify(name)} (only 1-64 chars from letters, digits and . _ -, and it must start with a letter or digit)`,
+		);
+	}
+	return trimmed;
+}
+
+/** Resolve `.pi/steward/teams/<team>` (or legacy `.steward/teams/<team>`) and refuse any path escaping its teams dir. */
+function confinedTeamDirForScript(baseDir, team) {
+	const teamsRoot = resolve(baseDir, "teams");
+	const dir = resolve(teamsRoot, team);
+	const rel = relative(teamsRoot, dir);
+	if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+		throw new Error(`Invalid team name: ${JSON.stringify(team)} (must stay inside the project's steward teams directory)`);
+	}
+	return dir;
+}
+
 function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 	const next = join(cwd, ".pi", "steward");
 	const legacy = join(cwd, ".steward");
@@ -433,25 +461,29 @@ function resolveTeamRoot(cwd, teamOpt, env = process.env) {
 			? legacy
 			: next;
 	let team = (teamOpt ?? env.PI_STEWARD_TEAM ?? "").trim();
+	if (team) team = normalizeTeamNameForScript(team);
 	if (!team) {
 		const activeFile = join(projectBase, "active-team");
 		if (existsSync(activeFile)) {
 			try {
 				const raw = readFileSync(activeFile, "utf8").trim();
-				if (raw && raw !== "default" && existsSync(join(projectBase, "teams", raw))) {
-					team = raw;
+				if (raw && raw !== "default") {
+					const activeTeam = normalizeTeamNameForScript(raw);
+					if (existsSync(join(projectBase, "teams", activeTeam))) {
+						team = activeTeam;
+					}
 				}
 			} catch {
-				// ignore broken pointers
+				// ignore broken or invalid pointers
 			}
 		}
 	}
 	const resolved = team || "default";
-	const nextDir = join(next, "teams", resolved);
-	const legacyDir = join(legacy, "teams", resolved);
+	const nextDir = confinedTeamDirForScript(next, resolved);
+	const legacyDir = confinedTeamDirForScript(legacy, resolved);
 	if (existsSync(join(nextDir, "team.json")) || existsSync(nextDir)) return nextDir;
 	if (existsSync(legacyDir)) return legacyDir;
-	return join(projectBase, "teams", resolved);
+	return confinedTeamDirForScript(projectBase, resolved);
 }
 
 function resolveDefaultTraceFile(cwd, teamOpt, env = process.env) {
@@ -1317,4 +1349,10 @@ function main() {
 	printHumanReport(sourceLabel, summary, opts.top);
 }
 
-main();
+try {
+	main();
+} catch (error) {
+	// Clean rejection (e.g. an invalid/traversing --team): report the reason without a stack trace and exit non-zero.
+	process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+	process.exitCode = 1;
+}
