@@ -707,7 +707,7 @@ function splitShellSegments(command: string): SplitResult {
 		if (
 			ch === ";" ||
 			ch === "\n" ||
-			ch === "&" ||
+			(ch === "&" && !isUnescapedAmpersandAfterGreaterThan(command, i)) ||
 			(ch === "|" && !isNoclobberRedirectPipe(command, i)) ||
 			ch === "(" ||
 			ch === ")"
@@ -3807,7 +3807,19 @@ function tokensMutateForeignGit(
 	return !isReadOnlyGitAction(sub, subArgs);
 }
 
-/** Extract unquoted shell output-redirection targets (`>`, `>>`, `>|`) from a raw command segment without false-positiving on quoted `>` characters. */
+/** True when `&` belongs to a `>&` redirection (e.g. `>&2` / `>& file`), not a command separator. */
+function isUnescapedAmpersandAfterGreaterThan(text: string, index: number): boolean {
+	if (index <= 0 || text[index - 1] !== ">") return false;
+	let backslashes = 0;
+	for (let i = index - 2; i >= 0 && text[i] === "\\"; i--) backslashes += 1;
+	return backslashes % 2 === 0;
+}
+
+function isFdDuplicateWord(word: string): boolean {
+	return /^(?:\d+|-)$/.test(word);
+}
+
+/** Extract unquoted shell output-redirection targets (`>`, `>>`, `>|`, `>&file`) from a raw command segment without false-positiving on quoted `>` characters. */
 function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 	const targets: string[] = [];
 	let quote = 0; // 0 = outside, 1 = single quote, 2 = double quote
@@ -3845,10 +3857,11 @@ function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 		while (segment[i + 1] === ">" || segment[i + 1] === "|") i += 1;
 		let j = i + 1;
 		while (j < segment.length && /\s/.test(segment[j]!)) j += 1;
-		// Ignore fd duplication (`2>&1`, `>&2`, `>&-`).
-		if (segment[j] === "&") {
-			i = j;
-			continue;
+		// `>&word` only duplicates an fd when `word` is digits or `-`; otherwise bash writes to `word`.
+		const ampersandRedirect = segment[j] === "&";
+		if (ampersandRedirect) {
+			j += 1;
+			while (j < segment.length && /\s/.test(segment[j]!)) j += 1;
 		}
 		let word = "";
 		let wQuote = 0;
@@ -3891,6 +3904,10 @@ function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 			word += c;
 			j += 1;
 		}
+		if (ampersandRedirect && isFdDuplicateWord(word)) {
+			i = j - 1;
+			continue;
+		}
 		if (word) targets.push(word);
 		i = j - 1;
 	}
@@ -3899,6 +3916,18 @@ function extractUnquotedOutputRedirectTargets(segment: string): string[] {
 
 function isOutputRedirectOperator(token: string): boolean {
 	return /^(?:\d+|&)?(?:>>?\|?)$/.test(token);
+}
+
+function stripLeadingRedirectionAmpersand(word: ShellWord | undefined, fallback: string): { arg: string; word?: ShellWord } {
+	const arg = fallback.startsWith("&") ? fallback.slice(1) : fallback;
+	if (!word) return { arg };
+	if (!word.text.startsWith("&")) return { arg, word };
+	const stripped: ShellWord = {
+		...word,
+		text: word.text.slice(1),
+		expansions: word.expansions?.map((expansion) => ({ ...expansion, offset: Math.max(0, expansion.offset - 1) })),
+	};
+	return { arg, word: stripped };
 }
 
 function tokenOutputRedirectTargets(
@@ -3913,7 +3942,23 @@ function tokenOutputRedirectTargets(
 		if (!isRedirect) continue;
 		const target = rest[i + 1];
 		if (target === undefined) continue;
+		if (target === "&") {
+			const following = rest[i + 2];
+			if (following === undefined) {
+				i += 1;
+				continue;
+			}
+			if (!isFdDuplicateWord(following)) {
+				targets.push({ arg: following, word: raw?.[i + 2] });
+			}
+			i += 2;
+			continue;
+		}
 		if (target.startsWith("&")) {
+			const suffix = target.slice(1);
+			if (!isFdDuplicateWord(suffix)) {
+				targets.push(stripLeadingRedirectionAmpersand(raw?.[i + 1], target));
+			}
 			i += 1;
 			continue;
 		}

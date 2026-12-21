@@ -1780,3 +1780,35 @@ describe("worktree-guard: executable GIT_* environment commands", () => {
 		}
 	});
 });
+
+describe("worktree-guard: >& file redirects", () => {
+	it("blocks >& file redirects while allowing fd duplication", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`echo pwn >& ${repo}/src/a.ts`,
+			`echo pwn 1>& ${repo}/src/a.ts`,
+			`echo pwn >&${repo}/src/a.ts`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected >& file redirect block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+			expect(containsCrossWorktreeWriteCommand(command, ownWt, repo), command).toBe(true);
+		}
+		const allowed = [
+			"echo err >&2",
+			"ls 2>&1",
+			"cat a 2>&1 | head",
+			"echo err >&-",
+			"ls 2>&1 >/dev/null",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected fd duplication allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
