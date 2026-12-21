@@ -706,8 +706,18 @@ export class RosterController {
 					if (found) movedExistingSet.add(found.name);
 				}
 			}
-			const batchHireNames = new Set(effectiveInputs.map((i) => i.name.trim()).filter(Boolean));
-			const batchDeptNames = new Set(effectiveInputs.map((i) => i.department?.trim()).filter(Boolean));
+			const batchHireIdentities = new Set<string>();
+			for (const item of effectiveInputs) {
+				const cleanName = item.name.trim().toLowerCase();
+				if (cleanName) batchHireIdentities.add(cleanName);
+				const cleanCodename = item.codename?.trim().toLowerCase();
+				if (cleanCodename) batchHireIdentities.add(cleanCodename);
+			}
+			const batchDeptNames = new Set(
+				effectiveInputs
+					.map((i) => i.department?.trim().toLowerCase())
+					.filter((v): v is string => Boolean(v)),
+			);
 			const seenPools = new Set<string>();
 			const assignedPoolMembers = new Set<string>();
 
@@ -759,7 +769,8 @@ export class RosterController {
 						return { ok: false, status: "error", members: [], message: nameCheck.reason };
 					}
 					poolName = nameCheck.name;
-					if (batchHireNames.has(poolName) || batchDeptNames.has(poolName)) {
+					const poolKey = poolName.toLowerCase();
+					if (batchHireIdentities.has(poolKey) || batchDeptNames.has(poolKey)) {
 						return {
 							ok: false,
 							status: "error",

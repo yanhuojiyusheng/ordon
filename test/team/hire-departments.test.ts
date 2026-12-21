@@ -610,3 +610,34 @@ it("model-side hire tools omit model and thinkingLevel from schemas and ignore r
 		rt.stop();
 	}
 });
+
+it("hire({ pools }) rejects pool name colliding with a same-batch new member codename before hiring anyone", async () => {
+	const dir = makeTempDir("steward-hire-pool-codename-");
+	const paths = stewardPaths(dir);
+	const rt = makeRuntime(dir, { approve: true });
+	try {
+		const bossTool = createBossHireTool(() => rt);
+		const res = await bossTool.execute(
+			"pool-codename-collision",
+			{
+				pools: [
+					{
+						name: "ada",
+						role: "worker",
+						members: [{ name: "w1", codename: "Ada" }],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			dummyCtx,
+		);
+		expect(res.isError, `collision with same-batch codename must fail closed: ${textOf(res)}`).toBe(true);
+		expect(textOf(res)).toContain('pool name "ada" collides');
+		const team = loadTeam(paths);
+		expect(Object.keys(team.members), "no stray member may be hired when pool precheck fails").toEqual([]);
+		expect(team.pools ?? [], "no pool may be created on collision").toEqual([]);
+	} finally {
+		rt.stop();
+	}
+});
