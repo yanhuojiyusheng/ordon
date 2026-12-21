@@ -692,3 +692,51 @@ describe("redactCommandSecrets openssl -k, Vault tokens and Pulumi --secret valu
 		}
 	});
 });
+
+describe("redactCommandSecrets known token prefixes", () => {
+	it("redacts common provider token prefixes while leaving short words and variable-like text intact", () => {
+		const tokens = [
+			"glpat-abcdefghijklmnop1234567890",
+			"npm_abcdefghijklmnop1234567890",
+			"dckr_pat_abcdefghijklmnop1234567890",
+			"dop_v1_abcdefghijklmnop1234567890",
+			"sq0atp-abcdefghijklmnop1234567890",
+			"SG.abcdefghijklmnop1234.abcdefghijklmnopqrstuvwxyz1234567890",
+			"SG.abcdefghijklmnop1234567890",
+			"hf_abcdefghijklmnop1234567890",
+			"sk_live_abcdefghijklmnop1234567890",
+			"sk_test_abcdefghijklmnop1234567890",
+			"PMAK-abcdefghijklmnop1234567890",
+			"lin_api_abcdefghijklmnop1234567890",
+			"snyk_abcdefghijklmnop1234567890",
+		];
+		for (const token of tokens) {
+			const input = `echo ${token}`;
+			const redacted = redactCommandSecrets(input);
+			expect(redacted, token).toBe("echo [REDACTED]");
+			expect(redacted, token).not.toContain(token);
+			expect(redactCommandSecrets(redacted), `idempotent: ${token}`).toBe(redacted);
+		}
+
+		for (const safe of [
+			"SG.Example sentence with dots.",
+			"SG.shortword",
+			"npm_shortword",
+			"npm_config_verify_deps_before_run=false pnpm test",
+			"hf_shortword",
+			"hf_cache_dir_should_stay_readable",
+			"glpat-short",
+			"dckr_pat_short",
+			"dop_v1_short",
+			"sq0atp-short",
+			"sk_live_short",
+			"sk_test_short",
+			"PMAK-short",
+			"lin_api_short",
+			"snyk_short",
+			"plain SG value and npm_ variable and hf_ prefix",
+		]) {
+			expect(redactCommandSecrets(safe), safe).toBe(safe);
+		}
+	});
+});
