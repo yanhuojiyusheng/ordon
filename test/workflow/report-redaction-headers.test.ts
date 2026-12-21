@@ -414,3 +414,30 @@ it("redacts secrets in summarizeReceipt, persisted tasks.json lastReportText, an
 		rt.stop();
 	}
 });
+
+it("masks curl short options whose value is attached (`-b'session=…'`, `-bsession=…`, `-HX-Api-Key:…`, `-H'X-Cookie: a=b'`)", () => {
+	const MASK = "[REDACTED]";
+	const positives: Array<[string, string]> = [
+		["curl -b'session=curlSession42' http://x", `curl -b'${MASK}' http://x`],
+		["curl -bsession=curlSession42 http://x", `curl -b${MASK} http://x`],
+		["curl -HX-Api-Key:curlKey42 http://x", `curl -HX-Api-Key:${MASK} http://x`],
+		["curl -H'X-Api-Key: curlKey42' http://x", `curl -H'X-Api-Key: ${MASK}' http://x`],
+		["curl -H'X-Cookie: a=b' http://x", `curl -H'X-Cookie: ${MASK}' http://x`],
+		["curl -uuser:curlPass42 http://x", `curl -u${MASK} http://x`],
+	];
+	for (const [input, expected] of positives) {
+		const redacted = redactCommandSecrets(input);
+		expect(redacted, input).toBe(expected);
+		expect(redacted, input).not.toMatch(/curlSession42|curlKey42|curlPass42/);
+		expect(redactCommandSecrets(redacted), `idempotent: ${input}`).toBe(redacted);
+	}
+	for (const safe of [
+		"curl -b /tmp/cookies.txt http://x",
+		"curl -b/tmp/cookies.txt http://x",
+		"curl -sS http://x",
+		"curl -HAccept:application/json http://x",
+		"the -b flag stores an output file; the -H flag adds a header",
+	]) {
+		expect(redactCommandSecrets(safe), safe).toBe(safe);
+	}
+});

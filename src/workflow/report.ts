@@ -123,14 +123,14 @@ const QUERY_SECRET_RE = /([?&](?:X-Amz-Signature|signature|sig)=)([^&\s"'<>\\`;|
  * line-scoped, so surrounding report text stays intact, and ordinary prose (`the cookie policy: …`) never matches this anchored form.
  */
 const HEADER_CRED_RE =
-	/(^[ \t]*)((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)([^\r\n]+)/gim;
+	/(^[ \t]*)((?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)([^\r\n]+)/gim;
 /**
  * A header inside a quoted argument (`-H "Cookie: …"`, JSON header objects) must end at its own closing quote, otherwise the
  * URL after a curl flag or the next JSON key would be swallowed. Quoted forms accept escaped quotes, and the bare form also
  * keeps `\"` escapes together so a quoted curl argument stays parseable by `FLAG_HEADER_CRED_RE`.
  */
 const QUOTED_HEADER_CRED_RE =
-	/(["'])((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?:\\.|[^"'\\\r\n])+)/gim;
+	/(["'])((?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?:\\.|[^"'\\\r\n])+)/gim;
 /**
  * Credential headers embedded mid-sentence (`done PRIVATE-TOKEN: <secret> was used`).
  *
@@ -139,7 +139,7 @@ const QUOTED_HEADER_CRED_RE =
  * inline header survive.
  */
 const INLINE_TOKEN_HEADER_CRED_RE =
-	/((?:^|[^\w-])(?:private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*"?\s*:\s*)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
+	/((?:^|[^\w-])(?:private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|x-cookie|api-key)\s*"?\s*:\s*)("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/gi;
 /**
  * Inline `Authorization`/`Proxy-Authorization` needs a real scheme: a bare `authorization: required` in prose stays green,
  * while `token`, `Bearer`, `Basic` and `Negotiate` values are masked. Digest/AWS4 params are handled separately below because
@@ -170,9 +170,10 @@ const INLINE_COOKIE_BARE_RE =
 /**
  * `curl -H/--header` arguments are a single shell token, so their value must not swallow the following URL.
  * Redact only when the token itself is a credential header (the whole value is masked, keeping the wrapping quotes); escaped
- * quotes inside a quoted argument are part of that token, so they must not end the match early.
+ * quotes inside a quoted argument are part of that token, so they must not end the match early. getopt short options accept an
+ * attached value (`-H'Cookie: a=b'`, `-HX-Api-Key:secret`, `-HX-Api-Key: secret`), so `-H` may be followed directly by it.
  */
-const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+))("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s;|&]+)/gi;
+const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=])))("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s;|&]+)/gi;
 /**
  * Credential options of the real HTTP clients (`curl -u user:pass`, `curl --user user:pass`, `curl --user=user:pass`).
  *
@@ -181,8 +182,11 @@ const FLAG_HEADER_CRED_RE = /((?:^|[ \t])(?:-H|--header)(?:[ \t]*=[ \t]*|[ \t]+)
  */
 const CLI_USER_SECRET_RE =
 	/(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:[ \t]+(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|[ \t]+(?:-u|-U)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
-/** `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable. */
-const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b|\s--cookie)(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
+/**
+ * `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable.
+ * getopt short options accept an attached value (`-b'session=…'`, `-bsession=…`), matching the `--cookie` forms.
+ */
+const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))|\s--cookie(?:[ \t]*=[ \t]*|[ \t]+)))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
 /** `sshpass -p<password>` / `sshpass -vp <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
 const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-[A-Za-z]*p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
@@ -699,7 +703,7 @@ export function redactCommandSecrets(text: string): string {
 		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
 			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
 			const inner = quote ? arg.slice(1, -1) : arg;
-			const parsed = /^((?:cookie|set-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*:\s*)(.*)$/i.exec(inner);
+			const parsed = /^((?:cookie|set-cookie|x-cookie|authorization|proxy-authorization|private-token|x-gitlab-token|x-api-key|x-auth-token|x-access-token|x-session-id|x-csrf-token|api-key)\s*:\s*)(.*)$/i.exec(inner);
 			return parsed ? `${prefix}${quote}${parsed[1]}[REDACTED]${quote}` : _match;
 		})
 		.replace(INLINE_DIGEST_AUTH_CRED_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
