@@ -1016,7 +1016,7 @@ function formatCancelledCard(
 	}
 	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
 	if (warning) lines.push(`Warning: ${clipText(redactCommandSecrets(warning), 300, "…")}`);
-	lines.push(`[next] create_wf({ wfId: "${wf.id}", ... })`);
+	lines.push("[next] create_wf(...) (archived; omit wfId to start a new workflow)");
 	return lines.join("\n");
 }
 

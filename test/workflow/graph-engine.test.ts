@@ -1048,7 +1048,10 @@ describe("workflow node task cancellation settlement", () => {
 			h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${wfId}`) || r.includes(`[WF DONE] ${wfId}`)),
 			"a cancelled workflow must not emit completion/settlement cards",
 		).toBe(false);
-		expect(h.bossReceipts.some((r) => r.includes(`[WF CANCELLED] ${wfId}`))).toBe(true);
+		const cancelledCard = h.bossReceipts.find((r) => r.includes(`[WF CANCELLED] ${wfId}`));
+		expect(cancelledCard).toBeDefined();
+		expect(cancelledCard, "archived cancelled card must not suggest reusing the archived wfId").not.toContain(`create_wf({ wfId: "${wfId}"`);
+		expect(cancelledCard).toContain("omit wfId to start a new workflow");
 	});
 });
 

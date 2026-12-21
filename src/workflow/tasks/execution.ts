@@ -907,7 +907,7 @@ export function settleTaskOutcomeForHost(
 					}
 				}
 			}
-			const closedAutoPlan = !error || reported ? autoCompleteFinalPlanStep(rec.plan) : undefined;
+			const closedAutoPlan = (!error && !workflowStepUndelivered) || reported ? autoCompleteFinalPlanStep(rec.plan) : undefined;
 			if (closedAutoPlan && closedAutoPlan !== rec.plan) {
 				rec.plan = closedAutoPlan;
 				stampPlanEpoch(rec);
