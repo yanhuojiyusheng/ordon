@@ -104,8 +104,8 @@ function candidateVerdictText(rawLine: string): string {
 /** Classify a stripped candidate line into a canonical verdict, or `null` when it has no leading verdict keyword. */
 function classifyVerdictCandidate(candidate: string): ReviewVerdictStatus | null {
 	if (
-		/^(?:changes[\s_-]+required|needs[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed)?|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(candidate) ||
-		/^(?:需修改|需要修改|打回|不通过|拒绝|升级)/.test(candidate)
+		/^(?:changes[\s_-]+(?:required|requested|needed)|needs[\s_-]+(?:changes|updates|work|revision)|requires[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed|ing|ure)?(?![A-Za-z0-9])(?![-_\s]*free\b)|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(candidate) ||
+		/^(?:需修改|需要修改|待修改|有修改|失败|未通过|未达标|不达标|不满足|存在问题|打回|不通过|拒绝|升级)/.test(candidate)
 	) {
 		return "changes_required";
 	}
