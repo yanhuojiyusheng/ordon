@@ -257,6 +257,13 @@ function drawTopBar(
 	const maxLeftX = Math.max(x, rightX - 1);
 	x += canvas.drawText(x, 0, ` pi-steward · ${snapshot.project} `, palette.style("accent", { bold: true }), maxLeftX - x, true, palette.ascii);
 
+	const taskBadge = snapshot.tasks.length > 0
+		? fill(lang, state.tasksOpen ? TXT.topBar.tasksOpen : TXT.topBar.tasksIdle, { n: snapshot.tasks.length })
+		: undefined;
+	// Reserve the badge's real width before laying out the title: a fixed 9-cell guard let a 14+/16+ cell badge clip mid-word
+	// // (`drawText(..., ellipsis = false)` drops the tail silently), hiding the count instead of truncating the title.
+	const taskBadgeW = taskBadge ? visibleWidth(taskBadge) : 0;
+
 	if (snapshot.taskTitle && x + 6 < maxLeftX) {
 		const bossCounts = snapshot.boss.plan?.steps.length ? planCounts(snapshot.boss.plan) : undefined;
 		const tag = bossCounts
@@ -265,7 +272,7 @@ function drawTopBar(
 				? phaseLabel(snapshot.draftPhase, lang)
 				: undefined;
 		const taskStr = `${hChar} ${snapshot.taskTitle}${tag ? ` (${tag})` : ""} `;
-		x += canvas.drawText(x, 0, taskStr, palette.style("text"), maxLeftX - x, true, palette.ascii);
+		x += canvas.drawText(x, 0, taskStr, palette.style("text"), maxLeftX - x - taskBadgeW, true, palette.ascii);
 	}
 
 	if (snapshot.alertCount > 0 && x + 5 < maxLeftX) {
@@ -275,12 +282,7 @@ function drawTopBar(
 		x += canvas.drawText(x, 0, ` ${alertIcon}${snapshot.alertCount} `, alertStyle, maxLeftX - x, false, palette.ascii);
 	}
 
-	if (snapshot.tasks.length > 0 && x + 8 < maxLeftX) {
-		const taskBadge = fill(
-			lang,
-			state.tasksOpen ? TXT.topBar.tasksOpen : TXT.topBar.tasksIdle,
-			{ n: snapshot.tasks.length },
-		);
+	if (taskBadge && x + taskBadgeW <= maxLeftX) {
 		const taskStyle = state.tasksOpen
 			? palette.style("accent", { bold: true, inverse: true })
 			: palette.style("success", { bold: true });
