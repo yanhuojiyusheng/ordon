@@ -6,7 +6,7 @@
 import { withStateLock } from "../../project/lock.js";
 import { assertSafeName, reportFile } from "../../project/paths.js";
 import { parseContextModeStrict, type ContextMode } from "../../rack/rack-protocol.js";
-import { authorize, locate } from "../../team/authz.js";
+import { authorize, locate, verifyActorGeneration } from "../../team/authz.js";
 import { departmentAncestors, departmentBy, departmentOf } from "../../team/department.js";
 import {
 	alignPools,
@@ -225,8 +225,9 @@ export async function handlePoolActionForHost(
 	hooks: PoolSchedulerHooks,
 	actor: string,
 	params: PoolToolParams,
-	_options: { actorGeneration?: number } = {},
+	options: { actorGeneration?: number } = {},
 ): Promise<PoolActionResult> {
+	const actorGeneration = options.actorGeneration;
 	if ((params as Record<string, unknown>).hire !== undefined) {
 		return {
 			ok: false,
@@ -236,6 +237,9 @@ export async function handlePoolActionForHost(
 	}
 	const team0 = host.reload();
 	hooks.reloadAssignedTasks();
+	// Lock-free first line of defence against a same-name rehire; the authoritative check runs against the roster read inside each lock below.
+	const entryGeneration = verifyActorGeneration(team0, actor, actorGeneration);
+	if (!entryGeneration.ok) return { ok: false, message: entryGeneration.reason ?? "Refused: pool action unauthorized." };
 	const scopeRes = callerScopeDepartment(team0, actor);
 	if (!scopeRes.ok) return { ok: false, message: scopeRes.reason };
 	const scopeDept = scopeRes.department;
@@ -318,6 +322,11 @@ export async function handlePoolActionForHost(
 		let persistErr: string | undefined;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
+			const liveGeneration = verifyActorGeneration(disk, actor, actorGeneration);
+			if (!liveGeneration.ok) {
+				persistErr = liveGeneration.reason ?? "Refused: pool action unauthorized.";
+				return;
+			}
 			const recheck = validateNewPoolName(disk, poolName);
 			if (!recheck.ok) {
 				persistErr = recheck.reason;
@@ -404,6 +413,11 @@ export async function handlePoolActionForHost(
 		let persistErr: string | undefined;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
+			const liveGeneration = verifyActorGeneration(disk, actor, actorGeneration);
+			if (!liveGeneration.ok) {
+				persistErr = liveGeneration.reason ?? "Refused: pool action unauthorized.";
+				return;
+			}
 			const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
 			if (!livePool) {
 				persistErr = `Pool "${existingPool.name}" no longer exists.`;
@@ -464,6 +478,11 @@ export async function handlePoolActionForHost(
 		let removeErr: string | undefined;
 		withStateLock(host.paths, () => {
 			const disk = loadTeam(host.paths);
+			const liveGeneration = verifyActorGeneration(disk, actor, actorGeneration);
+			if (!liveGeneration.ok) {
+				removeErr = liveGeneration.reason ?? "Refused: pool action unauthorized.";
+				return;
+			}
 			const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
 			if (!livePool) return;
 			const remaining = livePool.members.filter((m) => !toRemove.includes(m));
@@ -505,6 +524,11 @@ export async function handlePoolActionForHost(
 	let dissolveErr: string | undefined;
 	withStateLock(host.paths, () => {
 		const disk = loadTeam(host.paths);
+		const liveGeneration = verifyActorGeneration(disk, actor, actorGeneration);
+		if (!liveGeneration.ok) {
+			dissolveErr = liveGeneration.reason ?? "Refused: pool action unauthorized.";
+			return;
+		}
 		const livePool = resolvePoolInScope(disk, existingPool.name, scopeDept);
 		if (!livePool) {
 			dissolveErr = `Refused: pool "${existingPool.name}" no longer exists.`;
