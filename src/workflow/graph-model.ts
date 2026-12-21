@@ -64,7 +64,7 @@ export const MAX_LOOP_BOUND = 5;
 
 /** Model/tool-side node input (kind inferred from `run` vs `target`). */
 export interface GraphNodeInput {
-	run?: string[];
+	run?: string | string[];
 	integration?: AcceptanceIntegrationMode;
 	target?: string;
 	goal?: string;
@@ -402,7 +402,9 @@ export function parseGraphEdge(input: GraphEdgeInput): ParsedEdge[] {
 
 	const segments = body.split(/\s*(?:->|→)\s*/);
 	if (segments.length < 2) {
-		throw new Error(`Edge "${source}" must connect at least two endpoints with "->".`);
+		throw new Error(
+			`Edge "${source}" must connect at least two endpoints with "->", e.g. "work -> gate" or "gate -> work (fail, max=2)".`,
+		);
 	}
 	const hops: ParsedEdge[] = [];
 	for (let i = 0; i < segments.length - 1; i += 1) {
@@ -526,10 +528,14 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 	}
 	const kinds = [hasRun, Boolean(target)].filter(Boolean).length;
 	if (kinds === 0) {
-		throw new Error(`Node "${id}" needs exactly one of: target (agent) or run (commands).`);
+		throw new Error(
+			`Node "${id}" needs exactly one of: target (agent) or run (commands), e.g. { target: "w1", goal: "..." } or { run: ["..."] }.`,
+		);
 	}
 	if (kinds > 1) {
-		throw new Error(`Node "${id}" mixes node kinds; use either target (agent) or run (commands).`);
+		throw new Error(
+			`Node "${id}" mixes node kinds; use either target (agent) or run (commands) — split into two nodes linked by edges: ["work -> gate", "gate -> work (fail, max=2)"].`,
+		);
 	}
 	const goal = input.goal?.trim() || undefined;
 	const base = { id, state: "waiting" as const, activations: 0, updatedAt: ctx.now };
@@ -538,8 +544,13 @@ function compileNode(id: string, input: GraphNodeInput, ctx: CompileGraphContext
 		const stray = (["writeScope", "files", "readOnly", "isolate", "independent", "contextMode", "goal", "title"] as const).filter(
 			(k) => input[k] !== undefined,
 		);
-		if (stray.length) throw new Error(`Run node "${id}" only accepts run and integration (got ${stray.join(", ")}).`);
-		const run = validateRunCommands(id, Array.isArray(input.run) ? input.run : []);
+		if (stray.length) {
+			throw new Error(
+				`Run node "${id}" only accepts run and integration (got ${stray.join(", ")}); put agent fields on a separate target node and link them via edges.`,
+			);
+		}
+		const rawRun = typeof input.run === "string" ? [input.run] : Array.isArray(input.run) ? input.run : [];
+		const run = validateRunCommands(id, rawRun);
 		return { ...base, kind: "run", pipe: "none", run, ...(input.integration ? { integration: input.integration } : {}) };
 	}
 
@@ -934,7 +945,9 @@ function compileSingleComponent(
 		}
 		const reachFromTo = bfsReach([e.to], internalAdj);
 		if (!reachFromTo.has(e.from)) {
-			throw new Error(`Edge "${e.from} -> ${e.to}" has max=${e.max} but is not part of any cycle.`);
+			throw new Error(
+				`Edge "${e.from} -> ${e.to}" has max=${e.max} but is not part of any cycle (add a back-edge like "${e.to} -> ${e.from} (fail, max=2)" or remove max).`,
+			);
 		}
 	}
 	const unboundedEdges = internalEdges.filter((e) => e.max === undefined);
@@ -1018,7 +1031,7 @@ function compileSingleComponent(
 export function compileWorkflowComponents(
 	input: {
 		nodes: Record<string, GraphNodeInput>;
-		edges?: readonly GraphEdgeInput[];
+		edges?: GraphEdgeInput | readonly GraphEdgeInput[];
 		output?: readonly string[];
 	},
 	ctx: CompileGraphContext,
@@ -1053,8 +1066,10 @@ export function compileWorkflowComponents(
 	}
 
 	// Parse and validate all explicit edges.
+	const rawEdges: readonly GraphEdgeInput[] =
+		input.edges === undefined ? [] : Array.isArray(input.edges) ? input.edges : [input.edges as GraphEdgeInput];
 	const parsed: ParsedEdge[] = [];
-	for (const raw of input.edges ?? []) parsed.push(...parseGraphEdge(raw));
+	for (const raw of rawEdges) parsed.push(...parseGraphEdge(raw));
 	if (parsed.length > MAX_GRAPH_EDGES) {
 		throw new Error(`Workflow cannot exceed ${MAX_GRAPH_EDGES} edges (got ${parsed.length}).`);
 	}
@@ -1142,7 +1157,7 @@ export function compileWorkflowComponents(
 export function compileWorkflowGraph(
 	input: {
 		nodes: Record<string, GraphNodeInput>;
-		edges?: readonly GraphEdgeInput[];
+		edges?: GraphEdgeInput | readonly GraphEdgeInput[];
 		output?: readonly string[];
 	},
 	ctx: CompileGraphContext,

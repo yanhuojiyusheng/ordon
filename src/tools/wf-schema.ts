@@ -66,16 +66,18 @@ function makeAgentStepProps(describe: boolean, targetDescription?: string) {
 	};
 }
 
+const runCommandsSchema = Type.Union(
+	[
+		Type.String({ minLength: 1 }),
+		Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_RUN_COMMANDS }),
+	],
+	{ description: "0-token shell command(s) in pipeline worktree (pass/fail; no git push)" },
+);
+
 export const wfNodeInputSchema = Type.Object(
 	{
 		...makeAgentStepProps(false),
-		run: Type.Optional(
-			Type.Array(Type.String({ minLength: 1 }), {
-				minItems: 1,
-				maxItems: MAX_RUN_COMMANDS,
-				description: "0-token shell commands in pipeline worktree (pass/fail; no git push)",
-			}),
-		),
+		run: Type.Optional(runCommandsSchema),
 		integration: Type.Optional(
 			Type.Enum(["on-overlap", "always", "never"], {
 				description: "[run] Trial-merge check if base branch advanced",
@@ -85,7 +87,7 @@ export const wfNodeInputSchema = Type.Object(
 	},
 	{
 		description:
-			"Either an Agent step ({ target, goal, writeScope?, files?, context?, readOnly?, independent?, pipe?, ... } — identical to top-level fields) OR a host 0-token shell gate ({ run: [...], integration? }).",
+			"Either an Agent step ({ target, goal, writeScope?, files?, context?, readOnly?, independent?, pipe?, ... } — identical to top-level fields) OR a host 0-token shell gate ({ run: [...] | string, integration? }).",
 	},
 );
 
@@ -139,9 +141,9 @@ const commonCreateWfProps = {
 		}),
 	),
 	edges: Type.Optional(
-		Type.Array(wfEdgeInputSchema, {
+		Type.Union([Type.String({ minLength: 1 }), Type.Array(wfEdgeInputSchema)], {
 			description:
-				'[graph] Directed edges (no "owner"), e.g. "a -> b -> c", "audit#F1 -> fix (fail, max=2, pipe=full)", "<upstreamWfId> -> join". Cycles need max (1..5).',
+				'[graph] Directed edges (no "owner"), e.g. "a -> b -> c", "gate -> work (fail, max=2)", "audit#F1 -> fix (fail, pipe=full)", "<upstreamWfId> -> join". Cycles need max (1..5).',
 		}),
 	),
 	output: Type.Optional(outputSchema),
@@ -406,7 +408,7 @@ export function normalizeCreateWfRequest(
 		const straySingle = TOP_SINGLE_ONLY_KEYS.filter((k) => raw[k] !== undefined);
 		if (straySingle.length > 0) {
 			throw new Error(
-				`create_wf cannot combine nodes with top-level single-node field(s) (${straySingle.join(", ")}); move them inside nodes[nodeId].`,
+				`create_wf cannot combine nodes with top-level single-node field(s) (${straySingle.join(", ")}); move them inside nodes[nodeId], e.g. { nodes: { work: { target: "w1", goal: "..." }, gate: { run: ["..."] } }, edges: ["work -> gate"] }.`,
 			);
 		}
 		const rawNodes = raw.nodes ?? {};
@@ -431,10 +433,11 @@ export function normalizeCreateWfRequest(
 					`Node "${id}": Target "boss" is only valid as a top-level root objective: create_wf({ target: "boss", goal }); never include "boss" inside nodes.`,
 				);
 			}
+			const coercedRun = typeof def.run === "string" ? [def.run] : def.run;
 			nodes[id] = {
 				...(def.target !== undefined ? { target: def.target } : {}),
 				...(def.goal !== undefined ? { goal: def.goal } : {}),
-				...(def.run !== undefined ? { run: def.run } : {}),
+				...(coercedRun !== undefined ? { run: coercedRun } : {}),
 				...(def.title !== undefined ? { title: def.title } : {}),
 				...(def.context !== undefined ? { context: def.context } : {}),
 				...(def.files !== undefined ? { files: def.files } : {}),
@@ -447,13 +450,21 @@ export function normalizeCreateWfRequest(
 				...(def.integration !== undefined ? { integration: def.integration } : {}),
 			};
 		}
+		const coercedEdges: GraphEdgeInput[] =
+			typeof raw.edges === "string"
+				? raw.edges.trim()
+					? [raw.edges]
+					: []
+				: Array.isArray(raw.edges)
+					? (raw.edges as GraphEdgeInput[])
+					: [];
 		return {
 			mode: "graph",
 			...(wfId ? { wfId } : {}),
 			...(name ? { name } : {}),
 			...(parentWfId ? { parentWfId } : {}),
 			nodes,
-			...(raw.edges?.length ? { edges: raw.edges as GraphEdgeInput[] } : {}),
+			...(coercedEdges.length ? { edges: coercedEdges } : {}),
 			...(output?.length ? { output } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
 		};
@@ -461,7 +472,7 @@ export function normalizeCreateWfRequest(
 
 	if (!hasTargetField) {
 		throw new Error(
-			"create_wf requires either { target, goal, ... } (1-node shortcut) or { nodes, edges?, output? } (graph workspace).",
+			"create_wf requires either { nodes, edges?, output? } (graph workspace) or { target, goal, ... } (1-node shortcut).",
 		);
 	}
 	const target = raw.target?.trim() ?? "";
@@ -470,7 +481,7 @@ export function normalizeCreateWfRequest(
 	}
 	if (raw.edges !== undefined || raw.output !== undefined) {
 		throw new Error(
-			"create_wf cannot combine single target shortcut with edges or output; use { nodes, edges?, output? } for graphs.",
+			'create_wf cannot combine single target shortcut with edges or output; use { nodes: { work: { target: "w1", goal: "..." }, gate: { run: ["..."] } }, edges: ["work -> gate"] }.',
 		);
 	}
 

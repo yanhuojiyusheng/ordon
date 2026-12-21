@@ -3,9 +3,12 @@
  * schema normalizer (`src/tools/wf-schema.ts`), and ASCII topology renderer (`src/workflow/graph-render.ts`).
  */
 
+import { Value } from "typebox/value";
 import { describe, expect, it } from "vitest";
 import {
 	assertNoForbiddenCreateWfParams,
+	bossCreateWfParametersSchema,
+	memberCreateWfParametersSchema,
 	normalizeCreateWfRequest,
 	parseWriteScopeShorthand,
 } from "../../src/tools/wf-schema.ts";
@@ -149,6 +152,75 @@ describe("v3.1 workflow schema & forbidden parameter guards", () => {
 			{ file: ".gitignore" },
 			{ dir: ".github" },
 		]);
+	});
+
+	it("coerces bare string run and edges inputs across TypeBox schema, normalizer, and graph compiler", () => {
+		const payload = {
+			nodes: {
+				work: { target: "w1", goal: "Implement fix", writeScope: ["src/a.ts"] },
+				gate: { run: "pnpm vitest run test/a.test.ts" },
+			},
+			edges: "work -> gate",
+		};
+		expect(Value.Check(bossCreateWfParametersSchema, payload)).toBe(true);
+		expect(Value.Check(memberCreateWfParametersSchema, payload)).toBe(true);
+
+		const norm = normalizeCreateWfRequest(payload, { allowBossRoot: true });
+		expect(norm.mode).toBe("graph");
+		if (norm.mode === "graph") {
+			expect(norm.nodes.gate?.run).toEqual(["pnpm vitest run test/a.test.ts"]);
+			expect(norm.edges).toEqual(["work -> gate"]);
+		}
+
+		const comps = compileWorkflowComponents(payload, compileOpts());
+		expect(comps).toHaveLength(1);
+		expect(comps[0]?.nodes.gate?.run).toEqual(["pnpm vitest run test/a.test.ts"]);
+		expect(comps[0]?.edges.map((e) => `${e.from} -> ${e.to}`)).toEqual(["work -> gate"]);
+	});
+
+	it("returns self-healing 1-line examples on common graph authoring mistakes", () => {
+		expect(() =>
+			normalizeCreateWfRequest(
+				{ nodes: { a: { target: "w1", goal: "A" } }, title: "stray" },
+				{ allowBossRoot: true },
+			),
+		).toThrow(/edges: \["work -> gate"\]/);
+
+		expect(() =>
+			normalizeCreateWfRequest({ target: "w1", goal: "A", edges: ["a -> b"] }, { allowBossRoot: true }),
+		).toThrow(/nodes: \{ work:/);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { work: { target: "w1", goal: "A" }, gate: { run: ["echo ok"] } }, edges: ["work gate"] },
+				compileOpts(),
+			),
+		).toThrow(/e\.g\. "work -> gate"/);
+
+		expect(() =>
+			compileWorkflowComponents({ nodes: { empty: {} } }, compileOpts()),
+		).toThrow(/e\.g\. \{ target: "w1", goal: "\.\.\." \} or \{ run: \["\.\.\."\] \}/);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { both: { target: "w1", goal: "A", run: ["echo ok"] } } },
+				compileOpts(),
+			),
+		).toThrow(/split into two nodes linked by edges/);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { gate: { run: ["echo ok"], goal: "Verify" } } },
+				compileOpts(),
+			),
+		).toThrow(/put agent fields on a separate target node/);
+
+		expect(() =>
+			compileWorkflowComponents(
+				{ nodes: { work: { target: "w1", goal: "A" }, rev: { target: "r1", goal: "B" } }, edges: ["work -> rev (max=2)"] },
+				compileOpts(),
+			),
+		).toThrow(/add a back-edge like "rev -> work \(fail, max=2\)"/);
 	});
 });
 
