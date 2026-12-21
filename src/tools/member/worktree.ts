@@ -1,6 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory, type WorktreeMergeItem } from "../../rack/rack-protocol.ts";
+import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../../rack/rack-protocol.ts";
 import { dispatchMemberRequest, nextRequestId, refused, type CallHostRpc, type EmitMemberEvent, type MemberRequestDetails } from "./request.ts";
 
 const showDetailSchema = Type.Optional(
@@ -34,30 +34,18 @@ const showLimitSchema = Type.Optional(
 	}),
 );
 
-const managerMergeItemSchema = Type.Object({
-	taskId: Type.String({ minLength: 1 }),
-	keepWorktree: Type.Optional(Type.Boolean()),
-	commit: Type.Optional(Type.String()),
-});
-
 const managerParameters = Type.Object({
 	action: Type.Enum(["list", "show", "init", "merge", "sync", "drop", "prune"], {
-		description: "list=dept worktrees, show=diffs, init=create dept worktree, merge=into dept branch, sync=pull superior baseline, drop=remove invalid/scratch, prune=clean stale",
+		description:
+			"list=dept worktrees, show=diffs, init=create dept worktree, merge=merge sub-dept branch into dept branch (use finish_wf for wf-*), sync=pull superior baseline, drop=remove scratch/orphan, prune=clean stale",
 	}),
 	taskId: Type.Optional(Type.String({ description: "Single target id (show/merge/drop)" })),
-	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/merge/drop)" })),
+	taskIds: Type.Optional(Type.Array(Type.String(), { minItems: 1, description: "Batch target ids (show/drop only)" })),
 	detail: showDetailSchema,
 	files: showFilesSchema,
 	include: showIncludeSchema,
 	offset: showOffsetSchema,
 	limit: showLimitSchema,
-	items: Type.Optional(
-		Type.Array(managerMergeItemSchema, {
-			minItems: 1,
-			description: "merge: batch entries with per-item keepWorktree/commit",
-		}),
-	),
-	finish: Type.Optional(Type.Boolean({ description: "merge: also close each merged subordinate task (outcome=done)" })),
 	keepWorktree: Type.Optional(
 		Type.Boolean({
 			description: "merge (sub-dept): incremental merge keeping sub-department worktree open",
@@ -113,19 +101,21 @@ export function createMemberWorktreeTool(
 			label: "Worktree",
 			exposure: "model-only",
 			executionMode: "sequential",
-			description: "Manage this department's main branch and subordinate isolated git worktrees (never merge into the superior branch yourself).",
-			promptSnippet: "Manage department and subordinate worktrees (init/list/show/merge/sync/drop/prune).",
+			description:
+				"Manage this department's main branch (init/sync/sub-dept merge), inspect worktree diffs (list/show), and clean scratch/orphan worktrees (drop/prune). For wf-* pipelines use finish_wf.",
+			promptSnippet:
+				"Manage department branch (init/sync/sub-dept merge), inspect diffs (list/show), or clean scratch/stale worktrees (use finish_wf for wf-*).",
 			promptGuidelines: [
-				"Merge accepted work into the department branch with merge (or batch items + finish: true), and use sync to pull the superior baseline; never drop valid unmerged changes.",
+				"Use finish_wf({ wfId, merge: true }) to merge & settle wf-* workflows; use worktree for dept-* branch ops (init/sync/sub-dept merge), diff inspection (show), and scratch/orphan cleanup—never drop valid unmerged changes.",
 			],
 			parameters: managerParameters,
 			async execute(_id, params) {
 				const action = params.action;
-				if (params.finish === true && action !== "merge") {
-					return refused('worktree finish=true is only supported with action: "merge".');
-				}
-				if (params.items !== undefined && action !== "merge") {
-					return refused('worktree items is only supported with action: "merge".');
+				const rawParams = params as Record<string, unknown>;
+				if (rawParams.finish !== undefined || rawParams.items !== undefined) {
+					return refused(
+						'worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / wfIds / items, merge: true }) to merge and settle workflows.',
+					);
 				}
 				if (
 					action !== "show" &&
@@ -133,39 +123,31 @@ export function createMemberWorktreeTool(
 				) {
 					return refused('worktree files, include, offset, and limit are only supported with action: "show".');
 				}
-				const selectorCount =
-					(params.taskId !== undefined ? 1 : 0) +
-					(params.taskIds !== undefined ? 1 : 0) +
-					(params.items !== undefined ? 1 : 0);
-				if (selectorCount > 1) {
-					return refused("worktree cannot combine taskId, taskIds, and items in the same call; pick one.");
+				if (params.taskId !== undefined && params.taskIds !== undefined) {
+					return refused("worktree cannot combine taskId and taskIds in the same call; pick one.");
+				}
+				if (action === "merge" && params.taskIds !== undefined) {
+					return refused(
+						"worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ wfIds / items, merge: true }) to batch-merge workflows.",
+					);
 				}
 				const taskId = params.taskId?.trim();
 				const taskIds = params.taskIds !== undefined ? cleanTaskIds(params.taskIds) : undefined;
-				let items: WorktreeMergeItem[] | undefined;
-				if (params.items !== undefined) {
-					if (params.items.length === 0) return refused("worktree merge items must be a non-empty array.");
-					items = params.items.map((item) => ({
-						taskId: item.taskId.trim(),
-						...(item.keepWorktree ? { keepWorktree: true } : {}),
-						...(item.commit?.trim() ? { commit: item.commit.trim() } : {}),
-					}));
-					if (items.some((item) => !item.taskId)) {
-						return refused("Every worktree merge item requires a non-empty taskId.");
-					}
-				}
 				if (taskIds !== undefined && taskIds.length === 0) {
 					return refused(`worktree ${action} taskIds must contain at least one non-empty taskId.`);
 				}
-				if ((action === "show" || action === "merge" || action === "drop") && !taskId && !taskIds && !items) {
-					return refused(`worktree ${action} requires taskId${action === "merge" ? ", taskIds, or items" : " or taskIds"} (use action: "list" to see the list of this department first)`);
+				if (action === "merge" && !taskId) {
+					return refused('worktree merge requires taskId (for sub-department branches; use finish_wf for wf-* pipelines)');
+				}
+				if ((action === "show" || action === "drop") && !taskId && !taskIds) {
+					return refused(`worktree ${action} requires taskId or taskIds (use action: "list" to see the list of this department first)`);
 				}
 				if (action === "show" && taskIds && (params.files !== undefined || params.offset !== undefined || params.limit !== undefined)) {
 					return refused("worktree show files, offset, and limit are only supported with single taskId (not batch taskIds); batch show supports detail and include.");
 				}
 				const showInclude = params.include as WorktreeFileCategory[] | undefined;
 				const requestId = nextRequestId("worktree");
-				const targetLabel = taskId ?? taskIds?.join(", ") ?? items?.map((i) => i.taskId).join(", ") ?? action;
+				const targetLabel = taskId ?? taskIds?.join(", ") ?? action;
 				const initNote = action === "init"
 					? "The directory switch takes effect only after you end this turn: end the turn first and edit files only after you receive the \"switched into the department worktree\" receipt; after that every task you take keeps you in the department worktree, so no init is needed again."
 					: "The result will be sent back to your session.";
@@ -182,8 +164,6 @@ export function createMemberWorktreeTool(
 						...(action === "show" && showInclude !== undefined ? { include: showInclude } : {}),
 						...(action === "show" && params.offset !== undefined ? { offset: params.offset } : {}),
 						...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),
-						...(action === "merge" && items ? { items } : {}),
-						...(action === "merge" && params.finish ? { finish: true } : {}),
 						...(action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
 						...(action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
 					},

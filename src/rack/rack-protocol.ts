@@ -455,13 +455,6 @@ export interface DelegateTaskItem {
 export const WORKTREE_FILE_CATEGORIES = ["source", "tests", "config", "docs", "other"] as const;
 export type WorktreeFileCategory = (typeof WORKTREE_FILE_CATEGORIES)[number];
 
-/** One target entry inside a batched manager `worktree({ action: "merge", items })` RPC payload. */
-export interface WorktreeMergeItem {
-	taskId: string;
-	keepWorktree?: boolean;
-	commit?: string;
-}
-
 /** One target entry inside a batched manager `finish_task({ items })` RPC payload. */
 export interface MemberFinishTaskItem {
 	taskId: string;
@@ -587,8 +580,6 @@ export type RackEvent =
 			include?: WorktreeFileCategory[];
 			offset?: number;
 			limit?: number;
-			items?: WorktreeMergeItem[];
-			finish?: boolean;
 			tag?: string;
 			from?: string;
 			keepWorktree?: boolean;

@@ -220,8 +220,8 @@ it("batch worktree show (boss): batch defaults to summary without full diff hunk
 	}
 });
 
-it("batch worktree merge + finish (boss): merges serially with per-item messages, closes tasks, skips after real conflict, and supports batch drop", async () => {
-	const dir = freshGitRepo("batch-wt-merge");
+it("worktree vs finish_wf boundary (boss & manager): refuses legacy finish/items/batch-merge, blocks workflow-owned wf-* on worktree merge/drop, and keeps batch drop for non-workflow worktrees", async () => {
+	const dir = freshGitRepo("worktree-wf-boundary");
 	try {
 		const paths = stewardPaths(dir);
 		mkdirSync(paths.root, { recursive: true });
@@ -229,144 +229,177 @@ it("batch worktree merge + finish (boss): merges serially with per-item messages
 		hireMembers(team, paths, [
 			{ name: "bai", codename: "Bai", role: "worker", department: "" },
 			{ name: "yan", codename: "Yan", role: "worker", department: "" },
-			{ name: "lin", codename: "Lin", role: "worker", department: "" },
+			{ name: "m1", codename: "Ada", role: "manager", department: "eng" },
+			{ name: "ew1", codename: "Lin", role: "worker", department: "eng" },
 		]);
+		team.departments = [{ name: "eng", manager: "m1", members: ["m1", "ew1"] }];
 		saveTeam(paths, team);
 
-		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-batch-merge", deliverToBoss: () => {} });
+		const rt = new StewardRuntime({ cwd: dir, sessionId: "sess-wt-wf-boundary", deliverToBoss: () => {} });
 		trackRuntime(rt);
-		stubIdlePool(rt);
-		await rt.createTask("boss", "Merge test root", "boss", "user");
+		let releaseWorker!: () => void;
+		const workerGate = new Promise<void>((resolve) => {
+			releaseWorker = resolve;
+		});
+		const pool = rt.pool as unknown as {
+			runTask: (name: string, text: string) => Promise<{ status: "done"; text: string }>;
+			insert: () => Promise<void>;
+			setDir: () => Promise<void>;
+			releaseDir: () => Promise<void>;
+			syncContext: () => Promise<void>;
+		};
+		pool.runTask = async (name) => {
+			if (name === "bai" || name === "ew1") await workerGate;
+			return { status: "done", text: "done" };
+		};
+		pool.insert = async () => {};
+		pool.setDir = async () => {};
+		pool.releaseDir = async () => {};
+		pool.syncContext = async () => {};
 
-		const t1 = await rt.createTask("bai", "Update a.ts", undefined, undefined, { isolate: true });
-		const t2 = await rt.createTask("yan", "Update b.ts", undefined, undefined, { isolate: true });
-		await rt.settlePending();
+		await rt.createTask("boss", "Boundary test root", "boss", "user");
 
-		const wt1 = rt.worktreeOf(t1.taskId)!;
-		const wt2 = rt.worktreeOf(t2.taskId)!;
-		writeFileSync(join(wt1.path, "a.ts"), "export const a = 100;\n", "utf8");
-		writeFileSync(join(wt2.path, "b.ts"), "export const b = 200;\n", "utf8");
-
-		// Deliver both so tasks sit in pending_review.
+		const bossWt = createWorktreeTool(() => rt);
+		const bossCreate = createCreateWfTool(() => rt);
+		const bossFinish = createFinishWfTool(() => rt);
 		const rpc = rpcCallerOf(rt);
-		await rpc("bai", { kind: "deliver", requestId: "d1", generation: 1, taskId: t1.taskId, fields: { summary: "a done" }, body: "a done" });
-		await rpc("yan", { kind: "deliver", requestId: "d2", generation: 1, taskId: t2.taskId, fields: { summary: "b done" }, body: "b done" });
+		const mgrWt = createMemberWorktreeTool(1, "manager", () => true, (payload) => rpc("m1", payload));
+		const mgrCreate = createMemberCreateWfTool(1, () => true, (payload) => rpc("m1", payload));
+		const mgrFinish = createMemberFinishWfTool(1, () => true, (payload) => rpc("m1", payload));
+		const ctx = {} as Parameters<typeof bossWt.execute>[4];
 
-		const tool = createWorktreeTool(() => rt);
-		const ctx = {} as Parameters<typeof tool.execute>[4];
-
-		// Guardrails: finish=true with keepWorktree or duplicate taskIds must be rejected.
-		const badKeep = await tool.execute(
-			"wt-bad-keep",
-			{ action: "merge", items: [{ taskId: t1.taskId, keepWorktree: true }], finish: true },
+		// 1) Legacy finish / items / batch taskIds on worktree(merge) are rejected fail-closed with finish_wf guidance.
+		const legacyBossFinish = await bossWt.execute(
+			"wt-legacy-fin",
+			{ action: "merge", taskId: "wf-1", finish: true } as unknown as Parameters<typeof bossWt.execute>[1],
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(badKeep.isError).toBe(true);
-		expect(textOf(badKeep)).toContain("cannot combine finish=true with keepWorktree");
+		expect(legacyBossFinish.isError).toBe(true);
+		expect(textOf(legacyBossFinish)).toContain("finish_wf");
 
-		const dup = await tool.execute(
-			"wt-dup",
-			{ action: "merge", items: [{ taskId: t1.taskId }, { taskId: t1.taskId }] },
+		const legacyBossItems = await bossWt.execute(
+			"wt-legacy-items",
+			{ action: "merge", items: [{ taskId: "wf-1" }] } as unknown as Parameters<typeof bossWt.execute>[1],
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(dup.isError).toBe(true);
-		expect(textOf(dup)).toContain("duplicate taskId");
+		expect(legacyBossItems.isError).toBe(true);
+		expect(textOf(legacyBossItems)).toContain("finish_wf");
 
-		// Batch merge with per-item custom commit messages + finish: true (+ non-conflict missing item in the middle does NOT stop t2!).
-		const merged = await tool.execute(
-			"wt-merge-ok",
-			{
-				action: "merge",
-				items: [
-					{ taskId: t1.taskId, message: "fix(a): set a to 100" },
-					{ taskId: "t-nonexistent", message: "missing" },
-					{ taskId: t2.taskId, message: "fix(b): set b to 200" },
-				],
-				finish: true,
-			},
+		const batchBossMerge = await bossWt.execute(
+			"wt-batch-merge",
+			{ action: "merge", taskIds: ["dept-a", "dept-b"] },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(merged.isError).toBe(true); // 1 missing item failed
-		const mergedText = textOf(merged);
-		expect(mergedText).toContain("Batch worktree merge + finish: 2/3 succeeded, 1 failed");
-		expect(mergedText).toContain(`[1] OK ${t1.taskId}`);
-		expect(mergedText).toContain("[2] FAILED t-nonexistent");
-		expect(mergedText).toContain(`[3] OK ${t2.taskId}`);
+		expect(batchBossMerge.isError).toBe(true);
+		expect(textOf(batchBossMerge)).toContain("finish_wf");
 
-		// Verify exact custom commit messages on master, worktrees cleaned up, and both tasks closed in ledger.
-		const log = runGit(dir, ["log", "-3", "--pretty=%s"]);
-		expect(log).toContain("fix(a): set a to 100");
-		expect(log).toContain("fix(b): set b to 200");
-		expect(rt.worktreeOf(t1.taskId)).toBeUndefined();
-		expect(rt.worktreeOf(t2.taskId)).toBeUndefined();
-		const ledgerAfterOk = readTaskLedger(paths);
-		expect(ledgerAfterOk.has(t1.taskId)).toBe(false);
-		expect(ledgerAfterOk.has(t2.taskId)).toBe(false);
+		const legacyMgrFinish = await mgrWt.execute(
+			"m-wt-legacy-fin",
+			{ action: "merge", taskId: "wf-1", finish: true } as unknown as Parameters<typeof mgrWt.execute>[1],
+			undefined,
+			undefined,
+			ctx,
+		);
+		expect(legacyMgrFinish.isError).toBe(true);
+		expect(textOf(legacyMgrFinish)).toContain("finish_wf");
 
-		// Conflict case: tA & tB both edit shared.ts, tC edits c.ts -> tA merges & closes, tB fails with conflict (kept open), tC is cleanly SKIPPED.
-		const tA = await rt.createTask("bai", "Change shared A", undefined, undefined, { isolate: true });
-		const tB = await rt.createTask("yan", "Change shared B", undefined, undefined, { isolate: true });
-		const tC = await rt.createTask("lin", "Change c.ts", undefined, undefined, { isolate: true });
+		// 2) Boss-owned wf-* pipeline is hard-blocked on worktree(merge) and worktree(drop) — both single and batch — and stays intact for finish_wf!
+		const created = await bossCreate.execute("cw-1", { target: "bai", goal: "Update a.ts", writeScope: ["a.ts"] }, undefined, undefined, ctx);
+		expect(created.isError, textOf(created)).not.toBe(true);
+		const bossWfId = (created.details as { wfId: string }).wfId;
+		for (let i = 0; i < 50 && !rt.worktreeOf(bossWfId); i += 1) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		writeFileSync(join(rt.worktreeOf(bossWfId)!.path, "a.ts"), "export const a = 100;\n", "utf8");
+		const stepTaskId = readWorkflowLedger(paths).workflows[bossWfId]!.nodes.step!.taskId!;
+		await rpc("bai", { kind: "deliver", requestId: "d-b1", generation: 1, taskId: stepTaskId, fields: { summary: "a=100" }, body: "a=100" });
+
+		// Also create a manager-owned wf-* inside eng before releasing the worker gate.
+		await rt.createTask("m1", "Run eng wave");
+		await mgrWt.execute("m-init", { action: "init" }, undefined, undefined, ctx);
+		const mgrCreated = await mgrCreate.execute("m-cw-1", { target: "ew1", goal: "Update b.ts", writeScope: ["b.ts"] }, undefined, undefined, ctx);
+		expect(mgrCreated.isError, textOf(mgrCreated)).not.toBe(true);
+		const mgrWfId = (mgrCreated.details as { wfId?: string } | undefined)?.wfId ?? textOf(mgrCreated).match(/(wf-[a-z0-9]+)/)![1]!;
+		for (let i = 0; i < 50 && !rt.worktreeOf(mgrWfId); i += 1) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		writeFileSync(join(rt.worktreeOf(mgrWfId)!.path, "b.ts"), "export const b = 200;\n", "utf8");
+		const ewStepTaskId = readWorkflowLedger(paths).workflows[mgrWfId]!.nodes.step!.taskId!;
+		await rpc("ew1", { kind: "deliver", requestId: "d-e1", generation: 1, taskId: ewStepTaskId, fields: { summary: "b=200" }, body: "b=200" });
+
+		releaseWorker();
 		await rt.settlePending();
 
-		writeFileSync(join(rt.worktreeOf(tA.taskId)!.path, "shared.ts"), "export const shared = 'from-A';\n", "utf8");
-		writeFileSync(join(rt.worktreeOf(tB.taskId)!.path, "shared.ts"), "export const shared = 'from-B';\n", "utf8");
-		writeFileSync(join(rt.worktreeOf(tC.taskId)!.path, "c.ts"), "export const c = 300;\n", "utf8");
+		// Boss worktree(merge) & worktree(drop) on awaiting_settlement bossWfId must refuse and redirect to finish_wf.
+		const blockedBossMerge = await bossWt.execute("wt-b-merge", { action: "merge", taskId: bossWfId }, undefined, undefined, ctx);
+		expect(blockedBossMerge.isError).toBe(true);
+		expect(textOf(blockedBossMerge)).toContain(`finish_wf({ wfId: "${bossWfId}", merge: true })`);
+		expect(textOf(blockedBossMerge)).toContain(`finish_wf({ wfId: "${bossWfId}", outcome: "cancelled" })`);
 
-		await rpc("bai", { kind: "deliver", requestId: "dA", generation: 1, taskId: tA.taskId, fields: { summary: "A" }, body: "A" });
-		await rpc("yan", { kind: "deliver", requestId: "dB", generation: 1, taskId: tB.taskId, fields: { summary: "B" }, body: "B" });
-		await rpc("lin", { kind: "deliver", requestId: "dC", generation: 1, taskId: tC.taskId, fields: { summary: "C" }, body: "C" });
+		const blockedBossDrop = await bossWt.execute("wt-b-drop", { action: "drop", taskId: bossWfId, force: true }, undefined, undefined, ctx);
+		expect(blockedBossDrop.isError).toBe(true);
+		expect(textOf(blockedBossDrop)).toContain(`finish_wf({ wfId: "${bossWfId}", outcome: "cancelled" })`);
+		expect(rt.worktreeOf(bossWfId), "refused worktree(drop) must leave wt intact").toBeDefined();
+		expect(readWorkflowLedger(paths).workflows[bossWfId], "refused worktree(drop) must leave wf intact").toBeDefined();
 
-		const conflictBatch = await tool.execute(
-			"wt-merge-conflict",
-			{
-				action: "merge",
-				items: [
-					{ taskId: tA.taskId, message: "fix(shared): land A" },
-					{ taskId: tB.taskId, message: "fix(shared): land B" },
-					{ taskId: tC.taskId, message: "fix(c): land C" },
-				],
-				finish: true,
-			},
+		// Manager worktree(merge) & worktree(drop) on mgrWfId must also refuse and redirect to finish_wf.
+		const blockedMgrMerge = await mgrWt.execute("wt-m-merge", { action: "merge", taskId: mgrWfId }, undefined, undefined, ctx);
+		expect(blockedMgrMerge.isError).toBe(true);
+		expect(textOf(blockedMgrMerge)).toContain(`finish_wf({ wfId: "${mgrWfId}", merge: true })`);
+
+		const blockedMgrDrop = await mgrWt.execute("wt-m-drop", { action: "drop", taskId: mgrWfId }, undefined, undefined, ctx);
+		expect(blockedMgrDrop.isError).toBe(true);
+		expect(textOf(blockedMgrDrop)).toContain(`finish_wf({ wfId: "${mgrWfId}", outcome: "cancelled" })`);
+		expect(rt.worktreeOf(mgrWfId)).toBeDefined();
+
+		// Batch drop isolates workflow-owned wf-* while still dropping non-workflow orphan worktrees cleanly.
+		const tNonWf1 = await rt.createTask("yan", "Legacy isolated 1", undefined, undefined, { isolate: true });
+		const tNonWf2 = await rt.createTask("yan", "Legacy isolated 2", undefined, undefined, { isolate: true });
+		await rt.settlePending();
+		const mixedDrop = await bossWt.execute(
+			"wt-mixed-drop",
+			{ action: "drop", taskIds: [bossWfId, tNonWf1.taskId, tNonWf2.taskId], force: true },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(conflictBatch.isError).toBe(true);
-		const conflictText = textOf(conflictBatch);
-		expect(conflictText).toContain("Batch worktree merge + finish: 1/3 succeeded, 1 failed, 1 skipped");
-		expect(conflictText).toContain(`[1] OK ${tA.taskId}`);
-		expect(conflictText).toContain(`[2] FAILED ${tB.taskId}`);
-		expect(conflictText).toContain(`[3] SKIPPED ${tC.taskId}`);
+		expect(mixedDrop.isError).toBe(true);
+		expect(textOf(mixedDrop)).toContain("Batch worktree drop: 2/3 succeeded, 1 failed");
+		expect(textOf(mixedDrop)).toContain(`finish_wf({ wfId: "${bossWfId}"`);
+		expect(rt.worktreeOf(bossWfId)).toBeDefined();
+		expect(rt.worktreeOf(tNonWf1.taskId)).toBeUndefined();
+		expect(rt.worktreeOf(tNonWf2.taskId)).toBeUndefined();
 
-		// tA is closed, tB & tC remain open with their worktrees intact.
-		const ledgerAfterConflict = readTaskLedger(paths);
-		expect(ledgerAfterConflict.has(tA.taskId)).toBe(false);
-		expect(ledgerAfterConflict.has(tB.taskId)).toBe(true);
-		expect(ledgerAfterConflict.has(tC.taskId)).toBe(true);
-		expect(rt.worktreeOf(tB.taskId)).toBeDefined();
-		expect(rt.worktreeOf(tC.taskId)).toBeDefined();
+		// Real settlement via finish_wf succeeds cleanly on both sides!
+		const finBoss = await bossFinish.execute("fin-b", { wfId: bossWfId, merge: true, message: "feat(a): set a to 100" }, undefined, undefined, ctx);
+		expect(finBoss.isError, textOf(finBoss)).not.toBe(true);
+		expect(rt.worktreeOf(bossWfId)).toBeUndefined();
+		expect(readWorkflowLedger(paths).workflows[bossWfId]).toBeUndefined();
+		expect(runGit(dir, ["show", "HEAD:a.ts"])).toContain("100");
 
-		// Clear the conflict scene on master, then batch-drop tB & tC cleanly.
-		runGit(dir, ["reset", "--merge"]);
-		rmSync(join(dir, ".git", "SQUASH_MSG"), { force: true });
-		const dropped = await tool.execute(
-			"wt-drop-batch",
-			{ action: "drop", taskIds: [tB.taskId, tC.taskId], force: true },
+		const finMgr = await mgrFinish.execute("fin-m", { wfId: mgrWfId, merge: true }, undefined, undefined, ctx);
+		expect(finMgr.isError, textOf(finMgr)).not.toBe(true);
+		expect(rt.worktreeOf(mgrWfId)).toBeUndefined();
+		expect(readWorkflowLedger(paths).workflows[mgrWfId]).toBeUndefined();
+		expect(runGit(rt.departmentWorktreeOf("eng")!.path, ["show", "HEAD:b.ts"])).toContain("200");
+
+		// Standing department branch dept-eng STILL merges cleanly via Boss worktree({ action: "merge" })!
+		const deptWt = rt.departmentWorktreeOf("eng")!;
+		const deptMerge = await bossWt.execute(
+			"wt-dept-merge",
+			{ action: "merge", taskId: deptWt.taskId, message: "feat(eng): merge dept branch" },
 			undefined,
 			undefined,
 			ctx,
 		);
-		expect(dropped.isError).toBe(false);
-		expect(textOf(dropped)).toContain("Batch worktree drop: 2/2 succeeded");
-		expect(rt.worktreeOf(tB.taskId)).toBeUndefined();
-		expect(rt.worktreeOf(tC.taskId)).toBeUndefined();
+		expect(deptMerge.isError, textOf(deptMerge)).not.toBe(true);
+		expect(runGit(dir, ["show", "HEAD:b.ts"])).toContain("200");
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

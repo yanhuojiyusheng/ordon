@@ -4,6 +4,7 @@ import { authorize, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, departmentOf, isSameOrDirectChildDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { applyBoardMutation, formatBoardWriteNote, hasBoardWriteArgs } from "../board-edit.js";
+import { workflowWorktreeOwnershipBlockReason } from "../graph-store.js";
 import { stripMessageZh, type MessageZh } from "../message-zh.js";
 import type { DeliverOutcome } from "../runtime-delivery.js";
 import {
@@ -26,7 +27,6 @@ import {
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
-	pendingGitState,
 	type WorktreeRecord,
 } from "../worktree.js";
 
@@ -696,18 +696,15 @@ export async function executeMemberWorktree(
 		});
 		return { ok: result.ok, text: modelText(result) };
 	}
-	if (event.finish === true && event.action !== "merge") {
-		return { ok: false, text: 'Refused: finish=true is only supported with action: "merge".' };
+	const rawEvent = event as Record<string, unknown>;
+	if (rawEvent.finish !== undefined || rawEvent.items !== undefined) {
+		return {
+			ok: false,
+			text: 'Refused: worktree no longer accepts "finish" or "items"; use finish_wf({ wfId / wfIds / items, merge: true }) to merge and settle workflows.',
+		};
 	}
-	if (event.items !== undefined && event.action !== "merge") {
-		return { ok: false, text: 'Refused: items is only supported with action: "merge".' };
-	}
-	const selectorCount =
-		(event.taskId !== undefined ? 1 : 0) +
-		(event.taskIds !== undefined ? 1 : 0) +
-		(event.items !== undefined ? 1 : 0);
-	if (selectorCount > 1) {
-		return { ok: false, text: "Refused: worktree cannot combine taskId, taskIds, and items in the same call; pick one." };
+	if (event.taskId !== undefined && event.taskIds !== undefined) {
+		return { ok: false, text: "Refused: worktree cannot combine taskId and taskIds in the same call; pick one." };
 	}
 
 	const inspectSingleManagerWorktree = (
@@ -777,24 +774,21 @@ export async function executeMemberWorktree(
 		});
 	}
 
-	const mergeSingleManagerWorktree = async (
-		entry: { taskId: string; keepWorktree?: boolean; commit?: string },
-		finish: boolean,
-	): Promise<{ ok: boolean; text: string; finished: boolean; leftConflict: boolean }> => {
-		const taskId = entry.taskId.trim();
-		if (!taskId) return { ok: false, text: "worktree merge item requires a non-empty taskId", finished: false, leftConflict: false };
-		const keepWorktree = entry.keepWorktree === true;
-		const commit = entry.commit?.trim() || undefined;
-		if (finish && (keepWorktree || commit)) {
+	if (event.action === "merge") {
+		if (event.taskIds !== undefined) {
 			return {
 				ok: false,
-				text: "Refused: worktree merge cannot combine finish=true with keepWorktree or commit (incremental merge keeps the sub-department worktree open).",
-				finished: false,
-				leftConflict: false,
+				text: "Refused: worktree merge only accepts a single taskId (for sub-department branches); use finish_wf({ wfIds / items, merge: true }) to batch-merge workflows.",
 			};
 		}
+		const taskId = event.taskId?.trim();
+		if (!taskId) {
+			return { ok: false, text: "worktree merge requires taskId (for sub-department branches; use finish_wf for wf-* pipelines)" };
+		}
+		const wfOwned = workflowWorktreeOwnershipBlockReason(host.paths, taskId);
+		if (wfOwned) return { ok: false, text: wfOwned };
 		const record = host.worktreeList().find((r) => r.taskId === taskId);
-		if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout`, finished: false, leftConflict: false };
+		if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout` };
 		const wtDept = host.resolveWorktreeDepartment(record);
 		const targetVerdict = authorize(team, {
 			from: actor.name,
@@ -805,22 +799,18 @@ export async function executeMemberWorktree(
 			!isDepartmentWorktree(record) && host.assignedTasks.get(record.taskId)?.assigner === actor.name,
 		);
 		if (!targetVerdict.ok && !transferredAssignedTask) {
-			return { ok: false, text: targetVerdict.reason ?? "worktree refused", finished: false, leftConflict: false };
+			return { ok: false, text: targetVerdict.reason ?? "worktree refused" };
 		}
 		if (isScratchWorktree(record)) {
 			return {
 				ok: false,
 				text: `Refused: ${record.taskId} is an experimental scratch worktree and cannot be merged directly; ask the worker to move desired changes into their task worktree, or drop the scratch worktree.`,
-				finished: false,
-				leftConflict: false,
 			};
 		}
 		if (isDepartmentWorktree(record) && record.department === dept) {
 			return {
 				ok: false,
 				text: `Refused: you cannot merge your own department main branch ${record.branch} into a parent main branch yourself; keep the work and call deliver for the superior to accept and merge.`,
-				finished: false,
-				leftConflict: false,
 			};
 		}
 		const deptWt = host.departmentWorktreeOf(dept);
@@ -828,120 +818,28 @@ export async function executeMemberWorktree(
 			return {
 				ok: false,
 				text: `Refused: department "${dept}" has no main branch yet, so ${taskId} cannot be merged inside the department (if its base is the root main branch, hand the merge to a superior).`,
-				finished: false,
-				leftConflict: false,
 			};
 		}
 		if (record.base !== deptWt.branch) {
 			return {
 				ok: false,
 				text: `Refused: the base of ${taskId} is ${record.base || "unknown"}, not the "${dept}" department main branch ${deptWt.branch}; merging a parent main branch would overstep your authority, so it was refused — hand it to the owner of that base.`,
-				finished: false,
-				leftConflict: false,
 			};
 		}
-		if (finish) {
-			const finished = await host.finishTask(actor.name, taskId, {
-				outcome: "done",
-				merge: true,
-				actorGeneration: actor.generation,
-			});
-			const leftConflict = !finished.ok && Boolean(pendingGitState(deptWt.path));
-			return { ok: finished.ok, text: modelText(finished), finished: finished.ok, leftConflict };
-		}
+		const keepWorktree = event.keepWorktree === true;
+		const commit = event.commit?.trim() || undefined;
 		const merged = await host.settleWorktree(taskId, "merge", {
 			targetDir: deptWt.path,
 			requester: actor.name,
 			...(keepWorktree ? { keepWorktree: true } : {}),
 			...(commit ? { commit } : {}),
 		});
-		const leftConflict = !merged.ok && Boolean(pendingGitState(deptWt.path));
-		return { ok: merged.ok, text: modelText(merged), finished: false, leftConflict };
-	};
-
-	if (event.action === "merge") {
-		const finish = event.finish === true;
-		if (event.items !== undefined || event.taskIds !== undefined) {
-			let entries: Array<{ taskId: string; keepWorktree?: boolean; commit?: string }>;
-			if (event.items !== undefined) {
-				if (event.items.length === 0) {
-					return { ok: false, text: "worktree merge items must be a non-empty array." };
-				}
-				const seen = new Set<string>();
-				entries = [];
-				for (const item of event.items) {
-					const cleanId = String(item.taskId ?? "").trim();
-					if (!cleanId) return { ok: false, text: "Every worktree merge item requires a non-empty taskId." };
-					if (seen.has(cleanId)) return { ok: false, text: `Refused: duplicate taskId "${cleanId}" in worktree merge items.` };
-					seen.add(cleanId);
-					entries.push({
-						taskId: cleanId,
-						...(item.keepWorktree ?? event.keepWorktree ? { keepWorktree: true } : {}),
-						...(item.commit ?? event.commit ? { commit: item.commit ?? event.commit } : {}),
-					});
-				}
-			} else {
-				const ids = [...new Set((event.taskIds ?? []).map((id) => String(id ?? "").trim()).filter(Boolean))];
-				if (ids.length === 0) {
-					return { ok: false, text: "worktree merge taskIds must contain at least one non-empty taskId." };
-				}
-				entries = ids.map((id) => ({
-					taskId: id,
-					...(event.keepWorktree ? { keepWorktree: true } : {}),
-					...(event.commit ? { commit: event.commit } : {}),
-				}));
-			}
-			let conflictBlocker: string | undefined;
-			const results: Array<{ taskId: string; ok: boolean; skipped?: boolean; finished?: boolean; message: string }> = [];
-			for (const entry of entries) {
-				if (conflictBlocker) {
-					results.push({
-						taskId: entry.taskId,
-						ok: false,
-						skipped: true,
-						message: `skipped: stopped after ${conflictBlocker} left a merge conflict in department "${dept}"'s worktree; resolve or abort it first, then merge remaining item(s).`,
-					});
-					continue;
-				}
-				const res = await mergeSingleManagerWorktree(entry, finish);
-				if (!res.ok && res.leftConflict) conflictBlocker = entry.taskId;
-				results.push({
-					taskId: entry.taskId,
-					ok: res.ok,
-					...(res.finished ? { finished: true } : {}),
-					message: res.text,
-				});
-			}
-			const succeeded = results.filter((r) => r.ok).length;
-			const skipped = results.filter((r) => r.skipped).length;
-			const failed = results.length - succeeded - skipped;
-			const lines = [
-				`Batch worktree merge${finish ? " + finish" : ""}: ${succeeded}/${results.length} succeeded${failed > 0 ? `, ${failed} failed` : ""}${skipped > 0 ? `, ${skipped} skipped` : ""}`,
-				...results.map((r, idx) => {
-					const tag = r.ok ? "OK" : r.skipped ? "SKIPPED" : "FAILED";
-					return `- [${idx + 1}] ${tag} ${r.taskId} · ${r.message}`;
-				}),
-			];
-			return {
-				ok: failed === 0 && skipped === 0,
-				text: lines.join("\n"),
-				details: { action: "merge", finish, total: results.length, succeeded, failed, skipped, results },
-			};
-		}
-		const taskId = event.taskId?.trim();
-		if (!taskId) return { ok: false, text: "worktree merge requires taskId, taskIds, or items" };
-		const res = await mergeSingleManagerWorktree(
-			{
-				taskId,
-				...(event.keepWorktree ? { keepWorktree: true } : {}),
-				...(event.commit ? { commit: event.commit } : {}),
-			},
-			finish,
-		);
-		return { ok: res.ok, text: res.text };
+		return { ok: merged.ok, text: modelText(merged) };
 	}
 
 	const dropSingleManagerWorktree = async (taskId: string): Promise<{ ok: boolean; text: string }> => {
+		const wfOwned = workflowWorktreeOwnershipBlockReason(host.paths, taskId);
+		if (wfOwned) return { ok: false, text: wfOwned };
 		const record = host.worktreeList().find((r) => r.taskId === taskId);
 		if (!record) return { ok: false, text: `Task ${taskId} has no isolated checkout` };
 		const wtDept = host.resolveWorktreeDepartment(record);

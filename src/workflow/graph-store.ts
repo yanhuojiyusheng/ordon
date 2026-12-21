@@ -416,6 +416,37 @@ export function workflowLedgerReadFault(paths: Pick<StewardPaths, "workflows">):
 	return readFaults.get(paths.workflows);
 }
 
+const ACTIVE_WORKFLOW_OWNERSHIP_STATUSES = new Set(["running", "awaiting_settlement", "blocked"]);
+
+/**
+ * Fail-closed guard refusing direct `worktree(merge | drop)` operations on a worktree owned by an active/unsettled
+ * workflow in `workflows.json` (matched by `wf.id` or `wf.worktreeId`), directing the caller to `finish_wf`.
+ */
+export function workflowWorktreeOwnershipBlockReason(
+	paths: Pick<StewardPaths, "workflows"> | undefined,
+	targetId: string,
+): string | undefined {
+	if (!paths?.workflows) return undefined;
+	const cleanId = targetId.trim();
+	if (!cleanId) return undefined;
+	let ledger: GraphWorkflowLedger;
+	try {
+		ledger = readWorkflowLedger(paths, { strict: true });
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		return `Refused: workflow ledger could not be read to verify ownership of "${cleanId}" (${msg}); resolve the ledger fault or settle via finish_wf.`;
+	}
+	const direct = ownWorkflow(ledger, cleanId);
+	const owner =
+		direct && ACTIVE_WORKFLOW_OWNERSHIP_STATUSES.has(direct.status)
+			? direct
+			: Object.values(ledger.workflows).find(
+					(wf) => wf.worktreeId === cleanId && ACTIVE_WORKFLOW_OWNERSHIP_STATUSES.has(wf.status),
+				);
+	if (!owner) return undefined;
+	return `Refused: "${owner.id}" is owned by an active/unsettled workflow; call finish_wf({ wfId: "${owner.id}", merge: true }) to merge & settle, or finish_wf({ wfId: "${owner.id}", outcome: "cancelled" }) to discard.`;
+}
+
 /**
  * Synchronously read-modify-write `workflows.json` under the team state lock.
  * Never pass an `async` callback.
