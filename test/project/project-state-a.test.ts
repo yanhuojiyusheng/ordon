@@ -65,8 +65,22 @@ const fsFaults = vi.hoisted(() => ({
 
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
-	const readFileSync = ((target: string, ...rest: unknown[]) => {
-		if (fsFaults.counting) fsFaults.reads.push(String(target));
+	const fdPaths = new Map<number, string>();
+	// The non-blocking state readers open a descriptor first and read it afterwards, so the path hook must follow the descriptor too.
+	const openSync = ((...args: Parameters<typeof real.openSync>) => {
+		const fd = (real.openSync as (...a: unknown[]) => unknown)(...args);
+		if (typeof fd === "number") fdPaths.set(fd, String(args[0]));
+		return fd;
+	}) as unknown as typeof real.openSync;
+	const closeSync = ((fd: number) => {
+		fdPaths.delete(fd);
+		return real.closeSync(fd);
+	}) as unknown as typeof real.closeSync;
+	const readFileSync = ((target: string | number, ...rest: unknown[]) => {
+		if (fsFaults.counting) {
+			const path = typeof target === "number" ? fdPaths.get(target) : String(target);
+			if (path !== undefined) fsFaults.reads.push(path);
+		}
 		return (real.readFileSync as (...args: unknown[]) => unknown)(target, ...rest);
 	}) as unknown as typeof real.readFileSync;
 	const lstatSync = ((target: string, ...rest: unknown[]) => {
@@ -74,7 +88,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		if (hooked !== undefined && hooked !== "pass") return hooked.stub;
 		return (real.lstatSync as (...args: unknown[]) => unknown)(target, ...rest);
 	}) as unknown as typeof real.lstatSync;
-	const wrapped = { ...real, readFileSync, lstatSync };
+	const wrapped = { ...real, openSync, closeSync, readFileSync, lstatSync };
 	// Wrap `default` too, so the old `(await import("node:fs")).default.x` reset style cannot bypass the hooks.
 	return { ...wrapped, default: wrapped };
 });

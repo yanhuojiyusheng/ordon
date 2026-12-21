@@ -8,14 +8,14 @@
  * relative value import keeps its `.ts` suffix and pulls no heavy dependencies.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { withPathLock } from "../project/lock.ts";
 import { isRole } from "../team/types.ts";
 import { deriveTaskTitle, resolveTaskContract, writeScopeEntryPath } from "./brief.ts";
 import { parseReviewVerdict, type ReviewVerdictStatus } from "./deliverable.ts";
-import { clipText, redactCommandSecrets } from "./report.ts";
+import { clipText, readRegularFileDetailedSync, readRegularFileSync, redactCommandSecrets } from "./report.ts";
 
 export const MEMBER_PROFILES_FILENAME = "member-profiles.json";
 export const PROFILE_NOT_FOUND_PREFIX = "Member profile not found: ";
@@ -827,13 +827,10 @@ function backfillRoundKey(r: BackfillMetricRound): string {
 }
 
 function readMetricRowsForBackfill(file: string): BackfillMetricRound[] {
-	if (!file || !existsSync(file)) return [];
-	let content: string;
-	try {
-		content = readFileSync(file, "utf8");
-	} catch {
-		return [];
-	}
+	if (!file) return [];
+	// Non-blocking read: a FIFO/special file at the metrics path yields no backfill rows instead of hanging.
+	const content = readRegularFileSync(file);
+	if (content === undefined) return [];
 	const rows: BackfillMetricRound[] = [];
 	for (const line of content.split(/\r?\n/)) {
 		if (!line.trim()) continue;
@@ -881,13 +878,10 @@ function readMetricRowsForBackfill(file: string): BackfillMetricRound[] {
 
 /** Read folded per-task rollup rows (`logs/metrics-rollup.json`) with the same synthetic-row shape `rollupRows` in `metrics.ts` produces. */
 function readRollupRowsForBackfill(file: string): BackfillMetricRound[] {
-	if (!file || !existsSync(file)) return [];
-	let content: string;
-	try {
-		content = readFileSync(file, "utf8");
-	} catch {
-		return [];
-	}
+	if (!file) return [];
+	// Non-blocking read: a FIFO/special file at the rollup path yields no backfill rows instead of hanging.
+	const content = readRegularFileSync(file);
+	if (content === undefined) return [];
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(content);
@@ -989,13 +983,10 @@ function backfillFromHistoryPaths(
 	const seenTaskIds = new Set<string>(excludeTaskId ? [excludeTaskId.trim()] : []);
 	const parsedRows: ProfileCompletionInput[] = [];
 	for (const file of historyPaths) {
-		if (!file || !existsSync(file)) continue;
-		let content: string;
-		try {
-			content = readFileSync(file, "utf8");
-		} catch {
-			continue;
-		}
+		if (!file) continue;
+		// Non-blocking read: a FIFO/special file at a history path is skipped instead of hanging backfill.
+		const content = readRegularFileSync(file);
+		if (content === undefined) continue;
 		for (const line of content.split(/\r?\n/)) {
 			if (!line.trim()) continue;
 			try {
@@ -1097,16 +1088,15 @@ export function readMemberProfiles(
 	historyPaths?: readonly string[],
 	options?: { excludeBackfillTaskId?: string; metricsPaths?: readonly string[] },
 ): MemberProfilesStore {
-	let rawText: string;
-	try {
-		rawText = readFileSync(profilesPath, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+	// Non-blocking read: a FIFO/special file at the store path reads as an empty store instead of hanging.
+	const read = readRegularFileDetailedSync(profilesPath);
+	if (!read.ok) {
+		if (read.reason === "missing") {
 			return backfillFromHistoryPaths(historyPaths, options?.excludeBackfillTaskId, options?.metricsPaths);
 		}
 		return emptyStore();
 	}
-	const parsed = parseStoreJson(rawText, profilesPath);
+	const parsed = parseStoreJson(read.text, profilesPath);
 	return parsed.ok ? parsed.store : emptyStore();
 }
 
@@ -1116,19 +1106,21 @@ function readStoreForMutation(
 	historyPaths?: readonly string[],
 	options?: { excludeBackfillTaskId?: string; metricsPaths?: readonly string[] },
 ): MemberProfilesStore {
-	let rawText: string;
-	try {
-		rawText = readFileSync(profilesPath, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+	// Non-blocking read: a FIFO/special file at the store path fails closed instead of hanging the mutation.
+	const read = readRegularFileDetailedSync(profilesPath);
+	if (!read.ok) {
+		if (read.reason === "missing") {
 			return backfillFromHistoryPaths(historyPaths, options?.excludeBackfillTaskId, options?.metricsPaths);
 		}
-		throw new MemberProfilesStoreError(
-			"corrupt",
-			`Cannot read member profiles ${profilesPath}: ${(error as Error).message}`,
-		);
+		const detail =
+			read.reason === "fifo"
+				? "not a regular file"
+				: read.reason === "not-regular"
+					? read.detail
+					: (read.error as Error).message;
+		throw new MemberProfilesStoreError("corrupt", `Cannot read member profiles ${profilesPath}: ${detail}`);
 	}
-	const parsed = parseStoreJson(rawText, profilesPath);
+	const parsed = parseStoreJson(read.text, profilesPath);
 	if (!parsed.ok) throw new MemberProfilesStoreError(parsed.reason, parsed.message);
 	return parsed.store;
 }
@@ -1604,13 +1596,10 @@ export function inspectMemberSessionContext(
 	sessionPath: string | undefined,
 	options?: { contextWindow?: number },
 ): MemberSessionContextTelemetry | undefined {
-	if (!sessionPath || !existsSync(sessionPath)) return undefined;
-	let raw: string;
-	try {
-		raw = readFileSync(sessionPath, "utf8");
-	} catch {
-		return undefined;
-	}
+	if (!sessionPath) return undefined;
+	// Non-blocking read: a FIFO/special file at the session path reads as no telemetry instead of hanging.
+	const raw = readRegularFileSync(sessionPath);
+	if (raw === undefined) return undefined;
 	const nonHeaders: Record<string, unknown>[] = [];
 	const byId = new Map<string, Record<string, unknown>>();
 	let leaf: Record<string, unknown> | undefined;

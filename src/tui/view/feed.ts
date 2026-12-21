@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ProjectBusyError, tryFileLock, withFileLock } from "../../project/lock.js";
 import { replaceFileAtomic } from "../../project/atomic-file.js";
 import { logLockPath } from "../../project/paths.js";
 import { redactCommandSecrets } from "../../workflow/report.js";
+import { readRegularFileSync } from "../../workflow/safe-read-file.js";
 import { describeTool } from "../../workflow/status.js";
 import { summarizeMessage } from "./messages.js";
 import { type StewardLanguage, fill, LIST_SEP, pickLang, TXT } from "./text.js";
@@ -186,7 +187,9 @@ function drainPendingTimeline(file: string): void {
 	sweepPendingTimelineTmp(file);
 	for (const pending of pendingTimelineFiles(file)) {
 		try {
-			const raw = readFileSync(pending, "utf8");
+			// Non-blocking read: a FIFO/special sidecar is left for the next drain instead of hanging.
+			const raw = readRegularFileSync(pending);
+			if (raw === undefined) continue;
 			if (raw.trim().length > 0) {
 				appendFileSync(file, `${fileEndsWithNewline(file) ? "" : "\n"}${raw.trim()}\n`, "utf8");
 			}
@@ -202,7 +205,10 @@ function readPendingTimelineLines(file: string): string[] {
 	const lines: string[] = [];
 	for (const pending of pendingTimelineFiles(file)) {
 		try {
-			for (const line of readFileSync(pending, "utf8").split(/\r?\n/)) {
+			// Non-blocking read: a FIFO/special sidecar is skipped instead of hanging attach.
+			const raw = readRegularFileSync(pending);
+			if (raw === undefined) continue;
+			for (const line of raw.split(/\r?\n/)) {
 				if (line.trim().length > 0) lines.push(line);
 			}
 		} catch {
@@ -350,8 +356,10 @@ export class ViewFeed {
 			this.bossLiveTail = "";
 		}
 		const loadFile = (path: string | undefined): { messages: ViewMessage[]; lineCount: number } => {
-			if (!path || !existsSync(path)) return { messages: [], lineCount: 0 };
-			const raw = readFileSync(path, "utf8");
+			if (!path) return { messages: [], lineCount: 0 };
+			// Non-blocking read: a FIFO/special timeline path reads as no history instead of hanging attach.
+			const raw = readRegularFileSync(path);
+			if (raw === undefined) return { messages: [], lineCount: 0 };
 			const lines = raw.split(/\r?\n/).filter((line) => line.trim().length > 0);
 			const loaded: ViewMessage[] = [];
 			for (const line of lines) {
@@ -392,7 +400,7 @@ export class ViewFeed {
 						// Spooled appends are legal timeline lines: merge them before the fresh read so the trim decision and the
 						// retained window below see the complete latest content.
 						drainPendingTimeline(filePath);
-						const fresh = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+						const fresh = readRegularFileSync(filePath) ?? "";
 						const lines = fresh.split(/\r?\n/).filter((line) => line.trim().length > 0);
 						if (lines.length <= MAX_MESSAGES) return true;
 						const kept: string[] = [];
@@ -409,7 +417,7 @@ export class ViewFeed {
 							this.compactDrainHook?.();
 							// Look once more before renaming: lines appended after this round's read (the external process writing the timeline holds no lock) must be merged into the output too,
 							// otherwise those lines end up in the old inode that rename is about to replace, i.e. they vanish into thin air.
-							const late = existsSync(filePath) ? readFileSync(filePath, "utf8") : "";
+							const late = readRegularFileSync(filePath) ?? "";
 							if (late.startsWith(fresh)) {
 								const appended = late.slice(fresh.length);
 								if (appended.trim().length > 0) appendFileSync(tmpPath, appended, "utf8");
@@ -1008,7 +1016,9 @@ function fileEndsWithNewline(filePath: string): boolean {
 	if (size <= 0) return true;
 	let fd: number | undefined;
 	try {
-		fd = openSync(filePath, "r");
+		//  O_NONBLOCK + fstat: a FIFO at the timeline path must never block the tail probe.
+		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		if (!fstatSync(fd).isFile()) return false;
 		const buf = Buffer.allocUnsafe(1);
 		const read = readSync(fd, buf, 0, 1, size - 1);
 		return read === 1 && buf[0] === 0x0a;

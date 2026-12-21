@@ -1,4 +1,4 @@
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { ProjectBusyError, withPathLock } from "../project/lock.js";
@@ -7,6 +7,7 @@ import { summarizeSessionUsage, type ModelCostRegistry } from "../rack/model-cos
 import { isRole, ZERO_USAGE, type MemberUsage, type Role } from "../team/types.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { redactCommandSecrets } from "./report.js";
+import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 
 /** Observability metrics of one settled task, appended line by line to the active team's `.pi/steward/teams/<name>/logs/metrics.jsonl`. */
 export interface TaskMetricRecord {
@@ -237,12 +238,9 @@ function sanitizeIntervals(raw: unknown): Array<[number, number]> {
 
 /** Read the rollup tolerantly: a missing, truncated or malformed sidecar degrades to "no folded rows" instead of throwing. */
 export function readMetricsRollup(paths: Pick<StewardPaths, "logs">): MetricsRollup | undefined {
-	let raw: string;
-	try {
-		raw = readFileSync(metricsRollupFile(paths), "utf8");
-	} catch {
-		return undefined;
-	}
+	// Non-blocking read: a FIFO/special file at the rollup path degrades to "no folded rows" instead of hanging.
+	const raw = readRegularFileSync(metricsRollupFile(paths));
+	if (raw === undefined) return undefined;
 	try {
 		const parsed = JSON.parse(raw) as Partial<MetricsRollup>;
 		if (parsed.version !== 1 || !Array.isArray(parsed.tasks)) return undefined;
@@ -328,7 +326,9 @@ function metricFileEndsWithNewline(filePath: string): boolean {
 	if (size <= 0) return true;
 	let fd: number | undefined;
 	try {
-		fd = openSync(filePath, "r");
+		//  O_NONBLOCK + fstat: a FIFO at the metrics path must never block the tail probe.
+		fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+		if (!fstatSync(fd).isFile()) return false;
 		const buf = Buffer.allocUnsafe(1);
 		const read = readSync(fd, buf, 0, 1, size - 1);
 		return read === 1 && buf[0] === 0x0a;
@@ -347,8 +347,10 @@ function metricFileEndsWithNewline(filePath: string): boolean {
 
 /** Count newline bytes only (stopping past the threshold): the compaction decision must not decode and split the whole file. */
 function countMetricNewlines(filePath: string): number {
-	const fd = openSync(filePath, "r");
+	//  O_NONBLOCK + fstat: a FIFO/special file at the metrics path reads as "no newlines" (compaction skipped) instead of hanging.
+	const fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 	try {
+		if (!fstatSync(fd).isFile()) return 0;
 		const chunk = Buffer.allocUnsafe(64 * 1024);
 		let count = 0;
 		for (;;) {
@@ -419,7 +421,7 @@ export function appendTaskMetric(paths: StewardPaths, record: TaskMetricRecord):
 function compactTaskMetrics(paths: StewardPaths): void {
 	try {
 		if (countMetricNewlines(paths.metrics) <= METRICS_COMPACT_THRESHOLD_LINES) return;
-		const records = parseMetricText(readFileSync(paths.metrics, "utf8"));
+		const records = parseMetricText(readRegularFileSync(paths.metrics) ?? "");
 		if (records.length <= MAX_METRIC_RECORDS) return;
 		const cut = records.length - MAX_METRIC_RECORDS;
 		const folded = records.slice(0, cut);
@@ -644,16 +646,16 @@ function readMetricFile(filePath: string): TaskMetricRecord[] {
 	const before = metricFingerprint(filePath);
 	const cached = before ? metricFileCache.get(cacheKey) : undefined;
 	if (before && cached && cached.key === before.key) return cached.records;
-	// Miss: drop the old entry first, then load the whole raw bytes (error semantics as before: ENOENT empty, other read errors throw).
+	// Miss: drop the old entry first, then load the whole raw bytes (error semantics as before: ENOENT/FIFO empty, other read errors throw).
 	forgetMetricFile(cacheKey);
-	let buffer: Buffer;
-	try {
-		buffer = readFileSync(filePath);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-		throw error;
+	const read = readRegularFileDetailedSync(filePath);
+	if (!read.ok) {
+		if (read.reason === "missing" || read.reason === "fifo") return [];
+		if (read.reason === "not-regular") throw new Error(`cannot read metrics: ${read.detail} (${filePath})`);
+		throw read.error;
 	}
-	const records = parseMetricText(buffer.toString("utf8"));
+	const buffer = read.bytes;
+	const records = parseMetricText(read.text);
 	// The fingerprint after reading must exactly equal the one before, and its size must match the bytes actually read, for this parse result to be worth caching.
 	const after = metricFingerprint(filePath);
 	if (before && after && after.key === before.key && after.size === buffer.length) {

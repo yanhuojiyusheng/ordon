@@ -5,12 +5,13 @@
  * `MAX_VERIFICATION_ENTRIES` newest entries, deduplicated per `(relCwd, normalizedCommand, fingerprint)`).
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withFileLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { redactCommandSecrets } from "./report.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 import {
 	isTrustworthyVerificationCommand,
 	MAX_VERIFICATION_ENTRIES,
@@ -68,13 +69,15 @@ export function summarizeVerificationStats(ledger: WorktreeVerificationLedger | 
 }
 
 export function readTaskVerification(paths: Pick<StewardPaths, "root">, taskId: string): WorktreeVerificationLedger {
-	const file = verificationFileOf(paths.root, taskId);
-	if (!existsSync(file)) return { version: 1, taskId, entries: [] };
+	const empty: WorktreeVerificationLedger = { version: 1, taskId, entries: [] };
+	// Non-blocking read: a FIFO/special file at the ledger path degrades to an empty ledger instead of hanging.
+	const text = readRegularFileSync(verificationFileOf(paths.root, taskId));
+	if (text === undefined) return empty;
 	try {
-		const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
-		return normalizeVerificationLedgerLenient(raw, taskId) ?? { version: 1, taskId, entries: [] };
+		const raw = JSON.parse(text) as unknown;
+		return normalizeVerificationLedgerLenient(raw, taskId) ?? empty;
 	} catch {
-		return { version: 1, taskId, entries: [] };
+		return empty;
 	}
 }
 
@@ -172,8 +175,11 @@ export function readAllTaskVerifications(paths: Pick<StewardPaths, "root">): Wor
 	}
 	const out: WorktreeVerificationLedger[] = [];
 	for (const file of files) {
+		// Non-blocking read: a FIFO/special file in the ledger directory is skipped instead of hanging the sweep.
+		const text = readRegularFileSync(join(dir, file));
+		if (text === undefined) continue;
 		try {
-			const raw = JSON.parse(readFileSync(join(dir, file), "utf8")) as unknown;
+			const raw = JSON.parse(text) as unknown;
 			const fallbackId = file.slice(0, -5);
 			const ledger = normalizeVerificationLedgerLenient(raw, fallbackId);
 			if (ledger && ledger.entries.length > 0) out.push(ledger);

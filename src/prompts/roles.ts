@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { replaceFileAtomic } from "../project/atomic-file.js";
 import { agentFile, type StewardPaths } from "../project/paths.js";
 import { writeTempFileKeepingMode } from "../team/team.js";
@@ -6,6 +5,7 @@ import { ROLES, type Member, type Role, type Team } from "../team/types.js";
 import { ancestorManagersOf, departmentOf, parentOf } from "../team/department.js";
 import { readPromptTemplate } from "./template.js";
 import { redactCommandSecrets } from "../workflow/report.js";
+import { readRegularFileSync } from "../workflow/safe-read-file.js";
 
 const MEMBER_BASE = readPromptTemplate("./member.md");
 
@@ -39,8 +39,9 @@ export function upOf(team: Team, member: Member): string {
 /** Read the active team's `.pi/steward/teams/<name>/agents/<name>.md`; returns undefined when the file is missing, unreadable or only whitespace. */
 export function readAgentPersona(paths: StewardPaths | undefined, name: string): string | undefined {
 	if (!paths) return undefined;
+	// Non-blocking read: a FIFO/special file at the persona path reads as no addendum instead of hanging prompt assembly.
 	try {
-		const content = readFileSync(agentFile(paths, name), "utf8").trim();
+		const content = (readRegularFileSync(agentFile(paths, name)) ?? "").trim();
 		return content || undefined;
 	} catch {
 		// A directory, insufficient permissions or a concurrent rewrite makes the read throw; prompt assembly is a per-turn hot path, so ignoring the addendum is enough.

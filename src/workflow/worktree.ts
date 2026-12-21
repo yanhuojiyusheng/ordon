@@ -21,6 +21,7 @@ import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rac
 import { writeJsonAtomic } from "../team/team.js";
 import { shellJoin } from "./readonly.js";
 import { redactCommandSecrets } from "./report.js";
+import { readRegularFileSync } from "./safe-read-file.js";
 
 export { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory };
 
@@ -1009,7 +1010,10 @@ export function loadWorktreesDetailed(dir: string, teamName: string = DEFAULT_TE
 		const stateRoot = stateRootOf(state);
 		for (const file of readdirSync(index)) {
 			try {
-				const stored = JSON.parse(readFileSync(join(index, file), "utf8"));
+				// Non-blocking read: a FIFO/special placeholder in the index directory is skipped instead of hanging the load.
+				const text = readRegularFileSync(join(index, file));
+				if (text === undefined) continue;
+				const stored = JSON.parse(text);
 				const { taskId, base, baseCommit, createdAt, owner, ownerGeneration, department, assigner, branch, kind, ownerTaskId, parentPath, parentTaskId } = stored;
 				if (typeof taskId !== "string" || `${slug(taskId)}.json` !== file || typeof base !== "string" ||
 					typeof baseCommit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseCommit) || typeof createdAt !== "number") continue;
@@ -3205,7 +3209,10 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 				const stem = entry.endsWith(".json") ? entry.slice(0, -5) : entry;
 				let recordedCheckout: string | undefined;
 				try {
-					const parsed = JSON.parse(readFileSync(join(indexDir, entry), "utf8")) as { path?: unknown };
+					// Non-blocking read: a FIFO/special placeholder in the index directory is treated as a corrupt entry.
+					const text = readRegularFileSync(join(indexDir, entry));
+					if (text === undefined) continue;
+					const parsed = JSON.parse(text) as { path?: unknown };
 					if (typeof parsed.path === "string" && parsed.path.trim() && pathWithinState(state, parsed.path)) {
 						recordedCheckout = parsed.path;
 					}
