@@ -247,12 +247,12 @@ check("Sample text: README quotes the live runtime strings instead of stale Chin
 	assert(
 		/New task \$\{taskId\}/.test(runtimeTasks) &&
 			readme.includes("New task <taskId> (details in the latest [TASKS] state block below)"),
-		"README's create_task sample must match the live trigger sentence",
+		"README's create_wf trigger sample must match the live trigger sentence",
 	);
-	const brief = read("src/workflow/brief.ts");
+	const graphEngine = read("src/workflow/graph-engine.ts");
 	assert(
-		/REWORK_SECTION_MARKER = "LATEST REWORK"/.test(brief) && readme.includes("LATEST REWORK"),
-		"README's rework sample must match REWORK_SECTION_MARKER",
+		/awaiting_settlement/.test(graphEngine) && readme.includes("create_wf({ wfId, ... })"),
+		"README's rework sample must point at the live create_wf({ wfId, ... }) rework round",
 	);
 	const roles = read("src/prompts/roles.ts");
 	assert(
@@ -264,6 +264,39 @@ check("Sample text: README quotes the live runtime strings instead of stale Chin
 		roles.includes("You are a member directly reporting to boss.") &&
 			readme.includes("You are a member directly reporting to boss."),
 		"README must quote the direct-to-boss identity line",
+	);
+});
+
+// v3 docs consistency: the READMEs must not teach the retired v1 task tools as current, and the hire tool's
+// config-only model layering (roleModels/roleThinking/managerModels/managerThinking) must not drift back to a
+// per-member hire parameter.
+check("README docs: v3 primitives only (no retired v1 tools) and hire never exposes model/thinkingLevel", () => {
+	const retired = /\b(create_task|update_task|rework_task|finish_task|get_task)\b/;
+	for (const file of ["README.md", "README.zh-CN.md"]) {
+		const text = read(file);
+		const hit = retired.exec(text);
+		assert(
+			!hit,
+			`${file} still presents the retired v1 tool "${hit?.[0]}" as current; use the v3 primitives (create_wf/update_wf/finish_wf/get_wf)`,
+		);
+		assert(
+			!/worktree\(\{[^}]*\btaskIds?\b/.test(text),
+			`${file}'s worktree tool call must use id/ids, not the retired taskId/taskIds fields`,
+		);
+		for (const word of ["create_wf", "update_wf", "finish_wf", "get_wf"]) {
+			assert(text.includes(word), `${file} must document the v3 primitive ${word}`);
+		}
+	}
+	const readmeEn = read("README.md");
+	const readmeZh = read("README.zh-CN.md");
+	assert(
+		readmeEn.includes("Never exposes `model`/`thinkingLevel` overrides") &&
+			readmeZh.includes("严禁透传 `model`/`thinkingLevel`"),
+		"both READMEs must state that hire never exposes model/thinkingLevel overrides",
+	);
+	assert(
+		!/`hire` may also pass `model`|`hire` 也可传 `model`/.test(readmeEn + readmeZh),
+		"both READMEs must not claim hire accepts model/thinkingLevel",
 	);
 });
 
@@ -512,7 +545,7 @@ check("M4/M10: README states the “Task contract decoupled from Plan self-drive
 		"README must state the Task/Plan decoupling",
 	);
 	assert(readme.includes("/steward plan"), "README must give the /steward plan inspection entry");
-	assert(readme.includes("update_task"), "README must explain that update_task amends the brief in place");
+	assert(readme.includes("update_wf"), "README must explain that update_wf amends an open workflow's contract in place");
 	assert(/zero re-anchor/i.test(readme), "README must state the plan zero-re-anchor / cache-preserving red line");
 });
 
