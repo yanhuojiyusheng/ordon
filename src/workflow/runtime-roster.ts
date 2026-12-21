@@ -604,6 +604,7 @@ export class RosterController {
 
 		// Explorer uniqueness must hold in the final batch outcome: existing roster occupants,
 		// same-batch new explorer hires, and moved-in explorers (including several moves into one target).
+		// Temporary explorers are exempt on both sides, exactly as on the hiring path (validateHireMembers).
 		const explorerOwners = new Map<string, Set<string>>();
 		const addExplorer = (dept: string, name: string): void => {
 			const owners = explorerOwners.get(dept);
@@ -611,7 +612,7 @@ export class RosterController {
 			else explorerOwners.set(dept, new Set([name]));
 		};
 		for (const member of Object.values(disk.members)) {
-			if (member.role === "explorer") addExplorer(departmentOf(member), member.name);
+			if (member.role === "explorer" && member.temporary !== true) addExplorer(departmentOf(member), member.name);
 		}
 		for (const [dept, plan] of plannedNewDepartments ?? []) {
 			for (const name of plan.explorers ?? []) {
@@ -635,7 +636,7 @@ export class RosterController {
 				if (!member || seenInSpec.has(member.name)) continue;
 				seenInSpec.add(member.name);
 				const currentDept = departmentOf(member);
-				if (currentDept === deptName || member.role !== "explorer") continue;
+				if (currentDept === deptName || member.role !== "explorer" || member.temporary === true) continue;
 				const existingExplorer = [...(explorerOwners.get(deptName) ?? [])].find((owner) => owner !== member.name);
 				if (existingExplorer) {
 					return {

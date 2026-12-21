@@ -324,9 +324,15 @@ export function siblingManagersOf(team: Team, member: Member): Member[] {
 
 /** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
 export function moveMemberToDirect(team: Team, member: Member): void {
-	if (member.role === "explorer") {
+	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
+	// (validateHireMembers ignores both existing and incoming `temporary === true` explorers).
+	if (member.role === "explorer" && member.temporary !== true) {
 		const existing = Object.values(team.members).find(
-			(other) => other.name !== member.name && other.role === "explorer" && departmentOf(other) === DIRECT,
+			(other) =>
+				other.name !== member.name &&
+				other.role === "explorer" &&
+				other.temporary !== true &&
+				departmentOf(other) === DIRECT,
 		);
 		if (existing) {
 			throw new TeamError(
@@ -418,9 +424,15 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 			"",
 		);
 	}
-	if (effectiveRole === "explorer") {
+	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
+	// (validateHireMembers ignores both existing and incoming `temporary === true` explorers).
+	if (effectiveRole === "explorer" && member.temporary !== true) {
 		const existing = Object.values(team.members).find(
-			(other) => other.name !== member.name && other.role === "explorer" && departmentOf(other) === department.name,
+			(other) =>
+				other.name !== member.name &&
+				other.role === "explorer" &&
+				other.temporary !== true &&
+				departmentOf(other) === department.name,
 		);
 		if (existing) {
 			throw new TeamError(
