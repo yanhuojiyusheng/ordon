@@ -1213,6 +1213,9 @@ function collectReadyQueueRows(
 				continue;
 			}
 
+			// A workflow-managed step row that stays `pending_review` while its workflow is still running is owned by the
+			// workflow engine (`finish_wf` refuses it until the workflow settles); it must not be offered under ACCEPT.
+			if (task.workflowManagedInFlight === true) continue;
 			const modeTag = formatDiffStatTag(task, team);
 			const verdictTag =
 				verdict?.status === "accepted"
@@ -1740,6 +1743,9 @@ function collectDecisionsView(
 			}
 
 			// Otherwise ready for merge / settlement!
+			// A workflow-managed step row staying `pending_review` while its workflow still runs is not merge-ready
+			// (`finish_wf` refuses it until the workflow settles), so it never lands in MERGE READY.
+			if (task.workflowManagedInFlight === true) continue;
 			const badges: string[] = [];
 			if (verdict?.status === "accepted" || verdict?.status === "reviewed") {
 				badges.push("✓ review");
