@@ -2764,6 +2764,22 @@ export async function finishWfForHost(
 						});
 						continue;
 					}
+					// A kept-scene merge (unmerged branch history, ignored deliverables, or an unconfirmed list) reports ok:true
+					// while leaving the worktree/branch in place. Do not archive it as completed/mergedAt: keep the workflow
+					// awaiting_settlement so the operator can retry with strategy "no-ff" or drop with force: true.
+					const remainingWt = host.worktreeOf(wf.worktreeId!);
+					const keptScene =
+						mergeRes.cleanupIncomplete !== true && Boolean(remainingWt && existsSync(remainingWt.path));
+					if (keptScene) {
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: "done",
+							message: `Merge kept the worktree for ${entry.wfId} (workflow stays awaiting_settlement): ${mergeRes.message}`,
+							...(mergeRes.messageZh ? { messageZh: mergeRes.messageZh } : {}),
+						});
+						continue;
+					}
 					merged = true;
 					mergeNote = ` · ${mergeRes.message}`;
 				} else {
