@@ -349,6 +349,8 @@ const SORT_WRITE_OPTIONS = ["--output", "--compress-program", "--temporary-direc
 /* The `git` options that run an external command or re-enable external diff/textconv, and `file`'s option that writes a `*.mgc` file. */
 const GIT_EXEC_LONG_OPTIONS = ["--open-files-in-pager", "--ext-diff", "--textconv", "--output"];
 const FILE_COMPILE_OPTIONS = ["--compile"];
+/* `yq` options that rewrite files in place or split the result into multiple files. */
+const YQ_WRITE_OPTIONS = ["--inplace", "--in-place", "--split-exp"];
 
 /* `date` long/short options that set the system clock (`-s`, `--set`). */
 const DATE_SET_LONG_OPTIONS = ["--set"];
@@ -652,7 +654,7 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	if (cmd === "file" && args.some((w) => hasShortFlag(w, "C") || isLongOptionSpelling(w, FILE_COMPILE_OPTIONS))) return false;
  // Generic "write output to a file" switches: `--output`, `--out` and the like are dangerous across tools.
 	if (args.some((w) => isLongOptionSpelling(w, ["--output"]))) return false;
-	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || w === "--inplace" || w === "--in-place")) return false;
+	if (cmd === "yq" && args.some((w) => hasShortFlag(w, "i") || hasShortFlag(w, "s") || isLongOptionSpelling(w, YQ_WRITE_OPTIONS))) return false;
  // `date -s` / `--set` changes the host clock, and a non-format positional sets it (`date MMDDhhmm[[CC]YY][.ss]`); read-only forms stay allowed.
 	if (cmd === "date" && hasDateWriteArgument(args)) return false;
  // `--in-place` / `--inplace` write files in place across tools and stay globally blocked;

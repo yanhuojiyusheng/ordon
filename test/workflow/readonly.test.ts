@@ -55,6 +55,29 @@ it("keeps repository tsc --noEmit commands allowed", () => {
 	expect(isReadOnlyCommand("tsc -p tsconfig.test.json --noEmit")).toBe(true);
 });
 
+it("rejects yq split and in-place write options while allowing read-only yq forms", () => {
+	for (const command of [
+		"yq -s .x f.yaml",
+		"yq --split-exp .x f.yaml",
+		"yq --split .x f.yaml",
+		"yq --split-exp=. f.yaml",
+		"yq -rs .x f.yaml",
+		"yq -s.x f.yaml",
+		"yq -i .x f.yaml",
+		"yq --inplace .x f.yaml",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+	for (const command of [
+		"yq '.x' f.yaml",
+		"yq -r '.x' f.yaml",
+		"yq e '.x' f.yaml",
+		"yq -r -e '.x' f.yaml",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(true);
+	}
+});
+
 it("rejects GNU long-option prefix spellings that write output files", () => {
 	for (const command of [
 		"tree --o=/x",
