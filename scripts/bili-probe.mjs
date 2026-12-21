@@ -12,7 +12,7 @@ const hostPath = fileURLToPath(new URL("../src/rack/host.ts", import.meta.url));
 const root = mkdtempSync(join(tmpdir(), "steward-bili-"));
 const biliTools = ["compress", "decompress", "search_context", "acp_status", "acp_cache", "acp_read_original_image", "acp_rule"];
 // Manager-only management tools; talk is given to every role with peers constrained at runtime.
-const MANAGEMENT_TOOLS = ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "bg_task", "note"];
+const MANAGEMENT_TOOLS = ["board", "hire", "fire", "dept", "pool", "create_wf", "update_wf", "finish_wf", "bg_task", "note"];
 // Tools manager and worker share: workers write/edit and use worktree for scratch checkouts; reviewer/explorer get none of them.
 const MANAGER_WORKER_SHARED_TOOLS = ["write", "edit", "worktree"];
 const fixture = `export default (pi) => {
