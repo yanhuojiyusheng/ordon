@@ -130,6 +130,12 @@ HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
 APPROVE_HIRE = ("同意雇佣", "Approve hire")
 # boss codename shown by the cost view (`BOSS_CODENAME` in `src/tui/cost/render.ts`): zh front desk / en front desk.
 BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
+# `/steward switch` dispatch confirmation from `src/extension/steward.ts`:
+# en `Delivered to <who> (taskId=<id>); the report will come back when done`, zh `已送给 <who>（taskId=<id>），完工后报告会回来`.
+DELIVERED_NOTICE_PREFIX = {
+    "en": "Delivered to {who} (taskId=",
+    "zh": "已送给 {who}（taskId=",
+}
 _ALT = lambda labels: "|".join(re.escape(label) for label in labels)  # noqa: E731
 
 # the panel no longer keeps a member roster: the bottom line above the input is always one status bar
@@ -166,6 +172,17 @@ def sees_member_running(text: str) -> bool:
 def has_talking_to(text: str) -> bool:
     """Whether the screen has a status bar (`talking to` in either language)."""
     return any(label in text for label in TALKING_TO_LABELS)
+
+
+def delivered_notice_prefix(codename: str, lang: str | None = None) -> str:
+    """The production assignment-notice prefix for `lang` (defaults to the pinned `E2E_LANG`)."""
+    template = DELIVERED_NOTICE_PREFIX["zh" if (E2E_LANG if lang is None else lang) == "zh" else "en"]
+    return template.format(who=codename)
+
+
+def delivered_notice_seen(text: str, codename: str, lang: str | None = None) -> bool:
+    """Whether `text` carries the production `/steward switch` assignment notice for `codename`."""
+    return delivered_notice_prefix(codename, lang) in text
 
 
 def esc_hint_of(text: str) -> str:
@@ -765,7 +782,7 @@ def probe_switch(cwd: str, screen: str, snapshots: dict[str, str]) -> None:
         "C-m",
     )
     # the focused input is confirmed by notifications; boss's earlier dispatch result must not count as its receipt.
-    notice = f"delivered to {member.get('codename')} (taskId="
+    notice = delivered_notice_prefix(f"{member.get('codename')}")
     snapshots["switch_notice"] = notice
     snapshots["switch_member"] = name
     receipt = ""
@@ -1871,6 +1888,16 @@ def selfcheck() -> int:
             "the cost view boss label is detectable in both en and zh",
             bool(re.search(BOSS_COST_LABEL_RE, "boss(前台)")) and bool(re.search(BOSS_COST_LABEL_RE, "boss(front desk)")),
             BOSS_COST_LABEL_RE,
+        )
+        zh_notice = "● 已送给 Quinn（taskId=t-member），完工后报告会回来"
+        en_notice = "● Delivered to Quinn (taskId=t-member); the report will come back when done"
+        expect(
+            "the delivered assignment notice matches production copy in both en and zh",
+            delivered_notice_seen(en_notice, "Quinn", "en")
+            and delivered_notice_seen(zh_notice, "Quinn", "zh")
+            and not delivered_notice_seen("delivered to Quinn (taskId=t-member)", "Quinn", "en")
+            and not delivered_notice_seen("已送给 Quinn (taskId=t-member)", "Quinn", "zh"),
+            f"en={delivered_notice_seen(en_notice, 'Quinn', 'en')} zh={delivered_notice_seen(zh_notice, 'Quinn', 'zh')}",
         )
         # English literals of `/steward view` and `/steward cost` (`src/tui/view/text.ts` / `src/tui/cost/render.ts`):
         # beyond the two status-bar/label assertions above, this pins the en key lines e2e relies on so they do not drift.

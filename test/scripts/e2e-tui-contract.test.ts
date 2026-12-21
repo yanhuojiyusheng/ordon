@@ -65,6 +65,13 @@ print(json.dumps({
     "shortcut_first": mod.first_assignment(shortcut_flow),
     "legacy_first": mod.first_assignment(legacy_flow),
     "codename_lookup": mod.recipient_codename(roster, mod.first_assignment(graph_flow) or {}),
+    "notice_en": mod.delivered_notice_prefix("Quinn", "en"),
+    "notice_zh": mod.delivered_notice_prefix("Quinn", "zh"),
+    "notice_hit_en": mod.delivered_notice_seen("● Delivered to Quinn (taskId=t-member); the report will come back when done", "Quinn", "en"),
+    "notice_hit_zh": mod.delivered_notice_seen("● 已送给 Quinn（taskId=t-member），完工后报告会回来", "Quinn", "zh"),
+    "notice_old_lowercase": mod.delivered_notice_seen("● delivered to Quinn (taskId=t-member)", "Quinn", "en"),
+    "notice_wrong_bracket_zh": mod.delivered_notice_seen("● 已送给 Quinn (taskId=t-member)", "Quinn", "zh"),
+    "notice_wrong_codename": mod.delivered_notice_seen("● Delivered to Max (taskId=t-member)", "Quinn", "en"),
 }))
 `;
 
@@ -98,6 +105,19 @@ describe("e2e-tui.py v3 workflow contract", () => {
 		});
 	});
 
+	it("matches the production delivered-assignment notice copy in both languages", () => {
+		const out = JSON.parse(
+			runPython(["-c", probe, join(root, "scripts/e2e-tui.py")]),
+		) as Record<string, unknown>;
+		expect(out.notice_en).toBe("Delivered to Quinn (taskId=");
+		expect(out.notice_zh).toBe("已送给 Quinn（taskId=");
+		expect(out.notice_hit_en).toBe(true);
+		expect(out.notice_hit_zh).toBe(true);
+		expect(out.notice_old_lowercase).toBe(false);
+		expect(out.notice_wrong_bracket_zh).toBe(false);
+		expect(out.notice_wrong_codename).toBe(false);
+	});
+
 	it("selfcheck covers the v3 fixtures and stays green", () => {
 		const output = runPython([join(root, "scripts/e2e-tui.py"), "--selfcheck"]);
 		expect(output).toContain(
@@ -106,6 +126,6 @@ describe("e2e-tui.py v3 workflow contract", () => {
 		expect(output).toContain(
 			"the first assignment skips self-built root tasks and takes the v3 create_wf member dispatch",
 		);
-		expect(output).toMatch(/69\/69 checks passed/);
+		expect(output).toMatch(/70\/70 checks passed/);
 	});
 });
