@@ -58,6 +58,7 @@ function notify(ctx: StewardCommandDeps["ctx"], text: string, level: "info" | "w
 	ctx.ui.notify(sanitizeNotifyText(text), level);
 }
 import type { StewardRuntime } from "../workflow/runtime.js";
+import { workflowWorktreeOwnershipBlockReason } from "../workflow/graph-store.js";
 import { readTasks } from "../workflow/task-journal.js";
 import {
 	loadWorktreesDetailed,
@@ -1762,6 +1763,18 @@ export function parseWorktreePruneArgs(args: readonly string[], lang: StewardLan
 	return { allTeams, includeSquashed, dryRun };
 }
 
+function workflowOwnershipBlockReason(runtime: StewardCommandDeps["runtime"], taskId: string): string | undefined {
+	// StewardCommandDeps narrows runtime.paths (no workflows field); prefer the real full paths when present and fall back to rebuilding them from root/teamName.
+	const raw = runtime.paths as (StewardCommandDeps["runtime"]["paths"] & { workflows?: string }) | undefined;
+	const paths: { workflows: string } | undefined =
+		typeof raw?.workflows === "string"
+			? { workflows: raw.workflows }
+			: raw?.root
+				? stewardPaths(raw.root, raw.teamName)
+				: undefined;
+	return workflowWorktreeOwnershipBlockReason(paths, taskId);
+}
+
 export async function handleWorktreeCommand(rest: string[], deps: StewardCommandDeps): Promise<void> {
 	const { runtime, ctx } = deps;
 	const lang = langOf(deps);
@@ -1831,6 +1844,30 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 			return;
 		}
 		const count = Math.max(records.length, artifacts.length);
+		// Fail-closed: never let bulk discard bypass the workflow settlement contract for active/unsettled workflow worktrees.
+		const wfOwnedRecords = records
+			.map((record) => ({ taskId: record.taskId, reason: workflowOwnershipBlockReason(runtime, record.taskId) }))
+			.filter((item): item is { taskId: string; reason: string } => Boolean(item.reason));
+		if (wfOwnedRecords.length > 0) {
+			notify(
+				ctx,
+				[
+					tr(
+						lang,
+						"Refused: cannot discard all worktrees while active/unsettled workflow worktrees exist:",
+						"拒绝批量丢弃：仍有活跃/未结算 workflow 拥有的工作树：",
+					),
+					...wfOwnedRecords.map((item) => `- ${item.taskId}: ${item.reason}`),
+					tr(
+						lang,
+						"Settle each workflow with finish_wf({ wfId, merge: true }) or finish_wf({ wfId, outcome: \"cancelled\" }) first.",
+						"请先用 finish_wf({ wfId, merge: true }) 或 finish_wf({ wfId, outcome: \"cancelled\" }) 结算对应 workflow。",
+					),
+				].join("\n"),
+				"warning",
+			);
+			return;
+		}
 		const ok = await withDialogGuard(() =>
 			ctx.ui.confirm(
 				tr(lang, "Discard all isolated worktrees", "批量丢弃隔离目录"),
@@ -1875,6 +1912,12 @@ export async function handleWorktreeCommand(rest: string[], deps: StewardCommand
 		return;
 	}
 	if (action === "merge" || action === "drop") {
+		// Fail-closed: direct CLI merge/drop must not bypass the workflow settlement contract (same guard as the tool and member RPC layers).
+		const wfOwned = workflowOwnershipBlockReason(runtime, taskId);
+		if (wfOwned) {
+			notify(ctx, wfOwned, "warning");
+			return;
+		}
 		const force = action === "drop" && (dropParsed?.force ?? false);
 		const strategy = mergeParsed?.strategy;
 		const message = mergeParsed?.message;
