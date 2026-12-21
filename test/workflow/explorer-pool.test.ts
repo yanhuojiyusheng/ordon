@@ -65,6 +65,8 @@ describe("explorer homogeneous member pools", () => {
 		rt.pool.say = async () => {};
 		rt.pool.insert = async () => "";
 		rt.pool.releaseMemberDir = async () => {};
+		rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+		rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
 
 		const gates = new Map<string, () => void>();
 		const runningMembers = new Set<string>();
