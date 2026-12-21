@@ -572,7 +572,11 @@ function routeCompletion(
 
 	const isStandaloneReadOnlyEval =
 		wf.nodeOrder.length === 1 && outs.length === 0 && node.kind === "agent" && node.readOnly === true && !wf.worktreeId;
-	if (matched.length === 0 && isVerdictNode(node) && node.verdict === "fail" && !isStandaloneReadOnlyEval) {
+	// A writable agent node with explicit pass/fail edges routes by verdict just like a verdict node
+	// (`nodeRequiresExplicitVerdict`), so an unhandled fail verdict must block instead of settling.
+	const isVerdictGate =
+		isVerdictNode(node) || (node.kind === "agent" && outs.some((e) => e.when === "pass" || e.when === "fail"));
+	if (matched.length === 0 && isVerdictGate && node.verdict === "fail" && !isStandaloneReadOnlyEval) {
 		const reason = failReason ?? `"${node.id}" returned fail and no outgoing edge handles fail`;
 		node.state = "blocked";
 		node.blockReason = reason;

@@ -938,3 +938,67 @@ describe("workflow step auto-close outcome and FACTS", () => {
 		}
 	});
 });
+
+describe("writable verdict gate routing", () => {
+	it("blocks on fail when a writable gate node has only a pass edge, while pass still routes", async () => {
+		const h = makeHarness("steward-v3-write-gate-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+
+		// 1) Writable gate node with explicit pass edge only: fail verdict must block the workflow (no fail edge handles it).
+		const first = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Apply fix", writeScope: ["a.ts"] },
+				after: { target: "w2", goal: "Follow-up after pass", writeScope: ["b.ts"] },
+			},
+			edges: ["fix -> after (pass)"],
+		});
+		expect(first.ok, first.message).toBe(true);
+		const wfId = first.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId];
+		await h.waitForMemberRunning("w1");
+		const fixTask = wf()!.nodes.fix!.taskId!;
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", fixTask, "Could not apply the fix", {
+				verdict: "fail",
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf()?.status === "blocked", 10_000, "blocked on fail without a fail edge");
+		expect(wf()!.nodes.fix!.state).toBe("blocked");
+		expect(wf()!.nodes.fix!.blockReason).toMatch(/returned fail/);
+		expect(h.runPrompts.filter((p) => p.member === "w2"), "the pass branch must not run on fail").toHaveLength(0);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+
+		// 2) The same writable gate node still routes the pass edge on a pass verdict.
+		const second = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Apply fix", writeScope: ["a.ts"] },
+				after: { target: "w2", goal: "Follow-up after pass", writeScope: ["b.ts"] },
+			},
+			edges: ["fix -> after (pass)"],
+		});
+		expect(second.ok, second.message).toBe(true);
+		const wfId2 = second.wfId!;
+		const wf2 = () => readWorkflowLedger(h.paths).workflows[wfId2];
+		await h.waitForMemberRunning("w1");
+		const fixTask2 = wf2()!.nodes.fix!.taskId!;
+		const wtPath2 = h.rt.worktreeOf(wfId2)!.path;
+		expect(
+			h.deliverAs("w1", fixTask2, "Fixed", {
+				verdict: "pass",
+				onBeforeDeliver: () => writeFileSync(join(wtPath2, "a.ts"), "export const a = 3;\n"),
+			}).ok,
+		).toBe(true);
+		await h.waitForMemberRunning("w2");
+		const afterTask = wf2()!.nodes.after!.taskId!;
+		expect(
+			h.deliverAs("w2", afterTask, "Followed up", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath2, "b.ts"), "export const b = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf2()?.status === "awaiting_settlement", 10_000, "pass edge routed and workflow settled");
+	});
+});
