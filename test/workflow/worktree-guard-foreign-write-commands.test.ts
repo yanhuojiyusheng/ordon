@@ -2381,3 +2381,62 @@ describe("worktree-guard: build and check tool foreign output options", () => {
 		}
 	});
 });
+
+describe("worktree-guard: cross-worktree link creation", () => {
+	it("blocks symlink/hardlink creation from or into foreign paths and fails closed on dynamic operands", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`ln -s "${repo}" "${ownWt}/lk"`,
+			`ln -s "${repo}/src/a.ts" "${ownWt}/lk.ts"`,
+			`ln "${repo}/src/a.ts" "${ownWt}/h"`,
+			`ln -sf "${repo}/src/a.ts" "${ownWt}/l"`,
+			`ln -sT "${repo}/src/a.ts" "${ownWt}/lt"`,
+			`ln -s "${repo}/src/a.ts" "${repo}/src/b.ts" "${ownWt}/dir"`,
+			`ln -s "${ownWt}/src/a.ts" "${repo}/src/link"`,
+			`ln -s "$UNKNOWN" "${ownWt}/l"`,
+			`ln -s "${ownWt}/src/a.ts" "$UNKNOWN"`,
+			`ln -s ../package.json "${ownWt}/dist-link"`,
+			`cp -l "${repo}/src/a.ts" "${ownWt}/h2"`,
+			`cp -s "${repo}/src/a.ts" "${ownWt}/s2"`,
+			`cp -sr "${repo}/src/a.ts" "${ownWt}/sr"`,
+			`cp -rl "${repo}/src/a.ts" "${ownWt}/rl"`,
+			`cp --link "${repo}/src/a.ts" "${ownWt}/h3"`,
+			`cp --li "${repo}/src/a.ts" "${ownWt}/h4"`,
+			`cp --symbolic-link "${repo}/src/a.ts" "${ownWt}/s3"`,
+			`cp --symbolic "${repo}/src/a.ts" "${ownWt}/s4"`,
+			`cp -l "$UNKNOWN" "${ownWt}/h"`,
+			`cp -s "${repo}/src/a.ts" "$UNKNOWN"`,
+			`cd "${repo}" && ln -s "${ownWt}/src/a.ts"`,
+			`cd "$UNKNOWN" && ln -s /tmp/foo`,
+			`ln -s "${repo}/src/a.ts" -t "${ownWt}"`,
+			`ln -s "${ownWt}/src/a.ts" -t "${repo}"`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected cross-worktree link creation block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			`ln -s src/a.ts "${ownWt}/safe-link"`,
+			"ln -s node_modules/.pnpm/pkg/node_modules/pkg node_modules/pkg",
+			`ln -s /tmp/foo "${ownWt}/tmp-link"`,
+			`cd "${ownWt}/src" && ln -s a.ts b.ts`,
+			"ln --help",
+			"cp -r src lib",
+			"cp -l src/a.ts h-local",
+			"cp -s src/a.ts s-local",
+			`cp -l src/a.ts "${ownWt}/h-abs"`,
+			"cp --link src/a.ts h-long",
+			"cp --help",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected own-worktree or read-only link command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

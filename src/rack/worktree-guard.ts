@@ -3004,6 +3004,39 @@ const CROSS_WT_INPLACE_MUTATORS = new Set([
 	"unlink", "mkfifo", "mknod", "fallocate", "setfacl", "chattr", "split",
 ]);
 const CROSS_WT_COPY_MUTATORS = new Set(["cp", "install", "rsync", "ln"]);
+
+function copyCreatesCrossWorktreeLink(arg: string): boolean {
+	if (!arg.startsWith("-") || arg === "-") return false;
+	if (arg.startsWith("--")) {
+		const eq = arg.indexOf("=");
+		const name = eq >= 0 ? arg.slice(0, eq) : arg;
+		return (
+			matchLongOptionPrefixName(name, "--link", 4) ||
+			matchLongOptionPrefixName(name, "--symbolic-link", 6)
+		);
+	}
+	for (let i = 1; i < arg.length; i++) {
+		const ch = arg[i]!;
+		if (ch === "l" || ch === "s") return true;
+		if (SHORT_OPTIONS_WITH_ARG.copy.has(ch)) break;
+	}
+	return false;
+}
+
+function isCopyTargetDirectoryOption(arg: string): boolean {
+	if (arg.startsWith("--")) {
+		const eq = arg.indexOf("=");
+		const name = eq >= 0 ? arg.slice(0, eq) : arg;
+		return matchLongOptionPrefixName(name, "--target-directory", 3);
+	}
+	if (!arg.startsWith("-") || arg === "-") return false;
+	for (let i = 1; i < arg.length; i++) {
+		const ch = arg[i]!;
+		if (ch === "t") return true;
+		if (SHORT_OPTIONS_WITH_ARG.copy.has(ch)) return false;
+	}
+	return false;
+}
 const CROSS_WT_COMPRESSION_COMMANDS = new Set([
 	"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress", "lz4", "unlz4",
 	"lzma", "unlzma", "pigz", "pbzip2", "brotli", "lzop", "7z", "7za", "7zr", "rar", "unrar", "lzip", "lrzip", "zopfli", "plzip",
@@ -5274,6 +5307,8 @@ function tokensMutateForeignFiles(
 		let endOpts = false;
 		let installDirectoryMode = false;
 		let rsyncRemoveSourceFiles = false;
+		let targetDirectoryUsed = false;
+		let linkMode = cmd === "ln";
 		const operands: Array<{ text: string; unresolved: boolean }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -5286,6 +5321,9 @@ function tokensMutateForeignFiles(
 				if (arg.startsWith("-")) return true;
 				operands.push({ text: UNRESOLVED_PATH, unresolved: true });
 				continue;
+			}
+			if (!endOpts && cmd === "cp" && copyCreatesCrossWorktreeLink(resolvedArg)) {
+				linkMode = true;
 			}
 			if (!endOpts && cmd === "install" && isInstallDirectoryOption(resolvedArg)) {
 				installDirectoryMode = true;
@@ -5384,12 +5422,42 @@ function tokensMutateForeignFiles(
 					)
 						return true;
 					if (dirOpt.foreign) return true;
+					if (isCopyTargetDirectoryOption(resolvedArg)) targetDirectoryUsed = true;
 					if (dirOpt.consumedNext) i += 1;
 					continue;
 				}
 			}
 			if (!endOpts && resolvedArg.startsWith("-")) continue;
 			operands.push({ text: resolvedArg, unresolved: false });
+		}
+		if (linkMode) {
+			for (const operand of operands) {
+				if (
+					operand.unresolved ||
+					isForeignRepoPath(
+						operand.text,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)
+				)
+					return true;
+			}
+			if (operands.length === 1 && !targetDirectoryUsed) {
+				if (
+					currentCwd === CWD_UNKNOWN ||
+					isForeignRepoPath(
+						currentCwd,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)
+				)
+					return true;
+			}
+			return false;
 		}
 		const dest = operands.at(-1);
 		if (
