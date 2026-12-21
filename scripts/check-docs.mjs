@@ -1542,6 +1542,12 @@ const REGEX_START_PUNCTUATION = new Set(["(", "=", ",", ":", "[", "!", "&", "|",
 const REGEX_START_KEYWORDS = ["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await", "new"];
 /** Statement keywords whose parenthesised header may be followed directly by a regex-starting statement. */
 const CONTROL_HEADER_KEYWORDS = new Set(["if", "while", "for", "with"]);
+/** True when the word starting at `wordStart` is preceded (skipping whitespace) by a property-access dot, also `?.`. */
+const isPropertyAccessWord = (text, wordStart) => {
+	let p = wordStart - 1;
+	while (p >= 0 && /\s/.test(text[p])) p -= 1;
+	return p >= 0 && text[p] === ".";
+};
 /** Word immediately before `index` (skipping whitespace), with the property-access `.` guard applied. */
 const precedingWord = (text, index) => {
 	let cursor = index;
@@ -1549,7 +1555,7 @@ const precedingWord = (text, index) => {
 	const end = cursor;
 	while (cursor > 0 && /[A-Za-z0-9_$]/.test(text[cursor - 1])) cursor -= 1;
 	if (cursor === end) return undefined;
-	if (cursor > 0 && text[cursor - 1] === ".") return undefined;
+	if (isPropertyAccessWord(text, cursor)) return undefined;
 	return { word: text.slice(cursor, end), start: cursor };
 };
 /** Whether the `(` at `index` opens a control-statement header (`if (…)`, `for await (…)`, …). */
@@ -1563,6 +1569,23 @@ const opensControlHeader = (text, index) => {
 	}
 	return false;
 };
+/** True when the `!` at `bangIndex` is a postfix TypeScript non-null assertion (the token before it ends an expression). */
+const endsExpressionBeforeBang = (text, bangIndex) => {
+	let before = bangIndex - 1;
+	while (before >= 0 && /\s/.test(text[before])) before -= 1;
+	if (before < 0) return false;
+	const prev = text[before];
+	if (/[A-Za-z0-9_$]/.test(prev)) {
+		let start = before;
+		while (start > 0 && /[A-Za-z0-9_$]/.test(text[start - 1])) start -= 1;
+		const word = text.slice(start, before + 1);
+		// A keyword-named property (`obj.return! / 2`, `obj . return! / 2`) is an operand, so the `!` is postfix.
+		if (isPropertyAccessWord(text, start)) return true;
+		// A keyword cannot be the operand a postfix `!` binds to (`return !/re/`), so it stays a prefix logical not.
+		return !REGEX_START_KEYWORDS.includes(word) && word !== "throw";
+	}
+	return prev === ")" || prev === "]" || prev === '"' || prev === "'" || prev === "`";
+};
 const regexCanStartAt = (text, index) => {
 	let cursor = index - 1;
 	while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
@@ -1571,10 +1594,16 @@ const regexCanStartAt = (text, index) => {
 	// Postfix `++`/`--` ends an expression (`count++ / 2` is division); a single binary/unary `+`/`-` leaves the
 	// operand slot open (`prefix + /re/` starts a regex).
 	if ((previous === "+" || previous === "-") && text[cursor - 1] === previous) return false;
+	// Postfix TypeScript non-null assertion ends an expression (`value! / 2` is division); a prefix logical not still
+	// leaves the operand slot open (`!/re/` starts a regex).
+	if (previous === "!") return !endsExpressionBeforeBang(text, cursor);
 	if (REGEX_START_PUNCTUATION.has(previous)) return true;
 	if (/[A-Za-z_$]/.test(previous)) {
 		const word = /[A-Za-z_$][A-Za-z0-9_$]*$/.exec(text.slice(0, cursor + 1))?.[0];
-		return word !== undefined && REGEX_START_KEYWORDS.includes(word);
+		if (word === undefined || !REGEX_START_KEYWORDS.includes(word)) return false;
+		// A keyword-named property (`obj.return / 2`, `obj . return / 2`, `obj?.return / 2`) is an operand, not a keyword: division.
+		const wordStart = cursor + 1 - word.length;
+		return !isPropertyAccessWord(text, wordStart);
 	}
 	return false;
 };

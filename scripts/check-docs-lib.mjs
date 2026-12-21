@@ -203,11 +203,20 @@ function wordBeforeMatchingParen(codeSoFar, closeIndex) {
 				while (end >= 0 && /\s/.test(codeSoFar[end])) end -= 1;
 				let start = end;
 				while (start >= 0 && /[\w$]/.test(codeSoFar[start])) start -= 1;
-				return codeSoFar.slice(start + 1, end + 1);
+				const word = codeSoFar.slice(start + 1, end + 1);
+				// A property call (`obj.if(x) / 2`, `obj . if(x) / 2`) is not a control-statement header.
+				return isPropertyAccessWord(codeSoFar, start + 1) ? "" : word;
 			}
 		}
 	}
 	return "";
+}
+
+/** True when the word starting at `wordStart` is preceded (skipping whitespace) by a property-access dot, also `?.`. */
+function isPropertyAccessWord(text, wordStart) {
+	let p = wordStart - 1;
+	while (p >= 0 && /\s/.test(text[p])) p -= 1;
+	return p >= 0 && text[p] === ".";
 }
 
 /**
@@ -225,11 +234,37 @@ function regexMayStart(codeSoFar) {
 	}
 	const ch = codeSoFar[index];
 	if (ch === ")") return CONTROL_PAREN_WORDS.has(wordBeforeMatchingParen(codeSoFar, index));
+	// Postfix TypeScript non-null assertion ends an expression (`value! / 2` is division), while a prefix logical not still
+	// leaves the operand slot open (`!/re/` starts a regex, `x = !/re/.test(y)`).
+	if (ch === "!") return !endsExpressionBeforeBang(codeSoFar, index);
 	if (REGEX_PREFIX_CHARS.includes(ch)) return true;
 	if (!/[\w$]/.test(ch)) return false;
 	let start = index;
 	while (start >= 0 && /[\w$]/.test(codeSoFar[start])) start -= 1;
-	return REGEX_PREFIX_WORDS.has(codeSoFar.slice(start + 1, index + 1));
+	const word = codeSoFar.slice(start + 1, index + 1);
+	if (!REGEX_PREFIX_WORDS.has(word)) return false;
+	// A keyword-named property (`obj.return / 2`, `obj . return / 2`, `obj?.return / 2`) is an operand, not a keyword: division.
+	return !isPropertyAccessWord(codeSoFar, start + 1);
+}
+
+/** Words that cannot be the operand a postfix `!` binds to (`return !/re/`, `else !/re/.test(x)` still start a regex). */
+const NON_OPERAND_WORDS = new Set([...REGEX_PREFIX_WORDS, "else", "do"]);
+
+/** True when the `!` at `bangIndex` is a postfix non-null assertion (the token before it ends an expression). */
+function endsExpressionBeforeBang(codeSoFar, bangIndex) {
+	let before = bangIndex - 1;
+	while (before >= 0 && /\s/.test(codeSoFar[before])) before -= 1;
+	if (before < 0) return false;
+	const prev = codeSoFar[before];
+	if (/[\w$]/.test(prev)) {
+		let start = before;
+		while (start > 0 && /[\w$]/.test(codeSoFar[start - 1])) start -= 1;
+		const word = codeSoFar.slice(start, before + 1);
+		// A keyword-named property (`obj.return! / 2`, `obj . return! / 2`) is an operand, so the `!` is postfix.
+		if (isPropertyAccessWord(codeSoFar, start)) return true;
+		return !NON_OPERAND_WORDS.has(word);
+	}
+	return prev === ")" || prev === "]" || prev === '"' || prev === "'" || prev === "`";
 }
 
 /** Blank out `//` and block comments only, keeping every string/template literal byte-for-byte. */
