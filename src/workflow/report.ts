@@ -95,7 +95,14 @@ const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const FLAG_NAME = "(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID)";
 const FLAG_SECRET_EQ_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]*=[ \\t]*("[^"]*"|'[^']*'|[^\\s;|&]+)`, "gi");
 const FLAG_SECRET_SPACE_RE = new RegExp(`(\\s|^)(--?[A-Za-z0-9_.-]*${FLAG_NAME}[A-Za-z0-9_.-]*)[ \\t]+("[^"]*"|'[^']*'|(?!-)[^\\s;|&]+)`, "gi");
-const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:sk_live_|sk_test_)[A-Za-z0-9]{16,}|gh[po]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}|dop_v1_[A-Za-z0-9_-]{16,}|sq0atp-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{16,})*|hf_[A-Za-z0-9]{16,}|PMAK-[A-Za-z0-9_-]{16,}|lin_api_[A-Za-z0-9_-]{16,}|snyk_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
+const KNOWN_TOKEN_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|(?:sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9]{16,}|gh[po]_[A-Za-z0-9]{10,}|gh[sur]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{16,}|glptt-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|dckr_pat_[A-Za-z0-9_-]{16,}|dop_v1_[A-Za-z0-9_-]{16,}|sq0atp-[A-Za-z0-9_-]{16,}|SG\.[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]{16,})*|hf_[A-Za-z0-9]{16,}|PMAK-[A-Za-z0-9_-]{16,}|lin_api_[A-Za-z0-9_-]{16,}|snyk_[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{16,}|pypi-[A-Za-z0-9_-]{16,}|shpat_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/g;
+/**
+ * Private-key PEM blocks (`-----BEGIN ... PRIVATE KEY-----` … `-----END ... PRIVATE KEY-----`), including single-line,
+ * multi-line, CRLF, and literal `\n` escape spellings found in JSON/log strings. Replacing the whole block keeps the
+ * base64 body from surviving regardless of surrounding quoting or assignment syntax.
+ */
+const PEM_PRIVATE_KEY_RE =
+	/-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g;
 /** HashiCorp Vault service/batch/recovery tokens (`hvs.`, `hvb.`, `hvr.`). */
 const VAULT_TOKEN_RE = /\b(?:hvs|hvb|hvr)\.[A-Za-z0-9_-]{4,}\b/g;
 /**
@@ -666,6 +673,7 @@ function isCookieFlag(flag: string): boolean {
 /** Mask common secrets, tokens and URL credentials in command lines or argument summaries (ordinary paths and test env vars are kept). */
 export function redactCommandSecrets(text: string): string {
 	const withHeaders = text
+		.replace(PEM_PRIVATE_KEY_RE, "[REDACTED_PEM_KEY]")
 		.replace(FLAG_HEADER_CRED_RE, (_match, prefix: string, arg: string) => {
 			const quote = arg.startsWith('"') || arg.startsWith("'") ? arg[0] : "";
 			const inner = quote ? arg.slice(1, -1) : arg;
