@@ -1017,7 +1017,8 @@ function drawTimeline(
 	// Newest message first.
 	const reversed = filtered.slice().reverse();
 	const cursor = Math.max(0, Math.min(state.timelineCursor, reversed.length - 1));
-	const startIdx = state.timelineMode === "expanded" ? Math.max(0, cursor - Math.floor(rows / 2)) : 0;
+	const startIdx =
+		state.timelineMode === "expanded" ? Math.max(0, Math.min(cursor - Math.floor(rows / 2), reversed.length - rows)) : 0;
 
 	for (let i = 0; i < rows; i++) {
 		const idx = startIdx + i;
