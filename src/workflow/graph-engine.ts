@@ -3127,34 +3127,42 @@ export function getWfTextForHost(
 		const baseReady = hooks.getTaskText({ section });
 		if (baseReady.startsWith("Task ledger unreadable")) return baseReady;
 		if (visibleWfs.length === 0) return baseReady;
-		const lines: string[] = [section === "decisions" ? "[DECISIONS]" : "[READY]"];
+		const header = section === "decisions" ? "[DECISIONS]" : "[READY]";
+		// Keep the task-level queue body from the standalone renderer, dropping its own header and trailing
+		// `[Capacity]` footer so the merged output carries one header and one capacity tail.
+		const capIdx = baseReady.indexOf("\n[Capacity]");
+		const capTail = capIdx >= 0 ? baseReady.slice(capIdx) : "";
+		const baseBody = capIdx >= 0 ? baseReady.slice(0, capIdx) : baseReady;
+		const bodyLines = baseBody.split("\n");
+		if (bodyLines[0] === header) bodyLines.shift();
+		const taskQueue = bodyLines.join("\n").trim();
+		const wfLines: string[] = [];
 		if (awaiting.length > 0) {
-			lines.push(`MERGE READY (${awaiting.length})`);
+			wfLines.push(`MERGE READY (${awaiting.length})`);
 			for (const wf of awaiting) {
 				const wtLine = formatWorktreeSummaryLine(host, wf);
 				const who = wf.contributors.length ? wf.contributors.join(",") : wf.owner;
-				lines.push(`  ${wf.id}  ${who}${wf.name ? `  ${wf.name}` : ""}${wf.round > 1 ? `  r${wf.round}` : ""}${wtLine ? `  ${wtLine}` : ""}`);
+				wfLines.push(`  ${wf.id}  ${who}${wf.name ? `  ${wf.name}` : ""}${wf.round > 1 ? `  r${wf.round}` : ""}${wtLine ? `  ${wtLine}` : ""}`);
 			}
 			if (awaiting.length >= 2) {
 				const sample = awaiting.slice(0, 5).map((w) => `{ wfId: "${w.id}", merge: true }`).join(", ");
-				lines.push(`  -> finish_wf({ items: [${sample}${awaiting.length > 5 ? ", ..." : ""}] })`);
+				wfLines.push(`  -> finish_wf({ items: [${sample}${awaiting.length > 5 ? ", ..." : ""}] })`);
 			} else {
-				lines.push(`  -> finish_wf({ wfId: "${awaiting[0]!.id}", merge: true })`);
+				wfLines.push(`  -> finish_wf({ wfId: "${awaiting[0]!.id}", merge: true })`);
 			}
 		}
 		if (blocked.length > 0) {
-			lines.push(`BLOCKED (${blocked.length})`);
+			wfLines.push(`BLOCKED (${blocked.length})`);
 			for (const wf of blocked) {
 				const bNode = Object.values(wf.nodes).find((n) => n.state === "blocked");
-				lines.push(`  ${wf.id}${wf.name ? `  ${wf.name}` : ""}  ${bNode?.blockReason ? clipText(bNode.blockReason, 80, "…") : "blocked"}`);
+				wfLines.push(`  ${wf.id}${wf.name ? `  ${wf.name}` : ""}  ${bNode?.blockReason ? clipText(bNode.blockReason, 80, "…") : "blocked"}`);
 			}
 		}
 		if (running.length > 0) {
-			lines.push(`IN PROGRESS (${running.length}): ${running.map((w) => w.id).join(", ")}`);
+			wfLines.push(`IN PROGRESS (${running.length}): ${running.map((w) => w.id).join(", ")}`);
 		}
-		const capIdx = baseReady.indexOf("\n[Capacity]");
-		const capTail = capIdx >= 0 ? baseReady.slice(capIdx) : "";
-		return `${lines.join("\n")}${capTail}`;
+		const blocks = [taskQueue, wfLines.join("\n")].filter(Boolean);
+		return blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;
 	}
 
 	const wfSection =
