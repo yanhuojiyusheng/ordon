@@ -4378,17 +4378,33 @@ function devToolMutatesForeignPath(
 	}
 
 	if (cmd === "vitest" || cmd === "jest") {
+		let updateMode = false;
 		let endOpts = false;
+		const operandIndices: number[] = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
-			if (!arg) continue;
+			if (!arg && !raw?.[i]?.expanded) continue;
 			if (!endOpts && arg === "--") {
 				endOpts = true;
 				continue;
 			}
-			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			if (endOpts || !arg.startsWith("-") || arg === "-") {
+				operandIndices.push(i);
+				continue;
+			}
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (!arg.startsWith("--") && arg.slice(1).includes("u")) updateMode = true;
+			if (name === "--update") {
+				updateMode = eq >= 0 ? arg.slice(eq + 1).toLowerCase() !== "false" : true;
+				continue;
+			}
+			if (name === "--root" || name === "--attachmentsDir" || name === "--attachments-dir") {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (isForeign(value.resolved)) return true;
+				continue;
+			}
 			const writesOutput =
 				name === "--outputFile" ||
 				name.startsWith("--outputFile.") ||
@@ -4400,6 +4416,11 @@ function devToolMutatesForeignPath(
 			const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
 			if (value.consumed) i += 1;
 			if (isForeign(value.resolved)) return true;
+		}
+		if (updateMode) {
+			for (const idx of operandIndices) {
+				if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+			}
 		}
 		return false;
 	}
@@ -4419,7 +4440,11 @@ function devToolMutatesForeignPath(
 				const eq = arg.indexOf("=");
 				const name = eq >= 0 ? arg.slice(0, eq) : arg;
 				if (name === "--fix") fixMode = true;
-				if (name === "-o" || name === "--output-file") {
+				if (name === "--cache-location") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+				} else if (name === "-o" || name === "--output-file") {
 					const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
 					if (value.consumed) i += 1;
 					if (isForeign(value.resolved)) return true;
@@ -4451,8 +4476,16 @@ function devToolMutatesForeignPath(
 				continue;
 			}
 			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
 				if (arg === "--write" || (!arg.startsWith("--") && arg.slice(1).includes("w"))) writeMode = true;
-				if (PRETTIER_OPTS_WITH_VALUE.has(arg) && i + 1 < rest.length) i += 1;
+				if (name === "--cache-location") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+				} else if (PRETTIER_OPTS_WITH_VALUE.has(name) && eq < 0 && i + 1 < rest.length) {
+					i += 1;
+				}
 				continue;
 			}
 			operandIndices.push(i);
