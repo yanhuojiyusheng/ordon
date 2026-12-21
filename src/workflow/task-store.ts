@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { ProjectBusyError, withStateLock, type NotPromise } from "../project/lock.js";
-import { legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, legacyLogFile, MemberPathEscapeError, reportFile, SessionFileEscapeError, type StewardPaths } from "../project/paths.js";
 import { isContextMode, WORKTREE_FILE_CATEGORIES, type ContextMode, type WorktreeFileCategory } from "../rack/rack-protocol.js";
 import { writeJsonAtomic } from "../team/team.js";
 import {
@@ -658,6 +658,14 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				if (!taskId) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is missing taskId`);
 				}
+				try {
+					assertSafeName(taskId, "task id");
+				} catch (error) {
+					throw new TaskLedgerCorruptError(
+						paths.tasks,
+						`record #${index + 1} has invalid taskId ${JSON.stringify(taskId)}: ${(error as Error).message}`,
+					);
+				}
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
@@ -675,6 +683,12 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				// Member lookups (assignedTasksOf, finish_task authorization) match canonical names: trim surrounding blanks left by legacy data or manual edits.
 				rec.target = entry.target.trim();
 				if (typeof entry.assigner === "string") rec.assigner = entry.assigner.trim();
+				else delete (rec as Partial<UnifiedTaskRecord>).assigner;
+				// Optional/required string fields: malformed values from manual edits or old writers must not flow into
+				// path or trim consumers (`resolve(root, 123)` TypeError, `lastReportText?.trim()` crash): drop them.
+				for (const key of ["reportPath", "lastReportText", "taskFile", "worktreeBranch", "assignerLabel"] as const) {
+					if (typeof entry[key] !== "string") delete (rec as Partial<UnifiedTaskRecord>)[key];
+				}
 				// Department routing/handover lookups match the canonical name: trim surrounding blanks left by legacy data or manual edits,
 				// keeping absent (undefined) and explicit empty-string semantics intact.
 				if (typeof entry.assignerDepartment === "string") {
