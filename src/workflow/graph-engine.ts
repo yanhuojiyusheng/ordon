@@ -91,7 +91,7 @@ import type {
 	TalkResult,
 	UpdateTaskResult,
 } from "./runtime-types.js";
-import { clearPendingWorktreeMergeMarker, readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
+import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, type TaskHistoryRecord } from "./task-history.js";
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
 import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
@@ -2377,7 +2377,96 @@ function reconcileTerminalWorkflowForHost(
 	}
 }
 
-/** Relaunch `run` nodes that were executing when the process restarted, and reconcile terminal-but-unarchived rows. */
+/**
+ * Startup reconciliation for `agent` nodes still marked `running` whose step task row vanished before the workflow
+ * engine was notified (crash or a busy/failed lock between the row auto-close + history append and
+ * `onWorkflowTaskFailed` / `onWorkflowTaskDelivered`).
+ *
+ * Without this the node keeps a ghost `taskId` that no ledger row or pending job owns: `update_wf` has no task to
+ * amend and `finish_wf(done)` refuses the still-running workflow. Each missing node is resolved from the task
+ * history when its step really closed (`done` completes the node; any other terminal outcome marks it blocked), and
+ * otherwise marked blocked with an explicit reason, so the workflow can be reworked or finished. A live ledger row
+ * matching the node's workflow/node binding (dispatch pre-allocation crash) is rebound instead of being lost.
+ */
+function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wf: GraphWorkflowRecord): void {
+	const runningAgents = Object.values(wf.nodes).filter((node) => node.kind === "agent" && node.state === "running");
+	if (runningAgents.length === 0) return;
+	let historyMap: Map<string, TaskHistoryRecord> | undefined;
+	const historyOf = (taskId: string): TaskHistoryRecord | undefined => {
+		if (!historyMap) {
+			historyMap = new Map();
+			try {
+				for (const rec of readTaskHistoryAll(host.paths)) historyMap.set(rec.taskId, rec);
+			} catch {
+				// Unreadable history behaves like missing history: the node is blocked below instead of left running.
+			}
+		}
+		return historyMap.get(taskId);
+	};
+	for (const node of runningAgents) {
+		const taskId = node.taskId;
+		if (taskId && (host.assignedTasks.has(taskId) || host.pending.has(taskId))) continue;
+		const liveRow = [...host.assignedTasks.values()].find(
+			(rec) => rec.workflowId === wf.id && rec.workflowNodeId === node.id,
+		);
+		if (liveRow) {
+			if (taskId !== liveRow.taskId) {
+				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+					const liveWf = ownWorkflow(ledger, wf.id);
+					const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+					if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+					if (cur.taskId === liveRow.taskId) return false;
+					cur.taskId = liveRow.taskId;
+					cur.updatedAt = Date.now();
+					markDirty();
+					return true;
+				});
+			}
+			continue;
+		}
+		const history = taskId ? historyOf(taskId) : undefined;
+		if (taskId && history?.outcome === "done") {
+			// The step really completed before the notification was lost: replay the delivered settlement (idempotent).
+			onWorkflowTaskSettledForHost(host, hooks, taskId, "done");
+			continue;
+		}
+		const reason = history
+			? `Startup reconciliation: step task ${taskId} for node "${node.id}" was already closed in task history (${history.outcome}) but the workflow was never notified; marked blocked so the workflow can be reworked or finished.`
+			: `Startup reconciliation: step task ${taskId ?? "(unbound)"} for node "${node.id}" is missing from the task ledger and task history (the row was removed or never bound before the workflow notification); marked blocked so the workflow can be reworked or finished.`;
+		const ctx: EngineCtx = {
+			host,
+			wfHistoryMap: buildWfHistoryMap(host),
+			taskHistoryMap: buildTaskHistoryMap(host),
+			now: Date.now(),
+		};
+		const fx = newEffects();
+		const blocked = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const liveWf = ownWorkflow(ledger, wf.id);
+			const cur = liveWf ? ownNode(liveWf, node.id) : undefined;
+			if (!liveWf || liveWf.status !== "running" || !cur || cur.state !== "running") return false;
+			if (taskId !== undefined && cur.taskId !== undefined && cur.taskId !== taskId) return false;
+			cur.state = "blocked";
+			cur.blockReason = reason;
+			cur.updatedAt = ctx.now;
+			fx.blocked.push({ nodeId: cur.id, reason });
+			advanceInLock(ctx, liveWf, fx);
+			markDirty();
+			return true;
+		});
+		if (blocked) {
+			void executeEffects(host, hooks, wf.id, fx).catch((error) => {
+				appendCrashLog({
+					source: "workflow-ghost-reconcile",
+					cwd: host.cwd,
+					summary: `workflow ghost-node reconciliation error for ${wf.id}: ${(error as Error).message}`,
+					error,
+				});
+			});
+		}
+	}
+}
+
+/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, and resolve running agent nodes whose task vanished. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
 	host.reloadAssignedTasks();
 	const ledger = readWorkflowLedger(host.paths);
@@ -2390,6 +2479,7 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 		for (const node of Object.values(wf.nodes)) {
 			if (node.kind === "run" && node.state === "running") launchRun(host, hooks, wf.id, node.id);
 		}
+		reconcileGhostAgentNodesForHost(host, hooks, wf);
 	}
 }
 
