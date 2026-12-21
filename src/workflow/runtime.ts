@@ -683,9 +683,9 @@ export class StewardRuntime {
 			handlePoolAction: (actor, params, opts) => rt.handlePoolAction(actor, params, opts),
 			drainPoolQueue: (poolName) => rt.drainPoolQueue(poolName),
 			onPoolTaskSettled: (poolName) => rt.onPoolTaskSettled(poolName),
-			createWf: (actor, params) => rt.createWf(actor, params),
-			updateWf: (actor, params) => rt.updateWf(actor, params),
-			finishWf: (actor, params) => rt.finishWf(actor, params),
+			createWf: (actor, params, options) => rt.createWf(actor, params, options),
+			updateWf: (actor, params, options) => rt.updateWf(actor, params, options),
+			finishWf: (actor, params, options) => rt.finishWf(actor, params, options),
 			getWfText: (actor, params) => rt.getWfText(actor, params),
 			onWorkflowTaskDelivered: (input) => rt.onWorkflowTaskDelivered(input),
 			onWorkflowTaskFailed: (input) => rt.onWorkflowTaskFailed(input),
@@ -3479,7 +3479,7 @@ export class StewardRuntime {
 					assigner,
 					undefined,
 					brief,
-					undefined,
+					opts.actorGeneration,
 					{
 						...(opts.taskId ? { taskId: opts.taskId } : {}),
 						...(opts.worktreeId ? { worktreeId: opts.worktreeId } : {}),
@@ -3491,7 +3491,7 @@ export class StewardRuntime {
 					},
 				);
 			},
-			updateTask: (actor, taskId, patch) => this.updateTask(actor, taskId, patch),
+			updateTask: (actor, taskId, patch, actorGeneration) => this.updateTask(actor, taskId, patch, actorGeneration),
 			finishTask: (actor, taskId, outcome, options) =>
 				this.finishTask(actor, taskId, {
 					outcome,
@@ -3499,6 +3499,7 @@ export class StewardRuntime {
 					...(options?.merge !== undefined ? { merge: options.merge } : {}),
 					...(options?.strategy ? { strategy: options.strategy } : {}),
 					...(options?.message ? { message: options.message } : {}),
+					...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 				}),
 			getTaskText: (options) => this.getTaskText(options),
 			announceToBoss: (text, urgent, meta) => this.delivery.announceToBoss(text, urgent, meta),
@@ -3507,16 +3508,28 @@ export class StewardRuntime {
 		};
 	}
 
-	createWf(actor: string, params: BossCreateWfParams | MemberCreateWfParams): Promise<CreateWfResult> {
-		return createWfForHost(this.host, this.workflowEngineHooks(), actor, params);
+	createWf(
+		actor: string,
+		params: BossCreateWfParams | MemberCreateWfParams,
+		options?: { actorGeneration?: number },
+	): Promise<CreateWfResult> {
+		return createWfForHost(this.host, this.workflowEngineHooks(), actor, params, options);
 	}
 
-	updateWf(actor: string, params: BossUpdateWfParams | MemberUpdateWfParams): Promise<UpdateWfResult> {
-		return updateWfForHost(this.host, this.workflowEngineHooks(), actor, params);
+	updateWf(
+		actor: string,
+		params: BossUpdateWfParams | MemberUpdateWfParams,
+		options?: { actorGeneration?: number },
+	): Promise<UpdateWfResult> {
+		return updateWfForHost(this.host, this.workflowEngineHooks(), actor, params, options);
 	}
 
-	finishWf(actor: string, params: BossFinishWfParams | MemberFinishWfParams): Promise<FinishWfResult> {
-		return finishWfForHost(this.host, this.workflowEngineHooks(), actor, params);
+	finishWf(
+		actor: string,
+		params: BossFinishWfParams | MemberFinishWfParams,
+		options?: { actorGeneration?: number },
+	): Promise<FinishWfResult> {
+		return finishWfForHost(this.host, this.workflowEngineHooks(), actor, params, options);
 	}
 
 	getWfText(actor = "boss", params: BossGetWfParams | MemberGetWfParams = {}): string {

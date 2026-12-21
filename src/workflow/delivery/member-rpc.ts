@@ -127,7 +127,7 @@ async function executeMemberCreateWf(
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
 	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
-	const res = await host.createWf(actor.name, params);
+	const res = await host.createWf(actor.name, params, { actorGeneration: actor.generation });
 	return {
 		ok: res.ok,
 		text: res.message,
@@ -149,7 +149,7 @@ async function executeMemberUpdateWf(
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
 	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
-	const res = await host.updateWf(actor.name, params);
+	const res = await host.updateWf(actor.name, params, { actorGeneration: actor.generation });
 	const warnBlock = res.ok && res.warnings?.length
 		? `\n[Potential write overlap]\n${res.warnings.map((w) => `- ${w}`).join("\n")}`
 		: "";
@@ -179,7 +179,7 @@ async function executeMemberFinishWf(
 		return { ok: false, text: "Member session has expired or its generation is stale", stale: true };
 	}
 	const { kind: _k, requestId: _r, generation: _g, ...params } = event;
-	const res = await host.finishWf(actor.name, params);
+	const res = await host.finishWf(actor.name, params, { actorGeneration: actor.generation });
 	return {
 		ok: res.ok,
 		text: modelText(res),

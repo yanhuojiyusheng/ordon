@@ -655,16 +655,19 @@ export interface RuntimeHost {
 	createWf(
 		actor: string,
 		params: import("../tools/wf-schema.js").BossCreateWfParams | import("../tools/wf-schema.js").MemberCreateWfParams,
+		options?: { actorGeneration?: number },
 	): Promise<import("./graph-engine.js").CreateWfResult>;
 	/** Amend an in-flight running workflow node contract (or Boss root workflow). */
 	updateWf(
 		actor: string,
 		params: import("../tools/wf-schema.js").BossUpdateWfParams | import("../tools/wf-schema.js").MemberUpdateWfParams,
+		options?: { actorGeneration?: number },
 	): Promise<import("./graph-engine.js").UpdateWfResult>;
 	/** Settle/merge returned write workflows, cancel running/blocked workflows, or close Boss root. */
 	finishWf(
 		actor: string,
 		params: import("../tools/wf-schema.js").BossFinishWfParams | import("../tools/wf-schema.js").MemberFinishWfParams,
+		options?: { actorGeneration?: number },
 	): Promise<import("./graph-engine.js").FinishWfResult>;
 	/** Inspect a single workflow/task or render overview sections. */
 	getWfText(

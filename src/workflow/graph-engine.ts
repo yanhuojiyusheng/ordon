@@ -26,7 +26,7 @@ import {
 	deriveExecutionPolicy,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
-import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate } from "../team/authz.js";
+import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate, verifyActorGeneration } from "../team/authz.js";
 import { departmentBy } from "../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
@@ -167,6 +167,8 @@ export interface WorkflowEngineHooks {
 	dispatchWorkflowTask(options: {
 		taskId?: string;
 		actor: string;
+		/** Real session generation of a member-initiated dispatch (`undefined` for boss / internal host paths). */
+		actorGeneration?: number;
 		target: string;
 		goal: string;
 		title?: string;
@@ -185,12 +187,18 @@ export interface WorkflowEngineHooks {
 		requireVerdict?: boolean;
 		excludeTargets?: string[];
 	}): Promise<TalkResult>;
-	updateTask(actor: string, taskId: string, patch: TaskPatchInput): Promise<UpdateTaskResult>;
+	updateTask(actor: string, taskId: string, patch: TaskPatchInput, actorGeneration?: number): Promise<UpdateTaskResult>;
 	finishTask(
 		actor: string,
 		taskId: string,
 		outcome: "done" | "cancelled",
-		options?: { summary?: string; merge?: boolean; strategy?: WorktreeMergeStrategy; message?: string },
+		options?: {
+			summary?: string;
+			merge?: boolean;
+			strategy?: WorktreeMergeStrategy;
+			message?: string;
+			actorGeneration?: number;
+		},
 	): Promise<FinishTaskResult>;
 	getTaskText(options?: {
 		taskId?: string;
@@ -281,6 +289,13 @@ function summarizeRoundNodes(wf: GraphWorkflowRecord): GraphRoundNodeSummary[] {
 // ---------------------------------------------------------------------------
 // Scope & external upstream lookups
 // ---------------------------------------------------------------------------
+
+/** Refusal reason when a session-bound workflow request comes from a stale generation (`undefined` = allowed / no session). */
+function staleWorkflowActor(host: RuntimeHost, actor: string, actorGeneration?: number): string | undefined {
+	if (actorGeneration === undefined) return undefined;
+	const verdict = verifyActorGeneration(host.reload(), actor, actorGeneration);
+	return verdict.ok ? undefined : (verdict.reason ?? "Refused: the member session belongs to a previous generation");
+}
 
 function resolveActorScope(
 	team: Team,
@@ -1413,13 +1428,17 @@ async function cancelLoopReentryTask(
 	wfId: string,
 	nodeId: string,
 	taskId: string,
+	actorGeneration?: number,
 ): Promise<{ ok: boolean; reason?: string }> {
 	if (!isTaskLive(host, taskId)) return { ok: true };
 	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
 	if (!wf) return { ok: true };
 	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
 	try {
-		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", { summary });
+		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", {
+			summary,
+			...(actorGeneration !== undefined ? { actorGeneration } : {}),
+		});
 		if (res.ok) return { ok: true };
 		return { ok: false, reason: res.message };
 	} catch (error) {
@@ -1438,6 +1457,7 @@ async function dispatchAgent(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	item: Effects["dispatch"][number],
+	actorGeneration?: number,
 ): Promise<{
 	failure?: { nodeId: string; reason: string };
 	warnings?: string[];
@@ -1501,6 +1521,7 @@ async function dispatchAgent(
 		const res = await hooks.dispatchWorkflowTask({
 			taskId: preallocatedTaskId,
 			actor: wf.owner,
+			...(actorGeneration !== undefined ? { actorGeneration } : {}),
 			target: node.target!,
 			goal,
 			...(node.title ? { title: node.title } : {}),
@@ -1775,12 +1796,12 @@ async function executeEffects(
 	hooks: WorkflowEngineHooks,
 	wfId: string,
 	fx: Effects,
-	options: { inline?: boolean } = {},
+	options: { inline?: boolean; actorGeneration?: number } = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[] }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
 	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
 	for (const item of fx.cancelTasks) {
-		const cancelled = await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId);
+		const cancelled = await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId, options.actorGeneration);
 		if (!cancelled.ok) cancelFailures.push({ ...item, reason: cancelled.reason ?? "cancellation refused" });
 	}
 	const blocked = [...fx.blocked];
@@ -1837,7 +1858,7 @@ async function executeEffects(
 		}
 		for (const id of fx.runs) launchRun(host, hooks, wfId, id);
 		for (const item of fx.dispatch) {
-			const dispatched = await dispatchAgent(host, hooks, wfId, item);
+			const dispatched = await dispatchAgent(host, hooks, wfId, item, options.actorGeneration);
 			if (dispatched.failure) blocked.push(dispatched.failure);
 			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
 			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
@@ -2465,10 +2486,13 @@ export async function createWfForHost(
 	hooks: WorkflowEngineHooks,
 	actor: string,
 	rawParams: BossCreateWfParams | MemberCreateWfParams,
+	options?: { actorGeneration?: number },
 ): Promise<CreateWfResult> {
 	const team = host.reload();
 	const scope = resolveActorScope(team, actor);
 	if (!scope.ok) return { ok: false, message: scope.message };
+	const staleActor = staleWorkflowActor(host, actor, options?.actorGeneration);
+	if (staleActor) return { ok: false, message: staleActor };
 	host.reloadAssignedTasks();
 
 	let req: ReturnType<typeof normalizeCreateWfRequest>;
@@ -2632,7 +2656,10 @@ export async function createWfForHost(
 		const nextRoundSnap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		if (nextRoundSnap) clearAutoReleasePendingForWorkflow(host, nextRoundSnap);
 
-		const fxOut = await executeEffects(host, hooks, req.wfId, fx, { inline: true });
+		const fxOut = await executeEffects(host, hooks, req.wfId, fx, {
+			inline: true,
+			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+		});
 		const snap = ownWorkflow(readWorkflowLedger(host.paths), req.wfId);
 		const header = `Started round #${nextRoundResult.round} on ${req.wfId}${snap?.worktreeId ? ` (reusing worktree ${snap.worktreeId})` : ""}:`;
 		const body = snap ? renderGraph(host, snap, compIsSingle) : `Workflow ${req.wfId} completed immediately.`;
@@ -2710,7 +2737,10 @@ export async function createWfForHost(
 			markDirty();
 		});
 		clearAutoReleasePendingForWorkflow(host, wf);
-		const fxOut = await executeEffects(host, hooks, wfId, fx, { inline: true });
+		const fxOut = await executeEffects(host, hooks, wfId, fx, {
+			inline: true,
+			...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+		});
 		if (fxOut.warnings.length) allWarnings.push(...fxOut.warnings);
 		if (fxOut.parallelNotes.length) allParallelNotes.push(...fxOut.parallelNotes);
 		const snap = ownWorkflow(readWorkflowLedger(host.paths), wfId);
@@ -2763,10 +2793,13 @@ export async function updateWfForHost(
 	hooks: WorkflowEngineHooks,
 	actor: string,
 	params: BossUpdateWfParams | MemberUpdateWfParams,
+	options?: { actorGeneration?: number },
 ): Promise<UpdateWfResult> {
 	const team = host.reload();
 	const scope = resolveActorScope(team, actor);
 	if (!scope.ok) return { ok: false, status: "blocked", message: scope.message };
+	const staleActor = staleWorkflowActor(host, actor, options?.actorGeneration);
+	if (staleActor) return { ok: false, status: "blocked", message: staleActor };
 	host.reloadAssignedTasks();
 
 	const cleanId = params.wfId.trim();
@@ -2793,7 +2826,7 @@ export async function updateWfForHost(
 		if (actor !== "boss") {
 			return { ok: false, status: "blocked", message: "Refused: only boss can update the boss root workflow." };
 		}
-		const updated = await hooks.updateTask("boss", cleanId, patch);
+		const updated = await hooks.updateTask("boss", cleanId, patch, options?.actorGeneration);
 		if (!updated.ok) return { ok: false, status: updated.status ?? "error", message: updated.message };
 		return {
 			ok: true,
@@ -2863,11 +2896,20 @@ export async function updateWfForHost(
 	}
 
 	const targetTaskId = targetNode.taskId;
-	const res = await hooks.updateTask(actor, targetTaskId, patch);
+	const res = await hooks.updateTask(actor, targetTaskId, patch, options?.actorGeneration);
 	if (!res.ok) return { ok: false, status: res.status ?? "error", message: res.message };
 
-	// Mirror updated fields onto the workflow node record, unless the node settled or was rebuilt during the await.
+	// Mirror updated fields onto the workflow node record, unless the node settled or was rebuilt during the await; a same-name
+	// rehire during the await also refuses the mirror, so a stale session cannot mutate the rehired generation's workflow.
+	let mirrorStale: string | undefined;
 	const mirrored = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+		if (options?.actorGeneration !== undefined) {
+			const liveGeneration = verifyActorGeneration(host.reload(), actor, options.actorGeneration);
+			if (!liveGeneration.ok) {
+				mirrorStale = liveGeneration.reason ?? "Refused: the member session belongs to a previous generation";
+				return false;
+			}
+		}
 		const liveWf = ownWorkflow(ledger, cleanId);
 		if (!liveWf || liveWf.status !== "running") return false;
 		const cur = ownNode(liveWf, targetNode.id);
@@ -2895,7 +2937,9 @@ export async function updateWfForHost(
 			wfId: cleanId,
 			nodeId: targetNode.id,
 			taskId: targetTaskId,
-			message: `Refused to mirror the update onto workflow "${cleanId}" node "${targetNode.id}": the workflow or node changed state while the task was being updated.`,
+			message:
+				mirrorStale ??
+				`Refused to mirror the update onto workflow "${cleanId}" node "${targetNode.id}": the workflow or node changed state while the task was being updated.`,
 		};
 	}
 
@@ -2918,12 +2962,17 @@ export async function finishWfForHost(
 	hooks: WorkflowEngineHooks,
 	actor: string,
 	params: BossFinishWfParams | MemberFinishWfParams,
+	options?: { actorGeneration?: number },
 ): Promise<FinishWfResult> {
 	const team = host.reload();
 	const scope = resolveActorScope(team, actor);
 	const outcome: "done" | "cancelled" = params.outcome === "cancelled" ? "cancelled" : "done";
 	if (!scope.ok) {
 		return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: scope.message };
+	}
+	const staleActor = staleWorkflowActor(host, actor, options?.actorGeneration);
+	if (staleActor) {
+		return { ok: false, outcome, results: [], succeeded: 0, failed: 1, message: staleActor };
 	}
 	host.reloadAssignedTasks();
 
@@ -3011,6 +3060,13 @@ export async function finishWfForHost(
 	for (const entry of entries) {
 		host.reloadAssignedTasks();
 		const entryOutcome: "done" | "cancelled" = entry.outcome ?? outcome;
+		// A same-name rehire during a previous entry's await (or the caller's own await) invalidates the whole session: refuse the
+		// remaining entries instead of letting the previous generation mutate the rehired member's workflows and tasks.
+		const staleEntry = staleWorkflowActor(host, actor, options?.actorGeneration);
+		if (staleEntry) {
+			results.push({ wfId: entry.wfId, ok: false, outcome: entryOutcome, message: staleEntry });
+			continue;
+		}
 		const wf = ownWorkflow(readWorkflowLedger(host.paths), entry.wfId);
 
 		if (wf) {
@@ -3106,7 +3162,10 @@ export async function finishWfForHost(
 				for (const tid of tasksToCancel) {
 					let failure: string | undefined;
 					try {
-						const cancelling = await hooks.finishTask(actor, tid, "cancelled", { summary: reason });
+						const cancelling = await hooks.finishTask(actor, tid, "cancelled", {
+						summary: reason,
+						...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
+					});
 						if (cancelling.ok) cancelledTaskIds.add(tid);
 						else failure = cancelling.message;
 					} catch (error) {
@@ -3167,6 +3226,11 @@ export async function finishWfForHost(
 					}
 				}
 				if (archivedSnapshot) {
+					const staleBeforeArchive = staleWorkflowActor(host, actor, options?.actorGeneration);
+					if (staleBeforeArchive) {
+						results.push({ wfId: entry.wfId, ok: false, outcome: "cancelled", message: staleBeforeArchive });
+						continue;
+					}
 					const archivedNow = archiveWorkflow(host, archivedSnapshot, "cancelled", { reason });
 					if (!archivedNow.ok) {
 						results.push({
@@ -3303,6 +3367,11 @@ export async function finishWfForHost(
 				}
 			}
 
+			const staleBeforeComplete = staleWorkflowActor(host, actor, options?.actorGeneration);
+			if (staleBeforeComplete) {
+				results.push({ wfId: entry.wfId, ok: false, outcome: entryOutcome, message: staleBeforeComplete });
+				continue;
+			}
 			const archivedSnapshot = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 				const live = ownWorkflow(ledger, entry.wfId);
 				if (!live) return undefined;
@@ -3366,6 +3435,7 @@ export async function finishWfForHost(
 			}
 			const fin = await hooks.finishTask(actor, entry.wfId, entryOutcome, {
 				...(entry.summary ? { summary: entry.summary } : {}),
+				...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 			});
 			results.push({
 				wfId: entry.wfId,
@@ -3383,6 +3453,7 @@ export async function finishWfForHost(
 				...(entry.merge ? { merge: true } : {}),
 				...(entry.strategy ? { strategy: entry.strategy } : {}),
 				...(entry.message ? { message: entry.message } : {}),
+				...(options?.actorGeneration !== undefined ? { actorGeneration: options.actorGeneration } : {}),
 			});
 			results.push({
 				wfId: entry.wfId,
