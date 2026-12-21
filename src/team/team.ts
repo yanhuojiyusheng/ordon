@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { type NotPromise, withPathLock, withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
-import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture } from "./department.js";
+import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture, migrateDirect } from "./department.js";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.js";
@@ -583,6 +583,10 @@ export function loadTeam(paths: StewardPaths, warnings?: string[]): Team {
 	// Written without validation: old data's root may be `<project root>/.pi` / `<project root>/.steward`,
 	// normalize it to the project root, but never refuse to load because it is wrong.
 	team.root = paths.projectRoot;
+	// Migrate the legacy fallback department ("general" and its localized aliases) on every read so every path that re-reads
+	// the roster from disk (commitRosterChange, commitRecall, mergeTeam, reload) sees the same boss-direct layout and
+	// never writes the unmigrated roster back; idempotent once migrated.
+	migrateDirect(team);
 	alignDepartments(team, collected);
 	alignPools(team, collected);
 	normalizeSessionFiles(team, paths, collected);

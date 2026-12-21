@@ -210,8 +210,8 @@ it("departments: persisted across tasks, the legacy general department migrates 
 	};
 	writeFileSync(paths.team, JSON.stringify(legacy));
 	const team = loadTeam(paths);
-	expect(migrateDirect(team), "legacy data should be migrated").toBeTruthy();
-	expect(team.departments.length, "the fake general department should be removed").toBe(0);
+	expect(team.departments.length, "loadTeam itself migrates away the fake general department").toBe(0);
+	expect(migrateDirect(team), "migrateDirect is idempotent after the load-time migration").toBeFalsy();
 	expect(departmentOf(memberOf(team, "g2")), "the legacy member should become boss-direct").toBe("");
 	expect(departmentLabel(memberOf(team, "g2")), "the label should say boss direct").toBe("boss 直属");
 	expect(upOfLike(team, memberOf(team, "g2")), "direct members report to boss").toBe("boss");
@@ -286,8 +286,8 @@ it("departments: legacy Chinese global/default aliases also migrate to boss-dire
 	};
 	writeFileSync(paths.team, JSON.stringify(legacy));
 	const team = loadTeam(paths);
-	expect(migrateDirect(team), "legacy data with Chinese aliases should also be migrated").toBeTruthy();
-	expect(team.departments.length, "the fake \"全局/默认\" departments should be removed").toBe(0);
+	expect(team.departments.length, "loadTeam removes the fake \"全局/默认\" departments").toBe(0);
+	expect(migrateDirect(team), "migrateDirect is idempotent after the load-time migration").toBeFalsy();
 	expect(departmentOf(memberOf(team, "g1")), "the member's department should be cleared to boss-direct").toBe("");
 	expect(departmentOf(memberOf(team, "g3")), "a member on \"默认\" should likewise be cleared to boss-direct").toBe("");
 	expect(departmentLabel(memberOf(team, "g3")), "the zh default still renders the legacy Chinese literal (downstream panels depend on it)").toBe("boss 直属");
