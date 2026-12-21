@@ -74,6 +74,18 @@ export const BASH_PNPM_ENV_PREFIX = "export pnpm_config_verify_deps_before_run=f
 
 export const PWSH_PNPM_ENV_PREFIX = "$env:pnpm_config_verify_deps_before_run = 'false'\n";
 
+export const BASH_NON_INTERACTIVE_ENV_PREFIX =
+	"export PAGER=cat GIT_PAGER=cat MANPAGER=cat GIT_TERMINAL_PROMPT=0 CI=1 DEBIAN_FRONTEND=noninteractive\n";
+
+export const BASH_CLOSE_STDIN_PREFIX = "exec </dev/null\n";
+
+export const PWSH_NON_INTERACTIVE_ENV_PREFIX =
+	"$env:PAGER = 'cat'; $env:GIT_PAGER = 'cat'; $env:GIT_TERMINAL_PROMPT = '0'; $env:CI = '1'\n";
+
+export const DEFAULT_READONLY_BASH_TIMEOUT_SECONDS = 180;
+
+export const DEFAULT_MEMBER_BASH_TIMEOUT_SECONDS = 300;
+
 export const STEWARD_WORKTREE_PATH = /(?:^|[\\/])\.(?:pi[\\/])?steward(?:[\\/]teams[\\/][^\\/]+)?[\\/](?:worktrees(?:[\\/]|$)|members[\\/][^\\/]+[\\/]worktrees(?:[\\/]|$)|departments[\\/][^\\/]+[\\/]worktree(?:[\\/]|$))/;
 
 export const STEWARD_WORKTREE_MAIN_ROOT_RE = /^(.*?)\/\.(?:pi\/)?steward(?:\/teams\/[^/]+)?\/(?:worktrees\/[^/]+|members\/[^/]+\/worktrees\/[^/]+|departments\/[^/]+\/worktree)(?:\/.*)?$/;

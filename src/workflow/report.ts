@@ -52,7 +52,7 @@ export function clipText(text: string, budget: number, suffix = "…"): string {
 
 const TIMEOUT_DETAIL_MAX = 240;
 const WORKTREE_PNPM_ENV_PREFIX_RE =
-	/^(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)/;
+	/^(?:(?:export PAGER=cat GIT_PAGER=cat MANPAGER=cat GIT_TERMINAL_PROMPT=0 CI=1 DEBIAN_FRONTEND=noninteractive\r?\n|exec <\/dev\/null\r?\n|\$env:PAGER = 'cat'; \$env:GIT_PAGER = 'cat'; \$env:GIT_TERMINAL_PROMPT = '0'; \$env:CI = '1'\r?\n)*)(?:export pnpm_config_verify_deps_before_run=false\r?\n(?:export PATH='(?:[^']|'\\'')*':"\$PATH"\r?\n)?|\$env:pnpm_config_verify_deps_before_run = 'false'\r?\n(?:\$env:PATH = '(?:[^']|'')*;' \+ \$env:PATH\r?\n)?)?/;
 const SECRET_ASSIGN_RE =
 	/(\b([A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PGPASS|PASS|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY|AUTH(?:ORIZATION)?|CREDENTIAL|COOKIE|SESSION[-_]?ID|MYSQL[-_]?PWD)[A-Za-z0-9_.-]*)\s*(?::[ \t]*=|=)(?!=|>)\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi;
 /** Unquoted JS/TS keywords and literals on the RHS of `=` that are never credentials (`inToken = false`, `token = null`). */

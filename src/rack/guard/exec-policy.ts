@@ -27,6 +27,13 @@ import {
 	rewriteWorktreeBashEnv,
 	worktreeTaskIdFromCwd,
 } from "./path-policy.ts";
+import {
+	BASH_CLOSE_STDIN_PREFIX,
+	BASH_NON_INTERACTIVE_ENV_PREFIX,
+	DEFAULT_MEMBER_BASH_TIMEOUT_SECONDS,
+	DEFAULT_READONLY_BASH_TIMEOUT_SECONDS,
+	PWSH_NON_INTERACTIVE_ENV_PREFIX,
+} from "./reasons.ts";
 
 export interface ExecutionTaskSnapshot {
 	taskId: string;
@@ -197,11 +204,56 @@ export function deriveExecutionPolicy(input: ExecutionPolicyInput): ExecutionPol
 }
 
 /**
+ * Harden member shell tool calls against interactive hangs (e.g. `less`/`more`/`git log` pagers or stdin prompts):
+ * - prepends non-interactive environment variables (`PAGER=cat`, `GIT_PAGER=cat`, `MANPAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `CI=1`, `DEBIAN_FRONTEND=noninteractive`);
+ * - closes stdin (`exec </dev/null`) for read-only roles/tasks so interactive commands hit immediate EOF instead of blocking forever;
+ * - assigns a default hard `timeout` (in seconds) whenever the caller did not specify an explicit positive timeout.
+ */
+export function applyNonInteractiveShellGuard(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	options: { closeStdin?: boolean; defaultTimeoutSeconds?: number } = {},
+): boolean {
+	if (record.toolName !== "bash" && record.toolName !== "powershell") return false;
+	const args = record.input ?? record.args;
+	const command = typeof args?.command === "string" ? args.command : undefined;
+	if (!args || !command?.trim()) return false;
+	let mutated = false;
+	let nextCommand = command;
+	if (record.toolName === "bash") {
+		if (options.closeStdin && !nextCommand.includes(BASH_CLOSE_STDIN_PREFIX)) {
+			nextCommand = `${BASH_CLOSE_STDIN_PREFIX}${nextCommand}`;
+			mutated = true;
+		}
+		if (!nextCommand.includes(BASH_NON_INTERACTIVE_ENV_PREFIX)) {
+			nextCommand = `${BASH_NON_INTERACTIVE_ENV_PREFIX}${nextCommand}`;
+			mutated = true;
+		}
+	} else {
+		if (!nextCommand.includes(PWSH_NON_INTERACTIVE_ENV_PREFIX)) {
+			nextCommand = `${PWSH_NON_INTERACTIVE_ENV_PREFIX}${nextCommand}`;
+			mutated = true;
+		}
+	}
+	if (mutated) args.command = nextCommand;
+	const defaultTimeout = options.defaultTimeoutSeconds;
+	if (
+		defaultTimeout !== undefined &&
+		defaultTimeout > 0 &&
+		(typeof args.timeout !== "number" || !Number.isFinite(args.timeout) || args.timeout <= 0)
+	) {
+		args.timeout = defaultTimeout;
+		mutated = true;
+	}
+	return mutated;
+}
+
+/**
  * Single authorization + command-preparation chokepoint for Pi tool calls (`write`, `edit`, `bash`, `powershell`).
  * Enforces the exact canonical order:
  *   1) hard worktree / frozen / writeScope / cross-worktree / git-mutate checks;
  *   2) read-only task or read-only role bash sandboxing / allowlist fallback (which appends worktree env prefix afterwards);
- *   3) normal worktree pnpm/PATH env prefix injection.
+ *   3) normal worktree sandbox + pnpm/PATH env prefix injection;
+ *   4) non-interactive env + read-only stdin EOF + default hard timeout hardening.
  */
 export function authorizeExecutionToolCall(
 	policy: ExecutionPolicy,
@@ -237,22 +289,32 @@ export function authorizeExecutionToolCall(
 	if (blocked) return blocked;
 
 	if (record.toolName === "bash" || record.toolName === "powershell") {
+		const isReadOnlySurface = policy.readOnlyTask || policy.readOnlyRole || policy.deliveredFrozen;
+		const defaultTimeoutSeconds = isReadOnlySurface
+			? DEFAULT_READONLY_BASH_TIMEOUT_SECONDS
+			: DEFAULT_MEMBER_BASH_TIMEOUT_SECONDS;
 		if (policy.readOnlyTask) {
-			return guardReadOnlyTaskBashCall(record, policy.cwd, {
+			const roBlocked = guardReadOnlyTaskBashCall(record, policy.cwd, {
 				isolated: policy.isolated,
 				enableReadonlySandbox: policy.enableReadonlySandbox,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
 			});
+			if (roBlocked) return roBlocked;
+			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
+			return undefined;
 		}
 		if (policy.readOnlyRole) {
-			return guardReadOnlyRoleBashCall(record, policy.cwd, {
+			const roleBlocked = guardReadOnlyRoleBashCall(record, policy.cwd, {
 				role: policy.actor.role,
 				isolated: policy.isolated,
 				enableReadonlySandbox: policy.enableReadonlySandbox,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
 			});
+			if (roleBlocked) return roleBlocked;
+			applyNonInteractiveShellGuard(record, { closeStdin: true, defaultTimeoutSeconds });
+			return undefined;
 		}
 		if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && record.toolName === "bash") {
 			rewriteWorktreeSandboxBashToolCall(record, policy.cwd, {
@@ -264,6 +326,10 @@ export function authorizeExecutionToolCall(
 		rewriteWorktreeBashEnv(record, policy.cwd, {
 			isolated: policy.isolated,
 			...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
+		});
+		applyNonInteractiveShellGuard(record, {
+			closeStdin: isReadOnlySurface,
+			defaultTimeoutSeconds,
 		});
 	}
 	return undefined;

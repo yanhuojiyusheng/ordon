@@ -50,6 +50,7 @@ export {
 } from "./tool-guard.ts";
 
 export {
+	applyNonInteractiveShellGuard,
 	authorizeExecutionToolCall,
 	authorizeShellCommand,
 	deriveExecutionPolicy,

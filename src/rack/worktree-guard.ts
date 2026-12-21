@@ -44,6 +44,7 @@ export {
 	guardReadOnlyTaskBashCall,
 	guardReadOnlyRoleBashCall,
 	deriveExecutionPolicy,
+	applyNonInteractiveShellGuard,
 	authorizeExecutionToolCall,
 	authorizeShellCommand,
 	type ExecutionActor,
