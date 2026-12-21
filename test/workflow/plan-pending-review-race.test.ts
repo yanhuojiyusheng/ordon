@@ -84,6 +84,7 @@ it("updatePlan rechecks pending_review inside the ledger lock when a concurrent 
 	expect(result.ok, `the in-lock archived result stays gentle: ${result.message}`).toBe(true);
 	if (!result.ok) throw new Error(`expected archived result, got: ${result.message}`);
 	expect(result.message, "the in-lock recheck answers with the archived receipt").toBe(ARCHIVED);
+	expect(result.archived, "archived flag must be set so member RPC forwards planStatus=archived").toBe(true);
 	expect(result.plan?.revision, "the returned snapshot is the archived plan, not a rewrite").toBe(3);
 	expect(result.plan?.steps.map((step) => step.title)).toEqual(["audit the source", "submit the deliverable"]);
 
@@ -107,4 +108,75 @@ it("updatePlan rechecks pending_review inside the ledger lock when a concurrent 
 	expect(again.ok).toBe(true);
 	expect(again.message).toBe(ARCHIVED);
 	expect(sameBytes(ledgerBytes(fixture.paths), deliveredBytes), "a later plan write on the frozen row writes nothing").toBe(true);
+});
+
+it("member RPC plan forwards planStatus=archived when updatePlan loses the in-lock pending_review race", async () => {
+	const fixture = freshGitProject("plan-pending-rpc-race");
+	buildTeam(fixture);
+	const runtime = new StewardRuntime({ cwd: fixture.dir, deliverToBoss: () => {} });
+	const rt = runtimeInternals(runtime);
+	stubPool(rt);
+
+	const archivedPlan = {
+		steps: [
+			{ title: "audit the source", status: "done" as const },
+			{ title: "submit the deliverable", status: "done" as const },
+		],
+		updatedAt: 1_700_000_000_000,
+		revision: 3,
+	};
+	seedLedger(fixture.paths, [
+		{
+			taskId: "t-active",
+			target: "w1",
+			assigner: "m_fix",
+			assignerLabel: "Lao Zhou",
+			state: "active",
+			text: "active task",
+			title: "Active task",
+			plan: {
+				steps: [{ title: "one", status: "in_progress" }],
+				updatedAt: 1_699_999_999_000,
+				revision: 1,
+			},
+		},
+	]);
+
+	const tasks = rt.tasks;
+	const originalMutate = tasks.mutateAssignedTasks.bind(tasks);
+	let injected = false;
+	(tasks as unknown as { mutateAssignedTasks: typeof tasks.mutateAssignedTasks }).mutateAssignedTasks = ((
+		mutate: Parameters<typeof tasks.mutateAssignedTasks>[0],
+		options?: Parameters<typeof tasks.mutateAssignedTasks>[1],
+	) => {
+		if (!injected) {
+			injected = true;
+			originalMutate((rows) => {
+				const rec = rows.get("t-active");
+				if (rec) {
+					rec.state = "pending_review";
+					rec.plan = archivedPlan;
+				}
+			});
+		}
+		return originalMutate(mutate, options);
+	}) as typeof tasks.mutateAssignedTasks;
+
+	const reply = await runtime.handleMemberRpc("w1", {
+		kind: "plan",
+		generation: 1,
+		taskId: "t-active",
+		steps: [
+			{ title: "rewrite step a", status: "in_progress" },
+			{ title: "rewrite step b", status: "pending" },
+		],
+	});
+	expect(injected).toBe(true);
+	expect(reply.ok).toBe(true);
+	expect(reply.text).toBe(ARCHIVED);
+	expect(reply.details).toMatchObject({
+		planStatus: "archived",
+		taskId: "t-active",
+		steps: archivedPlan.steps,
+	});
 });

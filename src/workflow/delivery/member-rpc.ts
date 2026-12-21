@@ -232,6 +232,9 @@ function executeMemberPlan(host: RuntimeHost, actor: MemberIdentity, event: Plan
 	if (!result.ok) {
 		return { ok: false, text: result.message };
 	}
+	if (result.archived) {
+		return archivedReply(result.taskId, result.plan);
+	}
 	return {
 		ok: true,
 		text: result.message,

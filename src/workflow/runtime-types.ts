@@ -109,7 +109,7 @@ export type UpdateTaskResult =
 	| { ok: false; status?: "blocked" | "error"; message: string };
 
 export type UpdatePlanResult =
-	| { ok: true; taskId: string; plan: TaskPlanSnapshot | undefined; message: string }
+	| { ok: true; taskId: string; plan: TaskPlanSnapshot | undefined; message: string; archived?: true }
 	| { ok: false; message: string };
 
 export type SendTalkResult =

@@ -368,6 +368,7 @@ export function updatePlanForHost(
 	// before touching the ledger — no plan/revision/lastProgressAt change, no task-history entry.
 	const archivedOnDeliver = (taskId: string, plan: TaskPlanSnapshot | undefined): UpdatePlanResult => ({
 		ok: true,
+		archived: true,
 		taskId,
 		plan: plan ? structuredClone(plan) : undefined,
 		message: "Plan already archived on deliver",
