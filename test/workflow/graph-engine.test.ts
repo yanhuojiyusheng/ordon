@@ -1122,3 +1122,130 @@ describe("finish_wf(done) worktree change probe fail-closed", () => {
 		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)).toBeUndefined();
 	});
 });
+
+describe("finish_wf per-item outcome", () => {
+	it("boss items batch honors mixed per-item outcomes (cancelled + done with merge)", async () => {
+		const h = makeHarness("steward-wf-item-outcome-boss-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+		const a = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		const b = await h.rt.createWf("boss", { target: "w2", goal: "Edit b.ts", writeScope: ["b.ts"] });
+		expect(a.ok, a.message).toBe(true);
+		expect(b.ok, b.message).toBe(true);
+		const wfA = a.wfId!;
+		const wfB = b.wfId!;
+		await h.waitForMemberRunning("w1");
+		await h.waitForMemberRunning("w2");
+		const wtA = h.rt.worktreeOf(wfA)!;
+		const wtB = h.rt.worktreeOf(wfB)!;
+		const taskA = readWorkflowLedger(h.paths).workflows[wfA]!.nodes.step!.taskId!;
+		const taskB = readWorkflowLedger(h.paths).workflows[wfB]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("w1", taskA, "Changed a", {
+				onBeforeDeliver: () => writeFileSync(join(wtA.path, "a.ts"), "export const a = 9;\n"),
+			}).ok,
+		).toBe(true);
+		expect(
+			h.deliverAs("w2", taskB, "Changed b", {
+				onBeforeDeliver: () => writeFileSync(join(wtB.path, "b.ts"), "export const b = 9;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() =>
+				readWorkflowLedger(h.paths).workflows[wfA]?.status === "awaiting_settlement" &&
+				readWorkflowLedger(h.paths).workflows[wfB]?.status === "awaiting_settlement",
+			10_000,
+			"both workflows awaiting_settlement",
+		);
+
+		const fin = await h.rt.finishWf("boss", {
+			items: [
+				{ wfId: wfA, outcome: "cancelled", summary: "drop a" },
+				{ wfId: wfB, outcome: "done", merge: true },
+			],
+		});
+		expect(fin.ok, fin.message).toBe(true);
+		const resA = fin.results.find((r) => r.wfId === wfA)!;
+		const resB = fin.results.find((r) => r.wfId === wfB)!;
+		expect(resA.outcome, "per-item cancelled outcome must override the top-level default").toBe("cancelled");
+		expect(resB.outcome).toBe("done");
+		expect(resB.merged).toBe(true);
+		expect(existsSync(wtA.path), "the cancelled item worktree must be dropped").toBe(false);
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfA)?.status).toBe("cancelled");
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfB)?.status).toBe("completed");
+		expect(readFileSync(join(h.dir, "b.ts"), "utf8"), "the done+merge item must land in the base branch").toContain(
+			"export const b = 9;",
+		);
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8"), "the cancelled item must not be merged").not.toContain(
+			"export const a = 9;",
+		);
+	});
+
+	it("member items batch honors mixed per-item outcomes for a department manager", async () => {
+		const h = makeHarness("steward-wf-item-outcome-member-", [
+			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "dev" },
+			{ name: "w2", codename: "Bob", role: "worker", department: "dev" },
+		]);
+		const a = await h.rt.createWf("m1", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		const b = await h.rt.createWf("m1", { target: "w2", goal: "Edit b.ts", writeScope: ["b.ts"] });
+		expect(a.ok, a.message).toBe(true);
+		expect(b.ok, b.message).toBe(true);
+		const wfA = a.wfId!;
+		const wfB = b.wfId!;
+		await h.waitForMemberRunning("w1");
+		await h.waitForMemberRunning("w2");
+		const wtA = h.rt.worktreeOf(wfA)!;
+		const wtB = h.rt.worktreeOf(wfB)!;
+		const taskA = readWorkflowLedger(h.paths).workflows[wfA]!.nodes.step!.taskId!;
+		const taskB = readWorkflowLedger(h.paths).workflows[wfB]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("w1", taskA, "Changed a", {
+				onBeforeDeliver: () => writeFileSync(join(wtA.path, "a.ts"), "export const a = 9;\n"),
+			}).ok,
+		).toBe(true);
+		expect(
+			h.deliverAs("w2", taskB, "Changed b", {
+				onBeforeDeliver: () => writeFileSync(join(wtB.path, "b.ts"), "export const b = 9;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() =>
+				readWorkflowLedger(h.paths).workflows[wfA]?.status === "awaiting_settlement" &&
+				readWorkflowLedger(h.paths).workflows[wfB]?.status === "awaiting_settlement",
+			10_000,
+			"both member workflows awaiting_settlement",
+		);
+
+		const deptWt = h.rt.departmentWorktreeOf("dev");
+		expect(deptWt, "manager workflows should lazily create the department main branch").toBeTruthy();
+		await h.rt.ensureHomeWorktree("m1");
+		h.rt.tracker.begin("m1", "t-m1-turn");
+
+		const fin = await h.rt.finishWf("m1", {
+			items: [
+				{ wfId: wfA, outcome: "cancelled", summary: "drop a" },
+				{ wfId: wfB, outcome: "done", merge: true },
+			],
+		});
+		expect(fin.ok, fin.message).toBe(true);
+		const resA = fin.results.find((r) => r.wfId === wfA)!;
+		const resB = fin.results.find((r) => r.wfId === wfB)!;
+		expect(resA.outcome).toBe("cancelled");
+		expect(resB.outcome).toBe("done");
+		expect(resB.merged).toBe(true);
+		expect(existsSync(wtA.path), "the cancelled item worktree must be dropped").toBe(false);
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfA)?.status).toBe("cancelled");
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfB)?.status).toBe("completed");
+		expect(readFileSync(join(deptWt!.path, "b.ts"), "utf8"), "the done+merge item must land in the department branch").toContain(
+			"export const b = 9;",
+		);
+		expect(readFileSync(join(h.dir, "b.ts"), "utf8"), "the department merge must not touch the root branch").toContain(
+			"export const b = 1;",
+		);
+		expect(readFileSync(join(deptWt!.path, "a.ts"), "utf8"), "the cancelled item must not be merged").not.toContain(
+			"export const a = 9;",
+		);
+	});
+});

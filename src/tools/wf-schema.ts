@@ -192,6 +192,11 @@ export type MemberUpdateWfParams = Static<typeof memberUpdateWfParametersSchema>
 
 const finishItemBossSchema = Type.Object({
 	wfId: Type.String({ minLength: 1 }),
+	outcome: Type.Optional(
+		Type.Enum(["done", "cancelled"], {
+			description: "Per-item outcome (overrides top-level outcome for this entry)",
+		}),
+	),
 	summary: Type.Optional(Type.String()),
 	merge: Type.Optional(Type.Boolean()),
 	strategy: Type.Optional(Type.Enum(["squash", "no-ff"])),
@@ -200,6 +205,11 @@ const finishItemBossSchema = Type.Object({
 
 const finishItemMemberSchema = Type.Object({
 	wfId: Type.String({ minLength: 1 }),
+	outcome: Type.Optional(
+		Type.Enum(["done", "cancelled"], {
+			description: "Per-item outcome (overrides top-level outcome for this entry)",
+		}),
+	),
 	summary: Type.Optional(Type.String()),
 	merge: Type.Optional(Type.Boolean()),
 });
@@ -209,7 +219,7 @@ export const bossFinishWfParametersSchema = Type.Object({
 	items: Type.Optional(
 		Type.Array(finishItemBossSchema, {
 			minItems: 1,
-			description: "Batch entries with per-item summary/merge/strategy/message (subordinates settle before Boss root)",
+			description: "Batch entries with per-item outcome/summary/merge/strategy/message (subordinates settle before Boss root)",
 		}),
 	),
 	outcome: Type.Optional(
@@ -232,7 +242,7 @@ export const memberFinishWfParametersSchema = Type.Object({
 	items: Type.Optional(
 		Type.Array(finishItemMemberSchema, {
 			minItems: 1,
-			description: "Batch entries with per-item summary/merge",
+			description: "Batch entries with per-item outcome/summary/merge",
 		}),
 	),
 	outcome: Type.Optional(

@@ -2588,6 +2588,7 @@ export async function finishWfForHost(
 
 	type Entry = {
 		wfId: string;
+		outcome?: "done" | "cancelled";
 		summary?: string;
 		merge?: boolean;
 		strategy?: WorktreeMergeStrategy;
@@ -2610,6 +2611,7 @@ export async function finishWfForHost(
 			const bossItem = item as NonNullable<BossFinishWfParams["items"]>[number];
 			entries.push({
 				wfId: clean,
+				...(item.outcome !== undefined ? { outcome: item.outcome } : {}),
 				summary: item.summary?.trim() || params.summary?.trim() || undefined,
 				merge: item.merge !== undefined ? item.merge : params.merge,
 				strategy: bossItem.strategy ?? bossParams.strategy,
@@ -2645,6 +2647,7 @@ export async function finishWfForHost(
 
 	for (const entry of entries) {
 		host.reloadAssignedTasks();
+		const entryOutcome: "done" | "cancelled" = entry.outcome ?? outcome;
 		const wf = ownWorkflow(readWorkflowLedger(host.paths), entry.wfId);
 
 		if (wf) {
@@ -2652,13 +2655,13 @@ export async function finishWfForHost(
 				results.push({
 					wfId: entry.wfId,
 					ok: false,
-					outcome,
+					outcome: entryOutcome,
 					message: `Refused: workflow "${entry.wfId}" belongs to ${wf.owner}.`,
 				});
 				continue;
 			}
 
-			if (outcome === "cancelled") {
+			if (entryOutcome === "cancelled") {
 				const reason = entry.summary ?? "Cancelled by owner";
 				const tasksToCancel: string[] = [];
 				const runsToAbort: string[] = [];
@@ -2713,7 +2716,7 @@ export async function finishWfForHost(
 				results.push({
 					wfId: entry.wfId,
 					ok: false,
-					outcome: "done",
+					outcome: entryOutcome,
 					message: `Refused: workflow "${entry.wfId}" is still running; wait for it to return or cancel with finish_wf({ wfId: "${entry.wfId}", outcome: "cancelled" }).`,
 				});
 				continue;
@@ -2746,7 +2749,7 @@ export async function finishWfForHost(
 						results.push({
 							wfId: entry.wfId,
 							ok: false,
-							outcome: "done",
+							outcome: entryOutcome,
 							message: `Merge failed for ${entry.wfId}: ${mergeRes.message}`,
 							...(mergeRes.messageZh ? { messageZh: mergeRes.messageZh } : {}),
 						});
@@ -2760,7 +2763,7 @@ export async function finishWfForHost(
 						results.push({
 							wfId: entry.wfId,
 							ok: false,
-							outcome: "done",
+							outcome: entryOutcome,
 							message: `Refused: workflow "${entry.wfId}" still has unmerged changes in worktree ${wt.branch}. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
 						});
 						continue;
@@ -2769,7 +2772,7 @@ export async function finishWfForHost(
 						results.push({
 							wfId: entry.wfId,
 							ok: false,
-							outcome: "done",
+							outcome: entryOutcome,
 							message: `Refused: cannot verify whether workflow "${entry.wfId}" has unmerged changes in worktree ${wt.branch} (git status/HEAD probe failed); the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
 						});
 						continue;
@@ -2799,7 +2802,7 @@ export async function finishWfForHost(
 			results.push({
 				wfId: entry.wfId,
 				ok: true,
-				outcome: "done",
+				outcome: entryOutcome,
 				...(merged ? { merged: true } : {}),
 				message: `Settled workflow ${entry.wfId}${wf.round > 1 ? ` (round #${wf.round})` : ""}${mergeNote}.${tempSuffix}`,
 			});
@@ -2812,7 +2815,7 @@ export async function finishWfForHost(
 			results.push({
 				wfId: entry.wfId,
 				ok: false,
-				outcome,
+				outcome: entryOutcome,
 				message: `Refused: "${entry.wfId}" is a step task of workflow "${row.workflowId}". Call finish_wf({ wfId: "${row.workflowId}", ... }) to settle the workflow instead.`,
 			});
 			continue;
@@ -2821,23 +2824,23 @@ export async function finishWfForHost(
 			const openWfs = Object.values(readWorkflowLedger(host.paths).workflows).filter(
 				(w) => w.status === "running" || w.status === "awaiting_settlement" || w.status === "blocked",
 			);
-			if (openWfs.length > 0 && outcome === "done") {
+			if (openWfs.length > 0 && entryOutcome === "done") {
 				const list = openWfs.map((w) => `${w.id}(${w.status})`).join(", ");
 				results.push({
 					wfId: entry.wfId,
 					ok: false,
-					outcome: "done",
+					outcome: entryOutcome,
 					message: `Refused: cannot close boss root workflow "${entry.wfId}" while ${openWfs.length} workflow(s) remain open: ${list}. Settle or cancel them first.`,
 				});
 				continue;
 			}
-			const fin = await hooks.finishTask(actor, entry.wfId, outcome, {
+			const fin = await hooks.finishTask(actor, entry.wfId, entryOutcome, {
 				...(entry.summary ? { summary: entry.summary } : {}),
 			});
 			results.push({
 				wfId: entry.wfId,
 				ok: fin.ok,
-				outcome,
+				outcome: entryOutcome,
 				message: fin.message,
 				...(!fin.ok && fin.messageZh ? { messageZh: fin.messageZh } : {}),
 			});
@@ -2845,7 +2848,7 @@ export async function finishWfForHost(
 		}
 
 		if (row) {
-			const fin = await hooks.finishTask(actor, entry.wfId, outcome, {
+			const fin = await hooks.finishTask(actor, entry.wfId, entryOutcome, {
 				...(entry.summary ? { summary: entry.summary } : {}),
 				...(entry.merge ? { merge: true } : {}),
 				...(entry.strategy ? { strategy: entry.strategy } : {}),
@@ -2854,7 +2857,7 @@ export async function finishWfForHost(
 			results.push({
 				wfId: entry.wfId,
 				ok: fin.ok,
-				outcome,
+				outcome: entryOutcome,
 				message: fin.message,
 				...(!fin.ok && fin.messageZh ? { messageZh: fin.messageZh } : {}),
 			});
@@ -2867,7 +2870,7 @@ export async function finishWfForHost(
 			results.push({
 				wfId: entry.wfId,
 				ok: false,
-				outcome,
+				outcome: entryOutcome,
 				message: `Workflow "${entry.wfId}" is already ${archived.status} and archived (no finish_wf needed).`,
 			});
 			continue;
@@ -2876,7 +2879,7 @@ export async function finishWfForHost(
 		results.push({
 			wfId: entry.wfId,
 			ok: false,
-			outcome,
+			outcome: entryOutcome,
 			message: `${WF_NOT_FOUND_PREFIX} "${entry.wfId}".`,
 		});
 	}
