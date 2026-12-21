@@ -335,7 +335,7 @@ it("Per-level task-tree closure checks: multiple root tasks and user-direct task
 });
 
 it("P1 regression: a cross-department transferred manager's receipts are redirected, replacement drains followUpBatcher and replays handoffs even while the old manager is running, and move-away registers the vacancy", async () => {
-	const { departmentOfVacated, loadHandover, readHandover } = __load6;
+	const { loadHandover, readHandover } = __load6;
 	const dir = trackTemp(mkdtempSync(join(tmpdir(), "steward-lead-edge-")));
 	try {
 		const paths = stewardPaths(dir);
@@ -416,7 +416,9 @@ it("P1 regression: a cross-department transferred manager's receipts are redirec
 			const movedOut = await rt.moveMembers("", ["w_a"]);
 			expect(movedOut.ok, `moving the manager away should succeed: ${msgOf(movedOut)}`).toBeTruthy();
 			expect(!inner(rt).waitBarriers.has("w_a"), "After move moves the manager away, their waitBarrier must be released").toBeTruthy();
-			expect(departmentOfVacated(loadHandover(paths), "w_a"), `after move moves the manager away the dept_b vacancy should be registered: ${JSON.stringify(loadHandover(paths).departments.dept_b)}`).toBe("dept_b");
+			// Precise assertion on dept_b itself: after the fix that also vacates the department a transferred manager left, `departmentOfVacated`'s single global match is no longer a valid proxy (dept_a records w_a's earlier cross-department departure too).
+			const bookAfterMove = loadHandover(paths);
+			expect(Object.hasOwn(bookAfterMove.departments.dept_b?.vacated ?? {}, "w_a"), `after move moves the manager away the dept_b vacancy should be registered: ${JSON.stringify(bookAfterMove.departments.dept_b)}`).toBeTruthy();
 			const wbBinding = boundUps.filter((entry) => entry.name === "w_b").at(-1);
 			expect(wbBinding?.up, `after move takes the dept_b manager away, w_b's superior binding should refresh to boss, got ${JSON.stringify(wbBinding)}`).toBe("boss");
 		} finally {

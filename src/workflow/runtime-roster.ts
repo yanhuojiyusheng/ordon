@@ -1312,6 +1312,17 @@ export class RosterController {
 					this.transferDepartmentTasks(disk, deptName, deptManager, previous, transferredToNew, transferredToSuperior);
 				},
 			);
+			// A cross-department transfer leaves the source department without a manager: park its in-flight notices in that department's handover book (and
+			// register the vacancy) exactly like department creation and member moves do, so they reach the next manager instead of following this one.
+			for (const vacated of vacatedDepartments) {
+				this.host.handoverWaitBarrier(vacated.manager, vacated.department);
+				this.drainManagerFollowUpsToHandover(vacated.manager, vacated.department);
+				try {
+					vacateDepartment(this.host.paths, vacated.department, vacated.manager);
+				} catch {
+					// A failing vacancy registration in the handover book does not block the already effective appointment.
+				}
+			}
 			const affected = [deptManager, previous].filter((name): name is string => Boolean(name));
 			const transferNoticeForNew =
 				transferredToNew.length > 0
