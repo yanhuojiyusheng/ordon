@@ -466,8 +466,8 @@ export class ViewFeed {
 		this.notify();
 	}
 
-	/** Restore boss's most recent text output and tool names from the foreground Pi session history (only while memory is still empty; tool arguments excluded). */
-	hydrateBossFromEntries(entries: readonly unknown[] | undefined): void {
+	/** Restore boss's most recent text output and tool names from the foreground Pi session history (only while memory is still empty; tool arguments excluded). `lang` defaults to this feed's UI language and may be injected explicitly because hydration runs before the first render's `setLanguage`. */
+	hydrateBossFromEntries(entries: readonly unknown[] | undefined, lang: StewardLanguage = this.lang): void {
 		if (this.bossRecent.length > 0 || this.bossLiveTail || !Array.isArray(entries) || entries.length === 0) return;
 		const lines: string[] = [];
 		// M13: every restored line (assistant text and tool summaries alike) is redacted before clipping so secrets never reach the canvas.
@@ -496,7 +496,7 @@ export class ViewFeed {
 					const toolName = block.name.trim();
 					// M13: shell/script tools keep only the tool name, never restoring historical arguments that may contain secrets; collaboration and path tools show a readable summary.
 					const rawArgs = block.arguments ?? block.args ?? block.input;
-					const desc = SAFE_HYDRATE_ARG_TOOLS.has(toolName) ? describeTool(toolName, rawArgs) : toolName;
+					const desc = SAFE_HYDRATE_ARG_TOOLS.has(toolName) ? describeTool(toolName, rawArgs, lang) : toolName;
 					lines.push(`▸ ${boundLine(desc)}`);
 				}
 			}
@@ -595,7 +595,7 @@ export class ViewFeed {
 
 	onBossToolStart(toolName: string, args: unknown, now = Date.now()): void {
 		this.enterBossRunning(now);
-		const summary = redactCommandSecrets(describeTool(toolName, args));
+		const summary = redactCommandSecrets(describeTool(toolName, args, this.lang));
 		this.bossTool = summary;
 		if (this.bossLiveTail) {
 			this.bossRecent = [...this.bossRecent, boundLine(this.bossLiveTail)].slice(-BOSS_LOG_MAX);

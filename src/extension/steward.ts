@@ -1459,6 +1459,8 @@ export default function (pi: ExtensionAPI) {
 					};
 				},
 			});
+			// The feed's UI language drives human-visible tool summaries (`describeTool`): the view only injects it at render time, so push the configured language right after the runtime loads it — before the first hydration and before any closed-view tool event.
+			viewFeed.setLanguage(currentLang(runtime.config));
 			viewFeed.attachTimeline(runtime.paths.timeline, legacyLogFile(runtime.paths, "timeline.jsonl"));
 			viewFeed.hydrateBossFromEntries(ctx.sessionManager?.getEntries?.());
 			viewFeed.hydrateBossTiming(runtime.bossTiming());
@@ -1890,6 +1892,8 @@ export default function (pi: ExtensionAPI) {
 					onExternalStateChange: () => live.requestReanchor(sessionKey(ctx)),
 					onConfigUpdated: ({ codemodeChanged }) => {
 						if (codemodeChanged) syncBossCodemode(Boolean(commandUi.inMode) && runtime.config.codemode !== false);
+						// `/steward settings` can hot-switch `config.language`; keep the feed in sync so closed-view tool summaries follow it too.
+						viewFeed.setLanguage(currentLang(runtime.config));
 						commandUi.refresh();
 					},
 					queueTaskStaffing: () => {
