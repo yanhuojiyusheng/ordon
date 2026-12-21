@@ -14,11 +14,11 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stewardPaths } from "../../src/project/paths.ts";
+import { notesFile, stewardPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
@@ -834,5 +834,42 @@ describe("unified v3 workflow engine E2E", () => {
 		const ctxAfterFinish = h.rt.memberContextOf("w1")!.state;
 		expect(ctxAfterFinish).not.toContain("Round 2 focus: add edge-case comment");
 		expect(ctxAfterFinish).not.toContain("Keep API backwards-compatible");
+	});
+});
+
+describe("persistent note seated-member validation", () => {
+	it("rejects unknown and off-duty targets without creating orphan note files, and keeps seated-member notes working", async () => {
+		const h = makeHarness("steward-note-seated-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+		const memberEntries = () => (existsSync(h.paths.members) ? readdirSync(h.paths.members).sort() : []);
+
+		// 1) Unknown target (no wfId) must fail before any path/write/emit.
+		const ghostNotes = notesFile(h.paths, "typo-ghost", 1);
+		const beforeGhost = memberEntries();
+		expect(() => h.rt.writeNotes("typo-ghost", "hello")).toThrow(/Unknown or off-duty member "typo-ghost"/);
+		expect(() => h.rt.prependNotes("typo-ghost", "hello")).toThrow(/Unknown or off-duty member "typo-ghost"/);
+		expect(memberEntries(), "no orphan member directory may be created for an unknown target").toEqual(beforeGhost);
+		expect(existsSync(ghostNotes), "no orphan notes.md may be written for an unknown target").toBe(false);
+
+		// 2) Fired member (off-duty) is likewise rejected with no disk side effect.
+		const firedNotes = notesFile(h.paths, "w2", 1);
+		expect(existsSync(firedNotes)).toBe(false);
+		const fired = await h.rt.fire(["w2"]);
+		expect(fired.ok, fired.message).toBe(true);
+		const beforeFired = memberEntries();
+		expect(() => h.rt.writeNotes("w2", "hello")).toThrow(/Unknown or off-duty member "w2"/);
+		expect(() => h.rt.prependNotes("Bob", "hello")).toThrow(/Unknown or off-duty member/);
+		expect(memberEntries(), "an off-duty target must not create or modify member directories").toEqual(beforeFired);
+		expect(existsSync(firedNotes), "an off-duty target must not get a notes.md").toBe(false);
+
+		// 3) Seated member persistent notes still work (name and codename resolution).
+		const replacePath = h.rt.writeNotes("Ada", "handover content");
+		expect(existsSync(replacePath) && h.rt.readNotes("w1")?.includes("handover content")).toBe(true);
+		const prependPath = h.rt.prependNotes("w1", "second note");
+		expect(prependPath).toBe(replacePath);
+		const notes = h.rt.readNotes("w1") ?? "";
+		expect(notes.includes("handover content") && notes.includes("second note")).toBe(true);
 	});
 });

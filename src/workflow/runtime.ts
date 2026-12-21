@@ -4883,7 +4883,10 @@ export class StewardRuntime {
 			dest = `${saved.kind}:${saved.id}`;
 		} else {
 			const memberRec = this.team.members[resolved];
-			dest = notesFile(this.paths, resolved, memberRec?.generation ?? 1, memberRec?.sessionFile);
+			if (!memberRec) {
+				throw new Error(`Unknown or off-duty member "${resolved}" (persistent notes can only target seated team members)`);
+			}
+			dest = notesFile(this.paths, resolved, memberRec.generation ?? 1, memberRec.sessionFile);
 			// // Atomic write + path lock: shares the same lock as prependBoundedNote, so the read-modify-write path cannot wipe out this whole-file overwrite.
 			withPathLock({ locks: this.paths.locks }, notesLockName(dest), () => writeNoteFile(dest, safeContent));
 		}
@@ -4913,7 +4916,10 @@ export class StewardRuntime {
 			dest = `${saved.kind}:${saved.id}`;
 		} else {
 			const memberRec = this.team.members[resolved];
-			dest = notesFile(this.paths, resolved, memberRec?.generation ?? 1, memberRec?.sessionFile);
+			if (!memberRec) {
+				throw new Error(`Unknown or off-duty member "${resolved}" (persistent notes can only target seated team members)`);
+			}
+			dest = notesFile(this.paths, resolved, memberRec.generation ?? 1, memberRec.sessionFile);
 			prependBoundedNote(
 				dest,
 				`[${authorLabel}] ${text}`,
