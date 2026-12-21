@@ -23,6 +23,7 @@ import {
 import { evaluateHire } from "../../team/hire.js";
 import { cloneTeam, hireMembers, saveTeam, validateHireMembers } from "../../team/team.js";
 import { isStaffRole, type Member, type Team } from "../../team/types.js";
+import { clearDepartmentHandover } from "../handover.js";
 import {
 	extractCloneKnowledge,
 	parseSessionJsonlEntries,
@@ -341,6 +342,12 @@ function admit(
 	// member name reads as an inherited function and the validator rejects a whole batch as "member already exists".
 	const team = cloneTeam(host.team);
 	const beforeBindings = hooks.teamBindingMap(team);
+	const existingDepartmentNames = new Set(team.departments.map((dept) => dept.name.trim()));
+	const dissolvedDepartmentNames = new Set(
+		Object.keys(team.dissolvedDep ?? {})
+			.map((name) => name.trim())
+			.filter((name) => name.length > 0),
+	);
 	const warnings: string[] = [];
 	let added: Member[];
 	try {
@@ -358,6 +365,27 @@ function admit(
 		return { ok: false, status: "error", message: (error as Error).message, members: [] };
 	}
 	host.team = team;
+	// A department rebuilt by this hire (reviveDepartment cleared its dissolve marker) must not inherit the old department's
+	// handover inbox: `dept create` already clears it, and hire must behave the same so old messages never reach the new manager.
+	const rebuiltDepartments = team.departments
+		.map((dept) => dept.name.trim())
+		.filter((name) => name.length > 0 && !existingDepartmentNames.has(name));
+	if (rebuiltDepartments.length > 0) {
+		const recalledDepartments = new Set(
+			(team.recalls ?? [])
+				.map((entry) => (entry.member.department ?? "").trim())
+				.filter((name) => name.length > 0),
+		);
+		for (const department of rebuiltDepartments) {
+			// Clear when the name was dissolved, or when no live recall still points at it (an unreachable leftover inbox).
+			if (!dissolvedDepartmentNames.has(department) && recalledDepartments.has(department)) continue;
+			try {
+				clearDepartmentHandover(host.paths, department);
+			} catch (error) {
+				host.onWarning(`failed to clear old handover inbox of rebuilt department "${department}": ${(error as Error).message}`);
+			}
+		}
+	}
 	const rebindNames = hooks.changedBindingNames(
 		team.departments.map((dept) => dept.name),
 		beforeBindings,

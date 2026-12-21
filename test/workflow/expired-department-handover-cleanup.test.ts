@@ -72,6 +72,31 @@ it("expired department recall archives its handover inbox so a rebuilt same-name
 	expect(inserted, `no old department message may reach the new manager: ${JSON.stringify(inserted)}`).toEqual([]);
 });
 
+it("hire rebuilding a same-name department during the recall window clears the old handover inbox", async () => {
+	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-hire-rebuilt-dept-handover-")));
+	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
+	const suspended = await runtime.suspendDepartment("docs", "project pivot");
+	expect(suspended.ok, suspended.message).toBe(true);
+	pushHandover(paths, "docs", { kind: "report", from: "Abe", to: "m1", text: "old docs message" });
+	expect(readHandover(paths, "docs").length, "precondition: the old department's inbox is still present").toBe(1);
+	// The old recalls are still inside their window; hire rebuilds the department under the same name with a new manager.
+	const hired = await runtime.hire([{ name: "n2", codename: "NewLead", role: "manager", department: "docs" }]);
+	expect(hired.ok, hired.message).toBe(true);
+	const after = loadTeam(paths);
+	expect(after.departments.some((dept) => dept.name === "docs"), "the hire creates the department").toBe(true);
+	expect(after.dissolvedDep?.docs, "reviveDepartment clears the dissolve marker").toBe(undefined);
+	expect(readHandover(paths, "docs"), "the rebuilt department must not inherit the old inbox").toEqual([]);
+	const inserted: Array<{ name: string; text: string }> = [];
+	runtime.pool.insert = async (name, text) => {
+		inserted.push({ name, text });
+		return "";
+	};
+	await (runtime as unknown as { roster: { deliverHandover(department: string): Promise<number> } }).roster.deliverHandover(
+		"docs",
+	);
+	expect(inserted, `no old department message may reach the new manager: ${JSON.stringify(inserted)}`).toEqual([]);
+});
+
 it("recall-triggered recall expiry also clears the orphaned department handover inbox", async () => {
 	const dir = trackTempDir(mkdtempSync(join(tmpdir(), "steward-expired-dept-handover-recall-")));
 	const { paths, runtime } = seedSuspendedDocsDepartment(dir);
