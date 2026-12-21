@@ -222,13 +222,10 @@ import {
 } from "./rack-protocol.ts";
 import { SessionTraceTracker } from "./trace-extract.ts";
 import {
-	checkWorktreeToolCall,
-	guardReadOnlyRoleBashCall,
-	guardReadOnlyTaskBashCall,
-	isIsolatedWorktreeDir,
-	managerNeedsReadOnlyBash,
-	rewriteWorktreeBashEnv,
+	authorizeExecutionToolCall,
+	deriveExecutionPolicy,
 	worktreeTaskIdFromCwd,
+	type ExecutionTaskSnapshot,
 } from "./worktree-guard.ts";
 
 /** An explicit tool set wins (minus bili tools when bili is disabled); other sessions allow tools by the codemode switch and the Bili extension. */
@@ -711,96 +708,47 @@ function createRoleToolGateExtension(role: string) {
 	};
 }
 
-/**
- * Whether this member role requires read-only bash enforcement (`reviewer`, `explorer`, and `manager` in a git repo before
- * entering the department worktree): prefers the kernel `bwrap` sandbox when enabled and available, and falls back to the
- * static `isReadOnlyCommand` allowlist inside `createWorktreeGuardExtension` when `bwrap` is unavailable or disabled.
- */
-function needsReadOnlySandbox(role: string, cwd: string, hasWorktreeLock: boolean, projectRoot?: string): boolean {
-	if (role === "reviewer" || role === "explorer") return true;
-	return role === "manager" && managerNeedsReadOnlyBash(cwd, hasWorktreeLock, projectRoot);
-}
-
-/**
- * Tool guard inside isolation worktrees:
- * - hard-block `git stash`, package-manager install/dependency-rewriting commands, and symlinking the whole `node_modules` directory into the current worktree,
- *   as well as `write`/`edit` writing straight into an isolation worktree's `node_modules/**` (the entries are shared links back to the main repo, so writes leak through and pollute it)
- *   and a `manager` who has not entered the department worktree rewriting the git root main directory directly;
- * - inject `pnpm_config_verify_deps_before_run=false` for isolation worktrees (or commands explicitly entering the worktree directory),
- *   so pnpm 12+ does not trigger an implicit install before scripts such as `pnpm check`/`pnpm unit`.
- */
-function isTaskWorktreeDeliveredFrozen(
-	name: string,
-	taskWorktreeId: string | undefined,
-	listOwnOpenTasks: () => Array<{ taskId: string; worktreeId?: string; state?: string; reportedDone?: boolean }>,
-): boolean {
-	if (!taskWorktreeId) return false;
-	try {
-		const row = listOwnOpenTasks().find((item) => item.taskId === taskWorktreeId || item.worktreeId === taskWorktreeId);
-		if (row) {
-			if (row.state === "pending_review" || (row.reportedDone === true && row.state !== "active" && row.state !== "queued")) {
-				return true;
-			}
-			if (memberDeliveredFrozenTasks.get(name) === taskWorktreeId) {
-				memberDeliveredFrozenTasks.delete(name);
-			}
-			return false;
-		}
-	} catch {
-		// Fall back to the in-memory delivered latch if the disk ledger is temporarily unreadable.
-	}
-	return memberDeliveredFrozenTasks.get(name) === taskWorktreeId;
-}
-
 function createWorktreeGuardExtension(
 	name: string,
+	generation: number,
 	cwd: string,
 	hasWorktreeLock: boolean,
 	role: string,
 	projectRoot: string | undefined,
 	enableReadonlySandbox: boolean,
-	listOwnOpenTasks: () => Array<{ taskId: string; worktreeId?: string; state?: string; reportedDone?: boolean }>,
+	listOwnOpenTasks: () => ExecutionTaskSnapshot[],
 	ownWorktreesDir?: string,
 ) {
 	return (pi: ExtensionAPI): void => {
-		const isolated = isIsolatedWorktreeDir(cwd, hasWorktreeLock, projectRoot);
-		const taskWorktreeId = isolated ? worktreeTaskIdFromCwd(cwd) : undefined;
-		const readOnlyRole = needsReadOnlySandbox(role, cwd, hasWorktreeLock, projectRoot);
 		pi.on("tool_call", (event) => {
 			const record = event as { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> };
-			const readOnlyTask = memberReadOnlyTasks.get(name) === true;
-			const writeScope = memberWriteScopes.get(name);
-			const deliveredFrozen = isTaskWorktreeDeliveredFrozen(name, taskWorktreeId, listOwnOpenTasks);
-			const blocked = checkWorktreeToolCall(
-				record,
+			let openTasks: ExecutionTaskSnapshot[] = [];
+			let ledgerUnreadable = false;
+			try {
+				openTasks = listOwnOpenTasks();
+			} catch {
+				ledgerUnreadable = true;
+			}
+			const policy = deriveExecutionPolicy({
+				actor: { kind: "member", name, role, generation },
 				cwd,
-				isolated
-					? {
-							isolated: true,
-							role,
-							repoRoot: projectRoot,
-							readOnlyTask,
-							deliveredFrozen,
-							writeScope,
-							taskWorktreeId,
-							worktreePath: cwd,
-							...(ownWorktreesDir ? { ownWorktreesDir } : {}),
-						}
-					: { role, repoRoot: projectRoot, readOnlyTask, deliveredFrozen, writeScope },
-			);
-			if (blocked) return blocked;
-			if (readOnlyTask && (record.toolName === "bash" || record.toolName === "powershell")) {
-				// Sandbox rewriting / whitelist checks work on the original command, and the isolation worktree's pnpm env vars must still be injected afterwards;
-				// the order must not be reversed: injecting the prefix first makes the degraded path treat the export itself as a non-whitelisted command and block it.
-				return guardReadOnlyTaskBashCall(record, cwd, { isolated, enableReadonlySandbox, repoRoot: projectRoot });
+				...(projectRoot ? { repoRoot: projectRoot } : {}),
+				hasWorktreeLock,
+				...(ownWorktreesDir ? { ownWorktreesDir } : {}),
+				openTasks,
+				...(memberWriteScopes.get(name) ? { writeScope: memberWriteScopes.get(name) } : {}),
+				sessionReadOnlyTask: memberReadOnlyTasks.get(name) === true,
+				...(memberDeliveredFrozenTasks.get(name)
+					? { sessionDeliveredFrozenWorktreeId: memberDeliveredFrozenTasks.get(name) }
+					: {}),
+				ledgerUnreadable,
+				enableReadonlySandbox,
+			});
+			// Clear stale in-memory delivered latch once the live ledger confirms the worktree is no longer frozen.
+			if (!ledgerUnreadable && !policy.deliveredFrozen && policy.taskWorktreeId && memberDeliveredFrozenTasks.get(name) === policy.taskWorktreeId) {
+				memberDeliveredFrozenTasks.delete(name);
 			}
-			if (readOnlyRole && (record.toolName === "bash" || record.toolName === "powershell")) {
-				// Role-level read-only bash guard (reviewer, explorer, pre-worktree manager): runs BEFORE worktree env prefixing
-				// and falls back to `isReadOnlyCommand` whenever bwrap is unavailable or `readonlySandbox` is disabled.
-				return guardReadOnlyRoleBashCall(record, cwd, { role, isolated, enableReadonlySandbox, repoRoot: projectRoot });
-			}
-			rewriteWorktreeBashEnv(record, cwd, { isolated, ...(projectRoot ? { repoRoot: projectRoot } : {}) });
-			return undefined;
+			return authorizeExecutionToolCall(policy, record);
 		});
 	};
 }
@@ -1845,6 +1793,7 @@ async function openMemberSession(
 					taskId: r.taskId,
 					...(typeof r.worktreeId === "string" && r.worktreeId.trim() ? { worktreeId: r.worktreeId.trim() } : {}),
 					...(r.state ? { state: r.state } : {}),
+					...(r.readOnly === true ? { readOnly: true } : {}),
 					...(r.reportedDone === true ? { reportedDone: true } : {}),
 					...(r.requireVerdict === true ? { requireVerdict: true } : {}),
 					...(typeof r.reworkCount === "number" && Number.isFinite(r.reworkCount) ? { reworkCount: r.reworkCount } : {}),
@@ -1863,7 +1812,7 @@ async function openMemberSession(
 	const extensionFactories = [
 		createMemberContextExtension(name, generation, cwd, projectRoot, role, listOwnOpenTasks),
 		createRoleToolGateExtension(role),
-		createWorktreeGuardExtension(name, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks, ownWorktreesDir),
+		createWorktreeGuardExtension(name, generation, cwd, hasWorktreeLock, role, projectRoot, enableReadonlySandbox, listOwnOpenTasks, ownWorktreesDir),
 		...(enableCodemode ? [createCodemodeExtension({ models: false })] : []),
 	];
 	const allowedSkills = isValidSkillList(cmd.skills) ? normalizeSkillNames(cmd.skills) : [];

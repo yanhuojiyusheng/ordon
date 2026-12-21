@@ -21,7 +21,11 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { appendCrashLog } from "../project/crash-log.js";
 import { memberWorktreesDir } from "../project/paths.js";
 import type { ContextMode } from "../rack/rack-protocol.js";
-import { containsCrossWorktreeWriteCommand } from "../rack/worktree-guard.js";
+import {
+	authorizeShellCommand,
+	deriveExecutionPolicy,
+	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+} from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, locate } from "../team/authz.js";
 import { departmentBy } from "../team/department.js";
 import { poolBy, resolvePoolInScope } from "../team/pool.js";
@@ -783,16 +787,40 @@ function workflowRunGuardBaseCwd(
 	return worktreePath(host.cwd, wfId, host.paths.teamName);
 }
 
-function firstCrossWorktreeRunCommand(
+function firstBlockedNonBossRunCommand(
 	host: RuntimeHost,
 	owner: string,
+	wfId: string,
 	baseCwd: string,
 	commands: readonly string[],
-): string | undefined {
+): { command: string; reason: string; isCrossWorktree: boolean } | undefined {
 	if (owner === "boss") return undefined;
+	const ownerMember = host.team.members[owner];
 	const ownWorktreesDir = workflowOwnerOwnWorktreesDir(host, owner);
+	const policy = deriveExecutionPolicy({
+		actor: {
+			kind: "member",
+			name: owner,
+			role: ownerMember?.role ?? "worker",
+			...(ownerMember?.generation !== undefined ? { generation: ownerMember.generation } : {}),
+		},
+		cwd: baseCwd,
+		repoRoot: host.cwd,
+		hasWorktreeLock: true,
+		boundWorktreeId: wfId,
+		...(ownWorktreesDir ? { ownWorktreesDir } : {}),
+		openTasks: [...host.assignedTasks.values()],
+		enableReadonlySandbox: false,
+	});
 	for (const command of commands) {
-		if (containsCrossWorktreeWriteCommand(command, baseCwd, host.cwd, 0, ownWorktreesDir)) return command;
+		const auth = authorizeShellCommand(policy, command, { applyEnvPrefix: false });
+		if (!auth.allow) {
+			return {
+				command,
+				reason: auth.reason,
+				isCrossWorktree: auth.reason === WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+			};
+		}
 	}
 	return undefined;
 }
@@ -809,11 +837,13 @@ function validateNonBossRunNodes(
 	const baseCwd = workflowRunGuardBaseCwd(host, wfId, ownerDepartment, existing);
 	for (const node of Object.values(nodes)) {
 		if (node.kind !== "run" || !node.run?.length) continue;
-		const bad = firstCrossWorktreeRunCommand(host, owner, baseCwd, node.run);
+		const bad = firstBlockedNonBossRunCommand(host, owner, wfId, baseCwd, node.run);
 		if (bad) {
 			return {
 				ok: false,
-				message: `Refused: run node "${node.id}" attempts a cross-worktree write (main repository root or another worktree) from a non-boss workflow: ${clipText(redactCommandSecrets(bad), 120, "…")}`,
+				message: bad.isCrossWorktree
+					? `Refused: run node "${node.id}" attempts a cross-worktree write (main repository root or another worktree) from a non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 120, "…")}`
+					: `Refused: run node "${node.id}" blocked by execution policy: ${bad.reason}`,
 			};
 		}
 	}
@@ -1337,13 +1367,15 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 			commands.length > 0 && commands.every((command) => isReadOnlyCommand(command, target.cwd));
 		if (!target.isolated && target.cwd === host.cwd && !allReadOnly) {
 			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
-			const preBad = firstCrossWorktreeRunCommand(host, wf.owner, prospectiveCwd, commands);
+			const preBad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, prospectiveCwd, commands);
 			if (preBad) {
 				markNodeBlocked(
 					host,
 					wf.id,
 					node.id,
-					`Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad), 160, "…")}`,
+					preBad.isCrossWorktree
+						? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(preBad.command), 160, "…")}`
+						: `Run command blocked by execution policy: ${preBad.reason}`,
 				);
 				return;
 			}
@@ -1377,13 +1409,15 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 				return;
 			}
 		}
-		const bad = firstCrossWorktreeRunCommand(host, wf.owner, target.cwd, commands);
+		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
 		if (bad) {
 			markNodeBlocked(
 				host,
 				wf.id,
 				node.id,
-				`Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad), 160, "…")}`,
+				bad.isCrossWorktree
+					? `Run command blocked: cross-worktree write from non-boss workflow: ${clipText(redactCommandSecrets(bad.command), 160, "…")}`
+					: `Run command blocked by execution policy: ${bad.reason}`,
 			);
 			return;
 		}
