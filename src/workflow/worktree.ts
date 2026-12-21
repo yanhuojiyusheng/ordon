@@ -2448,7 +2448,9 @@ export function mergeWorktree(
 	let resolvedCommit: string | undefined;
 	let ignored: { files: string[]; more: number; ok: boolean } = { files: [], more: 0, ok: true };
 	let committedNow = false;
-	const customMsg = options.message?.trim();
+	// M13: every commit message written to git history (snapshot, squash, no-ff, custom) must be redacted
+	// before it reaches git, exactly like checkpointWorktreeCommit.
+	const customMsg = options.message ? redactCommandSecrets(options.message).trim() : undefined;
 	const snapshotMsg = customMsg || `steward: ${record.taskId}`;
 
 	if (incremental) {
@@ -2575,7 +2577,7 @@ export function mergeWorktree(
 		record.kind === "department" && record.department
 			? `steward(${record.department}): merge the "${record.department}" department result (${record.taskId})`
 			: `steward: ${record.taskId}`;
-	const commitMessage = customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg);
+	const commitMessage = redactCommandSecrets(customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg));
 	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
 	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
 	const preOid = effectiveStrategy === "no-ff"

@@ -2840,13 +2840,14 @@ export async function finishWfForHost(
 				if (entry.merge === true) {
 					const firstWrite = wf.nodeOrder.map((id) => ownNode(wf, id)).find((n) => n && isWriteNode(n));
 					const derivedTitle = deriveTaskTitle(wf.name ?? firstWrite?.title, firstWrite?.goal ?? wf.id);
-					const commitMsg =
+					const commitMsg = redactCommandSecrets(
 						entry.message ??
-						(derivedTitle
-							? /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(derivedTitle)
-								? `${derivedTitle} (${wf.id})`
-								: `steward: ${derivedTitle} (${wf.id})`
-							: `steward: merge ${wf.id}`);
+							(derivedTitle
+								? /^(?:feat|fix|refactor|docs|test|chore|perf|ci|build)\b/i.test(derivedTitle)
+									? `${derivedTitle} (${wf.id})`
+									: `steward: ${derivedTitle} (${wf.id})`
+								: `steward: merge ${wf.id}`),
+					);
 					const mergeRes = await host.settleWorktree(wf.worktreeId!, "merge", {
 						// A resident department manager merging its own department pipeline is in flight inside its own turn, so it must be exempted as the verified requester (boss carries no member identity and stays unset).
 						...(actor !== "boss" ? { requester: actor } : {}),
