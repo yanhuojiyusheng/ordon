@@ -466,6 +466,47 @@ function reenterLoop(
 	feedback: string,
 ): void {
 	const body = loopBody(wf, back.to, back.from);
+	const forwardAdj = new Map<string, string[]>();
+	for (const e of wf.edges) {
+		if (e.back) continue;
+		const list = forwardAdj.get(e.from);
+		if (list) list.push(e.to);
+		else forwardAdj.set(e.from, [e.to]);
+	}
+	const forwardClosure = (seeds: Iterable<string>): Set<string> => {
+		const set = new Set(seeds);
+		const queue = [...set];
+		while (queue.length > 0) {
+			const cur = queue.shift()!;
+			for (const next of forwardAdj.get(cur) ?? []) {
+				if (set.has(next)) continue;
+				set.add(next);
+				queue.push(next);
+			}
+		}
+		return set;
+	};
+	const currentClosure = forwardClosure(body);
+	// Nodes owned by an enclosing (outer) loop: re-entering a nested inner loop must not reset
+	// outer-loop progress that is still in flight or already finished for this outer iteration.
+	const outerOwned = new Set<string>();
+	for (const e of wf.edges) {
+		if (!e.back || e.id === back.id || !ownNode(wf, e.from) || !ownNode(wf, e.to)) continue;
+		const outerClosure = forwardClosure(loopBody(wf, e.to, e.from));
+		if (!outerClosure.has(back.to) || !currentClosure.has(e.from)) continue;
+		for (const id of outerClosure) {
+			if (!body.has(id)) outerOwned.add(id);
+		}
+	}
+	// Nodes the new round can reach again: the forward path body plus any parallel side branches or
+	// downstream chains reachable from it (excluding enclosing-loop nodes). Already-completed side
+	// branches (e.g. `b -> d` next to the loop gate `b -> c`) would otherwise stay terminal and
+	// silently drop the next round's token.
+	const resetSet = new Set(body);
+	for (const id of currentClosure) {
+		if (resetSet.has(id) || outerOwned.has(id)) continue;
+		resetSet.add(id);
+	}
 	// Adjacency excluding the outer loop header `back.to`, used to tell strictly inner cycles from the outer cycle itself.
 	const innerAdj = new Map<string, string[]>();
 	for (const e of wf.edges) {
@@ -489,7 +530,7 @@ function reenterLoop(
 		}
 		return from === to;
 	};
-	for (const id of body) {
+	for (const id of resetSet) {
 		const n = ownNode(wf, id);
 		if (!n || id === back.to) continue;
 		if (n.state === "running" && n.kind === "run") {
@@ -508,8 +549,8 @@ function reenterLoop(
 	for (const e of wf.edges) {
 		if (e.id === back.id) continue;
 		const st = edgeState(wf, e);
-		// Reset tokens on forward edges inside/leaving the loop body so they re-fire cleanly.
-		if (!e.back && body.has(e.from)) {
+		// Reset tokens on forward edges inside/leaving the reset set so they re-fire cleanly.
+		if (!e.back && resetSet.has(e.from)) {
 			st.token = "none";
 		}
 		// Reset run counters ONLY on strictly inner cycles: the edge must remain on a cycle when `back.to`
