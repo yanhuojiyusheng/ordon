@@ -1,12 +1,16 @@
 import { isAbsolute, resolve } from "node:path";
 import {
 	analyzeAwkCommand,
+	BUN_BOOL_OPTS,
 	BUN_OPTS_WITH_VALUE,
 	commandBasename,
+	NPM_BOOL_OPTS,
 	NPM_OPTS_WITH_VALUE,
 	parseShellArgs,
+	PNPM_BOOL_OPTS,
 	PNPM_OPTS_WITH_VALUE,
 	SHELL_BINARIES,
+	YARN_BOOL_OPTS,
 	YARN_OPTS_WITH_VALUE,
 } from "../../workflow/shell-lex.ts";
 import { canonicalExistingPath, findNearestGitRoot, isNodeModulesPath } from "./path-policy.ts";
@@ -164,17 +168,17 @@ function tokensInvokePkgInstall(cmd: string, rest: string[], hops = 0, raw?: rea
 	}
 	const bin = canonicalPackageBinary(cmd);
 	if (PNPM_BINARIES.has(cmd) || PNPM_BINARIES.has(bin)) {
-		const { sub, unknown } = firstPositionalSubcommand(rest, PNPM_OPTS_WITH_VALUE, raw);
+		const { sub, unknown } = firstPositionalSubcommand(rest, PNPM_OPTS_WITH_VALUE, raw, PNPM_BOOL_OPTS);
 		if (unknown) return true;
 		return Boolean(sub && PNPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
 	}
 	if (NPM_BINARIES.has(cmd) || NPM_BINARIES.has(bin)) {
-		const { sub, unknown } = firstPositionalSubcommand(rest, NPM_OPTS_WITH_VALUE, raw);
+		const { sub, unknown } = firstPositionalSubcommand(rest, NPM_OPTS_WITH_VALUE, raw, NPM_BOOL_OPTS);
 		if (unknown) return true;
 		return Boolean(sub && NPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
 	}
 	if (YARN_BINARIES.has(cmd) || YARN_BINARIES.has(bin)) {
-		const { sub, flags, unknown } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE, raw);
+		const { sub, flags, unknown } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE, raw, YARN_BOOL_OPTS);
 		if (unknown) return true;
 		if (sub) return YARN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase());
 		// A bare `yarn` (without `--version`/`-v`/`--help`/`-h`) is equivalent to `yarn install`.
@@ -182,7 +186,7 @@ function tokensInvokePkgInstall(cmd: string, rest: string[], hops = 0, raw?: rea
 		return !infoFlag;
 	}
 	if (BUN_BINARIES.has(cmd) || BUN_BINARIES.has(bin)) {
-		const { sub, unknown } = firstPositionalSubcommand(rest, BUN_OPTS_WITH_VALUE, raw);
+		const { sub, unknown } = firstPositionalSubcommand(rest, BUN_OPTS_WITH_VALUE, raw, BUN_BOOL_OPTS);
 		if (unknown) return true;
 		return Boolean(sub && BUN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
 	}

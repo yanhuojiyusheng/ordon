@@ -2087,6 +2087,7 @@ export function firstPositionalSubcommand(
 	rest: string[],
 	optsWithValue: ReadonlySet<string>,
 	raw?: readonly ShellWord[],
+	boolOpts?: ReadonlySet<string>,
 ): { sub?: string; flags: string[]; unknown?: boolean } {
 	const flags: string[] = [];
 	let i = 0;
@@ -2103,9 +2104,38 @@ export function firstPositionalSubcommand(
 		flags.push(arg);
 		if (optsWithValue.has(arg)) {
 			i += 2;
-		} else {
-			i += 1;
+			continue;
 		}
+		if (arg.startsWith("--")) {
+			// `--opt=value` carries its own value and never swallows the subcommand slot.
+			if (arg.includes("=")) {
+				i += 1;
+				continue;
+			}
+			// `--no-<flag>` negations never take a value.
+			if (arg.startsWith("--no-")) {
+				i += 1;
+				continue;
+			}
+			// pnpm's `--config.<key>` takes a value in both `=` and space forms.
+			if (arg.startsWith("--config.")) {
+				i += 2;
+				continue;
+			}
+			if (boolOpts?.has(arg)) {
+				i += 1;
+				continue;
+			}
+			// An unknown long option may consume the next token as its value (`pnpm --network-concurrency 4 install`),
+			// so the subcommand slot cannot be resolved statically: fail closed instead of reading the value as the subcommand.
+			return { flags, unknown: true };
+		}
+		// Short option cluster (`-rF pkg`): a trailing known value-taking short option consumes the next token.
+		if (arg.length > 2 && !optsWithValue.has(arg.slice(0, 2)) && optsWithValue.has(`-${arg.slice(-1)}`)) {
+			i += 2;
+			continue;
+		}
+		i += 1;
 	}
 	return { flags };
 }
