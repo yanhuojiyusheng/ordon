@@ -14,6 +14,7 @@ import {
 	WorktreeError,
 	type BilingualMessage,
 	acquireWorktreeLock,
+	checkpointWorktreeCommit,
 	createWorktree,
 	currentBranch,
 	departmentWorktreeId,
@@ -54,6 +55,58 @@ import {
 	type WorktreeShowOptions,
 } from "./worktree.js";
 import { departmentBy, parentOf } from "../team/department.js";
+
+/**
+ * Whether the workflow engine still awaits this task's delivery for `workflowNodeId`.
+ *
+ * Mirrors `onWorkflowTaskDeliveredForHost()`'s routing gate: replay/recovery checkpoint commits must run only for the
+ * delivery that really advances the DAG. A repeated replay after the node already advanced must never commit a later
+ * step's in-progress files under this step's checkpoint message.
+ */
+export function workflowStepAwaitingDelivery(
+	host: { paths: Pick<StewardPaths, "workflows"> },
+	workflowId: string | undefined,
+	workflowNodeId: string | undefined,
+	taskId: string,
+): boolean {
+	if (!workflowId || !workflowNodeId) return false;
+	const wf = ownWorkflow(readWorkflowLedger(host.paths), workflowId);
+	if (!wf || wf.status !== "running") return false;
+	const node = Object.hasOwn(wf.nodes, workflowNodeId) ? wf.nodes[workflowNodeId] : undefined;
+	if (!node || node.kind !== "agent" || node.state !== "running") return false;
+	if (node.historyTaskIds?.includes(taskId)) return false;
+	if (node.taskId !== undefined && node.taskId !== taskId) return false;
+	return true;
+}
+
+/**
+ * Checkpoint-commit a shared pipeline worktree before a workflow step advances the DAG (identical to the live
+ * deliver path): stages/commits only PROJECT_PATHS so sequential write steps observe a matching `worktreeStartCommit`.
+ * Skipped for read-only steps, 0-token eval steps, department worktrees and missing directories; a failed commit is
+ * reported as a warning instead of aborting the advance.
+ */
+export function checkpointSharedWorktreeForStep(input: {
+	host: { worktreeOf(taskId: string): WorktreeRecord | undefined; onWarning(message: string): void };
+	worktreeId: string | undefined;
+	workflowId: string | undefined;
+	workflowNodeId: string | undefined;
+	workflowNodeKind: "work" | "gate" | "eval" | undefined;
+	taskId: string | undefined;
+	senderName: string;
+	readOnly: boolean | undefined;
+}): void {
+	const { host, worktreeId, workflowId, workflowNodeId, workflowNodeKind, taskId, senderName, readOnly } = input;
+	if (!worktreeId || readOnly || workflowNodeKind === "eval") return;
+	const sharedWt = host.worktreeOf(worktreeId);
+	if (!sharedWt || isDepartmentWorktree(sharedWt) || !existsSync(sharedWt.path)) return;
+	const cp = checkpointWorktreeCommit(
+		sharedWt.path,
+		`steward(${workflowId ?? worktreeId}/${workflowNodeId ?? taskId ?? "step"}): ${senderName} checkpoint`,
+	);
+	if (!cp.ok) {
+		host.onWarning(`Workflow ${workflowId ?? worktreeId} step checkpoint commit failed: ${cp.reason}`);
+	}
+}
 
 /** Concurrency window for lazy department main-branch creation: `git worktree add` usually takes a few hundred milliseconds; leave enough time for another front-end to land the directory and registration. */
 const DEPARTMENT_CREATE_WAIT_MS = 4_000;

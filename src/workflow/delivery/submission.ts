@@ -50,12 +50,12 @@ import type { ReceiptDelivery, ReceiptMeta } from "../runtime-delivery.js";
 import type { AssignedTaskRecord, DeliverEvent, ReportEvent, RuntimeHost } from "../runtime-types.js";
 import { appendTaskHistory, readTaskHistory } from "../task-history.js";
 import { updateTasks } from "../task-journal.js";
+import { checkpointSharedWorktreeForStep, workflowStepAwaitingDelivery } from "../worktree-coordinator.js";
 import { autoCompleteFinalPlanStep, renderPlanMarkdownSection, stampPlanEpoch, type TaskPlanSnapshot } from "../task-plan.js";
 import { bumpTaskStateRevision } from "../task-store.js";
 import { readTaskVerification } from "../verification-store.js";
 import type { BufferedReceipt, WaitEventType } from "../wait-barrier.js";
 import {
-	checkpointWorktreeCommit,
 	formatDeliverWorktreeDiffDetailed,
 	isDepartmentWorktree,
 	listChangedFiles,
@@ -1057,6 +1057,22 @@ export function deliverReportForHost(
 			// workflow-bound node does not stay `running` forever. The hook itself only routes while its node is still running,
 			// so repeated replays refresh the recorded output without advancing or notifying downstream nodes twice.
 			if (replayedWorkflowId && replayedWorkflowNodeId) {
+				// A crash may have committed the deliverable (and reset the shared worktree HEAD) before the live checkpoint ran:
+				// perform the same shared-worktree checkpoint commit BEFORE notifying the engine, otherwise the DAG advances with a
+				// stale `worktreeStartCommit` and the next write step's incremental `writeScope` blames this step's files.
+				// Only when the node still awaits this task: a repeated replay must not commit a later step's in-progress files.
+				if (workflowStepAwaitingDelivery(host, replayedWorkflowId, replayedWorkflowNodeId, doneTaskId)) {
+					checkpointSharedWorktreeForStep({
+						host,
+						worktreeId: registeredRecord?.worktreeId ?? routeTask?.worktreeId,
+						workflowId: replayedWorkflowId,
+						workflowNodeId: replayedWorkflowNodeId,
+						workflowNodeKind: registeredRecord?.workflowNodeKind,
+						taskId: doneTaskId,
+						senderName: sender.name,
+						readOnly: routeTask?.readOnly,
+					});
+				}
 				const wfOutcome = host.onWorkflowTaskDelivered({
 					taskId: doneTaskId,
 					workflowId: replayedWorkflowId,
@@ -1438,18 +1454,17 @@ export function deliverReportForHost(
 
 	// Checkpoint commit for shared pipeline write steps strictly outside `withStateLock`, BEFORE advancing the workflow DAG
 	// so any sequential downstream write step immediately observes this commit as its `worktreeStartCommit`.
-	const sharedWtId = registeredRecord?.worktreeId ?? routeTask?.worktreeId;
-	if (settled && sharedWtId && !routeTask?.readOnly && registeredRecord?.workflowNodeKind !== "eval") {
-		const sharedWt = host.worktreeOf(sharedWtId);
-		if (sharedWt && !isDepartmentWorktree(sharedWt) && existsSync(sharedWt.path)) {
-			const cp = checkpointWorktreeCommit(
-				sharedWt.path,
-				`steward(${registeredRecord?.workflowId ?? sharedWtId}/${registeredRecord?.workflowNodeId ?? event.taskId ?? "step"}): ${sender.name} checkpoint`,
-			);
-			if (!cp.ok) {
-				host.onWarning(`Workflow ${registeredRecord?.workflowId ?? sharedWtId} step checkpoint commit failed: ${cp.reason}`);
-			}
-		}
+	if (settled) {
+		checkpointSharedWorktreeForStep({
+			host,
+			worktreeId: registeredRecord?.worktreeId ?? routeTask?.worktreeId,
+			workflowId: registeredRecord?.workflowId,
+			workflowNodeId: registeredRecord?.workflowNodeId,
+			workflowNodeKind: registeredRecord?.workflowNodeKind,
+			taskId: event.taskId,
+			senderName: sender.name,
+			readOnly: routeTask?.readOnly,
+		});
 	}
 
 	// Live-DAG workflow hook: when this delivered task belongs to an active workflow node, let the

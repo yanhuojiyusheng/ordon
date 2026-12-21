@@ -13,6 +13,7 @@ import {
 	type RuntimeHost,
 } from "../runtime-types.js";
 import { appendTaskHistory } from "../task-history.js";
+import { checkpointSharedWorktreeForStep, workflowStepAwaitingDelivery } from "../worktree-coordinator.js";
 import {
 	clearTaskRun,
 	isTaskReportSettled,
@@ -335,6 +336,20 @@ function reconcilePublishedRuns(
 					if (!closed.workflowId || !closed.workflowNodeId) continue;
 					const sender = host.team.members[closed.target];
 					if (!sender) continue;
+					// Crash window where the report was published but the live checkpoint never ran: checkpoint the shared
+					// worktree before the recovery notification advances the DAG (only when the node still awaits this task).
+					if (workflowStepAwaitingDelivery(host, closed.workflowId, closed.workflowNodeId, closed.taskId)) {
+						checkpointSharedWorktreeForStep({
+							host,
+							worktreeId: closed.worktreeId,
+							workflowId: closed.workflowId,
+							workflowNodeId: closed.workflowNodeId,
+							workflowNodeKind: closed.workflowNodeKind,
+							taskId: closed.taskId,
+							senderName: closed.target,
+							readOnly: closed.readOnly,
+						});
+					}
 					host.onWorkflowTaskDelivered({
 						taskId: closed.taskId,
 						workflowId: closed.workflowId,
