@@ -98,9 +98,9 @@ import { clearTaskVerification, readTaskVerification } from "./verification-stor
 import { formatVerificationBlock } from "./verification.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
-	hasChanges,
 	isDepartmentWorktree,
 	type WorktreeMergeStrategy,
+	worktreeChangeState,
 	worktreePath,
 } from "./worktree.js";
 
@@ -2750,15 +2750,26 @@ export async function finishWfForHost(
 					}
 					merged = true;
 					mergeNote = ` · ${mergeRes.message}`;
-				} else if (hasChanges(wt)) {
-					results.push({
-						wfId: entry.wfId,
-						ok: false,
-						outcome: "done",
-						message: `Refused: workflow "${entry.wfId}" still has unmerged changes in worktree ${wt.branch}. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
-					});
-					continue;
 				} else {
+					const changeState = worktreeChangeState(wt);
+					if (changeState === "dirty") {
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: "done",
+							message: `Refused: workflow "${entry.wfId}" still has unmerged changes in worktree ${wt.branch}. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+						});
+						continue;
+					}
+					if (changeState === "unknown") {
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: "done",
+							message: `Refused: cannot verify whether workflow "${entry.wfId}" has unmerged changes in worktree ${wt.branch} (git status/HEAD probe failed); the worktree and branch are kept. Pass merge: true to merge and settle, or outcome: "cancelled" to discard.`,
+						});
+						continue;
+					}
 					await host.settleWorktree(wf.worktreeId!, "drop", { force: true });
 				}
 			}

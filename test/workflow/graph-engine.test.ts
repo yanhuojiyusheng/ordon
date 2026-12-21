@@ -9,7 +9,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
@@ -1049,5 +1049,76 @@ describe("workflow node task cancellation settlement", () => {
 			"a cancelled workflow must not emit completion/settlement cards",
 		).toBe(false);
 		expect(h.bossReceipts.some((r) => r.includes(`[WF CANCELLED] ${wfId}`))).toBe(true);
+	});
+});
+
+describe("finish_wf(done) worktree change probe fail-closed", () => {
+	it("still drops and archives a confirmed-clean workflow worktree when finish_wf(done) omits merge", async () => {
+		const h = makeHarness("steward-finish-clean-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "No-op step", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		const stepTask = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		expect(h.deliverAs("w1", stepTask, "No file changes needed").ok).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"clean wf awaiting_settlement",
+		);
+		const wtPath = wt.path;
+		const branch = wt.branch;
+
+		const fin = await h.rt.finishWf("boss", { wfId });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(existsSync(wtPath), "a confirmed-clean worktree is dropped").toBe(false);
+		expect(git(h.dir, ["branch", "--list", branch]), "its branch is cleaned up").toBe("");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]).toBeUndefined();
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("completed");
+	});
+
+	it("keeps dirty refusal and refuses an unverifiable worktree when git status fails", async () => {
+		const h = makeHarness("steward-finish-unknown-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		const wtPath = wt.path;
+		const branch = wt.branch;
+		const stepTask = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("w1", stepTask, "Updated a.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement",
+			10_000,
+			"dirty wf awaiting_settlement",
+		);
+
+		// 1) Dirty worktree keeps the existing refusal.
+		const dirty = await h.rt.finishWf("boss", { wfId });
+		expect(dirty.ok).toBe(false);
+		expect(dirty.message).toContain("still has unmerged changes");
+		expect(h.rt.worktreeOf(wfId)).toBeTruthy();
+
+		// 2) Corrupt the worktree index so `git status --porcelain` fails -> unknown, must refuse and keep everything.
+		const indexPath = resolve(wtPath, git(wtPath, ["rev-parse", "--git-path", "index"]));
+		writeFileSync(indexPath, "not a valid git index\n");
+		expect(() => git(wtPath, ["status", "--porcelain"]), "the corrupted index must make git status fail").toThrow();
+
+		const unknown = await h.rt.finishWf("boss", { wfId });
+		expect(unknown.ok, unknown.message).toBe(false);
+		expect(unknown.message).toMatch(/cannot verify|cannot determine|unable to verify/i);
+		expect(unknown.message).toContain("merge: true");
+		expect(unknown.message).toContain('outcome: "cancelled"');
+		expect(h.rt.worktreeOf(wfId), "unknown state must keep the worktree record").toBeTruthy();
+		expect(existsSync(wtPath), "unknown state must keep the worktree directory").toBe(true);
+		expect(git(h.dir, ["branch", "--list", branch]), "unknown state must keep the worktree branch").not.toBe("");
+		expect(readWorkflowLedger(h.paths).workflows[wfId]?.status).toBe("awaiting_settlement");
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)).toBeUndefined();
 	});
 });

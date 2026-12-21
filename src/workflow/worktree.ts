@@ -2016,13 +2016,25 @@ export function reviewBaseOf(record: WorktreeRecord): string | undefined {
 	return record.baseCommit || undefined;
 }
 
-/** Whether the isolated checkout has commits or working-tree changes. */
-export function hasChanges(record: WorktreeRecord): boolean {
+/** Tri-state result of probing whether an isolated checkout has commits or working-tree changes. */
+export type WorktreeChangeState = "dirty" | "clean" | "unknown";
+
+/**
+ * Probe whether the isolated checkout has commits or working-tree changes.
+ * Fail-closed: a failed `git status` or a HEAD probe that cannot be compared against `baseCommit` returns "unknown" instead of claiming the worktree is clean.
+ */
+export function worktreeChangeState(record: WorktreeRecord): WorktreeChangeState {
 	const status = git(record.path, ["status", "--porcelain"]);
-	if (!status.ok) return false;
-	if (status.stdout) return true;
+	if (!status.ok) return "unknown";
+	if (status.stdout) return "dirty";
 	const head = git(record.path, ["rev-parse", "--verify", "HEAD"]);
-	return Boolean(record.baseCommit && head.ok && head.stdout !== record.baseCommit);
+	if (!head.ok || !record.baseCommit) return "unknown";
+	return head.stdout.trim() === record.baseCommit ? "clean" : "dirty";
+}
+
+/** Whether the isolated checkout has commits or working-tree changes (fail-closed: unknown counts as changed). */
+export function hasChanges(record: WorktreeRecord): boolean {
+	return worktreeChangeState(record) !== "clean";
 }
 
 /** Return the current HEAD commit SHA of a git worktree directory, or `undefined` on error/unborn branch. */
