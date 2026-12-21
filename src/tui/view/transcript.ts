@@ -9,7 +9,7 @@
  * escape stripping before reaching the canvas; nothing is persisted back to disk.
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { memberPathInside, stewardRoot } from "../../project/paths.js";
@@ -44,6 +44,8 @@ function sanitizeLine(raw: string): string {
 	return redactCommandSecrets(cleaned);
 }
 
+const TRUNCATION_MARKER = "… [truncated for display]";
+
 function sanitizeMultiline(raw: string, maxChars = MAX_BLOCK_CHARS): string[] {
 	if (!raw) return [];
 	let text = raw.replace(/\r\n?/g, "\n");
@@ -56,7 +58,7 @@ function sanitizeMultiline(raw: string, maxChars = MAX_BLOCK_CHARS): string[] {
 	// Drop leading/trailing purely empty lines while keeping interior paragraph breaks.
 	while (out.length > 0 && out[0]!.trim() === "") out.shift();
 	while (out.length > 0 && out[out.length - 1]!.trim() === "") out.pop();
-	if (truncated) out.push("… [truncated for display]");
+	if (truncated) out.push(TRUNCATION_MARKER);
 	return out;
 }
 
@@ -483,6 +485,51 @@ export class DetailTranscriptCache {
 /** Maximum bytes read from a single deliverable or report file for TUI display. */
 const DELIVERABLE_READ_MAX_BYTES = 64 * 1024;
 
+/**
+ * Read at most `maxBytes` of a UTF-8 file without loading the whole file into memory.
+ * When the file is longer, the decoded prefix ends on a complete UTF-8 character boundary.
+ */
+function readUtf8Prefix(path: string, maxBytes: number): { text: string; truncated: boolean } {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buf = Buffer.allocUnsafe(maxBytes + 1);
+		let total = 0;
+		while (total < buf.length) {
+			const read = readSync(fd, buf, total, buf.length - total, total);
+			if (read <= 0) break;
+			total += read;
+		}
+		if (total <= maxBytes) return { text: buf.subarray(0, total).toString("utf8"), truncated: false };
+		let cut = maxBytes;
+		let i = cut - 1;
+		let continuation = 0;
+		while (i >= 0 && (buf[i]! & 0xc0) === 0x80 && continuation < 3) {
+			i--;
+			continuation++;
+		}
+		if (i < 0) {
+			cut = 0;
+		} else {
+			const lead = buf[i]!;
+			let expected = 1;
+			if ((lead & 0xe0) === 0xc0) expected = 2;
+			else if ((lead & 0xf0) === 0xe0) expected = 3;
+			else if ((lead & 0xf8) === 0xf0) expected = 4;
+			if (cut - i < expected) cut = i;
+		}
+		return { text: buf.subarray(0, cut).toString("utf8"), truncated: true };
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// ignore
+			}
+		}
+	}
+}
+
 function parseVersionFromPath(filePath: string): number | undefined {
 	const match = /\.v(\d+)\.md$/i.exec(filePath);
 	if (!match?.[1]) return undefined;
@@ -556,18 +603,19 @@ export function readTaskDeliverableFile(
 	if (!preferredPath) return undefined;
 
 	let raw: string;
+	let truncated = false;
 	try {
 		const st = statSync(preferredPath);
 		if (!st.isFile()) return undefined;
-		raw =
-			st.size > DELIVERABLE_READ_MAX_BYTES
-				? `${readFileSync(preferredPath, "utf8").slice(0, DELIVERABLE_READ_MAX_BYTES)}\n… [truncated for display]`
-				: readFileSync(preferredPath, "utf8");
+		const read = readUtf8Prefix(preferredPath, DELIVERABLE_READ_MAX_BYTES);
+		raw = read.text;
+		truncated = read.truncated;
 	} catch {
 		return undefined;
 	}
 
 	const lines = sanitizeMultiline(raw, DELIVERABLE_READ_MAX_BYTES);
+	if (truncated) lines.push(TRUNCATION_MARKER);
 	if (lines.length === 0) return undefined;
 
 	const isDeliverable =
