@@ -54,17 +54,17 @@ it("parseReviewVerdict classifies common changes-requested and failure phrasings
 	expect(parseReviewVerdict("Failing: smoke suite")).toBe("changes_required");
 	expect(parseReviewVerdict("Failed: regression check")).toBe("changes_required");
 	expect(parseReviewVerdict("**Verdict:** Changes requested")).toBe("changes_required");
-	expect(parseReviewVerdict("失败：3 个问题")).toBe("changes_required");
-	expect(parseReviewVerdict("未通过：2项")).toBe("changes_required");
-	expect(parseReviewVerdict("未达标")).toBe("changes_required");
-	expect(parseReviewVerdict("不达标：2 项")).toBe("changes_required");
-	expect(parseReviewVerdict("需修改")).toBe("changes_required");
-	expect(parseReviewVerdict("需要修改")).toBe("changes_required");
-	expect(parseReviewVerdict("待修改")).toBe("changes_required");
-	expect(parseReviewVerdict("有修改：3 处")).toBe("changes_required");
-	expect(parseReviewVerdict("存在问题：缺少边界检查")).toBe("changes_required");
-	expect(parseReviewVerdict("不满足：缺少回归测试")).toBe("changes_required");
-	expect(parseReviewVerdict("拒绝：方案不可行")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a3 \u4e2a\u95ee\u9898")).toBe("changes_required");
+	expect(parseReviewVerdict("\u672a\u901a\u8fc7\uff1a2\u9879")).toBe("changes_required");
+	expect(parseReviewVerdict("\u672a\u8fbe\u6807")).toBe("changes_required");
+	expect(parseReviewVerdict("\u4e0d\u8fbe\u6807\uff1a2 \u9879")).toBe("changes_required");
+	expect(parseReviewVerdict("\u9700\u4fee\u6539")).toBe("changes_required");
+	expect(parseReviewVerdict("\u9700\u8981\u4fee\u6539")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5f85\u4fee\u6539")).toBe("changes_required");
+	expect(parseReviewVerdict("\u6709\u4fee\u6539\uff1a3 \u5904")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5b58\u5728\u95ee\u9898\uff1a\u7f3a\u5c11\u8fb9\u754c\u68c0\u67e5")).toBe("changes_required");
+	expect(parseReviewVerdict("\u4e0d\u6ee1\u8db3\uff1a\u7f3a\u5c11\u56de\u5f52\u6d4b\u8bd5")).toBe("changes_required");
+	expect(parseReviewVerdict("\u62d2\u7edd\uff1a\u65b9\u6848\u4e0d\u53ef\u884c")).toBe("changes_required");
 });
 
 it("parseReviewVerdict does not treat zero-failure or no-change controls as failures", () => {
@@ -79,7 +79,7 @@ it("parseReviewVerdict does not treat zero-failure or no-change controls as fail
 	expect(parseReviewVerdict("PASS")).toBe("accepted");
 	expect(parseReviewVerdict("LGTM")).toBe("accepted");
 	expect(parseReviewVerdict("approved")).toBe("accepted");
-	expect(parseReviewVerdict("通过")).toBe("accepted");
+	expect(parseReviewVerdict("\u901a\u8fc7")).toBe("accepted");
 	expect(parseReviewVerdict("reviewed")).toBe("reviewed");
 	expect(parseReviewVerdict("OK")).toBe("reviewed");
 });
