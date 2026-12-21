@@ -136,7 +136,9 @@ export function alignPools(team: Team, warnings?: string[]): void {
 		for (const m of Object.values(team.members)) {
 			if (m.pool) delete m.pool;
 		}
-		if (pools && pools.length === 0) delete team.pools;
+		// Keep the key present as `undefined` (omitted from JSON) so an `Object.assign(host.team, next)` sync clears
+		// stale in-memory pool records instead of retaining the old array.
+		if (pools && pools.length === 0) team.pools = undefined;
 		return;
 	}
 
@@ -198,6 +200,7 @@ export function alignPools(team: Team, warnings?: string[]): void {
 		else if (m.pool !== undefined) delete m.pool;
 	}
 
+	// Same reason as above: `undefined` keeps the own key for `Object.assign` sync while staying absent from JSON.
 	if (validPools.length > 0) team.pools = validPools;
-	else delete team.pools;
+	else team.pools = undefined;
 }

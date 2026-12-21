@@ -1469,6 +1469,11 @@ export function expireRecalls(team: Team, now = Date.now()): RecallEntry[] {
 export function dissolveDepartment(team: Team, name: string, now = Date.now()): void {
 	const removed = team.departments.find((dept) => dept.name === name);
 	const fallbackParent = removed?.parent;
+	// A department owns its pools: dissolve them and their member references atomically with it,
+	// so no orphan pool keeps a department pointer, occupies its name, or stays invisible to `poolsInScope`.
+	for (const pool of (team.pools ?? []).filter((p) => p.department.trim() === name)) {
+		dissolvePoolRecord(team, pool.name, now);
+	}
 	team.departments = team.departments.filter((dept) => dept.name !== name);
 	// If the dissolved department is a parent, its children attach to the grandparent (or level 1) automatically, leaving no dangling parent.
 	for (const dept of team.departments) {
@@ -1490,9 +1495,17 @@ export function reviveDepartment(team: Team, name: string): void {
 /** Dissolve a pool (records tombstone so stale disk merges never resurrect it) and clear member.pool pointers. */
 export function dissolvePoolRecord(team: Team, name: string, now = Date.now()): void {
 	team.pools = (team.pools ?? []).filter((p) => p.name !== name);
-	if (team.pools.length === 0) delete team.pools;
+	// Keep the key present as `undefined` instead of deleting it: `commitRosterChangeForHost` syncs the in-memory roster
+	// with `Object.assign(host.team, next)`, which copies `pools: undefined` and overwrites a stale snapshot, whereas a
+	// deleted key would leave the old pools in memory and the next roster save could resurrect them. JSON still omits it.
+	if (team.pools.length === 0) team.pools = undefined;
 	for (const m of Object.values(team.members)) {
 		if (m.pool === name) delete m.pool;
+	}
+	// Recall snapshots are not in `team.members`, but they are restored back into it: a dissolved pool must not
+	// leave a dangling pointer there that would later pull the recalled member into a same-named replacement pool.
+	for (const entry of team.recalls ?? []) {
+		if (entry.member.pool === name) delete entry.member.pool;
 	}
 	team.dissolvedPools = withEntry(team.dissolvedPools, name, now);
 }
