@@ -41,9 +41,28 @@ const fsFaults = vi.hoisted(() => ({
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
 	const fsError = (code: string) => Object.assign(new Error(code), { code });
+	const fdPaths = new Map<number, string>();
 	return {
 		...real,
-		readFileSync: ((target: string, ...rest: unknown[]) => {
+		openSync: ((target: string, ...rest: unknown[]) => {
+			const path = String(target);
+			fsFaults.reads.push(path);
+			fsFaults.beforeRead?.(path);
+			const fd = (real.openSync as (...args: unknown[]) => unknown)(target, ...rest);
+			if (typeof fd === "number") fdPaths.set(fd, path);
+			return fd;
+		}) as unknown as typeof real.openSync,
+		closeSync: ((fd: number) => {
+			fdPaths.delete(fd);
+			return real.closeSync(fd);
+		}) as unknown as typeof real.closeSync,
+		readFileSync: ((target: string | number, ...rest: unknown[]) => {
+			if (typeof target === "number") {
+				const result = (real.readFileSync as (...args: unknown[]) => unknown)(target, ...rest);
+				const path = fdPaths.get(target);
+				if (path !== undefined) fsFaults.afterRead?.(path);
+				return result;
+			}
 			const path = String(target);
 			fsFaults.reads.push(path);
 			fsFaults.beforeRead?.(path);
