@@ -282,6 +282,13 @@ function classifyInboundText(text) {
 		return { kind: "receipt", from: "system" };
 	}
 	if (
+		trimmed.startsWith("[Capacity]") ||
+		trimmed.startsWith("[Tail-alert]") ||
+		((trimmed.startsWith("[READY]") || trimmed.startsWith("[READY Δ]")) && trimmed.includes("\n[Tail-alert]"))
+	) {
+		return { kind: "receipt", from: "tail_alert" };
+	}
+	if (
 		trimmed.startsWith("[steward wait timeout") ||
 		trimmed.startsWith("[steward] Wait timeout") ||
 		trimmed.startsWith("[steward 等待到期") ||

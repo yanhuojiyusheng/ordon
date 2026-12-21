@@ -29,8 +29,8 @@ function toolTurn(name: string, args: Record<string, unknown>): unknown[] {
 	];
 }
 
-/** Real CLI run over fixtures with explicit session entries, returning the summary's edge attribution. */
-function scanEdges(members: Record<string, unknown>, sessions: Record<string, unknown[]>): AttributedEdge[] {
+/** Real CLI run over fixtures with explicit session entries, returning the full parsed summary. */
+function scanSummary(members: Record<string, unknown>, sessions: Record<string, unknown[]>) {
 	const project = mkdtempSync(join(tmpdir(), "analyze-tokens-"));
 	try {
 		const teamDir = join(project, ".pi/steward/teams/t1");
@@ -46,10 +46,18 @@ function scanEdges(members: Record<string, unknown>, sessions: Record<string, un
 			[script, "--cwd", project, "--team", "t1", "--sessions", join(teamDir, "members"), "--json"],
 			{ cwd: root, encoding: "utf8" },
 		);
-		return (JSON.parse(out).summary as { byEdge: AttributedEdge[] }).byEdge;
+		return JSON.parse(out).summary as {
+			byEdge: AttributedEdge[];
+			byTrigger: Array<{ triggerKey: string; turns: number }>;
+		};
 	} finally {
 		rmSync(project, { recursive: true, force: true });
 	}
+}
+
+/** Real CLI run over fixtures with explicit session entries, returning the summary's edge attribution. */
+function scanEdges(members: Record<string, unknown>, sessions: Record<string, unknown[]>): AttributedEdge[] {
+	return scanSummary(members, sessions).byEdge;
 }
 
 /** Real CLI run: one fixture project with `team.json` plus one `members/<dir>/session.jsonl` per directory. */
@@ -146,5 +154,43 @@ describe("analyze-tokens offline communication edge attribution", () => {
 			{ "core-worker-Wren-w9": toolTurn("deliver", { summary: "done" }) },
 		);
 		expect(byEdge).toEqual([expect.objectContaining({ from: "w9", to: "dept-up", kind: "deliver", count: 1 })]);
+	});
+});
+
+/** One assistant turn preceded by an arbitrary inbound user message. */
+function userTurn(text: string): unknown[] {
+	return [
+		{ type: "message", message: { role: "user", content: [{ type: "text", text }] } },
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text: "ok" }],
+				usage: { input: 100, output: 20, totalTokens: 120, cost: 0.01 },
+			},
+		},
+	];
+}
+
+describe("analyze-tokens offline trigger attribution", () => {
+	it("classifies status-injection wakes as receipt:tail_alert like the live trace", () => {
+		const summary = scanSummary(
+			{ lead1: { codename: "Leah", role: "boss" } },
+			{
+				"Leah-lead1": [
+					...userTurn("[Capacity] 3 slots free\n[READY] 2 tasks waiting"),
+					...userTurn("[Tail-alert] queue drained"),
+					...userTurn("[READY] one task ready\n[Tail-alert] wake up"),
+					...userTurn("plain human question"),
+				],
+			},
+		);
+		expect(summary.byTrigger).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ triggerKey: "receipt:tail_alert", turns: 3 }),
+				expect.objectContaining({ triggerKey: "user:user", turns: 1 }),
+			]),
+		);
+		expect(summary.byTrigger).toHaveLength(2);
 	});
 });
