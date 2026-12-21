@@ -13,6 +13,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { formatWriteScopeEntry, matchesScopePattern, type WriteScopeEntry } from "../workflow/brief.ts";
 import { isReadOnlyCommand, rewriteReadOnlyBashToolCall } from "../workflow/readonly.ts";
 import {
+	AWK_COMMAND_NAMES,
+	analyzeAwkCommand,
 	BUN_OPTS_WITH_VALUE,
 	braceExpansionEnd,
 	COREPACK_OPTS_WITH_VALUE,
@@ -2058,9 +2060,9 @@ function inspectShellCommand(
  * command, and an argument that looks like shell text (a quoted word with whitespace in it, `script -qc 'git stash'`) is parsed
  * recursively with the normal shell rules. The precise wrapper table above stays as a fast path for known programs.
  *
- * Out of scope (documented, not a boundary): L2, a command assembled inside a string at run time — `awk 'BEGIN{system("…")}'`,
- * `python -c …`, `find -exec`, `make`, `package.json` scripts, `ssh host '…'` fed by variables. No static word analysis can
- * see those, so merge-time invariants (a saved main-worktree snapshot and a stash-count check) are the real backstop.
+ * Out of scope (documented, not a boundary): L2, a command assembled inside a string at run time — `python -c …`,
+ * `make`, `package.json` scripts, `ssh host '…'` fed by variables. No static word analysis can see those, so merge-time
+ * invariants (a saved main-worktree snapshot and a stash-count check) are the real backstop.
  */
 type LauncherDetect = (
 	cmd: string,
@@ -2154,6 +2156,7 @@ function isKnownCommandHead(cmd: string): boolean {
 		cmd === "git" ||
 		cmd === "git.exe" ||
 		PASSIVE_HEADS.has(cmd) ||
+		isScriptAnalyzedHead(cmd) ||
 		SHELL_BINARIES.has(cmd) ||
 		PNPM_BINARIES.has(cmd) ||
 		NPM_BINARIES.has(cmd) ||
@@ -2241,7 +2244,7 @@ function xargsStdinUnknown(tokens: string[], strict = true): boolean {
 		return !XARGS_READ_ONLY_HEADS.has(innerBase);
 	}
 	// Non-cross-worktree guards only need to fail closed for heads they actually guard (preserving their specific reasons).
-	return isKnownCommandHead(innerBase) && !PASSIVE_HEADS.has(innerBase);
+	return isKnownCommandHead(innerBase) && !PASSIVE_HEADS.has(innerBase) && !isScriptAnalyzedHead(innerBase);
 }
 
 function firstPositionalSubcommand(
@@ -2623,22 +2626,44 @@ function gitAliasLookup(
 /** Script binaries whose script can execute another shell command (`sed 'e git stash' f`, `printf … | sed e`). */
 const SED_SCRIPT_BINARIES = new Set(["sed", "gsed", "ed", "ex", "red"]);
 
+function isScriptAnalyzedHead(cmd: string): boolean {
+	return SED_SCRIPT_BINARIES.has(cmd) || AWK_COMMAND_NAMES.has(cmd);
+}
+
 /** Whether any sed command in the script executes shell text (`e` command or `s///e` flag). */
 function sedScriptRunsCommandText(script: string): boolean {
 	return parseSedScript(script).runsShellCommand;
 }
 
 /**
- * `sed`/`ed` scripts can run shell commands: `sed 'e git stash' f` executes `git stash` once per input line, and `printf …
- * | sed e` hands every line to the shell. `ed`/`ex`/`red` read their whole script from stdin, and `sed -f script` reads a file
- * the guard cannot see, so all of those are treated as dynamic text the same way a stdin-fed shell is.
+ * `sed`/`ed`/`awk` scripts can run shell commands: `sed 'e git stash' f` executes `git stash` once per input line, `printf …
+ * | sed e` hands every line to the shell, and awk `system(...)`/`print | "cmd"`/`"cmd" | getline` execute commands. `ed`/`ex`/`red`
+ * read their whole script from stdin, and `sed -f script`/`awk -f script` read a file the guard cannot see, so all of those are
+ * treated as dynamic text the same way a stdin-fed shell is.
  */
-function tokensRunDynamicScript(cmd: string, rest: string[]): boolean {
-	if (!SED_SCRIPT_BINARIES.has(cmd)) return false;
-	if (cmd !== "sed" && cmd !== "gsed") return true;
-	const parsed = parseSedPerlArgs("sed", rest);
+function tokensRunDynamicScript(
+	cmd: string,
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	awkPayloadIsDangerous: (command: string) => boolean,
+): boolean {
+	if (!isScriptAnalyzedHead(cmd)) return false;
+	if (SED_SCRIPT_BINARIES.has(cmd)) {
+		if (cmd !== "sed" && cmd !== "gsed") return true;
+		const parsed = parseSedPerlArgs("sed", rest);
+		if (parsed.programFromFile) return true;
+		return parsed.scripts.some((script) => sedScriptRunsCommandText(script.text));
+	}
+	const resolvedRest = rest.map((arg, i) => resolveWordText(raw?.[i], arg, ctx) ?? UNRESOLVED_PATH);
+	if (resolvedRest.some((arg) => arg === UNRESOLVED_PATH || arg.includes(UNRESOLVED_PATH))) return true;
+	const parsed = parseAwkArgs(resolvedRest);
 	if (parsed.programFromFile) return true;
-	return parsed.scripts.some((script) => sedScriptRunsCommandText(script.text));
+	return parsed.programs.some((program) => {
+		const analysis = analyzeAwkCommand([`--source=${program}`]);
+		if (analysis.dynamic) return true;
+		return analysis.payloads.some((payload) => awkPayloadIsDangerous(payload));
+	});
 }
 
 function tokensInvokeGitStash(
@@ -2884,7 +2909,7 @@ export function containsGitStashCommand(command: string, depth = 0, cwd?: string
 			if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
 			if (headExpanded && [cmd, ...rest].some((word) => word === "stash")) return true;
 			if (tokensInvokeGitStash(cmd, rest, cwd, 0, env, raw)) return true;
-			if (tokensRunDynamicScript(cmd, rest)) return true;
+			if (tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) => containsGitStashCommand(payload, depth + 1, cwd))) return true;
 			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, (inner, innerRest, innerRaw) =>
 				tokensInvokeGitStash(inner, innerRest, cwd, 0, env, innerRaw),
 			);
@@ -2923,7 +2948,7 @@ export function containsWorktreeDepInstallCommand(command: string, depth = 0): b
 		if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
 		if (headExpanded && expandedHeadLooksLikePkgInstall(cmd, rest)) return true;
 		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
-		if (tokensRunDynamicScript(cmd, rest)) return true;
+		if (tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) => containsWorktreeDepInstallCommand(payload, depth + 1))) return true;
 		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest, innerRaw) =>
 			tokensInvokePkgInstall(inner, innerRest, 0, innerRaw),
 		);
@@ -6684,6 +6709,7 @@ interface ParsedAwkArgs {
 	inPlace: boolean;
 	operands: string[];
 	programProvided: boolean;
+	programFromFile: boolean;
 	programs: string[];
 	vars: Map<string, string>;
 }
@@ -6839,7 +6865,7 @@ function parseAwkArgs(rest: string[]): ParsedAwkArgs {
 	if (!fileProgramProvided && sourcePrograms.length === 0 && operands.length > 0) {
 		programs.push(operands[0]!);
 	}
-	return { inPlace, operands, programProvided, programs, vars };
+	return { inPlace, operands, programProvided, programFromFile: fileProgramProvided, programs, vars };
 }
 
 type AwkToken =

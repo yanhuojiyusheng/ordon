@@ -822,6 +822,32 @@ it("worktree guard tokenizer: sed/ed `e` scripts and stdin redirects hand over t
 	expect(containsWorktreeDepInstallCommand("sed 's/a/b/w out.txt' f"), "a local sed write stays allowed").toBe(false);
 });
 
+it("worktree guard tokenizer: awk scripts that execute shell commands fail closed", () => {
+	for (const cmd of [
+		"awk 'BEGIN{system(\"git stash\")}'",
+		"gawk 'BEGIN{system(\"git stash\")}'",
+		"awk '{print | \"git stash\"}' f",
+		"awk 'BEGIN{\"git stash\" | getline}'",
+		"awk -f script.awk f",
+	]) {
+		expect(containsGitStashCommand(cmd), `an awk shell execution must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of [
+		"awk 'BEGIN{system(\"pnpm install\")}'",
+		"mawk '{print | \"pnpm install\"}' f",
+		"awk 'BEGIN{\"pnpm install\" | getline}'",
+		"nawk -f script.awk f",
+	]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `an awk install execution must fail closed: ${cmd}`).toBe(true);
+	}
+	for (const cmd of ["awk '{print $1}' f", "awk -F: '{print $1}' /etc/passwd", "echo x | awk '{print}'"]) {
+		expect(containsGitStashCommand(cmd), `read-only awk stays allowed: ${cmd}`).toBe(false);
+		expect(containsWorktreeDepInstallCommand(cmd), `read-only awk stays allowed: ${cmd}`).toBe(false);
+	}
+	expect(containsGitStashCommand("sed 's/.*/git stash/e' f"), "sed s///e remains covered").toBe(true);
+	expect(containsGitStashCommand("sed -n 'git stash' file"), "static sed script text stays allowed").toBe(false);
+});
+
 it("worktree guard tokenizer: value-taking shell options and glued redirections keep the stdin form unknown", () => {
 	// `bash -O extglob` / `bash --rcfile r`: the option value must not be mistaken for a script operand, so the redirection
 	// still stands for stdin.
