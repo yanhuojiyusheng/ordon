@@ -323,6 +323,20 @@ export function siblingManagersOf(team: Team, member: Member): Member[] {
 }
 
 /** Move a member out of its department and back under boss's direct command (if it was the manager, the department is left vacant and the member is demoted to worker). */
+/**
+ * A temporary department loses its manager: the department stays vacant for now, and its remaining temporary staff
+ * carry the manager-departure marker so the release gate dissolves the department once their work settles.
+ * Seating a replacement manager naturally ends the vacancy without a department-level flag.
+ */
+export function markTemporaryDepartmentManagerDeparture(team: Team, dept: Department): void {
+	if (dept.temporary !== true) return;
+	delete dept.autoReleasePending;
+	for (const memberName of dept.members) {
+		const staff = team.members[memberName];
+		if (staff?.temporary) staff.autoReleasePending = true;
+	}
+}
+
 export function moveMemberToDirect(team: Team, member: Member): void {
 	// Temporary explorers are exempt from the per-scope uniqueness rule, exactly as on the hiring path
 	// (validateHireMembers ignores both existing and incoming `temporary === true` explorers).
@@ -346,7 +360,10 @@ export function moveMemberToDirect(team: Team, member: Member): void {
 		const old = departmentBy(team, from);
 		if (old) {
 			old.members = old.members.filter((n) => n !== member.name);
-			if (old.manager === member.name) old.manager = "";
+			if (old.manager === member.name) {
+				old.manager = "";
+				markTemporaryDepartmentManagerDeparture(team, old);
+			}
 		}
 	}
 	member.department = DIRECT;
@@ -450,7 +467,10 @@ export function moveInto(team: Team, department: Department, member: Member, rol
 		if (old) {
 			old.members = old.members.filter((n) => n !== member.name);
 			// The previous department's manager was moved away: the department stays but is vacant for now, awaiting boss to fill or dissolve it.
-			if (old.manager === member.name) old.manager = "";
+			if (old.manager === member.name) {
+				old.manager = "";
+				markTemporaryDepartmentManagerDeparture(team, old);
+			}
 		}
 	}
 	member.department = department.name;

@@ -323,4 +323,97 @@ describe("Temporary department manager vacancy", () => {
 		expect(departmentBy(released, "sw-squad")).toBeUndefined();
 		expect(released.members.sw_next).toBeUndefined();
 	});
+
+	it("marks temporary staff when the manager is moved back to boss direct", async () => {
+		const dir = freshGitRepo("move-direct");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "md_mgr", codename: "MdMgr", role: "manager", department: "md-squad", temporary: true, departmentTemporary: true },
+			{ name: "md_staff", codename: "MdStaff", role: "worker", department: "md-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const moved = await rt.moveMembers("direct", ["md_mgr"]);
+		expect(moved.ok, moved.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "md-squad")?.manager).toBe("");
+		expect(after.members.md_mgr?.department).toBe("");
+		expect(after.members.md_staff?.autoReleasePending).toBe(true);
+
+		const notes = await sweepDeferred(rt);
+		expect(notes.length).toBeGreaterThan(0);
+		const released = loadTeam(rt.paths);
+		expect(departmentBy(released, "md-squad")).toBeUndefined();
+		expect(released.members.md_staff).toBeUndefined();
+	});
+
+	it("marks temporary staff when the manager is transferred into another department", async () => {
+		const dir = freshGitRepo("move-transfer");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "mt_mgr", codename: "MtMgr", role: "manager", department: "mt-squad", temporary: true, departmentTemporary: true },
+			{ name: "mt_staff", codename: "MtStaff", role: "worker", department: "mt-squad", temporary: true, departmentTemporary: true },
+			{ name: "mt_dest", codename: "MtDest", role: "manager", department: "mt-dest" },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const moved = await rt.moveMembers("mt-dest", ["mt_mgr"]);
+		expect(moved.ok, moved.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "mt-squad")?.manager).toBe("");
+		expect(after.members.mt_staff?.autoReleasePending).toBe(true);
+
+		const notes = await sweepDeferred(rt);
+		expect(notes.length).toBeGreaterThan(0);
+		const released = loadTeam(rt.paths);
+		expect(departmentBy(released, "mt-squad")).toBeUndefined();
+		expect(released.members.mt_staff).toBeUndefined();
+	});
+
+	it("marks temporary staff when the manager is cross-appointed to another department", async () => {
+		const dir = freshGitRepo("appoint-transfer");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "at_mgr1", codename: "AtMgr1", role: "manager", department: "at-one", temporary: true, departmentTemporary: true },
+			{ name: "at_staff1", codename: "AtStaff1", role: "worker", department: "at-one", temporary: true, departmentTemporary: true },
+			{ name: "at_mgr2", codename: "AtMgr2", role: "manager", department: "at-two", temporary: true, departmentTemporary: true },
+			{ name: "at_staff2", codename: "AtStaff2", role: "worker", department: "at-two", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const appointed = await rt.appointManager("at-two", "at_mgr1");
+		expect(appointed.ok, appointed.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "at-one")?.manager).toBe("");
+		expect(after.members.at_staff1?.autoReleasePending).toBe(true);
+
+		const notes = await sweepDeferred(rt);
+		expect(notes.length).toBeGreaterThan(0);
+		const released = loadTeam(rt.paths);
+		expect(departmentBy(released, "at-one")).toBeUndefined();
+		expect(released.members.at_staff1).toBeUndefined();
+		expect(departmentBy(released, "at-two")?.manager).toBe("at_mgr1");
+	});
+
+	it("marks temporary staff when the manager leaves to seed a newly created department", async () => {
+		const dir = freshGitRepo("create-vacancy");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "cv_mgr", codename: "CvMgr", role: "manager", department: "cv-squad", temporary: true, departmentTemporary: true },
+			{ name: "cv_staff", codename: "CvStaff", role: "worker", department: "cv-squad", temporary: true, departmentTemporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+
+		const created = await rt.createDepartment("cv-new", "cv_mgr", { temporary: true });
+		expect(created.ok, created.message).toBe(true);
+		const after = loadTeam(rt.paths);
+		expect(departmentBy(after, "cv-squad")?.manager).toBe("");
+		expect(after.members.cv_staff?.autoReleasePending).toBe(true);
+
+		const notes = await sweepDeferred(rt);
+		expect(notes.length).toBeGreaterThan(0);
+		const released = loadTeam(rt.paths);
+		expect(departmentBy(released, "cv-squad")).toBeUndefined();
+		expect(released.members.cv_staff).toBeUndefined();
+	});
 });

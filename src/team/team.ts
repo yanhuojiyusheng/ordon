@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import { stewardPaths, memberSessionFile, recordedMemberDirName, statusFile, boardFile, departmentBoardFile, legacySessionRecord, assertSafeName, rosterStampRevision, MemberPathEscapeError, type StewardPaths } from "../project/paths.js";
 import { withStateLock } from "../project/lock.js";
 import { replaceFileAtomic, writeFileAtomicIfAbsent } from "../project/atomic-file.js";
-import { alignDepartments, departmentBy, departmentOf } from "./department.js";
+import { alignDepartments, departmentBy, departmentOf, markTemporaryDepartmentManagerDeparture } from "./department.js";
 import { alignPools, POOL_NAME_RE, poolNameCollision } from "./pool.js";
 import { redactCommandSecrets } from "../workflow/report.js";
 import { readRegularFileDetailedSync, readRegularFileSync } from "../workflow/safe-read-file.js";
@@ -1054,17 +1054,9 @@ export function fireMember(team: Team, paths: StewardPaths, name: string, warnin
 		// Manager leaves: the department stays but is vacant for now, awaiting boss to fill it or dissolve it (task 3's handover relies on it for routing).
 		if (dept.manager === name) {
 			dept.manager = "";
-			if (dept.temporary) {
-				// A temporary department loses its manager-settlement trigger with the manager. Clear any old manager hold and
-				// mark the remaining staff as a manager-departure vacancy: the release gate dissolves the department once no
-				// subordinate work, bg_task, or unmerged worktree remains. Seating a replacement manager naturally ends the
-				// vacancy without needing to clear a department-level flag on every appointment path.
-				delete dept.autoReleasePending;
-				for (const memberName of dept.members) {
-					const staff = team.members[memberName];
-					if (staff?.temporary) staff.autoReleasePending = true;
-				}
-			}
+			// A temporary department loses its manager-settlement trigger with the manager: mark the remaining staff
+			// as a manager-departure vacancy so the release gate dissolves the department once no subordinate work remains.
+			markTemporaryDepartmentManagerDeparture(team, dept);
 		}
 	}
 
