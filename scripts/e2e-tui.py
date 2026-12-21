@@ -122,6 +122,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # matching the real default; `--lang zh` switches the whole run back to the Chinese assertions), so the assertion language is fixed
 # and independent of machine-global config; every "human-visible TUI text" assertion is written as an en/zh dual enum, so both directions can pass.
 E2E_LANG = "en"
+# the CLI default must stay identical to the module contract above (`DEFAULT_CONFIG.language = "en"`).
+DEFAULT_LANG = E2E_LANG
 TALKING_TO_LABELS = ("对话对象", "talking to")
 # production `src/tui/ui.ts:722`: en says `no members` (0), `1 member` (1) or `N members`; zh keeps one numeric counter with its Chinese unit.
 MEMBERS_COUNT_PATTERN = r"(?:\d+ 人|no members|\d+ members?)"
@@ -2977,7 +2979,7 @@ def finish_run(base: str, screen: str, cwd: str, passed: bool, keep: bool) -> No
         shutil.rmtree(base, ignore_errors=True)
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", metavar="DIR", help="create the isolated demo project under this directory")
     ap.add_argument("--budget", type=int, default=180, help="longest wait in seconds for boss to get to work")
@@ -2997,10 +2999,14 @@ def main() -> int:
     ap.add_argument(
         "--lang",
         choices=("zh", "en"),
-        default="zh",
-        help="pin the run directory's project-level config to that UI language (default zh; the real default en is overridden by --lang en)",
+        default=DEFAULT_LANG,
+        help="pin the run directory's project-level config to that UI language (default en, matching the real DEFAULT_CONFIG; --lang zh switches the assertions to Chinese)",
     )
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
 
     if args.preflight:
         return preflight()
