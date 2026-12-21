@@ -1833,9 +1833,15 @@ export class DeliveryController {
 				);
 			return "delivered";
 		}
-		// Only a handover item that really landed in the durable book counts as routed (its versioned markers are settled here, not before).
+		// Only a handover item that is durably routed (landed in the book, or a boss fallback that really left this process) counts as routed; its
+		// versioned markers settle here, never before. A fallback merely parked in memory keeps the marker, so the next startup recovers it once.
 		const { mergedItems: _ignoredMerged, ...handoverItem } = item;
-		if (this.host.queueHandover(department, handoverItem)) this.markReceiptsDoneFor([item]);
+		const handedOver = this.host.queueHandover(department, handoverItem);
+		if (handedOver) {
+			this.markReceiptsDoneFor([item]);
+			// Without a department the fallback boss notice itself is the durable sink, so the receipt really is out.
+			if (!department) return "delivered";
+		}
 		return department ? "handover" : "unroutable";
 	}
 

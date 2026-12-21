@@ -2162,24 +2162,27 @@ it("BUG-12: preserveFollowUps keeps a full threshold of buffered boss follow-ups
 	}
 });
 
-// ---------------------------------------------------------------- insert failure: a failed handover must keep the receipt marker
-it("deliver insert failure: a failed handover keeps the durable receipt marker for recovery", async () => {
+// ---------------------------------------------------------------- insert failure: an undelivered handover fallback must keep the receipt marker
+it("deliver insert failure: a handover fallback that never reaches boss keeps the durable receipt marker for recovery", async () => {
 	// Red/green: the insert failure callback ignored `queueHandover`'s false return (closing/stopped or a failed book write) and still cleared the
-	// durable marker, so a restart had no way to recover the acceptance notice.
+	// durable marker, so a restart had no way to recover the acceptance notice. A boss fallback that really left the process is the durable sink and
+	// settles the marker instead; one parked in memory (here: a boss barrier still awaiting another target) must keep it for the next recovery.
 	const f = harness("insert-handover-fail");
 	try {
 		const a = seedTask(f.paths, { taskId: "t-ihf-a", target: "w1", assigner: "m1" }).taskId;
 		const rt = f.make("sess-ihf-1");
 		try {
-			// Make the handover book write fail so `queueHandover` returns false after the insert rejects.
+			// Make the handover book write fail so `queueHandover` falls back to boss after the insert rejects.
 			mkdirSync(handoverFile(f.paths), { recursive: true });
+			barriers(rt).arm("boss", [a, "t-ihf-other"]);
 			rt.pool.insert = async () => {
 				throw new Error("insert failed");
 			};
 			const res = await rt.handleMemberRpc("w1", { ...deliverPayload(a, "A is done"), requestId: "r-ihf-1" });
 			expect(res.ok, res.text).toBe(true);
 			await new Promise((resolve) => setTimeout(resolve, 0));
-			expect(pendingMarker(f.paths, a), "a failed handover must keep the receipt marker").toBe(true);
+			expect(f.bossMsgs.length, `the buffered fallback has not reached boss: ${JSON.stringify(f.bossMsgs)}`).toBe(0);
+			expect(pendingMarker(f.paths, a), "a fallback that never reached boss must keep the receipt marker").toBe(true);
 			rmSync(handoverFile(f.paths), { recursive: true, force: true });
 		} finally {
 			rt.stop();

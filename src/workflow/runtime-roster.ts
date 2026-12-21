@@ -1749,7 +1749,9 @@ export class RosterController {
 	}
 
 	/** Versioned receipt markers carried by a handover item (its own version plus the aggregated batch pairs); they settle after the ack, never before. */
-	private handoverReceiptMarkers(item: HandoverItem): QueuedFollowUp[] {
+	private handoverReceiptMarkers(
+		item: Pick<HandoverItem, "text" | "taskId" | "receiptVersion" | "receiptsDone">,
+	): QueuedFollowUp[] {
 		const markers: QueuedFollowUp[] = [];
 		if (item.taskId && item.receiptVersion !== undefined) {
 			markers.push({ text: item.text, taskId: item.taskId, receiptVersion: item.receiptVersion });
@@ -1851,9 +1853,30 @@ export class RosterController {
 	}
 
 	/**
-	 * Persist one handover item. The return value reports whether it really landed in the durable handover book (`false` = no department, closing/stopped, or a
-	 * failed write in silent mode; non-silent failures fall back to boss): callers settle a durable receipt marker only on `true`, and silent callers must keep or
-	 * re-enqueue the item on `false`.
+	 * Fallback sink when the handover book cannot take the item (no department, or the write failed): the receipt text itself is announced to
+	 * boss with the same versioned settlement metadata as any durable receipt, so the durable boss queue/file carries it too. Only a real
+	 * hand-out counts as routed (`true`): an in-memory park keeps the marker set, and the next startup recovers it exactly once.
+	 */
+	private announceHandoverFallback(item: Omit<HandoverItem, "id" | "at">, text: string): boolean {
+		const delivered = this.host.announceToBoss(text, false, {
+			...(item.taskId ? { taskId: item.taskId } : {}),
+			...(item.receiptVersion !== undefined ? { receiptVersion: item.receiptVersion } : {}),
+			...(item.guard ? { guard: item.guard } : {}),
+			// Closeout-style receipt: a boss wait barrier may batch it like any other routine delivery.
+			deferrable: true,
+		});
+		if (!delivered) return false;
+		// `announceToBoss` settles the item's own task+version pair at its durable sink; aggregated batch pairs travel only on `receiptsDone`,
+		// so settle them here now that the text really left the process (idempotent with the caller's own mark).
+		const markers = this.handoverReceiptMarkers(item);
+		if (markers.length > 0) this.host.settleReceiptMarkers?.(markers);
+		return true;
+	}
+
+	/**
+	 * Persist one handover item. The return value reports whether the item is durably routed (`false` = no department, closing/stopped, a
+	 * failed write in silent mode, or a boss fallback that was only parked in memory): callers settle a durable receipt marker only on `true`,
+	 * and silent callers must keep or re-enqueue the item on `false`.
 	 */
 	queueHandover(
 		department: string | undefined,
@@ -1868,8 +1891,10 @@ export class RosterController {
 			saved = cleanDepartment ? pushHandover(this.host.paths, cleanDepartment, item) : undefined;
 		} catch (error) {
 			if (silent) return false;
-			this.host.announceToBoss(`${item.text}\n\n[handover] The handover box of "${cleanDepartment}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`);
-			return false;
+			return this.announceHandoverFallback(
+				item,
+				`${item.text}\n\n[handover] The handover box of "${cleanDepartment}" is temporarily unavailable (${(error as Error).message}); this message is passed to you first.`,
+			);
 		}
 		if (silent) {
 			// Silent storage while paused or switching teams: never wake boss (prevents cross-team leakage), and never `deliverHandover` immediately to a manager being paused.
@@ -1886,11 +1911,17 @@ export class RosterController {
 				? `handover stored "${cleanDepartment}" (${saved.id}): ${item.from}`
 				: `recipient unavailable; handover fallback to boss: ${item.from}`,
 		});
+		if (!saved) {
+			// No department book can hold it (or the book normalizes to an empty key): the boss fallback is the sink, carrying the receipt's
+			// settlement metadata so its durable delivery clears the marker instead of replaying a duplicate on the next startup.
+			return this.announceHandoverFallback(
+				item,
+				`${item.text}\n\n[handover] Recipient currently unavailable; this message is passed to you.`,
+			);
+		}
 		const actingSuperior = cleanDepartment && saved ? actingSuperiorOfDepartment(this.host.team, cleanDepartment) : undefined;
 		const bossHint = actingSuperior === "boss" ? " (while vacant you can appoint a new manager via dept(lead), or handle it directly)" : "";
-		this.host.announceToBoss(saved
-			? `${item.text}\n\n[handover] Message saved to "${cleanDepartment}" (${saved.id}) and will be delivered to the current manager${bossHint}.`
-			: `${item.text}\n\n[handover] Recipient currently unavailable; this message is passed to you.`);
+		this.host.announceToBoss(`${item.text}\n\n[handover] Message saved to "${cleanDepartment}" (${saved.id}) and will be delivered to the current manager${bossHint}.`);
 		if (
 			cleanDepartment &&
 			saved &&
