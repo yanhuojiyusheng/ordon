@@ -1404,3 +1404,44 @@ it("guard blocks git lfs push but not other git lfs subcommands or quoted litera
 		expect(containsGitPushCommand(command), `must not block: ${command}`).toBe(false);
 	}
 });
+
+it("guard blocks direct git-lfs push binaries and dynamic subcommands but not other git-lfs subcommands", () => {
+	const blocked = [
+		"git-lfs push origin main",
+		"git-lfs push --all origin",
+		"git-lfs push -u origin main",
+		"git-lfs PUSH origin main",
+		"git-lfs.exe push origin main",
+		"/usr/bin/git-lfs push origin main",
+		'"C:\\Program Files\\Git\\bin\\git-lfs.exe" push origin main',
+		"C:\\Program Files\\Git\\bin\\git-lfs.exe push origin main",
+		"git-lfs $CMD",
+		'git-lfs "$CMD"',
+		"git-lfs ${CMD}",
+		"git-lfs $(echo push)",
+		"env git-lfs push origin main",
+		"cd repo && git-lfs push --all origin",
+		"bash -c 'git-lfs push origin main'",
+		"xargs -I{} git-lfs {} origin main",
+	];
+	for (const command of blocked) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	const safe = [
+		"git-lfs pull",
+		"git-lfs pull origin",
+		"git-lfs fetch origin",
+		"git-lfs ls-files",
+		"git-lfs status",
+		"git-lfs install",
+		"git-lfs env",
+		"git-lfs --version",
+		"git-lfs pushx origin main",
+		"git-lfs-push origin main",
+		'echo "git-lfs push --all origin"',
+		"rg 'git-lfs push' src/",
+	];
+	for (const command of safe) {
+		expect(containsGitPushCommand(command), `must not block: ${command}`).toBe(false);
+	}
+});

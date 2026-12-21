@@ -155,10 +155,10 @@ const SUDO_VALUE_OPTIONS = new Set([
 	"--chroot",
 ]);
 
-/** Coalesce an unquoted Windows drive path to `git.exe` (e.g. `C:\Program Files\Git\bin\git.exe`) into one shell word. */
+/** Coalesce an unquoted Windows drive path to `git`/`git-lfs` (e.g. `C:\Program Files\Git\bin\git.exe`) into one shell word. */
 function coalesceWindowsGitPaths(command: string): string {
 	return command.replace(
-		/(?<!["'])[A-Za-z]:\\[^"'`;|&()<>\n]*?\\git(?:\.exe)?(?=[\s;|&)]|$)/gi,
+		/(?<!["'])[A-Za-z]:\\[^"'`;|&()<>\n]*?\\git(?:-lfs)?(?:\.exe)?(?=[\s;|&)]|$)/gi,
 		(match) => `"${match}"`,
 	);
 }
@@ -2247,6 +2247,7 @@ function tokensRunGitPush(
 	const commandHead = commandBasename(commandWord);
 	if (commandHead === "printf") return printfAssignsDangerousGitVar(tokens.slice(i + 1));
 	if (commandHead === "git-send-pack" || commandHead === "git-http-push" || commandHead === "git-push") return true;
+	if (commandHead === "git-lfs") return gitLfsRunsGitPush(tokens.slice(i + 1));
 	if (commandHead === "git") {
 		if (aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) return true;
 		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
