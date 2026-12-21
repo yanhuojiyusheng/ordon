@@ -875,6 +875,25 @@ function formatDiskWorkflowReadyOrDecisions(wfs: readonly GraphWorkflowRecord[],
 }
 
 /**
+ * Merge the owned-workflow summary into the standalone task-level queue of one section.
+ *
+ * The standalone renderer already prints the section header and the queue body; the merged output keeps exactly one
+ * header, rendering the task queue body first and the workflow summary after it (same layout as the host-side `get_wf`
+ * merge in `graph-engine.ts`), so a running/blocked/awaiting workflow never drops the manager's delegated task rows.
+ * With no workflow summary the task queue text is returned untouched.
+ */
+function mergeDiskWorkflowQueue(heading: "[READY]" | "[DECISIONS]", wfBlock: string, queueBlock: string): string {
+	if (!wfBlock) return queueBlock;
+	const dropHeading = (text: string): string => {
+		const lines = text.split("\n");
+		if (lines[0] === heading) lines.shift();
+		return lines.join("\n").trim();
+	};
+	const blocks = [dropHeading(queueBlock), dropHeading(wfBlock)].filter(Boolean);
+	return blocks.length > 0 ? `${heading}\n${blocks.join("\n\n")}` : heading;
+}
+
+/**
  * Sole prefix of the member-side `get_wf` receipt when an explicit id does not match.
  *
  * The tool entry (`src/tools/member/get-task.ts`) marks the receipt as failed (`isError`) based on this prefix:
@@ -1920,11 +1939,11 @@ export function readMemberTasksFromDisk(
 
 	if (section === "ready") {
 		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]");
-		return withDiagnostics(wfReady || formatDiskReadyQueue(stewardRoot, delegated));
+		return withDiagnostics(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated)));
 	}
 	if (section === "decisions") {
 		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]");
-		return withDiagnostics(wfDec || formatDiskDecisionsQueue(stewardRoot, delegated));
+		return withDiagnostics(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated)));
 	}
 
 	const formatDiskInlinePlan = (raw: unknown): string => {
