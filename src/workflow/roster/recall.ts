@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, relative } from "node:path";
 import { withStateLock } from "../../project/lock.js";
-import { assertSafeName, memberSessionFile, reportFile, reportFileIfInside } from "../../project/paths.js";
+import { assertSafeName, reportFile, reportFileIfInside } from "../../project/paths.js";
 import { authorize, locate } from "../../team/authz.js";
 import { childDepartments, departmentBy, departmentOf, membersOf } from "../../team/department.js";
 import {
@@ -10,6 +10,7 @@ import {
 	expireRecalls,
 	fireMembers,
 	loadTeam,
+	normalizeMemberSessionFile,
 	RECALL_WINDOW_MS,
 	readDepartmentBoardResult,
 	recallsOf,
@@ -1077,10 +1078,10 @@ export async function suspendDepartmentForHost(
  *
  * An `apply` error abandons the whole call (nothing written inside the lock); memory is not synced outside it; **only** synchronous code may run inside the lock.
  */
-function commitRecall(host: RuntimeHost, apply: (disk: Team) => void): void {
+function commitRecall(host: RuntimeHost, apply: (disk: Team) => void, warnings?: string[]): void {
 	const paths = host.paths;
 	const next = withStateLock(paths, () => {
-		const disk = loadTeam(paths);
+		const disk = loadTeam(paths, warnings);
 		apply(disk);
 		return disk;
 	});
@@ -1110,6 +1111,7 @@ export async function recallForHost(
 	const revivedDepartments: string[] = [];
 	const recallStartedAt = Date.now();
 	let beforeBindings = new Map<string, string>();
+	const warnings: string[] = [];
 	try {
 		commitRecall(host, (disk) => {
 			// Overdue cleanup, budget check, putting members back, session-file recompute and persisting are all done inside the same lock against the same latest roster:
@@ -1166,18 +1168,19 @@ export async function recallForHost(
 				const dept = member.department ? departmentBy(disk, member.department) : undefined;
 				if (dept?.autoReleasePending) delete dept.autoReleasePending;
 			}
-			// The restore turn and the post-restart load must use the same session file: `restoreMember()` inherits the sessionFile from the recall entry at fire time
-			// as-is (old flat layout), while a restart goes through `loadTeam()` → `normalizeSessionFiles()` and recomputes affiliation from the current roster.
-			// Without recomputing here by the same rule, the history written in the restore turn lands in the old flat file while a restart points to the split directory.
-			// It must apply to disk (the copy about to be written), otherwise session-file affiliation is wrong after a restart.
+			// The restore turn and the post-restart load must use the same session file: apply the same normalization
+			// (including legacy `sessions/...` adoption, ambiguous/escape refusal and the fail-closed unavailable marker)
+			// to the copy about to be written, otherwise a legacy recall snapshot points at a fresh empty canonical file
+			// while its old transcript stays orphaned.
 			for (const member of restored) {
-				member.sessionFile = memberSessionFile(paths, disk, member.name, member.generation ?? 1, member.sessionFile || undefined);
+				normalizeMemberSessionFile(disk, paths, member, { warnings });
 			}
 			saveTeamNow(paths, disk);
-		});
+		}, warnings);
 	} catch (error) {
 		return { ok: false, message: (error as Error).message };
 	}
+	for (const warning of warnings) host.onWarning(warning);
 	if (failure) return { ok: false, message: failure };
 	// For whole-department recall of a department just restored, restore the original department board from the pause snapshot (before wire / broadcastMemberContexts, so members see it immediately).
 	for (const name of revivedDepartments) {

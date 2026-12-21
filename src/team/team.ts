@@ -615,48 +615,70 @@ export function normalizeSessionFiles(team: Team, paths: StewardPaths, warnings?
 	for (const entry of team.recalls ?? []) noteClaimant(entry.name, entry.member.sessionFile);
 
 	for (const member of Object.values(team.members)) {
-		try {
-			const generation = member.generation ?? 1;
-			const recorded = member.sessionFile || undefined;
-			const recordedDir = recordedMemberDirName(recorded);
-			const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
-			// Legacy `sessions/...` records: adopt the file into the per-member directory before the roster path is rewritten,
-			// otherwise the upgrade silently points the member at a fresh empty `members/<dir>/session.jsonl` and the old
-			// history becomes an orphan. Adoption only copies a provably owned file, never overwrites and never deletes.
-			const legacy = legacySessionRecord(paths, team, member.name, generation, recorded);
-			if (legacy.kind === "ambiguous" || legacy.kind === "unsafe") {
-				warnings?.push(
-					`roster member "${member.name}": legacy session ${legacy.path} was not migrated (${legacy.kind === "ambiguous" ? "ownership is not provable: another member can claim the same flat file" : "the path resolves outside the team's sessions directory"}); the original file is left untouched`,
-				);
-			}
-			const canonical = memberSessionFile(
-				paths,
-				team,
-				member.name,
-				generation,
-				legacy.kind === "legacy" || contested ? undefined : recorded,
-				warnings,
-				member.codename,
-				{ department: member.department, role: member.role },
-			);
-			if (legacy.kind === "legacy") migrateLegacySession(member.name, legacy.path, canonical, warnings);
-			member.sessionFile = canonical;
-			// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
-			if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;
-		} catch (error) {
-			//  One member's unusable path (e.g. the whole `sessions` root is an outside symlink) must not make the roster unloadable: everything else loads,
-			//  this member is marked unavailable (empty path, so no later call can derive a plausible-looking one from it) and the reason is reported.
-			//  The member stays in the roster on purpose: dropping it would silently remove a teammate from the team because of a filesystem problem.
-			member.sessionFile = "";
-			member.sessionFileUnavailable = (error as Error).message;
-			notifyWarning(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
-		}
+		const recordedDir = recordedMemberDirName(member.sessionFile || undefined);
+		const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
+		normalizeMemberSessionFile(team, paths, member, { contested, warnings });
 	}
 	for (const entry of team.recalls ?? []) {
 		const recordedDir = recordedMemberDirName(entry.member.sessionFile);
-		if (recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1) {
-			entry.member.sessionFile = "";
+		const contested = Boolean(recordedDir && (recordedClaimants.get(recordedDir)?.size ?? 0) > 1);
+		normalizeMemberSessionFile(team, paths, entry.member, { contested, warnings });
+	}
+}
+
+/**
+ * Normalize one roster record's recorded `sessionFile` against `team`: adopt an existing legacy `sessions/...` transcript
+ * into the canonical `members/<dir>/session.jsonl` (copy only, never overwrite/move/delete), recompute the path for
+ * legacy/contested/escaping records, and clear a recovered `sessionFileUnavailable` marker.
+ *
+ * Shared by active members, recall snapshots (on load) and the recall restore path so a recalled legacy member keeps its
+ * history instead of landing on an empty canonical session while the old transcript is orphaned. Missing or refused
+ * legacy sources leave the original file untouched and fall back to the canonical path (ambiguous/unsafe/conflicting
+ * cases are reported through `warnings`); an unusable path never throws out — the record is marked
+ * `sessionFileUnavailable` (empty `sessionFile`, fail-closed at dispatch) instead of making the whole roster unloadable.
+ */
+export function normalizeMemberSessionFile(
+	team: Team,
+	paths: StewardPaths,
+	member: Member,
+	options: { contested?: boolean; warnings?: string[] } = {},
+): string {
+	const { contested = false, warnings } = options;
+	try {
+		const generation = member.generation ?? 1;
+		const recorded = member.sessionFile || undefined;
+		// Legacy `sessions/...` records: adopt the file into the per-member directory before the roster path is rewritten,
+		// otherwise the upgrade silently points the member at a fresh empty `members/<dir>/session.jsonl` and the old
+		// history becomes an orphan. Adoption only copies a provably owned file, never overwrites and never deletes.
+		const legacy = legacySessionRecord(paths, team, member.name, generation, recorded);
+		if (legacy.kind === "ambiguous" || legacy.kind === "unsafe") {
+			warnings?.push(
+				`roster member "${member.name}": legacy session ${legacy.path} was not migrated (${legacy.kind === "ambiguous" ? "ownership is not provable: another member can claim the same flat file" : "the path resolves outside the team's sessions directory"}); the original file is left untouched`,
+			);
 		}
+		const canonical = memberSessionFile(
+			paths,
+			team,
+			member.name,
+			generation,
+			legacy.kind === "legacy" || contested ? undefined : recorded,
+			warnings,
+			member.codename,
+			{ department: member.department, role: member.role },
+		);
+		if (legacy.kind === "legacy") migrateLegacySession(member.name, legacy.path, canonical, warnings);
+		member.sessionFile = canonical;
+		// A usable path clears the marker: a repaired sessions root must restore the member without a manual roster edit.
+		if (member.sessionFileUnavailable) delete member.sessionFileUnavailable;
+		return canonical;
+	} catch (error) {
+		//  One member's unusable path (e.g. the whole `sessions` root is an outside symlink) must not make the roster unloadable: everything else loads,
+		//  this member is marked unavailable (empty path, so no later call can derive a plausible-looking one from it) and the reason is reported.
+		//  The member stays in the roster on purpose: dropping it would silently remove a teammate from the team because of a filesystem problem.
+		member.sessionFile = "";
+		member.sessionFileUnavailable = (error as Error).message;
+		notifyWarning(warnings, `roster member "${member.name}": sessionFile marked unavailable (${member.sessionFileUnavailable}); the rest of the roster still loads`);
+		return "";
 	}
 }
 
