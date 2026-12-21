@@ -618,6 +618,7 @@ const NO_OP_VERIFICATION_FLAGS = new Set([
 	"--list",
 	"--listtests",
 	"--collect-only",
+	"--co",
 	"--showconfig",
 	"--listfilesonly",
 	"--listfiles",
@@ -630,6 +631,43 @@ const NO_OP_VERIFICATION_FLAGS = new Set([
 
 const BIOME_NO_OP_SUBCOMMANDS = new Set(["rage", "explain", "version", "inspect"]);
 
+/**
+ * Tools whose short `-v` flag is a version print-and-exit, not verbose output.
+ * Deliberately a whitelist: tools such as pytest/mypy/ruff/jest use `-v` for verbose output and must stay trusted.
+ */
+const NO_OP_VERSION_SHORT_FLAG_TOOLS = new Set(["tsc", "vitest", "tsx", "pnpm", "npm", "npx", "yarn", "bun", "bunx", "node", "eslint"]);
+const PACKAGE_MANAGER_HEADS = new Set(["pnpm", "npm", "yarn", "bun"]);
+const PACKAGE_MANAGER_EXEC_SUBCOMMANDS = new Set(["exec", "dlx", "x"]);
+const PACKAGE_MANAGER_RUN_SUBCOMMANDS = new Set(["run", "run-script"]);
+const PACKAGE_MANAGER_VALUE_OPTIONS = new Set(["-C", "--dir", "--filter", "-F", "--workspace", "-w", "--prefix"]);
+const NPX_VALUE_OPTIONS = new Set(["-p", "--package", "-c", "--call", "--node-options"]);
+const KNOWN_TOOL_HEADS = new Set([
+	...NO_OP_VERSION_SHORT_FLAG_TOOLS,
+	"jest",
+	"biome",
+	"oxlint",
+	"playwright",
+	"cypress",
+	"pytest",
+	"mypy",
+	"ruff",
+	"flake8",
+	"phpunit",
+	"cargo",
+	"go",
+	"make",
+	"just",
+	"python",
+	"python3",
+	"deno",
+	"gradle",
+	"gradlew",
+	"mvn",
+	"dotnet",
+]);
+const VITEST_MODE_TOKENS = new Set(["run", "watch", "bench", "typecheck", "related", "dev"]);
+const VITEST_MODE_FLAGS = new Set(["--run", "--watch", "--typecheck", "--benchmark", "--related"]);
+
 /** True when a shell word is an explicit no-op/self-description flag rather than verification work. */
 function isNoOpVerificationFlag(token: string): boolean {
 	if (token === "-h" || token === "-V") return true;
@@ -638,8 +676,125 @@ function isNoOpVerificationFlag(token: string): boolean {
 	return NO_OP_VERIFICATION_FLAGS.has(name);
 }
 
+function shortVersionFlagIndex(tokens: readonly string[]): number {
+	for (let i = 0; i < tokens.length; i += 1) {
+		const token = tokens[i]!;
+		if (VERIFICATION_FILTER_VALUE_OPTIONS.has(token)) {
+			i += 1;
+			continue;
+		}
+		if (token === "-v") return i;
+	}
+	return -1;
+}
+
+interface EffectiveVerificationTool {
+	tool: string;
+	args: string[];
+	script: boolean;
+	unwrapped: boolean;
+}
+
+function skipLeadingOptions(
+	tokens: readonly string[],
+	start: number,
+	valueOptions: ReadonlySet<string>,
+): number {
+	let index = start;
+	while (index < tokens.length) {
+		const token = tokens[index]!;
+		if (token === "--") return index + 1;
+		if (!token.startsWith("-") || token === "-") return index;
+		const eq = token.indexOf("=");
+		const name = eq >= 0 ? token.slice(0, eq) : token;
+		index += 1;
+		if (eq < 0 && valueOptions.has(name) && index < tokens.length) index += 1;
+	}
+	return index;
+}
+
+function unwrapPackageManager(base: string, args: readonly string[]): EffectiveVerificationTool {
+	const subIndex = skipLeadingOptions(args, 0, PACKAGE_MANAGER_VALUE_OPTIONS);
+	const sub = args[subIndex];
+	if (!sub) return { tool: base, args: [...args], script: false, unwrapped: false };
+	if (PACKAGE_MANAGER_EXEC_SUBCOMMANDS.has(sub)) {
+		const toolIndex = skipLeadingOptions(args, subIndex + 1, PACKAGE_MANAGER_VALUE_OPTIONS);
+		const tool = args[toolIndex];
+		if (!tool) return { tool: base, args: [...args], script: false, unwrapped: false };
+		return {
+			tool: commandBasename(tool, { stripExe: true }).toLowerCase(),
+			args: args.slice(toolIndex + 1),
+			script: false,
+			unwrapped: true,
+		};
+	}
+	if (PACKAGE_MANAGER_RUN_SUBCOMMANDS.has(sub)) {
+		return { tool: base, args: args.slice(subIndex + 1), script: true, unwrapped: false };
+	}
+	const subBase = commandBasename(sub, { stripExe: true }).toLowerCase();
+	if (KNOWN_TOOL_HEADS.has(subBase)) {
+		return { tool: subBase, args: args.slice(subIndex + 1), script: false, unwrapped: true };
+	}
+	// A non-tool subcommand is a package script (e.g. `pnpm test -v`): `-v` belongs to the script, not the manager.
+	return { tool: base, args: args.slice(subIndex + 1), script: true, unwrapped: false };
+}
+
+function unwrapNpx(base: string, args: readonly string[]): EffectiveVerificationTool {
+	const toolIndex = skipLeadingOptions(args, 0, NPX_VALUE_OPTIONS);
+	const tool = args[toolIndex];
+	if (!tool) return { tool: base, args: [...args], script: false, unwrapped: false };
+	return {
+		tool: commandBasename(tool, { stripExe: true }).toLowerCase(),
+		args: args.slice(toolIndex + 1),
+		script: false,
+		unwrapped: true,
+	};
+}
+
+function unwrapEffectiveTool(tool: string, args: readonly string[]): EffectiveVerificationTool {
+	if (PACKAGE_MANAGER_HEADS.has(tool)) return unwrapPackageManager(tool, args);
+	if (tool === "npx" || tool === "bunx") return unwrapNpx(tool, args);
+	return { tool, args: [...args], script: false, unwrapped: false };
+}
+
+function hasNoOpShortVersionFlag(words: readonly VerificationShellWord[], depth: number): boolean {
+	const resolved = resolveVerificationHead(words, depth);
+	if (!resolved || "checked" in resolved || resolved.head.dynamic) return false;
+	let tool = commandBasename(resolved.head.value, { stripExe: true }).toLowerCase();
+	let args = resolved.rest.map((word) => word.value);
+	for (let guard = 0; guard < 4; guard += 1) {
+		const unwrapped = unwrapEffectiveTool(tool, args);
+		if (unwrapped.script) return false;
+		if (!unwrapped.unwrapped) break;
+		tool = unwrapped.tool;
+		args = unwrapped.args;
+	}
+	const flagIndex = shortVersionFlagIndex(args);
+	if (flagIndex < 0) return false;
+	if (tool === "vitest") {
+		for (let i = 0; i < flagIndex; i += 1) {
+			const token = args[i]!;
+			if (VERIFICATION_FILTER_VALUE_OPTIONS.has(token)) {
+				i += 1;
+				continue;
+			}
+			if (VITEST_MODE_TOKENS.has(token) || VITEST_MODE_FLAGS.has(token)) return false;
+		}
+		return true;
+	}
+	if (tool === "node" || tool === "tsx") {
+		for (let i = 0; i < flagIndex; i += 1) {
+			const token = args[i]!;
+			if (token === "--") return false;
+			if (!token.startsWith("-") || token === "-") return false;
+		}
+		return true;
+	}
+	return NO_OP_VERSION_SHORT_FLAG_TOOLS.has(tool);
+}
+
 /** Reject help/version/list-only invocations that can never be a meaningful verification PASS. */
-function hasNoOpVerificationWords(words: readonly VerificationShellWord[]): boolean {
+function hasNoOpVerificationWords(words: readonly VerificationShellWord[], depth: number): boolean {
 	const tokens = words.map((word) => word.value);
 	for (let i = 0; i < tokens.length; i += 1) {
 		const token = tokens[i]!;
@@ -679,11 +834,11 @@ function hasNoOpVerificationWords(words: readonly VerificationShellWord[]): bool
 		}
 		if (tokens[j] === "list") return true;
 	}
-	return false;
+	return hasNoOpShortVersionFlag(words, depth);
 }
 
 function isTrustedCommandWords(words: readonly VerificationShellWord[], depth: number): boolean {
-	if (hasNoOpVerificationWords(words)) return false;
+	if (hasNoOpVerificationWords(words, depth)) return false;
 	const resolved = resolveVerificationHead(words, depth);
 	if (!resolved) return true;
 	if ("checked" in resolved) return resolved.checked;
@@ -755,6 +910,7 @@ export function isTrustworthyVerificationCommand(raw: string): boolean {
  * True when `command` is a recognized verification command (or matches an explicitly declared acceptance check).
  */
 export function isRecognizedVerificationCommand(raw: string, declaredChecks?: readonly string[]): boolean {
+	if (!isTrustworthyVerificationCommand(raw)) return false;
 	const norm = normalizeVerificationCommand(raw);
 	if (!norm) return false;
 	if (declaredChecks && declaredChecks.some((c) => normalizeVerificationCommand(c) === norm)) {
