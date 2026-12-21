@@ -32,6 +32,7 @@ import {
 	parseRoleTools,
 	registrationTitles,
 	roleRowOf,
+	stripComments,
 	teamStatePathHits,
 	toolSetDiff,
 } from "./check-docs-lib.mjs";
@@ -1533,6 +1534,9 @@ check("Repository: conflict-marker gate self-test (a synthetic git repo hits wor
  * `++`/`--` are postfix expression ends (`count++ / 2` is division), while a single binary/unary `+`/`-` still leaves
  * the operand slot open (`prefix + /x"y/` starts a regex); identifiers (non-keywords), `)`, `]`, digits and quotes
  * likewise end an expression and stay division.
+ * `text` must be the comment-blanked view of the source (same indexes), otherwise a comment right before the `/`
+ * (a block or line comment preceding `/["']/`) leaks its last character into the lookback and makes the matcher
+ * read a division, desynchronising every later string/template frame (fail-open).
  */
 const REGEX_START_PUNCTUATION = new Set(["(", "=", ",", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
 const REGEX_START_KEYWORDS = ["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await", "new"];
@@ -1598,6 +1602,8 @@ const regexCanStartAt = (text, index) => {
 const stringLiteralsOf = (text) => {
 	const literals = [];
 	const broken = [];
+	// Comments blanked to spaces with identical indexes: regex-start lookback must read code tokens only, never comment text.
+	const codeText = stripComments(text);
 	/** `code` frames carry the brace depth of an ongoing `${...}` interpolation; the root code frame has depth 0. */
 	const stack = [{ kind: "code", braces: 0, start: 0, parens: [] }];
 	let index = 0;
@@ -1630,7 +1636,7 @@ const stringLiteralsOf = (text) => {
 				index += 1;
 				continue;
 			}
-			if (char === "/" && (top.afterControlClose || regexCanStartAt(text, index))) {
+			if (char === "/" && (top.afterControlClose || regexCanStartAt(codeText, index))) {
 				top.afterControlClose = false;
 				stack.push({ kind: "regex", start: index, cls: false });
 				index += 1;
