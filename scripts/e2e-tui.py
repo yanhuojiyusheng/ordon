@@ -130,10 +130,10 @@ HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
 APPROVE_HIRE = ("同意雇佣", "Approve hire")
 # boss codename shown by the cost view (`BOSS_CODENAME` in `src/tui/cost/render.ts`): zh front desk / en front desk.
 BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
-# `/steward cost` title row: `Steward Cost & Efficiency` / `Steward 成本与效能`, matched at runtime while waiting for the view to paint.
+# `/steward cost` title row: `Steward Cost & Efficiency` (en) or its localized zh title, matched at runtime while waiting for the view to paint.
 COST_VIEW_TITLE = re.compile(r"Steward (Cost|成本)")
 # `/steward switch` dispatch confirmation from `src/extension/steward.ts`:
-# en `Delivered to <who> (taskId=<id>); the report will come back when done`, zh `已送给 <who>（taskId=<id>），完工后报告会回来`.
+# en `Delivered to <who> (taskId=<id>); the report will come back when done`, plus the localized zh variant interpolated below.
 DELIVERED_NOTICE_PREFIX = {
     "en": "Delivered to {who} (taskId=",
     "zh": "已送给 {who}（taskId=",
