@@ -130,6 +130,8 @@ HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
 APPROVE_HIRE = ("同意雇佣", "Approve hire")
 # boss codename shown by the cost view (`BOSS_CODENAME` in `src/tui/cost/render.ts`): zh front desk / en front desk.
 BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
+# `/steward cost` title row: `Steward Cost & Efficiency` / `Steward 成本与效能`, matched at runtime while waiting for the view to paint.
+COST_VIEW_TITLE = re.compile(r"Steward (Cost|成本)")
 # `/steward switch` dispatch confirmation from `src/extension/steward.ts`:
 # en `Delivered to <who> (taskId=<id>); the report will come back when done`, zh `已送给 <who>（taskId=<id>），完工后报告会回来`.
 DELIVERED_NOTICE_PREFIX = {
@@ -183,6 +185,60 @@ def delivered_notice_prefix(codename: str, lang: str | None = None) -> str:
 def delivered_notice_seen(text: str, codename: str, lang: str | None = None) -> bool:
     """Whether `text` carries the production `/steward switch` assignment notice for `codename`."""
     return delivered_notice_prefix(codename, lang) in text
+
+
+# ── production copy read from source (keeps `--selfcheck` offline and honest) ──────────────────
+# selfcheck must assert against the strings the TUI really renders. The two TS sources are parsed directly instead of
+# importing build output, so `--selfcheck` stays offline/pre-build while a hand-written fixture can no longer rot into
+# a false green (it did: the obsolete title fixture only ever existed in the test, not in production).
+COST_RENDER_SOURCE = "src/tui/cost/render.ts"
+VIEW_TEXT_SOURCE = "src/tui/view/text.ts"
+
+
+def production_source(rel_path: str) -> str:
+    with open(os.path.join(REPO, rel_path), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def production_bi_after(rel_path: str, anchor: str) -> tuple[str, str] | None:
+    """First `bi(\"<en>\", \"<zh>\")` literal after `anchor` in a TS source; None when the shape moved."""
+    source = production_source(rel_path)
+    at = source.find(anchor)
+    if at < 0:
+        return None
+    match = re.search(r'bi\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)', source[at:])
+    return (match.group(1), match.group(2)) if match else None
+
+
+def production_text_entry(key: str) -> tuple[str, str] | None:
+    """The `{ en: \"<en>\", zh: \"<zh>\" }` literal of a `TXT` entry in `src/tui/view/text.ts`."""
+    match = re.search(
+        rf'\b{re.escape(key)}:\s*\{{\s*en:\s*"((?:[^"\\]|\\.)*)"\s*,\s*zh:\s*"((?:[^"\\]|\\.)*)"\s*\}}',
+        production_source(VIEW_TEXT_SOURCE),
+    )
+    return (match.group(1), match.group(2)) if match else None
+
+
+def production_cost_badge_template() -> str | None:
+    """The `const badge = `...`` template rendered next to the cost view title; None when the shape moved."""
+    match = re.search(r"const badge = `([^`]*)`;", production_source(COST_RENDER_SOURCE))
+    return match.group(1) if match else None
+
+
+def production_view_thinking_hint(lang: str = "en") -> str | None:
+    """`TXT.boss.thinkingHint` for `lang`, i.e. the hint the view panel paints while boss is running."""
+    pair = production_text_entry("thinkingHint")
+    if not pair:
+        return None
+    return pair[1] if lang == "zh" else pair[0]
+
+
+def normal_driver_frame() -> str:
+    """Fake tmux frame for the driver-layer checks; the busy row uses the production thinking hint."""
+    return (
+        "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
+        f"● boss · {production_view_thinking_hint('en') or ''}\n"
+    )
 
 
 def esc_hint_of(text: str) -> str:
@@ -357,7 +413,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
         cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
         cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+[\d.]+[kMB]?\s+tok")
-        cost_title = re.compile(r"Steward (Cost|成本)")
+        cost_title = COST_VIEW_TITLE
         started = time.time()
         deadline = started + 60
         while time.time() < deadline:
@@ -1899,19 +1955,36 @@ def selfcheck() -> int:
             and not delivered_notice_seen("已送给 Quinn (taskId=t-member)", "Quinn", "zh"),
             f"en={delivered_notice_seen(en_notice, 'Quinn', 'en')} zh={delivered_notice_seen(zh_notice, 'Quinn', 'zh')}",
         )
-        # English literals of `/steward view` and `/steward cost` (`src/tui/view/text.ts` / `src/tui/cost/render.ts`):
-        # beyond the two status-bar/label assertions above, this pins the en key lines e2e relies on so they do not drift.
-        en_cost_view = " Steward Cost & Token Analysis   $0.0000 · 0 tok · cache 0%"
-        en_view = "● boss · thinking… · esc interrupt"
+        # `/steward cost` / `/steward view` copy is derived from the production sources (`src/tui/cost/render.ts` /
+        # `src/tui/view/text.ts`) instead of a hand-written fixture, so a production copy drift that breaks the runtime
+        # matcher (`COST_VIEW_TITLE`) or removes a `TXT` entry turns this red instead of staying falsely green.
+        cost_title_pair = production_bi_after(COST_RENDER_SOURCE, "const title =")
+        cost_badge = production_cost_badge_template()
         expect(
-            "the cost view en title row is detectable",
-            "Steward Cost & Token Analysis" in en_cost_view and "Steward 成本与 Token 追踪分析" not in en_cost_view,
-            en_cost_view,
+            "the cost view title row is derived from production and matches the runtime regex",
+            bool(cost_title_pair)
+            and bool(COST_VIEW_TITLE.search(cost_title_pair[0]))
+            and bool(COST_VIEW_TITLE.search(cost_title_pair[1]))
+            and cost_title_pair[0].strip() != cost_title_pair[1].strip()
+            and bool(cost_badge)
+            and " tok · " in cost_badge,
+            f"title={cost_title_pair!r} badge={cost_badge!r}",
         )
+        thinking_hint_pair = production_text_entry("thinkingHint")
+        thinking_pair = production_text_entry("thinking")
+        en_thinking_hint = production_view_thinking_hint("en")
         expect(
-            "the view panel en key row is detectable",
-            "thinking…" in en_view and "正在思考" not in en_view,
-            en_view,
+            "the view panel thinking indicator copy is derived from production in both languages",
+            bool(thinking_hint_pair)
+            and bool(thinking_pair)
+            and bool(thinking_hint_pair[0])
+            and bool(thinking_hint_pair[1])
+            and thinking_hint_pair[0] != thinking_hint_pair[1]
+            and "{icon}" in thinking_pair[0]
+            and "{dur}" in thinking_pair[0]
+            and bool(en_thinking_hint)
+            and f"● boss · {en_thinking_hint}\n" in normal_driver_frame(),
+            f"hint={thinking_hint_pair!r} thinking={thinking_pair!r}",
         )
 
         # 5) The filler line is measured against the real format at src/tui/ui.ts:471-514: `left + " " + "─"*fill + " " + right + " ─"`,
@@ -2565,10 +2638,7 @@ def driver_layer_checks(expect, work: str) -> None:
             "exit 0\n"
         )
     os.chmod(fake_tmux, 0o755)
-    normal_frame = (
-        "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
-        "● boss · thinking…\n"
-    )
+    normal_frame = normal_driver_frame()
     stale_dialog = (
         "── steward · talking to boss [1/3] · 0 members · 0 running ──── esc interrupt ─\n"
         "● Hire approval · hire-test\n"

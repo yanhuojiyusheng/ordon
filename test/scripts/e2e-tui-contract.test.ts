@@ -126,6 +126,12 @@ describe("e2e-tui.py v3 workflow contract", () => {
 		expect(output).toContain(
 			"the first assignment skips self-built root tasks and takes the v3 create_wf member dispatch",
 		);
+		expect(output).toContain(
+			"the cost view title row is derived from production and matches the runtime regex",
+		);
+		expect(output).toContain(
+			"the view panel thinking indicator copy is derived from production in both languages",
+		);
 		expect(output).toMatch(/70\/70 checks passed/);
 	});
 });
