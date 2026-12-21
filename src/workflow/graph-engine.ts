@@ -1077,12 +1077,25 @@ function archiveWorkflow(
 			markDirty();
 		}
 	});
-	// Clean up per-workflow merge/verification artifacts once the workflow is durably archived.
+	// Clean up per-workflow merge/verification artifacts (including prior rounds & steps) once durably archived.
 	clearPendingWorktreeMergeMarker(host.paths, wf.id);
-	clearTaskVerification(host.paths, wf.id);
-	if (wf.worktreeId && wf.worktreeId !== wf.id) {
+	const verIdsToClear = new Set<string>([wf.id]);
+	if (wf.worktreeId) {
 		clearPendingWorktreeMergeMarker(host.paths, wf.worktreeId);
-		clearTaskVerification(host.paths, wf.worktreeId);
+		verIdsToClear.add(wf.worktreeId);
+	}
+	for (const n of Object.values(wf.nodes)) {
+		if (n.taskId) verIdsToClear.add(n.taskId);
+		for (const hid of n.historyTaskIds ?? []) verIdsToClear.add(hid);
+	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.taskId) verIdsToClear.add(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) verIdsToClear.add(hid);
+		}
+	}
+	for (const vid of verIdsToClear) {
+		clearTaskVerification(host.paths, vid);
 	}
 }
 

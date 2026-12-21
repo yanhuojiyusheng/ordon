@@ -32,6 +32,7 @@ import {
 } from "../workflow/task-deps.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
+import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -570,6 +571,24 @@ export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWork
 	}
 }
 
+function resolveDiskWorktreePath(stewardRoot: string, wtId: string | undefined): string | undefined {
+	if (!wtId) return undefined;
+	const safeSlug = wtId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+	const indexFile = safeSlug ? join(stewardRoot, "worktree-index", `${safeSlug}.json`) : "";
+	if (indexFile && existsSync(indexFile)) {
+		try {
+			const rec = JSON.parse(readFileSync(indexFile, "utf8")) as { path?: unknown };
+			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
+				return rec.path;
+			}
+		} catch {
+			// Fall back to canonical team worktree directory below.
+		}
+	}
+	const fallback = join(stewardRoot, "worktrees", wtId);
+	return existsSync(fallback) ? fallback : undefined;
+}
+
 function formatDiskWorkflowDetail(
 	wf: GraphWorkflowRecord,
 	memberName: string,
@@ -586,6 +605,9 @@ function formatDiskWorkflowDetail(
 		const n = wf.nodes[id];
 		if (!n || (!n.outputSummary && !n.outputPath && !n.blockReason)) continue;
 		lines.push(`  [${id}] ${n.blockReason ? `BLOCKED: ${n.blockReason}` : n.outputSummary ?? ""}${n.outputPath ? ` (${n.outputPath})` : ""}`);
+	}
+	if (wf.roundsHistory?.length) {
+		lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
 	}
 	if (wf.notes && typeof wf.notes === "object") {
 		const noteBlocks: string[] = [];
@@ -606,6 +628,12 @@ function formatDiskWorkflowDetail(
 		if (n.taskId) verificationIds.add(n.taskId);
 		for (const hid of n.historyTaskIds ?? []) verificationIds.add(hid);
 	}
+	for (const round of wf.roundsHistory ?? []) {
+		for (const ns of round.nodeSummary) {
+			if (ns.taskId) verificationIds.add(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) verificationIds.add(hid);
+		}
+	}
 	const verEntries: Array<
 		NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]
 	> = [];
@@ -624,7 +652,12 @@ function formatDiskWorkflowDetail(
 		}
 	}
 	if (verEntries.length > 0) {
-		const verBlock = formatVerificationBlock({ entries: verEntries });
+		const wtPath = resolveDiskWorktreePath(stewardRoot, wf.worktreeId ?? wf.id);
+		const liveFp = wtPath ? computeWorktreeContentFingerprint(wtPath) : undefined;
+		const verBlock = formatVerificationBlock({
+			entries: verEntries,
+			...(liveFp ? { liveFingerprint: liveFp } : {}),
+		});
 		if (verBlock) lines.push("", verBlock);
 	}
 	return lines.join("\n");

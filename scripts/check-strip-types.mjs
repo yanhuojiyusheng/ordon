@@ -14,6 +14,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/i18n/index.ts",
 	"src/project/atomic-file.ts",
 	"src/project/crash-log.ts",
+	"src/project/git-env.ts",
 	"src/project/lock.ts",
 	"src/rack/bounded-close.ts",
 	"src/rack/guard/cross-worktree-guard.ts",
@@ -70,6 +71,7 @@ export const STRIP_TYPES_MODULES = [
 	"src/workflow/task-plan.ts",
 	"src/workflow/verification.ts",
 	"src/workflow/wait-barrier.ts",
+	"src/workflow/worktree-fingerprint.ts",
 	"src/rack/rack.ts",
 ];
 

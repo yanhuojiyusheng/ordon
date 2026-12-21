@@ -19,11 +19,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.ts";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
+import { recordTaskVerification, verificationFileOf } from "../../src/workflow/verification-store.ts";
+import { computeWorktreeContentFingerprint } from "../../src/workflow/worktree-fingerprint.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -758,12 +761,33 @@ describe("unified v3 workflow engine E2E", () => {
 		expect(bgViaWf.task?.taskId).toBe(wfId);
 		await waitFor(() => !h.rt.bgTasks.hasRunning("boss"), 10_000, "bgViaWf finished");
 
+		const r1Fp = computeWorktreeContentFingerprint(wtPath);
+		expect(r1Fp).toBeTruthy();
+		recordTaskVerification(h.paths, step2Id, {
+			command: "npx vitest run test/a.test.ts",
+			relCwd: ".",
+			fingerprint: r1Fp!,
+			ok: true,
+			exitCode: 0,
+			durationMs: 42,
+			source: "worker",
+			actor: "w1",
+			at: Date.now(),
+		});
+
 		const detailBeforeRework = h.rt.getWfText("boss", { wfId });
 		expect(detailBeforeRework).toContain("[WORKFLOW NOTES]");
 		expect(detailBeforeRework).toContain("Round 2 focus: add edge-case comment");
 		expect(detailBeforeRework).toContain("Keep API backwards-compatible");
 		expect(detailBeforeRework).toContain("[Verification]");
-		expect(detailBeforeRework).toContain("node scripts/check-smoke.mjs");
+		expect(detailBeforeRework).toMatch(/node scripts\/check-smoke\.mjs\s+PASS/);
+		expect(detailBeforeRework).toMatch(/npx vitest run test\/a\.test\.ts\s+PASS/);
+
+		// Disk-side Rack get_wf({ wfId }) must mirror host [Verification] (fresh while worktree matches fingerprint).
+		const diskBeforeRework = readMemberTasksFromDisk(h.paths.root, "w1", "worker", wfId, 1);
+		expect(diskBeforeRework).toContain("[Verification]");
+		expect(diskBeforeRework).toMatch(/node scripts\/check-smoke\.mjs\s+PASS/);
+		expect(diskBeforeRework).toMatch(/npx vitest run test\/a\.test\.ts\s+PASS/);
 
 		const inspected = h.rt.inspectWorktree(wfId);
 		expect(inspected.ok).toBe(true);
@@ -789,10 +813,24 @@ describe("unified v3 workflow engine E2E", () => {
 		});
 		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement", 10_000, "round 2 settled");
 
-		// 8) finish_wf(merge: true) archives the workflow and auto-cleans workflow notes!
+		// After Round 2 modifies a.ts, both host and disk-side get_wf({ wfId }) must retain Round 1 roundsHistory
+		// verification entries AND mark them STALE against the live worktree fingerprint.
+		const hostAfterRound2 = h.rt.getWfText("boss", { wfId });
+		const diskAfterRound2 = readMemberTasksFromDisk(h.paths.root, "w1", "worker", wfId, 1);
+		for (const view of [hostAfterRound2, diskAfterRound2]) {
+			expect(view).toContain("Previous rounds: #1 (awaiting_settlement)");
+			expect(view).toMatch(/node scripts\/check-smoke\.mjs\s+STALE/);
+			expect(view).toMatch(/npx vitest run test\/a\.test\.ts\s+STALE/);
+		}
+		expect(existsSync(verificationFileOf(h.paths.root, wfId))).toBe(true);
+		expect(existsSync(verificationFileOf(h.paths.root, step2Id))).toBe(true);
+
+		// 8) finish_wf(merge: true) archives the workflow and auto-cleans workflow notes + verification files!
 		const fin = await h.rt.finishWf("boss", { wfId, merge: true });
 		expect(fin.ok, fin.message).toBe(true);
 		expect(readWorkflowLedger(h.paths).workflows[wfId]).toBeUndefined();
+		expect(existsSync(verificationFileOf(h.paths.root, wfId))).toBe(false);
+		expect(existsSync(verificationFileOf(h.paths.root, step2Id))).toBe(false);
 		const ctxAfterFinish = h.rt.memberContextOf("w1")!.state;
 		expect(ctxAfterFinish).not.toContain("Round 2 focus: add edge-case comment");
 		expect(ctxAfterFinish).not.toContain("Keep API backwards-compatible");
