@@ -2860,6 +2860,10 @@ export async function finishWfForHost(
 				}
 				if (archivedSnapshot) archiveWorkflow(host, archivedSnapshot, "cancelled", { reason });
 				await triggerDownstreamWorkflows(host, hooks, entry.wfId);
+				// Cancelling a workflow must release its temporary participants (standalone members and temporary departments) exactly like
+				// the done path and the auto-cancel path do: while the workflow was open their release was deferred without a hold marker,
+				// so only this explicit release pass (after the workflow left the ledger) can settle them.
+				const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, archivedSnapshot ?? wf, actor);
 				const sweepNotes =
 					!host.stopped && !host.closing && !host.isPaused
 						? await host.sweepDeferredTemporaryReleases({ actor }).catch(() => [] as string[])
@@ -2867,7 +2871,8 @@ export async function finishWfForHost(
 				for (const poolName of workflowParticipantPools(host, archivedSnapshot ?? wf)) {
 					await host.onPoolTaskSettled(poolName).catch(() => {});
 				}
-				const tempSuffix = sweepNotes.length > 0 ? `\n${sweepNotes.join("\n")}` : "";
+				const releaseNotes = [...new Set([...tempNotes, ...sweepNotes])];
+				const tempSuffix = releaseNotes.length > 0 ? `\n${releaseNotes.join("\n")}` : "";
 				results.push({
 					wfId: entry.wfId,
 					ok: true,
