@@ -1167,6 +1167,34 @@ function resolveWordText(word: ShellWord | undefined, fallback: string, ctx: She
 	return resolveShellWord(word, ctx);
 }
 
+/** Restore raw expansion markers (`${__STEWARD_SUB_N__}` / `$VAR`) so a nested payload can be inspected again. */
+function restoreShellWordExpansions(word: ShellWord | undefined, fallback: string): string {
+	if (!word?.expanded || !word.expansions || word.expansions.length === 0) return fallback;
+	let out = "";
+	let pos = 0;
+	for (const expansion of word.expansions) {
+		if (expansion.offset < pos || expansion.offset > word.text.length) return fallback;
+		out += word.text.slice(pos, expansion.offset) + expansion.raw;
+		pos = expansion.offset;
+	}
+	out += word.text.slice(pos);
+	return out;
+}
+
+/** True when a shell segment's command head is entirely produced at run time (unknown binary). */
+function hasOpaqueDynamicShellHead(command: string): boolean {
+	const { segments } = splitShellSegments(command);
+	for (const segment of segments) {
+		for (const rawWords of tokenizeSegment(segment)) {
+			const tokens = rawWords.map((word) => word.text);
+			if (tokens.length === 0) continue;
+			const probe: { expanded: boolean } = { expanded: false };
+			if (!unwrapCommandTokens(tokens, rawWords, probe) && probe.expanded) return true;
+		}
+	}
+	return false;
+}
+
 /** Record simple `X=...` shell assignments so later segments can resolve `$X` paths. */
 function updateShellVarsFromSegment(words: readonly ShellWord[], vars: Map<string, string>, substitutions: readonly string[]): void {
 	if (words.length === 0) return;
@@ -1402,18 +1430,26 @@ function inspectShellCommand(
 				if (parsed.encodedCommand) return true;
 				if (parsed.commandString) {
 					const { word: payload } = parsed.commandString;
-					// `bash -c "$(…)"` / `bash -c '`cmd`'`: the executed text is produced at run time (the tokenizer folds the
-					// substitution out of the word), so it cannot be read statically — only literal payloads are inspected.
-					const payloadParts = parsed.commandParts ?? [parsed.commandString];
-					const expanded = payloadParts.some((part) => raw?.[part.index]?.expanded ?? false);
-					if (expanded || payload.includes("$(") || payload.includes("`")) return true;
+					// Restore folded expansion markers so the nested payload keeps its real quoting/argument shape instead of
+					// treating every `$(date)` / `$(pwd)` in an argument as an opaque command. Only a genuinely unknown command
+					// head (or a payload/body that matches the active guard) fails closed.
 					let payloadText = payload;
-					if (!parsed.commandParts) {
+					if (parsed.commandParts) {
+						payloadText = parsed.commandParts
+							.map((part) => {
+								const word = raw?.[part.index];
+								return word && word.text === part.word ? restoreShellWordExpansions(word, part.word) : part.word;
+							})
+							.join(" ");
+					} else {
+						const payloadWord = raw?.[parsed.commandString.index];
+						payloadText = restoreShellWordExpansions(payloadWord, payload);
 						const positionalArgs = parsed.commandArgs.map((arg) =>
 							resolveWordText(raw?.[arg.index], arg.word, { vars: shellVars, substitutions }),
 						);
 						payloadText = expandShellPositionals(payloadText, positionalArgs);
 					}
+					if (hasOpaqueDynamicShellHead(payloadText)) return true;
 					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
@@ -6661,6 +6697,9 @@ export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth
 					return true;
 				}
 			}
+			// The binary itself came from an expansion (`$(echo ln) -s /x node_modules`), so the literal `ln` never
+			// reaches `tokensLinkWorktreeNodeModules`; any dynamic head touching `ln`/`node_modules` must stay blocked.
+			if (words.some((word) => LN_BINARIES.has(commandBasename(word)) || isNodeModulesPath(word))) return true;
 		}
 		if (tokensLinkWorktreeNodeModules(cmd, rest)) return true;
 		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest) =>

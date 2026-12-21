@@ -7,7 +7,9 @@ import {
 	checkWorktreeToolCall,
 	containsGitStashCommand,
 	containsWorktreeDepInstallCommand,
+	containsWorktreeNodeModulesSymlinkCommand,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.ts";
 
 const cleanupDirs: string[] = [];
@@ -1490,6 +1492,50 @@ describe("worktree-guard: bash array-subscript arithmetic bypass", () => {
 				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
 				`expected safe builtin allowed: ${command}`,
 			).toBeUndefined();
+		}
+	});
+});
+
+describe("worktree-guard: shell -c payload command substitutions", () => {
+	it("allows harmless argument substitutions while still blocking symlink payloads", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const allowed = [
+			`bash -c 'echo $(date)'`,
+			`bash -c 'git rev-parse $(pwd)'`,
+			`bash -c "echo $(date)"`,
+			`bash -c "git rev-parse $(pwd)"`,
+			`bash -c 'echo "$(date)"'`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected harmless shell -c substitution allowed: ${command}`,
+			).toBeUndefined();
+			for (const guard of [containsGitStashCommand, containsWorktreeDepInstallCommand]) {
+				expect(guard(command), `expected unrelated guard not to misblock: ${command}`).toBe(false);
+			}
+			expect(
+				containsWorktreeNodeModulesSymlinkCommand(command),
+				`expected symlink guard not to misblock: ${command}`,
+			).toBe(false);
+		}
+
+		const blocked = [
+			`bash -c 'ln -s /x node_modules'`,
+			`bash -c "$(echo ln) -s /x node_modules"`,
+			`bash -c '$(echo ln) -s /x node_modules'`,
+			`bash -c 'echo $(ln -s /x node_modules)'`,
+		];
+		for (const command of blocked) {
+			expect(
+				containsWorktreeNodeModulesSymlinkCommand(command),
+				`expected symlink guard block: ${command}`,
+			).toBe(true);
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected symlink checkWorktreeToolCall block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON });
 		}
 	});
 });
