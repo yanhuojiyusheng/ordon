@@ -3006,6 +3006,7 @@ const CROSS_WT_INPLACE_MUTATORS = new Set([
 const CROSS_WT_COPY_MUTATORS = new Set(["cp", "install", "rsync", "ln"]);
 const CROSS_WT_COMPRESSION_COMMANDS = new Set([
 	"gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzstd", "compress", "uncompress", "lz4", "unlz4",
+	"lzma", "unlzma", "pigz", "pbzip2", "brotli", "lzop", "7z", "7za", "7zr", "rar", "unrar", "lzip", "lrzip", "zopfli", "plzip",
 ]);
 const COMPRESSOR_READONLY_SHORT: Record<string, ReadonlySet<string>> = {
 	gzip: new Set(["c", "t", "l"]),
@@ -3020,8 +3021,31 @@ const COMPRESSOR_READONLY_SHORT: Record<string, ReadonlySet<string>> = {
 	uncompress: new Set(["c"]),
 	lz4: new Set(["c", "t"]),
 	unlz4: new Set(["c", "t"]),
+	lzma: new Set(["c", "t", "l"]),
+	unlzma: new Set(["c", "t", "l"]),
+	pigz: new Set(["c", "t", "l"]),
+	pbzip2: new Set(["c", "t"]),
+	brotli: new Set(["c", "t"]),
+	lzop: new Set(["c", "t", "l"]),
+	lzip: new Set(["c", "t", "l"]),
+	lrzip: new Set(["c", "i"]),
+	zopfli: new Set(["c"]),
+	plzip: new Set(["c", "t", "l"]),
+	"7z": new Set(),
+	"7za": new Set(),
+	"7zr": new Set(),
+	rar: new Set(),
+	unrar: new Set(),
 };
-const COMPRESSOR_READONLY_LONG = new Set(["--stdout", "--to-stdout", "--test", "--list"]);
+const COMPRESSOR_ARCHIVE_READONLY_COMMANDS: Record<string, ReadonlySet<string>> = {
+	"7z": new Set(["l", "t", "i", "h"]),
+	"7za": new Set(["l", "t", "i", "h"]),
+	"7zr": new Set(["l", "t", "i", "h"]),
+	rar: new Set(["l", "t", "lt", "v", "vt"]),
+	unrar: new Set(["l", "t", "lt", "v", "vt", "p"]),
+};
+const COMPRESSOR_READONLY_LONG = new Set(["--stdout", "--to-stdout", "--test", "--list", "--help", "--version", "--long-help"]);
+const COMPRESSOR_HELP_SHORT = new Set(["h", "H", "V"]);
 const COMPRESSOR_SHORT_OPTS_WITH_VALUE = new Set(["S", "T", "M", "F", "C", "o", "D", "B", "b"]);
 const COMPRESSOR_LONG_OPTS_WITH_VALUE = new Set([
 	"--suffix", "--threads", "--memlimit", "--memlimit-compress", "--memlimit-decompress",
@@ -3030,6 +3054,11 @@ const COMPRESSOR_LONG_OPTS_WITH_VALUE = new Set([
 
 function compressorIsReadOnly(cmd: string, rest: string[]): boolean {
 	const readOnlyShort = COMPRESSOR_READONLY_SHORT[cmd] ?? new Set(["c"]);
+	const archiveReadOnly = COMPRESSOR_ARCHIVE_READONLY_COMMANDS[cmd];
+	if (archiveReadOnly) {
+		const archiveCommand = rest.find((arg) => arg !== "" && !arg.startsWith("-"));
+		if (archiveCommand !== undefined && archiveReadOnly.has(archiveCommand)) return true;
+	}
 	let endOpts = false;
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i]!;
@@ -3048,7 +3077,7 @@ function compressorIsReadOnly(cmd: string, rest: string[]): boolean {
 		}
 		for (let j = 1; j < arg.length; j++) {
 			const ch = arg[j]!;
-			if (readOnlyShort.has(ch)) return true;
+			if (COMPRESSOR_HELP_SHORT.has(ch) || readOnlyShort.has(ch)) return true;
 			if (COMPRESSOR_SHORT_OPTS_WITH_VALUE.has(ch)) {
 				if (j === arg.length - 1) i += 1;
 				break;
