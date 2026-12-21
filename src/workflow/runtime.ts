@@ -12,7 +12,7 @@ import {
 } from "../project/config.js";
 import { appendCrashLog } from "../project/crash-log.js";
 import { type NotPromise, ProjectBusyError, withStateLock } from "../project/lock.js";
-import { bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
+import { assertSafeName, bossBufferFile, bossBufferOwnerFile, DEFAULT_TEAM, departmentBoardFile, pauseStateFile, memberDeliverableFile, reportFile, STEWARD_LOCK_DIR, stewardPaths, taskBodyHint, type StewardPaths } from "../project/paths.js";
 import { DEFAULT_STALE_TMP_MS, sweepProjectTmpDir, sweepStaleTempDirs } from "../project/tmp-cleanup.js";
 import { rolePrompt, upOf } from "../prompts/roles.js";
 import { RackPool } from "../rack/host.js";
@@ -28,6 +28,7 @@ import { isThinkingLevel, resolveMemberModelConfig, resolveMemberSkillsConfig } 
 import { waitSkippedNotice, type MemberContextBlock, type MemberRpcPayload, type MemberRpcReply, type RackEvent, type RoleDistillSpec } from "../rack/rack-protocol.js";
 import { firstBatchNotice, reconcileApproval, type HireApplicant, type HireRequest } from "../team/approval.js";
 import { alignDepartments, departmentBy, departmentOf, departmentTreeOrder, membersOf, migrateDirect, parentOf, vacancies } from "../team/department.js";
+import { locate } from "../team/authz.js";
 import type { PoolToolParams } from "../tools/pool-schema.js";
 import type {
 	BossCreateWfParams,
@@ -61,7 +62,7 @@ import {
 import { drainPoolQueueForHost, handlePoolActionForHost, markTemporaryPoolAutoReleasePending, sweepTemporaryPoolsForHost, type PoolActionResult, type PoolSchedulerHooks } from "./tasks/pool-scheduler.js";
 import { createTaskForHost, type CreateTaskWorkflowMeta } from "./tasks/create-task.js";
 import type { ApprovalRecord } from "../team/hire.js";
-import { ensureDirs, expireRecalls, bareRecord, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
+import { ensureDirs, expireRecalls, bareRecord, fireMembers, loadTeam, readBoard, readDepartmentBoard, saveTeam, saveTeamNow, writeBoard, writeDepartmentBoard, writeJsonAtomic } from "../team/team.js";
 import {
 	DEFAULT_CONFIG,
 	ZERO_COST,
@@ -104,6 +105,14 @@ import { READ_ONLY_HINT, isReadOnlyCommand, sandboxAvailable, sandboxCommand } f
 import { refreshRepoSkeleton, writeRepoSkeleton } from "./repo-map.js";
 import { redactCommandSecrets, type SnapshotMemory } from "./report.js";
 import { verifyDeliverableFile } from "./deliverable.js";
+import {
+	clearStoppedLedgerForHost,
+	collectArchiveForHost,
+	commitRosterChangeForHost,
+	flushArchivesForHost,
+	flushStoppedTaskHistoryForHost,
+	stopMemberWorkForHost,
+} from "./roster/recall.js";
 import { DeliveryController } from "./runtime-delivery.js";
 import { RosterController, type StoppedTargetIdentity } from "./runtime-roster.js";
 import { TaskController, stampPlanEpoch } from "./runtime-tasks.js";
@@ -2252,14 +2261,98 @@ export class StewardRuntime {
 		return this.roster.compactWork(target, instructions);
 	}
 
-	async fire(names: string[], actor?: string): Promise<{ ok: boolean; message: string }> {
+	async fire(names: string[], actor?: string, options: { archive?: boolean } = {}): Promise<{ ok: boolean; message: string }> {
 		// // Dropping the paused entry must use the identity of "the one really removed from the roster"; `locate` must not be called here first:
 		// // `roster.fire` reloads and re-resolves the codename itself, and the codename may have been reassigned during the wait; when the two lookups diverge
 		// // the name computed here is **somebody else's** — the dropped entry would belong to a member still on the roster and still paused,
 		// // who could then never be woken again (`prunePausedMembers` is purely in memory, so a wrong drop takes effect immediately).
+		if (options.archive === true) return this.fireArchived(names, actor);
 		const result = await this.roster.fire(names, actor);
 		if (result.ok) this.prunePausedIdentities(result.targets ?? []);
 		return result;
+	}
+
+	/**
+	 * Fire members with temporary-release archive semantics (temporary pool auto-dissolution and `pool dissolve releaseMembers`):
+	 * the same roster/ledger cleanup as `fire`, but the members are recorded in `archived` instead of a 30-min `recall` entry,
+	 * matching temporary member / temporary department auto-release, so they cannot be recalled back.
+	 */
+	private async fireArchived(names: string[], actor = "boss"): Promise<{ ok: boolean; message: string }> {
+		this.reload();
+		if (names.length === 0) return { ok: false, message: "fire needs at least one name" };
+		const unique = [...new Set(names.map((raw) => locate(this.team, raw)?.name ?? raw))];
+		for (const name of unique) {
+			assertSafeName(name, "member name");
+			if (!this.team.members[name]) return { ok: false, message: `unknown member: ${name}` };
+		}
+		const now = Date.now();
+		const generations = unique.map((name) => ({ name, generation: this.team.members[name]?.generation ?? 1 }));
+		const archives = unique.map((name) => {
+			const member = this.team.members[name];
+			if (!member) throw new Error(`unknown member: ${name}`);
+			return collectArchiveForHost(
+				this.host,
+				member,
+				"fire",
+				now,
+				now,
+				`Temporary pool released ${member.codename}(${member.name}); archived without recall.`,
+			);
+		});
+		const out = await stopMemberWorkForHost(this.host, unique, (stopped, assigned, targets) => {
+			let fired: Member[] = [];
+			let removedStopped: UnifiedTaskRecord[] = [];
+			const cleanup = commitRosterChangeForHost(this.host, (disk) => {
+				for (const target of generations) {
+					const live = disk.members[target.name];
+					if (!live || (live.generation ?? 1) !== target.generation) {
+						throw new Error(`Roster changed: ${target.name} is now a different generation; temporary release was not executed`);
+					}
+				}
+				fired = fireMembers(disk, this.paths, unique);
+				const archivedMap = Object.assign(Object.create(null) as Record<string, number>, disk.archived);
+				for (const member of fired) archivedMap[member.name] = now;
+				disk.archived = archivedMap;
+			}, () => {
+				removedStopped = clearStoppedLedgerForHost(this.host, stopped, assigned);
+			});
+			flushStoppedTaskHistoryForHost(this.host, removedStopped, "member released with temporary pool; task stopped");
+			const archived = flushArchivesForHost(this.host, archives);
+			for (const member of fired) {
+				this.host.handoverWaitBarrier(member.name, member.department);
+				this.memberSnapshots.delete(member.name);
+				this.pool.forget(member.name);
+				this.tracker.drop(member.name);
+			}
+			const firedNames = new Set(fired.map((m) => m.name));
+			this.worktrees.cleanupScratchWorktrees((entry) => Boolean(entry.owner && firedNames.has(entry.owner)));
+			const actorLabel = actor === "boss" ? "boss" : this.codenameOf(actor);
+			this.host.emitViz({
+				kind: "roster_event",
+				action: "fired",
+				names: [...firedNames],
+				actor,
+				actorLabel,
+				details: fired.map((m) => ({ name: m.name, codename: m.codename, role: m.role, department: m.department })),
+				note: "temporary pool release",
+			});
+			if (actor !== "boss") this.host.markBossExternalStateChange();
+			this.host.broadcastMemberContexts(false);
+			this.host.checkWaitStalls();
+			this.host.onChange();
+			const list = fired.map((member) => `${member.codename}(${member.name})`).join(", ");
+			return {
+				ok: true as const,
+				targets,
+				message: [
+					`Released ${list} (stopped running work${stopped.size ? `, cancelled ${stopped.size} task(s)` : ""})`,
+					`Archived: ${archived.map((entry) => entry.path).join(", ")}`,
+					...(cleanup ? [`⚠ Ledger cleanup incomplete (roster already applied; late/stale tasks may still sit in the ledger): ${cleanup.message}`] : []),
+				].join("\n"),
+			};
+		}).catch((error: Error) => ({ ok: false as const, message: error.message }));
+		if (out.ok) this.prunePausedIdentities(out.targets ?? []);
+		return { ok: out.ok, message: out.message };
 	}
 
 	recalls(): Array<{ name: string; codename: string; department: string; deadline: number; reason: "fire" | "suspend" }> {
@@ -3280,7 +3373,7 @@ export class StewardRuntime {
 			queueTask: (taskId, pending, reportPath) =>
 				this.tasks.queueTask(taskId, pending as QueuedTask, reportPath ?? ""),
 			fireMembers: async (names, opts) => {
-				const res = await this.fire(names, opts?.actor ?? "boss");
+				const res = await this.fire(names, opts?.actor ?? "boss", { archive: opts?.archive === true });
 				return { ok: res.ok, message: res.message };
 			},
 			syncMemberContext: (member, force) => this.syncMemberContext(member, force),
