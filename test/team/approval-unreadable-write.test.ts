@@ -32,11 +32,22 @@ vi.mock("node:fs", async (importOriginal) => {
 		}
 		return (real.statSync as (...args: unknown[]) => unknown)(target, options);
 	}) as typeof real.statSync;
-	const readFileSync = ((target: string, options?: unknown) => {
+	const readFileSync = ((target: string | number, options?: unknown) => {
 		// A foreign-owned stored approval: writing it stays possible, reading it back is not.
 		if (fsFault.unreadableFor !== null && String(target) === fsFault.unreadableFor) throw errno("permission denied", "EACCES", String(target));
 		return (real.readFileSync as (...args: unknown[]) => unknown)(target, options);
 	}) as typeof real.readFileSync;
+	const openSync = ((target: string, ...rest: unknown[]) => {
+		// Non-blocking state reads open first and only then read the descriptor, so the unreadable-approval fault must fire here too.
+		if (fsFault.unreadableFor !== null && String(target) === fsFault.unreadableFor) {
+			const error = new Error(`EACCES: permission denied, open '${String(target)}'`) as NodeJS.ErrnoException;
+			error.code = "EACCES";
+			error.path = String(target);
+			error.syscall = "open";
+			throw error;
+		}
+		return (real.openSync as (...args: unknown[]) => unknown)(target, ...rest);
+	}) as typeof real.openSync;
 	const chmodSync = ((target: string, mode: number) => {
 		if (fsFault.chmodEperm) {
 			const error = new Error(`EPERM: operation not permitted, chmod '${String(target)}'`) as NodeJS.ErrnoException;
@@ -47,7 +58,7 @@ vi.mock("node:fs", async (importOriginal) => {
 		}
 		return (real.chmodSync as (...args: unknown[]) => unknown)(target, mode);
 	}) as typeof real.chmodSync;
-	const wrapped = { ...real, statSync, chmodSync, readFileSync };
+	const wrapped = { ...real, statSync, chmodSync, readFileSync, openSync };
 	return { ...wrapped, default: wrapped };
 });
 

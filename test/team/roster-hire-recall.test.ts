@@ -53,11 +53,30 @@ const fsHook = vi.hoisted(() => ({
 // When no hook matches, always delegate to the real implementation (corrupt-config setup, fixtures and production read paths all still hit the real disk).
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
+	const fdPaths = new Map<number, string>();
+	// The non-blocking state readers open a descriptor first and read it afterwards, so a path hook must follow the descriptor too.
+	const hookedOpenSync = ((...args: Parameters<typeof real.openSync>) => {
+		const fd = real.openSync(...args);
+		if (typeof fd === "number") fdPaths.set(fd, String(args[0]));
+		return fd;
+	}) as typeof real.openSync;
+	const hookedCloseSync = ((fd: number) => {
+		fdPaths.delete(fd);
+		return real.closeSync(fd);
+	}) as typeof real.closeSync;
 	const hooked = ((...args: Parameters<typeof real.readFileSync>) => {
-		const verdict = fsHook.read?.(String(args[0]));
+		const target = args[0];
+		const path = typeof target === "number" ? fdPaths.get(target) : String(target);
+		const verdict = path === undefined ? undefined : fsHook.read?.(path);
 		return verdict === undefined ? real.readFileSync(...args) : verdict;
 	}) as typeof real.readFileSync;
-	return { ...real, readFileSync: hooked, default: { ...real, readFileSync: hooked } };
+	return {
+		...real,
+		openSync: hookedOpenSync,
+		closeSync: hookedCloseSync,
+		readFileSync: hooked,
+		default: { ...real, openSync: hookedOpenSync, closeSync: hookedCloseSync, readFileSync: hooked },
+	};
 });
 const withPatchedReads = async <T>(hook: (path: string) => string | undefined, body: () => Promise<T> | T): Promise<T> => {
 	fsHook.read = hook;

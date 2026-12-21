@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, existsSync, fstatSync, openSync, readFileSync, type Stats, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, openSync, readFileSync, type Stats, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { StewardPaths } from "../project/paths.js";
 import { evaluateHire } from "./hire.js";
@@ -7,6 +7,7 @@ import { loadTeam, writeJsonAtomic } from "./team.js";
 import { isRole, isThinkingLevel, type Role, type StewardConfig, type ThinkingLevel } from "./types.js";
 import { sanitizeCellText } from "../tui/view/canvas.js";
 import { redactCommandSecrets } from "../workflow/report.js";
+import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
 
 /** Status of an approval request. `pending` may stay open forever (no time limit); the other two are terminal. */
 export type ApprovalStatus = "pending" | "approved" | "rejected";
@@ -170,7 +171,8 @@ function readApprovalSnapshot(paths: StewardPaths):
 	| { kind: "text"; text: string } {
 	let fd: number;
 	try {
-		fd = openSync(paths.approval, "r");
+		//  O_NONBLOCK: a writerless FIFO at the approval path must return an fd immediately instead of blocking the open.
+		fd = openSync(paths.approval, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 	} catch (error) {
 		//  A file removed between the existence check and the open is simply absent, not corruption.
 		if ((error as { code?: string }).code === "ENOENT") return { kind: "missing" };
@@ -351,12 +353,11 @@ function chmodSyncIfPossible(path: string, options: { addOwnerReadWrite: boolean
 
 /** The error text of one read-back of the stored approval (undefined = readable); mode bits alone cannot tell whether this process is the owner. */
 function approvalReadFailure(path: string): string | undefined {
-	try {
-		readFileSync(path, "utf8");
-		return undefined;
-	} catch (error) {
-		return (error as Error).message;
-	}
+	const result = readRegularFileDetailedSync(path);
+	if (result.ok) return undefined;
+	if (result.reason === "error") return (result.error as Error).message;
+	if (result.reason === "not-regular") return result.detail;
+	return result.reason;
 }
 
 /** Repair the state where the roster was already committed but the approval is still pending. */

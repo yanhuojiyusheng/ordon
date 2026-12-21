@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import {
 	DEFAULT_CONFIG,
@@ -11,6 +11,7 @@ import {
 	type ThinkingLevel,
 } from "../team/types.js";
 import { isValidSkillList, normalizeSkillNames } from "../rack/model-spec.js";
+import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withFileLock } from "./lock.js";
 import { globalConfigPath, LEGACY_STEWARD_DIR, STEWARD_DIR, STEWARD_LOCK_DIR, TEAMS_DIR, type StewardPaths } from "./paths.js";
@@ -63,14 +64,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Read and parse a single JSON config file; returns undefined when missing, throws ConfigError on bad JSON or a non-object. */
 function readRawConfigFile(path: string): Record<string, unknown> | undefined {
-	let text: string;
-	try {
-		text = readFileSync(path, "utf8");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw new ConfigError(`cannot read config: ${(error as Error).message}`, path);
+	// Non-blocking read: a FIFO at a config path must not hang startup; it reads as "no config" like a missing file.
+	const result = readRegularFileDetailedSync(path);
+	if (!result.ok) {
+		if (result.reason === "missing" || result.reason === "fifo") return undefined;
+		const detail =
+			result.reason === "not-regular"
+				? `cannot read config: ${result.detail}`
+				: `cannot read config: ${(result.error as Error).message}`;
+		throw new ConfigError(detail, path);
 	}
-
+	const text = result.text;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(text);

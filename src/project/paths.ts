@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readRegularFileSync } from "../workflow/safe-read-file.js";
 import { replaceFileAtomic } from "./atomic-file.js";
 import { withStateLock } from "./lock.js";
 
@@ -195,8 +196,11 @@ function revisionOf(raw: unknown): number {
 
 /** Highest roster revision this team ever reached, as recorded by a wipe/delete; a missing or corrupt stamp reads as 0 and never throws. */
 export function rosterStampRevision(root: string, teamName?: string): number {
+	// Non-blocking read: a FIFO/special file at the stamp path must read as "no stamp" (0) instead of hanging startup.
+	const text = readRegularFileSync(rosterStampFile(root, teamName));
+	if (text === undefined) return 0;
 	try {
-		return revisionOf(JSON.parse(readFileSync(rosterStampFile(root, teamName), "utf8")));
+		return revisionOf(JSON.parse(text));
 	} catch {
 		return 0;
 	}
@@ -206,8 +210,11 @@ export function rosterStampRevision(root: string, teamName?: string): number {
 function rosterRevisionOnDisk(root: string, teamName: string): number {
 	let max = 0;
 	for (const dir of teamStateDirs(root, teamName)) {
+		// Non-blocking read: a FIFO/special file at team.json is treated like a missing roster.
+		const text = readRegularFileSync(join(dir, "team.json"));
+		if (text === undefined) continue;
 		try {
-			const revision = revisionOf(JSON.parse(readFileSync(join(dir, "team.json"), "utf8")));
+			const revision = revisionOf(JSON.parse(text));
 			if (revision > max) max = revision;
 		} catch {
 			// Missing or corrupt roster: the stamp only has to dominate revisions that are readable.
@@ -232,10 +239,11 @@ export function activeTeamFile(root: string): string {
 
 /** Read the project's persisted default active team (silently falls back to `"default"` when the file is corrupt or points to a missing team). */
 export function readActiveTeam(root: string): string {
-	const file = activeTeamFile(root);
-	if (!existsSync(file)) return DEFAULT_TEAM;
+	// Non-blocking read: a FIFO/special file at the pointer path degrades to the default team instead of hanging startup.
+	const text = readRegularFileSync(activeTeamFile(root));
+	if (text === undefined) return DEFAULT_TEAM;
 	try {
-		const raw = readFileSync(file, "utf8").trim();
+		const raw = text.trim();
 		if (!raw || raw === DEFAULT_TEAM) return DEFAULT_TEAM;
 		const normalized = normalizeTeamName(raw);
 		return namedTeamDir(root, normalized) ? normalized : DEFAULT_TEAM;
@@ -732,7 +740,9 @@ function lookupRecordedMemberSessionFile(
 ): string | undefined {
 	const baseRoot = paths.root ? resolve(paths.root) : dirname(resolve(paths.members));
 	try {
-		const raw = JSON.parse(readFileSync(join(baseRoot, "team.json"), "utf8")) as {
+		const teamText = readRegularFileSync(join(baseRoot, "team.json"));
+		if (teamText === undefined) return undefined;
+		const raw = JSON.parse(teamText) as {
 			members?: Record<string, { generation?: unknown; sessionFile?: unknown }>;
 			recalls?: ReadonlyArray<{ name?: unknown; member?: { generation?: unknown; sessionFile?: unknown } }>;
 		};
@@ -1422,17 +1432,14 @@ export function taskBodyHint(
 	taskId: string,
 	expected?: string,
 ): string | undefined {
-	const derived = taskBodyFile(paths, taskId);
-	if (!existsSync(derived)) return undefined;
-	if (expected === undefined) return derived;
+	// Non-blocking read: a FIFO/special file at the task body path reads as "no pointer" instead of hanging the caller.
+	const body = readRegularFileSync(taskBodyFile(paths, taskId));
+	if (body === undefined) return undefined;
+	if (expected === undefined) return taskBodyFile(paths, taskId);
 	// The ledger is the contract authority: the body file must match the ledger byte for byte to be worth pointing at.
 	// When crash/failure compensation leaves an older file in place, the read pointer must fall back to get_task rather
 	// than let the member read the wrong contract.
-	try {
-		return readFileSync(derived, "utf8") === expected ? derived : undefined;
-	} catch {
-		return undefined;
-	}
+	return body === expected ? taskBodyFile(paths, taskId) : undefined;
 }
 
 /** Role prompt path. */
