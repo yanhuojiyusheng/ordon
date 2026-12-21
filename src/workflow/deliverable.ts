@@ -101,8 +101,13 @@ function candidateVerdictText(rawLine: string): string {
 	return line;
 }
 
-/** Leading failure keyword that may be neutralized when the same line reports the failure was resolved. */
-const FAILURE_VERDICT_PREFIX_RE = /^(?:fail(?:ed|ing|ure)?(?![A-Za-z0-9])|失败)/i;
+/**
+ * Leading failure keyword (`fail` / `failed` / `failing` / `failure` / `failures`) that may be neutralized when the
+ * same line reports the failure was resolved. Benign compound suffixes (`fail-free`, `fail-safe`, `failure-mode`,
+ * `fail-tolerant`, …) name a quality property or category rather than a failure conclusion and never match here.
+ */
+const FAILURE_VERDICT_PREFIX_RE =
+	/^(?:fail(?:ed|ing|ures?)?(?![A-Za-z0-9])(?![-_\s]*(?:free|safe(?:ty)?|proof|tolerant|tolerance|modes?)\b)|失败)/i;
 /** Negated, partial, questioned, or still-failing recovery phrasing that must not count as "already fixed/passing". */
 const NEGATED_RECOVERY_RE =
 	/\b(?:not|never|isn't|wasn't|hasn't|haven't|didn't|has not|have not|did not)\b[^;,.!?]*(?:fixed|resolved|pass(?:ed)?)\b|(?:cannot|can['’]t|unable to|not able to|未能|无法)[^;,.!?]*(?:be\s+)?(?:fixed|resolved|pass(?:ed)?)\b|(?:未|尚未|没有|未能)(?:全部|均|都)?(?:修复|解决|通过)|(?:无法|不能)(?:修复|解决|通过)|\b(?:partially|partly|half)[\s_-]+(?:fixed|resolved)\b|部分(?:已)?(?:修复|解决)|(?:fixed|resolved|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)|已(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)\s*[?？]\s*(?:no|not|nope|false|否|没有|未|不)|\bstill\s+(?:broken|failing|fails?|missing|present|unresolved|unfixed)\b|仍(?:然)?(?:失败|有|存在|需|未|不)/i;
@@ -127,9 +132,10 @@ function isResolvedFailureLine(candidate: string): boolean {
 function classifyVerdictCandidate(candidate: string): ReviewVerdictStatus | null {
 	if (
 		!isResolvedFailureLine(candidate) &&
-		(/^(?:changes[\s_-]+(?:required|requested|needed)|needs[\s_-]+(?:changes|updates|work|revision|fix(?:es|ing)?)|requires[\s_-]+(?:changes|fix(?:es|ing)?)|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+(?:accepted|approved|ready|passing)|must[\s_-]+(?:fix|address|be[\s_-]+(?:fixed|addressed|resolved))|can(?:not|['’]t)[\s_-]+(?:be[\s_-]+)?(?:accept(?:ed)?|approve(?:d)?)|fail(?:ed|ing|ure)?(?![A-Za-z0-9])(?![-_\s]*free\b)|blocked|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(
-			candidate,
-		) ||
+		(FAILURE_VERDICT_PREFIX_RE.test(candidate) ||
+			/^(?:changes[\s_-]+(?:required|requested|needed)|needs[\s_-]+(?:changes|updates|work|revision|fix(?:es|ing)?)|requires[\s_-]+(?:changes|fix(?:es|ing)?)|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+(?:accepted|approved|ready|passing)|must[\s_-]+(?:fix|address|be[\s_-]+(?:fixed|addressed|resolved))|can(?:not|['’]t)[\s_-]+(?:be[\s_-]+)?(?:accept(?:ed)?|approve(?:d)?)|blocked|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(
+				candidate,
+			) ||
 			/^(?:需修改|需要修改|待修改|有修改|需修复|需要修复|待修复|失败|未通过|未达标|不达标|不满足|未满足|存在问题|打回|不通过|拒绝|升级|未批准|未认可|不能接受|无法接受|必须修复|必须修改)/.test(
 				candidate,
 			))
