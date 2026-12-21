@@ -330,6 +330,7 @@ export function deliverReportForHost(
 	const isExplorerDone = isDone && sender.role === "explorer";
 	const senderGen = sender.generation ?? 1;
 	let deliverableWriteError: string | undefined;
+	let workflowStepDeliverableWriteFailure = false;
 	let writtenDeliverablePath: string | undefined;
 	let attemptedDeliverableVersion: number | undefined;
 	let replayedDeliverableVersion: number | undefined;
@@ -429,6 +430,7 @@ export function deliverReportForHost(
 					return { registered: false };
 				}
 				deliverableWriteError = undefined;
+				workflowStepDeliverableWriteFailure = false;
 				writtenDeliverablePath = undefined;
 				attemptedDeliverableVersion = undefined;
 				const fallbackReportPath = safeReportPath(host, doneTaskId, sender.name, senderGen, sender.sessionFile);
@@ -653,6 +655,12 @@ export function deliverReportForHost(
 						// ledger keeps its clean pointers and the member is told **no version was recorded** (never a fake "Delivered vN").
 						deliverableWriteError = (err as Error).message;
 					}
+				}
+				if (deliverableWriteError && rec.workflowId) {
+					// A workflow step whose deliverable could not be persisted must not register/advance: leave the row active
+					// (no reportedDone/pending_review lock-out) so the member can fix the cause and retry cleanly.
+					workflowStepDeliverableWriteFailure = true;
+					return { registered: false };
 				}
 				rec.lastReportText = redactCommandSecrets(event.text);
 				rec.reportedDone = true;
@@ -1009,14 +1017,14 @@ export function deliverReportForHost(
 				.releaseTemporaryAfterTask(sender.name, { actor: standaloneAutoCloseAssigner, triggeredByTaskId: doneTaskId })
 				.catch(() => {});
 		}
-		if (!mutation.applied && writtenDeliverablePath) {
+		if (writtenDeliverablePath && (!mutation.applied || !mutation.value.registered)) {
 			try {
 				rmSync(writtenDeliverablePath, { force: true });
 			} catch {
-				// Best-effort rollback of unreferenced deliverable file when ledger commit failed.
+				// Best-effort rollback of unreferenced deliverable file when ledger commit failed or registration was refused.
 			}
 		}
-		if (deliverableWriteError) {
+		if (deliverableWriteError && !workflowStepDeliverableWriteFailure) {
 			host.onWarning(
 				`deliverable file for task ${doneTaskId} could not be persisted (${deliverableWriteError}); kept ledger pointers clean and delivered content inline in receipt.`,
 			);
@@ -1152,17 +1160,30 @@ export function deliverReportForHost(
 				};
 			}
 		} else if (!mutation.value.registered) {
-			// The ledger is readable but this row is gone / target reassigned / already closed by another front end: the callback wrote nothing,
-			// and `applied: true` does not mean registration succeeded.
-			unregisteredReason = "no-op";
-			host.onWarning(
-				`delivery not registered for task ${doneTaskId}: the ledger row is gone (closed/cancelled by another front end) or its ownership changed (the target was reassigned to another member); this delivery was not settled and the body is delivery content only.`,
-			);
-			if (deliverable && outcome && !outcome.value) {
-				outcome.value = {
-					ok: false,
-					text: `Refused: task ${doneTaskId} is no longer yours to deliver (the ledger row was closed/cancelled or reassigned by another front end); nothing was recorded.`,
-				};
+			if (workflowStepDeliverableWriteFailure) {
+				unregisteredReason = "deliverable write failed";
+				host.onWarning(
+					`deliverable file for workflow step task ${doneTaskId} could not be persisted (${deliverableWriteError}); the step was not registered or advanced, so the member can retry.`,
+				);
+				if (deliverable && outcome && !outcome.value) {
+					outcome.value = {
+						ok: false,
+						text: `Refused: the deliverable file for task ${doneTaskId} could not be persisted (${deliverableWriteError}), so this workflow step was not recorded and the node was not advanced; fix the cause and call deliver again.`,
+					};
+				}
+			} else {
+				// The ledger is readable but this row is gone / target reassigned / already closed by another front end: the callback wrote nothing,
+				// and `applied: true` does not mean registration succeeded.
+				unregisteredReason = "no-op";
+				host.onWarning(
+					`delivery not registered for task ${doneTaskId}: the ledger row is gone (closed/cancelled by another front end) or its ownership changed (the target was reassigned to another member); this delivery was not settled and the body is delivery content only.`,
+				);
+				if (deliverable && outcome && !outcome.value) {
+					outcome.value = {
+						ok: false,
+						text: `Refused: task ${doneTaskId} is no longer yours to deliver (the ledger row was closed/cancelled or reassigned by another front end); nothing was recorded.`,
+					};
+				}
 			}
 		} else {
 			registeredRecord = mutation.value.record;
