@@ -94,4 +94,30 @@ describe("redactCommandSecrets known token forms and PEM private keys", () => {
 			expect(redactCommandSecrets(text), text).toBe(text);
 		}
 	});
+
+	it("exempts *_count, *_len, *_length, *_flag metadata keys and source file:line references while still redacting real tokens", () => {
+		for (const safe of [
+			"token_count=42",
+			"secret_len=32",
+			"password_length=16",
+			"api_key_flag=strict",
+			"auth_flag=enabled",
+			"session_id_count: 12",
+			'{"tokenCount": 5, "secretLen": 64, "authFlag": "strict", "apiKeyFlag": true}',
+			"cmd --token-count=10 --secret-len 32 --auth-flag=strict",
+			"src/workflow/token-trace.ts:440: added create_wf branch",
+			"See `src/workflow/token-trace.ts:440-445` and `src/secret-helper.ts:12:4`.",
+			"password-validator.py:88",
+		]) {
+			expect(redactCommandSecrets(safe), safe).toBe(safe);
+			expect(redactCommandSecrets(redactCommandSecrets(safe)), `idempotent: ${safe}`).toBe(safe);
+		}
+
+		// Real high-entropy known tokens and PEM keys are still redacted even under an exempt key name.
+		const leaked = `token_count=ghp_${TOKEN_SUFFIX_36}`;
+		const redacted = redactCommandSecrets(leaked);
+		expect(redacted).not.toContain(TOKEN_SUFFIX_36);
+		expect(redacted).toContain("[REDACTED]");
+		expect(redactCommandSecrets(redacted)).toBe(redacted);
+	});
 });

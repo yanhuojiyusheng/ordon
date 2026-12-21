@@ -272,15 +272,36 @@ function credentialKeySegments(key: string): string[] {
 /** Common concatenated all-caps environment credential names (`PGPASSWORD`, `PGPASS`, `SSHPASS`, `REDISCLI_AUTH`, `MYSQL_PWD`). */
 const KNOWN_CREDENTIAL_ENV_KEYS = new Set(["pgpassword", "pgpass", "sshpass", "rediscliauth", "mysqlpwd"]);
 
+/** Metadata suffixes (`*_count`, `*_len`, `*_length`, `*_flag`, and camelCase/kebab-case forms) that name counters/lengths/booleans rather than credential values. */
+const NON_CREDENTIAL_KEY_SUFFIX_RE = /^(?:counts?|lens?|lengths?|flags?)$/;
+
+/** Common source/doc/config file extensions used to recognize `file.ts:123` line references in colon scanning. */
+const SOURCE_FILE_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|go|rs|java|kt|c|cc|cpp|h|hpp|rb|php|sh|bash|zsh|md|mdx|json|jsonl|yaml|yml|toml|sql)$/i;
+
+/** Line / line-range / line:col locator (`440`, `440-445`, `440:12`, optional trailing punctuation). */
+const SOURCE_LINE_LOCATOR_RE = /^\d+(?:[:-]\d+)*[.,:;!?)\]`]*$/;
+
+/** True when a multi-segment identifier ends with a non-credential metadata suffix (`token_count`, `secret_len`, `auth_flag`, `apiKeyCount`). */
+function hasExemptMetadataSuffix(segments: readonly string[]): boolean {
+	if (segments.length < 2) return false;
+	return NON_CREDENTIAL_KEY_SUFFIX_RE.test(segments[segments.length - 1]!);
+}
+
+/** True when an unquoted `filename.ext:line` reference points at a source line rather than a credential. */
+function isSourceFileLineLocation(key: string, value: string): boolean {
+	return SOURCE_FILE_EXT_RE.test(key) && SOURCE_LINE_LOCATOR_RE.test(value);
+}
+
 /** Match credential key names by whole word segments (camelCase / snake_case / kebab-case) instead of substrings. */
 function isCredentialKeyName(key: string, includeHeaders = true): boolean {
 	const normalized = key.replace(/^--?/, "").replace(/[-_]/g, "").toLowerCase();
 	if (KNOWN_CREDENTIAL_ENV_KEYS.has(normalized)) return true;
+	const segments = credentialKeySegments(key);
+	if (hasExemptMetadataSuffix(segments)) return false;
 	if (includeHeaders) {
 		const exact = key.replace(/^--?/, "").toLowerCase();
 		if (/^(?:auth|authorization|proxy[_-]?authorization|cookie|set[_-]?cookie)$/.test(exact)) return true;
 	}
-	const segments = credentialKeySegments(key);
 	for (let i = 0; i < segments.length; i += 1) {
 		const segment = segments[i]!;
 		if (/^(?:passphrases?|passwords?|passwds?|pass|secrets?|tokens?|credentials?)$/.test(segment)) return true;
@@ -643,6 +664,7 @@ function redactColonSecrets(text: string): string {
 		if (valueEnd === undefined) continue;
 		const value = text.slice(valueStart, valueEnd);
 		const trimmed = value.replace(/[ \t]+$/, "");
+		if (!isQuoted && !quotedKey && isSourceFileLineLocation(key, trimmed)) continue;
 		if (isStatisticalCredentialKey(key) && isNumericColonValue(value)) continue;
 		if (!isQuoted && COLON_NON_SECRET_LITERAL_RE.test(trimmed)) continue;
 		if (!isQuoted && !quotedKey && isCodeColonExpression(key, trimmed)) continue;
