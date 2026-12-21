@@ -2999,8 +2999,27 @@ export async function finishWfForHost(
 			}
 
 			// A terminal row still in the ledger means an earlier archive attempt stopped half-way (failed append or crash):
-			// finish the archive idempotently instead of re-running merge/drop and appending a second history line.
+			// finish the archive idempotently instead of re-running merge/drop and appending a second history line. A cancelled
+			// row whose tasks/worktree still need the cancel pass must not be archived here (R5 fail-closed): demote it so the
+			// retry runs cancel/drop instead of silently stranding the live task and worktree.
 			if (wf.status === "completed" || wf.status === "cancelled") {
+				const blockedBy = terminalArchiveBlockedBy(host, wf);
+				if (blockedBy) {
+					mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+						const live = ownWorkflow(ledger, entry.wfId);
+						if (!live || (live.status !== "completed" && live.status !== "cancelled")) return;
+						live.status = "awaiting_settlement";
+						live.updatedAt = Date.now();
+						markDirty();
+					});
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: entryOutcome,
+						message: `Cancel incomplete for ${entry.wfId}: ${blockedBy}; the workflow is reset to awaiting_settlement with its tasks/worktree intact. Retry finish_wf({ wfId: "${entry.wfId}", outcome: "cancelled" }) after the blocking condition clears.`,
+					});
+					continue;
+				}
 				const archivedNow = archiveWorkflow(host, wf, wf.status, {
 					reason: terminalArchiveReasonOf(wf),
 					finishedAt: wf.updatedAt,

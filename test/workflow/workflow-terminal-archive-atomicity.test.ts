@@ -382,6 +382,35 @@ function fakeReconcileHost(h: ReturnType<typeof makeHarness>) {
 const fakeHooks = {} as unknown as Parameters<typeof resumeRunningWorkflowGatesForHost>[1];
 
 describe("terminal-leftover archive guards and startup lock resilience", () => {
+	it("finish_wf(cancelled) demotes a crash-left cancelled leftover with a live worktree instead of archiving it", async () => {
+		const h = makeHarness("steward-archive-terminal-blocked-");
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Crash mid cancel", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitRunning("w1");
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const live = ownWorkflow(ledger, wfId);
+			if (!live) return;
+			live.status = "cancelled";
+			live.updatedAt = Date.now();
+			markDirty();
+		});
+
+		// Direct finish_wf before any reconcile: the live worktree/task must block archiving (R5 fail-closed).
+		const refused = await h.rt.finishWf("boss", { wfId, outcome: "cancelled" });
+		expect(refused.ok, "a blocked terminal leftover must not be reported as archived").toBe(false);
+		expect(refused.results[0]?.message).toMatch(/awaiting_settlement/);
+		expect(h.wfOf(wfId)?.status, "the blocked leftover is demoted for a real cancel/drop pass").toBe("awaiting_settlement");
+		expect(readWorkflowHistory(h.paths).filter((r) => r.id === wfId)).toHaveLength(0);
+		expect(h.rt.worktreeOf(wfId), "the worktree must stay tracked").toBeTruthy();
+
+		const cancelled = await h.rt.finishWf("boss", { wfId, outcome: "cancelled" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+		expect(h.wfOf(wfId)).toBeUndefined();
+		expect(h.rt.worktreeOf(wfId)).toBeUndefined();
+		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("cancelled");
+	});
+
 	it("reconcile does not throw when the state lock is busy: warns, keeps the leftover row, and a later resume retries", async () => {
 		const h = makeHarness("steward-archive-reconcile-demote-lock-");
 		const created = await h.rt.createWf("boss", { target: "w1", goal: "Crash mid cancel", writeScope: ["a.ts"] });
