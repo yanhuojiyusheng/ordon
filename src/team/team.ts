@@ -1329,9 +1329,15 @@ export function restoreMember(team: Team, entry: RecallEntry): Member {
 	const recalledDepartment = departmentOf(entry.member);
 	const finalDepartment =
 		recalledDepartment && team.departments.some((d) => d.name === recalledDepartment) ? recalledDepartment : "";
-	if (entry.member.role === "explorer") {
+	// Temporary explorers are exempt from the uniqueness rule, exactly as on the hiring path (validateHireMembers ignores both
+	// existing and incoming `temporary === true` explorers): a temporary explorer neither blocks a recall nor is blocked by one.
+	if (entry.member.role === "explorer" && entry.member.temporary !== true) {
 		const existingExplorer = Object.values(team.members).find(
-			(other) => other.name !== entry.name && other.role === "explorer" && departmentOf(other) === finalDepartment,
+			(other) =>
+				other.name !== entry.name &&
+				other.role === "explorer" &&
+				other.temporary !== true &&
+				departmentOf(other) === finalDepartment,
 		);
 		if (existingExplorer) {
 			const scopeLabel = finalDepartment ? `department "${finalDepartment}"` : "boss direct tier";
