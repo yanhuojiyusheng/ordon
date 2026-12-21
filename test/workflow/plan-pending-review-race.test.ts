@@ -170,6 +170,7 @@ it("member RPC plan forwards planStatus=archived when updatePlan loses the in-lo
 			{ title: "rewrite step a", status: "in_progress" },
 			{ title: "rewrite step b", status: "pending" },
 		],
+		updatedAt: Date.now(),
 	});
 	expect(injected).toBe(true);
 	expect(reply.ok).toBe(true);
