@@ -1064,15 +1064,17 @@ export function deliverReportForHost(
 					...(replayedDeliverablePath ? { deliverablePath: replayedDeliverablePath } : {}),
 					...(deliverable?.fields.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
 				});
+				// A workflow step task id can also be an external upstream edge of another running workflow: wake those
+				// workflows on replay too (the own workflow's node is already routed above).
+				if (!host.closing) host.onWorkflowTaskSettled(doneTaskId, "done");
 				if (wfOutcome.suppressDefaultReceipt) {
 					if (replayedReceiptPending) markDeliverableReceiptDoneForHost(host, doneTaskId, replayedDeliverableVersion);
 					return;
 				}
-			}
-			// Same crash-recovery guarantee for a direct task: an interrupted run may have committed the
-			// deliverable before waking workflows that reference it as an external upstream edge. Resolved
-			// edge tokens make repeated replays a no-op.
-			if (!replayedWorkflowId && !host.closing) {
+			} else if (!host.closing) {
+				// Same crash-recovery guarantee for a direct task: an interrupted run may have committed the
+				// deliverable before waking workflows that reference it as an external upstream edge. Resolved
+				// edge tokens make repeated replays a no-op.
 				host.onWorkflowTaskSettled(doneTaskId, "done");
 			}
 			if (replayedReceiptPending) {
@@ -1463,6 +1465,10 @@ export function deliverReportForHost(
 			...(deliverablePath ? { deliverablePath } : {}),
 			...(deliverable?.fields?.verdict ? { explicitVerdict: deliverable.fields.verdict } : {}),
 		});
+		// A workflow step task id can also be an external upstream edge of another running workflow (e.g. a
+		// downstream pipeline created while this step was in flight): wake those workflows on deliver too,
+		// exactly like a direct task, before the suppressed-receipt early return.
+		if (!host.closing) host.onWorkflowTaskSettled(event.taskId, "done");
 		if (wfOutcome.suppressDefaultReceipt) {
 			markReceiptDone();
 			return;

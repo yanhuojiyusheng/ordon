@@ -1382,7 +1382,9 @@ export function settleTaskOutcomeForHost(
 	if (!host.closing && (error || autoClosed || assigned?.state === "pending_review")) {
 		hooks.reconcileDependentTasks(taskId);
 	}
-	if (!host.closing && autoClosed && !assigned.workflowId) {
+	if (!host.closing && autoClosed && !workflowStepUndelivered) {
+		// Auto-closed rows are gone from the ledger: wake any running workflow that references this task id as an
+		// external upstream edge (a delivered workflow step behaves exactly like an auto-closed direct task).
 		host.onWorkflowTaskSettled(taskId, "done");
 	}
 }

@@ -348,6 +348,11 @@ function reconcilePublishedRuns(
 						...(closed.deliverableVerdict ? { explicitVerdict: closed.deliverableVerdict } : {}),
 					});
 				}
+				// Auto-closed rows are gone from the ledger: any running workflow referencing one of these task ids as an
+				// external upstream edge must still be woken here, exactly like the live auto-close path.
+				for (const { rec: closed } of closedSnapshots) {
+					host.onWorkflowTaskSettled(closed.taskId, "done");
+				}
 			}
 			host.onChange();
 		}
