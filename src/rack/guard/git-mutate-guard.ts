@@ -1,0 +1,569 @@
+import { isAbsolute, resolve } from "node:path";
+import {
+	analyzeAwkCommand,
+	BUN_OPTS_WITH_VALUE,
+	commandBasename,
+	NPM_OPTS_WITH_VALUE,
+	parseShellArgs,
+	PNPM_OPTS_WITH_VALUE,
+	SHELL_BINARIES,
+	YARN_OPTS_WITH_VALUE,
+} from "../../workflow/shell-lex.ts";
+import { canonicalExistingPath, findNearestGitRoot, isNodeModulesPath } from "./path-policy.ts";
+import {
+	ALIAS_MAX_HOPS,
+	ALL_PKG_MANAGER_OPTS_WITH_VALUE,
+	BUN_BINARIES,
+	BUN_MUTATE_SUBCOMMANDS,
+	CWD_UNKNOWN,
+	GIT_BUILTIN_SUBCOMMANDS,
+	GIT_GLOBAL_OPTS_WITH_VALUE,
+	type InheritedGitConfig,
+	LAUNCHER_MAX_HOPS,
+	LN_BINARIES,
+	LN_OPTS_WITH_VALUE,
+	NPM_BINARIES,
+	NPM_MUTATE_SUBCOMMANDS,
+	PACKAGE_MANAGER_MUTATE_SUBCOMMANDS,
+	PNPM_BINARIES,
+	PNPM_MUTATE_SUBCOMMANDS,
+	SED_SCRIPT_BINARIES,
+	type ShellVarContext,
+	type ShellWord,
+	UNRESOLVED_PATH,
+	YARN_BINARIES,
+	YARN_MUTATE_SUBCOMMANDS,
+	builtinUsesDangerousArraySubscript,
+	canonicalPackageBinary,
+	firstPositionalIndex,
+	firstPositionalSubcommand,
+	gitAliasLookup,
+	gitAliasScope,
+	gitConfigOverrides,
+	inspectShellCommand,
+	isReadOnlyGitAction,
+	isScriptAnalyzedHead,
+	mergePrefixEnv,
+	resolveLauncherTarget,
+	resolveWordText,
+	scanLauncherWordStarts,
+	splitShellSegments,
+	stripGitConfigComment,
+	tokenizeSegment,
+	unwrapCommandTokens,
+} from "./shell-scan.ts";
+import { parseAwkArgs, parseSedPerlArgs, sedScriptRunsCommandText } from "./script-parse.ts";
+
+/**
+ * `sed`/`ed`/`awk` scripts can run shell commands: `sed 'e git stash' f` executes `git stash` once per input line, `printf …
+ * | sed e` hands every line to the shell, and awk `system(...)`/`print | "cmd"`/`"cmd" | getline` execute commands. `ed`/`ex`/`red`
+ * read their whole script from stdin, and `sed -f script`/`awk -f script` read a file the guard cannot see, so all of those are
+ * treated as dynamic text the same way a stdin-fed shell is.
+ */
+function tokensRunDynamicScript(
+	cmd: string,
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	awkPayloadIsDangerous: (command: string) => boolean,
+): boolean {
+	if (!isScriptAnalyzedHead(cmd)) return false;
+	if (SED_SCRIPT_BINARIES.has(cmd)) {
+		if (cmd !== "sed" && cmd !== "gsed") return true;
+		const parsed = parseSedPerlArgs("sed", rest);
+		if (parsed.programFromFile) return true;
+		return parsed.scripts.some((script) => sedScriptRunsCommandText(script.text));
+	}
+	const resolvedRest = rest.map((arg, i) => resolveWordText(raw?.[i], arg, ctx) ?? UNRESOLVED_PATH);
+	if (resolvedRest.some((arg) => arg === UNRESOLVED_PATH || arg.includes(UNRESOLVED_PATH))) return true;
+	const parsed = parseAwkArgs(resolvedRest);
+	if (parsed.programFromFile) return true;
+	return parsed.programs.some((program) => {
+		const analysis = analyzeAwkCommand([`--source=${program}`]);
+		if (analysis.dynamic) return true;
+		return analysis.payloads.some((payload) => awkPayloadIsDangerous(payload));
+	});
+}
+
+function tokensInvokeGitStash(
+	cmd: string,
+	rest: string[],
+	cwd?: string,
+	hops = 0,
+	env?: Map<string, string>,
+	raw?: readonly ShellWord[],
+	inherited?: InheritedGitConfig,
+): boolean {
+	if (cmd !== "git" && cmd !== "git.exe") return false;
+	const idx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
+	if (idx < 0) return false;
+	const sub = rest[idx]!;
+	// `git $(echo stash)` / `git $SUB`: the subcommand word was folded from an expansion, so it can only be read as unknown.
+	if (!sub || raw?.[idx]?.expanded === true) return true;
+	if (sub === "stash") return true;
+	// A builtin always wins over `alias.<name>` (`git -c alias.log=stash log` still runs the builtin `log`), so an alias
+	// configured under a builtin name never executes and must not block ordinary work.
+	// The builtin test is case-sensitive on purpose: git dispatches the typed spelling, and `LOG` is not the builtin `log`,
+	// so `git -c alias.LOG=stash LOG` really stashes (config keys are case-insensitive, which is why the alias lookup below
+	// still lowercases the name).
+	if (GIT_BUILTIN_SUBCOMMANDS.has(sub)) return false;
+	if (hops >= ALIAS_MAX_HOPS || sub.includes("/")) return false;
+	const overrides = gitConfigOverrides(rest, env, raw, inherited);
+	const alias = gitAliasLookup(sub, gitAliasScope(rest, idx, cwd), overrides, env);
+	if (alias === undefined) return false;
+	// A `--config-env` alias whose variable is unset, or a config source the guard cannot mirror, cannot be resolved: stay
+	// conservative and treat every non-builtin subcommand as a possible stash alias (builtins always win over aliases in git).
+	if ("unknown" in alias) return !GIT_BUILTIN_SUBCOMMANDS.has(sub);
+	const trailing = rest.slice(idx + 1);
+	// `-c` overrides stay in force for the rest of the invocation, so the expanded chain needs the leading option tokens again.
+	const globalOpts = rest.slice(0, idx);
+	const value = alias.value.trim();
+	if (!value) return false;
+	// The effective alias table travels into the expansion: an inner `git x` sees the outer `-c`/`--config-env` values
+	// exactly as the real child process does, so a nested `!` alias cannot hide a stash behind a missing context.
+	const nested: InheritedGitConfig = {
+		values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+		unresolvedAliases: overrides.unresolvedAliases,
+		configUnknown: overrides.configUnknown,
+	};
+	// `!command` aliases run through the shell (`alias.x=!git stash`); plain aliases are git command lines (`alias.x=stash -m`).
+	if (value.startsWith("!")) {
+		const payload = [value.slice(1).trim(), ...trailing].filter(Boolean).join(" ");
+		return inspectShellCommand(
+			payload,
+			1,
+			(inner, innerRest, innerEnv, innerCwd, innerRaw) =>
+				tokensInvokeGitStash(
+					inner,
+					innerRest,
+					innerCwd ?? cwd,
+					hops + 1,
+					mergePrefixEnv(env, innerEnv),
+					innerRaw,
+					nested,
+				),
+			cwd,
+		);
+	}
+	// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion
+	// (`git -c 'alias.x=stash # c' x` → "fatal: subcommand wasn't specified"), so no stash happens.
+	if (stripGitConfigComment(value) !== value) return false;
+	const expanded = tokenizeSegment(value)[0] ?? [];
+	const words = expanded.map((word) => word.text);
+	const head = words[0];
+	if (!head) return false;
+	return tokensInvokeGitStash("git", [...globalOpts, head, ...words.slice(1), ...trailing], cwd, hops + 1, env, undefined, nested);
+}
+
+function tokensInvokePkgInstall(cmd: string, rest: string[], hops = 0, raw?: readonly ShellWord[]): boolean {
+	if (hops < LAUNCHER_MAX_HOPS) {
+		const launched = resolveLauncherTarget(cmd, rest, raw);
+		// An expansion-built launcher target or manager subcommand cannot be resolved: treat it as a possible `install`.
+		if (launched === "unknown") return true;
+		if (launched) return tokensInvokePkgInstall(launched.cmd, launched.rest, hops + 1);
+	}
+	const bin = canonicalPackageBinary(cmd);
+	if (PNPM_BINARIES.has(cmd) || PNPM_BINARIES.has(bin)) {
+		const { sub, unknown } = firstPositionalSubcommand(rest, PNPM_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
+		return Boolean(sub && PNPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
+	}
+	if (NPM_BINARIES.has(cmd) || NPM_BINARIES.has(bin)) {
+		const { sub, unknown } = firstPositionalSubcommand(rest, NPM_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
+		return Boolean(sub && NPM_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
+	}
+	if (YARN_BINARIES.has(cmd) || YARN_BINARIES.has(bin)) {
+		const { sub, flags, unknown } = firstPositionalSubcommand(rest, YARN_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
+		if (sub) return YARN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase());
+		// A bare `yarn` (without `--version`/`-v`/`--help`/`-h`) is equivalent to `yarn install`.
+		const infoFlag = flags.some((flag) => flag === "--version" || flag === "-v" || flag === "-V" || flag === "--help" || flag === "-h");
+		return !infoFlag;
+	}
+	if (BUN_BINARIES.has(cmd) || BUN_BINARIES.has(bin)) {
+		const { sub, unknown } = firstPositionalSubcommand(rest, BUN_OPTS_WITH_VALUE, raw);
+		if (unknown) return true;
+		return Boolean(sub && BUN_MUTATE_SUBCOMMANDS.has(sub.toLowerCase()));
+	}
+	return false;
+}
+
+function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
+	if (!LN_BINARIES.has(cmd)) return false;
+	let symbolic = false;
+	let targetDir: string | undefined;
+	const operands: string[] = [];
+	let endOfOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!endOfOpts && arg === "--") {
+			endOfOpts = true;
+			continue;
+		}
+		if (!endOfOpts && arg.startsWith("-") && arg.length > 1) {
+			if (arg === "--symbolic") {
+				symbolic = true;
+				continue;
+			}
+			if (arg.startsWith("--target-directory=")) {
+				targetDir = arg.slice("--target-directory=".length);
+				continue;
+			}
+			if (LN_OPTS_WITH_VALUE.has(arg)) {
+				if ((arg === "-t" || arg === "--target-directory") && i + 1 < rest.length) {
+					targetDir = rest[i + 1];
+				}
+				i++;
+				continue;
+			}
+			// Combined short options (e.g. `-sfn`, `-sf`): not a long option but containing `s` means symlink creation.
+			if (!arg.startsWith("--") && arg.includes("s")) {
+				symbolic = true;
+			}
+			continue;
+		}
+		operands.push(arg);
+	}
+	if (!symbolic || operands.length === 0) return false;
+	if (targetDir !== undefined) {
+		return operands.some((src) => isNodeModulesPath(src));
+	}
+	if (operands.length === 1) {
+		return isNodeModulesPath(operands[0]!);
+	}
+	const dest = operands[operands.length - 1]!;
+	if (isNodeModulesPath(dest)) return true;
+	const srcs = operands.slice(0, -1);
+	return srcs.some((src) => isNodeModulesPath(src));
+}
+
+/**
+ * Check whether a shell command invokes `git stash` (without false positives on comments, plain quoted text or other git
+ * subcommands). A command position built by an expansion (`git $(echo stash)`, `SUB=stash; git $SUB`) fails closed: the
+ * shell may fold it into the real word or drop it and shift the next word into that slot.
+ */
+export function containsGitStashCommand(command: string, depth = 0, cwd?: string): boolean {
+	if (!command || depth > 4) return false;
+	// No cheap substring gate here: the shell can split the subcommand across adjacent quoted/escaped fragments
+	// (`git 'st'ash`, `git "st"ash`, `git st\ash`), which a plain /\bstash\b/ pre-check misses. The tokenizer below
+	// merges those fragments before the matcher runs and still rejects quoting that keeps `stash` as one unrelated token
+	// (e.g. `echo 'git stash'`, `rg "git stash"`, `# git stash`).
+	// `cwd` lets the matcher resolve `alias.*` entries from the repository's own git config (`git config alias.q stash` then `git q`).
+	return inspectShellCommand(
+		command,
+		depth,
+		(cmd, rest, env, cwd, raw, _segment, headExpanded, ctx) => {
+			if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
+			if (headExpanded && [cmd, ...rest].some((word) => word === "stash")) return true;
+			if (tokensInvokeGitStash(cmd, rest, cwd, 0, env, raw)) return true;
+			if (tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) => containsGitStashCommand(payload, depth + 1, cwd))) return true;
+			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, (inner, innerRest, innerRaw) =>
+				tokensInvokeGitStash(inner, innerRest, cwd, 0, env, innerRaw),
+			);
+		},
+		cwd,
+	);
+}
+
+/** Check whether an unknown expanded binary (`$BIN install`, `$BIN -C dir add`) has a package-manager mutate word at subcommand position. */
+function expandedHeadLooksLikePkgInstall(cmd: string, rest: readonly string[]): boolean {
+	const words = [cmd, ...rest];
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i]!;
+		if (!word) continue;
+		if (word === "--") break;
+		if (ALL_PKG_MANAGER_OPTS_WITH_VALUE.has(word)) {
+			i += 1;
+			continue;
+		}
+		if (word.startsWith("-")) continue;
+		return PACKAGE_MANAGER_MUTATE_SUBCOMMANDS.has(word.toLowerCase());
+	}
+	return false;
+}
+
+/**
+ * Check whether a shell command installs or rewrites dependencies through a package manager (allowing
+ * `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). Launchers (`npx`, `bunx`, `corepack`, `<manager> dlx|exec`) are
+ * followed to their target binary, and an expansion-built command position fails closed for the same reason as `git`.
+ */
+export function containsWorktreeDepInstallCommand(command: string, depth = 0): boolean {
+	if (!command || depth > 4) return false;
+	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
+	// before the tokenizer (which merges those fragments) gets a chance to run.
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded, ctx) => {
+		if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
+		if (headExpanded && expandedHeadLooksLikePkgInstall(cmd, rest)) return true;
+		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
+		if (tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) => containsWorktreeDepInstallCommand(payload, depth + 1))) return true;
+		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest, innerRaw) =>
+			tokensInvokePkgInstall(inner, innerRest, 0, innerRaw),
+		);
+	});
+}
+
+/** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
+export function containsWorktreeNodeModulesSymlinkCommand(command: string, depth = 0): boolean {
+	if (!command || depth > 4) return false;
+	// Same reasoning as the install check: `l'n'` / `l\n` spell `ln`, and `node_'modules'` spells the protected target, so the
+	// cheap substring pre-gate would answer false before tokenization could merge the fragments.
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
+		if (headExpanded) {
+			const words = [cmd, ...rest];
+			for (let i = 0; i < words.length; i++) {
+				const word = words[i]!;
+				if (LN_BINARIES.has(commandBasename(word)) && tokensLinkWorktreeNodeModules(commandBasename(word), words.slice(i + 1))) {
+					return true;
+				}
+			}
+			// The binary itself came from an expansion (`$(echo ln) -s /x node_modules`), so the literal `ln` never
+			// reaches `tokensLinkWorktreeNodeModules`; any dynamic head touching `ln`/`node_modules` must stay blocked.
+			if (words.some((word) => LN_BINARIES.has(commandBasename(word)) || isNodeModulesPath(word))) return true;
+		}
+		if (tokensLinkWorktreeNodeModules(cmd, rest)) return true;
+		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest) =>
+			tokensLinkWorktreeNodeModules(inner, innerRest),
+		);
+	});
+}
+
+const PURE_SLEEP_HEADS = new Set(["sleep", "sleep.exe", "start-sleep"]);
+
+const PURE_SLEEP_NOOP_HEADS = new Set(["true", ":"]);
+
+/**
+ * Whether a shell command consists exclusively of standalone `sleep` / `Start-Sleep` / Windows `timeout /t` calls
+ * (plus optional comments or trivial no-ops `true` / `:`), with no real work before or after.
+ *
+ * Compound commands that actually do work (e.g. `node server.js & sleep 2 && curl ...`, `for ...; do curl ...; sleep 1; done`,
+ * `sleep 1 && git status`, or `rg "sleep 30"`) return `false` and remain allowed.
+ */
+export function isPureSleepCommand(command: string, depth = 0): boolean {
+	if (!command || !command.trim() || depth > 4) return false;
+	const { segments, substitutions } = splitShellSegments(command);
+	if (substitutions.length > 0) return false;
+	let sawSleep = false;
+	for (const segment of segments) {
+		for (const rawWords of tokenizeSegment(segment)) {
+			const words = rawWords;
+			const tokens = words.map((word) => word.text);
+			if (tokens.length === 0) continue;
+			// Windows `timeout /t 30` (checked before `unwrapCommandTokens`, which treats POSIX `timeout <dur> <cmd>` as a launcher).
+			const firstNonAssign = tokens.findIndex((tok) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok));
+			if (
+				firstNonAssign >= 0 &&
+				commandBasename(tokens[firstNonAssign]!) === "timeout" &&
+				tokens.slice(firstNonAssign + 1).some((arg) => /^\/t$/i.test(arg))
+			) {
+				sawSleep = true;
+				continue;
+			}
+			const unwrapped = unwrapCommandTokens(tokens);
+			if (!unwrapped) return false;
+			const cmd = unwrapped.cmd.toLowerCase();
+			if (PURE_SLEEP_HEADS.has(cmd)) {
+				sawSleep = true;
+				continue;
+			}
+			if (PURE_SLEEP_NOOP_HEADS.has(cmd)) continue;
+			if (SHELL_BINARIES.has(cmd) && depth < 4) {
+				const inner = parseShellArgs(unwrapped.rest, cmd).commandString?.word;
+				if (inner && isPureSleepCommand(inner, depth + 1)) {
+					sawSleep = true;
+					continue;
+				}
+			}
+			return false;
+		}
+	}
+	return sawSleep;
+}
+
+/**
+ * Check whether a shell command invokes a mutating `git worktree` subcommand (`add`/`remove`/`move`/`prune`/`lock`/`unlock`/`repair`)
+ * against the current project repository (even in non-isolated single-writer sessions), so members always create and drop
+ * experimental scratch worktrees strictly inside their own member folder via the `worktree` tool.
+ */
+export function containsRawGitWorktreeMutateCommand(
+	command: string,
+	baseCwd: string,
+	repoRoot?: string,
+	depth = 0,
+): boolean {
+	if (!command || depth > 4) return false;
+	const projectRoots = [repoRoot ? canonicalExistingPath(repoRoot) : undefined, findNearestGitRoot(baseCwd)]
+		.filter((root): root is string => Boolean(root && root.trim()))
+		.map((root) => root.replace(/\\/g, "/").replace(/\/+$/, ""))
+		.filter((root, idx, all) => all.indexOf(root) === idx);
+	if (projectRoots.length === 0) return false;
+	const isInProjectRepo = (dir: string): boolean => {
+		if (dir === CWD_UNKNOWN) return true;
+		const abs = canonicalExistingPath(isAbsolute(dir) ? dir : resolve(baseCwd, dir))
+			.replace(/\\/g, "/")
+			.replace(/\/+$/, "");
+		return projectRoots.some((root) => abs === root || abs.startsWith(`${root}/`));
+	};
+	function scanRawShell(
+		shellCommand: string,
+		scanDepth: number,
+		startCwd: string,
+		inherited?: InheritedGitConfig,
+		initialEnv?: Map<string, string>,
+		initialHops = 0,
+	): boolean {
+		if (!shellCommand || scanDepth > 4) return false;
+		return inspectShellCommand(
+			shellCommand,
+			scanDepth,
+			(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
+				const segmentEnv = mergePrefixEnv(initialEnv, env);
+				const effectiveCwd = cwd ?? startCwd;
+				const detect = (
+					innerCmd: string,
+					innerRest: string[],
+					innerRaw?: readonly ShellWord[],
+					innerEnv?: Map<string, string>,
+					innerCwd?: string,
+					innerHeadExpanded?: boolean,
+				): boolean => {
+					const targetCwd = innerCwd ?? effectiveCwd;
+					const targetEnv = mergePrefixEnv(segmentEnv, innerEnv);
+					return detectsRawWorktreeMutation(
+						innerCmd,
+						innerRest,
+						targetEnv,
+						targetCwd,
+						Boolean(innerHeadExpanded),
+						innerRaw,
+						inherited,
+						initialHops,
+						scanDepth,
+					);
+				};
+				if (detect(cmd, rest, raw, undefined, effectiveCwd, Boolean(headExpanded))) return true;
+				return scanLauncherWordStarts(
+					cmd,
+					rest,
+					raw,
+					cwd,
+					scanDepth,
+					(inner, innerRest, innerRaw, innerEnv, innerCwd, _innerSegment, innerHeadExpanded) =>
+						detect(inner, innerRest, innerRaw, innerEnv, innerCwd, innerHeadExpanded),
+				);
+			},
+			startCwd,
+		);
+	}
+	function detectsRawWorktreeMutation(
+		cmd: string,
+		rest: string[],
+		env: Map<string, string> | undefined,
+		cwd: string | undefined,
+		headExpanded: boolean,
+		raw?: readonly ShellWord[],
+		inherited?: InheritedGitConfig,
+		hops = 0,
+		scanDepth = depth,
+	): boolean {
+		if (headExpanded) {
+			const words = [cmd, ...rest];
+			const wtIdx = words.findIndex((word) => word.toLowerCase() === "worktree");
+			if (wtIdx >= 0) {
+				const wtArgs = words.slice(wtIdx + 1);
+				if (!isReadOnlyGitAction("worktree", wtArgs) && isInProjectRepo(cwd ?? baseCwd)) return true;
+			}
+			if (cmd !== "git" && cmd !== "git.exe") return false;
+		}
+		if (cmd !== "git" && cmd !== "git.exe") return false;
+		let gitCwd = cwd ?? baseCwd;
+		const targetDirs: string[] = [];
+		const envWorkTree = env?.get("GIT_WORK_TREE");
+		if (envWorkTree) targetDirs.push(isAbsolute(envWorkTree) ? envWorkTree : resolve(gitCwd, envWorkTree));
+		const envGitDir = env?.get("GIT_DIR");
+		if (envGitDir) targetDirs.push(isAbsolute(envGitDir) ? envGitDir : resolve(gitCwd, envGitDir));
+		let subIdx = rest.length;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (arg === "--") {
+				subIdx = i + 1;
+				break;
+			}
+			if (!arg.startsWith("-")) {
+				subIdx = i;
+				break;
+			}
+			if (arg === "-C" && i + 1 < rest.length) {
+				const nextDir = rest[i + 1]!;
+				gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+				i += 1;
+				continue;
+			}
+			if (arg.startsWith("-C") && arg.length > 2) {
+				const nextDir = arg.slice(2);
+				gitCwd = gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir);
+				continue;
+			}
+			if ((arg === "--work-tree" || arg === "--git-dir") && i + 1 < rest.length) {
+				const nextDir = rest[i + 1]!;
+				targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+				i += 1;
+				continue;
+			}
+			if (arg.startsWith("--work-tree=") || arg.startsWith("--git-dir=")) {
+				const nextDir = arg.slice(arg.indexOf("=") + 1);
+				targetDirs.push(gitCwd === CWD_UNKNOWN ? CWD_UNKNOWN : isAbsolute(nextDir) ? nextDir : resolve(gitCwd, nextDir));
+				continue;
+			}
+			if (GIT_GLOBAL_OPTS_WITH_VALUE.has(arg)) i += 1;
+		}
+		targetDirs.push(gitCwd);
+		const sub = rest[subIdx];
+		const subArgs = rest.slice(subIdx + 1);
+		const targetsProject = targetDirs.some((dir) => isInProjectRepo(dir));
+		// A subcommand folded from an expansion cannot be trusted as a builtin: it could resolve to a worktree mutation alias.
+		if (subIdx < rest.length && raw?.[subIdx]?.expanded === true) return targetsProject;
+		// Resolve git aliases (`-c alias.x=...`, persisted config, `--config-env`, chained aliases) before the direct `worktree` check.
+		if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {
+			const overrides = gitConfigOverrides(rest, env, raw, inherited);
+			const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, cwd ?? baseCwd), overrides, env);
+			if (alias !== undefined) {
+				if ("unknown" in alias) return true;
+				const value = alias.value.trim();
+				if (value) {
+					const nested: InheritedGitConfig = {
+						values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+						unresolvedAliases: overrides.unresolvedAliases,
+						configUnknown: overrides.configUnknown,
+					};
+					// `!command` aliases run through the shell and can invoke git recursively.
+					if (value.startsWith("!")) {
+						const payload = [value.slice(1).trim(), ...subArgs].filter(Boolean).join(" ");
+						return scanRawShell(payload, scanDepth + 1, gitCwd, nested, env, hops + 1);
+					}
+					// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion.
+					if (stripGitConfigComment(value) !== value) return false;
+					const expanded = tokenizeSegment(value)[0] ?? [];
+					const words = expanded.map((word) => word.text);
+					const head = words[0];
+					if (!head) return false;
+					return detectsRawWorktreeMutation(
+						"git",
+						[...rest.slice(0, subIdx), head, ...words.slice(1), ...subArgs],
+						env,
+						cwd,
+						false,
+						undefined,
+						nested,
+						hops + 1,
+						scanDepth,
+					);
+				}
+			}
+		}
+		if (sub?.toLowerCase() !== "worktree" || isReadOnlyGitAction(sub, subArgs)) return false;
+		return targetsProject;
+	}
+	return scanRawShell(command, depth, baseCwd);
+}
