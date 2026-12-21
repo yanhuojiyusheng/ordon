@@ -2379,3 +2379,44 @@ it("cost view: diag idle duration does not round 59_600ms up to 60s", () => {
 	expect(text.includes("idle 59.6s"), `diag should format idleMs=59_600 as 59.6s, actual:\n${text}`).toBeTruthy();
 	expect(text.includes("idle 60s"), "diag must not render the 60s boundary artifact").toBeFalsy();
 });
+
+it("cost view: wide grapheme clusters (width-3/4) keep every row exactly w columns on all six tabs", () => {
+	const input = makeRichSnapshotInput();
+	const W3 = "क्षा";
+	const W4 = "कााा";
+	const wideInput: CostSnapshotInput = {
+		...input,
+		members: (input.members ?? []).map((m, i) =>
+			i === 0 ? { ...m, who: `Alex ${W3}(w1)`, name: `w1${W4}` } : { ...m, who: `${m.who} ${W3}` },
+		),
+		metrics: (input.metrics ?? []).map((m, i) =>
+			i === 0 ? { ...m, codename: `Alex ${W3}`, department: `core ${W4}` } : m,
+		),
+	};
+	const snap = buildCostSnapshot(wideInput);
+	const palette = createPalette(fakeTheme("dark"), false);
+	for (const [w, h] of [
+		[80, 24],
+		[120, 35],
+	] as const) {
+		for (const tabObj of COST_TABS) {
+			const state: CostViewState = {
+				tab: tabObj.key,
+				sortKey: "cost",
+				cursor: 0,
+				scroll: 0,
+				detailScroll: 0,
+				showHelp: false,
+			};
+			const lines = renderCostView(snap, state, w, h, palette, undefined, "zh");
+			expect(lines.length, `${tabObj.key}@${w}x${h} line count should be ${h}, actual ${lines.length}`).toBe(h);
+			for (let row = 0; row < lines.length; row++) {
+				const vw = visibleWidth(lines[row]!);
+				expect(
+					vw,
+					`${tabObj.key}@${w}x${h} row ${row} width should be ${w}, actual ${vw}: ${JSON.stringify(stripTerminalSequences(lines[row]!))}`,
+				).toBe(w);
+			}
+		}
+	}
+});

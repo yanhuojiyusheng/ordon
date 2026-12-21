@@ -75,8 +75,8 @@ function hasAnyStyle(style: CellStyle | undefined): boolean {
 /**
  * Fixed-size 2D character canvas.
  *
- * Wide glyphs (Chinese, emoji and any glyph occupying 2 columns) are written whole at their start cell, with the cell to the right holding the empty string `""` as a continuation placeholder.
- * Overwriting either half of a wide glyph automatically clears the other half, guaranteeing every output row has exactly `width` columns.
+ * Wide glyphs (Chinese, emoji, stacked clusters such as Devanagari/Thai, and any glyph occupying 2 or more columns) are written whole at their start cell, with every following column of the glyph holding the empty string `""` as a continuation placeholder.
+ * Overwriting any cell of a wide glyph automatically clears the whole glyph, guaranteeing every output row has exactly `width` columns.
  */
 export class Canvas {
 	readonly width: number;
@@ -154,47 +154,55 @@ export class Canvas {
 		return this.styles[this.index(x, y)];
 	}
 
-	/** Clear wide-glyph residue at `(x, y)`: overwriting the continuation cell blanks the left half, overwriting the left half blanks the right half. */
+	/**
+	 * Clear wide-glyph residue at `(x, y)`: a wide glyph owns its start cell plus a run of `""` continuation cells
+	 * (one per extra column, so 2-column CJK/emoji have one and >=3-column clusters such as Devanagari/Thai stacks
+	 * have two or more). Overwriting any cell of that run blanks the whole glyph, and overwriting the start cell blanks
+	 * every continuation cell, so no orphan half ever stays behind to break the row width.
+	 */
 	private clearOverlap(x: number, y: number): void {
 		const idx = this.index(x, y);
-		const existing = this.chars[idx];
-		if (existing === "") {
-			if (x > 0) {
-				this.chars[idx - 1] = " ";
-				this.styles[idx - 1] = undefined;
+		if (this.chars[idx] === "") {
+			let start = x;
+			while (start > 0 && this.chars[this.index(start, y)] === "") start--;
+			const startIdx = this.index(start, y);
+			this.chars[startIdx] = " ";
+			this.styles[startIdx] = undefined;
+			for (let col = start + 1; col < this.width && this.chars[this.index(col, y)] === ""; col++) {
+				const contIdx = this.index(col, y);
+				this.chars[contIdx] = " ";
+				this.styles[contIdx] = undefined;
 			}
-			this.chars[idx] = " ";
-			this.styles[idx] = undefined;
 			return;
 		}
-		if (x + 1 < this.width && this.chars[idx + 1] === "") {
-			this.chars[idx + 1] = " ";
-			this.styles[idx + 1] = undefined;
+		for (let col = x + 1; col < this.width && this.chars[this.index(col, y)] === ""; col++) {
+			const contIdx = this.index(col, y);
+			this.chars[contIdx] = " ";
+			this.styles[contIdx] = undefined;
 		}
 	}
 
-	/** Write a single glyph (handles 1-column and 2-column glyphs automatically). Returns the number of columns consumed. */
+	/** Write a single glyph (1, 2 or more columns; wide glyphs own a continuation cell per extra column). Returns the number of columns consumed. */
 	setCell(x: number, y: number, glyph: string, style?: CellStyle): number {
 		if (!this.inClip(x, y)) return 0;
 		const clean = sanitizeCellText(glyph);
 		if (!clean) return 0;
 		const w = visibleWidth(clean);
 		if (w <= 0) return 0;
-		if (w === 2 && x + 1 >= this.clipX1) {
+		if (w > 1 && x + w > this.clipX1) {
 			// A wide glyph does not fit at the right edge: blank it so the width is not broken and the clip rect is not exceeded.
 			this.clearOverlap(x, y);
 			this.chars[this.index(x, y)] = " ";
 			this.styles[this.index(x, y)] = style;
 			return 0;
 		}
-		this.clearOverlap(x, y);
-		if (w === 2) this.clearOverlap(x + 1, y);
+		for (let col = x; col < x + w; col++) this.clearOverlap(col, y);
 		const idx = this.index(x, y);
 		this.chars[idx] = clean;
 		this.styles[idx] = style;
-		if (w === 2) {
-			this.chars[idx + 1] = "";
-			this.styles[idx + 1] = style;
+		for (let col = 1; col < w; col++) {
+			this.chars[idx + col] = "";
+			this.styles[idx + col] = style;
 		}
 		return w;
 	}
