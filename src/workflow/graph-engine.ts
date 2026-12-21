@@ -1984,7 +1984,11 @@ function settleQuiescence(
 		// Reached clean completion! Check whether this pipeline holds an active git worktree.
 		const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
 		const hasLiveWt = Boolean(wt && !isDepartmentWorktree(wt) && existsSync(wt.path));
-		if (hasLiveWt) {
+		// A running workflow cannot legitimately have its live worktree record cleaned up from under it; if its
+		// pipeline worktree record or directory is missing, stop at awaiting_settlement instead of treating the
+		// vanished worktree as "no worktree" and archiving the pipeline as completed.
+		const ownsPipelineWorktree = Boolean(wf.worktreeId);
+		if (hasLiveWt || ownsPipelineWorktree) {
 			wf.status = "awaiting_settlement";
 			wf.notifiedSeq = wf.activitySeq;
 			wf.updatedAt = Date.now();
@@ -3356,6 +3360,24 @@ export async function finishWfForHost(
 
 			const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
 			const hasLiveWt = Boolean(wt && !isDepartmentWorktree(wt) && existsSync(wt.path));
+			// Fail closed only when the worktree record is still tracked but its directory vanished: that is the
+			// anomaly where the pipeline branch may still hold unmerged commits. A missing record on an
+			// awaiting_settlement row is the crash-recovery window after a successful merge/drop already cleaned it
+			// up (ledger update interrupted by lock timeout/crash/stale actor), which must stay retryable.
+			if (wt && !isDepartmentWorktree(wt) && !existsSync(wt.path)) {
+				// The workflow owns a pipeline worktree (`worktreeId` set) but its directory is gone: fail closed
+				// instead of treating it as "no worktree" and archiving while unmerged commits stay on the branch.
+				results.push({
+					wfId: entry.wfId,
+					ok: false,
+					outcome: entryOutcome,
+					message:
+						entry.merge === true
+							? `Merge failed for ${entry.wfId}: pipeline worktree "${wf.worktreeId}" is missing on disk (${wt.path}) while its record is still tracked; the workflow stays awaiting_settlement and its branch is preserved. Restore the worktree directory or settle with outcome: "cancelled" to discard.`
+							: `Refused: workflow "${entry.wfId}" still tracks pipeline worktree "${wf.worktreeId}" (${wt.path}), but its directory is missing, so unmerged changes cannot be verified; the workflow stays awaiting_settlement and its branch is preserved. Restore the worktree directory or settle with outcome: "cancelled" to discard.`,
+				});
+				continue;
+			}
 			let merged = false;
 			let mergeNote = "";
 
