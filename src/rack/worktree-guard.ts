@@ -4620,6 +4620,15 @@ function devToolMutatesForeignPath(
 	}
 
 	if (cmd === "webpack" || cmd === "webpack-cli") {
+		const webpackOutputFilenameIsUnsafe = (resolved: string | undefined): boolean => {
+			if (resolved === undefined) return true;
+			if (resolved.includes("..")) return true;
+			if (isForeign(resolved)) return true;
+			if (!isAbsolute(resolved)) return false;
+			const ownRoot = resolve(baseCwd);
+			const abs = resolve(resolved);
+			return abs !== ownRoot && !abs.startsWith(`${ownRoot}/`);
+		};
 		let endOpts = false;
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -4631,9 +4640,17 @@ function devToolMutatesForeignPath(
 			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
 			const eq = arg.indexOf("=");
 			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			const isOutputFilenameOption =
+				name === "--output-filename" ||
+				(name.startsWith("--output-") && name.endsWith("-filename"));
+			if (isOutputFilenameOption) {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (webpackOutputFilenameIsUnsafe(value.resolved)) return true;
+				continue;
+			}
 			if (
 				name === "--output-path" ||
-				name === "--output-filename" ||
 				name === "--output" ||
 				name === "-o" ||
 				name === "--config" ||
@@ -4763,7 +4780,12 @@ function devToolMutatesForeignPath(
 		return false;
 	}
 
-	if (cmd === "markdownlint") {
+	if (
+		cmd === "markdownlint" ||
+		cmd === "markdownlint.exe" ||
+		cmd === "markdownlint-cli2" ||
+		cmd === "markdownlint-cli2.exe"
+	) {
 		const optsWithValue = new Set(["--config", "-c", "--ignore", "-i", "--ignore-path", "--rules", "-r", "--rulesdir"]);
 		let fixMode = false;
 		const operandIndices: number[] = [];
@@ -4802,8 +4824,6 @@ function devToolMutatesForeignPath(
 
 	if (cmd === "vite") {
 		const optsWithValue = new Set([
-			"--root",
-			"-r",
 			"--base",
 			"--mode",
 			"-m",
@@ -4815,7 +4835,6 @@ function devToolMutatesForeignPath(
 			"-f",
 			"--logLevel",
 			"-l",
-			"--outDir",
 			"--assetsDir",
 			"--sourcemap",
 			"--minify",
@@ -4825,13 +4844,15 @@ function devToolMutatesForeignPath(
 			"--debug",
 			"-d",
 		]);
-		let subcommand: string | undefined;
+		const viteSubcommands = new Set(["build", "dev", "optimize", "preview"]);
 		let endOpts = false;
 		const outDirs: Array<string | undefined> = [];
 		const configs: Array<string | undefined> = [];
+		const optionRoots: Array<string | undefined> = [];
+		const positionals: Array<{ text: string; resolved: string | undefined }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
-			if (!arg) continue;
+			if (!arg && !raw?.[i]?.expanded) continue;
 			if (!endOpts && arg === "--") {
 				endOpts = true;
 				continue;
@@ -4845,6 +4866,12 @@ function devToolMutatesForeignPath(
 					outDirs.push(value.resolved);
 					continue;
 				}
+				if (name === "--root" || name === "-r") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					optionRoots.push(value.resolved);
+					continue;
+				}
 				if (name === "--config" || name === "-c") {
 					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
 					if (value.consumed) i += 1;
@@ -4855,14 +4882,38 @@ function devToolMutatesForeignPath(
 					configs.push(readAttachedDevToolShortPathValue(arg, raw, i, ctx));
 					continue;
 				}
+				if (eq < 0 && arg.length > 2 && !arg.startsWith("--") && arg.startsWith("-r")) {
+					optionRoots.push(readAttachedDevToolShortPathValue(arg, raw, i, ctx));
+					continue;
+				}
 				if (optsWithValue.has(name) && eq < 0 && rest[i + 1] !== undefined && !rest[i + 1]!.startsWith("-")) i += 1;
 				continue;
 			}
-			if (subcommand === undefined) subcommand = arg;
+			positionals.push({ text: arg, resolved: resolveWordText(raw?.[i], arg, ctx) });
 		}
+		const first = positionals[0];
+		const firstText = first?.resolved ?? first?.text;
+		const hasKnownSubcommand = firstText !== undefined && viteSubcommands.has(firstText);
+		const subcommand = hasKnownSubcommand ? firstText : undefined;
+		const positionalRoot = hasKnownSubcommand ? positionals[1] : first;
+		const explicitRoots: Array<string | undefined> = [...optionRoots];
+		if (positionalRoot) explicitRoots.push(positionalRoot.resolved);
+		for (const root of explicitRoots) {
+			if (isForeign(root)) return true;
+		}
+		const primaryRoot = positionalRoot ? positionalRoot.resolved : optionRoots.at(-1);
+		const effectiveRoot = primaryRoot ?? currentCwd;
+		const rootAbs = isAbsolute(effectiveRoot) ? effectiveRoot : resolve(currentCwd, effectiveRoot);
 		if (subcommand === "build") {
-			for (const path of outDirs) if (isForeign(path)) return true;
+			if (isForeign(resolve(rootAbs, "dist"))) return true;
+			for (const path of outDirs) {
+				if (path === undefined || path.trim() === "") return true;
+				const resolvedOutDir = isAbsolute(path) ? path : resolve(rootAbs, path);
+				if (isForeign(resolvedOutDir)) return true;
+			}
 			for (const path of configs) if (isForeign(path)) return true;
+		} else if (subcommand === "dev" || subcommand === "optimize" || subcommand === undefined) {
+			if (isForeign(resolve(rootAbs, "node_modules", ".vite"))) return true;
 		}
 		return false;
 	}
