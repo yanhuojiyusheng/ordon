@@ -22,7 +22,8 @@
  *   by `;` `&&` `||` `|` `&` newline, nested shell `-c` strings, PowerShell
  *   `-EncodedCommand`/`-e` opaque payloads (fail-closed), and command/process substitutions
  *   (`$(...)` including nesting, backticks, `<( )`, `>( )`) outside single quotes — single-quoted
- *   substitutions do not expand in POSIX shells.
+ *   substitutions do not expand in POSIX shells; an uninferable substitution in git subcommand or
+ *   command-head position fails closed (`git $(cat f)`, `$(cat f) push`, `"$(cat f)" push`).
  *
  * Normal commands stay unaffected: `git status`, `git diff`, `git log --grep=push`,
  * `git commit -m "push"`, `echo "git push"`, `rg "git push"`, `KEY=VAL pnpm test`, etc.
@@ -75,6 +76,8 @@ const ESCAPED_DOLLAR_MARK = "\u0001";
 const SINGLE_QUOTED_DOLLAR_MARK = "\u0002";
 /** Internal marker for a literal backslash-escaped `$` carried in command text: keep the escape in a nested command string. */
 const LITERAL_ESCAPED_DOLLAR_MARK = "\u0003";
+/** Internal marker for a command substitution inside double quotes: its output stays a single word (no word splitting). */
+const QUOTED_SUBSTITUTION_MARK = "\u0008";
 /** Internal marker for a process substitution (`<(cmd)` / `>(cmd)`): it yields a stream, not command text. */
 const PROCESS_SUBSTITUTION_MARK = "\u0004";
 /** Internal marker for an unknown word supplied by `xargs` stdin or an `-I` placeholder. */
@@ -313,7 +316,7 @@ function scanShell(input: string): {
 		if (ch === "$" && next === "(") {
 			const found = extractParenSubstitution(input, i + 2);
 			substitutions.push({ body: found.inner, process: false, segmentIndex: segments.length });
-			current += SUBSTITUTION_PLACEHOLDER;
+			current += (quote === 2 ? QUOTED_SUBSTITUTION_MARK : "") + SUBSTITUTION_PLACEHOLDER;
 			atWordStart = false;
 			i = found.end - 1;
 			continue;
@@ -331,7 +334,7 @@ function scanShell(input: string): {
 		if (ch === "`") {
 			const found = extractBacktickSubstitution(input, i + 1);
 			substitutions.push({ body: found.inner, process: false, segmentIndex: segments.length });
-			current += SUBSTITUTION_PLACEHOLDER;
+			current += (quote === 2 ? QUOTED_SUBSTITUTION_MARK : "") + SUBSTITUTION_PLACEHOLDER;
 			atWordStart = false;
 			i = found.end - 1;
 			continue;
@@ -567,33 +570,68 @@ function joinShellTokens(tokens: readonly string[]): string {
 		.join(" ");
 }
 
-/** Best-effort output for trivial `echo`/`printf` substitutions so nested `-c` strings can be re-scanned. */
-function inferSubstitutionOutput(body: string): string | undefined {
+/** Best-effort output for one trivial `echo`/`printf` simple command, including whether it ends with a newline. */
+function inferSimpleCommandOutput(body: string): { text: string; newline: boolean } | undefined {
 	const tokens = tokenizeSegment(body);
 	const command = tokens[0] === undefined ? undefined : commandBasename(tokens[0]);
 	if (command === "echo") {
 		let index = 1;
 		let interpretEscapes = false;
+		let trailingNewline = true;
 		while (index < tokens.length && /^-[neE]+$/.test(tokens[index]!)) {
 			const cluster = tokens[index]!;
 			// Bash `echo` parses clustered short options left to right: `-Ee` ends escape-on, `-eE` off.
 			for (const letter of cluster.slice(1)) {
 				if (letter === "e") interpretEscapes = true;
 				else if (letter === "E") interpretEscapes = false;
+				else if (letter === "n") trailingNewline = false;
 			}
 			index += 1;
 		}
 		const text = tokens.slice(index).join(" ");
-		return interpretEscapes ? decodeAnsiCEscapes(text, { truncateAtC: true }) : text;
+		return { text: interpretEscapes ? decodeAnsiCEscapes(text, { truncateAtC: true }) : text, newline: trailingNewline };
 	}
 	if (command === "printf") {
 		let formatIndex = 1;
 		if (tokens[formatIndex] === "--") formatIndex += 1;
 		const format = tokens[formatIndex];
 		if (format === undefined) return undefined;
-		return renderPrintfFormat(format, tokens.slice(formatIndex + 1));
+		return { text: renderPrintfFormat(format, tokens.slice(formatIndex + 1)), newline: false };
 	}
 	return undefined;
+}
+
+const MAX_SUBSTITUTION_INFER_DEPTH = 16;
+
+/**
+ * Best-effort output for trivial `echo`/`printf` substitutions so nested `-c` strings can be re-scanned.
+ * A compound body (`$(echo -n pu; echo sh)`) concatenates the inferred output of every simple command;
+ * unknown commands, pipelines and conditionals leave the output unknown, and a body that is itself one
+ * substitution (`$($(echo ok))`) propagates the inner inferred text up to a bounded infer depth.
+ */
+function inferSubstitutionOutput(body: string, depth = 0): string | undefined {
+	if (depth > MAX_SUBSTITUTION_INFER_DEPTH) return undefined;
+	const scanned = scanShell(body);
+	if (scanned.substitutions.some((substitution) => substitution.process)) return undefined;
+	if (scanned.pipedSegments.some((piped) => piped) || body.includes("||")) return undefined;
+	const outputs = scanned.substitutions.map((substitution) => inferSubstitutionOutput(substitution.body, depth + 1));
+	const loneSegment = scanned.segments.length === 1 ? scanned.segments[0]! : undefined;
+	if (
+		loneSegment !== undefined &&
+		scanned.substitutions.length === 1 &&
+		loneSegment.trim().replaceAll(QUOTED_SUBSTITUTION_MARK, "") === SUBSTITUTION_PLACEHOLDER
+	) {
+		return outputs[0];
+	}
+	const restored = restoreSubstitutionPlaceholders(scanned.segments, scanned.substitutions, outputs);
+	let out = "";
+	for (const segment of restored) {
+		if (segment.trim() === "") continue;
+		const output = inferSimpleCommandOutput(segment);
+		if (output === undefined) return undefined;
+		out += output.text + (output.newline ? "\n" : "");
+	}
+	return out.replace(/\n+$/, "");
 }
 
 /**
@@ -689,9 +727,11 @@ function renderPrintfFormat(rawFormat: string, args: readonly string[]): string 
 function restoreSubstitutionPlaceholders(
 	segments: readonly string[],
 	substitutions: ReadonlyArray<{ body: string; process: boolean }>,
+	precomputedOutputs?: ReadonlyArray<string | undefined>,
 ): string[] {
-	const commandSubstitutions = substitutions.filter((substitution) => !substitution.process);
-	const outputs = commandSubstitutions.map((substitution) => inferSubstitutionOutput(substitution.body));
+	const outputs =
+		precomputedOutputs ??
+		substitutions.filter((substitution) => !substitution.process).map((substitution) => inferSubstitutionOutput(substitution.body));
 	let next = 0;
 	return segments.map((segment) => {
 		if (!segment.includes(SUBSTITUTION_PLACEHOLDER)) return segment;
@@ -700,7 +740,12 @@ function restoreSubstitutionPlaceholders(
 		for (let index = 1; index < parts.length; index += 1) {
 			const output = outputs[next];
 			next += 1;
-			restored += (output ?? SUBSTITUTION_PLACEHOLDER) + parts[index]!;
+			// A double-quoted substitution leaves its quoting mark on the preceding part so an uninferred
+			// output stays recognizable as a single (non-word-splitting) word.
+			const quoted = restored.endsWith(QUOTED_SUBSTITUTION_MARK);
+			if (quoted) restored = restored.slice(0, -1);
+			restored += output ?? `${quoted ? QUOTED_SUBSTITUTION_MARK : ""}${SUBSTITUTION_PLACEHOLDER}`;
+			restored += parts[index]!;
 		}
 		return restored;
 	});
@@ -1531,6 +1576,7 @@ function gitTokensRunPush(
 	if (subcommand === undefined) return false;
 	if (
 		hasAnyVarMark(subcommand) ||
+		subcommand.includes(SUBSTITUTION_PLACEHOLDER) ||
 		subcommand.includes(XARGS_UNKNOWN_MARK) ||
 		subcommand.includes(PROCESS_SUBSTITUTION_MARK)
 	) {
@@ -1690,7 +1736,7 @@ function knownLauncherRunsGitPush(
 
 /** Whether an argument token could itself be a command head worth re-testing from its word start. */
 function isPotentialInnerHead(word: string): boolean {
-	if (hasAnyVarMark(word)) return true;
+	if (hasAnyVarMark(word) || word.includes(SUBSTITUTION_PLACEHOLDER)) return true;
 	const base = commandBasename(word);
 	return (
 		base === "git" ||
@@ -2225,6 +2271,15 @@ function tokensRunGitPush(
 		// when the trailing words look like a git invocation (`$BIN push`, `"$BIN" -C . push`) so ordinary commands
 		// like `$BIN --version` or `"$HOME/bin/rg" push` stay allowed.
 		if (aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) return true;
+		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
+	}
+	if (commandWord.includes(SUBSTITUTION_PLACEHOLDER)) {
+		// An unresolved command substitution in command-head position may resolve to `git`/`git push`. Unquoted, it
+		// can word-split into several words; double-quoted, it is one word, so only trailing words that look like a
+		// git invocation (`"$(cat x)" push`) fail closed while a lone `bash -c "$(pwd)"` stays allowed.
+		if (!rawCommandWord.includes(QUOTED_SUBSTITUTION_MARK) || aliasState.unresolvedConfig || gitEnvMayRunGitPush(gitEnv, depth)) {
+			return true;
+		}
 		return gitTokensRunPush(tokens.slice(i + 1), aliasState.aliases, new Set(), 0, depth, aliasState);
 	}
 	if (commandWord.includes(XARGS_UNKNOWN_MARK) || commandWord.includes(PROCESS_SUBSTITUTION_MARK)) return true;
