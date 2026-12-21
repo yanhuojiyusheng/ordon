@@ -123,7 +123,8 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # and independent of machine-global config; every "human-visible TUI text" assertion is written as an en/zh dual enum, so both directions can pass.
 E2E_LANG = "en"
 TALKING_TO_LABELS = ("对话对象", "talking to")
-MEMBERS_UNIT = ("人", "members")
+# production `src/tui/ui.ts:722`: en says `no members` (0), `1 member` (1) or `N members`; zh keeps one numeric counter with its Chinese unit.
+MEMBERS_COUNT_PATTERN = r"(?:\d+ 人|no members|\d+ members?)"
 RUNNING_UNIT = ("运行", "running")
 ESC_HINTS = ("esc 中断", "esc interrupt", "esc 退出", "esc exit")
 HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
@@ -146,12 +147,12 @@ DELIVERED_NOTICE_PREFIX = {
 _ALT = lambda labels: "|".join(re.escape(label) for label in labels)  # noqa: E731
 
 # the panel no longer keeps a member roster: the bottom line above the input is always one status bar
-# (en: `── steward · talking to … · N ppl · M running · task ──── esc interrupt ─`)
-# en: `── steward · talking to … · N members · M running · task ──── esc interrupt ─`
+# (en: `── steward · talking to … · N members · M running · task ──── esc interrupt ─`; a one-member roster says `1 member`,
+# an empty one `no members`)
 # (the left end is `├─` when boss has a plan or a focused member), and the boss plan box or the focused member's live log hangs above it.
 STATUS_BAR_LINE = re.compile(rf"^\s*(?:──|├─) steward · (?:{_ALT(TALKING_TO_LABELS)}) [^\n]*$", re.MULTILINE)
 STATUS_BAR_RUNNING = re.compile(rf"· [1-9]\d* (?:{_ALT(RUNNING_UNIT)})\b")
-STATUS_MEMBERS_COUNT = re.compile(rf"\d+ (?:{_ALT(MEMBERS_UNIT)})")
+STATUS_MEMBERS_COUNT = re.compile(MEMBERS_COUNT_PATTERN)
 STATUS_RUNNING_COUNT = re.compile(rf"\d+ (?:{_ALT(RUNNING_UNIT)})")
 # member rows of the old permanent roster (`1. ● <name> · worker · running`) must **not** appear in the new panel.
 ROW_ICONS = "[●◐!◌×○■?]"
@@ -165,6 +166,15 @@ FOCUS_HEAD = re.compile(rf"^\s*╭─ {ROW_ICONS} \S+ · ")
 def status_bar_lines(text: str) -> list[str]:
     """All status-bar lines on screen (SGR leftovers removed)."""
     return STATUS_BAR_LINE.findall(ANSI_RE.sub("", text))
+
+
+def members_count_of(line: str) -> int | None:
+    """The roster size shown on a status-bar line: en `no members`=0 / `1 member`=1 / `N members`, zh `N 人`; None when absent."""
+    match = STATUS_MEMBERS_COUNT.search(line)
+    if not match:
+        return None
+    token = match.group(0)
+    return 0 if token.startswith("no ") else int(token.split(" ", 1)[0])
 
 
 def cost_row_names(members: dict) -> list[str]:
