@@ -407,6 +407,64 @@ describe("v3 edge parser & connected component compiler", () => {
 		expect(legal).toHaveLength(1);
 	});
 
+	it("treats a write agent node with explicit pass/fail edges as a verdict gate for serial-write exclusion and loop re-entry", () => {
+		// Write node `fix` explicitly routes pass -> a and fail -> b: the two write branches are mutually exclusive.
+		const branched = compileWorkflowComponents(
+			{
+				nodes: {
+					fix: { target: "w1", goal: "Apply fix" },
+					a: { target: "w2", goal: "Follow-up on pass" },
+					b: { target: "w3", goal: "Follow-up on fail" },
+				},
+				edges: ["fix -> a (pass)", "fix -> b (fail)"],
+			},
+			compileOpts(),
+		);
+		expect(branched).toHaveLength(1);
+
+		// Legal serial loop where the write node itself gates re-entry (fail back to u) vs downstream write (pass).
+		const looped = compileWorkflowComponents(
+			{
+				nodes: {
+					u: { target: "w1", goal: "edit a" },
+					fix: { target: "w2", goal: "edit b" },
+					v: { target: "w3", goal: "edit c" },
+				},
+				edges: ["u -> fix", "fix -> u (fail, max=3)", "fix -> v (pass)"],
+			},
+			compileOpts(),
+		);
+		expect(looped).toHaveLength(1);
+
+		// Write node self-loop on fail while its pass branch continues: the re-entry check must not false-positive.
+		const selfLoop = compileWorkflowComponents(
+			{
+				nodes: {
+					fix: { target: "w1", goal: "retry fix" },
+					v: { target: "w2", goal: "edit after pass" },
+				},
+				edges: ["fix -> fix (fail, max=3)", "fix -> v (pass)"],
+			},
+			compileOpts(),
+		);
+		expect(selfLoop).toHaveLength(1);
+
+		// Genuinely concurrent writes are still refused even when a write node carries pass/fail edges.
+		expect(() =>
+			compileWorkflowComponents(
+				{
+					nodes: {
+						fix: { target: "w1", goal: "Apply fix" },
+						a: { target: "w2", goal: "Write A" },
+						b: { target: "w3", goal: "Write B" },
+					},
+					edges: ["fix -> a (pass)", "fix -> b (pass)"],
+				},
+				compileOpts(),
+			),
+		).toThrow(/Concurrent write nodes "a" and "b"/);
+	});
+
 	it("treats pass edges from non-verdict nodes as handled normal exits in output inference, validation, and rendering", () => {
 		const comps = compileWorkflowComponents(
 			{

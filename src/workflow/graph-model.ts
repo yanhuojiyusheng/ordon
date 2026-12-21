@@ -759,6 +759,20 @@ function assertSerialWritesInComponent(
 	const writeIds = nodeOrder.filter((id) => isWriteNode(nodes[id]));
 	if (writeIds.length <= 1) return;
 
+	// A write agent node with explicit `pass`/`fail` outgoing edges routes by verdict exactly like a verdict
+	// node at runtime (`nodeRequiresExplicitVerdict`), so its branches are mutually exclusive guards too.
+	// Keep the global `isVerdictNode` untouched so `defaultWhen` still defaults write-node edges to `always`.
+	const verdictRoutedIds = new Set<string>();
+	for (const e of internalEdges) {
+		if (e.when === "pass" || e.when === "fail") verdictRoutedIds.add(e.from);
+	}
+	const actsAsVerdict = (id: string): boolean => {
+		const n = nodes[id];
+		if (!n) return false;
+		if (isVerdictNode(n)) return true;
+		return n.kind === "agent" && verdictRoutedIds.has(id);
+	};
+
 	const fwdEdges = internalEdges.filter((e) => !e.back);
 	const fwdAdj = buildAdjacency(fwdEdges, false);
 	const fwdIn = new Map<string, GraphEdge[]>();
@@ -796,7 +810,7 @@ function assertSerialWritesInComponent(
 		let intersection: Set<string> | undefined;
 		for (const e of incoming) {
 			const srcGuards = new Set<string>(mustGuards.get(e.from) ?? []);
-			if (isVerdictNode(nodes[e.from]) && (e.when === "pass" || e.when === "fail")) {
+			if (actsAsVerdict(e.from) && (e.when === "pass" || e.when === "fail")) {
 				srcGuards.add(`${e.from}:${e.when}`);
 			}
 			if (!intersection) {
@@ -867,7 +881,7 @@ function assertSerialWritesInComponent(
 		const bodyWrites = writeIds.filter((id) => body.has(id));
 		if (bodyWrites.length === 0) continue;
 		const reentryGuard =
-			isVerdictNode(nodes[back.from]) && (back.when === "pass" || back.when === "fail")
+			actsAsVerdict(back.from) && (back.when === "pass" || back.when === "fail")
 				? `${back.from}:${back.when}`
 				: undefined;
 		const reentryOpposite = reentryGuard ? oppositeGuard(reentryGuard) : undefined;
