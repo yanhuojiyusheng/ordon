@@ -354,9 +354,15 @@ export function updatePlanForHost(
 	hooks: Pick<UpdateTaskHooks, "reloadAssignedTasks" | "mutateAssignedTasks" | "assignedTasksOf">,
 	actor: string,
 	rawInput: unknown,
+	actorGeneration?: number,
 ): UpdatePlanResult {
 	const checked = validatePlanAction(rawInput);
 	if (!checked.ok) return { ok: false, message: checked.message };
+
+	// Lock-free first line of defence against a same-name rehire; the authoritative check runs against the roster
+	// read inside the ledger lock below (same contract as `updateTaskForHost`).
+	const actorVerdict = verifyActorGeneration(host.reload(), actor, actorGeneration);
+	if (!actorVerdict.ok) return { ok: false, message: actorVerdict.reason ?? "plan update refused" };
 
 	hooks.reloadAssignedTasks();
 	const ownAll = hooks.assignedTasksOf(actor);
@@ -421,6 +427,12 @@ export function updatePlanForHost(
 	let planChanged = false;
 	const mutation = hooks.mutateAssignedTasks(
 		(tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot; receipt?: string; archived?: boolean } => {
+			// Authoritative session-generation check against the fresh roster read inside the ledger lock: a same-name rehire
+			// between the unlocked check above and this lock must not let the previous session write its plan.
+			const liveGeneration = verifyActorGeneration(host.reload(), actor, actorGeneration);
+			if (!liveGeneration.ok) {
+				return { ok: false, reason: liveGeneration.reason ?? "plan update refused" };
+			}
 			const rec = tasks.get(resolvedId);
 			if (!rec || rec.target !== actor) {
 				return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };

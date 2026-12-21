@@ -433,7 +433,8 @@ export interface RuntimeHost {
 	createTask(target: string, text: string, assigner?: string, source?: "user", brief?: TaskBrief, actorGeneration?: number): Promise<TalkResult>;
 	/** `actorGeneration` is the caller session generation: the ledger write re-checks it against the roster read inside the lock (same-name rehire). */
 	updateTask(actor: string, taskId: string, patch: TaskPatchInput, actorGeneration?: number): Promise<UpdateTaskResult>;
-	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult;
+	/** `actorGeneration` is the caller session generation: the plan write re-checks it against the roster read inside the lock (same-name rehire). */
+	updatePlan(actor: string, rawInput: unknown, actorGeneration?: number): UpdatePlanResult;
 	refreshMemberPlanStatus(memberName: string, treeLines?: string[]): void;
 	sendTalk(from: string, targetRaw: string, text: string, taskId?: string, signal?: AbortSignal): Promise<SendTalkResult>;
 	finishTask(

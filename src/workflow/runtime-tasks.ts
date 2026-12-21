@@ -713,7 +713,7 @@ export class TaskController {
 		);
 	}
 
-	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
+	updatePlan(actor: string, rawInput: unknown, actorGeneration?: number): UpdatePlanResult {
 		return updatePlanForHost(
 			this.host,
 			{
@@ -723,6 +723,7 @@ export class TaskController {
 			},
 			actor,
 			rawInput,
+			actorGeneration,
 		);
 	}
 

@@ -587,7 +587,7 @@ export class StewardRuntime {
 			dissolveEmptyDepartment: (department, options) => rt.dissolveEmptyDepartment(department, options),
 			createTask: (target, text, assigner, source, brief, actorGeneration) => rt.createTask(target, text, assigner, source, brief, actorGeneration),
 			updateTask: (actor, taskId, patch, actorGeneration) => rt.updateTask(actor, taskId, patch, actorGeneration),
-			updatePlan: (actor, rawInput) => rt.updatePlan(actor, rawInput),
+			updatePlan: (actor, rawInput, actorGeneration) => rt.updatePlan(actor, rawInput, actorGeneration),
 			refreshMemberPlanStatus: (memberName, treeLines) => rt.refreshMemberPlanStatus(memberName, treeLines),
 			sendTalk: (from, targetRaw, text, taskId, signal) => rt.sendTalk(from, targetRaw, text, taskId, signal),
 			finishTask: (actor, taskId, opts) => rt.finishTask(actor, taskId, opts),
@@ -3670,8 +3670,8 @@ export class StewardRuntime {
 		});
 	}
 
-	updatePlan(actor: string, rawInput: unknown): UpdatePlanResult {
-		return this.tasks.updatePlan(actor, rawInput);
+	updatePlan(actor: string, rawInput: unknown, actorGeneration?: number): UpdatePlanResult {
+		return this.tasks.updatePlan(actor, rawInput, actorGeneration);
 	}
 
 	/**

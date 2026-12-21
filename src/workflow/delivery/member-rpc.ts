@@ -229,7 +229,7 @@ function executeMemberPlan(host: RuntimeHost, actor: MemberIdentity, event: Plan
 			? { advance: event.advance }
 			: { steps: event.steps }),
 	};
-	const result = host.updatePlan(actor.name, payload);
+	const result = host.updatePlan(actor.name, payload, actor.generation);
 	if (!result.ok) {
 		return { ok: false, text: result.message };
 	}
