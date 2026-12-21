@@ -1040,20 +1040,132 @@ function commandHeadIndex(
 	return idx;
 }
 
+const EXECUTABLE_GIT_ENV_VARS = new Set([
+	"GIT_SSH_COMMAND",
+	"GIT_EXTERNAL_DIFF",
+	"GIT_PAGER",
+	"GIT_EDITOR",
+	"GIT_ASKPASS",
+	"GIT_SEQUENCE_EDITOR",
+]);
+const DYNAMIC_EXECUTABLE_GIT_ENV_VALUE = "\u0000steward-dynamic-executable-git-env";
+
+interface ParsedEnvAssignmentWord {
+	name: string;
+	value: string;
+	dynamic: boolean;
+}
+
+/** Parse an assignment token while retaining whether its raw shell word contained an expansion. */
+function parseEnvAssignmentWord(
+	word: ShellWord | undefined,
+	fallback: string,
+): ParsedEnvAssignmentWord | undefined {
+	const match = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(fallback);
+	if (!match) return undefined;
+	return {
+		name: match[1]!,
+		value: match[2]!,
+		dynamic: Boolean(word?.expanded || (word?.expansions?.length ?? 0) > 0),
+	};
+}
+
+function recordExecutableGitEnv(env: Map<string, string>, assignment: ParsedEnvAssignmentWord): void {
+	if (!EXECUTABLE_GIT_ENV_VARS.has(assignment.name)) return;
+	env.set(assignment.name, assignment.dynamic ? DYNAMIC_EXECUTABLE_GIT_ENV_VALUE : assignment.value);
+}
+
+function seedExecutableGitEnv(initial?: ReadonlyMap<string, string>): Map<string, string> {
+	const env = new Map<string, string>();
+	if (!initial) return env;
+	for (const name of EXECUTABLE_GIT_ENV_VARS) {
+		const value = initial.get(name);
+		if (value !== undefined) env.set(name, value);
+	}
+	return env;
+}
+
+/** Whether an `env` option clears the inherited environment before applying assignments. */
+function envIgnoresInheritedEnvironment(opt: string): boolean {
+	if (opt === "--ignore-environment") return true;
+	if (!opt.startsWith("-") || opt.startsWith("--") || opt === "-") return false;
+	for (let pos = 1; pos < opt.length; pos++) {
+		const ch = opt[pos]!;
+		if (ch === "i") return true;
+		if (ch === "u" || ch === "C" || ch === "a") return false;
+	}
+	return false;
+}
+
+/** Parse `env -u`/`--unset`/attached unset options; returns the consumed name and span. */
+function envUnsetOption(
+	tokens: string[],
+	raw: readonly ShellWord[] | undefined,
+	idx: number,
+): { name?: string; dynamic: boolean; span: number } | undefined {
+	const opt = tokens[idx]!;
+	if (!opt.startsWith("-") || opt === "-" || opt === "--") return undefined;
+	if (opt === "-u" || opt === "--unset") {
+		const nameWord = raw?.[idx + 1];
+		return {
+			name: tokens[idx + 1],
+			dynamic: Boolean(nameWord?.expanded || (nameWord?.expansions?.length ?? 0) > 0),
+			span: 2,
+		};
+	}
+	if (opt.startsWith("--unset=")) {
+		const optWord = raw?.[idx];
+		return {
+			name: opt.slice("--unset=".length),
+			dynamic: Boolean(optWord?.expanded || (optWord?.expansions?.length ?? 0) > 0),
+			span: 1,
+		};
+	}
+	if (opt.startsWith("--")) return undefined;
+	for (let pos = 1; pos < opt.length; pos++) {
+		const ch = opt[pos]!;
+		if (ch === "u") {
+			const attached = opt.slice(pos + 1);
+			if (attached.length > 0) {
+				const optWord = raw?.[idx];
+				return {
+					name: attached,
+					dynamic: Boolean(optWord?.expanded || (optWord?.expansions?.length ?? 0) > 0),
+					span: 1,
+				};
+			}
+			const nameWord = raw?.[idx + 1];
+			return {
+				name: tokens[idx + 1],
+				dynamic: Boolean(nameWord?.expanded || (nameWord?.expansions?.length ?? 0) > 0),
+				span: 2,
+			};
+		}
+		if (ch === "C" || ch === "a") break;
+	}
+	return undefined;
+}
+
 /**
  * Collect the environment assignments placed before the command head (`FOO=1 git …`, `env FOO=1 git …`).
  * The guard itself only sees its own environment, so a command can redirect git's config discovery
  * (`GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.e … git e`, `env GIT_CONFIG_GLOBAL=… git q`) without
- * the guard noticing unless the prefix is parsed here.
+ * the guard noticing unless the prefix is parsed here. Executable `GIT_*` values also carry shell
+ * expansion information so dynamic values fail closed rather than collapsing to a harmless-looking string.
  */
-function commandPrefixEnv(tokens: string[]): Map<string, string> | undefined {
-	const env = new Map<string, string>();
+function commandPrefixEnv(
+	tokens: string[],
+	raw?: readonly ShellWord[],
+	inheritedExecutableEnv?: ReadonlyMap<string, string>,
+): Map<string, string> | undefined {
+	const env = seedExecutableGitEnv(inheritedExecutableEnv);
 	let idx = 0;
 	while (idx < tokens.length) {
 		const tok = tokens[idx]!;
-		const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(tok ?? "");
+		const assign = parseEnvAssignmentWord(raw?.[idx], tok);
 		if (assign) {
-			env.set(assign[1]!, assign[2]!);
+			if (EXECUTABLE_GIT_ENV_VARS.has(assign.name)) recordExecutableGitEnv(env, assign);
+			else env.set(assign.name, assign.value);
 			idx++;
 			continue;
 		}
@@ -1070,13 +1182,27 @@ function commandPrefixEnv(tokens: string[]): Map<string, string> | undefined {
 				idx++;
 				break;
 			}
+			if (base === "env") {
+				if (envIgnoresInheritedEnvironment(opt)) {
+					for (const name of EXECUTABLE_GIT_ENV_VARS) env.delete(name);
+				}
+				const unset = envUnsetOption(tokens, raw, idx);
+				if (unset) {
+					if (!unset.dynamic && unset.name !== undefined && EXECUTABLE_GIT_ENV_VARS.has(unset.name)) {
+						env.delete(unset.name);
+					}
+					idx += unset.span;
+					continue;
+				}
+			}
 			if (!opt || opt.startsWith("-")) {
 				idx += opt ? wrapperOptionInfo(base, opt).span : 1;
 				continue;
 			}
-			const inner = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(opt);
+			const inner = parseEnvAssignmentWord(raw?.[idx], opt);
 			if (base === "env" && inner) {
-				env.set(inner[1]!, inner[2]!);
+				if (EXECUTABLE_GIT_ENV_VARS.has(inner.name)) recordExecutableGitEnv(env, inner);
+				else env.set(inner.name, inner.value);
 				idx++;
 				continue;
 			}
@@ -1134,6 +1260,7 @@ interface ShellInspectState {
 	cwd: string | undefined;
 	dirStack: string[];
 	vars: Map<string, string>;
+	executableGitEnv: Map<string, string>;
 }
 
 const UNRESOLVED_PATH = "/__steward_unresolved_path__";
@@ -1215,6 +1342,61 @@ function hasOpaqueDynamicShellHead(command: string): boolean {
 		}
 	}
 	return false;
+}
+
+/** Track executable `GIT_*` env mutations that persist across shell segments. */
+function applyExecutableGitEnvSegment(words: readonly ShellWord[], env: Map<string, string>): void {
+	if (words.length === 0) return;
+	let start = 0;
+	while (start < words.length) {
+		const text = words[start]!.text;
+		if (text === "!" || text === "if" || text === "then" || text === "do" || text === "else" || text === "elif") {
+			start++;
+			continue;
+		}
+		break;
+	}
+	if (start >= words.length) return;
+
+	const assignments: ParsedEnvAssignmentWord[] = [];
+	let allAssignments = true;
+	for (let i = start; i < words.length; i++) {
+		const assignment = parseEnvAssignmentWord(words[i], words[i]!.text);
+		if (!assignment) {
+			allAssignments = false;
+			break;
+		}
+		assignments.push(assignment);
+	}
+	if (allAssignments && assignments.length > 0) {
+		for (const assignment of assignments) recordExecutableGitEnv(env, assignment);
+		return;
+	}
+
+	const head = commandBasename(words[start]!.text);
+	if (head === "export" || head === "declare" || head === "typeset" || head === "local") {
+		for (let i = start + 1; i < words.length; i++) {
+			const word = words[i]!;
+			if (word.text === "--" || (word.text.startsWith("-") && word.text.length > 1)) continue;
+			const assignment = parseEnvAssignmentWord(word, word.text);
+			if (assignment) recordExecutableGitEnv(env, assignment);
+		}
+		return;
+	}
+
+	if (head === "unset") {
+		const args = words.slice(start + 1);
+		// `unset -f` targets functions only; leave exported variables untouched.
+		if (args.some((word) => word.text.startsWith("-") && !word.text.startsWith("--") && word.text.slice(1).includes("f"))) {
+			return;
+		}
+		for (const word of args) {
+			if (word.text === "--" || (word.text.startsWith("-") && word.text.length > 1)) continue;
+			// A dynamically named unset cannot be proven to target the tracked variable, so keep the entry.
+			if (word.expanded || (word.expansions?.length ?? 0) > 0) continue;
+			if (EXECUTABLE_GIT_ENV_VARS.has(word.text)) env.delete(word.text);
+		}
+	}
 }
 
 /** Record simple `X=...` shell assignments so later segments can resolve `$X` paths. */
@@ -1355,6 +1537,7 @@ function inspectShellCommand(
 	baseCwd?: string,
 	sharedState?: ShellInspectState,
 	strictXargs = false,
+	initialExecutableEnv?: ReadonlyMap<string, string>,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
@@ -1362,6 +1545,7 @@ function inspectShellCommand(
 		cwd: baseCwd,
 		dirStack: [],
 		vars: new Map<string, string>(),
+		executableGitEnv: seedExecutableGitEnv(initialExecutableEnv),
 	};
 	const shellVars = shellState.vars;
 	const dirStack = shellState.dirStack;
@@ -1370,6 +1554,7 @@ function inspectShellCommand(
 	for (const segment of segments) {
 		const variants = tokenizeSegment(segment);
 		updateShellVarsFromSegment(variants[0] ?? [], shellVars, substitutions);
+		applyExecutableGitEnvSegment(variants[0] ?? [], shellState.executableGitEnv);
 		for (const rawWords of variants) {
 			const words = rawWords;
 			const tokens = words.map((word) => word.text);
@@ -1378,12 +1563,13 @@ function inspectShellCommand(
 			if (xargsStdinUnknown(tokens, strictXargs)) return true;
 			const commandCtx: ShellVarContext = { vars: shellVars, substitutions };
 			const commandCwd = resolveWrapperChdirCwd(tokens, words, cwd, commandCtx);
+			const commandEnv = commandPrefixEnv(tokens, words, shellState.executableGitEnv);
 			// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
 			// Only an `env` in command-head position (after sudo/command/timeout wrappers) counts: `echo env -S '…'` is just text.
 			const headIdx = commandHeadIndex(tokens, true, words);
 			if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
-				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
 			}
 			const headProbe: CommandHeadProbe = { expanded: false };
 			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
@@ -1397,7 +1583,7 @@ function inspectShellCommand(
 			if (headProbe.watchPayloadStart !== undefined) {
 				if (depth < 4) {
 					const payload = nestedShellPayload(tokens, words, headProbe.watchPayloadStart);
-					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
 				}
 				continue;
 			}
@@ -1406,7 +1592,7 @@ function inspectShellCommand(
 			if (headProbe.sawWrapper && /\s/.test(tokens[headIndex] ?? "")) {
 				if (depth < 4) {
 					const payload = nestedShellPayload(tokens, words, headIndex);
-					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
 				}
 				continue;
 			}
@@ -1491,7 +1677,7 @@ function inspectShellCommand(
 						payloadText = expandShellPositionals(payloadText, positionalArgs);
 					}
 					if (hasOpaqueDynamicShellHead(payloadText)) return true;
-					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
 				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
@@ -1521,19 +1707,19 @@ function inspectShellCommand(
 					const payloadRaw = raw.slice(i + 1, end);
 					if (payloadRaw.length > 0) {
 						const payload = joinShellWords(payloadRaw);
-						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs)) return true;
+						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
 					}
 					i = end;
 				}
 			}
-			if (matcher(cmd, rest, commandPrefixEnv(tokens), commandCwd, raw, segment, headProbe.expanded, commandCtx, headProbe.expandedHead)) {
+			if (matcher(cmd, rest, commandEnv, commandCwd, raw, segment, headProbe.expanded, commandCtx, headProbe.expandedHead)) {
 				return true;
 			}
 		}
 	}
 	for (let i = 0; i < substitutions.length; i++) {
 		if (handledSubstitutions.has(i)) continue;
-		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd, undefined, strictXargs)) return true;
+		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd, undefined, strictXargs, shellState.executableGitEnv)) return true;
 	}
 	shellState.cwd = cwd;
 	return false;
@@ -2808,6 +2994,38 @@ function isReadOnlyGitAction(sub: string | undefined, args: string[]): boolean {
 	return false;
 }
 
+/** Inspect executable `GIT_*` env values of a git invocation as nested shell commands. */
+function executableGitEnvMutatesForeign(
+	env: Map<string, string> | undefined,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	gitCwd: string,
+	ownWorktreesDir: string | undefined,
+	depth: number,
+): boolean {
+	if (!env) return false;
+	for (const name of EXECUTABLE_GIT_ENV_VARS) {
+		const value = env.get(name);
+		if (value === undefined) continue;
+		if (value === DYNAMIC_EXECUTABLE_GIT_ENV_VALUE) return true;
+		if (
+			containsCrossWorktreeWriteCommandWithContext(
+				value,
+				baseCwd,
+				repoRoot,
+				depth + 1,
+				ownWorktreesDir,
+				undefined,
+				undefined,
+				gitCwd,
+			)
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function tokensMutateForeignGit(
 	cmd: string,
 	rest: string[],
@@ -2897,6 +3115,7 @@ function tokensMutateForeignGit(
 		}
 	}
 	targetDirs.push(gitCwd);
+	if (executableGitEnvMutatesForeign(env, baseCwd, repoRoot, gitCwd, ownWorktreesDir, depth)) return true;
 	const subIdx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
 	const sub = subIdx >= 0 ? rest[subIdx] : undefined;
 	const subArgs = subIdx >= 0 ? rest.slice(subIdx + 1) : [];

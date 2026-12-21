@@ -1634,3 +1634,79 @@ describe("worktree-guard: fd/rg command-execution options", () => {
 		}
 	});
 });
+
+describe("worktree-guard: executable GIT_* environment commands", () => {
+	it("blocks executable GIT_* values across prefixes, env, declarations, segments, and unset edge cases", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const payload = `sh -c "touch ${repo}/src/a.ts"`;
+		const blocked = [
+			`GIT_EXTERNAL_DIFF='${payload}' git diff`,
+			`GIT_SSH_COMMAND='${payload}' git ls-remote ssh://nowhere/x`,
+			`GIT_PAGER='${payload}' git log`,
+			`GIT_EDITOR='${payload}' git commit`,
+			`GIT_ASKPASS='${payload}' git fetch`,
+			`GIT_SEQUENCE_EDITOR='${payload}' git rebase -i HEAD`,
+			`env GIT_PAGER='${payload}' git log`,
+			`env GIT_SSH_COMMAND='${payload}' git ls-remote ssh://nowhere/x`,
+			`export GIT_PAGER='${payload}'; git log`,
+			`declare GIT_PAGER='${payload}'; git log`,
+			`typeset GIT_EDITOR='${payload}'; git commit`,
+			`local GIT_ASKPASS='${payload}'; git fetch`,
+			`GIT_SEQUENCE_EDITOR='${payload}'; git rebase -i HEAD`,
+			`GIT_PAGER="$UNKNOWN" git log`,
+			`GIT_PAGER=$(echo cat) git log`,
+			`export GIT_PAGER='${payload}'; unset -f GIT_PAGER; git log`,
+			`export GIT_PAGER='${payload}'; unset "$UNKNOWN"; git log`,
+			`export GIT_PAGER='${payload}'; bash -c 'git log'`,
+			`GIT_EDITOR='${payload}' sh -c 'git commit'`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected executable GIT_* env block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+			expect(
+				containsCrossWorktreeWriteCommand(command, ownWt, repo),
+				`expected direct executable GIT_* env block: ${command}`,
+			).toBe(true);
+		}
+	});
+
+	it("allows safe executable GIT_* literals and clears them through unset or env -u", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const payload = `sh -c "touch ${repo}/src/a.ts"`;
+		const allowed = [
+			"GIT_PAGER=cat git log",
+			"GIT_EDITOR=vim git commit",
+			"GIT_SSH_COMMAND='ssh -o BatchMode=yes' git fetch",
+			"GIT_EXTERNAL_DIFF='diff -u' git diff",
+			"GIT_ASKPASS=/bin/true git fetch",
+			"GIT_SEQUENCE_EDITOR=true git rebase -i HEAD",
+			"env GIT_PAGER=cat git log",
+			"env GIT_PAGER=cat GIT_EDITOR=vim git log",
+			"export GIT_PAGER=cat; git log",
+			"declare GIT_PAGER=cat; git log",
+			"GIT_PAGER=cat; git log",
+			`GIT_PAGER='${payload}'; unset GIT_PAGER; git log`,
+			`GIT_PAGER='${payload}'; unset -v GIT_PAGER; git log`,
+			`export GIT_PAGER='${payload}'; env -u GIT_PAGER git log`,
+			`export GIT_PAGER='${payload}'; env -uGIT_PAGER git log`,
+			`GIT_PAGER='${payload}'; GIT_PAGER=cat git log`,
+			`GIT_PAGER='${payload}'; unset GIT_PAGER; GIT_PAGER=cat; git log`,
+			`export GIT_PAGER='${payload}'; env -i git log`,
+			"GIT_PAGER=cat bash -c 'git log'",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe executable GIT_* env allowed: ${command}`,
+			).toBeUndefined();
+			expect(
+				containsCrossWorktreeWriteCommand(command, ownWt, repo),
+				`expected direct safe executable GIT_* env allowed: ${command}`,
+			).toBe(false);
+		}
+	});
+});
