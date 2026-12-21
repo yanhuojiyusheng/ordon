@@ -1119,6 +1119,7 @@ check("codemode: the exposure:model-only matrix is symmetric on both sides and t
 		"src/tools/member/create-wf.ts",
 		"src/tools/member/update-wf.ts",
 		"src/tools/member/finish-wf.ts",
+		"src/tools/member/deliver.ts",
 		"src/tools/member/talk.ts",
 		"src/tools/member/report.ts",
 	];

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -726,5 +726,24 @@ describe("check:docs guards are fail-closed", () => {
 		} finally {
 			rmSync(sandbox, { recursive: true, force: true });
 		}
+	});
+
+	it("the check:docs exposure:model-only matrix covers every tool that declares exposure:model-only (including member deliver.ts)", () => {
+		const script = read("scripts/check-docs.mjs");
+		const block = /const modelOnlyFiles = \[([\s\S]*?)\];/.exec(script)?.[1];
+		expect(block, "scripts/check-docs.mjs must keep the modelOnlyFiles matrix").toBeTruthy();
+		const matrix = [...block!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+		const walk = (dir: string): string[] =>
+			readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+				const rel = `${dir}/${entry.name}`;
+				if (entry.isDirectory()) return walk(rel);
+				return entry.name.endsWith(".ts") ? [rel] : [];
+			});
+		const declared = walk("src/tools").filter((file) => read(file).includes('exposure: "model-only"'));
+		expect(matrix.includes("src/tools/member/deliver.ts"), "deliver.ts must be listed in the modelOnlyFiles matrix").toBe(true);
+		expect(
+			[...matrix].sort(),
+			"every tool declaring exposure:model-only must be registered in the check-docs matrix (and vice versa)",
+		).toEqual([...declared].sort());
 	});
 });
