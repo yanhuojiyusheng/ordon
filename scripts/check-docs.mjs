@@ -1494,10 +1494,35 @@ check("Repository: conflict-marker gate self-test (a synthetic git repo hits wor
 /**
  * Where a `/` may legally begin a regex literal instead of being a division: an expression start. The previous
  * non-blank character decides — one of `( = , : [ ! & | ? { } ; return` (plus the unary / operator siblings) or
- * nothing at all — otherwise the `/` is division and scanning simply moves on.
+ * nothing at all — otherwise the `/` is division and scanning simply moves on. A `)` always ends an expression here
+ * (`(a) / b` is division); the one `)` that starts a statement — a control-statement header close (`if (…) /re/`,
+ * `while (…) /re/`, `for (…) /re/`, `with (…) /re/`) — is tracked by the caller's code-state paren stack instead.
  */
 const REGEX_START_PUNCTUATION = new Set(["(", "=", ",", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
 const REGEX_START_KEYWORDS = ["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await", "new"];
+/** Statement keywords whose parenthesised header may be followed directly by a regex-starting statement. */
+const CONTROL_HEADER_KEYWORDS = new Set(["if", "while", "for", "with"]);
+/** Word immediately before `index` (skipping whitespace), with the property-access `.` guard applied. */
+const precedingWord = (text, index) => {
+	let cursor = index;
+	while (cursor > 0 && /\s/.test(text[cursor - 1])) cursor -= 1;
+	const end = cursor;
+	while (cursor > 0 && /[A-Za-z0-9_$]/.test(text[cursor - 1])) cursor -= 1;
+	if (cursor === end) return undefined;
+	if (cursor > 0 && text[cursor - 1] === ".") return undefined;
+	return { word: text.slice(cursor, end), start: cursor };
+};
+/** Whether the `(` at `index` opens a control-statement header (`if (…)`, `for await (…)`, …). */
+const opensControlHeader = (text, index) => {
+	const prev = precedingWord(text, index);
+	if (!prev) return false;
+	if (CONTROL_HEADER_KEYWORDS.has(prev.word)) return true;
+	if (prev.word === "await") {
+		const beforeAwait = precedingWord(text, prev.start);
+		return beforeAwait?.word === "for";
+	}
+	return false;
+};
 const regexCanStartAt = (text, index) => {
 	let cursor = index - 1;
 	while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
@@ -1535,7 +1560,7 @@ const stringLiteralsOf = (text) => {
 	const literals = [];
 	const broken = [];
 	/** `code` frames carry the brace depth of an ongoing `${...}` interpolation; the root code frame has depth 0. */
-	const stack = [{ kind: "code", braces: 0, start: 0 }];
+	const stack = [{ kind: "code", braces: 0, start: 0, parens: [] }];
 	let index = 0;
 	const closeLiteral = (frame) => literals.push({ value: frame.value, start: frame.start });
 	while (index < text.length) {
@@ -1555,20 +1580,37 @@ const stringLiteralsOf = (text) => {
 				continue;
 			}
 			if (char === '"' || char === "'") {
+				top.afterControlClose = false;
 				stack.push({ kind: "string", quote: char, start: index, value: "" });
 				index += 1;
 				continue;
 			}
 			if (char === "`") {
+				top.afterControlClose = false;
 				stack.push({ kind: "template", start: index, value: "" });
 				index += 1;
 				continue;
 			}
-			if (char === "/" && regexCanStartAt(text, index)) {
+			if (char === "/" && (top.afterControlClose || regexCanStartAt(text, index))) {
+				top.afterControlClose = false;
 				stack.push({ kind: "regex", start: index, cls: false });
 				index += 1;
 				continue;
 			}
+			// Track code-state parens so a `)` closing a control header (`if (…) /re/`) is distinguished from a `)`
+			// closing a call or grouping (`(a) / b` stays division). Comments and whitespace keep the flag alive.
+			if (char === "(") {
+				top.afterControlClose = false;
+				top.parens.push(opensControlHeader(text, index));
+				index += 1;
+				continue;
+			}
+			if (char === ")") {
+				top.afterControlClose = top.parens.pop() === true;
+				index += 1;
+				continue;
+			}
+			if (!/\s/.test(char)) top.afterControlClose = false;
 			if (top.braces > 0) {
 				if (char === "{") top.braces += 1;
 				else if (char === "}") {
@@ -1632,7 +1674,7 @@ const stringLiteralsOf = (text) => {
 				// template only after its matching brace, so the paused frame must be popped (not left underneath).
 				closeLiteral(top);
 				stack.pop();
-				stack.push({ kind: "code", braces: 1, start: index + 2, resumeTemplate: true });
+				stack.push({ kind: "code", braces: 1, start: index + 2, resumeTemplate: true, parens: [] });
 				index += 2;
 				continue;
 			}

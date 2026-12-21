@@ -680,6 +680,72 @@ describe("check:docs guards are fail-closed", () => {
 		}
 	});
 
+	it("the real check:docs prompt scan treats a regex after a control-statement header as a regex, not division", () => {
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
+			try {
+				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
+					cwd: root,
+					encoding: "utf8",
+					stdio: "pipe",
+					env,
+				});
+				return { ok: true, output: "" };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return {
+					ok: false,
+					output: `${failed.stdout ?? ""}${failed.stderr ?? ""}`,
+				};
+			}
+		};
+		expect(run().ok, "check:docs must be green before the control-header regex probe").toBe(true);
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-prompt-regex-"));
+		try {
+			const chinese = String.fromCharCode(0x4e2d, 0x6587);
+			// A `/` right after a control-statement header closes the header and starts a regex literal; the quote inside
+			// that regex (`/" /`) must not open a string frame and desynchronise the scanner.
+			const controlProbe = join(sandbox, "control-header-regex.ts");
+			writeFileSync(
+				controlProbe,
+				[
+					'if (cond) /"/.test(x);',
+					"while (cond) /re/.exec(s);",
+					'for (;;) /"/.test(x);',
+					'with (o) /"/.test(x);',
+					`const label = "${chinese}";`,
+				].join("\n"),
+			);
+			const failed = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_PROMPT_FILE: controlProbe });
+			expect(failed.ok, "the prompt gate must reject the Chinese literal after control-header regexes").toBe(false);
+			expect(failed.output, "the failure must name the Chinese literal gate").toContain("Chinese inside prompt literals");
+			expect(failed.output, "the failure must point at the probe file").toContain(controlProbe);
+			expect(failed.output, "control-header regexes must not desynchronise the scanner").not.toContain("never closes");
+
+			// Ordinary division after a parenthesised expression stays division: `/` does not start a regex, so a later
+			// string containing `/` keeps its quotes and the Chinese literal is still found.
+			const divisionProbe = join(sandbox, "division.ts");
+			writeFileSync(
+				divisionProbe,
+				[
+					"const a = 1;",
+					"const b = 2;",
+					"const ratio = (a) / (b);",
+					`const path = "/tmp/" + "${chinese}";`,
+				].join("\n"),
+			);
+			const failedDivision = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_PROMPT_FILE: divisionProbe });
+			expect(failedDivision.ok, "the prompt gate must reject the Chinese literal after a division").toBe(false);
+			expect(failedDivision.output, "the failure must name the Chinese literal gate").toContain("Chinese inside prompt literals");
+			expect(failedDivision.output, "the failure must point at the probe file").toContain(divisionProbe);
+			expect(failedDivision.output, "division must not be misread as a regex literal").not.toContain("never closes");
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	});
+
 	it("the real check:docs git scans ignore inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE", () => {
 		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
