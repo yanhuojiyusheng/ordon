@@ -19,6 +19,7 @@ import {
 	isSafeScratchDest,
 	isWorktreeNodeModulesWritePath,
 	isWorktreeOutOfBoundsWritePath,
+	normalizeToolInputPath,
 	resolveWorktreeMainRoot,
 	rewriteWorktreeBashEnv,
 } from "./path-policy.ts";
@@ -93,7 +94,7 @@ export function checkWorktreeToolCall(
 			const allowReadOnlyTmp = Boolean(rawPath) && isReadOnlyTaskAllowedWritePath(rawPath!, cwd, options.repoRoot);
 			let allowExternalScratch = false;
 			if (!allowReadOnlyTmp && rawPath && isSafeScratchDest(rawPath)) {
-				const normalizedRaw = rawPath.trim().replace(/\\/g, "/");
+				const normalizedRaw = normalizeToolInputPath(rawPath).trim().replace(/\\/g, "/");
 				if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) {
 					allowExternalScratch = true;
 				} else {

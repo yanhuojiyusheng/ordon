@@ -1,10 +1,12 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import {
 	dirname,
 	isAbsolute,
 	join,
 	resolve,
 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { matchesScopePattern, type WriteScopeEntry } from "../../workflow/brief.ts";
 import {
 	BASH_PNPM_ENV_PREFIX,
@@ -42,6 +44,28 @@ function isOwnScratchWorktreePath(abs: string, normCwd: string, explicitOwnWorkt
 	} catch {
 		return false;
 	}
+}
+
+const TOOL_PATH_UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/**
+ * Reproduce Pi's `resolveToCwd` input normalization for `write`/`edit` paths: unicode-space folding, `@` prefix stripping,
+ * `~` home expansion and `file://` URL decoding, in Pi's own order. The guards must judge the path the tool will actually
+ * write, not the raw spelling (otherwise `@/abs/path` or `~/x` reads as a harmless worktree-relative name while Pi writes outside).
+ */
+export function normalizeToolInputPath(rawPath: string): string {
+	let normalized = rawPath.replace(TOOL_PATH_UNICODE_SPACES, " ");
+	if (normalized.startsWith("@")) normalized = normalized.slice(1);
+	if (normalized === "~") return homedir();
+	if (normalized.startsWith("~/") || normalized.startsWith("~\\")) return join(homedir(), normalized.slice(2));
+	if (/^file:\/\//i.test(normalized)) {
+		try {
+			return fileURLToPath(normalized);
+		} catch {
+			return normalized;
+		}
+	}
+	return normalized;
 }
 
 export function canonicalExistingPath(target: string): string {
@@ -135,7 +159,7 @@ export function isNodeModulesPath(rawPath: string): boolean {
 }
 
 export function isSafeScratchDest(rawPath: string): boolean {
-	const cleaned = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
+	const cleaned = normalizeToolInputPath(rawPath).trim().replace(/\\/g, "/").replace(/\/+$/, "");
 	if (!cleaned) return false;
 	if (cleaned.split("/").includes("..")) return false;
 	return (
@@ -152,7 +176,7 @@ export function isSafeScratchDest(rawPath: string): boolean {
 
 /** Whether the target path of `write`/`edit` falls inside the isolated worktree's `node_modules` tree (temporary `/tmp` directories are allowed). */
 export function isWorktreeNodeModulesWritePath(rawPath: string, cwd: string, isolated = false): boolean {
-	const trimmed = rawPath.trim();
+	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	if (/^(?:\$TMPDIR|\$\{TMPDIR\})(?:\/|$)/.test(normalizedRaw) && !normalizedRaw.split("/").includes("..")) return false;
@@ -195,7 +219,7 @@ export function isWorktreeOutOfBoundsWritePath(
 	ownWorktreesDir?: string,
 ): boolean {
 	if (!isolated && !isIsolatedWorktreeDir(cwd)) return false;
-	const trimmed = rawPath.trim();
+	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	// Pass only the unexpanded `$TMPDIR` temporary-directory expression directly; real paths (including `/tmp`) must first be checked against the current repo's `mainRoot`,
@@ -251,7 +275,7 @@ export function managerNeedsReadOnlyBash(cwd: string, hasWorktreeLock = false, p
 
 /** Whether a manager that has not entered its isolated worktree is trying to rewrite files in the git root repository directly. */
 export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
-	const normalizedRaw = rawPath.trim();
+	const normalizedRaw = normalizeToolInputPath(rawPath).trim();
 	if (!normalizedRaw) return false;
 	const gitRoot = repoRoot ? canonicalExistingPath(repoRoot) : findNearestGitRoot(cwd);
 	if (!gitRoot) return false;
@@ -270,7 +294,7 @@ export function isManagerRootRepoWritePath(rawPath: string, cwd: string, repoRoo
 
 /** Whether the `write`/`edit` target path of a read-only analysis task (`readOnly: true`) falls inside the allowed `.pi/steward/tmp/**` temporary directory. */
 export function isReadOnlyTaskAllowedWritePath(rawPath: string, cwd: string, repoRoot?: string): boolean {
-	const trimmed = rawPath.trim();
+	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return false;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
 	const abs = canonicalExistingPath(isAbsolute(normalizedRaw) ? normalizedRaw : resolve(cwd, normalizedRaw))
@@ -303,7 +327,7 @@ export function findWriteScopeViolationPath(
 	ownWorktreesDir?: string,
 ): string | undefined {
 	if (writeScope.length === 0) return undefined;
-	const trimmed = rawPath.trim();
+	const trimmed = normalizeToolInputPath(rawPath).trim();
 	if (!trimmed) return undefined;
 	if (isReadOnlyTaskAllowedWritePath(trimmed, cwd, repoRoot)) return undefined;
 	const normalizedRaw = trimmed.replace(/\\/g, "/");
