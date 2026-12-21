@@ -4145,12 +4145,13 @@ function readAttachedDevToolShortPathValue(
 	return trimmed.startsWith("=") ? trimmed.slice(1) : trimmed;
 }
 
-const TSC_OUTPUT_OPTIONS = ["--outDir", "--outFile", "--tsBuildInfoFile", "--declarationDir"] as const;
+const TSC_OUTPUT_OPTIONS = ["--outDir", "--outFile", "--tsBuildInfoFile", "--declarationDir", "--generateTrace"] as const;
 const TSC_OUTPUT_PREFIX_MIN: Record<string, number> = {
 	"--outDir": 6,
 	"--outFile": 6,
 	"--tsBuildInfoFile": 5,
 	"--declarationDir": "--declaration".length + 1,
+	"--generateTrace": "--generate".length,
 };
 
 function resolveTscOutputOption(name: string): string | undefined {
@@ -4276,6 +4277,12 @@ function devToolMutatesForeignPath(
 				const outputOption = resolveTscOutputOption(name);
 				if (outputOption) {
 					if (outputOption === "--outDir" || outputOption === "--outFile") explicitOutput = true;
+					if (outputOption === "--generateTrace") {
+						const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+						if (value.consumed) i += 1;
+						if (isForeign(value.resolved)) return true;
+						continue;
+					}
 					const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
 					if (value.consumed) i += 1;
 					if (isForeign(value.resolved)) return true;
