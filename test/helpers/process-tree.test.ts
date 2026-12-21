@@ -14,11 +14,26 @@ import { captureProcessIdentity, childEnumMode, descendantPids, isSameProcessIns
  * runner domain and is not mixed in here.
  */
 
-/** Bounded polling until a file lands on disk (fixture handshake, not a performance assertion). */
-async function waitForFile(path: string, timeoutMs: number): Promise<boolean> {
+/** Bounded polling until a pid file lands with a complete positive integer (avoids racing `>` truncation before `echo`). */
+async function waitForPidFile(path: string, timeoutMs: number): Promise<number> {
 	const deadline = Date.now() + timeoutMs;
-	while (!existsSync(path) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
-	return existsSync(path);
+	const readPid = (): number => {
+		if (!existsSync(path)) return 0;
+		try {
+			const raw = readFileSync(path, "utf8").trim();
+			if (!/^\d+$/.test(raw)) return 0;
+			const pid = Number(raw);
+			return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
+		} catch {
+			return 0;
+		}
+	};
+	let pid = readPid();
+	while (pid === 0 && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		pid = readPid();
+	}
+	return pid;
 }
 
 /** Whether the child process is already reaped (a zombie counts as exited: it is merely waiting for its parent to reap it). */
@@ -53,15 +68,13 @@ it("process-tree helper: finds direct children and grandchildren from the parent
 	}
 	const dir = mkdtempSync(join(tmpdir(), "steward-pt-"));
 	const pidFile = join(dir, "grandchild.pid");
-	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1"; wait', "--", pidFile], { stdio: "ignore" });
+	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait', "--", pidFile], { stdio: "ignore" });
 	const shellPid = shell.pid ?? 0;
 	try {
-		expect(await waitForFile(pidFile, 10_000), `grandchild pid was not written to disk, cannot verify descendant enumeration: ${pidFile}`).toBeTruthy();
-		const raw = readFileSync(pidFile, "utf8");
-		const grandchildPid = Number(raw.trim());
+		const grandchildPid = await waitForPidFile(pidFile, 10_000);
 		expect(
 			Number.isSafeInteger(grandchildPid) && grandchildPid > 0,
-			`pid file should contain a positive integer, got ${JSON.stringify(raw)}`,
+			`grandchild pid was not written to disk, cannot verify descendant enumeration: ${pidFile} (got ${grandchildPid})`,
 		).toBeTruthy();
 		const descendants = descendantPids(process.pid);
 		expect(
@@ -111,13 +124,12 @@ it("process-tree helper: a recycled pid is rejected by a stale identity, while t
 	}
 	const dir = mkdtempSync(join(tmpdir(), "steward-pt-identity-"));
 	const pidFile = join(dir, "grandchild.pid");
-	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1"; wait', "--", pidFile], { stdio: "ignore" });
+	const shell = spawn("sh", ["-c", 'sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; wait', "--", pidFile], { stdio: "ignore" });
 	const shellPid = shell.pid ?? 0;
 	let grandchildPid = 0;
 	try {
-		expect(await waitForFile(pidFile, 10_000), `grandchild pid file was not written: ${pidFile}`).toBeTruthy();
-		grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
-		expect(grandchildPid > 0, `pid file should contain a positive integer, got ${grandchildPid}`).toBe(true);
+		grandchildPid = await waitForPidFile(pidFile, 10_000);
+		expect(grandchildPid > 0, `pid file should contain a positive integer, got ${grandchildPid} (${pidFile})`).toBe(true);
 		const identity = captureProcessIdentity(shellPid);
 		expect(
 			identity !== undefined && /^\d+$/.test(identity.startTime),
