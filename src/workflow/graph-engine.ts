@@ -75,7 +75,7 @@ import {
 } from "./graph-model.js";
 import { renderWorkflowGraph } from "./graph-render.js";
 import {
-	appendWorkflowHistory,
+	archiveWorkflowRecord,
 	mutateWorkflowLedger,
 	ownWorkflow,
 	readWorkflowHistory,
@@ -1195,8 +1195,8 @@ function archiveWorkflow(
 	host: RuntimeHost,
 	wf: GraphWorkflowRecord,
 	status: "completed" | "cancelled",
-	options: { reason?: string; mergedAt?: number } = {},
-): void {
+	options: { reason?: string; mergedAt?: number; finishedAt?: number } = {},
+): { ok: true } | { ok: false; message: string } {
 	const record: GraphWorkflowHistoryRecord = {
 		version: 3,
 		id: wf.id,
@@ -1213,19 +1213,19 @@ function archiveWorkflow(
 		nodeCount: wf.nodeOrder.length,
 		edgeCount: wf.edges.length,
 		createdAt: wf.createdAt,
-		finishedAt: Date.now(),
+		// The terminal transition stamped updatedAt, so a retried/reconciled archive keeps the original finish time.
+		finishedAt: options.finishedAt ?? wf.updatedAt,
 		...(options.reason ? { reason: options.reason } : {}),
 		nodeSummary: summarizeRoundNodes(wf),
 		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory } : {}),
 		topology: archivedTopologyOf(wf),
 	};
-	appendWorkflowHistory(host.paths, record);
-	mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-		if (ownWorkflow(ledger, wf.id)) {
-			delete ledger.workflows[wf.id];
-			markDirty();
-		}
-	});
+	try {
+		// Single state-lock transaction (append history, then drop the ledger row); a throwing append keeps the ledger row intact.
+		archiveWorkflowRecord(host.paths, record);
+	} catch (error) {
+		return { ok: false, message: error instanceof Error ? error.message : String(error) };
+	}
 	// Clean up per-workflow merge/verification artifacts (including prior rounds & steps) once durably archived.
 	clearPendingWorktreeMergeMarker(host.paths, wf.id);
 	const verIdsToClear = new Set<string>([wf.id]);
@@ -1246,6 +1246,7 @@ function archiveWorkflow(
 	for (const vid of verIdsToClear) {
 		clearTaskVerification(host.paths, vid);
 	}
+	return { ok: true };
 }
 
 function workflowParticipantMembers(host: RuntimeHost, wf: GraphWorkflowRecord): string[] {
@@ -1835,8 +1836,16 @@ async function executeEffects(
 				return { notes: inlineNotes, warnings, parallelNotes };
 			}
 		}
-		archiveWorkflow(host, cancelled, "cancelled", { reason });
-		const card = formatCancelledCard(host, cancelled, reason);
+		const archived = archiveWorkflow(host, cancelled, "cancelled", { reason });
+		const cardBase = formatCancelledCard(host, cancelled, reason);
+		const card = archived.ok
+			? cardBase
+			: `${cardBase}\n[archive pending] ${clipText(redactCommandSecrets(archived.message), 240, "…")} (the workflow stays cancelled in the ledger; retry finish_wf or restart to reconcile the archive)`;
+		if (!archived.ok) {
+			const warning = `workflow ${cancelled.id} was cancelled but its archive could not be written: ${archived.message}`;
+			host.onWarning(warning);
+			warnings.push(warning);
+		}
 		if (options.inline) inlineNotes.push(card);
 		else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
 		await triggerDownstreamWorkflows(host, hooks, cancelled.id);
@@ -1945,8 +1954,14 @@ function settleQuiescence(
 	}
 
 	// kind === "completed" (auto-archived pure read-only / no-worktree workflow)
-	const card = formatCompletedOrSettlementCard(host, out.snapshot, false);
-	archiveWorkflow(host, out.snapshot, "completed");
+	const cardBase = formatCompletedOrSettlementCard(host, out.snapshot, false);
+	const archived = archiveWorkflow(host, out.snapshot, "completed");
+	const card = archived.ok
+		? cardBase
+		: `${cardBase}\n[archive pending] ${clipText(redactCommandSecrets(archived.message), 240, "…")} (the workflow stays completed in the ledger; retry finish_wf or restart to reconcile the archive)`;
+	if (!archived.ok) {
+		host.onWarning(`workflow ${out.snapshot.id} completed but its archive could not be written: ${archived.message}`);
+	}
 	if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
 	notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: false, eventType: "delivery" });
 	return { triggerWfId: out.snapshot.id, completedSnapshot: out.snapshot };
@@ -2205,10 +2220,95 @@ export function hasActiveWorkflowForOwnerForHost(host: RuntimeHost, owner: strin
 	return false;
 }
 
-/** Relaunch `run` nodes that were executing when the process restarted. */
+/**
+ * Best-effort reconstruction of the terminal reason for a ledger row that reached a terminal status but never got
+ * archived (crash or failed append between the terminal write and the archive). The cancelled node blockReasons are
+ * the durable evidence left in the ledger; anything else simply omits the reason instead of inventing one.
+ */
+function terminalArchiveReasonOf(wf: GraphWorkflowRecord): string | undefined {
+	if (wf.status !== "cancelled") return undefined;
+	const cancelledNodes = Object.values(wf.nodes).filter((n) => n.state === "cancelled");
+	const distinct = [...new Set(cancelledNodes.map((n) => n.blockReason?.trim() ?? "").filter(Boolean))];
+	if (distinct.length === 1) return distinct[0];
+	if (distinct.length === 0) return undefined;
+	return cancelledNodes
+		.map((n) => `node "${n.id}": ${n.blockReason?.trim() || "task was cancelled"}`)
+		.join("; ");
+}
+
+/**
+ * Why a terminal ledger row must not be archived yet (undefined = safe to archive now). A crash in the middle of a
+ * cancel can leave the row cancelled while its step tasks are still active or its worktree is still on disk; archiving
+ * would orphan the task and release the worktree ownership guard without cleanup, so such a row is demoted back to
+ * `awaiting_settlement` and the operator retries `finish_wf({ outcome: "cancelled" })`.
+ */
+function terminalArchiveBlockedBy(host: RuntimeHost, wf: GraphWorkflowRecord): string | undefined {
+	if (wf.status !== "cancelled") return undefined;
+	if (wf.worktreeId && host.worktreeOf(wf.worktreeId)) return `its worktree ${wf.worktreeId} is still present`;
+	for (const node of Object.values(wf.nodes)) {
+		for (const taskId of [node.taskId, ...(node.historyTaskIds ?? [])]) {
+			if (!taskId) continue;
+			if (host.assignedTasks.has(taskId) || host.pending.has(taskId)) return `step task ${taskId} is still active`;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Startup/resume reconciliation for terminal-workflow archival. A `completed`/`cancelled` ledger row that is still live
+ * means the process stopped (or the history append failed) between writing the terminal status and archiving it:
+ * finish the archive idempotently now (no duplicate history line, no lost row on failure), or demote a cancelled row
+ * whose tasks/worktree still need the explicit cancel pass. Returns true when the row was archived.
+ */
+function reconcileTerminalWorkflowForHost(
+	host: RuntimeHost,
+	hooks: WorkflowEngineHooks,
+	wf: GraphWorkflowRecord,
+): boolean {
+	const status = wf.status;
+	if (status !== "completed" && status !== "cancelled") return false;
+	const blockedBy = terminalArchiveBlockedBy(host, wf);
+	if (blockedBy) {
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const live = ownWorkflow(ledger, wf.id);
+			if (!live || (live.status !== "completed" && live.status !== "cancelled")) return;
+			live.status = "awaiting_settlement";
+			live.updatedAt = Date.now();
+			markDirty();
+		});
+		host.onWarning(
+			`workflow ${wf.id} was left ${status} but ${blockedBy}; reset it to awaiting_settlement so finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) can be retried`,
+		);
+		return false;
+	}
+	const archived = archiveWorkflow(host, wf, status, {
+		reason: terminalArchiveReasonOf(wf),
+		finishedAt: wf.updatedAt,
+	});
+	if (!archived.ok) {
+		host.onWarning(`workflow ${wf.id} is ${status} but its archive could not be completed: ${archived.message}; it stays in the ledger for a later retry`);
+		return false;
+	}
+	void triggerDownstreamWorkflows(host, hooks, wf.id).catch((error) => {
+		appendCrashLog({
+			source: "workflow-reconcile",
+			cwd: host.cwd,
+			summary: `workflow archive reconciliation downstream wake failed for ${wf.id}: ${(error as Error).message}`,
+			error,
+		});
+	});
+	return true;
+}
+
+/** Relaunch `run` nodes that were executing when the process restarted, and reconcile terminal-but-unarchived rows. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
+	host.reloadAssignedTasks();
 	const ledger = readWorkflowLedger(host.paths);
 	for (const wf of Object.values(ledger.workflows)) {
+		if (wf.status === "completed" || wf.status === "cancelled") {
+			reconcileTerminalWorkflowForHost(host, hooks, wf);
+			continue;
+		}
 		if (wf.status !== "running") continue;
 		for (const node of Object.values(wf.nodes)) {
 			if (node.kind === "run" && node.state === "running") launchRun(host, hooks, wf.id, node.id);
@@ -2868,6 +2968,25 @@ export async function finishWfForHost(
 				continue;
 			}
 
+			// A terminal row still in the ledger means an earlier archive attempt stopped half-way (failed append or crash):
+			// finish the archive idempotently instead of re-running merge/drop and appending a second history line.
+			if (wf.status === "completed" || wf.status === "cancelled") {
+				const archivedNow = archiveWorkflow(host, wf, wf.status, {
+					reason: terminalArchiveReasonOf(wf),
+					finishedAt: wf.updatedAt,
+				});
+				results.push({
+					wfId: entry.wfId,
+					ok: archivedNow.ok,
+					outcome: entryOutcome,
+					message: archivedNow.ok
+						? `Workflow "${entry.wfId}" was already ${wf.status} and is now archived (no finish_wf needed).`
+						: `Workflow "${entry.wfId}" is ${wf.status} but archiving failed: ${archivedNow.message}. It stays in the ledger for a later retry.`,
+				});
+				if (archivedNow.ok) await triggerDownstreamWorkflows(host, hooks, entry.wfId);
+				continue;
+			}
+
 			if (entryOutcome === "cancelled") {
 				const reason = entry.summary ?? "Cancelled by owner";
 				const tasksToCancel: string[] = [];
@@ -2964,7 +3083,18 @@ export async function finishWfForHost(
 						continue;
 					}
 				}
-				if (archivedSnapshot) archiveWorkflow(host, archivedSnapshot, "cancelled", { reason });
+				if (archivedSnapshot) {
+					const archivedNow = archiveWorkflow(host, archivedSnapshot, "cancelled", { reason });
+					if (!archivedNow.ok) {
+						results.push({
+							wfId: entry.wfId,
+							ok: false,
+							outcome: "cancelled",
+							message: `Cancel of ${entry.wfId} finished but archiving failed: ${archivedNow.message}. The workflow stays cancelled in the ledger; retry finish_wf or restart to reconcile the archive.`,
+						});
+						continue;
+					}
+				}
 				await triggerDownstreamWorkflows(host, hooks, entry.wfId);
 				// Cancelling a workflow must release its temporary participants (standalone members and temporary departments) exactly like
 				// the done path and the auto-cancel path do: while the workflow was open their release was deferred without a hold marker,
@@ -3112,10 +3242,19 @@ export async function finishWfForHost(
 				return snap;
 			});
 			if (archivedSnapshot) {
-				archiveWorkflow(host, archivedSnapshot, "completed", {
+				const archivedNow = archiveWorkflow(host, archivedSnapshot, "completed", {
 					...(entry.summary ? { reason: entry.summary } : {}),
 					...(merged ? { mergedAt: Date.now() } : {}),
 				});
+				if (!archivedNow.ok) {
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: entryOutcome,
+						message: `Workflow "${entry.wfId}" completed but archiving failed: ${archivedNow.message}. It stays completed in the ledger; retry finish_wf or restart to reconcile the archive.`,
+					});
+					continue;
+				}
 			}
 			await triggerDownstreamWorkflows(host, hooks, entry.wfId);
 			const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, archivedSnapshot ?? wf, actor);

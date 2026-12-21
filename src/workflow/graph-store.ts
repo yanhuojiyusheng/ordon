@@ -339,12 +339,9 @@ export function mutateWorkflowLedger<T>(
 	return result;
 }
 
-/** Append an archived completed/cancelled workflow record to `logs/workflow-history.jsonl` (M13 redacted). */
-export function appendWorkflowHistory(
-	paths: Pick<StewardPaths, "locks" | "workflowHistory">,
-	record: GraphWorkflowHistoryRecord,
-): void {
-	const safe: GraphWorkflowHistoryRecord = {
+/** Redact every free-text field of an archived history record (M13) before it is persisted. */
+function redactHistoryRecord(record: GraphWorkflowHistoryRecord): GraphWorkflowHistoryRecord {
+	return {
 		...record,
 		...(record.name ? { name: redactCommandSecrets(record.name) } : {}),
 		...(record.reason ? { reason: redactCommandSecrets(record.reason) } : {}),
@@ -355,9 +352,68 @@ export function appendWorkflowHistory(
 		...(record.roundsHistory?.length ? { roundsHistory: record.roundsHistory.map(redactRoundArchive) } : {}),
 		...(record.topology ? { topology: redactTopology(record.topology) } : {}),
 	};
+}
+
+/**
+ * Identity of one archived workflow round. A workflow round can only terminate once (rework starts a new round
+ * from awaiting_settlement/blocked, never from a terminal status), so `(id, round, status)` is the dedupe key
+ * that makes a retried or reconciled archive never append the same round twice.
+ */
+function archiveRecordIdentity(record: Pick<GraphWorkflowHistoryRecord, "id" | "round" | "status">): string {
+	return `${record.id}\u0000${record.round}\u0000${record.status}`;
+}
+
+function historyAlreadyArchived(
+	paths: Pick<StewardPaths, "workflowHistory">,
+	record: GraphWorkflowHistoryRecord,
+): boolean {
+	const key = archiveRecordIdentity(record);
+	return readWorkflowHistory(paths).some((existing) => archiveRecordIdentity(existing) === key);
+}
+
+function appendHistoryRecordLocked(
+	paths: Pick<StewardPaths, "locks" | "workflowHistory">,
+	record: GraphWorkflowHistoryRecord,
+): boolean {
+	if (historyAlreadyArchived(paths, record)) return false;
+	mkdirSync(dirname(paths.workflowHistory), { recursive: true });
+	appendFileSync(paths.workflowHistory, `${JSON.stringify(record)}\n`, "utf8");
+	return true;
+}
+
+/** Append an archived completed/cancelled workflow record to `logs/workflow-history.jsonl` (M13 redacted, idempotent). */
+export function appendWorkflowHistory(
+	paths: Pick<StewardPaths, "locks" | "workflowHistory">,
+	record: GraphWorkflowHistoryRecord,
+): void {
+	const safe = redactHistoryRecord(record);
 	withStateLock(paths, () => {
-		mkdirSync(dirname(paths.workflowHistory), { recursive: true });
-		appendFileSync(paths.workflowHistory, `${JSON.stringify(safe)}\n`, "utf8");
+		appendHistoryRecordLocked(paths, safe);
+	});
+}
+
+/**
+ * Archive one finished workflow: append its history line and drop its live ledger row inside a single state-lock
+ * transaction. Idempotent, so a crashed or failed archive can simply be retried: the history append is deduped by
+ * `(id, round, status)` (a retry after a partial success never duplicates the line), and the append runs before the
+ * ledger write (a failing append throws while the ledger row is still intact instead of losing the archive).
+ */
+export function archiveWorkflowRecord(
+	paths: Pick<StewardPaths, "locks" | "workflows" | "workflowHistory">,
+	record: GraphWorkflowHistoryRecord,
+): { appended: boolean; deletedRow: boolean } {
+	const safe = redactHistoryRecord(record);
+	return withStateLock(paths, () => {
+		const appended = appendHistoryRecordLocked(paths, safe);
+		let deletedRow = false;
+		mutateWorkflowLedger(paths, (ledger, markDirty) => {
+			if (ownWorkflow(ledger, safe.id)) {
+				delete ledger.workflows[safe.id];
+				deletedRow = true;
+				markDirty();
+			}
+		});
+		return { appended, deletedRow };
 	});
 }
 
