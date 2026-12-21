@@ -1959,3 +1959,45 @@ describe("worktree-guard: here-string command substitutions", () => {
 		}
 	});
 });
+
+describe("worktree-guard: backslash-newline continuations cannot bypass write guards", () => {
+	it("blocks continued cross-worktree writes and raw git worktree mutations while allowing safe continuations", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const cont = String.fromCharCode(92, 10);
+		const isolatedOptions = { isolated: true, repoRoot: repo, role: "worker" as const };
+		for (const command of [
+			`rm ${cont}"${repo}/src/index.ts"`,
+			`git ${cont}-C "${repo}" commit -am x`,
+			`g${cont}it -C "${repo}" reset --hard`,
+			`touch ${cont}"${repo}/HACKED.txt"`,
+		]) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, isolatedOptions),
+				`expected continued cross-worktree write block: ${JSON.stringify(command)}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const nonIsolatedOptions = { isolated: false, repoRoot: repo, role: "worker" as const };
+		for (const command of [`git worktree ${cont}add /tmp/wt -b x`, `g${cont}it worktree remove /tmp/wt`]) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, repo, nonIsolatedOptions),
+				`expected continued raw git worktree block: ${JSON.stringify(command)}`,
+			).toEqual({ block: true, reason: WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON });
+		}
+
+		for (const command of [
+			`git ${cont}status`,
+			`rm ${cont}a.txt`,
+			`cat <<'EOF'\nrm ${cont}${repo}/src/index.ts\nEOF`,
+		]) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, isolatedOptions),
+				`expected safe continuation command allowed: ${JSON.stringify(command)}`,
+			).toBeUndefined();
+		}
+		expect(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: `git worktree ${cont}list` } }, repo, nonIsolatedOptions),
+			"read-only git worktree list with continuation stays allowed",
+		).toBeUndefined();
+	});
+});

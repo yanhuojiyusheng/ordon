@@ -871,3 +871,44 @@ it("worktree guard tokenizer: value-taking shell options and glued redirections 
 	}
 	expect(containsWorktreeDepInstallCommand("bash<<<'pnpm install'"), "the install guard splits the same glue").toBe(true);
 });
+
+it("worktree guard tokenizer: backslash-newline line continuations are removed outside quotes and preserved as data", () => {
+	const cont = String.fromCharCode(92, 10);
+	for (const cmd of [
+		`git ${cont}stash`,
+		`git ${cont} stash pop`,
+		`g${cont}it stash`,
+		`echo $(git ${cont}stash)`,
+		`echo "$(git ${cont}stash)"`,
+		"echo `git " + cont + "stash`",
+		`git "sta${cont}sh"`,
+		`bash -c 'git ${cont}stash'`,
+		`cat <<EOF\n$(git ${cont}stash)\nEOF`,
+	]) {
+		expect(containsGitStashCommand(cmd), `a continued git stash must be blocked: ${JSON.stringify(cmd)}`).toBe(true);
+	}
+	for (const cmd of [`pnpm ${cont}install`, `p${cont}npm add foo`, `npm in${cont}stall`]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `a continued package-manager write must be blocked: ${JSON.stringify(cmd)}`).toBe(true);
+	}
+	for (const cmd of [`ln ${cont}-s /repo/node_modules node_modules`, `l${cont}n -s /repo/node_modules node_modules`]) {
+		expect(containsWorktreeNodeModulesSymlinkCommand(cmd), `a continued node_modules symlink must be blocked: ${JSON.stringify(cmd)}`).toBe(true);
+	}
+
+	for (const cmd of [
+		"git status",
+		`git ${cont}status`,
+		`echo 'git ${cont}stash'`,
+		`echo "git ${cont}stash"`,
+		`rg 'git ${cont}stash' src`,
+		`cat <<'EOF'\ngit ${cont}stash\nEOF`,
+		`cat <<EOF\ngit ${cont}stash\nEOF`,
+		`sed 's/a${cont}b/c/' f`,
+		`awk 'BEGIN { print "a${cont}b" }' f`,
+		`perl -e 'print "a${cont}b"'`,
+	]) {
+		expect(containsGitStashCommand(cmd), `a literal/quoted continuation must stay allowed: ${JSON.stringify(cmd)}`).toBe(false);
+	}
+	for (const cmd of [`pnpm ${cont}check`, `echo 'pnpm ${cont}install'`]) {
+		expect(containsWorktreeDepInstallCommand(cmd), `a safe continuation must stay allowed: ${JSON.stringify(cmd)}`).toBe(false);
+	}
+});

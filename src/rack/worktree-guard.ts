@@ -592,7 +592,7 @@ function splitShellSegments(command: string): SplitResult {
 			while (j < command.length) {
 				const c = command[j]!;
 				if (c === "\\" && j + 1 < command.length) {
-					inner += command[j + 1]!;
+					if (command[j + 1] !== "\n") inner += command[j + 1]!;
 					j += 2;
 					continue;
 				}
@@ -622,7 +622,7 @@ function splitShellSegments(command: string): SplitResult {
 					continue;
 				}
 				if (c === "\\" && j + 1 < command.length) {
-					inner += c + command[j + 1]!;
+					if (command[j + 1] !== "\n") inner += c + command[j + 1]!;
 					j += 2;
 					continue;
 				}
@@ -651,6 +651,10 @@ function splitShellSegments(command: string): SplitResult {
 
 		if (quote === 2) {
 			if (ch === "\\" && next !== undefined) {
+				if (next === "\n") {
+					i++;
+					continue;
+				}
 				current += ch + next;
 				i++;
 				continue;
@@ -661,6 +665,10 @@ function splitShellSegments(command: string): SplitResult {
 		}
 
 		if (ch === "\\" && next !== undefined) {
+			if (next === "\n") {
+				i++;
+				continue;
+			}
 			current += ch + next;
 			i++;
 			atWordStart = false;
@@ -844,8 +852,10 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 				}
 			}
 			if (ch === "\\" && next !== undefined) {
-				if (next === "/" || next === "\\") basenameExpanded = false;
-				cur += next;
+				if (next !== "\n") {
+					if (next === "/" || next === "\\") basenameExpanded = false;
+					cur += next;
+				}
 				i++;
 			} else if (ch === '"') {
 				quote = 0;
@@ -857,6 +867,10 @@ function tokenizeSegment(segment: string): ShellWord[][] {
 			continue;
 		}
 		if (ch === "\\" && next !== undefined) {
+			if (next === "\n") {
+				i++;
+				continue;
+			}
 			if (next === "/" || next === "\\") basenameExpanded = false;
 			cur += next;
 			i++;
