@@ -274,7 +274,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # key point: no bare `start`. A non-subcommand first word is treated as a task.
         tm("send-keys", "-t", TMUX_SESSION, f"/steward {TASK}: assign one executor to handle it and accept it.", "C-m")
 
-        # new flow (932386f): boss itself creates the root task via `create_task({ target: "boss" })`,
+        # new flow: boss itself creates the root task via `create_wf({ target: "boss" })` (legacy `create_task`),
         # so there is no upfront plan confirmation dialog; within maxTeamSize the first hire batch joins the roster directly.
         hire_snap = await_direct_hire(cwd, screen)
         snapshots.update(hire_snap)
@@ -721,9 +721,9 @@ def busy_miss_reason(frame: str, session_dir: str, cwd: str) -> str:
     if not entries:
         # `read_session()` yields the session file path as the second item on success and the reason on failure; empty entries can only be a failure.
         return f"session unavailable: {note}"
-    assignment = first_assignment(entries)
+    assignment = first_assignment(entries, read_members(cwd))
     if not assignment:
-        return "nothing assigned yet: no successful create_task/talk result in the session"
+        return "nothing assigned yet: no successful create_wf/create_task/talk result in the session"
     task_id = assignment["taskId"]
     assign_ms = first_assign_ms(cwd, task_id)
     if assign_ms is None:
@@ -887,12 +887,27 @@ def message_texts(entry: dict, *roles: str) -> list[str]:
     return [part["text"] for part in content or [] if part.get("type") == "text"]
 
 
-# dispatch tool whitelist: now `create_task`, the historical path was talk (talk is conversation/rework only).
+# dispatch tool whitelist: v3 boss dispatch is `create_wf` (1-node shortcut `{target, goal}` or graph `{nodes}`);
+# legacy sessions dispatched with `create_task`, and the historical path was talk (conversation/rework only in v3).
 # filter by tool name only, not by roster target — the first recipient may be fired or regenerated later and is still the first.
-ASSIGN_TOOLS = {"talk", "create_task"}
+ASSIGN_TOOLS = {"talk", "create_task", "create_wf"}
 # codename at the `from` position of a receipt header: `[deliver v1 from <codename>] …` / `[report/done from <codename>] …` / `[reply from <codename>] (task …)`.
 RECEIPT_LABEL = re.compile(r"^\[(?:deliver(?:\s+v\d+)?|report/done|reply) from ([^\n]+?)\]")
+# task id at the `(task <id>)` position of any receipt header (v3 deliver/report and the legacy `(task <id>, report …)` form).
+RECEIPT_TASK_ID = re.compile(r"^\[(?:deliver(?:\s+v\d+)?|report/done|reply) from ([^\n]+?)\] \(task ([\w-]+)")
 RECEIPT_HEAD_PREFIXES = ("[deliver ", "[report/done from", "[reply from")
+# v3 single-shortcut `create_wf` result text: `Created wf-… -> <codename> …` (src/workflow/graph-engine.ts).
+CREATED_CODENAME = re.compile(r"^Created \S+(?: \([^)]*\))? -> ([^\s.\[]+)")
+
+
+def message_content_text(message: dict) -> str:
+    """Plain text of a message: a string content, or the joined `text` parts of a structured content list."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    return "\n".join(
+        part.get("text", "") for part in content or [] if isinstance(part, dict) and part.get("type") == "text"
+    )
 
 
 def tool_calls(entry: dict) -> list[dict]:
@@ -903,17 +918,44 @@ def tool_calls(entry: dict) -> list[dict]:
     return [b for b in message.get("content") or [] if isinstance(b, dict) and b.get("type") == "toolCall"]
 
 
-def assignments(entries: list[dict]) -> list[dict]:
+def dispatch_codename(message: dict, targets: list[str]) -> str:
+    """Codename printed by a v3 single-shortcut `create_wf` result (`Created wf-… -> <codename>`); empty for graphs."""
+    if len(targets) != 1:
+        return ""
+    for line in message_content_text(message).splitlines():
+        match = CREATED_CODENAME.match(line.strip())
+        if match:
+            return match.group(1)
+    return ""
+
+
+def receipt_task_id(entries: list[dict], codename: str, after: int = -1) -> str:
+    """Member task id of the first boss receipt from `codename` after entry index `after` (empty when none)."""
+    if not codename:
+        return ""
+    for entry in entries[after + 1 :]:
+        for text in message_texts(entry, "user"):
+            match = RECEIPT_TASK_ID.match(text)
+            if match and match.group(1) == codename:
+                return match.group(2)
+    return ""
+
+
+def assignments(entries: list[dict], members: dict[str, dict] | None = None) -> list[dict]:
     """Every task dispatched to a member in the session, in dispatch order.
 
-    toolCall and toolResult must be paired by `toolCallId`: the first `create_task` result in a real Pi is
-    the root task boss creates for itself (`target=boss`); taking the first toolResult blindly treats it as the first dispatch,
-    turning the following report/receipt/codename checks red three times over. Recipients of boss/self never count as a dispatch.
+    toolCall and toolResult must be paired by `toolCallId`: the first root-building result in a real Pi is the
+    task boss creates for itself (`create_task({ target: "boss" })` / v3 `create_wf({ target: "boss" })` with
+    `details.isBossRoot`); taking the first toolResult blindly treats it as the first dispatch, turning the following
+    report/receipt/codename checks red three times over. Recipients of boss/self never count as a dispatch.
+    v3 boss dispatch is `create_wf`: its result details are `{ ok, wfId, wfIds, round }` with no `taskId`/`target`/
+    `codename` (`src/tools/boss/create-wf.ts`), so the recipient is read from the paired tool call arguments and the
+    member task id is bound from the boss receipt (`[deliver v1 from <codename>] (task <id>) …`) in the same session.
     Only the tool result's success is inspected: no requirement that a report exists, no roster filtering.
     """
     calls: dict[str, dict] = {}
     out: list[dict] = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
         for block in tool_calls(entry):
             key = str(block.get("id") or "")
             if key:
@@ -921,13 +963,32 @@ def assignments(entries: list[dict]) -> list[dict]:
         message = entry.get("message") or {}
         if message.get("role") != "toolResult" or message.get("isError"):
             continue
-        if message.get("toolName") not in ASSIGN_TOOLS:
+        name = message.get("toolName")
+        if name not in ASSIGN_TOOLS:
             continue
         details = message.get("details") or {}
+        block = calls.get(str(message.get("toolCallId") or "")) or {}
+        if name == "create_wf":
+            # Boss's own root objective (`create_wf({ target: "boss" })`, details.isBossRoot) is never a dispatch.
+            if details.get("isBossRoot"):
+                continue
+            targets = [t for t in tool_call_targets(block) if t.casefold() not in SELF_TARGETS]
+            if not targets:
+                continue
+            text_codename = dispatch_codename(message, targets)
+            wf_id = str(details.get("wfId") or "").strip()
+            for target in targets:
+                codename = str(details.get("codename") or "").strip() or text_codename
+                if not codename:
+                    codename = recipient_codename(members or {}, {"target": target})
+                task_id = str(details.get("taskId") or "").strip()
+                if not re.fullmatch(r"[\w-]+", task_id):
+                    task_id = receipt_task_id(entries, codename, index)
+                out.append({"taskId": task_id, "wfId": wf_id, "target": target, "codename": codename})
+            continue
         task_id = details.get("taskId") or ""
         if not re.fullmatch(r"[\w-]+", task_id):
             continue
-        block = calls.get(str(message.get("toolCallId") or "")) or {}
         target = str(details.get("target") or tool_call_target(block)).strip()
         if not target or target.casefold() in SELF_TARGETS:
             continue
@@ -935,9 +996,9 @@ def assignments(entries: list[dict]) -> list[dict]:
     return out
 
 
-def first_assignment(entries: list[dict]) -> dict | None:
+def first_assignment(entries: list[dict], members: dict[str, dict] | None = None) -> dict | None:
     """The first task really dispatched to a **member**; boss's self-created root task does not count."""
-    found = assignments(entries)
+    found = assignments(entries, members)
     return found[0] if found else None
 
 
@@ -993,10 +1054,16 @@ def task_artifact_status(cwd: str, task_id: str) -> tuple[bool, str]:
 
 def first_task_result(cwd: str, entries: list[dict]) -> tuple[str, bool, list[str]]:
     """Return the member's first task ID, the deliverable/report completion status and the boss receipt it got."""
-    assignment = first_assignment(entries)
+    roster = read_members(cwd)
+    assignment = first_assignment(entries, roster)
     if not assignment:
         return "", False, []
     task_id = assignment["taskId"]
+    if not task_id:
+        # v3 create_wf results carry the wfId, not the member task id: bind it from the first boss receipt of that member.
+        task_id = receipt_task_id(entries, recipient_codename(roster, assignment))
+    if not task_id:
+        return "", False, []
 
     status_done, _ = task_artifact_status(cwd, task_id)
     boss, legacy = receipt_patterns(task_id)
@@ -1029,29 +1096,48 @@ def recipient_codename(members: dict[str, dict], assignment: dict) -> str:
     return ""
 
 
-# Task-creation tool: `create_task({ target: "boss" })` (legacy spellings self/me are accepted too).
+# Root-building tools: v3 `create_wf({ target: "boss" })` and legacy `create_task({ target: "boss" })` (self/me accepted too).
 SELF_TARGETS = {"boss", "self", "me"}
 
 
-def tool_call_target(block: dict) -> str:
-    """The `target` argument of a tool call: `arguments` in the session is either a parsed object or a JSON string."""
+def tool_call_args(block: dict) -> dict:
+    """Parsed `arguments` of a tool call: in the session it is either a parsed object or a JSON string."""
     raw = block.get("arguments") or block.get("args") or block.get("input")
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
         except json.JSONDecodeError:
-            return ""
-    if not isinstance(raw, dict):
-        return ""
-    target = raw.get("target")
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def tool_call_target(block: dict) -> str:
+    """The `target` argument of a tool call (empty when absent)."""
+    target = tool_call_args(block).get("target")
     return target.strip() if isinstance(target, str) else ""
 
 
-def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
-    """Verify the real session order of "boss creates the root task for itself, then submits the first hire".
+def tool_call_targets(block: dict) -> list[str]:
+    """Recipients of a dispatch tool call: `target`, or every agent node's `target` in `create_wf({ nodes })`."""
+    args = tool_call_args(block)
+    out: list[str] = []
+    target = args.get("target")
+    if isinstance(target, str) and target.strip():
+        out.append(target.strip())
+    nodes = args.get("nodes")
+    if isinstance(nodes, dict):
+        for node in nodes.values():
+            if isinstance(node, dict) and isinstance(node.get("target"), str) and node["target"].strip():
+                out.append(node["target"].strip())
+    return out
 
-    932386f replaced the upfront plan confirmation box with boss's own `create_task({ target: "boss" })`,
-    so the old script's `propose_plan` / `steward-plan` confirmation entries are written by nobody (permanently red).
+
+def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
+    """Verify the real session order of "boss builds the root task for itself, then submits the first hire".
+
+    The upfront plan confirmation box is gone: boss builds its own root with `create_wf({ target: "boss" })` (v3;
+    legacy `create_task({ target: "boss" })` and the self/me spellings are accepted too) and goes straight to the first
+    hire, so the old `propose_plan` / `steward-plan` confirmation entries are written by nobody (permanently red).
     Only the order of the two tool calls that really happened in the session is checked here.
     """
     root = hire = None
@@ -1063,12 +1149,16 @@ def root_task_before_hire(entries: list[dict]) -> tuple[bool, str]:
             if block.get("type") != "toolCall":
                 continue
             name = block.get("name")
-            if name == "create_task" and root is None and tool_call_target(block).casefold() in SELF_TARGETS:
-                root = line
+            if root is None and name in ("create_task", "create_wf"):
+                args = tool_call_args(block)
+                # v3 root is the 1-node shortcut `create_wf({ target: "boss" })`; a graph `{ nodes }` call is a dispatch.
+                graph_call = any(args.get(key) is not None for key in ("nodes", "edges", "output"))
+                if tool_call_target(block).casefold() in SELF_TARGETS and (name == "create_task" or not graph_call):
+                    root = line
             if name == "hire" and hire is None:
                 hire = line
     ordered = root is not None and hire is not None and root < hire
-    return ordered, f"create_task(target=boss) at line {root}, first hire at line {hire}"
+    return ordered, f"root create_wf/create_task(target=boss) at line {root}, first hire at line {hire}"
 
 
 # Every assertion must register exactly once through `add(...)`. The runtime result count and this registry are compared
@@ -1136,13 +1226,13 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     def add(name: str, ok: bool, detail: str) -> None:
         results.append((name, ok, detail))
 
-    # 932386f removed the upfront plan confirmation dialog: boss creates the root task via `create_task({ target: "boss" })`
+    # v3 boss builds the root workflow via `create_wf({ target: "boss" })` (legacy `create_task({ target: "boss" })`)
     # and goes straight to the first hire. This assertion therefore changed its criterion — proving "a root task without a dialog".
     # The root task title comes from the snapshot drive took at the hire admission frame: the root task is archived after closing, a live read is falsely red.
     titles = json.loads(snapshots.get("root_titles", "[]"))
     no_dialog = snapshots.get("saw_plan_dialog") != "true"
     add(
-        "no plan confirmation dialog when starting the task (create_task builds the root task)",
+        "no plan confirmation dialog when starting the task (create_wf builds the root task)",
         no_dialog and bool(titles),
         f"root task '{titles[0][:40]}', no plan confirmation dialog throughout"
         if no_dialog and titles
@@ -1346,7 +1436,7 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     ]
     # Recipient binding: the receipt's `from` must be the codename of **that** member the first task went to,
     # not any roster member's codename (especially after a member was fired or replaced).
-    assignment = first_assignment(entries)
+    assignment = first_assignment(entries, members)
     wanted = recipient_codename(members, assignment) if assignment else ""
     heads = {m.group(1) for text in delivered if (m := RECEIPT_LABEL.match(text))}
     where = f"recipient {assignment.get('target')}" if assignment else "no first assignment"
@@ -1529,7 +1619,7 @@ def selfcheck() -> int:
 
     Covers only the pure criteria that easily degrade into "permanently red / permanently spinning" (directory isolation, root task title,
     session order, member first task, status-bar width), plus a real-driver direct-hire regression on fake tmux (including a stale approval-dialog negative control).
-    The real model path (whether boss calls `create_task` before `hire`, whether it really edits the README) can only be verified by `pnpm e2e`.
+    The real model path (whether boss calls `create_wf({ target: "boss" })` before `hire`, whether it really edits the README) can only be verified by `pnpm e2e`.
     """
     results: list[tuple[str, bool, str]] = []
 
@@ -1587,26 +1677,69 @@ def selfcheck() -> int:
                 block["id"] = call_id
             return {"message": {"role": "assistant", "content": [block]}}
 
-        def result(name: str, call_id: str, **details) -> dict:
-            return {
-                "message": {"role": "toolResult", "toolName": name, "toolCallId": call_id, "details": details}
-            }
+        def result(name: str, call_id: str, text: str = "", **details) -> dict:
+            message = {"role": "toolResult", "toolName": name, "toolCallId": call_id, "details": details}
+            if text:
+                message["content"] = [{"type": "text", "text": text}]
+            return {"message": message}
 
+        # v3 session shape: boss builds its root workflow with `create_wf({ target: "boss" })` (details.isBossRoot).
         current_flow = [
             {"type": "message", "message": {"role": "user", "content": "fix the README"}},
             call("read", path="README.md"),
+            call("create_wf", target="boss", goal="fix the typo in the README"),
+            call("hire", members=[{"name": "Max", "role": "worker"}]),
+        ]
+        legacy_root_flow = [
             call("create_task", target="boss", goal="fix the typo in the README"),
             call("hire", members=[{"name": "Max", "role": "worker"}]),
         ]
 
-        # 3) New criterion: the self-created root task precedes the first hire; inverted order and target=self each fail on their own.
-        expect("new flow verdict: create_task before the first hire", *root_task_before_hire(current_flow))
-        relaxed = root_task_before_hire([call("create_task", target="self", goal="x"), call("hire", members=[])])
-        expect("create_task(target=self) also counts as a self-built root task", *relaxed)
-        reversed_flow = root_task_before_hire([call("hire", members=[]), call("create_task", target="boss", goal="x")])
+        # 3) The self-built root task precedes the first hire; inverted order and target=self each fail on their own.
+        v3_root_ok, v3_root_detail = root_task_before_hire(current_flow)
+        legacy_root_ok, legacy_root_detail = root_task_before_hire(legacy_root_flow)
+        expect(
+            "v3 create_wf(target=boss) before the first hire (legacy create_task still accepted)",
+            v3_root_ok and legacy_root_ok,
+            f"v3: {v3_root_detail}; legacy: {legacy_root_detail}",
+        )
+        relaxed = root_task_before_hire([call("create_wf", target="self", goal="x"), call("hire", members=[])])
+        expect("create_wf(target=self) also counts as a self-built root task", *relaxed)
+        reversed_flow = root_task_before_hire([call("hire", members=[]), call("create_wf", target="boss", goal="x")])
         expect("a reversed order is red", not reversed_flow[0], reversed_flow[1])
 
-        # 3') Real Pi session shape: create_task(target=boss) creates the root task, then a dispatch to a member; the first task must not be shadowed by the root task.
+        # 3') Real Pi v3 session shape: create_wf({ target: "boss" }) builds the root workflow (details.isBossRoot),
+        #     then create_wf dispatches a member (details carries wfId only — no taskId/target/codename) and the boss
+        #     receipt binds the member task id; the first task must not be shadowed by the root workflow.
+        roster = {"audit-member": {"codename": "Quinn"}}
+        with open(os.path.join(proj, ".pi/steward/teams/default/team.json"), "w", encoding="utf-8") as fh:
+            json.dump({"members": roster}, fh)
+        v3_flow = [
+            call("create_wf", "c1", target="boss", goal="fix the typo in the README"),
+            result(
+                "create_wf",
+                "c1",
+                text="Root workflow t-root created (fix the typo in the README).",
+                ok=True,
+                wfId="t-root",
+                wfIds=["t-root"],
+                isBossRoot=True,
+            ),
+            call("hire", "c2", members=[{"name": "audit-member", "role": "worker"}]),
+            result("hire", "c2", ok=True, status="admitted", requestId="hire-1"),
+            call("create_wf", "c3", nodes={"work": {"target": "audit-member", "goal": "fix the typo in the README"}}),
+            result(
+                "create_wf",
+                "c3",
+                text="[wf-demo] running · wt:wf-demo\n  entry → work\n  ● work  audit-member · t-member\n      └──→ return",
+                ok=True,
+                wfId="wf-demo",
+                wfIds=["wf-demo"],
+                round=1,
+            ),
+            {"message": {"role": "user", "content": "[reply from Quinn] (task t-member, report t-member.md)\nDone."}},
+        ]
+        # Legacy create_task session shape stays compatible.
         real_flow = [
             call("create_task", "c1", target="boss", goal="fix the typo in the README"),
             result("create_task", "c1", taskId="t-root", target="boss"),
@@ -1616,26 +1749,62 @@ def selfcheck() -> int:
             result("create_task", "c3", taskId="t-member", target="audit-member"),
             {"message": {"role": "user", "content": "[reply from Quinn] (task t-member, report t-member.md)\nDone."}},
         ]
-        first = first_assignment(real_flow)
+        first = first_assignment(v3_flow, roster)
+        legacy_first = first_assignment(real_flow)
         expect(
-            "the first assignment skips self-built root tasks and takes the one assigned to a member",
-            bool(first) and first["taskId"] == "t-member" and first["target"] == "audit-member",
-            repr(first),
+            "the first assignment skips self-built root tasks and takes the v3 create_wf member dispatch (legacy create_task still accepted)",
+            bool(first)
+            and first["taskId"] == "t-member"
+            and first["target"] == "audit-member"
+            and first["wfId"] == "wf-demo"
+            and bool(legacy_first)
+            and legacy_first["taskId"] == "t-member"
+            and legacy_first["target"] == "audit-member",
+            f"v3={first!r} legacy={legacy_first!r}",
         )
-        expect("no first assignment when only a root task exists", first_assignment(real_flow[:2]) is None, repr(first_assignment(real_flow[:2])))
-        tid, _, delivered = first_task_result(proj, real_flow)
-        expect("the member task's boss receipt pairs correctly", tid == "t-member" and bool(delivered), repr((tid, delivered)))
+        expect(
+            "no first assignment when only a root task exists (v3 create_wf root and legacy create_task root)",
+            first_assignment(v3_flow[:2], roster) is None and first_assignment(real_flow[:2]) is None,
+            repr((first_assignment(v3_flow[:2], roster), first_assignment(real_flow[:2]))),
+        )
+        # v3 1-node shortcut form: `Created wf-… -> <codename>` names the recipient without a roster,
+        # and the member task id is bound from the boss receipt (create_wf details never carry a taskId).
+        shortcut_flow = [
+            call("create_wf", "s1", target="Quinn", goal="fix the typo in the README"),
+            result("create_wf", "s1", text="Created wf-demo -> Quinn.", ok=True, wfId="wf-demo", wfIds=["wf-demo"], round=1),
+            {
+                "message": {
+                    "role": "user",
+                    "content": "[deliver v1 from Quinn] (task t-member) (submitted for acceptance to boss)\n## Summary\n\nFixed typo.",
+                }
+            },
+        ]
+        shortcut_first = first_assignment(shortcut_flow)
+        tid, _, delivered = first_task_result(proj, v3_flow)
+        expect(
+            "the member task's boss receipt pairs correctly (v3 create_wf wfId binds the task id from the receipt)",
+            tid == "t-member"
+            and bool(delivered)
+            and bool(shortcut_first)
+            and shortcut_first["target"] == "Quinn"
+            and shortcut_first["codename"] == "Quinn"
+            and shortcut_first["taskId"] == "t-member",
+            repr((tid, delivered, shortcut_first)),
+        )
+        unresolved = first_assignment(v3_flow)
         expect(
             "the receipt codename binds to the first-assignment member",
-            recipient_codename({"audit-member": {"codename": "Quinn"}}, first or {}) == "Quinn",
-            repr(recipient_codename({"audit-member": {"codename": "Quinn"}}, first or {})),
+            recipient_codename(roster, unresolved or {}) == "Quinn"
+            and first["codename"] == "Quinn"
+            and unresolved["taskId"] == "",
+            repr((recipient_codename(roster, unresolved or {}), first, unresolved)),
         )
         deliv_dir = os.path.join(proj, ".pi/steward/teams/default/members/audit-member/deliverables")
         os.makedirs(deliv_dir, exist_ok=True)
         with open(os.path.join(deliv_dir, "t-member.v1.md"), "w", encoding="utf-8") as fh:
             fh.write("# Deliverable: t-member (v1)\n\n## Summary\n\nFixed typo.\n")
         deliver_flow = [
-            *real_flow[:-1],
+            *v3_flow[:-1],
             {
                 "message": {
                     "role": "user",
