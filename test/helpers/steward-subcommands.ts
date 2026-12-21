@@ -14,8 +14,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 
-/** The current registry size (27 at HEAD): extraction must never silently shrink it. */
-export const MIN_SUBCOMMANDS = 27;
+/** The current registry size (28 at HEAD): extraction must never silently shrink it. */
+export const MIN_SUBCOMMANDS = 28;
 
 /** Read `src/extension/steward.ts` and return the literal entries of `const SUBCOMMANDS = new Set([...])`. */
 export function readStewardSubcommands(srcDir: string): string[] {
@@ -51,8 +51,13 @@ export function readStewardSubcommands(srcDir: string): string[] {
 	if (entries === undefined) {
 		throw new Error("cannot extract `const SUBCOMMANDS = new Set([...])` from src/extension/steward.ts: the gate must fail closed instead of passing with an empty list");
 	}
-	if (entries.length < MIN_SUBCOMMANDS) {
-		throw new Error(`SUBCOMMANDS extraction returned only ${entries.length} entries (< ${MIN_SUBCOMMANDS}); the registry must not silently shrink: ${entries.join(", ")}`);
+	const list = entries;
+	if (list.length < MIN_SUBCOMMANDS) {
+		throw new Error(`SUBCOMMANDS extraction returned only ${list.length} entries (< ${MIN_SUBCOMMANDS}); the registry must not silently shrink: ${list.join(", ")}`);
 	}
-	return entries;
+	const duplicate = list.find((entry, index) => list.indexOf(entry) !== index);
+	if (duplicate !== undefined) {
+		throw new Error(`SUBCOMMANDS contains the duplicate entry ${JSON.stringify(duplicate)}; a duplicated command would silently shrink the visible registry`);
+	}
+	return list;
 }
