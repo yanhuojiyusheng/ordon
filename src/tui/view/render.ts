@@ -2667,8 +2667,8 @@ function drawBottomBar(
 			...(layout.maxScrollY > 0 ? ([["↑↓", K("scroll"), 8]] as Hint[]) : []),
 		];
 	}
-	// Advertise `h` only when the help overlay really fits at the current width: hide the whole item when it does not,
-	// and reserve a priority slot for `h help` so it does not suddenly push out already-shown secondary hints when the width grows from 27 to 28 columns.
+	// Advertise `h` only when the help overlay really fits at the current width: hide the whole item when it does not.
+	// Since the hidden `h` item is not in `hints` at all, the fitting loop simply picks the placeable hints by priority.
 	const helpVisible = helpOverlayGeometry(layout, palette.ascii, lang) !== undefined;
 	if (helpVisible) hints.push(["h", K("help"), 1]);
 
@@ -2688,8 +2688,7 @@ function drawBottomBar(
 		.slice(1)
 		.map((hint, i) => ({ hint, i: i + 1 }))
 		.sort((a, b) => a.hint[2] - b.hint[2] || a.i - b.i);
-	for (const { i, hint } of candidates) {
-		if (!helpVisible && hint[2] > 1) break;
+	for (const { i } of candidates) {
 		if (barW(hints.filter((_, idx) => kept.has(idx) || idx === i)) > capacity) break;
 		kept.add(i);
 	}

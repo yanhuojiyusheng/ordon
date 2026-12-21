@@ -40,13 +40,14 @@ it("view/bottom-bar: narrow bottom bars drop whole items, always keep the exit k
 	};
 	const exitKey: Record<string, string> = { main: "Esc 关闭", tasks: "Esc/k 返回主图", tasksDetail: "Esc/q 返回列表", memberDetail: "Esc/q 返回" };
 	// Column-bound measurement (coupled with overlay reachability at height 22): below 28 columns not even the help overlay can be drawn,
-	// so the bottom bar does not advertise `h`, and the detail page's `q` (back one level) folds into the mandatory set; `h Help` appears only from 28 columns on.
+	// so the bottom bar does not advertise `h`, while the remaining hints are still placed by priority whenever they fit; `h Help` appears only from 28 columns on.
 	const expected: Record<string, Record<number, string[]>> = {
 		main: {
 			20: ["Esc 关闭"],
 			22: ["Esc 关闭"],
-			26: ["Esc 关闭"],
-			27: ["Esc 关闭"],
+			25: ["Esc 关闭", "k 任务(1)"],
+			26: ["Esc 关闭", "k 任务(1)"],
+			27: ["Esc 关闭", "k 任务(1)"],
 			28: ["Esc 关闭", "h 帮助"],
 			30: ["Esc 关闭", "h 帮助"],
 			37: ["Esc 关闭", "k 任务(1)", "h 帮助"],
@@ -106,6 +107,7 @@ it("view/bottom-bar: narrow bottom bars drop whole items, always keep the exit k
 		// Sweep every column width: each phrase must hit the whitelist, the exit key must always be present, the kept set must grow monotonically with width;
 		// and `h Help` may only appear in exact sync with the overlay actually being drawable (advertising h below 28 columns counts as a failure).
 		let prev = new Set<string>();
+		let prevHelpVisible: boolean | undefined;
 		for (let w = 20; w <= 90; w++) {
 			const got = bottomGroups(name, w);
 			expect(got[0], `${name} w=${w} first item must be the current page exit key, actual "${got[0]}"`).toBe(exitKey[name]);
@@ -113,14 +115,83 @@ it("view/bottom-bar: narrow bottom bars drop whole items, always keep the exit k
 			const helpVisible = helpOverlayGeometry(computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" }), false, "zh") !== undefined;
 			expect(got.includes("h 帮助"), `${name} w=${w} help hint should match overlay visibility (overlay ${helpVisible ? "drawable" : "not drawable"}): ${got.join(" | ")}`).toBe(helpVisible);
 			const cur = new Set(got);
-			for (const group of prev) expect(cur.has(group), `${name} width grows to ${w} and should not drop already shown "${group}"`).toBeTruthy();
+			// Widening never drops an already-shown hint, except at the single 28-column boundary where the priority-1 `h help`
+			// item becomes drawable and may legitimately displace lower-priority hints that just fit at 27 columns.
+			if (prevHelpVisible === helpVisible) {
+				for (const group of prev) expect(cur.has(group), `${name} width grows to ${w} and should not drop already shown "${group}"`).toBeTruthy();
+			}
 			prev = cur;
+			prevHelpVisible = helpVisible;
 		}
 	}
 	// Wide 130 columns keeps a fixed order (the space-connection overlay is gone).
 	const wide = bottomGroups("main", 130);
 	const fixed = ["Esc 关闭", "Tab 选人", "Enter 详情", "k 任务(1)", "t 时间线", "f 过滤", "r 重放", "h 帮助"];
 	expect(fixed.every((group, i) => wide[i] === group), `wide bottom bar order should be consistent: ${wide.join(" | ")}`).toBeTruthy();
+});
+
+it("view/bottom-bar-narrow-hints: width 20-27 keeps placeable hints and the 27→28 boundary only yields to the priority-1 help hint (en/zh)", () => {
+	const expectedByLang: Record<"en" | "zh", Record<number, string[]>> = {
+		en: {
+			20: ["Esc close"],
+			21: ["Esc close"],
+			22: ["Esc close"],
+			23: ["Esc close"],
+			24: ["Esc close"],
+			25: ["Esc close"],
+			26: ["Esc close"],
+			27: ["Esc close", "k tasks(0)"],
+			28: ["Esc close", "h help"],
+			36: ["Esc close", "k tasks(0)", "h help"],
+		},
+		zh: {
+			20: ["Esc 关闭"],
+			21: ["Esc 关闭"],
+			22: ["Esc 关闭"],
+			23: ["Esc 关闭"],
+			24: ["Esc 关闭"],
+			25: ["Esc 关闭", "k 任务(0)"],
+			26: ["Esc 关闭", "k 任务(0)"],
+			27: ["Esc 关闭", "k 任务(0)"],
+			28: ["Esc 关闭", "h 帮助"],
+			34: ["Esc 关闭", "k 任务(0)", "h 帮助"],
+		},
+	};
+	for (const lang of ["en", "zh"] as const) {
+		const team = makeTeamFixture(2, 2);
+		const feed = new ViewFeed();
+		feed.setLanguage(lang);
+		const snap = buildViewSnapshot(makeSnapshotSource(team), feed, { inMode: true, bossCost: 0, bossTokens: 0, now: 10_000 });
+		const palette = createPalette(fakeTheme("dark"), false, lang);
+		for (const [wKey, want] of Object.entries(expectedByLang[lang])) {
+			const w = Number(wKey);
+			const layout = computeLayout(snap, w, 22, { page: 0, scrollY: 0, timelineMode: "compact" });
+			const lines = renderViewLines(
+				snap,
+				layout,
+				palette,
+				dev<RenderState>({
+					lang,
+					now: 10_000,
+					selectedId: undefined,
+					detailId: undefined,
+					detailScroll: 0,
+					showHelp: false,
+					filter: "all",
+					timelineMode: "compact",
+					timelineCursor: 0,
+					linkMode: "none",
+					arrows: [],
+				}),
+			);
+			const bar = stripTerminalSequences(last(lines));
+			expect(visibleWidth(bar), `${lang} w=${w} bottom bar must not overflow, actual width ${visibleWidth(bar)}`).toBe(w);
+			const got = bar.slice(1, -1).replace(/[─-]+$/, "").replace(/^[─-]+/, "").split(" · ").map((g) => g.trim()).filter((g) => g.length > 0);
+			expect(got, `${lang} w=${w} hint selection: ${got.join(" | ")}`).toEqual(want);
+			const helpVisible = helpOverlayGeometry(layout, false, lang) !== undefined;
+			expect(got.includes(lang === "en" ? "h help" : "h 帮助"), `${lang} w=${w} help hint visibility`).toBe(helpVisible);
+		}
+	}
 });
 
 it("view/bottom-bar-help: invisible help under 28 columns does not swallow keys, opens at 28+, a key still works after narrowing, and q matches Esc as back-one-level", () => {
