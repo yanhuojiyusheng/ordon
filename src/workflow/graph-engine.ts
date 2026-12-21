@@ -2668,6 +2668,8 @@ export async function finishWfForHost(
 								: `steward: ${derivedTitle} (${wf.id})`
 							: `steward: merge ${wf.id}`);
 					const mergeRes = await host.settleWorktree(wf.worktreeId!, "merge", {
+						// A resident department manager merging its own department pipeline is in flight inside its own turn, so it must be exempted as the verified requester (boss carries no member identity and stays unset).
+						...(actor !== "boss" ? { requester: actor } : {}),
 						...(entry.strategy ? { strategy: entry.strategy } : {}),
 						message: commitMsg,
 						abortOnConflict: isBatch,

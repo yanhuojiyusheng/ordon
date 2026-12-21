@@ -920,3 +920,64 @@ describe("non-boss run node worktree write guards", () => {
 		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
 	});
 });
+
+describe("department manager finish_wf merge into own department main branch", () => {
+	it("allows an in-flight resident manager to merge its own department workflow via finish_wf (single and items batch)", async () => {
+		const h = makeHarness("steward-manager-finish-merge-", [
+			{ name: "m1", codename: "Lin", role: "manager", department: "dev" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "dev" },
+		]);
+
+		const first = await h.rt.createWf("m1", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(first.ok, first.message).toBe(true);
+		const wfId1 = first.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt1 = h.rt.worktreeOf(wfId1)!;
+		const stepTask1 = readWorkflowLedger(h.paths).workflows[wfId1]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("w1", stepTask1, "Updated a.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wt1.path, "a.ts"), "export const a = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId1]?.status === "awaiting_settlement",
+			10_000,
+			"wf1 awaiting_settlement",
+		);
+
+		// The manager is resident in its department main-branch worktree and in flight inside its own turn.
+		const deptWt = h.rt.departmentWorktreeOf("dev");
+		expect(deptWt, "manager workflow should lazily create the department main branch").toBeTruthy();
+		await h.rt.ensureHomeWorktree("m1");
+		h.rt.tracker.begin("m1", "t-m1-turn");
+
+		const fin = await h.rt.finishWf("m1", { wfId: wfId1, merge: true });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(fin.message).toContain("merged back into");
+		expect(readFileSync(join(deptWt!.path, "a.ts"), "utf8")).toContain("export const a = 2;");
+		expect(readFileSync(join(h.dir, "a.ts"), "utf8")).toContain("export const a = 1;");
+		expect(readWorkflowLedger(h.paths).workflows[wfId1]).toBeUndefined();
+
+		// items batch path shares the same requester semantics.
+		const second = await h.rt.createWf("m1", { target: "w1", goal: "Edit b.ts", writeScope: ["b.ts"] });
+		expect(second.ok, second.message).toBe(true);
+		const wfId2 = second.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt2 = h.rt.worktreeOf(wfId2)!;
+		const stepTask2 = readWorkflowLedger(h.paths).workflows[wfId2]!.nodes.step!.taskId!;
+		expect(
+			h.deliverAs("w1", stepTask2, "Updated b.ts", {
+				onBeforeDeliver: () => writeFileSync(join(wt2.path, "b.ts"), "export const b = 2;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId2]?.status === "awaiting_settlement",
+			10_000,
+			"wf2 awaiting_settlement",
+		);
+		const batch = await h.rt.finishWf("m1", { items: [{ wfId: wfId2, merge: true }] });
+		expect(batch.ok, batch.message).toBe(true);
+		expect(readFileSync(join(deptWt!.path, "b.ts"), "utf8")).toContain("export const b = 2;");
+		expect(readWorkflowLedger(h.paths).workflows[wfId2]).toBeUndefined();
+	});
+});
