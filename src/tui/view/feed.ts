@@ -33,6 +33,22 @@ const TIMELINE_APPEND_LOCK_MS = 200;
 const STALE_PENDING_TMP_MS = 60_000;
 const BOSS_LOG_MAX = 400;
 const BOSS_LINE_MAX = 2_000;
+/**
+ * Raw live-tail retention window for M13: the visible tail is only the last `BOSS_LINE_MAX` chars, but redaction must
+ * still see the whole credential header whose name sits just before that window, so the raw (unredacted) tail keeps
+ * extra leading context and only the redacted result is clipped for display.
+ */
+const BOSS_RAW_TAIL_MAX = BOSS_LINE_MAX * 4;
+
+/** M13: redact before clipping so a credential header sliced by a clip boundary can never expose its value. */
+function boundLine(line: string): string {
+	return redactCommandSecrets(line).slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+}
+
+/** Clip the raw live tail to its retention window without splitting a trailing surrogate pair. */
+function clipRawTail(tail: string): string {
+	return tail.slice(-BOSS_RAW_TAIL_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+}
 /** Bubble lifetime: start + 4.8s (the credited ts, or now when replayed with `r`); with `motion: on` nothing is drawn while the target is taking off or in flight (see render), so a single instant message stays visible about 3.1–4.0s after arrival; a later message overrides the same card's bubble and resets the deadline; with `motion: off` no arrows fly and the bubble is always drawn until the deadline; closing the view does not clear bubbles. */
 const BUBBLE_TTL_MS = 4_800;
 const BUBBLE_TEXT_MAX_COLS = 420;
@@ -455,7 +471,6 @@ export class ViewFeed {
 		if (this.bossRecent.length > 0 || this.bossLiveTail || !Array.isArray(entries) || entries.length === 0) return;
 		const lines: string[] = [];
 		// M13: every restored line (assistant text and tool summaries alike) is redacted before clipping so secrets never reach the canvas.
-		const bound = (line: string) => redactCommandSecrets(line).slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
 		for (const raw of entries) {
 			if (!raw || typeof raw !== "object") continue;
 			const entry = raw as Record<string, unknown>;
@@ -465,7 +480,7 @@ export class ViewFeed {
 			const content = msg.content;
 			if (typeof content === "string") {
 				for (const line of content.split(/\r?\n/)) {
-					if (line.trim()) lines.push(bound(line));
+					if (line.trim()) lines.push(boundLine(line));
 				}
 				continue;
 			}
@@ -475,14 +490,14 @@ export class ViewFeed {
 				const block = part as Record<string, unknown>;
 				if (block.type === "text" && typeof block.text === "string") {
 					for (const line of block.text.split(/\r?\n/)) {
-						if (line.trim()) lines.push(bound(line));
+						if (line.trim()) lines.push(boundLine(line));
 					}
 				} else if (block.type === "toolCall" && typeof block.name === "string" && block.name.trim()) {
 					const toolName = block.name.trim();
 					// M13: shell/script tools keep only the tool name, never restoring historical arguments that may contain secrets; collaboration and path tools show a readable summary.
 					const rawArgs = block.arguments ?? block.args ?? block.input;
 					const desc = SAFE_HYDRATE_ARG_TOOLS.has(toolName) ? describeTool(toolName, rawArgs) : toolName;
-					lines.push(`▸ ${bound(desc)}`);
+					lines.push(`▸ ${boundLine(desc)}`);
 				}
 			}
 		}
@@ -568,14 +583,13 @@ export class ViewFeed {
 		this.enterBossRunning(now);
 		const parts = (this.bossLiveTail + delta).split(/\r?\n/);
 		const tail = parts.pop() ?? "";
-		// M13: only complete lines are assembled and redacted; the raw tail stays unredacted until it is either completed or exposed by bossSnapshot.
-		const clipLine = (line: string) => line.slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
-		const bound = (line: string) => redactCommandSecrets(line).slice(-BOSS_LINE_MAX).replace(/^[\uDC00-\uDFFF]/, "");
+		// M13: the raw tail stays unredacted so a secret split across deltas is still masked once the line is whole, and it is
+		// retained past the visible window so redaction always sees the credential header; every exposed form goes through boundLine.
 		if (parts.length > 0) {
-			const complete = parts.slice(-BOSS_LOG_MAX).map(bound);
+			const complete = parts.slice(-BOSS_LOG_MAX).map(boundLine);
 			this.bossRecent = [...this.bossRecent, ...complete].slice(-BOSS_LOG_MAX);
 		}
-		this.bossLiveTail = clipLine(tail);
+		this.bossLiveTail = clipRawTail(tail);
 		this.notify();
 	}
 
@@ -584,7 +598,7 @@ export class ViewFeed {
 		const summary = redactCommandSecrets(describeTool(toolName, args));
 		this.bossTool = summary;
 		if (this.bossLiveTail) {
-			this.bossRecent = [...this.bossRecent, redactCommandSecrets(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
+			this.bossRecent = [...this.bossRecent, boundLine(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
 		}
 		this.bossRecent = [...this.bossRecent, `▸ ${summary}`].slice(-BOSS_LOG_MAX);
@@ -610,7 +624,7 @@ export class ViewFeed {
 
 	onBossSettled(now = Date.now(), options?: { forceIdle?: boolean }): { totalActiveMs: number; lastEventAt: number } {
 		if (this.bossLiveTail) {
-			this.bossRecent = [...this.bossRecent, redactCommandSecrets(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
+			this.bossRecent = [...this.bossRecent, boundLine(this.bossLiveTail)].slice(-BOSS_LOG_MAX);
 			this.bossLiveTail = "";
 		}
 		this.bossTool = undefined;
@@ -652,7 +666,7 @@ export class ViewFeed {
 			lastEventAt: this.bossLastEventAt,
 			...(this.bossTool ? { currentTool: this.bossTool } : {}),
 			recent: this.bossRecent.slice(),
-			...(this.bossLiveTail ? { liveTail: redactCommandSecrets(this.bossLiveTail) } : {}),
+			...(this.bossLiveTail ? { liveTail: boundLine(this.bossLiveTail) } : {}),
 			...(opts.pendingHint ? { pendingHint: opts.pendingHint } : {}),
 			...(this.bossWaitUntil !== undefined ? { waitUntil: this.bossWaitUntil } : {}),
 			...(opts.waitingOn?.length ? { waitingOn: opts.waitingOn } : {}),
