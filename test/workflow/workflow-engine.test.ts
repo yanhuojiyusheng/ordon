@@ -22,6 +22,7 @@ import { notesFile, stewardPaths } from "../../src/project/paths.ts";
 import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.ts";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import type { DeliverableVerdict } from "../../src/workflow/deliverable.ts";
+import { readFacts } from "../../src/workflow/facts.ts";
 import { readWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { readTaskHistory } from "../../src/workflow/task-history.ts";
@@ -871,5 +872,69 @@ describe("persistent note seated-member validation", () => {
 		expect(prependPath).toBe(replacePath);
 		const notes = h.rt.readNotes("w1") ?? "";
 		expect(notes.includes("handover content") && notes.includes("second note")).toBe(true);
+	});
+});
+
+describe("workflow step auto-close outcome and FACTS", () => {
+	it("does not record an undelivered workflow write step as done or write a completion FACT", async () => {
+		const h = makeHarness("steward-v3-undelivered-write-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+		]);
+		const created = await h.rt.createWf("boss", {
+			target: "w1",
+			goal: "Edit a.ts without calling deliver",
+			writeScope: ["a.ts"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const stepTask = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+
+		// Turn ends normally (status done, non-empty reply) but never calls deliver.
+		h.failTurnAs("w1", undefined, "I edited a.ts but forgot to call deliver.");
+		await waitFor(
+			() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "blocked",
+			10_000,
+			"blocked on undelivered write step",
+		);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.state).toBe("blocked");
+
+		const hist = readTaskHistory(h.paths).find((r) => r.taskId === stepTask);
+		expect(hist, "the auto-closed step must still be archived in task history").toBeTruthy();
+		expect(hist?.outcome, "an undelivered write step must not be recorded as done").not.toBe("done");
+		expect(
+			readFacts(h.paths).some((f) => f.taskId === stepTask),
+			"an undelivered write step must not write a completion FACT",
+		).toBe(false);
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
+
+	it("keeps implicit read-only/explorer deliveries recorded as done with a completion FACT", async () => {
+		const h = makeHarness("steward-v3-implicit-readonly-", [
+			{ name: "r1", codename: "Chen", role: "reviewer" },
+			{ name: "e1", codename: "Eli", role: "explorer" },
+		]);
+
+		for (const [member, goal, reply] of [
+			["r1", "Audit a.ts read-only", "Audit passed: no issues in a.ts."],
+			["e1", "Explore a.ts read-only", "Exploration complete: no follow-up needed."],
+		] as const) {
+			const created = await h.rt.createWf("boss", { target: member, goal });
+			expect(created.ok, created.message).toBe(true);
+			const wfId = created.wfId!;
+			await h.waitForMemberRunning(member);
+			const stepTask = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+
+			// A read-only/explorer turn may end with a reply only: engine treats it as an implicit delivery.
+			h.failTurnAs(member, undefined, reply);
+			await waitFor(() => !readWorkflowLedger(h.paths).workflows[wfId], 10_000, `${member} workflow auto-completed`);
+			expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("completed");
+			const hist = readTaskHistory(h.paths).find((r) => r.taskId === stepTask);
+			expect(hist?.outcome, `${member} implicit read-only delivery must stay done`).toBe("done");
+			expect(
+				readFacts(h.paths).some((f) => f.taskId === stepTask),
+				`${member} implicit read-only delivery must still write a completion FACT`,
+			).toBe(true);
+		}
 	});
 });

@@ -849,6 +849,7 @@ export function settleTaskOutcomeForHost(
 				metricStatus: outcome.status,
 				autoClosed: false,
 				keptActiveOnApiError: false,
+				workflowStepUndelivered: false,
 				refused,
 			};
 		}
@@ -857,6 +858,13 @@ export function settleTaskOutcomeForHost(
 		const metricStatus = reported ? "done" as const : outcome.status;
 		let keptActiveOnApiError = false;
 		const isWorkflowStep = Boolean(rec?.workflowId);
+		// Mirrors the engine's implicit read-only delivery predicate below: only a readOnly/explorer turn with a reply and no foreign delivery counts as delivered.
+		const implicitReadOnlyDelivery =
+			!error &&
+			(rec?.readOnly === true || input.memberRole === "explorer") &&
+			reply.trim().length > 0 &&
+			foreignDeliveries.length === 0;
+		const workflowStepUndelivered = Boolean(isWorkflowStep && !reported && !implicitReadOnlyDelivery);
 		if (rec && (isWorkflowStep || ((input.memberRole === "explorer" || Boolean(rec.reviewOf)) && (!error || reported)))) {
 			if (!reported) {
 				if (error) {
@@ -909,7 +917,7 @@ export function settleTaskOutcomeForHost(
 			const closedSnapshot = { ...rec };
 			tasks.delete(taskId);
 			markDirty();
-			return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, keptActiveOnApiError: false, refused: undefined };
+			return { record: closedSnapshot, reported, text: finalText, metricStatus, autoClosed: true, keptActiveOnApiError: false, workflowStepUndelivered, refused: undefined };
 		}
 		if (rec && !error) {
 			if (!reported) {
@@ -944,7 +952,7 @@ export function settleTaskOutcomeForHost(
 				markDirty();
 			}
 		}
-		return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, keptActiveOnApiError, refused: undefined };
+		return { record: rec ? { ...rec } : undefined, reported, text: finalText, metricStatus, autoClosed: false, keptActiveOnApiError, workflowStepUndelivered, refused: undefined };
 	};
 	let reportError: string | undefined;
 	let autoClosedHistory: Parameters<typeof appendTaskHistory>[1] | undefined;
@@ -1053,7 +1061,7 @@ export function settleTaskOutcomeForHost(
 					...(res.record.findingRef ? { findingRef: res.record.findingRef } : {}),
 					...(res.record.independent ? { independent: true } : {}),
 					text: res.record.text,
-					outcome: error && !res.reported ? "cancelled" : "done",
+					outcome: error && !res.reported ? "cancelled" : res.workflowStepUndelivered ? "cancelled" : "done",
 					createdAt: res.record.createdAt,
 					finishedAt,
 					durationMs: Math.max(0, finishedAt - res.record.createdAt),
@@ -1176,7 +1184,7 @@ export function settleTaskOutcomeForHost(
 		host.onChange();
 		return;
 	}
-	const { record: assigned, reported: alreadyReportedDone, autoClosed, keptActiveOnApiError, refused } = mutation.value;
+	const { record: assigned, reported: alreadyReportedDone, autoClosed, keptActiveOnApiError, refused, workflowStepUndelivered } = mutation.value;
 	void host.syncMemberContext(target, true).catch(() => {});
 	if (refused !== undefined) {
 		if (host.pending.get(taskId) === pending) host.pending.delete(taskId);
@@ -1225,7 +1233,7 @@ export function settleTaskOutcomeForHost(
 		timeoutDetail,
 	);
 	const who = host.codenameOf(target);
-	if (!host.closing && !error && reply.trim()) {
+	if (!host.closing && !error && reply.trim() && !workflowStepUndelivered) {
 		try {
 			const touchedFiles = record
 				? listChangedFiles(record.path, reviewBaseOf(record))
