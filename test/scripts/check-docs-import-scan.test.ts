@@ -131,6 +131,32 @@ describe("check:docs strip-types import extraction stays statement-scoped", () =
 				source: 'import { type } from "./named-type.js";\nimport { type as Type } from "./type-alias.js";\n',
 				expected: ["./named-type.js", "./type-alias.js"],
 			},
+			{
+				name: "same-line leading block comment before a value import/export is scanned",
+				source: '/* lead */ import { a } from "./a.js";\n/* lead2 */ export { b } from "./b.js";\n',
+				expected: ["./a.js", "./b.js"],
+			},
+			{
+				name: "same-line statement and semicolon before a value import/export are scanned",
+				source: 'const x = 1; import { a } from "./after-stmt.js";\n; import { b } from "./after-semi.js";\nconst y = 2;export { c } from "./after-stmt-export.js";\n',
+				expected: ["./after-stmt.js", "./after-semi.js", "./after-stmt-export.js"],
+			},
+			{
+				name: "same-line valid .ts value imports stay in the closure",
+				source:
+					'/* lead */ import { a } from "./a.ts";\nconst x = 1; import { b } from "./b.ts";\nexport { c } from "./c.ts";\nimport type { Erased } from "./erased.ts";\n',
+				expected: ["./a.ts", "./b.ts", "./c.ts"],
+			},
+			{
+				name: "identifier suffixes and member accesses do not look like declarations",
+				source: 'const myimport = 1; const reexported = 2; const v = obj.import; const w = obj.export;\n',
+				expected: [],
+			},
+			{
+				name: "same-line block comments and strings containing import/export text are skipped",
+				source: "const x = 1; /* import { fake } from \"./fake-comment.js\"; */ const y = \"import { fake2 } from './fake-string.js'\";\nimport { real } from \"./real-after-comment.ts\";\n",
+				expected: ["./real-after-comment.ts"],
+			},
 		] as const;
 		const sandbox = mkdtempSync(join(tmpdir(), "pi-import-scan-"));
 		try {

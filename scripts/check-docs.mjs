@@ -2245,16 +2245,19 @@ const stripTypesValueImports = (text) => {
 			i = skipTemplate(text, i);
 			continue;
 		}
-		if (i === 0 || text[i - 1] === "\n") {
-			let start = i;
-			while (start < text.length && text[start] !== "\n" && (/\s/.test(text[start]) || text[start] === "\uFEFF")) start += 1;
-			const keyword = text.startsWith("import", start) && !isIdentChar(text[start + 6])
+		// Any statement boundary (start of file, after `;`/`}`/whitespace/comment), not only a physical line start:
+		// `/* lead */ import ...`, `const x = 1; import ...` and `; import ...` are otherwise skipped wholesale.
+		if (
+			(i === 0 || (!isIdentChar(text[i - 1]) && text[i - 1] !== "." && text[i - 1] !== "#")) &&
+			(text.startsWith("import", i) || text.startsWith("export", i))
+		) {
+			const keyword = text.startsWith("import", i) && !isIdentChar(text[i + 6])
 				? "import"
-				: text.startsWith("export", start) && !isIdentChar(text[start + 6])
+				: text.startsWith("export", i) && !isIdentChar(text[i + 6])
 					? "export"
 					: null;
 			if (keyword) {
-				const parsed = parseStaticStatement(text, start, keyword);
+				const parsed = parseStaticStatement(text, i, keyword);
 				if (parsed) {
 					if (!parsed.typeOnly && parsed.specifier !== undefined) out.push(parsed.specifier);
 					i = parsed.end;
