@@ -173,8 +173,6 @@ const commonUpdateWfProps = {
 	files: Type.Optional(Type.Array(Type.String(), { description: "New read-only paths ([] clears)" })),
 	writeScope: Type.Optional(writeScopeShorthandSchema),
 	context: Type.Optional(Type.String({ description: "New extra facts (empty clears)" })),
-	boundaries: Type.Optional(Type.Array(Type.String(), { description: "New boundary conditions ([] clears)" })),
-	verify: Type.Optional(Type.String({ description: "New verification criterion (empty clears)" })),
 };
 
 export const bossUpdateWfParametersSchema = Type.Object({

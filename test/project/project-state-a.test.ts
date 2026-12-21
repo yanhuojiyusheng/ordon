@@ -208,6 +208,10 @@ it("codemode: all roles include codemode, control-flow tools are model-only, con
 	expect("wfId" in bossTools.get("talk")!.parameters!.properties && !("taskId" in bossTools.get("talk")!.parameters!.properties), "boss talk should expose wfId instead of taskId").toBeTruthy();
 	expect("wfId" in bossTools.get("note")!.parameters!.properties && !("taskId" in bossTools.get("note")!.parameters!.properties), "boss note should expose wfId instead of taskId").toBeTruthy();
 	expect("wfId" in bossTools.get("bg_task")!.parameters!.properties && !("taskId" in bossTools.get("bg_task")!.parameters!.properties), "boss bg_task should expose wfId instead of taskId").toBeTruthy();
+	const bossUpdateProps = bossTools.get("update_wf")!.parameters!.properties;
+	expect(!("boundaries" in bossUpdateProps) && !("verify" in bossUpdateProps), "boss update_wf must not expose retired boundaries/verify fields").toBeTruthy();
+	const bossPlanStepStatus = (bossPlanTool!.parameters!.properties as { steps?: { items?: { properties?: { status?: { enum?: string[] } } } } }).steps?.items?.properties?.status?.enum;
+	expect(bossPlanStepStatus, "boss plan step status enum must be strictly 3-state").toEqual(["pending", "in_progress", "done"]);
 
 	const memberToolsList = createMemberTools(toolsForRole("manager"), 1, "manager", "docs", () => true, () => {});
 	const memberTools = new Map(memberToolsList.map((t) => [t.name, t]));

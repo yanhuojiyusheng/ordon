@@ -83,7 +83,7 @@ it("structured deliver: normalizes rootCause, verification items with reproduced
 	expect(receipt.text).not.toContain("Long investigation notes");
 });
 
-it("createDeliverTool forwards structured rootCause, verification array, risks[], and remainingIssues via host RPC", async () => {
+it("createDeliverTool forwards structured rootCause, verification array, risks[] via host RPC, strips schema anyOf/remainingIssues, and tolerates bare strings", async () => {
 	let capturedFields: DeliverableFields | undefined;
 	const tool = createDeliverTool(
 		1,
@@ -100,6 +100,14 @@ it("createDeliverTool forwards structured rootCause, verification array, risks[]
 		},
 	);
 
+	// Schema hygiene: no remainingIssues, no anyOf unions on verification/risks
+	const props = (tool.parameters as { properties: Record<string, Record<string, unknown>> }).properties;
+	expect("remainingIssues" in props).toBe(false);
+	expect(props.verification?.type).toBe("array");
+	expect(props.verification?.anyOf).toBeUndefined();
+	expect(props.risks?.type).toBe("array");
+	expect(props.risks?.anyOf).toBeUndefined();
+
 	const res = await tool.execute(
 		"call-1",
 		{
@@ -107,7 +115,6 @@ it("createDeliverTool forwards structured rootCause, verification array, risks[]
 			rootCause: "Auto-archive deleted task row before settling usage.",
 			verification: [{ name: "Usage regression", result: "passed", reproducedBeforeFix: true }],
 			risks: [],
-			remainingIssues: ["Follow-up doc note"],
 		},
 		undefined as never,
 		undefined as never,
@@ -117,7 +124,24 @@ it("createDeliverTool forwards structured rootCause, verification array, risks[]
 	expect(capturedFields?.rootCause).toBe("Auto-archive deleted task row before settling usage.");
 	expect(capturedFields?.verificationItems?.[0]?.reproducedBeforeFix).toBe(true);
 	expect(capturedFields?.noKnownRisks).toBe(true);
-	expect(capturedFields?.remainingIssues).toContain("Follow-up doc note");
+
+	// Bare-string tolerance for verification and risks (plus legacy remainingIssues) never rejects
+	const bareRes = await tool.execute(
+		"call-2",
+		{
+			summary: "Verified with quick check.",
+			verification: "pnpm vitest run passed",
+			risks: "Follow-up doc note at docs/DESIGN.md:10",
+			remainingIssues: ["Legacy follow-up"],
+		} as unknown as Parameters<typeof tool.execute>[1],
+		undefined as never,
+		undefined as never,
+		undefined as never,
+	);
+	expect(bareRes.details.status).toBe("delivered");
+	expect(capturedFields?.verification).toContain("pnpm vitest run passed");
+	expect(capturedFields?.risks).toContain("Follow-up doc note at docs/DESIGN.md:10");
+	expect(capturedFields?.remainingIssues).toContain("Legacy follow-up");
 });
 
 it("formatDeliverWorktreeDiffDetailed populates byCategory stats and tasks.json round-trips deliverableDecision + byCategory", () => {

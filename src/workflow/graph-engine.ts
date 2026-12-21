@@ -2341,8 +2341,6 @@ export async function updateWfForHost(
 		...(params.files !== undefined ? { files: params.files } : {}),
 		...(parsedWriteScope !== undefined ? { writeScope: parsedWriteScope } : {}),
 		...(params.context !== undefined ? { context: params.context } : {}),
-		...(params.boundaries !== undefined ? { boundaries: params.boundaries } : {}),
-		...(params.verify !== undefined ? { verify: params.verify } : {}),
 	};
 
 	// 1) Boss root task in tasks.json

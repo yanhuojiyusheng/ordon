@@ -30,18 +30,13 @@ const parameters = Type.Object({
 	reworkResponse: Type.Optional(Type.String({ description: "Required on v2+ rework: point-by-point response to feedback" })),
 	changes: Type.Optional(Type.String({ description: "Concise changes/locations (path:line) or inspected evidence" })),
 	verification: Type.Optional(
-		Type.Union([Type.Array(verificationItemSchema), Type.String()], {
-			description: "Checks actually run (structured array preferred; no raw log dumps)",
+		Type.Array(verificationItemSchema, {
+			description: "Checks actually run (structured entries; no raw log dumps)",
 		}),
 	),
 	risks: Type.Optional(
-		Type.Union([Type.Array(Type.String()), Type.String()], {
-			description: "Residual risks or concrete findings ([] confirms none)",
-		}),
-	),
-	remainingIssues: Type.Optional(
-		Type.Union([Type.Array(Type.String()), Type.String()], {
-			description: "Non-blocking follow-ups (path:line)",
+		Type.Array(Type.String(), {
+			description: "Concrete findings, residual risks, or out-of-scope follow-ups with path:line ([] confirms clean)",
 		}),
 	),
 	approach: Type.Optional(Type.String({ description: "Deeper trade-offs/notes (persisted to file, omitted from summary cards)" })),
@@ -140,17 +135,27 @@ export function createDeliverTool(
 				? false
 				: expectedVersion >= 2 || (matchedTask?.reworkCount ?? 0) > 0;
 
+			const rawRecord = params as Record<string, unknown>;
+			const rawVerification = rawRecord.verification as DeliverableInput["verification"];
+			const rawRisksInput = rawRecord.risks;
+			const rawRisks: DeliverableInput["risks"] =
+				typeof rawRisksInput === "string"
+					? rawRisksInput.trim()
+						? [rawRisksInput]
+						: undefined
+					: (rawRisksInput as DeliverableInput["risks"]);
+			const legacyRemaining = rawRecord.remainingIssues as DeliverableInput["remainingIssues"];
 			const rawFields: DeliverableInput = {
 				summary: params.summary,
 				verdict: params.verdict,
 				rootCause: params.rootCause,
-				problem: (params as { problem?: string }).problem,
+				problem: typeof rawRecord.problem === "string" ? rawRecord.problem : undefined,
 				reworkResponse: params.reworkResponse,
 				approach: params.approach,
 				changes: params.changes,
-				verification: params.verification,
-				risks: params.risks,
-				remainingIssues: params.remainingIssues,
+				verification: rawVerification,
+				risks: rawRisks,
+				...(legacyRemaining !== undefined ? { remainingIssues: legacyRemaining } : {}),
 			};
 			const checked = validateDeliverable(rawFields, {
 				version: expectedVersion,

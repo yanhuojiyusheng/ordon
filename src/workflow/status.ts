@@ -100,7 +100,7 @@ export function describeTool(tool: string, args: unknown): string {
 		case "update_wf": {
 			const wfId = pick("wfId");
 			const nodeId = pick("nodeId");
-			const body = pick("goal", "context", "verify");
+			const body = pick("goal", "context");
 			detail = [nodeId ? `${wfId}/${nodeId}` : wfId, body].filter(Boolean).join(": ") || undefined;
 			break;
 		}

@@ -320,7 +320,7 @@ fire({ names: ["w1", "w2"] })
 | `pause({ reason? })` | 暂停全部正在工作的成员，保存当前任务、账本与 worktree 状态；空闲（idle）成员保持 idle |
 | `resume()` | 恢复暂停的工作：清除旧状态块并重新注入最新 `[STEWARD ACTIVE]` 状态块唤醒原工作成员；空闲（idle）成员保持 idle |
 
-成员侧另有 `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, remainingIssues?, approach?, problem? })` 与 `report({ text, kind, taskId?, to?, severity?, reason? })`（以及全员可用的 `get_task({ taskId? })`）：`deliver` 提交版本化成果（`v1` / 返工 `v2+`），原子写入 `members/<dir>/deliverables/<taskId>.v<N>.md`（渲染正文上限 8000 字；`summary` 必填、`v2+` 必填 `reworkResponse`、其余字段可留空；单活跃任务自动绑定 `taskId`；≤1000 字直出全文，>1000 字发摘要+路径；`explorer` 交卷即自动结单）；`report` 专责在途上报（`kind: "progress" | "blocker"` 必填，`"progress"` 非打断同步里程碑、`"blocker"` 高优上报阻塞；`to: "boss"` 对 `reviewer` 随时越级，部门内普通 `worker` / `explorer` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级）。
+成员侧另有 `deliver({ taskId?, summary, verdict?, rootCause?, reworkResponse?, changes?, verification?, risks?, approach? })` 与 `report({ text, kind, taskId?, to?, severity?, reason? })`（以及全员可用的 `get_task({ taskId? })`）：`deliver` 提交版本化成果（`v1` / 返工 `v2+`），原子写入 `members/<dir>/deliverables/<taskId>.v<N>.md`（渲染正文上限 8000 字；`summary` 必填、`v2+` 必填 `reworkResponse`、其余字段可留空；单活跃任务自动绑定 `taskId`；≤1000 字直出全文，>1000 字发摘要+路径；`explorer` 交卷即自动结单）；`report` 专责在途上报（`kind: "progress" | "blocker"` 必填，`"progress"` 非打断同步里程碑、`"blocker"` 高优上报阻塞；`to: "boss"` 对 `reviewer` 随时越级，部门内普通 `worker` / `explorer` 与子部门部长仅在极端严重情况且同时传 `severity: "critical"` 与非空 `reason` 时允许越级上报并抄送直属上级）。
 
 ## 状态注入（仿 pi-goal-x）
 

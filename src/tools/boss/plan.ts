@@ -20,7 +20,7 @@ const stepSchema = Type.Object({
 		maxLength: PLAN_STEP_TITLE_MAX_CHARS,
 		description: "Short verb-object phrase (no numbering or code)",
 	}),
-	status: Type.Enum(["pending", "in_progress", "done", "completed"], {
+	status: Type.Enum(["pending", "in_progress", "done"], {
 		description: "At most 1 in_progress",
 	}),
 });
