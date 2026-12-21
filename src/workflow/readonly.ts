@@ -642,12 +642,14 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`
  // - `fd`: `-x` / `-X` (including attached short clusters) / `--exec` / `--exec-batch`
 	// - `rg`：`--pre` / `--pre-glob` / `--hostname-bin`
+	// - `ag`：`-P` / `--pager` (hands results to an external command; matched by unique prefix too)
  // - `sort`: `-o` / `-uo` (attached short clusters) / `-oFILE` / `-T` / `--output` / `--compress-program` (runs the named program) / `--temporary-directory` (writes temporaries anywhere) — long forms matched by any unique prefix
 	// - `tree`：`-o` / `-ao` / `--output`
 	// - `file`：`-C` / `--compile`
 	if (cmd === "find" && args.some((w) => /^-(?:delete|exec|execdir|execbatch|ok|okdir|fprint|fprintf|fls)/.test(w))) return false;
 	if (cmd === "fd" && args.some((w) => hasShortFlag(w, "x") || hasShortFlag(w, "X") || w.startsWith("--exec"))) return false;
 	if (cmd === "rg" && args.some((w) => w === "--pre" || w.startsWith("--pre=") || w === "--pre-glob" || w.startsWith("--pre-glob=") || w === "--hostname-bin" || w.startsWith("--hostname-bin="))) return false;
+	if (cmd === "ag" && args.some((w) => hasShortFlag(w, "P") || isLongOptionSpelling(w, ["--pager"]))) return false;
 	if (cmd === "sort" && args.some((w) => hasShortFlag(w, "o") || hasShortFlag(w, "T")
 		|| isLongOptionSpelling(w, SORT_WRITE_OPTIONS))) return false;
 	if (cmd === "tree" && args.some((w) => hasShortFlag(w, "o") || isLongOptionSpelling(w, ["--output"]))) return false;
