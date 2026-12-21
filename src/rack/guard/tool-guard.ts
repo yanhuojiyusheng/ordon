@@ -154,7 +154,7 @@ export function checkWorktreeToolCall(
 		return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
 	}
 	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
-	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
+	if (containsWorktreeDepInstallCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
 	return undefined;
 }
 

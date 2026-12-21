@@ -6,6 +6,7 @@ import { afterAll, expect, it } from "vitest";
 import {
 	checkWorktreeToolCall,
 	containsGitStashCommand,
+	containsRawGitWorktreeMutateCommand,
 	containsWorktreeDepInstallCommand,
 } from "../../src/rack/worktree-guard.ts";
 
@@ -466,4 +467,50 @@ it("worktree guard: wrapped expansion tokens and sed $e are caught while common 
 	expect(containsWorktreeDepInstallCommand("tsc src/yarn.js"), "tsc checking yarn.js must stay allowed").toBe(false);
 	expect(containsWorktreeDepInstallCommand("find . -name yarn"), "find searching for yarn must stay allowed").toBe(false);
 	expect(containsGitStashCommand('vitest run -t "git stash"'), "vitest -t filter mentioning git stash must stay allowed").toBe(false);
+});
+
+it("worktree guard: same-command `git config alias.*` writes are modeled as an alias overlay", () => {
+	const dir = makeRepo();
+
+	// Same-line git stash aliases (&&, ;, newline, pipe, --local/--global) must block in both the predicate and the tool guard.
+	for (const cmd of [
+		"git config alias.q stash && git q",
+		"git config alias.q stash; git q",
+		"git config --local alias.q stash\ngit q",
+		"git config alias.q stash | git q",
+		"git config --global alias.q stash && git q",
+	]) {
+		expect(containsGitStashCommand(cmd, 0, dir), `${cmd} must be blocked`).toBe(true);
+		expect(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: cmd } }, dir, { isolated: true })?.block,
+			`${cmd} must be blocked by the tool guard`,
+		).toBe(true);
+	}
+
+	// Unset and expansion-built values cannot be resolved statically: fail closed.
+	expect(containsGitStashCommand("git config alias.q stash && git config --unset alias.q && git q", 0, dir)).toBe(true);
+	expect(containsGitStashCommand("git config --unset alias.q && git q", 0, dir)).toBe(true);
+	expect(containsGitStashCommand("git config alias.q $V && git q", 0, dir)).toBe(true);
+
+	// Same-line raw git worktree mutation alias.
+	const wtCmd = 'git config --local alias.wt "worktree add" && git wt ../outside';
+	expect(containsRawGitWorktreeMutateCommand(wtCmd, dir, dir), "a same-line worktree add alias must be blocked").toBe(true);
+	expect(
+		checkWorktreeToolCall({ toolName: "bash", input: { command: wtCmd } }, dir, { isolated: false, repoRoot: dir })?.block,
+		"the tool guard must block a same-line raw worktree alias",
+	).toBe(true);
+
+	// Same-line dependency-install alias.
+	const depCmd = 'git config alias.i "!pnpm install" && git i';
+	expect(containsWorktreeDepInstallCommand(depCmd), "a same-line dep-install alias must be blocked").toBe(true);
+	expect(
+		checkWorktreeToolCall({ toolName: "bash", input: { command: depCmd } }, dir, { isolated: true })?.block,
+		"the tool guard must block a same-line dep-install alias",
+	).toBe(true);
+
+	// Harmless same-line aliases stay allowed, and builtins still win over an alias of the same name.
+	expect(containsGitStashCommand("git config alias.st status && git st", 0, dir)).toBe(false);
+	expect(containsGitStashCommand("git config alias.log stash && git log", 0, dir), "builtin log wins over the alias").toBe(false);
+	expect(containsWorktreeDepInstallCommand('git config alias.i "!pnpm check" && git i')).toBe(false);
+	expect(containsRawGitWorktreeMutateCommand('git config alias.ws "worktree list" && git ws', dir, dir)).toBe(false);
 });

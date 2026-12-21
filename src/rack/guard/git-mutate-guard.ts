@@ -22,6 +22,7 @@ import {
 	CWD_UNKNOWN,
 	GIT_BUILTIN_SUBCOMMANDS,
 	GIT_GLOBAL_OPTS_WITH_VALUE,
+	type GitAliasOverlay,
 	type InheritedGitConfig,
 	LAUNCHER_MAX_HOPS,
 	LN_BINARIES,
@@ -47,6 +48,7 @@ import {
 	inspectShellCommand,
 	isReadOnlyGitAction,
 	isScriptAnalyzedHead,
+	mergeGitAliasOverlays,
 	mergePrefixEnv,
 	resolveLauncherTarget,
 	resolveWordText,
@@ -97,6 +99,7 @@ function tokensInvokeGitStash(
 	env?: Map<string, string>,
 	raw?: readonly ShellWord[],
 	inherited?: InheritedGitConfig,
+	overlay?: GitAliasOverlay,
 ): boolean {
 	if (cmd !== "git" && cmd !== "git.exe") return false;
 	const idx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
@@ -113,7 +116,7 @@ function tokensInvokeGitStash(
 	if (GIT_BUILTIN_SUBCOMMANDS.has(sub)) return false;
 	if (hops >= ALIAS_MAX_HOPS || sub.includes("/")) return false;
 	const overrides = gitConfigOverrides(rest, env, raw, inherited);
-	const alias = gitAliasLookup(sub, gitAliasScope(rest, idx, cwd), overrides, env);
+	const alias = gitAliasLookup(sub, gitAliasScope(rest, idx, cwd), overrides, env, overlay);
 	if (alias === undefined) return false;
 	// A `--config-env` alias whose variable is unset, or a config source the guard cannot mirror, cannot be resolved: stay
 	// conservative and treat every non-builtin subcommand as a possible stash alias (builtins always win over aliases in git).
@@ -136,7 +139,7 @@ function tokensInvokeGitStash(
 		return inspectShellCommand(
 			payload,
 			1,
-			(inner, innerRest, innerEnv, innerCwd, innerRaw) =>
+			(inner, innerRest, innerEnv, innerCwd, innerRaw, _seg, _headExpanded, innerCtx) =>
 				tokensInvokeGitStash(
 					inner,
 					innerRest,
@@ -145,8 +148,13 @@ function tokensInvokeGitStash(
 					mergePrefixEnv(env, innerEnv),
 					innerRaw,
 					nested,
+					mergeGitAliasOverlays(overlay, innerCtx?.gitAliasOverlay),
 				),
 			cwd,
+			undefined,
+			false,
+			undefined,
+			overlay,
 		);
 	}
 	// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion
@@ -156,7 +164,16 @@ function tokensInvokeGitStash(
 	const words = expanded.map((word) => word.text);
 	const head = words[0];
 	if (!head) return false;
-	return tokensInvokeGitStash("git", [...globalOpts, head, ...words.slice(1), ...trailing], cwd, hops + 1, env, undefined, nested);
+	return tokensInvokeGitStash(
+		"git",
+		[...globalOpts, head, ...words.slice(1), ...trailing],
+		cwd,
+		hops + 1,
+		env,
+		undefined,
+		nested,
+		overlay,
+	);
 }
 
 function tokensInvokePkgInstall(cmd: string, rest: string[], hops = 0, raw?: readonly ShellWord[]): boolean {
@@ -248,6 +265,10 @@ function tokensLinkWorktreeNodeModules(cmd: string, rest: string[]): boolean {
  * shell may fold it into the real word or drop it and shift the next word into that slot.
  */
 export function containsGitStashCommand(command: string, depth = 0, cwd?: string): boolean {
+	return containsGitStashInternal(command, depth, cwd);
+}
+
+function containsGitStashInternal(command: string, depth: number, cwd?: string, overlay?: GitAliasOverlay): boolean {
 	if (!command || depth > 4) return false;
 	// No cheap substring gate here: the shell can split the subcommand across adjacent quoted/escaped fragments
 	// (`git 'st'ash`, `git "st"ash`, `git st\ash`), which a plain /\bstash\b/ pre-check misses. The tokenizer below
@@ -257,16 +278,26 @@ export function containsGitStashCommand(command: string, depth = 0, cwd?: string
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, raw, _segment, headExpanded, ctx) => {
+		(cmd, rest, env, segmentCwd, raw, _segment, headExpanded, ctx) => {
+			const activeOverlay = mergeGitAliasOverlays(overlay, ctx?.gitAliasOverlay);
 			if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
 			if (headExpanded && [cmd, ...rest].some((word) => word === "stash")) return true;
-			if (tokensInvokeGitStash(cmd, rest, cwd, 0, env, raw)) return true;
-			if (tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) => containsGitStashCommand(payload, depth + 1, cwd))) return true;
-			return scanLauncherWordStarts(cmd, rest, raw, cwd, depth, (inner, innerRest, innerRaw) =>
-				tokensInvokeGitStash(inner, innerRest, cwd, 0, env, innerRaw),
+			if (tokensInvokeGitStash(cmd, rest, segmentCwd, 0, env, raw, undefined, activeOverlay)) return true;
+			if (
+				tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) =>
+					containsGitStashInternal(payload, depth + 1, segmentCwd ?? cwd, activeOverlay),
+				)
+			)
+				return true;
+			return scanLauncherWordStarts(cmd, rest, raw, segmentCwd, depth, (inner, innerRest, innerRaw) =>
+				tokensInvokeGitStash(inner, innerRest, segmentCwd, 0, env, innerRaw, undefined, activeOverlay),
 			);
 		},
 		cwd,
+		undefined,
+		false,
+		undefined,
+		overlay,
 	);
 }
 
@@ -287,24 +318,105 @@ function expandedHeadLooksLikePkgInstall(cmd: string, rest: readonly string[]): 
 	return false;
 }
 
+/** Resolve a git alias for dependency-install detection (`git config alias.i '!pnpm install' && git i`). */
+function tokensInvokeGitDepInstall(
+	cmd: string,
+	rest: string[],
+	cwd: string | undefined,
+	env: Map<string, string> | undefined,
+	raw: readonly ShellWord[] | undefined,
+	inherited: InheritedGitConfig | undefined,
+	overlay: GitAliasOverlay | undefined,
+	depth: number,
+	hops = 0,
+): boolean {
+	if (cmd !== "git" && cmd !== "git.exe") return false;
+	const idx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
+	if (idx < 0) return false;
+	const sub = rest[idx]!;
+	if (!sub || raw?.[idx]?.expanded === true) return true;
+	if (GIT_BUILTIN_SUBCOMMANDS.has(sub)) return false;
+	if (hops >= ALIAS_MAX_HOPS || sub.includes("/")) return false;
+	const overrides = gitConfigOverrides(rest, env, raw, inherited);
+	const alias = gitAliasLookup(sub, gitAliasScope(rest, idx, cwd), overrides, env, overlay);
+	if (alias === undefined) return false;
+	if ("unknown" in alias) return true;
+	const value = alias.value.trim();
+	if (!value) return false;
+	const nested: InheritedGitConfig = {
+		values: new Map([...overrides.values].filter(([key]) => key.startsWith("alias."))),
+		unresolvedAliases: overrides.unresolvedAliases,
+		configUnknown: overrides.configUnknown,
+	};
+	const trailing = rest.slice(idx + 1);
+	if (value.startsWith("!")) {
+		const payload = [value.slice(1).trim(), ...trailing].filter(Boolean).join(" ");
+		return containsWorktreeDepInstallInternal(payload, depth + 1, cwd, nested, overlay);
+	}
+	if (stripGitConfigComment(value) !== value) return false;
+	const expanded = tokenizeSegment(value)[0] ?? [];
+	const words = expanded.map((word) => word.text);
+	const head = words[0];
+	if (!head) return false;
+	const globalOpts = rest.slice(0, idx);
+	return tokensInvokeGitDepInstall(
+		"git",
+		[...globalOpts, head, ...words.slice(1), ...trailing],
+		cwd,
+		env,
+		undefined,
+		nested,
+		overlay,
+		depth,
+		hops + 1,
+	);
+}
+
 /**
  * Check whether a shell command installs or rewrites dependencies through a package manager (allowing
  * `pnpm check`/`unit`/`typecheck`/`lint`/`run` and the like). Launchers (`npx`, `bunx`, `corepack`, `<manager> dlx|exec`) are
  * followed to their target binary, and an expansion-built command position fails closed for the same reason as `git`.
  */
-export function containsWorktreeDepInstallCommand(command: string, depth = 0): boolean {
+export function containsWorktreeDepInstallCommand(command: string, depth = 0, cwd?: string): boolean {
+	return containsWorktreeDepInstallInternal(command, depth, cwd, undefined, undefined);
+}
+
+function containsWorktreeDepInstallInternal(
+	command: string,
+	depth: number,
+	cwd: string | undefined,
+	inherited: InheritedGitConfig | undefined,
+	overlay: GitAliasOverlay | undefined,
+): boolean {
 	if (!command || depth > 4) return false;
 	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
 	// before the tokenizer (which merges those fragments) gets a chance to run.
-	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded, ctx) => {
-		if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
-		if (headExpanded && expandedHeadLooksLikePkgInstall(cmd, rest)) return true;
-		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
-		if (tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) => containsWorktreeDepInstallCommand(payload, depth + 1))) return true;
-		return scanLauncherWordStarts(cmd, rest, raw, undefined, depth, (inner, innerRest, innerRaw) =>
-			tokensInvokePkgInstall(inner, innerRest, 0, innerRaw),
-		);
-	});
+	return inspectShellCommand(
+		command,
+		depth,
+		(cmd, rest, env, segmentCwd, raw, _segment, headExpanded, ctx) => {
+			const activeOverlay = mergeGitAliasOverlays(overlay, ctx?.gitAliasOverlay);
+			const activeCwd = segmentCwd ?? cwd;
+			if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
+			if (headExpanded && expandedHeadLooksLikePkgInstall(cmd, rest)) return true;
+			if (tokensInvokeGitDepInstall(cmd, rest, activeCwd, env, raw, inherited, activeOverlay, depth)) return true;
+			if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
+			if (
+				tokensRunDynamicScript(cmd, rest, raw, ctx, (payload) =>
+					containsWorktreeDepInstallInternal(payload, depth + 1, activeCwd, inherited, activeOverlay),
+				)
+			)
+				return true;
+			return scanLauncherWordStarts(cmd, rest, raw, activeCwd, depth, (inner, innerRest, innerRaw) =>
+				tokensInvokePkgInstall(inner, innerRest, 0, innerRaw),
+			);
+		},
+		cwd,
+		undefined,
+		false,
+		undefined,
+		overlay,
+	);
 }
 
 /** Check whether a shell command tries to symlink the whole `node_modules` directory into the workspace via `ln -s` (allowing symlinks that point at a `/tmp` build directory). */
@@ -415,14 +527,16 @@ export function containsRawGitWorktreeMutateCommand(
 		inherited?: InheritedGitConfig,
 		initialEnv?: Map<string, string>,
 		initialHops = 0,
+		overlay?: GitAliasOverlay,
 	): boolean {
 		if (!shellCommand || scanDepth > 4) return false;
 		return inspectShellCommand(
 			shellCommand,
 			scanDepth,
-			(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
+			(cmd, rest, env, cwd, raw, _segment, headExpanded, ctx) => {
 				const segmentEnv = mergePrefixEnv(initialEnv, env);
 				const effectiveCwd = cwd ?? startCwd;
+				const activeOverlay = mergeGitAliasOverlays(overlay, ctx?.gitAliasOverlay);
 				const detect = (
 					innerCmd: string,
 					innerRest: string[],
@@ -443,6 +557,7 @@ export function containsRawGitWorktreeMutateCommand(
 						inherited,
 						initialHops,
 						scanDepth,
+						activeOverlay,
 					);
 				};
 				if (detect(cmd, rest, raw, undefined, effectiveCwd, Boolean(headExpanded))) return true;
@@ -457,6 +572,10 @@ export function containsRawGitWorktreeMutateCommand(
 				);
 			},
 			startCwd,
+			undefined,
+			false,
+			undefined,
+			overlay,
 		);
 	}
 	function detectsRawWorktreeMutation(
@@ -469,6 +588,7 @@ export function containsRawGitWorktreeMutateCommand(
 		inherited?: InheritedGitConfig,
 		hops = 0,
 		scanDepth = depth,
+		overlay?: GitAliasOverlay,
 	): boolean {
 		if (headExpanded) {
 			const words = [cmd, ...rest];
@@ -531,7 +651,7 @@ export function containsRawGitWorktreeMutateCommand(
 		// Resolve git aliases (`-c alias.x=...`, persisted config, `--config-env`, chained aliases) before the direct `worktree` check.
 		if (sub && !GIT_BUILTIN_SUBCOMMANDS.has(sub) && !sub.includes("/") && hops < ALIAS_MAX_HOPS) {
 			const overrides = gitConfigOverrides(rest, env, raw, inherited);
-			const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, cwd ?? baseCwd), overrides, env);
+			const alias = gitAliasLookup(sub, gitAliasScope(rest, subIdx, cwd ?? baseCwd), overrides, env, overlay);
 			if (alias !== undefined) {
 				if ("unknown" in alias) return true;
 				const value = alias.value.trim();
@@ -544,7 +664,7 @@ export function containsRawGitWorktreeMutateCommand(
 					// `!command` aliases run through the shell and can invoke git recursively.
 					if (value.startsWith("!")) {
 						const payload = [value.slice(1).trim(), ...subArgs].filter(Boolean).join(" ");
-						return scanRawShell(payload, scanDepth + 1, gitCwd, nested, env, hops + 1);
+						return scanRawShell(payload, scanDepth + 1, gitCwd, nested, env, hops + 1, overlay);
 					}
 					// A plain alias value that carries a `#`/`;` token never runs: git refuses the expansion.
 					if (stripGitConfigComment(value) !== value) return false;
@@ -562,6 +682,7 @@ export function containsRawGitWorktreeMutateCommand(
 						nested,
 						hops + 1,
 						scanDepth,
+						overlay,
 					);
 				}
 			}

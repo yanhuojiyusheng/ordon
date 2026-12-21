@@ -1092,6 +1092,8 @@ export const CWD_UNKNOWN = "\u0000unknown-cwd";
 export interface ShellVarContext {
 	vars: ReadonlyMap<string, string>;
 	substitutions: readonly string[];
+	/** Alias writes recorded earlier on the same command line (`git config alias.x ...`). */
+	gitAliasOverlay?: GitAliasOverlay;
 }
 
 interface ShellInspectState {
@@ -1099,6 +1101,7 @@ interface ShellInspectState {
 	dirStack: string[];
 	vars: Map<string, string>;
 	executableGitEnv: Map<string, string>;
+	gitAliasOverlay: GitAliasOverlay;
 }
 
 export const UNRESOLVED_PATH = "/__steward_unresolved_path__";
@@ -1700,6 +1703,7 @@ export function inspectShellCommand(
 	sharedState?: ShellInspectState,
 	strictXargs = false,
 	initialExecutableEnv?: ReadonlyMap<string, string>,
+	initialGitAliasOverlay?: GitAliasOverlay,
 ): boolean {
 	if (!command || depth > 4) return false;
 	const { segments, substitutions } = splitShellSegments(command);
@@ -1708,6 +1712,7 @@ export function inspectShellCommand(
 		dirStack: [],
 		vars: new Map<string, string>(),
 		executableGitEnv: seedExecutableGitEnv(initialExecutableEnv),
+		gitAliasOverlay: initialGitAliasOverlay ?? newGitAliasOverlay(),
 	};
 	const shellVars = shellState.vars;
 	const dirStack = shellState.dirStack;
@@ -1723,7 +1728,7 @@ export function inspectShellCommand(
 			if (tokens.length === 0) continue;
 			// `printf stash | xargs git` appends stdin words to the command line, so a guarded head without `-a` is unknown.
 			if (xargsStdinUnknown(tokens, strictXargs)) return true;
-			const commandCtx: ShellVarContext = { vars: shellVars, substitutions };
+			const commandCtx: ShellVarContext = { vars: shellVars, substitutions, gitAliasOverlay: shellState.gitAliasOverlay };
 			const commandCwd = resolveWrapperChdirCwd(tokens, words, cwd, commandCtx);
 			const commandEnv = commandPrefixEnv(tokens, words, shellState.executableGitEnv);
 			// `env -S 'git stash'` / `env --split-string='pnpm install'` re-splits its payload into a command; inspect it recursively.
@@ -1731,7 +1736,7 @@ export function inspectShellCommand(
 			const headIdx = commandHeadIndex(tokens, true, words);
 			if (headIdx < tokens.length && commandBasename(tokens[headIdx]!) === "env") {
 				const splitPayload = envSplitStringPayload(tokens, headIdx);
-				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
+				if (splitPayload !== undefined && depth < 4 && inspectShellCommand(splitPayload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv, shellState.gitAliasOverlay)) return true;
 			}
 			const headProbe: CommandHeadProbe = { expanded: false };
 			const unwrapped = unwrapCommandTokens(tokens, words, headProbe);
@@ -1739,13 +1744,16 @@ export function inspectShellCommand(
 			const { cmd, rest, headIndex } = unwrapped;
 			// `rest` is a suffix of `tokens`, so the same offset recovers each word's expansion mark.
 			const raw = words.slice(words.length - rest.length);
+			// Model same-command-line `git config alias.<name> <value>` / `--unset alias.<name>` writes so later
+			// segments of this command line resolve the alias exactly as if the config write had already landed.
+			recordGitConfigAliasWrite(cmd, rest, commandEnv, raw, shellState.gitAliasOverlay);
 
 			// `watch [options] <command...>` joins the remaining words and runs them through a shell, so the whole payload
 			// is shell text: never basename-truncate it (`watch 'rm -f /repo/src/a.ts'` would collapse to `a.ts`).
 			if (headProbe.watchPayloadStart !== undefined) {
 				if (depth < 4) {
 					const payload = nestedShellPayload(tokens, words, headProbe.watchPayloadStart);
-					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
+					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv, shellState.gitAliasOverlay)) return true;
 				}
 				continue;
 			}
@@ -1754,7 +1762,7 @@ export function inspectShellCommand(
 			if (headProbe.sawWrapper && /\s/.test(tokens[headIndex] ?? "")) {
 				if (depth < 4) {
 					const payload = nestedShellPayload(tokens, words, headIndex);
-					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
+					if (payload && inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv, shellState.gitAliasOverlay)) return true;
 				}
 				continue;
 			}
@@ -1795,7 +1803,7 @@ export function inspectShellCommand(
 						if (handledSubstitutions.has(idx)) continue;
 						handledSubstitutions.add(idx);
 						const inner = substitutions[idx];
-						if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd, undefined, strictXargs)) return true;
+						if (inner !== undefined && inspectShellCommand(inner, depth + 1, matcher, cwd, undefined, strictXargs, undefined, shellState.gitAliasOverlay)) return true;
 					}
 					const resolved = resolveEvalWordText(word, rest[i] ?? "", ctx);
 					if (resolved === undefined) {
@@ -1839,7 +1847,7 @@ export function inspectShellCommand(
 						payloadText = expandShellPositionals(payloadText, positionalArgs);
 					}
 					if (hasOpaqueDynamicShellHead(payloadText)) return true;
-					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
+					if (inspectShellCommand(payloadText, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv, shellState.gitAliasOverlay)) return true;
 				}
 				// No `-c` and no script operand: the shell reads its payload from a source the guard cannot see. Script operands
 				// are skipped past redirection targets (`bash < f` redirects stdin, it does not hand over a script), and a stdin
@@ -1869,7 +1877,7 @@ export function inspectShellCommand(
 					const payloadRaw = raw.slice(i + 1, end);
 					if (payloadRaw.length > 0) {
 						const payload = joinShellWords(payloadRaw);
-						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv)) return true;
+						if (inspectShellCommand(payload, depth + 1, matcher, commandCwd, undefined, strictXargs, commandEnv, shellState.gitAliasOverlay)) return true;
 					}
 					i = end;
 				}
@@ -1881,7 +1889,7 @@ export function inspectShellCommand(
 	}
 	for (let i = 0; i < substitutions.length; i++) {
 		if (handledSubstitutions.has(i)) continue;
-		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd, undefined, strictXargs, shellState.executableGitEnv)) return true;
+		if (inspectShellCommand(substitutions[i]!, depth + 1, matcher, cwd, undefined, strictXargs, shellState.executableGitEnv, shellState.gitAliasOverlay)) return true;
 	}
 	shellState.cwd = cwd;
 	return false;
@@ -2277,6 +2285,38 @@ export interface InheritedGitConfig {
 	readonly configUnknown: boolean;
 }
 
+/** Mutable alias overlay for same-command-line `git config` writes (`values` wins over `unresolvedAliases` unless cleared). */
+export interface GitAliasOverlay {
+	values: Map<string, string>;
+	unresolvedAliases: Set<string>;
+	configUnknown: boolean;
+}
+
+export function newGitAliasOverlay(): GitAliasOverlay {
+	return { values: new Map(), unresolvedAliases: new Set(), configUnknown: false };
+}
+
+/** Merge two alias overlays, with `extra` (later writes) overriding `base`. */
+export function mergeGitAliasOverlays(base?: GitAliasOverlay, extra?: GitAliasOverlay): GitAliasOverlay | undefined {
+	if (!base) return extra;
+	if (!extra || extra === base) return base;
+	const values = new Map(base.values);
+	const unresolvedAliases = new Set(base.unresolvedAliases);
+	for (const [key, value] of extra.values) {
+		values.set(key, value);
+		unresolvedAliases.delete(key);
+	}
+	for (const key of extra.unresolvedAliases) {
+		values.delete(key);
+		unresolvedAliases.add(key);
+	}
+	return {
+		values,
+		unresolvedAliases,
+		configUnknown: base.configUnknown || extra.configUnknown,
+	};
+}
+
 /** Collect the `-c key=value` / `--config-env key=ENV_VAR` overrides that precede the git subcommand. */
 export function gitConfigOverrides(
 	rest: string[],
@@ -2461,18 +2501,112 @@ export function gitAliasScope(
 	return { cwd: base, files };
 }
 
+/** Options of `git config` that consume the next word as their value (not positionals). */
+const GIT_CONFIG_OPTS_WITH_VALUE = new Set(["--type", "--default", "--file", "-f", "--blob", "--comment", "--value"]);
+
+/**
+ * Record alias writes from one simple `git config` command into the same-command-line overlay, so later segments of the
+ * same command line (`git config alias.q stash && git q`) resolve the alias as if the write had already landed. Unsets,
+ * expansion-built values and unreadable keys are recorded fail-closed (unknown) rather than silently ignored.
+ */
+export function recordGitConfigAliasWrite(
+	cmd: string,
+	rest: string[],
+	_env: Map<string, string> | undefined,
+	raw: readonly ShellWord[] | undefined,
+	overlay: GitAliasOverlay,
+): void {
+	if (cmd !== "git" && cmd !== "git.exe") return;
+	const idx = firstPositionalIndex(rest, GIT_GLOBAL_OPTS_WITH_VALUE, raw);
+	if (idx < 0) return;
+	const sub = rest[idx]!;
+	if (!sub || raw?.[idx]?.expanded === true || sub !== "config") return;
+	const positionals: Array<{ text: string; index: number }> = [];
+	let unset = false;
+	let structuralWrite = false;
+	for (let i = idx + 1; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg && raw?.[i]?.expanded !== true) continue;
+		if (arg === "--") {
+			for (let j = i + 1; j < rest.length; j++) {
+				const text = rest[j]!;
+				if (text || raw?.[j]?.expanded === true) positionals.push({ text, index: j });
+			}
+			break;
+		}
+		if (arg.startsWith("-") && arg !== "-") {
+			if (arg === "--unset" || arg === "--unset-all") unset = true;
+			else if (arg === "--edit" || arg === "-e" || arg === "--rename-section" || arg === "--remove-section") structuralWrite = true;
+			if (GIT_CONFIG_OPTS_WITH_VALUE.has(arg)) i++;
+			continue;
+		}
+		positionals.push({ text: arg, index: i });
+	}
+	if (structuralWrite) {
+		overlay.configUnknown = true;
+		return;
+	}
+	// Git 2.46+ subcommand form (`git config set alias.q stash` / `git config unset alias.q`).
+	let pos = positionals;
+	const verb = pos[0]?.text;
+	if (verb === "set" || verb === "unset" || verb === "get" || verb === "list") {
+		if (verb === "get" || verb === "list") return;
+		if (verb === "unset") unset = true;
+		pos = pos.slice(1);
+	}
+	const keyTok = pos[0];
+	if (!keyTok) return;
+	const keyRaw = keyTok.text.trim().toLowerCase();
+	if (raw?.[keyTok.index]?.expanded === true || /[$`\\]/.test(keyRaw)) {
+		overlay.configUnknown = true;
+		return;
+	}
+	if (!keyRaw.startsWith("alias.")) {
+		if (keyRaw === "include.path" || (keyRaw.startsWith("includeif.") && keyRaw.endsWith(".path"))) {
+			overlay.configUnknown = true;
+		}
+		return;
+	}
+	const aliasName = keyRaw.slice("alias.".length);
+	if (!aliasName) {
+		overlay.configUnknown = true;
+		return;
+	}
+	if (unset) {
+		overlay.values.delete(keyRaw);
+		overlay.unresolvedAliases.add(keyRaw);
+		return;
+	}
+	const valueTok = pos[1];
+	if (!valueTok) return;
+	const value = valueTok.text;
+	if (raw?.[valueTok.index]?.expanded === true || !isLiteralConfigValue(value)) {
+		overlay.values.delete(keyRaw);
+		overlay.unresolvedAliases.add(keyRaw);
+	} else {
+		overlay.values.set(keyRaw, value);
+		overlay.unresolvedAliases.delete(keyRaw);
+	}
+}
+
 /** Resolve `alias.<name>` from the `-c` overrides first, then from the git config chain (system/global/local/worktree). */
 export function gitAliasLookup(
 	name: string,
 	scope: { cwd: string | undefined; files: string[] },
 	overrides: { values: Map<string, string>; unresolvedAliases: Set<string>; configUnknown: boolean },
 	env?: Map<string, string>,
+	overlay?: InheritedGitConfig,
 ): { value: string } | { unknown: true } | undefined {
 	const key = `alias.${name.toLowerCase()}`;
 	const override = overrides.values.get(key);
 	if (override !== undefined) return { value: override };
 	// An alias supplied through `--config-env` with an unset variable cannot be resolved statically: treat it as a possible stash alias.
 	if (overrides.unresolvedAliases.has(key)) return { unknown: true };
+	if (overlay) {
+		const written = overlay.values.get(key);
+		if (written !== undefined) return { value: written };
+		if (overlay.unresolvedAliases.has(key)) return { unknown: true };
+	}
 	const aliases = new Map<string, string>();
 	let hasInclude = false;
 	for (const path of [...gitConfigPaths(scope.cwd, env), ...scope.files]) {
@@ -2487,7 +2621,7 @@ export function gitAliasLookup(
 	const configured = aliases.get(name.toLowerCase());
 	if (configured !== undefined) return { value: configured };
 	// A `cd` target or config source the guard cannot mirror may still define this alias: fail closed instead of guessing.
-	return overrides.configUnknown || scope.cwd === CWD_UNKNOWN ? { unknown: true } : undefined;
+	return overrides.configUnknown || overlay?.configUnknown || scope.cwd === CWD_UNKNOWN ? { unknown: true } : undefined;
 }
 
 /** Script binaries whose script can execute another shell command (`sed 'e git stash' f`, `printf … | sed e`). */
