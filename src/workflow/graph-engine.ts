@@ -920,6 +920,70 @@ function validateNonBossRunNodes(
 	return { ok: true };
 }
 
+function nodeUsesPipelineWorktree(host: RuntimeHost, node: GraphNodeRecord): boolean {
+	if (node.kind !== "agent" || node.readOnly || node.isolate === false) return false;
+	const targetMember = findMember(host.team, node.target ?? "");
+	return targetMember?.role !== "manager";
+}
+
+/**
+ * Whether a workflow runs inside its own pipeline worktree (`wf.worktreeId === wf.id`):
+ * - any write agent step that dispatches into the shared pipeline worktree, or
+ * - a non-boss workflow with a run node that is not purely read-only (its writes must stay in the
+ *   workflow worktree instead of the department main-branch worktree).
+ * Pure read-only pipelines and boss run-only pipelines keep their legacy directory semantics (no worktree).
+ */
+function workflowNeedsPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
+	const hasWriteAgent = wf.nodeOrder.some((id) => {
+		const node = ownNode(wf, id);
+		return Boolean(node && nodeUsesPipelineWorktree(host, node));
+	});
+	if (hasWriteAgent) return true;
+	if (wf.owner === "boss") return false;
+	const baseCwd = resolveWorkflowRunTarget(host, wf).cwd;
+	return wf.nodeOrder.some((id) => {
+		const node = ownNode(wf, id);
+		if (!node || node.kind !== "run" || !node.run?.length) return false;
+		return !node.run.every((command) => isReadOnlyCommand(command, baseCwd));
+	});
+}
+
+type EnsureWorkflowWorktreeResult =
+	| { ok: true; wf: GraphWorkflowRecord; nonGit?: boolean; message?: string; warning?: string }
+	| { ok: false; message: string };
+
+/** Allocate (idempotently) the shared pipeline worktree and persist `wf.worktreeId`; non-git repos are reported, not thrown. */
+function ensureWorkflowPipelineWorktree(host: RuntimeHost, wf: GraphWorkflowRecord): EnsureWorkflowWorktreeResult {
+	const existing = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : undefined;
+	if (existing && !isDepartmentWorktree(existing) && existsSync(existing.path)) {
+		return { ok: true, wf };
+	}
+	const ensured = host.ensureWorkflowWorktree(wf.id, {
+		owner: wf.owner,
+		ownerDepartment: wf.ownerDepartment,
+		assigner: wf.owner,
+	});
+	if (!ensured.ok) {
+		if (ensured.message.includes("not inside a git repository")) {
+			return { ok: true, wf, nonGit: true, message: ensured.message };
+		}
+		return { ok: false, message: ensured.message };
+	}
+	let next = wf;
+	if (wf.worktreeId !== wf.id) {
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const live = ownWorkflow(ledger, wf.id);
+			if (live && live.worktreeId !== wf.id) {
+				live.worktreeId = wf.id;
+				live.updatedAt = Date.now();
+				markDirty();
+			}
+		});
+		next = ownWorkflow(readWorkflowLedger(host.paths), wf.id) ?? { ...wf, worktreeId: wf.id };
+	}
+	return { ok: true, wf: next, ...(ensured.warning ? { warning: ensured.warning } : {}) };
+}
+
 function resolveWorkflowRunTarget(host: RuntimeHost, wf: GraphWorkflowRecord): {
 	cwd: string;
 	targetDir: string;
@@ -1339,31 +1403,14 @@ async function dispatchAgent(
 
 	// Allocate (or reuse) the team-level pipeline worktree when dispatching a write node in a git repo.
 	let assignedWorktreeId = wf.worktreeId;
-	const targetMember = findMember(host.team, node.target ?? "");
-	const targetIsManager = targetMember?.role === "manager";
-	const wantsPipelineWorktree =
-		!node.readOnly && !targetIsManager && node.isolate !== false;
+	const wantsPipelineWorktree = nodeUsesPipelineWorktree(host, node);
 
 	if (wantsPipelineWorktree) {
-		const ensured = host.ensureWorkflowWorktree(wf.id, {
-			owner: wf.owner,
-			ownerDepartment: wf.ownerDepartment,
-			assigner: wf.owner,
-		});
+		const ensured = ensureWorkflowPipelineWorktree(host, wf);
 		if (ensured.ok) {
-			assignedWorktreeId = wf.id;
+			if (!ensured.nonGit) assignedWorktreeId = wf.id;
 			if (ensured.warning) host.onWarning(ensured.warning);
-			if (wf.worktreeId !== wf.id) {
-				mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-					const live = ownWorkflow(ledger, wf.id);
-					if (live && live.worktreeId !== wf.id) {
-						live.worktreeId = wf.id;
-						live.updatedAt = Date.now();
-						markDirty();
-					}
-				});
-			}
-		} else if (!ensured.message.includes("not inside a git repository")) {
+		} else {
 			// Real worktree allocation failure (dirty/unreachable dept branch, etc.) -> fail-closed!
 			const reason = `failed to allocate pipeline worktree for "${node.id}": ${ensured.message}`;
 			return markNodeBlocked(host, wfId, node.id, reason) ? { failure: { nodeId: node.id, reason } } : {};
@@ -1460,17 +1507,17 @@ async function dispatchAgent(
 
 function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, nodeId: string): void {
 	let wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
-	const node = wf ? ownNode(wf, nodeId) : undefined;
+	let node = wf ? ownNode(wf, nodeId) : undefined;
 	if (!wf || !node || wf.status !== "running" || node.kind !== "run" || node.state !== "running") return;
 	const activation = node.activations;
-	let target = resolveWorkflowRunTarget(host, wf);
 	const key = runKey(wf.id, node.id);
 	const commands = node.run ?? [];
 
-	if (wf.owner !== "boss") {
-		const allReadOnly =
-			commands.length > 0 && commands.every((command) => isReadOnlyCommand(command, target.cwd));
-		if (!target.isolated && target.cwd === host.cwd && !allReadOnly) {
+	// A write pipeline executes its run nodes inside the workflow's own pipeline worktree (never the repository root or
+	// the department main-branch worktree). `executeEffects` allocates first for normal effects; this covers resume,
+	// which calls launchRun directly.
+	if (workflowNeedsPipelineWorktree(host, wf) && wf.worktreeId !== wf.id) {
+		if (wf.owner !== "boss") {
 			const prospectiveCwd = worktreePath(host.cwd, wf.id, host.paths.teamName);
 			const preBad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, prospectiveCwd, commands);
 			if (preBad) {
@@ -1484,36 +1531,41 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 				);
 				return;
 			}
-			const ensured = host.ensureWorkflowWorktree(wf.id, {
-				owner: wf.owner,
-				ownerDepartment: wf.ownerDepartment,
-				assigner: wf.owner,
-			});
-			if (!ensured.ok) {
+		}
+		const ensured = ensureWorkflowPipelineWorktree(host, wf);
+		if (!ensured.ok) {
+			markNodeBlocked(
+				host,
+				wf.id,
+				node.id,
+				`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`,
+			);
+			return;
+		}
+		if (ensured.nonGit) {
+			// Non-boss write pipelines have always required isolation; boss pipelines keep the legacy root fallback
+			// that `dispatchAgent` also uses outside a git repository.
+			if (wf.owner !== "boss") {
 				markNodeBlocked(
 					host,
 					wf.id,
 					node.id,
-					`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message}`,
+					`failed to allocate isolated worktree for run node "${node.id}": ${ensured.message ?? "not inside a git repository"}`,
 				);
 				return;
 			}
+		} else {
 			if (ensured.warning) host.onWarning(ensured.warning);
-			mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-				const live = ownWorkflow(ledger, wf!.id);
-				if (live && live.worktreeId !== wf!.id) {
-					live.worktreeId = wf!.id;
-					live.updatedAt = Date.now();
-					markDirty();
-				}
-			});
-			wf = ownWorkflow(readWorkflowLedger(host.paths), wf.id) ?? wf;
-			target = resolveWorkflowRunTarget(host, wf);
-			if (!target.isolated && target.cwd === host.cwd) {
+			wf = ensured.wf;
+			node = ownNode(wf, nodeId) ?? node;
+			if (wf.owner !== "boss" && !resolveWorkflowRunTarget(host, wf).isolated) {
 				markNodeBlocked(host, wf.id, node.id, `failed to resolve isolated worktree for run node "${node.id}"`);
 				return;
 			}
 		}
+	}
+	const target = resolveWorkflowRunTarget(host, wf);
+	if (wf.owner !== "boss") {
 		const bad = firstBlockedNonBossRunCommand(host, wf.owner, wf.id, target.cwd, commands);
 		if (bad) {
 			markNodeBlocked(
@@ -1719,6 +1771,24 @@ async function executeEffects(
 		});
 		for (const f of cancelFailures) blocked.push({ nodeId: f.nodeId, reason: failureReason });
 	} else {
+		// Allocate the pipeline worktree before starting run nodes or dispatching write steps so every effect of this
+		// batch resolves the same workflow worktree. Pure read-only steps of a write pipeline stay lazy (no worktree
+		// until a run node or write step actually needs it), and a failure is handled per node by launchRun / dispatchAgent.
+		if (fx.runs.length > 0 || fx.dispatch.length > 0) {
+			const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
+			if (wf && wf.status === "running") {
+				const needsWorktreeNow =
+					(fx.runs.length > 0 && workflowNeedsPipelineWorktree(host, wf)) ||
+					fx.dispatch.some((item) => {
+						const node = ownNode(wf, item.nodeId);
+						return Boolean(node && nodeUsesPipelineWorktree(host, node));
+					});
+				if (needsWorktreeNow) {
+					const ensured = ensureWorkflowPipelineWorktree(host, wf);
+					if (ensured.ok && ensured.warning) host.onWarning(ensured.warning);
+				}
+			}
+		}
 		for (const id of fx.runs) launchRun(host, hooks, wfId, id);
 		for (const item of fx.dispatch) {
 			const dispatched = await dispatchAgent(host, hooks, wfId, item);
