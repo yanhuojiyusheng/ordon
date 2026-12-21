@@ -1,19 +1,89 @@
 /**
- * Real-subprocess verification of the role tool set: spawn one reviewer and see which tools it is actually declared with.
+ * Real-subprocess verification of the role tool set: spawn one member of each rack role and see which tools it is actually declared with.
  *
  * Unit tests can only verify "there is no write in the table"; this verifies "the SDK layer really did not get write" --
  * it runs src/rack/rack.ts itself, the same code pi uses.
  *
- *   node scripts/role-probe.mjs
+ * The expected and forbidden tool sets are derived from the single authoritative `ROLE_TOOLS` table in
+ * src/rack/rack-protocol.ts, never hardcoded, so a contract change cannot leave the assertions behind
+ * (the v1 task tools are gone and the v3 management tools must not leak into non-manager roles).
+ *
+ *   node scripts/role-probe.mjs             # full probe (the prompt rounds need a working model)
+ *   node scripts/role-probe.mjs --selfcheck # offline contract self-check only (no model, no rack)
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+
+/** Load the authoritative role contract from the strip-types sources the rack itself runs (same loader, same bytes). */
+function loadRoleContract() {
+	const specifier = (rel) => JSON.stringify(pathToFileURL(join(root, rel)).href);
+	const source = `Promise.all([import(${specifier("src/rack/rack-protocol.ts")}), import(${specifier("src/rack/member-cwd.ts")})]).then(([protocol, cwd]) => process.stdout.write(JSON.stringify({ roleTools: protocol.ROLE_TOOLS, preambles: Object.keys(cwd.ROLE_PREAMBLES) })))`;
+	const raw = execFileSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "-e", source], {
+		encoding: "utf8",
+	});
+	return JSON.parse(raw);
+}
+
+const { roleTools: ROLE_TOOLS, preambles: PREAMBLE_ROLES } = loadRoleContract();
+const ROLE_NAMES = Object.keys(ROLE_TOOLS);
+const ALL_ROLE_TOOLS = [...new Set(ROLE_NAMES.flatMap((role) => [...ROLE_TOOLS[role]]))];
+
+/** Expected = what ROLE_TOOLS grants the role; forbidden = every tool the other roles own but this one does not. */
+function expectationsFor(role) {
+	const expected = [...ROLE_TOOLS[role]];
+	const forbidden = ALL_ROLE_TOOLS.filter((tool) => !expected.includes(tool));
+	return { expected, forbidden };
+}
+
+let failed = 0;
+const check = (name, ok, detail) => {
+	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
+	if (!ok) failed++;
+};
+const finish = () => {
+	console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
+	process.exit(failed ? 1 : 0);
+};
+
+/** Offline contract self-check: the derived tables must cover every microkernel role and guard the v3 management tools. */
+function selfcheck() {
+	const fiveRoles = ["boss", ...ROLE_NAMES].sort();
+	check(
+		"the tool contract covers all five microkernel roles (boss foreground plus the rack member roles)",
+		ROLE_NAMES.length === 4 && JSON.stringify([...PREAMBLE_ROLES].sort()) === JSON.stringify(fiveRoles),
+		`boss=foreground preambles=${PREAMBLE_ROLES.join(",")} member_roles=${ROLE_NAMES.join(",")}`,
+	);
+	for (const role of ROLE_NAMES) {
+		const { expected, forbidden } = expectationsFor(role);
+		check(
+			`role ${role} derives its v3 contract from ROLE_TOOLS`,
+			expected.length > 0 && expected.every((tool) => !forbidden.includes(tool)),
+			`expected=${expected.join(",")} forbidden=${forbidden.join(",") || "none"}`,
+		);
+	}
+	const guards = ["write", "edit", "create_wf", "update_wf", "finish_wf", "pool", "board", "worktree"];
+	for (const role of ["reviewer", "explorer"]) {
+		const { expected, forbidden } = expectationsFor(role);
+		const unguarded = guards.filter((tool) => !forbidden.includes(tool) || expected.includes(tool));
+		check(
+			`role ${role} derived forbidden set guards the v3 management tools and writes`,
+			unguarded.length === 0,
+			`unguarded=${unguarded.join(",") || "none"}`,
+		);
+	}
+}
+
+if (process.argv.includes("--selfcheck")) {
+	selfcheck();
+	finish();
+}
+
 const workdir = mkdtempSync(join(tmpdir(), "steward-role-"));
 const rack = spawn(
 	process.execPath,
@@ -56,22 +126,12 @@ const send = (cmd) =>
 		}, 240_000);
 	});
 
-let failed = 0;
-const check = (name, ok, detail) => {
-	console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `：${detail}` : ""}`);
-	if (!ok) failed++;
-};
-
 try {
 	await send({ type: "hello" });
 
-	// talk is a scope-restricted tool every role has; management tools (board/hire/fire/dept/create_task/update_task/rework_task/finish_task/bg_task/note) go to manager only, while worktree is shared by manager and worker.
-	for (const [role, expected, forbidden] of [
-		["reviewer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note", "bg_task"]],
-		["explorer", ["read", "grep", "find", "ls", "bash", "codemode", "get_task", "plan", "talk", "report", "deliver", "wait"], ["write", "edit", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "worktree", "note", "bg_task"]],
-		["manager", ["read", "write", "edit", "grep", "find", "ls", "bash", "codemode", "board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "get_task", "finish_task", "plan", "worktree", "bg_task", "talk", "note", "report", "deliver", "wait"], []],
-		["worker", ["read", "write", "edit", "grep", "find", "bash", "ls", "codemode", "get_task", "plan", "worktree", "talk", "report", "deliver", "wait"], ["board", "hire", "fire", "dept", "create_task", "update_task", "rework_task", "finish_task", "note", "bg_task"]],
-	]) {
+	// talk/get_wf/plan/report/deliver/wait are shared; management tools (board/hire/fire/dept/pool/create_wf/update_wf/finish_wf/bg_task/note) go to manager only, while worktree is shared by manager and worker.
+	for (const role of ROLE_NAMES) {
+		const { expected, forbidden } = expectationsFor(role);
 		const name = `probe-${role}`;
 		await send({ type: "spawn", name, cwd: workdir, role, codename: "Scout", up: "boss" });
 		const status = await send({ type: "status", name });
@@ -115,7 +175,6 @@ try {
 	setTimeout(() => {
 		rack.kill("SIGKILL");
 		rmSync(workdir, { recursive: true, force: true });
-		console.log(failed ? `\n${failed} check(s) failed` : "\nall checks passed");
-		process.exit(failed ? 1 : 0);
+		finish();
 	}, 300);
 }
