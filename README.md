@@ -64,7 +64,7 @@ Cross-party delivery contracts (`Task`) are decoupled from personal step lists (
 ```
 /steward fix the typos in README
   ↓ casual questions are answered directly; substantive requests start with a read-only investigation by the boss, then create_wf({ target: "boss", goal: "..." }) creates the root workflow
-  ↓ 1-2 steps never call plan; work expected to take ≥ 3 steps calls plan({ note?, taskId?, steps }) to keep a 2-8 step three-state list (pass [] to clear; no popup, prefix cache preserved)
+  ↓ 1-2 steps never call plan; work expected to take ≥ 3 steps calls plan({ note?, wfId?, steps }) to keep a 2-8 step three-state list (pass [] to clear; no popup, prefix cache preserved)
   ↓ empty-team bootstrap: write / edit and create_wf / talk to members are hard-blocked; bash runs inside a read-only sandbox
   ↓ hire recruits the initial team (joins directly within maxTeamSize, no approval popup) → members join the roster
   ↓ an existing team runs across tasks with no popup at all (only the maxTeamSize hard cap limits total headcount)

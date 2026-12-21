@@ -270,9 +270,9 @@ check("Sample text: README quotes the live runtime strings instead of stale Chin
 // v3 docs consistency: the READMEs must not teach the retired v1 task tools as current, and the hire tool's
 // config-only model layering (roleModels/roleThinking/managerModels/managerThinking) must not drift back to a
 // per-member hire parameter.
-check("README docs: v3 primitives only (no retired v1 tools) and hire never exposes model/thinkingLevel", () => {
+check("Core docs: v3 primitives only (no retired v1 tools) and hire never exposes model/thinkingLevel", () => {
 	const retired = /\b(create_task|update_task|rework_task|finish_task|get_task)\b/;
-	for (const file of ["README.md", "README.zh-CN.md"]) {
+	for (const file of ["README.md", "README.zh-CN.md", "docs/TASK-MODEL.md", "docs/DESIGN.md"]) {
 		const text = read(file);
 		const hit = retired.exec(text);
 		assert(

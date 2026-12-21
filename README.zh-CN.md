@@ -64,7 +64,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 ```
 /steward 修复 README 里的错字
   ↓ 闲聊问答直接回复；实质性需求由 boss 先只读调研，调 create_wf({ target: "boss", goal: "..." }) 自建根工作流
-  ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, taskId?, steps }) 维护 2～8 步三态清单（传 [] 清空，零弹窗、保前缀缓存）
+  ↓ 1~2 步免调 plan；预计 ≥ 3 步调 plan({ note?, wfId?, steps }) 维护 2～8 步三态清单（传 [] 清空，零弹窗、保前缀缓存）
   ↓ 空团队首建期：write / edit 与对成员 create_wf / talk 被硬拦；bash 套只读沙箱跑
   ↓ hire 直接招募初始团队（maxTeamSize 内免审批直接入册）→ 成员入册
   ↓ 已有团队跨任务复用全程无弹窗（仅受 maxTeamSize 最大人数硬上限约束）
