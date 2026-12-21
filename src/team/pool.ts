@@ -79,7 +79,7 @@ export function validateMemberForPool(
 	if (!isPoolRole(member.role)) {
 		return {
 			ok: false,
-			reason: `Refused: ${member.codename}(${member.name}) has role "${member.role}"; pools only accept homogeneous leaf roles ("worker" or "reviewer"), never managers or explorers.`,
+			reason: `Refused: ${member.codename}(${member.name}) has role "${member.role}"; pools only accept homogeneous leaf roles ("worker", "reviewer", or "explorer"), never managers.`,
 		};
 	}
 	if (member.role !== spec.role) {

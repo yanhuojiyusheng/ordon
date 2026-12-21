@@ -21,8 +21,8 @@ export function createPoolTool(
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage homogeneous worker/reviewer pools in the boss direct tier; workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
-		promptSnippet: "Manage homogeneous worker/reviewer pools (create/add/remove/dissolve/list).",
+			"Manage homogeneous worker/reviewer/explorer pools in the boss direct tier; workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
+		promptSnippet: "Manage homogeneous worker/reviewer/explorer pools (create/add/remove/dissolve/list).",
 		parameters: poolParametersSchema,
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			const runtime = getRuntime(ctx);

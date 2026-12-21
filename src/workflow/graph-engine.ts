@@ -300,7 +300,7 @@ function resolveTargetInScope(
 	const trimmed = rawTarget.trim();
 	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
 	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
-	if (pool) return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer", role: pool.role };
+	if (pool) return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer" || pool.role === "explorer", role: pool.role };
 	const member = locate(team, trimmed);
 	if (!member) {
 		const known = Object.keys(team.members).join(", ") || "(none)";

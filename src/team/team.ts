@@ -1078,13 +1078,21 @@ export function isUserOriginReserved(label: string): boolean {
 export function validateHireMembers(
 	team: Team,
 	paths: StewardPaths,
-	inputs: ReadonlyArray<{ name: string; codename?: string; role?: string; department?: string; model?: string; thinkingLevel?: string }>,
+	inputs: ReadonlyArray<{
+		name: string;
+		codename?: string;
+		role?: string;
+		department?: string;
+		model?: string;
+		thinkingLevel?: string;
+		temporary?: boolean;
+	}>,
 ): void {
 	const names = new Set<string>();
 	const codes = new Map<string, string>();
 	const explorersByDept = new Map<string, string>();
 	for (const existing of Object.values(team.members)) {
-		if (existing.role === "explorer") {
+		if (existing.role === "explorer" && existing.temporary !== true) {
 			explorersByDept.set((existing.department ?? "").trim(), existing.name);
 		}
 	}
@@ -1127,7 +1135,7 @@ export function validateHireMembers(
 				paths.team,
 			);
 		}
-		if (input.role === "explorer") {
+		if (input.role === "explorer" && input.temporary !== true) {
 			const deptKey = (input.department ?? "").trim();
 			const existingExplorer = explorersByDept.get(deptKey);
 			if (existingExplorer) {

@@ -16,8 +16,8 @@ export function createMemberPoolTool(generation: number, emit: EmitMemberEvent, 
 		exposure: "model-only",
 		executionMode: "sequential",
 		description:
-			"Manage homogeneous worker/reviewer pools inside your department; workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
-		promptSnippet: "Manage department worker/reviewer pools (create/add/remove/dissolve/list).",
+			"Manage homogeneous worker/reviewer/explorer pools inside your department; workflows targeting a pool via create_wf auto-claim an idle member or queue FIFO.",
+		promptSnippet: "Manage department worker/reviewer/explorer pools (create/add/remove/dissolve/list).",
 		parameters: poolParametersSchema,
 		async execute(_id, params) {
 			const action = params.action;
@@ -26,7 +26,7 @@ export function createMemberPoolTool(generation: number, emit: EmitMemberEvent, 
 				return refused(`pool ${action} requires a non-empty pool name.`);
 			}
 			if (action === "create" && !params.role) {
-				return refused('pool create requires role ("worker" or "reviewer").');
+				return refused('pool create requires role ("worker", "reviewer", or "explorer").');
 			}
 			if (action === "remove" && !params.members?.length) {
 				return refused("pool remove requires a non-empty members list.");

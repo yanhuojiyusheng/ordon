@@ -32,13 +32,13 @@ export function isRole(value: unknown): value is Role {
 /** Non-boss roles that can run inside the rack. */
 export type MemberRole = Exclude<Role, "boss">;
 
-/** Homogeneous leaf roles eligible for membership in a `MemberPool` (never `manager` or `explorer`). */
-export const POOL_ROLES = ["worker", "reviewer"] as const;
+/** Homogeneous leaf roles eligible for membership in a `MemberPool` (`worker`, `reviewer`, or `explorer`; never `manager`). */
+export const POOL_ROLES = ["worker", "reviewer", "explorer"] as const;
 export type PoolRole = (typeof POOL_ROLES)[number];
 
 /** Narrow an unknown value to a valid `PoolRole`. */
 export function isPoolRole(value: unknown): value is PoolRole {
-	return value === "worker" || value === "reviewer";
+	return value === "worker" || value === "reviewer" || value === "explorer";
 }
 
 /** Posts a manager may recruit into its own department. */
@@ -109,7 +109,7 @@ export interface Member {
 }
 
 /**
- * Homogeneous pool of interchangeable leaf members (`worker` or `reviewer`, never `manager` or `explorer`),
+ * Homogeneous pool of interchangeable leaf members (`worker`, `reviewer`, or `explorer`; never `manager`),
  * with zero management layer, zero sub-departments, shared waiting queue, idle-claim scheduling, and rework affinity.
  */
 export interface MemberPool {

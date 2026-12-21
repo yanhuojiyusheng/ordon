@@ -129,8 +129,10 @@ export async function createTaskForHost(
 		if (matchedPool.members.length === 0) {
 			throw new Error(`Refused: pool "${matchedPool.name}" has no members; add or hire members first.`);
 		}
-		if (independent) {
-			throw new Error(`Refused: independent: true requires an explorer member and cannot target pool "${matchedPool.name}".`);
+		if (independent && matchedPool.role !== "explorer") {
+			throw new Error(
+				`Refused: independent: true requires an explorer member or explorer pool (got pool "${matchedPool.name}", role=${matchedPool.role}).`,
+			);
 		}
 	}
 	if (resolved === "boss") hooks.flushPendingBossMetrics();
@@ -154,15 +156,17 @@ export async function createTaskForHost(
 		}
 		hooks.reload();
 		hooks.reloadAssignedTasks();
-		const targetMember = hooks.getTeam().members[resolved];
-		if (!targetMember) {
-			const known = Object.keys(hooks.getTeam().members).join(", ") || "(none)";
-			throw new Error(`unknown member "${resolved}"; team: ${known}`);
-		}
-		if (targetMember.role !== "explorer") {
-			throw new Error(
-				`Refused: independent: true is restricted to explorer members (got ${targetMember.codename}(${targetMember.name}), role=${targetMember.role}); hire or target an explorer.`,
-			);
+		if (!matchedPool) {
+			const targetMember = hooks.getTeam().members[resolved];
+			if (!targetMember) {
+				const known = Object.keys(hooks.getTeam().members).join(", ") || "(none)";
+				throw new Error(`unknown member "${resolved}"; team: ${known}`);
+			}
+			if (targetMember.role !== "explorer") {
+				throw new Error(
+					`Refused: independent: true is restricted to explorer members (got ${targetMember.codename}(${targetMember.name}), role=${targetMember.role}); hire or target an explorer.`,
+				);
+			}
 		}
 		// Walk up to the root requirement task (using explicit parentTaskId or the dispatcher's single active/queued parent)
 		// so only the original unbiased requirement, acceptance criteria, and constraints are inherited — never worker deliverables or review verdicts.

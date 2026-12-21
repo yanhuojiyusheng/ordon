@@ -23,7 +23,7 @@ export const poolParametersSchema = Type.Object({
 		description: "create=new pool, add=add/hire members, remove=detach members, dissolve=disband empty queue, list=inspect pools",
 	}),
 	name: Type.Optional(Type.String({ minLength: 1, description: "Pool name (1-32 ASCII chars; create/add/remove/dissolve)" })),
-	role: Type.Optional(Type.Enum(["worker", "reviewer"], { description: "create: homogeneous leaf role" })),
+	role: Type.Optional(Type.Enum(["worker", "reviewer", "explorer"], { description: "create: homogeneous leaf role" })),
 	members: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Existing in-scope member names/codenames" })),
 	hire: Type.Optional(
 		Type.Array(poolHireMemberSchema, { description: "create/add: new members to hire directly (inherits role/temporary)" }),

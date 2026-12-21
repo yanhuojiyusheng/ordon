@@ -231,7 +231,7 @@ export async function handlePoolActionForHost(
 	if (params.action === "create") {
 		const role = params.role;
 		if (!isPoolRole(role)) {
-			return { ok: false, message: 'pool create requires role: "worker" or "reviewer".' };
+			return { ok: false, message: 'pool create requires role: "worker", "reviewer", or "explorer".' };
 		}
 		const nameCheck = validateNewPoolName(team0, rawName);
 		if (!nameCheck.ok) return { ok: false, message: nameCheck.reason };
@@ -587,12 +587,18 @@ export function enqueueWaitingPoolTaskForHost(
 	const normalizedDeps = normalizeTaskDependenciesStrict(input.brief?.dependsOn);
 	const historyLookup: DependencyHistoryMap | undefined =
 		normalizedDeps && normalizedDeps.length > 0 ? buildDependencyHistoryMap(host) : undefined;
-	const effectiveReadOnly = input.pool.role === "reviewer" || input.brief?.readOnly === true || Boolean(reviewOf);
+	const effectiveReadOnly =
+		input.pool.role === "reviewer" ||
+		input.pool.role === "explorer" ||
+		input.brief?.readOnly === true ||
+		input.brief?.independent === true ||
+		Boolean(reviewOf);
 	const effectiveIsolate = effectiveReadOnly ? false : input.brief?.isolate === true;
 	const dispatchSpec: TaskDispatchSpec = {
 		sender: input.sender,
 		...(effectiveIsolate ? { isolate: true } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
+		...(input.brief?.independent ? { independent: true } : {}),
 		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
 		...(input.brief?.files?.length ? { files: [...input.brief.files] } : {}),
 		...(input.brief?.writeScope?.length ? { writeScope: [...input.brief.writeScope] } : {}),
@@ -615,6 +621,7 @@ export function enqueueWaitingPoolTaskForHost(
 		...(input.brief?.followUpOf ? { followUpOf: input.brief.followUpOf } : {}),
 		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
+		...(input.brief?.independent ? { independent: true } : {}),
 		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
 		...(storedBrief?.goal ? { goal: storedBrief.goal } : {}),
 		...(toTaskContract(storedBrief) ? { contract: toTaskContract(storedBrief) } : {}),
