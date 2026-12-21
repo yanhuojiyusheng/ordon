@@ -929,7 +929,10 @@ function renderGoalsTab(
 		const ownerW = visibleWidth(ownerPart);
 		const statW = visibleWidth(statText);
 		const tailW = ownerW + 1 + statW;
-		const titleBudget = avail > tailW + 8 ? avail - tailW - 1 : Math.max(8, Math.min(avail, Math.floor(avail * 0.5)));
+		const titleBudget = Math.min(
+			avail,
+			avail > tailW + 8 ? avail - tailW - 1 : Math.max(8, Math.min(avail, Math.floor(avail * 0.5))),
+		);
 		const titleUsed = canvas.drawText(x, y, row.title, titleStyle, titleBudget, true, palette.ascii);
 		x += titleUsed > 0 ? titleUsed + 1 : 0;
 
