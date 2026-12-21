@@ -8,7 +8,7 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
@@ -22,7 +22,7 @@ import {
 	readMemberProfilesFromRoot,
 	type ProfileSubject,
 } from "../workflow/member-profile.ts";
-import { clipText, formatNumberedNotes, redactCommandSecrets } from "../workflow/report.ts";
+import { clipText, formatNumberedNotes, readRegularFileDetailedSync, readRegularFileSync, redactCommandSecrets, type RegularFileReadResult } from "../workflow/report.ts";
 import {
 	formatDependencySummary,
 	normalizeDependencyBlockLenient,
@@ -140,13 +140,27 @@ function isValidDiskTarget(target: string): boolean {
 	return isSafeDiskName(pool !== undefined ? pool : target);
 }
 
+/**
+ * Failure detail for a non-blocking state read (`readRegularFileDetailedSync`): a FIFO/special placeholder and an I/O error
+ * both degrade to a controlled reason instead of hanging the rack subprocess.
+ */
+function describeReadFailure(result: RegularFileReadResult): string {
+	if (result.ok) return "";
+	if (result.reason === "missing") return "file does not exist (ENOENT)";
+	if (result.reason === "fifo") return "not a regular file (FIFO)";
+	if (result.reason === "not-regular") return `not a regular file (${result.detail})`;
+	return (result.error as Error).message;
+}
+
 /** Pool names containing `memberName`, read best-effort from `team.json` (used for member-side workflow visibility). */
 function diskPoolsOfMember(stewardRoot: string, memberName: string): Set<string> {
 	const names = new Set<string>();
 	try {
 		const teamPath = join(stewardRoot, "team.json");
-		if (!existsSync(teamPath)) return names;
-		const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+		// Non-blocking read: a FIFO/special byte at team.json counts as absent (best-effort visibility defaults).
+		const teamText = readRegularFileSync(teamPath);
+		if (teamText === undefined) return names;
+		const rawTeam = JSON.parse(teamText) as {
 			pools?: Array<{ name?: unknown; members?: unknown }>;
 			members?: Record<string, { pool?: unknown } | undefined>;
 		};
@@ -279,11 +293,12 @@ function readStrictTaskLedger(path: string):
 	| { ok: true; version: 1 | 2; tasks: DiskTaskRecord[]; migrated: string[]; diagnostics: string[] }
 	| { ok: false; reason: string; path: string } {
 	let rawText: string;
-	try {
-		rawText = readFileSync(path, "utf8");
-	} catch (error) {
-		return { ok: false, path, reason: `File read failed: ${(error as Error).message}` };
+	const read = readRegularFileDetailedSync(path);
+	if (!read.ok) {
+		// A FIFO/special placeholder (or IO error) is reported as an unreadable ledger, never hung on.
+		return { ok: false, path, reason: `File read failed: ${describeReadFailure(read)}` };
 	}
+	rawText = read.text;
 	if (rawText.trim().length === 0) return { ok: false, path, reason: "File exists but is 0 bytes, leaving nothing to parse" };
 	let raw: unknown;
 	try {
@@ -365,13 +380,13 @@ function readStrictTaskLedger(path: string):
 
 /** Tolerant read of the old format: structural damage (0 bytes / bad JSON / wrong top level / version not 1 / tasks not an array) is reported separately from record-level invalidity. */
 function readLegacyTaskLedger(path: string): LegacyDiskRead {
-	if (!existsSync(path)) return { status: "absent" };
-	let rawText: string;
-	try {
-		rawText = readFileSync(path, "utf8");
-	} catch (error) {
-		return { status: "broken", reason: `File read failed: ${(error as Error).message}` };
+	// Non-blocking read: a missing file is "absent"; a FIFO/special placeholder or IO error is "broken" (diagnostic only).
+	const read = readRegularFileDetailedSync(path);
+	if (!read.ok) {
+		if (read.reason === "missing") return { status: "absent" };
+		return { status: "broken", reason: `File read failed: ${describeReadFailure(read)}` };
 	}
+	const rawText = read.text;
 	if (rawText.trim().length === 0) return { status: "broken", reason: "File exists but is 0 bytes, leaving nothing to parse" };
 	let raw: unknown;
 	try {
@@ -443,13 +458,9 @@ function readLegacyTaskLedger(path: string): LegacyDiskRead {
 function settledHistoryTaskIds(stewardRoot: string): Set<string> {
 	const ids = new Set<string>();
 	for (const file of [join(stewardRoot, "task-history.jsonl"), join(stewardRoot, "logs", "task-history.jsonl")]) {
-		if (!existsSync(file)) continue;
-		let raw: string;
-		try {
-			raw = readFileSync(file, "utf8");
-		} catch {
-			continue;
-		}
+		// Non-blocking read: a FIFO/special history file is no evidence instead of a hang.
+		const raw = readRegularFileSync(file);
+		if (raw === undefined) continue;
 		// Same policy as the foreground `settledTaskIds`: strip a leading BOM, or JSON.parse would lose the first line's terminal evidence entirely.
 		const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
 		for (const line of text.split(/\r?\n/)) {
@@ -609,9 +620,11 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
 	if (!wantedId) return undefined;
 	const candidates = [join(stewardRoot, "logs", "task-history.jsonl"), join(stewardRoot, "task-history.jsonl")];
 	for (const file of candidates) {
-		if (!existsSync(file)) continue;
+		// Non-blocking read: a FIFO/special history file is no evidence instead of a hang.
+		const rawText = readRegularFileSync(file);
+		if (rawText === undefined) continue;
 		try {
-			const lines = readFileSync(file, "utf8").split(/\r?\n/);
+			const lines = rawText.split(/\r?\n/);
 			for (let i = lines.length - 1; i >= 0; i -= 1) {
 				const raw = lines[i]?.trim();
 				if (!raw) continue;
@@ -647,8 +660,10 @@ export function actingVacantDeptsOf(stewardRoot: string, memberName: string, rol
 	if (role !== "manager") return actingVacantDepts;
 	try {
 		const teamPath = join(stewardRoot, "team.json");
-		if (!existsSync(teamPath)) return actingVacantDepts;
-		const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+		// Non-blocking read: a FIFO/special byte at team.json counts as absent (no acting departments).
+		const teamText = readRegularFileSync(teamPath);
+		if (teamText === undefined) return actingVacantDepts;
+		const rawTeam = JSON.parse(teamText) as {
 			departments?: Array<{ name?: string; manager?: string; parent?: string }>;
 			members?: Record<string, { name?: string; role?: string; department?: string }>;
 		};
@@ -714,9 +729,11 @@ export function isDelegatedDiskTask(
 /** Read v3 `workflows.json` directly from disk for member-side `get_wf` and `checkMemberWait` (best-effort, fail-safe). */
 export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWorkflowRecord> {
 	const file = join(stewardRoot, "workflows.json");
-	if (!existsSync(file)) return {};
+	// Non-blocking read: a FIFO/special placeholder at workflows.json counts as an empty ledger.
+	const text = readRegularFileSync(file);
+	if (text === undefined) return {};
 	try {
-		const raw = JSON.parse(readFileSync(file, "utf8")) as unknown;
+		const raw = JSON.parse(text) as unknown;
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 		const obj = raw as { version?: unknown; workflows?: unknown };
 		if (obj.version !== 3 || !obj.workflows || typeof obj.workflows !== "object" || Array.isArray(obj.workflows)) return {};
@@ -737,9 +754,11 @@ function resolveDiskWorktreePath(stewardRoot: string, wtId: string | undefined):
 	if (!wtId) return undefined;
 	const safeSlug = wtId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
 	const indexFile = safeSlug ? join(stewardRoot, "worktree-index", `${safeSlug}.json`) : "";
-	if (indexFile && existsSync(indexFile)) {
+	// Non-blocking read: a FIFO/special placeholder at the index entry counts as missing.
+	const indexText = indexFile ? readRegularFileSync(indexFile) : undefined;
+	if (indexText !== undefined) {
 		try {
-			const rec = JSON.parse(readFileSync(indexFile, "utf8")) as { path?: unknown };
+			const rec = JSON.parse(indexText) as { path?: unknown };
 			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
 				return rec.path;
 			}
@@ -802,10 +821,12 @@ function formatDiskWorkflowDetail(
 	for (const vid of verificationIds) {
 		const safeId = vid.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
 		const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
-		if (!vFile || !existsSync(vFile)) continue;
+		// Non-blocking read: a FIFO/special placeholder at the verification file counts as absent.
+		const vText = vFile ? readRegularFileSync(vFile) : undefined;
+		if (vText === undefined) continue;
 		try {
 			const parsed = normalizeVerificationLedgerLenient(
-				JSON.parse(readFileSync(vFile, "utf8")) as unknown,
+				JSON.parse(vText) as unknown,
 				vid,
 			);
 			if (parsed?.entries.length) verEntries.push(...parsed.entries);
@@ -901,7 +922,9 @@ function fastDiskGitConflictMarker(wtPath: string): string | undefined {
 		if (st.isDirectory()) {
 			gitDir = dotGit;
 		} else if (st.isFile()) {
-			const content = readFileSync(dotGit, "utf8");
+			// Non-blocking read: a FIFO/special placeholder swapped in at .git reads as "no gitdir" instead of hanging.
+			const content = readRegularFileSync(dotGit);
+			if (content === undefined) return undefined;
 			const match = /^gitdir:\s*(.+)$/im.exec(content);
 			const raw = match?.[1]?.trim();
 			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(wtPath, raw);
@@ -930,9 +953,11 @@ function resolveDiskTaskWorktreeConflict(
 ): string | undefined {
 	const safeSlug = taskId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
 	const indexFile = safeSlug ? join(stewardRoot, "worktree-index", `${safeSlug}.json`) : "";
-	if (indexFile && existsSync(indexFile)) {
+	// Non-blocking read: a FIFO/special placeholder at the index entry counts as missing.
+	const indexText = indexFile ? readRegularFileSync(indexFile) : undefined;
+	if (indexText !== undefined) {
 		try {
-			const rec = JSON.parse(readFileSync(indexFile, "utf8")) as { path?: unknown; kind?: unknown };
+			const rec = JSON.parse(indexText) as { path?: unknown; kind?: unknown };
 			if (rec.kind === "department") return undefined;
 			if (typeof rec.path === "string" && rec.path.trim() && existsSync(rec.path)) {
 				return fastDiskGitConflictMarker(rec.path);
@@ -962,8 +987,10 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 	let members: Record<string, { role?: string; sessionFile?: string }> = {};
 	try {
 		const teamPath = join(stewardRoot, "team.json");
-		if (existsSync(teamPath)) {
-			const parsed = JSON.parse(readFileSync(teamPath, "utf8")) as {
+		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
+		const teamText = readRegularFileSync(teamPath);
+		if (teamText !== undefined) {
+			const parsed = JSON.parse(teamText) as {
 				members?: Record<string, { role?: string; sessionFile?: string }>;
 			};
 			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
@@ -979,9 +1006,11 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		const sessionRel = members[name]?.sessionFile;
 		if (typeof sessionRel === "string" && sessionRel.trim()) {
 			const file = join(dirname(resolve(stewardRoot, sessionRel)), "status.json");
-			if (existsSync(file)) {
+			// Non-blocking read: a FIFO/special placeholder at status.json counts as no status.
+			const statusText = readRegularFileSync(file);
+			if (statusText !== undefined) {
 				try {
-					const parsed = JSON.parse(readFileSync(file, "utf8")) as { state?: unknown; taskId?: unknown; note?: unknown };
+					const parsed = JSON.parse(statusText) as { state?: unknown; taskId?: unknown; note?: unknown };
 					status = {
 						...(typeof parsed.state === "string" ? { state: parsed.state } : {}),
 						...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
@@ -1226,8 +1255,10 @@ function readDiskTeamMemberSessionFiles(stewardRoot: string): Record<string, { s
 	let members: Record<string, { sessionFile?: string }> = {};
 	try {
 		const teamPath = join(stewardRoot, "team.json");
-		if (existsSync(teamPath)) {
-			const parsed = JSON.parse(readFileSync(teamPath, "utf8")) as {
+		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
+		const teamText = readRegularFileSync(teamPath);
+		if (teamText !== undefined) {
+			const parsed = JSON.parse(teamText) as {
 				members?: Record<string, { sessionFile?: string }>;
 			};
 			if (parsed?.members && typeof parsed.members === "object") members = parsed.members;
@@ -1426,12 +1457,9 @@ function sessionContextWindowOf(
 	sessionPath: string,
 	resolveContextWindow: (provider: string, modelId: string) => number | undefined,
 ): number | undefined {
-	let raw: string;
-	try {
-		raw = readFileSync(sessionPath, "utf8");
-	} catch {
-		return undefined;
-	}
+	// Non-blocking read: a FIFO/special placeholder at the session path counts as no telemetry.
+	const raw = readRegularFileSync(sessionPath);
+	if (raw === undefined) return undefined;
 	let latest: { provider: string; modelId: string } | undefined;
 	for (const line of raw.split(/\r?\n/)) {
 		if (!line.includes('"model_change"')) continue;
@@ -1475,8 +1503,10 @@ function formatDiskMemberProfiles(
 	let members: Record<string, DiskTeamMember> = {};
 	try {
 		const teamPath = join(stewardRoot, "team.json");
-		if (existsSync(teamPath)) {
-			const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+		// Non-blocking read: a FIFO/special placeholder at team.json counts as no metadata.
+		const teamText = readRegularFileSync(teamPath);
+		if (teamText !== undefined) {
+			const rawTeam = JSON.parse(teamText) as {
 				departments?: DiskTeamDept[];
 				members?: Record<string, DiskTeamMember>;
 			};
@@ -1505,9 +1535,11 @@ function formatDiskMemberProfiles(
 		const sessionRel = m.sessionFile;
 		if (typeof sessionRel === "string" && sessionRel.trim()) {
 			const file = join(dirname(resolve(stewardRoot, sessionRel)), "status.json");
-			if (existsSync(file)) {
+			// Non-blocking read: a FIFO/special placeholder at status.json counts as idle.
+			const statusText = readRegularFileSync(file);
+			if (statusText !== undefined) {
 				try {
-					const parsed = JSON.parse(readFileSync(file, "utf8")) as { state?: unknown };
+					const parsed = JSON.parse(statusText) as { state?: unknown };
 					if (parsed.state === "running") return "busy";
 					if (parsed.state === "waiting" || parsed.state === "stuck" || parsed.state === "dead") return parsed.state;
 				} catch {
@@ -1829,10 +1861,12 @@ export function readMemberTasksFromDisk(
 						? E
 						: never
 					: never = [];
-				if (vFile && existsSync(vFile)) {
+				// Non-blocking read: a FIFO/special placeholder at the verification file counts as absent.
+				const vText = vFile ? readRegularFileSync(vFile) : undefined;
+				if (vText !== undefined) {
 					try {
 						const parsed = normalizeVerificationLedgerLenient(
-							JSON.parse(readFileSync(vFile, "utf8")) as unknown,
+							JSON.parse(vText) as unknown,
 							String(found.taskId ?? ""),
 						);
 						if (parsed) entries = parsed.entries;
@@ -1865,13 +1899,8 @@ export function readMemberTasksFromDisk(
 				const pText = String(pLive.text ?? "");
 				const pBody = join(stewardRoot, "tasks", `${pLive.taskId}.md`);
 				let fileLine = "";
-				if (existsSync(pBody)) {
-					try {
-						if (readFileSync(pBody, "utf8") === pText) fileLine = `\nTask file: ${pBody}`;
-					} catch {
-						// If the body file cannot be read, keep only the get_task pointer.
-					}
-				}
+				// Non-blocking read: a FIFO/special placeholder at the task body counts as no body file.
+				if (readRegularFileSync(pBody) === pText) fileLine = `\nTask file: ${pBody}`;
 				return withDiagnostics(
 					`[PARENT TASK ${pLive.taskId}] (direct parent task · read-only)\nTitle: ${pTitle}\nStatus: ${pLive.state ?? "active"}\nOwner: ${pLive.target ?? "boss"}\nAssigner: ${pLive.assignerLabel ?? pLive.assigner ?? "boss"}${fileLine}\n\n${pLive.text ?? ""}`,
 				);

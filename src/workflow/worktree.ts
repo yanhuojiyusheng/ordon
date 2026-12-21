@@ -21,7 +21,7 @@ import { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory } from "../rack/rac
 import { writeJsonAtomic } from "../team/team.js";
 import { shellJoin } from "./readonly.js";
 import { redactCommandSecrets } from "./report.js";
-import { readRegularFileSync } from "./safe-read-file.js";
+import { readRegularFileDetailedSync, readRegularFileSync } from "./safe-read-file.js";
 
 export { WORKTREE_FILE_CATEGORIES, type WorktreeFileCategory };
 
@@ -1196,9 +1196,10 @@ function claimWorktree(path: string): boolean {
 			const judged = claimIdentity(claim);
 			const verdict = claimVerdict(claim);
 			if (verdict === "live") return false;
-			// The placeholder name was created as a directory (EISDIR): we only write files, so this is always a leftover, and blocking on it would make that taskId never get a tree again.
-			// Only after `lstat` confirms a directory is it deleted recursively and reclaimed; if deletion fails, skip this round (EACCES files cannot be read and never reach here).
-			if (verdict === "stale" && claimIsDirectory(claim)) {
+			// The placeholder name was created as a directory or a FIFO/special file: we only write regular files, so this is always a leftover,
+			// and blocking on it would make that taskId never get a tree again. Only after `lstat` confirms a non-regular entry is it deleted and reclaimed;
+			// if deletion fails, skip this round (EACCES files cannot be read and never reach here).
+			if (verdict === "stale" && claimIsNonRegular(claim)) {
 				try {
 					rmSync(claim, { recursive: true, force: true });
 				} catch {
@@ -1260,7 +1261,10 @@ function claimWorktree(path: string): boolean {
 /** The placeholder seen when judging stale: holder pid and inode, used to confirm the seized one is still the judged one. */
 function claimIdentity(claim: string): { raw: string; ino: number } | null {
 	try {
-		return { raw: readFileSync(claim, "utf8").trim(), ino: statSync(claim).ino };
+		// Non-blocking read: a FIFO/special placeholder at the claim path reads as "no identity" instead of hanging the caller.
+		const text = readRegularFileSync(claim);
+		if (text === undefined) return null;
+		return { raw: text.trim(), ino: statSync(claim).ino };
 	} catch {
 		return null;
 	}
@@ -1289,28 +1293,32 @@ function procStartTicks(pid: number): number | null {
 	}
 }
 
-/** Only when `lstat` confirms this path is a directory (the placeholder name created as a directory) may it be deleted recursively. */
-function claimIsDirectory(claim: string): boolean {
+/** Only when `lstat` confirms this path is not a regular file (a placeholder name created as a directory or a FIFO/special entry) may it be deleted as a leftover. */
+function claimIsNonRegular(claim: string): boolean {
 	try {
-		return lstatSync(claim).isDirectory();
+		return !lstatSync(claim).isFile();
 	} catch {
 		return false;
 	}
 }
 
 function claimVerdict(claim: string): "live" | "stale" | "gone" {
-	let raw: string;
+	// Non-blocking read: a FIFO/special placeholder at the claim path is judged a leftover instead of hanging the caller.
+	const read = readRegularFileDetailedSync(claim);
+	if (!read.ok) {
+		// Currently being reclaimed by its holder: do not delete and do not guess; just try to claim again.
+		if (read.reason === "missing") return "gone";
+		// The placeholder name was created as a directory or a FIFO/special file: we only write regular files, so this is always a leftover; stale judgement is left to the caller to delete and re-claim.
+		// EACCES (no read permission) keeps throwing, and the caller skips it.
+		if (read.reason === "not-regular" || read.reason === "fifo") return "stale";
+		throw read.error;
+	}
+	const raw = read.text.trim();
 	let mtimeMs: number;
 	try {
-		raw = readFileSync(claim, "utf8").trim();
 		mtimeMs = statSync(claim).mtimeMs;
 	} catch (error) {
-		const code = (error as { code?: string }).code;
-		// Currently being reclaimed by its holder: do not delete and do not guess; just try to claim again.
-		if (code === "ENOENT") return "gone";
-		// The placeholder name was created as a directory (EISDIR): we only write files, so this is always a leftover; stale judgement is left to the caller to delete recursively and re-claim.
-		// EACCES (no read permission) keeps throwing, and the caller skips it.
-		if (code === "EISDIR") return "stale";
+		if ((error as { code?: string }).code === "ENOENT") return "gone";
 		throw error;
 	}
 	const ageMs = Date.now() - mtimeMs;
@@ -1353,7 +1361,10 @@ function pidStartedAfter(pid: number, claimMtimeMs: number): boolean {
 function releaseClaim(path: string): void {
 	const claim = `${path}.claim`;
 	try {
-		const raw = readFileSync(claim, "utf8").trim();
+		// Non-blocking read: a FIFO/special claim placeholder is not ours, so there is nothing to clean up.
+		const text = readRegularFileSync(claim);
+		if (text === undefined) return;
+		const raw = text.trim();
 		// Both the new fingerprint (`pid:starttimeTicks`) and the old format (bare pid) must be recognized as ours.
 		if (raw === String(process.pid) || raw.startsWith(`${process.pid}:`)) rmSync(claim, { force: true });
 	} catch {
@@ -1601,9 +1612,10 @@ function copyBinShim(srcBin: string, resolved: string, dstBin: string): boolean 
 		const st = statSync(resolved);
 		if (!st.isFile()) return false;
 		if (st.size <= 128 * 1024) {
-			const buf = readFileSync(resolved);
-			if (!buf.includes(0)) {
-				const rewritten = rewriteCopiedBinShim(buf.toString("utf8"), dirname(srcBin));
+			// Non-blocking read: a FIFO/special placeholder swapped in at the shim path reads as "not a regular file" and falls through to the plain copy.
+			const read = readRegularFileDetailedSync(resolved);
+			if (read.ok && !read.bytes.includes(0)) {
+				const rewritten = rewriteCopiedBinShim(read.bytes.toString("utf8"), dirname(srcBin));
 				writeFileSync(dstBin, rewritten, { encoding: "utf8", mode: st.mode });
 				return true;
 			}
@@ -2205,7 +2217,8 @@ export function fastWorktreeConflictMarker(root: string): string | undefined {
 		if (st.isDirectory()) {
 			gitDir = dotGit;
 		} else if (st.isFile()) {
-			const content = readFileSync(dotGit, "utf8");
+			const content = readRegularFileSync(dotGit);
+			if (content === undefined) return undefined;
 			const match = /^gitdir:\s*(.+)$/im.exec(content);
 			const raw = match?.[1]?.trim();
 			if (raw) gitDir = isAbsolute(raw) ? raw : resolve(root, raw);
@@ -2871,12 +2884,14 @@ function sequencerKind(root: string): "cherry-pick" | "revert" | undefined {
 	const located = git(root, ["rev-parse", "--git-path", "sequencer/todo"]);
 	const todoPath = located.ok ? located.stdout.trim() : "";
 	if (!todoPath) return undefined;
-	let todo: string;
+	let todo: string | undefined;
 	try {
-		todo = readFileSync(resolve(root, todoPath), "utf8");
+		// Non-blocking read: a FIFO/special placeholder at the sequencer todo path reads as "no sequencer" instead of hanging.
+		todo = readRegularFileSync(resolve(root, todoPath));
 	} catch {
 		return undefined;
 	}
+	if (todo === undefined) return undefined;
 	for (const line of todo.split("\n")) {
 		const verb = line.trim().split(/\s+/)[0];
 		if (verb === "pick") return "cherry-pick";
@@ -3302,8 +3317,8 @@ export function pruneStaleWorktreeArtifactsDetailed(dir: string, teamName: strin
 						// Someone seized or deleted it first: do not touch, the round is over.
 						continue;
 					}
-					// `judged` can only be null for EISDIR (the placeholder name was created as a directory, always a leftover); then claim by the directory itself.
-					const stillOurs = judged === null ? claimIsDirectory(seized) : sameClaim(seized, judged);
+					// `judged` can only be null for a non-regular leftover (a directory or a FIFO created at the placeholder name); then claim by the entry itself.
+					const stillOurs = judged === null ? claimIsNonRegular(seized) : sameClaim(seized, judged);
 					if (!stillOurs) {
 						try {
 							linkSync(seized, target);

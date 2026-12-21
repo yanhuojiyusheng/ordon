@@ -2,7 +2,6 @@
  * JSONL protocol and role tool lists shared by the foreground and rack.
  */
 
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { MemberCost, MemberUsage, PoolRole, Role, ThinkingLevel } from "../team/types.js";
@@ -18,6 +17,7 @@ import type { PlanStep } from "../workflow/task-plan.js";
 import type { TurnTracePayload } from "./trace-extract.js";
 import type { StewardLanguage } from "../i18n/index.js";
 import type { WaitEventType, WaitMode } from "../workflow/wait-barrier.js";
+import { readRegularFileSync } from "../workflow/report.ts";
 import { type ModelLike, type ResolvedModelResult, resolveConfiguredModel } from "./model-spec.ts";
 
 /**
@@ -251,7 +251,10 @@ export function memberLanguageOf(stewardRoot: string): StewardLanguage {
 	for (const candidate of candidates) {
 		if (!candidate) continue;
 		try {
-			const raw = JSON.parse(readFileSync(candidate, "utf8")) as { language?: unknown };
+			// Non-blocking read: a FIFO/special placeholder at a config path counts as unreadable and falls through to the next layer.
+			const text = readRegularFileSync(candidate);
+			if (text === undefined) continue;
+			const raw = JSON.parse(text) as { language?: unknown };
 			if (raw.language === "zh" || raw.language === "en") return raw.language;
 		} catch {
 			// File missing or not valid JSON: continue to the next layer and finally default to en.
@@ -272,7 +275,10 @@ export function memberWaitTimeoutMsOf(stewardRoot: string): number {
 	for (const candidate of candidates) {
 		if (!candidate) continue;
 		try {
-			const raw = JSON.parse(readFileSync(candidate, "utf8")) as { waitTimeoutMs?: unknown };
+			// Non-blocking read: a FIFO/special placeholder at a config path counts as unreadable and falls through to the next layer.
+			const text = readRegularFileSync(candidate);
+			if (text === undefined) continue;
+			const raw = JSON.parse(text) as { waitTimeoutMs?: unknown };
 			if (typeof raw.waitTimeoutMs === "number" && Number.isFinite(raw.waitTimeoutMs) && raw.waitTimeoutMs >= 1_000) {
 				return Math.min(Math.floor(raw.waitTimeoutMs), 2_147_483_647);
 			}

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
 	configLockPath,
@@ -21,6 +21,7 @@ import {
 	writeActiveTeam,
 } from "../project/paths.js";
 import { withFileLock } from "../project/lock.js";
+import { readRegularFileDetailedSync } from "../workflow/safe-read-file.js";
 import { clearProjectTmpDir } from "../project/tmp-cleanup.js";
 import { pickLang, type StewardLanguage } from "../i18n/index.js";
 import { departmentLabel, numberedRoster } from "../team/department.js";
@@ -727,21 +728,31 @@ export function handleDeliveryCommand(want: string, deps: StewardCommandDeps): v
 	try {
 		outcome = withFileLock(configLockPath(path), () => {
 			let raw: Record<string, unknown> = {};
-			try {
-				const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-					throw new Error(tr(lang, "the config must be a JSON object", "配置必须是 JSON 对象"));
-				}
-				raw = parsed as Record<string, unknown>;
-			} catch (error) {
-				// A missing config is the normal case (first write); anything else (corrupt JSON, unreadable file) stays an
-				// explicit error and is never overwritten with a half-understood document.
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			// Non-blocking read: a FIFO/special placeholder at the config path is an explicit error, never a hang or a silent overwrite.
+			const read = readRegularFileDetailedSync(path);
+			if (read.ok) {
+				try {
+					const parsed: unknown = JSON.parse(read.text);
+					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+						throw new Error(tr(lang, "the config must be a JSON object", "配置必须是 JSON 对象"));
+					}
+					raw = parsed as Record<string, unknown>;
+				} catch (error) {
+					// Corrupt JSON or unreadable content stays an explicit error and is never overwritten with a half-understood document.
 					return {
 						ok: false as const,
 						message: tr(lang, `Cannot read ${path}: ${(error as Error).message}`, `无法读取 ${path}：${(error as Error).message}`),
 					};
 				}
+			} else if (read.reason !== "missing") {
+				// A missing config is the normal case (first write); anything else (FIFO, directory, IO error) stays an explicit error
+				// and is never overwritten with a half-understood document.
+				const detail =
+					read.reason === "fifo" ? "not a regular file" : read.reason === "not-regular" ? read.detail : (read.error as Error).message;
+				return {
+					ok: false as const,
+					message: tr(lang, `Cannot read ${path}: ${detail}`, `无法读取 ${path}：${detail}`),
+				};
 			}
 			try {
 				writeJsonAtomic(path, { ...raw, bossDelivery: want });
