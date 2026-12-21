@@ -1287,14 +1287,15 @@ async function cancelLoopReentryTask(
 	wfId: string,
 	nodeId: string,
 	taskId: string,
-): Promise<void> {
-	if (!isTaskLive(host, taskId)) return;
+): Promise<{ ok: boolean; reason?: string }> {
+	if (!isTaskLive(host, taskId)) return { ok: true };
 	const wf = ownWorkflow(readWorkflowLedger(host.paths), wfId);
-	if (!wf) return;
+	if (!wf) return { ok: true };
 	const summary = `Cancelled: workflow ${wf.id} re-entered the loop and replaced in-flight node "${nodeId}" task.`;
 	try {
 		const res = await hooks.finishTask(wf.owner, taskId, "cancelled", { summary });
-		if (res.ok) return;
+		if (res.ok) return { ok: true };
+		return { ok: false, reason: res.message };
 	} catch (error) {
 		appendCrashLog({
 			source: "workflow-loop-reentry",
@@ -1302,6 +1303,7 @@ async function cancelLoopReentryTask(
 			summary: `workflow ${wf.id} node "${nodeId}": failed to cancel in-flight loop-body task ${taskId}`,
 			error,
 		});
+		return { ok: false, reason: error instanceof Error ? error.message : String(error) };
 	}
 }
 
@@ -1662,18 +1664,52 @@ async function executeEffects(
 	options: { inline?: boolean } = {},
 ): Promise<{ notes: string[]; warnings: string[]; parallelNotes: string[] }> {
 	for (const id of fx.abortRuns) hooks.acceptanceRunner.cancel(runKey(wfId, id));
+	const cancelFailures: Array<{ nodeId: string; taskId: string; reason: string }> = [];
 	for (const item of fx.cancelTasks) {
-		await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId);
+		const cancelled = await cancelLoopReentryTask(host, hooks, wfId, item.nodeId, item.taskId);
+		if (!cancelled.ok) cancelFailures.push({ ...item, reason: cancelled.reason ?? "cancellation refused" });
 	}
-	for (const id of fx.runs) launchRun(host, hooks, wfId, id);
 	const blocked = [...fx.blocked];
 	const warnings: string[] = [];
 	const parallelNotes: string[] = [];
-	for (const item of fx.dispatch) {
-		const dispatched = await dispatchAgent(host, hooks, wfId, item);
-		if (dispatched.failure) blocked.push(dispatched.failure);
-		if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
-		if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
+	if (cancelFailures.length > 0) {
+		// Fail closed: an in-flight loop task could not be cancelled (e.g. still running in another live front-end
+		// session). Do not dispatch the new activation on top of it; roll the queued activations back and block the
+		// affected node so the workflow stays visible, the old task id stays tracked in node.historyTaskIds for a
+		// later finish_wf(cancelled), and the worktree is never dropped while the old task is still live.
+		const failureReason = `Loop re-entry aborted: could not cancel in-flight task(s) ${cancelFailures.map((f) => `${f.taskId} (${f.reason})`).join("; ")}`;
+		const abortedActivations = new Set<string>([...fx.dispatch.map((d) => d.nodeId), ...fx.runs]);
+		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const wf = ownWorkflow(ledger, wfId);
+			if (!wf || wf.status !== "running") return;
+			let dirty = false;
+			for (const nodeId of abortedActivations) {
+				const n = ownNode(wf, nodeId);
+				if (!n || n.state !== "running" || n.taskId) continue;
+				n.state = "waiting";
+				n.activations = Math.max(0, n.activations - 1);
+				n.updatedAt = Date.now();
+				dirty = true;
+			}
+			for (const f of cancelFailures) {
+				const n = ownNode(wf, f.nodeId);
+				if (!n) continue;
+				n.state = "blocked";
+				n.blockReason = failureReason;
+				n.updatedAt = Date.now();
+				dirty = true;
+			}
+			if (dirty) markDirty();
+		});
+		for (const f of cancelFailures) blocked.push({ nodeId: f.nodeId, reason: failureReason });
+	} else {
+		for (const id of fx.runs) launchRun(host, hooks, wfId, id);
+		for (const item of fx.dispatch) {
+			const dispatched = await dispatchAgent(host, hooks, wfId, item);
+			if (dispatched.failure) blocked.push(dispatched.failure);
+			if (dispatched.warnings?.length) warnings.push(...dispatched.warnings);
+			if (dispatched.parallelNotes?.length) parallelNotes.push(...dispatched.parallelNotes);
+		}
 	}
 	const inlineNotes: string[] = [];
 	if (warnings.length > 0) {
@@ -2738,7 +2774,12 @@ export async function finishWfForHost(
 					if (!live) return undefined;
 					for (const n of Object.values(live.nodes)) {
 						if (n.kind === "run" && n.state === "running") runsToAbort.push(n.id);
-						if (n.taskId && host.assignedTasks.has(n.taskId)) tasksToCancel.push(n.taskId);
+						// A loop re-entry that could not cancel its in-flight task moved the old task id into historyTaskIds;
+						// cancellation must still find any live task there instead of archiving the workflow and dropping its worktree.
+						for (const tid of [n.taskId, ...(n.historyTaskIds ?? [])]) {
+							if (!tid || tasksToCancel.includes(tid)) continue;
+							if (host.assignedTasks.has(tid) || host.pending.has(tid)) tasksToCancel.push(tid);
+						}
 						if (!isTerminalNodeState(n.state)) {
 							n.state = "cancelled";
 							n.blockReason = reason;
