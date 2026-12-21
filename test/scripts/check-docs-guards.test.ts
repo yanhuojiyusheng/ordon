@@ -746,6 +746,70 @@ describe("check:docs guards are fail-closed", () => {
 		}
 	});
 
+	it("the real check:docs prompt scan treats a `/` after postfix `++`/`--` as division while keeping genuine regex literals", () => {
+		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;
+		delete cleanEnv.PI_CHECK_DOCS_EXTRA_PROMPT_FILE;
+		const run = (env: NodeJS.ProcessEnv = cleanEnv) => {
+			try {
+				execFileSync(process.execPath, [join(root, "scripts/check-docs.mjs")], {
+					cwd: root,
+					encoding: "utf8",
+					stdio: "pipe",
+					env,
+				});
+				return { ok: true, output: "" };
+			} catch (error) {
+				const failed = error as Error & { stdout?: string; stderr?: string };
+				return {
+					ok: false,
+					output: `${failed.stdout ?? ""}${failed.stderr ?? ""}`,
+				};
+			}
+		};
+		expect(run().ok, "check:docs must be green before the postfix-division probe").toBe(true);
+		const sandbox = mkdtempSync(join(tmpdir(), "pi-prompt-postfix-"));
+		try {
+			const chinese = String.fromCharCode(0x4e2d, 0x6587);
+			// `count++ / 2` is division: a `/` after a postfix `++`/`--` must not swallow the rest of the line as a regex
+			// (the old scanner read `count++ / 2; const msg = "…"` as one regex literal and let the Chinese literal pass).
+			const postfixProbe = join(sandbox, "postfix-division.ts");
+			writeFileSync(
+				postfixProbe,
+				[
+					"let count = 0;",
+					`const ratio = count++ / 2; const msg = "${chinese}";`,
+					`const dec = count-- / 2; const note = "${chinese}";`,
+				].join("\n") + "\n",
+			);
+			const failed = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_PROMPT_FILE: postfixProbe });
+			expect(failed.ok, "the prompt gate must reject Chinese literals after postfix-division expressions").toBe(false);
+			expect(failed.output, "the failure must name the Chinese literal gate").toContain("Chinese inside prompt literals");
+			expect(failed.output, "the failure must point at the probe file").toContain(postfixProbe);
+			expect(failed.output, "postfix division must not desynchronise the scanner").not.toContain("never closes");
+
+			// Genuine regex literals keep working: after `=` and after a single binary `+` a `/` still opens a regex whose
+			// inner quote must not open a string frame, so the Chinese literal below is still found.
+			const regexProbe = join(sandbox, "genuine-regex.ts");
+			writeFileSync(
+				regexProbe,
+				[
+					"const prefix = 'p';",
+					'const re = /\"/;',
+					'const combined = prefix + /x\"y/;',
+					`const msg = "${chinese}";`,
+				].join("\n") + "\n",
+			);
+			const failedRegex = run({ ...cleanEnv, PI_CHECK_DOCS_EXTRA_PROMPT_FILE: regexProbe });
+			expect(failedRegex.ok, "the prompt gate must reject the Chinese literal after genuine regex literals").toBe(false);
+			expect(failedRegex.output, "the failure must name the Chinese literal gate").toContain("Chinese inside prompt literals");
+			expect(failedRegex.output, "the failure must point at the probe file").toContain(regexProbe);
+			expect(failedRegex.output, "genuine regex literals must still be scanned").not.toContain("never closes");
+		} finally {
+			rmSync(sandbox, { recursive: true, force: true });
+		}
+	});
+
 	it("the real check:docs git scans ignore inherited GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE", () => {
 		const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
 		delete cleanEnv.PI_CHECK_DOCS_EXTRA_AGENTS_FILE;

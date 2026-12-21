@@ -1497,6 +1497,9 @@ check("Repository: conflict-marker gate self-test (a synthetic git repo hits wor
  * nothing at all — otherwise the `/` is division and scanning simply moves on. A `)` always ends an expression here
  * (`(a) / b` is division); the one `)` that starts a statement — a control-statement header close (`if (…) /re/`,
  * `while (…) /re/`, `for (…) /re/`, `with (…) /re/`) — is tracked by the caller's code-state paren stack instead.
+ * `++`/`--` are postfix expression ends (`count++ / 2` is division), while a single binary/unary `+`/`-` still leaves
+ * the operand slot open (`prefix + /x"y/` starts a regex); identifiers (non-keywords), `)`, `]`, digits and quotes
+ * likewise end an expression and stay division.
  */
 const REGEX_START_PUNCTUATION = new Set(["(", "=", ",", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
 const REGEX_START_KEYWORDS = ["return", "typeof", "case", "in", "of", "delete", "void", "do", "else", "yield", "await", "new"];
@@ -1528,6 +1531,9 @@ const regexCanStartAt = (text, index) => {
 	while (cursor >= 0 && /\s/.test(text[cursor])) cursor -= 1;
 	if (cursor < 0) return true;
 	const previous = text[cursor];
+	// Postfix `++`/`--` ends an expression (`count++ / 2` is division); a single binary/unary `+`/`-` leaves the
+	// operand slot open (`prefix + /re/` starts a regex).
+	if ((previous === "+" || previous === "-") && text[cursor - 1] === previous) return false;
 	if (REGEX_START_PUNCTUATION.has(previous)) return true;
 	if (/[A-Za-z_$]/.test(previous)) {
 		const word = /[A-Za-z_$][A-Za-z0-9_$]*$/.exec(text.slice(0, cursor + 1))?.[0];
