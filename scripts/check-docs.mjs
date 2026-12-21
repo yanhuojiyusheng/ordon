@@ -1159,13 +1159,13 @@ check("Tool contracts: unified create_wf/update_wf/finish_wf/get_wf, required re
 	const bossNote = read("src/tools/boss/note.ts");
 	const memberNote = read("src/tools/member/note.ts");
 	assert(
-		bossNote.includes("target:") && bossNote.includes("text:") && bossNote.includes("taskId:") && bossNote.includes("mode:") && bossNote.includes('"prepend"'),
-		"boss/note.ts must use the { target, text, taskId?, mode?: \"prepend\" | \"replace\" } parameters uniformly",
+		bossNote.includes("target:") && bossNote.includes("text:") && bossNote.includes("wfId:") && bossNote.includes("mode:") && bossNote.includes('"prepend"'),
+		"boss/note.ts must use the { target, text, wfId?, mode?: \"prepend\" | \"replace\" } parameters uniformly",
 	);
 	assert(!/\bcontent:\s*Type\.String/.test(bossNote), "boss/note.ts must not keep the old content parameter");
 	assert(
-		memberNote.includes("target:") && memberNote.includes("text:") && memberNote.includes("taskId:"),
-		"member/note.ts must use the { target, text, taskId? } parameters uniformly",
+		memberNote.includes("target:") && memberNote.includes("text:") && memberNote.includes("wfId:"),
+		"member/note.ts must use the { target, text, wfId? } parameters uniformly",
 	);
 	const waitSrc = read("src/tools/wait.ts");
 	assert(waitSrc.includes('role === "boss"') && waitSrc.includes('mode="all"'), "wait.ts must explain the tasks / mode=\"all\" relationship correctly for boss and member");

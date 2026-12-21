@@ -14,7 +14,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -671,5 +671,125 @@ describe("unified v3 workflow engine E2E", () => {
 
 		const closeRoot = await h.rt.finishWf("boss", { wfId: rootId });
 		expect(closeRoot.ok, closeRoot.message).toBe(true);
+	});
+
+	it("workflow-scoped notes survive inner loops and awaiting_settlement rework rounds, surface in [NOTES] & get_wf, and auto-clean on finish_wf; bg_task resolves wfId & step taskId worktrees and binds verification", async () => {
+		const h = makeHarness("steward-v3-wf-notes-bg-", [
+			{ name: "w1", codename: "Ada", role: "worker" },
+		]);
+		mkdirSync(join(h.dir, "scripts"), { recursive: true });
+		writeFileSync(join(h.dir, "scripts", "check-smoke.mjs"), "console.log('smoke ok');\n");
+		git(h.dir, ["add", "scripts/check-smoke.mjs"]);
+		git(h.dir, ["commit", "-m", "add smoke check"]);
+
+		const created = await h.rt.createWf("boss", {
+			nodes: {
+				fix: { target: "w1", goal: "Fix a.ts", writeScope: ["a.ts"] },
+				check: { run: ["node -e \"process.exit(require('fs').readFileSync('a.ts','utf8').includes('PASS') ? 0 : 1)\""] },
+			},
+			edges: ["fix -> check", "check -> fix (fail, max=2)"],
+		});
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+
+		const step1Id = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!;
+		const wtPath = h.rt.worktreeOf(wfId)!.path;
+
+		// 1) Write workflow-scoped note with wfId while running (including a secret that must be M13-redacted)
+		const dest1 = h.rt.prependNotes("w1", "Keep API backwards-compatible token=ghp_1234567890abcdef1234567890abcdef1234", "boss", wfId);
+		expect(dest1).toBe(`wf:${wfId}`);
+		const ctxRound1 = h.rt.memberContextOf("w1")!.state;
+		expect(ctxRound1).toContain(`Workflow notes (${wfId}`);
+		expect(ctxRound1).toContain("Keep API backwards-compatible");
+		expect(ctxRound1).not.toContain("ghp_1234567890abcdef1234567890abcdef1234");
+		expect(ctxRound1).toContain("[REDACTED]");
+
+		// 2) bg_task resolves worktree via running step taskId (reverse-lookup to wfId)
+		const bgViaStep = h.rt.runBgTask("boss", {
+			action: "start",
+			command: "node -e \"console.log('step-ok')\"",
+			wfId: step1Id,
+			label: "step-ref",
+		});
+		expect(bgViaStep.ok, bgViaStep.text).toBe(true);
+		expect(bgViaStep.task?.dir).toBe(wtPath);
+		expect(bgViaStep.task?.taskId).toBe(wfId);
+		await waitFor(() => !h.rt.bgTasks.hasRunning("boss"), 10_000, "bgViaStep finished");
+
+		// 3) First deliver fails `check` -> inner loop reactivates `fix` with a brand-new step taskId,
+		//    and the workflow-scoped note MUST STILL be present in w1's [NOTES]!
+		h.deliverAs("w1", step1Id, "Attempt 1 without PASS", {
+			onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 'FAIL';\n"),
+		});
+		await waitFor(() => {
+			const wf = readWorkflowLedger(h.paths).workflows[wfId];
+			return wf?.nodes.fix?.activations === 2 && wf.nodes.fix.state === "running";
+		}, 10_000, "loop reactivated fix");
+		const step2Id = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.fix!.taskId!;
+		expect(step2Id).not.toBe(step1Id);
+		const ctxAfterLoop = h.rt.memberContextOf("w1")!.state;
+		expect(ctxAfterLoop).toContain("Keep API backwards-compatible");
+
+		// 4) Second deliver passes `check` -> workflow enters awaiting_settlement (tasks.json is empty!)
+		h.deliverAs("w1", step2Id, "Attempt 2 with PASS", {
+			onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "export const a = 'PASS';\n"),
+		});
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement", 10_000, "awaiting_settlement");
+
+		// 5) Write another note while awaiting_settlement (no open step task!) — Defect B fixed!
+		const dest2 = h.rt.prependNotes("w1", "Round 2 focus: add edge-case comment", "boss", wfId);
+		expect(dest2).toBe(`wf:${wfId}`);
+
+		// 6) Run a trustworthy bg_task targeting wfId directly on awaiting_settlement worktree & check verification in get_wf + inspectWorktree
+		const bgViaWf = h.rt.runBgTask("boss", {
+			action: "start",
+			command: "node scripts/check-smoke.mjs",
+			wfId,
+			label: "wf-verify",
+		});
+		expect(bgViaWf.ok, bgViaWf.text).toBe(true);
+		expect(bgViaWf.task?.dir).toBe(wtPath);
+		expect(bgViaWf.task?.taskId).toBe(wfId);
+		await waitFor(() => !h.rt.bgTasks.hasRunning("boss"), 10_000, "bgViaWf finished");
+
+		const detailBeforeRework = h.rt.getWfText("boss", { wfId });
+		expect(detailBeforeRework).toContain("[WORKFLOW NOTES]");
+		expect(detailBeforeRework).toContain("Round 2 focus: add edge-case comment");
+		expect(detailBeforeRework).toContain("Keep API backwards-compatible");
+		expect(detailBeforeRework).toContain("[Verification]");
+		expect(detailBeforeRework).toContain("node scripts/check-smoke.mjs");
+
+		const inspected = h.rt.inspectWorktree(wfId);
+		expect(inspected.ok).toBe(true);
+		expect(inspected.message).toContain("[Verification]");
+		expect(inspected.message).toContain("node scripts/check-smoke.mjs");
+
+		// 7) Start Round 2 rework -> w1 automatically sees BOTH workflow notes in [NOTES]!
+		const rework = await h.rt.createWf("boss", {
+			wfId,
+			target: "w1",
+			goal: "Add edge-case comment to a.ts",
+			writeScope: ["a.ts"],
+		});
+		expect(rework.ok, rework.message).toBe(true);
+		await h.waitForMemberRunning("w1");
+		const ctxRound2 = h.rt.memberContextOf("w1")!.state;
+		expect(ctxRound2).toContain("Round 2 focus: add edge-case comment");
+		expect(ctxRound2).toContain("Keep API backwards-compatible");
+
+		const r2StepId = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+		h.deliverAs("w1", r2StepId, "Added comment", {
+			onBeforeDeliver: () => writeFileSync(join(wtPath, "a.ts"), "// edge-case\nexport const a = 'PASS';\n"),
+		});
+		await waitFor(() => readWorkflowLedger(h.paths).workflows[wfId]?.status === "awaiting_settlement", 10_000, "round 2 settled");
+
+		// 8) finish_wf(merge: true) archives the workflow and auto-cleans workflow notes!
+		const fin = await h.rt.finishWf("boss", { wfId, merge: true });
+		expect(fin.ok, fin.message).toBe(true);
+		expect(readWorkflowLedger(h.paths).workflows[wfId]).toBeUndefined();
+		const ctxAfterFinish = h.rt.memberContextOf("w1")!.state;
+		expect(ctxAfterFinish).not.toContain("Round 2 focus: add edge-case comment");
+		expect(ctxAfterFinish).not.toContain("Keep API backwards-compatible");
 	});
 });

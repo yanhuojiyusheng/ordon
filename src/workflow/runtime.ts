@@ -33,7 +33,7 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
-import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { mutateWorkflowLedger, ownWorkflow, readWorkflowLedger } from "./graph-store.js";
 import {
 	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
@@ -3120,15 +3120,37 @@ export class StewardRuntime {
 		let boundTaskId: string | undefined;
 		let sandboxArgv: string[] | undefined;
 
-		const cleanTaskId = params.taskId?.trim();
+		const resolveBgWorktree = (ref: string) => {
+			const direct = this.worktrees.worktreeOf(ref);
+			if (direct) return direct;
+			const wf = ownWorkflow(readWorkflowLedger(this.paths), ref);
+			if (wf?.worktreeId) {
+				const byWf = this.worktrees.worktreeOf(wf.worktreeId);
+				if (byWf) return byWf;
+			}
+			this.tasks.reloadAssignedTasks();
+			const rec = this.assignedTasks.get(ref);
+			const linkedId = rec?.worktreeId ?? rec?.workflowId;
+			if (linkedId) {
+				const byStep = this.worktrees.worktreeOf(linkedId);
+				if (byStep) return byStep;
+			}
+			return undefined;
+		};
+
+		const cleanRef = params.wfId?.trim() || params.taskId?.trim();
 		if (isBoss) {
-			if (cleanTaskId) {
-				const wt = this.worktrees.worktreeOf(cleanTaskId);
+			if (cleanRef) {
+				const wt = resolveBgWorktree(cleanRef);
 				if (!wt || !existsSync(wt.path)) {
-					return { ok: false, text: `Refused: worktree for task "${cleanTaskId}" does not exist.` };
+					return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
 				}
 				targetDir = wt.path;
-				dirLabel = isDepartmentWorktree(wt) ? `dept:${wt.department ?? cleanTaskId}` : `task:${wt.taskId}`;
+				dirLabel = isDepartmentWorktree(wt)
+					? `dept:${wt.department ?? cleanRef}`
+					: wt.taskId.startsWith("wf-")
+						? `wf:${wt.taskId}`
+						: `task:${wt.taskId}`;
 				boundTaskId = wt.taskId;
 			}
 			const blocked = this.blockedFromEditing();
@@ -3143,10 +3165,10 @@ export class StewardRuntime {
 		} else {
 			const mgr = member!;
 			const mgrDept = (mgr.department ?? "").trim();
-			if (cleanTaskId) {
-				const wt = this.worktrees.worktreeOf(cleanTaskId);
+			if (cleanRef) {
+				const wt = resolveBgWorktree(cleanRef);
 				if (!wt || !existsSync(wt.path)) {
-					return { ok: false, text: `Refused: worktree for task "${cleanTaskId}" does not exist.` };
+					return { ok: false, text: `Refused: worktree for "${cleanRef}" does not exist.` };
 				}
 				const wtDept = this.resolveWorktreeDepartment(wt) ?? "";
 				// Scope follows the existing worktree list/prune semantics (runtime-delivery.ts:3595): a manager covers its own
@@ -3161,10 +3183,14 @@ export class StewardRuntime {
 				);
 				const authorized = wt.assigner === mgr.name || wt.owner === mgr.name || inDeptScope;
 				if (!authorized) {
-					return { ok: false, text: `Refused: worktree "${cleanTaskId}" is outside your department's scope.` };
+					return { ok: false, text: `Refused: worktree "${cleanRef}" is outside your department's scope.` };
 				}
 				targetDir = wt.path;
-				dirLabel = isDepartmentWorktree(wt) ? `dept:${wtDept || mgrDept}` : `task:${wt.taskId}`;
+				dirLabel = isDepartmentWorktree(wt)
+					? `dept:${wtDept || mgrDept}`
+					: wt.taskId.startsWith("wf-")
+						? `wf:${wt.taskId}`
+						: `task:${wt.taskId}`;
 				boundTaskId = wt.taskId;
 			} else {
 				const deptWt = mgrDept ? this.worktrees.departmentWorktreeOf(mgrDept) : undefined;
@@ -3265,15 +3291,20 @@ export class StewardRuntime {
 			// // the test and wording are the same as writeNotes().
 			return { ok: false, text: "note content cannot be empty" };
 		}
-		if (event.taskId !== undefined && typeof event.taskId !== "string") {
-			return { ok: false, text: "taskId must be a string" };
+		const rawScopeId = event.wfId !== undefined ? event.wfId : event.taskId;
+		if (rawScopeId !== undefined && typeof rawScopeId !== "string") {
+			return { ok: false, text: "wfId must be a string" };
 		}
-		const cleanTaskId = event.taskId?.trim() || undefined;
+		const cleanScopeId = rawScopeId?.trim() || undefined;
 		try {
 			let destPath: string;
-			if (cleanTaskId) {
-				this.saveTaskNote(target.name, cleanTaskId, event.text, "prepend", sender.codename);
-				destPath = `task:${cleanTaskId}`;
+			let scopedKind: "wf" | "task" | undefined;
+			let resolvedScopeId = cleanScopeId;
+			if (cleanScopeId) {
+				const saved = this.saveScopedNote(target.name, cleanScopeId, event.text, "prepend", sender.codename, sender.name);
+				scopedKind = saved.kind;
+				resolvedScopeId = saved.id;
+				destPath = `${saved.kind}:${saved.id}`;
 			} else {
 				// // Shares the notesLockName path lock with writeNotes: a member's note event and boss's whole-file overwrite cannot eat each other.
 				destPath = notesFile(this.paths, target.name, target.generation ?? 1, target.sessionFile);
@@ -3296,10 +3327,10 @@ export class StewardRuntime {
 			});
 			return {
 				ok: true,
-				text: cleanTaskId
-					? `Note recorded on task ${cleanTaskId} for ${target.name} (shown first in [NOTES]; auto-cleaned on finish_wf).`
+				text: resolvedScopeId
+					? `Note recorded on ${scopedKind === "wf" ? "workflow" : "task"} ${resolvedScopeId} for ${target.name} (shown first in [NOTES]; auto-cleaned on finish_wf).`
 					: `Note recorded; it will be carried along in [NOTES] for ${target.name}.`,
-				details: { target: target.name, path: destPath, ...(cleanTaskId ? { taskId: cleanTaskId } : {}) },
+				details: { target: target.name, path: destPath, ...(resolvedScopeId ? { wfId: resolvedScopeId, taskId: resolvedScopeId } : {}) },
 			};
 		} catch (error) {
 			return { ok: false, text: `Cannot save the note: ${(error as Error).message}` };
@@ -4046,6 +4077,7 @@ export class StewardRuntime {
 			const parentTitle = deriveTaskTitle(hist.title, hist.text);
 			return parentTitle ? { parentTitle } : {};
 		};
+		const wfLedger = readWorkflowLedger(this.paths);
 		const tasks: MemberTaskEntry[] = this.assignedTasksOf(name)
 			// A rehired generation must not see the predecessor's unclosed rows in its own `[TASKS]` block (they stay in the ledger and the
 			// superior can still accept the earlier deliverable by task id); legacy rows without a generation stay visible.
@@ -4053,8 +4085,12 @@ export class StewardRuntime {
 			.filter((rec) => rec.waitingDependency !== true && (rec.generation === undefined || rec.generation === member.generation))
 			.map((rec) => {
 			const parentMeta = resolveParentSummary(rec.parentTaskId);
+			const wf = rec.workflowId ? ownWorkflow(wfLedger, rec.workflowId) : undefined;
+			const wfNotes = wf?.notes && Object.hasOwn(wf.notes, name) ? wf.notes[name] : undefined;
+			const combinedNotes = [...(wfNotes ?? []), ...(rec.notes ?? [])];
 			return {
 				taskId: rec.taskId,
+				...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 				assigner: rec.assigner,
 				assignerLabel: rec.assignerLabel,
 				...(rec.title ? { title: rec.title } : {}),
@@ -4063,7 +4099,7 @@ export class StewardRuntime {
 				text: rec.text,
 				...(rec.goal ? { goal: rec.goal } : {}),
 				...(rec.lastReworkText ? { lastReworkText: rec.lastReworkText } : {}),
-				...(rec.notes?.length ? { notes: rec.notes } : {}),
+				...(combinedNotes.length ? { notes: combinedNotes } : {}),
 				state: rec.state,
 				...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 				...(rec.worktreeBranch ? { worktreeBranch: rec.worktreeBranch } : {}),
@@ -4733,23 +4769,86 @@ export class StewardRuntime {
 		return member?.codename?.trim() || name;
 	}
 
-	private saveTaskNote(
+	private saveWorkflowNote(
 		targetName: string,
-		taskId: string,
+		wfId: string,
 		text: string,
 		mode: "prepend" | "replace",
 		authorLabel?: string,
-	): void {
-		const cleanTaskId = taskId.trim();
-		if (!cleanTaskId) throw new Error("taskId cannot be empty");
+		actor?: string,
+	): { kind: "wf"; id: string } {
+		const cleanWfId = wfId.trim();
+		if (!cleanWfId) throw new Error("wfId cannot be empty");
+		const safeText = redactCommandSecrets(text);
+		mutateWorkflowLedger(this.paths, (ledger, markDirty) => {
+			const wf = ownWorkflow(ledger, cleanWfId);
+			if (!wf) {
+				throw new Error(`Workflow ${cleanWfId} not found or already archived (omit wfId for a persistent project note)`);
+			}
+			if (actor && actor !== "boss") {
+				const actorMember = this.team.members[actor];
+				const actorDept = (actorMember?.department ?? "").trim();
+				const wfDept = (wf.ownerDepartment ?? "").trim();
+				const inDeptScope = Boolean(
+					actorDept &&
+						wfDept &&
+						(wfDept === actorDept ||
+							isSameOrDirectChildDepartment(this.team, wfDept, actorDept) ||
+							actingSuperiorOfDepartment(this.team, wfDept) === actor),
+				);
+				if (wf.owner !== actor && !inDeptScope) {
+					throw new Error(`Workflow ${cleanWfId} is outside your department's scope`);
+				}
+			}
+			const notesMap: Record<string, string[]> = wf.notes ?? Object.create(null);
+			if (mode === "replace") {
+				const parsed = parseNoteEntries(safeText);
+				notesMap[targetName] = parsed.length > 0 ? parsed : [safeText];
+			} else {
+				const entry = authorLabel ? `[${authorLabel}] ${safeText}` : safeText;
+				const existing = (Object.hasOwn(notesMap, targetName) ? notesMap[targetName]! : []).map((item) =>
+					redactCommandSecrets(item),
+				);
+				const result = prependBoundedNoteEntries(existing, entry, MAX_NOTES_CHARS);
+				notesMap[targetName] = result.entries;
+			}
+			wf.notes = notesMap;
+			wf.updatedAt = Date.now();
+			markDirty();
+		});
+		return { kind: "wf", id: cleanWfId };
+	}
+
+	private saveScopedNote(
+		targetName: string,
+		scopeId: string,
+		text: string,
+		mode: "prepend" | "replace",
+		authorLabel?: string,
+		actor?: string,
+	): { kind: "wf" | "task"; id: string } {
+		const cleanId = scopeId.trim();
+		if (!cleanId) throw new Error("wfId cannot be empty");
+		const wfLedger = readWorkflowLedger(this.paths);
+		if (ownWorkflow(wfLedger, cleanId)) {
+			return this.saveWorkflowNote(targetName, cleanId, text, mode, authorLabel, actor);
+		}
+		this.tasks.reloadAssignedTasks();
+		const stepRec = this.assignedTasks.get(cleanId);
+		if (stepRec?.workflowId && ownWorkflow(wfLedger, stepRec.workflowId)) {
+			if (stepRec.target !== targetName) {
+				throw new Error(`Task ${cleanId} belongs to ${stepRec.target}, not ${targetName} (target must match the task owner)`);
+			}
+			return this.saveWorkflowNote(targetName, stepRec.workflowId, text, mode, authorLabel, actor);
+		}
 		const safeText = redactCommandSecrets(text);
 		this.tasks.mutateAssignedTasks((tasks, markDirty) => {
-			const rec = tasks.get(cleanTaskId);
+			const rec = tasks.get(cleanId);
 			if (!rec) {
-				throw new Error(`Task ${cleanTaskId} not found or already closed (omit taskId for a persistent project note)`);
+				throw new Error(`Workflow/task ${cleanId} not found or already closed (omit wfId for a persistent project note)`);
 			}
 			if (rec.target !== targetName) {
-				throw new Error(`Task ${cleanTaskId} belongs to ${rec.target}, not ${targetName} (target must match the task owner)`);
+				throw new Error(`Task ${cleanId} belongs to ${rec.target}, not ${targetName} (target must match the task owner)`);
 			}
 			if (mode === "replace") {
 				const parsed = parseNoteEntries(safeText);
@@ -4762,9 +4861,10 @@ export class StewardRuntime {
 			}
 			markDirty();
 		});
+		return { kind: "task", id: cleanId };
 	}
 
-	writeNotes(name: string, content: string, taskId?: string): string {
+	writeNotes(name: string, content: string, wfId?: string): string {
 		this.reload();
 		if (!hasVisibleText(content)) throw new Error("note content cannot be empty");
 		const safeContent = redactCommandSecrets(content);
@@ -4773,11 +4873,11 @@ export class StewardRuntime {
 		}
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
-		const cleanTaskId = taskId?.trim() || undefined;
+		const cleanScopeId = wfId?.trim() || undefined;
 		let dest: string;
-		if (cleanTaskId) {
-			this.saveTaskNote(resolved, cleanTaskId, safeContent, "replace");
-			dest = `task:${cleanTaskId}`;
+		if (cleanScopeId) {
+			const saved = this.saveScopedNote(resolved, cleanScopeId, safeContent, "replace");
+			dest = `${saved.kind}:${saved.id}`;
 		} else {
 			const memberRec = this.team.members[resolved];
 			dest = notesFile(this.paths, resolved, memberRec?.generation ?? 1, memberRec?.sessionFile);
@@ -4797,17 +4897,17 @@ export class StewardRuntime {
 		return dest;
 	}
 
-	/** /** Prepend a numbered handover note (`1. ...`, newest first, bounded to 4,000 chars) to a member's project notes or an open task's notes. */
-	prependNotes(name: string, text: string, authorLabel = "boss", taskId?: string): string {
+	/** /** Prepend a numbered handover note (`1. ...`, newest first, bounded to 4,000 chars) to a member's project notes or a live workflow/task's notes. */
+	prependNotes(name: string, text: string, authorLabel = "boss", wfId?: string): string {
 		this.reload();
 		if (!hasVisibleText(text)) throw new Error("note content cannot be empty");
 		const resolved = locate(this.team, name)?.name ?? name;
 		assertSafeName(resolved, "member name");
-		const cleanTaskId = taskId?.trim() || undefined;
+		const cleanScopeId = wfId?.trim() || undefined;
 		let dest: string;
-		if (cleanTaskId) {
-			this.saveTaskNote(resolved, cleanTaskId, text, "prepend", authorLabel);
-			dest = `task:${cleanTaskId}`;
+		if (cleanScopeId) {
+			const saved = this.saveScopedNote(resolved, cleanScopeId, text, "prepend", authorLabel);
+			dest = `${saved.kind}:${saved.id}`;
 		} else {
 			const memberRec = this.team.members[resolved];
 			dest = notesFile(this.paths, resolved, memberRec?.generation ?? 1, memberRec?.sessionFile);

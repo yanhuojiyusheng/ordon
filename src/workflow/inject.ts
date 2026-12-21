@@ -148,6 +148,8 @@ export type TaskLifecycleState = "active" | "queued" | "pending_review";
 
 export interface MemberTaskEntry {
 	taskId: string;
+	/** Owning v3 workflow id when this task is an active step of a `wf-*` pipeline. */
+	workflowId?: string;
 	assigner: string;
 	assignerLabel: string;
 	state: TaskLifecycleState;
@@ -962,7 +964,9 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 		...tasks.filter((t) => t.state === "queued"),
 	].filter((t) => Array.isArray(t.notes) && t.notes.some((item) => item.trim().length > 0));
 	const taskNoteSections = actionableForNotes.map((t) => {
-		const header = `Task notes (${t.taskId}${t.title ? ` · ${t.title}` : ""}):`;
+		const header = t.workflowId
+			? `Workflow notes (${t.workflowId}${t.title ? ` · ${t.title}` : ""}):`
+			: `Task notes (${t.taskId}${t.title ? ` · ${t.title}` : ""}):`;
 		return `${header}\n${formatNumberedNotes(t.notes!)}`;
 	});
 	let combinedNotes = "";
@@ -993,7 +997,8 @@ export function buildMemberState(input: MemberInjectInput): StewardState {
 				const pointer = notesPointer ? `get_wf({ wfId }) / read ${notesPointer}` : "get_wf({ wfId })";
 				hint = `\n… [truncated; full notes: ${pointer}]`;
 			} else if (taskNoteSections.length === 1) {
-				hint = `\n… [truncated; full task notes: get_wf({ wfId: "${actionableForNotes[0]!.taskId}" })]`;
+				const noteScopeId = actionableForNotes[0]!.workflowId ?? actionableForNotes[0]!.taskId;
+				hint = `\n… [truncated; full task notes: get_wf({ wfId: "${noteScopeId}" })]`;
 			} else if (taskNoteSections.length > 1) {
 				hint = "\n… [truncated; full task notes: get_wf({ wfId })]";
 			} else {

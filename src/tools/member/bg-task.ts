@@ -11,7 +11,7 @@ const parameters = Type.Object({
 	command: Type.Optional(Type.String({ minLength: 1, description: "start: shell command (no git push or pure sleep)" })),
 	id: Type.Optional(Type.String({ minLength: 1, description: "status/cancel: bg_task id" })),
 	label: Type.Optional(Type.String({ description: "start: short display label" })),
-	taskId: Type.Optional(Type.String({ description: "start: run in a subordinate/sub-department worktree instead of dept worktree" })),
+	wfId: Type.Optional(Type.String({ description: "start: run in a subordinate workflow/sub-dept worktree (wfId or dept-*) instead of dept worktree" })),
 	timeoutSeconds: Type.Optional(Type.Integer({ minimum: 10, maximum: 1800, description: "start: timeout in seconds (default 600)" })),
 	tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200, description: "status: redacted tail lines (default 40)" })),
 });
@@ -38,6 +38,8 @@ export function createMemberBgTaskTool(
 				return refused(`bg_task ${action} requires id.`);
 			}
 			const requestId = nextRequestId("bg_task");
+			const legacyTaskId = (params as { taskId?: string }).taskId;
+			const wfId = params.wfId?.trim() || legacyTaskId?.trim() || undefined;
 			return dispatchMemberRequest(
 				{
 					kind: "bg_task",
@@ -47,7 +49,7 @@ export function createMemberBgTaskTool(
 					...(params.command !== undefined ? { command: params.command.trim() } : {}),
 					...(params.id !== undefined ? { id: params.id.trim() } : {}),
 					...(params.label?.trim() ? { label: params.label.trim() } : {}),
-					...(params.taskId?.trim() ? { taskId: params.taskId.trim() } : {}),
+					...(wfId ? { wfId, taskId: wfId } : {}),
 					...(params.timeoutSeconds !== undefined ? { timeoutSeconds: params.timeoutSeconds } : {}),
 					...(params.tailLines !== undefined ? { tailLines: params.tailLines } : {}),
 				},

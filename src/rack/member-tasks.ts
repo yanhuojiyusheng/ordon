@@ -570,7 +570,12 @@ export function readDiskWorkflows(stewardRoot: string): Record<string, GraphWork
 	}
 }
 
-function formatDiskWorkflowDetail(wf: GraphWorkflowRecord): string {
+function formatDiskWorkflowDetail(
+	wf: GraphWorkflowRecord,
+	memberName: string,
+	isOwner: boolean,
+	stewardRoot: string,
+): string {
 	const lines: string[] = [renderWorkflowGraph(wf)];
 	lines.push(
 		`Owner: ${wf.owner}${wf.ownerDepartment ? ` (${wf.ownerDepartment})` : ""} · Round: #${wf.round} (${wf.reworkCount} rework)${wf.parentWfId ? ` · Parent: ${wf.parentWfId}` : ""}`,
@@ -581,6 +586,46 @@ function formatDiskWorkflowDetail(wf: GraphWorkflowRecord): string {
 		const n = wf.nodes[id];
 		if (!n || (!n.outputSummary && !n.outputPath && !n.blockReason)) continue;
 		lines.push(`  [${id}] ${n.blockReason ? `BLOCKED: ${n.blockReason}` : n.outputSummary ?? ""}${n.outputPath ? ` (${n.outputPath})` : ""}`);
+	}
+	if (wf.notes && typeof wf.notes === "object") {
+		const noteBlocks: string[] = [];
+		for (const [targetName, entries] of Object.entries(wf.notes)) {
+			if (!Object.hasOwn(wf.notes, targetName) || !Array.isArray(entries)) continue;
+			if (!isOwner && targetName !== memberName) continue;
+			const clean = entries.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+			if (clean.length === 0) continue;
+			noteBlocks.push(`- ${targetName}:\n${formatNumberedNotes(clean)}`);
+		}
+		if (noteBlocks.length > 0) {
+			lines.push("", "[WORKFLOW NOTES]", ...noteBlocks);
+		}
+	}
+	const verificationIds = new Set<string>([wf.id]);
+	if (wf.worktreeId) verificationIds.add(wf.worktreeId);
+	for (const n of Object.values(wf.nodes)) {
+		if (n.taskId) verificationIds.add(n.taskId);
+		for (const hid of n.historyTaskIds ?? []) verificationIds.add(hid);
+	}
+	const verEntries: Array<
+		NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]
+	> = [];
+	for (const vid of verificationIds) {
+		const safeId = vid.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
+		const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
+		if (!vFile || !existsSync(vFile)) continue;
+		try {
+			const parsed = normalizeVerificationLedgerLenient(
+				JSON.parse(readFileSync(vFile, "utf8")) as unknown,
+				vid,
+			);
+			if (parsed?.entries.length) verEntries.push(...parsed.entries);
+		} catch {
+			// Best-effort read.
+		}
+	}
+	if (verEntries.length > 0) {
+		const verBlock = formatVerificationBlock({ entries: verEntries });
+		if (verBlock) lines.push("", verBlock);
 	}
 	return lines.join("\n");
 }
@@ -1488,7 +1533,11 @@ export function readMemberTasksFromDisk(
 	if (taskId) {
 		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
 		if (matchedWf) {
-			return withDiagnostics(formatDiskWorkflowDetail(matchedWf));
+			const isOwner =
+				role === "manager" &&
+				(matchedWf.owner === memberName ||
+					Boolean(matchedWf.ownerDepartment && actingVacantDepts.has(matchedWf.ownerDepartment)));
+			return withDiagnostics(formatDiskWorkflowDetail(matchedWf, memberName, isOwner, stewardRoot));
 		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
 		if (found) {

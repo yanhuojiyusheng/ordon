@@ -59,6 +59,7 @@ export interface BgTaskRequestParams {
 	command?: string;
 	id?: string;
 	label?: string;
+	wfId?: string;
 	taskId?: string;
 	timeoutSeconds?: number;
 	tailLines?: number;

@@ -82,7 +82,7 @@ import {
 	readWorkflowLedger,
 } from "./graph-store.js";
 import { isReadOnlyCommand, sandboxAvailable, worktreeSandboxCommand } from "./readonly.js";
-import { clipText, makeTaskId, redactCommandSecrets } from "./report.js";
+import { clipText, formatNumberedNotes, makeTaskId, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type {
 	AssignedTaskRecord,
@@ -93,7 +93,9 @@ import type {
 } from "./runtime-types.js";
 import { clearPendingWorktreeMergeMarker, readTaskHistory, type TaskHistoryRecord } from "./task-history.js";
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
-import { clearTaskVerification } from "./verification-store.js";
+import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { clearTaskVerification, readTaskVerification } from "./verification-store.js";
+import { formatVerificationBlock } from "./verification.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
 	hasChanges,
@@ -2849,6 +2851,39 @@ export function getWfTextForHost(
 			}
 			if (wf.roundsHistory?.length) {
 				lines.push(`Previous rounds: ${wf.roundsHistory.map((r) => `#${r.round} (${r.status})`).join(" -> ")}`);
+			}
+			if (wf.notes) {
+				const noteBlocks: string[] = [];
+				for (const [memberName, entries] of Object.entries(wf.notes)) {
+					if (!Object.hasOwn(wf.notes, memberName) || !entries?.length) continue;
+					if (!isOwner && memberName !== actor) continue;
+					noteBlocks.push(`- ${host.codenameOf(memberName)}(${memberName}):\n${formatNumberedNotes(entries)}`);
+				}
+				if (noteBlocks.length > 0) {
+					lines.push("", "[WORKFLOW NOTES]", ...noteBlocks);
+				}
+			}
+			const verificationIds = new Set<string>([wf.id]);
+			if (wf.worktreeId) verificationIds.add(wf.worktreeId);
+			for (const n of Object.values(wf.nodes)) {
+				if (n.taskId) verificationIds.add(n.taskId);
+				for (const hid of n.historyTaskIds ?? []) verificationIds.add(hid);
+			}
+			for (const round of wf.roundsHistory ?? []) {
+				for (const ns of round.nodeSummary) {
+					if (ns.taskId) verificationIds.add(ns.taskId);
+					for (const hid of ns.historyTaskIds ?? []) verificationIds.add(hid);
+				}
+			}
+			const verEntries = [...verificationIds].flatMap((vid) => readTaskVerification(host.paths, vid).entries);
+			if (verEntries.length > 0) {
+				const wt = wf.worktreeId ? host.worktreeOf(wf.worktreeId) : host.worktreeOf(wf.id);
+				const liveFp = wt && existsSync(wt.path) ? computeWorktreeContentFingerprint(wt.path) : undefined;
+				const verBlock = formatVerificationBlock({
+					entries: verEntries,
+					...(liveFp ? { liveFingerprint: liveFp } : {}),
+				});
+				if (verBlock) lines.push("", verBlock);
 			}
 			return lines.join("\n");
 		}

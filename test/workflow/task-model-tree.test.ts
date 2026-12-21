@@ -586,8 +586,8 @@ it("task-model/contracts-symmetry: note prepends by default, wait descriptions a
 		rt.pool.setContext = async () => {};
 		const bossNote = createBossNoteTool(() => rt as unknown as StewardRuntime);
 		const memberNote = createMemberNoteTool(1, () => true);
-		expect("target" in bossNote.parameters.properties && "text" in bossNote.parameters.properties && "taskId" in bossNote.parameters.properties && "mode" in bossNote.parameters.properties, "boss note parameters should be target/text/taskId/mode").toBeTruthy();
-		expect("target" in memberNote.parameters.properties && "text" in memberNote.parameters.properties && "taskId" in memberNote.parameters.properties, "member note parameters should be target/text/taskId").toBeTruthy();
+		expect("target" in bossNote.parameters.properties && "text" in bossNote.parameters.properties && "wfId" in bossNote.parameters.properties && "mode" in bossNote.parameters.properties, "boss note parameters should be target/text/wfId/mode").toBeTruthy();
+		expect("target" in memberNote.parameters.properties && "text" in memberNote.parameters.properties && "wfId" in memberNote.parameters.properties, "member note parameters should be target/text/wfId").toBeTruthy();
 
 		const n1 = await callTool(bossNote, "n1", { target: "w1", text: "first handover background" });
 		const n2 = await callTool(bossNote, "n2", { target: "w1", text: "second supplementary risk" });

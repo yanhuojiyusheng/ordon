@@ -1160,6 +1160,7 @@ export async function handleMemberRpcForHost(
 						...(request.command !== undefined ? { command: request.command } : {}),
 						...(request.id !== undefined ? { id: request.id } : {}),
 						...(request.label !== undefined ? { label: request.label } : {}),
+						...(request.wfId !== undefined ? { wfId: request.wfId } : {}),
 						...(request.taskId !== undefined ? { taskId: request.taskId } : {}),
 						...(request.timeoutSeconds !== undefined ? { timeoutSeconds: request.timeoutSeconds } : {}),
 						...(request.tailLines !== undefined ? { tailLines: request.tailLines } : {}),

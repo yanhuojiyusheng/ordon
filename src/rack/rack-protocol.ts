@@ -567,8 +567,8 @@ export type RackEvent =
 			poolAttachments?: HirePoolAttachment[];
 			fire?: string[];
 	  }
-	/** Handover note a manager leaves for a member (omit taskId for a persistent project note; pass taskId for a task-scoped note auto-cleaned on finish_task). */
-	| { kind: "note"; requestId: string; generation: number; target: string; text: string; taskId?: string }
+	/** Handover note a manager leaves for a member (omit wfId for a persistent project note; pass wfId for a workflow-scoped note auto-cleaned on finish_wf). */
+	| { kind: "note"; requestId: string; generation: number; target: string; text: string; wfId?: string; taskId?: string }
 	/** A manager managing its department main branch and subordinate worktrees, or a worker managing its own experimental scratch worktrees (`list`/`show`/`create`/`drop`). */
 	| {
 			kind: "worktree";
@@ -642,6 +642,7 @@ export type RackEvent =
 			command?: string;
 			id?: string;
 			label?: string;
+			wfId?: string;
 			taskId?: string;
 			timeoutSeconds?: number;
 			tailLines?: number;

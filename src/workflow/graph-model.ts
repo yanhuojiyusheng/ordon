@@ -178,6 +178,8 @@ export interface GraphWorkflowRecord {
 	reworkCount: number;
 	/** Shared pipeline worktree id (`wf.id`) once any write node allocates a worktree. */
 	worktreeId?: string;
+	/** Workflow-scoped handover notes keyed by target member name (newest-first, M13 redacted; survives inner loops and rework rounds, auto-cleaned on archive). */
+	notes?: Record<string, string[]>;
 	/** Distinct members who executed write steps across all rounds of this `wfId`. */
 	contributors: string[];
 	/** Entry nodes activated when the round starts (no internal/external forward incoming edges, or cycle entries). */

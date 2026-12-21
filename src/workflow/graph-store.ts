@@ -127,7 +127,23 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 		if (isPrototypeUnsafeKey(id)) continue;
 		edgeStates[id] = { token: st.token, runs: st.runs };
 	}
-	return {
+	let redactedNotes: Record<string, string[]> | undefined;
+	if (wf.notes && typeof wf.notes === "object" && !Array.isArray(wf.notes)) {
+		const cleanNotes = emptyRecord<string[]>();
+		let hasNotes = false;
+		for (const [memberName, entries] of Object.entries(wf.notes)) {
+			if (isPrototypeUnsafeKey(memberName) || !Array.isArray(entries)) continue;
+			const cleanEntries = entries
+				.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+				.map((item) => redactCommandSecrets(item));
+			if (cleanEntries.length > 0) {
+				cleanNotes[memberName] = cleanEntries;
+				hasNotes = true;
+			}
+		}
+		if (hasNotes) redactedNotes = cleanNotes;
+	}
+	const out: GraphWorkflowRecord = {
 		...wf,
 		...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}),
 		...(wf.roundsHistory?.length ? { roundsHistory: wf.roundsHistory.map(redactRoundArchive) } : {}),
@@ -135,6 +151,9 @@ function redactWorkflow(wf: GraphWorkflowRecord): GraphWorkflowRecord {
 		edges,
 		edgeStates,
 	};
+	if (redactedNotes) out.notes = redactedNotes;
+	else delete out.notes;
+	return out;
 }
 
 const finiteOr = (value: unknown, fallback: number): number =>
@@ -261,6 +280,29 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 	const contributors = Array.isArray(rec.contributors)
 		? [...new Set(rec.contributors.filter((c): c is string => typeof c === "string" && c.trim().length > 0))]
 		: [];
+	let notes: Record<string, string[]> | undefined;
+	if (rec.notes !== undefined) {
+		if (!rec.notes || typeof rec.notes !== "object" || Array.isArray(rec.notes)) {
+			throw new WorkflowLedgerCorruptError(filePath, `workflow "${wfKey}" has invalid notes`);
+		}
+		const cleanNotes = emptyRecord<string[]>();
+		let hasNotes = false;
+		for (const [memberName, rawEntries] of Object.entries(rec.notes as Record<string, unknown>)) {
+			if (!Object.hasOwn(rec.notes, memberName) || isPrototypeUnsafeKey(memberName)) {
+				throw new WorkflowLedgerCorruptError(
+					filePath,
+					`workflow "${wfKey}" notes key "${memberName}" uses a reserved JavaScript prototype property name`,
+				);
+			}
+			if (!Array.isArray(rawEntries)) continue;
+			const cleanEntries = rawEntries.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+			if (cleanEntries.length > 0) {
+				cleanNotes[memberName] = cleanEntries;
+				hasNotes = true;
+			}
+		}
+		if (hasNotes) notes = cleanNotes;
+	}
 	const createdAt = finiteOr(rec.createdAt, now);
 
 	return {
@@ -273,6 +315,7 @@ function sanitizeWorkflow(raw: unknown, wfKey: string, filePath: string): GraphW
 		round,
 		reworkCount,
 		...(typeof rec.worktreeId === "string" && rec.worktreeId.trim() ? { worktreeId: rec.worktreeId.trim() } : {}),
+		...(notes ? { notes } : {}),
 		contributors,
 		entryNodes,
 		outputNodes,
