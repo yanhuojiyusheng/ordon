@@ -958,7 +958,7 @@ export async function sweepTemporaryPoolsForHost(
 				return Object.values(wf.nodes).some(
 					(n) =>
 						(n.assignedMember && memberSet.has(n.assignedMember)) ||
-						(n.kind === "agent" && n.target && (n.target === pool.name || memberSet.has(n.target))),
+						(n.kind === "agent" && n.target && (poolBy(team, n.target)?.name === pool.name || memberSet.has(n.target))),
 				);
 			});
 		if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows)) continue;

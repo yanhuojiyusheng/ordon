@@ -140,6 +140,44 @@ function isValidDiskTarget(target: string): boolean {
 	return isSafeDiskName(pool !== undefined ? pool : target);
 }
 
+/** Pool names containing `memberName`, read best-effort from `team.json` (used for member-side workflow visibility). */
+function diskPoolsOfMember(stewardRoot: string, memberName: string): Set<string> {
+	const names = new Set<string>();
+	try {
+		const teamPath = join(stewardRoot, "team.json");
+		if (!existsSync(teamPath)) return names;
+		const rawTeam = JSON.parse(readFileSync(teamPath, "utf8")) as {
+			pools?: Array<{ name?: unknown; members?: unknown }>;
+			members?: Record<string, { pool?: unknown } | undefined>;
+		};
+		const pools = Array.isArray(rawTeam?.pools) ? rawTeam.pools : [];
+		for (const p of pools) {
+			const name = typeof p?.name === "string" ? p.name.trim() : "";
+			if (!name) continue;
+			const members = Array.isArray(p.members) ? p.members : [];
+			const memberPool = rawTeam.members?.[memberName]?.pool;
+			if (members.includes(memberName) || memberPool === name) names.add(name);
+		}
+	} catch {
+		// Best-effort team.json read: visibility falls back to direct member/assignedMember matches.
+	}
+	return names;
+}
+
+/** Whether a workflow node names `memberName` directly or through a pool that contains the member (`pool:<name>` canonical included). */
+function diskNodeNamesMember(
+	node: { assignedMember?: string; target?: string },
+	memberName: string,
+	memberPools: ReadonlySet<string>,
+): boolean {
+	if (node.assignedMember === memberName) return true;
+	const target = typeof node.target === "string" ? node.target.trim() : "";
+	if (!target) return false;
+	if (target === memberName) return true;
+	const poolName = DISK_POOL_TARGET_PREFIX_RE.test(target) ? target.replace(DISK_POOL_TARGET_PREFIX_RE, "").trim() : target;
+	return Boolean(poolName) && memberPools.has(poolName);
+}
+
 /** Drop malformed optional fields at the rack read boundary, mirroring the host v2 sanitizer. */
 function sanitizeDiskOptionalFields(record: DiskTaskRecord): DiskTaskRecord {
 	const out = { ...record };
@@ -1681,10 +1719,11 @@ export function readMemberTasksFromDisk(
 		role === "manager"
 			? allWorkflows.filter((wf) => wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))
 			: [];
+	const memberPools = diskPoolsOfMember(stewardRoot, memberName);
 	const visibleWorkflows = allWorkflows.filter(
 		(wf) =>
 			(role === "manager" && (wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))) ||
-			Object.values(wf.nodes).some((n) => n.assignedMember === memberName || n.target === memberName),
+			Object.values(wf.nodes).some((n) => diskNodeNamesMember(n, memberName, memberPools)),
 	);
 
 	if (taskId) {

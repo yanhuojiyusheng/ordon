@@ -28,7 +28,7 @@ import {
 } from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate } from "../team/authz.js";
 import { departmentBy } from "../team/department.js";
-import { poolBy, resolvePoolInScope } from "../team/pool.js";
+import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
 import type { Member, Team } from "../team/types.js";
 import {
@@ -304,14 +304,29 @@ function resolveTargetInScope(
 	const trimmed = rawTarget.trim();
 	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
 	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
+	const member = locate(team, trimmed);
+	const prefix = stripPoolPrefix(trimmed);
+	// Member ids/codenames and pool names share one target namespace (same fail-closed rule as createTask): a legacy
+	// roster holding both must refuse a bare target at workflow creation instead of writing a workflow whose dispatch fails.
+	if (pool && member && !prefix.explicitPrefix) {
+		return {
+			ok: false,
+			message: `Refused: workflow target "${trimmed}" matches both member ${member.codename}(${member.name}) and pool "${pool.name}"; use "pool:${pool.name}" to target the pool or rename one of them.`,
+		};
+	}
 	if (pool) {
 		if (actor === "boss") {
 			const gateReason = checkBossDirectPoolGate(team, pool, "create_wf", overrideManager);
 			if (gateReason) return { ok: false, message: gateReason };
 		}
-		return { ok: true, canonical: pool.name, readOnlyRole: pool.role === "reviewer" || pool.role === "explorer", role: pool.role };
+		return {
+			ok: true,
+			// Keep an explicit `pool:` prefix so dispatch resolves the pool rather than re-hitting the ambiguous bare name.
+			canonical: prefix.explicitPrefix ? `pool:${pool.name}` : pool.name,
+			readOnlyRole: pool.role === "reviewer" || pool.role === "explorer",
+			role: pool.role,
+		};
 	}
-	const member = locate(team, trimmed);
 	if (!member) {
 		const known = Object.keys(team.members).join(", ") || "(none)";
 		return {
@@ -1190,7 +1205,8 @@ function workflowParticipantPools(host: RuntimeHost, wf: GraphWorkflowRecord): s
 	const team = host.reload();
 	const pools = new Set<string>();
 	for (const n of Object.values(wf.nodes)) {
-		if (n.kind === "agent" && n.target && poolBy(team, n.target)) pools.add(n.target);
+		const nodePool = n.kind === "agent" && n.target ? poolBy(team, n.target) : undefined;
+		if (nodePool) pools.add(nodePool.name);
 		if (n.assignedMember) {
 			const memberPool = team.members[n.assignedMember]?.pool;
 			if (memberPool && poolBy(team, memberPool)) pools.add(memberPool);
@@ -3112,9 +3128,12 @@ export function getWfTextForHost(
 		const wf = ownWorkflow(ledger, wfId);
 		if (wf) {
 			const isOwner = actor === "boss" || wf.owner === actor;
-			const isParticipant = Object.values(wf.nodes).some(
-				(n) => n.assignedMember === actor || n.target === actor,
-			);
+			const isParticipant = Object.values(wf.nodes).some((n) => {
+				if (n.assignedMember === actor) return true;
+				const target = n.target?.trim();
+				if (!target) return false;
+				return target === actor || Boolean(poolBy(team, target)?.members.includes(actor));
+			});
 			if (!isOwner && !isParticipant) {
 				return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
 			}
