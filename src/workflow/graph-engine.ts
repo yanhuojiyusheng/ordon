@@ -2730,6 +2730,7 @@ export async function finishWfForHost(
 				const reason = entry.summary ?? "Cancelled by owner";
 				const tasksToCancel: string[] = [];
 				const runsToAbort: string[] = [];
+				const preCancelSnapshot = wf;
 				const archivedSnapshot = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 					const live = ownWorkflow(ledger, entry.wfId);
 					if (!live) return undefined;
@@ -2748,10 +2749,51 @@ export async function finishWfForHost(
 					markDirty();
 					return snap;
 				});
-				for (const nid of runsToAbort) hooks.acceptanceRunner.cancel(runKey(entry.wfId, nid));
+				// Every bound step task must really cancel: if any cancellation is refused (for example a task still
+				// running in another live front-end session), keep the workflow unarchived and its worktree intact
+				// instead of orphaning an active task outside the workflow ledger's ownership guard.
+				const cancelFailures: string[] = [];
+				const cancelledTaskIds = new Set<string>();
 				for (const tid of tasksToCancel) {
-					await hooks.finishTask(actor, tid, "cancelled", { summary: reason });
+					let failure: string | undefined;
+					try {
+						const cancelling = await hooks.finishTask(actor, tid, "cancelled", { summary: reason });
+						if (cancelling.ok) cancelledTaskIds.add(tid);
+						else failure = cancelling.message;
+					} catch (error) {
+						failure = error instanceof Error ? error.message : String(error);
+					}
+					if (failure !== undefined) cancelFailures.push(`${tid}: ${failure}`);
 				}
+				if (cancelFailures.length > 0 && preCancelSnapshot) {
+					mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+						const live = ownWorkflow(ledger, entry.wfId);
+						if (!live) return;
+						live.status = preCancelSnapshot.status;
+						live.updatedAt = preCancelSnapshot.updatedAt;
+						for (const [nid, prev] of Object.entries(preCancelSnapshot.nodes)) {
+							const cur = live.nodes[nid];
+							if (!cur) continue;
+							// Tasks that really were cancelled keep their terminal binding; every other node returns to its pre-cancel state.
+							if (cur.taskId && cancelledTaskIds.has(cur.taskId)) continue;
+							if (!isTerminalNodeState(prev.state)) {
+								cur.state = prev.state;
+								if (prev.blockReason !== undefined) cur.blockReason = prev.blockReason;
+								else delete cur.blockReason;
+								cur.updatedAt = prev.updatedAt;
+							}
+						}
+						markDirty();
+					});
+					results.push({
+						wfId: entry.wfId,
+						ok: false,
+						outcome: "cancelled",
+						message: `Cancel refused for ${entry.wfId}: could not cancel ${cancelFailures.length} step task(s) (${cancelFailures.join("; ")}); the workflow and its worktree are kept. Retry from the owning session or after the blocking condition clears.`,
+					});
+					continue;
+				}
+				for (const nid of runsToAbort) hooks.acceptanceRunner.cancel(runKey(entry.wfId, nid));
 				let dropNote = "";
 				if (wf.worktreeId && host.worktreeOf(wf.worktreeId)) {
 					const dropped = await host.settleWorktree(wf.worktreeId, "drop", { force: true });
