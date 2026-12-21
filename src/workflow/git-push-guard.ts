@@ -29,6 +29,8 @@
  */
 
 import {
+	AWK_COMMAND_NAMES,
+	analyzeDynamicScriptCommand,
 	COREPACK_OPTS_WITH_VALUE,
 	commandBasename as rawCommandBasename,
 	consumeHeredocBody,
@@ -48,6 +50,8 @@ import {
 	PACKAGE_MANAGER_NAMES,
 	PASSIVE_HEADS,
 	POSIX_SHELL_BINARIES,
+	SED_COMMAND_NAMES,
+	scriptPayloadMayBeDynamic,
 	parseHeredocOperator,
 	parsePosixShellArgs,
 	parsePwshArgs,
@@ -1592,6 +1596,22 @@ function isKnownCommandHead(base: string): boolean {
 	return base === "git" || PASSIVE_HEADS.has(base) || POSIX_SHELL_BINARIES.has(base) || isKnownLauncherHead(base);
 }
 
+/** Inspect command payloads extracted from `sed`/`awk` scripts; opaque or dynamic execution fails closed. */
+function scriptExecutionRunsGitPush(
+	analysis: { dynamic: boolean; payloads: string[] },
+	depth: number,
+	gitEnv: GitEnvConfig,
+	aliasState: GitAliasState,
+): boolean {
+	if (analysis.dynamic) return true;
+	for (const payload of analysis.payloads) {
+		if (scriptPayloadMayBeDynamic(payload)) return true;
+		if (payload.includes(XARGS_UNKNOWN_MARK) || payload.includes(PROCESS_SUBSTITUTION_MARK)) return true;
+		if (commandContainsGitPush(payload, depth + 1, gitEnv, aliasState)) return true;
+	}
+	return false;
+}
+
 /** Arguments after a manager's launching subcommand (`pnpm dlx`, `npm exec`, `yarn x`), if it is one. */
 function managerLaunchRest(base: string, rest: readonly string[]): string[] | undefined {
 	const optionsWithValue = managerOptionsWithValue(base);
@@ -1657,6 +1677,8 @@ function isPotentialInnerHead(word: string): boolean {
 	const base = commandBasename(word);
 	return (
 		base === "git" ||
+		SED_COMMAND_NAMES.has(base) ||
+		AWK_COMMAND_NAMES.has(base) ||
 		isPosixShellExecutable(word) ||
 		isPwshExecutable(word) ||
 		WRAPPER_NAMES.has(base) ||
@@ -2215,6 +2237,8 @@ function tokensRunGitPush(
 	if (isKnownLauncherHead(commandHead)) {
 		return knownLauncherRunsGitPush(commandHead, tokens.slice(i + 1), depth, gitEnv, aliasState);
 	}
+	const scriptAnalysis = analyzeDynamicScriptCommand(commandWord, tokens.slice(i + 1));
+	if (scriptAnalysis) return scriptExecutionRunsGitPush(scriptAnalysis, depth, gitEnv, aliasState);
 	if (isKnownCommandHead(commandHead)) return false;
 	if (!allowUnknownLauncherScan) return false;
 	return scanUnknownLauncher(tokens.slice(i + 1), depth, gitEnv, aliasState);

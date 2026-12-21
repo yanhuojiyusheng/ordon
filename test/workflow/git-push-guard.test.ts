@@ -1324,3 +1324,42 @@ it("guard blocks bash array-subscript arithmetic builtins while allowing safe bu
 		expect(containsGitPushCommand(command), `must allow safe builtin: ${command}`).toBe(false);
 	}
 });
+
+it("guard blocks executable sed/awk scripts while allowing passive text transforms", () => {
+	const blocked = [
+		"sed '1e git push' f",
+		"sed 's/.*/git push/e' f",
+		"sed 's/.*/git push/w /tmp/out' f",
+		"sed -n -e '1e git push' f",
+		"awk 'BEGIN{system(\"git push\")}'",
+		"awk '{print | \"git push\"}' f",
+		"awk 'BEGIN{\"git push\" | getline}'",
+		"awk 'BEGIN{print \"git push\" | \"sh\"}'",
+	];
+	for (const command of blocked) {
+		expect(containsGitPushCommand(command), `must block executable script: ${command}`).toBe(true);
+		expect(isTrustworthyVerificationCommand(command), `must not trust executable script: ${command}`).toBe(false);
+	}
+
+	const safe = [
+		"sed 's/a/b/' file",
+		"sed -n '1,5p' file",
+		"awk '{print $1}' file",
+	];
+	for (const command of safe) {
+		expect(containsGitPushCommand(command), `must not flag passive script: ${command}`).toBe(false);
+		expect(isTrustworthyVerificationCommand(command), `must stay trustworthy: ${command}`).toBe(true);
+	}
+	for (const command of ["echo hi | sed s/x/y/", "echo git push | sed s/x/y/"]) {
+		expect(containsGitPushCommand(command), `must not flag passive pipeline: ${command}`).toBe(false);
+	}
+
+	const blockedRun = "sed '1e git push' f";
+	expect(
+		() => compileWorkflowGraph({ nodes: { g: { run: [blockedRun] } } }, { now: 1 }),
+		"workflow run must refuse executable sed payload",
+	).toThrow(/git push/);
+	const bgResult = validateBgTaskCommand(blockedRun);
+	expect(bgResult.ok).toBe(false);
+	if (!bgResult.ok) expect(bgResult.reason).toContain("git push");
+});

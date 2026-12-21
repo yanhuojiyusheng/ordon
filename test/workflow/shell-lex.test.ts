@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import { containsGitStashCommand } from "../../src/rack/worktree-guard.ts";
 import { containsGitPushCommand } from "../../src/workflow/git-push-guard.ts";
 import {
+	analyzeAwkCommand,
+	analyzeDynamicScriptCommand,
+	analyzeSedCommand,
 	braceExpansionEnd,
 	commandBasename,
 	decodeAnsiCEscapes,
@@ -13,6 +16,7 @@ import {
 	parsePosixShellArgs,
 	parsePwshArgs,
 	parseShellArgs,
+	PASSIVE_HEADS,
 	PNPM_OPTS_WITH_VALUE,
 	splitRedirectGlueTokens,
 	variableReferenceEnd,
@@ -110,6 +114,26 @@ describe("shell-lex shared primitives", () => {
 		expect(containsGitStashCommand("pwsh -File -")).toBe(true);
 		expect(containsGitPushCommand('bash "my script.sh" | tee log')).toBe(false);
 		expect(containsGitStashCommand('bash "my script.sh" | tee log')).toBe(false);
+	});
+
+	it("extracts sed/awk execution payloads and keeps them out of passive heads", () => {
+		expect(PASSIVE_HEADS.has("sed")).toBe(false);
+		expect(PASSIVE_HEADS.has("awk")).toBe(false);
+		expect(analyzeSedCommand(["1e git push", "file"])).toEqual({ dynamic: false, payloads: ["git push"] });
+		expect(analyzeSedCommand(["-e", "s/.*/git push/e", "file"])).toEqual({ dynamic: false, payloads: ["git push"] });
+		expect(analyzeSedCommand(["s/a/b/", "file"])).toEqual({ dynamic: false, payloads: [] });
+		expect(analyzeSedCommand(["-f", "script.sed"])).toEqual({ dynamic: true, payloads: [] });
+		expect(analyzeAwkCommand(["BEGIN{system(\"git push\")}"])).toEqual({ dynamic: false, payloads: ["git push"] });
+		expect(analyzeAwkCommand(["{print | \"git push\"}", "f"])).toEqual({ dynamic: false, payloads: ["git push"] });
+		expect(analyzeAwkCommand(["BEGIN{\"git push\" | getline}"])).toEqual({ dynamic: false, payloads: ["git push"] });
+		expect(analyzeAwkCommand(["{print $1}", "file"])).toEqual({ dynamic: false, payloads: [] });
+		expect(analyzeAwkCommand(["-f", "program.awk"])).toEqual({ dynamic: true, payloads: [] });
+		expect(analyzeDynamicScriptCommand("sed", ["1e git stash", "f"])).toEqual({ dynamic: false, payloads: ["git stash"] });
+		expect(analyzeDynamicScriptCommand("awk", ["BEGIN{system(\"pnpm install\")}"])).toEqual({
+			dynamic: false,
+			payloads: ["pnpm install"],
+		});
+		expect(analyzeDynamicScriptCommand("git", ["status"])).toBeUndefined();
 	});
 });
 

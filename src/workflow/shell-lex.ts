@@ -76,7 +76,6 @@ export const PASSIVE_HEADS: ReadonlySet<string> = new Set([
 	"which",
 	"type",
 	"tree",
-	"sed",
 	"rev",
 	"cut",
 	"tr",
@@ -153,9 +152,6 @@ export const PASSIVE_HEADS: ReadonlySet<string> = new Set([
 	"unzip",
 	"python",
 	"python3",
-	"awk",
-	"gawk",
-	"mawk",
 	"patch",
 	"cargo",
 	"go",
@@ -1038,3 +1034,611 @@ export function extractUnquotedHeredocSubstitutions(body: string): string[] {
 	}
 	return substitutions;
 }
+
+/** Executables whose scripts can run shell commands (`sed` `e`/`s///e`, `awk` `system()`/pipes/`getline`). */
+export const SED_COMMAND_NAMES: ReadonlySet<string> = new Set(["sed", "gsed"]);
+export const AWK_COMMAND_NAMES: ReadonlySet<string> = new Set(["awk", "gawk", "mawk", "nawk"]);
+
+/** Result of statically inspecting a script-taking command's arguments. */
+export interface ScriptExecutionAnalysis {
+	/** True when the script can execute code that static inspection cannot bound (fail closed). */
+	dynamic: boolean;
+	/** Shell command strings the script may execute; callers inspect them recursively. */
+	payloads: string[];
+}
+
+const SCRIPT_DYNAMIC_MARKER_RE = /[\u0001-\u0007]/;
+
+function hasDynamicScriptMarker(text: string): boolean {
+	return SCRIPT_DYNAMIC_MARKER_RE.test(text);
+}
+
+/** Whether an extracted execution payload contains runtime shell expansion or opaque guard markers. */
+export function scriptPayloadMayBeDynamic(text: string): boolean {
+	return (
+		hasDynamicScriptMarker(text) ||
+		/(?:^|[^\\])\$(?:[A-Za-z_{(@*#?$!0-9-])/.test(text) ||
+		/(?:^|[^\\])`/.test(text)
+	);
+}
+
+/** Parse `sed` options/operands and analyze every statically known script. */
+export function analyzeSedCommand(rest: readonly string[]): ScriptExecutionAnalysis {
+	const { args } = collectShellArgWords(rest);
+	const scripts: string[] = [];
+	let sawScript = false;
+	let dynamic = false;
+	let endOptions = false;
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i]!.word;
+		if (!endOptions && raw === "--") {
+			endOptions = true;
+			continue;
+		}
+		if (!endOptions && raw.startsWith("--")) {
+			const eq = raw.indexOf("=");
+			const name = eq >= 0 ? raw.slice(0, eq) : raw;
+			const attached = eq >= 0 ? raw.slice(eq + 1) : undefined;
+			if (name === "--expression") {
+				const value = attached ?? args[++i]?.word;
+				if (value === undefined) dynamic = true;
+				else scripts.push(value);
+				sawScript = true;
+			} else if (name === "--file") {
+				if (attached === undefined) i++;
+				dynamic = true;
+				sawScript = true;
+			} else if (name === "--line-length") {
+				if (attached === undefined) i++;
+			}
+			continue;
+		}
+		if (!endOptions && raw.startsWith("-") && raw.length > 1) {
+			for (let j = 1; j < raw.length; j++) {
+				const flag = raw[j]!;
+				if (flag === "e") {
+					const attached = raw.slice(j + 1);
+					if (attached.length > 0) scripts.push(attached);
+					else {
+						const value = args[++i]?.word;
+						if (value === undefined) dynamic = true;
+						else scripts.push(value);
+					}
+					sawScript = true;
+					break;
+				}
+				if (flag === "f") {
+					if (raw.slice(j + 1).length === 0) i++;
+					dynamic = true;
+					sawScript = true;
+					break;
+				}
+				if (flag === "l") {
+					if (raw.slice(j + 1).length === 0 && args[i + 1] && /^\d+$/.test(args[i + 1]!.word)) i++;
+					break;
+				}
+				if (flag === "i") break;
+			}
+			continue;
+		}
+		if (!sawScript) {
+			scripts.push(raw);
+			sawScript = true;
+		}
+	}
+	if (!sawScript) return { dynamic: false, payloads: [] };
+	if (dynamic) return { dynamic: true, payloads: [] };
+	const out: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
+	for (const script of scripts) {
+		const analysis = analyzeSedScript(script);
+		if (analysis.dynamic) out.dynamic = true;
+		out.payloads.push(...analysis.payloads);
+	}
+	return out;
+}
+
+function analyzeSedScript(script: string): ScriptExecutionAnalysis {
+	const result: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
+	if (hasDynamicScriptMarker(script)) {
+		result.dynamic = true;
+		return result;
+	}
+	const n = script.length;
+	let i = 0;
+	const skipHorizontal = (): void => {
+		while (i < n && (script[i] === " " || script[i] === "\t")) i++;
+	};
+	const skipSeparators = (): void => {
+		while (i < n && (script[i] === " " || script[i] === "\t" || script[i] === ";" || script[i] === "\n")) i++;
+	};
+	const skipLine = (): void => {
+		while (i < n) {
+			if (script[i] === "\\" && script[i + 1] === "\n") {
+				i += 2;
+				continue;
+			}
+			if (script[i] === "\n") break;
+			i++;
+		}
+	};
+	const consumeDelimited = (delimiter: string): string | undefined => {
+		let value = "";
+		while (i < n) {
+			const ch = script[i]!;
+			if (ch === "\\" && i + 1 < n) {
+				value += ch + script[i + 1]!;
+				i += 2;
+				continue;
+			}
+			if (ch === delimiter) {
+				i++;
+				return value;
+			}
+			value += ch;
+			i++;
+		}
+		return undefined;
+	};
+
+	while (i < n) {
+		skipSeparators();
+		if (i >= n) break;
+		let sawAddress = false;
+		for (;;) {
+			skipHorizontal();
+			if (i >= n) break;
+			const ch = script[i]!;
+			if (ch === "!") {
+				sawAddress = true;
+				i++;
+				continue;
+			}
+			if (ch === "/") {
+				sawAddress = true;
+				i++;
+				if (consumeDelimited("/") === undefined) return { dynamic: true, payloads: [] };
+				continue;
+			}
+			if (ch === "\\" && i + 1 < n) {
+				sawAddress = true;
+				const delimiter = script[i + 1]!;
+				i += 2;
+				if (consumeDelimited(delimiter) === undefined) return { dynamic: true, payloads: [] };
+				continue;
+			}
+			if (ch === "$") {
+				sawAddress = true;
+				i++;
+				if (script[i] === "~") {
+					i++;
+					while (i < n && /\d/.test(script[i]!)) i++;
+				}
+				continue;
+			}
+			if (/\d/.test(ch)) {
+				sawAddress = true;
+				while (i < n && /\d/.test(script[i]!)) i++;
+				if (script[i] === "~") {
+					i++;
+					while (i < n && /\d/.test(script[i]!)) i++;
+				}
+				continue;
+			}
+			if (sawAddress && ch === ",") {
+				i++;
+				continue;
+			}
+			break;
+		}
+		skipHorizontal();
+		if (i >= n) break;
+		const command = script[i]!;
+		i++;
+		if (command === "#") {
+			skipLine();
+			continue;
+		}
+		if (command === "e") {
+			skipHorizontal();
+			if (i >= n || script[i] === ";" || script[i] === "\n") {
+				result.dynamic = true;
+				continue;
+			}
+			let payload = "";
+			while (i < n && script[i] !== "\n") {
+				if (script[i] === "\\" && script[i + 1] === "\n") {
+					i += 2;
+					continue;
+				}
+				payload += script[i]!;
+				i++;
+			}
+			payload = payload.trim();
+			if (!payload) result.dynamic = true;
+			else result.payloads.push(payload);
+			continue;
+		}
+		if (command === "s") {
+			skipHorizontal();
+			if (i >= n) {
+				result.dynamic = true;
+				break;
+			}
+			const delimiter = script[i]!;
+			if (delimiter === "\\" || delimiter === "\n") {
+				result.dynamic = true;
+				continue;
+			}
+			i++;
+			if (consumeDelimited(delimiter) === undefined) {
+				result.dynamic = true;
+				break;
+			}
+			const replacement = consumeDelimited(delimiter);
+			if (replacement === undefined) {
+				result.dynamic = true;
+				break;
+			}
+			let flags = "";
+			while (i < n && script[i] !== ";" && script[i] !== "\n") {
+				flags += script[i]!;
+				i++;
+			}
+			if (flags.includes("w") || flags.includes("W")) {
+				result.dynamic = true;
+				continue;
+			}
+			if (flags.includes("e")) {
+				if (/&/.test(replacement) || /\\[0-9]/.test(replacement) || scriptPayloadMayBeDynamic(replacement)) {
+					result.dynamic = true;
+				} else {
+					result.payloads.push(replacement);
+				}
+			}
+			continue;
+		}
+		if (command === "y") {
+			skipHorizontal();
+			if (i >= n) {
+				result.dynamic = true;
+				break;
+			}
+			const delimiter = script[i]!;
+			i++;
+			if (consumeDelimited(delimiter) === undefined || consumeDelimited(delimiter) === undefined) {
+				result.dynamic = true;
+				break;
+			}
+			continue;
+		}
+		if (command === "a" || command === "i" || command === "c") {
+			skipLine();
+			continue;
+		}
+		if (command === "r" || command === "R" || command === "w" || command === "W") {
+			skipLine();
+			continue;
+		}
+		if (
+			command === "b" ||
+			command === "t" ||
+			command === "T" ||
+			command === ":" ||
+			command === "v" ||
+			command === "q" ||
+			command === "Q" ||
+			command === "l" ||
+			command === "L"
+		) {
+			while (i < n && script[i] !== ";" && script[i] !== "\n") i++;
+			continue;
+		}
+	}
+	return result;
+}
+
+/** Parse `awk` options/operands and analyze every statically known program. */
+export function analyzeAwkCommand(rest: readonly string[]): ScriptExecutionAnalysis {
+	const { args } = collectShellArgWords(rest);
+	const programs: string[] = [];
+	let sawProgram = false;
+	let dynamic = false;
+	let endOptions = false;
+	for (let i = 0; i < args.length; i++) {
+		const raw = args[i]!.word;
+		if (!endOptions && raw === "--") {
+			endOptions = true;
+			continue;
+		}
+		if (!endOptions && raw.startsWith("--")) {
+			const eq = raw.indexOf("=");
+			const name = eq >= 0 ? raw.slice(0, eq) : raw;
+			const attached = eq >= 0 ? raw.slice(eq + 1) : undefined;
+			if (name === "--source") {
+				const value = attached ?? args[++i]?.word;
+				if (value === undefined) dynamic = true;
+				else programs.push(value);
+				sawProgram = true;
+			} else if (name === "--file") {
+				if (attached === undefined) i++;
+				dynamic = true;
+				sawProgram = true;
+			} else if (name === "--assign" || name === "--field-separator") {
+				if (attached === undefined) i++;
+			} else if (name === "--include" || name === "--load") {
+				if (attached === undefined) i++;
+				dynamic = true;
+			}
+			continue;
+		}
+		if (!endOptions && raw.startsWith("-") && raw.length > 1) {
+			for (let j = 1; j < raw.length; j++) {
+				const flag = raw[j]!;
+				if (flag === "e") {
+					const attached = raw.slice(j + 1);
+					const value = attached.length > 0 ? attached : args[++i]?.word;
+					if (value === undefined) dynamic = true;
+					else programs.push(value);
+					sawProgram = true;
+					break;
+				}
+				if (flag === "f") {
+					if (raw.slice(j + 1).length === 0) i++;
+					dynamic = true;
+					sawProgram = true;
+					break;
+				}
+				if (flag === "v" || flag === "F" || flag === "W") {
+					if (raw.slice(j + 1).length === 0) i++;
+					break;
+				}
+				if (flag === "i" || flag === "l") {
+					if (raw.slice(j + 1).length === 0) i++;
+					dynamic = true;
+					sawProgram = true;
+					break;
+				}
+			}
+			continue;
+		}
+		if (!sawProgram) {
+			programs.push(raw);
+			sawProgram = true;
+		}
+	}
+	if (!sawProgram) return { dynamic: false, payloads: [] };
+	if (dynamic) return { dynamic: true, payloads: [] };
+	const out: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
+	for (const program of programs) {
+		const analysis = analyzeAwkProgram(program);
+		if (analysis.dynamic) out.dynamic = true;
+		out.payloads.push(...analysis.payloads);
+	}
+	return out;
+}
+
+function analyzeAwkProgram(program: string): ScriptExecutionAnalysis {
+	const result: ScriptExecutionAnalysis = { dynamic: false, payloads: [] };
+	if (hasDynamicScriptMarker(program)) {
+		result.dynamic = true;
+		return result;
+	}
+	const n = program.length;
+	let i = 0;
+	let lastSignificant = "";
+	let lastString: { value: string; end: number } | undefined;
+	const skipSpaces = (): void => {
+		while (i < n && /\s/.test(program[i]!)) i++;
+	};
+	const parseString = (): string | undefined => {
+		if (program[i] !== '"') return undefined;
+		i++;
+		let value = "";
+		while (i < n) {
+			const ch = program[i]!;
+			if (ch === "\\" && i + 1 < n) {
+				const next = program[i + 1]!;
+				const simple: Record<string, string> = {
+					a: "\x07",
+					b: "\b",
+					f: "\f",
+					n: "\n",
+					r: "\r",
+					t: "\t",
+					v: "\v",
+					"\\": "\\",
+					'"': '"',
+				};
+				if (simple[next] !== undefined) {
+					value += simple[next]!;
+					i += 2;
+					continue;
+				}
+				if (next >= "0" && next <= "7") {
+					let digits = "";
+					let j = i + 1;
+					while (j < n && digits.length < 3 && program[j]! >= "0" && program[j]! <= "7") {
+						digits += program[j]!;
+						j++;
+					}
+					value += String.fromCharCode(Number.parseInt(digits, 8));
+					i = j;
+					continue;
+				}
+				value += next;
+				i += 2;
+				continue;
+			}
+			if (ch === '"') {
+				i++;
+				return value;
+			}
+			value += ch;
+			i++;
+		}
+		return undefined;
+	};
+	const skipRegex = (): boolean => {
+		i++;
+		let inClass = false;
+		while (i < n) {
+			const ch = program[i]!;
+			if (ch === "\\" && i + 1 < n) {
+				i += 2;
+				continue;
+			}
+			if (ch === "[") {
+				inClass = true;
+				i++;
+				continue;
+			}
+			if (ch === "]" && inClass) {
+				inClass = false;
+				i++;
+				continue;
+			}
+			if (ch === "/" && !inClass) {
+				i++;
+				return true;
+			}
+			if (ch === "\n") return false;
+			i++;
+		}
+		return false;
+	};
+
+	while (i < n) {
+		const ch = program[i]!;
+		if (ch === "#") {
+			while (i < n && program[i] !== "\n") i++;
+			continue;
+		}
+		if (ch === '"') {
+			const value = parseString();
+			if (value === undefined) {
+				result.dynamic = true;
+				return result;
+			}
+			lastString = { value, end: i };
+			lastSignificant = '"';
+			continue;
+		}
+		if (ch === "/" && program[i + 1] !== "=" && !/[\w$)\]]/.test(lastSignificant)) {
+			if (skipRegex()) {
+				lastSignificant = "operand";
+				lastString = undefined;
+				continue;
+			}
+		}
+		if (/[A-Za-z_]/.test(ch)) {
+			let j = i + 1;
+			while (j < n && /[A-Za-z0-9_]/.test(program[j]!)) j++;
+			const word = program.slice(i, j);
+			if (word === "system") {
+				let k = j;
+				while (k < n && /\s/.test(program[k]!)) k++;
+				if (program[k] === "(") {
+					i = k + 1;
+					skipSpaces();
+					const arg = program[i] === '"' ? parseString() : undefined;
+					if (arg === undefined) {
+						result.dynamic = true;
+						lastSignificant = "operand";
+						lastString = undefined;
+						continue;
+					}
+					skipSpaces();
+					if (program[i] !== ")") result.dynamic = true;
+					else i++;
+					if (arg.length > 0) result.payloads.push(arg);
+					lastSignificant = "operand";
+					lastString = undefined;
+					continue;
+				}
+			}
+			i = j;
+			lastSignificant = "operand";
+			lastString = undefined;
+			continue;
+		}
+		if (ch === "|") {
+			if (program[i + 1] === "|") {
+				i += 2;
+				lastSignificant = "|";
+				lastString = undefined;
+				continue;
+			}
+			if (program[i + 1] === "&") {
+				result.dynamic = true;
+				i += 2;
+				lastSignificant = "|";
+				lastString = undefined;
+				continue;
+			}
+			const previousString = lastString;
+			const previousIsCommandString =
+				previousString !== undefined && /^\s*$/.test(program.slice(previousString.end, i));
+			i++;
+			skipSpaces();
+			let k = i;
+			let nextWord = "";
+			while (k < n && /[A-Za-z0-9_]/.test(program[k]!)) {
+				nextWord += program[k]!;
+				k++;
+			}
+			if (nextWord === "getline") {
+				if (previousIsCommandString && previousString) result.payloads.push(previousString.value);
+				else result.dynamic = true;
+				i = k;
+				lastSignificant = "operand";
+				lastString = undefined;
+				continue;
+			}
+			if (program[i] === '"') {
+				const command = parseString();
+				if (command === undefined) {
+					result.dynamic = true;
+					lastSignificant = "operand";
+					lastString = undefined;
+					continue;
+				}
+				let q = i;
+				while (q < n && /\s/.test(program[q]!)) q++;
+				if (program[q] === '"') result.dynamic = true;
+				if (command.length > 0) {
+					result.payloads.push(command);
+					const firstWord = command.trim().split(/\s+/, 1)[0] ?? "";
+					// `print … | "sh"` feeds the printed text to a shell's stdin, so the executed command is not visible here.
+					if (isPosixShellExecutable(firstWord) || isPwshExecutable(firstWord)) result.dynamic = true;
+				}
+				lastSignificant = "operand";
+				lastString = undefined;
+				continue;
+			}
+			result.dynamic = true;
+			lastSignificant = "operand";
+			lastString = undefined;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			i++;
+			continue;
+		}
+		lastSignificant = ch;
+		lastString = undefined;
+		i++;
+	}
+	return result;
+}
+
+/**
+ * Shared entry point for guards inspecting scriptable text tools. Returns `undefined` when `cmd` is neither sed nor awk;
+ * otherwise the analysis lists executable payloads and fails closed (`dynamic`) for unreadable or variable-driven scripts.
+ */
+export function analyzeDynamicScriptCommand(cmd: string, rest: readonly string[]): ScriptExecutionAnalysis | undefined {
+	const base = commandBasename(cmd, { stripExe: true });
+	if (SED_COMMAND_NAMES.has(base)) return analyzeSedCommand(rest);
+	if (AWK_COMMAND_NAMES.has(base)) return analyzeAwkCommand(rest);
+	return undefined;
+}
+
