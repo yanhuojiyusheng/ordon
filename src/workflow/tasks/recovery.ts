@@ -213,7 +213,7 @@ function recordAutoClosedRecovery(host: RuntimeHost, closed: AssignedTaskRecord,
 	}
 }
 
-/** Crash window where the report was published but the ledger still holds an old run: advance pending_review and clear the run when "this session already reported + the report is newer than this round's start"; explorer/reviewOf tasks auto-close with the same history/profile/review-verdict effects as normal settlement. */
+/** Crash window where the report was published but the ledger still holds an old run: advance pending_review and clear the run when "this session already reported + the report is newer than this round's start"; explorer/reviewOf/workflow-step tasks auto-close with the same history/profile/review-verdict effects as normal settlement, and a still-running workflow node is notified so the workflow advances instead of hanging. */
 function reconcilePublishedRuns(
 	host: RuntimeHost,
 	hooks: Pick<RecoveryHooks, "mutateAssignedTasks">,
@@ -275,7 +275,7 @@ function reconcilePublishedRuns(
 						})) continue;
 					}
 					const member = host.team.members[rec.target];
-					const autoClose = member?.role === "explorer" || Boolean(rec.reviewOf);
+					const autoClose = member?.role === "explorer" || Boolean(rec.reviewOf) || Boolean(rec.workflowId);
 					if (autoClose) {
 						if (rec.reviewOf) {
 							const subjectRec = tasks.get(rec.reviewOf);
@@ -324,6 +324,28 @@ function reconcilePublishedRuns(
 						.catch(() => undefined);
 				} else {
 					void release.catch(() => {});
+				}
+			}
+			if (!host.closing) {
+				// Workflow step tasks auto-close on delivery in the live path; recovery must notify the engine too, or a node that
+				// was still `running` when the crash happened stays stuck forever. The hook itself ignores workflows that are no
+				// longer running (the post-hook crash window), so replaying it is idempotent.
+				for (const { rec: closed } of closedSnapshots) {
+					if (!closed.workflowId || !closed.workflowNodeId) continue;
+					const sender = host.team.members[closed.target];
+					if (!sender) continue;
+					host.onWorkflowTaskDelivered({
+						taskId: closed.taskId,
+						workflowId: closed.workflowId,
+						workflowNodeId: closed.workflowNodeId,
+						sender,
+						senderLabel: host.codenameOf(closed.target),
+						deliverableVersion: closed.deliverableVersion ?? 1,
+						summary: closed.lastReportText ?? "",
+						body: closed.lastReportText ?? "",
+						...(closed.deliverablePath ? { deliverablePath: closed.deliverablePath } : {}),
+						...(closed.deliverableVerdict ? { explicitVerdict: closed.deliverableVerdict } : {}),
+					});
 				}
 			}
 			host.onChange();
