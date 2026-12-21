@@ -6,7 +6,7 @@ import { resolveMemberModelConfig } from "../../rack/model-spec.js";
 import { authorize, verifyActorGeneration } from "../../team/authz.js";
 import { ZERO_USAGE, type Role } from "../../team/types.js";
 import {
-	extractTaskGoal,
+	resolveTaskGoal,
 	mergeDismissedFindings,
 	normalizeDismissedFindingsStrict,
 	writeScopeEntryPath,
@@ -1729,7 +1729,7 @@ async function finishTaskLocked(
 	if (target === "boss") {
 		const remainingBoss = hooks.assignedTasksOf("boss");
 		const nextBoss = remainingBoss.find((r) => r.state === "active") ?? remainingBoss[0];
-		host.planState.task = nextBoss ? extractTaskGoal(nextBoss.text) : undefined;
+		host.planState.task = nextBoss ? resolveTaskGoal(nextBoss) : undefined;
 		if (remainingBoss.length === 0) {
 			host.planState.finished = true;
 		}

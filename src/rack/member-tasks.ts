@@ -10,7 +10,7 @@
 
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { deriveTaskTitle, extractTaskGoal, REWORK_SECTION_MARKER } from "../workflow/brief.ts";
+import { deriveTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import type { GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph } from "../workflow/graph-render.ts";
 import {
@@ -63,6 +63,9 @@ export interface DiskTaskRecord {
 		at?: number;
 	};
 	text?: string;
+	goal?: string;
+	contract?: TaskContract;
+	brief?: { goal?: string };
 	lastReworkText?: string;
 	lastReportText?: string;
 	notes?: unknown;
@@ -797,7 +800,7 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		}
 		const label =
 			cleanDiskReadyLine(rec.title, 28) ??
-			cleanDiskReadyLine(extractTaskGoal(String(rec.text ?? "")) || rec.text, 28);
+			cleanDiskReadyLine(resolveTaskGoal(rec) || rec.text, 28);
 		const memberInfo = members[target];
 		const conflict = resolveDiskTaskWorktreeConflict(stewardRoot, taskId, memberInfo?.sessionFile);
 		const liveStatus = statusOf(target);
@@ -1669,7 +1672,7 @@ export function readMemberTasksFromDisk(
 		for (const r of own) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const parentTag = r.parentTaskId ? ` parent=${r.parentTaskId}` : "";
-			const label = r.title ? r.title : clipText(extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim(), 160);
+			const label = r.title ? r.title : clipText(resolveTaskGoal(r).replace(/\s+/g, " ").trim(), 160);
 			lines.push(`- ${r.taskId} [${r.state ?? "active"}] from=${r.assignerLabel ?? r.assigner ?? "boss"}${parentTag}${wt}${formatDiskInlinePlan(r.plan)} · ${label}`);
 		}
 		sections.push(lines.join("\n"));
@@ -1679,7 +1682,7 @@ export function readMemberTasksFromDisk(
 		const waitingLines: string[] = [];
 		for (const r of delegated) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
-			const label = r.title ? r.title : clipText(extractTaskGoal(String(r.text ?? "")).replace(/\s+/g, " ").trim(), 140);
+			const label = r.title ? r.title : clipText(resolveTaskGoal(r).replace(/\s+/g, " ").trim(), 140);
 			const deps = normalizeTaskDependenciesLenient(r.dependsOn);
 			const depBlock = normalizeDependencyBlockLenient(r.dependencyBlock);
 			const stateLabel = r.waitingDependency ? (depBlock ? "blocked:dep" : "waiting:dep") : (r.state ?? "active");

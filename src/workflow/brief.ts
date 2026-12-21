@@ -309,20 +309,21 @@ export interface TaskBrief {
 }
 
 /**
- * Structured contract as persisted (`TaskBrief` minus the dispatch-time `isolate`/`readOnly` semantics): a new ticket keeps
- * both copies in the ledger — the compact display body `text` plus these structured fields.
- *
- * Why store it separately: the body is a flat human-facing format rehydrated from separators (`, `/` | `) and leading
- * field names, which is inherently lossy — `src/part, draft.ts` would be read as two files, and a line like
- * `- verify: literal example` in context would be taken as a new field. Local updates (`update_task`) merge from the
- * structured fields and `formatTaskBrief` joins them once for display, so nothing is ever lost; only legacy ledgers
- * (without these fields) fall back to parsing the body.
+ * Structured optional task contract persisted as an independent JSON object (never reverse-parsed from Markdown `text`).
+ * `goal` lives beside it as its own attribute so contract fields and goal text never collide.
  */
-export interface StoredBrief extends Omit<TaskBrief, "isolate" | "readOnly" | "independent" | "title" | "parentTaskId" | "reviewOf" | "followUpOf" | "findingRef" | "closeSource" | "acceptance"> {
+export type TaskContract = Omit<
+	TaskBrief,
+	"isolate" | "readOnly" | "independent" | "title" | "parentTaskId" | "reviewOf" | "followUpOf" | "findingRef" | "closeSource" | "acceptance"
+>;
+
+/**
+ * Structured contract snapshot (`TaskContract` plus optional `goal` for backward compatibility with existing `brief` fields).
+ */
+export interface StoredBrief extends TaskContract {
 	/**
-	 * The verbatim goal at project creation. It must be stored separately: a goal may carry its own newlines, even lines
-	 * shaped like `- verify:` fields, and `parseTaskBrief` splitting by body alone cannot tell them apart from the contract
-	 * section, so a local update would silently truncate the goal.
+	 * The verbatim goal at project creation. Stored separately so goals carrying newlines or field-shaped lines
+	 * never rely on reverse-parsing rendered text.
 	 */
 	goal?: string;
 }
@@ -1261,7 +1262,37 @@ function splitBriefTail(taskText: string): { goal: string; tail: string } {
 	return { goal: head.trim() ? decodeGoal(head) : taskText.trim(), tail: taskText.slice(match.index + 1) };
 }
 
-/** Extract the pure `goal` section from the ticket body (stripping trailing contract fields and legacy contract blocks), for one-line list summaries. */
+/** One-way renderer from structured `(goal, contract)` to display text for prompts, `[TASKS]`, and reports. */
+export function renderTaskDisplayText(goal: string, contract?: TaskContract): string {
+	return formatTaskBrief(goal, contract);
+}
+
+/**
+ * Resolve the pure task goal from structured persistence (`goal` / `brief.goal`), falling back to legacy
+ * `splitBriefTail(text)` ONLY for pre-migration records that lack structured fields.
+ */
+export function resolveTaskGoal(record: { goal?: unknown; brief?: unknown; text?: unknown } | undefined): string {
+	if (!record) return "";
+	if (typeof record.goal === "string" && record.goal.trim()) return record.goal.trim();
+	const brief = record.brief && typeof record.brief === "object" && !Array.isArray(record.brief)
+		? (record.brief as { goal?: unknown })
+		: undefined;
+	if (typeof brief?.goal === "string" && brief.goal.trim()) return brief.goal.trim();
+	return typeof record.text === "string" ? extractTaskGoal(record.text) : "";
+}
+
+/**
+ * Resolve the structured task contract (`files`/`writeScope`/`context`/`boundaries`/`verify`) from persisted JSON
+ * (`contract` / `brief`), falling back to legacy `parseTaskBrief(text)` ONLY when neither structured attribute exists.
+ */
+export function resolveTaskContract(record: { contract?: unknown; brief?: unknown; text?: unknown } | undefined): TaskContract {
+	if (!record) return {};
+	if (record.contract !== undefined) return toTaskContract(record.contract) ?? {};
+	if (record.brief !== undefined) return toTaskContract(record.brief) ?? {};
+	return typeof record.text === "string" ? (toTaskContract(parseTaskBrief(record.text).brief) ?? {}) : {};
+}
+
+/** Extract the pure `goal` section from legacy concatenated ticket text (prefer `resolveTaskGoal` on task records). */
 export function extractTaskGoal(taskText: string): string {
 	return splitBriefTail(taskText).goal;
 }
@@ -1394,6 +1425,30 @@ function splitListLine(field: "files" | "writeScope" | "boundaries", line: strin
 }
 
 /**
+ * Normalize an unknown contract object into structured `TaskContract` (excluding `goal`).
+ * Returns `undefined` when no contract fields are present.
+ */
+export function toTaskContract(rawContract: unknown): TaskContract | undefined {
+	if (!rawContract || typeof rawContract !== "object" || Array.isArray(rawContract)) return undefined;
+	const raw = rawContract as Record<string, unknown>;
+	const files = Array.isArray(raw.files)
+		? raw.files.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean)
+		: [];
+	const writeScope = Array.isArray(raw.writeScope) ? normalizeWriteScopeList(raw.writeScope) : [];
+	const context = typeof raw.context === "string" ? raw.context.trim() : "";
+	const boundaries = normalizeBoundaries(raw.boundaries);
+	const verify = typeof raw.verify === "string" ? raw.verify.trim() : "";
+	const contract: TaskContract = {
+		...(files.length > 0 ? { files } : {}),
+		...(writeScope.length > 0 ? { writeScope } : {}),
+		...(context ? { context } : {}),
+		...(boundaries.length > 0 ? { boundaries } : {}),
+		...(verify ? { verify } : {}),
+	};
+	return Object.keys(contract).length > 0 ? contract : undefined;
+}
+
+/**
  * Normalize a contract "possibly from persisted JSON" into a structured contract (drop isolate, empty items and leading/
  * trailing whitespace).
  *
@@ -1404,20 +1459,10 @@ export function toStoredBrief(brief: unknown): StoredBrief | undefined {
 	if (!brief || typeof brief !== "object" || Array.isArray(brief)) return undefined;
 	const raw = brief as Record<string, unknown>;
 	const goal = typeof raw.goal === "string" ? raw.goal.trim() : "";
-	const files = Array.isArray(raw.files)
-		? raw.files.filter((f): f is string => typeof f === "string").map((f) => f.trim()).filter(Boolean)
-		: [];
-	const writeScope = Array.isArray(raw.writeScope) ? normalizeWriteScopeList(raw.writeScope) : [];
-	const context = typeof raw.context === "string" ? raw.context.trim() : "";
-	const boundaries = normalizeBoundaries(raw.boundaries);
-	const verify = typeof raw.verify === "string" ? raw.verify.trim() : "";
+	const contract = toTaskContract(raw) ?? {};
 	const stored: StoredBrief = {
 		...(goal ? { goal } : {}),
-		...(files.length > 0 ? { files } : {}),
-		...(writeScope.length > 0 ? { writeScope } : {}),
-		...(context ? { context } : {}),
-		...(boundaries.length > 0 ? { boundaries } : {}),
-		...(verify ? { verify } : {}),
+		...contract,
 	};
 	return Object.keys(stored).length > 0 ? stored : undefined;
 }
@@ -1428,22 +1473,30 @@ export function toStoredBrief(brief: unknown): StoredBrief | undefined {
  * would be truncated by local updates).
  */
 export function makeStoredBrief(goal: string, brief: unknown): StoredBrief {
-	const { goal: _ignored, ...optional } = toStoredBrief(brief) ?? {};
+	const contract = toTaskContract(brief) ?? {};
 	const trimmed = goal.trim();
-	return { ...optional, ...(trimmed ? { goal: trimmed } : {}) };
+	return { ...contract, ...(trimmed ? { goal: trimmed } : {}) };
 }
 
-/** Merge `update_task`'s partial fields into an existing ticket body, returning the newly assembled body, `files`, and `writeScope`. */
+/** Merge `update_task`'s partial fields into an existing ticket, preferring structured `(storedGoal, stored)` without reverse-parsing `currentText`. */
 export function mergeTaskBrief(
 	currentText: string,
 	patch: TaskPatchInput,
-	/** Structured contract from the ledger; only when absent (legacy ledger) is it parsed from the body. */
+	/** Structured contract (`rec.contract ?? rec.brief`) from the ledger; `currentText` is only parsed when no structured state exists. */
 	stored?: unknown,
-): { text: string; files: string[]; writeScope: WriteScopeEntry[]; brief: StoredBrief } {
-	const parsed = parseTaskBrief(currentText);
-	// Structured fields win: `files: ['src/part, draft.ts']` would become two items when parsed from the body, and is lossless only when stored.
-	const base: StoredBrief = toStoredBrief(stored) ?? toStoredBrief(parsed.brief) ?? {};
-	const nextGoal = patch.goal !== undefined ? patch.goal.trim() : (base.goal ?? parsed.goal);
+	/** Standalone persisted `rec.goal` from the ledger (wins over legacy text parsing). */
+	storedGoal?: string,
+): { goal: string; contract?: TaskContract; text: string; files: string[]; writeScope: WriteScopeEntry[]; brief: StoredBrief } {
+	const normalizedStored = toStoredBrief(stored);
+	const cleanStoredGoal = typeof storedGoal === "string" && storedGoal.trim() ? storedGoal.trim() : undefined;
+	const hasStructuredState = normalizedStored !== undefined || cleanStoredGoal !== undefined || (stored !== undefined && stored !== null);
+	// Only fall back to legacy Markdown tail reverse-parsing when the record carries neither `goal` nor structured contract/brief.
+	const legacyParsed = hasStructuredState ? undefined : parseTaskBrief(currentText);
+	const base: StoredBrief = normalizedStored ?? toStoredBrief(legacyParsed?.brief) ?? {};
+	const nextGoal =
+		patch.goal !== undefined
+			? patch.goal.trim()
+			: (cleanStoredGoal ?? base.goal ?? (legacyParsed ? legacyParsed.goal : currentText.trim()));
 	const nextFiles =
 		patch.files !== undefined
 			? patch.files.map((f) => f.trim()).filter(Boolean)
@@ -1465,13 +1518,14 @@ export function mergeTaskBrief(
 			? patch.verify.trim() || undefined
 			: base.verify;
 
-	const brief = makeStoredBrief(nextGoal, {
+	const contract = toTaskContract({
 		files: nextFiles,
 		writeScope: nextWriteScope,
 		context: nextContext,
 		boundaries: nextBoundaries,
 		verify: nextVerify,
 	});
-	const text = formatTaskBrief(nextGoal, brief);
-	return { text, files: nextFiles, writeScope: nextWriteScope, brief };
+	const brief = makeStoredBrief(nextGoal, contract);
+	const text = renderTaskDisplayText(nextGoal, contract);
+	return { goal: nextGoal, ...(contract ? { contract } : {}), text, files: nextFiles, writeScope: nextWriteScope, brief };
 }

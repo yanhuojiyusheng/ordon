@@ -9,8 +9,10 @@ import {
 	normalizeFindingRef,
 	normalizeTaskTitle,
 	toStoredBrief,
+	toTaskContract,
 	type DismissedFinding,
 	type StoredBrief,
+	type TaskContract,
 	type WriteScopeEntry,
 } from "./brief.js";
 import {
@@ -143,9 +145,12 @@ export interface UnifiedTaskRecord {
 	/** Timestamp (ms) when this task's isolated worktree was discarded without being merged (`worktree drop`). */
 	droppedUnmergedAt?: number;
 	text: string;
+	/** Verbatim task goal persisted independently of rendered display text (zero reverse-parsing). */
+	goal?: string;
+	/** Structured optional contract fields (`files`/`writeScope`/`context`/`boundaries`/`verify`) persisted independently of rendered display text. */
+	contract?: TaskContract;
 	/**
-  * Structured contract snapshot taken at assignment time (written only for new work orders; old ledgers have no such field).
-  * Display still uses the compact `text`; partial merges in `update_task` start from this field so no data is lost to irreversible body parsing.
+	 * Legacy/compat combined structured snapshot (`goal` + `contract`), kept in sync for older readers.
 	 */
 	brief?: StoredBrief;
 	taskFile?: string;
@@ -677,11 +682,29 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				} else {
 					delete rec.assignerDepartment;
 				}
-    // A malformed brief left by manual edits or an old version is not loaded into memory: `update_task` would overwrite the body with it.
+    // A malformed brief/contract left by manual edits or an old version is not loaded into memory.
 				if (entry.brief !== undefined) {
 					const brief = toStoredBrief(entry.brief);
 					if (brief) rec.brief = brief;
 					else delete rec.brief;
+				}
+				if (typeof entry.goal === "string" && entry.goal.trim()) {
+					rec.goal = entry.goal.trim();
+				} else if (rec.brief?.goal) {
+					rec.goal = rec.brief.goal;
+				} else {
+					delete rec.goal;
+				}
+				if (entry.contract !== undefined) {
+					const contract = toTaskContract(entry.contract);
+					if (contract) rec.contract = contract;
+					else delete rec.contract;
+				} else if (rec.brief) {
+					const contract = toTaskContract(rec.brief);
+					if (contract) rec.contract = contract;
+					else delete rec.contract;
+				} else {
+					delete rec.contract;
 				}
 				if (entry.plan !== undefined) {
 					const parsedPlan = normalizeStoredPlan(entry.plan);
@@ -1436,14 +1459,18 @@ function redactTaskRecordForDisk(rec: UnifiedTaskRecord): UnifiedTaskRecord {
 		next ??= { ...rec };
 		return next;
 	};
-	const redactTop = (key: "text" | "title" | "lastReportText" | "lastReworkText" | "lastBlockerText" | "deliverableVerifySummary"): void => {
+	const redactTop = (key: "text" | "goal" | "title" | "lastReportText" | "lastReworkText" | "lastBlockerText" | "deliverableVerifySummary"): void => {
 		const value = rec[key];
 		if (typeof value !== "string") return;
 		const redacted = key === "text" ? redactTaskText(value) : redactCommandSecrets(value);
 		if (redacted !== value) writable()[key] = redacted;
 	};
-	for (const key of ["text", "title", "lastReportText", "lastReworkText", "lastBlockerText", "deliverableVerifySummary"] as const) {
+	for (const key of ["text", "goal", "title", "lastReportText", "lastReworkText", "lastBlockerText", "deliverableVerifySummary"] as const) {
 		redactTop(key);
+	}
+	if (rec.contract) {
+		const contract = redactTaskBriefText(rec.contract);
+		if (contract !== rec.contract) writable().contract = contract;
 	}
 	if (rec.brief) {
 		const brief = redactTaskBriefText(rec.brief);

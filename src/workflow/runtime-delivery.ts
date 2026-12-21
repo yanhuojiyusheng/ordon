@@ -6,6 +6,7 @@ import type { MemberRpcPayload, MemberRpcReply } from "../rack/rack-protocol.js"
 import { departmentBy, departmentOf } from "../team/department.js";
 import { writeJsonAtomic } from "../team/team.js";
 import type { BossDelivery, Member, MemberStatus } from "../team/types.js";
+import { resolveTaskGoal } from "./brief.js";
 import {
 	createTailAlertWake,
 	extractReceiptPayloadContext,
@@ -616,7 +617,7 @@ export class DeliveryController {
 				...(rec.assignerDepartment ? { assignerDepartment: rec.assignerDepartment } : {}),
 				state: rec.state,
 				...(rec.title ? { title: rec.title } : {}),
-				...(rec.text ? { goal: rec.text } : {}),
+				...(resolveTaskGoal(rec) ? { goal: resolveTaskGoal(rec) } : {}),
 				...(rec.reviewOf ? { reviewOf: rec.reviewOf } : {}),
 				...(rec.reviewOfVersion !== undefined ? { reviewOfVersion: rec.reviewOfVersion } : {}),
 				...(rec.reviewVerdict ? { reviewVerdict: rec.reviewVerdict } : {}),

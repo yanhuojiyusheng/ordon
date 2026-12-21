@@ -29,7 +29,7 @@ import {
 	siblingManagersOf,
 } from "../team/department.js";
 import { DEFAULT_CONFIG, type Member, type MemberStatus, type StewardConfig, type Team } from "../team/types.js";
-import { extractTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
+import { resolveTaskGoal, REWORK_SECTION_MARKER } from "./brief.js";
 import { INVISIBLE_CHARS } from "./runtime-types.js";
 import { clipText, formatNumberedNotes } from "./report.js";
 import { planCounts, renderPlanTreeLines, type TaskPlanSnapshot } from "./task-plan.js";
@@ -160,6 +160,8 @@ export interface MemberTaskEntry {
  /* File path of the direct parent task body (only provided when an over-long body was persisted, so members can read it on demand). */
 	parentTaskFile?: string;
 	text: string;
+	/** Verbatim structured task goal when available (avoids reverse-parsing `text`). */
+	goal?: string;
  /* Most recent rework demand (shown right after the Current task body so a compressed session does not forget it). */
 	lastReworkText?: string;
  /* Task-scoped handover notes (newest-first; rendered before project notes in [NOTES] and auto-cleaned when finish_wf closes the task). */
@@ -593,7 +595,7 @@ function renderedTaskSignature(
 		return `${t.title ?? ""}:${t.parentTaskId ?? ""}:${renderedSignature(t.text, MEMBER_TASK_MAX_CHARS)}:${visibleBodySignature(t.lastReworkText ?? "", MEMBER_TASK_MAX_CHARS)}`;
 	}
 	if (t === slots.next) {
-		const summary = t.title ? t.title : oneLine(extractTaskGoal(t.text), NEXT_TASK_LINE_MAX);
+		const summary = t.title ? t.title : oneLine(resolveTaskGoal(t), NEXT_TASK_LINE_MAX);
 		return shortHash(sanitizeSectionPayload(summary));
 	}
 	return "";
@@ -807,7 +809,7 @@ function formatMemberTasks(
 	}
 
 	if (next) {
-		const nextSummary = next.title ? sanitizeSectionPayload(next.title) : oneLine(extractTaskGoal(next.text), NEXT_TASK_LINE_MAX);
+		const nextSummary = next.title ? sanitizeSectionPayload(next.title) : oneLine(resolveTaskGoal(next), NEXT_TASK_LINE_MAX);
 		lines.push(`Next: ${next.taskId} [${next.state}] from=${next.assignerLabel} · ${nextSummary}`);
 	}
 

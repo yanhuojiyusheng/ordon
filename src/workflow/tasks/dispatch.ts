@@ -7,13 +7,14 @@ import { authorize, checkBossDirectCommandGate, isSuperiorOf, verifyActorGenerat
 import { actingSuperiorOfDepartment } from "../../team/department.js";
 import type { Member } from "../../team/types.js";
 import {
-	extractTaskGoal,
 	findWriteScopeOverlaps,
 	normalizeFindingRef,
 	normalizeTaskTitle,
 	normalizeWriteScopeList,
 	normalizeWriteScopeStrict,
+	resolveTaskGoal,
 	toStoredBrief,
+	toTaskContract,
 	writeScopeEntryPath,
 	type ActiveWriteScope,
 	type TaskBrief,
@@ -735,6 +736,8 @@ export async function insertTaskForHost(
 				// A failed persist does not block ticket creation.
 			}
 		}
+		const storedGoal = storedBrief?.goal ? redactCommandSecrets(storedBrief.goal) : resolveTaskGoal({ brief: storedBrief, text: safeText });
+		const storedContract = storedBrief ? toTaskContract(storedBrief) : undefined;
 		hooks.mutateAssignedTasks((tasks, markDirty) => {
 			if (tasks.has(taskId)) throw new Error(`Task ${taskId} already exists`);
 			tasks.set(taskId, {
@@ -745,6 +748,8 @@ export async function insertTaskForHost(
 				...(normTitle ? { title: normTitle } : {}),
 				rootTaskId: taskId,
 				text: safeText,
+				...(storedGoal ? { goal: storedGoal } : {}),
+				...(storedContract ? { contract: storedContract } : {}),
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
 				...(opts.independent ? { independent: true } : {}),
@@ -756,7 +761,7 @@ export async function insertTaskForHost(
 			});
 			markDirty();
 		}, { strict: true });
-		const pureGoal = extractTaskGoal(safeText);
+		const pureGoal = storedGoal;
 		host.planState.task = pureGoal;
 		host.planState.finished = false;
 		host.emitViz({
@@ -931,6 +936,8 @@ export async function insertTaskForHost(
 						...(opts.sender ? { sender: opts.sender } : {}),
 					}
 				: undefined;
+			const storedGoal = storedBrief?.goal ? redactCommandSecrets(storedBrief.goal) : resolveTaskGoal({ brief: storedBrief, text: safeText });
+			const storedContract = storedBrief ? toTaskContract(storedBrief) : undefined;
 			tasks.set(taskId, {
 				taskId,
 				target,
@@ -958,6 +965,8 @@ export async function insertTaskForHost(
 				...(waitingDependency ? { waitingDependency: true } : {}),
 				...(dispatchSpec && Object.keys(dispatchSpec).length > 0 ? { dispatchSpec } : {}),
 				text: safeText,
+				...(storedGoal ? { goal: storedGoal } : {}),
+				...(storedContract ? { contract: storedContract } : {}),
 				...(storedBrief ? { brief: storedBrief } : {}),
 				...(opts.readOnly ? { readOnly: true } : {}),
 				...(opts.independent ? { independent: true } : {}),
@@ -1113,7 +1122,7 @@ export async function insertTaskForHost(
 			toLabel: host.codenameOf(target),
 			messageKind: "assign",
 			taskId,
-			summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? extractTaskGoal(safeText)}`,
+			summary: `Queued waiting on dependencies (${formatDependencySummary(unmetDependencies ?? normalizedDeps ?? [])}): ${normTitle ?? resolveTaskGoal({ brief: storedBrief, text: safeText })}`,
 		});
 		host.onChange();
 		return talkResult;

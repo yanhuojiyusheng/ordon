@@ -19,7 +19,7 @@ import {
 import { dissolvePoolRecord, loadTeam, revivePool, saveTeamNow } from "../../team/team.js";
 import { isPoolRole, type MemberPool, type PoolRole, type Team } from "../../team/types.js";
 import type { PoolToolParams } from "../../tools/pool-schema.js";
-import { extractTaskGoal, makeStoredBrief, type TaskBrief, type WriteScopeEntry } from "../brief.js";
+import { makeStoredBrief, resolveTaskGoal, toTaskContract, type TaskBrief, type WriteScopeEntry } from "../brief.js";
 import { readWorkflowLedger } from "../graph-store.js";
 import { extractModulesFromPaths, readMemberProfiles } from "../member-profile.js";
 import { makeTaskId } from "../report.js";
@@ -616,6 +616,8 @@ export function enqueueWaitingPoolTaskForHost(
 		...(input.brief?.findingRef ? { findingRef: input.brief.findingRef } : {}),
 		...(effectiveReadOnly ? { readOnly: true } : {}),
 		...(normalizedContextMode ? { contextMode: normalizedContextMode } : {}),
+		...(storedBrief?.goal ? { goal: storedBrief.goal } : {}),
+		...(toTaskContract(storedBrief) ? { contract: toTaskContract(storedBrief) } : {}),
 		...(storedBrief ? { brief: storedBrief } : {}),
 		dispatchSpec,
 		text: input.payload,
@@ -888,7 +890,7 @@ export function drainPoolQueueForHost(
 				toLabel: host.codenameOf(memberName),
 				messageKind: "assign",
 				taskId: row.taskId,
-				summary: `Claimed from pool "${pName}": ${row.title ?? extractTaskGoal(row.text)}`,
+				summary: `Claimed from pool "${pName}": ${row.title ?? resolveTaskGoal(row)}`,
 			});
 			void hooks.syncMemberContext(memberName, true).catch(() => {});
 		} catch (error) {

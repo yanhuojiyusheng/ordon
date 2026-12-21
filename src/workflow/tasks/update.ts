@@ -3,14 +3,16 @@ import { taskBodyFile } from "../../project/paths.js";
 import { authorize, isSuperiorOf, verifyActorGeneration } from "../../team/authz.js";
 import { writeTextAtomic } from "../../team/team.js";
 import {
-	extractTaskGoal,
 	hasWriteScopeEntries,
 	mergeTaskBrief,
 	normalizeTaskTitle,
 	normalizeWriteScopeStrict,
+	renderTaskDisplayText,
+	resolveTaskGoal,
 	type TaskPatchInput,
 	type WriteScopeEntry,
 } from "../brief.js";
+import { redactCommandSecrets } from "../report.js";
 import { MEMBER_TASK_MAX_CHARS, type TaskLifecycleState } from "../inject.js";
 import {
 	hasVisibleText,
@@ -107,6 +109,7 @@ export async function updateTaskForHost(
 	// and composing the body from an old snapshot and then blind-writing would wipe the context/files the other side just wrote (cross-process last writer wins).
 	let prevState: TaskLifecycleState = record.state;
 	let nextText = record.text;
+	let nextGoal = resolveTaskGoal(record);
 	let nextFiles: string[] = [];
 	let nextWriteScope: WriteScopeEntry[] = [];
 	let warnings: string[] = [];
@@ -164,8 +167,11 @@ export async function updateTaskForHost(
 				throw new Error(refusedMessage);
 			}
 			prevState = rec.state;
-			const merged = mergeTaskBrief(rec.text, safePatch, rec.brief);
-			nextText = redactTaskText(merged.text);
+			const merged = mergeTaskBrief(rec.text, safePatch, rec.contract ?? rec.brief, rec.goal ?? rec.brief?.goal);
+			const safeGoal = redactCommandSecrets(merged.goal);
+			const safeContract = merged.contract ? redactTaskBriefText(merged.contract) : undefined;
+			nextGoal = safeGoal;
+			nextText = safeGoal ? renderTaskDisplayText(safeGoal, safeContract) : redactTaskText(merged.text);
 			nextFiles = merged.files;
 			nextWriteScope = merged.writeScope;
 			const overlapCheck =
@@ -185,6 +191,10 @@ export async function updateTaskForHost(
 				else delete rec.title;
 			}
 			rec.text = nextText;
+			if (safeGoal) rec.goal = safeGoal;
+			else delete rec.goal;
+			if (safeContract) rec.contract = safeContract;
+			else delete rec.contract;
 			rec.brief = merged.brief ? redactTaskBriefText(merged.brief) : merged.brief;
 			// When `patch.files` is not passed, the files in the body may also come from the contract the other side just wrote,
 			// so only the body is synced here and `run.files` is never touched (or deleted) on the way.
@@ -260,7 +270,7 @@ export async function updateTaskForHost(
 
 	const actorLabel = actor === "boss" ? "boss" : host.codenameOf(actor);
 	if (record.target === "boss") {
-		host.planState.task = extractTaskGoal(nextText);
+		host.planState.task = nextGoal;
 		host.emitViz({
 			kind: "message",
 			from: actor,
@@ -269,7 +279,7 @@ export async function updateTaskForHost(
 			toLabel: "boss",
 			messageKind: "assign",
 			taskId: cleanId,
-			summary: `Update root task: ${extractTaskGoal(nextText)}`,
+			summary: `Update root task: ${nextGoal}`,
 		});
 		host.onChange();
 		return {
@@ -324,7 +334,7 @@ export async function updateTaskForHost(
 		toLabel: codename,
 		messageKind: "assign",
 		taskId: cleanId,
-		summary: `Update task: ${extractTaskGoal(nextText)}`,
+		summary: `Update task: ${nextGoal}`,
 	});
 	host.onChange();
 	return {

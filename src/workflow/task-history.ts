@@ -9,11 +9,13 @@ import {
 	normalizeDismissedFindingsLenient,
 	normalizeFindingRef,
 	normalizeTaskTitle,
+	toTaskContract,
 	type DismissedFinding,
+	type TaskContract,
 } from "./brief.js";
 import { clipText, redactCommandSecrets } from "./report.js";
 import { normalizeTaskDependenciesLenient, type TaskDependency } from "./task-deps.js";
-import { readTaskLedger } from "./task-store.js";
+import { readTaskLedger, redactTaskBriefText } from "./task-store.js";
 import type { TaskLifecycleState } from "./inject.js";
 import { normalizeStoredPlan, type TaskPlanSnapshot } from "./task-plan.js";
 
@@ -57,6 +59,10 @@ export interface TaskHistoryRecord {
 	mergedAt?: number;
 	droppedUnmergedAt?: number;
 	text: string;
+	/** Verbatim task goal persisted separately from rendered display text. */
+	goal?: string;
+	/** Structured optional contract fields persisted separately from rendered display text. */
+	contract?: TaskContract;
 	outcome: TaskHistoryOutcome;
 	createdAt: number;
 	startedAt?: number;
@@ -281,6 +287,8 @@ function parseHistoryLine(line: string): TaskHistoryRecord | undefined {
 				? { droppedUnmergedAt: Math.floor(raw.droppedUnmergedAt) }
 				: {}),
 			text: typeof raw.text === "string" ? raw.text : "",
+			...(typeof raw.goal === "string" && raw.goal.trim() ? { goal: raw.goal.trim() } : {}),
+			...(toTaskContract(raw.contract) ? { contract: toTaskContract(raw.contract) } : {}),
 			outcome: raw.outcome,
 			createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : raw.finishedAt,
 			...(typeof raw.startedAt === "number" && Number.isFinite(raw.startedAt) && raw.startedAt > 0
@@ -429,6 +437,9 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 					.filter(Boolean),
 			)].slice(0, 32)
 		: undefined;
+	const normGoal = typeof record.goal === "string" && record.goal.trim() ? clipHistory(redactCommandSecrets(record.goal.trim()), MAX_TASK_TEXT) : undefined;
+	const rawContract = toTaskContract(record.contract);
+	const normContract = rawContract ? redactTaskBriefText(rawContract) : undefined;
 	const normalized: TaskHistoryRecord = {
 		version: 1,
 		taskId,
@@ -460,6 +471,8 @@ export function normalizeTaskHistoryRecord(record: TaskHistoryRecord): TaskHisto
 			? { droppedUnmergedAt: Math.floor(record.droppedUnmergedAt) }
 			: {}),
 		text: clipHistory(redactCommandSecrets(record.text), MAX_TASK_TEXT),
+		...(normGoal ? { goal: normGoal } : {}),
+		...(normContract ? { contract: normContract } : {}),
 		outcome: record.outcome,
 		createdAt: record.createdAt,
 		...(typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt > 0

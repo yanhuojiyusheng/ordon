@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { replaceFileAtomic } from "../project/atomic-file.ts";
 import { withPathLock } from "../project/lock.ts";
 import { isRole } from "../team/types.ts";
-import { deriveTaskTitle, parseTaskBrief, writeScopeEntryPath } from "./brief.ts";
+import { deriveTaskTitle, resolveTaskContract, writeScopeEntryPath } from "./brief.ts";
 import { parseReviewVerdict, type ReviewVerdictStatus } from "./deliverable.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 
@@ -1027,12 +1027,12 @@ function backfillFromHistoryPaths(
 					: undefined;
 				const text = typeof rec.text === "string" ? rec.text : "";
 				let fallbackPaths: string[] | undefined;
-				if (!touchedFiles?.length && text) {
-					const parsed = parseTaskBrief(text);
-					const scopePaths = (parsed.brief.writeScope ?? [])
+				if (!touchedFiles?.length && (rec.contract !== undefined || text)) {
+					const contract = resolveTaskContract({ contract: rec.contract, text });
+					const scopePaths = (contract.writeScope ?? [])
 						.map(writeScopeEntryPath)
 						.filter((p): p is string => Boolean(p));
-					const combined = [...scopePaths, ...(parsed.brief.files ?? [])];
+					const combined = [...scopePaths, ...(contract.files ?? [])];
 					if (combined.length > 0) fallbackPaths = combined;
 				}
 				const metric = metricsByTask.get(`${target}\0${taskId}`);

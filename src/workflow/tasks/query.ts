@@ -11,7 +11,7 @@ import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, departmentOf, isDescendantDepartment } from "../../team/department.js";
 import type { Member, Role } from "../../team/types.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
-import { extractTaskGoal, REWORK_SECTION_MARKER, type DismissedFinding } from "../brief.js";
+import { resolveTaskGoal, REWORK_SECTION_MARKER, type DismissedFinding } from "../brief.js";
 import { bossVisibleMembers } from "../inject.js";
 import {
 	aggregateDepartmentModules,
@@ -346,7 +346,7 @@ export function getTaskTextForHost(
 	if (cleanId) {
 		if (cleanId.toLowerCase() === "goal") {
 			const bossActive = assignedTasksOf("boss").find((r) => r.state === "active") ?? assignedTasksOf("boss")[0];
-			const goal = bossActive ? extractTaskGoal(bossActive.text) : host.planState.task;
+			const goal = bossActive ? resolveTaskGoal(bossActive) : host.planState.task;
 			return goal?.trim() ? `[GOAL]\n${goal.trim()}` : "No task goal has been set.";
 		}
 		const rec = host.assignedTasks.get(cleanId);
@@ -517,7 +517,7 @@ export function getTaskTextForHost(
 			for (const rec of withPlan) {
 				const ownerLabel = rec.target === "boss" ? "boss" : `${host.codenameOf(rec.target)}(${rec.target})`;
 				const age = formatDuration(Math.max(0, now - rec.plan!.updatedAt));
-				const goal = extractTaskGoal(rec.text).replace(/\s+/g, " ").trim();
+				const goal = resolveTaskGoal(rec).replace(/\s+/g, " ").trim();
 				const shortGoal = clipText(goal, 80);
 				planBlocks.push(`- ${ownerLabel} · ${rec.taskId} (updated ${age} ago) · ${shortGoal}`);
 				for (const line of renderPlanTreeLines(rec.plan!, { indent: "  " })) {
@@ -532,7 +532,7 @@ export function getTaskTextForHost(
 		if (bossRecords.length > 0) {
 			const bossLines = [`[BOSS TASKS ${bossRecords.length}]`];
 			for (const rec of bossRecords) {
-				const summary = rec.title ? rec.title : clipText(extractTaskGoal(rec.text).replace(/\s+/g, " ").trim(), 140);
+				const summary = rec.title ? rec.title : clipText(resolveTaskGoal(rec).replace(/\s+/g, " ").trim(), 140);
 				bossLines.push(`- ${rec.taskId} [${rec.state}]${formatInlinePlan(rec.plan)} · ${summary}`);
 			}
 			parts.push(bossLines.join("\n"));
@@ -587,7 +587,7 @@ export function getTaskTextForHost(
 			for (const rec of memberRecords) {
 				const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
 				const parentTag = rec.parentTaskId ? ` parent=${rec.parentTaskId}` : "";
-				const summary = rec.title ? rec.title : clipText(extractTaskGoal(rec.text).replace(/\s+/g, " ").trim(), 140);
+				const summary = rec.title ? rec.title : clipText(resolveTaskGoal(rec).replace(/\s+/g, " ").trim(), 140);
 				const stateTag = rec.waitingDependency
 					? rec.dependencyBlock
 						? "blocked:dep"

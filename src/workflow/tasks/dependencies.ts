@@ -3,7 +3,7 @@
  */
 
 import type { NotPromise } from "../../project/lock.js";
-import { extractTaskGoal, type WriteScopeEntry } from "../brief.js";
+import { resolveTaskGoal, type WriteScopeEntry } from "../brief.js";
 import type { TaskLifecycleState } from "../inject.js";
 import type { AssignedTaskRecord, QueuedTask, RuntimeHost } from "../runtime-types.js";
 import {
@@ -330,7 +330,7 @@ export function reconcileDependentTasksForHost(
 						toLabel: codename,
 						messageKind: "assign",
 						taskId: row.taskId,
-						summary: `Auto-activated after dependencies satisfied: ${row.title ?? extractTaskGoal(row.text)}`,
+						summary: `Auto-activated after dependencies satisfied: ${row.title ?? resolveTaskGoal(row)}`,
 					});
 					void host.syncMemberContext(row.target, true).catch(() => {});
 					progressed = true;

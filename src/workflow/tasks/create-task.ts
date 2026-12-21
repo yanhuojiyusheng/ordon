@@ -16,7 +16,17 @@ import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import { enqueueWaitingPoolTaskForHost, pickBestIdlePoolMember, type PoolSchedulerHooks } from "./pool-scheduler.js";
 import { formatVerificationBlock } from "../verification.js";
 import { readTaskVerification } from "../verification-store.js";
-import { extractFollowUpReportExcerpt, extractTaskGoal, formatTaskBrief, hasWriteScopeEntries, makeStoredBrief, normalizeFindingRef, normalizeTaskTitle, parseTaskBrief, type TaskBrief } from "../brief.js";
+import {
+	extractFollowUpReportExcerpt,
+	formatTaskBrief,
+	hasWriteScopeEntries,
+	makeStoredBrief,
+	normalizeFindingRef,
+	normalizeTaskTitle,
+	resolveTaskContract,
+	resolveTaskGoal,
+	type TaskBrief,
+} from "../brief.js";
 import { clipText, redactCommandSecrets } from "../report.js";
 import { hasVisibleText, type RuntimeHost, type TalkResult } from "../runtime-types.js";
 import { readTaskHistoryAll } from "../task-history.js";
@@ -164,8 +174,9 @@ export async function createTaskForHost(
 		const lookupLineageNode = (id: string) => {
 			const live = host.assignedTasks.get(id);
 			if (live) {
-				const liveGoal = (live.brief?.goal?.trim() || extractTaskGoal(live.text).trim()).replace(/\s+/g, " ");
-				const rawBounds = live.brief?.boundaries;
+				const liveGoal = resolveTaskGoal(live).replace(/\s+/g, " ");
+				const liveContract = resolveTaskContract(live);
+				const rawBounds = liveContract.boundaries;
 				const liveBounds = Array.isArray(rawBounds)
 					? rawBounds.map((b) => String(b).trim()).filter(Boolean).join(" | ")
 					: typeof rawBounds === "string"
@@ -175,7 +186,7 @@ export async function createTaskForHost(
 					taskId: live.taskId,
 					title: live.title,
 					goal: liveGoal,
-					verify: live.brief?.verify?.trim() ?? "",
+					verify: liveContract.verify?.trim() ?? "",
 					boundaries: liveBounds,
 					parentTaskId: live.parentTaskId,
 					rootTaskId: live.rootTaskId,
@@ -184,13 +195,19 @@ export async function createTaskForHost(
 			historyById ??= new Map(readTaskHistoryAll(host.paths).map((h) => [h.taskId, h]));
 			const hist = historyById.get(id);
 			if (!hist) return undefined;
+			const histContract = hist.contract ? resolveTaskContract(hist) : undefined;
+			const rawHistBounds = histContract?.boundaries;
+			const histBounds = Array.isArray(rawHistBounds)
+				? rawHistBounds.map((b) => String(b).trim()).filter(Boolean).join(" | ")
+				: typeof rawHistBounds === "string"
+					? rawHistBounds.trim()
+					: "";
 			return {
 				taskId: hist.taskId,
 				title: hist.title,
-				goal: (extractTaskGoal(hist.text).trim() || (hist.title ?? "").trim()).replace(/\s+/g, " "),
-				// Closed history records do not persist brief.verify / brief.boundaries; leave them empty so the header states the gap explicitly.
-				verify: "",
-				boundaries: "",
+				goal: (resolveTaskGoal(hist) || (hist.title ?? "").trim()).replace(/\s+/g, " "),
+				verify: histContract?.verify?.trim() ?? "",
+				boundaries: histBounds,
 				parentTaskId: hist.parentTaskId,
 				rootTaskId: hist.rootTaskId,
 			};
@@ -440,7 +457,7 @@ export async function createTaskForHost(
 		const srcBriefFiles = openSource
 			? openSource.brief?.files
 			: histSource?.text
-				? parseTaskBrief(histSource.text).brief.files
+				? resolveTaskContract(histSource).files
 				: undefined;
 		for (const p of (srcBriefFiles ?? []).slice(0, 10)) addInheritedFile(p);
 		for (const extra of brief?.files ?? []) addInheritedFile(extra, true);

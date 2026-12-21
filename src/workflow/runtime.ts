@@ -84,7 +84,7 @@ import {
 } from "./bg-tasks.js";
 import { formatVerificationBlock, isTrustworthyVerificationCommand } from "./verification.js";
 import { readAllTaskVerifications, readTaskVerification, recordTaskVerification } from "./verification-store.js";
-import { deriveTaskTitle, extractTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
+import { deriveTaskTitle, resolveTaskGoal, type DismissedFinding, type TaskBrief, type TaskPatchInput, type WriteScopeEntry } from "./brief.js";
 import { distillRoleSwitchSessionFile } from "./clone-seed.js";
 import { clearFacts, formatFacts, markFactMerged, readFacts, removeFact } from "./facts.js";
 import { FollowUpBatcher, SteerBatcher, type FollowUpPruneResult, type QueuedFollowUp } from "./followup-batch.js";
@@ -4121,6 +4121,7 @@ export class StewardRuntime {
 				...(rec.parentTaskId ? { parentTaskId: rec.parentTaskId } : {}),
 				...parentMeta,
 				text: rec.text,
+				...(rec.goal ? { goal: rec.goal } : {}),
 				...(rec.lastReworkText ? { lastReworkText: rec.lastReworkText } : {}),
 				...(rec.notes?.length ? { notes: rec.notes } : {}),
 				state: rec.state,
@@ -5426,7 +5427,7 @@ export class StewardRuntime {
 
 	get currentTask(): string | undefined {
 		const bossActive = this.bossCurrentRecord();
-		return (bossActive ? extractTaskGoal(bossActive.text) : undefined) ?? this.planState.task;
+		return (bossActive ? resolveTaskGoal(bossActive) : undefined) ?? this.planState.task;
 	}
 
 	/** /** Return the execution-plan snapshot of Boss's current main root task (read by the status bar and views); only Current counts, steps of other root tickets are never borrowed. */
@@ -5452,6 +5453,7 @@ export class StewardRuntime {
 			assignerLabel: rec.assignerLabel,
 			...(rec.title ? { title: rec.title } : {}),
 			text: rec.text,
+			...(rec.goal ? { goal: rec.goal } : {}),
 			state: rec.state,
 			...(rec.taskFile ? { taskFile: rec.taskFile } : {}),
 			...(rec.plan ? { plan: rec.plan } : {}),
