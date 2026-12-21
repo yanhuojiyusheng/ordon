@@ -6,6 +6,7 @@ import {
 	bossBufferFile,
 	bossBufferOwnerFile,
 	DEFAULT_TEAM,
+	InvalidNameError,
 	legacyLogFile,
 	memberSessionFile,
 	normalizeTeamName,
@@ -965,8 +966,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			return;
 		}
 		case "fire": {
-			// Unknown switches must not be dropped silently: `fire --force` would look like "forced departure" took effect when only an ordinary leave happened.
-			const flags = rest.filter((tok) => tok.startsWith("--"));
+			// Unknown switches must not be dropped silently: `fire --force` or `fire -f` would look like a special departure
+			// took effect when only an ordinary leave happened (and a bare flag would otherwise reach name validation and throw).
+			const flags = rest.filter((tok) => tok.startsWith("-"));
 			if (flags.length > 0) {
 				notify(ctx,
 					t(
@@ -981,9 +983,21 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 				notify(ctx, t("Usage: /steward fire <name> [name ...]", "用法：/steward fire <name> [name ...]"), "warning");
 				return;
 			}
-			const result = await runtime.fire(rest);
-			if (result.ok) deps.onExternalStateChange?.();
-			notify(ctx, result.message, result.ok ? "info" : "error");
+			try {
+				const result = await runtime.fire(rest);
+				if (result.ok) deps.onExternalStateChange?.();
+				notify(ctx, result.message, result.ok ? "info" : "error");
+			} catch (error) {
+				// `fire bad/name` fails member-name validation inside the runtime; report a clean warning instead of crashing the command handler.
+				if (!(error instanceof InvalidNameError)) throw error;
+				notify(ctx,
+					t(
+						`fire rejected an invalid member name (${error.message}); no member was changed.\nUsage: /steward fire <name> [name ...]`,
+						`fire 拒绝了非法成员名（${error.message}），未改动任何成员。\n用法：/steward fire <name> [name ...]`,
+					),
+					"warning",
+				);
+			}
 			return;
 		}
 		case "view": {
