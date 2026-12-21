@@ -1122,6 +1122,20 @@ it("guard skips heredoc bodies as data while scanning unquoted substitutions and
 	}
 });
 
+it("guard scans here-string substitutions and later lines without treating <<< as a heredoc", () => {
+	for (const command of [
+		'cat <<< "$(git push)"',
+		"cat <<< `git push`",
+		"cat <<< x\ngit push",
+		'cat <<< "$(git push origin main)"',
+	]) {
+		expect(containsGitPushCommand(command), `here-string substitution or later line must block: ${JSON.stringify(command)}`).toBe(true);
+	}
+	for (const command of ["cat <<< 'git push'", 'cat <<< "git push"', "cat <<< x", "cat <<< 'git push' && echo ok"]) {
+		expect(containsGitPushCommand(command), `literal here-string must not block: ${JSON.stringify(command)}`).toBe(false);
+	}
+});
+
 it("guard skips word-start comments inside command substitutions without missing later commands", () => {
 	for (const command of [
 		"cat <<EOF\n$(true # )\ngit push origin main\n)\nEOF",

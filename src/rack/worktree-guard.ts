@@ -693,7 +693,15 @@ function splitShellSegments(command: string): SplitResult {
 			continue;
 		}
 
-		// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.; excludes `<<<` here-strings).
+		// Here-string redirection (`<<<`): consume the whole operator as ordinary text so the
+		// second `<` is not misread as a `<<` heredoc opener.
+		if (ch === "<" && next === "<" && command[i + 2] === "<") {
+			current += "<<<";
+			atWordStart = false;
+			i += 2;
+			continue;
+		}
+		// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.).
 		// Keep the operator and delimiter inside `current` so stdin-shell checks (`sh <<'EOF'`) still fail closed.
 		if (ch === "<" && next === "<" && command[i + 2] !== "<") {
 			const parsed = parseHeredocOperator(command, i);

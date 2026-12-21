@@ -10,7 +10,10 @@ import {
 	containsWorktreeDepInstallCommand,
 	containsWorktreeNodeModulesSymlinkCommand,
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+	WORKTREE_DEP_INSTALL_BLOCK_REASON,
 	WORKTREE_NODE_MODULES_SYMLINK_BLOCK_REASON,
+	WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON,
+	WORKTREE_STASH_BLOCK_REASON,
 } from "../../src/rack/worktree-guard.ts";
 
 const cleanupDirs: string[] = [];
@@ -1886,6 +1889,72 @@ describe("worktree-guard: fast-export/fast-import and tool output options", () =
 			expect(
 				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
 				`expected safe/local output-option command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
+describe("worktree-guard: here-string command substitutions", () => {
+	it("blocks guarded commands in here-string substitutions and later lines while allowing literals", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const isolatedOptions = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			'cat <<< "$(git stash)"',
+			"cat <<< x\ngit stash",
+			'cat <<< "$(pnpm install)"',
+			"cat <<< x\npnpm install",
+			`cat <<< "$(rm ${repo}/src/a.ts)"`,
+			`cat <<< x\ngit -C "${repo}" commit -am x`,
+			'cat <<< "$(git worktree add /tmp/wt -b x)"',
+			"cat <<< x\ngit worktree add /tmp/wt -b x",
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, isolatedOptions),
+				`expected here-string command block: ${command}`,
+			).toMatchObject({ block: true });
+		}
+		expect(containsGitStashCommand('cat <<< "$(git stash)"'), "stash substitution guard").toBe(true);
+		expect(containsWorktreeDepInstallCommand('cat <<< "$(pnpm install)"'), "dep-install substitution guard").toBe(true);
+		expect(
+			containsCrossWorktreeWriteCommand(`cat <<< "$(rm ${repo}/src/a.ts)"`, ownWt, repo),
+			"cross-worktree substitution guard",
+		).toBe(true);
+		expect(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: "cat <<< x\ngit stash" } }, ownWt, isolatedOptions),
+			"line-separated stash guard",
+		).toEqual({ block: true, reason: WORKTREE_STASH_BLOCK_REASON });
+		expect(
+			checkWorktreeToolCall({ toolName: "bash", input: { command: "cat <<< x\npnpm install" } }, ownWt, isolatedOptions),
+			"line-separated dep-install guard",
+		).toEqual({ block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON });
+		expect(
+			checkWorktreeToolCall(
+				{ toolName: "bash", input: { command: `cat <<< x\ngit -C "${repo}" commit -am x` } },
+				ownWt,
+				isolatedOptions,
+			),
+			"line-separated cross-worktree write guard",
+		).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+
+		const nonIsolatedOptions = { isolated: false, repoRoot: repo, role: "worker" as const };
+		for (const command of ['cat <<< "$(git worktree add /tmp/wt -b x)"', "cat <<< x\ngit worktree add /tmp/wt -b x"]) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, repo, nonIsolatedOptions),
+				`expected raw git worktree block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_RAW_GIT_WORKTREE_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"cat <<< 'git stash'",
+			'cat <<< "git stash"',
+			"cat <<< x",
+			"cat <<< x\necho done",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, isolatedOptions),
+				`expected literal here-string command allowed: ${command}`,
 			).toBeUndefined();
 		}
 	});

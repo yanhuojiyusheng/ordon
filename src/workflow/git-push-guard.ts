@@ -336,8 +336,16 @@ function scanShell(input: string): {
 			i = found.end - 1;
 			continue;
 		}
+		if (quote === 0 && ch === "<" && next === "<" && input[i + 2] === "<") {
+			// Here-string redirection (`<<<`): consume the whole operator as ordinary text so the
+			// second `<` is not misread as a `<<` heredoc opener.
+			current += "<<<";
+			atWordStart = false;
+			i += 2;
+			continue;
+		}
 		if (quote === 0 && ch === "<" && next === "<" && input[i + 2] !== "<") {
-			// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.; excludes `<<<` here-strings).
+			// POSIX heredoc redirection (`<<EOF`, `<<'EOF'`, `<<-EOF`, etc.).
 			// Keep the operator and delimiter inside `current` so stdin-shell checks (`sh <<'EOF'`) still fail closed.
 			const parsed = parseHeredocOperator(input, i);
 			if (parsed) {
