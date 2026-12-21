@@ -4096,7 +4096,7 @@ function devToolPathIsForeign(
 	repoRoot: string | undefined,
 	ownWorktreesDir: string | undefined,
 ): boolean {
-	return resolved === undefined || isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+	return resolved === undefined || resolved.trim() === "" || isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
 }
 
 function readDevToolOptionValue(
@@ -4114,6 +4114,35 @@ function readDevToolOptionValue(
 	const next = rest[index + 1];
 	if (next === undefined) return { resolved: undefined, consumed: false };
 	return { resolved: resolveWordText(raw?.[index + 1], next, ctx), consumed: true };
+}
+
+function readDevToolRequiredPathValue(
+	arg: string,
+	eq: number,
+	raw: readonly ShellWord[] | undefined,
+	rest: readonly string[],
+	index: number,
+	ctx: ShellVarContext | undefined,
+): { resolved: string | undefined; consumed: boolean } {
+	if (eq >= 0) {
+		const resolvedArg = resolveWordText(raw?.[index], arg, ctx);
+		return { resolved: resolvedArg === undefined ? undefined : resolvedArg.slice(eq + 1), consumed: false };
+	}
+	const next = rest[index + 1];
+	if (next === undefined || (next.startsWith("-") && next !== "-")) return { resolved: undefined, consumed: false };
+	return { resolved: resolveWordText(raw?.[index + 1], next, ctx), consumed: true };
+}
+
+function readAttachedDevToolShortPathValue(
+	arg: string,
+	raw: readonly ShellWord[] | undefined,
+	index: number,
+	ctx: ShellVarContext | undefined,
+): string | undefined {
+	const resolvedArg = resolveWordText(raw?.[index], arg, ctx);
+	if (resolvedArg === undefined) return undefined;
+	const trimmed = resolvedArg.slice(2);
+	return trimmed.startsWith("=") ? trimmed.slice(1) : trimmed;
 }
 
 const TSC_OUTPUT_OPTIONS = ["--outDir", "--outFile", "--tsBuildInfoFile", "--declarationDir"] as const;
@@ -4398,6 +4427,316 @@ function devToolMutatesForeignPath(
 		if (!fixMode) return false;
 		for (const idx of operandIndices) {
 			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "esbuild") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (name === "--outfile" || name === "--outdir" || name === "--metafile" || name === "--outbase") {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (isForeign(value.resolved)) return true;
+			}
+		}
+		return false;
+	}
+
+	if (cmd === "rollup") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (name === "-o" || name === "--file" || name === "-d" || name === "--dir") {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (isForeign(value.resolved)) return true;
+				continue;
+			}
+			if (name === "-c" || name === "--config") {
+				if (eq >= 0) {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (isForeign(value.resolved)) return true;
+				} else if (rest[i + 1] !== undefined && !rest[i + 1]!.startsWith("-")) {
+					const resolved = resolveWordText(raw?.[i + 1], rest[i + 1]!, ctx);
+					i += 1;
+					if (isForeign(resolved)) return true;
+				}
+				continue;
+			}
+			if (
+				eq < 0 &&
+				arg.length > 2 &&
+				!arg.startsWith("--") &&
+				(arg.startsWith("-o") || arg.startsWith("-d") || arg.startsWith("-c"))
+			) {
+				if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+			}
+		}
+		return false;
+	}
+
+	if (cmd === "webpack" || cmd === "webpack-cli") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (
+				name === "--output-path" ||
+				name === "--output-filename" ||
+				name === "--output" ||
+				name === "-o" ||
+				name === "--config" ||
+				name === "-c"
+			) {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (isForeign(value.resolved)) return true;
+				continue;
+			}
+			if (eq < 0 && arg.length > 2 && !arg.startsWith("--") && (arg.startsWith("-o") || arg.startsWith("-c"))) {
+				if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+			}
+		}
+		return false;
+	}
+
+	if (cmd === "swc") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (
+				name === "-o" ||
+				name === "--out-file" ||
+				name === "-d" ||
+				name === "--out-dir" ||
+				name === "-c" ||
+				name === "--config-file" ||
+				name === "--config" ||
+				name === "-C"
+			) {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (isForeign(value.resolved)) return true;
+				continue;
+			}
+			if (
+				eq < 0 &&
+				arg.length > 2 &&
+				!arg.startsWith("--") &&
+				(arg.startsWith("-o") || arg.startsWith("-d") || arg.startsWith("-c") || arg.startsWith("-C"))
+			) {
+				if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+			}
+		}
+		return false;
+	}
+
+	if (cmd === "babel") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (name === "-o" || name === "--out-file" || name === "-d" || name === "--out-dir") {
+				const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+				if (value.consumed) i += 1;
+				if (isForeign(value.resolved)) return true;
+				continue;
+			}
+			if (eq < 0 && arg.length > 2 && !arg.startsWith("--") && (arg.startsWith("-o") || arg.startsWith("-d"))) {
+				if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+			}
+		}
+		return false;
+	}
+
+	if (cmd === "stylelint") {
+		const optsWithValue = new Set([
+			"--config",
+			"-c",
+			"--config-basedir",
+			"--custom-formatter",
+			"--formatter",
+			"--ignore-pattern",
+			"--ignore-path",
+			"--stdin-filename",
+			"--max-warnings",
+			"--cache-strategy",
+		]);
+		let fixMode = false;
+		const operandIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (name === "--fix") fixMode = true;
+				if (name === "--output-file" || name === "-o" || name === "--cache-location") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+				if (eq < 0 && arg.length > 2 && !arg.startsWith("--") && arg.startsWith("-o")) {
+					if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+					continue;
+				}
+				if (optsWithValue.has(name) && eq < 0 && i + 1 < rest.length) i += 1;
+				continue;
+			}
+			operandIndices.push(i);
+		}
+		if (!fixMode) return false;
+		for (const idx of operandIndices) {
+			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "markdownlint") {
+		const optsWithValue = new Set(["--config", "-c", "--ignore", "-i", "--ignore-path", "--rules", "-r", "--rulesdir"]);
+		let fixMode = false;
+		const operandIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (name === "--fix") fixMode = true;
+				if (name === "--output" || name === "-o") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+				if (eq < 0 && arg.length > 2 && !arg.startsWith("--") && arg.startsWith("-o")) {
+					if (isForeign(readAttachedDevToolShortPathValue(arg, raw, i, ctx))) return true;
+					continue;
+				}
+				if (optsWithValue.has(name) && eq < 0 && i + 1 < rest.length) i += 1;
+				continue;
+			}
+			operandIndices.push(i);
+		}
+		if (!fixMode) return false;
+		for (const idx of operandIndices) {
+			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "vite") {
+		const optsWithValue = new Set([
+			"--root",
+			"-r",
+			"--base",
+			"--mode",
+			"-m",
+			"--host",
+			"-H",
+			"--port",
+			"-p",
+			"--filter",
+			"-f",
+			"--logLevel",
+			"-l",
+			"--outDir",
+			"--assetsDir",
+			"--sourcemap",
+			"--minify",
+			"--target",
+			"--configLoader",
+			"--app",
+			"--debug",
+			"-d",
+		]);
+		let subcommand: string | undefined;
+		let endOpts = false;
+		const outDirs: Array<string | undefined> = [];
+		const configs: Array<string | undefined> = [];
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (name === "--outDir") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					outDirs.push(value.resolved);
+					continue;
+				}
+				if (name === "--config" || name === "-c") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					configs.push(value.resolved);
+					continue;
+				}
+				if (eq < 0 && arg.length > 2 && !arg.startsWith("--") && arg.startsWith("-c")) {
+					configs.push(readAttachedDevToolShortPathValue(arg, raw, i, ctx));
+					continue;
+				}
+				if (optsWithValue.has(name) && eq < 0 && rest[i + 1] !== undefined && !rest[i + 1]!.startsWith("-")) i += 1;
+				continue;
+			}
+			if (subcommand === undefined) subcommand = arg;
+		}
+		if (subcommand === "build") {
+			for (const path of outDirs) if (isForeign(path)) return true;
+			for (const path of configs) if (isForeign(path)) return true;
 		}
 		return false;
 	}
