@@ -1377,3 +1377,30 @@ it("guard blocks executable sed/awk scripts while allowing passive text transfor
 	expect(bgResult.ok).toBe(false);
 	if (!bgResult.ok) expect(bgResult.reason).toContain("git push");
 });
+
+it("guard blocks git lfs push but not other git lfs subcommands or quoted literals", () => {
+	const blocked = [
+		"git lfs push origin main",
+		"git lfs push --all origin",
+		"git -C repo lfs push --all origin",
+		"git -- lfs push origin main",
+		"cd repo && git lfs push origin main",
+		"git lfs PUSH origin main",
+	];
+	for (const command of blocked) {
+		expect(containsGitPushCommand(command), `must block: ${command}`).toBe(true);
+	}
+	const safe = [
+		"git lfs pull",
+		"git lfs fetch origin",
+		"git lfs ls-files",
+		"git lfs status",
+		"git lfs env",
+		"git lfs install",
+		'echo "git lfs push"',
+		"git lfs-push origin main",
+	];
+	for (const command of safe) {
+		expect(containsGitPushCommand(command), `must not block: ${command}`).toBe(false);
+	}
+});

@@ -1300,6 +1300,14 @@ function isDynamicGitPayloadToken(token: string): boolean {
 	);
 }
 
+/** `git lfs push ...` uploads LFS objects to a remote; other `git lfs` subcommands are safe. */
+function gitLfsRunsGitPush(args: readonly string[]): boolean {
+	const command = args[0];
+	if (command === undefined) return false;
+	if (isDynamicGitPayloadToken(command)) return true;
+	return command.toLowerCase() === "push";
+}
+
 /** `git submodule [options] foreach <command>` runs `<command>` in a shell; inspect its payload only. */
 function gitSubmoduleRunsGitPush(args: readonly string[], commandDepth: number, aliasState?: GitAliasState): boolean {
 	let i = 0;
@@ -1530,6 +1538,7 @@ function gitTokensRunPush(
 	}
 	const subcommandLower = subcommand.toLowerCase();
 	if (subcommandLower === "push" || subcommandLower === "send-pack" || subcommandLower === "http-push") return true;
+	if (subcommandLower === "lfs") return gitLfsRunsGitPush(tokens.slice(i + 1));
 	if (subcommandLower === "config") {
 		applyGitConfigCommand(tokens.slice(i + 1), aliasState, commandDepth);
 		return false;
