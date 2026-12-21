@@ -84,6 +84,52 @@ it("parseReviewVerdict does not treat zero-failure or no-change controls as fail
 	expect(parseReviewVerdict("OK")).toBe("reviewed");
 });
 
+it("parseReviewVerdict classifies additional negative verdict phrasings", () => {
+	expect(parseReviewVerdict("Verdict: Not approved - the guard still leaks the lock")).toBe("changes_required");
+	expect(parseReviewVerdict("Needs fixes: null check missing on line 42")).toBe("changes_required");
+	expect(parseReviewVerdict("Not approved")).toBe("changes_required");
+	expect(parseReviewVerdict("Not accepted")).toBe("changes_required");
+	expect(parseReviewVerdict("Not ready: missing tests")).toBe("changes_required");
+	expect(parseReviewVerdict("Must fix: null check")).toBe("changes_required");
+	expect(parseReviewVerdict("Must be fixed")).toBe("changes_required");
+	expect(parseReviewVerdict("Must address: lock leak")).toBe("changes_required");
+	expect(parseReviewVerdict("Needs fix")).toBe("changes_required");
+	expect(parseReviewVerdict("Needs fixing: guard")).toBe("changes_required");
+	expect(parseReviewVerdict("Requires fixes: 2 items")).toBe("changes_required");
+	expect(parseReviewVerdict("Cannot accept: lock leak")).toBe("changes_required");
+	expect(parseReviewVerdict("Can't accept: lock leak")).toBe("changes_required");
+	expect(parseReviewVerdict("Blocked: waiting on upstream")).toBe("changes_required");
+	expect(parseReviewVerdict("\u672a\u6279\u51c6\uff1a\u4ecd\u6709\u7f3a\u9677")).toBe("changes_required");
+	expect(parseReviewVerdict("\u672a\u8ba4\u53ef")).toBe("changes_required");
+	expect(parseReviewVerdict("\u4e0d\u80fd\u63a5\u53d7\uff1a\u9501\u6cc4\u6f0f")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5fc5\u987b\u4fee\u590d\uff1a\u7a7a\u6307\u9488")).toBe("changes_required");
+});
+
+it("parseReviewVerdict downgrades failure-leading lines that report the issue is already fixed or passing", () => {
+	expect(parseReviewVerdict("\u5931\u8d25\u7528\u4f8b\u5df2\u5168\u90e8\u4fee\u590d\u5e76\u901a\u8fc7")).toBe("reviewed");
+	expect(parseReviewVerdict("Failing test fixed; all checks pass")).toBe("reviewed");
+	expect(parseReviewVerdict("Failed to reproduce on master; fix is correct")).toBe("reviewed");
+	expect(parseReviewVerdict("Failed: regression check; all checks pass")).toBe("reviewed");
+	expect(parseReviewVerdict("Failing test resolved")).toBe("reviewed");
+	expect(parseReviewVerdict("\u5931\u8d25\u5df2\u4fee\u590d")).toBe("reviewed");
+	expect(parseReviewVerdict("\u5931\u8d25\u5df2\u89e3\u51b3")).toBe("reviewed");
+	expect(parseReviewVerdict("\u5931\u8d25\u7528\u4f8b\u5df2\u901a\u8fc7")).toBe("reviewed");
+	expect(parseReviewVerdict("Failing: smoke suite")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: regression check")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a3 \u4e2a\u95ee\u9898")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: regression check; not fixed")).toBe("changes_required");
+	expect(parseReviewVerdict("Failed: regression check; tests did not pass")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u672a\u5168\u90e8\u4fee\u590d")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u9700\u8981\u4fee\u590d")).toBe("changes_required");
+});
+
+it("parseReviewVerdict keeps partial, questioned, and still-failing lines as changes_required", () => {
+	expect(parseReviewVerdict("Failed: 2 tests; partially fixed")).toBe("changes_required");
+	expect(parseReviewVerdict("Failing test fixed? No, still broken")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u5df2\u4fee\u590d? \u5426")).toBe("changes_required");
+	expect(parseReviewVerdict("\u5931\u8d25\uff1a\u90e8\u5206\u4fee\u590d\uff0c\u4ecd\u5931\u8d25")).toBe("changes_required");
+});
+
 it("parseReviewVerdict keeps Chinese verdict keywords and does not misclassify ordinary prose", () => {
 	expect(parseReviewVerdict("**\u9700\u4fee\u6539**")).toBe("changes_required");
 	expect(parseReviewVerdict("\u26a0\ufe0f \u5b58\u5728\u7f3a\u53e3\uff1a\u7f3a\u5c11\u6d4b\u8bd5")).toBe("gaps_found");

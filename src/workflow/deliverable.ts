@@ -101,11 +101,30 @@ function candidateVerdictText(rawLine: string): string {
 	return line;
 }
 
+/** Leading failure keyword that may be neutralized when the same line reports the failure was resolved. */
+const FAILURE_VERDICT_PREFIX_RE = /^(?:fail(?:ed|ing|ure)?(?![A-Za-z0-9])|失败)/i;
+/** Negated, partial, questioned, or still-failing recovery phrasing that must not count as "already fixed/passing". */
+const NEGATED_RECOVERY_RE =
+	/\b(?:not|never|isn't|wasn't|hasn't|haven't|didn't|has not|have not|did not)\b[^;,.!?]*(?:fixed|resolved|pass(?:ed)?)\b|(?:未|尚未|没有|未能)(?:全部|均|都)?(?:修复|解决|通过)|\b(?:partially|partly|half)[\s_-]+(?:fixed|resolved)\b|部分(?:已)?(?:修复|解决)|(?:fixed|resolved|已(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)\s*[?？]\s*(?:no|not|nope|false|否|没有|未|不)|\bstill\s+(?:broken|failing|fails?|missing|present|unresolved|unfixed)\b|仍(?:然)?(?:失败|有|存在|需|未|不)/i;
+/** Positive recovery phrasing on a failure-leading line (already fixed/resolved/passing). */
+const RESOLVED_FAILURE_RE =
+	/(?:\b(?:fixed|resolved)\b|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?\b|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)\b|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)\b|(?:已|全部已|均已|都已)(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)/i;
+
+/** Whether a failure-leading candidate line actually reports that the failure has been fixed or now passes. */
+function isResolvedFailureLine(candidate: string): boolean {
+	return FAILURE_VERDICT_PREFIX_RE.test(candidate) && !NEGATED_RECOVERY_RE.test(candidate) && RESOLVED_FAILURE_RE.test(candidate);
+}
+
 /** Classify a stripped candidate line into a canonical verdict, or `null` when it has no leading verdict keyword. */
 function classifyVerdictCandidate(candidate: string): ReviewVerdictStatus | null {
 	if (
-		/^(?:changes[\s_-]+(?:required|requested|needed)|needs[\s_-]+(?:changes|updates|work|revision)|requires[\s_-]+changes|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+accepted|fail(?:ed|ing|ure)?(?![A-Za-z0-9])(?![-_\s]*free\b)|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(candidate) ||
-		/^(?:需修改|需要修改|待修改|有修改|失败|未通过|未达标|不达标|不满足|存在问题|打回|不通过|拒绝|升级)/.test(candidate)
+		!isResolvedFailureLine(candidate) &&
+		(/^(?:changes[\s_-]+(?:required|requested|needed)|needs[\s_-]+(?:changes|updates|work|revision|fix(?:es|ing)?)|requires[\s_-]+(?:changes|fix(?:es|ing)?)|request(?:ed)?[\s_-]+changes|rejected|not[\s_-]+(?:accepted|approved|ready|passing)|must[\s_-]+(?:fix|address|be[\s_-]+(?:fixed|addressed|resolved))|can(?:not|['’]t)[\s_-]+(?:be[\s_-]+)?(?:accept(?:ed)?|approve(?:d)?)|fail(?:ed|ing|ure)?(?![A-Za-z0-9])(?![-_\s]*free\b)|blocked|escalat(?:e|ed|ing))(?![A-Za-z0-9])/i.test(
+			candidate,
+		) ||
+			/^(?:需修改|需要修改|待修改|有修改|需修复|需要修复|待修复|失败|未通过|未达标|不达标|不满足|未满足|存在问题|打回|不通过|拒绝|升级|未批准|未认可|不能接受|无法接受|必须修复|必须修改)/.test(
+				candidate,
+			))
 	) {
 		return "changes_required";
 	}
