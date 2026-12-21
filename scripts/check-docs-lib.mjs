@@ -541,7 +541,7 @@ export function toolSetDiff(codeTools, docTools) {
 
 /** Team-scoped state names that must never be hardcoded at the project-level `.pi/steward/` root. */
 const TEAM_SCOPED_STATE =
-	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/(agents|members|departments|boards|archive|logs|board\.md|map\.md|tasks\.json|team\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json|member-profiles\.json|pause-state\.json|boss-buffer\.json)(?![\w-])/g;
+	/(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/(agents|members|departments|boards|archive|logs|verification|board\.md|map\.md|tasks\.json|team\.json|workflows\.json|facts\.json|approval\.json|handover\.json|plan\.md|plan\.draft\.md|assigned-tasks\.json|member-profiles\.json|pause-state\.json|boss-buffer\.json)(?![\w-])/g;
 /** Concrete task directories: `.pi/steward/tasks/<id>/` (and the no-id `.pi/steward/tasks/` form). */
 const TEAM_SCOPED_TASKS = /(?<!teams\/<name>\/)(?<!teams\/default\/)\.pi\/steward\/tasks\/[\w.<>/-]*/g;
 /** Fragments that are legitimately project-level: the global crash log. */

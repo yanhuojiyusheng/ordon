@@ -489,6 +489,8 @@ describe("check:docs guards are fail-closed", () => {
 			"persists them to `.pi/steward/teams/<name>/logs/timeline.jsonl`",
 			"the default team keeps `.pi/steward/teams/default/approval.json`",
 			"the global crash log `~/.pi/steward/logs/crash.log` and the `.pi/steward/agents/boss.md` fallback stay legal",
+			"persists them to `.pi/steward/teams/<name>/workflows.json`",
+			"writes `.pi/steward/teams/<name>/verification/t-1.json`",
 		]) {
 			expect(
 				teamStatePathHits(line),
@@ -504,6 +506,11 @@ describe("check:docs guards are fail-closed", () => {
 			["manages `.pi/steward/approval.json`", "1: .pi/steward/approval.json"],
 			["stores `.pi/steward/tasks.json`", "1: .pi/steward/tasks.json"],
 			["reads `.pi/steward/team.json`", "1: .pi/steward/team.json"],
+			["persists `.pi/steward/workflows.json`", "1: .pi/steward/workflows.json"],
+			[
+				"writes `.pi/steward/verification/t-1.json`",
+				"1: .pi/steward/verification",
+			],
 			[
 				"archives under `.pi/steward/tasks/t-20261213-abc/`",
 				"1: .pi/steward/tasks/t-20261213-abc/",
