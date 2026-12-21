@@ -119,10 +119,31 @@ class PathPen {
 		this.canvas.setCell(pt.x, pt.y, glyph, style);
 	}
 
-	/** Write a short text without covering a card interior (`×3` badge, off-screen direction marker). */
-	text(x: number, y: number, text: string, style: CellStyle, maxW: number): void {
-		if (this.insideCard(x, y)) return;
-		this.canvas.drawText(x, y, text, style, maxW, true, this.ascii);
+	/** Whether a cell belongs to a card's bounding rectangle: interior, border or corner. */
+	private cardCell(x: number, y: number): boolean {
+		const inRect = (r: Rect) => r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+		return inRect(this.bossRect) || this.cardRects.some(inRect);
+	}
+
+	/** Whether a text cell is drawable: inside the frame and not covered by any card (interior, border or corner). */
+	private textCellFree(x: number, y: number): boolean {
+		if (!this.canvas.inBounds(x, y)) return false;
+		if (x <= 0 || x >= this.layout.width - 1 || y <= 0 || y >= this.layout.height - 1) return false;
+		return !this.cardCell(x, y);
+	}
+
+	/** Write a short text without covering any card cell (`×3` badge, off-screen direction marker); rejects the whole run when it cannot fit. */
+	text(x: number, y: number, text: string, style: CellStyle, maxW: number): boolean {
+		const naturalWidth = visibleWidth(text);
+		if (naturalWidth <= 0 || maxW <= 0) return false;
+		const limit = Math.min(maxW, naturalWidth);
+		if (naturalWidth > limit && limit < 2) return false;
+		const width = Math.min(limit, naturalWidth);
+		for (let col = x; col < x + width; col++) {
+			if (!this.textCellFree(col, y)) return false;
+		}
+		this.canvas.drawText(x, y, text, style, limit, true, this.ascii);
+		return true;
 	}
 }
 
@@ -210,13 +231,13 @@ export function drawMessageArrows(
 			const dir = headIdx === 0 ? directionOf(pts[0], pts[1]) : directionOf(pts[headIdx - 1], pts[headIdx]);
 			marks.push(() => {
 				pen.mark(pts[headIdx]!, arrowOf(dir), { ...bright, bold: true });
-				countBadge(pen, layout, pts[headIdx]!, arrow.count, bright);
+				countBadge(pen, pts[headIdx]!, arrow.count, bright);
 			});
 		} else if (arrow.phase === "arrive" || arrow.phase === "static") {
 			for (let i = 0; i < last; i++) pen.stroke(pts, i, ink.thin, bright);
 			marks.push(() => {
 				pen.mark(pts[last]!, arrowOf(route.entryDir), { ...bright, bold: true });
-				countBadge(pen, layout, pts[last]!, arrow.count, bright);
+				countBadge(pen, pts[last]!, arrow.count, bright);
 			});
 		} else {
 			for (let i = 0; i < last; i++) pen.stroke(pts, i, ink.dotted, faint);
@@ -228,10 +249,27 @@ export function drawMessageArrows(
 	for (const mark of marks) mark();
 }
 
-/** Merged count badge `×N`, pinned to the right of the flying head or arrival arrow (to the left when it does not fit). */
-function countBadge(pen: PathPen, layout: ViewLayout, at: GridPoint, count: number, style: CellStyle): void {
+/** Merged count badge `×N`, pinned near the flying head or arrival arrow in a free cell that never covers a card. */
+function countBadge(pen: PathPen, at: GridPoint, count: number, style: CellStyle): void {
 	if (count <= 1) return;
 	const badge = `×${count}`;
-	const bx = at.x + 2 + badge.length < layout.width - 1 ? at.x + 2 : Math.max(1, at.x - badge.length - 1);
-	pen.text(bx, at.y, badge, style, badge.length);
+	const width = visibleWidth(badge);
+	const right = at.x + 2;
+	const left = at.x - width - 1;
+	const centered = at.x - Math.floor(width / 2);
+	// Prefer the legacy right/left cells, then the rows just above/below the arrow: an arrival head sits on a card border,
+	// so the same row is usually covered by that card. Widen the search until a free run is found; if none exists the badge
+	// is omitted instead of overwriting a border/corner or spilling past the frame.
+	for (const dy of [0, -1, 1, -2, 2, -3, 3]) {
+		const y = at.y + dy;
+		for (const x of [right, left, centered]) {
+			if (pen.text(x, y, badge, style, width)) return;
+		}
+	}
+	for (let dy = -3; dy <= 3; dy += 1) {
+		const y = at.y + dy;
+		for (let dx = -8; dx <= 8; dx += 1) {
+			if (pen.text(at.x + dx, y, badge, style, width)) return;
+		}
+	}
 }
