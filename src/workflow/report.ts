@@ -174,16 +174,16 @@ const CLI_USER_SECRET_RE =
 	/(\b(?:curl|wget|scp|sftp|http|https)\b[^;&|\n]*?(?:[ \t]+(?:--proxy-user|--user)(?:[ \t]*=[ \t]*|[ \t]+)|[ \t]+(?:-u|-U)(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=]))))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `curl -b/--cookie` cookie payloads: redact only name=value payloads so a bare cookie-jar path stays readable. */
 const CURL_COOKIE_RE = /(\bcurl\b[^;&|\n]*?(?:\s-b|\s--cookie)(?:[ \t]*=[ \t]*|[ \t]+))("[^"\n]*"|'[^'\n]*'|[^\s"';|&]+)/g;
-/** `sshpass -p<password>` / `sshpass -p <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
-const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `sshpass -p<password>` / `sshpass -vp <password>`: scoped to sshpass on the same line, so a bare `-p` flag elsewhere is never touched. */
+const SSHPASS_PASSWORD_RE = /(\bsshpass\b[^;&|\n]*?[ \t]-[A-Za-z]*p(?:[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `mysql -p<password>` / `mysql -p'<password>'`: scoped to the mysql clients on the same line, so docker's `-p8080` (port) is never touched. */
 const MYSQL_PASSWORD_RE = /(\b(?:mysql|mysqldump|mariadb)[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"']+)/g;
-/** `zip -P <password>` / `unzip -P <password>`: scoped to zip/unzip so `scp -P 22` stays readable. */
-const ZIP_PASSWORD_RE = /(\b(?:zip|unzip)\b[^;&|\n]*?[ \t]-P(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `zip -P <password>` / `unzip -qP <password>`: scoped to zip/unzip so `scp -P 22` stays readable. */
+const ZIP_PASSWORD_RE = /(\b(?:zip|unzip)\b[^;&|\n]*?[ \t]-[A-Za-z]*P(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `7z a -p<password>` / `7za` / `7zr`: scoped to the 7z clients on the same line. */
 const SEVEN_ZIP_PASSWORD_RE = /(\b(?:7z|7za|7zr)\b[^;&|\n]*?[ \t]-p)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
-/** `ssh-keygen -N <passphrase>` / `-N<passphrase>`: scoped to ssh-keygen on the same line. */
-const SSH_KEYGEN_PASSPHRASE_RE = /(\bssh-keygen\b[^;&|\n]*?[ \t]-N(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
+/** `ssh-keygen -N <passphrase>` / `-qN<passphrase>`: scoped to ssh-keygen on the same line. */
+const SSH_KEYGEN_PASSPHRASE_RE = /(\bssh-keygen\b[^;&|\n]*?[ \t]-[A-Za-z]*N(?:[ \t]*=[ \t]*|[ \t]+|(?=[^\s=-])))(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `openssl -passin/-passout pass:<password>`: only inline `pass:` values; `file:`/`env:` sources stay readable. */
 const OPENSSL_PASS_SECRET_RE = /([ \t](?:-passin|-passout)(?:[ \t]*=[ \t]*|[ \t]+)pass:)(?:'[^'\n]*'|"[^"\n]*"|[^\s"';|&]+)/g;
 /** `curl --pass <password>` / `--pass=<password>`: scoped to curl on the same line. */

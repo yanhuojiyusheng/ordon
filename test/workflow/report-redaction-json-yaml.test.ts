@@ -620,6 +620,24 @@ describe("redactCommandSecrets CLI passphrase credentials", () => {
 		}
 	});
 
+	it("masks short option clusters for zip/unzip -P and ssh-keygen -N without false positives", () => {
+		const secret = "{{SECRET_clusterPw01}}";
+		expectCliRedaction(`ssh-keygen -qN ${secret} -t ed25519 -f k`, `ssh-keygen -qN ${marker} -t ed25519 -f k`, secret);
+		expectCliRedaction(`zip -qP ${secret} out.zip file`, `zip -qP ${marker} out.zip file`, secret);
+		expectCliRedaction(`unzip -qP ${secret} a.zip`, `unzip -qP ${marker} a.zip`, secret);
+		expectCliRedaction(`sshpass -vp ${secret} ssh host`, `sshpass -vp ${marker} ssh host`, secret);
+		for (const safe of [
+			"scp -P 22 a host:/b",
+			"zip -r out.zip dir",
+			"ssh-keygen -t ed25519 -f key",
+			"unzip -q a.zip",
+			"sshpass -P 22 ssh host",
+			"7z a -tzip out.zip file",
+		]) {
+			expect(redactCommandSecrets(safe)).toBe(safe);
+		}
+	});
+
 	it("masks openssl passin/passout pass: secrets while preserving file: and env: sources", () => {
 		const secret = "opensslPass42";
 		expectCliRedaction(`openssl req -passin pass:${secret} -key key.pem`, `openssl req -passin pass:${marker} -key key.pem`, secret);
