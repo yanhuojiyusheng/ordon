@@ -132,6 +132,29 @@ describe("check:docs strip-types import extraction stays statement-scoped", () =
 				expected: ["./named-type.js", "./type-alias.js"],
 			},
 			{
+				name: "default binding named type is a value import",
+				source:
+					'import type from "./type-default.js";\nimport type, { a } from "./type-default-named.js";\nimport type, * as ns from "./type-default-ns.js";\nimport { b } from "./after-default-type.js";\n',
+				expected: [
+					"./type-default.js",
+					"./type-default-named.js",
+					"./type-default-ns.js",
+					"./after-default-type.js",
+				],
+			},
+			{
+				name: "type-only default, namespace and named imports remain erased",
+				source:
+					'import type { A } from "./type-named.js";\nimport type * as N from "./type-namespace.js";\nimport type X from "./type-default-typeonly.js";\nimport type X, { type A } from "./type-default-named-typeonly.js";\nimport type X, { A } from "./type-default-named-mixed.js";\nimport type X, * as N from "./type-default-ns.js";\nimport type from from "./type-from-from.js";\nexport type { A } from "./type-export.js";\nexport type * as N from "./type-export-ns.js";\nexport type * from "./type-export-star.js";\n',
+				expected: [],
+			},
+			{
+				name: "comments and statement boundaries around type-only and default-type bindings",
+				source:
+					'/* lead */ import type from "./comment-lead.js";\nimport type /* c */ from "./comment-inline.js";\nconst x = 1; import type, { a } from "./stmt-default.js";\nimport type /* c */ X from "./type-comment.js";\n',
+				expected: ["./comment-lead.js", "./comment-inline.js", "./stmt-default.js"],
+			},
+			{
 				name: "same-line leading block comment before a value import/export is scanned",
 				source: '/* lead */ import { a } from "./a.js";\n/* lead2 */ export { b } from "./b.js";\n',
 				expected: ["./a.js", "./b.js"],

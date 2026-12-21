@@ -2068,6 +2068,27 @@ const nextNonSpace = (text, start) => {
 	while (i < text.length && /\s/.test(text[i])) i += 1;
 	return i;
 };
+/** Next token offset skipping whitespace and comments (comments may sit between `type`, a binding and `from`). */
+const nextCodeToken = (text, start) => {
+	let i = start;
+	while (i < text.length) {
+		const ch = text[i];
+		if (/\s/.test(ch)) {
+			i += 1;
+			continue;
+		}
+		if (ch === "/" && text[i + 1] === "/") {
+			i = skipLineComment(text, i + 2);
+			continue;
+		}
+		if (ch === "/" && text[i + 1] === "*") {
+			i = skipBlockComment(text, i + 2);
+			continue;
+		}
+		break;
+	}
+	return i;
+};
 /** Consume one static import/export statement clause; never crosses a `;`/newline into the next statement. */
 const parseStaticClause = (text, start, initialSpecifier) => {
 	let i = start;
@@ -2203,11 +2224,34 @@ const namedClauseIsTypeOnly = (text, braceStart) => {
 	return false;
 };
 const parseStaticStatement = (text, start, keyword) => {
-	let i = nextNonSpace(text, start + keyword.length);
+	let i = nextCodeToken(text, start + keyword.length);
 	let typeOnly = false;
 	if (text.startsWith("type", i) && !isIdentChar(text[i + 4])) {
-		typeOnly = true;
-		i = nextNonSpace(text, i + 4);
+		// `import type from "./m.js"` / `import type, { a } from "./m.js"` are value imports whose default binding is
+		// named `type`; only a `type` modifier followed by `{` / `*` / an identifier that is then followed by `from` is
+		// erased by the compiler. `export type` is type-only only for `{` / `*` (a type alias declaration is not a clause).
+		const afterType = nextCodeToken(text, i + 4);
+		const afterCh = text[afterType];
+		let isTypeModifier = afterCh === "{" || afterCh === "*";
+		if (!isTypeModifier && keyword === "import" && isIdentChar(afterCh)) {
+			let bindingEnd = afterType + 1;
+			while (bindingEnd < text.length && isIdentChar(text[bindingEnd])) bindingEnd += 1;
+			const bindingName = text.slice(afterType, bindingEnd);
+			const afterBinding = nextCodeToken(text, bindingEnd);
+			if (bindingName === "from") {
+				// `import type from "./m.js"` is a default value binding named `type` (the next token is a string);
+				// `import type from from "./m.js"` is a type-only default binding named `from`.
+				isTypeModifier = !(text[afterBinding] === '"' || text[afterBinding] === "'");
+			} else {
+				// Type-only default import: `import type X from` / `import type X, { ... } from`.
+				const nextIsFrom = text.startsWith("from", afterBinding) && !isIdentChar(text[afterBinding + 4]);
+				isTypeModifier = text[afterBinding] === "," || nextIsFrom;
+			}
+		}
+		if (isTypeModifier) {
+			typeOnly = true;
+			i = afterType;
+		}
 	}
 	if (keyword === "import") {
 		if (text[i] === '"' || text[i] === "'") {
