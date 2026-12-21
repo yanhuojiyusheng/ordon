@@ -24,6 +24,7 @@ import {
 import { readTaskLedger, type WorktreeClaim } from "../task-store.js";
 import type { UsageSnapshot } from "../task-usage.js";
 import { summarizeTaskProfileMetrics } from "./query.js";
+import { settleMemberPoolAfterTask } from "./execution.js";
 import { RowVanished, type MutateAssignedTasksFn } from "./shared.js";
 
 /** A Linux zombie process (Z/X) has finished running yet `kill(pid, 0)` still returns 0, so it is judged as exited. */
@@ -327,6 +328,10 @@ function reconcilePublishedRuns(
 				} else {
 					void release.catch(() => {});
 				}
+				// A temporary explorer/reviewer pool member returns early from `releaseTemporaryAfterTask` (pool lifecycle owns it):
+				// notify its pool exactly like the live auto-close paths so the deferred hold is marked and the sweep can
+				// auto-dissolve the pool/release the member now that the recovered row is gone.
+				if (!host.closing) settleMemberPoolAfterTask(host, closed.target);
 			}
 			if (!host.closing) {
 				// Workflow step tasks auto-close on delivery in the live path; recovery must notify the engine too, or a node that

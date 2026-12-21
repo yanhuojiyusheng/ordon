@@ -71,7 +71,7 @@ export function describeForeignDeliveries(items: readonly { taskId: string; vers
  * pool stays pending true and its members remain on the roster forever. Call only after the task row and pending job
  * are really gone, otherwise the sweep legitimately skips on its own open-task guard.
  */
-function settleMemberPoolAfterTask(host: RuntimeHost, target: string): void {
+export function settleMemberPoolAfterTask(host: RuntimeHost, target: string): void {
 	if (host.stopped || host.closing) return;
 	const poolName = host.reload().members[target]?.pool;
 	if (!poolName) return;
