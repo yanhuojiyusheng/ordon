@@ -355,6 +355,7 @@ export const PNPM_BOOL_OPTS: ReadonlySet<string> = new Set([
 	"--force",
 	"--progress",
 	"--no-progress",
+	"--prefer-workspace-packages",
 ]);
 
 export const NPM_BOOL_OPTS: ReadonlySet<string> = new Set([
@@ -431,6 +432,15 @@ export const NPM_BOOL_OPTS: ReadonlySet<string> = new Set([
 	"--no-git-tag-version",
 	"--no-optional",
 	"--no-workspaces-update",
+	"--install-links",
+	"--global-style",
+	"--prefer-dedupe",
+	"--bin-links",
+	"--legacy-bundling",
+	"--audit",
+	"--fund",
+	"--package-lock",
+	"--update-notifier",
 ]);
 
 export const YARN_BOOL_OPTS: ReadonlySet<string> = new Set([
@@ -515,6 +525,22 @@ export const BUN_BOOL_OPTS: ReadonlySet<string> = new Set([
 	"--trust",
 	"--only-missing",
 	"--use-manifest",
+	"--watch",
+	"--hot",
+	"--smol",
+	"--inspect",
+	"--check",
+	"--interactive",
+	"--no-clear-screen",
+	"--no-install",
+	"--workspaces",
+	"--parallel",
+	"--sequential",
+	"--no-exit-on-error",
+	"--cpu-prof",
+	"--cpu-prof-md",
+	"--heap-prof",
+	"--heap-prof-md",
 ]);
 
 export const COREPACK_OPTS_WITH_VALUE: ReadonlySet<string> = new Set(["--cache", "--install-directory", "--bin"]);
