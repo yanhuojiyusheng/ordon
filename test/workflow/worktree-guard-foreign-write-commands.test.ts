@@ -2544,3 +2544,93 @@ describe("worktree-guard: cross-worktree link creation", () => {
 		}
 	});
 });
+
+describe("worktree-guard: tool directory options and cpio extraction targets", () => {
+	it("blocks foreign tool cwd options and cpio foreign extraction/pass-through targets", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`make -C "${repo}" clean`,
+			`make --directory "${repo}" clean`,
+			`make --directory="${repo}" clean`,
+			`make -C"${repo}" clean`,
+			`make -C "$UNKNOWN" clean`,
+			`make -C "${repo}/src" clean`,
+			`pnpm -C "${repo}" run build`,
+			`pnpm --dir "${repo}" exec prettier -w src/a.ts`,
+			`pnpm --prefix "${repo}" test`,
+			`pnpm --dir="${repo}" test`,
+			`pnpm -C"${repo}" test`,
+			`pnpm -C "$UNKNOWN" test`,
+			`npm --prefix "${repo}" test`,
+			`npm --prefix="${repo}" test`,
+			`yarn --cwd "${repo}" build`,
+			`yarn --cwd="${repo}" build`,
+			`bun --cwd "${repo}" run build`,
+			`cargo build --manifest-path "${repo}/Cargo.toml"`,
+			`cargo --manifest-path="${repo}/Cargo.toml" build`,
+			`cargo build --manifest-path "$UNKNOWN"`,
+			`cmake -S . -B "${repo}/build"`,
+			`cmake -B "${repo}/build"`,
+			`cmake -S "${repo}" -B build`,
+			`ninja -C "${repo}"`,
+			`ninja -C"${repo}"`,
+			`meson -C "${repo}" compile`,
+			`pip --target "${repo}/py" install pkg`,
+			`cpio -idmv --directory="${repo}" < /tmp/x.cpio`,
+			`cpio -idmv --directory "${repo}" < /tmp/x.cpio`,
+			`cpio -idmv -D"${repo}" < /tmp/x.cpio`,
+			`cpio -idmv -D "${repo}" < /tmp/x.cpio`,
+			`cpio -pdm -D "${repo}" < /tmp/x.cpio`,
+			`cpio -idmv --directory="$UNKNOWN" < /tmp/x.cpio`,
+			`cpio -idmv -D "$UNKNOWN" < /tmp/x.cpio`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected tool directory/cpio foreign-write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+	});
+
+	it("allows own-worktree tool directory options, read-only make modes, and cpio stdout/own extraction", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const allowed = [
+			`make -C "${ownWt}" clean`,
+			`make -C "${ownWt}/src" clean`,
+			`make -C . clean`,
+			`make --directory="${ownWt}" clean`,
+			`make -C "${repo}" -n`,
+			`make -C "${repo}" --dry-run`,
+			`make -C "${repo}" -q`,
+			`make -C . -n`,
+			`pnpm -C . test`,
+			`pnpm -C "${ownWt}" test`,
+			`pnpm --dir "${ownWt}" exec prettier -w src/a.ts`,
+			`pnpm --dir="${ownWt}" test`,
+			`pnpm -C"${ownWt}" test`,
+			`npm --prefix "${ownWt}" test`,
+			`yarn --cwd "${ownWt}" build`,
+			`bun --cwd "${ownWt}" run build`,
+			`cargo --manifest-path ./Cargo.toml build`,
+			`cargo build --manifest-path "${ownWt}/Cargo.toml"`,
+			`cmake -B build`,
+			`cmake -S . -B build`,
+			`cmake -S . -B "${ownWt}/build"`,
+			`ninja -C "${ownWt}"`,
+			`meson -C "${ownWt}" compile`,
+			`cpio -idmv`,
+			`cpio -idmv --directory="${ownWt}" < /tmp/x.cpio`,
+			`cpio -idmv -D"${ownWt}" < /tmp/x.cpio`,
+			`cpio -o < /tmp/x.cpio`,
+			`cpio -t < /tmp/x.cpio`,
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected own-worktree or read-only tool/cpio command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

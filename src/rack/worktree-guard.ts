@@ -5786,6 +5786,15 @@ function tokensMutateForeignFiles(
 			)
 		);
 	}
+	if (cmd === "cpio") {
+		if (hasUnresolvedOptionWord(rest, raw, ctx)) return true;
+		const parsed = parseCpioArgs(resolvedRest);
+		if (parsed.missingDirValue) return true;
+		if (parsed.listOnly || (parsed.createMode && !parsed.extractMode && !parsed.passThrough)) return false;
+		return parsed.dirTargets.some((dir) =>
+			isForeignRepoPath(dir, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
+		);
+	}
 	if (cmd === "dd") {
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -7292,6 +7301,86 @@ function parseUnzipArgs(rest: string[]): { listOnly: boolean; dirTargets: string
 	return { listOnly: readOnly, dirTargets };
 }
 
+interface ParsedCpioArgs {
+	listOnly: boolean;
+	createMode: boolean;
+	extractMode: boolean;
+	passThrough: boolean;
+	dirTargets: string[];
+	missingDirValue: boolean;
+}
+
+/** Parse cpio modes and `--directory`/`-D` targets enough to catch extraction/pass-through writes to foreign directories. */
+function parseCpioArgs(rest: readonly string[]): ParsedCpioArgs {
+	let listOnly = false;
+	let createMode = false;
+	let extractMode = false;
+	let passThrough = false;
+	let missingDirValue = false;
+	const dirTargets: string[] = [];
+	let endOpts = false;
+	const addDirTarget = (value: string | undefined): void => {
+		if (value === undefined || value === "") {
+			missingDirValue = true;
+			return;
+		}
+		dirTargets.push(value);
+	};
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (matchLongOptionPrefixName(name, "--directory", 4)) {
+				if (eq >= 0) addDirTarget(arg.slice(eq + 1));
+				else {
+					const next = rest[i + 1];
+					if (next === undefined || next.startsWith("-")) missingDirValue = true;
+					else {
+						dirTargets.push(next);
+						i += 1;
+					}
+				}
+			} else if (matchLongOptionPrefixName(name, "--list", 4)) listOnly = true;
+			else if (matchLongOptionPrefixName(name, "--create", 4)) createMode = true;
+			else if (matchLongOptionPrefixName(name, "--extract", 4)) extractMode = true;
+			else if (matchLongOptionPrefixName(name, "--pass-through", 4)) passThrough = true;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "i") extractMode = true;
+			else if (opt === "o") createMode = true;
+			else if (opt === "p") passThrough = true;
+			else if (opt === "t") listOnly = true;
+			else if (opt === "D") {
+				const attached = arg.slice(j + 1);
+				if (attached) addDirTarget(attached.startsWith("=") ? attached.slice(1) : attached);
+				else {
+					const next = rest[i + 1];
+					if (next === undefined || next.startsWith("-")) missingDirValue = true;
+					else {
+						dirTargets.push(next);
+						i += 1;
+					}
+				}
+				break;
+			} else if (CPIO_SHORT_OPTIONS_WITH_VALUE.has(opt)) {
+				if (j === arg.length - 1) i += 1;
+				break;
+			}
+		}
+	}
+	return { listOnly, createMode, extractMode, passThrough, dirTargets, missingDirValue };
+}
+
 const FD_DANGEROUS_LONG_OPTIONS = ["--exec", "--exec-batch"] as const;
 const RG_DANGEROUS_LONG_OPTIONS = ["--pre", "--pre-glob", "--hostname-bin"] as const;
 
@@ -8274,6 +8363,248 @@ function builtinUsesDangerousArraySubscript(
 	return false;
 }
 
+const MAKE_SHORT_OPTIONS_WITH_VALUE = new Set(["C", "f", "I", "o", "W"]);
+const CPIO_SHORT_OPTIONS_WITH_VALUE = new Set(["E", "H", "I", "O", "F", "R", "M"]);
+
+type ToolDirectoryOptionKind = "dir" | "manifest";
+
+interface ToolDirectoryOptionSpec {
+	long: ReadonlyArray<{ canonical: string; minPrefixLength: number; kind: ToolDirectoryOptionKind }>;
+	short: ReadonlyMap<string, ToolDirectoryOptionKind>;
+	shortOptionsWithValue?: ReadonlySet<string>;
+}
+
+function toolDirectoryOptionSpec(cmd: string): ToolDirectoryOptionSpec | undefined {
+	const name = commandBasename(cmd);
+	if (name === "make" || name === "gmake") {
+		return {
+			long: [{ canonical: "--directory", minPrefixLength: 4, kind: "dir" }],
+			short: new Map([["C", "dir"]]),
+			shortOptionsWithValue: MAKE_SHORT_OPTIONS_WITH_VALUE,
+		};
+	}
+	if (PNPM_BINARIES.has(name)) {
+		return {
+			long: [
+				{ canonical: "--dir", minPrefixLength: 4, kind: "dir" },
+				{ canonical: "--directory", minPrefixLength: 4, kind: "dir" },
+				{ canonical: "--prefix", minPrefixLength: 5, kind: "dir" },
+			],
+			short: new Map([["C", "dir"]]),
+			shortOptionsWithValue: new Set(["C"]),
+		};
+	}
+	if (NPM_BINARIES.has(name)) {
+		return {
+			long: [{ canonical: "--prefix", minPrefixLength: 5, kind: "dir" }],
+			short: new Map([["C", "dir"]]),
+			shortOptionsWithValue: new Set(["C"]),
+		};
+	}
+	if (YARN_BINARIES.has(name)) {
+		return { long: [{ canonical: "--cwd", minPrefixLength: 4, kind: "dir" }], short: new Map() };
+	}
+	if (BUN_BINARIES.has(name)) {
+		return { long: [{ canonical: "--cwd", minPrefixLength: 4, kind: "dir" }], short: new Map() };
+	}
+	if (name === "cargo") {
+		return {
+			long: [{ canonical: "--manifest-path", minPrefixLength: 4, kind: "manifest" }],
+			short: new Map(),
+		};
+	}
+	if (name === "cmake") {
+		return {
+			long: [{ canonical: "--build", minPrefixLength: 4, kind: "dir" }],
+			short: new Map([
+				["B", "dir"],
+				["S", "dir"],
+			]),
+			shortOptionsWithValue: new Set(["B", "S", "C", "D", "U", "G", "T", "A", "P"]),
+		};
+	}
+	if (name === "ninja") {
+		return {
+			long: [{ canonical: "--directory", minPrefixLength: 4, kind: "dir" }],
+			short: new Map([["C", "dir"]]),
+			shortOptionsWithValue: new Set(["C", "f"]),
+		};
+	}
+	if (name === "meson") {
+		return {
+			long: [{ canonical: "--directory", minPrefixLength: 4, kind: "dir" }],
+			short: new Map([["C", "dir"]]),
+			shortOptionsWithValue: new Set(["C"]),
+		};
+	}
+	if (name === "pip" || name === "pip3" || /^pip3\.\d+$/.test(name)) {
+		return {
+			long: [{ canonical: "--target", minPrefixLength: 4, kind: "dir" }],
+			short: new Map([["t", "dir"]]),
+			shortOptionsWithValue: new Set(["t", "r", "c", "e", "i", "f"]),
+		};
+	}
+	return undefined;
+}
+
+function matchToolShortDirectoryOption(
+	arg: string,
+	spec: ToolDirectoryOptionSpec,
+): { matched: boolean; kind?: ToolDirectoryOptionKind; attached?: string } {
+	if (!arg.startsWith("-") || arg.startsWith("--") || arg === "-") return { matched: false };
+	for (let i = 1; i < arg.length; i++) {
+		const ch = arg[i]!;
+		const kind = spec.short.get(ch);
+		if (kind) {
+			const attached = arg.slice(i + 1);
+			return attached ? { matched: true, kind, attached } : { matched: true, kind };
+		}
+		if (spec.shortOptionsWithValue?.has(ch)) return { matched: false };
+	}
+	return { matched: false };
+}
+
+function rawTokenCouldBeToolDirectoryOption(arg: string, spec: ToolDirectoryOptionSpec): boolean {
+	if (!arg.startsWith("-") || arg === "-") return false;
+	if (arg.startsWith("--")) {
+		const eq = arg.indexOf("=");
+		const name = eq >= 0 ? arg.slice(0, eq) : arg;
+		return spec.long.some((option) => matchLongOptionPrefixName(name, option.canonical, option.minPrefixLength));
+	}
+	return matchToolShortDirectoryOption(arg, spec).matched;
+}
+
+function resolveToolDirectoryEffectiveCwd(
+	cmd: string,
+	rest: readonly string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+): string | undefined {
+	const spec = toolDirectoryOptionSpec(cmd);
+	if (!spec || currentCwd === CWD_UNKNOWN) return undefined;
+	const applyValue = (value: string | undefined, kind: ToolDirectoryOptionKind): string => {
+		if (value === undefined) return CWD_UNKNOWN;
+		const trimmed = value.trim();
+		if (!trimmed || trimmed.startsWith("~") || /[$`*?]/.test(trimmed) || trimmed.includes("[")) return CWD_UNKNOWN;
+		const absPath = isAbsolute(trimmed) ? trimmed : resolve(currentCwd, trimmed);
+		const targetDir = kind === "manifest" ? dirname(absPath) : absPath;
+		if (isForeignRepoPath(targetDir, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return CWD_UNKNOWN;
+		const roots = [resolveWorktreeMainRoot(baseCwd), repoRoot ? canonicalExistingPath(repoRoot.trim()) : undefined]
+			.filter((root): root is string => Boolean(root && root.trim()))
+			.map((root) => canonicalExistingPath(root).replace(/\\/g, "/").replace(/\/+$/, ""));
+		if (roots.length > 0) {
+			const normalized = canonicalExistingPath(targetDir).replace(/\\/g, "/").replace(/\/+$/, "");
+			if (!roots.some((root) => normalized === root || normalized.startsWith(`${root}/`))) return CWD_UNKNOWN;
+		}
+		return targetDir;
+	};
+	let effective: string | undefined;
+	let endOpts = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		const resolvedArg = arg ? resolveWordText(raw?.[i], arg, ctx) : undefined;
+		if (!resolvedArg) {
+			if (arg && raw?.[i]?.expanded && rawTokenCouldBeToolDirectoryOption(arg, spec)) return CWD_UNKNOWN;
+			continue;
+		}
+		if (!endOpts && resolvedArg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (resolvedArg.startsWith("--")) {
+			const eq = resolvedArg.indexOf("=");
+			const name = eq >= 0 ? resolvedArg.slice(0, eq) : resolvedArg;
+			const option = spec.long.find((candidate) =>
+				matchLongOptionPrefixName(name, candidate.canonical, candidate.minPrefixLength),
+			);
+			if (!option) continue;
+			if (eq >= 0) {
+				effective = applyValue(resolvedArg.slice(eq + 1), option.kind);
+				if (effective === CWD_UNKNOWN) return effective;
+				continue;
+			}
+			const next = rest[i + 1];
+			if (next === undefined || next.startsWith("-")) return CWD_UNKNOWN;
+			const resolvedValue = resolveWordText(raw?.[i + 1], next, ctx);
+			i += 1;
+			if (resolvedValue === undefined) return CWD_UNKNOWN;
+			effective = applyValue(resolvedValue, option.kind);
+			if (effective === CWD_UNKNOWN) return effective;
+			continue;
+		}
+		if (!resolvedArg.startsWith("-") || resolvedArg === "-") continue;
+		const shortOption = matchToolShortDirectoryOption(resolvedArg, spec);
+		if (!shortOption.matched || !shortOption.kind) continue;
+		if (shortOption.attached !== undefined) {
+			const attached = shortOption.attached.startsWith("=")
+				? shortOption.attached.slice(1)
+				: shortOption.attached;
+			effective = applyValue(attached, shortOption.kind);
+			if (effective === CWD_UNKNOWN) return effective;
+			continue;
+		}
+		const next = rest[i + 1];
+		if (next === undefined || next.startsWith("-")) return CWD_UNKNOWN;
+		const resolvedValue = resolveWordText(raw?.[i + 1], next, ctx);
+		i += 1;
+		if (resolvedValue === undefined) return CWD_UNKNOWN;
+		effective = applyValue(resolvedValue, shortOption.kind);
+		if (effective === CWD_UNKNOWN) return effective;
+	}
+	return effective;
+}
+
+function makeIsReadOnly(rest: readonly string[]): boolean {
+	const readOnlyLong = ["--dry-run", "--just-print", "--recon", "--question", "--help", "--version"];
+	const valueLong = [
+		"--directory",
+		"--file",
+		"--makefile",
+		"--include-dir",
+		"--old-file",
+		"--assume-old",
+		"--what-if",
+		"--new-file",
+		"--assume-new",
+	];
+	let endOpts = false;
+	let readOnly = false;
+	for (let i = 0; i < rest.length; i++) {
+		const arg = rest[i]!;
+		if (!arg) continue;
+		if (!endOpts && arg === "--") {
+			endOpts = true;
+			continue;
+		}
+		if (endOpts) continue;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			if (readOnlyLong.some((option) => matchLongOptionPrefixName(name, option, 4))) readOnly = true;
+			if (eq < 0 && valueLong.some((option) => matchLongOptionPrefixName(name, option, 4))) i += 1;
+			continue;
+		}
+		if (!arg.startsWith("-") || arg === "-") continue;
+		for (let j = 1; j < arg.length; j++) {
+			const opt = arg[j]!;
+			if (opt === "n" || opt === "q" || opt === "h" || opt === "v") {
+				readOnly = true;
+				continue;
+			}
+			if (MAKE_SHORT_OPTIONS_WITH_VALUE.has(opt)) {
+				if (j === arg.length - 1) i += 1;
+				break;
+			}
+		}
+	}
+	return readOnly;
+}
+
 function isForeignCwdReadOnlyCmd(
 	cmd: string,
 	rest: string[],
@@ -8282,6 +8613,7 @@ function isForeignCwdReadOnlyCmd(
 ): boolean {
 	if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return false;
 	if (cmd === "printf") return !printfAssignsDangerousVar(rest, raw, ctx);
+	if (cmd === "make" || cmd === "gmake") return makeIsReadOnly(rest);
 	if (cmd === "less" || cmd === "more") {
 		return !lessMoreUsesUnsafePlusArgument(rest) && parseLessMoreLogTargets(rest).length === 0;
 	}
@@ -8335,6 +8667,11 @@ function isForeignCwdReadOnlyCmd(
 		return parsed.listOnly && parsed.commandPrograms.length === 0;
 	}
 	if (cmd === "unzip") return parseUnzipArgs(rest).listOnly;
+	if (cmd === "cpio") {
+		const parsed = parseCpioArgs(rest);
+		if (parsed.missingDirValue) return false;
+		return parsed.listOnly || (parsed.createMode && !parsed.extractMode && !parsed.passThrough);
+	}
 	if (cmd === "find") return !rest.some((a) => FIND_WRITE_ACTIONS.has(a));
 	return false;
 }
@@ -8437,7 +8774,7 @@ function containsCrossWorktreeWriteCommandWithContext(
 		depth,
 		(cmd, rest, env, cwd, raw, segment, headExpanded, ctx, expandedHead) => {
 			const segmentEnv = mergePrefixEnv(initialEnv, env);
-			const effectiveCwd = cwd ?? baseCwd;
+			let effectiveCwd = cwd ?? baseCwd;
 			let effectiveCmd = cmd;
 			let effectiveRest = rest;
 			let effectiveRaw = raw;
@@ -8474,6 +8811,17 @@ function containsCrossWorktreeWriteCommandWithContext(
 			) {
 				return true;
 			}
+			const toolDirectoryCwd = resolveToolDirectoryEffectiveCwd(
+				effectiveCmd,
+				effectiveRest,
+				effectiveRaw,
+				ctx,
+				effectiveCwd,
+				baseCwd,
+				repoRoot,
+				ownWorktreesDir,
+			);
+			if (toolDirectoryCwd !== undefined) effectiveCwd = toolDirectoryCwd;
 			if (effectiveCwd === CWD_UNKNOWN) {
 				if (hasUnknownCwdWriteRedirect(segment, effectiveRest, effectiveRaw, ctx)) return true;
 				if (effectiveCmd === "git" || effectiveCmd === "git.exe") {
