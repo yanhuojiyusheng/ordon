@@ -38,6 +38,7 @@ import { appendTaskHistory } from "../task-history.js";
 import { readTasks } from "../task-journal.js";
 import type { UnifiedTaskRecord } from "../task-store.js";
 import { inspectWorktreeValidity, type WorktreeRecord } from "../worktree.js";
+import { scheduleTemporaryDepartmentReleaseSweep } from "./temporary-release.js";
 
 /** Member identities actually resolved by this stop: `name` + the generation at the moment before the stop. */
 export interface StoppedTargetIdentity {
@@ -629,6 +630,9 @@ export async function fireForHost(
 	});
 	let rebindNames: string[] = [];
 	let beforeBindings = new Map<string, string>();
+	// Temporary departments that lose their manager by this firing: their staff carry the departure marker, but no
+	// event fires until some task/bg_task/worktree settles, so schedule the release sweep for the live session.
+	const temporaryVacated: string[] = [];
 	const out = await stopMemberWorkForHost(host, unique, (stopped, assigned, targets) => {
 		let fired: Member[] = [];
 		let vacated: Array<{ name: string; manager: string }> = [];
@@ -647,6 +651,11 @@ export async function fireForHost(
 				.map(({ name, manager }) => ({ name, manager }));
 			const temporaryDepartments = new Set(
 				disk.departments.filter((dept) => dept.temporary === true).map((dept) => dept.name),
+			);
+			temporaryVacated.splice(
+				0,
+				temporaryVacated.length,
+				...vacated.map((dept) => dept.name).filter((name) => temporaryDepartments.has(name)),
 			);
 			fired = fireMembers(disk, host.paths, unique);
 			for (const member of fired) {
@@ -715,7 +724,10 @@ export async function fireForHost(
 			].join("\n"),
 		};
 	}).catch((error: Error) => ({ ok: false, message: error.message }));
-	if (out.ok) await hooks.refreshSubordinateBindings(rebindNames);
+	if (out.ok) {
+		scheduleTemporaryDepartmentReleaseSweep(host, actor, temporaryVacated);
+		await hooks.refreshSubordinateBindings(rebindNames);
+	}
 	return out;
 }
 

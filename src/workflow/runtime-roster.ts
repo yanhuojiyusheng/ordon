@@ -80,6 +80,7 @@ import {
 	autoReleaseTemporaryMemberForHost,
 	clearAutoReleasePendingForHost,
 	releaseTemporaryAfterTaskForHost,
+	scheduleTemporaryDepartmentReleaseSweep,
 	sweepDeferredTemporaryReleasesForHost,
 	type TemporaryReleaseHooks,
 } from "./roster/temporary-release.js";
@@ -1102,6 +1103,9 @@ export class RosterController {
 			let targetManager = "";
 			const moved: string[] = [];
 			const vacatedManagers: Array<{ department: string; manager: string }> = [];
+			// Temporary departments that lose their manager by this move: schedule the release sweep for the live session
+			// (no other event would otherwise resolve the vacancy/staff departure markers).
+			const vacatedTempDepartments = new Set<string>();
 			const transferredToNew: Array<{
 				taskId: string;
 				target: string;
@@ -1158,12 +1162,18 @@ export class RosterController {
 						if (toDirect) {
 							if (!curDept) continue;
 							moveMemberToDirect(disk, member);
-							if (wasDeptHead) vacatedManagers.push({ department: curDept, manager: member.name });
+							if (wasDeptHead) {
+								vacatedManagers.push({ department: curDept, manager: member.name });
+								if (prevDeptRec?.temporary === true) vacatedTempDepartments.add(curDept);
+							}
 							moved.push(member.name);
 						} else if (targetDept) {
 							if (curDept === targetDept.name) continue;
 							moveInto(disk, targetDept, member, member.role === "manager" ? "worker" : undefined);
-							if (wasDeptHead) vacatedManagers.push({ department: curDept, manager: member.name });
+							if (wasDeptHead) {
+								vacatedManagers.push({ department: curDept, manager: member.name });
+								if (prevDeptRec?.temporary === true) vacatedTempDepartments.add(curDept);
+							}
 							moved.push(member.name);
 						}
 					}
@@ -1236,6 +1246,9 @@ export class RosterController {
 			);
 			if (actor !== "boss") this.host.markBossExternalStateChange();
 			this.host.onChange();
+			if (vacatedTempDepartments.size > 0) {
+				scheduleTemporaryDepartmentReleaseSweep(this.host, actor, [...vacatedTempDepartments]);
+			}
 			const who = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join(", ");
 			const whoZh = moved.map((n) => `${this.host.codenameOf(n)}(${n})`).join("、");
 			const dest = targetName ? `department "${targetName}"` : "boss direct";

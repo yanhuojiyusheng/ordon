@@ -802,6 +802,26 @@ export async function releaseTemporaryAfterTaskForHost(
 	return { released: false };
 }
 
+/**
+ * Schedule a deferred release sweep for temporary departments that just lost their manager through a fire or a member
+ * move. The sweep runs on the next macrotask instead of synchronously so the caller can still appoint or hire a
+ * replacement manager in the vacancy window, while a live session resolves an orphan department/staff hold without
+ * waiting for an unrelated sweep or a restart. Failures are swallowed (the startup sweep remains the fallback).
+ */
+export function scheduleTemporaryDepartmentReleaseSweep(
+	host: RuntimeHost,
+	actor: string,
+	departments: readonly string[],
+): void {
+	const names = [...new Set(departments.filter(Boolean))];
+	if (names.length === 0) return;
+	const timer = setTimeout(() => {
+		if (host.stopped || host.closing || host.isPaused) return;
+		void host.sweepDeferredTemporaryReleases({ actor, departments: names }).catch(() => []);
+	}, 0);
+	timer.unref?.();
+}
+
 /** Re-check all held or manager-departure-marked temporary departments and deferred members after a worktree settles or a `bg_task` finishes. */
 export async function sweepDeferredTemporaryReleasesForHost(
 	host: RuntimeHost,
