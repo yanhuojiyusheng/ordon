@@ -3146,7 +3146,19 @@ export class StewardRuntime {
 		try {
 			notes = await this.roster.sweepDeferredTemporaryReleases({ actor });
 		} catch {
-			return [];
+			notes = [];
+		}
+		// Temporary pools hold their own deferred marker (`autoReleasePending`), so the same retry sweep must also drain them
+		// (startup, resume, worktree settlement, and bg_task completion all funnel through this helper).
+		try {
+			const { dissolved } = await sweepTemporaryPoolsForHost(this.host, this.poolSchedulerHooks());
+			for (const poolName of dissolved) {
+				notes.push(
+					`[temp released] Temporary pool "${poolName}" auto-dissolved (deliverables, archives, and history preserved).`,
+				);
+			}
+		} catch {
+			// Best-effort pool sweep; a failure must not block the department/member sweep result.
 		}
 		if (announce && notes.length > 0 && !this.closing && !this.stopped && !this.paused) {
 			this.announceToBoss(notes.join("\n"), false, {
