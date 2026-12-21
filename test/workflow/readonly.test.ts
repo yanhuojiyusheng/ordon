@@ -122,3 +122,32 @@ it("rejects printf -v variable assignments while allowing plain printf", () => {
 		expect(isReadOnlyCommand(command), command).toBe(true);
 	}
 });
+
+it("blocks bash array-subscript arithmetic builtins that can execute single-quoted substitutions", () => {
+	for (const command of [
+		"[[ -f src/a.ts ]]",
+		"read -r line",
+		"export FOO=bar",
+		"local x=1",
+		"unset FOO",
+		"let i=i+1",
+	]) {
+		expect(isReadOnlyCommand(command), `must allow safe builtin: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"let 'a[$(id>/tmp/steward-pwn)]'",
+		"[[ -v 'a[$(id>/tmp/steward-pwn)]' ]]",
+		"read 'a[$(id>/tmp/steward-pwn)]' </dev/null",
+		"unset -v 'a[$(id>/tmp/steward-pwn)]'",
+		"declare 'a[$(id>/tmp/steward-pwn)]'",
+		"typeset 'a[$(id>/tmp/steward-pwn)]'",
+		"local 'a[$(id>/tmp/steward-pwn)]'",
+		"readonly 'a[$(id>/tmp/steward-pwn)]'",
+		"export 'a[$(id>/tmp/steward-pwn)]'",
+		"let 'a[$(git${IFS}push${IFS}origin${IFS}HEAD:main)]'",
+		"let 'a[$(git${IFS}stash)]'",
+		"let 'a[$(pnpm${IFS}install)]'",
+	]) {
+		expect(isReadOnlyCommand(command), command).toBe(false);
+	}
+});

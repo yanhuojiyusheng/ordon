@@ -30,6 +30,7 @@ const READ_ONLY_COMMANDS = new Set([
 	"grep", "rg", "ag", "fd", "find", "which", "whereis", "type",
 	"git",
 	"echo", "printf", "date", "whoami", "uname", "printenv",
+	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
 	"pnpm", "npm", "yarn", "tsc", "jq", "yq",
 ]);
 
@@ -312,6 +313,21 @@ function printfUsesVarOption(args: readonly string[]): boolean {
 		if (hasShortFlag(arg, "v")) return true;
 	}
 	return false;
+}
+
+/*
+ * Bash builtins that evaluate array subscripts as arithmetic can run command substitutions inside single-quoted arguments
+ * (`let 'a[$(id)]'`, `[[ -v 'a[$(id)]' ]]`). Treat any subscript-looking argument carrying a command substitution marker as
+ * dangerous; plain arguments such as `let i=i+1` and `read -r line` stay untouched.
+ */
+const ARRAY_SUBSCRIPT_BUILTINS = new Set([
+	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
+]);
+
+function builtinUsesDangerousArraySubscript(cmd: string, args: readonly string[]): boolean {
+	if (cmd === "printf") return printfUsesVarOption(args);
+	if (!ARRAY_SUBSCRIPT_BUILTINS.has(cmd)) return false;
+	return args.some((arg) => arg.includes("[") && /[\$`]/.test(arg));
 }
 
 /* The canonical `sort` long options that write files or run programs. */
@@ -600,13 +616,13 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 	if (words.length === 0) return true;
  // Support prefixes like `sudo`/`nohup`? No: commands carrying a prefix or a path qualifier are not let through.
 	const cmd = words[0]!.toLowerCase();
-	if (!cmd || !/^[a-z0-9_.:+-]+$/.test(cmd)) return false;
+	if (!cmd || (cmd !== "[[" && !/^[a-z0-9_.:+-]+$/.test(cmd))) return false;
 	if (WRITE_COMMANDS.has(cmd)) return false;
 	const args = words.slice(1);
+	if (builtinUsesDangerousArraySubscript(cmd, args)) return false;
  // Letting `sed` / `awk` through would mean letting through arbitrary file writes and command execution (`sed w out`, `sed 1e cmd`,
  // `awk system()`): audits broke through this gate with exactly those three, so the whole category is refused.
 	if (cmd === "sed" || cmd === "awk") return false;
-	if (cmd === "printf" && printfUsesVarOption(args)) return false;
  // These "query tools" all have switches that can execute commands or write files, so each is named and closed (all arguments are already unquoted/unescaped):
 	// - `find`：`-delete` / `-exec*` / `-ok*` / `-fprint*` / `-fls` / `-fprintf`
  // - `fd`: `-x` / `-X` (including attached short clusters) / `--exec` / `--exec-batch`

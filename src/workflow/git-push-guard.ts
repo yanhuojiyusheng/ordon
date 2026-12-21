@@ -919,6 +919,41 @@ function printfAssignsDangerousGitVar(args: readonly string[]): boolean {
 	return false;
 }
 
+const ARRAY_SUBSCRIPT_BUILTINS = new Set([
+	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
+]);
+
+function arraySubscriptArgLooksDangerous(rawToken: string): boolean {
+	if (!rawToken) return false;
+	const token = stripVarMarks(rawToken);
+	if (!token.includes("[")) return false;
+	if (isDynamicToken(rawToken) || /[\u0001-\u0003]/.test(rawToken)) return true;
+	return /[\$`]/.test(token);
+}
+
+/** Bash array-subscript arithmetic can execute single-quoted command substitutions (`let 'a[$(id)]'`); fail closed. */
+function builtinUsesDangerousArraySubscript(tokens: readonly string[], start = 0): boolean {
+	const head = tokens[start];
+	if (head === undefined) return false;
+	const command = commandBasename(stripVarMarks(head));
+	if (command === "printf") return printfAssignsDangerousGitVar(tokens.slice(start + 1));
+	if (!ARRAY_SUBSCRIPT_BUILTINS.has(command)) return false;
+	return tokens.slice(start + 1).some((token) => arraySubscriptArgLooksDangerous(token));
+}
+
+function tokensUseDangerousArraySubscript(tokens: readonly string[]): boolean {
+	let index = 0;
+	while (index < tokens.length) {
+		const token = tokens[index]!;
+		if (SHELL_KEYWORDS.has(token) || parseEnvAssignment(token)) {
+			index += 1;
+			continue;
+		}
+		break;
+	}
+	return builtinUsesDangerousArraySubscript(tokens, index);
+}
+
 function parseEnvAssignment(token: string): ParsedEnvAssignment | undefined {
 	const match = /^([A-Za-z_][A-Za-z0-9_]*)=([\s\S]*)$/.exec(stripVarMarks(token));
 	if (!match) return undefined;
@@ -1690,6 +1725,7 @@ function tokensRunGitPush(
 		skipAssignmentsAndKeywords();
 		const token = tokens[i];
 		if (token === undefined) return false;
+		if (builtinUsesDangerousArraySubscript(tokens, i)) return true;
 		if (token.includes(XARGS_UNKNOWN_MARK) || token.includes(PROCESS_SUBSTITUTION_MARK)) return true;
 		const wrapper = commandBasename(token);
 		if (wrapper === "env") {
@@ -2218,6 +2254,7 @@ function commandContainsGitPush(input: string, depth = 0, inheritedGitEnv?: GitE
 			return true;
 		}
 		const tokens = tokenizeSegment(restored[index]!);
+		if (tokensUseDangerousArraySubscript(tokens)) return true;
 		if (applyInheritedGitEnvSegment(tokens, segmentEnv)) continue;
 		if (tokensRunGitPush(tokens, pipedSegments[index] === true, depth, true, segmentEnv, state)) return true;
 	}

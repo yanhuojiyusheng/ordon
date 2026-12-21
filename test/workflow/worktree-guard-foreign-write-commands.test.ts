@@ -3,7 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkWorktreeToolCall, WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON } from "../../src/rack/worktree-guard.ts";
+import {
+	checkWorktreeToolCall,
+	containsGitStashCommand,
+	containsWorktreeDepInstallCommand,
+	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
+} from "../../src/rack/worktree-guard.ts";
 
 const cleanupDirs: string[] = [];
 
@@ -1410,6 +1415,47 @@ describe("worktree-guard: printf -v arithmetic-subscript bypass", () => {
 			expect(
 				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
 				`expected safe printf allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});
+
+describe("worktree-guard: bash array-subscript arithmetic bypass", () => {
+	it("blocks dangerous array-subscript builtins while allowing safe builtins", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`let 'a[$(id>${repo}/pwn)]'`,
+			`[[ -v 'a[$(id>${repo}/pwn)]' ]]`,
+			`read 'a[$(id>${repo}/pwn)]' </dev/null`,
+			`unset -v 'a[$(id>${repo}/pwn)]'`,
+			`declare 'a[$(id>${repo}/pwn)]'`,
+			`typeset 'a[$(id>${repo}/pwn)]'`,
+			`local 'a[$(id>${repo}/pwn)]'`,
+			`readonly 'a[$(id>${repo}/pwn)]'`,
+			`export 'a[$(id>${repo}/pwn)]'`,
+			`test -v 'a[$(id>${repo}/pwn)]'`,
+			"let 'a[$(git${IFS}push${IFS}origin${IFS}HEAD:main)]'",
+			"let 'a[$(git${IFS}stash)]'",
+			"let 'a[$(pnpm${IFS}install)]'",
+		];
+		for (const command of blocked) {
+			const result = checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options);
+			expect(result?.block, `expected array-subscript block: ${command}`).toBe(true);
+			expect(result?.reason, `expected cross-worktree guard reason for: ${command}`).toBe(WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON);
+			expect(containsGitStashCommand(command, 0, ownWt), `expected stash guard path to fail closed: ${command}`).toBe(true);
+			expect(containsWorktreeDepInstallCommand(command), `expected dependency-install guard path to fail closed: ${command}`).toBe(true);
+		}
+		for (const command of [
+			"[[ -f src/a.ts ]]",
+			"read -r line",
+			"export FOO=bar",
+			"unset FOO",
+			"let i=i+1",
+		]) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected safe builtin allowed: ${command}`,
 			).toBeUndefined();
 		}
 	});

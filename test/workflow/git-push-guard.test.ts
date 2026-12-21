@@ -1293,3 +1293,32 @@ it("guard blocks dangerous printf -v variable names and GIT_* assignments", () =
 		expect(containsGitPushCommand(command), `must allow printf: ${command}`).toBe(false);
 	}
 });
+
+it("guard blocks bash array-subscript arithmetic builtins while allowing safe builtins", () => {
+	for (const command of [
+		"let 'a[$(id>/tmp/steward-pwn)]'",
+		"[[ -v 'a[$(id>/tmp/steward-pwn)]' ]]",
+		"read 'a[$(id>/tmp/steward-pwn)]' </dev/null",
+		"unset -v 'a[$(id>/tmp/steward-pwn)]'",
+		"declare 'a[$(id>/tmp/steward-pwn)]'",
+		"typeset 'a[$(id>/tmp/steward-pwn)]'",
+		"local 'a[$(id>/tmp/steward-pwn)]'",
+		"readonly 'a[$(id>/tmp/steward-pwn)]'",
+		"export 'a[$(id>/tmp/steward-pwn)]'",
+		"test -v 'a[$(id>/tmp/steward-pwn)]'",
+		"let 'a[$(git${IFS}push${IFS}origin${IFS}HEAD:main)]'",
+		"let 'a[$(git${IFS}stash)]'",
+		"let 'a[$(pnpm${IFS}install)]'",
+	]) {
+		expect(containsGitPushCommand(command), `must block array subscript: ${command}`).toBe(true);
+	}
+	for (const command of [
+		"[[ -f src/a.ts ]]",
+		"read -r line",
+		"export FOO=bar",
+		"unset FOO",
+		"let i=i+1",
+	]) {
+		expect(containsGitPushCommand(command), `must allow safe builtin: ${command}`).toBe(false);
+	}
+});

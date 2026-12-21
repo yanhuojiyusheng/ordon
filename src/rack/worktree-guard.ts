@@ -2320,7 +2320,8 @@ export function containsGitStashCommand(command: string, depth = 0, cwd?: string
 	return inspectShellCommand(
 		command,
 		depth,
-		(cmd, rest, env, cwd, raw, _segment, headExpanded) => {
+		(cmd, rest, env, cwd, raw, _segment, headExpanded, ctx) => {
+			if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
 			if (headExpanded && [cmd, ...rest].some((word) => word === "stash")) return true;
 			if (tokensInvokeGitStash(cmd, rest, cwd, 0, env, raw)) return true;
 			if (tokensRunDynamicScript(cmd, rest)) return true;
@@ -2358,7 +2359,8 @@ export function containsWorktreeDepInstallCommand(command: string, depth = 0): b
 	if (!command || depth > 4) return false;
 	// No substring pre-gate: quotes/escapes can split the binary name itself (`p'n'pm`, `pn'pm'`), and a raw gate would miss it
 	// before the tokenizer (which merges those fragments) gets a chance to run.
-	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded) => {
+	return inspectShellCommand(command, depth, (cmd, rest, _env, _cwd, raw, _segment, headExpanded, ctx) => {
+		if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
 		if (headExpanded && expandedHeadLooksLikePkgInstall(cmd, rest)) return true;
 		if (tokensInvokePkgInstall(cmd, rest, 0, raw)) return true;
 		if (tokensRunDynamicScript(cmd, rest)) return true;
@@ -3261,6 +3263,7 @@ function tokensMutateForeignFiles(
 	ctx?: ShellVarContext,
 	depth = 0,
 ): boolean {
+	if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return true;
 	if (segment) {
 		for (const target of extractUnquotedOutputRedirectTargets(segment)) {
 			if (
@@ -6322,12 +6325,46 @@ function printfAssignsDangerousVar(
 	return false;
 }
 
+const ARRAY_SUBSCRIPT_BUILTINS = new Set([
+	"let", "[[", "test", "read", "unset", "declare", "typeset", "local", "readonly", "export",
+]);
+
+function arraySubscriptArgLooksDangerous(
+	rawWord: ShellWord | undefined,
+	fallback: string,
+	ctx: ShellVarContext | undefined,
+): boolean {
+	const resolved = resolveWordText(rawWord, fallback, ctx);
+	const dynamic = Boolean(rawWord?.expanded || (rawWord?.expansions?.length ?? 0) > 0 || resolved === undefined);
+	for (const candidate of [fallback, rawWord?.text ?? "", resolved]) {
+		if (!candidate || !candidate.includes("[")) continue;
+		if (dynamic || candidate.includes("$") || candidate.includes("`") || candidate.includes(UNRESOLVED_PATH)) return true;
+	}
+	return false;
+}
+
+/** Bash array-subscript arithmetic can execute single-quoted command substitutions (`let 'a[$(id)]'`); fail closed. */
+function builtinUsesDangerousArraySubscript(
+	cmd: string,
+	rest: readonly string[],
+	raw?: readonly ShellWord[],
+	ctx?: ShellVarContext,
+): boolean {
+	if (cmd === "printf") return printfAssignsDangerousVar(rest, raw, ctx);
+	if (!ARRAY_SUBSCRIPT_BUILTINS.has(cmd)) return false;
+	for (let i = 0; i < rest.length; i++) {
+		if (arraySubscriptArgLooksDangerous(raw?.[i], rest[i] ?? "", ctx)) return true;
+	}
+	return false;
+}
+
 function isForeignCwdReadOnlyCmd(
 	cmd: string,
 	rest: string[],
 	raw?: readonly ShellWord[],
 	ctx?: ShellVarContext,
 ): boolean {
+	if (builtinUsesDangerousArraySubscript(cmd, rest, raw, ctx)) return false;
 	if (cmd === "printf") return !printfAssignsDangerousVar(rest, raw, ctx);
 	if (cmd === "less" || cmd === "more") return parseLessMoreLogTargets(rest).length === 0;
 	if (cmd === "sort") {
@@ -7155,11 +7192,11 @@ export function checkWorktreeToolCall(
 	}
 	const targetsWorktree = isolated || (options.isolated !== false && STEWARD_WORKTREE_PATH.test(command));
 	if (!targetsWorktree) return undefined;
-	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
-	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
 	if (isolated && containsCrossWorktreeWriteCommand(command, cwd, options.repoRoot, 0, options.ownWorktreesDir)) {
 		return { block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON };
 	}
+	if (containsGitStashCommand(command, 0, cwd)) return { block: true, reason: WORKTREE_STASH_BLOCK_REASON };
+	if (containsWorktreeDepInstallCommand(command)) return { block: true, reason: WORKTREE_DEP_INSTALL_BLOCK_REASON };
 	return undefined;
 }
 
