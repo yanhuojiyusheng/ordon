@@ -2623,15 +2623,9 @@ function gitAliasLookup(
 /** Script binaries whose script can execute another shell command (`sed 'e git stash' f`, `printf … | sed e`). */
 const SED_SCRIPT_BINARIES = new Set(["sed", "gsed", "ed", "ex", "red"]);
 
-/** A sed script command that hands its text to the shell: a standalone `e` command (optionally with an address). */
-const SED_EXEC_COMMAND = /^[ \t]*(?:(?:[0-9]+|\$)(?:,(?:[0-9]+|\$))?)?[ \t]*e(?:[ \t]|;|$)/;
-
-/** One sed script word split on command separators; any segment that is an `e` command executes shell text. */
+/** Whether any sed command in the script executes shell text (`e` command or `s///e` flag). */
 function sedScriptRunsCommandText(script: string): boolean {
-	for (const part of script.split(/[;\n]/)) {
-		if (SED_EXEC_COMMAND.test(part)) return true;
-	}
-	return false;
+	return parseSedScript(script).runsShellCommand;
 }
 
 /**
@@ -2642,30 +2636,9 @@ function sedScriptRunsCommandText(script: string): boolean {
 function tokensRunDynamicScript(cmd: string, rest: string[]): boolean {
 	if (!SED_SCRIPT_BINARIES.has(cmd)) return false;
 	if (cmd !== "sed" && cmd !== "gsed") return true;
-	let sawExpression = false;
-	for (let i = 0; i < rest.length; i++) {
-		const word = rest[i]!;
-		if (!word) continue;
-		if (word === "-f" || word === "--file" || (word.startsWith("-f") && word.length > 2)) return true;
-		if (word === "-e" || word === "--expression") {
-			// `;`/`\n` inside one word are sed command separators; the tokenizer keeps the script as a single word.
-			const script = rest[i + 1];
-			i++;
-			if (script && sedScriptRunsCommandText(script)) return true;
-			sawExpression = true;
-			continue;
-		}
-		if (word.startsWith("-e") && word.length > 2) {
-			if (sedScriptRunsCommandText(word.slice(2))) return true;
-			sawExpression = true;
-			continue;
-		}
-		if (word.startsWith("-")) continue; // -i, -n, -E, -r …
-		// The first positional operand is the script itself unless `-e`/`-f` already supplied one.
-		if (!sawExpression && sedScriptRunsCommandText(word)) return true;
-		return false;
-	}
-	return false;
+	const parsed = parseSedPerlArgs("sed", rest);
+	if (parsed.programFromFile) return true;
+	return parsed.scripts.some((script) => sedScriptRunsCommandText(script.text));
 }
 
 function tokensInvokeGitStash(
@@ -4609,7 +4582,9 @@ function tokensMutateForeignFiles(
 				);
 				if (resolvedScript === undefined) return true;
 				const scriptText = resolvedScript.slice(script.prefixLength);
-				for (const target of sedScriptWriteTargets(scriptText)) {
+				const analysis = parseSedScript(scriptText);
+				if (analysis.runsShellCommand) return true;
+				for (const target of analysis.writeTargets) {
 					if (
 						isForeignRepoPath(
 							target,
@@ -4877,10 +4852,12 @@ function parseSedPerlArgs(
 	operands: string[];
 	operandIndices: number[];
 	programProvided: boolean;
+	programFromFile: boolean;
 	scripts: SedScriptSource[];
 } {
 	let inPlace = false;
 	let programProvided = false;
+	let programFromFile = false;
 	let endOpts = false;
 	const operands: string[] = [];
 	const operandIndices: number[] = [];
@@ -4922,6 +4899,7 @@ function parseSedPerlArgs(
 			}
 			if (cmd === "sed" && (arg === "--file" || arg.startsWith("--file="))) {
 				programProvided = true;
+				programFromFile = true;
 				if (arg === "--file" && i + 1 < rest.length) i += 1;
 				continue;
 			}
@@ -4955,6 +4933,7 @@ function parseSedPerlArgs(
 			if (takesArg) {
 				if (opt === "e" || opt === "E" || (cmd === "sed" && opt === "f"))
 					programProvided = true;
+				if (cmd === "sed" && opt === "f") programFromFile = true;
 				if (cmd === "sed" && opt === "e") {
 					const attached = arg.slice(j + 1);
 					if (attached) {
@@ -4986,7 +4965,7 @@ function parseSedPerlArgs(
 	if (cmd === "sed" && !programProvided && operands.length > 0) {
 		scripts.push({ text: operands[0]!, index: operandIndices[0]!, prefixLength: 0 });
 	}
-	return { inPlace, operands, operandIndices, programProvided, scripts };
+	return { inPlace, operands, operandIndices, programProvided, programFromFile, scripts };
 }
 
 function skipSedDelimited(script: string, start: number, delim: string): number {
@@ -5018,9 +4997,37 @@ function skipSedAddress(script: string, start: number): number {
 	return start;
 }
 
-/** Extract filenames written by sed `w`/`W` commands, including `s///w file` flags. */
-function sedScriptWriteTargets(script: string): string[] {
+/** Parse `s///` flags; `e`/`E` execute shell text, while `w [file]` writes to a target file. */
+function parseSedSubstitutionFlags(flagsRaw: string): { runsShellCommand: boolean; writeTargets: string[] } {
+	const flags = flagsRaw.trim();
+	let flagPart = flags;
+	let targetText = "";
+	const writeIndex = flags.indexOf("w");
+	if (writeIndex >= 0) {
+		const afterWrite = flags.slice(writeIndex + 1);
+		const compact = afterWrite.trimStart();
+		const separatedByWhitespace = compact.length < afterWrite.length;
+		if (compact && (!/^[gpiImMeEw]+$/.test(compact) || separatedByWhitespace)) {
+			targetText = compact.trim();
+			flagPart = flags.slice(0, writeIndex + 1);
+		}
+	}
+	let runsShellCommand = false;
+	for (const ch of flagPart) {
+		if (ch === "e" || ch === "E") runsShellCommand = true;
+	}
+	return { runsShellCommand, writeTargets: targetText ? [targetText] : [] };
+}
+
+interface SedScriptAnalysis {
+	writeTargets: string[];
+	runsShellCommand: boolean;
+}
+
+/** Parse sed script commands once for both write targets (`w`/`W`, `s///w`) and shell execution (`e` command, `s///e`). */
+function parseSedScript(script: string): SedScriptAnalysis {
 	const targets: string[] = [];
+	let runsShellCommand = false;
 	let i = 0;
 	const skipSpaces = () => {
 		while (i < script.length && (script[i] === " " || script[i] === "\t")) i += 1;
@@ -5077,6 +5084,12 @@ function sedScriptWriteTargets(script: string): string[] {
 		}
 		if (i >= script.length) break;
 		const command = script[i]!;
+		if (command === "e") {
+			runsShellCommand = true;
+			i += 1;
+			skipToSeparator();
+			continue;
+		}
 		if (command === "w" || command === "W") {
 			i += 1;
 			const start = i;
@@ -5096,12 +5109,9 @@ function sedScriptWriteTargets(script: string): string[] {
 			i = pos;
 			const flagsStart = i;
 			skipToSeparator();
-			const flags = script.slice(flagsStart, i);
-			const writeFlag = flags.indexOf("w");
-			if (writeFlag >= 0) {
-				const target = flags.slice(writeFlag + 1).trim();
-				if (target) targets.push(target);
-			}
+			const substitution = parseSedSubstitutionFlags(script.slice(flagsStart, i));
+			if (substitution.runsShellCommand) runsShellCommand = true;
+			for (const target of substitution.writeTargets) targets.push(target);
 			continue;
 		}
 		if (command === "y") {
@@ -5127,7 +5137,7 @@ function sedScriptWriteTargets(script: string): string[] {
 		i += 1;
 		skipToSeparator();
 	}
-	return targets;
+	return { writeTargets: targets, runsShellCommand };
 }
 
 interface ResolvedOptionTarget {
@@ -7230,7 +7240,10 @@ function isForeignCwdReadOnlyCmd(
 		const parsed = parseSedPerlArgs("sed", rest);
 		return (
 			!parsed.inPlace &&
-			parsed.scripts.every((script) => sedScriptWriteTargets(script.text).length === 0)
+			parsed.scripts.every((script) => {
+				const analysis = parseSedScript(script.text);
+				return !analysis.runsShellCommand && analysis.writeTargets.length === 0;
+			})
 		);
 	}
 	if (cmd === "tar") {

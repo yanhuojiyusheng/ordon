@@ -770,6 +770,10 @@ it("worktree guard tokenizer: sed/ed `e` scripts and stdin redirects hand over t
 		"sed 'e git stash' f",
 		"sed -n '1e git stash -q' f",
 		"sed 'e pnpm install' f",
+		"sed 's/.*/git stash/e' f",
+		"sed 's/a/b/we' f",
+		"sed 's/a/b/E' f",
+		"sed 's/a/b/gpwe' f",
 		"printf 'git stash' | sed e",
 		"printf 'pnpm install' | gsed -e 'e'",
 		"printf 'e git stash' | ed",
@@ -778,7 +782,14 @@ it("worktree guard tokenizer: sed/ed `e` scripts and stdin redirects hand over t
 	]) {
 		expect(containsGitStashCommand(cmd), `a dynamic sed/ed script must fail closed: ${cmd}`).toBe(true);
 	}
-	for (const cmd of ["sed 'e pnpm install' f", "printf 'pnpm install' | sed e", "printf 'e pnpm install' | ed"]) {
+	for (const cmd of [
+		"sed 'e pnpm install' f",
+		"sed 's/.*/pnpm install/e' f",
+		"sed 's/.*/pnpm install/we' f",
+		"sed 's/.*/pnpm install/gpwe' f",
+		"printf 'pnpm install' | sed e",
+		"printf 'e pnpm install' | ed",
+	]) {
 		expect(containsWorktreeDepInstallCommand(cmd), `the install guard must fail closed too: ${cmd}`).toBe(true);
 	}
 
@@ -794,10 +805,21 @@ it("worktree guard tokenizer: sed/ed `e` scripts and stdin redirects hand over t
 	}
 
 	// An ordinary sed script, a bare/`-l` shell and a script operand never run shell text.
-	for (const cmd of ["sed -i 's/one/two/' f", "sed -n 'p' f", "grep -l git f", "bash -l", "bash -cl bash", "sh run.sh < input"]) {
+	for (const cmd of [
+		"sed -i 's/one/two/' f",
+		"sed -n 'p' f",
+		"sed 's/a/b/' f",
+		"sed -n '1,5p' f",
+		"sed 's/a/b/w out.txt' f",
+		"grep -l git f",
+		"bash -l",
+		"bash -cl bash",
+		"sh run.sh < input",
+	]) {
 		expect(containsGitStashCommand(cmd), `a static command stays allowed: ${cmd}`).toBe(false);
 	}
 	expect(containsWorktreeDepInstallCommand("sed -i 's/one/two/' f"), "an ordinary in-place sed stays allowed").toBe(false);
+	expect(containsWorktreeDepInstallCommand("sed 's/a/b/w out.txt' f"), "a local sed write stays allowed").toBe(false);
 });
 
 it("worktree guard tokenizer: value-taking shell options and glued redirections keep the stdin form unknown", () => {
