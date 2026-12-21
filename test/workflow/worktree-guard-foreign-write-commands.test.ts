@@ -2101,3 +2101,93 @@ describe("worktree-guard: backslash-newline continuations cannot bypass write gu
 		).toBeUndefined();
 	});
 });
+
+describe("worktree-guard: dev tool output and write options", () => {
+	it("blocks foreign output/write targets for PASSIVE_HEADS dev tools while allowing read-only and own-worktree invocations", () => {
+		const { repo, ownWt } = createWorktreeFixture();
+		const options = { isolated: true, repoRoot: repo, role: "worker" as const };
+		const blocked = [
+			`tsc --outDir "${repo}/dist" "${repo}/src/a.ts"`,
+			`tsc --outDir="${repo}/dist" "${repo}/src/a.ts"`,
+			`tsc --outD "${repo}/dist" "${repo}/src/a.ts"`,
+			`tsc --outFile "${repo}/out.js" "${repo}/src/a.ts"`,
+			`tsc --outFile="${repo}/out.js" "${repo}/src/a.ts"`,
+			`tsc --tsBuildInfoFile "${repo}/t.tsbuildinfo" "${repo}/src/a.ts"`,
+			`tsc --declarationDir "${repo}/types" "${repo}/src/a.ts"`,
+			`tsc --declarationD "${repo}/types" "${repo}/src/a.ts"`,
+			`tsc -p "${repo}/tsconfig.json"`,
+			`tsc --project "${repo}/tsconfig.json"`,
+			`tsc --proj "${repo}/tsconfig.json"`,
+			`tsc "${repo}/src/a.ts"`,
+			`tsc --outDir "$UNKNOWN" src/a.ts`,
+			`X="${repo}/dist"; tsc --outDir "$X" src/a.ts`,
+			`tsgo --outDir "${repo}/dist" "${repo}/src/a.ts"`,
+			`biome format --write "${repo}/src/a.ts"`,
+			`biome check --write "${repo}/src/a.ts"`,
+			`biome lint --apply "${repo}/src/a.ts"`,
+			`biome format --fix "${repo}/src/a.ts"`,
+			`biome format --write-safe "${repo}/src/a.ts"`,
+			`biome init "${repo}/biome.json"`,
+			`vitest run --outputFile "${repo}/x.json"`,
+			`vitest run --outputFile="${repo}/x.json"`,
+			`vitest run --outputFile.json "${repo}/x.json"`,
+			`vitest run --coverage.reportsDirectory "${repo}/cov"`,
+			`jest --outputFile "${repo}/x.json"`,
+			`jest --coverageDirectory "${repo}/cov"`,
+			`eslint -o "${repo}/out.json" "${repo}/src/a.ts"`,
+			`eslint -o"${repo}/out.json" "${repo}/src/a.ts"`,
+			`eslint --output-file "${repo}/out.json" "${repo}/src/a.ts"`,
+			`eslint --output-file="${repo}/out.json" "${repo}/src/a.ts"`,
+			`eslint --fix "${repo}/src/a.ts"`,
+			`prettier --write "${repo}/src/a.ts"`,
+			`prettier -w "${repo}/src/a.ts"`,
+			`oxlint --fix "${repo}/src/a.ts"`,
+			`oxlint --fix-suggestions "${repo}/src/a.ts"`,
+			`oxlint --fix-dangerously "${repo}/src/a.ts"`,
+		];
+		for (const command of blocked) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected dev-tool foreign write block: ${command}`,
+			).toEqual({ block: true, reason: WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON });
+		}
+
+		const allowed = [
+			"tsc --noEmit",
+			"tsc --noEmit -p .",
+			"tsc --noEmit src/a.ts",
+			"tsc --outDir dist src/a.ts",
+			`tsc --outDir "${ownWt}/dist" src/a.ts`,
+			"biome check src",
+			"biome format --check src",
+			"biome format --write src/a.ts",
+			`biome format --write "${ownWt}/src/a.ts"`,
+			"vitest run",
+			"vitest run --outputFile x.json",
+			`vitest run --outputFile="${ownWt}/x.json"`,
+			"jest --outputFile x.json",
+			"eslint src",
+			"eslint --fix-dry-run src/a.ts",
+			"eslint --fix src/a.ts",
+			`eslint --fix "${ownWt}/src/a.ts"`,
+			"eslint --output-file out.json src/a.ts",
+			`eslint --output-file="${ownWt}/out.json" src/a.ts`,
+			"prettier --check src",
+			"prettier --list-different src",
+			"prettier -l src",
+			"prettier -c src",
+			"prettier --write src/a.ts",
+			`prettier --write "${ownWt}/src/a.ts"`,
+			"oxlint src",
+			"oxlint --fix src/a.ts",
+			`oxlint --fix "${ownWt}/src/a.ts"`,
+			"oxlint --fix-dry-run src/a.ts",
+		];
+		for (const command of allowed) {
+			expect(
+				checkWorktreeToolCall({ toolName: "bash", input: { command } }, ownWt, options),
+				`expected read-only or own-worktree dev-tool command allowed: ${command}`,
+			).toBeUndefined();
+		}
+	});
+});

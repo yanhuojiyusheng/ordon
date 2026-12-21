@@ -4089,6 +4089,322 @@ function hasUnresolvedOptionWord(
 	return false;
 }
 
+function devToolPathIsForeign(
+	resolved: string | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+): boolean {
+	return resolved === undefined || isForeignRepoPath(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+}
+
+function readDevToolOptionValue(
+	arg: string,
+	eq: number,
+	raw: readonly ShellWord[] | undefined,
+	rest: readonly string[],
+	index: number,
+	ctx: ShellVarContext | undefined,
+): { resolved: string | undefined; consumed: boolean } {
+	if (eq >= 0) {
+		const resolvedArg = resolveWordText(raw?.[index], arg, ctx);
+		return { resolved: resolvedArg === undefined ? undefined : resolvedArg.slice(eq + 1), consumed: false };
+	}
+	const next = rest[index + 1];
+	if (next === undefined) return { resolved: undefined, consumed: false };
+	return { resolved: resolveWordText(raw?.[index + 1], next, ctx), consumed: true };
+}
+
+const TSC_OUTPUT_OPTIONS = ["--outDir", "--outFile", "--tsBuildInfoFile", "--declarationDir"] as const;
+const TSC_OUTPUT_PREFIX_MIN: Record<string, number> = {
+	"--outDir": 6,
+	"--outFile": 6,
+	"--tsBuildInfoFile": 5,
+	"--declarationDir": "--declaration".length + 1,
+};
+
+function resolveTscOutputOption(name: string): string | undefined {
+	const exact = TSC_OUTPUT_OPTIONS.find((option) => option === name);
+	if (exact) return exact;
+	const matches = TSC_OUTPUT_OPTIONS.filter((option) => option.startsWith(name));
+	if (matches.length !== 1) return undefined;
+	const matched = matches[0]!;
+	return name.length >= (TSC_OUTPUT_PREFIX_MIN[matched] ?? matched.length) ? matched : undefined;
+}
+
+const BIOME_WRITE_FLAGS = new Set([
+	"--write",
+	"--apply",
+	"--fix",
+	"--write-safe",
+	"--apply-safe",
+	"--apply-unsafe",
+]);
+const PRETTIER_OPTS_WITH_VALUE = new Set([
+	"--config",
+	"--ignore-path",
+	"--parser",
+	"--plugin",
+	"--plugin-search-dir",
+	"--stdin-filepath",
+	"--cache-location",
+	"--cache-strategy",
+	"--log-level",
+	"--loglevel",
+	"--arrow-parens",
+	"--prose-wrap",
+	"--quote-props",
+	"--trailing-comma",
+	"--end-of-line",
+	"--html-whitespace-sensitivity",
+	"--embedded-language-formatting",
+	"--vue-indent-script-and-style",
+]);
+const OXLINT_FIX_FLAGS = new Set(["--fix", "--fix-suggestions", "--fix-dangerously"]);
+const OXLINT_OPTS_WITH_VALUE = new Set([
+	"--config",
+	"--ignore-pattern",
+	"--ignore-path",
+	"--format",
+	"--max-warnings",
+	"--rules",
+	"--plugin",
+	"--tsconfig",
+	"--deny",
+	"--allow",
+	"--warn",
+]);
+
+function devToolMutatesForeignPath(
+	cmd: string,
+	rest: string[],
+	raw: readonly ShellWord[] | undefined,
+	ctx: ShellVarContext | undefined,
+	currentCwd: string,
+	baseCwd: string,
+	repoRoot: string | undefined,
+	ownWorktreesDir: string | undefined,
+): boolean {
+	const isForeign = (resolved: string | undefined): boolean =>
+		devToolPathIsForeign(resolved, currentCwd, baseCwd, repoRoot, ownWorktreesDir);
+
+	if (cmd === "tsc" || cmd === "tsgo") {
+		let noEmit = false;
+		let explicitOutput = false;
+		const inputIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("--")) {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (name === "--noEmit") {
+					if (eq >= 0) noEmit = arg.slice(eq + 1).toLowerCase() !== "false";
+					else if (rest[i + 1] !== undefined && /^(?:true|false)$/i.test(rest[i + 1]!)) {
+						noEmit = rest[++i]!.toLowerCase() === "true";
+					} else noEmit = true;
+					continue;
+				}
+				const outputOption = resolveTscOutputOption(name);
+				if (outputOption) {
+					if (outputOption === "--outDir" || outputOption === "--outFile") explicitOutput = true;
+					const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+				if (name === "--project" || (name.length >= 6 && "--project".startsWith(name))) {
+					const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				if (arg === "-p") {
+					const next = rest[i + 1];
+					const resolved = next === undefined ? undefined : resolveWordText(raw?.[i + 1], next, ctx);
+					if (next !== undefined) i += 1;
+					if (isForeign(resolved)) return true;
+					continue;
+				}
+				if (arg.startsWith("-p") && arg.length > 2) {
+					const resolvedArg = resolveWordText(raw?.[i], arg, ctx);
+					if (resolvedArg === undefined) return true;
+					const trimmed = resolvedArg.slice(2);
+					if (isForeign(trimmed.startsWith("=") ? trimmed.slice(1) : trimmed)) return true;
+					continue;
+				}
+				continue;
+			}
+			inputIndices.push(i);
+		}
+		if (noEmit || explicitOutput) return false;
+		for (const idx of inputIndices) {
+			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "biome") {
+		let subcommand: string | undefined;
+		let writeMode = false;
+		const operandIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (BIOME_WRITE_FLAGS.has(name)) writeMode = true;
+				continue;
+			}
+			if (subcommand === undefined) {
+				subcommand = arg;
+				continue;
+			}
+			operandIndices.push(i);
+		}
+		if (
+			subcommand === "init" ||
+			(writeMode && (subcommand === "format" || subcommand === "check" || subcommand === "lint"))
+		) {
+			for (const idx of operandIndices) {
+				if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+			}
+		}
+		return false;
+	}
+
+	if (cmd === "vitest" || cmd === "jest") {
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (endOpts || !arg.startsWith("-") || arg === "-") continue;
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(0, eq) : arg;
+			const writesOutput =
+				name === "--outputFile" ||
+				name.startsWith("--outputFile.") ||
+				name === "--coverage.reportsDirectory" ||
+				name === "--coverage.reports-directory" ||
+				name === "--coverageDirectory" ||
+				name === "--reportsDirectory";
+			if (!writesOutput) continue;
+			const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
+			if (value.consumed) i += 1;
+			if (isForeign(value.resolved)) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "eslint") {
+		let fixMode = false;
+		const operandIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (name === "--fix") fixMode = true;
+				if (name === "-o" || name === "--output-file") {
+					const value = readDevToolOptionValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+				} else if (arg.startsWith("-o") && arg.length > 2 && !arg.startsWith("--")) {
+					const resolvedArg = resolveWordText(raw?.[i], arg, ctx);
+					if (resolvedArg === undefined) return true;
+					if (isForeign(resolvedArg.slice(2))) return true;
+				}
+				continue;
+			}
+			operandIndices.push(i);
+		}
+		if (!fixMode) return false;
+		for (const idx of operandIndices) {
+			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "prettier") {
+		let writeMode = false;
+		const operandIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				if (arg === "--write" || (!arg.startsWith("--") && arg.slice(1).includes("w"))) writeMode = true;
+				if (PRETTIER_OPTS_WITH_VALUE.has(arg) && i + 1 < rest.length) i += 1;
+				continue;
+			}
+			operandIndices.push(i);
+		}
+		if (!writeMode) return false;
+		for (const idx of operandIndices) {
+			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	if (cmd === "oxlint") {
+		let fixMode = false;
+		const operandIndices: number[] = [];
+		let endOpts = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i]!;
+			if (!arg) continue;
+			if (!endOpts && arg === "--") {
+				endOpts = true;
+				continue;
+			}
+			if (!endOpts && arg.startsWith("-") && arg !== "-") {
+				const eq = arg.indexOf("=");
+				const name = eq >= 0 ? arg.slice(0, eq) : arg;
+				if (OXLINT_FIX_FLAGS.has(name)) fixMode = true;
+				if (OXLINT_OPTS_WITH_VALUE.has(name) && eq < 0 && i + 1 < rest.length) i += 1;
+				continue;
+			}
+			operandIndices.push(i);
+		}
+		if (!fixMode) return false;
+		for (const idx of operandIndices) {
+			if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+		}
+		return false;
+	}
+
+	return false;
+}
+
 function tokensMutateForeignFiles(
 	cmd: string,
 	rest: string[],
@@ -4931,6 +5247,7 @@ function tokensMutateForeignFiles(
 			isForeignRepoPath(file, currentCwd, baseCwd, repoRoot, ownWorktreesDir),
 		);
 	}
+	if (devToolMutatesForeignPath(cmd, rest, raw, ctx, currentCwd, baseCwd, repoRoot, ownWorktreesDir)) return true;
 	return false;
 }
 
