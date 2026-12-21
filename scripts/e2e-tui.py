@@ -130,6 +130,11 @@ HIRE_APPROVAL_TITLE = ("雇佣审批", "Hire approval")
 APPROVE_HIRE = ("同意雇佣", "Approve hire")
 # boss codename shown by the cost view (`BOSS_CODENAME` in `src/tui/cost/render.ts`): zh front desk / en front desk.
 BOSS_COST_LABEL_RE = r"boss\((?:前台|front desk)\)"
+# Token counts in the cost view go through `fmtTok` (`src/tui/cost/render-format.ts:36-67`): an exact integer under 10k,
+# compact `45.7k` / `1.23M` / `2.5B` / `1.00T` above, always followed by ` tok` (src/tui/cost/render-overview.ts:287).
+COST_TOK_RE = r"\d+(?:\.\d+)?[kMBT]?"
+# The cost column of a ranking row is `fmtUsd` (`src/tui/cost/render-format.ts:23-33`): `$0.00`, `$0.012`, `$1.23`, `$12.3`.
+COST_USD_RE = r"\$\d+(?:\.\d+)?"
 # `/steward cost` title row: `Steward Cost & Efficiency` (en) or its localized zh title, matched at runtime while waiting for the view to paint.
 COST_VIEW_TITLE = re.compile(r"Steward (Cost|成本)")
 # `/steward switch` dispatch confirmation from `src/extension/steward.ts`:
@@ -160,6 +165,20 @@ FOCUS_HEAD = re.compile(rf"^\s*╭─ {ROW_ICONS} \S+ · ")
 def status_bar_lines(text: str) -> list[str]:
     """All status-bar lines on screen (SGR leftovers removed)."""
     return STATUS_BAR_LINE.findall(ANSI_RE.sub("", text))
+
+
+def cost_row_names(members: dict) -> list[str]:
+    """Regex alternatives for the cost ranking row label: every roster codename plus the boss label."""
+    return [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
+
+
+def cost_row_pattern(names: list[str]) -> re.Pattern[str]:
+    """One `/steward cost` ranking row: `<name> <fmtTok> tok … <fmtUsd>` (token column plus the cost column on that row).
+
+    `fmtTok` compacts at >= 10k (`45.7k`, `1.23M`, `2.5B`, `1.00T`), so a bare `\\d+ tok` pattern misses every real
+    large-team row; the cost column (`fmtUsd`) sits right of pct/bar/out on the same row and is part of the contract too.
+    """
+    return re.compile(rf"(?P<who>{'|'.join(names)})\s+(?P<tok>{COST_TOK_RE})\s+tok\b[^\n]*?(?P<cost>{COST_USD_RE})")
 
 
 def sees_member_running(text: str) -> bool:
@@ -411,8 +430,7 @@ def drive(cwd: str, screen: str, session_dir: str, budget: int, busy_budget: int
         # poll for the cost view's title *and* a real member token line for up to 60s. 20s proved too tight under rack
         # load (a merely late frame looked like a broken cost view), so the wait is explicit instead of a silent pass.
         tm("send-keys", "-t", TMUX_SESSION, "/steward cost", "C-m")
-        cost_names = [re.escape(m["codename"]) for m in read_members(cwd).values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
-        cost_pattern = re.compile(rf"({'|'.join(cost_names)})\s+[\d.]+[kMB]?\s+tok")
+        cost_pattern = cost_row_pattern(cost_row_names(read_members(cwd)))
         cost_title = COST_VIEW_TITLE
         started = time.time()
         deadline = started + 60
@@ -1545,14 +1563,13 @@ def check(cwd: str, session_dir: str, snapshots: dict[str, str]) -> list[tuple[s
     # The gate must be the rendered screen: on-disk usage rows must never stand in for a missing/broken cost view
     # (a member with usage made this pass with no screen evidence at all -- a fake green).
     usage = [m for m in members.values() if (m.get("usage") or {}).get("total")]
-    cost_names = [re.escape(m["codename"]) for m in members.values() if isinstance(m, dict) and m.get("codename")] + [BOSS_COST_LABEL_RE]
-    cost_hit = re.search(rf"({'|'.join(cost_names)})\s+(\d+)\s+tok", cost)
+    cost_hit = cost_row_pattern(cost_row_names(members)).search(cost)
     add(
         "/steward cost prints per-member tokens and cost",
         bool(cost_hit),
-        f"{cost_hit.group(1)} {cost_hit.group(2)} tok (after {snapshots.get('cost_wait', 'unknown wait')})"
+        f"{cost_hit.group('who')} {cost_hit.group('tok')} tok {cost_hit.group('cost')} (after {snapshots.get('cost_wait', 'unknown wait')})"
         if cost_hit
-        else f"no member token line on screen after {snapshots.get('cost_wait', 'unknown wait')}; on disk {len(usage)} members have token records",
+        else f"no member token+cost row on screen after {snapshots.get('cost_wait', 'unknown wait')}; on disk {len(usage)} members have token records",
     )
 
     # switch: the title must follow, and this sentence must go to that member (no longer boss's).
