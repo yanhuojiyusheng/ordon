@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { commandBasename } from "../../workflow/shell-lex.ts";
 import { canonicalExistingPath, isWorktreeOutOfBoundsWritePath, resolveWorktreeMainRoot } from "./path-policy.ts";
@@ -336,6 +337,14 @@ function matchRsyncPathOption(arg: string): DirOptionMatch {
 		if (RSYNC_SHORT_OPTIONS_WITH_ARG.has(opt)) return { matched: false };
 	}
 	return { matched: false };
+}
+
+const RSYNC_LINK_DEST_MIN_PREFIX = 7;
+
+/** `rsync --link-dest=DIR` / `--link-dest DIR`: hardlinks unchanged files from DIR into the destination. */
+function matchRsyncLinkDestOption(arg: string): DirOptionMatch {
+	if (!arg.startsWith("--")) return { matched: false };
+	return matchLongOptionPrefix(arg, "--link-dest", RSYNC_LINK_DEST_MIN_PREFIX);
 }
 
 function matchRsyncRshOption(arg: string): DirOptionMatch {
@@ -838,6 +847,31 @@ function tokensMutateForeignGit(
 				)
 			)
 				return true;
+		}
+		// A local clone (`--local`/`-l`, or the implicit local clone git performs for a local path source) hardlinks the
+		// source repository's object files into the clone's `.git/objects`. Cloning the main repository into a writable
+		// worktree therefore brings main-repo files into the worktree as hardlinks, and a later write (or git gc) inside
+		// the worktree mutates the main repository directly. Refuse a hardlinking local clone whose source is the main repo.
+		const cloneSource = cloneTargets.source;
+		if (cloneSource?.unresolved) return true;
+		if (cloneSource?.value !== undefined && !cloneTargets.noLocal) {
+			const sourceIsRemote =
+				/^[a-z][a-z0-9+.-]*:\/\//i.test(cloneSource.value) || /^[^/]+@[^/]+:/.test(cloneSource.value);
+			if (!sourceIsRemote) {
+				const source = isAbsolute(cloneSource.value)
+					? cloneSource.value
+					: resolve(gitCwd, cloneSource.value);
+				if (
+					isForeignRepoPath(
+						source,
+						currentCwd,
+						baseCwd,
+						repoRoot,
+						ownWorktreesDir,
+					)
+				)
+					return true;
+			}
 		}
 		if (
 			gitPathOptionTargetsHitForeign(
@@ -2369,6 +2403,7 @@ function tokensMutateForeignFiles(
 		let targetDirectoryUsed = false;
 		let linkMode = cmd === "ln";
 		let lnLinkDir: string | undefined;
+		const rsyncLinkDests: Array<{ value?: string; unresolved: boolean }> = [];
 		const operands: Array<{ text: string; unresolved: boolean }> = [];
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
@@ -2391,6 +2426,29 @@ function tokensMutateForeignFiles(
 			if (!endOpts && cmd === "rsync") {
 				if (matchLongOptionPrefix(resolvedArg, "--remove-source-files", 7).matched) {
 					rsyncRemoveSourceFiles = true;
+				}
+				// `--link-dest=DIR`: hardlinks unchanged files from DIR into the destination. A DIR pointing at the main
+				// repository plants hardlinks to main-repo files inside the worktree, so writes through them land in the
+				// main repo even without a bind mount. Relative DIR values are judged after the operands are collected,
+				// because rsync resolves them against the destination directory rather than the shell cwd.
+				const rsyncLinkDestOpt = matchRsyncLinkDestOption(resolvedArg);
+				if (rsyncLinkDestOpt.matched) {
+					if (rsyncLinkDestOpt.takesNext) {
+						const nextArg = rest[i + 1];
+						if (nextArg === undefined) return true;
+						const nextResolved = resolveWordText(raw?.[i + 1], nextArg, ctx);
+						rsyncLinkDests.push(
+							nextResolved === undefined
+								? { unresolved: true }
+								: { value: nextResolved, unresolved: false },
+						);
+						i += 1;
+					} else if (rsyncLinkDestOpt.value === undefined) {
+						return true;
+					} else {
+						rsyncLinkDests.push({ value: rsyncLinkDestOpt.value, unresolved: false });
+					}
+					continue;
 				}
 				const rsyncRshOpt = matchRsyncRshOption(resolvedArg);
 				if (rsyncRshOpt.matched) {
@@ -2497,13 +2555,91 @@ function tokensMutateForeignFiles(
 			if (!endOpts && resolvedArg.startsWith("-")) continue;
 			operands.push({ text: resolvedArg, unresolved: false });
 		}
+		if (cmd === "rsync" && rsyncLinkDests.length > 0) {
+			// The destination is the last positional; a trailing option value may follow it, so also treat every other
+			// operand as a possible resolution base (a false block is acceptable, an escape is not).
+			const destOperand = operands.at(-1);
+			if (!destOperand || destOperand.unresolved) return true;
+			for (const linkDest of rsyncLinkDests) {
+				if (linkDest.unresolved || linkDest.value === undefined) return true;
+				if (isAbsolute(linkDest.value)) {
+					if (
+						isForeignRepoPath(
+							linkDest.value,
+							currentCwd,
+							baseCwd,
+							repoRoot,
+							ownWorktreesDir,
+						)
+					)
+						return true;
+					continue;
+				}
+				for (const base of operands) {
+					if (base.unresolved) continue;
+					const baseAbs = isAbsolute(base.text)
+						? base.text
+						: currentCwd === CWD_UNKNOWN
+							? undefined
+							: resolve(currentCwd, base.text);
+					if (baseAbs === undefined) return true;
+					const baseDirs = [baseAbs];
+					try {
+						if (!statSync(baseAbs).isDirectory()) baseDirs.push(dirname(baseAbs));
+					} catch {
+						baseDirs.push(dirname(baseAbs));
+					}
+					for (const dir of baseDirs) {
+						if (
+							isForeignRepoPath(
+								resolve(dir, linkDest.value),
+								currentCwd,
+								baseCwd,
+								repoRoot,
+								ownWorktreesDir,
+							)
+						)
+							return true;
+					}
+				}
+			}
+		}
 		if (linkMode) {
-			for (const operand of operands) {
+			// A symbolic link stores its target verbatim and the kernel resolves that target relative to the link's own
+			// parent directory, not the shell cwd — a cwd-relative reading both misses escapes
+			// (`ln -s ../../../../src/newfile.ts src/link` lands in the main repo from `src/`) and falsely blocks
+			// harmless ones. Judge symbolic targets from the directory the link is created in.
+			const lnSymbolic = cmd === "ln" && lnCreatesSymbolicLink(rest);
+			let linkDir: string | undefined;
+			let linkNameIndex = -1;
+			if (cmd === "ln") {
+				if (lnLinkDir !== undefined) {
+					linkDir = isAbsolute(lnLinkDir)
+						? lnLinkDir
+						: currentCwd === CWD_UNKNOWN
+							? undefined
+							: resolve(currentCwd, lnLinkDir);
+				} else if (!targetDirectoryUsed && operands.length >= 2) {
+					linkNameIndex = operands.length - 1;
+					const linkName = operands[linkNameIndex]!;
+					if (!linkName.unresolved) {
+						if (isAbsolute(linkName.text)) linkDir = dirname(linkName.text);
+						else if (currentCwd !== CWD_UNKNOWN) linkDir = dirname(resolve(currentCwd, linkName.text));
+					}
+				} else if (!targetDirectoryUsed && currentCwd !== CWD_UNKNOWN) {
+					// Single operand (or `--target-directory`): the link is created in the cwd, which is the resolution base.
+					linkDir = currentCwd;
+				}
+			}
+			for (let operandIndex = 0; operandIndex < operands.length; operandIndex++) {
+				const operand = operands[operandIndex]!;
+				if (operand.unresolved) return true;
+				const symbolicTarget = lnSymbolic && operandIndex !== linkNameIndex && linkDir !== undefined;
+				const baseDir = symbolicTarget ? linkDir : currentCwd;
 				if (
-					operand.unresolved ||
 					isForeignRepoPath(
 						operand.text,
-						currentCwd,
+						baseDir ?? currentCwd,
 						baseCwd,
 						repoRoot,
 						ownWorktreesDir,
@@ -3704,10 +3840,19 @@ function parseGitCloneTargets(
 	args: string[],
 	rawArgs: readonly ShellWord[] | undefined,
 	ctx: ShellVarContext | undefined,
-): { directory?: ResolvedOptionTarget; separateGitDirs: ResolvedOptionTarget[] } {
+): {
+	directory?: ResolvedOptionTarget;
+	source?: ResolvedOptionTarget;
+	local: boolean;
+	noLocal: boolean;
+	separateGitDirs: ResolvedOptionTarget[];
+} {
 	let endOpts = false;
 	let positionals = 0;
 	let directory: ResolvedOptionTarget | undefined;
+	let source: ResolvedOptionTarget | undefined;
+	let local = false;
+	let noLocal = false;
 	const separateGitDirs: ResolvedOptionTarget[] = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!;
@@ -3717,6 +3862,18 @@ function parseGitCloneTargets(
 		}
 		if (!endOpts && arg.startsWith("-") && arg !== "-") {
 			if (arg.startsWith("--")) {
+				if (matchLongOptionPrefix(arg, "--local", 4).matched) {
+					local = true;
+					continue;
+				}
+				if (matchLongOptionPrefix(arg, "--no-local", 5).matched) {
+					noLocal = true;
+					continue;
+				}
+				if (matchLongOptionPrefix(arg, "--no-hardlinks", 5).matched) {
+					noLocal = true;
+					continue;
+				}
 				for (const [canonical, minPrefixLength] of GIT_CLONE_LONG_OPTIONS_WITH_VALUE) {
 					const option = matchLongOptionPrefix(arg, canonical, minPrefixLength);
 					if (!option.matched) continue;
@@ -3742,24 +3899,28 @@ function parseGitCloneTargets(
 				continue;
 			}
 			const chars = arg.slice(1);
+			let consumesNext = false;
 			for (let j = 0; j < chars.length; j++) {
-				if (GIT_CLONE_SHORT_OPTS_WITH_VALUE.has(chars[j]!)) {
-					if (j === chars.length - 1) i += 1;
+				const ch = chars[j]!;
+				if (ch === "l") local = true;
+				if (GIT_CLONE_SHORT_OPTS_WITH_VALUE.has(ch)) {
+					if (j === chars.length - 1) consumesNext = true;
 					break;
 				}
 			}
+			if (consumesNext) i += 1;
 			continue;
 		}
 		positionals += 1;
-		if (positionals === 2) {
+		if (positionals === 1 || positionals === 2) {
 			const resolved = resolveWordText(rawArgs?.[i], arg, ctx);
-			directory =
-				resolved === undefined
-					? { unresolved: true }
-					: { unresolved: false, value: resolved };
+			const target: ResolvedOptionTarget =
+				resolved === undefined ? { unresolved: true } : { unresolved: false, value: resolved };
+			if (positionals === 1) source = target;
+			else directory = target;
 		}
 	}
-	return { directory, separateGitDirs };
+	return { directory, source, local, noLocal, separateGitDirs };
 }
 
 const GIT_APPLY_OPTS_WITH_VALUE = new Set([
