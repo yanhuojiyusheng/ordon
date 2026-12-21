@@ -436,12 +436,22 @@ function evaluateExternalEdge(ctx: EngineCtx, e: GraphEdge): GraphEdgeToken {
 
 function hasPendingExternal(host: RuntimeHost, wf: GraphWorkflowRecord): boolean {
 	const liveLedger = readWorkflowLedger(host.paths);
+	let wfHist: Map<string, GraphWorkflowHistoryRecord> | undefined;
+	let taskHist: Map<string, TaskHistoryRecord> | undefined;
 	return wf.edges.some((e) => {
 		if (ownNode(wf, e.from)) return false;
 		if ((ownEdgeStateOf(wf, e.id)?.token ?? "none") !== "none") return false;
 		const extWf = ownWorkflow(liveLedger, e.from);
 		if (extWf && extWf.status === "running") return true;
-		return host.pending.has(e.from) || host.assignedTasks.has(e.from);
+		if (host.pending.has(e.from) || host.assignedTasks.has(e.from)) return true;
+		// Terminal sources (a non-running live workflow row, or a task/workflow already archived to history) still leave a
+		// `token: "none"` edge when the settle wake was lost (crash/throw). `evaluateExternalEdge` can progress them, so the
+		// workflow must stay reported active until reconciliation actually resolves the edge instead of stranding it inactive.
+		if (extWf) return true;
+		wfHist ??= buildWfHistoryMap(host);
+		if (wfHist.has(e.from)) return true;
+		taskHist ??= buildTaskHistoryMap(host);
+		return taskHist.has(e.from);
 	});
 }
 
@@ -2470,7 +2480,48 @@ function reconcileGhostAgentNodesForHost(host: RuntimeHost, hooks: WorkflowEngin
 	}
 }
 
-/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, and resolve running agent nodes whose task vanished. */
+/**
+ * Re-evaluate external edges of a still-running workflow on startup/resume: if the source task/workflow finished while the
+ * `onWorkflowTaskSettled` wake was lost (crash or thrown callback), the edge token stayed `none` forever. `advanceInLock`
+ * resolves terminal sources (fired/skipped) and activates waiting joins; `executeEffects` dispatches them and settles quiescence.
+ */
+function reconcileRunningWorkflowEdgesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string): void {
+	const ctx: EngineCtx = {
+		host,
+		wfHistoryMap: buildWfHistoryMap(host),
+		taskHistoryMap: buildTaskHistoryMap(host),
+		now: Date.now(),
+	};
+	const fx = newEffects();
+	let changed = false;
+	try {
+		changed = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+			const live = ownWorkflow(ledger, wfId);
+			if (!live || live.status !== "running") return false;
+			const dirty = advanceInLock(ctx, live, fx);
+			if (dirty) markDirty();
+			return dirty;
+		});
+	} catch (error) {
+		// A busy/failed state lock must never abort startup; the terminal source stays marked pending-external so a later
+		// resume/settle retries instead of reporting the workflow inactive.
+		host.onWarning(
+			`workflow ${wfId} external-edge reconciliation skipped (kept for a later resume): ${error instanceof Error ? error.message : String(error)}`,
+		);
+		return;
+	}
+	if (!changed) return;
+	void executeEffects(host, hooks, wfId, fx).catch((error) => {
+		appendCrashLog({
+			source: "workflow-reconcile-edges",
+			cwd: host.cwd,
+			summary: `workflow external-edge reconciliation failed for ${wfId}: ${(error as Error).message}`,
+			error,
+		});
+	});
+}
+
+/** Relaunch `run` nodes that were executing when the process restarted, reconcile terminal-but-unarchived rows, resolve running agent nodes whose task vanished, and re-evaluate external edges. */
 export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: WorkflowEngineHooks): void {
 	host.reloadAssignedTasks();
 	const ledger = readWorkflowLedger(host.paths);
@@ -2484,6 +2535,7 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 			if (node.kind === "run" && node.state === "running") launchRun(host, hooks, wf.id, node.id);
 		}
 		reconcileGhostAgentNodesForHost(host, hooks, wf);
+		reconcileRunningWorkflowEdgesForHost(host, hooks, wf.id);
 	}
 }
 
