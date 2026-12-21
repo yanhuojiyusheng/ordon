@@ -274,8 +274,12 @@ it("shell guard for read-only analysis tasks: judge the raw command before injec
 });
 
 it("degraded allowlist (no bwrap) blocks tsc and package-script options that still write files, while plain read-only checks keep passing", () => {
+	// The guard now judges the command against the real cwd (so package-manager directory options are contained), and
+	// `tsc --noEmit` is only a pure check when a non-composite, non-incremental tsconfig sits in that cwd.
+	const repo = freshRepo("readonly-allowlist");
+	writeFileSync(join(repo, "tsconfig.json"), '{"compilerOptions":{"noEmit":true}}\n', "utf8");
 	const guarded = (command: string): string | undefined =>
-		guardReadOnlyTaskBashCall({ toolName: "bash", input: { command } }, "/repo", {
+		guardReadOnlyTaskBashCall({ toolName: "bash", input: { command } }, repo, {
 			isolated: true,
 			sandboxAvailable: () => false,
 		})?.reason;

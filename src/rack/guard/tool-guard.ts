@@ -135,7 +135,7 @@ export function checkWorktreeToolCall(
 	if (record.toolName !== "bash" && record.toolName !== "powershell") return undefined;
 	const command = typeof args?.command === "string" ? args.command : undefined;
 	if (!command?.trim()) return undefined;
-	if (options.deliveredFrozen && !isReadOnlyCommand(command)) {
+	if (options.deliveredFrozen && !isReadOnlyCommand(command, cwd)) {
 		return { block: true, reason: frozenReason };
 	}
 	if (options.role === "manager" && isPureSleepCommand(command)) {
@@ -224,7 +224,7 @@ function guardReadOnlyBashWithFallback(
 			...(options.sandboxAvailable ? { sandboxAvailable: options.sandboxAvailable } : {}),
 			projectRoot,
 		});
-	if (!sandboxed && command.trim() && !isReadOnlyCommand(command)) {
+	if (!sandboxed && command.trim() && !isReadOnlyCommand(command, cwd)) {
 		return { block: true, reason: blockReason };
 	}
 	rewriteWorktreeBashEnv(record, cwd, {

@@ -1,6 +1,6 @@
 import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 
 /**
@@ -103,6 +103,63 @@ const PKG_SAFE_GLOBAL_BOOL_FLAGS = new Set([
 	"--config.verifyDepsBeforeRun=false",
 ]);
 const PKG_SAFE_GLOBAL_VALUE_FLAGS = new Set(["-F", "--filter", "-C", "--dir", "--prefix", "--cwd", "--workspace"]);
+
+/*
+ * Package-manager options that change the directory (or select workspace packages by path) a script runs from.
+ * A read-only task may write `.pi/steward/tmp/**` (and the guard's write allowlist has no other writable place), so
+ * `pnpm -C .pi/steward/tmp/pwn run check` would execute a planted `package.json` script in the degraded allowlist mode.
+ * Directory values must therefore stay inside the read-only project tree and outside every writable scratch area.
+ */
+const PKG_DIRECTORY_VALUE_FLAGS = new Set(["-c", "--dir", "--prefix", "--cwd"]);
+const PKG_SELECTOR_VALUE_FLAGS = new Set(["-f", "--filter", "--workspace"]);
+const PKG_STEWARD_TMP_PATH = /(?:^|\/)\.(?:pi\/)?steward\/(?:tmp|teams\/[^/]+\/tmp)(?:\/|$)/;
+const PKG_SYSTEM_TMP_PATH = /^(?:\/tmp|\/var\/tmp|\/private\/tmp|\/private\/var\/tmp)(?:\/|$)/;
+
+/* Nearest git project root for `cwd` (falling back to `cwd` itself), with symlinks resolved. */
+function projectTreeRoot(cwd: string): string {
+	let cursor = canonicalPath(cwd);
+	for (let depth = 0; depth < 64; depth += 1) {
+		try {
+			statSync(join(cursor, ".git"));
+			return cursor;
+		} catch {
+			const parent = dirname(cursor);
+			if (parent === cursor) return canonicalPath(cwd);
+			cursor = parent;
+		}
+	}
+	return canonicalPath(cwd);
+}
+
+/* Whether a package-manager option value (a directory or a path-like filter selector) is safe to run a script from. */
+function isSafePackageManagerOptionValue(flag: string, value: string, cwd?: string): boolean {
+	const name = flag.toLowerCase();
+	const isDirectoryFlag = PKG_DIRECTORY_VALUE_FLAGS.has(name);
+	if (!isDirectoryFlag && !PKG_SELECTOR_VALUE_FLAGS.has(name)) return false;
+	const raw = value.trim();
+	if (!raw) return false;
+	if (!isDirectoryFlag) {
+		// A bare package/workspace name (e.g. `--filter @scope/pkg`) selects an existing workspace package and cannot
+		// point at planted scratch; anything that spells a path goes through the same containment check.
+		const pathLike = /^[.~/]/.test(raw) || raw.includes("$") || (raw.includes("/") && !raw.startsWith("@"));
+		if (!pathLike) return true;
+	}
+	// Shell expansions (`~`, `$TMPDIR`, `${...}`) cannot be proven project-local.
+	if (raw.startsWith("~") || raw.includes("$")) return false;
+	// Fold `.` segments and duplicate slashes first so normalized spellings cannot dodge the scratch-path checks.
+	const normalized = posix.normalize(raw.replace(/\\/g, "/"));
+	if (PKG_STEWARD_TMP_PATH.test(normalized)) return false;
+	if (!cwd) {
+		// Without a cwd to resolve against: absolute values must not be system scratch, relative values must not climb.
+		if (isAbsolute(normalized)) return !PKG_SYSTEM_TMP_PATH.test(normalized);
+		return !normalized.split("/").includes("..");
+	}
+	const root = projectTreeRoot(cwd);
+	const resolved = canonicalPath(isAbsolute(normalized) ? normalized : resolve(cwd, normalized));
+	if (resolved !== root && !resolved.startsWith(`${root}/`)) return false;
+	const rel = resolved === root ? "" : resolved.slice(root.length + 1);
+	return !PKG_STEWARD_TMP_PATH.test(rel) && !PKG_STEWARD_TMP_PATH.test(resolved);
+}
 
 /* Read-only action flags allowed for `git config` (they must appear before `--` and must not mix in write/delete flags). */
 const GIT_CONFIG_READ_ACTIONS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]);
@@ -763,10 +820,16 @@ function isReadOnlySegment(segment: string, cwd?: string): boolean {
 			}
 			if (PKG_SAFE_GLOBAL_VALUE_FLAGS.has(w)) {
 				if (idx + 1 >= args.length) return false;
+				if (!isSafePackageManagerOptionValue(w, args[idx + 1]!, cwd)) return false;
 				idx += 2;
 				continue;
 			}
-			if (/^--(?:filter|dir|prefix|cwd|workspace)=.+/.test(w)) {
+			const inlineValue = /^([^=]+)=(.+)$/.exec(w);
+			if (
+				inlineValue &&
+				/^--(?:filter|dir|prefix|cwd|workspace)$/i.test(inlineValue[1]!) &&
+				isSafePackageManagerOptionValue(inlineValue[1]!, inlineValue[2]!, cwd)
+			) {
 				idx++;
 				continue;
 			}
