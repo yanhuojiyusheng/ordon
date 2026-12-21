@@ -81,7 +81,7 @@ import {
 	readWorkflowHistory,
 	readWorkflowLedger,
 } from "./graph-store.js";
-import { isReadOnlyCommand } from "./readonly.js";
+import { isReadOnlyCommand, sandboxAvailable, worktreeSandboxCommand } from "./readonly.js";
 import { clipText, makeTaskId, redactCommandSecrets } from "./report.js";
 import type { ReceiptDelivery, ReceiptMeta } from "./runtime-delivery.js";
 import type {
@@ -1423,6 +1423,12 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 		}
 	}
 
+	const nonBossSandboxWrap =
+		wf.owner !== "boss" && target.isolated
+			? (cmd: string, dir: string): string[] | undefined =>
+					sandboxAvailable(dir) ? worktreeSandboxCommand(cmd, dir, { projectRoot: host.cwd }) : undefined
+			: undefined;
+
 	void (async () => {
 		const run = await hooks.acceptanceRunner.runChecks({
 			paths: host.paths,
@@ -1432,6 +1438,7 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 			cwd: target.cwd,
 			checks: commands,
 			logTag: "gate",
+			...(nonBossSandboxWrap ? { sandboxWrap: nonBossSandboxWrap } : {}),
 		});
 		if (run.aborted) return;
 		let ok = run.ok;

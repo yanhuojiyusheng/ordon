@@ -3220,12 +3220,16 @@ export class StewardRuntime {
 				openTasks: [...this.assignedTasks.values()],
 				forceReadOnlyRoot: dirLabel === "root (read-only)",
 				enableReadonlySandbox: false,
+				enableWorktreeSandbox: this.sandboxed,
 			});
 			const auth = authorizeShellCommand(policy, command, { applyEnvPrefix: policy.readOnlyTask });
 			if (!auth.allow) {
 				return { ok: false, text: auth.reason };
 			}
 			command = auth.command;
+			if (!sandboxArgv && auth.sandboxArgv) {
+				sandboxArgv = auth.sandboxArgv;
+			}
 		}
 
 		const startFingerprint = boundTaskId ? computeWorktreeContentFingerprint(targetDir) : undefined;

@@ -11,6 +11,12 @@
  */
 import type { WriteScopeEntry } from "../../workflow/brief.ts";
 import {
+	rewriteWorktreeSandboxBashToolCall,
+	sandboxAvailable,
+	sandboxCommand,
+	worktreeSandboxCommand,
+} from "../../workflow/readonly.ts";
+import {
 	checkWorktreeToolCall,
 	guardReadOnlyRoleBashCall,
 	guardReadOnlyTaskBashCall,
@@ -66,6 +72,8 @@ export interface ExecutionPolicyInput {
 	forceReadOnlyRoot?: boolean;
 	/** Whether OS-level read-only sandbox wrapping is enabled for bash commands on this surface. */
 	enableReadonlySandbox?: boolean;
+	/** Whether OS-level Linux `bwrap` write-boundary sandboxing is enabled for isolated worktree bash commands (defaults to `enableReadonlySandbox !== false`). */
+	enableWorktreeSandbox?: boolean;
 	/** Optional override for sandbox availability probe (used in tests). */
 	sandboxAvailable?: (dir: string) => boolean;
 }
@@ -84,6 +92,7 @@ export interface ExecutionPolicy {
 	readOnlyTask: boolean;
 	deliveredFrozen: boolean;
 	enableReadonlySandbox: boolean;
+	enableWorktreeSandbox: boolean;
 	sandboxAvailable?: (dir: string) => boolean;
 	mode: ExecutionMode;
 }
@@ -92,7 +101,7 @@ export type ToolCallAuthResult = { block: true; reason: string } | undefined;
 
 export type ShellCommandAuthResult =
 	| { allow: false; reason: string }
-	| { allow: true; command: string };
+	| { allow: true; command: string; sandboxArgv?: string[] };
 
 /**
  * Atomically derive all security flags (`isolated`, `readOnlyRole`, `readOnlyTask`, `deliveredFrozen`,
@@ -181,6 +190,7 @@ export function deriveExecutionPolicy(input: ExecutionPolicyInput): ExecutionPol
 		readOnlyTask,
 		deliveredFrozen,
 		enableReadonlySandbox: input.enableReadonlySandbox !== false,
+		enableWorktreeSandbox: input.enableWorktreeSandbox ?? input.enableReadonlySandbox !== false,
 		...(input.sandboxAvailable ? { sandboxAvailable: input.sandboxAvailable } : {}),
 		mode,
 	};
@@ -242,6 +252,13 @@ export function authorizeExecutionToolCall(
 				enableReadonlySandbox: policy.enableReadonlySandbox,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { repoRoot: policy.repoRoot } : {}),
+			});
+		}
+		if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && record.toolName === "bash") {
+			rewriteWorktreeSandboxBashToolCall(record, policy.cwd, {
+				enabled: true,
+				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
+				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
 			});
 		}
 		rewriteWorktreeBashEnv(record, policy.cwd, {
@@ -308,5 +325,16 @@ export function authorizeShellCommand(
 		});
 	}
 	const nextCmd = typeof guardRecord.input.command === "string" ? guardRecord.input.command : command;
-	return { allow: true, command: nextCmd };
+	let sandboxArgv: string[] | undefined;
+	const checkSandbox = policy.sandboxAvailable ?? sandboxAvailable;
+	if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && checkSandbox(policy.cwd)) {
+		sandboxArgv = worktreeSandboxCommand(nextCmd, policy.cwd, {
+			...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+		});
+	} else if (policy.mode === "readonly_sandbox" && policy.enableReadonlySandbox && checkSandbox(policy.cwd)) {
+		sandboxArgv = sandboxCommand(nextCmd, policy.cwd, {
+			...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+		});
+	}
+	return { allow: true, command: nextCmd, ...(sandboxArgv ? { sandboxArgv } : {}) };
 }

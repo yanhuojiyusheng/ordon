@@ -961,6 +961,8 @@ export interface RunAcceptanceChecksOptions {
 	reusableEntries?: readonly WorktreeVerificationEntry[];
 	/** Optional tag inserted into check log filenames (e.g. `"integration"`). */
 	logTag?: string;
+	/** Optional OS-level sandbox command wrapper returning an executable argv (`[bwrap, ...]`) for each check command. */
+	sandboxWrap?: (command: string, cwd: string) => string[] | undefined;
 	/** Optional callback invoked after each freshly executed check finishes (used to populate the shared verification ledger). */
 	onCheckCompleted?: (result: AcceptanceCheckResult) => void;
 }
@@ -1058,7 +1060,15 @@ export class AcceptanceRunner {
 				const logFileName = `${safeFileSegment(options.taskId)}-v${options.version}${tagPart}-check${idx + 1}.log`;
 				const logAbsPath = join(logDir, logFileName);
 				const logRelPath = relative(options.paths.projectRoot, logAbsPath).replace(/\\/g, "/");
-				const result = await this.runSingleCheck(entry, command, options.cwd, logAbsPath, logRelPath, timeoutMs);
+				const result = await this.runSingleCheck(
+					entry,
+					command,
+					options.cwd,
+					logAbsPath,
+					logRelPath,
+					timeoutMs,
+					options.sandboxWrap,
+				);
 				if (controller.signal.aborted) {
 					return { aborted: true, ok: false, results };
 				}
@@ -1083,6 +1093,7 @@ export class AcceptanceRunner {
 		logAbsPath: string,
 		logRelPath: string,
 		timeoutMs: number,
+		sandboxWrap?: (command: string, cwd: string) => string[] | undefined,
 	): Promise<AcceptanceCheckResult> {
 		const startedAt = Date.now();
 		return new Promise((resolveResult) => {
@@ -1117,7 +1128,10 @@ export class AcceptanceRunner {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			let closeFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
-			const child = spawn("bash", ["-lc", command], {
+			const wrappedArgv = sandboxWrap?.(command, cwd);
+			const spawnBin = wrappedArgv && wrappedArgv.length > 0 ? wrappedArgv[0]! : "bash";
+			const spawnArgs = wrappedArgv && wrappedArgv.length > 0 ? wrappedArgv.slice(1) : ["-lc", command];
+			const child = spawn(spawnBin, spawnArgs, {
 				cwd,
 				detached: true,
 				stdio: ["ignore", "pipe", "pipe"],

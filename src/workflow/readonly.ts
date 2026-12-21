@@ -1203,3 +1203,107 @@ export function rewriteReadOnlyBashToolCall(
 	args.command = shellJoin(argv);
 	return true;
 }
+
+/**
+ * Resolve an optional writable git worktree admin directory (`<projectRoot>/.git/worktrees/<name>`).
+ * Fail-closed: refuses symlinks, non-directories, or any path outside `<realProjectRoot>/.git/worktrees/`.
+ */
+function resolveSafeWorktreeGitDir(writableGitDir: string | undefined, projectRoot: string | undefined): string | undefined {
+	if (!writableGitDir?.trim() || !projectRoot?.trim()) return undefined;
+	try {
+		const rootReal = realpathSync(resolve(projectRoot));
+		const worktreesGitRoot = realpathSync(join(rootReal, ".git", "worktrees"));
+		const candidateAbs = resolve(writableGitDir);
+		const st = lstatSync(candidateAbs);
+		if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
+		const candidateReal = realpathSync(candidateAbs);
+		if (!candidateReal.startsWith(`${worktreesGitRoot}/`) || candidateReal === worktreesGitRoot) return undefined;
+		return candidateReal;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Build a Linux `bwrap` OS-level write-boundary sandbox for an isolated worktree:
+ * - mounts the entire host filesystem read-only (`--ro-bind / /`), so the main repository, sibling worktrees,
+ *   main `.git/refs`, `node_modules/.pnpm`, and `$HOME` are kernel-enforced `EROFS`;
+ * - opens ONLY `--bind <ownWorktree> <ownWorktree>` for writes (plus ephemeral `/tmp` tmpfs when cwd is not under `/tmp`,
+ *   ephemeral `node_modules` overlay/tmpfs caches, and validated `.pi/steward/tmp`);
+ * - redirects `XDG_CACHE_HOME` and `npm_config_cache` into `/tmp` when `/tmp` is tmpfs-mounted so build/test tools
+ *   never fail on read-only `$HOME/.cache`.
+ *
+ * Returns `undefined` when unavailable (non-Linux, missing `bwrap`, or invalid/root `ownWorktreeDir`), letting callers
+ * degrade cleanly to the static guard.
+ */
+export function worktreeSandboxCommand(
+	command: string,
+	ownWorktreeDir: string,
+	options?: { useTmpOverlay?: boolean; projectRoot?: string; writableGitDir?: string },
+): string[] | undefined {
+	if (process.platform !== "linux") return undefined;
+	const bwrap = findOnPath("bwrap");
+	if (!bwrap) return undefined;
+	let realOwn: string;
+	try {
+		const abs = resolve(ownWorktreeDir);
+		if (!statSync(abs).isDirectory()) return undefined;
+		realOwn = realpathSync(abs);
+	} catch {
+		return undefined;
+	}
+	if (!realOwn || realOwn === "/") return undefined;
+
+	const tmpfsCoversTmp = !covered(realOwn);
+	const nmMounts = ephemeralNodeModulesMounts(realOwn, command, {
+		tmpfsCoversTmp,
+		useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
+	});
+	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp });
+	const safeGitDir = resolveSafeWorktreeGitDir(options?.writableGitDir, options?.projectRoot);
+	const cacheEnv = tmpfsCoversTmp
+		? ["--setenv", "XDG_CACHE_HOME", "/tmp/.steward-cache", "--setenv", "npm_config_cache", "/tmp/.steward-npm"]
+		: [];
+
+	return [
+		bwrap,
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
+		"--bind", realOwn, realOwn,
+		...(safeGitDir ? ["--bind", safeGitDir, safeGitDir] : []),
+		...nmMounts,
+		...tmpMounts,
+		...cacheEnv,
+		"--chdir", realOwn,
+		"--die-with-parent",
+		"--",
+		findOnPath("bash") ?? "sh", "-c", command,
+	];
+}
+
+/**
+ * Wrap an isolated worktree `bash` `tool_call` in place inside the Linux `bwrap` write-boundary sandbox.
+ * Returns `false` when disabled or unavailable, leaving the command untouched for static-guard fallback.
+ */
+export function rewriteWorktreeSandboxBashToolCall(
+	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
+	cwd: string,
+	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean; projectRoot?: string; writableGitDir?: string } = {},
+): boolean {
+	if (options.enabled === false) return false;
+	if (record.toolName !== "bash") return false;
+	const args = record.input ?? record.args;
+	const command = typeof args?.command === "string" ? args.command : undefined;
+	if (!args || !command?.trim()) return false;
+	const checkSandbox = options.sandboxAvailable ?? sandboxAvailable;
+	if (!checkSandbox(cwd)) return false;
+	const argv = worktreeSandboxCommand(command, cwd, {
+		...(options.projectRoot ? { projectRoot: options.projectRoot } : {}),
+		...(options.writableGitDir ? { writableGitDir: options.writableGitDir } : {}),
+	});
+	if (!argv) return false;
+	args.command = shellJoin(argv);
+	return true;
+}
