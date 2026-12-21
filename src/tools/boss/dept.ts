@@ -105,7 +105,7 @@ export function createDeptTool(getRuntime: (ctx: ExtensionContext) => StewardRun
 						isError: true,
 					};
 				}
-				// `""` / `"direct"` / `"直属"` are explicit "back to boss direct" spellings, but a missing or
+				// `""` / `"direct"` and the Chinese alias for direct are explicit "back to boss direct" spellings, but a missing or
 				// whitespace-only department is an input mistake: trimming it to `""` and forwarding would silently pull
 				// members out of their department (and demote a moved manager), so refuse before touching the roster.
 				const rawTarget = params.department ?? params.name;
