@@ -416,10 +416,16 @@ export function updatePlanForHost(
 
 	const resolvedId = targetTaskId;
 	const mutation = hooks.mutateAssignedTasks(
-		(tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot; receipt?: string } => {
+		(tasks, markDirty): { ok: boolean; reason?: string; plan?: TaskPlanSnapshot; receipt?: string; archived?: boolean } => {
 			const rec = tasks.get(resolvedId);
 			if (!rec || rec.target !== actor) {
 				return { ok: false, reason: `Task ${resolvedId} is no longer in your unsettled task list` };
+			}
+			// In-lock recheck: a concurrent cross-process deliver can freeze the row to `pending_review` between the
+			// unlocked precheck above and this lock. Never rewrite an archived plan — answer with the gentle receipt and
+			// write nothing (no markDirty).
+			if (rec.state === "pending_review") {
+				return { ok: true, archived: true, plan: rec.plan };
 			}
 			if (checked.mode === "advance") {
 				const advanced = advancePlanSteps(rec.plan, checked.count, checked.note, Date.now());
@@ -468,6 +474,10 @@ export function updatePlanForHost(
 	}
 	if (!mutation.value.ok) {
 		return { ok: false, message: mutation.value.reason ?? "plan update failed" };
+	}
+	if (mutation.value.archived) {
+		// Same gentle archived result as the unlocked precheck: no plan status refresh, no re-anchor, no ledger write.
+		return archivedOnDeliver(resolvedId, mutation.value.plan);
 	}
 	// Detached plain snapshot: safe for `structuredClone` (Pi `emitContext` / `writePlanEntry`) and immune to later ledger mutations.
 	const savedPlan = mutation.value.plan ? structuredClone(mutation.value.plan) : undefined;
