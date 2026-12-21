@@ -110,13 +110,13 @@ const FAILURE_VERDICT_PREFIX_RE =
 	/^(?:fail(?:ed|ing|ures?)?(?![A-Za-z0-9])(?![-_\s]*(?:free|safe(?:ty)?|proof|tolerant|tolerance|modes?)\b)|失败)/i;
 /** Negated, partial, questioned, or still-failing recovery phrasing that must not count as "already fixed/passing". */
 const NEGATED_RECOVERY_RE =
-	/\b(?:not|never|isn't|wasn't|hasn't|haven't|didn't|has not|have not|did not)\b[^;,.!?]*(?:fixed|resolved|pass(?:ed)?)\b|(?:cannot|can['’]t|unable to|not able to|未能|无法)[^;,.!?]*(?:be\s+)?(?:fixed|resolved|pass(?:ed)?)\b|(?:未|尚未|没有|未能)(?:全部|均|都)?(?:修复|解决|通过)|(?:无法|不能)(?:修复|解决|通过)|\b(?:partially|partly|half)[\s_-]+(?:fixed|resolved)\b|部分(?:已)?(?:修复|解决)|(?:fixed|resolved|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)|已(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)\s*[?？]\s*(?:no|not|nope|false|否|没有|未|不)|\bstill\s+(?:broken|failing|fails?|missing|present|unresolved|unfixed)\b|仍(?:然)?(?:失败|有|存在|需|未|不)/i;
+	/\b(?:not|never|isn't|wasn't|hasn't|haven't|didn't|has not|have not|did not)\b[^;,.!?]*(?:fixed|resolved|pass(?:ed|es|ing)?)\b|(?:cannot|can['’]t|unable to|not able to|未能|无法)[^;,.!?]*(?:be\s+)?(?:fixed|resolved|pass(?:ed|es|ing)?)\b|(?:未|尚未|没有|未能)(?:全部|均|都)?(?:修复|解决|通过)|(?:无法|不能)(?:修复|解决|通过)|\b(?:partially|partly|half)[\s_-]+(?:fixed|resolved)\b|部分(?:已)?(?:修复|解决)|(?:fixed|resolved|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)|已(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)\s*[?？]\s*(?:no|not|nope|false|否|没有|未|不)|\bstill\s+(?:broken|failing|fails?|missing|present|unresolved|unfixed)\b|仍(?:然)?(?:失败|有|存在|需|未|不)/i;
 /** Positive recovery phrasing on a failure-leading line (already fixed/resolved/passing). */
 const RESOLVED_FAILURE_RE =
-	/(?:\b(?:fixed|resolved)\b|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?\b|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)\b|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)\b|(?:已|全部已|均已|都已)(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)/i;
+	/(?:\b(?:fixed|resolved)\b|\ball\s+(?:checks?|tests?)\s+pass(?:ed)?\b|\bpass(?:ed)?\s+all\s+(?:checks?|tests?)\b|\bnow\s+pass(?:es|ing)\b|\bpass(?:es|ing)\s+now\b|\bfix(?:es)?\s+(?:is|looks)\s+(?:correct|good|right)\b|(?:已|全部已|均已|都已)(?:全部|均|都)?(?:修复|解决|通过)|修复(?:并|且|后)(?:已)?通过)/i;
 /** Residual failure nouns that keep a failure-leading line unresolved unless directly fixed/resolved. */
 const RESIDUAL_FAILURE_NOUN_RE =
-	/\b(?:failing|failed)\s+(?:assertions?|tests?|checks?|cases?)\b(?!\s*(?:all\s+)?(?:(?:was|were|is|are|has\s+been|have\s+been)\s+)?(?:all\s+)?(?:fixed|resolved|pass(?:ed)?)\b)/i;
+	/\b(?:failing|failed)\s+(?:assertions?|tests?|checks?|cases?)\b(?!\s*(?:all\s+)?(?:(?:was|were|is|are|has\s+been|have\s+been)\s+)?(?:all\s+)?(?:fixed|resolved|pass(?:ed)?|now\s+pass(?:es|ing)|pass(?:es|ing)\s+now)\b)/i;
 
 /** Whether a failure-leading candidate line actually reports that the failure has been fixed or now passes. */
 function isResolvedFailureLine(candidate: string): boolean {
