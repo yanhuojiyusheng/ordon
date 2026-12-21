@@ -68,9 +68,9 @@ print(json.dumps({
     "notice_en": mod.delivered_notice_prefix("Quinn", "en"),
     "notice_zh": mod.delivered_notice_prefix("Quinn", "zh"),
     "notice_hit_en": mod.delivered_notice_seen("● Delivered to Quinn (taskId=t-member); the report will come back when done", "Quinn", "en"),
-    "notice_hit_zh": mod.delivered_notice_seen("● 已送给 Quinn（taskId=t-member），完工后报告会回来", "Quinn", "zh"),
+    "notice_hit_zh": mod.delivered_notice_seen("● \u5df2\u9001\u7ed9 Quinn\uff08taskId=t-member\uff09\uff0c\u5b8c\u5de5\u540e\u62a5\u544a\u4f1a\u56de\u6765", "Quinn", "zh"),
     "notice_old_lowercase": mod.delivered_notice_seen("● delivered to Quinn (taskId=t-member)", "Quinn", "en"),
-    "notice_wrong_bracket_zh": mod.delivered_notice_seen("● 已送给 Quinn (taskId=t-member)", "Quinn", "zh"),
+    "notice_wrong_bracket_zh": mod.delivered_notice_seen("● \u5df2\u9001\u7ed9 Quinn (taskId=t-member)", "Quinn", "zh"),
     "notice_wrong_codename": mod.delivered_notice_seen("● Delivered to Max (taskId=t-member)", "Quinn", "en"),
 }))
 `;
@@ -110,7 +110,7 @@ describe("e2e-tui.py v3 workflow contract", () => {
 			runPython(["-c", probe, join(root, "scripts/e2e-tui.py")]),
 		) as Record<string, unknown>;
 		expect(out.notice_en).toBe("Delivered to Quinn (taskId=");
-		expect(out.notice_zh).toBe("已送给 Quinn（taskId=");
+		expect(out.notice_zh).toBe("\u5df2\u9001\u7ed9 Quinn\uff08taskId=");
 		expect(out.notice_hit_en).toBe(true);
 		expect(out.notice_hit_zh).toBe(true);
 		expect(out.notice_old_lowercase).toBe(false);

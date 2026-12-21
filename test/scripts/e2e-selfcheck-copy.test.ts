@@ -101,7 +101,7 @@ describe("e2e-tui.py selfcheck production copy", () => {
 		const dir = makeBareRepo({
 			"src/tui/view/text.ts": (source) =>
 				source.replace(
-					'thinkingHint: { en: "thinking…", zh: "正在思考…" },',
+					'thinkingHint: { en: "thinking…", zh: "\u6b63\u5728\u601d\u8003…" },',
 					"",
 				),
 		});
@@ -115,7 +115,7 @@ describe("e2e-tui.py selfcheck production copy", () => {
 	it("no longer ships the stale hand-written cost/view fixtures", () => {
 		const script = readFileSync(scriptPath, "utf8");
 		expect(script).not.toContain("Steward Cost & Token Analysis");
-		expect(script).not.toContain("Steward 成本与 Token 追踪分析");
+		expect(script).not.toContain("Steward \u6210\u672c\u4e0e Token \u8ffd\u8e2a\u5206\u6790");
 		expect(script).not.toContain(
 			'en_view = "● boss · thinking… · esc interrupt"',
 		);
