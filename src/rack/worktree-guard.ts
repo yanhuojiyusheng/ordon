@@ -4169,6 +4169,39 @@ const BIOME_WRITE_FLAGS = new Set([
 	"--write-safe",
 	"--apply-safe",
 	"--apply-unsafe",
+	"--suppress",
+]);
+const BIOME_OPTS_WITH_VALUE = new Set([
+	"--reporter",
+	"--reporter-file",
+	"--config-path",
+	"--config-file",
+	"--reason",
+	"--log-level",
+	"--log-kind",
+	"--max-diagnostics",
+	"--diagnostic-level",
+	"--colors",
+	"--files-max-size",
+	"--indent-style",
+	"--indent-width",
+	"--line-width",
+	"--line-ending",
+	"--quote-style",
+	"--jsx-quote-style",
+	"--trailing-comma",
+	"--semicolons",
+	"--arrow-parentheses",
+	"--bracket-spacing",
+	"--attribute-position",
+	"--bracket-same-line",
+	"--vcs-default-branch",
+	"--formatter-enabled",
+	"--linter-enabled",
+	"--assist-enabled",
+	"--enabled-rules",
+	"--only",
+	"--skip",
 ]);
 const PRETTIER_OPTS_WITH_VALUE = new Set([
 	"--config",
@@ -4286,10 +4319,11 @@ function devToolMutatesForeignPath(
 		let subcommand: string | undefined;
 		let writeMode = false;
 		const operandIndices: number[] = [];
+		const configPaths: Array<string | undefined> = [];
 		let endOpts = false;
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i]!;
-			if (!arg) continue;
+			if (!arg && !raw?.[i]?.expanded) continue;
 			if (!endOpts && arg === "--") {
 				endOpts = true;
 				continue;
@@ -4298,6 +4332,19 @@ function devToolMutatesForeignPath(
 				const eq = arg.indexOf("=");
 				const name = eq >= 0 ? arg.slice(0, eq) : arg;
 				if (BIOME_WRITE_FLAGS.has(name)) writeMode = true;
+				if (name === "--reporter-file") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					if (isForeign(value.resolved)) return true;
+					continue;
+				}
+				if (name === "--config-path" || name === "--config-file") {
+					const value = readDevToolRequiredPathValue(arg, eq, raw, rest, i, ctx);
+					if (value.consumed) i += 1;
+					configPaths.push(value.resolved);
+					continue;
+				}
+				if (BIOME_OPTS_WITH_VALUE.has(name) && eq < 0 && i + 1 < rest.length && !rest[i + 1]!.startsWith("-")) i += 1;
 				continue;
 			}
 			if (subcommand === undefined) {
@@ -4306,12 +4353,18 @@ function devToolMutatesForeignPath(
 			}
 			operandIndices.push(i);
 		}
-		if (
+		const writeSubcommand =
 			subcommand === "init" ||
-			(writeMode && (subcommand === "format" || subcommand === "check" || subcommand === "lint"))
-		) {
+			(writeMode && (subcommand === "format" || subcommand === "check" || subcommand === "lint"));
+		if (writeSubcommand) {
 			for (const idx of operandIndices) {
 				if (isForeign(resolveWordText(raw?.[idx], rest[idx]!, ctx))) return true;
+			}
+		}
+		const migrateWrite = subcommand === "migrate" && writeMode;
+		if ((migrateWrite || writeSubcommand) && configPaths.length > 0) {
+			for (const configPath of configPaths) {
+				if (isForeign(configPath)) return true;
 			}
 		}
 		return false;
