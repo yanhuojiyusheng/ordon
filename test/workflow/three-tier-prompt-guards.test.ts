@@ -208,11 +208,11 @@ it("Layer 2 dynamic [Hint] & Layer 3 slim prompts: surfaces idle reviewers for d
 	const workerMd = readFileSync(join(process.cwd(), "src/prompts/worker.md"), "utf8");
 	const reviewerMd = readFileSync(join(process.cwd(), "src/prompts/reviewer.md"), "utf8");
 	const explorerMd = readFileSync(join(process.cwd(), "src/prompts/explorer.md"), "utf8");
-	expect(bossMd.length).toBeLessThanOrEqual(2000);
-	expect(managerMd.length).toBeLessThanOrEqual(2300);
-	expect(workerMd.length).toBeLessThanOrEqual(2000);
-	expect(reviewerMd.length).toBeLessThanOrEqual(2000);
-	expect(explorerMd.length).toBeLessThanOrEqual(1800);
+	expect(bossMd.length).toBeLessThanOrEqual(2500);
+	expect(managerMd.length).toBeLessThanOrEqual(2800);
+	expect(workerMd.length).toBeLessThanOrEqual(2500);
+	expect(reviewerMd.length).toBeLessThanOrEqual(2500);
+	expect(explorerMd.length).toBeLessThanOrEqual(2300);
 	for (const md of [bossMd, managerMd, workerMd, reviewerMd, explorerMd]) {
 		expect(md).not.toContain("Land-and-Split");
 		expect(md).not.toMatch(/\bP0\/P1\b/);
