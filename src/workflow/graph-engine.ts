@@ -2286,39 +2286,48 @@ function reconcileTerminalWorkflowForHost(
 	hooks: WorkflowEngineHooks,
 	wf: GraphWorkflowRecord,
 ): boolean {
-	const status = wf.status;
-	if (status !== "completed" && status !== "cancelled") return false;
-	const blockedBy = terminalArchiveBlockedBy(host, wf);
-	if (blockedBy) {
-		mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
-			const live = ownWorkflow(ledger, wf.id);
-			if (!live || (live.status !== "completed" && live.status !== "cancelled")) return;
-			live.status = "awaiting_settlement";
-			live.updatedAt = Date.now();
-			markDirty();
+	try {
+		const status = wf.status;
+		if (status !== "completed" && status !== "cancelled") return false;
+		const blockedBy = terminalArchiveBlockedBy(host, wf);
+		if (blockedBy) {
+			mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
+				const live = ownWorkflow(ledger, wf.id);
+				if (!live || (live.status !== "completed" && live.status !== "cancelled")) return;
+				live.status = "awaiting_settlement";
+				live.updatedAt = Date.now();
+				markDirty();
+			});
+			host.onWarning(
+				`workflow ${wf.id} was left ${status} but ${blockedBy}; reset it to awaiting_settlement so finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) can be retried`,
+			);
+			return false;
+		}
+		const archived = archiveWorkflow(host, wf, status, {
+			reason: terminalArchiveReasonOf(wf),
+			finishedAt: wf.updatedAt,
 		});
+		if (!archived.ok) {
+			host.onWarning(`workflow ${wf.id} is ${status} but its archive could not be completed: ${archived.message}; it stays in the ledger for a later retry`);
+			return false;
+		}
+		void finishArchivedWorkflowCloseout(host, hooks, wf, "boss").catch((error) => {
+			appendCrashLog({
+				source: "workflow-reconcile",
+				cwd: host.cwd,
+				summary: `workflow archive reconciliation close-out failed for ${wf.id}: ${(error as Error).message}`,
+				error,
+			});
+		});
+		return true;
+	} catch (error) {
+		// Startup calls this through resumeRunningWorkflowGatesForHost (runtime.start()); a busy/failed state lock must
+		// never abort startup. Keep the ledger row untouched for a later resume to retry.
 		host.onWarning(
-			`workflow ${wf.id} was left ${status} but ${blockedBy}; reset it to awaiting_settlement so finish_wf({ wfId: "${wf.id}", outcome: "cancelled" }) can be retried`,
+			`workflow ${wf.id} terminal archive reconciliation was skipped (kept in the ledger for a later retry): ${error instanceof Error ? error.message : String(error)}`,
 		);
 		return false;
 	}
-	const archived = archiveWorkflow(host, wf, status, {
-		reason: terminalArchiveReasonOf(wf),
-		finishedAt: wf.updatedAt,
-	});
-	if (!archived.ok) {
-		host.onWarning(`workflow ${wf.id} is ${status} but its archive could not be completed: ${archived.message}; it stays in the ledger for a later retry`);
-		return false;
-	}
-	void finishArchivedWorkflowCloseout(host, hooks, wf, "boss").catch((error) => {
-		appendCrashLog({
-			source: "workflow-reconcile",
-			cwd: host.cwd,
-			summary: `workflow archive reconciliation close-out failed for ${wf.id}: ${(error as Error).message}`,
-			error,
-		});
-	});
-	return true;
 }
 
 /** Relaunch `run` nodes that were executing when the process restarted, and reconcile terminal-but-unarchived rows. */

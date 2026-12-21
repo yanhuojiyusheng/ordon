@@ -24,6 +24,7 @@ import {
 	readWorkflowHistory,
 	readWorkflowLedger,
 } from "../../src/workflow/graph-store.ts";
+import { resumeRunningWorkflowGatesForHost } from "../../src/workflow/graph-engine.js";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -32,6 +33,25 @@ const fsHook = vi.hoisted(() => ({
 	failAppendsFor: null as string | null,
 	appendAttempts: 0,
 }));
+
+const lockHook = vi.hoisted(() => ({
+	/** When true, the next `withStateLock` throws a ProjectBusyError once (simulates a contended state lock). */
+	failNextStateLock: false,
+	failures: 0,
+}));
+
+vi.mock("../../src/project/lock.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../src/project/lock.js")>();
+	const withStateLock = ((...args: Parameters<typeof real.withStateLock>) => {
+		if (lockHook.failNextStateLock) {
+			lockHook.failNextStateLock = false;
+			lockHook.failures += 1;
+			throw new real.ProjectBusyError("state.sqlite");
+		}
+		return real.withStateLock(...args);
+	}) as typeof real.withStateLock;
+	return { ...real, withStateLock };
+});
 
 vi.mock("node:fs", async (importOriginal) => {
 	const real = await importOriginal<typeof import("node:fs")>();
@@ -82,11 +102,13 @@ function makeHarness(prefix: string) {
 
 	const running = new Set<string>();
 	const gates = new Map<string, (outcome: { status: "done" | "failed"; text: string }) => void>();
+	const warnings: string[] = [];
 	const rt = new StewardRuntime({
 		cwd: dir,
 		deliverToBoss: () => true,
 		idleCoalesceMs: 0,
 		useConfigNotifyCoalesce: false,
+		onWarning: (message) => warnings.push(message),
 	});
 	trackRuntime(rt);
 	rt.pool.say = async () => {};
@@ -149,7 +171,7 @@ function makeHarness(prefix: string) {
 
 	const waitRunning = (member: string) => waitFor(() => running.has(member), 10_000, `member ${member} running`);
 	const wfOf = (wfId: string) => ownWorkflow(readWorkflowLedger(paths), wfId);
-	return { dir, paths, rt, deliverAs, waitRunning, wfOf };
+	return { dir, paths, rt, deliverAs, waitRunning, wfOf, warnings };
 }
 
 /** A minimal valid archived history record for the given live workflow snapshot (used to stage a partial archive). */
@@ -338,5 +360,78 @@ describe("workflow terminal state / archive atomicity and startup reconciliation
 		expect(h.wfOf(wfId)).toBeUndefined();
 		expect(h.rt.worktreeOf(wfId)).toBeUndefined();
 		expect(readWorkflowHistory(h.paths).find((r) => r.id === wfId)?.status).toBe("cancelled");
+	});
+});
+
+function fakeReconcileHost(h: ReturnType<typeof makeHarness>) {
+	const warnings: string[] = [];
+	const host = {
+		paths: h.paths,
+		cwd: h.dir,
+		stopped: true,
+		closing: false,
+		isPaused: false,
+		reloadAssignedTasks: () => {},
+		assignedTasks: h.rt.assignedTasks,
+		pending: (h.rt as unknown as { pending: Map<string, unknown> }).pending,
+		worktreeOf: (id: string) => h.rt.worktreeOf(id),
+		onWarning: (message: string) => warnings.push(message),
+	};
+	return { host: host as unknown as Parameters<typeof resumeRunningWorkflowGatesForHost>[0], warnings };
+}
+const fakeHooks = {} as unknown as Parameters<typeof resumeRunningWorkflowGatesForHost>[1];
+
+describe("terminal-leftover archive guards and startup lock resilience", () => {
+	it("reconcile does not throw when the state lock is busy: warns, keeps the leftover row, and a later resume retries", async () => {
+		const h = makeHarness("steward-archive-reconcile-demote-lock-");
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Crash mid cancel", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitRunning("w1");
+		mutateWorkflowLedger(h.paths, (ledger, markDirty) => {
+			const live = ownWorkflow(ledger, wfId);
+			if (!live) return;
+			live.status = "cancelled";
+			live.updatedAt = Date.now();
+			markDirty();
+		});
+
+		const { host, warnings } = fakeReconcileHost(h);
+		lockHook.failures = 0;
+		lockHook.failNextStateLock = true;
+		expect(() => resumeRunningWorkflowGatesForHost(host, fakeHooks), "a busy state lock must not break startup").not.toThrow();
+		expect(lockHook.failures, "the busy lock fault must have hit the reconcile mutation").toBe(1);
+		expect(h.wfOf(wfId)?.status, "the leftover row must survive the failed demote untouched").toBe("cancelled");
+		expect(warnings.some((w) => /reconciliation was skipped/.test(w)), `expected a reconciliation warning, got ${JSON.stringify(warnings)}`).toBe(true);
+
+		resumeRunningWorkflowGatesForHost(host, fakeHooks);
+		expect(h.wfOf(wfId)?.status, "a later resume with a free lock demotes the leftover").toBe("awaiting_settlement");
+	});
+
+	it("reconcile archives a completed leftover under a busy lock without throwing, keeping it for the next resume", async () => {
+		const h = makeHarness("steward-archive-reconcile-archive-lock-");
+		fsHook.failAppendsFor = h.paths.workflowHistory;
+		let wfId = "";
+		try {
+			const created = await h.rt.createWf("boss", { nodes: { check: { run: ["echo ok"] } } });
+			expect(created.ok, created.message).toBe(true);
+			wfId = created.wfId!;
+			await waitFor(() => h.wfOf(wfId)?.status === "completed", 15_000, "completed leftover");
+		} finally {
+			fsHook.failAppendsFor = null;
+		}
+
+		const { host, warnings } = fakeReconcileHost(h);
+		lockHook.failures = 0;
+		lockHook.failNextStateLock = true;
+		expect(() => resumeRunningWorkflowGatesForHost(host, fakeHooks), "a busy archive lock must not break startup").not.toThrow();
+		expect(lockHook.failures).toBe(1);
+		expect(h.wfOf(wfId)?.status, "the leftover row must stay when the archive transaction cannot take the lock").toBe("completed");
+		expect(readWorkflowHistory(h.paths).filter((r) => r.id === wfId)).toHaveLength(0);
+		expect(warnings.some((w) => /archive could not be completed/.test(w)), `expected an archive warning, got ${JSON.stringify(warnings)}`).toBe(true);
+
+		resumeRunningWorkflowGatesForHost(host, fakeHooks);
+		expect(h.wfOf(wfId)).toBeUndefined();
+		expect(readWorkflowHistory(h.paths).filter((r) => r.id === wfId)).toHaveLength(1);
 	});
 });
