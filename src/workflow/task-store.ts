@@ -1090,6 +1090,17 @@ export function readTaskLedgerState(paths: StewardPaths, options: LegacyLedgerFa
 				if (!taskId) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} is missing taskId`);
 				}
+				try {
+					assertSafeName(taskId, "task id");
+				} catch (error) {
+					// Same validation as the v2 branch, but v1 keeps its lenient migration contract: skip the malformed row with
+					// a record-level diagnostic instead of failing the whole snapshot (an unsafe id would later make
+					// readTasks/updateTasks throw a raw InvalidNameError from isTaskReportSettled).
+					snapshotInvalid.push(
+						`record #${index + 1} (taskId=${JSON.stringify(taskId)}) has invalid taskId: ${(error as Error).message}`,
+					);
+					continue;
+				}
 				if (typeof entry.target !== "string" || !entry.target.trim()) {
 					throw new TaskLedgerCorruptError(paths.tasks, `record #${index + 1} (taskId=${taskId}) is missing target`);
 				}
