@@ -981,3 +981,73 @@ describe("department manager finish_wf merge into own department main branch", (
 		expect(readWorkflowLedger(h.paths).workflows[wfId2]).toBeUndefined();
 	});
 });
+
+describe("workflow node task cancellation settlement", () => {
+	it("archives a read-only workflow as cancelled when its node task is cancelled and skips downstream dependents", async () => {
+		const h = makeHarness("steward-wf-cancel-readonly-", [
+			{ name: "r1", codename: "Chen", role: "reviewer" },
+			{ name: "w2", codename: "Bob", role: "worker" },
+		]);
+		const upstream = await h.rt.createWf("boss", { target: "r1", goal: "Audit a.ts" });
+		expect(upstream.ok, upstream.message).toBe(true);
+		const aId = upstream.wfId!;
+		await h.waitForMemberRunning("r1");
+		const aTask = readWorkflowLedger(h.paths).workflows[aId]!.nodes.step!.taskId!;
+
+		const downstream = await h.rt.createWf("boss", {
+			nodes: { fix: { target: "w2", goal: "Fix audit findings" } },
+			edges: [{ from: aId, to: "fix", when: "pass" }],
+		});
+		expect(downstream.ok, downstream.message).toBe(true);
+		const bId = downstream.wfId!;
+		expect(readWorkflowLedger(h.paths).workflows[bId]!.nodes.fix!.state).toBe("waiting");
+
+		const cancelled = await h.rt.finishTask("boss", aTask, { outcome: "cancelled", summary: "stop audit" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[aId], 10_000, "cancelled upstream archived");
+		const hist = readWorkflowHistory(h.paths).find((r) => r.id === aId);
+		expect(hist?.status).toBe("cancelled");
+		expect(hist?.reason).toMatch(/Cancelled: task .* was cancelled/i);
+		expect(
+			h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${aId}`) || r.includes(`[WF DONE] ${aId}`)),
+			"a cancelled workflow must not emit completion cards",
+		).toBe(false);
+		expect(h.bossReceipts.some((r) => r.includes(`[WF CANCELLED] ${aId}`))).toBe(true);
+
+		// Upstream cancelled !== completed, so the external pass edge is skipped and w2 is never dispatched.
+		await waitFor(() => Boolean(readWorkflowHistory(h.paths).find((r) => r.id === bId)), 10_000, "downstream settled");
+		const bHist = readWorkflowHistory(h.paths).find((r) => r.id === bId);
+		expect(bHist?.nodeSummary[0]?.state, "the dependent node must be skipped, not run").toBe("skipped");
+		expect(h.runPrompts.filter((p) => p.member === "w2")).toHaveLength(0);
+	});
+
+	it("cancels a write workflow (drops worktree and archives cancelled) instead of leaving it awaiting_settlement", async () => {
+		const h = makeHarness("steward-wf-cancel-write-", [{ name: "w1", codename: "Ada", role: "worker" }]);
+		const created = await h.rt.createWf("boss", { target: "w1", goal: "Edit a.ts", writeScope: ["a.ts"] });
+		expect(created.ok, created.message).toBe(true);
+		const wfId = created.wfId!;
+		await h.waitForMemberRunning("w1");
+		const wt = h.rt.worktreeOf(wfId)!;
+		expect(wt, "write workflow should hold a pipeline worktree").toBeTruthy();
+		const wtPath = wt.path;
+		const branch = wt.branch;
+		const stepTask = readWorkflowLedger(h.paths).workflows[wfId]!.nodes.step!.taskId!;
+
+		const cancelled = await h.rt.finishTask("boss", stepTask, { outcome: "cancelled", summary: "abort write" });
+		expect(cancelled.ok, cancelled.message).toBe(true);
+
+		await waitFor(() => !readWorkflowLedger(h.paths).workflows[wfId], 10_000, "write workflow archived cancelled");
+		const hist = readWorkflowHistory(h.paths).find((r) => r.id === wfId);
+		expect(hist?.status).toBe("cancelled");
+		expect(hist?.reason).toMatch(/Cancelled: task .* was cancelled/i);
+		expect(h.rt.worktreeOf(wfId), "the workflow worktree record must be dropped").toBeUndefined();
+		expect(existsSync(wtPath), "the workflow worktree directory must be removed").toBe(false);
+		expect(git(h.dir, ["branch", "--list", branch]), "the workflow worktree branch must be removed").toBe("");
+		expect(
+			h.bossReceipts.some((r) => r.includes(`[WF COMPLETED] ${wfId}`) || r.includes(`[WF DONE] ${wfId}`)),
+			"a cancelled workflow must not emit completion/settlement cards",
+		).toBe(false);
+		expect(h.bossReceipts.some((r) => r.includes(`[WF CANCELLED] ${wfId}`))).toBe(true);
+	});
+});

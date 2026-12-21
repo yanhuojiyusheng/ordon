@@ -989,6 +989,25 @@ function formatCompletedOrSettlementCard(
 	return lines.join("\n");
 }
 
+function formatCancelledCard(
+	host: RuntimeHost,
+	wf: GraphWorkflowRecord,
+	reason: string,
+	warning?: string,
+): string {
+	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
+	const isSimpleSingle = wf.isSingleShortcut === true && wf.nodeOrder.length === 1 && wf.round === 1;
+	const lines = [`[WF CANCELLED] ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag}`];
+	if (!isSimpleSingle) lines.push(renderGraph(host, wf));
+	if (wf.contributors.length > 0) {
+		lines.push(`Writers: ${wf.contributors.map((m) => `${host.codenameOf(m)}(${m})`).join(", ")}`);
+	}
+	lines.push(`Reason: ${clipText(redactCommandSecrets(reason), 500, "…")}`);
+	if (warning) lines.push(`Warning: ${clipText(redactCommandSecrets(warning), 300, "…")}`);
+	lines.push(`[next] create_wf({ wfId: "${wf.id}", ... })`);
+	return lines.join("\n");
+}
+
 function formatBlockedCard(host: RuntimeHost, wf: GraphWorkflowRecord, node: GraphNodeRecord, reason: string): string {
 	const roundTag = wf.round > 1 ? ` · round #${wf.round}` : "";
 	const lines = [`[WF BLOCKED] ${wf.id}${wf.name ? ` · ${wf.name}` : ""}${roundTag} · node "${node.id}" (${node.kind})`];
@@ -1605,16 +1624,36 @@ async function executeEffects(
 	}
 	const settled = settleQuiescence(host, hooks, wfId, blocked, options);
 	if (settled.inlineNote) inlineNotes.push(settled.inlineNote);
-	if (settled.triggerWfId) {
-		await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
-	}
-	if (settled.completedSnapshot) {
-		const tempNotes = await releaseTemporaryParticipantsForWorkflow(
-			host,
-			settled.completedSnapshot,
-			settled.completedSnapshot.owner,
-		);
+	if (settled.cancelledSnapshot) {
+		const cancelled = settled.cancelledSnapshot;
+		const reason = settled.cancelledReason ?? "workflow cancelled";
+		let dropWarning = "";
+		if (cancelled.worktreeId && host.worktreeOf(cancelled.worktreeId)) {
+			const dropped = await host.settleWorktree(cancelled.worktreeId, "drop", { force: true });
+			if (!dropped.ok) {
+				dropWarning = dropped.message;
+				host.onWarning(`workflow ${cancelled.id} was cancelled but its worktree cleanup failed: ${dropWarning}`);
+			}
+		}
+		archiveWorkflow(host, cancelled, "cancelled", { reason });
+		const card = formatCancelledCard(host, cancelled, reason, dropWarning || undefined);
+		if (options.inline) inlineNotes.push(card);
+		else notifyWorkflowOwner(host, hooks, cancelled, card, { urgent: false, eventType: "delivery" });
+		await triggerDownstreamWorkflows(host, hooks, cancelled.id);
+		const tempNotes = await releaseTemporaryParticipantsForWorkflow(host, cancelled, cancelled.owner);
 		if (options.inline && tempNotes.length > 0) inlineNotes.push(...tempNotes);
+	} else {
+		if (settled.triggerWfId) {
+			await triggerDownstreamWorkflows(host, hooks, settled.triggerWfId);
+		}
+		if (settled.completedSnapshot) {
+			const tempNotes = await releaseTemporaryParticipantsForWorkflow(
+				host,
+				settled.completedSnapshot,
+				settled.completedSnapshot.owner,
+			);
+			if (options.inline && tempNotes.length > 0) inlineNotes.push(...tempNotes);
+		}
 	}
 	hooks.onChange();
 	return { notes: inlineNotes, warnings, parallelNotes };
@@ -1626,7 +1665,13 @@ function settleQuiescence(
 	wfId: string,
 	freshBlocked: Array<{ nodeId: string; reason: string }>,
 	options: { inline?: boolean },
-): { inlineNote?: string; triggerWfId?: string; completedSnapshot?: GraphWorkflowRecord } {
+): {
+	inlineNote?: string;
+	triggerWfId?: string;
+	completedSnapshot?: GraphWorkflowRecord;
+	cancelledSnapshot?: GraphWorkflowRecord;
+	cancelledReason?: string;
+} {
 	const out = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
 		const wf = ownWorkflow(ledger, wfId);
 		if (!wf || wf.status !== "running") return undefined;
@@ -1644,6 +1689,19 @@ function settleQuiescence(
 				blockedNode.blockReason ??
 				"workflow blocked";
 			return { kind: "blocked" as const, snapshot: structuredClone(wf), blockedNode: structuredClone(blockedNode), reason };
+		}
+
+		// A node task was cancelled (e.g. cascade cancellation) and nothing is running or blocked: settle the whole workflow as cancelled instead of treating it as a clean completion.
+		const cancelledNodes = nodes.filter((n) => n.state === "cancelled");
+		if (cancelledNodes.length > 0) {
+			wf.status = "cancelled";
+			wf.notifiedSeq = wf.activitySeq;
+			wf.updatedAt = Date.now();
+			markDirty();
+			const reason = cancelledNodes
+				.map((n) => `node "${n.id}": ${n.blockReason ?? "task was cancelled"}`)
+				.join("; ");
+			return { kind: "cancelled" as const, snapshot: structuredClone(wf), reason };
 		}
 
 		// Reached clean completion! Check whether this pipeline holds an active git worktree.
@@ -1672,6 +1730,11 @@ function settleQuiescence(
 		if (options.inline) return { inlineNote: card, triggerWfId: out.snapshot.id };
 		notifyWorkflowOwner(host, hooks, out.snapshot, card, { urgent: true, eventType: "blocker" });
 		return { triggerWfId: out.snapshot.id };
+	}
+
+	if (out.kind === "cancelled") {
+		// Worktree drop is async, so archive/notify/downstream wake-up run in executeEffects after the drop attempt.
+		return { cancelledSnapshot: out.snapshot, cancelledReason: out.reason };
 	}
 
 	if (out.kind === "awaiting_settlement") {
@@ -1874,6 +1937,7 @@ export function onWorkflowTaskSettledForHost(
 				if (node.taskId !== taskId) continue;
 				if (outcome === "cancelled" && !isTerminalNodeState(node.state)) {
 					node.state = "cancelled";
+					node.blockReason = `Cancelled: task ${taskId} was cancelled`;
 					node.updatedAt = ctx.now;
 					skipOutgoing(wf, node.id);
 					dirty = true;
