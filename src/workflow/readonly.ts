@@ -1,4 +1,4 @@
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -1204,11 +1204,21 @@ export function rewriteReadOnlyBashToolCall(
 	return true;
 }
 
+const GITDIR_FILE_LINE_RE = /^gitdir:\s*(.+?)\s*$/m;
+const SCRATCH_WORKTREE_NAME_RE = /^scratch-[^/]+$/i;
+
 /**
  * Resolve an optional writable git worktree admin directory (`<projectRoot>/.git/worktrees/<name>`).
- * Fail-closed: refuses symlinks, non-directories, or any path outside `<realProjectRoot>/.git/worktrees/`.
+ * Fail-closed: refuses symlinks, non-directories, or any path that is not a direct child of
+ * `<realProjectRoot>/.git/worktrees/`. When `expectedWorktreeReal` is supplied (used on auto-discovery from
+ * `<worktree>/.git`), also verifies the reverse `<gitDir>/gitdir` pointer resolves back to `expectedWorktreeReal`
+ * so a worker cannot tamper with its `.git` file to hijack a sibling worktree's git admin directory.
  */
-function resolveSafeWorktreeGitDir(writableGitDir: string | undefined, projectRoot: string | undefined): string | undefined {
+function resolveSafeWorktreeGitDir(
+	writableGitDir: string | undefined,
+	projectRoot: string | undefined,
+	expectedWorktreeReal?: string,
+): string | undefined {
 	if (!writableGitDir?.trim() || !projectRoot?.trim()) return undefined;
 	try {
 		const rootReal = realpathSync(resolve(projectRoot));
@@ -1217,7 +1227,16 @@ function resolveSafeWorktreeGitDir(writableGitDir: string | undefined, projectRo
 		const st = lstatSync(candidateAbs);
 		if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
 		const candidateReal = realpathSync(candidateAbs);
-		if (!candidateReal.startsWith(`${worktreesGitRoot}/`) || candidateReal === worktreesGitRoot) return undefined;
+		if (dirname(candidateReal) !== worktreesGitRoot) return undefined;
+		if (expectedWorktreeReal) {
+			const backPtrFile = join(candidateReal, "gitdir");
+			const backSt = lstatSync(backPtrFile);
+			if (backSt.isSymbolicLink() || !backSt.isFile()) return undefined;
+			const backRaw = readFileSync(backPtrFile, "utf8").trim();
+			if (!backRaw) return undefined;
+			const backWorktreeReal = realpathSync(dirname(resolve(candidateReal, backRaw)));
+			if (backWorktreeReal !== expectedWorktreeReal) return undefined;
+		}
 		return candidateReal;
 	} catch {
 		return undefined;
@@ -1225,11 +1244,76 @@ function resolveSafeWorktreeGitDir(writableGitDir: string | undefined, projectRo
 }
 
 /**
+ * Auto-discover a linked worktree's `.git/worktrees/<id>` admin directory from `<realWorktreeDir>/.git`.
+ * Fail-closed: refuses symlinks, non-files, escaping paths, and sibling gitdir spoofing.
+ */
+function discoverWorktreeGitDir(realWorktreeDir: string, projectRoot: string | undefined): string | undefined {
+	if (!projectRoot?.trim()) return undefined;
+	try {
+		const dotGit = join(realWorktreeDir, ".git");
+		const st = lstatSync(dotGit);
+		if (st.isSymbolicLink() || !st.isFile()) return undefined;
+		const content = readFileSync(dotGit, "utf8");
+		const match = GITDIR_FILE_LINE_RE.exec(content);
+		if (!match?.[1]) return undefined;
+		const candidate = resolve(realWorktreeDir, match[1]);
+		return resolveSafeWorktreeGitDir(candidate, projectRoot, realWorktreeDir);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Resolve verified personal `scratch-*` linked git worktrees under a member's `ownWorktreesDir`
+ * (`<projectRoot>/.pi/steward/teams/<team>/members/<dir>/worktrees/scratch-*`).
+ * Only real tool-created linked git worktrees matching `scratch-*` are returned — never `ownWorktreesDir` itself
+ * (which may contain frozen task worktrees), never plain directories, and never symlinks.
+ */
+function resolveSafeOwnScratchWorktrees(
+	ownWorktreesDir: string | undefined,
+	projectRoot: string | undefined,
+	realOwn: string,
+): Array<{ wtDir: string; gitDir: string }> {
+	if (!ownWorktreesDir?.trim() || !projectRoot?.trim()) return [];
+	try {
+		const rootReal = realpathSync(resolve(projectRoot));
+		const dirAbs = resolve(ownWorktreesDir.trim());
+		const dirSt = lstatSync(dirAbs);
+		if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) return [];
+		const dirReal = realpathSync(dirAbs);
+		if (!dirReal.startsWith(`${rootReal}/`) || dirReal === rootReal) return [];
+		const out: Array<{ wtDir: string; gitDir: string }> = [];
+		for (const name of readdirSync(dirReal)) {
+			if (!SCRATCH_WORKTREE_NAME_RE.test(name)) continue;
+			const entryAbs = join(dirReal, name);
+			let entrySt: ReturnType<typeof lstatSync>;
+			try {
+				entrySt = lstatSync(entryAbs);
+			} catch {
+				continue;
+			}
+			if (entrySt.isSymbolicLink() || !entrySt.isDirectory()) continue;
+			const entryReal = realpathSync(entryAbs);
+			if (entryReal === realOwn) continue;
+			const gitDir = discoverWorktreeGitDir(entryReal, projectRoot);
+			if (!gitDir) continue;
+			out.push({ wtDir: entryReal, gitDir });
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+/**
  * Build a Linux `bwrap` OS-level write-boundary sandbox for an isolated worktree:
  * - mounts the entire host filesystem read-only (`--ro-bind / /`), so the main repository, sibling worktrees,
  *   main `.git/refs`, `node_modules/.pnpm`, and `$HOME` are kernel-enforced `EROFS`;
- * - opens ONLY `--bind <ownWorktree> <ownWorktree>` for writes (plus ephemeral `/tmp` tmpfs when cwd is not under `/tmp`,
- *   ephemeral `node_modules` overlay/tmpfs caches, and validated `.pi/steward/tmp`);
+ * - opens ONLY `--bind <ownWorktree> <ownWorktree>` for writes, plus its auto-discovered (and reverse-verified)
+ *   `<projectRoot>/.git/worktrees/<id>` admin dir so git operations writing `index.lock` do not hit `EROFS`,
+ *   verified personal `scratch-*` linked worktrees under `ownWorktreesDir` (and their git admin dirs),
+ *   ephemeral `/tmp` tmpfs when cwd is not under `/tmp`, ephemeral `node_modules` overlay/tmpfs caches,
+ *   and validated `.pi/steward/tmp`;
  * - redirects `XDG_CACHE_HOME` and `npm_config_cache` into `/tmp` when `/tmp` is tmpfs-mounted so build/test tools
  *   never fail on read-only `$HOME/.cache`.
  *
@@ -1239,7 +1323,7 @@ function resolveSafeWorktreeGitDir(writableGitDir: string | undefined, projectRo
 export function worktreeSandboxCommand(
 	command: string,
 	ownWorktreeDir: string,
-	options?: { useTmpOverlay?: boolean; projectRoot?: string; writableGitDir?: string },
+	options?: { useTmpOverlay?: boolean; projectRoot?: string; writableGitDir?: string; ownWorktreesDir?: string },
 ): string[] | undefined {
 	if (process.platform !== "linux") return undefined;
 	const bwrap = findOnPath("bwrap");
@@ -1260,7 +1344,22 @@ export function worktreeSandboxCommand(
 		useTmpOverlay: options?.useTmpOverlay ?? supportsTmpOverlay(bwrap),
 	});
 	const tmpMounts = stewardTmpMount(options?.projectRoot, { tmpfsCoversTmp });
-	const safeGitDir = resolveSafeWorktreeGitDir(options?.writableGitDir, options?.projectRoot);
+	const safeGitDir = options?.writableGitDir
+		? resolveSafeWorktreeGitDir(options.writableGitDir, options.projectRoot)
+		: discoverWorktreeGitDir(realOwn, options?.projectRoot);
+	const scratchWorktrees = resolveSafeOwnScratchWorktrees(options?.ownWorktreesDir, options?.projectRoot, realOwn);
+	const boundDirs = new Set<string>([realOwn]);
+	const extraBinds: string[] = [];
+	const addBind = (dir: string | undefined): void => {
+		if (!dir || boundDirs.has(dir)) return;
+		boundDirs.add(dir);
+		extraBinds.push("--bind", dir, dir);
+	};
+	addBind(safeGitDir);
+	for (const scratch of scratchWorktrees) {
+		addBind(scratch.wtDir);
+		addBind(scratch.gitDir);
+	}
 	const cacheEnv = tmpfsCoversTmp
 		? ["--setenv", "XDG_CACHE_HOME", "/tmp/.steward-cache", "--setenv", "npm_config_cache", "/tmp/.steward-npm"]
 		: [];
@@ -1272,7 +1371,7 @@ export function worktreeSandboxCommand(
 		"--proc", "/proc",
 		...(tmpfsCoversTmp ? ["--tmpfs", "/tmp"] : []),
 		"--bind", realOwn, realOwn,
-		...(safeGitDir ? ["--bind", safeGitDir, safeGitDir] : []),
+		...extraBinds,
 		...nmMounts,
 		...tmpMounts,
 		...cacheEnv,
@@ -1290,7 +1389,13 @@ export function worktreeSandboxCommand(
 export function rewriteWorktreeSandboxBashToolCall(
 	record: { toolName?: string; input?: Record<string, unknown>; args?: Record<string, unknown> },
 	cwd: string,
-	options: { enabled?: boolean; sandboxAvailable?: (dir: string) => boolean; projectRoot?: string; writableGitDir?: string } = {},
+	options: {
+		enabled?: boolean;
+		sandboxAvailable?: (dir: string) => boolean;
+		projectRoot?: string;
+		writableGitDir?: string;
+		ownWorktreesDir?: string;
+	} = {},
 ): boolean {
 	if (options.enabled === false) return false;
 	if (record.toolName !== "bash") return false;
@@ -1302,6 +1407,7 @@ export function rewriteWorktreeSandboxBashToolCall(
 	const argv = worktreeSandboxCommand(command, cwd, {
 		...(options.projectRoot ? { projectRoot: options.projectRoot } : {}),
 		...(options.writableGitDir ? { writableGitDir: options.writableGitDir } : {}),
+		...(options.ownWorktreesDir ? { ownWorktreesDir: options.ownWorktreesDir } : {}),
 	});
 	if (!argv) return false;
 	args.command = shellJoin(argv);

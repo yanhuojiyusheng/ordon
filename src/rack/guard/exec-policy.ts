@@ -321,6 +321,7 @@ export function authorizeExecutionToolCall(
 				enabled: true,
 				...(policy.sandboxAvailable ? { sandboxAvailable: policy.sandboxAvailable } : {}),
 				...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+				...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
 			});
 		}
 		rewriteWorktreeBashEnv(record, policy.cwd, {
@@ -396,6 +397,7 @@ export function authorizeShellCommand(
 	if (policy.mode === "worktree_isolated" && policy.enableWorktreeSandbox && checkSandbox(policy.cwd)) {
 		sandboxArgv = worktreeSandboxCommand(nextCmd, policy.cwd, {
 			...(policy.repoRoot ? { projectRoot: policy.repoRoot } : {}),
+			...(policy.ownWorktreesDir ? { ownWorktreesDir: policy.ownWorktreesDir } : {}),
 		});
 	} else if (policy.mode === "readonly_sandbox" && policy.enableReadonlySandbox && checkSandbox(policy.cwd)) {
 		sandboxArgv = sandboxCommand(nextCmd, policy.cwd, {

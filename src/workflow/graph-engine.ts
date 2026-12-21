@@ -1469,10 +1469,16 @@ function launchRun(host: RuntimeHost, hooks: WorkflowEngineHooks, wfId: string, 
 		}
 	}
 
+	const ownerOwnWorktreesDir = wf.owner !== "boss" ? workflowOwnerOwnWorktreesDir(host, wf.owner) : undefined;
 	const nonBossSandboxWrap =
 		wf.owner !== "boss" && target.isolated
 			? (cmd: string, dir: string): string[] | undefined =>
-					sandboxAvailable(dir) ? worktreeSandboxCommand(cmd, dir, { projectRoot: host.cwd }) : undefined
+					sandboxAvailable(dir)
+						? worktreeSandboxCommand(cmd, dir, {
+								projectRoot: host.cwd,
+								...(ownerOwnWorktreesDir ? { ownWorktreesDir: ownerOwnWorktreesDir } : {}),
+							})
+						: undefined
 			: undefined;
 
 	void (async () => {
