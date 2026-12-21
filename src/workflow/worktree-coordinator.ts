@@ -540,18 +540,19 @@ export class WorktreeCoordinator {
 		}
 		// A new binding (new task/new worktree) may have been installed during the reset: that lock is not ours, never release it.
 		const replaced = this.boundWorktrees.get(member) !== current;
+		// The displaced (still registered) checkout's lock closure is safe to release as soon as this reset is confirmed, no
+		// matter whether this call still has an in-memory binding (`current`). The ghost-registration path below (no `current`, e.g.
+		// when a retry follows the `registered !== current.dir` branch that already dropped the local binding) must not skip it,
+		// otherwise the old checkout's shared worktree lock stays held forever (merge/drop/prune keep answering ProjectBusyError).
+		if (confirmed && displaced && displaced.dir === dir) {
+			this.displacedBindings.delete(member);
+			this.releaseOnce(displaced);
+		}
 		if (!current) {
 			// Ghost registration: no in-memory lock belongs to this process; the pool-side release already cleared (confirmed) or kept (unconfirmed) the directory trace.
 			if (confirmed) return undefined;
 			if (options.requireConfirmed) throw new WorktreeError(reason, reasonZh);
 			return `the member directory could not be reset: ${reason}. The isolation directory stays protected; review it after the member leaves.`;
-		}
-		if (confirmed && displaced) {
-			// The directory the pool registered was the displaced one and it just confirmed: its closure is safe to release now.
-			if (displaced.dir === dir) {
-				this.displacedBindings.delete(member);
-				this.releaseOnce(displaced);
-			}
 		}
 		if (!replaced && confirmed) {
 			this.boundWorktrees.delete(member);
