@@ -927,6 +927,7 @@ export function settleTaskOutcomeForHost(
 			if (!host.closing) rec.metricStatus = metricStatus;
 			clearTaskRun(rec);
 			rec.state = "pending_review";
+			if (rec.deliveredAt === undefined) rec.deliveredAt = finishedAt;
 			bumpTaskStateRevision(rec);
 			markDirty();
 		} else if (rec && error) {
@@ -939,7 +940,10 @@ export function settleTaskOutcomeForHost(
 				keptActiveOnApiError = true;
 				markDirty();
 			} else {
-				if (!host.pending.has(taskId)) rec.state = "pending_review";
+				if (!host.pending.has(taskId)) {
+					rec.state = "pending_review";
+					if (rec.deliveredAt === undefined) rec.deliveredAt = finishedAt;
+				}
 				if (!reported) {
 					rec.lastReportText = timeoutDetail
 						? `Failed: ${redactCommandSecrets(error)}; ${timeoutDetail}`
