@@ -790,16 +790,13 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			}
 			let moduleFilter: string | undefined;
 			const memberParts: string[] = [];
+			const moduleUsage = t("Usage: /steward profile --module <module>", "用法：/steward profile --module <模块名>");
 			for (let i = 0; i < rest.length; i += 1) {
 				const token = rest[i]!;
 				if (token === "--module" || token === "-m") {
 					const val = rest[i + 1]?.trim();
 					if (!val) {
-						notify(
-							ctx,
-							t("Usage: /steward profile --module <module>", "用法：/steward profile --module <模块名>"),
-							"warning",
-						);
+						notify(ctx, moduleUsage, "warning");
 						return;
 					}
 					moduleFilter = val;
@@ -807,7 +804,14 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					continue;
 				}
 				if (token.startsWith("--module=")) {
-					moduleFilter = token.slice("--module=".length).trim() || undefined;
+					const val = token.slice("--module=".length).trim();
+					// An empty value must not silently drop the filter and print the whole team: fail closed with the usage hint,
+					// exactly like the bare `--module` form above.
+					if (!val) {
+						notify(ctx, moduleUsage, "warning");
+						return;
+					}
+					moduleFilter = val;
 					continue;
 				}
 				memberParts.push(token);

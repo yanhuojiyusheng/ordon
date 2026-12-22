@@ -45,7 +45,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
 /steward plan                   # 打开视图「[3] 计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端按界面语言输出纯文本，仅本地化生成的结构标签、不改写用户正文中的目标/备注/步骤，模型侧 get_wf 保持英文；print/JSON 模式正文写 stderr，stdout 只留宿主事件流）
-/steward profile [成员|--module <模块>|reset <成员|all>]  # 查看或重置成员客观履历（熟悉模块、首次验收通过率、平均返工、检查首过率、中位耗时与 Token、审查员检出/采纳统计与最近工作；模型侧通过 get_wf({ section: "profiles" }) 只读查看，清除/重置仅限 CLI 且保留 task-history.jsonl）
+/steward profile [成员|--module <模块>|reset <成员|all>]  # 查看或重置成员客观履历（熟悉模块、首次验收通过率、平均返工、检查首过率、中位耗时与 Token、审查员检出/采纳统计与最近工作；`--module` 必须带值，空值 `--module=` 会提示用法而不是列出全员；模型侧通过 get_wf({ section: "profiles" }) 只读查看，清除/重置仅限 CLI 且保留 task-history.jsonl）
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <标题>] / drop <taskId|--all> [--force] / prune（drop 默认拒绝未验收交付，--force 强制丢弃）
 /steward team [list|create|use|clear|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；team clear 清空指定/当前团队，仅用户可操作，对 boss 完全透明）
 /steward logs [行数|clear]      # 查看（或清空）全局崩溃和运行告警日志 ~/.pi/steward/logs/crash.log（默认最近 60 行）
