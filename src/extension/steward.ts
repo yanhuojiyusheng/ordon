@@ -402,6 +402,8 @@ export interface StewardCommandDeps {
 		taskMetrics?(): TaskMetricRecord[];
 		tokenTraces?(): TokenTraceRecord[];
 		taskVerifications?(): import("../workflow/verification.js").WorktreeVerificationLedger[];
+		liveWorkflows?(): import("../workflow/graph-model.js").GraphWorkflowRecord[];
+		workflowHistory?(): import("../workflow/graph-model.js").GraphWorkflowHistoryRecord[];
 		focus: string | undefined;
 		focusOn(name: string | undefined): { ok: true; who: string } | { ok: false; message: string; messageZh?: string };
 		config: { bossDelivery: string } & Partial<import("../team/types.js").StewardConfig>;
@@ -858,7 +860,9 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 			const traces = runtime.tokenTraces?.() ?? [];
 			const roster = runtime.costRoster?.() ?? [];
 			const verifications = runtime.taskVerifications?.() ?? [];
-			if (traces.length > 0 || metrics.length > 0 || verifications.length > 0) {
+			const workflows = runtime.liveWorkflows?.() ?? [];
+			const workflowHistory = runtime.workflowHistory?.() ?? [];
+			if (traces.length > 0 || metrics.length > 0 || verifications.length > 0 || workflows.length > 0 || workflowHistory.length > 0) {
 				const snap = buildCostSnapshot({
 					...(boss ? { boss } : {}),
 					members: rows,
@@ -866,6 +870,8 @@ export async function runStewardCommand(args: string, deps: StewardCommandDeps):
 					traces,
 					tasks,
 					taskHistory,
+					workflows,
+					workflowHistory,
 					roster,
 					verifications,
 				});
@@ -1271,6 +1277,8 @@ export default function (pi: ExtensionAPI) {
 						traces: runtime?.tokenTraces() ?? [],
 						tasks: runtime?.inFlightTasks() ?? [],
 						taskHistory: runtime?.taskHistory() ?? [],
+						workflows: runtime?.liveWorkflows?.() ?? [],
+						workflowHistory: runtime?.workflowHistory?.() ?? [],
 						roster: runtime?.costRoster?.() ?? [],
 						verifications: runtime?.taskVerifications?.() ?? [],
 					};

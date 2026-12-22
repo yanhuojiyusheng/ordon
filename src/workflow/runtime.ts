@@ -40,7 +40,7 @@ import type {
 	MemberGetWfParams,
 	MemberUpdateWfParams,
 } from "../tools/wf-schema.js";
-import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
 import {
 	activeWorkflowIdsForOwnerForHost,
 	createWfForHost,
@@ -5554,6 +5554,7 @@ export class StewardRuntime {
 				text: rec.text,
 				createdAt: rec.createdAt,
 				...(startedAt !== undefined ? { startedAt } : {}),
+				...(rec.deliveredAt !== undefined ? { deliveredAt: rec.deliveredAt } : {}),
 				...(worktreeBranch ? { worktreeBranch } : {}),
 				...(rec.reportPath ? { reportPath: rec.reportPath } : {}),
 				...(rec.deliverableVersion !== undefined ? { deliverableVersion: rec.deliverableVersion } : {}),
@@ -5563,6 +5564,8 @@ export class StewardRuntime {
 				...(rec.plan ? { plan: rec.plan } : {}),
 				...(rec.pool ? { poolName: rec.pool } : {}),
 				...(rec.waitingPool ? { waitingPool: true } : {}),
+				...(rec.waitingDependency ? { waitingDependency: true } : {}),
+				...(rec.workflowId ? { workflowId: rec.workflowId } : {}),
 			});
 		}
 		for (const [taskId, job] of this.pending) {
@@ -5604,6 +5607,24 @@ export class StewardRuntime {
 	/** Return all persisted per-task worktree verification ledgers (read-only, used for duplicate verification stats). */
 	taskVerifications(): import("./verification.js").WorktreeVerificationLedger[] {
 		return readAllTaskVerifications(this.paths);
+	}
+
+	/** Return all live v3 workflows from `workflows.json` (read-only, for `/steward cost` orchestration diagnostics). */
+	liveWorkflows(): import("./graph-model.js").GraphWorkflowRecord[] {
+		try {
+			return Object.values(readWorkflowLedger(this.paths).workflows);
+		} catch {
+			return [];
+		}
+	}
+
+	/** Return archived v3 workflows from `workflow-history.jsonl` (read-only, for `/steward cost` orchestration diagnostics). */
+	workflowHistory(): import("./graph-model.js").GraphWorkflowHistoryRecord[] {
+		try {
+			return readWorkflowHistory(this.paths);
+		} catch {
+			return [];
+		}
 	}
 
 	/** /** Return the locally persisted history of closed/stopped tasks (newest first). */

@@ -49,8 +49,19 @@ export function renderDiagTab(
 	const w = canvas.width;
 	const { bili, cacheHealth, byTool, byEdge, byTrigger, costSplit } = snapshot.traceSummary;
 	const { scheduling } = snapshot;
+	const orch = scheduling.orchestration;
+	const hasOrch = Boolean(
+		orch &&
+			(orch.bossWakes > 0 ||
+				orch.bossActiveQueries > 0 ||
+				orch.autoTransitions > 0 ||
+				orch.queuedTasks > 0 ||
+				orch.idleWithAssignableMs > 0 ||
+				orch.stalledForSuperiorNodes > 0 ||
+				orch.workflows.length > 0),
+	);
 
-	if (!snapshot.hasTraces && scheduling.kpis.totalVerifyRuns === 0) {
+	if (!snapshot.hasTraces && scheduling.kpis.totalVerifyRuns === 0 && !hasOrch) {
 		state.scrollLimit = 0;
 		const inner = drawBoxSection(
 			canvas,
@@ -188,6 +199,92 @@ export function renderDiagTab(
 			});
 		}
 
+		if (hasOrch || snapshot.hasTraces) {
+			lines.push({ text: "", style: palette.style("dim") });
+		}
+	}
+
+	// Section 0b: Objective orchestration flow & friction diagnostics (no org-form scoring or leaderboards)
+	if (hasOrch && orch) {
+		lines.push(
+			sectionHeader(
+				pickLang(lang, bi("Orchestration flow & friction (objective)", "编排流转与摩擦（客观观测）")),
+				palette,
+			),
+		);
+		if (orch.bossWakes > 0 || orch.bossActiveQueries > 0) {
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Boss wakes: ${orch.bossWakes} (${orch.bossEventWakes} event) · Active queries: ${orch.bossActiveQueries} (${orch.bossQueryTurns} turns) · Repeated: ${orch.repeatedQueries} queries, ${orch.repeatedStatusWakes} status wakes`,
+						`  Boss 唤醒：${orch.bossWakes}次（事件 ${orch.bossEventWakes}）· 主动查询：${orch.bossActiveQueries}次（${orch.bossQueryTurns}轮）· 重复：查询 ${orch.repeatedQueries}次 / 状态 ${orch.repeatedStatusWakes}轮`,
+					),
+				),
+				style: orch.repeatedQueries > 0 ? palette.style("warning") : palette.style("text"),
+			});
+		}
+		if (orch.autoTransitions > 0 || orch.manualReworks > 0 || orch.workflows.length > 0) {
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Auto transitions: ${orch.autoTransitions} (0-wakeup) · Manual reworks: ${orch.manualReworks} · Workflows: ${orch.workflows.length}`,
+						`  自动节点转换：${orch.autoTransitions}次（0唤醒）· 上级返工：${orch.manualReworks}轮 · 工作流：${orch.workflows.length}条`,
+					),
+				),
+				style: palette.style("muted"),
+			});
+		}
+		if (orch.queuedTasks > 0 || orch.idleWithAssignableMs > 0) {
+			const avgQ = orch.avgQueueMs !== undefined ? formatDuration(orch.avgQueueMs) : "-";
+			const idleOverlap =
+				orch.idleWithAssignableMs > 0
+					? pickLang(
+							lang,
+							bi(
+								` · Idle w/ assignable: ${formatDuration(orch.idleWithAssignableMs)} (${fmtRate(orch.idleWithAssignableShare)} wall)`,
+								` · 空闲×可分配重叠：${formatDuration(orch.idleWithAssignableMs)}（${fmtRate(orch.idleWithAssignableShare)}墙钟）`,
+							),
+						)
+					: "";
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Queueing (${orch.queuedTasks}): total ${formatDuration(orch.totalQueueMs)} · avg ${avgQ} · max ${formatDuration(orch.maxQueueMs)}${idleOverlap}`,
+						`  任务排队（${orch.queuedTasks}项）：总 ${formatDuration(orch.totalQueueMs)} · 均 ${avgQ} · 最长 ${formatDuration(orch.maxQueueMs)}${idleOverlap}`,
+					),
+				),
+				style: orch.idleWithAssignableMs > 0 ? palette.style("warning") : palette.style("muted"),
+			});
+		}
+		if (orch.stalledForSuperiorNodes > 0) {
+			const avgSup = orch.avgSuperiorWaitMs !== undefined ? formatDuration(orch.avgSuperiorWaitMs) : "-";
+			lines.push({
+				text: pickLang(
+					lang,
+					bi(
+						`  Waiting on superior: ${orch.stalledForSuperiorNodes} nodes · total ${formatDuration(orch.totalSuperiorWaitMs)} · avg ${avgSup}`,
+						`  等待上级操作停滞：${orch.stalledForSuperiorNodes}节点 · 总 ${formatDuration(orch.totalSuperiorWaitMs)} · 均 ${avgSup}`,
+					),
+				),
+				style: palette.style("muted"),
+			});
+		}
+		const wfRows = orch.workflows.slice(0, 6);
+		if (wfRows.length > 0) {
+			const labelW = Math.min(28, Math.max(14, ...wfRows.map((r) => visibleWidth(r.label))));
+			for (const wf of wfRows) {
+				const lbl = padCols(clipByWidth(wf.label, labelW, palette.ascii), labelW);
+				const workPart = wf.workMs > 0 ? pickLang(lang, bi(` work ${formatDuration(wf.workMs)}`, ` 执行 ${formatDuration(wf.workMs)}`)) : "";
+				const autoPart = wf.autoTransitions > 0 ? pickLang(lang, bi(` auto ${wf.autoTransitions}`, ` 跳${wf.autoTransitions}`)) : "";
+				lines.push({
+					text: `  ${lbl}  ${wf.status.padEnd(10)}  ${fmtTok(wf.tokens).padStart(7)}  ${fmtUsd(wf.cost).padStart(7)}  wall ${formatDuration(wf.wallMs)}${workPart}${autoPart}`,
+					style: palette.style("text"),
+				});
+			}
+		}
 		if (snapshot.hasTraces) {
 			lines.push({ text: "", style: palette.style("dim") });
 		}

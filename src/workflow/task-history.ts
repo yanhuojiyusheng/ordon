@@ -120,6 +120,7 @@ export interface InFlightTaskRecord {
 	text: string;
 	createdAt: number;
 	startedAt?: number;
+	deliveredAt?: number;
 	worktreeBranch?: string;
 	reportPath?: string;
 	deliverableVersion?: number;
@@ -131,6 +132,10 @@ export interface InFlightTaskRecord {
 	poolName?: string;
 	/** True when this task is currently waiting in a pool's FIFO queue for an idle member. */
 	waitingPool?: boolean;
+	/** True when this task is waiting on an unmet upstream dependency. */
+	waitingDependency?: boolean;
+	/** Owning v3 workflow ID when this task is a workflow step. */
+	workflowId?: string;
 }
 
 /* Synchronous sleep on the main thread (Node allows `Atomics.wait` on a SharedArrayBuffer). */

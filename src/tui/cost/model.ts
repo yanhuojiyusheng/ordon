@@ -372,8 +372,13 @@ export function buildCostSnapshot(input: CostSnapshotInput): CostSnapshot {
 	const scheduling = analyzeSchedulingCost({
 		traces: input.traces,
 		metrics: input.metrics,
+		tasks: input.tasks,
 		taskHistory: input.taskHistory,
+		workflows: input.workflows,
+		workflowHistory: input.workflowHistory,
+		activity,
 		verifications: input.verifications,
+		now,
 	});
 
 	return {
@@ -887,13 +892,27 @@ function fmtCompactUsd(cost: number): string {
 	return `$${cost.toFixed(4)}`;
 }
 
-/** Render a concise plain-text Boss scheduling cost breakdown & KPIs appended to `/steward cost --plain`. */
+/** Render a concise plain-text Boss scheduling cost breakdown & objective orchestration diagnostics appended to `/steward cost --plain`. */
 export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang: StewardLanguage = "en"): string[] {
-	const { kpis } = analysis;
-	if (!analysis.hasBossTurns && kpis.totalVerifyRuns === 0) return [];
+	const { kpis, orchestration: orch } = analysis;
+	const hasOrch = Boolean(
+		orch &&
+			(orch.bossWakes > 0 ||
+				orch.bossActiveQueries > 0 ||
+				orch.autoTransitions > 0 ||
+				orch.queuedTasks > 0 ||
+				orch.idleWithAssignableMs > 0 ||
+				orch.stalledForSuperiorNodes > 0 ||
+				orch.workflows.length > 0),
+	);
+	if (!analysis.hasBossTurns && kpis.totalVerifyRuns === 0 && !hasOrch) return [];
 	const t = (en: string, zh: string): string => pickLang(lang, { en, zh });
 	const pct = (v: number | undefined): string => (v === undefined ? "-" : `${Math.round(v * 100)}%`);
-	const lines: string[] = [t("Boss scheduling cost breakdown:", "Boss 调度成本分析：")];
+	const lines: string[] = [];
+
+	if (analysis.hasBossTurns || kpis.totalVerifyRuns > 0) {
+		lines.push(t("Boss scheduling cost breakdown:", "Boss 调度成本分析："));
+	}
 
 	if (analysis.hasBossTurns) {
 		const nonZero = analysis.categories.filter((c) => c.turns > 0).sort((a, b) => b.tokens - a.tokens || b.cost - a.cost);
@@ -959,6 +978,63 @@ export function renderBossSchedulingPlain(analysis: SchedulingCostAnalysis, lang
 				`  重复验证耗时：${formatDuration(kpis.duplicateVerifyDurationMs)}（重复 ${kpis.duplicateVerifyRuns}/${kpis.totalVerifyRuns} 次，总验证 ${formatDuration(kpis.totalVerifyDurationMs)}）`,
 			),
 		);
+	}
+
+	if (hasOrch && orch) {
+		if (lines.length > 0) lines.push("");
+		lines.push(t("Orchestration flow & friction (objective):", "编排流转与摩擦指标（客观观测）："));
+		if (orch.bossWakes > 0 || orch.bossActiveQueries > 0) {
+			lines.push(
+				t(
+					`  Boss wakes: ${orch.bossWakes} (${orch.bossEventWakes} event) · active queries: ${orch.bossActiveQueries} (${orch.bossQueryTurns} turns) · repeated: ${orch.repeatedQueries} queries, ${orch.repeatedStatusWakes} status wakes`,
+					`  Boss 唤醒：${orch.bossWakes} 次（事件 ${orch.bossEventWakes}）· 主动查询：${orch.bossActiveQueries} 次（${orch.bossQueryTurns} 轮）· 重复传递：查询 ${orch.repeatedQueries} 次，状态块 ${orch.repeatedStatusWakes} 轮`,
+				),
+			);
+		}
+		if (orch.autoTransitions > 0 || orch.manualReworks > 0 || orch.workflows.length > 0) {
+			lines.push(
+				t(
+					`  Auto node transitions: ${orch.autoTransitions} (0-wakeup) · manual reworks: ${orch.manualReworks}`,
+					`  自动节点转换：${orch.autoTransitions} 次（0 唤醒）· 上级返工：${orch.manualReworks} 轮`,
+				),
+			);
+		}
+		if (orch.queuedTasks > 0 || orch.idleWithAssignableMs > 0) {
+			const avgQ = orch.avgQueueMs !== undefined ? formatDuration(orch.avgQueueMs) : "-";
+			const idleOverlap =
+				orch.idleWithAssignableMs > 0
+					? t(
+							` · idle staff while assignable queued: ${formatDuration(orch.idleWithAssignableMs)} (${pct(orch.idleWithAssignableShare)} wall)`,
+							` · 可分配任务×空闲产能重叠：${formatDuration(orch.idleWithAssignableMs)}（占墙钟 ${pct(orch.idleWithAssignableShare)}）`,
+						)
+					: "";
+			lines.push(
+				t(
+					`  Task queueing (${orch.queuedTasks}): total ${formatDuration(orch.totalQueueMs)}, avg ${avgQ}, max ${formatDuration(orch.maxQueueMs)}${idleOverlap}`,
+					`  任务排队（${orch.queuedTasks} 项）：总计 ${formatDuration(orch.totalQueueMs)}，均 ${avgQ}，最长 ${formatDuration(orch.maxQueueMs)}${idleOverlap}`,
+				),
+			);
+		}
+		if (orch.stalledForSuperiorNodes > 0) {
+			const avgSup = orch.avgSuperiorWaitMs !== undefined ? formatDuration(orch.avgSuperiorWaitMs) : "-";
+			lines.push(
+				t(
+					`  Waiting on superior actions: ${orch.stalledForSuperiorNodes} nodes · total ${formatDuration(orch.totalSuperiorWaitMs)}, avg ${avgSup}`,
+					`  等待上级操作停滞：${orch.stalledForSuperiorNodes} 个节点 · 总计 ${formatDuration(orch.totalSuperiorWaitMs)}，均 ${avgSup}`,
+				),
+			);
+		}
+		const wfRows = orch.workflows.slice(0, 8);
+		if (wfRows.length > 0) {
+			lines.push(t(`  Per-workflow tokens & runtime (${orch.workflows.length}):`, `  工作流 Token 与运行耗时（共 ${orch.workflows.length} 条）：`));
+			for (const wf of wfRows) {
+				const workText = wf.workMs > 0 ? t(` work ${formatDuration(wf.workMs)}`, ` 执行 ${formatDuration(wf.workMs)}`) : "";
+				const autoText = wf.autoTransitions > 0 ? t(` auto ${wf.autoTransitions}`, ` 自动跳 ${wf.autoTransitions}`) : "";
+				lines.push(
+					`    ${sanitizeCellText(wf.label)} [${wf.status}]  ${fmtCompactTok(wf.tokens)} tok · ${fmtCompactUsd(wf.cost)} · wall ${formatDuration(wf.wallMs)}${workText}${autoText}`,
+				);
+			}
+		}
 	}
 
 	return lines;

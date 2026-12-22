@@ -6,9 +6,12 @@
  * Boss operation categories sum cleanly to 100% of Boss turn tokens and cost without double counting.
  */
 
+import type { TeamActivitySnapshot } from "./activity.js";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.js";
 import { cacheHitRate, type TaskMetricRecord } from "./metrics.js";
-import type { TaskHistoryRecord } from "./task-history.js";
-import type { TokenTraceRecord } from "./token-trace.js";
+import { redactCommandSecrets } from "./report.js";
+import type { InFlightTaskRecord, TaskHistoryRecord } from "./task-history.js";
+import type { TokenTraceRecord, TokenTraceToolCall } from "./token-trace.js";
 import type { WorktreeVerificationLedger } from "./verification.js";
 import { summarizeVerificationStats } from "./verification-store.js";
 
@@ -120,17 +123,70 @@ export interface SchedulingEfficiencyKpis {
 	totalVerifyDurationMs: number;
 }
 
+export interface WorkflowCostSummaryRow {
+	wfId: string;
+	/** M13-redacted display label. */
+	label: string;
+	status: string;
+	round: number;
+	nodeCount: number;
+	autoTransitions: number;
+	tokens: number;
+	cost: number;
+	wallMs: number;
+	workMs: number;
+}
+
+/**
+ * Purely objective orchestration flow & friction metrics derived from durable logs and timelines.
+ * Never scores or ranks organization forms (named members vs pools vs departments vs multi-step graphs).
+ */
+export interface OrchestrationDiagnostics {
+	/** Total Boss wake turns (`bossTurns`) and non-user event/receipt/wait wake count. */
+	bossWakes: number;
+	bossEventWakes: number;
+	/** Boss active read/inspection query calls (`get_wf`, `worktree show/list`, `pool list`, `board read`) and turns issuing them. */
+	bossActiveQueries: number;
+	bossQueryTurns: number;
+	/** Identical read queries repeated by Boss with no intervening state change or inbound event, plus wakes with repeated status blocks. */
+	repeatedQueries: number;
+	repeatedStatusWakes: number;
+	/** Zero-wakeup automatic internal workflow edge transitions vs explicit superior manual rework rounds. */
+	autoTransitions: number;
+	manualReworks: number;
+	/** Staff task queueing delay before execution starts (`startedAt - createdAt`, or `now - createdAt` while still queued). */
+	queuedTasks: number;
+	totalQueueMs: number;
+	avgQueueMs: number | undefined;
+	maxQueueMs: number;
+	/** Wall-clock overlap where non-dependency-blocked assignable tasks waited while at least one non-boss staff member was idle. */
+	idleWithAssignableMs: number;
+	idleWithAssignableShare: number | undefined;
+	/** Delivered/awaiting-settlement nodes waiting on superior mechanical settlement/review. */
+	stalledForSuperiorNodes: number;
+	totalSuperiorWaitMs: number;
+	avgSuperiorWaitMs: number | undefined;
+	/** Per-workflow token & runtime rollups (ordered by tokens descending). */
+	workflows: WorkflowCostSummaryRow[];
+}
+
 export interface SchedulingCostAnalysis {
 	hasBossTurns: boolean;
 	categories: BossSchedulingCategoryStat[];
 	kpis: SchedulingEfficiencyKpis;
+	orchestration?: OrchestrationDiagnostics;
 }
 
 export interface SchedulingCostInput {
 	traces: readonly TokenTraceRecord[];
 	metrics: readonly TaskMetricRecord[];
+	tasks?: readonly InFlightTaskRecord[];
 	taskHistory?: readonly TaskHistoryRecord[];
+	workflows?: readonly GraphWorkflowRecord[];
+	workflowHistory?: readonly GraphWorkflowHistoryRecord[];
+	activity?: TeamActivitySnapshot;
 	verifications?: readonly WorktreeVerificationLedger[];
+	now?: number;
 }
 
 const ACCEPT_MERGE_WORKTREE_ACTIONS = new Set(["merge", "drop", "sync"]);
@@ -539,6 +595,7 @@ export function analyzeSchedulingCost(input: SchedulingCostInput): SchedulingCos
 		devCost > 0 ? reviewCost / devCost : devTokens > 0 ? reviewTokens / devTokens : undefined;
 
 	const verifyStats = summarizeDuplicateVerifications(input.verifications, input.taskHistory);
+	const orchestration = computeOrchestrationDiagnostics(input, bossTurns);
 
 	return {
 		hasBossTurns: bossTurns > 0,
@@ -578,5 +635,421 @@ export function analyzeSchedulingCost(input: SchedulingCostInput): SchedulingCos
 			uncachedCostExact,
 			...verifyStats,
 		},
+		orchestration,
+	};
+}
+
+const INBOUND_EVENT_TRIGGERS = new Set(["user", "receipt", "report", "talk", "handover"]);
+const MUTATING_BOSS_TOOLS = new Set([
+	"create_wf",
+	"update_wf",
+	"finish_wf",
+	"create_task",
+	"update_task",
+	"rework_task",
+	"finish_task",
+	"hire",
+	"fire",
+	"dept",
+	"note",
+	"talk",
+	"pause",
+	"resume",
+	"bg_task",
+]);
+
+function isBossActiveQueryCall(tc: TokenTraceToolCall): boolean {
+	if (tc.name === "get_wf" || tc.name === "get_task") return true;
+	if (tc.name === "worktree" && (!tc.subAction || REVIEW_WORKTREE_ACTIONS.has(tc.subAction))) return true;
+	if (tc.name === "pool" && tc.subAction === "list") return true;
+	if (tc.name === "board" && tc.subAction === "read") return true;
+	return false;
+}
+
+function isBossStateMutatingCall(tc: TokenTraceToolCall): boolean {
+	if (MUTATING_BOSS_TOOLS.has(tc.name)) return true;
+	if (tc.name === "worktree" && tc.subAction !== undefined && !REVIEW_WORKTREE_ACTIONS.has(tc.subAction)) return true;
+	if (tc.name === "pool" && tc.subAction !== undefined && tc.subAction !== "list") return true;
+	if (tc.name === "board" && tc.subAction !== undefined && tc.subAction !== "read") return true;
+	return false;
+}
+
+function mergeIntervals(spans: ReadonlyArray<readonly [number, number]>): Array<[number, number]> {
+	const valid = spans.filter(([s, e]) => Number.isFinite(s) && Number.isFinite(e) && e > s);
+	if (valid.length === 0) return [];
+	valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+	const merged: Array<[number, number]> = [[valid[0]![0], valid[0]![1]]];
+	for (let i = 1; i < valid.length; i += 1) {
+		const [s, e] = valid[i]!;
+		const last = merged[merged.length - 1]!;
+		if (s <= last[1]) {
+			if (e > last[1]) last[1] = e;
+		} else {
+			merged.push([s, e]);
+		}
+	}
+	return merged;
+}
+
+function intersectIntervals(
+	a: ReadonlyArray<readonly [number, number]>,
+	b: ReadonlyArray<readonly [number, number]>,
+): Array<[number, number]> {
+	const out: Array<[number, number]> = [];
+	let i = 0;
+	let j = 0;
+	while (i < a.length && j < b.length) {
+		const [as, ae] = a[i]!;
+		const [bs, be] = b[j]!;
+		const s = Math.max(as, bs);
+		const e = Math.min(ae, be);
+		if (e > s) out.push([s, e]);
+		if (ae < be) i += 1;
+		else j += 1;
+	}
+	return out;
+}
+
+function sumIntervalMs(spans: ReadonlyArray<readonly [number, number]>): number {
+	let total = 0;
+	for (const [s, e] of spans) total += Math.max(0, e - s);
+	return total;
+}
+
+function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: number): OrchestrationDiagnostics {
+	const now = input.now ?? Date.now();
+
+	// 1-3) Boss event wakes, active queries, repeated identical queries & repeated status wakes
+	const bossTurnRecords = input.traces
+		.filter((rec) => rec.kind === "turn" && isBossRecord(rec))
+		.sort((a, b) => a.ts - b.ts);
+	let bossEventWakes = 0;
+	let bossActiveQueries = 0;
+	let bossQueryTurns = 0;
+	let repeatedQueries = 0;
+	let repeatedStatusWakes = 0;
+	const seenQueriesSinceChange = new Set<string>();
+
+	for (const rec of bossTurnRecords) {
+		if (rec.trigger.kind !== "user") bossEventWakes += 1;
+		if (INBOUND_EVENT_TRIGGERS.has(rec.trigger.kind)) {
+			seenQueriesSinceChange.clear();
+		}
+		if ((rec.trigger.repeatedStatusChars ?? 0) > 0 || classifyBossTurnCategory(rec) === "status_injection") {
+			repeatedStatusWakes += 1;
+		}
+		let turnHadQuery = false;
+		for (const tc of rec.action.toolCalls) {
+			if (isBossActiveQueryCall(tc)) {
+				turnHadQuery = true;
+				bossActiveQueries += 1;
+				const sig = `${tc.name}:${tc.subAction ?? ""}:${tc.taskId ?? ""}:${tc.target ?? ""}`;
+				if (seenQueriesSinceChange.has(sig)) repeatedQueries += 1;
+				else seenQueriesSinceChange.add(sig);
+			} else if (isBossStateMutatingCall(tc)) {
+				seenQueriesSinceChange.clear();
+			}
+		}
+		if (turnHadQuery) bossQueryTurns += 1;
+	}
+
+	// 5-7) Staff task queueing, assignable×idle overlap, and superior-wait stall accounting
+	interface UnifiedTaskTiming {
+		taskId: string;
+		target: string;
+		createdAt: number;
+		startedAt?: number;
+		deliveredAt?: number;
+		finishedAt?: number;
+		isLive: boolean;
+		state: string;
+		waitingPool: boolean;
+		waitingDependency: boolean;
+		workflowId?: string;
+	}
+	const taskById = new Map<string, UnifiedTaskTiming>();
+	for (const h of input.taskHistory ?? []) {
+		if (!h.taskId || h.target === "boss") continue;
+		taskById.set(h.taskId, {
+			taskId: h.taskId,
+			target: h.target,
+			createdAt: h.createdAt,
+			...(h.startedAt !== undefined ? { startedAt: h.startedAt } : {}),
+			...(h.deliveredAt !== undefined ? { deliveredAt: h.deliveredAt } : {}),
+			finishedAt: h.finishedAt,
+			isLive: false,
+			state: h.outcome,
+			waitingPool: false,
+			waitingDependency: false,
+		});
+	}
+	for (const t of input.tasks ?? []) {
+		if (!t.taskId || t.target === "boss") continue;
+		taskById.set(t.taskId, {
+			taskId: t.taskId,
+			target: t.target,
+			createdAt: t.createdAt,
+			...(t.startedAt !== undefined ? { startedAt: t.startedAt } : {}),
+			...(t.deliveredAt !== undefined ? { deliveredAt: t.deliveredAt } : {}),
+			isLive: true,
+			state: t.state,
+			waitingPool: t.waitingPool === true,
+			waitingDependency: t.waitingDependency === true,
+			...(t.workflowId ? { workflowId: t.workflowId } : {}),
+		});
+	}
+
+	let queuedTasks = 0;
+	let totalQueueMs = 0;
+	let maxQueueMs = 0;
+	const assignableSpans: Array<[number, number]> = [];
+	let stalledForSuperiorNodes = 0;
+	let totalSuperiorWaitMs = 0;
+	const superiorWaitCountedTaskIds = new Set<string>();
+
+	for (const t of taskById.values()) {
+		if (t.createdAt > 0) {
+			let queueEnd: number | undefined;
+			if (t.startedAt !== undefined && t.startedAt > t.createdAt) {
+				queueEnd = t.startedAt;
+			} else if (t.isLive && t.startedAt === undefined && (t.state === "queued" || t.waitingPool || t.waitingDependency)) {
+				queueEnd = Math.max(t.createdAt, now);
+			}
+			if (queueEnd !== undefined && queueEnd > t.createdAt) {
+				const qMs = queueEnd - t.createdAt;
+				queuedTasks += 1;
+				totalQueueMs += qMs;
+				if (qMs > maxQueueMs) maxQueueMs = qMs;
+				if (!t.waitingDependency) {
+					assignableSpans.push([t.createdAt, queueEnd]);
+				}
+			}
+		}
+
+		if (t.deliveredAt !== undefined && t.deliveredAt > 0) {
+			const end = t.finishedAt ?? (t.isLive && t.state === "pending_review" ? now : undefined);
+			if (end !== undefined && end > t.deliveredAt) {
+				stalledForSuperiorNodes += 1;
+				totalSuperiorWaitMs += end - t.deliveredAt;
+				superiorWaitCountedTaskIds.add(t.taskId);
+			}
+		}
+	}
+
+	// Intersect assignable-work spans with non-boss staff idle spans (clipped to activeSpans so silent gaps are excluded).
+	let idleWithAssignableMs = 0;
+	const activity = input.activity;
+	if (assignableSpans.length > 0 && activity && activity.hasTimeline) {
+		const mergedAssignable = mergeIntervals(assignableSpans);
+		const staffIdleRaw: Array<[number, number]> = [];
+		for (const ag of activity.agents) {
+			if (ag.isBoss) continue;
+			for (const seg of ag.segments) {
+				if (seg.state === "idle" && seg.end > seg.start) {
+					staffIdleRaw.push([seg.start, seg.end]);
+				}
+			}
+		}
+		const mergedIdle = mergeIntervals(staffIdleRaw);
+		let overlap = intersectIntervals(mergedAssignable, mergedIdle);
+		if (activity.activeSpans.length > 0 && overlap.length > 0) {
+			overlap = intersectIntervals(overlap, mergeIntervals(activity.activeSpans));
+		}
+		idleWithAssignableMs = sumIntervalMs(overlap);
+	}
+	const idleWithAssignableShare =
+		activity && activity.effectiveWallMs > 0
+			? Math.min(1, idleWithAssignableMs / activity.effectiveWallMs)
+			: undefined;
+
+	// 4 & 8) Workflow automatic transitions, manual reworks, live settlement stalls, and per-workflow token/runtime rollups
+	const traceByTask = new Map<string, { tokens: number; cost: number; durationMs: number }>();
+	for (const rec of input.traces) {
+		const tid = rec.taskId?.trim();
+		if (!tid) continue;
+		const prev = traceByTask.get(tid) ?? { tokens: 0, cost: 0, durationMs: 0 };
+		prev.tokens += Math.max(0, rec.usage.total);
+		prev.cost += Math.max(0, rec.usage.cost);
+		prev.durationMs += Math.max(0, rec.durationMs ?? 0);
+		traceByTask.set(tid, prev);
+	}
+	const metricByTask = new Map<string, { tokens: number; cost: number; durationMs: number }>();
+	for (const m of input.metrics) {
+		if (!m.taskId) continue;
+		const prev = metricByTask.get(m.taskId) ?? { tokens: 0, cost: 0, durationMs: 0 };
+		prev.tokens += Math.max(0, m.usage?.total ?? 0);
+		prev.cost += Math.max(0, m.cost ?? 0);
+		prev.durationMs += Math.max(0, m.durationMs ?? 0);
+		metricByTask.set(m.taskId, prev);
+	}
+
+	const liveById = new Map<string, GraphWorkflowRecord>();
+	for (const wf of input.workflows ?? []) {
+		if (wf.id) liveById.set(wf.id, wf);
+	}
+	const histById = new Map<string, GraphWorkflowHistoryRecord>();
+	for (const h of input.workflowHistory ?? []) {
+		if (h.id && !liveById.has(h.id)) histById.set(h.id, h);
+	}
+
+	const taskIdsByWf = new Map<string, Set<string>>();
+	const addWfTaskId = (wfId: string, tid: string | undefined): void => {
+		const clean = tid?.trim();
+		if (!clean) return;
+		let set = taskIdsByWf.get(wfId);
+		if (!set) {
+			set = new Set();
+			taskIdsByWf.set(wfId, set);
+		}
+		set.add(clean);
+	};
+	for (const t of taskById.values()) {
+		if (t.workflowId) addWfTaskId(t.workflowId, t.taskId);
+	}
+
+	let autoTransitions = 0;
+	let manualReworks = 0;
+	const workflows: WorkflowCostSummaryRow[] = [];
+
+	const sumWorkflowUsage = (wfId: string): { tokens: number; cost: number; workMs: number } => {
+		const ids = taskIdsByWf.get(wfId);
+		if (!ids || ids.size === 0) return { tokens: 0, cost: 0, workMs: 0 };
+		let tokens = 0;
+		let cost = 0;
+		let workMs = 0;
+		for (const tid of ids) {
+			const tr = traceByTask.get(tid);
+			const met = metricByTask.get(tid);
+			if (tr) {
+				tokens += tr.tokens;
+				cost += tr.cost;
+				workMs += met && met.durationMs > tr.durationMs ? met.durationMs : tr.durationMs;
+			} else if (met) {
+				tokens += met.tokens;
+				cost += met.cost;
+				workMs += met.durationMs;
+			}
+		}
+		return { tokens, cost, workMs };
+	};
+
+	for (const wf of liveById.values()) {
+		addWfTaskId(wf.id, wf.id);
+		const nodeSet = new Set(wf.nodeOrder);
+		let edgeRuns = 0;
+		for (const e of wf.edges) {
+			if (!nodeSet.has(e.from)) continue;
+			edgeRuns += Math.max(0, wf.edgeStates[e.id]?.runs ?? 0);
+		}
+		for (const id of wf.nodeOrder) {
+			const n = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+			if (!n) continue;
+			addWfTaskId(wf.id, n.taskId);
+			for (const hid of n.historyTaskIds ?? []) addWfTaskId(wf.id, hid);
+		}
+		let priorAuto = 0;
+		for (const round of wf.roundsHistory ?? []) {
+			let roundActs = 0;
+			for (const ns of round.nodeSummary) {
+				roundActs += Math.max(0, ns.activations);
+				addWfTaskId(wf.id, ns.taskId);
+				for (const hid of ns.historyTaskIds ?? []) addWfTaskId(wf.id, hid);
+			}
+			priorAuto += Math.max(0, roundActs - wf.entryNodes.length);
+		}
+		const wfAuto = edgeRuns + priorAuto;
+		autoTransitions += wfAuto;
+		manualReworks += Math.max(0, wf.reworkCount);
+
+		if (wf.status === "awaiting_settlement" || wf.status === "blocked") {
+			const alreadyCounted = [...(taskIdsByWf.get(wf.id) ?? [])].some((tid) => superiorWaitCountedTaskIds.has(tid));
+			if (!alreadyCounted && wf.updatedAt > 0 && now > wf.updatedAt) {
+				stalledForSuperiorNodes += 1;
+				totalSuperiorWaitMs += now - wf.updatedAt;
+			}
+		}
+
+		const usage = sumWorkflowUsage(wf.id);
+		workflows.push({
+			wfId: wf.id,
+			label: redactCommandSecrets(wf.name?.trim() || wf.id),
+			status: wf.status,
+			round: wf.round,
+			nodeCount: wf.nodeOrder.length,
+			autoTransitions: wfAuto,
+			tokens: usage.tokens,
+			cost: usage.cost,
+			wallMs: Math.max(0, now - wf.createdAt),
+			workMs: usage.workMs,
+		});
+	}
+
+	for (const h of histById.values()) {
+		addWfTaskId(h.id, h.id);
+		let edgeRuns = 0;
+		if (h.topology?.edges) {
+			const topoNodes = new Set(Object.keys(h.topology.nodes));
+			for (const e of h.topology.edges) {
+				if (!topoNodes.has(e.from)) continue;
+				edgeRuns += Math.max(0, e.runs ?? 0);
+			}
+		}
+		let finalActs = 0;
+		for (const ns of h.nodeSummary) {
+			finalActs += Math.max(0, ns.activations);
+			addWfTaskId(h.id, ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) addWfTaskId(h.id, hid);
+		}
+		let priorAuto = 0;
+		const entryCount = h.topology?.entryNodes.length ?? 1;
+		for (const round of h.roundsHistory ?? []) {
+			let roundActs = 0;
+			for (const ns of round.nodeSummary) {
+				roundActs += Math.max(0, ns.activations);
+				addWfTaskId(h.id, ns.taskId);
+				for (const hid of ns.historyTaskIds ?? []) addWfTaskId(h.id, hid);
+			}
+			priorAuto += Math.max(0, roundActs - entryCount);
+		}
+		const wfAuto = (edgeRuns > 0 ? edgeRuns : Math.max(0, finalActs - entryCount)) + priorAuto;
+		autoTransitions += wfAuto;
+		manualReworks += Math.max(0, h.reworkCount);
+
+		const usage = sumWorkflowUsage(h.id);
+		workflows.push({
+			wfId: h.id,
+			label: redactCommandSecrets(h.name?.trim() || h.id),
+			status: h.status,
+			round: h.round,
+			nodeCount: h.nodeCount,
+			autoTransitions: wfAuto,
+			tokens: usage.tokens,
+			cost: usage.cost,
+			wallMs: Math.max(0, h.finishedAt - h.createdAt),
+			workMs: usage.workMs,
+		});
+	}
+
+	workflows.sort((a, b) => b.tokens - a.tokens || b.workMs - a.workMs || b.wallMs - a.wallMs);
+
+	return {
+		bossWakes,
+		bossEventWakes,
+		bossActiveQueries,
+		bossQueryTurns,
+		repeatedQueries,
+		repeatedStatusWakes,
+		autoTransitions,
+		manualReworks,
+		queuedTasks,
+		totalQueueMs,
+		avgQueueMs: queuedTasks > 0 ? totalQueueMs / queuedTasks : undefined,
+		maxQueueMs,
+		idleWithAssignableMs,
+		idleWithAssignableShare,
+		stalledForSuperiorNodes,
+		totalSuperiorWaitMs,
+		avgSuperiorWaitMs: stalledForSuperiorNodes > 0 ? totalSuperiorWaitMs / stalledForSuperiorNodes : undefined,
+		workflows,
 	};
 }

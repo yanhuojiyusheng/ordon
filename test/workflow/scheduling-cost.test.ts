@@ -13,6 +13,7 @@ import {
 	type CostViewState,
 } from "../../src/tui/cost/index.ts";
 import { createPalette, type ViewThemeLike } from "../../src/tui/view/palette.ts";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
 import type { TaskMetricRecord } from "../../src/workflow/metrics.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import {
@@ -1054,5 +1055,240 @@ describe("cost view & plain-text scheduling integration", () => {
 		expect(enFrame).toContain("Boss scheduling cost & efficiency");
 		expect(enFrame).toContain("Accept & merge");
 		expect(enFrame).toContain("Duplicate verifications");
+	});
+
+	it("computes and renders all 8 objective orchestration flow & friction metrics in diag tab and --plain without org-form scores", () => {
+		const t0 = 1_700_000_000_000;
+		const now = t0 + 120_000; // 120s window
+
+		const traces: TokenTraceRecord[] = [
+			// Boss user turn -> dispatches wf-1
+			makeTurn({
+				ts: t0 + 1_000,
+				turnIndex: 0,
+				trigger: { kind: "user", from: "user" },
+				action: { toolCalls: [{ name: "create_wf", argsChars: 200 }] },
+			}),
+			// Boss event wake -> active query get_wf (first)
+			makeTurn({
+				ts: t0 + 20_000,
+				turnIndex: 1,
+				trigger: { kind: "wait_timeout", from: "wait", repeatedStatusChars: 400, statusInjectChars: 800 },
+				action: { toolCalls: [{ name: "get_wf", argsChars: 20, subAction: "ready" }] },
+			}),
+			// Boss tool_result turn -> repeats identical get_wf(ready) with NO state change in between!
+			makeTurn({
+				ts: t0 + 25_000,
+				turnIndex: 2,
+				trigger: { kind: "tool_result", from: "get_wf" },
+				action: {
+					toolCalls: [
+						{ name: "get_wf", argsChars: 20, subAction: "ready" },
+						{ name: "worktree", argsChars: 40, subAction: "show", taskId: "wf-live1" },
+					],
+				},
+			}),
+			// Worker step trace for wf-live1 (step task t-s1)
+			{
+				...makeTurn({
+					ts: t0 + 60_000,
+					turnIndex: 0,
+					agent: { name: "w1", codename: "Yan", role: "worker", department: "" },
+					trigger: { kind: "task_assign", from: "boss" },
+					usage: { input: 3_000, cacheRead: 12_000, output: 1_000, total: 16_000, cost: 0.12 },
+				}),
+				durationMs: 30_000,
+				taskId: "t-s1",
+			},
+			// Worker step trace for archived wf-arch1 (step task t-s2)
+			{
+				...makeTurn({
+					ts: t0 + 40_000,
+					turnIndex: 0,
+					agent: { name: "w2", codename: "Kai", role: "worker", department: "" },
+					trigger: { kind: "task_assign", from: "boss" },
+					usage: { input: 2_000, cacheRead: 6_000, output: 500, total: 8_500, cost: 0.06 },
+				}),
+				durationMs: 20_000,
+				taskId: "t-s2",
+			},
+		];
+
+		const taskHistory: TaskHistoryRecord[] = [
+			{
+				version: 1,
+				taskId: "t-s2",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w2",
+				targetLabel: "Kai",
+				department: "",
+				text: "Archived step",
+				outcome: "done",
+				createdAt: t0 + 5_000,
+				startedAt: t0 + 20_000, // queued 15s while w1 was idle!
+				deliveredAt: t0 + 40_000,
+				finishedAt: t0 + 55_000, // waited 15s for superior settlement
+				durationMs: 20_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		];
+
+		const workflows: GraphWorkflowRecord[] = [
+			{
+				version: 3,
+				id: "wf-live1",
+				name: "Auth check sk-ant-secret123456789012345678",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 2,
+				reworkCount: 1,
+				status: "awaiting_settlement",
+				nodeOrder: ["work", "gate"],
+				entryNodes: ["work"],
+				outputNodes: ["gate"],
+				contributors: ["w1"],
+				nodes: {
+					work: {
+						id: "work",
+						kind: "agent",
+						state: "done",
+						pipe: "summary",
+						target: "w1",
+						assignedMember: "w1",
+						taskId: "t-s1",
+						activations: 2,
+						updatedAt: t0 + 90_000,
+					},
+					gate: {
+						id: "gate",
+						kind: "run",
+						state: "passed",
+						pipe: "summary",
+						run: ["echo ok"],
+						activations: 2,
+						updatedAt: t0 + 95_000,
+					},
+				},
+				edges: [
+					{ id: "e1", from: "work", to: "gate", when: "always", pipe: "summary", back: false },
+					{ id: "e2", from: "gate", to: "work", when: "fail", max: 2, pipe: "summary", back: true },
+				],
+				edgeStates: {
+					e1: { token: "fired", runs: 2 },
+					e2: { token: "fired", runs: 1 },
+				},
+				edgeSeq: 2,
+				activitySeq: 0,
+				createdAt: t0 + 10_000,
+				roundStartedAt: t0 + 50_000,
+				updatedAt: t0 + 95_000, // awaiting settlement for 25s until `now`
+			},
+		];
+
+		const workflowHistory: GraphWorkflowHistoryRecord[] = [
+			{
+				version: 3,
+				id: "wf-arch1",
+				name: "Docs pass",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				contributors: ["w2"],
+				status: "completed",
+				nodeCount: 2,
+				edgeCount: 1,
+				createdAt: t0 + 5_000,
+				finishedAt: t0 + 55_000,
+				nodeSummary: [
+					{ id: "a", kind: "agent", state: "done", taskId: "t-s2", activations: 1 },
+					{ id: "b", kind: "run", state: "passed", activations: 1 },
+				],
+				topology: {
+					entryNodes: ["a"],
+					outputNodes: ["b"],
+					nodes: { a: { target: "w2" }, b: { run: ["echo ok"] } },
+					edges: [{ from: "a", to: "b", when: "always", back: false, runs: 1 }],
+				},
+			},
+		];
+
+		const snap = buildCostSnapshot({
+			members: [],
+			metrics: [],
+			traces,
+			taskHistory,
+			workflows,
+			workflowHistory,
+			roster: [
+				{ name: "w1", codename: "Yan", role: "worker", department: "", hiredAt: t0 },
+				{ name: "w2", codename: "Kai", role: "worker", department: "", hiredAt: t0 },
+			],
+			now,
+		});
+
+		const orch = snap.scheduling.orchestration!;
+		// 1) Boss wakes
+		expect(orch.bossWakes).toBe(3);
+		expect(orch.bossEventWakes).toBe(2);
+		// 2) Boss active queries
+		expect(orch.bossActiveQueries).toBe(3);
+		expect(orch.bossQueryTurns).toBe(2);
+		// 3) Repeated queries & repeated status wakes
+		expect(orch.repeatedQueries).toBe(1);
+		expect(orch.repeatedStatusWakes).toBe(1);
+		// 4) Auto node transitions & manual reworks
+		expect(orch.autoTransitions).toBe(4); // 2 + 1 on wf-live1 + 1 on wf-arch1
+		expect(orch.manualReworks).toBe(1);
+		// 5) Task queueing time
+		expect(orch.queuedTasks).toBe(1);
+		expect(orch.totalQueueMs).toBe(15_000);
+		expect(orch.maxQueueMs).toBe(15_000);
+		// 6) Idle staff while assignable task was queued (w1 was idle during [t0+5s, t0+20s])
+		expect(orch.idleWithAssignableMs).toBeGreaterThan(0);
+		// 7) Stalled waiting on superior (15s on t-s2 + 25s live awaiting_settlement on wf-live1)
+		expect(orch.stalledForSuperiorNodes).toBe(2);
+		expect(orch.totalSuperiorWaitMs).toBe(40_000);
+		// 8) Per-workflow tokens & runtime + M13 redaction of workflow label
+		expect(orch.workflows).toHaveLength(2);
+		expect(orch.workflows[0]).toMatchObject({
+			wfId: "wf-live1",
+			tokens: 16_000,
+			autoTransitions: 3,
+			wallMs: 110_000,
+			workMs: 30_000,
+		});
+		expect(orch.workflows[0]!.label).not.toContain("sk-ant-secret123456789012345678");
+		expect(orch.workflows[1]).toMatchObject({
+			wfId: "wf-arch1",
+			tokens: 8_500,
+			autoTransitions: 1,
+			wallMs: 50_000,
+			workMs: 20_000,
+		});
+
+		// Verify plain-text & TUI Diagnostics tab render the objective block in en & zh with zero secret leak
+		const enPlain = renderBossSchedulingPlain(snap.scheduling, "en").join("\n");
+		expect(enPlain).toContain("Orchestration flow & friction (objective):");
+		expect(enPlain).toContain("Boss wakes: 3 (2 event) · active queries: 3 (2 turns) · repeated: 1 queries, 1 status wakes");
+		expect(enPlain).toContain("Auto node transitions: 4 (0-wakeup) · manual reworks: 1");
+		expect(enPlain).toContain("Task queueing (1):");
+		expect(enPlain).toContain("Waiting on superior actions: 2 nodes");
+		expect(enPlain).toContain("Per-workflow tokens & runtime (2):");
+		expect(enPlain).not.toContain("sk-ant-secret123456789012345678");
+
+		const zhPlain = renderBossSchedulingPlain(snap.scheduling, "zh").join("\n");
+		expect(zhPlain).toContain("编排流转与摩擦指标（客观观测）：");
+		expect(zhPlain).toContain("自动节点转换：4 次（0 唤醒）");
+		expect(zhPlain).toContain("等待上级操作停滞：2 个节点");
+
+		const state: CostViewState = { tab: "diag", sortKey: "total", cursor: 0, scroll: 0, detailScroll: 0, showHelp: false };
+		const palette = createPalette(fakeTheme, false);
+		const diagEn = stripTerminalSequences(renderCostView(snap, state, 140, 48, palette, snap.agents, "en").join("\n"));
+		expect(diagEn).toContain("Orchestration flow & friction (objective)");
+		expect(diagEn).toContain("Auto transitions: 4 (0-wakeup)");
+		expect(diagEn).not.toContain("sk-ant-secret123456789012345678");
 	});
 });

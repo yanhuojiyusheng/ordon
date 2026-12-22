@@ -1,5 +1,6 @@
 import type { Role } from "../../team/types.js";
 import type { ActivityRosterEntry, TeamActivitySnapshot } from "../../workflow/activity.js";
+import type { GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "../../workflow/graph-model.js";
 import type { CostReportRow, MetricsSummary, TaskMetricRecord } from "../../workflow/metrics.js";
 import type { SchedulingCostAnalysis } from "../../workflow/scheduling-cost.js";
 import type { InFlightTaskRecord, TaskHistoryRecord } from "../../workflow/task-history.js";
@@ -88,6 +89,8 @@ export interface CostSnapshotInput {
 	traces: readonly TokenTraceRecord[];
 	tasks?: readonly InFlightTaskRecord[];
 	taskHistory?: readonly TaskHistoryRecord[];
+	workflows?: readonly GraphWorkflowRecord[];
+	workflowHistory?: readonly GraphWorkflowHistoryRecord[];
 	roster?: readonly ActivityRosterEntry[];
 	verifications?: readonly WorktreeVerificationLedger[];
 	silentGapMs?: number;
