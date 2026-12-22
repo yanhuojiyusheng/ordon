@@ -588,12 +588,18 @@ export async function handlePoolActionForHost(
 		});
 		host.reload();
 		if (removeErr) return { ok: false, message: removeErr };
+		// Removing a member can invalidate a queued row pinned to them; re-drain so an idle peer claims it immediately.
+		const drained = drainPoolQueueForHost(host, hooks, existingPool.name);
 		hooks.onChange();
+		const claimNote =
+			drained.claimed.length > 0
+				? ` Immediately claimed ${drained.claimed.length} queued task(s): ${drained.claimed.map((c) => `${c.taskId}->${c.member}`).join(", ")}.`
+				: "";
 		return {
 			ok: true,
 			name: existingPool.name,
 			members: toRemove,
-			message: `Removed ${toRemove.length} member(s) from pool "${existingPool.name}" back to direct individuals: ${toRemove.join(", ")}.`,
+			message: `Removed ${toRemove.length} member(s) from pool "${existingPool.name}" back to direct individuals: ${toRemove.join(", ")}.${claimNote}`,
 		};
 	}
 

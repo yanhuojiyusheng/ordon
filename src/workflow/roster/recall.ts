@@ -191,6 +191,14 @@ export function commitRosterChangeForHost(
 	// Keep the same in-memory reference: every reader (session prompts, rack, UI) takes `host.team` directly.
 	Object.assign(host.team, next);
 	host.markRosterSaved();
+	// A roster change (fire / suspend / release / move) can remove a pool member or change pool eligibility, so any
+	// waiting pool row pinned to the departed claimer must be re-drained at once: otherwise it stays stuck in the queue
+	// even though an idle peer is available, until an unrelated pool event happens to drain that pool again.
+	try {
+		host.drainPoolQueue();
+	} catch (error) {
+		host.onWarning(`Pool queue drain after roster change failed: ${(error as Error).message}`);
+	}
 	return cleanupError;
 }
 
