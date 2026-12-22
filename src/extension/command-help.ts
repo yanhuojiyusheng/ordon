@@ -619,6 +619,20 @@ export type StewardSubcommand = keyof typeof HELP_ENTRIES;
 /** Full `/steward` subcommand list (bound to the help table's single source of truth so no help entry can be missed). */
 export const SUBCOMMAND_LIST = Object.keys(HELP_ENTRIES) as StewardSubcommand[];
 
+/**
+ * Static description registered on Pi's `/steward` command (the only command list a user sees without `/steward -h`).
+ * At registration time there is no runtime to read the language from, so English and Chinese are juxtaposed and the zh copy
+ * is kept verbatim; `/steward -h` remains the authority for detailed language. The `a|b|c` list is generated from the help
+ * table with alias entries filtered out, so a new primary subcommand can never be forgotten here.
+ */
+const PRIMARY_COMMAND_LIST = (Object.keys(HELP_ENTRIES) as StewardSubcommand[])
+	.filter((name) => !("aliasOf" in HELP_ENTRIES[name]))
+	.join("|");
+
+export const STEWARD_COMMAND_DESCRIPTION =
+	`Enter steward mode / manage teams (-h for full usage): ${PRIMARY_COMMAND_LIST}; any other text is taken as the task` +
+	` · 进入 steward 模式 / 管理团队（-h 查看全部用法）：${PRIMARY_COMMAND_LIST}；其余文字整串当任务`;
+
 const GROUP_ORDER: readonly HelpGroup[] = ["modes", "team", "tasks", "insights", "cleanup"];
 
 /** Subcommands with free-form text: treat `-h`/`--help` as a help request only when it is the sole argument, so natural-language text containing `-h` is not intercepted. */

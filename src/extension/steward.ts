@@ -65,6 +65,7 @@ import {
 	formatAllCommandsHelp,
 	formatSubcommandHelp,
 	isSubcommandHelpRequest,
+	STEWARD_COMMAND_DESCRIPTION,
 	type StewardSubcommand,
 } from "./command-help.js";
 import { pickLang, type BilingualText } from "../i18n/index.js";
@@ -1843,10 +1844,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("steward", {
-		description:
-			// At registration time there is no runtime to read the language from (command descriptions are static strings): English and Chinese are juxtaposed, zh kept verbatim, and `/steward -h` is the authority for detailed language.
-			"Enter steward mode / manage teams (-h for full usage): start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help; any other text is taken as the task" +
-			" · 进入 steward 模式 / 管理团队（-h 查看全部用法）：start|init|attach|exit|status|view|team|dept|recall|hire|fire|pause|resume|stop|compact|cost|delivery|settings|switch|plan|worktree|logs|clear|help；其余文字整串当任务",
+		// The static description lives in command-help.ts next to the `-h` table so both command lists stay in sync.
+		description: STEWARD_COMMAND_DESCRIPTION,
 		handler: async (args, ctx) => {
 			lastCtx = ctx;
 			const help = resolveCommandHelp(args, langForHelp(ctx));
