@@ -198,15 +198,19 @@ function poolsForMemberSet(team: Team, memberNames: ReadonlySet<string>): Set<st
 	return poolNames;
 }
 
-/** Whether a task row belongs to any target member or to a pool those members belong to. */
+/**
+ * Whether a task row belongs to any target member directly, or is an unclaimed waiting task in a pool those members
+ * belong to. Tasks already claimed by another member of a shared pool must NOT match (their `target` is that peer,
+ * with `waitingPool` cleared).
+ */
 function recordTargetsMemberSet(
-	rec: { target: string; pool?: string },
+	rec: { target: string; pool?: string; waitingPool?: boolean },
 	memberNames: ReadonlySet<string>,
 	poolNames: ReadonlySet<string>,
 ): boolean {
 	if (memberNames.has(rec.target)) return true;
-	if (rec.pool && poolNames.has(rec.pool)) return true;
 	if (rec.target.startsWith("pool:")) return poolNames.has(rec.target.slice(5).trim());
+	if (rec.waitingPool === true && rec.pool && poolNames.has(rec.pool)) return true;
 	return false;
 }
 
@@ -221,15 +225,19 @@ function openTasksForTargets(
 	for (const [taskId, rec] of host.assignedTasks) {
 		if (ignoreTaskId && taskId === ignoreTaskId) continue;
 		if (!recordTargetsMemberSet(rec, memberNames, poolNames)) continue;
-		const expectedGen = memberGenerations.get(rec.target) ?? 1;
-		if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
+		if (memberNames.has(rec.target)) {
+			const expectedGen = memberGenerations.get(rec.target) ?? 1;
+			if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
+		}
 		found.set(taskId, { taskId, target: rec.target });
 	}
 	for (const [taskId, job] of host.pending) {
 		if (ignoreTaskId && taskId === ignoreTaskId) continue;
 		if (!recordTargetsMemberSet(job, memberNames, poolNames) || found.has(taskId)) continue;
-		const expectedGen = memberGenerations.get(job.target) ?? 1;
-		if (job.generation !== undefined && job.generation !== expectedGen) continue;
+		if (memberNames.has(job.target)) {
+			const expectedGen = memberGenerations.get(job.target) ?? 1;
+			if (job.generation !== undefined && job.generation !== expectedGen) continue;
+		}
 		found.set(taskId, { taskId, target: job.target });
 	}
 	return [...found.values()];
@@ -384,7 +392,7 @@ export async function autoReleaseTemporaryMemberForHost(
 				const liveLedger = readTaskLedger(host.paths);
 				for (const rec of liveLedger.values()) {
 					if (!recordTargetsMemberSet(rec, memberSet, livePools)) continue;
-					if (rec.generation !== undefined && rec.generation !== gen) continue;
+					if (memberSet.has(rec.target) && rec.generation !== undefined && rec.generation !== gen) continue;
 					throw new Error(`temporary member ${name} received a new task (${rec.taskId}); auto-release skipped`);
 				}
 				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {
@@ -678,8 +686,10 @@ export async function autoDissolveTemporaryDepartmentForHost(
 				const liveLedger = readTaskLedger(host.paths);
 				for (const rec of liveLedger.values()) {
 					if (!recordTargetsMemberSet(rec, memberNameSet, livePools)) continue;
-					const expectedGen = memberGenerations.get(rec.target) ?? 1;
-					if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
+					if (memberNameSet.has(rec.target)) {
+						const expectedGen = memberGenerations.get(rec.target) ?? 1;
+						if (rec.generation !== undefined && rec.generation !== expectedGen) continue;
+					}
 					throw new Error(`temporary department "${deptName}" has new open task ${rec.taskId}; auto-dissolve skipped`);
 				}
 				for (const liveWf of Object.values(readWorkflowLedger(host.paths).workflows)) {

@@ -173,4 +173,48 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 		const t2Fin = await rt.finishTask("boss", t2.taskId, { outcome: "done" });
 		expect(t2Fin.ok, t2Fin.message).toBe(true);
 	});
+
+	it("auto-releases a standalone temporary member when only a permanent peer holds a claimed task in their shared pool", async () => {
+		const dir = freshGitRepo("pool-peer-claimed-member");
+		const rt = makeRuntime(dir);
+		const seed = await rt.hire([
+			{ name: "perm_bob", codename: "Bob", role: "worker" },
+			{ name: "temp_alice", codename: "Alice", role: "worker", temporary: true },
+		]);
+		expect(seed.ok, seed.message).toBe(true);
+		const pool = await rt.handlePoolAction("boss", {
+			action: "create",
+			name: "shared_sp",
+			role: "worker",
+			members: ["perm_bob", "temp_alice"],
+		});
+		expect(pool.ok, pool.message).toBe(true);
+
+		const gates = installGatedRunner(rt, new Set(["perm_bob", "temp_alice"]));
+
+		// Dispatch two tasks to the shared pool: both Bob and Alice claim one each (no unclaimed waitingPool tasks remain).
+		const t1 = await rt.createTask("shared_sp", "Pool work 1", "boss", undefined, { readOnly: true });
+		const t2 = await rt.createTask("shared_sp", "Pool work 2", "boss", undefined, { readOnly: true });
+		await waitFor(() => gates.has(`perm_bob:${t1.taskId}`) || gates.has(`perm_bob:${t2.taskId}`));
+		await waitFor(() => gates.has(`temp_alice:${t1.taskId}`) || gates.has(`temp_alice:${t2.taskId}`));
+
+		const aliceTaskId = gates.has(`temp_alice:${t1.taskId}`) ? t1.taskId : t2.taskId;
+		const bobTaskId = aliceTaskId === t1.taskId ? t2.taskId : t1.taskId;
+
+		// Finish Alice's task while Bob still holds his claimed task in the same pool.
+		gates.get(`temp_alice:${aliceTaskId}`)?.();
+		await waitFor(() => !rt.pending.has(aliceTaskId));
+		const aliceFin = await rt.finishTask("boss", aliceTaskId, { outcome: "done" });
+		expect(aliceFin.ok, aliceFin.message).toBe(true);
+
+		// Alice must auto-release immediately instead of leaking on the roster because of Bob's claimed task.
+		const afterAlice = loadTeam(rt.paths);
+		expect(afterAlice.members.temp_alice).toBeUndefined();
+		expect(afterAlice.members.perm_bob).toBeDefined();
+
+		// Clean up Bob's task.
+		gates.get(`perm_bob:${bobTaskId}`)?.();
+		await rt.settlePending(5_000);
+		expect((await rt.finishTask("boss", bobTaskId, { outcome: "done" })).ok).toBe(true);
+	});
 });

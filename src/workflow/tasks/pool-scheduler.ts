@@ -957,7 +957,7 @@ export async function sweepTemporaryPoolsForHost(
 	hooks: PoolSchedulerHooks,
 ): Promise<{ dissolved: string[] }> {
 	const dissolved: string[] = [];
-	if (host.closing || host.stopped) return { dissolved };
+	if (host.closing || host.stopped || host.isPaused) return { dissolved };
 	const team = host.reload();
 	hooks.reloadAssignedTasks();
 	const tempPools = (team.pools ?? []).filter((p) => p.temporary === true && p.autoReleasePending === true);
@@ -974,22 +974,27 @@ export async function sweepTemporaryPoolsForHost(
 		if (hasWorktree) continue;
 		const hasBg = pool.members.some((m) => host.runningBgTasksOf(m).length > 0);
 		if (hasBg) continue;
-		const poolInLiveWorkflow = (wfList: ReturnType<typeof readWorkflowLedger>["workflows"]): boolean =>
+		const poolInLiveWorkflow = (
+			wfList: ReturnType<typeof readWorkflowLedger>["workflows"],
+			checkTeam: typeof team,
+			checkMemberSet: ReadonlySet<string>,
+		): boolean =>
 			Object.values(wfList).some((wf) => {
 				if (wf.status !== "running" && wf.status !== "awaiting_settlement" && wf.status !== "blocked") return false;
-				if (memberSet.has(wf.owner)) return true;
-				if (wf.contributors.some((c) => memberSet.has(c))) return true;
+				if (checkMemberSet.has(wf.owner)) return true;
+				if (wf.contributors.some((c) => checkMemberSet.has(c))) return true;
 				return Object.values(wf.nodes).some(
 					(n) =>
-						(n.assignedMember && memberSet.has(n.assignedMember)) ||
-						(n.kind === "agent" && n.target && (poolBy(team, n.target)?.name === pool.name || memberSet.has(n.target))),
+						(n.assignedMember && checkMemberSet.has(n.assignedMember)) ||
+						(n.kind === "agent" && n.target && (poolBy(checkTeam, n.target)?.name === pool.name || checkMemberSet.has(n.target))),
 				);
 			});
-		if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows)) continue;
+		if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, team, memberSet)) continue;
 
 		let membersToRelease: string[] = [];
 		let dissolvedNow = false;
 		withStateLock(host.paths, () => {
+			if (host.closing || host.stopped || host.isPaused) return;
 			const disk = loadTeam(host.paths);
 			const livePool = poolBy(disk, pool.name);
 			if (!livePool || livePool.temporary !== true || livePool.autoReleasePending !== true) return;
@@ -997,7 +1002,7 @@ export async function sweepTemporaryPoolsForHost(
 			if (countWaitingPoolTasks(liveLedger, livePool.name) > 0) return;
 			const liveMemberSet = new Set(livePool.members);
 			if ([...liveLedger.values()].some((t) => liveMemberSet.has(t.target))) return;
-			if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows)) return;
+			if (poolInLiveWorkflow(readWorkflowLedger(host.paths).workflows, disk, liveMemberSet)) return;
 			membersToRelease = livePool.members.filter((m) => Boolean(disk.members[m]));
 			dissolvePoolRecord(disk, livePool.name);
 			alignPools(disk);
