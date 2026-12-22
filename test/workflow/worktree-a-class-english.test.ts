@@ -5,6 +5,7 @@ import { stewardPaths } from "../../src/project/paths.ts";
 import { RackPool } from "../../src/rack/host.ts";
 import { hireMembers, loadTeam, saveTeam } from "../../src/team/team.ts";
 import { WorktreeCoordinator } from "../../src/workflow/worktree-coordinator.ts";
+import * as wt from "../../src/workflow/worktree.ts";
 import { freshRepo } from "./_worktree-fixture.ts";
 
 const CJK = /[\u4e00-\u9fff]/;
@@ -82,4 +83,37 @@ it("worktree family receipts: message is English-only while messageZh keeps the 
 		coord.ensureDepartmentWorktree("", team),
 		"部门名不能为空，无法建立部门主分支。",
 	);
+});
+
+it("worktree merge conflict receipt lists the conflicting files exactly once in both English and Chinese", async () => {
+	const dir = freshRepo("wt-merge-conflict-receipt");
+	const paths = stewardPaths(dir);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const pool = new RackPool({ cwd: dir, rackSize: 1, sessionsDir: paths.members });
+	pool.releaseMemberDir = async () => ({ confirmed: true });
+	const coord = new WorktreeCoordinator(dir, paths, pool);
+
+	const isolated = coord.isolateFor("t-conflict", "w1", team, { isolation: true, reason: "", repo: dir, branch: "main" });
+	expect(isolated.isolation, `precondition: the task should get an isolated checkout: ${JSON.stringify(isolated)}`).toBeTruthy();
+	if (!isolated.isolation) return;
+	writeFileSync(join(isolated.record.path, "README.md"), "branch-side change\n");
+	await coord.releaseWorktree("w1");
+	writeFileSync(join(dir, "README.md"), "main-side change\n");
+	wt.git(dir, ["add", "-A"]);
+	wt.git(dir, ["commit", "-q", "-m", "main change"]);
+
+	const merged = coord.mergeWorktree("t-conflict");
+	expect(!merged.ok, `precondition: the merge should hit a squash conflict: ${JSON.stringify(merged)}`).toBeTruthy();
+	const enBlocks = merged.message.split("conflicting files:").length - 1;
+	const zhBlocks = (merged.messageZh ?? "").split("冲突文件：").length - 1;
+	const enFileLines = merged.message.split("\n- README.md").length - 1;
+	const zhFileLines = (merged.messageZh ?? "").split("\n- README.md").length - 1;
+	expect(enBlocks, `English receipt must list the conflicting files once: ${merged.message}`).toBe(1);
+	expect(enFileLines, `English receipt must list README.md once: ${merged.message}`).toBe(1);
+	expect(zhBlocks, `Chinese receipt must list the conflicting files once: ${merged.messageZh}`).toBe(1);
+	expect(zhFileLines, `Chinese receipt must list README.md once: ${merged.messageZh}`).toBe(1);
+	wt.git(dir, ["reset", "--merge"], false);
+	wt.removeWorktree(isolated.record, { force: true });
 });

@@ -132,6 +132,16 @@ function msg(message: string, messageZh: string): { message: string; messageZh: 
 	return { message, messageZh };
 }
 
+/**
+ * Append the conflicting-file list only when the underlying reason does not already carry it: pending-state reasons embed the
+ * same list, so appending unconditionally would print it twice in both English and Chinese.
+ */
+function withConflictingFiles(reason: string, conflicting: readonly string[] | undefined, lang: "en" | "zh"): string {
+	if (!conflicting?.length) return reason;
+	const block = `${lang === "en" ? "\nconflicting files:" : "\n冲突文件："}\n${conflicting.map((file) => `- ${file}`).join("\n")}`;
+	return reason.includes(block) ? reason : `${reason}${block}`;
+}
+
 /** Record failed Git probes as failed items: a batch whose worktree list could not be verified must never report itself as clean. */
 function appendListProbeFailures(
 	failed: string[],
@@ -1703,27 +1713,23 @@ export class WorktreeCoordinator {
 				});
 				const mergeDestination = resolved.plan.targetDir;
 				if (!merged.ok) {
-					const conflicts = merged.conflicting?.length
-						? `\nconflicting files:\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}`
-						: "";
-					const conflictsZh = merged.conflicting?.length
-						? `\n冲突文件：\n${merged.conflicting.map((f) => `- ${f}`).join("\n")}`
-						: "";
+					const mergedReason = withConflictingFiles(merged.reason ?? "unknown reason", merged.conflicting, "en");
+					const mergedReasonZh = withConflictingFiles(merged.reasonZh ?? merged.reason ?? "未知原因", merged.conflicting, "zh");
 					if (merged.conflictAborted) {
 						return {
 							ok: false,
 							conflictAborted: true,
 							...msg(
-								`merge conflict rolled back on ${mergeDestination}; task branch ${record.branch} and worktree ${record.path} kept open:\n${merged.reason ?? "unknown reason"}${conflicts}`,
-								`已在 ${mergeDestination} 回滚本次合并冲突，任务分支 ${record.branch} 与 worktree ${record.path} 保持开启：\n${merged.reasonZh ?? merged.reason ?? "未知原因"}${conflictsZh}`,
+								`merge conflict rolled back on ${mergeDestination}; task branch ${record.branch} and worktree ${record.path} kept open:\n${mergedReason}`,
+								`已在 ${mergeDestination} 回滚本次合并冲突，任务分支 ${record.branch} 与 worktree ${record.path} 保持开启：\n${mergedReasonZh}`,
 							),
 						};
 					}
 					return {
 						ok: false,
 						...msg(
-							`merge failed; the worktree is kept at ${mergeDestination} (branch ${record.branch}, worktree ${record.path}):\n${merged.reason ?? "unknown reason"}${conflicts}`,
-							`合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${merged.reasonZh ?? merged.reason ?? "未知原因"}${conflictsZh}`,
+							`merge failed; the worktree is kept at ${mergeDestination} (branch ${record.branch}, worktree ${record.path}):\n${mergedReason}`,
+							`合并失败，现场保留在 ${mergeDestination}（分支 ${record.branch}，worktree ${record.path}）：\n${mergedReasonZh}`,
 						),
 					};
 				}
