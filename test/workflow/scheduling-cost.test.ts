@@ -1616,4 +1616,55 @@ describe("cost view & plain-text scheduling integration", () => {
 		});
 		expect(wakesSnap.scheduling.orchestration?.repeatedStatusWakes).toBe(2);
 	});
+
+	it("infers M13-safe board read/write subActions from actual board arguments (including empty-string clear)", () => {
+		const extract = (args: Record<string, unknown>) =>
+			extractAssistantAction({
+				role: "assistant",
+				content: [{ type: "toolCall", name: "board", arguments: args }],
+			}).toolCalls[0]!;
+
+		expect(extract({})).toEqual({ name: "board", argsChars: 2, subAction: "read" });
+		expect(extract({ department: "docs" })).toEqual({
+			name: "board",
+			argsChars: JSON.stringify({ department: "docs" }).length,
+			subAction: "read",
+			target: "docs",
+		});
+		expect(extract({ content: "" })).toEqual({
+			name: "board",
+			argsChars: JSON.stringify({ content: "" }).length,
+			subAction: "write",
+		});
+		const secretWrite = extract({ content: "secret board text sk-ant-1234567890" });
+		expect(secretWrite.subAction).toBe("write");
+		expect(JSON.stringify(secretWrite)).not.toContain("secret board text");
+		expect(extract({ prepend: "new entry" }).subAction).toBe("write");
+		expect(extract({ oldText: "a", newText: "" }).subAction).toBe("write");
+
+		const t0 = 1_700_000_000_000;
+		const snap = buildCostSnapshot({
+			members: [],
+			metrics: [],
+			traces: [
+				makeTurn({
+					ts: t0 + 1_000,
+					turnIndex: 0,
+					trigger: { kind: "user", from: "user" },
+					action: {
+						toolCalls: [
+							extract({}),
+							{ name: "get_wf", argsChars: 2, subAction: "all" },
+							extract({ content: "" }),
+							{ name: "get_wf", argsChars: 2, subAction: "all" },
+						],
+					},
+				}),
+			],
+			roster: [],
+			now: t0 + 60_000,
+		});
+		expect(snap.scheduling.orchestration?.bossActiveQueries).toBe(3);
+		expect(snap.scheduling.orchestration?.repeatedQueries).toBe(0);
+	});
 });

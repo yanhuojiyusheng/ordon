@@ -8,6 +8,7 @@
  * raw message bodies, thinking text, shell commands and tool arguments are never persisted.
  */
 
+import { hasBoardWriteArgs, type BoardMutationInput } from "../workflow/board-edit.ts";
 import { clipText } from "../workflow/report.ts";
 import { reconcileUsageCost, type ModelCostRegistry } from "./model-cost.ts";
 
@@ -198,6 +199,9 @@ function extractSafeFormat(toolName: string, rawArgs: unknown, subAction?: strin
 function extractSafeSubAction(toolName: string, rawArgs: unknown): string | undefined {
 	const argsObj = asRecord(rawArgs);
 	if (!argsObj) return undefined;
+	if (toolName === "board") {
+		return hasBoardWriteArgs(argsObj as BoardMutationInput) ? "write" : "read";
+	}
 	const allowed = SAFE_SUB_ACTION_ENUMS[toolName];
 	if (allowed) {
 		const raw =
