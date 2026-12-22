@@ -27,7 +27,7 @@ import {
 	WORKTREE_CROSS_WORKTREE_BASH_BLOCK_REASON,
 } from "../rack/worktree-guard.js";
 import { authorize, checkBossDirectCommandGate, checkBossDirectPoolGate, locate, verifyActorGeneration } from "../team/authz.js";
-import { departmentBy } from "../team/department.js";
+import { departmentBy, resolveDepartmentManagerTarget } from "../team/department.js";
 import { poolBy, resolvePoolInScope, stripPoolPrefix } from "../team/pool.js";
 import { findMember } from "../team/team.js";
 import type { Member, Team } from "../team/types.js";
@@ -320,6 +320,7 @@ function resolveTargetInScope(
 	const trimmed = rawTarget.trim();
 	if (!trimmed) return { ok: false, message: "Workflow node target must be non-empty." };
 	const pool = resolvePoolInScope(team, trimmed, ownerDepartment);
+	const deptTarget = resolveDepartmentManagerTarget(team, trimmed);
 	const member = locate(team, trimmed);
 	const prefix = stripPoolPrefix(trimmed);
 	// Member ids/codenames and pool names share one target namespace (same fail-closed rule as createTask): a legacy
@@ -341,6 +342,34 @@ function resolveTargetInScope(
 			canonical: prefix.explicitPrefix ? `pool:${pool.name}` : pool.name,
 			readOnlyRole: pool.role === "reviewer" || pool.role === "explorer",
 			role: pool.role,
+		};
+	}
+	if (deptTarget) {
+		if (
+			!deptTarget.explicitPrefix &&
+			member &&
+			(!deptTarget.ok || deptTarget.manager.name !== member.name)
+		) {
+			return {
+				ok: false,
+				message: `Refused: workflow target "${trimmed}" matches both member ${member.codename}(${member.name}) and department "${deptTarget.department}"; use "${member.name}" for the member or "dept:${deptTarget.department}" to route to the department's manager.`,
+			};
+		}
+		if (!deptTarget.ok) {
+			return { ok: false, message: deptTarget.reason };
+		}
+		const mgr = deptTarget.manager;
+		const auth = authorize(team, { from: actor, action: "create_task", target: mgr.name });
+		if (!auth.ok) return { ok: false, message: auth.reason ?? `Cannot target department "${deptTarget.department}" from ${actor}.` };
+		if (actor === "boss") {
+			const gateReason = checkBossDirectCommandGate(team, mgr.name, "create_wf", overrideManager);
+			if (gateReason) return { ok: false, message: gateReason };
+		}
+		return {
+			ok: true,
+			canonical: mgr.name,
+			readOnlyRole: false,
+			role: mgr.role,
 		};
 	}
 	if (!member) {

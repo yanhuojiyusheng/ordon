@@ -151,7 +151,7 @@ const commonCreateWfProps = {
 
 export const bossCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
-	...makeAgentStepProps(true, '[single] "boss" (root goal), member/dept-manager, or in-scope pool'),
+	...makeAgentStepProps(true, '[single] "boss" (root goal), member, department (routes to its manager), or in-scope pool'),
 	overrideManager: Type.Optional(
 		Type.Boolean({ description: "Emergency bypass of sitting manager's direct-chain gate" }),
 	),
@@ -159,7 +159,7 @@ export const bossCreateWfParametersSchema = Type.Object({
 
 export const memberCreateWfParametersSchema = Type.Object({
 	...commonCreateWfProps,
-	...makeAgentStepProps(true, "[single] Direct subordinate, sub-manager, peer, or dept pool"),
+	...makeAgentStepProps(true, "[single] Direct subordinate, sub-department/sibling department (routes to its manager), peer, or dept pool"),
 });
 
 export type BossCreateWfParams = Static<typeof bossCreateWfParametersSchema>;
@@ -308,7 +308,7 @@ export function createWfToolDocs(scope: WfToolScope): { description: string; pro
 	const shortcutNote =
 		scope === "boss"
 			? 'for root (target="boss") or trivial 1-hop dispatch'
-			: "for trivial 1-hop dispatch (direct report/sub-manager/peer/pool)";
+			: "for trivial 1-hop dispatch (direct report/department/peer/pool)";
 	const snippetPrefix = scope === "boss" ? "Launch/rework workflows" : "Launch/rework department workflows";
 	const snippetTail = scope === "boss" ? " (target='boss' for root)" : "";
 	return {

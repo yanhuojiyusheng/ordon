@@ -340,6 +340,54 @@ export function permanentDirectSpan(
 	};
 }
 
+/** Strip optional `"dept:"` or `"department:"` prefix from a target string and trim whitespace. */
+export function stripDepartmentPrefix(raw: string): { name: string; explicitPrefix: boolean } {
+	const trimmed = raw.trim();
+	const match = /^(?:dept|department):/i.exec(trimmed);
+	if (match) {
+		return { name: trimmed.slice(match[0].length).trim(), explicitPrefix: true };
+	}
+	return { name: trimmed, explicitPrefix: false };
+}
+
+export type ResolvedDepartmentTarget =
+	| { ok: true; department: string; manager: Member; explicitPrefix: boolean }
+	| { ok: false; department: string; vacant?: boolean; explicitPrefix: boolean; reason: string };
+
+/**
+ * Resolve a target string naming a department (`"<dept>"` or `"dept:<dept>"`) to its sitting manager.
+ * Returns `undefined` when a bare target does not match any department name (so callers fall through to member lookup).
+ * Returns `{ ok: false, ... }` when an explicit `dept:` prefix misses or when a matched department has a vacant manager seat.
+ */
+export function resolveDepartmentManagerTarget(
+	team: Team,
+	rawTarget: string,
+): ResolvedDepartmentTarget | undefined {
+	const { name, explicitPrefix } = stripDepartmentPrefix(rawTarget);
+	if (!name) {
+		return explicitPrefix
+			? { ok: false, department: "", explicitPrefix: true, reason: "Refused: department target name cannot be empty." }
+			: undefined;
+	}
+	const dept = departmentBy(team, name);
+	if (!dept) {
+		return explicitPrefix
+			? { ok: false, department: name, explicitPrefix: true, reason: `Department "${name}" not found.` }
+			: undefined;
+	}
+	const mgr = dept.manager ? team.members[dept.manager] : undefined;
+	if (!mgr || mgr.role !== "manager" || departmentOf(mgr) !== dept.name) {
+		return {
+			ok: false,
+			department: dept.name,
+			vacant: true,
+			explicitPrefix,
+			reason: `Refused: department "${dept.name}" currently has no sitting manager (vacant); appoint a manager via dept({ action: "lead", department: "${dept.name}", manager: "..." }) or dispatch directly to its staff.`,
+		};
+	}
+	return { ok: true, department: dept.name, manager: mgr, explicitPrefix };
+}
+
 /** Return the current managers of the **sibling departments under the same parent** of the current manager (tree-level isolation: not itself, not managers of cross-branch departments). */
 export function siblingManagersOf(team: Team, member: Member): Member[] {
 	const deptName = departmentOf(member);

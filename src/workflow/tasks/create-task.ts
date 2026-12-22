@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { parseContextModeStrict } from "../../rack/rack-protocol.js";
 import { locate } from "../../team/authz.js";
-import { actingSuperiorOfDepartment, departmentOf } from "../../team/department.js";
+import { actingSuperiorOfDepartment, departmentOf, resolveDepartmentManagerTarget } from "../../team/department.js";
 import { resolvePoolInScope, stripPoolPrefix } from "../../team/pool.js";
 import { computeWorktreeContentFingerprint } from "../acceptance-runner.js";
 import {
@@ -123,9 +123,11 @@ export async function createTaskForHost(
 	}
 	hooks.reload();
 	hooks.reloadAssignedTasks();
-	const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(hooks.getTeam().members[assigner]!) : "";
-	const matchedPool = resolvePoolInScope(hooks.getTeam(), target, callerScopeDept);
-	const locatedMember = locate(hooks.getTeam(), target);
+	const teamSnap = hooks.getTeam();
+	const callerScopeDept = assigner && assigner !== "boss" ? departmentOf(teamSnap.members[assigner]!) : "";
+	const matchedPool = resolvePoolInScope(teamSnap, target, callerScopeDept);
+	const deptTarget = resolveDepartmentManagerTarget(teamSnap, target);
+	const locatedMember = locate(teamSnap, target);
 	// Member ids/codenames and pool names share one target namespace. New hires and pools are mutually exclusive, but a roster
 	// written before that rule (or edited by hand) can hold both: a bare target must fail closed instead of silently letting
 	// the pool shadow the same-named member.
@@ -135,6 +137,21 @@ export async function createTaskForHost(
 		);
 	}
 	let resolved = locatedMember?.name ?? target;
+	if (!matchedPool && deptTarget) {
+		if (
+			!deptTarget.explicitPrefix &&
+			locatedMember &&
+			(!deptTarget.ok || deptTarget.manager.name !== locatedMember.name)
+		) {
+			throw new Error(
+				`Refused: target "${target}" matches both member ${locatedMember.codename}(${locatedMember.name}) and department "${deptTarget.department}"; use "${locatedMember.name}" for the member or "dept:${deptTarget.department}" to route to the department's manager.`,
+			);
+		}
+		if (!deptTarget.ok) {
+			throw new Error(deptTarget.reason);
+		}
+		resolved = deptTarget.manager.name;
+	}
 	let claimedFromPool: string | undefined;
 	if (matchedPool) {
 		if (hooks.isPaused()) {
