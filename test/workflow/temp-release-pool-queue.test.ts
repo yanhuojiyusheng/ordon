@@ -203,7 +203,7 @@ describe("Temporary auto-release respects queued pool tasks", () => {
 
 		// Finish Alice's task while Bob still holds his claimed task in the same pool.
 		gates.get(`temp_alice:${aliceTaskId}`)?.();
-		await waitFor(() => !rt.pending.has(aliceTaskId));
+		await waitFor(() => readTaskLedger(rt.paths).get(aliceTaskId)?.state !== "active");
 		const aliceFin = await rt.finishTask("boss", aliceTaskId, { outcome: "done" });
 		expect(aliceFin.ok, aliceFin.message).toBe(true);
 

@@ -2584,7 +2584,7 @@ export function resumeRunningWorkflowGatesForHost(host: RuntimeHost, hooks: Work
 		}
 		if (runFailures.length > 0) {
 			try {
-				const settled = settleQuiescence(host, hooks, wf.id, runFailures);
+				const settled = settleQuiescence(host, hooks, wf.id, runFailures, {});
 				if (settled.triggerWfId) {
 					void triggerDownstreamWorkflows(host, hooks, settled.triggerWfId).catch((error) => {
 						appendCrashLog({

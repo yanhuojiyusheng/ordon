@@ -11,7 +11,12 @@ import { dev, fakeTheme, makeSnapshotSource, makeTeamFixture, peek, type Snapsho
 
 const badge = (open: boolean) => (open ? "[In-flight 1]" : "In-flight 1");
 
-function topRow(width: number, title: string, tasksOpen: boolean, extra?: Partial<SnapshotSource>): string {
+function topRow(
+	width: number,
+	title: string,
+	tasksOpen: boolean,
+	extra?: Parameters<typeof makeSnapshotSource>[1],
+): string {
 	const source: SnapshotSource = makeSnapshotSource(makeTeamFixture(1, 2), {
 		currentTask: title,
 		pendingTasks: new Map([["T-1", { target: "m1", text: "Coordinate frontend refactor" }]]),
