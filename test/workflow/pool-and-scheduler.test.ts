@@ -456,6 +456,75 @@ it("update_task refreshes waitingPool dispatchSpec so claim uses the latest cont
 	for (const resolve of gates.values()) resolve();
 });
 
+it("update_task on a waitingPool task never addresses the pool: pseudo-target as a member session", async () => {
+	const dir = initGitRepo("steward-pool-update-notice-");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "W1", role: "worker", department: "" }]);
+	saveTeam(paths, team);
+	const viz: Array<{ kind: string; to?: string }> = [];
+	const rt = new StewardRuntime({
+		cwd: dir,
+		deliverToBoss: () => true,
+		onWarning: () => {},
+		onViz: (event) => viz.push(event as unknown as { kind: string; to?: string }),
+		sessionId: "sess-pool-update-notice",
+	});
+	runtimes.push(rt);
+	rt.pool.say = async () => {};
+	const inserted: Array<{ name: string; text: string }> = [];
+	rt.pool.insert = async (name, text) => {
+		inserted.push({ name, text });
+		return "";
+	};
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	let releaseBusy: (() => void) | undefined;
+	rt.pool.runTask = async () => {
+		await new Promise<void>((resolve) => {
+			releaseBusy = resolve;
+		});
+		return { status: "done", text: "done" };
+	};
+	expect(
+		(await rt.handlePoolAction("boss", { action: "create", name: "fixers", role: "worker", members: ["w1"] })).ok,
+	).toBe(true);
+	await rt.createTask("fixers", "Busy", "boss");
+	expect(await waitUntil(() => releaseBusy !== undefined)).toBe(true);
+	const queued = await rt.createTask("fixers", "Old goal", "boss");
+	expect(queued.waitingPool).toBe(true);
+
+	// Record what the update touches after the busy round is already running.
+	const syncedTargets: string[] = [];
+	rt.pool.setContext = async (name) => {
+		syncedTargets.push(name);
+	};
+	inserted.length = 0;
+	viz.length = 0;
+
+	const updated = await rt.updateTask("boss", queued.taskId, { goal: "New goal" });
+	expect(updated.ok, updated.ok ? "" : updated.message).toBe(true);
+	if (!updated.ok) return;
+	// Mirror of the waitingDependency branch: the contract is saved to the ledger and takes effect at claim time, so the notice
+	// names the pool queue instead of pretending `pool:fixers` is a member session that was synced/woken.
+	expect(updated.message, `the queued-pool notice must name the pool: ${updated.message}`).toContain('pool "fixers"');
+	expect(updated.message, `the queued-pool notice must not leak the pool: pseudo-target as a member: ${updated.message}`).not.toContain("pool:fixers");
+	expect(updated.message, `the queued-pool notice must not claim a live [TASKS] sync: ${updated.message}`).not.toContain("[TASKS] live sync");
+	expect(updated.target, "the ledger pseudo-target stays the task's target").toBe("pool:fixers");
+	expect(syncedTargets, "a waitingPool task has no owning member session to sync").not.toContain("pool:fixers");
+	expect(inserted.filter((m) => m.name === "pool:fixers"), "no wake-up may be inserted for the pool pseudo-target").toHaveLength(0);
+	expect(viz.filter((e) => e.kind === "message" && e.to === "pool:fixers"), "no viz arrow may be addressed to the pool pseudo-target").toHaveLength(0);
+	const rec = readTaskLedger(paths).get(queued.taskId)!;
+	expect(rec.waitingPool).toBe(true);
+	expect(rec.goal).toBe("New goal");
+
+	releaseBusy?.();
+	expect(await waitUntil(() => readTaskLedger(paths).get(queued.taskId)?.waitingPool !== true)).toBe(true);
+	expect(readTaskLedger(paths).get(queued.taskId)?.goal, "the claimed member receives the revised contract").toBe("New goal");
+	releaseBusy?.();
+});
+
 it("busy-pool enqueue validates parentTaskId existence and ownership before writing a waiting row", async () => {
 	const dir = initGitRepo("steward-pool-parent-lineage-");
 	const paths = stewardPaths(dir);

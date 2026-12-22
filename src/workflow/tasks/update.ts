@@ -31,7 +31,7 @@ import {
 	type TaskPlanSnapshot,
 } from "../task-plan.js";
 import { bumpTaskStateRevision, redactTaskBriefText, redactTaskText } from "../task-store.js";
-import type { MutateAssignedTasksFn } from "./shared.js";
+import { isPoolTarget, type MutateAssignedTasksFn } from "./shared.js";
 
 export interface UpdateTaskHooks {
 	reloadAssignedTasks(force?: boolean): void;
@@ -304,6 +304,27 @@ export async function updateTaskForHost(
 			state: liveUpdated.state,
 			...(warnings.length ? { warnings } : {}),
 			message: `Task ${cleanId} of ${codename} (waiting on dependencies) updated; the revised contract will take effect automatically once its dependencies are satisfied.${warnNote}`,
+		};
+	}
+	// A task sitting in a pool's shared waiting queue has no owning member yet: its target is the `pool:<name>` pseudo-target
+	// (not a roster entry), so a live [TASKS] sync, mid-turn wake-up or viz arrow toward it would address a member that does not
+	// exist. Mirror the waitingDependency branch: the revised contract is already persisted (dispatchSpec refreshed above) and the
+	// pool member that claims the task reads it at claim time.
+	if (liveUpdated && (liveUpdated.waitingPool === true || isPoolTarget(liveUpdated.target))) {
+		const poolName =
+			liveUpdated.pool?.trim() ||
+			(isPoolTarget(liveUpdated.target) ? liveUpdated.target.trim().slice("pool:".length).trim() : liveUpdated.target);
+		const warnNote = warnings.length ? `\n[Potential write overlap]\n${warnings.map((w) => `- ${w}`).join("\n")}` : "";
+		host.onChange();
+		return {
+			ok: true,
+			taskId: cleanId,
+			target: liveUpdated.target,
+			codename: `pool:${poolName}`,
+			state: liveUpdated.state,
+			...(warnings.length ? { warnings } : {}),
+			...(parallelNotes.length ? { parallelNotes } : {}),
+			message: `Task ${cleanId} queued in pool "${poolName}" (waiting for an idle member) updated; the revised contract will take effect automatically once a pool member claims it.${warnNote}`,
 		};
 	}
 	if (safePatch.writeScope !== undefined && prevState === "active") {
