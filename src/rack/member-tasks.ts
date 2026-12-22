@@ -12,7 +12,7 @@ import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
-import { renderWorkflowGraph } from "../workflow/graph-render.ts";
+import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
 import {
 	aggregateDepartmentModules,
 	formatMemberProfilesView,
@@ -2445,9 +2445,10 @@ export function readMemberTasksFromDisk(
 	};
 
 	const sections: string[] = [];
+	const ownedWfIds = new Set(ownedWorkflows.map((wf) => wf.id));
 	if (ownedWorkflows.length > 0) {
 		sections.push(
-			`[WORKFLOWS ${ownedWorkflows.length}]\n${ownedWorkflows.map((wf) => renderWorkflowGraph(wf, { compactSingle: wf.isSingleShortcut === true })).join("\n\n")}`,
+			`[WORKFLOWS (${ownedWorkflows.length})]\n${ownedWorkflows.map((wf) => renderWorkflowSummaryLine(wf)).join("\n")}`,
 		);
 	}
 	if (own.length === 0) {
@@ -2462,10 +2463,15 @@ export function readMemberTasksFromDisk(
 		}
 		sections.push(lines.join("\n"));
 	}
-	if (delegated.length > 0) {
-		const lines = [`[DELEGATED TASKS ${delegated.length}]`];
+	// In default overview (`section !== "all"`), omit delegated step tasks already represented in `[WORKFLOWS]`.
+	const visibleDelegated =
+		section !== "all" && ownedWfIds.size > 0
+			? delegated.filter((r) => typeof r.workflowId !== "string" || !ownedWfIds.has(r.workflowId))
+			: delegated;
+	if (visibleDelegated.length > 0) {
+		const lines = [`[DELEGATED TASKS ${visibleDelegated.length}]`];
 		const waitingLines: string[] = [];
-		for (const r of delegated) {
+		for (const r of visibleDelegated) {
 			const wt = r.worktreeBranch ? ` worktree=${r.worktreeBranch}` : "";
 			const label = r.title ? r.title : clipText(resolveTaskGoal(r).replace(/\s+/g, " ").trim(), 140);
 			const deps = normalizeTaskDependenciesLenient(r.dependsOn);

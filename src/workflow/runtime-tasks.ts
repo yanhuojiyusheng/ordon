@@ -637,7 +637,15 @@ export class TaskController {
 	}
 
 	getTaskText(
-		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string; lang?: "en" | "zh" } = {},
+		options: {
+			taskId?: string;
+			section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles";
+			member?: string;
+			module?: string;
+			lang?: "en" | "zh";
+			compactOverview?: boolean;
+			excludeWorkflowIds?: ReadonlySet<string>;
+		} = {},
 	): string {
 		return getTaskTextForHost(this.host, (t) => this.assignedTasksOf(t), options);
 	}

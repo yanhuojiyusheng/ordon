@@ -317,7 +317,17 @@ function formatMemberLiveActivity(
 export function getTaskTextForHost(
 	host: RuntimeHost,
 	assignedTasksOf: (target: string) => AssignedTaskRecord[],
-	options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string; lang?: "en" | "zh" } = {},
+	options: {
+		taskId?: string;
+		section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles";
+		member?: string;
+		module?: string;
+		lang?: "en" | "zh";
+		/** Tier-2 overview mode: fold plain `available` members already summarized in `[ORG]` and suppress empty `[ASSIGNED TASKS]`. */
+		compactOverview?: boolean;
+		/** Workflow IDs already represented in `[WORKFLOWS]`; their step tasks are omitted from `[ASSIGNED TASKS]` to prevent duplication. */
+		excludeWorkflowIds?: ReadonlySet<string>;
+	} = {},
 ): string {
 	host.reload();
 	const cleanId = options.taskId?.trim();
@@ -583,6 +593,7 @@ export function getTaskTextForHost(
 				}
 			}
 			const statusLines = ["[TEAM STATUS]"];
+			let omittedAvailable = 0;
 			for (const member of [...members].sort((a, b) => a.name.localeCompare(b.name))) {
 				const st = byStatus.get(member.name);
 				const trackerState = st?.state ?? "idle";
@@ -621,19 +632,42 @@ export function getTaskTextForHost(
 				const reviewPart = reviews.length > 0 ? ` · pending_review: ${reviews.join(", ")}` : "";
 				const note = st ? safeStatusNote(st.note) : undefined;
 				const notePart = note && !(trackerState === "idle" && !allocatedTaskId && note === "last task failed") ? ` · ${note}` : "";
-				statusLines.push(`- ${host.codenameOf(member.name)}(${member.role}) · ${dept} · ${statusSegment}${job}${planPart}${reviewPart}${notePart}`);
+				const paused = host.pausedTarget(member.name);
+				const isPlainAvailable =
+					statusSegment === "available" && !displayTaskId && reviews.length === 0 && !notePart && !paused && !live;
+				if (options.compactOverview && isPlainAvailable) {
+					omittedAvailable += 1;
+					continue;
+				}
+				const pauseTag = paused ? " · paused" : "";
+				statusLines.push(
+					`- ${host.codenameOf(member.name)}(${member.role}) · ${dept} · ${statusSegment}${pauseTag}${job}${planPart}${reviewPart}${notePart}`,
+				);
 				if (live) {
 					statusLines.push(`  ${live.detailLine}`);
 				}
 			}
-			parts.push(statusLines.join("\n"));
+			if (statusLines.length > 1) {
+				if (omittedAvailable > 0) {
+					statusLines.push(
+						`  (+${omittedAvailable} available — see [ORG] or get_wf({ section: "profiles" }))`,
+					);
+				}
+				parts.push(statusLines.join("\n"));
+			}
 		}
-		if (memberRecords.length === 0) {
-			parts.push("[ASSIGNED TASKS]\nNo unclosed member tasks.");
+		const visibleMemberRecords =
+			options.excludeWorkflowIds && options.excludeWorkflowIds.size > 0
+				? memberRecords.filter((rec) => !rec.workflowId || !options.excludeWorkflowIds!.has(rec.workflowId))
+				: memberRecords;
+		if (visibleMemberRecords.length === 0) {
+			if (!options.compactOverview && !(options.excludeWorkflowIds && options.excludeWorkflowIds.size > 0)) {
+				parts.push("[ASSIGNED TASKS]\nNo unclosed member tasks.");
+			}
 		} else {
-			const lines = [`[ASSIGNED TASKS ${memberRecords.length}]`];
+			const lines = [`[ASSIGNED TASKS ${visibleMemberRecords.length}]`];
 			const waitingLines: string[] = [];
-			for (const rec of memberRecords) {
+			for (const rec of visibleMemberRecords) {
 				const wt = rec.worktreeBranch ? ` worktree=${rec.worktreeBranch}` : "";
 				const parentTag = rec.parentTaskId ? ` parent=${rec.parentTaskId}` : "";
 				const summary = rec.title ? rec.title : clipText(resolveTaskGoal(rec).replace(/\s+/g, " ").trim(), 140);

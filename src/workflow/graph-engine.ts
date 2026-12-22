@@ -73,7 +73,7 @@ import {
 	isWriteNode,
 	loopBody,
 } from "./graph-model.js";
-import { renderWorkflowGraph } from "./graph-render.js";
+import { renderWorkflowGraph, renderWorkflowSummaryLine } from "./graph-render.js";
 import {
 	archiveWorkflowRecord,
 	mutateWorkflowLedger,
@@ -229,6 +229,8 @@ export interface WorkflowEngineHooks {
 		section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles";
 		member?: string;
 		module?: string;
+		compactOverview?: boolean;
+		excludeWorkflowIds?: ReadonlySet<string>;
 	}): string;
 	announceToBoss(text: string, urgent: boolean, meta?: ReceiptMeta): boolean;
 	deliverReceipt(route: string, text: string, meta?: ReceiptMeta): ReceiptDelivery;
@@ -4826,7 +4828,13 @@ export function getWfTextForHost(
 		return blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;
 	}
 
-	const baseView = hooks.getTaskText(section ? { section } : {});
+	const isCompactOverview = section !== "all";
+	const visibleWfIds = isCompactOverview && visibleWfs.length > 0 ? new Set(visibleWfs.map((w) => w.id)) : undefined;
+	const baseView = hooks.getTaskText({
+		...(section ? { section } : {}),
+		compactOverview: isCompactOverview,
+		...(visibleWfIds ? { excludeWorkflowIds: visibleWfIds } : {}),
+	});
 	// Fail-closed on corrupt task ledger: never prepend `[ORG]` (which would mask `isError` prefix checks and show misleading idle counts).
 	if (host.taskStore.readFault !== undefined || baseView.startsWith("Task ledger ")) {
 		return baseView;
@@ -4848,9 +4856,16 @@ export function getWfTextForHost(
 		awaitingWorkflows: awaiting.length,
 		blockedWorkflows: blocked.length,
 	});
+	// Tier-2 overview renders 1-line workflow summaries (full ASCII topology stays in Tier-3 `get_wf({ wfId })`).
 	const wfSection =
 		visibleWfs.length > 0
-			? `[WORKFLOWS (${visibleWfs.length})]\n${visibleWfs.map((wf) => renderGraph(host, wf, wf.isSingleShortcut === true)).join("\n\n")}`
+			? `[WORKFLOWS (${visibleWfs.length})]\n${visibleWfs
+					.map((wf) =>
+						renderWorkflowSummaryLine(wf, {
+							describe: (node) => (node.assignedMember ? host.codenameOf(node.assignedMember) : undefined),
+						}),
+					)
+					.join("\n")}`
 			: "";
 	const gateSnap = hooks.acceptanceRunner?.gateQueueSnapshot();
 	const gateLine =

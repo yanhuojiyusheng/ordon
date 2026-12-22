@@ -101,6 +101,64 @@ export interface RenderGraphOptions {
 	compactSingle?: boolean;
 }
 
+/**
+ * Compact 1-line Tier-2 workflow summary for `get_wf({})` overview lists.
+ * Keeps full multi-line ASCII topology strictly in Tier-3 `get_wf({ wfId })` lookups.
+ */
+export function renderWorkflowSummaryLine(
+	wf: Pick<
+		GraphWorkflowRecord,
+		"id" | "name" | "status" | "round" | "reworkCount" | "contributors" | "worktreeId" | "nodes" | "nodeOrder"
+	>,
+	options: Pick<RenderGraphOptions, "describe"> = {},
+): string {
+	const namePart = wf.name ? ` · ${clip(wf.name, 48)}` : "";
+	const roundPart = wf.round > 1 ? ` (r${wf.round})` : "";
+	let doneCount = 0;
+	let totalCount = 0;
+	const runningLabels: string[] = [];
+	const blockedLabels: string[] = [];
+	for (const id of wf.nodeOrder) {
+		const node = wf.nodes[id];
+		if (!node) continue;
+		if (node.state === "skipped" || node.state === "cancelled") continue;
+		totalCount += 1;
+		if (node.state === "done" || node.state === "passed" || node.state === "failed") {
+			doneCount += 1;
+			continue;
+		}
+		if (node.state === "running") {
+			const who =
+				node.kind === "run"
+					? "run"
+					: options.describe?.(node) || node.assignedMember || node.target || "?";
+			runningLabels.push(`● ${id}(${who})`);
+		} else if (node.state === "blocked") {
+			const who =
+				node.kind === "run"
+					? "run"
+					: options.describe?.(node) || node.assignedMember || node.target || "?";
+			const reason = node.blockReason ? `: ${clip(node.blockReason, 48)}` : "";
+			blockedLabels.push(`✗ ${id}(${who})${reason}`);
+		}
+	}
+	const parts: string[] = [`${wf.id}${namePart}${roundPart}`, wf.status];
+	if (totalCount > 0) parts.push(`${doneCount}/${totalCount} done`);
+	if (blockedLabels.length > 0) {
+		const shown = blockedLabels.slice(0, 2).join(", ");
+		const extra = blockedLabels.length > 2 ? ` +${blockedLabels.length - 2}` : "";
+		parts.push(`${shown}${extra}`);
+	} else if (runningLabels.length > 0) {
+		const shown = runningLabels.slice(0, 2).join(", ");
+		const extra = runningLabels.length > 2 ? ` +${runningLabels.length - 2}` : "";
+		parts.push(`${shown}${extra}`);
+	} else if (wf.contributors.length > 0) {
+		parts.push(`writers: ${wf.contributors.join(", ")}`);
+	}
+	if (wf.worktreeId) parts.push(`wt:${wf.worktreeId}`);
+	return `  ${parts.join(" · ")}`;
+}
+
 export function renderWorkflowGraph(
 	wf: Pick<
 		GraphWorkflowRecord,

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
+import { readMemberTasksFromDisk } from "../../src/rack/member-tasks.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import {
 	buildCapacityFooter,
@@ -227,13 +228,26 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		expect(created.ok, created.message).toBe(true);
 
 		// Right after dispatch (before rack reports running):
-		// [ORG] shows 2 active · 1 idle (mei), and [TEAM STATUS] shows chen & yan as `assigned · starting` (NEVER `idle`!),
-		// while mei is `available`.
+		// Tier-2 default `get_wf({})`:
+		// - `[ORG]` shows `2 active · 1 idle (mei)`
+		// - `[WORKFLOWS (2)]` shows compact 1-line summaries (no Tier-3 multi-line `entry →` topology)
+		// - `[TEAM STATUS]` shows active members (`chen` & `yan` as `assigned · starting`, NEVER `idle`!)
+		//   and folds plain `available` `mei` instead of repeating `[ORG]`
+		// - `[ASSIGNED TASKS]` is omitted because every open task belongs to visible workflows
 		const duringStartup = rt.getWfText("boss");
 		expect(duringStartup).toContain("Direct · 3 workers · 2 active · 1 idle (mei)");
+		expect(duringStartup).toContain("[WORKFLOWS (2)]");
+		expect(duringStartup).not.toContain("entry →");
 		expect(duringStartup).toMatch(/Chen\(worker\) · direct · assigned · starting · t-/);
 		expect(duringStartup).toMatch(/Yan\(worker\) · direct · assigned · starting · t-/);
-		expect(duringStartup).toContain("Mei(worker) · direct · available");
+		expect(duringStartup).not.toContain("Mei(worker) · direct · available");
+		expect(duringStartup).toContain('(+1 available — see [ORG] or get_wf({ section: "profiles" }))');
+		expect(duringStartup).not.toContain("[ASSIGNED TASKS");
+
+		// Explicit `section: "all"` still returns the full unfiltered `[TEAM STATUS]` (including `mei`) and `[ASSIGNED TASKS]`:
+		const fullAll = rt.getWfText("boss", { section: "all" });
+		expect(fullAll).toContain("Mei(worker) · direct · available");
+		expect(fullAll).toContain("[ASSIGNED TASKS 2]");
 
 		// Once yan's rack process starts running and enters awaiting_model, [TEAM STATUS] transitions cleanly:
 		const yanTask = [...rt.assignedTasks.values()].find((t) => t.target === "yan")!;
@@ -242,6 +256,102 @@ describe("compact [ORG] overview tree (hierarchy, capacity, backlog, and attenti
 		const afterStart = rt.getWfText("boss");
 		expect(afterStart).toMatch(/Chen\(worker\) · direct · assigned · starting · t-/);
 		expect(afterStart).toMatch(/Yan\(worker\) · direct · assigned · running \(awaiting_model/);
-		expect(afterStart).toContain("Mei(worker) · direct · available");
+		expect(afterStart).toContain('(+1 available — see [ORG] or get_wf({ section: "profiles" }))');
+
+		// Tier-3 single-wfId lookup still renders the full ASCII topology!
+		const firstWfId = created.wfIds?.[0] ?? created.wfId!;
+		const detail = rt.getWfText("boss", { wfId: firstWfId });
+		expect(detail).toContain(`[${firstWfId}`);
+	});
+
+	it("keeps Tier-2 default get_wf compact (1-line workflows, no duplicate step tasks) and reserves full ASCII topology for Tier-3 wfId lookups on both Boss and Manager", async () => {
+		const dir = freshTeamDir();
+		execFileSync("git", ["init", "-b", "master"], { cwd: dir });
+		execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+		execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		execFileSync("git", ["add", "."], { cwd: dir });
+		execFileSync("git", ["commit", "-m", "init"], { cwd: dir });
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "lin", codename: "Lin", role: "worker", department: "" },
+			{ name: "mei", codename: "Mei", role: "reviewer", department: "" },
+			{ name: "rmgr", codename: "RMgr", role: "manager", department: "runtime" },
+			{ name: "rw1", codename: "RW1", role: "worker", department: "runtime" },
+			{ name: "rr1", codename: "RR1", role: "reviewer", department: "runtime" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		rt.pool.say = async () => {};
+		rt.pool.insert = async () => "";
+		rt.pool.setMemberDir = async () => {};
+		rt.pool.releaseMemberDir = async () => {};
+		const holdGates: Array<() => void> = [];
+		rt.pool.runTask = async () =>
+			await new Promise<{ status: "done" | "failed"; text: string }>((resolve) => {
+				holdGates.push(() => resolve({ status: "done", text: "done" }));
+			});
+
+		try {
+			// Boss 3-node pipeline: work -> gate -> rev
+			const bossWf = await rt.createWf("boss", {
+				name: "Auth pipeline",
+				nodes: {
+					work: { target: "lin", goal: "Edit a.ts", writeScope: ["a.ts"] },
+					gate: { run: ["echo ok"] },
+					rev: { target: "mei", goal: "Review", readOnly: true },
+				},
+				edges: ["work -> gate -> rev"],
+			});
+			expect(bossWf.ok, bossWf.message).toBe(true);
+
+			// Tier-2 default Boss get_wf: 1-line summary (no `entry →`, no `└─`), no duplicate `[ASSIGNED TASKS]`
+			const bossOverview = rt.getWfText("boss");
+			expect(bossOverview).toContain("[WORKFLOWS (1)]");
+			expect(bossOverview).toContain(`${bossWf.wfId} · Auth pipeline · running · 0/3 done · ● work(Lin)`);
+			expect(bossOverview).not.toContain("entry →");
+			expect(bossOverview).not.toContain("[ASSIGNED TASKS");
+
+			// Tier-3 Boss get_wf({ wfId }): full ASCII topology with entry and edges
+			const bossDetail = rt.getWfText("boss", { wfId: bossWf.wfId });
+			expect(bossDetail).toContain("entry → work");
+			expect(bossDetail).toContain("─→ gate");
+
+			// Manager 2-node pipeline on disk-side `readMemberTasksFromDisk`
+			const mgrWf = await rt.createWf("rmgr", {
+				name: "Runtime check",
+				nodes: {
+					step1: { target: "rw1", goal: "Probe runtime", readOnly: true },
+					step2: { target: "rr1", goal: "Evaluate runtime", readOnly: true },
+				},
+				edges: ["step1 -> step2 (always)"],
+			});
+			expect(mgrWf.ok, mgrWf.message).toBe(true);
+
+			// Tier-2 Manager default overview: 1-line workflow summary, no duplicate `[DELEGATED TASKS]`
+			const mgrOverview = readMemberTasksFromDisk(paths.root, "rmgr", "manager");
+			expect(mgrOverview).toContain("[WORKFLOWS (1)]");
+			expect(mgrOverview).toContain(`${mgrWf.wfId} · Runtime check · running · 0/2 done · ● step1(rw1)`);
+			expect(mgrOverview).not.toContain("entry →");
+			expect(mgrOverview).not.toContain("[DELEGATED TASKS");
+
+			// Explicit `section: "all"` keeps `[DELEGATED TASKS]`, and Tier-3 `wfId` keeps full ASCII topology
+			const mgrAll = readMemberTasksFromDisk(paths.root, "rmgr", "manager", undefined, 1, "all");
+			expect(mgrAll).toContain("[DELEGATED TASKS 1]");
+			const mgrDetail = readMemberTasksFromDisk(paths.root, "rmgr", "manager", mgrWf.wfId);
+			expect(mgrDetail).toContain("entry → step1");
+		} finally {
+			for (const fn of holdGates) fn();
+		}
 	});
 });
