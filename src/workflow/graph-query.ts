@@ -9,7 +9,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, relative } from "node:path";
 import { childDepartments, isDescendantDepartment } from "../team/department.js";
-import { poolBy, poolsInScope } from "../team/pool.js";
+import { poolsInScope } from "../team/pool.js";
 import type { Member } from "../team/types.js";
 import type { BossGetWfParams, MemberGetWfParams } from "../tools/wf-schema.js";
 import { computeIntegrationDrift, computeWorktreeContentFingerprint } from "./acceptance-runner.js";
@@ -37,6 +37,7 @@ import {
 } from "./settlement-summary.js";
 import { readTaskVerification } from "./verification-store.js";
 import { formatVerificationBlock } from "./verification.js";
+import { classifyWorkflowStepRow, computeActorReadScope } from "./wf-read-model.js";
 import {
 	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
@@ -168,7 +169,8 @@ function getWfJsonForHost(
 	const now = Date.now();
 	const actorMember = actor === "boss" ? undefined : team.members[actor];
 	const isBoss = actor === "boss";
-	const ownerDept = isBoss ? "" : (actorMember?.department ?? "").trim();
+	const actorScope = computeActorReadScope(team, actor, isBoss ? "boss" : actorMember?.role);
+	const ownerDept = actorScope.ownerDept;
 	const scope = {
 		actor,
 		role: isBoss ? "boss" : (actorMember?.role ?? "member"),
@@ -181,14 +183,8 @@ function getWfJsonForHost(
 	if (wfId) {
 		const wf = ownWorkflow(ledger, wfId);
 		if (wf) {
-			const isOwner = isBoss || wf.owner === actor || (actorMember?.role === "manager" && Boolean(ownerDept) && wf.ownerDepartment === ownerDept);
-			const isParticipant = Object.values(wf.nodes).some((n) => {
-				if (n.assignedMember === actor) return true;
-				const target = n.target?.trim();
-				if (!target) return false;
-				return target === actor || Boolean(poolBy(team, target)?.members.includes(actor));
-			});
-			if (!isOwner && !isParticipant) {
+			const isOwner = actorScope.canOwnWorkflow(wf);
+			if (!actorScope.canViewWorkflow(wf)) {
 				return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
 			}
 			const snapshot: GetWfJsonSnapshot = {
@@ -206,12 +202,7 @@ function getWfJsonForHost(
 			return JSON.stringify(snapshot);
 		}
 		const archived = readWorkflowHistory(host.paths).find((h) => h.id === wfId);
-		if (
-			archived &&
-			(isBoss ||
-				archived.owner === actor ||
-				(actorMember?.role === "manager" && Boolean(ownerDept) && archived.ownerDepartment === ownerDept))
-		) {
+		if (archived && actorScope.canOwnWorkflow(archived)) {
 			const snapshot: GetWfJsonSnapshot = {
 				schemaVersion: 1,
 				scope,
@@ -316,22 +307,10 @@ function getWfJsonForHost(
 	const isUnavailable = (name: string): boolean => host.stoppingMembers.has(name) || host.pausedTarget(name);
 
 	// 2) Visible workflows
-	const isOwnedWf = (wf: GraphWorkflowRecord): boolean =>
-		isBoss ||
-		wf.owner === actor ||
-		Boolean(actorMember?.role === "manager" && ownerDept && wf.ownerDepartment === ownerDept);
-	const visibleWfs = Object.values(ledger.workflows).filter((wf) => {
-		if (isOwnedWf(wf)) return true;
-		return Object.values(wf.nodes).some(
-			(n) =>
-				n.assignedMember === actor ||
-				n.target === actor ||
-				Boolean(n.target && poolBy(team, n.target)?.members.includes(actor)),
-		);
-	});
+	const visibleWfs = Object.values(ledger.workflows).filter((wf) => actorScope.canViewWorkflow(wf));
 	const filteredWfs =
 		section === "ready" || section === "decisions"
-			? visibleWfs.filter((wf) => isOwnedWf(wf) && (wf.status === "awaiting_settlement" || wf.status === "blocked"))
+			? visibleWfs.filter((wf) => actorScope.canOwnWorkflow(wf) && (wf.status === "awaiting_settlement" || wf.status === "blocked"))
 			: visibleWfs;
 	const workflows = filteredWfs.map((wf) =>
 		serializeLiveWorkflowForJson(wf, {
@@ -477,19 +456,8 @@ function getWfJsonForHost(
 	for (const rec of host.assignedTasks.values()) {
 		if (rec.workflowId) {
 			const wf = ownWorkflow(ledger, rec.workflowId);
-			const node = rec.workflowNodeId && wf ? ownNode(wf, rec.workflowNodeId) : undefined;
-			const workflowTerminal =
-				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
-				(!wf && rec.reportedDone === true);
-			const stepSuperseded = Boolean(
-				wf &&
-					rec.workflowNodeId &&
-					(!node || (node.taskId !== undefined && node.taskId !== rec.taskId) || node.historyTaskIds?.includes(rec.taskId)),
-			);
-			if ((workflowTerminal || stepSuperseded) && (rec.state === "pending_review" || rec.reportedDone === true)) {
-				continue;
-			}
-			if (rec.state === "pending_review" && rec.reportedDone === true) continue;
+			const cls = classifyWorkflowStepRow(rec, wf);
+			if (cls.suppressedFromQueues || cls.autoClosing) continue;
 		}
 		if (isBoss) {
 			if (rec.target === "boss" && section !== "all") continue;
@@ -545,18 +513,13 @@ function getWfDefinitionForHost(
 		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
 	}
 	const team = host.reload();
-	const isBoss = actor === "boss";
-	const actorMember = isBoss ? undefined : team.members[actor];
-	const ownerDept = isBoss ? "" : (actorMember?.department ?? "").trim();
-	const isOwnerOf = (owner: string, ownerDepartment: string): boolean =>
-		isBoss ||
-		(actorMember?.role === "manager" &&
-			(owner === actor || (Boolean(ownerDept) && ownerDepartment === ownerDept)));
+	const actorMember = actor === "boss" ? undefined : team.members[actor];
+	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : actorMember?.role);
 
 	const ledger = readWorkflowLedger(host.paths);
 	const wf = ownWorkflow(ledger, wfId);
 	if (wf) {
-		if (!isOwnerOf(wf.owner, wf.ownerDepartment)) {
+		if (!actorScope.canOwnWorkflow(wf)) {
 			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
 		}
 		return JSON.stringify(serializeLiveWorkflowDefinition(wf));
@@ -570,7 +533,7 @@ function getWfDefinitionForHost(
 		}
 	}
 	if (archived) {
-		if (!isOwnerOf(archived.owner, archived.ownerDepartment)) {
+		if (!actorScope.canOwnWorkflow(archived)) {
 			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
 		}
 		return JSON.stringify(serializeArchivedWorkflowDefinition(archived));
@@ -593,20 +556,15 @@ export function getWfTextForHost(
 	}
 	const team = host.reload();
 	host.reloadAssignedTasks();
+	const actorScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : team.members[actor]?.role);
 	const wfId = params.wfId?.trim() || undefined;
 	const ledger = readWorkflowLedger(host.paths);
 
 	if (wfId) {
 		const wf = ownWorkflow(ledger, wfId);
 		if (wf) {
-			const isOwner = actor === "boss" || wf.owner === actor;
-			const isParticipant = Object.values(wf.nodes).some((n) => {
-				if (n.assignedMember === actor) return true;
-				const target = n.target?.trim();
-				if (!target) return false;
-				return target === actor || Boolean(poolBy(team, target)?.members.includes(actor));
-			});
-			if (!isOwner && !isParticipant) {
+			const isOwner = actorScope.canOwnWorkflow(wf);
+			if (!actorScope.canViewWorkflow(wf)) {
 				return `${WF_NOT_FOUND_PREFIX} "${wfId}" (outside your visibility scope).`;
 			}
 			const lines: string[] = [renderGraph(host, wf)];
@@ -669,7 +627,7 @@ export function getWfTextForHost(
 			return lines.join("\n");
 		}
 		const archived = readWorkflowHistory(host.paths).find((h) => h.id === wfId);
-		if (archived && (actor === "boss" || archived.owner === actor)) {
+		if (archived && actorScope.canOwnWorkflow(archived)) {
 			const lines = [
 				`[WF ${archived.id}${archived.name ? ` · ${archived.name}` : ""}] ${archived.status} (archived)`,
 				`Owner: ${archived.owner} · Round: #${archived.round} (${archived.reworkCount} rework)${archived.contributors.length ? ` · Writers: ${archived.contributors.join(", ")}` : ""}`,
@@ -697,15 +655,7 @@ export function getWfTextForHost(
 		return hooks.getTaskText({ section: "plan" });
 	}
 
-	const visibleWfs = Object.values(ledger.workflows).filter((wf) => {
-		if (actor === "boss") return true;
-		if (wf.owner === actor) return true;
-		const actorMember = team.members[actor];
-		if (actorMember?.role === "manager" && actorMember.department && wf.ownerDepartment === actorMember.department) {
-			return true;
-		}
-		return false;
-	});
+	const visibleWfs = Object.values(ledger.workflows).filter((wf) => actorScope.canOwnWorkflow(wf));
 
 	const awaiting = visibleWfs.filter((w) => w.status === "awaiting_settlement");
 	const blocked = visibleWfs.filter((w) => w.status === "blocked");

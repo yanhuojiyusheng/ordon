@@ -10,7 +10,8 @@
 
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, worktreeIndexFileRel } from "../project/state-paths.ts";
+import { WORKFLOW_HISTORY_REL, WORKTREE_INDEX_DIR_NAME, verificationFileRel, worktreeIndexFileRel } from "../project/state-paths.ts";
+import { actingVacantDeptsOfActor, isSameOrDescendantDepartmentLike } from "../team/dept-tree.ts";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { inspectDepartmentDeliveryUnits, parseNumstatZ, runGit, type DepartmentDeliveryReport } from "../workflow/dept-unit-inspect.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
@@ -53,6 +54,7 @@ import {
 } from "../workflow/wf-snapshot.ts";
 import { computeWorktreeContentFingerprint } from "../workflow/worktree-fingerprint.ts";
 import { fastWorktreeConflictMarker, PROJECT_PATHS } from "../workflow/worktree-git-state.ts";
+import { classifyWorkflowStepRow, computeActorReadScope, type ActorReadScope } from "../workflow/wf-read-model.ts";
 
 export interface DiskTaskRecord {
 	taskId?: string;
@@ -176,46 +178,6 @@ function describeReadFailure(result: RegularFileReadResult): string {
 	if (result.reason === "fifo") return "not a regular file (FIFO)";
 	if (result.reason === "not-regular") return `not a regular file (${result.detail})`;
 	return (result.error as Error).message;
-}
-
-/** Pool names containing `memberName`, read best-effort from `team.json` (used for member-side workflow visibility). */
-function diskPoolsOfMember(stewardRoot: string, memberName: string): Set<string> {
-	const names = new Set<string>();
-	try {
-		const teamPath = join(stewardRoot, "team.json");
-		// Non-blocking read: a FIFO/special byte at team.json counts as absent (best-effort visibility defaults).
-		const teamText = readRegularFileSync(teamPath);
-		if (teamText === undefined) return names;
-		const rawTeam = JSON.parse(teamText) as {
-			pools?: Array<{ name?: unknown; members?: unknown }>;
-			members?: Record<string, { pool?: unknown } | undefined>;
-		};
-		const pools = Array.isArray(rawTeam?.pools) ? rawTeam.pools : [];
-		for (const p of pools) {
-			const name = typeof p?.name === "string" ? p.name.trim() : "";
-			if (!name) continue;
-			const members = Array.isArray(p.members) ? p.members : [];
-			const memberPool = rawTeam.members?.[memberName]?.pool;
-			if (members.includes(memberName) || memberPool === name) names.add(name);
-		}
-	} catch {
-		// Best-effort team.json read: visibility falls back to direct member/assignedMember matches.
-	}
-	return names;
-}
-
-/** Whether a workflow node names `memberName` directly or through a pool that contains the member (`pool:<name>` canonical included). */
-function diskNodeNamesMember(
-	node: { assignedMember?: string; target?: string },
-	memberName: string,
-	memberPools: ReadonlySet<string>,
-): boolean {
-	if (node.assignedMember === memberName) return true;
-	const target = typeof node.target === "string" ? node.target.trim() : "";
-	if (!target) return false;
-	if (target === memberName) return true;
-	const poolName = DISK_POOL_TARGET_PREFIX_RE.test(target) ? target.replace(DISK_POOL_TARGET_PREFIX_RE, "").trim() : target;
-	return Boolean(poolName) && memberPools.has(poolName);
 }
 
 /** Drop malformed optional fields at the rack read boundary, mirroring the host v2 sanitizer. */
@@ -682,57 +644,21 @@ function findParentInHistory(stewardRoot: string, parentId: string): DiskHistory
  * Reused by the subprocess-side `get_task` and `wait({ tasks })` checks so an acting superior is not rejected by a local wait after receiving a taskId.
  */
 export function actingVacantDeptsOf(stewardRoot: string, memberName: string, role: string): Set<string> {
-	const actingVacantDepts = new Set<string>();
-	if (role !== "manager") return actingVacantDepts;
+	if (role !== "manager") return new Set<string>();
 	try {
 		const teamPath = join(stewardRoot, "team.json");
 		// Non-blocking read: a FIFO/special byte at team.json counts as absent (no acting departments).
 		const teamText = readRegularFileSync(teamPath);
-		if (teamText === undefined) return actingVacantDepts;
+		if (teamText === undefined) return new Set<string>();
 		const rawTeam = JSON.parse(teamText) as {
 			departments?: Array<{ name?: string; manager?: string; parent?: string }>;
 			members?: Record<string, { name?: string; role?: string; department?: string }>;
 		};
-		const rawDepts = Array.isArray(rawTeam?.departments) ? rawTeam.departments : [];
-		const members = rawTeam?.members ?? {};
-		// Legacy team.json can carry padded department fields: canonicalize name/parent/manager before building the
-		// lookup map so legacy padded names still match trimmed member.department and task assignerDepartment keys;
-		// a blank manager counts as no manager (same as the foreground roster loader).
-		const depts = rawDepts
-			.map((d) => ({
-				...d,
-				name: typeof d.name === "string" ? d.name.trim() : "",
-				parent: typeof d.parent === "string" ? d.parent.trim() : undefined,
-				manager: typeof d.manager === "string" ? d.manager.trim() : "",
-			}))
-			.filter((d) => d.name);
-		const deptMap = new Map(depts.map((d) => [d.name, d]));
-		const activeManagerOf = (deptName: string): string | undefined => {
-			const d = deptMap.get(deptName);
-			if (!d?.manager) return undefined;
-			const lead = members[d.manager];
-			return lead && lead.role === "manager" && (lead.department ?? "").trim() === deptName ? d.manager : undefined;
-		};
-		for (const d of depts) {
-			if (activeManagerOf(d.name)) continue;
-			const seen = new Set<string>([d.name]);
-			let cursor = d.parent;
-			let acting = "boss";
-			while (cursor && !seen.has(cursor) && deptMap.has(cursor)) {
-				seen.add(cursor);
-				const mgr = activeManagerOf(cursor);
-				if (mgr) {
-					acting = mgr;
-					break;
-				}
-				cursor = deptMap.get(cursor)?.parent;
-			}
-			if (acting === memberName) actingVacantDepts.add(d.name);
-		}
+		return actingVacantDeptsOfActor(rawTeam ?? {}, memberName, role);
 	} catch {
 		// A failed team.json read does not block basic get_task / wait.
+		return new Set<string>();
 	}
-	return actingVacantDepts;
 }
 
 /**
@@ -804,8 +730,8 @@ function readDiskWorkflowVerifications(
 		NonNullable<ReturnType<typeof normalizeVerificationLedgerLenient>>["entries"][number]
 	> = [];
 	for (const vid of collectWorkflowVerificationIds(wf)) {
-		const safeId = vid.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
-		const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
+		const vRel = verificationFileRel(vid);
+		const vFile = vRel ? join(stewardRoot, vRel) : "";
 		// Non-blocking read: a FIFO/special placeholder at the verification file counts as absent.
 		const vText = vFile ? readRegularFileSync(vFile) : undefined;
 		if (vText === undefined) continue;
@@ -1219,33 +1145,13 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		const state = rec.state ?? "active";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
 		const wfId = typeof rec.workflowId === "string" ? rec.workflowId.trim() : "";
-		const wfNodeId = typeof rec.workflowNodeId === "string" ? rec.workflowNodeId.trim() : "";
-		if (wfId) {
-			const wf = workflows[wfId];
-			const node = wf && wfNodeId ? wf.nodes[wfNodeId] : undefined;
-			const workflowTerminal =
-				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
-				(!wf && rec.reportedDone === true);
-			const stepSuperseded = Boolean(
-				wf &&
-					wfNodeId &&
-					(!node || (node.taskId !== undefined && node.taskId !== taskId) || node.historyTaskIds?.includes(taskId)),
-			);
-			if ((workflowTerminal || stepSuperseded) && (state === "pending_review" || rec.reportedDone === true)) {
-				continue;
-			}
-		}
-		const isFailedPending =
-			state === "pending_review" &&
-			(rec.metricStatus === "failed" ||
-				(rec.reportedDone !== true &&
-					typeof rec.lastReportText === "string" &&
-					/^Failed:/i.test(rec.lastReportText.trim())));
+		const cls = classifyWorkflowStepRow(rec, wfId ? workflows[wfId] : undefined);
+		if (cls.suppressedFromQueues) continue;
 		const isAutoClosingTask =
 			(typeof rec.reviewOf === "string" && rec.reviewOf.trim() !== "") ||
 			Boolean(wfId) ||
 			members[target]?.role === "explorer";
-		if (isAutoClosingTask && state === "pending_review" && rec.reportedDone === true && !isFailedPending) {
+		if (isAutoClosingTask && state === "pending_review" && rec.reportedDone === true && !cls.isFailedPending) {
 			continue;
 		}
 		const label =
@@ -1280,7 +1186,7 @@ function formatDiskReadyQueue(stewardRoot: string, delegated: readonly DiskTaskR
 		if (conflict) {
 			blockReason = `git conflict (${conflict})`;
 			priority = 0;
-		} else if (isFailedPending) {
+		} else if (cls.isFailedPending) {
 			blockReason = compactDiskReadySnippet(rec.lastReportText, 60) ?? "turn failed";
 			priority = 1;
 		} else if ((state === "active" || state === "queued") && typeof rec.lastBlockerText === "string" && rec.lastBlockerText.trim()) {
@@ -1492,37 +1398,17 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		const target = typeof rec.target === "string" ? rec.target : "?";
 		const createdAt = typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt) ? rec.createdAt : 0;
 		const wfId = typeof rec.workflowId === "string" ? rec.workflowId.trim() : "";
-		const wfNodeId = typeof rec.workflowNodeId === "string" ? rec.workflowNodeId.trim() : "";
-		if (wfId) {
-			const wf = workflows[wfId];
-			const node = wf && wfNodeId ? wf.nodes[wfNodeId] : undefined;
-			const workflowTerminal =
-				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
-				(!wf && rec.reportedDone === true);
-			const stepSuperseded = Boolean(
-				wf &&
-					wfNodeId &&
-					(!node || (node.taskId !== undefined && node.taskId !== taskId) || node.historyTaskIds?.includes(taskId)),
-			);
-			if ((workflowTerminal || stepSuperseded) && (rec.state === "pending_review" || rec.reportedDone === true)) {
-				continue;
-			}
-		}
+		const cls = classifyWorkflowStepRow(rec, wfId ? workflows[wfId] : undefined);
+		if (cls.suppressedFromQueues) continue;
 		const label = cleanDiskReadyLine(deriveTaskTitle(rec.title, String(rec.text ?? "")), 28);
 		const isLinkedReview = typeof rec.reviewOf === "string" && rec.reviewOf.trim() !== "";
-		const isFailedPending =
-			rec.state === "pending_review" &&
-			(rec.metricStatus === "failed" ||
-				(rec.reportedDone !== true &&
-					typeof rec.lastReportText === "string" &&
-					/^Failed:/i.test(rec.lastReportText.trim())));
 		// Mirrors foreground `isAutoClosingDelivered`: a delivered linked review, workflow step, or explorer hides until
 		// auto-close settles, unless its turn failed (then it must surface as a decision).
 		if (
 			(isLinkedReview || Boolean(wfId) || members[target]?.role === "explorer") &&
 			rec.state === "pending_review" &&
 			rec.reportedDone === true &&
-			!isFailedPending
+			!cls.isFailedPending
 		) {
 			continue;
 		}
@@ -1578,7 +1464,7 @@ function formatDiskDecisionsQueue(stewardRoot: string, delegated: readonly DiskT
 		}
 
 		if (rec.state === "pending_review") {
-			if (isFailedPending) {
+			if (cls.isFailedPending) {
 				const reason = compactDiskReadySnippet(rec.lastReportText, 56) ?? "turn failed";
 				needsDecision.push({
 					line: `  ${[taskId, target, ...(label ? [label] : []), reason].join("  ")}`,
@@ -2000,23 +1886,10 @@ function serializeDiskTaskForJson(rec: DiskTaskRecord): GetWfJsonTask {
 	};
 }
 
-function isDiskWorkflowOwner(
-	isManager: boolean,
-	memberName: string,
-	myDept: string,
-	actingVacantDepts: ReadonlySet<string>,
-	owner: string,
-	ownerDepartment: string,
-): boolean {
-	return (
-		isManager &&
-		(owner === memberName ||
-			(Boolean(ownerDepartment) && (ownerDepartment === myDept || actingVacantDepts.has(ownerDepartment))))
-	);
-}
-
 function formatDiskWfJsonSnapshot(input: {
 	stewardRoot: string;
+	diskTeam: DiskTeamJson;
+	actorScope: ActorReadScope;
 	memberName: string;
 	role: string;
 	taskId?: string;
@@ -2027,10 +1900,11 @@ function formatDiskWfJsonSnapshot(input: {
 	allWorkflows: readonly GraphWorkflowRecord[];
 	ownedWorkflows: readonly GraphWorkflowRecord[];
 	visibleWorkflows: readonly GraphWorkflowRecord[];
-	actingVacantDepts: ReadonlySet<string>;
 }): string {
 	const {
 		stewardRoot,
+		diskTeam,
+		actorScope,
 		memberName,
 		role,
 		taskId,
@@ -2041,28 +1915,19 @@ function formatDiskWfJsonSnapshot(input: {
 		allWorkflows,
 		ownedWorkflows,
 		visibleWorkflows,
-		actingVacantDepts,
 	} = input;
 	const now = Date.now();
-	const diskTeam = readDiskTeamJson(stewardRoot);
 	const rawMembers = diskTeam.members ?? {};
 	const selfMeta = rawMembers[memberName];
-	const myDept = (selfMeta?.department ?? "").trim();
-	const isManager = role === "manager";
+	const myDept = actorScope.ownerDept;
+	const isManager = actorScope.isManager;
 	const scope = { actor: memberName, role, department: myDept };
 
 	// Single-ID lookup
 	if (taskId) {
 		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
 		if (matchedWf) {
-			const isOwner = isDiskWorkflowOwner(
-				isManager,
-				memberName,
-				myDept,
-				actingVacantDepts,
-				matchedWf.owner,
-				matchedWf.ownerDepartment,
-			);
+			const isOwner = actorScope.canOwnWorkflow(matchedWf);
 			const snapshot: GetWfJsonSnapshot = {
 				schemaVersion: 1,
 				scope,
@@ -2079,10 +1944,7 @@ function formatDiskWfJsonSnapshot(input: {
 			return JSON.stringify(snapshot);
 		}
 		const archived = readDiskArchivedWorkflow(stewardRoot, taskId);
-		if (
-			archived &&
-			isDiskWorkflowOwner(isManager, memberName, myDept, actingVacantDepts, archived.owner, archived.ownerDepartment)
-		) {
+		if (archived && actorScope.canOwnWorkflow(archived)) {
 			const snapshot: GetWfJsonSnapshot = {
 				schemaVersion: 1,
 				scope,
@@ -2141,19 +2003,8 @@ function formatDiskWfJsonSnapshot(input: {
 		}),
 	);
 
-	const rawDepts = diskTeam.departments ?? [];
-	const directChildDepts = isManager && myDept ? rawDepts.filter((d) => (d.parent ?? "").trim() === myDept) : [];
-	const isSubtreeOf = (deptName: string, root: string): boolean => {
-		let cur = deptName;
-		const seen = new Set<string>();
-		while (cur && !seen.has(cur)) {
-			if (cur === root) return true;
-			seen.add(cur);
-			const rec = rawDepts.find((d) => d.name === cur);
-			cur = (rec?.parent ?? "").trim();
-		}
-		return false;
-	};
+	const directChildDepts = isManager && myDept ? actorScope.directChildDepts : [];
+	const isSubtreeOf = (deptName: string, root: string): boolean => isSameOrDescendantDepartmentLike(diskTeam, deptName, root);
 
 	const pools: GetWfJsonPool[] =
 		isManager && myDept
@@ -2278,19 +2129,10 @@ function formatDiskWfJsonSnapshot(input: {
 		if (!tid || seenTaskIds.has(tid)) continue;
 		seenTaskIds.add(tid);
 		const wfId = typeof rec.workflowId === "string" ? rec.workflowId.trim() : "";
-		const wfNodeId = typeof rec.workflowNodeId === "string" ? rec.workflowNodeId.trim() : "";
 		const st = rec.state ?? "active";
 		if (wfId) {
-			const wf = wfById.get(wfId);
-			const node = wf && wfNodeId ? wf.nodes[wfNodeId] : undefined;
-			const workflowTerminal =
-				(wf !== undefined && (wf.status === "completed" || wf.status === "cancelled")) ||
-				(!wf && rec.reportedDone === true);
-			const stepSuperseded = Boolean(
-				wf && wfNodeId && (!node || (node.taskId !== undefined && node.taskId !== tid) || node.historyTaskIds?.includes(tid)),
-			);
-			if ((workflowTerminal || stepSuperseded) && (st === "pending_review" || rec.reportedDone === true)) continue;
-			if (st === "pending_review" && rec.reportedDone === true) continue;
+			const cls = classifyWorkflowStepRow(rec, wfById.get(wfId));
+			if (cls.suppressedFromQueues || cls.autoClosing) continue;
 		}
 		if ((section === "ready" || section === "decisions") && st !== "pending_review" && !rec.lastBlockerText) {
 			continue;
@@ -2313,7 +2155,7 @@ function formatDiskWfJsonSnapshot(input: {
 }
 
 function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
-	const text = readRegularFileSync(join(stewardRoot, "logs", "workflow-history.jsonl"));
+	const text = readRegularFileSync(join(stewardRoot, WORKFLOW_HISTORY_REL));
 	if (!text) return undefined;
 	let matched: GraphWorkflowHistoryRecord | undefined;
 	for (const line of text.split(/\r?\n/)) {
@@ -2331,32 +2173,26 @@ function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkf
 
 function formatDiskWfDefinitionSnapshot(input: {
 	stewardRoot: string;
-	memberName: string;
-	role: string;
+	actorScope: ActorReadScope;
 	taskId?: string;
 	allWorkflows: readonly GraphWorkflowRecord[];
-	actingVacantDepts: ReadonlySet<string>;
 }): string {
-	const { stewardRoot, memberName, role, taskId, allWorkflows, actingVacantDepts } = input;
+	const { stewardRoot, actorScope, taskId, allWorkflows } = input;
 	const wfId = taskId?.trim() || undefined;
 	if (!wfId) {
 		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
 	}
-	const isManager = role === "manager";
-	const myDept = (readDiskTeamJson(stewardRoot).members?.[memberName]?.department ?? "").trim();
-	const isOwnerOf = (owner: string, ownerDepartment: string): boolean =>
-		isDiskWorkflowOwner(isManager, memberName, myDept, actingVacantDepts, owner, ownerDepartment);
 
 	const live = allWorkflows.find((wf) => wf.id === wfId);
 	if (live) {
-		if (!isOwnerOf(live.owner, live.ownerDepartment)) {
+		if (!actorScope.canOwnWorkflow(live)) {
 			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
 		}
 		return JSON.stringify(serializeLiveWorkflowDefinition(live));
 	}
 	const archived = readDiskArchivedWorkflow(stewardRoot, wfId);
 	if (archived) {
-		if (!isOwnerOf(archived.owner, archived.ownerDepartment)) {
+		if (!actorScope.canOwnWorkflow(archived)) {
 			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
 		}
 		return JSON.stringify(serializeArchivedWorkflowDefinition(archived));
@@ -2376,15 +2212,14 @@ export function readMemberTasksFromDisk(
 	format?: "text" | "json" | "definition",
 ): string {
 	if (format === "definition") {
-		const actingVacantDepts = actingVacantDeptsOf(stewardRoot, memberName, role);
+		const diskTeam = readDiskTeamJson(stewardRoot);
+		const actorScope = computeActorReadScope(diskTeam, memberName, role);
 		const allWorkflows = Object.values(readDiskWorkflows(stewardRoot));
 		return formatDiskWfDefinitionSnapshot({
 			stewardRoot,
-			memberName,
-			role,
+			actorScope,
 			taskId,
 			allWorkflows,
-			actingVacantDepts,
 		});
 	}
 	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
@@ -2419,7 +2254,9 @@ export function readMemberTasksFromDisk(
 	for (const r of all) {
 		if (typeof r.taskId === "string" && r.taskId) byId.set(r.taskId, r);
 	}
-	const actingVacantDepts = actingVacantDeptsOf(stewardRoot, memberName, role);
+	const diskTeam = readDiskTeamJson(stewardRoot);
+	const actorScope = computeActorReadScope(diskTeam, memberName, role);
+	const actingVacantDepts = actorScope.actingVacantDepts;
 	// Generation isolation: the predecessor's unclosed rows must not be presented as "your tasks" to a rehired generation (they stay visible
 	// in the shared ledger and to the superior, who can still accept the earlier deliverable by task id).
 	// Tasks still waiting on upstream dependencies (`waitingDependency === true`) are also hidden from the target until activated.
@@ -2437,20 +2274,14 @@ export function readMemberTasksFromDisk(
 			.filter(Boolean),
 	);
 	const allWorkflows = Object.values(readDiskWorkflows(stewardRoot));
-	const ownedWorkflows =
-		role === "manager"
-			? allWorkflows.filter((wf) => wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))
-			: [];
-	const memberPools = diskPoolsOfMember(stewardRoot, memberName);
-	const visibleWorkflows = allWorkflows.filter(
-		(wf) =>
-			(role === "manager" && (wf.owner === memberName || (wf.ownerDepartment && actingVacantDepts.has(wf.ownerDepartment)))) ||
-			Object.values(wf.nodes).some((n) => diskNodeNamesMember(n, memberName, memberPools)),
-	);
+	const ownedWorkflows = allWorkflows.filter((wf) => actorScope.canOwnWorkflow(wf));
+	const visibleWorkflows = allWorkflows.filter((wf) => actorScope.canViewWorkflow(wf));
 
 	if (format === "json") {
 		return formatDiskWfJsonSnapshot({
 			stewardRoot,
+			diskTeam,
+			actorScope,
 			memberName,
 			role,
 			taskId,
@@ -2461,17 +2292,13 @@ export function readMemberTasksFromDisk(
 			allWorkflows,
 			ownedWorkflows,
 			visibleWorkflows,
-			actingVacantDepts,
 		});
 	}
 
 	if (taskId) {
 		const matchedWf = visibleWorkflows.find((wf) => wf.id === taskId);
 		if (matchedWf) {
-			const isOwner =
-				role === "manager" &&
-				(matchedWf.owner === memberName ||
-					Boolean(matchedWf.ownerDepartment && actingVacantDepts.has(matchedWf.ownerDepartment)));
+			const isOwner = actorScope.canOwnWorkflow(matchedWf);
 			return withDiagnostics(formatDiskWorkflowDetail(matchedWf, memberName, isOwner, stewardRoot));
 		}
 		const found = own.find((r) => r.taskId === taskId) ?? delegated.find((r) => r.taskId === taskId);
@@ -2561,8 +2388,8 @@ export function readMemberTasksFromDisk(
 					})()
 				: "";
 			const verificationPart = (() => {
-				const safeId = String(found.taskId ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96);
-				const vFile = safeId ? join(stewardRoot, "verification", `${safeId}.json`) : "";
+				const vRel = verificationFileRel(String(found.taskId ?? ""));
+				const vFile = vRel ? join(stewardRoot, vRel) : "";
 				let entries: ReturnType<typeof normalizeVerificationLedgerLenient> extends infer L
 					? L extends { entries: infer E }
 						? E

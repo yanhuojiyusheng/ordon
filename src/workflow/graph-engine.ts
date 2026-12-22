@@ -101,6 +101,7 @@ import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, t
 import { collectWriteScopeOverlapWarningsForHost, resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { clearTaskVerification } from "./verification-store.js";
+import { computeActorReadScope } from "./wf-read-model.js";
 import { checkpointSharedWorktreeForStep } from "./worktree-coordinator.js";
 import {
 	formatDeliverWorktreeDiffDetailed,
@@ -3633,7 +3634,8 @@ export async function updateWfForHost(
 	if (!wf) {
 		return { ok: false, status: "error", message: `${WF_NOT_FOUND_PREFIX} "${cleanId}".` };
 	}
-	if (wf.owner !== scope.owner && actor !== "boss") {
+	const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+	if (!actorReadScope.canOwnWorkflow(wf)) {
 		return { ok: false, status: "blocked", message: `Refused: workflow "${cleanId}" belongs to ${wf.owner}.` };
 	}
 	if (wf.status !== "running") {
@@ -3870,7 +3872,8 @@ export async function finishWfForHost(
 		const wf = ownWorkflow(readWorkflowLedger(host.paths), entry.wfId);
 
 		if (wf) {
-			if (wf.owner !== scope.owner && actor !== "boss") {
+			const actorReadScope = computeActorReadScope(team, actor, actor === "boss" ? "boss" : findMember(team, actor)?.role);
+			if (!actorReadScope.canOwnWorkflow(wf)) {
 				results.push({
 					wfId: entry.wfId,
 					ok: false,

@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withFileLock } from "../project/lock.js";
 import type { StewardPaths } from "../project/paths.js";
+import { safeTaskVerificationSegment, VERIFICATION_DIR_NAME } from "../project/state-paths.js";
 import { writeJsonAtomic } from "../team/team.js";
 import { redactCommandSecrets } from "./report.js";
 import { readRegularFileSync } from "./safe-read-file.js";
@@ -22,11 +23,11 @@ import {
 } from "./verification.js";
 
 function safeTaskSegment(taskId: string): string {
-	return taskId.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 96) || "task";
+	return safeTaskVerificationSegment(taskId) || "task";
 }
 
 export function verificationFileOf(stewardRoot: string, taskId: string): string {
-	return join(stewardRoot, "verification", `${safeTaskSegment(taskId)}.json`);
+	return join(stewardRoot, VERIFICATION_DIR_NAME, `${safeTaskSegment(taskId)}.json`);
 }
 
 export const VERIFICATION_LOCK_FILE = "verification.sqlite";
