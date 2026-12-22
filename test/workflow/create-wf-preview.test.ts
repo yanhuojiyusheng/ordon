@@ -117,7 +117,8 @@ it("previews multi-component compilation facts (topological levels, pool/dept ta
 	expect(text).toContain("Component 1");
 	expect(text).toContain("Worktree: lazy wt/<wfId> (shared writers: c)");
 	expect(text).toContain("Access: writable");
-	expect(text).toContain("Settlement: manual (requires finish_wf)");
+	// Entry nodes `a`/`b` are read-only explorers; downstream writer `c` only allocates a worktree when reached.
+	expect(text).toContain("Settlement: conditional (manual if a worktree is created, otherwise automatic)");
 	expect(text).toContain("Topological levels (ignoring loop back-edges):");
 	expect(text).toContain("1: a, b");
 	expect(text).not.toContain("[parallel]");
@@ -384,6 +385,58 @@ it("separates Worktree, Access, and Settlement accurately for non-isolated write
 	expect(rt.worktreeList()).toHaveLength(0);
 	expect(runCalls).toHaveLength(0);
 	expect(existsSync(join(dir, "sample-output.txt"))).toBe(false);
+});
+
+it("reports conditional settlement when a read-only entry node guards a downstream writer", async () => {
+	const dir = freshGitRepo("wf-preview-conditional-settlement");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "mei", codename: "Mei", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-preview-conditional",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+	rt.pool.say = async () => {};
+	rt.pool.insert = async () => "";
+	rt.pool.setMemberDir = async () => {};
+	rt.pool.releaseMemberDir = async () => {};
+	rt.pool.resetExplorerContext = async () => ({ ok: true, chars: 0, fellBack: false, skipped: true });
+	rt.pool.resetMemberContext = async () => ({ ok: true, mode: "fresh", chars: 0, skipped: true });
+
+	const bossTool = createCreateWfTool(() => rt);
+	const res = await bossTool.execute(
+		"tc-preview-cond",
+		{
+			preview: true,
+			nodes: {
+				review: { target: "lin", readOnly: true, goal: "Evaluate" },
+				fix: { target: "mei", goal: "Adjust if needed" },
+			},
+			edges: ["review -> fix (fail)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+	expect(res.isError).toBeFalsy();
+	const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+	expect(text).toContain("Worktree: lazy wt/<wfId> (shared writers: fix)");
+	expect(text).toContain("Access: writable");
+	expect(text).toContain("Settlement: conditional (manual if a worktree is created, otherwise automatic)");
+	expect(text).not.toContain("Settlement: manual (requires finish_wf)");
+
+	// Zero side effects
+	expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(0);
+	expect(rt.worktreeList()).toHaveLength(0);
 });
 
 it("surfaces [Potential write overlap] warnings in create_wf preview for cross-component and live-task collisions without intra-component false positives", async () => {

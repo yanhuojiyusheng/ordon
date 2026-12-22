@@ -3126,16 +3126,31 @@ function formatWorkflowPreview(
 		});
 		const hasWritableAgent = comp.nodeOrder.some((id) => isWriteNode(comp.nodes[id]));
 		const hasWritableRun = workflowHasMutatingRun(host, tempWf);
-		const needsWt = Boolean(options.reworkExisting?.worktreeId) || workflowNeedsPipelineWorktree(host, tempWf);
-		const wtDesc = options.reworkExisting?.worktreeId
-			? `reuse wt/${options.reworkExisting.worktreeId}`
+		const reusesWt = Boolean(options.reworkExisting?.worktreeId);
+		const needsWt = reusesWt || workflowNeedsPipelineWorktree(host, tempWf);
+		// Mirrors runtime lazy allocation (lines 1920-1925): a worktree is guaranteed at start only when
+		// reusing an existing worktree or when an entry node is a `run` node or pipeline writer. If entry
+		// nodes are all read-only agents and writers only sit downstream (e.g. `review -> fix (fail)`),
+		// normal completion auto-completes whenever no worktree-allocating node is reached.
+		const entryAllocatesWt = comp.entryNodes.some((id) => {
+			const node = comp.nodes[id];
+			if (!node) return false;
+			return node.kind === "run" || nodeUsesPipelineWorktree(host, node);
+		});
+		const wtDesc = reusesWt
+			? `reuse wt/${options.reworkExisting!.worktreeId}`
 			: needsWt
 				? pipelineWriters.length > 0
 					? `lazy wt/<wfId> (shared writers: ${pipelineWriters.join(", ")})`
 					: "lazy wt/<wfId> (for { run } gate)"
 				: "none";
 		const accessDesc = hasWritableAgent || hasWritableRun ? "writable" : "read-only";
-		const settlementDesc = needsWt ? "manual (requires finish_wf)" : "automatic (auto-completes without finish_wf)";
+		const settlementDesc =
+			reusesWt || (needsWt && entryAllocatesWt)
+				? "manual (requires finish_wf)"
+				: needsWt
+					? "conditional (manual if a worktree is created, otherwise automatic)"
+					: "automatic (auto-completes without finish_wf)";
 
 		lines.push(
 			"",
