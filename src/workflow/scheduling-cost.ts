@@ -743,7 +743,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			if (isBossActiveQueryCall(tc)) {
 				turnHadQuery = true;
 				bossActiveQueries += 1;
-				const sig = `${tc.name}:${tc.subAction ?? ""}:${tc.taskId ?? ""}:${tc.target ?? ""}`;
+				const sig = `${tc.name}:${tc.subAction ?? ""}:${tc.taskId ?? ""}:${tc.target ?? ""}:${tc.argsChars}`;
 				if (seenQueriesSinceChange.has(sig)) repeatedQueries += 1;
 				else seenQueriesSinceChange.add(sig);
 			} else if (isBossStateMutatingCall(tc)) {
@@ -751,6 +751,41 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			}
 		}
 		if (turnHadQuery) bossQueryTurns += 1;
+	}
+
+	// Collect workflow step task IDs & known agent roles up front so auto-closing tasks never count as superior-wait stalls.
+	const workflowStepTaskIds = new Set<string>();
+	const recordStepId = (tid: string | undefined): void => {
+		const clean = tid?.trim();
+		if (clean) workflowStepTaskIds.add(clean);
+	};
+	for (const wf of input.workflows ?? []) {
+		for (const n of Object.values(wf.nodes)) {
+			recordStepId(n.taskId);
+			for (const hid of n.historyTaskIds ?? []) recordStepId(hid);
+		}
+		for (const round of wf.roundsHistory ?? []) {
+			for (const ns of round.nodeSummary) {
+				recordStepId(ns.taskId);
+				for (const hid of ns.historyTaskIds ?? []) recordStepId(hid);
+			}
+		}
+	}
+	for (const h of input.workflowHistory ?? []) {
+		for (const ns of h.nodeSummary) {
+			recordStepId(ns.taskId);
+			for (const hid of ns.historyTaskIds ?? []) recordStepId(hid);
+		}
+		for (const round of h.roundsHistory ?? []) {
+			for (const ns of round.nodeSummary) {
+				recordStepId(ns.taskId);
+				for (const hid of ns.historyTaskIds ?? []) recordStepId(hid);
+			}
+		}
+	}
+	const agentRoleByName = new Map<string, string>();
+	for (const rec of input.traces) {
+		if (rec.agent.name && rec.agent.role) agentRoleByName.set(rec.agent.name, rec.agent.role);
 	}
 
 	// 5-7) Staff task queueing, assignable×idle overlap, and superior-wait stall accounting
@@ -766,6 +801,8 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		waitingPool: boolean;
 		waitingDependency: boolean;
 		workflowId?: string;
+		reviewOf?: string;
+		targetRole?: string;
 	}
 	const taskById = new Map<string, UnifiedTaskTiming>();
 	for (const h of input.taskHistory ?? []) {
@@ -781,6 +818,8 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			state: h.outcome,
 			waitingPool: false,
 			waitingDependency: false,
+			...(h.reviewOf ? { reviewOf: h.reviewOf } : {}),
+			...(h.targetRole ? { targetRole: h.targetRole } : {}),
 		});
 	}
 	for (const t of input.tasks ?? []) {
@@ -796,6 +835,7 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			waitingPool: t.waitingPool === true,
 			waitingDependency: t.waitingDependency === true,
 			...(t.workflowId ? { workflowId: t.workflowId } : {}),
+			...(t.reviewOf ? { reviewOf: t.reviewOf } : {}),
 		});
 	}
 
@@ -805,7 +845,6 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 	const assignableSpans: Array<[number, number]> = [];
 	let stalledForSuperiorNodes = 0;
 	let totalSuperiorWaitMs = 0;
-	const superiorWaitCountedTaskIds = new Set<string>();
 
 	for (const t of taskById.values()) {
 		if (t.createdAt > 0) {
@@ -826,12 +865,20 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 			}
 		}
 
-		if (t.deliveredAt !== undefined && t.deliveredAt > 0) {
+		// Auto-closing tasks (workflow steps, review tasks, explorer tasks) finish when their turn ends,
+		// not when a superior intervenes; workflow-level settlement waits are accounted for below.
+		const isAutoClosing = Boolean(
+			t.workflowId ||
+				workflowStepTaskIds.has(t.taskId) ||
+				t.reviewOf ||
+				t.targetRole === "explorer" ||
+				agentRoleByName.get(t.target) === "explorer",
+		);
+		if (!isAutoClosing && t.deliveredAt !== undefined && t.deliveredAt > 0) {
 			const end = t.finishedAt ?? (t.isLive && t.state === "pending_review" ? now : undefined);
 			if (end !== undefined && end > t.deliveredAt) {
 				stalledForSuperiorNodes += 1;
 				totalSuperiorWaitMs += end - t.deliveredAt;
-				superiorWaitCountedTaskIds.add(t.taskId);
 			}
 		}
 	}
@@ -962,10 +1009,10 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		manualReworks += Math.max(0, wf.reworkCount);
 
 		if (wf.status === "awaiting_settlement" || wf.status === "blocked") {
-			const alreadyCounted = [...(taskIdsByWf.get(wf.id) ?? [])].some((tid) => superiorWaitCountedTaskIds.has(tid));
-			if (!alreadyCounted && wf.updatedAt > 0 && now > wf.updatedAt) {
+			const waitStart = wf.status === "awaiting_settlement" ? (wf.enteredSettlementAt ?? wf.updatedAt) : wf.updatedAt;
+			if (waitStart > 0 && now > waitStart) {
 				stalledForSuperiorNodes += 1;
-				totalSuperiorWaitMs += now - wf.updatedAt;
+				totalSuperiorWaitMs += now - waitStart;
 			}
 		}
 
@@ -1014,6 +1061,11 @@ function computeOrchestrationDiagnostics(input: SchedulingCostInput, bossWakes: 
 		const wfAuto = (edgeRuns > 0 ? edgeRuns : Math.max(0, finalActs - entryCount)) + priorAuto;
 		autoTransitions += wfAuto;
 		manualReworks += Math.max(0, h.reworkCount);
+
+		if (h.enteredSettlementAt !== undefined && h.enteredSettlementAt > 0 && h.finishedAt > h.enteredSettlementAt) {
+			stalledForSuperiorNodes += 1;
+			totalSuperiorWaitMs += h.finishedAt - h.enteredSettlementAt;
+		}
 
 		const usage = sumWorkflowUsage(h.id);
 		workflows.push({

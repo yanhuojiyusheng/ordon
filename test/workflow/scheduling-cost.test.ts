@@ -1201,6 +1201,7 @@ describe("cost view & plain-text scheduling integration", () => {
 				nodeCount: 2,
 				edgeCount: 1,
 				createdAt: t0 + 5_000,
+				enteredSettlementAt: t0 + 40_000, // waited 15s for superior settlement
 				finishedAt: t0 + 55_000,
 				nodeSummary: [
 					{ id: "a", kind: "agent", state: "done", taskId: "t-s2", activations: 1 },
@@ -1290,5 +1291,183 @@ describe("cost view & plain-text scheduling integration", () => {
 		expect(diagEn).toContain("Orchestration flow & friction (objective)");
 		expect(diagEn).toContain("Auto transitions: 4 (0-wakeup)");
 		expect(diagEn).not.toContain("sk-ant-secret123456789012345678");
+	});
+
+	it("excludes auto-closing tasks from superior-wait stalls, tracks workflow enteredSettlementAt, and differentiates query argsChars", () => {
+		const t0 = 1_700_000_000_000;
+		const now = t0 + 25 * 60_000; // 25 minutes after t0
+
+		const traces: TokenTraceRecord[] = [
+			makeTurn({
+				ts: t0 + 1_000,
+				turnIndex: 0,
+				trigger: { kind: "wait_timeout", from: "wait" },
+				action: {
+					toolCalls: [
+						{ name: "get_wf", argsChars: 20, subAction: "ready" }, // text view
+						{ name: "get_wf", argsChars: 42, subAction: "ready" }, // json/different payload -> NOT a duplicate
+						{ name: "get_wf", argsChars: 42, subAction: "ready" }, // identical -> duplicate!
+					],
+				},
+			}),
+			// Explorer trace so targetRole lookup via trace also works even if targetRole omitted on history
+			makeTurn({
+				ts: t0 + 10_000,
+				turnIndex: 0,
+				agent: { name: "exp1", codename: "Exp", role: "explorer", department: "" },
+				trigger: { kind: "task_assign", from: "boss" },
+			}),
+		];
+
+		const taskHistory: TaskHistoryRecord[] = [
+			// Workflow step whose turn wrapped up 3s after deliver — must NOT count as superior wait or mask workflow wait!
+			{
+				version: 1,
+				taskId: "t-wf-step",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "w1",
+				targetLabel: "W1",
+				department: "",
+				text: "step",
+				outcome: "done",
+				createdAt: t0,
+				startedAt: t0,
+				deliveredAt: t0 + 60_000,
+				finishedAt: t0 + 63_000,
+				durationMs: 63_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+			// Review task with wrap-up delay — auto-closing, excluded
+			{
+				version: 1,
+				taskId: "t-rev",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "r1",
+				targetLabel: "R1",
+				department: "",
+				reviewOf: "t-other",
+				text: "review",
+				outcome: "done",
+				createdAt: t0,
+				startedAt: t0,
+				deliveredAt: t0 + 10_000,
+				finishedAt: t0 + 14_000,
+				durationMs: 14_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+			// Explorer task with wrap-up delay — auto-closing, excluded
+			{
+				version: 1,
+				taskId: "t-exp",
+				assigner: "boss",
+				assignerLabel: "boss",
+				target: "exp1",
+				targetLabel: "Exp",
+				department: "",
+				text: "explore",
+				outcome: "done",
+				createdAt: t0,
+				startedAt: t0,
+				deliveredAt: t0 + 10_000,
+				finishedAt: t0 + 15_000,
+				durationMs: 15_000,
+				closedBy: "boss",
+				closedByLabel: "boss",
+			},
+		];
+
+		const workflows: GraphWorkflowRecord[] = [
+			{
+				version: 3,
+				id: "wf-stalled",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				status: "awaiting_settlement",
+				nodeOrder: ["work"],
+				entryNodes: ["work"],
+				outputNodes: ["work"],
+				contributors: ["w1"],
+				nodes: {
+					work: {
+						id: "work",
+						kind: "agent",
+						state: "done",
+						pipe: "summary",
+						target: "w1",
+						assignedMember: "w1",
+						taskId: "t-wf-step",
+						activations: 1,
+						updatedAt: t0 + 63_000,
+					},
+				},
+				edges: [],
+				edgeStates: {},
+				edgeSeq: 0,
+				activitySeq: 0,
+				createdAt: t0,
+				roundStartedAt: t0,
+				enteredSettlementAt: t0 + 5 * 60_000, // waiting 20 min for Boss!
+				updatedAt: t0 + 24 * 60_000, // bumped later, must still measure from enteredSettlementAt
+			},
+		];
+
+		const workflowHistory: GraphWorkflowHistoryRecord[] = [
+			// Auto-completed workflow (no enteredSettlementAt) -> 0 superior wait
+			{
+				version: 3,
+				id: "wf-auto-ro",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				contributors: [],
+				status: "completed",
+				nodeCount: 1,
+				edgeCount: 0,
+				createdAt: t0,
+				finishedAt: t0 + 30_000,
+				nodeSummary: [{ id: "check", kind: "agent", state: "done", activations: 1 }],
+			},
+			// Archived write workflow with enteredSettlementAt -> waited 2 min
+			{
+				version: 3,
+				id: "wf-settled",
+				owner: "boss",
+				ownerDepartment: "",
+				round: 1,
+				reworkCount: 0,
+				contributors: ["w1"],
+				status: "completed",
+				nodeCount: 1,
+				edgeCount: 0,
+				createdAt: t0,
+				enteredSettlementAt: t0 + 10_000,
+				finishedAt: t0 + 130_000,
+				nodeSummary: [{ id: "work", kind: "agent", state: "done", activations: 1 }],
+			},
+		];
+
+		const snap = buildCostSnapshot({
+			members: [],
+			metrics: [],
+			traces,
+			taskHistory,
+			workflows,
+			workflowHistory,
+			roster: [],
+			now,
+		});
+
+		const orch = snap.scheduling.orchestration!;
+		expect(orch.repeatedQueries).toBe(1);
+		// Only wf-stalled (20 min) + wf-settled (2 min) = 2 nodes, 22 min total!
+		expect(orch.stalledForSuperiorNodes).toBe(2);
+		expect(orch.totalSuperiorWaitMs).toBe(22 * 60_000);
 	});
 });

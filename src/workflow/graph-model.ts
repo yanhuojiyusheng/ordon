@@ -207,6 +207,7 @@ export interface GraphWorkflowRecord {
 	roundsHistory?: GraphRoundArchive[];
 	createdAt: number;
 	roundStartedAt: number;
+	enteredSettlementAt?: number;
 	updatedAt: number;
 }
 
@@ -231,6 +232,7 @@ export interface GraphWorkflowHistoryRecord {
 	nodeCount: number;
 	edgeCount: number;
 	createdAt: number;
+	enteredSettlementAt?: number;
 	finishedAt: number;
 	reason?: string;
 	nodeSummary: GraphRoundNodeSummary[];
@@ -1617,6 +1619,9 @@ export function sanitizeStoredWorkflow(
 			...(roundsHistory.length > 0 ? { roundsHistory } : {}),
 			createdAt,
 			roundStartedAt: storedFiniteOr(rec.roundStartedAt, createdAt),
+			...(typeof rec.enteredSettlementAt === "number" && Number.isFinite(rec.enteredSettlementAt)
+				? { enteredSettlementAt: rec.enteredSettlementAt }
+				: {}),
 			updatedAt: storedFiniteOr(rec.updatedAt, now),
 		},
 	};

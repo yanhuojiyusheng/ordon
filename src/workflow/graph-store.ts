@@ -506,6 +506,7 @@ function isWorkflowHistoryRecord(raw: unknown): raw is GraphWorkflowHistoryRecor
 	if (raw.worktreeId !== undefined && typeof raw.worktreeId !== "string") return false;
 	if (raw.reason !== undefined && typeof raw.reason !== "string") return false;
 	if (raw.mergedAt !== undefined && !isFiniteNumber(raw.mergedAt)) return false;
+	if (raw.enteredSettlementAt !== undefined && !isFiniteNumber(raw.enteredSettlementAt)) return false;
 	if (
 		raw.roundsHistory !== undefined &&
 		(!Array.isArray(raw.roundsHistory) || !raw.roundsHistory.every(isValidRoundArchive))

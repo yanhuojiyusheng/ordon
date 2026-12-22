@@ -1378,6 +1378,7 @@ function archiveWorkflow(
 		nodeCount: wf.nodeOrder.length,
 		edgeCount: wf.edges.length,
 		createdAt: wf.createdAt,
+		...(wf.enteredSettlementAt !== undefined ? { enteredSettlementAt: wf.enteredSettlementAt } : {}),
 		// The terminal transition stamped updatedAt, so a retried/reconciled archive keeps the original finish time.
 		finishedAt: options.finishedAt ?? wf.updatedAt,
 		...(options.reason ? { reason: options.reason } : {}),
@@ -2167,6 +2168,7 @@ function settleQuiescence(
 			wf.status = "awaiting_settlement";
 			wf.notifiedSeq = wf.activitySeq;
 			wf.updatedAt = Date.now();
+			wf.enteredSettlementAt = wf.updatedAt;
 			markDirty();
 			return { kind: "awaiting_settlement" as const, snapshot: structuredClone(wf) };
 		}
@@ -3318,6 +3320,7 @@ export async function createWfForHost(
 			wf.outputNodes = [...component.outputNodes];
 			wf.isSingleShortcut = compIsSingle;
 			wf.status = "running";
+			delete wf.enteredSettlementAt;
 			wf.roundStartedAt = now;
 			wf.updatedAt = now;
 			advanceInLock(ctx, wf, fx, true);
