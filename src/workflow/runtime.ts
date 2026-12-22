@@ -4406,6 +4406,7 @@ export class StewardRuntime {
 		action: "merge" | "drop",
 		options: {
 			force?: boolean;
+			allowLinearLandedDrop?: boolean;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
 			message?: string;
@@ -4469,6 +4470,7 @@ export class StewardRuntime {
 		const keepWorktree = action === "merge" && options.keepWorktree === true;
 		const commit = action === "merge" ? options.commit?.trim() || undefined : undefined;
 		const force = action === "drop" && options.force === true;
+		const allowLinearLandedDrop = action === "drop" && options.allowLinearLandedDrop === true;
 		const isMemberActive = (member: string): boolean => {
 			const st = this.tracker.get(member)?.state;
 			if (st === "running" || st === "waiting" || st === "stuck") return true;
@@ -4491,9 +4493,10 @@ export class StewardRuntime {
 							...(options.deferMergedRecord ? { deferMergedRecord: true } : {}),
 							...(options.abortOnConflict ? { abortOnConflict: true } : {}),
 						})
-					: this.discardWorktree(taskId, { force }),
+					: this.discardWorktree(taskId, { force, ...(allowLinearLandedDrop ? { allowLinearLandedDrop: true } : {}) }),
 			{
 				...(force ? { force } : {}),
+				...(allowLinearLandedDrop ? { allowLinearLandedDrop: true } : {}),
 				...(targetDir ? { targetDir } : {}),
 				...(strategy ? { strategy } : {}),
 				...(keepWorktree ? { keepWorktree: true } : {}),
@@ -4598,7 +4601,7 @@ export class StewardRuntime {
 		if (!res.keepWorktree && res.heldBackUnits.length === 0 && res.diffEmptyAfterMerge && res.record) {
 			try {
 				const dropRes = await this.settleWorktree(taskId, "drop", {
-					force: true,
+					allowLinearLandedDrop: true,
 					...(options.requester ? { requester: options.requester } : {}),
 				});
 				if (dropRes.ok) {
@@ -4737,7 +4740,10 @@ export class StewardRuntime {
 		return result;
 	}
 
-	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string } {
+	discardWorktree(
+		taskId: string,
+		options?: { force?: boolean; allowLinearLandedDrop?: boolean },
+	): { ok: boolean; message: string; messageZh?: string } {
 		const result = this.worktrees.discardWorktree(taskId, options);
 		if (result.ok) {
 			try {

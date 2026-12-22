@@ -1,14 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { stewardPaths } from "../../src/project/paths.js";
 import { ensureDirs, hireMembers, loadTeam, saveTeam } from "../../src/team/team.js";
 import { createWorktreeTool } from "../../src/tools/boss/worktree.js";
-import { formatDepartmentDeliveryUnits, type DepartmentDeliveryReport } from "../../src/workflow/dept-delivery-units.js";
+import {
+	formatDepartmentDeliveryUnits,
+	inspectDepartmentDeliveryUnits,
+	type DepartmentDeliveryReport,
+} from "../../src/workflow/dept-delivery-units.js";
 import { StewardRuntime } from "../../src/workflow/runtime.js";
-import { createWorktree, mergeWorktree, syncWorktree } from "../../src/workflow/worktree.js";
+import { createWorktree, mergeWorktree, removeWorktree, syncWorktree } from "../../src/workflow/worktree.js";
 
 const tempDirs: string[] = [];
 const runtimes: StewardRuntime[] = [];
@@ -395,5 +399,75 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(formatted).toContain("wf-y → wf-z [derived: patch]");
 		expect(formatted).toContain("wf-u1 dependency unknown [unknown]");
 		expect(formatted, "unknown unit must NEVER be mislabeled as independent").not.toContain("wf-u1 independent");
+	});
+
+	it("fails closed when dept worktree has uncommitted changes, preserves ignored deliverables on linear merge, and cleans up clean dept worktrees without force", async () => {
+		const { dir, rt, deptWt } = setupDepartmentWithThreeUnits();
+		const bossTool = createWorktreeTool(() => rt);
+		const headBefore = git(dir, ["rev-parse", "HEAD"]);
+
+		// 1) Uncommitted edit inside dept-* must show up in report and block linear merge fail-closed!
+		writeFileSync(join(deptWt.path, "wip.ts"), "export const wip = 123;\n");
+		const dirtyReport = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+		});
+		expect(dirtyReport.ok).toBe(true);
+		expect(dirtyReport.dirtyWorkingTree?.files).toContain("wip.ts");
+		expect(formatDepartmentDeliveryUnits(dirtyReport, { compact: true })).toContain("dirty working tree");
+
+		const refused = await bossTool.execute(
+			"tc-linear-dirty",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(refused.isError).toBe(true);
+		const refusedText = refused.content[0]?.type === "text" ? refused.content[0].text : "";
+		expect(refusedText).toContain("uncommitted changes");
+		expect(refusedText).toContain("wip.ts");
+		// Target branch untouched & uncommitted file strictly preserved!
+		expect(git(dir, ["rev-parse", "HEAD"])).toBe(headBefore);
+		expect(readFileSync(join(deptWt.path, "wip.ts"), "utf8")).toBe("export const wip = 123;\n");
+
+		// 2) Commit wip.ts and add an ignored deliverable -> full linear merge lands commits while keeping worktree open!
+		git(deptWt.path, ["add", "wip.ts"]);
+		git(deptWt.path, ["commit", "-m", "Commit wip"]);
+		writeFileSync(join(deptWt.path, ".gitignore"), "*.artifact\n");
+		git(deptWt.path, ["add", ".gitignore"]);
+		git(deptWt.path, ["commit", "-m", "Ignore artifacts"]);
+		writeFileSync(join(deptWt.path, "report.artifact"), "precious report\n");
+
+		const keptRes = await bossTool.execute(
+			"tc-linear-ignored",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(keptRes.isError, keptRes.content[0]?.type === "text" ? keptRes.content[0].text : "").toBe(false);
+		expect(keptRes.details).toMatchObject({ ok: true, keepWorktree: true });
+		expect(readFileSync(join(deptWt.path, "report.artifact"), "utf8")).toBe("precious report\n");
+		expect(rt.worktreeOf(deptWt.taskId)).toBeDefined();
+
+		// 3) Remove ignored artifact and child worktrees, then re-run clean full linear merge -> worktree cleans up safely without force: true!
+		unlinkSync(join(deptWt.path, "report.artifact"));
+		for (const child of rt.worktreeList()) {
+			if (child.parentTaskId === deptWt.taskId) {
+				expect(removeWorktree(child, { force: true }).ok).toBe(true);
+			}
+		}
+		const cleanedRes = await bossTool.execute(
+			"tc-linear-clean",
+			{ action: "merge", id: deptWt.taskId, strategy: "linear" },
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(cleanedRes.isError, cleanedRes.content[0]?.type === "text" ? cleanedRes.content[0].text : "").toBe(false);
+		expect(cleanedRes.details, cleanedRes.content[0]?.type === "text" ? cleanedRes.content[0].text : "").toMatchObject({ ok: true, keepWorktree: false });
+		expect(rt.worktreeOf(deptWt.taskId)).toBeUndefined();
 	});
 });

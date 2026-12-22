@@ -16,7 +16,14 @@ import { existsSync } from "node:fs";
 import { sanitizedGitEnv } from "../project/git-env.js";
 import type { GraphWorkflowHistoryRecord } from "./graph-model.js";
 import { clipText, redactCommandSecrets } from "./report.js";
-import { dirtyProjectFiles, pendingGitState, PROJECT_PATHS, type WorktreeRecord } from "./worktree.js";
+import {
+	dirtyProjectFiles,
+	ignoredArtifacts,
+	pendingGitState,
+	PROJECT_PATHS,
+	shouldKeepWorktree,
+	type WorktreeRecord,
+} from "./worktree.js";
 import {
 	formatIntegrationPreview,
 	simulateCommitSequence,
@@ -193,6 +200,13 @@ export interface DepartmentDeliveryReport {
 	independentUnits: string[];
 	/** Ready units whose base/dependency probe could not complete (`baseCheckStatus === "unknown"`). */
 	unknownUnits?: string[];
+	/** Present when the department worktree directory has uncommitted changes or an unfinished Git operation. */
+	dirtyWorkingTree?: {
+		pendingGitKind?: string;
+		files: string[];
+		more: number;
+		unreadable?: boolean;
+	};
 	error?: string;
 }
 
@@ -422,6 +436,19 @@ export function inspectDepartmentDeliveryUnits(options: {
 		.filter((u) => u.baseCheckStatus !== "unknown" && !connected.has(u.unitId))
 		.map((u) => u.unitId);
 
+	const dirtyWorkingTree = (() => {
+		if (!existsSync(deptRecord.path)) return undefined;
+		const deptPending = pendingGitState(deptRecord.path);
+		const deptDirty = dirtyProjectFiles(deptRecord.path);
+		if (!deptPending && deptDirty.ok && deptDirty.files.length === 0) return undefined;
+		return {
+			...(deptPending ? { pendingGitKind: deptPending.kind } : {}),
+			files: deptDirty.ok ? deptDirty.files : [],
+			more: deptDirty.ok ? deptDirty.more : 0,
+			...(!deptDirty.ok ? { unreadable: true } : {}),
+		};
+	})();
+
 	return {
 		ok: true,
 		department: departmentName,
@@ -435,6 +462,7 @@ export function inspectDepartmentDeliveryUnits(options: {
 		dependencies,
 		independentUnits,
 		...(unknownUnits.length > 0 ? { unknownUnits } : {}),
+		...(dirtyWorkingTree ? { dirtyWorkingTree } : {}),
 	};
 }
 
@@ -446,6 +474,16 @@ export function formatDepartmentDeliveryUnits(report: DepartmentDeliveryReport, 
 	const lines: string[] = [
 		`[Department: ${report.department} (${report.deptWorktreeId})] · base: ${report.baseBranch} · ${report.readyUnits.length} ready ${report.readyUnits.length === 1 ? "unit" : "units"}${landedNote}`,
 	];
+	if (report.dirtyWorkingTree) {
+		const dt = report.dirtyWorkingTree;
+		const parts: string[] = [];
+		if (dt.pendingGitKind) parts.push(`unfinished Git ${dt.pendingGitKind}`);
+		if (dt.unreadable) parts.push("working tree status unreadable");
+		else if (dt.files.length > 0) parts.push(`${dt.files.length + dt.more} uncommitted file(s)`);
+		lines.push(
+			`  [!] dirty working tree: ${parts.join(", ") || "uncommitted changes"} (commit/settle in department worktree or use whole merge)`,
+		);
+	}
 	if (report.readyUnits.length === 0) {
 		lines.push("Ready outputs: (none — all commits are already landed on base)");
 		return lines.join("\n");
@@ -800,27 +838,62 @@ export function linearMergeDepartmentUnits(options: {
 		}
 	}
 
+	let deptHasIgnoredArtifacts = false;
+	if (existsSync(deptRecord.path)) {
+		const deptPending = pendingGitState(deptRecord.path);
+		if (deptPending) {
+			return fail(
+				`Refused: department worktree ${deptRecord.taskId} (${deptRecord.path}) has an unfinished Git ${deptPending.kind}; resolve it in the department branch or use a whole squash/no-ff merge.`,
+				`拒绝：部门工作树 ${deptRecord.taskId}（${deptRecord.path}）存在未完成的 Git ${deptPending.kind}；请先在部门分支内处理收口，或改用常规全量 squash/no-ff 合入。`,
+			);
+		}
+		const deptDirty = dirtyProjectFiles(deptRecord.path);
+		if (!deptDirty.ok) {
+			return fail(
+				`Refused: cannot read working tree status of department worktree ${deptRecord.taskId} (${deptRecord.path}); linear merge aborted to protect uncommitted work.`,
+				`拒绝：无法读取部门工作树 ${deptRecord.taskId}（${deptRecord.path}）的工作区状态；为保护未提交改动，已拒绝 linear 合入。`,
+			);
+		}
+		if (deptDirty.files.length > 0) {
+			const count = deptDirty.files.length + deptDirty.more;
+			const sample = deptDirty.files.slice(0, 5).join(", ");
+			const moreSuffix = deptDirty.more > 0 ? ` (+${deptDirty.more} more)` : "";
+			return fail(
+				`Refused: department worktree ${deptRecord.taskId} has uncommitted changes (${count} file(s): ${sample}${moreSuffix}). Linear merge only replays committed units; commit/settle them in the department branch or use a whole squash/no-ff merge.`,
+				`拒绝：部门工作树 ${deptRecord.taskId} 存在未提交改动（共 ${count} 个文件：${sample}${moreSuffix}）。linear 合并仅重放已提交单元；请先在部门分支提交/收口，或改用常规全量 squash/no-ff 合入。`,
+			);
+		}
+		deptHasIgnoredArtifacts = shouldKeepWorktree(ignoredArtifacts(deptRecord.path));
+	}
+
 	const report = inspectDepartmentDeliveryUnits({ targetDir, deptRecord, departmentName, wfHistory });
 	if (!report.ok || !report.baseHead || !report.deptHead) {
 		const err = report.error ?? "failed to inspect department delivery units";
 		return fail(`Linear merge failed for ${deptRecord.taskId}: ${err}`, `${deptRecord.taskId} 的 linear 合并失败：${err}`);
 	}
 	if (report.readyUnits.length === 0) {
+		const keepOpen = options.keepWorktree === true || deptHasIgnoredArtifacts;
+		const ignoredNote = deptHasIgnoredArtifacts
+			? " Ignored deliverables detected; department worktree kept open."
+			: "";
+		const ignoredNoteZh = deptHasIgnoredArtifacts
+			? " 检测到未入库的被忽略交付物，部门工作树已保留。"
+			: "";
 		return {
 			ok: true,
 			landedUnits: [],
 			heldBackUnits: [],
-			keepWorktree: options.keepWorktree === true,
+			keepWorktree: keepOpen,
 			diffEmptyAfterMerge: true,
-			message: `Department ${departmentName} (${deptRecord.taskId}) has no unlanded delivery units; already up to date on ${report.baseBranch}.`,
-			messageZh: `部门 ${departmentName}（${deptRecord.taskId}）没有未合入的交付单元，已与 ${report.baseBranch} 同步。`,
+			message: `Department ${departmentName} (${deptRecord.taskId}) has no unlanded delivery units; already up to date on ${report.baseBranch}.${ignoredNote}`,
+			messageZh: `部门 ${departmentName}（${deptRecord.taskId}）没有未合入的交付单元，已与 ${report.baseBranch} 同步。${ignoredNoteZh}`,
 		};
 	}
 
 	const resolved = resolveSelectedDepartmentUnits(report, deptRecord.taskId, options.units);
 	if (!resolved.ok) return fail(resolved.message, resolved.messageZh);
 	const { selected, heldBackUnits } = resolved;
-	const effectiveKeepWorktree = options.keepWorktree === true || heldBackUnits.length > 0;
+	const effectiveKeepWorktree = options.keepWorktree === true || heldBackUnits.length > 0 || deptHasIgnoredArtifacts;
 
 	// Zero-side-effect atomic preflight using the EXACT SAME shared sequential simulator as `worktree show --integration`!
 	const preflight = simulateCommitSequence({
@@ -911,15 +984,19 @@ export function linearMergeDepartmentUnits(options: {
 	const heldNote =
 		heldBackUnits.length > 0
 			? ` Held back on ${deptRecord.taskId} (worktree kept open): ${heldBackUnits.join(", ")}.`
-			: effectiveKeepWorktree
-				? ` Department worktree ${deptRecord.taskId} kept open.`
-				: "";
+			: deptHasIgnoredArtifacts
+				? ` Ignored deliverables detected in ${deptRecord.taskId}; worktree kept open.`
+				: effectiveKeepWorktree
+					? ` Department worktree ${deptRecord.taskId} kept open.`
+					: "";
 	const heldNoteZh =
 		heldBackUnits.length > 0
 			? ` 以下单元暂留在 ${deptRecord.taskId}（工作树保持开启）：${heldBackUnits.join("、")}。`
-			: effectiveKeepWorktree
-				? ` 部门工作树 ${deptRecord.taskId} 保持开启。`
-				: "";
+			: deptHasIgnoredArtifacts
+				? ` 在 ${deptRecord.taskId} 中检测到未入库的被忽略交付物，工作树保持开启。`
+				: effectiveKeepWorktree
+					? ` 部门工作树 ${deptRecord.taskId} 保持开启。`
+					: "";
 
 	return {
 		ok: true,

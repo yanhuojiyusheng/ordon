@@ -34,6 +34,7 @@ import {
 	departmentWorktreeId,
 	dirtyProjectFiles,
 	findBrokenNodeModulesSymlinks,
+	ignoredArtifacts,
 	inspectWorktreeValidity,
 	isDepartmentWorktree,
 	isScratchWorktree,
@@ -42,6 +43,7 @@ import {
 	needsIsolation,
 	normalizeWorktreeShowFiles,
 	normalizeWorktreeShowInclude,
+	pendingGitState,
 	projectWorktreeNodeModules,
 	pruneOrphanStewardBranches,
 	probeRepo,
@@ -923,11 +925,38 @@ export class WorktreeCoordinator {
 	 * Read-only precheck for merge / drop: reject a doomed operation **before** releasing any member directory binding,
 	 * avoiding the pointless side effect "kick an in-flight member out of the isolated directory, then reject because the task is unfinished".
 	 */
+	private linearLandedDropRefusal(record: WorktreeRecord): BilingualMessage | undefined {
+		if (!existsSync(record.path)) return undefined;
+		const pending = pendingGitState(record.path);
+		if (pending) {
+			return {
+				en: `refusing to clean up ${record.taskId}: department worktree has an unfinished Git ${pending.kind}; keeping it open.`,
+				zh: `拒绝清理 ${record.taskId}：部门工作树存在未完成的 Git ${pending.kind}，保持开启。`,
+			};
+		}
+		const dirty = dirtyProjectFiles(record.path);
+		if (!dirty.ok || dirty.files.length > 0) {
+			return {
+				en: `refusing to clean up ${record.taskId}: department worktree has uncommitted changes (or unreadable status); keeping it open.`,
+				zh: `拒绝清理 ${record.taskId}：部门工作树存在未提交改动（或状态不可读），保持开启。`,
+			};
+		}
+		const ignored = ignoredArtifacts(record.path);
+		if (shouldKeepWorktree(ignored)) {
+			return {
+				en: `refusing to clean up ${record.taskId}: department worktree has ignored deliverables (or list unreadable); keeping it open.`,
+				zh: `拒绝清理 ${record.taskId}：部门工作树存在被忽略的交付物（或列表不可读），保持开启。`,
+			};
+		}
+		return undefined;
+	}
+
 	precheckSettle(
 		taskId: string,
 		action: "merge" | "drop",
 		options: {
 			force?: boolean;
+			allowLinearLandedDrop?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
@@ -1050,7 +1079,11 @@ export class WorktreeCoordinator {
 			const dependents = this.dependentsRefusal(taskId, action === "merge" ? MERGE_VERB : DROP_VERB);
 			if (dependents) return dependents;
 		}
-		if (action === "drop" && !options.force && !isScratchWorktree(record)) return this.discardValidityRefusal(record);
+		if (action === "drop" && !options.force && !isScratchWorktree(record)) {
+			return options.allowLinearLandedDrop === true
+				? this.linearLandedDropRefusal(record)
+				: this.discardValidityRefusal(record);
+		}
 		return undefined;
 	}
 
@@ -1066,6 +1099,7 @@ export class WorktreeCoordinator {
 		run: () => WorktreeReply,
 		options: {
 			force?: boolean;
+			allowLinearLandedDrop?: boolean;
 			mainWriter?: string;
 			targetDir?: string;
 			strategy?: WorktreeMergeStrategy;
@@ -2111,14 +2145,20 @@ export class WorktreeCoordinator {
 		}, { incremental });
 	}
 
-	discardWorktree(taskId: string, options: { force?: boolean } = {}): { ok: boolean; message: string; messageZh?: string } {
+	discardWorktree(
+		taskId: string,
+		options: { force?: boolean; allowLinearLandedDrop?: boolean } = {},
+	): { ok: boolean; message: string; messageZh?: string } {
 		return this.reviewWorktree(
 			taskId,
 			DROP_VERB,
 			(record) => {
 				const effectiveForce = options.force === true || isScratchWorktree(record);
 				if (!effectiveForce) {
-					const refusal = this.discardValidityRefusal(record);
+					const refusal =
+						options.allowLinearLandedDrop === true
+							? this.linearLandedDropRefusal(record)
+							: this.discardValidityRefusal(record);
 					if (refusal) return { ok: false, message: refusal.en, messageZh: refusal.zh };
 				}
 				const cleaned = removeWorktree(record, { ...options, force: effectiveForce, teamName: this.paths.teamName });
