@@ -385,16 +385,57 @@ export function inspectDepartmentDeliveryUnits(options: {
 			continue;
 		}
 
-		// Solo cherry-pick onto baseHead conflicted: check whether earlier ready units sharing files unlock it!
+		// Solo cherry-pick onto baseHead conflicted: check whether earlier ready units (expanded transitively through
+		// already-computed `requires`) unlock it! Prefer conflict-file seeds first so unrelated shared files (e.g. README.md)
+		// do not get misattributed as dependencies.
 		u.baseCheckStatus = "conflict";
 		u.cleanOnBase = false;
 		const conflictSet = new Set(solo.conflictingFiles);
 		const unitFileSet = new Set(u.touchedFiles);
-		const candidates = readyUnits
-			.slice(0, k)
-			.filter((prev) => prev.touchedFiles.some((f) => conflictSet.has(f) || unitFileSet.has(f)));
-
-		if (candidates.length > 0) {
+		const prefix = readyUnits.slice(0, k);
+		const prefixById = new Map(prefix.map((p) => [p.unitId, p] as const));
+		const expandTransitiveCandidates = (seeds: readonly DepartmentDeliveryUnit[]): DepartmentDeliveryUnit[] => {
+			const needed = new Set<string>();
+			const stack = seeds.map((s) => s.unitId);
+			while (stack.length > 0) {
+				const id = stack.pop()!;
+				if (needed.has(id)) continue;
+				needed.add(id);
+				const rec = prefixById.get(id);
+				if (!rec) continue;
+				for (const reqId of rec.requires) {
+					if (!needed.has(reqId) && prefixById.has(reqId)) stack.push(reqId);
+				}
+			}
+			return prefix.filter((p) => needed.has(p.unitId));
+		};
+		const minimalDirectDeps = (applied: readonly DepartmentDeliveryUnit[]): DepartmentDeliveryUnit[] => {
+			const transitiveOf = new Map<string, Set<string>>();
+			const collectTransitive = (id: string): Set<string> => {
+				const cached = transitiveOf.get(id);
+				if (cached) return cached;
+				const set = new Set<string>();
+				const rec = prefixById.get(id);
+				if (rec) {
+					for (const reqId of rec.requires) {
+						if (!prefixById.has(reqId) || set.has(reqId)) continue;
+						set.add(reqId);
+						for (const sub of collectTransitive(reqId)) set.add(sub);
+					}
+				}
+				transitiveOf.set(id, set);
+				return set;
+			};
+			const coveredByOther = new Set<string>();
+			for (const dep of applied) {
+				for (const sub of collectTransitive(dep.unitId)) coveredByOther.add(sub);
+			}
+			return applied.filter((dep) => !coveredByOther.has(dep.unitId));
+		};
+		const tryCandidateSet = (
+			candidates: readonly DepartmentDeliveryUnit[],
+		): { status: "unlocked" } | { status: "unknown"; error: string } | { status: "conflict"; files: string[] } | { status: "none" } => {
+			if (candidates.length === 0) return { status: "none" };
 			let simAcc = baseHead;
 			const applied: DepartmentDeliveryUnit[] = [];
 			for (const prev of candidates) {
@@ -405,25 +446,49 @@ export function inspectDepartmentDeliveryUnits(options: {
 				simAcc = nextCommit;
 				applied.push(prev);
 			}
-			if (applied.length > 0) {
-				const afterDeps = simulateGitMergeTree(targetDir, simAcc, u.sha, u.parent1);
-				if (afterDeps.verdict === "clean") {
-					for (const dep of applied) {
-						addDep(dep.unitId, u.unitId, "patch");
-						if (!u.requires.includes(dep.unitId)) u.requires.push(dep.unitId);
-					}
-					continue;
+			if (applied.length === 0) return { status: "none" };
+			const afterDeps = simulateGitMergeTree(targetDir, simAcc, u.sha, u.parent1);
+			if (afterDeps.verdict === "clean") {
+				for (const dep of minimalDirectDeps(applied)) {
+					addDep(dep.unitId, u.unitId, "patch");
+					if (!u.requires.includes(dep.unitId)) u.requires.push(dep.unitId);
 				}
-				if (afterDeps.verdict === "unknown") {
-					u.baseCheckStatus = "unknown";
-					u.baseCheckError = afterDeps.error;
-					continue;
-				}
-				u.conflictsWithBase = afterDeps.conflictingFiles;
-				continue;
+				return { status: "unlocked" };
 			}
+			if (afterDeps.verdict === "unknown") {
+				return { status: "unknown", error: afterDeps.error };
+			}
+			return { status: "conflict", files: afterDeps.conflictingFiles };
+		};
+
+		const phase1Candidates = expandTransitiveCandidates(
+			prefix.filter((prev) => prev.touchedFiles.some((f) => conflictSet.has(f))),
+		);
+		const phase1 = tryCandidateSet(phase1Candidates);
+		if (phase1.status === "unlocked") continue;
+		if (phase1.status === "unknown") {
+			u.baseCheckStatus = "unknown";
+			u.baseCheckError = phase1.error;
+			continue;
 		}
-		u.conflictsWithBase = solo.conflictingFiles;
+		const phase2Candidates = expandTransitiveCandidates(
+			prefix.filter((prev) => prev.touchedFiles.some((f) => conflictSet.has(f) || unitFileSet.has(f))),
+		);
+		const phase1Key = phase1Candidates.map((c) => c.unitId).join("\0");
+		const phase2Key = phase2Candidates.map((c) => c.unitId).join("\0");
+		const phase2 = phase2Key !== phase1Key ? tryCandidateSet(phase2Candidates) : phase1;
+		if (phase2.status === "unlocked") continue;
+		if (phase2.status === "unknown") {
+			u.baseCheckStatus = "unknown";
+			u.baseCheckError = phase2.error;
+			continue;
+		}
+		u.conflictsWithBase =
+			phase2.status === "conflict"
+				? phase2.files
+				: phase1.status === "conflict"
+					? phase1.files
+					: solo.conflictingFiles;
 	}
 
 	const connected = new Set<string>();

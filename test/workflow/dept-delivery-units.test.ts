@@ -470,4 +470,77 @@ describe("department delivery units, dependency inference, and linear/selective 
 		expect(cleanedRes.details, cleanedRes.content[0]?.type === "text" ? cleanedRes.content[0].text : "").toMatchObject({ ok: true, keepWorktree: false });
 		expect(rt.worktreeOf(deptWt.taskId)).toBeUndefined();
 	});
+
+	it("infers transitive cross-file patch dependencies (A -> B -> C) without attaching unrelated shared-file units", () => {
+		const dir = initRepo();
+		const readmeLines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`);
+		writeFileSync(join(dir, "README.md"), `${readmeLines.join("\n")}\n`);
+		writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+		git(dir, ["add", "."]);
+		git(dir, ["commit", "-m", "Add README and a.ts"]);
+
+		const paths = stewardPaths(dir);
+		ensureDirs(paths);
+		const team = loadTeam(paths);
+		hireMembers(team, paths, [
+			{ name: "m_rt", codename: "Mgr", role: "manager", department: "runtime" },
+			{ name: "w1", codename: "Ada", role: "worker", department: "runtime" },
+		]);
+		saveTeam(paths, team);
+
+		const rt = new StewardRuntime({
+			cwd: dir,
+			deliverToBoss: () => true,
+			idleCoalesceMs: 0,
+			useConfigNotifyCoalesce: false,
+		});
+		runtimes.push(rt);
+		expect(rt.ensureDepartmentWorktree("runtime").ok).toBe(true);
+		const deptWt = rt.departmentWorktreeOf("runtime")!;
+
+		// Unit R: modifies top of README.md (clean on master, disjoint from C's bottom hunk)
+		const topReadme = [...readmeLines];
+		topReadme[0] = "TOP HEADER UPDATED";
+		writeFileSync(join(deptWt.path, "README.md"), `${topReadme.join("\n")}\n`);
+		git(deptWt.path, ["add", "README.md"]);
+		git(deptWt.path, ["commit", "-m", "Update README top\n\nSteward-Unit: wf-r0000000"]);
+
+		// Unit A: modifies a.ts (clean on master)
+		writeFileSync(join(deptWt.path, "a.ts"), "export const a = 2;\nexport function helperA() { return a; }\n");
+		git(deptWt.path, ["add", "a.ts"]);
+		git(deptWt.path, ["commit", "-m", "Update a.ts\n\nSteward-Unit: wf-a0000000"]);
+
+		// Unit B: builds on A in a.ts AND introduces b.ts (depends on A)
+		writeFileSync(
+			join(deptWt.path, "a.ts"),
+			"export const a = 3;\nexport function helperA() { return a * 2; }\nexport const extraA = true;\n",
+		);
+		writeFileSync(join(deptWt.path, "b.ts"), "export const b = 1;\nexport function runB() { return b; }\n");
+		git(deptWt.path, ["add", "a.ts", "b.ts"]);
+		git(deptWt.path, ["commit", "-m", "Extend a.ts and add b.ts\n\nSteward-Unit: wf-b0000000"]);
+
+		// Unit C: builds on B in b.ts AND modifies bottom of README.md (no conflict with R)
+		writeFileSync(join(deptWt.path, "b.ts"), "export const b = 2;\nexport function runB() { return b + 10; }\n");
+		const bothReadme = [...topReadme];
+		bothReadme[bothReadme.length - 1] = "BOTTOM FOOTER UPDATED";
+		writeFileSync(join(deptWt.path, "README.md"), `${bothReadme.join("\n")}\n`);
+		git(deptWt.path, ["add", "b.ts", "README.md"]);
+		git(deptWt.path, ["commit", "-m", "Update b.ts and README bottom\n\nSteward-Unit: wf-c0000000"]);
+
+		const report = inspectDepartmentDeliveryUnits({
+			targetDir: dir,
+			deptRecord: deptWt,
+			departmentName: "runtime",
+		});
+		expect(report.ok).toBe(true);
+		const byId = new Map(report.readyUnits.map((u) => [u.unitId, u] as const));
+		expect(byId.get("wf-b0000000")?.requires).toEqual(["wf-a0000000"]);
+		expect(byId.get("wf-c0000000")?.requires).toEqual(["wf-b0000000"]);
+		expect(byId.get("wf-c0000000")?.conflictsWithBase).toEqual([]);
+		expect(byId.get("wf-c0000000")?.requires).not.toContain("wf-r0000000");
+
+		const formatted = formatDepartmentDeliveryUnits(report, { compact: true });
+		expect(formatted).toContain("[requires wf-b0000000]");
+		expect(formatted).not.toContain("[conflicts on master: b.ts]");
+	});
 });
