@@ -1005,6 +1005,8 @@ it("cache optimization: entering boss mode syncs codemode and injects it via a s
 	}
 	const customSystem = { role: "system", content: "", sections: { preamble: "Custom user persona" }, timestamp: 1 };
 	expect(overrideSystemPreambleSections([customSystem], ROLE_PREAMBLES.boss)[0], "an explicit customPrompt must not be overridden").toBe(customSystem);
+	expect(ROLE_PREAMBLES.reviewer).toContain("context-aware evaluator");
+	expect(ROLE_PREAMBLES.reviewer).not.toContain("code reviewer");
 });
 
 it("cache optimization: LiveContext true LRU and large-pool cap, untracked AGENTS.md path stabilization, prefix comparison limited to before anchorIndex", async () => {
