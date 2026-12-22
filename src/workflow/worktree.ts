@@ -2249,6 +2249,7 @@ export function pendingGitState(root: string): { kind: PendingState["kind"]; rea
 }
 
 export type WorktreeMergeStrategy = "squash" | "no-ff";
+export type DepartmentMergeStrategy = WorktreeMergeStrategy | "linear";
 
 export interface MergeTargetPlan {
 	/** Merge target directory after normalization (real path) */
@@ -2594,7 +2595,14 @@ export function mergeWorktree(
 		record.kind === "department" && record.department
 			? `steward(${record.department}): merge the "${record.department}" department result (${record.taskId})`
 			: `steward: ${record.taskId}`;
-	const commitMessage = redactCommandSecrets(customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg));
+	const baseCommitMessage = redactCommandSecrets(customMsg || (effectiveStrategy === "squash" ? defaultSquashMsg : defaultNoFfMsg));
+	const trailerPattern = /(?:^|\n)Steward-Unit:\s*\S+/;
+	// Tag non-department task/workflow merges landing on a nested department branch so each first-parent
+	// merge commit carries a durable unit identity (`wf-*`) for linear/selective Boss delivery.
+	const commitMessage =
+		isNestedTarget && !isDepartmentWorktree(record) && effectiveStrategy === "no-ff" && !trailerPattern.test(baseCommitMessage)
+			? `${baseCommitMessage}\n\nSteward-Unit: ${record.taskId}`
+			: baseCommitMessage;
 	// Whether squash really happened is decided entirely by locally visible state (staged difference / commit exit code); only no-ff needs a full OID comparison before and after.
 	// Reading HEAD is only for display and the no-ff comparison; an unreadable HEAD never blocks the merge and takes no part in the squash judgement.
 	const preOid = effectiveStrategy === "no-ff"

@@ -791,6 +791,8 @@ export type RackEvent =
 			from?: string;
 			keepWorktree?: boolean;
 			commit?: string;
+			strategy?: "no-ff" | "linear";
+			units?: string[];
 	  }
 	/** A manager reading and writing its own department board, or reading a direct sub-department board read-only. */
 	| {

@@ -639,6 +639,8 @@ export class StewardRuntime {
 			writeDepartmentBoard: (department, content) => rt.writeDepartmentBoard(department, content),
 			inspectWorktree: (taskId, options) => rt.inspectWorktree(taskId, options),
 			previewWorktreeIntegration: (ids, options) => rt.previewWorktreeIntegration(ids, options),
+			listDepartmentDeliveryReports: (options) => rt.listDepartmentDeliveryReports(options),
+			linearMergeDepartmentWorktree: (taskId, options) => rt.linearMergeDepartmentWorktree(taskId, options),
 			discardWorktree: (taskId, options) => rt.discardWorktree(taskId, options),
 			pruneWorktrees: (options) => rt.pruneWorktrees(options),
 			resolveWorktreeDepartment: (record) => rt.resolveWorktreeDepartment(record),
@@ -4546,6 +4548,69 @@ export class StewardRuntime {
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> },
 	): ReturnType<WorktreeCoordinator["previewIntegration"]> {
 		return this.worktrees.previewIntegration(ids, options);
+	}
+
+	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]> {
+		return this.worktrees.listDepartmentDeliveryReports(options);
+	}
+
+	async linearMergeDepartmentWorktree(
+		taskId: string,
+		options: { targetDir?: string; units?: readonly string[]; keepWorktree?: boolean; requester?: string } = {},
+	): Promise<{
+		ok: boolean;
+		landedUnits: Array<{ unitId: string; title: string; commit: string }>;
+		heldBackUnits: string[];
+		keepWorktree: boolean;
+		message: string;
+		messageZh?: string;
+	}> {
+		const res = this.worktrees.linearMergeDepartmentWorktree(taskId, options);
+		if (!res.ok) {
+			return {
+				ok: false,
+				landedUnits: res.landedUnits,
+				heldBackUnits: res.heldBackUnits,
+				keepWorktree: res.keepWorktree,
+				message: res.message,
+				messageZh: res.messageZh,
+			};
+		}
+		if (res.targetDir && res.landedUnits.length > 0) {
+			this.bgTasks.markDirectoryMutated(res.targetDir, `linear merge ${taskId}`);
+		}
+		// Only tear down the department worktree when the caller did NOT request keepWorktree, zero units were
+		// held back, zero unlanded project diff remains against base, and no active residents/child worktrees exist.
+		if (!res.keepWorktree && res.heldBackUnits.length === 0 && res.diffEmptyAfterMerge && res.record) {
+			try {
+				const dropRes = await this.settleWorktree(taskId, "drop", {
+					force: true,
+					...(options.requester ? { requester: options.requester } : {}),
+				});
+				if (dropRes.ok) {
+					this.options.onChange?.();
+					return {
+						ok: true,
+						landedUnits: res.landedUnits,
+						heldBackUnits: res.heldBackUnits,
+						keepWorktree: false,
+						message: `${res.message} Department worktree ${taskId} cleaned up.`,
+						messageZh: `${res.messageZh} 部门工作树 ${taskId} 已清理。`,
+					};
+				}
+			} catch {
+				// Best-effort cleanup after linear commits already landed; keep worktree open safely.
+			}
+		}
+		this.options.onChange?.();
+		return {
+			ok: true,
+			landedUnits: res.landedUnits,
+			heldBackUnits: res.heldBackUnits,
+			keepWorktree: true,
+			message: res.message,
+			messageZh: res.messageZh,
+		};
 	}
 
 	private workflowStepTaskIdsForVerification(wfId: string): string[] {

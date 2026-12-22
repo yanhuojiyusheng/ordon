@@ -897,6 +897,33 @@ export async function executeMemberWorktree(
 		}
 		const keepWorktree = event.keepWorktree === true;
 		const commit = event.commit?.trim() || undefined;
+		const wantsLinear = event.strategy === "linear" || event.units !== undefined;
+		if (wantsLinear) {
+			if (event.strategy === "no-ff") {
+				return { ok: false, text: 'Refused: worktree merge units requires strategy: "linear" (or omit strategy); cannot combine with no-ff.' };
+			}
+			if (commit) {
+				return { ok: false, text: 'Refused: worktree merge cannot combine strategy="linear"/units with commit.' };
+			}
+			const merged = await host.linearMergeDepartmentWorktree(taskId, {
+				targetDir: deptWt.path,
+				requester: actor.name,
+				...(event.units !== undefined ? { units: event.units } : {}),
+				...(keepWorktree ? { keepWorktree: true } : {}),
+			});
+			return {
+				ok: merged.ok,
+				text: merged.message,
+				details: {
+					action: "merge",
+					strategy: "linear",
+					taskId,
+					landedUnits: merged.landedUnits,
+					heldBackUnits: merged.heldBackUnits,
+					keepWorktree: merged.keepWorktree,
+				},
+			};
+		}
 		const merged = await host.settleWorktree(taskId, "merge", {
 			targetDir: deptWt.path,
 			requester: actor.name,

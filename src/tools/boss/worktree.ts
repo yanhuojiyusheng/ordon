@@ -20,8 +20,16 @@ const parameters = Type.Object({
 		}),
 	),
 	strategy: Type.Optional(
-		Type.Enum(["squash", "no-ff"], {
-			description: "merge: root defaults to squash, nested dept is no-ff",
+		Type.Enum(["squash", "no-ff", "linear"], {
+			description:
+				"merge: squash=single commit (root default), no-ff=preserve branch history, linear=replay ready dept units linearly (pair with units to pick a subset)",
+		}),
+	),
+	units: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			minItems: 1,
+			description:
+				"merge (dept, strategy=linear): specific ready unit ids (wf-* or commit SHA) to land linearly in order, holding back unselected units on the dept branch",
 		}),
 	),
 	message: Type.Optional(
@@ -89,6 +97,14 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 			) {
 				return {
 					content: [{ type: "text", text: 'Refused: files, include, offset, limit, and integration are only supported with action: "show".' }],
+					details: { ok: false, action: params.action },
+					isError: true,
+				};
+			}
+
+			if (params.action !== "merge" && params.units !== undefined) {
+				return {
+					content: [{ type: "text", text: 'Refused: units is only supported with action: "merge".' }],
 					details: { ok: false, action: params.action },
 					isError: true,
 				};
@@ -309,9 +325,56 @@ export function createWorktreeTool(getRuntime: (ctx: ExtensionContext) => Stewar
 					};
 				}
 				const commit = params.commit?.trim() || undefined;
+				const wantsLinear = params.strategy === "linear" || params.units !== undefined;
+				if (wantsLinear) {
+					if (params.strategy === "squash" || params.strategy === "no-ff") {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'Refused: worktree merge units requires strategy: "linear" (or omit strategy); cannot combine units with squash or no-ff.',
+								},
+							],
+							details: { ok: false, action: "merge", id: taskId, taskId },
+							isError: true,
+						};
+					}
+					if (commit) {
+						return {
+							content: [
+								{
+									type: "text",
+									text: 'Refused: worktree merge cannot combine strategy="linear"/units with commit; use units to pick specific outputs or commit for prefix promotion.',
+								},
+							],
+							details: { ok: false, action: "merge", id: taskId, taskId },
+							isError: true,
+						};
+					}
+					const result = await runtime.linearMergeDepartmentWorktree(taskId, {
+						...(params.units !== undefined ? { units: params.units } : {}),
+						...(params.keepWorktree === true ? { keepWorktree: true } : {}),
+					});
+					return {
+						content: [{ type: "text", text: result.message }],
+						details: {
+							ok: result.ok,
+							action: "merge",
+							strategy: "linear",
+							id: taskId,
+							taskId,
+							landedUnits: result.landedUnits,
+							heldBackUnits: result.heldBackUnits,
+							keepWorktree: result.keepWorktree,
+						},
+						isError: !result.ok,
+					};
+				}
+				const mergeStrategy =
+					params.strategy === "squash" || params.strategy === "no-ff" ? params.strategy : undefined;
 				const result = await runtime.settleWorktree(taskId, "merge", {
 					force: false,
-					...(params.strategy ? { strategy: params.strategy } : {}),
+					...(mergeStrategy ? { strategy: mergeStrategy } : {}),
 					...(params.message?.trim() ? { message: params.message.trim() } : {}),
 					...(params.keepWorktree === true ? { keepWorktree: true } : {}),
 					...(commit ? { commit } : {}),

@@ -545,6 +545,18 @@ export interface RuntimeHost {
 		ids: readonly string[],
 		options?: { targetDir?: string; strategy?: WorktreeMergeStrategy; errors?: ReadonlyMap<string, string> },
 	): ReturnType<WorktreeCoordinator["previewIntegration"]>;
+	listDepartmentDeliveryReports(options?: { ownerDepartment?: string }): ReturnType<WorktreeCoordinator["listDepartmentDeliveryReports"]>;
+	linearMergeDepartmentWorktree(
+		taskId: string,
+		options?: { targetDir?: string; units?: readonly string[]; keepWorktree?: boolean; requester?: string },
+	): Promise<{
+		ok: boolean;
+		landedUnits: Array<{ unitId: string; title: string; commit: string }>;
+		heldBackUnits: string[];
+		keepWorktree: boolean;
+		message: string;
+		messageZh?: string;
+	}>;
 	discardWorktree(taskId: string, options?: { force?: boolean }): { ok: boolean; message: string; messageZh?: string };
 	pruneWorktrees(options?: Parameters<WorktreeCoordinator["pruneWorktrees"]>[0]): ReturnType<WorktreeCoordinator["pruneWorktrees"]>;
 	resolveWorktreeDepartment(record: WorktreeRecord): string | undefined;

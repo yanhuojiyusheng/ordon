@@ -6,7 +6,14 @@ import type { RackPool } from "../rack/host.js";
 import type { Team } from "../team/types.js";
 import { isDeliveredAwaitingReview, readTasks } from "./task-journal.js";
 import { readTaskLedger, type TaskStore } from "./task-store.js";
-import { ownWorkflow, readWorkflowLedger } from "./graph-store.js";
+import { ownWorkflow, readWorkflowHistory, readWorkflowLedger } from "./graph-store.js";
+import {
+	formatDepartmentDeliveryUnits,
+	inspectDepartmentDeliveryUnits,
+	linearMergeDepartmentUnits,
+	type DepartmentDeliveryReport,
+	type LinearDepartmentMergeResult,
+} from "./dept-delivery-units.js";
 import { readRegularFileSync } from "./safe-read-file.js";
 import { formatIntegrationDriftBlock } from "./acceptance.js";
 import { computeIntegrationDrift } from "./acceptance-runner.js";
@@ -1574,7 +1581,24 @@ export class WorktreeCoordinator {
 		const tag = isDepartmentWorktree(record) && record.department ? ` [department main branch: ${record.department}]` : "";
 		const tagZh = isDepartmentWorktree(record) && record.department ? ` [部门主分支: ${record.department}]` : "";
 		let driftSection = "";
-		if (!isDepartmentWorktree(record)) {
+		if (isDepartmentWorktree(record) && record.department) {
+			try {
+				const resolved = resolveMergeTarget(record);
+				const targetDir = resolved.ok ? resolved.plan.targetDir : this.cwd;
+				const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+				const report = inspectDepartmentDeliveryUnits({
+					targetDir,
+					deptRecord: record,
+					departmentName: record.department,
+					wfHistory,
+				});
+				if (report.ok && (report.readyUnits.length > 0 || report.landedUnits.length > 0)) {
+					driftSection = `\n\n${formatDepartmentDeliveryUnits(report)}`;
+				}
+			} catch {
+				// Best effort: never fail worktree show if unit inspection hits an unusual git layout.
+			}
+		} else if (!isDepartmentWorktree(record)) {
 			try {
 				const resolved = resolveMergeTarget(record);
 				const driftTargetDir = resolved.ok ? resolved.plan.targetDir : this.cwd;
@@ -1621,6 +1645,143 @@ export class WorktreeCoordinator {
 			items,
 			...(options.strategy ? { strategy: options.strategy } : {}),
 		});
+	}
+
+	listDepartmentDeliveryReports(options: { ownerDepartment?: string } = {}): DepartmentDeliveryReport[] {
+		const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+		const deptRecords = this.worktreeList().filter((r) => isDepartmentWorktree(r) && Boolean(r.department));
+		const reports: DepartmentDeliveryReport[] = [];
+		const ownerDept = options.ownerDepartment?.trim() || "";
+		for (const rec of deptRecords) {
+			const deptName = rec.department!;
+			const resolved = resolveMergeTarget(rec);
+			const targetDir = resolved.ok ? resolved.plan.targetDir : this.cwd;
+			if (!ownerDept) {
+				// Boss view: top-level department branches targeting root repo.
+				if (resolved.ok && resolved.plan.isNested) continue;
+			} else {
+				// Manager view: direct sub-department branches targeting this manager's department worktree.
+				const ownDeptWt = this.departmentWorktreeOf(ownerDept);
+				if (!ownDeptWt || targetDir !== ownDeptWt.path || deptName === ownerDept) continue;
+			}
+			try {
+				const report = inspectDepartmentDeliveryUnits({
+					targetDir,
+					deptRecord: rec,
+					departmentName: deptName,
+					wfHistory,
+				});
+				if (report.ok && report.readyUnits.length > 0) {
+					reports.push(report);
+				}
+			} catch {
+				// Best-effort read-only inspection.
+			}
+		}
+		return reports;
+	}
+
+	linearMergeDepartmentWorktree(
+		taskId: string,
+		options: {
+			targetDir?: string;
+			units?: readonly string[];
+			keepWorktree?: boolean;
+			requester?: string;
+		} = {},
+	): LinearDepartmentMergeResult & { record?: WorktreeRecord; targetDir?: string } {
+		const record = this.worktreeOf(taskId);
+		if (!record) {
+			return {
+				ok: false,
+				landedUnits: [],
+				heldBackUnits: [],
+				keepWorktree: true,
+				diffEmptyAfterMerge: false,
+				message: `task ${taskId} has no isolated checkout`,
+				messageZh: `任务 ${taskId} 没有隔离 checkout`,
+			};
+		}
+		if (!isDepartmentWorktree(record) || !record.department) {
+			return {
+				ok: false,
+				landedUnits: [],
+				heldBackUnits: [],
+				keepWorktree: true,
+				diffEmptyAfterMerge: false,
+				message: `Refused: strategy="linear" / units is only supported for standing department main-branch worktrees (dept-*); ${taskId} is not a department worktree.`,
+				messageZh: `拒绝：strategy="linear" / units 仅支持常驻部门主分支工作树（dept-*）；${taskId} 不是部门工作树。`,
+			};
+		}
+		const resolved = resolveMergeTarget(record, {
+			...(options.targetDir ? { targetDir: options.targetDir } : {}),
+		});
+		if (!resolved.ok) {
+			return {
+				ok: false,
+				landedUnits: [],
+				heldBackUnits: [],
+				keepWorktree: true,
+				diffEmptyAfterMerge: false,
+				message: resolved.reason,
+				messageZh: resolved.reasonZh,
+			};
+		}
+		const targetDir = resolved.plan.targetDir;
+		const targetRecord = this.targetWorktreeFor(record, resolved.plan, Boolean(options.targetDir));
+		const wfHistory = new Map(readWorkflowHistory(this.paths).map((h) => [h.id, h] as const));
+		const sourceLockPath = worktreeLockFile(record.stateRoot ?? this.cwd, record.taskId, this.paths.teamName);
+		let releaseSource: (() => void) | undefined;
+		let releaseTarget: (() => void) | undefined;
+		let releaseTargetGit: (() => void) | undefined;
+		try {
+			releaseSource = acquireWorktreeLock(sourceLockPath, "shared");
+			if (targetRecord) {
+				const targetLockPath = worktreeLockFile(
+					targetRecord.stateRoot ?? this.cwd,
+					targetRecord.taskId,
+					this.paths.teamName,
+				);
+				const targetGitLockPath = worktreeGitLockFile(
+					targetRecord.stateRoot ?? this.cwd,
+					targetRecord.taskId,
+					this.paths.teamName,
+				);
+				releaseTarget = acquireWorktreeLock(targetLockPath, "shared");
+				releaseTargetGit = acquireWorktreeLock(targetGitLockPath, "exclusive");
+			} else {
+				releaseTargetGit = acquireWorktreeLock(rootWorktreeGitLockFile(record.root), "exclusive");
+			}
+		} catch (error) {
+			releaseTargetGit?.();
+			releaseTarget?.();
+			releaseSource?.();
+			const msgText = error instanceof Error ? error.message : String(error);
+			return {
+				ok: false,
+				landedUnits: [],
+				heldBackUnits: [],
+				keepWorktree: true,
+				diffEmptyAfterMerge: false,
+				message: msgText,
+				messageZh: msgText,
+			};
+		}
+		try {
+			const result = linearMergeDepartmentUnits({
+				targetDir,
+				deptRecord: record,
+				departmentName: record.department,
+				...(options.units !== undefined ? { units: options.units } : {}),
+				...(options.keepWorktree === true ? { keepWorktree: true } : {}),
+				wfHistory,
+			});
+			return { ...result, record, targetDir };
+		} finally {
+			releaseTargetGit?.();
+			releaseTarget?.();
+			releaseSource?.();
+		}
 	}
 
 	/** Find the managed worktree corresponding to the merge target (undefined when merging into the root repository). */

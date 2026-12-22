@@ -96,6 +96,7 @@ import { clearPendingWorktreeMergeMarker, readTaskHistory, readTaskHistoryAll, t
 import { resolveTaskLineageForHost } from "./tasks/dispatch.js";
 import { recordWorkflowPoolRoute } from "./tasks/pool-scheduler.js";
 import { computeWorktreeContentFingerprint } from "./acceptance-runner.js";
+import { formatDepartmentOutputsForReady } from "./dept-delivery-units.js";
 import {
 	collectWorkflowVerificationIds,
 	renderMergeReadyWorkflowsBlock,
@@ -4018,7 +4019,15 @@ export function getWfTextForHost(
 	if (section === "decisions" || section === "ready") {
 		const baseReady = hooks.getTaskText({ section });
 		if (baseReady.startsWith("Task ledger unreadable")) return baseReady;
-		if (visibleWfs.length === 0) return baseReady;
+		const actorMember = actor === "boss" ? undefined : team.members[actor];
+		const deptReports =
+			actor === "boss"
+				? host.listDepartmentDeliveryReports()
+				: actorMember?.role === "manager" && actorMember.department
+					? host.listDepartmentDeliveryReports({ ownerDepartment: actorMember.department })
+					: [];
+		const deptOutputsBlock = formatDepartmentOutputsForReady(deptReports);
+		if (visibleWfs.length === 0 && !deptOutputsBlock) return baseReady;
 		const header = section === "decisions" ? "[DECISIONS]" : "[READY]";
 		// Keep the task-level queue body from the standalone renderer, dropping its own header and trailing
 		// `[Capacity]` footer so the merged output carries one header and one capacity tail.
@@ -4042,7 +4051,7 @@ export function getWfTextForHost(
 		if (running.length > 0) {
 			wfLines.push(`IN PROGRESS (${running.length}): ${running.map((w) => w.id).join(", ")}`);
 		}
-		const blocks = [taskQueue, wfLines.join("\n")].filter(Boolean);
+		const blocks = [taskQueue, wfLines.join("\n"), deptOutputsBlock].filter(Boolean);
 		return blocks.length > 0 ? `${header}\n${blocks.join("\n\n")}${capTail}` : `${header}${capTail}`;
 	}
 

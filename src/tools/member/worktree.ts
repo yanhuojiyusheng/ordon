@@ -18,6 +18,17 @@ const managerParameters = Type.Object({
 				"show: zero-side-effect git merge-tree conflict preview against dept branch + sequential combined simulation in ids order",
 		}),
 	),
+	strategy: Type.Optional(
+		Type.Enum(["no-ff", "linear"], {
+			description: "merge (sub-dept): no-ff (default) or linear (replay sub-dept delivery units linearly)",
+		}),
+	),
+	units: Type.Optional(
+		Type.Array(Type.String({ minLength: 1 }), {
+			minItems: 1,
+			description: "merge (sub-dept, strategy=linear): specific ready unit ids (wf-* or commit SHA) to land linearly in order",
+		}),
+	),
 	keepWorktree: Type.Optional(
 		Type.Boolean({
 			description: "merge (sub-dept): incremental merge keeping sub-department worktree open",
@@ -80,6 +91,15 @@ export function createMemberWorktreeTool(
 				) {
 					return refused('worktree files, include, offset, limit, and integration are only supported with action: "show".');
 				}
+				if (action !== "merge" && (params.units !== undefined || params.strategy !== undefined)) {
+					return refused('worktree strategy and units are only supported with action: "merge".');
+				}
+				if (action === "merge" && params.units !== undefined && params.strategy === "no-ff") {
+					return refused('worktree merge units requires strategy: "linear" (or omit strategy); cannot combine units with no-ff.');
+				}
+				if (action === "merge" && (params.strategy === "linear" || params.units !== undefined) && params.commit?.trim()) {
+					return refused('worktree merge cannot combine strategy="linear"/units with commit.');
+				}
 				const legacySingle = typeof rawParams.taskId === "string" ? rawParams.taskId : undefined;
 				const legacyBatch = Array.isArray(rawParams.taskIds) ? (rawParams.taskIds as string[]) : undefined;
 				const singleParam = params.id !== undefined ? params.id : legacySingle;
@@ -141,6 +161,8 @@ export function createMemberWorktreeTool(
 						...(action === "show" && params.limit !== undefined ? { limit: params.limit } : {}),
 						...(action === "merge" && params.keepWorktree ? { keepWorktree: true } : {}),
 						...(action === "merge" && params.commit?.trim() ? { commit: params.commit.trim() } : {}),
+						...(action === "merge" && params.strategy ? { strategy: params.strategy } : {}),
+						...(action === "merge" && params.units !== undefined ? { units: params.units } : {}),
 					},
 					emit,
 					callHost,
