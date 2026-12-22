@@ -45,6 +45,14 @@ export function ownWorkflow(
 	return Object.hasOwn(ledger.workflows, wfId) ? ledger.workflows[wfId] : undefined;
 }
 
+/** Read a node on a workflow by caller-supplied node id without ever resolving `Object.prototype` properties. */
+export function ownNode(
+	wf: Pick<GraphWorkflowRecord, "nodes">,
+	nodeId: string,
+): GraphNodeRecord | undefined {
+	return Object.hasOwn(wf.nodes, nodeId) ? wf.nodes[nodeId] : undefined;
+}
+
 /**
  * Thrown when `workflows.json` **exists but cannot be read** (0 bytes, broken JSON, invalid structure).
  *

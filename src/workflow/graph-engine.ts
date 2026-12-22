@@ -77,6 +77,7 @@ import { renderWorkflowGraph } from "./graph-render.js";
 import {
 	archiveWorkflowRecord,
 	mutateWorkflowLedger,
+	ownNode,
 	ownWorkflow,
 	readWorkflowHistory,
 	readWorkflowLedger,
@@ -256,8 +257,6 @@ const runKey = (wfId: string, nodeId: string): string => `wf:${wfId}:${nodeId}`;
 
 const ownRecordValue = <T>(record: Record<string, T>, key: string): T | undefined =>
 	Object.hasOwn(record, key) ? record[key] : undefined;
-const ownNode = (wf: GraphWorkflowRecord, nodeId: string): GraphNodeRecord | undefined =>
-	ownRecordValue(wf.nodes, nodeId);
 const ownEdgeStateOf = (wf: GraphWorkflowRecord, edgeId: string): GraphEdgeState | undefined =>
 	ownRecordValue(wf.edgeStates, edgeId);
 
