@@ -21,7 +21,7 @@ import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import type { BossCreateWfParams } from "../../src/tools/wf-schema.ts";
 import { appendWorkflowHistory, readWorkflowLedger } from "../../src/workflow/graph-store.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
-import type { GetWfDefinitionSnapshot } from "../../src/workflow/wf-snapshot.ts";
+import { WF_DEFINITION_REFUSED_PREFIX, type GetWfDefinitionSnapshot } from "../../src/workflow/wf-snapshot.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
 function gitIn(dir: string, ...args: string[]): string {
@@ -247,17 +247,34 @@ it("honestly marks archived workflow definitions incomplete with missingFields, 
 		expect(mgrSnap.complete).toBe(true);
 		expect(mgrSnap.definition.nodes.step?.goal).toBe("Dept secret goal");
 
-		// Manager cannot read Boss's archived workflow definition
+		// Manager cannot read Boss's archived workflow definition (must actually read archive and refuse, not "not found")
 		const mgrBoss = await mgrTool.execute("tc-mgr-def-boss", { wfId: autoId, format: "definition" }, undefined, undefined, {} as never);
 		expect(mgrBoss.isError).toBe(true);
+		const mgrBossText = mgrBoss.content[0]?.type === "text" ? mgrBoss.content[0].text : "";
+		expect(mgrBossText.startsWith(WF_DEFINITION_REFUSED_PREFIX)).toBe(true);
 
-		// Participating leaf worker rw1 CANNOT read the full workflow definition (owner-only!)
+		// Manager reading its own archived workflow definition via Rack disk path returns complete: false with missingFields
+		await waitFor(() => holdGates.length > 0, 5_000, "rw1 turn started");
+		for (const fn of holdGates) fn();
+		holdGates.length = 0;
+		await waitFor(() => !readWorkflowLedger(paths).workflows[mgrWfId], 5_000, "mgrWfId archived");
+		const mgrArchRes = await mgrTool.execute("tc-mgr-def-own-archived", { wfId: mgrWfId, format: "definition" }, undefined, undefined, {} as never);
+		expect(mgrArchRes.isError).toBeFalsy();
+		const mgrArchSnap = JSON.parse(mgrArchRes.content[0]?.type === "text" ? mgrArchRes.content[0].text : "") as GetWfDefinitionSnapshot;
+		expect(mgrArchSnap.source).toBe("archived");
+		expect(mgrArchSnap.wfId).toBe(mgrWfId);
+		expect(mgrArchSnap.complete).toBe(false);
+		expect(mgrArchSnap.missingFields?.length).toBeGreaterThan(0);
+
+		// Participating leaf worker rw1 CANNOT read the archived workflow definition either (owner-only!)
 		const leafTool = createMemberGetWfTool((wfId, section, filter, format) =>
 			readMemberTasksFromDisk(paths.root, "rw1", "worker", wfId, 1, section, filter, undefined, format),
 		);
 		const leafDenied = await leafTool.execute("tc-leaf-def", { wfId: mgrWfId, format: "definition" }, undefined, undefined, {} as never);
 		expect(leafDenied.isError).toBe(true);
 		expect(leafDenied.details).toMatchObject({ ok: false, format: "definition" });
+		const leafDeniedText = leafDenied.content[0]?.type === "text" ? leafDenied.content[0].text : "";
+		expect(leafDeniedText.startsWith(WF_DEFINITION_REFUSED_PREFIX)).toBe(true);
 	} finally {
 		for (const fn of holdGates) fn();
 	}

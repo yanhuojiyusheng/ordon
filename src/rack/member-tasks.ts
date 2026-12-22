@@ -2115,7 +2115,7 @@ function formatDiskWfJsonSnapshot(input: {
 }
 
 function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
-	const text = readRegularFileSync(join(stewardRoot, "workflow-history.jsonl"));
+	const text = readRegularFileSync(join(stewardRoot, "logs", "workflow-history.jsonl"));
 	if (!text) return undefined;
 	let matched: GraphWorkflowHistoryRecord | undefined;
 	for (const line of text.split(/\r?\n/)) {
