@@ -132,6 +132,7 @@ async function executeMemberCreateWf(
 		ok: res.ok,
 		text: res.message,
 		details: {
+			...(res.preview ? { preview: true } : {}),
 			...(res.wfId ? { wfId: res.wfId } : {}),
 			...(res.wfIds ? { wfIds: res.wfIds } : {}),
 			...(res.round !== undefined ? { round: res.round } : {}),

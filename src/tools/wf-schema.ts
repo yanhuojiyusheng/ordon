@@ -148,6 +148,11 @@ const commonCreateWfProps = {
 		}),
 	),
 	output: Type.Optional(outputSchema),
+	preview: Type.Optional(
+		Type.Boolean({
+			description: "Dry-run compile & validate without creating workflows, worktrees, or dispatching tasks",
+		}),
+	),
 };
 
 export const bossCreateWfParametersSchema = Type.Object({
@@ -434,6 +439,7 @@ export type NormalizedCreateWfRequest =
 			title?: string;
 			files?: string[];
 			context?: string;
+			preview?: boolean;
 	  }
 	| {
 			mode: "graph";
@@ -444,6 +450,7 @@ export type NormalizedCreateWfRequest =
 			edges?: GraphEdgeInput[];
 			output?: string[];
 			overrideManager?: boolean;
+			preview?: boolean;
 			/** True when normalized from the 1-node shortcut (controls crisp receipt formatting). */
 			isSingleShortcut?: boolean;
 	  };
@@ -526,6 +533,7 @@ export function normalizeCreateWfRequest(
 			...(coercedEdges.length ? { edges: coercedEdges } : {}),
 			...(output?.length ? { output } : {}),
 			...(topOverride ? { overrideManager: true } : {}),
+			...(raw.preview === true ? { preview: true } : {}),
 		};
 	}
 
@@ -576,6 +584,7 @@ export function normalizeCreateWfRequest(
 			...(rootTitle ? { title: rootTitle } : {}),
 			...(files?.length ? { files } : {}),
 			...(context ? { context } : {}),
+			...(raw.preview === true ? { preview: true } : {}),
 		};
 	}
 
@@ -603,6 +612,7 @@ export function normalizeCreateWfRequest(
 		...(parentWfId ? { parentWfId } : {}),
 		nodes: { step: stepNode },
 		...(topOverride ? { overrideManager: true } : {}),
+		...(raw.preview === true ? { preview: true } : {}),
 		isSingleShortcut: true,
 	};
 }

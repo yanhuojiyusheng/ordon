@@ -100,6 +100,8 @@ export interface GraphEdge {
 	ref?: string;
 	/** Closes a cycle along the DFS tree from `entryNodes` / external inputs (drives loop-body reset on re-entry). */
 	back: boolean;
+	/** `true` when `when` was omitted by the caller and defaulted by the compiler (`pass` from run/readOnly, `always` from writers). */
+	whenInferred?: boolean;
 }
 
 export type GraphEdgeToken = "none" | "fired" | "skipped";
@@ -450,6 +452,8 @@ export interface CompiledComponent {
 	edgeSeq: number;
 	entryNodes: string[];
 	outputNodes: string[];
+	/** `true` when `outputNodes` were auto-inferred by the compiler rather than explicitly listed in `output`. */
+	outputInferred?: boolean;
 	externalRefs: string[];
 	hasWriteNodes: boolean;
 }
@@ -1036,6 +1040,7 @@ function compileSingleComponent(
 		edgeSeq: edges.length,
 		entryNodes,
 		outputNodes,
+		outputInferred: !(explicitOutput && explicitOutput.length > 0),
 		externalRefs,
 		hasWriteNodes: compNodeOrder.some((id) => isWriteNode(nodes[id])),
 	};
@@ -1126,6 +1131,7 @@ export function compileWorkflowComponents(
 			from: fromId,
 			to: toId,
 			when,
+			...(p.when === undefined ? { whenInferred: true } : {}),
 			...(p.max !== undefined ? { max: p.max } : {}),
 			...(p.pipe ? { pipe: p.pipe } : {}),
 			...(p.ref ? { ref: p.ref } : {}),

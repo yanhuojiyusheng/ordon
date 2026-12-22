@@ -124,6 +124,7 @@ export const WF_NOT_FOUND_PREFIX = "Workflow not found:";
 
 export interface CreateWfResult {
 	ok: boolean;
+	preview?: boolean;
 	wfId?: string;
 	wfIds?: string[];
 	round?: number;
@@ -2916,6 +2917,181 @@ function makeFreshWorkflowRecord(
 	};
 }
 
+/** Compute forward DAG execution waves (ignoring cycle back-edges) so preview shows which nodes can run in parallel. */
+function computePreviewWaves(comp: CompiledComponent): string[][] {
+	const forwardIncoming = new Map<string, string[]>();
+	const forwardOutgoing = new Map<string, string[]>();
+	for (const id of comp.nodeOrder) {
+		forwardIncoming.set(id, []);
+		forwardOutgoing.set(id, []);
+	}
+	for (const e of comp.edges) {
+		if (e.back) continue;
+		if (!comp.nodes[e.from] || !comp.nodes[e.to]) continue;
+		forwardIncoming.get(e.to)!.push(e.from);
+		forwardOutgoing.get(e.from)!.push(e.to);
+	}
+	const depth = new Map<string, number>();
+	const inDegree = new Map<string, number>();
+	for (const id of comp.nodeOrder) {
+		inDegree.set(id, forwardIncoming.get(id)!.length);
+	}
+	const queue: string[] = comp.nodeOrder.filter((id) => (inDegree.get(id) ?? 0) === 0);
+	for (const id of queue) depth.set(id, 0);
+	let head = 0;
+	while (head < queue.length) {
+		const cur = queue[head++]!;
+		const curDepth = depth.get(cur) ?? 0;
+		for (const next of forwardOutgoing.get(cur) ?? []) {
+			const candidate = curDepth + 1;
+			if ((depth.get(next) ?? 0) < candidate) depth.set(next, candidate);
+			const rem = (inDegree.get(next) ?? 1) - 1;
+			inDegree.set(next, rem);
+			if (rem === 0) queue.push(next);
+		}
+	}
+	// Fallback if any node wasn't visited (defensive against unusual back-edge cycles).
+	for (const id of comp.nodeOrder) {
+		if (!depth.has(id)) depth.set(id, 0);
+	}
+	const maxWave = Math.max(0, ...depth.values());
+	const waves: string[][] = Array.from({ length: maxWave + 1 }, () => []);
+	for (const id of comp.nodeOrder) {
+		waves[depth.get(id) ?? 0]!.push(id);
+	}
+	return waves.filter((w) => w.length > 0);
+}
+
+/** Pure, side-effect-free compilation preview renderer shared by Boss and Manager `create_wf({ preview: true })`. */
+function formatWorkflowPreview(
+	host: RuntimeHost,
+	team: Team,
+	owner: string,
+	ownerDepartment: string,
+	components: readonly CompiledComponent[],
+	rawNodes: Record<string, GraphNodeInput>,
+	options: {
+		topName?: string;
+		reworkExisting?: GraphWorkflowRecord;
+		paused?: boolean;
+	} = {},
+): string {
+	const totalNodes = components.reduce((sum, c) => sum + c.nodeOrder.length, 0);
+	const lines: string[] = ["[WORKFLOW PREVIEW]"];
+	if (options.reworkExisting) {
+		lines.push(
+			`Mode: rework round #${options.reworkExisting.round + 1} on ${options.reworkExisting.id} · Nodes: ${totalNodes} · Validation: OK · Side effects: none`,
+		);
+	} else {
+		lines.push(`Components: ${components.length} (${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}) · Validation: OK · Side effects: none`);
+	}
+	if (options.paused) {
+		lines.push("(note: team is currently paused; resume before launching)");
+	}
+
+	const now = Date.now();
+	for (let i = 0; i < components.length; i += 1) {
+		const comp = components[i]!;
+		const entryId = comp.entryNodes[0] ?? comp.nodeOrder[0]!;
+		const entryTitle = comp.nodes[entryId]?.title;
+		const compLabel =
+			components.length === 1
+				? (options.topName ?? entryTitle)
+				: options.topName
+					? `${options.topName} · ${entryTitle ?? entryId}`
+					: (entryTitle ?? entryId);
+
+		// Build an ephemeral GraphWorkflowRecord strictly in memory so worktree & verdict rules run the EXACT live predicates.
+		const tempWf = makeFreshWorkflowRecord(options.reworkExisting?.id ?? `wf-preview-${i + 1}`, comp, {
+			...(compLabel ? { name: compLabel } : {}),
+			owner,
+			ownerDepartment,
+			now,
+		});
+		if (options.reworkExisting?.worktreeId) tempWf.worktreeId = options.reworkExisting.worktreeId;
+
+		const writers = comp.nodeOrder.filter((id) => isWriteNode(comp.nodes[id]));
+		const needsWt = Boolean(options.reworkExisting?.worktreeId) || workflowNeedsPipelineWorktree(host, tempWf);
+		const wtDesc = options.reworkExisting?.worktreeId
+			? `reuse wt/${options.reworkExisting.worktreeId} (requires finish_wf)`
+			: needsWt
+				? writers.length > 0
+					? `lazy wt/<wfId> (shared writers: ${writers.join(", ")}; requires finish_wf)`
+					: "lazy wt/<wfId> (for { run } gate; requires finish_wf)"
+				: "none (read-only; auto-completes without finish_wf)";
+
+		lines.push(
+			"",
+			`Component ${i + 1}${compLabel ? ` (${redactCommandSecrets(compLabel)})` : ""} · Worktree: ${wtDesc}`,
+		);
+
+		const waves = computePreviewWaves(comp);
+		lines.push("  Waves (parallel within wave):");
+		for (let w = 0; w < waves.length; w += 1) {
+			const wave = waves[w]!;
+			const parallelTag = wave.length > 1 ? " [parallel]" : "";
+			lines.push(`    ${w + 1}: ${wave.join(", ")}${parallelTag}`);
+		}
+
+		const idWidth = Math.max(4, ...comp.nodeOrder.map((id) => id.length));
+		lines.push("  Nodes:");
+		for (const id of comp.nodeOrder) {
+			const node = comp.nodes[id]!;
+			const padId = id.padEnd(idWidth);
+			if (node.kind === "run") {
+				const cmds = node.run ?? [];
+				const integ = node.integration ? `, integration=${node.integration}` : "";
+				lines.push(`    ${padId}  -> run (${cmds.length} ${cmds.length === 1 ? "cmd" : "cmds"}${integ}, 0-token host gate)`);
+				continue;
+			}
+			const target = node.target ?? "?";
+			const targetPool = resolvePoolInScope(team, target, ownerDepartment);
+			const rawTarget = rawNodes[id]?.target?.trim();
+			const routedDept = rawTarget && departmentBy(team, rawTarget) && departmentBy(team, rawTarget)?.manager === target ? rawTarget : undefined;
+			const targetLabel = targetPool
+				? `pool:${targetPool.name} (${targetPool.role}×${targetPool.members.length}${targetPool.temporary ? ", temp" : ""})`
+				: routedDept
+					? `dept:${routedDept} -> ${host.codenameOf(target)}(${target})`
+					: `${host.codenameOf(target)}(${target})`;
+			const tags: string[] = [];
+			if (node.readOnly) tags.push("read-only");
+			else tags.push("writer");
+			if (node.independent) tags.push("independent");
+			if (nodeRequiresExplicitVerdict(tempWf, node)) tags.push("verdict required");
+			if (node.writeScope && node.writeScope.length > 0) tags.push(`writeScope:${node.writeScope.length}`);
+			lines.push(`    ${padId}  -> ${targetLabel} (${tags.join(", ")})`);
+		}
+
+		if (comp.edges.length > 0) {
+			lines.push("  Edges:");
+			for (const e of comp.edges) {
+				const fromTag = e.ref ? `${e.from}#${e.ref}` : e.from;
+				const guardTag = e.whenInferred ? `${e.when} [default]` : e.when;
+				const maxTag = e.max !== undefined ? `, max=${e.max}` : "";
+				const pipeTag = `, pipe=${e.pipe ?? "summary"}`;
+				const flags: string[] = [];
+				if (e.back) flags.push("[loop]");
+				if (!comp.nodes[e.from]) flags.push("[external]");
+				const flagTail = flags.length > 0 ? ` ${flags.join(" ")}` : "";
+				lines.push(`    ${fromTag} -> ${e.to} (${guardTag}${maxTag}${pipeTag})${flagTail}`);
+			}
+		}
+
+		lines.push(`  External deps: ${comp.externalRefs.length > 0 ? comp.externalRefs.join(", ") : "(none)"}`);
+		const loops = comp.edges.filter((e) => e.max !== undefined || e.back);
+		lines.push(
+			`  Loops: ${
+				loops.length > 0
+					? loops.map((e) => `${e.from} -> ${e.to} (${e.when}${e.max !== undefined ? `, max=${e.max}` : ""})`).join("; ")
+					: "(none)"
+			}`,
+		);
+		lines.push(`  Outputs: ${comp.outputNodes.join(", ")} [${comp.outputInferred ? "inferred" : "explicit"}]`);
+	}
+
+	return lines.join("\n");
+}
+
 /** Unified `create_wf` entry point for Boss and sitting Managers. */
 export async function createWfForHost(
 	host: RuntimeHost,
@@ -2944,6 +3120,15 @@ export async function createWfForHost(
 
 	// 1) Boss root objective (`create_wf({ target: "boss", goal })`)
 	if (req.mode === "boss_root") {
+		if (req.preview === true) {
+			const lines = [
+				"[WORKFLOW PREVIEW]",
+				"Mode: boss root objective · Validation: OK · Side effects: none",
+				`Target: boss${req.title ? ` · Title: ${redactCommandSecrets(req.title)}` : ""}`,
+				...(req.files?.length ? [`Files: ${req.files.length}`] : []),
+			];
+			return { ok: true, preview: true, isBossRoot: true, message: lines.join("\n") };
+		}
 		const wfId = makeWorkflowId();
 		try {
 			const created = await hooks.createBossRoot({
@@ -2965,7 +3150,7 @@ export async function createWfForHost(
 		}
 	}
 
-	if (host.isPaused) {
+	if (host.isPaused && req.preview !== true) {
 		return { ok: false, message: "The team is paused; call resume (or /steward resume) before creating workflows." };
 	}
 
@@ -3053,6 +3238,20 @@ export async function createWfForHost(
 		);
 		if (!guard.ok) return { ok: false, message: guard.message };
 
+		if (req.preview === true) {
+			return {
+				ok: true,
+				preview: true,
+				wfId: existing.id,
+				round: existing.round + 1,
+				message: formatWorkflowPreview(host, team, existing.owner, existing.ownerDepartment, [component], req.nodes, {
+					topName: req.name ?? existing.name,
+					reworkExisting: existing,
+					paused: host.isPaused,
+				}),
+			};
+		}
+
 		const ctx: EngineCtx = { host, wfHistoryMap, taskHistoryMap, now };
 		const fx = newEffects();
 		const nextRoundResult = mutateWorkflowLedger(host.paths, (ledger, markDirty) => {
@@ -3132,6 +3331,17 @@ export async function createWfForHost(
 			components[i]!.nodes,
 		);
 		if (!guard.ok) return { ok: false, message: guard.message };
+	}
+
+	if (req.preview === true) {
+		return {
+			ok: true,
+			preview: true,
+			message: formatWorkflowPreview(host, team, scope.owner, scope.ownerDepartment, components, req.nodes, {
+				topName: req.name,
+				paused: host.isPaused,
+			}),
+		};
 	}
 
 	const createdIds: string[] = [];

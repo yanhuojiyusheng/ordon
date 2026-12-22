@@ -9,6 +9,7 @@ const SELF_TARGETS = new Set(["boss", "self", "me"]);
 
 type CreateWfDetails = {
 	ok: boolean;
+	preview?: boolean;
 	wfId?: string;
 	wfIds?: string[];
 	round?: number;
@@ -58,6 +59,7 @@ export function createCreateWfTool(
 				content: [{ type: "text", text: res.message }],
 				details: {
 					ok: res.ok,
+					...(res.preview ? { preview: true } : {}),
 					...(res.wfId ? { wfId: res.wfId } : {}),
 					...(res.wfIds ? { wfIds: res.wfIds } : {}),
 					...(res.round !== undefined ? { round: res.round } : {}),
@@ -78,7 +80,9 @@ export function createCreateWfTool(
 			const head = text.split("\n")[0] ?? "";
 			const ok = d?.ok !== false && !isError;
 			const badge = ok
-				? theme.fg("success", pickLang(cardLang(), { zh: "✓ 工作流已创建", en: "✓ Workflow launched" }))
+				? d?.preview
+					? theme.fg("success", pickLang(cardLang(), { zh: "✓ 工作流预览", en: "✓ Workflow preview" }))
+					: theme.fg("success", pickLang(cardLang(), { zh: "✓ 工作流已创建", en: "✓ Workflow launched" }))
 				: theme.fg("error", pickLang(cardLang(), { zh: "✗ 创建工作流失败", en: "✗ create_wf failed" }));
 			return new Text(head ? `${badge} · ${theme.fg("dim", head)}` : badge, outputPad, 0);
 		},
