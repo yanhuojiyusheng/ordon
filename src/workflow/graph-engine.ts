@@ -104,8 +104,11 @@ import {
 	type SettlementWorkflowInput,
 } from "./settlement-summary.js";
 import {
+	serializeArchivedWorkflowDefinition,
 	serializeArchivedWorkflowForJson,
+	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
+	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonDepartment,
 	type GetWfJsonMember,
 	type GetWfJsonPool,
@@ -4596,6 +4599,50 @@ function getWfJsonForHost(
 	return JSON.stringify(snapshot);
 }
 
+/** Owner-only static `create_wf` definition lookup (`get_wf({ wfId, format: "definition" })`). */
+function getWfDefinitionForHost(
+	host: RuntimeHost,
+	actor: string,
+	params: BossGetWfParams | MemberGetWfParams,
+): string {
+	const wfId = params.wfId?.trim() || undefined;
+	if (!wfId) {
+		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
+	}
+	const team = host.reload();
+	const isBoss = actor === "boss";
+	const actorMember = isBoss ? undefined : team.members[actor];
+	const ownerDept = isBoss ? "" : (actorMember?.department ?? "").trim();
+	const isOwnerOf = (owner: string, ownerDepartment: string): boolean =>
+		isBoss ||
+		(actorMember?.role === "manager" &&
+			(owner === actor || (Boolean(ownerDept) && ownerDepartment === ownerDept)));
+
+	const ledger = readWorkflowLedger(host.paths);
+	const wf = ownWorkflow(ledger, wfId);
+	if (wf) {
+		if (!isOwnerOf(wf.owner, wf.ownerDepartment)) {
+			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
+		}
+		return JSON.stringify(serializeLiveWorkflowDefinition(wf));
+	}
+	const history = readWorkflowHistory(host.paths);
+	let archived: GraphWorkflowHistoryRecord | undefined;
+	for (let i = history.length - 1; i >= 0; i--) {
+		if (history[i]?.id === wfId) {
+			archived = history[i];
+			break;
+		}
+	}
+	if (archived) {
+		if (!isOwnerOf(archived.owner, archived.ownerDepartment)) {
+			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
+		}
+		return JSON.stringify(serializeArchivedWorkflowDefinition(archived));
+	}
+	return `${WF_NOT_FOUND_PREFIX} "${wfId}".`;
+}
+
 /** Unified `get_wf`: inspect one workflow/task or view live workflows + triage/plan/profile sections. */
 export function getWfTextForHost(
 	host: RuntimeHost,
@@ -4603,6 +4650,9 @@ export function getWfTextForHost(
 	actor: string,
 	params: BossGetWfParams | MemberGetWfParams = {},
 ): string {
+	if (params.format === "definition") {
+		return getWfDefinitionForHost(host, actor, params);
+	}
 	if (params.format === "json") {
 		return getWfJsonForHost(host, hooks, actor, params);
 	}

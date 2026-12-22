@@ -3,6 +3,7 @@ import { WF_NOT_FOUND_PREFIX } from "../../workflow/graph-engine.js";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.js";
 import type { StewardRuntime } from "../../workflow/runtime.js";
 import { TASK_LEDGER_UNREADABLE_PREFIX, TASK_NOT_FOUND_PREFIX } from "../../workflow/runtime-tasks.js";
+import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.js";
 import { bossGetWfParametersSchema, getWfToolDocs } from "../wf-schema.js";
 
 export function createGetWfTool(
@@ -22,7 +23,8 @@ export function createGetWfTool(
 			const missing =
 				(Boolean(wfId) && (text.startsWith(WF_NOT_FOUND_PREFIX) || text.startsWith(TASK_NOT_FOUND_PREFIX))) ||
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
-				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX);
+				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX) ||
+				text.startsWith(WF_DEFINITION_REFUSED_PREFIX);
 			const unreadable = text.startsWith(TASK_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
 				!wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
@@ -30,7 +32,7 @@ export function createGetWfTool(
 					: (params.section ?? "assigned");
 			const effectiveFormat = params.format ?? "text";
 			let parsedData: unknown;
-			if (effectiveFormat === "json" && !missing && !unreadable) {
+			if ((effectiveFormat === "json" || effectiveFormat === "definition") && !missing && !unreadable) {
 				try {
 					parsedData = JSON.parse(text);
 				} catch {

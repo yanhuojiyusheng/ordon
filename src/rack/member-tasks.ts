@@ -11,7 +11,7 @@
 import { existsSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
-import { sanitizeStoredWorkflow, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
+import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph } from "../workflow/graph-render.ts";
 import {
 	aggregateDepartmentModules,
@@ -34,7 +34,10 @@ import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflo
 import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
 import { collectWorkflowVerificationIds, renderAwaitingSettlementWorkflowsBlock } from "../workflow/settlement-summary.ts";
 import {
+	serializeArchivedWorkflowDefinition,
+	serializeLiveWorkflowDefinition,
 	serializeLiveWorkflowForJson,
+	WF_DEFINITION_REFUSED_PREFIX,
 	type GetWfJsonDepartment,
 	type GetWfJsonMember,
 	type GetWfJsonPool,
@@ -2111,6 +2114,60 @@ function formatDiskWfJsonSnapshot(input: {
 	return JSON.stringify(snapshot);
 }
 
+function readDiskArchivedWorkflow(stewardRoot: string, wfId: string): GraphWorkflowHistoryRecord | undefined {
+	const text = readRegularFileSync(join(stewardRoot, "workflow-history.jsonl"));
+	if (!text) return undefined;
+	let matched: GraphWorkflowHistoryRecord | undefined;
+	for (const line of text.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		try {
+			const parsed = JSON.parse(trimmed) as GraphWorkflowHistoryRecord;
+			if (parsed && parsed.id === wfId) matched = parsed;
+		} catch {
+			// Skip malformed lines.
+		}
+	}
+	return matched;
+}
+
+function formatDiskWfDefinitionSnapshot(input: {
+	stewardRoot: string;
+	memberName: string;
+	role: string;
+	taskId?: string;
+	allWorkflows: readonly GraphWorkflowRecord[];
+	actingVacantDepts: ReadonlySet<string>;
+}): string {
+	const { stewardRoot, memberName, role, taskId, allWorkflows, actingVacantDepts } = input;
+	const wfId = taskId?.trim() || undefined;
+	if (!wfId) {
+		return `${WF_DEFINITION_REFUSED_PREFIX}get_wf with format="definition" requires wfId.`;
+	}
+	const isManager = role === "manager";
+	const myDept = (readDiskTeamJson(stewardRoot).members?.[memberName]?.department ?? "").trim();
+	const isOwnerOf = (owner: string, ownerDepartment: string): boolean =>
+		isManager &&
+		(owner === memberName ||
+			(Boolean(ownerDepartment) && (ownerDepartment === myDept || actingVacantDepts.has(ownerDepartment))));
+
+	const live = allWorkflows.find((wf) => wf.id === wfId);
+	if (live) {
+		if (!isOwnerOf(live.owner, live.ownerDepartment)) {
+			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
+		}
+		return JSON.stringify(serializeLiveWorkflowDefinition(live));
+	}
+	const archived = readDiskArchivedWorkflow(stewardRoot, wfId);
+	if (archived) {
+		if (!isOwnerOf(archived.owner, archived.ownerDepartment)) {
+			return `${WF_DEFINITION_REFUSED_PREFIX}only the workflow owner may read the full definition of "${wfId}".`;
+		}
+		return JSON.stringify(serializeArchivedWorkflowDefinition(archived));
+	}
+	return `Workflow not found: "${wfId}".`;
+}
+
 export function readMemberTasksFromDisk(
 	stewardRoot: string,
 	memberName: string,
@@ -2120,8 +2177,20 @@ export function readMemberTasksFromDisk(
 	section?: "all" | "ready" | "decisions" | "profiles",
 	filter?: { member?: string; module?: string },
 	resolveContextWindow?: (provider: string, modelId: string) => number | undefined,
-	format?: "text" | "json",
+	format?: "text" | "json" | "definition",
 ): string {
+	if (format === "definition") {
+		const actingVacantDepts = actingVacantDeptsOf(stewardRoot, memberName, role);
+		const allWorkflows = Object.values(readDiskWorkflows(stewardRoot));
+		return formatDiskWfDefinitionSnapshot({
+			stewardRoot,
+			memberName,
+			role,
+			taskId,
+			allWorkflows,
+			actingVacantDepts,
+		});
+	}
 	if (!taskId?.trim() && (section === "profiles" || filter?.member?.trim() || filter?.module?.trim())) {
 		const profileText = formatDiskMemberProfiles(stewardRoot, memberName, role, filter, resolveContextWindow);
 		if (format === "json") {

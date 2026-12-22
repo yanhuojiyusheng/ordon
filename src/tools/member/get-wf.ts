@@ -1,6 +1,7 @@
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { MEMBER_TASK_LEDGER_UNREADABLE_PREFIX, MEMBER_TASK_NOT_FOUND_PREFIX } from "../../rack/member-tasks.ts";
 import { PROFILE_DIRECT_CHAIN_PREFIX, PROFILE_NOT_FOUND_PREFIX } from "../../workflow/member-profile.ts";
+import { WF_DEFINITION_REFUSED_PREFIX } from "../../workflow/wf-snapshot.ts";
 import { getWfToolDocs, memberGetWfParametersSchema } from "../wf-schema.ts";
 
 export function createMemberGetWfTool(
@@ -8,7 +9,7 @@ export function createMemberGetWfTool(
 		wfId?: string,
 		section?: "all" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
-		format?: "text" | "json",
+		format?: "text" | "json" | "definition",
 	) => string,
 ): ToolDefinition<typeof memberGetWfParametersSchema> {
 	const docs = getWfToolDocs("member");
@@ -32,14 +33,15 @@ export function createMemberGetWfTool(
 			const missing =
 				(Boolean(wfId) && (text.startsWith("Workflow not found:") || text.startsWith(MEMBER_TASK_NOT_FOUND_PREFIX))) ||
 				text.startsWith(PROFILE_NOT_FOUND_PREFIX) ||
-				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX);
+				text.startsWith(PROFILE_DIRECT_CHAIN_PREFIX) ||
+				text.startsWith(WF_DEFINITION_REFUSED_PREFIX);
 			const unreadable = text.startsWith(MEMBER_TASK_LEDGER_UNREADABLE_PREFIX);
 			const effectiveSection =
 				!wfId && (params.section === "profiles" || params.member?.trim() || params.module?.trim())
 					? "profiles"
 					: (params.section ?? "all");
 			let parsedData: unknown;
-			if (effectiveFormat === "json" && !missing && !unreadable) {
+			if ((effectiveFormat === "json" || effectiveFormat === "definition") && !missing && !unreadable) {
 				try {
 					parsedData = JSON.parse(text);
 				} catch {

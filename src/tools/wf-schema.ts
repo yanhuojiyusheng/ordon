@@ -289,8 +289,9 @@ export const bossGetWfParametersSchema = Type.Object({
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
 	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
 	format: Type.Optional(
-		Type.Enum(["text", "json"], {
-			description: 'Output format: "text" (default) or "json" (structured scoped snapshot for filtering/codemode)',
+		Type.Enum(["text", "json", "definition"], {
+			description:
+				'Output format: "text" (default), "json" (structured scoped snapshot), or "definition" (owner-only static create_wf definition for wfId)',
 		}),
 	),
 });
@@ -306,8 +307,9 @@ export const memberGetWfParametersSchema = Type.Object({
 	member: Type.Optional(Type.String({ description: "profiles: inspect one visible member" })),
 	module: Type.Optional(Type.String({ description: "profiles: filter by familiar module" })),
 	format: Type.Optional(
-		Type.Enum(["text", "json"], {
-			description: 'Output format: "text" (default) or "json" (structured scoped snapshot for filtering/codemode)',
+		Type.Enum(["text", "json", "definition"], {
+			description:
+				'Output format: "text" (default), "json" (structured scoped snapshot), or "definition" (owner-only static create_wf definition for wfId)',
 		}),
 	),
 });

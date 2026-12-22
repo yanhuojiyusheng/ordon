@@ -29,7 +29,7 @@ export function createMemberTools(
 		taskId?: string,
 		section?: "all" | "ready" | "decisions" | "profiles",
 		filter?: { member?: string; module?: string },
-		format?: "text" | "json",
+		format?: "text" | "json" | "definition",
 	) => string = () => "No unfinished tasks.",
 	listOwnOpenTasks?: () => MemberActiveTaskRef[],
 	parentDepartment?: string,

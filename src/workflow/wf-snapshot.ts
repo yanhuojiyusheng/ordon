@@ -8,7 +8,8 @@
  */
 
 import { isAbsolute, relative } from "node:path";
-import type { GraphNodeRecord, GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.ts";
+import type { WriteScopeEntry } from "./brief.ts";
+import type { GraphEdge, GraphNodeRecord, GraphWorkflowHistoryRecord, GraphWorkflowRecord } from "./graph-model.ts";
 import { clipText, redactCommandSecrets } from "./report.ts";
 import type { SettlementWorkflowInput } from "./settlement-summary.ts";
 import { isTrustworthyVerificationCommand } from "./verification.ts";
@@ -304,6 +305,210 @@ export function serializeLiveWorkflowForJson(
 		nodes,
 		...(notes ? { notes } : {}),
 		...(settlement ? { settlement } : {}),
+	};
+}
+
+export const WF_DEFINITION_REFUSED_PREFIX = "Refused: ";
+
+const REDACTED_MARKER_RE = /\[REDACTED(?:_PEM_KEY)?\]/;
+
+const ARCHIVED_MISSING_NODE_FIELDS = [
+	"goal",
+	"files",
+	"writeScope",
+	"context",
+	"isolate",
+	"contextMode",
+	"independent",
+	"pipe",
+	"integration",
+] as const;
+
+export interface GetWfDefinitionNode {
+	target?: string;
+	goal?: string;
+	title?: string;
+	files?: string[];
+	writeScope?: string[];
+	readOnly?: boolean;
+	context?: string;
+	isolate?: boolean;
+	contextMode?: string;
+	independent?: boolean;
+	pipe?: string;
+	run?: string[];
+	integration?: string;
+}
+
+export interface GetWfDefinitionPayload {
+	name?: string;
+	nodes: Record<string, GetWfDefinitionNode>;
+	edges?: string[];
+	output?: string | string[];
+}
+
+export interface GetWfDefinitionSnapshot {
+	schemaVersion: 1;
+	wfId: string;
+	source: "live" | "archived";
+	/** `true` when every `create_wf` definition field is present; `false` for archived topology skeletons or legacy records. */
+	complete: boolean;
+	/** Fields not retained on archived records (never fabricated). */
+	missingFields?: string[];
+	/** `true` when any command/text field contains M13 redaction placeholders (`[REDACTED]`); review before re-submitting to `create_wf`. */
+	containsRedactedValues?: boolean;
+	note?: string;
+	definition: GetWfDefinitionPayload;
+}
+
+function formatWriteScopeShorthand(entries: readonly WriteScopeEntry[] | undefined): string[] | undefined {
+	if (!entries || entries.length === 0) return undefined;
+	const out: string[] = [];
+	for (const entry of entries) {
+		if (typeof entry === "string") {
+			if (entry.trim()) out.push(entry.trim());
+			continue;
+		}
+		const syms = entry.symbols?.length ? `#${entry.symbols.join(",")}` : "";
+		if (entry.dir) {
+			out.push(`${entry.dir.replace(/\/+$/, "")}/`);
+		} else if (entry.file) {
+			out.push(`file:${entry.file}${syms}`);
+		} else if (entry.path) {
+			out.push(`${entry.path}${syms}`);
+		}
+	}
+	return out.length > 0 ? out : undefined;
+}
+
+function formatEdgeArrowDsl(edge: Pick<GraphEdge, "from" | "to" | "when" | "max" | "pipe" | "ref">): string {
+	const fromPart = edge.ref ? `${edge.from}#${edge.ref}` : edge.from;
+	const mods: string[] = [edge.when];
+	if (edge.max !== undefined) mods.push(`max=${edge.max}`);
+	if (edge.pipe && edge.pipe !== "summary") mods.push(`pipe=${edge.pipe}`);
+	return `${fromPart} -> ${edge.to} (${mods.join(", ")})`;
+}
+
+function payloadHasRedactedMarker(payload: GetWfDefinitionPayload): boolean {
+	if (payload.name && REDACTED_MARKER_RE.test(payload.name)) return true;
+	for (const node of Object.values(payload.nodes)) {
+		if (node.goal && REDACTED_MARKER_RE.test(node.goal)) return true;
+		if (node.title && REDACTED_MARKER_RE.test(node.title)) return true;
+		if (node.context && REDACTED_MARKER_RE.test(node.context)) return true;
+		if (node.run?.some((cmd) => REDACTED_MARKER_RE.test(cmd))) return true;
+	}
+	return false;
+}
+
+/**
+ * Serialize a live workflow (`workflows.json`) into a clean `create_wf`-compatible definition.
+ * Every free-text/command field is M13-redacted and checked for `[REDACTED]` placeholders.
+ */
+export function serializeLiveWorkflowDefinition(wf: GraphWorkflowRecord): GetWfDefinitionSnapshot {
+	const nodes: Record<string, GetWfDefinitionNode> = {};
+	for (const id of wf.nodeOrder) {
+		const n: GraphNodeRecord | undefined = Object.hasOwn(wf.nodes, id) ? wf.nodes[id] : undefined;
+		if (!n) continue;
+		if (n.kind === "run") {
+			nodes[id] = {
+				run: (n.run ?? []).map((cmd) => redactCommandSecrets(cmd)),
+				...(n.integration ? { integration: n.integration } : {}),
+			};
+			continue;
+		}
+		const writeScope = formatWriteScopeShorthand(n.writeScope);
+		nodes[id] = {
+			...(n.target ? { target: n.target } : {}),
+			...(n.goal !== undefined ? { goal: redactCommandSecrets(n.goal) } : {}),
+			...(n.title ? { title: redactCommandSecrets(n.title) } : {}),
+			...(n.files?.length ? { files: [...n.files] } : {}),
+			...(writeScope?.length ? { writeScope } : {}),
+			...(n.readOnly === true ? { readOnly: true } : {}),
+			...(n.context ? { context: redactCommandSecrets(n.context) } : {}),
+			...(n.isolate !== undefined ? { isolate: n.isolate } : {}),
+			...(n.contextMode ? { contextMode: n.contextMode } : {}),
+			...(n.independent === true ? { independent: true } : {}),
+			...(n.pipe && n.pipe !== "summary" ? { pipe: n.pipe } : {}),
+		};
+	}
+
+	const edges = wf.edges.map((e) => formatEdgeArrowDsl(e));
+	const output =
+		wf.outputNodes.length === 1 ? wf.outputNodes[0] : wf.outputNodes.length > 1 ? [...wf.outputNodes] : undefined;
+	const definition: GetWfDefinitionPayload = {
+		...(wf.name ? { name: redactCommandSecrets(wf.name) } : {}),
+		nodes,
+		...(edges.length > 0 ? { edges } : {}),
+		...(output !== undefined ? { output } : {}),
+	};
+	const containsRedactedValues = payloadHasRedactedMarker(definition);
+	return {
+		schemaVersion: 1,
+		wfId: wf.id,
+		source: "live",
+		complete: true,
+		...(containsRedactedValues ? { containsRedactedValues: true } : {}),
+		definition,
+	};
+}
+
+/**
+ * Serialize an archived workflow (`workflow-history.jsonl`) honestly as a partial topology skeleton
+ * (never fabricating omitted fields or bypassing M13 redaction).
+ */
+export function serializeArchivedWorkflowDefinition(hist: GraphWorkflowHistoryRecord): GetWfDefinitionSnapshot {
+	if (!hist.topology) {
+		const definition: GetWfDefinitionPayload = {
+			...(hist.name ? { name: redactCommandSecrets(hist.name) } : {}),
+			nodes: {},
+		};
+		const containsRedactedValues = payloadHasRedactedMarker(definition);
+		return {
+			schemaVersion: 1,
+			wfId: hist.id,
+			source: "archived",
+			complete: false,
+			missingFields: ["nodes", "edges", "output"],
+			...(containsRedactedValues ? { containsRedactedValues: true } : {}),
+			note: "Archived workflow predates topology snapshots; no static definition was retained.",
+			definition,
+		};
+	}
+
+	const nodes: Record<string, GetWfDefinitionNode> = {};
+	for (const [id, n] of Object.entries(hist.topology.nodes)) {
+		if (!Object.hasOwn(hist.topology.nodes, id) || !n) continue;
+		if (n.run?.length) {
+			nodes[id] = {
+				run: n.run.map((cmd) => redactCommandSecrets(cmd)),
+			};
+		} else {
+			nodes[id] = {
+				...(n.target ? { target: n.target } : {}),
+				...(n.title ? { title: redactCommandSecrets(n.title) } : {}),
+				...(n.readOnly === true ? { readOnly: true } : {}),
+			};
+		}
+	}
+	const edges = hist.topology.edges.map((e) => formatEdgeArrowDsl(e));
+	const outputNodes = hist.topology.outputNodes;
+	const output = outputNodes.length === 1 ? outputNodes[0] : outputNodes.length > 1 ? [...outputNodes] : undefined;
+	const definition: GetWfDefinitionPayload = {
+		...(hist.name ? { name: redactCommandSecrets(hist.name) } : {}),
+		nodes,
+		...(edges.length > 0 ? { edges } : {}),
+		...(output !== undefined ? { output } : {}),
+	};
+	const containsRedactedValues = payloadHasRedactedMarker(definition);
+	return {
+		schemaVersion: 1,
+		wfId: hist.id,
+		source: "archived",
+		complete: false,
+		missingFields: [...ARCHIVED_MISSING_NODE_FIELDS],
+		...(containsRedactedValues ? { containsRedactedValues: true } : {}),
+		note: "Archived workflows retain topology skeleton only (target/title/readOnly/run, edges, output); supply missing fields before calling create_wf.",
+		definition,
 	};
 }
 
