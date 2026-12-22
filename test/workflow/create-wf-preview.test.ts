@@ -2,7 +2,7 @@
  * Tests for read-only workflow compilation preview (`create_wf({ preview: true, ... })`).
  *
  * Verifies Boss & Manager isomorphism, all 8 factual compilation semantics (component split,
- * parallel waves, worktree ownership & auto-complete posture, external workflow deps,
+ * topological levels, worktree ownership & auto-complete posture, external workflow deps,
  * explicit vs defaulted edge guards, verdict-required nodes, bounded loop limits, inferred vs
  * explicit outputs), rework preview, validation failures, and strict zero side effects.
  */
@@ -56,7 +56,7 @@ function makeRuntime(dir: string): { rt: StewardRuntime; runCalls: string[] } {
 	return { rt, runCalls };
 }
 
-it("previews multi-component compilation facts (parallel waves, pool/dept targets, worktrees, implicit guards, verdicts, loops, outputs) with zero side effects", async () => {
+it("previews multi-component compilation facts (topological levels, pool/dept targets, worktrees, implicit guards, verdicts, loops, outputs) with zero side effects", async () => {
 	const dir = freshGitRepo("wf-preview-complex");
 	const paths = stewardPaths(dir);
 	ensureDirs(paths);
@@ -118,7 +118,9 @@ it("previews multi-component compilation facts (parallel waves, pool/dept target
 	expect(text).toContain("Worktree: lazy wt/<wfId> (shared writers: c)");
 	expect(text).toContain("Access: writable");
 	expect(text).toContain("Settlement: manual (requires finish_wf)");
-	expect(text).toContain("1: a, b [parallel]");
+	expect(text).toContain("Topological levels (ignoring loop back-edges):");
+	expect(text).toContain("1: a, b");
+	expect(text).not.toContain("[parallel]");
 	expect(text).toContain("2: c");
 	expect(text).toContain("3: d");
 	expect(text).toContain("pool:research (explorer×2, temp)");
@@ -473,4 +475,50 @@ it("surfaces [Potential write overlap] warnings in create_wf preview for cross-c
 	} finally {
 		for (const fn of holdGates) fn();
 	}
+});
+
+it("reports topological levels without claiming parallel execution for mutually exclusive conditional branches", async () => {
+	const dir = freshGitRepo("wf-preview-branches");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "lin", codename: "Lin", role: "worker", department: "" },
+		{ name: "mei", codename: "Mei", role: "worker", department: "" },
+		{ name: "yan", codename: "Yan", role: "worker", department: "" },
+	]);
+	saveTeam(paths, team);
+
+	const { rt, runCalls } = makeRuntime(dir);
+	const bossTool = createCreateWfTool(() => rt);
+	const res = await bossTool.execute(
+		"tc-preview-branches",
+		{
+			preview: true,
+			nodes: {
+				judge: { target: "lin", goal: "Evaluate condition", readOnly: true },
+				yes: { target: "mei", goal: "Case one", readOnly: true },
+				no: { target: "yan", goal: "Case two", readOnly: true },
+			},
+			edges: ["judge -> yes (pass)", "judge -> no (fail)"],
+		},
+		undefined,
+		undefined,
+		{} as never,
+	);
+
+	expect(res.isError).toBeFalsy();
+	const text = res.content[0]?.type === "text" ? res.content[0].text : "";
+	expect(text).toContain("Topological levels (ignoring loop back-edges):");
+	expect(text).toContain("1: judge");
+	expect(text).toContain("2: yes, no");
+	expect(text).toContain("judge -> yes (pass, pipe=summary)");
+	expect(text).toContain("judge -> no (fail, pipe=summary)");
+	expect(text).not.toContain("Waves (parallel within wave)");
+	expect(text).not.toContain("[parallel]");
+
+	expect(Object.keys(readWorkflowLedger(paths).workflows)).toHaveLength(0);
+	expect(rt.assignedTasks.size).toBe(0);
+	expect(rt.worktreeList()).toHaveLength(0);
+	expect(runCalls).toHaveLength(0);
 });

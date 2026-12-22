@@ -2950,8 +2950,8 @@ function makeFreshWorkflowRecord(
 	};
 }
 
-/** Compute forward DAG execution waves (ignoring cycle back-edges) so preview shows which nodes can run in parallel. */
-function computePreviewWaves(comp: CompiledComponent): string[][] {
+/** Compute forward DAG topological levels (ignoring cycle back-edges). */
+function computePreviewTopologicalLevels(comp: CompiledComponent): string[][] {
 	const forwardIncoming = new Map<string, string[]>();
 	const forwardOutgoing = new Map<string, string[]>();
 	for (const id of comp.nodeOrder) {
@@ -2987,12 +2987,12 @@ function computePreviewWaves(comp: CompiledComponent): string[][] {
 	for (const id of comp.nodeOrder) {
 		if (!depth.has(id)) depth.set(id, 0);
 	}
-	const maxWave = Math.max(0, ...depth.values());
-	const waves: string[][] = Array.from({ length: maxWave + 1 }, () => []);
+	const maxLevel = Math.max(0, ...depth.values());
+	const levels: string[][] = Array.from({ length: maxLevel + 1 }, () => []);
 	for (const id of comp.nodeOrder) {
-		waves[depth.get(id) ?? 0]!.push(id);
+		levels[depth.get(id) ?? 0]!.push(id);
 	}
-	return waves.filter((w) => w.length > 0);
+	return levels.filter((level) => level.length > 0);
 }
 
 /** Pure, read-only `writeScope` overlap check for `create_wf({ preview: true })` (live tasks + cross-component batch collisions). */
@@ -3218,12 +3218,10 @@ function formatWorkflowPreview(
 			`  Settlement: ${settlementDesc}`,
 		);
 
-		const waves = computePreviewWaves(comp);
-		lines.push("  Waves (parallel within wave):");
-		for (let w = 0; w < waves.length; w += 1) {
-			const wave = waves[w]!;
-			const parallelTag = wave.length > 1 ? " [parallel]" : "";
-			lines.push(`    ${w + 1}: ${wave.join(", ")}${parallelTag}`);
+		const levels = computePreviewTopologicalLevels(comp);
+		lines.push("  Topological levels (ignoring loop back-edges):");
+		for (let level = 0; level < levels.length; level += 1) {
+			lines.push(`    ${level + 1}: ${levels[level]!.join(", ")}`);
 		}
 
 		const idWidth = Math.max(4, ...comp.nodeOrder.map((id) => id.length));
