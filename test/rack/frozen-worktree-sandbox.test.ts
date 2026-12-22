@@ -18,7 +18,7 @@ afterEach(() => {
 	}
 });
 
-function makeFrozenFixture() {
+function makeFrozenFixture(options: { useLiveSandboxProbe?: boolean } = {}) {
 	const base = mkdtempSync(join(tmpdir(), "steward-frozen-sandbox-"));
 	tmpDirs.push(base);
 	const repo = join(base, "repo");
@@ -41,7 +41,7 @@ function makeFrozenFixture() {
 			},
 		],
 		enableReadonlySandbox: true,
-		sandboxAvailable: () => true,
+		...(options.useLiveSandboxProbe ? {} : { sandboxAvailable: () => true }),
 	});
 	return { base, repo, wt, policy };
 }
@@ -79,7 +79,7 @@ describe("delivered-frozen worktree read-only sandbox (Rack tool_call path)", ()
 	});
 
 	it("prevents a frozen member-controlled package script from writing into the worktree (live bwrap)", () => {
-		const { wt, policy } = makeFrozenFixture();
+		const { wt, policy } = makeFrozenFixture({ useLiveSandboxProbe: true });
 		const marker = join(wt, "frozen-pwn.txt");
 		writeFileSync(
 			join(wt, "package.json"),
