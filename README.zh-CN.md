@@ -44,7 +44,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
 /steward switch 1               # 按名单上的编号切换，也认代号或内部 name
 /steward switch                 # 查看当前对象及完整编号名单
 /steward switch boss            # 切回老板
-/steward plan                   # 打开视图「[3] 计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端输出纯文本；print/JSON 模式正文写 stderr，stdout 只留宿主事件流）
+/steward plan                   # 打开视图「[3] 计划」页签查看 Boss 与各成员的三态步骤树（加 --plain 或非交互终端按界面语言输出纯文本，仅本地化生成的结构标签、不改写用户正文中的目标/备注/步骤，模型侧 get_wf 保持英文；print/JSON 模式正文写 stderr，stdout 只留宿主事件流）
 /steward profile [成员|--module <模块>|reset <成员|all>]  # 查看或重置成员客观履历（熟悉模块、首次验收通过率、平均返工、检查首过率、中位耗时与 Token、审查员检出/采纳统计与最近工作；模型侧通过 get_wf({ section: "profiles" }) 只读查看，清除/重置仅限 CLI 且保留 task-history.jsonl）
 /steward worktree               # 并行写任务的隔离 checkout：list / show <taskId> / merge <taskId> [--squash|--no-ff] [-m <标题>] / drop <taskId|--all> [--force] / prune（drop 默认拒绝未验收交付，--force 强制丢弃）
 /steward team [list|create|use|clear|delete]  # 多团队管理（各团队状态、worktree 与 logs/ 完全独立；team clear 清空指定/当前团队，仅用户可操作，对 boss 完全透明）
@@ -80,7 +80,7 @@ pi install ./pi-steward        # 或：pi -e ./pi-steward
   沙箱不可用（非 Linux / 没装 bwrap / 容器禁 user namespace）→ **退回严格白名单**：只由白名单认作只读的命令放行，其余一律拦。降级是一份**枚举出来的只读子集**上的白名单——命令名加上已知的写入/执行开关（`sort -oFILE` / `sort -T DIR` / `sort --compress-program`、`git grep -O`、`tsc --noEmit false --outDir DIR`、`tsc --incremental` / `--tsBuildInfoFile` / `--generateTrace` / `--build`、`pnpm test --reporter=junit --outputFile=FILE` / `--coverage` / `--config 可执行配置` 等一律拦，仅内置 `--reporter=verbose` 与 `--configLoader native` 放行），对每个放行的命令并不构成安全保证；认不出的命令一律拒绝。它是字符串筛查、不是沙箱：看不见 `tsconfig.json` / 包脚本 / 配置文件内部做了什么，因此一个被放行的命令配上看似无害的参数，仍可能经由项目配置写文件。降级只是**收窄命令面**，**不等于隔离**——它限定 `bash` 能跑什么，但不具备 `bwrap` 对文件系统的强制约束。
 - **必须组建团队**。花名册为空时用 `hire` 在 `maxTeamSize` 上限内直接招募初始成员（免审批），成员入册后再实施；已有团队跨任务复用，仅受 `maxTeamSize`（默认 30）最大人数硬上限约束。
 - **默认委派为主，boss 可以亲自执行极简改动与全局验证**。boss 核心聚焦架构判断、拆活划界、验收把关与合并交付，实质性开发、深度调研和独立审查默认委派给团队成员；仅极简零碎改动（如 1~2 行修正）或全局把关步骤可由 boss 在已立项根任务下亲自执行（立项后不会计入 `runtime.shouldWarnSelfEdit()` 的无单自改统计）。
-- **全员通用 `plan` 与查看入口**：boss 与全体成员（`manager` / `worker` / `reviewer` / `explorer`）共用三态 `plan` 工具（`pending` / `in_progress` / `done`）。在交互终端可用 `/steward plan`（或在 `/steward view` 内按 `p` 直达 `[3] 计划` 页签，或按 `k` 后在任务面板按 `3`）查看全队步骤树，加 `--plain` 输出纯文本；结单时最终 `Plan` 快照随成果记录归档在 `members/<dir>/deliverables/` 下。
+- **全员通用 `plan` 与查看入口**：boss 与全体成员（`manager` / `worker` / `reviewer` / `explorer`）共用三态 `plan` 工具（`pending` / `in_progress` / `done`）。在交互终端可用 `/steward plan`（或在 `/steward view` 内按 `p` 直达 `[3] 计划` 页签，或按 `k` 后在任务面板按 `3`）查看全队步骤树，加 `--plain` 按界面语言输出纯文本（只本地化生成的结构标签，用户正文中的目标、备注与步骤标题原样保留），模型侧 `get_wf({ section: "plan" })` 契约仍保持英文；结单时最终 `Plan` 快照随成果记录归档在 `members/<dir>/deliverables/` 下。
 - Boss 的根任务 `Plan` 快照随 `steward-plan` 会话记录保存，重启或 `/tree` 切换对话分支时按当前分支恢复。
 
 ## 直接跟成员说话

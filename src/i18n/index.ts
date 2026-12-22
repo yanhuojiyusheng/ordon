@@ -2,7 +2,7 @@
  * UI language infrastructure: the minimal zero-dependency implementation of language tags and bilingual text.
  *
  * Only types and pure functions live here; no node built-ins or third-party dependencies — the rack
- * `--experimental-strip-types` direct-run chain refers to this module type-only.
+ * `--experimental-strip-types` direct-run chain may value-import this module directly, so keep it dependency-free.
  */
 
 /** Team UI language: `en` (default) or `zh`. */

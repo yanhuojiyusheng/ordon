@@ -3778,7 +3778,7 @@ export class StewardRuntime {
 	}
 
 	getTaskText(
-		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string } = {},
+		options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string; lang?: "en" | "zh" } = {},
 	): string {
 		return this.tasks.getTaskText(options);
 	}

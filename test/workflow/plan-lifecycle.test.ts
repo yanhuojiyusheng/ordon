@@ -215,6 +215,87 @@ it("M10: /steward plan opens the view \"Execution plan\" tab first, falling back
 	}
 });
 
+it("M10b: /steward plan --plain localizes zh CLI copy while model get_wf stays English and user text is preserved", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "steward-m10b-"));
+	const paths = stewardPaths(dir);
+	mkdirSync(join(dir, ".pi/steward/teams/default"), { recursive: true });
+	writeFileSync(paths.config, JSON.stringify({ language: "zh" }), "utf8");
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [{ name: "w1", codename: "Alex", role: "worker", department: "docs" }]);
+	saveTeam(paths, team);
+	const runtime = new StewardRuntime({ cwd: dir, deliverToBoss: () => {} });
+	try {
+		const notes: string[] = [];
+		const deps = {
+			runtime,
+			ui: { enter() {}, attach() {}, exit() {}, refresh() {} },
+			ctx: { cwd: dir, ui: { notify: (t: string) => notes.push(t), confirm: async () => true } },
+			resetAll: () => {},
+			reviewPendingHire: async () => {},
+			openView: () => true,
+		};
+		// Empty state under zh: the CLI copy is Chinese while the model-facing get_wf query stays English.
+		await runStewardCommand("plan --plain", deps);
+		const zhActivePlans = "[\u6d3b\u8dc3\u8ba1\u5212]";
+		const zhEmptyPlan = "\u5f53\u524d\u6ca1\u6709\u6d3b\u8dc3\u7684\u6267\u884c\u8ba1\u5212\u3002";
+		expect(
+			notes[0]?.includes(zhActivePlans) &&
+				notes[0]?.includes(zhEmptyPlan) &&
+				!notes[0]?.includes("[ACTIVE PLANS]") &&
+				!notes[0]?.includes("No active plans registered."),
+			`zh /steward plan --plain must localize the empty plan copy: \n${notes[0]}`,
+		).toBeTruthy();
+		const emptyModel = runtime.getWfText("boss", { section: "plan" });
+		expect(
+			emptyModel.includes("[ACTIVE PLANS]") &&
+				emptyModel.includes("No active plans registered.") &&
+				!emptyModel.includes(zhActivePlans),
+			`model get_wf({ section: "plan" }) must stay English under a zh UI config: \n${emptyModel}`,
+		).toBeTruthy();
+
+		// Non-empty plan: generated labels are localized, but user goal/note/step titles stay verbatim.
+		const userGoal = "No active plans registered. [ACTIVE PLANS] \u7528\u6237\u76ee\u6807";
+		await runtime.createTask("boss", userGoal);
+		const planRes = runtime.updatePlan("boss", {
+			note: "in progress · steps",
+			steps: [
+				{ title: "updated 1m ago", status: "done" },
+				{ title: "No active plans registered.", status: "in_progress" },
+			],
+		});
+		expect(planRes.ok, `the plan must be accepted: ${JSON.stringify(planRes)}`).toBeTruthy();
+		notes.length = 0;
+		await runStewardCommand("plan --plain", deps);
+		const zhText = notes[0] ?? "";
+		expect(
+			zhText.includes("[\u6d3b\u8dc3\u8ba1\u5212 1]") &&
+				zhText.includes("1/2 \u6b65") &&
+				zhText.includes("\uff08\u66f4\u65b0\u4e8e ") &&
+				!zhText.includes("[ACTIVE PLANS 1]") &&
+				!zhText.includes("1/2 steps") &&
+				!zhText.includes("(updated "),
+			`zh /steward plan --plain must localize generated plan labels: \n${zhText}`,
+		).toBeTruthy();
+		expect(
+			zhText.includes(userGoal) &&
+				zhText.includes("in progress · steps") &&
+				zhText.includes("updated 1m ago") &&
+				zhText.includes("No active plans registered."),
+			`localization must not rewrite user goal/note/step text: \n${zhText}`,
+		).toBeTruthy();
+		const modelPlan = runtime.getWfText("boss", { section: "plan" });
+		expect(
+			modelPlan.includes("[ACTIVE PLANS 1]") &&
+				modelPlan.includes("1/2 steps") &&
+				modelPlan.includes(userGoal),
+			`model get_wf({ section: "plan" }) must keep the English plan contract: \n${modelPlan}`,
+		).toBeTruthy();
+	} finally {
+		runtime.stop();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
 it("L2: approvalTimeoutMs in an old config is still readable and no longer part of the current config shape", async () => {
 	const { paths } = freshProject("config-legacy");
 	mkdirSync(paths.root, { recursive: true });

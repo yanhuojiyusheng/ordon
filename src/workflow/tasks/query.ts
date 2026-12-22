@@ -6,6 +6,7 @@
 
 import { existsSync } from "node:fs";
 import { relative } from "node:path";
+import { pickLang } from "../../i18n/index.js";
 import { sessionFile } from "../../project/paths.js";
 import { checkBossDirectCommandGate, locate } from "../../team/authz.js";
 import { actingSuperiorOfDepartment, actingSuperiorOfMember, departmentBy, departmentOf, isDescendantDepartment } from "../../team/department.js";
@@ -316,7 +317,7 @@ function formatMemberLiveActivity(
 export function getTaskTextForHost(
 	host: RuntimeHost,
 	assignedTasksOf: (target: string) => AssignedTaskRecord[],
-	options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string } = {},
+	options: { taskId?: string; section?: "all" | "plan" | "assigned" | "ready" | "decisions" | "profiles"; member?: string; module?: string; lang?: "en" | "zh" } = {},
 ): string {
 	host.reload();
 	const cleanId = options.taskId?.trim();
@@ -505,22 +506,31 @@ export function getTaskTextForHost(
 	}
 
 	if (section === "all" || section === "plan") {
+		const lang = options.lang;
+		const goalHeader = pickLang(lang, { en: "[GOAL]", zh: "[目标]" });
+		const activePlansTitle = pickLang(lang, { en: "[ACTIVE PLANS", zh: "[活跃计划" });
+		const activePlansHeader = (count?: number): string => `${activePlansTitle}${count === undefined ? "" : ` ${count}`}]`;
+		const emptyPlan = pickLang(lang, { en: "No active plans registered.", zh: "当前没有活跃的执行计划。" });
 		const withPlan = visiblePlanRecords.filter((rec) => rec.plan && rec.plan.steps.length > 0);
 		if (withPlan.length === 0) {
 			if (rawGoal && bossRecords.length === 0) {
-				parts.push(`[GOAL]\n${rawGoal}\n\n[ACTIVE PLANS]\nNo active plans registered.`);
+				parts.push(`${goalHeader}\n${rawGoal}\n\n${activePlansHeader()}\n${emptyPlan}`);
 			} else {
-				parts.push("[ACTIVE PLANS]\nNo active plans registered.");
+				parts.push(`${activePlansHeader()}\n${emptyPlan}`);
 			}
 		} else {
-			const planBlocks = [`[ACTIVE PLANS ${withPlan.length}]`];
+			const planBlocks = [activePlansHeader(withPlan.length)];
 			for (const rec of withPlan) {
 				const ownerLabel = rec.target === "boss" ? "boss" : `${host.codenameOf(rec.target)}(${rec.target})`;
 				const age = formatDuration(Math.max(0, now - rec.plan!.updatedAt));
 				const goal = resolveTaskGoal(rec).replace(/\s+/g, " ").trim();
 				const shortGoal = clipText(goal, 80);
-				planBlocks.push(`- ${ownerLabel} · ${rec.taskId} (updated ${age} ago) · ${shortGoal}`);
-				for (const line of renderPlanTreeLines(rec.plan!, { indent: "  " })) {
+				const updatedPart = pickLang(lang, {
+					en: `(updated ${age} ago)`,
+					zh: `（更新于 ${age} 前）`,
+				});
+				planBlocks.push(`- ${ownerLabel} · ${rec.taskId} ${updatedPart} · ${shortGoal}`);
+				for (const line of renderPlanTreeLines(rec.plan!, { indent: "  ", lang })) {
 					planBlocks.push(line);
 				}
 			}

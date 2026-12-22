@@ -1,3 +1,5 @@
+import { pickLang } from "../i18n/index.ts";
+
 export type PlanStepStatus = "pending" | "in_progress" | "done";
 /* Accepts the OpenAI/Codex `"completed"` status alias on input and normalizes it to `"done"` internally. */
 export type PlanStepInputStatus = PlanStepStatus | "completed";
@@ -630,13 +632,14 @@ export function selectUnfinishedPlanTask<T extends { taskId: string; state?: str
 /* Renders the compact tree (tool card, focused view, detail page and re-anchor injection). */
 export function renderPlanTreeLines(
 	plan: Pick<TaskPlanSnapshot, "note" | "steps">,
-	options: { ascii?: boolean; indent?: string } = {},
+	options: { ascii?: boolean; indent?: string; lang?: "en" | "zh" } = {},
 ): string[] {
 	const counts = planCounts(plan);
 	if (counts.total === 0) return [];
 	const pad = options.indent ?? "";
 	const notePart = plan.note?.trim() ? ` · ${plan.note.trim()}` : "";
-	const lines = [`${pad}${counts.done}/${counts.total} steps${notePart}`];
+	const stepUnit = pickLang(options.lang, { en: "steps", zh: "步" });
+	const lines = [`${pad}${counts.done}/${counts.total} ${stepUnit}${notePart}`];
 	plan.steps.forEach((step, idx) => {
 		const branch = idx === 0 ? (options.ascii ? "+-" : "└") : " ";
 		const icon =
