@@ -102,12 +102,14 @@ export function recordWorkflowPoolRoute(
 /**
  * Resolve the pinned original claimer for a pool dispatch on an existing workflow (inner fail-loop or rework round N+1).
  * Priority:
- * 1) Exact `wf.poolRoutes["<pool>:<nodeId>"]`;
- * 2) Workflow-wide `wf.poolRoutes["<pool>"]` (handles Round N+1 changing node id, e.g. single-node shortcut `"step"`);
- * 3) Reverse-chronological fallback over `wf.roundsHistory` and `wf.contributors` for legacy workflows.
+ * 1) Exact `wf.poolRoutes["<pool>:<nodeId>"]` (any round: covers inner fail-loops and same-nodeId reworks);
+ * 2) Exact same-nodeId match in `wf.roundsHistory` (rework rounds when a legacy ledger lacked `poolRoutes`);
+ * 3) Workflow-wide fallback (`wf.poolRoutes["<pool>"]`, then `wf.roundsHistory` / `wf.contributors`) — ONLY when
+ *    `wf.round >= 2` and at most one node in the current round targets this pool (handles Round N+1 reshaping the
+ *    node id, e.g. single-node shortcut `"step"`, without ever serializing parallel same-round pool shards onto one member).
  *
- * Returns `undefined` for brand-new workflows, `independent: true` clean-room runs, or when the previous owner
- * has left the pool / been fired / is excluded (allowing graceful fallback without deadlock).
+ * Returns `undefined` for brand-new workflows, parallel same-round shards, `independent: true` clean-room runs,
+ * or when the previous owner has left the pool / been fired / is excluded (allowing graceful fallback without deadlock).
  */
 export function resolvePinnedPoolMember(
 	host: RuntimeHost,
@@ -134,24 +136,41 @@ export function resolvePinnedPoolMember(
 	};
 
 	const routes = wf.poolRoutes;
-	if (routes) {
-		const nodeKey = options.workflowNodeId ? `${pool.name}:${options.workflowNodeId}` : undefined;
-		if (nodeKey && Object.hasOwn(routes, nodeKey) && isEligible(routes[nodeKey])) {
-			return routes[nodeKey]!.trim();
-		}
-		if (Object.hasOwn(routes, pool.name) && isEligible(routes[pool.name])) {
-			return routes[pool.name]!.trim();
+	const nodeKey = options.workflowNodeId ? `${pool.name}:${options.workflowNodeId}` : undefined;
+	// 1) Exact `(pool, nodeId)` route always applies (inner fail-loops + same-nodeId rework rounds).
+	if (routes && nodeKey && Object.hasOwn(routes, nodeKey) && isEligible(routes[nodeKey])) {
+		return routes[nodeKey]!.trim();
+	}
+
+	// 2) Same-nodeId match in previous rounds (handles legacy workflows without `poolRoutes`).
+	if (wf.roundsHistory?.length && options.workflowNodeId) {
+		for (let i = wf.roundsHistory.length - 1; i >= 0; i -= 1) {
+			const sameNode = wf.roundsHistory[i]!.nodeSummary.find(
+				(ns) => ns.id === options.workflowNodeId && isEligible(ns.assignedMember),
+			);
+			if (sameNode?.assignedMember) return sameNode.assignedMember.trim();
 		}
 	}
 
-	// Legacy fallback: scan previous rounds newest-first (exact node id first, then any pool member in that round).
+	// 3) Workflow-wide fallback is strictly for Round N+1 rework topology reshapes (e.g. `{ fix }` -> `{ step }`).
+	// Never apply it during Round 1 or when multiple nodes in the current round share the same pool, or parallel
+	// shards (`p1 -> s`, `p2 -> s`, `p3 -> s`) would serialize onto the first shard's claimer while peers sit idle.
+	let nodesTargetingThisPool = 0;
+	for (const node of Object.values(wf.nodes)) {
+		if (node.kind !== "agent" || !node.target?.trim()) continue;
+		const resolved = resolvePoolInScope(host.team, node.target, wf.ownerDepartment);
+		if (resolved?.name === pool.name) nodesTargetingThisPool += 1;
+	}
+	const allowWorkflowWideFallback = wf.round >= 2 && nodesTargetingThisPool <= 1;
+	if (!allowWorkflowWideFallback) return undefined;
+
+	if (routes && Object.hasOwn(routes, pool.name) && isEligible(routes[pool.name])) {
+		return routes[pool.name]!.trim();
+	}
+
 	if (wf.roundsHistory?.length) {
 		for (let i = wf.roundsHistory.length - 1; i >= 0; i -= 1) {
 			const summary = wf.roundsHistory[i]!.nodeSummary;
-			if (options.workflowNodeId) {
-				const sameNode = summary.find((ns) => ns.id === options.workflowNodeId && isEligible(ns.assignedMember));
-				if (sameNode?.assignedMember) return sameNode.assignedMember.trim();
-			}
 			for (let j = summary.length - 1; j >= 0; j -= 1) {
 				if (isEligible(summary[j]!.assignedMember)) return summary[j]!.assignedMember!.trim();
 			}

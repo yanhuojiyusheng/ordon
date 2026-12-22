@@ -1267,4 +1267,75 @@ describe("writable verdict gate routing", () => {
 		const cancelWf1 = await h.rt.finishWf("boss", { wfId: wf1Id, outcome: "cancelled" });
 		expect(cancelWf1.ok, cancelWf1.message).toBe(true);
 	});
+
+	it("Parallel same-round pool shards run concurrently across idle pool members (never serialized by workflow-level poolRoutes) and (always) read-only fan-in delivers without verdict", async () => {
+		const h = makeHarness("steward-wf-parallel-shards-", [
+			{ name: "r1", codename: "Rev1", role: "reviewer" },
+			{ name: "r2", codename: "Rev2", role: "reviewer" },
+			{ name: "r3", codename: "Rev3", role: "reviewer" },
+			{ name: "w1", codename: "Synth", role: "worker" },
+		]);
+		h.rt.pool.releaseMemberDir = async () => {};
+		h.rt.pool.setMemberWriteScope = async () => {};
+		h.rt.start();
+
+		expect(
+			(
+				await h.rt.handlePoolAction("boss", {
+					action: "create",
+					name: "rev-pool",
+					role: "reviewer",
+					members: ["r1", "r2", "r3"],
+				})
+			).ok,
+		).toBe(true);
+
+		// Three parallel read-only shards in ONE workflow all targeting `rev-pool` and joining unconditionally into `synth`.
+		const res = await h.rt.createWf("boss", {
+			nodes: {
+				p1: { target: "rev-pool", goal: "Recon shard 1" },
+				p2: { target: "rev-pool", goal: "Recon shard 2" },
+				p3: { target: "rev-pool", goal: "Recon shard 3" },
+				synth: { target: "w1", goal: "Synthesize all 3 shards", writeScope: ["a.ts"] },
+			},
+			edges: ["p1 -> synth (always)", "p2 -> synth (always)", "p3 -> synth (always)"],
+		});
+		expect(res.ok, res.message).toBe(true);
+		const wfId = res.wfId!;
+		const wf = () => readWorkflowLedger(h.paths).workflows[wfId]!;
+
+		// All 3 shards MUST be claimed immediately by 3 DISTINCT pool members (zero serialization onto one member!).
+		const assigned = [wf().nodes.p1!.assignedMember, wf().nodes.p2!.assignedMember, wf().nodes.p3!.assignedMember];
+		expect(assigned.every(Boolean)).toBe(true);
+		expect(new Set(assigned).size).toBe(3);
+		await Promise.all([
+			h.waitForMemberRunning("r1"),
+			h.waitForMemberRunning("r2"),
+			h.waitForMemberRunning("r3"),
+		]);
+
+		// All 3 unconditional `(always)` read-only shards deliver cleanly WITHOUT an explicit `verdict`!
+		for (const nodeId of ["p1", "p2", "p3"] as const) {
+			const node = wf().nodes[nodeId]!;
+			const del = h.deliverAs(node.assignedMember!, node.taskId!, `Findings from ${nodeId}`);
+			expect(del.ok, `${nodeId} deliver without verdict must succeed: ${del.text ?? ""}`).toBe(true);
+		}
+
+		// Once all 3 shards finish, the join barrier fires `synth` automatically with all 3 upstream outputs.
+		await h.waitForMemberRunning("w1");
+		const synthTaskId = wf().nodes.synth!.taskId!;
+		const synthText = h.rt.assignedTasks.get(synthTaskId)?.text ?? "";
+		expect(synthText).toContain("Findings from p1");
+		expect(synthText).toContain("Findings from p2");
+		expect(synthText).toContain("Findings from p3");
+
+		const synthWt = h.rt.worktreeOf(wfId)!.path;
+		expect(
+			h.deliverAs("w1", synthTaskId, "Synthesized all 3 shards", {
+				onBeforeDeliver: () => writeFileSync(join(synthWt, "a.ts"), "export const a = 123;\n"),
+			}).ok,
+		).toBe(true);
+		await waitFor(() => wf().status === "awaiting_settlement", 10_000, "fan-in workflow awaiting settlement");
+		expect((await h.rt.finishWf("boss", { wfId, outcome: "cancelled" })).ok).toBe(true);
+	});
 });
