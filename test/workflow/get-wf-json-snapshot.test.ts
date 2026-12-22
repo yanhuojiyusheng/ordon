@@ -22,6 +22,7 @@ import { createMemberGetWfTool } from "../../src/tools/member/get-wf.ts";
 import { StewardRuntime } from "../../src/workflow/runtime.ts";
 import { serializeLiveWorkflowForJson, type GetWfJsonSnapshot } from "../../src/workflow/wf-snapshot.ts";
 import type { GraphWorkflowRecord } from "../../src/workflow/graph-model.ts";
+import { mutateWorkflowLedger } from "../../src/workflow/graph-store.js";
 import { createWorktree, mergeWorktree } from "../../src/workflow/worktree.ts";
 import { trackRuntime, trackTempDir } from "../helpers/fixture.ts";
 
@@ -404,4 +405,213 @@ it("serializeLiveWorkflowForJson exposes unified provenance (observed/reported/u
 	});
 	expect(unreadable.settlement?.diff).toBeUndefined();
 	expect(unreadable.settlement?.diffStatus).toBe("unknown");
+});
+
+it("aligns Rack disk and Host get_wf JSON on ready ownership scope, settlement data, sub-dept ready outputs, and pool visibility", async () => {
+	const dir = freshGitRepo("get-wf-json-parity");
+	const paths = stewardPaths(dir);
+	ensureDirs(paths);
+	const team = loadTeam(paths);
+	hireMembers(team, paths, [
+		{ name: "pmgr", codename: "PMgr", role: "manager", department: "eng" },
+		{ name: "cmgr", codename: "CMgr", role: "manager", department: "eng/sub" },
+		{ name: "cw1", codename: "CW1", role: "worker", department: "eng/sub" },
+		{ name: "pw1", codename: "PW1", role: "worker", department: "" },
+	]);
+	const subDept = team.departments.find((d) => d.name === "eng/sub");
+	if (subDept) subDept.parent = "eng";
+	team.pools = [
+		{
+			name: "workers",
+			role: "worker",
+			department: "",
+			members: ["pw1"],
+			createdAt: Date.now(),
+		},
+	];
+	saveTeam(paths, team);
+
+	const rt = new StewardRuntime({
+		cwd: dir,
+		sessionId: "sess-get-wf-json-parity",
+		idleCoalesceMs: 0,
+		deliverToBoss: () => true,
+	});
+	trackRuntime(rt);
+
+	const now = Date.now();
+	// 1) Set up standing parent dept `eng` and child dept `eng/sub` with 1 unlanded unit on `eng/sub`.
+	const parentEnsured = rt.ensureDepartmentWorktree("eng");
+	expect(parentEnsured.ok, parentEnsured.message).toBe(true);
+	const parentDeptWt = rt.departmentWorktreeOf("eng")!;
+	const subEnsured = rt.ensureDepartmentWorktree("eng/sub");
+	expect(subEnsured.ok, subEnsured.message).toBe(true);
+	const subDeptWt = rt.departmentWorktreeOf("eng/sub")!;
+	const leafWt = createWorktree({
+		root: dir,
+		taskId: "wf-sub0001",
+		owner: "cw1",
+		department: "eng/sub",
+		baseDir: subDeptWt.path,
+		parentTaskId: subDeptWt.taskId,
+	});
+	writeFileSync(join(leafWt.path, "a.ts"), "export const a = 42;\n", "utf8");
+	gitIn(leafWt.path, "add", "a.ts");
+	gitIn(leafWt.path, "commit", "-m", "Sub-dept output");
+	expect(
+		mergeWorktree(leafWt, {
+			targetDir: subDeptWt.path,
+			strategy: "no-ff",
+			message: "Sub-dept output\n\nSteward-Unit: wf-sub0001",
+		}).ok,
+	).toBe(true);
+	// Make sure parentDeptWt exists in scope cleanly
+	expect(parentDeptWt.path).toBeTruthy();
+
+	// 2) Create a Boss-owned awaiting_settlement workflow where `pmgr` participates,
+	//    plus a `pmgr`-owned awaiting_settlement workflow, and a pool-targeted running workflow.
+	const bossWfWithMgr: GraphWorkflowRecord = {
+		version: 3,
+		id: "wf-boss-mgr",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		status: "awaiting_settlement",
+		worktreeId: "wf-boss-mgr",
+		nodeOrder: ["step"],
+		entryNodes: ["step"],
+		outputNodes: ["step"],
+		contributors: ["pmgr"],
+		nodes: {
+			step: {
+				id: "step",
+				kind: "agent",
+				state: "done",
+				pipe: "summary",
+				target: "pmgr",
+				assignedMember: "pmgr",
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now,
+	};
+	const mgrOwnWf: GraphWorkflowRecord = {
+		version: 3,
+		id: "wf-mgr-own",
+		owner: "pmgr",
+		ownerDepartment: "eng",
+		round: 1,
+		reworkCount: 0,
+		status: "awaiting_settlement",
+		worktreeId: "wf-mgr-own",
+		nodeOrder: ["work", "rev"],
+		entryNodes: ["work"],
+		outputNodes: ["rev"],
+		contributors: ["cw1"],
+		nodes: {
+			work: {
+				id: "work",
+				kind: "agent",
+				state: "done",
+				pipe: "summary",
+				target: "cw1",
+				assignedMember: "cw1",
+				activations: 1,
+				selfVerifySummary: "✓ manual",
+				updatedAt: now,
+			},
+			rev: {
+				id: "rev",
+				kind: "agent",
+				state: "passed",
+				pipe: "summary",
+				target: "cw1",
+				assignedMember: "cw1",
+				readOnly: true,
+				verdict: "pass",
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		edges: [{ id: "e1", from: "work", to: "rev", when: "always", pipe: "summary", back: false }],
+		edgeStates: {},
+		edgeSeq: 1,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now,
+	};
+	const poolWf: GraphWorkflowRecord = {
+		version: 3,
+		id: "wf-pool-vis",
+		owner: "boss",
+		ownerDepartment: "",
+		round: 1,
+		reworkCount: 0,
+		status: "running",
+		nodeOrder: ["q"],
+		entryNodes: ["q"],
+		outputNodes: ["q"],
+		contributors: [],
+		nodes: {
+			q: {
+				id: "q",
+				kind: "agent",
+				state: "running",
+				pipe: "summary",
+				target: "pool:workers",
+				activations: 1,
+				updatedAt: now,
+			},
+		},
+		edges: [],
+		edgeStates: {},
+		edgeSeq: 0,
+		activitySeq: 0,
+		createdAt: now,
+		roundStartedAt: now,
+		updatedAt: now,
+	};
+	mutateWorkflowLedger(paths, (ledger, markDirty) => {
+		ledger.workflows[bossWfWithMgr.id] = bossWfWithMgr;
+		ledger.workflows[mgrOwnWf.id] = mgrOwnWf;
+		ledger.workflows[poolWf.id] = poolWf;
+		markDirty();
+	});
+
+	// A) Rack disk `ready` JSON for `pmgr`: MUST exclude Boss-owned `wf-boss-mgr`, include `wf-mgr-own` WITH `settlement`,
+	//    and report real `readyOutputs: 1` / `readyUnitIds: ["wf-sub0001"]` for `eng/sub`!
+	const diskReadyRaw = readMemberTasksFromDisk(paths.root, "pmgr", "manager", undefined, 1, "ready", undefined, undefined, "json");
+	const diskReady = JSON.parse(diskReadyRaw) as GetWfJsonSnapshot;
+	expect(diskReady.workflows?.map((w) => w.id)).toEqual(["wf-mgr-own"]);
+	expect(diskReady.workflows?.[0]?.settlement).toBeDefined();
+	expect(diskReady.workflows?.[0]?.settlement?.evaluation).toEqual({ status: "pass", provenance: "reported" });
+	expect(diskReady.workflows?.[0]?.settlement?.selfReportedChecks).toBe("✓ manual");
+	expect(diskReady.departments).toHaveLength(1);
+	expect(diskReady.departments?.[0]).toMatchObject({
+		name: "eng/sub",
+		readyOutputs: 1,
+		readyUnitIds: ["wf-sub0001"],
+	});
+
+	// Rack disk single-ID JSON lookup for `wf-mgr-own` also includes `settlement`.
+	const diskSingleRaw = readMemberTasksFromDisk(paths.root, "pmgr", "manager", "wf-mgr-own", 1, "all", undefined, undefined, "json");
+	const diskSingle = JSON.parse(diskSingleRaw) as GetWfJsonSnapshot;
+	expect(diskSingle.workflow?.settlement?.evaluation).toEqual({ status: "pass", provenance: "reported" });
+
+	// B) Host-side `get_wf` JSON `ready` for `pmgr`: MUST match Rack disk and exclude Boss-owned `wf-boss-mgr`.
+	const hostReady = JSON.parse(rt.getWfText("pmgr", { section: "ready", format: "json" })) as GetWfJsonSnapshot;
+	expect(hostReady.workflows?.map((w) => w.id)).toEqual(["wf-mgr-own"]);
+
+	// C) Host-side `get_wf` JSON list for pool member `pw1`: MUST include `wf-pool-vis` targeting `pool:workers`!
+	const poolMemberJson = JSON.parse(rt.getWfText("pw1", { section: "all", format: "json" })) as GetWfJsonSnapshot;
+	expect(poolMemberJson.workflows?.map((w) => w.id)).toContain("wf-pool-vis");
 });

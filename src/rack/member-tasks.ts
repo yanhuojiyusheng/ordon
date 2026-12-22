@@ -8,8 +8,10 @@
  *   never grandparent tasks, sibling subtasks or tasks of other departments).
  */
 
-import { existsSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { sanitizedGitEnv } from "../project/git-env.ts";
 import { deriveTaskTitle, normalizeTaskTitle, resolveTaskGoal, REWORK_SECTION_MARKER, type TaskContract } from "../workflow/brief.ts";
 import { sanitizeStoredWorkflow, type GraphWorkflowHistoryRecord, type GraphWorkflowRecord } from "../workflow/graph-model.ts";
 import { renderWorkflowGraph, renderWorkflowSummaryLine } from "../workflow/graph-render.ts";
@@ -32,7 +34,11 @@ import {
 } from "../workflow/task-deps.ts";
 import { normalizeStoredPlan, planCounts, renderPlanTreeLines } from "../workflow/task-plan.ts";
 import { formatVerificationBlock, normalizeVerificationLedgerLenient } from "../workflow/verification.ts";
-import { collectWorkflowVerificationIds, renderAwaitingSettlementWorkflowsBlock } from "../workflow/settlement-summary.ts";
+import {
+	collectWorkflowVerificationIds,
+	renderAwaitingSettlementWorkflowsBlock,
+	type SettlementWorkflowInput,
+} from "../workflow/settlement-summary.ts";
 import {
 	serializeArchivedWorkflowDefinition,
 	serializeLiveWorkflowDefinition,
@@ -857,10 +863,287 @@ function formatDiskWorkflowDetail(
 	return lines.join("\n");
 }
 
+const DISK_PROJECT_PATHS = [".", ":(exclude).pi/steward", ":(exclude).pi/steward-locks"] as const;
+const DISK_UNIT_TRAILER_RE = /^Steward-Unit:\s*(\S+)\s*$/gim;
+const DISK_WF_ID_RE = /\b(wf-[0-9a-f]{6,})\b/i;
+
+function runDiskGit(cwd: string, args: readonly string[], input?: string): { status: number | null; stdout: string } {
+	try {
+		const res = spawnSync("git", args, {
+			cwd,
+			env: sanitizedGitEnv(),
+			encoding: "utf8",
+			maxBuffer: 4 * 1024 * 1024,
+			timeout: 15_000,
+			...(input !== undefined ? { input } : {}),
+		});
+		return { status: res.status, stdout: res.stdout ?? "" };
+	} catch {
+		return { status: null, stdout: "" };
+	}
+}
+
+function parseDiskNumstatZ(stdout: string): { files: number; added: number; deleted: number; touchedFiles: string[] } {
+	const tokens = stdout.split("\0");
+	let files = 0;
+	let added = 0;
+	let deleted = 0;
+	const touchedFiles: string[] = [];
+	for (let i = 0; i < tokens.length; i += 1) {
+		const entry = tokens[i];
+		if (!entry) continue;
+		const parts = entry.split("\t");
+		if (parts.length < 3) continue;
+		const a = parts[0] === "-" ? 0 : Number.parseInt(parts[0]!, 10);
+		const d = parts[1] === "-" ? 0 : Number.parseInt(parts[1]!, 10);
+		if (Number.isFinite(a)) added += a;
+		if (Number.isFinite(d)) deleted += d;
+		files += 1;
+		let filePath = parts.slice(2).join("\t");
+		if (!filePath && i + 2 < tokens.length) {
+			const oldPath = tokens[i + 1] ?? "";
+			const newPath = tokens[i + 2] ?? "";
+			i += 2;
+			filePath = newPath || oldPath;
+		}
+		if (filePath) touchedFiles.push(filePath);
+	}
+	return { files, added, deleted, touchedFiles: [...new Set(touchedFiles)] };
+}
+
+function extractDiskUnitTrailers(text: string): string[] {
+	const ids: string[] = [];
+	DISK_UNIT_TRAILER_RE.lastIndex = 0;
+	let match = DISK_UNIT_TRAILER_RE.exec(text);
+	while (match) {
+		const id = match[1]?.trim();
+		if (id) ids.push(id);
+		match = DISK_UNIT_TRAILER_RE.exec(text);
+	}
+	return ids;
+}
+
+function readDiskWorktreeIndexEntry(
+	stewardRoot: string,
+	wtId: string,
+): { taskId?: string; kind?: string; department?: string; path?: string; branch?: string; base?: string; parentPath?: string } | undefined {
+	const safeSlug = wtId.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+	if (!safeSlug) return undefined;
+	const text = readRegularFileSync(join(stewardRoot, "worktree-index", `${safeSlug}.json`));
+	if (text === undefined) return undefined;
+	try {
+		const parsed = JSON.parse(text) as Record<string, unknown>;
+		return {
+			...(typeof parsed.taskId === "string" ? { taskId: parsed.taskId } : {}),
+			...(typeof parsed.kind === "string" ? { kind: parsed.kind } : {}),
+			...(typeof parsed.department === "string" ? { department: parsed.department } : {}),
+			...(typeof parsed.path === "string" ? { path: parsed.path } : {}),
+			...(typeof parsed.branch === "string" ? { branch: parsed.branch } : {}),
+			...(typeof parsed.base === "string" ? { base: parsed.base } : {}),
+			...(typeof parsed.parentPath === "string" ? { parentPath: parsed.parentPath } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function buildDiskSettlementWorkflowInput(
+	stewardRoot: string,
+	wf: GraphWorkflowRecord,
+	diskTeam: DiskTeamJson,
+	allTasks: readonly DiskTaskRecord[] = [],
+): SettlementWorkflowInput {
+	const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
+	const wtId = wf.worktreeId ?? wf.id;
+	const wtEntry = readDiskWorktreeIndexEntry(stewardRoot, wtId);
+	const wtPath =
+		wtEntry?.path?.trim() && wtEntry.kind !== "department" && existsSync(wtEntry.path)
+			? wtEntry.path
+			: resolveDiskWorktreePath(stewardRoot, wtId);
+	const liveFingerprint = wtPath && verEntries.length > 0 ? computeWorktreeContentFingerprint(wtPath) : undefined;
+
+	let diff: SettlementWorkflowInput["diff"];
+	if (wtPath && wtEntry?.kind !== "department" && wtEntry?.base?.trim()) {
+		const numstat = runDiskGit(wtPath, ["diff", "--numstat", "-z", wtEntry.base.trim(), "--", ...DISK_PROJECT_PATHS]);
+		if (numstat.status === 0) {
+			const stat = parseDiskNumstatZ(numstat.stdout);
+			diff = {
+				files: stat.files,
+				added: stat.added,
+				deleted: stat.deleted,
+				...(stat.touchedFiles.length > 0 ? { touchedFiles: stat.touchedFiles } : {}),
+			};
+		}
+	}
+	if (!diff && allTasks.length > 0) {
+		const stepStats = allTasks
+			.filter((t) => t.workflowId === wf.id && t.deliverableDiffStat)
+			.map((t) => t.deliverableDiffStat!);
+		if (stepStats.length > 0) {
+			const latest = stepStats[stepStats.length - 1]!;
+			diff = {
+				files: typeof latest.files === "number" ? latest.files : 0,
+				added: typeof latest.added === "number" ? latest.added : 0,
+				deleted: typeof latest.deleted === "number" ? latest.deleted : 0,
+				...(typeof latest.binary === "number" && latest.binary > 0 ? { binary: latest.binary } : {}),
+			};
+		}
+	}
+
+	const rawMembers = diskTeam.members ?? {};
+	return {
+		wf,
+		formatMember: (name: string) => {
+			if (name === "boss") return "boss";
+			const codename = rawMembers[name]?.codename?.trim();
+			return codename ? `${codename}(${name})` : name;
+		},
+		...(diff ? { diff } : {}),
+		...(verEntries.length > 0 ? { verificationEntries: verEntries } : {}),
+		...(liveFingerprint ? { liveFingerprint } : {}),
+	};
+}
+
+function inspectDiskSubDeptReadyUnits(
+	stewardRoot: string,
+	myDept: string,
+	subDeptName: string,
+): { readyOutputs: number; readyUnitIds: string[] } {
+	const indexDir = join(stewardRoot, "worktree-index");
+	let entries: string[];
+	try {
+		entries = readdirSync(indexDir);
+	} catch {
+		return { readyOutputs: 0, readyUnitIds: [] };
+	}
+	let subRec:
+		| { kind?: string; department?: string; path?: string; branch?: string; parentPath?: string }
+		| undefined;
+	let ownDeptPath: string | undefined;
+	for (const file of entries) {
+		if (!file.endsWith(".json")) continue;
+		const text = readRegularFileSync(join(indexDir, file));
+		if (text === undefined) continue;
+		try {
+			const parsed = JSON.parse(text) as Record<string, unknown>;
+			if (parsed.kind !== "department") continue;
+			const dept = typeof parsed.department === "string" ? parsed.department.trim() : "";
+			const wtPath = typeof parsed.path === "string" ? parsed.path.trim() : "";
+			if (dept === subDeptName) {
+				subRec = {
+					kind: "department",
+					department: dept,
+					...(wtPath ? { path: wtPath } : {}),
+					...(typeof parsed.branch === "string" ? { branch: parsed.branch.trim() } : {}),
+					...(typeof parsed.parentPath === "string" ? { parentPath: parsed.parentPath.trim() } : {}),
+				};
+			} else if (myDept && dept === myDept && wtPath && existsSync(wtPath)) {
+				ownDeptPath = wtPath;
+			}
+		} catch {
+			// Skip unreadable entries.
+		}
+	}
+	if (!subRec?.branch) return { readyOutputs: 0, readyUnitIds: [] };
+	const targetDir = ownDeptPath ?? (subRec.parentPath && existsSync(subRec.parentPath) ? subRec.parentPath : undefined);
+	if (!targetDir) return { readyOutputs: 0, readyUnitIds: [] };
+
+	const baseHeadRes = runDiskGit(targetDir, ["rev-parse", "--verify", "HEAD^{commit}"]);
+	const baseHead = baseHeadRes.status === 0 ? baseHeadRes.stdout.trim() : "";
+	let deptHead = "";
+	const deptRefRes = runDiskGit(targetDir, ["rev-parse", "--verify", `refs/heads/${subRec.branch}^{commit}`]);
+	if (deptRefRes.status === 0) {
+		deptHead = deptRefRes.stdout.trim();
+	} else if (subRec.path && existsSync(subRec.path)) {
+		const altRes = runDiskGit(subRec.path, ["rev-parse", "--verify", "HEAD^{commit}"]);
+		if (altRes.status === 0) deptHead = altRes.stdout.trim();
+	}
+	if (!baseHead || !deptHead || baseHead === deptHead) return { readyOutputs: 0, readyUnitIds: [] };
+
+	const mergeBaseRes = runDiskGit(targetDir, ["merge-base", baseHead, deptHead]);
+	const mergeBase = mergeBaseRes.status === 0 ? mergeBaseRes.stdout.trim() : "";
+	const landedUnitIds = new Set<string>();
+	const landedPatchIds = new Set<string>();
+	if (mergeBase && mergeBase !== baseHead) {
+		const baseBodies = runDiskGit(targetDir, ["log", "--format=%B", "-n", "200", `${mergeBase}..${baseHead}`]);
+		if (baseBodies.status === 0) {
+			for (const id of extractDiskUnitTrailers(baseBodies.stdout)) landedUnitIds.add(id);
+		}
+		const baseLog = runDiskGit(targetDir, [
+			"log",
+			"--patch",
+			"--first-parent",
+			"--format=commit %H",
+			"-n",
+			"200",
+			`${mergeBase}..${baseHead}`,
+			"--",
+			...DISK_PROJECT_PATHS,
+		]);
+		if (baseLog.status === 0 && baseLog.stdout.trim()) {
+			const pidRes = runDiskGit(targetDir, ["patch-id", "--stable"], baseLog.stdout);
+			if (pidRes.status === 0) {
+				for (const line of pidRes.stdout.split(/\r?\n/)) {
+					const pid = line.trim().split(/\s+/)[0]?.trim();
+					if (pid) landedPatchIds.add(pid);
+				}
+			}
+		}
+	}
+
+	const logRes = runDiskGit(targetDir, [
+		"log",
+		"--first-parent",
+		"--reverse",
+		"--format=%H%x1f%P%x1f%s%x1f%b%x1e",
+		`${baseHead}..${deptHead}`,
+	]);
+	if (logRes.status !== 0) return { readyOutputs: 0, readyUnitIds: [] };
+
+	const readyUnitIds: string[] = [];
+	const usedUnitIds = new Set<string>();
+	for (const raw of logRes.stdout.split("\x1e")) {
+		const trimmed = raw.trim();
+		if (!trimmed) continue;
+		const fields = trimmed.split("\x1f");
+		const sha = fields[0]?.trim() ?? "";
+		const parents = (fields[1] ?? "").trim().split(/\s+/).filter(Boolean);
+		const subject = (fields[2] ?? "").trim();
+		const body = (fields[3] ?? "").trim();
+		if (!sha || parents.length === 0) continue;
+		const parent1 = parents[0]!;
+		const shortSha = sha.slice(0, 7);
+		const trailers = extractDiskUnitTrailers(body);
+		const subjectWf = DISK_WF_ID_RE.exec(subject)?.[1];
+		const rawUnitId = trailers[0] ?? subjectWf ?? shortSha;
+		const unitId = usedUnitIds.has(rawUnitId) ? shortSha : rawUnitId;
+		usedUnitIds.add(unitId);
+
+		const numstatRes = runDiskGit(targetDir, ["diff", "--numstat", "-z", parent1, sha, "--", ...DISK_PROJECT_PATHS]);
+		const stat = numstatRes.status === 0 ? parseDiskNumstatZ(numstatRes.stdout) : { files: 0, added: 0, deleted: 0, touchedFiles: [] };
+		const wfId = rawUnitId.startsWith("wf-") ? rawUnitId : undefined;
+		if (stat.files === 0 && !trailers.length && !wfId) continue;
+
+		let landed = landedUnitIds.has(unitId) || landedUnitIds.has(sha) || landedUnitIds.has(shortSha);
+		if (!landed && landedPatchIds.size > 0 && stat.files > 0) {
+			const diffRes = runDiskGit(targetDir, ["diff", parent1, sha, "--", ...DISK_PROJECT_PATHS]);
+			if (diffRes.status === 0 && diffRes.stdout.trim()) {
+				const pidRes = runDiskGit(targetDir, ["patch-id", "--stable"], diffRes.stdout);
+				const pid = pidRes.status === 0 ? pidRes.stdout.trim().split(/\s+/)[0]?.trim() : "";
+				if (pid && landedPatchIds.has(pid)) landed = true;
+			}
+		}
+		if (!landed) readyUnitIds.push(unitId);
+	}
+	return { readyOutputs: readyUnitIds.length, readyUnitIds };
+}
+
 function formatDiskWorkflowReadyOrDecisions(
 	wfs: readonly GraphWorkflowRecord[],
 	heading: "[READY]" | "[DECISIONS]",
 	stewardRoot: string,
+	diskTeam: DiskTeamJson = {},
+	allTasks: readonly DiskTaskRecord[] = [],
 ): string {
 	const awaiting = wfs.filter((w) => w.status === "awaiting_settlement");
 	const blocked = wfs.filter((w) => w.status === "blocked");
@@ -870,16 +1153,7 @@ function formatDiskWorkflowReadyOrDecisions(
 	if (awaiting.length > 0) {
 		lines.push(
 			...renderAwaitingSettlementWorkflowsBlock(
-				awaiting.map((wf) => {
-					const verEntries = readDiskWorkflowVerifications(stewardRoot, wf);
-					const wtPath = verEntries.length > 0 ? resolveDiskWorktreePath(stewardRoot, wf.worktreeId ?? wf.id) : undefined;
-					const liveFingerprint = wtPath ? computeWorktreeContentFingerprint(wtPath) : undefined;
-					return {
-						wf,
-						...(verEntries.length > 0 ? { verificationEntries: verEntries } : {}),
-						...(liveFingerprint ? { liveFingerprint } : {}),
-					};
-				}),
+				awaiting.map((wf) => buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks)),
 			),
 		);
 	}
@@ -1885,10 +2159,24 @@ function formatDiskWfJsonSnapshot(input: {
 	own: readonly DiskTaskRecord[];
 	delegated: readonly DiskTaskRecord[];
 	allWorkflows: readonly GraphWorkflowRecord[];
+	ownedWorkflows: readonly GraphWorkflowRecord[];
 	visibleWorkflows: readonly GraphWorkflowRecord[];
 	actingVacantDepts: ReadonlySet<string>;
 }): string {
-	const { stewardRoot, memberName, role, taskId, section, allTasks, own, delegated, allWorkflows, visibleWorkflows, actingVacantDepts } = input;
+	const {
+		stewardRoot,
+		memberName,
+		role,
+		taskId,
+		section,
+		allTasks,
+		own,
+		delegated,
+		allWorkflows,
+		ownedWorkflows,
+		visibleWorkflows,
+		actingVacantDepts,
+	} = input;
 	const now = Date.now();
 	const diskTeam = readDiskTeamJson(stewardRoot);
 	const rawMembers = diskTeam.members ?? {};
@@ -1913,6 +2201,9 @@ function formatDiskWfJsonSnapshot(input: {
 				workflow: serializeLiveWorkflowForJson(matchedWf, {
 					now,
 					includeNotesFor: { actor: memberName, isOwner },
+					...(matchedWf.status === "awaiting_settlement"
+						? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, matchedWf, diskTeam, allTasks) }
+						: {}),
 				}),
 			};
 			return JSON.stringify(snapshot);
@@ -1955,9 +2246,16 @@ function formatDiskWfJsonSnapshot(input: {
 	const wfById = new Map(allWorkflows.map((wf) => [wf.id, wf] as const));
 	const filteredWfs =
 		section === "ready" || section === "decisions"
-			? visibleWorkflows.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
+			? ownedWorkflows.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
 			: visibleWorkflows;
-	const workflows = filteredWfs.map((wf) => serializeLiveWorkflowForJson(wf, { now }));
+	const workflows = filteredWfs.map((wf) =>
+		serializeLiveWorkflowForJson(wf, {
+			now,
+			...(wf.status === "awaiting_settlement"
+				? { settlementInput: buildDiskSettlementWorkflowInput(stewardRoot, wf, diskTeam, allTasks) }
+				: {}),
+		}),
+	);
 
 	const rawDepts = diskTeam.departments ?? [];
 	const directChildDepts = isManager && myDept ? rawDepts.filter((d) => (d.parent ?? "").trim() === myDept) : [];
@@ -2015,6 +2313,7 @@ function formatDiskWfJsonSnapshot(input: {
 			).length;
 			const mgrName = d.manager?.trim() || undefined;
 			const mgrMeta = mgrName ? rawMembers[mgrName] : undefined;
+			const deptOutputs = inspectDiskSubDeptReadyUnits(stewardRoot, myDept, dName);
 			return {
 				name: dName,
 				parent: myDept,
@@ -2025,10 +2324,12 @@ function formatDiskWfJsonSnapshot(input: {
 				activeStaff,
 				availableStaff: Math.max(0, staff.length - activeStaff),
 				queuedPoolTasks,
-				readyOutputs: 0,
-				readyUnitIds: [],
+				readyOutputs: deptOutputs.readyOutputs,
+				readyUnitIds: deptOutputs.readyUnitIds,
 			};
 		});
+	const filteredDepartments =
+		section === "ready" || section === "decisions" ? departments.filter((d) => d.readyOutputs > 0) : departments;
 
 	const visibleMemberEntries = isManager && myDept
 		? Object.entries(rawMembers).filter(([mName, m]) => {
@@ -2107,7 +2408,7 @@ function formatDiskWfJsonSnapshot(input: {
 		generatedAt: now,
 		workflows,
 		pools,
-		departments,
+		departments: filteredDepartments,
 		members,
 		tasks,
 	};
@@ -2263,6 +2564,7 @@ export function readMemberTasksFromDisk(
 			own,
 			delegated,
 			allWorkflows,
+			ownedWorkflows,
 			visibleWorkflows,
 			actingVacantDepts,
 		});
@@ -2429,11 +2731,11 @@ export function readMemberTasksFromDisk(
 	}
 
 	if (section === "ready") {
-		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]", stewardRoot);
+		const wfReady = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[READY]", stewardRoot, readDiskTeamJson(stewardRoot), all);
 		return withDiagnostics(mergeDiskWorkflowQueue("[READY]", wfReady, formatDiskReadyQueue(stewardRoot, delegated)));
 	}
 	if (section === "decisions") {
-		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]", stewardRoot);
+		const wfDec = formatDiskWorkflowReadyOrDecisions(ownedWorkflows, "[DECISIONS]", stewardRoot, readDiskTeamJson(stewardRoot), all);
 		return withDiagnostics(mergeDiskWorkflowQueue("[DECISIONS]", wfDec, formatDiskDecisionsQueue(stewardRoot, delegated)));
 	}
 

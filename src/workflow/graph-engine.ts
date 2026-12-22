@@ -4426,15 +4426,22 @@ function getWfJsonForHost(
 	const isUnavailable = (name: string): boolean => host.stoppingMembers.has(name) || host.pausedTarget(name);
 
 	// 2) Visible workflows
+	const isOwnedWf = (wf: GraphWorkflowRecord): boolean =>
+		isBoss ||
+		wf.owner === actor ||
+		Boolean(actorMember?.role === "manager" && ownerDept && wf.ownerDepartment === ownerDept);
 	const visibleWfs = Object.values(ledger.workflows).filter((wf) => {
-		if (isBoss) return true;
-		if (wf.owner === actor) return true;
-		if (actorMember?.role === "manager" && ownerDept && wf.ownerDepartment === ownerDept) return true;
-		return Object.values(wf.nodes).some((n) => n.assignedMember === actor || n.target === actor);
+		if (isOwnedWf(wf)) return true;
+		return Object.values(wf.nodes).some(
+			(n) =>
+				n.assignedMember === actor ||
+				n.target === actor ||
+				Boolean(n.target && poolBy(team, n.target)?.members.includes(actor)),
+		);
 	});
 	const filteredWfs =
 		section === "ready" || section === "decisions"
-			? visibleWfs.filter((wf) => wf.status === "awaiting_settlement" || wf.status === "blocked")
+			? visibleWfs.filter((wf) => isOwnedWf(wf) && (wf.status === "awaiting_settlement" || wf.status === "blocked"))
 			: visibleWfs;
 	const workflows = filteredWfs.map((wf) =>
 		serializeLiveWorkflowForJson(wf, {
